@@ -552,6 +552,8 @@ pub struct Stream {
     db: Option<String>,
     coll: Option<String>,
     full: Full,
+    /// The looked up document has to be of the collection that the change was made to, not of one that now has its name.
+    same: bool,
     before: Full,
     expanded: bool,
     /// Changes of the server's own collections too.
@@ -577,6 +579,15 @@ pub struct Stream {
     scope: String,
     seen: u64,
 }
+/// A document to be added to an event, as it is now.
+struct Look {
+    /// Where in what has been written the event goes on behind it.
+    end: usize,
+    ns: String,
+    id: V<'static>,
+    /// Of the collection that it must be of, when that is asked for.
+    uuid: Option<[u8; 16]>,
+}
 /// Where an event belongs.
 struct Place<'a> {
     db: &'a str,
@@ -590,6 +601,7 @@ fn place(ns: &str) -> Place<'_> {
 pub struct Asked {
     all: bool,
     full: Full,
+    same: bool,
     before: Full,
     expanded: bool,
     system: bool,
@@ -643,7 +655,7 @@ impl Asked {
                         b"showExpandedEvents" => expanded = e.truthy(),
                         b"showSystemEvents" => system = e.truthy(),
                         b"showRawUpdateDescription" => raw = e.truthy(),
-                        b"matchCollectionUUIDForUpdateLookup" => same = e.truthy(), // names lead to the same collections
+                        b"matchCollectionUUIDForUpdateLookup" => same = e.truthy(),
                         b"showMigrationEvents" | b"showCommitTimestamp" | b"ignoreRemovedShards" => {} // there are none to tell of
                         _ if e.truthy() => return err(115, format!("the $changeStream option '{key}' is not supported")),
                         _ => {}
@@ -719,12 +731,12 @@ impl Asked {
         if let Some(c) = coll.filter(|c| c.starts_with("system.")) {
             return err(73, format!("$changeStream may not be opened on the internal {dbname}.{c} collection"));
         }
-        Ok(Asked { all, full, before, expanded, system, raw, from: from.first().map(|f| f.1), at })
+        Ok(Asked { all, full, same, before, expanded, system, raw, from: from.first().map(|f| f.1), at })
     }
 }
 impl Stream {
     pub fn open(db: &Db, dbname: &str, coll: Option<&str>, spec: &El) -> Res<Stream> {
-        let Asked { all, full, before, expanded, system, raw, from, at } = Asked::read(dbname, coll, spec)?;
+        let Asked { all, full, same, before, expanded, system, raw, from, at } = Asked::read(dbname, coll, spec)?;
         if !db.log.replicated() {
             return err(40573, "The $changeStream stage is only supported on replica sets");
         }
@@ -738,7 +750,7 @@ impl Stream {
         let r = Reader::after(db, start.ts.saturating_sub(1))?;
         let db = if all { None } else { Some(dbname.into()) };
         let scope = if all { String::new() } else { coll.map_or(dbname.into(), |c| format!("{dbname}.{c}")) };
-        Ok(Stream { r, db, coll: coll.map(Into::into), full, before, expanded, system, raw, filter: None, from: start, sought: start.event && !start.end && start.at == at, todo: VecDeque::new(), count: (0, 0), token: start, ended: false, at, told: start.ts, scope, seen: 0 })
+        Ok(Stream { r, db, coll: coll.map(Into::into), full, same, before, expanded, system, raw, filter: None, from: start, sought: start.event && !start.end && start.at == at, todo: VecDeque::new(), count: (0, 0), token: start, ended: false, at, told: start.ts, scope, seen: 0 })
     }
     /// What it waits for once it has given everything. None: any news, as a router may want to know how far this shard is.
     pub fn watches(&self) -> Option<(&str, u64)> {
@@ -797,7 +809,7 @@ impl Stream {
             return Ok(Step::Dry);
         }
         let start = out.len();
-        let mut looks: Vec<(usize, String, V<'static>)> = vec![];
+        let mut looks: Vec<Look> = vec![];
         {
             let log = &env.db.log;
             let _still = log.reading.read().unwrap();
@@ -860,7 +872,7 @@ impl Stream {
         Ok(())
     }
     /// The events that one record stands for.
-    fn record(&mut self, db: &Db, r: &Rec, (ts, wall, which): (u64, i64, u32), out: &mut Vec<u8>, looks: &mut Vec<(usize, String, V<'static>)>) -> Res<()> {
+    fn record(&mut self, db: &Db, r: &Rec, (ts, wall, which): (u64, i64, u32), out: &mut Vec<u8>, looks: &mut Vec<Look>) -> Res<()> {
         let flags = r.stamp().unwrap().flags;
         let p = oplog::parts(flags, r.extras());
         if r.kind == NOTE {
@@ -928,7 +940,7 @@ impl Stream {
         if kind == UPDATE {
             match self.full {
                 Full::Default => {}
-                Full::Lookup => looks.push((out.len(), n.ns.clone(), V::new(id.t, id.v))),
+                Full::Lookup => looks.push(Look { end: out.len(), ns: n.ns.clone(), id: V::new(id.t, id.v), uuid: self.same.then_some(n.uuid) }),
                 _ if images => out.doc("fullDocument", r.data),
                 Full::Available => out.raw(NULL, b"fullDocument", &[]),
                 Full::Required => return if self.passed_over(out, d) { Ok(()) } else { no_image("fullDocument", "post-image", &n.ns, &id) },
@@ -1019,17 +1031,17 @@ impl Stream {
         Ok(())
     }
     /// Adds the documents as they are now to events that ask for them.
-    fn look_up(&mut self, env: &mut Env, out: &mut Vec<u8>, looks: Vec<(usize, String, V<'static>)>) -> Res<()> {
+    fn look_up(&mut self, env: &mut Env, out: &mut Vec<u8>, looks: Vec<Look>) -> Res<()> {
         let docs = std::mem::take(out);
         let (mut at, mut start) = (0, 0);
-        for (end, ns, id) in looks {
+        for Look { end, ns, id, uuid } in looks {
             // events in front of this one
             while start + rd32(&docs[start..]) as usize <= end {
                 start += rd32(&docs[start..]) as usize;
             }
             out.extend_from_slice(&docs[at..end]);
             let from = out.len() - (end - start);
-            match env.db.coll(&ns)? {
+            match env.db.coll(&ns)?.filter(|c| uuid.is_none_or(|u| u == c.uuid)) {
                 Some(c) => {
                     let d = c.look()?;
                     match d.find_id(&env.db.log, &id.el()).and_then(|r| d.doc(&env.db.log, r)) {
