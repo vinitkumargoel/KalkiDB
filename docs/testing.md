@@ -37,6 +37,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/sweep.py` | makes every system call on the database directory fail in turn (`sweep.c`), once and for good, and checks after a restart that what was confirmed is there and what was refused is not |
 | `tests/sample.py` | `$sample` must give each document as often as any other (a chi-square test), none twice and as many as asked for: after deletes, in capped collections, time series, views and transactions, and beside writers |
 | `tests/geoscan.py` | geo indexes must find what a scan finds, and `$near` the order that distances give |
+| `tests/legscan.py` | a few values of an index's first fields, sorted by the next one, with a limit: only the first documents of each value are read, and the answer must be a full sort's, also among equals, in batches, in transactions, beside writers and while the index is dropped and made again |
 | `tests/indexscan.py` | random filters on arrays in arrays: an index must find what a scan finds |
 | `tests/textbest.py` | the best results of a `$text` search, of which only those that can be among them are read, must be the first of all its results, and come once each beside writers |
 | `tests/sameindex.py` | an index is dropped and made again under the same name, by another field, while others read: they get every document or an error |

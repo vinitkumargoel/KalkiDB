@@ -485,7 +485,7 @@ const LOOK: usize = 5_000;
 /// How many keys to count one by one before their number is only estimated.
 const COUNT: usize = 1000;
 /// The highest limit for which an index that gives the order is tried out: its first matches are held until there are enough.
-const TRY: i64 = 1000;
+pub const TRY: i64 = 1000;
 /// How many documents to look for where there is no limit: those of a first batch.
 pub const FIRST: i64 = 101;
 
@@ -905,6 +905,33 @@ fn count(i: &Index, r: &[Range], max: usize) -> usize {
     n
 }
 
+/// Do the keys of each range alone come in the order of a sort, as where several values of the first fields are asked for and the
+/// sort is by the next? The first documents of each range then have the first of all among them. Some(true): read backwards.
+/// None also where it is not certain.
+pub fn legs(i: &Index, ranges: &[Range], sort: &[(Path, bool)]) -> Option<bool> {
+    const MOST: usize = 1000;
+    let key = &i.def.key;
+    let numbered = |p: &Path| p.segs.iter().any(|s| crate::query::seg_index(s).is_some());
+    if sort.is_empty() || !(2..=MOST).contains(&ranges.len()) || !matches!(i.def.kind, Kind::Plain) || i.multikey || i.cut || !collation::same(i.def.rule, collation::current()) || key.iter().any(|(p, _)| numbered(p)) {
+        return None;
+    }
+    // so many of the first fields have but one value in each range
+    let mut n = key.len();
+    for (lo, hi) in ranges {
+        let mut at = 0;
+        let one = |(_, desc): &&(Path, bool)| {
+            let Some(len) = encoded_len(&lo[at..], *desc) else { return false };
+            at += len;
+            // (a bound may be no more than the beginning of a value)
+            lo.get(..at).is_some_and(|k| *hi <= after(k))
+        };
+        n = key[..n].iter().take_while(one).count();
+    }
+    let (mut next, mut back) = (key[n..].iter(), None);
+    let rest = sort.iter().filter(|(p, _)| !key[..n].iter().any(|(q, _)| q.s == p.s));
+    let fits = n > 0 && rest.into_iter().all(|(p, desc)| next.next().is_some_and(|(q, d)| q.s == p.s && *back.get_or_insert(d != desc) == (d != desc)));
+    fits.then(|| back.unwrap_or(false))
+}
 /// About how many keys the ranges hold.
 fn size(i: &Index, r: &[Range]) -> usize {
     let n = count(i, r, COUNT);
@@ -1288,6 +1315,9 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     let early = sorts && !near && !shows;
     let limit = if w.limit > 0 { w.limit } else { FIRST };
     let mut other: Option<(Cand, usize)> = None;
+    // Will the first documents of each range do, see Cursor::sort_legs? Not counted on where another index has far fewer keys: it may be
+    // that hardly any of these ranges' documents are among those, and then all n of them are read.
+    let firsts = |c: &Cand, n: usize, hits: usize| early && n / 4 <= hits && c.sorted.is_none() && c.bound > 0 && (1..=TRY).contains(&w.limit) && legs(c.i, &c.ranges, w.sort).is_some();
     let best = match c.len() {
         _ if text => None,
         _ if near => c.into_iter().max_by_key(|c| c.bound),
@@ -1302,6 +1332,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
             };
             let c: Vec<(usize, Cand)> = c.into_iter().map(|c| (keys(&c), c)).collect();
             let hits = if shows { usize::MAX } else { c.iter().map(|c| c.0).min().unwrap_or(0) };
+            let given = c.iter().any(|c| c.1.sorted.is_some());
             let mut c: Vec<_> = c
                 .into_iter()
                 .map(|(n, c)| {
@@ -1309,6 +1340,9 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                     // all of an index counts as many keys even if it has few
                     let least = |few: usize| if c.bound == 0 { few } else { 0 };
                     let est = match () {
+                        // The more ranges have been read, the fewer of the next are looked at. But all that are equal to the last one
+                        // wanted are, so where an index gives the order it goes first.
+                        _ if !given && firsts(&c, n, hits) => n.min(c.ranges.len() + 4 * w.limit as usize * (n / hits.max(1)).max(1)),
                         _ if !sorts || unsorted => n.max(least(COUNT)),
                         _ if w.limit > 0 => walk(n, hits, w.limit).max(least(w.limit.saturating_mul(4).clamp(8, COUNT as i64) as usize)),
                         _ => n.min(COUNT).max(least(COUNT)), // gives its first documents at once, and they may be all that is read
@@ -1332,7 +1366,13 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                 let (_, n, x) = c.swap_remove(b);
                 // it takes at least twice as long to read a document and sort it as to pass one by on the way
                 let way = walk(keys, hits, limit);
-                let most = if way < n * 2 { (n * 2).max(way * 3 / 2) } else { n };
+                let most = if firsts(&x, n, hits) {
+                    n.min(way * 3 / 2)
+                } else if way < n * 2 {
+                    (n * 2).max(way * 3 / 2)
+                } else {
+                    n
+                };
                 other = Some((x, most.max(64))); // so few cost nothing
                 c.into_iter().filter(|c| c.2.sorted.is_some()).min_by(|a, b| a.0.cmp(&b.0)).map(|c| c.2)
             } else {
