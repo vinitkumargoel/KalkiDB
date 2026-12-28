@@ -2364,10 +2364,13 @@ impl<'a> R<'a, '_> {
             _ => self.cx.ns()?,
         };
         let name = self.cx.name;
+        if name == "listIndexes" {
+            return self.list_indexes(&ns, o);
+        }
         let d = repeat(self.m, &[&ns], name != "convertToCapped", || {
             let r = self.route(&ns)?;
             if r.home.is_none() {
-                return if name == "listIndexes" { err(NS_NOT_FOUND, format!("ns does not exist: {ns}")) } else { err(NS_NOT_FOUND, format!("Database {} doesn't exist", self.cx.db)) };
+                return err(NS_NOT_FOUND, format!("Database {} doesn't exist", self.cx.db));
             }
             if r.sharded().is_some() && name.contains("apped") {
                 return err(20, "can't convert a sharded collection to a capped one");
@@ -2375,14 +2378,25 @@ impl<'a> R<'a, '_> {
             let at = r.table.as_ref().map_or(r.seat(), |t| t.owners()[0]);
             self.one(at, self.body(&r, &[], |_| ()), true)
         })?;
-        if let Some(c) = get(&d, b"cursor").filter(|c| c.t == DOC && opt_int(c.v, "id", 0) != 0) {
+        if get(&d, b"cursor").is_some_and(|c| c.t == DOC && opt_int(c.v, "id", 0) != 0) {
             // all of it at once is easier than a cursor there
-            let docs = get(c.v, b"firstBatch");
-            let _ = docs;
             return err(1, "the list is too long for one batch");
         }
         pass_on(&d, o);
         Ok(())
+    }
+    /// The list may come in several batches, so it is a cursor here over one there.
+    fn list_indexes(&mut self, ns: &str, o: &mut Vec<u8>) -> Res<()> {
+        let g = repeat(self.m, &[ns], true, || {
+            let r = self.route(ns)?;
+            if r.home.is_none() {
+                return err(NS_NOT_FOUND, format!("ns does not exist: {ns}"));
+            }
+            let at = r.table.as_ref().map_or(r.seat(), |t| t.owners()[0]);
+            open(self.m, &[(at, self.body(&r, &[], |_| ()))], vec![], 0, 0, false)
+        })?;
+        let n = get(opt_doc(self.cx.body, "cursor"), b"batchSize").and_then(|e| e.as_i64()).map_or(usize::MAX, |n| n.max(0) as usize);
+        cmd::open_cursor(self.cx, Kind::Far(Box::new(g), None, M::True), ns.to_string(), n, false, false, o)
     }
     fn create(&mut self, o: &mut Vec<u8>) -> Res<()> {
         let ns = self.cx.ns()?;
