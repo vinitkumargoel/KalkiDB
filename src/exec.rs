@@ -1864,11 +1864,12 @@ impl Cursor {
         if plain && fresh && all && run.view.is_none() && self.c.capped.is_none() { Ok(Some(self.c.look()?.ids.len())) } else { Ok(None) }
     }
     /// Is it about to follow an index for so large a part of the collection that reading columns from end to end is less work?
+    /// Not when the query reads no documents: that takes little, and a field that is missing is null in the keys.
     pub fn broad(&self, run: &Run) -> Res<bool> {
         /// A key that is followed costs as much as so many rows of a few columns.
         const ROWS: usize = 32;
         let Cursor { scan, q, .. } = self;
-        let [Access::Index { name, ranges, skip: 0, .. }] = &scan.access[..] else { return Ok(false) };
+        let [Access::Index { name, ranges, skip: 0, covered: false, .. }] = &scan.access[..] else { return Ok(false) };
         let asked = q.hint.is_some() || q.bounds.is_some() || !q.sort.is_empty() || scan.keys || self.rids || self.skip != 0 || self.left != -1 || self.tells();
         let begun = self.done || self.list.is_some() || self.rings.is_some() || scan.done || scan.leap.is_some() || scan.branch > 0 || scan.at.n > 0 || scan.at.begun;
         if asked || begun || run.view.is_some() || self.c.capped.is_some() || self.gone(run) {

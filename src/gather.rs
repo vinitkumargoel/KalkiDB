@@ -256,6 +256,17 @@ impl<'a> Kinds<'a> {
         }
         Some(Kinds { at: old.at, parts, nums: vec![], vals: old.vals, bytes: old.bytes, over: false, met: old.met, few })
     }
+    /// Were so many met among these rows that there must be more than `few` in all?
+    fn hopeless(&self, rows: usize) -> bool {
+        let few = self.few as f64;
+        self.space() > self.few && self.met as f64 > few * (1.0 - (-(rows as f64) / few).exp())
+    }
+    /// About the bytes it holds.
+    fn size(&self) -> usize {
+        let own = |n: &Numbers| n.0.capacity() * 32;
+        let parts = self.parts.iter().map(|p| p.pairs.as_ref().map_or(0, own) + if let By::Own(n) | By::Far(_, n) = &p.by { own(n) } else { 0 });
+        self.at.capacity() * 4 + self.vals.capacity() * std::mem::size_of::<V>() + self.bytes + parts.sum::<usize>()
+    }
     fn memo(self, s: &Store) -> Memo {
         let own = |by| if let By::Own(n) | By::Far(_, n) = by { Some(n) } else { None };
         Memo { turn: s.turn(), at: self.at, own: self.parts.into_iter().map(|p| (own(p.by), p.pairs)).collect(), vals: self.vals, bytes: self.bytes, met: self.met }
@@ -441,6 +452,14 @@ impl<'a> Calc<'a> {
             Calc::Add(x) | Calc::Sub(x) => up(x[0].size() + x[1].size()),
         }
     }
+    /// The bytes it takes, with those for the rows it works on.
+    fn held(&self) -> usize {
+        match self {
+            Calc::Mul(x) | Calc::Add(x) | Calc::Sub(x) => x[0].held() + x[1].held() + BATCH * 8,
+            Calc::Table(_, v) => v.len() * 8,
+            _ => 0,
+        }
+    }
     fn run(&self, rows: Rows, out: &mut Vec<f64>) {
         let mut two = |x: &[Calc; 2], f: fn(f64, f64) -> f64| {
             // one of them is often the same for all
@@ -577,6 +596,8 @@ pub struct Way {
     args: Vec<Memo>,
     /// How many rows it has seen.
     pub rows: usize,
+    /// The bytes of what it keeps. The groups have not grown by them.
+    pub held: usize,
 }
 /// How many rows a group got, and the last of them.
 #[derive(Clone, Copy, Default)]
@@ -585,7 +606,7 @@ struct Count {
     last: u32,
 }
 /// Takes rows into the groups. `feed` gives them, some at a time. None: it can't be done, at least not in this way, and what has
-/// happened so far is of no use, nor is it after an error. Gives the bytes the groups grew by.
+/// happened so far is of no use, nor is it after an error. Gives the bytes that the groups and what is in `way` grew by.
 pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Way, feed: &mut dyn FnMut(&mut dyn FnMut(Rows) -> Res<()>) -> Res<()>) -> Res<Option<isize>> {
     let ex = match key {
         Key::Ex(e) | Key::Bucket(e, ..) | Key::Field(_, e) => e,
@@ -598,7 +619,21 @@ pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Wa
     let one = kinds.parts.is_empty();
     work::check()?;
     way.args.resize_with(accs.len(), Memo::default);
-    let Some(mut from) = accs.iter().zip(&mut way.args).map(|(a, m)| From::new(a, s, m)).collect::<Option<Vec<_>>>() else { return Ok(None) };
+    let (mut from, mut held) = (vec![], kinds.size());
+    for (a, m) in accs.iter().zip(&mut way.args) {
+        let Some(f) = From::new(a, s, m) else { return Ok(None) };
+        // the numbers that a column's values stand for take up to this much
+        held += match &f {
+            From::Table(k) => k.size(),
+            From::Field(f) => f.numbered().unwrap_or(0) * 24,
+            From::Calc(c) => c.held(),
+            From::Fixed(_) => 0,
+        };
+        if held > ROOM {
+            return Ok(None);
+        }
+        from.push(f);
+    }
     let mut beside: Vec<Beside> = vec![];
     for (a, f) in accs.iter().zip(&from) {
         let sum = matches!(a.op, Op::Sum | Op::Avg);
@@ -647,9 +682,7 @@ pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Wa
             Ok(i as u32)
         })?;
         way.rows += rows.len();
-        // so many different ones are to be expected among these rows when there are `few` of them in all
-        let (few, seen) = (kinds.few as f64, way.rows as f64);
-        over |= kinds.over || way.rows >= 8 * BATCH && kinds.met as f64 > few * (1.0 - (-seen / few).exp());
+        over |= kinds.over || kinds.hopeless(way.rows);
         if over {
             return Ok(());
         }
@@ -759,11 +792,12 @@ pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Wa
                             kinds.each(rows, &mut nums, |k, row| {
                                 let v = a.arg.eval(&Ctx::new(&k.doc(row)))?.owned();
                                 k.bytes += v.b.len();
-                                k.over |= k.bytes > ROOM;
+                                held += v.b.len();
+                                k.over |= held > ROOM;
                                 k.vals.push(v);
                                 Ok(k.vals.len() as u32 - 1)
                             })?;
-                            over |= kinds.over;
+                            over |= kinds.over || kinds.hopeless(way.rows);
                             if over {
                                 return Ok(());
                             }
@@ -774,11 +808,14 @@ pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Wa
                 }
             }
         }
+        held = kinds.size() + from.iter().map(|f| if let From::Table(k) = f { k.size() } else { 0 }).sum::<usize>();
+        over |= held > ROOM;
         Ok(())
     })?;
     if over {
         return Ok(None);
     }
+    grew += held as isize - std::mem::replace(&mut way.held, held) as isize;
     for (k, ((a, f), b)) in accs.iter().zip(&from).zip(beside).enumerate() {
         let l = &mut g.list;
         let mut feed = |i: usize, row: u32| -> Res<()> {

@@ -174,8 +174,8 @@ struct Order {
     of: Vec<u32>,
     /// Some look different, but are equal, as 1 and 1.0.
     equals: bool,
-    /// Some are arrays, which sort by their items.
-    arrays: bool,
+    /// Some come before null, or are arrays, which sort by their items.
+    odd: bool,
 }
 impl Dict {
     fn new() -> Dict {
@@ -212,7 +212,7 @@ impl Dict {
             let el = |c: usize| self.el(c as u16);
             let mut by: Vec<usize> = (FIRST..self.vals.len()).filter(|c| !el(*c).is_nullish()).collect();
             by.sort_by(|a, b| el(*a).cmp(&el(*b)));
-            let mut o = Order { of: vec![0; self.vals.len()], equals: false, arrays: self.vals.iter().any(|v| v.0 == ARRAY) };
+            let mut o = Order { of: vec![0; self.vals.len()], equals: false, odd: self.vals.iter().any(|v| matches!(v.0, ARRAY | MINKEY)) };
             for (k, c) in by.iter().enumerate() {
                 let same = k > 0 && el(by[k - 1]).cmp(&el(*c)).is_eq();
                 o.equals |= same;
@@ -1446,7 +1446,7 @@ pub fn first(p: &Pick, part: std::ops::Range<usize>, path: &str, down: bool, top
         Body::Num(n) => Box::new(move |i| order(n, i)),
         Body::Dict(d) => {
             let o = d.order();
-            if o.arrays {
+            if o.odd {
                 return Ok(None);
             }
             Box::new(move |i| o.of[d.codes[i] as usize] as u64)

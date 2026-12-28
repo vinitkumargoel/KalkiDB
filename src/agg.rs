@@ -1496,7 +1496,10 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
     let mut way = gather::Way::default();
     let done = if whole { grouped_by_scan(cu, &names, (key, accs), g, &mut way, mem, env) } else { grouped_by_index(cu, &names, (key, accs), g, &mut way, mem, env) };
     match done {
-        Ok(true) => cu.done = true,
+        Ok(true) => {
+            cu.done = true;
+            mem.grow(-(way.held as isize))?;
+        }
         Err(e) if matches!(e.code, OFFLOAD | TIMEOUT | INTERRUPTED) => return Err(e),
         // the usual way finds the error that comes first, if it was one
         _ => {

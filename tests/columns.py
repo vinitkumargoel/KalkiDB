@@ -27,7 +27,7 @@ DATE = lambda: DAY + datetime.timedelta(days=R.randrange(-30, 30), milliseconds=
 TEXT = lambda: R.choice(["a", "b", "B", "", "abc", "nobody", "x" * R.choice([3, 1500])]) + R.choice(["", str(R.randrange(200))])
 ODD = lambda: R.choice([lambda: None, lambda: [INT(), INT()], lambda: [], lambda: [TEXT(), None], lambda: {"x": INT()}, lambda: True, lambda: Decimal128(str(INT())), lambda: MinKey(), lambda: MaxKey(), lambda: ObjectId(b"%012d" % R.randrange(9)), lambda: Regex("^a"), lambda: b"\1\2", lambda: [{"x": 1}, {"x": 2}]])()
 SPAN = lambda: datetime.datetime(R.randrange(1975, 2030), R.randrange(1, 13), 2, R.randrange(24), R.randrange(60), R.randrange(60))
-KINDS = [INT, BIG, REAL, DATE, FAR, SPAN, TEXT, LONG, lambda: R.choice([INT, REAL])(), lambda: R.choice([INT, LONG])(), lambda: R.choice([REAL, WILD])(), lambda: R.choice([TEXT, INT, DATE, ODD, WILD])(), lambda: R.choice([1, 2, 3])]
+KINDS = [INT, BIG, REAL, DATE, FAR, SPAN, TEXT, LONG, lambda: R.choice([INT, REAL])(), lambda: R.choice([INT, LONG])(), lambda: R.choice([REAL, WILD])(), lambda: R.choice([TEXT, INT, DATE, ODD, WILD])(), lambda: R.choice([1, 2, 3]), lambda: R.choice([INT, TEXT, lambda: None, lambda: None, lambda: None, MinKey, MaxKey, lambda: True])()]
 NAMES = ["a", "b", "c", "d", "o.x", "o.y", "p.q.r"]
 def fresh(): return {**{n: (R.choice(KINDS), R.choice([0, 0, 0, 0.02, 0.3])) for n in NAMES}, "lists": R.choice([0, 0.01, 0.01, 1])}
 def value(kind): return ODD() if R.random() < kind[1] / 2 else kind[0]()
@@ -83,6 +83,10 @@ def alike(l):
         if isinstance(x, Decimal128): x = float(x.to_decimal())
         return "nan" if x != x else f"{float(x) + 0.0:.9g}" if isinstance(x, (int, float)) and not isinstance(x, bool) else x
     return sorted(repr(plain(decode(d))) for d in l) if isinstance(l, list) else l
+def by_index(k):
+    """An index may hold all that is asked for, where a missing field is null."""
+    k = k.split(","); E = lambda: "$" + R.choice(k); e = lambda: R.choice([E, lambda: {"$type": E()}, lambda: {"x": E()}, lambda: [E(), E()], lambda: {"$ifNull": [E(), "-"]}, lambda: {"$eq": [E(), None]}])()
+    return ("aggregate", [{"$match": {k[0]: R.choice([{"$gte": INT()}, {"$lt": TEXT()}, {"$gt": DATE()}, {"$gte": MinKey()}, {"$in": [INT(), None, TEXT()]}])}}, {"$group": {"_id": e(), **{f"n{i}": {R.choice(["$sum", "$min", "$max", "$avg"]): e()} for i in range(R.randrange(4))}}}], {})
 def query(kinds):
     f = filter(kinds)
     def group():
@@ -113,7 +117,7 @@ try:
         for _ in range(80):
             if R.random() < 0.3: write(cs, kinds, n, ids)
             if R.random() < 0.02: n0 = R.choice(NAMES); kinds[n0] = (R.choice(KINDS), 0.1)
-            q = query(kinds); s = R.getstate(); a = ask(cs[0], q); R.setstate(s); b = ask(cs[1], q); done += 1; failed += isinstance(a, tuple)
+            q = by_index(R.choice(ixs)) if ixs and R.random() < 0.1 else query(kinds); s = R.getstate(); a = ask(cs[0], q); R.setstate(s); b = ask(cs[1], q); done += 1; failed += isinstance(a, tuple)
             # groups that go to disk come in another order
             if q[0] == "aggregate" and type(a) == type(b) == list and len(a) > 100: a.sort(); b.sort()
             # sums follow the columns instead of an index that finds much of a collection, so they come as without the index

@@ -5,7 +5,7 @@ usage: columnrules.py <server binary> <free port> [rule]...
 Any build will do but one with tiny-segments, whose limits are others."""
 import collections, datetime, os, random, shutil, subprocess, sys, tempfile, threading, time
 import pymongo
-from bson import Int64
+from bson import Int64, MinKey
 from pymongo.errors import PyMongoError
 
 exe, port, only = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
@@ -122,6 +122,25 @@ def explain_counts_the_same(c, t):
     looked = lambda q: t.database.command("explain", {"find": "c", **q}, verbosity="executionStats")["executionStats"]["totalDocsExamined"]
     for q in [{"filter": {"g": 3}, "limit": 2000}, {"filter": {"g": 3}, "limit": 2000, "sort": {"$natural": -1}}, {"filter": {"h": 5}, "limit": 90}, {"filter": {"h": 5}}]:
         first = looked(q); later = [looked(q) for _ in range(5)]; assert set(later) == {first}, (q, first, later)
+
+@rule()
+def what_comes_before_null(c, t):
+    fill(t, 30000, lambda i: {"_id": i, **({"v": MinKey() if i == 29000 else i % 100} if i % 2 == 0 else {})})
+    for n in (1, 3, 10):
+        for _ in range(4): assert next(t.find().sort("v", 1).limit(n))["_id"] == 29000
+
+@rule()
+def null_in_an_index(c, t):
+    fill(t, 40000, lambda i: {"_id": i, "a": i % 10, **({"b": i % 3} if i % 4 else {})}); t.create_index([("a", 1), ("b", 1)])
+    p = [{"$match": {"a": {"$gte": 5}}}, {"$group": {"_id": {"$type": "$b"}, "s": {"$sum": "$a"}}}, {"$sort": {"_id": 1}}]; first = list(t.aggregate(p))
+    for _ in range(6): assert list(t.aggregate(p)) == first; t.distinct("a", {"b": 1}); list(t.aggregate([{"$group": {"_id": "$b", "s": {"$sum": "$a"}}}], hint={"$natural": 1}))
+
+@rule()
+def groups_count_their_memory(c, t):
+    fill(t, 200000, lambda i: {"_id": i, "s": "x" * 100 + str(i % 9000)}); memory = lambda: c.admin.command("serverStatus")["mem"]["resident"]
+    p = [{"$group": {"_id": None, **{f"f{i}": {"$max": {"$concat": ["$s", "$s", str(i)]}} for i in range(100)}}}]
+    for _ in range(3): t.distinct("s")
+    before = memory(); list(t.aggregate(p)); list(t.aggregate(p)); assert memory() - before < 60, (before, memory())
 
 @rule()
 def fields_inside_arrays_get_none(c, t):
