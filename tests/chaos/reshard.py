@@ -554,11 +554,14 @@ def documents_come_back_while_a_piece_moves(cx):
 
     def again(k):
         at, r = rs.client(), random.Random(cx.seed + k)
-        while not stop:
-            i = r.randrange(n // 4) * 4 + k
-            if at.app.b.delete_one({"_id": i}).deleted_count != 1:
-                bad.append(f"document {i} was not there")
-            at.app.b.insert_one({"_id": i, "p": "x" * 500})
+        try:
+            while not stop:
+                i = r.randrange(n // 4) * 4 + k
+                if at.app.b.delete_one({"_id": i}).deleted_count != 1:
+                    bad.append(f"document {i} was not there")
+                at.app.b.insert_one({"_id": i, "p": "x" * 500})
+        except Exception as e:   # a DuplicateKeyError is a copy of what was just deleted
+            bad.append(f"a writer stopped: {type(e).__name__}: {e}"[:400])
 
     ts = [threading.Thread(target=again, args=(k,)) for k in range(4)]
     [t.start() for t in ts]
