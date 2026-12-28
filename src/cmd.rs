@@ -1978,6 +1978,10 @@ impl<'a> Cx<'a> {
 pub fn by_id(filter: &[u8]) -> bool {
     iter(filter).any(|e| e.key == b"_id" && !query::is_ops(&e) && e.t != REGEX)
 }
+/// The _id that it names.
+pub fn its_id(filter: &[u8]) -> Option<El<'_>> {
+    iter(filter).find(|e| e.key == b"_id" && !query::is_ops(e) && !matches!(e.t, ARRAY | REGEX))
+}
 /// Options every command takes.
 pub fn generic(k: &[u8]) -> bool {
     matches!(
@@ -3867,6 +3871,7 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut nups = 0;
     may_upsert(cx)?;
     let mut all = cx.many("updates")?.enumerate().peekable();
+    let mut coming = cx.docs("updates")?.0.enumerate();
     while let Some((i, s)) = all.next() {
         if i == 0 && all.peek().is_none() && !opt_bool(s, "multi", false) {
             work::lone();
@@ -3875,6 +3880,10 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             if (i > 0 || all.peek().is_some()) && cx.srv.db.log.is_cold() {
                 work::pool()?; // after the first of them it could not move any more to wait for the disk
             }
+        }
+        if i % exec::MANY == 0 && all.peek().is_some() {
+            let next = coming.by_ref().skip_while(|x| x.0 < i).take(exec::MANY);
+            exec::soon(&cx.srv.db, &ns, next.filter_map(|x| its_id(opt_doc(x.1, "q"))), &mut cx.run)?;
         }
         cx.parts += 1;
         let start = cx.srv.db.profiling.load(Relaxed).then(Instant::now);
@@ -3974,6 +3983,7 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut n = 0i64;
     let mut errs = WriteErrors::default();
     let mut all = cx.many("deletes")?.enumerate().peekable();
+    let mut coming = cx.docs("deletes")?.0.enumerate();
     while let Some((i, s)) = all.next() {
         cx.parts += 1;
         let start = cx.srv.db.profiling.load(Relaxed).then(Instant::now);
@@ -3985,6 +3995,10 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             if (i > 0 || all.peek().is_some()) && cx.srv.db.log.is_cold() {
                 work::pool()?; // after the first of them it could not move any more to wait for the disk
             }
+        }
+        if i % exec::MANY == 0 && all.peek().is_some() {
+            let next = coming.by_ref().skip_while(|x| x.0 < i).take(exec::MANY);
+            exec::soon(&cx.srv.db, &ns, next.filter_map(|x| its_id(opt_doc(x.1, "q"))), &mut cx.run)?;
         }
         let r = cx.meant("collectionUUID", &ns).and_then(|_| cx.vars(cx.body)).and_then(|_| delete_one(cx, &ns, s, ("delete.deletes", b"q"), many, i, &mut n));
         if let Some(start) = start.filter(|_| !starts_over(&r)) {

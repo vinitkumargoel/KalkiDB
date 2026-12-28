@@ -183,6 +183,25 @@ impl At {
         self.key[n..].copy_from_slice(&if back { rid + 1 } else { rid - 1 }.to_be_bytes());
         (self.begun, self.again) = (true, true);
     }
+    /// Where to go on in a range of an index.
+    fn place((key, begun, again): (&mut Vec<u8>, &mut bool, &mut bool), d: &Data, ix: &Index, (lo, hi): (&[u8], &[u8]), back: bool) -> Pos {
+        let t = &ix.tree;
+        if !std::mem::take(again) && *begun && !d.loose && d.by_id.as_deref().is_some_and(|i| std::ptr::eq(i, ix)) {
+            // The document may have been deleted and stored again since the last batch, under another record id.
+            // Nobody wants to see it twice.
+            let n = key.len() - 4;
+            key[n..].fill(if back { 0 } else { 255 });
+        }
+        match (std::mem::replace(begun, true), back) {
+            (false, false) => t.seek(lo),
+            (false, true) => t.seek_back(hi),
+            (true, false) => {
+                key.push(0); // just past the last key
+                t.seek(key)
+            }
+            (true, true) => t.seek_back(key),
+        }
+    }
 }
 /// Reading a snapshot: records given so far, and at the end those whose newest version is not the one to see.
 #[derive(Default)]
@@ -392,6 +411,41 @@ impl Scan {
             }
         }
         Ok(true)
+    }
+    /// Leaves out the first of the documents to give, up to `most` of them, without reading them: where every key of an index is
+    /// that of a match. Says how many it was, and goes on after them.
+    fn pass_over(&mut self, d: &Data, m: &M, most: i64, run: &mut Run) -> i64 {
+        let [Access::Index { name, ranges, skip: 0, back, covered: false, on_key: None, dedup: false, .. }] = &self.access[..] else { return 0 };
+        if self.branch > 0 || self.seen.is_some() || self.leap.is_some() || self.keys {
+            return 0;
+        }
+        let at = &mut self.at;
+        let ix = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name && i.done() && (at.born == 0 || at.born == i.born));
+        // not when arrays or cut keys have come since
+        let Some(ix) = ix.filter(|i| !i.multikey && !i.cut) else { return 0 };
+        at.born = ix.born;
+        let (t, mut n) = (&ix.tree, 0);
+        while n < most && at.n < ranges.len() {
+            let (lo, hi) = &ranges[if *back { ranges.len() - 1 - at.n } else { at.n }];
+            if lo >= hi || !matches!(m, M::True) && !ix.implies(m, lo, hi) && !ix.tells(m, lo, hi) {
+                break;
+            }
+            let mut p = At::place((&mut at.key, &mut at.begun, &mut at.again), d, ix, (lo, hi), *back);
+            let stop = if *back { t.seek_back(lo) } else { t.seek(hi) };
+            let mut last = None;
+            while n < most && p != stop && p != Pos::END {
+                last = Some(p);
+                p = if *back { t.prev(p) } else { t.next(p) };
+                n += 1;
+            }
+            if n < most {
+                (at.n, at.begun) = (at.n + 1, false);
+            } else if let Some(last) = last {
+                t.read(last, &mut at.key);
+            }
+        }
+        run.keys += n as u64;
+        n
     }
     /// Would the index lead to this version of a document? Not if a sparse or partial one leaves it out, or its keys are not between
     /// min and max.
@@ -702,22 +756,7 @@ impl Scan {
                         continue;
                     };
                     let t = &ix.tree;
-                    if !std::mem::take(&mut at.again) && at.begun && !d.loose && d.by_id.as_deref().is_some_and(|i| std::ptr::eq(i, ix)) {
-                        // The document may have been deleted and stored again since the last batch, under another record id.
-                        // Nobody wants to see it twice.
-                        let n = at.key.len() - 4;
-                        at.key[n..].fill(if *back { 0 } else { 255 });
-                    }
-                    let mut p = match (at.begun, *back) {
-                        (false, false) => t.seek(lo),
-                        (false, true) => t.seek_back(hi),
-                        (true, false) => {
-                            at.key.push(0); // just past the last key
-                            t.seek(&at.key)
-                        }
-                        (true, true) => t.seek_back(&at.key),
-                    };
-                    at.begun = true;
+                    let mut p = At::place((&mut at.key, &mut at.begun, &mut at.again), d, ix, (lo, hi), *back);
                     let step = |p| if *back { t.prev(p) } else { t.next(p) };
                     // the last of a group is known without looking only where the filter leaves none out
                     let mut leap = self.leap.as_mut().filter(|l| l.pays() && !ix.multikey && !ix.cut && (!l.last || matches!(m, M::True) || ix.implies(m, lo, hi)));
@@ -777,8 +816,14 @@ impl Scan {
                             }
                             let off = if off == 0 { d.ids.off(rid).unwrap() } else { off };
                             if rid > 0 && self.tries < TRIES && !log.there(off) {
-                                let next = std::iter::successors(Some(here), |p| Some(step(*p)).filter(|p| *p != stop && *p != Pos::END));
-                                if Scan::lacks(&mut self.ahead, &mut self.tries, d, log, next.map(|p| t.rid_at(p)), run) {
+                                let on = |from: Pos, stop: Pos| {
+                                    let there = move |p: &Pos| *p != stop && *p != Pos::END;
+                                    std::iter::successors(Some(from).filter(there), move |p| Some(step(*p)).filter(there))
+                                };
+                                // the ranges after this one, too: those of a list of values have few documents each, or none
+                                let rest = (at.n + 1..if *skip > 0 { 0 } else { ranges.len() }).take(MANY).map(|n| &ranges[if *back { ranges.len() - 1 - n } else { n }]);
+                                let rest = rest.filter(|(lo, hi)| lo < hi).flat_map(|(lo, hi)| if *back { on(t.seek_back(hi), t.seek_back(lo)) } else { on(t.seek(lo), t.seek(hi)) });
+                                if Scan::lacks(&mut self.ahead, &mut self.tries, d, log, on(here, stop).chain(rest).map(|p| t.rid_at(p)), run) {
                                     t.read(here, &mut at.key);
                                     at.before(rid, *back);
                                     return Ok(true);
@@ -2055,6 +2100,10 @@ impl Cursor {
             let same = *ver == Some(d.ver);
             let index = (q.asks & crate::meta::INDEX != 0 && q.filter.near().is_none()).then(|| scan.access.clone());
             let (q, met) = (&*q, index.as_ref().map(|a| (&*d, &a[..])));
+            // under one lock
+            const PASSED: i64 = 8 * CHUNK;
+            let passed = if *skip > 0 && list.is_none() && run.view.is_none() { scan.pass_over(&d, &q.filter, PASSED.min(*skip), run) } else { 0 };
+            *skip -= passed;
             let most = if *left > 0 { left.saturating_add(*skip).min(MANY as i64) as usize } else { MANY };
             // `shown`: what the caller gets of the document
             let mut take = |rid: u32, doc: &[u8], shown: &[u8], run: &mut Run| -> Res<bool> {
@@ -2114,7 +2163,7 @@ impl Cursor {
                         break;
                     }
                 }
-            } else {
+            } else if passed < PASSED {
                 scan.dry = false;
                 go = scan.step(&c, &d, &db.log, m, run, &mut |rid, doc, run| take(rid, doc, doc, run))? && !scan.dry;
                 if go && scan.done {
@@ -2392,6 +2441,18 @@ pub fn single_id(m: &M) -> Option<El<'_>> {
         M::Path(p, P::Cmp(Cmp::Eq, v)) if p.s == "_id" && !matches!(v.t, ARRAY | REGEX) => Some(v.el()),
         _ => None,
     })
+}
+/// Before a list of changes to documents by _id: has the next ones in memory, which are read from the disk together.
+pub fn soon<'a>(db: &Db, ns: &str, ids: impl Iterator<Item = El<'a>>, run: &mut Run) -> Res<()> {
+    if !db.log.is_cold() || run.view.is_some() {
+        return Ok(());
+    }
+    // what is wrong with it, the changes themselves find out
+    let Ok(Some(c)) = db.coll(ns) else { return Ok(()) };
+    let Ok(d) = c.look() else { return Ok(()) };
+    ids.for_each(|id| _ = d.lacks_id(&db.log, &id, &mut run.cold));
+    drop(d);
+    if run.cold.is_empty() { Ok(()) } else { run.fetch() }
 }
 /// Before a long change locks the collection for its next records: has them in memory, so that nobody has to wait for the disk
 /// too. The first `ready` are known to be.

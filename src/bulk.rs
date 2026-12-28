@@ -2,7 +2,7 @@
 use crate::bson::*;
 use crate::cmd::{self, Cx, Kind, Names};
 use crate::err::*;
-use crate::exec::MOVED;
+use crate::exec::{self, MOVED};
 use crate::rights::On;
 use crate::router;
 use crate::shape;
@@ -155,6 +155,8 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let ordered = cx.ordered();
     let mut all = Results { list: vec![], errors_only: opt_bool(cx.body, "errorsOnly", false), silent: cx.silent(), alone: false, failed: 0, inserted: 0, matched: 0, modified: 0, upserted: 0, deleted: 0, concern: None };
+    // up to where the documents of each collection have been asked for
+    let mut soon = vec![0; names.len()];
     let mut i = 0;
     let profiled = cx.srv.db.profiling.load(Relaxed) && !router::on();
     while i < many && !(ordered && all.failed > 0) {
@@ -180,6 +182,11 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             all.add(does, i, 0, 0, None, Err(e))?;
             i += 1;
             continue;
+        }
+        if does != Does::Insert && i >= soon[at] {
+            soon[at] = i + exec::MANY;
+            let next = ops[i..].iter().take(exec::MANY).filter(|x| x.0 != Does::Insert && x.1 == at);
+            exec::soon(&cx.srv.db, ns, next.filter_map(|x| cmd::its_id(opt_doc(x.2, "filter"))), &mut cx.run)?;
         }
         match does {
             Does::Update | Does::Delete if router::on() => i += route(cx, ns, &ops[i..], i, &mut all)?,
