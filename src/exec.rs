@@ -770,6 +770,8 @@ impl Scan {
                     let seek = seek.as_ref().filter(|s| leap.is_none() && !ix.cut && s.iter().flatten().all(|t| ix.single(t.0)));
                     let pass = &mut self.pass;
                     pass.on &= seek.is_some();
+                    // (an array that came after planning has made no `seen`)
+                    let notes = ix.multikey && self.seen.is_some();
                     if !*covered && on_key.is_none() && !keys && leap.is_none() && !pass.on {
                         // only the documents count: the keys in between need not be read
                         let empty = lo >= hi;
@@ -820,7 +822,7 @@ impl Scan {
                                 continue;
                             }
                             // the keys of a long array lead here again and again: reading it each time would take time by the square of its length
-                            if self.read.has(rid) {
+                            if notes && self.read.has(rid) {
                                 self.tries = 0;
                                 i += 1;
                                 run.keys += 1;
@@ -854,7 +856,7 @@ impl Scan {
                             let doc = log.rec(off).data;
                             let hit = if exact { just.check(doc)? } else { just.matches(doc) };
                             work::check()?;
-                            if ix.multikey && self.seen.is_some() {
+                            if notes {
                                 self.read.note(rid, doc);
                             }
                             let go = !hit || self.seen.as_mut().is_some_and(|s| !s.insert(rid)) || f(rid, doc, run)?;
@@ -955,7 +957,7 @@ impl Scan {
                             continue;
                         }
                         // as above
-                        let known = !*covered && self.read.has(rid);
+                        let known = notes && !*covered && self.read.has(rid);
                         let (mut go, mut untold) = (true, false);
                         let read = parts.as_ref().map_or(Entry::Unknown, |p| p.read(ix, &buf[..buf.len() - 4], &mut || d.doc(log, rid).unwrap(), &mut fake));
                         if read == Entry::Out {
@@ -1012,7 +1014,7 @@ impl Scan {
                             run.docs += 1;
                             let doc = d.doc(log, rid).unwrap();
                             go = give(rid, doc, run, &mut self.seen, Some((ix, &buf[..buf.len() - 4])))?;
-                            if ix.multikey && self.seen.is_some() {
+                            if notes {
                                 self.read.note(rid, doc);
                             }
                         }
