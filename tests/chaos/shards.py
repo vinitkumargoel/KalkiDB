@@ -13,7 +13,7 @@ from pymongo.errors import BulkWriteError, PyMongoError
 from pymongo.read_concern import ReadConcern
 
 import load
-from tests import test
+from tests import chunk_of, other, test
 
 NAMES = {"app.ranged": {"k": 1}, "app.hashed": {"_id": "hashed"}}
 KEYS = 600  # each writer owns every WRITERS-th of them, so it knows what must be there
@@ -122,7 +122,7 @@ class Pieces:
             k = R.choice(all_)
             kind = "split" if len(all_) < 5 else R.choice(["move", "move", "move", "split", "join"] if len(all_) < 14 else ["move", "join"])
             if kind == "move":
-                c.admin.command({"moveChunk": name, "bounds": [k["min"], k["max"]], "to": "shard1" if k["shard"] == "shard0" else "shard0"})
+                c.admin.command({"moveChunk": name, "bounds": [k["min"], k["max"]], "to": other(k["shard"])})
             elif kind == "split":
                 c.admin.command({"split": name, "bounds": [k["min"], k["max"]]})
             else:
@@ -219,7 +219,7 @@ def a_deep_skip_takes_few_round_trips(cx):
         cx.note.append(f"{n} getMores")
         if len(set(got)) != 10 or sort and got != list(range(10000, 10010)):
             bad.append(f"sort {sort}, skip 10000: {got}")
-        if not os.path.isdir(cx.binary) and not 0 < n <= 30:  # 98 when each batch has 101 documents
+        if not cx.real and not 0 < n <= 30:  # 98 when each batch has 101 documents
             bad.append(f"sort {sort}, skip 10000: {n} getMores")
     for d in on:
         d.command("profile", 0)
@@ -325,7 +325,7 @@ def an_update_that_brings_what_to_add(cx):
 @test("Sharding")
 def merges_with_a_pipeline_go_in_batches(cx):
     """$merge with a pipeline sends the shards many documents at once, and each finds what it would find alone: those before it with the same key too, and none where only what is there may change."""
-    rs, bad, real = cx.sharded(), [], os.path.isdir(cx.binary)
+    rs, bad, real = cx.sharded(), [], cx.real
     c = rs.client()
     app = c.app
     two_shards(rs, c, "app.k")
@@ -401,7 +401,7 @@ def merges_that_add_while_pieces_move(cx):
         while not stop.is_set():
             on = c.config.chunks.find_one({"min": {"k": 0}})["shard"]
             try:
-                rs.admin({"moveChunk": "app.sum", "find": {"k": 1}, "to": "shard1" if on == "shard0" else "shard0"})
+                rs.admin({"moveChunk": "app.sum", "find": {"k": 1}, "to": other(on)})
                 count["moves"] += 1
             except PyMongoError as e:
                 if getattr(e, "code", None) not in RACES:
@@ -480,7 +480,7 @@ def writes_repeated_after_their_piece_moved(cx):
         want = list(c.app.r.find({"k": {"$gte": at}}).sort("k"))
         for _ in range(turn + 1):
             on = c.config.chunks.find_one({"min": {"k": 0}})["shard"]
-            rs.admin({"moveChunk": "app.r", "find": {"k": 1}, "to": "shard1" if on == "shard0" else "shard0", "_waitForDelete": True})
+            rs.admin({"moveChunk": "app.r", "find": {"k": 1}, "to": other(on), "_waitForDelete": True})
         for k, cmd in cmds.items():
             r = rs.routers[1].raw(cmd, "app")
             if (r := {p: r.get(p) for p in parts}) != first[k]:
@@ -648,8 +648,8 @@ def a_router_goes_by_the_collections_own_collation(cx):
         if sharded:
             rs.admin({"shardCollection": f"app.{name}", "key": {"k": 1}, **({"collation": simple} if how else {})})
             rs.admin({"split": f"app.{name}", "middle": {"k": 0}})
-            on = c.config.chunks.find_one({"uuid": c.config.collections.find_one({"_id": f"app.{name}"})["uuid"], "min": {"k": 0}})["shard"]
-            rs.admin({"moveChunk": f"app.{name}", "find": {"k": 1}, "to": "shard1" if on == "shard0" else "shard0"})
+            on = chunk_of(c, f"app.{name}", {"k": 0})["shard"]
+            rs.admin({"moveChunk": f"app.{name}", "find": {"k": 1}, "to": other(on)})
         if docs:
             db[name].insert_many(docs)
 
@@ -740,8 +740,8 @@ def a_router_goes_by_the_collections_own_collation(cx):
     db.command({"create": "g", "collation": en})
     rs.admin({"shardCollection": "app.g", "key": {"k": 1}, "collation": simple})
     rs.admin({"split": "app.g", "middle": {"k": "a"}})
-    on = c.config.chunks.find_one({"uuid": c.config.collections.find_one({"_id": "app.g"})["uuid"], "min": {"k": "a"}})["shard"]
-    rs.admin({"moveChunk": "app.g", "find": {"k": "a"}, "to": "shard1" if on == "shard0" else "shard0"})
+    on = chunk_of(c, "app.g", {"k": "a"})["shard"]
+    rs.admin({"moveChunk": "app.g", "find": {"k": "a"}, "to": other(on)})
 
     def texts():
         db.g.delete_many({})
@@ -811,12 +811,12 @@ def a_router_goes_by_the_collections_own_collation(cx):
     # another shard key, another name
     rs.admin({"reshardCollection": "app.s", "key": {"n": 1}, "numInitialChunks": 1})
     rs.admin({"split": "app.s", "middle": {"n": 5}})
-    on = c.config.chunks.find_one({"uuid": c.config.collections.find_one({"_id": "app.s"})["uuid"], "min": {"n": 5}})["shard"]
-    rs.admin({"moveChunk": "app.s", "find": {"n": 5}, "to": "shard1" if on == "shard0" else "shard0", "_waitForDelete": True})
+    on = chunk_of(c, "app.s", {"n": 5})["shard"]
+    rs.admin({"moveChunk": "app.s", "find": {"n": 5}, "to": other(on), "_waitForDelete": True})
     same("after another shard key", [d["_id"] for d in db.s.find().sort([("v", 1), ("_id", 1)])], [2, 6, 1, 5, 4, 8, 3, 7])
     rs.admin({"renameCollection": "app.s", "to": "app.r"})
     same("after another name", [d["_id"] for d in db.r.find().sort([("v", 1), ("_id", 1)])], [2, 6, 1, 5, 4, 8, 3, 7])
-    if not os.path.isdir(cx.binary):
+    if not cx.real:
         # earlier versions kept what shardCollection was told, which had to be "simple"
         rs.sets[2].primary().client().config.collections.update_one({"_id": "app.r"}, {"$set": {"defaultCollation": simple}})
         second.admin.command("flushRouterConfig")
@@ -941,7 +941,7 @@ def reads_go_to_members_with_the_tags_asked_for(cx):
 @test("Sharding")
 def reads_go_around_members_that_do_not_answer(cx):
     """Secondaries of a shard freeze or are killed: reads through routers go on elsewhere, and only the first may wait for them."""
-    rs, bad, real = cx.sharded(members=3, extra=[{}, *[{"votes": 0, "priority": 0}] * 2]), [], os.path.isdir(cx.binary)
+    rs, bad, real = cx.sharded(members=3, extra=[{}, *[{"votes": 0, "priority": 0}] * 2]), [], cx.real
     rs.spread("app.near")
     c = rs.client(w="majority")
     c.app.near.insert_many([{"_id": i} for i in range(100)])
@@ -1018,14 +1018,14 @@ def reads_go_around_members_that_do_not_answer(cx):
 def graph_lookups_that_ask_the_same_again(cx):
     """Many documents of a $graphLookup at a router start from the same links, or come to them. The shards are asked once for each list of links and batch, and every document reaches what it would reach alone, in the same order."""
     from bson import Regex
-    rs, bad, real = cx.sharded(), [], os.path.isdir(cx.binary)
+    rs, bad, real = cx.sharded(), [], cx.real
     c = rs.client()
     app = c.app
     rs.spread("app.c")
     for n in ("app.g", "app.big"):  # whoever has one of the links up to 9 is on one shard, the others on the other
         rs.admin({"shardCollection": n, "key": {"k": 1}})
         rs.admin({"split": n, "middle": {"k": 10}})
-        rs.admin({"moveChunk": n, "find": {"k": 10}, "to": "shard1" if c.config.chunks.find_one({"uuid": c.config.collections.find_one({"_id": n})["uuid"], "min": {"k": 10}})["shard"] == "shard0" else "shard0"})
+        rs.admin({"moveChunk": n, "find": {"k": 10}, "to": other(chunk_of(c, n, {"k": 10})["shard"])})
     kinds = [1, 1.0, Int64(1), Decimal128("1"), "a", "A", None, [], [1], [2, 1], [1, 2], [None], [None, 1], ["A", 3], {"a": 1}, {"a": 1.0}, True, *(["c", "d"] if real else [Regex("a"), [[1]]])]  # (what MongoDB finds for the last two depends on what it has looked for before)
     app.c.insert_many([{"_id": i, "five": i % 5, "own": i, "leaf": 10 + i % 5, **({"any": kinds[i % 20]} if i % 20 < 19 else {})} for i in range(60)])
     # 0..9 lead to their double and one more, and the leaves lead back to where all began
@@ -1095,11 +1095,11 @@ def graph_lookups_that_ask_the_same_again(cx):
 @test("Sharding")
 def repeats_whose_search_goes_wrong(cx):
     """A write for one document that does not name the shard key is repeated. Meanwhile the search for it would fail, or find another document. It is done once, and the answers that follow belong to their questions."""
-    rs, bad, real = cx.sharded(), [], os.path.isdir(cx.binary)
+    rs, bad, real = cx.sharded(), [], cx.real
     c = rs.client()
     rs.admin({"shardCollection": "app.o", "key": {"k": 1}})
     rs.admin({"split": "app.o", "middle": {"k": 0}})
-    rs.admin({"moveChunk": "app.o", "find": {"k": 1}, "to": "shard1" if c.config.chunks.find_one({"min": {"k": 0}})["shard"] == "shard0" else "shard0"})
+    rs.admin({"moveChunk": "app.o", "find": {"k": 1}, "to": other(c.config.chunks.find_one({"min": {"k": 0}})["shard"])})
     done = {"$set": {"g": "done"}, "$inc": {"n": 1}}
     cmds = {
         "update": lambda q: {"update": "o", "updates": [{"q": q, "u": done}]},
@@ -1147,13 +1147,13 @@ def repeats_whose_search_goes_wrong(cx):
 @test("Sharding")
 def lookups_that_ask_the_same_again(cx):
     """Many documents of a $lookup at a router have the same key. The shards are asked once for each key and batch, and every document finds what it would find alone."""
-    rs, bad, real = cx.sharded(), [], os.path.isdir(cx.binary)
+    rs, bad, real = cx.sharded(), [], cx.real
     c = rs.client()
     app = c.app
     rs.spread("app.c", "app.many")
     rs.admin({"shardCollection": "app.o", "key": {"k": 1}})
     rs.admin({"split": "app.o", "middle": {"k": 3}})
-    rs.admin({"moveChunk": "app.o", "find": {"k": 3}, "to": "shard1" if c.config.chunks.find_one({"min": {"k": 3}})["shard"] == "shard0" else "shard0"})
+    rs.admin({"moveChunk": "app.o", "find": {"k": 3}, "to": other(c.config.chunks.find_one({"min": {"k": 3}})["shard"])})
     kinds = [1, 1.0, Int64(1), Decimal128("1"), Decimal128("1.0"), "1", True, None, [], [1], [1, 2], [2, 1], [[1]], {"a": 1}, {"a": 1.0}, {"b": 1}]
     app.c.insert_many([{"_id": i, "k": i % 5, "two": i % 2, **({"any": kinds[i % 17]} if i % 17 < 16 else {})} for i in range(68)])
     app.many.insert_many([{"_id": i, "k": 0} for i in range(1000)])
@@ -1478,8 +1478,8 @@ def a_positional_projection_over_several_shards(cx):
         c.app[name].create_index("k", collation={"locale": "simple"})
         rs.admin({"shardCollection": f"app.{name}", "key": {"k": 1}, **({"collation": {"locale": "simple"}} if o else {})})
         rs.admin({"split": f"app.{name}", "middle": {"k": 0}})
-        on = c.config.chunks.find_one({"min": {"k": 0}, "uuid": c.config.collections.find_one({"_id": f"app.{name}"})["uuid"]})["shard"]
-        rs.admin({"moveChunk": f"app.{name}", "find": {"k": 1}, "to": "shard1" if on == "shard0" else "shard0", "_waitForDelete": True})
+        on = chunk_of(c, f"app.{name}", {"k": 0})["shard"]
+        rs.admin({"moveChunk": f"app.{name}", "find": {"k": 1}, "to": other(on), "_waitForDelete": True})
     c.app.create_collection("cn", collation=ci)
     doc = lambda i: {"_id": i, "k": i if i % 2 else -i - 1, "u": i * 37 % 60, "arr": [i % 4, 9, i % 3], "e": [{"x": i % 3, "y": 0}, {"x": 2, "y": i % 5}, {"x": i % 4, "y": 7}],
                      "d": {"l": [1, i % 5, 3]}, "w": ["a", "BC"[i % 2], "c"], "t": "word " * (i % 3 + 1), "at": [i, 0]}
@@ -1538,15 +1538,6 @@ def a_positional_projection_over_several_shards(cx):
             if (value := got(lambda: c.app.command(dict(cmd), session=s)["value"])) != {"_id": 9, "arr": [9]}:
                 bad.append(f"findAndModify with a new shard key, {turn}: {str(value)[:200]}")
     return bad
-
-
-def other(shard):
-    return "shard1" if shard == "shard0" else "shard0"
-
-
-def chunk_of(c, ns, low):
-    """The piece of this collection that starts at `low`."""
-    return c.config.chunks.find_one({"uuid": c.config.collections.find_one({"_id": ns})["uuid"], "min": low})
 
 
 def two_shards(rs, c, name):
@@ -1627,7 +1618,7 @@ def a_large_ordered_insert_costs_its_router_little(cx):
     cx.note.append(f"the router worked {took:.1f} s")
     bad = [f"{count} documents, {n + 1} were inserted"] if count != n + 1 else []
     # 2 to 3 s on 4 busy cores, about 18 s when the list of what is left is rebuilt after each command
-    if not os.path.isdir(cx.binary) and took > 8:
+    if not cx.real and took > 8:
         bad.append(f"the router worked {took:.1f} s for an ordered insert of {n} documents")
     return bad
 
@@ -1660,7 +1651,7 @@ def batches_while_pieces_move(cx):
     while time.time() < end and not bad:
         on = c.config.chunks.find_one({"min": {"k": 0}})["shard"]
         try:
-            rs.admin({"moveChunk": "app.m", "find": {"k": 1}, "to": "shard1" if on == "shard0" else "shard0"})
+            rs.admin({"moveChunk": "app.m", "find": {"k": 1}, "to": other(on)})
             moves += 1
         except PyMongoError as e:
             if getattr(e, "code", None) not in RACES:

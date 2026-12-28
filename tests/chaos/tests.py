@@ -23,6 +23,11 @@ class Cx:
     def __init__(self, binary, seed, seconds):
         self.binary, self.R, self.seed, self.seconds, self.open, self.note = binary, random.Random(seed), seed, seconds, [], []
 
+    @property
+    def real(self):
+        """Is the program under test MongoDB itself, given as the folder with its files?"""
+        return os.path.isdir(self.binary)
+
     def set(self, n=3, **o):
         r = ReplicaSet(self.binary, n, name=f"set{len(self.open)}", **o)
         self.open.append(r)
@@ -114,6 +119,28 @@ def structure_changes_among_transactions(cx):
     return cx.storm(cx.set(1), ddl, watch=3)
 
 
+# ---- the disk of the first server gives trouble
+def fail_disk(cx, rs):
+    """Flushes fail for a while; then the server is killed and starts again on the disk as it is."""
+    s = rs.servers[0]
+    s.disk.fail()
+    time.sleep(cx.R.uniform(0.1, 1.5))
+    s.kill()
+    s.disk.remount()
+    s.start()
+
+
+def fill_disk(cx, rs):
+    """No space for a while. The server is started again if that stopped it."""
+    s = rs.servers[0]
+    name = full(s.disk.path)
+    time.sleep(cx.R.uniform(1, 3))
+    os.remove(name)
+    time.sleep(0.3)
+    if not s.up:
+        s.start()
+
+
 # ---- a server without a replica set: confirmed with j: true means it is on the disk
 SETS_ONLY = ("lists", "exact_read", "transfer", "audit", "ticket", "claim", "causal", "old_snapshot")
 SAFE = "Read and write concerns"
@@ -139,32 +166,17 @@ def alone_power_cut(cx):
 
 @test(SAFE)
 def alone_failing_disk(cx):
-    def trouble(rs):
-        s = rs.servers[0]
-        s.disk.fail()
-        time.sleep(cx.R.uniform(0.1, 1.5))
-        s.kill()
-        s.disk.remount()
-        s.start()
-    return cx.storm(cx.alone(disk_mb=2500), trouble, without=SETS_ONLY, disk=True)
+    return cx.storm(cx.alone(disk_mb=2500), lambda rs: fail_disk(cx, rs), without=SETS_ONLY, disk=True)
 
 
 @test(SAFE)
 def alone_full_disk(cx):
-    def trouble(rs):
-        s = rs.servers[0]
-        name = full(s.disk.path)
-        time.sleep(cx.R.uniform(1, 3))
-        os.remove(name)
-        time.sleep(0.3)
-        if not s.up:
-            s.start()
-    return cx.storm(cx.alone(disk_mb=1400), trouble, without=SETS_ONLY, disk=True)
+    return cx.storm(cx.alone(disk_mb=1400), lambda rs: fill_disk(cx, rs), without=SETS_ONLY, disk=True)
 
 
 # ---- one server dies
-def kill_one(rs, among=None):
-    s = among or rs.servers[0]
+def kill_one(rs):
+    s = rs.servers[0]
     s.kill()
     s.start()
 
@@ -199,32 +211,13 @@ def killed_while_starting(cx):
 @test("Transactions")
 def failing_disk(cx):
     """Flushes fail from one moment on. Nothing may be confirmed after that, and nothing confirmed before may be missing."""
-    rs = cx.set(1, disk_mb=2500)
-
-    def trouble(rs):
-        s = rs.servers[0]
-        s.disk.fail()
-        time.sleep(cx.R.uniform(0.1, 1.5))
-        s.kill()
-        s.disk.remount()
-        s.start()
-    return cx.storm(rs, trouble, every=(0.5, 2), disk=True)
+    return cx.storm(cx.set(1, disk_mb=2500), lambda rs: fail_disk(cx, rs), every=(0.5, 2), disk=True)
 
 
 @test("Transactions")
 def full_disk(cx):
     """No space for a while. Writes are refused, confirmed ones stay, and work goes on once there is space (after a restart if it stopped)."""
-    rs = cx.set(1, disk_mb=1400)
-
-    def trouble(rs):
-        s = rs.servers[0]
-        name = full(s.disk.path)
-        time.sleep(cx.R.uniform(1, 3))
-        os.remove(name)
-        time.sleep(0.3)
-        if not s.up:
-            s.start()
-    return cx.storm(rs, trouble, every=(0.5, 2), disk=True)
+    return cx.storm(cx.set(1, disk_mb=1400), lambda rs: fill_disk(cx, rs), every=(0.5, 2), disk=True)
 
 
 @test("Transactions")
@@ -235,7 +228,6 @@ def big_transactions_and_power_cuts(cx):
     errors = []
     c = rs.client(w="majority", socketTimeoutMS=15000, retryWrites=False)
     c.app.create_collection("big")
-    import threading
     end, n = time.time() + cx.seconds * 2, 0
     while time.time() < end:
         n += 1
@@ -467,7 +459,6 @@ def rolled_back(cx, crash=False):
     want = {i: 0 for i in range(50)} | {5: 2, 200: 2}
     for s in rs.servers:
         d = s.client(readPreference="secondaryPreferred").app
-        c.app.big.find_one()
         got = {x["_id"]: x["v"] for x in d.c.find()}
         if got != want:
             bad.append(f"{s.name} after the rollback: {dict(list(set(got.items()) ^ set(want.items()))[:6])}")
@@ -1056,7 +1047,7 @@ def a_short_wait_does_not_end_work(cx):
 def the_last_event_of_two_shards(cx):
     """Both shards of an idle cluster have their last event at the same cluster time. A stream over them must give both at once, and not ask the shards without end."""
     from shards import two_shards
-    theirs = os.path.isdir(cx.binary)
+    theirs = cx.real
     rs, bad = cx.sharded(args=["--setParameter", "periodicNoopIntervalSecs=1"] if theirs else []), []
     c = rs.client()
     two_shards(rs, c, "app.s")
@@ -1195,13 +1186,22 @@ def writes_wait_for_transactions(cx):
 
 
 # ---- transactions over several shards
+def other(shard):
+    return "shard1" if shard == "shard0" else "shard0"
+
+
+def chunk_of(c, ns, low):
+    """The piece of this collection that starts at `low`."""
+    return c.config.chunks.find_one({"uuid": c.config.collections.find_one({"_id": ns})["uuid"], "min": low})
+
+
 def move(cx, rs):
     """Moves a random piece of a collection to the other shard."""
     try:
         c = rs.routers[0].client()
         n = cx.R.choice(load.LISTS + ["app.bank", "other.ledger"])
         k = cx.R.choice(list(c.config.chunks.find({"uuid": c.config.collections.find_one({"_id": n})["uuid"]})))
-        rs.admin({"moveChunk": n, "bounds": [k["min"], k["max"]], "to": "shard1" if k["shard"] == "shard0" else "shard0"})
+        rs.admin({"moveChunk": n, "bounds": [k["min"], k["max"]], "to": other(k["shard"])})
         cx.moved = getattr(cx, "moved", 0) + 1
     except PyMongoError as e:
         if getattr(e, "code", None) not in load.TROUBLE | {None, 96, 117, 46, 63, 13388, 150, 70, 133, 236, 334}:
@@ -1222,7 +1222,7 @@ def updates_get_their_documents_together(cx):
         rs.admin({"shardCollection": n, "key": {"k": 1}, **o})
         rs.admin({"split": n, "middle": {"k": k}})
         at = c.config.chunks.find_one({"uuid": c.config.collections.find_one({"_id": n})["uuid"]})["shard"]
-        rs.admin({"moveChunk": n, "find": {"k": k}, "to": "shard1" if at == "shard0" else "shard0"})
+        rs.admin({"moveChunk": n, "find": {"k": k}, "to": other(at)})
     c.app.s.insert_many([{"_id": i, "k": i, "p": "x" * (300_000 if abs(i) > 250 else 10)} for i in range(-325, 325)])
     c.app.t.insert_many([{"_id": i % 50, "k": i, "own": i} for i in range(-50, 50)] + [{"_id": "big", "k": 7, "p": "x" * 3_000_000}])
     c.app.gone.insert_many([{"_id": i, "k": i} for i in range(-20, 20)])
@@ -1243,7 +1243,7 @@ def updates_get_their_documents_together(cx):
     [d.command("profile", 0) for d in on]
     finds = sum(d.system.profile.count_documents({"op": {"$in": ["query", "command"]}, "ns": "app.s"}) for d in on)
     cx.note.append(f"{finds} questions for {len(got) - 1} events")
-    if len(got) != 501 or not os.path.isdir(cx.binary) and finds > 30:
+    if len(got) != 501 or not cx.real and finds > 30:
         bad.append(cx.note[-1])
 
     since = now()
@@ -1298,76 +1298,6 @@ def updates_get_their_documents_together(cx):
     stop.set()
     t.join()
     return bad
-
-
-# ---- waiting for transactions
-@test("Transactions")
-def writes_wait_for_transactions(cx):
-    """Writes that have changed something already come upon what a transaction holds. The command that ends the transaction must get
-    through at once, on whatever connection, and also when hundreds wait."""
-    rs = cx.set(1)
-    each = 20
-    cs = [rs.client(maxPoolSize=1) for _ in range(2 * each)]
-    cs[0].app.w.insert_many([{"_id": i, "v": 0} for i in range(each * 10)])
-    for c in cs:
-        c.admin.command("ping")
-    bad, end = [], time.time() + cx.seconds
-    kinds = itertools.cycle(["insert", "many", "several", "crowd"])
-    want = 0
-    while time.time() < end and not bad:
-        kind, open_ = next(kinds), []
-        for i in range(each):
-            s = cs[i].start_session()
-            s.start_transaction()
-            cs[i].app.w.insert_one({"_id": f"{kind}{i}"}, session=s)
-            cs[i].app.w.update_one({"_id": i * 10 + 5}, {"$inc": {"v": 1}}, session=s)
-            open_.append(s)
-            want += 1
-
-        def go(i):
-            c = cs[each + i % each] if kind != "crowd" else rs.client(maxPoolSize=1)
-            try:
-                if kind == "insert":
-                    c.app.w.insert_many([{"_id": f"before{i}"}, {"_id": f"{kind}{i}"}])
-                elif kind == "many":
-                    c.app.w.update_many({"_id": {"$gte": i * 10, "$lt": i * 10 + 10}}, {"$inc": {"v": 1}})
-                elif kind == "several":
-                    c.app.command({"update": "w", "updates": [{"q": {"_id": i * 10 + k}, "u": {"$inc": {"v": 1}}} for k in (4, 5)]})
-                else:
-                    c.app.w.update_one({"_id": 5}, {"$inc": {"v": 1}})
-                    c.close()
-            except pymongo.errors.BulkWriteError as e:
-                if kind != "insert" or e.details["writeErrors"][0]["code"] != 11000:
-                    bad.append(f"{kind}: {e}")
-        n = 200 if kind == "crowd" else each
-        want += {"insert": 0, "many": each * 10, "several": each * 2, "crowd": n}[kind]
-        ts = [threading.Thread(target=go, args=(i,)) for i in range(n)]
-        [t.start() for t in ts]
-        time.sleep(0.4)
-        t0 = time.time()
-        # reads all, so that it needs a thread of its own
-        list(cs[0].app.w.aggregate([{"$lookup": {"from": "w", "localField": "no", "foreignField": "none", "as": "a"}}, {"$count": "n"}], session=open_[0]))
-        [s.commit_transaction() for s in open_]
-        [t.join() for t in ts]
-        if time.time() - t0 > 10:
-            bad.append(f"{kind}: {time.time() - t0:.0f} s until all could go on")
-        cs[0].app.w.delete_many({"_id": {"$type": "string"}})
-    got = sum(d["v"] for d in cs[0].app.w.find())
-    return bad + ([f"counted {got}, not {want}"] if got != want and not bad else [])
-
-
-# ---- transactions over several shards
-def move(cx, rs):
-    """Moves a random piece of a collection to the other shard."""
-    try:
-        c = rs.routers[0].client()
-        n = cx.R.choice(load.LISTS + ["app.bank", "other.ledger"])
-        k = cx.R.choice(list(c.config.chunks.find({"uuid": c.config.collections.find_one({"_id": n})["uuid"]})))
-        rs.admin({"moveChunk": n, "bounds": [k["min"], k["max"]], "to": "shard1" if k["shard"] == "shard0" else "shard0"})
-        cx.moved = getattr(cx, "moved", 0) + 1
-    except PyMongoError as e:
-        if getattr(e, "code", None) not in load.TROUBLE | {None, 96, 117, 46, 63, 13388, 150, 70, 133, 236, 334}:
-            raise
 
 
 @test("Sharding")
