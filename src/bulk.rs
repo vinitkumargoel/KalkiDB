@@ -9,6 +9,7 @@ use crate::shape;
 use crate::status::{self, Event};
 use crate::store::{USED, valid_db};
 use crate::update::Update;
+use crate::work;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
@@ -131,6 +132,7 @@ impl Results {
 
 pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (docs, many) = cx.docs("ops")?;
+    work::listed(many, cmd::LIST, cmd::LONG_LIST)?;
     let mut ops = Vec::with_capacity(many);
     for s in docs {
         ops.push(read(s)?);
@@ -148,7 +150,7 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     rights(cx, &ops, &names)?;
     // after the first change a command has to stay on its thread
     let quick = |x: &Op| x.0 == Does::Insert || !opt_bool(x.2, "multi", false) && cmd::by_id(opt_doc(x.2, "filter"));
-    if many > 1000 || many > 1 && !ops.iter().all(quick) {
+    if many > 1 && !ops.iter().all(quick) {
         cx.run.heavy()?;
     }
     let ordered = cx.ordered();
