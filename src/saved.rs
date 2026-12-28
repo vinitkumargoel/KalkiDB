@@ -17,6 +17,7 @@ use crate::bson::*;
 use crate::btree::Loader;
 use crate::index::{Def, Index};
 use crate::log::{Log, Point, Points};
+use crate::odd::Odd;
 use crate::spec::Kind;
 use crate::store::{Coll, Data, Db};
 use std::collections::HashMap;
@@ -193,7 +194,8 @@ fn write(c: &Coll, log: &Log, to: &Path, busy: bool) -> io::Result<Option<Kept>>
     }
     Ok(Some(Kept { mark: Some(mark), seq: end.seq, defs, at: Some(Instant::now()) }))
 }
-/// What an index knows about its keys besides them. It only ever learns more, so this is true of all keys copied before.
+/// What an index knows about its keys besides them. This is true of all keys copied before, but for those of documents that have changed
+/// meanwhile, and a start does not believe these.
 fn flags(i: &Index) -> Vec<u8> {
     let mut o = vec![];
     let d = o.begin();
@@ -202,6 +204,7 @@ fn flags(i: &Index) -> Vec<u8> {
     o.raw(ARRAY, b"arrays", &V::array(i.arrays.iter().map(|a| V::i64(*a as i64))).b);
     o.raw(ARRAY, b"seen", &V::array(i.seen.iter().map(|s| V::i64(s.load(Relaxed) as i64))).b);
     o.raw(ARRAY, b"paths", &V::array(i.paths.iter().map(|p| V::str(p))).b);
+    i.odd.write(&mut o);
     o.end(d);
     o
 }
@@ -374,7 +377,7 @@ impl Found {
                 }
                 b'F' => {
                     if let Some((i, l, bad)) = now.take()
-                        && let Some(x) = finish(d, log, &defs[i], l, bad, good.n + changed.len(), validate(&f.b[1..]).map_err(|_| DAMAGED)?, changed)?
+                        && let Some(x) = finish(d, log, &defs[i], l, bad, good.n + changed.len(), validate(&f.b[1..]).map_err(|_| DAMAGED)?, good, changed)?
                     {
                         all.insert(i, x);
                     }
@@ -392,7 +395,7 @@ impl Found {
     }
 }
 /// Completes a loaded index. None: it has to be built, as most of it has changed.
-fn finish(d: &Data, log: &Log, def: &Def, l: Loader, bad: Vec<Vec<u8>>, docs: usize, flags: &[u8], changed: &[u32]) -> Result<Option<Index>, &'static str> {
+fn finish(d: &Data, log: &Log, def: &Def, l: Loader, bad: Vec<Vec<u8>>, docs: usize, flags: &[u8], good: &Good, changed: &[u32]) -> Result<Option<Index>, &'static str> {
     const ODD: &str = "an index does not say what it must";
     let mut i = Index::new(Def::parse(&def.to_doc()).map_err(|_| ODD)?);
     i.tree = l.done();
@@ -410,6 +413,9 @@ fn finish(d: &Data, log: &Log, def: &Def, l: Loader, bad: Vec<Vec<u8>>, docs: us
     }
     i.seen.iter_mut().zip(seen).for_each(|(a, b)| *a.get_mut() = b as u8);
     i.paths = list(b"paths").ok_or(ODD)?.iter().filter_map(|x| x.el().as_str().map(Box::from)).collect();
+    i.odd = if matches!(i.def.kind, Kind::Plain) { Odd::read(flags, |rid| good.has(d.ids.place(rid))) } else { Odd::unknown() };
+    // nobody has a snapshot yet, and what is remembered for them is not looked for in indexes
+    i.relax(u64::MAX);
     for k in &bad {
         if !i.tree.remove(k) {
             return Err("an index lacks a key");

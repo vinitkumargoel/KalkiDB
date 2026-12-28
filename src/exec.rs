@@ -686,6 +686,9 @@ impl Scan {
                         return err(KILLED, format!("query plan killed :: index '{name}' dropped"));
                     };
                     at.born = ix.born;
+                    if ix.multikey && self.seen.is_none() {
+                        self.seen = Some(HashSet::new()); // the first array has come since this was planned
+                    }
                     if *skip > 0 && !at.begun {
                         at.span = ix.hop(*skip, ranges, at.span.as_ref(), *back);
                         if at.span.as_ref().is_some_and(|(lo, hi)| lo >= hi) {
@@ -899,13 +902,13 @@ impl Scan {
                         } else if *covered && nulls && matches!(ix.def.kind, crate::spec::Kind::Plain) {
                             fake.clear();
                             // MongoDB can take all of it from the key, so this does not count as looking at the document
-                            let made = from_key(ix, &buf[..buf.len() - 4], &mut || d.doc(log, rid).unwrap(), &mut fake);
+                            let made = !ix.multikey && from_key(ix, &buf[..buf.len() - 4], &mut || d.doc(log, rid).unwrap(), &mut fake);
                             go = give(rid, if made { &fake } else { d.doc(log, rid).unwrap() }, run, &mut self.seen, None)?;
                         } else if *covered || on_key.is_some() {
                             fake.clear();
                             let s = fake.begin();
-                            let (mut o, mut told) = (0, true);
-                            for (n, (path, desc)) in ix.def.key.iter().enumerate() {
+                            let (mut o, mut told) = (0, !ix.multikey);
+                            for (n, (path, desc)) in ix.def.key.iter().enumerate().filter(|_| !ix.multikey) {
                                 let from = fake.len();
                                 let Some((used, missing)) = ix.readable(n, nulls).and_then(|(num, missing)| Some((decode(&buf[o..], *desc, num, path.s.as_bytes(), &mut fake)?, missing))) else {
                                     // a value keys cannot give back arrived after planning: the document has it

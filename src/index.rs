@@ -3,6 +3,7 @@ use crate::bson::*;
 use crate::btree::Tree;
 use crate::collation::{self, Rule};
 use crate::err::*;
+use crate::odd::{ALL, Odd, Why};
 use crate::plan::{Range, Seek, Test, after};
 use crate::query::{Cmp, M, P, Path, seg_index};
 use crate::spec::{self, Kind};
@@ -175,6 +176,8 @@ pub struct Index {
     pub paths: Vec<Box<str>>,
     /// Per field: which types it has held. Tells whether values can be read back from keys.
     pub seen: Vec<AtomicU8>,
+    /// Whose documents `multikey`, `arrays`, `cut` and SEEN_OTHER speak of.
+    pub odd: Odd,
     pub uses: AtomicU64,
     pub since: i64,
     /// While being built: documents from this record id on are not in it yet.
@@ -209,11 +212,26 @@ pub struct Keys {
     want: Option<(Vec<u8>, Vec<u8>)>,
 }
 
+impl Keys {
+    fn is(&self, w: Why) -> bool {
+        match w {
+            Why::Array => self.multikey,
+            Why::Cut => self.cut,
+            Why::Other => self.seen.iter().any(|s| s & SEEN_OTHER != 0),
+        }
+    }
+    /// Do they say the same about types and shape?
+    pub fn alike(&self, o: &Keys) -> bool {
+        (self.multikey, self.cut, &self.arrays, &self.seen, &self.paths) == (o.multikey, o.cut, &o.arrays, &o.seen, &o.paths)
+    }
+}
 impl Index {
     pub fn new(def: Def) -> Index {
         let seen = def.key.iter().map(|_| AtomicU8::new(0)).collect();
         static BORN: AtomicU64 = AtomicU64::new(0);
-        Index { def, tree: Tree::default(), multikey: false, arrays: vec![], cut: false, paths: vec![], seen, uses: AtomicU64::new(0), since: crate::expr::now(), upto: NO_RID, born: BORN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, from: u64::MAX }
+        // the keys of texts, places and all fields are seldom those of plain values
+        let odd = if matches!(def.kind, Kind::Plain) { Odd::default() } else { Odd::unknown() };
+        Index { def, odd, tree: Tree::default(), multikey: false, arrays: vec![], cut: false, paths: vec![], seen, uses: AtomicU64::new(0), since: crate::expr::now(), upto: NO_RID, born: BORN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, from: u64::MAX }
     }
     pub fn keys(&self, doc: &[u8]) -> Res<Keys> {
         self.def.keys(doc)
@@ -244,7 +262,7 @@ impl Index {
     }
     /// Adds a document's keys to the tree.
     pub fn put(&mut self, mut k: Keys, rid: u32) {
-        self.note(&k);
+        self.note(&k, rid);
         for key in &mut k.v {
             key.extend_from_slice(&rid.to_be_bytes());
             self.tree.insert(key);
@@ -370,8 +388,8 @@ impl Index {
         }
         v
     }
-    /// Folds in what a document's keys said about types and shape.
-    pub fn note(&mut self, k: &Keys) {
+    /// Folds in what the keys that a document has now said about types and shape.
+    pub fn note(&mut self, k: &Keys, rid: u32) {
         self.multikey |= k.multikey;
         if !k.arrays.is_empty() {
             self.arrays.resize(k.arrays.len(), 0);
@@ -385,6 +403,32 @@ impl Index {
         }
         for (a, b) in self.seen.iter_mut().zip(&k.seen) {
             *a.get_mut() |= b;
+        }
+        for w in ALL.into_iter().filter(|w| k.is(*w)) {
+            self.odd.add(w, rid);
+        }
+    }
+    /// A document has gone (None) or has other keys now. Once no document is left that an index had to be careful for, and no snapshot
+    /// sees one either, it can do without that again. `until`: snapshots from before this optime still see how it was, and the
+    /// oldest one there is is from `oldest`.
+    pub fn left(&mut self, rid: u32, now: Option<&Keys>, until: u64, oldest: u64) {
+        for w in ALL {
+            if !now.is_some_and(|k| k.is(w)) && self.odd.drop(w, rid, until) {
+                self.relax(oldest);
+            }
+        }
+    }
+    /// Forgets what is true of no document any more that somebody can see.
+    pub fn relax(&mut self, oldest: u64) {
+        if self.multikey && self.odd.none(Why::Array, oldest) {
+            self.multikey = false;
+            self.arrays.clear();
+        }
+        if self.cut && self.odd.none(Why::Cut, oldest) {
+            self.cut = false;
+        }
+        if self.odd.none(Why::Other, oldest) {
+            self.seen.iter_mut().for_each(|s| *s.get_mut() &= !SEEN_OTHER);
         }
     }
     /// Do the values of field i that are numbers, strings, ids, dates or booleans have keys that compare just as they do?

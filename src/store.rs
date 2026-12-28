@@ -2312,6 +2312,7 @@ impl Data {
     pub fn trim(&mut self, log: &Log) -> bool {
         let Some(x) = &mut self.extra else { return false };
         let oldest = log.oldest();
+        self.idx.iter_mut().chain(self.by_id.as_deref_mut()).for_each(|i| i.relax(oldest));
         if x.trim(oldest) {
             self.extra = None;
             return false;
@@ -2479,7 +2480,8 @@ impl Data {
     pub fn replace_by(&mut self, log: &Log, c: &Coll, rid: u32, doc: &[u8], me: u64, mut put: impl FnMut(u32, u32, &[u8]) -> Res<Place>) -> Res<()> {
         let old_off = self.ids.off(rid).unwrap();
         let old = log.rec(old_off).data;
-        let mut change = vec![];
+        // the indexes that get other keys, and those whose keys stay, but not what they are made of
+        let (mut change, mut same) = (vec![], vec![]);
         if doc.len() > 1 << 20 && !self.idx.is_empty() && me == 0 && chooses(log) {
             work::fits(doc.len() * 4)?;
         }
@@ -2498,7 +2500,9 @@ impl Data {
             }
             let (a, b) = (i.keys(old)?, i.keys(doc)?);
             if a.v == b.v {
-                i.note(&b);
+                if !a.alike(&b) {
+                    same.push((n, b));
+                }
                 return Ok(());
             }
             let fresh = || b.v.iter().filter(|k| a.v.binary_search(k).is_err());
@@ -2523,6 +2527,7 @@ impl Data {
         Self::storable(doc)?;
         work::change()?;
         let p = put(PUT, rid, doc)?;
+        let (until, oldest) = (if p.keep { p.ts } else { 0 }, log.oldest());
         self.busy = true;
         self.ids.moved(rid, p.off);
         let moves = !change.is_empty();
@@ -2530,7 +2535,8 @@ impl Data {
         let mut freed = vec![];
         for (n, i) in self.trees(rid).enumerate() {
             let Some((_, a, b)) = change.next_if(|x| x.0 == n) else { continue };
-            i.note(&b);
+            i.note(&b, rid);
+            i.left(rid, Some(&b), until, oldest);
             let full = |k: &Vec<u8>| [&k[..], &rid.to_be_bytes()].concat();
             for k in a.v.iter().filter(|k| b.v.binary_search(k).is_err()) {
                 work::keyed(0, 1);
@@ -2543,6 +2549,11 @@ impl Data {
                 work::keyed(1, 0);
                 i.tree.insert(&full(k));
             }
+        }
+        for (n, k) in same {
+            let i = self.trees(rid).nth(n).unwrap();
+            i.note(&k, rid);
+            i.left(rid, Some(&k), until, oldest);
         }
         self.busy = false;
         self.bytes = self.bytes + doc.len() as u64 - old.len() as u64;
@@ -2618,6 +2629,7 @@ impl Data {
                 k.extend_from_slice(&rid.to_be_bytes());
                 i.tree.remove(&k);
             }
+            i.left(rid, None, if p.keep { p.ts } else { 0 }, log.oldest());
         }
         self.bytes -= old.len() as u64;
         let id = get(old, b"_id").unwrap_or(El::MISSING);
@@ -2664,7 +2676,7 @@ impl Data {
             let Some(off) = self.ids.off(rid) else { continue };
             asked.ask(log, off);
             let k = ix.keys(log.rec(off).data)?;
-            ix.note(&k);
+            ix.note(&k, rid);
             for key in &k.v {
                 buf.resize(buf.len().div_ceil(4) * 4, 0);
                 let start = buf.len();
