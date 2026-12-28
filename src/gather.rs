@@ -4,7 +4,7 @@
 use crate::acc::{AccDef, Op, St};
 use crate::agg::{Hash64, Key, set_path};
 use crate::bson::*;
-use crate::cols::{Field, Store};
+use crate::cols::{Field, Order, Store};
 use crate::err::*;
 use crate::expr::{Ctx, Ex};
 use crate::groups::Groups;
@@ -12,6 +12,7 @@ use crate::sum::{Few, Sum};
 use crate::work;
 use crate::work::Mem;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Records that are taken through at a time.
 pub const BATCH: usize = 4096;
@@ -26,7 +27,7 @@ const ROOM: usize = 16 << 20;
 const NEW: u32 = u32::MAX;
 
 /// Does it give the same each time, and need no more than the document?
-fn steady(e: &Ex) -> bool {
+pub fn steady(e: &Ex) -> bool {
     !matches!(e, Ex::Js(_) | Ex::Meta(_)) && !matches!(e, Ex::Call(c) if !c.op.pure) && e.parts().into_iter().all(steady)
 }
 /// The fields that a $group reads, if it can be done here.
@@ -595,7 +596,7 @@ enum Beside<'a> {
     /// The row with the least or greatest value, in numbers that have the same order.
     Reals(&'a [u64], Vec<(f64, u32)>),
     Wholes(&'a [u64], Vec<(i64, u32)>),
-    Ranks(&'a [u16], &'a [u32], Vec<(i64, u32)>),
+    Ranks(&'a [u16], Arc<Order>, Vec<(i64, u32)>),
 }
 /// Brings the least or greatest up to date.
 #[inline(always)]
@@ -813,7 +814,7 @@ pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Wa
                     t.resize(n, (i64::MIN, NEW));
                     // what is null does not count
                     let up = a.op == Op::Max;
-                    best_whole(rows, c, &gs, t, |c| match of[c as usize] as i64 {
+                    best_whole(rows, c, &gs, t, |c| match of.of[c as usize] as i64 {
                         0 => i64::MIN,
                         x if up => x,
                         x => -x,

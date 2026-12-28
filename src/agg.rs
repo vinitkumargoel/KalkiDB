@@ -1,6 +1,7 @@
 //! Aggregation pipelines. Documents are pushed through the stages one at a time.
 use crate::acc::AccDef;
 use crate::bson::*;
+use crate::cols::Reads;
 use crate::cmd::Server;
 use crate::err::*;
 use crate::exec::{Cursor, Query, Run, sort_key, values};
@@ -1410,7 +1411,7 @@ fn together(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<Option<Crew>
     let (db, cursor) = (env.db, cu.again());
     let (deadline, flags) = (env.run.deadline, env.run.killed.iter().chain(&env.run.gone).cloned().collect::<Vec<_>>());
     // that this command reads the collection is noted once, not by each helper
-    cu.aid(env.db, env.run)?;
+    cu.aid(env.db, env.run, Reads::All)?;
     let columned = env.run.columned;
     let reader = || {
         let mut pipe = Pipe { few: few.clone(), ..Pipe::new(stages.clone()) };
@@ -1494,9 +1495,9 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
     if whole {
         crate::cols::fields(&cu.q.filter, &mut names);
         // an index reads fewer documents
-        let instead = if scan { None } else { cu.tally(env.run)?.map(|n| n as usize) };
+        let reads = if scan { Reads::All } else { cu.tally(env.run)?.map_or(Reads::All, |n| Reads::Some(n as usize)) };
         env.run.keys = keys;
-        if !crate::cols::prepare(&cu.c, &env.db.log, &names, true, instead, env.run)? {
+        if !crate::cols::prepare(&cu.c, &env.db.log, &names, true, reads, env.run)? {
             return Ok(());
         }
     }
@@ -1546,7 +1547,7 @@ fn grouped_by_index(cu: &Cursor, names: &[String], (key, accs): (&Key, &[AccDef]
     let (mut at, mut rids) = (Some((0, vec![])), vec![]);
     let can = cu.records(&*cu.c.look()?, env.run, &mut Some((0, vec![])), 0, &mut rids);
     let Some(n) = (if can { cu.tally(env.run)? } else { None }) else { return Ok(false) };
-    if !crate::cols::prepare(&cu.c, &env.db.log, names, true, Some(n as usize), env.run)? {
+    if !crate::cols::prepare(&cu.c, &env.db.log, names, true, Reads::Some(n as usize), env.run)? {
         return Ok(false);
     }
     env.run.keys -= n as u64;

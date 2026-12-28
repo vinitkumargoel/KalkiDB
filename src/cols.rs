@@ -14,7 +14,7 @@ use crate::store::{Coll, Data};
 use crate::work;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 /// Rows whose answers fit in one word.
@@ -167,13 +167,16 @@ struct Dict {
     vals: Vec<(u8, Box<[u8]>)>,
     find: HashMap<u64, u16, std::hash::BuildHasherDefault<crate::agg::Hash64>>,
     bytes: usize,
-    /// Worked out when it is asked for, and again after new values.
-    order: OnceLock<Order>,
+    /// Worked out when it is asked for, and brought up to date after new values.
+    order: Mutex<Arc<Order>>,
 }
 /// The places of a column's different values in the order of a sort.
-struct Order {
+#[derive(Default)]
+pub struct Order {
+    /// The numbers of the values in this order, without those that count as null.
+    by: Vec<u16>,
     /// The least is 1, and what sorts as null does has 0. Equal ones have the same.
-    of: Vec<u32>,
+    pub of: Vec<u32>,
     /// Some look different, but are equal, as 1 and 1.0.
     equals: bool,
     /// Some come before null, or are arrays, which sort by their items.
@@ -206,22 +209,38 @@ impl Dict {
         self.vals.push((e.t, e.v.into()));
         self.find.insert(h, c);
         self.bytes += e.v.len() + 48;
-        self.order = OnceLock::new();
         Some((c, true))
     }
-    fn order(&self) -> &Order {
-        self.order.get_or_init(|| {
-            let el = |c: usize| self.el(c as u16);
-            let mut by: Vec<usize> = (FIRST..self.vals.len()).filter(|c| !el(*c).is_nullish()).collect();
-            by.sort_by(|a, b| el(*a).cmp(&el(*b)));
-            let mut o = Order { of: vec![0; self.vals.len()], equals: false, odd: self.vals.iter().any(|v| matches!(v.0, ARRAY | MINKEY | UNDEF)) };
-            for (k, c) in by.iter().enumerate() {
-                let same = k > 0 && el(by[k - 1]).cmp(&el(*c)).is_eq();
-                o.equals |= same;
-                o.of[*c] = if same { o.of[by[k - 1]] } else { k as u32 + 1 };
+    fn order(&self) -> Arc<Order> {
+        let mut now = self.order.lock().unwrap();
+        let (n, old) = (self.vals.len(), &**now);
+        let had = old.of.len().max(FIRST);
+        if had < n || old.of.is_empty() {
+            let el = |c: u16| self.el(c);
+            let mut new: Vec<u16> = (had..n).map(|c| c as u16).filter(|c| !el(*c).is_nullish()).collect();
+            new.sort_by(|a, b| el(*a).cmp(&el(*b)));
+            // each goes behind the last of those before that is not greater
+            let (mut by, mut from) = (Vec::with_capacity(old.by.len() + new.len()), 0);
+            for c in &new {
+                let to = from + old.by[from..].partition_point(|x| el(*x).cmp(&el(*c)).is_le());
+                by.extend_from_slice(&old.by[from..to]);
+                by.push(*c);
+                from = to;
             }
-            o
-        })
+            by.extend_from_slice(&old.by[from..]);
+            let (mut of, mut equals) = (vec![0; n], old.equals);
+            for (k, c) in by.iter().enumerate() {
+                let same = k > 0 && {
+                    let (a, b) = (by[k - 1] as usize, *c as usize);
+                    if a < had && b < had { old.of[a] == old.of[b] } else { el(by[k - 1]).cmp(&el(*c)).is_eq() }
+                };
+                equals |= same;
+                of[*c as usize] = if same { of[by[k - 1] as usize] } else { k as u32 + 1 };
+            }
+            let odd = old.odd || self.vals[had..].iter().any(|v| matches!(v.0, ARRAY | MINKEY | UNDEF));
+            *now = Arc::new(Order { by, of, equals, odd });
+        }
+        now.clone()
     }
     /// Drops the values that no row has any more.
     fn compact(&mut self) {
@@ -484,7 +503,7 @@ impl Column {
     }
     fn size(&self) -> usize {
         match &self.body {
-            Body::Dict(d) => d.codes.capacity() * 2 + d.bytes + d.find.capacity() * 16 + d.vals.len() * 4,
+            Body::Dict(d) => d.codes.capacity() * 2 + d.bytes + d.find.capacity() * 16 + d.vals.len() * 6,
             Body::Num(n) => n.vals.capacity() * 8 + n.tags.as_ref().map_or(0, |t| t.capacity()) + n.zones.capacity() * 16,
             Body::Hash(h) => h.capacity() * 4,
         }
@@ -755,10 +774,21 @@ impl Vain {
         l.insert(query, seconds() + IDLE);
     }
 }
+/// How many documents a query reads without columns: to make them must not cost more than what such queries take together.
+#[derive(Clone, Copy)]
+pub enum Reads {
+    All,
+    Some(usize),
+    /// So many more since it said so last, and nobody knows how many will follow. Without `make`, the client waits for a part of
+    /// the results, and only columns that are there are of use.
+    More {
+        docs: usize,
+        make: bool,
+    },
+}
 /// Sees to it that the columns for these fields are there and nearly up to date, if they are worth it. False: do without.
-/// `must`: without all of them there is no point. `instead`: how many documents the query reads without columns, if not all: to
-/// make them or bring them up to date must not cost more than what such queries take together. No lock may be held.
-pub fn prepare(c: &Coll, log: &Log, paths: &[String], must: bool, instead: Option<usize>, run: &mut Run) -> Res<bool> {
+/// `must`: without all of them there is no point. No lock may be held.
+pub fn prepare(c: &Coll, log: &Log, paths: &[String], must: bool, reads: Reads, run: &mut Run) -> Res<bool> {
     if paths.is_empty() || run.view.is_some() || c.capped.is_some() || crate::collation::current().is_some() || held().1 == 0 || must && !paths.iter().all(|p| plain(p)) {
         return Ok(false);
     }
@@ -769,7 +799,7 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], must: bool, instead: Optio
             return Ok(false);
         }
         // a scan of all that is too long for this thread is not counted before it has moved to another
-        let far = instead.is_none() && d.ids.len() > QUICK && !run.stays();
+        let far = matches!(reads, Reads::All) && d.ids.len() > QUICK && !run.stays();
         let Ok(s) = d.cols.store.read() else { return Ok(false) };
         s.cols.iter().filter(|c| names.contains(&&*c.path.s)).for_each(|c| c.used.store(seconds(), Relaxed));
         if s.fresh(&d, &names) && names.iter().all(|p| s.ready(p).is_some()) {
@@ -791,17 +821,23 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], must: bool, instead: Optio
         }
         let mut all = true;
         let n = d.ids.len();
-        let instead = instead.unwrap_or(n);
         // a command may ask more than once, but reads the documents once
-        let again = run.columned.replace(c.id) == Some(c.id);
+        let more = matches!(reads, Reads::More { .. });
+        let again = if more { run.columned } else { run.columned.replace(c.id) } == Some(c.id);
+        let (docs, make) = match reads {
+            Reads::More { docs, make } => (if again { 0 } else { docs }, make),
+            _ if again => (0, true),
+            Reads::Some(docs) => (docs, true),
+            Reads::All => (n, true),
+        };
         let need = n * 3 * names.iter().filter(|p| s.col(p).is_none()).count();
         for p in &names {
             if s.col(p).is_some() {
                 continue;
             }
             let h = s.heat.entry(p.to_string()).or_default();
-            h.0 += if again { 0 } else { instead };
-            all &= h.0 >= ASKED * n - n / 4 && h.1 <= now;
+            h.0 += docs;
+            all &= make && h.0 >= ASKED * n - n / 4 && h.1 <= now;
         }
         if !all && must {
             return Ok(false);
@@ -831,9 +867,9 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], must: bool, instead: Optio
             return Ok(false);
         }
         if need == 0 || !all {
-            s.spent += if again { 0 } else { instead };
+            s.spent += docs;
             let behind = s.behind(&d, &names);
-            if behind > s.spent {
+            if behind > s.spent || behind > 4 * STEP && !make {
                 return Ok(false);
             }
             if behind > 4 * STEP && away {
@@ -1614,10 +1650,10 @@ impl<'a> Field<'a> {
     }
     /// For the numbers of its values: numbers in the same order, with 0 for no value and null. None: different values are equal, and
     /// it matters which one is taken.
-    pub fn ranks(&self, matters: bool) -> Option<&'a [u32]> {
+    pub fn ranks(&self, matters: bool) -> Option<Arc<Order>> {
         let Body::Dict(d) = &self.0.body else { return None };
         let o = d.order();
-        (!matters || !o.equals).then_some(&o.of[..])
+        (!matters || !o.equals).then_some(o)
     }
     /// What tells a row's number from others.
     pub fn bits(&self, i: usize) -> (u64, u8) {

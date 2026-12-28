@@ -108,6 +108,32 @@ def costly_patterns(c, t):
     l = []; waits(t, ask, 3); print(f"  {l[-1] * 1000:.0f} ms"); assert min(l) < 1, l
 
 @rule()
+def chance_is_asked_once(c, t):
+    fill(t, 50000, lambda i: {"_id": i, "a": i % 50, "b": i})
+    for f in [{"a": 3, "$sampleRate": 0.5}, {"a": 3, "$expr": {"$lt": [{"$rand": {}}, 0.5]}}]:
+        for _ in range(5): assert len(list(t.find(f).sort("b", 1).limit(300))) == 300
+
+@rule()
+def new_texts_meanwhile(c, t):
+    """They find their place in the order of a column, which is not sorted anew."""
+    fill(t, 300000, lambda i: {"_id": i, "g": i % 7, "s": f"text {i * 7919 % 50000}"}); stop, l, n = threading.Event(), [], []
+    def write():
+        while not stop.is_set(): t.update_one({"_id": random.randrange(300000)}, {"$set": {"s": f"new {random.random()}"}}); n.append(1); time.sleep(0.002)
+    for q in [lambda: list(t.find().sort("s", -1).limit(10)), lambda: list(t.aggregate([{"$group": {"_id": "$g", "m": {"$max": "$s"}}}]))]:
+        for _ in range(3): q()
+        stop.clear(); w = threading.Thread(target=write); w.start(); l = []
+        for _ in range(60): a = time.time(); q(); l.append(time.time() - a)
+        stop.set(); w.join(); print(f"  {sorted(l)[30] * 1000:.0f} ms beside {len(n)} new texts"); assert sorted(l)[30] < 0.15, l
+
+@rule()
+def a_batch_makes_no_column(c, t):
+    fill(t, 1200000, lambda i: {"_id": i, "b": i * 7919 % 1000}); worst = 0
+    for _ in range(12):
+        cur = c.t.command("find", "c", filter={"b": {"$lt": 20}}, batchSize=2)["cursor"]["id"]; a = time.time(); got = c.t.command("getMore", Int64(cur), collection="c", batchSize=400)
+        worst = max(worst, time.time() - a); assert len(got["cursor"]["nextBatch"]) == 400; c.t.command("killCursors", "c", cursors=[cur])
+    print(f"  {worst * 1000:.0f} ms"); assert worst < 0.1 and status(c)["columnBytes"] == 0, (worst, status(c)["columnBytes"])
+
+@rule()
 def one_odd_value(c, t):
     """One double among dates or longs does not make their column useless."""
     fill(t, 50000, lambda i: {"_id": i, "d": datetime.datetime(2020, 1, 1) + datetime.timedelta(minutes=i), "l": Int64(i * 10 ** 9)}); t.insert_one({"_id": -1, "d": 1.5, "l": 1.5})

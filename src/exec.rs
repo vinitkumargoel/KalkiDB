@@ -2,7 +2,7 @@
 use crate::bson::*;
 use crate::btree::Pos;
 use crate::collation;
-use crate::cols::{self, Pick};
+use crate::cols::{self, Pick, Reads};
 use crate::err::*;
 use crate::expr;
 use crate::geo::Near;
@@ -1745,7 +1745,12 @@ pub struct Cursor {
     /// How many documents the collection had when it was last read from, and their bytes.
     pub size: (usize, usize),
     /// It has looked whether columns can help.
-    aided: bool,
+    /// Documents it has looked at, for how many of these it has asked for columns, and with how many it asks again.
+    seen: u64,
+    told: u64,
+    next: u64,
+    /// Between batches the client has had to ask for more.
+    resumed: bool,
     /// It gives a random part of the collection.
     lot: Option<Box<Lot>>,
 }
@@ -1758,7 +1763,7 @@ impl Cursor {
     pub fn whole(c: Arc<Coll>) -> Cursor {
         let (q, access) = (Query::default(), Access::Scan { back: false });
         let plan = Plan::new(access.clone(), true);
-        Cursor { quick: None, scan: Scan::new(access, &q), rids: false, skip: 0, left: -1, c, q, plan, rings: None, list: None, more: false, ver: None, done: false, size: (usize::MAX, usize::MAX), aided: false, lot: None }
+        Cursor { quick: None, scan: Scan::new(access, &q), rids: false, skip: 0, left: -1, c, q, plan, rings: None, list: None, more: false, ver: None, done: false, size: (usize::MAX, usize::MAX), seen: 0, told: 0, next: cols::LEAST as u64 / 4, resumed: false, lot: None }
     }
     /// Gives k random documents and maybe some more, each as likely as any other. None: all have to be read for that, or as good
     /// as all. Not in a snapshot, whose documents need not be those of now.
@@ -1792,7 +1797,7 @@ impl Cursor {
             m.quick_first();
             m
         });
-        let mut cu = Cursor { quick, scan, rids: false, skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, rings: None, list: None, more: false, ver: None, done: false, size: (usize::MAX, usize::MAX), aided: false, lot: None };
+        let mut cu = Cursor { quick, scan, rids: false, skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, rings: None, list: None, more: false, ver: None, done: false, size: (usize::MAX, usize::MAX), seen: 0, told: 0, next: cols::LEAST as u64 / 4, resumed: false, lot: None };
         if let Some(other) = cu.plan.other.take() {
             cu.attempt(db, run, *other)?;
             if cu.list.is_some() {
@@ -1901,7 +1906,7 @@ impl Cursor {
     /// Another one that finds the same, for another thread.
     pub fn again(&self) -> Cursor {
         let q = Query { filter: self.q.filter.clone(), ..Query::default() };
-        Cursor { quick: self.quick.clone(), scan: Scan::new(Access::Scan { back: false }, &q), rids: false, skip: 0, left: -1, c: self.c.clone(), q, plan: self.plan.clone(), rings: None, list: None, more: false, ver: None, done: false, size: (usize::MAX, usize::MAX), aided: false, lot: None }
+        Cursor { quick: self.quick.clone(), scan: Scan::new(Access::Scan { back: false }, &q), rids: false, skip: 0, left: -1, c: self.c.clone(), q, plan: self.plan.clone(), rings: None, list: None, more: false, ver: None, done: false, size: (usize::MAX, usize::MAX), seen: 0, told: 0, next: cols::LEAST as u64 / 4, resumed: false, lot: None }
     }
     /// Has it read these places next, and then end. False: the collection ends before them.
     pub fn only(&mut self, from: usize, to: usize) -> Res<bool> {
@@ -1995,21 +2000,17 @@ impl Cursor {
     pub fn leaps(&self) -> bool {
         self.scan.leap.is_some()
     }
-    /// Has columns made for the fields of its filter, if it is going to read a whole collection for it.
-    pub fn aid(&mut self, db: &Db, run: &mut Run) -> Res<()> {
-        if self.aided {
+    /// Has columns made for the fields of its filter, if it is worth it, and uses them.
+    pub fn aid(&mut self, db: &Db, run: &mut Run, reads: Reads) -> Res<()> {
+        if self.scan.picks.is_some() || !self.scans(run) || cols::blind(&self.q.filter) {
             return Ok(());
         }
-        self.aided = true;
         let mut names = vec![];
         cols::fields(&self.q.filter, &mut names);
-        if !self.scans(run) || cols::blind(&self.q.filter) {
-            return Ok(());
-        }
-        if !run.pooled() && self.c.look()?.ids.len() > cols::QUICK {
+        if matches!(reads, Reads::All) && !run.pooled() && self.c.look()?.ids.len() > cols::QUICK {
             run.heavy()?;
         }
-        if cols::prepare(&self.c, &db.log, &names, false, None, run)? {
+        if cols::prepare(&self.c, &db.log, &names, false, reads, run)? {
             self.scan.picks = Some(names);
         }
         Ok(())
@@ -2026,7 +2027,7 @@ impl Cursor {
         }
         let mut names = vec![];
         cols::fields(&self.q.filter, &mut names);
-        if !cols::prepare(&self.c, &db.log, &names, false, None, run)? {
+        if !cols::prepare(&self.c, &db.log, &names, false, Reads::All, run)? {
             return Ok(None);
         }
         let (mut n, looked) = (0, run.docs);
@@ -2105,7 +2106,7 @@ impl Cursor {
     pub fn different(&self, db: &Db, run: &mut Run, path: &str, f: &mut dyn FnMut(&El) -> Res<bool>) -> Res<bool> {
         let mut names = vec![path.to_string()];
         cols::fields(&self.q.filter, &mut names);
-        if cols::parted(&self.q.filter) || self.places(run)?.is_none() || !cols::prepare(&self.c, &db.log, &names, true, None, run)? {
+        if cols::parted(&self.q.filter) || self.places(run)?.is_none() || !cols::prepare(&self.c, &db.log, &names, true, Reads::All, run)? {
             return Ok(false);
         }
         let looked = run.docs;
@@ -2126,12 +2127,14 @@ impl Cursor {
         let n = self.c.look()?.ids.len();
         // with two arrays among the other fields there may be an error to report
         let unsure = rest.iter().filter(|(p, _)| p.s != "_id").count() > 1;
-        if !fresh || unsure || cols::parted(&self.q.filter) || top > n / 8 || self.tells() || self.q.filter.near().is_some() {
+        // what is by chance must be asked once
+        let chance = self.q.filter.any(&|m| matches!(m, M::Sample(_) | M::Where(_)) || matches!(m, M::Expr(e) if !crate::gather::steady(e)));
+        if !fresh || unsure || chance || cols::parted(&self.q.filter) || top > n / 8 || self.tells() || self.q.filter.near().is_some() {
             return Ok(None);
         }
         let mut names = vec![first.s.clone()];
         cols::fields(&self.q.filter, &mut names);
-        if !cols::prepare(&self.c, &db.log, &names, true, None, run)? {
+        if !cols::prepare(&self.c, &db.log, &names, true, Reads::All, run)? {
             return Ok(None);
         }
         // a few more, as some may be written before they are read
@@ -2312,7 +2315,8 @@ impl Cursor {
             *v = vec![];
             Ok::<_, Err>(())
         };
-        self.aid(db, run)?;
+        self.aid(db, run, Reads::All)?;
+        self.next = u64::MAX;
         let Cursor { scan, q, quick, c, ver, .. } = self;
         let m = quick.as_ref().unwrap_or(&q.filter);
         let near = if q.sort.is_empty() { q.filter.near() } else { None };
@@ -2405,17 +2409,21 @@ impl Cursor {
     }
     /// Is to stay open until the client asks for more.
     pub fn rest(&mut self) {
+        self.resumed = true;
         self.scan.settle();
     }
     /// Gives matching documents to f until it says stop or the query ends (then `done` is set).
     pub fn each(&mut self, db: &Db, run: &mut Run, f: &mut dyn FnMut(u32, &[u8]) -> Res<bool>) -> Res<()> {
         let mut go = true;
         let tell = self.tells();
-        let before = run.docs;
+        let mut before = run.docs;
         while go && !self.done && self.left != 0 {
             // many queries find what they want at once
-            if run.docs - before >= cols::LEAST as u64 / 4 {
-                self.aid(db, run)?;
+            self.seen += run.docs - std::mem::replace(&mut before, run.docs);
+            if self.seen >= self.next {
+                let docs = (self.seen - std::mem::replace(&mut self.told, self.seen)) as usize;
+                self.next = self.seen + self.seen / 8;
+                self.aid(db, run, Reads::More { docs, make: !self.resumed })?;
             }
             if self.gone(run) {
                 if let Some(now) = db.catalog()?.colls.values().find(|c| c.uuid == self.c.uuid && c.ns != self.c.ns && c.db_name() == self.c.db_name()) {

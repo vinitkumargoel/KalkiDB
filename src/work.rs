@@ -563,6 +563,12 @@ fn measure() {
     }
     SCARCE.store(scarce(), Relaxed);
 }
+/// Looks again whether memory is still scarce: maybe nobody takes any now.
+pub fn relief() {
+    if scarce() {
+        SCARCE.store(own() + machine() / 8 > machine(), Relaxed);
+    }
+}
 /// The least that this process's control group or one above it allows, such as a systemd service's.
 fn limit() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
