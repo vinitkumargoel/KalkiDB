@@ -5,20 +5,14 @@ from bson.code import Code
 from bson.decimal128 import Decimal128
 from bson.regex import Regex
 from bson.son import SON
-from cases._make import maker, no
+from cases._make import agg, modules, no
 from lib import Ref
 
 READ, QUERY, STAGE, OTHER = "Reading and writing", "Query and projection operators", "Aggregation stages", "Other commands"
 CASES = []
 
 
-def area(name, **always):
-    cases, case, table = maker(name, **always)
-    LISTS.append(cases)
-    return case, table
-
-
-LISTS = []
+LISTS, area = modules()
 read, reads = area(READ)
 query, queries = area(QUERY)
 stage, stages = area(STAGE)
@@ -26,10 +20,6 @@ stage, stages = area(STAGE)
 
 def find(**more):
     return {"find": "c", **more}
-
-
-def agg(*pipeline, on="c", **more):
-    return {"aggregate": on, "pipeline": list(pipeline), "cursor": {}, **more}
 
 
 # ---------------------------------------------------------------- functions kept in system.js

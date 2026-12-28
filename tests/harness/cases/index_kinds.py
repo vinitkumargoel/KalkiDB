@@ -2,6 +2,7 @@
 Most cases ask the same questions with a full scan and through each index, on values of every BSON type."""
 import datetime, itertools
 from bson import Binary, Code, Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex, Timestamp
+from cases._index import NATURAL, ix, coll, find, upd, ins
 
 A = "Index types and options"
 D = lambda *a: datetime.datetime(*a)
@@ -10,15 +11,6 @@ NAN, INF = float("nan"), float("inf")
 CASES = []
 
 def case(feature, name, setup, steps, **k): CASES.append({"area": A, "feature": feature, "name": name, "setup": setup, "steps": steps, **k})
-def ix(key, **o): return {"key": key, "name": o.pop("name", None) or "_".join(f"{k}_{v}" for k, v in key.items()), **o}
-def coll(docs, *indexes, **options): return {"c": {"docs": docs, "indexes": list(indexes), **({"options": options} if options else {})}}
-def find(f, hint=None, **k):
-    """One query as a step. With a hint, its documents must equal those of the same query through every other hint."""
-    group = k.pop("group", None); st = {"run": {"find": "c", "filter": f, **k}, "all": True, "unordered": "sort" not in k}
-    if hint is not None: st["run"]["hint"] = hint
-    if group: st["same"] = group
-    return st
-NATURAL = {"$natural": 1}
 def agree(filters, hints, apart=(), **k):
     """Every filter by a full scan and through each index; all must give the same documents, except for the filters in
     `apart`: for those MongoDB itself answers differently through an index, and each answer is only compared with its own."""
@@ -130,8 +122,6 @@ case("Hashed", "sparse and partial", coll(HZ, ix({"v": "hashed"}, sparse=True), 
 
 # ---------------------------------------------------------------- unique
 
-def ins(*docs, **k): return {"insert": "c", "documents": list(docs), **k}
-def upd(q, u, **k): return {"update": "c", "updates": [{"q": q, "u": u, **k}]}
 dup = lambda name, setup, *steps, **k: case("Unique", name, setup, list(steps), **{"fails": True, **k})
 dup("numbers of different types are one value", coll([{"_id": 1, "v": 1}], ix({"v": 1}, unique=True)), *[ins({"_id": 10 + i, "v": v}) for i, v in enumerate([1.0, Int64(1), Decimal128("1"), Decimal128("1.000"), 1.0000001, True, "1", [1], [2, 1], {"v": 1}])])
 dup("zero, NaN and very large numbers", coll([{"_id": 1, "v": 0}, {"_id": 2, "v": NAN}, {"_id": 3, "v": Int64(2**53)}], ix({"v": 1}, unique=True)), *[ins({"_id": 10 + i, "v": v}) for i, v in enumerate([-0.0, Decimal128("-0"), Decimal128("0E+10"), Decimal128("NaN"), float(2**53), Int64(2**53 + 1), Decimal128("9007199254740992")])])

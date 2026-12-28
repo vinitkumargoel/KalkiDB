@@ -1,23 +1,13 @@
 """Wildcard, compound wildcard, text, 2dsphere and 2d indexes. Every query that a full scan can answer too is asked both ways."""
 import itertools, random
 from bson import Decimal128, MinKey, Regex
+from cases._index import NATURAL, ix, coll, find, upd, ins, make
 
 A = "Index types and options"
 CASES = []
 def case(feature, name, setup, steps, **k): CASES.append({"area": A, "feature": feature, "name": name, "setup": setup, "steps": steps, **k})
-def ix(key, **o): return {"key": key, "name": o.pop("name", None) or "_".join(f"{k}_{v}" for k, v in key.items()), **o}
-def coll(docs, *indexes): return {"c": {"docs": docs, "indexes": list(indexes)}}
-NATURAL = {"$natural": 1}
-def find(f, hint=None, **k):
-    group = k.pop("group", None); st = {"run": {"find": "c", "filter": f, **k}, "all": True, "unordered": "sort" not in k}
-    if hint is not None: st["run"]["hint"] = hint
-    if group: st["same"] = group
-    return st
 def agree(filters, hints, **k): return [find(f, h, group=f"q{n}", **k) for n, f in enumerate(filters) for h in [NATURAL, *hints]]
-def make(*specs, on="c"): return {"createIndexes": on, "indexes": list(specs)}
 def agg(*pipeline, **k): return {"run": {"aggregate": "c", "pipeline": list(pipeline), "cursor": {}, **k}, "all": True, "unordered": True}
-def upd(q, u, **k): return {"update": "c", "updates": [{"q": q, "u": u, **k}]}
-def ins(*docs): return {"insert": "c", "documents": list(docs)}
 PLAN = ["queryPlanner.winningPlan.stage", "queryPlanner.winningPlan.inputStage.stage", "queryPlanner.winningPlan.inputStage.indexName", "queryPlanner.winningPlan.inputStage.keyPattern"]
 def refused(feature, name, *specs, taken=()):
     """One case for each; MongoDB accepts those in `taken`."""

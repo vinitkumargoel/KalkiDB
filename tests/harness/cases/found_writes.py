@@ -4,16 +4,10 @@ import uuid
 from bson import Binary, Int64, SON, Timestamp
 from bson.code import Code
 from bson.decimal128 import Decimal128
-from cases._make import maker, no
+from cases._make import agg, modules, no
 from lib import Ref
 
-LISTS = []
-
-
-def area(name, **always):
-    cases, case, table = maker(name, **always)
-    LISTS.append(cases)
-    return case, table
+LISTS, area = modules()
 
 
 write, writes = area("Reading and writing")
@@ -31,16 +25,12 @@ def upd(u, q=None, coll="c", **more):
     return {"update": coll, "updates": [{"q": {} if q is None else q, "u": u, **more}], **top}
 
 
-def agg(*pipeline, on="c", **more):
-    return {"aggregate": on, "pipeline": list(pipeline), "cursor": {}, **more}
-
-
 def bulk(*ops, on="c", **more):
     return {"bulkWrite": 1, "ops": list(ops), "nsInfo": [{"ns": f"@db.{on}"}], **more, "$db": "admin"}
 
 
-def mk(key, c="c", **more):
-    return {"createIndexes": c, "indexes": [{"key": key, "name": "i", **more}]}
+def mk(key, coll="c", **more):
+    return {"createIndexes": coll, "indexes": [{"key": key, "name": "i", **more}]}
 
 
 # ---------------------------------------------------------------- paths of updates

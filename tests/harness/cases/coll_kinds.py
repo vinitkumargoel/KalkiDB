@@ -3,15 +3,14 @@ pre- and post-images."""
 import datetime
 from bson import Binary, Code, Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex, Timestamp
 from lib import Ref
+from cases._make import no as bad, EN2, rows
 
 A = "Collection types, validation and collation"
 CASES = []
 def case(feature, name, setup, steps, **k): CASES.append({"area": A, "feature": feature, "name": name, "setup": setup, "steps": steps, **k})
-def bad(run, **k): return {"run": run, "fails": True, **k}
 def refused(feature, name, *runs, setup={}, taken=()):
     """One case for each; MongoDB accepts those in `taken`."""
     for n, r in enumerate(runs): case(feature, f"{name} {n}: {str(r)[:90]}", setup, [{"run": r}], fails=n not in taken)
-def rows(n, f=lambda i: {}): return [{"_id": i, **f(i)} for i in range(n)]
 def ins(c, *docs, **k): return {"insert": c, "documents": list(docs), **k}
 def upd(c, q, u, **k): return {"update": c, "updates": [{"q": q, "u": u, **k}]}
 def dele(c, q, limit=0): return {"delete": c, "deletes": [{"q": q, "limit": limit}]}
@@ -20,7 +19,6 @@ def agg(c, *p, **k): return {"run": {"aggregate": c, "pipeline": list(p), "curso
 def plan(run, *paths): return {"run": {"explain": run, "verbosity": "queryPlanner"}, "only": list(paths)}
 LISTC = {"run": {"listCollections": 1}, "unordered": True, "ignore": ["cursor.firstBatch.*.info.uuid"]}
 D = lambda *a: datetime.datetime(*a)
-EN2 = {"locale": "en", "strength": 2}
 
 # ---------------------------------------------------------------- capped
 F = "Capped"

@@ -6,16 +6,10 @@ import uuid
 from bson import Binary, Int64, SON
 from bson.code import Code
 from bson.raw_bson import RawBSONDocument
-from cases._make import maker, no
+from cases._make import agg, modules, no
 from lib import Ref
 
-LISTS = []
-
-
-def area(name, **always):
-    cases, case, table = maker(name, **always)
-    LISTS.append(cases)
-    return case, table
+LISTS, area = modules()
 
 
 large, larges = area("Large features and tools", on="replset")
@@ -25,20 +19,16 @@ write, writes = area("Reading and writing")
 C = {"c": [{"_id": i, "a": i} for i in range(3)]}
 
 
-def agg(*pipeline, on="c", **more):
-    return {"aggregate": on, "pipeline": list(pipeline), "cursor": {}, **more}
+def upd(q, *u, coll="c", **more):
+    return {"update": coll, "updates": [{"q": q, "u": x, **more} for x in u]}
 
 
-def upd(q, *u, c="c", **more):
-    return {"update": c, "updates": [{"q": q, "u": x, **more} for x in u]}
+def ins(*d, coll="c", **more):
+    return {"insert": coll, "documents": list(d), **more}
 
 
-def ins(*d, c="c", **more):
-    return {"insert": c, "documents": list(d), **more}
-
-
-def mk(*keys, c="c", **more):
-    return {"createIndexes": c, "indexes": [{"key": k, "name": "_".join(k), **more} for k in keys]}
+def mk(*keys, coll="c", **more):
+    return {"createIndexes": coll, "indexes": [{"key": k, "name": "_".join(k), **more} for k in keys]}
 
 
 def adm(cmd):
@@ -71,7 +61,7 @@ def events(deeds, stream=None, on="c", then=(), more=None):
         if "cursor" not in r:
             return ["refused", r.get("refused", r.get("code"))]
         refused = [n for n, d in enumerate(deeds) if "refused" in run(d)]
-        run(ins({"_id": "end"}, c="c"))
+        run(ins({"_id": "end"}, coll="c"))
         out, cur = list(r["cursor"]["firstBatch"]), r["cursor"]["id"]
         quiet = 0
         while quiet < 5 and cur and not any((e.get("documentKey") or {}).get("_id") == "end" for e in out):
@@ -115,17 +105,17 @@ for title, u in CHANGES.items():
 stream("images before and after", [upd({"_id": 1}, {"$set": {"a": 5}}, {"b": 1}), {"delete": "c", "deletes": [{"q": {}, "limit": 0}]}], first=[{"collMod": "c", "changeStreamPreAndPostImages": {"enabled": True}}, ins(ROW)], stream={"fullDocument": "required", "fullDocumentBeforeChange": "required"})
 stream("images that nobody kept", [upd({"_id": 1}, {"$set": {"a": 5}})], first=[ins(ROW)], stream={"fullDocumentBeforeChange": "required"})
 stream("images if there are any", [upd({"_id": 1}, {"$set": {"a": 5}})], first=[ins(ROW)], stream={"fullDocument": "whenAvailable", "fullDocumentBeforeChange": "whenAvailable"})
-DDL = [{"create": "e1"}, {"create": "e2", "capped": True, "size": 4096, "collation": {"locale": "fr"}}, mk({"a": 1}, c="e1"), mk({"b": 1}, {"c": 1}, c="e1", sparse=True), ins({"_id": 1, "a": 1}, c="e1"), mk({"d": 1}, c="e1"), {"collMod": "e1", "validator": {"a": {"$exists": True}}}, {"collMod": "e1", "index": {"name": "a", "hidden": True}}, {"collMod": "e1", "index": {"name": "a"}},
+DDL = [{"create": "e1"}, {"create": "e2", "capped": True, "size": 4096, "collation": {"locale": "fr"}}, mk({"a": 1}, coll="e1"), mk({"b": 1}, {"c": 1}, coll="e1", sparse=True), ins({"_id": 1, "a": 1}, coll="e1"), mk({"d": 1}, coll="e1"), {"collMod": "e1", "validator": {"a": {"$exists": True}}}, {"collMod": "e1", "index": {"name": "a", "hidden": True}}, {"collMod": "e1", "index": {"name": "a"}},
        {"collMod": "e1", "changeStreamPreAndPostImages": {"enabled": True}}, {"collMod": "e1"}, {"dropIndexes": "e1", "index": "a"}, {"dropIndexes": "e1", "index": "*"}, {"create": "v", "viewOn": "e1", "pipeline": [{"$match": {}}]}, {"collMod": "v", "viewOn": "e2", "pipeline": []}, {"drop": "v"}, {"renameCollection": "@db.e1", "to": "@db.e3", "$db": "admin"},
        {"renameCollection": "@db.e3", "to": "@db.e2", "dropTarget": True, "$db": "admin"}, {"aggregate": "c", "pipeline": [{"$out": "o"}], "cursor": {}}, {"convertToCapped": "e2", "size": 5000}, {"drop": "e2"}, {"drop": "nothing"}, {"create": "k", "clusteredIndex": {"key": {"_id": 1}, "unique": True}}]
-SERIES = [{"create": "t", "timeseries": {"timeField": "t", "metaField": "m"}}, ins({"_id": 1, "t": datetime.datetime(2024, 1, 1), "m": 1}, c="t"), mk({"m": 1}, c="t"), {"delete": "t", "deletes": [{"q": {"m": 1}, "limit": 0}]}, {"drop": "t"}]
+SERIES = [{"create": "t", "timeseries": {"timeField": "t", "metaField": "m"}}, ins({"_id": 1, "t": datetime.datetime(2024, 1, 1), "m": 1}, coll="t"), mk({"m": 1}, coll="t"), {"delete": "t", "deletes": [{"q": {"m": 1}, "limit": 0}]}, {"drop": "t"}]
 for t, s in {"": {}, ", expanded": {"showExpandedEvents": True}}.items():
     # with more events told, MongoDB tells of the collection between, which we never make
     stream(f"collections and indexes come and go{t}", [x for x in DDL if not (t and "convertToCapped" in x)], on=None, stream=s)
     stream(f"time series{t}", SERIES, on=None, stream=s)
     stream(f"a collection is dropped{t}", [ins({"_id": 5}), {"drop": "c"}], stream=s)
     stream(f"a collection gets another name{t}", [{"renameCollection": "@db.c", "to": "@db.d", "$db": "admin"}], stream=s)
-    stream(f"a collection is written over{t}", [{"renameCollection": "@db.z", "to": "@db.c", "dropTarget": True, "$db": "admin"}], first=[ins({"_id": 1}, c="z")], stream=s)
+    stream(f"a collection is written over{t}", [{"renameCollection": "@db.z", "to": "@db.c", "dropTarget": True, "$db": "admin"}], first=[ins({"_id": 1}, coll="z")], stream=s)
     stream(f"the database is dropped{t}", [ins({"_id": 5}), {"dropDatabase": 1}], stream=s)
     stream(f"the database is dropped, seen by its stream{t}", [ins({"_id": 5}), {"dropDatabase": 1}], on=None, stream=s)
     stream(f"applyOps{t}", [adm({"applyOps": [{"op": "i", "ns": "@db.c", "o": {"_id": 5, "a": 1}}, {"op": "u", "ns": "@db.c", "o2": {"_id": 5}, "o": {"$v": 2, "diff": {"u": {"a": 2}}}}, {"op": "u", "ns": "@db.c", "o2": {"_id": 5}, "o": {"_id": 5, "z": 1}}, {"op": "d", "ns": "@db.c", "o": {"_id": 5}}]})], stream=s)
@@ -197,13 +187,13 @@ def within(*steps, end="abortTransaction", start=None, last=None):
 
 ONE = {**C, "e": {}, "i": {"docs": [{"_id": 1, "a": 1}], "indexes": [{"key": {"a": 1}, "name": "a"}]}, "k": {"options": {"capped": True, "size": 4096}, "docs": [{"_id": 1}]}, "v": {"options": {"viewOn": "c", "pipeline": []}}, "system.js": [{"_id": "q", "value": 1}]}
 IN = {"create": {"create": "n1"}, "create of one that is there": {"create": "c"}, "create with options": {"create": "n2", "capped": True, "size": 4096}, "create a view": {"create": "n3", "viewOn": "c", "pipeline": []}, "create a time series": {"create": "n4", "timeseries": {"timeField": "t"}}, "create system.js": {"create": "system.js"},
-      "createIndexes, the same": mk({"a": 1}, c="i"), "createIndexes, new": mk({"b": 1}, c="i"), "createIndexes, an empty collection": mk({"b": 1}, c="e"), "createIndexes, a new collection": mk({"b": 1}, c="n5"), "createIndexes, another key of the same name": {"createIndexes": "i", "indexes": [{"key": {"b": 1}, "name": "a"}]}, "createIndexes, another name of the same key": {"createIndexes": "i", "indexes": [{"key": {"a": 1}, "name": "b"}]},
+      "createIndexes, the same": mk({"a": 1}, coll="i"), "createIndexes, new": mk({"b": 1}, coll="i"), "createIndexes, an empty collection": mk({"b": 1}, coll="e"), "createIndexes, a new collection": mk({"b": 1}, coll="n5"), "createIndexes, another key of the same name": {"createIndexes": "i", "indexes": [{"key": {"b": 1}, "name": "a"}]}, "createIndexes, another name of the same key": {"createIndexes": "i", "indexes": [{"key": {"a": 1}, "name": "b"}]},
       "createIndexes, none": {"createIndexes": "i", "indexes": []}, "drop": {"drop": "c"}, "dropIndexes": {"dropIndexes": "i", "index": "*"}, "collMod": {"collMod": "c"}, "listCollections": {"listCollections": 1}, "listIndexes": {"listIndexes": "c"}, "count": {"count": "c"}, "distinct": {"distinct": "c", "key": "a"}, "ping": {"ping": 1}, "hello": {"hello": 1}, "dbStats": {"dbStats": 1}, "collStats": {"collStats": "c"}, "explain": {"explain": {"find": "c"}},
       "mapReduce": {"mapReduce": "c", "map": Code("function() {}"), "reduce": Code("function() {}"), "out": {"inline": 1}}, "$out": agg({"$out": "x"}), "$merge": agg({"$merge": "x"}), "$collStats": agg({"$collStats": {"count": {}}}), "$indexStats": agg({"$indexStats": {}}), "$changeStream": agg({"$changeStream": {}}), "$currentOp": adm(agg({"$currentOp": {}}, on=1)), "validate": {"validate": "c"},
-      "a view": {"find": "v"}, "system.js": {"find": "system.js"}, "a change of system.js": upd({}, {"$set": {"z": 1}}, c="system.js"), "system.views": {"find": "system.views"}, "a delete in a capped collection": {"delete": "k", "deletes": [{"q": {}, "limit": 1}]}, "an update in a capped collection": upd({}, {"$set": {"b": 1}}, c="k"), "an insert in a capped collection": ins({"_id": 2}, c="k"),
+      "a view": {"find": "v"}, "system.js": {"find": "system.js"}, "a change of system.js": upd({}, {"$set": {"z": 1}}, coll="system.js"), "system.views": {"find": "system.views"}, "a delete in a capped collection": {"delete": "k", "deletes": [{"q": {}, "limit": 1}]}, "an update in a capped collection": upd({}, {"$set": {"b": 1}}, coll="k"), "an insert in a capped collection": ins({"_id": 2}, coll="k"),
       "findAndModify in a capped collection": {"findAndModify": "k", "remove": True}, "tailable": {"find": "k", "tailable": True}, "a document that is there": ins({"_id": 1}), "a filter that is wrong": {"find": "c", "filter": {"$bad": 1}}, "an unknown command": {"nonesuch": 1}, "a write concern": ins({"_id": 9}, writeConcern={"w": 1}), "killCursors": {"killCursors": "c", "cursors": [Int64(1)]}, "a cursor that isn't there": {"getMore": Int64(1), "collection": "c"},
-      "the config database": {"find": "x", "$db": "config"}, "the admin database": {"find": "x", "$db": "admin"}, "a write to the admin database": {**ins({"_id": 1}, c="x"), "$db": "admin"}, "a write to the config database": {**ins({"_id": 1}, c="x"), "$db": "config"}, "the local database": {**ins({"_id": 1}, c="x"), "$db": "local"}, "bulkWrite": adm({"bulkWrite": 1, "ops": [{"insert": 0, "document": {"_id": 9}}], "nsInfo": [{"ns": "@db.c"}]}),
-      "renameCollection": adm({"renameCollection": "@db.c", "to": "@db.d"}), "an upsert": upd({"_id": 9}, {"$set": {"a": 1}}, upsert=True), "a new collection": ins({"_id": 1}, c="n6")}
+      "the config database": {"find": "x", "$db": "config"}, "the admin database": {"find": "x", "$db": "admin"}, "a write to the admin database": {**ins({"_id": 1}, coll="x"), "$db": "admin"}, "a write to the config database": {**ins({"_id": 1}, coll="x"), "$db": "config"}, "the local database": {**ins({"_id": 1}, coll="x"), "$db": "local"}, "bulkWrite": adm({"bulkWrite": 1, "ops": [{"insert": 0, "document": {"_id": 9}}], "nsInfo": [{"ns": "@db.c"}]}),
+      "renameCollection": adm({"renameCollection": "@db.c", "to": "@db.d"}), "an upsert": upd({"_id": 9}, {"$set": {"a": 1}}, upsert=True), "a new collection": ins({"_id": 1}, coll="n6")}
 for t, cmd in IN.items():
     large("Transactions", f"first command: {t}", *within(cmd, {"find": "c", "sort": {"_id": 1}}), setup=ONE, fails="maybe", state=False, ignore=["cursor.firstBatch"] if "$" in t or "list" in t or "system" in t else [])
     large("Transactions", f"second command: {t}", *within({"find": "c", "limit": 1, "singleBatch": True}, cmd, end="commitTransaction"), setup=ONE, fails="maybe", state=False, ignore=["cursor.firstBatch"] if "$" in t or "list" in t or "system" in t else [])
@@ -256,7 +246,7 @@ def counted(read, deeds):
     """How much counters grew with each thing done."""
     def call(x):
         x.run({"create": "t"})
-        x.run(ins({"_id": -1, "a": 0}, c="t"))
+        x.run(ins({"_id": -1, "a": 0}, coll="t"))
         out = {}
         for title, cmd in deeds.items():
             a = read(x)
@@ -270,9 +260,9 @@ def counted(read, deeds):
     return call
 
 
-SMALL = {"insert": ins({"_id": 1, "a": [1]}, {"_id": 2, "a": [2]}, c="t"), "find": {"find": "t"}, "update": upd({}, {"$set": {"b": 1}}, c="t", multi=True), "two updates": upd({"_id": 1}, {"$set": {"b": 2}}, {"$set": {"b": 3}}, c="t"), "findAndModify": {"findAndModify": "t", "query": {}, "update": {"$set": {"z": 1}}}, "aggregate": agg({"$match": {}}, on="t"), "count": {"count": "t"}, "distinct": {"distinct": "t", "key": "a"}, "delete": {"delete": "t", "deletes": [{"q": {"_id": 1}, "limit": 1}]},
-         "createIndexes": mk({"a": 1}, c="t"), "listIndexes": {"listIndexes": "t"}, "collStats": {"collStats": "t"}, "mapReduce": {"mapReduce": "t", "map": Code("function() { emit(1, 1); }"), "reduce": Code("function() { return 1; }"), "out": {"inline": 1}}, "$lookup": agg({"$lookup": {"from": "t", "localField": "a", "foreignField": "a", "as": "x"}}, on="u"), "explain": {"explain": {"find": "t"}},
-         "a filter that is wrong": {"find": "t", "filter": {"$bad": 1}}, "a pipeline update": upd({"_id": 2}, [{"$set": {"b": 9}}], c="t"), "arrayFilters": upd({"_id": 2}, {"$set": {"a.$[i]": 5}}, c="t", arrayFilters=[{"i": 2}]), "bulkWrite": adm({"bulkWrite": 1, "ops": [{"insert": 0, "document": {"_id": 70}}, {"insert": 0, "document": {"_id": 71}}, {"delete": 0, "filter": {"_id": 70}}], "nsInfo": [{"ns": "@db.t"}]})}
+SMALL = {"insert": ins({"_id": 1, "a": [1]}, {"_id": 2, "a": [2]}, coll="t"), "find": {"find": "t"}, "update": upd({}, {"$set": {"b": 1}}, coll="t", multi=True), "two updates": upd({"_id": 1}, {"$set": {"b": 2}}, {"$set": {"b": 3}}, coll="t"), "findAndModify": {"findAndModify": "t", "query": {}, "update": {"$set": {"z": 1}}}, "aggregate": agg({"$match": {}}, on="t"), "count": {"count": "t"}, "distinct": {"distinct": "t", "key": "a"}, "delete": {"delete": "t", "deletes": [{"q": {"_id": 1}, "limit": 1}]},
+         "createIndexes": mk({"a": 1}, coll="t"), "listIndexes": {"listIndexes": "t"}, "collStats": {"collStats": "t"}, "mapReduce": {"mapReduce": "t", "map": Code("function() { emit(1, 1); }"), "reduce": Code("function() { return 1; }"), "out": {"inline": 1}}, "$lookup": agg({"$lookup": {"from": "t", "localField": "a", "foreignField": "a", "as": "x"}}, on="u"), "explain": {"explain": {"find": "t"}},
+         "a filter that is wrong": {"find": "t", "filter": {"$bad": 1}}, "a pipeline update": upd({"_id": 2}, [{"$set": {"b": 9}}], coll="t"), "arrayFilters": upd({"_id": 2}, {"$set": {"a.$[i]": 5}}, coll="t", arrayFilters=[{"i": 2}]), "bulkWrite": adm({"bulkWrite": 1, "ops": [{"insert": 0, "document": {"_id": 70}}, {"insert": 0, "document": {"_id": 71}}, {"delete": 0, "filter": {"_id": 70}}], "nsInfo": [{"ns": "@db.t"}]})}
 
 
 def of_top(x):
@@ -330,7 +320,7 @@ def fail(data, mode=None, name="failCommand"):
 POINTS = {
     "an error": [fail({"failCommands": ["ping"], "errorCode": 91}), {"ping": 1}, {"ping": 1}], "twice, with labels": [fail({"failCommands": ["ping"], "errorCode": 9999, "errorLabels": ["a", "b"]}, {"times": 2})] + [{"ping": 1}] * 3, "after two others": [fail({"failCommands": ["ping"], "errorCode": 11600}, {"skip": 2})] + [{"ping": 1}] * 4, "without an error": [fail({"failCommands": ["ping"]}), {"ping": 1}],
     "a write concern error": [fail({"failCommands": ["insert"], "writeConcernError": {"code": 91, "errmsg": "x", "errorLabels": ["RetryableWriteError"]}}), ins({"_id": 9}), ins({"_id": 10})], "a write concern error, retryable": [fail({"failCommands": ["insert"], "writeConcernError": {"code": 91, "errmsg": "x"}}), ins({"_id": 9}, **LSID, txnNumber=Int64(5))],
-    "a label for a retryable write": [fail({"failCommands": ["insert"], "errorCode": 91}, {"times": 2}), ins({"_id": 9}, **LSID, txnNumber=Int64(6)), ins({"_id": 9})], "no labels": [fail({"failCommands": ["insert"], "errorCode": 91, "errorLabels": []}), ins({"_id": 9}, **LSID, txnNumber=Int64(7))], "another collection": [fail({"failCommands": ["insert"], "errorCode": 8, "namespace": "@db.other"}), ins({"_id": 9}), ins({"_id": 9}, c="other")],
+    "a label for a retryable write": [fail({"failCommands": ["insert"], "errorCode": 91}, {"times": 2}), ins({"_id": 9}, **LSID, txnNumber=Int64(6)), ins({"_id": 9})], "no labels": [fail({"failCommands": ["insert"], "errorCode": 91, "errorLabels": []}), ins({"_id": 9}, **LSID, txnNumber=Int64(7))], "another collection": [fail({"failCommands": ["insert"], "errorCode": 8, "namespace": "@db.other"}), ins({"_id": 9}), ins({"_id": 9}, coll="other")],
     "another program": [fail({"failCommands": ["insert"], "errorCode": 8, "appName": "nope"}), ins({"_id": 9})], "all commands": [fail({"failAllCommands": True, "errorCode": 8, "failCommands": []}, {"times": 1}), {"ping": 1}, {"ping": 1}],
     "in a transaction": [fail({"failCommands": ["find"], "errorCode": 251}), {"find": "c", **LSID, "txnNumber": Int64(20), "startTransaction": True, "autocommit": False}], "at the commit": [ins({"_id": 9}, **LSID, txnNumber=Int64(21), startTransaction=True, autocommit=False), fail({"failCommands": ["commitTransaction"], "errorCode": 91}), *[adm({"commitTransaction": 1, **LSID, "txnNumber": Int64(21), "autocommit": False})] * 2],
     "before a retryable write is kept": [fail({"failBeforeCommitExceptionCode": 91, "closeConnection": False}, name="onPrimaryTransactionalWrite"), *[ins({"_id": 9}, **LSID, txnNumber=Int64(30))] * 2, fail(None, "off", "onPrimaryTransactionalWrite")]}
@@ -348,7 +338,7 @@ def token(change, on="c", what=None, then=(), of="c", way="resumeAfter"):
         for c in ("c", "d"):
             x.run({"create": c})
         cur = x.run({"aggregate": 1, "pipeline": [{"$changeStream": {"showExpandedEvents": True}}], "cursor": {}})["cursor"]
-        x.run(ins({"_id": 1}, c="d"))
+        x.run(ins({"_id": 1}, coll="d"))
         x.run(mk({"a": 1}))
         x.run(ins({"_id": 1}))
         got = {}
@@ -391,7 +381,7 @@ MODS = {"an index and a validator": {"index": {"name": "a", "expireAfterSeconds"
         "images and _id hidden": {"changeStreamPreAndPostImages": {"enabled": True}, "index": {"name": "_id_", "hidden": True}}, "a validator and a size, though not capped": {"validator": {"a": 1}, "cappedSize": 4096}}
 CAPS = {"both limits": {"cappedSize": 8192, "cappedMax": 100}, "the number": {"cappedMax": 50}, "the size, an index and a validator": {"cappedSize": 8192, "index": {"name": "a", "hidden": True}, "validator": {"b": 1}}, "a size that is wrong, and a validator": {"cappedSize": -1, "validator": {"b": 1}}}
 for t, m, capped in [(t, m, False) for t, m in MODS.items()] + [(t, m, True) for t, m in CAPS.items()]:
-    first = [{"create": "m", **({"capped": True, "size": 4096} if capped else {})}, mk({"a": 1}, c="m", **({} if capped else {"expireAfterSeconds": 5}))]
+    first = [{"create": "m", **({"capped": True, "size": 4096} if capped else {})}, mk({"a": 1}, coll="m", **({} if capped else {"expireAfterSeconds": 5}))]
     name = f"collMod{' of a capped collection' if capped else ''}: {t}"
     large("Change streams", f"{name}, as an event", events([*first, {"collMod": "m", **m}], stream={"showExpandedEvents": True}, on=None), timeout=60)
     other("collMod", f"{name}, and what is left", *first, {"collMod": "m", **m}, {"run": {"listCollections": 1, "filter": {"name": "m"}}, "ignore": ["cursor.firstBatch.*.info.uuid"]}, {"listIndexes": "m"}, fails="maybe", state=False)
@@ -426,7 +416,7 @@ def undefined(x):
     raw = lambda i: RawBSONDocument(b"\x11\x00\x00\x00\x10_id\x00" + i.to_bytes(4, "little") + b"\x06a\x00\x00")
     x.db.u.insert_many([raw(10), raw(11)])
     x.run(UNDEF)
-    x.run(mk({"a": 1}, c="u"))
+    x.run(mk({"a": 1}, coll="u"))
     return [[x.db.command({"count": "u", "query": q}), len(list(x.db.u.find(q, {"_id": 0, "a": 1}))), len(list(x.db.u.find(q)))] for q in ({"a": {"$ne": None}}, {"a": {"$nin": [None, 4]}}, {"a": {"$type": "undefined"}}, {"a": {"$exists": True}}, {"a": None}, {"a": {"$gte": None}})]
 
 
@@ -449,7 +439,7 @@ SYS = ("system.profile", "system.views", "system.foo", "system.js")
 writes("bulkWrite", {f"into {n}: {next(iter(op))}": adm({"bulkWrite": 1, "ops": [op], "nsInfo": [{"ns": f"@db.{n}"}]}) for n in SYS for op in ({"update": 0, "filter": {"_id": 1}, "updateMods": {"$set": {"s": 1}}}, {"insert": 0, "document": {"_id": 1}}, {"delete": 0, "filter": {"_id": 1}})}, fails="maybe", state=False)
 writes("delete", {f"from {n}": {"delete": n, "deletes": [{"q": {}, "limit": 0}]} for n in SYS}, fails="maybe", state=False)
 for t, more in {"": {}, ", told to check": {"bypassDocumentValidation": False}, ", told not to": {"bypassDocumentValidation": True}}.items():
-    other("applyOps", f"a validator{t}", {"create": "v"}, ins({"_id": 1, "a": 1}, c="v"), {"collMod": "v", "validator": {"a": 1}}, adm({"applyOps": [{"op": "i", "ns": "@db.v", "o": {"_id": 2}}], **more}),
+    other("applyOps", f"a validator{t}", {"create": "v"}, ins({"_id": 1, "a": 1}, coll="v"), {"collMod": "v", "validator": {"a": 1}}, adm({"applyOps": [{"op": "i", "ns": "@db.v", "o": {"_id": 2}}], **more}),
           adm({"applyOps": [{"op": "u", "ns": "@db.v", "o2": {"_id": 1}, "o": {"$v": 2, "diff": {"u": {"a": 3}}}}], **more}), {"find": "v"}, fails="maybe")
 others("filemd5", {f"a state that is {t}": {"filemd5": 1, "root": "fs", "partialOk": True, "md5state": v} for t, v in {"a number": 5, "a text": "x", "null": None, "too short": b"abc"}.items()}, fails="maybe")
 area("Users and security")[1]("rolesInfo", {f"built-in roles of {d}": {"rolesInfo": 1, "showBuiltinRoles": True, "$db": d} for d in ("$external",)}, fails="maybe")

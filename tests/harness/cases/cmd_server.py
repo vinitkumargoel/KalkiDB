@@ -5,15 +5,11 @@ import time
 
 from bson import Int64
 
-from cases._make import maker, no, taken
+from cases._make import adm, maker, no, taken
 from lib import Ref
 
 CASES, case, table = maker("Other commands")
 ALONE = {"lane": "server settings"}   # servers of their own
-
-
-def adm(name, value=1, **more):
-    return {name: value, **more, "$db": "admin"}
 
 
 def kinds(v, deep=2):

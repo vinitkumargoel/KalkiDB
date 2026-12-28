@@ -8,6 +8,7 @@ a case. Three of them do most of the work:
 Their steps are marked "maybe": MongoDB decides which of them are refused, and with what."""
 import copy, datetime
 from bson import Binary, Code, DBRef, Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex, Timestamp
+from cases._make import no as bad   # one builder under both names; the case modules take it from here
 
 Dec, L, Bin, Re = Decimal128, Int64, Binary, Regex
 D = lambda *a: datetime.datetime(*a)
@@ -46,7 +47,6 @@ def case(area, feature, name, setup, steps, **more):
 def agg(pipe, coll="c", **k): return {"aggregate": coll, "pipeline": pipe, "cursor": {"batchSize": 10000}, **k}
 def find(q, coll="c", **k): return {"find": coll, "filter": q, **({"sort": {"_id": 1}} | k)}
 def maybe(command, **k): return {"run": command, "fails": "maybe", **k}
-def bad(command, **k): return {"run": command, "fails": True, **k}
 def lit(v): return {"$literal": v}
 
 # ------------------------------------------------------------ expressions
