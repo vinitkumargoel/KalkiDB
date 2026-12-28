@@ -553,6 +553,9 @@ impl Schema {
                 Rule::Fields(v) => v.iter().map(|x| x.1.weight()).sum(),
                 Rule::Each(s) | Rule::Not(s) => s.weight() * 2,
                 Rule::All(v) | Rule::Any(v) | Rule::One(v) | Rule::List(v) => v.iter().map(Schema::weight).sum(),
+                Rule::Rest(_, Some(s)) => s.weight() * 2,
+                Rule::Other(v, _, other) => v.iter().map(|x| x.1.weight()).chain(other.iter().flatten().map(Schema::weight)).sum(),
+                Rule::Needs(v) => v.iter().map(|x| if let Need::Schema(s) = &x.1 { s.weight() } else { 2 }).sum(),
                 _ => 2,
             })
             .sum::<usize>()
@@ -1141,5 +1144,42 @@ mod tests {
         assert!(!multiple(&el(&seven), &el(&decimal(6176 << 113 | 2))));
         assert!(!multiple(&el(&decimal(6175 << 113 | 35)), &el(&seven)));
         assert!(multiple(&el(&decimal(6175 << 113 | 70)), &el(&seven)));
+    }
+    /// `{keyword: {name: {properties: {a: {}, b: {}, c: {}}}}}`, or without the name, as `additionalItems` has it.
+    fn nested(keyword: &str, name: Option<&str>) -> Vec<u8> {
+        let inner = |o: &mut Vec<u8>| {
+            let at = o.begin_el(DOC, b"properties");
+            for key in ["a", "b", "c"] {
+                let at = o.begin_el(DOC, key.as_bytes());
+                o.end(at);
+            }
+            o.end(at);
+        };
+        doc(|o| {
+            if keyword == "additionalItems" {
+                // it only counts behind a list of items
+                let at = o.begin_el(ARRAY, b"items");
+                o.end(at);
+            }
+            let at = o.begin_el(DOC, keyword.as_bytes());
+            match name {
+                Some(name) => {
+                    let at = o.begin_el(DOC, name.as_bytes());
+                    inner(o);
+                    o.end(at);
+                }
+                None => inner(o),
+            }
+            o.end(at);
+        })
+    }
+    #[test]
+    fn every_subschema_counts_in_the_weight() {
+        let plain = parse(&nested("properties", Some("x")), false).unwrap().weight();
+        assert!(plain >= 5);
+        for (keyword, name) in [("patternProperties", Some("x")), ("additionalProperties", None), ("dependencies", Some("x")), ("additionalItems", None)] {
+            let w = parse(&nested(keyword, name), false).unwrap().weight();
+            assert!(w >= plain - 1, "{keyword}: {w} against {plain}");
+        }
     }
 }
