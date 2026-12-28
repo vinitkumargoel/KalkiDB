@@ -5,8 +5,8 @@ usage: sameindex.py <port> [seconds]      (a running server; replaces the databa
 import os, random, sys, threading, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "harness"))
 from wire import Wire
-import threads
-threads.watch()
+import threads as thread_errors
+thread_errors.watch()
 P=int(sys.argv[1]);S=float(sys.argv[2]) if len(sys.argv)>2 else 20;N=60000
 w=Wire(P); w.run({"drop":"c","$db":"t"})
 for k in range(0,N,5000): w.run({"insert":"c","documents":[{"_id":i,"a":i%10,"b":(i*7)%10,"p":"x"*50} for i in range(k,k+5000)],"$db":"t"})
@@ -47,5 +47,5 @@ def rd(s):
             else: st["failed"]+=1; raise
 T=[threading.Thread(target=rd,args=(i,)) for i in range(4)]+[threading.Thread(target=flip)]
 [t.start() for t in T]; time.sleep(S); stop.append(1); [t.join() for t in T]
-bad=bool(st["wrong"] or st["failed"] or not st["ok"] or threads.failed())
-print("WRONG" if bad else "OK",st); threads.finish(bad)
+bad=bool(st["wrong"] or st["failed"] or not st["ok"] or thread_errors.failed())
+print("WRONG" if bad else "OK",st); thread_errors.finish(bad)

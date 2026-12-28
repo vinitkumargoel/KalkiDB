@@ -102,7 +102,7 @@ while time.time() - begin < secs:
     except bson.errors.InvalidBSON as e: 
         if "year" not in str(e) and "date" not in str(e) and "utf-8" not in str(e) and "regular" not in str(e): bad += 1; print("bad reply", str(e)[:200], m[:300], body[:300])
     except OSError: closed += 1; s.close(); s = connect()
-c = pymongo.MongoClient("127.0.0.1", port)
+c = pymongo.MongoClient("127.0.0.1", port, datetime_conversion="DATETIME_AUTO")   # what was stored may hold dates that Python has no type for
 valid = [c.f.command("validate", n)["valid"] for n in c.f.list_collection_names()]
 text = open(root + "/log").read()
 died = server.poll() is not None

@@ -5,8 +5,8 @@ python3 tests/nextpage.py <port> <seconds> <seed>"""
 import datetime, random, sys, threading, time
 import os
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "harness"))
-import threads
-threads.watch()
+import threads as thread_errors
+thread_errors.watch()
 import pymongo
 from bson import Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex, encode
 from pymongo.errors import OperationFailure
@@ -199,5 +199,5 @@ finally:
     stop.set()
     [t.join() for t in th]
 client.drop_database(db)
-threads.finish()
+thread_errors.finish()
 print(f"seed {seed}: OK, {runs} queries, {found} with an answer, {pages} pages")

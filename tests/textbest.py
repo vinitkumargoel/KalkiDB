@@ -5,8 +5,8 @@ Build the server with --features tiny-segments: it then says of many documents t
 import atexit, random, shutil, subprocess, sys, tempfile, threading
 import os
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "harness"))
-import threads
-threads.watch()
+import threads as thread_errors
+thread_errors.watch()
 import pymongo
 
 binary, port, seed = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) > 3 else 1
@@ -42,5 +42,5 @@ try:
         assert len(ids) == len(set(ids)) == 20, f"seed {seed}: {ids}"
 finally:
     stop.set(); [t.join() for t in writers]
-threads.finish()
+thread_errors.finish()
 print("OK")

@@ -13,8 +13,8 @@ import threading
 import time
 import os
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "harness"))
-import threads
-threads.watch()
+import threads as thread_errors
+thread_errors.watch()
 
 from bson import Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex
 from pymongo import MongoClient
@@ -208,6 +208,6 @@ check(next(cu)["_id"] in (5, 9990) and mem() - had < 300, "memory of an open cur
 cu.close()
 client.drop_database(db.name)
 if other is not None: other.client.drop_database(db.name)
-wrong += len(threads.failed())
+wrong += len(thread_errors.failed())
 print(f"seed {seed}: {'OK' if not wrong else f'{wrong} WRONG'}, {tried} answers" + (f", {less} times fewer keys than the other server" if other is not None else ""))
 sys.exit(wrong > 0)

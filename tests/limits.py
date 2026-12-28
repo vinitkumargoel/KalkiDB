@@ -10,8 +10,8 @@ from pymongo.errors import PyMongoError
 from pymongo.write_concern import WriteConcern
 
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "harness"))
-import threads
-threads.watch()
+import threads as thread_errors
+thread_errors.watch()
 binary, port, wanted = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
 bad = done = 0
 servers = []
@@ -310,8 +310,8 @@ for name, f in S.items():
     try: f()
     except Exception as e:
         import traceback; check(False, f"{name}: {e!r:.200} " + traceback.format_exc()[-500:])
-    for text in threads.failed(): check(False, f"{name}: {text}")
-    threads.FAILED.clear()
+    for text in thread_errors.failed(): check(False, f"{name}: {text}")
+    thread_errors.FAILED.clear()
     for s in servers:
         if s.alive(): s.stop(9)
     print(f"{name}: {done - before[1]} checks, {bad - before[0]} failed, {time.time() - t:.0f} s", flush=True)
