@@ -34,6 +34,7 @@ def prepare(suite):
     for f in glob.glob(f"{root}/{src}/*.sql"): open(f"{d}/sql/{os.path.basename(f)}", "w").write(plain(open(f).read()))
     subprocess.run(PSQL + ["-c", f"drop database if exists tpl_{suite}", "-c", f"create database tpl_{suite} template tpl"], check=True, capture_output=True)
     r = subprocess.run(PSQL + ["-d", f"tpl_{suite}", "-f", f"sql/{helpers}.sql"], cwd=d, capture_output=True, text=True)
+    if r.stderr: print(r.stderr, file=sys.stderr)  # psql ends with 0 even when a statement failed
     if suite == "dist": subprocess.run(PSQL + ["-d", "tpl_dist"], input="""CREATE OR REPLACE FUNCTION documentdb_distributed_test_helpers.evaluate_query_expression(documentdb_core.bson, documentdb_core.bson) RETURNS bool LANGUAGE plpgsql AS $$ BEGIN PERFORM dt.tell('evaluate_query_expression', ARRAY[$1::text, $2::text]); RETURN true; END $$;
 CREATE OR REPLACE FUNCTION documentdb_distributed_test_helpers.evaluate_expression_get_first_match(documentdb_core.bson, documentdb_core.bson) RETURNS documentdb_core.bson LANGUAGE plpgsql AS $$ BEGIN PERFORM dt.tell('evaluate_query_expression', ARRAY[$1::text, $2::text]); RETURN $2; END $$;""", text=True)
     return d

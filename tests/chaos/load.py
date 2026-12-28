@@ -1,10 +1,10 @@
 """Many clients that write, read and move things in transactions and keep a record of what they were told.
 Load.start() begins, Load.stop() returns the record, judge() compares it with what the servers hold in the end."""
-import collections, hashlib, itertools, multiprocessing as mp, os, random, threading, time
+import collections, hashlib, itertools, multiprocessing as mp, random, threading, time
 import pymongo
 from bson.raw_bson import RawBSONDocument
 from pymongo import ReturnDocument
-from pymongo.errors import ConnectionFailure, OperationFailure, PyMongoError, WriteConcernError
+from pymongo.errors import ConnectionFailure, OperationFailure, PyMongoError
 from pymongo.read_concern import ReadConcern
 from pymongo.read_preferences import ReadPreference, SecondaryPreferred
 from pymongo.write_concern import WriteConcern
@@ -149,8 +149,6 @@ class Worker:
         try:
             ops += f()
             ok = True
-        except OperationFailure as e:
-            err = e
         except PyMongoError as e:
             err = e
         self.log.append(Txn(self.session, t0, time.time(), ok, ops or op, what="single", **o))

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs the same operations on our server and on a real MongoDB, and counts the features that give the same answers.
 README.md says how to use it and how to write cases."""
-import argparse, collections, concurrent.futures, importlib, json, math, multiprocessing, os, random, signal, sys, threading, time, traceback
+import argparse, collections, concurrent.futures, importlib, json, multiprocessing, os, random, signal, sys, threading, time, traceback
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path[:0] = [HERE]; sys.dont_write_bytecode = True
 import lib
 from servers import Lab
@@ -239,6 +239,6 @@ def main():
     if crashes: print(f"\nOUR SERVER CRASHED {len(crashes)} times:"); [print(f"  {x[:700]}") for x in crashes[:5]]
     now = {"features": features, "cases": [{"file": c["file"], "area": c["area"], "feature": c["feature"], "name": c["name"], **{k: v for k, v in r.items() if v}} for c, r in zip(CASES, results)]}
     if args.json: json.dump(now, open(args.json, "w"), indent=1, ensure_ascii=False)
-    if args.against: return int(changes(now, json.load(open(args.against))) > 0 or bool(crashes))
-    return int(bool(crashes) or bool(bad))
+    worse = changes(now, json.load(open(args.against))) if args.against else 0
+    return int(bool(crashes) or bool(bad) or worse > 0)
 if __name__ == "__main__": sys.exit(main())

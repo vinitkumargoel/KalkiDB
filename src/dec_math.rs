@@ -5,17 +5,15 @@
 //! one. To give the same digits, each function here takes the same steps with the same roundings: `near` is where a step of
 //! that library ends. What the steps are made of is in `quad` and `quad_fn`.
 use crate::dec::Dec::{self, *};
-use crate::dec::Round;
-use crate::quad::{self, HALF, HALF_PI, LN2, LN10, LOG10_E, ONE, Quad};
+use crate::dec::{DIGITS, EMAX, EMIN, Round};
+use crate::quad::{self, HALF, HALF_PI, LN2, LN10, LOG10_E, ONE, Quad, over, times};
 use std::cmp::Ordering;
 use std::sync::{LazyLock, OnceLock};
 
-const EMIN: i32 = -6176;
-const EMAX: i32 = 6111;
 const fn num(coef: u128, exp: i32) -> Dec {
     Num { neg: false, coef, exp }
 }
-const TOP: u128 = 10u128.pow(34);
+const TOP: u128 = 10u128.pow(DIGITS);
 const PI: Dec = num(3141592653589793238462643383279503, -33);
 const PI_1_2: Dec = num(1570796326794896619231321691639751, -33);
 const PI_1_4: Dec = num(785398163397448309615660845819876, -33);
@@ -191,7 +189,7 @@ fn fma(x: Dec, y: Dec, z: Dec) -> Dec {
 }
 /// The nearest decimal; `more` says that a little is missing.
 fn fit(neg: bool, c: Big, exp: i32, more: bool) -> Dec {
-    let cut = (c.digits() as i32 - 34).max(EMIN - exp).max(0) as u32;
+    let cut = (c.digits() as i32 - DIGITS as i32).max(EMIN - exp).max(0) as u32;
     if cut > c.digits() {
         return Num { neg, coef: 0, exp: EMIN };
     }
@@ -222,22 +220,10 @@ impl Big {
         self.0 == [0; 6]
     }
     fn plus(&self, o: &Big) -> Big {
-        let mut c = 0u128;
-        Big(std::array::from_fn(|i| {
-            c += self.0[i] as u128 + o.0[i] as u128;
-            let r = c as u64;
-            c >>= 64;
-            r
-        }))
+        Big(quad::plus(self.0, o.0).0)
     }
     fn minus(&self, o: &Big) -> Big {
-        let mut b = false;
-        Big(std::array::from_fn(|i| {
-            let (r, x) = self.0[i].overflowing_sub(o.0[i]);
-            let (r, y) = r.overflowing_sub(b as u64);
-            b = x || y;
-            r
-        }))
+        Big(quad::minus(self.0, o.0))
     }
     fn cmp(&self, o: &Big) -> Ordering {
         self.0.iter().rev().cmp(o.0.iter().rev())
@@ -270,27 +256,6 @@ impl Big {
         ((self.0[1] as u128) << 64 | self.0[0] as u128, first, rest)
     }
 }
-/// Multiplies a number, least significant word first. Gives what doesn't fit.
-fn times(m: &mut [u64], k: u64) -> u64 {
-    let mut c = 0u128;
-    for w in m {
-        c += *w as u128 * k as u128;
-        *w = c as u64;
-        c >>= 64;
-    }
-    c as u64
-}
-/// Divides a number and gives the remainder.
-fn over(m: &mut [u64], k: u64) -> u64 {
-    let mut r = 0u128;
-    for w in m.iter_mut().rev() {
-        let x = r << 64 | *w as u128;
-        *w = (x / k as u128) as u64;
-        r = x % k as u128;
-    }
-    r as u64
-}
-
 // ---- exponents and logarithms ----
 
 /// e^x for a number of binary digits in two parts.

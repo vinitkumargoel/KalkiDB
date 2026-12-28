@@ -6,7 +6,7 @@ usage: speed.py <before> <after> [options]     <before> and <after> are server b
 Both servers run all the time and take turns in short slices, so that a busy moment of the machine hits both. The servers use
 the first half of the CPUs and the clients the other half. Work runs on several servers of each build, because how the
 system happened to lay out one server's data can alone make 30% difference."""
-import argparse, json, math, os, signal, statistics, subprocess, sys, tempfile, time
+import argparse, json, os, signal, statistics, subprocess, sys, tempfile, time
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path[:0] = [HERE]; sys.dont_write_bytecode = True
 import mongodb, queries
 from servers import Lab

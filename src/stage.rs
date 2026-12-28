@@ -359,8 +359,7 @@ pub fn path(s: &str) -> Res<Path> {
 /// The value of an expression that reads no document.
 pub fn constant(e: &El) -> Res<Option<V<'static>>> {
     let x = expr::parse(e)?;
-    let mut reads = vec![];
-    if x.deps(&mut reads) && reads.is_empty() { x.run(EMPTY).map(Some) } else { Ok(None) }
+    if crate::acc_parse::fixed(&x) { x.run(EMPTY).map(Some) } else { Ok(None) }
 }
 /// Refuses a field to sort by that was there before.
 pub fn once(v: &[(Path, bool)]) -> Res<()> {

@@ -6,7 +6,7 @@ use crate::bson::*;
 use crate::err::*;
 use crate::expr::json;
 use crate::geo::{self, Grid, Near, Shape};
-use crate::index::{Def, Keys, MAX_KEY, SEEN_OTHER, cut_key};
+use crate::index::{too_large, Def, Keys, MAX_KEY, SEEN_OTHER, cut_key};
 use crate::query::Path;
 
 /// Cells for a shape that is no point.
@@ -33,7 +33,7 @@ pub fn is_place(e: &El) -> bool {
     matches!(e.as_str(), Some("2d" | "2dsphere"))
 }
 /// Reads an index specification with a key of the kind `plugin`.
-pub fn parse(d: &[u8], k: &[u8], plugin: &str) -> Res<Geo> {
+pub fn parse(d: &[u8], plugin: &str) -> Res<Geo> {
     let num = |k: &str| get(d, k.as_bytes()).filter(|e| e.is_num());
     if plugin == "2dsphere" {
         let v = num("2dsphereIndexVersion");
@@ -47,7 +47,6 @@ pub fn parse(d: &[u8], k: &[u8], plugin: &str) -> Res<Geo> {
     let or = Grid::default();
     let bits = given[0].unwrap_or(or.bits as f64);
     let grid = Grid { bits: if (1.0..33.0).contains(&bits) { bits as u32 } else { 0 }, min: given[1].unwrap_or(or.min), max: given[2].unwrap_or(or.max) };
-    let _ = k;
     Ok(Flat { grid, given })
 }
 /// Refuses options that don't go together. MongoDB finds these when it builds the index.
@@ -78,7 +77,7 @@ pub fn check(g: &Geo, d: &[u8], k: &[u8]) -> Res<()> {
             if grid.bits == 0 {
                 return err(72, format!("bits for hash must be > 0 and <= 32, but {} bits were specified", given[0].unwrap_or(0.0) as i64));
             }
-            let (min, max) = (crate::check::shown(grid.min), crate::check::shown(grid.max));
+            let (min, max) = (crate::show::general(grid.min, 6), crate::show::general(grid.max, 6));
             if !(grid.max > grid.min) || !grid.min.is_finite() || grid.max.is_infinite() {
                 return err(72, format!("region for hash must be valid and have positive area, but [{min}, {max}] was specified"));
             }
@@ -297,9 +296,7 @@ impl Geo {
             let (key, long) = joined(p);
             cut |= long;
             size += key.len() + 24;
-            if size > 100 << 20 {
-                return err(146, format!("the keys of index '{}' for one document take more than 100 MB", def.name));
-            }
+            too_large(size, &def.name)?;
             v.push(key);
             Ok(())
         })?;

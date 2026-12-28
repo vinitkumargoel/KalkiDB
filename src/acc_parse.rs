@@ -212,7 +212,7 @@ fn fractions(field: &str, name: &str, op: Op, a: &El) -> Res<AccDef> {
             return err(40413, format!("BSON field '{name}.{k}' is a duplicate field"));
         }
     }
-    let gone = |k: &str| Err { code: 40414, extra: vec![], msg: format!("BSON field '{name}.{k}' is missing but a required field") };
+    let gone = |k: &str| fault(40414, format!("BSON field '{name}.{k}' is missing but a required field"));
     let input = input.ok_or_else(|| gone("input"))?;
     let method = method.ok_or_else(|| gone("method"))?;
     let half = V::array([V::f64(0.5)]);
@@ -247,7 +247,7 @@ pub fn fixed(x: &Ex) -> bool {
 }
 /// The fractions $percentile is asked for.
 pub fn ranks(v: &V) -> Res<Vec<f64>> {
-    let why = |code: i32, e: &El| Err { code, extra: vec![], msg: format!("The $percentile 'p' field must be an array of numbers from [0.0, 1.0], but found: {}", crate::acc::show(e)) };
+    let why = |code: i32, e: &El| fault(code, format!("The $percentile 'p' field must be an array of numbers from [0.0, 1.0], but found: {}", crate::acc::show(e)));
     if v.t != ARRAY || is_empty(&v.b) {
         return Err(why(7750301, &v.el()));
     }

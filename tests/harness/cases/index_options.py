@@ -2,23 +2,14 @@
 import datetime
 from bson import Decimal128, Int64, MaxKey, MinKey, Regex, Timestamp
 from lib import Ref
+from cases._make import EN2
+from cases._index import NATURAL, ix, coll, find, upd, ins, make
 
 A = "Index types and options"
 CASES = []
 def case(feature, name, setup, steps, **k):
     area, feature = feature if isinstance(feature, tuple) else (A, feature)
     CASES.append({"area": area, "feature": feature, "name": name, "setup": setup, "steps": steps, **k})
-def ix(key, **o): return {"key": key, "name": o.pop("name", None) or "_".join(f"{k}_{v}" for k, v in key.items()), **o}
-def coll(docs, *indexes, **options): return {"c": {"docs": docs, "indexes": list(indexes), **({"options": options} if options else {})}}
-def make(*specs, on="c", **k): return {"createIndexes": on, "indexes": list(specs), **k}
-NATURAL = {"$natural": 1}
-def find(f, hint=None, **k):
-    group = k.pop("group", None); st = {"run": {"find": "c", "filter": f, **k}, "all": True, "unordered": "sort" not in k}
-    if hint is not None: st["run"]["hint"] = hint
-    if group: st["same"] = group
-    return st
-def upd(q, u, **k): return {"update": "c", "updates": [{"q": q, "u": u, **k}]}
-def ins(*docs, **k): return {"insert": "c", "documents": list(docs), **k}
 def refused(feature, name, *specs, taken=(), **k):
     """One case for each; MongoDB accepts those in `taken`."""
     for n, s in enumerate(specs): case(feature, f"{name} {n}: {str(s)[:90]}", {"c": [{"_id": 1}]}, [make(s)], fails=n not in taken, **k)
@@ -82,7 +73,6 @@ case(Q, "given when it is made, and with other options", coll([{"_id": 1, "a": 1
 
 # ---------------------------------------------------------------- indexes with a collation
 C = "Collation"
-EN2 = {"locale": "en", "strength": 2}
 CD = [{"_id": i, "s": s, "n": i % 3} for i, s in enumerate(["apple", "Apple", "APPLE", "äpple", "banana", "Banana", "a", "A", "", "ab", "10", "9", None, 5, ["Apple", "x"], {"k": "Apple"}, {"k": "apple"}, "co-op", "coop", "CO OP"])] + [{"_id": 90}]
 CQ = [{"s": "apple"}, {"s": "APPLE"}, {"s": {"$gt": "apple"}}, {"s": {"$gte": "A", "$lt": "b"}}, {"s": {"$in": ["Apple", "BANANA", 5]}}, {"s": {"$ne": "apple"}}, {"s": 5}, {"s": None}, {"s": {"k": "APPLE"}}, {"s": ["apple", "X"]}, {"s": Regex("^a")}, {"s": Regex("^A", "i")}, {"s": {"$gte": 1}}, {"s": "coop"}]
 for n, col in enumerate([EN2, {"locale": "en", "strength": 1}, {"locale": "en"}, {"locale": "en", "numericOrdering": True}, {"locale": "sv"}, {"locale": "en", "alternate": "shifted", "strength": 2}]):

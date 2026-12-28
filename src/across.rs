@@ -3,9 +3,9 @@
 use crate::bson::*;
 use crate::cmd::Cx;
 use crate::err::*;
+use crate::hash::hex;
 use crate::mesh::{self, Mesh};
 use crate::oplog::doc;
-use crate::route::STALE;
 use crate::router::{self, again};
 use crate::shard::put_majority;
 use crate::txn::{self, Key, NO_TXN};
@@ -71,11 +71,11 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
     let there = all.lock().unwrap().get(&key).cloned();
     let was = there.as_ref().map_or(-1, |t| t.lock().unwrap().num);
     if num < was {
-        return err(225, format!("txnNumber {num} is less than last txnNumber {was} seen in session {}", txn::hex(&key[..16])));
+        return err(225, format!("txnNumber {num} is less than last txnNumber {was} seen in session {}", hex(&key[..16])));
     }
     if start {
         if num == was {
-            return err(117, format!("txnNumber {num} for session {} already started", txn::hex(&key[..16])));
+            return err(117, format!("txnNumber {num} for session {} already started", hex(&key[..16])));
         }
         if let Some(t) = there {
             let mut t = t.lock().unwrap();
@@ -106,7 +106,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
         if cx.name == "commitTransaction" {
             return Ok(()); // another router may have begun it
         }
-        return err(NO_TXN, format!("cannot continue txnId {was} for session {} with txnId {num}", txn::hex(&key[..16])));
+        return err(NO_TXN, format!("cannot continue txnId {was} for session {} with txnId {num}", hex(&key[..16])));
     };
     let state = {
         let mut t = t.lock().unwrap();
@@ -227,7 +227,7 @@ pub fn end(cx: &mut Cx, m: &Mesh, o: &mut Vec<u8>) -> Res<()> {
         if m.set(&at).is_err() {
             router::know_shards(m)?;
         }
-        return ask(cx, m, &at, num, &[], o);
+        return ask(cx, m, &at, num, &[]);
     };
     let (readers, writers): (Vec<String>, Vec<String>) = {
         let t = t.lock().unwrap();
@@ -275,20 +275,18 @@ fn commit(cx: &Cx, m: &Mesh, num: i64, readers: &[String], writers: &[String], o
             router::pass_on(&d, o);
             Ok(())
         }
-        [first, ..] => ask(cx, m, first, num, writers, o),
+        [first, ..] => ask(cx, m, first, num, writers),
     }
 }
 /// Has one shard see a transaction through on several, or say what became of it.
-fn ask(cx: &Cx, m: &Mesh, at: &str, num: i64, shards: &[String], _: &mut Vec<u8>) -> Res<()> {
+fn ask(cx: &Cx, m: &Mesh, at: &str, num: i64, shards: &[String]) -> Res<()> {
     let b = doc(|o| {
         o.i64("_commit", num);
         if let Some(s) = get(cx.body, b"lsid") {
             o.el(&El { key: b"session", ..s });
         }
         o.raw(ARRAY, b"shards", &V::array(shards.iter().map(|s| V::str(s))).b);
-        if let Some(l) = crate::work::left() {
-            o.i64("maxTimeMS", (l.as_millis() as i64).max(1));
-        }
+        mesh::put_left(o);
         put_majority(o);
         router::put_common(o, "admin");
     });
@@ -296,5 +294,5 @@ fn ask(cx: &Cx, m: &Mesh, at: &str, num: i64, shards: &[String], _: &mut Vec<u8>
 }
 /// Does the transaction have to be run again as a whole after this?
 pub fn transient(code: i32) -> bool {
-    code == STALE || again(code) || txn::transient(code) || mesh::lost(code) || code == 133
+    again(code) || txn::transient(code) || mesh::lost(code) || code == 133
 }

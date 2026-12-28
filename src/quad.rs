@@ -66,7 +66,30 @@ pub fn down<const N: usize>(m: [u64; N], n: u32) -> [u64; N] {
         at(i + words) >> bits | at(i + words + 1) << 1 << (63 - bits)
     })
 }
+/// Multiplies a number, least significant word first. Gives what doesn't fit.
+#[inline]
+pub fn times(m: &mut [u64], k: u64) -> u64 {
+    let mut c = 0u128;
+    for w in m {
+        c += *w as u128 * k as u128;
+        *w = c as u64;
+        c >>= 64;
+    }
+    c as u64
+}
+/// Divides a number and gives the remainder.
+#[inline]
+pub fn over(m: &mut [u64], k: u64) -> u64 {
+    let mut r = 0u128;
+    for w in m.iter_mut().rev() {
+        let x = r << 64 | *w as u128;
+        *w = (x / k as u128) as u64;
+        r = x % k as u128;
+    }
+    r as u64
+}
 /// The bits of a sum, and whether one more is needed.
+#[inline]
 pub fn plus<const N: usize>(a: [u64; N], b: [u64; N]) -> ([u64; N], bool) {
     let mut c = false;
     let r = std::array::from_fn(|i| {
@@ -77,6 +100,7 @@ pub fn plus<const N: usize>(a: [u64; N], b: [u64; N]) -> ([u64; N], bool) {
     });
     (r, c)
 }
+#[inline]
 pub fn minus<const N: usize>(a: [u64; N], b: [u64; N]) -> [u64; N] {
     let mut c = false;
     std::array::from_fn(|i| {

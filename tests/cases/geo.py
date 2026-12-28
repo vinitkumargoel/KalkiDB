@@ -1,4 +1,4 @@
-"""Geospatial queries. Needs a server built with --features geo-scan while there are no real 2d and 2dsphere indexes.
+"""Geospatial queries.
 Random shapes come from a fixed seed; GEO_SEED and GEO_ROUNDS in the environment change how much is tried."""
 import math, os, random
 R = random.Random(int(os.environ.get('GEO_SEED', 1)))

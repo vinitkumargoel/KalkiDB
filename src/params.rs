@@ -34,6 +34,12 @@ pub static NO_SCAN: AtomicBool = AtomicBool::new(false);
 /// requireApiVersion, likewise.
 pub static NEEDS_API: AtomicBool = AtomicBool::new(false);
 
+/// For a new process that a fork has made: see embed::renew().
+#[cfg(feature = "embed")]
+pub fn forked() {
+    crate::embed::renew_rw(&SET, BTreeMap::new());
+    crate::embed::renew_rw(&LEVELS, BTreeMap::new());
+}
 fn find(name: &str) -> Option<&'static Param> {
     ALL.binary_search_by(|p| p.name.cmp(name)).ok().map(|i| &ALL[i])
 }
@@ -246,11 +252,11 @@ fn asked(d: &[u8], path: &str, out: &mut Vec<(String, i32)>) -> Res<()> {
 
 fn value(cx: &Cx, p: &Param) -> V<'static> {
     match p.name {
-        "authenticationMechanisms" => V::array([X509, "SCRAM-SHA-1", "SCRAM-SHA-256"].into_iter().filter(|m| admits(m)).map(V::str)),
+        "authenticationMechanisms" => V::array(crate::auth::WAYS.into_iter().filter(|m| admits(m)).map(V::str)),
         "featureCompatibilityVersion" => {
             let mut o = vec![];
             let d = o.begin();
-            o.str("version", "9.0");
+            o.str("version", crate::admin::FCV);
             o.end(d);
             V::new(DOC, &o)
         }
@@ -316,7 +322,7 @@ pub fn get_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 Some("runtime") => at = Some('r'),
                 v => return bad(format!("Enumeration value '{}' for field 'getParameter.setAt' is not a valid value.", v.unwrap_or(""))),
             },
-            _ => return err(40415, format!("BSON field 'getParameter.{key}' is an unknown field.")),
+            _ => return crate::err::unknown_field(&format!("getParameter.{key}")),
         }
     }
     let mark = o.len();
@@ -396,4 +402,21 @@ pub fn set_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     was.sort_by_key(|w| w.0);
     o.raw(was[0].1.t, b"was", &was[0].1.b);
     Ok(())
+}
+
+#[cfg(all(test, feature = "embed"))]
+mod tests {
+    use super::*;
+    use crate::embed::renew_rw;
+    #[test]
+    fn renewed_locks() {
+        let m: &'static RwLock<i32> = Box::leak(Box::new(RwLock::new(1)));
+        renew_rw(m, 2);
+        assert_eq!(*m.read().unwrap(), 1);
+        // as of a thread that the new process does not have
+        std::mem::forget(m.read().unwrap());
+        assert!(m.try_write().is_err());
+        renew_rw(m, 3);
+        assert_eq!(*m.try_write().unwrap(), 3);
+    }
 }

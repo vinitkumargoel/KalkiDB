@@ -257,6 +257,15 @@ pub fn compile(src: &str, hidden: bool) -> R<(Module, bool)> {
     c.codes[0] = s.code;
     Ok((Module { src: src.into(), names: c.names, lits: c.lits, codes: c.codes, hidden }, is_fn))
 }
+/// The most a message spells out of one expression. A function or a string is as long as the script makes it, and nested
+/// calls would keep a copy of it for every level.
+const SPELLED: usize = 1000;
+
+/// Adds as much of `s` as still fits.
+fn clip(o: &mut String, s: &str) {
+    o.push_str(&s[..s.floor_char_boundary(SPELLED.saturating_sub(o.len()))]);
+}
+
 fn id_like(s: &str) -> bool {
     !s.is_empty() && !s.as_bytes()[0].is_ascii_digit() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
 }
@@ -297,10 +306,13 @@ impl<'f> Comp<'f> {
             return o.push_str(other);
         }
         match &n.e {
-            E::Name(x) => o.push_str(match &*self.names[*x as usize] {
-                "NaN" | "Infinity" => other,
-                n => n,
-            }),
+            E::Name(x) => clip(
+                o,
+                match &*self.names[*x as usize] {
+                    "NaN" | "Infinity" => other,
+                    n => n,
+                },
+            ),
             E::This => o.push_str("this"),
             E::Super => o.push_str("super"),
             E::Null => o.push_str("null"),
@@ -311,10 +323,13 @@ impl<'f> Comp<'f> {
                 self.desc(x, o, depth + 1);
             }
             E::Big(_) => o.push_str("[bigint]"),
-            E::Regex(s, f) => o.push_str(&format!("/{s}/{f}")),
+            E::Regex(s, f) => clip(o, &format!("/{s}/{f}")),
             E::Str(t) => {
                 o.push('"');
                 for c in t.string().encode_utf16() {
+                    if o.len() >= SPELLED {
+                        break;
+                    }
                     match c {
                         32..127 => o.push(c as u8 as char),
                         _ => o.push_str(&format!("\\u{c:04X}")),
@@ -325,18 +340,18 @@ impl<'f> Comp<'f> {
             E::Paren(x) | E::Chain(x) => self.desc(x, o, depth),
             E::Seq(v) => self.desc(&v[v.len() - 1], o, depth),
             E::Arr(v) => o.push_str(if v.is_empty() { "[]" } else { "[...]" }),
-            E::Func(f) if depth == 0 => o.push_str(self.src.get(f.src.0 as usize..f.src.1 as usize).unwrap_or(other)),
+            E::Func(f) if depth == 0 => clip(o, self.src.get(f.src.0 as usize..f.src.1 as usize).unwrap_or(other)),
             E::Obj(v) if v.is_empty() && depth == 0 => o.push_str("({})"),
             E::Dot(x, k, ..) => {
                 self.desc(x, o, depth + 1);
                 o.push('.');
-                o.push_str(&self.names[*k as usize]);
+                clip(o, &self.names[*k as usize]);
             }
             E::Index(x, k, _) => {
                 self.desc(x, o, depth + 1);
                 match &k.e {
-                    E::Str(t) if id_like(&t.string()) => o.push_str(&format!(".{}", t.string())),
-                    E::Str(t) => o.push_str(&format!("['{}']", t.string())),
+                    E::Str(t) if id_like(&t.string()) => clip(o, &format!(".{}", t.string())),
+                    E::Str(t) => clip(o, &format!("['{}']", t.string())),
                     _ => {
                         o.push('[');
                         self.desc(k, o, depth + 1);
@@ -412,6 +427,15 @@ impl<'f> Comp<'f> {
             Op::Jmp(t) | Op::JmpF(t) | Op::JmpT(t) | Op::JmpFKeep(t) | Op::JmpTKeep(t) | Op::JmpValKeep(t) | Op::JmpDef(t) | Op::JmpNone(t) | Op::JmpNone2(t) | Op::Gosub(_, t) | Op::IterNext(_, t) => *t = to,
             _ => unreachable!(),
         }
+    }
+    /// Marks a variable as not declared yet.
+    fn hole(&mut self, v: &Var) {
+        self.emit(if v.boxed { Op::BoxHole(v.slot) } else { Op::Hole(v.slot) });
+    }
+    /// Puts a name on the stack as text.
+    pub(super) fn push_name(&mut self, n: Name) {
+        let l = self.lit(Lit::Str(Text::new(&self.names[n as usize])));
+        self.emit(Op::Str(l));
     }
     fn lit(&mut self, l: Lit) -> u32 {
         self.lits.push(l);
@@ -565,13 +589,13 @@ impl<'f> Comp<'f> {
         }
         self.emit(Op::SetGlobal(n));
     }
-    /// Enters a block: its let, const, class and function declarations. `careful`: a declaration may be jumped over.
-    fn enter(&mut self, body: &'f [Stmt], careful: bool) -> R<()> {
+    /// Enters a block: its let, const, class and function declarations.
+    fn enter(&mut self, body: &'f [Stmt]) -> R<()> {
         self.f().scopes.push(vec![]);
-        self.lexicals(body, careful)?;
+        self.lexicals(body)?;
         self.hoist(body)
     }
-    fn lexicals(&mut self, body: &'f [Stmt], _careful: bool) -> R<()> {
+    fn lexicals(&mut self, body: &'f [Stmt]) -> R<()> {
         for s in body {
             let mut names = vec![];
             let mut is_const = false;
@@ -587,7 +611,7 @@ impl<'f> Comp<'f> {
             self.mark(s.pos);
             for n in names {
                 let v = self.declare(n, true, is_const)?;
-                self.emit(if v.boxed { Op::BoxHole(v.slot) } else { Op::Hole(v.slot) });
+                self.hole(&v);
             }
             self.mark(at);
         }
@@ -637,7 +661,6 @@ impl<'f> Comp<'f> {
         let path: Box<str> = match name {
             Some(n) if n > 0 => self.names[n as usize].trim_start_matches('\0').into(),
             _ if self.fns.len() < 2 || around.is_empty() => "".into(),
-            _ if around.ends_with("/<") => format!("{around}/<").into(),
             _ => format!("{around}/<").into(),
         };
         let own = Code {
@@ -745,7 +768,7 @@ impl<'f> Comp<'f> {
                 self.emit(Op::Box(v.slot));
             }
         }
-        self.lexicals(&f.body, false)?;
+        self.lexicals(&f.body)?;
         self.hoist(&f.body)?;
         for s in &f.body {
             self.stmt(s)?;
@@ -764,7 +787,7 @@ impl<'f> Comp<'f> {
         self.f().scopes.push(vec![]);
         if let Some(n) = c.name {
             let v = self.declare(n, true, true)?;
-            self.emit(if v.boxed { Op::BoxHole(v.slot) } else { Op::Hole(v.slot) });
+            self.hole(&v);
         }
         if let Some(b) = &c.base {
             self.expr(b)?;
@@ -835,8 +858,7 @@ impl<'f> Comp<'f> {
     fn key(&mut self, k: &'f PKey) -> R<()> {
         match k {
             PKey::Name(n) | PKey::Private(n) => {
-                let l = self.lit(Lit::Str(Text::new(&self.names[*n as usize])));
-                self.emit(Op::Str(l));
+                self.push_name(*n);
             }
             PKey::Expr(e) => {
                 self.expr(e)?;
@@ -948,8 +970,7 @@ impl<'f> Comp<'f> {
                                 self.emit(Op::Get(t));
                             }
                             Err(n) => {
-                                let l = self.lit(Lit::Str(Text::new(&self.names[n as usize])));
-                                self.emit(Op::Str(l));
+                                self.push_name(n);
                             }
                         }
                     }
@@ -965,7 +986,7 @@ impl<'f> Comp<'f> {
     // ---- statements ----
 
     fn block(&mut self, b: &'f [Stmt]) -> R<()> {
-        self.enter(b, false)?;
+        self.enter(b)?;
         for s in b {
             self.stmt(s)?;
         }
@@ -1123,7 +1144,7 @@ impl<'f> Comp<'f> {
                 self.f().scopes.push(vec![]);
                 let mut each = vec![];
                 if let Some(i) = init {
-                    self.lexicals(std::slice::from_ref(i), false)?;
+                    self.lexicals(std::slice::from_ref(i))?;
                     each = self.f().scopes.last().unwrap().iter().filter(|v| v.boxed && !v.is_const).map(|v| v.slot).collect();
                     self.stmt(i)?;
                 }
@@ -1178,7 +1199,7 @@ impl<'f> Comp<'f> {
                     bound(p, &mut names);
                     for n in names {
                         let v = self.declare(n, true, *k == Some(Decl::Const))?;
-                        self.emit(if v.boxed { Op::BoxHole(v.slot) } else { Op::Hole(v.slot) });
+                        self.hole(&v);
                     }
                 }
                 self.pattern(p, decl)?;
@@ -1207,12 +1228,9 @@ impl<'f> Comp<'f> {
                 let t = self.slot()?;
                 self.emit(Op::Put(t));
                 self.begin(false);
-                if let Some(Ctl::Loop(names, ..)) = self.f().ctl.last_mut() {
-                    names.clear();
-                }
                 self.f().scopes.push(vec![]);
                 for (_, b) in cases {
-                    self.lexicals(b, true)?;
+                    self.lexicals(b)?;
                 }
                 for (_, b) in cases {
                     self.hoist(b)?;
@@ -1291,7 +1309,7 @@ impl<'f> Comp<'f> {
                     bound(p, &mut names);
                     for n in names {
                         let v = self.declare(n, true, false)?;
-                        self.emit(if v.boxed { Op::BoxHole(v.slot) } else { Op::Hole(v.slot) });
+                        self.hole(&v);
                     }
                     self.pattern(p, true)?;
                 }

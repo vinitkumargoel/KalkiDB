@@ -3,7 +3,7 @@ use super::*;
 
 // ---- text ----
 
-pub(super) fn text_of(js: &mut Js, this: Val, name: &str) -> R<Id> {
+pub(crate) fn text_of(js: &mut Js, this: Val, name: &str) -> R<Id> {
     if matches!(this, Undef | Null) {
         return js.type_error(format!("String.prototype.{name} called on null or undefined"));
     }

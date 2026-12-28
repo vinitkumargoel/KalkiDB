@@ -79,7 +79,7 @@ static int *sockets, nsockets; static _Atomic u64 next_id; static u64 t_end; sta
 static void build(T *t, C *c) {
   size_t b, a, s; u64 r = mix(t->seed++);
   c->kind = wl == MIXED ? (r >> 40 & 1 ? READ : UPDATE) : wl;
-  c->id = r % ndocs;
+  if (wl != LOAD) c->id = r % ndocs; // load's ids are handed out by start_op
   switch (c->kind) {
   case PING: msg(&c->out, "ping", &b); fin(&c->out, b); break;
   case LOAD: msg(&c->out, "insert", &b); wc(&c->out); fin(&c->out, b); s = seq(&c->out, "documents");
@@ -119,7 +119,7 @@ static int check(C *c, const u8 *p, size_t n) { // reply body starts at 21
   return 1;
 }
 static void step_send(C *c) {
-  while (c->sent < c->out.n) { ssize_t w = send(c->fd, c->out.p + c->sent, c->out.n - c->sent, MSG_NOSIGNAL); if (w < 0) { if (errno == EAGAIN) { struct pollfd; usleep(50); continue; } perror("send"); exit(1); } c->sent += w; }
+  while (c->sent < c->out.n) { ssize_t w = send(c->fd, c->out.p + c->sent, c->out.n - c->sent, MSG_NOSIGNAL); if (w < 0) { if (errno == EAGAIN) { usleep(50); continue; } perror("send"); exit(1); } c->sent += w; }
 }
 #ifdef INSIDE
 static int start_op(T *t, C *c);
@@ -148,9 +148,9 @@ static int once(const char *dir, const char *w) { // open, index and drop
 #define run inside
 #endif
 static int start_op(T *t, C *c) {
-  if (wl == LOAD) { u64 id = atomic_fetch_add(&next_id, batch); if (id >= ndocs) return 0; build(t, c); c->id = id;
-    size_t b, s; msg(&c->out, "insert", &b); wc(&c->out); fin(&c->out, b); s = seq(&c->out, "documents"); for (int i = 0; i < batch; i++) doc(&c->out, id + i); seqend(&c->out, s); len(&c->out);
-  } else { if (now() >= t_end) return 0; build(t, c); }
+  if (wl == LOAD) { u64 id = atomic_fetch_add(&next_id, batch); if (id >= ndocs) return 0; c->id = id; }
+  else if (now() >= t_end) return 0;
+  build(t, c);
   c->t0 = now(); step_send(c); return 1;
 }
 #ifndef INSIDE

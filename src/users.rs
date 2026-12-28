@@ -61,7 +61,7 @@ fn field<'a>(cx: &Cx<'a>, name: &str, t: u8) -> Res<Option<El<'a>>> {
     }
 }
 fn missing<T>(cx: &Cx, name: &str) -> Res<T> {
-    err(40414, format!("BSON field '{}.{name}' is missing but a required field", cx.name))
+    crate::err::missing(&format!("{}.{name}", cx.name))
 }
 fn named(cx: &Cx) -> Res<String> {
     match cx.arg.as_str() {
@@ -80,11 +80,12 @@ fn accounts(cx: &Cx, f: impl FnOnce(&mut Catalog) -> Res<()>) -> Res<()> {
     let list = |users: &[User], roles: &[Role]| (users.iter().map(User::entry).collect::<Vec<_>>(), roles.iter().map(Role::entry).collect::<Vec<_>>());
     // a role granted to someone who has it already is nothing to write down
     let r = f(&mut cat).and_then(|_| if cx.srv.db.up_to_date() && list(&cat.users, &cat.roles) == list(&old.0, &old.1) { Ok(()) } else { cx.srv.db.save(&cat) });
-    if !cat.users.is_empty() {
-        cx.srv.settled.store(true, Relaxed);
-    }
     if r.is_err() {
         (cat.users, cat.roles) = old;
+    }
+    // looked at after the rollback: a first user that could not be stored must not end the localhost exception
+    if !cat.users.is_empty() {
+        cx.srv.settled.store(true, Relaxed);
     }
     r
 }
@@ -190,7 +191,7 @@ fn create_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     let Some(r) = field(cx, "roles", ARRAY)? else { return missing(cx, "roles") };
     let roles = if first { role_names(&r, cx.db)? } else { roles_of(cx, "grantRole")?.unwrap_or_default() };
-    let limits = if first { get(cx.body, b"authenticationRestrictions").map(|e| auth::limits(cx.name, &e).and_then(|l| auth::ranges_valid(&l).map(|_| l))).transpose()? } else { limits(cx)? };
+    let limits = if first { get(cx.body, b"authenticationRestrictions").filter(|e| e.t != NULL).map(|e| auth::limits(cx.name, &e).and_then(|l| auth::ranges_valid(&l).map(|_| l))).transpose()? } else { limits(cx)? };
     if cx.db == "local" {
         return bad("Cannot create users in the local database");
     }
@@ -209,15 +210,9 @@ fn create_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         if cat.users.iter().any(|u| u.db == cx.db && u.name == name) {
             return err(51003, format!("User \"{name}@{}\" already exists", cx.db));
         }
-        cat.users.push(User { id: new_id(), db: cx.db.into(), name, sha1, sha256, roles, custom, limits: limits.unwrap_or_default(), late: false });
+        cat.users.push(User { id: new_uuid(), db: cx.db.into(), name, sha1, sha256, roles, custom, limits: limits.unwrap_or_default(), late: false });
         Ok(())
     })
-}
-fn new_id() -> [u8; 16] {
-    let mut id: [u8; 16] = random_bytes();
-    id[6] = id[6] & 0x0F | 0x40;
-    id[8] = id[8] & 0x3F | 0x80;
-    id
 }
 fn no_user<T>(name: &str, db: &str) -> Res<T> {
     err(11, format!("User {name}@{db} not found"))
@@ -498,7 +493,9 @@ fn roles_info(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     match &who {
         Who::All(_) => cx.need(On::Db(cx.db), "viewRole")?,
         Who::These(list) => {
-            let held = rights::closure(&*cx.srv.db.catalog()?, &cx.roles()?);
+            // the roles first: finding them reads the catalog too, and a second read would queue behind a waiting writer
+            let held = cx.roles()?;
+            let held = rights::closure(&*cx.srv.db.catalog()?, &held);
             for n in list.iter().filter(|n| !held.contains(n)) {
                 cx.need(On::Db(&n.1), "viewRole")?;
             }
@@ -782,7 +779,7 @@ pub fn system(cx: &Cx, name: &str) -> Res<Option<Vec<u8>>> {
             let mut o = vec![];
             let d = o.begin();
             o.str("_id", "featureCompatibilityVersion");
-            o.str("version", "9.0");
+            o.str("version", crate::admin::FCV);
             o.end(d);
             o
         }
@@ -941,9 +938,13 @@ fn write_to(cx: &mut Cx, roles: bool, o: &mut Vec<u8>) -> Res<()> {
             _ => {
                 for s in cx.docs("updates")?.0 {
                     let f = cx.filter(get(s, b"q"))?;
-                    let Some(u) = get(s, b"u") else { return err(40414, "BSON field 'update.updates.u' is missing but a required field") };
+                    let Some(u) = get(s, b"u") else { return crate::err::missing("update.updates.u") };
                     let u = Update::parse(&u, get(s, b"arrayFilters"))?;
                     let most = if opt_bool(s, "multi", false) { usize::MAX } else { 1 };
+                    // there is no building a user or a role out of a query, and saying nothing would look like success
+                    if opt_bool(s, "upsert", false) && !all.iter().any(|d| f.matches(d)) {
+                        return bad(format!("upsert is not supported on admin.{ns}"));
+                    }
                     for d in all.iter_mut().filter(|d| f.matches(d)).take(most) {
                         let (new, wrote) = u.apply(d, &f, false)?;
                         n += 1;

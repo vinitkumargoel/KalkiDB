@@ -80,10 +80,7 @@ def main():
     mongodb.program("mongod")
     picked = {k: v for k, v in DRIVERS.items() if any(x in k.lower() for x in o.only.lower().split(","))}
     real = cluster.ReplicaSet(mongodb.ROOT, 1, net=False, name="drivers")
-    try:
-        ours = cluster.ReplicaSet(os.path.abspath(o.server), 1, net=False, name="drivers")
-    except RuntimeError:
-        ours = cluster.Alone(os.path.abspath(o.server))  # as long as it can't be a replica set
+    ours = cluster.ReplicaSet(os.path.abspath(o.server), 1, net=False, name="drivers")
 
     def one(item):
         name, (make, cmd, env) = item

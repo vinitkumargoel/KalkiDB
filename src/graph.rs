@@ -2,14 +2,17 @@
 use crate::agg::{Agg, Deep, Env, Memo, Need, Sink, Stage, Step, made, set_path};
 use crate::bson::*;
 use crate::err::*;
-use crate::exec::{Cursor, Query, values};
+use crate::exec::{Cursor, Query, find_any, values};
 use crate::expr::{self, Ex};
+use crate::join::State;
+use crate::mvcc::Seen;
 use crate::plan::Access;
 use crate::query::{self, M, Path, key_str};
 use crate::stage::{At, named, path};
 use crate::store::Coll;
 use crate::work::{self, Mem};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 const NAME: &str = "$graphLookup";
@@ -24,7 +27,10 @@ pub struct Graph {
     depth: Option<Path>,
     max: i64,
     only: M,
-    table: Option<Table>,
+    /// With what the collection was like when the table was begun.
+    table: Option<(State, Table)>,
+    /// A batch has ended, so the collection may have changed since the table was made.
+    stale: AtomicBool,
     /// At a router: what the shards have answered since the batch began, by the links they were asked about.
     memo: Mutex<Memo>,
 }
@@ -83,7 +89,7 @@ impl Graph {
         let (Some(start), Some(out), Some(to), Some(into)) = (start, out, to, into) else {
             return err(12109300, format!("{NAME} is missing required field(s): {}", lacks.join(", ")));
         };
-        Ok(Graph { from, start, out, to, into, depth, max, only, table: None, memo: Default::default() })
+        Ok(Graph { from, start, out, to, into, depth, max, only, table: None, stale: Default::default(), memo: Default::default() })
     }
     /// Takes a document that a link leads to.
     fn reach(&self, w: &mut Walk, rid: u32, doc: &[u8], level: i64) -> Res<()> {
@@ -156,7 +162,10 @@ impl Graph {
     }
     /// Goes one level on through the table. Documents may have changed since it was made, so each is looked at again.
     fn hashed(&self, c: &Coll, links: &[V<'static>], w: &mut Walk, level: i64, env: &mut Env) -> Res<()> {
-        let Some(Table(t, _)) = &self.table else { return Ok(()) };
+        let Some((_, Table(t, _))) = &self.table else { return Ok(()) };
+        // the records are read as the transaction or snapshot has them, which is how the table was made
+        let view = env.run.view.clone();
+        let over = view.as_ref().and_then(|v| v.txn.as_ref()?.over(c.id));
         for v in links {
             let v = v.el();
             let h = v.hash() >> 32;
@@ -165,7 +174,10 @@ impl Graph {
             for rid in t[from..].iter().take_while(|x| *x >> 32 == h).map(|x| *x as u32) {
                 work::spend(2)?;
                 if !w.seen.contains(&rid)
-                    && let Some(doc) = d.doc(&env.db.log, rid)
+                    && let Some(doc) = match &view {
+                        None => d.doc(&env.db.log, rid),
+                        Some(v) => Seen { d: &d, log: &env.db.log, ts: v.snap.ts, over: over.as_deref() }.doc(rid),
+                    }
                     && self.holds(doc, &v)
                     && self.only.check(doc)?
                 {
@@ -253,11 +265,18 @@ impl Graph {
         let whole = w.found.begin();
         if crate::router::on() {
             self.from_afar(doc, &mut w, env)?;
-        } else if let Some(c) = env.db.any(&format!("{}.{}", env.dbname, self.from))? {
+        } else if let Some(c) = find_any(env.db, env.run, &format!("{}.{}", env.dbname, self.from))? {
             if c.is_view() {
                 self.through(doc, &mut w, env)?;
                 w.found.end(whole);
                 return Ok(w.found);
+            }
+            // as $lookup does: a table made before others wrote does not know what they added
+            if self.stale.swap(false, Relaxed)
+                && let Some((was, _)) = &self.table
+                && !was.is(&State::of(&c, env.run)?)
+            {
+                self.table = None;
             }
             self.start(doc, &mut w)?;
             let mut level = 0;
@@ -265,7 +284,8 @@ impl Graph {
                 let links = std::mem::take(&mut w.next);
                 let exprs = links.iter().any(|v| v.t == REGEX);
                 if (self.table.is_none() || exprs) && !self.indexed(&c, &links, &mut w, level, env)? {
-                    self.table = Some(self.build(&c, env)?);
+                    let of = State::of(&c, env.run)?;
+                    self.table = Some((of, self.build(&c, env)?));
                 }
                 self.hashed(&c, &links, &mut w, level, env)?;
                 level += 1;
@@ -324,6 +344,7 @@ impl Step for Graph {
             max: self.max,
             only: self.only.clone(),
             table: None,
+            stale: Default::default(),
             memo: Default::default(),
         })
     }
@@ -342,6 +363,7 @@ impl Step for Graph {
         sink(&o, env)
     }
     fn rest(&self) {
+        self.stale.store(true, Relaxed);
         *self.memo.lock().unwrap() = Memo::default();
     }
     fn aside(&self) -> bool {

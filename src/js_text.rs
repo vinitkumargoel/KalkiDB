@@ -76,6 +76,10 @@ impl Tr<'_> {
     }
     fn hex(&mut self, n: usize) -> Option<u32> {
         let t: String = self.s.get(self.i..self.i + n)?.iter().collect();
+        // from_str_radix takes a sign too
+        if !t.bytes().all(|d| d.is_ascii_hexdigit()) {
+            return None;
+        }
         let v = u32::from_str_radix(&t, 16).ok()?;
         self.i += n;
         Some(v)
@@ -473,11 +477,20 @@ fn group_text(js: &mut Js, s: Id, g: Option<(usize, usize)>) -> R<Val> {
         None => Ok(Undef),
     }
 }
+fn pattern_text(js: &mut Js, this: Val, _: &Args) -> R<Val> {
+    let r = re_of(js, this, "toString")?;
+    let t = format!("/{}/{}", slashes(&r.src), r.flags);
+    js.str(&t)
+}
 fn named(js: &mut Js, src: &str, v: &[Val]) -> R<Val> {
     let names = groups(&src.chars().collect::<Vec<_>>());
     if names.iter().all(Option::is_none) {
         return Ok(Undef);
     }
+    group_object(js, &names, v)
+}
+/// The object of the named groups; `v` holds the whole match and then the groups.
+fn group_object(js: &mut Js, names: &[Option<String>], v: &[Val]) -> R<Val> {
     let o = js.make(Kind::Plain, 0)?;
     for (i, n) in names.iter().enumerate() {
         if let Some(n) = n {
@@ -537,16 +550,8 @@ pub static REGEX_PROTO: &[Spec] = &[
         let s = js.to_string(a.at(js, 0))?;
         Ok(Bool(exec(js, this, s)?.is_some()))
     }),
-    f("toString", 0, |js, this, _| {
-        let r = re_of(js, this, "toString")?;
-        let t = format!("/{}/{}", slashes(&r.src), r.flags);
-        js.str(&t)
-    }),
-    f("tojson", 0, |js, this, _| {
-        let r = re_of(js, this, "toString")?;
-        let t = format!("/{}/{}", slashes(&r.src), r.flags);
-        js.str(&t)
-    }),
+    f("toString", 0, pattern_text),
+    f("tojson", 0, pattern_text),
     f("toJSON", 0, |js, this, _| {
         let r = re_of(js, this, "toJSON")?;
         let (s, g) = (slashes(&r.src).to_string(), r.flags.to_string());
@@ -608,12 +613,6 @@ pub fn slashes(s: &str) -> String {
 
 // ---- methods of strings ----
 
-fn this_text(js: &mut Js, this: Val, name: &str) -> R<Id> {
-    if matches!(this, Undef | Null) {
-        return js.type_error(format!("String.prototype.{name} called on null or undefined"));
-    }
-    js.to_string(this)
-}
 fn is_regex(js: &Js, v: Val) -> Option<(Arc<Regex>, String, String)> {
     let Obj(o) = v else { return None };
     let Kind::Regex(r) = &js.o(o).kind else { return None };
@@ -636,7 +635,7 @@ fn all(js: &mut Js, re: &Regex, s: Id, t: &Subject, sticky: bool) -> R<Vec<Found
     Ok(v)
 }
 pub fn match_(js: &mut Js, this: Val, a: &Args) -> R<Val> {
-    let s = this_text(js, this, "match")?;
+    let s = text_of(js, this, "match")?;
     let mut re = a.at(js, 0);
     if is_regex(js, re).is_none() {
         let src = if re == Undef { "(?:)".into() } else { js.display(re)? };
@@ -659,7 +658,7 @@ pub fn match_(js: &mut Js, this: Val, a: &Args) -> R<Val> {
     js.array(v)
 }
 pub fn match_all(js: &mut Js, this: Val, a: &Args) -> R<Val> {
-    let s = this_text(js, this, "matchAll")?;
+    let s = text_of(js, this, "matchAll")?;
     let mut re = a.at(js, 0);
     if is_regex(js, re).is_none() {
         let src = if re == Undef { "(?:)".into() } else { js.display(re)? };
@@ -676,7 +675,7 @@ pub fn match_all(js: &mut Js, this: Val, a: &Args) -> R<Val> {
     js.new_iter(v, Part::Values).map(Obj)
 }
 pub fn search(js: &mut Js, this: Val, a: &Args) -> R<Val> {
-    let s = this_text(js, this, "search")?;
+    let s = text_of(js, this, "search")?;
     let mut re = a.at(js, 0);
     if is_regex(js, re).is_none() {
         let src = if re == Undef { "(?:)".into() } else { js.display(re)? };
@@ -750,7 +749,7 @@ fn expand(js: &mut Js, o: &mut Buf, by: &Text, s: Id, m: &Found, names: &[Option
     Ok(())
 }
 pub fn replace(js: &mut Js, this: Val, a: &Args, every: bool) -> R<Val> {
-    let s = this_text(js, this, if every { "replaceAll" } else { "replace" })?;
+    let s = text_of(js, this, if every { "replaceAll" } else { "replace" })?;
     let (what, by) = (a.at(js, 0), a.at(js, 1));
     let call = js.callable(by);
     let by_text = if call {
@@ -797,22 +796,7 @@ pub fn replace(js: &mut Js, this: Val, a: &Args, every: bool) -> R<Val> {
         o.part(js.flat(s), at, x);
         if call {
             let mut args = m.iter().map(|g| group_text(js, s, *g)).collect::<R<Vec<_>>>()?;
-            let g = if names.iter().any(Option::is_some) {
-                let mut o = vec![];
-                for (i, n) in names.iter().enumerate() {
-                    if let Some(n) = n {
-                        o.push((n.clone(), args.get(i + 1).copied().unwrap_or(Undef)));
-                    }
-                }
-                let g = js.make(Kind::Plain, 0)?;
-                for (n, v) in o {
-                    let k = js.key_from(&n);
-                    js.define(g, k, v, DATA)?;
-                }
-                Some(Obj(g))
-            } else {
-                None
-            };
+            let g = if names.iter().any(Option::is_some) { Some(group_object(js, &names, &args)?) } else { None };
             args.extend([Num(x as f64), Str(s)]);
             args.extend(g);
             let r = js.holding(o.bytes(), |js| {
@@ -833,7 +817,7 @@ pub fn replace(js: &mut Js, this: Val, a: &Args, every: bool) -> R<Val> {
     js.text(o.done()).map(Str)
 }
 pub fn split(js: &mut Js, this: Val, a: &Args) -> R<Val> {
-    let s = this_text(js, this, "split")?;
+    let s = text_of(js, this, "split")?;
     let n = js.len(s);
     let limit = match a.at(js, 1) {
         Undef => u32::MAX as usize,
@@ -946,7 +930,7 @@ pub fn decode(js: &mut Js, a: &Args, but: &str) -> R<Val> {
             i += 1;
             continue;
         }
-        let Some(c) = b.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok()) else {
+        let Some(c) = b.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).filter(|h| h.bytes().all(|d| d.is_ascii_hexdigit())).and_then(|h| u8::from_str_radix(h, 16).ok()) else {
             return js.throw(Class::URIError, "malformed URI sequence");
         };
         if but.as_bytes().contains(&c) {
@@ -1100,6 +1084,8 @@ impl Writer {
                 self.open.push(o);
                 let pad = self.pad.len();
                 self.pad.push_str(&self.gap);
+                // a getter or toJSON may take the object out of what holds it while its parts are read
+                js.vm.temp.push(v);
                 let mark = js.vm.temp.len();
                 let list = js.is_array(v);
                 self.o.ascii(if list { b"[" } else { b"{" });
@@ -1229,7 +1215,8 @@ impl Reader {
                 92 => {
                     let e = if self.i < n { self.s.at(self.i) } else { 0 };
                     self.i += 1;
-                    match e as u8 {
+                    // a unit above 255 must not be cut down to a letter that means something
+                    match u8::try_from(e).unwrap_or(0) {
                         c @ (b'"' | b'\\' | b'/') => b.ascii(&[c]),
                         b'b' => b.ascii(b"\x08"),
                         b'f' => b.ascii(b"\x0C"),
@@ -1239,7 +1226,7 @@ impl Reader {
                         b'u' => {
                             let h: String = (self.i..(self.i + 4).min(n)).filter_map(|i| char::from_u32(self.s.at(i) as u32)).collect();
                             match u16::from_str_radix(&h, 16) {
-                                Ok(u) if h.len() == 4 => {
+                                Ok(u) if h.len() == 4 && h.bytes().all(|d| d.is_ascii_hexdigit()) => {
                                     if u < 128 {
                                         b.ascii(&[u as u8])
                                     } else {
@@ -1393,6 +1380,8 @@ fn revive(js: &mut Js, holder: Val, k: Key, f: Val, depth: u32) -> R<Val> {
     }
     let v = js.get(holder, k)?;
     if let Obj(o) = v {
+        // the function may have put this object there itself and may take it out again, while its parts are read
+        js.vm.temp.push(v);
         let mark = js.vm.temp.len();
         for k in js.keys(o, false, false)? {
             let x = revive(js, v, k, f, depth + 1)?;

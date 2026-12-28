@@ -386,3 +386,55 @@ test("errors when numbers stay objects", async () => {
     await other.close();
   }
 });
+
+test("options of the command stay out of the index", async () => {
+  await c.createIndex("a", { unique: true, writeConcern: { w: 1 }, w: 1, j: true, journal: true, comment: "x", maxTimeMS: 5000, promoteLongs: false });
+  await c.createIndexes([{ key: { b: 1 }, comment: "x" }], { j: true });
+  assert.deepEqual((await c.indexes()).map((i) => [i.name, i.unique]), [["_id_", undefined], ["a_1", true], ["b_1", undefined]]);
+});
+
+test("createCollection keeps write and BSON options and its session to itself", async () => {
+  const db = client.db("shore");
+  const session = client.startSession();
+  const made = await db.createCollection("x", { session, readConcern: "majority", j: true, w: 1, journal: true, ignoreUndefined: true, promoteLongs: false });
+  await session.endSession();
+  await made.insertOne({ _id: 1, n: Long.fromNumber(5), u: undefined });
+  const d = await made.findOne();
+  assert.ok(Long.isLong(d.n) && !("u" in d));
+});
+
+test("readConcern as a string", async () => {
+  await c.insertOne({ _id: 1 });
+  const o = { readConcern: "majority" };
+  assert.equal((await c.find({}, o).toArray()).length, 1);
+  assert.equal((await c.findOne({}, o))._id, 1);
+  assert.equal((await c.aggregate([], o).toArray()).length, 1);
+  assert.equal(await c.countDocuments({}, o), 1);
+  assert.deepEqual(await c.distinct("_id", {}, o), [1]);
+});
+
+test("a cursor's clone", async () => {
+  await c.insertMany(Array.from({ length: 10 }, (_, _id) => ({ _id, a: _id })));
+  const cursor = c.find({}, { sort: { a: 1 }, limit: 5, skip: 1, projection: { _id: 0 }, batchSize: 3 }).sort({ a: -1 }).limit(2).skip(0).project({ a: 0 });
+  const copy = cursor.clone();
+  assert.deepEqual(await copy.toArray(), [{ _id: 9 }, { _id: 8 }]);
+  assert.deepEqual(await cursor.toArray(), [{ _id: 9 }, { _id: 8 }]);
+});
+
+test("insertMany of what is no document", async () => {
+  for (const x of [null, undefined, 5]) await assert.rejects(c.insertMany([{ _id: 1 }, x]), MongoAPIError);
+  await assert.rejects(c.bulkWrite([{ insertOne: { document: null } }]), MongoAPIError);
+  await assert.rejects(c.bulkWrite([{ insertOne: null }]), MongoAPIError);
+  assert.equal(await c.countDocuments(), 0);
+  await c.bulkWrite([{ insertOne: { _id: 2 } }]);
+  assert.deepEqual(await c.find().toArray(), [{ _id: 2 }]);
+});
+
+test("a kind of index in a pair", async () => {
+  assert.equal(await c.createIndex(["loc", "2dsphere"]), "loc_2dsphere");
+  assert.equal(await c.createIndex(["words", "text"]), "words_text");
+  assert.equal(await c.createIndex([["p", "2d"]]), "p_2d");
+  // a sort takes no such word: these are two fields
+  await c.insertMany([{ _id: 1, a: 1, text: 2 }, { _id: 2, a: 1, text: 1 }]);
+  assert.deepEqual(await c.find({}, { sort: ["a", "text"], projection: { _id: 1 } }).map((d) => d._id).toArray(), [2, 1]);
+});

@@ -20,12 +20,8 @@ const SUMS: usize = 14;
 pub type Values = [f64; N];
 fn values(srv: &Server) -> Values {
     let n = |what| status::count(srv, what) as f64;
-    // SAFETY: a plain query into a zeroed record.
-    let cpu = unsafe {
-        let mut r: libc::rusage = std::mem::zeroed();
-        libc::getrusage(libc::RUSAGE_SELF, &mut r);
-        (r.ru_utime.tv_sec + r.ru_stime.tv_sec) as f64 * 1e6 + (r.ru_utime.tv_usec + r.ru_stime.tv_usec) as f64
-    };
+    let r = crate::work::rusage();
+    let cpu = (r.ru_utime.tv_sec + r.ru_stime.tv_sec) as f64 * 1e6 + (r.ru_utime.tv_usec + r.ru_stime.tv_usec) as f64;
     let mut v = [0.0; N];
     (0..7).for_each(|i| v[i] = n(OPS + i));
     v[7..].copy_from_slice(&[

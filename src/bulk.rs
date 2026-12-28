@@ -31,7 +31,7 @@ fn read(s: &[u8]) -> Res<Op<'_>> {
         Some(b"insert") => Does::Insert,
         Some(b"update") => Does::Update,
         Some(b"delete") => Does::Delete,
-        k => return err(40415, format!("BSON field 'bulkWrite{}' is an unknown field.", k.map_or(String::new(), |k| format!(".{}", String::from_utf8_lossy(k))))),
+        k => return crate::err::unknown_field(&format!("bulkWrite{}", k.map_or(String::new(), |k| format!(".{}", String::from_utf8_lossy(k))))),
     };
     let at = shape::operation(s)?;
     let doc = if does == Does::Insert { opt_doc(s, "document") } else { s };
@@ -49,10 +49,10 @@ fn names<'a>(cx: &Cx<'a>) -> Res<Vec<&'a str>> {
                 b"collectionUUID" if e.t != BIN => return err(TYPE, format!("BSON field 'bulkWrite.nsInfo.collectionUUID' is the wrong type '{}', expected type 'binData'", type_name(e.t))),
                 b"collectionUUID" => crate::session::check_uuid(&e, "bulkWrite.nsInfo.collectionUUID")?,
                 b"encryptionInformation" | b"shardVersion" | b"databaseVersion" => return err(238, format!("bulkWrite.nsInfo.{} is not supported", String::from_utf8_lossy(e.key))),
-                k => return err(40415, format!("BSON field 'bulkWrite.nsInfo.{}' is an unknown field.", String::from_utf8_lossy(k))),
+                k => return crate::err::unknown_field(&format!("bulkWrite.nsInfo.{}", String::from_utf8_lossy(k))),
             }
         }
-        let Some(ns) = opt_str(s, "ns") else { return err(40414, "BSON field 'bulkWrite.nsInfo.ns' is missing but a required field") };
+        let Some(ns) = opt_str(s, "ns") else { return crate::err::missing("bulkWrite.nsInfo.ns") };
         all.push(ns);
     }
     Ok(all)

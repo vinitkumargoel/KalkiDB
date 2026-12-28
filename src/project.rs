@@ -2,6 +2,7 @@
 use crate::bson::*;
 use crate::err::*;
 use crate::expr::{self, Ctx, Ex};
+use crate::optimize::meet;
 use crate::query::{self, M, key_str};
 use crate::work;
 use std::collections::HashMap;
@@ -92,8 +93,7 @@ fn added<'a>(d: &'a [u8], pre: &str, whole: &El, out: &mut Vec<(String, El<'a>)>
             continue;
         }
         work::spend(1 + out.len() / 8)?;
-        let below = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|r| r.is_empty() || r.starts_with('.'));
-        if let Some((q, _)) = out.iter().find(|(q, _)| below(&p, q) || below(q, &p)) {
+        if let Some((q, _)) = out.iter().find(|(q, _)| meet(&p, q)) {
             let whole = expr::json(&El { key: b"", ..*whole });
             return err(40176, format!("specification contains two conflicting paths. Cannot specify both '{p}' and '{q}': {whole}"));
         }
