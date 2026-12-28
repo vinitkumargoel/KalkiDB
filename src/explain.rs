@@ -38,13 +38,7 @@ const NEAR: u8 = FIRST + 20;
 const TEXT: u8 = FIRST + 40;
 const HINT: u8 = FIRST + 26;
 
-pub fn doc_of(name: &str, t: u8, v: &[u8]) -> Vec<u8> {
-    let mut o = vec![];
-    let d = o.begin();
-    o.raw(t, name.as_bytes(), v);
-    o.end(d);
-    o
-}
+pub use crate::bson::doc_of;
 fn test(path: &str, op: &str, t: u8, v: &[u8]) -> Part {
     let i = TESTS.iter().position(|x| *x == op).unwrap_or(TESTS.len() - 1);
     Part::Test(path.into(), i as u8 + FIRST, TESTS[i], t, v.to_vec())

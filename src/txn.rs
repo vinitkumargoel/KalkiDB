@@ -730,9 +730,7 @@ pub fn snapshot(cx: &Cx, at: Option<u64>) -> Res<Snap> {
     db.sessions.promises.decided(db, snap.ts)?;
     Ok(snap)
 }
-pub fn hex(b: &[u8]) -> String {
-    b.iter().map(|b| format!("{b:02x}")).collect()
-}
+pub use crate::hash::hex;
 /// The optime a readConcern asks to read at, and its level.
 pub fn snapshot_of(cx: &Cx) -> Res<(Option<u64>, String)> {
     let rc = crate::bson::opt_doc(cx.body, "readConcern");

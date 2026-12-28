@@ -639,6 +639,10 @@ fn encrypted(b: &[u8], e: &El) -> Res<()> {
     if has("capped").is_some_and(|c| c.truthy()) { err(6367301, "Encrypted collections cannot be capped") } else { Ok(()) }
 }
 impl Options {
+    /// Do writes have to look at the options?
+    pub fn choosy(&self) -> bool {
+        self.check.is_some() || self.series.is_some() || self.images
+    }
     /// Reads the options of a create command, or what the catalog kept of them.
     pub fn parse(b: &[u8], ns: &str) -> Res<Options> {
         const C: &str = "create";
@@ -897,4 +901,14 @@ fn clustered(e: &El) -> Res<String> {
         return err(5979704, format!("Invalid clusteredIndex specification {{ v: {v}, key: {{ _id: 1 }}, name: \"{name}\", unique: true }}; cannot create a clusteredIndex with v={v}"));
     }
     Ok(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn choosy_options() {
+        assert!(!Options::default().choosy());
+        assert!(Options { images: true, ..Default::default() }.choosy());
+    }
 }

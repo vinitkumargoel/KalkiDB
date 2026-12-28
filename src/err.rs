@@ -47,6 +47,24 @@ pub fn err<T>(code: i32, msg: impl Into<String>) -> Res<T> {
 pub fn bad<T>(msg: impl Into<String>) -> Res<T> {
     err(BAD_VALUE, msg)
 }
+/// An error as a value, for where err() does not fit.
+pub fn fault(code: i32, msg: impl Into<String>) -> Err {
+    Err { code, msg: msg.into(), extra: vec![] }
+}
+/// `at` is the whole path, such as "create.capped".
+pub fn missing<T>(at: &str) -> Res<T> {
+    err(40414, format!("BSON field '{at}' is missing but a required field"))
+}
+pub fn unknown_field<T>(at: &str) -> Res<T> {
+    err(40415, format!("BSON field '{at}' is an unknown field."))
+}
+/// The codeName of a reply: codes without a name are called by their number.
+pub fn code_text(code: i32) -> std::borrow::Cow<'static, str> {
+    match code_name(code) {
+        "" => format!("Location{code}").into(),
+        name => name.into(),
+    }
+}
 pub const BAD_VALUE: i32 = 2;
 pub const PARSE: i32 = 9;
 pub const UNAUTHORIZED: i32 = 13;
@@ -66,6 +84,10 @@ pub const LATER: i32 = -4;
 pub const NOT_PRIMARY: i32 = 10107;
 /// The operation was stopped by killOp.
 pub const INTERRUPTED: i32 = 11601;
+/// The member can't serve: it is neither primary nor able to be read from.
+pub const NOT_READY: i32 = 13436;
+/// The primary stepped down while it had the command.
+pub const STEPPED_DOWN: i32 = 189;
 
 pub fn code_name(code: i32) -> &'static str {
     match code {
@@ -624,5 +646,21 @@ impl From<std::io::Error> for Err {
     fn from(e: std::io::Error) -> Err {
         let code = if e.raw_os_error() == Some(libc::ENOSPC) { 14031 } else { 1 };
         Err { code, msg: format!("storage error: {e}"), extra: vec![] }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fields() {
+        let (a, b) = (missing::<()>("create.capped").unwrap_err(), unknown_field::<()>("create.x").unwrap_err());
+        assert_eq!((a.code, &*a.msg), (40414, "BSON field 'create.capped' is missing but a required field"));
+        assert_eq!((b.code, &*b.msg), (40415, "BSON field 'create.x' is an unknown field."));
+        assert!(a.extra.is_empty() && fault(1, "x").msg == "x");
+    }
+    #[test]
+    fn names() {
+        assert_eq!([code_text(2), code_text(31234567), code_text(0)], ["BadValue", "Location31234567", "OK"]);
     }
 }

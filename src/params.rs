@@ -34,6 +34,12 @@ pub static NO_SCAN: AtomicBool = AtomicBool::new(false);
 /// requireApiVersion, likewise.
 pub static NEEDS_API: AtomicBool = AtomicBool::new(false);
 
+/// For a new process that a fork has made: see embed::renew().
+#[cfg(feature = "embed")]
+pub fn forked() {
+    crate::embed::renew_rw(&SET, BTreeMap::new());
+    crate::embed::renew_rw(&LEVELS, BTreeMap::new());
+}
 fn find(name: &str) -> Option<&'static Param> {
     ALL.binary_search_by(|p| p.name.cmp(name)).ok().map(|i| &ALL[i])
 }
@@ -396,4 +402,21 @@ pub fn set_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     was.sort_by_key(|w| w.0);
     o.raw(was[0].1.t, b"was", &was[0].1.b);
     Ok(())
+}
+
+#[cfg(all(test, feature = "embed"))]
+mod tests {
+    use super::*;
+    use crate::embed::renew_rw;
+    #[test]
+    fn renewed_locks() {
+        let m: &'static RwLock<i32> = Box::leak(Box::new(RwLock::new(1)));
+        renew_rw(m, 2);
+        assert_eq!(*m.read().unwrap(), 1);
+        // as of a thread that the new process does not have
+        std::mem::forget(m.read().unwrap());
+        assert!(m.try_write().is_err());
+        renew_rw(m, 3);
+        assert_eq!(*m.try_write().unwrap(), 3);
+    }
 }

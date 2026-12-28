@@ -811,8 +811,21 @@ pub fn write_whole(file: &Path, parts: &[&[u8]]) -> io::Result<()> {
     }
     Ok(())
 }
+/// Replaces a file by a document with its checksum before it.
+pub fn write_doc(file: &Path, d: &[u8]) -> io::Result<()> {
+    write_whole(file, &[&hash_bytes(7, d).to_le_bytes(), d])
+}
+/// The document of such a file, unless it is damaged.
+pub fn sealed(b: &[u8]) -> Option<&[u8]> {
+    (b.len() >= 13 && hash_bytes(7, &b[8..]) == rd64(b) && validate(&b[8..]).is_ok()).then(|| &b[8..])
+}
 pub fn valid_db(db: &str) -> bool {
     !db.is_empty() && db.len() <= 63 && !db.contains(['/', '\\', '.', ' ', '"', '\0'])
+}
+/// Databases of the server's own.
+#[inline]
+pub fn internal_db(name: &str) -> bool {
+    matches!(name, "admin" | "config" | "local")
 }
 /// Collections that anyone may write to although their names begin with "system.". That of users means something in admin only.
 pub fn plain_system(db: &str, name: &str) -> bool {
@@ -842,6 +855,12 @@ pub fn put_roles(o: &mut Vec<u8>, key: &str, roles: &[(String, String)]) {
         o.str("db", d);
         o.end(x);
     }
+    o.end(a);
+}
+/// Adds a list of documents.
+pub fn put_list(o: &mut Vec<u8>, key: &str, entries: impl Iterator<Item = Vec<u8>>) {
+    let a = o.begin_el(ARRAY, key.as_bytes());
+    entries.enumerate().for_each(|(i, e)| o.raw(DOC, &idx(i), &e));
     o.end(a);
 }
 fn read_roles(d: &[u8]) -> Vec<(String, String)> {
@@ -2160,6 +2179,10 @@ impl Data {
     fn trees(&mut self, rid: u32) -> impl Iterator<Item = &mut Index> {
         self.idx.iter_mut().chain(self.by_id.iter_mut().map(|b| &mut **b)).filter(move |i| rid < i.upto)
     }
+    /// The index of this name, _id_ too, whether it is finished or not.
+    pub fn index(&self, name: &str) -> Option<&Index> {
+        self.idx.iter().chain(self.by_id.as_deref()).find(|i| i.def.name == name)
+    }
     /// Indexes queries may use.
     pub fn ready(&self) -> impl Iterator<Item = &Index> {
         self.idx.iter().filter(|i| i.done())
@@ -2882,5 +2905,59 @@ impl Coll {
             tick()?;
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sealed_documents() {
+        let dir = std::env::temp_dir().join(format!("kalki-sealed-{}-{}", std::process::id(), u64::from_le_bytes(random_bytes())));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("doc");
+        let d = doc(|o| o.i64("ts", 7));
+        write_doc(&file, &d).unwrap();
+        let b = std::fs::read(&file).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(sealed(&b), Some(&d[..]));
+        // as store() and import() make their file
+        let mut by_hand = vec![0; 8];
+        by_hand.extend_from_slice(&d);
+        let sum = hash_bytes(7, &by_hand[8..]);
+        by_hand[..8].copy_from_slice(&sum.to_le_bytes());
+        assert_eq!(b, by_hand);
+        for i in 0..b.len() * 8 {
+            let mut x = b.clone();
+            x[i / 8] ^= 1 << (i % 8);
+            assert_eq!(sealed(&x), None, "bit {i}");
+        }
+        assert_eq!([sealed(&b[..12]), sealed(&[])], [None, None]);
+    }
+    #[test]
+    fn internal_databases() {
+        assert!(["admin", "config", "local"].into_iter().all(internal_db));
+        assert!(!["Admin", "", "administrator"].into_iter().any(internal_db));
+    }
+    #[test]
+    fn lists() {
+        let mut o = vec![];
+        put_list(&mut o, "l", [doc(|_| {}), doc(|_| {})].into_iter());
+        let inner = doc(|a| {
+            a.doc("0", EMPTY);
+            a.doc("1", EMPTY);
+        });
+        assert_eq!(o, [&[ARRAY, b'l', 0][..], &inner].concat());
+    }
+    #[test]
+    fn index_by_name() {
+        let mut d = Data::default();
+        assert!(d.index("_id_").is_none());
+        let def = Def { name: "a_1".into(), ..d.id_def() };
+        d.idx.push(Index { upto: 0, ..Index::new(def) });
+        d.by_id = Some(Box::new(Index::new(d.id_def())));
+        assert!(d.index("a_1").is_some_and(|i| !i.done()));
+        assert_eq!(d.index("_id_").unwrap().def.name, "_id_");
+        assert!(d.index("b_1").is_none());
     }
 }

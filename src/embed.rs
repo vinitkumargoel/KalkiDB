@@ -162,6 +162,13 @@ pub fn renew<T>(m: &'static Mutex<T>, new: T) {
         unsafe { std::ptr::write(std::ptr::from_ref(m).cast_mut(), Mutex::new(new)) };
     }
 }
+/// The same for a lock with readers.
+pub fn renew_rw<T>(m: &'static RwLock<T>, new: T) {
+    if let Err(TryLockError::WouldBlock) = m.try_write() {
+        // SAFETY: as in renew().
+        unsafe { std::ptr::write(std::ptr::from_ref(m).cast_mut(), RwLock::new(new)) };
+    }
+}
 
 thread_local! {
     /// Where this thread looks for a seat first.

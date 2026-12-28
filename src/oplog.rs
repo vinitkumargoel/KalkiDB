@@ -41,6 +41,16 @@ pub const TXN: u32 = 1 << 14;
 
 /// Session id, hash of its user, transaction number.
 pub type SessionPart = [u8; 56];
+/// The session's key, then the number of its transaction or retryable write in little endian. It is stored like this.
+pub fn session_part(key: &[u8; 48], num: i64) -> SessionPart {
+    let mut p = [0; 56];
+    p[..48].copy_from_slice(key);
+    p[48..].copy_from_slice(&num.to_le_bytes());
+    p
+}
+pub fn part_number(p: &SessionPart) -> i64 {
+    rd64(&p[48..]) as i64
+}
 
 /// A command as the oplog shows it.
 pub struct Command {
@@ -383,13 +393,7 @@ fn diff_array(old: &[u8], new: &[u8], on: On, o: &mut Vec<u8>) {
 
 // ---- changes to the catalog ----
 
-pub fn doc(f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
-    let mut o = vec![];
-    let d = o.begin();
-    f(&mut o);
-    o.end(d);
-    o
-}
+pub use crate::bson::doc;
 pub fn uuid(o: &mut Vec<u8>, key: &str, u: &[u8; 16]) {
     o.raw(BIN, key.as_bytes(), &[&[16, 0, 0, 0, 4][..], u].concat());
 }
@@ -503,4 +507,19 @@ pub fn find<T>(log: &Log, ts: u64, f: impl Fn(&Rec) -> Option<T>) -> Res<T> {
         None => true,
     });
     hit.map_or_else(|| err(217, "Incomplete history detected: the oplog no longer holds what an earlier run of this write did"), Ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn session_parts() {
+        let key: [u8; 48] = std::array::from_fn(|i| i as u8 + 1);
+        let mut by_hand = key.to_vec();
+        by_hand.extend_from_slice(&[0x02, 0x01, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(session_part(&key, 0x0102)[..], by_hand[..]);
+        for n in [-1, i64::MAX] {
+            assert_eq!(part_number(&session_part(&key, n)), n);
+        }
+    }
 }

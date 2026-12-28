@@ -80,6 +80,14 @@ impl Path {
             false
         });
     }
+    /// Is some part of it a number, which may be a place in an array?
+    pub fn numbered(&self) -> bool {
+        self.segs.iter().any(|s| seg_index(s).is_some())
+    }
+    /// The same for the parts after the first.
+    pub fn placed(&self) -> bool {
+        self.segs.iter().skip(1).any(|s| seg_index(s).is_some())
+    }
     pub fn this() -> Path {
         Path { s: String::new(), segs: vec![] }
     }
@@ -1370,6 +1378,11 @@ fn either(all: impl Iterator<Item = Option<M>>, sure: bool) -> Option<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn numbers_in_paths() {
+        let of = |s| (Path::new(s).numbered(), Path::new(s).placed());
+        assert_eq!(["a.b", "0.a", "a.0", "a.0.b", "a.01"].map(of), [(false, false), (true, false), (true, true), (true, true), (false, false)]);
+    }
     fn at(path: &str, p: P) -> M {
         M::Path(Path::new(path), p)
     }
