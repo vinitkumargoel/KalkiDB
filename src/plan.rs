@@ -2,6 +2,7 @@
 use crate::bson::*;
 use crate::collation::{self, Rule};
 use crate::err::*;
+use crate::expr::Ex;
 use crate::index::*;
 use crate::query::{Cmp, M, P, Path};
 use crate::regex::Regex;
@@ -1371,7 +1372,9 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                 }
                 // the other conditions narrow each branch too
                 let mut f: Vec<M> = b.conjuncts().to_vec();
-                f.extend(all.iter().filter(|x| !matches!(x, M::Or(_))).cloned());
+                // an expression may be long, and no index is chosen by it, only by what it implies: that it is there is enough
+                let brief = |x: &M| if matches!(x, M::Expr(_)) && !text { M::Expr(Box::new(Ex::Const(V::bool(true)))) } else { x.clone() };
+                f.extend(all.iter().filter(|x| !matches!(x, M::Or(_))).map(brief));
                 match choose(d, &Want { filter: &M::And(f), sort: &[], limit: 0, hint: w.hint, fields: None, only: w.only, nulls: false, bounds: None, scored: w.scored, skips: false, leads: false })? {
                     Choice::NeedById => return Ok(Choice::NeedById),
                     Choice::Ready(p) if matches!(p.access, Access::Scan { .. }) => break,
@@ -1404,6 +1407,13 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                     }
                     if keys / 4 <= n && walk(keys, n, w.limit) < n {
                         break;
+                    }
+                }
+                // alternatives out of an expression can overlap, or be met by most documents, each of which is then looked at several times
+                if !text && hinted.is_none() && w.only.is_none() && d.ids.count > 1000 && w.filter.has_expr() && !crate::params::NO_SCAN.load(std::sync::atomic::Ordering::Relaxed) {
+                    let most = d.ids.count as usize / if w.limit == 0 || sorts { 3 } else { 1 };
+                    if reads(d, &access) > most {
+                        continue;
                     }
                 }
                 return ready(access, !sorts);
