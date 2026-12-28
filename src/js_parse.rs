@@ -2,6 +2,7 @@
 //! may use is collected on the way, so that the compiler can place variables without another walk.
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use lex::comment;
 
 #[path = "js_lex.rs"]
 mod lex;
@@ -362,7 +363,7 @@ impl<'a> Parser<'a> {
         Ok(e)
     }
     fn is_async_fn(&self) -> bool {
-        self.is_word("async") && self.src[self.i..].trim_start_matches([' ', '\t']).starts_with("function")
+        self.is_word("async") && self.ahead(true).starts_with("function")
     }
     fn stmt2(&mut self) -> R<S> {
         if self.is("{") {
@@ -381,7 +382,7 @@ impl<'a> Parser<'a> {
                 return Ok(v);
             }
             "let" => {
-                let after = self.src[self.i..].trim_start();
+                let after = self.ahead(false);
                 if after.starts_with(|c| id_start(c) || c == '[' || c == '{') && !after.starts_with("in ") && !after.starts_with("instanceof ") {
                     self.next()?;
                     let v = self.decls(Decl::Let, true)?;
@@ -509,7 +510,7 @@ impl<'a> Parser<'a> {
             "import" | "export" => return self.fail(format!("{word} declarations may only appear at top level of a module")),
             _ => {}
         }
-        if !RESERVED.contains(&&word[..]) && self.src[self.i..].trim_start().starts_with(':') {
+        if !RESERVED.contains(&&word[..]) && self.ahead(false).starts_with(':') {
             self.next()?;
             self.next()?;
             return Ok(S::Label(n, Box::new(self.stmt()?)));
@@ -569,7 +570,7 @@ impl<'a> Parser<'a> {
                 Some(Decl::Var)
             } else if self.is_word("const") {
                 Some(Decl::Const)
-            } else if self.is_word("let") && self.src[self.i..].trim_start().starts_with(|c| id_start(c) || c == '[' || c == '{') {
+            } else if self.is_word("let") && self.ahead(false).starts_with(|c| id_start(c) || c == '[' || c == '{') {
                 Some(Decl::Let)
             } else {
                 None
@@ -729,7 +730,7 @@ impl<'a> Parser<'a> {
         }
         let mut v = vec![e];
         while self.eat(",")? {
-            if self.is(")") && self.src[self.i..].trim_start().starts_with("=>") {
+            if self.is(")") && self.ahead(false).starts_with("=>") {
                 break; // (a, b,) => ...
             }
             v.push(if self.is("...") { self.spread()? } else { self.assign(allow_in)? });
@@ -802,8 +803,9 @@ impl<'a> Parser<'a> {
         }
         // async x => ... and async (x) => ...
         if self.is_word("async") && !self.is_async_fn() {
-            let after = self.src[self.i..].trim_start_matches([' ', '\t']);
-            if after.starts_with(id_start) && after.trim_start_matches(id_part).trim_start().starts_with("=>") || after.starts_with('(') && arrow_after(after) {
+            // no line break between async and what follows
+            let after = self.ahead(true);
+            if after.starts_with(id_start) && past(after.trim_start_matches(id_part)).starts_with("=>") || after.starts_with('(') && arrow_after(after) {
                 self.next()?;
                 let mark = (self.funs.last().unwrap().refs.len(), self.captured.len());
                 if self.eat("(")? {
@@ -817,12 +819,12 @@ impl<'a> Parser<'a> {
                 return self.arrow(Some(Node { pos: at, e: E::Name(n) }), pos, mark, true);
             }
         }
-        let after = self.src[self.i..].trim_start();
+        let after = self.ahead(false);
         if self.is("(") && (after.starts_with(')') || after.starts_with("...")) {
             // () => and (...rest) =>
             self.next()?;
             let h = if self.is("...") { Some(self.spread()?) } else { None };
-            if !self.is(")") || !self.src[self.i..].trim_start().starts_with("=>") {
+            if !self.is(")") || !self.ahead(false).starts_with("=>") {
                 return self.fail(format!("expected expression, got {}", self.show()));
             }
             self.next()?;
@@ -1283,7 +1285,7 @@ impl<'a> Parser<'a> {
     fn prefix(&mut self) -> R<(PKind, bool, bool)> {
         let (mut k, mut a) = (PKind::Value, false);
         if let T::Id(n, true) = self.t {
-            let after = self.src[self.i..].trim_start();
+            let after = self.ahead(false);
             let name = !after.starts_with(['(', ',', ':', '=', ';', '}']);
             match self.text(n) {
                 "get" if name => k = PKind::Get,
@@ -1362,7 +1364,7 @@ impl<'a> Parser<'a> {
             }
             let pos = self.at;
             let mut is_static = false;
-            if self.is_word("static") && !self.src[self.i..].trim_start().starts_with(['(', '=', ';', '}']) {
+            if self.is_word("static") && !self.ahead(false).starts_with(['(', '=', ';', '}']) {
                 self.next()?;
                 is_static = true;
                 if self.is("{") {
@@ -1414,22 +1416,61 @@ impl<'a> Parser<'a> {
         Ok(Node { pos, e: E::Func(Rc::new(self.close(f))) })
     }
 }
-/// Does an arrow follow the parentheses this starts with?
-fn arrow_after(s: &str) -> bool {
-    let mut depth = 0;
-    for (i, c) in s.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return s[i + 1..].trim_start().starts_with("=>");
-                }
-            }
-            _ => {}
+/// The text past blanks and comments.
+fn past(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start_matches(space);
+        match comment(s) {
+            0 => return s,
+            n => s = &s[n..],
         }
     }
+}
+/// Does an arrow follow the parentheses this starts with? Parentheses in comments, strings and patterns don't count.
+fn arrow_after(s: &str) -> bool {
+    let b = s.as_bytes();
+    let (mut depth, mut i, mut before) = (0, 0, b' ');
+    while i < b.len() {
+        let n = comment(s.get(i..).unwrap_or(""));
+        if n > 0 {
+            i += n;
+            continue;
+        }
+        match b[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return past(&s[i + 1..]).starts_with("=>");
+                }
+            }
+            q @ (b'"' | b'\'' | b'`') => i = closing(b, i, q),
+            // a slash where a value is wanted starts a pattern
+            b'/' if matches!(before, b'(' | b',' | b'=' | b':' | b'[' | b'?' | b'&' | b'|' | b'!') => i = closing(b, i, b'/'),
+            _ => {}
+        }
+        if let Some(c) = b.get(i).filter(|c| !c.is_ascii_whitespace()) {
+            before = *c;
+        }
+        i += 1;
+    }
     false
+}
+/// Where the string or pattern that opens at `i` closes, or `i` when it does not.
+fn closing(b: &[u8], i: usize, q: u8) -> usize {
+    let (mut j, mut class) = (i + 1, false);
+    while j < b.len() {
+        match b[j] {
+            b'\\' => j += 1,
+            b'[' if q == b'/' => class = true,
+            b']' => class = false,
+            b'\n' | b'\r' if q != b'`' => break,
+            c if c == q && !class => return j,
+            _ => {}
+        }
+        j += 1;
+    }
+    i
 }
 /// Names a pattern declares.
 pub fn bound(p: &Pat, out: &mut Vec<Name>) {
