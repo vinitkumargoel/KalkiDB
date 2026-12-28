@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
 """Runs the same random commands on this server and on a real MongoDB, and reports every difference.
 usage: compare.py <our port> <mongodb port> [seconds] [seed]"""
-import sys, random, time, datetime, re, math
+import sys, random, time, datetime, math
 import pymongo
-from bson import ObjectId, Int64, Decimal128, Regex, Binary, Timestamp
-from bson.codec_options import CodecOptions
-from bson.raw_bson import RawBSONDocument
-import bson
+from bson import ObjectId, Int64
 
 ours, real = (pymongo.MongoClient(f"mongodb://127.0.0.1:{p}", directConnection=True) for p in sys.argv[1:3])
 secs = float(sys.argv[3]) if len(sys.argv) > 3 else 30
@@ -43,7 +40,7 @@ def pred(f, d=0):
     if k < 4: return v
     if k < 7: return {R.choice(["$gt", "$gte", "$lt", "$lte"]): v}
     if k == 7: return {"$in": [value(1) for _ in range(R.randrange(4))] + [v]}
-    if k == 8: return {R.choice(["$ne", "$nin"]): v} if not isinstance(v, list) and 0 else {"$ne": v}
+    if k == 8: return {"$ne": v}
     if k == 9: return {"$exists": R.random() < .5}
     if k == 10: return {"$type": R.choice(["int", "string", "array", "null", "object", "number", "date", "bool"])}
     if k == 11: return {"$size": R.randrange(4)} if R.random() < .5 else {"$mod": [3, R.randrange(3)]}
@@ -77,7 +74,7 @@ def expr():
         lambda: {"$filter": {"input": {"$ifNull": [{"$cond": [{"$isArray": "$arr"}, "$arr", []]}, []]}, "as": "i", "cond": {"$gt": [R.choice(["$$i", "$$i.x"]), 2]}}},
         lambda: {"$map": {"input": {"$cond": [{"$isArray": "$arr"}, "$arr", []]}, "as": "i", "in": {"v": "$$i.x", "n": "$n"}}},
         lambda: {"$reduce": {"input": [1, 2, "$n"], "initialValue": 0, "in": {"$add": ["$$value", "$$this"]}}}, lambda: {"$arrayElemAt": [[1, "$n", 3], R.randrange(-4, 4)]},
-        lambda: {"$slice": [[1, 2, "$n", 4], R.randrange(-3, 4) or 1]}, lambda: {"$setUnion": [[1, 2], ["$n"]]} if 0 else {"$setIntersection": [[1, 2, 3, 4, 5], ["$n"]]}, lambda: {"$mergeObjects": [{"q": 1}, {"$cond": [{"$eq": [{"$type": "$a"}, "object"]}, "$a", None]}]},
+        lambda: {"$slice": [[1, 2, "$n", 4], R.randrange(-3, 4) or 1]}, lambda: {"$setIntersection": [[1, 2, 3, 4, 5], ["$n"]]}, lambda: {"$mergeObjects": [{"q": 1}, {"$cond": [{"$eq": [{"$type": "$a"}, "object"]}, "$a", None]}]},
         lambda: {"$objectToArray": {"k": "$n", "l": "$s"}}, lambda: {"$switch": {"branches": [{"case": expr_bool(), "then": 1}, {"case": expr_bool(), "then": "$a"}], "default": "d"}}, lambda: {"p": "$a.x", "q": ["$b", "$zz"]},
         lambda: {"$split": [{"$ifNull": ["$s", "a,b"]}, "e"]}, lambda: {"$let": {"vars": {"k": num()}, "in": {"$add": ["$$k", 1]}}}, lambda: {"$sortArray": {"input": ["$n", 3, 1, 7], "sortBy": -1}}, lambda: {"$trim": {"input": {"$ifNull": ["$s", " a "]}, "chars": "r d"}},
         lambda: {"$replaceAll": {"input": {"$ifNull": ["$s", ""]}, "find": "e", "replacement": "EE"}}, lambda: {"$reverseArray": [[1, "$n"]]}, lambda: {"$range": [0, "$n", 5]}, lambda: {"$concatArrays": [[1], ["$a"]]}, lambda: {"$toDate": {"$toLong": "$t"}}, lambda: {"$toDouble": "$n"}])()
@@ -132,7 +129,6 @@ def update():
         u.setdefault(o, {})[f] = v
     return u
 
-ERR = re.compile(r"^$")
 def run(c, f):
     try: return ("ok", f(c[DB]))
     except pymongo.errors.PyMongoError as e:
@@ -206,7 +202,8 @@ while time.time() - start < secs:
         f = R.choice(F)
         compare("distinct", (f, q), lambda d: d.c.distinct(f, q))
         pl = pipeline()
-        compare("aggregate", pl, lambda d: list(d.c.aggregate(pl)), ordered=any("$setWindowFields" in x for x in pl) and 0)
+        # a sort at the end (all end in _id) fixes the order, unless $unwind made several rows of one _id
+        compare("aggregate", pl, lambda d: list(d.c.aggregate(pl)), ordered="$sort" in pl[-1] and not any("$unwind" in x for x in pl))
         e = expr()
         compare("expression", e, lambda d: list(d.c.aggregate([{"$sort": {"_id": 1}}, {"$limit": 20}, {"$project": {"e": e}}])))
     for _ in range(40):
@@ -217,7 +214,7 @@ while time.time() - start < secs:
         compare("update", (q, u, up), lambda d: [d.c.update_one(q, u, upsert=up).raw_result if isinstance(u, list) or next(iter(u)).startswith("$") else d.c.replace_one(q, u, upsert=up).raw_result, d.c.find_one({"_id": q["_id"]})])
         k = R.randrange(6)
         fq = {"arr": {"$elemMatch": {"x": k % 4}}} if R.random() < .5 else {"arr.x": k % 4}
-        compare("positional", (fq, k), lambda d: [d.c.update_one(fq, {"$set": {"arr.$.z": k}}).raw_result["n"], list(d.c.find({"arr.z": k}))], ordered=False) if 0 else None
+        compare("positional", (fq, k), lambda d: [d.c.update_one(fq, {"$set": {"arr.$.z": k}}).raw_result["n"], list(d.c.find({"arr.z": k}))], ordered=False)
         compare("findAndModify", (q, u), lambda d: [d.c.find_one_and_update(q, u, return_document=True, sort=[("_id", 1)]) if isinstance(u, list) or next(iter(u)).startswith("$") else None, d.c.find_one({"_id": q["_id"]})])
     q = filt()
     compare("delete", q, lambda d: [d.c.delete_many(q).raw_result, d.c.count_documents({}), sorted(x["_id"] for x in d.c.find({}, {"_id": 1}))])

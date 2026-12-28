@@ -299,6 +299,15 @@ pub fn chances() -> u64 {
 pub fn serial() -> u64 {
     SERIAL.get()
 }
+/// What this process has used of the machine so far.
+pub fn rusage() -> libc::rusage {
+    // SAFETY: a plain query into a zeroed record.
+    unsafe {
+        let mut r: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_SELF, &mut r);
+        r
+    }
+}
 /// The time the running command has left, if there is a limit.
 pub fn left() -> Option<std::time::Duration> {
     ENDS.with_borrow(|e| e.0.map(|t| t.saturating_duration_since(Instant::now())))

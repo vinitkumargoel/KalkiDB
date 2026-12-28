@@ -1219,7 +1219,7 @@ impl Unzstd {
                 break;
             }
         }
-        if n > 0 && size != w.done().len() as u64 || flags & 4 != 0 && take(&mut d, 4)? != xxh64(w.done()) & 0xFFFF_FFFF {
+        if n > 0 && size != w.done().len() as u64 || flags & 4 != 0 && take(&mut d, 4)? != crate::hash::xxh64(w.done()) & 0xFFFF_FFFF {
             return None;
         }
         Some(d)
@@ -1434,34 +1434,6 @@ fn unhuff<const N: usize>(mut b: [Back; N], mut out: [&mut [u8]; N], huff: &[u16
     }
     Some(())
 }
-/// The checksum at the end of a frame is the lower half of this hash.
-fn xxh64(d: &[u8]) -> u64 {
-    const P: [u64; 5] = [0x9E37_79B1_85EB_CA87, 0xC2B2_AE3D_27D4_EB4F, 0x1656_67B1_9E37_79F9, 0x85EB_CA77_C2B2_AE63, 0x27D4_EB2F_1656_67C5];
-    let round = |a: u64, x: u64| a.wrapping_add(x.wrapping_mul(P[1])).rotate_left(31).wrapping_mul(P[0]);
-    let mut v = [P[0].wrapping_add(P[1]), P[1], 0, P[0].wrapping_neg()];
-    let parts = d.chunks_exact(32);
-    let mut d = parts.remainder();
-    let mut h = P[4];
-    if parts.len() > 0 {
-        parts.clone().for_each(|p| (0..4).for_each(|i| v[i] = round(v[i], ld64(p, 8 * i))));
-        h = [1, 7, 12, 18].iter().zip(v).fold(0, |h: u64, (&r, v)| h.wrapping_add(v.rotate_left(r)));
-        h = v.iter().fold(h, |h, &v| (h ^ round(0, v)).wrapping_mul(P[0]).wrapping_add(P[3]));
-    }
-    h = h.wrapping_add((parts.len() * 32 + d.len()) as u64);
-    while d.len() >= 8 {
-        h = (h ^ round(0, ld64(d, 0))).rotate_left(27).wrapping_mul(P[0]).wrapping_add(P[3]);
-        d = &d[8..];
-    }
-    if d.len() >= 4 {
-        h = (h ^ (ld32(d, 0) as u64).wrapping_mul(P[0])).rotate_left(23).wrapping_mul(P[1]).wrapping_add(P[2]);
-        d = &d[4..];
-    }
-    h = d.iter().fold(h, |h, &b| (h ^ (b as u64).wrapping_mul(P[4])).rotate_left(11).wrapping_mul(P[0]));
-    h = (h ^ h >> 33).wrapping_mul(P[1]);
-    h = (h ^ h >> 29).wrapping_mul(P[2]);
-    h ^ h >> 32
-}
-
 // ---- zstd: writing ----
 
 /// Turns symbols into bits, last symbol first, for an FSE table.
@@ -1791,6 +1763,20 @@ fn pick_table(count: &[u32; SYMS], total: u32, t: usize, out: &mut Vec<u8>) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A zstd frame of one raw block that carries its checksum.
+    #[test]
+    fn a_frame_with_a_checksum_is_checked() {
+        for text in [b"hello".as_slice(), &[7; 200]] {
+            let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0x24, text.len() as u8];
+            frame.extend_from_slice(&((text.len() as u32) << 3 | 1).to_le_bytes()[..3]);
+            frame.extend_from_slice(text);
+            frame.extend_from_slice(&(crate::hash::xxh64(text) as u32).to_le_bytes());
+            let mut out = vec![];
+            assert!(expand(3, &frame, text.len(), &mut out) && out == text);
+            *frame.last_mut().unwrap() ^= 1;
+            assert!(!expand(3, &frame, text.len(), &mut vec![]));
+        }
+    }
     use std::time::{Duration, Instant};
     /// Repeatable random numbers.
     struct Rnd(u32);

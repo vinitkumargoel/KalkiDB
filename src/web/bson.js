@@ -169,7 +169,9 @@ const long = v => { const n = BigInt(typeof v === "object" ? v.v : v); if (BigIn
 /** What can be called by name in the text. */
 const CALLS = {
   ObjectId: s => { if (!/^[0-9a-f]{24}$/i.test(s)) throw Error("An ObjectId needs 24 hex digits"); return new Id(s.toLowerCase()) },
-  ISODate: s => { const d = s === undefined ? new Date() : new Date(typeof s === "bigint" ? Number(s) : s); if (isNaN(d)) throw Error("That is not a date"); return d },
+  Date: s => { const d = s === undefined ? new Date() : new Date(typeof s === "bigint" ? Number(s) : s); if (isNaN(d)) throw Error("That is not a date"); return d },
+  // as in the shell, a time without a zone is UTC here, where JavaScript takes it as local
+  ISODate: s => CALLS.Date(/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d(:\d\d(\.\d+)?)?$/.test(s) ? `${s}Z` : s),
   Long: long,
   Int32: v => { if (Number(v) !== (Number(v) | 0)) throw Error(`${v} doesn't fit into an int`); return Number(v) },
   Double: v => double(Number(v)),
@@ -182,7 +184,7 @@ const CALLS = {
   MaxKey: () => new Raw(127, new Uint8Array()),
   Raw: (type, s) => new Raw(type, unbase64(s)),
 };
-Object.assign(CALLS, { Date: CALLS.ISODate, NumberLong: CALLS.Long, NumberInt: CALLS.Int32, NumberDecimal: CALLS.Decimal128 });
+Object.assign(CALLS, { NumberLong: CALLS.Long, NumberInt: CALLS.Int32, NumberDecimal: CALLS.Decimal128 });
 const WORDS = new Map([["true", true], ["false", false], ["null", null], ["NaN", NaN], ["Infinity", Infinity]]);
 
 /** Reads what a person writes in the shell: names without quotes, either kind of quotes, /patterns/ and a last comma are fine. */

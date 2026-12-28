@@ -44,7 +44,7 @@ class Server:
         if self.who == "mongodb": return [*mongodb.program("mongod"), "--setParameter", "enableTestCommands=1", "--wiredTigerCacheSizeGB", "0.5"]
         return [self.args.binary, *self.args.option]
     def shell(self): return [os.environ.get("NODE", "node"), "--experimental-vm-modules", "--no-warnings", "--stack-size=4000", f"{HERE}/shell.mjs"]
-    def env(self): return {**os.environ, "MONGO_SOURCE": self.args.source, "MONGOD": json.dumps(self.command()), "MONGO_DATA": f"{self.home}/own", "MONGO_TOOLS": json.dumps(mongodb.program("{name}")), **({"MONGO_LENIENT": "1"} if self.who == "ours" else {})}
+    def env(self): return {**os.environ, "MONGO_SOURCE": self.args.source, "MONGOD": json.dumps(self.command()), "MONGO_DATA": f"{self.home}/own", "MONGO_SHELL_VERSION": mongodb.VERSION, "MONGO_TOOLS": json.dumps(mongodb.program("{name}")), **({"MONGO_LENIENT": "1"} if self.who == "ours" else {})}
     def start(self):
         self.stop(); shutil.rmtree(self.home, ignore_errors=True); os.makedirs(f"{self.home}/data"); os.makedirs(f"{self.home}/own"); self.used = 0
         if self.kind == "own": return
@@ -71,9 +71,8 @@ class Server:
         except subprocess.TimeoutExpired: os.killpg(p.pid, signal.SIGKILL); out, _ = p.communicate(); status = "timeout"
         out = out.decode("utf8", "replace")
         if self.proc and self.proc.poll() is not None: status = "crash"; out += f"\n*** the server ended with exit code {self.proc.returncode}\n" + open(f"{self.home}/log", errors="replace").read()[-3000:]
-        if status != "pass": self.stop() if self.kind != "own" else None; self.proc = None if self.kind != "own" else self.proc
+        if status != "pass": self.stop()
         else: self.clean()
-        if status == "pass" and re.search(r"^(Skipping|jsTestLog.*[Ss]kipping) (this )?test", out, re.M): status = "pass"
         return status, round(time.time() - begin, 1), out
     def clean(self):
         """What a test leaves behind must not disturb the next one."""
@@ -147,6 +146,8 @@ def main():
     results.sort(key=lambda r: r["test"]); n = collections.Counter((r["mongodb"] == "pass", r["ours"]) for r in results); ok = sum(r["mongodb"] == "pass" for r in results)
     if args.json: json.dump({"results": results, "skipped": skipped}, open(args.json, "w"), indent=1)
     print(f"\n{n[True, 'pass']} of the {ok} tests that MongoDB passes pass here too" + "".join(f", {v} {k[1]}" for k, v in sorted(n.items()) if k[0] and k[1] not in ("pass", "")) + f". {len(results) - ok} need something this shell or machine doesn't have. Left out: {sum(skipped.values())}.")
+    if not ok and (tests or not args.failed):   # a mistyped directory runs nothing; a result file without failures may
+        print("Nothing was compared: no test passed on MongoDB."); return 1
     return 1 if any(k[0] and k[1] not in ("pass", "") for k in n) else 0
 
 if __name__ == "__main__": sys.exit(main())

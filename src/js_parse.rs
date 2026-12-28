@@ -2,6 +2,7 @@
 //! may use is collected on the way, so that the compiler can place variables without another walk.
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use lex::comment;
 
 #[path = "js_lex.rs"]
 mod lex;
@@ -36,7 +37,6 @@ pub const NAMES: &[&str] = &["", "arguments", "eval", "undefined", "constructor"
 pub const ARGUMENTS: Name = 1;
 pub const UNDEFINED: Name = 3;
 pub const CONSTRUCTOR: Name = 4;
-pub const DEFAULT: Name = 6;
 pub const OBJ: Name = 8;
 
 pub struct Parser<'a> {
@@ -56,6 +56,10 @@ pub struct Parser<'a> {
     low: u32,
     /// Part of the library, which is read whatever the command that needs it may still do.
     hidden: bool,
+    /// The names used by the functions read so far, for an arrow whose parameters held one.
+    captured: Vec<Name>,
+    /// Where the last token that is not a semicolon ended.
+    pub solid: usize,
 }
 #[derive(Default)]
 struct Ctx {
@@ -66,6 +70,8 @@ struct Ctx {
     gener: bool,
     is_async: bool,
     program: bool,
+    /// How long `captured` was when this function began.
+    seen: usize,
 }
 /// How deeply syntax may nest. The compiler and the drop of the tree recurse as deeply as the parser.
 const MAX_DEPTH: u32 = 1200;
@@ -128,7 +134,7 @@ impl<'a> Parser<'a> {
         Parser::of(src, false)
     }
     pub fn of(src: &'a str, hidden: bool) -> R<Parser<'a>> {
-        let mut p = Parser { s: src.as_bytes(), src, i: 0, t: T::Eof, at: 0, end: 0, nl: false, names: vec![], find: HashMap::new(), funs: vec![], depth: 0, low: 0, hidden };
+        let mut p = Parser { s: src.as_bytes(), src, i: 0, t: T::Eof, at: 0, end: 0, nl: false, names: vec![], find: HashMap::new(), funs: vec![], captured: vec![], solid: 0, depth: 0, low: 0, hidden };
         for n in NAMES {
             p.name(n);
         }
@@ -217,7 +223,6 @@ impl<'a> Parser<'a> {
                 self.next()?;
                 Ok(n)
             }
-            T::Id(..) => self.fail(format!("missing variable name, got {}", self.show())),
             _ => self.fail(format!("missing variable name, got {}", self.show())),
         }
     }
@@ -226,7 +231,7 @@ impl<'a> Parser<'a> {
 
     /// A whole program as the body of a function without parameters.
     pub fn program(&mut self) -> R<Fun> {
-        self.funs.push(Ctx { program: true, ..Default::default() });
+        self.funs.push(Ctx { seen: self.captured.len(), program: true, ..Default::default() });
         let mut body = vec![];
         self.directives()?;
         while self.t != T::Eof {
@@ -239,7 +244,7 @@ impl<'a> Parser<'a> {
     }
     /// One expression that is all of the source.
     pub fn whole(&mut self) -> R<(Node, Fun)> {
-        self.funs.push(Ctx::default());
+        self.funs.push(Ctx { seen: self.captured.len(), ..Default::default() });
         let e = self.expr(true)?;
         if self.t != T::Eof {
             return self.fail(if self.is(")") { "unexpected token: ')'" } else { "missing ) in parenthetical" });
@@ -254,6 +259,9 @@ impl<'a> Parser<'a> {
         f.strict = c.strict;
         if let Some(up) = self.funs.last_mut() {
             up.inner.extend(f.refs.iter().chain(&f.inner));
+            // what the functions inside this one added is all in here, so each name is listed once
+            self.captured.truncate(c.seen);
+            self.captured.extend(f.refs.union(&f.inner));
         }
         f
     }
@@ -278,7 +286,7 @@ impl<'a> Parser<'a> {
     fn function(&mut self, mut f: Fun, from: u32) -> R<Rc<Fun>> {
         self.deeper()?;
         let strict = self.strict() || f.ctor > 0;
-        self.funs.push(Ctx { strict, gener: f.gener, is_async: f.is_async, ..Default::default() });
+        self.funs.push(Ctx { seen: self.captured.len(), strict, gener: f.gener, is_async: f.is_async, ..Default::default() });
         if !self.is("(") {
             return self.fail("missing ( before formal parameters");
         }
@@ -353,7 +361,7 @@ impl<'a> Parser<'a> {
         Ok(e)
     }
     fn is_async_fn(&self) -> bool {
-        self.is_word("async") && self.src[self.i..].trim_start_matches([' ', '\t']).starts_with("function")
+        self.is_word("async") && self.ahead(true).starts_with("function")
     }
     fn stmt2(&mut self) -> R<S> {
         if self.is("{") {
@@ -372,7 +380,7 @@ impl<'a> Parser<'a> {
                 return Ok(v);
             }
             "let" => {
-                let after = self.src[self.i..].trim_start();
+                let after = self.ahead(false);
                 if after.starts_with(|c| id_start(c) || c == '[' || c == '{') && !after.starts_with("in ") && !after.starts_with("instanceof ") {
                     self.next()?;
                     let v = self.decls(Decl::Let, true)?;
@@ -500,7 +508,7 @@ impl<'a> Parser<'a> {
             "import" | "export" => return self.fail(format!("{word} declarations may only appear at top level of a module")),
             _ => {}
         }
-        if !RESERVED.contains(&&word[..]) && self.src[self.i..].trim_start().starts_with(':') {
+        if !RESERVED.contains(&&word[..]) && self.ahead(false).starts_with(':') {
             self.next()?;
             self.next()?;
             return Ok(S::Label(n, Box::new(self.stmt()?)));
@@ -560,7 +568,7 @@ impl<'a> Parser<'a> {
                 Some(Decl::Var)
             } else if self.is_word("const") {
                 Some(Decl::Const)
-            } else if self.is_word("let") && self.src[self.i..].trim_start().starts_with(|c| id_start(c) || c == '[' || c == '{') {
+            } else if self.is_word("let") && self.ahead(false).starts_with(|c| id_start(c) || c == '[' || c == '{') {
                 Some(Decl::Let)
             } else {
                 None
@@ -720,7 +728,7 @@ impl<'a> Parser<'a> {
         }
         let mut v = vec![e];
         while self.eat(",")? {
-            if self.is(")") && self.src[self.i..].trim_start().starts_with("=>") {
+            if self.is(")") && self.ahead(false).starts_with("=>") {
                 break; // (a, b,) => ...
             }
             v.push(if self.is("...") { self.spread()? } else { self.assign(allow_in)? });
@@ -733,11 +741,13 @@ impl<'a> Parser<'a> {
         Ok(Node { pos, e: E::Spread(Box::new(self.assign(true)?)) })
     }
     /// An arrow function whose parameters have been read as `head`, starting at the given places in the text and in the
-    /// list of names used.
-    fn arrow(&mut self, head: Option<Node>, from: u32, mark: usize, is_async: bool) -> R<Node> {
+    /// lists of names used and of names that functions use.
+    fn arrow(&mut self, head: Option<Node>, from: u32, mark: (usize, usize), is_async: bool) -> R<Node> {
         let mut f = Fun { arrow: true, is_async, ..Default::default() };
         // names in the parameters belong to the new function
-        let refs = self.funs.last().unwrap().refs[mark..].to_vec();
+        let refs = self.funs.last().unwrap().refs[mark.0..].to_vec();
+        // the head was read as part of the function around: what a function in it uses is used inside this one
+        let inner = self.captured[mark.1..].iter().copied().collect();
         let list = match head {
             None => vec![],
             Some(Node { e: E::Seq(v), .. }) => v,
@@ -757,7 +767,7 @@ impl<'a> Parser<'a> {
             }
         }
         let strict = self.strict();
-        self.funs.push(Ctx { strict, refs, is_async, ..Default::default() });
+        self.funs.push(Ctx { seen: self.captured.len(), strict, refs, inner, is_async, ..Default::default() });
         self.deeper()?;
         if self.nl {
             return self.fail("no line break is allowed between arrow function parameters and '=>'");
@@ -781,7 +791,7 @@ impl<'a> Parser<'a> {
     }
     fn assign2(&mut self, allow_in: bool) -> R<Node> {
         let pos = self.at;
-        let mark = self.funs.last().unwrap().refs.len();
+        let mark = (self.funs.last().unwrap().refs.len(), self.captured.len());
         if self.is_word("yield") && self.funs.last().unwrap().gener {
             self.next()?;
             let all = !self.nl && self.eat("*")?;
@@ -791,10 +801,11 @@ impl<'a> Parser<'a> {
         }
         // async x => ... and async (x) => ...
         if self.is_word("async") && !self.is_async_fn() {
-            let after = self.src[self.i..].trim_start_matches([' ', '\t']);
-            if after.starts_with(id_start) && after.trim_start_matches(id_part).trim_start().starts_with("=>") || after.starts_with('(') && arrow_after(after) {
+            // no line break between async and what follows
+            let after = self.ahead(true);
+            if after.starts_with(id_start) && past(after.trim_start_matches(id_part)).starts_with("=>") || after.starts_with('(') && arrow_after(after, |n| self.hidden || crate::work::more(n)) {
                 self.next()?;
-                let mark = self.funs.last().unwrap().refs.len();
+                let mark = (self.funs.last().unwrap().refs.len(), self.captured.len());
                 if self.eat("(")? {
                     let h = if self.is(")") { None } else { Some(if self.is("...") { self.spread()? } else { self.expr(true)? }) };
                     self.want(")", "missing ) in parenthetical")?;
@@ -806,12 +817,12 @@ impl<'a> Parser<'a> {
                 return self.arrow(Some(Node { pos: at, e: E::Name(n) }), pos, mark, true);
             }
         }
-        let after = self.src[self.i..].trim_start();
+        let after = self.ahead(false);
         if self.is("(") && (after.starts_with(')') || after.starts_with("...")) {
             // () => and (...rest) =>
             self.next()?;
             let h = if self.is("...") { Some(self.spread()?) } else { None };
-            if !self.is(")") || !self.src[self.i..].trim_start().starts_with("=>") {
+            if !self.is(")") || !self.ahead(false).starts_with("=>") {
                 return self.fail(format!("expected expression, got {}", self.show()));
             }
             self.next()?;
@@ -999,7 +1010,6 @@ impl<'a> Parser<'a> {
         }
         Ok(x)
     }
-    /// The token before this one ended a value, so a slash here divides.
     fn args(&mut self) -> R<Vec<Node>> {
         self.next()?;
         let mut v = vec![];
@@ -1272,7 +1282,7 @@ impl<'a> Parser<'a> {
     fn prefix(&mut self) -> R<(PKind, bool, bool)> {
         let (mut k, mut a) = (PKind::Value, false);
         if let T::Id(n, true) = self.t {
-            let after = self.src[self.i..].trim_start();
+            let after = self.ahead(false);
             let name = !after.starts_with(['(', ',', ':', '=', ';', '}']);
             match self.text(n) {
                 "get" if name => k = PKind::Get,
@@ -1351,7 +1361,7 @@ impl<'a> Parser<'a> {
             }
             let pos = self.at;
             let mut is_static = false;
-            if self.is_word("static") && !self.src[self.i..].trim_start().starts_with(['(', '=', ';', '}']) {
+            if self.is_word("static") && !self.ahead(false).starts_with(['(', '=', ';', '}']) {
                 self.next()?;
                 is_static = true;
                 if self.is("{") {
@@ -1397,28 +1407,93 @@ impl<'a> Parser<'a> {
     }
     fn thunk(&mut self, f: impl FnOnce(&mut Self) -> R<Vec<Stmt>>) -> R<Node> {
         let pos = self.at;
-        self.funs.push(Ctx { strict: true, ..Default::default() });
+        self.funs.push(Ctx { seen: self.captured.len(), strict: true, ..Default::default() });
         let body = f(self)?;
         let f = Fun { body, method: true, src: (pos, self.end), ..Default::default() };
         Ok(Node { pos, e: E::Func(Rc::new(self.close(f))) })
     }
 }
-/// Does an arrow follow the parentheses this starts with?
-fn arrow_after(s: &str) -> bool {
-    let mut depth = 0;
-    for (i, c) in s.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => {
+/// The text past blanks and comments.
+fn past(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start_matches(space);
+        match comment(s) {
+            0 => return s,
+            n => s = &s[n..],
+        }
+    }
+}
+/// Does an arrow follow the parentheses this starts with? Parentheses in comments, strings and patterns don't count.
+/// `more` is asked for leave to go on, so that a long script stays within its time.
+fn arrow_after(s: &str, mut more: impl FnMut(usize) -> bool) -> bool {
+    let b = s.as_bytes();
+    let (mut depth, mut i, mut before, mut asked) = (0, 0, b' ', 0);
+    // Where each of " ' ` / and /* was last looked for in vain: up to there it is not looked for again, or many that
+    // open and never close would each be read to the end.
+    let mut open = [0; 5];
+    while i < b.len() {
+        if i >= asked {
+            if !more(512) {
+                return false;
+            }
+            asked = i + 4096;
+        }
+        let block = b[i..].starts_with(b"/*");
+        let n = if block && i < open[4] { 0 } else { comment(s.get(i..).unwrap_or("")) };
+        if n > 0 {
+            i += n;
+            continue;
+        }
+        if block {
+            open[4] = b.len();
+        }
+        match b[i] {
+            b'(' => depth += 1,
+            b')' => {
                 depth -= 1;
                 if depth == 0 {
-                    return s[i + 1..].trim_start().starts_with("=>");
+                    return past(&s[i + 1..]).starts_with("=>");
+                }
+            }
+            // a slash where a value is wanted starts a pattern
+            q @ (b'"' | b'\'' | b'`' | b'/') if q != b'/' || matches!(before, b'(' | b',' | b'=' | b':' | b'[' | b'?' | b'&' | b'|' | b'!') => {
+                let k = match q {
+                    b'"' => 0,
+                    b'\'' => 1,
+                    b'`' => 2,
+                    _ => 3,
+                };
+                if i >= open[k] {
+                    match closing(b, i, q) {
+                        Ok(end) => i = end,
+                        Err(end) => open[k] = end,
+                    }
                 }
             }
             _ => {}
         }
+        if let Some(c) = b.get(i).filter(|c| !c.is_ascii_whitespace()) {
+            before = *c;
+        }
+        i += 1;
     }
     false
+}
+/// Where the string or pattern that opens at `i` closes, or else how far it was read in vain.
+fn closing(b: &[u8], i: usize, q: u8) -> Result<usize, usize> {
+    let (mut j, mut class) = (i + 1, false);
+    while j < b.len() {
+        match b[j] {
+            b'\\' => j += 1,
+            b'[' if q == b'/' => class = true,
+            b']' => class = false,
+            b'\n' | b'\r' if q != b'`' => return Err(j),
+            c if c == q && !class => return Ok(j),
+            _ => {}
+        }
+        j += 1;
+    }
+    Err(b.len())
 }
 /// Names a pattern declares.
 pub fn bound(p: &Pat, out: &mut Vec<Name>) {

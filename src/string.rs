@@ -1,5 +1,6 @@
 //! Operators on text. MongoDB counts bytes in all of them, valid UTF-8 or not, except where a name says code points.
 use crate::acc::{in_range, show};
+use crate::arrays::small;
 use crate::bson::*;
 use crate::date::{Local, civil};
 use crate::date_format::{Format, WRITE, put_iso};
@@ -167,10 +168,6 @@ fn long(e: &El) -> Res<i64> {
         _ => e.as_i64().unwrap_or(0),
     })
 }
-/// A whole number of 32 bits.
-fn int(e: &El) -> Option<i64> {
-    e.as_i64().filter(|i| i32::try_from(*i).is_ok())
-}
 
 // ---- joining and changing case ----
 
@@ -246,7 +243,7 @@ fn read_substr(op: &'static Op, e: &El) -> Res<Ex> {
 }
 /// Where the part begins and how long it is, if those are the same for all documents and nothing is wrong with them.
 fn fixed(f: &Call) -> Option<(usize, usize)> {
-    let n = |i| usize::try_from(int(&f.constant(i)?)?).ok();
+    let n = |i| usize::try_from(small(&f.constant(i)?)?).ok();
     *f.keep(|| Some((n(1)?, n(2)?)))
 }
 fn substr_bytes<'a>(f: &'a Call, c: &Ctx<'a>, o: &mut Vec<u8>) -> Res<bool> {
@@ -306,7 +303,7 @@ fn char_range(from: &El, len: &El) -> Res<(usize, usize)> {
         if !e.is_num() {
             return err(code, format!("$substrCP: {what} must be a numeric type (is BSON type {})", type_name(e.t)));
         }
-        int(e).map_or_else(|| err(code + 1, format!("$substrCP: {what} cannot be represented as a 32-bit integral value: {}", show(e))), Ok)
+        small(e).map_or_else(|| err(code + 1, format!("$substrCP: {what} cannot be represented as a 32-bit integral value: {}", show(e))), Ok)
     };
     let from = whole(from, "starting index", 34450)?;
     let len = whole(len, "length", 34452)?;
@@ -348,7 +345,7 @@ fn place<'a>(f: &'a Call, i: usize, c: &Ctx<'a>, what: &str) -> Res<usize> {
     let (v, op) = (f.args[i].eval(c)?, f.name());
     let e = v.el();
     // the missing space is MongoDB's
-    let Some(n) = int(&e) else { return err(40096, format!("{op}requires an integral {what} index, found a value of type: {}, with value: {}", type_name(e.t), show(&e))) };
+    let Some(n) = small(&e) else { return err(40096, format!("{op}requires an integral {what} index, found a value of type: {}, with value: {}", type_name(e.t), show(&e))) };
     usize::try_from(n).or_else(|_| err(40097, format!("{op} requires a nonnegative {what} index, found: {n}")))
 }
 fn index_bytes<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {

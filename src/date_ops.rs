@@ -378,9 +378,7 @@ fn to_string<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
 }
 /// Makes a string of what stands after 4 bytes for its length.
 pub fn text(mut o: Vec<u8>) -> V<'static> {
-    o.push(0);
-    let n = o.len() as u32 - 4;
-    o[..4].copy_from_slice(&n.to_le_bytes());
+    crate::ops::end_text(0, &mut o);
     V::own(STR, o)
 }
 fn from_string<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {

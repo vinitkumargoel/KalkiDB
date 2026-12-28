@@ -3,6 +3,7 @@
 //! The damaged directory is only read. The catalog is written last, so a copy that was not finished does not open.
 use super::*;
 use crate::log::{Bad, Found, Salvage};
+use std::path::Component;
 
 /// The report's file in the new directory.
 pub const REPORT: &str = "repair.txt";
@@ -86,11 +87,6 @@ fn names(dir: &Path, notes: &mut Vec<String>, lost: &mut Vec<String>) -> io::Res
     }
     Ok((s, false))
 }
-fn new_uuid() -> [u8; 16] {
-    let mut u: [u8; 16] = random_bytes();
-    (u[6], u[8]) = (u[6] & 0x0F | 0x40, u[8] & 0x3F | 0x80);
-    u
-}
 /// The collections as they are to be, by their old ids.
 fn collections(s: &Stored, seen: &HashMap<u32, Ids>, lost: &mut Vec<String>) -> BTreeMap<u32, (Coll, Vec<Def>)> {
     let mut all = BTreeMap::new();
@@ -136,14 +132,29 @@ fn collections(s: &Stored, seen: &HashMap<u32, Ids>, lost: &mut Vec<String>) -> 
     }
     all
 }
+/// Where a path leads, though its end may not be there yet: links and ".." are followed as far as there is something.
+fn resolved(p: &Path) -> std::io::Result<PathBuf> {
+    let mut o = PathBuf::new();
+    for part in std::path::absolute(p)?.components() {
+        if part == Component::ParentDir {
+            o.pop(); // o has no link in it, so this is where the system would go
+            continue;
+        }
+        o.push(part);
+        if let Ok(real) = o.canonicalize() {
+            o = real;
+        }
+    }
+    Ok(o)
+}
 /// Saves what can be read in `from` to the new directory `to`.
 pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> {
     let (from, to) = (Path::new(from), Path::new(to));
-    let no = |m: String| Err(Err { code: 1, msg: m, extra: vec![] });
+    let no = |m: String| Err(fault(1, m));
     if !from.is_dir() {
         return no(format!("{}: there is no such directory", from.display()));
     }
-    if std::path::absolute(to)?.starts_with(from.canonicalize()?) {
+    if resolved(to)?.starts_with(from.canonicalize()?) {
         return no(format!("{}: the new directory must not be inside the damaged one", to.display()));
     }
     // Nobody may write to it meanwhile. A copy, or a disk that is read-only, may have no such file.
@@ -330,21 +341,13 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
     let head = format!("Repair of {}: {docs} documents in {} collections saved\n\n", from.display(), colls.len());
     write_whole(&to.join(REPORT), &[head.as_bytes(), if report.is_empty() { b"Nothing was damaged\n" } else { report.as_bytes() }])?;
 
-    let mut o = vec![0; 8];
-    let d = o.begin();
-    o.i64("next", colls.values().map(|(c, _)| c.id as i64 + 1).fold(stored.next.max(1) as i64, i64::max));
-    let mut list = |key: &str, entries: &mut dyn Iterator<Item = Vec<u8>>| {
-        let a = o.begin_el(ARRAY, key.as_bytes());
-        entries.enumerate().for_each(|(i, e)| o.raw(DOC, &idx(i), &e));
-        o.end(a);
-    };
-    list("colls", &mut colls.values().map(|(c, _)| c.entry()));
-    list("users", &mut stored.users.iter().cloned());
-    list("roles", &mut stored.roles.iter().cloned());
-    o.end(d);
-    let sum = hash_bytes(7, &o[8..]);
-    o[..8].copy_from_slice(&sum.to_le_bytes());
-    write_whole(&to.join("catalog"), &[&o])?;
+    let o = doc(|o| {
+        o.i64("next", colls.values().map(|(c, _)| c.id as i64 + 1).fold(stored.next.max(1) as i64, i64::max));
+        put_list(o, "colls", colls.values().map(|(c, _)| c.entry()));
+        put_list(o, "users", stored.users.iter().cloned());
+        put_list(o, "roles", stored.roles.iter().cloned());
+    });
+    write_doc(&to.join("catalog"), &o)?;
     std::fs::remove_file(to.join(STAGE))?;
 
     tell("opening the copy to check it");

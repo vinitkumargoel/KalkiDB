@@ -8,7 +8,7 @@ const num = (n, d = 0) => Number(n).toLocaleString("en", { maximumFractionDigits
 const size = b => (b = Number(b), b < 1e3 ? num(b) + " B" : b < 1e6 ? num(b / 1e3) + " KB" : b < 1e9 ? num(b / 1e6, b < 1e7 ? 1 : 0) + " MB" : num(b / 1e9, 1) + " GB");
 const short = n => n < 1e3 ? num(n) : n < 1e6 ? num(n / 1e3) + "K" : num(n / 1e6, 1) + "M";
 const per = n => num(n, n && n < 10 ? 1 : 0);
-const many = (n, w) => `${num(n)} ${Number(n) === 1 ? w : w.endsWith("y") ? w.slice(0, -1) + "ies" : w + "s"}`;
+const many = (n, w) => `${num(n)} ${Number(n) === 1 ? w : /[^aeiou]y$/.test(w) ? w.slice(0, -1) + "ies" : w + "s"}`;
 const span = s => s < 60 ? many(Math.round(s), "second") : s < 3600 ? many(Math.floor(s / 60), "minute") : s < 86400 ? many(Math.floor(s / 3600), "hour") : many(Math.floor(s / 86400), "day");
 const since = t => { const s = Math.max(0, (Date.now() - t) / 1000); return s < 2 ? "just now" : span(s) + " ago" };
 const ICON = { ok: '<path d="M2.5 8.5l3.5 3.5 7.5-8"/>', warn: '<path d="M8 2L1.5 13.5h13zM8 6.5v3.3M8 11.8v.1"/>', bad: '<circle cx="8" cy="8" r="6.3"/><path d="M5.8 5.8l4.4 4.4M10.2 5.8l-4.4 4.4"/>', info: '<circle cx="8" cy="8" r="6.3"/><path d="M8 7.3v3.7M8 5v.1"/>' };
@@ -126,8 +126,9 @@ async function pollNow(first) {
   while (D.live.length > 150) D.live.shift();
 }
 async function pollPast() {
-  const r = await own("past", { day: S.range === "day" }), all = points(r.v), now = Date.now(), of = all.map((v, i) => ({ t: now - (all.length - 1 - i) * r.step * 1000, v }));
-  if (S.range !== "live") D.past[S.range] = of;
+  const range = S.range; // the one asked for: another may be chosen while the answer is on its way
+  const r = await own("past", { day: range === "day" }), all = points(r.v), now = Date.now(), of = all.map((v, i) => ({ t: now - (all.length - 1 - i) * r.step * 1000, v }));
+  if (range !== "live") D.past[range] = of;
   else if (!D.live.length) D.live = of.slice(-24);
 }
 const RUNNING = { aggregate: 1, pipeline: [{ $currentOp: { allUsers: true } }, { $match: { active: true, microsecs_running: { $gte: 1000000 } } }, { $sort: { microsecs_running: -1 } }, { $limit: 50 }], cursor: {} };
@@ -607,6 +608,12 @@ function addIndex(place, key, more = {}) {
 
 // ---- what buttons do ----
 const same = d => ({ _id: { $eq: d.get("_id") } });
+/** Turns to another collection, of which nothing that was set or loaded for the one before it holds. */
+const select = (db, coll) => {
+  [S.db, S.coll] = [db, coll];
+  Object.assign(S, { tab: "documents", filter: "", sort: "", from: [] });
+  D.piped = D.stats = D.rows = null;
+};
 const ACT = {
   menu: (_, b) => b.setAttribute("aria-expanded", b.parentNode.classList.toggle("open")),
   signout: async () => { await api("signout"); location.reload() },
@@ -614,7 +621,7 @@ const ACT = {
   range: a => { S.range = a; S.paused = false; draw(); if (a !== "live") load(true, pollPast) },
   pause: () => { S.paused = !S.paused; draw() },
   db: async a => { if (!D.open.delete(a)) { D.open.add(a); if (!D.colls[a]) await loadColls(a) } draw() },
-  open: a => { [S.db, S.coll] = refs(a); Object.assign(S, { tab: "documents", filter: "", sort: "", from: [] }); D.piped = D.stats = D.rows = null; D.open.add(S.db); if (where() === "collections") part(); else location.hash = "collections" },
+  open: a => { select(...refs(a)); D.open.add(S.db); if (where() === "collections") part(); else location.hash = "collections" },
   tab: async a => { S.tab = a; await part(); $("[role=tab][aria-selected=true]")?.focus() },
   page: a => { if (+a < 0) S.from.pop(); else if (D.next) S.from.push(D.next); else return; D.next = 0; part() }, // a second click before the answer does nothing
   clear: () => { S.filter = S.sort = ""; S.from = []; part() },
@@ -649,9 +656,9 @@ const ACT = {
     const db = f.get("db").trim(), coll = f.get("coll").trim();
     if (!db || /[\s./\\$"]/.test(db)) throw Error('A database name can\'t be empty or have spaces or . / \\ $ " in it.');
     if (!coll || /[$\0]/.test(coll) || coll.startsWith("system.")) throw Error("A collection name can't be empty, have $ in it or start with system.");
-    await cmd(db, { create: coll }); [S.db, S.coll] = [db, coll]; Object.assign(S, { tab: "documents", filter: "", sort: "", from: [] }); await again(); say("Collection created.");
+    await cmd(db, { create: coll }); select(db, coll); await again(); say("Collection created.");
   }),
-  dropcoll: () => sure(`Delete ${esc(ns())}?`, kindOf() === "view" ? "The documents that it shows stay where they are." : "All its documents are deleted. This can't be undone.", S.coll, "Delete", async () => { await cmd(S.db, { drop: S.coll }); S.coll = ""; S.tab = "documents"; delete D.colls[S.db]; await again(); say("Deleted.") }),
+  dropcoll: () => sure(`Delete ${esc(ns())}?`, kindOf() === "view" ? "The documents that it shows stay where they are." : "All its documents are deleted. This can't be undone.", S.coll, "Delete", async () => { await cmd(S.db, { drop: S.coll }); select(S.db, ""); delete D.colls[S.db]; await again(); say("Deleted.") }),
   newindex: a => ask("New index", `<label>Fields<input class="mono" name="key" value="${esc(a || "{ field: 1 }")}" spellcheck="false" autocomplete="off"></label><p class="help">1 sorts upwards, -1 downwards. Also "text", "2dsphere" and "hashed".${D.stats?.count ? ` It will take about ${size(Number(D.stats.count) * 17)} of memory or more.` : ""}</p><label class="check"><input type="checkbox" name="unique">Unique: refuse two documents with the same value</label><label>Delete documents after, in seconds<input name="ttl" inputmode="numeric" placeholder="Never" autocomplete="off"></label>`, "Create index", async f => {
     const ttl = f.get("ttl").trim(), key = parseDoc(f.get("key"), "The list of fields"), more = {};
     if (!key.size) throw Error("Name at least one field.");

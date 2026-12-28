@@ -13,7 +13,7 @@ fn is(at: &str, e: &El, t: u8) -> Res<()> {
     if e.t == t { Ok(()) } else { wrong(at, e.t, &format!(" '{}'", type_name(t))) }
 }
 pub fn absent<T>(at: &str) -> Res<T> {
-    err(40414, format!("BSON field '{at}' is missing but a required field"))
+    missing(at)
 }
 /// Options that clients have no use for, because members of a cluster send them to each other.
 pub fn internal(k: &[u8]) -> bool {
@@ -118,7 +118,7 @@ fn value(at: &str, name: &str, k: Kind, e: &El) -> Res<()> {
         Batch if e.t != DOC => is(at, e, DOC),
         Batch => e.items().try_for_each(|x| match x.key {
             b"batchSize" => value(&format!("{at}.batchSize"), "batchSize", Count("[int, double, decimal, long]"), &x),
-            k => err(40415, format!("BSON field '{at}.{}' is an unknown field.", String::from_utf8_lossy(k))),
+            k => crate::err::unknown_field(&format!("{at}.{}", String::from_utf8_lossy(k))),
         }),
         _ => Ok(()),
     }
@@ -144,7 +144,7 @@ fn own(cmd: &str, e: &El, body: &[u8]) -> Res<()> {
         ("aggregate", b"cursor") if e.t != DOC => err(TYPE, "cursor field must be missing or an object"),
         ("aggregate", b"cursor") => e.items().try_for_each(|x| match x.key {
             b"batchSize" => value("cursor.batchSize", "batchSize", Kind::Count("[int, double, decimal, long]"), &x),
-            k => err(40415, format!("BSON field 'cursor.{}' is an unknown field.", String::from_utf8_lossy(k))),
+            k => crate::err::unknown_field(&format!("cursor.{}", String::from_utf8_lossy(k))),
         }),
         ("aggregate", b"explain") if e.t != BOOL => err(TYPE, "explain must be a boolean"),
         _ => shape::field(if cmd == "findandmodify" { "findAndModify" } else { cmd }, e),
@@ -196,7 +196,7 @@ pub fn statement(cmd: &str, s: &[u8]) -> Res<()> {
             b"limit" if !update && e.is_num() => {
                 let n = e.as_f64();
                 if n != 0.0 && n != 1.0 {
-                    return err(PARSE, format!("The limit field in delete objects must be 0 or 1. Got {}", shown(n)));
+                    return err(PARSE, format!("The limit field in delete objects must be 0 or 1. Got {}", crate::show::general(n, 6)));
                 }
                 continue;
             }
@@ -212,20 +212,6 @@ pub fn statement(cmd: &str, s: &[u8]) -> Res<()> {
         }
     }
     Ok(())
-}
-/// A number as C's %g writes it.
-pub fn shown(n: f64) -> String {
-    if n != 0.0 && n.abs() < 1e-4 {
-        let t = format!("{n:.5e}");
-        let (m, e) = t.split_once("e-").unwrap_or((&t, "0"));
-        return format!("{}e-{e:0>2}", m.trim_end_matches('0').trim_end_matches('.'));
-    }
-    if n.abs() < 1e6 || !n.is_finite() {
-        return n.to_string().to_lowercase();
-    }
-    let t = format!("{n:.5e}");
-    let (m, e) = t.split_once('e').unwrap_or((&t, "0"));
-    format!("{}e+{e:0>2}", m.trim_end_matches('0').trim_end_matches('.'))
 }
 /// Checks one option of a command.
 pub fn option(cmd: &str, e: &El, body: &[u8]) -> Res<()> {
@@ -334,7 +320,7 @@ fn read_preference(d: &[u8]) -> Res<()> {
     if let Some(h) = there("hedge") {
         is("readPreference.hedge", &h, DOC)?;
         if let Some(x) = iter(h.v).find(|x| x.key != b"enabled") {
-            return err(40415, format!("BSON field 'readPreference.hedge.{}' is an unknown field.", String::from_utf8_lossy(x.key)));
+            return crate::err::unknown_field(&format!("readPreference.hedge.{}", String::from_utf8_lossy(x.key)));
         }
         if let Some(on) = get(h.v, b"enabled").filter(|e| !e.is_nullish()) {
             is("readPreference.hedge.enabled", &on, BOOL)?;
@@ -459,7 +445,6 @@ mod tests {
             o
         };
         assert!(once("find", &doc(&["find", "filter", "limit", "skip", "sort", "lsid", "$db"])).is_ok());
-        assert_eq!(["1", "1.5", "-1", "nan", "1.09951e+12", "1e+20"], [1.0, 1.5, -1.0, f64::NAN, 1099511627776.0, 1e20].map(shown)[..]);
         assert!(once("ping", &doc(&["ping", "ping", "$db"])).is_ok()); // as in MongoDB
         let e = once("find", &doc(&["find", "filter", "limit", "filter", "$db"])).unwrap_err();
         assert_eq!((e.code, &e.msg[..]), (40413, "BSON field 'find.filter' is a duplicate field"));

@@ -8,6 +8,7 @@ a case. Three of them do most of the work:
 Their steps are marked "maybe": MongoDB decides which of them are refused, and with what."""
 import copy, datetime
 from bson import Binary, Code, DBRef, Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex, Timestamp
+from cases._make import no as bad   # one builder under both names; the case modules take it from here
 
 Dec, L, Bin, Re = Decimal128, Int64, Binary, Regex
 D = lambda *a: datetime.datetime(*a)
@@ -40,14 +41,12 @@ NUMBERS = [k for k in TYPES if k.split()[0] in ("int", "long", "double", "infini
 # What `broken` puts in place of a part.
 WRONG = ["null", "true", "int", "int 0", "int -5", "double", "nan", "decimal", "string", "string empty", "object", "object empty", "array", "array empty", "date", "regex"]
 TYPE_DOCS = [{"_id": k} if k == "missing" else {"_id": k, "v": v} for k, v in TYPES.items()]
-CORE_DOCS = [d for d in TYPE_DOCS if d["_id"] in CORE]
 
 def case(area, feature, name, setup, steps, **more):
     return {"area": area, "feature": feature, "name": name, "setup": setup, "steps": steps, **more}
 def agg(pipe, coll="c", **k): return {"aggregate": coll, "pipeline": pipe, "cursor": {"batchSize": 10000}, **k}
 def find(q, coll="c", **k): return {"find": coll, "filter": q, **({"sort": {"_id": 1}} | k)}
 def maybe(command, **k): return {"run": command, "fails": "maybe", **k}
-def bad(command, **k): return {"run": command, "fails": True, **k}
 def lit(v): return {"$literal": v}
 
 # ------------------------------------------------------------ expressions

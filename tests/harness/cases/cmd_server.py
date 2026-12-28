@@ -3,17 +3,13 @@ import re
 import threading
 import time
 
-from bson import Int64, Timestamp
+from bson import Int64
 
-from cases._make import maker, no, taken
+from cases._make import adm, maker, no, taken
 from lib import Ref
 
 CASES, case, table = maker("Other commands")
 ALONE = {"lane": "server settings"}   # servers of their own
-
-
-def adm(name, value=1, **more):
-    return {name: value, **more, "$db": "admin"}
 
 
 def kinds(v, deep=2):
@@ -36,8 +32,8 @@ def outside(cmd, value=1, **more):
     case(cmd, "outside the admin database", no({cmd: value, **more}))
 
 
-def unknown(cmd, value=1, ignored=False, **more):
-    case(cmd, "option that no command knows", (taken if ignored else no)({cmd: value, **more, "nope": 1, "$db": "admin"}))
+def unknown(cmd, value=1, **more):
+    case(cmd, "option that no command knows", no({cmd: value, **more, "nope": 1, "$db": "admin"}))
 
 
 # ---- hello and friends ----
@@ -100,7 +96,7 @@ case("serverStatus", "metrics.apiVersions by application", lambda x: (lambda c: 
 for s in ("commands", "cursor", "document", "operation", "queryExecutor", "record", "ttl", "getLastError", "aggStageCounters", "operatorCounters", "query", "repl", "abortExpiredTransactions", "changeStreams", "dotsAndDollarsFields", "mongos", "network"):
     case("serverStatus", f"metrics.{s}", lambda x, s=s: kinds(x.client().admin.command("serverStatus")["metrics"].get(s, "missing"), 1 if s not in ("commands", "aggStageCounters", "operatorCounters") else 0))
 case("serverStatus", "sections left out", {"run": {"serverStatus": 1, "metrics": 0, "locks": 0, "wiredTiger": 0, "asserts": 0, "opcounters": 0}, "only": ["metrics", "locks", "wiredTiger", "asserts", "opcounters", "ok"]})
-case("serverStatus", "sections asked for", lambda x: [k in x.client().admin.command("serverStatus", latchAnalysis=1, mirroredReads=1, tenantMigrations=1) for k in ("mirroredReads",)])
+case("serverStatus", "sections asked for", lambda x: ["mirroredReads" in x.client().admin.command("serverStatus", latchAnalysis=1, mirroredReads=1, tenantMigrations=1)])
 case("serverStatus", "only some sections", lambda x: sorted(k for k in x.client().admin.command("serverStatus", none=1, opcounters=1) if k not in ("$clusterTime", "operationTime")))
 case("serverStatus", "in another database", {"run": {"serverStatus": 1}, "only": ["process", "ok"]})
 
@@ -126,7 +122,20 @@ def counted(x):
 
 
 case("serverStatus", "counters grow by what was done", counted, **ALONE)
-case("serverStatus", "connections are counted", lambda x: (lambda a, was: (lambda more: [a.command("serverStatus")["connections"]["current"] - was, [m.close() for m in more] and None])([(lambda c: (c.admin.command("ping"), c)[1])(x.client(maxPoolSize=1, serverMonitoringMode="poll", heartbeatFrequencyMS=60000)) for _ in range(5)]))(x.client().admin, x.client().admin.command("serverStatus")["connections"]["current"]) and True, **ALONE)
+def connections(x):
+    """Five more clients must show in the count."""
+    a = x.client().admin
+    was = a.command("serverStatus")["connections"]["current"]
+    more = [x.client(maxPoolSize=1, serverMonitoringMode="poll", heartbeatFrequencyMS=60000) for _ in range(5)]
+    for c in more:
+        c.admin.command("ping")
+    grown = a.command("serverStatus")["connections"]["current"] - was
+    for c in more:
+        c.close()
+    return grown >= 5   # not the exact number: a driver may open more than one each
+
+
+case("serverStatus", "connections are counted", connections, **ALONE)
 shape("top", "fields of the reply", adm("top"), 1)
 case("top", "fields and counts of one collection", lambda x: (x.db.c.insert_one({"_id": 1}), list(x.db.c.find()), list(x.db.c.find()), x.db.c.update_one({"_id": 1}, {"$set": {"a": 1}}), x.db.c.delete_one({"_id": 1}), {k: v["count"] for k, v in x.client().admin.command("top")["totals"][f"{x.db.name}.c"].items()})[-1])
 case("top", "a dropped collection is gone", lambda x: (x.db.c.insert_one({"_id": 1}), x.db.c.drop(), f"{x.db.name}.c" in x.client().admin.command("top")["totals"])[-1])
@@ -221,7 +230,7 @@ def running(x, look):
 
     def slow():
         try:
-            x.client().get_database(x.db.name).command({k: v for k, v in SLOW.items()})
+            x.client().get_database(x.db.name).command(dict(SLOW))
         except Exception:
             pass
     t = threading.Thread(target=slow)

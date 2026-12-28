@@ -330,7 +330,8 @@ fn differ_items(old: &El, diff: &[u8], o: &mut Vec<u8>, room: &mut usize) -> Res
     }
     let mut items: Vec<V> = old.items().map(V::of).collect();
     for e in iter(diff) {
-        let (kind, at) = key_str(e.key)?.split_at(e.key.len().min(1));
+        // neither l, u nor s begins a key whose first character takes several bytes
+        let Some((kind, at)) = key_str(e.key)?.split_at_checked(e.key.len().min(1)) else { continue };
         if kind == "l" {
             let n = e.as_i64().unwrap_or(0).clamp(0, 1 << 24) as usize;
             items.truncate(n);
@@ -435,5 +436,29 @@ fn settle(cx: &mut Cx, ns: &str, id: &[u8; 16]) -> Res<bool> {
     match with_uuid(cx, id)? {
         Some(c) => db.rename(&c.ns, ns, false).map(|_| true),
         None => Ok(false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_difference_key_of_several_bytes_is_passed_over() {
+        let doc = |f: &dyn Fn(&mut Vec<u8>)| crate::bson::doc(f);
+        let old = doc(&|o| o.raw(ARRAY, b"arr", &doc(&|a| a.i32("0", 1))));
+        let diff = doc(&|o| {
+            o.doc(
+                "sarr",
+                &doc(&|s| {
+                    s.bool("a", true);
+                    s.i32("\u{e9}", 1);
+                }),
+            )
+        });
+        let mut new = vec![];
+        let d = new.begin();
+        differ(&old, &diff, &mut new, &mut { MAX_DOC }).unwrap();
+        new.end(d);
+        assert_eq!(new, old);
     }
 }

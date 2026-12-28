@@ -27,12 +27,21 @@ use std::time::Duration;
 
 /// The MongoDB release whose behaviour clients may expect.
 pub const VERSION: &str = "9.0.9";
+/// Its feature compatibility version, and the number before the point.
+pub const FCV: &str = "9.0";
+pub const FCV_MAJOR: i32 = 9;
+/// How long clients are told a session lasts without use. txn.rs and across.rs end idle transactions by their own `IDLE`.
+const SESSION_MINUTES: i32 = 30;
+
+mod profile;
+pub use profile::{profile, profile_bulk, profile_part, record};
+use profile::set_profile;
 
 pub fn spec(name: &str) -> Option<Spec> {
     use Need::*;
     Some(match name {
         "hello" | "isMaster" | "ismaster" => Spec(hello, None, false),
-        "ping" => Spec(nothing, None, false),
+        "ping" => Spec(ping, None, false),
         "refreshSessions" => Spec(session::refresh, Signed, false),
         "startSession" => Spec(start_session, Signed, false),
         "endSessions" | "killSessions" => Spec(session::end, Signed, false),
@@ -88,21 +97,16 @@ pub fn spec(name: &str) -> Option<Spec> {
         _ => return Option::None,
     })
 }
-fn nothing(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    match cx.name {
-        "abortTransaction" | "commitTransaction" => err(20, crate::server::no_set("Transaction numbers are only allowed on a replica set member or mongos")),
-        _ => Ok(()),
-    }
+fn ping(_: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    Ok(())
 }
 
 fn start_session(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let mut id = random_bytes::<16>();
-    id[6] = id[6] & 15 | 0x40;
-    id[8] = id[8] & 63 | 0x80;
+    let id = new_uuid();
     let d = o.begin_el(DOC, b"id");
-    o.raw(BIN, b"id", &[&[16, 0, 0, 0, 4][..], &id].concat());
+    o.bin("id", 4, &id);
     o.end(d);
-    o.i32("timeoutMinutes", 30);
+    o.i32("timeoutMinutes", SESSION_MINUTES);
     seen::note(cx, &id);
     Ok(())
 }
@@ -181,9 +185,9 @@ fn greet(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     o.i32("maxBsonObjectSize", crate::store::MAX_DOC as i32);
     o.i32("maxMessageSizeBytes", crate::cmd::MAX_MSG as i32);
-    o.i32("maxWriteBatchSize", 100_000);
+    o.i32("maxWriteBatchSize", crate::cmd::MAX_WRITES as i32);
     o.date("localTime", now_ms());
-    o.i32("logicalSessionTimeoutMinutes", 30);
+    o.i32("logicalSessionTimeoutMinutes", SESSION_MINUTES);
     o.int("connectionId", cx.sess.id);
     o.i32("minWireVersion", 0);
     o.i32("maxWireVersion", 29);
@@ -330,10 +334,8 @@ fn connection_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.end(d);
     // a name for this connection
     static BASE: std::sync::LazyLock<u128> = std::sync::LazyLock::new(|| u128::from_le_bytes(random_bytes()));
-    let mut id = (*BASE ^ cx.sess.id as u128).to_le_bytes();
-    id[6] = id[6] & 0x0F | 0x40;
-    id[8] = id[8] & 0x3F | 0x80;
-    o.raw(BIN, b"uuid", &[&[16, 0, 0, 0, 4][..], &id].concat());
+    let id = as_v4((*BASE ^ cx.sess.id as u128).to_le_bytes());
+    o.bin("uuid", 4, &id);
     Ok(())
 }
 
@@ -389,9 +391,16 @@ pub fn colls(db: &Db, name: &str) -> Res<Vec<Arc<Coll>>> {
 fn disk(d: &Data) -> i64 {
     (d.bytes + d.ids.count as u64 * 28) as i64
 }
+/// Clustered and time series collections are stored by their _id, or not looked up by it: they have no index _id_.
+fn id_index(d: &Data) -> bool {
+    d.clustered.is_none() && !d.loose
+}
 fn index_sizes(d: &Data) -> Vec<(String, i64)> {
     let id = d.ids.mem() + d.by_id.as_ref().map_or(0, |i| i.tree.mem());
-    let mut v = vec![("_id_".to_string(), if d.ids.count == 0 { 0 } else { id as i64 })];
+    let mut v = vec![];
+    if id_index(d) {
+        v.push(("_id_".to_string(), if d.ids.count == 0 { 0 } else { id as i64 }));
+    }
     v.extend(d.ready().map(|i| (i.def.name.clone(), i.tree.mem() as i64)));
     v
 }
@@ -422,7 +431,8 @@ pub fn stats_of(c: &Coll, scale: i64, o: &mut Vec<u8>) {
     }
     let sizes = index_sizes(&d);
     let total: i64 = sizes.iter().map(|x| x.1).sum();
-    o.int("nindexes", sizes.len() as i64);
+    // MongoDB counts the clustered index, which has no size of its own, except in time series
+    o.int("nindexes", sizes.len() as i64 + (d.clustered.is_some() && !d.loose) as i64);
     o.raw(ARRAY, b"indexBuilds", &V::array(d.idx.iter().filter(|i| !i.done()).map(|i| V::str(&i.def.name))).b);
     put_num(o, "totalIndexSize", total, scale);
     let x = o.begin_el(DOC, b"indexSizes");
@@ -510,7 +520,7 @@ fn coll_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 fn db_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[("scale", "n"), ("freeStorage", "f")])?;
-    let scale = get(cx.body, b"scale").filter(|s| !s.is_nullish()).map_or(1, |s| s.as_f64().min(if cx.name == "collStats" { i32::MAX as f64 } else { f64::MAX }) as i64);
+    let scale = get(cx.body, b"scale").filter(|s| !s.is_nullish()).map_or(1, |s| s.as_f64() as i64);
     if !(1..=1 << 50).contains(&scale) {
         return bad("Scale factor must be greater than zero and less than or equal to 2^50");
     }
@@ -769,7 +779,7 @@ fn list_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     open_cursor(cx, Kind::List(v, 0), c.ns.clone(), batch, false, true, o)
 }
-/// The documents of $collStats, $indexStats and $currentOp.
+/// The documents of $querySettings, $currentOp, $listSessions, $listLocalSessions, $queryStats, $listClusterCatalog and $listCatalog.
 pub fn source(cx: &mut Cx, name: &str, e: &El) -> Res<Vec<u8>> {
     let mut o = vec![];
     match name {
@@ -836,15 +846,12 @@ fn about_coll(c: &Coll, x: &mut Vec<u8>) {
     let i = x.begin_el(DOC, b"info");
     x.bool("readOnly", c.is_view());
     if !c.is_view() {
-        x.raw(BIN, b"uuid", &uuid(c));
+        x.raw(BIN, b"uuid", &crate::store::uuid(&c.uuid));
     }
     x.end(i);
     if kept.kind() == "collection" && kept.clustered.is_none() && c.name() != "system.profile" {
         x.doc("idIndex", &id_spec(c.rule));
     }
-}
-fn uuid(c: &Coll) -> Vec<u8> {
-    [&[16, 0, 0, 0, 4][..], &c.uuid].concat()
 }
 /// What the stage $listCatalog says about a collection.
 pub fn catalog_doc(c: &Coll, o: &mut Vec<u8>) {
@@ -855,12 +862,12 @@ pub fn catalog_doc(c: &Coll, o: &mut Vec<u8>) {
     let md = o.begin_el(DOC, b"md");
     o.str("ns", &c.ns);
     let p = o.begin_el(DOC, b"options");
-    o.raw(BIN, b"uuid", &uuid(c));
+    o.raw(BIN, b"uuid", &crate::store::uuid(&c.uuid));
     c.options().put(o);
     o.end(p);
     let list = o.begin_el(ARRAY, b"indexes");
     let data = c.read();
-    let all = std::iter::once((id_spec(c.rule), true)).chain(data.idx.iter().map(|i| (i.def.to_doc(), i.done())));
+    let all = id_index(&data).then(|| (id_spec(c.rule), true)).into_iter().chain(data.idx.iter().map(|i| (i.def.to_doc(), i.done())));
     for (n, (spec, ready)) in all.enumerate() {
         let x = o.begin_el(DOC, &idx(n));
         o.doc("spec", &spec);
@@ -887,8 +894,8 @@ fn idle_docs(cx: &Cx, all: bool, me: &str, o: &mut Vec<u8>) {
         o.str("host", me);
         o.str("desc", "inactive transaction");
         let s = o.begin_el(DOC, b"lsid");
-        o.raw(BIN, b"id", &[&[16, 0, 0, 0, 4][..], &k[..16]].concat());
-        o.raw(BIN, b"uid", &[&[32, 0, 0, 0, 0][..], &k[16..]].concat());
+        o.bin("id", 4, &k[..16]);
+        o.bin("uid", 0, &k[16..]);
         o.end(s);
         let t = o.begin_el(DOC, b"transaction");
         let p = o.begin_el(DOC, b"parameters");
@@ -1066,7 +1073,7 @@ fn set_quorum(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if let Some((i, e)) = names.iter().enumerate().find(|(_, e)| e.t != STR) {
         return err(TYPE, format!("BSON field 'setIndexCommitQuorum.indexNames.{i}' is the wrong type '{}', expected type 'string'", type_name(e.t)));
     }
-    let Some(q) = get(cx.body, b"commitQuorum").filter(|q| !q.is_nullish()) else { return err(40414, "BSON field 'setIndexCommitQuorum.commitQuorum' is missing but a required field") };
+    let Some(q) = get(cx.body, b"commitQuorum").filter(|q| !q.is_nullish()) else { return crate::err::missing("setIndexCommitQuorum.commitQuorum") };
     quorum(cx, &q)?;
     if cx.srv.db.coll(&ns)?.is_none() {
         return err(NS_NOT_FOUND, format!("Collection '{ns}' was not found."));
@@ -1487,13 +1494,9 @@ const INDEX_OPTIONS: &[&str] = &[
 /// Words what went wrong while an index was built. On a collection that the command makes, there is only the reason.
 fn unbuilt(c: Option<&Arc<Coll>>, e: Err) -> Err {
     let Some(c) = c else { return e };
-    let id = |u: &[u8; 16]| {
-        let h = format!("{:032x}", u128::from_be_bytes(*u));
-        [&h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]].join("-")
-    };
-    let build = id(&random_bytes());
+    let build = options::shown_uuid(&random_bytes());
     let none = if c.read().bytes == 0 { format!("index build on empty collection failed: {build} :: caused by :: ") } else { String::new() };
-    Err { msg: format!("Index build failed: {build}: Collection {} ( {} ) :: caused by :: {none}{}", c.ns, id(&c.uuid), e.msg), ..e }
+    Err { msg: format!("Index build failed: {build}: Collection {} ( {} ) :: caused by :: {none}{}", c.ns, options::shown_uuid(&c.uuid), e.msg), ..e }
 }
 /// Refuses options that MongoDB looks at last, so that a clash with an index there is comes before them.
 fn late(c: Option<&Arc<Coll>>, s: &[u8]) -> Res<()> {
@@ -1546,7 +1549,7 @@ fn fresh<'d>(c: Option<&Arc<Coll>>, new: &'d [Def]) -> Res<Vec<&'d Def>> {
 }
 fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if get(cx.body, b"indexes").is_none() {
-        return err(40414, "BSON field 'createIndexes.indexes' is missing but a required field");
+        return crate::err::missing("createIndexes.indexes");
     }
     let ns = cx.ns()?;
     if cx.arg.as_str() == Some("system.profile") {
@@ -1713,7 +1716,7 @@ fn find_index(d: &Data, e: &El) -> Option<String> {
     }
 }
 fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let Some(which) = get(cx.body, b"index") else { return err(40414, "BSON field 'dropIndexes.index' is missing but a required field") };
+    let Some(which) = get(cx.body, b"index") else { return crate::err::missing("dropIndexes.index") };
     if !matches!(which.t, STR | DOC | ARRAY) {
         return err(TYPE, format!("BSON field 'dropIndexes.index' is the wrong type '{}', expected types '[string, object]'", type_name(which.t)));
     }
@@ -1989,7 +1992,7 @@ fn index_change(cx: &mut Cx, c: &Coll, i: &El) -> Res<Option<(String, Vec<u8>)>>
             k @ (b"hidden" | b"unique" | b"prepareUnique" | b"forceNonUnique" | b"expireAfterSeconds") => {
                 return err(TYPE, format!("BSON field 'collMod.index.{}' is the wrong type '{}', expected types '[long, int, bool, double, decimal]'", String::from_utf8_lossy(k), type_name(e.t)));
             }
-            k => return err(40415, format!("BSON field 'collMod.index.{}' is an unknown field.", String::from_utf8_lossy(k))),
+            k => return crate::err::unknown_field(&format!("collMod.index.{}", String::from_utf8_lossy(k))),
         }
     }
     let d = cx.srv.db.take(c)?;
@@ -2121,324 +2124,4 @@ fn change_index(cx: &Cx, c: &Coll, name: &str, did: &[u8]) -> Res<()> {
     drop(d);
     c.altered.store(cx.srv.db.log.last().ts, Release);
     Ok(())
-}
-
-// ---- profiler ----
-
-fn set_profile(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    cx.fields(&[("profile", "n!"), ("slowms", "n"), ("sampleRate", "n")])?;
-    let level = cx.arg.whole();
-    let asked = |k: &str| cx.has(k);
-    let slow = asked("slowms");
-    let steers = slow || asked("sampleRate");
-    let fresh = Profile { level: 0, slow_ms: 100, sample: 1.0, filter: None };
-    let was;
-    if steers || asked("filter") || (0..=2).contains(&level) {
-        cx.need(On::Db(cx.db), "enableProfiler")?;
-        if steers {
-            cx.need(On::Cluster, "enableProfiler")?; // these also steer the server's own slow query log
-        }
-        let filter = match get(cx.body, b"filter") {
-            Some(f) if f.t == DOC => Some(Some((f.v.to_vec(), query::parse(f.v)?))),
-            Some(f) if f.as_str() == Some("unset") => Some(None),
-            Some(_) => return bad("Expected an object, or the string 'unset'."),
-            None => None,
-        };
-        let sample = get(cx.body, b"sampleRate").filter(|s| s.is_num()).map(|s| s.as_f64());
-        if sample.is_some_and(|s| !(0.0..=1.0).contains(&s)) {
-            return bad("'sampleRate' must be between 0.0 and 1.0 inclusive");
-        }
-        // made here, because a command being recorded may run on a thread that must not make it
-        let ns = format!("{}.system.profile", cx.db);
-        if level > 0 && cx.srv.db.coll(&ns)?.is_none() {
-            cx.srv.db.create(&ns, Options { capped: Some((1 << 20, 0)), ..Default::default() })?;
-        }
-        let mut all = cx.srv.db.profiles.write().unwrap();
-        let p = all.entry(cx.db.into()).or_insert(fresh);
-        was = p.clone();
-        p.filter = filter.unwrap_or(p.filter.take());
-        p.slow_ms = opt_int(cx.body, "slowms", p.slow_ms);
-        if slow {
-            crate::recent::limit(p.slow_ms.clamp(0, 3_600_000)); // as in MongoDB, this one is for all databases
-        }
-        p.sample = sample.unwrap_or(p.sample);
-        if (0..=2).contains(&level) {
-            p.level = level as i32;
-        }
-        let on = all.values().any(|p| p.level > 0);
-        cx.srv.db.profiling.store(on, Relaxed);
-    } else {
-        if !cx.may(&On::Db(cx.db), "enableProfiler") {
-            cx.need(On::Ns(cx.db, "system.profile"), "find")?;
-        }
-        was = cx.srv.db.profiles.read().unwrap().get(cx.db).cloned().unwrap_or(fresh);
-    }
-    o.i32("was", was.level);
-    o.int("slowms", was.slow_ms);
-    o.i64("slowinprogms", 5000);
-    o.f64("sampleRate", was.sample);
-    if let Some((f, _)) = &was.filter {
-        o.doc("filter", &crate::explain::normal(f));
-    }
-    if was.filter.is_some() || get(cx.body, b"filter").is_some_and(|f| f.t == DOC) {
-        o.str("note", "When a filter expression is set, slowms and sampleRate are not used for profiling and slow-query log lines.");
-    }
-    Ok(())
-}
-/// The plan of a command in MongoDB's words, which has several for finding one document by its _id.
-fn summary(cx: &Cx) -> String {
-    let b = cx.body;
-    let filter = match cx.name {
-        "find" => opt_doc(b, "filter"),
-        "aggregate" => get(b, b"pipeline").and_then(|p| p.items().next()).and_then(|s| get(s.v, b"$match")).map_or(EMPTY, |m| m.v),
-        "update" | "delete" => opt_doc(cx.command.as_deref().unwrap_or(EMPTY), "q"),
-        _ => opt_doc(b, "query"),
-    };
-    if cx.name == "count" && is_empty(filter) && cx.run.plan.is_empty() {
-        return "RECORD_STORE_FAST_COUNT".into();
-    }
-    if cx.run.plan != "IDHACK" {
-        return cx.run.plan.clone();
-    }
-    if iter(filter).any(|e| e.key != b"_id" || e.t == DOC && iter(e.v).next().is_some_and(|x| x.key.starts_with(b"$"))) {
-        return "IXSCAN { _id: 1 }".into();
-    }
-    let does = match cx.name {
-        "update" | "delete" | "findAndModify" | "findandmodify" if cx.did[0] > cx.told.map_or(0, |t| t[2]) => return "IDHACK".into(),
-        "delete" => ",EXPRESS_DELETE",
-        "findAndModify" | "findandmodify" if opt_bool(b, "remove", false) => ",EXPRESS_DELETE",
-        "update" | "findAndModify" | "findandmodify" => ",EXPRESS_UPDATE",
-        _ => "",
-    };
-    format!("EXPRESS_IXSCAN {{ _id: 1 }}{does}")
-}
-/// One statement of an update or delete as the profiler shows it.
-fn stated(cx: &Cx, s: &[u8]) -> Vec<u8> {
-    let mut o = vec![];
-    let d = o.begin();
-    let mut some = |names: &[&str]| names.iter().filter_map(|n| get(s, n.as_bytes())).for_each(|e| o.el(&e));
-    // a name of an index is told as a document
-    let hint = |o: &mut Vec<u8>| match get(s, b"hint") {
-        Some(h) if h.t == STR => o.doc("hint", &crate::explain::doc_of("$hint", h.t, h.v)),
-        Some(h) => o.el(&h),
-        None => {}
-    };
-    if cx.name == "update" {
-        some(&["q", "u", "c", "arrayFilters"]);
-        hint(&mut o);
-        o.bool("multi", opt_bool(s, "multi", false));
-        o.bool("upsert", opt_bool(s, "upsert", false));
-        ["collation", "sort"].iter().filter_map(|n| get(s, n.as_bytes())).for_each(|e| o.el(&e));
-    } else {
-        some(&["q", "limit"]);
-        hint(&mut o);
-        get(s, b"collation").iter().for_each(|e| o.el(e));
-    }
-    if let Some(e) = get(cx.body, b"comment") {
-        o.el(&e);
-    }
-    o.end(d);
-    o
-}
-/// The collection that an explained command is about.
-fn explained<'a>(cx: &Cx<'a>) -> Option<&'a str> {
-    if cx.name == "explain" { iter(cx.arg.v).next().and_then(|e| e.as_str()) } else { None }
-}
-/// Records one statement of an update or delete command, which has an entry of its own.
-pub fn profile_part(cx: &mut Cx, s: &[u8], took: Duration, failed: Option<&Err>) {
-    cx.command = Some(stated(cx, s));
-    let told = cx.told.unwrap_or_default();
-    cx.told = Some(told);
-    profile(cx, took, 0, failed);
-    cx.told = Some([cx.run.keys as i64, cx.run.docs as i64, cx.did[0], cx.did[1], cx.did[2], cx.nmod]);
-    cx.command = None;
-}
-/// Commands that look for documents. Only these have counts of what they looked at.
-const SEEKS: [&str; 11] = ["find", "aggregate", "getMore", "count", "distinct", "findAndModify", "findandmodify", "update", "delete", "mapReduce", "mapreduce"];
-/// Commands that MongoDB's profiler passes over, as they use no database.
-const PASSED: [&str; 14] = ["profile", "ping", "listCollections", "listDatabases", "hello", "isMaster", "ismaster", "buildInfo", "buildinfo", "serverStatus", "endSessions", "killOp", "currentOp", "whatsmyuri"];
-/// Records a finished command when its database's profiler wants it.
-pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
-    let op = if cx.run.stored.is_some() { "insert" } else { op_kind(cx.name) };
-    note_entry(cx, op, took, len, failed);
-}
-/// Records one operation of a bulkWrite, given as it was sent: `s` is the statement of the command it stands for.
-pub fn profile_bulk(cx: &mut Cx, ns: &str, name: &str, op: &[u8], s: &[u8], took: Duration, failed: Option<&Err>, did: [i64; 3], nmod: i64, seen: [u64; 2]) {
-    let (db, coll) = ns.split_once('.').unwrap_or((ns, ""));
-    let coll = V::str(coll);
-    let _ = cx.within(db, name, coll.el(), s, |x| {
-        (x.did, x.nmod, x.told) = (did, nmod, Some([seen[0] as i64, seen[1] as i64, 0, 0, 0, 0]));
-        x.command = Some(op.to_vec());
-        note_entry(x, "bulkWrite", took, 0, failed);
-        Ok(())
-    });
-}
-fn note_entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>) {
-    let part = matches!(cx.name, "update" | "delete");
-    // of a change stream it tells the batches alone
-    if PASSED.contains(&cx.name) || part && cx.command.is_none() || cx.name == "aggregate" && cx.streams() {
-        return;
-    }
-    let Some(p) = cx.srv.db.profiles.read().unwrap().get(cx.db).cloned() else { return };
-    let ms = took.as_millis() as i64;
-    if p.level == 0 || cx.arg.as_str() == Some("system.profile") || p.level == 1 && p.filter.is_none() && (ms < p.slow_ms || p.sample < 1.0 && crate::expr::random() >= p.sample) {
-        return;
-    }
-    let o = entry(cx, op, took, len, failed, true);
-    if p.filter.as_ref().is_some_and(|(_, m)| !m.matches(&o)) {
-        return;
-    }
-    let ns = format!("{}.system.profile", cx.db);
-    let db = &cx.srv.db;
-    // Losing a profile entry must not fail the command it describes.
-    crate::work::pin(); // the command is over: it cannot move to the pool any more
-    let _ = db.coll(&ns).and_then(|c| c.map_or(Ok(0), |c| c.write().insert(&db.log, &c, &o)));
-    crate::work::keys(); // the entry's own don't count for the next statement
-}
-/// What the profiler says of a finished command.
-pub fn record(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) -> Vec<u8> {
-    entry(cx, op_kind(cx.name), took, len, failed, false)
-}
-/// `part`: it may be one statement of several, which tells of its own waits only.
-fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>, part: bool) -> Vec<u8> {
-    let keyed = crate::work::keys();
-    let was = cx.told.unwrap_or_default();
-    let (keys, docs, nmod) = (cx.run.keys as i64 - was[0], cx.run.docs as i64 - was[1], cx.nmod - was[5]);
-    let did = [cx.did[0] - was[2], cx.did[1] - was[3], cx.did[2] - was[4]];
-    let ms = took.as_millis() as i64;
-    let mut o = vec![];
-    let d = o.begin();
-    o.raw(OID, b"_id", &crate::update::new_oid());
-    o.str("op", op);
-    let about = || match (cx.arg.as_str().or(explained(cx)), cx.name) {
-        (Some(c), _) => format!("{}.{c}", cx.db),
-        (None, "dbStats") => cx.db.to_string(),
-        (None, "aggregate") => format!("{}.$cmd.aggregate", cx.db),
-        _ => format!("{}.$cmd", cx.db),
-    };
-    o.str("ns", &cx.ns.clone().unwrap_or_else(about));
-    o.bool("isFromPriorityPortConnection", false);
-    let c = cx.command.as_deref().unwrap_or(cx.body);
-    let mut c = shown(cx.name, c);
-    let origin = cx.cursor.1.as_deref();
-    // getMore goes by the comment of its cursor, explain by that of the command it explains
-    let from = if explained(cx).is_some() { Some(cx.arg.v) } else { origin };
-    if let Some(e) = from.and_then(|x| get(x, b"comment")).filter(|_| get(&c, b"comment").is_none()) {
-        c = oplog::doc(|o| {
-            iter(&c).for_each(|x| o.el(&x));
-            o.el(&e);
-        });
-    }
-    o.doc("command", &c);
-    if let Some(x) = origin {
-        o.doc("originatingCommand", x);
-    }
-    if cx.cursor.0 != 0 {
-        o.i64("cursorid", cx.cursor.0);
-    }
-    o.int("opid", cx.srv.next_op.load(Relaxed));
-    // what was wrong from the start looked at nothing
-    let seeks = SEEKS.contains(&cx.name) && !(failed.is_some() && cx.run.plan.is_empty() && docs == 0);
-    if seeks {
-        o.int("keysExamined", keys);
-        o.int("docsExamined", docs);
-    }
-    if cx.run.sorts > 0 {
-        o.bool("hasSortStage", true);
-    }
-    if cx.run.spills > 0 {
-        o.bool("usedDisk", true);
-    }
-    if let Some(n) = cx.run.stored {
-        o.int("ninserted", n);
-    }
-    // MongoDB runs these as an aggregate on the collection under the view
-    let viewed = matches!(cx.name, "find" | "count" | "distinct") && cx.ns().ok().and_then(|ns| cx.srv.db.any(&ns).ok().flatten()).is_some_and(|c| c.is_view());
-    if seeks && matches!(cx.name, "find" | "getMore") && !viewed {
-        o.i32("nBatches", 1);
-    }
-    if seeks && (viewed || matches!(cx.name, "find" | "getMore" | "aggregate")) && !cx.open {
-        o.bool("cursorExhausted", true);
-    }
-    let given = !matches!(cx.name, "insert" | "delete" | "update");
-    if given {
-        o.i32("numYield", 0);
-    }
-    let modifies = matches!(cx.name, "findAndModify" | "findandmodify");
-    let removes = modifies && opt_bool(cx.body, "remove", false);
-    match cx.name {
-        "insert" => o.int("ninserted", did[0]),
-        _ if cx.name == "delete" || removes => o.int("ndeleted", did[2]),
-        _ if cx.name == "update" || modifies => {
-            o.int("nMatched", did[1]);
-            o.int("nModified", nmod);
-            o.i32("nUpserted", did[0] as i32);
-        }
-        _ => {}
-    }
-    let new = matches!(cx.name, "insert" | "update") || modifies && !removes;
-    if new && did[0] + nmod > 0 || cx.run.stored > Some(0) {
-        o.int("keysInserted", keyed[0]);
-    }
-    if new && nmod > 0 || did[2] > 0 {
-        o.int("keysDeleted", keyed[1]);
-    }
-    if seeks && given && !matches!(cx.name, "mapReduce" | "mapreduce") {
-        o.int("nreturned", cx.nret);
-    }
-    if seeks && !matches!(&cx.run.plan[..], "" | "IDHACK" | "EOF") {
-        // getMore goes by the command that opened its cursor
-        let body = origin.unwrap_or(cx.body);
-        let name = if origin.is_some() { iter(body).next().map_or("", |e| std::str::from_utf8(e.key).unwrap_or("")) } else { cx.name };
-        let filter = match name {
-            "find" => opt_doc(body, "filter"),
-            "aggregate" => get(body, b"pipeline").and_then(|p| p.items().next()).and_then(|s| get(s.v, b"$match")).filter(|m| m.t == DOC).map_or(EMPTY, |m| m.v),
-            "update" | "delete" => opt_doc(&c, "q"),
-            _ => opt_doc(body, "query"),
-        };
-        let sort = get(body, b"sort").filter(|e| e.t == DOC).and_then(|e| crate::expr::parse_sort(&e).ok()).unwrap_or_default();
-        let coll = iter(body).next().and_then(|e| e.as_str().map(str::to_string)).and_then(|n| cx.srv.db.coll(&format!("{}.{n}", cx.db)).ok().flatten());
-        if let Ok(m) = query::parse_filter(filter) {
-            let (shape, key) = crate::explain::hashes(&m, &sort, None, coll.as_deref());
-            o.str("planCacheShapeHash", &shape);
-            o.str("queryHash", &shape);
-            o.str("planCacheKey", &key);
-        }
-    }
-    if !given {
-        o.i32("numYield", 0);
-    }
-    if matches!(cx.name, "find" | "aggregate" | "count" | "distinct") {
-        o.str("queryShapeHash", &seen::shape_hash(cx));
-    }
-    o.str("planRanker", "none");
-    if seeks && matches!(cx.name, "find" | "getMore" | "aggregate" | "distinct" | "mapReduce" | "mapreduce") {
-        o.str("queryFramework", "classic");
-    }
-    if len > 0 {
-        o.int("responseLength", len as i64);
-        o.str("protocol", "op_msg");
-    }
-    o.int("millis", ms);
-    o.int("micros", took.as_micros() as i64);
-    waits::put(&mut o, part);
-    let plan = summary(cx);
-    if !plan.is_empty() {
-        o.str("planSummary", &plan);
-    }
-    if let Some(e) = failed {
-        o.f64("ok", 0.0);
-        o.str("errMsg", &e.msg);
-        o.str("errName", crate::err::code_name(e.code));
-        o.i32("errCode", e.code);
-    }
-    o.date("ts", now_ms());
-    o.str("client", cx.sess.who.addr.rsplit_once(':').map_or("", |x| x.0));
-    if !cx.sess.who.app().is_empty() {
-        o.str("appName", cx.sess.who.app());
-    }
-    put_users(&mut o, "allUsers", &cx.sess.users);
-    o.str("user", &cx.sess.users.first().map_or(String::new(), |u| format!("{}@{}", u.0, u.1)));
-    o.end(d);
-    o
 }

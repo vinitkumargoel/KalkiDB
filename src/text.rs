@@ -132,10 +132,6 @@ fn int(e: &El) -> i32 {
     e.as_i64().map_or(e.as_f64() as i32, |i| i.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
 }
 impl Spec {
-    /// Is this index specification one of a text index?
-    pub fn is_text(index: &[u8]) -> bool {
-        iter(opt_doc(index, "key")).any(|e| e.as_str() == Some("text"))
-    }
     /// Reads an index specification, as a client sends it or as listIndexes shows it. Errors are what MongoDB says
     /// behind "Error in specification {...} :: caused by :: ".
     pub fn parse(index: &[u8]) -> Res<Spec> {
@@ -288,12 +284,9 @@ impl<'a, F: FnMut(Field<'a>) -> Res<bool>> Walk<'_, F> {
         let lang = self.language(doc, outer)?;
         let base = self.path.len();
         for e in iter(doc) {
-            // names that look like paths or operators are passed over
+            // names that look like paths or operators are passed over, as no path leads there
             if !matches!(e.t, STR | DOC | ARRAY) || e.key.contains(&b'.') || e.key.starts_with(b"$") || self.spec.wildcard && e.key == self.spec.language_override.as_bytes() {
                 continue;
-            }
-            if e.key.starts_with(b"$") || e.key.contains(&b'.') {
-                continue; // no path leads there
             }
             if base > 0 {
                 self.path.push('.');
@@ -577,9 +570,15 @@ impl Names {
         }
     }
     fn clear(&mut self) {
+        // A table that many words made large is dropped, not filled with zeros: a document that changes language at
+        // every string would pay for the whole of it each time.
+        if self.slots.len() > 8 * self.list.len().max(64) {
+            self.slots = vec![];
+        } else {
+            self.slots.fill(0);
+        }
         self.text.clear();
         self.list.clear();
-        self.slots.fill(0);
     }
 }
 /// A term's score so far, and its count in the string being read.

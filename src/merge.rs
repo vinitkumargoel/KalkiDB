@@ -264,10 +264,7 @@ impl Rules {
         crate::oplog::doc(|o| {
             let q = o.begin_el(DOC, b"q");
             for p in &self.on {
-                let mut e = El { t: DOC, key: b"", v: d };
-                for s in &p.segs {
-                    e = if e.t == DOC { get(e.v, s).unwrap_or(El::MISSING) } else { El::MISSING };
-                }
+                let e = agg::under(d, &p.segs).unwrap_or(El::MISSING);
                 let x = o.begin_el(DOC, p.s.as_bytes());
                 o.raw(if matches!(e.t, MISSING | UNDEF) { NULL } else { e.t }, b"$eq", e.v);
                 o.end(x);

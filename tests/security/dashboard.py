@@ -733,7 +733,7 @@ def encrypted(b):
     status, h, _ = plain.send("/app.js")
     same((status, h["Location"]), (308, f"https://localhost:{port}/app.js"))
     same(plain.ask("signin", {"user": "boss", "pwd": PW}), 403)
-    assert raw(port, b"\x16\x03\x01\x00\x05hello") is not None
+    assert not raw(port, b"\x16\x03\x01\x00\x05hello").startswith(b"HTTP")   # a broken handshake gets no HTTP answer
     same(w.run({"ping": 1}), "ok")
 
 

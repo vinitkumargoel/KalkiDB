@@ -4,11 +4,11 @@ import bson
 from bson import Binary, Code, Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex, Timestamp
 from bson.datetime_ms import DatetimeMS
 from bson.raw_bson import RawBSONDocument
+from cases._make import no as bad
 
 A = "BSON types"
 CASES = []
 def case(feature, name, setup, steps, **k): CASES.append({"area": A, "feature": feature, "name": name, "setup": setup, "steps": steps, **k})
-def bad(run): return {"run": run, "fails": True}
 def find(f, **k): return {"run": {"find": "c", "filter": f, **k}, "all": True, "unordered": "sort" not in k}
 def agg(*p): return {"run": {"aggregate": "c", "pipeline": list(p), "cursor": {}}, "all": True, "unordered": not any("$sort" in s for s in p)}
 def raw(kind, body, id=0):

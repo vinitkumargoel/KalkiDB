@@ -149,7 +149,7 @@ class Test:
             known, found = ([d for d in v if "g" in d and d["g"]["type"] == "Point"] for v in (known, found))
             if limit:
                 known, limit = [], 0
-                found = [] if found == sorted(found, key=gap) else found[:0]
+                found = [] if found == sorted(found, key=gap) else found   # in order: nothing left to check
         slack = 1e-6 if flat else 0.01
         lo, hi = (close or 0) + slack, (far if far is not None else 1e12) - slack
         gaps = [gap(d) for d in found]
@@ -162,7 +162,7 @@ class Test:
             self.same(("near", q, extra), True, must <= set(got) <= may and len(got) == len(set(got)))
         elif limit and known:
             every = sorted(g for g in map(gap, known) if (close is None or g > lo - slack) and g < hi + slack)[:limit]
-            self.same(("near limit", q, extra, limit), [round(g, 1) for g in every], [round(g, 1) for g in gaps]) if all(abs(a - b) > slack for a, b in zip(every, gaps)) or len(every) != len(gaps) else None
+            self.same(("near limit", q, extra, limit), [round(g, 1) for g in every], [round(g, 1) for g in gaps]) if any(abs(a - b) > slack for a, b in zip(every, gaps)) or len(every) != len(gaps) else None
 
     def round(self):
         r = self.r

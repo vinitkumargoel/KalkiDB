@@ -23,6 +23,7 @@ class Process:
             if self.proc.poll() is not None: raise SystemExit(f"{self.name} did not start:\n{self.log()}")
             try: socket.create_connection(("127.0.0.1", self.port), 1).close(); return
             except OSError: time.sleep(.02)
+        self.proc.kill(); self.proc.wait()   # at the first start nobody else knows of it yet
         raise SystemExit(f"{self.name} did not listen in time")
     def log(self, lines=15):
         with open(f"{self.home}/log", errors="replace") as f: return "".join(f.readlines()[-lines:])
@@ -61,7 +62,8 @@ class DocumentDB(Process):
         while time.time() < end:
             try: Wire(self.inner, self.user, 5).close(); return
             except Exception: time.sleep(.2)
-        raise SystemExit(f"{self.name} did not start:\n{self.log()}")
+        said = self.log(); self.close()
+        raise SystemExit(f"{self.name} did not start:\n{said}")
     def relay(self, listener):
         def pump(a, b):
             try:

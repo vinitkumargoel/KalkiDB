@@ -245,7 +245,6 @@ function doc(o, d, depth) {
     if (Array.isArray(d)) for (let i = 0; i < d.length; i++) field(o, String(i), d[i], ints?.has(String(i)), depth);
     else {
         const keys = []; for (const k in d) if (Object.hasOwn(d, k)) keys.push(k);
-        if (depth == 0 && keys.includes("_id") && keys[0] != "_id" && o.idFirst) { keys.splice(keys.indexOf("_id"), 1); keys.unshift("_id"); }
         for (const k of keys) field(o, k, d[k], ints?.has(k), depth);
     }
     o.u8(0); o.b.writeInt32LE(o.n - at, at);

@@ -8,7 +8,6 @@ use crate::err::*;
 use crate::expr::{Ctx, Ex};
 use crate::ops::{Call, Op, fault, list, named};
 use std::cell::RefCell;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const OPS: &[Op] = &[
     Op::lazy("$convert", read_convert, run_convert),
@@ -38,7 +37,7 @@ pub const OPS: &[Op] = &[
     Op::own("$createUUID", |o, e| nothing(o, e, "$createUUID does not accept arguments", 10081901), |_, _| Ok(uuid())).impure(),
     Op::own("$currentDate", |o, e| nothing(o, e, "$currentDate does not currently accept arguments", 9428201), |_, _| {
         crate::work::vary();
-        Ok(V::date(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)))
+        Ok(V::date(crate::exec::now_ms()))
     })
     .impure(),
 ];
@@ -217,16 +216,12 @@ fn uuid() -> V<'static> {
         static POOL: RefCell<([u8; 256], usize)> = const { RefCell::new(([0; 256], 256)) };
     }
     crate::work::vary();
-    let mut b = POOL.with_borrow_mut(|(pool, used)| {
+    let b = POOL.with_borrow_mut(|(pool, used)| {
         if *used == pool.len() {
             (*pool, *used) = (random_bytes(), 0);
         }
         *used += 16;
         <[u8; 16]>::try_from(&pool[*used - 16..*used]).unwrap_or_default()
     });
-    b[6] = b[6] & 0x0F | 0x40;
-    b[8] = b[8] & 0x3F | 0x80;
-    let mut o = vec![16, 0, 0, 0, UUID];
-    o.extend_from_slice(&b);
-    V::own(BIN, o)
+    V::own(BIN, binary(UUID, &as_v4(b)))
 }

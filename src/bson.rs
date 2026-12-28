@@ -926,6 +926,27 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
     assert_eq!(n as usize, N, "no random numbers from the system");
     b
 }
+/// Marks 16 random bytes as a UUID of version 4.
+pub fn as_v4(mut b: [u8; 16]) -> [u8; 16] {
+    b[6] = b[6] & 15 | 64;
+    b[8] = b[8] & 63 | 128;
+    b
+}
+pub fn new_uuid() -> [u8; 16] {
+    as_v4(random_bytes())
+}
+/// The value of a binary field. Not for subtype 2, which has a second length.
+pub fn binary(sub: u8, b: &[u8]) -> Vec<u8> {
+    let mut o = Vec::with_capacity(5 + b.len());
+    o.extend_from_slice(&(b.len() as i32).to_le_bytes());
+    o.push(sub);
+    o.extend_from_slice(b);
+    o
+}
+/// The 16 bytes of a UUID as stored. No look at type or subtype.
+pub fn uuid_in(e: &El) -> Option<[u8; 16]> {
+    e.v.get(5..21)?.try_into().ok()
+}
 
 /// BSON writer methods on a plain byte vector.
 pub trait Write {
@@ -940,6 +961,8 @@ pub trait Write {
     fn date(&mut self, key: &str, ms: i64);
     fn str(&mut self, key: &str, s: &str);
     fn doc(&mut self, key: &str, d: &[u8]);
+    /// A binary field, written straight into the buffer. Not for subtype 2, as binary().
+    fn bin(&mut self, key: &str, sub: u8, b: &[u8]);
     fn begin(&mut self) -> usize;
     fn begin_el(&mut self, t: u8, key: &[u8]) -> usize;
     fn end(&mut self, at: usize);
@@ -986,6 +1009,12 @@ impl Write for Vec<u8> {
     fn doc(&mut self, key: &str, d: &[u8]) {
         self.raw(DOC, key.as_bytes(), d);
     }
+    fn bin(&mut self, key: &str, sub: u8, b: &[u8]) {
+        self.reserve(key.len() + b.len() + 7);
+        self.raw(BIN, key.as_bytes(), &(b.len() as i32).to_le_bytes());
+        self.push(sub);
+        self.extend_from_slice(b);
+    }
     fn begin(&mut self) -> usize {
         self.extend_from_slice(&[0; 4]);
         self.len() - 4
@@ -999,6 +1028,23 @@ impl Write for Vec<u8> {
         let n = (self.len() - at) as u32;
         self[at..at + 4].copy_from_slice(&n.to_le_bytes());
     }
+}
+
+/// Builds one document.
+pub fn doc(f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let mut o = vec![];
+    let d = o.begin();
+    f(&mut o);
+    o.end(d);
+    o
+}
+/// A document of one field.
+pub fn doc_of(name: &str, t: u8, v: &[u8]) -> Vec<u8> {
+    let mut o = vec![];
+    let d = o.begin();
+    o.raw(t, name.as_bytes(), v);
+    o.end(d);
+    o
 }
 
 /// Decimal digits of an array index, without allocating.
@@ -1208,6 +1254,35 @@ impl<'a> V<'a> {
 #[cfg(test)]
 mod get_tests {
     use super::*;
+    #[test]
+    fn uuids() {
+        let (zero, one) = (as_v4([0; 16]), as_v4([0xFF; 16]));
+        assert_eq!((zero[6], zero[8], one[6], one[8]), (0x40, 0x80, 0x4F, 0xBF));
+        assert!((0..16).filter(|i| ![6, 8].contains(i)).all(|i| zero[i] == 0 && one[i] == 0xFF));
+        let u = new_uuid();
+        assert_eq!((u[6] >> 4, u[8] >> 6), (4, 2));
+        let of = |n: usize| {
+            let v = binary(4, &u[..n]);
+            uuid_in(&El { t: BIN, key: b"", v: &v })
+        };
+        assert_eq!([of(16), of(15), of(0)], [Some(u), None, None]);
+    }
+    #[test]
+    fn binaries() {
+        let u: [u8; 16] = std::array::from_fn(|i| i as u8);
+        let old = [&[16, 0, 0, 0, 4][..], &u].concat();
+        assert_eq!(binary(4, &u), old);
+        let a = doc(|o| o.bin("u", 4, &u));
+        assert_eq!(a, doc(|o| o.raw(BIN, b"u", &old)));
+        assert_eq!(binary(0, &[]), [0, 0, 0, 0, 0]);
+        assert_eq!(doc(|o| o.bin("e", 0, &[])), doc(|o| o.raw(BIN, b"e", &[0; 5])));
+    }
+    #[test]
+    fn one_field() {
+        let v = 7i32.to_le_bytes();
+        assert_eq!(doc_of("n", I32, &v), doc(|o| o.raw(I32, b"n", &v)));
+        assert_eq!(doc_of("n", I32, &v), [12, 0, 0, 0, 0x10, b'n', 0, 7, 0, 0, 0, 0]);
+    }
     /// Columns in the documents of columns count as depth, like documents in documents.
     #[test]
     fn columns_in_columns_end_somewhere() {

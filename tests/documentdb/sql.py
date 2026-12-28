@@ -154,12 +154,14 @@ def main():
     for x in procs: x.join()
     # the fields that an upsert takes from its query come in an order that differs from run to run of MongoDB
     fine = ("order", "chance", "upsert"); keys = {key(r[1], r[4]) for r in seen if r[0] not in fine}
-    if a.remember and not a.file: suites.remember("sql", "ours", keys)
+    incomplete = crashes or count["broken"]
+    if a.remember and incomplete: print(f"known.txt was not written: {len(crashes)} servers crashed and {count['broken']} files broke the test")
+    if a.remember and not a.file and not incomplete: suites.remember("sql", "ours", keys)
     known = suites.known("sql", "ours"); new = [r for r in seen if r[0] not in fine and key(r[1], r[4]) not in known]
     if a.json: open(a.json, "w").writelines(json.dumps(r) + "\n" for r in seen)
     for s, f, n, db, cmd, ours, real in seen if a.verbose else new: print(f"--- {s}: {f}:{n} [{db}] {cmd[:1500]}\n  ours:    {ours[:1500]}\n  MongoDB: {real[:1500]}")
     names = {"same": "same answer", "lost": "no answer from ours", "wrong": "another answer", "accepted": "ours does what MongoDB refuses", "refused": "ours refuses what MongoDB does", "code": "another error", "fields": "another order of fields", "order": "another order where none is promised", "chance": "random by nature", "upsert": "another order of the fields of an upsert", "broken": "the test itself failed"}
     print(f"{sum(count.values())} commands of {len(files)} files in {time.time() - begun:.0f} s"); print("\n".join(f"{count[k]:7} {v}" for k, v in names.items() if count[k]))
     for c in crashes: print("OUR SERVER CRASHED:", c)
-    print(f"{len(keys & known)} differences are in known.txt, {len(new)} are new"); sys.exit(bool(crashes or new))
+    print(f"{len(keys & known)} differences are in known.txt, {len(new)} are new"); sys.exit(bool(crashes or new or a.remember and incomplete))
 if __name__ == "__main__": main()

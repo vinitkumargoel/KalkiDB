@@ -294,10 +294,7 @@ pub fn joined(op: &'static Op, e: &El, any_order: bool) -> Res<Ex> {
     settle(op, &mut fixed, &mut o);
     Ok(Ex::Call(Box::new(Call::new(op, o))))
 }
-/// An error to give back from `wrong`.
-pub fn fault(code: i32, msg: impl Into<String>) -> Err {
-    Err { code, msg: msg.into(), extra: vec![] }
-}
+pub use crate::err::fault;
 
 // ---- making values ----
 

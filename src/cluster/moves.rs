@@ -1,0 +1,576 @@
+//! What happens to collections and databases as a whole: dropping, renaming, moving and resharding.
+use super::*;
+
+// ---- collections as a whole ----
+
+/// Things that have been decided, and are now done on the shards, by whoever is primary.
+pub(super) fn carry_out(boss: &Boss, d: &[u8]) -> Res<()> {
+    let text = |k: &str| opt_str(d, k).unwrap_or("");
+    // by one at a time, and not again: the names may belong to other collections by then
+    let _one = Hold::get(&format!("/{}", text("_id")), false)?;
+    if boss.one("ddl", text("_id"))?.is_none() {
+        return Ok(());
+    }
+    let uuid = get(d, b"uuid").map_or(vec![], |u| u.v.to_vec());
+    let db = text("ns").split('.').next().unwrap();
+    let shards: Vec<String> = get(d, b"shards").iter().flat_map(|a| a.items()).filter_map(|e| e.as_str().map(str::to_string)).collect();
+    let id_at = |s: &str, ns: &str| -> Res<Vec<u8>> { Ok(listed(boss, s, ns)?.map_or(vec![], |d| listed_uuid(&d))) };
+    let quiet = |s: &str, o: &mut Vec<u8>| o.bool("_quiet", s != text("shown"));
+    let drop = |s: &str, ns: &str| {
+        let (db, coll) = ns.split_once('.').unwrap();
+        boss.ask(
+            s,
+            &doc(|o| {
+                o.str("drop", coll);
+                quiet(s, o);
+                put_majority(o);
+                o.str("$db", db);
+            }),
+            SHORT,
+        )
+    };
+    let rename = |s: &str, from: &str, to: &str| {
+        boss.ask(
+            s,
+            &doc(|o| {
+                o.str("renameCollection", from);
+                o.str("to", to);
+                o.bool("dropTarget", true);
+                quiet(s, o);
+                put_majority(o);
+                o.str("$db", "admin");
+            }),
+            SHORT,
+        )
+    };
+    let copy = text("do") == "drop" && text("ns").contains(".system.resharding.");
+    for s in &shards {
+        if copy {
+            let d = doc(|o| {
+                o.str("_taken", "");
+                o.str("into", text("ns"));
+                o.str("$db", "admin");
+            });
+            boss.ask(s, &d, SHORT)?;
+        }
+        match text("do") {
+            "drop" if copy && !id_at(s, text("ns"))?.is_empty() => _ = drop(s, text("ns"))?,
+            "drop" if id_at(s, text("ns"))? == uuid => _ = drop(s, text("ns"))?,
+            // the collection of this id gets the name
+            "name" => {
+                if id_at(s, text("from"))? == uuid {
+                    rename(s, text("from"), text("ns"))?;
+                } else {
+                    let have = id_at(s, text("ns"))?;
+                    if !have.is_empty() && have != uuid {
+                        drop(s, text("ns"))?;
+                    }
+                }
+            }
+            "dropDatabase" => {
+                boss.ask(
+                    s,
+                    &doc(|o| {
+                        o.i32("dropDatabase", 1);
+                        quiet(s, o);
+                        put_majority(o);
+                        o.str("$db", db);
+                    }),
+                    SHORT,
+                )?;
+            }
+            _ => {}
+        }
+    }
+    boss.write(&unset("ddl", &with_id(text("_id")))).map(|_| ())
+}
+/// A decision, for `carry_out`. `wait`: who asks where this is waits until all is done. `shown`: the shard whose change is the one
+/// that change streams tell of.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn decision(id: &str, what: &str, ns: &str, from: &str, uuid: &[u8], shards: &[String], wait: &[&str], shown: &str) -> Vec<u8> {
+    doc(|o| {
+        o.str("shown", shown);
+        o.str("_id", id);
+        o.str("do", what);
+        o.str("ns", ns);
+        o.str("from", from);
+        o.raw(BIN, b"uuid", uuid);
+        o.raw(ARRAY, b"shards", &V::array(shards.iter().map(|s| V::str(s))).b);
+        o.raw(ARRAY, b"wait", &V::array(wait.iter().map(|s| V::str(s))).b);
+    })
+}
+pub(super) fn all_shards(boss: &Boss) -> Res<Vec<String>> {
+    Ok(boss.shards()?.into_iter().map(|s| s.0).collect())
+}
+/// Commits what has to be done on all shards afterwards, and does it.
+pub(super) fn decide(op: Op, boss: &Boss, mut w: Vec<Edit>, d: Vec<u8>) -> Res<()> {
+    w.push(set("ddl", &with_id(opt_str(&d, "_id").unwrap()), &d));
+    op.commit(&w, None)?;
+    // should this fail, the thread for such things goes on with it
+    carry_out(boss, &d)
+}
+pub(super) fn forget(t: &Table, ns: &str) -> Vec<Edit> {
+    vec![unset("collections", &with_id(ns)), unset("chunks", &of_uuid(&t.uuid)), unset("tags", &doc(|o| o.str("ns", ns)))]
+}
+pub(super) fn drop_collection(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    let ns = cx.arg.as_str().unwrap_or("");
+    check_ns(ns)?;
+    let boss = Boss::new(cx.srv)?;
+    let _one = Hold::new(ns)?;
+    let Some(t) = boss.route(ns)?.table else { return err(STALE, format!("{ns} is not sharded")) };
+    let op = boss.begin(ns, t.owners().iter().map(|s| s.to_string()).collect())?;
+    let d = decision(&op.id, "drop", ns, "", &t.uuid, &all_shards(&boss)?, &[ns], t.owners()[0]);
+    decide(op, &boss, forget(&t, ns), d)
+}
+pub(super) fn drop_database(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    let name = cx.arg.as_str().unwrap_or("");
+    let boss = Boss::new(cx.srv)?;
+    let _one = Hold::new(name)?;
+    let Some(db) = boss.one("databases", name)? else { return Ok(()) };
+    let pre = format!("{name}.");
+    for c in boss.rows("collections", EMPTY)? {
+        let ns = opt_str(&c, "_id").unwrap_or("").to_string();
+        if !ns.starts_with(&pre) {
+            continue;
+        }
+        let _two = Hold::new(&ns)?;
+        let Some(t) = boss.route(&ns)?.table else { continue };
+        let op = boss.begin(&ns, t.owners().iter().map(|s| s.to_string()).collect())?;
+        let d = decision(&op.id, "drop", &ns, "", &t.uuid, &all_shards(&boss)?, &[&ns], t.owners()[0]);
+        decide(op, &boss, forget(&t, &ns), d)?;
+    }
+    let op = boss.begin(name, vec![opt_str(&db, "primary").unwrap_or("").into()])?;
+    let d = decision(&op.id, "dropDatabase", name, "", &binary(4, &[]), &all_shards(&boss)?, &[name], opt_str(&db, "primary").unwrap_or(""));
+    decide(op, &boss, vec![unset("databases", &with_id(name))], d)
+}
+pub(super) fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    let (from, to) = (cx.arg.as_str().unwrap_or(""), opt_str(cx.body, "to").unwrap_or(""));
+    check_ns(from)?;
+    check_ns(to)?;
+    if from == to {
+        return err(20, "Can't rename a collection to itself");
+    }
+    let boss = Boss::new(cx.srv)?;
+    // always in the same order, so that two of them do not wait for each other
+    let (a, b) = if from < to { (from, to) } else { (to, from) };
+    let _dbs = (Hold::share(a)?, Hold::share(b)?);
+    let _locks = (Hold::new(a)?, Hold::new(b)?);
+    let (rf, rt) = (boss.route(from)?, boss.route(to)?);
+    if from.split('.').next() != to.split('.').next() {
+        let home = |r: &Route| r.home.as_ref().map(|h| h.primary.clone());
+        if rf.table.is_some() || rt.table.is_some() || rt.home.is_some() && home(&rf) != home(&rt) {
+            return err(20, "Source and destination collections must be on same shard");
+        }
+    }
+    let seat = rf.seat().to_string();
+    let Some(have) = listed(&boss, &seat, from)? else { return err(NS_NOT_FOUND, format!("Source collection {from} does not exist")) };
+    if opt_str(&have, "type") == Some("view") {
+        return err(166, format!("Namespace {from} is a view, not a collection"));
+    }
+    let uuid = listed_uuid(&have);
+    if (rt.table.is_some() || rt.home.is_some() && listed(&boss, rt.seat(), to)?.is_some()) && !opt_bool(cx.body, "dropTarget", false) {
+        return err(48, format!("Target collection {to} exists"));
+    }
+    let owners = |r: &Route| r.table.as_ref().map_or_else(|| vec![r.seat().to_string()], |t| t.owners().iter().map(|s| s.to_string()).collect());
+    let target = boss.begin(to, if rt.home.is_some() { owners(&rt) } else { vec![] })?;
+    target.stop_writes()?;
+    target.tell(|o| o.bool("reads", true))?;
+    let op = boss.begin(from, owners(&rf))?;
+    let mut w = vec![];
+    if let Some(t) = &rt.table {
+        w.extend(forget(t, to));
+    }
+    if let Some(t) = &rf.table {
+        w.push(unset("collections", &with_id(from)));
+        let d = doc(|o| {
+            iter(&t.doc).for_each(|e| match e.key {
+                b"_id" => o.str("_id", to),
+                b"lastmodEpoch" => o.raw(OID, b"lastmodEpoch", &random_bytes::<12>()),
+                _ => o.el(&e),
+            })
+        });
+        w.push(set("collections", &with_id(to), &d));
+        w.push(alter(
+            "tags",
+            &doc(|o| o.str("ns", from)),
+            &doc(|o| {
+                let s = o.begin_el(DOC, b"$set");
+                o.str("ns", to);
+                o.end(s);
+            }),
+        ));
+    }
+    let d = decision(&op.id, "name", to, from, &uuid, &all_shards(&boss)?, &[from, to], owners(&rf).first().map_or("", |s| s));
+    decide(op, &boss, w, d)
+}
+pub(super) fn move_primary(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    let Some(name) = cx.arg.as_str() else { return err(TYPE, "movePrimary needs the name of a database") };
+    let Some(to) = opt_str(cx.body, "to") else { return err(40414, "BSON field 'movePrimary.to' is missing but a required field") };
+    if internal_db(name) {
+        return err(72, format!("Can't move primary for {name} database"));
+    }
+    let boss = Boss::new(cx.srv)?;
+    if !boss.shards()?.iter().any(|s| s.0 == to) {
+        return err(70, format!("requested primary shard {to} does not exist :: caused by :: Shard {to} not found"));
+    }
+    let _one = Hold::new(name)?;
+    let Some(db) = boss.one("databases", name)? else { return err(26, format!("Database {name} not found")) };
+    let from = opt_str(&db, "primary").unwrap_or("").to_string();
+    if from == to {
+        return Ok(());
+    }
+    let op = boss.begin(name, vec![from.clone()])?;
+    let (mut moved, mut views) = (vec![], vec![]);
+    if let Err(e) = bring(&op, &boss, name, &from, to, &mut moved, &mut views).and_then(|_| op.still()) {
+        // in a thread of its own, as this command may have been ended, and then nothing it asks is sent
+        std::thread::scope(|s| {
+            let clean = || {
+                op.end(None); // nothing will be committed any more, so writes may go on
+                leave(&op, &boss, name, to, &moved, &views);
+            };
+            let _ = std::thread::Builder::new().spawn_scoped(s, clean).map(|t| t.join());
+        });
+        return Err(e);
+    }
+    let v = opt_doc(&db, "version");
+    let next = opt_int(v, "lastMod", 1) + 1;
+    let new = database(cx.srv, name, to, next, get(v, b"uuid").map_or(&[], |u| u.v));
+    op.commit(&[set("databases", &with_id(name), &new)], Some(next as u64))?;
+    for coll in &views {
+        let _ = boss.ask(
+            &from,
+            &doc(|o| {
+                o.str("drop", coll);
+                put_majority(o);
+                o.str("$db", name);
+            }),
+            SHORT,
+        );
+    }
+    Ok(())
+}
+/// A collection or view that goes with its database: what it is called, what it is, which one, how and with which indexes, so
+/// that a change shows.
+#[derive(PartialEq)]
+pub(super) struct Entry {
+    name: String,
+    kind: String,
+    uuid: Vec<u8>,
+    options: Vec<u8>,
+    indexes: Vec<Vec<u8>>,
+}
+/// What the primary has of a database that has to come along: sharded collections have places of their own.
+pub(super) fn entries(boss: &Boss, at: &str, db: &str) -> Res<Vec<Entry>> {
+    let list = boss.ask(
+        at,
+        &doc(|o| {
+            o.i32("listCollections", 1);
+            let c = o.begin_el(DOC, b"cursor");
+            o.i32("batchSize", 100_000);
+            o.end(c);
+            o.str("$db", db);
+        }),
+        SHORT,
+    )?;
+    let mut out = vec![];
+    for d in mesh::batch(&list) {
+        let name = opt_str(d, "name").unwrap_or("");
+        if name == "system.views" || name == "system.profile" || boss.one("collections", &format!("{db}.{name}"))?.is_some() {
+            continue;
+        }
+        let kind = opt_str(d, "type").unwrap_or("");
+        let indexes = match kind {
+            "view" => vec![],
+            // one that is gone by now differs, and that shows when the entries are compared
+            _ => indexes(boss, at, &format!("{db}.{name}")).or_else(|e| if e.code == NS_NOT_FOUND { Ok(vec![]) } else { Err(e) })?,
+        };
+        out.push(Entry { name: name.into(), kind: kind.into(), uuid: listed_uuid(d), options: opt_doc(d, "options").to_vec(), indexes });
+    }
+    Ok(out)
+}
+/// How often movePrimary goes after collections that were made while it copied, before it gives up.
+pub(super) const ROUNDS: usize = 4;
+/// Copies a database's collections and views to another shard. What is made meanwhile comes in another round; anything that
+/// is dropped or changed ends the move. `moved` and `views` say what may be at `to` by now. Writes are held back at the end.
+pub(super) fn bring(op: &Op, boss: &Boss, db: &str, from: &str, to: &str, moved: &mut Vec<Entry>, views: &mut Vec<String>) -> Res<()> {
+    let whole = doc(|o| o.i32("_id", 1));
+    let key = Key::parse(&whole);
+    let mut new = entries(boss, from, db)?;
+    for round in 1.. {
+        let mut fetch = vec![];
+        for e in &new {
+            if e.kind == "view" {
+                views.push(e.name.clone()); // before: one whose answer does not come may have been made
+                boss.ask(
+                    to,
+                    &doc(|o| {
+                        o.str("create", &e.name);
+                        iter(&e.options).for_each(|e| o.el(&e));
+                        put_majority(o);
+                        o.str("$db", db);
+                    }),
+                    SHORT,
+                )?;
+                continue;
+            }
+            if e.kind == "timeseries" {
+                // their documents need no _id by which to follow them
+                op.stop_writes()?;
+            }
+            let ns = format!("{db}.{}", e.name);
+            op.mark(from, &ns, &e.uuid, &key.end(false), &key.end(true), false)?;
+            fetch.push(Fetch { ns, into: None, from: from.into(), to: to.into(), uuid: e.uuid.clone(), range: range(&whole, &[(&key.end(false), &key.end(true))], false) });
+        }
+        moved.append(&mut new);
+        // after the first round writes are held, and have to go on being while more is copied
+        op.fetch(&fetch, round > 1)?;
+        // the hold runs out, and what was made before it began is only seen by looking again
+        op.stop_writes()?;
+        let now = entries(boss, from, db)?;
+        if moved.iter().any(|e| !now.contains(e)) {
+            return err(117, format!("a collection of {db} was dropped or changed while the database was copied"));
+        }
+        new = now.into_iter().filter(|e| !moved.contains(e)).collect();
+        if new.is_empty() {
+            break;
+        }
+        if round == ROUNDS {
+            return err(117, format!("collections kept being made in {db} while it was copied"));
+        }
+    }
+    Ok(())
+}
+/// How long movePrimary may take to clean up when it gives up. The database is held meanwhile, and the new shard may be gone.
+const LEAVING: Duration = Duration::from_secs(10);
+/// Takes away what a movePrimary that gave up has put on the new shard. Only for one that has certainly not been committed.
+/// What it does not get to in its time stays: copies are found by `shard::clean` later, a view is in the way of the next move.
+pub(super) fn leave(op: &Op, boss: &Boss, db: &str, to: &str, moved: &[Entry], views: &[String]) {
+    // that this is written shows that this is still the primary and the change still its own: after another one, the names
+    // at `to` may be the real ones
+    let q = doc(|o| {
+        o.str("_id", &op.ns);
+        o.str("id", &op.id);
+    });
+    if !matches!(boss.write(&alter("pending", &q, &doc(|o| o.doc("$set", &doc(|o| o.bool("leaving", true)))))), Ok(1)) {
+        return;
+    }
+    let end = Instant::now() + LEAVING;
+    let left = || end.saturating_duration_since(Instant::now());
+    let drop = |coll: &str| {
+        let d = doc(|o| {
+            o.str("drop", coll);
+            o.bool("_quiet", true);
+            put_majority(o);
+            o.str("$db", db);
+        });
+        if let Err(e) = boss.ask(to, &d, left()) {
+            crate::server::say('W', "SHARDING", &format!("removing what was copied of {db}.{coll} from {to}: {}", e.msg));
+        }
+    };
+    for v in views {
+        if left().is_zero() {
+            return;
+        }
+        drop(v);
+    }
+    for e in moved.iter().filter(|e| e.kind != "view") {
+        if left().is_zero() {
+            return;
+        }
+        // a copy that is still being filled would bring it back
+        let d = doc(|o| {
+            o.str("_taken", "");
+            o.str("into", &format!("{db}.{}", e.name));
+            o.str("$db", "admin");
+        });
+        let _ = boss.ask(to, &d, left());
+        // only the one that came from here: another of the name is not this move's to remove
+        if boss.m.set(to).and_then(|s| mesh::listing(&s, &format!("{db}.{}", e.name), left())).ok().flatten().is_some_and(|d| listed_uuid(&d) == e.uuid) {
+            drop(&e.name);
+        }
+    }
+}
+/// Gives a collection another shard key, or another place, through a copy that takes its name at the end.
+pub(super) fn redo(boss: &Boss, ns: &str, k: &[u8], whole: bool, places: &dyn Fn(&Key) -> Res<Vec<(Vec<u8>, Vec<u8>, String)>>) -> Res<()> {
+    let r = boss.route(ns)?;
+    let donors: Vec<String> = r.table.as_ref().map_or_else(|| vec![r.seat().to_string()], |t| t.owners().iter().map(|s| s.to_string()).collect());
+    let key = Key::parse(k);
+    let op = boss.begin(ns, donors.clone())?;
+    let had = listed(boss, &donors[0], ns)?.unwrap_or(EMPTY.to_vec());
+    let db = ns.split('.').next().unwrap();
+    let uuid = binary(4, &new_uuid());
+    let into = format!("{db}.system.resharding.{}", hex(&uuid[5..]));
+    let parts = places(&key)?;
+    let mut to: Vec<&str> = parts.iter().map(|p| &p.2[..]).collect();
+    to.sort_unstable();
+    to.dedup();
+    // whatever becomes of this, the copy does not stay
+    let id = format!("{}/copy", op.id);
+    let undo = decision(&id, "drop", &into, "", &uuid, &to.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &[], "");
+    boss.write(&set("ddl", &with_id(&id), &undo))?;
+    let work = || -> Res<()> {
+        let mut all = vec![];
+        for s in &to {
+            let mine: Vec<(&[u8], &[u8])> = parts.iter().filter(|p| p.2 == **s).map(|p| (&p.0[..], &p.1[..])).collect();
+            for d in &donors {
+                all.push(Fetch { ns: ns.into(), into: Some(into.clone()), from: d.clone(), to: s.to_string(), uuid: uuid.clone(), range: range(k, &mine, true) });
+            }
+        }
+        op.fetch(&all, false)
+    };
+    if let Err(e) = work() {
+        drop(op);
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = carry_out(boss, &undo);
+        return Err(e);
+    }
+    op.still()?;
+    let mut w = vec![];
+    if let Some(t) = &r.table {
+        w.extend(forget(t, ns));
+    }
+    let home = r.home.as_ref().map_or("", |h| &h.primary);
+    if !(whole && parts[0].2 == home) {
+        w.push(set("collections", &with_id(ns), &collection(boss.srv, ns, &uuid, k, false, whole, opt_doc(opt_doc(&had, "options"), "collation"))));
+        w.extend(parts.iter().enumerate().map(|(i, p)| put_chunk(&chunk(boss.srv, &uuid, &p.0, &p.1, &p.2, (1, i as u64)))));
+    }
+    w.push(unset("ddl", &with_id(&id)));
+    let d = decision(&op.id, "name", ns, &into, &uuid, &all_shards(boss)?, &[ns], "");
+    decide(op, boss, w, d)
+}
+/// How many chunks resharding may be told to begin with.
+pub(super) const MOST_CHUNKS: i64 = 10_000;
+pub(super) fn reshard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    let ns = cx.arg.as_str().unwrap_or("");
+    check_ns(ns)?;
+    cx.fields(&[("key", "o!"), ("numInitialChunks", "n"), ("unique", "b")])?;
+    let k = opt_doc(cx.body, "key");
+    check_key(k)?;
+    // the index made for the new key is not unique, so neither may the key be
+    if opt_bool(cx.body, "unique", false) {
+        return bad("The unique field must be false");
+    }
+    for o in ["zones", "presetReshardedChunks", "shardDistribution"] {
+        if get(cx.body, o.as_bytes()).is_some() {
+            return err(238, format!("reshardCollection does not support {o}"));
+        }
+    }
+    let chunks = match get(cx.body, b"numInitialChunks").filter(|e| !e.is_nullish()) {
+        None => None,
+        Some(e) => match e.as_i64() {
+            Some(n) if (1..=MOST_CHUNKS).contains(&n) => Some(n as usize),
+            _ => return bad(format!("numInitialChunks must be a whole number from 1 to {MOST_CHUNKS}, not {}", json(&e))),
+        },
+    };
+    let boss = Boss::new(cx.srv)?;
+    let _locks = (Hold::share(ns)?, Hold::new(ns)?);
+    let t = boss.sharded(ns)?;
+    if t.key.doc == k && !opt_bool(cx.body, "forceRedistribution", false) {
+        return Ok(());
+    }
+    let shards = usable(&boss)?;
+    if shards.is_empty() {
+        return err(20, "there is no shard to put the collection on: all of them are draining");
+    }
+    let seat = t.owners()[0].to_string();
+    let ix = indexes(&boss, &seat, ns)?;
+    check_unique(ns, &ix, k)?;
+    if !ix.iter().any(|i| serves(i, k)) {
+        // it needs one, as in MongoDB, which makes it itself
+        let name = index_name(k);
+        for s in t.owners() {
+            boss.ask(
+                s,
+                &doc(|o| {
+                    o.str("createIndexes", ns.split_once('.').unwrap().1);
+                    let a = o.begin_el(ARRAY, b"indexes");
+                    let x = o.begin_el(DOC, b"0");
+                    o.doc("key", k);
+                    o.str("name", &name);
+                    o.doc("collation", &doc(|o| o.str("locale", "simple"))); // whatever the collection has
+                    o.end(x);
+                    o.end(a);
+                    put_majority(o);
+                    o.str("$db", ns.split('.').next().unwrap());
+                }),
+                LONG,
+            )?;
+        }
+    }
+    let owners: Vec<String> = t.owners().iter().map(|s| s.to_string()).collect();
+    redo(&boss, ns, k, false, &|key| {
+        let n = chunks.unwrap_or(shards.len());
+        let parts = if key.hashed() && key.fields[0].1 { hashed_parts(key, n) } else { sampled(&boss, ns, &owners, key, n)? };
+        let c = parts.len();
+        Ok(parts.into_iter().enumerate().map(|(i, (a, b))| (a, b, shards[i * shards.len() / c].clone())).collect())
+    })
+}
+/// Ranges with about as many documents each.
+pub(super) fn sampled(boss: &Boss, ns: &str, owners: &[String], key: &Key, n: usize) -> Res<Vec<(Vec<u8>, Vec<u8>)>> {
+    let (db, coll) = ns.split_once('.').unwrap();
+    let mut seen = vec![];
+    for s in owners {
+        let d = boss.ask(
+            s,
+            &doc(|o| {
+                o.str("aggregate", coll);
+                let p = o.begin_el(ARRAY, b"pipeline");
+                let x = o.begin_el(DOC, b"0");
+                o.doc("$sample", &doc(|o| o.i64("size", (n * 100).min(20_000) as i64)));
+                o.end(x);
+                let x = o.begin_el(DOC, b"1");
+                let y = o.begin_el(DOC, b"$project");
+                key.fields.iter().for_each(|(p, _)| o.i32(&p.s, 1));
+                o.end(y);
+                o.end(x);
+                o.end(p);
+                o.doc("cursor", &doc(|o| o.i32("batchSize", 100_000)));
+                o.str("$db", db);
+            }),
+            LONG,
+        )?;
+        for d in mesh::batch(&d) {
+            seen.push(key.bound_of(d)?);
+        }
+    }
+    seen.sort_by_key(|b| key.bound(b));
+    let mut at: Vec<Vec<u8>> = (1..n).filter_map(|i| seen.get(i * seen.len() / n).cloned()).collect();
+    at.dedup();
+    at.retain(|b| key.bound(b) != key.bound(&key.end(false)));
+    let mut min = key.end(false);
+    let mut out: Vec<_> = at.into_iter().map(|b| (std::mem::replace(&mut min, b.clone()), b)).collect();
+    out.push((min, key.end(true)));
+    Ok(out)
+}
+pub(super) fn whole(cx: &mut Cx, to: Option<&str>, sharded: bool) -> Res<()> {
+    let ns = cx.arg.as_str().unwrap_or("");
+    check_ns(ns)?;
+    let boss = Boss::new(cx.srv)?;
+    let _locks = (Hold::share(ns)?, Hold::new(ns)?);
+    let r = boss.route(ns)?;
+    let Some(home) = &r.home else { return err(26, format!("Database {} not found", ns.split('.').next().unwrap())) };
+    if sharded != r.sharded().is_some() {
+        return if sharded { err(118, format!("Namespace must be sharded to perform an unshardCollection command: {ns}")) } else { err(72, format!("{ns} is sharded: use unshardCollection or moveRange")) };
+    }
+    let to = to.unwrap_or(&home.primary).to_string();
+    if !boss.shards()?.iter().any(|s| s.0 == to) {
+        return err(70, format!("Shard {to} not found"));
+    }
+    match listed(&boss, r.seat(), ns)? {
+        None => return err(NS_NOT_FOUND, format!("Collection {ns} does not exist")),
+        Some(d) if opt_str(&d, "type") != Some("collection") => return err(166, format!("{ns} is not a collection of documents that can be moved")),
+        _ => {}
+    }
+    if !sharded && r.seat() == to {
+        return Ok(());
+    }
+    redo(&boss, ns, &doc(|o| o.i32("_id", 1)), true, &|key| Ok(vec![(key.end(false), key.end(true), to.clone())]))
+}
+pub(super) fn unshard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    let to = opt_str(cx.body, "toShard").map(str::to_string);
+    whole(cx, to.as_deref(), true)
+}
+pub(super) fn move_collection(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    let Some(to) = opt_str(cx.body, "toShard").map(str::to_string) else { return err(40414, "BSON field 'moveCollection.toShard' is missing but a required field") };
+    whole(cx, Some(&to), false)
+}

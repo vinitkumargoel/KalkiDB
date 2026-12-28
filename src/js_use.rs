@@ -61,11 +61,9 @@ fn source(e: &El) -> Option<String> {
     matches!(e.t, STR | CODE).then(|| String::from_utf8_lossy(e.str_bytes()).into_owned())
 }
 fn constant(e: &El) -> Res<V<'static>> {
-    match expr::parse(e)? {
-        Ex::Const(v) => Ok(v),
-        // {$literal: ..} and expressions of nothing but constants
-        x if x.deps(&mut vec![]) && !format!("{x:?}").contains("Path(") => x.run(EMPTY),
-        _ => err(0, ""),
+    match crate::stage::constant(e)? {
+        Some(v) => Ok(v),
+        None => err(0, ""),
     }
 }
 impl Call {
@@ -221,6 +219,22 @@ impl Call {
         match self {
             Call::Acc { finalize: Some(f), .. } => f.as_ref().map_err(Err::clone).inspect_err(failed)?.call(None, &[v.el()]),
             _ => Ok(v),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What an $accumulator takes where MongoDB wants a constant: a value, but nothing read from the documents.
+    #[test]
+    fn constants() {
+        let text = |s: &str| doc_of("v", STR, &V::str(s).b);
+        let value = |d: &[u8]| constant(&iter(d).next().unwrap()).map(|v| (v.t, v.b.to_vec()));
+        assert_eq!(value(&text("function(){}")).unwrap(), (STR, V::str("function(){}").b.to_vec()));
+        for reads in ["$a", "$$ROOT", "$$ROOT.a"] {
+            assert_eq!(value(&text(reads)).unwrap_err().code, 0, "{reads}");
         }
     }
 }

@@ -12,15 +12,11 @@ use std::num::NonZeroU32;
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 pub fn base64(p: &[u8]) -> String {
-    let mut o = String::new();
-    for c in p.chunks(3) {
-        let x = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-        for i in 0..4 {
-            o.push(if i <= c.len() { B64[(x >> (18 - 6 * i)) as usize & 63] as char } else { '=' });
-        }
-    }
-    o
+    let mut o = Vec::new();
+    crate::convert_bin::put_base64(p, false, &mut o);
+    o.into_iter().map(char::from).collect()
 }
+/// Takes missing and excess padding, as stored credentials and other clients' messages may have it: unlike convert_bin's reader.
 pub fn unbase64(s: &str) -> Option<Vec<u8>> {
     let mut o = vec![];
     let (mut x, mut n) = (0u32, 0);
@@ -149,6 +145,8 @@ pub enum Mech {
     Sha256,
 }
 pub const X509: &str = "MONGODB-X509";
+/// Every way to sign in, in the order they are listed.
+pub const WAYS: [&str; 3] = [X509, "SCRAM-SHA-1", "SCRAM-SHA-256"];
 impl Mech {
     pub const ALL: [Mech; 2] = [Mech::Sha1, Mech::Sha256];
     pub fn name(self) -> &'static str {
@@ -250,7 +248,7 @@ impl Cred {
 }
 
 fn made_up(cat: &Catalog, db: &str, user: &str, mech: Mech) -> Cred {
-    let fake = Mech::Sha256.hmac(&cat.secret(), format!("{db}.{user}").as_bytes());
+    let fake = Mech::Sha256.hmac(&cat.secret(), format!("{}.{db}.{user}", mech.name()).as_bytes());
     Cred { rounds: mech.rounds(), salt: fake[..mech.len() - 4].to_vec(), stored: vec![0; mech.len()], server: vec![0; mech.len()] }
 }
 
@@ -299,14 +297,14 @@ pub fn auth_failed<T>() -> Res<T> {
     err(18, "Authentication failed.")
 }
 fn payload(p: &[u8]) -> Vec<u8> {
-    [&(p.len() as u32).to_le_bytes()[..], &[0], p].concat()
+    binary(0, p)
 }
 fn text(d: &[u8]) -> Res<String> {
     let p = match get(d, b"payload") {
         Some(p) if p.t == BIN && p.v.len() >= 5 => p.v[5..].to_vec(),
         Some(p) if p.t == STR => unbase64(p.as_str().unwrap_or("")).filter(|_| p.v.len() % 4 == 1).map_or_else(|| err(10270, "invalid base64"), Ok)?,
         Some(_) => return bad("the payload of a sign-in message must be binary or text in base64"),
-        None => return err(40414, "BSON field 'payload' is missing but a required field"),
+        None => return crate::err::missing("payload"),
     };
     String::from_utf8(p).or_else(|_| auth_failed())
 }
@@ -319,7 +317,7 @@ impl Scram {
                 None => return err(334, format!("Received authentication for mechanism {m} which is unknown or not enabled")),
             },
             None if get(body, b"mechanism").is_some() => return err(TYPE, "BSON field 'saslStart.mechanism' is the wrong type, expected type 'string'"),
-            None => return err(40414, "BSON field 'saslStart.mechanism' is missing but a required field"),
+            None => return crate::err::missing("saslStart.mechanism"),
         };
         if let Some(x) = get(body, b"options").filter(|x| x.t != DOC) {
             return err(TYPE, format!("BSON field 'saslStart.options' is the wrong type '{}', expected type 'object'", type_name(x.t)));
@@ -357,7 +355,7 @@ impl Scram {
     pub fn step(&mut self, body: &[u8], o: &mut Vec<u8>) -> Res<bool> {
         let msg = text(body)?;
         match get(body, b"conversationId") {
-            None => return err(40414, "BSON field 'saslContinue.conversationId' is missing but a required field"),
+            None => return crate::err::missing("saslContinue.conversationId"),
             Some(c) if !matches!(c.t, I32 | I64) => return err(TYPE, format!("BSON field 'saslContinue.conversationId' is the wrong type '{}', expected type 'int'", type_name(c.t))),
             Some(c) if c.as_i64() != Some(1) => return err(17, "sasl: Mismatched conversation id"),
             _ => {}

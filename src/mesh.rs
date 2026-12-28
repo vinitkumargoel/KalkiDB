@@ -166,6 +166,31 @@ pub fn failure(d: &[u8]) -> Option<Err> {
 pub fn good(d: Vec<u8>) -> Res<Vec<u8>> {
     failure(&d).map_or(Ok(d), Err)
 }
+/// The documents of a cursor's answer.
+pub fn batch(answer: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let c = opt_doc(answer, "cursor");
+    get(c, b"nextBatch").or_else(|| get(c, b"firstBatch")).into_iter().flat_map(|a| a.items()).map(|e| e.v)
+}
+/// What a server's listCollections says of one collection.
+pub fn listing(at: &Arc<Set>, ns: &str, most: Duration) -> Res<Option<Vec<u8>>> {
+    let (db, coll) = ns.split_once('.').unwrap_or((ns, ""));
+    let d = at.ask(
+        &doc(|o| {
+            o.i32("listCollections", 1);
+            o.doc("filter", &doc(|o| o.str("name", coll)));
+            o.str("$db", db);
+        }),
+        most,
+    )?;
+    let one = batch(&d).next().map(<[u8]>::to_vec);
+    Ok(one)
+}
+/// The time the running command has left, for the one it sends on.
+pub fn put_left(o: &mut Vec<u8>) {
+    if let Some(l) = work::left() {
+        o.i64("maxTimeMS", (l.as_millis() as i64).max(1));
+    }
+}
 fn going() -> bool {
     work::look().is_ok() && !crate::stopped()
 }
@@ -773,5 +798,23 @@ impl Mesh {
     }
     pub fn forget(&self, ns: &str) {
         self.routes.write().unwrap().remove(ns);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn batches() {
+        let answer = |name: &str| {
+            let item = doc(|o| o.i32("x", 1));
+            let list = doc(|o| o.doc("0", &item));
+            (doc(|o| o.doc("cursor", &doc(|c| c.raw(ARRAY, name.as_bytes(), &list)))), item)
+        };
+        for name in ["firstBatch", "nextBatch"] {
+            let (a, item) = answer(name);
+            assert_eq!(batch(&a).collect::<Vec<_>>(), [&item[..]]);
+        }
+        assert_eq!(batch(&doc(|o| o.i32("ok", 1))).count(), 0);
     }
 }

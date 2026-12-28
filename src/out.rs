@@ -9,7 +9,7 @@ use crate::oplog;
 use crate::options::{Options, Series};
 use crate::own::own;
 use crate::stage::{At, choice, fields, named};
-use crate::store::{Coll, Db, MAX_DOC, valid_db};
+use crate::store::{Coll, Db, MAX_DOC, internal_db, valid_db};
 use crate::work::{self, Mem};
 use std::sync::Arc;
 
@@ -67,7 +67,7 @@ pub fn check_target(stage: &str, codes: (i32, i32), db: &str, coll: &str) -> Res
     if coll.starts_with("system.") {
         return err(codes.0, format!("{stage} to special collection: {coll}"));
     }
-    if matches!(db, "admin" | "config" | "local") {
+    if internal_db(db) {
         return err(codes.1, format!("{stage} to internal database: {db}"));
     }
     Ok(())
@@ -131,17 +131,13 @@ impl Out {
         let mut options = old.as_ref().map(|c| Options::clone(&c.options())).unwrap_or_default();
         if let Some(s) = &self.series {
             match (&old, &options.series) {
-                (Some(_), _) if options.view.is_some() => return err(166, format!("Namespace {} is a view, not a collection", self.ns())),
                 (Some(_), None) => return err(7268700, "Cannot create a time-series collection from a non time-series collection or view."),
                 (Some(_), Some(have)) => have.agrees(s, &self.ns())?,
                 (None, _) => options.series = Some(Series::out(s, &self.ns())?),
             }
         }
         let first = if old.is_none() { options.series.as_ref().and_then(Series::index) } else { None };
-        let mut id: [u8; 16] = random_bytes();
-        id[6] = id[6] & 0x0F | 0x40;
-        id[8] = id[8] & 0x3F | 0x80;
-        let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+        let hex = crate::hash::hex(&new_uuid());
         let name = format!("{}.{TEMP}{}-{}-{}-{}-{}", self.db, &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]);
         let live = Live(name.clone());
         own().filling.lock().unwrap().push(name);

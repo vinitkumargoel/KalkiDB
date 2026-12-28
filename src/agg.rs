@@ -257,9 +257,6 @@ impl Clone for Box<dyn Step> {
 pub fn place(p: &str) -> Res<Path> {
     Ok(Path { segs: expr::path_segs(p)?, s: p.into() })
 }
-pub fn want_doc<'a>(name: &str, e: &El<'a>) -> Res<&'a [u8]> {
-    if e.t == DOC { Ok(e.v) } else { err(PARSE, format!("{name} specification must be an object, got {}", type_name(e.t))) }
-}
 // ---- running ----
 
 #[derive(Default)]
@@ -1012,6 +1009,18 @@ impl Drop for Deep {
         DEPTH.set(DEPTH.get() - 1);
     }
 }
+/// The values of the localField that a $lookup looks for. Nothing there finds what has nothing or null.
+fn local_values(doc: &[u8], local: &Path) -> Vec<V<'static>> {
+    let mut v = vec![];
+    values(&El { t: DOC, key: b"", v: doc }, &local.segs, &mut |x| match x.t {
+        MISSING | UNDEF => {}
+        _ => v.push(V::new(x.t, x.v)),
+    });
+    if v.is_empty() {
+        v.push(V::null());
+    }
+    v
+}
 impl Lookup {
     /// Does it find the same for every document?
     fn alone(&self) -> bool {
@@ -1029,14 +1038,7 @@ impl Lookup {
             pipe.iter_mut().for_each(|s| s.bind(&vars));
         }
         if let (Some(l), Some(f)) = (&self.local, &self.foreign) {
-            let mut v = vec![];
-            values(&El { t: DOC, key: b"", v: doc }, &l.segs, &mut |x| match x.t {
-                MISSING | UNDEF => {}
-                _ => v.push(V::new(x.t, x.v)),
-            });
-            if v.is_empty() {
-                v.push(V::null()); // nothing there finds what has nothing or null
-            }
+            let mut v = local_values(doc, l);
             let p = if v.len() == 1 && v[0].t != REGEX { P::Cmp(Cmp::Eq, v.pop().unwrap()) } else { among(v, vec![]) };
             // documents of the pipeline's own are there only after its first stage
             let at = pipe.first().is_some_and(Stage::source) as usize;
@@ -1053,16 +1055,7 @@ impl Lookup {
         for (n, e) in &self.lets {
             vars.push((n.clone(), e.run(doc)?));
         }
-        let mut v = vec![];
-        if let Some(l) = &self.local {
-            values(&El { t: DOC, key: b"", v: doc }, &l.segs, &mut |x| match x.t {
-                MISSING | UNDEF => {}
-                _ => v.push(V::new(x.t, x.v)),
-            });
-            if v.is_empty() {
-                v.push(V::null());
-            }
-        }
+        let v = self.local.as_ref().map_or_else(Vec::new, |l| local_values(doc, l));
         let mut key = None;
         if let Some(m) = self.memo.as_ref().filter(|_| !work::varied()) {
             let k = crate::oplog::doc(|o| {

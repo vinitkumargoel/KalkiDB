@@ -19,5 +19,5 @@ for round in range(40):
             f=lambda d:{(type(x).__name__ if not isinstance(x,(int,float,Int64,bson.Decimal128)) or isinstance(x,bool) else 'n',str(float(str(x))) if isinstance(x,(int,float,bson.Decimal128)) and not isinstance(x,bool) else str(x)) for x in d}
             got=c.command({'distinct':'t','key':k,'query':q})['values']; want=f(d.get(k) for d in t.find(q,hint=[('$natural',1)]) )
             n+=1; g=f(got); 
-            if g-{('NoneType','None')}!=want-{('NoneType','None')} or len(g)!=len(got) or (('NoneType','None') in g)-(('NoneType','None') in want)>0: print(idx,k,q,sorted(g^want)[:5],len(got)); raise SystemExit
+            if g-{('NoneType','None')}!=want-{('NoneType','None')} or len(g)!=len(got) or (('NoneType','None') in g)-(('NoneType','None') in want)>0: print(idx,k,q,sorted(g^want)[:5],len(got)); raise SystemExit(1)
 print('ok',n)

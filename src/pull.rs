@@ -9,7 +9,7 @@ use crate::log::{Log, NOTE, PUT, Rec, Stamp};
 use crate::member::{get_stamp, order, put_stamp};
 use crate::oplog;
 use crate::peer::Peer;
-use crate::repl::{Repl, Role, State};
+use crate::repl::{repl, Repl, Role, State};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
 use std::time::{Duration, Instant};
@@ -46,7 +46,7 @@ fn get_recs(mut b: &[u8]) -> Res<Vec<Rec<'_>>> {
     Ok(v)
 }
 fn put_recs(o: &mut Vec<u8>, b: &[u8]) {
-    o.raw(BIN, b"recs", &[&(b.len() as u32).to_le_bytes()[..], &[0], b].concat());
+    o.bin("recs", 0, b);
     o.i64("sum", hash_bytes(9, b) as i64);
 }
 fn recs_of(d: &[u8]) -> Res<&[u8]> {
@@ -65,9 +65,6 @@ pub struct Mark {
     after: (u32, u64),
     skip: usize,
     at: (u64, u64),
-}
-fn repl<'a>(cx: &Cx<'a>) -> Res<&'a Arc<Repl>> {
-    cx.srv.repl.as_ref().map_or_else(|| err(76, crate::repl::NONE), Ok)
 }
 pub enum Place {
     Here((u64, u64)),
@@ -118,7 +115,7 @@ pub fn pull(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let mut st = r.lock();
         st.see_term(r, srv, opt_int(b, "term", -1));
         if !matches!(st.role, Role::Primary | Role::Secondary | Role::Recovering) || log.last().ts == 0 {
-            return err(13436, format!("this member has nothing to copy: it is in state {}", st.role.name()));
+            return err(NOT_READY, format!("this member has nothing to copy: it is in state {}", st.role.name()));
         }
     }
     let _still = log.reading.read().unwrap();
@@ -235,7 +232,7 @@ pub fn copy(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let r = repl(cx)?;
     let db = &cx.srv.db;
     if !r.lock().whole() || db.log.last().ts == 0 {
-        return err(13436, "this member has nothing to copy");
+        return err(NOT_READY, "this member has nothing to copy");
     }
     let Some(id) = cx.arg.as_i64().filter(|n| *n > 0) else {
         let who = opt_int(cx.body, "id", -1);
@@ -404,6 +401,9 @@ impl Repl {
         }
         // what a former primary has open ends now, or its claims would be in the way
         while db.sessions.open() {
+            if self.moves.load(Acquire) != src.moves || srv.quit.load(Acquire) {
+                return Ok(()); // not to go on: records applied now would run into those claims
+            }
             db.sessions.kill(db, None);
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -486,10 +486,7 @@ impl Repl {
             srv.wrote();
             let mut st = self.lock();
             if st.kept.copied.is_some_and(|c| c <= db.committed.load(Acquire)) {
-                let mut next = st.kept.clone();
-                next.copied = None;
-                self.keep(&next)?;
-                st.kept = next;
+                self.update(&mut st, |k| k.copied = None)?;
             }
         }
         Ok(())
@@ -543,20 +540,14 @@ impl Repl {
                 if st.role != Role::Rollback {
                     return Ok(());
                 }
-                let mut next = st.kept.clone();
-                (next.copying, next.copied) = (if next.led { 1 } else { 2 }, None);
-                self.keep(&next)?;
-                st.kept = next;
+                self.update(&mut st, |k| (k.copying, k.copied) = (if k.led { 1 } else { 2 }, None))?;
                 start_over(srv, "the first copy has changes that never reached a majority; making way for another copy")
             }
             Ok(Some(cut)) => {
                 if st.role != Role::Rollback {
                     return Ok(());
                 }
-                let mut next = st.kept.clone();
-                next.cut = Some(cut);
-                self.keep(&next)?;
-                st.kept = next;
+                self.update(&mut st, |k| k.cut = Some(cut))?;
                 // nothing that depends on the records that go may leave any more
                 start_over(srv, &format!("undoing changes after {}:{} that never reached a majority; now at {}:{}", cut >> 32, cut as u32, db.log.last().ts >> 32, db.log.last().ts as u32))
             }
@@ -593,7 +584,7 @@ impl Repl {
             let d = p.call(
                 &oplog::doc(|o| {
                     o.i32("_commonRecord", 1);
-                    o.raw(BIN, b"at", &[&(b.len() as u32).to_le_bytes()[..], &[0], &b].concat());
+                    o.bin("at", 0, &b);
                     o.str("$db", "admin");
                 }),
                 Duration::from_secs(30),
@@ -614,10 +605,7 @@ impl Repl {
         let db = &srv.db;
         let set = |n: i64| -> Res<()> {
             let mut st = self.lock();
-            let mut next = st.kept.clone();
-            next.copying = n;
-            self.keep(&next)?;
-            st.kept = next;
+            self.update(&mut st, |k| k.copying = n)?;
             Ok(())
         };
         if !db.log.empty() || !db.catalog()?.colls.is_empty() {
@@ -713,10 +701,7 @@ impl Repl {
         db.log.sync();
         {
             let mut st = self.lock();
-            let mut next = st.kept.clone();
-            (next.copying, next.copied, next.led) = (0, Some(upto.ts), false);
-            self.keep(&next)?;
-            st.kept = next;
+            self.update(&mut st, |k| (k.copying, k.copied, k.led) = (0, Some(upto.ts), false))?;
         }
         start_over(srv, &format!("copied {n} documents"))
     }
