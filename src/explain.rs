@@ -518,7 +518,7 @@ impl Tree<'_> {
     }
     fn shown(&self, name: &str, key: &[u8], skip: usize, ranges: &[plan::Range], filter: &Part) -> Option<Shown> {
         let d = self.c.read();
-        let i = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == name)?;
+        let i = d.index(name)?;
         Some(plan::shown(i, &query::parse_filter(&filter.plain().doc()).unwrap_or(M::True).with_expr_hints(), key, skip, ranges))
     }
     fn ids(&self, v: &[V], filter: &Part) -> (Vec<u8>, Part) {
@@ -915,7 +915,19 @@ pub fn explain_of(cx: &mut Cx, b: &[u8], run: bool, o: &mut Vec<u8>) -> Res<()> 
     let db = cx.db;
     explain_in(cx, db, b, b, run, false, o)
 }
-/// The plan of a query, for a command that has checked the rights.
+/// The projection that gives these fields, and no _id unless it is one of them.
+fn only(fields: &[String]) -> Vec<u8> {
+    crate::oplog::doc(|o| {
+        fields.iter().for_each(|f| o.i32(f, 1));
+        if !fields.iter().any(|f| f == "_id") {
+            o.i32("_id", 0);
+        }
+    })
+}
+/// Does a field of a projection name a whole field, to keep or to leave out?
+fn whole(e: El) -> bool {
+    !e.key.contains(&b'.') && matches!(e.t, BOOL | I32 | I64 | DOUBLE | DEC)
+}
 /// What marks a query's shape, and that with the indexes there are: explain's and the profiler's queryHash and planCacheKey.
 pub fn hashes(filter: &M, sort: &SortSpec, needs: Option<&[u8]>, c: Option<&Coll>) -> (String, String) {
     let hash = |s: &str| format!("{:08X}", crate::hash::crc32c(s.as_bytes()));
@@ -924,6 +936,7 @@ pub fn hashes(filter: &M, sort: &SortSpec, needs: Option<&[u8]>, c: Option<&Coll
     let indexes = c.map_or(String::new(), |c| c.read().idx.iter().map(|i| &i.def.name[..]).collect::<Vec<_>>().join(","));
     (hash(&shape), hash(&format!("{shape} {indexes}")))
 }
+/// The plan of a query, for a command that has checked the rights.
 pub fn plan_of(cx: &mut Cx, b: &[u8], o: &mut Vec<u8>) -> Res<()> {
     let db = cx.db;
     explain_in(cx, db, b, b, false, true, o)
@@ -997,7 +1010,6 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
             shown = proj.clone();
             filter = doc(b, "filter");
             let given = doc(b, "projection");
-            let whole = |e: El| !e.key.contains(&b'.') && matches!(e.t, BOOL | I32 | I64 | DOUBLE | DEC);
             s.proj = proj.map(|_| (given.clone(), iter(&given).all(whole)));
             if opt_bool(b, "showRecordId", false) && !q.keys {
                 let mut o = vec![];
@@ -1080,22 +1092,9 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
                 s.leaps = cu.leaps();
                 (s.sort, s.limit, s.skip) = (cu.q.sort.clone(), cu.q.limit, cu.q.skip);
                 s.hinted = cu.q.hint.is_some();
-                s.needs = cu.q.fields.as_ref().filter(|f| !f.is_empty()).map(|f| crate::oplog::doc(|o| {
-                    f.iter().for_each(|f| o.i32(f, 1));
-                    if !f.iter().any(|f| f == "_id") {
-                        o.i32("_id", 0);
-                    }
-                }));
+                s.needs = cu.q.fields.as_ref().filter(|f| !f.is_empty()).map(|f| only(f));
                 if a.covered {
-                    let mut o = vec![];
-                    let d = o.begin();
-                    let fields = cu.q.fields.clone().unwrap_or_default();
-                    fields.iter().for_each(|f| o.i32(f, 1));
-                    if !fields.iter().any(|f| f == "_id") {
-                        o.i32("_id", 0);
-                    }
-                    o.end(d);
-                    s.proj = Some((o, true));
+                    s.proj = Some((only(cu.q.fields.as_deref().unwrap_or_default()), true));
                 }
                 if let Some((g, n)) = stages.first().and_then(|s| get(s, b"$geoNear")).zip(cu.q.filter.near()) {
                     s.filter = near_filter(g.v, n);
@@ -1114,7 +1113,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
                         } else {
                             crate::oplog::doc(|o| if p.t == STR { o.i32(p.as_str().unwrap_or(""), 0) } else { p.items().filter_map(|x| x.as_str()).for_each(|k| o.i32(k, 0)) })
                         };
-                        let whole = iter(&spec).all(|e| !e.key.contains(&b'.') && matches!(e.t, BOOL | I32 | I64 | DOUBLE | DEC));
+                        let whole = iter(&spec).all(whole);
                         rest.remove(0);
                         s.proj = Some((spec, whole));
                         // without other stages it is all one plan

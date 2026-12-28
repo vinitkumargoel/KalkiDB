@@ -422,13 +422,13 @@ struct Pred<'a> {
     elem: Option<(*const M, usize)>,
 }
 static NOTHING: P = P::Cmp(Cmp::Eq, V::null());
-/// Every simple path condition, looking into nested $and and $elemMatch.
 /// Would an index on _id be used for this, if there were one?
 pub fn along_id(m: &M) -> bool {
     let mut ps = vec![];
     preds(m.conjuncts(), &mut ps);
     ps.iter().any(|p| p.path == "_id" && bounds(p.p, None).is_some())
 }
+/// Every simple path condition, looking into nested $and and $elemMatch.
 fn preds<'a>(m: &'a [M], out: &mut Vec<Pred<'a>>) {
     for m in m {
         match m {
@@ -693,7 +693,7 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
             })
         };
         let mut iv: Option<(Vec<Iv>, _)> = None;
-        let numbered = path.segs.iter().any(|s| crate::query::seg_index(s).is_some());
+        let numbered = path.numbered();
         // a list that is itself an item, taken by its place, is one key as a whole
         let whole = path.segs.len() > 1 && path.segs.last().is_some_and(|s| crate::query::seg_index(s).is_some());
         for p in ps.iter().filter(|p| p.path == path.s) {
@@ -920,8 +920,7 @@ fn count(i: &Index, r: &[Range], max: usize) -> usize {
 pub fn legs(i: &Index, ranges: &[Range], sort: &[(Path, bool)]) -> Option<bool> {
     const MOST: usize = 1000;
     let key = &i.def.key;
-    let numbered = |p: &Path| p.segs.iter().any(|s| crate::query::seg_index(s).is_some());
-    if sort.is_empty() || !(2..=MOST).contains(&ranges.len()) || !matches!(i.def.kind, Kind::Plain) || i.multikey || i.cut || !collation::same(i.def.rule, collation::current()) || key.iter().any(|(p, _)| numbered(p)) {
+    if sort.is_empty() || !(2..=MOST).contains(&ranges.len()) || !matches!(i.def.kind, Kind::Plain) || i.multikey || i.cut || !collation::same(i.def.rule, collation::current()) || key.iter().any(|(p, _)| p.numbered()) {
         return None;
     }
     // so many of the first fields have but one value in each range
@@ -1524,7 +1523,7 @@ fn trim(c: &Cand, all: &[M]) -> Option<(usize, Vec<Iv>, Vec<Range>)> {
         n += 1;
     }
     let (path, desc) = i.def.key.get(n)?;
-    if c.bound > n + 1 || before.len() > MAX_KEY / 2 || i.arrays.get(n).is_some_and(|a| *a != 0) || path.segs.iter().any(|s| crate::query::seg_index(s).is_some()) {
+    if c.bound > n + 1 || before.len() > MAX_KEY / 2 || i.arrays.get(n).is_some_and(|a| *a != 0) || path.numbered() {
         return None;
     }
     let few = |p: &Pred| !matches!(p.p, P::In(v, _) if v.len() > 100);
@@ -1628,7 +1627,7 @@ fn seeks(b: &Cand, all: &[M]) -> Option<Box<Seek>> {
     });
     ways.or_else(|| (!one.is_empty()).then(|| vec![one])).map(Box::new)
 }
-/// Sorted ranges, those that touch as one, so that no key is read twice.
+/// Sorted ranges, those that overlap as one. Those that only touch stay apart: no key is read twice as they are half-open.
 fn merge(ranges: Vec<Range>) -> Vec<Range> {
     let mut merged: Vec<Range> = vec![];
     for r in ranges {

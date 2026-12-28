@@ -6,7 +6,7 @@ use crate::collation;
 use crate::expr::{Ex, SortSpec};
 use crate::logic::Rel;
 use crate::project::Proj;
-use crate::query::{M, P, Path, seg_index};
+use crate::query::{M, P, Path};
 
 pub fn optimize(v: &mut Vec<Stage>) {
     for s in v.iter_mut() {
@@ -65,7 +65,7 @@ pub fn optimize(v: &mut Vec<Stage>) {
 }
 /// May this order be made before the $unwind? Documents made of the same one stay together then, as it finds the same in each.
 fn passes_unwind(by: &SortSpec, path: &Path, index: &Option<Path>) -> bool {
-    !by.iter().any(|(p, _)| p.s.starts_with('\0') || placed(p) || meet(&p.s, &path.s) || index.as_ref().is_some_and(|x| head(&p.s) == head(&x.s)))
+    !by.iter().any(|(p, _)| p.s.starts_with('\0') || p.placed() || meet(&p.s, &path.s) || index.as_ref().is_some_and(|x| head(&p.s) == head(&x.s)))
 }
 /// The order that a $limit takes the first documents of, and how many joins, some with the $unwind of what they add, stand before
 /// it and nothing else. Made first by an index, only what the $limit wants is joined. MongoDB joins first, so nothing may be able
@@ -104,7 +104,7 @@ fn sound(l: &Lookup) -> bool {
             _ => false,
         }),
         Stage::Project(p) => p.safe(),
-        Stage::Sort(by) => by.len() == 1 && !placed(&by[0].0),
+        Stage::Sort(by) => by.len() == 1 && !by[0].0.placed(),
         Stage::Limit(_) | Stage::Skip(_) => true,
         _ => false,
     };
@@ -344,7 +344,7 @@ fn ahead_of_redact(v: &mut Vec<Stage>) {
 fn there(m: &M) -> Option<M> {
     let sure = |v: &V| !matches!(v.t, DOC | ARRAY | NULL | UNDEF | MISSING);
     let one = |m: &M| match m {
-        M::Path(at, p) if !placed(at) => match p {
+        M::Path(at, p) if !at.placed() => match p {
             P::Cmp(_, v) => sure(v).then(|| m.clone()),
             P::In(v, _) => v.iter().all(sure).then(|| m.clone()),
             P::Type(_) | P::Mod(..) | P::Regex(..) | P::Bits(_) => Some(m.clone()),
@@ -358,17 +358,12 @@ fn there(m: &M) -> Option<M> {
             (!v.is_empty()).then(|| all(v))
         }
         M::Or(v) => v.iter().map(there).collect::<Option<Vec<M>>>().map(M::Or),
-        M::Path(p, P::Elem(x)) if !placed(p) => there(x).map(|x| M::Path(p.clone(), P::Elem(Box::new(x)))),
+        M::Path(p, P::Elem(x)) if !p.placed() => there(x).map(|x| M::Path(p.clone(), P::Elem(Box::new(x)))),
         m => one(m),
     }
 }
 fn head(path: &str) -> &str {
     path.split('.').next().unwrap_or_default()
-}
-/// May a path name an item of an array by its place? Items move when some before them are taken away, and a document that has
-/// both such an item and a field of that name is an error to a sort.
-fn placed(p: &Path) -> bool {
-    p.segs.iter().skip(1).any(|s| seg_index(s).is_some())
 }
 /// Is one path the other or below it?
 pub fn meet(a: &str, b: &str) -> bool {

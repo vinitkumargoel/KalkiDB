@@ -120,9 +120,6 @@ fn where_of(e: &El) -> Res<Func> {
         _ => bad("$where got bad type"),
     }
 }
-pub fn no_where(e: &El) -> Res<()> {
-    if e.t == DOC && get(e.v, b"$where").is_some() { bad(NO_WHERE) } else { Ok(()) }
-}
 /// The filter of a command that reads or changes one collection: the only kind that may have a $where.
 pub fn parse_filter(f: &[u8]) -> Res<M> {
     with_where(None, || parse_query(f))
@@ -832,6 +829,10 @@ impl M {
         let [key] = &p.segs[..] else { return None };
         (matches!(v.t, STR | I32 | OID | DATE) && (v.t != STR || crate::collation::current().is_none())).then(|| Just { key, t: v.t, v: &v.b })
     }
+    /// Is it the empty filter? Not every filter that all documents match is.
+    pub fn empty(&self) -> bool {
+        matches!(self, M::True) || matches!(self, M::And(v) if v.is_empty())
+    }
     /// Matches a whole document.
     #[inline]
     pub fn matches(&self, doc: &[u8]) -> bool {
@@ -850,7 +851,7 @@ impl M {
                 [s] if root.t == DOC => pred.test(&get(root.v, s).unwrap_or(El::MISSING)),
                 segs => walk(root, segs, None, &mut |e, items, _| if items { pred.test(e) } else { pred.one(e) }),
             },
-            M::Expr(e) => root.t == DOC && e.eval(&expr::Ctx::new(root.v)).is_ok_and(|v| expr::truthy(&v.el())),
+            M::Expr(e) => root.t == DOC && e.eval(&expr::Ctx::new(root.v)).is_ok_and(|v| v.el().truthy()),
             M::Sample(r) => expr::random() < *r,
             M::Span(..) => true,
             M::Text(f) => root.t == DOC && f.score(root.v).is_some(),
@@ -869,7 +870,7 @@ impl M {
     /// Runs $expr parts once so that a failing expression is reported instead of read as "no match".
     pub fn check(&self, doc: &[u8]) -> Res<bool> {
         match self {
-            M::Expr(e) => e.eval(&expr::Ctx::new(doc)).map(|v| expr::truthy(&v.el())),
+            M::Expr(e) => e.eval(&expr::Ctx::new(doc)).map(|v| v.el().truthy()),
             M::Where(f) => f.test(doc),
             M::And(v) => {
                 for hit in cheap_first(v, doc) {
@@ -1473,7 +1474,7 @@ mod tests {
                         for e in tries {
                             let (m, _) = hinted(&e);
                             for d in &docs {
-                                let want = expr::truthy(&e.run(&d.b).unwrap().el());
+                                let want = e.run(&d.b).unwrap().el().truthy();
                                 assert_eq!(m.matches(&d.b), want, "{e:?} of {d:?}");
                                 hits += want as usize;
                             }

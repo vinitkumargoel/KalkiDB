@@ -5,7 +5,7 @@ use crate::collation;
 use crate::err::*;
 use crate::expr::{Ex, SortSpec};
 use crate::index::Def;
-use crate::query::{M, Path, seg_index};
+use crate::query::{M, Path};
 use crate::work::Mem;
 use std::cell::{Cell, RefCell};
 
@@ -223,7 +223,7 @@ pub fn sort_values(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()
     // fields inside one array are compared item by item, together, and an item an array gives by its place whole
     let fields: Vec<_> = sort.iter().filter(|s| s.0.segs.first().is_none_or(|s| sorted_by(s).is_none())).cloned().collect();
     let mut joint = None;
-    if fields.len() > 1 && crate::exec::over_array(doc, &fields) || fields.iter().any(|(p, _)| p.segs.iter().skip(1).any(|s| seg_index(s).is_some())) {
+    if fields.len() > 1 && crate::exec::over_array(doc, &fields) || fields.iter().any(|(p, _)| p.placed()) {
         let def = Def { key: fields, rule: collation::current(), ..Default::default() };
         joint = def.keys(doc)?.v.into_iter().min().and_then(|k| def.values_of(doc, &k));
     }

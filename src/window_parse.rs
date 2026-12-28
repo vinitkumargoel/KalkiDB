@@ -85,7 +85,6 @@ impl Win {
     }
 }
 
-const UNITS: [(&str, i64); 9] = [("millisecond", 1), ("second", 1000), ("minute", 60_000), ("hour", 3_600_000), ("day", 86_400_000), ("week", 604_800_000), ("month", 0), ("quarter", 0), ("year", 0)];
 
 fn parse<T>(m: impl Into<String>) -> Res<T> {
     err(PARSE, m)
@@ -295,7 +294,7 @@ impl<'a> Spec<'a> {
                 "input" => input = Some(expr::parse(&x)?),
                 "unit" => {
                     let Some(u) = x.as_str() else { return parse(format!("unit' must be a string, but got {}", type_name(x.t))) };
-                    ms = Some(match unit(u)?.1 {
+                    ms = Some(match Unit::parse(u)?.millis() {
                         0 => return err(5490710, "unit must be 'week' or smaller"),
                         n => n,
                     });
@@ -423,7 +422,7 @@ impl<'a> Spec<'a> {
         let u = match u {
             None => None,
             Some(u) => match u.as_str() {
-                Some(s) => Some(Unit::parse(unit(s)?.0)?),
+                Some(s) => Some(Unit::parse(s)?),
                 None => return parse("'unit' must be a string"),
             },
         };
@@ -470,9 +469,6 @@ fn holds_current(w: &Win) -> Res<()> {
         (_, Some(x)) if x < 0.0 => say("Upper", "less", x),
         _ => Ok(()),
     }
-}
-fn unit(s: &str) -> Res<(&'static str, i64)> {
-    UNITS.iter().find(|u| u.0 == s).copied().map_or_else(|| parse(format!("unknown time unit value: {s}")), Ok)
 }
 /// Reads [lower, upper].
 fn two(e: &El, name: &str, number: impl Fn(&V) -> Res<()>) -> Res<(Bound, Bound)> {

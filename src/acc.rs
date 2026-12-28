@@ -676,11 +676,15 @@ impl AccDef {
     }
     /// The answer of $median or $percentile; there are no percentiles without a number.
     pub fn fractions(&self, v: Option<Vec<f64>>) -> V<'static> {
-        match (self.op, v) {
-            (Op::Median, v) => v.map_or(V::null(), |v| V::f64(v[0])),
-            (_, Some(v)) => V::array(v.into_iter().map(V::f64)),
-            (_, None) => V::array(self.ps.iter().map(|_| V::null())),
-        }
+        fractions(self.op == Op::Median, &self.ps, v)
+    }
+}
+/// What $median and $percentile answer: `v` has the number found for each of the fractions `ps`, if there were numbers.
+pub fn fractions(median: bool, ps: &[f64], v: Option<Vec<f64>>) -> V<'static> {
+    match v {
+        v if median => v.map_or(V::null(), |v| V::f64(v[0])),
+        Some(v) => V::array(v.into_iter().map(V::f64)),
+        None => V::array(ps.iter().map(|_| V::null())),
     }
 }
 /// The 'n' of $firstN and others like it.

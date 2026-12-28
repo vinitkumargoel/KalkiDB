@@ -18,7 +18,7 @@ use crate::search::{self, Hits};
 use crate::mvcc::{Overlay, Seen, View, WAIT};
 use crate::spec::Kind;
 use crate::state::{self, Setting};
-use crate::store::{Coll, Data, Db, Step};
+use crate::store::{Coll, Data, Db, Step, internal_db};
 use crate::waits::{self, Why};
 use crate::work;
 use std::collections::{HashMap, HashSet};
@@ -33,7 +33,6 @@ pub struct Run {
     pub budget: i64,
     /// Validators have no say in what this command stores.
     pub unchecked: bool,
-    /// A write has happened: the command can no longer start over elsewhere.
     /// Documents changed so far. Once there are any, the command cannot start over.
     pub changes: u64,
     pub killed: Option<Arc<AtomicBool>>,
@@ -358,7 +357,7 @@ impl Scan {
                 return Ok(true);
             }
             // where the walk goes by the keys of each version, it has missed only those whose keys are others now
-            let known = |a: &Access| if let Access::Index { name, .. } = a { d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name && i.from <= seen.ts) } else { None };
+            let known = |a: &Access| if let Access::Index { name, .. } = a { d.index(name).filter(|i| i.from <= seen.ts) } else { None };
             let met = std::mem::take(&mut self.past.met);
             self.past.rest = Some(if let Some(by) = self.access.iter().map(known).collect::<Option<Vec<_>>>() {
                 let v = seen.others_than(met);
@@ -398,7 +397,7 @@ impl Scan {
     fn leads(&self, d: &Data, rid: u32, doc: &[u8]) -> bool {
         self.access.iter().any(|a| {
             let Access::Index { name, ranges, .. } = a else { return true };
-            let Some(i) = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name) else { return true };
+            let Some(i) = d.index(name) else { return true };
             let Ok(mut k) = i.keys(doc) else { return true };
             // what the filter says of the keys has been checked, and an array may meet it with several of them
             !k.v.is_empty() && !self.bounded || k.v.iter_mut().any(|k| {
@@ -681,7 +680,7 @@ impl Scan {
                     }
                 }
                 Access::Index { name, ranges, skip, back, covered, on_key, seek, .. } => {
-                    let ix = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name && i.done() && (at.born == 0 || at.born == i.born));
+                    let ix = d.index(name).filter(|i| i.done() && (at.born == 0 || at.born == i.born));
                     let Some(ix) = ix else {
                         return err(KILLED, format!("query plan killed :: index '{name}' dropped"));
                     };
@@ -1150,11 +1149,7 @@ fn gather(paths: &[(Vec<&[u8]>, El)], depth: usize, o: &mut Vec<u8>) {
 }
 /// {_id: ..} of a document.
 fn only_id(doc: &[u8]) -> Vec<u8> {
-    let mut o = vec![];
-    let at = o.begin();
-    get(doc, b"_id").iter().for_each(|e| o.el(e));
-    o.end(at);
-    o
+    get(doc, b"_id").map_or_else(|| EMPTY.to_vec(), |e| crate::mvcc::only_id(&e))
 }
 /// What `$meta` can say of a document a query found.
 fn told(q: &Query, met: Option<(&Data, &[Access])>, score: Option<f64>, rid: u32, doc: &[u8]) -> Res<Vec<u8>> {
@@ -1202,7 +1197,7 @@ fn key_met(d: &Data, q: &Query, a: &[Access], doc: &[u8]) -> Vec<u8> {
         .find_map(|a| match a {
             Access::Ids(_) => Some(only_id(doc)),
             Access::Index { name, ranges, skip, .. } => {
-                let i = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name)?;
+                let i = d.index(name)?;
                 let k = i.keys(doc).ok()?.v.into_iter().find(|k| {
                     // here without a record id at its end
                     let from = if *skip > 0 { i.first_fields(&[&k[..], &[0; 4]].concat(), *skip).unwrap_or(0) } else { 0 };
@@ -1217,7 +1212,7 @@ fn key_met(d: &Data, q: &Query, a: &[Access], doc: &[u8]) -> Vec<u8> {
 }
 /// Is this a collection of the server itself, which notablescan leaves alone?
 fn ours(ns: &str) -> bool {
-    matches!(ns.split('.').next(), Some("admin" | "config" | "local"))
+    ns.split('.').next().is_some_and(internal_db)
 }
 /// Does the filter ask for something of _id, which always has an index?
 fn by_id(m: &M) -> bool {
@@ -1300,7 +1295,7 @@ pub fn sort_key(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()> {
     let root = El { t: DOC, key: b"", v: doc };
     // an item an array gives by its place is compared whole, as in an index
     if let [(p, _)] = sort
-        && p.segs.iter().skip(1).any(|s| crate::query::seg_index(s).is_some())
+        && p.placed()
     {
         let k = crate::index::sort_keys(doc, sort)?;
         o.extend_from_slice(k.iter().min().map_or(&[][..], |k| k));
@@ -1308,7 +1303,7 @@ pub fn sort_key(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()> {
     }
     if sort.len() > 1 {
         let (mut one, mut n) = (None, 0);
-        let numbered = sort.iter().any(|(p, _)| p.segs.iter().skip(1).any(|s| crate::query::seg_index(s).is_some()));
+        let numbered = sort.iter().any(|(p, _)| p.placed());
         for (p, _) in sort {
             if let Some(a) = first_array(root, &p.segs) {
                 n += 1;
@@ -1796,7 +1791,7 @@ impl Cursor {
         }
         let asked = self.q.sort.clone();
         if asked.is_empty()
-            && let Some(i) = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name)
+            && let Some(i) = d.index(name)
         {
             self.q.sort = i.def.key.iter().map(|(p, desc)| (p.clone(), *desc != *back)).collect();
         }
@@ -1818,9 +1813,8 @@ impl Cursor {
             return Ok(());
         }
         let d = self.c.look()?;
-        let numbered = |p: &Path| p.segs.iter().any(|s| crate::query::seg_index(s).is_some());
         let Some(i) = d.ready().find(|i| i.def.name == *name) else { return Ok(()) };
-        let Some(n) = i.def.key.iter().position(|(p, _)| p.s == path && !numbered(p)) else { return Ok(()) };
+        let Some(n) = i.def.key.iter().position(|(p, _)| p.s == path && !p.numbered()) else { return Ok(()) };
         if matches!(i.def.kind, Kind::Plain) && i.def.rule.is_none() && !i.multikey && !i.cut {
             scan.leap = Some(Leap { fields: n + 1, last, won: 0, lost: 0 });
             run.plan = run.plan.replacen("IXSCAN", "DISTINCT_SCAN", 1);
@@ -1847,7 +1841,7 @@ impl Cursor {
             while let Some(key) = from.take().filter(|_| n < want) {
                 let d = self.c.look()?;
                 // each time, as others may have written since: an array, say
-                let ix = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name);
+                let ix = d.index(name);
                 let Some(ix) = ix.filter(|i| !self.gone(run) && i.tells(&q.filter, lo, hi)) else { return Ok(None) };
                 let (some, next) = ix.tree.count_on(&key, hi, STEP.min(want - n));
                 drop(d);
@@ -1882,7 +1876,7 @@ impl Cursor {
         while !scan.done {
             let d = c.look()?;
             let [Access::Index { name, ranges, skip: 0, back, dedup: false, .. }] = &mut scan.access[..] else { break };
-            let ix = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name && i.done());
+            let ix = d.index(name).filter(|i| i.done());
             if !begun {
                 let Some(b) = ix.and_then(|i| plan::legs(i, ranges, &q.sort)) else { break };
                 (*back, begun) = (b, true);
@@ -2676,7 +2670,7 @@ pub fn exists_locked(db: &Db, c: &Coll, d: &Data, q: &Query, run: &mut Run) -> R
     let w = Want { filter: m, sort: &[], limit: 1, hint: hint.as_ref(), fields: None, only: only.as_ref().map(|o| &o.0[..]), nulls: false, bounds: None, scored: false, skips: true, leads: false };
     let p = match plan::choose(d, &w)? {
         Choice::Ready(p) => p,
-        Choice::NeedById => Plan { access: Access::Scan { back: false }, sorted: true, near: None, rivals: false, lead: None, other: None, trimmed: false },
+        Choice::NeedById => Plan::new(Access::Scan { back: false }, true),
     };
     let mut s = Scan::new(p.access, &Query { hint: q.hint.clone(), ..Query::default() });
     let mut hit = false;
