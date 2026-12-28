@@ -8,13 +8,13 @@ use crate::err::*;
 use crate::rights::On;
 use crate::store::User;
 use crate::tls::Secure;
-use crate::{recent, server, status, waits};
+use crate::{agents, mcp, recent, server, status, waits};
 use aws_lc_rs::constant_time;
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write as _};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering::*};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Path, kind and content of every file, packed with zlib. tools/pack_web.py makes them from src/web.
@@ -34,9 +34,9 @@ const BSON: &str = "application/bson";
 const ALWAYS: &str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\n\
     Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n";
 
-/// Requests at a time. A few are left for browsers at the machine itself.
+/// Requests at a time, for browsers and for agents. A quarter is left for those at the machine itself.
 const MOST: usize = 32;
-const MOST_FAR: usize = 24;
+const MOST_AGENTS: usize = 128;
 /// For a request to arrive: its head, then the rest.
 const HEAD_TIME: Duration = Duration::from_secs(10);
 const BODY_TIME: Duration = Duration::from_secs(60);
@@ -44,6 +44,7 @@ const MAX_HEAD: usize = 16 << 10;
 /// Connections that wait for another request, all together, and how long each does. They are not among those of MOST, and one that
 /// would be too many ends with its answer. Browsers are told a second less, so that they don't ask just as it ends.
 const MOST_IDLE: usize = 4;
+const MOST_IDLE_AGENTS: usize = 32;
 const IDLE_TIME: Duration = Duration::from_secs(5);
 /// A larger answer is the last one of its connection.
 const LARGE: usize = 256 << 10;
@@ -73,6 +74,10 @@ struct Web {
     wrong: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     busy: AtomicUsize,
     idle: AtomicUsize,
+    /// Set where agents come in: this one has no pages.
+    door: Option<mcp::Door>,
+    /// Where agents come in, for the dashboard to show.
+    agents_at: Option<SocketAddr>,
 }
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -97,14 +102,17 @@ pub fn listen(at: &str, auth: bool) -> io::Result<Vec<TcpListener>> {
     if o.is_empty() { Err(io::Error::other("no address to listen on")) } else { Ok(o) }
 }
 /// Serves in threads of its own from now on.
-pub fn start(srv: &Arc<Server>, all: Vec<TcpListener>) -> io::Result<()> {
+/// `agents`: this is the door for them, and not the dashboard. `agents_at`: where that door is.
+pub fn start(srv: &Arc<Server>, all: Vec<TcpListener>, agents: bool, agents_at: Option<SocketAddr>) -> io::Result<()> {
     recent::start(srv);
     let port = all[0].local_addr()?.port();
-    let web = Arc::new(Web { srv: srv.clone(), port, logins: Mutex::default(), wrong: Mutex::default(), busy: AtomicUsize::new(0), idle: AtomicUsize::new(0) });
+    let door = agents.then(mcp::Door::default);
+    let web = Arc::new(Web { srv: srv.clone(), port, logins: Mutex::default(), wrong: Mutex::default(), busy: AtomicUsize::new(0), idle: AtomicUsize::new(0), door, agents_at });
+    let what = if agents { "mcp" } else { "dashboard" };
     for l in all {
         let at = l.local_addr()?;
         let web = web.clone();
-        std::thread::Builder::new().name("dashboard".into()).stack_size(64 << 10).spawn(move || {
+        std::thread::Builder::new().name(what.into()).stack_size(64 << 10).spawn(move || {
             loop {
                 match l.accept() {
                     Ok((sock, from)) => web.meet(sock, from),
@@ -113,7 +121,11 @@ pub fn start(srv: &Arc<Server>, all: Vec<TcpListener>) -> io::Result<()> {
             }
         })?;
         let name = if at.ip().is_loopback() { "localhost".into() } else { at.ip().to_string() };
-        server::say('I', "CONTROL", &format!("dashboard on http{}://{name}:{}", if srv.tls.is_some() { "s" } else { "" }, at.port()));
+        let s = if srv.tls.is_some() { "s" } else { "" };
+        server::say('I', "CONTROL", &if agents { format!("agents can connect to http{s}://{name}:{}/mcp", at.port()) } else { format!("dashboard on http{s}://{name}:{}", at.port()) });
+        if agents && !at.ip().is_loopback() && srv.tls.as_ref().is_none_or(|t| t.mode() != 3) {
+            server::say('W', "ACCESS", "mcp: agents on other machines may send their keys and get data without encryption. Use --tlsMode requireTLS, or a web server in front that takes https only");
+        }
     }
     Ok(())
 }
@@ -147,8 +159,10 @@ impl Drop for Visit {
     }
 }
 #[derive(Default)]
-struct Request {
+pub struct Request {
     post: bool,
+    /// A method that only agents' programs use.
+    delete: bool,
     path: String,
     host: String,
     origin: Option<String>,
@@ -161,18 +175,24 @@ struct Request {
     passed: bool,
     /// The sender wants no other answer on this connection, or doesn't say that it can take one.
     last: bool,
+    // what agents send
+    pub auth: String,
+    pub agent: String,
+    pub version: Option<String>,
+    pub method: Option<String>,
+    pub name: Option<String>,
 }
-struct Answer {
-    code: &'static str,
-    kind: &'static str,
-    more: String,
-    body: Vec<u8>,
+pub struct Answer {
+    pub code: &'static str,
+    pub kind: &'static str,
+    pub more: String,
+    pub body: Vec<u8>,
 }
 fn answer(kind: &'static str, body: Vec<u8>) -> Answer {
     Answer { code: "200 OK", kind, more: String::new(), body }
 }
 /// An answer in words, which the page shows.
-fn refuse(code: &'static str, why: &str) -> Answer {
+pub fn refuse(code: &'static str, why: &str) -> Answer {
     Answer { code, kind: "text/plain; charset=utf-8", more: String::new(), body: why.as_bytes().to_vec() }
 }
 fn reply(f: impl FnOnce(&mut Vec<u8>)) -> Answer {
@@ -182,7 +202,8 @@ fn reply(f: impl FnOnce(&mut Vec<u8>)) -> Answer {
 impl Web {
     /// Counts one more request, if there is room for it.
     fn admit(&self, from: IpAddr) -> bool {
-        let most = if from.is_loopback() { MOST } else { MOST_FAR };
+        let most = if self.door.is_some() { MOST_AGENTS } else { MOST };
+        let most = if from.is_loopback() { most } else { most / 4 * 3 };
         let ok = self.busy.fetch_add(1, SeqCst) < most && !self.srv.quit.load(Acquire);
         if !ok {
             self.busy.fetch_sub(1, SeqCst);
@@ -251,8 +272,8 @@ impl Visit {
     }
     fn send(&mut self, a: Answer) -> io::Result<()> {
         let web = &self.web;
-        if !self.last && matches!(a.code, "200 OK" | "304 Not Modified") && a.body.len() <= LARGE && self.quiet() && !web.srv.quit.load(Acquire) {
-            self.idle = web.idle.fetch_add(1, SeqCst) < MOST_IDLE;
+        if !self.last && matches!(a.code, "200 OK" | "202 Accepted" | "304 Not Modified") && a.body.len() <= LARGE && self.quiet() && !web.srv.quit.load(Acquire) {
+            self.idle = web.idle.fetch_add(1, SeqCst) < if web.door.is_some() { MOST_IDLE_AGENTS } else { MOST_IDLE };
             if self.idle { &web.busy } else { &web.idle }.fetch_sub(1, SeqCst);
         }
         let stays = if self.idle { "keep-alive\r\nKeep-Alive: timeout=4" } else { "close" };
@@ -300,7 +321,7 @@ impl Visit {
         };
         let r = match std::str::from_utf8(&self.input[..end]).ok().and_then(read) {
             Some(r) => r,
-            None => return Ok(Some(refuse("400 Bad Request", "This is no request that the dashboard understands."))),
+            None => return Ok(Some(refuse("400 Bad Request", "This is no request that this server understands."))),
         };
         self.input.drain(..end + 4);
         let secret = matches!(self.line, Line::Tls(_));
@@ -313,6 +334,12 @@ impl Visit {
             }
             return Ok(Some(a));
         }
+        if let Some(door) = &web.door {
+            return self.agent(door, &r).map(Some);
+        }
+        if r.delete {
+            return Ok(Some(refuse("400 Bad Request", "This is no request that this server understands.")));
+        }
         // A website can give its own name the address of this machine. Only the name in the request tells the difference, and
         // where nobody signs in, all depends on it.
         let local = self.from.is_loopback() && here(&r.host) && !r.passed;
@@ -323,9 +350,7 @@ impl Visit {
             self.last = r.last || r.len > 0;
             return Ok(Some(file(&r)));
         }
-        // the browser says which page sends this: it has to be one of ours
-        let own = r.origin.as_ref().is_none_or(|o| o.split_once("://").is_some_and(|(_, h)| h.eq_ignore_ascii_case(&r.host))) && matches!(&r.site[..], "" | "same-origin");
-        if !own || r.kind != BSON {
+        if !r.own() || r.kind != BSON {
             return Ok(Some(refuse("403 Forbidden", "Only the dashboard's own pages can ask for this.")));
         }
         let user = web.who(&r.cookie);
@@ -333,12 +358,7 @@ impl Visit {
         if r.len > most {
             return Ok(Some(refuse("413 Content Too Large", "This is larger than the server takes.")));
         }
-        let until = Instant::now() + BODY_TIME;
-        while self.input.len() < r.len {
-            self.more(until)?;
-        }
-        let more = self.input.split_off(r.len);
-        let body = std::mem::replace(&mut self.input, more);
+        let body = self.body(r.len)?;
         let body = if r.len == 0 { EMPTY } else { &body[..] };
         self.last = r.last;
         if validate_sent(body).map_or(true, |d| d.len() != body.len()) {
@@ -346,6 +366,51 @@ impl Visit {
         }
         let ask = Ask { web: &web, from: self.from, server: self.sock.local_addr()?.ip().to_canonical(), addr: self.sock.peer_addr()?.to_string(), local, secret, user };
         Ok(Some(ask.answer(&r, body)))
+    }
+    /// What follows the head of a request.
+    fn body(&mut self, len: usize) -> io::Result<Vec<u8>> {
+        let until = Instant::now() + BODY_TIME;
+        while self.input.len() < len {
+            self.more(until)?;
+        }
+        let more = self.input.split_off(len);
+        Ok(std::mem::replace(&mut self.input, more))
+    }
+    /// Answers an agent.
+    fn agent(&mut self, door: &mcp::Door, r: &Request) -> io::Result<Answer> {
+        let web = self.web.clone();
+        let from = mcp::From { addr: self.sock.peer_addr()?.to_string(), client: self.from, server: self.sock.local_addr()?.ip().to_canonical() };
+        let no = if r.path != "/mcp" {
+            refuse("404 Not Found", "Agents connect to /mcp.")
+        } else if !r.own() {
+            refuse("403 Forbidden", "Websites can't connect to this server.")
+        } else if !r.post {
+            let mut a = refuse("405 Method Not Allowed", "Agents send their requests with POST.");
+            a.more = "Allow: POST\r\n".into();
+            a
+        } else {
+            match door.enter(&web.srv, r, &from) {
+                Err(a) => a,
+                Ok(_) if r.len > mcp::MAX_BODY => refuse("413 Content Too Large", "This is larger than the server takes."),
+                Ok(_) if !r.kind.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json") => refuse("415 Unsupported Media Type", "Send application/json."),
+                Ok(a) => {
+                    let body = self.body(r.len)?;
+                    self.last = r.last;
+                    return Ok(mcp::answer(door, &web.srv, &a, r, &from, &body));
+                }
+            }
+        };
+        // whoever still sends when the connection ends may never read why
+        if r.len <= mcp::MAX_WASTE {
+            self.body(r.len)?;
+        }
+        Ok(no)
+    }
+}
+impl Request {
+    /// Browsers say which page sends a request: it has to be one of ours.
+    fn own(&self) -> bool {
+        self.origin.as_ref().is_none_or(|o| o.split_once("://").is_some_and(|(_, h)| h.eq_ignore_ascii_case(&self.host))) && matches!(&self.site[..], "" | "same-origin")
     }
 }
 /// Takes the head of a request apart. None: something in it is wrong, or means more than we know.
@@ -356,8 +421,8 @@ fn read(head: &str) -> Option<Request> {
     if first.next().is_some() || !matches!(version, "HTTP/1.1" | "HTTP/1.0") || !path.starts_with('/') || path.bytes().any(|c| c <= b' ' || c > b'~') {
         return None;
     }
-    let mut r = Request { path: path.split('?').next()?.into(), post: method == "POST", last: version == "HTTP/1.0", ..Default::default() };
-    if !matches!(method, "GET" | "POST") {
+    let mut r = Request { path: path.split('?').next()?.into(), post: method == "POST", delete: method == "DELETE", last: version == "HTTP/1.0", ..Default::default() };
+    if !matches!(method, "GET" | "POST" | "DELETE") {
         return None;
     }
     let (mut hosts, mut lens) = (0, 0);
@@ -383,6 +448,11 @@ fn read(head: &str) -> Option<Request> {
             "content-type" => r.kind = v.into(),
             "cookie" => r.cookie = v.into(),
             "if-none-match" => r.tag = v.into(),
+            "authorization" => r.auth = v.into(),
+            "user-agent" => r.agent = v.into(),
+            "mcp-protocol-version" => r.version = Some(v.into()),
+            "mcp-method" => r.method = Some(v.into()),
+            "mcp-name" => r.name = Some(v.into()),
             "connection" => r.last |= v.to_ascii_lowercase().contains("close"),
             // (what another server sends on one connection may come from many people)
             "forwarded" | "x-forwarded-for" | "x-real-ip" | "x-forwarded-host" | "via" => (r.passed, r.last) = (true, true),
@@ -415,7 +485,7 @@ fn file(r: &Request) -> Answer {
 fn key(u: &User) -> Vec<u8> {
     auth::Mech::ALL.into_iter().filter_map(|m| u.cred(m)).flat_map(|c| c.stored.clone()).collect()
 }
-type Known = ((String, String), [u8; 16]);
+pub type Known = ((String, String), [u8; 16]);
 impl Web {
     /// Browsers send cookies to every port of a machine, so each server needs a name of its own.
     fn cookie(&self) -> String {
@@ -500,6 +570,10 @@ impl Ask<'_> {
                         o.str("version", env!("CARGO_PKG_VERSION"));
                         o.i32("port", srv.port as i32);
                         o.bool("tls", srv.tls.is_some());
+                        if let Some(at) = self.web.agents_at {
+                            o.str("agentsAt", &at.ip().to_string());
+                            o.i32("agentsPort", at.port() as i32);
+                        }
                         if let Some(r) = &srv.repl {
                             o.str("set", &r.name);
                         }
@@ -549,6 +623,19 @@ impl Ask<'_> {
             "/api/past" => own("serverStatus", recent::past),
             // what others ran shows the values they looked for, as the list of running operations does
             "/api/slow" => own("inprog", recent::slow),
+            "/api/agents" => {
+                let by = self.user.as_ref().map_or("", |u| &u.0.0);
+                reply(|o| {
+                    let at = o.len();
+                    match agents::manage(srv, &mut self.session(), by, body, o) {
+                        Ok(()) => o.f64("ok", 1.0),
+                        Err(e) => {
+                            o.truncate(at);
+                            crate::cmd::write_error(&e, o);
+                        }
+                    }
+                })
+            }
             "/api/limit" => own("setParameter", recent::set_limit),
             "/api/signout" => {
                 if let Some(t) = r.cookie.split(';').find_map(|c| c.trim().strip_prefix(&self.web.cookie()[..])?.strip_prefix('=')) {
@@ -562,7 +649,7 @@ impl Ask<'_> {
         }
     }
     fn session(&self) -> Session {
-        session(&self.web.srv, &self.addr, self.from, self.server, self.user.as_ref())
+        session(&self.web.srv, DASHBOARD, &self.addr, self.from, self.server, self.user.as_ref())
     }
     fn sign_in(&self, body: &[u8]) -> Answer {
         let srv = &self.web.srv;
@@ -578,7 +665,7 @@ impl Ask<'_> {
         // (this takes some milliseconds, and nothing may be locked meanwhile)
         let holds = check.holds(pw);
         let Ok(cat) = srv.db.catalog() else { return wrong() };
-        let mut sess = session(srv, &self.addr, self.from, self.server, None);
+        let mut sess = session(srv, DASHBOARD, &self.addr, self.from, self.server, None);
         let known = holds && auth::signed_in(&cat, &mut sess, (user.into(), db.into())).is_ok();
         status::signed_in(check.mech.name(), false, Some(known));
         let Some(u) = cat.users.iter().find(|u| known && sess.ids == [u.id]) else { return wrong() };
@@ -596,17 +683,16 @@ impl Ask<'_> {
         a
     }
 }
-fn session(srv: &Server, addr: &str, client: IpAddr, server: IpAddr, user: Option<&Known>) -> Session {
-    static ABOUT: OnceLock<Vec<u8>> = OnceLock::new();
-    let about = ABOUT.get_or_init(|| {
-        crate::oplog::doc(|o| {
-            let a = o.begin_el(DOC, b"application");
-            o.str("name", "KalkiDB dashboard");
-            o.end(a);
-        })
+const DASHBOARD: &str = "KalkiDB dashboard";
+/// A session as if this user had signed in, for a program of this name.
+pub fn session(srv: &Server, name: &str, addr: &str, client: IpAddr, server: IpAddr, user: Option<&Known>) -> Session {
+    let about = crate::oplog::doc(|o| {
+        let a = o.begin_el(DOC, b"application");
+        o.str("name", name);
+        o.end(a);
     });
     let who = Arc::new(Who { addr: addr.into(), about: Default::default() });
-    srv.introduce(&who, about);
+    srv.introduce(&who, &about);
     Session {
         id: 0,
         packs: vec![],
@@ -633,7 +719,7 @@ fn session(srv: &Server, addr: &str, client: IpAddr, server: IpAddr, user: Optio
     }
 }
 /// Runs a command to its end, as an event loop and the pool would together. None: it breaks the protocol.
-fn run(srv: &Server, sess: &mut Session, stats: &status::Stats, body: &[u8]) -> Option<Vec<u8>> {
+pub fn run(srv: &Server, sess: &mut Session, stats: &status::Stats, body: &[u8]) -> Option<Vec<u8>> {
     const HEAD: usize = 21;
     let mut m = vec![0; HEAD];
     m[..4].copy_from_slice(&((HEAD + body.len()) as u32).to_le_bytes());
@@ -691,7 +777,7 @@ pub fn make_root(srv: &Server, name: &str, pw: &str) -> Res<()> {
         o.str("$db", "admin");
     });
     let here = IpAddr::from([127, 0, 0, 1]);
-    let mut sess = session(srv, "127.0.0.1:0", here, here, None);
+    let mut sess = session(srv, DASHBOARD, "127.0.0.1:0", here, here, None);
     sess.local = true;
     let stats = srv.thread_stats();
     let o = run(srv, &mut sess, &stats, &body);

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 /// and out; microseconds of processor time. After these, what is no sum: connections, and kilobytes of own memory.
 const N: usize = 16;
 const SUMS: usize = 14;
-type Values = [f64; N];
+pub type Values = [f64; N];
 fn values(srv: &Server) -> Values {
     let n = |what| status::count(srv, what) as f64;
     // SAFETY: a plain query into a zeroed record.
@@ -74,10 +74,14 @@ pub fn forked() {
     crate::embed::renew(&PAST, None);
     crate::embed::renew(&SLOW, VecDeque::new());
 }
-/// Starts keeping both. The rings have their full size at once, but the system gives them memory only as they fill.
+/// Starts keeping both, unless that has been done. The rings have their full size at once, but the system gives them memory only as they fill.
 pub fn start(srv: &Server) {
+    let mut p = PAST.lock().unwrap();
+    if p.is_some() {
+        return;
+    }
     let kept = STEPS.map(|s| VecDeque::with_capacity(s.1));
-    *PAST.lock().unwrap() = Some(Past { last: (Instant::now(), values(srv)), kept });
+    *p = Some(Past { last: (Instant::now(), values(srv)), kept });
 }
 /// Called every second or so: notes the counters when it is time.
 pub fn tick(srv: &Server) {
@@ -105,6 +109,15 @@ pub fn tick(srv: &Server) {
         short.iter().skip(short.len() - 12.min(short.len())).for_each(|x| (0..N).for_each(|i| mean[i] += x[i] / 12.0));
         add(&mut p.kept[1], STEPS[1].1, mean);
     }
+}
+/// The mean of each value over the last seconds, or as many as are known, and how many those are.
+pub fn lately(secs: u64) -> Option<(u64, Values)> {
+    let p = PAST.lock().unwrap();
+    let all = &p.as_ref()?.kept[0];
+    let n = all.len().min((secs / STEPS[0].0) as usize);
+    let mut mean = [0.0; N];
+    all.iter().rev().take(n).for_each(|x| (0..N).for_each(|i| mean[i] += x[i] as f64 / n as f64));
+    (n > 0).then_some((n as u64 * STEPS[0].0, mean))
 }
 static COUNT: AtomicU64 = AtomicU64::new(0);
 /// The points of an hour, or of a day with {day: true}: 32-bit fractions, N for each point, the newest last.

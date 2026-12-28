@@ -1456,7 +1456,23 @@ impl<'a> Cx<'a> {
         expr::set_roles(self.sess.roles.clone());
         Ok(())
     }
+    /// Nobody but the server itself changes the trail of what agents did, and only who may see agents reads it.
+    fn trail(&self, on: &On, act: &str) -> bool {
+        let On::Ns(db, coll) = on else { return true };
+        !crate::changes::is_trail(db, coll) || self.own_server() || matches!(act, "find" | "listIndexes" | "collStats" | "indexStats" | "validate") && self.may(&On::Db("$external"), "viewUser")
+    }
+    fn own_server(&self) -> bool {
+        !self.srv.auth || self.sess.ids.iter().any(auth::is_member)
+    }
+    /// For what reaches a collection by another way than its name.
+    pub fn untouched(&mut self, ns: &str) -> Res<()> {
+        let on = ns.split_once('.').filter(|(db, coll)| crate::changes::is_trail(db, coll) && !self.own_server());
+        on.map_or(Ok(()), |(db, coll)| self.need(On::Ns(db, coll), "update"))
+    }
     pub fn may(&self, on: &On, act: &str) -> bool {
+        if !self.trail(on, act) {
+            return false;
+        }
         !self.srv.auth || rights::action(act).is_some_and(|a| rights::allows(&self.sess.privs, on, a)) || users::nobody(self) && matches!(act, "grantRole" | "listDatabases" | "replSetConfigure" | "replSetGetStatus")
     }
     /// The roles given to the signed-in users.
