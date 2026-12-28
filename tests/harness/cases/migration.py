@@ -170,6 +170,12 @@ case(SENT, "old measurements of a time series leave with their bucket", {}); CAS
 def meet(x):
     """Drivers name themselves in a connection's first hello. That must work while other connections make collections."""
     stop, bad = threading.Event(), []
+    def kept(f):   # an error in a thread would only be printed, and the case would pass
+        def run(*a):
+            try: f(*a)
+            except Exception as e: bad.append(f"{type(e).__name__}: {e}")
+        return run
+    @kept
     def ddl(n):
         w = Wire(x.port)
         while not stop.is_set():
@@ -178,6 +184,7 @@ def meet(x):
     makers = [threading.Thread(target=ddl, args=(n,)) for n in range(3)]
     for t in makers: t.start()
     hello = {"hello": 1, "saslSupportedMechs": "admin.nobody", "client": {"driver": {"name": "test", "version": "1"}, "os": {"type": "Linux"}}, "$db": "admin"}
+    @kept
     def join():
         for _ in range(250):
             w = Wire(x.port); r = w.run(hello); w.close()
