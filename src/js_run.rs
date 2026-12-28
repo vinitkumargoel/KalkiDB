@@ -361,6 +361,10 @@ impl<'a> Js<'a> {
         Ok(())
     }
     pub fn define_accessor(&mut self, o: Id, k: Key, f: Val, getter: bool, flags: u8) -> R<()> {
+        // the items of an array are plain values: the pair that holds the functions would be read back as the item
+        if matches!(self.o(o).kind, Kind::Array(_)) && k.as_index().is_some() {
+            return self.type_error("can't define an accessor on an array index");
+        }
         let old = self.own(o, k)?.filter(|p| p.flags & ACC != 0).and_then(|p| if let Obj(x) = p.val { Some(x) } else { None });
         let (mut g, mut s) = match old.map(|x| &self.o(x).kind) {
             Some(Kind::Pair(g, s)) => (*g, *s),
