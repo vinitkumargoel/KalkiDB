@@ -2150,7 +2150,7 @@ fn set_profile(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         // made here, because a command being recorded may run on a thread that must not make it
         let ns = format!("{}.system.profile", cx.db);
-        if level > 0 && cx.srv.db.coll(&ns)?.is_none() {
+        if (1..=2).contains(&level) && cx.srv.db.coll(&ns)?.is_none() {
             cx.srv.db.create(&ns, Options { capped: Some((1 << 20, 0)), ..Default::default() })?;
         }
         let mut all = cx.srv.db.profiles.write().unwrap();
