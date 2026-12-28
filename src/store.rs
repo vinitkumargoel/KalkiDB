@@ -850,6 +850,8 @@ impl Db {
             }
         }
         db.show(&db.cat.read(None).unwrap());
+        // what reading the log took is free by now, and lies in small pieces that the allocator would keep
+        crate::net::trim();
         Ok(Arc::new(db))
     }
     /// The catalog, for commands.
@@ -1258,15 +1260,17 @@ impl Lost {
 /// replaces it, and with data larger than memory each of those is another place on the disk.
 #[derive(Default)]
 struct Sizes(Vec<Option<Box<SizePage>>>);
+/// Record ids in one of its pages. Every collection has a page until all of the log is read, those dropped long ago too.
+const SIZES: usize = 64;
 struct SizePage {
     used: u32,
     /// 25 bits for the document, 7 for what the record has besides it, in steps of 8 bytes. 0: there is none, or it does not fit.
-    v: [u32; 1024],
+    v: [u32; SIZES],
 }
 impl Sizes {
     /// Notes the sizes of a document, or that it is gone, and returns those from before if they are known.
     fn set(&mut self, rid: u32, new: Option<(usize, u64)>) -> Option<(usize, u64)> {
-        let (page, i) = (rid as usize / 1024, rid as usize % 1024);
+        let (page, i) = (rid as usize / SIZES, rid as usize % SIZES);
         let x = new.map_or(0, |(len, size)| {
             let more = (size - crate::log::rec_size(len)) / 8;
             if len < 1 << 25 && more < 1 << 7 { (len as u32) << 7 | more as u32 } else { 0 }
@@ -1280,7 +1284,7 @@ impl Sizes {
         if x == 0 && self.0[page].is_none() {
             return None;
         }
-        let p = self.0[page].get_or_insert_with(|| Box::new(SizePage { used: 0, v: [0; 1024] }));
+        let p = self.0[page].get_or_insert_with(|| Box::new(SizePage { used: 0, v: [0; SIZES] }));
         let old = std::mem::replace(&mut p.v[i], x);
         p.used = p.used + (x != 0) as u32 - (old != 0) as u32;
         if p.used == 0 {
