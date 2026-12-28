@@ -1255,7 +1255,7 @@ fn lengthy(m: &M) -> bool {
     let n = std::cell::Cell::new(0);
     m.any(&|m| {
         n.set(n.get() + if let M::Path(_, P::In(v, _)) = m { 1 + v.len() / 20 } else { 1 });
-        n.get() > 60
+        n.get() > 30
     })
 }
 /// Has no document of the collection an array on these paths, as some index surely tells?

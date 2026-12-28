@@ -1,6 +1,6 @@
 """$setWindowFields and $limit: with an index that has the partitions and their order, only the first rows are read. Random ones must
 give what they give without the index, which reads and sorts all, errors too, also beside writers. So must "$lookup, $set to the first
-that it found, $sort, $limit". With a second port, an older build must give the very same.
+that it found, $sort, $limit", where rows that tie must keep their order too. With a second port, an older build must give the very same.
 python3 tests/windowpage.py <port> <seconds> <seed> [<port of an older build>]"""
 import datetime, random, re, sys, threading, time
 import pymongo
@@ -68,7 +68,7 @@ def joined():
     name = R.choice(["a", "a", "z", "dt", "a.k"])
     p += [{R.choice(["$set", "$set", "$set", "$project"]): R.choice([{name: one("a")}, {name: one("a")}, {name: one("a"), "b": one("b")}, {"dt": 1, name + "1": one("a")}])}]
     if R.random() < 0.3: p += [{"$unset": "x"}]
-    return p + [{"$sort": R.choice([{"dt": 1, "_id": 1}, {"dt": -1, "_id": 1}, {"dt": -1, "_id": -1}, {"_id": -1}, {"a": 1, "_id": 1}])}] + R.choice([[{"$limit": 3}], [{"$skip": 2}, {"$limit": 5}], []])
+    return p + [{"$sort": R.choice([{"dt": 1}, {"dt": -1}, {"dt": -1}, {"x": -1}, {"dt": 1, "_id": 1}, {"dt": -1, "_id": 1}, {"dt": -1, "_id": -1}, {"_id": -1}, {"a": 1, "_id": 1}])}] + R.choice([[{"$limit": 3}], [{"$skip": 2}, {"$limit": 5}], []])
 
 
 def answer(t, p, o={}):
@@ -126,6 +126,17 @@ def main():
     for p in ([W(a={"$documentNumber": {}})] + ten, [W(a={"$sum": "$x", "window": {"documents": ["unbounded", "current"]}}, b={"$shift": {"output": "$x", "by": 1}})] + ten, [{"$match": {"u": {"$gte": 4}}}, W(a={"$rank": {}})] + ten,
               [{"$lookup": {"from": "o", "localField": "x", "foreignField": "_id", "as": "o"}}, {"$set": {"o": {"$first": "$o"}}}, {"$sort": {"dt": -1}}] + ten):
         if read(p) > 300: bad += print("READS", read(p), "documents for ten rows:", p) or 1
+    # a filter that leaves out nearly all documents: the index is given up, and all are read in their own order, which a disk likes better
+    t.insert_many([{"_id": i, "u": i % 10, "dt": i, "x": i % 7} for i in range(20000, 80000)])
+    joins = [{"$lookup": {"from": "o", "localField": "x", "foreignField": "_id", "as": "o"}}, {"$set": {"o": {"$first": "$o"}}}, {"$sort": {"dt": -1}}] + ten
+    for p in ([W(a={"$documentNumber": {}})] + ten, joins):
+        x = str(us[name].command("explain", {"aggregate": "t", "pipeline": [{"$match": {"_id": {"$mod": [30000, 6]}}}] + p, "cursor": {}}, verbosity="executionStats"))
+        if (n := int(re.search(r"'totalKeysExamined': (\d+)", x)[1])) > 100: bad += print("WENT ON for", n, "keys:", p) or 1
+    # an error in a document that is not on the page
+    t.update_one({"_id": 9}, {"$set": {"x": 0}})
+    for p in ([{"$match": {"$expr": {"$gt": [{"$divide": [6, "$x"]}, 0]}}}, W(a={"$documentNumber": {}})] + ten, [{"$match": {"$expr": {"$gt": [{"$divide": [6, {"$subtract": ["$_id", 9]}]}, -9]}}}] + joins):
+        if (a := answer(t, p)) != (b := answer(t, p, NATURAL)): bad += print("ERRORS", p, str(a)[:200], str(b)[:200]) or 1
+    t.delete_many({"_id": {"$gte": 20000}})
     # beside writers the rows of a partition are numbered from its first document
     stop, wrong = time.time() + seconds * 0.2, []
     def write(k):
