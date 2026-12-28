@@ -116,6 +116,7 @@ class Pieces:
         """Moves, splits or joins a random piece."""
         c = self.rs.routers[R.randrange(2)].client()
         name = R.choice(list(NAMES))
+        kind, k = "read", {}   # for the report, if the pieces cannot even be read
         try:
             all_ = list(c.config.chunks.find({"uuid": c.config.collections.find_one({"_id": name})["uuid"]}).sort("min", 1))
             k = R.choice(all_)
@@ -132,7 +133,7 @@ class Pieces:
             self.count[kind] += 1
         except PyMongoError as e:
             if getattr(e, "code", None) not in RACES | (load.TROUBLE if self.dying else set()):
-                self.bad.append(f"{kind} of a piece of {name}, {k['min']} to {k['max']}: {e!r}"[:300])
+                self.bad.append(f"{kind} of a piece of {name}, {k.get('min')} to {k.get('max')}: {e!r}"[:300])
                 return
             self.count["no change"] += 1
 
