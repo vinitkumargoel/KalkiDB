@@ -53,8 +53,8 @@ def nothing_and_null(c, t):
 
 @rule()
 def the_second_query(c, t):
-    fill(t, 50000, lambda i: {"_id": i, "a": i % 50, "b": i, "c": i % 9, "d": i})
-    for q in [lambda: t.count_documents({"a": 1}), lambda: list(t.find().sort("b", 1).limit(3)), lambda: t.distinct("c"), lambda: list(t.aggregate([{"$group": {"_id": None, "n": {"$sum": "$d"}}}]))]:
+    fill(t, 50000, lambda i: {"_id": i, "a": i % 50, "b": i, "c": i % 9, "d": i, "e": i})
+    for q in [lambda: t.count_documents({"a": 1}), lambda: list(t.find().sort("b", 1).limit(3)), lambda: t.distinct("c"), lambda: list(t.aggregate([{"$group": {"_id": None, "n": {"$sum": "$d"}}}])), lambda: list(t.aggregate([{"$match": {"e": 1}}, {"$group": {"_id": None, "n": {"$push": "$$ROOT"}}}]))]:
         before = status(c)["columnBytes"]; q(); once = status(c)["columnBytes"]; q(); twice = status(c)["columnBytes"]
         assert once == before < twice, (before, once, twice)
 
@@ -115,6 +115,21 @@ def never_slower_than_documents(c, t):
               [{"$match": {"s": {"$in": ["name 1", "name 7"]}}}, {"$project": {"g": 1}}, {"$unwind": "$g"}, {"$group": {"_id": "$g", "n": {"$sum": 1}}}]]:
         first, later = best(p, 1)[0], min(best(p, 6)[3:])
         print(f"  {first * 1000:.0f} ms by documents, {later * 1000:.0f} ms later"); assert later < first * 1.3 + 0.01
+
+@rule()
+def batches_take_as_long(c, t):
+    fill(t, 200000, lambda i: {"_id": i, "s": f"some name {i % 50000} here"})
+    for q in [{"s": {"$regex": "name .*[02468] h"}}, {"s": {"$gt": "some name 3"}}]:
+        l = []
+        for _ in range(6): a = time.time(); sum(1 for _ in t.find(q, batch_size=1000)); l.append(time.time() - a)
+        print(f"  {l[0] * 1000:.0f} ms by documents, {min(l[3:]) * 1000:.0f} ms later"); assert min(l[3:]) < l[0] * 1.3 + 0.01
+
+@rule()
+def index_keys_count_once(c, t):
+    fill(t, 100000, lambda i: {"_id": i, "h": i % 1000, "g": i % 5, "x": i}); t.create_index("h")
+    p = [{"$match": {"h": {"$gte": 500}}}, {"$group": {"_id": "$g", "n": {"$sum": "$x"}}}]
+    e = t.database.command("explain", {"aggregate": "c", "pipeline": p, "cursor": {}}, verbosity="executionStats")
+    n = e["stages"][0]["$cursor"]["executionStats"]["totalKeysExamined"] if "stages" in e else e["executionStats"]["totalKeysExamined"]; assert n <= 50001, n
 
 @rule()
 def explain_counts_the_same(c, t):

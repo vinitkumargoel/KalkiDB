@@ -1410,6 +1410,7 @@ fn together(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<Option<Crew>
     let (db, cursor) = (env.db, cu.again());
     let (deadline, flags) = (env.run.deadline, env.run.killed.iter().chain(&env.run.gone).cloned().collect::<Vec<_>>());
     // that this command reads the collection is noted once, not by each helper
+    cu.aid(env.db, env.run)?;
     let columned = env.run.columned;
     let reader = || {
         let mut pipe = Pipe { few: few.clone(), ..Pipe::new(stages.clone()) };
@@ -1474,6 +1475,9 @@ fn together(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<Option<Crew>
 fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
     let Some(Op { s: Stage::Group(key, accs), w: Work::Groups(g), mem, .. }) = pipe.ops.first_mut() else { return Ok(()) };
     let Some(mut names) = gather::fields(key, accs).filter(|_| g.list.is_empty() && env.run.view.is_none() && !crate::cols::parted(&cu.q.filter)) else { return Ok(()) };
+    if crate::cols::off() {
+        return Ok(());
+    }
     let (docs, keys) = (env.run.docs, env.run.keys);
     // where an index is left aside, documents come in another order: not for $first or $push
     let any_order = accs.iter().all(|a| matches!(a.op, crate::acc::Op::Sum | crate::acc::Op::Avg | crate::acc::Op::Min | crate::acc::Op::Max));
@@ -1489,6 +1493,7 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
         crate::cols::fields(&cu.q.filter, &mut names);
         // an index reads fewer documents
         let instead = if scan { None } else { cu.tally(env.run)?.map(|n| n as usize) };
+        env.run.keys = keys;
         if !crate::cols::prepare(&cu.c, &env.db.log, &names, true, instead, env.run)? {
             return Ok(());
         }

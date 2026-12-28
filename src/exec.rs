@@ -382,6 +382,8 @@ struct Picked {
     passed: u32,
     /// All documents in this part.
     docs: u32,
+    /// How often the next part is twice as long: whoever wants few documents should not have to wait for a long one.
+    more: u8,
     /// What is known of the filter.
     told: cols::Told,
 }
@@ -400,7 +402,9 @@ impl Scan {
                 None => std::mem::take(&mut self.before),
             };
         }
-        self.picked = Picked::default();
+        // what is known of the filter stays
+        let told = std::mem::take(&mut self.picked.told);
+        self.picked = Picked { told, ..Picked::default() };
     }
     fn new(a: Access, q: &Query) -> Scan {
         let seen = match &a {
@@ -713,7 +717,9 @@ impl Scan {
                         *at = At::default();
                         continue;
                     }
-                    let part = if *back { rest.end.saturating_sub(cols::REGION).max(rest.start)..rest.end } else { rest.start..rest.end.min(rest.start + cols::REGION) };
+                    let most = (cols::REGION / 64 << p.more).min(cols::REGION);
+                    p.more = (p.more + 1).min(6);
+                    let part = if *back { rest.end.saturating_sub(most).max(rest.start)..rest.end } else { rest.start..rest.end.min(rest.start + most) };
                     let names: Vec<&str> = self.picks.iter().flatten().map(|p| &p[..]).collect();
                     let view = d.cols.view(d, log, &names);
                     let Some(pick) = view.as_ref().map(|s| Pick::new(s, d, log, m, &mut p.told)).transpose()?.flatten().filter(|p| p.rows() >= part.end) else {
@@ -1898,9 +1904,8 @@ impl Cursor {
         }
         let at = if from == 0 { At::default() } else { At { begun: true, rid: from as u32 - 1, ..At::default() } };
         (self.scan.at, self.scan.end, self.scan.branch, self.scan.done, self.done) = (at, to, 0, false, false);
-        // what is known of the filter stays
-        let told = std::mem::take(&mut self.scan.picked.told);
-        self.scan.picked = Picked { told, ..Picked::default() };
+        self.scan.picked.list.clear();
+        self.scan.settle();
         Ok(true)
     }
     /// Stays open at the end, for the documents that come later. An empty collection has no end to wait at.
@@ -1985,7 +1990,7 @@ impl Cursor {
         self.scan.leap.is_some()
     }
     /// Has columns made for the fields of its filter, if it is going to read a whole collection for it.
-    fn aid(&mut self, db: &Db, run: &mut Run) -> Res<()> {
+    pub fn aid(&mut self, db: &Db, run: &mut Run) -> Res<()> {
         if self.aided {
             return Ok(());
         }

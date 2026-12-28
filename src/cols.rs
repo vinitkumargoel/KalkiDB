@@ -212,7 +212,7 @@ impl Dict {
             let el = |c: usize| self.el(c as u16);
             let mut by: Vec<usize> = (FIRST..self.vals.len()).filter(|c| !el(*c).is_nullish()).collect();
             by.sort_by(|a, b| el(*a).cmp(&el(*b)));
-            let mut o = Order { of: vec![0; self.vals.len()], equals: false, odd: self.vals.iter().any(|v| matches!(v.0, ARRAY | MINKEY)) };
+            let mut o = Order { of: vec![0; self.vals.len()], equals: false, odd: self.vals.iter().any(|v| matches!(v.0, ARRAY | MINKEY | UNDEF)) };
             for (k, c) in by.iter().enumerate() {
                 let same = k > 0 && el(by[k - 1]).cmp(&el(*c)).is_eq();
                 o.equals |= same;
@@ -708,6 +708,10 @@ impl Columns {
         }
         None
     }
+}
+/// Were they turned off?
+pub fn off() -> bool {
+    held().1 == 0
 }
 /// Can these paths have columns? Names that are numbers may be places in arrays.
 fn plain(p: &str) -> bool {
@@ -1637,6 +1641,52 @@ mod tests {
             let x = some(|r| [r as f64 % 7.0 - 3.0, f64::NAN, -0.0, f64::INFINITY, -f64::INFINITY][r as usize / 9 % 5].to_bits());
             let (lo, hi) = (f64::from_bits(x[1]), f64::from_bits(x[2]));
             assert_eq!(simd::real(&x, lo, hi), (0..64).fold(0, |m, i| m | bit(i, lo <= f64::from_bits(x[i]) && f64::from_bits(x[i]) <= hi)));
+        }
+    }
+    /// Values of every type have the places that they have when documents are sorted, or it is known that they may not.
+    #[test]
+    fn values_have_the_order_of_a_sort() {
+        let text = |t: u8, s: &str| V { t, b: [&(s.len() as u32 + 1).to_le_bytes()[..], s.as_bytes(), b"\0"].concat().into() };
+        let mut all = vec![
+            V::null(),
+            V::i32(-3),
+            V::i64(-3),
+            V::f64(-3.0),
+            V::f64(f64::NAN),
+            V::f64(0.0),
+            V::f64(-0.0),
+            V::i64(1 << 53 | 1),
+            V::f64((1u64 << 53) as f64),
+            V::f64(f64::INFINITY),
+            V::date(-5),
+            V::date(7),
+            V::bool(false),
+            V::bool(true),
+        ];
+        all.extend(["", "a", "B", "b", "ab"].iter().flat_map(|s| [text(STR, s), text(SYMBOL, s), text(CODE, s)]));
+        all.extend([(MAXKEY, 0, 0), (TS, 8, 1), (TS, 8, 200), (OID, 12, 0), (OID, 12, 9), (DEC, 16, 0), (REGEX, 2, 0)].map(|(t, n, x)| V { t, b: vec![x; n].into() }));
+        all.push(V { t: DOC, b: EMPTY.to_vec().into() });
+        all.push(V { t: BIN, b: vec![1, 0, 0, 0, 0, 9].into() });
+        let sort = |v: &V, down: bool| {
+            let (mut o, mut k) = (vec![], vec![]);
+            let d = o.begin();
+            if v.t != MISSING {
+                o.raw(v.t, "a".as_bytes(), &v.b);
+            }
+            o.end(d);
+            crate::exec::sort_key(&o, &[(Path::new("a"), down)], &mut k).unwrap();
+            k
+        };
+        for odd in [V::null(), V { t: MINKEY, b: vec![].into() }, V { t: UNDEF, b: vec![].into() }, V::array(vec![V::i32(1)])] {
+            let mut d = Dict::new();
+            all.iter().chain([&odd]).for_each(|v| _ = d.code(&v.el()));
+            let o = d.order();
+            assert_eq!(o.odd, odd.t != NULL);
+            let of = |c: usize| if c < FIRST { V::missing() } else { V::of(d.el(c as u16)).owned() };
+            for (a, b) in (1..d.vals.len()).flat_map(|a| (1..d.vals.len()).map(move |b| (a, b))).filter(|_| !o.odd) {
+                assert_eq!(o.of[a].cmp(&o.of[b]), sort(&of(a), false).cmp(&sort(&of(b), false)), "{:?} {:?}", d.vals[a], d.vals[b]);
+                assert_eq!(o.of[b].cmp(&o.of[a]), sort(&of(a), true).cmp(&sort(&of(b), true)), "{:?} {:?}", d.vals[a], d.vals[b]);
+            }
         }
     }
     /// Whatever comes into a column and in which order: it gives it back, or knows that it can't.
