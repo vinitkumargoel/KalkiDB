@@ -1712,8 +1712,76 @@ impl Cursor {
     pub fn tells(&self) -> bool {
         self.q.asks != 0 || self.q.filter.has_text()
     }
+    /// sort() where each range of an index has its documents in order: leaves a range as soon as the rest of it comes too late.
+    /// False: it is not so, and nothing was read.
+    fn sort_legs(&mut self, db: &Db, run: &mut Run) -> Res<bool> {
+        let top = self.q.limit.saturating_add(self.q.skip);
+        if self.q.limit <= 0 || top > plan::TRY {
+            return Ok(false);
+        }
+        let Cursor { scan, q, quick, c, ver, .. } = self;
+        let m = quick.as_ref().unwrap_or(&q.filter);
+        // the first ones so far, the last of them on top; equal ones by their record, as sort() has them
+        let mut first: std::collections::BinaryHeap<(Box<[u8]>, u32)> = Default::default();
+        let (mut k, mut same, mut begun) = (vec![], true, false);
+        let keys = std::mem::take(&mut scan.keys);
+        while !scan.done {
+            let d = c.look()?;
+            let [Access::Index { name, ranges, skip: 0, back, dedup: false, .. }] = &mut scan.access[..] else { break };
+            let ix = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name && i.done());
+            if !begun {
+                let Some(b) = ix.and_then(|i| plan::legs(i, ranges, &q.sort)) else { break };
+                (*back, begun) = (b, true);
+            }
+            // an array or a long key may have come since: then all is read
+            let orderly = ix.is_some_and(|i| !i.multikey && !i.cut);
+            same &= ver.replace(d.ver).is_none_or(|v| v == d.ver);
+            let looked = run.docs + run.keys;
+            loop {
+                let more = scan.step(c, &d, &db.log, m, run, &mut |rid, doc, _| {
+                    k.clear();
+                    sort_key(doc, &q.sort, &mut k)?;
+                    let last = first.peek().filter(|_| first.len() as i64 == top);
+                    if last.is_some_and(|l| k[..] > l.0[..]) {
+                        return Ok(!orderly);
+                    }
+                    // (a document that was changed meanwhile can be met again in another range)
+                    if last.is_some_and(|l| (&k[..], rid) >= (&l.0[..], l.1)) || !same && first.iter().any(|x| x.1 == rid) {
+                        return Ok(true);
+                    }
+                    if last.is_some() {
+                        first.pop();
+                    }
+                    first.push((k[..].into(), rid));
+                    Ok(true)
+                })?;
+                if more {
+                    break;
+                }
+                // on to the next range
+                (scan.at.n, scan.at.begun, scan.ahead) = (scan.at.n + 1, false, 4);
+                if (run.docs + run.keys - looked) as i64 >= CHUNK {
+                    break;
+                }
+            }
+            drop(d);
+            run.tick((run.docs + run.keys - looked) as i64)?;
+        }
+        scan.keys = keys;
+        if begun {
+            if !same {
+                *ver = None;
+            }
+            run.sorts += 1;
+            self.list = Some(first.into_sorted_vec().into_iter().map(|x| x.1).collect::<Vec<_>>().into_iter());
+        }
+        Ok(begun)
+    }
     /// With `lead`, documents come in the order of that many of the first fields, so that not all need to be looked at.
     fn sort(&mut self, db: &Db, run: &mut Run, lead: Option<usize>) -> Res<()> {
+        if lead.is_none() && self.sort_legs(db, run)? {
+            return Ok(());
+        }
         let tell = self.tells() && self.q.sort.iter().any(|(p, _)| p.s.starts_with('\0'));
         let top = if self.q.limit > 0 { self.q.limit.saturating_add(self.q.skip) as usize } else { usize::MAX };
         let mut v: Vec<(Box<[u8]>, u32)> = vec![];
