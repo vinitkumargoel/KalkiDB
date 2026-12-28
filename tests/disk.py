@@ -135,13 +135,20 @@ def damage():
         shutil.rmtree(data)
     print("damage: OK", N, "rounds", seen)
 
+V1 = os.path.exists("/sys/fs/cgroup/memory/tasks")   # version 1 and 2 of cgroups name the files differently
+def cgroup(mb):
+    """A group of processes that has this much memory: where its kind of groups is mounted, and its directory."""
+    top = "/sys/fs/cgroup/memory" if V1 else "/sys/fs/cgroup"; g = f"{top}/kalkidb-{port}"
+    os.makedirs(g, exist_ok=True); open(g + ("/memory.limit_in_bytes" if V1 else "/memory.max"), "w").write(str(mb << 20)); return top, g
+def inside(g): return ("sh", "-c", f'echo $$ > {g}/cgroup.procs; exec "$@"', "sh")
+
 def memory():
-    g = f"/sys/fs/cgroup/memory/kalkidb-{port}"; os.makedirs(g, exist_ok=True); open(g + "/memory.limit_in_bytes", "w").write(str(160 << 20))
-    p, c, why = start(root + "/mem", wrap=("sh", "-c", f'echo $$ > {g}/cgroup.procs; exec "$@"', "sh")); assert p, why
+    _, g = cgroup(160)
+    p, c, why = start(root + "/mem", wrap=inside(g)); assert p, why
     n, deaths = 0, 0; stats = {}
     def again():
         nonlocal p, c, deaths
-        deaths += 1; c.close(); p.wait(30); p, c, why = start(root + "/mem", wait=60, wrap=("sh", "-c", f'echo $$ > {g}/cgroup.procs; exec "$@"', "sh")); assert p, why
+        deaths += 1; c.close(); p.wait(30); p, c, why = start(root + "/mem", wait=60, wrap=inside(g)); assert p, why
     for b in range(400):
         c.db.c.insert_many([{"_id": n + i, "k": i, "s": os.urandom(2000).hex()} for i in range(1000)]); n += 1000
     heavy = {"sort": [{"$sort": {"s": 1}}, {"$limit": 200000}, {"$count": "n"}], "group": [{"$group": {"_id": "$s", "x": {"$push": "$$ROOT"}}}, {"$count": "n"}], "push": [{"$group": {"_id": None, "x": {"$push": "$s"}}}], "scan": [{"$match": {"s": {"$regex": "zz"}}}]}
@@ -152,13 +159,11 @@ def memory():
         except AutoReconnect: k = "killed by the system"; again()
         stats[f"{name} {k}"] = stats.get(f"{name} {k}", 0) + 1
         assert c.db.c.estimated_document_count() == n
-    assert c.db.c.count_documents({}) == n; print("memory: OK,", n, "documents,", deaths, "times out of memory,", stats, "peak MB", int(open(g + "/memory.max_usage_in_bytes").read()) >> 20); stop(p, c); time.sleep(.5); os.rmdir(g)
+    assert c.db.c.count_documents({}) == n; print("memory: OK,", n, "documents,", deaths, "times out of memory,", stats, "peak MB", int(open(g + ("/memory.max_usage_in_bytes" if V1 else "/memory.peak")).read()) >> 20); stop(p, c); time.sleep(.5); os.rmdir(g)
     no_panic("memory")
 def cold():
-    # the limit is what the server sees of its container; version 1 and 2 of cgroups name it differently
-    g = f"/sys/fs/cgroup/memory/kalkidb-{port}"; seen, name = ("/sys/fs/cgroup/memory", "/memory.limit_in_bytes") if os.path.exists("/sys/fs/cgroup/memory/tasks") else ("/sys/fs/cgroup", "/memory.max")
-    if seen == "/sys/fs/cgroup": g = f"/sys/fs/cgroup/kalkidb-{port}"
-    os.makedirs(g, exist_ok=True); open(g + name, "w").write(str(80 << 20)); data = root + "/cold"
+    # the limit is what the server sees of its container
+    seen, g = cgroup(80); data = root + "/cold"
     wrap = ("unshare", "-m", "sh", "-c", f'echo $$ > {g}/cgroup.procs; mount --bind {g} {seen}; exec "$@"', "sh")
     begin = lambda: start(data, wait=60, wrap=wrap)
     faults = lambda: int(open(f"/proc/{p.pid}/stat").read().rsplit(")", 1)[1].split()[9])
