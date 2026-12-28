@@ -317,7 +317,11 @@ struct Pipe {
     ops: Vec<Op>,
     out: Out,
     closed: bool,
+    /// The only fields of large documents that the stages read, and room for a document with just those.
+    few: Option<(Proj, Vec<u8>)>,
 }
+/// Smaller documents are copied whole as fast as in part.
+const LARGE: usize = 1 << 10;
 pub struct Env<'a> {
     pub srv: &'a Server,
     pub db: &'a Db,
@@ -400,8 +404,22 @@ impl Pipe {
         }
     }
     fn feed(&mut self, doc: &[u8], env: &mut Option<Env>) -> Res<bool> {
+        let mut saves = true;
+        let doc = match &mut self.few {
+            Some((p, small)) if !self.closed && doc.len() >= LARGE => {
+                small.clear();
+                let new = p.changes(doc, &M::True, small)?;
+                saves = new && small.len() < doc.len() / 2;
+                if new { small } else { doc }
+            }
+            _ => doc,
+        };
         if !self.closed && !feed(&mut self.ops, doc, &mut self.out, env)? {
             self.closed = true;
+        }
+        if !saves {
+            // the next ones will be much the same, and this was one copy more
+            self.few = None;
         }
         Ok(!self.closed)
     }
@@ -1386,12 +1404,12 @@ fn together(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<Option<Crew>
         return Ok(Some(crew));
     }
     let stages: Vec<Stage> = pipe.ops[..=at].iter().map(|o| o.s.clone()).collect();
-    let aside = stages.iter().any(Stage::aside);
+    let (aside, few) = (stages.iter().any(Stage::aside), pipe.few.clone());
     let (all, spare, stop) = (Listed::new(&accs), Mutex::new(vec![]), Arc::new(AtomicBool::new(false)));
     let (db, cursor) = (env.db, cu.again());
     let (deadline, flags) = (env.run.deadline, env.run.killed.iter().chain(&env.run.gone).cloned().collect::<Vec<_>>());
     let reader = || {
-        let mut pipe = Pipe::new(stages.clone());
+        let mut pipe = Pipe { few: few.clone(), ..Pipe::new(stages.clone()) };
         pipe.ops[at].w = Work::Part(Box::default(), all.clone());
         Reader { db, cu: cursor.again(), pipe, run: Run { deadline, killed: Some(stop.clone()), ..Run::default() }, aside, spare: &spare }
     };
@@ -1633,7 +1651,13 @@ impl Agg {
             q.nulls = true;
         }
         a.aside |= sorts(&stages);
+        // what `$meta` knows belongs to the document as it was read
+        let few = if q.asks == 0 { crate::optimize::few(&stages) } else { None };
         a.pipe = Pipe::new(stages);
+        // some need no copies
+        if a.pipe.ops.iter().find(|o| !matches!(o.s, Stage::Match(_) | Stage::Limit(_) | Stage::Skip(_))).is_some_and(|o| o.fast.is_none()) {
+            a.pipe.few = few.map(|p| (p, vec![]));
+        }
         // a few of many: the stage gets a random part of the collection in place of all of it
         if let Some(Op { s: Stage::Sample(k), .. }) = a.pipe.ops.first()
             && q.any_order()
