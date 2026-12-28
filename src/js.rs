@@ -493,6 +493,9 @@ fn write(js: &mut Js, name: &[u8], v: Val, was: Option<&El>, depth: usize, o: &m
             o.raw(DATE, name, &ms.to_le_bytes());
         }
         Kind::Regex(r) => {
+            if r.src.contains('\0') {
+                return cannot(16985, "JavaScript regular expression contains a null char which is not allowed in BSON. ".into());
+            }
             let flags: String = r.flags.chars().filter(|c| "imsu".contains(*c)).collect();
             let b = format!("{}\0{flags}\0", r.src);
             o.raw(REGEX, name, b.as_bytes());
