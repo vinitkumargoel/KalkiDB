@@ -3,7 +3,7 @@
 use crate::agg::{Key, Lookup, Stage};
 use crate::bson::*;
 use crate::collation;
-use crate::expr::Ex;
+use crate::expr::{Ex, SortSpec};
 use crate::logic::Rel;
 use crate::project::Proj;
 use crate::query::{M, P, Path, seg_index};
@@ -19,8 +19,8 @@ pub fn optimize(v: &mut Vec<Stage>) {
     for i in 1..v.len() {
         let mut i = i;
         while let [rest @ .., Stage::Unwind { path, index, .. }, Stage::Sort(by)] = &v[..=i]
-            && !matches!(rest, [.., Stage::Lookup(l)] if l.to == *path) // those two are one stage in MongoDB
-            && !by.iter().any(|(p, _)| p.s.starts_with('\0') || placed(p) || meet(&p.s, &path.s) || index.as_ref().is_some_and(|x| head(&p.s) == head(&x.s)))
+            && !matches!(rest, [.., Stage::Lookup(l)] if l.to == *path) // those two are one stage in MongoDB, see order_after_joins
+            && passes_unwind(by, path, index)
         {
             v.swap(i - 1, i);
             i -= 1;
@@ -62,6 +62,61 @@ pub fn optimize(v: &mut Vec<Stage>) {
     }
     unneeded(v);
     narrow(v);
+}
+/// May this order be made before the $unwind? Documents made of the same one stay together then, as it finds the same in each.
+fn passes_unwind(by: &SortSpec, path: &Path, index: &Option<Path>) -> bool {
+    !by.iter().any(|(p, _)| p.s.starts_with('\0') || placed(p) || meet(&p.s, &path.s) || index.as_ref().is_some_and(|x| head(&p.s) == head(&x.s)))
+}
+/// The order that a $limit takes the first documents of, and how many joins, some with the $unwind of what they add, stand before
+/// it and nothing else. Made first by an index, only what the $limit wants is joined. MongoDB joins first, so nothing may be able
+/// to fail that would then be done for fewer documents, or for more.
+pub fn order_after_joins(v: &[Stage]) -> Option<(usize, &SortSpec)> {
+    let at = v.iter().position(|s| matches!(s, Stage::Sort(_)))?;
+    let Stage::Sort(by) = &v[at] else { return None };
+    // two arrays cannot be sorted by, also in a document that a join drops; an _id is none
+    let single = by.iter().filter(|(p, _)| p.s != "_id").count() <= 1;
+    if !single || !matches!(v[at + 1..], [Stage::Limit(_), ..] | [Stage::Skip(_), Stage::Limit(_), ..]) {
+        return None;
+    }
+    let (mut i, mut joined) = (at, false);
+    while i > 0 {
+        i -= match &v[..i] {
+            [.., Stage::Lookup(l), Stage::Unwind { path, index, .. }] if l.to == *path && passes_unwind(by, path, index) && passes_lookup(by, l) => {
+                joined = true;
+                2
+            }
+            [.., Stage::Unwind { path, index, .. }] if passes_unwind(by, path, index) => 1,
+            [.., Stage::Lookup(l)] if passes_lookup(by, l) => 1,
+            _ => return None,
+        };
+    }
+    joined.then_some((at, by))
+}
+fn passes_lookup(by: &SortSpec, l: &Lookup) -> bool {
+    l.far.is_none() && sound(l) && !by.iter().any(|(p, _)| p.s.starts_with('\0') || head(&p.s) == head(&l.to.s))
+}
+/// Can a $lookup not fail because of what is in the documents?
+fn sound(l: &Lookup) -> bool {
+    let stage = |s: &Stage| match s {
+        Stage::Match(m) => !m.any(&|m| match m {
+            M::Expr(e) => !calm(e),
+            M::Where(_) => true,
+            _ => false,
+        }),
+        Stage::Project(p) => p.safe(),
+        Stage::Sort(by) => by.len() == 1 && !placed(&by[0].0),
+        Stage::Limit(_) | Stage::Skip(_) => true,
+        _ => false,
+    };
+    l.lets.iter().all(|x| calm(&x.1)) && l.pipe.iter().all(stage)
+}
+/// Can it never fail? As `Ex::safe`, also with the variables that a $lookup gives.
+fn calm(e: &Ex) -> bool {
+    match e {
+        Ex::Path(..) => true,
+        Ex::Compare(..) | Ex::And(_) | Ex::Or(_) => e.parts().into_iter().all(calm),
+        e => e.safe(),
+    }
 }
 fn advance(v: &mut Vec<Stage>, mut i: usize) {
     while i > 0 && matches!(v[i], Stage::Match(_)) && forward(v, i) {
