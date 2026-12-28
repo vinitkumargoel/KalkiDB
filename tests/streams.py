@@ -43,7 +43,7 @@ class Stream(threading.Thread):
         for e in c.get("firstBatch", c.get("nextBatch")):
             self.got.append((e["_id"]["_data"], e["operationType"], e.get("ns"), e.get("to"), e.get("documentKey"), e.get("fullDocument"), str(e.get("updateDescription"))))
             sent = (e.get("fullDocument") or {}).get("at") or (((e.get("updateDescription") or {}).get("updatedFields")) or {}).get("at")
-            if live and sent and "from" not in vars(self): self.late = max(self.late, time.time() - sent)
+            if live and sent: self.late = max(self.late, time.time() - sent)
         t = c["postBatchResumeToken"]["_data"]
         if self.token and t < self.token: wrong(f"{self.name}: a resume token went back from {self.token} to {t}")
         self.token = t
@@ -67,7 +67,7 @@ class Stream(threading.Thread):
             if not self.halt: wrong(f"{self.name}: {type(e).__name__}: {e}")
     def again(self, port, end):
         """The same events, read from the log in one go up to the last token."""
-        s = Stream(port, self.db, self.coll, self.since, random.Random(1)); s.expanded = self.expanded; vars(s)["from"] = 0; w = Wire(port, timeout=90); id = 0
+        s = Stream(port, self.db, self.coll, self.since, random.Random(1)); s.expanded = self.expanded; w = Wire(port, timeout=90); id = 0
         while not s.token or s.token < end:
             r = s.open(w, None) if not id else w.run({"getMore": Int64(id), "collection": self.coll or "$cmd.aggregate", "maxTimeMS": 50, "$db": self.db or "admin"})
             if r["ok"] != 1: wrong(f"{self.name} read again: {r}"); break
