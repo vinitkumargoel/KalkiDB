@@ -433,11 +433,13 @@ pub fn load(db: &Db) -> Res<()> {
     }
     let all: Vec<Setting> = one(PARAMETERS, "querySettings")?.iter().flat_map(|d| get(d, b"settingsArray")).flat_map(|a| a.items().filter_map(|e| Setting::read(e.v)).collect::<Vec<_>>()).collect();
     put_settings(all.into_iter().map(|s| (s.hash.clone(), Arc::new(s))).collect());
-    if let Some(d) = one(SECTIONS, "")?
-        && opt_bool(&d, "blockUserWrites", false)
-    {
-        *own().state.blocked.write().unwrap() = opt_str(&d, "blockUserWritesReason").unwrap_or(REASONS[0]).into();
-        set_use(BLOCK, true);
+    // the primary may have lifted it since this ran before
+    match one(SECTIONS, "")?.filter(|d| opt_bool(d, "blockUserWrites", false)) {
+        Some(d) => {
+            *own().state.blocked.write().unwrap() = opt_str(&d, "blockUserWritesReason").unwrap_or(REASONS[0]).into();
+            set_use(BLOCK, true);
+        }
+        None => set_use(BLOCK, false),
     }
     // looked at even if nothing is kept: a rollback may have taken it away
     let mut c = Concerns { seen: now_ms(), ..Default::default() };
