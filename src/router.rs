@@ -1594,6 +1594,10 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize, each: 
     let m = cx.srv.mesh.as_ref().unwrap();
     let each = each && !across::on(); // a transaction ends with it instead
     let ordered = cx.ordered();
+    // An error in a transaction undoes all of it, so nobody can see what another shard has inserted from beyond the error: every
+    // shard gets its documents at once, and only the answer has to be as if they had gone one after the other. (what an update
+    // or a delete before the error has counted could not be told from what one behind it has)
+    let apart = ordered && act == Act::Insert && across::on();
     let mut out = Outcome::default();
     let mut todo: std::collections::VecDeque<(usize, std::borrow::Cow<[u8]>)> = Default::default();
     for (i, d) in all.iter().enumerate() {
@@ -1675,7 +1679,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize, each: 
                 // what goes to one shard goes there together, up to the first that does not
                 match (&last, &g) {
                     (None, Goal::One(s)) => last = Some(s.clone()),
-                    (Some(a), Goal::One(b)) if a == b => {}
+                    (Some(a), Goal::One(b)) if apart || a == b => {}
                     (None, _) => {}
                     _ => break,
                 }
@@ -1700,6 +1704,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize, each: 
                 break;
             }
         }
+        let before = out.n;
         // each shard gets its lot
         let mut sent = vec![];
         for (s, ks) in &lots {
@@ -1767,6 +1772,11 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize, each: 
                 done.entry(todo[k].0).or_default().push(s.clone());
                 gone.push(k);
             }
+        }
+        if apart && let Some(first) = out.errors.iter().map(|e| e.0).min() {
+            // the first one is what would have ended the command, after what comes before it
+            out.errors.retain(|e| e.0 == first);
+            out.n = before + gone.iter().filter(|&&k| from + todo[k].0 < first).count() as i64;
         }
         for (k, shards) in searches {
             let (i, d) = &todo[k];

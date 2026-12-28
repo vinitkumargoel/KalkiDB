@@ -1623,6 +1623,46 @@ def a_large_ordered_insert_costs_its_router_little(cx):
 
 
 @test("Sharding")
+def an_ordered_insert_in_a_transaction_goes_at_once(cx):
+    """In a transaction the shards get all documents of an ordered insert together. The answer names the first that failed, as if they had gone one by one."""
+    rs, bad = cx.sharded(), []
+    c = rs.client()
+    two_shards(rs, c, "app.t")
+    side = lambda i: i if i % 2 else -i - 1  # one shard and the other by turns
+    c.app.t.insert_many([{"_id": f"old{i}", "k": side(i)} for i in range(2)])
+    asked = lambda: sum(r.primary().client().admin.command("serverStatus")["opcounters"]["insert"] for r in rs.sets[:2])
+    commands = lambda: sum(r.primary().client().admin.command("serverStatus")["metrics"]["commands"]["insert"]["total"] for r in rs.sets[:2])
+
+    def insert(docs):
+        with c.start_session() as s:
+            s.start_transaction()
+            try:
+                c.app.t.insert_many(docs, session=s)
+                s.commit_transaction()
+                return None
+            except BulkWriteError as e:
+                if s.in_transaction:
+                    s.abort_transaction()
+                return e.details["nInserted"], [(w["index"], w["code"]) for w in e.details["writeErrors"]]
+
+    before, docs = (asked(), commands()), [{"_id": i, "k": side(i)} for i in range(1000)]
+    if (r := insert(docs)) or c.app.t.count_documents({}) != 1002:
+        bad.append(f"1000 documents: {r}, {c.app.t.count_documents({})} are there and not 1002")
+    sent = commands() - before[1]
+    if asked() - before[0] != 1000 or not os.path.isdir(cx.binary) and sent > 8:
+        bad.append(f"1000 documents took {sent} commands and {asked() - before[0]} inserts")
+    for n, wrong in enumerate(([7], [6], [6, 7], [7, 6], [0, 1], [1], [99, 40, 41], [98])):
+        docs = [{"_id": f"{n}-{i}", "k": side(i)} for i in range(100)]
+        for i in wrong:
+            docs[i] = {"_id": f"old{i % 2}", "k": side(i % 2)}
+        if (r := insert(docs)) != (min(wrong), [(min(wrong), 11000)]):
+            bad.append(f"duplicates at {wrong}: {r}")
+    if (n := c.app.t.count_documents({})) != 1002:
+        bad.append(f"{n} documents after transactions that failed, and not 1002")
+    return bad
+
+
+@test("Sharding")
 def batches_while_pieces_move(cx):
     """Ordered and unordered inserts and updates of many documents, while the piece that half of them go to moves to and fro. Each is done once."""
     rs, bad, stop, batches = cx.sharded(), [], threading.Event(), []

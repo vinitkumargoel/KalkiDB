@@ -214,6 +214,39 @@ def few(x):
 CASES.append({"area": "Large features and tools", "feature": "Sharding", "name": "variables, scopes and errors over two shards", "on": "sharded", "alone": True, "timeout": 60, "call": few})
 
 
+
+def inserted(x):
+    """Ordered inserts in transactions, over both shards, with mistakes here and there: the first one ends the command and the transaction."""
+    a, n, R = x.client().admin, x.name, random.Random(1)
+    x.db.s.insert_many([{"_id": i, "k": i} for i in (-1, 1)])
+    x.db.s.create_index("k")
+    a.command("shardCollection", f"{n}.s", key={"k": 1})
+    a.command("split", f"{n}.s", middle={"k": 0})
+    a.command("moveChunk", f"{n}.s", find={"k": 1}, to="shard1")
+    x.db.command("collMod", "s", validator={"bad": {"$exists": False}})
+    out = []
+    for t in range(40):
+        docs = [{"_id": f"{t}-{i}", "k": R.choice([-1, 1]) * R.randrange(1, 99)} for i in range(R.choice([1, 2, 5, 40]))]
+        for _ in range(R.randrange(4)):
+            wrong = R.choice([{"_id": -1, "k": -1}, {"_id": 1, "k": 1}, {"_id": f"{t}-x", "k": 5, "bad": 1}, {"_id": [1], "k": -5}, docs[0]])
+            docs.insert(R.randrange(len(docs) + 1), wrong)
+        with x.db.client.start_session() as s:
+            s.start_transaction()
+            r = x.db.command({"insert": "s", "documents": docs}, session=s, check=False)
+            e = [(w["index"], w["code"]) for w in r.get("writeErrors", [])]
+            end = "aborted"
+            try:
+                s.commit_transaction()
+                end = "committed"
+            except PyMongoError as err:
+                end = getattr(err, "code", None)
+        out.append([r["ok"], r.get("code"), r.get("n"), e, end, x.db.s.count_documents({})])
+    return out
+
+
+CASES.append({"area": "Large features and tools", "feature": "Sharding", "name": "ordered inserts in transactions over two shards", "on": "sharded", "alone": True, "timeout": 60, "call": inserted})
+
+
 def generate(seed):
     """The number in the name repeats a case: spread(x, number)."""
     R = random.Random(seed)
