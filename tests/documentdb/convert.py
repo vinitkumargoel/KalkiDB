@@ -11,7 +11,6 @@ READ = JSONOptions(datetime_conversion=DatetimeConversion.DATETIME_AUTO, tz_awar
 SHORT = JSONOptions(json_mode=JSONMode.LEGACY, strict_number_long=True, datetime_conversion=DatetimeConversion.DATETIME_AUTO)
 EXACT = JSONOptions(json_mode=JSONMode.CANONICAL, datetime_conversion=DatetimeConversion.DATETIME_AUTO)
 CODEC = CodecOptions(datetime_conversion=DatetimeConversion.DATETIME_AUTO)
-OPS = "$group"
 ONLY_THEIRS = ("enableOrderedIndex", "enableCompositeTerm", "enableLargeIndexKeys", "enableReducedWildcardTerms", "enableCompositeReducedCorrelatedTerms", "buildAsUnique")
 
 class Skip(Exception): """Nothing that a client could ask a server."""
@@ -195,7 +194,6 @@ def convert(path, out, skipped):
             if len(w) > 250_000: raise Skip("too long")
             done.append(json.dumps(x[0]) + "\t" + w)
         except (Skip, bson.errors.InvalidDocument, OverflowError) as e: skipped["unwritable"] = skipped.get("unwritable", 0) + 1
-    # a transaction in which nothing is left
     text = "\n".join(done); n = sum(isinstance(x, list) for x in lines)
     if n: open(f"{out}/{os.path.basename(path)[:-6]}.txt", "w").write(text + "\n")
     return n

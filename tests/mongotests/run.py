@@ -44,7 +44,7 @@ class Server:
         if self.who == "mongodb": return [*mongodb.program("mongod"), "--setParameter", "enableTestCommands=1", "--wiredTigerCacheSizeGB", "0.5"]
         return [self.args.binary, *self.args.option]
     def shell(self): return [os.environ.get("NODE", "node"), "--experimental-vm-modules", "--no-warnings", "--stack-size=4000", f"{HERE}/shell.mjs"]
-    def env(self): return {**os.environ, "MONGO_SOURCE": self.args.source, "MONGOD": json.dumps(self.command()), "MONGO_DATA": f"{self.home}/own", "MONGO_TOOLS": json.dumps(mongodb.program("{name}")), **({"MONGO_LENIENT": "1"} if self.who == "ours" else {})}
+    def env(self): return {**os.environ, "MONGO_SOURCE": self.args.source, "MONGOD": json.dumps(self.command()), "MONGO_DATA": f"{self.home}/own", "MONGO_SHELL_VERSION": mongodb.VERSION, "MONGO_TOOLS": json.dumps(mongodb.program("{name}")), **({"MONGO_LENIENT": "1"} if self.who == "ours" else {})}
     def start(self):
         self.stop(); shutil.rmtree(self.home, ignore_errors=True); os.makedirs(f"{self.home}/data"); os.makedirs(f"{self.home}/own"); self.used = 0
         if self.kind == "own": return
@@ -71,9 +71,8 @@ class Server:
         except subprocess.TimeoutExpired: os.killpg(p.pid, signal.SIGKILL); out, _ = p.communicate(); status = "timeout"
         out = out.decode("utf8", "replace")
         if self.proc and self.proc.poll() is not None: status = "crash"; out += f"\n*** the server ended with exit code {self.proc.returncode}\n" + open(f"{self.home}/log", errors="replace").read()[-3000:]
-        if status != "pass": self.stop() if self.kind != "own" else None; self.proc = None if self.kind != "own" else self.proc
+        if status != "pass": self.stop()
         else: self.clean()
-        if status == "pass" and re.search(r"^(Skipping|jsTestLog.*[Ss]kipping) (this )?test", out, re.M): status = "pass"
         return status, round(time.time() - begin, 1), out
     def clean(self):
         """What a test leaves behind must not disturb the next one."""

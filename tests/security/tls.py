@@ -13,9 +13,7 @@ import signal
 import socket
 import ssl
 import struct
-import subprocess
 import sys
-import threading
 import time
 import warnings
 
@@ -293,7 +291,7 @@ def half(s):
     k = s.link("client")
     k.send("admin", {"ping": 1})
     raw = k.s
-    raw.sock_shutdown(socket.SHUT_WR) if hasattr(raw, "sock_shutdown") else socket.socket.shutdown(raw, socket.SHUT_WR)
+    socket.socket.shutdown(raw, socket.SHUT_WR)  # of the socket underneath: TLS itself is not ended
     return s.ping("client")
 
 
@@ -835,7 +833,7 @@ def crowd(s):
 class Runner:
     def __init__(self, binary):
         self.lab = servers.Lab(binary)
-        self.binary, self.certs, self.lock = binary, certs.everything(self.lab.home + "/tls"), threading.Lock()
+        self.binary, self.certs = binary, certs.everything(self.lab.home + "/tls")
 
     def fill(self, options, own):
         files = {**self.certs.files, **{"own_" + k: v for k, v in own.items()}}
