@@ -990,10 +990,6 @@ impl Scan {
                             return Ok(go);
                         }
                         let (here, met) = (p, given.replace(false));
-                        if let Some(next) = then.pop() {
-                            p = next; // that was all of a group
-                            continue;
-                        }
                         if pass.on && passed >= Pass::FEW {
                             pass.stop();
                             if near && on_key.is_none() && !keys {
@@ -1004,12 +1000,19 @@ impl Scan {
                             pass.met(met);
                             passed = 0;
                         }
-                        p = step(p);
-                        if plain > 0 {
-                            plain -= 1;
+                        let Some(l) = &mut leap else {
+                            p = step(p); // every query that does not leap
+                            continue;
+                        };
+                        if let Some(next) = then.pop() {
+                            p = next; // that was all of a group
                             continue;
                         }
-                        let Some(l) = leap.as_mut().filter(|_| met) else { continue };
+                        p = step(p);
+                        if plain > 0 || !met {
+                            plain = usize::saturating_sub(plain, 1);
+                            continue;
+                        }
                         let Some(n) = l.group(ix, &buf[..buf.len() - 4]) else { continue };
                         let (first, most) = (p, l.few());
                         let (mut end, mut few) = (here, 0);
