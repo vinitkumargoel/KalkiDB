@@ -4,6 +4,7 @@ use crate::bson::*;
 use crate::cluster::{Boss, Hold, alter, divide, give, join, middle, named, set, with_id};
 use crate::cmd::{Cx, Server};
 use crate::err::*;
+use crate::mesh;
 use crate::oplog::doc;
 use crate::route::{Chunk, Table};
 use crate::shard;
@@ -86,8 +87,8 @@ fn size_at(boss: &Boss, t: &Table, ns: &str, at: &str) -> Res<(i64, i64)> {
         }),
         SHORT,
     )?;
-    for m in get(opt_doc(&marks, "cursor"), b"firstBatch").iter().flat_map(|a| a.items()) {
-        let id = format!("{at} {}", opt_str(m.v, "_id").unwrap_or(""));
+    for m in mesh::batch(&marks) {
+        let id = format!("{at} {}", opt_str(m, "_id").unwrap_or(""));
         let known = LEFT.lock().unwrap().get_or_insert_default().get(&id).copied();
         n -= match known {
             Some(n) => n,
@@ -96,7 +97,7 @@ fn size_at(boss: &Boss, t: &Table, ns: &str, at: &str) -> Res<(i64, i64)> {
                     at,
                     &doc(|o| {
                         o.str("count", coll);
-                        shard::put_range(o, &t.key, opt_doc(m.v, "min"), opt_doc(m.v, "max"));
+                        shard::put_range(o, &t.key, opt_doc(m, "min"), opt_doc(m, "max"));
                         o.str("$db", db);
                     }),
                     Duration::from_secs(600),

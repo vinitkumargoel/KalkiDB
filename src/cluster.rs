@@ -902,19 +902,11 @@ fn enable_sharding(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 // ---- collections ----
 
 fn listed(boss: &Boss, at: &str, ns: &str) -> Res<Option<Vec<u8>>> {
-    let (db, coll) = ns.split_once('.').unwrap_or((ns, ""));
-    let d = boss.ask(
-        at,
-        &doc(|o| {
-            o.i32("listCollections", 1);
-            let f = o.begin_el(DOC, b"filter");
-            o.str("name", coll);
-            o.end(f);
-            o.str("$db", db);
-        }),
-        SHORT,
-    )?;
-    Ok(get(opt_doc(&d, "cursor"), b"firstBatch").and_then(|a| a.items().next()).map(|e| e.v.to_vec()))
+    mesh::listing(&boss.m.set(at)?, ns, SHORT)
+}
+/// The UUID in what listCollections says of a collection, as it is stored; empty when there is none.
+pub fn listed_uuid(d: &[u8]) -> Vec<u8> {
+    get(opt_doc(d, "info"), b"uuid").map_or(vec![], |u| u.v.to_vec())
 }
 fn indexes(boss: &Boss, at: &str, ns: &str) -> Res<Vec<Vec<u8>>> {
     let (db, coll) = ns.split_once('.').unwrap_or((ns, ""));
@@ -929,7 +921,7 @@ fn indexes(boss: &Boss, at: &str, ns: &str) -> Res<Vec<Vec<u8>>> {
         }),
         SHORT,
     )?;
-    Ok(get(opt_doc(&d, "cursor"), b"firstBatch").iter().flat_map(|a| a.items()).map(|e| e.v.to_vec()).collect())
+    Ok(mesh::batch(&d).map(<[u8]>::to_vec).collect())
 }
 /// Can this index find the documents of a range of the shard key?
 pub fn serves(ix: &[u8], key: &[u8]) -> bool {
@@ -1111,7 +1103,7 @@ fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 o.i32("limit", 1);
                 o.str("$db", dbname);
             }))?;
-            get(opt_doc(&d, "cursor"), b"firstBatch").is_none_or(|a| a.items().next().is_none())
+            mesh::batch(&d).next().is_none()
         }
     };
     if count > 0 && !(key.hashed() && empty) {
@@ -1159,7 +1151,7 @@ fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
     }
     let Some(now) = listed(&boss, &home, ns)? else { return err(117, format!("{ns} was dropped meanwhile")) };
-    let uuid = get(opt_doc(&now, "info"), b"uuid").map_or(vec![], |u| u.v.to_vec());
+    let uuid = listed_uuid(&now);
     let shards: Vec<String> = usable(&boss)?;
     let op = boss.begin(ns, vec![home.clone()])?;
     let parts = if key.hashed() && empty && key.fields[0].1 { hashed_parts(&key, shards.len().clamp(1, 8192)) } else { vec![(key.end(false), key.end(true))] };
@@ -1173,7 +1165,7 @@ fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             o.i32("limit", 1);
             o.str("$db", dbname);
         }))?;
-        if get(opt_doc(&d, "cursor"), b"firstBatch").is_some_and(|a| a.items().next().is_some()) {
+        if mesh::batch(&d).next().is_some() {
             return err(117, format!("{ns} is no longer empty"));
         }
         for s in shards.iter().filter(|s| **s != home) {
@@ -1360,7 +1352,7 @@ pub fn middle(boss: &Boss, t: &Table, ns: &str, c: &crate::route::Chunk, after: 
             LONG,
         )
     };
-    let first = |d: Vec<u8>| get(opt_doc(&d, "cursor"), b"firstBatch").iter().flat_map(|a| a.items()).map(|d| t.key.bound_of(d.v)).collect::<Res<Vec<_>>>();
+    let first = |d: Vec<u8>| mesh::batch(&d).map(|d| t.key.bound_of(d)).collect::<Res<Vec<_>>>();
     let n = opt_int(&ask(&|o| o.str("count", coll))?, "n", 0);
     if n < 2 || after.is_some_and(|k| n <= k + k / 3) {
         return Ok(None);
@@ -1621,7 +1613,7 @@ fn carry_out(boss: &Boss, d: &[u8]) -> Res<()> {
     let uuid = get(d, b"uuid").map_or(vec![], |u| u.v.to_vec());
     let db = text("ns").split('.').next().unwrap();
     let shards: Vec<String> = get(d, b"shards").iter().flat_map(|a| a.items()).filter_map(|e| e.as_str().map(str::to_string)).collect();
-    let id_at = |s: &str, ns: &str| -> Res<Vec<u8>> { Ok(listed(boss, s, ns)?.map_or(vec![], |d| get(opt_doc(&d, "info"), b"uuid").map_or(vec![], |u| u.v.to_vec()))) };
+    let id_at = |s: &str, ns: &str| -> Res<Vec<u8>> { Ok(listed(boss, s, ns)?.map_or(vec![], |d| listed_uuid(&d))) };
     let quiet = |s: &str, o: &mut Vec<u8>| o.bool("_quiet", s != text("shown"));
     let drop = |s: &str, ns: &str| {
         let (db, coll) = ns.split_once('.').unwrap();
@@ -1774,7 +1766,7 @@ fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if opt_str(&have, "type") == Some("view") {
         return err(166, format!("Namespace {from} is a view, not a collection"));
     }
-    let uuid = get(opt_doc(&have, "info"), b"uuid").map_or(vec![], |u| u.v.to_vec());
+    let uuid = listed_uuid(&have);
     if (rt.table.is_some() || rt.home.is_some() && listed(&boss, rt.seat(), to)?.is_some()) && !opt_bool(cx.body, "dropTarget", false) {
         return err(48, format!("Target collection {to} exists"));
     }
@@ -1871,13 +1863,12 @@ fn entries(boss: &Boss, at: &str, db: &str) -> Res<Vec<Entry>> {
         SHORT,
     )?;
     let mut out = vec![];
-    for e in get(opt_doc(&list, "cursor"), b"firstBatch").iter().flat_map(|a| a.items()) {
-        let name = opt_str(e.v, "name").unwrap_or("");
+    for d in mesh::batch(&list) {
+        let name = opt_str(d, "name").unwrap_or("");
         if name == "system.views" || name == "system.profile" || boss.one("collections", &format!("{db}.{name}"))?.is_some() {
             continue;
         }
-        let uuid = get(opt_doc(e.v, "info"), b"uuid").map_or(vec![], |u| u.v.to_vec());
-        out.push(Entry { name: name.into(), kind: opt_str(e.v, "type").unwrap_or("").into(), uuid, options: opt_doc(e.v, "options").to_vec() });
+        out.push(Entry { name: name.into(), kind: opt_str(d, "type").unwrap_or("").into(), uuid: listed_uuid(d), options: opt_doc(d, "options").to_vec() });
     }
     Ok(out)
 }
@@ -1965,7 +1956,7 @@ fn leave(op: &Op, boss: &Boss, db: &str, to: &str, moved: &[Entry], views: &[Str
         });
         let _ = boss.ask(to, &d, SHORT);
         // only the one that came from here: another of the name is not this move's to remove
-        if listed(boss, to, &format!("{db}.{}", e.name)).ok().flatten().is_some_and(|d| get(opt_doc(&d, "info"), b"uuid").is_some_and(|u| u.v == e.uuid)) {
+        if listed(boss, to, &format!("{db}.{}", e.name)).ok().flatten().is_some_and(|d| listed_uuid(&d) == e.uuid) {
             drop(&e.name);
         }
     }
@@ -2109,8 +2100,8 @@ fn sampled(boss: &Boss, ns: &str, owners: &[String], key: &Key, n: usize) -> Res
             }),
             LONG,
         )?;
-        for e in get(opt_doc(&d, "cursor"), b"firstBatch").iter().flat_map(|a| a.items()) {
-            seen.push(key.bound_of(e.v)?);
+        for d in mesh::batch(&d) {
+            seen.push(key.bound_of(d)?);
         }
     }
     seen.sort_by_key(|b| key.bound(b));
@@ -2322,10 +2313,10 @@ pub fn check(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 }),
                 SHORT,
             )?;
-            for e in get(opt_doc(&l, "cursor"), b"firstBatch").iter().flat_map(|a| a.items()) {
-                let ns = format!("{name}.{}", opt_str(e.v, "name").unwrap_or(""));
+            for d in mesh::batch(&l) {
+                let ns = format!("{name}.{}", opt_str(d, "name").unwrap_or(""));
                 // a shard may keep an empty sharded collection; views and internal collections do not count
-                if !within(&ns) || opt_str(e.v, "type") == Some("view") || ns.contains(".system.") || ns.contains(".tmp.agg_out.") {
+                if !within(&ns) || opt_str(d, "type") == Some("view") || ns.contains(".system.") || ns.contains(".tmp.agg_out.") {
                     continue;
                 }
                 let _one = Hold::new(&ns)?;

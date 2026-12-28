@@ -287,9 +287,7 @@ fn ask(cx: &Cx, m: &Mesh, at: &str, num: i64, shards: &[String], _: &mut Vec<u8>
             o.el(&El { key: b"session", ..s });
         }
         o.raw(ARRAY, b"shards", &V::array(shards.iter().map(|s| V::str(s))).b);
-        if let Some(l) = crate::work::left() {
-            o.i64("maxTimeMS", (l.as_millis() as i64).max(1));
-        }
+        mesh::put_left(o);
         put_majority(o);
         router::put_common(o, "admin");
     });

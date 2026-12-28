@@ -171,6 +171,20 @@ pub fn batch(answer: &[u8]) -> impl Iterator<Item = &[u8]> {
     let c = opt_doc(answer, "cursor");
     get(c, b"nextBatch").or_else(|| get(c, b"firstBatch")).into_iter().flat_map(|a| a.items()).map(|e| e.v)
 }
+/// What a server's listCollections says of one collection.
+pub fn listing(at: &Arc<Set>, ns: &str, most: Duration) -> Res<Option<Vec<u8>>> {
+    let (db, coll) = ns.split_once('.').unwrap_or((ns, ""));
+    let d = at.ask(
+        &doc(|o| {
+            o.i32("listCollections", 1);
+            o.doc("filter", &doc(|o| o.str("name", coll)));
+            o.str("$db", db);
+        }),
+        most,
+    )?;
+    let one = batch(&d).next().map(<[u8]>::to_vec);
+    Ok(one)
+}
 /// The time the running command has left, for the one it sends on.
 pub fn put_left(o: &mut Vec<u8>) {
     if let Some(l) = work::left() {

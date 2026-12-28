@@ -80,7 +80,7 @@ impl Arm {
         }
         self.buf.clear();
         self.pos = 0;
-        get(c, b"nextBatch").or_else(|| get(c, b"firstBatch")).iter().flat_map(|a| a.items()).for_each(|e| self.buf.extend_from_slice(e.v));
+        mesh::batch(&d).for_each(|d| self.buf.extend_from_slice(d));
         if let Some(t) = opt_str(opt_doc(c, "postBatchResumeToken"), "_data").and_then(Token::read) {
             self.upto = self.upto.max(t);
         }
@@ -152,7 +152,7 @@ impl Flow {
             }),
             mesh::PATIENCE,
         )?;
-        Ok(get(opt_doc(&d, "cursor"), b"firstBatch").iter().flat_map(|a| a.items()).map(|e| e.v.to_vec()).collect())
+        Ok(mesh::batch(&d).map(<[u8]>::to_vec).collect())
     }
     fn body(&self, shard: &str, from: Token) -> Vec<u8> {
         let config = shard == CONFIG;
@@ -361,7 +361,7 @@ impl Flow {
                 let id = |d: &[u8]| get(d, b"_id").map_or(0, |e| e.hash());
                 let mut by: HashMap<u64, Vec<usize>> = HashMap::new();
                 g.iter().for_each(|&i| by.entry(id(opt_doc(&held[i], "documentKey"))).or_default().push(i));
-                for d in batch(r) {
+                for d in mesh::batch(r) {
                     let mut asked = false;
                     for &i in by.get(&id(d)).into_iter().flatten().filter(|&&i| iter(opt_doc(&held[i], "documentKey")).all(|k| get_path(d, k.key).unwrap_or(El { t: NULL, key: b"", v: b"" }).same(&k))) {
                         (full[i], asked) = (Some(Some(d)), true);
@@ -410,9 +410,6 @@ impl Flow {
 fn names(d: &[u8]) -> impl Iterator<Item = &[u8]> {
     iter(opt_doc(d, "documentKey")).map(|e| e.key)
 }
-fn batch(answer: &[u8]) -> impl Iterator<Item = &[u8]> {
-    get(opt_doc(answer, "cursor"), b"firstBatch").into_iter().flat_map(|a| a.items()).map(|e| e.v)
-}
 /// The event with its document.
 fn put(d: &[u8], full: Option<&[u8]>, out: &mut Vec<u8>) {
     let x = out.begin();
@@ -460,7 +457,7 @@ fn look_up(d: &[u8], out: &mut Vec<u8>) -> Res<()> {
         o.bool("singleBatch", true);
         o.doc("readConcern", &doc(|o| o.str("level", "majority")));
     })?;
-    let full = batch(&r).find(|f| !alike || iter(key).all(|k| get_path(f, k.key).is_some_and(|e| (e.t, e.v) == (k.t, k.v))));
+    let full = mesh::batch(&r).find(|f| !alike || iter(key).all(|k| get_path(f, k.key).is_some_and(|e| (e.t, e.v) == (k.t, k.v))));
     put(d, full, out);
     Ok(())
 }

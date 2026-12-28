@@ -13,7 +13,7 @@ use crate::oplog::doc;
 use crate::geo::Near;
 use crate::query::{M, Path};
 use crate::route::{Key, Route, STALE, Table};
-use crate::shard::MOVES;
+use crate::shard::{self, MOVES};
 use crate::shard::{put_majority, shards_in};
 use crate::stage::{self, At};
 use crate::update::Update;
@@ -367,8 +367,8 @@ impl Arm {
         self.id = opt_int(c, "id", 0);
         self.buf.clear();
         (self.n, self.pos) = (0, 0);
-        for e in get(c, b"nextBatch").or_else(|| get(c, b"firstBatch")).iter().flat_map(|a| a.items()) {
-            self.buf.extend_from_slice(e.v);
+        for x in mesh::batch(d) {
+            self.buf.extend_from_slice(x);
             self.n += 1;
         }
         // not the room that larger batches before it took
@@ -536,17 +536,8 @@ fn route(m: &Mesh, ns: &str) -> Res<Arc<Route>> {
 }
 /// Asks a shard for the collation of a collection or view.
 fn rule_at(m: &Mesh, shard: &str, ns: &str) -> Res<collation::Rule> {
-    let (db, coll) = ns.split_once('.').unwrap_or((ns, ""));
-    let d = m.set(shard)?.ask(
-        &doc(|o| {
-            o.i32("listCollections", 1);
-            o.doc("filter", &doc(|o| o.str("name", coll)));
-            o.str("$db", db);
-        }),
-        mesh::PATIENCE,
-    )?;
-    let one = get(opt_doc(&d, "cursor"), b"firstBatch").and_then(|a| a.items().next());
-    collation::in_options(one.map_or(EMPTY, |e| opt_doc(opt_doc(e.v, "options"), "collation")))
+    let one = mesh::listing(&m.set(shard)?, ns, mesh::PATIENCE)?;
+    collation::in_options(one.as_ref().map_or(EMPTY, |d| opt_doc(opt_doc(d, "options"), "collation")))
 }
 /// Where a collection is, or was at the time that the command reads at.
 fn placed(m: &Mesh, ns: &str) -> Res<Arc<Route>> {
@@ -588,10 +579,8 @@ fn copy(o: &mut Vec<u8>, body: &[u8], without: &[&str]) {
     if let Some(c) = options_of("readConcern") {
         o.raw(DOC, b"readConcern", &c);
     }
-    if !without.contains(&"maxTimeMS")
-        && let Some(l) = work::left()
-    {
-        o.i64("maxTimeMS", (l.as_millis() as i64).max(1));
+    if !without.contains(&"maxTimeMS") {
+        mesh::put_left(o);
     }
 }
 pub fn options_of(k: &str) -> Option<Vec<u8>> {
@@ -1323,9 +1312,7 @@ fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &[String], p
         for e in OPTIONS.with_borrow(|v| elements(v).filter(|e| e.key != b"writeConcern").map(|e| (e.t, e.key.to_vec(), e.v.to_vec())).collect::<Vec<_>>()) {
             o.raw(e.0, &e.1, &e.2);
         }
-        if let Some(l) = work::left() {
-            o.i64("maxTimeMS", (l.as_millis() as i64).max(1));
-        }
+        mesh::put_left(o);
     };
     let asks = asks | wants(db, coll, p)?;
     let body = |p: &[Vec<u8>]| {
@@ -1567,9 +1554,7 @@ fn put_how(cx: &Cx, name: &str, o: &mut Vec<u8>) {
             o.el(&e);
         }
     }
-    if let Some(l) = work::left() {
-        o.i64("maxTimeMS", (l.as_millis() as i64).max(1));
-    }
+    mesh::put_left(o);
 }
 /// Makes sure that a database has its place before something is written to it.
 fn have_db(m: &Mesh, ns: &str) -> Res<()> {
@@ -1752,9 +1737,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize, each: 
             for e in get(&d, b"writeErrors").iter().flat_map(|a| a.items()) {
                 let at = opt_int(e.v, "index", 0) as usize;
                 first.get_or_insert(at);
-                let mut extra = vec![];
-                iter(e.v).filter(|x| !matches!(x.key, b"index" | b"code" | b"errmsg")).for_each(|x| extra.el(&x));
-                out.errors.push((from + todo[ks[at]].0, Err { code: opt_int(e.v, "code", 8) as i32, msg: opt_str(e.v, "errmsg").unwrap_or("").into(), extra }));
+                out.errors.push((from + todo[ks[at]].0, shard::stmt_error(&e)));
             }
             if let Some(c) = get(&d, b"writeConcernError").filter(|c| c.t == DOC) {
                 out.concern.get_or_insert(c.v.to_vec());
@@ -2090,11 +2073,11 @@ fn found(shards: &[String], how: &[u8], sent: Asked) -> Res<Option<(String, Vec<
     let mut best: Option<(Vec<u8>, String, Vec<u8>)> = None;
     for (s, d) in shards.iter().zip(answers(sent)) {
         let d = mesh::good(d?)?;
-        if let Some(x) = get(opt_doc(&d, "cursor"), b"firstBatch").and_then(|a| a.items().next()) {
+        if let Some(x) = mesh::batch(&d).next() {
             let mut k = vec![];
-            sort_key(x.v, &sort, &mut k)?;
+            sort_key(x, &sort, &mut k)?;
             if best.as_ref().is_none_or(|b| k < b.0) {
-                best = Some((k, s.clone(), x.v.to_vec()));
+                best = Some((k, s.clone(), x.to_vec()));
             }
         }
     }
@@ -2117,11 +2100,7 @@ fn one_of(cx: &Cx, m: &Mesh, ns: &str, act: Act, s: &[u8], i: usize, r: &Route, 
         });
         let d = start(m, to, &b, &[(list, stmt)], false)?.answer(LONG).and_then(mesh::good)?;
         match get(&d, b"writeErrors").and_then(|a| a.items().next()) {
-            Some(e) => {
-                let mut extra = vec![];
-                iter(e.v).filter(|x| !matches!(x.key, b"index" | b"code" | b"errmsg")).for_each(|x| extra.el(&x));
-                Err(Err { code: opt_int(e.v, "code", 8) as i32, msg: opt_str(e.v, "errmsg").unwrap_or("").into(), extra })
-            }
+            Some(e) => Err(shard::stmt_error(&e)),
             None => Ok(d),
         }
     };
@@ -2539,7 +2518,7 @@ impl<'a> R<'a, '_> {
                 Err(e) if e.code == NS_NOT_FOUND => vec![],
                 r => r?,
             };
-            let all: Vec<Vec<u8>> = get(opt_doc(&list, "cursor"), b"firstBatch").iter().flat_map(|a| a.items()).map(|e| e.v.to_vec()).collect();
+            let all: Vec<Vec<u8>> = mesh::batch(&list).map(<[u8]>::to_vec).collect();
             let which = get(me.cx.body, b"index").unwrap_or(El::MISSING);
             let named = |i: &[u8], e: &El| match e.t {
                 DOC => opt_doc(i, "key") == e.v,
