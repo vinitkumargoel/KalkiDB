@@ -22,6 +22,9 @@ pub const FIRST_NEW: u32 = 0xF000_0000;
 /// So many things are forgotten in one go, which takes a fraction of a millisecond.
 const STEP: usize = 4096;
 
+/// What remembering one version of a document takes, besides its claims and keys.
+const PER_VERSION: usize = 120;
+
 /// A version that was current until some optime: its place in the log, or 0 when there was no document.
 struct Old {
     until: u64,
@@ -123,7 +126,7 @@ impl Extra {
         self.past.get(&rid).and_then(|v| v.back()).is_some_and(|o| o.until > ts)
     }
     pub fn mem(&self) -> usize {
-        self.order.len() * 120 + (self.claims.len() + self.moved.len()) * 24 + self.keys.keys().map(|k| k.len() + 48).sum::<usize>()
+        self.order.len() * PER_VERSION + (self.claims.len() + self.moved.len()) * 24 + self.keys.keys().map(|k| k.len() + 48).sum::<usize>()
     }
 }
 /// How claims name a key of a unique index.
@@ -148,8 +151,6 @@ pub struct Overlay {
     /// Its own unique keys in use, and by which record.
     keys: HashMap<Vec<u8>, u32>,
     made: u32,
-    pub bytes: i64,
-    pub count: i64,
 }
 
 /// Snapshots kept open for a while so that later commands can read the same moment again, as snapshot sessions do.
@@ -175,7 +176,7 @@ pub static WINDOW: AtomicU64 = AtomicU64::new(300);
 /// Bytes that remembering replaced versions may take before old ones go early.
 const HISTORY: usize = 64 << 20;
 /// Versions remembered while the log is read at a start. They are the same ones, so there is the same limit.
-pub const HISTORY_READ: usize = HISTORY / 120;
+pub const HISTORY_READ: usize = HISTORY / PER_VERSION;
 fn window() -> i64 {
     WINDOW.load(Relaxed) as i64 * 1000
 }
@@ -515,7 +516,6 @@ impl Changes {
         self.claim(d, rid, &add, &[]);
         self.change(c, |o| {
             o.made += 1;
-            o.count += 1;
             o.ids.entry(hash).or_default().push(rid);
             o.keys.extend(add.into_iter().map(|k| (k, rid)));
             o.docs.insert(rid, Some(new.clone()));
@@ -552,7 +552,6 @@ impl Changes {
         crate::oplog::describe(c, Some(old), None, c.images());
         self.claim(d, rid, &[], &lose);
         self.change(c, |o| {
-            o.count -= 1;
             lose.iter().for_each(|k| _ = o.keys.remove(k));
             o.docs.insert(rid, None);
         });

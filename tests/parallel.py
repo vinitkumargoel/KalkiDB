@@ -4,6 +4,10 @@ of the groups, the last digit of sums and the errors too. A $limit larger than t
 usage: parallel.py <server binary> <free port> [seconds] [seed]
 Build the server with --features tiny-segments: it cuts collections into small slices then, and shares even small ones."""
 import random, shutil, subprocess, sys, tempfile, threading, time
+import os
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "harness"))
+import threads as thread_errors
+thread_errors.watch()
 import pymongo
 from bson import Decimal128, Int64, decode
 from bson.raw_bson import RawBSONDocument
@@ -76,7 +80,7 @@ try:
             try: list(m.t.c.aggregate([{"$unwind": {"path": "$none", "preserveNullAndEmptyArrays": True}}, {"$group": {"_id": "$_id", "a": {"$push": "$$ROOT"}}}], maxTimeMS=R.randrange(1, 9)))
             except OperationFailure as e: wrong.extend([e] if e.code != 50 else [])
     all = [threading.Thread(target=f, args=a) for f, a in [(write, (1,)), (write, (2,)), (read, ()), (read, ()), (read, ()), (give_up, ())]]
-    [t.start() for t in all]; time.sleep(min(10, seconds)); stop.set(); [t.join() for t in all]; assert not wrong, wrong[:3]
+    [t.start() for t in all]; time.sleep(min(10, seconds)); stop.set(); [t.join() for t in all]; assert not wrong + thread_errors.failed(), (wrong + thread_errors.failed())[:3]
     log.flush(); log.seek(0); assert p.poll() is None and "panicked" not in log.read()
     print(f"parallel: OK, {done} pipelines, {failed} of them with errors, seed {seed}")
 except BaseException: print("seed", seed); log.seek(0); print(log.read()[-800:]); raise

@@ -4,7 +4,7 @@ usage: attack.py <server binary> <free port> [section]...      sections: rights 
        attack.py --other <port> rights                         the same rights on an empty MongoDB started with --auth"""
 import base64, hashlib, hmac, os, random, shutil, socket, struct, subprocess, sys, tempfile, threading, time
 import bson, pymongo
-from pymongo.errors import OperationFailure, PyMongoError, AutoReconnect
+from pymongo.errors import OperationFailure, PyMongoError
 
 args = sys.argv[1:]
 other = args and args[0] == "--other"
@@ -129,8 +129,7 @@ def rights():
     for _ in range(170): deep = {"a": deep}
     got = code(lambda: r.one.command("createUser", "deep", pwd="x", roles=[], customData=deep)); check(got == 0 or r.one.command("usersInfo", "deep")["users"] == [], "user kept after a failed save")
     code(lambda: r.one.command("createIndexes", "c", indexes=[{"key": {"zz": 1}, "name": "zz", "partialFilterExpression": {"a": {"$eq": deep}}}]))
-    n = len(r.one.command("usersInfo", 1)["users"]), len(list(r.one.c.list_indexes()))
-    return r, n
+    r.one.command("usersInfo", 1), list(r.one.c.list_indexes())   # the server still answers
 
 def sock_auth(s, user, pw, db, cheat=None):
     """SCRAM-SHA-256 by hand; cheat names a step to do wrong."""
@@ -364,8 +363,7 @@ def heavy(kinds=None):
     now = [""]; th = threading.Thread(target=canary); th.start()
     for name, f in A.items():
         now[0] = name; t = time.time()
-        mt = ["maxTimeMS"]
-        try: pymongo.timeout; res = with_limit(f, 8)
+        try: res = with_limit(f, 8)
         except OperationFailure as e: res = f"{e.code} {str(e)[:70]}"
         except Exception as e: res = f"{type(e).__name__} {str(e)[:90]}"
         took = time.time() - t
@@ -431,6 +429,7 @@ def leave():
     check(c.t.c.count_documents({}) == 20000, "data")
 
 S = {"rights": (rights, ["--auth"], None), "signin": (signin, ["--auth"], None), "wire": (wire, ["--auth"], None), "slow": (slow, ["--replyMemory", "100"], None), "heavy": (heavy, ["--auth"], None), "script": (script, ["--auth"], None), "crowd": (crowd, [], 300), "leave": (leave, [], None)}
+if unknown := [w for w in wanted if w not in S]: sys.exit(f"no such section: {unknown}; there are {list(S)}")
 for name, (f, flags, limit) in S.items():
     if wanted and name not in wanted: continue
     before = bad, done; t = time.time()

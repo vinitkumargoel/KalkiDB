@@ -12,7 +12,7 @@ ANYORDER = ["$addToSet", "$setUnion"]
 FIELD = {"$mergeObjects": "$o", "$setUnion": "$a", "$concatArrays": "$a"}
 SETS = ["cursor.firstBatch.*.r"]
 def group(e, key="$g", before=(S1,), **k): return agg([*before, {"$group": {"_id": key, "r": e}}, S1], **k)
-def acc(feature, name, docs, es, key="$g", before=(S1,), run=maybe, **k): return case(AC, feature, name, {"c": docs}, [run(group(e, key, before)) for e in es], state=False, **({"sets": SETS} if feature in ANYORDER else {}), **k)
+def acc(feature, name, docs, es, key="$g", before=(S1,), **k): return case(AC, feature, name, {"c": docs}, [maybe(group(e, key, before)) for e in es], state=False, **({"sets": SETS} if feature in ANYORDER else {}), **k)
 def over_types(op, make, name="a value of every type"):
     """One group of each type alone, each type after a number, and all of them together."""
     n = {} if op not in ANYORDER else {"sets": SETS}
@@ -23,10 +23,10 @@ def over_types(op, make, name="a value of every type"):
             case(AC, op, name + ", before a number", {"c": two}, [maybe(agg([{"$match": {"k": k}}, {"$sort": {"s": -1}}, {"$group": {"_id": "$k", "r": make("$v")}}])) for k in TYPES], state=False, **n),
             case(AC, op, name + ", constant", {"c": [{"_id": 1}, {"_id": 2}]}, [maybe(agg([{"$group": {"_id": None, "r": make(lit(v))}}])) for k, v in TYPES.items() if k in CORE and k != "missing"], state=False, **n),
             case(AC, op, name + ", all in one group", {"c": one}, [maybe(agg([S1, {"$match": {"_id": {"$regex": p}}}, {"$group": {"_id": None, "r": make("$v")}}])) for p in ("", "^(int|long|missing|null)", "^(double|int)", "^(int|decimal)", "^(object|missing|null)", "^(array|missing)", "^string", "^(date|string)", "^(infinity|-inf|nan)")], state=False, **n)]
-def places(op, e, docs=G):
+def places(op, e):
     """Next to other accumulators, in the stages that group, after $unwind, and over many documents."""
     x = {"sets": SETS + ["cursor.firstBatch.*.r2"]} if op in ANYORDER else {}
-    return case(AC, op, "in every stage that takes accumulators", {"c": docs, "big": [{"_id": i, "g": "abcd"[i % 4], "v": i * 37 % 101, "a": [i % 9], "o": {f"k{i % 12}": i}, "w": i % 13} for i in range(3000)]}, [
+    return case(AC, op, "in every stage that takes accumulators", {"c": G, "big": [{"_id": i, "g": "abcd"[i % 4], "v": i * 37 % 101, "a": [i % 9], "o": {f"k{i % 12}": i}, "w": i % 13} for i in range(3000)]}, [
         maybe(agg([S1, {"$group": {"_id": "$g", "r": e, "n": {"$sum": 1}, "r2": e}}, S1])), maybe(agg([S1, {"$group": {"_id": None, "r": e}}])), maybe(agg([{"$match": {"_id": -1}}, {"$group": {"_id": None, "r": e}}])), maybe(agg([S1, {"$group": {"_id": {"a": "$g", "b": {"$type": "$v"}}, "r": e}}, S1])),
         maybe(agg([S1, {"$bucket": {"groupBy": "$_id", "boundaries": [0, 3, 100], "output": {"r": e}}}])), maybe(agg([S1, {"$bucketAuto": {"groupBy": "$_id", "buckets": 3, "output": {"r": e}}}])), maybe(agg([S1, {"$group": {"_id": "$g", "r": e}}, S1], "big")), maybe(agg([S1, {"$facet": {"f": [{"$group": {"_id": "$g", "r": e}}, S1]}}]) | {"cursor": {}}) if not x else maybe(agg([{"$count": "n"}])),
         maybe(agg([S1, {"$unwind": "$a"}, {"$group": {"_id": "$g", "r": e}}, S1])), maybe(agg([S1, {"$group": {"_id": "$g", "r": e}}, {"$match": {"r": {"$ne": None}}}, S1])), maybe(agg([S1, {"$group": {"_id": "$g", "r": e}}, S1], allowDiskUse=False))], state=False, **x)

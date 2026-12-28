@@ -11,9 +11,6 @@ The users are:
 A cell is one user, one command and one database. Commands are written so that being allowed does no harm: they name things
 that are not there or change nothing. Prints one JSON object per user and command, and exits with 1 if a cell differs."""
 import argparse
-import base64
-import hashlib
-import hmac
 import json
 import multiprocessing
 import os
@@ -26,6 +23,7 @@ from bson import Int64, ObjectId
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "../harness"))
+import wire
 P = argparse.ArgumentParser()
 P.add_argument("--binary", default=os.path.join(HERE, "../../target/release/kalkidb"))
 P.add_argument("--ours", type=int)
@@ -62,18 +60,10 @@ class Conn:
         return out
 
     def sign_in(self, name, pw, db):
-        bare = f"n={name},r={base64.b64encode(os.urandom(18)).decode()}"
-        a = self.ask(db, {"saslStart": 1, "mechanism": "SCRAM-SHA-256", "payload": ("n,," + bare).encode(), "options": {"skipEmptyExchange": True}})
-        if not a["ok"]:
-            raise RuntimeError(f"port {self.port}: {name} cannot sign in: {a}")
-        first = a["payload"].decode()
-        p = dict(x.split("=", 1) for x in first.split(","))
-        key = hmac.digest(hashlib.pbkdf2_hmac("sha256", pw.encode(), base64.b64decode(p["s"]), int(p["i"])), b"Client Key", "sha256")
-        final = f"c=biws,r={p['r']}"
-        proof = bytes(x ^ y for x, y in zip(key, hmac.digest(hashlib.sha256(key).digest(), f"{bare},{first},{final}".encode(), "sha256")))
-        r = self.ask(db, {"saslContinue": 1, "conversationId": 1, "payload": f"{final},p={base64.b64encode(proof).decode()}".encode()})
-        if not r["ok"]:
-            raise RuntimeError(f"port {self.port}: {name} cannot sign in: {r}")
+        try:
+            wire.sign_in(lambda cmd: self.ask(cmd["$db"], cmd), name, pw, db)
+        except wire.Refused as e:
+            raise RuntimeError(f"port {self.port}: {name} cannot sign in: {e.reply}") from None
         return self
 
 
@@ -273,36 +263,38 @@ if not (A.ours and A.mongodb):
     lab = Lab(A.binary)
     pair = lab.pair("auth")
     A.ours, A.mongodb, (A.user, A.password, _) = pair.ours.port, pair.real.port, BOSS
-people = users(admin(A.mongodb))
-missing = {port: prepare(port, people) for port in (A.mongodb, A.ours)}
-if missing[A.mongodb]:
-    sys.exit(f"MongoDB refused to make: {missing[A.mongodb]}")
-rows, bad, cells, holes = {}, 0, 0, 0
-with multiprocessing.Pool(4) as pool:
-    for port, name, r in pool.imap_unordered(task, [(port, p) for port in {A.mongodb, A.ours} for p in people if p["name"] not in missing[port]], 4):
-        rows[port, name] = r
-for port in {A.mongodb, A.ours}:
-    last(port, [p for p in people if p["name"] not in missing[port]], rows)
-for p in people:
-    a, b = rows[A.mongodb, p["name"]], rows.get((A.ours, p["name"]))
-    per = {}
-    for i, (name, db, _) in enumerate(CELLS + LAST):
-        cells += 1
-        ours = b[i] if b else ("cannot be made: " + missing[A.ours][p["name"]], "", False)
-        if a[i][0] != ours[0]:
-            hole = a[i][0] == "refused" and ours[2]
-            holes += hole
-            per.setdefault(name, []).append(f"{db}: MongoDB {a[i][0]}, ours {ours[0]}{' AND DID IT' if hole else ''}")
-            if A.show:
-                print(p["name"], name, db, a[i], ours, file=sys.stderr)
-        else:
-            per.setdefault(name, [])
-    for name, wrong in per.items():
-        bad += len(wrong)
-        print(json.dumps({"id": f"grid {p['name'] or 'not signed in'}: {name}", "area": AREA, "feature": p["feature"], "status": "fail" if wrong else "pass", "detail": "; ".join(wrong)[:400]}))
-for port in (A.mongodb, A.ours):
-    cleanup(port, people)
-print(f"{cells} checks of who may do what, {bad} differ, {holes} of them done although MongoDB refuses", file=sys.stderr)
-if lab:
-    lab.close()
+try:
+    people = users(admin(A.mongodb))
+    missing = {port: prepare(port, people) for port in (A.mongodb, A.ours)}
+    if missing[A.mongodb]:
+        sys.exit(f"MongoDB refused to make: {missing[A.mongodb]}")
+    rows, bad, cells, holes = {}, 0, 0, 0
+    with multiprocessing.get_context("fork").Pool(4) as pool:   # forkserver, the default from Python 3.14, would import this file again
+        for port, name, r in pool.imap_unordered(task, [(port, p) for port in {A.mongodb, A.ours} for p in people if p["name"] not in missing[port]], 4):
+            rows[port, name] = r
+    for port in {A.mongodb, A.ours}:
+        last(port, [p for p in people if p["name"] not in missing[port]], rows)
+    for p in people:
+        a, b = rows[A.mongodb, p["name"]], rows.get((A.ours, p["name"]))
+        per = {}
+        for i, (name, db, _) in enumerate(CELLS + LAST):
+            cells += 1
+            ours = b[i] if b else ("cannot be made: " + missing[A.ours][p["name"]], "", False)
+            if a[i][0] != ours[0]:
+                hole = a[i][0] == "refused" and ours[2]
+                holes += hole
+                per.setdefault(name, []).append(f"{db}: MongoDB {a[i][0]}, ours {ours[0]}{' AND DID IT' if hole else ''}")
+                if A.show:
+                    print(p["name"], name, db, a[i], ours, file=sys.stderr)
+            else:
+                per.setdefault(name, [])
+        for name, wrong in per.items():
+            bad += len(wrong)
+            print(json.dumps({"id": f"grid {p['name'] or 'not signed in'}: {name}", "area": AREA, "feature": p["feature"], "status": "fail" if wrong else "pass", "detail": "; ".join(wrong)[:400]}))
+    for port in (A.mongodb, A.ours):
+        cleanup(port, people)
+    print(f"{cells} checks of who may do what, {bad} differ, {holes} of them done although MongoDB refuses", file=sys.stderr)
+finally:   # also when MongoDB refuses a role, or a worker fails: our servers and their data would stay
+    if lab:
+        lab.close()
 sys.exit(bad > 0)

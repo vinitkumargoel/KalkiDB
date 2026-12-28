@@ -14,6 +14,7 @@ mod array;
 pub use array::*;
 #[path = "js_prim.rs"]
 mod prim;
+pub(crate) use prim::text_of;
 pub use prim::*;
 
 pub enum What {
@@ -984,25 +985,42 @@ fn table_get(js: &mut Js, this: Val, a: &Args, name: &str) -> R<Option<Val>> {
     let t = table(js, this, name)?;
     Ok(t.find.get(&k).map(|i| t.list[*i as usize].1))
 }
+/// Drops the list of a table that has no entry left, with the gaps that walks would else step over for good.
+fn start_over(t: &mut Table) {
+    t.list.clear();
+    t.walked = 0;
+    t.round = t.round.wrapping_add(1);
+}
 fn table_delete(js: &mut Js, this: Val, a: &Args) -> R<Val> {
     let k = map_key(js, a.at(js, 0));
     let t = table(js, this, "delete")?;
     let Some(i) = t.find.remove(&k) else { return Ok(Bool(false)) };
     t.bytes -= k.bytes();
     t.list[i as usize] = (Hole, Hole);
-    // gaps at the end can go without disturbing anybody walking the table
-    while t.list.last().is_some_and(|e| e.0 == Hole) {
+    if t.find.is_empty() {
+        start_over(t);
+        return Ok(Bool(true));
+    }
+    // gaps at the end can go, down to where walks have been
+    while t.list.len() > t.walked as usize && t.list.last().is_some_and(|e| e.0 == Hole) {
         t.list.pop();
     }
     Ok(Bool(true))
 }
 fn table_each(js: &mut Js, this: Val, a: &Args, name: &str) -> R<Val> {
     let mut i = 0;
-    table(js, this, "forEach")?;
+    let mut round = table(js, this, "forEach")?.round;
     let f = func(js, a, 0, name)?;
     let mark = js.vm.temp.len();
-    while let Some(&(k, v)) = table(js, this, "forEach")?.list.get(i) {
+    loop {
+        let t = table(js, this, "forEach")?;
+        if t.round != round {
+            (i, round) = (0, t.round);
+        }
+        let Some(&(k, v)) = t.list.get(i) else { break };
         i += 1;
+        let t = table(js, this, "forEach")?;
+        t.walked = t.walked.max(i as u32);
         if k != Hole {
             js.call(f, a.at(js, 1), &[v, k, this])?;
             js.vm.temp.truncate(mark);
@@ -1019,7 +1037,7 @@ fn table_clear(js: &mut Js, this: Val, _: &Args) -> R<Val> {
     let t = table(js, this, "clear")?;
     t.find.clear();
     t.bytes = 0;
-    t.list.fill((Hole, Hole));
+    start_over(t);
     Ok(Undef)
 }
 static MAP_PROTO: &[Spec] = &[

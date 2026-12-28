@@ -98,7 +98,9 @@ pub(super) fn walk(js: &mut Js, this: Val, a: &Args, whose: &str, gaps: bool, ba
             None if gaps => Undef,
             None => continue,
         };
-        let r = js.call(f, a.at(js, 1), &[v, Num(i as f64), Obj(o)])?;
+        // the function may take the item out of the list: it has to outlive the call all the same
+        js.vm.temp.push(v);
+        let r = js.call(f, a.at(js, 1), &[v, Num(i as f64), Obj(o)]).inspect_err(|_| js.vm.temp.truncate(mark))?;
         if let Some(r) = each(js, v, i, r)? {
             return Ok(Some(r));
         }
@@ -135,6 +137,8 @@ pub(super) fn sorted(js: &mut Js, mut v: Vec<Val>, f: Val, msg: &str) -> R<Vec<V
     }
     js.work(v.len() * 2)?;
     v.retain(|x| *x != Undef);
+    // a compare function or a toString may take items out of the list they came from: they have to stay
+    js.vm.temp.extend_from_slice(&v);
     let total = v.len();
     if f == Undef {
         let mut t = vec![];
@@ -346,7 +350,8 @@ pub(super) static ARRAY_PROTO: &[Spec] = &[
             x[from.min(x.len())..to.max(from).min(x.len())].to_vec()
         } else {
             let all = items(js, o)?;
-            all[from..to.max(from)].to_vec()
+            // its length may have changed since it was read above
+            all[from.min(all.len())..to.max(from).min(all.len())].to_vec()
         };
         js.work(v.len() / 8)?;
         js.array(v)
@@ -376,6 +381,8 @@ pub(super) static ARRAY_PROTO: &[Spec] = &[
     f("toLocaleString", 0, |js, this, _| {
         let o = js.to_object(this)?;
         let mut v = items(js, o)?;
+        // a method may take the items that wait for their turn out of the list
+        js.vm.temp.extend_from_slice(&v);
         for x in &mut v {
             if !matches!(x, Undef | Null) {
                 let k = js.key_from("toLocaleString");
@@ -388,7 +395,8 @@ pub(super) static ARRAY_PROTO: &[Spec] = &[
         join(js, v, Undef)
     }),
     f("reverse", 0, |js, this, _| {
-        let n = copy_of(js, this)?.len();
+        let o = js.to_object(this)?;
+        let n = len_of(js, o)?;
         js.work(n / 8)?;
         edit(js, this, |x| {
             x.reverse();
@@ -478,6 +486,8 @@ pub(super) static ARRAY_PROTO: &[Spec] = &[
         js.work(n / 16)?;
         let v = a.at(js, 0);
         edit(js, this, |x| {
+            // reading the arguments may have made the list shorter
+            let to = to.min(x.len());
             if from < to {
                 x[from..to].fill(v);
             }
@@ -492,8 +502,11 @@ pub(super) static ARRAY_PROTO: &[Spec] = &[
         let (from, end) = (rel(js, a.at(js, 1), n, 0)?, rel(js, a.at(js, 2), n, n)?);
         js.work(n / 16)?;
         edit(js, this, |x| {
-            let len = end.saturating_sub(from).min(n - to);
-            x.copy_within(from..from + len, to);
+            // reading the arguments may have made the list shorter
+            let len = end.min(x.len()).saturating_sub(from).min(x.len().saturating_sub(to));
+            if len > 0 {
+                x.copy_within(from..from + len, to);
+            }
             Undef
         })?;
         Ok(this)

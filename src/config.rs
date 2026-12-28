@@ -171,9 +171,6 @@ impl Config {
     /// Reads and checks a configuration.
     pub fn parse(d: &[u8]) -> Res<Config> {
         let c = Config::read(d)?;
-        if part() == Part::Config && !c.keeps {
-            return no("Nodes started with the --configsvr flag must have configsvr:true in their config");
-        }
         c.check()?;
         Ok(c)
     }
@@ -290,6 +287,10 @@ impl Config {
     }
     /// Do the members make sense together?
     pub fn check(&self) -> Res<()> {
+        // here, so that replSetReconfig cannot store what would not be read at the next start
+        if part() == Part::Config && !self.keeps {
+            return no("Nodes started with the --configsvr flag must have configsvr:true in their config");
+        }
         let n = self.members.len();
         if n == 0 || n > MAX_MEMBERS {
             return no(format!("Replica set configuration contains {n} members, but must have at least 1 and no more than  {MAX_MEMBERS}"));
@@ -383,13 +384,17 @@ impl Config {
     }
     /// Which configuration is the newer one.
     pub fn newer(&self, than: &Config) -> bool {
-        if self.term == than.term || self.term == -1 || than.term == -1 { self.version > than.version } else { self.term > than.term }
+        self.newer_than(than.version, than.term)
+    }
+    /// The same for one that is known by its version and term only.
+    pub fn newer_than(&self, version: i64, term: i64) -> bool {
+        if self.term == term || self.term == -1 || term == -1 { self.version > version } else { self.term > term }
     }
     /// Checks a change made with replSetReconfig.
     pub fn may_follow(&self, old: &Config, force: bool) -> Res<()> {
         let no = |m: String| err(INCOMPATIBLE, m);
         if self.id.is_some() && old.id.is_some() && self.id != old.id {
-            let h = |c: &Config| crate::txn::hex(&c.id.unwrap());
+            let h = |c: &Config| crate::hash::hex(&c.id.unwrap());
             return no(format!("New and old configurations differ in replica set ID; old was {}, and new is {}", h(old), h(self)));
         }
         if !force && !self.newer(old) {

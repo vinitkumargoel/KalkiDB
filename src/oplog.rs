@@ -41,6 +41,16 @@ pub const TXN: u32 = 1 << 14;
 
 /// Session id, hash of its user, transaction number.
 pub type SessionPart = [u8; 56];
+/// The session's key, then the number of its transaction or retryable write in little endian. It is stored like this.
+pub fn session_part(key: &[u8; 48], num: i64) -> SessionPart {
+    let mut p = [0; 56];
+    p[..48].copy_from_slice(key);
+    p[48..].copy_from_slice(&num.to_le_bytes());
+    p
+}
+pub fn part_number(p: &SessionPart) -> i64 {
+    rd64(&p[48..]) as i64
+}
 
 /// A command as the oplog shows it.
 pub struct Command {
@@ -383,15 +393,16 @@ fn diff_array(old: &[u8], new: &[u8], on: On, o: &mut Vec<u8>) {
 
 // ---- changes to the catalog ----
 
-pub fn doc(f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
-    let mut o = vec![];
-    let d = o.begin();
-    f(&mut o);
-    o.end(d);
-    o
-}
+pub use crate::bson::doc;
 pub fn uuid(o: &mut Vec<u8>, key: &str, u: &[u8; 16]) {
-    o.raw(BIN, key.as_bytes(), &[&[16, 0, 0, 0, 4][..], u].concat());
+    o.bin(key, 4, u);
+}
+/// A session as documents name it: `{id, uid}`, the two halves of its key.
+pub fn lsid(o: &mut Vec<u8>, name: &str, key: &[u8]) {
+    let l = o.begin_el(DOC, name.as_bytes());
+    o.bin("id", 4, &key[..16]);
+    o.bin("uid", 0, &key[16..48]);
+    o.end(l);
 }
 pub fn created(c: &Coll) {
     about(c, "create", None, |o| {
@@ -420,7 +431,7 @@ pub fn dropped_db(db: &str) {
 pub fn altered(c: &Coll, name: &str, old: Vec<u8>, rest: impl FnOnce(&mut Vec<u8>)) {
     about(c, name, Some(old), rest);
 }
-pub fn renamed(c: &Coll, to: &str, over: Option<&Coll>) {
+pub fn renamed(c: &Coll, to: &str, over: Option<(&Coll, i64)>) {
     if c.local() {
         return;
     }
@@ -428,11 +439,11 @@ pub fn renamed(c: &Coll, to: &str, over: Option<&Coll>) {
         o.str("renameCollection", &c.ns);
         o.str("to", to);
         o.bool("stayTemp", false);
-        if let Some(old) = over {
+        if let Some((old, _)) = over {
             uuid(o, "dropTarget", &old.uuid);
         }
     });
-    let old = over.map(|c| doc(|o| o.int("numRecords", c.read().ids.count as i64)));
+    let old = over.map(|(_, n)| doc(|o| o.int("numRecords", n)));
     command(c.db_name(), cmd, Some(c.uuid), old);
 }
 /// The record of a change to the catalog: `cmds` for the oplog, and beside them the entries that changed.
@@ -503,4 +514,30 @@ pub fn find<T>(log: &Log, ts: u64, f: impl Fn(&Rec) -> Option<T>) -> Res<T> {
         None => true,
     });
     hit.map_or_else(|| err(217, "Incomplete history detected: the oplog no longer holds what an earlier run of this write did"), Ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_session_is_named_by_the_two_halves_of_its_key() {
+        let key: [u8; 48] = std::array::from_fn(|i| i as u8 + 1);
+        let by_hand = doc(|o| {
+            let l = o.begin_el(DOC, b"_id");
+            o.raw(BIN, b"id", &[&[16, 0, 0, 0, 4][..], &key[..16]].concat());
+            o.raw(BIN, b"uid", &[&[32, 0, 0, 0, 0][..], &key[16..]].concat());
+            o.end(l);
+        });
+        assert_eq!(doc(|o| lsid(o, "_id", &key)), by_hand);
+    }
+    #[test]
+    fn session_parts() {
+        let key: [u8; 48] = std::array::from_fn(|i| i as u8 + 1);
+        let mut by_hand = key.to_vec();
+        by_hand.extend_from_slice(&[0x02, 0x01, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(session_part(&key, 0x0102)[..], by_hand[..]);
+        for n in [-1, i64::MAX] {
+            assert_eq!(part_number(&session_part(&key, n)), n);
+        }
+    }
 }

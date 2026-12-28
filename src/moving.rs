@@ -2,6 +2,7 @@
 //! that changed is fetched again. When it has caught up, writes at the other side are held back, the last changes come over,
 //! and the config servers hand the chunk over. Until then the documents that are here already are nobody's.
 use crate::bson::*;
+use crate::cluster::listed_uuid;
 use crate::cmd::Cx;
 use crate::err::*;
 use crate::mesh::{self, Set};
@@ -268,8 +269,7 @@ impl Take {
             if opt_int(c, "id", 0) == 0 {
                 return err(INTERRUPTED, format!("{} was dropped or renamed while a chunk of it moved", self.ns));
             }
-            let events = get(c, b"nextBatch").or_else(|| get(c, b"firstBatch"));
-            let mut ids: Vec<V> = events.iter().flat_map(|e| e.items()).filter_map(|e| get(opt_doc(e.v, "documentKey"), b"_id")).map(|e| V::new(e.t, e.v)).collect();
+            let mut ids: Vec<V> = mesh::batch(&d).filter_map(|e| get(opt_doc(e, "documentKey"), b"_id")).map(|e| V::new(e.t, e.v)).collect();
             ids.sort_by(|a, b| a.el().cmp(&b.el()));
             ids.dedup_by(|a, b| a.el().same(&b.el()));
             let at = shard::token_time(&d);
@@ -310,7 +310,7 @@ impl Take {
         loop {
             self.stopped()?;
             let c = opt_doc(&d, "cursor");
-            let docs: Vec<u8> = get(c, b"nextBatch").or_else(|| get(c, b"firstBatch")).iter().flat_map(|a| a.items()).flat_map(|e| e.v.to_vec()).collect();
+            let docs: Vec<u8> = mesh::batch(&d).flat_map(|d| d.iter().copied()).collect();
             // It has come from another shard meanwhile, or two of them have it. From a single shard one comes twice when it was deleted
             // and inserted again while this read. What is here may also be the copy that a document left behind when its shard key
             // changed, or one with another shard key: those are not in this range, stay, and make this fail.
@@ -466,7 +466,7 @@ impl Take {
             )?;
             loop {
                 let c = opt_doc(&d, "cursor");
-                get(c, b"nextBatch").or_else(|| get(c, b"firstBatch")).iter().flat_map(|a| a.items()).for_each(|e| docs.extend_from_slice(e.v));
+                mesh::batch(&d).for_each(|d| docs.extend_from_slice(d));
                 let id = opt_int(c, "id", 0);
                 if id == 0 {
                     return Ok(());
@@ -548,7 +548,7 @@ pub fn records(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             if here && ([Some(d).filter(|_| s.flags as u8 != oplog::DELETE), p.key, p.before].into_iter().flatten().any(ours) || p.key.is_none() && s.flags as u8 == oplog::DELETE) {
                 let x = o.begin_el(DOC, &idx(n));
                 n += 1;
-                o.raw(BIN, b"s", &[&[56, 0, 0, 0, 0][..], part].concat());
+                o.bin("s", 0, part);
                 // documents inserted together share their time: only the record itself tells which statement it is
                 o.i32("t", p.stmt.unwrap_or(was.stmt));
                 o.i32("f", s.flags as i32);
@@ -622,23 +622,10 @@ fn remove(own: &Arc<Set>, range: &str) -> Res<()> {
 /// Makes a collection that another shard has, with the same id, options and indexes.
 pub fn make(from: &Arc<Set>, to: &Arc<Set>, ns: &str, into: &str, uuid: &[u8]) -> Res<()> {
     let ((db, coll), new) = (ns.split_once('.').unwrap_or((ns, "")), into.split_once('.').map_or("", |x| x.1));
-    let have = |at: &Arc<Set>, coll: &str| -> Res<Option<Vec<u8>>> {
-        let d = at.ask(
-            &doc(|o| {
-                o.i32("listCollections", 1);
-                let f = o.begin_el(DOC, b"filter");
-                o.str("name", coll);
-                o.end(f);
-                o.str("$db", db);
-            }),
-            LONG,
-        )?;
-        Ok(get(opt_doc(&d, "cursor"), b"firstBatch").and_then(|a| a.items().next()).map(|e| e.v.to_vec()))
-    };
+    let have = |at: &Arc<Set>, coll: &str| mesh::listing(at, &format!("{db}.{coll}"), LONG);
     let Some(there) = have(from, coll)? else { return err(NS_NOT_FOUND, format!("{ns} does not exist on the shard {}", from.id)) };
-    let id = |d: &[u8]| get(opt_doc(d, "info"), b"uuid").map_or(vec![], |u| u.v.to_vec());
     match have(to, new)? {
-        Some(d) if id(&d) == uuid => {}
+        Some(d) if listed_uuid(&d) == uuid => {}
         Some(_) => return err(207, format!("{ns} exists on both shards, but with different ids")),
         None => {
             to.ask(
@@ -668,7 +655,7 @@ pub fn make(from: &Arc<Set>, to: &Arc<Set>, ns: &str, into: &str, uuid: &[u8]) -
             }),
             LONG,
         )?;
-        let now: Vec<V> = get(opt_doc(&list, "cursor"), b"firstBatch").iter().flat_map(|a| a.items()).filter(|e| opt_str(e.v, "name") != Some("_id_")).map(|e| V::own(DOC, crate::index::to_copy(e.v))).collect();
+        let now: Vec<V> = mesh::batch(&list).filter(|d| opt_str(d, "name") != Some("_id_")).map(|d| V::own(DOC, crate::index::to_copy(d))).collect();
         let only = |a: &[V], b: &[V]| -> Vec<V> { a.iter().filter(|x| !b.iter().any(|y| x.b == y.b)).map(|x| V::new(DOC, &x.b)).collect() };
         let (old, new_ones) = (only(&had, &now), only(&now, &had));
         if old.is_empty() && new_ones.is_empty() {

@@ -1,8 +1,10 @@
 """Many clients at once, with sums that must come out right whatever the order things happened in.
 usage: stress.py <port> <seconds> [processes] [threads]"""
-import bson, multiprocessing as mp, random, sys, threading, time
+import bson, multiprocessing as mp, os, random, sys, threading, time
 import pymongo
 from pymongo import ReturnDocument, UpdateOne, InsertOne, DeleteOne
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "harness"))
+import threads as thread_errors
 port, secs = int(sys.argv[1]), float(sys.argv[2])
 procs, threads = int(sys.argv[3]) if len(sys.argv) > 3 else 3, int(sys.argv[4]) if len(sys.argv) > 4 else 8
 
@@ -89,6 +91,7 @@ def long_jobs(d):
     return bad
 
 if __name__ == "__main__":
+    thread_errors.watch()   # pour() and the long jobs have no handler of their own
     c = pymongo.MongoClient("127.0.0.1", port); c.drop_database("stress"); d = c.stress
     d.jobs.create_index([("state", 1), ("pri", -1)]); d.unique.create_index("u", unique=True)
     d.bank.insert_many([{"g": i % 4, "acc": dict.fromkeys("abcd", 100)} for i in range(200)])
@@ -102,6 +105,8 @@ if __name__ == "__main__":
         "counts agree": (d.churn.estimated_document_count(), sum(1 for _ in d.churn.find()))}
     bad = [f"{k}: {a} != {b}" for k, (a, b) in checks.items() if a != b] + [e for x in r for e in x["errors"]][:5]
     bad += long_jobs(d)
+    bad += thread_errors.failed()
     bad += [f"invalid: {v}" for n in d.list_collection_names() for v in [d.command("validate", n, full=True)] if not v["valid"]]
     s = c.admin.command("serverStatus")
     print(f"{tot('ops')} operations by {procs * threads} clients, resident {s['mem']['resident']} MB;", "OK" if not bad else "\n".join(bad))
+    sys.exit(bool(bad))

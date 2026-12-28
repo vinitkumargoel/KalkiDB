@@ -6,12 +6,12 @@ use crate::err::*;
 use crate::expr::{self, SortSpec};
 use crate::query::{self, M, Path, key_str, seg_index};
 use crate::sorting;
+use crate::store::MAX_DOC;
 use crate::work;
 use std::cell::Cell;
 use std::cmp::Ordering;
 
-const MAX_DOC: usize = 16_777_216;
-
+#[derive(Clone)]
 enum Op {
     Set(V<'static>),
     Unset,
@@ -438,7 +438,7 @@ impl Update {
                     let at: Box<[u8]> = at.to_string().into_bytes().into();
                     for i in items {
                         let segs = i.segs.iter().map(|s| if &**s == b"$" { at.clone() } else { s.clone() }).collect();
-                        fixed.push(Item { segs, op: i.op.copy(), insert_only: i.insert_only });
+                        fixed.push(Item { segs, op: i.op.clone(), insert_only: i.insert_only });
                     }
                     fixed.sort_by(|a, b| path_cmp(&a.segs, &b.segs));
                 }
@@ -686,7 +686,7 @@ pub fn new_oid() -> [u8; 12] {
     static R: OnceLock<u64> = OnceLock::new();
     let r = R.get_or_init(expr::random_u64);
     let mut o = [0u8; 12];
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as u32;
+    let now = (crate::exec::now_ms() / 1000) as u32;
     o[..4].copy_from_slice(&now.to_be_bytes());
     o[4..9].copy_from_slice(&r.to_le_bytes()[..5]);
     o[9..].copy_from_slice(&N.fetch_add(1, Relaxed).to_be_bytes()[1..]);
@@ -885,24 +885,6 @@ fn edit(cx: &Cx, way: Option<&Way>, old: &[u8], array: bool, items: &[&Item], d:
 }
 
 impl Op {
-    fn copy(&self) -> Op {
-        match self {
-            Op::Set(v) => Op::Set(v.clone()),
-            Op::Unset => Op::Unset,
-            Op::Inc(v) => Op::Inc(v.clone()),
-            Op::Mul(v) => Op::Mul(v.clone()),
-            Op::Min(v) => Op::Min(v.clone()),
-            Op::Max(v) => Op::Max(v.clone()),
-            Op::Push { each, slice, sort, pos } => Op::Push { each: each.clone(), slice: *slice, sort: sort.clone(), pos: *pos },
-            Op::AddToSet(v) => Op::AddToSet(v.clone()),
-            Op::Pull(m, b) => Op::Pull(m.clone(), *b),
-            Op::PullAll(v) => Op::PullAll(v.clone()),
-            Op::Pop(b) => Op::Pop(*b),
-            Op::Date(b) => Op::Date(*b),
-            Op::Bit(b) => Op::Bit(b.clone()),
-            Op::Rename(s) => Op::Rename(s.clone()),
-        }
-    }
     /// Makes the field when it is missing.
     fn creates(&self) -> bool {
         !matches!(self, Op::Unset | Op::Pull(..) | Op::PullAll(_) | Op::Pop(_) | Op::Rename(_))
@@ -1032,7 +1014,8 @@ impl Op {
                 }
             }
             Op::Pull(..) | Op::PullAll(_) => {
-                let e = old.unwrap();
+                // an $unset of the same array item under another spelling (a.0, a.00) has taken it away
+                let Some(e) = old else { return Ok(None) };
                 let mut v = match array() {
                     Ok(v) => v,
                     Err(_) => return bad("Cannot apply $pull to a non-array value"),

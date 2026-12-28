@@ -17,7 +17,6 @@ def wc(feature, name, cmds, docs=W, area=WF, **k): return case(area, feature, na
 def types(op, arg, window={"documents": [-1, 0]}, name="a value of every type"):
     docs = [{"_id": f"{k} {i}", "k": k, "i": i, **d} for k, v in TYPES.items() for i, d in enumerate(({"v": 2}, {} if k == "missing" else {"v": v}, {"v": 5}))]
     return wc(op, name, [agg([{"$match": {"k": k}}, win(w(op, arg, window), {"i": 1}), {"$project": {"r": 1}}, S1]) for k in TYPES], docs)
-P = {"g": "$g"}
 def windowed(op, arg):
     """In every window, with and without partitions, up and down."""
     show = {"$project": {"r": 1}}

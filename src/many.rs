@@ -1,12 +1,12 @@
 //! Operators that make one value of many numbers: $min, $max, $sum, $avg and others, which are accumulators too; and $rand.
-use crate::acc::{AccDef, in_range, show};
+use crate::acc::{self, AccDef, fractions};
 use crate::acc_parse;
 use crate::arith::{read, read_mixed};
 use crate::bson::*;
 use crate::err::*;
 use crate::expr::{Ex, json};
 use crate::heap;
-use crate::ops::{Call, MANY, Op, Wrong, array, fault, named};
+use crate::ops::{Call, MANY, Op, array};
 use crate::percentile::percentile;
 use crate::sum::{Spread, Sum};
 use crate::work;
@@ -65,26 +65,15 @@ fn spread(a: &[V]) -> Spread {
 }
 
 fn read_few(op: &'static Op, e: &El) -> Res<Ex> {
-    let wrong = |op: &'static str, w: Wrong| match w {
-        Wrong::Shape(e) => fault(5787900, format!("specification must be an object; found {op}: {}", json(e))),
-        Wrong::Unknown(k) => fault(5787901, format!("Unknown argument for 'n' operator: {k}")),
-        Wrong::Missing("n") => fault(5787906, "Missing value for 'n'"),
-        Wrong::Missing(_) => fault(5787907, "Missing value for 'input'"),
-    };
-    Ok(named(op, e, &["n", "input"], wrong)?.fold())
+    // read as the accumulator of this name is
+    let kind = if op.name == "$minN" { acc::Op::MinN } else { acc::Op::MaxN };
+    let AccDef { n, arg, .. } = acc_parse::few("", op.name, kind, e)?;
+    Ok(Call::new(op, vec![n.unwrap(), arg]).fold())
 }
 /// The best n items of an array, the best first.
 fn few<'a>(a: &[V<'a>], better: fn(&El, &El) -> bool) -> Res<V<'a>> {
     let (n, input) = (a[0].el(), &a[1]);
-    if !n.is_num() {
-        return err(5787902, format!("Value for 'n' must be of integral type, but found {}", show(&n)));
-    }
-    in_range(&n)?;
-    let n = match n.as_i64() {
-        Some(n) if n > 0 => n as usize,
-        Some(n) => return err(5787908, format!("'n' must be greater than 0, found {n}")),
-        None => return err(5787903, format!("Value for 'n' must be of integral type, but found {}", show(&n))),
-    };
+    let n = acc::many(&n)?;
     if input.t != ARRAY {
         return err(5788200, "Input must be an array");
     }
@@ -137,11 +126,7 @@ fn ranks<'a>(f: &Call, a: &mut [V<'a>]) -> Res<V<'a>> {
         work::spend(v.len())?;
         percentile(v, ps)
     };
-    Ok(match v {
-        _ if f.name() == "$median" => v.map_or(V::null(), |v| V::f64(v[0])),
-        Some(v) => V::array(v.into_iter().map(V::f64)),
-        None => V::array(ps.iter().map(|_| V::null())),
-    })
+    Ok(fractions(f.name() == "$median", ps, v))
 }
 
 fn read_rand(op: &'static Op, e: &El) -> Res<Ex> {

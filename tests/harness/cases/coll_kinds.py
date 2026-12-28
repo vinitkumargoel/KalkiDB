@@ -3,15 +3,14 @@ pre- and post-images."""
 import datetime
 from bson import Binary, Code, Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex, Timestamp
 from lib import Ref
+from cases._make import no as bad, EN2, rows
 
 A = "Collection types, validation and collation"
 CASES = []
 def case(feature, name, setup, steps, **k): CASES.append({"area": A, "feature": feature, "name": name, "setup": setup, "steps": steps, **k})
-def bad(run, **k): return {"run": run, "fails": True, **k}
 def refused(feature, name, *runs, setup={}, taken=()):
     """One case for each; MongoDB accepts those in `taken`."""
     for n, r in enumerate(runs): case(feature, f"{name} {n}: {str(r)[:90]}", setup, [{"run": r}], fails=n not in taken)
-def rows(n, f=lambda i: {}): return [{"_id": i, **f(i)} for i in range(n)]
 def ins(c, *docs, **k): return {"insert": c, "documents": list(docs), **k}
 def upd(c, q, u, **k): return {"update": c, "updates": [{"q": q, "u": u, **k}]}
 def dele(c, q, limit=0): return {"delete": c, "deletes": [{"q": q, "limit": limit}]}
@@ -20,7 +19,6 @@ def agg(c, *p, **k): return {"run": {"aggregate": c, "pipeline": list(p), "curso
 def plan(run, *paths): return {"run": {"explain": run, "verbosity": "queryPlanner"}, "only": list(paths)}
 LISTC = {"run": {"listCollections": 1}, "unordered": True, "ignore": ["cursor.firstBatch.*.info.uuid"]}
 D = lambda *a: datetime.datetime(*a)
-EN2 = {"locale": "en", "strength": 2}
 
 # ---------------------------------------------------------------- capped
 F = "Capped"
@@ -125,7 +123,7 @@ case(F, "ignores the reader's collation, uses the collection's", {"c": {"options
 F = "validationLevel"
 OLD = {"c": {"docs": [{"_id": 1, "a": "old"}, {"_id": 2, "a": 5}]}}
 for lv in ("strict", "moderate", "off"):
-    case(F, f"{lv}, with documents that broke the rule before", OLD, [{"collMod": "c", "validator": {"a": {"$type": "number"}}, "validationLevel": lv}, LISTC, *[{"run": r, "fails": lv != "off" and (lv == "strict" or n not in (1, 6))} for n, r in enumerate((ins("c", {"_id": 3, "a": "x"}), upd("c", {"_id": 1}, {"$set": {"b": 1}}), upd("c", {"_id": 2}, {"$set": {"a": "x"}}), upd("c", {"_id": 4}, {"$set": {"a": "x"}}, upsert=True), ))], upd("c", {"_id": 1}, {"$set": {"a": 6}}), upd("c", {"_id": 2}, {"$set": {"a": 7}}), {"run": {"validate": "c"}, "only": ["valid", "nNonCompliantDocuments"]}])
+    case(F, f"{lv}, with documents that broke the rule before", OLD, [{"collMod": "c", "validator": {"a": {"$type": "number"}}, "validationLevel": lv}, LISTC, *[{"run": r, "fails": lv != "off" and (lv == "strict" or n != 1)} for n, r in enumerate((ins("c", {"_id": 3, "a": "x"}), upd("c", {"_id": 1}, {"$set": {"b": 1}}), upd("c", {"_id": 2}, {"$set": {"a": "x"}}), upd("c", {"_id": 4}, {"$set": {"a": "x"}}, upsert=True), ))], upd("c", {"_id": 1}, {"$set": {"a": 6}}), upd("c", {"_id": 2}, {"$set": {"a": 7}}), {"run": {"validate": "c"}, "only": ["valid", "nNonCompliantDocuments"]}])
 refused(F, "refused", {"create": "c", "validationLevel": "bogus"}, {"create": "c", "validationLevel": 5}, {"create": "c", "validationAction": "bogus"}, {"create": "c", "validationAction": 5})
 F = "validationAction"
 for ac in ("error", "warn", "errorAndLog"):

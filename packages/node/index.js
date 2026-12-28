@@ -16,6 +16,10 @@ const MUCH = 47_000_000;
 const BATCH = 2000;
 const SERIALIZE = ["ignoreUndefined", "serializeFunctions", "checkKeys"];
 const DESERIALIZE = ["promoteLongs", "promoteValues", "promoteBuffers", "useBigInt64", "bsonRegExp", "raw"];
+// options that say how a command is carried out: they are no fields of a collection or an index that it makes. A list of what to
+// take out, so that options which this package doesn't know go on to the database.
+const NOT_FIELDS = ["session", "writeConcern", "w", "j", "journal", "wtimeout", "wtimeoutMS", "readPreference", "fieldsAsRaw", "enableUtf8Validation", ...SERIALIZE, ...DESERIALIZE];
+const NOT_INDEX_FIELDS = [...NOT_FIELDS, "comment", "maxTimeMS", "commitQuorum"];
 
 // Quick commands are answered at once, and awaiting such answers alone never gets to timers and sockets. So this many
 // milliseconds after the first command of a turn of the event loop, the answers wait for the next turn, all for the same promise, which keeps
@@ -82,13 +86,21 @@ const put = (to, options, names) => {
   if (options) for (const n of names) if (options[n] !== undefined && options[n] !== null) to[n] = options[n];
   return to;
 };
-/** An order or the fields of an index, in any of the forms that the driver takes. */
-const keys = (k, direction = 1) => {
+const without = (from, names) => Object.fromEntries(Object.entries(from).filter(([n]) => !names.includes(n)));
+/** A read concern may be given as its level alone. */
+const levelled = (command) => {
+  if (typeof command.readConcern === "string") command.readConcern = { level: command.readConcern };
+  return command;
+};
+const WAYS = ["asc", "desc", "ascending", "descending"];
+const INDEX_WAYS = [...WAYS, "2d", "2dsphere", "text"]; // as in the driver, where "hashed" in a list is a field
+/** An order or the fields of an index, in any of the forms that the driver takes. `ways`: the words that can follow a field. */
+const keys = (k, direction = 1, ways = WAYS) => {
   const way = (d) => ({ asc: 1, ascending: 1, 1: 1, desc: -1, descending: -1, "-1": -1 })[d] ?? d;
   if (typeof k === "string") return new Map([[k, way(direction)]]);
   if (k instanceof Map) return new Map([...k].map(([f, d]) => [f, way(d)]));
   if (!Array.isArray(k)) return new Map(Object.entries(k).map(([f, d]) => [f, way(d)]));
-  if (k.length === 2 && typeof k[0] === "string" && (typeof k[1] === "number" || ["asc", "desc", "ascending", "descending"].includes(k[1]))) return new Map([[k[0], way(k[1])]]);
+  if (k.length === 2 && typeof k[0] === "string" && (typeof k[1] === "number" || ways.includes(k[1]))) return new Map([[k[0], way(k[1])]]);
   return new Map(k.flatMap((x) => (typeof x === "string" ? [[x, 1]] : Array.isArray(x) ? [[x[0], way(x[1] ?? 1)]] : [...keys(x)])));
 };
 const hint = (h) => (h === undefined || typeof h === "string" ? h : keys(h));
@@ -206,9 +218,9 @@ class Db {
   }
   stats(options) { return this.command(put({ dbStats: 1 }, options, ["scale"]), options); }
   async createCollection(name, options = {}) {
-    const { session, writeConcern, ...rest } = options;
-    await this.client.run(this.databaseName, concerned({ create: name, ...rest }, options, this), options);
-    return this.collection(name, options);
+    await this.client.run(this.databaseName, concerned({ create: name, ...without(options, [...NOT_FIELDS, "readConcern"]) }, options, this), options);
+    // the collection gets what goes for its commands, not the session nor what only describes it
+    return this.collection(name, pick(options, ["writeConcern", "w", "j", "journal", "readConcern", ...SERIALIZE, ...DESERIALIZE]));
   }
   listCollections(filter = {}, options = {}) { return new Cursor(this, null, put({ listCollections: 1, filter, cursor: {} }, options, ["nameOnly", "authorizedCollections", "comment"]), options); }
   async collections(options) { return (await this.listCollections({}, { ...options, nameOnly: true }).toArray()).map((c) => this.collection(c.name)); }
@@ -236,6 +248,7 @@ const concerned = (command, options, of) => {
 const aggregate = (of, coll, pipeline, options) => {
   if (!Array.isArray(pipeline)) throw new MongoAPIError("a pipeline is an array of stages");
   const c = put({ aggregate: coll, pipeline, cursor: options.batchSize === undefined ? {} : { batchSize: options.batchSize } }, options, ["allowDiskUse", "maxTimeMS", "bypassDocumentValidation", "collation", "comment", "let", "readConcern"]);
+  levelled(c);
   if (options.hint) c.hint = hint(options.hint);
   const end = pipeline.at(-1);
   if (options.out) c.pipeline = [...pipeline, { $out: options.out }];
@@ -376,24 +389,25 @@ class Collection {
     if (options.limit) pipeline.push({ $limit: options.limit });
     pipeline.push({ $group: { _id: 1, n: { $sum: 1 } } });
     const c = put({ aggregate: this.collectionName, pipeline, cursor: {} }, options, ["maxTimeMS", "collation", "comment", "readConcern"]);
+    levelled(c);
     if (options.hint) c.hint = hint(options.hint);
     return Number((await this.#run(c, options)).cursor.firstBatch[0]?.n ?? 0);
   }
   async estimatedDocumentCount(options) { return Number((await this.#run(put({ count: this.collectionName }, options, ["maxTimeMS", "comment"]), options)).n); }
-  async distinct(key, query = {}, options) { return (await this.#run(put({ distinct: this.collectionName, key, query }, options, ["maxTimeMS", "collation", "comment", "readConcern"]), options)).values; }
+  async distinct(key, query = {}, options) { return (await this.#run(levelled(put({ distinct: this.collectionName, key, query }, options, ["maxTimeMS", "collation", "comment", "readConcern"])), options)).values; }
   aggregate(pipeline = [], options = {}) { return aggregate(this, this.collectionName, pipeline, options); }
   /** The changes in this collection, as they happen. Needs the option `transactions`. */
   watch(pipeline = [], options = {}) { return new ChangeStream(this.client, this.dbName, this.collectionName, {}, pipeline, options); }
 
   // ---- the collection itself ----
 
-  async createIndex(spec, options = {}) { return (await this.createIndexes([{ key: keys(spec), ...options }], options))[0]; }
+  async createIndex(spec, options = {}) { return (await this.createIndexes([{ key: keys(spec, 1, INDEX_WAYS), ...options }], options))[0]; }
   async createIndexes(specs, options) {
-    const indexes = specs.map(({ session, key, name, ...o }) => {
-      const k = keys(key);
-      return { ...o, key: k, name: name ?? [...k].flat().join("_") };
+    const indexes = specs.map(({ key, name, ...o }) => {
+      const k = keys(key, 1, INDEX_WAYS);
+      return { ...without(o, NOT_INDEX_FIELDS), key: k, name: name ?? [...k].flat().join("_") };
     });
-    await this.#run(concerned(put({ createIndexes: this.collectionName, indexes }, options, ["commitQuorum", "comment"]), options, this), options);
+    await this.#run(concerned(put({ createIndexes: this.collectionName, indexes }, options, ["commitQuorum", "comment", "maxTimeMS"]), options, this), options);
     return indexes.map((i) => i.name);
   }
   dropIndex(index, options) { return this.#run(concerned({ dropIndexes: this.collectionName, index }, options, this), options); }
@@ -458,7 +472,9 @@ const statement = (operation, i, result) => {
   };
   switch (name) {
     case "insertOne": {
-      const doc = o.document ?? o;
+      // the document itself may stand in the place of { document }
+      const doc = o && typeof o === "object" && "document" in o ? o.document : o;
+      if (!doc || typeof doc !== "object") throw new MongoAPIError("a document is needed");
       doc._id ??= new ObjectId();
       result.insertedIds[i] = doc._id;
       return { kind: "insert", doc };
@@ -481,7 +497,7 @@ const statement = (operation, i, result) => {
 const FIND = ["skip", "projection", "collation", "comment", "maxTimeMS", "allowDiskUse", "let", "min", "max", "returnKey", "showRecordId", "noCursorTimeout", "tailable", "awaitData", "readConcern"];
 const findCommand = (c, o) => {
   if (!o) return c;
-  put(c, o, FIND);
+  levelled(put(c, o, FIND));
   if (o.sort && (typeof o.sort !== "object" || Object.keys(o.sort).length || o.sort.size)) c.sort = keys(o.sort);
   if (o.hint) c.hint = hint(o.hint);
   return c;
@@ -598,7 +614,13 @@ class Cursor {
     this.close();
     this.reset();
   }
-  clone() { return new this.constructor(this.db, this.coll, { ...this.command }, { ...this.options, batchSize: this.batch }); }
+  clone() {
+    // without options, so that they don't take the place of what was set on this cursor since
+    const c = new this.constructor(this.db, this.coll, { ...this.command }, {});
+    c.options = this.options;
+    c.batch = this.batch;
+    return c;
+  }
   set(name, value) {
     if (this.started) throw new MongoAPIError("Cursor is already initialized");
     this.command[name] = value;
@@ -670,8 +692,7 @@ class ClientSession {
     command.autocommit = false;
     if (this.#state === "starting") {
       command.startTransaction = true;
-      const level = this.#options.readConcern;
-      if (level) command.readConcern = typeof level === "string" ? { level } : level;
+      if (this.#options.readConcern) levelled(Object.assign(command, { readConcern: this.#options.readConcern }));
       this.#state = "open";
     }
   }

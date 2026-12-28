@@ -12,10 +12,7 @@ fn wrong<T>(field: &str, e: &El, want: &str) -> Res<T> {
     err(TYPE, format!("BSON field '{field}' is the wrong type '{}', expected type{s} '{want}'", type_name(e.t)))
 }
 fn stray<T>(of: &str, e: &El) -> Res<T> {
-    err(40415, format!("BSON field '{of}.{}' is an unknown field.", String::from_utf8_lossy(e.key)))
-}
-fn missing<T>(field: &str) -> Res<T> {
-    err(40414, format!("BSON field '{field}' is missing but a required field"))
+    unknown_field(&format!("{of}.{}", String::from_utf8_lossy(e.key)))
 }
 fn document(name: &str, e: &El) -> Res<()> {
     if e.t != DOC { wrong(&format!("{name}.{}", String::from_utf8_lossy(e.key)), e, "object") } else { Ok(()) }
@@ -99,7 +96,7 @@ fn subtype(t: u8) -> &'static str {
 /// Checks a required name.
 fn named_by(d: &El, k: &str, at: &str) -> Res<()> {
     match get(d.v, k.as_bytes()).filter(|e| !e.is_nullish()) {
-        None => err(40414, format!("BSON field '{at}.{k}' is missing but a required field")),
+        None => crate::err::missing(&format!("{at}.{k}")),
         Some(e) if e.t != STR => err(TYPE, format!("BSON field '{at}.{k}' is the wrong type '{}', expected type 'string'", type_name(e.t))),
         _ => Ok(()),
     }
@@ -154,10 +151,10 @@ pub fn check_id(e: &El, at: &str) -> Res<()> {
             b"id" => id = Some(x).filter(|x| x.t != NULL),
             b"uid" if x.t != NULL => check_uid(&x, &format!("{at}.uid"))?,
             b"uid" | b"txnNumber" | b"txnUUID" => {}
-            k => return err(40415, format!("BSON field '{at}.{}' is an unknown field.", String::from_utf8_lossy(k))),
+            k => return crate::err::unknown_field(&format!("{at}.{}", String::from_utf8_lossy(k))),
         }
     }
-    let Some(id) = id else { return err(40414, format!("BSON field '{at}.id' is missing but a required field")) };
+    let Some(id) = id else { return crate::err::missing(&format!("{at}.id")) };
     if id.t != BIN {
         return err(TYPE, format!("BSON field '{at}.id' is the wrong type '{}', expected type 'binData'", type_name(id.t)));
     }
@@ -388,7 +385,7 @@ pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
 fn named<'a>(cx: &Cx<'a>, of: &str) -> Res<Vec<El<'a>>> {
     let first = of.split('.').next().unwrap();
     if cx.arg.is_nullish() {
-        return err(40414, format!("BSON field '{first}.{}' is missing but a required field", cx.name));
+        return crate::err::missing(&format!("{first}.{}", cx.name));
     }
     if cx.arg.t != ARRAY {
         return err(TYPE, format!("BSON field '{first}.{}' is the wrong type '{}', expected type 'array'", cx.name, type_name(cx.arg.t)));
@@ -464,7 +461,7 @@ pub fn end_all(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     for s in &all {
         let known: &[&[u8]] = if pattern { &[b"lsid", b"uid", b"users", b"roles"] } else { &[b"user", b"db"] };
         if let Some(x) = iter(s.v).find(|x| !known.contains(&x.key)) {
-            return err(40415, format!("BSON field '{of}.{}' is an unknown field.", String::from_utf8_lossy(x.key)));
+            return crate::err::unknown_field(&format!("{of}.{}", String::from_utf8_lossy(x.key)));
         }
         if !pattern {
             for k in ["user", "db"] {
@@ -473,7 +470,7 @@ pub fn end_all(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             who.push((txn::user(opt_str(s.v, "user").unwrap(), opt_str(s.v, "db").unwrap()), None));
         } else if let Some(l) = get(s.v, b"lsid") {
             check_id(&l, &format!("{of}.lsid"))?;
-            let Some(u) = get(l.v, b"uid").filter(|u| u.t == BIN && u.v.len() == 37) else { return err(40414, format!("BSON field '{of}.lsid.uid' is missing but a required field")) };
+            let Some(u) = get(l.v, b"uid").filter(|u| u.t == BIN && u.v.len() == 37) else { return crate::err::missing(&format!("{of}.lsid.uid")) };
             who.push((u.v[5..].to_vec(), Some(raw_id(&l).to_vec())));
         } else if let Some(u) = get(s.v, b"uid") {
             check_uid(&u, &format!("{of}.uid"))?;

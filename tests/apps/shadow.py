@@ -5,7 +5,7 @@ The application talks to MongoDB and notices nothing. Both servers have to begin
 Commands run one after the other, so that both servers see the same order. Each kind of difference is written once, with the
 command that showed it; on SIGTERM or SIGINT a summary goes to standard output. Not compared: what only describes the server
 (statistics, plans), change streams and other cursors that wait, whose batches depend on time, and what follows from ids made by the server."""
-import argparse, collections, json, os, re, signal, socket, struct, sys, threading, time
+import argparse, collections, json, os, re, signal, socket, struct, sys, threading
 import bson
 sys.path[:0] = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "../harness")]
 from lib import documents, only_order, text, tidy  # noqa: E402
@@ -186,10 +186,8 @@ class Shadow:
         name = next(iter(cmd))
         if name in HELLO:
             cmd.pop("compression", None)
-            if "topologyVersion" in cmd:  # it waits for news
-                r = self.ask(a, msg(cmd))
-            else:
-                r = self.ask(a, msg(cmd))
+            r = self.ask(a, msg(cmd))
+            if "topologyVersion" not in cmd:  # one with it waits for news, which only one side is asked for
                 self.ask(b, msg({k: v for k, v in cmd.items() if k != "$clusterTime"}))
             c.sendall(msg(self.hello(r), to=rid))
             return

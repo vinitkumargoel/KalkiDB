@@ -49,9 +49,6 @@ fn number(cmd: &str, field: &str, e: &El) -> Res<i64> {
     }
     err(TYPE, format!("BSON field '{cmd}.{field}' is the wrong type '{}', expected types '[long, int, decimal, double]'", type_name(e.t)))
 }
-fn missing<T>(what: &str) -> Res<T> {
-    err(40414, format!("BSON field '{what}' is missing but a required field"))
-}
 fn json(d: &[u8]) -> String {
     crate::expr::json(&El { t: DOC, key: b"", v: d })
 }
@@ -143,7 +140,7 @@ impl Series {
                 b"bucketMaxSpanSeconds" => span = Some(number(AT, "bucketMaxSpanSeconds", &e)?),
                 b"bucketRoundingSeconds" => round = Some(number(AT, "bucketRoundingSeconds", &e)?),
                 b"fixedBucketing" => fixed = e.truthy(),
-                k => return err(40415, format!("BSON field '{AT}.{}' is an unknown field.", String::from_utf8_lossy(k))),
+                k => return crate::err::unknown_field(&format!("{AT}.{}", String::from_utf8_lossy(k))),
             }
         }
         let Some(time) = time else { return missing("create.timeseries.timeField") };
@@ -221,7 +218,7 @@ impl Series {
                 b"granularity" => g = Some(named(AT, "granularity", &SPANS.map(|x| (x.0, x)), &e)?),
                 b"bucketMaxSpanSeconds" => span = Some(number(AT, "bucketMaxSpanSeconds", &e)?),
                 b"bucketRoundingSeconds" => round = Some(number(AT, "bucketRoundingSeconds", &e)?),
-                k => return err(40415, format!("BSON field '{AT}.{}' is an unknown field.", String::from_utf8_lossy(k))),
+                k => return crate::err::unknown_field(&format!("{AT}.{}", String::from_utf8_lossy(k))),
             }
         }
         in_range(span, round)?;
@@ -357,7 +354,7 @@ pub fn images(cmd: &str, e: &El, ns: &str) -> Res<bool> {
     let at = format!("{cmd}.changeStreamPreAndPostImages");
     for x in iter(d) {
         if x.key != b"enabled" {
-            return err(40415, format!("BSON field '{at}.{}' is an unknown field.", String::from_utf8_lossy(x.key)));
+            return crate::err::unknown_field(&format!("{at}.{}", String::from_utf8_lossy(x.key)));
         }
         if x.t != BOOL && x.t != NULL {
             return wrong(&at, "enabled", &x, "bool");
@@ -365,7 +362,7 @@ pub fn images(cmd: &str, e: &El, ns: &str) -> Res<bool> {
     }
     get(d, b"enabled").filter(|x| x.t != NULL).map_or_else(|| missing(&format!("{at}.enabled")), |x| {
         let db = ns.split('.').next().unwrap_or(ns);
-        if x.truthy() && matches!(db, "admin" | "config" | "local") {
+        if x.truthy() && crate::store::internal_db(db) {
             return err(72, format!("changeStreamPreAndPostImages collection option is not supported on the {db} database"));
         }
         Ok(x.truthy())
@@ -542,7 +539,7 @@ pub fn fresh(b: &[u8], ns: &str) -> Res<()> {
     if let Some(e) = has("indexOptionDefaults") {
         for x in iter(object(C, "indexOptionDefaults", &e)?).filter(|x| x.t != NULL) {
             if x.key != b"storageEngine" {
-                return err(40415, format!("BSON field 'create.indexOptionDefaults.{}' is an unknown field.", String::from_utf8_lossy(x.key)));
+                return crate::err::unknown_field(&format!("create.indexOptionDefaults.{}", String::from_utf8_lossy(x.key)));
             }
             engine(object("create.indexOptionDefaults", "storageEngine", &x)?, true)?;
         }
@@ -583,7 +580,7 @@ pub fn shown_uuid(u: &[u8; 16]) -> String {
 pub fn no_check(ns: &str, uuid: Option<&[u8; 16]>) -> Res<()> {
     let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
     let with = uuid.map_or(String::new(), |u| format!(" with UUID {}", shown_uuid(u)));
-    if matches!(db, "admin" | "config" | "local") {
+    if crate::store::internal_db(db) {
         return invalid(format!("Document validators are not allowed on collection {ns}{with} in the {db} internal database"));
     }
     if name.starts_with("system.") { invalid(format!("Document validators not allowed on system collection {ns}{with}")) } else { Ok(()) }
@@ -639,6 +636,10 @@ fn encrypted(b: &[u8], e: &El) -> Res<()> {
     if has("capped").is_some_and(|c| c.truthy()) { err(6367301, "Encrypted collections cannot be capped") } else { Ok(()) }
 }
 impl Options {
+    /// Do writes have to look at the options?
+    pub fn choosy(&self) -> bool {
+        self.check.is_some() || self.series.is_some() || self.images
+    }
     /// Reads the options of a create command, or what the catalog kept of them.
     pub fn parse(b: &[u8], ns: &str) -> Res<Options> {
         const C: &str = "create";
@@ -879,7 +880,7 @@ fn clustered(e: &El) -> Res<String> {
             b"name" => name = text(AT, "name", &x)?.to_string(),
             b"unique" if x.t != BOOL && !x.is_num() => return err(TYPE, format!("BSON field '{AT}.unique' is the wrong type '{}', expected types '[double, decimal, bool, int, long]'", type_name(x.t))),
             b"unique" => unique = Some(x.truthy()),
-            k => return err(40415, format!("BSON field '{AT}.{}' is an unknown field.", String::from_utf8_lossy(k))),
+            k => return crate::err::unknown_field(&format!("{AT}.{}", String::from_utf8_lossy(k))),
         }
     }
     let Some(key) = key else { return missing("create.clusteredIndex.key") };
@@ -897,4 +898,14 @@ fn clustered(e: &El) -> Res<String> {
         return err(5979704, format!("Invalid clusteredIndex specification {{ v: {v}, key: {{ _id: 1 }}, name: \"{name}\", unique: true }}; cannot create a clusteredIndex with v={v}"));
     }
     Ok(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn choosy_options() {
+        assert!(!Options::default().choosy());
+        assert!(Options { images: true, ..Default::default() }.choosy());
+    }
 }

@@ -22,7 +22,7 @@ fn ask(cx: &mut Cx, db: &str, coll: &str, stages: Vec<Vec<u8>>, order: bool) -> 
     if router::on() {
         // the order in which documents came is that of one shard
         let d = if order { router::at_first(&format!("{db}.{coll}"), &body)? } else { router::command(db, |o| iter(&body).filter(|e| e.key != b"$db").for_each(|e| o.el(&e)))? };
-        return Ok(get(opt_doc(&d, "cursor"), b"firstBatch").iter().flat_map(|a| a.items()).map(|d| d.v.to_vec()).collect());
+        return Ok(crate::mesh::batch(&d).map(<[u8]>::to_vec).collect());
     }
     let srv = cx.srv;
     cx.within(db, "aggregate", iter(&body).next().unwrap(), &body, |x| {

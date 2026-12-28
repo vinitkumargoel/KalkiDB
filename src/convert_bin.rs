@@ -114,9 +114,28 @@ fn float(b: [u8; 4], big: bool) -> f64 {
 
 // ---- vectors ----
 
-const BITS: u8 = 0x10;
-const INT8: u8 = 0x03;
-const FLOAT32: u8 = 0x27;
+pub const BITS: u8 = 0x10;
+pub const INT8: u8 = 0x03;
+pub const FLOAT32: u8 = 0x27;
+
+/// The kind, the unused bits and the numbers of a vector's binary data; None when there is nothing in it.
+pub fn vector_parts(b: &[u8]) -> Res<Option<(u8, usize, &[u8])>> {
+    let (kind, unused, b) = match b {
+        [] => return Ok(None),
+        [_] => return err(10506601, "binData length invalid"),
+        [kind, unused, b @ ..] => (*kind, *unused as usize, b),
+    };
+    if !matches!(kind, BITS | INT8 | FLOAT32) {
+        return err(10506600, "Invalid dType for provided BinData vector. Valid options are 0x10 for PACKED_BIT, 0x03 for INT8, or 0x27 for FLOAT32.");
+    }
+    if unused > 7 || unused > 0 && kind != BITS {
+        return err(10506606, "Padding must be between 0 and 7 for PACKED_BIT vectors, or 0 otherwise");
+    }
+    if kind == FLOAT32 && b.len() % 4 != 0 {
+        return err(10506602, "BinData vector of type FLOAT32 has a length that is not a multiple of 4");
+    }
+    Ok(Some((kind, unused, b)))
+}
 
 /// The smallest of bits, bytes and floats that holds the numbers of an array.
 fn smallest(e: &El) -> Res<u8> {
@@ -159,25 +178,13 @@ fn vector(e: &El, big: bool, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 pub fn array(e: &El, big: bool) -> Res<V<'static>> {
-    let b = &e.v[5..];
     if e.v[4] != VECTOR {
         return failed("Conversion from binData to array is only supported for bindata with the vector subtype");
     }
-    let (kind, padding, b) = match b {
-        [] => return list([]),
-        [_] => return err(10506601, "binData length invalid"),
-        [kind, padding, b @ ..] => (*kind, *padding as usize, b),
-    };
-    if !matches!(kind, BITS | INT8 | FLOAT32) {
-        return err(10506600, "Invalid dType for provided BinData vector. Valid options are 0x10 for PACKED_BIT, 0x03 for INT8, or 0x27 for FLOAT32.");
-    }
-    if padding > 7 || padding > 0 && kind != BITS {
-        return err(10506606, "Padding must be between 0 and 7 for PACKED_BIT vectors, or 0 otherwise");
-    }
+    let Some((kind, padding, b)) = vector_parts(&e.v[5..])? else { return list([]) };
     match kind {
         BITS => list((0..(b.len() * 8).saturating_sub(padding)).map(|i| V::bool(b[i / 8] >> (7 - i % 8) & 1 == 1))),
         INT8 => list(b.iter().map(|x| V::i32(*x as i8 as i32))),
-        _ if b.len() % 4 > 0 => err(10506602, "BinData vector of type FLOAT32 has a length that is not a multiple of 4"),
         _ => list(b.chunks_exact(4).map(|x| V::f64(float([x[0], x[1], x[2], x[3]], big)))),
     }
 }

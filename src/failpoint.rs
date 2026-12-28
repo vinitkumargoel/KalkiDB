@@ -103,14 +103,14 @@ fn mode(e: &El) -> Res<Mode> {
     if e.t != DOC {
         return err(TYPE, "'mode' must be a string or JSON object");
     }
-    for (key, name) in [("times", "times"), ("skip", "skip"), ("activationProbability", "activationProbability")] {
+    for key in ["times", "skip", "activationProbability"] {
         let Some(n) = get(e.v, key.as_bytes()) else { continue };
         if !n.is_num() {
-            return err(TYPE, format!("Expected field \"{name}\" to have numeric type, but found {}", type_name(n.t)));
+            return err(TYPE, format!("Expected field \"{key}\" to have numeric type, but found {}", type_name(n.t)));
         }
         if key == "activationProbability" {
             let p = n.as_f64();
-            return if (0.0..=1.0).contains(&p) { Ok(Mode::Chance(p)) } else { bad(format!("activationProbability must be between 0.0 and 1.0; found {}", crate::check::shown(p))) };
+            return if (0.0..=1.0).contains(&p) { Ok(Mode::Chance(p)) } else { bad(format!("activationProbability must be between 0.0 and 1.0; found {}", crate::show::general(p, 6))) };
         }
         let n = n.whole();
         if n < 0 {

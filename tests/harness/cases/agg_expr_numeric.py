@@ -12,7 +12,6 @@ COMPARE = ["$cmp", "$eq", "$ne", "$gt", "$gte", "$lt", "$lte"]
 DOCS = [{"_id": 1, "a": 5, "b": 3, "f": 0.5, "l": L(9007199254740993), "d": Dec("1.10"), "n": None, "s": "x", "t": D(2024, 1, 31), "r": [1, 2, 3]},
         {"_id": 2, "a": -12, "b": 7, "f": -0.25, "l": L(-3), "d": Dec("-2.5"), "n": None, "s": "", "t": D(1960, 5, 5, 1, 2, 3, 4000), "r": []},
         {"_id": 3, "a": 1, "b": 1, "f": 1.0, "l": L(0), "d": Dec("0E-10"), "n": None, "t": D(1970, 1, 1), "r": [[1]]}]
-NUM = [{"_id": i, "v": TYPES[k]} for i, k in enumerate(NUMBERS)]
 
 for op in ONE + TWO + MANY + COMPARE + ["$round", "$trunc", "$cond", "$ifNull", "$switch", "$rand"]: add(arity(op))
 for op in ONE: add(sweep(op), sweep(op, lambda x: {op: [x]}, "every type in a list"), contexts(op, {op: "$f"}, DOCS))
@@ -69,7 +68,7 @@ for op in ONE[8:22]:
     vals = [a for a in ANGLES if not (op in ("$asin", "$acos", "$atanh") and abs(float(str(a))) > 1) and not (op == "$acosh" and float(str(a)) < 1)]
     add(exprs(op, "chosen angles", [{"_id": i, "v": v} for i, v in enumerate(vals)], [{op: "$v"}, {"$type": {op: "$v"}}, {op: {"$abs": "$v"}}] if op != "$acosh" else [{op: "$v"}]), consts(op, "chosen constants", [{op: v} for v in vals]))
 add(consts("$atan2", "quadrants", [{"$atan2": [y, x]} for y in (0, 1, -1, -0.0, INF, Dec("1")) for x in (0, 1, -1, -0.0, -INF, Dec("-2"))]), consts("$atanh", "the ends", [{"$atanh": 1}, {"$atanh": -1}, {"$atanh": 1.0}, {"$atanh": Dec("1")}, {"$atanh": Dec("-1")}]),
-    exprs("$rand", "a new number from 0 to 1 for each document", [{"_id": i} for i in range(50)], [{"$and": [{"$gte": [{"$rand": {}}, 0]}, {"$lt": [{"$rand": {}}, 1]}]}, {"$type": {"$rand": {}}}, {"$eq": [{"$rand": {}}, {"$rand": {}}]}, {"$rand": {}} and {"$type": {"$rand": []}}]),
+    exprs("$rand", "a new number from 0 to 1 for each document", [{"_id": i} for i in range(50)], [{"$and": [{"$gte": [{"$rand": {}}, 0]}, {"$lt": [{"$rand": {}}, 1]}]}, {"$type": {"$rand": {}}}, {"$eq": [{"$rand": {}}, {"$rand": {}}]}, {"$type": {"$rand": []}}]),
     case(EXPR, "$rand", "differs between documents, and picks a part", {"c": [{"_id": i} for i in range(400)]}, [agg([{"$group": {"_id": {"$rand": {}}}}, {"$count": "n"}]), agg([{"$match": {"$expr": {"$lt": [{"$rand": {}}, 0.5]}}}, {"$count": "n"}, {"$project": {"ok": {"$and": [{"$gt": ["$n", 100]}, {"$lt": ["$n", 300]}]}}}])], state=False))
 
 # Bits.

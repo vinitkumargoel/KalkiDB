@@ -101,12 +101,14 @@ while time.time() < end:
         by, most = [(R.choice("abc"), R.choice([1, -1]))], R.choice([0, 0, 3, 30])
         try:
             keys = {d["_id"]: plain(d["k"]) for d in c.find(f, {"k": {"$meta": "sortKey"}}, sort=by, hint=[("$natural", 1)], **o)}
+        except OperationFailure: refused += 1   # no order by this field, whatever the plan
+        else:
             order = list(keys.values())[:most or None]
-            got = [keys.get(d["_id"], "not one of them") for d in c.find(f, sort=by, limit=most, **o)]
+            try: got = [keys.get(d["_id"], "not one of them") for d in c.find(f, sort=by, limit=most, **o)]
+            except OperationFailure as e: got = [str(e)]   # the planner's index must not refuse what the scan could do
             if got != order:
                 wrong += 1
                 if wrong < 6: print(f"sorted by {by} limit {most}: {next(((n, a, b) for n, (a, b) in enumerate(zip(got, order)) if a != b), (len(got), len(order)))} {f} {o} indexes {[(i['key'], [k for k in i if k not in ('v', 'key')]) for i in c.index_information().values()]}"[:900])
-        except OperationFailure: refused += 1
         for name, run in tries.items():
             tried += 1
             try: got = run()

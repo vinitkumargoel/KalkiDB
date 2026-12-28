@@ -338,7 +338,11 @@ impl<T: Serialize> Collection<T> {
         self.replace_with(filter, value, doc! {}, None)
     }
     pub fn replace_with(&self, filter: Document, value: &T, options: Document, session: Option<&mut Session>) -> Result<UpdateResult> {
-        self.update(filter, bson::serialize_to_bson(value)?, false, options, session)
+        let value = bson::serialize_to_bson(value)?;
+        if value.as_document().is_some_and(|d| d.keys().next().is_some_and(|k| k.starts_with('$'))) {
+            return Err(Error::Usage("a replacement is a whole document; update_one takes operators such as $set".into()));
+        }
+        self.update(filter, value, false, options, session)
     }
 }
 impl<T: DeserializeOwned> Collection<T> {

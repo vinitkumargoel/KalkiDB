@@ -136,6 +136,14 @@ impl Unit {
             _ => return None,
         })
     }
+    /// Milliseconds as windows count them, where a day is always 24 hours; 0 for those that are made of months.
+    pub fn millis(self) -> i64 {
+        match self {
+            Day => DAY,
+            Week => 7 * DAY,
+            _ => self.fixed().unwrap_or(0),
+        }
+    }
     /// Refuses amounts that are too large to add.
     fn limit(self, n: i64) -> Res<()> {
         let (name, _, most) = UNITS[self as usize];

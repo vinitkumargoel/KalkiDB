@@ -33,8 +33,7 @@ fn constant(e: &El) -> Option<Res<Ex>> {
         Ok(x) => x,
         e => return Some(e),
     };
-    let mut reads = vec![];
-    (x.deps(&mut reads) && reads.is_empty()).then_some(Ok(x))
+    crate::acc_parse::fixed(&x).then_some(Ok(x))
 }
 fn number(e: &El) -> Res<Ex> {
     let k = key_str(e.key)?;
@@ -87,7 +86,7 @@ impl GeoNear {
                 "includeLocs" => g.shape = Some(place(&e, 16607)?),
                 "minDistance" => least = Some(e),
                 "maxDistance" => most = Some(e),
-                "spherical" => g.spherical = expr::truthy(&e),
+                "spherical" => g.spherical = e.truthy(),
                 "query" if e.t == DOC => g.query = query::parse(e.v)?,
                 "query" => return err(TYPE, "query must be an object"),
                 "distanceMultiplier" if !e.is_num() => return err(TYPE, "distanceMultiplier must be a number"),
@@ -128,7 +127,7 @@ impl GeoNear {
                 None => return err(5892921, "Failed to optimize pipeline :: caused by :: Must specify 'key' option for $geoNear on a time-series collection"),
                 Some(k) => n.free = !s.is_meta(&k.s),
             }
-            if !matches!(&self.query, M::True) && !matches!(&self.query, M::And(v) if v.is_empty()) {
+            if !self.query.empty() {
                 return err(1938439, "Failed to optimize pipeline :: caused by :: Must not specify 'query' for $geoNear on a time-series collection; use $match instead");
             }
         }
@@ -177,7 +176,7 @@ impl GeoNear {
 pub const LATE: &str = "$geoNear was not the first stage in the pipeline after optimization. Is optimization disabled or inhibited?";
 /// $geoNear can only come first.
 pub fn placed(v: &[Stage]) -> Res<()> {
-    let first = v.iter().position(|s| !matches!(s, Stage::Match(M::True)) && !matches!(s, Stage::Match(M::And(v)) if v.is_empty()));
+    let first = v.iter().position(|s| !matches!(s, Stage::Match(m) if m.empty()));
     if v.iter().enumerate().any(|(i, s)| matches!(s, Stage::GeoNear(_)) && Some(i) != first) {
         return err(40603, LATE);
     }

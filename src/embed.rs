@@ -3,6 +3,7 @@
 use crate::bson::*;
 use crate::cmd::{self, Outcome, Server, Session, Who};
 use crate::err::*;
+use crate::net::STACK;
 use crate::news::{self, Waits};
 use crate::own::{self, Own};
 use crate::repl::Repl;
@@ -13,15 +14,12 @@ use std::cell::{Cell, UnsafeCell};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::mem::ManuallyDrop;
-use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, RwLock, RwLockReadGuard, TryLockError, Weak};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-/// Regular expressions and nested documents recurse, and the threads of an application may have little room for that.
-const STACK: usize = 16 << 20;
 /// Commands that run at the same time without having to set up anything.
 const SEATS: usize = 64;
 /// The set that a database with transactions is a member of: the only one.
@@ -146,6 +144,7 @@ extern "C" fn child() {
     crate::crew::forked();
     crate::fail::forked();
     crate::failpoint::forked();
+    crate::params::forked();
     crate::recent::forked();
     crate::server::forked();
     crate::status::forked();
@@ -160,6 +159,13 @@ pub fn renew<T>(m: &'static Mutex<T>, new: T) {
     if let Err(TryLockError::WouldBlock) = m.try_lock() {
         // SAFETY: this is the only thread, and it is in the handler above. What was there is not dropped, as it may be broken.
         unsafe { std::ptr::write(std::ptr::from_ref(m).cast_mut(), Mutex::new(new)) };
+    }
+}
+/// The same for a lock with readers.
+pub fn renew_rw<T>(m: &'static RwLock<T>, new: T) {
+    if let Err(TryLockError::WouldBlock) = m.try_write() {
+        // SAFETY: as in renew().
+        unsafe { std::ptr::write(std::ptr::from_ref(m).cast_mut(), RwLock::new(new)) };
     }
 }
 
@@ -357,8 +363,7 @@ impl Engine {
             }
             r.limit(&db);
         }
-        let told = |e: Err| io::Error::other(e.msg);
-        state::load(&db).map_err(told)?;
+        state::load(&db)?;
         state::no_waiting();
         let srv = Arc::new(Server::new(db, repl, false, 27017, None, i64::MAX, None));
         let news: Arc<News> = Arc::default();
@@ -371,7 +376,7 @@ impl Engine {
             fail::on_failure(move || news.upgrade().iter().for_each(|n| n.ring()));
         }
         match &srv.repl {
-            Some(r) => r.alone(&srv).map_err(told)?,
+            Some(r) => r.alone(&srv)?,
             None => out::sweep(&srv.db),
         }
         let mut e = Engine { srv: ManuallyDrop::new(srv), own, seats: (0..SEATS).map(|_| Mutex::default()).collect(), news, flushing: Mutex::default(), sync: None, chores: None, expiry: None, path: path.clone(), forks: FORKS.load(Relaxed) };
@@ -570,8 +575,8 @@ impl Seat {
         let who = Arc::new(Who { addr: "inside the application".into(), about: Default::default() });
         srv.clients.lock().unwrap().insert(id, who.clone());
         srv.conns.fetch_add(1, Relaxed);
-        let here = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let sess = Session { id, who, client: here, server: here, local: true, cert: None, users: vec![], ids: vec![], privs: vec![], roles: None, ver: 0, acts: false, scram: None, gone: Arc::default(), apis: 0, exhaust: false, next: None, packs: vec![], met: false, last: Default::default() };
+        // the application is on this machine, and may make the first user
+        let sess = Session { id, ..Session::new(who, true, false) };
         Ok(Seat { sess, stats: srv.thread_stats(), counter: store::new_counter(), busy: gate::counter(), stack: Stack::new()? })
     }
 }
@@ -611,4 +616,46 @@ impl Drop for Stack {
 /// The last lines of the log go to `f` from now on: warnings, and what was found when a database was opened after a crash.
 pub fn log_to(f: Option<Box<dyn Fn(&str) + Send>>) {
     server::hear(f);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// A fork while another thread reads the server's parameters must leave the new process able to change them.
+    #[test]
+    fn parameters_can_be_set_after_a_fork() {
+        let dir = std::env::temp_dir().join(format!("kalkidb-fork-{}", std::process::id()));
+        // opening a database sets up what runs at a fork
+        let db = Database::open(&dir, Options::default()).unwrap();
+        crate::params::startup("ttlMonitorSleepSecs=60").unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let stuck = std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    while !stop.load(Relaxed) {
+                        crate::params::given(); // holds the lock for reading
+                    }
+                });
+            }
+            let stuck = (0..500).any(|_| {
+                // SAFETY: the new process only writes one parameter, and ends without running anything else.
+                unsafe {
+                    let pid = libc::fork();
+                    if pid == 0 {
+                        libc::alarm(5);
+                        let ok = crate::params::startup("ttlMonitorSleepSecs=60").is_ok();
+                        libc::_exit(!ok as i32);
+                    }
+                    let mut status = 0;
+                    libc::waitpid(pid, &mut status, 0);
+                    !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 0
+                }
+            });
+            stop.store(true, Relaxed);
+            stuck
+        });
+        db.close();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!stuck, "a new process could not set a parameter");
+    }
 }

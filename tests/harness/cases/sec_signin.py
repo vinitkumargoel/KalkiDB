@@ -257,8 +257,9 @@ case("connectionStatus", "one user", user(roles=["read", {"role": "dbAdmin", "db
 case("connectionStatus", "privileges", {"createRole": "r", "privileges": [{"resource": {"db": "@db", "collection": "c"}, "actions": ["find", "insert"]}, {"resource": {"db": "@db", "collection": ""}, "actions": ["find"]}], "roles": []}, user(roles=["r"]), on("a", {**STATUS, "showPrivileges": True}, "u"))
 case("connectionStatus", "privileges of a role inside a role", {"createRole": "r", "privileges": [{"resource": {"db": "@db", "collection": "c"}, "actions": ["find"]}], "roles": []}, {"createRole": "s", "privileges": [], "roles": ["r"]}, user(roles=["s"]), on("a", {**STATUS, "showPrivileges": True}, "u"))
 case("connectionStatus", "unknown option", no({**STATUS, "x": 1}), no({**STATUS, "showPrivileges": "yes"}))
-for c in CASES[-5:]:
-    c["area"] = "Other commands"
+for c in CASES:
+    if c["feature"] == "connectionStatus":
+        c["area"] = "Other commands"
 
 # ---- rights that change while the user is connected ----
 LIVE = "Access control (--auth)"

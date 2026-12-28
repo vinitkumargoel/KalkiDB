@@ -14,7 +14,6 @@ pub const STALE: i32 = 13388;
 
 #[derive(Clone)]
 pub struct Home {
-    pub name: String,
     pub primary: String,
     pub uuid: Vec<u8>,
     pub ver: i64,
@@ -170,14 +169,6 @@ impl Key {
     pub fn end(&self, max: bool) -> Vec<u8> {
         doc(|o| self.fields.iter().for_each(|(p, _)| o.raw(if max { MAXKEY } else { MINKEY }, p.s.as_bytes(), b"")))
     }
-    /// The key alone, out of a document.
-    pub fn cut(&self, d: &[u8], o: &mut Vec<u8>) {
-        for (p, _) in &self.fields {
-            if let Some(e) = get_path(d, p.s.as_bytes()) {
-                o.raw(e.t, p.s.as_bytes(), e.v);
-            }
-        }
-    }
     /// The parts of its order a filter can match in. None: all of it.
     pub fn ranges(&self, m: &M) -> Option<Vec<plan::Range>> {
         let same = collation::same(None, collation::current());
@@ -273,7 +264,7 @@ impl Route {
     pub fn read(ns: &str, d: &[u8]) -> Res<Route> {
         let home = get(d, b"db").filter(|e| e.t == DOC).map(|e| {
             let v = opt_doc(e.v, "version");
-            Home { name: opt_str(e.v, "_id").unwrap_or("").into(), primary: opt_str(e.v, "primary").unwrap_or("").into(), uuid: get(v, b"uuid").map_or(vec![], |u| u.v.to_vec()), ver: opt_int(v, "lastMod", 1), since: get(v, b"timestamp").filter(|t| t.t == TS && opt_int(v, "lastMod", 1) > 1).map_or(0, |t| rd64(t.v)) }
+            Home { primary: opt_str(e.v, "primary").unwrap_or("").into(), uuid: get(v, b"uuid").map_or(vec![], |u| u.v.to_vec()), ver: opt_int(v, "lastMod", 1), since: get(v, b"timestamp").filter(|t| t.t == TS && opt_int(v, "lastMod", 1) > 1).map_or(0, |t| rd64(t.v)) }
         });
         let table = match get(d, b"coll").filter(|e| e.t == DOC) {
             None => None,

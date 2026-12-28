@@ -1,5 +1,6 @@
 //! $jsonSchema: its compiled form and matching, and the explanation of why a document fails a collection's validator.
 use crate::bson::*;
+use crate::dec::Dec;
 use crate::err::*;
 use crate::expr;
 use crate::query::{self, Cmp, key_str};
@@ -492,8 +493,10 @@ fn multiple(a: &El, b: &El) -> bool {
             return Some((e.as_i64()?.unsigned_abs() as u128, 0));
         }
         if e.t == DEC {
-            let bits = u128::from_le_bytes(e.v[..16].try_into().unwrap());
-            return Some(if bits >> 125 & 3 == 3 { (0, 0) } else { (bits & ((1 << 113) - 1), (bits >> 113) as i32 % (1 << 14) - 6176) });
+            return match Dec::read(e.v) {
+                Dec::Num { coef, exp, .. } => Some((coef, exp)),
+                _ => None,
+            };
         }
         let s = format!("{:.14e}", f.abs());
         let (m, x) = s.split_once('e')?;
@@ -550,6 +553,9 @@ impl Schema {
                 Rule::Fields(v) => v.iter().map(|x| x.1.weight()).sum(),
                 Rule::Each(s) | Rule::Not(s) => s.weight() * 2,
                 Rule::All(v) | Rule::Any(v) | Rule::One(v) | Rule::List(v) => v.iter().map(Schema::weight).sum(),
+                Rule::Rest(_, Some(s)) => s.weight() * 2,
+                Rule::Other(v, _, other) => v.iter().map(|x| x.1.weight()).chain(other.iter().flatten().map(Schema::weight)).sum(),
+                Rule::Needs(v) => v.iter().map(|x| if let Need::Schema(s) = &x.1 { s.weight() } else { 2 }).sum(),
                 _ => 2,
             })
             .sum::<usize>()
@@ -678,6 +684,9 @@ fn titles(o: &mut Vec<u8>, raw: &[u8]) {
 fn strings<'a>(o: &mut Vec<u8>, key: &str, v: impl Iterator<Item = &'a [u8]>) {
     array(o, key, |o, n| {
         for s in v {
+            if !keep(s.len() + 16) {
+                break;
+            }
             let s = V::str_bytes(s);
             o.raw(STR, &idx(*n), &s.b);
             *n += 1;
@@ -685,7 +694,9 @@ fn strings<'a>(o: &mut Vec<u8>, key: &str, v: impl Iterator<Item = &'a [u8]>) {
     });
 }
 fn value(o: &mut Vec<u8>, key: &str, e: &El) {
-    o.raw(e.t, key.as_bytes(), e.v);
+    if keep(e.v.len()) {
+        o.raw(e.t, key.as_bytes(), e.v);
+    }
 }
 
 impl Schema {
@@ -719,22 +730,62 @@ impl Schema {
         });
     }
 }
+/// The most that the details of one document may come to, as in MongoDB. Larger ones leave out what grows with the
+/// document and the validator, and if that is not enough, only say so.
+const MAX_DETAILS: usize = 12 << 20;
+/// MongoDB's most for `consideredValues`.
+const MAX_CONSIDERED: usize = 10;
+/// What the details that are being made may still take in.
+#[derive(Clone, Copy)]
+struct Room {
+    left: usize,
+    /// Something did not fit: what is made now is thrown away.
+    over: bool,
+    /// The second try, without `specifiedAs` and the considered values.
+    bare: bool,
+}
+thread_local!(static ROOM: std::cell::Cell<Room> = const { std::cell::Cell::new(Room { left: MAX_DETAILS, over: false, bare: false }) });
+/// May n more bytes go in? Asked before they are copied, so details that are too large are never built.
+fn keep(n: usize) -> bool {
+    let mut r = ROOM.get();
+    r.over |= n > r.left;
+    if !r.over {
+        r.left -= n;
+    }
+    ROOM.set(r);
+    !r.over
+}
+fn bare() -> bool {
+    ROOM.get().bare
+}
+/// The keywords of a rule as the schema has them.
+fn given(o: &mut Vec<u8>, raw: &[u8], keys: &[&str]) {
+    if bare() {
+        return;
+    }
+    let at = o.begin_el(DOC, b"specifiedAs");
+    keys.iter().filter_map(|k| get(raw, k.as_bytes())).filter(|x| keep(x.v.len())).for_each(|x| o.el(&x));
+    o.end(at);
+}
+/// The value that a condition looked at.
+fn considered(o: &mut Vec<u8>, e: &El) {
+    if !bare() {
+        value(o, "consideredValue", e);
+    }
+}
 fn always(raw: &[u8], o: &mut Vec<u8>) {
     o.str("operatorName", "$jsonSchema");
-    let at = o.begin_el(DOC, b"specifiedAs");
-    o.doc("$jsonSchema", raw);
-    o.end(at);
+    if !bare() && keep(raw.len()) {
+        let at = o.begin_el(DOC, b"specifiedAs");
+        o.doc("$jsonSchema", raw);
+        o.end(at);
+    }
     o.str("reason", NEVER);
 }
 impl Rule {
     fn explain(&self, name: &str, raw: &[u8], e: &El, o: &mut Vec<u8>, n: &mut usize) {
         let src = |k: &str| get(raw, k.as_bytes()).map_or(EMPTY, |x| x.v);
         let nth = |k: &str, i: usize| iter(src(k)).nth(i).map_or(EMPTY, |x| x.v);
-        let given = |o: &mut Vec<u8>, keys: &[&str]| {
-            let at = o.begin_el(DOC, b"specifiedAs");
-            keys.iter().filter_map(|k| get(raw, k.as_bytes())).for_each(|x| o.el(&x));
-            o.end(at);
-        };
         if let Rule::Other(_, _, other) = self {
             if let Some(x) = self.strange(e) {
                 item(o, n, |o| {
@@ -748,7 +799,7 @@ impl Rule {
                             s.explain(raw, &x, "details", o);
                         }
                         _ => {
-                            given(o, &["additionalProperties"]);
+                            given(o, raw, &["additionalProperties"]);
                             strings(o, "additionalProperties", self.others(e).map(|x| x.key));
                         }
                     }
@@ -790,15 +841,15 @@ impl Rule {
         item(o, n, |o| {
             o.str("operatorName", name);
             let simple = |o: &mut Vec<u8>, reason: &str| {
-                given(o, &[name]);
+                given(o, raw, &[name]);
                 o.str("reason", reason);
-                value(o, "consideredValue", e);
+                considered(o, e);
             };
             match self {
                 Rule::Cmp(..) => {
-                    given(o, if name == "maximum" { &["maximum", "exclusiveMaximum"] } else { &["minimum", "exclusiveMinimum"] });
+                    given(o, raw, if name == "maximum" { &["maximum", "exclusiveMaximum"] } else { &["minimum", "exclusiveMinimum"] });
                     o.str("reason", "comparison failed");
-                    value(o, "consideredValue", e);
+                    considered(o, e);
                 }
                 Rule::Multiple(_) => simple(o, "considered value is not a multiple of the specified value"),
                 Rule::Length(..) => simple(o, "specified string length was not satisfied"),
@@ -828,9 +879,11 @@ impl Rule {
                     }
                 }),
                 Rule::Rest(from, None) => {
-                    given(o, &["additionalItems"]);
+                    given(o, raw, &["additionalItems"]);
                     o.str("reason", "found additional items");
-                    o.raw(ARRAY, b"additionalItems", &V::array(iter(e.v).skip(*from).map(V::of)).b);
+                    if keep(iter(e.v).skip(*from).map(|x| x.v.len() + 8).sum()) {
+                        o.raw(ARRAY, b"additionalItems", &V::array(iter(e.v).skip(*from).map(V::of)).b);
+                    }
                 }
                 Rule::Rest(from, Some(s)) => {
                     let raw = src("additionalItems");
@@ -853,11 +906,11 @@ impl Rule {
                     }
                 }),
                 Rule::Required(v) => {
-                    given(o, &["required"]);
+                    given(o, raw, &["required"]);
                     strings(o, "missingProperties", v.iter().map(|k| &**k).filter(|k| !has(e, k)));
                 }
                 Rule::Count(..) => {
-                    given(o, &[name]);
+                    given(o, raw, &[name]);
                     o.str("reason", "specified number of properties was not satisfied");
                     o.int("numberOfProperties", iter(e.v).count() as i64);
                 }
@@ -886,7 +939,7 @@ impl Rule {
                 Rule::Not(_) => o.str("reason", "child expression matched"),
                 // only a document can equal a whole document
                 Rule::Enum(_) if e.t == DOC && e.key.is_empty() && !iter(src("enum")).any(|x| x.t == DOC) => {
-                    given(o, &["enum"]);
+                    given(o, raw, &["enum"]);
                     o.str("reason", NEVER);
                 }
                 Rule::Enum(_) => simple(o, "value was not found in enum"),
@@ -903,13 +956,6 @@ struct Part<'a> {
     arg: El<'a>,
     path: &'a str,
     filter: Vec<u8>,
-}
-fn doc(f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
-    let mut o = vec![];
-    let at = o.begin();
-    f(&mut o);
-    o.end(at);
-    o
 }
 impl Part<'_> {
     fn holds(&self, d: &[u8]) -> bool {
@@ -963,7 +1009,6 @@ fn clauses(op: &str, n: usize, pick: impl Fn(usize) -> bool, f: impl Fn(usize, &
 }
 /// Explains why a condition holds (fits) or not.
 fn part(p: &Part, d: &[u8], fits: bool, o: &mut Vec<u8>) {
-    let given = |o: &mut Vec<u8>| o.doc("specifiedAs", &p.filter);
     match p.op {
         "$and" | "$or" | "$nor" => {
             let v: Vec<&[u8]> = iter(p.arg.v).map(|x| x.v).collect();
@@ -1014,12 +1059,14 @@ fn part(p: &Part, d: &[u8], fits: bool, o: &mut Vec<u8>) {
         }
         "$expr" => {
             o.str("operatorName", p.op);
-            given(o);
+            specified(o, p);
             match expr::parse(&p.arg).and_then(|e| e.eval(&expr::Ctx::new(d)).map(V::owned)) {
                 Ok(v) => {
                     o.str("reason", if fits { "expression did match" } else { "expression did not match" });
                     let t = if v.t == MISSING { NULL } else { v.t };
-                    o.raw(t, b"expressionResult", &v.b);
+                    if keep(v.b.len()) {
+                        o.raw(t, b"expressionResult", &v.b);
+                    }
                 }
                 Err(e) => {
                     o.str("reason", "failed to evaluate aggregation expression");
@@ -1032,19 +1079,20 @@ fn part(p: &Part, d: &[u8], fits: bool, o: &mut Vec<u8>) {
         _ => leaf(p, d, fits, o),
     }
 }
+/// The condition as the validator has it.
+fn specified(o: &mut Vec<u8>, p: &Part) {
+    if !bare() && keep(p.filter.len()) {
+        o.doc("specifiedAs", &p.filter);
+    }
+}
 fn failure(e: &Err, o: &mut Vec<u8>) {
     o.i32("code", e.code);
-    let name = code_name(e.code);
-    if name.is_empty() {
-        o.str("codeName", &format!("Location{}", e.code))
-    } else {
-        o.str("codeName", name)
-    }
+    o.str("codeName", &code_text(e.code));
     o.str("errmsg", &e.msg);
 }
 fn leaf(p: &Part, d: &[u8], fits: bool, o: &mut Vec<u8>) {
     o.str("operatorName", p.op);
-    o.doc("specifiedAs", &p.filter);
+    specified(o, p);
     if p.op == "$exists" {
         o.str("reason", if fits == p.arg.truthy() { "path does exist" } else { "path does not exist" });
         return;
@@ -1106,9 +1154,18 @@ fn leaf(p: &Part, d: &[u8], fits: bool, o: &mut Vec<u8>) {
         o.str("reason", if fits != matches!(p.op, "$ne" | "$nin") { yes } else { no });
     }
     if many || seen.len() > 1 {
-        o.raw(ARRAY, b"consideredValues", &V::array(seen).b);
+        if !bare() {
+            let cut = seen.len() > MAX_CONSIDERED;
+            seen.truncate(MAX_CONSIDERED);
+            if keep(seen.iter().map(|v| v.b.len() + 8).sum()) {
+                o.raw(ARRAY, b"consideredValues", &V::array(seen).b);
+            }
+            if cut {
+                o.bool("consideredValuesTruncated", true);
+            }
+        }
     } else {
-        value(o, "consideredValue", &seen[0].el());
+        considered(o, &seen[0].el());
     }
     if p.op == "$type" {
         kinds(o);
@@ -1117,5 +1174,127 @@ fn leaf(p: &Part, d: &[u8], fits: bool, o: &mut Vec<u8>) {
 
 /// Why a document fails a validator, as MongoDB puts it into the `details` of error 121.
 pub fn details(validator: &[u8], d: &[u8]) -> Vec<u8> {
-    doc(|o| all(&parts(validator), d, false, o))
+    let parts = parts(validator);
+    for bare in [false, true] {
+        ROOM.set(Room { left: MAX_DETAILS, over: false, bare });
+        let o = doc(|o| {
+            if bare {
+                o.bool("truncated", true);
+            }
+            all(&parts, d, false, o)
+        });
+        if !ROOM.get().over && o.len() <= MAX_DETAILS {
+            ROOM.set(Room { left: MAX_DETAILS, over: false, bare: false });
+            return o;
+        }
+    }
+    ROOM.set(Room { left: MAX_DETAILS, over: false, bare: false });
+    doc(|o| o.str("note", "detailed error was too large"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn decimal(bits: u128) -> Vec<u8> {
+        doc(|o| o.raw(DEC, b"d", &bits.to_le_bytes()))
+    }
+    /// A coefficient of more than 34 digits counts as zero, so it is a multiple of anything but zero, and nothing is one of it.
+    #[test]
+    fn multiple_of_reads_a_decimal_as_it_counts() {
+        let (large, seven) = (decimal(6176 << 113 | (10u128.pow(34) + 5)), decimal(6176 << 113 | 7));
+        fn el(d: &[u8]) -> El<'_> {
+            iter(d).next().unwrap()
+        }
+        assert!(multiple(&el(&large), &el(&seven)));
+        assert!(!multiple(&el(&seven), &el(&large)));
+        assert!(!multiple(&el(&seven), &el(&decimal(6176 << 113 | 2))));
+        assert!(!multiple(&el(&decimal(6175 << 113 | 35)), &el(&seven)));
+        assert!(multiple(&el(&decimal(6175 << 113 | 70)), &el(&seven)));
+    }
+    /// `{keyword: {name: {properties: {a: {}, b: {}, c: {}}}}}`, or without the name, as `additionalItems` has it.
+    fn nested(keyword: &str, name: Option<&str>) -> Vec<u8> {
+        let inner = |o: &mut Vec<u8>| {
+            let at = o.begin_el(DOC, b"properties");
+            for key in ["a", "b", "c"] {
+                let at = o.begin_el(DOC, key.as_bytes());
+                o.end(at);
+            }
+            o.end(at);
+        };
+        doc(|o| {
+            if keyword == "additionalItems" {
+                // it only counts behind a list of items
+                let at = o.begin_el(ARRAY, b"items");
+                o.end(at);
+            }
+            let at = o.begin_el(DOC, keyword.as_bytes());
+            match name {
+                Some(name) => {
+                    let at = o.begin_el(DOC, name.as_bytes());
+                    inner(o);
+                    o.end(at);
+                }
+                None => inner(o),
+            }
+            o.end(at);
+        })
+    }
+    #[test]
+    fn every_subschema_counts_in_the_weight() {
+        let plain = parse(&nested("properties", Some("x")), false).unwrap().weight();
+        assert!(plain >= 5);
+        for (keyword, name) in [("patternProperties", Some("x")), ("additionalProperties", None), ("dependencies", Some("x")), ("additionalItems", None)] {
+            let w = parse(&nested(keyword, name), false).unwrap().weight();
+            assert!(w >= plain - 1, "{keyword}: {w} against {plain}");
+        }
+    }
+    /// `{$jsonSchema: {properties: {a: {maxLength: 1, pattern: "^x"}}, additionalProperties: false}}`
+    fn short_a() -> Vec<u8> {
+        doc(|o| {
+            let top = o.begin_el(DOC, b"$jsonSchema");
+            let properties = o.begin_el(DOC, b"properties");
+            let a = o.begin_el(DOC, b"a");
+            o.i32("maxLength", 1);
+            o.str("pattern", "^x");
+            o.end(a);
+            o.end(properties);
+            o.bool("additionalProperties", false);
+            o.end(top);
+        })
+    }
+    fn holds(d: &[u8], word: &str) -> bool {
+        d.windows(word.len()).any(|w| w == word.as_bytes())
+    }
+    #[test]
+    fn details_of_a_large_document_leave_out_its_values() {
+        let small = details(&short_a(), &doc(|o| o.str("a", &"b".repeat(4 << 20))));
+        assert!(holds(&small, "consideredValue") && !holds(&small, "truncated"));
+        // two rules fail on 7 MB, which makes more than the 12 MB that one error may have
+        let large = details(&short_a(), &doc(|o| o.str("a", &"b".repeat(7 << 20))));
+        assert!(large.len() < 4096, "{} bytes", large.len());
+        assert_eq!(get(&large, b"truncated").map(|e| e.truthy()), Some(true));
+        assert!(holds(&large, "maxLength") && holds(&large, "regular expression did not match"));
+        assert!(!holds(&large, "consideredValue") && !holds(&large, "specifiedAs"));
+        // the name of a field that must not be there is not a value: it cannot be left out
+        let named = details(&short_a(), &doc(|o| o.str(&"n".repeat(13 << 20), "")));
+        assert!(named == doc(|o| o.str("note", "detailed error was too large")), "{} bytes", named.len());
+    }
+    #[test]
+    fn details_show_ten_of_many_values() {
+        let filter = doc(|o| {
+            let a = o.begin_el(DOC, b"a");
+            o.i32("$gt", 100);
+            o.end(a);
+        });
+        for (n, cut) in [(10, false), (11, true)] {
+            let d = doc(|o| {
+                let a = o.begin_el(ARRAY, b"a");
+                (0..n).for_each(|i| o.i32(&i.to_string(), i));
+                o.end(a);
+            });
+            let e = details(&filter, &d);
+            assert_eq!(iter(get(&e, b"consideredValues").unwrap().v).count(), 10);
+            assert_eq!(get(&e, b"consideredValuesTruncated").is_some(), cut, "{n}");
+        }
+    }
 }

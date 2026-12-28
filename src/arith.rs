@@ -164,7 +164,7 @@ fn pow<'a>(_: &Call, a: &mut [V<'a>]) -> Res<V<'a>> {
     }
     if decimal {
         // MongoDB adds a zero with the least exponent, which fills the result up to 34 digits
-        let tiny = Dec::Num { neg: false, coef: 0, exp: -6176 };
+        let tiny = Dec::Num { neg: false, coef: 0, exp: crate::dec::EMIN };
         return Ok(V::dec(crate::dec_math::pow(x.as_dec(), y.as_dec()).add(tiny)));
     }
     if x.is_int() && y.is_int() {

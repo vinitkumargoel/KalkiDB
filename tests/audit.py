@@ -64,9 +64,12 @@ def answer(f):
 def cases(all_, ask, server, most=700):
     """Runs each case. `want`: the answer; an error code; None: any error; ...: any answer or error."""
     for name, (what, want) in all_.items():
-        t = time.time(); got = answer(lambda: ask(what)); took = time.time() - t
+        t, failed = time.time(), False
+        try: got = ask(what)
+        except PyMongoError as e: got, failed = getattr(e, "code", None) or type(e).__name__, True   # a result may be a number too
+        took = time.time() - t
         if not server.alive(): check(False, f"{name}: the server died"); server.start(); primary(server.port) if "--replSet" in server.flags else None; continue
-        check(want is ... or (isinstance(got, (int, str)) and got not in ("AutoReconnect", 1) if want is None else got == want), f"{name}: {str(got)[:200]}, not {want}")
+        check(want is ... or (failed and got not in ("AutoReconnect", 1) if want is None else got == want), f"{name}: {str(got)[:200]}, not {want}")
         check(took < 15 and server.peak() < most, f"{name}: {took:.1f} s, {server.peak()} MB")
         open(f"/proc/{server.p.pid}/clear_refs", "w").write("5")
 
@@ -431,7 +434,9 @@ def cluster():
     time.sleep(1); check(c.count_documents({"_id": 2}) == 1 and c.count_documents({"_id": "old"}) == 0, f"after the drop: {got}")
     for s in [*routers, b, a, config]: s.end()
 
-for name, f in {"script": script, "query": query, "wire": wire, "replies": replies, "rights": rights, "set": set_, "cluster": cluster}.items():
+S = {"script": script, "query": query, "wire": wire, "replies": replies, "rights": rights, "set": set_, "cluster": cluster}
+if unknown := [w for w in wanted if w not in S]: sys.exit(f"no such section: {unknown}; there are {list(S)}")
+for name, f in S.items():
     if wanted and name not in wanted: continue
     before, t = (bad, done), time.time(); servers.clear()
     try: f()

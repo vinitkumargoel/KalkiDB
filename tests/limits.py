@@ -9,6 +9,9 @@ from bson import Binary
 from pymongo.errors import PyMongoError
 from pymongo.write_concern import WriteConcern
 
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "harness"))
+import threads as thread_errors
+thread_errors.watch()
 binary, port, wanted = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
 bad = done = 0
 servers = []
@@ -59,16 +62,19 @@ def packed(cmd, db="t"):
     b = b"\0\0\0\0\0" + bson.encode({**cmd, "$db": db}); return struct.pack("<iiii", len(b) + 16, 1, 0, 2013) + b
 class Neighbour:
     """Someone who reads one document again and again, and notes the longest wait."""
-    def __init__(self, s): self.s, self.worst, self.stop = s, 0, False; self.th = [threading.Thread(target=self.go, daemon=True) for _ in range(4)]
+    def __init__(self, s): self.s, self.worst, self.stop, self.reads = s, 0, False, 0; self.th = [threading.Thread(target=self.go, daemon=True) for _ in range(4)]
     def go(self):
         c = self.s.client()
-        while not self.stop: t = time.time(); c.t.one.find_one({"_id": 1}); self.worst = max(self.worst, time.time() - t); time.sleep(.005)
-    def __enter__(self): self.s.client().t.one.replace_one({"_id": 1}, {}, upsert=True); [t.start() for t in self.th]; time.sleep(.5); self.worst = 0; return self
-    def __exit__(self, *_): self.stop = True; [t.join(30) for t in self.th]
+        while not self.stop: t = time.time(); c.t.one.find_one({"_id": 1}); self.worst = max(self.worst, time.time() - t); self.reads += 1; time.sleep(.005)
+    def __enter__(self): self.s.client().t.one.replace_one({"_id": 1}, {}, upsert=True); [t.start() for t in self.th]; time.sleep(.5); self.worst = self.reads = 0; return self
+    def __exit__(self, *_):
+        self.stop = True; [t.join(30) for t in self.th]
+        # a read that failed or never came back would leave the longest wait short
+        check(self.reads and not any(t.is_alive() for t in self.th), f"the neighbour: {self.reads} reads, {sum(t.is_alive() for t in self.th)} still waiting")
 
 def answers():
     s = Server("--replSet", "rs"); c = s.set_(); d = c.t
-    # an index that has all fields of the answer must not make null of one that is missing
+    # a covered query may give null for a missing field, as MongoDB does, but every plan must give the same
     d.cov.insert_many([{"_id": i, "a": 1, **({"b": i} if i % 2 else {})} for i in range(4)]); d.cov.create_index([("a", 1), ("b", 1)])
     q = lambda x=None, sort=None: sorted(map(str, d.cov.find({"a": 1}, {"_id": 0, "a": 1, "b": 1}, session=x, sort=sort).hint([("a", 1), ("b", 1)])))
     want = sorted(map(str, [{"a": 1}, {"a": 1, "b": 1}, {"a": 1}, {"a": 1, "b": 3}])); null = sorted(map(str, [{"a": 1, "b": None}, {"a": 1, "b": 1}, {"a": 1, "b": None}, {"a": 1, "b": 3}])); plain = q(); check(plain in (want, null), plain)
@@ -296,12 +302,16 @@ def users():
     c.admin.command({"_mergeAuthzCollections": 1, "tempUsersCollection": "admin.tempusers", "drop": False, "db": ""})
     got = timed(lambda: c.t.x.insert_one({}).acknowledged)[0]; check(got is True, f"signed out after a restore of users: {got}"); s.end()
 
-for name, f in {"answers": answers, "heavy": heavy, "neighbours": neighbours, "crowds": crowds, "cleaner": cleaner, "grow": grow, "files": files, "rescue": rescue, "users": users, "nothing": nothing}.items():
+S = {"answers": answers, "heavy": heavy, "neighbours": neighbours, "crowds": crowds, "cleaner": cleaner, "grow": grow, "files": files, "rescue": rescue, "users": users, "nothing": nothing}
+if unknown := [w for w in wanted if w not in S]: sys.exit(f"no such section: {unknown}; there are {list(S)}")
+for name, f in S.items():
     if wanted and name not in wanted: continue
     before, t = (bad, done), time.time(); servers.clear()
     try: f()
     except Exception as e:
         import traceback; check(False, f"{name}: {e!r:.200} " + traceback.format_exc()[-500:])
+    for text in thread_errors.failed(): check(False, f"{name}: {text}")
+    thread_errors.FAILED.clear()
     for s in servers:
         if s.alive(): s.stop(9)
     print(f"{name}: {done - before[1]} checks, {bad - before[0]} failed, {time.time() - t:.0f} s", flush=True)
