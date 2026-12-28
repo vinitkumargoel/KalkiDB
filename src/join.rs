@@ -45,7 +45,7 @@ impl State {
         };
         Ok(State { at, over, view: coll.is_view().then(|| coll.options()), coll: coll.clone() })
     }
-    fn is(&self, o: &State) -> bool {
+    pub(crate) fn is(&self, o: &State) -> bool {
         fn one<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
             match (a, b) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),

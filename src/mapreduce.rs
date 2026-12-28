@@ -179,7 +179,7 @@ fn target<'a>(e: &El<'a>, db: &'a str) -> Res<Target<'a>> {
                     }
                 }
             }
-            if t.other && matches!(t.db, "admin" | "local" | "config") {
+            if t.other && crate::store::internal_db(t.db) {
                 return err(115, "cannot target internal database as output");
             }
         }
@@ -380,7 +380,7 @@ fn allowed(cx: &mut Cx, to: &Target, out: &El) -> Res<()> {
     if to.coll.starts_with("system.") {
         return err(17385, format!("Can't output mapReduce results to special collection {}", to.coll));
     }
-    if matches!(to.db, "admin" | "config" | "local") {
+    if crate::store::internal_db(to.db) {
         return err(if to.mode == Mode::Replace { 31321 } else { 31320 }, format!("Can't output mapReduce results to internal DB {}", to.db));
     }
     for act in ["insert", if to.mode == Mode::Replace { "remove" } else { "update" }] {

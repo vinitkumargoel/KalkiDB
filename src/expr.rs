@@ -1,4 +1,5 @@
 //! Aggregation expressions: reading and evaluating them. What the operators do is in the files that `ops` lists.
+use crate::project::USE;
 use crate::bson::*;
 use crate::err::*;
 use crate::logic::Rel;
@@ -293,9 +294,6 @@ pub fn random_u64() -> u64 {
 pub fn random() -> f64 {
     (random_u64() >> 11) as f64 / (1u64 << 53) as f64
 }
-pub fn truthy(e: &El) -> bool {
-    e.truthy()
-}
 
 // ---- reading ----
 
@@ -304,7 +302,6 @@ pub fn bad_dollar(s: &str) -> bool {
     s.starts_with('$') && !matches!(s, "$id" | "$ref" | "$db")
 }
 pub fn path_segs(p: &str) -> Res<Vec<Box<[u8]>>> {
-    const HINT: &str = "Consider using $getField or $setField for a field path with '.' or '$'. :: caused by ::";
     if p.is_empty() {
         return err(40352, "FieldPath cannot be constructed with empty string");
     }
@@ -313,13 +310,13 @@ pub fn path_segs(p: &str) -> Res<Vec<Box<[u8]>>> {
     }
     let v = p.split('.').map(|s| {
         if s.is_empty() {
-            return err(15998, format!("{HINT} FieldPath field names may not be empty strings."));
+            return err(15998, format!("{USE} be empty strings."));
         }
         if bad_dollar(s) {
-            return err(16410, format!("{HINT} FieldPath field names may not start with '$', given '{s}'."));
+            return err(16410, format!("{USE} start with '$', given '{s}'."));
         }
         if s.contains('\0') {
-            return err(16411, format!("{HINT} FieldPath field names may not contain '{s}'."));
+            return err(16411, format!("{USE} contain '{s}'."));
         }
         Ok(s.as_bytes().into())
     });
@@ -479,10 +476,10 @@ fn object(e: &El) -> Res<Ex> {
         work::spend(4)?;
         let k = key_str(x.key)?;
         if k.contains('.') {
-            return err(16412, format!("Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not contain '.', given '{k}'."));
+            return err(16412, format!("{USE} contain '.', given '{k}'."));
         }
         if k.is_empty() {
-            return err(15998, "Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not be empty strings.");
+            return err(15998, format!("{USE} be empty strings."));
         }
         path_segs(k)?;
         if o.len() == 16 {
@@ -801,6 +798,8 @@ impl Ex {
     pub fn renamed(&self, f: &dyn Fn(&str) -> Option<String>) -> Option<Ex> {
         let each = |v: &[Ex]| v.iter().map(|x| x.renamed(f)).collect::<Option<Vec<_>>>();
         Some(match self {
+            // the whole document ($$ROOT, $$CURRENT) has no other name
+            Ex::Path(None, p) if p.is_empty() => return None,
             Ex::Path(None, p) => Ex::Path(None, f(&p.iter().map(|x| String::from_utf8_lossy(x)).collect::<Vec<_>>().join("."))?.split('.').map(|s| s.as_bytes().into()).collect()),
             Ex::Const(_) | Ex::Path(..) | Ex::Var(..) | Ex::Now | Ex::ClusterTime => self.clone(),
             Ex::Held(..) | Ex::Meta(_) | Ex::Js(_) => return None,
