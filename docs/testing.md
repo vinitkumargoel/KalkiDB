@@ -37,6 +37,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/sweep.py` | makes every system call on the database directory fail in turn (`sweep.c`), once and for good, and checks after a restart that what was confirmed is there and what was refused is not |
 | `tests/sample.py` | `$sample` must give each document as often as any other (a chi-square test), none twice and as many as asked for: after deletes, in capped collections, time series, views and transactions, and beside writers |
 | `tests/geoscan.py` | geo indexes must find what a scan finds, and `$near` the order that distances give |
+| `tests/legscan.py` | a few values of an index's first fields, sorted by the next one, with a limit: only the first documents of each value are read, and the answer must be a full sort's, also among equals, in batches, in transactions, beside writers and while the index is dropped and made again |
 | `tests/indexscan.py` | random filters on arrays in arrays: an index must find what a scan finds |
 | `tests/textbest.py` | the best results of a `$text` search, of which only those that can be among them are read, must be the first of all its results, and come once each beside writers |
 | `tests/sameindex.py` | an index is dropped and made again under the same name, by another field, while others read: they get every document or an error |
@@ -50,7 +51,6 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/chaos/run.py` | replica sets and sharded clusters whose members are killed, cut off, frozen and run out of disk, while transactions and chunk moves go on |
 | `tests/many.py` | `updateMany` and `deleteMany` in collections of all sizes, by one client against a model and by many at once, with transactions: each match must be changed once, and an index counted once, also when the command moves to another thread |
 | `tests/filterorder.py` | filters whose conditions stand in any order must find what the conditions find one by one |
-| `tests/legscan.py` | a few values of an index's first fields, sorted by the next one, with a limit: only the first documents of each value are read, and the answer must be a full sort's, also among equals, in batches, in transactions, beside writers and while the index is dropped and made again |
 | `tests/pipeorder.py` | random pipelines must answer the same when their stages may not change places |
 | `tests/joins.py` | the same as `tests/lookup.py`, and inner pipelines that find the same for every document, in views, transactions and snapshots, and always with the newest writes. `tests/joinstate.py` changes everything that such a pipeline reads between the batches |
 | `tests/lookup.py` | random joins must find with their temporary table what going through the collection finds, also beside writes |
