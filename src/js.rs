@@ -529,6 +529,9 @@ fn write(js: &mut Js, name: &[u8], v: Val, was: Option<&El>, depth: usize, o: &m
                 o.raw(CODE, name, &c);
             } else {
                 let s = to_bson_at(js, s, depth + 1)?;
+                if !matches!(s.t, DOC | ARRAY) {
+                    return cannot(2, "JavaScript Code scope must be an object".into());
+                }
                 let mut b = ((4 + c.len() + s.b.len()) as u32).to_le_bytes().to_vec();
                 b.extend_from_slice(&c);
                 b.extend_from_slice(&s.b);
