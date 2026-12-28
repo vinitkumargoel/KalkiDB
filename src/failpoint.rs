@@ -110,7 +110,7 @@ fn mode(e: &El) -> Res<Mode> {
         }
         if key == "activationProbability" {
             let p = n.as_f64();
-            return if (0.0..=1.0).contains(&p) { Ok(Mode::Chance(p)) } else { bad(format!("activationProbability must be between 0.0 and 1.0; found {}", crate::check::shown(p))) };
+            return if (0.0..=1.0).contains(&p) { Ok(Mode::Chance(p)) } else { bad(format!("activationProbability must be between 0.0 and 1.0; found {}", crate::show::general(p, 6))) };
         }
         let n = n.whole();
         if n < 0 {

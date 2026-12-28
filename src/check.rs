@@ -196,7 +196,7 @@ pub fn statement(cmd: &str, s: &[u8]) -> Res<()> {
             b"limit" if !update && e.is_num() => {
                 let n = e.as_f64();
                 if n != 0.0 && n != 1.0 {
-                    return err(PARSE, format!("The limit field in delete objects must be 0 or 1. Got {}", shown(n)));
+                    return err(PARSE, format!("The limit field in delete objects must be 0 or 1. Got {}", crate::show::general(n, 6)));
                 }
                 continue;
             }
