@@ -3291,6 +3291,9 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 pub fn ends_all(e: &Err) -> bool {
     matches!(e.code, OFFLOAD | TIMEOUT | INTERRUPTED | CONFLICT | NOT_PRIMARY | 24 | 246)
 }
+/// Past this much in the writeErrors of one reply, further entries come without their details (errInfo): one for each document
+/// of a batch makes a reply that the client can't take.
+const DETAILS: usize = 16 << 20;
 #[derive(Default)]
 struct WriteErrors {
     buf: Vec<u8>,
@@ -3311,7 +3314,11 @@ impl WriteErrors {
         self.buf.i32("index", index as i32);
         self.buf.i32("code", e.code);
         self.buf.str("errmsg", &e.msg);
-        self.buf.extend_from_slice(&e.extra);
+        if self.n > 0 && self.buf.len() + e.extra.len() > DETAILS {
+            without_details(&e.extra, &mut self.buf);
+        } else {
+            self.buf.extend_from_slice(&e.extra);
+        }
         self.buf.end(d);
         self.n += 1;
         self.moves += (e.code == shard::MOVES) as usize;
@@ -3326,6 +3333,16 @@ impl WriteErrors {
             o.end(a);
         }
     }
+}
+/// Adds what an error brings besides its text, all but errInfo.
+fn without_details(extra: &[u8], o: &mut Vec<u8>) {
+    let all = oplog::doc(|d| d.extend_from_slice(extra));
+    iter(&all).filter(|e| e.key != b"errInfo").for_each(|e| {
+        o.push(e.t);
+        o.extend_from_slice(e.key);
+        o.push(0);
+        o.extend_from_slice(e.v);
+    });
 }
 /// The first name in this value that starts with a dollar.
 fn dollar(e: &El) -> Option<String> {
