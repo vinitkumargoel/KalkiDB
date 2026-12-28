@@ -17,12 +17,16 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/embedded/library.c` | the library: opening and closing at any time, forks, two processes on one directory, threads with little room |
 | `tests/embedded/failing.c` | the library on a disk that fails: every command gets an answer, other databases go on, and what was confirmed is there after opening again |
 | `tests/embedded/bridge.c` | lets the library answer in the place of the server, so that most tests here can run against it: give them `target/bridge` as the server |
+| `tests/bugs/` | one program for each bug that was fixed, which shows it: `python3 tests/bugs/run.py <server binary>` (a debug build with `--features tiny-segments`) runs them all |
 | `packages/*/test*` | the packages for Python (`pytest packages/python`), Node.js (`npm test`) and Rust (`cargo test --workspace`) |
 | `tests/fuzz.py` | sends damaged messages |
+| `tests/distinct.py` | `distinct` answered from an index must give the values of the documents, with writes in between |
+| `tests/dropped.py` | a collection is dropped again and again while others change and index it: every command must end |
+| `tests/tls.py` | encrypted connections, large messages, slow and broken clients, certificate sign-in, also for the dashboard |
 | `tests/stress.py` | many clients changing the same data, then checks the totals |
 | `tests/attack.py` | rights, sign-in, damaged messages, commands that never end, crowds of clients, clients that don't read their replies |
 | `tests/audit.py` | the serious bugs that an audit of the source found: memory and time that nothing counted, depth, rights, and what sets and clusters lost |
-| `tests/limits.py` | what the attempts to break the server found: null for missing fields, documents given twice, commands that never end, neighbours that wait, disk and memory that grow, damaged files and their repair, commands that change nothing but write to the disk |
+| `tests/limits.py` | what the attempts to break the server found: covered queries that must agree with every plan, documents given twice, commands that never end, neighbours that wait, disk and memory that grow, damaged files and their repair, commands that change nothing but write to the disk |
 | `tests/dashboard.mjs` | uses the dashboard in a browser: every screen, both themes, desktop to phone, values that try to become part of the page |
 | `tests/security/` | the same attacks on ours and MongoDB, and attacks on the dashboard and on the door for AI agents ([which there are](../tests/security/README.md)) |
 | `tests/image.py` | the Docker image as [docker.md](docker.md) says to run it: sign-in, health, stops, kills, TLS, backups |
@@ -78,7 +82,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 ## Checks on every change
 
 GitHub runs [these](../.github/workflows/checks.yml) for each pull request and each change to `main`: `cargo test --workspace`, `tests/sweep.py`, `tests/disk.py`
-with `fail` and `damage`, a minute of `tests/crash.py`, and `tests/upgrade.py --kept`. Changes to the Docker image are also [built and tested](../.github/workflows/image.yml) with `tests/image.py`. The other tests need MongoDB, hours or root, so run those that fit your change yourself.
+with `fail` and `damage`, a minute of `tests/crash.py`, and `tests/upgrade.py --kept`, and the tests of the Node.js and Python packages against a debug build of the library. Changes to the Docker image are also [built and tested](../.github/workflows/image.yml) with `tests/image.py`. The other tests need MongoDB, hours or root, so run those that fit your change yourself.
 
 To run the sweep, which takes about five minutes on four cores:
 
