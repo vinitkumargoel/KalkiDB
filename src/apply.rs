@@ -260,8 +260,11 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
     cx.run.changes += 1;
     Ok(())
 }
-fn with_uuid(cx: &Cx, id: &[u8; 16]) -> Res<Option<Arc<Coll>>> {
-    Ok(cx.srv.db.catalog()?.colls.values().find(|c| c.uuid == *id).cloned())
+fn with_uuid(cx: &mut Cx, id: &[u8; 16]) -> Res<Option<Arc<Coll>>> {
+    let c = cx.srv.db.catalog()?.colls.values().find(|c| c.uuid == *id).cloned();
+    // (the rights that were asked for are those on the name in the entry, which may be another one)
+    c.iter().try_for_each(|c| cx.untouched(&c.ns))?;
+    Ok(c)
 }
 
 /// The document after an update entry: a difference, update operators, or the whole new document.
@@ -417,8 +420,9 @@ fn structure(cx: &mut Cx, db: &str, doc: &[u8], ui: Option<[u8; 16]>) -> Res<()>
     }
 }
 /// Makes room for a collection with this UUID. True: it is there, under its name.
-fn settle(cx: &Cx, ns: &str, id: &[u8; 16]) -> Res<bool> {
-    let db = &cx.srv.db;
+fn settle(cx: &mut Cx, ns: &str, id: &[u8; 16]) -> Res<bool> {
+    let srv = cx.srv;
+    let db = &srv.db;
     let there = db.coll(ns)?;
     if there.as_ref().is_some_and(|c| c.uuid == *id) {
         return Ok(true);

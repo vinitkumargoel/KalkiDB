@@ -4,7 +4,7 @@
 // usage: node tests/dashboard.mjs [--binary target/release/kalkidb] [--shots <folder>] [--only <word>]
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -17,7 +17,7 @@ const same = (got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) 
 const wait = ms => new Promise(r => setTimeout(r, ms));
 /** What asks for documents. */
 const FINDS = /\/api\/(command|glance)$/;
-const SCREENS = ["overview", "collections", "slow-queries", "connections", "users", "replication", "server"];
+const SCREENS = ["overview", "collections", "slow-queries", "connections", "users", "agents", "replication", "server"];
 
 const servers = [];
 async function serve(...options) {
@@ -494,6 +494,161 @@ const tests = {
     await p.waitForSelector("tr[data-act=doc]");
     await p.click("tr[data-act=doc]");
     for (const t of ["Indexes", "Details", "Pipeline", "Documents"]) { await p.click(`[role=tab]:text('${t}')`); await wait(200); same([t, await p.locator("main img[src=x], dialog img[src=x]").count()], [t, 0]) }
+    await ended(p);
+  },
+
+  async "agents ask before they change anything"() {
+    const free = await new Promise(r => { const s = createServer().listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => r(port)) }) });
+    const server = await serve("--auth", "--mcp", `127.0.0.1:${free}`), p = await open(server);
+    await p.waitForSelector("form");
+    await p.fill("[name=pwd]", "a long password");
+    await p.click("form button.main");
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "orders", documents: [{ _id: 1, status: "open", total: 40, ship: { city: "Oslo", zip: "0150" } }, { _id: 2, status: "open", total: 12, ship: { city: "Bergen", zip: "5003" } }, { _id: 3, status: "paid", total: 7 }] }`, "shop");
+    await p.screen("agents");
+    await p.click("text=New agent");
+    await p.fill("[name=label]", "Order helper");
+    await p.selectOption("[name=place]", "shop.orders");
+    same(await p.isVisible(".acts"), false);
+    await p.selectOption("[name=write]", "own");
+    same(await p.locator("[name=may-drop] option").allTextContents(), ["No", "After approval"]);   // never without asking
+    await p.selectOption("[name=may-insert]", "allow");
+    await p.selectOption("[name=may-update]", "ask");
+    await p.selectOption("[name=may-delete]", "ask");
+    await p.shot("agents-may");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog:has-text('Copy the key now')");
+    const key = (await p.textContent("dialog .copy code")).trim();
+    await p.click("text=I have the key");
+    const call = async (name, args) => { const r = await (await fetch(`http://127.0.0.1:${free}/mcp`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}`, "User-Agent": "helper/1" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: { database: "shop", collection: "orders", ...args } } }) })).json(); return r.result ? r.result.content[0].text : r.error.message };
+    await call("insert_documents", { documents: [{ _id: 4, status: "open", note: "<img src=x> \u202etxt" }] });
+    const text = await call("update_documents", { filter: { status: "open", total: { $gt: 10 } }, update: { $set: { status: "shipped", "ship.city": "Voss" } } });
+    same([text.includes("Nothing has been changed yet"), (await call("find", { filter: { status: "shipped" } })).startsWith("0 documents")], [true, true]);
+    // the pages look again by themselves
+    await p.waitForSelector("#waits >> text=Order helper", { timeout: 15000 });
+    same(await p.textContent("#nwaits"), "1");
+    await p.screen("overview");
+    await p.waitForSelector("#asks >> text=waits for your approval");
+    await p.shot("agents-alert");
+    await p.click("#asks a");
+    await p.click("#waits tr[data-act=write]");
+    await p.waitForSelector("#side >> text=as they are now");
+    const seen = await p.innerText("#side");
+    same([/"\$gt": 10/.test(seen), seen.includes('"ship.city": "Voss"'), seen.includes('"city": "Oslo"')], [true, true, true]);
+    await p.shot("agents-review");
+    await p.click("#side >> text=Approve");
+    await p.toast("2 documents changed");
+    same(await p.locator("#waits table").count(), 0);
+    await p.click("#writes tr:has-text('Change documents')");
+    await p.waitForSelector("#side .diff");
+    same(await p.locator("#side .diff").count(), 2);
+    same((await p.innerText("#side .diff >> nth=0")).replace(/\s+/g, " ").trim(), '_id 1 status − "open" + "shipped" ship.city − "Oslo" + "Voss"');
+    await p.shot("agents-diff");
+    const [file] = await Promise.all([p.waitForEvent("download"), p.click("#side >> text=Download")]);
+    const kept = JSON.parse(readFileSync(await file.path(), "utf8"));
+    same([kept.change.by, kept.documents.length, kept.documents[0].before.status], ["admin", 2, "open"]);
+    // letters that turn the text around are shown as what they are
+    await p.click("#writes tr:has-text('Add documents')");
+    await p.waitForSelector("#side:has(h2:text('Add documents')) .diff");
+    same((await p.innerText("#side .diff")).includes("\\u{202e}txt"), true);
+    // no, and why
+    await call("delete_documents", { filter: { _id: 3 } });
+    await p.waitForSelector("#waits >> text=Delete documents", { timeout: 15000 });
+    await p.click("#waits tr[data-act=write]");
+    await p.waitForSelector("#side button.danger:text('Approve: delete')");
+    await p.click("#side >> text=Refuse");
+    await p.fill("[name=why]", "Keep paid orders.");
+    await p.click("dialog button.main");
+    await p.toast("Nothing was changed");
+    await p.waitForSelector("#writes >> text=Refused");
+    await p.shot("agents-changes");
+    await p.click("tr[data-act=agent]");
+    await p.waitForSelector("#side:has-text('What it changed')");
+    same((await p.innerText("#side")).includes("May add documents; asks before it may change documents, delete documents"), true);
+    await p.shot("agents-side-writes");
+    await p.click("#side >> text=Change");
+    same(await p.inputValue("[name=may-insert]"), "allow");
+    await p.selectOption("[name=write]", "off");
+    await p.click("dialog button.main");
+    await p.toast("Saved");
+    same((await call("insert_documents", { documents: [{}] })), "Unknown tool: insert_documents");
+  },
+  async "agents get a key and what they were given"() {
+    const free = await new Promise(r => { const s = createServer().listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => r(port)) }) });
+    const server = await serve("--auth", "--mcp", `127.0.0.1:${free}`), p = await open(server);
+    await p.waitForSelector("form");
+    await p.fill("[name=pwd]", "a long password");
+    await p.click("form button.main");
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "orders", documents: [{ _id: 1, total: 5, mail: "secret" }] }`, "shop");
+    await p.run(`{ insert: "pay", documents: [{ _id: 1 }] }`, "shop");
+    const call = async (key, name, args = {}) => {
+      const r = await fetch(`http://127.0.0.1:${free}/mcp`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
+      return r.ok ? (await r.json()).result : r.status;
+    };
+    const orders = { database: "shop", collection: "orders" };
+    await p.screen("agents");
+    await p.shot("agents-none");
+    await p.click("text=New agent");
+    await p.fill("[name=label]", "Claude <img src=x>");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:not([hidden])");   // nothing was chosen
+    await p.selectOption("[name=place]", "shop.orders");
+    await p.fill("[name=hide]", "mail");
+    await p.click("text=Add another");
+    same(await p.locator("dialog .place").count(), 2);
+    await p.click("dialog .place:nth-of-type(2) button");
+    await p.click("dialog summary");
+    await p.shot("agents-new");
+    await p.fill("[name=docs]", "0");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:text('from 1 to 1000')");
+    await p.fill("[name=docs]", "50");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog:has-text('Copy the key now')");
+    await p.shot("agents-key");
+    const key = (await p.textContent("dialog .copy code")).trim(), words = await p.innerText("dialog");
+    same([/^kalki_[0-9a-f]{12}_[0-9a-f]{64}$/.test(key), words.includes(`claude mcp add --transport http kalkidb http://localhost:${free}/mcp --header "Authorization: Bearer ${key}"`)], [true, true]);
+    await p.click("text=I have the key");
+    const got = (await call(key, "find", orders)).content[0].text;
+    same([got.includes('{"_id":1,"total":5}'), got.includes("secret")], [true, false]);
+    same((await call(key, "find", { database: "shop", collection: "pay" })).isError, true);
+    await p.waitForSelector("#done >> text=Refused", { timeout: 15000 });   // the page looks again by itself
+    await p.shot("agents-list");
+    await p.click("tr[data-act=agent]");
+    await p.waitForSelector("#side:has-text('shop.orders without mail')");
+    await p.shot("agents-side");
+    // what it may do changes with its next call
+    await p.click("#side >> text=Change");
+    await p.check("[name=perf]");
+    same([await p.inputValue("[name=place]"), await p.inputValue("[name=hide]"), await p.inputValue("[name=docs]")], ["shop.orders", "mail", "50"]);
+    await p.click("dialog button.main");
+    await p.toast("Saved");
+    same((await call(key, "slow_queries")).isError, false);
+    await p.click("text=Stop all");
+    await p.click("dialog button.main");
+    await p.toast("All agents are stopped");
+    same(await call(key, "find", orders), 403);
+    await p.click("tr[data-act=agent]");
+    await p.click("#side >> text=Start again");
+    await p.toast("can call again");
+    same((await call(key, "find", orders)).isError, false);
+    await p.click("tr[data-act=agent]");
+    await p.click("#side >> text=New key");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog:has-text('Copy the key now')");
+    const next = (await p.textContent("dialog .copy code")).trim();
+    same([await call(key, "find", orders), (await call(next, "find", orders)).isError], [401, false]);
+    await p.click("text=I have the key");
+    await p.screen("users");   // they are no users that sign in here
+    same(await p.locator("main tbody tr").count(), 1);
+    await p.screen("agents");
+    await p.click("tr[data-act=agent]");
+    await p.click("#side >> text=Delete");
+    await p.fill("dialog [name=name]", "Claude <img src=x>");
+    await p.click("dialog button.danger");
+    await p.toast("Agent deleted");
+    same(await call(next, "find", orders), 401);
     await ended(p);
   },
 
