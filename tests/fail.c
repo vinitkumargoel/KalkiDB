@@ -1,4 +1,4 @@
-// Preloaded into the server by disk.py: makes one kind of system call fail. FAIL=<call>:<which one>:<errno>:<how many>.
+// Preloaded into the server by disk.py, faults.py, catalog.py and repair.py: makes one kind of system call fail. FAIL=<call>:<which one>:<errno>:<how many>.
 // Build: cc -shared -fPIC -O2 -o fail.so fail.c -ldl
 #define _GNU_SOURCE
 #include <dlfcn.h>

@@ -191,7 +191,9 @@ while time.time() < end:
         runs += 1
         if not equal(a, b, fixed): differs("while others write", p("f"), snap, a, b)
     except pymongo.errors.OperationFailure as e:
-        if e.code not in (2, 28809, 16746): print("refused while others write", e.code, str(e)[:200], p("f"))
+        if e.code not in (2, 28809, 16746):
+            bad += 1
+            print("refused while others write", e.code, str(e)[:200], p("f"))
 for c in filter(None, (us, them)): c.drop_database(name)
 kept = kept * 10 > runs   # some read little anyway
 if not kept: print("hardly anything was ever kept: this tests nothing")

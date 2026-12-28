@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Encrypted connections: who gets in, large messages both ways, slow and broken clients, and certificate sign-in.
 usage: tls.py <server binary>     needs pymongo and the openssl command"""
-import atexit, os, re, socket, ssl, struct, subprocess, sys, tempfile, threading, time
+import atexit, os, re, shutil, socket, ssl, struct, subprocess, sys, tempfile, threading, time
 import bson, pymongo
 
 d = tempfile.mkdtemp(prefix="tls-")
@@ -24,7 +24,12 @@ cert("client", '/C=DE/ST=B, x/L=Köln/O=a"b\\\\c/CN=#app'); cert("stranger", "/C
 DN = 'CN=\\#app,O=a\\"b\\\\c,L=K\\C3\\B6ln,ST=B\\, x,C=DE'
 
 procs, bad = [], 0
-atexit.register(lambda: [p.kill() for p in procs])
+def end():
+    for p in procs: p.kill()
+    for p in procs: p.wait()
+    if not bad: shutil.rmtree(d, ignore_errors=True)   # else the files stay, to look into
+    else: print("the files are in", d)
+atexit.register(end)
 def serve(*a):
     s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
     procs.append(subprocess.Popen([sys.argv[1], "--dbpath", f(f"db{port}"), "--port", str(port), "--tlsCertificateKeyFile", f("server"), "--tlsCAFile", f("ca.pem"), *a], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))

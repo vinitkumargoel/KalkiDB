@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """Index filters, query settings, cluster parameters and the block on writes: what they do, to whom, and what a restart keeps.
 usage: state.py <server binary>     needs pymongo"""
-import atexit, os, socket, subprocess, sys, tempfile, time
+import atexit, os, shutil, socket, subprocess, sys, tempfile, time
 import pymongo
 from pymongo.errors import OperationFailure
 
 d, procs, bad = tempfile.mkdtemp(prefix="state-"), [], 0
-atexit.register(lambda: [p.kill() for p in procs])
+def end():
+    for p in procs: p.kill()
+    for p in procs: p.wait()
+    if not bad: shutil.rmtree(d, ignore_errors=True)   # else the files stay, to look into
+    else: print("the files are in", d)
+atexit.register(end)
 s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
 def serve(*a):
     # the same port each time, because the configuration of the set names it
@@ -86,7 +91,7 @@ check("settings kept", (len(kept), h in [k["queryShapeHash"] for k in kept]), (2
 check("still rejected", code(rw.command, agg), 411)
 slow = [{"$match": {"$expr": {"$eq": [{"$reduce": {"input": {"$range": [0, 20000]}, "initialValue": "$_id", "in": {"$add": ["$$value", 1]}}}, 1]}}}]
 check("time limit", code(rw.t.aggregate, slow), 50)
-check("its own limit", code(rw.t.aggregate, slow[:0] + [{"$limit": 1}], maxTimeMS=9000), 0)
+check("its own limit", code(rw.t.aggregate, slow, maxTimeMS=9000), 0)
 check("not for root", code(db.t.aggregate, [{"$limit": 3}] + slow), 0)
 n = db.t.count_documents({})
 one = {"_id": 1}

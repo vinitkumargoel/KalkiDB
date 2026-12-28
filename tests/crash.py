@@ -126,6 +126,8 @@ while time.time() - begin < secs:
     if stop_first: stop.set(); [t.join() for t in ts]
     end = stop_first and R.random() < .5
     if end: power = False
+    if p.poll() is not None:   # the kill below would hide it
+        stop.set(); sys.exit(f"seed {seed}: WRONG the server ended by itself, code {p.returncode}; files in {root}")
     p.send_signal(signal.SIGTERM if end else signal.SIGKILL); p.wait(); stop.set()
     for t in ts: t.join()
     c.close()
@@ -160,6 +162,7 @@ while time.time() - begin < secs:
                 last = max(segs, key=lambda f: open(f"{data}/{f}", "rb").read(16)[8:16][::-1])
                 with open(f"{data}/{last}", "r+b") as f:
                     b = f.read(); end = len(b.rstrip(b"\0")) + 15 & ~7; f.seek(end); f.write(os.urandom(R.randrange(1, 200)))
-log = open(root + "/log").read()
+log = open(root + "/log", errors="replace").read()
+if "panicked" in log: sys.exit(f"seed {seed}: WRONG the server's log has a panic: " + next(l for l in log.splitlines() if "panicked" in l)[:500] + f"; files in {root}")
 print(f"seed {seed}: OK {stats}, recoveries that dropped a tail: {log.count('dropping writes')}, slots used: {len([f for f in os.listdir(data) if f.endswith('.seg')])}")
 shutil.rmtree(root)
