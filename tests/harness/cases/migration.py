@@ -19,9 +19,9 @@ def index(key, **more): return {"key": key, "name": "_".join(f"{k}_{v}" for k, v
 def make(*indexes): return {"createIndexes": "c", "indexes": list(indexes)}
 def group(steps, text, **more): return [{"run": s, "same": text, **more} for s in steps]
 
-def hinted(feature, name, docs, indexes, queries, sort=None, setup=None, **more):
+def hinted(feature, name, docs, indexes, queries, sort=None, setup=None, unhinted=(), **more):
     """Every query must give the same documents by a scan, by each index and by the plan of our choice, also when asked again."""
-    steps = [make(*indexes)] if indexes else []
+    steps = [make(*indexes, *unhinted)] if indexes else []   # `unhinted` are built, but a query that they do not fit would be refused with them as a hint
     for n, q in enumerate(queries):
         plans = [{"hint": {"$natural": 1}}, {}, {}, *({"hint": i["name"]} for i in indexes if not {"sparse", "partialFilterExpression"} & set(i))]
         steps += group([find(q, sort=sort or {"_id": 1}, **p) for p in plans], f"query {n}")
@@ -119,7 +119,7 @@ case(FIXED, "SERVER-137006 $merge treats documents as documents", {"c": [{"_id":
 case(FIXED, "SERVER-102693 a filter with _id twice", {"c": [{"_id": i, "a": i} for i in range(5)]}, *(find(q, sort={"_id": 1}) for q in ({"$and": [{"_id": 1}, {"_id": 2}]}, {"$and": [{"_id": {"$gt": 1}}, {"_id": 3}]}, {"_id": 1, "$or": [{"_id": 1}, {"_id": 2}]}, {"_id": {"$in": [1, 2]}, "$and": [{"_id": {"$ne": 1}}]}, {"$and": [{"_id": 2}, {"_id": 2.0}]})), {"delete": "c", "deletes": [{"q": {"$and": [{"_id": 1}, {"_id": 2}]}, "limit": 0}]}, find(sort={"_id": 1}))
 case(FIXED, "SERVER-99349 $fill and $densify with equal and missing sort values", {"c": [{"_id": 1, "t": 1, "v": 1}, {"_id": 2, "t": 3}, {"_id": 3, "t": 7, "v": 7}, {"_id": 4, "t": 9}]}, agg({"$fill": {"sortBy": {"t": 1}, "output": {"v": {"method": "linear"}}}}, {"$sort": {"_id": 1}}), agg({"$fill": {"sortBy": {"t": 1}, "output": {"v": {"method": "locf"}}}}, {"$sort": {"_id": 1}}), agg({"$densify": {"field": "t", "range": {"step": 2, "bounds": "full"}}}, {"$project": {"_id": 0}}))
 case(FIXED, "SERVER-126021 a field name twice in one document", {"c": []}, {"insert": "c", "documents": [{"_id": 1, "a": 1}]}, agg({"$project": SON([("a", 1), ("b", "$a"), ("c", {"$literal": {"x": 1}})])}), {"aggregate": 1, "pipeline": [{"$documents": [{"a": 1}]}, {"$set": {"a": {"$arrayToObject": [[["k", 1], ["k", 2]]]}}}], "cursor": {}})
-hinted(FIXED, "SERVER-125555 and SERVER-83322 $not in $elemMatch, and a compound wildcard index with a field outside it", [{"_id": i, "a": [i, i + 3], "b": {"c": i % 3}, "z": i % 2} for i in range(12)], [index({"a": 1}), {"key": {"z": 1, "b.$**": 1}, "name": "cw"}][:1], [{"a": {"$elemMatch": {"$not": {"$gte": 4}}}}, {"a": {"$elemMatch": {"$not": {"$in": [1, 2]}, "$lt": 5}}}, {"z": 1, "b.c": 2, "q": None}, {"z": 0, "b.c": {"$gt": 0}, "a": 5}])
+hinted(FIXED, "SERVER-125555 and SERVER-83322 $not in $elemMatch, and a compound wildcard index with a field outside it", [{"_id": i, "a": [i, i + 3], "b": {"c": i % 3}, "z": i % 2} for i in range(12)], [index({"a": 1})], [{"a": {"$elemMatch": {"$not": {"$gte": 4}}}}, {"a": {"$elemMatch": {"$not": {"$in": [1, 2]}, "$lt": 5}}}, {"z": 1, "b.c": 2, "q": None}, {"z": 0, "b.c": {"$gt": 0}, "a": 5}], unhinted=[{"key": {"z": 1, "b.$**": 1}, "name": "cw"}])
 case(FIXED, "SERVER-128253 many $in values and a sort that explodes them", {"c": {"docs": [{"_id": i, "a": i % 7, "b": i % 5, "s": -i} for i in range(80)], "indexes": [index({"a": 1, "b": 1, "s": 1})]}}, *(s for n, l in enumerate((3, 40)) for s in group([find({"a": {"$in": list(range(l))}, "b": {"$in": list(range(l))}}, sort={"s": 1}, limit=9, **h) for h in ({}, {"hint": {"$natural": 1}})], str(n))))
 
 # --- What Mongoose, Beanie, MongoEngine, Laravel, Meteor, Rocket.Chat and others send
