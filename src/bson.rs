@@ -474,6 +474,10 @@ fn cmp_i64_f64(a: i64, b: f64) -> Ordering {
 
 impl<'a> El<'a> {
     pub const MISSING: El<'static> = El { t: MISSING, key: b"", v: b"" };
+    /// Its name, for messages.
+    pub fn text_key(&self) -> String {
+        String::from_utf8_lossy(self.key).into_owned()
+    }
     pub fn is_num(&self) -> bool {
         matches!(self.t, DOUBLE | I32 | I64 | DEC)
     }
