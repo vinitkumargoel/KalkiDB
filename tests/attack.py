@@ -429,6 +429,7 @@ def leave():
     check(c.t.c.count_documents({}) == 20000, "data")
 
 S = {"rights": (rights, ["--auth"], None), "signin": (signin, ["--auth"], None), "wire": (wire, ["--auth"], None), "slow": (slow, ["--replyMemory", "100"], None), "heavy": (heavy, ["--auth"], None), "script": (script, ["--auth"], None), "crowd": (crowd, [], 300), "leave": (leave, [], None)}
+if unknown := [w for w in wanted if w not in S]: sys.exit(f"no such section: {unknown}; there are {list(S)}")
 for name, (f, flags, limit) in S.items():
     if wanted and name not in wanted: continue
     before = bad, done; t = time.time()

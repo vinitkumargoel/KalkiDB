@@ -434,7 +434,9 @@ def cluster():
     time.sleep(1); check(c.count_documents({"_id": 2}) == 1 and c.count_documents({"_id": "old"}) == 0, f"after the drop: {got}")
     for s in [*routers, b, a, config]: s.end()
 
-for name, f in {"script": script, "query": query, "wire": wire, "replies": replies, "rights": rights, "set": set_, "cluster": cluster}.items():
+S = {"script": script, "query": query, "wire": wire, "replies": replies, "rights": rights, "set": set_, "cluster": cluster}
+if unknown := [w for w in wanted if w not in S]: sys.exit(f"no such section: {unknown}; there are {list(S)}")
+for name, f in S.items():
     if wanted and name not in wanted: continue
     before, t = (bad, done), time.time(); servers.clear()
     try: f()
