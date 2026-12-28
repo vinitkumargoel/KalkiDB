@@ -206,6 +206,48 @@ impl Past {
         self.given.get(rid as usize / 64).is_some_and(|w| w >> (rid % 64) & 1 != 0)
     }
 }
+/// Large documents that a scan is done with, given or not, for an index that leads to a document by many keys: until something changes
+/// in the collection, they need not be read again. One place for each few records, so some are forgotten where there are very many,
+/// and are looked at again.
+#[derive(Default)]
+struct Done {
+    at: Vec<u32>,
+    /// So many more before there is to be more room.
+    room: usize,
+    /// Data::ver when they were looked at.
+    ver: u64,
+}
+impl Done {
+    const MOST: usize = 1 << 18;
+    /// Smaller documents are read as fast as they are found here.
+    const LARGE: usize = 512;
+    fn begin(&mut self, ver: u64) {
+        if self.ver != ver {
+            *self = Done { ver, ..Done::default() };
+        }
+    }
+    #[inline]
+    fn has(&self, rid: u32) -> bool {
+        !self.at.is_empty() && self.at[rid as usize % self.at.len()] == rid
+    }
+    #[inline]
+    fn note(&mut self, rid: u32, doc: &[u8]) {
+        if doc.len() >= Done::LARGE {
+            self.add(rid);
+        }
+    }
+    fn add(&mut self, rid: u32) {
+        if self.room == 0 && self.at.len() < Done::MOST {
+            let n = (self.at.len() * 4).max(64);
+            let old = std::mem::replace(&mut self.at, vec![NO_RID; n]);
+            old.into_iter().filter(|r| *r != NO_RID).for_each(|r| self.at[r as usize % n] = r);
+            self.room = n / 4;
+        }
+        self.room = self.room.saturating_sub(1);
+        let n = self.at.len();
+        self.at[rid as usize % n] = rid;
+    }
+}
 pub struct Scan {
     past: Past,
     access: Vec<Access>,
@@ -213,6 +255,7 @@ pub struct Scan {
     at: At,
     /// Documents already given, when a plan can meet one twice.
     seen: Option<HashSet<u32>>,
+    read: Done,
     done: bool,
     /// At the end, wait there for more; dry says that it does.
     tail: bool,
@@ -310,7 +353,7 @@ impl Scan {
         };
         let access = if let Access::Or(v) = a { v } else { vec![a] };
         let fields = q.fields.as_ref().filter(|_| q.nulls && !q.keys && q.asks == 0).map(|f| f.iter().chain(q.sort.iter().map(|s| &s.0.s)).cloned().collect());
-        Scan { past: Past::default(), access, fields, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), end: usize::MAX, named: q.hint.is_some(), bounded: q.bounds.is_some(), hits: None, asked: Asked::default(), most: CHUNK, ahead: if q.limit > 0 { q.limit.saturating_add(q.skip).min(4) as usize } else { 4 }, tries: 0, leap: None, pass: Pass::default(), best: if q.limit > 0 && q.sort.first().is_some_and(|s| s.0.s == "\0textScore") { q.limit.saturating_add(q.skip) as usize } else { 0 } }
+        Scan { past: Past::default(), access, fields, branch: 0, at: At::default(), seen, read: Done::default(), done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), end: usize::MAX, named: q.hint.is_some(), bounded: q.bounds.is_some(), hits: None, asked: Asked::default(), most: CHUNK, ahead: if q.limit > 0 { q.limit.saturating_add(q.skip).min(4) as usize } else { 4 }, tries: 0, leap: None, pass: Pass::default(), best: if q.limit > 0 && q.sort.first().is_some_and(|s| s.0.s == "\0textScore") { q.limit.saturating_add(q.skip) as usize } else { 0 } }
     }
     /// Is the first of these records not in memory? Then the next ones are asked for with it, and the scan has to let go of its lock.
     fn lacks(ahead: &mut usize, tries: &mut u8, d: &Data, log: &Log, rids: impl Iterator<Item = u32>, run: &mut Run) -> bool {
@@ -498,6 +541,7 @@ impl Scan {
         let (from, mut paid) = (work::done(), 0);
         let mut buf = Vec::new();
         let mut fake = Vec::new();
+        self.read.begin(d.ver);
         while left > 0 {
             let Some(a) = self.access.get(self.branch) else {
                 self.done = true;
@@ -775,6 +819,25 @@ impl Scan {
                                 }
                                 continue;
                             }
+                            // the keys of a long array lead here again and again: reading it each time would take time by the square of its length
+                            if self.read.has(rid) {
+                                self.tries = 0;
+                                i += 1;
+                                run.keys += 1;
+                                left -= per;
+                                if left <= 0 {
+                                    t.read(here, &mut at.key);
+                                    return Ok(true);
+                                }
+                                if seek.is_some() {
+                                    pass.met(self.seen.as_ref().is_some_and(|s| s.contains(&rid)));
+                                    if pass.on {
+                                        t.read(here, &mut at.key);
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
                             let off = if off == 0 { d.ids.off(rid).unwrap() } else { off };
                             if rid > 0 && self.tries < TRIES && !log.there(off) {
                                 let next = std::iter::successors(Some(here), |p| Some(step(*p)).filter(|p| *p != stop && *p != Pos::END));
@@ -791,6 +854,9 @@ impl Scan {
                             let doc = log.rec(off).data;
                             let hit = if exact { just.check(doc)? } else { just.matches(doc) };
                             work::check()?;
+                            if self.seen.is_some() {
+                                self.read.note(rid, doc);
+                            }
                             let go = !hit || self.seen.as_mut().is_some_and(|s| !s.insert(rid)) || f(rid, doc, run)?;
                             let units = (work::done() - from) / 4000;
                             left -= per + units - paid;
@@ -888,6 +954,8 @@ impl Scan {
                             p = step(p);
                             continue;
                         }
+                        // as above
+                        let known = !*covered && self.read.has(rid);
                         let (mut go, mut untold) = (true, false);
                         let read = parts.as_ref().map_or(Entry::Unknown, |p| p.read(ix, &buf[..buf.len() - 4], &mut || d.doc(log, rid).unwrap(), &mut fake));
                         if read == Entry::Out {
@@ -901,7 +969,7 @@ impl Scan {
                             // MongoDB can take all of it from the key, so this does not count as looking at the document
                             let made = from_key(ix, &buf[..buf.len() - 4], &mut || d.doc(log, rid).unwrap(), &mut fake);
                             go = give(rid, if made { &fake } else { d.doc(log, rid).unwrap() }, run, &mut self.seen, None)?;
-                        } else if *covered || on_key.is_some() {
+                        } else if *covered || on_key.is_some() && !known {
                             fake.clear();
                             let s = fake.begin();
                             let (mut o, mut told) = (0, true);
@@ -927,7 +995,7 @@ impl Scan {
                                 go = give(rid, &fake, run, &mut self.seen, None)?;
                             }
                         }
-                        if !*covered && on_key.as_ref().is_none_or(|m| untold || m.matches(&fake)) {
+                        if !*covered && !known && on_key.as_ref().is_none_or(|m| untold || m.matches(&fake)) {
                             if rid > 0 && self.tries < TRIES && !log.there(d.ids.off(rid).unwrap()) && {
                                 // of those that follow, the keys may rule out some, and some are passed over
                                 let mut key = vec![];
@@ -942,7 +1010,11 @@ impl Scan {
                             }
                             self.tries = 0;
                             run.docs += 1;
-                            go = give(rid, d.doc(log, rid).unwrap(), run, &mut self.seen, Some((ix, &buf[..buf.len() - 4])))?;
+                            let doc = d.doc(log, rid).unwrap();
+                            go = give(rid, doc, run, &mut self.seen, Some((ix, &buf[..buf.len() - 4])))?;
+                            if self.seen.is_some() {
+                                self.read.note(rid, doc);
+                            }
                         }
                         if !go || left <= 0 {
                             std::mem::swap(&mut at.key, &mut buf);
