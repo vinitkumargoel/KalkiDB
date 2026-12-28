@@ -2614,7 +2614,9 @@ impl Regex {
                 let pair = |a: u32, b: u32| (b != NONE).then_some((a as usize, b as usize));
                 found = Some(end);
                 if let Some(o) = &mut o {
-                    o.push(pair(m.regs[0], end as u32));
+                    // \K in a group that a lookaround calls can leave the start past the end, or before where the search began
+                    let start = (m.regs[0] as usize).clamp(from, end);
+                    o.push(Some((start, end)));
                     o.extend((1..=self.groups).map(|g| pair(m.regs[g * 2], m.regs[g * 2 + 1])));
                 }
                 break;
@@ -2689,5 +2691,18 @@ mod tests {
         assert_eq!(Regex::new("^user:a\\.b", "").unwrap().prefix.as_deref(), Some("user:a.b"));
         assert_eq!(Regex::new("^ab*", "").unwrap().prefix.as_deref(), Some("a"));
         assert_eq!(Regex::new("^ab|c", "").unwrap().prefix, None);
+    }
+    /// `\K` reached through a call from a lookaround moves the start of the match past its end, or before the search.
+    #[test]
+    fn a_match_never_ends_before_it_starts() {
+        let r = Regex::new(r"(?=(?1))(?(DEFINE)(ab\K))", "").unwrap();
+        assert_eq!(r.find("ab", 0).unwrap()[0], Some((0, 0)));
+        let r = Regex::new(r"(?<=(?1))(?(DEFINE)(a\Kb))", "").unwrap();
+        for from in 0..=4 {
+            if let Some(m) = r.find("abab", from) {
+                let (a, b) = m[0].unwrap();
+                assert!(from <= a && a <= b, "from {from}: {a}..{b}");
+            }
+        }
     }
 }
