@@ -102,7 +102,9 @@ def main():
             refused += isinstance(a, int)
             # an index may show null for what is missing, and MongoDB's sort leaves equal rows in an order that depends on where they
             # came from: see the comparison with an older build
-            loose = a != b and (not isinstance(a, int) and not isinstance(b, int)) and (old or "$match" in p[0])
+            # a pipeline with two mistakes fails with the one that is met first, which depends on the order as well
+            failed = isinstance(a, int) and isinstance(b, int)
+            loose = failed or a != b and (not isinstance(a, int) and not isinstance(b, int)) and (old or "$match" in p[0])
             if a != b and not loose:
                 bad += 1
                 if bad < 6: print("DIFFERS from a scan", p, o, indexes, "\n  is       ", str(a)[:900], "\n  should be", str(b)[:900])
