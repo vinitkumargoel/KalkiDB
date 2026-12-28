@@ -69,7 +69,7 @@ for op in ONE[8:22]:
     vals = [a for a in ANGLES if not (op in ("$asin", "$acos", "$atanh") and abs(float(str(a))) > 1) and not (op == "$acosh" and float(str(a)) < 1)]
     add(exprs(op, "chosen angles", [{"_id": i, "v": v} for i, v in enumerate(vals)], [{op: "$v"}, {"$type": {op: "$v"}}, {op: {"$abs": "$v"}}] if op != "$acosh" else [{op: "$v"}]), consts(op, "chosen constants", [{op: v} for v in vals]))
 add(consts("$atan2", "quadrants", [{"$atan2": [y, x]} for y in (0, 1, -1, -0.0, INF, Dec("1")) for x in (0, 1, -1, -0.0, -INF, Dec("-2"))]), consts("$atanh", "the ends", [{"$atanh": 1}, {"$atanh": -1}, {"$atanh": 1.0}, {"$atanh": Dec("1")}, {"$atanh": Dec("-1")}]),
-    exprs("$rand", "a new number from 0 to 1 for each document", [{"_id": i} for i in range(50)], [{"$and": [{"$gte": [{"$rand": {}}, 0]}, {"$lt": [{"$rand": {}}, 1]}]}, {"$type": {"$rand": {}}}, {"$eq": [{"$rand": {}}, {"$rand": {}}]}, {"$rand": {}} and {"$type": {"$rand": []}}]),
+    exprs("$rand", "a new number from 0 to 1 for each document", [{"_id": i} for i in range(50)], [{"$and": [{"$gte": [{"$rand": {}}, 0]}, {"$lt": [{"$rand": {}}, 1]}]}, {"$type": {"$rand": {}}}, {"$eq": [{"$rand": {}}, {"$rand": {}}]}, {"$type": {"$rand": []}}]),
     case(EXPR, "$rand", "differs between documents, and picks a part", {"c": [{"_id": i} for i in range(400)]}, [agg([{"$group": {"_id": {"$rand": {}}}}, {"$count": "n"}]), agg([{"$match": {"$expr": {"$lt": [{"$rand": {}}, 0.5]}}}, {"$count": "n"}, {"$project": {"ok": {"$and": [{"$gt": ["$n", 100]}, {"$lt": ["$n", 300]}]}}}])], state=False))
 
 # Bits.
