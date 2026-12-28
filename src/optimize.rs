@@ -3,14 +3,19 @@
 use crate::agg::{Key, Lookup, Stage};
 use crate::bson::*;
 use crate::collation;
-use crate::expr::Ex;
+use crate::expr::{Ex, SortSpec};
 use crate::logic::Rel;
 use crate::project::Proj;
 use crate::query::{M, P, Path, seg_index};
 
 pub fn optimize(v: &mut Vec<Stage>) {
+    arrange(v, true);
+}
+/// `reads`: it is given the documents of a collection, not those that other stages have made, as in a $facet.
+fn arrange(v: &mut Vec<Stage>, reads: bool) {
     for s in v.iter_mut() {
-        s.inner_mut().into_iter().for_each(optimize);
+        let whole = !matches!(s, Stage::Facet(_));
+        s.inner_mut().into_iter().for_each(|p| arrange(p, whole));
         if let Stage::Match(m) = s {
             *m = std::mem::replace(m, M::True).tidy();
         }
@@ -19,11 +24,14 @@ pub fn optimize(v: &mut Vec<Stage>) {
     for i in 1..v.len() {
         let mut i = i;
         while let [rest @ .., Stage::Unwind { path, index, .. }, Stage::Sort(by)] = &v[..=i]
-            && !matches!(rest, [.., Stage::Lookup(l)] if l.to == *path) // those two are one stage in MongoDB
-            && !by.iter().any(|(p, _)| p.s.starts_with('\0') || placed(p) || meet(&p.s, &path.s) || index.as_ref().is_some_and(|x| head(&p.s) == head(&x.s)))
+            && !matches!(rest, [.., Stage::Lookup(l)] if l.to == *path) // those two are one stage in MongoDB, see before_joins
+            && passes_unwind(by, path, index)
         {
             v.swap(i - 1, i);
             i -= 1;
+        }
+        if reads && let Some(to) = before_joins(&v[..=i]) {
+            v[to..=i].rotate_right(1);
         }
     }
     // each filter moves as far to the front as it can; the parts that cannot stay behind
@@ -62,6 +70,58 @@ pub fn optimize(v: &mut Vec<Stage>) {
     }
     unneeded(v);
     narrow(v);
+}
+/// May this order be made before the $unwind? Documents made of the same one stay together then, as it finds the same in each.
+fn passes_unwind(by: &SortSpec, path: &Path, index: &Option<Path>) -> bool {
+    !by.iter().any(|(p, _)| p.s.starts_with('\0') || placed(p) || meet(&p.s, &path.s) || index.as_ref().is_some_and(|x| head(&p.s) == head(&x.s)))
+}
+/// Where the $sort that comes last here goes when only filters and joins stand before it, some with the $unwind of what they
+/// add: to where the collection is read, so that an index may give the order and what a $limit leaves out is not joined.
+/// MongoDB joins first, so nothing may be able to fail that would then be done for fewer documents, or for more.
+fn before_joins(v: &[Stage]) -> Option<usize> {
+    let [rest @ .., Stage::Sort(by)] = v else { return None };
+    // two arrays cannot be sorted by, also in a document that a join drops; an _id is none
+    if by.iter().filter(|(p, _)| p.s != "_id").count() > 1 {
+        return None;
+    }
+    let (mut i, mut joined) = (rest.len(), false);
+    loop {
+        i -= match &rest[..i] {
+            [.., Stage::Lookup(l), Stage::Unwind { path, index, .. }] if l.to == *path && passes_unwind(by, path, index) && passes_lookup(by, l) => {
+                joined = true;
+                2
+            }
+            [.., Stage::Unwind { path, index, .. }] if passes_unwind(by, path, index) => 1,
+            [.., Stage::Lookup(l)] if passes_lookup(by, l) => 1,
+            left => return (joined && left.iter().all(|s| matches!(s, Stage::Match(_)))).then_some(i),
+        };
+    }
+}
+fn passes_lookup(by: &SortSpec, l: &Lookup) -> bool {
+    l.far.is_none() && sound(l) && !by.iter().any(|(p, _)| p.s.starts_with('\0') || head(&p.s) == head(&l.to.s))
+}
+/// Can a $lookup not fail because of what is in the documents?
+fn sound(l: &Lookup) -> bool {
+    let stage = |s: &Stage| match s {
+        Stage::Match(m) => !m.any(&|m| match m {
+            M::Expr(e) => !calm(e),
+            M::Where(_) => true,
+            _ => false,
+        }),
+        Stage::Project(p) => p.safe(),
+        Stage::Sort(by) => by.len() == 1 && !placed(&by[0].0),
+        Stage::Limit(_) | Stage::Skip(_) => true,
+        _ => false,
+    };
+    l.lets.iter().all(|x| calm(&x.1)) && l.pipe.iter().all(stage)
+}
+/// Can it never fail? As `Ex::safe`, also with the variables that a $lookup gives.
+fn calm(e: &Ex) -> bool {
+    match e {
+        Ex::Path(..) => true,
+        Ex::Compare(..) | Ex::And(_) | Ex::Or(_) => e.parts().into_iter().all(calm),
+        e => e.safe(),
+    }
 }
 fn advance(v: &mut Vec<Stage>, mut i: usize) {
     while i > 0 && matches!(v[i], Stage::Match(_)) && forward(v, i) {
