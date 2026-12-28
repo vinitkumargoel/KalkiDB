@@ -1539,12 +1539,21 @@ def a_positional_projection_over_several_shards(cx):
     return bad
 
 
+def other(shard):
+    return "shard1" if shard == "shard0" else "shard0"
+
+
+def chunk_of(c, ns, low):
+    """The piece of this collection that starts at `low`."""
+    return c.config.chunks.find_one({"uuid": c.config.collections.find_one({"_id": ns})["uuid"], "min": low})
+
+
 def two_shards(rs, c, name):
     """A collection with key k: what is below 0 on one shard, the rest on the other."""
     rs.admin({"shardCollection": name, "key": {"k": 1}})
     rs.admin({"split": name, "middle": {"k": 0}})
-    on = c.config.chunks.find_one({"min": {"k": 0}})["shard"]
-    rs.admin({"moveChunk": name, "find": {"k": 1}, "to": "shard1" if on == "shard0" else "shard0", "_waitForDelete": True})
+    on = chunk_of(c, name, {"k": 0})["shard"]   # by the collection: every collection sharded by k has such a piece
+    rs.admin({"moveChunk": name, "find": {"k": 1}, "to": other(on), "_waitForDelete": True})
 
 
 @test("Sharding")
