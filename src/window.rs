@@ -371,6 +371,17 @@ impl<'d> Run<'d> {
     }
 }
 impl Win {
+    /// How many rows behind its own the result of a row can depend on. None: maybe on all of the partition.
+    pub fn ahead(&self) -> Option<usize> {
+        match (&self.fun, &self.range, self.rows) {
+            (Fun::Number | Fun::Rank | Fun::DenseRank | Fun::Keep | Fun::Moving(_), ..) => Some(0),
+            (Fun::Shift(by, _), ..) => Some((*by).max(0) as usize),
+            (Fun::Fill, ..) => None,
+            (_, Some(r), _) => matches!(r.hi, Bound::Current).then_some(0),
+            (_, None, Rows::Docs(_, hi)) => hi.map(|h| h.max(0) as usize),
+            _ => None,
+        }
+    }
     /// Refuses values that a function does not take.
     fn check(&self, v: &V) -> Res<()> {
         match self.fun {

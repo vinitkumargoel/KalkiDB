@@ -703,6 +703,10 @@ impl Proj {
     }
     /// Can it never fail, whatever is in a document? A field computed inside another may lie too deep.
     pub fn safe(&self) -> bool {
+        self.sound(&|_| false)
+    }
+    /// The same, where `also` knows more expressions that can't.
+    pub fn sound(&self, also: &dyn Fn(&Ex) -> bool) -> bool {
         fn plain(n: &[(Box<[u8]>, Child)]) -> bool {
             n.iter().all(|(_, c)| match c {
                 Child::Keep | Child::Drop => true,
@@ -710,7 +714,7 @@ impl Proj {
                 _ => false,
             })
         }
-        self.n.iter().all(|x| if let Child::Expr(e) = &x.1 { e.safe() } else { plain(std::slice::from_ref(x)) })
+        self.n.iter().all(|x| if let Child::Expr(e) = &x.1 { e.safe() || also(e) } else { plain(std::slice::from_ref(x)) })
     }
     /// Is the value at a path the same after this projection?
     pub fn keeps(&self, path: &str) -> bool {

@@ -1222,6 +1222,40 @@ fn sorts(stages: &[Stage]) -> bool {
     let takes = |s: &Stage| matches!(s, Stage::Sort(_) | Stage::Group(..) | Stage::Count(_) | Stage::Window { .. } | Stage::Sample(_));
     stages.iter().position(takes).is_some_and(|i| matches!(stages[i], Stage::Sort(_)) && !(1..10_000).contains(&most(&stages[i + 1..])))
 }
+/// The order that a $setWindowFields puts documents in, and how many of the first it needs for as many results as a $limit behind
+/// it lets through. None: maybe all of them.
+fn first_rows(stages: &[Stage]) -> Option<(SortSpec, usize)> {
+    const MOST: usize = 10_000;
+    let (few, rest) = if let [Stage::Project(p), rest @ ..] = stages { (Some(p), rest) } else { (None, stages) };
+    let [Stage::Window { by, sort, out }, rest @ ..] = rest else { return None };
+    let mut order = match by {
+        Ex::Const(_) => vec![],
+        Ex::Path(None, p) => vec![(Path { s: p.iter().map(|s| std::str::from_utf8(s).ok()).collect::<Option<Vec<_>>>()?.join("."), segs: p.clone() }, false)],
+        _ => return None,
+    };
+    order.extend(sort.iter().cloned());
+    let plain = |p: &Path| !p.s.is_empty() && !p.s.starts_with('\0') && !p.segs.iter().any(|s| crate::query::seg_index(s).is_some()) && few.is_none_or(|f| f.safe() && f.keeps(&p.s));
+    let twice = |i: usize| order[..i].iter().any(|x| x.0.s == order[i].0.s);
+    if sort.is_empty() || !order.iter().all(|x| plain(&x.0)) || (1..order.len()).any(twice) {
+        return None;
+    }
+    let ahead = out.iter().map(|w| w.ahead()).try_fold(0, |a, b| Some(a.max(b?)))?;
+    let n = Some(most(rest)).filter(|n| *n > 0)?.saturating_add(ahead);
+    (n <= MOST).then_some((order, n))
+}
+/// Does it take long to plan a filter, so that it should not be done again in vain?
+fn lengthy(m: &M) -> bool {
+    m.any(&|m| match m {
+        M::And(v) | M::Or(v) | M::Xor(v) => v.len() > 50,
+        M::Path(_, P::In(v, _)) => v.len() > 1000,
+        _ => false,
+    })
+}
+/// Has no document of the collection an array on these paths, as some index surely tells?
+fn no_arrays(c: &crate::store::Coll, by: &SortSpec) -> Res<bool> {
+    let has = |i: &crate::index::Index| by.iter().all(|(p, _)| i.def.key.iter().any(|k| k.0.s == p.s));
+    Ok(c.look()?.ready().any(|i| matches!(i.def.kind, crate::spec::Kind::Plain) && !i.def.sparse && i.def.partial.is_none() && !i.multikey && has(i)))
+}
 /// The key a document has among others in a sort.
 pub fn order_key(doc: &[u8], by: &[(Path, bool)], k: &mut Vec<u8>) -> Res<()> {
     match by {
@@ -1647,6 +1681,7 @@ impl Agg {
             && q.sort.is_empty()
             && (q.skip, q.limit) == (0, 0)
             && let Some((at, by)) = crate::optimize::order_after_joins(&stages)
+            && !(stages[..at].iter().any(|s| matches!(s, Stage::Project(_))) && lengthy(&q.filter))
             && crate::exec::in_order(&c, &q, by, env.run)?
         {
             q.sort = by.clone();
@@ -1661,6 +1696,36 @@ impl Agg {
         } else {
             // what an index alone answers has null for missing fields, as in MongoDB
             q.nulls = true;
+        }
+        // A $setWindowFields and a $limit: an index gives the first rows. Not with an array in one of those fields, which is an error
+        // also in a document that nobody sees, nor for an index that would show null for missing fields.
+        if known.is_none()
+            && (env.run.view.is_none() && q.sort.is_empty() && (q.skip, q.limit, q.asks) == (0, 0, 0))
+            && let Some((order, n)) = first_rows(&stages)
+            && !lengthy(&q.filter)
+            && no_arrays(&c, &order)?
+            && !held_by_index(&c, q.fields.clone())?
+            && crate::exec::in_order(&c, &q, &order, env.run)?
+        {
+            let (keys, docs, sorts, plan) = (env.run.keys, env.run.docs, env.run.sorts, env.run.plan.clone());
+            let first = Query { filter: q.filter.clone(), sort: order, limit: n as i64 + 1, hint: q.hint.clone(), ..Default::default() };
+            let mut cu = Cursor::open(env.db, c.clone(), first, env.run)?;
+            let (mut rows, mut last, mut apart) = (vec![], None, true);
+            let order = cu.q.sort.clone();
+            cu.each(env.db, env.run, &mut |_, d| {
+                let mut k = vec![];
+                sort_key(d, &order, &mut k)?;
+                // which of two equal rows comes first depends on all others, see `windows`
+                apart = last.as_ref() != Some(&k) && rows.len() + d.len() <= MAX_DOC;
+                rows.extend_from_slice(d);
+                last = Some(k);
+                Ok(apart)
+            })?;
+            if apart && no_arrays(&c, &order)? {
+                (a.input, a.pipe, a.cursor) = (rows, Pipe::new(stages), Some(cu));
+                return Ok(a);
+            }
+            (env.run.keys, env.run.docs, env.run.sorts, env.run.plan) = (keys, docs, sorts, plan);
         }
         a.aside |= sorts(&stages);
         // what `$meta` knows belongs to the document as it was read

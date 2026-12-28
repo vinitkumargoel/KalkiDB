@@ -67,9 +67,9 @@ pub fn optimize(v: &mut Vec<Stage>) {
 fn passes_unwind(by: &SortSpec, path: &Path, index: &Option<Path>) -> bool {
     !by.iter().any(|(p, _)| p.s.starts_with('\0') || placed(p) || meet(&p.s, &path.s) || index.as_ref().is_some_and(|x| head(&p.s) == head(&x.s)))
 }
-/// The order that a $limit takes the first documents of, and how many joins, some with the $unwind of what they add, stand before
-/// it and nothing else. Made first by an index, only what the $limit wants is joined. MongoDB joins first, so nothing may be able
-/// to fail that would then be done for fewer documents, or for more.
+/// The order that a $limit takes the first documents of, and how many joins, some with the $unwind of what they add or a $set that
+/// takes one of it, stand before it and nothing else. Made first by an index, only what the $limit wants is joined. MongoDB joins
+/// first, so nothing may be able to fail that would then be done for fewer documents, or for more.
 pub fn order_after_joins(v: &[Stage]) -> Option<(usize, &SortSpec)> {
     let at = v.iter().position(|s| matches!(s, Stage::Sort(_)))?;
     let Stage::Sort(by) = &v[at] else { return None };
@@ -87,10 +87,25 @@ pub fn order_after_joins(v: &[Stage]) -> Option<(usize, &SortSpec)> {
             }
             [.., Stage::Unwind { path, index, .. }] if passes_unwind(by, path, index) => 1,
             [.., Stage::Lookup(l)] if passes_lookup(by, l) => 1,
+            [before @ .., Stage::Project(p)] if matches!(before, [.., Stage::Lookup(_)]) && p.sound(&|e| takes_one(e, before)) && by.iter().all(|(k, _)| !k.s.starts_with('\0') && p.keeps(&k.s)) => {
+                joined = true;
+                1
+            }
             _ => return None,
         };
     }
     joined.then_some((at, by))
+}
+/// Does it take one item out of what one of the $lookups at the end of these stages adds? That is an array always.
+fn takes_one(e: &Ex, before: &[Stage]) -> bool {
+    let Ex::Call(f) = e else { return false };
+    let Some(Ex::Path(None, p)) = f.args.first() else { return false };
+    let mut joins = before.iter().rev().map_while(|s| if let Stage::Lookup(l) = s { Some(l) } else { None });
+    p.len() == 1 && joins.any(|l| l.to.segs == *p) && match f.name() {
+        "$first" | "$last" => f.args.len() == 1,
+        "$arrayElemAt" => matches!(&f.args[1..], [Ex::Const(v)] if v.t == I32),
+        _ => false,
+    }
 }
 fn passes_lookup(by: &SortSpec, l: &Lookup) -> bool {
     l.far.is_none() && sound(l) && !by.iter().any(|(p, _)| p.s.starts_with('\0') || head(&p.s) == head(&l.to.s))
