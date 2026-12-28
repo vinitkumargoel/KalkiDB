@@ -21,7 +21,7 @@ use crate::state::{self, Setting};
 use crate::store::{Coll, Data, Db, Step};
 use crate::waits::{self, Why};
 use crate::work;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::time::Instant;
@@ -2296,8 +2296,10 @@ fn change_first<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut dyn
     loop {
         let q2 = Query { filter: q.filter.clone(), sort: q.sort.clone(), skip: q.skip, limit: 1, hint: q.hint.clone(), asks: q.asks, ..Default::default() };
         let (mut hit, mut what) = (NO_RID, vec![]);
+        let mut passed = Passed::of(&q.filter);
         let found = Cursor::open(db, c.clone(), q2, run).and_then(|mut cu| {
-            cu.each(db, run, &mut |rid, _| {
+            cu.each(db, run, &mut |rid, doc| {
+                passed.note(rid, doc);
                 (hit, what) = (rid, meta::now());
                 Ok(false)
             })
@@ -2316,7 +2318,7 @@ fn change_first<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut dyn
         check_live(c)?;
         // someone may have changed it between the locks: look again then
         let found = match d.doc(&db.log, hit) {
-            Some(doc) if matches(&q.filter, doc)? => Some(doc),
+            Some(doc) if passed.still(&q.filter, hit, doc)? => Some(doc),
             _ => None,
         };
         let Some(doc) = found else {
@@ -2424,14 +2426,14 @@ const FEW_KEYS: usize = 50;
 const FEW_LOOKED: i64 = 200;
 /// Before the first change: the records that match, and whether they are few enough for a network thread. If they may not be, the
 /// command moves to the pool, and has changed nothing yet.
-fn find_many(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, few: usize) -> Res<(Vec<u32>, bool)> {
+fn find_many(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, few: usize, passed: &mut Passed) -> Res<(Vec<u32>, bool)> {
     // (when documents may have left memory, all but the first to change would be waited for right here, however small the collection)
     let small = run.pooled() || single_id(&q.filter).is_some() && !c.series || !db.log.is_cold() && c.look()?.ids.count <= LARGE;
     if !small {
         if run.changes == 0 && run.view.is_none() && !work::claims() {
             run.trying = true;
             work::hurry();
-            let r = find_few(db, c, q, run, few);
+            let r = find_few(db, c, q, run, few, passed);
             run.trying = false;
             if let Some(v) = r? {
                 return Ok((v, true));
@@ -2439,10 +2441,10 @@ fn find_many(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, few: usize) -> Re
         }
         run.heavy()?;
     }
-    Ok((list(db, c, q, run)?, false))
+    Ok((list_passed(db, c, q, run, passed)?, false))
 }
 /// The records that match, if an index or their _ids lead to them soon and they are few.
-fn find_few(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, few: usize) -> Res<Option<Vec<u32>>> {
+fn find_few(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, few: usize, passed: &mut Passed) -> Res<Option<Vec<u32>>> {
     if q.filter.has_text() || q.filter.near().is_some() {
         return Ok(None);
     }
@@ -2469,6 +2471,7 @@ fn find_few(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, few: usize) -> Res
     cu.scan.most = FEW_LOOKED / 2;
     let r = cu.each(db, run, &mut |rid, doc| {
         rids.push(rid);
+        passed.note(rid, doc);
         size += doc.len();
         fits = rids.len() <= few && size <= FEW_BYTES;
         Ok(fits)
@@ -2483,12 +2486,34 @@ fn find_few(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, few: usize) -> Res
     }
     Ok(fits.then_some(rids))
 }
+/// The documents that a filter with random parts has matched, by their records. A write must not test such a document again while
+/// it is the same, as another draw would turn many of them down.
+struct Passed(Option<HashMap<u32, u64>>);
+impl Passed {
+    fn of(m: &M) -> Passed {
+        // (no saying what a script or an expression draws)
+        Passed(m.any(&|m| matches!(m, M::Sample(_) | M::Expr(_) | M::Where(_))).then(HashMap::new))
+    }
+    fn note(&mut self, rid: u32, doc: &[u8]) {
+        if let Some(p) = &mut self.0 {
+            p.insert(rid, hash_bytes(0, doc));
+        }
+    }
+    /// Does it still match? Asked under the write lock, as others may have changed it since it was found.
+    fn still(&self, m: &M, rid: u32, doc: &[u8]) -> Res<bool> {
+        match &self.0 {
+            Some(p) if p.get(&rid) == Some(&hash_bytes(0, doc)) => Ok(true),
+            _ => matches(m, doc),
+        }
+    }
+}
 /// Changes every match, a group of records per lock. `few`: how many of them a network thread may change in a large collection.
 pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, few: usize, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<()>) -> Res<()> {
     aim(c, &mut q.filter)?;
     let filter = q.filter.clone();
     // the full list first, so that documents an update moves in an index are not met again
-    let (rids, quick) = find_many(db, c, &q, run, few)?;
+    let mut passed = Passed::of(&filter);
+    let (rids, quick) = find_many(db, c, &q, run, few, &mut passed)?;
     let (mut left, mut ready) = (&rids[..], 0);
     let view = run.view.clone();
     while !left.is_empty() {
@@ -2515,7 +2540,7 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, few: usi
             }
             let Some(doc) = d.doc(&db.log, rid) else { continue };
             size = doc.len();
-            if !matches(&filter, doc)? {
+            if !passed.still(&filter, rid, doc)? {
                 continue;
             }
             run.free(&c.ns)?;
@@ -2543,12 +2568,16 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, few: usi
 }
 /// The records that match, in no order.
 pub fn list(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run) -> Res<Vec<u32>> {
+    list_passed(db, c, q, run, &mut Passed(None))
+}
+fn list_passed(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, passed: &mut Passed) -> Res<Vec<u32>> {
     let mut rids = vec![];
     loop {
         let q2 = Query { filter: q.filter.clone(), sort: vec![], hint: q.hint.clone(), ..Default::default() };
         let mut cu = Cursor::open(db, c.clone(), q2, run)?;
-        match cu.each(db, run, &mut |rid, _| {
+        match cu.each(db, run, &mut |rid, doc| {
             rids.push(rid);
+            passed.note(rid, doc);
             Ok(true)
         }) {
             Err(e) if e.code == KILLED => {
@@ -2574,7 +2603,8 @@ pub fn list(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run) -> Res<Vec<u32>> {
 pub fn remove_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, n: &mut i64) -> Res<()> {
     aim(c, &mut q.filter)?;
     let filter = q.filter.clone();
-    let (rids, quick) = find_many(db, c, &q, run, FEW)?;
+    let mut passed = Passed::of(&filter);
+    let (rids, quick) = find_many(db, c, &q, run, FEW, &mut passed)?;
     let (mut left, mut ready) = (&rids[..], 0);
     while !left.is_empty() {
         warm(db, c, left, &mut ready, run)?;
@@ -2591,7 +2621,7 @@ pub fn remove_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, n: &mut 
                 let rid = left[at];
                 at += 1;
                 if let Some(doc) = d.doc(&db.log, rid)
-                    && matches(&filter, doc)?
+                    && passed.still(&filter, rid, doc)?
                 {
                     some.push(rid);
                 }
