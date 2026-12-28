@@ -192,6 +192,15 @@ for q, some in ({"name": "job1", "lock": {"$lt": 5}}, 0), ({"name": "job1", "$or
     for by in {"at": 1}, {"at": -1}, {"name": 1}, {"name": -1}:
         k = keys(db, q, sort=by, hint=dict(key))
         check(k[0] < 100 and k[1] == some, "keys read", q, by, k)
+# many alternatives and many long values: what is found out about each must not add up, while the cursor is open
+db.drop_collection("c")
+db.c.insert_many([{"_id": i, "k": 1, "f": i % 5, "d": i, "z": {"s": "s" * 900 if i in (5, 9990) else f"s{i}"}} for i in range(10_000)])
+db.c.create_index([("k", 1), ("d", 1), ("z.s", 1)])
+mem = lambda: client.admin.command("serverStatus")["mem"]["resident"]
+had = mem()
+cu = db.c.find({"z.s": {"$in": ["s" * 900] + [f"x{i}" + "y" * 900 for i in range(900)]}, "$or": [{"k": 1, "f": i} for i in range(300)]}, batch_size=1)
+check(next(cu)["_id"] in (5, 9990) and mem() - had < 300, "memory of an open cursor", mem() - had)
+cu.close()
 client.drop_database(db.name)
 if other is not None: other.client.drop_database(db.name)
 print(f"seed {seed}: {'OK' if not wrong else f'{wrong} WRONG'}, {tried} answers" + (f", {less} times fewer keys than the other server" if other is not None else ""))

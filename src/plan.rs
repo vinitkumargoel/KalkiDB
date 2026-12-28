@@ -1357,6 +1357,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
             let rest = || all.iter().filter(|x| matches!(x, M::Or(_)) && !std::ptr::eq(*x, m)).cloned();
             for b in v {
                 work::spend(1000)?;
+                let had = subs.len();
                 if subs.iter().map(size).sum::<usize>() > 4 * MAX_RANGES {
                     break;
                 }
@@ -1380,6 +1381,8 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                         found += 1;
                     }
                 }
+                // each of them has the whole filter's lists of values in it: for very many that would take a lot of memory
+                subs.iter_mut().skip(had.max(WAYS)).for_each(|a| if let Access::Index { seek, .. } = a { *seek = None });
             }
             if found == v.len() {
                 let access = Access::Or(subs);
@@ -1412,14 +1415,15 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     let lead = b.lead;
     Ok(Choice::Ready(Plan { access: reach(b, w, all), sorted, near, rivals, lead, other: other.map(Box::new) }))
 }
+/// More alternatives than this in an $or aren't looked for in the keys.
+const WAYS: usize = 8;
 /// What a filter asks of the fields that did not narrow the ranges, because one before them may have many values. Only of those without
 /// arrays: when one key of a document fails, all do, so that passing over them does not change which of its keys is met first.
 fn seeks(b: &Cand, all: &[M]) -> Option<Box<Seek>> {
     // with fewer keys than this, reading them all takes no longer than finding out
     const MANY: usize = 256;
-    // these would take longer to go through than they save
-    const WAYS: usize = 8;
-    const VALUES: usize = 1000;
+    // these would take longer to go through than they save, and memory
+    const VALUES: usize = 100;
     fn flat<'a>(all: &'a [M], out: &mut Vec<&'a M>) {
         for m in all {
             if let M::And(v) = m { flat(v, out) } else { out.push(m) }
