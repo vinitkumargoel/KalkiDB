@@ -52,9 +52,9 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
     })
 }
 
-/// What MongoDB says about its commands: a name, letters for what holds of it, and the help text.
 /// What stands where MongoDB has the commit it was built from.
 pub const BUILD: &str = concat!("kalkidb-", env!("CARGO_PKG_VERSION"));
+/// What MongoDB says about its commands: a name, letters for what holds of it, and the help text.
 const TABLE: &str = include_str!("commands.txt");
 
 /// The names of all commands of MongoDB, in order.
@@ -87,7 +87,7 @@ pub fn admin_only(name: &str) -> bool {
 fn search_indexes(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     cx.ns()?;
     let name = cx.name;
-    let missing = |f: &str| err(40414, format!("BSON field '{name}.{f}' is missing but a required field"));
+    let missing = |f: &str| crate::err::missing(&format!("{name}.{f}"));
     match name {
         "createSearchIndexes" => {
             let Some(l) = get(cx.body, b"indexes") else { return missing("indexes") };
@@ -438,13 +438,13 @@ fn set_version(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     cx.fields(&[("setFeatureCompatibilityVersion", "s!")])?;
     let v = cx.arg.as_str().unwrap_or("");
-    if !matches!(v, "9.0" | "8.3" | "8.0") {
+    if !matches!(v, crate::admin::FCV | "8.3" | "8.0") {
         return err(4926900, format!("Invalid feature compatibility version value '{v}'. Expected one of the following versions: ''9.0', '8.3', '8.0'."));
     }
     if !get(cx.body, b"confirm").is_some_and(|c| c.truthy()) {
         return err(7369100, "To proceed with the FCV downgrade, please re-run this command with 'confirm: true'.");
     }
-    if v != "9.0" {
+    if v != crate::admin::FCV {
         return err(20, "this server always works as version 9.0");
     }
     Ok(())

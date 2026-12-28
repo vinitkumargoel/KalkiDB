@@ -373,7 +373,7 @@ fn file_md5(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     if opt_bool(cx.body, "partialOk", false) {
         let s = m.state();
-        o.raw(BIN, b"md5state", &[&(s.len() as u32).to_le_bytes()[..], &[0], &s].concat());
+        o.bin("md5state", 0, &s);
     }
     o.int("numChunks", n);
     o.str("md5", &hex(&m.done()));
@@ -386,12 +386,12 @@ fn file_md5(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 fn metadata(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[("apiParameters", "o!"), ("db", "s"), ("collection", "s")])?;
     let p = opt_doc(cx.body, "apiParameters");
-    let Some(v) = get(p, b"version").filter(|v| v.t != NULL) else { return err(40414, "BSON field 'validateDBMetadata.apiParameters.version' is missing but a required field") };
+    let Some(v) = get(p, b"version").filter(|v| v.t != NULL) else { return crate::err::missing("validateDBMetadata.apiParameters.version") };
     for e in iter(p).filter(|e| e.t != NULL) {
         let (ok, want) = match e.key {
             b"version" => (e.t == STR, "string"),
             b"strict" | b"deprecationErrors" => (e.t == BOOL, "bool"),
-            k => return err(40415, format!("BSON field 'validateDBMetadata.apiParameters.{}' is an unknown field.", String::from_utf8_lossy(k))),
+            k => return crate::err::unknown_field(&format!("validateDBMetadata.apiParameters.{}", String::from_utf8_lossy(k))),
         };
         if !ok {
             return err(TYPE, format!("BSON field 'validateDBMetadata.apiParameters.{}' is the wrong type '{}', expected type '{want}'", String::from_utf8_lossy(e.key), type_name(e.t)));
@@ -459,7 +459,7 @@ fn db_check(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
                 Some(v) => return bad(format!("Enumeration value '{v}' for field '.validateMode' is not a valid value.")),
                 None => return err(TYPE, format!("BSON field '.validateMode' is the wrong type '{}', expected type 'string'", type_name(e.t))),
             },
-            k if !known.contains(&k) => return err(40415, format!("BSON field '.{k}' is an unknown field.")),
+            k if !known.contains(&k) => return crate::err::unknown_field(&format!(".{k}")),
             _ => {}
         }
     }

@@ -61,7 +61,7 @@ fn field<'a>(cx: &Cx<'a>, name: &str, t: u8) -> Res<Option<El<'a>>> {
     }
 }
 fn missing<T>(cx: &Cx, name: &str) -> Res<T> {
-    err(40414, format!("BSON field '{}.{name}' is missing but a required field", cx.name))
+    crate::err::missing(&format!("{}.{name}", cx.name))
 }
 fn named(cx: &Cx) -> Res<String> {
     match cx.arg.as_str() {
@@ -210,15 +210,9 @@ fn create_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         if cat.users.iter().any(|u| u.db == cx.db && u.name == name) {
             return err(51003, format!("User \"{name}@{}\" already exists", cx.db));
         }
-        cat.users.push(User { id: new_id(), db: cx.db.into(), name, sha1, sha256, roles, custom, limits: limits.unwrap_or_default(), late: false });
+        cat.users.push(User { id: new_uuid(), db: cx.db.into(), name, sha1, sha256, roles, custom, limits: limits.unwrap_or_default(), late: false });
         Ok(())
     })
-}
-fn new_id() -> [u8; 16] {
-    let mut id: [u8; 16] = random_bytes();
-    id[6] = id[6] & 0x0F | 0x40;
-    id[8] = id[8] & 0x3F | 0x80;
-    id
 }
 fn no_user<T>(name: &str, db: &str) -> Res<T> {
     err(11, format!("User {name}@{db} not found"))
@@ -785,7 +779,7 @@ pub fn system(cx: &Cx, name: &str) -> Res<Option<Vec<u8>>> {
             let mut o = vec![];
             let d = o.begin();
             o.str("_id", "featureCompatibilityVersion");
-            o.str("version", "9.0");
+            o.str("version", crate::admin::FCV);
             o.end(d);
             o
         }
@@ -944,7 +938,7 @@ fn write_to(cx: &mut Cx, roles: bool, o: &mut Vec<u8>) -> Res<()> {
             _ => {
                 for s in cx.docs("updates")?.0 {
                     let f = cx.filter(get(s, b"q"))?;
-                    let Some(u) = get(s, b"u") else { return err(40414, "BSON field 'update.updates.u' is missing but a required field") };
+                    let Some(u) = get(s, b"u") else { return crate::err::missing("update.updates.u") };
                     let u = Update::parse(&u, get(s, b"arrayFilters"))?;
                     let most = if opt_bool(s, "multi", false) { usize::MAX } else { 1 };
                     // there is no building a user or a role out of a query, and saying nothing would look like success

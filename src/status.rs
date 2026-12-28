@@ -185,7 +185,7 @@ fn waiting(port: u16) -> i64 {
 pub fn note(e: Event, n: u64) {
     EVENTS[e as usize].fetch_add(n, Relaxed);
 }
-const WAYS: [&str; 3] = [crate::auth::X509, "SCRAM-SHA-1", "SCRAM-SHA-256"];
+use crate::auth::WAYS;
 /// Notes a sign-in: how, whether it came along with hello, and what became of it (None: it has only begun).
 pub fn signed_in(mech: &str, early: bool, ok: Option<bool>) {
     let Some(w) = WAYS.iter().position(|w| *w == mech) else { return };
@@ -252,12 +252,7 @@ fn section(shape: &str, vals: &HashMap<&str, V>, o: &mut Vec<u8>) {
     }
 }
 fn use_of_machine(v: &mut HashMap<&str, V<'static>>) {
-    // SAFETY: a plain query into a zeroed record.
-    let r = unsafe {
-        let mut r: libc::rusage = std::mem::zeroed();
-        libc::getrusage(libc::RUSAGE_SELF, &mut r);
-        r
-    };
+    let r = crate::work::rusage();
     let us = |t: libc::timeval| t.tv_sec * 1_000_000 + t.tv_usec;
     v.insert("extra_info/note", V::str("fields vary by platform"));
     // how long something had to wait for the machine, as the kernel counts it
@@ -314,7 +309,7 @@ fn catalog(srv: &Server, all: bool, v: &mut HashMap<&str, V<'static>>) -> Res<()
             series += 1;
             continue;
         }
-        *if matches!(db, "admin" | "config" | "local") { &mut own } else { &mut colls } += 1;
+        *if crate::store::internal_db(db) { &mut own } else { &mut colls } += 1;
         capped += c.capped.is_some() as i64;
         prof += (name == "system.profile") as i64;
         total += 1;
@@ -417,7 +412,7 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     put("connections/rejected", srv.refused.load(Relaxed));
     put("connections/active", active);
     put("connections/threaded", conns);
-    put("featureCompatibilityVersion/major", 9);
+    put("featureCompatibilityVersion/major", crate::admin::FCV_MAJOR.into());
     put("globalLock/totalTime", up.as_micros() as i64);
     put("globalLock/activeClients/total", active);
     put("network/bytesIn", n(BYTES_IN) as i64);

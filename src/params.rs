@@ -252,11 +252,11 @@ fn asked(d: &[u8], path: &str, out: &mut Vec<(String, i32)>) -> Res<()> {
 
 fn value(cx: &Cx, p: &Param) -> V<'static> {
     match p.name {
-        "authenticationMechanisms" => V::array([X509, "SCRAM-SHA-1", "SCRAM-SHA-256"].into_iter().filter(|m| admits(m)).map(V::str)),
+        "authenticationMechanisms" => V::array(crate::auth::WAYS.into_iter().filter(|m| admits(m)).map(V::str)),
         "featureCompatibilityVersion" => {
             let mut o = vec![];
             let d = o.begin();
-            o.str("version", "9.0");
+            o.str("version", crate::admin::FCV);
             o.end(d);
             V::new(DOC, &o)
         }
@@ -322,7 +322,7 @@ pub fn get_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 Some("runtime") => at = Some('r'),
                 v => return bad(format!("Enumeration value '{}' for field 'getParameter.setAt' is not a valid value.", v.unwrap_or(""))),
             },
-            _ => return err(40415, format!("BSON field 'getParameter.{key}' is an unknown field.")),
+            _ => return crate::err::unknown_field(&format!("getParameter.{key}")),
         }
     }
     let mark = o.len();

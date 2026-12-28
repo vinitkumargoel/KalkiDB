@@ -398,7 +398,7 @@ fn wrong<T>(cmd: &str, at: &str, t: u8, want: &str) -> Res<T> {
 }
 /// A privilege as the command takes it.
 pub fn parse(cmd: &str, p: &[u8]) -> Res<Priv> {
-    let missing = |at: &str| err(40414, format!("BSON field '{cmd}.privileges.{at}' is missing but a required field"));
+    let missing = |at: &str| crate::err::missing(&format!("{cmd}.privileges.{at}"));
     let part = |k: &str| get(p, k.as_bytes()).filter(|e| e.t != NULL);
     let r = match part("resource") {
         None => return missing("resource"),

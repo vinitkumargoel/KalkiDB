@@ -27,12 +27,17 @@ use std::time::Duration;
 
 /// The MongoDB release whose behaviour clients may expect.
 pub const VERSION: &str = "9.0.9";
+/// Its feature compatibility version, and the number before the point.
+pub const FCV: &str = "9.0";
+pub const FCV_MAJOR: i32 = 9;
+/// How long clients are told a session lasts without use. txn.rs and across.rs end idle transactions by their own `IDLE`.
+const SESSION_MINUTES: i32 = 30;
 
 pub fn spec(name: &str) -> Option<Spec> {
     use Need::*;
     Some(match name {
         "hello" | "isMaster" | "ismaster" => Spec(hello, None, false),
-        "ping" => Spec(nothing, None, false),
+        "ping" => Spec(ping, None, false),
         "refreshSessions" => Spec(session::refresh, Signed, false),
         "startSession" => Spec(start_session, Signed, false),
         "endSessions" | "killSessions" => Spec(session::end, Signed, false),
@@ -88,21 +93,16 @@ pub fn spec(name: &str) -> Option<Spec> {
         _ => return Option::None,
     })
 }
-fn nothing(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    match cx.name {
-        "abortTransaction" | "commitTransaction" => err(20, crate::server::no_set("Transaction numbers are only allowed on a replica set member or mongos")),
-        _ => Ok(()),
-    }
+fn ping(_: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    Ok(())
 }
 
 fn start_session(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let mut id = random_bytes::<16>();
-    id[6] = id[6] & 15 | 0x40;
-    id[8] = id[8] & 63 | 0x80;
+    let id = new_uuid();
     let d = o.begin_el(DOC, b"id");
-    o.raw(BIN, b"id", &[&[16, 0, 0, 0, 4][..], &id].concat());
+    o.bin("id", 4, &id);
     o.end(d);
-    o.i32("timeoutMinutes", 30);
+    o.i32("timeoutMinutes", SESSION_MINUTES);
     seen::note(cx, &id);
     Ok(())
 }
@@ -181,9 +181,9 @@ fn greet(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     o.i32("maxBsonObjectSize", crate::store::MAX_DOC as i32);
     o.i32("maxMessageSizeBytes", crate::cmd::MAX_MSG as i32);
-    o.i32("maxWriteBatchSize", 100_000);
+    o.i32("maxWriteBatchSize", crate::cmd::MAX_WRITES as i32);
     o.date("localTime", now_ms());
-    o.i32("logicalSessionTimeoutMinutes", 30);
+    o.i32("logicalSessionTimeoutMinutes", SESSION_MINUTES);
     o.int("connectionId", cx.sess.id);
     o.i32("minWireVersion", 0);
     o.i32("maxWireVersion", 29);
@@ -330,10 +330,8 @@ fn connection_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.end(d);
     // a name for this connection
     static BASE: std::sync::LazyLock<u128> = std::sync::LazyLock::new(|| u128::from_le_bytes(random_bytes()));
-    let mut id = (*BASE ^ cx.sess.id as u128).to_le_bytes();
-    id[6] = id[6] & 0x0F | 0x40;
-    id[8] = id[8] & 0x3F | 0x80;
-    o.raw(BIN, b"uuid", &[&[16, 0, 0, 0, 4][..], &id].concat());
+    let id = as_v4((*BASE ^ cx.sess.id as u128).to_le_bytes());
+    o.bin("uuid", 4, &id);
     Ok(())
 }
 
@@ -518,7 +516,7 @@ fn coll_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 fn db_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[("scale", "n"), ("freeStorage", "f")])?;
-    let scale = get(cx.body, b"scale").filter(|s| !s.is_nullish()).map_or(1, |s| s.as_f64().min(if cx.name == "collStats" { i32::MAX as f64 } else { f64::MAX }) as i64);
+    let scale = get(cx.body, b"scale").filter(|s| !s.is_nullish()).map_or(1, |s| s.as_f64() as i64);
     if !(1..=1 << 50).contains(&scale) {
         return bad("Scale factor must be greater than zero and less than or equal to 2^50");
     }
@@ -777,7 +775,7 @@ fn list_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     open_cursor(cx, Kind::List(v, 0), c.ns.clone(), batch, false, true, o)
 }
-/// The documents of $collStats, $indexStats and $currentOp.
+/// The documents of $querySettings, $currentOp, $listSessions, $listLocalSessions, $queryStats, $listClusterCatalog and $listCatalog.
 pub fn source(cx: &mut Cx, name: &str, e: &El) -> Res<Vec<u8>> {
     let mut o = vec![];
     match name {
@@ -844,15 +842,12 @@ fn about_coll(c: &Coll, x: &mut Vec<u8>) {
     let i = x.begin_el(DOC, b"info");
     x.bool("readOnly", c.is_view());
     if !c.is_view() {
-        x.raw(BIN, b"uuid", &uuid(c));
+        x.raw(BIN, b"uuid", &crate::store::uuid(&c.uuid));
     }
     x.end(i);
     if kept.kind() == "collection" && kept.clustered.is_none() && c.name() != "system.profile" {
         x.doc("idIndex", &id_spec(c.rule));
     }
-}
-fn uuid(c: &Coll) -> Vec<u8> {
-    [&[16, 0, 0, 0, 4][..], &c.uuid].concat()
 }
 /// What the stage $listCatalog says about a collection.
 pub fn catalog_doc(c: &Coll, o: &mut Vec<u8>) {
@@ -863,7 +858,7 @@ pub fn catalog_doc(c: &Coll, o: &mut Vec<u8>) {
     let md = o.begin_el(DOC, b"md");
     o.str("ns", &c.ns);
     let p = o.begin_el(DOC, b"options");
-    o.raw(BIN, b"uuid", &uuid(c));
+    o.raw(BIN, b"uuid", &crate::store::uuid(&c.uuid));
     c.options().put(o);
     o.end(p);
     let list = o.begin_el(ARRAY, b"indexes");
@@ -895,8 +890,8 @@ fn idle_docs(cx: &Cx, all: bool, me: &str, o: &mut Vec<u8>) {
         o.str("host", me);
         o.str("desc", "inactive transaction");
         let s = o.begin_el(DOC, b"lsid");
-        o.raw(BIN, b"id", &[&[16, 0, 0, 0, 4][..], &k[..16]].concat());
-        o.raw(BIN, b"uid", &[&[32, 0, 0, 0, 0][..], &k[16..]].concat());
+        o.bin("id", 4, &k[..16]);
+        o.bin("uid", 0, &k[16..]);
         o.end(s);
         let t = o.begin_el(DOC, b"transaction");
         let p = o.begin_el(DOC, b"parameters");
@@ -1074,7 +1069,7 @@ fn set_quorum(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if let Some((i, e)) = names.iter().enumerate().find(|(_, e)| e.t != STR) {
         return err(TYPE, format!("BSON field 'setIndexCommitQuorum.indexNames.{i}' is the wrong type '{}', expected type 'string'", type_name(e.t)));
     }
-    let Some(q) = get(cx.body, b"commitQuorum").filter(|q| !q.is_nullish()) else { return err(40414, "BSON field 'setIndexCommitQuorum.commitQuorum' is missing but a required field") };
+    let Some(q) = get(cx.body, b"commitQuorum").filter(|q| !q.is_nullish()) else { return crate::err::missing("setIndexCommitQuorum.commitQuorum") };
     quorum(cx, &q)?;
     if cx.srv.db.coll(&ns)?.is_none() {
         return err(NS_NOT_FOUND, format!("Collection '{ns}' was not found."));
@@ -1495,13 +1490,9 @@ const INDEX_OPTIONS: &[&str] = &[
 /// Words what went wrong while an index was built. On a collection that the command makes, there is only the reason.
 fn unbuilt(c: Option<&Arc<Coll>>, e: Err) -> Err {
     let Some(c) = c else { return e };
-    let id = |u: &[u8; 16]| {
-        let h = format!("{:032x}", u128::from_be_bytes(*u));
-        [&h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]].join("-")
-    };
-    let build = id(&random_bytes());
+    let build = options::shown_uuid(&random_bytes());
     let none = if c.read().bytes == 0 { format!("index build on empty collection failed: {build} :: caused by :: ") } else { String::new() };
-    Err { msg: format!("Index build failed: {build}: Collection {} ( {} ) :: caused by :: {none}{}", c.ns, id(&c.uuid), e.msg), ..e }
+    Err { msg: format!("Index build failed: {build}: Collection {} ( {} ) :: caused by :: {none}{}", c.ns, options::shown_uuid(&c.uuid), e.msg), ..e }
 }
 /// Refuses options that MongoDB looks at last, so that a clash with an index there is comes before them.
 fn late(c: Option<&Arc<Coll>>, s: &[u8]) -> Res<()> {
@@ -1554,7 +1545,7 @@ fn fresh<'d>(c: Option<&Arc<Coll>>, new: &'d [Def]) -> Res<Vec<&'d Def>> {
 }
 fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if get(cx.body, b"indexes").is_none() {
-        return err(40414, "BSON field 'createIndexes.indexes' is missing but a required field");
+        return crate::err::missing("createIndexes.indexes");
     }
     let ns = cx.ns()?;
     if cx.arg.as_str() == Some("system.profile") {
@@ -1721,7 +1712,7 @@ fn find_index(d: &Data, e: &El) -> Option<String> {
     }
 }
 fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let Some(which) = get(cx.body, b"index") else { return err(40414, "BSON field 'dropIndexes.index' is missing but a required field") };
+    let Some(which) = get(cx.body, b"index") else { return crate::err::missing("dropIndexes.index") };
     if !matches!(which.t, STR | DOC | ARRAY) {
         return err(TYPE, format!("BSON field 'dropIndexes.index' is the wrong type '{}', expected types '[string, object]'", type_name(which.t)));
     }
@@ -1997,7 +1988,7 @@ fn index_change(cx: &mut Cx, c: &Coll, i: &El) -> Res<Option<(String, Vec<u8>)>>
             k @ (b"hidden" | b"unique" | b"prepareUnique" | b"forceNonUnique" | b"expireAfterSeconds") => {
                 return err(TYPE, format!("BSON field 'collMod.index.{}' is the wrong type '{}', expected types '[long, int, bool, double, decimal]'", String::from_utf8_lossy(k), type_name(e.t)));
             }
-            k => return err(40415, format!("BSON field 'collMod.index.{}' is an unknown field.", String::from_utf8_lossy(k))),
+            k => return crate::err::unknown_field(&format!("collMod.index.{}", String::from_utf8_lossy(k))),
         }
     }
     let d = cx.srv.db.take(c)?;

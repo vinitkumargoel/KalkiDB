@@ -93,7 +93,7 @@ pub fn field(name: &str, e: &El) -> Res<()> {
                 match x.key {
                     b"batchSize" if x.t == NULL => {}
                     b"batchSize" => count(&k, &x)?,
-                    _ => return err(40415, format!("BSON field '{k}' is an unknown field.")),
+                    _ => return crate::err::unknown_field(&k),
                 }
             }
             Ok(())
@@ -124,7 +124,7 @@ pub fn operation(s: &[u8]) -> Res<i64> {
         b"update" => &[b"multi", b"upsert", b"arrayFilters", b"hint", b"collation", b"constants", b"sort", b"upsertSupplied"],
         _ => &[b"multi", b"hint", b"collation"],
     };
-    let missing = |k: &str| err(40414, format!("BSON field '{OF}.{k}' is missing but a required field"));
+    let missing = |k: &str| crate::err::missing(&format!("{OF}.{k}"));
     if first.t == NULL {
         return missing(&String::from_utf8_lossy(first.key));
     }
@@ -137,7 +137,7 @@ pub fn operation(s: &[u8]) -> Res<i64> {
         } else if needed.iter().any(|k| k.as_bytes() == e.key) || extra.contains(&e.key) {
             field(OF, &e)?;
         } else {
-            return err(40415, format!("BSON field '{OF}.{}' is an unknown field.", String::from_utf8_lossy(e.key)));
+            return crate::err::unknown_field(&format!("{OF}.{}", String::from_utf8_lossy(e.key)));
         }
     }
     if let Some(k) = needed.iter().find(|k| get(s, k.as_bytes()).is_none_or(|e| e.t == NULL)) {
