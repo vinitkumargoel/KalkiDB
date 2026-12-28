@@ -1312,8 +1312,9 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     let early = sorts && !near && !shows;
     let limit = if w.limit > 0 { w.limit } else { FIRST };
     let mut other: Option<(Cand, usize)> = None;
-    // will the first documents of each range do, see Cursor::sort_legs?
-    let firsts = |c: &Cand| early && c.sorted.is_none() && c.bound > 0 && (1..=TRY).contains(&w.limit) && legs(c.i, &c.ranges, w.sort).is_some();
+    // Will the first documents of each range do, see Cursor::sort_legs? Not counted on where another index has far fewer keys: it may be
+    // that hardly any of these ranges' documents are among those, and then all n of them are read.
+    let firsts = |c: &Cand, n: usize, hits: usize| early && n / 4 <= hits && c.sorted.is_none() && c.bound > 0 && (1..=TRY).contains(&w.limit) && legs(c.i, &c.ranges, w.sort).is_some();
     let best = match c.len() {
         _ if text => None,
         _ if near => c.into_iter().max_by_key(|c| c.bound),
@@ -1336,7 +1337,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                     let least = |few: usize| if c.bound == 0 { few } else { 0 };
                     let est = match () {
                         // the more ranges have been read, the fewer of the next are looked at
-                        _ if firsts(&c) => n.min(c.ranges.len() + 4 * w.limit as usize * (n / hits.max(1)).max(1)),
+                        _ if firsts(&c, n, hits) => n.min(c.ranges.len() + 4 * w.limit as usize * (n / hits.max(1)).max(1)),
                         _ if !sorts || unsorted => n.max(least(COUNT)),
                         _ if w.limit > 0 => walk(n, hits, w.limit).max(least(w.limit.saturating_mul(4).clamp(8, COUNT as i64) as usize)),
                         _ => n.min(COUNT).max(least(COUNT)), // gives its first documents at once, and they may be all that is read
@@ -1352,7 +1353,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
             // the matches may all be near one end of the order, which only trying tells
             let least = |sorted: bool| c.iter().position(|c| c.2.sorted.is_some() == sorted);
             if let (true, Some(a), Some(b)) = (early && w.limit <= TRY, least(true), least(false))
-                && (a < b || w.limit > 0 && !firsts(&c[b].2))
+                && (a < b || w.limit > 0 && !firsts(&c[b].2, c[b].1, hits))
                 && c[b].1 as i64 / 2 >= limit
                 && c[a].1 / 4 > c[b].1
             {
@@ -1360,7 +1361,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                 let (_, n, x) = c.swap_remove(b);
                 // it takes at least twice as long to read a document and sort it as to pass one by on the way
                 let way = walk(keys, hits, limit);
-                let most = if firsts(&x) {
+                let most = if firsts(&x, n, hits) {
                     way * 3 / 2
                 } else if way < n * 2 {
                     (n * 2).max(way * 3 / 2)

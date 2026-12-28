@@ -208,9 +208,11 @@ def dropped():
 
 def early():
     """How much is read must depend on the limit, not on what matches; and findAndModify must take the first."""
-    t = us[name].e; t.drop(); n = 20000; t.insert_many([{"_id": i, "a": i % 10, "b": i % 3, "p": i * 7919 % n, "few": i % 5} for i in range(n)])
-    t.create_index([("a", 1), ("p", 1)]); t.create_index("a"); t.create_index([("a", 1), ("b", -1), ("p", -1)])
-    for f, order, limit, most in [({"a": {"$in": [1, 3, 5, 7, 9]}}, [("p", 1)], 24, 150), ({"a": {"$in": [1, 3, 5, 7, 9]}}, [("p", -1)], 24, 150), ({"a": {"$in": [1, 2]}, "b": {"$in": [0, 2]}}, [("p", 1)], 10, 60), ({"a": {"$in": [1, 2]}, "p": {"$gt": 9000}}, [("p", 1)], 10, 40), ({"a": {"$in": list(range(10))}, "b": 1}, [("p", -1)], 1, 25)]:
+    t = us[name].e; t.drop(); n = 20000; t.insert_many([{"_id": i, "a": i % 10, "b": i % 3, "p": i * 7919 % n, "few": i % 5, "own": i // 10 % 3 if i % 10 == 0 else -i} for i in range(n)])
+    t.create_index([("a", 1), ("p", 1)]); t.create_index("a"); t.create_index([("a", 1), ("b", -1), ("p", -1)]); t.create_index("own")
+    for f, order, limit, most in [({"a": {"$in": [1, 3, 5, 7, 9]}}, [("p", 1)], 24, 150), ({"a": {"$in": [1, 3, 5, 7, 9]}}, [("p", -1)], 24, 150), ({"a": {"$in": [1, 2]}, "b": {"$in": [0, 2]}}, [("p", 1)], 10, 60), ({"a": {"$in": [1, 2]}, "p": {"$gt": 9000}}, [("p", 1)], 10, 40), ({"a": {"$in": list(range(10))}, "b": 1}, [("p", -1)], 1, 25),
+                                  # none of these values is in the 667 documents that another index leads to
+                                  ({"a": {"$in": [8, 9]}, "own": 1}, [("p", 1)], 10, 700)]:
         s = us[name].command("explain", {"find": "e", "filter": f, "sort": dict(order), "limit": limit}, verbosity="executionStats")["executionStats"]; runs["early"] += 1
         if s["totalDocsExamined"] > most or s["totalKeysExamined"] > most: wrong("READS TOO MUCH", f, order, limit, s["totalKeysExamined"], s["totalDocsExamined"])
     for _ in range(50):
