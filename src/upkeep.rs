@@ -362,7 +362,7 @@ fn file_md5(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 return err(10040, "Executor error during filemd5 command :: caused by :: chunks out of order");
             }
             match get(doc, b"data") {
-                Some(x) if x.t == BIN => m.add(if x.v[4] == 2 { &x.v[9..] } else { &x.v[5..] }),
+                Some(x) if x.t == BIN => m.add(if x.v[4] == 2 { x.v.get(9..).unwrap_or(&[]) } else { &x.v[5..] }),
                 x => {
                     let t = type_name(x.map_or(MISSING, |x| x.t));
                     return err(50849, format!("Executor error during filemd5 command :: caused by :: The element that calls binDataClean() must be type of BinData, but type of {t} found."));
