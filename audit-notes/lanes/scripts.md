@@ -6,7 +6,7 @@
 | a20-1 | done | 2cde342 | also covers names an outer function declares |
 | a20-2 | done | 22a8e63 |  |
 | a20-3 | done | 48e29bd | document and array scopes still allowed |
-| a21-4 | done | c045ffd | list is cut only down to where walks have been, so add/delete churn does not grow it |
+| a21-4 | done | c045ffd | list is cut only down to where walks have been, and started over when the table empties |
 | a21-6 | done | 92bbdd5 | also Array.sort and the JSON.parse reviver, which failed the same way |
 | a21-1 | done | d8f5552 |  |
 | a21-2 | done | d8f5552 |  |
@@ -27,6 +27,9 @@
 | a06-8 | done | 7e09fe7 | js_types only |
 | a07-10 | done | 7e09fe7 | js_types only |
 | a13-10 | skipped |  | PLAN.md: only lines touched anyway, and none with `extra: vec![]` was |
+
+## After the lead's review (audit-notes/reviews/scripts-packages.md, problems 1 to 3)
+All three fixed, each with a test that failed on ed18576: the quadratic look-ahead (`js_lookahead_speed`), the quadratic Map/Set queue (`js_queue_speed`) and the three missed callers of a21-6 (`js_callback_collects`). Rerun after: cargo check (both), cargo test, clippy counts, 15 of 15 tests/bugs, 887 js.py cases against the 3cbbbc2 build: no difference. The counts under "Checks run" are from before the review.
 
 ## Behaviour changes a user could notice
 - Error messages that quote a long expression (a function, a string) are cut at 1000 bytes.
