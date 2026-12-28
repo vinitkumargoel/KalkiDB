@@ -1477,14 +1477,23 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
     let (docs, keys) = (env.run.docs, env.run.keys);
     // where an index is left aside, documents come in another order: not for $first or $push
     let any_order = accs.iter().all(|a| matches!(a.op, crate::acc::Op::Sum | crate::acc::Op::Avg | crate::acc::Op::Min | crate::acc::Op::Max));
-    let whole = cu.places(env.run)?.is_some() || any_order && cu.broad(env.run)?;
+    let scan = cu.places(env.run)?.is_some();
+    let whole = scan || any_order && cu.broad(env.run)?;
+    let (Key::Ex(by) | Key::Bucket(by, ..) | Key::Field(_, by)) = &*key;
+    let args: Vec<&Ex> = accs.iter().map(|a| &a.arg).collect();
+    let query = |cu: &Cursor| hash_secret(0, format!("{by:?}{args:?}{:?}{whole}", cu.q.filter).as_bytes());
+    if cu.c.look()?.cols.vain.has(|| query(cu)) {
+        return Ok(());
+    }
     if whole {
         crate::cols::fields(&cu.q.filter, &mut names);
-        if !crate::cols::prepare(&cu.c, &env.db.log, &names, true, None, env.run)? {
+        // an index reads fewer documents
+        let instead = if scan { None } else { cu.tally(env.run)?.map(|n| n as usize) };
+        if !crate::cols::prepare(&cu.c, &env.db.log, &names, true, instead, env.run)? {
             return Ok(());
         }
     }
-    let mut way = gather::Way::new();
+    let mut way = gather::Way::default();
     let done = if whole { grouped_by_scan(cu, &names, (key, accs), g, &mut way, mem, env) } else { grouped_by_index(cu, &names, (key, accs), g, &mut way, mem, env) };
     match done {
         Ok(true) => cu.done = true,
@@ -1493,6 +1502,9 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
         _ => {
             (*g, env.run.docs, env.run.keys) = (Groups::new(), docs, keys);
             mem.set(0)?;
+            if way.rows > 0 {
+                cu.c.look()?.cols.vain.add(query(cu));
+            }
         }
     }
     Ok(())

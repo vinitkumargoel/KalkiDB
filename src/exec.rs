@@ -354,6 +354,24 @@ impl Pass {
         *self = Pass { on: false, missed: 0, after: (self.after * 2).min(1024) };
     }
 }
+/// The records that can be among the first of a sort.
+struct Narrow {
+    /// Each with where its document was.
+    list: Vec<(u32, u64)>,
+    /// For each part of the collection where its records end in the list, and whether these are all that match there.
+    ends: Vec<(usize, bool)>,
+}
+impl Narrow {
+    /// Some may have been written meanwhile, so that they come later now, or don't match. But as long as a part has `top` others,
+    /// none of its records that are not in the list can be among the first.
+    fn holds(&self, d: &Data, top: usize) -> bool {
+        let mut from = 0;
+        self.ends.iter().all(|(to, all)| {
+            let part = &self.list[std::mem::replace(&mut from, *to)..*to];
+            *all || part.iter().filter(|(rid, off)| d.ids.off(*rid) == Some(*off)).take(top).count() == top
+        })
+    }
+}
 /// Records that the columns say may match, up to where the scan has got.
 #[derive(Default)]
 struct Picked {
@@ -2055,7 +2073,7 @@ impl Cursor {
             }
             from = to;
             part = match began.elapsed() {
-                t if t > LONG => (part / 2).max(cols::PART / 8).next_multiple_of(64),
+                t if t > LONG => (part / 2).max(cols::PART),
                 t if t < LONG / 4 => (part * 2).min(cols::REGION),
                 _ => part,
             };
@@ -2081,8 +2099,8 @@ impl Cursor {
         }
         Ok(done)
     }
-    /// Before a sort: the records that can be among the first `top`, and where they are, if columns tell which these are.
-    fn narrow(&self, db: &Db, run: &mut Run, top: usize) -> Res<Option<Vec<(u32, u64)>>> {
+    /// Before a sort: the records that can be among the first `top`, if columns tell which these are.
+    fn narrow(&self, db: &Db, run: &mut Run, top: usize) -> Res<Option<Narrow>> {
         let [(first, down), rest @ ..] = &self.q.sort[..] else { return Ok(None) };
         let fresh = self.scans(run) && !self.scan.at.begun && matches!(self.scan.access[..], [Access::Scan { back: false }]) && !self.scan.keys;
         let n = self.c.look()?.ids.len();
@@ -2096,13 +2114,16 @@ impl Cursor {
         if !cols::prepare(&self.c, &db.log, &names, true, None, run)? {
             return Ok(None);
         }
-        let (mut found, looked) = (vec![], run.docs);
+        // a few more, as some may be written before they are read
+        let (mut found, looked, most) = (Narrow { list: vec![], ends: vec![] }, run.docs, top + top / 4 + 8);
         let done = self.over_columns(db, run, &names, &mut |p, part, run| {
-            let Some((list, docs)) = cols::first(p, part, &first.s, *down, top, !rest.is_empty())? else { return Ok(false) };
+            let Some((list, docs)) = cols::first(p, part, &first.s, *down, most, !rest.is_empty())? else { return Ok(false) };
             run.docs += docs - list.len() as u64;
-            found.extend(list.into_iter().filter_map(|r| Some((r, p.off(r)?))));
+            let all = list.len() < most;
+            found.list.extend(list.into_iter().filter_map(|r| Some((r, p.off(r)?))));
+            found.ends.push((found.list.len(), all));
             // each part gives as many
-            Ok(found.len() <= n / 8)
+            Ok(found.list.len() <= n / 8)
         })?;
         if !done {
             run.docs = looked;
@@ -2244,13 +2265,11 @@ impl Cursor {
         for _ in 0..3 {
             let some = if lead.is_none() && top < 100_000 { self.narrow(db, run, top)? } else { None };
             let Some(some) = some else { break };
-            let all = std::mem::replace(&mut self.scan.access, vec![Access::Records(some.iter().map(|x| x.0).collect())]);
+            let all = std::mem::replace(&mut self.scan.access, vec![Access::Records(some.list.iter().map(|x| x.0).collect())]);
             self.sort_all(db, run, None)?;
             let Scan { access, at, branch, done, seen, .. } = &mut self.scan;
             (*access, *at, *branch, *seen) = (all, At::default(), 0, None);
-            // if one of them was written meanwhile, another may come before it now
-            let d = self.c.look()?;
-            if some.iter().all(|(rid, off)| d.ids.off(*rid) == Some(*off)) {
+            if some.holds(&*self.c.look()?, top) {
                 return Ok(());
             }
             (*done, self.list) = (false, None);

@@ -80,6 +80,7 @@ def alike(l):
     def plain(x):
         if isinstance(x, dict): return {k: plain(v) for k, v in x.items()}
         if isinstance(x, list): return [plain(v) for v in x]
+        if isinstance(x, Decimal128): x = float(x.to_decimal())
         return "nan" if x != x else f"{float(x) + 0.0:.9g}" if isinstance(x, (int, float)) and not isinstance(x, bool) else x
     return sorted(repr(plain(decode(d))) for d in l) if isinstance(l, list) else l
 def query(kinds):

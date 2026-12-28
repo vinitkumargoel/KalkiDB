@@ -14,7 +14,7 @@ use crate::store::{Coll, Data};
 use crate::work;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
 /// Rows whose answers fit in one word.
@@ -165,6 +165,17 @@ struct Dict {
     vals: Vec<(u8, Box<[u8]>)>,
     find: HashMap<u64, u16, std::hash::BuildHasherDefault<crate::agg::Hash64>>,
     bytes: usize,
+    /// Worked out when it is asked for, and again after new values.
+    order: OnceLock<Order>,
+}
+/// The places of a column's different values in the order of a sort.
+struct Order {
+    /// The least is 1, and what sorts as null does has 0. Equal ones have the same.
+    of: Vec<u32>,
+    /// Some look different, but are equal, as 1 and 1.0.
+    equals: bool,
+    /// Some are arrays, which sort by their items.
+    arrays: bool,
 }
 impl Dict {
     fn new() -> Dict {
@@ -193,7 +204,22 @@ impl Dict {
         self.vals.push((e.t, e.v.into()));
         self.find.insert(h, c);
         self.bytes += e.v.len() + 48;
+        self.order = OnceLock::new();
         Some((c, true))
+    }
+    fn order(&self) -> &Order {
+        self.order.get_or_init(|| {
+            let el = |c: usize| self.el(c as u16);
+            let mut by: Vec<usize> = (FIRST..self.vals.len()).filter(|c| !el(*c).is_nullish()).collect();
+            by.sort_by(|a, b| el(*a).cmp(&el(*b)));
+            let mut o = Order { of: vec![0; self.vals.len()], equals: false, arrays: self.vals.iter().any(|v| v.0 == ARRAY) };
+            for (k, c) in by.iter().enumerate() {
+                let same = k > 0 && el(by[k - 1]).cmp(&el(*c)).is_eq();
+                o.equals |= same;
+                o.of[*c] = if same { o.of[by[k - 1]] } else { k as u32 + 1 };
+            }
+            o
+        })
     }
     /// Drops the values that no row has any more.
     fn compact(&mut self) {
@@ -456,7 +482,7 @@ impl Column {
     }
     fn size(&self) -> usize {
         match &self.body {
-            Body::Dict(d) => d.codes.capacity() * 2 + d.bytes + d.find.capacity() * 16,
+            Body::Dict(d) => d.codes.capacity() * 2 + d.bytes + d.find.capacity() * 16 + d.vals.len() * 4,
             Body::Num(n) => n.vals.capacity() * 8 + n.tags.as_ref().map_or(0, |t| t.capacity()) + n.zones.capacity() * 16,
             Body::Hash(h) => h.capacity() * 4,
         }
@@ -639,6 +665,7 @@ pub struct Columns {
     store: RwLock<Store>,
     /// Held by the query that makes columns. Others go on without meanwhile.
     making: Mutex<()>,
+    pub vain: Vain,
 }
 impl Columns {
     /// Forgets columns that nobody has asked for lately.
@@ -707,6 +734,23 @@ pub fn fields(m: &M, out: &mut Vec<String>) {
         M::Not(m) => fields(m, out),
         M::Path(p, _) if plain(&p.s) && !out.contains(&p.s) => out.push(p.s.clone()),
         _ => {}
+    }
+}
+/// Queries that were begun with columns, which then turned out to be of no use for them, and until when not to try again. It costs
+/// twice the time.
+#[derive(Default)]
+pub struct Vain(Mutex<HashMap<u64, u64>>);
+impl Vain {
+    pub fn has(&self, query: impl FnOnce() -> u64) -> bool {
+        let l = self.0.lock().unwrap();
+        !l.is_empty() && l.get(&query()).is_some_and(|t| *t > seconds())
+    }
+    pub fn add(&self, query: u64) {
+        let mut l = self.0.lock().unwrap();
+        if l.len() >= KNOWN {
+            l.clear();
+        }
+        l.insert(query, seconds() + IDLE);
     }
 }
 /// Sees to it that the columns for these fields are there and nearly up to date, if they are worth it. False: do without.
@@ -1389,21 +1433,6 @@ fn order(n: &Num, i: usize) -> u64 {
         _ => b | 1 << 63,
     }
 }
-/// For the numbers of values of a column: their places in the order of a sort. None: arrays are among them, which sort by their items.
-fn ranks(d: &Dict) -> Option<Vec<u64>> {
-    if d.vals.iter().any(|v| v.0 == ARRAY) {
-        return None;
-    }
-    // no value sorts as null does
-    let el = |c: usize| if d.vals[c].0 == MISSING { El { t: NULL, key: b"", v: b"" } } else { d.el(c as u16) };
-    let mut by: Vec<usize> = (FIRST..d.vals.len()).collect();
-    by.sort_by(|a, b| el(*a).cmp(&el(*b)));
-    let mut r = vec![0; d.vals.len()];
-    for (k, c) in by.iter().enumerate() {
-        r[*c] = if k > 0 && el(by[k - 1]).cmp(&el(*c)).is_eq() { r[by[k - 1]] } else { k as u64 + 1 };
-    }
-    Some(r)
-}
 /// Could a value be taken for null in that order?
 fn low(n: &Num) -> bool {
     !n.is_double() && n.tags.is_some() && n.zones.iter().any(|z| z.0 as i64 == i64::MIN)
@@ -1416,8 +1445,11 @@ pub fn first(p: &Pick, part: std::ops::Range<usize>, path: &str, down: bool, top
         Body::Num(n) if low(n) => return Ok(None),
         Body::Num(n) => Box::new(move |i| order(n, i)),
         Body::Dict(d) => {
-            let Some(r) = ranks(d) else { return Ok(None) };
-            Box::new(move |i| r[d.codes[i] as usize])
+            let o = d.order();
+            if o.arrays {
+                return Ok(None);
+            }
+            Box::new(move |i| o.of[d.codes[i] as usize] as u64)
         }
         Body::Hash(_) => return Ok(None),
     };
@@ -1552,24 +1584,12 @@ impl<'a> Field<'a> {
             Body::Hash(_) => 0.0,
         }
     }
-    /// For the numbers of its values: numbers in the same order, or in reverse, with the least for no value and null. None: different
-    /// values are equal, and it matters which one is taken.
-    pub fn ranks(&self, up: bool, matters: bool) -> Option<Vec<i64>> {
+    /// For the numbers of its values: numbers in the same order, with 0 for no value and null. None: different values are equal, and
+    /// it matters which one is taken.
+    pub fn ranks(&self, matters: bool) -> Option<&'a [u32]> {
         let Body::Dict(d) = &self.0.body else { return None };
-        let mut by: Vec<usize> = (FIRST..d.vals.len()).filter(|c| !d.el(*c as u16).is_nullish()).collect();
-        by.sort_by(|a, b| d.el(*a as u16).cmp(&d.el(*b as u16)));
-        let (mut r, mut k) = (vec![i64::MIN; d.vals.len()], 0);
-        for (i, c) in by.iter().enumerate() {
-            if i > 0 && d.el(by[i - 1] as u16).cmp(&d.el(*c as u16)).is_eq() {
-                if matters {
-                    return None;
-                }
-            } else {
-                k += 1;
-            }
-            r[*c] = if up { k } else { -k };
-        }
-        Some(r)
+        let o = d.order();
+        (!matters || !o.equals).then_some(&o.of[..])
     }
     /// What tells a row's number from others.
     pub fn bits(&self, i: usize) -> (u64, u8) {

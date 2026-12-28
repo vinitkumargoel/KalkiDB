@@ -6,7 +6,7 @@ use crate::agg::{Hash64, Key, set_path};
 use crate::bson::*;
 use crate::cols::{Field, Store};
 use crate::err::*;
-use crate::expr::{Ctx, Ex, Held};
+use crate::expr::{Ctx, Ex};
 use crate::groups::Groups;
 use crate::sum::{Few, Sum};
 use crate::work;
@@ -17,7 +17,7 @@ pub const BATCH: usize = 4096;
 /// Combinations of numbered values up to which each has a place in a table. When there are more, the documents are read instead:
 /// that way counts its memory and can go on on disk.
 const SPACE: usize = if cfg!(feature = "tiny-segments") { 1 << 9 } else { 1 << 20 };
-/// With more groups than this, to bring what is kept beside them up to date takes longer than each part of the rows.
+/// With more groups than this, or than a sixteenth of the documents, threads that share the reading of the documents are faster.
 const MANY: usize = 1 << 17;
 /// Bytes that what an expression makes of all combinations may take.
 const ROOM: usize = 16 << 20;
@@ -200,11 +200,28 @@ struct Kinds<'a> {
     /// Where what was worked out for each combination is.
     at: Vec<u32>,
     nums: Vec<u32>,
-    /// There are more of them than there is room for.
+    /// What an expression gave for each of them.
+    vals: Vec<V<'static>>,
+    bytes: usize,
+    /// There are more of them than there is room for, or than it pays to work something out for.
     over: bool,
+    /// How many were met so far, and how many that may be.
+    met: usize,
+    few: usize,
+}
+/// What is known of combinations and does not refer to the columns: so that it need not be found out again for each part of the rows.
+#[derive(Default)]
+struct Memo {
+    /// Which state of the columns it is for.
+    turn: u64,
+    at: Vec<u32>,
+    own: Vec<(Option<Numbers>, Option<Numbers>)>,
+    vals: Vec<V<'static>>,
+    bytes: usize,
+    met: usize,
 }
 impl<'a> Kinds<'a> {
-    fn new(e: &Ex, s: &'a Store) -> Option<Kinds<'a>> {
+    fn new(e: &Ex, s: &'a Store, old: Memo) -> Option<Kinds<'a>> {
         let mut steps = HashMap::new();
         grains(e, &mut steps);
         let (mut parts, mut space) = (vec![], Some(1));
@@ -226,7 +243,26 @@ impl<'a> Kinds<'a> {
             space = space.zip(most).map(|(a, b)| a * b).filter(|n| *n <= SPACE);
             parts.push(Part { pairs: (!parts.is_empty() && space.is_none()).then(Numbers::default), name, field, by, most });
         }
-        Some(Kinds { at: vec![NEW; space.unwrap_or(0)], parts, nums: vec![], over: false })
+        let few = (s.rows() / 16 + BATCH).min(MANY);
+        if old.turn != s.turn() {
+            return Some(Kinds { at: vec![NEW; space.unwrap_or(0)], parts, nums: vec![], vals: vec![], bytes: 0, over: false, met: 0, few });
+        }
+        for (p, (own, pairs)) in parts.iter_mut().zip(old.own) {
+            match &mut p.by {
+                By::Own(n) | By::Far(_, n) => *n = own.unwrap_or_default(),
+                _ => {}
+            }
+            p.pairs = pairs;
+        }
+        Some(Kinds { at: old.at, parts, nums: vec![], vals: old.vals, bytes: old.bytes, over: false, met: old.met, few })
+    }
+    fn memo(self, s: &Store) -> Memo {
+        let own = |by| if let By::Own(n) | By::Far(_, n) = by { Some(n) } else { None };
+        Memo { turn: s.turn(), at: self.at, own: self.parts.into_iter().map(|p| (own(p.by), p.pairs)).collect(), vals: self.vals, bytes: self.bytes, met: self.met }
+    }
+    /// Is it known from the start that there are too many for an expression?
+    fn many(&self) -> bool {
+        matches!(&self.parts[..], [p] if p.most.is_some_and(|n| n > self.few))
     }
     /// How many combinations there can be.
     fn space(&self) -> usize {
@@ -273,7 +309,7 @@ impl<'a> Kinds<'a> {
         }
     }
     /// Gives what `make` has for each row's combination, asked once. Nothing if there are too many.
-    fn each(&mut self, rows: Rows, out: &mut Vec<u32>, mut make: impl FnMut(&Kinds, usize) -> Res<u32>) -> Res<()> {
+    fn each(&mut self, rows: Rows, out: &mut Vec<u32>, mut make: impl FnMut(&mut Kinds, usize) -> Res<u32>) -> Res<()> {
         out.clear();
         if self.parts.is_empty() {
             if rows.len() > 0 {
@@ -295,9 +331,9 @@ impl<'a> Kinds<'a> {
                 self.at.resize(most.next_power_of_two(), NEW);
             }
         }
-        let (at, mut some) = (&self.at[..], false);
+        let mut some = false;
         out.extend(self.nums.iter().map(|n| {
-            let x = at[*n as usize];
+            let x = self.at[*n as usize];
             some |= x == NEW;
             x
         }));
@@ -307,6 +343,8 @@ impl<'a> Kinds<'a> {
                     let n = self.nums[i] as usize;
                     if self.at[n] == NEW {
                         work::spend(8)?;
+                        self.met += 1;
+                        self.over |= self.met > self.few;
                         self.at[n] = make(self, rows.at(i))?;
                     }
                     out[i] = self.at[n];
@@ -439,32 +477,26 @@ enum From<'a> {
     Fixed(&'a V<'static>),
     Field(Field<'a>),
     /// Worked out once for each combination.
-    Table(Kinds<'a>, Vec<V<'static>>, usize),
-    /// Worked out for each row.
-    Each(Ex, Vec<Field<'a>>),
+    Table(Kinds<'a>),
     Calc(Calc<'a>),
 }
 impl<'a> From<'a> {
-    fn new(a: &'a AccDef, s: &'a Store) -> Option<From<'a>> {
+    /// None: it would have to be worked out for so many rows that this is best left to the threads that read the documents.
+    fn new(a: &'a AccDef, s: &'a Store, old: &mut Memo) -> Option<From<'a>> {
         if let Ex::Const(v) = &a.arg {
             return Some(From::Fixed(v));
         }
         if let Ex::Path(None, _) = &a.arg {
             return s.field(&named(&a.arg)[0]).map(From::Field);
         }
-        let k = Kinds::new(&a.arg, s)?;
-        if k.space() <= SPACE / 8 {
-            return Some(From::Table(k, vec![], 0));
-        }
+        let k = Kinds::new(&a.arg, s, std::mem::take(old))?;
         if matches!(a.op, Op::Sum | Op::Avg)
+            && k.space() > BATCH
             && let Some((c, true)) = Calc::new(&a.arg, s)
         {
             return Some(From::Calc(c));
         }
-        let mut e = a.arg.clone();
-        // what lies deeper has no place among the held ones
-        let held = !k.parts.iter().any(|p| p.name.contains('.')) && e.hold(&mut |n| k.parts.iter().position(|p| p.name.as_bytes() == n).map(|i| (0, i))).is_some();
-        Some(if held { From::Each(e, k.parts.into_iter().map(|p| p.field).collect()) } else { From::Table(k, vec![], 0) })
+        (!k.many()).then_some(From::Table(k))
     }
     /// The value of one row, of a column or of one for all.
     fn value(&self, row: u32) -> V<'_> {
@@ -513,7 +545,7 @@ enum Beside<'a> {
     /// The row with the least or greatest value, in numbers that have the same order.
     Reals(&'a [u64], Vec<(f64, u32)>),
     Wholes(&'a [u64], Vec<(i64, u32)>),
-    Ranks(&'a [u16], Vec<i64>, Vec<(i64, u32)>),
+    Ranks(&'a [u16], &'a [u32], Vec<(i64, u32)>),
 }
 /// Brings the least or greatest up to date.
 #[inline(always)]
@@ -539,14 +571,12 @@ fn best_whole<T: Copy>(rows: Rows, v: &[T], gs: &[u32], top: &mut Vec<(i64, u32)
     });
 }
 /// What a $group keeps from one call of `group` to the next.
+#[derive(Default)]
 pub struct Way {
-    /// The groups of all combinations met so far, as long as the columns stay as they were.
-    known: (u64, Vec<u32>),
-}
-impl Way {
-    pub fn new() -> Way {
-        Way { known: (0, vec![]) }
-    }
+    key: Memo,
+    args: Vec<Memo>,
+    /// How many rows it has seen.
+    pub rows: usize,
 }
 /// How many rows a group got, and the last of them.
 #[derive(Clone, Copy, Default)]
@@ -561,14 +591,14 @@ pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Wa
         Key::Ex(e) | Key::Bucket(e, ..) | Key::Field(_, e) => e,
     };
     let bare = matches!(key, Key::Ex(Ex::Path(None, _)));
-    let Some(mut kinds) = Kinds::new(ex, s) else { return Ok(None) };
-    let one = kinds.parts.is_empty();
-    let lasting = !kinds.at.is_empty() && !kinds.parts.iter().any(|p| matches!(p.by, By::Own(_) | By::Far(..)));
-    if lasting && way.known.0 == s.turn() && way.known.1.len() == kinds.at.len() {
-        kinds.at = std::mem::take(&mut way.known.1);
+    let Some(mut kinds) = Kinds::new(ex, s, std::mem::take(&mut way.key)) else { return Ok(None) };
+    if kinds.many() {
+        return Ok(None);
     }
+    let one = kinds.parts.is_empty();
     work::check()?;
-    let Some(mut from) = accs.iter().map(|a| From::new(a, s)).collect::<Option<Vec<_>>>() else { return Ok(None) };
+    way.args.resize_with(accs.len(), Memo::default);
+    let Some(mut from) = accs.iter().zip(&mut way.args).map(|(a, m)| From::new(a, s, m)).collect::<Option<Vec<_>>>() else { return Ok(None) };
     let mut beside: Vec<Beside> = vec![];
     for (a, f) in accs.iter().zip(&from) {
         let sum = matches!(a.op, Op::Sum | Op::Avg);
@@ -581,7 +611,7 @@ pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Wa
             (Op::Min | Op::Max, From::Field(f)) => match (f.wholes(), f.reals(), f.codes()) {
                 (Some((v, _)), ..) => Beside::Wholes(v, vec![]),
                 (_, Some(v), _) => Beside::Reals(v, vec![]),
-                (.., Some(c)) => f.ranks(a.op == Op::Max, a.slots).map_or(Beside::No, |r| Beside::Ranks(c, r, vec![])),
+                (.., Some(c)) => f.ranks(a.slots).map_or(Beside::No, |r| Beside::Ranks(c, r, vec![])),
                 _ => Beside::No,
             },
             _ => Beside::No,
@@ -616,7 +646,10 @@ pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Wa
             grew += n;
             Ok(i as u32)
         })?;
-        over |= kinds.over || g.list.len() > MANY;
+        way.rows += rows.len();
+        // so many different ones are to be expected among these rows when there are `few` of them in all
+        let (few, seen) = (kinds.few as f64, way.rows as f64);
+        over |= kinds.over || way.rows >= 8 * BATCH && kinds.met as f64 > few * (1.0 - (-seen / few).exp());
         if over {
             return Ok(());
         }
@@ -705,7 +738,13 @@ pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Wa
                 }
                 Beside::Ranks(c, of, t) => {
                     t.resize(n, (i64::MIN, NEW));
-                    best_whole(rows, c, &gs, t, |c| of[c as usize]);
+                    // what is null does not count
+                    let up = a.op == Op::Max;
+                    best_whole(rows, c, &gs, t, |c| match of[c as usize] as i64 {
+                        0 => i64::MIN,
+                        x if up => x,
+                        x => -x,
+                    });
                 }
                 Beside::No => {
                     let mut take = |g: u32, st: &mut Vec<crate::groups::Group>, v: V| -> Res<()> {
@@ -716,26 +755,19 @@ pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Wa
                     match f {
                         From::Fixed(v) => gs.iter().try_for_each(|g| take(*g, l, V::of(v.el())))?,
                         From::Field(f) => gs.iter().enumerate().try_for_each(|(i, g)| take(*g, l, f.value(rows.at(i))))?,
-                        From::Table(kinds, vals, bytes) => {
+                        From::Table(kinds) => {
                             kinds.each(rows, &mut nums, |k, row| {
-                                vals.push(a.arg.eval(&Ctx::new(&k.doc(row)))?.owned());
-                                *bytes += vals[vals.len() - 1].b.len();
-                                Ok(vals.len() as u32 - 1)
+                                let v = a.arg.eval(&Ctx::new(&k.doc(row)))?.owned();
+                                k.bytes += v.b.len();
+                                k.over |= k.bytes > ROOM;
+                                k.vals.push(v);
+                                Ok(k.vals.len() as u32 - 1)
                             })?;
-                            over |= kinds.over || *bytes > ROOM;
+                            over |= kinds.over;
                             if over {
                                 return Ok(());
                             }
-                            gs.iter().zip(&nums).try_for_each(|(g, n)| take(*g, l, V::of(vals[*n as usize].el())))?;
-                        }
-                        From::Each(e, fields) => {
-                            let mut v: Vec<V> = Vec::with_capacity(fields.len());
-                            for (i, g) in gs.iter().enumerate() {
-                                v.clear();
-                                v.extend(fields.iter().map(|f| f.value(rows.at(i))));
-                                let held = Held { v: &v, up: None };
-                                take(*g, l, e.eval(&Ctx::holding(&held))?.owned())?;
-                            }
+                            gs.iter().zip(&nums).try_for_each(|(g, n)| take(*g, l, V::of(kinds.vals[*n as usize].el())))?;
                         }
                         From::Calc(_) => {}
                     }
@@ -789,8 +821,11 @@ pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Wa
             Beside::Wholes(_, t) | Beside::Ranks(_, _, t) => t.into_iter().enumerate().try_for_each(|(i, r)| feed(i, r.1))?,
         }
     }
-    if lasting {
-        way.known = (s.turn(), std::mem::take(&mut kinds.at));
+    way.key = kinds.memo(s);
+    for (m, f) in way.args.iter_mut().zip(from) {
+        if let From::Table(k) = f {
+            *m = k.memo(s);
+        }
     }
     work::check()?;
     Ok(Some(grew))
