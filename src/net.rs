@@ -416,6 +416,10 @@ impl Queue {
         self.starting = true;
         self.threads += 1;
     }
+    /// Lets the network threads know whether a command that comes now would have to wait for a thread.
+    fn tell(&self) {
+        crate::work::taken(self.jobs.len() >= self.idle && self.threads >= Pool::most());
+    }
 }
 thread_local! {
     /// The collection for which the running command has one of the places (AT_ONE).
@@ -460,6 +464,7 @@ impl Pool {
         }
         let ends = j.ends.is_some();
         let waits = !g.add(j, urgent);
+        g.tell();
         if ends && (waits || g.jobs.len() > g.idle) {
             if g.watched {
                 self.news.notify_one();
@@ -574,6 +579,7 @@ impl Pool {
             let job = {
                 let mut g = self.queue.lock().unwrap();
                 g.idle += 1;
+                g.tell();
                 let wait = |g, s| self.more.wait_timeout_while(g, Duration::from_secs(s), |g: &mut Queue| g.jobs.is_empty()).unwrap().0;
                 let mut g = wait(g, 1);
                 if g.jobs.is_empty() {
@@ -589,6 +595,7 @@ impl Pool {
                 g.idle -= 1;
                 match g.jobs.pop_front() {
                     Some(j) => {
+                        g.tell();
                         short = g.short();
                         if short {
                             g.starts();

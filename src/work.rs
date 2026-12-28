@@ -190,8 +190,16 @@ pub fn from(conn: usize) {
 }
 /// A list of `n` changes, which cannot move once it has begun, moves now if it would keep others on this network thread waiting:
 /// from `most` on. One client that writes while the others say nothing would only lose by that, so its lists stay up to `long`.
+/// They stay too when no pool thread is free: behind many heavy queries they would wait for seconds.
 pub fn listed(n: usize, most: usize, long: usize) -> Res<()> {
-    if MOVABLE.get() && (n > long || n >= most && LAST.get().1 < OWN) { err(OFFLOAD, "") } else { Ok(()) }
+    if MOVABLE.get() && (n > long || n >= most && LAST.get().1 < OWN && !BUSY.load(Relaxed)) { err(OFFLOAD, "") } else { Ok(()) }
+}
+/// All threads of the pool have work, and there may be no more of them.
+static BUSY: AtomicBool = AtomicBool::new(false);
+pub fn taken(yes: bool) {
+    if BUSY.load(Relaxed) != yes {
+        BUSY.store(yes, Relaxed);
+    }
 }
 /// Counts what the command has spent. Work that a pool thread does once more was in vain and counts more.
 #[inline]
@@ -791,6 +799,9 @@ mod tests {
         assert!(!moves(100) && !moves(1000) && moves(1001));
         from(2);
         assert!(moves(100));
+        taken(true);
+        assert!(!moves(100) && moves(1001));
+        taken(false);
         MOVABLE.set(false);
         assert!(!moves(100) && !moves(1001));
     }

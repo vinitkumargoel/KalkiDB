@@ -95,6 +95,29 @@ def run(clients, readers, length):
     [t.start() for t in all], [t.join() for t in all]
 
 
+def behind_heavy_ones():
+    """With all pool threads taken, a list that a network thread can do must not wait until one of them is free."""
+    db = first[name]
+    db.slow.insert_one({"_id": 1})
+    db.c.insert_many([{"_id": f"h/{i}", "n": 0} for i in range(DOCS)])
+    done = []
+    def slow():
+        with MongoClient("127.0.0.1", port, directConnection=True) as c: list(c[name].slow.find({"$where": "sleep(8000) || true"}))
+        done.append(1)
+    all = [threading.Thread(target=slow) for _ in range(150)] + [threading.Thread(target=others, args=(time.time() + 6,)) for _ in range(4)]
+    [t.start() for t in all]
+    time.sleep(2)
+    with MongoClient("127.0.0.1", port, directConnection=True) as c:
+        for n in (1, 100, 300, 1000) * 3:
+            # not an update, as those move for a while after the server has read from the disk
+            a = c.admin.command({"bulkWrite": 1, "ops": [{"update": 0, "filter": {"_id": f"h/{i}"}, "updateMods": {"$inc": {"n": 1}}} for i in range(n)], "nsInfo": [{"ns": f"{name}.c"}]})
+            check(a["nMatched"] == n, "behind heavy queries", n, "changes say", a)
+            check(not done, "a list of", n, "waited until heavy queries were done")
+            if done: break
+    [t.join() for t in all]
+
+
+behind_heavy_ones()
 run(1, 0, seconds / 5)
 run(1, 6, seconds / 5)
 run(12, 4, seconds * 3 / 5)
