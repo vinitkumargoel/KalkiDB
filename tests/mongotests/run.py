@@ -147,6 +147,8 @@ def main():
     results.sort(key=lambda r: r["test"]); n = collections.Counter((r["mongodb"] == "pass", r["ours"]) for r in results); ok = sum(r["mongodb"] == "pass" for r in results)
     if args.json: json.dump({"results": results, "skipped": skipped}, open(args.json, "w"), indent=1)
     print(f"\n{n[True, 'pass']} of the {ok} tests that MongoDB passes pass here too" + "".join(f", {v} {k[1]}" for k, v in sorted(n.items()) if k[0] and k[1] not in ("pass", "")) + f". {len(results) - ok} need something this shell or machine doesn't have. Left out: {sum(skipped.values())}.")
+    if not ok and (tests or not args.failed):   # a mistyped directory runs nothing; a result file without failures may
+        print("Nothing was compared: no test passed on MongoDB."); return 1
     return 1 if any(k[0] and k[1] not in ("pass", "") for k in n) else 0
 
 if __name__ == "__main__": sys.exit(main())
