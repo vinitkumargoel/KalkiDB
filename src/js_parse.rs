@@ -37,7 +37,6 @@ pub const NAMES: &[&str] = &["", "arguments", "eval", "undefined", "constructor"
 pub const ARGUMENTS: Name = 1;
 pub const UNDEFINED: Name = 3;
 pub const CONSTRUCTOR: Name = 4;
-pub const DEFAULT: Name = 6;
 pub const OBJ: Name = 8;
 
 pub struct Parser<'a> {
@@ -224,7 +223,6 @@ impl<'a> Parser<'a> {
                 self.next()?;
                 Ok(n)
             }
-            T::Id(..) => self.fail(format!("missing variable name, got {}", self.show())),
             _ => self.fail(format!("missing variable name, got {}", self.show())),
         }
     }
@@ -1012,7 +1010,6 @@ impl<'a> Parser<'a> {
         }
         Ok(x)
     }
-    /// The token before this one ended a value, so a slash here divides.
     fn args(&mut self) -> R<Vec<Node>> {
         self.next()?;
         let mut v = vec![];

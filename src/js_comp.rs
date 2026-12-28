@@ -428,6 +428,15 @@ impl<'f> Comp<'f> {
             _ => unreachable!(),
         }
     }
+    /// Marks a variable as not declared yet.
+    fn hole(&mut self, v: &Var) {
+        self.emit(if v.boxed { Op::BoxHole(v.slot) } else { Op::Hole(v.slot) });
+    }
+    /// Puts a name on the stack as text.
+    pub(super) fn push_name(&mut self, n: Name) {
+        let l = self.lit(Lit::Str(Text::new(&self.names[n as usize])));
+        self.emit(Op::Str(l));
+    }
     fn lit(&mut self, l: Lit) -> u32 {
         self.lits.push(l);
         self.lits.len() as u32 - 1
@@ -580,13 +589,13 @@ impl<'f> Comp<'f> {
         }
         self.emit(Op::SetGlobal(n));
     }
-    /// Enters a block: its let, const, class and function declarations. `careful`: a declaration may be jumped over.
-    fn enter(&mut self, body: &'f [Stmt], careful: bool) -> R<()> {
+    /// Enters a block: its let, const, class and function declarations.
+    fn enter(&mut self, body: &'f [Stmt]) -> R<()> {
         self.f().scopes.push(vec![]);
-        self.lexicals(body, careful)?;
+        self.lexicals(body)?;
         self.hoist(body)
     }
-    fn lexicals(&mut self, body: &'f [Stmt], _careful: bool) -> R<()> {
+    fn lexicals(&mut self, body: &'f [Stmt]) -> R<()> {
         for s in body {
             let mut names = vec![];
             let mut is_const = false;
@@ -602,7 +611,7 @@ impl<'f> Comp<'f> {
             self.mark(s.pos);
             for n in names {
                 let v = self.declare(n, true, is_const)?;
-                self.emit(if v.boxed { Op::BoxHole(v.slot) } else { Op::Hole(v.slot) });
+                self.hole(&v);
             }
             self.mark(at);
         }
@@ -652,7 +661,6 @@ impl<'f> Comp<'f> {
         let path: Box<str> = match name {
             Some(n) if n > 0 => self.names[n as usize].trim_start_matches('\0').into(),
             _ if self.fns.len() < 2 || around.is_empty() => "".into(),
-            _ if around.ends_with("/<") => format!("{around}/<").into(),
             _ => format!("{around}/<").into(),
         };
         let own = Code {
@@ -760,7 +768,7 @@ impl<'f> Comp<'f> {
                 self.emit(Op::Box(v.slot));
             }
         }
-        self.lexicals(&f.body, false)?;
+        self.lexicals(&f.body)?;
         self.hoist(&f.body)?;
         for s in &f.body {
             self.stmt(s)?;
@@ -779,7 +787,7 @@ impl<'f> Comp<'f> {
         self.f().scopes.push(vec![]);
         if let Some(n) = c.name {
             let v = self.declare(n, true, true)?;
-            self.emit(if v.boxed { Op::BoxHole(v.slot) } else { Op::Hole(v.slot) });
+            self.hole(&v);
         }
         if let Some(b) = &c.base {
             self.expr(b)?;
@@ -850,8 +858,7 @@ impl<'f> Comp<'f> {
     fn key(&mut self, k: &'f PKey) -> R<()> {
         match k {
             PKey::Name(n) | PKey::Private(n) => {
-                let l = self.lit(Lit::Str(Text::new(&self.names[*n as usize])));
-                self.emit(Op::Str(l));
+                self.push_name(*n);
             }
             PKey::Expr(e) => {
                 self.expr(e)?;
@@ -963,8 +970,7 @@ impl<'f> Comp<'f> {
                                 self.emit(Op::Get(t));
                             }
                             Err(n) => {
-                                let l = self.lit(Lit::Str(Text::new(&self.names[n as usize])));
-                                self.emit(Op::Str(l));
+                                self.push_name(n);
                             }
                         }
                     }
@@ -980,7 +986,7 @@ impl<'f> Comp<'f> {
     // ---- statements ----
 
     fn block(&mut self, b: &'f [Stmt]) -> R<()> {
-        self.enter(b, false)?;
+        self.enter(b)?;
         for s in b {
             self.stmt(s)?;
         }
@@ -1138,7 +1144,7 @@ impl<'f> Comp<'f> {
                 self.f().scopes.push(vec![]);
                 let mut each = vec![];
                 if let Some(i) = init {
-                    self.lexicals(std::slice::from_ref(i), false)?;
+                    self.lexicals(std::slice::from_ref(i))?;
                     each = self.f().scopes.last().unwrap().iter().filter(|v| v.boxed && !v.is_const).map(|v| v.slot).collect();
                     self.stmt(i)?;
                 }
@@ -1193,7 +1199,7 @@ impl<'f> Comp<'f> {
                     bound(p, &mut names);
                     for n in names {
                         let v = self.declare(n, true, *k == Some(Decl::Const))?;
-                        self.emit(if v.boxed { Op::BoxHole(v.slot) } else { Op::Hole(v.slot) });
+                        self.hole(&v);
                     }
                 }
                 self.pattern(p, decl)?;
@@ -1222,12 +1228,9 @@ impl<'f> Comp<'f> {
                 let t = self.slot()?;
                 self.emit(Op::Put(t));
                 self.begin(false);
-                if let Some(Ctl::Loop(names, ..)) = self.f().ctl.last_mut() {
-                    names.clear();
-                }
                 self.f().scopes.push(vec![]);
                 for (_, b) in cases {
-                    self.lexicals(b, true)?;
+                    self.lexicals(b)?;
                 }
                 for (_, b) in cases {
                     self.hoist(b)?;
@@ -1306,7 +1309,7 @@ impl<'f> Comp<'f> {
                     bound(p, &mut names);
                     for n in names {
                         let v = self.declare(n, true, false)?;
-                        self.emit(if v.boxed { Op::BoxHole(v.slot) } else { Op::Hole(v.slot) });
+                        self.hole(&v);
                     }
                     self.pattern(p, true)?;
                 }
