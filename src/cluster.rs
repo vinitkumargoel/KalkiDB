@@ -772,11 +772,11 @@ fn remove_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.str("shard", id);
         return Ok(());
     };
-    let shards = boss.shards()?;
     let chunks = boss.rows("chunks", &doc(|o| o.str("shard", id)))?.len() as i64;
     let dbs = boss.rows("databases", &doc(|o| o.str("primary", id)))?;
     if !opt_bool(&d, "draining", false) {
-        if shards.len() < 2 {
+        // those that are draining already take nothing, so they do not count
+        if !usable(&boss)?.iter().any(|s| s != id) {
             return err(20, "Operation not allowed because it would remove the last shard");
         }
         let u = doc(|o| {
@@ -1939,6 +1939,10 @@ fn reshard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if t.key.doc == k && !opt_bool(cx.body, "forceRedistribution", false) {
         return Ok(());
     }
+    let shards = usable(&boss)?;
+    if shards.is_empty() {
+        return err(20, "there is no shard to put the collection on: all of them are draining");
+    }
     let seat = t.owners()[0].to_string();
     let ix = indexes(&boss, &seat, ns)?;
     check_unique(ns, &ix, k)?;
@@ -1964,7 +1968,6 @@ fn reshard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             )?;
         }
     }
-    let shards = usable(&boss)?;
     let owners: Vec<String> = t.owners().iter().map(|s| s.to_string()).collect();
     redo(&boss, ns, k, opt_bool(cx.body, "unique", false), false, &|key| {
         let n = chunks.unwrap_or(shards.len());
