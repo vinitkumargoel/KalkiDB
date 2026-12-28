@@ -725,12 +725,30 @@ pub fn tend(srv: &Server) -> Res<()> {
         }
     }
     if some(PROMISED)? {
-        for d in state::rows(srv, PROMISED, vec![])? {
-            let Some(part) = get(&d, b"txn").and_then(|e| e.v.get(5..)).and_then(|v| SessionPart::try_from(v).ok()) else { continue };
+        let rows = state::rows(srv, PROMISED, vec![])?;
+        let part_of = |d: &[u8]| get(d, b"txn").and_then(|e| e.v.get(5..)).and_then(|v| SessionPart::try_from(v).ok());
+        let mut count: BTreeMap<SessionPart, i64> = BTreeMap::new();
+        rows.iter().filter_map(|d| part_of(d)).for_each(|p| *count.entry(p).or_default() += 1);
+        for d in rows {
+            let Some(part) = part_of(&d) else { continue };
             let state = db.sessions.get(session(&part));
             let s = state.lock().unwrap();
             let over = !s.busy && (s.num > number(&part) || s.num == number(&part) && matches!(s.kind, Kind::Committed(_) | Kind::Aborted));
-            if over {
+            // What an abort cut short leaves behind. The count may be from while the promise was written, so look again: under
+            // this lock and with the session not busy, nobody is writing.
+            let pieces = opt_int(&d, "pieces", 0);
+            let torn = || -> Res<bool> {
+                if s.busy || matches!(s.kind, Kind::Prepared(_)) || count[&part] >= pieces {
+                    return Ok(false);
+                }
+                for i in 0..pieces as usize {
+                    if state::one(db, PROMISED, &piece(&part, i))?.is_none() {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            };
+            if over || torn()? {
                 state::keep(db, PROMISED, opt_str(&d, "_id").unwrap_or(""), None)?;
             }
         }
