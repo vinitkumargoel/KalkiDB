@@ -215,7 +215,8 @@ pub fn say(severity: char, part: &str, msg: &str) {
     let ctx = std::thread::current().name().unwrap_or("main").to_string();
     let line = format!(r#"{{"t":{{"$date":"{at}"}},"s":"{severity}","c":"{part}","id":0,"ctx":"{ctx}","msg":"{text}"}}"#);
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
-    if severity == 'W' && PARSED.get().is_none() {
+    // an application never reads a command line, so PARSED stays unset there: hence the limit
+    if severity == 'W' && PARSED.get().is_none() && log.2.len() < 1024 {
         log.2.push(line.clone());
     }
     log.0 += 1;
@@ -475,4 +476,18 @@ fn top(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     o.end(t);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An application never reads a command line, so what it warns about must not pile up for as long as it runs.
+    #[test]
+    fn startup_warnings_have_an_end() {
+        for i in 0..1100 {
+            say('W', "CONTROL", &format!("warning {i}"));
+        }
+        assert!(LOG.lock().unwrap().2.len() <= 1024);
+    }
 }
