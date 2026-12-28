@@ -80,7 +80,7 @@ impl Arm {
         }
         self.buf.clear();
         self.pos = 0;
-        mesh::batch(&d).for_each(|d| self.buf.extend_from_slice(d));
+        mesh::batch(d).for_each(|d| self.buf.extend_from_slice(d));
         if let Some(t) = opt_str(opt_doc(c, "postBatchResumeToken"), "_data").and_then(Token::read) {
             self.upto = self.upto.max(t);
         }
