@@ -548,7 +548,7 @@ pub fn records(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             if here && ([Some(d).filter(|_| s.flags as u8 != oplog::DELETE), p.key, p.before].into_iter().flatten().any(ours) || p.key.is_none() && s.flags as u8 == oplog::DELETE) {
                 let x = o.begin_el(DOC, &idx(n));
                 n += 1;
-                o.raw(BIN, b"s", &[&[56, 0, 0, 0, 0][..], part].concat());
+                o.bin("s", 0, part);
                 // documents inserted together share their time: only the record itself tells which statement it is
                 o.i32("t", p.stmt.unwrap_or(was.stmt));
                 o.i32("f", s.flags as i32);

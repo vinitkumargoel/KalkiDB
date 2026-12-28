@@ -7,6 +7,7 @@ use crate::bson::*;
 use crate::cmd::{Cx, Need, Server, Spec};
 use crate::err::*;
 use crate::expr::json;
+use crate::hash::hex;
 use crate::mesh::{self, Mesh, Part, Set};
 use crate::moving;
 use crate::mvcc::CONFLICT;
@@ -201,15 +202,6 @@ pub fn with_id(id: &str) -> Vec<u8> {
 fn of_uuid(u: &[u8]) -> Vec<u8> {
     doc(|o| o.raw(BIN, b"uuid", u))
 }
-fn new_uuid() -> Vec<u8> {
-    let mut u: [u8; 16] = random_bytes();
-    u[6] = u[6] & 0x0F | 0x40;
-    u[8] = u[8] & 0x3F | 0x80;
-    [&[16, 0, 0, 0, 4][..], &u].concat()
-}
-fn name_of(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
 /// A cluster time that nobody has had yet: whatever began before this is told apart from what comes after it.
 fn now_ts(srv: &Server) -> u64 {
     srv.db.log.tick().max(1 << 32)
@@ -262,7 +254,7 @@ impl<'a> Boss<'a> {
     }
     /// Notes a change and tells the shards that have the data.
     fn begin(&'a self, ns: &str, from: Vec<String>) -> Res<Op<'a>> {
-        let id = name_of(&random_bytes::<12>());
+        let id = hex(&random_bytes::<12>());
         let d = doc(|o| {
             o.str("_id", ns);
             o.str("id", &id);
@@ -274,7 +266,7 @@ impl<'a> Boss<'a> {
         let op = Op { boss: self, id, ns: ns.into(), from, committed: false };
         let told = op.tell(|o| o.bool("tell", true))?;
         // a question from a later primary than the one that was told ends the change
-        let terms: Vec<(String, i64)> = op.from.iter().zip(&told).map(|(s, d)| (crate::txn::hex(s.as_bytes()), opt_int(d, "term", 0))).collect();
+        let terms: Vec<(String, i64)> = op.from.iter().zip(&told).map(|(s, d)| (hex(s.as_bytes()), opt_int(d, "term", 0))).collect();
         let still = doc(|o| {
             o.str("_id", ns);
             o.str("id", &op.id);
@@ -317,7 +309,7 @@ impl<'a> Boss<'a> {
             let d = doc(|o| {
                 f(o);
                 let s = o.begin_el(DOC, b"lsid");
-                o.raw(BIN, b"id", &lsid);
+                o.bin("id", 4, &lsid);
                 o.end(s);
                 o.i64("txnNumber", 1);
                 o.bool("autocommit", false);
@@ -642,7 +634,7 @@ fn routing(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             let id = opt_str(&p, "id").unwrap_or("");
             let mine = get(&p, b"from").iter().flat_map(|a| a.items()).any(|s| s.as_str() == Some(by));
             if mine && known != Some(id) && opt_bool(&p, "ok", false) && n == ns {
-                let (term, at) = (opt_int(cx.body, "term", 0), crate::txn::hex(by.as_bytes()));
+                let (term, at) = (opt_int(cx.body, "term", 0), hex(by.as_bytes()));
                 let told = get(opt_doc(&p, "told"), at.as_bytes()).and_then(|t| t.as_i64());
                 // the primary that was told may have sent this question before that
                 if !opt_bool(cx.body, "any", false) && told == Some(term) {
@@ -760,7 +752,7 @@ fn add_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             o.raw(TS, b"topologyTime", &now_ts(cx.srv).to_le_bytes());
         }),
     )];
-    w.extend(names.iter().map(|n| set("databases", &with_id(n), &database(cx.srv, n, &id, 1, &new_uuid()))));
+    w.extend(names.iter().map(|n| set("databases", &with_id(n), &database(cx.srv, n, &id, 1, &binary(4, &new_uuid())))));
     boss.commit(None, &w)?;
     o.str("shardAdded", &id);
     Ok(())
@@ -893,7 +885,7 @@ fn have_db(boss: &Boss, name: &str, primary: Option<&str>) -> Res<Vec<u8>> {
     let load = |s: &str| all.iter().filter(|d| opt_str(d, "primary") == Some(s)).count();
     let p = primary.map(str::to_string).or_else(|| docs.iter().filter(|d| !opt_bool(d, "draining", false)).filter_map(|d| opt_str(d, "_id")).min_by_key(|s| load(s)).map(str::to_string));
     let Some(p) = p else { return err(70, "Database cannot be created because no shards were found") };
-    let d = database(boss.srv, name, &p, 1, &new_uuid());
+    let d = database(boss.srv, name, &p, 1, &binary(4, &new_uuid()));
     boss.write(&set("databases", &with_id(name), &d))?;
     Ok(d)
 }
@@ -1755,7 +1747,7 @@ fn drop_database(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         decide(op, &boss, forget(&t, &ns), d)?;
     }
     let op = boss.begin(name, vec![opt_str(&db, "primary").unwrap_or("").into()])?;
-    let d = decision(&op.id, "dropDatabase", name, "", &[0, 0, 0, 0, 4], &all_shards(&boss)?, &[name], opt_str(&db, "primary").unwrap_or(""));
+    let d = decision(&op.id, "dropDatabase", name, "", &binary(4, &[]), &all_shards(&boss)?, &[name], opt_str(&db, "primary").unwrap_or(""));
     decide(op, &boss, vec![unset("databases", &with_id(name))], d)
 }
 fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
@@ -1986,8 +1978,8 @@ fn redo(boss: &Boss, ns: &str, k: &[u8], whole: bool, places: &dyn Fn(&Key) -> R
     let op = boss.begin(ns, donors.clone())?;
     let had = listed(boss, &donors[0], ns)?.unwrap_or(EMPTY.to_vec());
     let db = ns.split('.').next().unwrap();
-    let uuid = new_uuid();
-    let into = format!("{db}.system.resharding.{}", crate::txn::hex(&uuid[5..]));
+    let uuid = binary(4, &new_uuid());
+    let into = format!("{db}.system.resharding.{}", hex(&uuid[5..]));
     let parts = places(&key)?;
     let mut to: Vec<&str> = parts.iter().map(|p| &p.2[..]).collect();
     to.sort_unstable();

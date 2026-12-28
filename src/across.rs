@@ -3,6 +3,7 @@
 use crate::bson::*;
 use crate::cmd::Cx;
 use crate::err::*;
+use crate::hash::hex;
 use crate::mesh::{self, Mesh};
 use crate::oplog::doc;
 use crate::route::STALE;
@@ -71,11 +72,11 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
     let there = all.lock().unwrap().get(&key).cloned();
     let was = there.as_ref().map_or(-1, |t| t.lock().unwrap().num);
     if num < was {
-        return err(225, format!("txnNumber {num} is less than last txnNumber {was} seen in session {}", txn::hex(&key[..16])));
+        return err(225, format!("txnNumber {num} is less than last txnNumber {was} seen in session {}", hex(&key[..16])));
     }
     if start {
         if num == was {
-            return err(117, format!("txnNumber {num} for session {} already started", txn::hex(&key[..16])));
+            return err(117, format!("txnNumber {num} for session {} already started", hex(&key[..16])));
         }
         if let Some(t) = there {
             let mut t = t.lock().unwrap();
@@ -106,7 +107,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
         if cx.name == "commitTransaction" {
             return Ok(()); // another router may have begun it
         }
-        return err(NO_TXN, format!("cannot continue txnId {was} for session {} with txnId {num}", txn::hex(&key[..16])));
+        return err(NO_TXN, format!("cannot continue txnId {was} for session {} with txnId {num}", hex(&key[..16])));
     };
     let state = {
         let mut t = t.lock().unwrap();

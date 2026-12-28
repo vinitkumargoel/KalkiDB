@@ -125,7 +125,7 @@ impl Temp {
             }
             (None, _) => None,
         };
-        let name = format!("{prefix}{}", crate::txn::hex(&random_bytes::<16>()));
+        let name = format!("{prefix}{}", crate::hash::hex(&random_bytes::<16>()));
         command(db, |o| {
             o.str("create", &name);
             iter(options).filter(|e| e.key != b"uuid").for_each(|e| o.el(&e));

@@ -9,14 +9,15 @@ use crate::lock::Mutex;
 use crate::bson::*;
 use crate::cmd::{Cx, Server};
 use crate::err::*;
+use crate::hash::hex;
 use crate::log::{NOTE, Snap};
 use crate::mesh;
 use crate::mvcc::{CONFLICT, Change, Changes, Seen, View};
-use crate::oplog::{self, SessionPart, doc};
+use crate::oplog::{self, SessionPart, doc, part_number, session_part};
 use crate::shard::put_majority;
 use crate::state;
 use crate::store::{Coll, Db};
-use crate::txn::{self, Key, Kind, NO_TXN, Open, hex};
+use crate::txn::{self, Key, Kind, NO_TXN, Open};
 use crate::work;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
@@ -84,10 +85,7 @@ impl Promises {
     }
 }
 fn gone<T>(part: &SessionPart) -> Res<T> {
-    err(NO_TXN, format!("Transaction with {{ txnNumber: {} }} has been aborted.", number(part)))
-}
-fn number(part: &SessionPart) -> i64 {
-    rd64(&part[48..]) as i64
+    err(NO_TXN, format!("Transaction with {{ txnNumber: {} }} has been aborted.", part_number(part)))
 }
 fn session(part: &SessionPart) -> &Key {
     part.first_chunk().unwrap()
@@ -100,7 +98,7 @@ fn part_of(cx: &Cx) -> Res<SessionPart> {
     }
 }
 fn put_part(o: &mut Vec<u8>, name: &str, part: &SessionPart) {
-    o.raw(BIN, name.as_bytes(), &[&[56, 0, 0, 0, 0][..], part].concat());
+    o.bin(name, 0, part);
 }
 fn ring(db: &Db) {
     *db.settled.lock().unwrap() += 1;
@@ -129,7 +127,7 @@ pub fn prepare(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             db.wait()?;
             continue;
         }
-        if s.num != number(&part) {
+        if s.num != part_number(&part) {
             return gone(&part);
         }
         match std::mem::take(&mut s.kind) {
@@ -298,7 +296,7 @@ fn carry_out(srv: &Server, part: &SessionPart, at: Option<u64>, term: i64) -> Re
             db.wait()?;
             continue;
         }
-        if s.num != number(part) {
+        if s.num != part_number(part) {
             return Ok(()); // long over
         }
         match std::mem::take(&mut s.kind) {
@@ -368,10 +366,7 @@ pub fn put_by(db: &Db) {
     for (k, s) in db.sessions.pick(|s| matches!(s.kind, Kind::Prepared(_))) {
         let mut s = s.lock().unwrap();
         if let Kind::Prepared(o) = std::mem::take(&mut s.kind) {
-            let mut part = [0; 56];
-            part[..48].copy_from_slice(&k);
-            part[48..].copy_from_slice(&s.num.to_le_bytes());
-            let_go(db, &part, &o);
+            let_go(db, &session_part(&k, s.num), &o);
         }
     }
     ring(db);
@@ -394,7 +389,7 @@ pub fn reopen(srv: &Server) -> Res<()> {
         let mut s = state.lock().unwrap();
         // fewer than there were: the promise was never given, or it is over already
         let whole = docs.len() as i64 == opt_int(&docs[0], "pieces", 0);
-        if !whole || s.num > number(&part) || s.num == number(&part) && matches!(s.kind, Kind::Committed(_)) {
+        if !whole || s.num > part_number(&part) || s.num == part_number(&part) && matches!(s.kind, Kind::Committed(_)) {
             continue;
         }
         let Some(snap) = db.log.snapshot(None) else { continue };
@@ -402,7 +397,7 @@ pub fn reopen(srv: &Server) -> Res<()> {
         let open = again(srv, snap, &changes)?;
         let p = Promise { from: get(&docs[0], b"from").map_or(0, |e| rd64(e.v)), by: opt_str(&docs[0], "by").unwrap_or("").into(), term: 0 };
         db.sessions.promises.put(&part, p);
-        (s.num, s.kind) = (number(&part), Kind::Prepared(Box::new(open)));
+        (s.num, s.kind) = (part_number(&part), Kind::Prepared(Box::new(open)));
         s.done();
     }
     Ok(())
@@ -454,9 +449,7 @@ fn again(srv: &Server, snap: Snap, ops: &[u8]) -> Res<Open> {
 pub fn commit(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let srv = cx.srv;
     let Some(lsid) = get(cx.body, b"session").filter(|s| s.t == DOC) else { return bad("_commit needs a session") };
-    let mut part: SessionPart = [0; 56];
-    part[..48].copy_from_slice(&txn::key(cx, lsid.v)?);
-    part[48..].copy_from_slice(&cx.arg.as_i64().unwrap_or(0).to_le_bytes());
+    let part = session_part(&txn::key(cx, lsid.v)?, cx.arg.as_i64().unwrap_or(0));
     let shards: Vec<String> = get(cx.body, b"shards").iter().flat_map(|a| a.items()).filter_map(|e| e.as_str().map(str::to_string)).collect();
     let Some(run) = begin(srv, &part, shards.is_empty())? else { return Ok(()) };
     let (at, shards) = match &run.note {
@@ -517,7 +510,7 @@ fn begin<'a>(srv: &'a Server, part: &SessionPart, refuse: bool) -> Res<Option<Ch
         if note.is_none() {
             let state = db.sessions.get(session(part));
             let s = state.lock().unwrap();
-            if s.num == number(part) && matches!(s.kind, Kind::Committed(_)) {
+            if s.num == part_number(part) && matches!(s.kind, Kind::Committed(_)) {
                 drop((s, runs));
                 sure(srv)?;
                 return Ok(None);
@@ -694,9 +687,7 @@ pub fn tend(srv: &Server) -> Res<()> {
         if s.busy || !matches!(s.kind, Kind::Prepared(_)) {
             continue;
         }
-        let mut part = [0; 56];
-        part[..48].copy_from_slice(&k);
-        part[48..].copy_from_slice(&s.num.to_le_bytes());
+        let part = session_part(&k, s.num);
         // until the answer is here, or lost for good, this shard promises nothing again
         let Some((by, term)) = db.sessions.promises.open.lock().unwrap().get(&part).map(|p| (p.by.clone(), p.term)) else { continue };
         let kind = std::mem::take(&mut s.kind);
@@ -733,7 +724,7 @@ pub fn tend(srv: &Server) -> Res<()> {
             let Some(part) = part_of(&d) else { continue };
             let state = db.sessions.get(session(&part));
             let s = state.lock().unwrap();
-            let over = !s.busy && (s.num > number(&part) || s.num == number(&part) && matches!(s.kind, Kind::Committed(_) | Kind::Aborted));
+            let over = !s.busy && (s.num > part_number(&part) || s.num == part_number(&part) && matches!(s.kind, Kind::Committed(_) | Kind::Aborted));
             // What an abort cut short leaves behind. The count may be from while the promise was written, so look again: under
             // this lock and with the session not busy, nobody is writing.
             let pieces = opt_int(&d, "pieces", 0);

@@ -1936,11 +1936,10 @@ thread_local! {
 }
 /// Runs a statement of a retryable write in a transaction of the router's own.
 fn own_txn(cx: &mut Cx, db: &str, name: &str, coll: &str, s: &[u8], stmt: i32) -> Res<Vec<u8>> {
-    let mut id = random_bytes::<16>();
-    (id[6], id[8]) = (id[6] & 15 | 64, id[8] & 63 | 128);
+    let id = new_uuid();
     let put_session = |o: &mut Vec<u8>| {
         let l = o.begin_el(DOC, b"lsid");
-        o.raw(BIN, b"id", &[&[16, 0, 0, 0, 4][..], &id].concat());
+        o.bin("id", 4, &id);
         o.end(l);
         o.i64("txnNumber", 1);
         o.bool("autocommit", false);
