@@ -80,7 +80,7 @@ def connect():
         except OSError: time.sleep(.05)
     sys.exit(f"seed {seed}: the server is gone: " + open(root + "/log").read()[-1500:])
 
-s, sent, closed, good, slow, begin = connect(), 0, 0, 0, 0, time.time()
+s, sent, closed, good, slow, bad, begin = connect(), 0, 0, 0, 0, 0, time.time()
 while time.time() - begin < secs:
     m = mutate(make()); sent += 1; t0 = time.time()
     try:
@@ -100,12 +100,17 @@ while time.time() - begin < secs:
         if time.time() - t0 > 1: slow += 1; print("slow", round(time.time() - t0, 1), m[21:400])
     except socket.timeout: sys.exit(f"seed {seed}: HANG on {m!r}")
     except bson.errors.InvalidBSON as e: 
-        if "year" not in str(e) and "date" not in str(e) and "utf-8" not in str(e) and "regular" not in str(e): print("bad reply", str(e)[:200], m[:300], body[:300])
+        if "year" not in str(e) and "date" not in str(e) and "utf-8" not in str(e) and "regular" not in str(e): bad += 1; print("bad reply", str(e)[:200], m[:300], body[:300])
     except OSError: closed += 1; s.close(); s = connect()
 c = pymongo.MongoClient("127.0.0.1", port)
 valid = [c.f.command("validate", n)["valid"] for n in c.f.list_collection_names()]
 text = open(root + "/log").read()
-print(f"seed {seed}: {sent} messages, {good} done, {closed} connections closed, {slow} slow, {text.count('panicked')} internal failures, collections valid: {all(valid)}")
+died = server.poll() is not None
+print(f"seed {seed}: {sent} messages, {good} done, {closed} connections closed, {slow} slow, {bad} bad replies, {text.count('panicked')} internal failures, collections valid: {all(valid)}")
 if "panicked" in text and "BT" in __import__("os").environ: open("/tmp/fuzzlog", "w").write(text)
 if "panicked" in text: print("\n".join(sorted({l + " " + n for l, n in zip(text.split("\n"), text.split("\n")[1:]) if "panicked" in l}))[:3000])
-server.terminate(); server.wait(); shutil.rmtree(root)
+server.terminate(); server.wait()
+failed = died or "panicked" in text or not all(valid) or bad > 0
+if failed: print(f"seed {seed}: FAILED, the data and the log are in {root}")
+else: shutil.rmtree(root)
+sys.exit(failed)
