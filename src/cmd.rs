@@ -2568,6 +2568,7 @@ impl Cur {
                     if i == n {
                         self.held.clear();
                         cx.nret = 1;
+                        self.given += 1;
                         return Ok(!c.done);
                     }
                 }
