@@ -239,6 +239,6 @@ def main():
     if crashes: print(f"\nOUR SERVER CRASHED {len(crashes)} times:"); [print(f"  {x[:700]}") for x in crashes[:5]]
     now = {"features": features, "cases": [{"file": c["file"], "area": c["area"], "feature": c["feature"], "name": c["name"], **{k: v for k, v in r.items() if v}} for c, r in zip(CASES, results)]}
     if args.json: json.dump(now, open(args.json, "w"), indent=1, ensure_ascii=False)
-    if args.against: return int(changes(now, json.load(open(args.against))) > 0 or bool(crashes))
-    return int(bool(crashes) or bool(bad))
+    worse = changes(now, json.load(open(args.against))) if args.against else 0
+    return int(bool(crashes) or bool(bad) or worse > 0)
 if __name__ == "__main__": sys.exit(main())
