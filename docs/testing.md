@@ -56,6 +56,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/spill.py` | sorts too large for memory must answer what Python's sort does, groups too large for it what they answer without the disk, and leave nothing on disk |
 | `tests/parallel.py` | random pipelines read by several threads must answer, to the byte, what one thread does, also beside writers |
 | `tests/columns.py` | two servers get the same writes, one of them without [columns](columns.md): random filters, counts, sorts, groups and distinct values must give the same to the byte, also beside writers |
+| `tests/columnrules.py` | when columns are made and dropped, that writers don't wait for them, and that answers stay right beside writers, index builds, time limits and too little memory. For a build without `tiny-segments` |
 | `tests/shares.py` | many large sorts and groups at once with little memory must all get their answers, also when the indexes have taken what they may |
 | `tests/oplogdiff.py` | random updates must be told in the oplog as MongoDB tells them |
 | `tests/streams.py` | many change streams that wait must be told of exactly what concerns them, and soon, while writers drop, rename, merge and commit; also with three members, or `--on cluster` while chunks move |
@@ -83,6 +84,7 @@ python3 tests/sweep.py target/debug/kalkidb target/sweep.so 21000
 ```
 
 A build with `tiny-segments` also says of one document in 16 that it is not in memory, so that all tests try what happens while the disk is read.
+`tests/limits.py`, `tests/audit.py`, `tests/attack.py` and the 16 MB cases of the harness need a build without it: its segments are too small for large documents.
 Its members keep their questions for records open ([how](replication.md#replication)) however near they are to each other, which others only do from a millisecond on.
 
 It prints each failure that broke a promise in a form that repeats it alone. `new` is the situation it happened in:

@@ -1391,10 +1391,12 @@ fn together(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<Option<Crew>
     let (all, spare, stop) = (Listed::new(&accs), Mutex::new(vec![]), Arc::new(AtomicBool::new(false)));
     let (db, cursor) = (env.db, cu.again());
     let (deadline, flags) = (env.run.deadline, env.run.killed.iter().chain(&env.run.gone).cloned().collect::<Vec<_>>());
+    // that this command reads the collection is noted once, not by each helper
+    let columned = env.run.columned;
     let reader = || {
         let mut pipe = Pipe::new(stages.clone());
         pipe.ops[at].w = Work::Part(Box::default(), all.clone());
-        Reader { db, cu: cursor.again(), pipe, run: Run { deadline, killed: Some(stop.clone()), ..Run::default() }, aside, spare: &spare }
+        Reader { db, cu: cursor.again(), pipe, run: Run { deadline, killed: Some(stop.clone()), columned, ..Run::default() }, aside, spare: &spare }
     };
     let (own, rule, now, cluster) = (crate::own::own(), crate::collation::current(), expr::now(), expr::cluster_time());
     let helper = || {
@@ -1464,39 +1466,26 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
             return Ok(());
         }
     }
-    let mut way = gather::Way::new(cu.c.look()?.ids.len());
-    loop {
-        let done = if whole { grouped_by_scan(cu, &names, (key, accs), g, &mut way, mem, env) } else { grouped_by_index(cu, &names, (key, accs), g, &mut way, mem, env) };
-        match done {
-            Ok(true) if way.settle(g) => {
-                cu.done = true;
-                return Ok(());
-            }
-            Err(e) if matches!(e.code, OFFLOAD | TIMEOUT | INTERRUPTED) => return Err(e),
-            _ => {}
-        }
+    let mut way = gather::Way::new();
+    let done = if whole { grouped_by_scan(cu, &names, (key, accs), g, &mut way, mem, env) } else { grouped_by_index(cu, &names, (key, accs), g, &mut way, mem, env) };
+    match done {
+        Ok(true) => cu.done = true,
+        Err(e) if matches!(e.code, OFFLOAD | TIMEOUT | INTERRUPTED) => return Err(e),
         // the usual way finds the error that comes first, if it was one
-        (*g, env.run.docs, env.run.keys) = (Groups::new(), docs, keys);
-        mem.set(0)?;
-        if !way.again() {
-            return Ok(());
+        _ => {
+            (*g, env.run.docs, env.run.keys) = (Groups::new(), docs, keys);
+            mem.set(0)?;
         }
     }
+    Ok(())
 }
 /// Groups what a scan of the whole collection finds. False: it can't be done.
 fn grouped_by_scan(cu: &Cursor, names: &[String], (key, accs): (&Key, &[AccDef]), g: &mut Groups, way: &mut gather::Way, mem: &mut Mem, env: &mut Env) -> Res<bool> {
-    let mut from = 0;
-    cu.over_columns(env.db, env.run, names, &mut |p, run| {
-        if from == 0 && !p.all(0, 1) {
-            // so many of them match, going by the first ones
-            let some = p.rows().min(4 * gather::BATCH);
-            way.likely = p.count(0, some)?.0 as usize * (way.rows / some.max(1));
-        }
-        let to = (from + crate::cols::REGION).min(p.rows());
+    cu.over_columns(env.db, env.run, names, &mut |p, part, run| {
         let mut rids = Vec::with_capacity(gather::BATCH + 64);
         let grew = gather::group(p.s, key, accs, g, way, &mut |f| {
-            for at in (from..to).step_by(gather::BATCH) {
-                let end = to.min(at + gather::BATCH);
+            for at in part.clone().step_by(gather::BATCH) {
+                let end = part.end.min(at + gather::BATCH);
                 if p.all(at, end) {
                     run.docs += (end - at) as u64;
                     f(gather::Rows::Span(at, end - at))?;
@@ -1508,10 +1497,9 @@ fn grouped_by_scan(cu: &Cursor, names: &[String], (key, accs): (&Key, &[AccDef])
             }
             Ok(())
         })?;
-        let Some(grew) = grew else { return Ok(None) };
-        from = to;
+        let Some(grew) = grew else { return Ok(false) };
         mem.grow(grew)?;
-        Ok((!g.full(mem)).then_some(to < p.rows()))
+        Ok(!g.full(mem))
     })
 }
 /// The same for the documents that an index finds by its keys alone. False: it can't be done.
@@ -1525,7 +1513,6 @@ fn grouped_by_index(cu: &Cursor, names: &[String], (key, accs): (&Key, &[AccDef]
         return Ok(false);
     }
     env.run.keys -= n as u64;
-    way.likely = n as usize;
     let names: Vec<&str> = names.iter().map(|n| &n[..]).collect();
     while at.is_some() {
         rids.clear();

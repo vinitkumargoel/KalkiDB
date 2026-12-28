@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""What docs/columns.md promises about columns, one rule at a time, each on a server of its own. tests/columns.py looks for wrong answers
+at random; this is about when columns are made and dropped, whom they keep waiting, and cases that random data rarely has.
+usage: columnrules.py <server binary> <free port> [rule]...
+Any build will do but one with tiny-segments, whose limits are others."""
+import collections, datetime, os, random, shutil, subprocess, sys, tempfile, threading, time
+import pymongo
+from pymongo.errors import PyMongoError
+
+exe, port, only = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
+rules = []
+def rule(*options):
+    def add(f): rules.append((f.__name__, options, f)); return f
+    return add
+def status(c): return c.admin.command("serverStatus")["kalkidb"]
+def fill(t, n, doc):
+    for a in range(0, n, 10000): t.insert_many([doc(i) for i in range(a, min(n, a + 10000))])
+def reads(c, query):
+    """The query has to use columns."""
+    n = status(c)["columnReads"]; query(); assert status(c)["columnReads"] > n
+def groups(t, *stages, **o): return sorted((repr(sorted(d.items(), key=str)) for d in t.aggregate(list(stages), **o)))
+
+@rule()
+def dates_far_apart(c, t):
+    """Parts of time that are too many for a table."""
+    day = datetime.datetime(1990, 1, 1)
+    fill(t, 30000, lambda i: {"_id": i, "at": day + datetime.timedelta(hours=11 * i, minutes=i % 60)})
+    t.insert_one({"_id": -1, "at": datetime.datetime(9999, 12, 31)})
+    for key in [{"$month": {"date": "$at", "timezone": "America/New_York"}}, {"$dateTrunc": {"date": "$at", "unit": "minute"}}, {"$dateToString": {"date": "$at", "format": "%Y %H:%M"}}, {"$year": "$at"}]:
+        g = {"$group": {"_id": key, "n": {"$sum": 1}}}
+        said = [groups(t, g) for _ in range(4)]
+        assert said.count(said[0]) == 4 and sum(d["n"] for d in t.aggregate([g])) == 30001, key
+
+@rule()
+def nothing_and_null(c, t):
+    """What an index covers gives null for a field that isn't there, before there are columns and after."""
+    fill(t, 20000, lambda i: {"_id": i, "a": i % 50, **({"b": i % 3} if i % 4 else {})}); t.create_index([("a", 1), ("b", 1)])
+    q = [{"$match": {"a": {"$gte": 5}}}, {"$group": {"_id": {"b": "$b"}, "s": {"$sum": "$a"}}}]
+    said = [groups(t, *q) for _ in range(5)]
+    assert said.count(said[0]) == 5, said
+
+@rule()
+def the_second_query(c, t):
+    fill(t, 50000, lambda i: {"_id": i, "a": i % 50, "b": i, "c": i % 9, "d": i})
+    for q in [lambda: t.count_documents({"a": 1}), lambda: list(t.find().sort("b", 1).limit(3)), lambda: t.distinct("c"), lambda: list(t.aggregate([{"$group": {"_id": None, "n": {"$sum": "$d"}}}]))]:
+        before = status(c)["columnBytes"]; q(); once = status(c)["columnBytes"]; q(); twice = status(c)["columnBytes"]
+        assert once == before < twice, (before, once, twice)
+
+@rule("--columnMemory", "1")
+def columns_in_use_stay(c, t):
+    """One that doesn't fit takes no room from another that is in use."""
+    fill(t, 260000, lambda i: {"_id": i, "a": i % 50, "b": i})
+    for _ in range(3): t.count_documents({"a": 1})
+    held = status(c)["columnBytes"]
+    for _ in range(4): t.count_documents({"b": 1}); assert status(c)["columnBytes"] >= held; reads(c, lambda: t.count_documents({"a": 1}))
+
+@rule()
+def one_that_is_not_finished(c, t):
+    """While the column of one field is in the making, others are used all the same, also after writes."""
+    fill(t, 800000, lambda i: {"_id": i, "a": i % 50, "b": i, "pad": "x" * 200})
+    for _ in range(3): t.count_documents({"a": 1})
+    for _ in range(2):  # the second one begins to make a column
+        try: t.count_documents({"b": 1}, maxTimeMS=8); print("  (it was finished too soon to tell)")
+        except PyMongoError: pass
+    for i in range(5): t.update_one({"_id": i}, {"$set": {"a": 1}}); reads(c, lambda: t.count_documents({"a": 1}))
+
+@rule()
+def writers_wait_little(c, t):
+    """A query about a field inside arrays has to ask every document. Writers must get in between."""
+    fill(t, 400000, lambda i: {"_id": i, "city": i % 50, "items": [{"price": i % 7, "name": f"thing {i}" * 5}]})
+    waits, stop = [], threading.Event()
+    def write():
+        i = 0
+        while not stop.is_set(): a = time.time(); t.update_one({"_id": i}, {"$inc": {"n": 1}}); waits.append(time.time() - a); i += 1; time.sleep(0.001)
+    w = threading.Thread(target=write); w.start()
+    for _ in range(4): t.distinct("city", {"items.price": 5}); list(t.find({"items.price": 5}).sort("city", 1).limit(5)); t.count_documents({"items.price": 5}); list(t.aggregate([{"$match": {"items.price": 5}}, {"$group": {"_id": "$city"}}]))
+    stop.set(); w.join(); waits.sort()
+    print(f"  longest waits of {len(waits)} writes: " + ", ".join(f"{x * 1000:.0f}" for x in waits[-3:]) + " ms")
+    assert waits[-2] < 0.1, waits[-5:]
+
+@rule()
+def many_groups(c, t):
+    """More groups, or results of an expression, than columns keep numbers for."""
+    fill(t, 1200000, lambda i: {"a": {"k": f"{i:07}"}, "b": i / 7})
+    for g in [{"$group": {"_id": "$b"}}, {"$group": {"_id": None, "m": {"$max": {"$toUpper": "$a.k"}}}}]:
+        said = [list(t.aggregate([g, {"$count": "n"}] if g["$group"]["_id"] else [g], allowDiskUse=True)) for _ in range(3)]
+        assert said.count(said[0]) == 3 and said[0][0] in ({"n": 1200000}, {"_id": None, "m": "1199999"}), said
+
+@rule("--columnMemory", "2")
+def beside_everything(c, t):
+    """Many columns with room for few, made, dropped and read while others write, build indexes, run out of time and drop collections.
+    Two halves of an amount always add up to the same, and in the end every answer is what the documents say."""
+    N, F = 40000, 10
+    def doc(r, i): x = r.randrange(-500, 500); return {"_id": i, "g": i % 5, "x": x, "y": 1000 - x, **{f"f{k}": r.choice([r.randrange(9), r.random() * 100, f"s{r.randrange(99)}", None, [1, 2]] if k > 6 else [r.randrange(9 ** (k + 1))]) for k in range(F)}}
+    r = random.Random(4); t.insert_many([doc(r, i) for i in range(N)]); wrong, end = [], time.time() + 25
+    def writer(seed):
+        r = random.Random(seed)
+        while time.time() < end:
+            i = r.randrange(N); k = r.random()
+            if k < 0.6: d = doc(r, i); d.pop("_id"); t.replace_one({"_id": i}, d)
+            elif k < 0.8: x = r.randrange(9); t.update_many({"_id": {"$gte": i, "$lt": i + r.choice([1, 50, 2000])}}, {"$inc": {"x": x, "y": -x}})
+            elif k < 0.95: j = N + seed * 10 ** 6 + r.randrange(300); t.insert_many([{"_id": f"{j}", "g": 9}]) if not t.delete_one({"_id": f"{j}"}).deleted_count else None
+            elif k < 0.97: o = c.t.other; o.insert_many([{"a": n % 5} for n in range(5000)]); [o.count_documents({"a": 1}) for _ in range(3)]; o.drop()
+            else: f = f"f{r.randrange(F - 3)}"; t.create_index(f); time.sleep(0.2); t.drop_index(f + "_1")
+    def reader(seed):
+        r = random.Random(seed)
+        while time.time() < end:
+            try:
+                got = sorted((d["_id"], d["n"], d["s"]) for d in t.aggregate([{"$match": {"g": {"$lt": 5}}}, {"$group": {"_id": "$g", "n": {"$sum": 1}, "s": {"$sum": {"$add": ["$x", "$y"]}}}}]))
+                if got != [(g, N // 5, 1000 * N // 5) for g in range(5)]: wrong.append(got)
+                f = f"f{r.randrange(F)}"; ms = r.choice([None, None, 3, 30])
+                r.choice([lambda: t.count_documents({f: r.randrange(9)}, **({"maxTimeMS": ms} if ms else {})), lambda: t.distinct(f), lambda: list(t.find({"g": 1}).sort(f, r.choice([1, -1])).limit(5)), lambda: list(t.aggregate([{"$group": {"_id": f"${f}", "n": {"$sum": 1}}}], **({"maxTimeMS": ms} if ms else {})))])()
+            except PyMongoError as e:
+                if getattr(e, "code", 0) not in (50, 175, 276): wrong.append(repr(e)[:300])
+    def tried(f, *a):
+        try: f(*a)
+        except Exception as e:
+            if getattr(e, "code", 0) not in (85, 27, 175): wrong.append(repr(e)[:300])
+    all = [threading.Thread(target=tried, args=(f, n)) for n, f in enumerate([writer] * 3 + [reader] * 4)]; [x.start() for x in all]; [x.join() for x in all]
+    assert not wrong, wrong[:3]
+    docs = list(t.find())
+    for k in range(F):
+        f = f"f{k}"
+        for _ in range(4):
+            assert t.count_documents({f: 3}) == sum(d.get(f) == 3 for d in docs), f
+            if k < 7: assert {d["_id"]: d["n"] for d in t.aggregate([{"$group": {"_id": f"${f}", "n": {"$sum": 1}}}])} == dict(collections.Counter(d.get(f) for d in docs)), f
+    assert status(c)["columnBytes"] <= 3 << 20 and status(c)["columnReads"] > 100, status(c)
+
+bad = 0
+for i, (name, options, f) in enumerate(r for r in rules if not only or r[0] in only):
+    d = tempfile.mkdtemp(prefix="rules"); log = open(d + ".log", "w+")
+    p = subprocess.Popen([exe, "--port", str(port), "--dbpath", d, "--dashboard", "off", *options], stdout=log, stderr=log)
+    try:
+        c = pymongo.MongoClient("127.0.0.1", port, serverSelectionTimeoutMS=15000); c.admin.command("ping"); f(c, c.t.c)
+        log.seek(0); assert p.poll() is None and "panicked" not in log.read(); print("ok    ", name)
+    except (AssertionError, PyMongoError) as e: bad += 1; print("FAILED", name, repr(e)[:600])
+    finally: p.kill(); p.wait(); log.close(); os.unlink(d + ".log"); shutil.rmtree(d, ignore_errors=True)
+sys.exit(bad > 0)

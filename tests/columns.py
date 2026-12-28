@@ -22,10 +22,12 @@ BIG = lambda: R.randrange(-10**9, 10**9)
 LONG = lambda: Int64(R.choice([R.randrange(-20, 20), R.randrange(1 << 50), -(1 << 63), (1 << 63) - 1, (1 << 53) + 1]))
 REAL = lambda: R.choice([R.uniform(-20, 20), R.uniform(-20, 20), round(R.uniform(-9, 9), 1), 0.0, -0.0, 3.0])
 WILD = lambda: R.choice([float("nan"), float("inf"), float("-inf"), 1e300, 5e-324, 2.0**53, -1.0])
+FAR = lambda: R.choice([DATE, DATE, lambda: datetime.datetime(R.choice([1, 1960, 1975, 2019, 2026, 2100, 9999]), R.randrange(1, 13), 2, R.randrange(24), R.randrange(60), R.randrange(60))])()
 DATE = lambda: DAY + datetime.timedelta(days=R.randrange(-30, 30), milliseconds=R.choice([0, R.randrange(10**6)]))
 TEXT = lambda: R.choice(["a", "b", "B", "", "abc", "nobody", "x" * R.choice([3, 1500])]) + R.choice(["", str(R.randrange(200))])
 ODD = lambda: R.choice([lambda: None, lambda: [INT(), INT()], lambda: [], lambda: [TEXT(), None], lambda: {"x": INT()}, lambda: True, lambda: Decimal128(str(INT())), lambda: MinKey(), lambda: MaxKey(), lambda: ObjectId(b"%012d" % R.randrange(9)), lambda: Regex("^a"), lambda: b"\1\2", lambda: [{"x": 1}, {"x": 2}]])()
-KINDS = [INT, BIG, REAL, DATE, TEXT, LONG, lambda: R.choice([INT, REAL])(), lambda: R.choice([INT, LONG])(), lambda: R.choice([REAL, WILD])(), lambda: R.choice([TEXT, INT, DATE, ODD, WILD])(), lambda: R.choice([1, 2, 3])]
+SPAN = lambda: datetime.datetime(R.randrange(1975, 2030), R.randrange(1, 13), 2, R.randrange(24), R.randrange(60), R.randrange(60))
+KINDS = [INT, BIG, REAL, DATE, FAR, SPAN, TEXT, LONG, lambda: R.choice([INT, REAL])(), lambda: R.choice([INT, LONG])(), lambda: R.choice([REAL, WILD])(), lambda: R.choice([TEXT, INT, DATE, ODD, WILD])(), lambda: R.choice([1, 2, 3])]
 NAMES = ["a", "b", "c", "d", "o.x", "o.y", "p.q.r"]
 def fresh(): return {**{n: (R.choice(KINDS), R.choice([0, 0, 0, 0.02, 0.3])) for n in NAMES}, "lists": R.choice([0, 0.01, 0.01, 1])}
 def value(kind): return ODD() if R.random() < kind[1] / 2 else kind[0]()
@@ -70,6 +72,16 @@ def ask(c, q):
         if kind == "distinct": return repr(decode(c.t.command("distinct", "c", key=a[0], query=a[1], codec_options=c.codec_options).raw)["values"])
         return [bytes(d.raw) for d in c.t.c.aggregate(a[0], **a[1])]
     except OperationFailure as e: return (e.code, e.details["errmsg"])
+def index(c, k):
+    try: return c.t.c.create_index([(f, 1) for f in k.split(",")])
+    except OperationFailure as e:  # two arrays in one document
+        if e.code != 171: raise
+def alike(l):
+    def plain(x):
+        if isinstance(x, dict): return {k: plain(v) for k, v in x.items()}
+        if isinstance(x, list): return [plain(v) for v in x]
+        return "nan" if x != x else f"{float(x) + 0.0:.9g}" if isinstance(x, (int, float)) and not isinstance(x, bool) else x
+    return sorted(repr(plain(decode(d))) for d in l) if isinstance(l, list) else l
 def query(kinds):
     f = filter(kinds)
     def group():
@@ -94,8 +106,9 @@ def write(cs, kinds, n, ids):
 try:
     cs = [client(0), client(1)]; [c.admin.command("ping") for c in cs]; end = time.time() + seconds; done = failed = beside = 0
     while time.time() < end:
-        n = R.choice([20, 150, 600, 2500]); kinds = fresh(); ids = list(range(n)); docs = [doc(i, kinds) for i in ids]; ixs = R.choice([[], [], ["a"], ["a", "b"], ["o.x"]])
-        for c in cs: c.t.c.drop(); c.t.c.insert_many(docs); [c.t.c.create_index([(k, 1)]) for k in ixs]
+        n = R.choice([20, 150, 600, 2500]); kinds = fresh(); ids = list(range(n)); docs = [doc(i, kinds) for i in ids]; ixs = R.choice([[], [], ["a"], ["a", "b"], ["o.x"], ["a,b,c,d"], ["b,a", "c"]])
+        for c in cs: c.t.c.drop(); c.t.c.insert_many(docs); made = [index(c, k) for k in ixs]
+        ixs = [k for k, m in zip(ixs, made) if m]
         for _ in range(80):
             if R.random() < 0.3: write(cs, kinds, n, ids)
             if R.random() < 0.02: n0 = R.choice(NAMES); kinds[n0] = (R.choice(KINDS), 0.1)
@@ -103,7 +116,10 @@ try:
             # groups that go to disk come in another order
             if q[0] == "aggregate" and type(a) == type(b) == list and len(a) > 1000: a.sort(); b.sort()
             # sums follow the columns instead of an index that finds much of a collection, so they come as without the index
-            if a != b and ixs and q[0] == "aggregate": b = ask(cs[1], (*q[:2], {"hint": {"$natural": 1}})); beside += 1
+            # (with the same groups all the same, apart from the last digit of a sum, and which of two equal values stands for both)
+            if a != b and ixs and q[0] == "aggregate":
+                assert alike(a) == alike(b), (q, n, ixs, alike(a), alike(b))
+                b = ask(cs[1], (*q[:2], {"hint": {"$natural": 1}})); beside += 1
             if type(a) == type(b) == list and len(a) > 1000: a.sort(); b.sort()
             if a != b:
                 show = lambda a: a if not isinstance(a, list) else [decode(x) for x in a]

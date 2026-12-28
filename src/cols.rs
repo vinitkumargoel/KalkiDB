@@ -31,10 +31,10 @@ const STEP: usize = if cfg!(feature = "tiny-segments") { 16 } else { 2048 };
 pub const REGION: usize = if cfg!(feature = "tiny-segments") { 128 } else { 1 << 18 };
 /// Collections with more rows are for the pool's threads.
 pub const QUICK: usize = 1 << 14;
-/// Up to so many rows are gone through under one lock where it can't be let go of.
-pub const WHOLE: usize = 1 << 24;
 /// Changed documents that a query looks at again while it has the lock.
-const BEHIND: usize = 1 << 15;
+const BEHIND: usize = 2 * STEP;
+/// Documents of a region that a query looks at under one lock where the columns can't tell. With more it does without columns.
+const UNSURE: usize = if cfg!(feature = "tiny-segments") { 48 } else { 2048 };
 /// Different numbers from which on they are kept as such, and different values of any kind that are kept at all.
 const FEW: usize = if cfg!(feature = "tiny-segments") { 24 } else { 4096 };
 const MOST: usize = if cfg!(feature = "tiny-segments") { 60 } else { 60_000 };
@@ -511,17 +511,17 @@ impl Store {
         let n = d.ids.len();
         d.ids.marks.upto.load(Relaxed) as usize >= n && n > 0 && self.rows == n && !d.ids.marks.any() && paths.iter().all(|p| self.col(p).is_none_or(|i| self.cols[i].rows == n))
     }
-    /// How many documents it would have to look at to have seen all there is.
-    fn behind(&self, d: &Data) -> usize {
+    /// How many documents it would have to look at to have seen all there is, for these fields.
+    fn behind(&self, d: &Data, paths: &[&str]) -> usize {
         let n = d.ids.len();
-        self.cols.iter().map(|c| n - c.rows.min(n)).max().unwrap_or(0) + d.ids.marks.changed.lock().unwrap().list.len()
+        self.cols.iter().filter(|c| paths.contains(&&*c.path.s)).map(|c| n - c.rows.min(n)).max().unwrap_or(0) + d.ids.marks.changed.lock().unwrap().list.len()
     }
     /// Were the marks lost, or the collection emptied?
     fn lost(&self, d: &Data) -> bool {
         self.rows > 0 && (d.ids.marks.upto.load(Relaxed) as usize) < self.rows || self.rows > d.ids.len()
     }
-    /// Looks at up to `most` documents that are new or have changed. False: there are more.
-    fn follow(&mut self, d: &Data, log: &Log, mut most: usize) -> bool {
+    /// Looks at up to `most` documents that have changed, or are new to the columns of these fields. False: there are more.
+    fn follow(&mut self, d: &Data, log: &Log, paths: &[&str], mut most: usize) -> bool {
         static TURNS: AtomicU64 = AtomicU64::new(1);
         self.turn = TURNS.fetch_add(1, Relaxed);
         if self.lost(d) {
@@ -567,20 +567,21 @@ impl Store {
         }
         // those that are the farthest behind first
         let mut offs = [0; WORD];
-        while let Some(from) = self.cols.iter().map(|c| c.rows).filter(|r| *r < n).min() {
+        let wanted = |c: &Column| paths.contains(&&*c.path.s);
+        while let Some(from) = self.cols.iter().filter(|c| wanted(c)).map(|c| c.rows).filter(|r| *r < n).min() {
             if most == 0 {
                 break;
             }
-            let next = self.cols.iter().map(|c| c.rows).filter(|r| *r > from).min().unwrap_or(n);
+            let next = self.cols.iter().filter(|c| wanted(c)).map(|c| c.rows).filter(|r| *r > from).min().unwrap_or(n);
             let k = (next.min(n) - from).min(WORD).min(most);
             ids.offs(from, false, &mut offs[..k]);
-            self.cols.iter_mut().filter(|c| c.rows == from).for_each(|c| c.room(from + k));
+            self.cols.iter_mut().filter(|c| wanted(c) && c.rows == from).for_each(|c| c.room(from + k));
             for (j, &o) in offs[..k].iter().enumerate() {
                 if let Some(&o) = offs[..k].get(j + 8).filter(|o| **o != 0) {
                     log.near(o, 4);
                 }
                 let doc = (o != 0).then(|| log.rec(o).data);
-                for c in self.cols.iter_mut().filter(|c| c.rows == from + j) {
+                for c in self.cols.iter_mut().filter(|c| wanted(c) && c.rows == from + j) {
                     c.put(from + j, doc);
                     c.rows += 1;
                 }
@@ -589,16 +590,28 @@ impl Store {
         }
         ids.marks.upto.store(self.rows as u32, Relaxed);
         self.tally();
-        self.cols.iter().all(|c| c.rows == n)
+        self.cols.iter().filter(|c| wanted(c)).all(|c| c.rows == n)
     }
-    /// Makes room for more columns among those of this collection, but not these.
-    fn yield_some(&mut self, but: &[&str], bytes: usize) {
-        while held().0 + bytes as u64 > held().1 {
-            let old = self.cols.iter().enumerate().filter(|c| !but.contains(&&*c.1.path.s)).min_by_key(|c| c.1.used.load(Relaxed)).map(|c| c.0);
-            let Some(i) = old else { return };
-            self.cols.remove(i);
-            self.tally();
+    /// Makes room for so many bytes among the columns of this collection that nobody has used for a while, but not these. False:
+    /// that would not be enough, so all of them stay.
+    fn yield_some(&mut self, but: &[&str], bytes: usize) -> bool {
+        let (used, most) = held();
+        let mut lacks = (used + bytes as u64).saturating_sub(most) as usize;
+        let mut old: Vec<(u64, usize, String)> =
+            (self.cols.iter()).filter(|c| !but.contains(&&*c.path.s) && c.used.load(Relaxed) + IDLE_FULL <= seconds()).map(|c| (c.used.load(Relaxed), c.size(), c.path.s.clone())).collect();
+        if old.iter().map(|c| c.1).sum::<usize>() < lacks {
+            return false;
         }
+        old.sort_unstable();
+        for (_, size, path) in old {
+            if lacks == 0 {
+                break;
+            }
+            self.cols.retain(|c| c.path.s != path);
+            lacks = lacks.saturating_sub(size);
+        }
+        self.tally();
+        true
     }
 }
 
@@ -644,7 +657,7 @@ impl Columns {
             }
             drop(s);
             let mut s = self.store.write().ok()?;
-            if s.lost(d) || !s.fresh(d, paths) && !s.follow(d, log, BEHIND) {
+            if s.lost(d) || !s.fresh(d, paths) && !s.follow(d, log, paths, BEHIND) {
                 return None;
             }
         }
@@ -683,12 +696,19 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], must: bool, instead: Optio
         if d.ids.count < LEAST || d.ids.up || d.ids.count < d.ids.len() / 8 {
             return Ok(false);
         }
+        // a scan of all that is too long for this thread is not counted before it has moved to another
+        let far = instead.is_none() && d.ids.len() > QUICK && !run.stays();
         let Ok(s) = d.cols.store.read() else { return Ok(false) };
         s.cols.iter().filter(|c| names.contains(&&*c.path.s)).for_each(|c| c.used.store(seconds(), Relaxed));
         if s.fresh(&d, &names) && names.iter().all(|p| s.ready(p).is_some()) {
             return Ok(true);
         }
         drop(s);
+        if far {
+            drop(d);
+            run.heavy()?;
+            return Ok(false);
+        }
         let Ok(mut s) = d.cols.store.write() else { return Ok(false) };
         if s.lost(&d) {
             s.clear();
@@ -700,13 +720,15 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], must: bool, instead: Optio
         let mut all = true;
         let n = d.ids.len();
         let instead = instead.unwrap_or(n);
+        // a command may ask more than once, but reads the documents once
+        let again = run.columned.replace(c.id) == Some(c.id);
         let need = n * 3 * names.iter().filter(|p| s.col(p).is_none()).count();
         for p in &names {
             if s.col(p).is_some() {
                 continue;
             }
             let h = s.heat.entry(p.to_string()).or_default();
-            h.0 += instead;
+            h.0 += if again { 0 } else { instead };
             all &= h.0 >= ASKED * n - n / 4 && (h.1 == 0 || h.1 + 60 < now);
         }
         if !all && must {
@@ -721,8 +743,7 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], must: bool, instead: Optio
             return Ok(false);
         }
         if need > 0 && all {
-            s.yield_some(&names, need);
-            if held().0 + need as u64 > held().1 {
+            if !s.yield_some(&names, need) {
                 FULL.store(now, Relaxed);
                 names.iter().for_each(|p| _ = s.heat.get_mut(*p).map(|h| h.1 = now));
                 return Ok(false);
@@ -738,8 +759,8 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], must: bool, instead: Optio
             return Ok(false);
         }
         if need == 0 || !all {
-            s.spent += instead;
-            let behind = s.behind(&d);
+            s.spent += if again { 0 } else { instead };
+            let behind = s.behind(&d, &names);
             if behind > s.spent {
                 return Ok(false);
             }
@@ -761,10 +782,10 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], must: bool, instead: Optio
         let Ok(making) = d.cols.making.try_lock() else { return Ok(false) };
         let (n, from) = {
             let Ok(s) = d.cols.store.read() else { return Ok(false) };
-            if s.cols.is_empty() {
+            if !names.iter().any(|p| s.col(p).is_some()) {
                 return Ok(false); // others wanted the room
             }
-            (s.behind(&d), s.cols.iter().map(|c| c.rows).min().unwrap_or(0))
+            (s.behind(&d, &names), s.cols.iter().filter(|c| names.contains(&&*c.path.s)).map(|c| c.rows).min().unwrap_or(0))
         };
         if n <= STEP {
             return Ok(true);
@@ -785,16 +806,16 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], must: bool, instead: Optio
         }
         {
             let Ok(mut s) = d.cols.store.write() else { return Ok(false) };
-            s.follow(&d, log, STEP);
-            if held().0 > held().1 {
-                s.yield_some(&names, 0);
-                if held().0 > held().1 {
-                    FULL.store(seconds(), Relaxed);
-                    names.iter().for_each(|p| s.heat.entry(p.to_string()).or_default().1 = seconds());
-                    s.cols.retain(|c| !names.contains(&&*c.path.s));
-                    s.tally();
-                    return Ok(false);
-                }
+            s.follow(&d, log, &names, STEP);
+            if held().0 > held().1 && !s.yield_some(&names, 0) {
+                FULL.store(seconds(), Relaxed);
+                // the ones that were still in the making
+                let new: Vec<String> = s.cols.iter().filter(|c| c.rows < s.rows).map(|c| c.path.s.clone()).collect();
+                new.iter().for_each(|p| s.heat.entry(p.clone()).or_default().1 = seconds());
+                let rows = s.rows;
+                s.cols.retain(|c| c.rows == rows);
+                s.tally();
+                return Ok(false);
             }
         }
         waits = 0;
@@ -944,6 +965,16 @@ impl Test<'_> {
             Test::Or(v) => v.iter().any(Test::blind),
             Test::Not(t) => t.blind(),
             _ => false,
+        }
+    }
+    /// Does it know of every row whether it matches?
+    fn certain(&self, s: &Store) -> bool {
+        match self {
+            Test::Any | Test::Hashes(..) => false,
+            Test::All => true,
+            Test::And(v) | Test::Or(v) => v.iter().all(|t| t.certain(s)),
+            Test::Not(t) => t.certain(s),
+            Test::Codes(..) | Test::Bits(..) | Test::Whole(..) | Test::Real(..) | Test::Each(..) => s.cols.iter().all(|c| c.odd == 0),
         }
     }
     /// What it says of the 64 rows of a word.
@@ -1201,6 +1232,21 @@ impl<'a> Pick<'a> {
     pub fn off(&self, rid: u32) -> Option<u64> {
         self.d.ids.off(rid)
     }
+    /// The records in this part of the rows of which the columns can't tell whether they match. None: they are too many.
+    pub fn unsure(&self, from: usize, to: usize) -> Option<Vec<u32>> {
+        let mut l = vec![];
+        if self.test.certain(self.s) {
+            return Some(l);
+        }
+        for w in from / WORD..to.div_ceil(WORD) {
+            let (sure, may) = self.test.word(w);
+            push(w, self.s.live[w] & within(w, from, to) & may & !sure, &mut l);
+            if l.len() > UNSURE {
+                return None;
+            }
+        }
+        Some(l)
+    }
     /// Gives the words of the rows from `from` up to `to`, with a bit for each match. The document decides where the columns can't.
     /// Gives the number of documents there.
     fn matches(&self, from: usize, to: usize, f: &mut dyn FnMut(usize, u64) -> Res<()>) -> Res<u64> {
@@ -1301,9 +1347,9 @@ fn ranks(d: &Dict) -> Option<Vec<u64>> {
 fn low(n: &Num) -> bool {
     !n.is_double() && n.tags.is_some() && n.zones.iter().any(|z| z.0 as i64 == i64::MIN)
 }
-/// The first `top` records in the order of a field, and all others that may be among these, in the order of the collection.
+/// Of these rows the first `top` records in the order of a field, and all others that may be among these, in the order of the collection.
 /// `more`: other fields decide between equal ones, so all of them are wanted. None: the columns can't tell.
-pub fn first(p: &Pick, path: &str, down: bool, top: usize, more: bool) -> Res<Option<(Vec<u32>, u64)>> {
+pub fn first(p: &Pick, part: std::ops::Range<usize>, path: &str, down: bool, top: usize, more: bool) -> Res<Option<(Vec<u32>, u64)>> {
     let Some(c) = p.s.ready(path).map(|i| &p.s.cols[i]).filter(|c| c.tells()) else { return Ok(None) };
     let of: Box<dyn Fn(usize) -> u64> = match &c.body {
         Body::Num(n) if low(n) => return Ok(None),
@@ -1322,7 +1368,7 @@ pub fn first(p: &Pick, path: &str, down: bool, top: usize, more: bool) -> Res<Op
     // the value of the worst of the best so far: most rows are passed over because theirs is worse
     let mut edge = None::<u64>;
     let (mut full, mut many) = (top * 2 + 64, false);
-    let docs = p.matches(0, p.s.rows, &mut |w, mut bits| {
+    let docs = p.matches(part.start, part.end, &mut |w, mut bits| {
         if many {
             return Ok(());
         }
@@ -1352,7 +1398,7 @@ pub fn first(p: &Pick, path: &str, down: bool, top: usize, more: bool) -> Res<Op
             best.retain(|b| (b.0, b.1) <= worst);
             work::spend(best.len())?;
             // when many are equal to the last one, to read them all is no better than the usual way
-            many = best.len() > top + p.s.rows / 8;
+            many = best.len() > top + REGION / 8;
             full = best.len() * 2 + 64;
             if let Body::Num(n) = &c.body
                 && (down || n.tags.is_none())
@@ -1376,13 +1422,13 @@ pub fn first(p: &Pick, path: &str, down: bool, top: usize, more: bool) -> Res<Op
     l.sort_unstable();
     Ok(Some((l, docs)))
 }
-/// Gives each value of a field in the documents that match, those of equal ones that came first. None: the columns can't tell.
-pub fn values(p: &Pick, path: &str, f: &mut dyn FnMut(&El) -> Res<bool>) -> Res<Option<u64>> {
+/// Gives each value of a field in the documents of these rows that match, those of equal ones that came first. None: the columns can't tell.
+pub fn values(p: &Pick, part: std::ops::Range<usize>, path: &str, f: &mut dyn FnMut(&El) -> Res<bool>) -> Res<Option<u64>> {
     let Some(c) = p.s.ready(path).map(|i| &p.s.cols[i]).filter(|c| c.tells()) else { return Ok(None) };
     let mut met = std::collections::HashSet::new();
     let mut seen = if let Body::Dict(d) = &c.body { vec![false; d.vals.len()] } else { vec![] };
     let mut go = true;
-    let docs = p.matches(0, p.s.rows, &mut |w, mut bits| {
+    let docs = p.matches(part.start, part.end, &mut |w, mut bits| {
         while bits != 0 && go {
             let i = w * WORD + bits.trailing_zeros() as usize;
             bits &= bits - 1;

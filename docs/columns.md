@@ -32,13 +32,14 @@ When more than a quarter of a collection has changed, its columns are dropped, a
 - A field with up to 60,000 different values takes 2 bytes for each document, a field with more different numbers or dates 8, and one with more different
   strings or ids 4, which only help to find a value. So ten million documents take 20 to 80 MB for each field.
 - All columns together take at most an eighth of the machine's or container's memory, and at most a quarter of what the indexes leave. `--columnMemory <megabytes>` sets another limit, and 0 turns columns off.
-- A column that nobody asks for is dropped after 15 minutes, or after 30 seconds when others need the room.
+- A column that nobody asks for is dropped after 15 minutes, or after 30 seconds when others need the room. One that is in use stays, and the new one has to wait.
 - They are not saved: after a restart they are made anew by the first queries that need them.
 
 `db.serverStatus().kalkidb` tells how much they hold (`columnBytes`) and how often queries read them (`columnReads`).
 
-## Sums of decimals
+## When the documents are read after all
 
-The last digit of a sum of doubles depends on the order in which they are added. KalkiDB gives the digit that MongoDB gives, which adds them
-document by document. It adds them up faster in another way, and proves for each sum that the last digit can't differ. In the rare case that it can't tell,
-it adds them document by document too.
+- More groups or combinations of values than about a million, or an expression whose results take more than 16 MB: the documents count the memory for that, and can go on on disk.
+- More than about 2,000 documents in 260,000 of which a column can't tell whether they match, because the field lies inside arrays, say. Then other clients could
+  not write for too long.
+- `$group` with `$first`, `$last` or `$push` when an index finds the documents, as the order matters to these.
