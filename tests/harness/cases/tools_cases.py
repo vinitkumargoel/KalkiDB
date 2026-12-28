@@ -50,13 +50,8 @@ def look(d):
     return out
 
 
-class folder:
-    def __enter__(self):
-        self.path = tempfile.mkdtemp(prefix="tools")
-        return self.path
-
-    def __exit__(self, *_):
-        shutil.rmtree(self.path, ignore_errors=True)
+def folder():
+    return tempfile.TemporaryDirectory(prefix="tools", ignore_cleanup_errors=True)
 
 
 def tried(f):

@@ -3,7 +3,7 @@ its drivers were run against both servers."""
 import datetime
 import re
 import uuid
-from bson import Binary, Int64, SON, Timestamp
+from bson import Binary, Int64, SON
 from bson.code import Code
 from bson.raw_bson import RawBSONDocument
 from cases._make import maker, no

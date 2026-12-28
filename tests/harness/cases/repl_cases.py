@@ -339,7 +339,7 @@ case(CS, "without a replica set", {"run": AGG([Z]), "fails": True}, on="single")
 case(CS, "a field of another name in getMore", {"run": AGG([Z]), "as": "s", "only": ["ok"]}, {"run": {"getMore": Ref("s.cursor.id"), "collection": "c", "maxTimeMS": 100}, "only": ["cursor.nextBatch", "cursor.ns"]}, {"run": {"getMore": Ref("s.cursor.id"), "collection": "other"}, "fails": True}, {"run": {"killCursors": "c", "cursors": [Ref("s.cursor.id")]}, "ignore": ["cursorsKilled"]}, {"run": {"getMore": Ref("s.cursor.id"), "collection": "c"}, "fails": True})
 
 
-def resume(x, how, act=lambda d: None, at=1, skip=0):
+def resume(x, how, act=lambda d: None, at=1):
     """Takes some events, leaves, does act, and comes back with a token or time."""
     d = x.db
     d.c.insert_many(C)

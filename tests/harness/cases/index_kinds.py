@@ -2,7 +2,6 @@
 Most cases ask the same questions with a full scan and through each index, on values of every BSON type."""
 import datetime, itertools
 from bson import Binary, Code, Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex, Timestamp
-from lib import Ref
 
 A = "Index types and options"
 D = lambda *a: datetime.datetime(*a)
@@ -69,8 +68,7 @@ for direction in (1, -1):
         case("Multikey (arrays)", f"{nm}: sort {s} by smallest or largest element", coll(ZOO, idx), [find({}, NATURAL, sort={"v": s, "_id": 1}, group="all"), find({}, "v_%d" % direction, sort={"v": s, "_id": 1}, group="all"), find({"v": {"$gt": 0}}, NATURAL, sort={"v": s, "_id": 1}, group="some"), find({"v": {"$gt": 0}}, "v_%d" % direction, sort={"v": s, "_id": 1}, group="some")])
 
 NEST = [{"_id": 1, "a": {"b": 1}}, {"_id": 2, "a": {"b": [1, 2]}}, {"_id": 3, "a": [{"b": 1}, {"b": 2}]}, {"_id": 4, "a": [{"b": [1, 5]}, {"c": 1}]}, {"_id": 5, "a": 1}, {"_id": 6, "a": [1, 2]}, {"_id": 7, "a": []}, {"_id": 8, "a": {"b": None}}, {"_id": 9, "a": {}}, {"_id": 10}, {"_id": 11, "a": None},
-        {"_id": 12, "a": [[{"b": 1}]]}, {"_id": 13, "a": [{"b": {"c": 1}}, {"b": {"c": [3, 4]}}]}, {"_id": 14, "a": {"0": 1}}, {"_id": 15, "a": [{"0": 7}]}, {"_id": 16, "a": [[1, 2], [3]]}, {"_id": 17, "a": [{}]}, {"_id": 18, "a": [None]}, {"_id": 19, "a": {"b": []}}, {"_id": 20, "a": [{"b": []}, {"b": 9}]}, {"_id": 21, "a": {"b": {"c": {"d": 1}}}}, {"_id": 22, "a.b": 1}]
-NEST = NEST[:-1]
+        {"_id": 12, "a": [[{"b": 1}]]}, {"_id": 13, "a": [{"b": {"c": 1}}, {"b": {"c": [3, 4]}}]}, {"_id": 14, "a": {"0": 1}}, {"_id": 15, "a": [{"0": 7}]}, {"_id": 16, "a": [[1, 2], [3]]}, {"_id": 17, "a": [{}]}, {"_id": 18, "a": [None]}, {"_id": 19, "a": {"b": []}}, {"_id": 20, "a": [{"b": []}, {"b": 9}]}, {"_id": 21, "a": {"b": {"c": {"d": 1}}}}]
 for path in ("a", "a.b", "a.b.c", "a.0", "a.0.b", "a.1", "a.b.0"):
     docs = [d for d in NEST if d["_id"] != 15 or path in ("a", "a.b", "a.b.c")]   # an array of documents with a field "0" can't be under a.0
     fs = [{path: v} for v in (1, 2, 3, 5, 7, None, [], {}, [1, 2], {"b": 1}, {"c": 1})] + [{path: {"$exists": False}}, {path: {"$exists": True}}, {path: {"$ne": 1}}, {path: {"$ne": None}}, {path: {"$gt": 1}}, {path: {"$gt": 1, "$lt": 5}}, {path: {"$elemMatch": {"$gt": 1, "$lt": 5}}}, {path: {"$in": [None, 2]}}, {path: {"$nin": [None, 1]}}, {path: {"$gte": None}}, {path: {"$size": 0}}, {path: {"$type": "object"}}, {path: {"$not": {"$lt": 3}}}]

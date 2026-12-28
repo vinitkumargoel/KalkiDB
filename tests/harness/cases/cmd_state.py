@@ -237,6 +237,6 @@ for c, v in (("replSetGetStatus", 1), ("replSetGetConfig", 1), ("replSetFreeze",
 case("rotateCertificates", "with TLS", adm("rotateCertificates"), adm("rotateCertificates", message="new ones"), adm("ping"), on="auth", **ALONE)
 case("rotateCertificates", "without TLS", {"run": adm("rotateCertificates"), "fails": "maybe"}, **ALONE)
 table("rotateCertificates", {"message a number": adm("rotateCertificates", message=5), "unknown option": adm("rotateCertificates", nope=1), "outside the admin database": {"rotateCertificates": 1}}, ok=False, on="auth", **ALONE)
-USERS = ("Users and security", "invalidateUserCache")
-case("invalidateUserCache", "in any database", {"invalidateUserCache": 1}, adm("invalidateUserCache"), adm("invalidateUserCache", comment="x"), {"run": adm("invalidateUserCache", nope=1), "fails": "maybe"}, area=USERS[0], on="auth")
-case("invalidateUserCache", "signed-in users stay signed in", {"createUser": "u", "pwd": "pw", "roles": ["read"]}, {"run": {"find": "c"}, "client": "a", "user": ("u", "pw", "@db")}, {"invalidateUserCache": 1}, {"run": {"find": "c"}, "client": "a"}, area=USERS[0], on="auth")
+USERS = "Users and security"
+case("invalidateUserCache", "in any database", {"invalidateUserCache": 1}, adm("invalidateUserCache"), adm("invalidateUserCache", comment="x"), {"run": adm("invalidateUserCache", nope=1), "fails": "maybe"}, area=USERS, on="auth")
+case("invalidateUserCache", "signed-in users stay signed in", {"createUser": "u", "pwd": "pw", "roles": ["read"]}, {"run": {"find": "c"}, "client": "a", "user": ("u", "pw", "@db")}, {"invalidateUserCache": 1}, {"run": {"find": "c"}, "client": "a"}, area=USERS, on="auth")

@@ -1,6 +1,6 @@
 """Reading: what differed when MongoDB's own tests and the tests of its drivers were run against both servers."""
 import datetime
-from bson import DBRef, Int64, Timestamp
+from bson import Int64
 from bson.code import Code
 from bson.decimal128 import Decimal128
 from bson.regex import Regex
@@ -8,7 +8,7 @@ from bson.son import SON
 from cases._make import maker, no
 from lib import Ref
 
-READ, QUERY, STAGE, KINDS, OTHER = "Reading and writing", "Query and projection operators", "Aggregation stages", "Collection types, validation and collation", "Other commands"
+READ, QUERY, STAGE, OTHER = "Reading and writing", "Query and projection operators", "Aggregation stages", "Other commands"
 CASES = []
 
 
@@ -22,8 +22,6 @@ LISTS = []
 read, reads = area(READ)
 query, queries = area(QUERY)
 stage, stages = area(STAGE)
-kind, kinds = area(KINDS)
-index, indexes = area("Index types and options")
 
 
 def find(**more):
@@ -189,7 +187,7 @@ stage("$project", "the whole pipeline is checked before the cursor option", no({
 
 # ---------------------------------------------------------------- expressions
 
-math, maths = area("Expression operators")
+_, maths = area("Expression operators")
 VALUES = {"c": [{"_id": 1, "arr": [3, 1, 2], "s": "abc", "n": -4, "big": Decimal128("1e30"), "o": {"x": 1}, "d": datetime.datetime(2020, 1, 1)}]}
 
 
@@ -234,7 +232,7 @@ for what, setup in (("a plain collection", []), ("a capped one", [{"create": "c"
 stage("$group", "few documents of many, a view", INDEXED, {"insert": "c", "documents": MANY}, {"create": "w", "viewOn": "c", "pipeline": [{"$unset": "v"}]}, {"create": "x", "viewOn": "c", "pipeline": [{"$match": {"v": {"$gt": 1}}}, {"$addFields": {"z": "$g"}}]}, *[rest(*p, coll=c) for c in "wx" for p in FEW], state=False)
 stage("$addFields", "an error in a document that a later limit leaves out", INDEXED, {"insert": "c", "documents": MANY}, *[no({"aggregate": "c", "pipeline": [{"$project": {"k": 1, "z": e}}, {"$sort": {"k": -1}}, {"$limit": 2}], "cursor": {}}) for e in ({"$divide": [1, "$v"]}, {"$ifNull": [None, {"$toInt": "$g"}]})], state=False)
 
-other, others = area(OTHER, setup=KEYS)
+other, _ = area(OTHER, setup=KEYS)
 other("currentOp", "open cursors", {"run": find(batchSize=1, comment="@db mine"), "as": "f"},
       {"run": {"aggregate": 1, "pipeline": [{"$currentOp": {"idleCursors": True}}, {"$match": {"type": "idleCursor", "ns": "@db.c"}}, {"$project": {"_id": 0, "ns": 1, "op": 1, "cursor.nDocsReturned": 1, "cursor.nBatchesReturned": 1, "cursor.tailable": 1, "cursor.awaitData": 1, "cursor.noCursorTimeout": 1, "cursor.originatingCommand.find": 1, "cursor.originatingCommand.batchSize": 1}}], "cursor": {}, "$db": "admin"}},
       {"run": {"killCursors": "c", "cursors": [Ref("f.cursor.id")]}, "ignore": ["cursorsKilled"]})

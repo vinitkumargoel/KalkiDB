@@ -40,7 +40,6 @@ NUMBERS = [k for k in TYPES if k.split()[0] in ("int", "long", "double", "infini
 # What `broken` puts in place of a part.
 WRONG = ["null", "true", "int", "int 0", "int -5", "double", "nan", "decimal", "string", "string empty", "object", "object empty", "array", "array empty", "date", "regex"]
 TYPE_DOCS = [{"_id": k} if k == "missing" else {"_id": k, "v": v} for k, v in TYPES.items()]
-CORE_DOCS = [d for d in TYPE_DOCS if d["_id"] in CORE]
 
 def case(area, feature, name, setup, steps, **more):
     return {"area": area, "feature": feature, "name": name, "setup": setup, "steps": steps, **more}

@@ -3,7 +3,7 @@ import re
 import threading
 import time
 
-from bson import Int64, Timestamp
+from bson import Int64
 
 from cases._make import maker, no, taken
 from lib import Ref
@@ -36,8 +36,8 @@ def outside(cmd, value=1, **more):
     case(cmd, "outside the admin database", no({cmd: value, **more}))
 
 
-def unknown(cmd, value=1, ignored=False, **more):
-    case(cmd, "option that no command knows", (taken if ignored else no)({cmd: value, **more, "nope": 1, "$db": "admin"}))
+def unknown(cmd, value=1, **more):
+    case(cmd, "option that no command knows", no({cmd: value, **more, "nope": 1, "$db": "admin"}))
 
 
 # ---- hello and friends ----
@@ -100,7 +100,7 @@ case("serverStatus", "metrics.apiVersions by application", lambda x: (lambda c: 
 for s in ("commands", "cursor", "document", "operation", "queryExecutor", "record", "ttl", "getLastError", "aggStageCounters", "operatorCounters", "query", "repl", "abortExpiredTransactions", "changeStreams", "dotsAndDollarsFields", "mongos", "network"):
     case("serverStatus", f"metrics.{s}", lambda x, s=s: kinds(x.client().admin.command("serverStatus")["metrics"].get(s, "missing"), 1 if s not in ("commands", "aggStageCounters", "operatorCounters") else 0))
 case("serverStatus", "sections left out", {"run": {"serverStatus": 1, "metrics": 0, "locks": 0, "wiredTiger": 0, "asserts": 0, "opcounters": 0}, "only": ["metrics", "locks", "wiredTiger", "asserts", "opcounters", "ok"]})
-case("serverStatus", "sections asked for", lambda x: [k in x.client().admin.command("serverStatus", latchAnalysis=1, mirroredReads=1, tenantMigrations=1) for k in ("mirroredReads",)])
+case("serverStatus", "sections asked for", lambda x: ["mirroredReads" in x.client().admin.command("serverStatus", latchAnalysis=1, mirroredReads=1, tenantMigrations=1)])
 case("serverStatus", "only some sections", lambda x: sorted(k for k in x.client().admin.command("serverStatus", none=1, opcounters=1) if k not in ("$clusterTime", "operationTime")))
 case("serverStatus", "in another database", {"run": {"serverStatus": 1}, "only": ["process", "ok"]})
 
@@ -234,7 +234,7 @@ def running(x, look):
 
     def slow():
         try:
-            x.client().get_database(x.db.name).command({k: v for k, v in SLOW.items()})
+            x.client().get_database(x.db.name).command(dict(SLOW))
         except Exception:
             pass
     t = threading.Thread(target=slow)

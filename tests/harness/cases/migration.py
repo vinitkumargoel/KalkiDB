@@ -12,7 +12,7 @@ FEATURES = {AREA: [REPORTED, FIXED, SENT]}
 CASES = []
 NAN = float("nan")
 def day(n): return datetime.datetime(2026, 1, 1) + datetime.timedelta(days=n)
-def case(feature, name, setup, *steps, **more): CASES.append({"area": AREA, "feature": feature, "name": name, "setup": setup, "steps": list(steps), **more})
+def case(feature, name, setup, *steps, call=None, **more): CASES.append({"area": AREA, "feature": feature, "name": name, "setup": setup, **({"call": call} if call else {"steps": list(steps)}), **more})
 def find(q=None, **more): return {"find": "c", "filter": q or {}, **more}
 def agg(*stages, **more): return {"aggregate": "c", "pipeline": list(stages), "cursor": {}, **more}
 def index(key, **more): return {"key": key, "name": "_".join(f"{k}_{v}" for k, v in key.items()), **more}
@@ -165,7 +165,7 @@ def expiring(x):
         while x.run({"count": "t"})["n"] > 2 and time.time() < end: time.sleep(.1)
         time.sleep(2.5); return sorted(d["_id"] for d in x.run({"find": "t"})["cursor"]["firstBatch"])
     finally: x.run({"setParameter": 1, "ttlMonitorSleepSecs": 60, "$db": "admin"})
-case(SENT, "old measurements of a time series leave with their bucket", {}); CASES[-1].update(call=expiring, alone=True, state=False); del CASES[-1]["steps"]
+case(SENT, "old measurements of a time series leave with their bucket", {}, call=expiring, alone=True, state=False)
 
 def meet(x):
     """Drivers name themselves in a connection's first hello. That must work while other connections make collections."""
@@ -195,7 +195,7 @@ def meet(x):
     stop.set()
     for t in makers: t.join()
     return bad[:1]
-case(SENT, "connecting while databases are made and dropped", {}); CASES[-1].update(call=meet, state=False); del CASES[-1]["steps"]
+case(SENT, "connecting while databases are made and dropped", {}, call=meet, state=False)
 
 def monitor(x):
     """A driver's monitor asks once and is then told again and again (exhaustAllowed). Node.js drops its whole pool if that ends."""
@@ -209,4 +209,4 @@ def monitor(x):
         last, start = ask(cmd), time.time()
         for _ in range(n): last, r = told(last); out.append(r)
     return [*out, .5 < time.time() - start < 2]
-case(SENT, "a driver's monitor is told of the topology without asking again", {}); CASES[-1].update(call=monitor, state=False); del CASES[-1]["steps"]
+case(SENT, "a driver's monitor is told of the topology without asking again", {}, call=monitor, state=False)

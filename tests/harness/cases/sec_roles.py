@@ -171,8 +171,8 @@ table("rolesInfo", {
     "showPrivileges false": {"rolesInfo": "r", "showPrivileges": False}, "asUserFragment": {"rolesInfo": ["r", "b"], "showPrivileges": "asUserFragment"}, "asUserFragment of none": {"rolesInfo": "nope", "showPrivileges": "asUserFragment"}, "restrictions": [{"updateRole": "r", "authenticationRestrictions": IP}, {"rolesInfo": "r", "showAuthenticationRestrictions": True}],
     "a role of admin asked in another database": {"rolesInfo": "root"}, "an empty list": {"rolesInfo": []}, "name empty": {"rolesInfo": ""}, "comment": {"rolesInfo": 1, "comment": "x"},
 }, before=BASE)
-for c in CASES[-19:]:
-    if "Fragment" in c["name"]:
+for c in CASES:
+    if c["feature"] == "rolesInfo" and "Fragment" in c["name"]:
         c["sets"] = SETS + ["userFragment." + f for f in ("roles", "inheritedRoles", "inheritedPrivileges", "inheritedPrivileges.*.actions")]
 case("rolesInfo", "all with the built-in ones", *BASE, {"rolesInfo": 1, "showBuiltinRoles": True}, sets=SETS + ["roles"])
 case("rolesInfo", "all of admin", {"rolesInfo": ["__system", "root"], "$db": "admin", "showPrivileges": False})

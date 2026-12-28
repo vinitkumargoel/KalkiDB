@@ -1,7 +1,7 @@
 """Reading and writing: every option of find, insert, update, delete, findAndModify, count, distinct, aggregate, getMore,
 killCursors, bulkWrite, mapReduce and explain, with their edges, their errors and what happens to the documents."""
 import datetime
-from bson import Binary, Code, Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex, Timestamp
+from bson import Binary, Code, Decimal128, Int64, MinKey, ObjectId, Regex, Timestamp
 from lib import Ref
 
 A = "Reading and writing"

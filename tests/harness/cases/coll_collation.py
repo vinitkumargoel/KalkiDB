@@ -1,6 +1,6 @@
 """Collation: the order of every language MongoDB knows, each option, the default of a collection, and random strings."""
 import itertools, random
-from bson import Code, Decimal128, Int64, Regex
+from bson import Regex
 
 A = "Collection types, validation and collation"
 CASES = []

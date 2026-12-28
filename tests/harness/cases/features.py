@@ -1,10 +1,11 @@
 """MongoDB's features one by one: at least one case for each. They share servers of their own, because some change settings of the whole server.
 A case is a function of a Server; F, Q, E, U and the others make them."""
-import collections, datetime, functools, hashlib, json, math, re, socket, struct, threading, time, uuid, zlib
+import collections, datetime, hashlib, json, re, socket, struct, threading, time, uuid, zlib
 import bson, gridfs, pymongo
-from bson import Binary, Code, DBRef, Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex, Timestamp, json_util
+from bson import Binary, Code, Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex, Timestamp, json_util
 from bson.raw_bson import RawBSONDocument
-from pymongo.errors import AutoReconnect, NetworkTimeout, PyMongoError
+from pymongo.errors import AutoReconnect, PyMongoError
+import lib
 from lib import code_of, tool
 
 D = lambda *a: datetime.datetime(*a)
@@ -36,13 +37,12 @@ DATA = {
 
 class Server:
     """One server a probe runs on. new() makes a fresh collection, named the same on both servers."""
-    def __init__(self, port, data=True, **opts):
+    def __init__(self, port):
         self.port, self.n = port, 0
-        self.c = self.client(**opts)
+        self.c = self.client()
         self.wipe()
         self.db, self.work = self.c.parity_data, self.c.parity_work
-        if data:
-            for k, docs in DATA.items(): self.db[k].insert_many(docs)
+        for k, docs in DATA.items(): self.db[k].insert_many(docs)
     def client(self, **opts): return pymongo.MongoClient("127.0.0.1", self.port, **{"directConnection": True, "serverSelectionTimeoutMS": 5000, "socketTimeoutMS": 60000, "tz_aware": False, **opts})
     def wipe(self):
         for n in self.c.list_database_names():
@@ -56,15 +56,6 @@ class Server:
     def all(self, t): return list(t.find().sort("_id", 1))
     def adm(self, *a, **k): return self.c.admin.command(*a, **k)
 
-def norm(v):
-    """A value as text that keeps types and field order, without a double's last digits."""
-    if isinstance(v, RawBSONDocument): return v.raw.hex()
-    if isinstance(v, float) and math.isfinite(v): return "%r~" % float("%.13g" % v)
-    if isinstance(v, dict): return "{" + ", ".join(f"{k}: {norm(x)}" for k, x in v.items() if k not in ("$clusterTime", "operationTime")) + "}"
-    if isinstance(v, (list, tuple)): return "[" + ", ".join(map(norm, v)) + "]"
-    if isinstance(v, set): return norm(sorted(v, key=str))
-    try: return json_util.dumps(v, json_options=json_util.CANONICAL_JSON_OPTIONS)
-    except TypeError: return f"({type(v).__name__})"
 def pick(d, *keys): return {k: d.get(k, "(missing)") for k in keys}
 def kinds(d, *keys): return {k: type(d[k]).__name__.replace("Int64", "int") if k in d else "(missing)" for k in keys}
 def caught(f):
@@ -88,7 +79,7 @@ def ids(f, coll="items", **k): return lambda s: [d["_id"] for d in s.db[coll].fi
 def Q(name, *filters, coll="items"):
     for f in filters: F(name, (short(f), ids(f, coll)))
 def agg(pipe, coll="orders", **k): return lambda s: list(s.db[coll].aggregate(pipe, **k))
-def by_id(pipe, coll="orders", **k): return lambda s: sorted(s.db[coll].aggregate(pipe, **k), key=lambda d: norm(d["_id"]))
+def by_id(pipe, coll="orders", **k): return lambda s: sorted(s.db[coll].aggregate(pipe, **k), key=lambda d: lib.text(d["_id"]))
 def E(name, *exprs):
     """An expression on two full documents, and on one without fields."""
     for e in exprs:

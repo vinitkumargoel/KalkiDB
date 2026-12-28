@@ -1,6 +1,6 @@
 """Wildcard, compound wildcard, text, 2dsphere and 2d indexes. Every query that a full scan can answer too is asked both ways."""
-import datetime, itertools, random
-from bson import Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex
+import itertools, random
+from bson import Decimal128, MinKey, Regex
 
 A = "Index types and options"
 CASES = []
@@ -92,7 +92,6 @@ R = random.Random(9)
 PTS = [{"_id": i, "g": pt(round(R.uniform(-180, 180), 4), round(R.uniform(-89, 89), 4)), "k": i % 4} for i in range(150)] + [{"_id": 150 + i, "g": pt(round(2.35 + R.gauss(0, .2), 5), round(48.85 + R.gauss(0, .1), 5)), "k": i % 4} for i in range(100)]
 SHAPES = [{"_id": 1, "g": pt(0, 0)}, {"_id": 2, "g": pt(180, 0)}, {"_id": 3, "g": pt(-180, 0)}, {"_id": 4, "g": pt(0, 90)}, {"_id": 5, "g": pt(77, -90)}, {"_id": 6, "g": [5, 5]}, {"_id": 7, "g": {"lng": 6, "lat": 6}}, {"_id": 8, "g": {"type": "LineString", "coordinates": [[0, 0], [10, 10]]}}, {"_id": 9, "g": poly(box(1, 1, 9, 9))}, {"_id": 10, "g": poly(box(1, 1, 9, 9), box(3, 3, 7, 7))}, {"_id": 11, "g": {"type": "MultiPoint", "coordinates": [[2, 2], [50, 50]]}},
           {"_id": 12, "g": {"type": "MultiLineString", "coordinates": [[[0, 5], [10, 5]], [[40, 40], [41, 41]]]}}, {"_id": 13, "g": {"type": "MultiPolygon", "coordinates": [[box(20, 20, 30, 30)], [box(5, -5, 6, 5)]]}}, {"_id": 14, "g": {"type": "GeometryCollection", "geometries": [pt(4, 4), {"type": "LineString", "coordinates": [[60, 0], [70, 0]]}]}}, {"_id": 15, "g": poly(box(170, -10, 179, 10))}, {"_id": 16}, {"_id": 17, "g": None}, {"_id": 19, "g": poly([(175, -5), (-175, -5), (-175, 5), (175, 5), (175, -5)])}]
-SHAPES = [{**d, "g": {**d["g"], "coordinates": [[list(map(list, r)) if isinstance(r[0], (tuple, list)) else r for r in p] for p in d["g"]["coordinates"]]} if isinstance(d.get("g"), dict) and d["g"].get("type") == "MultiPolygon" else d.get("g")} if "g" in d else d for d in SHAPES]
 AREAS = {"small box": poly(box(2, 2, 6, 6)), "box with a hole": poly(box(0, 0, 10, 10), box(3, 3, 7, 7)), "touching a corner": poly(box(9, 9, 12, 12)), "around the pole": poly([(0, 80), (90, 80), (180, 80), (-90, 80), (0, 80)]), "over the date line": poly([(170, -20), (-170, -20), (-170, 20), (170, 20), (170, -20)]), "several": {"type": "MultiPolygon", "coordinates": [[[list(p) for p in box(-1, -1, 1, 1)]], [[list(p) for p in box(39, 39, 42, 42)]]]}, "Paris": poly(box(2.2, 48.8, 2.5, 48.9))}
 for nm, g in AREAS.items():
     for dn, docs in (("points", PTS), ("shapes", SHAPES)):
