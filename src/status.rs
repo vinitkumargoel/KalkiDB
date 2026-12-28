@@ -7,6 +7,7 @@ use crate::exec::now_ms;
 use crate::rights::On;
 use crate::server;
 use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::*};
 
@@ -173,14 +174,14 @@ pub fn note_api(app: &str, api: u8) {
 /// What waits at a port for the server to accept it.
 fn waiting(port: u16) -> i64 {
     let end = format!(":{port:04X}");
-    let all = ["/proc/net/tcp", "/proc/net/tcp6"].map(|f| std::fs::read_to_string(f).unwrap_or_default()).concat();
-    // the local address, the other end, the state (0A: listening), and the queues
-    let queue = |l: &str| {
+    // The local address, the other end, the state (0A: listening), and the queues. The kernel lists those that listen before all
+    // others, which can be many thousands.
+    let queue = |l: String| {
         let f: Vec<&str> = l.split_ascii_whitespace().take(5).collect();
-        let listens = f.len() == 5 && f[1].ends_with(&end) && f[3] == "0A";
-        listens.then(|| f[4].split_once(':').and_then(|q| i64::from_str_radix(q.1, 16).ok()))?
+        (f.len() == 5 && f[3] == "0A").then(|| if f[1].ends_with(&end) { f[4].split_once(':').and_then(|q| i64::from_str_radix(q.1, 16).ok()).unwrap_or(0) } else { 0 })
     };
-    all.lines().filter_map(queue).sum()
+    let all = ["/proc/net/tcp", "/proc/net/tcp6"].into_iter().filter_map(|f| std::fs::File::open(f).ok());
+    all.map(|f| BufReader::new(f).lines().skip(1).map_while(|l| queue(l.ok()?)).sum::<i64>()).sum()
 }
 pub fn note(e: Event, n: u64) {
     EVENTS[e as usize].fetch_add(n, Relaxed);
@@ -612,4 +613,19 @@ pub fn conn_pool_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.doc("replicaSets", EMPTY);
     _ = cx;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{TcpListener, TcpStream};
+    #[test]
+    fn who_waits_at_a_port() {
+        let [busy, l] = [0, 0].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+        let port = l.local_addr().unwrap().port();
+        // connections that were accepted don't count, wherever the kernel lists them
+        let _met: Vec<_> = [&busy, &l].iter().map(|l| (TcpStream::connect(l.local_addr().unwrap()).unwrap(), l.accept().unwrap())).collect();
+        assert_eq!(super::waiting(port), 0);
+        let _wait = [0, 0].map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap());
+        assert_eq!(super::waiting(port), 2);
+    }
 }

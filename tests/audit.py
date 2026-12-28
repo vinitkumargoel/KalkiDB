@@ -380,6 +380,9 @@ def set_():
         check(got == ids[at + 1:], f"resumed after event {at}")
     log = c.local["oplog.rs"]; stamps = lambda q, way=1: [x["ts"] for x in log.find(q, {"ts": 1}).sort("$natural", way)]; every = stamps({})
     check(all(stamps({"ts": {"$gt": t}}) == every[i + 1:] for i, t in enumerate(every)), "the log after each of its entries"); check(stamps({}, -1) == every[::-1], "the log backwards")
+    for i in range(400): d.e.insert_one({"i": i})
+    whole = list(log.find())[::-1]
+    for n in 1, 2, 17, 18, 273, 274, 500: check(list(log.find().sort("$natural", -1).limit(n)) == whole[:n], f"the last {n} entries of the log")
     # numbers of other types, and too large ones
     for x in 1, None, True, "x": answer(lambda: c.admin.command({"replSetHeartbeat": "r", "fromId": 0, "term": 0, "electionTime": Timestamp(1, 1), "electionDate": x}))
     for x in {"replSetStepDown": 2**62, "force": True}, {"replSetStepDown": 2**63 - 1, "force": True}: check(answer(lambda: c.admin.command(x)) == 2, x)

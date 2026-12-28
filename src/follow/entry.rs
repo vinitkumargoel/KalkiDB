@@ -197,6 +197,8 @@ pub struct Oplog {
     pub tail: bool,
     /// Newest first: the ranges of optimes still to come, last first.
     back: Option<Vec<(u64, u64)>>,
+    /// How many groups of records to read next then. It grows, as most who read backwards only want the last entry.
+    few: usize,
 }
 /// The optimes that a filter on the oplog lets through at most: after the first, up to the second.
 fn range(filter: &[u8]) -> (u64, u64) {
@@ -246,12 +248,27 @@ impl Oplog {
             }
             v
         });
-        Ok(Oplog { r, upto, tail, back })
+        Ok(Oplog { r, upto, tail, back, few: 1 })
     }
     fn fill(&mut self, env: &mut Env, out: &mut Vec<u8>) -> Res<Step> {
         if let Some(v) = &mut self.back {
-            let Some((from, to)) = v.pop() else { return Ok(Step::End) };
-            let mut r = if from <= env.db.log.floor().1 { Reader::oldest(env.db) } else { Reader::after(env.db, from)? };
+            let Some((mut from, to)) = v.pop() else { return Ok(Step::End) };
+            let start = |from| if from <= env.db.log.floor().1 { Ok(Reader::oldest(env.db)) } else { Reader::after(env.db, from) };
+            let mut r = start(from)?;
+            if self.few < 5000 {
+                // where the groups end is quick to find, but not what stands in them
+                let mut ends = vec![];
+                r.read(env.db, to, &mut |log, group| {
+                    ends.extend(group.last().and_then(|a| log.rec(a.off).stamp()).map(|s| s.ts));
+                    true
+                })?;
+                if let Some(i) = ends.len().checked_sub(self.few + 1) {
+                    v.push((from, ends[i]));
+                    from = ends[i];
+                }
+                self.few *= 16;
+                r = start(from)?;
+            }
             let docs = r.some(env.db, to, usize::MAX)?;
             docs.iter().rev().for_each(|d| out.extend_from_slice(d));
             return Ok(if v.is_empty() { Step::End } else { Step::More });
