@@ -1223,6 +1223,47 @@ fn sorts(stages: &[Stage]) -> bool {
     let takes = |s: &Stage| matches!(s, Stage::Sort(_) | Stage::Group(..) | Stage::Count(_) | Stage::Window { .. } | Stage::Sample(_));
     stages.iter().position(takes).is_some_and(|i| matches!(stages[i], Stage::Sort(_)) && !(1..10_000).contains(&most(&stages[i + 1..])))
 }
+/// The last row of a page that is looked for in an index, and how many documents that are not on it may be looked at for that.
+const MOST: usize = 10_000;
+/// A page of which an index can give the rows: their order, how many of the first documents in it are needed for as many results as
+/// the $limit lets through, and the place of the $sort that is not needed then.
+type Page = (SortSpec, usize, Option<usize>);
+/// The page that a $setWindowFields and a $limit want, or a $limit behind joins that add to each document and drop none. None: maybe
+/// all documents are needed, or something could fail in one that is not on the page.
+fn page(stages: &[Stage]) -> Option<Page> {
+    if let Some((at, by)) = crate::optimize::order_after_first(stages) {
+        return Some((by.clone(), most(&stages[at + 1..]), Some(at))).filter(|p| (1..=MOST).contains(&p.1));
+    }
+    let (few, rest) = if let [Stage::Project(p), rest @ ..] = stages { (Some(p), rest) } else { (None, stages) };
+    let [Stage::Window { by, sort, out }, rest @ ..] = rest else { return None };
+    let mut order = match by {
+        Ex::Const(_) => vec![],
+        Ex::Path(None, p) => vec![(Path { s: p.iter().map(|s| std::str::from_utf8(s).ok()).collect::<Option<Vec<_>>>()?.join("."), segs: p.clone() }, false)],
+        _ => return None,
+    };
+    order.extend(sort.iter().cloned());
+    let plain = |p: &Path| !p.s.is_empty() && !p.s.starts_with('\0') && !p.segs.iter().any(|s| crate::query::seg_index(s).is_some()) && few.is_none_or(|f| f.safe() && f.keeps(&p.s));
+    let twice = |i: usize| order[..i].iter().any(|x| x.0.s == order[i].0.s);
+    if sort.is_empty() || !order.iter().all(|x| plain(&x.0)) || (1..order.len()).any(twice) {
+        return None;
+    }
+    let ahead = out.iter().map(|w| w.ahead()).try_fold(0, |a, b| Some(a.max(b?)))?;
+    let n = Some(most(rest)).filter(|n| *n > 0)?.saturating_add(ahead);
+    (n <= MOST).then_some((order, n, None))
+}
+/// Does it take long to plan a filter, so that it should not be done again in vain?
+fn lengthy(m: &M) -> bool {
+    let n = std::cell::Cell::new(0);
+    m.any(&|m| {
+        n.set(n.get() + if let M::Path(_, P::In(v, _)) = m { 1 + v.len() / 20 } else { 1 });
+        n.get() > 60
+    })
+}
+/// Has no document of the collection an array on these paths, as some index surely tells?
+fn no_arrays(c: &crate::store::Coll, by: &SortSpec) -> Res<bool> {
+    let has = |i: &crate::index::Index| by.iter().all(|(p, _)| i.def.key.iter().any(|k| k.0.s == p.s));
+    Ok(c.look()?.ready().any(|i| matches!(i.def.kind, crate::spec::Kind::Plain) && !i.def.sparse && i.def.partial.is_none() && !i.multikey && has(i)))
+}
 /// The key a document has among others in a sort.
 pub fn order_key(doc: &[u8], by: &[(Path, bool)], k: &mut Vec<u8>) -> Res<()> {
     match by {
@@ -1682,6 +1723,38 @@ impl Agg {
         } else {
             // what an index alone answers has null for missing fields, as in MongoDB
             q.nulls = true;
+        }
+        // The rows of a page out of an index. Whatever is not certain goes the way of all other pipelines: also when two rows are equal
+        // in that order, as which one comes first depends on all documents then, or when the filter leaves too many out.
+        if known.is_none()
+            && (env.run.on_disk && env.run.view.is_none() && q.sort.is_empty() && (q.skip, q.limit, q.asks) == (0, 0, 0))
+            && let Some((order, n, sort)) = page(&stages)
+            && !q.filter.has_expr()
+            && !lengthy(&q.filter)
+            // an array is an error in a $setWindowFields, also in a document that nobody sees
+            && (sort.is_some() || no_arrays(&c, &order)?)
+            && !held_by_index(&c, q.fields.clone())?
+            && crate::exec::in_order(&c, &q, &order, env.run)?
+        {
+            let (keys, docs, sorts, plan) = (env.run.keys, env.run.docs, env.run.sorts, env.run.plan.clone());
+            let first = Query { filter: q.filter.clone(), sort: order, limit: n as i64 + 1, hint: q.hint.clone(), ..Default::default() };
+            let mut cu = Cursor::open(env.db, c.clone(), first, env.run)?;
+            let (mut rows, mut last, mut apart) = (vec![], None, true);
+            let order = cu.q.sort.clone();
+            let all = cu.within(env.db, env.run, 2 * (n + MOST) as u64, &mut |_, d| {
+                let mut k = vec![];
+                sort_key(d, &order, &mut k)?;
+                apart = last.as_ref() != Some(&k) && rows.len() + d.len() <= MAX_DOC;
+                rows.extend_from_slice(d);
+                last = Some(k);
+                Ok(apart)
+            })?;
+            if all && apart && (sort.is_some() || no_arrays(&c, &order)?) {
+                sort.map(|at| stages.remove(at));
+                (a.input, a.pipe, a.cursor) = (rows, Pipe::new(stages), Some(cu));
+                return Ok(a);
+            }
+            (env.run.keys, env.run.docs, env.run.sorts, env.run.plan) = (keys, docs, sorts, plan);
         }
         let newest = if known.is_none() && first_only(&q, &stages, held_by_index(&c, q.fields.clone())?) { Newest::of(&c, &q, env.run)? } else { None };
         let newest = newest.map(|n| (n, stages.clone()));

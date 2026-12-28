@@ -92,6 +92,30 @@ pub fn order_after_joins(v: &[Stage]) -> Option<(usize, &SortSpec)> {
     }
     joined.then_some((at, by))
 }
+/// The same for $lookups with a $set behind them that takes one of what they found, which never drop a document.
+pub fn order_after_first(v: &[Stage]) -> Option<(usize, &SortSpec)> {
+    let at = v.iter().position(|s| matches!(s, Stage::Sort(_)))?;
+    let Stage::Sort(by) = &v[at] else { return None };
+    let free = |i: usize| match &v[i] {
+        Stage::Lookup(l) => passes_lookup(by, l),
+        Stage::Project(p) => p.sound(&|e| takes_one(e, &v[..i])) && by.iter().all(|(k, _)| p.keeps(&k.s)),
+        _ => false,
+    };
+    // two arrays cannot be sorted by; an _id is none
+    let single = by.iter().filter(|(p, _)| p.s != "_id").count() <= 1;
+    (single && matches!(v[0], Stage::Lookup(_)) && (0..at).all(free)).then_some((at, by))
+}
+/// Does it take one item out of what one of the $lookups at the end of these stages adds? That is an array always.
+fn takes_one(e: &Ex, before: &[Stage]) -> bool {
+    let Ex::Call(f) = e else { return false };
+    let Some(Ex::Path(None, p)) = f.args.first() else { return false };
+    let mut joins = before.iter().rev().map_while(|s| if let Stage::Lookup(l) = s { Some(l) } else { None });
+    p.len() == 1 && joins.any(|l| l.to.segs == *p) && match f.name() {
+        "$first" | "$last" => f.args.len() == 1,
+        "$arrayElemAt" => matches!(&f.args[1..], [Ex::Const(v)] if v.t == I32),
+        _ => false,
+    }
+}
 fn passes_lookup(by: &SortSpec, l: &Lookup) -> bool {
     l.far.is_none() && sound(l) && !by.iter().any(|(p, _)| p.s.starts_with('\0') || head(&p.s) == head(&l.to.s))
 }

@@ -57,6 +57,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/pipeorder.py` | random pipelines must answer the same when their stages may not change places |
 | `tests/joins.py` | the same as `tests/lookup.py`, and inner pipelines that find the same for every document, in views, transactions and snapshots, and always with the newest writes. `tests/joinstate.py` changes everything that such a pipeline reads between the batches |
 | `tests/lookup.py` | random joins must find with their temporary table what going through the collection finds, also beside writes |
+| `tests/windowpage.py` | `$setWindowFields` with a `$limit`, of which an index gives the first rows, and pages of rows that take one of what a `$lookup` found: they must give what they give when all documents are read, errors too, and read few |
 | `tests/joinpage.py` | "the newest orders with their customers": a `$sort` and `$limit` behind joins must give the same rows, in the same order and with the same errors, whether or not they go first |
 | `tests/spill.py` | sorts too large for memory must answer what Python's sort does, groups too large for it what they answer without the disk, and leave nothing on disk |
 | `tests/newest.py` | the newest document, or the lowest and highest value, of each group: reports that pass over most of an index must answer what a scan and a sort of all documents answer, with values of every type, and beside writers that add and remove the newest ones |
