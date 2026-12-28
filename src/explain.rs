@@ -14,6 +14,7 @@ use crate::rights::On;
 use crate::state;
 use crate::store::{Coll, id_key};
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 // ---- filters ----
 
@@ -115,19 +116,22 @@ impl Part {
             Part::Test(path, _, op @ ("$eq" | "$regex"), t, _) => (*op == "$regex" || *t != ARRAY).then(|| path.clone()),
             _ => None,
         };
+        // gathered in one pass, as there may be very many fields; each $in stands where its field came first
+        let mut same: HashMap<String, Vec<V>> = HashMap::new();
+        for p in &all {
+            if let (Some(path), Part::Test(_, _, _, t, v)) = (eq(p), p) {
+                same.entry(path).or_default().push(V::new(*t, v));
+            }
+        }
         let mut out: Vec<Part> = vec![];
-        let mut done: Vec<String> = vec![];
         for p in &all {
             let Some(path) = eq(p) else {
                 out.push(p.clone());
                 continue;
             };
-            if done.contains(&path) {
-                continue;
+            if let Some(same) = same.remove(&path) {
+                out.push(if same.len() > 1 { Part::among(&path, same.iter().map(|v| v.el())) } else { p.clone() });
             }
-            let same: Vec<V> = all.iter().filter(|x| eq(x).as_ref() == Some(&path)).filter_map(|x| if let Part::Test(_, _, _, t, v) = x { Some(V::new(*t, v)) } else { None }).collect();
-            out.push(if same.len() > 1 { Part::among(&path, same.iter().map(|v| v.el())) } else { p.clone() });
-            done.push(path);
         }
         out
     }
