@@ -768,7 +768,7 @@ impl<'a> R<'a, '_> {
             }
             let body = self.body(&r, &without, |o| {
                 if q.limit > 0 {
-                    o.i64("limit", q.limit + q.skip);
+                    o.i64("limit", q.limit.saturating_add(q.skip));
                 }
                 put_asks(o, asks);
                 if late
