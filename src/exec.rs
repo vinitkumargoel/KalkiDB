@@ -854,7 +854,7 @@ impl Scan {
                             let doc = log.rec(off).data;
                             let hit = if exact { just.check(doc)? } else { just.matches(doc) };
                             work::check()?;
-                            if self.seen.is_some() {
+                            if ix.multikey && self.seen.is_some() {
                                 self.read.note(rid, doc);
                             }
                             let go = !hit || self.seen.as_mut().is_some_and(|s| !s.insert(rid)) || f(rid, doc, run)?;
@@ -1012,7 +1012,7 @@ impl Scan {
                             run.docs += 1;
                             let doc = d.doc(log, rid).unwrap();
                             go = give(rid, doc, run, &mut self.seen, Some((ix, &buf[..buf.len() - 4])))?;
-                            if self.seen.is_some() {
+                            if ix.multikey && self.seen.is_some() {
                                 self.read.note(rid, doc);
                             }
                         }
