@@ -79,6 +79,11 @@ pub struct Scan {
     pub(super) ahead: usize,
     /// How often that has been done for the next one.
     pub(super) tries: u8,
+    /// The fields whose columns tell which documents can't match, in a scan that has them.
+    pub(super) picks: Option<Vec<String>>,
+    pub(super) picked: Picked,
+    /// Where it was before these.
+    before: At,
 }
 /// So often a document is asked for before it is read from the disk with the collection locked, should it leave memory again at once.
 pub const TRIES: u8 = 3;
@@ -138,7 +143,40 @@ impl Pass {
         *self = Pass { on: false, missed: 0, after: (self.after * 2).min(1024) };
     }
 }
+/// Records that the columns say may match, up to where the scan has got.
+#[derive(Default)]
+pub(super) struct Picked {
+    /// Each with the number of documents up to it.
+    pub(super) list: Vec<(u32, u32)>,
+    /// How many of them were looked at, and how many documents have been passed until then.
+    at: usize,
+    passed: u32,
+    /// All documents in this part.
+    docs: u32,
+    /// How often the next part is twice as long: whoever wants few documents should not have to wait for a long one.
+    more: u8,
+    /// What is known of the filter.
+    pub(super) told: cols::Told,
+}
+impl Picked {
+    pub(super) fn pass(&mut self, docs: u32, run: &mut Run) {
+        run.docs += (docs - self.passed) as u64;
+        self.passed = docs;
+    }
+}
 impl Scan {
+    /// Forgets which records the columns have named, before the client is waited for: that may take long, and there may be many such cursors.
+    pub(super) fn settle(&mut self) {
+        if self.picked.at < self.picked.list.len() {
+            self.at = match self.picked.at.checked_sub(1) {
+                Some(n) => At { begun: true, rid: self.picked.list[n].0, ..At::default() },
+                None => std::mem::take(&mut self.before),
+            };
+        }
+        // what is known of the filter stays
+        let told = std::mem::take(&mut self.picked.told);
+        self.picked = Picked { told, ..Picked::default() };
+    }
     pub(super) fn new(a: Access, q: &Query) -> Scan {
         let seen = match &a {
             Access::Or(_) | Access::Index { dedup: true, .. } => Some(HashSet::new()),
@@ -146,7 +184,7 @@ impl Scan {
         };
         let access = if let Access::Or(v) = a { v } else { vec![a] };
         let fields = q.fields.as_ref().filter(|_| q.nulls && !q.keys && q.asks == 0).map(|f| f.iter().chain(q.sort.iter().map(|s| &s.0.s)).cloned().collect());
-        Scan { past: Past::default(), access, fields, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), end: usize::MAX, named: q.hint.is_some(), bounded: q.bounds.is_some(), hits: None, asked: Asked::default(), most: CHUNK, ahead: if q.limit > 0 { q.limit.saturating_add(q.skip).min(4) as usize } else { 4 }, tries: 0, leap: None, pass: Pass::default(), best: if q.limit > 0 && q.sort.first().is_some_and(|s| s.0.s == "\0textScore") { q.limit.saturating_add(q.skip) as usize } else { 0 } }
+        Scan { past: Past::default(), access, fields, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), end: usize::MAX, named: q.hint.is_some(), bounded: q.bounds.is_some(), hits: None, asked: Asked::default(), most: CHUNK, ahead: if q.limit > 0 { q.limit.saturating_add(q.skip).min(4) as usize } else { 4 }, tries: 0, picks: None, picked: Picked::default(), before: At::default(), leap: None, pass: Pass::default(), best: if q.limit > 0 && q.sort.first().is_some_and(|s| s.0.s == "\0textScore") { q.limit.saturating_add(q.skip) as usize } else { 0 } }
     }
     /// Is the first of these records not in memory? Then the next ones are asked for with it, and the scan has to let go of its lock.
     pub(super) fn lacks(ahead: &mut usize, tries: &mut u8, d: &Data, log: &Log, rids: impl Iterator<Item = u32>, run: &mut Run) -> bool {
@@ -417,6 +455,61 @@ impl Scan {
                             return Ok(false);
                         }
                     }
+                }
+                Access::Scan { back } if !d.ids.up && !self.tail && (self.picks.is_some() || self.picked.at < self.picked.list.len()) => {
+                    // at.rid is the last record of the part that was looked at in the columns
+                    let p = &mut self.picked;
+                    if let Some(&(rid, docs)) = p.list.get(p.at) {
+                        if Scan::lacks(&mut self.ahead, &mut self.tries, d, log, p.list[p.at..].iter().map(|x| x.0), run) {
+                            return Ok(true);
+                        }
+                        p.at += 1;
+                        left -= per;
+                        if let Some(o) = p.list.get(p.at + 8).and_then(|r| d.ids.off(r.0)) {
+                            log.soon(o);
+                        }
+                        p.pass(docs, run);
+                        if let Some(doc) = d.doc(log, rid) && !give(rid, doc, run, &mut self.seen, None)? {
+                            return Ok(false);
+                        }
+                        continue;
+                    }
+                    // those after the last that may match
+                    p.pass(p.docs, run);
+                    let (ids, end) = (&d.ids, d.ids.len().min(self.end));
+                    let rest = match (at.begun, *back) {
+                        (false, true) => 0..end,
+                        (true, true) => 0..ids.place(at.rid).min(end),
+                        (false, false) => 0..end,
+                        (true, false) => (ids.place(at.rid) + 1).min(end)..end,
+                    };
+                    if rest.is_empty() {
+                        self.branch += 1;
+                        *at = At::default();
+                        continue;
+                    }
+                    let most = (cols::REGION / 64 << p.more).min(cols::REGION);
+                    p.more = (p.more + 1).min(6);
+                    let part = if *back { rest.end.saturating_sub(most).max(rest.start)..rest.end } else { rest.start..rest.end.min(rest.start + most) };
+                    let names: Vec<&str> = self.picks.iter().flatten().map(|p| &p[..]).collect();
+                    let view = d.cols.view(d, log, &names);
+                    let Some(pick) = view.as_ref().map(|s| Pick::new(s, d, log, m, &mut p.told)).transpose()?.flatten().filter(|p| p.rows() >= part.end) else {
+                        if view.is_some() && p.told.more {
+                            return Ok(true);
+                        }
+                        self.picks = None;
+                        continue;
+                    };
+                    p.list.clear();
+                    (p.at, p.passed, p.docs) = (0, 0, 0);
+                    p.docs = pick.maybe(part.start, part.end, &mut p.list)?;
+                    if *back {
+                        p.list.reverse();
+                        p.list.iter_mut().for_each(|x| x.1 = p.docs - x.1 + 1);
+                    }
+                    self.before = std::mem::take(at);
+                    (at.begun, at.rid) = (true, ids.at(if *back { part.start } else { part.end - 1 } as i64));
+                    left -= CHUNK / 4;
                 }
                 Access::Scan { back } if !d.ids.up && !self.tail => {
                     // at.rid is the record looked at last

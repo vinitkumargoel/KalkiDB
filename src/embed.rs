@@ -149,6 +149,7 @@ extern "C" fn child() {
     crate::server::forked();
     crate::status::forked();
     crate::waits::forked();
+    crate::cols::forked();
     crate::work::forked();
     crate::zone::forked();
 }

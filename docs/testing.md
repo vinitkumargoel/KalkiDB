@@ -65,6 +65,9 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/spill.py` | sorts too large for memory must answer what Python's sort does, groups too large for it what they answer without the disk, and leave nothing on disk |
 | `tests/widedocs.py` | random reports over documents with hundreds of fields must answer the same as over documents that only have the fields that are read, errors too |
 | `tests/parallel.py` | random pipelines read by several threads must answer, to the byte, what one thread does, also beside writers |
+| `tests/columns.py` | two servers get the same writes, one of them without [columns](columns.md): random filters, counts, sorts, groups and distinct values must give the same to the byte, also beside writers |
+| `tests/columnrules.py` | when columns are made and dropped, that writers don't wait for them, and that answers stay right beside writers, index builds, time limits and too little memory. For a build without `tiny-segments` |
+| `tests/columnspeed.py` | 951 combinations of filter and query must not take longer with columns than without, alone and beside writers. For a release build, on a machine that does nothing else |
 | `tests/shares.py` | many large sorts and groups at once with little memory must all get their answers, also when the indexes have taken what they may |
 | `tests/oplogdiff.py` | random updates must be told in the oplog as MongoDB tells them |
 | `tests/nextpage.py` | the next page of a sorted list, `{$or: [{a: {$gt: x}}, {a: x, _id: {$gt: y}}]}` with random branches, indexes and values of every type: the answer must be a scan's, also in transactions and beside writers, and a page far from the start must read no more than the first |
@@ -93,6 +96,7 @@ python3 tests/sweep.py target/debug/kalkidb target/sweep.so 21000
 ```
 
 A build with `tiny-segments` also says of one document in 16 that it is not in memory, so that all tests try what happens while the disk is read.
+`tests/limits.py`, `tests/audit.py`, `tests/attack.py` and the 16 MB cases of the harness need a build without it: its segments are too small for large documents.
 Its members keep their questions for records open ([how](replication.md#replication)) however near they are to each other, which others only do from a millisecond on.
 
 It prints each failure that broke a promise in a form that repeats it alone. `new` is the situation it happened in:
@@ -100,6 +104,25 @@ It prints each failure that broke a promise in a form that repeats it alone. `ne
 ```bash
 ONLY="fsync directory:6:5:1" python3 tests/sweep.py target/debug/kalkidb target/sweep.so 21000 new
 ```
+
+## The last run with columns
+
+[Columns](columns.md) came after the full run below. These ran on 28 December 2026 on the version that has them, on the same kind of machine:
+
+| Test | Result |
+| --- | --- |
+| Every feature against MongoDB 9.0.9 | 14,424 of 14,481 cases give the same answer. In up to four of the others MongoDB's own answer changes from run to run |
+| Random queries with and without columns, one or several threads, beside writers | 30,960 queries and 9,360 pipelines, no difference |
+| Rules of the columns | 25 of 25 |
+| Combinations of filter and query that columns make slower | 0 of 951, alone and beside writers |
+| Kills and power cuts of one server | 38 kills, 67 power cuts and 13 stops: no confirmed write lost |
+| Failing system calls, damaged files | 40 rounds each, nothing confirmed lost |
+| Limits, audit, attacks | no check failed |
+| Data of all older versions | read without a difference |
+| Killed, cut off, frozen, out of disk | all 126 tests of sets and clusters pass. In two of them a session's snapshot was refused once as too old after members restarted, as in the run below; nothing was lost |
+| Unit tests | 197 of 197 |
+
+Not repeated since: DocumentDB's tests and the grid of rights.
 
 ## The last full run
 

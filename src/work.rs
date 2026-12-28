@@ -381,6 +381,14 @@ pub fn stop(code: i32) {
         STOP.set(code);
     }
 }
+/// Was a regular expression just given up? Then the command goes on as if it had not been tried.
+pub fn forgive_regex() -> bool {
+    let it = STOP.get() == REGEX_LIMIT;
+    if it {
+        STOP.set(0);
+    }
+    it
+}
 #[inline]
 pub fn check() -> Res<()> {
     if STOP.get() == 0 { Ok(()) } else { stopped() }
@@ -564,6 +572,12 @@ fn measure() {
     }
     SCARCE.store(scarce(), Relaxed);
 }
+/// Looks again whether memory is still scarce: maybe nobody takes any now.
+pub fn relief() {
+    if scarce() {
+        SCARCE.store(own() + machine() / 8 > machine(), Relaxed);
+    }
+}
 /// The least that this process's control group or one above it allows, such as a systemd service's.
 fn limit() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
@@ -636,9 +650,13 @@ pub fn indexed() -> (u64, u64) {
     };
     (INDEXED.load(Relaxed) as u64, most)
 }
-/// Memory that indexes do not take yet.
+/// Memory that neither indexes nor columns take yet.
 pub fn spare() -> usize {
-    machine().saturating_sub(indexed().0) as usize
+    machine().saturating_sub(indexed().0 + crate::cols::used()) as usize
+}
+/// Has the process nearly all of the memory it may have?
+pub fn scarce() -> bool {
+    SCARCE.load(Relaxed)
 }
 #[inline]
 pub fn crowded() -> bool {

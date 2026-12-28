@@ -270,6 +270,10 @@ impl Server {
             crate::unread::tidy();
             crate::spare::tidy();
             crate::recent::tick(self);
+            work::relief();
+            if let Ok(all) = self.db.catalog().map(|c| c.colls.values().cloned().collect::<Vec<_>>()) {
+                all.iter().filter_map(|c| c.look().ok()).for_each(|d| d.cols.rest());
+            }
             let (n, most) = work::indexed();
             if n > most / 10 * 9 && full.is_none_or(|t| t.elapsed().as_secs() >= 600) {
                 full = Some(Instant::now());
@@ -2235,8 +2239,8 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
     };
     let fits = || if size.get() > MAX_DOC { err(17217, "distinct too big, 16mb cap") } else { Ok(true) };
-    let mut take = |d: &[u8]| {
-        exec::values(&El { t: DOC, key: b"", v: d }, &path.segs, &mut |v| {
+    let mut take = |v: &El, segs: &[Box<[u8]>]| {
+        exec::values(v, segs, &mut |v| {
             if v.t != MISSING {
                 add(v);
             }
@@ -2245,7 +2249,7 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     };
     let (view, series) = coll.as_ref().map_or((false, false), |c| (c.is_view(), c.series));
     if view {
-        through(cx, q.filter, &mut |d| take(d))?;
+        through(cx, q.filter, &mut |d| take(&El { t: DOC, key: b"", v: d }, &path.segs))?;
     } else if let Some(c) = coll {
         let mut cu = Cursor::open(&cx.srv.db, c.clone(), q, &mut cx.run)?;
         match crate::distinct::leap(&c, &cu.plan, &cu.q.filter, key, &mut cx.run)? {
@@ -2253,10 +2257,14 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 add(v);
                 fits()
             })?,
-            None => cu.each(&cx.srv.db, &mut cx.run, &mut |_, d| take(d))?,
+            None => {
+                if !cu.different(&cx.srv.db, &mut cx.run, key, &mut |v| take(v, &[]))? {
+                    cu.each(&cx.srv.db, &mut cx.run, &mut |_, d| take(&El { t: DOC, key: b"", v: d }, &path.segs))?
+                }
+            }
         }
     } else if let Some(all) = users::system(cx, cx.arg.as_str().unwrap())? {
-        list(&all).filter(|d| q.filter.matches(d)).try_for_each(|d| take(d).map(|_| ()))?;
+        list(&all).filter(|d| q.filter.matches(d)).try_for_each(|d| take(&El { t: DOC, key: b"", v: d }, &path.segs).map(|_| ()))?;
     }
     out.sort_by(|a, b| a.el().cmp(&b.el()));
     cx.nret = out.len() as i64;

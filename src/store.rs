@@ -171,6 +171,8 @@ pub struct Data {
     pub kept: Mutex<crate::saved::Kept>,
     /// What open snapshots and transactions need to know. None on a server that has none.
     pub extra: Option<Box<Extra>>,
+    /// Values of fields that queries go through again and again.
+    pub cols: crate::cols::Columns,
     /// Set while records and indexes disagree.
     busy: bool,
 }

@@ -105,7 +105,9 @@ while time.time() < end:
             seen = [d["_id"] for _, d in zip(range(3), cur)]
             touched = set(R.sample(range(n), 30))
             c.delete_many({"_id": {"$in": list(touched)[:10]}})
-            c.update_many({"_id": {"$in": list(touched)[10:]}}, {"$set": {"a": R.choice(FIRST[:16] + (ODD if R.random() < .05 else []))}})
+            try: c.update_many({"_id": {"$in": list(touched)[10:]}}, {"$set": {"a": R.choice(FIRST[:16] + (ODD if R.random() < .05 else []))}})
+            except OperationFailure as e:  # an array beside another one of the same index
+                if e.code != 171: raise
             c.insert_many([document(fresh + i, {"a": FIRST[:17], "b": FIRST[:17]}, wide, False) for i in range(20)])
             seen += [d["_id"] for d in cur]
             check(want - touched <= set(seen) and all(i in want or i >= fresh for i in seen), "with writes", q, sorted(want - touched - set(seen))[:5], [i for i in seen if i not in want and i < fresh][:5])

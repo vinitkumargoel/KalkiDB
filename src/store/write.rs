@@ -253,7 +253,7 @@ impl Data {
         work::change()?;
         let p = put(PUT, rid, doc)?;
         self.busy = true;
-        self.ids.moved(rid, p.off);
+        self.ids.changed(rid, p.off);
         let moves = !change.is_empty();
         let mut change = change.into_iter().peekable();
         let mut freed = vec![];

@@ -47,9 +47,55 @@ DocumentDB is the open source one, in its official Docker image: PostgreSQL 17 w
 - Through one Node.js process the difference is small (from 11% slower to 75% faster in a benchmark of one application),
   because the driver is the bottleneck.
 
+## Queries about a whole collection
+
+Counts, totals, groups, sorts and searches that look at all of 1 million documents, one after the other over one connection. These are medians in
+milliseconds of three rounds in which the servers took turns on 28 December 2026, with [columns](columns.md), which are newer than the table above. "Indexed"
+means that both servers have an index made for each of these queries, with all the fields that it reads.
+
+| Query | MongoDB, ms | KalkiDB, ms | faster | MongoDB indexed, ms | KalkiDB indexed, ms | faster |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Count, one of 500 cities | 374 | 1.20 | 311x | 0.84 | 0.23 | 3.6x |
+| Count, a range of amounts | 362 | 3.01 | 120x | 15.1 | 0.26 | 59x |
+| Count, two conditions | 537 | 1.80 | 298x | 11.7 | 0.21 | 57x |
+| Find a name that isn't there | 298 | 1.50 | 199x | 0.23 | 0.22 | 1.0x |
+| Find by three conditions | 422 | 2.47 | 171x | 0.54 | 0.38 | 1.4x |
+| Count by age | 286 | 3.87 | 74x | 290 | 3.02 | 96x |
+| Sum and average by city | 685 | 10.3 | 67x | 699 | 8.73 | 80x |
+| Total and maximum | 323 | 17.5 | 18x | 395 | 15.9 | 25x |
+| Sums by group of a tenth | 394 | 6.92 | 57x | 47.2 | 6.39 | 7.4x |
+| Revenue with tax by month | 828 | 18.1 | 46x | 809 | 19.0 | 43x |
+| Highest 10 | 284 | 2.16 | 131x | 0.44 | 0.30 | 1.5x |
+| Highest 10 of a half | 473 | 2.78 | 170x | 0.48 | 0.32 | 1.5x |
+| Distinct cities | 679 | 4.12 | 165x | 2.86 | 0.76 | 3.8x |
+| Distinct ages of a half | 470 | 2.46 | 191x | 0.52 | 0.24 | 2.1x |
+| Averages by age of 1,000 | 4.01 | 0.52 | 7.7x | 1.51 | 0.72 | 2.1x |
+
+- Without a fitting index KalkiDB finds, counts and sorts 120 to 311 times as fast. Totals and groups are 18 to 74 times as fast: every number is added up in the
+  order of the documents, so that the last digit is the one that these give.
+- With an index made for the query, MongoDB finds a few documents in under a millisecond too. Most of what is left is the way there and back, so the lead is
+  1 to 4 times. Counts of many keys are 57 to 59 times as fast, and totals over everything 25 to 96 times, because MongoDB reads every key for them.
+- The last query has an index on the group's number in all four cases, and in the "indexed" ones also the other fields.
+- The first query or two for a field read the documents, and make the column. That took KalkiDB 30 to 500 ms here.
+- The database has to have memory for the columns: 2 to 8 MB for each field here.
+- This is a shared machine, and both servers took up to twice as long as on another day. So compare only what was measured in the same hour.
+
+Under load in the same rounds:
+
+| Work | MongoDB | KalkiDB | against MongoDB |
+| --- | ---: | ---: | ---: |
+| Full scan of 1M documents, 2 connections, /s | 4 | 1,810 | 453x |
+| Group by over an index, 16 connections, /s | 474 | 8,220 | 17x |
+| Read by id, 64 connections, /s | 21,800 | 167,700 | 7.7x |
+| Insert, /s | 16,000 | 137,000 | 8.6x |
+| Update, /s | 11,000 | 92,900 | 8.4x |
+
+Reads, inserts and updates do not use columns. The lead over MongoDB is larger here than in the first table only because MongoDB lost more on the slower machine: a build without
+columns and one with them were equally fast in nine rounds that took turns.
+
 SQLite is a library, not a server, so it has [a page of its own](sqlite.md). So has [a server with 1 core and 1 GB](small-servers.md).
 
 ## Run it yourself
 
-`tests/bench/run.py` runs one round of one server; its first lines say how. The charts in the README are drawn by `tools/readme_chart.py`
+`tests/bench/run.py` runs one round of one server; its first lines say how. `tests/bench/whole.py` does the same for the queries about a whole collection. The charts in the README are drawn by `tools/readme_chart.py`
 from the numbers on this page.
