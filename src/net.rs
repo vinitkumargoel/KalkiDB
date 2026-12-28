@@ -374,9 +374,11 @@ impl Queue {
         }
         Err(self.jobs.iter().chain(&self.later).filter_map(|j| j.ends).min())
     }
-    /// Takes in a command. False: it has to wait for others at the same collection.
-    fn add(&mut self, j: Job, first: bool) -> bool {
+    /// Takes in a command. False: it has to wait for others at the same collection. `released`: others that waited for that
+    /// are to run now too, so one thread is not enough to wake.
+    fn add(&mut self, j: Job, first: bool, released: &mut bool) -> bool {
         if crate::work::claims() {
+            *released = !self.later.is_empty();
             // they may wait for a transaction, whose next command may be among those
             for j in std::mem::take(&mut self.later) {
                 *self.at.entry(j.at).or_default() += 1;
@@ -463,8 +465,12 @@ impl Pool {
             return self.start(srv, true);
         }
         let ends = j.ends.is_some();
-        let waits = !g.add(j, urgent);
+        let mut released = false;
+        let waits = !g.add(j, urgent, &mut released);
         g.tell();
+        if released {
+            self.more.notify_all();
+        }
         if ends && (waits || g.jobs.len() > g.idle) {
             if g.watched {
                 self.news.notify_one();
@@ -659,11 +665,13 @@ impl Back {
             _ => close = true,
         }
         let wrote = crate::work::has_written();
-        if wrote && srv.db.log.lags() {
-            lsn = lsn.max(srv.db.log.written());
-        }
+        lsn = written_up_to(&srv.db.log, wrote, lsn);
         Back { fd, sess, out, lsn, close, wrote, sleeps, owes, bulky: crate::work::handed(), tail: waits::tail() }
     }
+}
+/// What the reply of a command that has just run waits for: while the disk is slow, a write waits for all that has been written.
+fn written_up_to(log: &crate::log::Log, wrote: bool, lsn: u64) -> u64 {
+    if wrote && log.lags() { lsn.max(log.written()) } else { lsn }
 }
 /// Gives memory that big queries used back to the system.
 pub fn trim() {
@@ -744,6 +752,17 @@ fn sync_alone(log: &crate::log::Log, slow: &mut Option<Instant>) {
         waits::waited(Why::Disk, t, waits::tail().as_ref(), true);
         *slow = (t.elapsed() > SLOW).then(|| t + REST);
     }
+}
+/// Moves what this round still holds back for a connection (`sends`, see Loop) to the end of its own output. Whoever adds to that
+/// output, or sends it, has to do this first: a later reply would overtake these otherwise, and drain() would forget them.
+fn queue_held(sends: &mut Vec<(usize, usize, usize, bool)>, out: &[u8], c: &mut Conn, fd: usize) {
+    sends.retain(|&(to, a, b, wrote)| {
+        if to == fd {
+            c.out.extend_from_slice(&out[a..b]);
+            c.wrote |= wrote;
+        }
+        to != fd
+    });
 }
 /// What handling a connection's input led to.
 enum Next {
@@ -910,14 +929,14 @@ impl Loop {
         }
         if self.out.len() > start {
             wrote |= crate::work::has_written();
-            if wrote && self.srv.db.log.lags() {
-                wait = wait.max(self.srv.db.log.written());
-            }
+            wait = written_up_to(&self.srv.db.log, wrote, wait);
             if wait > self.srv.db.log.synced() && self.srv.repl.is_none() && self.me.conns.load(Relaxed) <= FEW && self.parked.is_empty() {
                 sync_alone(&self.srv.db.log, &mut self.slow);
             }
             let late = wait > self.srv.db.log.synced();
             if late || owes.is_some() {
+                // one that has had its turn may have replies from before in this round
+                queue_held(&mut self.sends, &self.out[..start], c, fd);
                 let by = c.out.len() as isize - start as isize;
                 c.out.extend_from_slice(&self.out[start..]);
                 self.out.truncate(start);
@@ -1242,6 +1261,7 @@ impl Loop {
                 self.close(b.fd);
                 return;
             }
+            queue_held(&mut self.sends, &self.out, c, b.fd);
             let by = c.out.len() as isize;
             c.reply(b.out);
             c.wrote |= b.wrote;
@@ -1287,7 +1307,9 @@ impl Loop {
             let mut sess = c.sess.take().unwrap();
             let mut out = vec![];
             crate::work::allow(false);
+            _ = crate::work::has_written();
             let r = handle(&self.srv, &mut sess, &self.stats, &m, false, Some(until), &mut out);
+            let wrote = crate::work::has_written();
             crate::work::paid(matches!(r, Outcome::Offload));
             if !matches!(r, Outcome::Later(..) | Outcome::Offload) {
                 waits::released(&held);
@@ -1309,7 +1331,7 @@ impl Loop {
                     self.pool.give(&self.srv, Job::new(&self.me, fd, sess, m, Some(until)));
                     continue;
                 }
-                Outcome::Packs(lsn, kind) => self.pool.give(&self.srv, Job::packs(&self.me, fd, sess, out, Packs { kind, lsn, wrote: crate::work::has_written(), tail: waits::tail() })),
+                Outcome::Packs(lsn, kind) => self.pool.give(&self.srv, Job::packs(&self.me, fd, sess, out, Packs { kind, lsn, wrote, tail: waits::tail() })),
                 Outcome::Close => {
                     c.sess = Some(sess);
                     self.close(fd);
@@ -1317,8 +1339,11 @@ impl Loop {
                 }
                 Outcome::Owes(lsn, w) => {
                     c.sess = Some(sess);
+                    queue_held(&mut self.sends, &self.out, c, fd);
                     let by = c.out.len() as isize;
                     c.reply(out);
+                    c.wrote |= wrote;
+                    let lsn = written_up_to(&self.srv.db.log, wrote, lsn);
                     if lsn > self.srv.db.log.synced() {
                         c.wait = lsn;
                         c.park(waits::tail());
@@ -1329,7 +1354,10 @@ impl Loop {
                 }
                 Outcome::Done(lsn) => {
                     c.has(sess);
+                    queue_held(&mut self.sends, &self.out, c, fd);
                     c.reply(out);
+                    c.wrote |= wrote;
+                    let lsn = written_up_to(&self.srv.db.log, wrote, lsn);
                     if lsn > self.srv.db.log.synced() {
                         c.wait = lsn;
                         c.park(waits::tail());
