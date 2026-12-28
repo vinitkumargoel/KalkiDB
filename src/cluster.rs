@@ -1385,6 +1385,9 @@ pub fn middle(boss: &Boss, t: &Table, ns: &str, c: &crate::route::Chunk, after: 
 pub fn divide(boss: &Boss, t: &Table, c: &crate::route::Chunk, at: &[Vec<u8>]) -> Res<()> {
     let newest = t.chunks.iter().map(|c| c.at).max().unwrap();
     let ends: Vec<&[u8]> = std::iter::once(&c.min[..]).chain(at.iter().map(|x| &x[..])).chain([&c.max[..]]).collect();
+    if ends.windows(2).any(|p| t.key.bound(p[0]) >= t.key.bound(p[1])) {
+        return err(PARSE, "the points to split a chunk at have to ascend");
+    }
     let mut w = vec![];
     for (i, p) in ends.windows(2).enumerate() {
         w.push(put_chunk(&cut(boss, t, c, |e, o| {
@@ -1476,6 +1479,12 @@ fn move_chunk(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         for e in [&min, &max].into_iter().flatten() {
             fits(&t, e.v)?;
+        }
+        // one swapped argument would commit a table of chunks that nobody can read
+        if let (Some(a), Some(b)) = (&min, &max)
+            && t.key.bound(a.v) >= t.key.bound(b.v)
+        {
+            return err(PARSE, "min: has to be less than max");
         }
         let c = match (&min, &max) {
             (Some(m), _) => t.at(&t.key.bound(m.v)),
