@@ -1,5 +1,6 @@
 //! $jsonSchema: its compiled form and matching, and the explanation of why a document fails a collection's validator.
 use crate::bson::*;
+use crate::dec::Dec;
 use crate::err::*;
 use crate::expr;
 use crate::query::{self, Cmp, key_str};
@@ -492,8 +493,10 @@ fn multiple(a: &El, b: &El) -> bool {
             return Some((e.as_i64()?.unsigned_abs() as u128, 0));
         }
         if e.t == DEC {
-            let bits = u128::from_le_bytes(e.v[..16].try_into().unwrap());
-            return Some(if bits >> 125 & 3 == 3 { (0, 0) } else { (bits & ((1 << 113) - 1), (bits >> 113) as i32 % (1 << 14) - 6176) });
+            return match Dec::read(e.v) {
+                Dec::Num { coef, exp, .. } => Some((coef, exp)),
+                _ => None,
+            };
         }
         let s = format!("{:.14e}", f.abs());
         let (m, x) = s.split_once('e')?;
@@ -1118,4 +1121,25 @@ fn leaf(p: &Part, d: &[u8], fits: bool, o: &mut Vec<u8>) {
 /// Why a document fails a validator, as MongoDB puts it into the `details` of error 121.
 pub fn details(validator: &[u8], d: &[u8]) -> Vec<u8> {
     doc(|o| all(&parts(validator), d, false, o))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn decimal(bits: u128) -> Vec<u8> {
+        doc(|o| o.raw(DEC, b"d", &bits.to_le_bytes()))
+    }
+    /// A coefficient of more than 34 digits counts as zero, so it is a multiple of anything but zero, and nothing is one of it.
+    #[test]
+    fn multiple_of_reads_a_decimal_as_it_counts() {
+        let (large, seven) = (decimal(6176 << 113 | (10u128.pow(34) + 5)), decimal(6176 << 113 | 7));
+        fn el(d: &[u8]) -> El<'_> {
+            iter(d).next().unwrap()
+        }
+        assert!(multiple(&el(&large), &el(&seven)));
+        assert!(!multiple(&el(&seven), &el(&large)));
+        assert!(!multiple(&el(&seven), &el(&decimal(6176 << 113 | 2))));
+        assert!(!multiple(&el(&decimal(6175 << 113 | 35)), &el(&seven)));
+        assert!(multiple(&el(&decimal(6175 << 113 | 70)), &el(&seven)));
+    }
 }
