@@ -250,7 +250,7 @@ impl Cred {
 }
 
 fn made_up(cat: &Catalog, db: &str, user: &str, mech: Mech) -> Cred {
-    let fake = Mech::Sha256.hmac(&cat.secret(), format!("{db}.{user}").as_bytes());
+    let fake = Mech::Sha256.hmac(&cat.secret(), format!("{}.{db}.{user}", mech.name()).as_bytes());
     Cred { rounds: mech.rounds(), salt: fake[..mech.len() - 4].to_vec(), stored: vec![0; mech.len()], server: vec![0; mech.len()] }
 }
 
