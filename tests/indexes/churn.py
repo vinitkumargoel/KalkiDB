@@ -162,7 +162,7 @@ def check():
                 if not ordered(kind, got): wrong(kind, "its order is wrong")
                 n = t.count_documents({}, hint=kind, **col)
                 if n != len(want): wrong(kind, f"counts {n} of {len(want)}", minor=True)
-            for q, want in queries(kind, docs) * 3 if kind != "text" else queries(kind, docs):
+            for q, want in [x for _ in range(1 if kind == "text" else 3) for x in queries(kind, docs)]:   # new questions each time
                 want = {d["_id"] for d in t.find(q).hint([("$natural", 1)])} if want is None else want
                 cur = t.find(q, {"_id": 1}, **col); got = [d["_id"] for d in (cur if kind == "text" else cur.hint(kind))]; checks[kind] += 1
                 if sorted(got) != sorted(want): wrong(kind, f"{q}: {len(got)} documents, not {len(want)}; lacks {show(want - set(got))}, too many {show(set(got) - want)}")
