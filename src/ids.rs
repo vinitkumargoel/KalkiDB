@@ -33,6 +33,8 @@ struct Chunk {
     base: u64,
     /// Offset - base + 1 for each place, 0 for an unused one; `width` bytes each. Places past the end are unused too.
     at: Box<[u8]>,
+    /// A bit for each place that is used, for those who pass over the others.
+    used: [u64; CHUNK / 64],
     width: u8,
 }
 impl Chunk {
@@ -52,8 +54,10 @@ impl Chunk {
             if i < self.room() {
                 store(&mut self.at, i * self.width as usize, self.width as usize, 0);
             }
+            self.used[i / 64] &= !(1 << (i % 64));
             return;
         };
+        self.used[i / 64] |= 1 << (i % 64);
         if i >= self.room() || x < self.base || x - self.base + 1 >= 1 << (8 * self.width) {
             self.widen(i, x);
         }
@@ -75,9 +79,18 @@ impl Chunk {
         for (j, y) in all.into_iter().enumerate().filter_map(|(j, y)| Some((j, y?))) {
             store(&mut at, j * width, width, y - base + 1);
         }
-        *self = Chunk { base, at, width: width as u8 };
+        *self = Chunk { base, at, used: self.used, width: width as u8 };
+    }
+    /// Gives the memory back if no place is used.
+    #[inline]
+    fn tidy(&mut self) {
+        if self.used == [0; CHUNK / 64] && !self.at.is_empty() {
+            *self = Chunk::default();
+        }
     }
 }
+/// So many chunks at most are looked at in one go for places that are used. It takes some 20 microseconds if there are none.
+const LOOK: usize = 1 << 14;
 /// A list of offsets / 8, where some may be missing.
 #[derive(Default)]
 struct Places {
@@ -95,24 +108,49 @@ impl Places {
         let i = i + self.skip;
         self.chunks[i / CHUNK].get(i % CHUNK)
     }
-    /// Reads the places from i on into `to`, or those from i backwards: 0 for unused ones.
-    fn read(&self, mut i: usize, back: bool, to: &mut [u64]) {
-        assert!(if back { to.len() <= i + 1 && i < self.len } else { i + to.len() <= self.len });
-        i += self.skip;
-        let mut to = to.iter_mut();
-        while to.len() > 0 {
-            let (c, at) = (&self.chunks[i / CHUNK], i % CHUNK);
-            let n = to.len().min(if back { at + 1 } else { CHUNK - at });
-            for (k, t) in to.by_ref().take(n).enumerate() {
-                *t = c.get(if back { at - k } else { at + k }).unwrap_or(0) << 3;
+    /// Writes down the used places among those in `span`, from the first on or from the last one back, with their offsets * 8.
+    /// Takes away from `span` what it has looked at, which may be less than all although `to` has room left. Returns how many
+    /// there are.
+    fn used(&self, span: &mut std::ops::Range<usize>, back: bool, to: &mut [(u32, u64)]) -> usize {
+        assert!(span.end <= self.len);
+        let (mut lo, mut hi, mut n) = (span.start + self.skip, span.end + self.skip, 0);
+        let mut left = LOOK;
+        while lo < hi && left > 0 {
+            left -= 1;
+            let k = if back { (hi - 1) / CHUNK } else { lo / CHUNK };
+            let c = &self.chunks[k];
+            if c.used == [0; CHUNK / 64] {
+                (lo, hi) = if back { (lo, lo.max(k * CHUNK)) } else { (hi.min((k + 1) * CHUNK), hi) };
+                continue;
             }
-            i = if back { i.wrapping_sub(n) } else { i + n };
+            // one word of bits at a time
+            let word = if back { (hi - 1) / 64 } else { lo / 64 };
+            let (from, end) = (lo.max(word * 64), hi.min(word * 64 + 64));
+            let mut bits = c.used[word % (CHUNK / 64)] & u64::MAX << (from % 64) & u64::MAX >> (63 - (end - 1) % 64);
+            while bits != 0 {
+                let b = if back { 63 - bits.leading_zeros() } else { bits.trailing_zeros() } as usize;
+                let i = word * 64 + b;
+                if n == to.len() {
+                    *span = if back { span.start..i + 1 - self.skip } else { i - self.skip..span.end };
+                    return n;
+                }
+                to[n] = ((i - self.skip) as u32, c.get(i % CHUNK).unwrap_or(0) << 3);
+                n += 1;
+                bits &= !(1 << b);
+            }
+            (lo, hi) = if back { (lo, from) } else { (end, hi) };
         }
+        *span = lo - self.skip..hi - self.skip;
+        n
     }
     fn set(&mut self, i: usize, to: Option<u64>) {
         assert!(i < self.len);
         let i = i + self.skip;
         self.chunks[i / CHUNK].set(i % CHUNK, to);
+        // new documents come and go in the last one
+        if to.is_none() && i / CHUNK + 1 < self.chunks.len() {
+            self.chunks[i / CHUNK].tidy();
+        }
     }
     /// Makes the list longer or shorter; new places are unused.
     fn resize(&mut self, len: usize) {
@@ -120,7 +158,14 @@ impl Places {
             self.set(i, None);
         }
         self.len = len;
-        self.chunks.resize_with((self.skip + len).div_ceil(CHUNK), Chunk::default);
+        let n = (self.skip + len).div_ceil(CHUNK);
+        if n > self.chunks.len() {
+            match self.chunks.last_mut() {
+                Some(c) => c.tidy(),
+                None => self.chunks.reserve_exact(n), // small collections are many
+            }
+        }
+        self.chunks.resize_with(n, Chunk::default);
     }
     /// Takes the first n places away.
     fn cut(&mut self, n: usize) {
@@ -523,10 +568,11 @@ impl Ids {
     pub fn off(&self, rid: u32) -> Option<u64> {
         self.loc.get(self.place(rid)).map(|x| x << 3)
     }
-    /// The offsets of the records at a place and those after it, or before it: 0 where there is none.
+    /// The used places among those in `span`, in order or the last one first, and the offsets of their records. What was looked at
+    /// is taken away from `span`: there may be more in the rest of it, also when it gives none. Returns how many it gives.
     #[inline]
-    pub fn offs(&self, place: usize, back: bool, to: &mut [u64]) {
-        self.loc.read(place, back, to);
+    pub fn used(&self, span: &mut std::ops::Range<usize>, back: bool, to: &mut [(u32, u64)]) -> usize {
+        self.loc.used(span, back, to)
     }
     #[inline]
     fn page(&self, h: u64) -> usize {
@@ -1036,13 +1082,16 @@ mod tests {
                 }
             }
             if step % 1000 == 0 {
-                let mut some = [0; 700];
                 let at = (r >> 9) as usize % d.len();
-                for (back, most) in [(false, d.len() - at), (true, at + 1)] {
-                    let some = &mut some[..most.min(700)];
-                    d.offs(at, back, some);
-                    let rid = |i: usize| if back { at - i } else { at + i } as u32;
-                    assert!(some.iter().enumerate().all(|(i, o)| d.off(rid(i)).unwrap_or(0) == *o));
+                for (back, all) in [(false, at..d.len()), (true, 0..at + 1), (false, at..d.len().min(at + 100)), (true, at.saturating_sub(100)..at)] {
+                    let (mut some, mut span, mut have) = ([(0, 0); 70], all.clone(), vec![]);
+                    while !span.is_empty() && have.len() < 700 {
+                        let n = d.used(&mut span, back, &mut some[..1 + r as usize % 70]);
+                        have.extend_from_slice(&some[..n]);
+                    }
+                    let one = |p: usize| Some((p as u32, d.off(p as u32)?));
+                    let want: Vec<_> = if back { all.rev().filter_map(one).take(have.len().max(700)).collect() } else { all.filter_map(one).take(have.len().max(700)).collect() };
+                    assert!(if span.is_empty() { have == want } else { want.starts_with(&have) });
                 }
             }
             if step % 50_000 == 0 || step == 399_999 {
@@ -1055,6 +1104,35 @@ mod tests {
                 assert_eq!(d.pages.iter().map(|p| (p.n as usize).div_ceil(p.per())).sum::<usize>() + d.pool.free.len(), d.pool.made as usize);
             }
         }
+    }
+    /// What was large once and is nearly empty takes little memory for its places, and none is looked at that isn't used.
+    #[test]
+    fn drained() {
+        for up in [false, true] {
+            let mut d = Ids { up, base: if up { LIMIT - 5000 } else { 0 }, ..Ids::default() };
+            let rids: Vec<u32> = (0..300_000).map(|n| {
+                let rid = d.next_rid(None).unwrap();
+                d.add(rid, mix(n), n * 8 + 8);
+                rid
+            }).collect();
+            let full = d.loc.mem();
+            let stays = |n: usize| [1000, 1001, 150_000, 299_999].contains(&n);
+            (0..rids.len()).filter(|n| !stays(*n)).for_each(|n| d.remove(rids[n], mix(n as u64), 0));
+            assert!(d.loc.mem() < full / 6, "{full} -> {}", d.loc.mem());
+            let (mut to, mut span) = ([(0, 0); 9], 0..d.len());
+            let n = d.used(&mut span, false, &mut to);
+            let have: Vec<(u32, u64)> = to[..n].iter().map(|x| (d.at(x.0 as i64), x.1)).collect();
+            assert_eq!((have, span.is_empty()), ([1000, 1001, 150_000, 299_999].map(|n| (rids[n], n as u64 * 8 + 8)).to_vec(), true));
+        }
+        // one that comes and goes at the end leaves nothing behind either
+        let mut d = Ids::default();
+        d.add(0, mix(0), 8);
+        for n in 1..100_000 {
+            let rid = d.len() as u32;
+            d.add(rid, mix(n), 8);
+            d.remove(rid, mix(n), 0);
+        }
+        assert!(d.loc.mem() < 100_000, "{}", d.loc.mem());
     }
     /// Many documents with the same _id, and record ids that need all their bits.
     #[test]
@@ -1083,9 +1161,9 @@ mod tests {
             let rid = d.next_rid(None).unwrap();
             d.add(rid, mix(n), n * 320);
         }
-        assert!(d.mem() < 9_000_000, "{}", d.mem());
+        assert!(d.mem() < 9_100_000, "{}", d.mem());
         (0..1_000_000).for_each(|n| d.moved((mix(n) % 1_000_000) as u32, (n + 1_000_000) * 320));
-        assert!(d.mem() < 10_000_000, "{}", d.mem());
+        assert!(d.mem() < 10_100_000, "{}", d.mem());
         assert!(Ids::default().mem() == 0);
     }
 }

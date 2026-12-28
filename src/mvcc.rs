@@ -393,6 +393,40 @@ impl<'a> Seen<'a> {
         let past = self.d.extra.iter().flat_map(|x| x.past.keys()).filter(|r| **r < FIRST_NEW).map(|r| ids.from_start(*r));
         past.fold((0, ids.len() as i64), |(a, z), p| (a.min(p), z.max(p + 1)))
     }
+    /// Records without a document now of which older versions are remembered, in order. None: there may be too many to look for
+    /// them again and again.
+    pub fn hidden(&self) -> Option<Vec<u32>> {
+        let past = self.d.extra.as_ref().map(|x| &x.past);
+        if past.is_some_and(|p| p.len() > 2048) {
+            return None;
+        }
+        let mut v: Vec<u32> = past.into_iter().flat_map(|p| p.keys()).copied().filter(|r| self.d.ids.off(*r).is_none()).collect();
+        v.sort_unstable();
+        Some(v)
+    }
+    /// Passes over places from `place` on, or before it, that have nothing in this view. Not for capped collections. `hidden` is
+    /// what hidden() gave under the same lock.
+    pub fn pass(&self, place: i64, start: i64, end: i64, back: bool, hidden: &Option<Vec<u32>>) -> i64 {
+        let Some(hidden) = hidden else { return place };
+        let (mut span, mut one) = (if back { start as usize..place as usize } else { place as usize..end as usize }, [(0, 0)]);
+        // (the end of a view may be beyond all places of now)
+        let len = self.d.ids.len();
+        span = span.start.min(len)..span.end.min(len);
+        let found = self.d.ids.used(&mut span, back, &mut one) > 0;
+        let rid = place.clamp(0, FIRST_NEW as i64) as u32;
+        // what the transaction itself has changed there is one of the others too, but that is not taken for granted
+        let mine = |o: &Overlay| if back { o.docs.range(..rid).next_back() } else { o.docs.range(rid..FIRST_NEW).next() }.map(|x| *x.0 as i64);
+        let mine = self.over.and_then(mine);
+        let i = hidden.partition_point(|r| *r < rid);
+        if back {
+            let past = i.checked_sub(1).map(|i| hidden[i] as i64);
+            let now = if found { one[0].0 as i64 + 1 } else { span.end as i64 };
+            now.max(past.max(mine).map_or(start, |p| p + 1)).max(start)
+        } else {
+            let now = if found { one[0].0 as i64 } else if span.is_empty() { end } else { span.start as i64 };
+            now.min(hidden.get(i).map_or(end, |r| *r as i64)).min(mine.unwrap_or(end)).min(end)
+        }
+    }
     pub fn count(&self) -> i64 {
         // each record that differs counts as in this view instead of as it is now
         let off = |r: &u32| self.doc(*r).is_some() as i64 - self.d.ids.off(*r).is_some() as i64;

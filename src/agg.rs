@@ -1384,8 +1384,8 @@ fn together(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<Option<Crew>
         Stage::Group(k, a) if !k.ex().scripts() && a.iter().all(|a| a.op != crate::acc::Op::Js && a.sort.is_empty() && !a.arg.scripts()) => a.clone(),
         _ => return Ok(None),
     };
-    let places = cu.places(env.run)?.filter(|n| *n >= SHARED && !scripts(&cu.q.filter));
-    let Some(places) = places else { return Ok(None) };
+    let places = cu.places(env.run)?.filter(|n| n.1 >= SHARED && !scripts(&cu.q.filter));
+    let Some((places, _)) = places else { return Ok(None) };
     if cfg!(feature = "tiny-segments") {
         env.run.heavy()?;
     }

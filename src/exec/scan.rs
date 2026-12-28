@@ -256,6 +256,8 @@ impl Scan {
         // the transaction's own new documents come after all others
         const NEW: u32 = crate::mvcc::FIRST_NEW;
         let own = |from: u32, to: u32| seen.over.into_iter().flat_map(move |o| o.docs.range(from.max(NEW)..to.max(NEW))).map(|(r, _)| *r);
+        // unused places met in this step, and what tells which of them can be passed over
+        let (mut idle, mut hidden) = (0, None);
         for _ in 0..CHUNK {
             let rid = match &self.access[0] {
                 Access::Ids(v) => {
@@ -288,11 +290,17 @@ impl Scan {
                         (at.begun, at.rid) = (true, if *back { u32::MAX } else { self.past.span.0 });
                     }
                     // rid is where to go on: the next one, or going back one past it
-                    let place = ids.from_start(at.rid);
+                    let mut place = ids.from_start(at.rid);
+                    place = if *back { place.min(end) } else { place.max(start) };
+                    let last = if *back { own(NEW, at.rid).next_back() } else { None };
+                    // After some that are unused it looks for the next one that isn't. Not in a capped collection, which has few.
+                    if idle > 64 && !ids.up && last.is_none() && (start..end).contains(&(place - *back as i64)) {
+                        place = seen.pass(place, start, end, *back, hidden.get_or_insert_with(|| seen.hidden()));
+                    }
                     let next = if *back {
-                        own(NEW, at.rid).next_back().or_else(|| (place.min(end) > start).then(|| ids.at(place.min(end) - 1)))
+                        last.or_else(|| (place > start).then(|| ids.at(place - 1)))
                     } else if place < end {
-                        Some(ids.at(place.max(start)))
+                        Some(ids.at(place))
                     } else {
                         own(at.rid, u32::MAX).next()
                     };
@@ -300,8 +308,10 @@ impl Scan {
                         self.done = true;
                         return Ok(true);
                     };
-                    if ids.off(rid).is_some_and(|off| self.asked.lacks(seen.log, off, &mut run.cold)) {
-                        return Ok(true);
+                    match ids.off(rid) {
+                        Some(off) if self.asked.lacks(seen.log, off, &mut run.cold) => return Ok(true),
+                        Some(_) => {}
+                        None => idle += 1,
                     }
                     at.rid = if *back {
                         rid
@@ -419,40 +429,36 @@ impl Scan {
                     }
                 }
                 Access::Scan { back } if !d.ids.up && !self.tail => {
-                    // at.rid is the record looked at last
+                    // at.rid is the record looked at last, or an unused one after that
                     const AHEAD: usize = 8;
-                    let (ids, end) = (&d.ids, d.ids.len().min(self.end) as i64);
-                    let step = if *back { -1 } else { 1 };
-                    let mut place = if at.begun { ids.place(at.rid) as i64 + step } else if *back { end - 1 } else { 0 };
+                    let (ids, end) = (&d.ids, d.ids.len().min(self.end));
+                    let mut span = match at.begun.then(|| ids.place(at.rid)) {
+                        None => 0..end,
+                        Some(p) if *back => 0..p.min(end),
+                        Some(p) => p.saturating_add(1).min(end)..end,
+                    };
                     let just = m.just();
-                    let mut offs = [0; 64 + AHEAD];
+                    let mut some = [(0, 0); 64 + AHEAD];
                     loop {
-                        let rest = if *back { place + 1 } else { end - place }.max(0) as usize;
-                        if rest == 0 {
+                        if span.is_empty() {
                             self.branch += 1;
                             *at = At::default();
                             break;
                         }
-                        let known = rest.min(offs.len());
-                        let mut rid = ids.at(place);
-                        ids.offs(place as usize, *back, &mut offs[..known]);
-                        for i in 0..rest.min(64) {
+                        let was = span.len();
+                        let known = ids.used(&mut span, *back, &mut some);
+                        for i in 0..known.min(64) {
                             if left <= 0 {
                                 return Ok(true);
                             }
-                            let off = offs[i];
-                            if i + AHEAD < known && offs[i + AHEAD] != 0 {
-                                log.near(offs[i + AHEAD], 4);
+                            let (rid, off) = some[i];
+                            if i + AHEAD < known {
+                                log.near(some[i + AHEAD].1, 4);
                             }
-                            if off != 0 && self.asked.lacks(log, off, &mut run.cold) {
+                            if self.asked.lacks(log, off, &mut run.cold) {
                                 return Ok(true);
                             }
                             (at.begun, at.rid) = (true, rid);
-                            rid = rid.wrapping_add_signed(step as i32);
-                            if off == 0 {
-                                left -= (i % 16 == 0) as i64;
-                                continue;
-                            }
                             left -= per;
                             run.docs += 1;
                             let doc = log.rec(off).data;
@@ -466,7 +472,18 @@ impl Scan {
                             left -= units - paid;
                             paid = units;
                         }
-                        place += step * rest.min(64) as i64;
+                        if known > 64 {
+                            // those that were only looked at to have them fetched
+                            let next = some[64].0 as usize;
+                            if *back { span.end = next + 1 } else { span.start = next }
+                        } else if !span.is_empty() {
+                            // there was no more within reach
+                            left -= (was - span.len()) as i64 >> 14;
+                            (at.begun, at.rid) = (true, if *back { span.end } else { span.start - 1 } as u32);
+                            if left <= 0 {
+                                return Ok(true);
+                            }
+                        }
                     }
                 }
                 Access::Scan { back } => {

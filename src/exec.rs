@@ -744,14 +744,18 @@ impl Cursor {
         used(&*c.look()?, &self.plan.access);
         Ok(())
     }
-    /// How many places there are to look at, if it is going to read a whole collection in the order of the records and nothing
-    /// else: then parts of it can be read at the same time, see `only`.
-    pub fn places(&self, run: &Run) -> Res<Option<usize>> {
+    /// How many places there are to look at, and how many of them have a document, if it is going to read a whole collection in the
+    /// order of the records and nothing else: then parts of it can be read at the same time, see `only`.
+    pub fn places(&self, run: &Run) -> Res<Option<(usize, usize)>> {
         let Cursor { scan, list, rings, skip, left, rids, .. } = self;
         let plain = matches!(scan.access[..], [Access::Scan { back: false }]) && list.is_none() && rings.is_none() && !scan.tail && !scan.keys && !scan.sorts;
         let fresh = !scan.at.begun && !matches!(scan.access[..], [Access::Records(_)]) && scan.branch == 0 && !scan.done && !self.done;
         let all = *skip == 0 && *left == -1 && !rids && !self.tells();
-        if plain && fresh && all && run.view.is_none() && self.c.capped.is_none() { Ok(Some(self.c.look()?.ids.len())) } else { Ok(None) }
+        if !(plain && fresh && all && run.view.is_none() && self.c.capped.is_none()) {
+            return Ok(None);
+        }
+        let d = self.c.look()?;
+        Ok(Some((d.ids.len(), d.ids.count)))
     }
     /// Another one that finds the same, for another thread.
     pub fn again(&self) -> Cursor {
