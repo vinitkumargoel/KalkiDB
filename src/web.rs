@@ -1,6 +1,7 @@
 //! The dashboard: a small web server. The pages come out of the program itself, and ask for everything with the commands that
 //! drivers use too, so that the roles of whoever has signed in decide what they get. Commands and answers are BSON: no type
 //! gets lost on the way, and a form on another website can't send it.
+use crate::net::STACK;
 use crate::auth::{self, Check};
 use crate::bson::*;
 use crate::cmd::{Cx, MAX_MSG, MAX_STRANGER, Outcome, Server, Session, Who, handle};
@@ -48,8 +49,6 @@ const MOST_IDLE_AGENTS: usize = 32;
 const IDLE_TIME: Duration = Duration::from_secs(5);
 /// A larger answer is the last one of its connection.
 const LARGE: usize = 256 << 10;
-/// Regular expressions and nested documents recurse, as in the threads of the pool.
-const STACK: usize = 16 << 20;
 
 /// How long a sign-in lasts, and how many there are at a time.
 const STAYS: Duration = Duration::from_secs(12 * 3600);
@@ -491,10 +490,14 @@ impl Web {
     fn cookie(&self) -> String {
         format!("kalkidb_{}", self.port)
     }
+    /// What this server's cookie holds, among all that a browser sends.
+    fn token<'c>(&self, cookies: &'c str) -> Option<&'c str> {
+        let name = self.cookie();
+        cookies.split(';').find_map(|c| c.trim().strip_prefix(&name[..])?.strip_prefix('='))
+    }
     /// The user whom this cookie belongs to.
     fn who(&self, cookies: &str) -> Option<Known> {
-        let name = self.cookie();
-        let text = cookies.split(';').find_map(|c| c.trim().strip_prefix(&name[..])?.strip_prefix('='))?;
+        let text = self.token(cookies)?;
         let mut token = [0; 32];
         crate::convert_bin::unhex(text.as_bytes(), &mut token).ok().filter(|_| text.len() == 64)?;
         let mut all = lock(&self.logins);
@@ -649,7 +652,7 @@ impl Ask<'_> {
             }
             "/api/limit" => own("setParameter", recent::set_limit),
             "/api/signout" => {
-                if let Some(t) = r.cookie.split(';').find_map(|c| c.trim().strip_prefix(&self.web.cookie()[..])?.strip_prefix('=')) {
+                if let Some(t) = self.web.token(&r.cookie) {
                     lock(&self.web.logins).retain(|l| crate::hash::hex(&l.token) != t);
                 }
                 let mut a = reply(|_| {});
@@ -704,29 +707,9 @@ pub fn session(srv: &Server, name: &str, addr: &str, client: IpAddr, server: IpA
     });
     let who = Arc::new(Who { addr: addr.into(), about: Default::default() });
     srv.introduce(&who, &about);
-    Session {
-        id: 0,
-        packs: vec![],
-        who,
-        client,
-        server,
-        // the first user is made by make_root alone
-        local: false,
-        cert: None,
-        users: user.iter().map(|u| u.0.clone()).collect(),
-        ids: user.iter().map(|u| u.1).collect(),
-        privs: vec![],
-        roles: None,
-        ver: 0,
-        acts: false,
-        scram: None,
-        gone: Default::default(),
-        apis: 0,
-        met: true,
-        last: Default::default(),
-        exhaust: false,
-        next: None,
-    }
+    let (users, ids) = (user.iter().map(|u| u.0.clone()).collect(), user.iter().map(|u| u.1).collect());
+    // no localhost exception here: the first user is made by make_root alone
+    Session { client, server, users, ids, ..Session::new(who, false, true) }
 }
 /// Runs a command to its end, as an event loop and the pool would together. None: it breaks the protocol.
 pub fn run(srv: &Server, sess: &mut Session, stats: &status::Stats, body: &[u8]) -> Option<Vec<u8>> {

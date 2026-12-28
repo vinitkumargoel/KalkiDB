@@ -1609,28 +1609,9 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) -> bool {
     let server = sock.local_addr().map_or(addr.ip(), |a| a.ip()).to_canonical();
     let who = Arc::new(Who { addr: addr.to_string(), about: Default::default() });
     srv.clients.lock().unwrap().insert(id, who.clone());
-    let sess = Session {
-        id,
-        who,
-        client: addr.ip().to_canonical(),
-        server,
-        local: addr.ip().to_canonical().is_loopback(),
-        cert: None,
-        users: vec![],
-        ids: vec![],
-        privs: vec![],
-        roles: None,
-        ver: 0,
-        acts: false,
-        scram: None,
-        gone: gone.clone(),
-        apis: 0,
-        met: false,
-        packs: vec![],
-        exhaust: false,
-        next: None,
-        last: Default::default(),
-    };
+    let client = addr.ip().to_canonical();
+    // who comes from this machine may make the first user
+    let sess = Session { id, client, server, gone: gone.clone(), ..Session::new(who, client.is_loopback(), false) };
     let c = Conn { held: Unread::default(), sock, line: Line::New, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, since: None, muted: false, wrote: false, sleeps: None, owes: None, dead: false, bulky: None, taken: Mem::default(), turned: false, gone };
     let stands = srv.db.log.stands();
     let w = all.iter().min_by_key(|w| (stands && w.pushes.load(Relaxed), w.conns.load(Relaxed))).unwrap();

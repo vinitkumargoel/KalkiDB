@@ -21,7 +21,7 @@ use crate::expr;
 use crate::follow::{self, Stream, Tap};
 use crate::guard;
 use crate::js;
-use crate::hash::crc32c;
+use crate::hash::{crc32c, hex};
 use crate::log::PUT;
 use crate::member::Owed;
 use crate::meta;
@@ -30,7 +30,7 @@ use crate::mvcc::{CONFLICT, View, WAIT};
 use crate::oplog;
 use crate::options::{Options, invalid};
 use crate::params;
-use crate::project::Proj;
+use crate::project::{Proj, USE};
 use crate::query::{self, M};
 use crate::repl::{self, Repl};
 use crate::rights::{self, On, Priv};
@@ -536,13 +536,7 @@ pub fn write_error(e: &Err, o: &mut Vec<u8>) {
         return; // MongoDB has none for a few
     }
     o.i32("code", e.code);
-    let n = code_name(e.code);
-    o.str("codeName", if n.is_empty() { "Location" } else { n });
-    if n.is_empty() {
-        // unnamed codes are called by their number
-        o.truncate(o.len() - "codeName".len() - 1 - 4 - "Location".len() - 1 - 1);
-        o.str("codeName", &format!("Location{}", e.code));
-    }
+    o.str("codeName", &code_text(e.code));
     o.extend_from_slice(&e.extra);
 }
 
@@ -859,7 +853,6 @@ enum Ran {
     /// The connection ends without an answer.
     Closes,
 }
-/// Runs a command into the reply document being built.
 /// A command with null for each option that is `undefined`.
 fn no_undefined(body: &[u8]) -> Vec<u8> {
     let mut o = vec![];
@@ -886,6 +879,7 @@ fn named_by(srv: &Server, body: &[u8], id: &El, db: &str) -> Res<Vec<u8>> {
         iter(body).skip(1).for_each(|e| o.el(&e));
     }))
 }
+/// Runs a command into the reply document being built.
 /// `strict`: it came as MongoDB's present kind of message.
 #[allow(clippy::too_many_arguments)]
 fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &[(&str, &[u8])], pooled: bool, strict: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Ran {
@@ -913,7 +907,6 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         Ran::Done(0)
     };
     let first = iter(body).next();
-    // the old form wraps the command: {$query: {...}}
     let Some(arg) = first else { return fail(&Err { code: PARSE, msg: "no command given".into(), extra: vec![] }, o) };
     let name = std::str::from_utf8(arg.key).unwrap_or("?");
     let named = get(body, b"$db");
@@ -956,7 +949,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         }
         return fail(&Err { code: UNAUTHORIZED, msg: format!("{name} may only be run against the admin database."), extra: vec![] }, o);
     }
-    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], stmts: Default::default(), until, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false, news: None };
+    let mut cx = Cx::new(srv, sess, stats, body, seqs, db, name, arg, Run::default(), until);
     let profiling = srv.db.profiling.load(Relaxed);
     cx.run.unchecked = matches!(name, "aggregate" | "mapReduce" | "mapreduce") && opt_bool(body, "bypassDocumentValidation", false);
     // one of 16 short commands is timed for all of them
@@ -1056,7 +1049,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
             let mut e = in_script(e, name, &cx.ns.take().unwrap_or_else(|| arg.as_str().map_or_else(|| format!("{db}.$cmd.{name}"), |c| format!("{db}.{c}"))));
             let label = match txn {
                 Some(true) if if op_ends(name) { (txn::transient(e.code) && !txn::retriable(e.code)) && (e.code != txn::NO_TXN || short.is_none()) } else { txn::transient(e.code) || part == Part::Router && crate::across::transient(e.code) } => "TransientTransactionError",
-                Some(t) if txn::again(e.code) && (!t || op_ends(name)) => "RetryableWriteError",
+                Some(t) if txn::retriable(e.code) && (!t || op_ends(name)) => "RetryableWriteError",
                 _ => "",
             };
             let mut labels = vec![];
@@ -1111,7 +1104,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
                     if l.len() > EMPTY.len() {
                         o.raw(ARRAY, b"errorLabels", l);
                     }
-                } else if (txn == Some(false) || op_ends(name)) && txn::again(opt_int(&w, "code", 0) as i32) {
+                } else if (txn == Some(false) || op_ends(name)) && txn::retriable(opt_int(&w, "code", 0) as i32) {
                     o.raw(ARRAY, b"errorLabels", &V::array([V::str("RetryableWriteError")]).b);
                 }
             }
@@ -1311,6 +1304,10 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
 fn agg_writes(body: &[u8]) -> bool {
     get(body, b"pipeline").is_some_and(|p| p.t == ARRAY && iter(p.v).last().is_some_and(|s| s.t == DOC && iter(s.v).next().is_some_and(|k| matches!(k.key, b"$out" | b"$merge"))))
 }
+/// Does this aggregation begin with $changeStream?
+fn is_change_stream(body: &[u8]) -> bool {
+    get(body, b"pipeline").is_some_and(|p| p.t == ARRAY && iter(p.v).next().is_some_and(|s| s.t == DOC && get(s.v, b"$changeStream").is_some()))
+}
 fn op_ends(name: &str) -> bool {
     matches!(name, "commitTransaction" | "abortTransaction")
 }
@@ -1365,10 +1362,15 @@ fn roles_of(cat: &Catalog, s: &Session) -> Vec<(String, String)> {
     cat.users.iter().filter(|u| s.ids.contains(&u.id)).flat_map(|u| u.roles.clone()).collect()
 }
 impl<'a> Cx<'a> {
+    /// A command that is about to run: it has found, changed and asked for nothing yet.
+    #[allow(clippy::too_many_arguments)]
+    fn new(srv: &'a Server, sess: &'a mut Session, stats: &'a Stats, body: &'a [u8], seqs: &'a [(&'a str, &'a [u8])], db: &'a str, name: &'a str, arg: El<'a>, run: Run, until: Option<Instant>) -> Cx<'a> {
+        Cx { srv, sess, body, seqs, db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], stmts: Default::default(), until, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false, news: None }
+    }
     /// Runs a command that this one consists of, for the same user and with the same limits.
     pub fn within<T>(&mut self, db: &str, name: &str, arg: El, body: &[u8], f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
         let run = std::mem::take(&mut self.run);
-        let mut x = Cx { srv: self.srv, sess: self.sess, body, seqs: &[], db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats: self.stats, held: None, concern: None, failed: false, retried: vec![], stmts: Default::default(), until: None, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false, news: None };
+        let mut x = Cx::new(self.srv, self.sess, self.stats, body, &[], db, name, arg, run, None);
         let r = f(&mut x);
         self.run = x.run;
         r
@@ -1377,7 +1379,7 @@ impl<'a> Cx<'a> {
     pub fn own<T>(srv: &'a Server, sess: &'a mut Session, stats: &'a Stats, body: &'a [u8], db: &'a str, f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
         let arg = iter(body).next().unwrap_or(El::MISSING);
         let name = std::str::from_utf8(arg.key).unwrap_or("");
-        f(&mut Cx { srv, sess, body, seqs: &[], db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], stmts: Default::default(), until: None, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false, news: None })
+        f(&mut Cx::new(srv, sess, stats, body, &[], db, name, arg, Run::default(), None))
     }
     /// The API parameters as errors show them. Shards don't hear of them.
     pub fn api(&self) -> String {
@@ -1571,7 +1573,7 @@ impl<'a> Cx<'a> {
                 // a transaction may be there already on another shard, where somebody has seen it
                 self.srv.db.sessions.promises.decided(&self.srv.db, log.last().ts)?;
             }
-            if shared && level == "majority" && !get(self.body, b"pipeline").and_then(|p| p.items().next()).is_some_and(|s| get(s.v, b"$changeStream").is_some()) {
+            if shared && level == "majority" && !is_change_stream(self.body) {
                 if after > log.last().ts && log.can_write() {
                     txn::reach(self.srv, after, "afterClusterTime")?;
                 }
@@ -1629,7 +1631,7 @@ impl<'a> Cx<'a> {
     }
     /// The command starts over when there is news from the other members, until its time is up.
     fn await_others(&mut self) -> Res<()> {
-        Err(self.later(Duration::from_secs(3600)).unwrap_or(Err { code: TIMEOUT, msg: "operation exceeded time limit".into(), extra: vec![] }))
+        Err(self.later(Duration::from_secs(3600)).unwrap_or_else(|| fault(TIMEOUT, "operation exceeded time limit")))
     }
     /// Reads what a majority of the members has, once that includes `after`.
     fn common_view(&mut self, mut after: u64, told: bool) -> Res<()> {
@@ -1661,7 +1663,7 @@ impl<'a> Cx<'a> {
         }
         db.log.ask_sync(db.log.written());
         waits::sleeps(waits::Why::Members);
-        Err(self.later(Duration::from_secs(3600)).unwrap_or(Err { code: TIMEOUT, msg: "operation exceeded time limit".into(), extra: vec![] }))
+        self.await_others()
     }
     /// Must clients name a version of the API, and has this one not? Other members of a cluster need not.
     fn versioned(&self) -> Res<()> {
@@ -1673,7 +1675,7 @@ impl<'a> Cx<'a> {
     }
     /// Does it read a change stream?
     pub fn streams(&self) -> bool {
-        self.streaming || self.name == "aggregate" && get(self.body, b"pipeline").is_some_and(|p| p.t == ARRAY && iter(p.v).next().is_some_and(|s| s.t == DOC && get(s.v, b"$changeStream").is_some()))
+        self.streaming || self.name == "aggregate" && is_change_stream(self.body)
     }
     /// The answer of a write whose first statement a fail point stopped.
     fn halted(&mut self, code: i32, o: &mut Vec<u8>) -> Res<()> {
@@ -1789,15 +1791,16 @@ impl<'a> Cx<'a> {
         if let Some(i) = ids.items().filter_map(|e| e.as_i64()).find(|i| *i < -1) {
             return err(72, format!("Statement id must be non-negative. Got {i}"));
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         // -1 stands for none
         if let Some(twice) = ids.items().filter_map(|e| e.as_i64()).find(|&i| i != -1 && !seen.insert(i)) {
             return err(72, format!("Statement ids must be unique within a write command. Found duplicate statement id {twice}"));
         }
-        match Some(ids.items().count()) {
-            Some(k) if k != n => err(16, format!("Number of statement ids must match the number of batch entries. Got {k} statement ids but {n} operations. Statement ids: {}", expr::json(&ids))),
-            _ => Ok(()),
+        let k = ids.items().count();
+        if k != n {
+            return err(16, format!("Number of statement ids must match the number of batch entries. Got {k} statement ids but {n} operations. Statement ids: {}", expr::json(&ids)));
         }
+        Ok(())
     }
     /// Refuses a collection that is not the one the client means by the UUID it gives in `key`.
     pub fn meant(&self, key: &str, ns: &str) -> Res<()> {
@@ -1813,7 +1816,7 @@ impl<'a> Cx<'a> {
         let (own, name) = ns.split_once('.').unwrap_or((ns, ""));
         let mut extra = vec![];
         extra.str("db", own);
-        extra.raw(BIN, b"collectionUUID", &[&[16, 0, 0, 0, 4], id].concat());
+        extra.bin("collectionUUID", 4, id);
         extra.str("expectedCollection", name);
         match admin::colls(db, own)?.iter().find(|c| c.uuid == id) {
             Some(c) => extra.str("actualCollection", c.name()),
@@ -2227,10 +2230,10 @@ fn field_path(s: &str) -> Res<()> {
     }
     for part in s.split('.') {
         if part.is_empty() {
-            return err(15998, "Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not be empty strings.");
+            return err(15998, format!("{USE} be empty strings."));
         }
         if expr::bad_dollar(part) {
-            return err(16410, format!("Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not start with '$', given '{part}'."));
+            return err(16410, format!("{USE} start with '$', given '{part}'."));
         }
     }
     Ok(())
@@ -2536,9 +2539,6 @@ impl Drop for Cur {
     }
 }
 impl Cur {
-    pub fn owned_by(&self, users: &[(String, String)]) -> bool {
-        self.owner == users
-    }
     /// Adds up to n documents to the array being written. False at the end.
     fn fill(&mut self, cx: &mut Cx, n: usize, wait: Option<i64>, o: &mut Vec<u8>) -> Res<bool> {
         // MongoDB counts what comes before the documents too
@@ -2759,7 +2759,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         let mine = get(opt_doc(cx.body, "lsid"), b"id").map(|i| i.v);
         if c.session.as_deref() != mine {
-            let show = |s: &[u8]| txn::hex(&s[5.min(s.len())..]);
+            let show = |s: &[u8]| hex(&s[5.min(s.len())..]);
             return match (&c.session, mine) {
                 (None, Some(m)) => err(50736, format!("Cannot run getMore on cursor {id}, which was not created in a session, in session {}", show(m))),
                 (Some(s), None) => err(50737, format!("Cannot run getMore on cursor {id}, which was created in session {}, without an lsid", show(s))),
@@ -2926,7 +2926,7 @@ fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let mut all = cx.srv.cursors.lock().unwrap();
         let mine = get(opt_doc(cx.body, "lsid"), b"id").map(|i| i.v);
         if let (Some(now), Some(c)) = (txn_number(cx.body), all.get(&id)) {
-            let show = |s: Option<&[u8]>| s.map_or("(None)".into(), |s| txn::hex(&s[5.min(s.len())..]));
+            let show = |s: Option<&[u8]>| s.map_or("(None)".into(), |s| hex(&s[5.min(s.len())..]));
             if c.session.as_deref() != mine {
                 return err(8912345, format!("tried to kill a cursor {id} belonging to session {} while in txn {now} of session {}", show(c.session.as_deref()), show(mine)));
             }
@@ -3033,7 +3033,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         return err(167, "Cannot override a view's default collation");
     }
     // a change stream does not take on the collation of its collection
-    let stream = p.items().next().is_some_and(|s| s.t == DOC && get(s.v, b"$changeStream").is_some());
+    let stream = is_change_stream(body);
     collate("aggregate", body, coll.as_deref().filter(|_| !stream))?;
     let rule = collation::current();
     let at = At { db: cx.db, coll: from };
@@ -3125,22 +3125,13 @@ fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         return explain::explain_of(cx, cx.body, true, o);
     }
-    match (cx.arg.as_str(), cx.arg.as_i64()) {
-        (Some(_), _) => _ = cx.ns()?,
+    match cx.arg.as_str() {
+        Some(_) => _ = cx.ns()?,
         _ if cx.arg.is_num() && (cx.arg.as_f64() == 1.0) => {}
         _ if !cx.arg.is_num() => return err(73, format!("Collection name has invalid type {}", type_name(cx.arg.t))),
         _ => return bad("Invalid command format: the 'aggregate' field must specify a collection name or 1"),
     }
-    if get(cx.body, b"pipeline").is_none() {
-        return err(40414, "BSON field 'aggregate.pipeline' is missing but a required field");
-    }
-    let p = get(cx.body, b"pipeline").unwrap_or(El::MISSING);
-    if p.t != ARRAY {
-        return err(TYPE, "A pipeline must be an array of objects");
-    }
-    if p.items().any(|s| s.t != DOC) {
-        return err(TYPE, "Each element of the 'pipeline' array must be an object");
-    }
+    stage::listed(&get(cx.body, b"pipeline").unwrap_or(El::MISSING))?;
     let Some(c) = get(cx.body, b"cursor") else { return err(PARSE, "The 'cursor' option is required, except for aggregate with the explain argument") };
     if c.t != DOC {
         return err(TYPE, "cursor field must be missing or an object");
@@ -3151,7 +3142,7 @@ fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if batch < 0 {
         return bad(format!("BSON field 'batchSize' value must be >= 0, actual value '{batch}'"));
     }
-    let stores = get(cx.body, b"pipeline").and_then(|p| iter(p.v).last()).and_then(|s| iter(s.v).next()).is_some_and(|e| matches!(e.key, b"$out" | b"$merge"));
+    let stores = agg_writes(cx.body);
     let _away = stores.then(|| crate::afar::Away::new(cx)).flatten();
     cx.afar = _away.is_some();
     cx.run.on_disk = opt_bool(cx.body, "allowDiskUse", params::on("allowDiskUseByDefault"));
@@ -3193,7 +3184,7 @@ fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     collate("count", cx.body, coll.as_deref())?;
     let filter = expr::early(|| cx.filter(get(cx.body, b"query").filter(|q| !q.is_nullish()))).map_err(|e| no_builtin(e, "count", &ns))?;
     let q = Query { filter, skip: opt_int(cx.body, "skip", 0), limit: opt_int(cx.body, "limit", 0).abs(), hint: hint(cx.body)?, ..Default::default() };
-    fits(&q.filter, coll.as_deref(), &cx.ns()?, false)?;
+    fits(&q.filter, coll.as_deref(), &ns, false)?;
     let n = match coll {
         Some(c) if c.is_view() => {
             let (mut n, most) = (-q.skip, if q.limit > 0 { q.limit } else { i64::MAX });
@@ -3229,7 +3220,7 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let filter = expr::early(|| cx.filter(get(cx.body, b"query").filter(|q| !q.is_nullish()))).map_err(|e| no_builtin(e, "distinct", &ns))?;
     let q = Query { filter, hint, fields: Some(vec![key.into()]), ..Default::default() };
-    fits(&q.filter, coll.as_deref(), &cx.ns()?, false)?;
+    fits(&q.filter, coll.as_deref(), &ns, false)?;
     if coll.is_some() && !matches!(q.filter, M::True) {
         field_path(key)?;
     }
@@ -3468,10 +3459,10 @@ fn series(c: &Coll, name: &str, m: &M, u: Option<&El>, multi: bool, upsert: bool
     }
     Ok(())
 }
-/// Inserts documents, each with its place in the command, and reports how every one of them fared.
 /// How many documents, or how many bytes of them, may be inserted at the same moment. As in MongoDB.
 const TOGETHER: usize = 500;
 const TOGETHER_BYTES: usize = 256 << 10;
+/// Inserts documents, each with its place in the command, and reports how every one of them fared.
 pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<Item = (usize, &'d [u8])>>, ordered: bool, report: &mut impl FnMut(usize, Res<()>) -> Res<()>) -> Res<()> {
     let db = &cx.srv.db;
     let stamp = !opt_bool(cx.body, "bypassEmptyTsReplacement", false);
@@ -3670,22 +3661,18 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 
-/// What an update did to one document.
-struct Changed {
-    modified: bool,
-}
-/// Stores a document's new version. `by`: the command, and whether it may leave documents invalid.
+/// Stores a document's new version, and says whether it changed. `by`: the command, and whether it may leave documents invalid.
 /// `wrote`: it counts as a change even when the document is the same. The oplog and change streams then tell it.
 /// `whole`: it was given as a whole, and then a validator sees it even when it is the same.
-fn put(d: &mut Target, rid: u32, old: &[u8], new: &[u8], (wrote, whole): (bool, bool), by: (&str, bool)) -> Res<Changed> {
+fn put(d: &mut Target, rid: u32, old: &[u8], new: &[u8], (wrote, whole): (bool, bool), by: (&str, bool)) -> Res<bool> {
     let seen = || d.c.choosy.load(Acquire) && d.c.options().validates();
     if new == old && !(wrote && d.db.log.replicated()) && !((whole || wrote) && seen()) {
-        return Ok(Changed { modified: false });
+        return Ok(false);
     }
     let new = fit(d.c, new, Some(old), by.1).map_err(|e| refused(e, by.0))?;
     shard::stays(&d.c.ns, old, &new)?;
     d.replace(rid, old, &new)?;
-    Ok(Changed { modified: true })
+    Ok(true)
 }
 /// An error that carrying out a change met, in MongoDB's words.
 fn refused(e: Err, by: &str) -> Err {
@@ -3697,10 +3684,6 @@ fn no_expr(filter: Option<El>) -> Res<()> {
         iter(d).any(|e| e.key == b"$expr" || matches!(e.key, b"$and" | b"$or" | b"$nor") && e.items().any(|x| there(x.v)))
     }
     if filter.is_some_and(|f| f.t == DOC && there(f.v)) { err(224, "$expr is not allowed in the query predicate for an upsert") } else { Ok(()) }
-}
-/// The sort of a statement that changes one document.
-fn first_by(d: &[u8]) -> Res<expr::SortSpec> {
-    sort(d, "sort")
 }
 /// Inserts what an upsert makes, unless a match has appeared meanwhile (None: search again).
 fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> {
@@ -3833,7 +3816,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             if up {
                 no_expr(get(s, at.q))?;
             }
-            let (sort, asks) = meta::knowing(meta::of_filter(&filter), || meta::asking(|| first_by(s)))?;
+            let (sort, asks) = meta::knowing(meta::of_filter(&filter), || meta::asking(|| sort(s, "sort")))?;
             natural(&sort, s)?;
             let q = Query { filter, hint: hint(s)?, sort, asks, ..Default::default() };
             if many && !q.sort.is_empty() {
@@ -3855,7 +3838,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                         let few = if matches!(u, Update::Pipe(_)) || get(s, at.u).is_some_and(|u| u.v.len() > 4096) { 1 } else { exec::FEW };
                         exec::change_many(db, &c, q2, &mut cx.run, few, &mut |d, rid, old| {
                             let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
-                            changed += (put(d, rid, old, &new, (wrote, u.replaces(old)), by)?.modified | wrote) as i64;
+                            changed += (put(d, rid, old, &new, (wrote, u.replaces(old)), by)? | wrote) as i64;
                             hits += 1;
                             Ok(())
                         })
@@ -3863,7 +3846,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                         modified = changed;
                     } else if let Some(x) = exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| {
                         let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
-                        Ok(put(d, rid, old, &new, (wrote, u.replaces(old)), by)?.modified | wrote)
+                        Ok(put(d, rid, old, &new, (wrote, u.replaces(old)), by)? | wrote)
                     })
                     .map_err(|e| refused(e, by.0))?
                     {
@@ -4154,7 +4137,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if up {
         no_expr(get(b, b"query"))?;
     }
-    let (sort, more) = meta::knowing(meta::of_filter(&filter), || meta::asking(|| first_by(b)))?;
+    let (sort, more) = meta::knowing(meta::of_filter(&filter), || meta::asking(|| sort(b, "sort")))?;
     natural(&sort, b)?;
     let q = Query { filter, sort, hint: hint(b)?, asks: asked | more, ..Default::default() };
     if cx.srv.db.log.replicated() {
