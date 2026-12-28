@@ -521,7 +521,7 @@ def indexes_made_while_a_piece_moves(cx):
     must have the same indexes then: without a unique one, one of them would let in doubles."""
     rs = cx.sharded()
     c, bad, R = rs.client(w="majority"), [], random.Random(cx.seed)
-    end, n = time.time() + cx.seconds, 0
+    end, n, changed, moved = time.time() + cx.seconds, 0, 0, 0
     while time.time() < end:
         n, name = n + 1, f"i{n}"
         x, drops = c.app[name], n % 3 == 0
@@ -531,16 +531,20 @@ def indexes_made_while_a_piece_moves(cx):
         if drops:
             x.create_index("v", name="old")
         home = c.config.databases.find_one({"_id": "app"})["primary"]
-        move = threading.Timer(R.uniform(0, 0.06), lambda: tried(lambda: rs.admin({"moveChunk": f"app.{name}", "find": {"u": 15000}, "to": "shard1" if home == "shard0" else "shard0", "_waitForDelete": True})))
+        answer = []
+        move = threading.Timer(R.uniform(0, 0.06), lambda: answer.append(tried(lambda: rs.admin({"moveChunk": f"app.{name}", "find": {"u": 15000}, "to": "shard1" if home == "shard0" else "shard0", "_waitForDelete": True}))))
         move.start()
         said = tried(lambda: x.drop_index("old") if drops else x.create_index([("u", 1), ("v", 1)], unique=True, name="new"))
         move.join()
+        changed, moved = changed + (said is None), moved + (answer == [None])
         at = [s.primary().client().app[name] for s in rs.sets[:2]]
         has = [sorted(i["name"] for i in k.list_indexes()) for k in at if k.count_documents({})]
         if said is None and any(h != has[0] or ("old" if drops else "new") in h == drops for h in has):
             bad.append(f"{'dropped' if drops else 'made'} an index while a piece moved: the shards have {has}")
         x.drop()
-    cx.note.append(f"{n} collections")
+    if not changed or not moved:
+        bad.append(f"too little happened: {changed} index changes and {moved} moves went through, of {n} of each")
+    cx.note.append(f"{n} collections, {changed} index changes, {moved} moves")
     return bad
 
 
