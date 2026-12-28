@@ -15,7 +15,7 @@ const binary = option("binary", here("../target/release/kalkidb")), shots = opti
 if (shots) mkdirSync(shots, { recursive: true });
 const same = (got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw Error(`${JSON.stringify(got)}, not ${JSON.stringify(want)}`) };
 const wait = ms => new Promise(r => setTimeout(r, ms));
-const SCREENS = ["overview", "collections", "slow-queries", "connections", "users", "replication", "server"];
+const SCREENS = ["overview", "collections", "slow-queries", "connections", "users", "agents", "replication", "server"];
 
 const servers = [];
 async function serve(...options) {
@@ -329,6 +329,85 @@ const tests = {
     await p.waitForSelector("tr[data-act=doc]");
     await p.click("tr[data-act=doc]");
     for (const t of ["Indexes", "Details", "Pipeline", "Documents"]) { await p.click(`[role=tab]:text('${t}')`); await wait(200); same([t, await p.locator("main img[src=x], dialog img[src=x]").count()], [t, 0]) }
+    await ended(p);
+  },
+
+  async "agents get a key and what they were given"() {
+    const free = await new Promise(r => { const s = createServer().listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => r(port)) }) });
+    const server = await serve("--auth", "--mcp", `127.0.0.1:${free}`), p = await open(server);
+    await p.waitForSelector("form");
+    await p.fill("[name=pwd]", "a long password");
+    await p.click("form button.main");
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "orders", documents: [{ _id: 1, total: 5, mail: "secret" }] }`, "shop");
+    await p.run(`{ insert: "pay", documents: [{ _id: 1 }] }`, "shop");
+    const call = async (key, name, args = {}) => {
+      const r = await fetch(`http://127.0.0.1:${free}/mcp`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
+      return r.ok ? (await r.json()).result : r.status;
+    };
+    const orders = { database: "shop", collection: "orders" };
+    await p.screen("agents");
+    await p.shot("agents-none");
+    await p.click("text=New agent");
+    await p.fill("[name=label]", "Claude <img src=x>");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:not([hidden])");   // nothing was chosen
+    await p.selectOption("[name=place]", "shop.orders");
+    await p.fill("[name=hide]", "mail");
+    await p.click("text=Add another");
+    same(await p.locator("dialog .place").count(), 2);
+    await p.click("dialog .place:nth-of-type(2) button");
+    await p.click("dialog summary");
+    await p.shot("agents-new");
+    await p.fill("[name=docs]", "0");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:text('from 1 to 1000')");
+    await p.fill("[name=docs]", "50");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog:has-text('Copy the key now')");
+    await p.shot("agents-key");
+    const key = (await p.textContent("dialog .copy code")).trim(), words = await p.innerText("dialog");
+    same([/^kalki_[0-9a-f]{12}_[0-9a-f]{64}$/.test(key), words.includes(`claude mcp add --transport http kalkidb http://localhost:${free}/mcp --header "Authorization: Bearer ${key}"`)], [true, true]);
+    await p.click("text=I have the key");
+    const got = (await call(key, "find", orders)).content[0].text;
+    same([got.includes('{"_id":1,"total":5}'), got.includes("secret")], [true, false]);
+    same((await call(key, "find", { database: "shop", collection: "pay" })).isError, true);
+    await p.waitForSelector("#done >> text=Refused", { timeout: 15000 });   // the page looks again by itself
+    await p.shot("agents-list");
+    await p.click("tr[data-act=agent]");
+    await p.waitForSelector("#side:has-text('shop.orders without mail')");
+    await p.shot("agents-side");
+    // what it may do changes with its next call
+    await p.click("#side >> text=Change");
+    await p.check("[name=perf]");
+    same([await p.inputValue("[name=place]"), await p.inputValue("[name=hide]"), await p.inputValue("[name=docs]")], ["shop.orders", "mail", "50"]);
+    await p.click("dialog button.main");
+    await p.toast("Saved");
+    same((await call(key, "slow_queries")).isError, false);
+    await p.click("text=Stop all");
+    await p.click("dialog button.main");
+    await p.toast("All agents are stopped");
+    same(await call(key, "find", orders), 403);
+    await p.click("tr[data-act=agent]");
+    await p.click("#side >> text=Start again");
+    await p.toast("can call again");
+    same((await call(key, "find", orders)).isError, false);
+    await p.click("tr[data-act=agent]");
+    await p.click("#side >> text=New key");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog:has-text('Copy the key now')");
+    const next = (await p.textContent("dialog .copy code")).trim();
+    same([await call(key, "find", orders), (await call(next, "find", orders)).isError], [401, false]);
+    await p.click("text=I have the key");
+    await p.screen("users");   // they are no users that sign in here
+    same(await p.locator("main tbody tr").count(), 1);
+    await p.screen("agents");
+    await p.click("tr[data-act=agent]");
+    await p.click("#side >> text=Delete");
+    await p.fill("dialog [name=name]", "Claude <img src=x>");
+    await p.click("dialog button.danger");
+    await p.toast("Agent deleted");
+    same(await call(next, "find", orders), 401);
     await ended(p);
   },
 

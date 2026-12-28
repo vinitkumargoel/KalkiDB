@@ -78,13 +78,16 @@ td .bar{display:block;width:0;height:6px;background:var(--ink);border-radius:0 3
 dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:8px 24px;margin:0}dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 pre{margin:0;background:var(--panel);border-radius:4px;padding:12px 14px;overflow-x:auto;line-height:1.6}
 .search{width:220px}.nowrap{white-space:nowrap}form .help{font-weight:400}label>.help{display:block;margin-top:4px}
-.copy{display:flex;gap:8px;align-items:center;background:var(--panel);border-radius:4px;padding:6px 6px 6px 14px}.copy code{flex:1;overflow-x:auto;white-space:nowrap}
+.copy{display:flex;gap:8px;align-items:center;background:var(--panel);border-radius:4px;padding:6px 6px 6px 14px}.copy code{flex:1;overflow-x:auto;white-space:pre}
 .log{max-height:360px;overflow:auto}
 /* floating */
 #side{position:fixed;inset:0 0 0 auto;width:min(520px,100vw);background:var(--page);border-left:1px solid var(--line);box-shadow:-8px 0 30px #0003;padding:20px 24px;overflow:auto;z-index:5;display:grid;gap:16px;align-content:start}
 dialog{border:1px solid var(--line);border-radius:4px;background:var(--page);color:var(--ink);padding:24px;width:min(480px,calc(100vw - 32px));box-shadow:0 12px 40px #0005}
 dialog::backdrop{background:#0008}dialog form{display:grid;gap:16px}.end{display:flex;justify-content:flex-end;gap:8px}
-.check{display:flex;gap:8px;align-items:start;font-weight:400}.check input{margin-top:3px;flex:none}
+.check{display:flex;gap:8px;align-items:start;font-weight:400}.check input{margin-top:3px;flex:none}.check .help{display:block}
+.did{display:grid;gap:4px;padding-top:12px;border-top:1px solid var(--line)}.did code{overflow-wrap:anywhere}
+.places{display:grid;gap:10px}.place{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:8px;align-items:end}.place button{height:36px}summary{cursor:pointer;font-weight:500}details .fields{margin-top:12px}
+dialog:has(.places,section){width:min(640px,calc(100vw - 32px))}
 #toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--ink);color:var(--page);padding:10px 16px;border-radius:4px;z-index:9;visibility:hidden;max-width:calc(100vw - 32px)}#toast.on{visibility:visible}
 /* sign in */
 .door{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);min-height:100vh}
@@ -97,6 +100,6 @@ dialog::backdrop{background:#0008}dialog form{display:grid;gap:16px}.end{display
 #menu{display:block;color:#fff;border-color:#a3abb5}#menu:hover{background:#20252b}.nav .links,.nav .who{display:none;grid-column:1/-1}.nav .open .links{display:block;margin:10px -16px 0}.nav .open .who{display:grid;padding:12px 4px}
 main{padding:20px 16px 40px}td,th{white-space:nowrap}.find{grid-template-columns:minmax(0,1fr)}.door{grid-template-columns:minmax(0,1fr);grid-template-rows:auto 1fr}.door .brand{padding:28px;grid-template-columns:260px}.door>div:last-child{place-content:start center}
 dl{grid-template-columns:minmax(0,1fr);gap:0}dd{margin-bottom:10px}}
-@media(max-width:420px){.tile{padding:12px}.tile b{font-size:22px}}
+@media(max-width:420px){.place{grid-template-columns:minmax(0,1fr)}.tile{padding:12px}.tile b{font-size:22px}}
 @media(pointer:coarse){button,input,select{min-height:44px}button.link{min-height:0;padding:10px 0}input,select,textarea{font-size:16px}input[type=checkbox],input[type=radio]{min-height:0}}
 @media(prefers-reduced-motion:no-preference){button{transition:background .1s}}

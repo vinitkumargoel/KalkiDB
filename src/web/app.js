@@ -318,11 +318,12 @@ const V = {
     show: () => { put("conns", connTable()); put("ops", opsTable()) },
   },
   users: {
-    load: async () => { const [r] = await Promise.all([look("admin", { usersInfo: { forAllDBs: true } }), !D.dbs.length || D.stale ? may(loadNames()) : null]); D.users = r.users },
+    load: async () => { const [r] = await Promise.all([look("admin", { usersInfo: { forAllDBs: true } }), !D.dbs.length || D.stale ? may(loadNames()) : null]); D.users = r.users.filter(u => !(u.db === "$external" && u.user.startsWith("agent."))) },
     html: () => head("Users", "The same users sign in here, in mongosh and in your programs.", btn("adduser", "Add user", "main"))
       + (ME.auth ? "" : alert("<b>This server doesn't ask for a sign-in,</b> so users make no difference yet. Create one who may do everything, then start the server with --auth.", "warn"))
       + table(["User", "Database", "May do", ""], (D.users || []).map((u, i) => { const me = u.user === ME.user && u.db === ME.db; return `<tr><td><b>${esc(u.user)}</b>${me ? ' <span class="help">you</span>' : ""}</td><td>${esc(u.db)}</td><td>${u.roles.map(r => esc(r.role === "root" ? "Everything (root)" : `${r.role} on ${r.db}`)).join(", ") || '<span class="help">Nothing</span>'}</td><td class="n">${btn("password", "Change password", "small", i)} ${me ? "" : btn("deluser", "Delete", "small danger", i)}</td></tr>` }), "There are no users yet."),
   },
+  agents: { load: loadAgents, html: agents, tick: n => n % 5 || !ME.auth ? [] : [pollDone()], show: () => { put("agents", agentTable()); put("done", doneTable(D.done)) } },
   replication: { load: loadReplication, html: replication },
   server: {
     load: async () => {
@@ -411,6 +412,75 @@ const cell = v => {
   return typeof v === "object" && v ? `<span class="mono">${esc(show(v).slice(0, 200))}</span>` : esc(String(v));
 };
 
+// ---- agents ----
+const askAgents = (what, more = {}) => own("agents", { do: what, ...more });
+async function loadAgents() {
+  if (!ME.auth) return;
+  const [r, log] = await Promise.all([askAgents("list"), askAgents("log")]), last = new Map(log.last.map(l => [l._id, l]));
+  D.agents = r.agents.map(a => ({ ...a, last: last.get(a.id)?.last, calls: last.get(a.id)?.calls || 0 }));
+  D.done = log.log;
+}
+/** What agents did meanwhile, counted for each. */
+async function pollDone() {
+  const { log } = await askAgents("log", { recent: true }), seen = +(D.done[0]?.ts || 0);
+  for (const e of log) { const a = +e.ts > seen && D.agents.find(a => a.id === e.agent); if (a) { a.calls++; if (!(a.last > e.ts)) a.last = e.ts } }
+  D.done = log;
+}
+/** Where agents connect to. A server that listens everywhere is reached by the name that this page has. */
+const agentsUrl = () => { const at = ME.agentsAt || "::1", host = /^(127\.|::1$)/.test(at) ? "localhost" : /^(0\.0\.0\.0|::)$/.test(at) ? location.hostname : at.includes(":") ? `[${at}]` : at; return `http${ME.tls ? "s" : ""}://${host}:${ME.agentsPort || ME.port + 2000}/mcp` };
+const placeText = a => (a.coll == null ? `All of ${a.db}` : `${a.db}.${a.coll}`) + (a.hide.length ? ` without ${a.hide.join(", ")}` : "");
+const agentState = a => a.stopped ? state("warn", "Stopped") : a.expires && a.expires <= Date.now() ? state("warn", "Expired") : ME.agentsPort ? state("ok", "Active") : '<span class="help">Can\'t connect</span>';
+const powers = a => [a.access.length ? "Read data" : "", a.perf && (a.values ? "Performance, with values" : "Performance"), a.log && "Server log"].filter(Boolean).join(", ") || "Nothing";
+const OUTCOME = { ok: () => state("ok", "Done"), refused: e => `<span title="${esc(e.why || "")}">${state("warn", "Refused")}</span>`, failed: e => `<span title="${esc(e.why || "")}">${state("bad", "Failed")}</span>` };
+const doneRow = e => { const place = esc(e.coll ? `${e.db}.${e.coll}` : ""), out = (OUTCOME[e.outcome] || OUTCOME.failed)(e), took = e.ms == null ? "" : `${num(e.ms)} ms`, docs = e.docs == null ? "" : num(e.docs); return [e, place, out, took, docs] };
+const doneTable = all => `<div class="log">${table(["When", "Agent", "Tool", "Collection", ">Took", ">Documents", "Outcome"], (all || []).map(doneRow).map(([e, place, out, took, docs]) => `<tr><td class="nowrap">${since(e.ts)}</td><td>${esc(e.label)}</td><td>${esc(e.tool || "Sign-in")}</td><td class="cut" title="${esc(e.query || "")}">${place}</td><td class="n">${took}</td><td class="n">${docs}</td><td>${out}</td></tr>`), "No agent has done anything yet.")}</div>`;
+/** The same for one agent, in the narrow panel, with what it asked and why it was refused. */
+const doneList = all => all.length ? all.slice(0, 50).map(doneRow).map(([e, place, out, took, docs]) => `<div class="did"><div class="row"><b>${esc(e.tool || "Sign-in")}</b><span>${place}</span>${out}</div><p class="help">${[since(e.ts), took, docs && many(e.docs, "document"), esc(e.client || "")].filter(Boolean).join(" · ")}</p>${e.query ? `<code>${esc(e.query)}</code>` : ""}${e.why ? `<p>${esc(e.why)}</p>` : ""}</div>`).join("") : '<p class="help">Nothing yet.</p>';
+const agentTable = () => table(["Agent", "May see", "Collections", ">Calls", "Last call", "Key ends", "State"], (D.agents || []).map((a, i) => `<tr data-act="agent" data-arg="${i}" tabindex="0"><td><b>${esc(a.label)}</b></td><td>${powers(a)}</td><td class="cut" title="${esc(a.access.map(placeText).join("\n"))}">${a.access.length ? esc(a.access.length > 2 ? many(a.access.length, "entry") : a.access.map(placeText).join("; ")) : ""}</td><td class="n">${num(a.calls)}</td><td>${a.last ? since(a.last) : "Never"}</td><td>${a.expires ? day(a.expires) : "Never"}</td><td>${agentState(a)}</td></tr>`), "There are no agents yet.");
+function agents() {
+  const top = "AI agents such as Claude Code, Codex and Cursor can look at this database. Each has a key, and gets only what you give it here.";
+  if (!ME.auth) return head("Agents", top) + alert("<b>This server doesn't ask for a sign-in,</b> so agents can't be told apart from anyone else. Start it with --auth, and with --mcp to let agents in.", "warn") + copy(`kalkidb --auth --mcp ${ME.port + 2000} …`);
+  return head("Agents", top, ((D.agents || []).some(a => !a.stopped) ? btn("stopagents", "Stop all") : "") + btn("newagent", "New agent", "main"))
+    + (ME.agentsPort ? "" : alert("<b>No agent can connect yet.</b> Restart the server with one more option. Agents on this machine then connect to the port that it names.", "warn") + copy(`--mcp ${ME.port + 2000}`))
+    + `<div id="agents">${agentTable()}</div>`
+    + `<section><h2>What agents did</h2><div id="done">${doneTable(D.done)}</div></section>`;
+}
+const day = d => d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
+/** One collection or database in the form of an agent, and the fields it doesn't get. */
+const placeRow = (a = {}) => {
+  const now = a.db ? `${a.db}.${a.coll ?? ""}` : "", dbs = D.dbs.filter(d => !HIDDEN.has(d)), known = dbs.flatMap(d => [`${d}.`, ...(D.colls[d] || []).filter(c => c.name !== "system.profile").map(c => `${d}.${c.name}`)]);
+  const one = p => `<option value="${esc(p)}" ${p === now ? "selected" : ""}>${p.endsWith(".") ? `All of ${esc(p.slice(0, -1))}` : esc(p)}</option>`;
+  return `<div class="place"><label>Collection<select name="place"><option value="">Choose</option>${(now && !known.includes(now) ? [now, ...known] : known).map(one).join("")}</select></label><label>Hidden fields<input name="hide" value="${esc((a.hide || []).join(", "))}" placeholder="email, card.number" spellcheck="false" autocomplete="off"></label>${btn("dropplace", "Remove", "small")}</div>`;
+};
+const LIMITS = [["seconds", "Seconds for a call", 10], ["docs", "Documents in an answer", 100], ["kb", "Kilobytes in an answer", 256], ["minute", "Calls in a minute", 60], ["once", "Calls at a time", 2]];
+const tick = (name, on, text, help) => `<label class="check"><input type="checkbox" name="${name}" ${on ? "checked" : ""}><span>${text}<span class="help">${help}</span></span></label>`;
+const agentForm = a => `<label>Name<input name="label" value="${esc(a.label || "")}" maxlength="80" placeholder="Claude Code of the shop team" autocomplete="off" required></label>
+<div class="places"><h3>May read these collections</h3>${(a.access || [{}]).map(placeRow).join("")}<div>${btn("addplace", "Add another", "small")}</div></div>
+<div class="places"><h3>May also see</h3>${tick("perf", a.perf, "How the server performs", "Slow queries, running operations, missing indexes, load. Names of all collections and fields can stand in them.")}${tick("values", a.values, "Values in slow queries", "Without this, an agent sees &lt;string&gt; in place of what people searched for. With it, also values of hidden fields.")}${tick("log", a.log, "The server's log", "Its lines can hold user names, addresses and parts of documents.")}</div>
+<label>Key ends on<input type="date" name="expires" value="${a.expires ? a.expires.toISOString().slice(0, 10) : ""}"><span class="help">Leave it empty for a key that never ends.</span></label>
+<details><summary>Limits</summary><div class="fields">${LIMITS.map(([k, t, n]) => `<label>${t}<input name="${k}" inputmode="numeric" value="${a.limits ? num(a.limits[k]).replaceAll(",", "") : n}" autocomplete="off" required></label>`).join("")}${tick("scans", a.scans, "May read large collections from end to end", "Otherwise a search in more than 100,000 documents needs an index.")}<label>Only from these addresses<input name="from" value="${esc((a.from || []).join(", "))}" placeholder="10.1.2.0/24, 192.168.1.7" autocomplete="off"><span class="help">Leave it empty for any address.</span></label></div></details>`;
+const words = s => s.split(",").map(x => x.trim()).filter(Boolean);
+function agentFrom(f) {
+  const hide = f.getAll("hide"), access = f.getAll("place").map((p, i) => { const [db, coll] = refs(p); return { db, ...coll && { coll }, hide: words(hide[i]) } }).filter(a => a.db), limits = {};
+  for (const [k, t] of LIMITS) { if (!/^\d{1,5}$/.test(f.get(k).trim())) throw Error(`${t}: give a whole number.`); limits[k] = +f.get(k) }
+  const o = { label: f.get("label"), access, limits, from: words(f.get("from")) };
+  for (const k of ["perf", "values", "log", "scans"]) o[k] = !!f.get(k);
+  if (o.values && !o.perf) throw Error("Values in slow queries need \"How the server performs\" too.");
+  if (!access.length && !o.perf && !o.log) throw Error("Choose a collection, or something else that this agent may see.");
+  if (f.get("expires")) { o.expires = new Date(f.get("expires") + "T23:59:59Z"); if (o.expires <= Date.now()) throw Error("The key has to end on a later day.") }
+  return o;
+}
+async function formNames() { await loadNames(); await Promise.all(D.dbs.filter(d => !HIDDEN.has(d)).slice(0, 50).map(d => may(loadColls(d)))) }
+/** The key, and what each program needs. It is the only time that the key can be seen. */
+function showKey(title, key) {
+  const url = agentsUrl(), auth = `Authorization: Bearer ${key}`, part = (t, help, text) => `<section><h3>${t}</h3>${help ? `<p class="help">${help}</p>` : ""}${copy(text)}</section>`;
+  ask(title, `${alert("<b>Copy the key now.</b> The server keeps no copy that anyone could read.", "warn")}${copy(key)}
+${part("Claude Code", "Run this in a terminal:", `claude mcp add --transport http kalkidb ${url} --header "${auth}"`)}
+${part("Codex", "Add this to ~/.codex/config.toml:", `[mcp_servers.kalkidb]\nurl = "${url}"\nhttp_headers = { "Authorization" = "Bearer ${key}" }`)}
+${part("Cursor and others", "Add this to .cursor/mcp.json, or where the program keeps its MCP servers:", JSON.stringify({ mcpServers: { kalkidb: { url, headers: { Authorization: `Bearer ${key}` } } } }, null, 2))}`, "I have the key", () => {});
+  $(".end [data-act=cancel]", dlg).remove();
+}
+
 // ---- the door ----
 const here = () => /^(localhost|127\..*|\[::1\])$/.test(location.hostname);
 const door = () => { const first = ME.first; return `<div class="door"><div class="brand"><img src="logo.svg" alt="KalkiDB"></div><div><form data-form="${first ? "first" : "signin"}"><div><h1>${first ? "Create the first user" : "Sign in"}</h1><p class="help">${first ? "This database has no users yet. The first one may do everything, here and in mongosh." : esc(location.host)}</p></div>
@@ -418,7 +488,7 @@ ${location.protocol === "http:" && !here() ? alert("<b>This connection isn't enc
 <label>Username<input name="user" autocomplete="username" ${first ? 'value="admin"' : ""} required autofocus></label><label>Password<input name="pwd" type="password" autocomplete="${first ? "new-password" : "current-password"}" ${first ? 'minlength="12"' : ""} required>${first ? '<span class="help">At least 12 characters.</span>' : ""}</label><p class="err" role="alert" hidden></p><button class="main">${first ? "Create user and sign in" : "Sign in"}</button><p class="help">${first ? "Only a browser on the server's own machine sees this page." : "Use the name and password of any database user. You see what that user may see."}</p></form></div></div>` };
 
 // ---- drawing ----
-const NAV = { overview: "Overview", collections: "Collections", "slow-queries": "Slow queries", connections: "Connections", users: "Users", replication: "Replication", server: "Server" };
+const NAV = { overview: "Overview", collections: "Collections", "slow-queries": "Slow queries", connections: "Connections", users: "Users", agents: "Agents", replication: "Replication", server: "Server" };
 const inside = () => ME.auth === false || !!ME.user;
 const where = () => V[location.hash.slice(1)] ? location.hash.slice(1) : "overview";
 let turn = 0;
@@ -547,6 +617,23 @@ ${!s.key ? /^COLLSCAN/.test(plan) ? '<p class="help">There is no index that woul
     if (u.user === ME.user && u.db === ME.db) await api("signin", { user: u.user, db: u.db, pwd: f.get("pwd") }); // the change has ended this sign-in
     say("Password changed.");
   }) },
+  newagent: async () => {
+    await formNames();
+    ask("New agent", agentForm({ expires: new Date(Date.now() + 90 * 86400000) }), "Create agent", async f => { const r = await askAgents("new", agentFrom(f)); await again(); showKey("The new agent's key", r.key) });
+  },
+  agent: async (i, tr) => {
+    const a = D.agents[i], { log } = await askAgents("log", { id: a.id, recent: true });
+    openSide(esc(a.label), `<div class="row">${btn("editagent", "Change", "main", i)}${btn("stopagent", a.stopped ? "Start again" : "Stop", "", i)}${btn("rekey", "New key", "", i)}${btn("delagent", "Delete", "danger", i)}</div>
+${facts([["State", agentState(a)], ["May see", powers(a)], ...a.access.map((x, i) => [i ? "" : "Collections", esc(placeText(x))]), ["Limits", `${many(a.limits.seconds, "second")}, ${many(a.limits.docs, "document")} and ${num(a.limits.kb)} KB for a call; ${many(a.limits.minute, "call")} a minute, ${num(a.limits.once)} at a time`], a.scans && ["Large collections", "May be read from end to end"], a.from.length && ["Addresses", esc(a.from.join(", "))], ["Key ends", a.expires ? day(a.expires) : "Never"], ["Made", `${day(a.created)} by ${esc(a.owner)}`]])}
+<section><h3>What it did</h3>${doneList(log)}</section>`, tr);
+  },
+  editagent: async i => { const a = D.agents[i]; await formNames(); ask(`Change ${esc(a.label)}`, agentForm(a), "Save", async f => { await askAgents("change", { id: a.id, ...agentFrom(f) }); await again(); say("Saved. It holds from the agent's next call.") }) },
+  stopagent: async i => { const a = D.agents[i]; await askAgents("stop", { id: a.id, stopped: !a.stopped }); await again(); say(a.stopped ? "The agent can call again." : "Stopped. Its next call is refused.") },
+  stopagents: () => ask("Stop all agents?", "<p>Their next calls are refused. You can start each one again, with the key that it has.</p>", "Stop all", async () => { await askAgents("stopAll"); await again(); say("All agents are stopped.") }),
+  rekey: i => { const a = D.agents[i]; ask("Make a new key?", `<p>The key that ${esc(a.label)} has now stops working at once. What it may do stays as it is.</p>`, "Make a new key", async () => { const r = await askAgents("key", { id: a.id }); await again(); showKey("The new key", r.key) }) },
+  delagent: i => { const a = D.agents[i]; sure(`Delete agent ${esc(a.label)}?`, "Its key stops working at once. What it did stays in the log.", a.label, "Delete agent", async () => { await askAgents("delete", { id: a.id }); await again(); say("Agent deleted.") }) },
+  addplace: (_, b) => b.parentNode.insertAdjacentHTML("beforebegin", placeRow()),
+  dropplace: (_, b) => b.closest(".place").remove(),
   deluser: a => { const u = D.users[a]; sure(`Delete user ${esc(u.user)}?`, "Programs that sign in as this user lose access at once.", u.user, "Delete user", async () => { await cmd(u.db, { dropUser: u.user }); await again(); say("User deleted.") }) },
 };
 const newId = () => { const b = crypto.getRandomValues(new Uint8Array(12)); new DataView(b.buffer).setUint32(0, Date.now() / 1000); return new Id(hex(b)) };
