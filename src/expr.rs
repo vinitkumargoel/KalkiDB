@@ -647,6 +647,15 @@ impl Ex {
         }
         Ok(hold.el())
     }
+    /// Is it only made of what never fails, whatever the document?
+    pub fn sure(&self) -> bool {
+        match self {
+            Ex::Const(_) | Ex::Path(None, _) => true,
+            Ex::And(v) | Ex::Or(v) => v.iter().all(Ex::sure),
+            Ex::Compare(_, a) => a.iter().all(Ex::sure),
+            _ => false,
+        }
+    }
     /// Is the value true?
     pub fn test<'a>(&'a self, c: &Ctx<'a>) -> Res<bool> {
         match self {

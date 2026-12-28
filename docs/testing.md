@@ -51,6 +51,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/chaos/run.py` | replica sets and sharded clusters whose members are killed, cut off, frozen and run out of disk, while transactions and chunk moves go on |
 | `tests/many.py` | `updateMany` and `deleteMany` in collections of all sizes, by one client against a model and by many at once, with transactions: each match must be changed once, and an index counted once, also when the command moves to another thread |
 | `tests/filterorder.py` | filters whose conditions stand in any order must find what the conditions find one by one |
+| `tests/exprscan.py` | filters inside `$expr`, as Prisma sends them and random ones: with an index they must find what the expression finds document by document, in every kind of command, and must not read a whole collection |
 | `tests/pipeorder.py` | random pipelines must answer the same when their stages may not change places |
 | `tests/joins.py` | the same as `tests/lookup.py`, and inner pipelines that find the same for every document, in views, transactions and snapshots, and always with the newest writes. `tests/joinstate.py` changes everything that such a pipeline reads between the batches |
 | `tests/lookup.py` | random joins must find with their temporary table what going through the collection finds, also beside writes |
