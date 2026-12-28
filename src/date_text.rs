@@ -877,7 +877,7 @@ fn field(r: &mut Reader, c: u8, iso: &mut Iso) -> Result<(), &'static str> {
             let rest = rest.trim_start_matches([' ', '\t', '\n', '\r', '\x0B', '\x0C']);
             let digits = rest.strip_prefix(['+', '-']).unwrap_or(rest);
             let n: i64 = digits[..digits.bytes().take_while(u8::is_ascii_digit).count()].parse().unwrap_or(0);
-            r.shift = Shift::By((sign * if rest.starts_with('-') { -n } else { n }) as i32 as i64);
+            r.shift = Shift::By(i64::wrapping_mul(sign, if rest.starts_with('-') { -n } else { n }) as i32 as i64);
         }
     }
     Ok(())
@@ -894,5 +894,14 @@ mod tests {
             assert_eq!(e.code, 159, "{s}: {}", e.msg);
         }
         assert!(read(b"2024-01-01 -24 month", None, &Zone::Utc).is_ok());
+    }
+    #[test]
+    fn a_huge_minute_offset_wraps_as_in_a_release_build() {
+        let f = Format::parse("%Y-%m-%d %Z", b"YmdZ").unwrap();
+        for s in ["2024-01-01 +9223372036854775807", "2024-01-01 -9223372036854775807"] {
+            // what the release build does: the product wraps, and 32 bits of it are kept
+            let _ = read(s.as_bytes(), Some(&f), &Zone::Utc);
+        }
+        assert_eq!(read(b"2024-01-01 +60", Some(&f), &Zone::Utc).unwrap(), read(b"2024-01-01 +01:00", None, &Zone::Utc).unwrap());
     }
 }
