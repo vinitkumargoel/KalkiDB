@@ -133,7 +133,7 @@ fn far_off(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
         "findAndModify" | "findandmodify" => r.modify(o),
         "create" => r.create(o),
         "drop" => r.drop(o),
-        "dropDatabase" => r.drop_database(o),
+        "dropDatabase" => r.drop_database(),
         "createIndexes" => r.create_indexes(o),
         "dropIndexes" | "deleteIndexes" => r.drop_indexes(o),
         "collMod" => r.everywhere(o, false, |_, _, _| Ok(())),
@@ -144,7 +144,7 @@ fn far_off(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
         "listCollections" => r.list_collections(o),
         "listDatabases" => r.list_databases(o),
         "convertToCapped" | "cloneCollectionAsCapped" => r.at_seat(o),
-        "renameCollection" => r.rename(o),
+        "renameCollection" => r.rename(),
         "explain" => r.explain(o),
         "isdbgrid" => {
             o.i32("isdbgrid", 1);
@@ -679,14 +679,13 @@ pub fn command(db: &str, body: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
     let (kept, rule) = (options(), collation::current());
     collation::set(None);
     let mut sess = crate::afar::session();
-    let mut out = begun();
+    let mut out = vec![];
+    let at = out.begin();
     let r = Cx::own(mesh::srv().unwrap(), &mut sess, STATS.get_or_init(Default::default), &b, db, |cx| go(cx, never, &mut out));
     set_options(kept);
     collation::set(rule);
     r?;
-    out.push(0);
-    let n = out.len() as u32;
-    out[..4].copy_from_slice(&n.to_le_bytes());
+    out.end(at);
     Ok(out)
 }
 /// Learns which shards there are.
@@ -778,7 +777,7 @@ impl<'a> R<'a, '_> {
         let Some(g) = g else {
             // a view whose documents are on several shards
             let p = crate::users::stages(b)?;
-            let (c, vars) = (self.cx.arg.as_str().unwrap().to_string(), get(b, b"let").map_or(vec![], |l| l.v.to_vec()));
+            let c = self.cx.arg.as_str().unwrap().to_string();
             let rest = doc(|o| {
                 for k in ["collation", "let"] {
                     if let Some(e) = get(b, k.as_bytes()) {
@@ -787,7 +786,6 @@ impl<'a> R<'a, '_> {
                 }
             });
             let stages: Vec<Vec<u8>> = iter(&p.b).map(|e| e.v.to_vec()).collect();
-            let _ = vars;
             let a = far(self.cx.srv, self.cx.db, &c, stages, &rest, &[], 0)?;
             return cmd::open_cursor(self.cx, Kind::Agg(Box::new(a)), ns, batch, single, false, o);
         };
@@ -1953,12 +1951,11 @@ fn own_txn(cx: &mut Cx, db: &str, name: &str, coll: &str, s: &[u8], stmt: i32) -
     });
     let never: Run1 = |cx, _| err(59, format!("{} cannot run here", cx.name));
     HOMED.set(false);
-    let mut out = begun();
+    let mut out = vec![];
+    let at = out.begin();
     let arg = iter(&b).next().unwrap();
     let r = cx.within(db, name, arg, &b, |x| run(x, never, &mut out));
-    out.push(0);
-    let n = out.len() as u32;
-    out[..4].copy_from_slice(&n.to_le_bytes());
+    out.end(at);
     let r = r.and_then(|_| crate::shard::no_write_error(out.clone()));
     let homed = HOMED.replace(false);
     let end = |cx: &mut Cx, name: &str| {
@@ -1986,9 +1983,6 @@ fn own_txn(cx: &mut Cx, db: &str, name: &str, coll: &str, s: &[u8], stmt: i32) -
     Ok(out)
 }
 /// The beginning of a document whose length is still to come.
-fn begun() -> Vec<u8> {
-    vec![0; 4]
-}
 fn sent_nothing(lots: &[(String, Vec<usize>)], out: &Outcome) -> bool {
     lots.len() == 1 && out.n == 0 && out.errors.is_empty()
 }
@@ -2266,16 +2260,15 @@ impl<'a> R<'a, '_> {
                 _ => None,
             };
             let m = self.filter(b, &*self.route(&ns)?)?;
-            let mut a = begun();
+            let mut a = vec![];
+            let at = a.begin();
             let images = doc(|o| {
                 let x = doc(|o| o.extend_from_slice(&e.extra));
                 o.doc("pre", opt_doc(&x, "preImage"));
                 o.doc("post", opt_doc(&x, "postImage"));
             });
             self.cx.put_modified(&images, opt_bool(b, "new", false), &proj, &m, &mut a)?;
-            a.push(0);
-            let n = a.len() as u32;
-            a[..4].copy_from_slice(&n.to_le_bytes());
+            a.end(at);
             Ok(a)
         })
         .map_err(|e| if mesh::lost(e.code) { labelled(e, retry) } else { e })?;
@@ -2402,7 +2395,7 @@ impl<'a> R<'a, '_> {
         pass_on(&d, o);
         Ok(())
     }
-    fn drop_database(&mut self, o: &mut Vec<u8>) -> Res<()> {
+    fn drop_database(&mut self) -> Res<()> {
         self.cx.fields(&[(self.cx.name, "n!")])?;
         if matches!(self.cx.db, "admin" | "config") {
             return err(20, format!("Cannot drop '{}' database", self.cx.db));
@@ -2411,10 +2404,9 @@ impl<'a> R<'a, '_> {
         self.config(|o| o.str("_dropDatabase", &db))?;
         let pre = format!("{db}.");
         self.m.routes.write().unwrap().retain(|k, _| *k != db && !k.starts_with(&pre));
-        let _ = o;
         Ok(())
     }
-    fn rename(&mut self, _: &mut Vec<u8>) -> Res<()> {
+    fn rename(&mut self) -> Res<()> {
         self.cx.fields(&[(self.cx.name, "s!"), ("to", "s!")])?;
         let (from, to) = (self.cx.arg.as_str().unwrap_or("").to_string(), opt_str(self.cx.body, "to").unwrap_or("").to_string());
         let replace = opt_bool(self.cx.body, "dropTarget", false);
@@ -2432,7 +2424,7 @@ impl<'a> R<'a, '_> {
         self.m.forget(&to);
         Ok(())
     }
-    /// Sends the command to every shard that has the collection. `raw`: and shows what each of them said. `check`: what a sharded
+    /// Sends the command to every shard that has the collection. It shows what each of them said; `whole`: and what the first said, at the top. `check`: what a sharded
     /// collection does not allow, looked at again whenever this router learns anew where the collection is.
     fn everywhere(&mut self, o: &mut Vec<u8>, whole: bool, check: impl Fn(&Self, &Route, &Table) -> Res<()>) -> Res<()> {
         let ns = self.cx.ns()?;

@@ -193,27 +193,6 @@ pub fn linked(env: &mut Env, coll: &str, field: &str, links: &[V<'static>]) -> R
 }
 /// A session for commands of the server's own.
 pub fn session() -> Session {
-    let here = std::net::IpAddr::from([127, 0, 0, 1]);
-    Session {
-        roles: None,
-        packs: vec![],
-        id: 0,
-        who: std::sync::Arc::new(crate::cmd::Who { addr: String::new(), about: Default::default() }),
-        client: here,
-        server: here,
-        local: true,
-        cert: None,
-        users: vec![],
-        ids: vec![],
-        privs: vec![],
-        ver: 0,
-        acts: false,
-        scram: None,
-        gone: Default::default(),
-        apis: 0,
-        met: true,
-        exhaust: false,
-        next: None,
-        last: Default::default(),
-    }
+    // it speaks for the server: from this machine, and has said hello
+    Session::new(std::sync::Arc::new(crate::cmd::Who { addr: String::new(), about: Default::default() }), true, true)
 }

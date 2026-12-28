@@ -6,7 +6,6 @@ use crate::err::*;
 use crate::hash::hex;
 use crate::mesh::{self, Mesh};
 use crate::oplog::doc;
-use crate::route::STALE;
 use crate::router::{self, again};
 use crate::shard::put_majority;
 use crate::txn::{self, Key, NO_TXN};
@@ -228,7 +227,7 @@ pub fn end(cx: &mut Cx, m: &Mesh, o: &mut Vec<u8>) -> Res<()> {
         if m.set(&at).is_err() {
             router::know_shards(m)?;
         }
-        return ask(cx, m, &at, num, &[], o);
+        return ask(cx, m, &at, num, &[]);
     };
     let (readers, writers): (Vec<String>, Vec<String>) = {
         let t = t.lock().unwrap();
@@ -276,11 +275,11 @@ fn commit(cx: &Cx, m: &Mesh, num: i64, readers: &[String], writers: &[String], o
             router::pass_on(&d, o);
             Ok(())
         }
-        [first, ..] => ask(cx, m, first, num, writers, o),
+        [first, ..] => ask(cx, m, first, num, writers),
     }
 }
 /// Has one shard see a transaction through on several, or say what became of it.
-fn ask(cx: &Cx, m: &Mesh, at: &str, num: i64, shards: &[String], _: &mut Vec<u8>) -> Res<()> {
+fn ask(cx: &Cx, m: &Mesh, at: &str, num: i64, shards: &[String]) -> Res<()> {
     let b = doc(|o| {
         o.i64("_commit", num);
         if let Some(s) = get(cx.body, b"lsid") {
@@ -295,5 +294,5 @@ fn ask(cx: &Cx, m: &Mesh, at: &str, num: i64, shards: &[String], _: &mut Vec<u8>
 }
 /// Does the transaction have to be run again as a whole after this?
 pub fn transient(code: i32) -> bool {
-    code == STALE || again(code) || txn::transient(code) || mesh::lost(code) || code == 133
+    again(code) || txn::transient(code) || mesh::lost(code) || code == 133
 }

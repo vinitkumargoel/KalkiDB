@@ -15,6 +15,7 @@ use crate::oplog::{self, doc};
 use crate::query;
 use crate::route::{Key, Route, STALE, Table};
 use crate::shard::{self, put_majority};
+use crate::store::internal_db;
 use crate::{state, work};
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
@@ -240,7 +241,7 @@ impl<'a> Boss<'a> {
         state::one(&self.srv.db, &format!("config.{coll}"), id)
     }
     fn shards(&self) -> Res<Vec<(String, String)>> {
-        Ok(self.rows("shards", EMPTY)?.iter().map(|d| (opt_str(d, "_id").unwrap_or("").to_string(), opt_str(d, "host").unwrap_or("").to_string())).collect())
+        shard_hosts(self.srv)
     }
     pub fn route(&self, ns: &str) -> Res<Route> {
         Route::read(ns, &doc(|o| put_routing(self.srv, ns, o).unwrap_or(())))
@@ -543,6 +544,10 @@ fn range(key: &[u8], all: &[(&[u8], &[u8])], own: bool) -> Vec<u8> {
         o.bool("own", own);
     })
 }
+/// Each shard's name and where it is.
+fn shard_hosts(srv: &Server) -> Res<Vec<(String, String)>> {
+    Ok(rows(srv, "shards", EMPTY)?.iter().map(|d| (opt_str(d, "_id").unwrap_or("").to_string(), opt_str(d, "host").unwrap_or("").to_string())).collect())
+}
 fn put_shards(o: &mut Vec<u8>, all: &[(String, String)]) {
     let a = o.begin_el(ARRAY, b"shards");
     for (i, (id, host)) in all.iter().enumerate() {
@@ -679,8 +684,7 @@ fn routing(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
     }
     put_routing(srv, ns, o)?;
-    let shards: Vec<_> = rows(srv, "shards", EMPTY)?.iter().map(|d| (opt_str(d, "_id").unwrap_or("").to_string(), opt_str(d, "host").unwrap_or("").to_string())).collect();
-    put_shards(o, &shards);
+    put_shards(o, &shard_hosts(srv)?);
     Ok(())
 }
 fn shard_doc(boss: &Boss, id: &str) -> Res<Vec<u8>> {
@@ -725,7 +729,7 @@ fn add_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }),
         SHORT,
     )?;
-    let names: Vec<String> = get(&list, b"databases").iter().flat_map(|a| a.items()).filter_map(|e| opt_str(e.v, "name").map(str::to_string)).filter(|n| !matches!(&n[..], "admin" | "local" | "config")).collect();
+    let names: Vec<String> = get(&list, b"databases").iter().flat_map(|a| a.items()).filter_map(|e| opt_str(e.v, "name").map(str::to_string)).filter(|n| !internal_db(n)).collect();
     for n in &names {
         if let Some(d) = boss.one("databases", n)? {
             return err(20, format!("can't add shard '{at}' because a local database '{n}' exists in another {}", opt_str(&d, "primary").unwrap_or("")));
@@ -741,7 +745,7 @@ fn add_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }),
         SHORT,
     )
-    .map_err(|e| if e.code == 59 { Err { code: 20, msg: format!("{at} was not started with --shardsvr"), extra: vec![] } } else { e })?;
+    .map_err(|e| if e.code == 59 { fault(20, format!("{at} was not started with --shardsvr")) } else { e })?;
     let mut w = vec![set(
         "shards",
         &with_id(&id),
@@ -1038,7 +1042,7 @@ fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(238, "time-series collections cannot be sharded by this server");
     }
     let (dbname, coll) = ns.split_once('.').unwrap();
-    if matches!(dbname, "admin" | "local") || dbname == "config" || coll.starts_with("system.") {
+    if internal_db(dbname) || coll.starts_with("system.") {
         return err(20, format!("Special collection '{ns}' can't be registered in the sharding catalog"));
     }
     let count = opt_int(b, "numInitialChunks", 0);
@@ -1130,7 +1134,7 @@ fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             }))?;
         }
         if !(iter(k).count() == 1 && iter(k).next().unwrap().key == b"_id" && !key.hashed()) {
-            let name = iter(k).map(|e| format!("{}_{}", String::from_utf8_lossy(e.key), if e.t == STR { "hashed" } else { "1" })).collect::<Vec<_>>().join("_");
+            let name = index_name(k);
             ask(&doc(|o| {
                 o.str("createIndexes", coll);
                 let a = o.begin_el(ARRAY, b"indexes");
@@ -1185,6 +1189,10 @@ fn filled(key: &Key, d: &[u8]) -> Vec<u8> {
         iter(d).for_each(|e| o.el(&e));
         key.fields.iter().skip(iter(d).count()).for_each(|(p, _)| o.raw(MINKEY, p.s.as_bytes(), b""));
     })
+}
+/// What the index that is made for a shard key is called.
+fn index_name(key: &[u8]) -> String {
+    iter(key).map(|e| format!("{}_{}", String::from_utf8_lossy(e.key), if e.t == STR { "hashed" } else { "1" })).collect::<Vec<_>>().join("_")
 }
 /// Does the index key begin with the fields of the shard key, in any order, so that it can be unique on each shard alone?
 pub fn prefixes(shard_key: &[u8], index: &[u8]) -> bool {
@@ -1565,8 +1573,7 @@ fn move_chunk(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.i32("millis", start.elapsed().as_millis() as i32);
     Ok(())
 }
-/// Moves a chunk to another shard.
-/// Moves a chunk. `now`: what stays behind goes at once. Gives the id of the mark for that.
+/// Moves a chunk to another shard. `now`: what stays behind goes at once. Gives the id of the mark for that.
 pub fn give(boss: &Boss, t: &Table, ns: &str, c: &crate::route::Chunk, to: &str, now: bool) -> Res<String> {
     let from = c.shard.to_string();
     if from == to {
@@ -1683,9 +1690,9 @@ fn carry_out(boss: &Boss, d: &[u8]) -> Res<()> {
     }
     boss.write(&unset("ddl", &with_id(text("_id")))).map(|_| ())
 }
-/// A decision, for `carry_out`. `wait`: who asks where this is waits until all is done.
+/// A decision, for `carry_out`. `wait`: who asks where this is waits until all is done. `shown`: the shard whose change is the one
+/// that change streams tell of.
 #[allow(clippy::too_many_arguments)]
-/// `shown`: the shard whose change is the one that change streams tell of.
 fn decision(id: &str, what: &str, ns: &str, from: &str, uuid: &[u8], shards: &[String], wait: &[&str], shown: &str) -> Vec<u8> {
     doc(|o| {
         o.str("shown", shown);
@@ -1805,7 +1812,7 @@ fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 fn move_primary(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let Some(name) = cx.arg.as_str() else { return err(TYPE, "movePrimary needs the name of a database") };
     let Some(to) = opt_str(cx.body, "to") else { return err(40414, "BSON field 'movePrimary.to' is missing but a required field") };
-    if matches!(name, "admin" | "config" | "local") {
+    if internal_db(name) {
         return err(72, format!("Can't move primary for {name} database"));
     }
     let boss = Boss::new(cx.srv)?;
@@ -2048,7 +2055,7 @@ fn reshard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     check_unique(ns, &ix, k)?;
     if !ix.iter().any(|i| serves(i, k)) {
         // it needs one, as in MongoDB, which makes it itself
-        let name = iter(k).map(|e| format!("{}_{}", String::from_utf8_lossy(e.key), if e.t == STR { "hashed" } else { "1" })).collect::<Vec<_>>().join("_");
+        let name = index_name(k);
         for s in t.owners() {
             boss.ask(
                 s,
@@ -2213,8 +2220,7 @@ fn zone_range(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if boss.rows("shards", &doc(|o| o.str("tags", zone)))?.is_empty() {
         return err(177, format!("zone {zone} does not exist"));
     }
-    if let Some(d) = old.filter(|d| opt_str(d, "tag") == Some(zone)) {
-        let _ = d;
+    if old.is_some_and(|d| opt_str(d, "tag") == Some(zone)) {
         return Ok(());
     }
     if let Some(d) = have.iter().find(|d| key.bound(opt_doc(d, "min")) < hi && key.bound(opt_doc(d, "max")) > lo) {

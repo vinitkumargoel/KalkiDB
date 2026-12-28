@@ -248,8 +248,6 @@ pub fn run(srv: &Arc<Server>) {
         if !matches!(r, Ok(true)) {
             wait = LATER;
         }
-        // what it reads was cached for a time that is over
-        LEFT.lock().unwrap().iter_mut().for_each(|l| l.shrink_to_fit());
     }
 }
 
