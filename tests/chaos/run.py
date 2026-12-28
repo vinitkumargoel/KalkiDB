@@ -3,8 +3,21 @@ usage: run.py [--server <binary>] [--only <text>] [--seed n] [--seconds n] [--jo
 --server takes our binary (default target/release/kalkidb), or "mongodb": the real one that the comparison harness
 downloads must pass every test, which is how the tests themselves are tested. Prints one JSON object per test; exit code 1 if any failed.
 Needs root on Linux with iptables, ext4 and loop devices. KEEP=1 keeps the servers' files and logs."""
-import argparse, json, multiprocessing, os, subprocess, sys, time, traceback
+import argparse, json, multiprocessing, os, signal, subprocess, sys, time, traceback
 from concurrent.futures import ThreadPoolExecutor
+
+
+class TooSlow(BaseException):
+    """Not an Exception, so that no test catches it on the way."""
+
+
+def too_slow(*_):
+    raise TooSlow
+
+
+def limit(seconds):
+    """How long a test may take. The parent kills it later than this, which leaves servers, mounts and iptables chains behind."""
+    return seconds * 8 + 240
 
 
 def main():
@@ -30,10 +43,16 @@ def main():
         name, area, feature, f = next(t for t in tests.TESTS if t[0] == o.one)
         cx, t0 = tests.Cx(o.server, o.seed, o.seconds), time.time()
         try:
+            signal.signal(signal.SIGALRM, too_slow)
+            signal.alarm(int(limit(o.seconds)))
             bad = f(cx)
+            signal.alarm(0)
             broken = [f"{s.name} stopped by itself: {s.tail(500)}" for r in cx.open for s in r.servers if not s.up]
             bad = bad + broken
+        except TooSlow:
+            bad = [f"the test did not finish in {limit(o.seconds):g} s", traceback.format_exc()[-500:]]
         except Exception as e:
+            signal.alarm(0)
             bad = [f"{type(e).__name__}: {str(e)[:1200]}", traceback.format_exc()[-500:]]
         gone, bad = [b for b in bad if b.startswith(load.OLD)], [b for b in bad if not b.startswith(load.OLD)]
         for b in gone:
@@ -61,7 +80,7 @@ def main():
 
     def one(t):
         try:
-            r = subprocess.run([sys.executable, __file__, "--one", t[0], "--server", os.path.abspath(o.server), "--seed", str(o.seed), "--seconds", str(o.seconds)], capture_output=True, text=True, timeout=o.seconds * 8 + 240)
+            r = subprocess.run([sys.executable, __file__, "--one", t[0], "--server", os.path.abspath(o.server), "--seed", str(o.seed), "--seconds", str(o.seconds)], capture_output=True, text=True, timeout=limit(o.seconds) + 90)   # time to clean up
             line = "\n".join(x for x in r.stdout.strip().split("\n") if x.startswith("{"))
             ok = all(json.loads(x)["status"] == "pass" for x in line.split("\n"))
         except (subprocess.TimeoutExpired, ValueError) as e:
