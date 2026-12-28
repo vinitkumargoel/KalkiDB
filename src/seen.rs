@@ -239,6 +239,10 @@ pub fn forget(c: &Coll, shape: Option<&str>) {
     mine.all.retain(|x| shape.is_some_and(|s| x.shape != s));
     mine.known.clear();
 }
+/// The same for a collection that is no more.
+pub fn dropped(c: &Coll) {
+    own().seen.choices.write().unwrap().remove(&c.id);
+}
 /// The documents of $planCacheStats.
 pub fn list_plans(cx: &mut Cx, c: &Coll) -> Res<Vec<u8>> {
     let now = indexes(c);

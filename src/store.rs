@@ -270,9 +270,30 @@ impl Coll {
         if let Some(u) = all.iter().find(|u| u.0 == me) {
             return u.1.clone();
         }
+        if all.len() >= 64 {
+            Coll::fold(&mut all);
+        }
         let u: Arc<Uses> = Arc::default();
         all.push((me, u.clone()));
         u
+    }
+    /// Adds up the counters that no thread holds any more, as most of those threads have ended.
+    #[cold]
+    fn fold(all: &mut Vec<(u64, Arc<Uses>)>) {
+        let mut sum = Uses::default();
+        all.retain_mut(|(_, u)| {
+            let Some(u) = Arc::get_mut(u) else { return true };
+            sum.n.iter_mut().zip(&mut u.n).for_each(|(a, b)| *a.get_mut() += *b.get_mut());
+            let took = sum.took.get_mut().unwrap();
+            for t in u.took.get_mut().unwrap().drain(..) {
+                match took.iter_mut().find(|x| x.0 == t.0 && x.1 == t.1) {
+                    Some(x) => x.2 += t.2,
+                    None => took.push(t),
+                }
+            }
+            false
+        });
+        all.push((NOBODY, Arc::new(sum)));
     }
     /// Commands and microseconds for each kind in USES, over all threads, and reads of the whole collection.
     pub fn used(&self) -> [u64; 2 * USES.len() + 1] {
@@ -576,6 +597,8 @@ pub struct Db {
 }
 
 static COUNTERS: AtomicU64 = AtomicU64::new(0);
+/// No thread has this number.
+const NOBODY: u64 = u64::MAX;
 /// A number for counters that only one thread at a time adds to.
 pub fn new_counter() -> u64 {
     COUNTERS.fetch_add(1, Relaxed)
@@ -1215,6 +1238,7 @@ impl Db {
             c.gone.store(self.log.last().ts, Release);
         }
         c.drop.store(true, Release);
+        crate::seen::dropped(&c);
         self.dropped.lock().unwrap().push(c);
     }
 
