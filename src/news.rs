@@ -1,7 +1,7 @@
 //! What commands that wait for news wait for, so that a write has only those look again that it may concern. The log is read
 //! once for all of them. In doubt they look: an event that nobody is told of is worse than a look in vain.
 use crate::cmd::Server;
-use crate::follow::Reader;
+use crate::follow::{Names, Reader};
 use crate::lock::Mutex;
 use crate::log::{NOTE, SEG};
 use crate::oplog::HIDDEN;
@@ -127,7 +127,7 @@ pub struct Book {
 pub struct Pages {
     /// The log has been read up to `upto`, and the next record is there. None: it could not be read.
     log: Option<Reader>,
-    names: Option<Reader>,
+    names: Names,
     upto: u64,
     /// The changes that everyone has to look at: of the catalog, or those that have not been read.
     all: Scope,
@@ -223,8 +223,8 @@ impl Pages {
             return;
         }
         let mut n = 0;
-        let (log, names) = (self.log.take(), self.names.take());
-        if let (Some(mut log), Some(mut names)) = (log, names) {
+        let mut names = std::mem::take(&mut self.names);
+        if let Some(mut log) = self.log.take() {
             let r = log.read(db, upto, &mut |log, group| {
                 let ts = log.rec(group[group.len() - 1].off).stamp().unwrap().ts;
                 let at = (group[0].seq, group[0].off % SEG);
@@ -244,7 +244,7 @@ impl Pages {
                         let d = n.ns.split_once('.').map_or(&n.ns[..], |x| x.0);
                         self.note(Some(&n.ns), ts, at);
                         self.note(Some(d), ts, at);
-                        if !matches!(d, "admin" | "config" | "local") {
+                        if !crate::store::internal_db(d) {
                             self.note(Some(""), ts, at);
                         }
                     }
@@ -253,13 +253,13 @@ impl Pages {
                 n < MOST
             });
             if r.is_ok() && n < MOST && self.scopes.len() < SCOPES {
-                (self.log, self.names, self.upto) = (Some(log), Some(names), upto);
+                (self.log, self.names, self.upto) = (Some(log), names, upto);
                 return;
             }
         }
         // from here on, then
         self.scopes.retain(|_, s| s.waiting > 0);
-        (self.log, self.names) = (Reader::after(db, upto).ok(), Reader::after(db, upto).ok());
+        self.log = Reader::after(db, upto).ok();
         (self.upto, self.all, self.due) = (upto, Scope { lost: upto, ..Scope::default() }, true);
     }
 }
