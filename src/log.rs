@@ -228,6 +228,11 @@ pub fn miss(want: &Want) {
 pub fn missed() -> Option<(usize, usize)> {
     MISSED.take()
 }
+/// May more be asked for with these parts? Of large documents a few are enough: with little memory the first would be gone again before
+/// the last is there.
+pub fn few(want: &Want) -> bool {
+    want.iter().map(|p| p.1).sum::<usize>() < 8 << 20
+}
 /// Has the disk begin with these parts. Hold no lock that says they stay: what is gone meanwhile is passed over.
 pub fn ask(want: &mut Want) {
     want.sort_unstable();

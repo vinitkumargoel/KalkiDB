@@ -27,7 +27,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/security/` | the same attacks on ours and MongoDB, and attacks on the dashboard and on the door for AI agents ([which there are](../tests/security/README.md)) |
 | `tests/image.py` | the Docker image as [docker.md](docker.md) says to run it: sign-in, health, stops, kills, TLS, backups |
 | `tests/waits.py` | makes commands wait for each reason there is, and checks that the server names it |
-| `tests/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory, a cold start with more data than memory |
+| `tests/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory, a cold start with more data than memory, large documents that are read ahead |
 | `tests/shrink.py` | compressed data files (`--compress`) on a small btrfs disk: every document comes back as it was, also after kills, and a full disk refuses writes and takes them again after deletes |
 | `tests/catalog.py` | collections are made, changed, renamed and dropped, and roles given and taken, on a slow disk (`fail.c`): once a client has its answer all others must see the change, transactions must see all of it or nothing, and nobody else may wait for the disk |
 | `tests/repair.py` | damages databases in many ways: each repair must open, hold nothing that was never written, and tell what is missing or old |

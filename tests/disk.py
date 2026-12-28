@@ -1,12 +1,13 @@
 """Takes the disk and the memory away from the server and checks that nothing it confirmed is lost.
-usage: disk.py <server binary> <port> <section>...   sections: full fail damage memory cold   (env N: rounds, SEED)
+usage: disk.py <server binary> <port> <section>...   sections: full fail damage memory cold large   (env N: rounds, SEED)
   full    a small disk fills up: writes are refused, reads and deletes go on, and space freed is used again
   fail    fail.so (see fail.c) makes one system call fail at a random moment
   damage  random bytes, cut-off, missing and swapped files: the server says so or starts with nothing wrong in what it has
   memory  a 160 MB memory limit with ten times that in data and heavy queries (needs cgroups)
+  large   documents of nearly a megabyte with less memory than 64 of them take: what is read ahead must not be gone again before its turn
   cold    data three times the memory the server sees, scattered by updates: starts, index builds, sorts on _id and drops find
           everything, and read the disk in large pieces (needs cgroups)
-Build the server with --features tiny-segments. "full", "memory" and "cold" need root."""
+Build the server with --features tiny-segments. "full", "memory", "cold" and "large" need root."""
 import os, random, shutil, signal, subprocess, sys, tempfile, threading, time
 import bson, pymongo
 from pymongo.errors import AutoReconnect, OperationFailure, PyMongoError
@@ -200,6 +201,18 @@ def cold():
     rest = sum(len(bson.encode(d)) + 24 for d in have["b"].values())
     while live() > rest * 1.01: assert time.time() < end, (live(), rest); time.sleep(.1)
     stop(p, c); print("cold: OK,", n, "documents, at most", most, "waits for a page"); time.sleep(.5); os.rmdir(g); no_panic("cold")
+def large():
+    old = os.path.exists("/sys/fs/cgroup/memory/tasks"); g = f"/sys/fs/cgroup{'/memory' if old else ''}/kalkidb-{port}l"; os.makedirs(g, exist_ok=True); data = root + "/large"
+    open(g + ("/memory.limit_in_bytes" if old else "/memory.max"), "w").write(str(36 << 20))
+    p, c, why = start(data, wait=60, wrap=("sh", "-c", f'echo $$ > {g}/cgroup.procs; exec "$@"', "sh")); assert p, why
+    pad = R.randbytes(900_000); c.db.a.create_index("k")
+    for i in range(200): c.db.a.insert_one({"_id": i, "k": i % 40, "pad": pad[i:]})
+    asked = lambda: int(next(l for l in open(f"/proc/{p.pid}/io") if l.startswith("read_bytes")).split()[1])
+    for q in ({"k": {"$gte": 0}}, {"k": {"$in": list(range(40))}}, {"_id": {"$in": list(range(200))}}):
+        os.sync(); open("/proc/sys/vm/drop_caches", "w").write("1"); n = asked()
+        assert c.db.a.aggregate([{"$match": q}, {"$group": {"_id": None, "n": {"$sum": "$_id"}}}]).next()["n"] == 19900
+        n = (asked() - n) / 180e6; assert n < 4, (q, f"read {n:.1f} times")
+    stop(p, c); print("large: OK"); time.sleep(.5); os.rmdir(g); no_panic("large")
 running = []
 try:
     for s in sections: globals()[s]()

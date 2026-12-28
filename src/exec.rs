@@ -594,6 +594,9 @@ impl Scan {
                     let e = id.el();
                     if self.tries < TRIES && d.lacks_id(log, &e, &mut run.cold) {
                         for id in v[at.n + 1..].iter().take(self.ahead) {
+                            if !log::few(&run.cold) {
+                                break;
+                            }
                             d.lacks_id(log, &id.el(), &mut run.cold);
                         }
                         (self.ahead, self.tries) = ((self.ahead * 2).min(MANY), self.tries + 1);
@@ -2455,7 +2458,12 @@ pub fn soon<'a>(db: &Db, ns: &str, ids: impl Iterator<Item = El<'a>>, run: &mut 
     // what is wrong with it, the changes themselves find out
     let Ok(Some(c)) = db.coll(ns) else { return Ok(true) };
     let Ok(d) = c.look() else { return Ok(true) };
-    ids.for_each(|id| _ = d.lacks_id(&db.log, &id, &mut run.cold));
+    for id in ids {
+        if !log::few(&run.cold) {
+            break;
+        }
+        d.lacks_id(&db.log, &id, &mut run.cold);
+    }
     drop(d);
     if !run.cold.is_empty() {
         run.fetch()?;

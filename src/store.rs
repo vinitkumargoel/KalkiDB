@@ -2199,7 +2199,12 @@ impl Data {
         if !all.next().is_some_and(|off| log.lacks(off, size(), want)) {
             return false;
         }
-        all.for_each(|off| _ = log.lacks(off, size(), want));
+        for off in all {
+            if !crate::log::few(want) {
+                break;
+            }
+            log.lacks(off, size(), want);
+        }
         true
     }
     /// The same for what find_id() will look at.
