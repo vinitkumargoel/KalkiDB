@@ -3801,6 +3801,10 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                         // these may take long for each document
                         let few = if matches!(u, Update::Pipe(_)) || get(s, at.u).is_some_and(|u| u.v.len() > 4096) { 1 } else { exec::FEW };
                         exec::change_many(db, &c, q2, &mut cx.run, few, &mut |d, rid, old| {
+                            if u.idle(old).map_err(|e| refused(e, by.0))? {
+                                hits += 1;
+                                return Ok(());
+                            }
                             let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
                             changed += (put(d, rid, old, &new, (wrote, u.replaces(old)), by)?.modified | wrote) as i64;
                             hits += 1;
@@ -3809,6 +3813,9 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                         .map_err(|e| refused(e, by.0))?;
                         modified = changed;
                     } else if let Some(x) = exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| {
+                        if u.idle(old).map_err(|e| refused(e, by.0))? {
+                            return Ok(false);
+                        }
                         let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
                         Ok(put(d, rid, old, &new, (wrote, u.replaces(old)), by)?.modified | wrote)
                     })
@@ -4138,6 +4145,11 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     exec::emit(old, &proj, &q.filter, o)?;
                     return d.remove(rid, old);
                 };
+                if u.idle(old).map_err(|e| refused(e, by.0))? {
+                    changed.set(false);
+                    o.raw(DOC, b"value", &[]);
+                    return exec::emit(old, &proj, if new { &M::True } else { &q.filter }, o);
+                }
                 let (doc, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
                 changed.set(doc != old);
                 o.raw(DOC, b"value", &[]);

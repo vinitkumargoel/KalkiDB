@@ -398,6 +398,18 @@ impl Update {
     pub fn replaces(&self, old: &[u8]) -> bool {
         matches!(self, Update::Replace(u, _) if u[..] != *old)
     }
+    /// Is it certain, without making the new document, that this one stays as it is? That saves copying a large one just to find it the
+    /// same. False says nothing: apply() tells.
+    pub fn idle(&self, old: &[u8]) -> Res<bool> {
+        const SMALL: usize = 1024; // is copied as fast
+        const FEW: usize = 16;
+        let Update::Ops { items, positional: false, .. } = self else { return Ok(false) };
+        if !(SMALL..=MAX_DOC).contains(&old.len()) || items.len() > FEW || items.iter().any(|i| i.segs.iter().any(|s| s.starts_with(b"$")) || !i.insert_only && !i.op.may_idle()) {
+            return Ok(false);
+        }
+        let list: Vec<&Item> = items.iter().filter(|i| !i.insert_only).collect();
+        stays(old, &list, 0)
+    }
     /// The document after the update, and whether that counts as a change even if it is the same. `insert` is set
     /// when an upsert is making a new one.
     pub fn apply(&self, old: &[u8], filter: &M, insert: bool) -> Res<(Vec<u8>, bool)> {
@@ -752,6 +764,25 @@ fn blocked(cx: &Cx, e: Option<&El>, way: &Way, items: &[&Item], d: usize) -> Res
     Ok(())
 }
 
+/// Do the items (which share segs[..d]) leave this document as it is? It goes the way of edit(), and gives up where that is not simple.
+fn stays(old: &[u8], items: &[&Item], d: usize) -> Res<bool> {
+    let mut used = 0u32;
+    for e in iter(old) {
+        work::spend(1 + items.len())?;
+        let mine: Vec<&Item> = items.iter().enumerate().filter(|(_, i)| *i.segs[d] == *e.key).map(|(k, i)| (used |= 1 << k, *i).1).collect();
+        let same = match mine[..] {
+            [] => true,
+            [i] if i.segs.len() == d + 1 => i.op.keeps(&e)?,
+            _ => e.t == DOC && mine.iter().all(|i| i.segs.len() > d + 1) && stays(e.v, &mine, d + 1)?,
+        };
+        if !same {
+            return Ok(false);
+        }
+    }
+    // what is not there need not be taken away
+    Ok(items.iter().enumerate().all(|(k, i)| used & 1 << k != 0 || !i.op.creates()))
+}
+
 /// Copies a document or array into o with the items (which share segs[..d]) applied.
 fn edit(cx: &Cx, way: Option<&Way>, old: &[u8], array: bool, items: &[&Item], d: usize, o: &mut Vec<u8>) -> Res<()> {
     let start = o.begin();
@@ -902,6 +933,24 @@ impl Op {
             Op::Bit(b) => Op::Bit(b.clone()),
             Op::Rename(s) => Op::Rename(s.clone()),
         }
+    }
+    /// Can keeps() say yes, or a missing field do?
+    fn may_idle(&self) -> bool {
+        matches!(self, Op::Set(_) | Op::Min(_) | Op::Max(_) | Op::Unset | Op::AddToSet(_) | Op::Pull(..) | Op::PullAll(_))
+    }
+    /// Would apply() give this value back, and nothing count as changed? No error is met here: then it says no, and apply() finds it.
+    fn keeps(&self, e: &El) -> Res<bool> {
+        const FEW: usize = 12;
+        // to go through a long array takes as long as to copy it, so it is counted like that
+        let array = |few: bool| if few && e.t == ARRAY { work::spend(e.v.len() / 8).map(|_| true) } else { Ok(false) };
+        Ok(match self {
+            Op::Set(v) => (v.t, &v.b[..]) == (e.t, e.v),
+            Op::Min(v) | Op::Max(v) => (v.el().cmp(e) == Ordering::Less) != matches!(self, Op::Min(_)) || v.el().same(e),
+            Op::AddToSet(each) => array(each.len() <= FEW)? && each.iter().all(|x| iter(e.v).any(|y| y.same(&x.el()))),
+            Op::Pull(m, items) => array(true)? && !iter(e.v).any(|x| m.takes(&x, *items)),
+            Op::PullAll(p) => array(p.len() <= FEW)? && !iter(e.v).any(|x| p.iter().any(|y| y.el().same(&x))),
+            _ => false,
+        })
     }
     /// Makes the field when it is missing.
     fn creates(&self) -> bool {
