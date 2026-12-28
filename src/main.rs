@@ -58,6 +58,7 @@ mod expire;
 mod explain;
 mod fail;
 mod failpoint;
+mod fill;
 mod expr;
 mod flow;
 mod follow;

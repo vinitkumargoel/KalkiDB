@@ -40,12 +40,18 @@ try:
     def build(x,r):
         k,o=r.choice(IDX); nm=x.create_index(k,**o); check(x,nm,r) if r.random()<.5 else None
         if r.random()<.7: x.drop_index(nm)
+    def several(x,r):
+        # in one command they are built side by side, all of them or none
+        ms=[pymongo.IndexModel(k,**o) for k,o in r.sample(IDX,r.randint(2,5))]; names=x.create_indexes(ms)
+        for nm in names: check(x,nm,r)
+        for nm in names:
+            if r.random()<.7: x.drop_index(nm)
     def check(x,nm,r):
         with x.database.client.start_session() as s, s.start_transaction():
             f={"a":{"$gt":100,"$lt":100+r.randrange(300)}} if nm in ("a_1","part","la","u_1") else {"l":r.randrange(300)} if nm=="l_1" else {"a":r.randrange(500)}
             scan=sorted(v["_id"] for v in x.find(f,{"_id":1},session=s).hint([("$natural",1)])); ix=sorted(v["_id"] for v in x.find(f,{"_id":1},session=s).hint(nm))
             if scan!=ix: bad.append(f"{nm} {f}: scan {len(scan)}, index {len(ix)}")
-    ts=[threading.Thread(target=go,args=(nm,f,k)) for k,(nm,f) in enumerate([("read",read),("read",read),("snap",snap),("insert",ins),("insert",ins),("update",upd),("delete",dele),("txn",txn),("build",build),("build",build)])]
+    ts=[threading.Thread(target=go,args=(nm,f,k)) for k,(nm,f) in enumerate([("read",read),("read",read),("snap",snap),("insert",ins),("insert",ins),("update",upd),("delete",dele),("txn",txn),("build",build),("build",build),("build",several)])]
     [t.start() for t in ts]; [t.join() for t in ts]
     for k,o in IDX: c.create_index(k,**o)
     v=a.t.command("validate","c",full=True)

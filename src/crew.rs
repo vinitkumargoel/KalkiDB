@@ -34,6 +34,18 @@ impl Crew {
     pub fn helpers(&self) -> usize {
         self.0
     }
+    /// Has each helper do this once.
+    pub fn send<'s>(&mut self, s: &'s Scope<'s, '_>, f: impl Fn() + Send + Copy + 's) -> usize {
+        let one = || {
+            let place = Place;
+            start(s, move || {
+                let _vital = Vital("helper");
+                let _place = place;
+                f()
+            })
+        };
+        (0..std::mem::take(&mut self.0)).filter(|_| one()).count()
+    }
 }
 impl Drop for Crew {
     fn drop(&mut self) {

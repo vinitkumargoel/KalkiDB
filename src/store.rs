@@ -4,6 +4,7 @@
 //! to commit a transaction: that locks them in the order of their ids. A collection can be in use for long, so nobody waits
 //! for one with the catalog locked.
 use crate::fail;
+use crate::fill::Placed;
 use crate::lock::Mutex;
 use crate::auth::{self, Cred, Mech};
 use crate::bson::*;
@@ -1603,6 +1604,9 @@ impl Db {
         }
         let here = cat.colls.remove(&c.ns);
         let old = cat.colls.remove(to);
+        // whoever is building an index looks for it in the old one
+        d.idx.retain(|i| i.done());
+        d.by_id.take_if(|i| !i.done());
         let new = Arc::new(Coll::new(c.id, to, c.uuid, options, std::mem::take(d)));
         cat.colls.insert(to.into(), new.clone());
         if c.ns != to {
@@ -2081,7 +2085,7 @@ pub fn duplicate(ns: &str, i: Option<&Def>, doc: &[u8], key: &[u8]) -> Err {
     i.map_or_else(|| dup(ns, &id_def(), doc, b""), |i| dup(ns, i, doc, key))
 }
 /// `key` is the one that clashes. A key another index would have made is no use, so the fields as they are do as well.
-fn dup(ns: &str, i: &Def, doc: &[u8], key: &[u8]) -> Err {
+pub fn dup(ns: &str, i: &Def, doc: &[u8], key: &[u8]) -> Err {
     let kv = i.values_of(doc, key).unwrap_or_else(|| {
         let mut kv = Vec::new();
         let a = kv.begin();
@@ -2158,7 +2162,7 @@ impl Data {
     }
     /// The indexes that hold (or should hold) this record.
     fn trees(&mut self, rid: u32) -> impl Iterator<Item = &mut Index> {
-        self.idx.iter_mut().chain(self.by_id.iter_mut().map(|b| &mut **b)).filter(move |i| rid < i.upto)
+        self.idx.iter_mut().chain(self.by_id.iter_mut().map(|b| &mut **b)).filter(move |i| rid < i.upto.load(Relaxed))
     }
     /// Indexes queries may use.
     pub fn ready(&self) -> impl Iterator<Item = &Index> {
@@ -2534,7 +2538,7 @@ impl Data {
             let full = |k: &Vec<u8>| [&k[..], &rid.to_be_bytes()].concat();
             for k in a.v.iter().filter(|k| b.v.binary_search(k).is_err()) {
                 work::keyed(0, 1);
-                i.tree.remove(&full(k));
+                i.remove(&full(k));
                 if p.keep && i.def.unique {
                     freed.push(unique_key(&i.def.name, k));
                 }
@@ -2616,7 +2620,7 @@ impl Data {
                     freed.push(unique_key(&i.def.name, &k));
                 }
                 k.extend_from_slice(&rid.to_be_bytes());
-                i.tree.remove(&k);
+                i.remove(&k);
             }
         }
         self.bytes -= old.len() as u64;
@@ -2627,10 +2631,10 @@ impl Data {
         self.busy = false;
         if self.ids.count == 0 {
             // an empty index can forget what it once held
-            for i in self.trees(0) {
+            for i in self.trees(0).filter(|i| i.gone.is_none()) {
                 let def = std::mem::replace(&mut i.def, id_def());
-                let (uses, since, upto, born, from) = (i.uses.load(Relaxed), i.since, i.upto, i.born, i.from);
-                *i = Index { uses: AtomicU64::new(uses), since, upto, born, from, ..Index::new(def) };
+                let (uses, since, upto, born, from) = (i.uses.load(Relaxed), i.since, i.upto.load(Relaxed), i.born, i.from);
+                *i = Index { uses: AtomicU64::new(uses), since, upto: upto.into(), born, from, ..Index::new(def) };
             }
         }
         self.ver += 1;
@@ -2716,33 +2720,19 @@ impl Data {
 fn chooses(log: &Log) -> bool {
     !log.replicated() || log.can_write()
 }
-/// Finds the index being built again after the lock was let go.
-type Pick = for<'a> fn(&'a mut Data, &str) -> Option<&'a mut Index>;
 impl Coll {
-    /// Fills an index that is already in place, a few records per lock, while reads and writes go on.
-    fn fill(&self, log: &Log, name: &str, pick: Pick, tick: &mut dyn FnMut() -> Res<()>) -> Res<()> {
+    /// Fills an index that is already in place, while reads and writes go on: most of it at once, see lay(), and the rest a few records
+    /// per lock.
+    pub fn fill(&self, log: &Log, born: u64, beside: usize, tick: &mut dyn FnMut() -> Res<()>) -> Res<()> {
+        self.lay(log, born, beside, tick)?;
         let mut seen = u32::MAX;
         let (mut asked, mut want) = (crate::log::Asked::default(), vec![]);
         loop {
-            // what it reads next, from the disk while nothing is locked
-            {
-                let d = self.read();
-                let from = d.idx.iter().chain(d.by_id.as_deref()).filter(|i| !i.done()).map(|i| i.upto).min().unwrap_or(0);
-                let next: Vec<u64> = (0..1024).filter_map(|n| d.ids.off(d.ids.at(from as i64 + n))).collect();
-                let (low, high) = (next.iter().min().unwrap_or(&0), next.iter().max().unwrap_or(&0));
-                if log.is_wide() && high - low > (next.len() * d.usual() * 4) as u64 {
-                    // they lie far apart, and what was read around those before them may be gone again
-                    next.iter().for_each(|&off| _ = log.lacks(off, d.usual(), &mut want));
-                } else {
-                    next.iter().for_each(|&off| _ = asked.lacks(log, off, &mut want));
-                }
-            }
-            crate::log::fetch(&mut want);
+            let from = self.read().opened(born)?.upto.load(Relaxed);
+            self.read_ahead(log, from, &mut asked, &mut want);
             let mut d = self.write();
             let end = d.ids.len() as u32;
-            let gone = || err(27, format!("index {name} was dropped while it was built"));
-            let Some(i) = pick(&mut d, name) else { return gone() };
-            let from = i.upto;
+            let i = d.open(born)?;
             let def = std::mem::replace(&mut i.def, id_def());
             // twice what was added since the last round, at least: whoever is let in may add more, and the end has to come
             let least = end.saturating_sub(seen).saturating_mul(2);
@@ -2773,7 +2763,7 @@ impl Coll {
                 }
             }
             keys.sort_unstable_by(|a, b| a.1.v.first().cmp(&b.1.v.first())); // neighbours go to the same part of the tree
-            let i = pick(&mut d, "_id_").unwrap(); // under its stand-in name
+            let i = d.open(born).unwrap();
             i.def = def;
             let mut clash = None;
             for (rid, k) in keys {
@@ -2783,7 +2773,7 @@ impl Coll {
                 }
                 i.put(k, rid);
             }
-            i.upto = to;
+            *i.upto.get_mut() = to;
             if let Some((rid, k)) = clash {
                 let i = &*i as *const Index;
                 // SAFETY: i points into d, which stays locked and is only read here.
@@ -2792,7 +2782,7 @@ impl Coll {
                 r = Data::check_unique(i, &k, rid, &self.ns, doc);
             }
             if r.is_ok() && to == end {
-                pick(&mut d, name).unwrap().upto = NO_RID;
+                *d.open(born).unwrap().upto.get_mut() = NO_RID;
                 self.note(&d);
                 return Ok(());
             }
@@ -2802,59 +2792,42 @@ impl Coll {
             self.give_way();
         }
     }
-    /// Adds an index, unless it is there already (false). `compare` says whether an existing one is the same (true) or clashes (an error).
-    pub fn build_index(&self, log: &Log, def: Def, compare: fn(&Def, &Def) -> Res<bool>, tick: &mut dyn FnMut() -> Res<()>) -> Res<bool> {
-        let name = def.name.clone();
-        let mut tick = || {
-            if chooses(log) {
-                self.room()?;
-            }
-            tick()
-        };
-        let tick: &mut dyn FnMut() -> Res<()> = &mut tick;
-        let failed = |e: Err| {
-            note(Event::BuildFailed, (e.code == DUP) as u64);
-            e
-        };
-        let _work;
-        loop {
-            let mut d = self.write();
-            if self.drop.load(Acquire) {
-                return err(crate::exec::MOVED, "");
-            }
-            let mut wait = self.promised.load(Acquire) > 0;
-            for i in &d.idx {
-                if compare(&i.def, &def)? {
-                    if i.done() {
-                        return Ok(false);
-                    }
-                    wait = true; // someone else is building it
-                }
-            }
-            if !wait {
-                note(Event::Build, 1);
-                _work = waits::work(waits::Work::Index);
-                if d.ids.count <= SMALL.0 && d.bytes <= SMALL.1 {
-                    let i = d.build(log, def, &self.ns, tick).map_err(failed)?;
-                    note(Event::KeysSorted, i.tree.len as u64);
-                    note(Event::BytesSorted, i.tree.mem() as u64);
-                    d.idx.push(i);
-                    self.note(&d);
-                    return Ok(true);
-                }
-                d.idx.push(Index { upto: 0, ..Index::new(def) });
-                break;
-            }
-            drop(d);
-            tick()?;
-            std::thread::sleep(std::time::Duration::from_millis(2));
+    /// Gives a new index its place, and builds it if that is little work.
+    pub fn place(&self, log: &Log, def: Def, compare: fn(&Def, &Def) -> Res<bool>, tick: &mut dyn FnMut() -> Res<()>) -> Res<Placed> {
+        let mut d = self.write();
+        if self.drop.load(Acquire) {
+            return err(crate::exec::MOVED, "");
         }
-        let pick: Pick = |d, n| d.idx.iter_mut().find(|i| i.def.name == n);
-        let r = self.fill(log, &name, pick, tick).map_err(failed);
-        if r.is_err() {
-            self.write().idx.retain(|i| i.def.name != name || i.done());
+        let mut wait = self.promised.load(Acquire) > 0;
+        for i in &d.idx {
+            if compare(&i.def, &def)? {
+                if i.done() {
+                    return Ok(Placed::There);
+                }
+                wait = true; // someone else is building it
+            }
         }
-        r.map(|_| true)
+        if wait {
+            return Ok(Placed::Busy(def));
+        }
+        note(Event::Build, 1);
+        if d.ids.count > SMALL.0 || d.bytes > SMALL.1 {
+            let i = Index::open(def);
+            let born = i.born;
+            d.idx.push(i);
+            return Ok(Placed::Open(born));
+        }
+        let _work = waits::work(waits::Work::Index);
+        let i = d.build(log, def, &self.ns, tick)?;
+        note(Event::KeysSorted, i.tree.len as u64);
+        note(Event::BytesSorted, i.tree.mem() as u64);
+        d.idx.push(i);
+        self.note(&d);
+        Ok(Placed::Built)
+    }
+    /// May a build go on?
+    pub fn go_on(&self, log: &Log) -> Res<()> {
+        if chooses(log) { self.room() } else { Ok(()) }
     }
     /// Makes sure the ordered _id index exists.
     pub fn need_by_id(&self, log: &Log, tick: &mut dyn FnMut() -> Res<()>) -> Res<()> {
@@ -2869,9 +2842,11 @@ impl Coll {
                 }
                 None => {
                     let def = d.id_def();
-                    d.by_id = Some(Box::new(Index { upto: 0, ..Index::new(def) }));
+                    let i = Index::open(def);
+                    let born = i.born;
+                    d.by_id = Some(Box::new(i));
                     drop(d);
-                    let r = self.fill(log, "_id_", |d, _| d.by_id.as_deref_mut(), tick);
+                    let r = self.fill(log, born, 1, tick);
                     if r.is_err() {
                         self.write().by_id = None;
                     }

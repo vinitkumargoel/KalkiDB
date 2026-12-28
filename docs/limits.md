@@ -30,6 +30,9 @@ What to know before you move an application over. [compatibility.md](compatibili
   server is stopped and leave them out of backups. They hold values of your documents, so keep them as private as the data.
 - All cores build the indexes, also those of a single collection. That needs memory for a moment beside what the indexes keep: opening 3 million
   documents with 3 extra indexes that were not saved took up to 390 MB instead of 209 MB on 4 cores. When too little is left, large indexes are built one after the other.
+- **`createIndexes` on a collection in use** builds the indexes of one command side by side on at most half of the cores, while others read and write. Until
+  a new index is ready it may take up to a quarter of the free memory beside what it keeps: four indexes on 4 million documents took up to 380 MB instead of the 190 MB
+  that they need afterwards. With less it takes longer. A clash in a unique index can be found only at the end, so a write that causes one meanwhile goes through and the build fails.
 - **New documents are refused when indexes fill the memory**, with code 146, instead of the system ending the server, which could then not start
   again. The limit is three quarters of the machine's or container's memory and leaves at least 128 MB of it, or half of a machine with less than 256 MB. `--memoryLimit <megabytes>` sets
   another, and 0 turns it off. Reads, deletes and updates that need no more index memory go on. The log warns from 90% on. Only indexes and the

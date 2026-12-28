@@ -6,7 +6,7 @@ use crate::err::*;
 use crate::plan::{Range, Seek, Test, after};
 use crate::query::{Cmp, M, P, Path, seg_index};
 use crate::spec::{self, Kind};
-use std::sync::atomic::{AtomicU8, AtomicU64};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 pub const NO_RID: u32 = u32::MAX;
 /// Longest key stored whole; longer ones end in a hash of the rest, which keeps equality but not order.
@@ -178,7 +178,9 @@ pub struct Index {
     pub uses: AtomicU64,
     pub since: i64,
     /// While being built: documents from this record id on are not in it yet.
-    pub upto: u32,
+    pub upto: AtomicU32,
+    /// While `tree` has only what has changed since the build began, see fill.rs: keys that have gone and were not in it.
+    pub gone: Option<Box<Tree>>,
     /// No other index has this number, also none made later under the same name.
     pub born: u64,
     /// Of whatever a snapshot at this optime or later sees in another version, Extra::replaced() was told if its keys here changed.
@@ -213,7 +215,7 @@ impl Index {
     pub fn new(def: Def) -> Index {
         let seen = def.key.iter().map(|_| AtomicU8::new(0)).collect();
         static BORN: AtomicU64 = AtomicU64::new(0);
-        Index { def, tree: Tree::default(), multikey: false, arrays: vec![], cut: false, paths: vec![], seen, uses: AtomicU64::new(0), since: crate::expr::now(), upto: NO_RID, born: BORN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, from: u64::MAX }
+        Index { def, tree: Tree::default(), multikey: false, arrays: vec![], cut: false, paths: vec![], seen, uses: AtomicU64::new(0), since: crate::expr::now(), upto: AtomicU32::new(NO_RID), gone: None, born: BORN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, from: u64::MAX }
     }
     pub fn keys(&self, doc: &[u8]) -> Res<Keys> {
         self.def.keys(doc)
@@ -240,7 +242,28 @@ impl Index {
         Ok(())
     }
     pub fn done(&self) -> bool {
-        self.upto == NO_RID
+        self.upto.load(Relaxed) == NO_RID
+    }
+    /// An index that is to be filled while others use the collection.
+    pub fn open(def: Def) -> Index {
+        Index { upto: AtomicU32::new(0), ..Index::new(def) }
+    }
+    /// Where the keys of an index with this definition are put together.
+    pub fn beside(def: &Def) -> Index {
+        Index { seen: def.key.iter().map(|_| AtomicU8::new(0)).collect(), ..Index::new(Def::default()) }
+    }
+    /// Takes over what was put together there.
+    pub fn join(&mut self, o: Index) {
+        self.note(&Keys { multikey: o.multikey, arrays: o.arrays, cut: o.cut, paths: o.paths, seen: o.seen.into_iter().map(AtomicU8::into_inner).collect(), ..Keys::default() });
+        (self.tree, self.gone) = (o.tree, None);
+    }
+    /// Takes out a key, with its record id.
+    pub fn remove(&mut self, key: &[u8]) {
+        if !self.tree.remove(key)
+            && let Some(g) = &mut self.gone
+        {
+            g.insert(key);
+        }
     }
     /// Adds a document's keys to the tree.
     pub fn put(&mut self, mut k: Keys, rid: u32) {

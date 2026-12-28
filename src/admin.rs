@@ -1648,6 +1648,7 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     fresh(Some(&c), &new)?;
     let mut mine = vec![];
     let mut build = || {
+        let mut all = vec![];
         for s in &specs {
             let new = Def::parse(s)?;
             if is_id_key(&new.key_doc) && !c.series {
@@ -1660,14 +1661,12 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             if too_deep(&new.to_doc()) {
                 return err(15, "the index specification is nested too deeply");
             }
-            let name = new.name.clone();
-            if c.read().ready().count() + own >= 64 && !c.read().ready().map(|i| compare(&i.def, &new)).collect::<Res<Vec<bool>>>()?.contains(&true) {
+            if c.read().ready().count() + own + all.len() >= 64 && !c.read().ready().map(|i| compare(&i.def, &new)).collect::<Res<Vec<bool>>>()?.contains(&true) {
                 return err(67, format!("add index fails, too many indexes for {ns} key:{}", json(&El { t: DOC, key: b"", v: &new.key_doc })));
             }
-            if c.build_index(&db.log, new, compare, &mut || cx.run.tick(0))? {
-                mine.push(name);
-            }
+            all.push(new);
         }
+        c.build_all(&db.log, all, compare, &mut mine, &mut || cx.run.tick(0))?;
         if txn.is_none() {
             let defs = c.read_defs();
             defs.iter().filter(|d| opt_str(d, "name").is_some_and(|n| mine.iter().any(|m| m == n))).for_each(|d| oplog::indexed(&c, d));
