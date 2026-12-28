@@ -389,9 +389,16 @@ pub fn colls(db: &Db, name: &str) -> Res<Vec<Arc<Coll>>> {
 fn disk(d: &Data) -> i64 {
     (d.bytes + d.ids.count as u64 * 28) as i64
 }
+/// Clustered and time series collections are stored by their _id, or not looked up by it: they have no index _id_.
+fn id_index(d: &Data) -> bool {
+    d.clustered.is_none() && !d.loose
+}
 fn index_sizes(d: &Data) -> Vec<(String, i64)> {
     let id = d.ids.mem() + d.by_id.as_ref().map_or(0, |i| i.tree.mem());
-    let mut v = vec![("_id_".to_string(), if d.ids.count == 0 { 0 } else { id as i64 })];
+    let mut v = vec![];
+    if id_index(d) {
+        v.push(("_id_".to_string(), if d.ids.count == 0 { 0 } else { id as i64 }));
+    }
     v.extend(d.ready().map(|i| (i.def.name.clone(), i.tree.mem() as i64)));
     v
 }
@@ -422,7 +429,8 @@ pub fn stats_of(c: &Coll, scale: i64, o: &mut Vec<u8>) {
     }
     let sizes = index_sizes(&d);
     let total: i64 = sizes.iter().map(|x| x.1).sum();
-    o.int("nindexes", sizes.len() as i64);
+    // MongoDB counts the clustered index, which has no size of its own, except in time series
+    o.int("nindexes", sizes.len() as i64 + (d.clustered.is_some() && !d.loose) as i64);
     o.raw(ARRAY, b"indexBuilds", &V::array(d.idx.iter().filter(|i| !i.done()).map(|i| V::str(&i.def.name))).b);
     put_num(o, "totalIndexSize", total, scale);
     let x = o.begin_el(DOC, b"indexSizes");
@@ -860,7 +868,7 @@ pub fn catalog_doc(c: &Coll, o: &mut Vec<u8>) {
     o.end(p);
     let list = o.begin_el(ARRAY, b"indexes");
     let data = c.read();
-    let all = std::iter::once((id_spec(c.rule), true)).chain(data.idx.iter().map(|i| (i.def.to_doc(), i.done())));
+    let all = id_index(&data).then(|| (id_spec(c.rule), true)).into_iter().chain(data.idx.iter().map(|i| (i.def.to_doc(), i.done())));
     for (n, (spec, ready)) in all.enumerate() {
         let x = o.begin_el(DOC, &idx(n));
         o.doc("spec", &spec);
