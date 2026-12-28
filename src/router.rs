@@ -1708,7 +1708,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize, each: 
         // each shard gets its lot
         let mut sent = vec![];
         for (s, ks) in &lots {
-            let docs: Vec<u8> = ks.iter().flat_map(|&k| todo[k].1.iter().copied()).collect();
+            let docs: Vec<u8> = ks.iter().map(|&k| &*todo[k].1).collect::<Vec<_>>().concat();
             let body = doc(|o| {
                 o.str(act.names().0, ns.split_once('.').map_or("", |x| x.1));
                 o.bool("ordered", ordered);
