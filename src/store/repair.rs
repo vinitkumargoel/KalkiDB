@@ -3,6 +3,7 @@
 //! The damaged directory is only read. The catalog is written last, so a copy that was not finished does not open.
 use super::*;
 use crate::log::{Bad, Found, Salvage};
+use std::path::Component;
 
 /// The report's file in the new directory.
 pub const REPORT: &str = "repair.txt";
@@ -136,6 +137,21 @@ fn collections(s: &Stored, seen: &HashMap<u32, Ids>, lost: &mut Vec<String>) -> 
     }
     all
 }
+/// Where a path leads, though its end may not be there yet: links and ".." are followed as far as there is something.
+fn resolved(p: &Path) -> std::io::Result<PathBuf> {
+    let mut o = PathBuf::new();
+    for part in std::path::absolute(p)?.components() {
+        if part == Component::ParentDir {
+            o.pop(); // o has no link in it, so this is where the system would go
+            continue;
+        }
+        o.push(part);
+        if let Ok(real) = o.canonicalize() {
+            o = real;
+        }
+    }
+    Ok(o)
+}
 /// Saves what can be read in `from` to the new directory `to`.
 pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> {
     let (from, to) = (Path::new(from), Path::new(to));
@@ -143,7 +159,7 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
     if !from.is_dir() {
         return no(format!("{}: there is no such directory", from.display()));
     }
-    if std::path::absolute(to)?.starts_with(from.canonicalize()?) {
+    if resolved(to)?.starts_with(from.canonicalize()?) {
         return no(format!("{}: the new directory must not be inside the damaged one", to.display()));
     }
     // Nobody may write to it meanwhile. A copy, or a disk that is read-only, may have no such file.
