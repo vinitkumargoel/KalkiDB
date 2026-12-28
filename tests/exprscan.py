@@ -222,6 +222,28 @@ c.create_index([("few", 1), ("own", 1)])
 for name, e, more, most in [("one field between", {"$gte": ["$few", L(0)]}, {"own": 5}, 1), ("one field between, by an order", {"$gte": ["$at", L(0)]}, {"own": 5, "sort": {"at": 1}}, 1), ("OR beside a range", {"$gte": ["$at", L(18900)]}, {"$or": [{"slug": "s7"}, {"gone": 9}]}, 2)]:
     k = looks(e, **more)
     if k > most: told("%s looked at %d documents, not %d" % (name, k, most))
+# nor may what an expression implies: `fifth` leads to many documents, which something else finds with less
+c.update_many({}, [{"$set": {"fifth": {"$mod": ["$_id", 5]}, "third": {"$cond": [{"$lt": [{"$mod": ["$_id", 5]}, 2]}, None, 1]}, "same": {"$cond": [{"$eq": [{"$mod": ["$_id", 400]}, 0]}, "$_id", 1]}}}])
+for k in ("fifth", "third", "same"): c.create_index(k)
+for name, e, more, most in [("OR beside a list", {"$in": ["$fifth", L([1, 4])]}, {"$or": [{"slug": "s7"}, {"slug": "s9"}, {"_id": 11}]}, 3), ("null beside a wide range", {"$eq": ["$third", L(None)]}, {"_id": {"$gt": 100}}, 8000),
+                            ("a list beside what is unlike most", {"$in": ["$fifth", L([1, 2])]}, {"same": {"$ne": 1}}, 50), ("a list on most beside what is unlike most", {"$in": ["$fifth", L([1, 2, 3])]}, {"same": {"$ne": 1}}, 50)]:
+    k = looks(e, **more)
+    if k > most: told("%s looked at %d documents, not %d" % (name, k, most))
+# in small collections, too, alternatives that share documents are not each read, but long lists of values are looked up
+small = db.small
+small.insert_many([{"_id": i, "k": 1, "at": i, "own": i, "s": i} for i in range(1200)])
+small.create_index([("k", 1), ("at", 1)]), small.create_index("own")
+for size in (1200, 900):
+    small.delete_many({"_id": {"$gte": size}})
+    for name, e, most in [("ranges that share documents", {"$or": [{"$and": [{"$eq": ["$k", L(1)]}, {"$gte": ["$at", L(i % 50)]}]} for i in range(100)]}, size), ("a long list", {"$in": ["$own", L(list(range(290)))]}, 2 * 290 + 1)]:
+        x = db.command("explain", {"find": "small", "filter": {"$expr": e}}, verbosity="executionStats")["executionStats"]
+        if x["totalKeysExamined"] + x["totalDocsExamined"] > most: told("%s, %d documents: read %d keys and %d documents, not %d in all" % (name, size, x["totalKeysExamined"], x["totalDocsExamined"], most))
+# a hint of a wildcard index holds for the $or that it can serve, whatever there is in the expression
+small.create_index([("$**", 1)], name="all")
+f = {"$or": [{"s": {"$lt": 5}}, {"s": {"$gt": 895}}], "$expr": {"$or": [{"$gte": ["$at", L(1)]}, {"$gte": ["$own", L(1)]}]}}
+try: got = sorted(d["_id"] for d in small.find(f, hint="all"))
+except OperationFailure as x: got = x.details["errmsg"]
+if got != [1, 2, 3, 4, 896, 897, 898, 899]: told("the wildcard index hinted at", f, got)
 us.drop_database(db.name)
 if them is not None: them.drop_database(db.name)
 print("seed %d: %d queries, %d differ (%d not compared, as their expressions failed)" % (seed, runs, bad, failed))

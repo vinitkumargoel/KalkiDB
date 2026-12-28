@@ -197,5 +197,18 @@ for most in (5000, 5001, 9000, 12_000):
         assert db.a.count_documents(f) == len(b) or "limit" in o, f"seed {seed}: count of {len(values)} values"
 read = db.command("explain", {"find": "a", "filter": {"u": {"$in": list(range(0, 400_000, 67))}}}, verbosity="executionStats")["executionStats"]
 assert read["totalDocsExamined"] == read["nReturned"], (read["totalDocsExamined"], read["nReturned"])
+# branches of an $or whose keys others read anyway are left out, which must not leave out documents
+def branches():
+    v = lambda: R.choice([R.randrange(400_000), str(R.randrange(400_000)), None])
+    near = lambda: {"u": R.choice([{"$gte": (a := R.randrange(400_000)), "$lt": a + R.choice([10, 3000])}, {"$in": [v() for _ in range(3)]}, v(), {"$gt": 399_000}, {"$gt": str(99_900)}]), **R.choice([{}, {"g": R.randrange(3)}, {"w": R.randrange(5)}])}
+    lot = [near() for _ in range(R.choice([3, 9, 30]))]
+    return R.choices(lot, k=len(lot) + 5)
+for _ in range(100):
+    f = {"$or": branches(), **R.choice([{}, {"g": {"$lt": 2}}])}
+    a, b = [sorted(d["_id"] for d in x.find(f, {"_id": 1})) for x in (db.a, db.b)]
+    assert a == b, f"seed {seed}: {f}: {len(a)} and {len(b)}"
+f = {"$or": [{"g": i % 3, "u": {"$gte": 390_000 + i}} for i in range(1000)]}
+read = db.command("explain", {"find": "a", "filter": f}, verbosity="executionStats")["executionStats"]
+assert read["totalKeysExamined"] < 1.5 * read["nReturned"] + 1000, (read["totalKeysExamined"], read["nReturned"])
 client.drop_database(db)
 print(f"{n} queries, {len(got)} jobs, and {both} orders with ties right ({few} read in part), seed {seed}")

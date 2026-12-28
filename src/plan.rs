@@ -952,7 +952,12 @@ fn size(i: &Index, r: &[Range]) -> usize {
     let (some, n) = r.iter().step_by(step).fold((0, 0), |(k, n), (lo, hi)| (k + 1, n + i.tree.guess(lo, hi) + 1));
     (n * r.len() / some).max(COUNT)
 }
-/// The same for a whole plan.
+/// What it takes, in documents of a scan, to read `keys` keys (see size) in so many ranges: to find a range takes about a quarter of what
+/// reading a document does.
+fn effort(keys: usize, ranges: usize) -> usize {
+    keys.saturating_sub(ranges - ranges / 4)
+}
+/// The same as size() for a whole plan.
 fn reads(d: &Data, a: &Access) -> usize {
     match a {
         Access::Ids(v) => v.len(),
@@ -1263,22 +1268,28 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         return ready(Access::Index { name: x.i.def.name.clone(), ranges: vec![], skip: 0, back: false, dedup: false, covered: false, on_key: None, seek: None, key_doc: x.key_doc.clone().unwrap_or_else(|| x.i.def.key_doc.clone()) }, true);
     }
     let sorts = !w.sort.is_empty();
-    if hinted.is_none() && c.iter().any(|c| c.loose) {
-        // reading most of an index and then the documents takes longer than reading just those, unless there are few
-        const FEW: usize = 1100;
-        const PART: usize = 10;
-        let firm = c.iter().any(|c| !c.loose && c.bound > 0);
-        let max = if w.limit > 0 && !sorts { (w.limit as usize).saturating_mul(8).clamp(8, FEW) } else { FEW };
-        // the scan stops early where there is a limit, but so does the index, and after fewer documents
-        let worth = |c: &Cand| !firm && (d.ids.count <= 100 || count(c.i, &c.ranges, max) < max || size(c.i, &c.ranges) < d.ids.count as usize / PART);
-        c.retain(|c| !c.loose || sorts && c.sorted.is_some() || w.fields.is_some() && covers(c.i, w) || worth(c));
-    }
-    if hinted.is_none() && w.only.is_none() && (w.limit == 0 || sorts) && d.ids.count > 1000 && w.filter.has_expr() && !crate::params::NO_SCAN.load(std::sync::atomic::Ordering::Relaxed) {
+    let expr = w.filter.has_expr();
+    if hinted.is_none() && w.only.is_none() && (w.limit == 0 || sorts) && d.ids.count > 1000 && expr && !crate::params::NO_SCAN.load(std::sync::atomic::Ordering::Relaxed) {
         // null and lists that an expression implies are often met by most documents (deletedAt: null), which a scan gives in half the time
         const PART: usize = 3;
         // (but what is asked of later fields may leave few documents to look at)
         let broad = |c: &Cand| c.bound == 1 && c.fields.iter().skip(1).all(Option::is_none) && matches!(c.fields.first(), Some(Some(v)) if v.iter().all(Iv::is_point) && !matches!(&v[..], [x] if x.lo.0 != [5]));
-        c.retain(|c| !broad(c) || sorts && (c.sorted.is_some() || w.limit > 0 && c.lead.is_some()) || size(c.i, &c.ranges) < d.ids.count as usize / PART);
+        // where another index would have to do it, it is no scan that this makes way for
+        if !c.iter().any(|c| !c.loose && c.bound > 0 && !broad(c)) {
+            c.retain(|c| !broad(c) || sorts && (c.sorted.is_some() || w.limit > 0 && c.lead.is_some()) || effort(size(c.i, &c.ranges), c.ranges.len()) < d.ids.count as usize / PART);
+        }
+    }
+    if hinted.is_none() && c.iter().any(|c| c.loose) {
+        // reading most of an index and then the documents takes longer than reading just those, unless there are few
+        const FEW: usize = 1100;
+        const PART: usize = 10;
+        // (what an expression implies may leave so many documents that a loose condition can do better)
+        const MANY: usize = 500;
+        let firm = c.iter().any(|c| !c.loose && c.bound > 0 && !(expr && size(c.i, &c.ranges) >= MANY));
+        let max = if w.limit > 0 && !sorts { (w.limit as usize).saturating_mul(8).clamp(8, FEW) } else { FEW };
+        // the scan stops early where there is a limit, but so does the index, and after fewer documents
+        let worth = |c: &Cand| !firm && (d.ids.count <= 100 || count(c.i, &c.ranges, max) < max || size(c.i, &c.ranges) < d.ids.count as usize / PART);
+        c.retain(|c| !c.loose || sorts && c.sorted.is_some() || w.fields.is_some() && covers(c.i, w) || worth(c));
     }
     if let (Some((i, x)), true) = (wild, c.is_empty()) {
         c.extend(numbered(i, x, &ps));
@@ -1404,18 +1415,30 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         (reach(c, w, all), n, lead)
     });
     // an $or whose branches can each use an index
-    // or where only a range out of an expression speaks for another index, if they need fewer documents
-    let weak = best.as_ref().filter(|b| b.loose && (!sorts || b.sorted.is_none()) && hinted.is_none() && all.iter().any(|m| matches!(m, M::Span(..)))).map(|b| size(b.i, &b.ranges));
+    // or where only what an expression implies speaks for another index, if they need fewer documents
+    const SOME: usize = 200;
+    let ored = expr && hinted.is_none() && all.iter().any(|m| matches!(m, M::Or(_)));
+    let weak = best.as_ref().filter(|b| ored && b.bound > 0 && (!sorts || b.sorted.is_none())).map(|b| (b, size(b.i, &b.ranges)));
+    let weak = weak.filter(|(b, n)| *n > SOME || b.loose && all.iter().any(|m| matches!(m, M::Span(..)))).map(|x| x.1);
+    let mut refused = None;
     if (weak.is_some() || best.as_ref().is_none_or(|b| b.bound == 0)) && (hinted.is_none() || either) {
         for m in all {
             let M::Or(v) = m else { continue };
             if text && !m.has_text() {
                 continue;
             }
-            if v.len() > 1000 || w.filter.weight() > 5000 {
+            // planning a branch takes about as long as reading so many documents
+            const EACH: usize = 8;
+            if v.len() > 1000 || w.filter.weight() > 5000 || weak.is_some_and(|n| v.len() * EACH > n) {
                 continue; // planning would cost more than it saves
             }
             let (mut subs, mut found) = (vec![], 0);
+            // Alternatives out of an expression can overlap, or be met by most documents, each of which is then looked at several times.
+            // With more to read than this the $or is of no use, and the rest of it is not planned.
+            let guarded = !text && hinted.is_none() && w.only.is_none() && expr && !crate::params::NO_SCAN.load(std::sync::atomic::Ordering::Relaxed);
+            let all_of_it = d.ids.count as usize / if d.ids.count > 1000 && (w.limit == 0 || sorts) { 3 } else { 1 };
+            let most = if guarded { all_of_it } else { usize::MAX }.min(weak.map_or(usize::MAX, |n| n.saturating_sub(1)));
+            let mut total = 0;
             let size = |a: &Access| match a {
                 Access::Index { ranges, .. } => ranges.len().min(MAX_RANGES), // more come from one list
                 Access::Ids(v) => v.len(),
@@ -1433,7 +1456,13 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                 // an expression may be long, and no index is chosen by it, only by what it implies: that it is there is enough
                 let brief = |x: &M| if matches!(x, M::Expr(_)) && !text { M::Expr(Box::new(Ex::Const(V::bool(true)))) } else { x.clone() };
                 f.extend(all.iter().filter(|x| !matches!(x, M::Or(_))).map(brief));
-                match choose(d, &Want { filter: &M::And(f), sort: &[], limit: 0, hint: w.hint, fields: None, only: w.only, nulls: false, bounds: None, scored: w.scored, skips: false, leads: false })? {
+                let plan = choose(d, &Want { filter: &M::And(f), sort: &[], limit: 0, hint: w.hint, fields: None, only: w.only, nulls: false, bounds: None, scored: w.scored, skips: false, leads: false });
+                // the index hinted at may not do for this $or, but for another one
+                if either && plan.as_ref().is_err_and(|e| e.code == 291) {
+                    refused = refused.or(plan.err());
+                    break;
+                }
+                match plan? {
                     Choice::NeedById => return Ok(Choice::NeedById),
                     Choice::Ready(p) if matches!(p.access, Access::Scan { .. }) => break,
                     Choice::Ready(Plan { access: Access::Or(v), .. }) => {
@@ -1452,8 +1481,17 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                 }
                 // each of them has the whole filter's lists of values in it: for very many that would take a lot of memory
                 subs.iter_mut().skip(had.max(WAYS)).for_each(|a| if let Access::Index { seek, .. } = a { *seek = None });
+                if most < usize::MAX {
+                    total += subs[had..].iter().map(|a| effort(reads(d, a), if let Access::Index { ranges, .. } = a { ranges.len() } else { 0 })).sum::<usize>();
+                    if total > most && best.as_ref().is_none_or(|b| b.sorted.is_none()) {
+                        break;
+                    }
+                }
             }
             if found == v.len() {
+                if v.len() > WAYS {
+                    drop_contained(&mut subs);
+                }
                 let access = Access::Or(subs);
                 // the order may be had for less than reading all that match; but expressions fail on some documents, so that those aren't to be looked at
                 if let Some(b) = best.as_ref().filter(|b| early && w.limit > 0 && b.sorted.is_some() && !w.filter.may_fail()) {
@@ -1469,19 +1507,15 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                         break;
                     }
                 }
-                // alternatives out of an expression can overlap, or be met by most documents, each of which is then looked at several times
-                if !text && hinted.is_none() && w.only.is_none() && d.ids.count > 1000 && w.filter.has_expr() && !crate::params::NO_SCAN.load(std::sync::atomic::Ordering::Relaxed) {
-                    let most = d.ids.count as usize / if w.limit == 0 || sorts { 3 } else { 1 };
-                    if reads(d, &access) > most {
-                        continue;
-                    }
-                }
-                if weak.is_some_and(|n| reads(d, &access) >= n) {
+                if total > most {
                     continue;
                 }
                 return ready(access, !sorts);
             }
         }
+    }
+    if let Some(e) = refused {
+        return Err(e);
     }
     if text {
         return err(291, "error processing query: planner returned error :: caused by :: Failed to produce a solution for TEXT under OR - other non-TEXT clauses under OR have to be indexed as well.");
@@ -1505,6 +1539,28 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     let near = b.near.clone().filter(|_| near && !sorts);
     let lead = b.lead;
     Ok(Choice::Ready(Plan { access: reach(b, w, all), sorted, near, rivals, lead, other: other.map(Box::new), trimmed }))
+}
+/// Leaves out the branches of an $or whose keys others read anyway, as of {a: 1, b: {$gt: 5}} beside {a: 1, b: {$gt: 3}}: the whole filter is
+/// tested on every document, so nothing is lost. Not where conditions are tested on the keys, which are those of one branch.
+fn drop_contained(v: &mut Vec<Access>) {
+    let mut all: Vec<(&str, &[u8], &Range, usize)> = vec![];
+    for (n, a) in v.iter().enumerate() {
+        if let Access::Index { name, ranges, skip: 0, on_key: None, seek: None, key_doc, .. } = a {
+            all.extend(ranges.iter().map(|r| (&name[..], &key_doc[..], r, n)));
+        }
+    }
+    // of those that begin at the same key the longest comes first, so that one that lies in any other lies in the one that reaches farthest
+    all.sort_unstable_by(|a, b| (a.0, a.1, &a.2.0, &b.2.1, a.3).cmp(&(b.0, b.1, &b.2.0, &a.2.1, b.3)));
+    let mut needed: Vec<bool> = v.iter().map(|a| !matches!(a, Access::Index { skip: 0, on_key: None, seek: None, ranges, .. } if !ranges.is_empty())).collect();
+    let mut far: Option<(&str, &[u8], &Range, usize)> = None;
+    for x in all {
+        if far.is_none_or(|f| (f.0, f.1) != (x.0, x.1) || x.2.1 > f.2.1) {
+            needed[x.3] = true;
+            far = Some(x);
+        }
+    }
+    let mut needed = needed.into_iter();
+    v.retain(|_| needed.next().unwrap());
 }
 /// Where the matches lie in an index that is read for its order, when each branch of an $or says something of the next field of
 /// its keys, as in the usual way to ask for the next page: {$or: [{a: {$gt: x}}, {a: x, _id: {$gt: y}}]}. Gives that field, what
@@ -1995,4 +2051,46 @@ pub fn ranges_of(m: &M, path: &str) -> Option<Vec<Range>> {
     preds(m.conjuncts(), &mut ps);
     let all = ps.iter().filter(|p| p.path == path && p.elem.is_none()).filter_map(|p| bounds(p.p, None)).reduce(|a, b| both(a, &b))?;
     Some(all.iter().map(|i| i.range(false)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is left of an $or reads every key that all of it read, and nothing that is left could go too.
+    #[test]
+    fn branches_that_others_contain_are_left_out() {
+        let mut n = 7u64;
+        let mut some = |max: u64| {
+            n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (n >> 33) % max
+        };
+        let mut fewer = 0;
+        for _ in 0..5000 {
+            let mut v: Vec<Access> = vec![];
+            for _ in 0..1 + some(6) {
+                let mut ranges: Vec<Range> = (0..some(3)).map(|_| (some(9) as u8, some(5) as u8)).map(|(a, n)| (vec![a], vec![a + n, 1])).collect();
+                ranges.sort();
+                let on_key = (some(8) == 0).then(|| Box::new(M::True));
+                v.push(Access::Index { name: ["x", "y"][some(2) as usize].into(), ranges: merge(ranges), skip: (some(8) == 0) as usize, back: false, dedup: false, covered: false, on_key, seek: None, key_doc: vec![] });
+            }
+            v.push(Access::Ids(vec![]));
+            // the keys of plain branches, and the others as they are
+            let keys = |v: &[Access]| {
+                let (mut all, mut rest) = (std::collections::BTreeSet::new(), vec![]);
+                for a in v {
+                    match a {
+                        Access::Index { name, ranges, skip: 0, on_key: None, .. } if !ranges.is_empty() => all.extend((0..20u8).filter(|k| ranges.iter().any(|(lo, hi)| *lo <= vec![*k] && vec![*k] < *hi)).map(|k| (name.clone(), k))),
+                        a => rest.push(format!("{a:?}")),
+                    }
+                }
+                (all, rest)
+            };
+            let had = v.clone();
+            drop_contained(&mut v);
+            assert_eq!(keys(&v), keys(&had), "{had:?}");
+            fewer += (v.len() < had.len()) as usize;
+        }
+        assert!(fewer > 500, "{fewer}");
+    }
 }

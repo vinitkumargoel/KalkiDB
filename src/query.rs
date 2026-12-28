@@ -1074,6 +1074,20 @@ impl M {
             _ => false,
         }
     }
+    /// Is it a long $or that with_expr_hints() made? It has told the planner what it knows, and to test it on each document as well as the
+    /// expression beside it, which decides, takes twice as long. A short one is worth it, as it is quick to turn documents down.
+    fn hint(&self) -> bool {
+        // (only an expression gives a Span)
+        matches!(self, M::Or(_)) && self.any(&|m| matches!(m, M::Span(..))) && self.weight() > 16
+    }
+    pub fn hinted(&self) -> bool {
+        matches!(self, M::And(v) if v.iter().any(M::hint))
+    }
+    pub fn drop_hints(&mut self) {
+        if let M::And(v) = self {
+            v.retain(|m| !m.hint());
+        }
+    }
     /// Puts quick tests before slow ones, which leaves the answer as it is. Not for a filter that position() or the planner
     /// reads, because they go by the order too, and not inside $elemMatch, where matches_item() does.
     pub fn quick_first(&mut self) {
@@ -1470,6 +1484,24 @@ mod tests {
             });
         }
         assert!(hits > 5000);
+    }
+    /// The expression decides, so a long $or that it gave the planner need not be tested on each document. One that the client sent stays.
+    #[test]
+    fn long_hints_are_not_tested() {
+        let at = |p: &str| Ex::Path(None, Path::new(p).segs);
+        let pair = |i| Ex::And(vec![Ex::Compare(Rel::Eq, Box::new([at("a"), Ex::Const(V::i32(i))])), Ex::Compare(Rel::Gt, Box::new([at("b"), Ex::Const(V::i32(i))]))]);
+        for (n, left) in [(3, 2), (30, 1)] {
+            let (mut m, _) = hinted(&Ex::Or((0..n).map(pair).collect()));
+            assert_eq!((m.conjuncts().len(), m.hinted()), (2, left == 1));
+            m.drop_hints();
+            assert_eq!(m.conjuncts().len(), left);
+            assert!(m.has_expr());
+        }
+        let own = M::Or((0..30).map(|i| M::Path(Path::new("a"), P::Cmp(Cmp::Gt, V::i32(i)))).collect());
+        let mut m = M::And(vec![own, M::Expr(Box::new(pair(1)))]);
+        assert!(!m.hinted());
+        m.drop_hints();
+        assert_eq!(m.conjuncts().len(), 2);
     }
     #[test]
     fn an_expression_gives_few_and_sure_conditions() {

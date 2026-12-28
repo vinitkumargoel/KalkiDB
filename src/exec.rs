@@ -1645,8 +1645,9 @@ impl Cursor {
             (plan.other, scan) = (None, Scan::new(Access::Records(v), &q));
         }
         // not for documents by _id, which are few
-        let quick = (!matches!(plan.access, Access::Ids(_)) && q.filter.waits()).then(|| {
+        let quick = (!matches!(plan.access, Access::Ids(_)) && (q.filter.waits() || q.filter.hinted())).then(|| {
             let mut m = q.filter.clone();
+            m.drop_hints();
             m.quick_first();
             m
         });
