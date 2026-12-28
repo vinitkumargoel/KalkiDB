@@ -417,8 +417,9 @@ impl Op<'_> {
         }
     }
     /// Has data copied and followed until it can change hands. Writes are held back at the end.
-    fn fetch(&self, all: &[Fetch]) -> Res<()> {
-        let r = self.fetch_all(all);
+    /// `held`: writes are held back already, and stay so while this goes on.
+    fn fetch(&self, all: &[Fetch], held: bool) -> Res<()> {
+        let r = self.fetch_all(all, held);
         if r.is_err() {
             for t in all {
                 let d = doc(|o| {
@@ -431,7 +432,7 @@ impl Op<'_> {
         }
         r
     }
-    fn fetch_all(&self, all: &[Fetch]) -> Res<()> {
+    fn fetch_all(&self, all: &[Fetch], held: bool) -> Res<()> {
         let shards = self.boss.shards()?;
         for t in all {
             let d = doc(|o| {
@@ -465,6 +466,9 @@ impl Op<'_> {
         };
         for t in all {
             while !wait(t, 0, "steady")? {
+                if held {
+                    self.stop_writes()?;
+                }
                 work::look()?;
             }
         }
@@ -1558,7 +1562,7 @@ pub fn give(boss: &Boss, t: &Table, ns: &str, c: &crate::route::Chunk, to: &str,
     let op = boss.begin(ns, vec![from.clone()])?;
     let mark = op.mark(&from, ns, &t.uuid, &c.min, &c.max, now)?;
     let f = Fetch { ns: ns.into(), into: None, from: from.clone(), to: to.into(), uuid: t.uuid.clone(), range: range(&t.key.doc, &[(&c.min, &c.max)], true) };
-    op.fetch(&[f])?;
+    op.fetch(&[f], false)?;
     let v = t.version + 1;
     op.still()?;
     let now = now_ts(boss.srv).to_le_bytes();
@@ -1801,58 +1805,17 @@ fn move_primary(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if from == to {
         return Ok(());
     }
-    let list = boss.ask(
-        &from,
-        &doc(|o| {
-            o.i32("listCollections", 1);
-            let c = o.begin_el(DOC, b"cursor");
-            o.i32("batchSize", 100_000);
-            o.end(c);
-            o.str("$db", name);
-        }),
-        SHORT,
-    )?;
     let op = boss.begin(name, vec![from.clone()])?;
-    let whole = doc(|o| o.i32("_id", 1));
-    let key = Key::parse(&whole);
-    let (mut fetch, mut views) = (vec![], vec![]);
-    for e in get(opt_doc(&list, "cursor"), b"firstBatch").iter().flat_map(|a| a.items()) {
-        let coll = opt_str(e.v, "name").unwrap_or("");
-        let ns = format!("{name}.{coll}");
-        if coll == "system.views" || coll == "system.profile" || boss.one("collections", &ns)?.is_some() {
-            continue;
-        }
-        if opt_str(e.v, "type") == Some("view") {
-            views.push((coll.to_string(), opt_doc(e.v, "options").to_vec()));
-            continue;
-        }
-        if opt_str(e.v, "type") == Some("timeseries") {
-            // their documents need no _id by which to follow them
-            op.stop_writes()?;
-        }
-        let uuid = get(opt_doc(e.v, "info"), b"uuid").map_or(vec![], |u| u.v.to_vec());
-        op.mark(&from, &ns, &uuid, &key.end(false), &key.end(true), false)?;
-        fetch.push(Fetch { ns, into: None, from: from.clone(), to: to.into(), uuid, range: range(&whole, &[(&key.end(false), &key.end(true))], false) });
+    let (mut moved, mut views) = (vec![], vec![]);
+    if let Err(e) = bring(&op, &boss, name, &from, to, &mut moved, &mut views).and_then(|_| op.still()) {
+        leave(&op, &boss, name, to, &moved, &views);
+        return Err(e);
     }
-    for (coll, opts) in &views {
-        boss.ask(
-            to,
-            &doc(|o| {
-                o.str("create", coll);
-                iter(opts).for_each(|e| o.el(&e));
-                put_majority(o);
-                o.str("$db", name);
-            }),
-            SHORT,
-        )?;
-    }
-    op.fetch(&fetch)?;
-    op.still()?;
     let v = opt_doc(&db, "version");
     let next = opt_int(v, "lastMod", 1) + 1;
     let new = database(cx.srv, name, to, next, get(v, b"uuid").map_or(&[], |u| u.v));
     op.commit(&[set("databases", &with_id(name), &new)], Some(next as u64))?;
-    for (coll, _) in &views {
+    for coll in &views {
         let _ = boss.ask(
             &from,
             &doc(|o| {
@@ -1864,6 +1827,127 @@ fn move_primary(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         );
     }
     Ok(())
+}
+/// A collection or view that goes with its database: what it is called, what it is, and which one and how, so that a change shows.
+#[derive(PartialEq)]
+struct Entry {
+    name: String,
+    kind: String,
+    uuid: Vec<u8>,
+    options: Vec<u8>,
+}
+/// What the primary has of a database that has to come along: sharded collections have places of their own.
+fn entries(boss: &Boss, at: &str, db: &str) -> Res<Vec<Entry>> {
+    let list = boss.ask(
+        at,
+        &doc(|o| {
+            o.i32("listCollections", 1);
+            let c = o.begin_el(DOC, b"cursor");
+            o.i32("batchSize", 100_000);
+            o.end(c);
+            o.str("$db", db);
+        }),
+        SHORT,
+    )?;
+    let mut out = vec![];
+    for e in get(opt_doc(&list, "cursor"), b"firstBatch").iter().flat_map(|a| a.items()) {
+        let name = opt_str(e.v, "name").unwrap_or("");
+        if name == "system.views" || name == "system.profile" || boss.one("collections", &format!("{db}.{name}"))?.is_some() {
+            continue;
+        }
+        let uuid = get(opt_doc(e.v, "info"), b"uuid").map_or(vec![], |u| u.v.to_vec());
+        out.push(Entry { name: name.into(), kind: opt_str(e.v, "type").unwrap_or("").into(), uuid, options: opt_doc(e.v, "options").to_vec() });
+    }
+    Ok(out)
+}
+/// How often movePrimary goes after collections that were made while it copied, before it gives up.
+const ROUNDS: usize = 4;
+/// Copies a database's collections and views to another shard. What is made meanwhile comes in another round; anything that
+/// is dropped or changed ends the move. `moved` and `views` say what may be at `to` by now. Writes are held back at the end.
+fn bring(op: &Op, boss: &Boss, db: &str, from: &str, to: &str, moved: &mut Vec<Entry>, views: &mut Vec<String>) -> Res<()> {
+    let whole = doc(|o| o.i32("_id", 1));
+    let key = Key::parse(&whole);
+    let mut new = entries(boss, from, db)?;
+    for round in 1.. {
+        let mut fetch = vec![];
+        for e in &new {
+            if e.kind == "view" {
+                boss.ask(
+                    to,
+                    &doc(|o| {
+                        o.str("create", &e.name);
+                        iter(&e.options).for_each(|e| o.el(&e));
+                        put_majority(o);
+                        o.str("$db", db);
+                    }),
+                    SHORT,
+                )?;
+                views.push(e.name.clone());
+                continue;
+            }
+            if e.kind == "timeseries" {
+                // their documents need no _id by which to follow them
+                op.stop_writes()?;
+            }
+            let ns = format!("{db}.{}", e.name);
+            op.mark(from, &ns, &e.uuid, &key.end(false), &key.end(true), false)?;
+            fetch.push(Fetch { ns, into: None, from: from.into(), to: to.into(), uuid: e.uuid.clone(), range: range(&whole, &[(&key.end(false), &key.end(true))], false) });
+        }
+        moved.append(&mut new);
+        // after the first round writes are held, and have to go on being while more is copied
+        op.fetch(&fetch, round > 1)?;
+        // the hold runs out, and what was made before it began is only seen by looking again
+        op.stop_writes()?;
+        let now = entries(boss, from, db)?;
+        if moved.iter().any(|e| !now.contains(e)) {
+            return err(117, format!("a collection of {db} was dropped or changed while the database was copied"));
+        }
+        new = now.into_iter().filter(|e| !moved.contains(e)).collect();
+        if new.is_empty() {
+            break;
+        }
+        if round == ROUNDS {
+            return err(117, format!("collections kept being made in {db} while it was copied"));
+        }
+    }
+    Ok(())
+}
+/// Takes away what a movePrimary that gave up has put on the new shard. Only for one that has certainly not been committed.
+fn leave(op: &Op, boss: &Boss, db: &str, to: &str, moved: &[Entry], views: &[String]) {
+    // that this is written shows that this is still the primary and the change still its own: after another one, the names
+    // at `to` may be the real ones
+    let q = doc(|o| {
+        o.str("_id", &op.ns);
+        o.str("id", &op.id);
+    });
+    if !matches!(boss.write(&alter("pending", &q, &doc(|o| o.doc("$set", &doc(|o| o.bool("leaving", true)))))), Ok(1)) {
+        return;
+    }
+    let drop = |coll: &str| {
+        let d = doc(|o| {
+            o.str("drop", coll);
+            o.bool("_quiet", true);
+            put_majority(o);
+            o.str("$db", db);
+        });
+        if let Err(e) = boss.ask(to, &d, SHORT) {
+            crate::server::say('W', "SHARDING", &format!("removing what was copied of {db}.{coll} from {to}: {}", e.msg));
+        }
+    };
+    views.iter().for_each(|v| drop(v));
+    for e in moved.iter().filter(|e| e.kind != "view") {
+        // a copy that is still being filled would bring it back
+        let d = doc(|o| {
+            o.str("_taken", "");
+            o.str("into", &format!("{db}.{}", e.name));
+            o.str("$db", "admin");
+        });
+        let _ = boss.ask(to, &d, SHORT);
+        // only the one that came from here: another of the name is not this move's to remove
+        if listed(boss, to, &format!("{db}.{}", e.name)).ok().flatten().is_some_and(|d| get(opt_doc(&d, "info"), b"uuid").is_some_and(|u| u.v == e.uuid)) {
+            drop(&e.name);
+        }
+    }
 }
 /// Gives a collection another shard key, or another place, through a copy that takes its name at the end.
 fn redo(boss: &Boss, ns: &str, k: &[u8], whole: bool, places: &dyn Fn(&Key) -> Res<Vec<(Vec<u8>, Vec<u8>, String)>>) -> Res<()> {
@@ -1891,7 +1975,7 @@ fn redo(boss: &Boss, ns: &str, k: &[u8], whole: bool, places: &dyn Fn(&Key) -> R
                 all.push(Fetch { ns: ns.into(), into: Some(into.clone()), from: d.clone(), to: s.to_string(), uuid: uuid.clone(), range: range(k, &mine, true) });
             }
         }
-        op.fetch(&all)
+        op.fetch(&all, false)
     };
     if let Err(e) = work() {
         drop(op);
