@@ -577,9 +577,15 @@ impl Names {
         }
     }
     fn clear(&mut self) {
+        // A table that many words made large is dropped, not filled with zeros: a document that changes language at
+        // every string would pay for the whole of it each time.
+        if self.slots.len() > 8 * self.list.len().max(64) {
+            self.slots = vec![];
+        } else {
+            self.slots.fill(0);
+        }
         self.text.clear();
         self.list.clear();
-        self.slots.fill(0);
     }
 }
 /// A term's score so far, and its count in the string being read.

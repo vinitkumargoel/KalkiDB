@@ -197,3 +197,18 @@ fn languages() {
     let e = search(r#"{"$search": "x", "$language": "zz"}"#, &s).unwrap_err();
     assert_eq!((e.code, &e.msg[..]), (2, "unsupported language: \"zz\" for text index version 3"));
 }
+#[test]
+fn a_table_grown_by_many_words_is_not_cleared_for_a_few() {
+    let mut names = Names::default();
+    for i in 0..50_000 {
+        names.number(&format!("w{i}"));
+    }
+    // each change of language clears the list of words, and the table with it
+    names.clear();
+    names.number("x");
+    names.clear();
+    assert!(names.slots.len() <= 1024, "a table of {} places is filled with zeros for one word", names.slots.len());
+    assert_eq!(names.number("x"), (0, true));
+    assert_eq!(names.number("y"), (1, true));
+    assert_eq!(names.number("x"), (0, false));
+}
