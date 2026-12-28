@@ -1270,6 +1270,9 @@ impl M {
                 fits
             }));
         }
+        // and what is beside an $or is looked at again for each of its alternatives, long lists too
+        let beside: usize = more.iter().chain(&v).map(|m| if let M::Path(_, P::In(v, _)) = m { v.len() } else { 0 }).sum();
+        more.retain(|m| !matches!(m, M::Or(b) if b.len() * beside > 500_000));
         more.append(&mut v);
         M::And(more)
     }
@@ -1466,5 +1469,9 @@ mod tests {
         ] {
             assert_eq!(of(&e), want, "{e}");
         }
+        // beside a long list an $or of many would be planned for longer than it saves
+        let or = |n: usize, f: &dyn Fn(usize) -> String| format!(r#"{{"$or":[{}]}}"#, (0..n).map(f).collect::<Vec<_>>().join(","));
+        let both = |n| of(&format!(r#"{{"$and":[{},{}]}}"#, or(100, &|i| format!(r#"{{"$eq":["$f{i}",1]}}"#)), or(n, &|i| format!(r#"{{"$eq":["$a",{i}]}}"#))));
+        assert!(both(5000).starts_with("[f0 f1") && both(5001) == "a $expr");
     }
 }
