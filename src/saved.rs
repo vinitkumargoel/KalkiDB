@@ -394,7 +394,7 @@ impl Found {
 /// Completes a loaded index. None: it has to be built, as most of it has changed.
 fn finish(d: &Data, log: &Log, def: &Def, l: Loader, bad: Vec<Vec<u8>>, docs: usize, flags: &[u8], changed: &[u32]) -> Result<Option<Index>, &'static str> {
     const ODD: &str = "an index does not say what it must";
-    let mut i = Index::new(Def::parse(&def.to_doc()).map_err(|_| ODD)?);
+    let mut i = Index::new(Def::stored(&def.to_doc()).map_err(|_| ODD)?);
     i.tree = l.done();
     if bad.len() > i.tree.len / 2 {
         return Ok(None);

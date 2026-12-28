@@ -359,7 +359,7 @@ impl Coll {
         if let Some(s) = get(e, b"size") {
             options.capped = Some((s.as_i64().unwrap_or(0), opt_int(e, "max", 0))); // as catalogs had it at first
         }
-        let defs = get(e, b"idx").iter().flat_map(|i| i.items()).map(|i| Def::parse(i.v)).collect::<Res<_>>()?;
+        let defs = get(e, b"idx").iter().flat_map(|i| i.items()).map(|i| Def::stored(i.v)).collect::<Res<_>>()?;
         Ok((Coll::new(opt_int(e, "id", 0) as u32, ns, uuid, Arc::new(options), Data::default()), defs))
     }
     /// Keeps what the catalog will say about the indexes up to date. Call after changing them, with the data locked.
@@ -639,7 +639,7 @@ impl Stored {
     /// How a collection compares strings: its _ids are looked up by that.
     fn rule(&self, id: u32) -> Rule {
         let e = self.colls.get(&id)?;
-        Options::parse(opt_doc(e, "options"), "").ok()?.rule
+        crate::expr::from_store(|| Options::parse(opt_doc(e, "options"), "")).ok()?.rule
     }
 }
 

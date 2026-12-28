@@ -56,7 +56,8 @@ impl Job {
     }
     fn all(c: &Arc<Coll>) -> Vec<Job> {
         let part = |d: &Def| d.partial.iter().map(|p| p.1.clone()).collect();
-        let mut v: Vec<Job> = c.read().ready().filter_map(|i| Some(Job::new(c, Some(i.def.to_doc()), &i.def.key[0].0.s, i.def.ttl?, part(&i.def)))).collect();
+        // (as in MongoDB, a rule that a text index has does nothing: its keys are words, and _fts is no field of the documents)
+        let mut v: Vec<Job> = c.read().ready().filter(|i| !matches!(i.def.kind, crate::spec::Kind::Text(_))).filter_map(|i| Some(Job::new(c, Some(i.def.to_doc()), &i.def.key[0].0.s, i.def.ttl?, part(&i.def)))).collect();
         let o = c.options();
         v.extend(o.expire.map(|t| Job::new(c, None, o.series.as_ref().map_or("_id", |s| &s.time), t, vec![])));
         v

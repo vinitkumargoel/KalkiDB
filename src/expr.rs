@@ -157,6 +157,10 @@ pub fn to_store<T>(f: impl FnOnce() -> T) -> T {
 pub fn from_store<T>(f: impl FnOnce() -> T) -> T {
     storing(Stored::Read, f)
 }
+/// Is what the catalog holds being read? What a command refuses must not be refused here: other commands may have led to it.
+pub fn stored() -> bool {
+    STORED.get() == Stored::Read
+}
 fn storing<T>(s: Stored, f: impl FnOnce() -> T) -> T {
     let was = STORED.replace(s);
     let t = f();

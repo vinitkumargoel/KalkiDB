@@ -153,7 +153,7 @@ impl Out {
         }
         let defs: Vec<Vec<u8>> = old.iter().map(|old| Ok(old.look()?.ready().map(|i| i.def.to_doc()).collect::<Vec<_>>())).collect::<Res<Vec<_>>>()?.concat();
         for d in &defs {
-            c.build_index(&db.log, Def::parse(d)?, |_, _| Ok(false), &mut || Ok(()))?;
+            c.build_index(&db.log, Def::stored(d)?, |_, _| Ok(false), &mut || Ok(()))?;
         }
         if db.log.replicated() && !defs.is_empty() {
             defs.iter().for_each(|d| oplog::indexed(&c, d));

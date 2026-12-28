@@ -60,7 +60,7 @@ impl Def {
         };
         let partial = spec::filter(d, rule)?;
         let sparse = opt_bool(d, "sparse", false);
-        if sparse && partial.is_some() {
+        if sparse && partial.is_some() && !crate::expr::stored() {
             return err(67, "cannot mix \"partialFilterExpression\" and \"sparse\" options");
         }
         let ttl = spec::ttl(d, iter(k.v).count())?;
@@ -73,6 +73,10 @@ impl Def {
         };
         let flag = |k| opt_bool(d, k, false);
         Ok(Def { name, key, key_doc, unique: flag("unique"), prepare: flag("prepareUnique"), sparse, partial, ttl, hidden: flag("hidden"), rule, kind, v: opt_int(d, "v", 2) as i32, extra: spec::extras(d, text) })
+    }
+    /// The same for one that this or another member of the set made and noted.
+    pub fn stored(d: &[u8]) -> Res<Def> {
+        crate::expr::from_store(|| Def::parse(d))
     }
     /// Equal for indexes with the same keys: the pattern, whatever type its numbers have, and what the kind adds to it.
     /// Is this its key pattern? 1 and 1.0 are the same.
