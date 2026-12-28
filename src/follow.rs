@@ -32,9 +32,31 @@ pub struct Reader {
     after: u64,
     /// It is in a group whose beginning has been deleted, which is passed over as well.
     half: bool,
-    /// Collections by id, as they were called at the place read now.
-    names: HashMap<u32, Arc<Named>>,
+    names: Names,
+}
+/// Collections by id, as they were called at the place read now.
+#[derive(Default)]
+pub struct Names {
+    of: HashMap<u32, Arc<Named>>,
     version: u64,
+}
+impl Names {
+    /// A collection as it was called at an optime.
+    pub fn name(&mut self, db: &Db, id: u32, ts: u64) -> Option<Arc<Named>> {
+        let v = db.version.load(Acquire);
+        if self.version != v {
+            self.of.clear();
+            self.version = v;
+        }
+        if let Some(n) = self.of.get(&id) {
+            return Some(n.clone());
+        }
+        let (n, forever) = db.named(id, ts)?;
+        if forever {
+            self.of.insert(id, n.clone());
+        }
+        Some(n)
+    }
 }
 /// Where a record is. The segment's number tells whether it is still the one that was meant.
 #[derive(Clone, Copy)]
@@ -45,7 +67,7 @@ pub struct At {
 impl Reader {
     /// Starts behind an optime.
     pub fn after(db: &Db, ts: u64) -> Res<Reader> {
-        let mut r = Reader { at: db.log.seek(ts), after: ts, half: false, names: HashMap::new(), version: 0 };
+        let mut r = Reader { at: db.log.seek(ts), after: ts, half: false, names: Names::default() };
         let (seq, before) = db.log.floor();
         if r.at.0 <= seq {
             if before > ts {
@@ -61,7 +83,7 @@ impl Reader {
     /// Starts with the oldest entry there is.
     pub fn oldest(db: &Db) -> Reader {
         let (seq, before) = db.log.floor();
-        Reader { at: db.log.first_of(seq), after: before, half: db.log.starts_inside(seq), names: HashMap::new(), version: 0 }
+        Reader { at: db.log.first_of(seq), after: before, half: db.log.starts_inside(seq), names: Names::default() }
     }
     /// Where the next group begins, unless the one there is to be passed over.
     pub fn place(&self) -> Option<(u64, u64)> {
@@ -103,32 +125,13 @@ impl Reader {
         });
         if !there { overtaken() } else { Ok(()) }
     }
-    /// A collection as it was called at an optime.
-    pub fn name(&mut self, db: &Db, id: u32, ts: u64) -> Option<Arc<Named>> {
-        let v = db.version.load(Acquire);
-        if self.version != v {
-            self.names.clear();
-            self.version = v;
-        }
-        if let Some(n) = self.names.get(&id) {
-            return Some(n.clone());
-        }
-        let (n, forever) = db.named(id, ts)?;
-        if forever {
-            self.names.insert(id, n.clone());
-        }
-        Some(n)
-    }
 }
 
 // ---- the oplog ----
 
 fn put_session(o: &mut Vec<u8>, s: &SessionPart) {
-    let l = o.begin_el(DOC, b"lsid");
-    o.raw(BIN, b"id", &[&[16, 0, 0, 0, 4][..], &s[..16]].concat());
-    o.raw(BIN, b"uid", &[&[32, 0, 0, 0, 0][..], &s[16..48]].concat());
-    o.end(l);
-    o.i64("txnNumber", rd64(&s[48..]) as i64);
+    oplog::lsid(o, "lsid", s);
+    o.i64("txnNumber", oplog::part_number(s));
 }
 /// The part of an entry that says what changed: op, ns, ui, o and o2. A change of the catalog has one for each command.
 fn put_op(r: &Rec, flags: u32, p: &Parts, n: Option<&Named>, o: &mut Vec<u8>) {
@@ -156,7 +159,7 @@ fn put_op(r: &Rec, flags: u32, p: &Parts, n: Option<&Named>, o: &mut Vec<u8>) {
     }
 }
 /// The entries that a group of records makes: one for each optime.
-fn entries(db: &Db, names: &mut Reader, log: &Log, group: &[At], out: &mut Vec<Vec<u8>>) {
+fn entries(db: &Db, names: &mut Names, log: &Log, group: &[At], out: &mut Vec<Vec<u8>>) {
     let recs: Vec<Rec> = group.iter().map(|a| log.rec(a.off)).collect();
     let ts = |r: &Rec| r.stamp().unwrap().ts;
     let mut prev = 0u64;
@@ -392,7 +395,7 @@ impl Reader {
     /// The next entries, up to about `n` of them.
     fn some(&mut self, db: &Db, upto: u64, n: usize) -> Res<Vec<Vec<u8>>> {
         let mut docs = vec![];
-        let mut names = Reader { at: self.at, after: 0, half: false, names: std::mem::take(&mut self.names), version: self.version };
+        let mut names = std::mem::take(&mut self.names);
         let mut size = 0;
         self.read(db, upto, &mut |log, group| {
             let was = docs.len();
@@ -400,7 +403,7 @@ impl Reader {
             size += docs[was..].iter().map(Vec::len).sum::<usize>();
             docs.len() < n && (size < AHEAD_BYTES || n == usize::MAX)
         })?;
-        (self.names, self.version) = (names.names, names.version);
+        self.names = names;
         Ok(docs)
     }
 }
@@ -725,7 +728,7 @@ impl Asked {
         if all && (dbname != "admin" || coll.is_some()) {
             return err(72, format!("A $changeStream with 'allChangesForCluster:true' may only be opened on the 'admin' database, and with no collection name; found {}", coll.map_or_else(|| format!("{dbname}.$cmd.aggregate"), |c| format!("{dbname}.{c}"))));
         }
-        if matches!(dbname, "admin" | "config" | "local") && !all && at == 0 {
+        if crate::store::internal_db(dbname) && !all && at == 0 {
             return err(73, format!("$changeStream may not be opened on the internal {dbname} database"));
         }
         if let Some(c) = coll.filter(|c| c.starts_with("system.")) {
@@ -848,7 +851,7 @@ impl Stream {
     /// Is the stream about changes in this place?
     fn wants(&self, p: &Place) -> bool {
         match (&self.db, &self.coll) {
-            (None, _) if matches!(p.db, "admin" | "config" | "local") => false,
+            (None, _) if crate::store::internal_db(p.db) => false,
             (Some(d), _) if d != p.db => false,
             (_, Some(c)) => p.coll == Some(c),
             _ => self.system || p.coll.is_none_or(|c| !c.starts_with("system.")),
@@ -892,7 +895,7 @@ impl Stream {
             return Ok(());
         }
         let kind = flags as u8;
-        let Some(n) = self.r.name(db, r.coll, r.stamp().unwrap().ts).filter(|_| kind != HIDDEN) else { return Ok(()) };
+        let Some(n) = self.r.names.name(db, r.coll, r.stamp().unwrap().ts).filter(|_| kind != HIDDEN) else { return Ok(()) };
         let at = place(&n.ns);
         let mine = !n.series && self.wants(&at);
         self.meets(ts, mine)?;
@@ -1003,7 +1006,7 @@ impl Stream {
         }
         let ends = matches!(name, "drop" | "rename") && self.coll.is_some() || name == "dropDatabase" && self.db.is_some();
         let view = get(cmd, b"viewOn").is_some() || opt_bool(o2, "view", false);
-        let uuid = get(c, b"ui").filter(|_| !view).and_then(|u| u.v.get(5..21)).and_then(|u| <&[u8; 16]>::try_from(u).ok());
+        let uuid = get(c, b"ui").filter(|_| !view).and_then(|u| uuid_in(&u));
         if let Some(t) = t {
             self.token = t;
             let d = out.begin();
@@ -1014,7 +1017,7 @@ impl Stream {
             }
             // MongoDB has this one first
             to.iter().for_each(|x| put_ns(out, "to", x));
-            head(out, &t, name, ts, wall, uuid.filter(|_| self.expanded));
+            head(out, &t, name, ts, wall, uuid.as_ref().filter(|_| self.expanded));
             put_ns(out, "ns", &at);
             if self.expanded {
                 expand(name, cmd, o2, to.as_ref(), out);

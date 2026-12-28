@@ -59,6 +59,7 @@ pub struct Own {
     concerns: RwLock<Concerns>,
     settings: RwLock<Settings>,
     cluster: RwLock<BTreeMap<&'static str, Vec<u8>>>,
+    /// Why writes are blocked, while they are.
     blocked: RwLock<String>,
     /// Held while one of the documents in the config database and its copy here change.
     change: Mutex<()>,
@@ -220,8 +221,6 @@ struct Filter {
     about: Vec<u8>,
     indexes: Arc<Vec<V<'static>>>,
 }
-/// By the number of their collection, so that they end with it.
-
 /// The shape of a query without the values in it.
 pub fn query_shape(filter: &M, sort: &[(crate::query::Path, bool)], proj: Option<&[u8]>, collation: &[u8]) -> String {
     let text = |d: &[u8]| if is_empty(d) { String::new() } else { whole(&El { t: DOC, key: b"", v: d }) };
@@ -694,7 +693,7 @@ fn check_query(name: &str, b: &[u8]) -> Res<()> {
 }
 /// The settings that hold for a query.
 pub fn settings_for(name: &str, b: &[u8], db: &str) -> Option<Arc<Setting>> {
-    if !in_use(SETTINGS) || matches!(db, "admin" | "config" | "local") {
+    if !in_use(SETTINGS) || crate::store::internal_db(db) {
         return None;
     }
     own().state.settings.read().unwrap().get(&crate::seen::hash_of(b, &format!("{db}.{}", get(b, name.as_bytes())?.as_str().unwrap_or("")))?).cloned()
@@ -728,7 +727,7 @@ fn named(cx: &Cx) -> Res<(String, Option<Vec<u8>>)> {
             }
             crate::expr::set_given(iter(opt_doc(e.v, "let")).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect());
             if cx.name == "setQuerySettings" {
-                if matches!(db, "admin" | "config" | "local") {
+                if crate::store::internal_db(db) {
                     return err(8584900, "setQuerySettings command cannot be used on internal databases");
                 }
                 let mut f = iter(opt_doc(e.v, "filter"));
@@ -1035,11 +1034,9 @@ fn set_parameter(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 // The block on writes
 
 const REASONS: [&str; 3] = ["Unspecified", "ClusterToClusterMigrationInProgress", "DiskUseThresholdExceeded"];
-/// Why writes are blocked, while they are.
-
 /// Are the writes of users to this collection blocked?
 pub fn blocked(ns: &str) -> bool {
-    in_use(BLOCK) && !matches!(ns.split('.').next(), Some("admin" | "config" | "local"))
+    in_use(BLOCK) && !ns.split('.').next().is_some_and(crate::store::internal_db)
 }
 /// Refuses commands that would change a collection as a whole. Writes to documents are refused where they happen.
 fn structure(cx: &Cx) -> Res<()> {

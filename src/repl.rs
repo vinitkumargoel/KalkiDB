@@ -9,7 +9,7 @@ use crate::log::{NOTE, Snap, Stamp};
 use crate::member::{Other, order, random_ms};
 use crate::oplog;
 use crate::own::own;
-use crate::peer::Peer;
+use crate::peer::{Peer, UNREACHABLE};
 use crate::session::{Concern, W};
 use crate::store::Db;
 use std::io;
@@ -23,7 +23,6 @@ use std::time::{Duration, Instant};
 pub fn in_a_set() -> bool {
     own().in_a_set.load(Relaxed)
 }
-const NOT_READY: i32 = 13436;
 const NOT_SECONDARY: i32 = 95;
 
 /// A member's state, with MongoDB's numbers.
@@ -45,6 +44,10 @@ impl Role {
     pub fn from(n: i64) -> Role {
         use Role::*;
         [Startup, Primary, Secondary, Recovering, Startup2, Arbiter, Down, Rollback, Removed].into_iter().find(|r| *r as i64 == n).unwrap_or(Unknown)
+    }
+    /// Does a member in this state have the whole of the set's data, up to some point?
+    pub fn whole(self) -> bool {
+        matches!(self, Role::Primary | Role::Secondary | Role::Recovering | Role::Rollback)
     }
     pub fn name(self) -> &'static str {
         match self {
@@ -293,8 +296,13 @@ impl Repl {
         self.news.notify_all();
         srv.turned();
     }
-    fn save(&self, st: &State) -> Res<()> {
-        self.keep(&st.kept)
+    /// Changes what is kept: on disk first, then in memory. When it cannot be written nothing changes.
+    pub fn update(&self, st: &mut State, change: impl FnOnce(&mut Kept)) -> Res<()> {
+        let mut next = st.kept.clone();
+        change(&mut next);
+        self.keep(&next)?;
+        st.kept = next;
+        Ok(())
     }
     pub fn keep(&self, k: &Kept) -> Res<()> {
         k.write(&self.path).map_err(|e| e.into())
@@ -785,9 +793,6 @@ fn access(name: &str) -> Access {
         _ => Access::Any,
     }
 }
-pub fn about_data(name: &str) -> bool {
-    !matches!(access(name), Access::Any)
-}
 /// May this command run on this member, in the state it is in?
 pub fn readable(cx: &Cx) -> Res<()> {
     let Some(r) = &cx.srv.repl else { return Ok(()) };
@@ -812,7 +817,7 @@ pub fn readable(cx: &Cx) -> Res<()> {
 
 // ---- commands ----
 
-fn repl<'a>(cx: &Cx<'a>) -> Res<&'a Arc<Repl>> {
+pub(crate) fn repl<'a>(cx: &Cx<'a>) -> Res<&'a Arc<Repl>> {
     cx.srv.repl.as_ref().map_or_else(|| err(76, NONE), Ok)
 }
 pub fn is_self(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
@@ -1004,7 +1009,7 @@ pub fn status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let db: &Db = &cx.srv.db;
     let st = r.lock();
     let (Some(c), Some(me)) = (&st.kept.config, st.me) else { return none() };
-    let role = if st.maintenance > 0 && st.role == Role::Secondary { Role::Recovering } else { st.role };
+    let role = st.shown_role();
     let (last, disk) = (db.log.last(), db.log.durable());
     let safe = Stamp { ts: db.committed.load(Acquire), ..last };
     let id_of = |host: &str| c.members.iter().find(|m| m.host == host).map_or(-1, |m| m.id as i32);
@@ -1069,16 +1074,12 @@ pub fn status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             o.i64("pingMs", x.ping);
         }
         let from = if own { &source } else { &x.source };
-        if own {
-            o.str("syncSourceHost", from);
-            o.i32("syncSourceId", id_of(from));
-            o.str("infoMessage", "");
-        } else {
+        if !own {
             o.str("lastHeartbeatMessage", &x.message);
-            o.str("syncSourceHost", from);
-            o.i32("syncSourceId", id_of(from));
-            o.str("infoMessage", "");
         }
+        o.str("syncSourceHost", from);
+        o.i32("syncSourceId", id_of(from));
+        o.str("infoMessage", "");
         let elected = if own { st.elected } else { x.elected.filter(|_| x.role == Role::Primary) };
         if let Some((ts, at)) = elected {
             o.raw(TS, b"electionTime", &ts.to_le_bytes());
@@ -1177,11 +1178,11 @@ pub fn stepdown(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             let term = st.kept.term;
             cx.srv.db.log.allow(None);
             let brief = Instant::now() + Duration::from_millis(500);
-            while st.kept.term == term && st.role == Role::Primary && r.follower(cx.srv, &st, 0).is_none() && Instant::now() < brief.min(end.max(brief)) {
+            while st.kept.term == term && st.role == Role::Primary && r.follower(cx.srv, &st, 0).is_none() && Instant::now() < brief {
                 st = r.told.wait_timeout(st, Duration::from_millis(5)).unwrap().0;
             }
             if st.role != Role::Primary || st.kept.term != term {
-                return err(189, "While waiting for secondaries to catch up before stepping down, this node decided to step down for other reasons");
+                return err(STEPPED_DOWN, "While waiting for secondaries to catch up before stepping down, this node decided to step down for other reasons");
             }
             if let Some(i) = r.follower(cx.srv, &st, 0) {
                 break Some(i);
@@ -1196,13 +1197,12 @@ pub fn stepdown(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         }
         st = r.told.wait_timeout(st, Duration::from_millis(50)).unwrap().0;
         if st.role != Role::Primary {
-            return err(189, "While waiting for secondaries to catch up before stepping down, this node decided to step down for other reasons");
+            return err(STEPPED_DOWN, "While waiting for secondaries to catch up before stepping down, this node decided to step down for other reasons");
         }
         drop(st);
         crate::work::look()?;
         st = r.lock();
     };
-    st.frozen = Some(until);
     r.step_down(cx.srv, &mut st);
     st.frozen = Some(until);
     hand_over(st, next);
@@ -1222,8 +1222,7 @@ pub fn stepup(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     st.frozen = None;
     drop(st);
-    let all = cx.srv.repl.as_ref().unwrap().clone();
-    if !all.stand(cx.srv, !opt_bool(cx.body, "skipDryRun", false), "it was asked to") {
+    if !r.stand(cx.srv, !opt_bool(cx.body, "skipDryRun", false), "it was asked to") {
         return err(125, "Election failed.");
     }
     // done when it takes writes
@@ -1287,7 +1286,7 @@ pub fn sync_from(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         None => err(74, format!("Could not find member \"{host}\" in replica set")),
         i if i == st.me => err(72, "I cannot sync from myself"),
         Some(i) if c.members[i].arbiter => err(72, format!("Cannot sync from \"{host}\" because it is an arbiter")),
-        Some(i) if !st.others[i].up(st.timeout()) => err(6, format!("I cannot reach the requested member: {host}")),
+        Some(i) if !st.others[i].up(st.timeout()) => err(UNREACHABLE, format!("I cannot reach the requested member: {host}")),
         Some(i) => {
             if (st.others[i].applied.ts >> 32) + 10 < cx.srv.db.log.last().ts >> 32 {
                 o.str("warning", &format!("requested member \"{host}\" is more than 10 seconds behind us"));
@@ -1337,9 +1336,10 @@ pub fn resize_oplog(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return bad(format!("BSON field 'minRetentionHours' value must be >= 0, actual value '{}'", crate::expr::json(&h)));
     }
     let mut st = r.lock();
-    st.kept.size = size.map(|s| s.as_f64() as i64).or(st.kept.size);
-    st.kept.hours = hours.map(|h| h.as_f64()).or(st.kept.hours);
-    r.save(&st)?;
+    r.update(&mut st, |k| {
+        k.size = size.map(|s| s.as_f64() as i64).or(k.size);
+        k.hours = hours.map(|h| h.as_f64()).or(k.hours);
+    })?;
     st.kept.limit(&cx.srv.db);
     Ok(())
 }

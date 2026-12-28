@@ -148,7 +148,7 @@ impl Sessions {
         let Some(who) = p.session else { return };
         let st = self.get(who.first_chunk().unwrap());
         let mut st = st.lock().unwrap();
-        let num = rd64(&who[48..]) as i64;
+        let num = oplog::part_number(who.first_chunk().unwrap());
         if num < st.num {
             return;
         }
@@ -168,8 +168,7 @@ impl Sessions {
     pub fn export(&self) -> Vec<u8> {
         let mut o = vec![];
         for p in &self.parts {
-            let all: Vec<(Key, Shared)> = p.lock().unwrap().iter().map(|(k, s)| (*k, s.clone())).collect();
-            for (k, s) in all {
+            for (k, s) in all(p) {
                 let s = s.lock().unwrap();
                 let mut one = |done: &[Done]| {
                     for d in done {
@@ -187,7 +186,7 @@ impl Sessions {
                 }
             }
         }
-        oplog::doc(|d| d.raw(BIN, b"sessions", &[&(o.len() as u32).to_le_bytes()[..], &[0], &o].concat()))
+        oplog::doc(|d| d.bin("sessions", 0, &o))
     }
     /// Reads back what export() wrote.
     pub fn take_in(&self, d: &[u8]) {
@@ -211,9 +210,7 @@ impl Sessions {
         let mut o = vec![];
         for (k, s) in self.pick(|s| matches!(&s.kind, Kind::Writes(v) if v.list.iter().any(|d| d.ts > after))) {
             let s = s.lock().unwrap();
-            let mut part = [0; 56];
-            part[..48].copy_from_slice(&k);
-            part[48..].copy_from_slice(&s.num.to_le_bytes());
+            let part = oplog::session_part(&k, s.num);
             if let Kind::Writes(v) = &s.kind {
                 o.extend(v.list.iter().filter(|d| d.ts > after).map(|d| (d.ts, part, *d)));
             }
@@ -224,7 +221,7 @@ impl Sessions {
     /// Takes over the record of a statement that another shard carried out, so that a repeated command finds it here.
     pub fn bring(&self, db: &Db, part: &SessionPart, stmt: i32, flags: u32, extras: &[u8], data: &[u8]) -> Res<()> {
         let st = self.get(part.first_chunk().unwrap());
-        let num = rd64(&part[48..]) as i64;
+        let num = oplog::part_number(part);
         loop {
             let mut s = st.lock().unwrap();
             if num < s.num {
@@ -263,10 +260,13 @@ impl Sessions {
         let s = s.lock().unwrap();
         s.num == num && matches!(&s.kind, Kind::Open(o) if o.passes.iter().any(|p| p.of(slot)))
     }
+    /// All sessions. No part stays locked while they are looked at.
+    fn every(&self) -> impl Iterator<Item = (Key, Shared)> {
+        self.parts.iter().flat_map(all)
+    }
     /// Those that `which` picks.
     pub fn pick(&self, which: impl Fn(&State) -> bool) -> Vec<(Key, Shared)> {
-        let all = self.parts.iter().flat_map(|p| p.lock().unwrap().iter().map(|(k, s)| (*k, s.clone())).collect::<Vec<_>>());
-        all.filter(|(_, s)| which(&s.lock().unwrap())).collect()
+        self.every().filter(|(_, s)| which(&s.lock().unwrap())).collect()
     }
     /// Is some transaction open?
     pub fn open(&self) -> bool {
@@ -326,8 +326,7 @@ impl Sessions {
     pub fn docs(&self, log: &crate::log::Log) -> Vec<u8> {
         let mut o = vec![];
         for p in &self.parts {
-            let all: Vec<(Key, Shared)> = p.lock().unwrap().iter().map(|(k, s)| (*k, s.clone())).collect();
-            for (k, s) in all {
+            for (k, s) in all(p) {
                 let s = s.lock().unwrap();
                 let (ts, state) = match &s.kind {
                     Kind::Writes(v) if !v.list.is_empty() => (v.list.iter().map(|d| d.ts).max().unwrap(), None),
@@ -336,10 +335,7 @@ impl Sessions {
                 };
                 let (num, term, wall) = oplog::find(log, ts, |r| r.stamp()).map_or((s.num, 1, (ts >> 32) as i64 * 1000), |x| (s.num, x.term, x.wall));
                 let d = o.begin();
-                let i = o.begin_el(DOC, b"_id");
-                o.raw(BIN, b"id", &[&[16, 0, 0, 0, 4][..], &k[..16]].concat());
-                o.raw(BIN, b"uid", &[&[32, 0, 0, 0, 0][..], &k[16..]].concat());
-                o.end(i);
+                oplog::lsid(&mut o, "_id", &k);
                 o.i64("txnNum", num);
                 let i = o.begin_el(DOC, b"lastWriteOpTime");
                 o.raw(TS, b"ts", &ts.to_le_bytes());
@@ -356,8 +352,7 @@ impl Sessions {
     }
     /// The transactions that wait for their next statement: session, number, and since when.
     pub fn idle(&self) -> Vec<(Key, i64, Instant)> {
-        let all = self.parts.iter().flat_map(|p| p.lock().unwrap().iter().map(|(k, s)| (*k, s.clone())).collect::<Vec<_>>());
-        all.filter_map(|(k, s)| {
+        self.every().filter_map(|(k, s)| {
             let s = s.lock().unwrap();
             Some((k, s.num, s.began.filter(|_| !s.busy)?))
         })
@@ -376,6 +371,10 @@ impl Sessions {
         }
         (all, open, idle)
     }
+}
+/// The sessions of one part, copied out so that it is free again.
+fn all(part: &Mutex<HashMap<Key, Shared>>) -> Vec<(Key, Shared)> {
+    part.lock().unwrap().iter().map(|(k, s)| (*k, s.clone())).collect()
 }
 impl State {
     /// Whoever had taken `kind` along is through.
@@ -646,9 +645,7 @@ fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<St
             },
         );
     }
-    let mut part = [0; 56];
-    part[..48].copy_from_slice(&k);
-    part[48..].copy_from_slice(&num.to_le_bytes());
+    let part = oplog::session_part(&k, num);
     let held = |s: &mut State, kind: Kind, was| {
         s.busy = true;
         if let Kind::Open(o) = &kind {

@@ -395,7 +395,14 @@ fn diff_array(old: &[u8], new: &[u8], on: On, o: &mut Vec<u8>) {
 
 pub use crate::bson::doc;
 pub fn uuid(o: &mut Vec<u8>, key: &str, u: &[u8; 16]) {
-    o.raw(BIN, key.as_bytes(), &[&[16, 0, 0, 0, 4][..], u].concat());
+    o.bin(key, 4, u);
+}
+/// A session as documents name it: `{id, uid}`, the two halves of its key.
+pub fn lsid(o: &mut Vec<u8>, name: &str, key: &[u8]) {
+    let l = o.begin_el(DOC, name.as_bytes());
+    o.bin("id", 4, &key[..16]);
+    o.bin("uid", 0, &key[16..48]);
+    o.end(l);
 }
 pub fn created(c: &Coll) {
     about(c, "create", None, |o| {
@@ -512,6 +519,17 @@ pub fn find<T>(log: &Log, ts: u64, f: impl Fn(&Rec) -> Option<T>) -> Res<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_session_is_named_by_the_two_halves_of_its_key() {
+        let key: [u8; 48] = std::array::from_fn(|i| i as u8 + 1);
+        let by_hand = doc(|o| {
+            let l = o.begin_el(DOC, b"_id");
+            o.raw(BIN, b"id", &[&[16, 0, 0, 0, 4][..], &key[..16]].concat());
+            o.raw(BIN, b"uid", &[&[32, 0, 0, 0, 0][..], &key[16..]].concat());
+            o.end(l);
+        });
+        assert_eq!(doc(|o| lsid(o, "_id", &key)), by_hand);
+    }
     #[test]
     fn session_parts() {
         let key: [u8; 48] = std::array::from_fn(|i| i as u8 + 1);
