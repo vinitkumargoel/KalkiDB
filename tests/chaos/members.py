@@ -633,8 +633,8 @@ def reads_on_secondaries_after_a_given_time(cx):
                     a = order[0].raw({"find": "seen", "filter": {"_id": k}, "readConcern": {"level": level, "afterClusterTime": t}, "maxTimeMS": 400, **gossip, **SECONDARY}, "app")
                     with lock:
                         count["after: " + ("read" if a.get("ok") else str(a.get("code")))] += 1
-                        if a.get("ok") and a["cursor"]["firstBatch"][0]["n"] != n:
-                            bad.append(f"{level} after {t} on {order[0].name} saw {a['cursor']['firstBatch'][0]['n']}, not {n}")
+                        if a.get("ok") and [d["n"] for d in a["cursor"]["firstBatch"]] != [n]:
+                            bad.append(f"{level} after {t} on {order[0].name} saw {[d['n'] for d in a['cursor']['firstBatch']]}, not [{n}]")
                         elif not a.get("ok") and a["code"] not in (50, 13436, 13435, 189, 91, 11600, 11602, 10107, 134):
                             bad.append(f"after {t}: {str(a)[:200]}")
                 answers = []
@@ -650,6 +650,9 @@ def reads_on_secondaries_after_a_given_time(cx):
                     return
             except (Lost, OSError, PyMongoError, RuntimeError):
                 time.sleep(0.05)
+            except Exception as e:   # the thread would only print it, and the other readers would do enough without it
+                bad.append(f"a reader stopped: {type(e).__name__}: {e}"[:400])
+                return
     ts = [threading.Thread(target=mover, daemon=True)] + [threading.Thread(target=reader, args=(k,), daemon=True) for k in range(6)]
     [t.start() for t in ts]
     end = time.time() + cx.seconds
