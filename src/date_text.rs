@@ -605,6 +605,10 @@ impl<'a> Reader<'a> {
         if self.y.abs().max(self.m.abs()).max(self.d.abs()) > FAR || self.y.abs() > 1 << 31 {
             return None;
         }
+        // many months make years too, and the calendar counts no further than a few billion of them
+        if (self.y + (self.m - 1).div_euclid(12)).abs() > 1 << 31 {
+            return None;
+        }
         (self.y, self.m, self.d) = civil(days(self.y, self.m, 1) + self.d - 1);
         Some(())
     }
@@ -877,4 +881,18 @@ fn field(r: &mut Reader, c: u8, iso: &mut Iso) -> Result<(), &'static str> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Offsets that no date can take are refused like any other overflow, also where arithmetic is checked.
+    #[test]
+    fn a_month_offset_beyond_all_dates_overflows() {
+        for s in ["2024-01-01 -999999999999 month", "2024-01-01 +999999999999 month", "2024-01-01 -99999999999 month"] {
+            let e = read(s.as_bytes(), None, &Zone::Utc).unwrap_err();
+            assert_eq!(e.code, 159, "{s}: {}", e.msg);
+        }
+        assert!(read(b"2024-01-01 -24 month", None, &Zone::Utc).is_ok());
+    }
 }
