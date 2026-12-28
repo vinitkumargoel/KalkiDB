@@ -238,6 +238,9 @@ for size in (1200, 900):
     for name, e, most in [("ranges that share documents", {"$or": [{"$and": [{"$eq": ["$k", L(1)]}, {"$gte": ["$at", L(i % 50)]}]} for i in range(100)]}, size), ("a long list", {"$in": ["$own", L(list(range(290)))]}, 2 * 290 + 1)]:
         x = db.command("explain", {"find": "small", "filter": {"$expr": e}}, verbosity="executionStats")["executionStats"]
         if x["totalKeysExamined"] + x["totalDocsExamined"] > most: told("%s, %d documents: read %d keys and %d documents, not %d in all" % (name, size, x["totalKeysExamined"], x["totalDocsExamined"], most))
+# a long list beside an $or is looked at again for each of its branches: with so few documents that takes longer than reading them
+x = db.command("explain", {"find": "small", "filter": {"own": {"$in": list(range(5000))}, "$or": [{"k": 1, "at": i} for i in range(20)], "$expr": {"$gte": ["$s", L(0)]}}}, verbosity="queryPlanner")
+if "'OR'" in str(x["queryPlanner"]["winningPlan"]): told("an $or was planned beside a long list")
 # a hint of a wildcard index holds for the $or that it can serve, whatever there is in the expression
 small.create_index([("$**", 1)], name="all")
 f = {"$or": [{"s": {"$lt": 5}}, {"s": {"$gt": 895}}], "$expr": {"$or": [{"$gte": ["$at", L(1)]}, {"$gte": ["$own", L(1)]}]}}

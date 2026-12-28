@@ -1427,9 +1427,10 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
             if text && !m.has_text() {
                 continue;
             }
-            // planning a branch takes about as long as reading so many documents
+            // planning a branch takes about as long as reading so many documents, and one more for each value of the lists beside the $or
             const EACH: usize = 8;
-            if v.len() > 1000 || w.filter.weight() > 5000 || weak.is_some_and(|n| v.len() * EACH > n) {
+            let each = || EACH + all.iter().map(|m| if let M::Path(_, P::In(v, _)) = m { v.len() } else { 0 }).sum::<usize>();
+            if v.len() > 1000 || w.filter.weight() > 5000 || weak.is_some_and(|n| v.len() * each() > n) {
                 continue; // planning would cost more than it saves
             }
             let (mut subs, mut found) = (vec![], 0);
