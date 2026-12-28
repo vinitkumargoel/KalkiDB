@@ -2924,4 +2924,24 @@ mod tests {
         db.log.close();
         std::fs::remove_dir_all(&dir).unwrap();
     }
+    /// What was deleted before a collection became a capped one leaves no places to fill: new documents come after all others.
+    #[test]
+    fn a_collection_made_capped_goes_on_at_its_end() {
+        let dir = std::env::temp_dir().join(format!("kalkidb-capped-{}", std::process::id()));
+        let db = Db::open(dir.to_str().unwrap(), false, None).unwrap();
+        let doc = |id: i64| oplog::doc(|o| o.i64("_id", id));
+        for (n, gone) in [("db.a", 0..6000), ("db.b", 2000..6000)] {
+            let c = db.create(n, Options::default()).unwrap();
+            (0..8000).for_each(|i| _ = c.write().insert(&db.log, &c, &doc(i)).unwrap());
+            gone.for_each(|r| c.write().remove(&db.log, &c, r).unwrap());
+            db.limit(&c, (1 << 20, 3000), false).unwrap();
+            let c = db.coll(n).unwrap().unwrap();
+            (8000..15000).for_each(|i| _ = c.write().insert(&db.log, &c, &doc(i)).unwrap());
+            let d = c.read();
+            let ids: Vec<i64> = d.ids.all().filter_map(|r| Some(opt_int(d.doc(&db.log, r)?, "_id", 0))).collect();
+            assert!(ids.iter().copied().eq(12000..15000), "{n}: {} from {:?} to {:?}", ids.len(), ids.first(), ids.last());
+        }
+        db.log.close();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
