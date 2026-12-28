@@ -33,8 +33,21 @@ thread_local! {
     static PLAYS: Cell<bool> = const { Cell::new(false) };
     /// Since when it has its turn.
     static HAS: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// It has waited for one in vain, and goes on without until then.
+    static PASS: Cell<Option<Instant>> = const { Cell::new(None) };
     /// It should wait for one as soon as it holds no lock.
     static DUE: Cell<bool> = const { Cell::new(false) };
+}
+thread_local! {
+    /// The command that begins next, or that is to move to the pool, is known to be a long one.
+    static LONG: Cell<bool> = const { Cell::new(false) };
+}
+pub fn long(yes: bool) {
+    LONG.set(yes);
+}
+/// Says so once.
+pub fn is_long() -> bool {
+    LONG.replace(false)
 }
 static WAITING: AtomicU32 = AtomicU32::new(0);
 /// This thread runs commands in the pool.
@@ -43,7 +56,14 @@ pub fn play() {
 }
 /// The command has worked for a while.
 pub fn due() {
-    if PLAYS.get() && HAS.get().is_none_or(|t| WAITING.load(Relaxed) > 0 && t.elapsed() >= TURN) {
+    if !PLAYS.get() {
+        return;
+    }
+    let due = match HAS.get() {
+        Some(t) => WAITING.load(Relaxed) > 0 && t.elapsed() >= TURN,
+        None => PASS.get().is_none_or(|t| Instant::now() >= t),
+    };
+    if due {
         DUE.set(true);
         now();
     }
@@ -89,7 +109,8 @@ fn take() {
         if left.is_zero() {
             l.waiting.retain(|w| w.0 != id);
             WAITING.fetch_sub(1, Relaxed);
-            return;
+            // as long as it has waited: those who have the turns may take long, and this one must not come to a stop with them
+            return PASS.set(Some(Instant::now() + PATIENCE));
         }
         drop(l);
         std::thread::park_timeout(left);
@@ -120,6 +141,37 @@ fn give() {
     let mut l = line().lock().unwrap();
     l.free += 1;
     call(&mut l);
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{exec::Run, work};
+    #[test]
+    fn long_scans_take_turns_and_short_ones_do_not() {
+        // how long a command takes that looks at so many documents, and at 100 times as many after that
+        let run = |looked: i64| {
+            std::thread::spawn(move || {
+                play();
+                work::begin(false, None, vec![]);
+                let (mut r, t) = (Run::default(), Instant::now());
+                r.tick(looked).unwrap();
+                let first = t.elapsed();
+                (0..100).for_each(|_| r.tick(looked).unwrap());
+                work::end();
+                (first, t.elapsed())
+            })
+        };
+        let (short, long, twice) = none_left(|| {
+            let all = [run(5), run(5000), run(5000)].map(|t| t.join().unwrap());
+            (all[0].1, all[1], all[2])
+        });
+        assert!(short < PATIENCE, "{short:?}");
+        for (first, all) in [long, twice] {
+            assert!(first >= PATIENCE, "{first:?}");
+            // not once more for each step
+            assert!(all < PATIENCE * 10, "{all:?}");
+        }
+    }
 }
 /// Runs something while others seem to have all the turns.
 #[cfg(test)]

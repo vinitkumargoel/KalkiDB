@@ -130,6 +130,9 @@ pub fn begin(movable: bool, deadline: Option<Instant>, flags: Vec<Arc<AtomicBool
     CAPPED.set(false);
     VARIES.set(false);
     end();
+    if crate::turns::is_long() {
+        crate::turns::due(); // before it takes any memory
+    }
     ENDS.set((deadline, flags));
     SERIAL.set(SERIAL.get() + 1);
 }
@@ -428,6 +431,7 @@ pub fn bulky() -> Res<()> {
     let most = *MOST.get_or_init(|| std::thread::available_parallelism().map_or(2, |n| 2 * n.get()));
     let mut n = BULKY.0.lock().unwrap();
     while *n >= most {
+        crate::turns::leave(); // those who are at it may need one
         drop(BULKY.1.wait_timeout(n, std::time::Duration::from_millis(100)).unwrap());
         look()?;
         n = BULKY.0.lock().unwrap();

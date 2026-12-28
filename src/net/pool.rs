@@ -33,11 +33,13 @@ pub(super) struct Job {
     pub(super) since: Instant,
     /// When that is over, if it has one.
     pub(super) ends: Option<Instant>,
-    /// The collection that is too busy for a network thread, if it moved for that.
+    /// The collection that is too busy for a network thread, if it moved for that. Or MANY, for a long command.
     pub(super) at: u32,
     /// Accounts for `msg`.
     pub(super) _held: Mem,
     pub(super) moving: waits::Moving,
+    /// It has looked at more than a network thread may.
+    long: bool,
 }
 impl Job {
     pub(super) fn new(worker: &Arc<Worker>, fd: usize, sess: Box<Session>, msg: Vec<u8>, until: Option<Instant>) -> Job {
@@ -45,10 +47,19 @@ impl Job {
         held.input(msg.len());
         let since = Instant::now();
         let ends = limit_of(&msg).and_then(|l| since.checked_add(l));
-        Job { worker: worker.clone(), fd, sess, msg, until, packs: None, since, ends, at: crate::work::held_up_at(), _held: held, moving: waits::leave() }
+        let mut j = Job { worker: worker.clone(), fd, sess, msg, until, packs: None, since, ends, at: 0, _held: held, moving: waits::leave(), long: false };
+        j.why();
+        j
+    }
+    /// Notes why the command moves, just after it has given up here.
+    pub(super) fn why(&mut self) {
+        (self.at, self.long) = (crate::work::held_up_at(), crate::turns::is_long());
+        if self.long && self.at == 0 && crate::mesh::part() == Part::None {
+            self.at = MANY;
+        }
     }
     pub(super) fn packs(worker: &Arc<Worker>, fd: usize, sess: Box<Session>, reply: Vec<u8>, p: Packs) -> Job {
-        Job { packs: Some(p), at: 0, ends: None, ..Job::new(worker, fd, sess, reply, None) }
+        Job { packs: Some(p), at: 0, long: false, ends: None, ..Job::new(worker, fd, sess, reply, None) }
     }
     /// Closes the connection instead of running its command.
     fn refuse(self) {
@@ -83,6 +94,8 @@ pub(super) struct Queue {
     /// A thread waits to tell those whose time is over before they get a thread.
     watched: bool,
 }
+/// Stands for long commands in place of a collection (`Job::at`), as only so many of them may have a thread.
+const MANY: u32 = u32::MAX;
 impl Queue {
     /// Takes out the first command whose time is over. Otherwise says when that will be so for the next one.
     fn over(&mut self) -> Result<Job, Option<Instant>> {
@@ -98,6 +111,10 @@ impl Queue {
         }
         Err(self.jobs.iter().chain(&self.later).filter_map(|j| j.ends).min())
     }
+    /// Have as many of them threads as may?
+    fn full(&self, at: u32) -> bool {
+        at != 0 && self.at.get(&at).is_some_and(|n| *n >= if at == MANY { MAX_LONG } else { AT_ONE })
+    }
     /// Takes in a command. False: it has to wait for others at the same collection. `released`: others that waited for that
     /// are to run now too, so one thread is not enough to wake.
     fn add(&mut self, j: Job, first: bool, released: &mut bool) -> bool {
@@ -108,7 +125,7 @@ impl Queue {
                 *self.at.entry(j.at).or_default() += 1;
                 self.jobs.push_back(j);
             }
-        } else if j.at != 0 && self.at.get(&j.at).is_some_and(|n| *n >= AT_ONE) {
+        } else if self.full(j.at) {
             self.later.push_back(j);
             return false;
         }
@@ -156,6 +173,9 @@ pub(super) static LEAVE: OnceLock<Box<dyn Fn(u32) + Send + Sync>> = OnceLock::ne
 /// The running command got into its collection and has worked for a while, so its place goes to the next one: slow reports would keep
 /// those who want to write waiting for as long as they run.
 pub fn settled() {
+    if PLACE.get() == MANY {
+        return;
+    }
     let at = PLACE.replace(0);
     if at != 0
         && let Some(f) = LEAVE.get()
@@ -355,11 +375,12 @@ impl Pool {
         trim();
     }
     fn work(srv: &Arc<Server>, stats: &Stats, job: Job) {
-        let Job { worker, fd, mut sess, mut msg, until, packs, since, ends: _, at: _, _held, moving } = job;
+        let Job { worker, fd, mut sess, mut msg, until, packs, since, ends: _, at: _, _held, moving, long } = job;
         let mut out = vec![];
         moving.arrive();
         crate::work::since(Some(since));
         _ = crate::work::has_written();
+        crate::turns::long(long);
         let r = if let Some(p) = packs {
             waits::over();
             p.tail.into_iter().for_each(waits::set_tail);
@@ -391,5 +412,18 @@ impl Back {
         let wrote = crate::work::has_written();
         lsn = written_up_to(&srv.db.log, wrote, lsn);
         Back { fd, sess, out, lsn, close, wrote, sleeps, owes, bulky: crate::work::handed(), tail: waits::tail() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn long_commands_leave_threads_to_others() {
+        let with = |at: u32, n: usize| Queue { at: [(at, n)].into(), ..Default::default() };
+        assert!(!with(MANY, MAX_LONG - 1).full(MANY) && with(MANY, MAX_LONG).full(MANY));
+        assert!(!with(7, AT_ONE - 1).full(7) && with(7, AT_ONE).full(7));
+        // what has no such place never waits for one, and those of one kind do not count for another
+        assert!(!with(MANY, MAX_LONG).full(0) && !with(MANY, MAX_LONG).full(7) && !with(7, AT_ONE).full(MANY));
     }
 }

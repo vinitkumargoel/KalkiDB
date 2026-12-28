@@ -82,6 +82,8 @@ impl Default for Run {
         Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, stored: None, spills: 0, on_disk: true, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None, reads: None, cold: vec![], trying: false, explains: false }
     }
 }
+/// A command that has looked at more documents and keys than this takes turns with the others.
+const LONG: i64 = 1000;
 impl Run {
     pub fn tick(&mut self, looked: i64) -> Res<()> {
         if !self.cold.is_empty() {
@@ -89,6 +91,7 @@ impl Run {
         }
         self.budget -= looked;
         if self.budget < 0 && self.changes == 0 {
+            crate::turns::long(looked > 0);
             return err(OFFLOAD, "");
         }
         if self.deadline.is_some_and(|d| Instant::now() >= d) {
@@ -96,6 +99,9 @@ impl Run {
         }
         if self.killed.iter().chain(&self.gone).any(|k| k.load(Relaxed)) {
             return err(INTERRUPTED, "operation was interrupted");
+        }
+        if self.pooled() && i64::MAX - self.budget > LONG {
+            crate::turns::due();
         }
         Ok(())
     }
@@ -117,7 +123,10 @@ impl Run {
     }
     /// For work that is always too long for a network thread.
     pub fn heavy(&mut self) -> Res<()> {
-        self.tick(if self.pooled() { 0 } else { self.budget + 1 })
+        if !self.pooled() {
+            self.budget = -1;
+        }
+        self.tick(0)
     }
     /// May the command write to this collection?
     pub fn free(&self, ns: &str) -> Res<()> {

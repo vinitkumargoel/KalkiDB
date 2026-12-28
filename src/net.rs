@@ -36,6 +36,9 @@ const MAX_POOL: usize = 128;
 const MAX_WAITERS: usize = 4096;
 /// Threads that commands for one busy collection may take.
 const AT_ONE: usize = 32;
+/// Threads that long commands may take. More of them at once would not be done sooner, but take more memory, and all would end at about
+/// the same time: whatever else needs a thread meanwhile would wait until then.
+const MAX_LONG: usize = 64;
 /// Threads beyond these for commands such as currentOp, by which someone finds and ends what keeps the others busy.
 const MAX_EXTRA: usize = 4;
 /// How much a pool thread gives way to the others, as nice(1) counts it.
@@ -844,7 +847,7 @@ impl Loop {
             let Job { fd, sess, msg, .. } = match r {
                 Outcome::Offload => {
                     w.job.moving = waits::leave();
-                    w.job.at = crate::work::held_up_at();
+                    w.job.why();
                     match crate::log::missed().filter(|_| w.times < READS) {
                         Some(at) => self.reads.push(Reading { at, since: Instant::now(), times: w.times + 1, ..w }),
                         None => self.pool.give(&self.srv, w.job),

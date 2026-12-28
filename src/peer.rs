@@ -119,6 +119,7 @@ impl Peer {
     }
     /// Waits for the answer to what was sent, whatever it says.
     pub fn recv(&mut self, end: Instant, go: &dyn Fn() -> bool) -> Res<Vec<u8>> {
+        crate::turns::leave(); // others can work meanwhile, and the other side may ask for something here
         let mut head = [0; 21];
         self.fill(&mut head, end, go)?;
         let len = rd32(&head) as usize;
