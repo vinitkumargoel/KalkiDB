@@ -203,7 +203,7 @@ fn promise(db: &Arc<Db>, part: &SessionPart, open: &Open, by: String, term: i64)
     let r = (|| {
         for x in &colls {
             let d = x.change()?;
-            if x.drop.load(Acquire) || x.altered.load(Acquire) > open.view.snap.ts || d.idx.iter().any(|i| !i.done()) {
+            if x.drop.load(Acquire) || x.altered.load(Acquire) > open.view.snap.ts || c.is_older(&d) || d.idx.iter().any(|i| !i.done()) {
                 return err(CONFLICT, format!("Caused by :: the indexes of {} have changed :: Please retry your operation or multi-document transaction.", x.ns));
             }
             x.promised.fetch_add(1, AcqRel);

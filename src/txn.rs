@@ -923,18 +923,23 @@ impl Changes {
             if c.drop.load(Acquire) {
                 return err(CONFLICT, format!("collection {} was dropped", c.ns));
             }
-            if at.is_none() && c.altered.load(Acquire) > ts && !self.made.lock().unwrap().contains_key(&c.ns) {
+            if at.is_none() && (c.altered.load(Acquire) > ts || self.is_older(&data.last().unwrap().1)) && !self.made.lock().unwrap().contains_key(&c.ns) {
                 return err(CONFLICT, format!("Caused by :: the indexes of {} have changed :: Please retry your operation or multi-document transaction.", c.ns));
             }
         }
         let place: HashMap<u32, usize> = colls.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
         let ops = self.ops.lock().unwrap();
-        // indexes being built now have not been asked about these documents yet
+        // Indexes being built now have not been asked about these documents yet. One of them may be in another's way, or in that of one
+        // that is there, if only until the next change of this transaction.
+        let mut own: HashMap<(u64, Vec<u8>), u32> = HashMap::new();
         for op in ops.iter() {
             if let Change::Insert(doc) | Change::Replace(doc) = &op.kind {
                 let d = &mut data[place[&op.coll]].1;
-                let bad = |i: &crate::index::Index| !i.done() && i.keys(doc).map_or(true, |k| i.def.unique && k.v.iter().any(|k| i.holders(k).iter().any(|r| *r != op.rid)));
-                d.idx.retain(|i| !bad(i)); // the build notices and fails
+                let mut bad = |i: &crate::index::Index| {
+                    let Ok(k) = i.keys(doc) else { return true };
+                    i.def.guards() && k.v.into_iter().any(|k| i.holders(&k).iter().any(|r| *r != op.rid) || *own.entry((i.born, k)).or_insert(op.rid) != op.rid)
+                };
+                d.idx.retain(|i| i.done() || !bad(i)); // the build notices and fails
             }
         }
         let mut cat = None;
