@@ -984,6 +984,8 @@ def readers_that_the_log_overtakes(cx):
         have = [x for x in have if isinstance(x, int)]
         if kind == "stream" and (wrong or have[-1:] != [n] or any(b <= a for a, b in zip(have, have[1:])) or set(range(400)) - set(have)):
             bad.append(f"the stream that kept up: {len(have)} events, last {have[-1:]}, of {n}: {wrong}, {sorted(set(range(400)) - set(have))[:5]} missing")
+        if kind == "capped" and (odd := [w for w in wrong if not w.startswith("136 ")]):   # CappedPositionLost is the one way to be told
+            bad.append(f"the tailable cursor ended with another error: {odd[:2]}")
         if kind == "capped" and not wrong and have != sorted({*range(-10, n + 1)}):
             bad.append(f"the tailable cursor skipped without a word: {sorted({*range(-10, n + 1)} - set(have))[:8]} missing, {len(have)} read")
 
