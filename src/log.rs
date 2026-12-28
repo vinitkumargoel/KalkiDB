@@ -2111,16 +2111,7 @@ impl Log {
         let there = (note.load(Relaxed) == now || in_memory(at, RHDR)) && {
             note.store(now, Relaxed);
             let (size, seen) = (self.rec(off).size as usize, (last + 1) * 4096 - at);
-            // for a document of megabytes the kernel looks at thousands of pages. What was found is noted at the first page behind the
-            // one that this record begins in: no other record begins there, unless this one ends in it and has no more pages.
-            let note = &FOUND[(last + 1) % FOUND.len()];
-            let now = (last as u64 + 1) << 32 | self.second.load(Relaxed) as u64;
-            size <= seen
-                || note.load(Relaxed) == now
-                || in_memory(at + seen, size - seen) && {
-                    note.store(now, Relaxed);
-                    true
-                }
+            size <= seen || in_memory(at + seen, size - seen)
         };
         if !there && self.cold.load(Relaxed) != COLD {
             self.cold.store(COLD, Relaxed);
