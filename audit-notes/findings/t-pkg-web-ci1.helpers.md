@@ -1,0 +1,11 @@
+# helpers: t-pkg-web-ci1
+- build.rs:23 FNV-1a 64 over source files (private copy of hashing).
+- docker/health.rs:12 question() hand-builds a BSON document and OP_MSG frame (standalone on purpose).
+- packages/python/kalkidb/_library.py:16 PING and packages/node/addon.c:54 ping[]: hand-encoded {ping:1,$db:"admin"} BSON.
+- packages/node/index.js:86 / packages/python/kalkidb/client.py:45 keys()/_keys(): index/sort spec normaliser.
+- packages/node/index.js:13 / client.py:26 / packages/rust/src/lib.rs:41 MOST=100000, MUCH=47000000 batch limits.
+- packages/node/index.js:290 / client.py:508 _groups(): split documents into command-sized batches.
+- packages/rust/src/lib.rs:534 number(): any numeric BSON of a reply as u64.
+- packages/rust/src/lib.rs:543 encode(): serialize and prepend a new _id.
+- withTransaction retry loop (120 s, TransientTransactionError): index.js:704, client.py:780, session.rs:89.
+- Test temp dirs: tests/package.rs:16 Dir, package.test.js:15, test_package.py:17.
