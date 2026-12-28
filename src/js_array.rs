@@ -350,7 +350,8 @@ pub(super) static ARRAY_PROTO: &[Spec] = &[
             x[from.min(x.len())..to.max(from).min(x.len())].to_vec()
         } else {
             let all = items(js, o)?;
-            all[from..to.max(from)].to_vec()
+            // its length may have changed since it was read above
+            all[from.min(all.len())..to.max(from).min(all.len())].to_vec()
         };
         js.work(v.len() / 8)?;
         js.array(v)
@@ -482,6 +483,8 @@ pub(super) static ARRAY_PROTO: &[Spec] = &[
         js.work(n / 16)?;
         let v = a.at(js, 0);
         edit(js, this, |x| {
+            // reading the arguments may have made the list shorter
+            let to = to.min(x.len());
             if from < to {
                 x[from..to].fill(v);
             }
@@ -496,8 +499,11 @@ pub(super) static ARRAY_PROTO: &[Spec] = &[
         let (from, end) = (rel(js, a.at(js, 1), n, 0)?, rel(js, a.at(js, 2), n, n)?);
         js.work(n / 16)?;
         edit(js, this, |x| {
-            let len = end.saturating_sub(from).min(n - to);
-            x.copy_within(from..from + len, to);
+            // reading the arguments may have made the list shorter
+            let len = end.min(x.len()).saturating_sub(from).min(x.len().saturating_sub(to));
+            if len > 0 {
+                x.copy_within(from..from + len, to);
+            }
             Undef
         })?;
         Ok(this)
