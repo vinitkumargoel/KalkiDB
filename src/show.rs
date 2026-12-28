@@ -1,6 +1,7 @@
 //! Values as text: for $toString, for messages and for explain.
 use crate::bson::*;
 use crate::date_format::iso;
+use crate::dec::Dec;
 use std::fmt::Write as _;
 use std::io::Write as _;
 
@@ -87,15 +88,11 @@ pub fn put_int(i: i64, base: u32, o: &mut Vec<u8>) {
 }
 /// Decimal128 as text, exactly.
 pub fn dec_string(v: &[u8]) -> String {
-    let bits = u128::from_le_bytes(v[..16].try_into().unwrap());
-    let sign = if bits >> 127 == 1 { "-" } else { "" };
-    match (bits >> 122) & 31 {
-        31 => return "NaN".into(),
-        30 => return format!("{sign}Infinity"),
-        _ => {}
-    }
-    let (exp, coef) = if bits >> 125 & 3 == 3 { ((bits >> 111) as i32 & 0x3FFF, 0) } else { ((bits >> 113) as i32 & 0x3FFF, bits & ((1 << 113) - 1)) };
-    let exp = exp - 6176;
+    let (sign, coef, exp) = match Dec::read(v) {
+        Dec::Nan => return "NaN".into(),
+        Dec::Inf(neg) => return if neg { "-Infinity".into() } else { "Infinity".into() },
+        Dec::Num { neg, coef, exp } => (if neg { "-" } else { "" }, coef, exp),
+    };
     let digits = coef.to_string();
     let adj = exp + digits.len() as i32 - 1;
     if exp > 0 || adj < -6 {
@@ -235,4 +232,23 @@ fn write_json(e: &El, o: &mut String) {
         _ => to_string(e).unwrap_or_else(|| type_name(e.t).into()),
     };
     o.push_str(&s);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dec_string;
+    #[test]
+    fn a_decimal_reads_as_it_counts() {
+        // more than 34 digits count as zero, in comparisons and so in text
+        let large = (6176u128 << 113 | (10u128.pow(34) + 5)).to_le_bytes();
+        assert_eq!(dec_string(&large), "0");
+        let negative = (1u128 << 127 | 6174u128 << 113 | 10u128.pow(34)).to_le_bytes();
+        assert_eq!(dec_string(&negative), "-0.00");
+    }
+    #[test]
+    fn decimals_print_as_before() {
+        for text in ["0", "-0", "1", "-1.50", "0.000001234", "1E-7", "1E+3", "-1.23E+40", "9.999999999999999999999999999999999E+6144", "1E-6176", "NaN", "Infinity", "-Infinity", "9999999999999999999999999999999999"] {
+            assert_eq!(dec_string(&crate::dec::Dec::parse(text).unwrap().bytes()), text);
+        }
+    }
 }
