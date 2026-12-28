@@ -3,6 +3,7 @@ usage: fuzz.py <server binary> <port> <seconds> <seed>   (use a debug build: it 
 import os, random, shutil, socket, struct, subprocess, sys, tempfile, time
 import bson, pymongo
 from bson import Int64, ObjectId
+from bson.codec_options import CodecOptions, DatetimeConversion
 
 binary, port, secs, seed = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), int(sys.argv[4])
 R = random.Random(seed)
@@ -102,8 +103,9 @@ while time.time() - begin < secs:
     except bson.errors.InvalidBSON as e: 
         if "year" not in str(e) and "date" not in str(e) and "utf-8" not in str(e) and "regular" not in str(e): bad += 1; print("bad reply", str(e)[:200], m[:300], body[:300])
     except OSError: closed += 1; s.close(); s = connect()
-c = pymongo.MongoClient("127.0.0.1", port, datetime_conversion="DATETIME_AUTO")   # what was stored may hold dates that Python has no type for
-valid = [c.f.command("validate", n)["valid"] for n in c.f.list_collection_names()]
+c = pymongo.MongoClient("127.0.0.1", port)
+anyway = CodecOptions(datetime_conversion=DatetimeConversion.DATETIME_AUTO)   # what was stored may hold dates that Python has no type for
+valid = [c.f.command("validate", n, codec_options=anyway)["valid"] for n in c.f.list_collection_names()]
 text = open(root + "/log").read()
 died = server.poll() is not None
 print(f"seed {seed}: {sent} messages, {good} done, {closed} connections closed, {slow} slow, {bad} bad replies, {text.count('panicked')} internal failures, collections valid: {all(valid)}")

@@ -46,6 +46,7 @@ class Server:
     def stop(self, how):
         # closed first: close() of a client whose server is gone looks for it for two minutes
         if self.p.poll() is None: self.c.close()
+        if self.p.poll() is not None: wrong("writes", f"the server ended by itself, code {self.p.returncode}")   # the signal would hide it
         self.p.send_signal(how); self.p.wait()
     def client(self): return pymongo.MongoClient("127.0.0.1", self.port, directConnection=True, retryWrites=False, serverSelectionTimeoutMS=300).churn.c
 
@@ -201,7 +202,6 @@ while time.time() < end and not broken.is_set():
     check(); rounds += 1
 alive = server.p.poll() is None; size = rss = 0
 if alive: size = server.t.estimated_document_count(); rss = next(int(l.split()[1]) // 1024 for l in open(f"/proc/{server.p.pid}/status") if l.startswith("VmRSS"))
-else: wrong("writes", f"the server ended by itself, code {server.p.returncode}")
 server.stop(signal.SIGTERM); server.log.close()
 if "panicked" in open(server.dir + "/log", errors="replace").read(): wrong("writes", "the server's log has a panic: " + next(l for l in open(server.dir + "/log", errors="replace") if "panicked" in l))
 about = f"seed {args.seed}: {rounds} rounds, {kills} kills, {sum(w.ops for w in writers)} writes, {size} documents at the end, {rss} MB"
