@@ -76,6 +76,10 @@ impl Tr<'_> {
     }
     fn hex(&mut self, n: usize) -> Option<u32> {
         let t: String = self.s.get(self.i..self.i + n)?.iter().collect();
+        // from_str_radix takes a sign too
+        if !t.bytes().all(|d| d.is_ascii_hexdigit()) {
+            return None;
+        }
         let v = u32::from_str_radix(&t, 16).ok()?;
         self.i += n;
         Some(v)
@@ -946,7 +950,7 @@ pub fn decode(js: &mut Js, a: &Args, but: &str) -> R<Val> {
             i += 1;
             continue;
         }
-        let Some(c) = b.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok()) else {
+        let Some(c) = b.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).filter(|h| h.bytes().all(|d| d.is_ascii_hexdigit())).and_then(|h| u8::from_str_radix(h, 16).ok()) else {
             return js.throw(Class::URIError, "malformed URI sequence");
         };
         if but.as_bytes().contains(&c) {
@@ -1229,7 +1233,8 @@ impl Reader {
                 92 => {
                     let e = if self.i < n { self.s.at(self.i) } else { 0 };
                     self.i += 1;
-                    match e as u8 {
+                    // a unit above 255 must not be cut down to a letter that means something
+                    match u8::try_from(e).unwrap_or(0) {
                         c @ (b'"' | b'\\' | b'/') => b.ascii(&[c]),
                         b'b' => b.ascii(b"\x08"),
                         b'f' => b.ascii(b"\x0C"),
@@ -1239,7 +1244,7 @@ impl Reader {
                         b'u' => {
                             let h: String = (self.i..(self.i + 4).min(n)).filter_map(|i| char::from_u32(self.s.at(i) as u32)).collect();
                             match u16::from_str_radix(&h, 16) {
-                                Ok(u) if h.len() == 4 => {
+                                Ok(u) if h.len() == 4 && h.bytes().all(|d| d.is_ascii_hexdigit()) => {
                                     if u < 128 {
                                         b.ascii(&[u as u8])
                                     } else {
