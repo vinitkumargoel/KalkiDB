@@ -2547,7 +2547,7 @@ impl Data {
             }
             for k in b.v.iter().filter(|k| a.v.binary_search(k).is_err()) {
                 work::keyed(1, 0);
-                i.tree.insert(&full(k));
+                i.add(&full(k));
             }
         }
         for (n, k) in same {
@@ -2705,6 +2705,7 @@ impl Data {
                 }
             }
         }
+        ix.tangled = ix.cut && at.windows(2).any(|w| tangle(key(&w[0]), key(&w[1])));
         ix.tree = Tree::build(&mut at.iter().map(key));
         Ok(ix)
     }
@@ -2719,7 +2720,7 @@ impl Data {
                 let rid = u32::from_be_bytes(rid.try_into().unwrap());
                 return Err(dup(ns, &ix.def, self.doc(log, rid).unwrap(), k0));
             }
-            ix.tree.insert(k);
+            ix.add(k);
         }
         Ok(())
     }

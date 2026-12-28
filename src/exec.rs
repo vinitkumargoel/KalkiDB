@@ -6,7 +6,7 @@ use crate::err::*;
 use crate::expr;
 use crate::geo::Near;
 use crate::geokeys::Geo;
-use crate::index::{Index, NO_RID};
+use crate::index::{Index, NO_RID, certain};
 use crate::join::Join;
 use crate::meta;
 use crate::log::{self, Asked, Log};
@@ -264,7 +264,7 @@ impl Leap {
     const FEW: usize = 8;
     /// The part of a key that all of its group have. None: it can't be told.
     fn group(&self, i: &Index, key: &[u8]) -> Option<usize> {
-        let mut at = 0;
+        let (mut at, key) = (0, certain(key));
         for (_, desc) in &i.def.key[..self.fields] {
             at += encoded_len(&key[at..], *desc)?;
         }
@@ -723,7 +723,7 @@ impl Scan {
                     at.begun = true;
                     let step = |p| if *back { t.prev(p) } else { t.next(p) };
                     // the last of a group is known without looking only where the filter leaves none out
-                    let mut leap = self.leap.as_mut().filter(|l| l.pays() && !ix.multikey && !ix.cut && (!l.last || matches!(m, M::True) || ix.implies(m, lo, hi)));
+                    let mut leap = self.leap.as_mut().filter(|l| l.pays() && !ix.multikey && (!l.last || matches!(m, M::True) || ix.implies(m, lo, hi)));
                     let mut then = None;
                     // not when arrays or cut keys have come since that the plan did not know of
                     let seek = seek.as_ref().filter(|s| leap.is_none() && !ix.cut && s.iter().flatten().all(|t| ix.single(t.0)));
@@ -907,10 +907,10 @@ impl Scan {
                         } else if *covered || on_key.is_some() {
                             fake.clear();
                             let s = fake.begin();
-                            let (mut o, mut told) = (0, !ix.multikey);
+                            let (mut o, mut told, key) = (0, !ix.multikey, certain(&buf[..buf.len() - 4]));
                             for (n, (path, desc)) in ix.def.key.iter().enumerate().filter(|_| !ix.multikey) {
                                 let from = fake.len();
-                                let Some((used, missing)) = ix.readable(n, nulls).and_then(|(num, missing)| Some((decode(&buf[o..], *desc, num, path.s.as_bytes(), &mut fake)?, missing))) else {
+                                let Some((used, missing)) = ix.readable(n, nulls).and_then(|(num, missing)| Some((decode(&key[o..], *desc, num, path.s.as_bytes(), &mut fake)?, missing))) else {
                                     // a value keys cannot give back arrived after planning: the document has it
                                     told = false;
                                     break;
@@ -1113,7 +1113,7 @@ fn from_key<'a>(ix: &Index, key: &[u8], doc: &mut dyn FnMut() -> &'a [u8], o: &m
     let (mut at, mut nested) = (0, false);
     for (n, (path, desc)) in ix.def.key.iter().enumerate() {
         nested |= path.segs.len() > 1;
-        match ix.readable(n, true).and_then(|(num, _)| decode(&key[at..], *desc, num, path.s.as_bytes(), o)) {
+        match ix.readable(n, true).and_then(|(num, _)| decode(&certain(key)[at..], *desc, num, path.s.as_bytes(), o)) {
             Some(used) => at += used,
             None => {
                 // not all values can be had from keys
@@ -1819,7 +1819,7 @@ impl Cursor {
         let numbered = |p: &Path| p.segs.iter().any(|s| crate::query::seg_index(s).is_some());
         let Some(i) = d.ready().find(|i| i.def.name == *name) else { return Ok(()) };
         let Some(n) = i.def.key.iter().position(|(p, _)| p.s == path && !numbered(p)) else { return Ok(()) };
-        if matches!(i.def.kind, Kind::Plain) && i.def.rule.is_none() && !i.multikey && !i.cut {
+        if matches!(i.def.kind, Kind::Plain) && i.def.rule.is_none() && !i.multikey {
             scan.leap = Some(Leap { fields: n + 1, last, won: 0, lost: 0 });
             run.plan = run.plan.replacen("IXSCAN", "DISTINCT_SCAN", 1);
         }
@@ -1886,7 +1886,7 @@ impl Cursor {
                 (*back, begun) = (b, true);
             }
             // an array or a long key may have come since: then all is read
-            let orderly = ix.is_some_and(|i| !i.multikey && !i.cut);
+            let orderly = ix.is_some_and(|i| !i.multikey && !i.tangled);
             same &= ver.replace(d.ver).is_none_or(|v| v == d.ver);
             let looked = run.docs + run.keys;
             loop {

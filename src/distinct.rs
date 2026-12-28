@@ -2,7 +2,7 @@
 use crate::bson::*;
 use crate::err::*;
 use crate::exec::{KILLED, Run};
-use crate::index::Index;
+use crate::index::{Index, MAX_KEY, certain};
 use crate::plan::{self, Access, Plan, Range};
 use crate::query::M;
 use crate::spec::Kind;
@@ -24,7 +24,7 @@ pub fn leap(c: &Coll, plan: &Plan, filter: &M, key: &str, run: &mut Run) -> Res<
     if run.view.is_some() || key == "_id" {
         return Ok(None);
     }
-    let fits = |i: &Index| matches!(i.def.kind, Kind::Plain) && i.def.rule.is_none() && !i.cut && i.done();
+    let fits = |i: &Index| matches!(i.def.kind, Kind::Plain) && i.def.rule.is_none() && !i.tangled && i.done();
     let numbered = |i: &Index| i.def.key.iter().any(|(p, _)| p.s.split('.').any(|s| s.bytes().all(|b| b.is_ascii_digit())));
     let place = |i: &Index| i.def.key.iter().position(|(p, _)| p.s == key);
     let d = c.look()?;
@@ -50,7 +50,7 @@ pub fn leap(c: &Coll, plan: &Plan, filter: &M, key: &str, run: &mut Run) -> Res<
         return Ok(None);
     }
     let first = |m: &M| matches!(m, M::Path(p, _) if p.s == i.def.key[0].0.s);
-    let l = Leap { name: i.def.name.clone(), born: i.born, ranges: ranges.clone(), n, exact: all.iter().all(first) };
+    let l = Leap { name: i.def.name.clone(), born: i.born, ranges: ranges.clone(), n, exact: whole || !i.cut && all.iter().all(first) };
     let access = Access::Index { name: l.name.clone(), ranges, skip: 0, back: false, dedup: false, covered: true, on_key: None, seek: None, key_doc: i.def.key_doc.clone() };
     run.plan = access.summary().replacen("IXSCAN", "DISTINCT_SCAN", 1);
     let p = Plan { access, sorted: true, near: None, rivals: false, lead: None, other: None, trimmed: false };
@@ -67,7 +67,7 @@ impl Leap {
     /// `doc` gives the document when the key alone does not tell.
     fn read<'a>(&self, i: &Index, key: &[u8], o: &mut Vec<u8>, doc: &mut dyn FnMut() -> &'a [u8]) -> Option<usize> {
         let from_key = |o: &mut Vec<u8>| {
-            let mut at = 0;
+            let (mut at, key) = (0, certain(key));
             for (n, (_, desc)) in i.def.key.iter().enumerate().take(self.n + 1) {
                 let num = i.readable(n, true).map(|r| r.0);
                 o.clear();
@@ -85,7 +85,11 @@ impl Leap {
             o.clear();
             o.raw(e.t, b"", e.v);
         }
-        key.starts_with(&part).then_some(part.len())
+        if certain(key).starts_with(&part) {
+            return Some(part.len());
+        }
+        // cut within the value: that of all with this very key
+        (key.len() == MAX_KEY).then_some(key.len())
     }
     /// Gives each value at least once, until `f` says stop.
     pub fn walk(&self, db: &Db, c: &Coll, m: &M, run: &mut Run, f: &mut dyn FnMut(&El) -> Res<bool>) -> Res<()> {

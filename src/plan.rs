@@ -860,7 +860,7 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
                     })
             })
     };
-    if !i.cut && same && (!multikey || whole()) {
+    if !i.tangled && same && (!multikey || whole()) {
         let mut back = None;
         let mut n = 0;
         let mut gives = |(p, desc): &(Path, bool)| {
@@ -876,7 +876,7 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
         };
         match sort.iter().position(|s| !gives(s)) {
             None => sorted = Some(back.unwrap_or(false)),
-            Some(n) => lead = back.filter(|_| n > 0 && !multikey && matches!(i.def.kind, Kind::Plain)).map(|b| (n, b)),
+            Some(n) => lead = back.filter(|_| n > 0 && !multikey && !i.cut && matches!(i.def.kind, Kind::Plain)).map(|b| (n, b)),
         }
     }
     Some(Cand { i, key_doc: None, dedup: i.multikey, ranges: merged, bound, sorted, lead, fields, near, loose: weak, skip })
@@ -921,7 +921,7 @@ pub fn legs(i: &Index, ranges: &[Range], sort: &[(Path, bool)]) -> Option<bool> 
     const MOST: usize = 1000;
     let key = &i.def.key;
     let numbered = |p: &Path| p.segs.iter().any(|s| crate::query::seg_index(s).is_some());
-    if sort.is_empty() || !(2..=MOST).contains(&ranges.len()) || !matches!(i.def.kind, Kind::Plain) || i.multikey || i.cut || !collation::same(i.def.rule, collation::current()) || key.iter().any(|(p, _)| numbered(p)) {
+    if sort.is_empty() || !(2..=MOST).contains(&ranges.len()) || !matches!(i.def.kind, Kind::Plain) || i.multikey || i.tangled || !collation::same(i.def.rule, collation::current()) || key.iter().any(|(p, _)| numbered(p)) {
         return None;
     }
     // so many of the first fields have but one value in each range
@@ -1512,7 +1512,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
 /// between plans. Not for fields with arrays, whose items may meet different branches.
 fn trim(c: &Cand, all: &[M]) -> Option<(usize, Vec<Iv>, Vec<Range>)> {
     let i = c.i;
-    if !matches!(i.def.kind, Kind::Plain) || i.cut || c.skip > 0 || c.ranges.is_empty() || !all.iter().any(|m| matches!(m, M::Or(_))) {
+    if !matches!(i.def.kind, Kind::Plain) || c.skip > 0 || c.ranges.is_empty() || !all.iter().any(|m| matches!(m, M::Or(_))) {
         return None;
     }
     let mut before = vec![];
@@ -1559,7 +1559,7 @@ fn trim(c: &Cand, all: &[M]) -> Option<(usize, Vec<Iv>, Vec<Range>)> {
     let mut each: Vec<Range> = iv.iter().map(|x| x.range(*desc)).collect();
     each.sort();
     for (lo, hi) in each {
-        if lo.len().max(hi.len()) > MAX_KEY / 2 {
+        if before.len() + lo.len().max(hi.len()) > MAX_KEY - HASH {
             return None; // longer ones would have to be cut as the keys are
         }
         let (lo, hi) = ([&before[..], &lo].concat(), [&before[..], &hi].concat());

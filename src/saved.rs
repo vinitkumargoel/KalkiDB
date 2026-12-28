@@ -201,6 +201,7 @@ fn flags(i: &Index) -> Vec<u8> {
     let d = o.begin();
     o.bool("multikey", i.multikey);
     o.bool("cut", i.cut);
+    o.bool("tangled", i.tangled);
     o.raw(ARRAY, b"arrays", &V::array(i.arrays.iter().map(|a| V::i64(*a as i64))).b);
     o.raw(ARRAY, b"seen", &V::array(i.seen.iter().map(|s| V::i64(s.load(Relaxed) as i64))).b);
     o.raw(ARRAY, b"paths", &V::array(i.paths.iter().map(|p| V::str(p))).b);
@@ -404,6 +405,7 @@ fn finish(d: &Data, log: &Log, def: &Def, l: Loader, bad: Vec<Vec<u8>>, docs: us
     }
     i.multikey = opt_bool(flags, "multikey", false);
     i.cut = opt_bool(flags, "cut", false);
+    i.tangled = opt_bool(flags, "tangled", i.cut);
     let list = |k: &[u8]| get(flags, k).map(|e| e.items().map(|x| V::of(x)).collect::<Vec<_>>());
     let nums = |k: &[u8]| Some(list(k)?.iter().map(|x| x.el().as_i64().unwrap_or(0) as u64).collect::<Vec<_>>());
     i.arrays = nums(b"arrays").ok_or(ODD)?;

@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicU8, AtomicU64};
 pub const NO_RID: u32 = u32::MAX;
 /// Longest key stored whole; longer ones end in a hash of the rest, which keeps equality but not order.
 pub const MAX_KEY: usize = 1024;
+/// How much of a key that was cut is that hash.
+pub const HASH: usize = 16;
 
 #[derive(Default)]
 pub struct Def {
@@ -170,8 +172,11 @@ pub struct Index {
     pub multikey: bool,
     /// Per field: after how many steps of its path some document has an array, a bit for each. Empty: nowhere.
     pub arrays: Vec<u64>,
-    /// Keys cut short exist, so the order of the tree is not exact.
+    /// Keys cut short exist: what lies behind their first bytes (see certain()) is not known, nor how it compares.
     pub cut: bool,
+    /// Some of these begin just like another key, so that the order of the tree is not exact. Else it is, for keys are cut far behind
+    /// where they differ. Whoever fills `tree` without add() has to see to this.
+    pub tangled: bool,
     /// In a wildcard index: the paths that have an array in some document.
     pub paths: Vec<Box<str>>,
     /// Per field: which types it has held. Tells whether values can be read back from keys.
@@ -231,7 +236,7 @@ impl Index {
         static BORN: AtomicU64 = AtomicU64::new(0);
         // the keys of texts, places and all fields are seldom those of plain values
         let odd = if matches!(def.kind, Kind::Plain) { Odd::default() } else { Odd::unknown() };
-        Index { def, odd, tree: Tree::default(), multikey: false, arrays: vec![], cut: false, paths: vec![], seen, uses: AtomicU64::new(0), since: crate::expr::now(), upto: NO_RID, born: BORN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, from: u64::MAX }
+        Index { def, odd, tree: Tree::default(), multikey: false, arrays: vec![], cut: false, tangled: false, paths: vec![], seen, uses: AtomicU64::new(0), since: crate::expr::now(), upto: NO_RID, born: BORN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, from: u64::MAX }
     }
     pub fn keys(&self, doc: &[u8]) -> Res<Keys> {
         self.def.keys(doc)
@@ -265,14 +270,23 @@ impl Index {
         self.note(&k, rid);
         for key in &mut k.v {
             key.extend_from_slice(&rid.to_be_bytes());
-            self.tree.insert(key);
+            self.add(key);
+        }
+    }
+    /// Adds a key, which ends in a record id, once note() has been told of its document.
+    pub fn add(&mut self, key: &[u8]) {
+        self.tree.insert(key);
+        if self.cut && !self.tangled && key.len() > MAX_KEY - HASH + 4 {
+            // all that begin alike lie together
+            let (t, p, mut b) = (&self.tree, self.tree.seek(key), vec![]);
+            self.tangled = [t.prev(p), t.next(p)].into_iter().any(|p| t.read(p, &mut b) && tangle(&b, key));
         }
     }
     /// Do all documents with a key from lo up to hi match the filter, so that they need not be looked at? True only for the
     /// simplest: fields that have to equal a value each, all of them at the beginning of the key.
     pub fn implies(&self, m: &M, lo: &[u8], hi: &[u8]) -> bool {
         let all = m.conjuncts();
-        if self.multikey || self.cut || self.def.rule.is_some() || collation::current().is_some() || !matches!(self.def.kind, Kind::Plain) || all.is_empty() || all.len() > self.def.key.len() {
+        if self.multikey || self.def.rule.is_some() || collation::current().is_some() || !matches!(self.def.kind, Kind::Plain) || all.is_empty() || all.len() > self.def.key.len() {
             return false;
         }
         let mut k = Vec::with_capacity(64);
@@ -284,6 +298,9 @@ impl Index {
             }
             encode_dir(&v.el(), *desc, &mut k);
         }
+        if self.cut && k.len() > MAX_KEY - HASH {
+            return false;
+        }
         // everything in between then begins with it too
         lo < hi && lo.starts_with(&k) && (hi.starts_with(&k) || hi <= &after(&k)[..])
     }
@@ -293,7 +310,7 @@ impl Index {
         let numbered = |p: &Path| p.segs.iter().any(|s| seg_index(s).is_some());
         self.done()
             && !self.multikey
-            && !self.cut
+            && !(self.cut && lo.len().max(hi.len()) > MAX_KEY - HASH)
             && self.def.rule.is_none()
             && collation::current().is_none()
             && matches!(self.def.kind, Kind::Plain)
@@ -303,7 +320,7 @@ impl Index {
     }
     /// How much of a key its first `n` fields take. None where the key alone does not tell.
     pub fn first_fields(&self, key: &[u8], n: usize) -> Option<usize> {
-        let key = &key[..key.len() - 4];
+        let key = certain(&key[..key.len() - 4]);
         self.def.key[..n].iter().try_fold(0, |at, (_, desc)| Some(at + encoded_len(&key[at..], *desc)?))
     }
     /// The next keys to read, when `ranges` say what may follow the first `n` fields, whatever these are. `last` are the keys
@@ -396,6 +413,7 @@ impl Index {
             self.arrays.iter_mut().zip(&k.arrays).for_each(|(a, b)| *a |= b);
         }
         self.cut |= k.cut;
+        self.tangled |= k.cut && !matches!(self.def.kind, Kind::Plain); // these are cut in other places too
         for p in &k.paths {
             if let Err(at) = self.paths.binary_search(p) {
                 self.paths.insert(at, p.clone());
@@ -425,7 +443,7 @@ impl Index {
             self.arrays.clear();
         }
         if self.cut && self.odd.none(Why::Cut, oldest) {
-            self.cut = false;
+            (self.cut, self.tangled) = (false, false);
         }
         if self.odd.none(Why::Other, oldest) {
             self.seen.iter_mut().for_each(|s| *s.get_mut() &= !SEEN_OTHER);
@@ -640,10 +658,20 @@ fn tops<'a>(m: &'a M, names: &mut Vec<&'a [u8]>) -> bool {
         _ => false,
     }
 }
+/// What a key (without record id) says for certain: all of it, but for the hash at the end of one that may have been cut.
+pub fn certain(key: &[u8]) -> &[u8] {
+    if key.len() == MAX_KEY { &key[..MAX_KEY - HASH] } else { key }
+}
+/// Are these keys, which lie side by side, perhaps in the wrong order? They end in record ids.
+pub fn tangle(a: &[u8], b: &[u8]) -> bool {
+    let (a, b) = (&a[..a.len() - 4], &b[..b.len() - 4]);
+    const SURE: usize = MAX_KEY - HASH;
+    (a.len() == MAX_KEY || b.len() == MAX_KEY) && a != b && a.len() >= SURE && b.len() >= SURE && a[..SURE] == b[..SURE]
+}
 /// Cuts a long key, keeping it unique with a hash of all of it.
 pub fn cut_key(k: &mut Vec<u8>) {
     let (a, b) = (hash_bytes(1, k), hash_bytes(2, k));
-    k.truncate(MAX_KEY - 16);
+    k.truncate(MAX_KEY - HASH);
     k.extend_from_slice(&a.to_be_bytes());
     k.extend_from_slice(&b.to_be_bytes());
 }
@@ -835,5 +863,67 @@ mod tests {
         }
         // it was put to use, and there were changes that it must see
         assert!(kept[..defs.len() - 2].iter().zip(&same).all(|(k, s)| *k > 1000 && k < s) && same.iter().all(|s| *s < 40_000), "{kept:?} {same:?}");
+    }
+    /// While no two long texts begin alike the tree has every key in its place, and else the index says that it may not.
+    #[test]
+    fn long_keys_stay_in_order() {
+        let mut r = 7u64;
+        let mut some = |n: usize| {
+            r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (r >> 33) as usize % n
+        };
+        let (mut tidy, mut mixed) = (0, 0);
+        for round in 0..300 {
+            let desc = round % 2 == 1;
+            let mut ix = Index::new(Def { key: vec![(Path::new("a"), desc), (Path::new("b"), false)], ..Def::default() });
+            let mut docs: Vec<Option<Vec<u8>>> = vec![];
+            for rid in 0..60u32 {
+                let text = ["a", "b", "c"][some(3)].repeat([1, 990, 1000, 1001, 1004, 1005, 1008, 1100, 3000][some(9)]) + &some(if round % 3 == 0 { 100_000 } else { 9 }).to_string();
+                let text = if round % 3 == 0 { some(100_000).to_string() + &text } else { text };
+                let d = doc(|o| {
+                    o.str("a", &text);
+                    o.i32("b", some(3) as i32);
+                });
+                ix.put(ix.keys(&d).unwrap(), rid);
+                docs.push(Some(d));
+                if some(3) == 0 {
+                    let rid = some(docs.len());
+                    if let Some(d) = docs[rid].take() {
+                        ix.keys(&d).unwrap().v.iter().for_each(|k| assert!(ix.tree.remove(&[&k[..], &(rid as u32).to_be_bytes()].concat())));
+                        ix.left(rid as u32, None, 0, 0);
+                    }
+                }
+                let long = docs.iter().flatten().any(|d| ix.keys(d).unwrap().cut);
+                assert!(ix.cut == long && (long || !ix.tangled));
+                if ix.tangled {
+                    mixed += 1;
+                    continue;
+                }
+                tidy += long as i32;
+                let (mut p, mut b, mut last) = (ix.tree.seek(&[]), vec![], vec![]);
+                while ix.tree.read(p, &mut b) {
+                    let d = docs[u32::from_be_bytes(*b.last_chunk().unwrap()) as usize].as_ref().unwrap();
+                    let mut k = vec![];
+                    encode_dir(&get(d, b"a").unwrap(), desc, &mut k);
+                    encode_dir(&get(d, b"b").unwrap(), false, &mut k);
+                    assert!(last <= k, "order");
+                    last = k;
+                    p = ix.tree.next(p);
+                }
+            }
+        }
+        assert!(tidy > 1000 && mixed > 1000, "{tidy} {mixed}");
+    }
+    /// The hash of a cut key can look like the end of a text.
+    #[test]
+    fn hashes_are_not_read() {
+        let ix = Index::new(Def { key: vec![(Path::new("a"), false)], ..Def::default() });
+        let mut met = 0;
+        for i in 0..50_000 {
+            let k = ix.keys(&doc(|o| o.str("a", &("x".repeat(1100) + &i.to_string())))).unwrap().v.remove(0);
+            met += encoded_len(&k, false).is_some() as i32;
+            assert!(ix.first_fields(&[&k[..], &[0; 4]].concat(), 1).is_none());
+        }
+        assert!(met > 0);
     }
 }
