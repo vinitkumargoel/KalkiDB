@@ -140,10 +140,10 @@ impl Repl {
         if srv.db.window.used() {
             o.bool("snapshots", true);
         }
-        if let (Some(c), Some((v, t))) = (c, theirs) {
-            if v == -2 || c.newer_than(v, t) {
-                o.doc("config", &c.to_doc());
-            }
+        if let (Some(c), Some((v, t))) = (c, theirs)
+            && (v == -2 || c.newer_than(v, t))
+        {
+            o.doc("config", &c.to_doc());
         }
     }
     /// Takes in what another member has said of itself.

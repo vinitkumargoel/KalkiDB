@@ -457,7 +457,7 @@ mod tests {
         });
         let mut new = vec![];
         let d = new.begin();
-        differ(&old, &diff, &mut new, &mut (MAX_DOC as usize)).unwrap();
+        differ(&old, &diff, &mut new, &mut { MAX_DOC }).unwrap();
         new.end(d);
         assert_eq!(new, old);
     }
