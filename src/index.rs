@@ -395,7 +395,11 @@ impl Index {
     /// and whether an empty key stands for a missing field (else for null).
     /// With `nulls` a missing field may be given as null.
     pub fn readable(&self, i: usize, nulls: bool) -> Option<(u8, bool)> {
-        let s = self.seen[i].load(std::sync::atomic::Ordering::Relaxed);
+        self.told_by(i, 0, nulls)
+    }
+    /// The same if the index had held these types too.
+    pub fn told_by(&self, i: usize, more: u8, nulls: bool) -> Option<(u8, bool)> {
+        let s = self.seen[i].load(std::sync::atomic::Ordering::Relaxed) | more;
         if s & SEEN_NULL != 0 && s & SEEN_MISSING != 0 && !nulls {
             return None;
         }

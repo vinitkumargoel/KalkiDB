@@ -899,7 +899,7 @@ impl Scan {
                         } else if *covered && nulls && matches!(ix.def.kind, crate::spec::Kind::Plain) {
                             fake.clear();
                             // MongoDB can take all of it from the key, so this does not count as looking at the document
-                            let made = from_key(ix, &buf[..buf.len() - 4], &mut || d.doc(log, rid).unwrap(), &mut fake);
+                            let made = from_key(ix, &buf[..buf.len() - 4], None, &mut || d.doc(log, rid).unwrap(), &mut fake);
                             go = give(rid, if made { &fake } else { d.doc(log, rid).unwrap() }, run, &mut self.seen, None)?;
                         } else if *covered || on_key.is_some() {
                             fake.clear();
@@ -1097,7 +1097,7 @@ fn like_key<'a>(d: &Data, access: &[Access], nulls: bool, doc: &'a [u8]) -> std:
         && let Ok(k) = ix.keys(doc)
         && let [key] = &k.v[..]
         && !k.multikey
-        && from_key(ix, key, &mut || doc, &mut o)
+        && from_key(ix, key, Some(&k.seen), &mut || doc, &mut o)
     {
         return o.into();
     }
@@ -1105,12 +1105,13 @@ fn like_key<'a>(d: &Data, access: &[Access], nulls: bool, doc: &'a [u8]) -> std:
 }
 /// The document that a key makes up, where missing fields are null and paths are put back into documents. Its fields are in
 /// the order of the index, as in MongoDB.
-fn from_key<'a>(ix: &Index, key: &[u8], doc: &mut dyn FnMut() -> &'a [u8], o: &mut Vec<u8>) -> bool {
+/// `types`: what the key is made of, if it is of a version that the index may never have held.
+fn from_key<'a>(ix: &Index, key: &[u8], types: Option<&[u8]>, doc: &mut dyn FnMut() -> &'a [u8], o: &mut Vec<u8>) -> bool {
     let s = o.begin();
     let (mut at, mut nested) = (0, false);
     for (n, (path, desc)) in ix.def.key.iter().enumerate() {
         nested |= path.segs.len() > 1;
-        match ix.readable(n, true).and_then(|(num, _)| decode(&key[at..], *desc, num, path.s.as_bytes(), o)) {
+        match ix.told_by(n, types.map_or(0, |t| t[n]), true).and_then(|(num, _)| decode(&key[at..], *desc, num, path.s.as_bytes(), o)) {
             Some(used) => at += used,
             None => {
                 // not all values can be had from keys
