@@ -7,6 +7,7 @@ const { mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, truncateSy
 const { execFileSync, spawnSync } = require("node:child_process");
 const { Worker } = require("node:worker_threads");
 const { setTimeout: sleep } = require("node:timers/promises");
+const { availableParallelism } = require("node:os");
 const path = require("node:path");
 const { MongoClient, MongoServerError, MongoBulkWriteError, MongoAPIError, ObjectId, Long } = require("..");
 
@@ -166,6 +167,60 @@ test("the program goes on while a long query runs", async () => {
   await assert.rejects(c.find({ $where: "while (true) {}" }).maxTimeMS(200).toArray(), { code: 50 });
   clearInterval(t);
   assert.ok(ticks > 15, `${ticks} ticks`);
+});
+
+test("many long queries at once take turns at the processors", async (t) => {
+  const cores = availableParallelism();
+  if (cores > 16) return t.skip("the package has too few threads to crowd this machine");
+  for (let k = 0; k < 10; k++) await c.insertMany(Array.from({ length: 10_000 }, (_, i) => ({ _id: k * 10_000 + i, a: i % 7 })));
+  let on = true;
+  const own = process.pid;
+  const all = Array.from({ length: 80 }, async (_, i) => {
+    let n;
+    while (on) n = i % 2 ? (await c.find({ zz: null, a: 9 }).toArray()).length : (await c.aggregate([{ $match: { a: { $lt: 5 } } }, { $group: { _id: "$a", n: { $sum: 1 } } }]).toArray()).reduce((s, g) => s + g.n, 0);
+    assert.equal(n, i % 2 ? 0 : 71_440);
+  });
+  await sleep(300);
+  const seen = [];
+  for (let i = 0; i < 40; i++) {
+    let n = 0;
+    for (const id of readdirSync("/proc/self/task")) {
+      try {
+        const s = readFileSync(`/proc/self/task/${id}/stat`, "latin1");
+        n += +id !== own && s[s.lastIndexOf(")") + 2] === "R";
+      } catch {} // it has ended
+    }
+    seen.push(n);
+    await sleep(10);
+  }
+  on = false;
+  await Promise.all(all);
+  const most = seen.sort((a, b) => a - b)[20];
+  assert.ok(most <= 3 * cores + 4, `${most} threads run at a time on ${cores} cores`);
+});
+
+test("queries that never end keep nobody else from working", async () => {
+  await c.insertOne({});
+  const quiet = client.db("shore").collection("quiet"), counts = client.db("shore").collection("counts");
+  await counts.insertOne({ _id: 1, n: 0 });
+  const all = Array.from({ length: 40 }, () => assert.rejects(c.find({ $where: "while (true) {}" }).toArray(), { code: 11601 }));
+  const w = quiet.watch([], { maxAwaitTimeMS: 60_000 });
+  const heard = w.next();
+  await sleep(300);
+  const add = (session, ms) => session.withTransaction(async () => {
+    await counts.updateOne({ _id: 1 }, { $inc: { n: 1 } }, { session });
+    await counts.aggregate([{ $group: { _id: null, n: { $sum: 1 } } }], { session }).toArray();
+    await sleep(ms);
+  });
+  await Promise.all([20, 0, 0].map((ms) => client.withSession((s) => add(s, ms)))); // two of them wait for the first
+  await quiet.insertOne({ _id: 1, large: "x".repeat(300_000) });                      // more than the thread of the program writes
+  assert.equal((await heard).documentKey._id, 1);
+  await quiet.insertOne({ _id: 2 }, { writeConcern: { w: "majority", j: true } });
+  await w.close();
+  assert.equal((await quiet.find({ $where: "return true" }).toArray()).length, 2); // a query like them has its turn too
+  assert.equal((await counts.findOne({ _id: 1 })).n, 3);
+  await client.close(); // which ends them
+  await Promise.all(all);
 });
 
 test("the program goes on during many short commands", async (t) => {

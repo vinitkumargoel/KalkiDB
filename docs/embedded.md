@@ -58,6 +58,8 @@ you need users, replicas or shards. You can change your mind: close the one, and
   that wait or only read, because going on could lose what was confirmed. Close it and open the directory again to see what is saved. A command that got
   the error may have been carried out or not; everything that was confirmed before is there, unless the disk lost it. A server ends in the same place.
   A full disk is no such failure: writes are refused until there is room.
+- **Many long queries at once** in Node.js take turns, one for each core at a time, so that a hundred of them leave time for your JavaScript. A short report beside
+  them waits its turn too; writes, transactions and change streams don't. From C, `KALKIDB_TURNS` does the same.
 - **Three things still end the program:** no memory left, more recursion than a command has room for, and a Rust program that is built with `panic = "abort"`, because
   the way out of a failure is to unwind. The library also handles the signal `SIGBUS`, with which the kernel says that a mapped file cannot be read. It passes on
   what is not about its own files to the handler that was there before. A program that sets another handler later has to do the same, or such a page ends it.
@@ -70,7 +72,7 @@ you need users, replicas or shards. You can change your mind: close the one, and
 stream, sleeps on a condition that writes wake. Threads that ask for the disk at the same time share one flush. Three threads of the library's own put
 the log on disk ten times a second, tidy up and delete expired documents. A large `$group` or `$count` starts others for as long as it runs, for at most half of the cores. `src/own.rs` keeps apart what belongs to each open database. `src/fail.rs` ends one of them when it fails, where a server would stop.
 
-`src/c.rs` is the C interface, with which Python and Node.js work. The library is built from the server's source as one crate: split in two, the
+`src/c.rs` is the C interface, with which Python and Node.js work. `src/turns.rs` shares the cores between long queries, in a server as well. The library is built from the server's source as one crate: split in two, the
 compiler made grouping up to 25% slower. The Rust package has that disadvantage.
 
 [How it compares with SQLite](sqlite.md) · [How it is tested](testing.md)

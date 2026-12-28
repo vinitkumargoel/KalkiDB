@@ -36,6 +36,8 @@ static void *adds(void *arg) { // until the database is closed under it
   kalkidb_reply_free(&r); return NULL;
 }
 static void *waits(void *_) { CHECK(says(shared, "{\"aggregate\":1,\"pipeline\":[{\"$currentOp\":{}},{\"$match\":{\"$expr\":{\"$function\":{\"body\":\"function(){while(true){}}\",\"args\":[],\"lang\":\"js\"}}}}],\"cursor\":{},\"$db\":\"admin\"}", "\"ok\":0")); return NULL; }
+static const uint8_t plain[] = "\34\0\0\0\2find\0\2\0\0\0c\0\2$db\0\2\0\0\0t\0\0", endless[] = "C\0\0\0\2find\0\2\0\0\0c\0\3filter\0\37\0\0\0\2$where\0\16\0\0\0while(true){}\0\0\2$db\0\2\0\0\0t\0\0"; // {find: "c", filter: {$where: "while(true){}"}, $db: "t"}
+static void *turns(void *_) { kalkidb_reply r = {0}; CHECK(!kalkidb_call(shared, endless, sizeof endless - 1, NULL, NULL, 0, KALKIDB_TURNS, &r)); CHECK(r.length > 30); kalkidb_reply_free(&r); return NULL; }
 static void *opens(void *arg) { // the same few directories, by many threads
   unsigned seed = (long)arg; char name[20], c[200];
   while (!stop) {
@@ -92,6 +94,12 @@ int main(int n, char **v) {
     snprintf(last, sizeof last, "\"%d-2\"", i); CHECK(says(a, more, last));
   }
   kalkidb_free(a);
+
+  // whoever has all the turns doesn't have them in a child, nor keep others waiting for good
+  shared = opened("turns", 0); OK(shared, "{\"insert\":\"c\",\"documents\":[{\"_id\":1}],\"$db\":\"t\"}"); pthread_t crowd[80]; for (int i = 0; i < 80; i++) pthread_create(&crowd[i], NULL, turns, NULL);
+  usleep(300000); if (!(p = fork())) { alarm(20); kalkidb *d = opened("child", 0); for (int i = 0; i < 40; i++) if (kalkidb_call(d, plain, sizeof plain - 1, NULL, NULL, 0, KALKIDB_TURNS, &r) || r.length < 60) _exit(1); kalkidb_free(d); _exit(0); }
+  waitpid(p, &s, 0); CHECK(!s); for (int i = 0; i < 3; i++) CHECK(!kalkidb_call(shared, plain, sizeof plain - 1, NULL, NULL, 0, KALKIDB_TURNS, &r) && r.length > 60);
+  kalkidb_close(shared); for (int i = 0; i < 80; i++) pthread_join(crowd[i], NULL); kalkidb_free(shared);
 
   // closing while others write, wait and compute
   for (double end = now() + secs / 2; now() < end;) {

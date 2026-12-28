@@ -143,7 +143,7 @@ pub fn end() {
     if ROUNDS.replace(false) {
         ROUND.fetch_sub(1, SeqCst);
     }
-    crate::turns::leave();
+    crate::turns::over();
     if KEPT.get() > 0 {
         value_gone(KEPT.replace(0));
     }

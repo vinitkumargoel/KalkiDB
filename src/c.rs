@@ -11,6 +11,7 @@ const UNFLUSHED: c_int = 3;
 const TRANSACTIONS: c_int = 1;
 const QUICK: c_int = 1;
 const BRIEF: c_int = 2;
+const TURNS: c_int = 4;
 
 /// A Vec taken apart. All zeros: an empty one.
 #[repr(C)]
@@ -90,6 +91,11 @@ pub unsafe extern "C" fn kalkidb_open(directory: *const c_char, flags: c_int, db
 pub unsafe extern "C" fn kalkidb_run(db: *const Database, command: *const u8, length: usize, reply: *mut Reply) -> c_int {
     unsafe { kalkidb_call(db, command, length, std::ptr::null(), std::ptr::null(), 0, 0, reply) }
 }
+/// A query that nobody waits for but its caller. What a transaction reads keeps others from what it has changed for as long as it takes.
+fn only_reads(command: &[u8]) -> bool {
+    let name = crate::bson::iter(command).next().map(|e| e.key);
+    matches!(name, Some(b"find" | b"aggregate" | b"count" | b"distinct")) && crate::bson::get(command, b"autocommit").is_none()
+}
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn kalkidb_call(db: *const Database, command: *const u8, length: usize, list: *const c_char, items: *const u8, size: usize, flags: c_int, reply: *mut Reply) -> c_int {
@@ -107,7 +113,8 @@ pub unsafe extern "C" fn kalkidb_call(db: *const Database, command: *const u8, l
         f if f & QUICK != 0 => Pace::Quick,
         _ => Pace::Any,
     };
-    unsafe { fill(reply, |o| db.handle(slice(command, length), list, pace, o)) }
+    let run = |o: &mut Vec<u8>| db.handle(unsafe { slice(command, length) }, list, pace, o);
+    unsafe { fill(reply, |o| if flags & TURNS != 0 { crate::turns::playing(only_reads(slice(command, length)), || run(o)) } else { run(o) }) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kalkidb_run_json(db: *const Database, command: *const c_char, reply: *mut Reply) -> c_int {

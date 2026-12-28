@@ -50,7 +50,7 @@ static void *serve(void *arg) {
     if (is(body, n, "replSetInitiate")) { kalkidb_reply_free(&r); r = (kalkidb_reply){0}; x = -1; } // it is a set of its own from the start
     else {
       x = quick ? kalkidb_call(db, body, n, list, items, size, quick, &r) : KALKIDB_LATER;
-      if (x == KALKIDB_LATER) x = kalkidb_call(db, body, n, list, items, size, 0, &r);
+      if (x == KALKIDB_LATER) x = kalkidb_call(db, body, n, list, items, size, quick == KALKIDB_QUICK ? KALKIDB_TURNS : 0, &r); // as the Node.js package does
       else if (x == KALKIDB_UNFLUSHED) x = kalkidb_flush(db);
       if (x || over) break; // a server that stops says nothing more
     }

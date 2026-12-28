@@ -8,7 +8,7 @@ use crate::own::{self, Own};
 use crate::repl::Repl;
 use crate::status::Stats;
 use crate::store::{self, Db};
-use crate::{ejson, fail, gate, out, server, state, waits, work};
+use crate::{ejson, fail, gate, out, server, state, turns, waits, work};
 use std::cell::{Cell, UnsafeCell};
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -149,6 +149,7 @@ extern "C" fn child() {
     crate::recent::forked();
     crate::server::forked();
     crate::status::forked();
+    turns::forked();
     crate::waits::forked();
     crate::work::forked();
     crate::zone::forked();
@@ -454,8 +455,8 @@ impl Engine {
         let srv = &*self.srv;
         let Seat { sess, stats, busy, stack, .. } = seat;
         // Like a server's network threads, most commands go without being listed for currentOp. Those that turn out to be long
-        // begin again.
-        let (mut listed, mut until, mut waits) = (false, None, None);
+        // begin again. One that takes turns has been found to be long already.
+        let (mut listed, mut until, mut waits) = (turns::plays_first(), None, None);
         // a majority has what is on the disk, and the caller expects to find what it wrote a moment ago
         if srv.repl.is_some() && (settled(body) || tails(srv, body)) {
             let end = srv.db.log.written();
@@ -472,6 +473,7 @@ impl Engine {
                 _ if quick => return Ok(Ran::Later),
                 Outcome::Offload if !listed => listed = true,
                 Outcome::Later(t, what) => {
+                    turns::leave();
                     fail::check()?;
                     until = Some(t);
                     let look = news::look(t);
@@ -513,6 +515,7 @@ impl Engine {
     fn flush(&self, lsn: u64) {
         let log = &self.srv.db.log;
         if log.synced() < lsn {
+            turns::leave();
             let start = Instant::now();
             let _one = self.flushing.lock().unwrap_or_else(|e| e.into_inner());
             if log.synced() < lsn {

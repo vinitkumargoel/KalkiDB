@@ -54,6 +54,9 @@ typedef struct {
    work, and when a command would make several changes, start a transaction, or wait for what another thread of the program has to do
    first. It also gives up as long as kalkidb_log() has a function to call, which may want that lock. */
 #define KALKIDB_BRIEF 2
+/* For kalkidb_call without either of those: long commands with this flag take turns of some 10 milliseconds, one for each processor at a time,
+   so that a hundred of them leave time for the program's other threads. A command that waits for a lock, the disk or news has no turn. */
+#define KALKIDB_TURNS 4
 
 /* Opens the database in a directory, which is made if it is not there. One process at a time can have it open, be it an
    application or a server; within it, the same directory may be opened several times, and different ones too. When this fails, it

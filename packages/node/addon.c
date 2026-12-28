@@ -56,7 +56,7 @@ static const uint8_t ping[] = "\x1e\0\0\0\x10ping\0\1\0\0\0\x02$db\0\6\0\0\0admi
 static void work(Job *j) {
   switch (j->kind) {
   case OPEN: j->result = kalkidb_open((char *)j->data, j->flags, &j->h->db, j->error, sizeof j->error); break;
-  case CALL: j->result = kalkidb_call(j->h->db, j->data, j->length, j->has_list ? j->list : NULL, j->data + j->length, j->size, 0, &j->reply); break;
+  case CALL: j->result = kalkidb_call(j->h->db, j->data, j->length, j->has_list ? j->list : NULL, j->data + j->length, j->size, KALKIDB_TURNS, &j->reply); break;
   case FLUSH:
     j->result = kalkidb_flush(j->h->db);
     // what the reply of a command promises is not true then; the next one says why
