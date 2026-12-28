@@ -1571,12 +1571,14 @@ impl Db {
                 return err(48, format!("a view already exists with that name: {to}"));
             }
             self.catalog()?.other_case(to)?;
+            let old = self.catalog()?.colls.get(to).cloned();
+            let had = old.map_or(0, |o| o.read().ids.count); // for the oplog, which nothing depends on
             let mut d = self.take(&c)?;
             if self.catalog()?.colls.get(to).is_some_and(|c| c.users.load(Acquire) > 0) {
                 drop(d);
                 self.wait()?;
             } else if !c.drop.load(Acquire) {
-                return self.move_to(&c, &mut d, to, c.options(), replace);
+                return self.move_to(&c, &mut d, to, c.options(), replace.then_some(had));
             }
         }
     }
@@ -1586,19 +1588,20 @@ impl Db {
         let idx = if indexes { vec![] } else { std::mem::take(&mut d.idx) };
         let mut options = (*c.options()).clone();
         options.capped = Some(capped);
-        let r = self.move_to(c, &mut d, &c.ns, Arc::new(options), true);
+        let r = self.move_to(c, &mut d, &c.ns, Arc::new(options), Some(0));
         if r.is_err() && !indexes {
             d.idx = idx;
         }
         r
     }
-    /// Gives a collection's data to a new one with another name or other limits.
-    fn move_to(&self, c: &Coll, d: &mut Data, to: &str, options: Arc<Options>, replace: bool) -> Res<()> {
+    /// Gives a collection's data to a new one with another name or other limits. `replace`: it may take the place of one that has so many
+    /// documents.
+    fn move_to(&self, c: &Coll, d: &mut Data, to: &str, options: Arc<Options>, replace: Option<usize>) -> Res<()> {
         let mut cat = self.change_catalog();
         if c.drop.load(Acquire) {
             return err(crate::exec::MOVED, "");
         }
-        if cat.colls.contains_key(to) && !replace {
+        if cat.colls.contains_key(to) && replace.is_none() {
             return err(48, "target namespace exists");
         }
         let here = cat.colls.remove(&c.ns);
@@ -1606,7 +1609,7 @@ impl Db {
         let new = Arc::new(Coll::new(c.id, to, c.uuid, options, std::mem::take(d)));
         cat.colls.insert(to.into(), new.clone());
         if c.ns != to {
-            oplog::renamed(c, to, old.as_deref());
+            oplog::renamed(c, to, old.as_deref().zip(replace));
         }
         if let Err(e) = self.save(&cat) {
             cat.colls.remove(to);
@@ -2882,5 +2885,63 @@ impl Coll {
             tick()?;
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// A collection takes the place of another whose indexes are changed: that has the other locked while it waits for the catalog.
+    #[test]
+    fn a_rename_does_not_wait_for_what_waits_for_it() {
+        let dir = std::env::temp_dir().join(format!("kalkidb-rename-{}", std::process::id()));
+        let db = Arc::new(Db::open(dir.to_str().unwrap(), false, None).unwrap());
+        let (say, hear) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let other = std::thread::spawn({
+            let (db, stop) = (db.clone(), stop.clone());
+            move || {
+                while !stop.load(Acquire) {
+                    if let Some(c) = db.coll("db.b").unwrap() {
+                        let _d = c.write();
+                        std::thread::yield_now();
+                        drop(db.change_catalog());
+                    }
+                }
+            }
+        });
+        let own = db.clone();
+        std::thread::spawn(move || {
+            for _ in 0..300 {
+                own.create("db.a", Options::default()).unwrap();
+                own.rename("db.a", "db.b", true).unwrap();
+            }
+            say.send(()).unwrap();
+        });
+        assert!(hear.recv_timeout(Duration::from_secs(60)).is_ok(), "each waits for the other");
+        stop.store(true, Release);
+        other.join().unwrap();
+        db.log.close();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    /// What was deleted before a collection became a capped one leaves no places to fill: new documents come after all others.
+    #[test]
+    fn a_collection_made_capped_goes_on_at_its_end() {
+        let dir = std::env::temp_dir().join(format!("kalkidb-capped-{}", std::process::id()));
+        let db = Db::open(dir.to_str().unwrap(), false, None).unwrap();
+        let doc = |id: i64| oplog::doc(|o| o.i64("_id", id));
+        for (n, gone) in [("db.a", 0..6000), ("db.b", 2000..6000)] {
+            let c = db.create(n, Options::default()).unwrap();
+            (0..8000).for_each(|i| _ = c.write().insert(&db.log, &c, &doc(i)).unwrap());
+            gone.for_each(|r| c.write().remove(&db.log, &c, r).unwrap());
+            db.limit(&c, (1 << 20, 3000), false).unwrap();
+            let c = db.coll(n).unwrap().unwrap();
+            (8000..15000).for_each(|i| _ = c.write().insert(&db.log, &c, &doc(i)).unwrap());
+            let d = c.read();
+            let ids: Vec<i64> = d.ids.all().filter_map(|r| Some(opt_int(d.doc(&db.log, r)?, "_id", 0))).collect();
+            assert!(ids.iter().copied().eq(12000..15000), "{n}: {} from {:?} to {:?}", ids.len(), ids.first(), ids.last());
+        }
+        db.log.close();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

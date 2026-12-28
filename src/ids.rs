@@ -580,6 +580,10 @@ impl Ids {
     /// `at`: a transaction over several shards commits at this time, which may be before the newest changes here. An id given up
     /// since then would stand for two documents at the times between, so it doesn't get one of those.
     pub fn next_rid(&mut self, at: Option<u64>) -> Option<u32> {
+        if self.up && !self.free.is_empty() {
+            // from before it was capped: here the newest document is always the last
+            self.free = VecDeque::new();
+        }
         if self.loose && !self.up {
             self.loose = false;
             self.free = (0..self.len()).filter(|&p| self.loc.get(p).is_none()).map(|p| (p as u32, self.last)).collect();
