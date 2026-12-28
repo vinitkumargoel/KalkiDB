@@ -270,20 +270,20 @@ fn equal(v: &V) -> Vec<Iv> {
 /// A field of an index and the ranges, from the field's place in a key on, of which one has to hold the key.
 pub type Test = (usize, Vec<Range>);
 /// What a filter asks of the keys from lo up to hi, for an index without arrays, or None when it takes more than keys to tell.
-/// What all of those keys meet is left out.
-pub fn tests(i: &Index, m: &M, lo: &[u8], hi: &[u8]) -> Option<Vec<Test>> {
-    let plain = |v: &V| matches!(v.t, I32 | I64 | DOUBLE | STR | OID | DATE | BOOL) && !is_nan(&v.el());
+/// What all of those keys meet is left out. `plain`: it is only about keys that can be read back.
+pub fn tests(i: &Index, m: &M, lo: &[u8], hi: &[u8], plain: bool) -> Option<Vec<Test>> {
+    let usual = |v: &V| matches!(v.t, I32 | I64 | DOUBLE | STR | OID | DATE | BOOL) && !is_nan(&v.el());
     let mut all: Vec<(usize, Vec<Iv>)> = vec![];
     for m in m.conjuncts() {
         let (not, m) = if let M::Not(m) = m { (true, &**m) } else { (false, m) };
         let (p, x) = if let M::Path(p, x) = m { (p, x) } else { alone(m).filter(|_| not)? };
         let known = match x {
-            P::Cmp(_, v) => plain(v),
-            P::In(v, r) => r.is_empty() && v.len() <= 8 && v.iter().all(plain),
+            P::Cmp(_, v) => usual(v),
+            P::In(v, r) => r.is_empty() && v.len() <= 8 && v.iter().all(usual),
             _ => false,
         };
         let n = i.def.key.iter().position(|k| k.0.s == p.s)?;
-        if !known || !i.simple(n) {
+        if !known || !plain && !i.simple(n) {
             return None;
         }
         let mut b = if not { denied(x, None)? } else { bounds(x, None)? };

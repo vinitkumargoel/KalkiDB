@@ -1751,7 +1751,7 @@ impl Agg {
         if let Some(cu) = cursor {
             if !pipe.closed
                 && pipe.ops.first().is_some_and(|o| o.s.counts())
-                && let Some(n) = cu.tally(env.run)?
+                && let Some(n) = cu.tally(env.db, env.run)?
             {
                 cu.done = true;
                 if n > 0 {

@@ -1026,7 +1026,7 @@ impl Parts {
             return None;
         }
         let mut need = read.to_vec();
-        let tests = plan::tests(ix, m, lo, hi);
+        let tests = plan::tests(ix, m, lo, hi, false);
         if tests.is_none() && !plan::filter_fields(m, &mut need) {
             return None;
         }
@@ -1830,23 +1830,43 @@ impl Cursor {
     }
     /// How many documents it will give, when an index can tell that by whole leaves: where every key in its ranges is that of a
     /// match. None when it takes a look at each, and then nothing has been read yet.
-    pub fn tally(&self, run: &mut Run) -> Res<Option<i64>> {
-        const STEP: usize = 1 << 18; // about 0.1 ms, as writers wait meanwhile
+    pub fn tally(&self, db: &Db, run: &mut Run) -> Res<Option<i64>> {
+        const ASIDE: usize = 1000;
+        const STEP: usize = if cfg!(feature = "tiny-segments") { 50 } else { 1 << 18 }; // about 0.1 ms, as writers wait meanwhile
         let Cursor { scan, q, left, .. } = self;
-        let [Access::Index { name, ranges, skip: 0, dedup: false, .. }] = &scan.access[..] else { return Ok(None) };
-        if run.view.is_some() || self.done || self.list.is_some() || self.rings.is_some() || scan.leap.is_some() || scan.seen.is_some() || scan.done || scan.branch > 0 || scan.at.n > 0 || scan.at.begun {
+        let [Access::Index { name, ranges, skip: 0, .. }] = &scan.access[..] else { return Ok(None) };
+        if run.view.is_some() || self.done || self.list.is_some() || self.rings.is_some() || scan.leap.is_some() || scan.seen.as_ref().is_some_and(|s| !s.is_empty()) || scan.done || scan.branch > 0 || scan.at.n > 0 || scan.at.begun {
             return Ok(None);
         }
         let skip = self.skip.max(0) as usize;
         let want = if *left < 0 { usize::MAX } else { skip.saturating_add(*left as usize) };
         let mut n = 0;
+        // the documents that the keys do not tell enough of, if there are, and what the index was like then
+        let mut aside: Option<(u64, u64, Vec<u32>)> = None;
         for (lo, hi) in ranges {
             let mut from = Some(lo.clone());
             while let Some(key) = from.take().filter(|_| n < want) {
                 let d = self.c.look()?;
                 // each time, as others may have written since: an array, say
                 let ix = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name);
-                let Some(ix) = ix.filter(|i| !self.gone(run) && i.tells(&q.filter, lo, hi)) else { return Ok(None) };
+                let Some(ix) = ix.filter(|_| !self.gone(run)) else { return Ok(None) };
+                if let Some((born, ver, _)) = aside {
+                    // (their keys that have been counted must be those that are taken off in the end)
+                    if (born, ver) != (ix.born, ix.odd.ver()) || !ix.tells_most(&q.filter, lo, hi, true) {
+                        return Ok(None);
+                    }
+                } else if !ix.tells(&q.filter, lo, hi) {
+                    if n > 0 || *left >= 0 || !std::ptr::eq(lo, &ranges[0].0) || !ix.tells_most(&q.filter, lo, hi, true) {
+                        return Ok(None);
+                    }
+                    let Some((ver, who)) = ix.odd.who().filter(|w| w.1.len() <= ASIDE) else { return Ok(None) };
+                    // to look at each takes longer than to count many keys
+                    let least = who.len() * 8;
+                    if ranges.iter().fold(0, |n, (lo, hi)| n + ix.tree.count(lo, hi, least - n.min(least))) < least {
+                        return Ok(None);
+                    }
+                    aside = Some((ix.born, ver, who));
+                }
                 let (some, next) = ix.tree.count_on(&key, hi, STEP.min(want - n));
                 drop(d);
                 n += some;
@@ -1856,8 +1876,23 @@ impl Cursor {
                 from = next;
             }
         }
+        let keys = n.min(want) as u64;
+        if let Some((born, ver, who)) = aside {
+            let d = self.c.look()?;
+            let Some(ix) = d.ready().find(|i| i.born == born && i.odd.ver() == ver).filter(|_| !self.gone(run)) else { return Ok(None) };
+            let some = who.len() as u64;
+            for rid in who {
+                let Some(off) = d.ids.off(rid).filter(|off| db.log.there(*off)) else { return Ok(None) };
+                let doc = db.log.rec(off).data;
+                let Ok(k) = ix.keys(doc) else { return Ok(None) };
+                let counted = k.v.iter().filter(|k| ranges.iter().any(|(lo, hi)| k >= &lo && k < &hi)).count();
+                let Some(rest) = n.checked_sub(counted) else { return Ok(None) };
+                n = rest + q.filter.matches(doc) as usize;
+            }
+            run.docs += some;
+        }
+        run.keys += keys;
         let n = n.min(want);
-        run.keys += n as u64;
         Ok(Some(n.saturating_sub(skip) as i64))
     }
     /// Does `$meta` have anything to give for the documents this finds?
@@ -2236,7 +2271,7 @@ pub fn count(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run) -> Res<i64> {
     }
     let mut n = 0;
     let mut cu = Cursor::open(db, c.clone(), Query { fields: Some(vec![]), ..q }, run)?;
-    if let Some(n) = cu.tally(run)? {
+    if let Some(n) = cu.tally(db, run)? {
         return Ok(n);
     }
     cu.each(db, run, &mut |_, _| {

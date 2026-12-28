@@ -25,7 +25,11 @@ struct Few {
     until: u64,
 }
 #[derive(Default)]
-pub struct Odd([Few; 3]);
+pub struct Odd {
+    all: [Few; 3],
+    /// Goes up when a document becomes one of them, stays one with other values, or is one no more.
+    ver: u64,
+}
 impl Odd {
     /// For an index that does not keep count.
     pub fn unknown() -> Odd {
@@ -34,10 +38,11 @@ impl Odd {
         o
     }
     fn lose(&mut self, w: Why) {
-        self.0[w as usize] = Few { lost: true, ..Few::default() };
+        self.all[w as usize] = Few { lost: true, ..Few::default() };
     }
     pub fn add(&mut self, w: Why, rid: u32) {
-        let f = &mut self.0[w as usize];
+        let f = &mut self.all[w as usize];
+        self.ver += 1;
         if !f.lost {
             f.rids.insert(rid);
             if f.rids.len() > MOST {
@@ -47,28 +52,37 @@ impl Odd {
     }
     /// The document is no longer one of them, but snapshots from before `until` may still see that it was. True: it was the last one.
     pub fn drop(&mut self, w: Why, rid: u32, until: u64) -> bool {
-        let f = &mut self.0[w as usize];
+        let f = &mut self.all[w as usize];
         if f.rids.is_empty() || !f.rids.remove(&rid) {
             return false;
         }
+        self.ver += 1;
         f.until = f.until.max(until);
         f.rids.is_empty()
     }
     /// Is there none, and sees no snapshot from `oldest` on one either?
     pub fn none(&self, w: Why, oldest: u64) -> bool {
-        let f = &self.0[w as usize];
+        let f = &self.all[w as usize];
         !f.lost && f.rids.is_empty() && f.until <= oldest
+    }
+    /// Those with an array or a value that keys cannot give back, and the state that this list is good for. None: nobody knows them all.
+    pub fn who(&self) -> Option<(u64, Vec<u32>)> {
+        let [a, _, o] = &self.all;
+        (!a.lost && !o.lost).then(|| (self.ver, a.rids.union(&o.rids).copied().collect()))
+    }
+    pub fn ver(&self) -> u64 {
+        self.ver
     }
     /// For a file: the record ids of each kind, or null.
     pub fn write(&self, o: &mut Vec<u8>) {
         let list = |f: &Few| if f.lost { V::null() } else { V::new(BIN, &[&(f.rids.len() as u32 * 4).to_le_bytes()[..], &[0], &f.rids.iter().flat_map(|r| r.to_le_bytes()).collect::<Vec<u8>>()].concat()) };
-        o.raw(ARRAY, b"odd", &V::array(self.0.iter().map(list)).b);
+        o.raw(ARRAY, b"odd", &V::array(self.all.iter().map(list)).b);
     }
     /// Reads that back, without the documents that are not `good`. What is not there counts as unknown.
     pub fn read(d: &[u8], good: impl Fn(u32) -> bool) -> Odd {
         let mut out = Odd::unknown();
         let lists = get(d, b"odd").filter(|e| e.t == ARRAY);
-        for (f, e) in out.0.iter_mut().zip(lists.iter().flat_map(|l| iter(l.v))).filter(|x| x.1.t == BIN) {
+        for (f, e) in out.all.iter_mut().zip(lists.iter().flat_map(|l| iter(l.v))).filter(|x| x.1.t == BIN) {
             *f = Few { rids: e.v[5..].chunks_exact(4).map(rd32).filter(|r| good(*r)).collect(), ..Few::default() };
         }
         out

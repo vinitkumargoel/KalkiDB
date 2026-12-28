@@ -307,16 +307,19 @@ impl Index {
     /// Does each key from lo up to hi stand for one document that matches the filter, so that counting the keys counts those?
     /// Anything that is not certain is a no.
     pub fn tells(&self, m: &M, lo: &[u8], hi: &[u8]) -> bool {
+        !self.multikey && self.tells_most(m, lo, hi, false)
+    }
+    /// `most`: the same but for the documents that Odd::who() lists, which have to be looked at.
+    pub fn tells_most(&self, m: &M, lo: &[u8], hi: &[u8], most: bool) -> bool {
         let numbered = |p: &Path| p.segs.iter().any(|s| seg_index(s).is_some());
         self.done()
-            && !self.multikey
             && !(self.cut && lo.len().max(hi.len()) > MAX_KEY - HASH)
             && self.def.rule.is_none()
             && collation::current().is_none()
             && matches!(self.def.kind, Kind::Plain)
             && !matches!(m, M::True)
             && !self.def.key.iter().any(|(p, _)| numbered(p))
-            && crate::plan::tests(self, m, lo, hi).is_some_and(|t| t.is_empty())
+            && crate::plan::tests(self, m, lo, hi, most).is_some_and(|t| t.is_empty())
     }
     /// How much of a key its first `n` fields take. None where the key alone does not tell.
     pub fn first_fields(&self, key: &[u8], n: usize) -> Option<usize> {
