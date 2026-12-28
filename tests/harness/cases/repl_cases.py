@@ -231,6 +231,21 @@ def plain(v, names):
     return UUID.sub("UUID", v.replace(names, "@db")) if isinstance(v, str) else v
 
 
+def events(s, secs=30):
+    """The stream's events as they come. next() on a stream waits for ever, and the whole run with it."""
+    end = time.time() + secs
+    while s.alive:
+        e = s.try_next()
+        if e is not None:
+            yield e
+        elif time.time() > end:
+            raise RuntimeError("an awaited event did not come")
+
+
+def one(s):
+    return next(events(s))
+
+
 def follow(x, change, pipeline=(), scope="c", before=lambda d: d.c.insert_many(C), wait=15, **o):
     """The events that change makes, until the one for a last insert, or the end of the stream."""
     d = x.db
@@ -303,7 +318,7 @@ def late(x):
     d.c.update_one({"_id": 2}, {"$set": {"a": 100}})
     d.c.delete_one({"_id": 2})
     with d.c.watch(start_at_operation_time=Timestamp(t.time, t.inc + 1), full_document="updateLookup", max_await_time_ms=500) as s:
-        return [next(s) for _ in range(4)]
+        return [one(s) for _ in range(4)]
 
 
 M = [lambda d: d.c.insert_one({"_id": 9, "a": 1}), lambda d: d.c.update_one({"_id": 1}, {"$set": {"a": 50}}), lambda d: d.c.delete_one({"_id": 2})]
@@ -334,7 +349,7 @@ def resume(x, how, act=lambda d: None, at=1, skip=0):
         for i in range(3):
             d.c.insert_one({"_id": 10 + i})
         for _ in range(at):
-            got.append(next(s))
+            got.append(one(s))
     act(d)
     d.c.insert_one({"_id": "late"})
     out = []
@@ -374,7 +389,7 @@ def after_the_end(x, option):
                 seen.append(e)
     d.c.insert_one({"_id": "new"})
     with d.c.watch(max_await_time_ms=500, **{option: seen[-1]["_id"]}) as s:
-        e = next(s)
+        e = one(s)
     return [[e["operationType"] for e in seen], e["operationType"], e["documentKey"]]
 
 
@@ -389,10 +404,10 @@ def middle(x):
     with d.c.watch(max_await_time_ms=500) as s:
         s.try_next()
         txn(d, lambda t: [d.c.insert_one({"_id": 100 + i}, session=t) for i in range(5)])
-        next(s)
-        k = next(s)["_id"]
+        one(s)
+        k = one(s)["_id"]
     with d.c.watch(max_await_time_ms=500, resume_after=k, batch_size=1) as s:
-        return [next(s)["documentKey"]["_id"] for _ in range(3)]
+        return [one(s)["documentKey"]["_id"] for _ in range(3)]
 
 
 def large(x, split, n):
@@ -402,9 +417,9 @@ def large(x, split, n):
     with d.c.watch([{"$changeStreamSplitLargeEvent": {}}] if split else [], full_document="required", full_document_before_change="required", max_await_time_ms=1000) as s:
         s.try_next()
         d.c.update_one({"_id": "big"}, {"$set": {"z": 1}})
-        out = [next(s)]
+        out = [one(s)]
         while out[-1].get("splitEvent") and out[-1]["splitEvent"]["fragment"] < out[-1]["splitEvent"]["of"]:
-            out.append(next(s))
+            out.append(one(s))
     return [[e.get("splitEvent"), {k: len(str(v)) if k in ("fullDocument", "fullDocumentBeforeChange") else "" for k, v in e.items()}] for e in out]
 
 
@@ -429,7 +444,7 @@ def idle(x):
     with d.c.watch(max_await_time_ms=500, resume_after=b) as s:
         s.try_next()
         d.c.insert_one({"_id": 2})
-        return [b["_data"] > a["_data"], next(s)["documentKey"]]
+        return [b["_data"] > a["_data"], one(s)["documentKey"]]
 
 
 # ---------------------------------------------------------------- sharding
@@ -543,7 +558,7 @@ for name, change, start in (
                 change(x.db)
                 x.db.c.insert_one({"_id": "the end"})
                 out = []
-                for e in s:
+                for e in events(s):
                     if e.get("documentKey") == {"_id": "the end"}:
                         return out
                     out.append({k: v for k, v in tidy(e, x.name, {}).items() if k != "clusterTime"})
