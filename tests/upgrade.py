@@ -179,7 +179,7 @@ def there_and_back(old, new, port, member):
     if member:
         with s.c.shop.images.watch() as w: s.c.shop.images.update_one({"_id": 1}, {"$inc": {"v": 1}}); first = next(w)["_id"]
         v0 = s.c.shop.images.find_one({"_id": 1})["v"]; answer = once(s, 2); oplog = list(s.c.local["oplog.rs"].find({"ns": "shop.birds"}).limit(50))
-    was = state(s); n = 0
+    was = state(s); n = 0; at_old = was
     s.c.admin.command("createBackup", 1, backupDir=f"{d}-backup-old")
     for binary, name, how in [(new, "new", signal.SIGTERM), (old, "back to the old", signal.SIGTERM), (new, "new after a kill", signal.SIGKILL), (old, "old after a kill", signal.SIGKILL), (new, "new again", signal.SIGKILL)]:
         s.stop(how); who = f"{what}, {name}"
@@ -196,7 +196,7 @@ def there_and_back(old, new, port, member):
     for binary, b, who in [(new, "old", "the new one on a backup of the old one"), (old, "new", "the old one on a backup of the new one")]:
         shutil.copytree(f"{d}-backup-{b}", f"{d}-copy-{b}") # a server on the backup itself would make it another history
         x = Server(binary, f"{d}-copy-{b}", port + 1, member=member); x = x.ready() if member else x
-        now = state(x); check(f"{what}, {who}: complete", b == "old" and now["shop.birds", "valid"][0] or now == was, differ(was, now)); x.stop()
+        now = state(x); then = at_old if b == "old" else was; check(f"{what}, {who}: complete", now == then, differ(then, now)); x.stop()
     if member: # a mistake is undone with an old backup and the log of the new version
         s = begin(new); before = state(s); time.sleep(1.1); ts = Timestamp(int(time.time()), 1); time.sleep(1.1); s.c.shop.birds.drop(); s.c.admin.command("createBackup", 1, backupDir=f"{d}-late"); s.stop()
         r = subprocess.run([new, "restore", "--backup", f"{d}-backup-old", "--changes", f"{d}-late", "--before", f"{ts.time}:1", "--dbpath", f"{d}-restored"], capture_output=True, text=True)
