@@ -1160,6 +1160,9 @@ fn inner(js: &mut Js, id: Id, look: &Look, depth: usize, o: &mut Buf) -> R<()> {
     let gap: &[u8] = if one_line { b" " } else { b"\n" };
     let (open, close): (&[u8], &[u8]) = if list.is_some() { (b"[", b"]") } else { (b"{", b"}") };
     o.ascii(open);
+    // the methods that write one part may take this object, or the items after it, out of what holds them
+    js.vm.temp.push(v);
+    js.vm.temp.extend(list.iter().flatten());
     let mark = js.vm.temp.len();
     let mut any = false;
     let mut add = |js: &mut Js, k: Option<Text>, x: Val| {
