@@ -721,7 +721,7 @@ fn unblock(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 }
 /// The note of a statement that moved a document to another shard.
 fn moved_key(part: &[u8], num: i64, stmt: i32) -> String {
-    format!("{}.{num}.{stmt}", crate::txn::hex(part))
+    format!("{}.{num}.{stmt}", crate::hash::hex(part))
 }
 /// Did an earlier copy of this statement move a document away from here? Gives that before and after.
 pub fn moved_on(cx: &Cx, stmt: i32) -> Res<Option<Vec<u8>>> {
@@ -933,6 +933,12 @@ pub fn delete_range(own: &Arc<Set>, ns: &str, key: &Key, min: &[u8], max: &[u8])
         Duration::from_secs(3600),
     )
     .and_then(no_write_error)
+}
+/// An element of writeErrors as an error, with all it says.
+pub fn stmt_error(e: &El) -> Err {
+    let mut extra = vec![];
+    iter(e.v).filter(|x| !matches!(x.key, b"index" | b"code" | b"errmsg")).for_each(|x| extra.el(&x));
+    Err { code: opt_int(e.v, "code", 8) as i32, msg: opt_str(e.v, "errmsg").unwrap_or("").into(), extra }
 }
 /// The first error of a write's statements, as an error.
 pub fn no_write_error(d: Vec<u8>) -> Res<()> {
