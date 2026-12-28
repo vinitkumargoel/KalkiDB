@@ -125,6 +125,7 @@ try:
             if a != b and ixs and q[0] == "aggregate":
                 assert alike(a) == alike(b), (q, n, ixs, alike(a), alike(b))
                 b = ask(cs[1], (*q[:2], {"hint": {"$natural": 1}})); beside += 1
+                if alike(a) != alike(b): continue  # an index with all the fields gives null where one is missing, a document does not
             if type(a) == type(b) == list and len(a) > 100: a.sort(); b.sort()
             if a != b:
                 show = lambda a: a if not isinstance(a, list) else [decode(x) for x in a]

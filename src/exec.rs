@@ -1869,21 +1869,24 @@ impl Cursor {
         let all = *skip == 0 && *left == -1 && !rids && !self.tells();
         if plain && fresh && all && run.view.is_none() && self.c.capped.is_none() { Ok(Some(self.c.look()?.ids.len())) } else { Ok(None) }
     }
+    /// Does it find all that is asked for in the keys of an index, where a missing field is null?
+    pub fn fills(&self) -> bool {
+        self.q.nulls && matches!(self.scan.access[..], [Access::Index { covered: true, .. }])
+    }
     /// Is it about to follow an index for so large a part of the collection that reading columns from end to end is less work?
-    /// Not when the query reads no documents: that takes little, and a field that is missing is null in the keys.
     pub fn broad(&self, run: &Run) -> Res<bool> {
-        /// A key that is followed costs as much as so many rows of a few columns.
-        const ROWS: usize = 32;
         let Cursor { scan, q, .. } = self;
-        let [Access::Index { name, ranges, skip: 0, covered: false, .. }] = &scan.access[..] else { return Ok(false) };
+        let [Access::Index { name, ranges, skip: 0, covered, .. }] = &scan.access[..] else { return Ok(false) };
+        // a key that is followed to its document costs as much as so many rows of a few columns
+        let rows = if *covered { 8 } else { 32 };
         let asked = q.hint.is_some() || q.bounds.is_some() || !q.sort.is_empty() || scan.keys || self.rids || self.skip != 0 || self.left != -1 || self.tells();
         let begun = self.done || self.list.is_some() || self.rings.is_some() || scan.done || scan.leap.is_some() || scan.branch > 0 || scan.at.n > 0 || scan.at.begun;
         if asked || begun || run.view.is_some() || self.c.capped.is_some() || self.gone(run) {
             return Ok(false);
         }
         let d = self.c.look()?;
-        let enough = d.ids.len() / ROWS;
-        let Some(ix) = d.idx.iter().find(|i| i.def.name == *name).filter(|_| enough > cols::LEAST / ROWS) else { return Ok(false) };
+        let enough = d.ids.len() / rows;
+        let Some(ix) = d.idx.iter().find(|i| i.def.name == *name).filter(|_| enough > cols::LEAST / rows) else { return Ok(false) };
         let mut n = 0;
         for (lo, hi) in ranges {
             if n < enough {

@@ -209,6 +209,8 @@ struct Kinds<'a> {
     /// How many were met so far, and how many that may be.
     met: usize,
     few: usize,
+    /// A missing field is given as null.
+    nulls: bool,
 }
 /// What is known of combinations and does not refer to the columns: so that it need not be found out again for each part of the rows.
 #[derive(Default)]
@@ -220,6 +222,7 @@ struct Memo {
     vals: Vec<V<'static>>,
     bytes: usize,
     met: usize,
+    nulls: bool,
 }
 impl<'a> Kinds<'a> {
     fn new(e: &Ex, s: &'a Store, old: Memo) -> Option<Kinds<'a>> {
@@ -246,7 +249,7 @@ impl<'a> Kinds<'a> {
         }
         let few = (s.rows() / 16 + BATCH).min(MANY);
         if old.turn != s.turn() {
-            return Some(Kinds { at: vec![NEW; space.unwrap_or(0)], parts, nums: vec![], vals: vec![], bytes: 0, over: false, met: 0, few });
+            return Some(Kinds { at: vec![NEW; space.unwrap_or(0)], parts, nums: vec![], vals: vec![], bytes: 0, over: false, met: 0, few, nulls: old.nulls });
         }
         for (p, (own, pairs)) in parts.iter_mut().zip(old.own) {
             match &mut p.by {
@@ -255,7 +258,7 @@ impl<'a> Kinds<'a> {
             }
             p.pairs = pairs;
         }
-        Some(Kinds { at: old.at, parts, nums: vec![], vals: old.vals, bytes: old.bytes, over: false, met: old.met, few })
+        Some(Kinds { at: old.at, parts, nums: vec![], vals: old.vals, bytes: old.bytes, over: false, met: old.met, few, nulls: old.nulls })
     }
     /// Were so many met among these rows that there must be more than `few` in all?
     fn hopeless(&self, rows: usize) -> bool {
@@ -270,7 +273,7 @@ impl<'a> Kinds<'a> {
     }
     fn memo(self, s: &Store) -> Memo {
         let own = |by| if let By::Own(n) | By::Far(_, n) = by { Some(n) } else { None };
-        Memo { turn: s.turn(), at: self.at, own: self.parts.into_iter().map(|p| (own(p.by), p.pairs)).collect(), vals: self.vals, bytes: self.bytes, met: self.met }
+        Memo { turn: s.turn(), at: self.at, own: self.parts.into_iter().map(|p| (own(p.by), p.pairs)).collect(), vals: self.vals, bytes: self.bytes, met: self.met, nulls: self.nulls }
     }
     /// Is it known from the start that there are too many for an expression?
     fn many(&self) -> bool {
@@ -369,7 +372,10 @@ impl<'a> Kinds<'a> {
     fn doc(&self, row: usize) -> Vec<u8> {
         let mut d = EMPTY.to_vec();
         for p in &self.parts {
-            let v = p.field.value(row);
+            let v = match p.field.value(row) {
+                v if v.t == MISSING && self.nulls => V::null(),
+                v => v,
+            };
             if v.t != MISSING {
                 let segs: Vec<Box<[u8]>> = p.name.split('.').map(|s| s.as_bytes().into()).collect();
                 let mut o = Vec::with_capacity(d.len() + v.b.len() + p.name.len() + 8);
@@ -600,6 +606,12 @@ pub struct Way {
     /// The bytes of what it keeps. The groups have not grown by them.
     pub held: usize,
 }
+impl Way {
+    /// `nulls`: a missing field is to count as null.
+    pub fn new(nulls: bool) -> Way {
+        Way { key: Memo { nulls, ..Memo::default() }, ..Way::default() }
+    }
+}
 /// How many rows a group got, and the last of them.
 #[derive(Clone, Copy, Default)]
 struct Count {
@@ -619,7 +631,8 @@ pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Wa
     }
     let one = kinds.parts.is_empty();
     work::check()?;
-    way.args.resize_with(accs.len(), Memo::default);
+    let nulls = kinds.nulls;
+    way.args.resize_with(accs.len(), || Memo { nulls, ..Memo::default() });
     let (mut from, mut held) = (vec![], kinds.size());
     for (a, m) in accs.iter().zip(&mut way.args) {
         let Some(f) = From::new(a, s, m) else { return Ok(false) };
