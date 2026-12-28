@@ -947,6 +947,10 @@ fn write_to(cx: &mut Cx, roles: bool, o: &mut Vec<u8>) -> Res<()> {
                     let Some(u) = get(s, b"u") else { return err(40414, "BSON field 'update.updates.u' is missing but a required field") };
                     let u = Update::parse(&u, get(s, b"arrayFilters"))?;
                     let most = if opt_bool(s, "multi", false) { usize::MAX } else { 1 };
+                    // there is no building a user or a role out of a query, and saying nothing would look like success
+                    if opt_bool(s, "upsert", false) && !all.iter().any(|d| f.matches(d)) {
+                        return bad(format!("upsert is not supported on admin.{ns}"));
+                    }
                     for d in all.iter_mut().filter(|d| f.matches(d)).take(most) {
                         let (new, wrote) = u.apply(d, &f, false)?;
                         n += 1;
