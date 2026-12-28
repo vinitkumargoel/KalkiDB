@@ -34,20 +34,20 @@ impl N {
         let sum = |v: &[N]| v.iter().map(N::compiled).fold(0, u64::saturating_add);
         match self {
             N::Char(c, _) => 1 + c.len_utf8() as u64,
-            N::Group(n, i) => n.compiled() + 2 * LINK + 2 * i.is_some() as u64,
-            N::Atomic(n) => n.compiled() + 2 * LINK,
-            N::Look(_, n) => n.compiled() + 2 * LINK,
-            N::If(_, a, b) => a.compiled() + b.compiled() + 3 * LINK,
+            N::Group(n, i) => n.compiled().saturating_add(2 * LINK + 2 * i.is_some() as u64),
+            N::Atomic(n) => n.compiled().saturating_add(2 * LINK),
+            N::Look(_, n) => n.compiled().saturating_add(2 * LINK),
+            N::If(_, a, b) => a.compiled().saturating_add(b.compiled()).saturating_add(3 * LINK),
             N::Back(..) | N::Call(_) => LINK,
             N::Seq(v) => sum(v),
-            N::Alt(v) => sum(v) + LINK * (v.len() as u64 - 1),
+            N::Alt(v) => sum(v).saturating_add(LINK * (v.len() as u64 - 1)),
             N::Rep { n, min, max, .. } => {
                 let (one, min) = (n.compiled(), *min as u64);
                 if !matches!(**n, N::Group(..) | N::Atomic(_) | N::Look(..) | N::If(..)) {
-                    return one + 8;
+                    return one.saturating_add(8);
                 }
                 let more = if *max == u32::MAX { 0 } else { (*max as u64).saturating_sub(min.max(1)) };
-                one.saturating_mul(min.max(1)).saturating_add(more.saturating_mul(one + 7))
+                one.saturating_mul(min.max(1)).saturating_add(more.saturating_mul(one.saturating_add(7)))
             }
             _ => 1,
         }
@@ -2424,7 +2424,7 @@ impl Regex {
         if p.i < p.s.len() {
             return e("unmatched closing parenthesis");
         }
-        if n.compiled() + 7 > 1 << 16 {
+        if n.compiled().saturating_add(7) > 1 << 16 {
             return e("regular expression is too large");
         }
         let late = p.late.take();
@@ -2704,5 +2704,13 @@ mod tests {
                 assert!(from <= a && a <= b, "from {from}: {a}..{b}");
             }
         }
+    }
+    #[test]
+    fn a_pattern_too_large_to_count_is_refused() {
+        let mut p = "a".to_string();
+        for _ in 0..4 {
+            p = format!("(?:{p}){{65535}}");
+        }
+        assert_eq!(Regex::new(&p, "").err().as_deref(), Some("regular expression is too large"));
     }
 }
