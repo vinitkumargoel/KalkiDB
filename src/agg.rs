@@ -1595,8 +1595,9 @@ impl Agg {
             return Ok(a);
         };
         // counting everything needs no documents
-        if matches!(q.filter, M::True) && q.hint.is_none() && stages.first().is_some_and(Stage::counts) {
-            let n = crate::exec::total(env.db, &c, env.run)?;
+        if stages.first().is_some_and(Stage::counts)
+            && let Some(n) = crate::exec::whole(env.db, &c, &q, env.run)?
+        {
             a.counted = Some(n);
             a.input = if n > 0 { stages[0].count(n) } else { vec![] };
             stages.remove(0);
