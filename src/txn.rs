@@ -427,13 +427,13 @@ impl Drop for Held {
     fn drop(&mut self) {
         // a statement that failed halfway cannot be told from one that did not
         if std::thread::panicking()
-            && let Kind::Open(o) = std::mem::replace(&mut self.kind, Kind::Aborted)
+            && let Some(o) = self.kind.take_open()
         {
             abort(&self.db, &o);
         }
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if std::mem::take(&mut s.doomed)
-            && let Kind::Open(o) = std::mem::replace(&mut self.kind, Kind::Aborted)
+            && let Some(o) = self.kind.take_open()
         {
             abort(&self.db, &o);
         }
