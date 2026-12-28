@@ -197,8 +197,9 @@ while time.time() < end:
 
 # an $or in an expression has to look at few documents, whatever the machine: this is what Prisma's `in`, OR, null and pages rely on
 c = db.big
-c.insert_many([{"_id": i, "slug": "s%d" % i, "gone": None if i % 500 == 0 else i, "at": i, "few": i % 3} for i in range(20000)])
+c.insert_many([{"_id": i, "slug": "s%d" % i, "gone": None if i % 500 == 0 else i, "at": i, "few": i % 3, "half": i % 2 if i % 9 else None, "own": i} for i in range(20000)])
 for k in ("slug", "gone", "at", "few"): c.create_index(k)
+c.create_index([("half", 1), ("slug", 1), ("own", 1)])
 def looks(e, sort=None, limit=0):
     x = db.command("explain", {"aggregate": "big", "pipeline": [{"$match": {"$expr": e}}, *([{"$sort": sort}] if sort else []), *([{"$limit": limit}] if limit else [])], "cursor": {}}, verbosity="executionStats")
     s = x.get("executionStats") or x["stages"][0]["$cursor"]["executionStats"]
@@ -210,7 +211,9 @@ CHEAP = [("in on _id", within("_id", range(5, 15)), None, 0, 10), ("in on a fiel
     ("gte with lt", {"$and": [there("at", {"$gte": ["$at", L(9000)]}), there("at", {"$lt": ["$at", L(9050)]})]}, None, 0, 50), ("a page in the middle", {"$lte": ["$at", L(9000)]}, {"at": -1}, 10, 40),
     ("OR of many, by the order", {"$or": [there("few", {"$eq": ["$few", L(1)]}), there("gone", {"$eq": ["$gone", L(5)]})]}, {"at": -1}, 10, 200),
     # each alternative alone would have a third of the documents read
-    ("OR of many that share documents", {"$or": [{"$and": [{"$eq": ["$few", L(i % 3)]}, {"$eq": ["$no", L(i)]}]} for i in range(90)]}, None, 0, 20000)]
+    ("OR of many that share documents", {"$or": [{"$and": [{"$eq": ["$few", L(i % 3)]}, {"$eq": ["$no", L(i)]}]} for i in range(90)]}, None, 0, 20000),
+    # most documents have these values, but the same index tells which few of them match
+    ("in on most, and a later field", {"$and": [within("half", [0, 1]), {"$eq": ["$own", L(5)]}]}, None, 0, 1)]
 for name, e, sort, limit, most in CHEAP:
     k = looks(e, sort, limit)
     if k > most: told("%s looked at %d documents, not %d" % (name, k, most))

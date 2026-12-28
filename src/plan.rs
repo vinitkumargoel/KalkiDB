@@ -1249,7 +1249,8 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     if hinted.is_none() && w.only.is_none() && (w.limit == 0 || sorts) && d.ids.count > 1000 && w.filter.has_expr() && !crate::params::NO_SCAN.load(std::sync::atomic::Ordering::Relaxed) {
         // null and lists that an expression implies are often met by most documents (deletedAt: null), which a scan gives in half the time
         const PART: usize = 3;
-        let broad = |c: &Cand| c.bound == 1 && matches!(c.fields.first(), Some(Some(v)) if v.iter().all(Iv::is_point) && !matches!(&v[..], [x] if x.lo.0 != [5]));
+        // (but what is asked of later fields may leave few documents to look at)
+        let broad = |c: &Cand| c.bound == 1 && c.fields[1..].iter().all(Option::is_none) && matches!(c.fields.first(), Some(Some(v)) if v.iter().all(Iv::is_point) && !matches!(&v[..], [x] if x.lo.0 != [5]));
         c.retain(|c| !broad(c) || sorts && c.sorted.is_some() || size(c.i, &c.ranges) < d.ids.count as usize / PART);
     }
     if let (Some((i, x)), true) = (wild, c.is_empty()) {
