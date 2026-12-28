@@ -41,6 +41,7 @@ Branch `claude/project-thread-i09ens`, from 3cbbbc2. 38 findings: 36 done, 1 par
 - `cargo check --all-targets`, `cargo check -p kalkidb-library`: no warnings. `cargo test --workspace`: pass (163 + 5 + 2).
 - clippy: nothing new in this lane's files, two warnings fewer (the 3 errors elsewhere are as before).
 - `tests/bugs/run.py`: 8 ok (tiny-segments build). `upgrade.py --kept`: 0 wrong. `expire.py`: all passed. `crash.py` 60 s: OK. `disk.py fail damage`: OK.
+- `sweep.py ... 21000` (tiny-segments): all three situations OK.
 - `streams.py --on three`: fine. `--on set`: see below.
 
 ## Found, not fixed: a confirmed insert can be logged after its collection was dropped (old too)
@@ -52,7 +53,7 @@ about 22 runs of seed 13, after 5 of about 17; same entry kind, the rates are to
 random seed had an event 5.3 s late (limit 5 s); 9 later runs with fixed seeds did not show that.
 
 ## Checks not run
-`tests/chaos` (needs root and loop devices), `sweep.py` (left to the lead and CI), comparison with MongoDB, speed, `streams.py --on cluster`.
+`tests/chaos` (needs root and loop devices), comparison with MongoDB, speed, `streams.py --on cluster`.
 
 ## Needs from others
 - storage / commands lane, or the lead: the insert against drop race above.
