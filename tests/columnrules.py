@@ -26,8 +26,9 @@ def waits(t, query, times=4):
         i = 0
         while not stop.is_set(): a = time.time(); t.update_one({"_id": i}, {"$inc": {"n": 1}}); l.append(time.time() - a); i += 1; time.sleep(0.001)
     w = threading.Thread(target=write); w.start()
-    for _ in range(times): query()
-    stop.set(); w.join(); l.sort()
+    try: [query() for _ in range(times)]
+    finally: stop.set(); w.join()
+    l.sort()
     print(f"  longest waits of {len(l)} writes: " + ", ".join(f"{x * 1000:.0f}" for x in l[-3:]) + " ms")
     assert l[-2] < 0.05, l[-5:]
 def groups(t, *stages, **o): return sorted((repr(sorted(d.items(), key=str)) for d in t.aggregate(list(stages), **o)))
@@ -96,6 +97,15 @@ def values_nobody_asks_for(c, t):
     for _ in range(5): assert t.count_documents({"a": 3, "s": {"$regex": r"^(a|aa|a.?)+\1$"}}) == 0
     t.delete_one({"_id": -1})
     for _ in range(3): assert t.count_documents({"s": {"$regex": r"^(a|aa|a.?)+\1$"}}) == 0
+
+@rule()
+def costly_patterns(c, t):
+    """They are not tried on all values of a column with writers waiting, but on the documents that need it."""
+    fill(t, 60000, lambda i: {"_id": i, "a": i % 5000, "s": "a" * 10 + str(i % 30000)})
+    for _ in range(3): t.count_documents({"a": 1}); t.distinct("s", {"a": 2})
+    q = {"a": 3, "s": {"$regex": r"^(a|aa|a.?)+\\1$"}}
+    def ask(): a = time.time(); t.count_documents(q); l.append(time.time() - a)
+    l = []; waits(t, ask, 3); print(f"  {l[-1] * 1000:.0f} ms"); assert min(l) < 1, l
 
 @rule()
 def one_odd_value(c, t):

@@ -723,6 +723,9 @@ impl Scan {
                     let names: Vec<&str> = self.picks.iter().flatten().map(|p| &p[..]).collect();
                     let view = d.cols.view(d, log, &names);
                     let Some(pick) = view.as_ref().map(|s| Pick::new(s, d, log, m, &mut p.told)).transpose()?.flatten().filter(|p| p.rows() >= part.end) else {
+                        if view.is_some() && p.told.more {
+                            return Ok(true);
+                        }
                         self.picks = None;
                         continue;
                     };
@@ -2048,8 +2051,7 @@ impl Cursor {
         if !run.pooled() && self.c.look()?.ids.len() > cols::QUICK {
             run.heavy()?;
         }
-        // a writer should not have to wait for more than a few ms
-        const LONG: std::time::Duration = std::time::Duration::from_millis(4);
+        const LONG: std::time::Duration = cols::BRIEF;
         let (mut from, mut waits, mut part, mut told) = (0, 0, cols::PART / 4, cols::Told::default());
         loop {
             let d = self.c.look()?;
@@ -2057,7 +2059,15 @@ impl Cursor {
                 return Ok(false);
             }
             let Some(s) = d.cols.view(&d, &db.log, &names) else { return Ok(false) };
-            let Some(p) = Pick::new(&s, &d, &db.log, &self.q.filter, &mut told)? else { return Ok(false) };
+            let Some(p) = Pick::new(&s, &d, &db.log, &self.q.filter, &mut told)? else {
+                if !told.more {
+                    return Ok(false);
+                }
+                drop(s);
+                drop(d);
+                run.tick(1)?;
+                continue;
+            };
             let (to, began) = ((from + part).min(p.rows()), Instant::now());
             let Some(unsure) = p.unsure(from, to) else { return Ok(false) };
             // a wait for the disk is for when no lock is held

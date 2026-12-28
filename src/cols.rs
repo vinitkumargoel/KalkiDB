@@ -15,7 +15,7 @@ use crate::work;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Rows whose answers fit in one word.
 const WORD: usize = 64;
@@ -30,6 +30,8 @@ const STEP: usize = if cfg!(feature = "tiny-segments") { 16 } else { 2048 };
 /// Rows that a query goes through under one lock at most, and at first.
 pub const REGION: usize = if cfg!(feature = "tiny-segments") { 128 } else { 1 << 18 };
 pub const PART: usize = if cfg!(feature = "tiny-segments") { 64 } else { 1 << 15 };
+/// So long a writer may have to wait.
+pub const BRIEF: Duration = Duration::from_millis(4);
 /// Collections with more rows are for the pool's threads.
 pub const QUICK: usize = 1 << 14;
 /// Changed documents that a query looks at again while it has the lock.
@@ -930,7 +932,16 @@ struct Known {
 /// The same for all conditions of one filter, by where these are in memory: for whoever looks at the columns part after part, with
 /// the filter staying where it is. There may be thousands of values, so not to ask again for each part matters.
 #[derive(Default)]
-pub struct Told(HashMap<usize, Arc<Known>>);
+pub struct Told {
+    known: HashMap<usize, Arc<Known>>,
+    /// Not all values were asked: that is to go on after others had the collection.
+    pub more: bool,
+    took: Duration,
+}
+impl Told {
+    /// To ask a column's values takes a few ms, but a costly pattern could take minutes, and the documents may only need it for a few.
+    const LONG: Duration = Duration::from_millis(30);
+}
 /// Rows that match for certain, and rows that may match.
 type Two = (u64, u64);
 fn compile<'a>(s: &'a Store, m: &'a M, told: &mut Told) -> Res<Test<'a>> {
@@ -959,13 +970,17 @@ fn compile<'a>(s: &'a Store, m: &'a M, told: &mut Told) -> Res<Test<'a>> {
 fn leaf<'a>(c: &'a Column, p: &'a P, told: &mut Told) -> Res<Test<'a>> {
     Ok(match &c.body {
         Body::Dict(d) => {
-            let known = told.0.entry(p as *const P as usize).or_default();
+            let known = told.known.entry(p as *const P as usize).or_default();
             if known.dict != d.id {
                 *known = Arc::new(Known { dict: d.id, ok: vec![0; FIRST], ..Known::default() });
             }
             if !known.unsure && known.ok.len() < d.vals.len() {
-                let k = Arc::make_mut(known);
+                let (k, began) = (Arc::make_mut(known), Instant::now());
                 for i in k.ok.len()..d.vals.len() {
+                    if i % 4 == 0 && began.elapsed() > BRIEF {
+                        told.more = true;
+                        break;
+                    }
                     work::spend(4)?;
                     let is = p.test(&d.el(i as u16));
                     // no document that it is asked for need have this value
@@ -978,8 +993,12 @@ fn leaf<'a>(c: &'a Column, p: &'a P, told: &mut Told) -> Res<Test<'a>> {
                         k.few.push(i as u16);
                     }
                 }
+                told.took += began.elapsed();
+                if told.took > Told::LONG && k.ok.len() < d.vals.len() {
+                    (k.unsure, told.more) = (true, false);
+                }
             }
-            if known.unsure {
+            if known.unsure || told.more {
                 return Ok(Test::Any);
             }
             let Known { ok, few, .. } = &**known;
@@ -1320,10 +1339,11 @@ pub struct Pick<'a> {
     log: &'a Log,
 }
 impl<'a> Pick<'a> {
-    /// None: the columns say nothing about the filter.
+    /// None: the columns say nothing about the filter, or not yet if there is `more` to ask.
     pub fn new(s: &'a Store, d: &'a Data, log: &'a Log, m: &'a M, told: &mut Told) -> Res<Option<Pick<'a>>> {
+        told.more = false;
         let test = compile(s, m, told)?;
-        Ok((!test.blind()).then(|| Pick { s, test, m, exact: m.has_expr(), d, log }))
+        Ok((!told.more && !test.blind()).then(|| Pick { s, test, m, exact: m.has_expr(), d, log }))
     }
     pub fn rows(&self) -> usize {
         self.s.rows

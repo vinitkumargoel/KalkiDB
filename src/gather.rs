@@ -213,10 +213,18 @@ struct Kinds<'a> {
     /// A missing field is given as null.
     nulls: bool,
 }
-/// What a number of a field stands for, by: its column, the parts of time, how many numbers it has where others come before it, and
-/// whether it has one together with these.
+/// What decides which number a field's value gets.
 #[derive(PartialEq, Clone, Copy)]
-struct Like(u64, u64, usize, bool);
+struct Like {
+    column: u64,
+    /// Where the first part of time begins, and what gives its number.
+    time: Option<(u64, u64)>,
+    /// The numbers were handed out as the values came.
+    own: bool,
+    /// How many there are, where other fields come before it.
+    most: Option<usize>,
+    pairs: bool,
+}
 /// What is known of combinations and does not refer to the columns: so that it need not be found out again for each part of the rows.
 #[derive(Default)]
 struct Memo {
@@ -253,9 +261,12 @@ impl<'a> Kinds<'a> {
             parts.push(Part { pairs: (!parts.is_empty() && space.is_none()).then(Numbers::default), name, field, by, most });
         }
         let few = (s.rows() / 16 + BATCH).min(MANY);
-        let like = |(i, p): (usize, &Part)| {
-            let time = if let By::Time(t) | By::Far(t, _) = &p.by { t.1 ^ t.2.rotate_left(32) } else { 0 };
-            Like(p.field.id(), time, p.most.filter(|_| i > 0).unwrap_or(0), p.pairs.is_some())
+        let like = |(i, p): (usize, &Part)| Like {
+            column: p.field.id(),
+            time: if let By::Time(t) | By::Far(t, _) = &p.by { Some((t.1, t.2)) } else { None },
+            own: matches!(p.by, By::Own(_) | By::Far(..)),
+            most: p.most.filter(|_| i > 0),
+            pairs: p.pairs.is_some(),
         };
         let like: Vec<Like> = parts.iter().enumerate().map(like).collect();
         let at = space.unwrap_or(0);
