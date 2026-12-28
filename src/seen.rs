@@ -157,7 +157,7 @@ fn mark(m: &M, h: &mut u64) {
     let mut add = |x: u64| *h = (*h ^ x).wrapping_mul(0x100_0000_01b3).rotate_left(23);
     match m {
         M::And(v) | M::Or(v) => {
-            add(v.len() as u64 | 1 << 40);
+            add(v.len() as u64 | if matches!(m, M::Or(_)) { 1 << 44 } else { 1 << 40 });
             v.iter().for_each(|m| mark(m, h));
         }
         M::Xor(v) => {
