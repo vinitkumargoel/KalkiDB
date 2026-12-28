@@ -20,3 +20,4 @@ Wave 0 is commit 3cbbbc2. The lane threads (titles "Fix audit findings: <lane>")
 | packages | cmsg_01E6jUqFb7DmUKnniBr92KFxMLRKWPKcbc4577vxBXM75E |
 Finished: packages claude/project-thread-90ykbg 6de0e70; scripts claude/project-thread-r2yno7 ed18576.
 Finished: admin claude/project-thread-l5sip9 9779f2d.
+Finished and merged: packages, scripts, admin, cluster. Reviews are in audit-notes/reviews/.
