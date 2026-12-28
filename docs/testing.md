@@ -26,7 +26,6 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/dashboard.mjs` | uses the dashboard in a browser: every screen, both themes, desktop to phone, values that try to become part of the page |
 | `tests/security/` | the same attacks on ours and MongoDB, and attacks on the dashboard ([which there are](../tests/security/README.md)) |
 | `tests/image.py` | the Docker image as [docker.md](docker.md) says to run it: sign-in, health, stops, kills, TLS, backups |
-| `tests/skips.py` | pages with `skip` and `limit`, `$in` on an index and lists of changes by _id: what is passed over by the keys alone must be exactly what comes before the page, also in snapshots and beside writers, and what is read ahead must change no answer |
 | `tests/waits.py` | makes commands wait for each reason there is, and checks that the server names it |
 | `tests/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory, a cold start with more data than memory |
 | `tests/shrink.py` | compressed data files (`--compress`) on a small btrfs disk: every document comes back as it was, also after kills, and a full disk refuses writes and takes them again after deletes |
@@ -62,6 +61,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/spill.py` | sorts too large for memory must answer what Python's sort does, groups too large for it what they answer without the disk, and leave nothing on disk |
 | `tests/widedocs.py` | random reports over documents with hundreds of fields must answer the same as over documents that only have the fields that are read, errors too |
 | `tests/parallel.py` | random pipelines read by several threads must answer, to the byte, what one thread does, also beside writers |
+| `tests/skips.py` | pages with `skip` and `limit`, `$in` on an index and lists of changes by _id: what is passed over by the keys alone must be exactly what comes before the page, also in snapshots and beside writers, and what is read ahead must change no answer |
 | `tests/shares.py` | many large sorts and groups at once with little memory must all get their answers, also when the indexes have taken what they may |
 | `tests/oplogdiff.py` | random updates must be told in the oplog as MongoDB tells them |
 | `tests/nextpage.py` | the next page of a sorted list, `{$or: [{a: {$gt: x}}, {a: x, _id: {$gt: y}}]}` with random branches, indexes and values of every type: the answer must be a scan's, also in transactions and beside writers, and a page far from the start must read no more than the first |
