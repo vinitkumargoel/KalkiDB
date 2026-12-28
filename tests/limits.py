@@ -74,7 +74,7 @@ class Neighbour:
 
 def answers():
     s = Server("--replSet", "rs"); c = s.set_(); d = c.t
-    # an index that has all fields of the answer must not make null of one that is missing
+    # a covered query may give null for a missing field, as MongoDB does, but every plan must give the same
     d.cov.insert_many([{"_id": i, "a": 1, **({"b": i} if i % 2 else {})} for i in range(4)]); d.cov.create_index([("a", 1), ("b", 1)])
     q = lambda x=None, sort=None: sorted(map(str, d.cov.find({"a": 1}, {"_id": 0, "a": 1, "b": 1}, session=x, sort=sort).hint([("a", 1), ("b", 1)])))
     want = sorted(map(str, [{"a": 1}, {"a": 1, "b": 1}, {"a": 1}, {"a": 1, "b": 3}])); null = sorted(map(str, [{"a": 1, "b": None}, {"a": 1, "b": 1}, {"a": 1, "b": None}, {"a": 1, "b": 3}])); plain = q(); check(plain in (want, null), plain)
@@ -302,7 +302,9 @@ def users():
     c.admin.command({"_mergeAuthzCollections": 1, "tempUsersCollection": "admin.tempusers", "drop": False, "db": ""})
     got = timed(lambda: c.t.x.insert_one({}).acknowledged)[0]; check(got is True, f"signed out after a restore of users: {got}"); s.end()
 
-for name, f in {"answers": answers, "heavy": heavy, "neighbours": neighbours, "crowds": crowds, "cleaner": cleaner, "grow": grow, "files": files, "rescue": rescue, "users": users, "nothing": nothing}.items():
+S = {"answers": answers, "heavy": heavy, "neighbours": neighbours, "crowds": crowds, "cleaner": cleaner, "grow": grow, "files": files, "rescue": rescue, "users": users, "nothing": nothing}
+if unknown := [w for w in wanted if w not in S]: sys.exit(f"no such section: {unknown}; there are {list(S)}")
+for name, f in S.items():
     if wanted and name not in wanted: continue
     before, t = (bad, done), time.time(); servers.clear()
     try: f()
