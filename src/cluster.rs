@@ -1101,16 +1101,7 @@ fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(72, if key.hashed() { "numInitialChunks is not supported when the collection is not empty." } else { "numInitialChunks is only supported when the shard key is hashed." });
     }
     let ix = if have.is_some() { indexes(&boss, &home, ns)? } else { vec![] };
-    for i in ix.iter().filter(|i| opt_bool(i, "unique", false) && !prefixes(k, opt_doc(i, "key"))) {
-        return err(
-            72,
-            format!(
-                "can't shard collection '{ns}' with unique index on {} and proposed shard key {}. Uniqueness can't be maintained unless shard key is a prefix",
-                json(&El { t: DOC, key: b"", v: opt_doc(i, "key") }),
-                json(&El { t: DOC, key: b"", v: k })
-            ),
-        );
-    }
+    check_unique(ns, &ix, k)?;
     let fit = ix.iter().find(|i| serves(i, k));
     if unique
         && fit.is_some_and(|i| iter(opt_doc(i, "key")).count() != iter(k).count() || !(opt_bool(i, "unique", false) || opt_str(i, "name") == Some("_id_")))
@@ -1183,6 +1174,21 @@ pub fn prefixes(shard_key: &[u8], index: &[u8]) -> bool {
     let n = iter(shard_key).count();
     iter(index).count() == 1 && iter(index).next().unwrap().key == b"_id" || iter(index).count() >= n && iter(shard_key).all(|e| e.t != STR && iter(index).take(n).any(|i| i.key == e.key))
 }
+/// A unique index goes on holding over several shards only if the shard key is a prefix of it, so that equal keys meet on one shard.
+fn check_unique(ns: &str, ix: &[Vec<u8>], k: &[u8]) -> Res<()> {
+    let unique = |i: &[u8]| opt_bool(i, "unique", false) || opt_bool(i, "prepareUnique", false);
+    for i in ix.iter().filter(|i| unique(i) && !prefixes(k, opt_doc(i, "key"))) {
+        return err(
+            72,
+            format!(
+                "can't shard collection '{ns}' with unique index on {} and proposed shard key {}. Uniqueness can't be maintained unless shard key is a prefix",
+                json(&El { t: DOC, key: b"", v: opt_doc(i, "key") }),
+                json(&El { t: DOC, key: b"", v: k })
+            ),
+        );
+    }
+    Ok(())
+}
 fn usable(boss: &Boss) -> Res<Vec<String>> {
     Ok(boss.rows("shards", EMPTY)?.iter().filter(|d| !opt_bool(d, "draining", false)).filter_map(|d| opt_str(d, "_id").map(str::to_string)).collect())
 }
@@ -1203,7 +1209,9 @@ fn refine(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return err(72, format!("refineCollectionShardKey shard key {} does not extend the current shard key {}", j(k), j(&t.key.doc)));
     }
     let owners: Vec<String> = t.owners().iter().map(|s| s.to_string()).collect();
-    if !indexes(&boss, &owners[0], ns)?.iter().any(|i| serves(i, k)) {
+    let ix = indexes(&boss, &owners[0], ns)?;
+    check_unique(ns, &ix, k)?;
+    if !ix.iter().any(|i| serves(i, k)) {
         return err(72, "Please create an index that starts with the proposed shard key before sharding the collection. ");
     }
     let key = Key::parse(k);
@@ -1932,7 +1940,9 @@ fn reshard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return Ok(());
     }
     let seat = t.owners()[0].to_string();
-    if !indexes(&boss, &seat, ns)?.iter().any(|i| serves(i, k)) {
+    let ix = indexes(&boss, &seat, ns)?;
+    check_unique(ns, &ix, k)?;
+    if !ix.iter().any(|i| serves(i, k)) {
         // it needs one, as in MongoDB, which makes it itself
         let name = iter(k).map(|e| format!("{}_{}", String::from_utf8_lossy(e.key), if e.t == STR { "hashed" } else { "1" })).collect::<Vec<_>>().join("_");
         for s in t.owners() {
