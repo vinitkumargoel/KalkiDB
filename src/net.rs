@@ -1599,6 +1599,7 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) -> bool {
         apis: 0,
         met: false,
         packs: vec![],
+        holds: None,
         exhaust: false,
         next: None,
         last: Default::default(),

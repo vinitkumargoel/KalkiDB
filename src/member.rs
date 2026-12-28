@@ -426,7 +426,10 @@ impl Repl {
         if srv.db.committed.fetch_max(ts, SeqCst) < ts {
             // what a majority has stays readable while newer writes come in
             let mut base = self.base.lock().unwrap();
-            if let Some(s) = srv.db.log.snapshot(Some(srv.db.committed.load(Acquire))) {
+            // (one that is alone keeps nothing: nobody would ever put a newer one in its place)
+            if self.several()
+                && let Some(s) = srv.db.log.snapshot(Some(srv.db.committed.load(Acquire)))
+            {
                 *base = Some(s);
             }
         }
