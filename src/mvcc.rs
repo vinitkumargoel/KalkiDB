@@ -8,7 +8,7 @@ use crate::index::{Index, MAX_KEY, cut_key};
 use crate::log::{Log, Snap};
 use crate::exec::now_ms;
 use crate::store::{Coll, Data, write_whole};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -33,6 +33,8 @@ pub struct Extra {
     past: HashMap<u32, VecDeque<Old>>,
     /// Records by the hash of the _id they had when they were removed, oldest first too.
     removed: HashMap<u64, VecDeque<u32>>,
+    /// Records that were removed or got other keys in some index, and when they last did.
+    moved: HashMap<u32, u64>,
     /// Unique keys that were given up, and when.
     freed: HashMap<Vec<u8>, u64>,
     order: VecDeque<(u64, What)>,
@@ -46,15 +48,23 @@ enum What {
     Freed(Vec<u8>, u64),
 }
 impl Extra {
-    /// Remembers what was at rid until ts.
-    pub fn replaced(&mut self, rid: u32, ts: u64, off: u64) {
+    /// Remembers what was at rid until ts. `moved`: is there an index that may no longer lead to it? When in doubt, there is.
+    pub fn replaced(&mut self, rid: u32, ts: u64, off: u64, moved: bool) {
         self.past.entry(rid).or_default().push_back(Old { until: ts, off });
+        if moved {
+            let last = self.moved.entry(rid).or_default();
+            *last = ts.max(*last);
+        }
         self.then(ts, What::Version(rid));
+    }
+    /// The optime of the last thing remembered.
+    pub fn last(&self) -> u64 {
+        self.order.back().map_or(0, |x| x.0)
     }
     /// A transaction over several shards counts as committed some time before its records. What it replaced is kept a little
     /// longer than need be, for the queue is in order.
     fn then(&mut self, ts: u64, what: What) {
-        let last = self.order.back().map_or(0, |x| x.0);
+        let last = self.last();
         self.order.push_back((ts.max(last), what));
     }
     pub fn removed(&mut self, hash: u64, rid: u32, ts: u64) {
@@ -73,9 +83,12 @@ impl Extra {
             match what {
                 What::Version(rid) => {
                     let v = self.past.get_mut(&rid).unwrap();
-                    v.pop_front();
+                    let old = v.pop_front();
                     if v.is_empty() {
                         self.past.remove(&rid);
+                    }
+                    if self.moved.get(&rid).is_some_and(|ts| old.is_some_and(|o| o.until >= *ts)) {
+                        self.moved.remove(&rid);
                     }
                 }
                 What::Removed(hash, rid) => {
@@ -94,7 +107,7 @@ impl Extra {
             }
         }
         if self.order.is_empty() {
-            (self.past, self.removed, self.freed) = Default::default();
+            (self.past, self.removed, self.freed, self.moved) = Default::default();
         }
         self.order.is_empty() && self.claims.is_empty() && self.keys.is_empty()
     }
@@ -110,7 +123,7 @@ impl Extra {
         self.past.get(&rid).and_then(|v| v.back()).is_some_and(|o| o.until > ts)
     }
     pub fn mem(&self) -> usize {
-        self.order.len() * 120 + self.claims.len() * 24 + self.keys.keys().map(|k| k.len() + 48).sum::<usize>()
+        self.order.len() * 120 + (self.claims.len() + self.moved.len()) * 24 + self.keys.keys().map(|k| k.len() + 48).sum::<usize>()
     }
 }
 /// How claims name a key of a unique index.
@@ -332,7 +345,7 @@ impl<'a> Seen<'a> {
     }
     /// Does that hold for any record?
     pub fn any(&self) -> bool {
-        self.d.extra.as_ref().is_some_and(|x| x.order.back().is_some_and(|o| o.0 > self.ts)) || self.over.is_some_and(|o| !o.docs.is_empty())
+        self.d.extra.as_ref().is_some_and(|x| x.last() > self.ts) || self.over.is_some_and(|o| !o.docs.is_empty())
     }
     pub fn doc(&self, rid: u32) -> Option<&'a [u8]> {
         if let Some(own) = self.over.and_then(|o| o.docs.get(&rid)) {
@@ -357,6 +370,21 @@ impl<'a> Seen<'a> {
         v.sort_unstable();
         v.dedup();
         v
+    }
+    /// The same after a walk through indexes, which has `met` some of them: only these and those that it can have missed.
+    pub fn others_than(&self, met: HashSet<u32>) -> Vec<u32> {
+        let mut v: Vec<u32> = self.d.extra.iter().flat_map(|x| x.moved.iter()).filter(|(_, t)| **t > self.ts).map(|(r, _)| *r).collect();
+        v.extend(self.over.iter().flat_map(|o| o.docs.keys()));
+        v.extend(met);
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+    /// Did a walk through index i pass by a record that belongs in it? `found` is what others_than() gave, in order. For
+    /// debug builds only: some change was not told to Extra::replaced() as one of the keys.
+    pub fn missed(&self, i: &Index, found: &[u32]) -> Option<u32> {
+        let gone = |r: &u32| self.d.doc(self.log, *r).is_none_or(|now| self.doc(*r).is_some_and(|was| i.keys(was).ok().map(|k| k.v) != i.keys(now).ok().map(|k| k.v)));
+        self.others().into_iter().filter(|r| found.binary_search(r).is_err() && self.doc(*r).is_some()).find(gone)
     }
     /// The places (see Ids) between which there may be documents, not counting the transaction's own new ones.
     pub fn span(&self) -> (i64, i64) {
@@ -559,7 +587,7 @@ mod tests {
         let n = STEP as u64 * 3;
         let mut x = Extra::default();
         for ts in 1..=n {
-            x.replaced(if ts % 8 == 0 { 2 } else { 1 }, ts, ts * 10);
+            x.replaced(if ts % 8 == 0 { 2 } else { 1 }, ts, ts * 10, false);
         }
         // a snapshot at `open` stays, so what was replaced later must stay readable after every step
         let open = n - 100;
@@ -577,11 +605,25 @@ mod tests {
         assert!(x.trim(n) && x.past.is_empty());
     }
     #[test]
+    fn remembers_which_moved_as_long_as_a_snapshot_needs_it() {
+        let mut x = Extra::default();
+        // one moves now and then, one early, one never
+        for ts in 1..=30 {
+            x.replaced(ts as u32 % 3, ts, ts, ts % 6 == 0 || ts == 4);
+        }
+        for open in 0..30 {
+            assert!(!x.trim(open));
+            let left = |rid| x.moved.get(&rid).copied();
+            assert_eq!((left(0), left(1), left(2)), (Some(30), (open < 4).then_some(4), None));
+        }
+        assert!(x.trim(30) && x.moved.is_empty());
+    }
+    #[test]
     fn forgets_removals_of_one_id_in_order() {
         let mut x = Extra::default();
         // the same _id comes and goes, in two records by turns
         for ts in 1..=10 {
-            x.replaced(ts as u32 % 2, ts, ts);
+            x.replaced(ts as u32 % 2, ts, ts, true);
             x.removed(7, ts as u32 % 2, ts);
             x.freed(vec![7], ts);
         }

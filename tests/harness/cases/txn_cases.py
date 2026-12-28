@@ -130,6 +130,14 @@ case(TX, "go on with one that never began", no(T(find())), no(commit()), no(abor
 case(TX, "read concern on a later command", B(find()), no(T({**find(), "readConcern": {"level": "snapshot"}})), commit(fails="maybe"))
 for level in ("local", "majority", "snapshot", "available", "linearizable", "nonsense"):
     case(TX, f"read concern {level}", B({**find(), "readConcern": {"level": level}}, fails="maybe"), T(upd({"_id": 1}, INC), fails="maybe"), commit(fails="maybe"), find(), fails="maybe")
+# what a hinted index leaves out, or min and max do, stays out when others have written since
+GAPS = {"c": {"docs": [{"_id": i, "b": i, **({"k": i} if i < 6 else {})} for i in range(12)], "indexes": [{"key": {"k": 1}, "name": "sparse", "sparse": True}, {"key": {"b": 1}, "name": "partial", "partialFilterExpression": {"k": {"$gte": 3}}}, {"key": {"b": 1, "_id": 1}, "name": "b_id"}]}}
+for name, change in {"other keys": {**upd({}, {"$inc": {"b": 100}}, multi=True)}, "in the index now": upd({}, {"$set": {"k": 9}}, multi=True), "no longer in it": upd({}, {"$unset": {"k": 1}}, multi=True), "deletes": dele({})}.items():
+    case(TX, f"hinted reads beside {name}", B(find({"_id": 1})), change, *[T(find(hint=h, **o)) for h, o in [("sparse", {}), ("partial", {}), ("b_id", {"min": {"b": 3, "_id": 0}, "max": {"b": 6, "_id": 0}}), ("b_id", {"min": {"b": 9, "_id": 0}})]],
+         T(upd({"_id": 7}, {"$set": {"z": 1}}, hint="sparse")), T({"aggregate": "c", "pipeline": [{"$sort": {"b": -1}}], "cursor": {}, "hint": "partial"}), abort(), setup=GAPS)
+    case(TX, f"its own {name} and hinted reads", B(find({"_id": 1})), T(change), *[T(find(hint=h, **o)) for h, o in [("sparse", {}), ("partial", {}), ("b_id", {"min": {"b": 3, "_id": 0}, "max": {"b": 106, "_id": 0}})]], commit(), setup=GAPS)
+# the document is there, but not in the index: another one is made, once
+case(TX, "an upsert by a hinted index that lacks the document", B(upd({"b": 7}, {"$inc": {"z": 1}})), T(upd({"b": 7}, {"$set": {"z": 5}, "$setOnInsert": {"_id": 99}}, upsert=True, hint="sparse")), T(find({"b": 7})), commit(), find({"b": 7}), setup=GAPS)
 case(TX, "write concern on a command inside", no(B({**ins({"_id": 9}), "writeConcern": {"w": 1}})), no(commit()))
 case(TX, "read preference secondary inside", B({**find(), "$readPreference": {"mode": "secondary"}}, fails="maybe"), commit(fails="maybe"), fails="maybe")
 case(TX, "limits of maxTimeMS inside", B({**find(), "maxTimeMS": 10000}), T({"commitTransaction": 1, "maxTimeMS": 10000, "$db": "admin"}))

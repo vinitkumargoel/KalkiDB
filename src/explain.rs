@@ -518,10 +518,10 @@ impl Tree<'_> {
         };
         self.stage("FETCH", filter, (n, docs), &mut more, Some(input))
     }
-    fn shown(&self, name: &str, key: &[u8], skip: usize, filter: &Part) -> Option<Shown> {
+    fn shown(&self, name: &str, key: &[u8], skip: usize, ranges: &[plan::Range], filter: &Part) -> Option<Shown> {
         let d = self.c.read();
         let i = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == name)?;
-        Some(plan::shown(i, &query::parse_filter(&filter.plain().doc()).unwrap_or(M::True).with_expr_hints(), key, skip))
+        Some(plan::shown(i, &query::parse_filter(&filter.plain().doc()).unwrap_or(M::True).with_expr_hints(), key, skip, ranges))
     }
     fn ids(&self, v: &[V], filter: &Part) -> (Vec<u8>, Part) {
         let all = V::array(v.iter().map(|v| {
@@ -556,8 +556,8 @@ impl Tree<'_> {
                 let (scan, left) = self.ids(v, filter);
                 self.fetch(&left, scan)
             }
-            Access::Index { name, back, key_doc, skip, .. } => {
-                let shown = self.shown(name, key_doc, *skip, filter);
+            Access::Index { name, back, key_doc, skip, ranges, .. } => {
+                let shown = self.shown(name, key_doc, *skip, ranges, filter);
                 let bounds = if self.s.bounded { EMPTY.to_vec() } else { shown.as_ref().map_or(EMPTY.to_vec(), |s| s.bounds(*back)) };
                 let left = filter.left(&|m| shown.as_ref().is_some_and(|s| s.sure(m)));
                 let near = |p: &Part| query::parse_filter(&p.doc()).ok().and_then(|m| m.near().cloned());
@@ -649,7 +649,7 @@ impl Tree<'_> {
                 let list = v.iter().map(|a| {
                     let whole = |b: &Part| Part::list([b.clone()].into_iter().chain(rest.iter().cloned()).collect(), true);
                     let fits = |b: &Part| match a {
-                        Access::Index { name, key_doc, ranges, .. } => self.shown(name, key_doc, 0, &whole(b)).is_some_and(|s| s.ranges == *ranges),
+                        Access::Index { name, key_doc, ranges, .. } => self.shown(name, key_doc, 0, ranges, &whole(b)).is_some_and(|s| s.ranges == *ranges),
                         Access::Ids(v) => {
                             let ids = |m: &M| v.iter().all(|v| m.matches(&doc_of("_id", v.t, &v.b)));
                             b.each().iter().any(|p| p.path() == "_id" && query::parse(&p.doc()).is_ok_and(|m| ids(&m)))
@@ -731,8 +731,8 @@ impl Tree<'_> {
                 },
                 None,
             ),
-            Access::Index { name, key_doc, back, skip, .. } if covered && s.name == "COUNT" => {
-                let shown = self.shown(name, key_doc, *skip, &s.filter);
+            Access::Index { name, key_doc, back, skip, ranges, .. } if covered && s.name == "COUNT" => {
+                let shown = self.shown(name, key_doc, *skip, ranges, &s.filter);
                 let left = s.filter.left(&|m| shown.as_ref().is_some_and(|s| s.sure(m)) || matches!(m, M::Path(_, query::P::Cmp(query::Cmp::Eq, v)) if v.t == NULL));
                 match shown.as_ref().and_then(Shown::ends_of_all).filter(|_| left.always()) {
                     Some([(a, x), (b, y)]) => {
@@ -965,6 +965,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
         may(cx, db, coll, name, b)?;
     }
     cx.run.settings = state::settings_for(name, b, cx.db);
+    cx.run.explains = true;
     let start = std::time::Instant::now();
     let mut c = cx.srv.db.any(&ns)?;
     crate::cmd::collate(name, b, c.as_deref())?;

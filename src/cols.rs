@@ -27,8 +27,9 @@ pub const LEAST: usize = if cfg!(feature = "tiny-segments") { 8 } else { 4096 };
 const ASKED: usize = if cfg!(feature = "tiny-segments") { 1 } else { 2 };
 /// Documents to read under one lock while a column is made.
 const STEP: usize = if cfg!(feature = "tiny-segments") { 16 } else { 2048 };
-/// Rows that a query goes through under one lock.
+/// Rows that a query goes through under one lock at most, and at first.
 pub const REGION: usize = if cfg!(feature = "tiny-segments") { 128 } else { 1 << 18 };
+pub const PART: usize = if cfg!(feature = "tiny-segments") { 64 } else { 1 << 15 };
 /// Collections with more rows are for the pool's threads.
 pub const QUICK: usize = 1 << 14;
 /// Changed documents that a query looks at again while it has the lock.
@@ -427,8 +428,14 @@ impl Column {
         }
         let n = self.rows.max(at + 1);
         self.body = if numbers {
-            let has = |t: u8| d.vals.iter().skip(FIRST).any(|v| v.0 == t);
-            let mut x = Num::new([DOUBLE, I64, I32].into_iter().find(|t| has(*t)).unwrap_or(DATE));
+            // the type of most of them, though ints fit among longs and doubles: the few others are for the documents
+            let many = |t: u8| d.vals.iter().skip(FIRST).filter(|v| v.0 == t).count();
+            let most = |ts: [u8; 3]| ts.into_iter().max_by_key(|t| many(*t)).unwrap_or(DOUBLE);
+            let t = match most([I32, DATE, if many(DOUBLE) > many(I64) { DOUBLE } else { I64 }]) {
+                I32 if many(DOUBLE) + many(I64) > 0 => most([I64, DOUBLE, DOUBLE]),
+                t => t,
+            };
+            let mut x = Num::new(t);
             x.vals = vec![0; d.codes.len()];
             for i in 0..n {
                 match d.codes[i] {
@@ -465,7 +472,7 @@ impl Column {
     }
 }
 
-/// How many documents were read for a field that has no column, and when it last got no room.
+/// How many documents were read for a field that has no column, and until when it gets none.
 #[derive(Default)]
 struct Heat(usize, u64);
 #[derive(Default)]
@@ -509,7 +516,7 @@ impl Store {
     /// Has it seen all there is, for these fields?
     fn fresh(&self, d: &Data, paths: &[&str]) -> bool {
         let n = d.ids.len();
-        d.ids.marks.upto.load(Relaxed) as usize >= n && n > 0 && self.rows == n && !d.ids.marks.any() && paths.iter().all(|p| self.col(p).is_none_or(|i| self.cols[i].rows == n))
+        d.ids.plain() && d.ids.marks.upto.load(Relaxed) as usize >= n && n > 0 && self.rows == n && !d.ids.marks.any() && paths.iter().all(|p| self.col(p).is_none_or(|i| self.cols[i].rows == n))
     }
     /// How many documents it would have to look at to have seen all there is, for these fields.
     fn behind(&self, d: &Data, paths: &[&str]) -> usize {
@@ -518,7 +525,7 @@ impl Store {
     }
     /// Were the marks lost, or the collection emptied?
     fn lost(&self, d: &Data) -> bool {
-        self.rows > 0 && (d.ids.marks.upto.load(Relaxed) as usize) < self.rows || self.rows > d.ids.len()
+        !d.ids.plain() || self.rows > 0 && (d.ids.marks.upto.load(Relaxed) as usize) < self.rows || self.rows > d.ids.len()
     }
     /// Looks at up to `most` documents that have changed, or are new to the columns of these fields. False: there are more.
     fn follow(&mut self, d: &Data, log: &Log, paths: &[&str], mut most: usize) -> bool {
@@ -591,6 +598,14 @@ impl Store {
         ids.marks.upto.store(self.rows as u32, Relaxed);
         self.tally();
         self.cols.iter().filter(|c| wanted(c)).all(|c| c.rows == n)
+    }
+    /// Drops columns that can't tell most of their rows, as when a field lies inside arrays: to ask them first only takes time.
+    fn give_up(&mut self) {
+        let vain: Vec<String> = self.cols.iter().filter(|c| c.rows >= 4 * STEP && c.odd > c.rows / 2).map(|c| c.path.s.clone()).collect();
+        for p in vain {
+            self.cols.retain(|c| c.path.s != p);
+            *self.heat.entry(p).or_default() = Heat(0, seconds() + IDLE);
+        }
     }
     /// Makes room for so many bytes among the columns of this collection that nobody has used for a while, but not these. False:
     /// that would not be enough, so all of them stay.
@@ -674,6 +689,14 @@ pub fn blind(m: &M) -> bool {
     fields(m, &mut f);
     f.is_empty()
 }
+/// Does it ask each document which shard it belongs to?
+pub fn parted(m: &M) -> bool {
+    match m {
+        M::Part(p) => !p.all(),
+        M::And(v) => v.iter().any(parted),
+        _ => false,
+    }
+}
 /// The fields that a filter asks something of.
 pub fn fields(m: &M, out: &mut Vec<String>) {
     match m {
@@ -693,7 +716,7 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], must: bool, instead: Optio
     let names: Vec<&str> = paths.iter().map(|p| &p[..]).filter(|p| plain(p)).collect();
     {
         let d = c.look()?;
-        if d.ids.count < LEAST || d.ids.up || d.ids.count < d.ids.len() / 8 {
+        if d.ids.count < LEAST || d.ids.up || !d.ids.plain() || d.ids.count < d.ids.len() / 8 {
             return Ok(false);
         }
         // a scan of all that is too long for this thread is not counted before it has moved to another
@@ -729,7 +752,7 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], must: bool, instead: Optio
             }
             let h = s.heat.entry(p.to_string()).or_default();
             h.0 += if again { 0 } else { instead };
-            all &= h.0 >= ASKED * n - n / 4 && (h.1 == 0 || h.1 + 60 < now);
+            all &= h.0 >= ASKED * n - n / 4 && h.1 <= now;
         }
         if !all && must {
             return Ok(false);
@@ -745,7 +768,7 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], must: bool, instead: Optio
         if need > 0 && all {
             if !s.yield_some(&names, need) {
                 FULL.store(now, Relaxed);
-                names.iter().for_each(|p| _ = s.heat.get_mut(*p).map(|h| h.1 = now));
+                names.iter().for_each(|p| _ = s.heat.get_mut(*p).map(|h| h.1 = now + 60));
                 return Ok(false);
             }
             for p in &names {
@@ -807,11 +830,12 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], must: bool, instead: Optio
         {
             let Ok(mut s) = d.cols.store.write() else { return Ok(false) };
             s.follow(&d, log, &names, STEP);
+            s.give_up();
             if held().0 > held().1 && !s.yield_some(&names, 0) {
                 FULL.store(seconds(), Relaxed);
                 // the ones that were still in the making
                 let new: Vec<String> = s.cols.iter().filter(|c| c.rows < s.rows).map(|c| c.path.s.clone()).collect();
-                new.iter().for_each(|p| s.heat.entry(p.clone()).or_default().1 = seconds());
+                new.iter().for_each(|p| s.heat.entry(p.clone()).or_default().1 = seconds() + 60);
                 let rows = s.rows;
                 s.cols.retain(|c| c.rows == rows);
                 s.tally();
@@ -852,6 +876,7 @@ fn compile<'a>(s: &'a Store, m: &'a M) -> Res<Test<'a>> {
     let all = |v: &'a [M]| v.iter().map(|m| compile(s, m)).collect::<Res<Vec<_>>>();
     Ok(match m {
         M::True => Test::All,
+        M::Part(p) if p.all() => Test::All,
         M::False => Test::Not(Box::new(Test::All)),
         // Those with an expression come last, and may fail: a row must not be passed over for what comes after them.
         M::And(v) if m.has_expr() => {
@@ -877,7 +902,12 @@ fn leaf<'a>(c: &'a Column, p: &'a P) -> Res<Test<'a>> {
             let mut few = vec![];
             for (i, ok) in ok.iter_mut().enumerate().skip(FIRST) {
                 work::spend(4)?;
-                if p.test(&d.el(i as u16)) {
+                let is = p.test(&d.el(i as u16));
+                // no document that it is asked for need have this value
+                if work::forgive_regex() {
+                    return Ok(Test::Any);
+                }
+                if is {
                     *ok = 1;
                     if few.len() < 4 {
                         few.push(i as u16);
@@ -1398,7 +1428,7 @@ pub fn first(p: &Pick, part: std::ops::Range<usize>, path: &str, down: bool, top
             best.retain(|b| (b.0, b.1) <= worst);
             work::spend(best.len())?;
             // when many are equal to the last one, to read them all is no better than the usual way
-            many = best.len() > top + REGION / 8;
+            many = best.len() > top + (part.len() / 8).max(1024);
             full = best.len() * 2 + 64;
             if let Body::Num(n) = &c.body
                 && (down || n.tags.is_none())

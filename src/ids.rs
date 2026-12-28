@@ -504,6 +504,10 @@ impl Ids {
     pub fn at(&self, place: i64) -> u32 {
         (self.base as i64 + place).rem_euclid(LIMIT as i64) as u32
     }
+    /// Is the place of each record its id?
+    pub fn plain(&self) -> bool {
+        self.base == 0
+    }
     /// place(), but negative for what went out of a capped collection.
     pub fn from_start(&self, rid: u32) -> i64 {
         let p = self.place(rid);

@@ -121,10 +121,11 @@ def round_():
     if late: [make(*s) for s in specs]
     for turn in range(3):
         for _ in range(25):
-            q = query(pools, .1 if odd or R.random() < .1 else 0)
+            q = query(pools, .1 if odd or R.random() < .1 else 0) if R.random() < .9 else {}
             skip, limit = R.choice([(0, 0), (0, 0), (0, 7), (3, 0), (200, 100), (5000, 0)])
             extra = {"hint": R.choice(specs)[0]} if R.random() < .15 else {}
             if extra: extra = {"hint": dict(extra["hint"])}
+            elif not q and R.random() < .5: extra = {"hint": R.choice(["_id_", {"_id": 1}])}
             if R.random() < .05: extra["collation"] = {"locale": "en", "strength": 2}
             # a hint may name an index that has only some of the documents: then find with it says how many
             slow = {"find": "c", "filter": q, "projection": {"zz": 1, "a": 1, "b": 1}, "batchSize": 10000, **extra}

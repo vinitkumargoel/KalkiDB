@@ -5,6 +5,7 @@ usage: columnrules.py <server binary> <free port> [rule]...
 Any build will do but one with tiny-segments, whose limits are others."""
 import collections, datetime, os, random, shutil, subprocess, sys, tempfile, threading, time
 import pymongo
+from bson import Int64
 from pymongo.errors import PyMongoError
 
 exe, port, only = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
@@ -18,6 +19,17 @@ def fill(t, n, doc):
 def reads(c, query):
     """The query has to use columns."""
     n = status(c)["columnReads"]; query(); assert status(c)["columnReads"] > n
+def waits(t, query, times=4):
+    """Nobody who writes meanwhile waits for long."""
+    l, stop = [], threading.Event()
+    def write():
+        i = 0
+        while not stop.is_set(): a = time.time(); t.update_one({"_id": i}, {"$inc": {"n": 1}}); l.append(time.time() - a); i += 1; time.sleep(0.001)
+    w = threading.Thread(target=write); w.start()
+    for _ in range(times): query()
+    stop.set(); w.join(); l.sort()
+    print(f"  longest waits of {len(l)} writes: " + ", ".join(f"{x * 1000:.0f}" for x in l[-3:]) + " ms")
+    assert l[-2] < 0.05, l[-5:]
 def groups(t, *stages, **o): return sorted((repr(sorted(d.items(), key=str)) for d in t.aggregate(list(stages), **o)))
 
 @rule()
@@ -68,15 +80,36 @@ def one_that_is_not_finished(c, t):
 def writers_wait_little(c, t):
     """A query about a field inside arrays has to ask every document. Writers must get in between."""
     fill(t, 400000, lambda i: {"_id": i, "city": i % 50, "items": [{"price": i % 7, "name": f"thing {i}" * 5}]})
-    waits, stop = [], threading.Event()
-    def write():
-        i = 0
-        while not stop.is_set(): a = time.time(); t.update_one({"_id": i}, {"$inc": {"n": 1}}); waits.append(time.time() - a); i += 1; time.sleep(0.001)
-    w = threading.Thread(target=write); w.start()
-    for _ in range(4): t.distinct("city", {"items.price": 5}); list(t.find({"items.price": 5}).sort("city", 1).limit(5)); t.count_documents({"items.price": 5}); list(t.aggregate([{"$match": {"items.price": 5}}, {"$group": {"_id": "$city"}}]))
-    stop.set(); w.join(); waits.sort()
-    print(f"  longest waits of {len(waits)} writes: " + ", ".join(f"{x * 1000:.0f}" for x in waits[-3:]) + " ms")
-    assert waits[-2] < 0.1, waits[-5:]
+    waits(t, lambda: [t.distinct("city", {"items.price": 5}), list(t.find({"items.price": 5}).sort("city", 1).limit(5)), t.count_documents({"items.price": 5}), list(t.aggregate([{"$match": {"items.price": 5}}, {"$group": {"_id": "$city"}}]))])
+
+@rule()
+def writers_wait_little_for_sums(c, t):
+    fill(t, 600000, lambda i: {"_id": i, "k": i % 999, "a": i % 7001, "b": i % 77, "u": i % 90001})
+    add = lambda j: {"$sum": {"$multiply": ["$a", {"$add": ["$b", j]}]}}
+    for g in [{"_id": "$k", "w": add(1), "x": add(2), "y": add(3), "z": add(4)}, {"_id": {"$add": ["$a", 1]}}, {"_id": "$u", "s": {"$sum": "$a"}, "f": {"$push": "$b"}}, {"_id": {"$concat": [{"$toString": "$a"}, "-", {"$toString": "$b"}]}}]:
+        waits(t, lambda: list(t.aggregate([{"$group": g}, {"$count": "n"}], allowDiskUse=True)))
+
+@rule()
+def values_nobody_asks_for(c, t):
+    """A pattern that takes too long on a value counts only where a document with it is asked."""
+    fill(t, 20000, lambda i: {"_id": i, "a": i % 50, "s": f"name {i % 3000}"}); t.insert_one({"_id": -1, "a": 77, "s": "a" * 900 + "!"})
+    for _ in range(5): assert t.count_documents({"a": 3, "s": {"$regex": r"^(a|aa|a.?)+\1$"}}) == 0
+    t.delete_one({"_id": -1})
+    for _ in range(3): assert t.count_documents({"s": {"$regex": r"^(a|aa|a.?)+\1$"}}) == 0
+
+@rule()
+def one_odd_value(c, t):
+    """One double among dates or longs does not make their column useless."""
+    fill(t, 50000, lambda i: {"_id": i, "d": datetime.datetime(2020, 1, 1) + datetime.timedelta(minutes=i), "l": Int64(i * 10 ** 9)}); t.insert_one({"_id": -1, "d": 1.5, "l": 1.5})
+    for q, n in [({"d": {"$lt": datetime.datetime(2020, 1, 1, 1)}}, 60), ({"l": {"$gte": 49000 * 10 ** 9}}, 1000)]:
+        for _ in range(3): t.count_documents(q)
+        reads(c, lambda: t.count_documents(q)); assert t.count_documents(q) == n
+
+@rule()
+def fields_inside_arrays_get_none(c, t):
+    fill(t, 50000, lambda i: {"_id": i, "o": [{"p": i % 9}]})
+    for _ in range(4): t.count_documents({"o.p": 3})
+    assert status(c)["columnBytes"] < 50000, status(c)
 
 @rule()
 def many_groups(c, t):

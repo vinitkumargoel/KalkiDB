@@ -154,9 +154,13 @@ impl PartialEq for Piece {
     }
 }
 impl Piece {
+    /// Does every document here belong to it, as nothing came here from another shard?
+    pub fn all(&self) -> bool {
+        matches!(self, Piece::Own(_, _, Some((s, n))) if s.came.load(Acquire) == *n)
+    }
     pub fn matches(&self, d: &[u8]) -> bool {
         match self {
-            Piece::Own(_, _, Some((s, n))) if s.came.load(Acquire) == *n => true,
+            _ if self.all() => true,
             Piece::Own(r, me, _) => r.table.as_ref().is_none_or(|t| t.key.of(d).is_ok_and(|k| *t.at(&k).shard == **me)),
             Piece::Ranges(k, r, own) => k.of(d).is_ok_and(|k| r.iter().any(|(lo, hi)| k >= *lo && k < *hi)) && own.as_ref().is_none_or(|o| o.matches(d)),
         }

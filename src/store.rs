@@ -2166,6 +2166,24 @@ impl Data {
     pub fn ready(&self) -> impl Iterator<Item = &Index> {
         self.idx.iter().filter(|i| i.done())
     }
+    /// Does a hint name an index that surely has every document? False also where that takes more than a look: for what is not an
+    /// index, for several with the same keys, and for the kinds that may leave documents out. Notes that the index was used.
+    pub fn hint_holds_all(&self, h: &El) -> bool {
+        if self.loose || self.clustered.is_some() {
+            return false;
+        }
+        let name = h.as_str();
+        if name == Some("_id_") || h.t == DOC && h.same(&El { t: DOC, key: b"", v: &id_key() }) {
+            return true;
+        }
+        let mut all = self.ready().filter(|i| !i.def.hidden && (name == Some(&i.def.name) || h.t == DOC && h.same(&El { t: DOC, key: b"", v: &i.def.key_doc })));
+        let (Some(i), None) = (all.next(), all.next()) else { return false };
+        let full = matches!(i.def.kind, Kind::Plain) && !i.def.sparse && i.def.partial.is_none();
+        if full {
+            i.uses.fetch_add(1, Relaxed);
+        }
+        full
+    }
     pub fn doc<'a>(&self, log: &'a Log, rid: u32) -> Option<&'a [u8]> {
         self.ids.off(rid).map(|o| log.rec(o).data)
     }
@@ -2272,7 +2290,7 @@ impl Data {
         }
         let mut x = Box::<Extra>::default();
         for w in was {
-            x.replaced(w.rid, w.until, w.old);
+            x.replaced(w.rid, w.until, w.old, true);
             if w.old == 0 {
                 continue;
             }
@@ -2306,6 +2324,8 @@ impl Data {
     #[cold]
     fn remember(&mut self, log: &Log, f: impl FnOnce(&mut Extra)) {
         let x = self.extra.get_or_insert_default();
+        // what came before an index was complete has not been compared with its keys
+        self.idx.iter_mut().chain(self.by_id.as_deref_mut()).filter(|i| i.done() && i.from == u64::MAX).for_each(|i| i.from = x.last());
         f(x);
         if x.long() {
             self.trim(log);
@@ -2401,7 +2421,7 @@ impl Data {
         self.bytes += doc.len() as u64;
         self.ver += 1;
         if p.keep {
-            self.remember(log, |x| x.replaced(rid, p.ts, 0));
+            self.remember(log, |x| x.replaced(rid, p.ts, 0, false));
         }
     }
     /// Stores several documents at the same moment and says when that was. None: something is in the way of one of them, or
@@ -2507,6 +2527,7 @@ impl Data {
         let p = put(PUT, rid, doc)?;
         self.busy = true;
         self.ids.changed(rid, p.off);
+        let moves = !change.is_empty();
         let mut change = change.into_iter().peekable();
         let mut freed = vec![];
         for (n, i) in self.trees(rid).enumerate() {
@@ -2531,7 +2552,7 @@ impl Data {
         log.dead(old_off);
         if p.keep {
             self.remember(log, |x| {
-                x.replaced(rid, p.ts, old_off);
+                x.replaced(rid, p.ts, old_off, moves);
                 freed.into_iter().for_each(|k| x.freed(k, p.ts));
             });
         }
@@ -2610,15 +2631,15 @@ impl Data {
             // an empty index can forget what it once held
             for i in self.trees(0) {
                 let def = std::mem::replace(&mut i.def, id_def());
-                let (uses, since, upto, born) = (i.uses.load(Relaxed), i.since, i.upto, i.born);
-                *i = Index { uses: AtomicU64::new(uses), since, upto, born, ..Index::new(def) };
+                let (uses, since, upto, born, from) = (i.uses.load(Relaxed), i.since, i.upto, i.born, i.from);
+                *i = Index { uses: AtomicU64::new(uses), since, upto, born, from, ..Index::new(def) };
             }
         }
         self.ver += 1;
         log.dead(off);
         if p.keep {
             self.remember(log, |x| {
-                x.replaced(rid, p.ts, off);
+                x.replaced(rid, p.ts, off, true);
                 x.removed(hash, rid, p.ts);
                 freed.into_iter().chain([id_key]).for_each(|k| x.freed(k, p.ts));
             });

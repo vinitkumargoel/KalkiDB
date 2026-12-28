@@ -3,7 +3,7 @@ use crate::bson::*;
 use crate::btree::Tree;
 use crate::collation::{self, Rule};
 use crate::err::*;
-use crate::plan::{Range, after};
+use crate::plan::{Range, Seek, Test, after};
 use crate::query::{Cmp, M, P, Path, seg_index};
 use crate::spec::{self, Kind};
 use std::sync::atomic::{AtomicU8, AtomicU64};
@@ -181,6 +181,9 @@ pub struct Index {
     pub upto: u32,
     /// No other index has this number, also none made later under the same name.
     pub born: u64,
+    /// Of whatever a snapshot at this optime or later sees in another version, Extra::replaced() was told if its keys here changed.
+    /// Known from the first change on that is remembered while the index is complete.
+    pub from: u64,
 }
 pub const SEEN_I32: u8 = 1;
 pub const SEEN_I64: u8 = 2;
@@ -210,7 +213,7 @@ impl Index {
     pub fn new(def: Def) -> Index {
         let seen = def.key.iter().map(|_| AtomicU8::new(0)).collect();
         static BORN: AtomicU64 = AtomicU64::new(0);
-        Index { def, tree: Tree::default(), multikey: false, arrays: vec![], cut: false, paths: vec![], seen, uses: AtomicU64::new(0), since: crate::expr::now(), upto: NO_RID, born: BORN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 }
+        Index { def, tree: Tree::default(), multikey: false, arrays: vec![], cut: false, paths: vec![], seen, uses: AtomicU64::new(0), since: crate::expr::now(), upto: NO_RID, born: BORN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, from: u64::MAX }
     }
     pub fn keys(&self, doc: &[u8]) -> Res<Keys> {
         self.def.keys(doc)
@@ -315,6 +318,48 @@ impl Index {
             }
         }
         Some((end.clone(), end))
+    }
+    /// Has no document an array in this field?
+    pub fn single(&self, field: usize) -> bool {
+        self.arrays.get(field).is_none_or(|a| *a == 0)
+    }
+    /// Can a key (without record id) match, by what `ways` say? Else `to` is where the next that can may be: at it or behind it,
+    /// or before it when going back. That is always past this key.
+    pub fn can(&self, ways: &Seek, key: &[u8], back: bool, to: &mut Vec<u8>) -> bool {
+        to.clear();
+        let mut one = vec![];
+        for (n, way) in ways.iter().enumerate() {
+            if self.passes(way, key, back, &mut one) {
+                return true;
+            }
+            if n == 0 || (one < *to) != back {
+                std::mem::swap(to, &mut one);
+            }
+        }
+        false
+    }
+    fn passes(&self, way: &[Test], key: &[u8], back: bool, to: &mut Vec<u8>) -> bool {
+        let (mut at, mut n) = (0, 0);
+        for (field, ranges) in way {
+            while n < *field {
+                // where a field ends that is a document, say, only its document tells
+                let Some(len) = encoded_len(&key[at..], self.def.key[n].1) else { return true };
+                (at, n) = (at + len, n + 1);
+            }
+            let (first, rest) = key.split_at(at);
+            let next = if back { ranges[..ranges.partition_point(|r| r.0[..] <= *rest)].last() } else { ranges[ranges.partition_point(|r| r.1[..] <= *rest)..].first() };
+            if next.is_some_and(|(lo, hi)| *rest >= lo[..] && *rest < hi[..]) {
+                continue;
+            }
+            to.clear();
+            match next {
+                Some((lo, hi)) => to.extend([first, if back { hi } else { lo }].concat()),
+                None if back => to.extend_from_slice(first),
+                None => *to = after(first),
+            }
+            return false;
+        }
+        true
     }
     /// Records under a key.
     pub fn holders(&self, key: &[u8]) -> Vec<u32> {
@@ -603,6 +648,79 @@ mod tests {
             def(&[("$**", "text")], &|_| {}),
             def(&[("$**", "")], &|_| {}),
         ]
+    }
+    /// Every key that is passed over must be one that no way lets through, in both directions.
+    #[test]
+    fn passing_over_keys_misses_none() {
+        let mut seed = 11u64;
+        let mut rnd = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let value = |n: usize, desc: bool| {
+            let (mut o, text) = (vec![], V::str(["", "a", "ab"][n % 3]));
+            let e = match n {
+                0 => El { t: NULL, key: b"", v: b"" },
+                1..=5 => El { t: I32, key: b"", v: &[[255; 4], [0; 4], [1, 0, 0, 0], [2, 0, 0, 0], [0, 1, 0, 0]][n - 1] },
+                _ => text.el(),
+            };
+            encode_dir(&e, desc, &mut o);
+            o
+        };
+        let mut far = 0;
+        for _ in 0..3000 {
+            let desc: Vec<bool> = (0..3).map(|_| rnd(2) == 0).collect();
+            let key = doc(|o| ["a", "b", "c"].iter().zip(&desc).for_each(|(k, d)| o.i32(k, if *d { -1 } else { 1 })));
+            let mut ix = Index::new(Def::parse(&doc(|o| o.doc("key", &key))).unwrap_or_else(|e| panic!("{}", e.msg)));
+            for rid in 0..120u32 {
+                let k: Vec<u8> = desc.iter().flat_map(|d| value(rnd(9), *d)).collect();
+                ix.put(Keys { v: vec![k], ..Default::default() }, rid);
+            }
+            let ways: Seek = (0..1 + rnd(3))
+                .map(|_| {
+                    let mut way: Vec<Test> = vec![];
+                    for (n, d) in desc.iter().enumerate() {
+                        if rnd(3) == 0 {
+                            continue;
+                        }
+                        // single values and spans that do not touch
+                        let mut v: Vec<Vec<u8>> = (0..rnd(6)).map(|_| value(rnd(9), *d)).collect();
+                        v.sort();
+                        v.dedup();
+                        way.push((n, v.chunks(2).map(|x| (x[0].clone(), x.get(1).cloned().unwrap_or_else(|| after(&x[0])))).collect()));
+                    }
+                    way
+                })
+                .collect();
+            let mut all = vec![];
+            let (mut p, mut b) = (ix.tree.seek(&[]), vec![]);
+            while ix.tree.read(p, &mut b) {
+                all.push(b.clone());
+                p = ix.tree.next(p);
+            }
+            let good = |k: &[u8]| {
+                ways.iter().any(|w| {
+                    w.iter().all(|(n, r)| {
+                        let rest = &k[ix.first_fields(k, *n).unwrap()..k.len() - 4];
+                        r.iter().any(|(lo, hi)| rest >= &lo[..] && rest < &hi[..])
+                    })
+                })
+            };
+            let mut to = vec![];
+            for back in [false, true] {
+                for (n, k) in all.iter().enumerate() {
+                    let can = ix.can(&ways, &k[..k.len() - 4], back, &mut to);
+                    assert_eq!(can, good(k));
+                    if !can {
+                        assert!(if back { to <= *k } else { to > *k });
+                        let over: Vec<_> = if back { all[..n].iter().filter(|x| **x >= to).collect() } else { all[n..].iter().filter(|x| **x < to).collect() };
+                        assert!(!over.iter().any(|x| good(x)), "{ways:?} {k:?} {to:?}");
+                        far += over.len();
+                    }
+                }
+            }
+        }
+        assert!(far > 100_000, "{far}");
     }
     #[test]
     fn an_unrelated_change_needs_no_keys() {

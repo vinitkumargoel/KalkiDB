@@ -17,6 +17,8 @@ pub const BATCH: usize = 4096;
 /// Combinations of numbered values up to which each has a place in a table. When there are more, the documents are read instead:
 /// that way counts its memory and can go on on disk.
 const SPACE: usize = if cfg!(feature = "tiny-segments") { 1 << 9 } else { 1 << 20 };
+/// With more groups than this, to bring what is kept beside them up to date takes longer than each part of the rows.
+const MANY: usize = 1 << 17;
 /// Bytes that what an expression makes of all combinations may take.
 const ROOM: usize = 16 << 20;
 /// Stands for a combination that was not met yet.
@@ -614,7 +616,7 @@ pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Wa
             grew += n;
             Ok(i as u32)
         })?;
-        over |= kinds.over;
+        over |= kinds.over || g.list.len() > MANY;
         if over {
             return Ok(());
         }

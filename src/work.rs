@@ -18,6 +18,8 @@ const FLOOR: i64 = 20_000;
 const SAVED: i64 = 3 * QUICK;
 /// Units that a microsecond gives back: about half of what one can do in it.
 const REFILL: i64 = 100;
+/// After so many commands of one client in a row it has the network thread to itself.
+const OWN: u32 = 4;
 /// The same for a command that keeps other threads of an application from running.
 const BRIEF: i64 = 2_000;
 
@@ -54,6 +56,8 @@ thread_local! {
     static ROUNDS: Cell<bool> = const { Cell::new(false) };
     /// How often something was worked out that may be different the next time.
     static CHANCES: Cell<u64> = const { Cell::new(0) };
+    /// The connection whose command this network thread had last, and how many of its commands came one after the other.
+    static LAST: Cell<(usize, u32)> = const { Cell::new((usize::MAX, 0)) };
     /// Counts the commands this thread has started, from a number of the thread's own.
     static SERIAL: Cell<u64> = Cell::new(THREADS.fetch_add(1 << 40, Relaxed));
 }
@@ -177,6 +181,25 @@ pub fn allow(alone: bool) {
     have = (have + at.map_or(0, |t| (now - t).as_micros().min(1 << 30) as i64 * REFILL)).min(SAVED);
     SAVINGS.set((have, Some(now)));
     MOST.set(have.clamp(FLOOR, QUICK));
+}
+/// Takes note of whose command is next on this network thread.
+#[inline]
+pub fn from(conn: usize) {
+    let (last, n) = LAST.get();
+    LAST.set((conn, if last == conn { n.saturating_add(1) } else { 0 }));
+}
+/// A list of `n` changes, which cannot move once it has begun, moves now if it would keep others on this network thread waiting:
+/// from `most` on. One client that writes while the others say nothing would only lose by that, so its lists stay up to `long`.
+/// They stay too when no pool thread is free: behind many heavy queries they would wait for seconds.
+pub fn listed(n: usize, most: usize, long: usize) -> Res<()> {
+    if MOVABLE.get() && (n > long || n >= most && LAST.get().1 < OWN && !BUSY.load(Relaxed)) { err(OFFLOAD, "") } else { Ok(()) }
+}
+/// All threads of the pool have work, and there may be no more of them.
+static BUSY: AtomicBool = AtomicBool::new(false);
+pub fn taken(yes: bool) {
+    if BUSY.load(Relaxed) != yes {
+        BUSY.store(yes, Relaxed);
+    }
 }
 /// Counts what the command has spent. Work that a pool thread does once more was in vain and counts more.
 #[inline]
@@ -348,6 +371,14 @@ pub fn stop(code: i32) {
     if STOP.get() == 0 {
         STOP.set(code);
     }
+}
+/// Was a regular expression just given up? Then the command goes on as if it had not been tried.
+pub fn forgive_regex() -> bool {
+    let it = STOP.get() == REGEX_LIMIT;
+    if it {
+        STOP.set(0);
+    }
+    it
 }
 #[inline]
 pub fn check() -> Res<()> {
@@ -769,6 +800,23 @@ impl Drop for Mem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Long lists always move, shorter ones only where other clients use the thread too, and nothing moves in the pool.
+    #[test]
+    fn lists_move_out_of_the_way_of_others() {
+        let moves = |n| listed(n, 100, 1000).is_err();
+        MOVABLE.set(true);
+        from(1);
+        assert!(!moves(99) && moves(100) && moves(1001));
+        (0..OWN).for_each(|_| from(1));
+        assert!(!moves(100) && !moves(1000) && moves(1001));
+        from(2);
+        assert!(moves(100));
+        taken(true);
+        assert!(!moves(100) && moves(1001));
+        taken(false);
+        MOVABLE.set(false);
+        assert!(!moves(100) && !moves(1001));
+    }
     #[test]
     fn finds_the_limits_of_its_groups() {
         assert_eq!(limits_of("0::/a.slice/b.service"), ["/sys/fs/cgroup/a.slice/b.service/memory.max", "/sys/fs/cgroup/a.slice/memory.max", "/sys/fs/cgroup/memory.max"]);

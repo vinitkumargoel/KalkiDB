@@ -68,6 +68,11 @@ pub const MAX_STRANGER: usize = 64 << 10;
 const MAX_WRITES: usize = 100_000;
 /// Documents and keys a command may look at on a network thread.
 const BUDGET: i64 = 5000;
+/// From so many statements on, and from so many documents to insert, a list moves to the pool while others share its network
+/// thread. Fewer are done in about the time that the way there and back takes. The long ones always move.
+pub const LIST: usize = 100;
+pub const LONG_LIST: usize = 1000;
+const INSERTS: usize = 500;
 
 /// A command running on a pool thread, for currentOp and killOp.
 pub struct OpInfo {
@@ -1901,11 +1906,12 @@ impl<'a> Cx<'a> {
     /// that may take long moves to the pool before it starts.
     fn many(&mut self, name: &str) -> Res<Docs<'a>> {
         let (mut d, n) = self.docs(name)?;
+        work::listed(n, LIST, LONG_LIST)?;
         self.check_stmts(n)?;
         // all of them before the first one changes anything
         d.try_for_each(|s| statement(self.name, s))?;
         let (d, _) = self.docs(name)?;
-        if n > 1000 || n > 1 && !self.docs(name)?.0.all(|s| by_id(opt_doc(s, "q"))) {
+        if n > 1 && !self.docs(name)?.0.all(|s| by_id(opt_doc(s, "q"))) {
             self.run.heavy()?;
         }
         Ok(d)
@@ -3588,9 +3594,8 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if cx.srv.db.log.is_cold() {
             work::pool()?; // after the first change it could not move any more to wait for the disk
         }
-        if many > BUDGET as usize {
-            cx.run.heavy()?; // after the first change it has to stay on its thread
-        }
+        // after the first change it has to stay on its thread
+        work::listed(many, INSERTS, BUDGET as usize)?;
     }
     let mut docs = docs.enumerate().peekable();
     let mut errs = WriteErrors::default();

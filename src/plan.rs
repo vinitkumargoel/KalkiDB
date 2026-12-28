@@ -2,6 +2,7 @@
 use crate::bson::*;
 use crate::collation::{self, Rule};
 use crate::err::*;
+use crate::expr::Ex;
 use crate::index::*;
 use crate::query::{Cmp, M, P, Path};
 use crate::regex::Regex;
@@ -37,6 +38,8 @@ pub enum Access {
         covered: bool,
         /// Conditions that can be checked on the key, sparing the document.
         on_key: Option<Box<M>>,
+        /// What the fields after those that make the ranges have to be, so that keys that can't match are passed over.
+        seek: Option<Box<Seek>>,
         key_doc: Vec<u8>,
     },
     /// The documents a $text finds.
@@ -44,6 +47,8 @@ pub enum Access {
     /// One plan per $or branch.
     Or(Vec<Access>),
 }
+/// Ways to match, of which a key has to meet one: that of a filter, or one for each branch of its $or.
+pub type Seek = Vec<Vec<Test>>;
 #[derive(Debug, Clone)]
 pub struct Plan {
     pub access: Access,
@@ -57,17 +62,20 @@ pub struct Plan {
     pub lead: Option<(usize, bool)>,
     /// What to do instead when the matches are not among the first keys of the index that gives the order.
     pub other: Option<Box<Other>>,
+    /// It would go through a whole index if the branches of an $or did not say where in it to begin or end.
+    pub trimmed: bool,
 }
 /// Another way to the documents, how many keys to look at before taking it, which is no more than takes about as long, and its `lead`.
 pub type Other = (Access, usize, Option<(usize, bool)>);
 impl Plan {
     pub fn new(access: Access, sorted: bool) -> Plan {
-        Plan { access, sorted, near: None, rivals: false, lead: None, other: None }
+        Plan { access, sorted, near: None, rivals: false, lead: None, other: None, trimmed: false }
     }
     /// Does it go through the whole collection, at most in the order of a sort?
     pub fn whole(&self, q: &crate::exec::Query) -> bool {
         match &self.access {
             Access::Scan { .. } => true,
+            Access::Index { skip: 0, .. } if self.trimmed => true,
             Access::Index { ranges, skip: 0, .. } => !q.sort.is_empty() && matches!(&ranges[..], [(lo, _)] if lo.is_empty()),
             _ => false,
         }
@@ -173,12 +181,23 @@ fn bounds(p: &P, rule: Rule) -> Option<Vec<Iv>> {
         _ => return None,
     })
 }
-/// Index ranges for conditions that seldom narrow an index much: that a field is there, a rest after division, and that another
-/// condition isn't met.
+/// Index ranges for conditions that seldom narrow an index much, or cannot tell: that a field is there, a rest after division, that
+/// another condition isn't met, and what an expression compares.
 fn loose(m: &M, path: &str, i: &Index, arrays: bool) -> Option<Vec<Iv>> {
     match m {
         M::Path(p, P::Exists) if p.s == path => Some(others(vec![])),
         M::Path(p, P::Mod(..)) if p.s == path => Some(vec![Iv::class(10)]),
+        // the keys are the values then, but for a missing field, which has the key of null: both come before all that is asked for here
+        M::Span(p, c, v) if p.s == path && !arrays && !i.cut && (!worded(v) || collation::same(i.def.rule, collation::current())) => {
+            let (k, all) = (Iv::point(&v.el()).lo.0, others(vec![]).remove(0));
+            Some(vec![match c {
+                Cmp::Gt => Iv { lo: (k, false), hi: all.hi },
+                Cmp::Gte => Iv { lo: (k, true), hi: all.hi },
+                Cmp::Lt => Iv { lo: all.lo, hi: (k, false) },
+                Cmp::Lte => Iv { lo: all.lo, hi: (k, true) },
+                Cmp::Eq => return None,
+            }])
+        }
         M::Not(m) if !i.cut => {
             let (p, x) = alone(m)?;
             // the keys left out must be those of this very value
@@ -451,7 +470,7 @@ pub fn filter_fields(m: &M, out: &mut Vec<String>) -> bool {
             out.push(n.path.s.clone());
             false
         }
-        M::Expr(_) | M::Where(_) | M::Sample(_) | M::Schema(_) | M::Text(_) | M::Part(_) => false,
+        M::Expr(_) | M::Where(_) | M::Sample(_) | M::Schema(_) | M::Text(_) | M::Part(_) | M::Span(..) => false,
     }
 }
 
@@ -482,7 +501,7 @@ const LOOK: usize = 5_000;
 /// How many keys to count one by one before their number is only estimated.
 const COUNT: usize = 1000;
 /// The highest limit for which an index that gives the order is tried out: its first matches are held until there are enough.
-const TRY: i64 = 1000;
+pub const TRY: i64 = 1000;
 /// How many documents to look for where there is no limit: those of a first batch.
 pub const FIRST: i64 = 101;
 
@@ -824,14 +843,7 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
     }
     ranges.sort();
     ranges.dedup();
-    // merge ranges that touch, so that no key is read twice
-    let mut merged: Vec<Range> = vec![];
-    for r in ranges {
-        match merged.last_mut() {
-            Some(l) if r.0 < l.1 => l.1 = r.1.max(std::mem::take(&mut l.1)),
-            _ => merged.push(r),
-        }
-    }
+    let merged = merge(ranges);
     // Does walking the index give the wanted order?
     let fixed = |n: usize| single.get(n) == Some(&true);
     let mut sorted = None;
@@ -902,6 +914,33 @@ fn count(i: &Index, r: &[Range], max: usize) -> usize {
     n
 }
 
+/// Do the keys of each range alone come in the order of a sort, as where several values of the first fields are asked for and the
+/// sort is by the next? The first documents of each range then have the first of all among them. Some(true): read backwards.
+/// None also where it is not certain.
+pub fn legs(i: &Index, ranges: &[Range], sort: &[(Path, bool)]) -> Option<bool> {
+    const MOST: usize = 1000;
+    let key = &i.def.key;
+    let numbered = |p: &Path| p.segs.iter().any(|s| crate::query::seg_index(s).is_some());
+    if sort.is_empty() || !(2..=MOST).contains(&ranges.len()) || !matches!(i.def.kind, Kind::Plain) || i.multikey || i.cut || !collation::same(i.def.rule, collation::current()) || key.iter().any(|(p, _)| numbered(p)) {
+        return None;
+    }
+    // so many of the first fields have but one value in each range
+    let mut n = key.len();
+    for (lo, hi) in ranges {
+        let mut at = 0;
+        let one = |(_, desc): &&(Path, bool)| {
+            let Some(len) = encoded_len(&lo[at..], *desc) else { return false };
+            at += len;
+            // (a bound may be no more than the beginning of a value)
+            lo.get(..at).is_some_and(|k| *hi <= after(k))
+        };
+        n = key[..n].iter().take_while(one).count();
+    }
+    let (mut next, mut back) = (key[n..].iter(), None);
+    let rest = sort.iter().filter(|(p, _)| !key[..n].iter().any(|(q, _)| q.s == p.s));
+    let fits = n > 0 && rest.into_iter().all(|(p, desc)| next.next().is_some_and(|(q, d)| q.s == p.s && *back.get_or_insert(d != desc) == (d != desc)));
+    fits.then(|| back.unwrap_or(false))
+}
 /// About how many keys the ranges hold.
 fn size(i: &Index, r: &[Range]) -> usize {
     let n = count(i, r, COUNT);
@@ -948,6 +987,9 @@ fn skipping<'a>(d: &'a Data, w: &Want, all: &[M], ps: &[Pred], best: Option<&Can
         return None;
     }
     let sorts = !w.sort.is_empty();
+    // what an expression says of the first field narrows little, and would stand in the way
+    let firm: Vec<M> = if all.iter().any(|m| matches!(m, M::Span(..))) { all.iter().filter(|m| !matches!(m, M::Span(..))).cloned().collect() } else { vec![] };
+    let all = if firm.is_empty() { all } else { &firm[..] };
     // these are read in their own order, on which some rely, and capped ones may be followed at their end
     if best.is_none() && !sorts && (d.ids.up || d.clustered.is_some()) {
         return None;
@@ -1085,7 +1127,7 @@ pub fn choose(d: &Data, w: &Want) -> Res<Choice> {
         if !d.by_id.as_ref().is_some_and(|i| i.done()) {
             return Ok(Choice::NeedById);
         }
-        let access = Access::Index { name: "_id_".into(), ranges: vec![(vec![], vec![255; 8])], skip: 0, back, dedup: false, covered: false, on_key: None, key_doc: id_key() };
+        let access = Access::Index { name: "_id_".into(), ranges: vec![(vec![], vec![255; 8])], skip: 0, back, dedup: false, covered: false, on_key: None, seek: None, key_doc: id_key() };
         return Ok(Choice::Ready(Plan::new(access, sorted)));
     }
     Ok(c)
@@ -1213,12 +1255,12 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
             _ => None,
         }));
         if let (true, Some((i, _))) = (all.iter().any(|m| matches!(m, M::False)), wild) {
-            return ready(Access::Index { name: i.def.name.clone(), ranges: vec![], skip: 0, back: false, dedup: false, covered: false, on_key: None, key_doc: i.def.key_doc.clone() }, true);
+            return ready(Access::Index { name: i.def.name.clone(), ranges: vec![], skip: 0, back: false, dedup: false, covered: false, on_key: None, seek: None, key_doc: i.def.key_doc.clone() }, true);
         }
     }
     let mut c: Vec<Cand> = d.ready().chain(d.by_id.as_deref().filter(|i| i.done())).filter(|i| hinted.as_ref().map_or(!i.def.hidden, |h| *h == i.def.name) && may(&i.def.name, &i.def.key_doc)).flat_map(|i| candidates(i, all, &ps, w.sort)).collect();
     if let Some(x) = c.iter().find(|c| c.ranges.is_empty()) {
-        return ready(Access::Index { name: x.i.def.name.clone(), ranges: vec![], skip: 0, back: false, dedup: false, covered: false, on_key: None, key_doc: x.key_doc.clone().unwrap_or_else(|| x.i.def.key_doc.clone()) }, true);
+        return ready(Access::Index { name: x.i.def.name.clone(), ranges: vec![], skip: 0, back: false, dedup: false, covered: false, on_key: None, seek: None, key_doc: x.key_doc.clone().unwrap_or_else(|| x.i.def.key_doc.clone()) }, true);
     }
     let sorts = !w.sort.is_empty();
     if hinted.is_none() && c.iter().any(|c| c.loose) {
@@ -1230,6 +1272,13 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         // the scan stops early where there is a limit, but so does the index, and after fewer documents
         let worth = |c: &Cand| !firm && (d.ids.count <= 100 || count(c.i, &c.ranges, max) < max || size(c.i, &c.ranges) < d.ids.count as usize / PART);
         c.retain(|c| !c.loose || sorts && c.sorted.is_some() || w.fields.is_some() && covers(c.i, w) || worth(c));
+    }
+    if hinted.is_none() && w.only.is_none() && (w.limit == 0 || sorts) && d.ids.count > 1000 && w.filter.has_expr() && !crate::params::NO_SCAN.load(std::sync::atomic::Ordering::Relaxed) {
+        // null and lists that an expression implies are often met by most documents (deletedAt: null), which a scan gives in half the time
+        const PART: usize = 3;
+        // (but what is asked of later fields may leave few documents to look at)
+        let broad = |c: &Cand| c.bound == 1 && c.fields.iter().skip(1).all(Option::is_none) && matches!(c.fields.first(), Some(Some(v)) if v.iter().all(Iv::is_point) && !matches!(&v[..], [x] if x.lo.0 != [5]));
+        c.retain(|c| !broad(c) || sorts && (c.sorted.is_some() || w.limit > 0 && c.lead.is_some()) || size(c.i, &c.ranges) < d.ids.count as usize / PART);
     }
     if let (Some((i, x)), true) = (wild, c.is_empty()) {
         c.extend(numbered(i, x, &ps));
@@ -1285,6 +1334,9 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     let early = sorts && !near && !shows;
     let limit = if w.limit > 0 { w.limit } else { FIRST };
     let mut other: Option<(Cand, usize)> = None;
+    // Will the first documents of each range do, see Cursor::sort_legs? Not counted on where another index has far fewer keys: it may be
+    // that hardly any of these ranges' documents are among those, and then all n of them are read.
+    let firsts = |c: &Cand, n: usize, hits: usize| early && n / 4 <= hits && c.sorted.is_none() && c.bound > 0 && (1..=TRY).contains(&w.limit) && legs(c.i, &c.ranges, w.sort).is_some();
     let best = match c.len() {
         _ if text => None,
         _ if near => c.into_iter().max_by_key(|c| c.bound),
@@ -1299,6 +1351,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
             };
             let c: Vec<(usize, Cand)> = c.into_iter().map(|c| (keys(&c), c)).collect();
             let hits = if shows { usize::MAX } else { c.iter().map(|c| c.0).min().unwrap_or(0) };
+            let given = c.iter().any(|c| c.1.sorted.is_some());
             let mut c: Vec<_> = c
                 .into_iter()
                 .map(|(n, c)| {
@@ -1306,6 +1359,9 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                     // all of an index counts as many keys even if it has few
                     let least = |few: usize| if c.bound == 0 { few } else { 0 };
                     let est = match () {
+                        // The more ranges have been read, the fewer of the next are looked at. But all that are equal to the last one
+                        // wanted are, so where an index gives the order it goes first.
+                        _ if !given && firsts(&c, n, hits) => n.min(c.ranges.len() + 4 * w.limit as usize * (n / hits.max(1)).max(1)),
                         _ if !sorts || unsorted => n.max(least(COUNT)),
                         _ if w.limit > 0 => walk(n, hits, w.limit).max(least(w.limit.saturating_mul(4).clamp(8, COUNT as i64) as usize)),
                         _ => n.min(COUNT).max(least(COUNT)), // gives its first documents at once, and they may be all that is read
@@ -1329,7 +1385,13 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                 let (_, n, x) = c.swap_remove(b);
                 // it takes at least twice as long to read a document and sort it as to pass one by on the way
                 let way = walk(keys, hits, limit);
-                let most = if way < n * 2 { (n * 2).max(way * 3 / 2) } else { n };
+                let most = if firsts(&x, n, hits) {
+                    n.min(way * 3 / 2)
+                } else if way < n * 2 {
+                    (n * 2).max(way * 3 / 2)
+                } else {
+                    n
+                };
                 other = Some((x, most.max(64))); // so few cost nothing
                 c.into_iter().filter(|c| c.2.sorted.is_some()).min_by(|a, b| a.0.cmp(&b.0)).map(|c| c.2)
             } else {
@@ -1342,7 +1404,9 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         (reach(c, w, all), n, lead)
     });
     // an $or whose branches can each use an index
-    if best.as_ref().is_none_or(|b| b.bound == 0) && (hinted.is_none() || either) {
+    // or where only a range out of an expression speaks for another index, if they need fewer documents
+    let weak = best.as_ref().filter(|b| b.loose && (!sorts || b.sorted.is_none()) && hinted.is_none() && all.iter().any(|m| matches!(m, M::Span(..)))).map(|b| size(b.i, &b.ranges));
+    if (weak.is_some() || best.as_ref().is_none_or(|b| b.bound == 0)) && (hinted.is_none() || either) {
         for m in all {
             let M::Or(v) = m else { continue };
             if text && !m.has_text() {
@@ -1360,12 +1424,15 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
             let rest = || all.iter().filter(|x| matches!(x, M::Or(_)) && !std::ptr::eq(*x, m)).cloned();
             for b in v {
                 work::spend(1000)?;
+                let had = subs.len();
                 if subs.iter().map(size).sum::<usize>() > 4 * MAX_RANGES {
                     break;
                 }
                 // the other conditions narrow each branch too
                 let mut f: Vec<M> = b.conjuncts().to_vec();
-                f.extend(all.iter().filter(|x| !matches!(x, M::Or(_))).cloned());
+                // an expression may be long, and no index is chosen by it, only by what it implies: that it is there is enough
+                let brief = |x: &M| if matches!(x, M::Expr(_)) && !text { M::Expr(Box::new(Ex::Const(V::bool(true)))) } else { x.clone() };
+                f.extend(all.iter().filter(|x| !matches!(x, M::Or(_))).map(brief));
                 match choose(d, &Want { filter: &M::And(f), sort: &[], limit: 0, hint: w.hint, fields: None, only: w.only, nulls: false, bounds: None, scored: w.scored, skips: false, leads: false })? {
                     Choice::NeedById => return Ok(Choice::NeedById),
                     Choice::Ready(p) if matches!(p.access, Access::Scan { .. }) => break,
@@ -1383,11 +1450,13 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                         found += 1;
                     }
                 }
+                // each of them has the whole filter's lists of values in it: for very many that would take a lot of memory
+                subs.iter_mut().skip(had.max(WAYS)).for_each(|a| if let Access::Index { seek, .. } = a { *seek = None });
             }
             if found == v.len() {
                 let access = Access::Or(subs);
                 // the order may be had for less than reading all that match; but expressions fail on some documents, so that those aren't to be looked at
-                if let Some(b) = best.as_ref().filter(|b| early && w.limit > 0 && b.sorted.is_some() && !w.filter.has_expr()) {
+                if let Some(b) = best.as_ref().filter(|b| early && w.limit > 0 && b.sorted.is_some() && !w.filter.may_fail()) {
                     let (n, keys) = (reads(d, &access), b.i.tree.len);
                     let most = n / 4;
                     if w.limit <= TRY && n as i64 / 4 > w.limit && keys / 4 > n {
@@ -1400,6 +1469,16 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                         break;
                     }
                 }
+                // alternatives out of an expression can overlap, or be met by most documents, each of which is then looked at several times
+                if !text && hinted.is_none() && w.only.is_none() && d.ids.count > 1000 && w.filter.has_expr() && !crate::params::NO_SCAN.load(std::sync::atomic::Ordering::Relaxed) {
+                    let most = d.ids.count as usize / if w.limit == 0 || sorts { 3 } else { 1 };
+                    if reads(d, &access) > most {
+                        continue;
+                    }
+                }
+                if weak.is_some_and(|n| reads(d, &access) >= n) {
+                    continue;
+                }
                 return ready(access, !sorts);
             }
         }
@@ -1407,13 +1486,158 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     if text {
         return err(291, "error processing query: planner returned error :: caused by :: Failed to produce a solution for TEXT under OR - other non-TEXT clauses under OR have to be indexed as well.");
     }
-    let free = best.as_ref().is_none_or(|b| b.bound == 0) && other.is_none();
+    // (a range out of an expression that leaves most of an index counts for nothing here)
+    let vain = |b: &Cand| b.loose && hinted.is_none() && all.iter().any(|m| matches!(m, M::Span(..))) && size(b.i, &b.ranges) > b.i.tree.len / 2;
+    let free = best.as_ref().is_none_or(|b| b.bound == 0 || vain(b)) && other.is_none();
     let hopping = if w.skips && !near && free { skipping(d, w, all, &ps, best.as_ref(), &|i| hinted.as_ref().map_or(!i.def.hidden, |h| *h == i.def.name) && may(&i.def.name, &i.def.key_doc)) } else { None };
-    let Some(b) = hopping.or(best) else { return ready(Access::Scan { back: false }, !sorts) };
+    let Some(mut b) = hopping.or(best) else { return ready(Access::Scan { back: false }, !sorts) };
+    let mut trimmed = false;
+    if sorts
+        && !near
+        && !w.filter.has_expr()
+        && w.filter.weight() <= 1000
+        && (b.sorted.is_some() || b.lead.is_some())
+        && let Some((_, _, ranges)) = trim(&b, all)
+    {
+        (b.ranges, trimmed) = (ranges, b.bound == 0);
+    }
     let sorted = !sorts || b.sorted.is_some();
     let near = b.near.clone().filter(|_| near && !sorts);
     let lead = b.lead;
-    Ok(Choice::Ready(Plan { access: reach(b, w, all), sorted, near, rivals, lead, other: other.map(Box::new) }))
+    Ok(Choice::Ready(Plan { access: reach(b, w, all), sorted, near, rivals, lead, other: other.map(Box::new), trimmed }))
+}
+/// Where the matches lie in an index that is read for its order, when each branch of an $or says something of the next field of
+/// its keys, as in the usual way to ask for the next page: {$or: [{a: {$gt: x}}, {a: x, _id: {$gt: y}}]}. Gives that field, what
+/// all branches together allow it to be, and the ranges. This only leaves out keys that no match has, so it changes no choice
+/// between plans. Not for fields with arrays, whose items may meet different branches.
+fn trim(c: &Cand, all: &[M]) -> Option<(usize, Vec<Iv>, Vec<Range>)> {
+    let i = c.i;
+    if !matches!(i.def.kind, Kind::Plain) || i.cut || c.skip > 0 || c.ranges.is_empty() || !all.iter().any(|m| matches!(m, M::Or(_))) {
+        return None;
+    }
+    let mut before = vec![];
+    let mut n = 0;
+    while let Some([x]) = c.fields.get(n)?.as_deref()
+        && x.is_point()
+    {
+        before.extend(x.range(i.def.key[n].1).0);
+        n += 1;
+    }
+    let (path, desc) = i.def.key.get(n)?;
+    if c.bound > n + 1 || before.len() > MAX_KEY / 2 || i.arrays.get(n).is_some_and(|a| *a != 0) || path.segs.iter().any(|s| crate::query::seg_index(s).is_some()) {
+        return None;
+    }
+    let few = |p: &Pred| !matches!(p.p, P::In(v, _) if v.len() > 100);
+    let branch = |m: &M| {
+        let mut ps = vec![];
+        preds(m.conjuncts(), &mut ps);
+        ps.iter().filter(|p| p.path == path.s && p.elem.is_none() && few(p)).filter_map(|p| bounds(p.p, i.def.rule)).reduce(|a, b| both(a, &b))
+    };
+    // A page is asked for with a few branches, and to look at very many would take longer than it may save. One $or will do: what
+    // several allow together can be as many ranges as there are ways to take one branch of each.
+    let ors = all.iter().filter_map(|m| if let M::Or(v) = m { Some(v) } else { None }).filter(|v| v.len() <= 100);
+    let mut allowed = ors.filter_map(|v| {
+        let mut iv = vec![];
+        for b in v {
+            iv.extend(branch(b)?);
+            if iv.len() > 1000 {
+                return None;
+            }
+        }
+        Some(iv)
+    });
+    let allowed = allowed.next()?;
+    let iv = match &c.fields[n] {
+        Some(own) if own.len() * allowed.len() > 1000 => return None,
+        Some(own) => both(own.clone(), &allowed),
+        None => allowed,
+    };
+    if iv.is_empty() {
+        return None;
+    }
+    let mut ranges: Vec<Range> = vec![];
+    let mut each: Vec<Range> = iv.iter().map(|x| x.range(*desc)).collect();
+    each.sort();
+    for (lo, hi) in each {
+        if lo.len().max(hi.len()) > MAX_KEY / 2 {
+            return None; // longer ones would have to be cut as the keys are
+        }
+        let (lo, hi) = ([&before[..], &lo].concat(), [&before[..], &hi].concat());
+        match ranges.last_mut() {
+            Some(l) if lo <= l.1 => l.1 = hi.max(std::mem::take(&mut l.1)),
+            _ => ranges.push((lo, hi)),
+        }
+    }
+    Some((n, iv, ranges))
+}
+/// More alternatives than this in an $or aren't looked for in the keys.
+const WAYS: usize = 8;
+/// What a filter asks of the fields that did not narrow the ranges, because one before them may have many values. Only of those without
+/// arrays: when one key of a document fails, all do, so that passing over them does not change which of its keys is met first.
+fn seeks(b: &Cand, all: &[M]) -> Option<Box<Seek>> {
+    // with fewer keys than this, reading them all takes no longer than finding out
+    const MANY: usize = 256;
+    // these would take longer to go through than they save, and memory
+    const VALUES: usize = 100;
+    fn flat<'a>(all: &'a [M], out: &mut Vec<&'a M>) {
+        for m in all {
+            if let M::And(v) = m { flat(v, out) } else { out.push(m) }
+        }
+    }
+    fn long(m: &M) -> bool {
+        match m {
+            M::And(v) | M::Or(v) => v.iter().any(long),
+            M::Not(m) | M::Path(_, P::Elem(m)) => long(m),
+            M::Path(_, P::In(v, _)) => v.len() > VALUES,
+            _ => false,
+        }
+    }
+    let (i, key) = (b.i, &b.i.def.key);
+    if b.skip > 0 || b.key_doc.is_some() || !matches!(i.def.kind, Kind::Plain) || i.cut || key.len() < 2 {
+        return None;
+    }
+    let tests = |fields: &[Option<Vec<Iv>>], from: usize| -> Vec<Test> {
+        let of = |(n, iv): (usize, &Option<Vec<Iv>>)| {
+            let mut r: Vec<Range> = iv.as_ref().filter(|v| v.len() <= VALUES)?.iter().map(|x| x.range(key[n].1)).collect();
+            r.sort();
+            Some((n, merge(r)))
+        };
+        fields.iter().enumerate().skip(from).filter(|(n, _)| i.single(*n)).filter_map(of).collect()
+    };
+    let one = tests(&b.fields, b.bound);
+    let mut parts = vec![];
+    flat(all, &mut parts);
+    let light = all.iter().map(M::weight).sum::<usize>() <= VALUES && !all.iter().any(long);
+    let or = parts.iter().position(|m| matches!(m, M::Or(v) if v.len() > 1 && v.len() <= WAYS && light && key.iter().skip(b.bound.max(1) - 1).any(|(p, _)| mentions(m, &p.s))));
+    if one.is_empty() && or.is_none() || count(i, &b.ranges, MANY) < MANY {
+        return None;
+    }
+    let ways = or.and_then(|at| {
+        let M::Or(v) = parts[at] else { return None };
+        let rest = || parts.iter().enumerate().filter(|(n, _)| *n != at).map(|x| *x.1);
+        let way = |m: &M| {
+            let mut own = vec![];
+            flat(std::slice::from_ref(m), &mut own);
+            let all: Vec<M> = rest().cloned().chain(own.into_iter().cloned()).collect();
+            let mut ps = vec![];
+            preds(&all, &mut ps);
+            // the last field of the ranges may be narrower here
+            Some(tests(&candidate(i, key, None, 0, &all, &ps, &[])?.fields, b.bound.max(1) - 1)).filter(|t| !t.is_empty())
+        };
+        v.iter().map(way).collect::<Option<Seek>>()
+    });
+    ways.or_else(|| (!one.is_empty()).then(|| vec![one])).map(Box::new)
+}
+/// Sorted ranges, those that touch as one, so that no key is read twice.
+fn merge(ranges: Vec<Range>) -> Vec<Range> {
+    let mut merged: Vec<Range> = vec![];
+    for r in ranges {
+        match merged.last_mut() {
+            Some(l) if r.0 < l.1 => l.1 = r.1.max(std::mem::take(&mut l.1)),
+            _ => merged.push(r),
+        }
+    }
+    merged
 }
 /// How the documents are reached through an index.
 fn reach(b: Cand, w: &Want, all: &[M]) -> Access {
@@ -1436,7 +1660,8 @@ fn reach(b: Cand, w: &Want, all: &[M]) -> Access {
             m
         })
     };
-    Access::Index { name: b.i.def.name.clone(), dedup: b.dedup, ranges: b.ranges, skip: b.skip, back: !w.sort.is_empty() && b.sorted == Some(true), covered, on_key, key_doc: b.key_doc.unwrap_or_else(|| b.i.def.key_doc.clone()) }
+    let seek = seeks(&b, all);
+    Access::Index { name: b.i.def.name.clone(), dedup: b.dedup, ranges: b.ranges, skip: b.skip, back: !w.sort.is_empty() && b.sorted == Some(true), covered, on_key, seek, key_doc: b.key_doc.unwrap_or_else(|| b.i.def.key_doc.clone()) }
 }
 /// The part of an index between find's min and max.
 fn between(d: &Data, w: &Want, hint: Option<&str>, b: &[Vec<u8>; 2]) -> Res<Choice> {
@@ -1463,7 +1688,7 @@ fn between(d: &Data, w: &Want, hint: Option<&str>, b: &[Vec<u8>; 2]) -> Res<Choi
     }
     // between two of an array's keys the first one met need not be its lowest
     let sorted = candidate(i, &i.def.key, None, 0, &[], &[], w.sort).and_then(|c| c.sorted).filter(|_| !i.multikey);
-    let access = Access::Index { name: name.into(), ranges: vec![(lo, hi)], skip: 0, back: sorted == Some(true) && !w.sort.is_empty(), dedup: i.multikey, covered: covers(i, w), on_key: None, key_doc: i.def.key_doc.clone() };
+    let access = Access::Index { name: name.into(), ranges: vec![(lo, hi)], skip: 0, back: sorted == Some(true) && !w.sort.is_empty(), dedup: i.multikey, covered: covers(i, w), on_key: None, seek: None, key_doc: i.def.key_doc.clone() };
     Ok(Choice::Ready(Plan::new(access, w.sort.is_empty() || sorted.is_some())))
 }
 fn mentions(m: &M, path: &str) -> bool {
@@ -1515,8 +1740,8 @@ pub struct Shown {
     cells: Option<(Vec<String>, Option<u32>)>,
     pub ranges: Vec<Range>,
 }
-/// Works out again how `filter` narrows the keys that `key_doc` describes. `skip`: as in Access.
-pub fn shown(i: &Index, filter: &M, key_doc: &[u8], skip: usize) -> Shown {
+/// Works out again how `filter` narrows the keys that `key_doc` describes. `skip` and `read`, its ranges: as in Access.
+pub fn shown(i: &Index, filter: &M, key_doc: &[u8], skip: usize, read: &[Range]) -> Shown {
     fn values(m: &M, rule: Rule, out: &mut HashMap<Vec<u8>, V<'static>>) {
         let mut add = |v: &V| {
             let mut one = |e: &El| collation::under(rule, || out.insert(Iv::point(e).lo.0, V::new(e.t, e.v)));
@@ -1528,7 +1753,7 @@ pub fn shown(i: &Index, filter: &M, key_doc: &[u8], skip: usize) -> Shown {
         match m {
             M::And(v) | M::Or(v) | M::Xor(v) => v.iter().for_each(|m| values(m, rule, out)),
             M::Not(m) | M::Path(_, P::Elem(m)) => values(m, rule, out),
-            M::Path(_, P::Cmp(_, v)) => add(v),
+            M::Path(_, P::Cmp(_, v)) | M::Span(_, _, v) => add(v),
             M::Path(_, P::In(v, r)) => {
                 v.iter().for_each(add);
                 r.iter().for_each(|r| begin(r, out));
@@ -1556,6 +1781,12 @@ pub fn shown(i: &Index, filter: &M, key_doc: &[u8], skip: usize) -> Shown {
     let mut ps = vec![];
     preds(filter.conjuncts(), &mut ps);
     let mut c = candidates(i, filter.conjuncts(), &ps, &[]).into_iter().find(|c| c.key_doc.as_deref().unwrap_or(&i.def.key_doc) == key_doc);
+    if let Some(c) = &mut c
+        && c.ranges != read
+        && let Some((n, iv, ranges)) = trim(c, filter.conjuncts()).filter(|t| t.2 == read)
+    {
+        (c.fields[n], c.ranges) = (Some(iv), ranges);
+    }
     // without a condition on the first field the whole index is read, unless it is skipped
     let mut fields = c.as_mut().map_or(vec![], |c| std::mem::take(&mut c.fields));
     fields = if fields.get(skip).is_some_and(Option::is_some) { fields } else { vec![] };

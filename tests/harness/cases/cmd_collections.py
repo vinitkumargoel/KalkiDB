@@ -1,4 +1,6 @@
 """Commands on collections and databases: every option, wrong values, and one after another."""
+import re
+
 from bson import Binary, Int64, ObjectId, Timestamp
 
 from cases._make import maker, no, taken
@@ -81,7 +83,9 @@ case("renameCollection", "with an open cursor", {"run": {"find": "c", "batchSize
 MANY = {**SETUP, "d": [{"_id": 1}], "cap": {"options": {"capped": True, "size": 4096}}}
 ID = {"unordered": True, "ignore": ["documents.*.info.uuid"], "all": True}
 VIEW = [{"create": "v", "viewOn": "c", "pipeline": [{"$match": {}}]}]
-for title, cmd in {"all": {}, "nameOnly": {"nameOnly": True}, "nameOnly false": {"nameOnly": False}, "authorizedCollections": {"nameOnly": True, "authorizedCollections": True}, "filter by name": {"filter": {"name": "c"}}, "filter by type": {"filter": {"type": "view"}}, "filter by options": {"filter": {"options.capped": True}},
+for title, cmd in {"all": {}, "nameOnly": {"nameOnly": True}, "nameOnly false": {"nameOnly": False}, "authorizedCollections": {"nameOnly": True, "authorizedCollections": True}, "filter by name": {"filter": {"name": "c"}}, "filter by name and more": {"filter": {"name": {"$eq": "cap"}, "options.capped": True}}, "filter by a name that has another type": {"filter": {"name": "c", "type": "view"}},
+                   "filter by names": {"filter": {"name": {"$in": ["v", "zz", "c", "cap", "c"]}}}, "filter by names and an expression": {"filter": {"name": {"$in": ["d", re.compile("^ca")]}}}, "filter by no names": {"filter": {"name": {"$in": []}}}, "filter by the names of system collections": {"filter": {"name": {"$in": ["system.views", "d"]}}, "nameOnly": True},
+                   "filter by one name and by another": {"filter": {"$and": [{"name": {"$in": ["c", "d"]}}, {"name": {"$ne": "d"}}]}}, "filter by a name that is no text": {"filter": {"name": 5}}, "filter by type": {"filter": {"type": "view"}}, "filter by options": {"filter": {"options.capped": True}},
                    "filter by regular expression": {"filter": {"name": {"$regex": "^c"}}}, "filter with $or": {"filter": {"$or": [{"name": "d"}, {"type": "view"}]}}, "filter that finds none": {"filter": {"name": "zz"}}, "filter with nameOnly on options": {"filter": {"options.capped": True}, "nameOnly": True}, "filter on readOnly": {"filter": {"info.readOnly": False}},
                    "batchSize 1": {"cursor": {"batchSize": 1}}, "comment": {"comment": "x"}}.items():
     case("listCollections", title, {"run": {"listCollections": 1, **cmd}, **ID}, setup=MANY)
