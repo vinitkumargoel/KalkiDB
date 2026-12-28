@@ -1131,11 +1131,29 @@ impl Db {
             }
             self.catalog()?.other_case(to)?;
             let mut d = self.take(&c)?;
-            if self.catalog()?.colls.get(to).is_some_and(|c| c.users.load(Acquire) > 0) {
+            let old = self.catalog()?.colls.get(to).cloned();
+            // Held until the target counts as dropped, or a write to it could get into the log behind the rename. The wait has an
+            // end, as who has the target locked may want the source.
+            let lock = match &old {
+                Some(o) => match o.data.write(Some(Duration::from_millis(100))) {
+                    None => {
+                        drop(d);
+                        work::look()?;
+                        continue;
+                    }
+                    lock => lock,
+                },
+                None => None,
+            };
+            if old.as_ref().is_some_and(|o| o.users.load(Acquire) > 0) {
+                drop(lock);
                 drop(d);
                 self.wait()?;
             } else if !c.drop.load(Acquire) {
-                return self.move_to(&c, &mut d, to, c.options(), replace);
+                match self.move_to(&c, &mut d, to, c.options(), replace, old.as_deref().zip(lock.as_deref().map(|d| d.ids.count as i64))) {
+                    Err(e) if e.code == crate::exec::MOVED => {} // the target is another one by now
+                    r => return r,
+                }
             }
         }
     }
@@ -1145,16 +1163,17 @@ impl Db {
         let idx = if indexes { vec![] } else { std::mem::take(&mut d.idx) };
         let mut options = (*c.options()).clone();
         options.capped = Some(capped);
-        let r = self.move_to(c, &mut d, &c.ns, Arc::new(options), true);
+        let r = self.move_to(c, &mut d, &c.ns, Arc::new(options), true, Some((c, 0)));
         if r.is_err() && !indexes {
             d.idx = idx;
         }
         r
     }
-    /// Gives a collection's data to a new one with another name or other limits.
-    fn move_to(&self, c: &Coll, d: &mut Data, to: &str, options: Arc<Options>, replace: bool) -> Res<()> {
+    /// Gives a collection's data to a new one with another name or other limits. `there`: what has the name `to` now, locked by the
+    /// caller, and how many documents it has. If that is another one by then, MOVED.
+    fn move_to(&self, c: &Coll, d: &mut Data, to: &str, options: Arc<Options>, replace: bool, there: Option<(&Coll, i64)>) -> Res<()> {
         let mut cat = self.change_catalog();
-        if c.drop.load(Acquire) {
+        if c.drop.load(Acquire) || cat.colls.get(to).map(Arc::as_ptr) != there.map(|t| std::ptr::from_ref(t.0)) {
             return err(crate::exec::MOVED, "");
         }
         if cat.colls.contains_key(to) && !replace {
@@ -1168,7 +1187,7 @@ impl Db {
         let new = Arc::new(Coll::new(c.id, to, c.uuid, options, std::mem::take(d)));
         cat.colls.insert(to.into(), new.clone());
         if c.ns != to {
-            oplog::renamed(c, to, old.as_deref());
+            oplog::renamed(c, to, there);
         }
         if let Err(e) = self.save(&cat) {
             cat.colls.remove(to);

@@ -51,7 +51,13 @@ jobs:
       # each of these runs even if one before it failed, so that one run tells everything
       - name: Unit tests and the Rust package
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: cargo test --locked --workspace
+        run: |
+          cargo test --locked --workspace
+          # what only the library has, whose own tests are off (most of them are the server's, which ran above)
+          cargo test --locked -p kalkidb-library --lib parameters_can
+      - name: Bugs that were fixed
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tests/bugs/run.py "$RUNNER_TEMP/t/kalkidb" -j 3
       - name: Every system call fails in turn
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 tests/sweep.py "$RUNNER_TEMP/t/kalkidb" "$RUNNER_TEMP/t/sweep.so" 21000

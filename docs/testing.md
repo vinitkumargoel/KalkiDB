@@ -17,7 +17,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/embedded/library.c` | the library: opening and closing at any time, forks, two processes on one directory, threads with little room |
 | `tests/embedded/failing.c` | the library on a disk that fails: every command gets an answer, other databases go on, and what was confirmed is there after opening again |
 | `tests/embedded/bridge.c` | lets the library answer in the place of the server, so that most tests here can run against it: give them `target/bridge` as the server |
-| `tests/bugs/` | programs that each show a bug that was fixed: `python3 tests/bugs/run.py <server binary>` (a debug build with `--features tiny-segments`) runs them all |
+| `tests/bugs/` | programs that each show a bug that was fixed: `python3 tests/bugs/run.py <server binary>` (a debug build with `--features tiny-segments`) runs them all. `text_language_switch` needs an ordinary build, and is skipped on the other |
 | `packages/*/test*` | the packages for Python (`pytest packages/python`), Node.js (`npm test`) and Rust (`cargo test --workspace`) |
 | `tests/fuzz.py` | sends damaged messages |
 | `tests/distinct.py` | `distinct` answered from an index must give the values of the documents, with writes in between |
@@ -81,8 +81,8 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 
 ## Checks on every change
 
-GitHub runs [these](../.github/workflows/checks.yml) for each pull request and each change to `main`: `cargo test --workspace`, `tests/sweep.py`, `tests/disk.py`
-with `fail` and `damage`, a minute of `tests/crash.py`, and `tests/upgrade.py --kept`, and the tests of the Node.js and Python packages against a debug build of the library. Changes to the Docker image are also [built and tested](../.github/workflows/image.yml) with `tests/image.py`. The other tests need MongoDB, hours or root, so run those that fit your change yourself.
+GitHub runs [these](../.github/workflows/checks.yml) for each pull request and each change to `main`: `cargo test --workspace`, `tests/bugs/run.py`, `tests/sweep.py`,
+`tests/disk.py` with `fail` and `damage`, a minute of `tests/crash.py`, `tests/upgrade.py --kept`, and the tests of the Node.js and Python packages against a debug build of the library. Changes to the Docker image are also [built and tested](../.github/workflows/image.yml) with `tests/image.py`. The other tests need MongoDB, hours, root or a machine of their own, so run those that fit your change yourself.
 
 To run the sweep, which takes about five minutes on four cores:
 

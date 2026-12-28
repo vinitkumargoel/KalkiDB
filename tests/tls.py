@@ -23,11 +23,11 @@ open(f("locked"), "w").write(open(f("server.crt")).read() + open(f("locked.key")
 cert("client", '/C=DE/ST=B, x/L=Köln/O=a"b\\\\c/CN=#app'); cert("stranger", "/CN=stranger", by="other")
 DN = 'CN=\\#app,O=a\\"b\\\\c,L=K\\C3\\B6ln,ST=B\\, x,C=DE'
 
-procs, bad = [], 0
+procs, bad, done = [], 0, False
 def end():
     for p in procs: p.kill()
     for p in procs: p.wait()
-    if not bad: shutil.rmtree(d, ignore_errors=True)   # else the files stay, to look into
+    if done and not bad: shutil.rmtree(d, ignore_errors=True)   # else the files stay, to look into
     else: print("the files are in", d)
 atexit.register(end)
 def serve(*a):
@@ -226,4 +226,5 @@ name = lambda n: code(lambda: c["$external"].command("createUser", n, roles=[]))
 check("no user is named like a member", [2, 2, 0, 0], lambda: [name("CN=me,OU=db,O=Srv,DC=x"), name("DC=x, O=Srv, OU=db, CN=me"), name("CN=me,OU=db"), name("CN=me,OU=db,O=srv,DC=x")])
 check("$external has no roles", 31, lambda: c["$external"].command("createUser", "CN=q", roles=["read"]))
 check("the first user is made once only", 13, lambda: (c["$external"].command("dropAllUsersFromDatabase"), c.admin.command("dropUser", "root"), client(steps).admin.command("createUser", "x", pwd="p", roles=["root"])))
+done = True
 print("all good" if not bad else f"{bad} FAILED"); sys.exit(bad > 0)

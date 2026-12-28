@@ -431,7 +431,7 @@ pub fn dropped_db(db: &str) {
 pub fn altered(c: &Coll, name: &str, old: Vec<u8>, rest: impl FnOnce(&mut Vec<u8>)) {
     about(c, name, Some(old), rest);
 }
-pub fn renamed(c: &Coll, to: &str, over: Option<&Coll>) {
+pub fn renamed(c: &Coll, to: &str, over: Option<(&Coll, i64)>) {
     if c.local() {
         return;
     }
@@ -439,11 +439,11 @@ pub fn renamed(c: &Coll, to: &str, over: Option<&Coll>) {
         o.str("renameCollection", &c.ns);
         o.str("to", to);
         o.bool("stayTemp", false);
-        if let Some(old) = over {
+        if let Some((old, _)) = over {
             uuid(o, "dropTarget", &old.uuid);
         }
     });
-    let old = over.map(|c| doc(|o| o.int("numRecords", c.read().ids.count as i64)));
+    let old = over.map(|(_, n)| doc(|o| o.int("numRecords", n)));
     command(c.db_name(), cmd, Some(c.uuid), old);
 }
 /// The record of a change to the catalog: `cmds` for the oplog, and beside them the entries that changed.

@@ -9,6 +9,7 @@ from servers import Lab, command, initiate
 SUITES = {"drivers": ("https://github.com/documentdb/functional-tests.git", "e8ef0c167b018d7ccd8ff72c225cf3536038d2ba"),
           "ferretdb": ("https://github.com/FerretDB/FerretDB.git", "799235dab9e350655e72e65a0b24d849f7d68143"),
           "sql": ("https://github.com/documentdb/documentdb.git", "27aedcc60b0ef91a304bbed0cac28b3a2f18b312")}   # sql.py's
+ABORTED = []   # runs that ended early: what failed in them is no full list
 KNOWN = f"{HERE}/known.txt"
 # these need the separate search service that MongoDB sells
 SEARCH = ("operator/stages/search", "operator/stages/searchMeta", "operator/stages/vectorSearch")
@@ -36,7 +37,7 @@ def drivers(a, server, _, home):
              "--engine-name", "mongodb", *(f"--ignore-glob=*/{s}" for s in SEARCH), *(["-k", a.only] if a.only else []), *more, *paths]
         with open(f"{home}/log", "ab") as log: code = subprocess.run(c, cwd=at, env=env, stdout=log, stderr=log).returncode
         # 1: some tests failed. 5: none chosen. Anything else: the run ended early, and what did not run is just missing
-        if code not in (0, 1, 5): aborted[f"pytest {' '.join(more)}"] = ("failed", f"pytest ended with exit code {code}:\n" + open(f"{home}/log", errors="replace").read()[-3000:])
+        if code not in (0, 1, 5): ABORTED.append(f"pytest {' '.join(more)}"); aborted[ABORTED[-1]] = ("failed", f"pytest ended with exit code {code}:\n" + open(f"{home}/log", errors="replace").read()[-3000:])
     pytest("-n", str(a.jobs)); pytest("-p", "no:xdist", "-m", "no_parallel")   # some change settings of the whole server
     if not os.path.exists(out): sys.exit(open(f"{home}/log", errors="replace").read()[-3000:])
     return {**{r["test"].removeprefix("compatibility/tests/"): (r["result"], r["text"]) for r in map(json.loads, open(out))}, **aborted}
@@ -64,7 +65,7 @@ def ferretdb(a, server, other, home):
                     now = None; out[f"{p}/{m[2]}"] = ({"PASS": "passed", "FAIL": "failed", "SKIP": "skipped"}[m[1]], "\n".join(text.get(m[2], ())[-40:]))
                 elif now: text.setdefault(now, []).append(l.rstrip())
             # 1: some tests failed. Anything else: the binary died, and the tests that did not run are just missing
-            if r.returncode not in (0, 1): out.setdefault(f"{p}/{' '.join(s)}", ("failed", f"exit code {r.returncode}: " + (r.stdout + r.stderr)[-2000:]))
+            if r.returncode not in (0, 1): ABORTED.append(f"{p}/{' '.join(s)}"); out.setdefault(f"{p}/{' '.join(s)}", ("failed", f"exit code {r.returncode}: " + (r.stdout + r.stderr)[-2000:]))
     threads = [threading.Thread(target=work) for _ in range(min(a.jobs, 3))]
     for t in threads: t.start()
     for t in threads: t.join()
@@ -96,7 +97,7 @@ def main():
         crashed = [p.name for p in lab.procs if p.proc.poll() is not None]
     finally: lab.close()
     bad = {k for k, v in got.items() if v[0] == "failed"}; good = {k for k, v in got.items() if v[0] == "passed"}
-    if a.remember and crashed: sys.exit(f"nothing was written, as this stopped: {crashed}")
+    if a.remember and (crashed or ABORTED): sys.exit(f"nothing was written, as this stopped: {crashed + ABORTED}")
     if a.remember: remember(a.suite, who, bad if a.mongodb else bad - known(a.suite, "mongodb"))
     theirs, ours = known(a.suite, "mongodb"), set() if a.mongodb else known(a.suite, "ours"); new = sorted(bad - theirs - ours)
     for k in new: print("FAILED", k); print("    " + got[k][1].replace("\n", "\n    ")) if a.verbose else None

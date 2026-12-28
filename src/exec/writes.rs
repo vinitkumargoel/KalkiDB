@@ -263,8 +263,8 @@ fn find_few(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, few: usize, passed
 struct Passed(Option<HashMap<u32, u64>>);
 impl Passed {
     fn of(m: &M) -> Passed {
-        // (no saying what a script or an expression draws)
-        Passed(m.any(&|m| matches!(m, M::Sample(_) | M::Expr(_) | M::Where(_))).then(HashMap::new))
+        // (no saying what a script draws)
+        Passed(m.any(&|m| matches!(m, M::Sample(_) | M::Where(_)) || matches!(m, M::Expr(e) if e.draws())).then(HashMap::new))
     }
     fn note(&mut self, rid: u32, doc: &[u8]) {
         if let Some(p) = &mut self.0 {

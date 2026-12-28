@@ -430,6 +430,10 @@ impl Drop for Held {
         {
             abort(&self.db, &o);
         }
+        // nor can one of a retryable write, which may be in the log already: the number is not to be used again
+        if std::thread::panicking() && matches!(self.kind, Kind::Writes(_)) {
+            self.kind = Kind::Aborted;
+        }
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if std::mem::take(&mut s.doomed)
             && let Some(o) = self.kind.take_open()
@@ -800,10 +804,6 @@ pub fn retriable(code: i32) -> bool {
 /// The server had too much to do.
 pub fn overloaded(code: i32) -> bool {
     matches!(code, 433 | 449 | 450 | 462 | 473 | 489 | 512 | 521 | 530)
-}
-/// The label that tells a driver to send the same write again.
-pub fn again(code: i32) -> bool {
-    retriable(code)
 }
 
 /// commitTransaction. Returns the optime to wait for.

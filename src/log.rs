@@ -1588,19 +1588,28 @@ mod tests {
         log.replicate();
         log.tail.lock().unwrap().writing = Some(1);
         let doc = [5, 0, 0, 0, 0];
-        let write = |n: u32| {
+        let write = |log: &Log, n: u32| {
             let mut g = log.group(1000, n).unwrap();
             (0..n).map(|i| g.put(PUT, 1, i + 1, &doc, i, 0, &[], i + 1 == n).ts).last().unwrap()
         };
-        (0..3).for_each(|_| _ = write(1));
-        let last = write(3);
+        (0..3).for_each(|_| _ = write(&log, 1));
+        let last = write(&log, 3);
         assert_eq!(log.entries(), 6);
         log.sync();
         drop(log);
         // in the middle of the group: all of it goes
         let log = open(Some(last - 1));
         assert_eq!(log.entries(), 3);
+        // and one that a crash has cut short, which is found without being told of
+        log.replicate();
+        log.tail.lock().unwrap().writing = Some(1);
+        write(&log, 3);
+        log.sync();
+        let (slot, used) = (log.active_slot(), log.segs[log.active_slot()].used.load(Relaxed) as u64);
+        let path = log.path(slot);
         drop(log);
+        std::fs::File::options().write(true).open(path).unwrap().set_len(used - 8).unwrap();
+        assert_eq!(open(None).entries(), 3);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

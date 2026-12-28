@@ -387,7 +387,7 @@ impl Index {
         self.cut |= k.cut;
         // most often none of them is new, and nothing is allocated
         let new: Vec<&Box<str>> = k.paths.iter().filter(|p| self.paths.binary_search(p).is_err()).collect();
-        if new.len() <= 16 {
+        if new.len() <= 64 {
             for p in new {
                 if let Err(at) = self.paths.binary_search(p) {
                     self.paths.insert(at, p.clone());
@@ -397,7 +397,6 @@ impl Index {
             // one by one, each moves all that come after it. Two sorted runs are merged in one pass by sort().
             self.paths.extend(new.into_iter().cloned());
             self.paths.sort();
-            self.paths.dedup();
         }
         for (a, b) in self.seen.iter_mut().zip(&k.seen) {
             *a.get_mut() |= b;

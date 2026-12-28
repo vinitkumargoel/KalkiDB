@@ -474,8 +474,8 @@ pub(super) fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let foreign = |cx: &Cx, id: i64| {
             let kept = cx.srv.cursors.lock().unwrap().get(&id).map(|c| (c.owner != cx.sess.users, c.ns.clone()));
             let run = user(id).map(|i| (i.users != cx.sess.users, i.ns.clone()));
-            let other = kept.as_ref().is_some_and(|k| k.0) || run.as_ref().is_some_and(|r| r.0);
-            run.or(kept).filter(|_| other).map(|x| x.1)
+            // of the one that is foreign: a getMore of one's own on it says only what its sender wrote
+            kept.filter(|k| k.0).or(run.filter(|r| r.0)).map(|x| x.1)
         };
         for id in ids.iter().flat_map(|e| e.items()) {
             let Some(ns) = foreign(cx, id.as_i64().unwrap_or(0)) else { continue };

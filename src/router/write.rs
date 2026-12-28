@@ -567,7 +567,6 @@ pub(super) fn own_txn(cx: &mut Cx, db: &str, name: &str, coll: &str, s: &[u8], s
     end(cx, "commitTransaction")?;
     Ok(out)
 }
-/// The beginning of a document whose length is still to come.
 pub(super) fn sent_nothing(lots: &[(String, Vec<usize>)], out: &Outcome) -> bool {
     lots.len() == 1 && out.n == 0 && out.errors.is_empty()
 }

@@ -774,6 +774,11 @@ impl Loop {
             return self.events(fd, out);
         }
         if ev & libc::EPOLLOUT != 0 {
+            if c.wait > 0 || c.owes.is_some() {
+                // a later reply has begun to wait for the disk or for members: unpark() or settle() sends it with the rest
+                c.muted = true;
+                return self.events(fd, 0);
+            }
             return self.drain(fd);
         }
         if c.turned {

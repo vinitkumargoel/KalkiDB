@@ -113,7 +113,9 @@ impl Flow {
         let m = srv.mesh.as_ref().unwrap();
         let a = Asked::read(db, coll, e)?;
         let looks = a.looks();
-        let spec = doc(|o| iter(e.v).filter(|e| !matches!(e.key, b"resumeAfter" | b"startAfter" | b"startAtOperationTime") && !(looks && e.key == b"fullDocument")).for_each(|e| o.el(&e)));
+        // the lookups are the router's, and it goes by name
+        let own = |k: &[u8]| matches!(k, b"resumeAfter" | b"startAfter" | b"startAtOperationTime") || looks && matches!(k, b"fullDocument" | b"matchCollectionUUIDForUpdateLookup");
+        let spec = doc(|o| iter(e.v).filter(|e| !own(e.key)).for_each(|e| o.el(&e)));
         // the config servers know of every shard
         m.forget("admin");
         router::know_shards(m)?;

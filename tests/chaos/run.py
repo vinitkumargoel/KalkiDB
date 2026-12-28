@@ -72,8 +72,8 @@ def main():
         for name, _, feature, f in picked:
             print(f"{name:42} {feature}: {(f.__doc__ or '').split(chr(10))[0]}")
         sys.exit()
-    if not picked:
-        sys.exit(f"no test has {o.only!r} in its name; --list shows them")
+    if unknown := [x for x in o.only.split(",") if not any(x in t[0] for t in tests.TESTS)]:
+        sys.exit(f"no test has {' or '.join(map(repr, unknown))} in its name; --list shows them")
     if os.geteuid():
         for name, area, feature, _ in picked:
             print(json.dumps({"id": name, "area": area, "feature": feature, "status": "skipped", "detail": "needs root"}))

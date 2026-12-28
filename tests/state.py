@@ -5,11 +5,11 @@ import atexit, os, shutil, socket, subprocess, sys, tempfile, time
 import pymongo
 from pymongo.errors import OperationFailure
 
-d, procs, bad = tempfile.mkdtemp(prefix="state-"), [], 0
+d, procs, bad, done = tempfile.mkdtemp(prefix="state-"), [], 0, False
 def end():
     for p in procs: p.kill()
     for p in procs: p.wait()
-    if not bad: shutil.rmtree(d, ignore_errors=True)   # else the files stay, to look into
+    if done and not bad: shutil.rmtree(d, ignore_errors=True)   # else the files stay, to look into
     else: print("the files are in", d)
 atexit.register(end)
 s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
@@ -135,4 +135,5 @@ for _ in range(1500): db.t.count_documents({"a": 1})
 q = [x for x in c.admin.aggregate([{"$queryStats": {}}]) if x["key"]["queryShape"]["command"] == "aggregate"]
 check("a sample of the queries", (len(q), q[0]["key"]["queryShape"]["pipeline"][0], 5 <= q[0]["metrics"]["execCount"] <= 40) if q else None, (1, {"$match": {"a": {"$eq": "?number"}}}, True))
 check("only in a set", [code(c.admin.command, "setQuerySettings", {**find, "$db": "shop"}, settings={"reject": True}), code(c.admin.command, "removeQuerySettings", h)] + [code(c.admin.command, "setUserWriteBlockMode", 1, **{"global": True})], [20] * 3)
+done = True
 print("FAILED" if bad else "good"); sys.exit(bool(bad))

@@ -233,7 +233,7 @@ impl Db {
             // a run of records of one collection per lock
             let mut d = c.write();
             // Renamed or capped anew since the list was made: its data is with another Coll now, and to this one everything looks
-            // dead. The next round takes it. The lock goes first, as a rename holds it while it waits for the catalog.
+            // dead. A later round takes it. The lock goes first, as a rename holds it while it waits for the catalog.
             if c.drop.load(Acquire) {
                 drop(d);
                 if self.cat.read(None).unwrap().colls.values().any(|x| x.id == coll) {
@@ -284,7 +284,7 @@ impl Db {
         // A collection created since the list was made cannot have records here, its id is newer. One renamed since and
         // come upon again has ended this above.
         if live != 0 && !self.log.replicated() {
-            return Ok(false); // something was renamed or dropped meanwhile; the next round takes it
+            return Ok(false); // something was renamed or dropped meanwhile; a later round takes it
         }
         self.log.sync();
         fail::check()?;

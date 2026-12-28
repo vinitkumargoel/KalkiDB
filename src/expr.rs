@@ -262,6 +262,7 @@ pub fn ignored<T>(f: impl FnOnce() -> T) -> T {
 /// Fixes $$NOW for the command that is starting.
 pub fn set_now(ms: i64) {
     NOW.set(ms);
+    FAULT.set(Fold::Off); // a panic may have left it at something else
 }
 /// The bytes of a timestamp for this moment, each one later than the last.
 pub fn stamp() -> [u8; 8] {
@@ -758,6 +759,10 @@ impl Ex {
     /// Is there JavaScript in it?
     pub fn scripts(&self) -> bool {
         matches!(self, Ex::Js(_)) || self.parts().into_iter().any(Ex::scripts)
+    }
+    /// May it give something else the next time, for the same document?
+    pub fn draws(&self) -> bool {
+        matches!(self, Ex::Js(_)) || matches!(self, Ex::Call(f) if !f.op.pure) || self.parts().into_iter().any(Ex::draws)
     }
     /// Replaces variables with fixed values, before a sub-pipeline runs.
     pub fn bind(&mut self, vars: &[(String, V<'static>)]) {

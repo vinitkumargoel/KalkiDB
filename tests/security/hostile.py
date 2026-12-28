@@ -9,6 +9,7 @@ Prints one JSON object per check and exits with 1 if one fails."""
 import argparse
 import collections
 import concurrent.futures
+import contextlib
 import datetime
 import json
 import os
@@ -17,6 +18,7 @@ import re
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import time
 import zlib
@@ -624,6 +626,7 @@ class Runner:
             # silence may be mere slowness of a busy machine: once more, with time
             return [o if "silent" not in o or time.time() - start > 60 else probe(s.port, d, wait=1.5) for o, d in zip(out, data)] if sum("silent" in o for o in out) < 12 else out
         # the run one by one below replaces what was seen: a crash that needs company or earlier messages would leave no trace
+        with contextlib.suppress(subprocess.TimeoutExpired): s.proc.wait(3)   # it may be about to end
         if side == "ours" and s.proc.poll() is not None:
             self.gone.append(f"exit code {s.proc.poll()} after a batch of {len(data)} messages: {s.log(3)[-300:]}")
         for i, d in enumerate(data):

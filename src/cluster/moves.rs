@@ -222,7 +222,10 @@ pub(super) fn move_primary(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let op = boss.begin(name, vec![from.clone()])?;
     let (mut moved, mut views) = (vec![], vec![]);
     if let Err(e) = bring(&op, &boss, name, &from, to, &mut moved, &mut views).and_then(|_| op.still()) {
-        leave(&op, &boss, name, to, &moved, &views);
+        // in a thread of its own, as this command may have been ended, and then nothing it asks is sent
+        std::thread::scope(|s| {
+            let _ = std::thread::Builder::new().spawn_scoped(s, || leave(&op, &boss, name, to, &moved, &views)).map(|t| t.join());
+        });
         return Err(e);
     }
     let v = opt_doc(&db, "version");
@@ -242,13 +245,15 @@ pub(super) fn move_primary(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     Ok(())
 }
-/// A collection or view that goes with its database: what it is called, what it is, and which one and how, so that a change shows.
+/// A collection or view that goes with its database: what it is called, what it is, which one, how and with which indexes, so
+/// that a change shows.
 #[derive(PartialEq)]
 pub(super) struct Entry {
     name: String,
     kind: String,
     uuid: Vec<u8>,
     options: Vec<u8>,
+    indexes: Vec<Vec<u8>>,
 }
 /// What the primary has of a database that has to come along: sharded collections have places of their own.
 pub(super) fn entries(boss: &Boss, at: &str, db: &str) -> Res<Vec<Entry>> {
@@ -269,7 +274,13 @@ pub(super) fn entries(boss: &Boss, at: &str, db: &str) -> Res<Vec<Entry>> {
         if name == "system.views" || name == "system.profile" || boss.one("collections", &format!("{db}.{name}"))?.is_some() {
             continue;
         }
-        out.push(Entry { name: name.into(), kind: opt_str(d, "type").unwrap_or("").into(), uuid: listed_uuid(d), options: opt_doc(d, "options").to_vec() });
+        let kind = opt_str(d, "type").unwrap_or("");
+        let indexes = match kind {
+            "view" => vec![],
+            // one that is gone by now differs, and that shows when the entries are compared
+            _ => indexes(boss, at, &format!("{db}.{name}")).or_else(|e| if e.code == NS_NOT_FOUND { Ok(vec![]) } else { Err(e) })?,
+        };
+        out.push(Entry { name: name.into(), kind: kind.into(), uuid: listed_uuid(d), options: opt_doc(d, "options").to_vec(), indexes });
     }
     Ok(out)
 }
@@ -285,6 +296,7 @@ pub(super) fn bring(op: &Op, boss: &Boss, db: &str, from: &str, to: &str, moved:
         let mut fetch = vec![];
         for e in &new {
             if e.kind == "view" {
+                views.push(e.name.clone()); // before: one whose answer does not come may have been made
                 boss.ask(
                     to,
                     &doc(|o| {
@@ -295,7 +307,6 @@ pub(super) fn bring(op: &Op, boss: &Boss, db: &str, from: &str, to: &str, moved:
                     }),
                     SHORT,
                 )?;
-                views.push(e.name.clone());
                 continue;
             }
             if e.kind == "timeseries" {

@@ -8,9 +8,9 @@ def filled(c):
         c.r.d.big.insert_many([{"_id": i * 1000 + j, "t": "x" * 500} for j in range(1000)])
 
 
-def moving(c):
+def moving(c, ms=40000):
     out = []
-    t = threading.Thread(target=lambda: out.append(attempt(c.r.admin.command, "movePrimary", "d", to="s1", maxTimeMS=40000)))
+    t = threading.Thread(target=lambda: out.append(attempt(c.r.admin.command, "movePrimary", "d", to="s1", maxTimeMS=ms)))
     t.start()
     return t, out
 
@@ -63,5 +63,33 @@ with Cluster(shards=2) as c:
             bad.append("cannot be moved afterwards")
     elif "small" in c.r.d.list_collection_names():
         bad.append("the dropped collection is back")
+
+# a move that its own time limit ends has to clean up too, or a view that is changed then is in the way for good
+with Cluster(shards=2) as c:
+    filled(c)
+    c.r.d.command("create", "v", viewOn="big", pipeline=[])
+    t, out = moving(c, 150)
+    t.join()
+    print("a move with too little time:", out[0], "- primary now:", primary_of(c))
+    if primary_of(c) == "s0":
+        if "MaxTimeMSExpired" not in out[0] and "time limit" not in out[0]:
+            bad.append("another error than that of the time limit")
+        c.r.d.command("collMod", "v", viewOn="big", pipeline=[{"$limit": 5}])
+        print("again:", attempt(c.r.admin.command, "movePrimary", "d", to="s1"))
+        if primary_of(c) != "s1" or len(list(c.r.d.v.find())) != 5:
+            bad.append("cannot be moved after a time limit")
+    else:
+        print("it was over before its limit")
+
+# an index that was made while its collection was copied must not get lost
+with Cluster(shards=2) as c:
+    filled(c)
+    t, out = moving(c)
+    until(lambda: "big" in c.shards[1].d.list_collection_names())
+    made = attempt(c.r.d.big.create_index, "k") if t.is_alive() else "Error: over"
+    t.join()
+    print("index:", made, "- movePrimary:", out[0], "- primary now:", primary_of(c))
+    if made == "k_1" and "k_1" not in c.r.d.big.index_information():
+        bad.append("an index is lost")
 
 verdict(bool(bad), f"movePrimary with changes to the collections meanwhile: {bad}")

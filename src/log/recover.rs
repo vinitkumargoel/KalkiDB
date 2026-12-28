@@ -172,8 +172,6 @@ impl Log {
         let mut last = None;
         let mut before: Vec<(usize, u64)> = vec![];
         let mut group: Vec<u64> = vec![];
-        // where an oplog entry was counted, kept only for a cut
-        let mut counted: Vec<u64> = vec![];
         let mut seen = 0;
         let (mut unmarked, mut marks, mut newest) = (0, vec![], NEVER);
         let mut cut_at = None;
@@ -221,9 +219,6 @@ impl Log {
                     if s.ts != seen {
                         seen = s.ts;
                         log.segs[slot].entries.fetch_add(1, Relaxed);
-                        if cut.is_some() {
-                            counted.push(off);
-                        }
                     }
                     unmarked += r.size;
                     if unmarked >= MARK && group.is_empty() {
@@ -337,15 +332,21 @@ impl Log {
             }
             let file = log.own_file(to, File::options().read(true).write(true).open(log.path(to))?, pos)?;
             log.segs[to].used.store(pos as u32, Relaxed);
-            let (mut p, mut chain) = (SHDR, 0);
+            // those of a group that goes as a whole were counted before its end showed that it has to: so once more, what is left
+            let (mut p, mut chain, mut entries, mut seen) = (SHDR, 0, 0, 0);
             while p < pos {
                 let off = to as u64 * SEG + p;
                 chain = chained(chain, log.sum(off));
-                p += log.rec(off).size;
+                let r = log.rec(off);
+                if let Some(s) = r.stamp()
+                    && s.ts != seen
+                {
+                    (seen, entries) = (s.ts, entries + 1);
+                }
+                p += r.size;
             }
             log.segs[to].chain.store(chain, Relaxed);
-            // those of a group that goes as a whole were counted before its end showed that it has to
-            log.segs[to].entries.store(counted.iter().filter(|&&o| (o / SEG) as usize == to && o < off).count() as u32, Relaxed);
+            log.segs[to].entries.store(entries, Relaxed);
             marks.retain(|m| if (m.1 / SEG) as usize == to { m.1 < off } else { taken[(m.1 / SEG) as usize] });
             last = Some((to, rest[0].1, pos, file));
         }
