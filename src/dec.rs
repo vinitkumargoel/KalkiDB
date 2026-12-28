@@ -1,10 +1,13 @@
 //! Decimal128: exact arithmetic to 34 digits, rounding halves to even, as IEEE 754 asks.
+use crate::quad;
 use std::cmp::Ordering;
+use std::io::Write as _;
 
-const DIGITS: u32 = 34;
+/// The digits of a coefficient, what is added to an exponent as it is stored, and the least and most of an exponent.
+pub(crate) const DIGITS: u32 = 34;
 const BIAS: i32 = 6176;
-const EMIN: i32 = -BIAS;
-const EMAX: i32 = 6111;
+pub(crate) const EMIN: i32 = -BIAS;
+pub(crate) const EMAX: i32 = 6111;
 
 /// coef * 10^exp, or something that is not a finite number.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -29,44 +32,25 @@ impl Wide {
     fn is_zero(&self) -> bool {
         self.0 == [0; 4]
     }
-    fn times(self, k: u64) -> Wide {
-        let mut c = 0u128;
-        let r = Wide(self.0.map(|w| {
-            c += w as u128 * k as u128;
-            let r = c as u64;
-            c >>= 64;
-            r
-        }));
+    #[inline]
+    fn times(mut self, k: u64) -> Wide {
+        let c = quad::times(&mut self.0, k);
         debug_assert!(c == 0, "too large for 256 bits");
-        r
+        self
     }
     /// Divides by k; the remainder comes second.
-    fn over(self, k: u64) -> (Wide, u64) {
-        let (mut q, mut r) = ([0; 4], 0u128);
-        for i in (0..4).rev() {
-            let x = r << 64 | self.0[i] as u128;
-            q[i] = (x / k as u128) as u64;
-            r = x % k as u128;
-        }
-        (Wide(q), r as u64)
+    #[inline]
+    fn over(mut self, k: u64) -> (Wide, u64) {
+        let r = quad::over(&mut self.0, k);
+        (self, r)
     }
+    #[inline]
     fn add(self, o: Wide) -> Wide {
-        let mut c = 0u128;
-        Wide(std::array::from_fn(|i| {
-            c += self.0[i] as u128 + o.0[i] as u128;
-            let r = c as u64;
-            c >>= 64;
-            r
-        }))
+        Wide(quad::plus(self.0, o.0).0)
     }
+    #[inline]
     fn sub(self, o: Wide) -> Wide {
-        let mut borrow = false;
-        Wide(std::array::from_fn(|i| {
-            let (a, x) = self.0[i].overflowing_sub(o.0[i]);
-            let (b, y) = a.overflowing_sub(borrow as u64);
-            borrow = x || y;
-            b
-        }))
+        Wide(quad::minus(self.0, o.0))
     }
     fn mul(a: u128, b: u128) -> Wide {
         let high = Wide::of(a).times((b >> 64) as u64).0;
@@ -235,7 +219,7 @@ impl Dec {
         }
         // the second form only spells coefficients that are too large, which count as zero
         if bits >> 125 & 3 == 3 {
-            return Num { neg, coef: 0, exp: (bits >> 111) as i32 & 0x3FFF };
+            return Num { neg, coef: 0, exp: ((bits >> 111) as i32 & 0x3FFF) - BIAS };
         }
         let coef = bits & ((1 << 113) - 1);
         Num { neg, coef: if coef < 10u128.pow(DIGITS) { coef } else { 0 }, exp: ((bits >> 113) as i32 & 0x3FFF) - BIAS }
@@ -268,7 +252,17 @@ impl Dec {
             let up = 14 - (a as u64).ilog10();
             return Num { neg: d < 0.0, coef: (a as u64 * 10u64.pow(up)) as u128, exp: -(up as i32) };
         }
-        Dec::parse(&format!("{d:.14e}")).unwrap_or(Nan)
+        // d.dddddddddddddde-x, straight from the stack
+        let mut text = [0u8; 32];
+        let mut rest = &mut text[..];
+        if write!(rest, "{a:.14e}").is_err() {
+            return Nan;
+        }
+        let left = rest.len();
+        let text = &text[..32 - left];
+        let digits = |b: &[u8]| b.iter().filter(|c| c.is_ascii_digit()).fold(0, |n, c| n * 10 + (c - b'0') as u64);
+        let exp = digits(&text[17..]) as i32;
+        Num { neg: d < 0.0, coef: digits(&text[..16]) as u128, exp: if text[17] == b'-' { -exp } else { exp } - 14 }
     }
     /// A double to 34 digits, which is how sums take it in.
     pub fn from_f64_full(d: f64) -> Dec {
@@ -559,6 +553,15 @@ mod tests {
         crate::expr::dec_string(&x.bytes())
     }
     #[test]
+    fn the_second_form_keeps_its_exponent() {
+        // it only spells coefficients that are too large, so it is a zero, with the exponent that it says
+        for exp in [0, -4097, 6111, -6176] {
+            let bytes = (3u128 << 125 | ((exp + 6176) as u128) << 111).to_le_bytes();
+            assert_eq!(Dec::read(&bytes), Dec::Num { neg: false, coef: 0, exp }, "{exp}");
+            assert_eq!(Dec::read(&Dec::read(&bytes).bytes()), Dec::read(&bytes), "{exp}");
+        }
+    }
+    #[test]
     fn arithmetic() {
         for (a, op, b, want) in [
             ("0.1", '+', "0.2", "0.3"),
@@ -677,5 +680,21 @@ mod tests {
         assert_eq!(d("Infinity").cmp_f64(f64::INFINITY), Ordering::Equal);
         assert_eq!(d("NaN").cmp_f64(f64::NEG_INFINITY), Ordering::Less);
         assert_eq!(d("9007199254740993").cmp_f64(9007199254740992.0), Ordering::Greater);
+    }
+    #[test]
+    fn doubles_convert_as_by_reading_their_text() {
+        let mut x = 0x9e3779b97f4a7c15u64;
+        for i in 0..100_000u64 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            // all kinds of bits, and numbers as people write them
+            for f in [f64::from_bits(x), (x % 1_000_000_000) as f64 / [1.0, 10.0, 1000.0, 1e9][i as usize % 4]] {
+                if f != 0.0 && f.is_finite() {
+                    assert_eq!(Dec::from_f64(f), Dec::parse(&format!("{f:.14e}")).unwrap(), "{f:e}");
+                    assert_eq!(Dec::from_f64(-f), Dec::parse(&format!("{:.14e}", -f)).unwrap(), "{f:e}");
+                }
+            }
+        }
     }
 }

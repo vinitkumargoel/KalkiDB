@@ -4,12 +4,11 @@ use crate::convert_bin::{self, Format};
 use crate::date_format::put_iso;
 use crate::date_ops::{text, to_date};
 use crate::date_text;
-use crate::dec::Dec;
+use crate::dec::{DIGITS, Dec, EMIN};
 use crate::err::*;
 use crate::json_text;
 use crate::show::{dec_string, general, put_f64, put_int};
 use crate::zone::Zone;
-use std::io::Write as _;
 
 /// The type to convert to, and how.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -53,7 +52,7 @@ pub fn convert<'a>(v: V<'a>, how: &How) -> Res<V<'a>> {
         }
         (DOUBLE, _) => V::f64(double(&e, how)?),
         (DEC, STR) if how.base.is_none() => V::dec(read_dec(e.str_bytes())?),
-        (DEC, DOUBLE) => V::dec(decimal(e.as_f64())),
+        (DEC, DOUBLE) => V::dec(Dec::from_f64(e.as_f64())),
         (DEC, I32 | I64 | BOOL | DATE | STR) => V::dec(Dec::int(long(&e, how)?)),
         (DATE, STR) => V::date(date_text::read(e.str_bytes(), None, &Zone::Utc)?),
         (DATE, I64 | DOUBLE | DEC) => V::date(long(&e, how)?),
@@ -64,23 +63,6 @@ pub fn convert<'a>(v: V<'a>, how: &How) -> Res<V<'a>> {
         (ARRAY | DOC, STR) => json_text::read(e.str_bytes(), how.to)?,
         (to, t) => return unsupported(t, to),
     })
-}
-/// A double as a decimal of 15 digits.
-fn decimal(d: f64) -> Dec {
-    if !d.is_finite() || d.fract() == 0.0 {
-        return Dec::from_f64(d);
-    }
-    // d.dddddddddddddde-x, straight from the stack
-    let mut text = [0u8; 32];
-    let mut rest = &mut text[..];
-    if write!(rest, "{:.14e}", d.abs()).is_err() {
-        return Dec::from_f64(d);
-    }
-    let left = rest.len();
-    let text = &text[..32 - left];
-    let digits = |b: &[u8]| b.iter().filter(|c| c.is_ascii_digit()).fold(0, |n, c| n * 10 + (c - b'0') as u64);
-    let exp = digits(&text[17..]) as i32;
-    Dec::Num { neg: d < 0.0, coef: digits(&text[..16]) as u128, exp: if text[17] == b'-' { -exp } else { exp } - 14 }
 }
 pub fn unsupported<T>(from: u8, to: u8) -> Res<T> {
     failed(format!("Unsupported conversion from {} to {} {NO_ERROR}", type_name(from), type_name(to)))
@@ -331,7 +313,7 @@ pub fn read_dec(s: &[u8]) -> Res<Dec> {
     }
     // an exponent with too many digits for a number is as good as one that is only far too large
     let e = e.parse::<i32>().unwrap_or(if e.starts_with('-') { -1_000_000 } else { 1_000_000 }).clamp(-1_000_000, 1_000_000);
-    let d = if exp.len() < 7 && m.len() <= 34 { Dec::parse(t) } else { Dec::parse(&format!("{}e{e}", cut(m))) };
+    let d = if exp.len() < 7 && m.len() <= DIGITS as usize { Dec::parse(t) } else { Dec::parse(&format!("{}e{e}", cut(m))) };
     let Some(d) = d else { return unread(s, "Failed to parse string to decimal") };
     if !digits(m) || zero {
         return Ok(d);
@@ -343,9 +325,9 @@ pub fn read_dec(s: &[u8]) -> Res<Dec> {
 }
 /// The same digits with zeros after the first 34 that count: MongoDB does not round here.
 fn cut(m: &str) -> String {
-    let mut left = 34;
+    let mut left = DIGITS;
     let digit = |c: char| match c {
-        '0' if left == 34 => '0',
+        '0' if left == DIGITS => '0',
         '0'..='9' if left == 0 => '0',
         '0'..='9' => {
             left -= 1;
@@ -361,7 +343,7 @@ fn loses(m: &str, e: i32) -> bool {
     let below = m.split_once('.').map_or(0, |(_, b)| b.len()) as i32;
     let last = e - below + digits().rev().take_while(|c| *c == b'0').count() as i32;
     let first = e - below + digits().skip_while(|c| *c == b'0').count() as i32 - 1;
-    last < -6176 && first < -6143
+    last < EMIN && first < EMIN + DIGITS as i32 - 1
 }
 fn object_id(s: &[u8]) -> Res<[u8; 12]> {
     let wrong = |why: String| failed(format!("Failed to parse objectId '{}' {NO_ERROR}: {why}", String::from_utf8_lossy(s)));
