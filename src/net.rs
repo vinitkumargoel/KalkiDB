@@ -855,6 +855,7 @@ impl Loop {
             let mut sess = c.sess.take().unwrap();
             let mut mark = self.out.len();
             crate::work::allow(alone);
+            crate::work::from(fd);
             crate::log::missed();
             let mut r = handle(&self.srv, &mut sess, &self.stats, m, false, None, &mut self.out);
             crate::work::paid(matches!(r, Outcome::Offload));
