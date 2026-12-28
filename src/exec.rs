@@ -1892,7 +1892,7 @@ impl Cursor {
         let Some(i) = d.ready().find(|i| i.def.name == *name) else { return Ok(()) };
         let Some(n) = i.def.key.iter().position(|(p, _)| p.s == *path && !numbered(p)) else { return Ok(()) };
         // the keys of a group are in the order of the next field; not in that of a collation, which this index does not have
-        if of.as_ref().is_some_and(|o| i.def.key.get(n + 1).is_none_or(|(p, _)| p.s != o.0 || numbered(p)) || collation::current().is_some()) {
+        if of.as_ref().is_some_and(|o| i.def.key.get(n + 1).is_none_or(|(p, _)| p.s != o.0 || numbered(p)) || i.readable(n + 1, true).is_none() || collation::current().is_some()) {
             return Ok(());
         }
         if matches!(i.def.kind, Kind::Plain) && i.def.rule.is_none() && !i.multikey && !i.cut {

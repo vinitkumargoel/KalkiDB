@@ -1289,26 +1289,11 @@ fn ends_only(key: &Key, accs: &[AccDef]) -> Option<Ends> {
     }
     Some(ends)
 }
-/// For a $group that wants one document of each group: the order in which that is the first one, and whether they come from a scan
-/// now. `held`: an index may have all that is read, and then shows missing fields as null.
-fn first_only(q: &Query, stages: &[Stage], held: bool) -> Option<(SortSpec, bool)> {
-    use crate::acc::Op::{Bottom, First, Top};
-    let Stage::Group(key, accs) = stages.first()? else { return None };
-    let (Key::Ex(Ex::Path(None, p)) | Key::Field(_, Ex::Path(None, p))) = key else { return None };
-    let path = p.iter().map(|s| std::str::from_utf8(s).ok()).collect::<Option<Vec<_>>>()?.join(".");
-    let a = accs.first()?;
-    if q.sort.is_empty() {
-        // the groups come in another order then, so there has to be one that is asked for
-        let sorted = matches!(stages.get(1), Some(Stage::Sort(by)) if matches!(&by[..], [(p, _)] if p.s == "_id"));
-        let same = accs.iter().all(|b| b.op == a.op && b.arg.safe() && b.sort.len() == a.sort.len() && b.sort.iter().zip(&a.sort).all(|(x, y)| x.0.s == y.0.s && x.1 == y.1));
-        if !sorted || !same || !matches!(q.filter, M::True) || !matches!(a.op, Top | Bottom) {
-            return None;
-        }
-        let rest = a.sort.iter().map(|(p, desc)| (p.clone(), *desc != (a.op == Bottom)));
-        return Some(([(Path { segs: p.clone(), s: path }, false)].into_iter().chain(rest).collect(), true));
-    }
-    let same = accs.iter().all(|a| a.op == First && (!held || matches!(a.arg, Ex::Path(None, _))));
-    (same && q.sort[0].0.s == path).then(|| (q.sort.clone(), false))
+/// Does a $group want only the first document of each group, of those that a $sort by the group and something else puts in order?
+/// `held`: an index may have all that is read, and then shows missing fields as null.
+fn first_only(q: &Query, stages: &[Stage], held: bool) -> bool {
+    let (Some(Stage::Group(Key::Ex(Ex::Path(None, p)) | Key::Field(_, Ex::Path(None, p)), accs)), Some(by)) = (stages.first(), q.sort.first()) else { return false };
+    *p == by.0.segs && accs.iter().all(|a| a.op == crate::acc::Op::First && (!held || matches!(a.arg, Ex::Path(None, _))))
 }
 /// Is the result the same whatever the order of the documents is?
 fn any_order(v: &[Stage]) -> bool {
@@ -1698,8 +1683,8 @@ impl Agg {
             // what an index alone answers has null for missing fields, as in MongoDB
             q.nulls = true;
         }
-        let one = if known.is_none() { first_only(&q, &stages, held_by_index(&c, q.fields.clone())?) } else { None };
-        let newest = one.map(|(by, alike)| Newest::of(&c, &q, &by, alike, env.run)).transpose()?.flatten().map(|n| (n, stages.clone()));
+        let newest = if known.is_none() && first_only(&q, &stages, held_by_index(&c, q.fields.clone())?) { Newest::of(&c, &q, env.run)? } else { None };
+        let newest = newest.map(|n| (n, stages.clone()));
         a.aside |= sorts(&stages);
         // what `$meta` knows belongs to the document as it was read
         let few = if q.asks == 0 { crate::optimize::few(&stages) } else { None };
