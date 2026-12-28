@@ -87,6 +87,7 @@ mongodump --uri mongodb://localhost:27017 --db shop --archive |
 | Make users sign in | `--auth`, then create the first user in the dashboard, from the same machine |
 | Accept connections from other machines | `--bind_ip 0.0.0.0`, together with `--auth` |
 | Open the dashboard elsewhere, or not at all | `--dashboard 0.0.0.0:28017`, together with `--auth`, or `--dashboard off` |
+| Let AI agents use the data, with approval for changes, and look at slow queries | `--mcp 29017`, together with `--auth`, then [make a key](docs/mcp.md) in the dashboard |
 | Use transactions and change streams | `--replSet rs0`, then run `rs.initiate()` once in `mongosh` |
 | Encrypt connections | `--tlsMode requireTLS --tlsCertificateKeyFile <file> --tlsCAFile <file>`, and `--tlsAllowConnectionsWithoutCertificates` if clients have none |
 
@@ -157,6 +158,7 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 
 - [Docker](docs/docker.md): running the image, updates, backups, and making a new version
 - [The dashboard](docs/dashboard.md): signing in, opening it to other machines, what it costs
+- [AI agents](docs/mcp.md): Claude Code, Codex and Cursor, what they may see, and changes that wait for your approval
 - [Why was it slow?](docs/slow.md): slow operations, what they waited for, and the server's own work
 - [Compatibility](docs/compatibility.md): what works, feature by feature
 - [Storing more on a small disk](docs/compression.md): what compression saves, and what to do with pictures

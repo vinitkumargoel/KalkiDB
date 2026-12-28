@@ -8,6 +8,7 @@ mod across;
 mod afar;
 mod acc_parse;
 mod admin;
+mod agents;
 mod agg;
 mod analyze;
 mod apply;
@@ -22,6 +23,7 @@ mod btree;
 mod bucket_auto;
 mod bulk;
 mod calculus;
+mod changes;
 mod check;
 mod cluster;
 mod cmd;
@@ -95,6 +97,7 @@ mod log;
 mod logic;
 mod many;
 mod mapreduce;
+mod mcp;
 mod member;
 mod merge;
 mod mesh;
@@ -160,6 +163,7 @@ mod string;
 mod sum;
 mod text;
 mod tls;
+mod tools;
 mod turns;
 mod txn;
 mod unicode;
@@ -194,6 +198,9 @@ const USAGE: &str = "kalkidb: a small, fast database that speaks MongoDB's proto
   --auth             require users to sign in
   --dashboard <address:port>  where the web dashboard is (default: 127.0.0.1, 1000 above --port: http://localhost:28017), or off;
                      opening it to other machines needs --auth
+  --mcp <address:port>        let AI agents in, over the Model Context Protocol at /mcp (default: off); needs --auth.
+                     The dashboard's page Agents makes their keys and says what each may do
+  --agentHistory <days>       how long it is kept what agents have changed, 0 for ever (default: 365)
   --replyMemory <n>  megabytes of replies that may wait for clients that read slowly, at least 64 (default: a sixth of the memory);
                      past that the slowest readers are disconnected
   --networkMessageCompressors <names>  how messages may be compressed for clients that ask for it (default: snappy,zstd,zlib), or disabled
@@ -333,7 +340,7 @@ fn main() {
     let (mut dir, mut port, mut bind, mut auth) = ("data".to_string(), 27017u16, "127.0.0.1".to_string(), false);
     let root = root_user();
     auth |= root.is_some();
-    let mut dash = None;
+    let (mut dash, mut door) = (None, None);
     let (mut key, mut shrink) = (false, false);
     let mut max = None;
     let mut tls = tls::Options::default();
@@ -375,6 +382,11 @@ fn main() {
                 unread::allow(val().parse::<usize>().ok().filter(|n| (least..1 << 30).contains(n)).unwrap_or_else(|| fail(format!("--replyMemory needs a number of megabytes from {least}"))) << 20)
             }
             "--dashboard" => dash = Some(val()),
+            "--mcp" => door = Some(val()),
+            "--agentHistory" => {
+                let days = val().parse().ok().filter(|n| (0..=36_500).contains(n)).unwrap_or_else(|| fail("--agentHistory needs a number of days from 0 to 36500"));
+                changes::DAYS.store(days, std::sync::atomic::Ordering::Relaxed);
+            }
             "--shardsvr" => part(mesh::Part::Shard),
             "--configsvr" => part(mesh::Part::Config),
             "--configdb" => {
@@ -401,6 +413,12 @@ fn main() {
     }
     if auth && set.is_some() && !key {
         fail("--keyFile is required when --auth is used with --replSet: with it, the members of the set sign in to each other");
+    }
+    if door.is_some() && !auth {
+        fail("--mcp needs --auth: agents may do what the dashboard allows them, and without a sign-in anyone may do everything");
+    }
+    if door.is_some() && role != mesh::Part::None {
+        fail("--mcp can't be used with --shardsvr, --configsvr or --configdb yet");
     }
     match role {
         mesh::Part::Shard | mesh::Part::Config if set.is_none() => fail("--shardsvr and --configsvr need --replSet"),
@@ -499,11 +517,19 @@ fn main() {
     );
     server::say('I', "CONTROL", &msg);
     recent::watch();
+    let mut agents_at = None;
+    if let Some(at) = door {
+        let all = web::listen(&at, auth).and_then(|l| {
+            agents_at = Some(l[0].local_addr()?);
+            web::start(&srv, l, true, None)
+        });
+        all.unwrap_or_else(|e| fail(format!("--mcp {at}: {e}")));
+    }
     let given = dash.is_some();
     // (a server in a sharded cluster has none unless it is asked for)
     let at = dash.or_else(|| port.checked_add(1000).filter(|_| role == mesh::Part::None).map(|p| format!("127.0.0.1:{p}"))).filter(|a| a != "off");
     if let Some(at) = at {
-        match web::listen(&at, auth).and_then(|l| web::start(&srv, l)) {
+        match web::listen(&at, auth).and_then(|l| web::start(&srv, l, false, agents_at)) {
             Err(e) if given => fail(format!("--dashboard {at}: {e}")),
             Err(e) => server::say('I', "CONTROL", &format!("no dashboard: {at}: {e}. --dashboard names another address")),
             Ok(()) => {}
