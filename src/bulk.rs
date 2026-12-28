@@ -184,9 +184,10 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             continue;
         }
         if does != Does::Insert && i >= soon[at] {
-            soon[at] = i + exec::MANY;
             let next = ops[i..].iter().take(exec::MANY).filter(|x| x.0 != Does::Insert && x.1 == at);
-            exec::soon(&cx.srv.db, ns, next.filter_map(|x| cmd::its_id(opt_doc(x.2, "filter"))), &mut cx.run)?;
+            if exec::soon(&cx.srv.db, ns, next.filter_map(|x| cmd::its_id(opt_doc(x.2, "filter"))), &mut cx.run)? {
+                soon[at] = i + exec::MANY;
+            }
         }
         match does {
             Does::Update | Does::Delete if router::on() => i += route(cx, ns, &ops[i..], i, &mut all)?,

@@ -2442,17 +2442,25 @@ pub fn single_id(m: &M) -> Option<El<'_>> {
         _ => None,
     })
 }
-/// Before a list of changes to documents by _id: has the next ones in memory, which are read from the disk together.
-pub fn soon<'a>(db: &Db, ns: &str, ids: impl Iterator<Item = El<'a>>, run: &mut Run) -> Res<()> {
+/// Before a list of changes to documents by _id: has the next ones in memory, which are read from the disk together. False: not yet.
+pub fn soon<'a>(db: &Db, ns: &str, ids: impl Iterator<Item = El<'a>>, run: &mut Run) -> Res<bool> {
     if !db.log.is_cold() || run.view.is_some() {
-        return Ok(());
+        return Ok(true);
+    }
+    // The first change decides whether the command moves to the pool. If it did for each document missing here, lists would more often
+    // have to wait until the pool has a free thread.
+    if run.changes == 0 && work::movable() {
+        return Ok(false);
     }
     // what is wrong with it, the changes themselves find out
-    let Ok(Some(c)) = db.coll(ns) else { return Ok(()) };
-    let Ok(d) = c.look() else { return Ok(()) };
+    let Ok(Some(c)) = db.coll(ns) else { return Ok(true) };
+    let Ok(d) = c.look() else { return Ok(true) };
     ids.for_each(|id| _ = d.lacks_id(&db.log, &id, &mut run.cold));
     drop(d);
-    if run.cold.is_empty() { Ok(()) } else { run.fetch() }
+    if !run.cold.is_empty() {
+        run.fetch()?;
+    }
+    Ok(true)
 }
 /// Before a long change locks the collection for its next records: has them in memory, so that nobody has to wait for the disk
 /// too. The first `ready` are known to be.

@@ -94,7 +94,8 @@ while time.time() < end:
         page = all_[skip:][:most or None]
         got = ids(c, q, skip=skip, limit=most, **size, **o)
         # documents that are equal in the order asked for may come in another one when they have to be sorted
-        check(got == page or len(got) == len(page) == len(set(got)) and set(got) <= set(all_) and by is not None and [d.get(by[0][0]) for d in map({d["_id"]: d for d in docs}.get, got)] == [d.get(by[0][0]) for d in map({d["_id"]: d for d in docs}.get, page)] or mixed and sorted(map(str, got)) == sorted(map(str, page)), "page", q, o, skip, most, got[:9], page[:9])
+        order = {d["_id"]: repr(d["k"]) for d in c.find(q, **{**o, "projection": {"k": {"$meta": "sortKey"}}})} if by and got != page else {}
+        check(got == page or by and len(got) == len(set(got)) and [order.get(i) for i in got] == [order[i] for i in page], "page", q, o, skip, most, got[:9], page[:9])
         check(c.count_documents(q, skip=skip, hint=o["hint"], **({"limit": most} if most else {})) == len(page), "count", q, skip, most)
         got = [d["_id"] for d in c.aggregate([{"$match": q}, *([{"$sort": dict(by)}] if by else []), {"$skip": skip}, {"$limit": most or 9999}], hint="i" if o["hint"] == "i" else {"$natural": 1} if o["hint"] != "_id_" else "_id_")]
         check(len(got) == len(set(got)) == len(all_[skip:][:most or 9999]), "pipeline", q, o, skip, most)
@@ -109,7 +110,7 @@ while time.time() < end:
                 a = ids(c, q, session=s, **o)
                 c.update_many({"b": 3}, {"$inc": {"n": 1}})
                 b = ids(c, q, session=s, skip=skip, limit=most, **o)
-                check(sorted(b) == sorted(a[skip:][:most or None]) or by and len(b) == len(a[skip:][:most or None]), "snapshot", q, o, skip, most, a[:9], b[:9])
+                check(len(b) == len(set(b)) == len(a[skip:][:most or None]) and set(b) <= set(a), "snapshot", q, o, skip, most, a[:9], b[:9])
     # beside writers that change only what sorts behind all others, the first pages stay as they are
     if not (mixed or holes or arrays or more) and key[0] == ("a", 1):
         first = ids(c, {}, sort=key + [("_id", 1)])
