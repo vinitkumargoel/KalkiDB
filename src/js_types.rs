@@ -552,6 +552,7 @@ fn tagged(js: &mut Js, list: &[(&str, &str)]) -> R<Val> {
     }
     Ok(Obj(o))
 }
+/// Call it only when `this` is of the type whose text is cut apart here.
 fn json_text(js: &mut Js, this: Val, tag: &str) -> R<Val> {
     let t = shell_text(js, this)?;
     let from = t.find('(').map_or(0, |i| i + 1);
@@ -825,7 +826,10 @@ pub static LONG_PROTO: &[Spec] = &[
     f("valueOf", 0, |js, this, _| int_of(js, this).map(|n| Num(n as f64))),
     f("toString", 0, shown),
     f("tojson", 0, shown),
-    f("toJSON", 0, |js, this, _| json_text(js, this, "$numberLong")),
+    f("toJSON", 0, |js, this, _| {
+        int_of(js, this)?;
+        json_text(js, this, "$numberLong")
+    }),
     f("compare", 1, |js, this, a| {
         let (x, y) = (int_of(js, this)?, int_of(js, a.at(js, 0))?);
         Ok(Num(x.cmp(&y) as i32 as f64))
@@ -845,7 +849,7 @@ pub static INT_PROTO: &[Spec] = &[
     f("tojson", 0, shown),
     f("toJSON", 0, |js, this, _| int_of(js, this).map(|n| Num(n as f64))),
 ];
-pub static DEC_PROTO: &[Spec] = &[f("toString", 0, shown), f("tojson", 0, shown), f("toJSON", 0, |js, this, _| json_text(js, this, "$numberDecimal")), js("equals", "function(o){return numberDecimalsEqual(this,o)}")];
+pub static DEC_PROTO: &[Spec] = &[f("toString", 0, shown), f("tojson", 0, shown), f("toJSON", 0, |js, this, _| inside(js, this, DEC, "NumberDecimal method").and_then(|_| json_text(js, this, "$numberDecimal"))), js("equals", "function(o){return numberDecimalsEqual(this,o)}")];
 fn oid_text(js: &mut Js, this: Val) -> R<Val> {
     let b = inside(js, this, OID, "ObjectId method")?;
     js.str(&hex(&b))
@@ -853,7 +857,7 @@ fn oid_text(js: &mut Js, this: Val) -> R<Val> {
 pub static OID_PROTO: &[Spec] = &[
     f("toString", 0, shown),
     f("tojson", 0, shown),
-    f("toJSON", 0, |js, this, _| json_text(js, this, "$oid")),
+    f("toJSON", 0, |js, this, _| inside(js, this, OID, "ObjectId method").and_then(|_| json_text(js, this, "$oid"))),
     f("valueOf", 0, |js, this, _| oid_text(js, this)),
     getter("str", |js, this, _| oid_text(js, this)),
     w("isObjectId", What::Bool(true)),
