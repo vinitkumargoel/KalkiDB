@@ -191,7 +191,7 @@ fn create_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     let Some(r) = field(cx, "roles", ARRAY)? else { return missing(cx, "roles") };
     let roles = if first { role_names(&r, cx.db)? } else { roles_of(cx, "grantRole")?.unwrap_or_default() };
-    let limits = if first { get(cx.body, b"authenticationRestrictions").map(|e| auth::limits(cx.name, &e).and_then(|l| auth::ranges_valid(&l).map(|_| l))).transpose()? } else { limits(cx)? };
+    let limits = if first { get(cx.body, b"authenticationRestrictions").filter(|e| e.t != NULL).map(|e| auth::limits(cx.name, &e).and_then(|l| auth::ranges_valid(&l).map(|_| l))).transpose()? } else { limits(cx)? };
     if cx.db == "local" {
         return bad("Cannot create users in the local database");
     }
