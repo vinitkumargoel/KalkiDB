@@ -160,6 +160,7 @@ fn shape(m: &M, types: bool, o: &mut String) {
         },
         M::Expr(e) => write!(o, "expr({})", without_values(&format!("{e:?}"), types)),
         M::Where(_) => write!(o, "where"),
+        M::Span(p, c, _) => write!(o, "{:?}:in $expr {c:?}", p.s),
         M::Schema(s) => write!(o, "schema({})", without_values(&format!("{s:?}"), types)),
         M::Near(n) => write!(o, "{:?}:near {} {}", n.path.s, n.spherical, n.legacy),
         M::Path(p, x) => {

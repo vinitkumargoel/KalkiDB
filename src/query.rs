@@ -50,6 +50,9 @@ pub enum M {
     Not(Box<M>),
     Path(Path, P),
     Expr(Box<Ex>),
+    /// That a value compares so in an expression, where all types have one order and an array is one value. It only tells an index
+    /// without arrays where to look: every document meets it, and the $expr that it is from decides.
+    Span(Path, Cmp, V<'static>),
     Sample(f64),
     /// $text, answered through the collection's text index.
     Text(std::sync::Arc<Find>),
@@ -840,6 +843,7 @@ impl M {
             },
             M::Expr(e) => root.t == DOC && e.eval(&expr::Ctx::new(root.v)).is_ok_and(|v| expr::truthy(&v.el())),
             M::Sample(r) => expr::random() < *r,
+            M::Span(..) => true,
             M::Text(f) => root.t == DOC && f.score(root.v).is_some(),
             M::Part(p) => p.matches(root.v),
             // a schema follows no collation
@@ -891,7 +895,8 @@ impl M {
         // asked for each document
         match self {
             M::Expr(_) => return true,
-            M::Path(_, P::Cmp(..) | P::In(..)) => return false,
+            M::Path(_, P::Cmp(..) | P::In(..)) | M::Span(..) => return false,
+            M::Or(v) if matches!(v.first(), Some(M::Span(..))) => return false, // see either()
             _ => {}
         }
         self.any(&|m| matches!(m, M::Expr(_) | M::Where(_)))
@@ -1019,6 +1024,7 @@ impl M {
             M::Not(m) => M::Not(Box::new(m.renamed(f)?)),
             M::Path(p, x) => M::Path(Path::new(&f(&p.s)?), x.clone()),
             M::Expr(e) => M::Expr(Box::new(e.renamed(f)?)),
+            M::Span(p, c, v) => M::Span(Path::new(&f(&p.s)?), *c, v.clone()),
             _ => return None,
         })
     }
@@ -1040,7 +1046,7 @@ impl M {
     fn slow(&self) -> Option<bool> {
         let any = |v: &[M]| v.iter().try_fold(false, |any, m| Some(m.slow()? || any));
         match self {
-            M::True | M::False => Some(false),
+            M::True | M::False | M::Span(..) => Some(false),
             M::And(v) | M::Or(v) => Some(any(v)? || self.weight() > 16),
             M::Not(m) => m.slow(),
             M::Path(_, P::Regex(r, _)) => Some(!r.only_prefix),
@@ -1243,7 +1249,7 @@ impl M {
     pub fn may_fail(&self) -> bool {
         self.any(&|m| matches!(m, M::Expr(e) if !e.sure()) || matches!(m, M::Where(_)))
     }
-    /// Adds plain equalities that $expr parts imply, so that an index can find candidates.
+    /// Adds plain conditions that $expr parts imply, so that an index can find candidates.
     pub fn with_expr_hints(self) -> M {
         if !self.has_expr() {
             return self;
@@ -1284,6 +1290,23 @@ fn implied(e: &Ex, sure: bool) -> Option<M> {
             [Ex::Path(None, p), Ex::Const(c)] | [Ex::Const(c), Ex::Path(None, p)] if !p.is_empty() && plain(c) => Some(M::Path(whole(p), P::Cmp(Cmp::Eq, c.clone()))),
             _ => None,
         },
+        Ex::Compare(r, a) => {
+            let (p, c, back) = match &a[..] {
+                [Ex::Path(None, p), Ex::Const(c)] => (p, c, false),
+                [Ex::Const(c), Ex::Path(None, p)] => (p, c, true),
+                _ => return None,
+            };
+            let op = match (r, back) {
+                (Rel::Gt, false) | (Rel::Lt, true) => Cmp::Gt,
+                (Rel::Gte, false) | (Rel::Lte, true) => Cmp::Gte,
+                (Rel::Lt, false) | (Rel::Gt, true) => Cmp::Lt,
+                (Rel::Lte, false) | (Rel::Gte, true) => Cmp::Lte,
+                _ => return None,
+            };
+            // values whose keys are known to be in the order of the values
+            let known = matches!(c.t, I32 | I64 | DOUBLE | STR | OID | DATE | BOOL) && !(c.t == DOUBLE && c.el().as_f64().is_nan());
+            (!p.is_empty() && known).then(|| M::Span(whole(p), op, c.clone()))
+        }
         Ex::Call(f) if f.name() == "$in" => {
             let [Ex::Path(None, p), Ex::Const(c)] = &f.args[..] else { return None };
             if p.is_empty() || c.t != ARRAY {
@@ -1322,6 +1345,8 @@ fn either(all: impl Iterator<Item = Option<M>>, sure: bool) -> Option<M> {
             *v = all;
         }
     }
+    // these hold for every document, so where no index is used the others need not be tested
+    out.sort_by_key(|m| !matches!(m, M::Span(..)));
     match out.len() {
         0 | 1 => out.pop(),
         // of more, no plan is made
@@ -1350,6 +1375,7 @@ mod tests {
             M::Path(p, P::Elem(m)) => format!("{}{}", p.s, told(m)),
             M::Path(p, _) => p.s.clone(),
             M::Expr(_) => "$expr".into(),
+            M::Span(p, ..) => format!("<{}>", p.s),
             _ => "?".into(),
         }
     }
@@ -1448,7 +1474,11 @@ mod tests {
             (r#"{"$and":[{"$or":[{"$eq":["$a",{"$literal":1}]},{"$eq":["$a",{"$literal":null}]}]},{"$ne":["$a","$$REMOVE"]}]}"#.into(), "a $expr"),
             (format!(r#"{{"$or":[{},{},{}]}}"#, p("a", "1"), p("b", "1"), p("a", "2")), "[a b] $expr"),
             // each alternative must say something
-            (format!(r#"{{"$or":[{},{{"$gt":["$b",1]}}]}}"#, p("a", "1")), "$expr"),
+            (format!(r#"{{"$or":[{},{{"$ne":["$b",1]}}]}}"#, p("a", "1")), "$expr"),
+            // Prisma's gte with lt, and the page after a document in the order of two fields
+            (r#"{"$and":[{"$and":[{"$gte":["$a",{"$literal":1}]},{"$ne":["$a","$$REMOVE"]}]},{"$lt":["$a",{"$literal":2}]}]}"#.into(), "<a> <a> $expr"),
+            (r#"{"$or":[{"$and":[{"$eq":["$a",1]},{"$gte":["$b",2]}]},{"$and":[{"$gt":["$a",1]}]}]}"#.into(), "[<a> [a <b>]] $expr"),
+            (r#"{"$gt":["$a",null]}"#.into(), "$expr"),
             (format!(r#"{{"$or":[{},{{"$eq":["$b","$$REMOVE"]}}]}}"#, p("a", "1")), "$expr"),
             (format!(r#"{{"$or":[{},{{"$eq":["$b","$a"]}}]}}"#, p("a", "1")), "$expr"),
             // where a document can make it fail, the choice of indexes stays as it was

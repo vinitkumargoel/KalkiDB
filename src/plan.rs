@@ -173,12 +173,23 @@ fn bounds(p: &P, rule: Rule) -> Option<Vec<Iv>> {
         _ => return None,
     })
 }
-/// Index ranges for conditions that seldom narrow an index much: that a field is there, a rest after division, and that another
-/// condition isn't met.
+/// Index ranges for conditions that seldom narrow an index much, or cannot tell: that a field is there, a rest after division, that
+/// another condition isn't met, and what an expression compares.
 fn loose(m: &M, path: &str, i: &Index, arrays: bool) -> Option<Vec<Iv>> {
     match m {
         M::Path(p, P::Exists) if p.s == path => Some(others(vec![])),
         M::Path(p, P::Mod(..)) if p.s == path => Some(vec![Iv::class(10)]),
+        // the keys are the values then, but for a missing field, which has the key of null: both come before all that is asked for here
+        M::Span(p, c, v) if p.s == path && !arrays && !i.cut && (!worded(v) || collation::same(i.def.rule, collation::current())) => {
+            let (k, all) = (Iv::point(&v.el()).lo.0, others(vec![]).remove(0));
+            Some(vec![match c {
+                Cmp::Gt => Iv { lo: (k, false), hi: all.hi },
+                Cmp::Gte => Iv { lo: (k, true), hi: all.hi },
+                Cmp::Lt => Iv { lo: all.lo, hi: (k, false) },
+                Cmp::Lte => Iv { lo: all.lo, hi: (k, true) },
+                Cmp::Eq => return None,
+            }])
+        }
         M::Not(m) if !i.cut => {
             let (p, x) = alone(m)?;
             // the keys left out must be those of this very value
@@ -451,7 +462,7 @@ pub fn filter_fields(m: &M, out: &mut Vec<String>) -> bool {
             out.push(n.path.s.clone());
             false
         }
-        M::Expr(_) | M::Where(_) | M::Sample(_) | M::Schema(_) | M::Text(_) | M::Part(_) => false,
+        M::Expr(_) | M::Where(_) | M::Sample(_) | M::Schema(_) | M::Text(_) | M::Part(_) | M::Span(..) => false,
     }
 }
 
@@ -1534,7 +1545,7 @@ pub fn shown(i: &Index, filter: &M, key_doc: &[u8], skip: usize) -> Shown {
         match m {
             M::And(v) | M::Or(v) | M::Xor(v) => v.iter().for_each(|m| values(m, rule, out)),
             M::Not(m) | M::Path(_, P::Elem(m)) => values(m, rule, out),
-            M::Path(_, P::Cmp(_, v)) => add(v),
+            M::Path(_, P::Cmp(_, v)) | M::Span(_, _, v) => add(v),
             M::Path(_, P::In(v, r)) => {
                 v.iter().for_each(add);
                 r.iter().for_each(|r| begin(r, out));

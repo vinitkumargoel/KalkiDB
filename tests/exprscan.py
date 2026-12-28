@@ -207,6 +207,7 @@ L = lambda v: {"$literal": v}
 within = lambda f, vs: there(f, {"$or": [{"$eq": ["$" + f, L(v)]} for v in vs]})
 CHEAP = [("in on _id", within("_id", range(5, 15)), None, 0, 10), ("in on a field", within("slug", ["s1", "s2", "none"]), None, 0, 3), ("in with 3,000 values", within("_id", range(3000)), None, 0, 3000),
     ("OR of two fields", {"$or": [there("slug", {"$eq": ["$slug", L("s7")]}), there("_id", {"$eq": ["$_id", L(9)]})]}, None, 0, 2), ("null", there("gone", {"$eq": ["$gone", L(None)]}), None, 0, 40),
+    ("gte with lt", {"$and": [there("at", {"$gte": ["$at", L(9000)]}), there("at", {"$lt": ["$at", L(9050)]})]}, None, 0, 50), ("a page in the middle", {"$lte": ["$at", L(9000)]}, {"at": -1}, 10, 40),
     ("OR of many, by the order", {"$or": [there("few", {"$eq": ["$few", L(1)]}), there("gone", {"$eq": ["$gone", L(5)]})]}, {"at": -1}, 10, 200)]
 for name, e, sort, limit, most in CHEAP:
     k = looks(e, sort, limit)
