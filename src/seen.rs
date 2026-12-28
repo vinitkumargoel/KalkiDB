@@ -110,11 +110,11 @@ pub fn list_sessions(cx: &Cx, how: &[u8]) -> Vec<u8> {
     s.clean();
     let mut o = vec![];
     for (n, u) in s.users.iter().enumerate().filter(|x| all || mine(x.1)) {
-        let uid = [&[32, 0, 0, 0, 0][..], &txn::user_of(u.as_slice())].concat();
+        let uid = binary(0, &txn::user_of(u.as_slice()));
         for ((id, _), t) in s.last.iter().filter(|x| x.0.1 == n as u32) {
             let d = o.begin();
             let i = o.begin_el(DOC, b"_id");
-            o.raw(BIN, b"id", &[&[16, 0, 0, 0, 4][..], id].concat());
+            o.bin("id", 4, id);
             o.raw(BIN, b"uid", &uid);
             o.end(i);
             o.date("lastUse", *t);
@@ -157,7 +157,7 @@ fn mark(m: &M, h: &mut u64) {
     let mut add = |x: u64| *h = (*h ^ x).wrapping_mul(0x100_0000_01b3).rotate_left(23);
     match m {
         M::And(v) | M::Or(v) => {
-            add(v.len() as u64 | 1 << 40);
+            add(v.len() as u64 | if matches!(m, M::Or(_)) { 1 << 44 } else { 1 << 40 });
             v.iter().for_each(|m| mark(m, h));
         }
         M::Xor(v) => {
@@ -557,7 +557,7 @@ fn stage(e: &El, o: &mut Vec<u8>) {
 }
 /// Counts a query that just ran. What getMore gives later isn't counted.
 pub fn query(cx: &Cx, micros: i64) {
-    if !matches!(cx.name, "find" | "aggregate" | "count" | "distinct") || matches!(cx.db, "admin" | "config" | "local") || cx.body.len() > 16_000 {
+    if !matches!(cx.name, "find" | "aggregate" | "count" | "distinct") || crate::store::internal_db(cx.db) || cx.body.len() > 16_000 {
         return;
     }
     let k = kind_of(cx);

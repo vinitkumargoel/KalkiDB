@@ -172,7 +172,7 @@ fn current_op(e: &El, at: &At) -> Res<()> {
             "allUsers" if x.t != BOOL => return err(TYPE, format!("The 'allUsers' parameter of the $currentOp stage must be a boolean value, but found: {}", type_name(x.t))),
             "allUsers" => {}
             k @ ("idleConnections" | "idleSessions" | "localOps" | "truncateOps" | "idleCursors" | "targetAllNodes") => flag(&x, k)?,
-            k => return err(40415, format!("BSON field '$currentOp.{k}' is an unknown field.")),
+            k => return crate::err::unknown_field(&format!("$currentOp.{k}")),
         }
     }
     admin_only(NAME, at)?;
