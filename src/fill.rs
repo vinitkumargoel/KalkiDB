@@ -339,11 +339,12 @@ impl Coll {
         };
         let mut over = Ok(());
         std::thread::scope(|s| {
-            crew.send(s, || {
+            let sent = crew.send(s, || {
                 let _gone = Gone(&away);
                 crate::own::enter(own);
                 work(&mut || Ok(()));
             });
+            away.fetch_sub(beside - 1 - sent, SeqCst); // there was no thread for these
             let mut tick = || {
                 if over.is_ok() {
                     over = tick();

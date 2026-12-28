@@ -1648,7 +1648,7 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     fresh(Some(&c), &new)?;
     let mut mine = vec![];
     let mut build = || {
-        let mut all = vec![];
+        let (mut all, mut lacks) = (vec![], 0);
         for s in &specs {
             let new = Def::parse(s)?;
             if is_id_key(&new.key_doc) && !c.series {
@@ -1661,8 +1661,11 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             if too_deep(&new.to_doc()) {
                 return err(15, "the index specification is nested too deeply");
             }
-            if c.read().ready().count() + own + all.len() >= 64 && !c.read().ready().map(|i| compare(&i.def, &new)).collect::<Res<Vec<bool>>>()?.contains(&true) {
-                return err(67, format!("add index fails, too many indexes for {ns} key:{}", json(&El { t: DOC, key: b"", v: &new.key_doc })));
+            if !c.read().ready().map(|i| compare(&i.def, &new)).collect::<Res<Vec<bool>>>()?.contains(&true) {
+                if c.read().ready().count() + own + lacks >= 64 {
+                    return err(67, format!("add index fails, too many indexes for {ns} key:{}", json(&El { t: DOC, key: b"", v: &new.key_doc })));
+                }
+                lacks += 1;
             }
             all.push(new);
         }

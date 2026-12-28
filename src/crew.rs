@@ -34,7 +34,7 @@ impl Crew {
     pub fn helpers(&self) -> usize {
         self.0
     }
-    /// Has each helper do this once.
+    /// Has each helper do this once, and says how many there were threads for.
     pub fn send<'s>(&mut self, s: &'s Scope<'s, '_>, f: impl Fn() + Send + Copy + 's) -> usize {
         let one = || {
             let place = Place;
