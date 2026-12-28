@@ -136,7 +136,7 @@ fn far_off(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
         "dropDatabase" => r.drop_database(o),
         "createIndexes" => r.create_indexes(o),
         "dropIndexes" | "deleteIndexes" => r.drop_indexes(o),
-        "collMod" => r.everywhere(o, false),
+        "collMod" => r.everywhere(o, false, |_, _, _| Ok(())),
         "listIndexes" | "dataSize" | "planCacheListFilters" => r.at_seat(o),
         "validate" => r.validate(o),
         "collStats" | "collstats" => r.coll_stats(o),
@@ -2440,14 +2440,18 @@ impl<'a> R<'a, '_> {
         self.m.forget(&to);
         Ok(())
     }
-    /// Sends the command to every shard that has the collection. `raw`: and shows what each of them said.
-    fn everywhere(&mut self, o: &mut Vec<u8>, whole: bool) -> Res<()> {
+    /// Sends the command to every shard that has the collection. `raw`: and shows what each of them said. `check`: what a sharded
+    /// collection does not allow, looked at again whenever this router learns anew where the collection is.
+    fn everywhere(&mut self, o: &mut Vec<u8>, whole: bool, check: impl Fn(&Self, &Route, &Table) -> Res<()>) -> Res<()> {
         let ns = self.cx.ns()?;
         let makes = self.cx.name == "createIndexes";
         let d = repeat(self.m, &[&ns], true, || {
             let r = if makes { self.made(&ns)? } else { self.route(&ns)? };
             if r.home.is_none() {
                 return err(NS_NOT_FOUND, format!("ns does not exist: {ns}"));
+            }
+            if let Some(t) = r.sharded() {
+                check(self, &r, t)?;
             }
             if r.table.is_none() {
                 return Ok(vec![(r.seat().to_string(), self.one(r.seat(), self.body(&r, &[], |_| ()), false)?)]);
@@ -2498,8 +2502,8 @@ impl<'a> R<'a, '_> {
     fn create_indexes(&mut self, o: &mut Vec<u8>) -> Res<()> {
         let ns = self.cx.ns()?;
         have_db(self.m, &ns)?;
-        if let Some(t) = self.route(&ns)?.sharded() {
-            let (docs, _) = self.cx.docs("indexes")?;
+        self.everywhere(o, true, |me, _, t| {
+            let (docs, _) = me.cx.docs("indexes")?;
             for s in docs {
                 let k = opt_doc(s, "key");
                 if (opt_bool(s, "unique", false) || opt_bool(s, "prepareUnique", false)) && !cluster::prefixes(&t.key.doc, k) {
@@ -2507,21 +2511,23 @@ impl<'a> R<'a, '_> {
                     return err(67, format!("cannot create index with 'unique' or 'prepareUnique' option over {} with shard key pattern {}", j(k), j(&t.key.doc)));
                 }
             }
-        }
-        self.everywhere(o, true)
+            Ok(())
+        })
     }
     fn drop_indexes(&mut self, o: &mut Vec<u8>) -> Res<()> {
-        let ns = self.cx.ns()?;
-        let r = self.route(&ns)?;
-        if let Some(t) = r.sharded() {
+        self.everywhere(o, false, |me, r, t| {
             let bare = doc(|o| {
-                o.str("listIndexes", self.cx.arg.as_str().unwrap_or(""));
+                o.str("listIndexes", me.cx.arg.as_str().unwrap_or(""));
                 r.stamp(o);
-                put_common(o, self.cx.db);
+                put_common(o, me.cx.db);
             });
-            let list = self.one(t.owners()[0], bare, false).unwrap_or_default();
+            // to take a failure for an empty list would let anything pass
+            let list = match me.one(t.owners()[0], bare, false) {
+                Err(e) if e.code == NS_NOT_FOUND => vec![],
+                r => r?,
+            };
             let all: Vec<Vec<u8>> = get(opt_doc(&list, "cursor"), b"firstBatch").iter().flat_map(|a| a.items()).map(|e| e.v.to_vec()).collect();
-            let which = get(self.cx.body, b"index").unwrap_or(El::MISSING);
+            let which = get(me.cx.body, b"index").unwrap_or(El::MISSING);
             let named = |i: &[u8], e: &El| match e.t {
                 DOC => opt_doc(i, "key") == e.v,
                 _ => opt_str(i, "name") == e.as_str(),
@@ -2532,8 +2538,8 @@ impl<'a> R<'a, '_> {
             if which.as_str() != Some("*") && !only_id && all.iter().filter(serves).any(|i| goes(i)) && !all.iter().filter(serves).any(|i| !goes(i)) {
                 return err(370, "Cannot drop the only compatible index for this collection's shard key");
             }
-        }
-        self.everywhere(o, false)
+            Ok(())
+        })
     }
     fn list_collections(&mut self, o: &mut Vec<u8>) -> Res<()> {
         let db = self.cx.db.to_string();
