@@ -20,6 +20,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/bugs/` | programs that each show a bug that was fixed: `python3 tests/bugs/run.py <server binary>` (a debug build with `--features tiny-segments`) runs them all. `text_language_switch` needs an ordinary build, and is skipped on the other |
 | `packages/*/test*` | the packages for Python (`pytest packages/python`), Node.js (`npm test`) and Rust (`cargo test --workspace`) |
 | `tests/fuzz.py` | sends damaged messages |
+| `tests/ahead.py` | clients that send many messages without waiting for replies, plain, encrypted, compressed and through a router: every reply must come, in order, and be the right one, also when documents, flushes and threads have to be waited for (`fail.c`) |
 | `tests/distinct.py` | `distinct` answered from an index must give the values of the documents, with writes in between |
 | `tests/dropped.py` | a collection is dropped again and again while others change and index it: every command must end |
 | `tests/tls.py` | encrypted connections, large messages, slow and broken clients, certificate sign-in, also for the dashboard |

@@ -1,4 +1,4 @@
-// Preloaded into the server by disk.py, faults.py, catalog.py and repair.py: makes one kind of system call fail. FAIL=<call>:<which one>:<errno>:<how many>.
+// Preloaded into the server by ahead.py, disk.py, faults.py, catalog.py and repair.py: makes one kind of system call fail. FAIL=<call>:<which one>:<errno>:<how many>.
 // Build: cc -shared -fPIC -O2 -o fail.so fail.c -ldl
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -60,4 +60,11 @@ int ftruncate64(int fd, off_t n) { return fails("ftruncate") ? -1 : REAL(int (*)
 void *mmap(void *at, size_t n, int prot, int flags, int fd, off_t off) {
     if (at && fails("mmap")) return MAP_FAILED; // only maps laid over the log's own reservation
     return REAL(void *(*)(void *, size_t, int, int, int, off_t), "mmap")(at, n, prot, flags, fd, off);
+}
+// COLD=<n>: every n-th time the server asks whether some bytes of a file are in memory, the first page is not, for ahead.py.
+int mincore(void *at, size_t n, unsigned char *v) {
+    static atomic_long asked;
+    int r = REAL(int (*)(void *, size_t, unsigned char *), "mincore")(at, n, v);
+    if (!r && getenv("COLD") && atomic_fetch_add(&asked, 1) % atoi(getenv("COLD")) == 0) v[0] &= ~1;
+    return r;
 }
