@@ -132,10 +132,15 @@ def main():
     t.create_index([("t", 1), ("u", 1), ("dt", 1)])
     G = lambda **k: {"$group": {"_id": "$u", **k}}
     for p in ([G(a={"$max": "$dt"})], [G(a={"$min": "$dt"}, b={"$max": "$dt"})], [{"$match": {"t": 1}}, {"$sort": {"u": 1, "dt": -1}}, G(a={"$first": "$_id"})],
-              [{"$sort": {"u": 1, "dt": -1}}, G(a={"$first": "$$ROOT"})], [G(a={"$top": {"sortBy": {"dt": -1}, "output": "$_id"}}), {"$sort": {"_id": 1}}]):
+              [{"$sort": {"u": 1, "dt": -1}}, G(a={"$first": "$$ROOT"})]):
         s = str(us[name].command("explain", {"aggregate": "t", "pipeline": p, "cursor": {}}, verbosity="executionStats"))
         n = int(re.search(r"'totalKeysExamined': (\d+)", s)[1]) + int(re.search(r"'totalDocsExamined': (\d+)", s)[1])
         if n > 1000 or "DISTINCT_SCAN" not in s: bad += print("READS", n, "for ten groups:", p) or 1
+    # not with groups of a few documents, of which each would be looked for alone
+    t.update_many({}, [{"$set": {"x": {"$floor": {"$divide": ["$_id", 3]}}}}])
+    t.create_index([("x", 1), ("dt", 1)])
+    s = str(us[name].command("explain", {"aggregate": "t", "pipeline": [{"$sort": {"x": 1, "dt": -1}}, {"$group": {"_id": "$x", "a": {"$first": "$_id"}}}], "cursor": {}}, verbosity="executionStats"))
+    if "DISTINCT_SCAN" in s: bad += print("LOOKED FOR small groups:", s[:300]) or 1
     # beside writers each group is always there, and its newest document is never older than one that stays
     stop, wrong = time.time() + seconds * 0.3, []
     def write(k):

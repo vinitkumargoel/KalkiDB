@@ -22,11 +22,9 @@ pub struct Newest {
     hi: Vec<u8>,
     /// How many of the index's fields tell the groups apart.
     fields: usize,
-    /// Groups of a few documents, and longer ones. With mostly those there is little to win, and a scan reads their documents faster.
+    /// Groups of a few documents, and longer ones. With mostly those there is little to win, and it could take longer.
     short: u32,
     long: u32,
-    /// How often a document had to come from the disk. They come one by one here, and many at once in a scan.
-    waits: u32,
     ahead: usize,
     tries: u8,
     access: Access,
@@ -66,16 +64,16 @@ impl Newest {
                 continue;
             }
             let access = Access::Index { name: i.def.name.clone(), ranges: vec![(lo.clone(), hi.clone())], skip: 0, back: false, dedup: false, covered: false, on_key: None, seek: None, key_doc: i.def.key_doc.clone() };
-            return Ok(Some(Newest { name: i.def.name.clone(), born: i.born, next: lo.clone(), lo, hi, fields: all.len() + 1, short: 0, long: 0, waits: 0, ahead: 4, tries: 0, access }));
+            return Ok(Some(Newest { name: i.def.name.clone(), born: i.born, next: lo.clone(), lo, hi, fields: all.len() + 1, short: 0, long: 0, ahead: 4, tries: 0, access }));
         }
         Ok(None)
     }
     /// Adds the documents of some more groups to `out`. False: those were the last. None: what has been written since keeps the
     /// index from telling, so all has to be done in another way.
     pub fn more(&mut self, db: &Db, c: &Coll, q: &Query, run: &mut Run, out: &mut Vec<u8>) -> Res<Option<bool>> {
-        /// So many keys of a group are gone through one by one, which is faster than looking for its end.
-        const FEW: usize = 8;
-        const WAITS: u32 = 256;
+        // So many keys of a group are gone through one by one, which is faster than looking for its end. From a disk the documents come
+        // one by one, where the other way asks for many at once: then a group has to be longer to be worth it.
+        let few_are = if db.log.is_cold() { 64 } else { 8 };
         let (looked, start) = (run.keys + run.docs, out.len());
         let d = c.look()?;
         let Some(i) = d.ready().find(|i| i.born == self.born) else { return Ok(None) };
@@ -94,16 +92,16 @@ impl Newest {
             let Some(n) = i.first_fields(&key, self.fields) else { return Ok(None) };
             last.clone_from(&key);
             let (mut p, mut few, mut next) = (t.next(at), 0, vec![]);
-            while few < FEW && t.read(p, &mut next) && next.starts_with(&key[..n]) && next < self.hi {
+            while few < few_are && t.read(p, &mut next) && next.starts_with(&key[..n]) && next < self.hi {
                 std::mem::swap(&mut last, &mut next);
                 (p, few) = (t.next(p), few + 1);
             }
             run.keys += few as u64;
-            *(if few < FEW { &mut self.short } else { &mut self.long }) += 1;
+            *(if few < few_are { &mut self.short } else { &mut self.long }) += 1;
             if self.short > 64 + self.long {
                 return Ok(None);
             }
-            if few == FEW {
+            if few == few_are {
                 t.read(t.seek_back(&plan::after(&key[..n]).min(self.hi.clone())), &mut last);
             }
             if few > 0 {
@@ -112,10 +110,6 @@ impl Newest {
             }
             let rid = t.rid_at(at);
             if Scan::lacks(&mut self.ahead, &mut self.tries, &d, &db.log, [rid].into_iter(), run) {
-                self.waits += 1;
-                if self.waits > WAITS {
-                    return Ok(None);
-                }
                 break;
             }
             run.docs += 1;
