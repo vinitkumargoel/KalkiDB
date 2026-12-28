@@ -2,6 +2,7 @@
 use crate::bson::*;
 use crate::date;
 use crate::expr;
+use crate::hash::{hex, md5};
 use crate::js::{to_bson, value_of};
 use crate::js_lib::*;
 use crate::js_num;
@@ -55,7 +56,7 @@ fn date(js: &mut Js, t: f64) -> R<Val> {
     Ok(Obj(js.make(Kind::Date(clip(t)), p)?))
 }
 fn now() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64)
+    crate::exec::now_ms() as f64
 }
 fn year(y: f64) -> f64 {
     let y = y.trunc();
@@ -534,9 +535,6 @@ pub fn shell_text(js: &mut Js, v: Val) -> R<String> {
         _ => "[object Object]".into(),
     })
 }
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
 fn unhex(s: &str) -> Option<Vec<u8>> {
     if s.len() % 2 > 0 || !s.bytes().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -641,10 +639,7 @@ pub fn new_oid(js: &mut Js, _: Val, a: &Args) -> R<Val> {
     js.mongo(OID, b, Class::ObjectId)
 }
 fn bin(js: &mut Js, sub: u8, d: &[u8]) -> R<Val> {
-    let mut b = (d.len() as u32).to_le_bytes().to_vec();
-    b.push(sub);
-    b.extend_from_slice(d);
-    js.mongo(BIN, b.into(), Class::BinData)
+    js.mongo(BIN, binary(sub, d).into(), Class::BinData)
 }
 pub fn new_bin(js: &mut Js, _: Val, a: &Args) -> R<Val> {
     if a.1 != 2 {
@@ -663,10 +658,7 @@ pub fn new_bin(js: &mut Js, _: Val, a: &Args) -> R<Val> {
 }
 pub fn uuid(js: &mut Js, _: Val, a: &Args) -> R<Val> {
     if a.1 == 0 {
-        let mut b = random_bytes::<16>();
-        b[6] = b[6] & 15 | 0x40;
-        b[8] = b[8] & 63 | 0x80;
-        return bin(js, 4, &b);
+        return bin(js, 4, &new_uuid());
     }
     let s = js.display(a.at(js, 0))?;
     match unhex(&s.replace('-', "")).filter(|b| b.len() == 16) {
@@ -711,35 +703,6 @@ pub fn hex_md5(js: &mut Js, _: Val, a: &Args) -> R<Val> {
     };
     js.work(s.len() / 4)?;
     js.str(&hex(&md5(s.as_bytes())))
-}
-pub fn md5(p: &[u8]) -> [u8; 16] {
-    const S: [[u32; 4]; 4] = [[7, 12, 17, 22], [5, 9, 14, 20], [4, 11, 16, 23], [6, 10, 15, 21]];
-    let mut h = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476];
-    let mut m = p.to_vec();
-    m.push(0x80);
-    m.resize((m.len() + 8).next_multiple_of(64) - 8, 0);
-    m.extend_from_slice(&(p.len() as u64 * 8).to_le_bytes());
-    for c in m.chunks(64) {
-        let [mut a, mut b, mut c2, mut d] = h;
-        for i in 0..64 {
-            let (f, g) = match i / 16 {
-                0 => (b & c2 | !b & d, i),
-                1 => (d & b | !d & c2, (5 * i + 1) % 16),
-                2 => (b ^ c2 ^ d, (3 * i + 5) % 16),
-                _ => (c2 ^ (b | !d), 7 * i % 16),
-            };
-            let k = (((i + 1) as f64).sin().abs() * 4294967296.0) as u32;
-            let x = a.wrapping_add(f).wrapping_add(k).wrapping_add(rd32(&c[g * 4..]));
-            (a, d, c2) = (d, c2, b);
-            b = b.wrapping_add(x.rotate_left(S[i / 16][i % 4]));
-        }
-        for (x, y) in h.iter_mut().zip([a, b, c2, d]) {
-            *x = x.wrapping_add(y);
-        }
-    }
-    let mut o = [0; 16];
-    h.iter().enumerate().for_each(|(i, x)| o[i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes()));
-    o
 }
 pub fn new_ts(js: &mut Js, _: Val, a: &Args) -> R<Val> {
     let mut v = [0u32; 2];
