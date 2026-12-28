@@ -499,7 +499,9 @@ fn roles_info(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     match &who {
         Who::All(_) => cx.need(On::Db(cx.db), "viewRole")?,
         Who::These(list) => {
-            let held = rights::closure(&*cx.srv.db.catalog()?, &cx.roles()?);
+            // the roles first: finding them reads the catalog too, and a second read would queue behind a waiting writer
+            let held = cx.roles()?;
+            let held = rights::closure(&*cx.srv.db.catalog()?, &held);
             for n in list.iter().filter(|n| !held.contains(n)) {
                 cx.need(On::Db(&n.1), "viewRole")?;
             }
