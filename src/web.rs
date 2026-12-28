@@ -5,6 +5,7 @@ use crate::auth::{self, Check};
 use crate::bson::*;
 use crate::cmd::{Cx, MAX_MSG, MAX_STRANGER, Outcome, Server, Session, Who, handle};
 use crate::err::*;
+use crate::member::Owed;
 use crate::rights::On;
 use crate::store::User;
 use crate::tls::Secure;
@@ -745,27 +746,46 @@ pub fn run(srv: &Server, sess: &mut Session, stats: &status::Stats, body: &[u8])
             Outcome::Offload | Outcome::Packs(..) | Outcome::Close => return None,
         };
         // nobody may hear of a write before it is safe
-        srv.db.log.push();
-        if lsn > srv.db.log.synced() {
-            let start = Instant::now();
-            srv.db.log.sync();
-            waits::waited(waits::Why::Disk, start, waits::tail().as_ref(), owes.is_none());
-        }
-        if let (Some(w), Some(r)) = (owes, &srv.repl) {
-            let done = loop {
-                match r.settled(srv, &w) {
-                    Some(r) => break r,
-                    None if w.until.is_some_and(|t| t <= Instant::now()) || srv.quit.load(Acquire) => break err(64, "waiting for replication timed out"),
-                    None => std::thread::sleep(Duration::from_millis(5)),
-                }
-            };
-            waits::waited(waits::Why::Members, w.since, w.tail.as_ref(), true);
-            if let Err(e) = done {
-                w.fail(&e, &mut o);
-            }
+        if let (Err(e), Some(w)) = (safe(srv, lsn, owes.as_deref()), &owes) {
+            w.fail(&e, &mut o);
         }
         return Some(o.split_off(HEAD));
     }
+}
+/// Waits until what has been written so far is on the disk, and on as many members as is owed.
+fn safe(srv: &Server, lsn: u64, owes: Option<&Owed>) -> Res<()> {
+    srv.db.log.push();
+    if lsn > srv.db.log.synced() {
+        let start = Instant::now();
+        srv.db.log.sync();
+        waits::waited(waits::Why::Disk, start, waits::tail().as_ref(), owes.is_none());
+    }
+    let (Some(w), Some(r)) = (owes, &srv.repl) else { return Ok(()) };
+    let done = loop {
+        match r.settled(srv, w) {
+            Some(r) => break r,
+            None if w.until.is_some_and(|t| t <= Instant::now()) || srv.quit.load(Acquire) => break err(64, "waiting for replication timed out"),
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    };
+    waits::waited(waits::Why::Members, w.since, w.tail.as_ref(), true);
+    done
+}
+/// Makes several writes, which asked for w: 1, as safe at once as each would be that says nothing about it. `term`: from before the
+/// first of them. If this member has not been the primary all the time since, some of them may have been undone.
+pub fn confirm(srv: &Server, term: i64) -> Res<()> {
+    let Some(r) = &srv.repl else { return Ok(()) };
+    let concern = crate::state::usual().unwrap_or_else(|| r.usual());
+    let now = srv.db.log.written();
+    if !r.several() {
+        return safe(srv, if concern.j || concern.majority() { now } else { 0 }, None);
+    }
+    let until = (concern.most > 0).then(|| Instant::now() + Duration::from_millis(concern.most as u64));
+    let lsn = if concern.j && !concern.majority() { now } else { 0 };
+    let w = Owed { ts: srv.db.log.last().ts, term, concern, until, at: 0, doc: 0, whole: false, retry: false, since: Instant::now(), tail: None };
+    srv.db.log.ask_sync(now);
+    safe(srv, lsn, Some(&w))?;
+    if r.term() != term { err(189, "Another member was the primary in between") } else { Ok(()) }
 }
 /// Makes the first user, who may do everything.
 pub fn make_root(srv: &Server, name: &str, pw: &str) -> Res<()> {

@@ -67,6 +67,7 @@ An update or delete needs a filter that isn't empty, never adds a document, and 
 asked for, who approved it, and each document before and after, field by field. **Download** gives all of that as a JSON file. It also lists who made, changed or stopped an agent.
 
 - **It is written down first.** A change that can't be written down isn't made. If the server stops in the middle of one, the change is marked *Interrupted*, is not taken up again, and the documents that it may have changed stand there as they were before.
+  The same holds when a replica set loses its primary in the middle. Up to 50 changes are confirmed together, and an entry says what a document is after its change once that is confirmed.
 - **Nobody can edit it through the database,** `root` included. It is in `admin.agentWrites` and `admin.agentChanges`, which only the server itself writes to. Reading them takes the right to see users besides the right to read them.
 - Somebody who can write to the server's files, or start it without `--auth`, can still change it. If you need proof against that, copy the collections to another place regularly.
 - It is kept for a year. `--agentHistory 30` keeps 30 days, and 0 everything. Set the same on all members of a replica set. Its size is about twice that of the documents that were changed.

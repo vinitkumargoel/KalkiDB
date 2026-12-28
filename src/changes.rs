@@ -597,6 +597,45 @@ fn count(srv: &Server, db: &str, coll: &str, filter: &[u8]) -> Res<i64> {
     )?;
     Ok(opt_int(&r, "n", 0))
 }
+/// Documents that have been changed since the trail was last told.
+#[derive(Default)]
+struct Batch {
+    /// The term in which this member, as the primary, changes them.
+    term: i64,
+    done: i64,
+    /// Entries of the trail, and what their documents are now.
+    after: Vec<(i64, Vec<u8>)>,
+    size: usize,
+    /// Entries whose documents have not been changed.
+    not: Vec<i64>,
+}
+/// Waits until these changes are safe, and only then says in the trail that they were made.
+fn keep(srv: &Server, id: &str, b: &mut Batch, m: &mut Made) -> Res<()> {
+    let b = std::mem::replace(b, Batch { term: b.term, ..Batch::default() });
+    if b.done > 0 {
+        crate::web::confirm(srv, b.term).map_err(|e| Err { msg: format!("{}, so {} more document(s) may have been changed", e.msg, b.done), ..e })?;
+        m.done += b.done;
+    }
+    let mut r = Ok(vec![]);
+    if !b.after.is_empty() {
+        let each = b.after.iter().map(|(n, d)| {
+            doc(|o| {
+                o.doc("q", &rows(id, |o| o.i64("n", *n)));
+                o.doc("u", &stage("$set", |o| o.doc("after", d)));
+            })
+        });
+        r = trail(srv, |o| {
+            o.str("update", CHANGES);
+            o.raw(ARRAY, b"updates", &array(each));
+            o.bool("ordered", false);
+        });
+    }
+    if !b.not.is_empty() {
+        let these = V::array(b.not.iter().map(|n| V::i64(*n)));
+        remove(srv, CHANGES, &rows(id, |o| o.doc("n", &doc(|o| o.raw(ARRAY, b"$in", &these.b)))))?;
+    }
+    r.map(|_| ())
+}
 /// Changes or deletes the documents that were found when the agent asked, as far as they still fit.
 fn alter(srv: &Server, sess: &mut Session, id: &str, db: &str, coll: &str, run: &[u8], until: Option<Instant>, m: &mut Made) -> Res<()> {
     let mut ids: std::collections::VecDeque<(V, u8)> = get(run, b"ids").map_or(Default::default(), |a| a.items().map(|i| (V::of(i).owned(), 0)).collect());
@@ -631,16 +670,17 @@ fn alter(srv: &Server, sess: &mut Session, id: &str, db: &str, coll: &str, run: 
             }
         }
         add(srv, CHANGES, now.iter().enumerate().map(|(i, d)| change(id, n + i as i64, Some(d), None)).collect())?;
+        let mut made = Batch { term: srv.repl.as_ref().map_or(0, |r| r.term()), ..Batch::default() };
+        // the documents that may have been changed, and what stopped it
+        let (mut tried, mut stop) = (0, None);
         for (i, d) in now.iter().enumerate() {
             let at = n + i as i64;
-            let row = || rows(id, |o| o.i64("n", at));
-            let rest = || rows(id, |o| o.doc("n", &doc(|o| o.i64("$gte", at))));
             let me = get(d, b"_id").unwrap_or(El::MISSING);
             if until.is_some_and(|t| Instant::now() >= t) {
-                remove(srv, CHANGES, &rest())?;
-                return bad("The time for this call was over");
+                stop = Some(Err { code: BAD_VALUE, msg: "The time for this call was over".into(), extra: vec![] });
+                break;
             }
-            // only if it is still what the trail says it was
+            // only if it is still what the trail says it was. All of them are waited for together, by `keep`.
             let r = ask(
                 srv,
                 sess,
@@ -661,38 +701,55 @@ fn alter(srv: &Server, sess: &mut Session, id: &str, db: &str, coll: &str, run: 
                         }
                         None => o.bool("remove", true),
                     }
+                    o.doc("writeConcern", &doc(|o| o.i32("w", 1)));
                     o.str("$db", db);
                 }),
             );
-            let r = match r.and_then(|r| write_error(&r).map_or(Ok(r), Err)) {
+            let r = match r {
                 Ok(r) => r,
                 Err(e) => {
                     // (what may have happened all the same stays in the trail)
-                    remove(srv, CHANGES, &if matches!(e.code, 64 | TIMEOUT) { rows(id, |o| o.doc("n", &doc(|o| o.i64("$gt", at)))) } else { rest() })?;
-                    return Err(e);
+                    tried = i + matches!(e.code, 64 | TIMEOUT) as usize;
+                    stop = Some(e);
+                    break;
                 }
             };
+            tried = i + 1;
             match get(&r, b"value").filter(|v| v.t == DOC) {
                 // somebody else was faster
                 None => {
-                    remove(srv, CHANGES, &row())?;
+                    made.not.push(at);
                     match tries.iter().find(|x| x.0.el().same(&me)) {
                         Some((i, t)) if *t < 20 => ids.push_back((i.clone(), t + 1)),
                         _ => m.skipped += 1,
                     }
                 }
                 Some(v) if how.is_some() && v.v == &d[..] => {
-                    remove(srv, CHANGES, &row())?;
+                    made.not.push(at);
                     m.skipped += 1;
                 }
                 Some(v) => {
-                    m.done += 1;
+                    made.done += 1;
                     if how.is_some() {
-                        set(srv, CHANGES, &row(), |o| o.doc("after", v.v))?;
+                        made.size += v.v.len();
+                        made.after.push((at, v.v.to_vec()));
                     }
                 }
             }
+            stop = write_error(&r);
+            if stop.is_none() && made.size > MAX_DOC {
+                stop = keep(srv, id, &mut made, m).err();
+            }
+            if stop.is_some() {
+                break;
+            }
         }
+        let kept = keep(srv, id, &mut made, m);
+        if tried < now.len() {
+            remove(srv, CHANGES, &rows(id, |o| o.doc("n", &doc(|o| o.i64("$gte", n + tried as i64)))))?;
+        }
+        kept?;
+        stop.map_or(Ok(()), Err)?;
         n += now.len() as i64;
     }
     Ok(())

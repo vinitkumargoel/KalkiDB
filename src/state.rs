@@ -88,6 +88,11 @@ pub fn hold(on: bool) {
     set_use(HELD, on);
 }
 
+/// How far a write has to get that says nothing about it, if somebody has set that.
+pub fn usual() -> Option<Concern> {
+    own().state.concerns.read().unwrap().write.clone()
+}
+
 /// What there is to do before a command runs.
 pub fn start(cx: &mut Cx) -> Res<()> {
     if !in_use(!(FILTERS | READ)) {
@@ -100,8 +105,7 @@ pub fn start(cx: &mut Cx) -> Res<()> {
         }
         let inside = get(cx.body, b"autocommit").is_some() && !matches!(cx.name, "commitTransaction" | "abortTransaction");
         if !inside && cx.concern.as_ref().is_none_or(|c| c.from == IMPLICIT) {
-            let usual = own().state.concerns.read().unwrap().write.clone();
-            cx.concern = match (usual, cx.concern.take()) {
+            cx.concern = match (usual(), cx.concern.take()) {
                 (Some(d), Some(c)) if c.j || c.most != 0 => Some(Concern { w: d.w, from: CUSTOM, ..c }),
                 (d, c) => d.or(c),
             };
