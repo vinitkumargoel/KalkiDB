@@ -119,9 +119,10 @@ ONLY="fsync directory:6:5:1" python3 tests/sweep.py target/debug/kalkidb target/
 | Failing system calls, damaged files | 40 rounds each, nothing confirmed lost |
 | Limits, audit, attacks | no check failed |
 | Data of all older versions | read without a difference |
+| Killed, cut off, frozen, out of disk | all 126 tests of sets and clusters pass. In two of them a session's snapshot was refused once as too old after members restarted, as in the run below; nothing was lost |
 | Unit tests | 197 of 197 |
 
-Not repeated since: DocumentDB's tests, the sets and clusters under faults, and the grid of rights.
+Not repeated since: DocumentDB's tests and the grid of rights.
 
 ## The last full run
 
