@@ -53,6 +53,14 @@ impl N {
         }
     }
 }
+/// The character a node stands for, if it is one and case makes no difference to it. What runs of these say
+/// (`prefix`, `literal`) has to agree with the program, so both ask here.
+fn plain(n: &N) -> Option<char> {
+    match n {
+        N::Char(c, i) => (!*i || !uni::has_case(*c)).then_some(*c),
+        _ => None,
+    }
+}
 /// Tests of a position.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum At {
@@ -1460,7 +1468,7 @@ impl<'a> C<'a> {
                 let mut i = 0;
                 while i < v.len() {
                     // runs of plain characters become one instruction
-                    let text: String = v[i..].iter().map_while(|n| if let N::Char(c, i) = n { Some(*c).filter(|c| !*i || !uni::has_case(*c)) } else { None }).collect();
+                    let text: String = v[i..].iter().map_while(plain).collect();
                     match text.len() {
                         0 | 1 => {
                             self.emit(&v[i])?;
@@ -2503,7 +2511,7 @@ impl Regex {
         }
         let (mut prefix, mut literal, mut only_prefix, mut lead) = (None, None, false, None);
         if let N::Seq(v) = &n {
-            let text = |v: &[N]| v.iter().map_while(|n| if let N::Char(c, i) = n { Some(*c).filter(|c| !*i || !uni::has_case(*c)) } else { None }).collect::<String>();
+            let text = |v: &[N]| v.iter().map_while(plain).collect::<String>();
             if matches!(v.first(), Some(N::Is(At::Start))) {
                 prefix = Some(text(&v[1..])).filter(|s| !s.is_empty());
                 only_prefix = prefix.as_ref().is_some_and(|s| s.chars().count() + 1 == v.len()) && !not_empty;
