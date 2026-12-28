@@ -209,7 +209,7 @@ const NAMES: &[&str] = &[
     "$minKey", "$maxKey", "$undefined",
 ];
 /// Writes the value that extended JSON stands for, with its name.
-fn take(e: &El, o: &mut Vec<u8>) -> Res<()> {
+pub fn take(e: &El, o: &mut Vec<u8>) -> Res<()> {
     within(o)?;
     match e.t {
         NULL | BOOL | I32 | I64 | DOUBLE | STR => o.el(e),
