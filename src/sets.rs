@@ -154,7 +154,7 @@ fn read_equals(op: &'static Op, e: &El) -> Res<Ex> {
     }
     let wrong = args.iter().enumerate().find_map(|(i, x)| Some((i, x.constant()?.t)).filter(|x| x.1 != ARRAY));
     if let Some((i, t)) = wrong {
-        failed(Err { code: 5887502, msg: not_array(i, t), extra: vec![] });
+        failed(fault(5887502, not_array(i, t)));
         return Ok(Ex::Call(Box::new(Call::new(op, args))));
     }
     Ok(Call::new(op, args).fold())
@@ -189,7 +189,7 @@ fn read_subset(op: &'static Op, e: &El) -> Res<Ex> {
     if let (None, Some(x)) = (args[0].constant(), args[1].constant())
         && x.t != ARRAY
     {
-        failed(Err { code: 17311, msg: format!("both operands of $setIsSubset must be arrays. Second argument is of type: {}", type_name(x.t)), extra: vec![] });
+        failed(fault(17311, format!("both operands of $setIsSubset must be arrays. Second argument is of type: {}", type_name(x.t))));
         return Ok(Ex::Call(Box::new(Call::new(op, args))));
     }
     Ok(Call::new(op, args).fold())

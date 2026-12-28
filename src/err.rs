@@ -42,7 +42,7 @@ impl Err {
 }
 pub type Res<T> = Result<T, Err>;
 pub fn err<T>(code: i32, msg: impl Into<String>) -> Res<T> {
-    Err(Err { code, msg: msg.into(), extra: vec![] })
+    Err(fault(code, msg))
 }
 pub fn bad<T>(msg: impl Into<String>) -> Res<T> {
     err(BAD_VALUE, msg)

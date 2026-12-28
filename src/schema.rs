@@ -957,13 +957,6 @@ struct Part<'a> {
     path: &'a str,
     filter: Vec<u8>,
 }
-fn doc(f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
-    let mut o = vec![];
-    let at = o.begin();
-    f(&mut o);
-    o.end(at);
-    o
-}
 impl Part<'_> {
     fn holds(&self, d: &[u8]) -> bool {
         query::parse(&self.filter).is_ok_and(|m| m.matches(d))
@@ -1094,12 +1087,7 @@ fn specified(o: &mut Vec<u8>, p: &Part) {
 }
 fn failure(e: &Err, o: &mut Vec<u8>) {
     o.i32("code", e.code);
-    let name = code_name(e.code);
-    if name.is_empty() {
-        o.str("codeName", &format!("Location{}", e.code))
-    } else {
-        o.str("codeName", name)
-    }
+    o.str("codeName", &code_text(e.code));
     o.str("errmsg", &e.msg);
 }
 fn leaf(p: &Part, d: &[u8], fits: bool, o: &mut Vec<u8>) {

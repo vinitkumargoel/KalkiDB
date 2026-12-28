@@ -1,5 +1,6 @@
 //! Values as text: for $toString, for messages and for explain.
 use crate::bson::*;
+use crate::convert_bin::{put_hex, put_uuid};
 use crate::date_format::iso;
 use crate::dec::Dec;
 use std::fmt::Write as _;
@@ -114,7 +115,7 @@ pub fn to_string(e: &El) -> Option<String> {
         DOUBLE => fmt_f64(e.as_f64()),
         DEC => dec_string(e.v),
         BOOL => (e.v[0] != 0).to_string(),
-        OID => e.v.iter().map(|b| format!("{b:02x}")).collect(),
+        OID => crate::hash::hex(e.v),
         DATE => iso(e.millis(), "Z")?,
         _ => return None,
     })
@@ -210,12 +211,15 @@ fn write_json(e: &El, o: &mut String) {
             format!("/{}/{}", head(&e.v[..i]), head(&e.v[i + 1..e.v.len() - 1]))
         }
         BIN if e.v[4] == 4 && e.v.len() == 21 => {
-            let h: String = e.v[5..].iter().map(|b| format!("{b:02x}")).collect();
-            format!("UUID(\"{}-{}-{}-{}-{}\")", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+            let mut u = Vec::with_capacity(36);
+            put_uuid(e.v[5..].try_into().unwrap(), &mut u);
+            format!("UUID(\"{}\")", String::from_utf8_lossy(&u))
         }
         BIN => {
             let (n, dots) = if e.v.len() > 5 + 80 { (70, "...") } else { (80, "") };
-            format!("BinData({}, {}{dots})", e.v[4], e.v[5..].iter().take(n).map(|b| format!("{b:02X}")).collect::<String>())
+            let mut h = vec![];
+            put_hex(&e.v[5..e.v.len().min(5 + n)], b"0123456789ABCDEF", &mut h);
+            format!("BinData({}, {}{dots})", e.v[4], String::from_utf8_lossy(&h))
         }
         CODE => cut(e.str_bytes(), 79, 70),
         TS => format!("Timestamp({}, {})", rd64(e.v) >> 32, rd64(e.v) as u32),

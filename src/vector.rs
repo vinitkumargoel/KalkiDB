@@ -1,5 +1,6 @@
 //! How near two vectors are: $similarityCosine, $similarityDotProduct and $similarityEuclidean.
 use crate::bson::*;
+use crate::convert_bin::{FLOAT32, INT8, vector_parts};
 use crate::err::*;
 use crate::expr::{Ex, parse};
 use crate::ops::{Call, Op};
@@ -71,22 +72,11 @@ impl<'a> Vector<'a> {
         if e.t != BIN || e.v[4] != 9 {
             return Ok(None);
         }
-        let (kind, unused, b) = match &e.v[5..] {
-            [] => return Ok(Some(Vector::Nothing)),
-            [_] => return err(10506601, "binData length invalid"),
-            [kind, unused, b @ ..] => (*kind, *unused, b),
-        };
-        if !matches!(kind, 0x27 | 0x03 | 0x10) {
-            return err(10506600, "Invalid dType for provided BinData vector. Valid options are 0x10 for PACKED_BIT, 0x03 for INT8, or 0x27 for FLOAT32.");
-        }
-        if unused > if kind == 0x10 { 7 } else { 0 } {
-            return err(10506606, "Padding must be between 0 and 7 for PACKED_BIT vectors, or 0 otherwise");
-        }
+        let Some((kind, unused, b)) = vector_parts(&e.v[5..])? else { return Ok(Some(Vector::Nothing)) };
         Ok(Some(match kind {
-            0x27 if b.len() % 4 != 0 => return err(10506602, "BinData vector of type FLOAT32 has a length that is not a multiple of 4"),
-            0x27 => Vector::Floats(b),
-            0x03 => Vector::Bytes(b),
-            _ => Vector::Bits(b, (b.len() * 8).saturating_sub(unused as usize)),
+            FLOAT32 => Vector::Floats(b),
+            INT8 => Vector::Bytes(b),
+            _ => Vector::Bits(b, (b.len() * 8).saturating_sub(unused)),
         }))
     }
     fn len(&self) -> usize {
