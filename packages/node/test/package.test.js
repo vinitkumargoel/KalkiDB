@@ -7,10 +7,12 @@ const { mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, truncateSy
 const { execFileSync, spawnSync } = require("node:child_process");
 const { Worker } = require("node:worker_threads");
 const { setTimeout: sleep } = require("node:timers/promises");
+const { constants: { signals } } = require("node:os");
 const path = require("node:path");
 const { MongoClient, MongoServerError, MongoBulkWriteError, MongoAPIError, ObjectId, Long } = require("..");
 
 let dir, client, c;
+const theirs = new Set(readdirSync("/proc/self/task")); // the threads of Node.js itself
 beforeEach(async () => {
   dir = mkdtempSync("/tmp/kalkidb-node-");
   client = await MongoClient.connect(`${dir}/db`, { transactions: true });
@@ -373,6 +375,14 @@ test("a data file that cannot be read", async () => {
   writeFileSync(file, whole);
   await client.connect();
   assert.equal(await c.countDocuments(), 70);
+});
+
+test("threads that leave signals to the program still take those that they bring upon themselves", () => {
+  const masks = readdirSync("/proc/self/task").filter((id) => !theirs.has(id)).map((id) => BigInt("0x" + /^SigBlk:\s*(\w+)/m.exec(readFileSync(`/proc/self/task/${id}/status`, "latin1"))[1]));
+  const blocks = (mask, name) => ((mask >> BigInt(signals[name] - 1)) & 1n) === 1n;
+  const own = masks.filter((m) => blocks(m, "SIGTERM")); // the one that opened the database, at least
+  assert.ok(own.length > 0);
+  for (const m of own) assert.deepEqual(["SIGBUS", "SIGSEGV", "SIGILL", "SIGFPE"].filter((s) => blocks(m, s)), []);
 });
 
 test("errors when numbers stay objects", async () => {

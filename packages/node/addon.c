@@ -95,7 +95,10 @@ static void give(Job *j) {
   Line *l = &lines[waits(j)];
   j->next = NULL; *l->last = j; l->last = &j->next; waiting++;
   if (waiting > idle && l->running < l->most && threads < MOST_THREADS + MOST_WAITS) {
-    sigset_t all, was; sigfillset(&all); pthread_sigmask(SIG_SETMASK, &all, &was);
+    // Signals are the program's business, but not those that a thread brings upon itself: where SIGBUS is blocked, a data file that cannot be
+    // read ends the process, and the library never hears of it.
+    sigset_t most, was; sigfillset(&most); sigdelset(&most, SIGBUS); sigdelset(&most, SIGSEGV); sigdelset(&most, SIGILL); sigdelset(&most, SIGFPE);
+    pthread_sigmask(SIG_SETMASK, &most, &was);
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 512 << 10);
     pthread_t t; if (!pthread_create(&t, &a, worker, NULL)) threads++;
     pthread_attr_destroy(&a); pthread_sigmask(SIG_SETMASK, &was, NULL);
