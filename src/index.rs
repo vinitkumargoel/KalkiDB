@@ -626,7 +626,7 @@ mod tests {
     /// The paths stay sorted and single, whether they come a few or many at a time: they are searched.
     #[test]
     fn noted_paths_stay_sorted() {
-        let mut i = Index::new(crate::store::Data::default().id_def());
+        let mut i = Index::new(defs().remove(0));
         let mut all = std::collections::BTreeSet::new();
         for (from, n, step) in [(1, 100, 2), (0, 3, 2), (0, 150, 1), (0, 150, 1)] {
             let paths: Vec<Box<str>> = (0..n).map(|x| format!("p{:04}", from + x * step).into()).collect();
