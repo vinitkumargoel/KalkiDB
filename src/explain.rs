@@ -965,6 +965,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
         may(cx, db, coll, name, b)?;
     }
     cx.run.settings = state::settings_for(name, b, cx.db);
+    cx.run.explains = true;
     let start = std::time::Instant::now();
     let mut c = cx.srv.db.any(&ns)?;
     crate::cmd::collate(name, b, c.as_deref())?;

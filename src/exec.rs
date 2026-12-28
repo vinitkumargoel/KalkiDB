@@ -69,10 +69,12 @@ pub struct Run {
     pub cold: log::Want,
     /// The command may yet start over for what its search finds, and notes the index it used only when it will not.
     pub trying: bool,
+    /// An explain asks: the plan it shows is the one that the hint leads to.
+    pub explains: bool,
 }
 impl Default for Run {
     fn default() -> Run {
-        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, stored: None, spills: 0, on_disk: true, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None, reads: None, cold: vec![], trying: false }
+        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, stored: None, spills: 0, on_disk: true, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None, reads: None, cold: vec![], trying: false, explains: false }
     }
 }
 impl Run {
@@ -2211,10 +2213,22 @@ impl<'a> Target<'a> {
         }
     }
 }
+/// How many documents a query finds that asks for all of them. None: they have to be counted, as the index that its hint names may
+/// leave some out.
+pub fn whole(db: &Db, c: &Coll, q: &Query, run: &Run) -> Res<Option<i64>> {
+    if !matches!(q.filter, M::True) {
+        return Ok(None);
+    }
+    let Some(h) = &q.hint else { return total(db, c, run).map(Some) };
+    if run.view.is_some() || run.explains {
+        return Ok(None);
+    }
+    let d = c.look()?;
+    Ok(get(h, b"").is_some_and(|h| d.hint_holds_all(&h)).then_some(d.ids.count as i64))
+}
 pub fn count(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run) -> Res<i64> {
-    // the index a hint names may leave documents out
-    if matches!(q.filter, M::True) && q.hint.is_none() {
-        let n = (total(db, c, run)? - q.skip).max(0);
+    if let Some(n) = whole(db, c, &q, run)? {
+        let n = (n - q.skip).max(0);
         return Ok(if q.limit > 0 { n.min(q.limit) } else { n });
     }
     let mut n = 0;
