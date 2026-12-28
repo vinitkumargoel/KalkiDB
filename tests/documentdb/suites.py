@@ -30,13 +30,16 @@ def drivers(a, server, _, home):
     tests = "documentdb_tests/compatibility/tests"; paths = [f"{tests}/{x}" for x in a.path] or [tests]; out = f"{home}/results"; env = {**os.environ, "RECORD": out, "PYTHONPATH": f"{HERE}:{at}", "COLUMNS": "200"}
     for x in paths:
         if not os.path.exists(f"{at}/{x}"): sys.exit(f"there is no {at}/{x}")
+    aborted = {}
     def pytest(*more):
         c = [f"{venv}/bin/python", "-m", "pytest", "-c", "documentdb_tests/pytest.ini", "-p", "recorder", "-q", "-q", "--color=no", "--tb=short", "--timeout=60", "--connection-string", f"mongodb://127.0.0.1:{server.port}/?directConnection=true",
              "--engine-name", "mongodb", *(f"--ignore-glob=*/{s}" for s in SEARCH), *(["-k", a.only] if a.only else []), *more, *paths]
-        with open(f"{home}/log", "ab") as log: subprocess.run(c, cwd=at, env=env, stdout=log, stderr=log)
+        with open(f"{home}/log", "ab") as log: code = subprocess.run(c, cwd=at, env=env, stdout=log, stderr=log).returncode
+        # 1: some tests failed. 5: none chosen. Anything else: the run ended early, and what did not run is just missing
+        if code not in (0, 1, 5): aborted[f"pytest {' '.join(more)}"] = ("failed", f"pytest ended with exit code {code}:\n" + open(f"{home}/log", errors="replace").read()[-3000:])
     pytest("-n", str(a.jobs)); pytest("-p", "no:xdist", "-m", "no_parallel")   # some change settings of the whole server
     if not os.path.exists(out): sys.exit(open(f"{home}/log", errors="replace").read()[-3000:])
-    return {r["test"].removeprefix("compatibility/tests/"): (r["result"], r["text"]) for r in map(json.loads, open(out))}
+    return {**{r["test"].removeprefix("compatibility/tests/"): (r["result"], r["text"]) for r in map(json.loads, open(out))}, **aborted}
 
 def ferretdb(a, server, other, home):
     at = f"{source('ferretdb')}/integration"; built = f"{at}/.built"; os.makedirs(built, exist_ok=True); parts = [".", "admin", "aggregation", "auth", "cursor", "diag", "query", "session"]
@@ -55,11 +58,13 @@ def ferretdb(a, server, other, home):
                                cwd=f"{at}/{p}", capture_output=True, text=True, errors="replace")
             text, now = {}, None
             for l in (r.stdout + r.stderr).splitlines():
-                if m := re.match(r"\s*=== \w+\s+(\S+)", l): now = m[1]
+                if l.startswith("panic:"): out[f"{p}/{' '.join(s)}"] = ("failed", l)   # first: while a test runs it would pass for that test's log
+                elif m := re.match(r"\s*=== \w+\s+(\S+)", l): now = m[1]
                 elif m := re.match(r"\s*--- (PASS|FAIL|SKIP): (\S+)", l):
                     now = None; out[f"{p}/{m[2]}"] = ({"PASS": "passed", "FAIL": "failed", "SKIP": "skipped"}[m[1]], "\n".join(text.get(m[2], ())[-40:]))
                 elif now: text.setdefault(now, []).append(l.rstrip())
-                elif l.startswith("panic:"): out[f"{p}/{' '.join(s)}"] = ("failed", l)
+            # 1: some tests failed. Anything else: the binary died, and the tests that did not run are just missing
+            if r.returncode not in (0, 1): out.setdefault(f"{p}/{' '.join(s)}", ("failed", f"exit code {r.returncode}: " + (r.stdout + r.stderr)[-2000:]))
     threads = [threading.Thread(target=work) for _ in range(min(a.jobs, 3))]
     for t in threads: t.start()
     for t in threads: t.join()

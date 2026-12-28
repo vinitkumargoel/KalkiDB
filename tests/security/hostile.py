@@ -224,7 +224,6 @@ G["documents"] = {
     **{f"document length {n}": msg(b"\0" + struct.pack("<i", n) + D[4:]) for n in (0, 1, 4, 5, len(D) - 1, len(D) + 1, -1, 2**31 - 1, -2**31)},
     "no end": msg(b"\0" + D[:-1] + b"\1"), "an empty document": msg({}), "only a database": msg({"$db": "admin"}), "an end in the middle": msg(b"\0" + raw_doc(field(16, "ping", b"\1\0\0\0") + b"\0" + field(2, "$db", STR(b"admin\0")))),
 }
-LETTER = {"string": 2, "document": 3, "array": 4, "binary": 5, "code": 13, "symbol": 14, "scope": 15}
 VALUES = {
     "double": (1, struct.pack("<d", 1)), "not a number": (1, struct.pack("<d", float("nan"))), "text": (2, STR(b"x\0")), "document": (3, doc({"b": 1})), "array": (4, doc({"0": 1})), "binary": (5, struct.pack("<iB", 2, 0) + b"xy"), "undefined": (6, b""), "id": (7, bytes(12)),
     "boolean": (8, b"\1"), "date": (9, bytes(8)), "null": (10, b""), "regular expression": (11, b"x\0i\0"), "pointer": (12, STR(b"x\0") + bytes(12)), "code": (13, STR(b"x\0")), "symbol": (14, STR(b"x\0")),
@@ -328,7 +327,6 @@ COMMON = {"no $db": {"ping": 1}, "$db first": {"$db": "admin", "ping": 1}, "$db 
               "$configTime": [1, bson.Timestamp(1, 1)], "$topologyTime": [1], "coordinator": [True], "shardVersion": [1, {}], "databaseVersion": [1, {}], "allowImplicitCollectionCreation": [1, False], "helloOk": [True], "help": [True, 1], "nope": [1], "$nope": [1], "serialization_context": [1], "tracking_info": [1], "rawData": [True, 1], "mayBypassWriteBlocking": [True, 1], "$traceCtx": [1], "maxTimeMSOpOnly": [1, -1, "x"], "impersonatedUser": [1], "expectPrefix": [True],
               "databaseName": [1]}.items() for v in vs}}
 G["options of every command"] = {k: msg(v) for k, v in COMMON.items()}
-START = {"ismaster": 1, "$db": "admin"}
 G["first words"] = {f"hello with {k}: {str(v)[:60]}": msg({"hello": 1, k: v, "$db": "admin"}) for k, vs in {
     "client": [1, {}, {"driver": 1}, {"driver": {"name": "d", "version": "1"}, "os": {"type": "x"}}, {"driver": {"name": "d"}, "os": {"type": "x"}}, {"driver": {"name": "d", "version": "1"}, "os": {}}, {"application": {"name": "a" * 129}, "driver": {"name": "d", "version": "1"}, "os": {"type": "x"}}, {"application": 1, "driver": {"name": "d", "version": "1"}, "os": {"type": "x"}}, {"driver": {"name": "d" * 600, "version": "1"}, "os": {"type": "x"}}],
     "compression": [1, [], ["zlib"], ["nope"], [1], ["zlib"] * 1000, "zlib"], "saslSupportedMechs": [1, "x", "admin.x", ".", "admin.", ".x", "a" * 100_000], "speculativeAuthenticate": [1, {}, {"saslStart": 1}, {"saslStart": 1, "mechanism": "NOPE", "payload": b""}, {"saslStart": 1, "mechanism": "SCRAM-SHA-256", "payload": b"", "db": "admin"}, {"nope": 1}],
@@ -587,9 +585,7 @@ def memory(s):
 def boss(k):
     """Signs a connection in."""
     import wire
-    w = object.__new__(wire.Wire)
-    w.run, w.close = lambda cmd: k.ask(cmd["$db"], {a: b for a, b in cmd.items() if a != "$db"}), k.close
-    w.sign_in(*servers.ADMIN)
+    wire.sign_in(lambda cmd: k.ask(cmd["$db"], {a: b for a, b in cmd.items() if a != "$db"}), *servers.ADMIN)
 
 
 SIDES = ("ours", "real")
@@ -601,6 +597,7 @@ class Runner:
         self.pairs = {"": self.lab.pair("single"), ", not signed in": self.lab.pair("auth")}
         self.pool = {side: concurrent.futures.ThreadPoolExecutor(6) for side in SIDES}
         self.failed = self.count = 0
+        self.gone = []   # how our server ended, each time a batch killed it
         for pair in self.pairs.values():
             for s in (pair.ours, pair.real):
                 self.ready(s)
@@ -626,6 +623,9 @@ class Runner:
         if s.proc.poll() is None and probe(s.port, GOOD) == "ok, goes on":
             # silence may be mere slowness of a busy machine: once more, with time
             return [o if "silent" not in o or time.time() - start > 60 else probe(s.port, d, wait=1.5) for o, d in zip(out, data)] if sum("silent" in o for o in out) < 12 else out
+        # the run one by one below replaces what was seen: a crash that needs company or earlier messages would leave no trace
+        if side == "ours" and s.proc.poll() is not None:
+            self.gone.append(f"exit code {s.proc.poll()} after a batch of {len(data)} messages: {s.log(3)[-300:]}")
         for i, d in enumerate(data):
             if s.proc.poll() is not None:
                 s.start()
@@ -641,7 +641,11 @@ class Runner:
 
     def both(self, pair, data, end=False):
         with concurrent.futures.ThreadPoolExecutor(2) as two:
-            return list(two.map(lambda x: self.outcomes(x, getattr(pair, x), data, end), SIDES))
+            out = list(two.map(lambda x: self.outcomes(x, getattr(pair, x), data, end), SIDES))
+        for how in self.gone:   # here, not in the threads, which would mix their lines
+            self.report("the server lives through a batch", False, how)
+        self.gone = []
+        return out
 
     def group(self, title, suffix, probes):
         names = [n for n in probes if self.args.only in f"{title}: {n}{suffix}"]

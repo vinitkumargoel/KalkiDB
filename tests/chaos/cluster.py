@@ -36,6 +36,13 @@ def free_port():
 free_port.given = set()
 
 
+def remove_chain():
+    """Takes this run's chain out of both tables, as far as it is there."""
+    for table in ("mangle", "filter"):
+        for a in (["-D", "OUTPUT", "-j", CHAIN], ["-F", CHAIN], ["-X", CHAIN]):
+            sh("iptables", "-w", "-t", table, *a, ok=True)
+
+
 class Net:
     """Cuts links between servers. A connection is marked by who opened it and to whom, so both of its directions can be told apart."""
 
@@ -81,10 +88,7 @@ class Net:
 
     def stop(self):
         if self.on:
-            for table in ("mangle", "filter"):
-                sh("iptables", "-w", "-t", table, "-D", "OUTPUT", "-j", CHAIN, ok=True)
-                sh("iptables", "-w", "-t", table, "-F", CHAIN, ok=True)
-                sh("iptables", "-w", "-t", table, "-X", CHAIN, ok=True)
+            remove_chain()
             self.on = False
 
 
@@ -237,11 +241,7 @@ class Server:
 
     def raw(self, cmd, db="admin"):
         """Sends a command exactly as given: a driver puts its own session into it. An error is an answer here, a lost connection raises Lost."""
-        w = Wire(self.port, self.user, timeout=20)
-        try:
-            return w.run({**cmd, "$db": db})
-        finally:
-            w.close()
+        return self.stranger(cmd, db, self.user)
 
     def signal(self, s):
         if self.up:
@@ -540,9 +540,7 @@ def clean():
         s.signal(signal.SIGKILL)
         if s.process:
             s.process.wait()
-    for t in ("mangle", "filter"):
-        for a in (["-D", "OUTPUT", "-j", CHAIN], ["-F", CHAIN], ["-X", CHAIN]):
-            sh("iptables", "-w", "-t", t, *a, ok=True)
+    remove_chain()
     for m in list(_mounts):
         sh("umount", "-l", m, ok=True)
     if os.environ.get("KEEP"):

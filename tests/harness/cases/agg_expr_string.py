@@ -13,7 +13,7 @@ for op in ("$strLenBytes", "$strLenCP", "$toLower", "$toUpper"): add(sweep(op), 
 for op in ("$concat", "$split", "$strcasecmp"):
     add(pairs(op), sweep(op, lambda x: {op: ["abc", x]}, "after a text"), sweep(op, lambda x: {op: [x, "b"]}, "before a text"), contexts(op, {op: ["$s", "l"]}, FEW))
 add(exprs("$concat", "none, one and many", S, [{"$concat": x} for x in ([], ["$s"], "$s", ["$s", "-", "$s"], ["$s", "$n"], ["$n"], ["$none", "$s"], ["a", "b", "$s", "c", "d"], [{"$concat": ["$s", "1"]}, "2"], ["$s"] * 20)]),
-    exprs("$split", "separators", S, [{"$split": ["$s", x]} for x in ("l", " ", "aa", "a", "xyz", ".", "\0", "è", "é", "日", "😀", "\n", "Hello World", "$e" and "b")] + [{"$split": ["$n", "a"]}, {"$split": ["$none", "a"]}, {"$split": ["a", "$n"]}, {"$split": ["a-b-", "-"]}, {"$split": ["-", "-"]}, {"$split": ["--a", "-"]}]),
+    exprs("$split", "separators", S, [{"$split": ["$s", x]} for x in ("l", " ", "aa", "a", "xyz", ".", "\0", "è", "é", "日", "😀", "\n", "Hello World", "b")] + [{"$split": ["$n", "a"]}, {"$split": ["$none", "a"]}, {"$split": ["a", "$n"]}, {"$split": ["a-b-", "-"]}, {"$split": ["-", "-"]}, {"$split": ["--a", "-"]}]),
     refused("$split", "an empty separator", S, [{"$split": ["$s", ""]}, {"$split": ["$s", "$e"]}]),
     [case(EXPR, "$split", "by a regular expression", {"c": S}, [maybe(project({"$split": ["$s", x]})) for x in (Re("[ o]"), Re("l+"), Re("(l)(l)?"), Re("L", "i"), Re("\\s+"), Re(""), Re("^H"), Re("x*"), Re("(a)|(b)"), Re("\\R"), Re("[^a-z]+", "i"), Re("(?<=l)"), Re("."), Re("nothing"))], state=False)],
     exprs("$strcasecmp", "texts with each other", S, [{"$strcasecmp": ["$s", t]} for t in TEXTS + ["hello world", "CRÈME BRÛLÉE", "abc ABC", "a.B"]]))

@@ -4,16 +4,10 @@ import uuid
 from bson import Binary, Int64, SON, Timestamp
 from bson.code import Code
 from bson.decimal128 import Decimal128
-from cases._make import maker, no
+from cases._make import agg, modules, no
 from lib import Ref
 
-LISTS = []
-
-
-def area(name, **always):
-    cases, case, table = maker(name, **always)
-    LISTS.append(cases)
-    return case, table
+LISTS, area = modules()
 
 
 write, writes = area("Reading and writing")
@@ -26,21 +20,17 @@ SEE = {"find": "c", "sort": {"_id": 1}}
 DAY = datetime.datetime(2024, 5, 1)
 
 
-def upd(u, q=None, c="c", **more):
+def upd(u, q=None, coll="c", **more):
     top = {k: more.pop(k) for k in ("let", "bypassEmptyTsReplacement", "bypassDocumentValidation", "stmtIds", "ordered") if k in more}
-    return {"update": c, "updates": [{"q": {} if q is None else q, "u": u, **more}], **top}
-
-
-def agg(*pipeline, on="c", **more):
-    return {"aggregate": on, "pipeline": list(pipeline), "cursor": {}, **more}
+    return {"update": coll, "updates": [{"q": {} if q is None else q, "u": u, **more}], **top}
 
 
 def bulk(*ops, on="c", **more):
     return {"bulkWrite": 1, "ops": list(ops), "nsInfo": [{"ns": f"@db.{on}"}], **more, "$db": "admin"}
 
 
-def mk(key, c="c", **more):
-    return {"createIndexes": c, "indexes": [{"key": key, "name": "i", **more}]}
+def mk(key, coll="c", **more):
+    return {"createIndexes": coll, "indexes": [{"key": key, "name": "i", **more}]}
 
 
 # ---------------------------------------------------------------- paths of updates
@@ -253,7 +243,7 @@ kind("Views", "views in a circle", *({"create": n, "viewOn": on, "pipeline": p} 
      {"collMod": "a", "viewOn": "a", "pipeline": []}, setup=ONE, fails="maybe")
 kinds("Views", {f"on {n}": {"create": "v", "viewOn": n, "pipeline": []} for n in ("system.buckets.foo", "system.views", "system.profile", "system.js", "system.x", "", "a$b", ".a")}, fails="maybe", state=False)
 kinds("Views", {f"renaming, {t}": {"renameCollection": f"@db.{a}", "to": f"@db.{b}", "$db": "admin", **o} for t, (a, b, o) in {"onto a view": ("c", "v", {}), "onto a view, dropTarget": ("c", "v", {"dropTarget": True}), "a view": ("v", "z", {}), "onto itself": ("c", "c", {}), "from nothing onto a view": ("zz", "v", {})}.items()}, setup=SHOWN, ok=False)
-for t, cmd in {"insert": {"insert": "w", "documents": [{}]}, "update": upd({"$set": {"a": 1}}, c="w"), "delete": {"delete": "w", "deletes": [{"q": {}, "limit": 0}]}, "findAndModify": {"findAndModify": "w", "remove": True}, "createIndexes": mk({"a": 1}, "w"), "dropIndexes": {"dropIndexes": "w", "index": "*"}, "listIndexes": {"listIndexes": "w"},
+for t, cmd in {"insert": {"insert": "w", "documents": [{}]}, "update": upd({"$set": {"a": 1}}, coll="w"), "delete": {"delete": "w", "deletes": [{"q": {}, "limit": 0}]}, "findAndModify": {"findAndModify": "w", "remove": True}, "createIndexes": mk({"a": 1}, "w"), "dropIndexes": {"dropIndexes": "w", "index": "*"}, "listIndexes": {"listIndexes": "w"},
                "collMod with a validator": {"collMod": "w", "validator": {"a": 1}}, "collMod without a pipeline": {"collMod": "w", "viewOn": "c"}, "collMod of a collection to a view": {"collMod": "c", "viewOn": "c", "pipeline": []}, "$out": agg({"$out": "w"}), "$merge": agg({"$merge": "w"}), "validate": {"validate": "w"}, "compact": {"compact": "w"}, "$where": {"find": "w", "filter": {"$near": 1}},
                "$natural": {"find": "w", "sort": {"$natural": 1}}, "$elemMatch in a projection": {"find": "w", "projection": {"a": {"$elemMatch": {"b": 1}}}}, "positional projection": {"find": "w", "filter": {"a": 1}, "projection": {"a.$": 1}}, "$slice": {"find": "w", "projection": {"a": {"$slice": 1}}}, "min": {"find": "w", "min": {"_id": 1}, "hint": {"_id": 1}},
                "returnKey": {"find": "w", "returnKey": True}, "tailable": {"find": "w", "tailable": True}, "storageStats": agg({"$collStats": {"storageStats": {}}}, on="w"), "collStats": {"collStats": "w"}, "createIndexes of _id": mk({"_id": 1}, "w"), "convertToCapped": {"convertToCapped": "w", "size": 5000}}.items():
@@ -280,7 +270,7 @@ kinds("Time series", {t: c for t, c in {"a view on its buckets": {"create": "v",
 ID = {"run": {"listCollections": 1, "filter": {"name": "c"}}, "as": "l", "only": ["ok"]}
 UUID, WRONG = Ref("l.cursor.firstBatch.0.info.uuid"), Binary(uuid.UUID(int=0x11111111111111111111111111111111).bytes, 4)
 for w, u in {"its id": UUID, "an id that isn't there": WRONG}.items():
-    for n, cmd in {"find": {"find": u}, "count": {"count": u}, "distinct": {"distinct": u, "key": "a"}, "listIndexes": {"listIndexes": u}, "aggregate": agg(on=u), "insert": {"insert": u, "documents": [{"_id": 9}]}, "update": upd({"$set": {"b": 1}}, c=u), "delete": {"delete": u, "deletes": [{"q": {}, "limit": 1}]}, "findAndModify": {"findAndModify": u, "remove": True},
+    for n, cmd in {"find": {"find": u}, "count": {"count": u}, "distinct": {"distinct": u, "key": "a"}, "listIndexes": {"listIndexes": u}, "aggregate": agg(on=u), "insert": {"insert": u, "documents": [{"_id": 9}]}, "update": upd({"$set": {"b": 1}}, coll=u), "delete": {"delete": u, "deletes": [{"q": {}, "limit": 1}]}, "findAndModify": {"findAndModify": u, "remove": True},
                    "createIndexes": mk({"b": 1}, u), "dropIndexes": {"dropIndexes": u, "index": "b"}, "collStats": {"collStats": u}, "validate": {"validate": u}, "drop": {"drop": u}, "collMod": {"collMod": u}, "create": {"create": u}}.items():
         (write if n in ("find", "count", "distinct", "aggregate", "insert", "update", "delete", "findAndModify") else other)(n, f"a collection by {w}", ID, cmd, setup=ONE, fails="maybe", ignore=["cursor.ns"])
 TEN = {"c": {"docs": [{"_id": i, "a": i} for i in range(10)], "indexes": [{"key": {"a": 1}, "name": "a"}]}, "k": {"options": {"capped": True, "size": 100000}, "docs": [{"_id": i} for i in range(10)]}, "v": {"options": {"viewOn": "c", "pipeline": []}}}

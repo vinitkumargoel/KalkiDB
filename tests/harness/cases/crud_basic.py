@@ -1,8 +1,9 @@
 """Reading and writing: every option of find, insert, update, delete, findAndModify, count, distinct, aggregate, getMore,
 killCursors, bulkWrite, mapReduce and explain, with their edges, their errors and what happens to the documents."""
 import datetime
-from bson import Binary, Code, Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex, Timestamp
+from bson import Binary, Code, Decimal128, Int64, MinKey, ObjectId, Regex, Timestamp
 from lib import Ref
+from cases._make import no as bad, EN2, rows
 
 A = "Reading and writing"
 CASES = []
@@ -11,10 +12,7 @@ def case(feature, name, setup, steps, taken=(), **k):
     if len(steps) > 1 and all(s.get("fails") is True for s in steps):
         for n, s in enumerate(steps): case(feature, f"{name} {n}: {str(s['run'])[:90]}", setup, [{"run": s["run"], "unordered": True} if n in taken else s], **{**k, "fails": n not in taken})
     else: CASES.append({"area": A, "feature": feature, "name": name, "setup": setup, "steps": steps, **k})
-def bad(run, **k): return {"run": run, "fails": True, **k}
-def rows(n, f=lambda i: {}): return [{"_id": i, **f(i)} for i in range(n)]
 D = datetime.datetime
-EN2 = {"locale": "en", "strength": 2}
 MIX = [{"_id": 1, "a": 1, "b": {"c": 1, "d": [1, 2]}, "s": "x"}, {"_id": 2, "a": [3, 1, 2], "b": {"c": 2}, "s": "X"}, {"_id": 3, "a": None, "s": "é"}, {"_id": 4, "b": [{"c": 5, "e": 1}, {"c": 6}, 7], "s": "y"}, {"_id": 5, "a": 5.5, "b": {}, "s": "10"}, {"_id": 6, "a": {"z": 1}, "s": "9"}]
 C = {"c": MIX}
 def find(f=None, **k): return {"run": {"find": "c", **({} if f is None else {"filter": f}), **k}, "all": True, "unordered": "sort" not in k}

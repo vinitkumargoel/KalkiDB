@@ -1,6 +1,5 @@
 """Documents that change shards by themselves, collections that get another shard key, snapshots over shards, and results that a failover cuts short."""
 import collections
-import os
 import random
 import threading
 import time
@@ -11,7 +10,7 @@ from pymongo.read_concern import ReadConcern
 
 import load
 from shards import RACES
-from tests import admin, test
+from tests import admin, other, test
 
 BUSY = load.TROUBLE | RACES | {11000, 72, 338, 342, 246, 10065600}
 
@@ -54,7 +53,7 @@ def moving(cx, rs, count, name, every=0.2, may=()):
     c = rs.routers[cx.R.randrange(2)].client()
     try:
         k = cx.R.choice(list(c.config.chunks.find({"uuid": c.config.collections.find_one({"_id": name})["uuid"]})))
-        c.admin.command({"moveChunk": name, "bounds": [k["min"], k["max"]], "to": "shard1" if k["shard"] == "shard0" else "shard0"})
+        c.admin.command({"moveChunk": name, "bounds": [k["min"], k["max"]], "to": other(k["shard"])})
         count["move"] += 1
     except PyMongoError as e:
         if getattr(e, "code", None) not in RACES | load.TROUBLE | set(may):
@@ -144,7 +143,7 @@ def a_move_outlives_its_shards(cx):
     c.app.m.insert_many([{"_id": i, "x": "x" * 1000} for i in range(n)])  # the driver fills a message of 48 MB
     bad, at = [], c.config.chunks.find_one()["shard"]
     for turn in range(4):
-        to = "shard1" if at == "shard0" else "shard0"
+        to = other(at)
         dying = next(s for s in rs.sets if s.name == (at if turn % 2 else to)).servers[0]
         killer = threading.Timer(cx.R.uniform(0, 0.4), dying.kill)
         killer.start()
@@ -481,7 +480,7 @@ def pieces_move_after_a_primary_steps_down(cx):
 
     def still_works(when):
         for _ in range(2):  # to the shard and away from it
-            to = "shard1" if c.config.chunks.find_one()["shard"] == "shard0" else "shard0"
+            to = other(c.config.chunks.find_one()["shard"])
             for cmd in ({"moveChunk": "app.h", "find": {"k": 1}, "to": to}, {"collMod": "app.h", "validationLevel": "strict"}, {"createIndexes": "h", "indexes": [{"key": {"k": 1, "z": 1}, "name": "z"}]}):
                 end = time.time() + 15
                 while True:
@@ -521,7 +520,7 @@ def indexes_made_while_a_piece_moves(cx):
     must have the same indexes then: without a unique one, one of them would let in doubles."""
     rs = cx.sharded()
     c, bad, R = rs.client(w="majority"), [], random.Random(cx.seed)
-    end, n = time.time() + cx.seconds, 0
+    end, n, changed, moved = time.time() + cx.seconds, 0, 0, 0
     while time.time() < end:
         n, name = n + 1, f"i{n}"
         x, drops = c.app[name], n % 3 == 0
@@ -531,16 +530,20 @@ def indexes_made_while_a_piece_moves(cx):
         if drops:
             x.create_index("v", name="old")
         home = c.config.databases.find_one({"_id": "app"})["primary"]
-        move = threading.Timer(R.uniform(0, 0.06), lambda: tried(lambda: rs.admin({"moveChunk": f"app.{name}", "find": {"u": 15000}, "to": "shard1" if home == "shard0" else "shard0", "_waitForDelete": True})))
+        answer = []
+        move = threading.Timer(R.uniform(0, 0.06), lambda: answer.append(tried(lambda: rs.admin({"moveChunk": f"app.{name}", "find": {"u": 15000}, "to": other(home), "_waitForDelete": True}))))
         move.start()
         said = tried(lambda: x.drop_index("old") if drops else x.create_index([("u", 1), ("v", 1)], unique=True, name="new"))
         move.join()
+        changed, moved = changed + (said is None), moved + (answer == [None])
         at = [s.primary().client().app[name] for s in rs.sets[:2]]
         has = [sorted(i["name"] for i in k.list_indexes()) for k in at if k.count_documents({})]
         if said is None and any(h != has[0] or ("old" if drops else "new") in h == drops for h in has):
             bad.append(f"{'dropped' if drops else 'made'} an index while a piece moved: the shards have {has}")
         x.drop()
-    cx.note.append(f"{n} collections")
+    if not changed or not moved:
+        bad.append(f"too little happened: {changed} index changes and {moved} moves went through, of {n} of each")
+    cx.note.append(f"{n} collections, {changed} index changes, {moved} moves")
     return bad
 
 
@@ -554,17 +557,20 @@ def documents_come_back_while_a_piece_moves(cx):
 
     def again(k):
         at, r = rs.client(), random.Random(cx.seed + k)
-        while not stop:
-            i = r.randrange(n // 4) * 4 + k
-            if at.app.b.delete_one({"_id": i}).deleted_count != 1:
-                bad.append(f"document {i} was not there")
-            at.app.b.insert_one({"_id": i, "p": "x" * 500})
+        try:
+            while not stop:
+                i = r.randrange(n // 4) * 4 + k
+                if at.app.b.delete_one({"_id": i}).deleted_count != 1:
+                    bad.append(f"document {i} was not there")
+                at.app.b.insert_one({"_id": i, "p": "x" * 500})
+        except Exception as e:   # a DuplicateKeyError is a copy of what was just deleted
+            bad.append(f"a writer stopped: {type(e).__name__}: {e}"[:400])
 
     ts = [threading.Thread(target=again, args=(k,)) for k in range(4)]
     [t.start() for t in ts]
     end, moves = time.time() + cx.seconds, 0
     while time.time() < end and not bad:
-        to = "shard1" if c.config.chunks.find_one()["shard"] == "shard0" else "shard0"
+        to = other(c.config.chunks.find_one()["shard"])
         if e := tried(lambda: rs.admin({"moveChunk": "app.b", "find": {"_id": 0}, "to": to, "_waitForDelete": True})):
             bad.append(f"move {moves} failed: {e}"[:300])
         moves += 1
@@ -754,7 +760,7 @@ def a_new_name_after_a_move(cx):
         rs.admin({"split": f"app.{a}", "middle": {"k": n // 2}})
         c.app[a].insert_many([{"_id": i, "k": i} for i in range(n)])
         chunk = c.config.chunks.find_one({"uuid": c.config.collections.find_one({"_id": f"app.{a}"})["uuid"]})
-        rs.admin({"moveChunk": f"app.{a}", "find": {"k": n}, "to": "shard1" if chunk["shard"] == "shard0" else "shard0"})
+        rs.admin({"moveChunk": f"app.{a}", "find": {"k": n}, "to": other(chunk["shard"])})
         opened = c.app[a].find({}, batch_size=2)
         next(opened)
         time.sleep(wait)
@@ -816,7 +822,7 @@ def indexes_keep_their_collation(cx):
     rs.admin({"split": "app.t", "middle": {"k": "a"}})
     home = c.config.databases.find_one({"_id": "app"})["primary"]
     try:
-        rs.admin({"moveChunk": "app.t", "find": {"k": "w1"}, "to": "shard1" if home == "shard0" else "shard0"})
+        rs.admin({"moveChunk": "app.t", "find": {"k": "w1"}, "to": other(home)})
         look("after a move", "t", had)
     except PyMongoError as e:
         bad.append(f"moveChunk: {e!r}"[:250])
@@ -825,7 +831,7 @@ def indexes_keep_their_collation(cx):
         look("after another shard key", "t", {**had, "n_1": None})
     except PyMongoError as e:
         bad.append(f"reshardCollection: {e!r}"[:250])
-    if os.path.isdir(cx.binary):
+    if cx.real:
         cx.note.append("MongoDB's $out gives them the collation of the collection, and fails with a text index")
         return bad
     fill("o")
@@ -856,7 +862,7 @@ def merged_by_part_of_the_id(cx):
                     c.app[name].create_index(on, unique=True)
                     rs.admin({"shardCollection": f"app.{name}", "key": {on: 1}})
                     rs.admin({"split": f"app.{name}", "middle": {on: 20}})
-                    rs.admin({"moveChunk": f"app.{name}", "find": {on: 30}, "to": "shard1" if c.config.databases.find_one({"_id": "app"})["primary"] == "shard0" else "shard0"})
+                    rs.admin({"moveChunk": f"app.{name}", "find": {on: 30}, "to": other(c.config.databases.find_one({"_id": "app"})["primary"])})
                 else:
                     c.app[name].create_index(on, unique=True)
                 there = [{**d, "own": 1, "v": "old"} for d in c.app[source].find({"v": {"$lt": 10}})]

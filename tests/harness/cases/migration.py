@@ -12,16 +12,16 @@ FEATURES = {AREA: [REPORTED, FIXED, SENT]}
 CASES = []
 NAN = float("nan")
 def day(n): return datetime.datetime(2026, 1, 1) + datetime.timedelta(days=n)
-def case(feature, name, setup, *steps, **more): CASES.append({"area": AREA, "feature": feature, "name": name, "setup": setup, "steps": list(steps), **more})
+def case(feature, name, setup, *steps, call=None, **more): CASES.append({"area": AREA, "feature": feature, "name": name, "setup": setup, **({"call": call} if call else {"steps": list(steps)}), **more})
 def find(q=None, **more): return {"find": "c", "filter": q or {}, **more}
 def agg(*stages, **more): return {"aggregate": "c", "pipeline": list(stages), "cursor": {}, **more}
 def index(key, **more): return {"key": key, "name": "_".join(f"{k}_{v}" for k, v in key.items()), **more}
 def make(*indexes): return {"createIndexes": "c", "indexes": list(indexes)}
 def group(steps, text, **more): return [{"run": s, "same": text, **more} for s in steps]
 
-def hinted(feature, name, docs, indexes, queries, sort=None, setup=None, **more):
+def hinted(feature, name, docs, indexes, queries, sort=None, setup=None, unhinted=(), **more):
     """Every query must give the same documents by a scan, by each index and by the plan of our choice, also when asked again."""
-    steps = [make(*indexes)] if indexes else []
+    steps = [make(*indexes, *unhinted)] if indexes else []   # `unhinted` are built, but a query that they do not fit would be refused with them as a hint
     for n, q in enumerate(queries):
         plans = [{"hint": {"$natural": 1}}, {}, {}, *({"hint": i["name"]} for i in indexes if not {"sparse", "partialFilterExpression"} & set(i))]
         steps += group([find(q, sort=sort or {"_id": 1}, **p) for p in plans], f"query {n}")
@@ -119,7 +119,7 @@ case(FIXED, "SERVER-137006 $merge treats documents as documents", {"c": [{"_id":
 case(FIXED, "SERVER-102693 a filter with _id twice", {"c": [{"_id": i, "a": i} for i in range(5)]}, *(find(q, sort={"_id": 1}) for q in ({"$and": [{"_id": 1}, {"_id": 2}]}, {"$and": [{"_id": {"$gt": 1}}, {"_id": 3}]}, {"_id": 1, "$or": [{"_id": 1}, {"_id": 2}]}, {"_id": {"$in": [1, 2]}, "$and": [{"_id": {"$ne": 1}}]}, {"$and": [{"_id": 2}, {"_id": 2.0}]})), {"delete": "c", "deletes": [{"q": {"$and": [{"_id": 1}, {"_id": 2}]}, "limit": 0}]}, find(sort={"_id": 1}))
 case(FIXED, "SERVER-99349 $fill and $densify with equal and missing sort values", {"c": [{"_id": 1, "t": 1, "v": 1}, {"_id": 2, "t": 3}, {"_id": 3, "t": 7, "v": 7}, {"_id": 4, "t": 9}]}, agg({"$fill": {"sortBy": {"t": 1}, "output": {"v": {"method": "linear"}}}}, {"$sort": {"_id": 1}}), agg({"$fill": {"sortBy": {"t": 1}, "output": {"v": {"method": "locf"}}}}, {"$sort": {"_id": 1}}), agg({"$densify": {"field": "t", "range": {"step": 2, "bounds": "full"}}}, {"$project": {"_id": 0}}))
 case(FIXED, "SERVER-126021 a field name twice in one document", {"c": []}, {"insert": "c", "documents": [{"_id": 1, "a": 1}]}, agg({"$project": SON([("a", 1), ("b", "$a"), ("c", {"$literal": {"x": 1}})])}), {"aggregate": 1, "pipeline": [{"$documents": [{"a": 1}]}, {"$set": {"a": {"$arrayToObject": [[["k", 1], ["k", 2]]]}}}], "cursor": {}})
-hinted(FIXED, "SERVER-125555 and SERVER-83322 $not in $elemMatch, and a compound wildcard index with a field outside it", [{"_id": i, "a": [i, i + 3], "b": {"c": i % 3}, "z": i % 2} for i in range(12)], [index({"a": 1}), {"key": {"z": 1, "b.$**": 1}, "name": "cw"}][:1], [{"a": {"$elemMatch": {"$not": {"$gte": 4}}}}, {"a": {"$elemMatch": {"$not": {"$in": [1, 2]}, "$lt": 5}}}, {"z": 1, "b.c": 2, "q": None}, {"z": 0, "b.c": {"$gt": 0}, "a": 5}])
+hinted(FIXED, "SERVER-125555 and SERVER-83322 $not in $elemMatch, and a compound wildcard index with a field outside it", [{"_id": i, "a": [i, i + 3], "b": {"c": i % 3}, "z": i % 2} for i in range(12)], [index({"a": 1})], [{"a": {"$elemMatch": {"$not": {"$gte": 4}}}}, {"a": {"$elemMatch": {"$not": {"$in": [1, 2]}, "$lt": 5}}}, {"z": 1, "b.c": 2, "q": None}, {"z": 0, "b.c": {"$gt": 0}, "a": 5}], unhinted=[{"key": {"z": 1, "b.$**": 1}, "name": "cw"}])
 case(FIXED, "SERVER-128253 many $in values and a sort that explodes them", {"c": {"docs": [{"_id": i, "a": i % 7, "b": i % 5, "s": -i} for i in range(80)], "indexes": [index({"a": 1, "b": 1, "s": 1})]}}, *(s for n, l in enumerate((3, 40)) for s in group([find({"a": {"$in": list(range(l))}, "b": {"$in": list(range(l))}}, sort={"s": 1}, limit=9, **h) for h in ({}, {"hint": {"$natural": 1}})], str(n))))
 
 # --- What Mongoose, Beanie, MongoEngine, Laravel, Meteor, Rocket.Chat and others send
@@ -165,11 +165,17 @@ def expiring(x):
         while x.run({"count": "t"})["n"] > 2 and time.time() < end: time.sleep(.1)
         time.sleep(2.5); return sorted(d["_id"] for d in x.run({"find": "t"})["cursor"]["firstBatch"])
     finally: x.run({"setParameter": 1, "ttlMonitorSleepSecs": 60, "$db": "admin"})
-case(SENT, "old measurements of a time series leave with their bucket", {}); CASES[-1].update(call=expiring, alone=True, state=False); del CASES[-1]["steps"]
+case(SENT, "old measurements of a time series leave with their bucket", {}, call=expiring, alone=True, state=False)
 
 def meet(x):
     """Drivers name themselves in a connection's first hello. That must work while other connections make collections."""
     stop, bad = threading.Event(), []
+    def kept(f):   # an error in a thread would only be printed, and the case would pass
+        def run(*a):
+            try: f(*a)
+            except Exception as e: bad.append(f"{type(e).__name__}: {e}")
+        return run
+    @kept
     def ddl(n):
         w = Wire(x.port)
         while not stop.is_set():
@@ -178,6 +184,7 @@ def meet(x):
     makers = [threading.Thread(target=ddl, args=(n,)) for n in range(3)]
     for t in makers: t.start()
     hello = {"hello": 1, "saslSupportedMechs": "admin.nobody", "client": {"driver": {"name": "test", "version": "1"}, "os": {"type": "Linux"}}, "$db": "admin"}
+    @kept
     def join():
         for _ in range(250):
             w = Wire(x.port); r = w.run(hello); w.close()
@@ -188,7 +195,7 @@ def meet(x):
     stop.set()
     for t in makers: t.join()
     return bad[:1]
-case(SENT, "connecting while databases are made and dropped", {}); CASES[-1].update(call=meet, state=False); del CASES[-1]["steps"]
+case(SENT, "connecting while databases are made and dropped", {}, call=meet, state=False)
 
 def monitor(x):
     """A driver's monitor asks once and is then told again and again (exhaustAllowed). Node.js drops its whole pool if that ends."""
@@ -202,4 +209,4 @@ def monitor(x):
         last, start = ask(cmd), time.time()
         for _ in range(n): last, r = told(last); out.append(r)
     return [*out, .5 < time.time() - start < 2]
-case(SENT, "a driver's monitor is told of the topology without asking again", {}); CASES[-1].update(call=monitor, state=False); del CASES[-1]["steps"]
+case(SENT, "a driver's monitor is told of the topology without asking again", {}, call=monitor, state=False)

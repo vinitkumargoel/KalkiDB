@@ -66,7 +66,6 @@ for op in ("$firstN", "$lastN", "$minN", "$maxN"):
 for op in ("$sum", "$avg", "$min", "$max", "$stdDevPop", "$stdDevSamp"):
     add(case(EXPR, op, "arrays, lists and what is skipped", {"c": A}, [maybe(project({op: x})) for x in ("$a", "$m", ["$a"], ["$a", "$b"], ["$a", 1], ["$i", 1, 2.5], [], [[]], [[1, 2], 3], [["x"]], ["x", None], "$z", "$none", ["$none", "$i"], "$o.v", ["$o.v"], "$s", ["$s", 5], [Dec("1.5"), 1, L(2)], [1, NAN], [INF, -INF], [[1, 2, 3, 4]], {"$map": {"input": "$a", "in": "$i"}}, [D(2024, 1, 1), D(2024, 1, 2)], [True, 1], [I32 - 1, 1], [L(I64 - 1), 1], [L(I64 - 1), L(I64 - 1), -1], [0.1] * 10, [1e16, 1, -1e16], [1], [1, 1], ["$d", 1])], state=False),
         triples(op, lambda a, b, c: {op: [a, b, c]}, ["int", "long max", "double", "decimal", "nan", "null", "string", "date"]))
-DOCS = "$o"
 for op, extra in (("$median", {}), ("$percentile", {"p": [0.5, 0.95]})):
     f = lambda i, **k: {op: {"input": i, **extra, "method": "approximate", **k}}
     add(broken_expr(op, A, {"input": "$a", **extra, "method": "approximate"}), sweep(op, f), sweep(op, lambda x: f([1, 2, 3], method=x), "every type as method"), contexts(op, f("$b"), A), exprs(op, "arrays", A, [f("$a"), f("$m"), f(["$i", 1, 2]), f([]), f(None), f("$none"), f("$i"), f([Dec("1.5"), 2]), f([1, 2, 3, 4]), f([4, 1, 3, 2, 5]), f("$o.v"), f([INF, 1]), f([-INF, 1, INF]), f(["x", None]), f([[1, 2], 3])]),

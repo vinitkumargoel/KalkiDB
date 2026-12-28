@@ -92,6 +92,8 @@ def main():
     if args.json: json.dump(sorted(results, key=lambda r: r["test"]), open(args.json, "w"), indent=1)
     n = collections.Counter(r["ours"] == "pass" for r in results if r["mongodb"] == "pass")
     print(f"\n{n[True]} of the {n[True] + n[False]} tests that MongoDB passes pass here too, in {time.time() - begin:.0f} s. {sum(r['mongodb'] not in ('pass', '') for r in results)} are not for this kind of server, or fail on MongoDB as well.")
+    if not n and (names or not args.failed):   # a broken venv or a wrong name fails on both servers, and would count as nothing
+        print("Nothing was compared: no test passed on MongoDB."); return 1
     return 1 if n[False] else 0
 
 if __name__ == "__main__": sys.exit(main())
