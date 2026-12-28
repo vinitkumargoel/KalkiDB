@@ -114,11 +114,13 @@ pub fn all(log: &Log, colls: Vec<(Arc<Coll>, Vec<Def>)>, mut saved: Saved, last:
     }
     // those of collections that are no more
     saved.values().for_each(|(f, _)| f.delete());
+    // An index on _id is not needed to start. If all that was saved comes near what indexes may take, it is made when somebody asks for it.
+    let roomy = parts.iter().filter_map(|p| Some(p.3.as_ref()?.0.size())).sum::<u64>() < work::indexed().1 / 4 * 3;
     // the largest first, so that no core is left with one of those at the end
     parts.sort_by_key(|p| std::cmp::Reverse(p.0));
     let there: Mutex<Vec<bool>> = Mutex::new(vec![false; parts.len()]);
     share(parts.iter().enumerate().filter_map(|(i, (_, p, defs, saved))| Some((i, p, defs, saved.as_ref()?))), |(i, part, defs, (found, points))| {
-        there.lock().unwrap()[i] = part.load(log, defs, found, points);
+        there.lock().unwrap()[i] = part.load(log, defs, found, points, roomy);
         Ok(())
     })?;
     let mut jobs = vec![];
@@ -148,9 +150,9 @@ pub fn all(log: &Log, colls: Vec<(Arc<Coll>, Vec<Def>)>, mut saved: Saved, last:
 }
 impl Part {
     /// Takes what was saved. False: that is nothing, and the file goes.
-    fn load(&self, log: &Log, defs: &[Def], found: &Found, points: &Points) -> bool {
+    fn load(&self, log: &Log, defs: &[Def], found: &Found, points: &Points, roomy: bool) -> bool {
         let mut d = self.coll.write();
-        let had = collation::under(d.rule, || found.load(&self.coll, &mut d, log, defs, points));
+        let had = collation::under(d.rule, || found.load(&self.coll, &mut d, log, defs, points, roomy));
         let mut idx = self.idx.lock().unwrap();
         had.map(|had| had.into_iter().for_each(|(n, i)| idx[n] = Some(i))).or_else(|| {
             found.delete();

@@ -145,7 +145,7 @@ pub struct Data {
     pub idx: Vec<Index>,
     /// Size of all documents.
     pub bytes: u64,
-    /// Ordered _id index, built the first time a query wants _id order or a range of _ids.
+    /// Ordered _id index, built the first time a query wants _id order or a range of _ids. From then on it is saved like the others.
     pub by_id: Option<Box<Index>>,
     /// How _ids compare.
     pub rule: Rule,
@@ -2164,6 +2164,10 @@ impl Data {
     pub fn ready(&self) -> impl Iterator<Item = &Index> {
         self.idx.iter().filter(|i| i.done())
     }
+    /// The ordered index on _id, if somebody needed it.
+    pub fn ordered(&self) -> Option<&Index> {
+        self.by_id.as_deref().filter(|i| i.done())
+    }
     /// Does a hint name an index that surely has every document? False also where that takes more than a look: for what is not an
     /// index, for several with the same keys, and for the kinds that may leave documents out. Notes that the index was used.
     pub fn hint_holds_all(&self, h: &El) -> bool {
@@ -2215,7 +2219,7 @@ impl Data {
     pub fn by_rule<T>(&self, f: impl FnOnce() -> T) -> T {
         if collation::same(self.rule, collation::current()) { f() } else { collation::under(self.rule, f) }
     }
-    fn id_def(&self) -> Def {
+    pub fn id_def(&self) -> Def {
         Def { unique: !self.loose, rule: self.rule, ..id_def() }
     }
     /// The document with this _id.

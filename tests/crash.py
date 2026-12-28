@@ -114,6 +114,9 @@ while time.time() - begin < secs:
     for name in c.t.list_collection_names():
         v = c.t.command("validate", name, full=True)
         if not v["valid"]: sys.exit(f"seed {seed}: INVALID {name}: {v} {root}")
+        # the ordered index on _id is saved, too, once somebody needed it
+        there, inorder = [x["_id"] for x in c.t[name].find()], [x["_id"] for x in c.t[name].find(hint="_id_").sort("_id", 1)]
+        if sorted(there) != inorder: sys.exit(f"seed {seed}: WRONG after {'power cut' if power else 'kill'}: {name} has other documents in the order of _id: {set(there) ^ set(inorder)} {root}")
     before = [dict(s) for s in states]
     hists = [[] for _ in range(THREADS)]
     stop = threading.Event()

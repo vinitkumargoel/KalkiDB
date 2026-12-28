@@ -11,10 +11,12 @@
 //! piece, because entries of the documents they change are not believed, while those of all others stay where they are in the order.
 //!
 //! File: MAGIC, then frames: u32 length, u64 hash of the content that goes on from the frame before, content. That begins with a letter:
-//! H what this is (u64 source, u32 collection, its UUID, the key of hashes, points), P _ids by hash, D an index and its definition, L leaves of it, F its end,
-//! X the end of one that was dropped meanwhile, E the end and how far the log went by then. Without that the file is of no use.
+//! H what this is (u64 source, u32 collection, its UUID, the key of hashes, points), P _ids by hash, D an index and its definition, I the ordered
+//! index on _id if there is one (it is made on first need, and is the last), L leaves of either, F its end, X the end of one that
+//! was dropped meanwhile, E the end and how far the log went by then. Without that the file is of no use.
 use crate::bson::*;
 use crate::btree::Loader;
+use crate::err::Res;
 use crate::index::{Def, Index};
 use crate::log::{Log, Point, Points};
 use crate::spec::Kind;
@@ -62,6 +64,8 @@ pub struct Kept {
     seq: u64,
     /// Which indexes it has.
     defs: u64,
+    /// It has the ordered index on _id.
+    by_id: bool,
     /// When it was last written, or that failed.
     at: Option<Instant>,
 }
@@ -149,6 +153,7 @@ fn write(c: &Coll, log: &Log, to: &Path, busy: bool) -> io::Result<Option<Kept>>
     points.iter().for_each(|p| put_place(b, p));
     o.end()?;
     let mut from = Some(0);
+    let mut by_id = false;
     while let Some(at) = from {
         let b = o.begin(b'P');
         let Some(d) = look() else { return Ok(None) };
@@ -156,11 +161,15 @@ fn write(c: &Coll, log: &Log, to: &Path, busy: bool) -> io::Result<Option<Kept>>
         drop(d);
         o.end()?;
     }
-    for name in names {
+    for name in names.into_iter().map(Some).chain([None]) {
         let (mut from, mut more, mut begun) = (vec![], true, false);
         while more {
             let Some(d) = look() else { return Ok(None) };
-            let Some(i) = d.ready().find(|i| i.def.name == name && steady(&i.def)) else {
+            let i = match &name {
+                Some(n) => d.ready().find(|i| i.def.name == *n && steady(&i.def)),
+                None => d.ordered(),
+            };
+            let Some(i) = i else {
                 drop(d);
                 if begun {
                     o.begin(b'X');
@@ -170,7 +179,10 @@ fn write(c: &Coll, log: &Log, to: &Path, busy: bool) -> io::Result<Option<Kept>>
             };
             if !begun {
                 begun = true;
-                o.begin(b'D').extend_from_slice(&i.def.to_doc());
+                match name {
+                    Some(_) => o.begin(b'D').extend_from_slice(&i.def.to_doc()),
+                    None => _ = o.begin(b'I'),
+                }
                 drop(d);
                 o.end()?;
                 continue;
@@ -182,6 +194,7 @@ fn write(c: &Coll, log: &Log, to: &Path, busy: bool) -> io::Result<Option<Kept>>
             if let Some(f) = end {
                 o.begin(b'F').extend_from_slice(&f);
                 o.end()?;
+                by_id = name.is_none();
             }
         }
     }
@@ -191,7 +204,7 @@ fn write(c: &Coll, log: &Log, to: &Path, busy: bool) -> io::Result<Option<Kept>>
     if busy {
         o.file.sync_data()?;
     }
-    Ok(Some(Kept { mark: Some(mark), seq: end.seq, defs, at: Some(Instant::now()) }))
+    Ok(Some(Kept { mark: Some(mark), seq: end.seq, defs, by_id, at: Some(Instant::now()) }))
 }
 /// What an index knows about its keys besides them. It only ever learns more, so this is true of all keys copied before.
 fn flags(i: &Index) -> Vec<u8> {
@@ -273,7 +286,7 @@ pub fn find(dir: &Path) -> io::Result<(Vec<Found>, Vec<Points>)> {
         }
     }
     // As a rule they all have the same key. If not, all but the largest have to do without their lists of _ids.
-    hash_key(all.iter().max_by_key(|f| std::fs::metadata(&f.path).map_or(0, |m| m.len())).map(|f| f.key));
+    hash_key(all.iter().max_by_key(|f| f.size()).map(|f| f.key));
     Ok((all, points))
 }
 /// The documents whose newest version was there when the file was begun.
@@ -291,12 +304,17 @@ impl Found {
     pub fn id(&self) -> u32 {
         self.id
     }
+    /// About what it takes in memory, too.
+    pub fn size(&self) -> u64 {
+        std::fs::metadata(&self.path).map_or(0, |m| m.len())
+    }
     pub fn delete(&self) {
         _ = std::fs::remove_file(&self.path);
     }
     /// Loads what was saved of a collection whose documents are known, and brings it up to date. `points`: those the log agrees with.
     /// Returns the indexes that were there, by their place in `defs`. None: there is nothing of use, and nothing has changed.
-    pub fn load(&self, c: &Coll, d: &mut Data, log: &Log, defs: &[Def], points: &Points) -> Option<HashMap<usize, Index>> {
+    /// `roomy`: there is memory for an index that can wait until somebody needs it.
+    pub fn load(&self, c: &Coll, d: &mut Data, log: &Log, defs: &[Def], points: &Points, roomy: bool) -> Option<HashMap<usize, Index>> {
         if self.uuid != c.uuid {
             return None;
         }
@@ -320,8 +338,8 @@ impl Found {
         if self.key == *hash_key(None) {
             d.ids.begin(good.n + changed.len());
         }
-        let r = self.read(d, log, defs, &good, &changed, points.end).and_then(|r| if tested(d, log, &r.0) { Ok(r) } else { Err("a test found other keys") });
-        let (all, lacks) = match r {
+        let r = self.read(d, log, defs, &good, &changed, points.end, roomy).and_then(|r| if tested(d, log, &r.0) { Ok(r) } else { Err("a test found other keys") });
+        let (mut all, lacks) = match r {
             Ok(r) => r,
             Err(why) => {
                 eprintln!("{} is not used: {why}. Building the indexes of {} again", self.path.display(), c.ns);
@@ -329,12 +347,13 @@ impl Found {
                 return None;
             }
         };
+        d.by_id = all.remove(&defs.len()).map(Box::new);
         let have = if all.len() == defs.iter().filter(|d| steady(d)).count() { shapes(defs.iter().map(|d| d.to_doc()).collect::<Vec<_>>().iter().map(|x| &x[..])) } else { 0 };
-        *d.kept.get_mut().unwrap() = Kept { mark: Some(d.changes().wrapping_sub(lacks as u64)), seq: points.end.seq, defs: have, at: None };
+        *d.kept.get_mut().unwrap() = Kept { mark: Some(d.changes().wrapping_sub(lacks as u64)), seq: points.end.seq, defs: have, by_id: d.by_id.is_some(), at: None };
         Some(all)
     }
-    /// Returns the indexes, and how many documents the file knew nothing of, or too much.
-    fn read(&self, d: &mut Data, log: &Log, defs: &[Def], good: &Good, changed: &[u32], end: Point) -> Result<(HashMap<usize, Index>, usize), &'static str> {
+    /// Returns the indexes, that on _id behind all others, and how many documents the file knew nothing of, or too much.
+    fn read(&self, d: &mut Data, log: &Log, defs: &[Def], good: &Good, changed: &[u32], end: Point, roomy: bool) -> Result<(HashMap<usize, Index>, usize), &'static str> {
         const DAMAGED: &str = "it is damaged";
         let mut f = In { file: File::open(&self.path).map_err(|_| DAMAGED)?, sum: self.sum, b: vec![] };
         f.file.seek(io::SeekFrom::Start(self.at)).map_err(|_| DAMAGED)?;
@@ -367,6 +386,7 @@ impl Found {
                     let s = shape(validate(&f.b[1..]).map_err(|_| DAMAGED)?);
                     now = shapes.iter().position(|x| *x == s).map(|i| (i, Loader::new(), vec![]));
                 }
+                b'I' => now = roomy.then(|| (defs.len(), Loader::new(), vec![])),
                 b'L' => {
                     if let Some((_, l, bad)) = &mut now {
                         l.add(&f.b[1..], |rid| good.has(d.ids.place(rid)), bad).ok_or("an index is out of order")?;
@@ -374,7 +394,7 @@ impl Found {
                 }
                 b'F' => {
                     if let Some((i, l, bad)) = now.take()
-                        && let Some(x) = finish(d, log, &defs[i], l, bad, good.n + changed.len(), validate(&f.b[1..]).map_err(|_| DAMAGED)?, changed)?
+                        && let Some(x) = finish(d, log, defs.get(i).map_or_else(|| Ok(d.id_def()), |x| Def::parse(&x.to_doc())), l, bad, good.n + changed.len(), validate(&f.b[1..]).map_err(|_| DAMAGED)?, changed)?
                     {
                         all.insert(i, x);
                     }
@@ -392,9 +412,9 @@ impl Found {
     }
 }
 /// Completes a loaded index. None: it has to be built, as most of it has changed.
-fn finish(d: &Data, log: &Log, def: &Def, l: Loader, bad: Vec<Vec<u8>>, docs: usize, flags: &[u8], changed: &[u32]) -> Result<Option<Index>, &'static str> {
+fn finish(d: &Data, log: &Log, def: Res<Def>, l: Loader, bad: Vec<Vec<u8>>, docs: usize, flags: &[u8], changed: &[u32]) -> Result<Option<Index>, &'static str> {
     const ODD: &str = "an index does not say what it must";
-    let mut i = Index::new(Def::parse(&def.to_doc()).map_err(|_| ODD)?);
+    let mut i = Index::new(def.map_err(|_| ODD)?);
     i.tree = l.done();
     if bad.len() > i.tree.len / 2 {
         return Ok(None);
@@ -472,7 +492,7 @@ impl Db {
             let k = d.kept.lock().unwrap();
             let there = k.mark.is_some();
             let lag = k.mark.filter(|_| self.log.holds(k.seq)).map_or(u64::MAX, |m| d.changes().wrapping_sub(m));
-            let other = there && k.defs != shapes(c.read_defs().iter().map(|x| &x[..]));
+            let other = there && (k.defs != shapes(c.read_defs().iter().map(|x| &x[..])) || k.by_id != d.ordered().is_some());
             let soon = !closing && k.at.is_some_and(|t| t.elapsed() < OFTEN);
             drop(k);
             if little || full {
@@ -486,7 +506,7 @@ impl Db {
             if soon || !other && lag <= n as u64 / if closing { 256 } else { 2 } {
                 continue;
             }
-            let size = d.ids.mem() + d.ready().map(|i| i.tree.mem()).sum::<usize>();
+            let size = d.ids.mem() + d.ready().chain(d.ordered()).map(|i| i.tree.mem()).sum::<usize>();
             drop(d);
             if self.log.tight_for(size as u64) {
                 continue;
