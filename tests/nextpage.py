@@ -3,6 +3,10 @@ $or say, which must find what a scan finds. Random branches, orders and values o
 partial, sparse, descending or have a collation; also in transactions, for findAndModify, page after page, and beside writers.
 python3 tests/nextpage.py <port> <seconds> <seed>"""
 import datetime, random, sys, threading, time
+import os
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "harness"))
+import threads
+threads.watch()
 import pymongo
 from bson import Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex, encode
 from pymongo.errors import OperationFailure
@@ -195,4 +199,5 @@ finally:
     stop.set()
     [t.join() for t in th]
 client.drop_database(db)
+threads.finish()
 print(f"seed {seed}: OK, {runs} queries, {found} with an answer, {pages} pages")

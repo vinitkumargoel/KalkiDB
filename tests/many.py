@@ -9,6 +9,10 @@ import random
 import sys
 import threading
 import time
+import os
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "harness"))
+import threads
+threads.watch()
 
 from pymongo import DeleteMany, MongoClient, UpdateMany
 from pymongo.errors import OperationFailure
@@ -149,6 +153,7 @@ while time.time() < end and not wrong:
     for _ in range(4): alone()
     together()
 client.drop_database(db.name)
+wrong += threads.failed()
 print(f"seed {seed}: " + ", ".join(f"{n} {k}" for k, n in done.items()) + f", {len(wrong)} wrong")
 [print(w) for w in wrong[:6]]
 sys.exit(bool(wrong))

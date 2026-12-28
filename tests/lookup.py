@@ -4,6 +4,9 @@ find what going through the collection finds: every random join runs on all docu
 one document at a time, which never does. Also joins beside writes, and between batches of a cursor.
 usage: lookup.py [seed] [seconds] [server or port]"""
 import datetime, os, random, socket, subprocess, sys, tempfile, threading, time
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "harness"))
+import threads
+threads.watch()
 import pymongo
 from bson import Binary, Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex, Timestamp, encode
 
@@ -127,5 +130,6 @@ try:
     client.drop_database("lookups")
 finally:
     if proc: proc.terminate(); proc.wait()
+failed += threads.failed()
 print(f"seed {seed}: {'FAILED, ' + str(len(failed)) + ' wrong' if failed else 'OK'}, {n} random joins, {m} beside writes")
 sys.exit(bool(failed))

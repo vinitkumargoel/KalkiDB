@@ -9,6 +9,10 @@ import random
 import sys
 import threading
 import time
+import os
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "harness"))
+import threads
+threads.watch()
 
 from bson import Int64
 from pymongo import MongoClient
@@ -122,5 +126,6 @@ run(1, 0, seconds / 5)
 run(1, 6, seconds / 5)
 run(12, 4, seconds * 3 / 5)
 first.drop_database(name)
+wrong += threads.failed()
 print(f"seed {seed}: {sent}, {len(wrong)} problems", *wrong[:5], sep="\n")
 sys.exit(bool(wrong))

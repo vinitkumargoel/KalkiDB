@@ -11,6 +11,10 @@ import random
 import sys
 import threading
 import time
+import os
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "harness"))
+import threads
+threads.watch()
 
 from bson import Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex
 from pymongo import MongoClient
@@ -90,13 +94,14 @@ def keys(x, q, **o):
 def beside(c, n, stop):
     """Changes documents from n / 2 on, and others that come and go."""
     r, at = random.Random(R.random()), n
-    try:
-        while not stop.is_set():
-            k = r.choice("bcd")
+    while not stop.is_set():
+        k = r.choice("bcd")
+        try:
             if r.random() < .3: c.update_one({"_id": r.randrange(n // 2, n)}, {"$unset": {k: 1}} if r.random() < .2 else {"$set": {k: r.choice(pool[k])}})
             elif r.random() < .5: c.insert_one({"_id": (at := at + 1), **{k: r.choice(pool[k]) for k in "abcd"}})
             else: c.delete_one({"_id": r.randrange(n, at + 1)})
-    except OperationFailure: pass
+        except OperationFailure as e:
+            if e.code != 171: raise   # two arrays in one index: this change is refused, the next may not be
 
 
 end = time.time() + seconds
@@ -203,5 +208,6 @@ check(next(cu)["_id"] in (5, 9990) and mem() - had < 300, "memory of an open cur
 cu.close()
 client.drop_database(db.name)
 if other is not None: other.client.drop_database(db.name)
+wrong += len(threads.failed())
 print(f"seed {seed}: {'OK' if not wrong else f'{wrong} WRONG'}, {tried} answers" + (f", {less} times fewer keys than the other server" if other is not None else ""))
 sys.exit(wrong > 0)

@@ -4,6 +4,10 @@ must be what a scan and a sort of all gives, also among equals, in batches, for 
 the index is dropped and made again with other fields.
 usage: legscan.py <port> [seconds] [seed] [<port of MongoDB or another build>]     (transactions only when the server is in a replica set)"""
 import datetime, decimal, random, sys, threading, time
+import os
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "harness"))
+import threads
+threads.watch()
 import pymongo
 from bson import Decimal128, Int64, ObjectId, encode
 from pymongo.errors import OperationFailure
@@ -229,4 +233,4 @@ while time.time() < end: one_round()
 beside(); batches(); dropped()
 for c in filter(None, (us, them)): c.drop_database(name)
 print(f"seed {seed}: {'FAILED' if bad else 'OK'}, {len(bad)} wrong, checked {runs}")
-sys.exit(bool(bad))
+threads.finish(bad)
