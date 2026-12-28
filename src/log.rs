@@ -281,6 +281,8 @@ pub fn in_memory(at: usize, n: usize) -> bool {
     let mut v = [0u8; 256];
     while a < end {
         let n = (end - a).div_ceil(PAGE).min(v.len());
+        #[cfg(test)]
+        tests::LOOKED.set(tests::LOOKED.get() + n);
         // SAFETY: v has a byte for each page.
         if unsafe { libc::mincore(a as *mut _, n * PAGE, v.as_mut_ptr().cast()) } != 0 {
             return true;
@@ -299,8 +301,17 @@ pub struct Asked {
     pieces: Vec<u64>,
     /// How far it has asked ahead of a scan that goes from one to the next.
     front: u64,
+    /// Some of that was not in memory.
+    behind: bool,
+    /// The megabyte whose documents are looked at one by one so far, the one before it, and what these looks took.
+    at: u64,
+    before: u64,
+    spent: u64,
 }
 impl Asked {
+    /// The kernel takes about 70 times as long to look at a whole megabyte as at one document. When looks at single ones have
+    /// taken part of that, there are enough of them in it.
+    const FEW: u64 = 128;
     fn has(&self, piece: u64) -> bool {
         self.pieces.get((piece / 64) as usize).is_some_and(|w| w >> (piece % 64) & 1 != 0)
     }
@@ -311,26 +322,31 @@ impl Asked {
             self.new(log, off);
         }
     }
-    fn new(&mut self, log: &Log, off: u64) {
-        let piece = off / PIECE;
+    fn mark(&mut self, piece: u64) {
         let word = (piece / 64) as usize;
         if word >= self.pieces.len() {
             self.pieces.resize(word + 1, 0);
         }
         self.pieces[word] |= 1 << (piece % 64);
+    }
+    fn new(&mut self, log: &Log, off: u64) {
+        let piece = off / PIECE;
+        self.mark(piece);
         let all = |piece: u64| in_memory(log.addr(piece * PIECE) as usize, PIECE as usize);
         if !all(piece) {
             log.prefetch(piece * PIECE, PIECE as usize);
         }
         // Whoever goes from one to the next will need those after it, too. Several in one go, as others may need the disk in between,
         // and it has to come back each time.
-        if piece == 0 || !self.has(piece - 1) {
+        if piece == 0 || !self.has(piece - 1) && self.at != piece - 1 && self.before != piece - 1 {
             return;
         }
         if self.front < piece + AHEAD / 2 && piece % (SEG / PIECE) + AHEAD / 2 < SEG / PIECE || self.front > piece + AHEAD {
             let from = self.front.clamp(piece, piece + AHEAD);
             self.front = (from + AHEAD).min((piece / (SEG / PIECE) + 1) * (SEG / PIECE));
-            if let Some(from) = (from..self.front).find(|p| !all(*p)) {
+            let gap = (from..self.front).find(|p| !all(*p));
+            self.behind = gap.is_some();
+            if let Some(from) = gap {
                 log.prefetch(from * PIECE, ((self.front - from) * PIECE) as usize);
             }
         }
@@ -342,12 +358,27 @@ impl Asked {
         }
     }
     /// The same for a scan that can let go of its lock. True: the disk has yet to read it, and `want` says what to wait for.
+    /// Of a collection written little by little beside others, few documents lie in each megabyte, so as long as they are there it is
+    /// not looked at as a whole.
     #[inline]
     pub fn lacks(&mut self, log: &Log, off: u64, want: &mut Want) -> bool {
-        if self.has(off / PIECE) {
-            return false;
+        !self.has(off / PIECE) && self.look(log, off, want)
+    }
+    fn look(&mut self, log: &Log, off: u64, want: &mut Want) -> bool {
+        let (piece, there) = (off / PIECE, log.look_for(off));
+        if there && !self.behind {
+            if !log.is_cold() {
+                self.mark(piece);
+                return false;
+            }
+            if self.at != piece {
+                (self.before, self.at, self.spent) = (self.at, piece, 0);
+            }
+            self.spent += 4 + log.rec(off).size / 4096;
+            if self.spent < Asked::FEW {
+                return false;
+            }
         }
-        let there = log.look_for(off);
         self.new(log, off);
         if !there {
             want.push((log.addr(off / PIECE * PIECE) as usize, PIECE as usize));
@@ -2200,6 +2231,62 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    thread_local! {
+        /// Pages that the kernel was asked about.
+        pub static LOOKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    /// Documents written little by little lie far apart. A scan of them must not have the kernel look at all that lies between, but
+    /// find out when they are not in memory any more, and then read ahead as it does for others.
+    #[test]
+    #[cfg(not(feature = "tiny-segments"))]
+    fn scans_look_only_at_what_they_read() {
+        let dir = std::env::temp_dir().join(format!("kalkidb-apart-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| {}, |_| {}).unwrap();
+        let put = |n: usize| {
+            let mut d = vec![0; n];
+            d[..4].copy_from_slice(&(n as u32).to_le_bytes());
+            log.put(NOTE, 0, 0, &d).unwrap().off
+        };
+        let together: Vec<u64> = (0..8000).map(|_| put(1000)).collect();
+        let apart: Vec<u64> = (0..120).map(|_| (put(200), put(512 << 10)).0).collect();
+        log.sync();
+        // in a scan: documents that it lacks, and pages looked at
+        let scan = |offs: &[u64], cold: u32| {
+            log.cold.store(cold, Relaxed);
+            log.second.fetch_add(1, Relaxed);
+            LOOKED.set(0);
+            let (mut asked, mut want) = (Asked::default(), vec![]);
+            (offs.iter().filter(|o| asked.lacks(&log, **o, &mut want)).count(), LOOKED.get())
+        };
+        for cold in [0, COLD] {
+            let (lacks, pages) = scan(&apart, cold);
+            assert!(lacks == 0 && pages <= 2 * apart.len(), "{lacks} missing, {pages} pages looked at");
+        }
+        let (lacks, pages) = scan(&together, COLD);
+        assert!(lacks == 0 && pages > 7 * 256, "{lacks} missing, only {pages} pages looked at");
+        // the cache is emptied by others: nothing is known to be cold
+        let slot = (together[0] / SEG) as usize;
+        assert!(apart[100] / SEG == slot as u64 && log.tail.lock().unwrap().slot != slot);
+        log.forget(slot, &File::open(dir.join("00001.seg")).unwrap(), 0, SEG);
+        let there = |off: u64| in_memory(log.addr(off) as usize, 1);
+        if [together[0], together[4000], apart[100]].into_iter().any(there) {
+            eprintln!("the kernel keeps the file in memory here");
+        } else {
+            log.cold.store(0, Relaxed);
+            log.second.fetch_add(1, Relaxed);
+            let (mut asked, mut want) = (Asked::default(), vec![]);
+            assert!(asked.lacks(&log, together[0], &mut want) && log.is_cold());
+            assert_eq!(want, [(log.addr(together[0] / PIECE * PIECE) as usize, PIECE as usize)]);
+            let next = *together.iter().find(|o| **o / PIECE == together[0] / PIECE + 1).unwrap();
+            asked.lacks(&log, next, &mut want);
+            assert!(asked.front >= next / PIECE + AHEAD && asked.behind, "nothing is read ahead");
+            fetch(&mut want);
+        }
+        assert!(together.iter().chain(&apart).all(|o| log.intact(*o)));
+        drop(log);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     /// Members read the newest records from memory that has not reached the file yet, and check each one.
     #[test]
     fn records_can_be_checked_at_once() {
