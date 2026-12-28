@@ -9,13 +9,8 @@ use crate::project::Proj;
 use crate::query::{M, P, Path, seg_index};
 
 pub fn optimize(v: &mut Vec<Stage>) {
-    arrange(v, true);
-}
-/// `reads`: it is given the documents of a collection, not those that other stages have made, as in a $facet.
-fn arrange(v: &mut Vec<Stage>, reads: bool) {
     for s in v.iter_mut() {
-        let whole = !matches!(s, Stage::Facet(_));
-        s.inner_mut().into_iter().for_each(|p| arrange(p, whole));
+        s.inner_mut().into_iter().for_each(optimize);
         if let Stage::Match(m) = s {
             *m = std::mem::replace(m, M::True).tidy();
         }
@@ -24,14 +19,11 @@ fn arrange(v: &mut Vec<Stage>, reads: bool) {
     for i in 1..v.len() {
         let mut i = i;
         while let [rest @ .., Stage::Unwind { path, index, .. }, Stage::Sort(by)] = &v[..=i]
-            && !matches!(rest, [.., Stage::Lookup(l)] if l.to == *path) // those two are one stage in MongoDB, see before_joins
+            && !matches!(rest, [.., Stage::Lookup(l)] if l.to == *path) // those two are one stage in MongoDB, see order_after_joins
             && passes_unwind(by, path, index)
         {
             v.swap(i - 1, i);
             i -= 1;
-        }
-        if reads && let Some(to) = before_joins(&v[..=i]) {
-            v[to..=i].rotate_right(1);
         }
     }
     // each filter moves as far to the front as it can; the parts that cannot stay behind
@@ -75,27 +67,30 @@ fn arrange(v: &mut Vec<Stage>, reads: bool) {
 fn passes_unwind(by: &SortSpec, path: &Path, index: &Option<Path>) -> bool {
     !by.iter().any(|(p, _)| p.s.starts_with('\0') || placed(p) || meet(&p.s, &path.s) || index.as_ref().is_some_and(|x| head(&p.s) == head(&x.s)))
 }
-/// Where the $sort that comes last here goes when only filters and joins stand before it, some with the $unwind of what they
-/// add: to where the collection is read, so that an index may give the order and what a $limit leaves out is not joined.
-/// MongoDB joins first, so nothing may be able to fail that would then be done for fewer documents, or for more.
-fn before_joins(v: &[Stage]) -> Option<usize> {
-    let [rest @ .., Stage::Sort(by)] = v else { return None };
+/// The order that a $limit takes the first documents of, and how many joins, some with the $unwind of what they add, stand before
+/// it and nothing else. Made first by an index, only what the $limit wants is joined. MongoDB joins first, so nothing may be able
+/// to fail that would then be done for fewer documents, or for more.
+pub fn order_after_joins(v: &[Stage]) -> Option<(usize, &SortSpec)> {
+    let at = v.iter().position(|s| matches!(s, Stage::Sort(_)))?;
+    let Stage::Sort(by) = &v[at] else { return None };
     // two arrays cannot be sorted by, also in a document that a join drops; an _id is none
-    if by.iter().filter(|(p, _)| p.s != "_id").count() > 1 {
+    let single = by.iter().filter(|(p, _)| p.s != "_id").count() <= 1;
+    if !single || !matches!(v[at + 1..], [Stage::Limit(_), ..] | [Stage::Skip(_), Stage::Limit(_), ..]) {
         return None;
     }
-    let (mut i, mut joined) = (rest.len(), false);
-    loop {
-        i -= match &rest[..i] {
+    let (mut i, mut joined) = (at, false);
+    while i > 0 {
+        i -= match &v[..i] {
             [.., Stage::Lookup(l), Stage::Unwind { path, index, .. }] if l.to == *path && passes_unwind(by, path, index) && passes_lookup(by, l) => {
                 joined = true;
                 2
             }
             [.., Stage::Unwind { path, index, .. }] if passes_unwind(by, path, index) => 1,
             [.., Stage::Lookup(l)] if passes_lookup(by, l) => 1,
-            left => return (joined && left.iter().all(|s| matches!(s, Stage::Match(_)))).then_some(i),
+            _ => return None,
         };
     }
+    joined.then_some((at, by))
 }
 fn passes_lookup(by: &SortSpec, l: &Lookup) -> bool {
     l.far.is_none() && sound(l) && !by.iter().any(|(p, _)| p.s.starts_with('\0') || head(&p.s) == head(&l.to.s))

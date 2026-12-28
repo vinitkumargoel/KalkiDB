@@ -1137,6 +1137,16 @@ fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
         }
     }
 }
+/// Would an index give what this query finds in that order?
+pub fn in_order(c: &Coll, q: &Query, by: &[(Path, bool)], run: &mut Run) -> Res<bool> {
+    let only = state::allowed(c, q, run);
+    let hint = q.hint.as_ref().and_then(|h| get(h, b""));
+    let w = Want { filter: &q.filter, sort: by, limit: 0, hint: hint.as_ref(), fields: None, only: only.as_ref().map(|o| &o.0[..]), nulls: q.nulls, bounds: None, scored: q.asks & meta::TEXT != 0, skips: false, leads: false };
+    Ok(match plan::choose(&*c.look()?, &w)? {
+        Choice::Ready(p) => p.sorted,
+        Choice::NeedById => by[0].0.s == "_id",
+    })
+}
 /// Reads a $text for the text index the collection has.
 fn aim(c: &Coll, m: &mut M) -> Res<()> {
     if m.has_text() { search::aim(&*c.look()?, m) } else { Ok(()) }

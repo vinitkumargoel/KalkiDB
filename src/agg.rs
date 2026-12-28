@@ -1622,6 +1622,17 @@ impl Agg {
         }
         // Equalities on computed constants inside $expr can use an index too.
         q.filter = q.filter.with_expr_hints();
+        // Only where an index gives the order: without one a $sort would hold all documents, and behind the joins just the few that
+        // the $limit wants. The same if it comes to that anyway, so there must be a disk for them.
+        if env.run.on_disk
+            && q.sort.is_empty()
+            && (q.skip, q.limit) == (0, 0)
+            && let Some((at, by)) = crate::optimize::order_after_joins(&stages)
+            && crate::exec::in_order(&c, &q, by, env.run)?
+        {
+            q.sort = by.clone();
+            stages.remove(at);
+        }
         q.fields = deps(&stages, false).or_else(|| crate::optimize::wanted(&stages));
         if a.moved {
             q.fields = None;

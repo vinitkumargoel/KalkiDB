@@ -87,6 +87,18 @@ for keep in (False, True):   # only what is shown may be joined
     p = [{"$lookup": {"from": "o", "localField": "_id", "foreignField": "_id", "as": "j"}}, {"$unwind": {"path": "$j", "preserveNullAndEmptyArrays": keep}}, {"$sort": {"dt": -1}}, {"$limit": 10}]
     n = int(re.search(r"'totalDocsExamined': (\d+)", str(us[name].command("explain", {"aggregate": "t", "pipeline": p, "cursor": {}}, verbosity="executionStats")))[1])
     if n > 1000: bad += print("READS", n, "documents for ten") or 1
+# without an index for the order a $sort in front would hold all of the collection, which some may not
+us[name].long.insert_many([{"_id": i, "u": "%05d" % (i * 7919 % 40000) + "x" * 3000} for i in range(40000)])
+p = [{"$lookup": {"from": "o", "localField": "none", "foreignField": "none", "as": "j"}}, {"$unwind": {"path": "$j", "preserveNullAndEmptyArrays": True}}, {"$sort": {"u": -1}}, {"$limit": 10}, {"$project": {"_id": 1}}]
+us[name].o.delete_many({"_id": {"$gt": 0}})
+r = answer(us[name].long, p, {"allowDiskUse": False})
+if isinstance(r, int) or len(r) != 10: bad += print("NEEDS THE DISK", r) or 1
+# pages of rows that tie must hold each row once
+us[name].t.insert_many([{"dt": i % 7, "k": i % 3} for i in range(500)])
+for by in ("dt", "k"):
+    p = [{"$lookup": {"from": "o", "localField": "none", "foreignField": "none", "as": "j"}}, {"$unwind": "$j"}, {"$sort": {by: -1}}]
+    seen = [d["_id"] for n in range(0, 3500, 100) for d in us[name].t.aggregate(p + [{"$skip": n}, {"$limit": 100}])]
+    if len(seen) != 3500 or len(set(map(str, seen))) != 3500: bad += print("PAGES by", by, "show", len(seen), "rows,", len(set(map(str, seen))), "different ones") or 1
 while time.time() < end:
     docs, others = [doc(i) for i in range(R.choice([5, 40, 400]))], [doc(i) for i in range(R.choice([3, 8]))]
     if R.random() < 0.6:
