@@ -98,7 +98,9 @@ pub(super) fn walk(js: &mut Js, this: Val, a: &Args, whose: &str, gaps: bool, ba
             None if gaps => Undef,
             None => continue,
         };
-        let r = js.call(f, a.at(js, 1), &[v, Num(i as f64), Obj(o)])?;
+        // the function may take the item out of the list: it has to outlive the call all the same
+        js.vm.temp.push(v);
+        let r = js.call(f, a.at(js, 1), &[v, Num(i as f64), Obj(o)]).inspect_err(|_| js.vm.temp.truncate(mark))?;
         if let Some(r) = each(js, v, i, r)? {
             return Ok(Some(r));
         }
@@ -135,6 +137,8 @@ pub(super) fn sorted(js: &mut Js, mut v: Vec<Val>, f: Val, msg: &str) -> R<Vec<V
     }
     js.work(v.len() * 2)?;
     v.retain(|x| *x != Undef);
+    // a compare function or a toString may take items out of the list they came from: they have to stay
+    js.vm.temp.extend_from_slice(&v);
     let total = v.len();
     if f == Undef {
         let mut t = vec![];

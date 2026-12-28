@@ -1393,6 +1393,8 @@ fn revive(js: &mut Js, holder: Val, k: Key, f: Val, depth: u32) -> R<Val> {
     }
     let v = js.get(holder, k)?;
     if let Obj(o) = v {
+        // the function may have put this object there itself and may take it out again, while its parts are read
+        js.vm.temp.push(v);
         let mark = js.vm.temp.len();
         for k in js.keys(o, false, false)? {
             let x = revive(js, v, k, f, depth + 1)?;
