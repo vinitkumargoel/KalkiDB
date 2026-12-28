@@ -65,11 +65,17 @@ impl Odd {
         let f = &self.all[w as usize];
         !f.lost && f.rids.is_empty() && f.until <= oldest
     }
-    /// Those with an array or a value that keys cannot give back, and the state that this list is good for. None: nobody knows them all.
-    pub fn who(&self) -> Option<(u64, Vec<u32>)> {
+    /// At most so many have an array or a value that keys cannot give back. None: nobody knows them all.
+    pub fn some(&self) -> Option<usize> {
         let [a, _, o] = &self.all;
-        (!a.lost && !o.lost).then(|| (self.ver, a.rids.union(&o.rids).copied().collect()))
+        (!a.lost && !o.lost).then(|| a.rids.len() + o.rids.len())
     }
+    /// Those, once each.
+    pub fn who(&self) -> Vec<u32> {
+        let [a, _, o] = &self.all;
+        a.rids.union(&o.rids).copied().collect()
+    }
+    /// The state that this list is good for.
     pub fn ver(&self) -> u64 {
         self.ver
     }

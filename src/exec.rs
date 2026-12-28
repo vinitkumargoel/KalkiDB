@@ -1859,13 +1859,13 @@ impl Cursor {
                     if n > 0 || *left >= 0 || !std::ptr::eq(lo, &ranges[0].0) || !ix.tells_most(&q.filter, lo, hi, true) {
                         return Ok(None);
                     }
-                    let Some((ver, who)) = ix.odd.who().filter(|w| w.1.len() <= ASIDE) else { return Ok(None) };
-                    // to look at each takes longer than to count many keys
-                    let least = who.len() * 8;
+                    let Some(some) = ix.odd.some().filter(|n| *n <= ASIDE) else { return Ok(None) };
+                    // to look at each takes longer than to count many keys, or to go through a few matches
+                    let least = some * 16;
                     if ranges.iter().fold(0, |n, (lo, hi)| n + ix.tree.count(lo, hi, least - n.min(least))) < least {
                         return Ok(None);
                     }
-                    aside = Some((ix.born, ver, who));
+                    aside = Some((ix.born, ix.odd.ver(), ix.odd.who()));
                 }
                 let (some, next) = ix.tree.count_on(&key, hi, STEP.min(want - n));
                 drop(d);
