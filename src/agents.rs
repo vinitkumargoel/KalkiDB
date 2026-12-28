@@ -1,6 +1,7 @@
 //! Agents: programs with an AI model behind them, which come in through mcp.rs with a key instead of a password. Each is a user of the
 //! database "$external" with a role of its own, so that the rights hold for it as for everybody else. What rights can't say (hidden
-//! fields, limits, when the key ends) is kept in the user's customData, and tools.rs sees to it.
+//! fields, what it has to ask for, limits, when the key ends) is kept in the user's customData, and tools.rs sees to it. What agents
+//! change, and what becomes of agents, is written down by changes.rs.
 use crate::bson::*;
 use crate::cmd::{Cx, Server, Session};
 use crate::err::*;
@@ -8,7 +9,7 @@ use crate::exec::now_ms;
 use crate::oplog::doc;
 use crate::rights::On;
 use crate::store::{Catalog, User};
-use crate::{auth, web};
+use crate::{auth, changes, web};
 use aws_lc_rs::{constant_time, digest};
 use std::net::IpAddr;
 
@@ -22,15 +23,27 @@ const LOG_SIZE: i64 = 32 << 20;
 const MOST_ACCESS: usize = 200;
 const MOST_HIDDEN: usize = 100;
 
-/// What an agent may read: a collection, or a whole database, without some of the fields.
+/// Whether an agent may do something.
+#[derive(Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Debug)]
+pub enum Mode {
+    Off,
+    /// Only what a person has approved.
+    Ask,
+    Allow,
+}
+const MODES: [(&str, Mode); 3] = [("off", Mode::Off), ("ask", Mode::Ask), ("allow", Mode::Allow)];
+/// What an agent may read: a collection, or a whole database, without some of the fields. And what it may change there.
 pub struct Access {
     pub db: String,
     /// None: all collections, also later ones.
     pub coll: Option<String>,
     pub hide: Vec<String>,
+    /// One for each of changes::ACTS.
+    pub acts: [Mode; 5],
 }
-/// Name, least, usual and most of each limit: seconds and documents of a call, kilobytes of its answer, calls in a minute and at a time.
-const LIMITS: [(&str, i64, i64, i64); 5] = [("seconds", 1, 10, 300), ("docs", 1, 100, 1000), ("kb", 1, 256, 4096), ("minute", 1, 60, 600), ("once", 1, 2, 8)];
+/// Name, least, usual and most of each limit: seconds and documents of a call, kilobytes of its answer, calls in a minute and at a time,
+/// and documents that one call may change.
+const LIMITS: [(&str, i64, i64, i64); 6] = [("seconds", 1, 10, 300), ("docs", 1, 100, 1000), ("kb", 1, 256, 4096), ("minute", 1, 60, 600), ("once", 1, 2, 8), ("writes", 1, 100, 1000)];
 pub struct Agent {
     pub id: String,
     /// Of its user.
@@ -50,7 +63,7 @@ pub struct Agent {
     pub values: bool,
     /// It may read large collections from one end to the other.
     pub scans: bool,
-    limits: [i64; 5],
+    limits: [i64; 6],
     pub stopped: bool,
 }
 /// Databases of the server itself, which no agent gets.
@@ -99,7 +112,7 @@ impl Agent {
         })
     }
     /// What the dashboard shows as well.
-    fn put_settings(&self, o: &mut Vec<u8>) {
+    pub fn put_settings(&self, o: &mut Vec<u8>) {
         let list = self.access.iter().map(|a| {
             V::own(
                 DOC,
@@ -109,6 +122,8 @@ impl Agent {
                         o.str("coll", c);
                     }
                     o.raw(ARRAY, b"hide", &V::array(a.hide.iter().map(|h| V::str(h))).b);
+                    let word = |m: Mode| MODES.iter().find(|x| x.1 == m).map_or("off", |x| x.0);
+                    o.doc("may", &doc(|o| changes::ACTS.iter().zip(a.acts).for_each(|(k, m)| o.str(k, word(m)))));
                 }),
             )
         });
@@ -136,6 +151,10 @@ impl Agent {
     pub fn once(&self) -> i64 {
         self.limits[4]
     }
+    /// Documents that one call may change.
+    pub fn writes(&self) -> i64 {
+        self.limits[5]
+    }
     pub fn expired(&self) -> bool {
         self.expires.is_some_and(|t| t <= now_ms())
     }
@@ -152,7 +171,20 @@ impl Agent {
         hide.dedup_by(|b, a| overlap(a, b));
         Some(hide)
     }
-    /// The privileges of its role.
+    /// May it do this (a place in changes::ACTS) to this collection? What is said of the collection counts more than what is said of its
+    /// database. Where something is hidden nothing can be changed, because the answers would tell of it.
+    pub fn may_change(&self, db: &str, coll: &str, act: usize) -> Mode {
+        if self.sees(db, coll).is_none_or(|hide| !hide.is_empty()) {
+            return Mode::Off;
+        }
+        let here = |own: bool| self.access.iter().filter(move |a| a.db == db && if own { a.coll.as_deref() == Some(coll) } else { a.coll.is_none() }).filter_map(|a| a.acts.get(act).copied()).min();
+        here(true).or(here(false)).unwrap_or(Mode::Off)
+    }
+    /// Is there anything where it may do this?
+    pub fn changes(&self, act: usize) -> bool {
+        self.access.iter().any(|a| a.acts.get(act).is_some_and(|m| *m != Mode::Off))
+    }
+    /// The privileges of its role. What it has to ask for is not among them: whoever approves it uses their own.
     fn privileges(&self) -> Vec<u8> {
         let acts = |o: &mut Vec<u8>, list: &[&str]| o.raw(ARRAY, b"actions", &V::array(list.iter().map(|a| V::str(a))).b);
         let on = self.access.iter().map(|a| {
@@ -164,7 +196,16 @@ impl Agent {
                         o.str("collection", a.coll.as_deref().unwrap_or(""));
                     }),
                 );
-                acts(o, if a.coll.is_some() { &["find", "listIndexes", "collStats"] } else { &["find", "listIndexes", "collStats", "listCollections"] });
+                let mut can = vec!["find", "listIndexes", "collStats"];
+                if a.coll.is_none() {
+                    can.push("listCollections");
+                }
+                for (m, rights) in a.acts.iter().zip([&["insert"][..], &["update"], &["remove"], &["createCollection", "createIndex"], &[]]) {
+                    if *m == Mode::Allow {
+                        can.extend(rights);
+                    }
+                }
+                acts(o, &can);
             })
         });
         let mut own = vec![];
@@ -186,7 +227,9 @@ impl Agent {
 fn accesses(d: &[u8]) -> Vec<Access> {
     let one = |e: El| {
         let hide = get(e.v, b"hide").iter().flat_map(|h| h.items()).filter_map(|h| h.as_str().map(str::to_string)).collect();
-        Some(Access { db: opt_str(e.v, "db")?.into(), coll: opt_str(e.v, "coll").map(str::to_string), hide })
+        let may = opt_doc(e.v, "may");
+        let acts = changes::ACTS.map(|k| opt_str(may, k).and_then(|w| MODES.iter().find(|m| m.0 == w)).map_or(Mode::Off, |m| m.1));
+        Some(Access { db: opt_str(e.v, "db")?.into(), coll: opt_str(e.v, "coll").map(str::to_string), hide, acts })
     };
     get(d, b"access").filter(|a| a.t == ARRAY).iter().flat_map(|a| a.items()).filter(|e| e.t == DOC).filter_map(one).collect()
 }
@@ -206,7 +249,7 @@ pub fn find(cat: &Catalog, key: &str) -> Option<Agent> {
     let sum = digest::digest(&digest::SHA256, key.as_bytes());
     constant_time::verify_slices_are_equal(&a.key, sum.as_ref()).ok().map(|()| a)
 }
-fn agent(cat: &Catalog, id: &str) -> Res<Agent> {
+pub fn agent(cat: &Catalog, id: &str) -> Res<Agent> {
     let name = format!("{NAME}{id}");
     let u = cat.users.iter().find(|u| u.name == name && u.db == "$external");
     u.and_then(Agent::of).map_or_else(|| err(11, "There is no such agent any more."), Ok)
@@ -238,9 +281,9 @@ pub fn ask(srv: &Server, sess: &mut Session, body: &[u8]) -> Res<Vec<u8>> {
     }
 }
 /// A session of the server itself.
-fn own(srv: &Server) -> Session {
+pub fn own(srv: &Server) -> Session {
     let here = IpAddr::from([127, 0, 0, 1]);
-    let mut s = web::session(srv, "KalkiDB agent log", "127.0.0.1:0", here, here, None);
+    let mut s = web::session(srv, "KalkiDB agents", "127.0.0.1:0", here, here, None);
     auth::be_member(&mut s);
     s
 }
@@ -339,6 +382,15 @@ fn settings(a: &mut Agent, d: &[u8]) -> Res<()> {
         if x.hide.len() > MOST_HIDDEN {
             return bad(format!("At most {MOST_HIDDEN} fields can be hidden in one entry."));
         }
+        if x.acts[4] == Mode::Allow {
+            return bad("Dropping something can't be undone, so an agent always has to ask for it.");
+        }
+        let hides = |y: &Access| !y.hide.is_empty() && y.db == x.db && (y.coll.is_none() || x.coll.is_none() || y.coll == x.coll);
+        // (a whole database may have single collections with hidden fields, which then stay as they are)
+        if x.acts.iter().any(|m| *m != Mode::Off) && a.access.iter().any(|y| hides(y) && (x.coll.is_some() || y.coll.is_none())) {
+            let name = x.coll.as_ref().map_or(x.db.clone(), |c| format!("{}.{c}", x.db));
+            return bad(format!("{name} has hidden fields, so an agent can only read it. Show all of its fields, or let it change nothing there."));
+        }
     }
     [a.perf, a.log, a.values, a.scans] = ["perf", "log", "values", "scans"].map(|k| opt_bool(d, k, false));
     a.expires = get(d, b"expires").filter(|e| e.t == DATE).map(|e| e.millis());
@@ -346,7 +398,7 @@ fn settings(a: &mut Agent, d: &[u8]) -> Res<()> {
     for (i, (k, least, usual, most)) in LIMITS.iter().enumerate() {
         a.limits[i] = opt_int(given, k, *usual);
         if !(*least..=*most).contains(&a.limits[i]) {
-            let what = ["seconds for a call", "documents in an answer", "kilobytes in an answer", "calls in a minute", "calls at a time"][i];
+            let what = ["seconds for a call", "documents in an answer", "kilobytes in an answer", "calls in a minute", "calls at a time", "documents changed by a call"][i];
             return bad(format!("The number of {what} has to be from {least} to {most}."));
         }
     }
@@ -439,6 +491,7 @@ pub fn manage(srv: &Server, sess: &mut Session, by: &str, body: &[u8], o: &mut V
             });
             o.raw(ARRAY, b"agents", &V::array(all).b);
         }
+        "writes" | "write" | "approve" | "refuse" => changes::manage(srv, sess, by, body, o)?,
         "log" => past(srv, opt_str(body, "id"), opt_bool(body, "recent", false), o)?,
         "new" => {
             let id = crate::hash::hex(&random_bytes::<6>());
@@ -456,49 +509,52 @@ pub fn manage(srv: &Server, sess: &mut Session, by: &str, body: &[u8], o: &mut V
                 log: false,
                 values: false,
                 scans: false,
-                limits: [0; 5],
+                limits: [0; 6],
                 stopped: false,
             };
             settings(&mut a, body)?;
-            save(srv, sess, &a, true, Some(&sources(body)))?;
+            changes::managed(srv, &a, by, "made", true, || save(srv, sess, &a, true, Some(&sources(body))))?;
             o.str("id", &a.id);
             o.str("key", &key);
         }
         "change" => {
             let mut a = old()?;
             settings(&mut a, body)?;
-            save(srv, sess, &a, false, Some(&sources(body)))?;
+            changes::managed(srv, &a, by, "changed", true, || save(srv, sess, &a, false, Some(&sources(body))))?;
         }
         "key" => {
             let mut a = old()?;
             let (key, kept) = new_key(&a.id);
             a.key = kept;
-            save(srv, sess, &a, false, None)?;
+            changes::managed(srv, &a, by, "new key", false, || save(srv, sess, &a, false, None))?;
             o.str("key", &key);
         }
         "stop" => {
             let mut a = old()?;
             a.stopped = opt_bool(body, "stopped", true);
-            save(srv, sess, &a, false, None)?;
+            changes::managed(srv, &a, by, if a.stopped { "stopped" } else { "started" }, false, || save(srv, sess, &a, false, None))?;
         }
         "stopAll" => {
             let all: Vec<Agent> = srv.db.catalog()?.users.iter().filter_map(Agent::of).filter(|a| !a.stopped).collect();
             for mut a in all {
                 a.stopped = true;
-                save(srv, sess, &a, false, None)?;
+                changes::managed(srv, &a, by, "stopped", false, || save(srv, sess, &a, false, None))?;
             }
         }
         "delete" => {
-            let name = old()?.name();
-            ask(
-                srv,
-                sess,
-                &doc(|o| {
-                    o.str("dropUser", &name);
-                    o.str("$db", "$external");
-                }),
-            )?;
-            drop_role(srv, sess, &name)?;
+            let a = old()?;
+            let name = a.name();
+            changes::managed(srv, &a, by, "deleted", false, || {
+                ask(
+                    srv,
+                    sess,
+                    &doc(|o| {
+                        o.str("dropUser", &name);
+                        o.str("$db", "$external");
+                    }),
+                )?;
+                drop_role(srv, sess, &name).map(|_| ())
+            })?;
         }
         _ => return bad("The page asks for something that this server doesn't know."),
     }
@@ -509,8 +565,8 @@ pub fn manage(srv: &Server, sess: &mut Session, by: &str, body: &[u8], o: &mut V
 mod tests {
     use super::*;
     fn sees(access: &[(&str, Option<&str>, &[&str])]) -> Agent {
-        let access = access.iter().map(|(db, coll, hide)| Access { db: db.to_string(), coll: coll.map(str::to_string), hide: hide.iter().map(|h| h.to_string()).collect() }).collect();
-        Agent { id: "a".into(), user: [0; 16], label: "A".into(), owner: "o".into(), key: vec![7; 32], created: 5, expires: Some(6), access, perf: true, log: false, values: false, scans: true, limits: [1, 2, 3, 4, 5], stopped: false }
+        let access = access.iter().map(|(db, coll, hide)| Access { db: db.to_string(), coll: coll.map(str::to_string), hide: hide.iter().map(|h| h.to_string()).collect(), acts: [Mode::Off; 5] }).collect();
+        Agent { id: "a".into(), user: [0; 16], label: "A".into(), owner: "o".into(), key: vec![7; 32], created: 5, expires: Some(6), access, perf: true, log: false, values: false, scans: true, limits: [1, 2, 3, 4, 5, 6], stopped: false }
     }
     #[test]
     fn what_an_agent_sees() {
@@ -522,6 +578,27 @@ mod tests {
             assert!(a.sees(db, coll).is_none(), "{db}.{coll}");
         }
         assert!(overlap("a.b", "a") && overlap("a", "a.b") && overlap("a", "a") && !overlap("ab", "a") && !overlap("a.b", "a.c"));
+    }
+    #[test]
+    fn what_an_agent_changes() {
+        use Mode::*;
+        let mut a = sees(&[("shop", None, &[]), ("shop", Some("orders"), &[]), ("shop", Some("users"), &["mail"]), ("shop", Some("orders"), &[])]);
+        a.access[0].acts = [Allow, Allow, Ask, Off, Ask];
+        a.access[1].acts = [Ask, Off, Allow, Off, Off];
+        a.access[2].acts = [Allow; 5];
+        a.access[3].acts = [Allow, Allow, Allow, Off, Off];
+        let all = |a: &Agent, c: &str| [0, 1, 2, 3, 4].map(|i| a.may_change("shop", c, i));
+        // the collection's own words count, the strictest of them, and nothing changes where something is hidden
+        assert_eq!(all(&a, "other"), [Allow, Allow, Ask, Off, Ask]);
+        assert_eq!(all(&a, "orders"), [Ask, Off, Allow, Off, Off]);
+        assert_eq!(all(&a, "users"), [Off; 5]);
+        assert_eq!((a.may_change("admin", "x", 0), a.may_change("shop", "system.views", 0), a.may_change("shop", "other", 9)), (Off, Off, Off));
+        let b = Agent { access: accesses(&a.to_doc()), ..sees(&[]) };
+        assert_eq!(all(&b, "other"), all(&a, "other"));
+        // rights are only for what needs no approval
+        a.access.truncate(1);
+        let rights = crate::expr::json(&El { t: ARRAY, key: b"", v: &a.privileges() });
+        assert!(rights.contains("\"update\"") && !rights.contains("remove") && !rights.contains("drop") && !rights.contains("create"), "{rights}");
     }
     #[test]
     fn settings_come_back() {

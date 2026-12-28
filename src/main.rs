@@ -23,6 +23,7 @@ mod btree;
 mod bucket_auto;
 mod bulk;
 mod calculus;
+mod changes;
 mod check;
 mod cluster;
 mod cmd;
@@ -195,6 +196,7 @@ const USAGE: &str = "kalkidb: a small, fast database that speaks MongoDB's proto
                      opening it to other machines needs --auth
   --mcp <address:port>        let AI agents in, over the Model Context Protocol at /mcp (default: off); needs --auth.
                      The dashboard's page Agents makes their keys and says what each may do
+  --agentHistory <days>       how long it is kept what agents have changed, 0 for ever (default: 365)
   --replyMemory <n>  megabytes of replies that may wait for clients that read slowly, at least 64 (default: a sixth of the memory);
                      past that the slowest readers are disconnected
   --networkMessageCompressors <names>  how messages may be compressed for clients that ask for it (default: snappy,zstd,zlib), or disabled
@@ -376,6 +378,10 @@ fn main() {
             }
             "--dashboard" => dash = Some(val()),
             "--mcp" => door = Some(val()),
+            "--agentHistory" => {
+                let days = val().parse().ok().filter(|n| (0..=36_500).contains(n)).unwrap_or_else(|| fail("--agentHistory needs a number of days from 0 to 36500"));
+                changes::DAYS.store(days, std::sync::atomic::Ordering::Relaxed);
+            }
             "--shardsvr" => part(mesh::Part::Shard),
             "--configsvr" => part(mesh::Part::Config),
             "--configdb" => {

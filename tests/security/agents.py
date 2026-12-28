@@ -525,26 +525,30 @@ def broken_requests(b):
         same({r[0] for r in pool.map(lambda _: a.rpc("tools/list"), range(300))}, {200})
 
 
-@test
-def members_of_a_replica_set(b):
-    """An agent that is made at the first member can use the others too, and each keeps its own log."""
-    lab, ports = b.lab, [servers.free_port() for _ in range(2)]
-    keys = lab.dir if hasattr(lab, "dir") else "/tmp"
-    path = os.path.join(keys, f"agents-{os.getpid()}.key")
+def replica_set(b):
+    """Two members with the user boss, the first of them primary: the members, their doors for agents and dashboards, and the key file."""
+    lab, ports, dashes = b.lab, [servers.free_port() for _ in range(2)], [servers.free_port() for _ in range(2)]
+    path = os.path.join(lab.home, f"agents-{ports[0]}.key")
     with open(path, "w") as f:
         f.write(base64.b64encode(os.urandom(60)).decode())
     os.chmod(path, 0o600)
-    dash = servers.free_port()
-    all = [lab.add("ours", [b.binary, "--dbpath", "{data}", "--port", "{port}", "--replSet", "rs", "--keyFile", path, "--dashboard", f"127.0.0.1:{dash}" if i == 0 else "off", "--mcp", f"127.0.0.1:{p}"]) for i, p in enumerate(ports)]
+    all = [lab.add("ours", [b.binary, "--dbpath", "{data}", "--port", "{port}", "--replSet", "rs", "--keyFile", path, "--dashboard", f"127.0.0.1:{d}", "--mcp", f"127.0.0.1:{p}"]) for p, d in zip(ports, dashes)]
     w = Wire(all[0].port)
-    r = w.run({"replSetInitiate": {"_id": "rs", "members": [{"_id": i, "host": f"localhost:{s.port}", "priority": 1 - i} for i, s in enumerate(all)]}, "$db": "admin"})
+    r = w.run({"replSetInitiate": {"_id": "rs", "members": [{"_id": i, "host": f"localhost:{s.port}", "priority": 2 - i} for i, s in enumerate(all)]}, "$db": "admin"})
     assert r["ok"] == 1, r
     for _ in range(200):
         if w.run({"hello": 1, "$db": "admin"}).get("isWritablePrimary"):
             break
         time.sleep(.05)
     assert w.run(ROOT)["ok"] == 1
-    web = Web(dash)
+    return all, ports, dashes, path
+
+
+@test
+def members_of_a_replica_set(b):
+    """An agent that is made at the first member can use the others too, and each keeps its own log."""
+    all, ports, dashes, path = replica_set(b)
+    web = Web(dashes[0])
     same(web.sign_in(), "ok")
     r = Wire(all[0].port, ("boss", PW)).run({"insert": "things", "documents": [{"_id": 1, "x": 5}], "writeConcern": {"w": 2}, "$db": "shop"})
     assert r["ok"] == 1, r
@@ -564,7 +568,7 @@ def members_of_a_replica_set(b):
     os.unlink(path)
 
 
-def main():
+def main(TESTS=TESTS, name="agents"):
     p = argparse.ArgumentParser()
     p.add_argument("--binary", default=os.path.join(HERE, "../../target/release/kalkidb"))
     p.add_argument("--show", action="store_true", help="also show what went wrong on stderr")
@@ -582,7 +586,7 @@ def main():
         with concurrent.futures.ThreadPoolExecutor(3) as pool:
             for f, (detail, error) in zip(tests, pool.map(run, tests)):
                 failed += error is not None
-                print(json.dumps({"id": f"agents / {f.__name__.replace('_', ' ')}", "area": "Users and security", "feature": "AI agents", "status": "fail" if error else "pass", "detail": detail}), flush=True)
+                print(json.dumps({"id": f"{name} / {f.__name__.replace('_', ' ')}", "area": "Users and security", "feature": "AI agents", "status": "fail" if error else "pass", "detail": detail}), flush=True)
                 if args.show and error:
                     print(error, file=sys.stderr)
         for s in b.lab.procs:
