@@ -1487,8 +1487,9 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
     let deep = cu.fills() && names.iter().any(|n| n.contains('.'));
     let whole = scan || any_order && !deep && cu.broad(env.run)?;
     let (Key::Ex(by) | Key::Bucket(by, ..) | Key::Field(_, by)) = &*key;
-    let args: Vec<&Ex> = accs.iter().map(|a| &a.arg).collect();
-    let query = |cu: &Cursor| hash_secret(0, format!("{by:?}{args:?}{:?}{whole}", cu.q.filter).as_bytes());
+    let kind = std::mem::discriminant(&*key);
+    let args: Vec<_> = accs.iter().map(|a| (a.op, &a.arg)).collect();
+    let query = |cu: &Cursor| hash_secret(0, format!("{kind:?}{by:?}{args:?}{:?}{whole}", cu.q.filter).as_bytes());
     if cu.c.look()?.cols.vain.has(|| query(cu)) {
         return Ok(());
     }

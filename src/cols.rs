@@ -833,22 +833,23 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], must: bool, reads: Reads, 
         }
         let mut all = true;
         let n = d.ids.len();
-        // a command may ask more than once, but reads the documents once
-        let more = matches!(reads, Reads::More { .. });
-        let again = if more { run.columned } else { run.columned.replace(c.id) } == Some(c.id);
         let (docs, make) = match reads {
-            Reads::More { docs, make } => (if again { 0 } else { docs }, make),
-            _ if again => (0, true),
+            Reads::More { docs, make } => (docs, make),
             Reads::Some(docs) => (docs, true),
             Reads::All => (n, true),
         };
+        // a command may ask more than once, but reads the documents once: that must not look like several that want a column
+        let again = run.columned == Some(c.id);
+        if !matches!(reads, Reads::More { .. }) {
+            run.columned = Some(c.id);
+        }
         let need = n * 3 * names.iter().filter(|p| s.col(p).is_none()).count();
         for p in &names {
             if s.col(p).is_some() {
                 continue;
             }
             let h = s.heat.entry(p.to_string()).or_default();
-            h.0 += docs;
+            h.0 += if again { 0 } else { docs };
             all &= make && h.0 >= ASKED * n - n / 4 && h.1 <= now;
         }
         if !all && must {

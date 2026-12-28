@@ -140,6 +140,18 @@ def a_batch_makes_no_column(c, t):
     print(f"  {worst * 1000:.0f} ms"); assert worst < 0.1 and status(c)["columnBytes"] == 0, (worst, status(c)["columnBytes"])
 
 @rule()
+def one_write_before_each_query(c, t):
+    """What turns out not to be possible with columns alone still uses the one of the filter."""
+    fill(t, 300000, lambda i: {"_id": i, "city": i % 300, "arr": [i, i + 1], "g": i % 9, **({"s": "x" * 900 + str(i)} if i < 60000 else {})})
+    for q in [lambda: list(t.find({"city": 7}).sort("arr", 1).limit(10)), lambda: t.distinct("arr", {"city": 7}), lambda: list(t.aggregate([{"$match": {"city": 7}}, {"$group": {"_id": "$arr"}}]))]:
+        for _ in range(4): q()
+        for i in range(4): t.update_one({"_id": i}, {"$inc": {"city": 1}}); reads(c, q)
+    def most(op): return lambda: list(t.aggregate([{"$group": {"_id": "$g", "s": {op: "$s"}}}, {"$project": {"n": {"$strLenCP": {"$toString": {"$type": "$s"}}}}}]))
+    for _ in range(3): most("$max")()
+    for _ in range(3): most("$push")()
+    reads(c, most("$max"))
+
+@rule()
 def one_odd_value(c, t):
     """One double among dates or longs does not make their column useless."""
     fill(t, 50000, lambda i: {"_id": i, "d": datetime.datetime(2020, 1, 1) + datetime.timedelta(minutes=i), "l": Int64(i * 10 ** 9)}); t.insert_one({"_id": -1, "d": 1.5, "l": 1.5})
