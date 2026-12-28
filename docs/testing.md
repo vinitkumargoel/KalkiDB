@@ -43,13 +43,14 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/sameindex.py` | an index is dropped and made again under the same name, by another field, while others read: they get every document or an error |
 | `tests/notscan.py` | the same for `$ne`, `$nin`, `$not` and `$exists` over values of every type and kinds of index |
 | `tests/countscan.py` | counts by an index, with `count` and in pipelines, must say what a scan and MongoDB say, also in transactions and while others write |
-| `tests/snapscan.py` | random reads in transactions, of snapshots and with open cursors, while others write: they must find what a simple model holds |
+| `tests/snapscan.py` | random reads in transactions, of snapshots and with open cursors, while others write: they must find what a simple model holds, and indexes of all kinds, also ones made later, what a scan of the same snapshot finds. Run it with a debug build too (`cargo build`): that one checks at each such read that `Extra::replaced` was told of all keys that changed |
 | `tests/builds.py` | builds and drops indexes, and changes and deletes documents in masses, while others read and write: indexes must find what scans find, and nobody may wait for long |
 | `tests/planscan.py` | matches that are few or many, spread out or all at one end of the order asked for: which index is used may change how much is read, never the answer, and `explain` must show that little is read |
 | `tests/oddplans.py` | random indexes of every kind over values of every type: whichever plan is tried or given up, the answer and its order must be a scan's, also in transactions, beside writers and for `findAndModify` |
 | `tests/skipscan.py` | filters on later fields of an index only: hopping from one value of the first field to the next must find what a scan finds, in the right order, also while others write |
 | `tests/chaos/run.py` | replica sets and sharded clusters whose members are killed, cut off, frozen and run out of disk, while transactions and chunk moves go on |
 | `tests/many.py` | `updateMany` and `deleteMany` in collections of all sizes, by one client against a model and by many at once, with transactions: each match must be changed once, and an index counted once, also when the command moves to another thread |
+| `tests/seekscan.py` | conditions on later fields of an index, after one without a condition or with a range: passing over the keys that can't match must find what a scan finds, in the right order, also beside writers, in snapshots and transactions, and give what an older version gives, whose port it takes too |
 | `tests/filterorder.py` | filters whose conditions stand in any order must find what the conditions find one by one |
 | `tests/exprscan.py` | filters inside `$expr`, as Prisma sends them and random ones: with an index they must find what the expression finds document by document, in every kind of command, and must not read a whole collection |
 | `tests/pipeorder.py` | random pipelines must answer the same when their stages may not change places |

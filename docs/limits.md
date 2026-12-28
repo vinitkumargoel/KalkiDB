@@ -73,6 +73,7 @@ What to know before you move an application over. [compatibility.md](compatibili
 - **A damaged file** is noticed at a start, by `validate`, by the cleaner and by the copy to a new member, not by each read. [recovery.md](recovery.md) says what to do.
 - **What stays open costs disk.** A transaction or a snapshot keeps every version that has been written since it began; the space is free a few seconds after it
   ends. `noCursorTimeout` cursors end with their session, 30 minutes after the client last used it.
+  Each read by an index in it also looks at every document that others have deleted since, or given other keys in any index.
 
 ## Crowds
 
