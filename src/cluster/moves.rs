@@ -224,7 +224,11 @@ pub(super) fn move_primary(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if let Err(e) = bring(&op, &boss, name, &from, to, &mut moved, &mut views).and_then(|_| op.still()) {
         // in a thread of its own, as this command may have been ended, and then nothing it asks is sent
         std::thread::scope(|s| {
-            let _ = std::thread::Builder::new().spawn_scoped(s, || leave(&op, &boss, name, to, &moved, &views)).map(|t| t.join());
+            let clean = || {
+                op.end(None); // nothing will be committed any more, so writes may go on
+                leave(&op, &boss, name, to, &moved, &views);
+            };
+            let _ = std::thread::Builder::new().spawn_scoped(s, clean).map(|t| t.join());
         });
         return Err(e);
     }
@@ -336,7 +340,10 @@ pub(super) fn bring(op: &Op, boss: &Boss, db: &str, from: &str, to: &str, moved:
     }
     Ok(())
 }
+/// How long movePrimary may take to clean up when it gives up. The database is held meanwhile, and the new shard may be gone.
+const LEAVING: Duration = Duration::from_secs(10);
 /// Takes away what a movePrimary that gave up has put on the new shard. Only for one that has certainly not been committed.
+/// What it does not get to in its time stays: copies are found by `shard::clean` later, a view is in the way of the next move.
 pub(super) fn leave(op: &Op, boss: &Boss, db: &str, to: &str, moved: &[Entry], views: &[String]) {
     // that this is written shows that this is still the primary and the change still its own: after another one, the names
     // at `to` may be the real ones
@@ -347,6 +354,8 @@ pub(super) fn leave(op: &Op, boss: &Boss, db: &str, to: &str, moved: &[Entry], v
     if !matches!(boss.write(&alter("pending", &q, &doc(|o| o.doc("$set", &doc(|o| o.bool("leaving", true)))))), Ok(1)) {
         return;
     }
+    let end = Instant::now() + LEAVING;
+    let left = || end.saturating_duration_since(Instant::now());
     let drop = |coll: &str| {
         let d = doc(|o| {
             o.str("drop", coll);
@@ -354,21 +363,29 @@ pub(super) fn leave(op: &Op, boss: &Boss, db: &str, to: &str, moved: &[Entry], v
             put_majority(o);
             o.str("$db", db);
         });
-        if let Err(e) = boss.ask(to, &d, SHORT) {
+        if let Err(e) = boss.ask(to, &d, left()) {
             crate::server::say('W', "SHARDING", &format!("removing what was copied of {db}.{coll} from {to}: {}", e.msg));
         }
     };
-    views.iter().for_each(|v| drop(v));
+    for v in views {
+        if left().is_zero() {
+            return;
+        }
+        drop(v);
+    }
     for e in moved.iter().filter(|e| e.kind != "view") {
+        if left().is_zero() {
+            return;
+        }
         // a copy that is still being filled would bring it back
         let d = doc(|o| {
             o.str("_taken", "");
             o.str("into", &format!("{db}.{}", e.name));
             o.str("$db", "admin");
         });
-        let _ = boss.ask(to, &d, SHORT);
+        let _ = boss.ask(to, &d, left());
         // only the one that came from here: another of the name is not this move's to remove
-        if listed(boss, to, &format!("{db}.{}", e.name)).ok().flatten().is_some_and(|d| listed_uuid(&d) == e.uuid) {
+        if boss.m.set(to).and_then(|s| mesh::listing(&s, &format!("{db}.{}", e.name), left())).ok().flatten().is_some_and(|d| listed_uuid(&d) == e.uuid) {
             drop(&e.name);
         }
     }

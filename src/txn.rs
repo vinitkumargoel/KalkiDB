@@ -745,7 +745,7 @@ pub fn snapshot(cx: &Cx, at: Option<u64>) -> Res<Snap> {
     db.sessions.promises.decided(db, snap.ts)?;
     Ok(snap)
 }
-pub use crate::hash::hex;
+use crate::hash::hex;
 mod commit;
 /// The optime a readConcern asks to read at, and its level.
 pub fn snapshot_of(cx: &Cx) -> Res<(Option<u64>, String)> {

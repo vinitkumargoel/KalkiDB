@@ -213,20 +213,6 @@ pub fn statement(cmd: &str, s: &[u8]) -> Res<()> {
     }
     Ok(())
 }
-/// A number as C's %g writes it.
-pub fn shown(n: f64) -> String {
-    if n != 0.0 && n.abs() < 1e-4 {
-        let t = format!("{n:.5e}");
-        let (m, e) = t.split_once("e-").unwrap_or((&t, "0"));
-        return format!("{}e-{e:0>2}", m.trim_end_matches('0').trim_end_matches('.'));
-    }
-    if n.abs() < 1e6 || !n.is_finite() {
-        return n.to_string().to_lowercase();
-    }
-    let t = format!("{n:.5e}");
-    let (m, e) = t.split_once('e').unwrap_or((&t, "0"));
-    format!("{}e+{e:0>2}", m.trim_end_matches('0').trim_end_matches('.'))
-}
 /// Checks one option of a command.
 pub fn option(cmd: &str, e: &El, body: &[u8]) -> Res<()> {
     let k = e.key;
@@ -459,7 +445,6 @@ mod tests {
             o
         };
         assert!(once("find", &doc(&["find", "filter", "limit", "skip", "sort", "lsid", "$db"])).is_ok());
-        assert_eq!(["1", "1.5", "-1", "nan", "1.09951e+12", "1e+20"], [1.0, 1.5, -1.0, f64::NAN, 1099511627776.0, 1e20].map(shown)[..]);
         assert!(once("ping", &doc(&["ping", "ping", "$db"])).is_ok()); // as in MongoDB
         let e = once("find", &doc(&["find", "filter", "limit", "filter", "$db"])).unwrap_err();
         assert_eq!((e.code, &e.msg[..]), (40413, "BSON field 'find.filter' is a duplicate field"));
