@@ -56,6 +56,8 @@ pub struct Parser<'a> {
     low: u32,
     /// Part of the library, which is read whatever the command that needs it may still do.
     hidden: bool,
+    /// The names used by the functions read so far, for an arrow whose parameters held one.
+    captured: Vec<Name>,
 }
 #[derive(Default)]
 struct Ctx {
@@ -66,6 +68,8 @@ struct Ctx {
     gener: bool,
     is_async: bool,
     program: bool,
+    /// How long `captured` was when this function began.
+    seen: usize,
 }
 /// How deeply syntax may nest. The compiler and the drop of the tree recurse as deeply as the parser.
 const MAX_DEPTH: u32 = 1200;
@@ -128,7 +132,7 @@ impl<'a> Parser<'a> {
         Parser::of(src, false)
     }
     pub fn of(src: &'a str, hidden: bool) -> R<Parser<'a>> {
-        let mut p = Parser { s: src.as_bytes(), src, i: 0, t: T::Eof, at: 0, end: 0, nl: false, names: vec![], find: HashMap::new(), funs: vec![], depth: 0, low: 0, hidden };
+        let mut p = Parser { s: src.as_bytes(), src, i: 0, t: T::Eof, at: 0, end: 0, nl: false, names: vec![], find: HashMap::new(), funs: vec![], captured: vec![], depth: 0, low: 0, hidden };
         for n in NAMES {
             p.name(n);
         }
@@ -226,7 +230,7 @@ impl<'a> Parser<'a> {
 
     /// A whole program as the body of a function without parameters.
     pub fn program(&mut self) -> R<Fun> {
-        self.funs.push(Ctx { program: true, ..Default::default() });
+        self.funs.push(Ctx { seen: self.captured.len(), program: true, ..Default::default() });
         let mut body = vec![];
         self.directives()?;
         while self.t != T::Eof {
@@ -239,7 +243,7 @@ impl<'a> Parser<'a> {
     }
     /// One expression that is all of the source.
     pub fn whole(&mut self) -> R<(Node, Fun)> {
-        self.funs.push(Ctx::default());
+        self.funs.push(Ctx { seen: self.captured.len(), ..Default::default() });
         let e = self.expr(true)?;
         if self.t != T::Eof {
             return self.fail(if self.is(")") { "unexpected token: ')'" } else { "missing ) in parenthetical" });
@@ -254,6 +258,9 @@ impl<'a> Parser<'a> {
         f.strict = c.strict;
         if let Some(up) = self.funs.last_mut() {
             up.inner.extend(f.refs.iter().chain(&f.inner));
+            // what the functions inside this one added is all in here, so each name is listed once
+            self.captured.truncate(c.seen);
+            self.captured.extend(f.refs.union(&f.inner));
         }
         f
     }
@@ -278,7 +285,7 @@ impl<'a> Parser<'a> {
     fn function(&mut self, mut f: Fun, from: u32) -> R<Rc<Fun>> {
         self.deeper()?;
         let strict = self.strict() || f.ctor > 0;
-        self.funs.push(Ctx { strict, gener: f.gener, is_async: f.is_async, ..Default::default() });
+        self.funs.push(Ctx { seen: self.captured.len(), strict, gener: f.gener, is_async: f.is_async, ..Default::default() });
         if !self.is("(") {
             return self.fail("missing ( before formal parameters");
         }
@@ -733,11 +740,13 @@ impl<'a> Parser<'a> {
         Ok(Node { pos, e: E::Spread(Box::new(self.assign(true)?)) })
     }
     /// An arrow function whose parameters have been read as `head`, starting at the given places in the text and in the
-    /// list of names used.
-    fn arrow(&mut self, head: Option<Node>, from: u32, mark: usize, is_async: bool) -> R<Node> {
+    /// lists of names used and of names that functions use.
+    fn arrow(&mut self, head: Option<Node>, from: u32, mark: (usize, usize), is_async: bool) -> R<Node> {
         let mut f = Fun { arrow: true, is_async, ..Default::default() };
         // names in the parameters belong to the new function
-        let refs = self.funs.last().unwrap().refs[mark..].to_vec();
+        let refs = self.funs.last().unwrap().refs[mark.0..].to_vec();
+        // the head was read as part of the function around: what a function in it uses is used inside this one
+        let inner = self.captured[mark.1..].iter().copied().collect();
         let list = match head {
             None => vec![],
             Some(Node { e: E::Seq(v), .. }) => v,
@@ -757,7 +766,7 @@ impl<'a> Parser<'a> {
             }
         }
         let strict = self.strict();
-        self.funs.push(Ctx { strict, refs, is_async, ..Default::default() });
+        self.funs.push(Ctx { seen: self.captured.len(), strict, refs, inner, is_async, ..Default::default() });
         self.deeper()?;
         if self.nl {
             return self.fail("no line break is allowed between arrow function parameters and '=>'");
@@ -781,7 +790,7 @@ impl<'a> Parser<'a> {
     }
     fn assign2(&mut self, allow_in: bool) -> R<Node> {
         let pos = self.at;
-        let mark = self.funs.last().unwrap().refs.len();
+        let mark = (self.funs.last().unwrap().refs.len(), self.captured.len());
         if self.is_word("yield") && self.funs.last().unwrap().gener {
             self.next()?;
             let all = !self.nl && self.eat("*")?;
@@ -794,7 +803,7 @@ impl<'a> Parser<'a> {
             let after = self.src[self.i..].trim_start_matches([' ', '\t']);
             if after.starts_with(id_start) && after.trim_start_matches(id_part).trim_start().starts_with("=>") || after.starts_with('(') && arrow_after(after) {
                 self.next()?;
-                let mark = self.funs.last().unwrap().refs.len();
+                let mark = (self.funs.last().unwrap().refs.len(), self.captured.len());
                 if self.eat("(")? {
                     let h = if self.is(")") { None } else { Some(if self.is("...") { self.spread()? } else { self.expr(true)? }) };
                     self.want(")", "missing ) in parenthetical")?;
@@ -1397,7 +1406,7 @@ impl<'a> Parser<'a> {
     }
     fn thunk(&mut self, f: impl FnOnce(&mut Self) -> R<Vec<Stmt>>) -> R<Node> {
         let pos = self.at;
-        self.funs.push(Ctx { strict: true, ..Default::default() });
+        self.funs.push(Ctx { seen: self.captured.len(), strict: true, ..Default::default() });
         let body = f(self)?;
         let f = Fun { body, method: true, src: (pos, self.end), ..Default::default() };
         Ok(Node { pos, e: E::Func(Rc::new(self.close(f))) })
