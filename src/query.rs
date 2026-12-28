@@ -788,9 +788,10 @@ impl P {
         self.one(e) || e.t == ARRAY && self.expands() && iter(e.v).any(|x| work::more(1) && self.one(&x))
     }
 }
-/// Expressions come last, so that one that fails is only reported when the other parts leave it to decide.
-fn cheap_first(v: &[M]) -> impl Iterator<Item = &M> {
-    v.iter().filter(|m| !m.has_expr()).chain(v.iter().filter(|m| m.has_expr()))
+/// Does a document meet each of these? Expressions come last, so that one that fails is only reported when the other parts leave it to
+/// decide.
+fn cheap_first<'a>(v: &'a [M], doc: &'a [u8]) -> impl Iterator<Item = Res<bool>> + 'a {
+    v.iter().filter(|m| !m.has_expr()).map(|m| Ok(m.matches(doc))).chain(v.iter().filter(|m| m.has_expr()).map(|m| m.check(doc)))
 }
 /// A filter for one value of one field, the kind that is worth a shortcut in long scans: a number, string, id or date.
 #[derive(Clone, Copy)]
@@ -863,16 +864,16 @@ impl M {
             M::Expr(e) => e.eval(&expr::Ctx::new(doc)).map(|v| expr::truthy(&v.el())),
             M::Where(f) => f.test(doc),
             M::And(v) => {
-                for m in cheap_first(v) {
-                    if !m.check(doc)? {
+                for hit in cheap_first(v, doc) {
+                    if !hit? {
                         return Ok(false);
                     }
                 }
                 Ok(true)
             }
             M::Or(v) => {
-                for m in cheap_first(v) {
-                    if m.check(doc)? {
+                for hit in cheap_first(v, doc) {
+                    if hit? {
                         return Ok(true);
                     }
                 }
@@ -880,8 +881,8 @@ impl M {
             }
             M::Xor(v) => {
                 let mut one = false;
-                for m in cheap_first(v) {
-                    if m.check(doc)? && std::mem::replace(&mut one, true) {
+                for hit in cheap_first(v, doc) {
+                    if hit? && std::mem::replace(&mut one, true) {
                         return Ok(false);
                     }
                 }
