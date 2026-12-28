@@ -1443,7 +1443,9 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     if text {
         return err(291, "error processing query: planner returned error :: caused by :: Failed to produce a solution for TEXT under OR - other non-TEXT clauses under OR have to be indexed as well.");
     }
-    let free = best.as_ref().is_none_or(|b| b.bound == 0) && other.is_none();
+    // (a range out of an expression that leaves most of an index counts for nothing here)
+    let vain = |b: &Cand| b.loose && hinted.is_none() && all.iter().any(|m| matches!(m, M::Span(..))) && size(b.i, &b.ranges) > b.i.tree.len / 2;
+    let free = best.as_ref().is_none_or(|b| b.bound == 0 || vain(b)) && other.is_none();
     let hopping = if w.skips && !near && free { skipping(d, w, all, &ps, best.as_ref(), &|i| hinted.as_ref().map_or(!i.def.hidden, |h| *h == i.def.name) && may(&i.def.name, &i.def.key_doc)) } else { None };
     let Some(b) = hopping.or(best) else { return ready(Access::Scan { back: false }, !sorts) };
     let sorted = !sorts || b.sorted.is_some();

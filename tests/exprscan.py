@@ -219,7 +219,7 @@ for name, e, sort, limit, most in CHEAP:
     if k > most: told("%s looked at %d documents, not %d" % (name, k, most))
 # a range in an expression must not hide what other conditions need
 c.create_index([("few", 1), ("own", 1)])
-for name, e, more, most in [("one field between", {"$gte": ["$few", L(0)]}, {"own": 5}, 1), ("OR beside a range", {"$gte": ["$at", L(18900)]}, {"$or": [{"slug": "s7"}, {"gone": 9}]}, 2)]:
+for name, e, more, most in [("one field between", {"$gte": ["$few", L(0)]}, {"own": 5}, 1), ("one field between, by an order", {"$gte": ["$at", L(0)]}, {"own": 5, "sort": {"at": 1}}, 1), ("OR beside a range", {"$gte": ["$at", L(18900)]}, {"$or": [{"slug": "s7"}, {"gone": 9}]}, 2)]:
     k = looks(e, **more)
     if k > most: told("%s looked at %d documents, not %d" % (name, k, most))
 us.drop_database(db.name)
