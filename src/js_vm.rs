@@ -213,6 +213,9 @@ pub struct Table {
     /// What the text in the keys takes.
     pub bytes: usize,
     pub list: Vec<(Val, Val)>,
+    /// The furthest place in the list any walk has reached. The list is never cut shorter, so that a walk finds what is
+    /// added after it.
+    pub walked: u32,
 }
 pub struct Gen {
     pub frame: Option<Frame>,

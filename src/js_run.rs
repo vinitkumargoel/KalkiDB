@@ -453,8 +453,13 @@ impl<'a> Js<'a> {
                 Kind::Map(t) | Kind::Set(t) => {
                     let found = (at..t.list.len()).find(|i| t.list[*i].0 != Hole);
                     let pair = found.map(|j| t.list[j]);
-                    if let (Some(j), Kind::Iter(i)) = (found, &mut self.vm.objs[it as usize].kind) {
-                        i.at = j as u32 + 1;
+                    if let Some(j) = found {
+                        if let Kind::Map(t) | Kind::Set(t) = &mut self.vm.objs[o as usize].kind {
+                            t.walked = t.walked.max(j as u32 + 1);
+                        }
+                        if let Kind::Iter(i) = &mut self.vm.objs[it as usize].kind {
+                            i.at = j as u32 + 1;
+                        }
                     }
                     pair
                 }
