@@ -233,7 +233,7 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
                 Err(e) => lost.push(format!("{}: the index {name} does not fit what was saved, and was left out: {}", c.ns, e.msg)),
             }
         }
-        *c.defs.lock().unwrap() = keep;
+        c.set_defs(&keep);
     }
 
     // Only now is it known what became of each damaged record.

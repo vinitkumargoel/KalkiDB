@@ -183,7 +183,7 @@ impl Applier {
             db.sessions.saw(&r.stamp().unwrap(), r.extras());
         }
         if let (Some((_, note)), Some(cat)) = (&delta, &cat) {
-            db.checkpoint(cat, note, ts);
+            db.checkpoint(cat, note, ts, None);
         }
         drop(fresh);
         Ok(())

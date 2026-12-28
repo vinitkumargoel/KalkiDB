@@ -938,7 +938,7 @@ impl Changes {
             }
         }
         let mut cat = None;
-        let mut note = vec![];
+        let (mut note, mut news) = (vec![], None);
         if !made.is_empty() {
             let mut c = db.change_catalog();
             if let Some(m) = made.iter().find(|m| c.colls.contains_key(&m.ns)) {
@@ -951,7 +951,8 @@ impl Changes {
                 m.read_defs().iter().for_each(|d| oplog::indexed(m, d));
             }
             oplog::after_writes(0);
-            note = db.note(&c).unwrap_or_default();
+            let (n, new) = db.note(&c);
+            (note, news) = (n.unwrap_or_default(), Some(new));
             cat = Some(c);
         }
         work::check()?;
@@ -1009,7 +1010,7 @@ impl Changes {
         drop(g);
         if let Some(c) = cat {
             made.iter().for_each(|m| m.born.store(ts, Release));
-            db.checkpoint(&c, &note, ts);
+            db.checkpoint(&c, &note, ts, news);
         }
         drop(ops);
         data.iter_mut().for_each(|(_, d)| self.unclaim(d, db));

@@ -67,8 +67,8 @@ pub struct Coll {
     /// Is there more to a write here than storing the document: a validator, or measurements to arrange?
     pub choosy: AtomicBool,
     data: Lock<Data>,
-    /// The finished indexes as the catalog stores them.
-    defs: Mutex<Vec<Vec<u8>>>,
+    /// Itself and its finished indexes as the catalog stores them.
+    said: Mutex<Said>,
     /// The hash of the entry that the catalog's file on disk has. 0: not known.
     filed: AtomicU64,
     pub drop: AtomicBool,
@@ -239,7 +239,7 @@ impl Coll {
             options: RwLock::new(options),
             choosy,
             data: Lock::new(Why::Collection, data),
-            defs: Mutex::default(),
+            said: Mutex::default(),
             filed: AtomicU64::new(0),
             drop: AtomicBool::new(false),
             users: AtomicU32::new(0),
@@ -283,7 +283,10 @@ impl Coll {
         self.options.read().unwrap().clone()
     }
     pub fn set_options(&self, o: Arc<Options>) {
+        let mut said = self.said.lock().unwrap();
         *self.options.write().unwrap() = o;
+        let defs = said.defs();
+        *said = self.say(&defs);
     }
     pub fn is_view(&self) -> bool {
         self.view
@@ -339,6 +342,14 @@ impl Coll {
     /// What the catalog says about the collection. Everything it needs after a restart, or on another member of a replica set,
     /// is in here.
     pub fn entry(&self) -> Vec<u8> {
+        self.said.lock().unwrap().entry.clone()
+    }
+    /// The hash of that.
+    fn hash(&self) -> u64 {
+        self.said.lock().unwrap().hash
+    }
+    /// Puts it together. The caller has `said` locked, so that the last change to the options or the indexes is in it.
+    fn say(&self, defs: &[Vec<u8>]) -> Said {
         let mut o = Vec::new();
         let d = o.begin();
         o.i64("id", self.id as i64);
@@ -346,10 +357,11 @@ impl Coll {
         o.raw(BIN, b"uuid", &[&[16, 0, 0, 0, 4][..], &self.uuid].concat());
         o.doc("options", &self.options().to_doc());
         let a = o.begin_el(ARRAY, b"idx");
-        self.defs.lock().unwrap().iter().enumerate().for_each(|(i, d)| o.raw(DOC, &idx(i), d));
+        defs.iter().enumerate().for_each(|(i, d)| o.raw(DOC, &idx(i), d));
         o.end(a);
         o.end(d);
-        o
+        o.shrink_to_fit();
+        Said { hash: hash_bytes(1, &o), fits: validate(&oplog::doc(|x| x.raw(ARRAY, b"colls", &V::array([V::own(DOC, o.clone())]).b))).is_ok(), entry: o }
     }
     /// The collection an entry describes, still empty, and the indexes it is to have.
     pub fn from_entry(e: &[u8]) -> Res<(Coll, Vec<Def>)> {
@@ -364,7 +376,11 @@ impl Coll {
     }
     /// Keeps what the catalog will say about the indexes up to date. Call after changing them, with the data locked.
     pub fn note(&self, d: &Data) {
-        *self.defs.lock().unwrap() = d.ready().map(|i| i.def.to_doc()).collect();
+        self.set_defs(&d.ready().map(|i| i.def.to_doc()).collect::<Vec<_>>());
+    }
+    fn set_defs(&self, defs: &[Vec<u8>]) {
+        let mut said = self.said.lock().unwrap();
+        *said = self.say(defs);
     }
     /// Not replicated: it belongs to this server.
     pub fn local(&self) -> bool {
@@ -376,13 +392,27 @@ impl Coll {
     }
     /// The catalog's descriptions of its indexes.
     pub fn read_defs(&self) -> Vec<Vec<u8>> {
-        self.defs.lock().unwrap().clone()
+        self.said.lock().unwrap().defs()
     }
     pub fn db_name(&self) -> &str {
         self.ns.split_once('.').map_or(&self.ns, |x| x.0)
     }
     pub fn name(&self) -> &str {
         self.ns.split_once('.').map_or("", |x| x.1)
+    }
+}
+
+/// A collection as the catalog describes it. It is kept, because every change to the catalog writes down all of them.
+#[derive(Default)]
+struct Said {
+    entry: Vec<u8>,
+    hash: u64,
+    /// Can it be read back from the catalog's file? Not when it is nested too deeply.
+    fits: bool,
+}
+impl Said {
+    fn defs(&self) -> Vec<Vec<u8>> {
+        get(&self.entry, b"idx").iter().flat_map(|a| a.items()).map(|d| d.v.to_vec()).collect()
     }
 }
 
@@ -622,6 +652,14 @@ impl Stored {
         s.apply(&b[8..]);
         Ok(s)
     }
+    /// The optime alone, of a whole file.
+    fn ts_of(path: &Path) -> io::Result<u64> {
+        let b = std::fs::read(path)?;
+        if b.len() < 13 || hash_bytes(7, &b[8..]) != rd64(&b) {
+            return Err(io::Error::other("catalog: the catalog file is damaged"));
+        }
+        Ok(opt_int(&b[8..], "ts", 0) as u64)
+    }
     /// Takes in a whole catalog, or what one change made of it.
     fn apply(&mut self, d: &[u8]) {
         let list = |k: &[u8]| get(d, k).filter(|e| e.t == ARRAY).map(|e| iter(e.v).map(|x| x.v.to_vec()).collect::<Vec<_>>());
@@ -648,6 +686,13 @@ struct Saved {
     colls: HashMap<u32, (u64, Arc<Named>)>,
     users: u64,
     roles: u64,
+}
+/// What is to be kept in there of a change, once the log has it.
+#[derive(Default)]
+pub struct News {
+    new: Vec<(u32, (u64, Arc<Named>))>,
+    gone: Vec<u32>,
+    people: Option<(u64, u64)>,
 }
 /// What the oplog and change streams have to know of a collection that may be gone.
 pub struct Named {
@@ -1024,7 +1069,7 @@ impl Db {
             return Err(e); // it would name snapshots nobody looks after from here on
         }
         db.window.go_on(kept.into_iter().map(|(at, ts)| (at, db.log.snapshot_again(ts))));
-        db.changed(&db.cat.read(None).unwrap(), true);
+        db.keep(db.changed(&db.cat.read(None).unwrap()).1);
         // (a new set writes to the log before there is a first collection)
         if stored.ts > base || cut.is_some() || repl && !file.exists() {
             // the log was ahead of the file, or is no longer
@@ -1059,62 +1104,68 @@ impl Db {
         let i = s.colls.binary_search_by(|c| c.ns.as_str().cmp(ns)).ok().filter(|_| s.version == version)?;
         Some(s.colls[i].clone()).filter(|c| !c.drop.load(Acquire))
     }
-    /// What differs between a catalog and the last one asked about, as Stored::apply takes it. None: nothing other members care for.
-    fn changed(&self, cat: &Catalog, all: bool) -> Option<Vec<u8>> {
+    /// What differs between a catalog and the last one kept, as Stored::apply takes it. None: nothing other members care for.
+    fn changed(&self, cat: &Catalog) -> (Option<Vec<u8>>, News) {
         if !self.log.replicated() {
-            return None;
+            return Default::default();
         }
-        let mut last = self.saved.lock().unwrap();
+        let last = self.saved.lock().unwrap();
         let hash = |e: &[Vec<u8>]| e.iter().fold(e.len() as u64, |h, x| hash_bytes(h, x));
         let mut o = vec![];
         let d = o.begin();
         o.i64("next", cat.next as i64);
-        let mut now: HashMap<u32, (u64, Arc<Named>)> = HashMap::new();
         let mut put = |key: &str, entries: &[Vec<u8>]| {
             let a = o.begin_el(ARRAY, key.as_bytes());
             entries.iter().enumerate().for_each(|(i, e)| o.raw(DOC, &idx(i), e));
             o.end(a);
         };
-        let mut set = vec![];
+        let (mut set, mut new, mut left) = (vec![], vec![], last.colls.len());
         for c in cat.colls.values().filter(|c| !c.local()) {
-            let e = c.entry();
-            let h = hash_bytes(1, &e);
             let had = last.colls.get(&c.id);
-            if had.is_none_or(|x| x.0 != h) {
-                set.push(e);
+            left -= had.is_some() as usize;
+            let said = c.said.lock().unwrap();
+            if had.is_none_or(|x| x.0 != said.hash) {
+                let n = had.map(|x| &x.1).filter(|n| n.ns == c.ns).cloned();
+                new.push((c.id, (said.hash, n.unwrap_or_else(|| Arc::new(Named { ns: c.ns.clone(), uuid: c.uuid, series: c.series })))));
+                set.push(said.entry.clone());
             }
-            let n = had.map(|x| &x.1).filter(|n| n.ns == c.ns).cloned();
-            now.insert(c.id, (h, n.unwrap_or_else(|| Arc::new(Named { ns: c.ns.clone(), uuid: c.uuid, series: c.series }))));
         }
-        let was = last.colls.iter().filter(|(id, x)| now.get(id).is_none_or(|n| n.1.ns != x.1.ns));
-        let was = V::array(was.map(|(id, x)| {
+        // only when there are fewer than before, which counting them has shown, is it worth asking which
+        let there: HashSet<u32> = if left > 0 { cat.colls.values().map(|c| c.id).collect() } else { HashSet::new() };
+        let gone: Vec<u32> = if left > 0 { last.colls.keys().filter(|id| !there.contains(id)).copied().collect() } else { vec![] };
+        // a new name is in the entry, so its hash is another one
+        let named = new.iter().filter(|(id, n)| last.colls.get(id).is_some_and(|x| x.1.ns != n.1.ns)).map(|n| n.0);
+        let was = V::array(gone.iter().copied().chain(named).map(|id| {
+            let n = &last.colls[&id].1;
             V::own(DOC, oplog::doc(|o| {
-                o.i64("id", *id as i64);
-                o.str("ns", &x.1.ns);
-                oplog::uuid(o, "uuid", &x.1.uuid);
-                if x.1.series {
+                o.i64("id", id as i64);
+                o.str("ns", &n.ns);
+                oplog::uuid(o, "uuid", &n.uuid);
+                if n.series {
                     o.bool("series", true);
                 }
             }))
         }));
-        let gone: Vec<V> = last.colls.keys().filter(|id| !now.contains_key(id)).map(|id| V::i64(*id as i64)).collect();
         let mut any = !set.is_empty() || !gone.is_empty();
         put("colls", &set);
         let (users, roles): (Vec<_>, Vec<_>) = (cat.users.iter().map(User::entry).collect(), cat.roles.iter().map(Role::entry).collect());
+        let people = (hash(&users), hash(&roles));
         for (k, list, was) in [("users", users, last.users), ("roles", roles, last.roles)] {
             if hash(&list) != was {
                 put(k, &list);
                 any = true;
             }
         }
-        o.raw(ARRAY, b"drop", &V::array(gone).b);
+        o.raw(ARRAY, b"drop", &V::array(gone.iter().map(|id| V::i64(*id as i64))).b);
         o.raw(ARRAY, b"was", &was.b);
         o.end(d);
-        if all {
-            let (users, roles): (Vec<_>, Vec<_>) = (cat.users.iter().map(User::entry).collect(), cat.roles.iter().map(Role::entry).collect());
-            *last = Saved { colls: now, users: hash(&users), roles: hash(&roles) };
-        }
-        any.then_some(o)
+        (any.then_some(o), News { new, gone, people: Some(people) })
+    }
+    fn keep(&self, n: News) {
+        let mut last = self.saved.lock().unwrap();
+        n.gone.iter().for_each(|id| _ = last.colls.remove(id));
+        last.colls.extend(n.new);
+        (last.users, last.roles) = n.people.unwrap_or((last.users, last.roles));
     }
 
     /// Writes the catalog to disk after a change, and tells the other members of a replica set what changed.
@@ -1123,7 +1174,7 @@ impl Db {
         let mut said = oplog::commands();
         // each command is an entry of its own; the last one brings what changed
         let last = said.split_off(said.len().saturating_sub(1));
-        let note = self.note_of(cat, last);
+        let (note, news) = self.note_of(cat, last);
         let said_so = note.is_some();
         if let Some(note) = note {
             if validate(&note).is_err() {
@@ -1138,7 +1189,7 @@ impl Db {
                 notes.iter().enumerate().for_each(|(i, n)| _ = g.put(NOTE, 0, 0, n, i as u32, oplog::COMMAND as u32, &[], i + 1 == notes.len()));
                 g.last
             };
-            self.noted(cat, &notes[notes.len() - 1], ts);
+            self.noted(&notes[notes.len() - 1], ts, news);
         }
         match self.store(cat, ts) {
             Err(e) if said_so => {
@@ -1152,21 +1203,22 @@ impl Db {
         }
     }
     /// What the log is to say about the change made to the catalog.
-    fn note_of(&self, cat: &Catalog, said: Vec<oplog::Command>) -> Option<Vec<u8>> {
-        let delta = self.changed(cat, false);
+    fn note_of(&self, cat: &Catalog, said: Vec<oplog::Command>) -> (Option<Vec<u8>>, News) {
+        let (delta, news) = self.changed(cat);
         if delta.is_none() && (said.is_empty() || !self.log.replicated()) {
-            return None;
+            return (None, news);
         }
-        Some(oplog::catalog_note(&said, &delta.unwrap_or(EMPTY.to_vec())))
+        (Some(oplog::catalog_note(&said, &delta.unwrap_or(EMPTY.to_vec()))), news)
     }
     /// The same for a transaction, which writes it with its own records and then calls checkpoint().
-    pub fn note(&self, cat: &Catalog) -> Option<Vec<u8>> {
+    pub fn note(&self, cat: &Catalog) -> (Option<Vec<u8>>, News) {
         self.note_of(cat, oplog::commands())
     }
-    /// The log has the change now.
-    fn noted(&self, cat: &Catalog, note: &[u8], ts: u64) {
+    /// The log has the change now. `news` came with the note: an index that was finished since then is not in the log yet, and
+    /// must still count as a change when its own command saves the catalog.
+    fn noted(&self, note: &[u8], ts: u64, news: News) {
         ended(&mut self.past.lock().unwrap(), note, ts);
-        self.changed(cat, true);
+        self.keep(news);
     }
     /// What a collection was called at an optime, and whether it still is. None: it has been gone for too long.
     pub fn named(&self, id: u32, ts: u64) -> Option<(Arc<Named>, bool)> {
@@ -1214,9 +1266,10 @@ impl Db {
         o[..8].copy_from_slice(&sum.to_le_bytes());
         write_whole(&self.dir.join("catalog"), &[&o])
     }
-    /// Writes the catalog's file after the log has the change.
-    pub fn checkpoint(&self, cat: &Catalog, note: &[u8], ts: u64) {
-        self.noted(cat, note, ts);
+    /// Writes the catalog's file after the log has the change. `news`: what note() gave with it, or None when the change came from
+    /// another member.
+    pub fn checkpoint(&self, cat: &Catalog, note: &[u8], ts: u64, news: Option<News>) {
+        self.noted(note, ts, news.unwrap_or_else(|| self.changed(cat).1));
         if let Err(e) = self.store(cat, ts) {
             // a restart takes it from the log, where the cleaner leaves it until the file is written
             self.behind.store(true, Release);
@@ -1234,23 +1287,28 @@ impl Db {
             o.i64("nextLocal", cat.next_local as i64);
             o.i64("ts", ts as i64);
         }
+        let mut filed = Vec::with_capacity(cat.colls.len());
+        let mut fits = true;
+        let a = o.begin_el(ARRAY, b"colls");
+        cat.colls.values().enumerate().for_each(|(i, c)| {
+            let said = c.said.lock().unwrap();
+            debug_assert!(said.entry == c.say(&said.defs()).entry, "{} is not described as it is", c.ns);
+            o.raw(DOC, &idx(i), &said.entry);
+            filed.push(said.hash | 1);
+            fits &= said.fits;
+        });
+        o.end(a);
+        let people = o.len();
         let mut list = |key: &str, entries: &mut dyn Iterator<Item = Vec<u8>>| {
             let a = o.begin_el(ARRAY, key.as_bytes());
             entries.enumerate().for_each(|(i, e)| o.raw(DOC, &idx(i), &e));
             o.end(a);
         };
-        let mut filed = Vec::with_capacity(cat.colls.len());
-        let entries = cat.colls.values().map(|c| {
-            let e = c.entry();
-            filed.push(hash_bytes(1, &e) | 1);
-            e
-        });
-        list("colls", &mut { entries });
         list("users", &mut cat.users.iter().map(User::entry));
         list("roles", &mut cat.roles.iter().map(Role::entry));
         o.end(d);
-        // what cannot be read back must not replace what can
-        if validate(&o[8..]).is_err() {
+        // what cannot be read back must not replace what can (the collections were tried when they were put together)
+        if !fits || validate(&oplog::doc(|x| x.extend_from_slice(&o[people..o.len() - 1]))).is_err() {
             return err(15, "these settings are nested too deeply to be stored");
         }
         let sum = hash_bytes(7, &o[8..]);
@@ -1260,11 +1318,11 @@ impl Db {
         fail::check()?;
         let file = self.dir.join("catalog");
         if self.log.replicated()
-            && let Ok(old) = Stored::read(&file)
+            && let Ok(old) = Stored::ts_of(&file)
         {
             // a rollback may need it
-            let keep = self.dir.join(format!("catalog-{:016x}", old.ts));
-            if old.ts < ts && !keep.exists() {
+            let keep = self.dir.join(format!("catalog-{old:016x}"));
+            if old < ts && !keep.exists() {
                 std::fs::hard_link(&file, keep)?;
             }
         }
@@ -1282,7 +1340,7 @@ impl Db {
     /// Does the catalog's file have all there is to say about a collection? Then a command that changed nothing there need not write
     /// it. An index that another command has just built is in memory before it is on disk, so its being there is not enough.
     pub fn has_filed(&self, c: &Coll) -> bool {
-        self.up_to_date() && c.filed.load(Acquire) == hash_bytes(1, &c.entry()) | 1
+        self.up_to_date() && c.filed.load(Acquire) == c.hash() | 1
     }
 
     /// The catalog, for commands.
@@ -1485,10 +1543,10 @@ impl Db {
             return Ok(());
         }
         c.choosy.store(new.check.is_some() || new.series.is_some() || new.images, Release);
-        *c.options.write().unwrap() = Arc::new(new);
+        c.set_options(Arc::new(new));
         self.save(&cat).inspect_err(|_| {
             c.choosy.store(old.check.is_some() || old.series.is_some() || old.images, Release);
-            *c.options.write().unwrap() = old;
+            c.set_options(old);
         })
     }
     pub fn drop_coll(&self, ns: &str) -> Res<Option<usize>> {
@@ -1511,7 +1569,7 @@ impl Db {
                 cat.colls.extend(views.into_iter().map(|v| (v.ns.clone(), v)));
                 return Err(e);
             }
-            let n = c.defs.lock().unwrap().len() + !(c.is_view() || c.series || c.options().clustered.is_some()) as usize;
+            let n = c.read_defs().len() + !(c.is_view() || c.series || c.options().clustered.is_some()) as usize;
             self.discard(c.clone());
             if self.log.replicated() && !cat.colls.values().any(|x| x.db_name() == c.db_name()) {
                 self.emptied.lock().unwrap().insert(c.db_name().into());

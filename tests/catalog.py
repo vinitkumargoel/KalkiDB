@@ -2,7 +2,8 @@
 """Collections come, change and go on a disk whose flushes are slow, while other clients work. Once a client has the answer to a
 change, every other client must see it; a transaction that makes a collection is seen whole or not at all; a right that was
 taken is gone everywhere; and clients of other collections do not wait for the disk.
-usage: catalog.py <server binary> <fail.so> <port> [seconds] [seed]      (fail.so: see fail.c)"""
+An index that is finished while others change the catalog must reach the other members of a set too.
+usage: catalog.py <server binary> <fail.so> <port> [seconds] [seed]      (fail.so: see fail.c; the next port is used too)"""
 import os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 import pymongo
 from pymongo.errors import OperationFailure, PyMongoError
@@ -124,6 +125,33 @@ def churn(s, c, k):
     def go(): c.t[f"churn{k}"].drop() if n[0] % 2 else c.t.create_collection(f"churn{k}"); n[0] += 1
     return go
 
+def members():
+    """Indexes are finished while other clients make and drop collections. The other member must be told of each index. With 500
+    collections, because the more there are the longer a change of the catalog takes."""
+    s = Server(0, "--replSet", "rs"); other = tempfile.mkdtemp(prefix="catalog"); c = s.client(); n = 500
+    q = subprocess.Popen([binary, "--port", str(port + 1), "--dbpath", other, "--dashboard", "off", "--replSet", "rs"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for i in range(0, n, 250):
+            with c.start_session() as x:
+                x.start_transaction()
+                for j in range(i, i + 250): c.t[f"i{j}"].create_indexes([pymongo.IndexModel(f"f{k}") for k in range(10)], session=x)
+                x.commit_transaction()
+        conf = c.admin.command("replSetGetConfig")["config"]; conf["version"] += 1
+        conf["members"].append({"_id": 1, "host": f"127.0.0.1:{port + 1}", "priority": 0, "votes": 0}); c.admin.command("replSetReconfig", conf)
+        copy = pymongo.MongoClient("127.0.0.1", port + 1, directConnection=True, readPreference="secondaryPreferred", serverSelectionTimeoutMS=60000)
+        while copy.admin.command("replSetGetStatus")["myState"] != 2: time.sleep(.1)
+        def build(k):
+            d, i = s.client().t, [0]
+            def go(): d[f"i{(i[0] * 7 + k) % n}"].create_index(f"g{k}_{i[0]}"); i[0] += 1
+            return go
+        together(*(build(k) for k in range(3)), *(churn(s, s.client(), k) for k in range(3)))
+        c.t.get_collection("last", write_concern=WriteConcern(w=2, wtimeout=60000)).insert_one({})
+        names = lambda c, j: {x["name"] for x in c.t[f"i{j}"].list_indexes()}
+        for j in range(n): check(names(c, j) == names(copy, j), "every index is on both members", f"i{j}: {names(c, j) ^ names(copy, j)}")
+    finally:
+        q.terminate(); q.wait(60); shutil.rmtree(other)
+    s.end()
+
 for member in (False, True):
     s = Server(3, *(["--replSet", "rs"] if member else []))
     together(*(actor(s, k) for k in range(4)), *(churn(s, s.client(), k) for k in range(2)), *(whole(s) if member else [])); s.end()
@@ -138,4 +166,5 @@ def other(k):
 together(churn(s, root(), 0), *(other(k) for k in range(4))); took.sort()
 check(took[len(took) // 2] < .05, "others do not wait for the disk", f"a write and a read took {took[len(took) // 2] * 1000:.0f} ms in the median"); s.end()
 s = Server(3, "--auth"); s.client().admin.command("createUser", "root", pwd="p", roles=["root"]); together(rights(s, root()), churn(s, root(), 0)); s.end()
+members()
 print("; ".join(f"{k}: {n}" for k, n in done.items()) + f"; seed {seed}, {len(bad)} failed"); sys.exit(bool(bad))
