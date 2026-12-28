@@ -1231,7 +1231,7 @@ fn by_id(m: &M) -> bool {
 fn used(d: &Data, a: &Access) {
     match a {
         Access::Index { name, .. } => {
-            if let Some(i) = d.idx.iter().find(|i| i.def.name == *name) {
+            if let Some(i) = d.index(name) {
                 i.uses.fetch_add(1, Relaxed);
             }
         }
@@ -1241,6 +1241,11 @@ fn used(d: &Data, a: &Access) {
             }
         }
         Access::Or(v) => v.iter().for_each(|a| used(d, a)),
+        Access::Ids(_) => {
+            if let Some(i) = &d.by_id {
+                i.uses.fetch_add(1, Relaxed);
+            }
+        }
         _ => {}
     }
 }
