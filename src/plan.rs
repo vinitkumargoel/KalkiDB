@@ -1365,7 +1365,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     });
     // an $or whose branches can each use an index
     // or where only a range out of an expression speaks for another index, if they need fewer documents
-    let weak = best.as_ref().filter(|b| b.loose && b.sorted.is_none() && hinted.is_none() && all.iter().any(|m| matches!(m, M::Span(..)))).map(|b| size(b.i, &b.ranges));
+    let weak = best.as_ref().filter(|b| b.loose && (!sorts || b.sorted.is_none()) && hinted.is_none() && all.iter().any(|m| matches!(m, M::Span(..)))).map(|b| size(b.i, &b.ranges));
     if (weak.is_some() || best.as_ref().is_none_or(|b| b.bound == 0)) && (hinted.is_none() || either) {
         for m in all {
             let M::Or(v) = m else { continue };
