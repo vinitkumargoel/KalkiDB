@@ -1884,6 +1884,15 @@ impl Db {
             };
             // a run of records of one collection per lock
             let mut d = c.write();
+            // Renamed or capped anew since the list was made: its data is with another Coll now, and to this one everything looks
+            // dead. The next round takes it. The lock goes first, as a rename holds it while it waits for the catalog.
+            if c.drop.load(Acquire) {
+                drop(d);
+                if self.cat.read(None).unwrap().colls.values().any(|x| x.id == coll) {
+                    return Ok(false);
+                }
+                d = c.write();
+            }
             for _ in 0..64 {
                 if off >= end {
                     break;
@@ -1924,8 +1933,8 @@ impl Db {
             self.keep_hurt(off, Hurt { seq: my_seq, live, oldest });
             return Ok(true);
         }
-        // Collections created or renamed since the list was made cannot have records here: their ids are newer, or
-        // the same id under a new name.
+        // A collection created since the list was made cannot have records here, its id is newer. One renamed since and
+        // come upon again has ended this above.
         if live != 0 && !self.log.replicated() {
             return Ok(false); // something was renamed or dropped meanwhile; the next round takes it
         }
