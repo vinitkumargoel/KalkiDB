@@ -1,0 +1,19 @@
+# a19 helpers
+- date::days / date::civil src/date.rs:10,19: calendar date <-> days since 1970 (only implementation of the algorithm; js_types.rs has its own JS date maths)
+- date::DAY src/date.rs:6: ms per day (js_types.rs:17 has its own f64 DAY)
+- date::Unit::parse src/date.rs:126: time unit names (window_parse.rs:88 has its own UNITS table of the same names)
+- date_format::iso / put_iso src/date_format.rs:113,127: ISO-8601 text of a date (js_types.rs has own ISO parse/print for the JS engine)
+- date_text::read src/date_text.rs:10: parse date text (ejson.rs:401 `date` and date_text `usual` are separate, stricter ISO readers)
+- date_ops::to_date src/date_ops.rs:244: Date/ObjectId/Timestamp to ms
+- date_ops::text src/date_ops.rs:380: BSON string from a buffer with 4 bytes reserved (same job as ops::end_text src/ops.rs:195)
+- zone::Zone::get src/zone.rs:184: time zone by name or offset
+- private two-digit readers: date_text.rs:29, zone.rs:226, ejson.rs:402
+- arrays::small src/arrays.rs:36: number that fits i32 (string.rs:171 duplicate; convert_ops.rs:136 returns i32)
+- arrays month/weekday name tables: date_format.rs:19, date_text.rs:145-147, date_ops.rs:215, js_types.rs:16
+- string::find / count / width / add src/string.rs:64,98,104,52: substring search, UTF-8 char count/width, fast append
+- sets::Index src/sets.rs:26: find values in a BSON array by hash
+- show::put_int / put_f64 / fmt_f64 / general / dec_string / to_string / json src/show.rs: number and value formatting (acc::show src/acc.rs:704 is a second value printer for messages)
+- show::dec_string decodes Decimal128 separately from dec::Dec::read; schema.rs:496 a third time
+- json_text::quote / read / write src/json_text.rs:51,89,12: JSON strings and documents
+- hex: convert_bin::put_hex/unhex/put_uuid src/convert_bin.rs:227; also txn::hex src/txn.rs:733, hash::hex src/hash.rs:91, js_types.rs:537, show.rs:120, inline format!("{b:02x}") in store.rs/out.rs
+- ejson::read_document / write_document src/ejson.rs:60,69: text <-> BSON for embedding
