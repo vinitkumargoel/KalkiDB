@@ -801,6 +801,8 @@ impl Ex {
     pub fn renamed(&self, f: &dyn Fn(&str) -> Option<String>) -> Option<Ex> {
         let each = |v: &[Ex]| v.iter().map(|x| x.renamed(f)).collect::<Option<Vec<_>>>();
         Some(match self {
+            // the whole document ($$ROOT, $$CURRENT) has no other name
+            Ex::Path(None, p) if p.is_empty() => return None,
             Ex::Path(None, p) => Ex::Path(None, f(&p.iter().map(|x| String::from_utf8_lossy(x)).collect::<Vec<_>>().join("."))?.split('.').map(|s| s.as_bytes().into()).collect()),
             Ex::Const(_) | Ex::Path(..) | Ex::Var(..) | Ex::Now | Ex::ClusterTime => self.clone(),
             Ex::Held(..) | Ex::Meta(_) | Ex::Js(_) => return None,
