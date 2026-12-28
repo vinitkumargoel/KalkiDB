@@ -70,6 +70,9 @@ fn errors_say_what_happened() {
         r => panic!("{r:?}"),
     }
     assert!(matches!(birds.update_one(doc! {}, doc! { "legs": 1 }), Err(Error::Usage(_))));
+    let plain = client.database("shore").collection::<Document>("birds");
+    assert!(matches!(plain.replace_one(doc! { "_id": 3 }, &doc! { "$set": { "legs": 7 } }), Err(Error::Usage(_))));
+    assert_eq!(birds.find_one(doc! { "_id": 3 }).unwrap(), Some(bird(3)));
     assert_eq!(birds.aggregate([doc! { "$nothing": 1 }]).err().unwrap().code(), Some(40324));
     assert!(matches!(birds.find(doc! {}).projection(doc! { "name": 1 }).first(), Err(Error::Bson(_))));
     let other = Client::open(&dir.0).unwrap();
