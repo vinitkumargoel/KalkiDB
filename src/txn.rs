@@ -949,6 +949,7 @@ impl Changes {
                 d.idx.retain(|i| !bad(i)); // the build notices and fails
             }
         }
+        work::check()?; // here nothing is to be taken back yet
         let mut cat = None;
         let mut note = vec![];
         if !made.is_empty() {
@@ -966,7 +967,6 @@ impl Changes {
             note = db.note(&c).unwrap_or_default();
             cat = Some(c);
         }
-        work::check()?;
         // Sizes first: once the first record is written there is no way back.
         let (mut size, mut entries, mut fill) = (rec_size(note.len() + who.len() + 24), 1u32, note.len());
         let mut entry = vec![];
