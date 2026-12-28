@@ -960,6 +960,9 @@ fn skipping<'a>(d: &'a Data, w: &Want, all: &[M], ps: &[Pred], best: Option<&Can
         return None;
     }
     let sorts = !w.sort.is_empty();
+    // what an expression says of the first field narrows little, and would stand in the way
+    let firm: Vec<M> = if all.iter().any(|m| matches!(m, M::Span(..))) { all.iter().filter(|m| !matches!(m, M::Span(..))).cloned().collect() } else { vec![] };
+    let all = if firm.is_empty() { all } else { &firm[..] };
     // these are read in their own order, on which some rely, and capped ones may be followed at their end
     if best.is_none() && !sorts && (d.ids.up || d.clustered.is_some()) {
         return None;
@@ -1360,7 +1363,9 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         (reach(c, w, all), n, lead)
     });
     // an $or whose branches can each use an index
-    if best.as_ref().is_none_or(|b| b.bound == 0) && (hinted.is_none() || either) {
+    // or where only a range out of an expression speaks for another index, if they need fewer documents
+    let weak = best.as_ref().filter(|b| b.loose && b.sorted.is_none() && hinted.is_none() && all.iter().any(|m| matches!(m, M::Span(..)))).map(|b| size(b.i, &b.ranges));
+    if (weak.is_some() || best.as_ref().is_none_or(|b| b.bound == 0)) && (hinted.is_none() || either) {
         for m in all {
             let M::Or(v) = m else { continue };
             if text && !m.has_text() {
@@ -1426,6 +1431,9 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                     if reads(d, &access) > most {
                         continue;
                     }
+                }
+                if weak.is_some_and(|n| reads(d, &access) >= n) {
+                    continue;
                 }
                 return ready(access, !sorts);
             }
