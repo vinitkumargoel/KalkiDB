@@ -413,6 +413,10 @@ fn unneeded(v: &mut Vec<Stage>) {
 }
 /// Fields of the documents given to these stages that they read, as far as MongoDB finds that out: None for all of them.
 pub fn wanted(v: &[Stage]) -> Option<Vec<String>> {
+    fields_read(v, false, usize::MAX)
+}
+/// `joins`: it looks past a $lookup too, which an index can't stand in for. More than `most` fields are as good as all.
+fn fields_read(v: &[Stage], joins: bool, most: usize) -> Option<Vec<String>> {
     let (mut o, mut made): (Vec<String>, Vec<String>) = (vec![], vec![]);
     let top = |p: &str| p.split('.').next().unwrap_or_default().to_string();
     for s in v {
@@ -428,6 +432,12 @@ pub fn wanted(v: &[Stage]) -> Option<Vec<String>> {
                 r.push(path.s.clone());
                 new.extend(index.iter().map(|p| p.s.clone()));
                 true
+            }
+            Stage::Lookup(l) if joins && l.far.is_none() => {
+                r.extend(l.local.iter().map(|p| p.s.clone()));
+                new.push(l.to.s.clone());
+                // its pipeline sees of these documents what the variables hold
+                l.lets.iter().all(|x| x.1.deps(&mut r))
             }
             Stage::Project(p) => {
                 last = p.includes();
@@ -457,6 +467,10 @@ pub fn wanted(v: &[Stage]) -> Option<Vec<String>> {
             if !made.contains(&p) && !o.contains(&p) {
                 o.push(p);
             }
+            // each name is compared with those before it, and a pipeline can have very many
+            if o.len() + made.len() > most {
+                return None;
+            }
         }
         if last {
             return Some(o);
@@ -464,6 +478,31 @@ pub fn wanted(v: &[Stage]) -> Option<Vec<String>> {
         made.extend(new);
     }
     None
+}
+/// The few fields that a $group or $count wants, if stages before it would copy all others of each document. Only then is it
+/// the same without them, as documents that are shown also show the order of their fields.
+pub fn few(v: &[Stage]) -> Option<Proj> {
+    let end = v.iter().position(|s| matches!(s, Stage::Group(..) | Stage::Count(_)))?;
+    // an $unwind alone copies little, so there would be little to win
+    let copies = |s: &Stage| matches!(s, Stage::Project(_) | Stage::Lookup(_));
+    let includes = |s: &Stage| matches!(s, Stage::Project(p) if p.includes());
+    if !v[..end].iter().any(copies) || v[..end].iter().any(includes) {
+        return None;
+    }
+    let mut want = fields_read(v, true, 100)?;
+    for s in &v[..end] {
+        let Stage::Project(p) = s else { continue };
+        let mut new = vec![];
+        p.computed(&mut new);
+        // a document's own order says which of two fields is worked out first, and so which error is met
+        if new.len() > 1 && !p.safe() {
+            want.extend(new.iter().map(|p| head(p).to_string()));
+        }
+    }
+    want.sort();
+    want.dedup();
+    // with more of them an inclusion takes longer than it saves
+    (want.len() < 16).then(|| Proj::only(&want))
 }
 /// Tells computed fields that take the place of others nobody reads, for MongoDB doesn't get those out of the collection:
 /// the new ones then come last. Before windows, which hold all documents, the fields that nobody reads are dropped.
