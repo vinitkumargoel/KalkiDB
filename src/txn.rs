@@ -92,6 +92,14 @@ impl Kind {
     fn find(&self, stmt: i32) -> Option<Done> {
         if let Kind::Writes(v) = self { v.find(stmt) } else { None }
     }
+    /// The open transaction, for the caller to abort: the session then says that it was aborted. Any other kind stays as it is, as
+    /// one that was committed or has promised to commit must go on saying so.
+    fn take_open(&mut self) -> Option<Box<Open>> {
+        if !matches!(self, Kind::Open(_)) {
+            return None;
+        }
+        if let Kind::Open(o) = std::mem::replace(self, Kind::Aborted) { Some(o) } else { None }
+    }
 }
 pub struct Open {
     pub view: View,
@@ -291,8 +299,7 @@ impl Sessions {
                 n += 1;
                 if s.busy {
                     s.doomed = true;
-                } else if let Kind::Open(o) = std::mem::replace(&mut s.kind, Kind::Aborted) {
-                    s.began = None;
+                } else if let Some(o) = s.take_open() {
                     drop(s);
                     abort(db, &o);
                 }
@@ -375,6 +382,12 @@ impl State {
     pub fn done(&mut self) {
         (self.busy, self.used) = (false, Instant::now());
         self.began = if let Kind::Open(o) = &self.kind { Some(o.started) } else { None };
+    }
+    /// Takes the open transaction out of the session for the caller to abort. It no longer counts as open, which is so whether there
+    /// was one or not: what still counted then was left behind.
+    fn take_open(&mut self) -> Option<Box<Open>> {
+        self.began = None;
+        self.kind.take_open()
     }
     fn alive(&self) -> bool {
         self.began.is_some() || matches!(self.kind, Kind::Prepared(_))
@@ -649,10 +662,10 @@ fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<St
             return err(117, "Only servers in a sharded cluster can start a new transaction at the active transaction number");
         }
         let was = (s.num, matches!(s.kind, Kind::None));
-        if let Kind::Open(o) = std::mem::take(&mut s.kind) {
+        if let Some(o) = s.take_open() {
             abort(&db, &o); // a new transaction ends the one before it
         }
-        s.num = num;
+        (s.num, s.kind) = (num, Kind::None);
         let view = View { snap, txn: Some(Arc::new(Changes::new(db.sessions.id()))), told: false };
         cx.run.view = Some(view.clone());
         db.sessions.started.fetch_add(1, Relaxed);
@@ -668,8 +681,9 @@ fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<St
             }
             Kind::Open(o) => {
                 if let Err(e) = makes(cx, &o.level) {
-                    abort(&db, o);
-                    s.kind = Kind::Aborted;
+                    if let Some(o) = s.take_open() {
+                        abort(&db, &o);
+                    }
                     return Err(e);
                 }
                 cx.run.view = Some(o.view.clone());
@@ -683,7 +697,7 @@ fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<St
     }
     // a retryable write
     if num > s.num {
-        if let Kind::Open(o) = std::mem::take(&mut s.kind) {
+        if let Some(o) = s.take_open() {
             abort(&db, &o);
         }
         (s.num, s.kind) = (num, Kind::Writes(Stmts::default()));

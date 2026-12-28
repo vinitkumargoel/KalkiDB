@@ -404,6 +404,9 @@ impl Repl {
         }
         // what a former primary has open ends now, or its claims would be in the way
         while db.sessions.open() {
+            if self.moves.load(Acquire) != src.moves || srv.quit.load(Acquire) {
+                return Ok(()); // not to go on: records applied now would run into those claims
+            }
             db.sessions.kill(db, None);
             std::thread::sleep(Duration::from_millis(1));
         }
