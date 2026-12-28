@@ -1015,7 +1015,8 @@ fn put_chunk(c: &[u8]) -> Edit {
 }
 /// Ranges that split the hashes into `n` parts of the same size.
 fn hashed_parts(key: &Key, n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let step = (i64::MAX as u64 / n as u64) as i64 * 2;
+    // for one part it does not fit, and is not used either
+    let step = ((i64::MAX as u64 / n as u64) as i64).saturating_mul(2);
     let mut at = vec![];
     let mut x = if n % 2 == 0 { step } else { step / 2 };
     if n % 2 == 0 {
@@ -2371,6 +2372,21 @@ pub fn run(srv: &Arc<Server>) {
             if let Err(e) = Boss::new(srv).and_then(|b| carry_out(&b, &d)) {
                 crate::server::say('W', "SHARDING", &format!("carrying out {}: {}", opt_str(&d, "do").unwrap_or(""), e.msg));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_hashes_split_into_any_number_of_parts() {
+        let key = Key::parse(&doc(|o| o.str("x", "hashed")));
+        for n in [1, 2, 3, 8] {
+            let parts = hashed_parts(&key, n);
+            assert_eq!(parts.len(), n);
+            assert_eq!((&parts[0].0, &parts[n - 1].1), (&key.end(false), &key.end(true)));
+            assert!(parts.windows(2).all(|w| w[0].1 == w[1].0 && key.bound(&w[0].0) < key.bound(&w[1].0)));
         }
     }
 }
