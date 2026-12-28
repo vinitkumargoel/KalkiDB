@@ -304,6 +304,8 @@ pub struct View {
 pub struct Changes {
     _claims: crate::work::Claims,
     pub id: u64,
+    /// What index::so_far() said when it began.
+    since: u64,
     /// By collection id. Replaced as a whole on a write, so that a running read keeps what it began with.
     pub over: Mutex<HashMap<u32, Arc<Overlay>>>,
     /// Collections it has made, which nobody else sees yet, by name.
@@ -404,10 +406,14 @@ fn conflict<T>() -> Res<T> {
 }
 impl Changes {
     pub fn new(id: u64) -> Changes {
-        Changes { _claims: crate::work::Claims::new(), id, over: Mutex::default(), made: Mutex::default(), begun: Mutex::default(), used: Mutex::default(), ops: Mutex::default(), held: Mutex::default() }
+        Changes { _claims: crate::work::Claims::new(), id, since: crate::index::so_far(), over: Mutex::default(), made: Mutex::default(), begun: Mutex::default(), used: Mutex::default(), ops: Mutex::default(), held: Mutex::default() }
     }
     pub fn over(&self, coll: u32) -> Option<Arc<Overlay>> {
         self.over.lock().unwrap().get(&coll).cloned()
+    }
+    /// Has the collection an index that was not complete yet when this transaction began? It may not have been asked about what was written.
+    pub fn is_older(&self, d: &Data) -> bool {
+        d.idx.iter().any(|i| i.done() && i.full > self.since)
     }
     fn hold(&self, more: usize) -> Res<()> {
         self.held.lock().unwrap().add(more + 200)
@@ -461,7 +467,7 @@ impl Changes {
         }
         for i in d.idx.iter().filter(|i| i.done()) {
             let new = i.keys(doc)?;
-            if !i.def.unique {
+            if !i.def.guards() {
                 continue;
             }
             let was = old.map(|o| i.keys(o)).transpose()?.unwrap_or_default();
@@ -546,7 +552,7 @@ impl Changes {
         let id = get(old, b"_id").unwrap();
         self.hold(id.v.len())?;
         let mut lose = vec![d.by_rule(|| id_key_of(&id))];
-        for i in d.idx.iter().filter(|i| i.def.unique) {
+        for i in d.idx.iter().filter(|i| i.def.guards()) {
             lose.extend(i.keys(old)?.v.iter().map(|k| unique_key(&i.def.name, k)));
         }
         crate::oplog::describe(c, Some(old), None, c.images());

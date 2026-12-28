@@ -6,7 +6,7 @@ use crate::err::*;
 use crate::plan::{Range, Seek, Test, after};
 use crate::query::{Cmp, M, P, Path, seg_index};
 use crate::spec::{self, Kind};
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
 
 pub const NO_RID: u32 = u32::MAX;
 /// Longest key stored whole; longer ones end in a hash of the rest, which keeps equality but not order.
@@ -73,6 +73,10 @@ impl Def {
         };
         let flag = |k| opt_bool(d, k, false);
         Ok(Def { name, key, key_doc, unique: flag("unique"), prepare: flag("prepareUnique"), sparse, partial, ttl, hidden: flag("hidden"), rule, kind, v: opt_int(d, "v", 2) as i32, extra: spec::extras(d, text) })
+    }
+    /// Does it refuse a key that another document has?
+    pub fn guards(&self) -> bool {
+        self.unique || self.prepare
     }
     /// Equal for indexes with the same keys: the pattern, whatever type its numbers have, and what the kind adds to it.
     /// Is this its key pattern? 1 and 1.0 are the same.
@@ -183,6 +187,8 @@ pub struct Index {
     pub gone: Option<Box<Tree>>,
     /// No other index has this number, also none made later under the same name.
     pub born: u64,
+    /// A number from the same count, taken when it became complete.
+    pub full: u64,
     /// Of whatever a snapshot at this optime or later sees in another version, Extra::replaced() was told if its keys here changed.
     /// Known from the first change on that is remembered while the index is complete.
     pub from: u64,
@@ -211,11 +217,19 @@ pub struct Keys {
     want: Option<(Vec<u8>, Vec<u8>)>,
 }
 
+static BORN: AtomicU64 = AtomicU64::new(0);
+fn count() -> u64 {
+    BORN.fetch_add(1, SeqCst) + 1
+}
+/// Indexes that are complete now have at most this number in `full`, and those that will be later a higher one.
+pub fn so_far() -> u64 {
+    BORN.load(SeqCst)
+}
 impl Index {
     pub fn new(def: Def) -> Index {
         let seen = def.key.iter().map(|_| AtomicU8::new(0)).collect();
-        static BORN: AtomicU64 = AtomicU64::new(0);
-        Index { def, tree: Tree::default(), multikey: false, arrays: vec![], cut: false, paths: vec![], seen, uses: AtomicU64::new(0), since: crate::expr::now(), upto: AtomicU32::new(NO_RID), gone: None, born: BORN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, from: u64::MAX }
+        let born = count();
+        Index { def, tree: Tree::default(), multikey: false, arrays: vec![], cut: false, paths: vec![], seen, uses: AtomicU64::new(0), since: crate::expr::now(), upto: AtomicU32::new(NO_RID), gone: None, born, full: born, from: u64::MAX }
     }
     pub fn keys(&self, doc: &[u8]) -> Res<Keys> {
         self.def.keys(doc)
@@ -264,6 +278,10 @@ impl Index {
         {
             g.insert(key);
         }
+    }
+    /// Every document is in it from now on.
+    pub fn complete(&mut self) {
+        (*self.upto.get_mut(), self.full) = (NO_RID, count());
     }
     /// Adds a document's keys to the tree.
     pub fn put(&mut self, mut k: Keys, rid: u32) {

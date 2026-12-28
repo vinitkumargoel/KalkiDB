@@ -2229,15 +2229,16 @@ impl Data {
     /// Drops the indexes that cannot take this document. Another member wrote it after it had dropped them, and only the record
     /// that says so is still to come.
     pub fn yield_to(&mut self, rid: u32, doc: &[u8]) {
-        self.idx.retain(|i| i.keys(doc).is_ok_and(|k| Self::check_unique(i, &k, rid, "", EMPTY).is_ok()));
+        self.idx.retain(|i| i.keys(doc).is_ok_and(|k| Self::check_unique(i, &k.v, rid, "", EMPTY).is_ok()));
     }
     /// Refuses keys another document already has in a unique index.
-    fn check_unique(i: &Index, k: &Keys, me: u32, ns: &str, doc: &[u8]) -> Res<()> {
-        if !i.def.unique && !i.def.prepare {
+    fn check_unique<'a>(i: &Index, k: impl IntoIterator<Item = &'a Vec<u8>>, me: u32, ns: &str, doc: &[u8]) -> Res<()> {
+        // (one that has only what changed since its build began finds out at the end, see fill.rs)
+        if !i.def.guards() || i.gone.is_some() {
             return Ok(());
         }
         let mut b = Vec::new();
-        for key in &k.v {
+        for key in k {
             let mut p = i.tree.seek(key);
             while i.tree.read(p, &mut b) && b.starts_with(key) {
                 if b[b.len() - 4..] != me.to_be_bytes() {
@@ -2298,7 +2299,7 @@ impl Data {
             }
             let old = log.rec(w.old).data;
             let new = (w.new != 0).then(|| log.rec(w.new).data);
-            for i in self.idx.iter().filter(|i| i.def.unique) {
+            for i in self.idx.iter().filter(|i| i.def.guards()) {
                 let now = new.and_then(|d| i.keys(d).ok()).unwrap_or_default();
                 let lost = i.keys(old).unwrap_or_default().v.into_iter().filter(|k| !now.v.contains(k));
                 lost.for_each(|k| x.freed(unique_key(&i.def.name, &k), w.until));
@@ -2392,9 +2393,9 @@ impl Data {
         let extra = std::mem::take(&mut self.extra);
         let r: Res<()> = self.trees(rid).try_for_each(|i| {
             let k = i.keys(doc)?;
-            let claimed = |added| if i.def.unique && extra.is_some() { k.v.iter().try_for_each(|k| Self::key_claimed(&extra, me, added, || unique_key(&i.def.name, k))) } else { Ok(()) };
+            let claimed = |added| if i.def.guards() && extra.is_some() { k.v.iter().try_for_each(|k| Self::key_claimed(&extra, me, added, || unique_key(&i.def.name, k))) } else { Ok(()) };
             claimed(true)?;
-            Self::check_unique(i, &k, rid, &c.ns, doc)?;
+            Self::check_unique(i, &k.v, rid, &c.ns, doc)?;
             claimed(false)?;
             keys.push(k);
             Ok(())
@@ -2440,7 +2441,7 @@ impl Data {
             let (_, hash, keys) = self.look(log, c, &m.doc, 0, None).ok()?;
             own.push(hash);
             for (n, (i, k)) in self.trees(0).zip(&keys).enumerate() {
-                if i.def.unique {
+                if i.def.guards() {
                     own.extend(k.v.iter().map(|k| std::hash::BuildHasher::hash_one(&std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default(), (n, k))));
                 }
             }
@@ -2506,9 +2507,9 @@ impl Data {
                 return Ok(());
             }
             let fresh = || b.v.iter().filter(|k| a.v.binary_search(k).is_err());
-            let claimed = |added| if i.def.unique && extra.is_some() { fresh().try_for_each(|k| Self::key_claimed(&extra, me, added, || unique_key(&i.def.name, k))) } else { Ok(()) };
+            let claimed = |added| if i.def.guards() && extra.is_some() { fresh().try_for_each(|k| Self::key_claimed(&extra, me, added, || unique_key(&i.def.name, k))) } else { Ok(()) };
             claimed(true)?;
-            Self::check_unique(i, &b, rid, &c.ns, doc)?;
+            Self::check_unique(i, fresh(), rid, &c.ns, doc)?; // (while it is prepared to be unique, others may have the old ones)
             claimed(false)?;
             change.push((n, a, b));
             Ok(())
@@ -2539,7 +2540,7 @@ impl Data {
             for k in a.v.iter().filter(|k| b.v.binary_search(k).is_err()) {
                 work::keyed(0, 1);
                 i.remove(&full(k));
-                if p.keep && i.def.unique {
+                if p.keep && i.def.guards() {
                     freed.push(unique_key(&i.def.name, k));
                 }
             }
@@ -2616,7 +2617,7 @@ impl Data {
         for (i, k) in self.trees(rid).zip(keys) {
             work::keyed(0, k.v.len());
             for mut k in k.v {
-                if p.keep && i.def.unique {
+                if p.keep && i.def.guards() {
                     freed.push(unique_key(&i.def.name, &k));
                 }
                 k.extend_from_slice(&rid.to_be_bytes());
@@ -2633,8 +2634,8 @@ impl Data {
             // an empty index can forget what it once held
             for i in self.trees(0).filter(|i| i.gone.is_none()) {
                 let def = std::mem::replace(&mut i.def, id_def());
-                let (uses, since, upto, born, from) = (i.uses.load(Relaxed), i.since, i.upto.load(Relaxed), i.born, i.from);
-                *i = Index { uses: AtomicU64::new(uses), since, upto: upto.into(), born, from, ..Index::new(def) };
+                let (uses, since, upto, born, full, from) = (i.uses.load(Relaxed), i.since, i.upto.load(Relaxed), i.born, i.full, i.from);
+                *i = Index { uses: AtomicU64::new(uses), since, upto: upto.into(), born, full, from, ..Index::new(def) };
             }
         }
         self.ver += 1;
@@ -2767,7 +2768,7 @@ impl Coll {
             i.def = def;
             let mut clash = None;
             for (rid, k) in keys {
-                if i.def.unique && Data::check_unique(i, &k, rid, "", EMPTY).is_err() {
+                if i.def.unique && Data::check_unique(i, &k.v, rid, "", EMPTY).is_err() {
                     clash = Some((rid, k));
                     break;
                 }
@@ -2779,10 +2780,10 @@ impl Coll {
                 // SAFETY: i points into d, which stays locked and is only read here.
                 let i = unsafe { &*i };
                 let doc = d.doc(log, rid).unwrap();
-                r = Data::check_unique(i, &k, rid, &self.ns, doc);
+                r = Data::check_unique(i, &k.v, rid, &self.ns, doc);
             }
             if r.is_ok() && to == end {
-                *d.open(born).unwrap().upto.get_mut() = NO_RID;
+                d.open(born).unwrap().complete();
                 self.note(&d);
                 return Ok(());
             }

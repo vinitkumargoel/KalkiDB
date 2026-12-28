@@ -146,6 +146,7 @@ extern "C" fn child() {
     crate::crew::forked();
     crate::fail::forked();
     crate::failpoint::forked();
+    crate::fill::forked();
     crate::recent::forked();
     crate::server::forked();
     crate::status::forked();

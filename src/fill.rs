@@ -135,6 +135,29 @@ fn catch_up(ix: &mut Index, new: &Tree, gone: &Tree, unique: bool, doubt: &mut V
     doubt.retain(|k| ix.holders(k).len() > 1);
 }
 
+/// Memory that the builds under way may take for the keys they collect and for the trees they make of them.
+static LENT: AtomicUsize = AtomicUsize::new(0);
+/// After a fork: the builds that were under way are not in the new process.
+#[cfg(feature = "embed")]
+pub fn forked() {
+    LENT.store(0, SeqCst);
+}
+struct Loan(usize);
+impl Loan {
+    /// Half of what is left, or this command's other builds get their part of that. So they all have enough together, however many there are.
+    fn take(beside: usize) -> Loan {
+        let (n, limit) = work::indexed();
+        let left = limit.saturating_sub(n).min(work::spare() as u64).min(work::free()) as usize;
+        let part = |lent| left.saturating_sub(lent) / 2 / beside;
+        Loan(part(LENT.try_update(SeqCst, SeqCst, |lent| Some(lent + part(lent))).unwrap()))
+    }
+}
+impl Drop for Loan {
+    fn drop(&mut self) {
+        LENT.fetch_sub(self.0, SeqCst);
+    }
+}
+
 /// What became of an index that was asked for.
 pub enum Placed {
     There,
@@ -168,8 +191,8 @@ impl Coll {
         if self.capped.is_some() {
             return Ok(());
         }
-        let (n, limit) = work::indexed();
-        let most = (limit.saturating_sub(n).min(work::spare() as u64).min(work::free()) / 4) as usize / beside;
+        let loan = Loan::take(beside);
+        let most = loan.0 / 2;
         let (mut got, unique, end) = {
             let mut d = self.write();
             let end = d.ids.len() as u32;
