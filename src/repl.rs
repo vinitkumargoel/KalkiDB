@@ -94,10 +94,7 @@ impl Kept {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Kept { rollbacks: 1, ..Default::default() }),
             r => r?,
         };
-        if b.len() < 13 || hash_bytes(7, &b[8..]) != rd64(&b) || validate(&b[8..]).is_err() {
-            return Err(io::Error::other("replset: the file is damaged"));
-        }
-        let d = &b[8..];
+        let Some(d) = crate::store::sealed(&b) else { return Err(io::Error::other("replset: the file is damaged")) };
         let config = match get(d, b"config") {
             Some(c) => Some(Config::parse(c.v).map_err(|e| io::Error::other(format!("replset: {}", e.msg)))?),
             None => None,
@@ -132,7 +129,7 @@ impl Kept {
             self.size.iter().for_each(|&n| o.i64("size", n));
             self.hours.iter().for_each(|&h| o.f64("hours", h));
         });
-        crate::store::write_whole(path, &[&hash_bytes(7, &d).to_le_bytes(), &d])
+        crate::store::write_doc(path, &d)
     }
 }
 pub struct State {
@@ -814,5 +811,31 @@ pub fn readable(cx: &Cx) -> Res<()> {
         Role::Secondary | Role::Primary if mode.is_some_and(|m| m != "primary") => Ok(()),
         Role::Secondary | Role::Primary => err(13435, "not primary and secondaryOk=false"),
         _ => err(NOT_READY, "node is not in primary or recovering state"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// The bytes of the file are a stored format: a checksum, then the document.
+    #[test]
+    fn the_replset_file_is_the_document_behind_its_checksum() {
+        let dir = std::env::temp_dir().join(format!("replset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("replset");
+        let kept = Kept { term: 3, vote: Some(1), rollbacks: 2, cut: Some(7), size: Some(990), ..Default::default() };
+        kept.write(&path).unwrap();
+        let d = oplog::doc(|o| {
+            for (k, v) in [("term", 3), ("vote", 1), ("rollbacks", 2), ("cut", 7), ("size", 990)] {
+                o.i64(k, v);
+            }
+        });
+        let by_hand = [&hash_bytes(7, &d).to_le_bytes()[..], &d].concat();
+        assert_eq!(std::fs::read(&path).unwrap(), by_hand);
+        let back = Kept::read(&path).unwrap();
+        assert_eq!((back.term, back.vote, back.rollbacks, back.cut, back.size), (3, Some(1), 2, Some(7), Some(990)));
+        std::fs::write(&path, &by_hand[..by_hand.len() - 1]).unwrap();
+        assert!(Kept::read(&path).is_err_and(|e| e.to_string() == "replset: the file is damaged"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
