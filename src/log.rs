@@ -233,7 +233,8 @@ pub fn ask(want: &mut Want) {
     want.sort_unstable();
     want.dedup_by(|b, a| {
         // a short gap takes less time than another request; no part goes on in the next segment
-        let near = b.0 <= a.0 + a.1 + (64 << 10) && (b.0 - MAPPED.load(Relaxed)) / SEG as usize == (a.0 - MAPPED.load(Relaxed)) / SEG as usize;
+        // (MAPPED is of the newest log: in a process with several, a part of another may lie below it. A wrong guess costs a request)
+        let near = b.0 <= a.0 + a.1 + (64 << 10) && b.0.wrapping_sub(MAPPED.load(Relaxed)) / SEG as usize == a.0.wrapping_sub(MAPPED.load(Relaxed)) / SEG as usize;
         if near {
             a.1 = a.1.max(b.0 + b.1 - a.0);
         }
@@ -835,9 +836,13 @@ impl Log {
         let mut found = BTreeMap::new();
         let mut taken = vec![false; SLOTS];
         for (slot, path) in segments(&dir)? {
+            // we never give a file such a number: somebody else's, which is not ours to touch
+            if slot >= SLOTS {
+                continue;
+            }
             let file = File::options().read(true).write(!only).open(&path)?;
             let len = file.metadata()?.len();
-            let h = if slot < SLOTS { header(&file)? } else { [0; SHDR as usize] };
+            let h = header(&file)?;
             let Some(head) = Head::read(&h) else {
                 if len > SHDR && h.iter().any(|&b| b != 0) {
                     return Err(io::Error::other(format!("{} is not a KalkiDB segment, or its beginning is damaged. {RESTORE}", path.display())));
@@ -878,6 +883,8 @@ impl Log {
         let mut last = None;
         let mut before: Vec<(usize, u64)> = vec![];
         let mut group: Vec<u64> = vec![];
+        // where an oplog entry was counted, kept only for a cut
+        let mut counted: Vec<u64> = vec![];
         let mut seen = 0;
         let (mut unmarked, mut marks, mut newest) = (0, vec![], NEVER);
         let mut cut_at = None;
@@ -925,6 +932,9 @@ impl Log {
                     if s.ts != seen {
                         seen = s.ts;
                         log.segs[slot].entries.fetch_add(1, Relaxed);
+                        if cut.is_some() {
+                            counted.push(off);
+                        }
                     }
                     unmarked += r.size;
                     if unmarked >= MARK && group.is_empty() {
@@ -1030,7 +1040,7 @@ impl Log {
                 std::fs::remove_file(log.path(slot))?;
                 File::open(&log.dir)?.sync_all()?;
                 taken[slot] = false;
-                for a in [&log.segs[slot].used, &log.segs[slot].live, &log.segs[slot].tomb] {
+                for a in [&log.segs[slot].used, &log.segs[slot].live, &log.segs[slot].tomb, &log.segs[slot].entries] {
                     a.store(0, Relaxed);
                 }
                 log.segs[slot].seq.store(0, Relaxed);
@@ -1045,6 +1055,8 @@ impl Log {
                 p += log.rec(off).size;
             }
             log.segs[to].chain.store(chain, Relaxed);
+            // those of a group that goes as a whole were counted before its end showed that it has to
+            log.segs[to].entries.store(counted.iter().filter(|&&o| (o / SEG) as usize == to && o < off).count() as u32, Relaxed);
             marks.retain(|m| if (m.1 / SEG) as usize == to { m.1 < off } else { taken[(m.1 / SEG) as usize] });
             last = Some((to, rest[0].1, pos, file));
         }
@@ -1675,7 +1687,8 @@ impl Log {
     /// The same, once so many bytes wait for it: until then they take memory.
     #[inline]
     pub fn push_from(&self, bytes: u64) {
-        if self.written() - self.pushed.load(Acquire) > bytes {
+        // another thread may append and push between the two reads
+        if self.written().saturating_sub(self.pushed.load(Acquire)) > bytes {
             self.push();
         }
     }
@@ -2174,6 +2187,55 @@ mod tests {
     use super::*;
     use crate::bson::Write as _;
     use std::sync::mpsc;
+
+    /// A file that only looks like a segment by its name is not ours to delete.
+    #[test]
+    fn foreign_files_stay() {
+        let dir = std::env::temp_dir().join(format!("kalkidb-foreign-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("20250101.seg");
+        std::fs::write(&file, b"somebody's data ".repeat(1000)).unwrap();
+        let log = Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| {}, |_| {}).unwrap();
+        drop(log);
+        let there = file.exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(there);
+    }
+    /// Parts of several logs may be asked for in one go, those below the newest log's mapping too.
+    #[test]
+    fn parts_of_another_log_can_be_asked_for() {
+        let dir = std::env::temp_dir().join(format!("kalkidb-ask-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| {}, |_| {}).unwrap();
+        ask(&mut vec![(4096, 4096), (8192, 4096)]);
+        drop(log);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    /// A group that a cut removes takes its entries with it.
+    #[test]
+    fn cut_entries_are_not_counted() {
+        let dir = std::env::temp_dir().join(format!("kalkidb-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = |cut| Log::open(dir.to_str().unwrap(), cut, &mut [], |_, _, _| {}, |_| {}).unwrap();
+        let log = open(None);
+        log.replicate();
+        log.tail.lock().unwrap().writing = Some(1);
+        let doc = [5, 0, 0, 0, 0];
+        let write = |n: u32| {
+            let mut g = log.group(1000, n).unwrap();
+            (0..n).map(|i| g.put(PUT, 1, i + 1, &doc, i, 0, &[], i + 1 == n).ts).last().unwrap()
+        };
+        (0..3).for_each(|_| _ = write(1));
+        let last = write(3);
+        assert_eq!(log.entries(), 6);
+        log.sync();
+        drop(log);
+        // in the middle of the group: all of it goes
+        let log = open(Some(last - 1));
+        assert_eq!(log.entries(), 3);
+        drop(log);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A catalog change flushes the log itself. Those who wait for that flush must hear of it all the same.
     #[test]
