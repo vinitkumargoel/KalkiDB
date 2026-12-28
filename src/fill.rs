@@ -138,7 +138,8 @@ fn catch_up(ix: &mut Index, new: &Tree, gone: &Tree, unique: bool, doubt: &mut V
     doubt.retain(|k| ix.holders(k).len() > 1);
 }
 
-/// Memory that the builds under way may take for the keys they collect and for the trees they make of them.
+/// Memory that the builds under way may take for the keys they collect and for the trees they make of them. Those keys do not count as an
+/// index does: what is there for a moment only must not have a write or a build refused.
 static LENT: AtomicUsize = AtomicUsize::new(0);
 /// After a fork: the builds that were under way are not in the new process.
 #[cfg(feature = "embed")]
@@ -204,7 +205,7 @@ impl Coll {
             i.gone = Some(Box::default());
             (Index::beside(&i.def), i.def.unique, end)
         };
-        let (mut runs, mut run, mut held, mut share) = (vec![], Run::default(), 0, work::Share::default());
+        let (mut runs, mut run, mut held) = (vec![], Run::default(), 0);
         let (mut asked, mut want, mut from) = (Asked::default(), vec![], 0);
         // what all would take, going by the first ones
         let all = |from: u32, now: usize| if from < 4 * SOME { 0 } else { (now as u64 * end as u64 / from as u64) as usize };
@@ -235,8 +236,11 @@ impl Coll {
                 run.sort();
                 held += run.mem();
                 runs.push(std::mem::take(&mut run));
+                // others may have taken much since the loan
+                if work::free() < work::machine() / 16 {
+                    break;
+                }
             }
-            share.now(held + run.mem());
             tick()?;
             self.give_way();
         }
@@ -260,7 +264,8 @@ impl Coll {
             r.is_ok().then_some(k)
         }));
         r?;
-        drop((runs, share));
+        drop(runs);
+        work::freed(held);
         note(Event::KeysSorted, got.tree.len as u64);
         note(Event::BytesSorted, got.tree.mem() as u64);
         for round in 0.. {
