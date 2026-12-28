@@ -616,6 +616,20 @@ pub fn sees_own(cx: &mut Cx) -> Res<bool> {
     let own = opt_bool(cx.body, "nameOnly", false) && opt_bool(cx.body, "authorizedCollections", false) && rights::any_in(&cx.sess.privs, cx.db);
     if own { Ok(true) } else { cx.need(On::Db(cx.db), "listCollections").map(|_| false) }
 }
+/// So many collections are listed on a network thread, where others wait meanwhile.
+const MANY: usize = 1000;
+/// The only names that a filter of listCollections lets through, in order and each once. None: it does not say.
+fn named(m: &query::M) -> Option<Vec<&str>> {
+    use query::{Cmp, M, P};
+    let mut names: Vec<&str> = m.conjuncts().iter().filter(|_| collation::current().is_none()).find_map(|m| match m {
+        M::Path(p, P::Cmp(Cmp::Eq, v)) if p.s == "name" && v.t == STR => Some(vec![v.el().as_str()?]),
+        M::Path(p, P::In(v, r)) if p.s == "name" && r.is_empty() && v.iter().all(|v| v.t == STR) => v.iter().map(|v| v.el().as_str()).collect(),
+        _ => None,
+    })?;
+    names.sort_unstable();
+    names.dedup();
+    Some(names)
+}
 fn list_collections(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let name_only = opt_bool(cx.body, "nameOnly", false);
     let own = sees_own(cx)?;
@@ -626,8 +640,21 @@ fn list_collections(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             return err(73, "namespaces cannot have embedded null characters");
         }
     }
+    let all = match named(&filter) {
+        Some(names) => {
+            let cat = cx.srv.db.catalog()?;
+            names.iter().filter_map(|n| cat.colls.get(&format!("{}.{n}", cx.db)).cloned()).collect()
+        }
+        None => {
+            let pre = format!("{}.", cx.db);
+            if cx.srv.db.catalog()?.colls.range(pre.clone()..).take_while(|(k, _)| k.starts_with(&pre)).nth(MANY).is_some() {
+                cx.run.heavy()?;
+            }
+            colls(&cx.srv.db, cx.db)?
+        }
+    };
     let mut v = vec![];
-    for c in colls(&cx.srv.db, cx.db)? {
+    for c in all {
         if own && !rights::any_on(&cx.sess.privs, &On::Ns(cx.db, c.name())) {
             continue;
         }
