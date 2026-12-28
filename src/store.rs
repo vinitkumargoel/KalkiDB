@@ -614,12 +614,10 @@ struct Stored {
 impl Stored {
     fn read(path: &Path) -> io::Result<Stored> {
         let b = std::fs::read(path)?;
-        if b.len() < 13 || hash_bytes(7, &b[8..]) != rd64(&b) || validate(&b[8..]).is_err() {
-            return Err(io::Error::other(format!("catalog: the catalog file is damaged. {RESTORE}")));
-        }
+        let Some(d) = sealed(&b) else { return Err(io::Error::other(format!("catalog: the catalog file is damaged. {RESTORE}"))) };
         let mut s = Stored { next: 1, next_local: LOCAL | 1, ..Default::default() };
-        s.ts = opt_int(&b[8..], "ts", 0) as u64;
-        s.apply(&b[8..]);
+        s.ts = opt_int(d, "ts", 0) as u64;
+        s.apply(d);
         Ok(s)
     }
     /// Takes in a whole catalog, or what one change made of it.
@@ -1208,30 +1206,21 @@ impl Db {
     /// The whole catalog for a member that begins with a copy of this one's data, and the optime of the newest change in it.
     pub fn export(&self) -> Res<(Vec<u8>, crate::log::Stamp)> {
         let cat = self.catalog()?; // whoever changes it writes to the log with it locked
-        let mut o = vec![];
-        let d = o.begin();
-        o.i64("next", cat.next as i64);
-        let mut list = |key: &str, entries: &mut dyn Iterator<Item = Vec<u8>>| {
-            let a = o.begin_el(ARRAY, key.as_bytes());
-            entries.enumerate().for_each(|(i, e)| o.raw(DOC, &idx(i), &e));
-            o.end(a);
-        };
-        list("colls", &mut cat.colls.values().filter(|c| !c.local()).map(|c| c.entry()));
-        list("users", &mut cat.users.iter().map(User::entry));
-        list("roles", &mut cat.roles.iter().map(Role::entry));
-        o.end(d);
+        let o = doc(|o| {
+            o.i64("next", cat.next as i64);
+            put_list(o, "colls", cat.colls.values().filter(|c| !c.local()).map(|c| c.entry()));
+            put_list(o, "users", cat.users.iter().map(User::entry));
+            put_list(o, "roles", cat.roles.iter().map(Role::entry));
+        });
         Ok((o, self.log.last()))
     }
     /// Makes a catalog from export() the one that the next start begins with.
     pub fn import(&self, d: &[u8], ts: u64) -> io::Result<()> {
-        let mut o = vec![0; 8];
-        let x = o.begin();
-        iter(d).for_each(|e| o.el(&e));
-        o.i64("ts", ts as i64);
-        o.end(x);
-        let sum = hash_bytes(7, &o[8..]);
-        o[..8].copy_from_slice(&sum.to_le_bytes());
-        write_whole(&self.dir.join("catalog"), &[&o])
+        let o = doc(|o| {
+            iter(d).for_each(|e| o.el(&e));
+            o.i64("ts", ts as i64);
+        });
+        write_doc(&self.dir.join("catalog"), &o)
     }
     /// Writes the catalog's file after the log has the change.
     pub fn checkpoint(&self, cat: &Catalog, note: &[u8], ts: u64) {
@@ -1246,34 +1235,26 @@ impl Db {
     /// Writes the catalog's file, replacing the old one in one step. It holds every change up to `ts`.
     pub fn store(&self, cat: &Catalog, ts: u64) -> Res<()> {
         let _work = waits::work(waits::Work::Catalog);
-        let mut o = vec![0; 8];
-        let d = o.begin();
-        o.i64("next", cat.next as i64);
-        if self.log.replicated() {
-            o.i64("nextLocal", cat.next_local as i64);
-            o.i64("ts", ts as i64);
-        }
-        let mut list = |key: &str, entries: &mut dyn Iterator<Item = Vec<u8>>| {
-            let a = o.begin_el(ARRAY, key.as_bytes());
-            entries.enumerate().for_each(|(i, e)| o.raw(DOC, &idx(i), &e));
-            o.end(a);
-        };
         let mut filed = Vec::with_capacity(cat.colls.len());
-        let entries = cat.colls.values().map(|c| {
-            let e = c.entry();
-            filed.push(hash_bytes(1, &e) | 1);
-            e
+        let o = doc(|o| {
+            o.i64("next", cat.next as i64);
+            if self.log.replicated() {
+                o.i64("nextLocal", cat.next_local as i64);
+                o.i64("ts", ts as i64);
+            }
+            let entries = cat.colls.values().map(|c| {
+                let e = c.entry();
+                filed.push(hash_bytes(1, &e) | 1);
+                e
+            });
+            put_list(o, "colls", entries);
+            put_list(o, "users", cat.users.iter().map(User::entry));
+            put_list(o, "roles", cat.roles.iter().map(Role::entry));
         });
-        list("colls", &mut { entries });
-        list("users", &mut cat.users.iter().map(User::entry));
-        list("roles", &mut cat.roles.iter().map(Role::entry));
-        o.end(d);
         // what cannot be read back must not replace what can
-        if validate(&o[8..]).is_err() {
+        if validate(&o).is_err() {
             return err(15, "these settings are nested too deeply to be stored");
         }
-        let sum = hash_bytes(7, &o[8..]);
-        o[..8].copy_from_slice(&sum.to_le_bytes());
         // The writes before this change first: a renamed collection must not come back from a power cut without its documents.
         self.log.sync();
         fail::check()?;
@@ -1287,7 +1268,7 @@ impl Db {
                 std::fs::hard_link(&file, keep)?;
             }
         }
-        write_whole(&file, &[&o])?;
+        write_doc(&file, &o)?;
         cat.colls.values().zip(filed).for_each(|(c, h)| c.filed.store(h, Release));
         self.filed.store(ts, Release);
         self.behind.store(false, Release);

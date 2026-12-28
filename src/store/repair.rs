@@ -341,21 +341,13 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
     let head = format!("Repair of {}: {docs} documents in {} collections saved\n\n", from.display(), colls.len());
     write_whole(&to.join(REPORT), &[head.as_bytes(), if report.is_empty() { b"Nothing was damaged\n" } else { report.as_bytes() }])?;
 
-    let mut o = vec![0; 8];
-    let d = o.begin();
-    o.i64("next", colls.values().map(|(c, _)| c.id as i64 + 1).fold(stored.next.max(1) as i64, i64::max));
-    let mut list = |key: &str, entries: &mut dyn Iterator<Item = Vec<u8>>| {
-        let a = o.begin_el(ARRAY, key.as_bytes());
-        entries.enumerate().for_each(|(i, e)| o.raw(DOC, &idx(i), &e));
-        o.end(a);
-    };
-    list("colls", &mut colls.values().map(|(c, _)| c.entry()));
-    list("users", &mut stored.users.iter().cloned());
-    list("roles", &mut stored.roles.iter().cloned());
-    o.end(d);
-    let sum = hash_bytes(7, &o[8..]);
-    o[..8].copy_from_slice(&sum.to_le_bytes());
-    write_whole(&to.join("catalog"), &[&o])?;
+    let o = doc(|o| {
+        o.i64("next", colls.values().map(|(c, _)| c.id as i64 + 1).fold(stored.next.max(1) as i64, i64::max));
+        put_list(o, "colls", colls.values().map(|(c, _)| c.entry()));
+        put_list(o, "users", stored.users.iter().cloned());
+        put_list(o, "roles", stored.roles.iter().cloned());
+    });
+    write_doc(&to.join("catalog"), &o)?;
     std::fs::remove_file(to.join(STAGE))?;
 
     tell("opening the copy to check it");
