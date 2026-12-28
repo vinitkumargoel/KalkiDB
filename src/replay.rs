@@ -218,6 +218,8 @@ impl Applier {
                 c.set_options(options);
                 continue;
             }
+            // a query here may be building its _id order; the other indexes the applier builds itself, one after another
+            d.drop_half_by_id();
             let to = Arc::new(Coll::new(id, &new.ns, c.uuid, options, std::mem::take(&mut **d)));
             to.born.store(if new.ns == c.ns { c.born.load(Acquire) } else { ts }, Release);
             to.altered.store(c.altered.load(Acquire), Release);

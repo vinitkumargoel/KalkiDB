@@ -1620,6 +1620,9 @@ impl Db {
         if cat.colls.contains_key(to) && !replace {
             return err(48, "target namespace exists");
         }
+        d.drop_half_by_id();
+        // Their builders find them gone from the old Coll and give up; the new one would hold them half built for good.
+        d.idx.retain(Index::done);
         let here = cat.colls.remove(&c.ns);
         let old = cat.colls.remove(to);
         let new = Arc::new(Coll::new(c.id, to, c.uuid, options, std::mem::take(d)));
@@ -2452,6 +2455,13 @@ impl Data {
         self.ver += 1;
         if p.keep {
             self.remember(log, |x| x.replaced(rid, p.ts, 0, false));
+        }
+    }
+    /// Forgets an ordered _id index that is still being built, before the data moves to another Coll: nobody would fill it
+    /// there, and who wants _id order would wait for it for ever.
+    pub fn drop_half_by_id(&mut self) {
+        if self.by_id.as_ref().is_some_and(|i| !i.done()) {
+            self.by_id = None;
         }
     }
     /// Stores several documents at the same moment and says when that was. None: something is in the way of one of them, or
