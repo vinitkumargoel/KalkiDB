@@ -378,10 +378,19 @@ impl Index {
             self.arrays.iter_mut().zip(&k.arrays).for_each(|(a, b)| *a |= b);
         }
         self.cut |= k.cut;
-        for p in &k.paths {
-            if let Err(at) = self.paths.binary_search(p) {
-                self.paths.insert(at, p.clone());
+        // most often none of them is new, and nothing is allocated
+        let new: Vec<&Box<str>> = k.paths.iter().filter(|p| self.paths.binary_search(p).is_err()).collect();
+        if new.len() <= 16 {
+            for p in new {
+                if let Err(at) = self.paths.binary_search(p) {
+                    self.paths.insert(at, p.clone());
+                }
             }
+        } else {
+            // one by one, each moves all that come after it. Two sorted runs are merged in one pass by sort().
+            self.paths.extend(new.into_iter().cloned());
+            self.paths.sort();
+            self.paths.dedup();
         }
         for (a, b) in self.seen.iter_mut().zip(&k.seen) {
             *a.get_mut() |= b;
@@ -614,6 +623,18 @@ pub fn sort_keys(doc: &[u8], sort: &[(Path, bool)]) -> Res<Vec<Vec<u8>>> {
 mod tests {
     use super::*;
     use crate::oplog::doc;
+    /// The paths stay sorted and single, whether they come a few or many at a time: they are searched.
+    #[test]
+    fn noted_paths_stay_sorted() {
+        let mut i = Index::new(crate::store::Data::default().id_def());
+        let mut all = std::collections::BTreeSet::new();
+        for (from, n, step) in [(1, 100, 2), (0, 3, 2), (0, 150, 1), (0, 150, 1)] {
+            let paths: Vec<Box<str>> = (0..n).map(|x| format!("p{:04}", from + x * step).into()).collect();
+            all.extend(paths.iter().cloned());
+            i.note(&Keys { paths, ..Keys::default() });
+            assert!(i.paths.iter().eq(all.iter()));
+        }
+    }
     /// Indexes on texts and places; the last two are over all fields.
     fn defs() -> Vec<Def> {
         let def = |key: &[(&str, &str)], more: &dyn Fn(&mut Vec<u8>)| {
