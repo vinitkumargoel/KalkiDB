@@ -154,6 +154,7 @@ def main():
     for x in procs: x.join()
     # the fields that an upsert takes from its query come in an order that differs from run to run of MongoDB
     fine = ("order", "chance", "upsert"); keys = {key(r[1], r[4]) for r in seen if r[0] not in fine}
+    if a.remember and (crashes or count["broken"]): sys.exit(f"nothing was written: {len(crashes)} servers crashed and {count['broken']} files broke the test")
     if a.remember and not a.file: suites.remember("sql", "ours", keys)
     known = suites.known("sql", "ours"); new = [r for r in seen if r[0] not in fine and key(r[1], r[4]) not in known]
     if a.json: open(a.json, "w").writelines(json.dumps(r) + "\n" for r in seen)
