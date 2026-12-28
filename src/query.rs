@@ -1260,12 +1260,20 @@ impl M {
             m => vec![m],
         };
         let mut more = vec![];
+        // a plan for each of very many alternatives would cost more than it saves
+        let mut left = 500;
         for m in &v {
             let M::Expr(e) = m else { continue };
-            match implied(e, sure) {
-                Some(M::And(mut x)) => more.append(&mut x),
-                x => more.extend(x),
-            }
+            let all = match implied(e, sure) {
+                Some(M::And(x)) => x,
+                x => Vec::from_iter(x),
+            };
+            more.extend(all.into_iter().filter(|m| {
+                let n = if let M::Or(_) = m { m.weight() } else { 0 };
+                let fits = n <= left;
+                left -= if fits { n } else { 0 };
+                fits
+            }));
         }
         more.append(&mut v);
         M::And(more)
