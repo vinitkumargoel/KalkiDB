@@ -3490,7 +3490,7 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
     let mut left: VecDeque<(usize, &[u8])> = VecDeque::new();
     if c.is_view() {
         for (i, _) in docs.by_ref().take(if ordered { 1 } else { usize::MAX }) {
-            report(i, Err(db.coll(ns).err().unwrap()))?;
+            report(i, Err(db.no_view(c.clone()).err().unwrap()))?; // the view may be gone by now
         }
         while docs.next().is_some() {}
     }
