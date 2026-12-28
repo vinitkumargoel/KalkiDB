@@ -1032,7 +1032,8 @@ impl Op {
                 }
             }
             Op::Pull(..) | Op::PullAll(_) => {
-                let e = old.unwrap();
+                // an $unset of the same array item under another spelling (a.0, a.00) has taken it away
+                let Some(e) = old else { return Ok(None) };
                 let mut v = match array() {
                     Ok(v) => v,
                     Err(_) => return bad("Cannot apply $pull to a non-array value"),
