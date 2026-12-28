@@ -2904,9 +2904,21 @@ fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     // the command that has a cursor just now
     let user = |id: i64| cx.srv.ops.lock().unwrap().values().find(|i| i.kind == "getmore" && opt_int(&i.command, "getMore", 0) == id).cloned();
     if cx.srv.auth {
-        let foreign = |id: i64| cx.srv.cursors.lock().unwrap().get(&id).is_some_and(|c| c.owner != cx.sess.users) || user(id).is_some_and(|i| i.users != cx.sess.users);
-        if ids.iter().flat_map(|e| e.items()).any(|e| foreign(e.as_i64().unwrap_or(0))) {
-            cx.need(On::Ns(cx.db, cx.arg.as_str().unwrap_or("")), "killAnyCursor")?;
+        // The namespace of a cursor that is someone else's: of the command that has it just now, or of the cursor itself. The one
+        // that killCursors names says nothing about either.
+        let foreign = |cx: &Cx, id: i64| {
+            let kept = cx.srv.cursors.lock().unwrap().get(&id).map(|c| (c.owner != cx.sess.users, c.ns.clone()));
+            let run = user(id).map(|i| (i.users != cx.sess.users, i.ns.clone()));
+            let other = kept.as_ref().is_some_and(|k| k.0) || run.as_ref().is_some_and(|r| r.0);
+            run.or(kept).filter(|_| other).map(|x| x.1)
+        };
+        for id in ids.iter().flat_map(|e| e.items()) {
+            let Some(ns) = foreign(cx, id.as_i64().unwrap_or(0)) else { continue };
+            // the right on the cluster covers every cursor; for a list of collections it is the database that counts
+            if !cx.may(&On::Cluster, "killAnyCursor") {
+                let (db, coll) = ns.split_once('.').unwrap_or((&ns, ""));
+                cx.need(if coll == "$cmd.listCollections" { On::Db(db) } else { On::Ns(db, coll) }, "killAnyCursor")?;
+            }
         }
     }
     for id in ids.iter().flat_map(|e| e.items()).filter_map(|e| e.as_i64()) {
