@@ -677,7 +677,7 @@ fn alter(srv: &Server, sess: &mut Session, id: &str, db: &str, coll: &str, run: 
             let at = n + i as i64;
             let me = get(d, b"_id").unwrap_or(El::MISSING);
             if until.is_some_and(|t| Instant::now() >= t) {
-                stop = Some(Err { code: BAD_VALUE, msg: "The time for this call was over".into(), extra: vec![] });
+                stop = Some(fault(BAD_VALUE, "The time for this call was over"));
                 break;
             }
             // only if it is still what the trail says it was. All of them are waited for together, by `keep`.
