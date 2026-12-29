@@ -2,13 +2,16 @@
 type: whatever order a filter is asked for in, and whichever plan is given up on the way, the answer must be a scan's. Also in transactions,
 beside others that write between the batches, for findAndModify and for groups that only want the first or last document.
 python3 tests/oddplans.py <port> <seconds> <seed> [<MongoDB port>]"""
-import datetime, decimal, random, sys, time, unicodedata
+import datetime, decimal, random, sys, time
 import pymongo
 from bson import Binary, Code, Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex, Timestamp, decode, encode
+from bson.codec_options import CodecOptions
+from bson.raw_bson import RawBSONDocument
 from pymongo.errors import OperationFailure
 port, seconds, seed = int(sys.argv[1]), float(sys.argv[2]), int(sys.argv[3])
 R = random.Random(seed)
 us = pymongo.MongoClient("127.0.0.1", port, directConnection=True)
+KEYS = CodecOptions(unicode_decode_error_handler="surrogateescape")   # sort keys under a collation are no valid text
 them = pymongo.MongoClient("127.0.0.1", int(sys.argv[4]), directConnection=True) if len(sys.argv) > 4 else None
 member = "setName" in us.admin.command("hello")
 ODD = [0, -0.0, 0.0, 1, 1.0, Int64(1), Decimal128("1"), Decimal128("1.00"), 2, 2.5, Decimal128("2.5"), 2**53, float(2**53), Int64(2**53 + 1), float("nan"), Decimal128("NaN"), float("inf"), Decimal128("-Infinity"), None, None, "a", "A", "á", "b", "", "a\0b",
@@ -23,14 +26,11 @@ def told(*a):
     if bad < 6: print("DIFFERS", *[str(x)[:700] for x in a], sep="\n   ")
 
 
-def plain(x, strength=0):
-    """Values that sort as equal may change places in an order: equal numbers of different types, every NaN, and strings that a collation of
-    this strength takes for equal (1: neither accents nor case count, 2: only case doesn't)."""
-    if isinstance(x, dict): return {k: plain(v, strength) for k, v in x.items()}
-    if isinstance(x, list): return [plain(v, strength) for v in x]
-    if type(x) is str and strength:    # not Code, which no collation applies to
-        if strength == 1: x = "".join(c for c in unicodedata.normalize("NFD", x) if not unicodedata.combining(c))
-        return x.lower()
+def plain(x):
+    """Sort keys that are equal: numbers of different types, and every NaN. Texts that a collation takes for equal have the same key."""
+    if isinstance(x, dict): return {k: plain(v) for k, v in x.items()}
+    if isinstance(x, list): return [plain(v) for v in x]
+    if type(x) is str: return x.encode(errors="surrogateescape")
     if isinstance(x, Decimal128): x = x.to_decimal()
     return x if isinstance(x, (bool, str, type(None))) else "NaN" if x != x else float(x) + 0.0 if isinstance(x, (int, float, decimal.Decimal)) else x
 
@@ -112,9 +112,10 @@ while time.time() < end:
         said = (seed, f, keys, skip, limit, o, "way", way, "indexes", ixs)
         ks = {"_k": {"$meta": "sortKey"}}
         if way <= 2:
-            q = lambda **k: t.find(f, None if tie else ks, sort=keys, skip=skip, limit=limit, batch_size=R.choice([0, 2, 40]), **o, **k)
+            x = t if tie else t.with_options(CodecOptions(document_class=RawBSONDocument))
+            q = lambda **k: x.find(f, None if tie else ks, sort=keys, skip=skip, limit=limit, batch_size=R.choice([0, 2, 40]), **o, **k)
             a, b = answer(q), answer(lambda: q(hint=[("$natural", 1)]))
-            if not tie and not isinstance(a, int) and not isinstance(b, int): a, b = [[encode({"k": plain(decode(x)["_k"], o["collation"]["strength"] if o else 0)}) for x in y] for y in (a, b)]
+            if not tie and not isinstance(a, int) and not isinstance(b, int): a, b = [[encode({"k": plain(decode(x, KEYS)["_k"])}) for x in y] for y in (a, b)]
             if a != b and not (isinstance(a, int) and isinstance(b, int)): told(*said, a if isinstance(a, int) else [decode(x) for x in a[:4]], b if isinstance(b, int) else [decode(x) for x in b[:4]], isinstance(a, list) and len(a), isinstance(b, list) and len(b))
             if them and tie and not dirty and R.random() < .5:
                 z = answer(lambda: cs[1].find(f, sort=keys, skip=skip, limit=limit, **o))

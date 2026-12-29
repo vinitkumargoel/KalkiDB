@@ -9,6 +9,7 @@ import sys
 import time
 
 from bson import Decimal128, Int64, ObjectId
+from bson.codec_options import CodecOptions
 from pymongo import MongoClient
 from pymongo.errors import OperationFailure
 
@@ -18,12 +19,11 @@ seed = int(sys.argv[3]) if len(sys.argv) > 3 else random.randrange(1 << 30)
 R = random.Random(seed)
 FIRST = [None, 0, 1, -1, 2.5, Int64(7), 2**60, float("nan"), "", "a", "ab", "a\0b", "Ab", "é", True, False, ObjectId("0" * 24), "x" * 300]
 ODD = [Decimal128("0.1"), {"x": 1}, b"bin", "y" * 1500, []]  # keys that do not tell where they end, or are cut short
-db = MongoClient("127.0.0.1", port, directConnection=True)[f"skipscan{seed}"]
+db = MongoClient("127.0.0.1", port, directConnection=True).get_database(f"skipscan{seed}", codec_options=CodecOptions(unicode_decode_error_handler="surrogateescape"))   # sort keys under a collation are no valid text
 
 
 def plain(v):
-    """Without what makes no difference to a sort: the types of numbers, and capitals to some collations."""
-    if isinstance(v, str): return v.lower().replace("\0", "").replace("é", "e") if v else v
+    """Without what makes no difference to a sort: the types of numbers. Texts that a collation takes for equal have the same key."""
     return repr(float(v)) if isinstance(v, (int, float)) and not isinstance(v, bool) else repr(v)
 
 

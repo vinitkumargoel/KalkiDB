@@ -17,6 +17,7 @@ import threads as thread_errors
 thread_errors.watch()
 
 from bson import Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex
+from bson.codec_options import CodecOptions
 from pymongo import MongoClient
 from pymongo.errors import OperationFailure
 
@@ -25,7 +26,8 @@ seconds = float(sys.argv[2]) if len(sys.argv) > 2 else 20
 seed = int(sys.argv[3]) if len(sys.argv) > 3 else random.randrange(1 << 30)
 R = random.Random(seed)
 client = MongoClient("127.0.0.1", port, directConnection=True)
-db = client[f"seekscan{seed}"]
+# sort keys under a collation are no valid text
+db = client.get_database(f"seekscan{seed}", codec_options=CodecOptions(unicode_decode_error_handler="surrogateescape"))
 other = MongoClient("127.0.0.1", int(sys.argv[4]), directConnection=True)[db.name] if len(sys.argv) > 4 else None
 member = "setName" in client.admin.command("hello")
 DAY = [datetime.datetime(2026, 1, 1) + datetime.timedelta(days=d) for d in range(6)]
@@ -81,8 +83,8 @@ def ordered(c, q, by, limit, **o):
     except OperationFailure as e: return e.code
 def same(a, b): return repr(a) == repr(b)
 def plain(ks):
-    """Without what makes no difference to an order: the types of numbers, and capitals under a collation."""
-    f = lambda v: str(v).lower().replace("é", "e").replace("\0", "") if isinstance(v, str) else repr(float(v)) if isinstance(v, (int, float)) and not isinstance(v, bool) else repr(v)
+    """Without what makes no difference to an order: the types of numbers. Texts that a collation takes for equal have the same key."""
+    f = lambda v: repr(float(v)) if isinstance(v, (int, float)) and not isinstance(v, bool) else repr(v)
     return ks if isinstance(ks, int) else [[f(v) for v in k] for k in ks]
 
 
