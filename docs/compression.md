@@ -37,7 +37,7 @@ and after a large import it takes a moment until the space is free.
 
 ## What it costs
 
-Compressing uses all cores but one at the lowest priority, so whoever serves clients goes first. While a file is compressed, up to 64 MB more are needed on the disk.
+Compressing uses one core while clients write, and all but one when they pause or 64 full files (4 GB) wait. It has the lowest priority, so whoever serves clients goes first. While a file is compressed, up to 64 MB more are needed on the disk.
 
 Documents are unpacked when they are asked for, 64 KB at a time, and stay in memory in up to half of what the machine or container has. As long as what is in use fits there, reads are hardly slower than without
 compression. Beyond that, each document that is not there takes about 0.1 ms of a core to unpack. With 714 MB of data, 4 cores, 500 MB of memory and a disk in memory, the mean of
@@ -52,8 +52,6 @@ two runs each on 29 December 2026:
 | Start | 1.0 s | 1.5 s |
 
 With enough memory for all of it, importing the same data took place at 240 MB/s without and 226 MB/s with compression (mean of four runs). Reads by `_id` were 3,616 and 3,402 a second then (one run each).
-
-While clients write, one thread compresses. When they pause, or when 64 full files (4 GB) wait, all processors but one do.
 
 A real disk is slower than this one and there is less to read from it, which makes up for some of that.
 
