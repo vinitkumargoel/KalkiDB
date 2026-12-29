@@ -183,7 +183,8 @@ impl Log {
     /// None: there is no telling now, as a segment is being deleted.
     pub(super) fn lacks_some(&self, seed: u64) -> Option<bool> {
         let _still = self.reading.try_read().ok()?;
-        let full = self.segs.iter().enumerate().filter(|(_, s)| s.seq.load(Acquire) != 0 && s.used.load(Acquire) > 0);
+        // (what is packed is mostly not unpacked, and nobody waits for the disk by touching it: see Packs::need)
+        let full = self.segs.iter().enumerate().filter(|(i, s)| s.seq.load(Acquire) != 0 && s.used.load(Acquire) > 0 && !self.packs.is_packed(*i));
         let all: Vec<(u64, u64)> = full.map(|(i, s)| (i as u64 * SEG, s.used.load(Acquire) as u64)).collect();
         let lacks = |i: u64| {
             let h = hash_bytes(seed, &i.to_le_bytes());
@@ -205,6 +206,13 @@ impl Log {
             if N.fetch_add(1, Relaxed).wrapping_mul(2654435769) >> 28 == 0 {
                 return false;
             }
+        }
+        if self.packs.is_away(off) && self.packs.aside(off, RHDR as u64, false).is_some_and(|p| {
+            // SAFETY: the start of a record.
+            let n = unsafe { rd32(std::slice::from_raw_parts(p, RHDR)) } & 0xFFF_FFFF;
+            self.packs.aside(off, RHDR as u64 + n as u64, false).is_some()
+        }) {
+            return true;
         }
         let at = self.addr(off) as usize;
         let last = (at + RHDR - 1) / PAGE;

@@ -14,5 +14,6 @@ pub mod saved;
 pub mod shred;
 pub mod sorted;
 pub mod spec;
+pub mod squeeze;
 pub mod store;
 pub mod txn;
