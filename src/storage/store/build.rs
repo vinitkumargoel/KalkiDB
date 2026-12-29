@@ -160,7 +160,7 @@ impl Data {
                 }
                 let Some(off) = self.ids.off(rid) else { continue };
                 asked.ask(log, off);
-                g.add(log.rec(off).data, rid)?;
+                g.add(self.at(log, rid, off), rid)?;
             }
             Ok::<(), Err>(())
         })?;

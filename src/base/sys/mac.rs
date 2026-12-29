@@ -19,8 +19,6 @@ use std::time::Duration;
 pub const PAGE: usize = if cfg!(target_arch = "aarch64") { 16384 } else { 4096 };
 /// Can data files be compressed? The unpacked blocks would need another way to come and go here.
 pub const COMPRESSES: bool = false;
-/// Can the log have only the changed bytes of a document, see log/patch.rs? A page of a map would need another way to become our own and to go back.
-pub const PATCHES: bool = false;
 /// Is a block of a file written where it was before? APFS writes everything to a new place.
 pub const IN_PLACE: bool = false;
 /// Usage counts the most memory in units of so many parts of a kilobyte.
@@ -339,14 +337,6 @@ pub unsafe fn lay_memory(at: *mut u8, n: usize) -> io::Result<()> {
 pub unsafe fn map_to_write_now(_: *mut u8, _: usize, _: &File, _: u64) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
-// For small changes in large documents, see PATCHES. Never called.
-pub unsafe fn map_own(_: *mut u8, _: usize, _: &File, _: u64) -> io::Result<()> {
-    Err(io::ErrorKind::Unsupported.into())
-}
-pub unsafe fn map_own_with(_: *mut u8, _: usize, _: &File, _: u64, _: impl FnOnce(*mut u8)) -> io::Result<()> {
-    Err(io::ErrorKind::Unsupported.into())
-}
-pub unsafe fn disown(_: *mut u8, _: usize) {}
 /// Address space for a stack of which nothing can be used yet.
 #[cfg(feature = "embed")]
 pub fn reserve_stack(n: usize) -> io::Result<*mut u8> {
