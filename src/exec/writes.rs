@@ -26,12 +26,16 @@ impl<'a> Target<'a> {
         Ok(())
     }
     pub fn insert(&mut self, doc: &[u8]) -> Res<u32> {
+        self.insert_hashed(doc, None)
+    }
+    /// `hashed`: see [crate::log::Log::hash_ahead].
+    pub fn insert_hashed(&mut self, doc: &[u8], hashed: crate::log::Hashed) -> Res<u32> {
         self.open()?;
         if self.view.is_some() {
             work::grow()?; // nothing can be refused any more when it commits
         }
         match self.view {
-            None => self.d.insert(&self.db.log, self.c, doc),
+            None => self.d.insert_hashed(&self.db.log, self.c, doc, hashed),
             Some(v) => v.txn.as_ref().unwrap().insert(self.d, &self.db.log, self.c, v.snap.ts, doc),
         }
     }

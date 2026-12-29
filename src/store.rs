@@ -14,7 +14,7 @@ use crate::ids::Ids;
 use crate::index::*;
 use crate::spec::Kind;
 use crate::lock::{Lock, Reading, Writing};
-use crate::log::{DEL, Edit, LOCAL, Log, NOTE, PATCH, PUT, Place, RESTORE, rec_size};
+use crate::log::{DEL, Edit, Hashed, LOCAL, Log, NOTE, PATCH, PUT, Place, RESTORE, rec_size};
 use crate::mvcc::{Extra, HISTORY_READ, WAIT, id_key_of, kept_before, only_id, unique_key};
 use crate::oplog;
 use crate::rebuild;

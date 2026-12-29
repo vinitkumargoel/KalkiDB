@@ -220,7 +220,7 @@ impl Log {
             t.patching = true;
             self.roll(&mut t)?;
         }
-        let rec = New { kind: PATCH, coll, rid, data: &new, op: None };
+        let rec = New { kind: PATCH, coll, rid, data: &new, op: None, hashed: None };
         let sum = rec.sum();
         t.patching = true; // should it begin another segment
         let at = self.append(&mut t, &rec, sum, false);
@@ -250,7 +250,7 @@ impl Log {
     }
     /// keep() for a patch that is still in use.
     pub fn keep_patch(&self, coll: u32, rid: u32, data: &[u8]) -> Res<u64> {
-        let new = New { kind: PATCH, coll, rid, data, op: None };
+        let new = New { kind: PATCH, coll, rid, data, op: None, hashed: None };
         let sum = new.sum();
         let mut t = self.tail.lock().unwrap();
         t.patching = true;
