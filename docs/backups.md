@@ -113,6 +113,7 @@ kalkidb restore --from s3://my-bucket/a --before 1798293900:3 --dbpath /data/a \
   was on its way is on one shard. The balancer need not stop for this.
 - **Transactions that were being committed at that moment** are settled by the shards themselves, in a few seconds after the start. In our tests it took 8 at most. Until then you may see them on one shard only.
 - **For a cluster `--before` takes a `ts`, not a time,** as each server has a clock of its own. `backup common --before <time>` turns one into the other.
+- **With `--auth`,** sign in to the config servers with a user from the backup, such as your administrator, before `rs.initiate()`. The shards take it without one, from the same machine. Give all servers the key file they had, or one new one.
 - **You lose up to about 25 seconds,** as a set where nothing changes says only every 10 seconds that it is up to date. While all of them were being written to it was 10 to 15.
 
 ### Someone made a mistake
