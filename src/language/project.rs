@@ -495,19 +495,7 @@ impl Proj {
                     }
                     below += o.len() - len;
                 }
-                Child::Slice(a, b) => {
-                    if e.t != ARRAY {
-                        o.el(&e);
-                        continue;
-                    }
-                    let len = iter(e.v).count() as i64;
-                    let (skip, n) = match b {
-                        None if *a < 0 => ((len + a).max(0), len),
-                        None => (0, *a),
-                        Some(n) => (if *a < 0 { (len + a).max(0) } else { *a }, *n),
-                    };
-                    o.raw(ARRAY, e.key, &V::array(iter(e.v).skip(skip as usize).take(n as usize).map(V::of)).b);
-                }
+                Child::Slice(a, b) => slice(&e, *a, *b, o),
                 Child::Elem(m) => {
                     if self.mode == Mode::Exclude {
                         matching(&e, m, o);
@@ -765,6 +753,19 @@ impl Proj {
         }
         go(&mut self.n, vars);
     }
+}
+/// $slice: `n` items after the first `from`, which counts from the end when it is negative. Alone, `from` is the number of items.
+fn slice(e: &El, from: i64, n: Option<i64>, o: &mut Vec<u8>) {
+    if e.t != ARRAY {
+        return o.el(e);
+    }
+    let len = iter(e.v).count() as i64;
+    let (skip, n) = match n {
+        None if from < 0 => ((len + from).max(0), len),
+        None => (0, from),
+        Some(n) => (if from < 0 { (len + from).max(0) } else { from }, n),
+    };
+    o.raw(ARRAY, e.key, &V::array(iter(e.v).skip(skip as usize).take(n as usize).map(V::of)).b);
 }
 /// Adds the first item of an array that the filter accepts, as an array.
 fn matching(e: &El, m: &M, o: &mut Vec<u8>) {

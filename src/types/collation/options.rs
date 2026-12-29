@@ -2,7 +2,7 @@
 use crate::base::err::*;
 use crate::types::bson::*;
 use super::CaseFirst::*;
-use super::{Collation, DATA, FALLBACK, FIXED, NAMES, RECORDS, REC_INDEX, ROOT, Reorder, half, listed, lookup, top, word};
+use super::{CaseFirst, Collation, DATA, FALLBACK, FIXED, NAMES, RECORDS, REC_INDEX, ROOT, Reorder, half, listed, lookup, top, word};
 use super::key::compressible;
 
 /// Three-letter language codes that ICU knows by two letters, for the suggestion in the message.
@@ -114,11 +114,24 @@ pub(super) fn not_valid<T>(v: &str, field: &str) -> Res<T> {
     bad(format!("Enumeration value '{v}' for field 'collation.{field}' is not a valid value."))
 }
 
-impl Collation {
-    /// Reads a collation document. None is the "simple" collation: plain byte order.
-    pub fn parse(doc: &[u8]) -> Res<Option<Collation>> {
-        let (mut locale, mut version, mut strength, mut case_first) = (None, None, None, None);
-        let (mut case_level, mut numeric, mut shifted, mut space, mut normalization, mut backwards) = (None, None, None, None, None, None);
+/// The options of a collation document. What it leaves out is as the locale has it.
+#[derive(Default)]
+struct Asked<'a> {
+    locale: Option<&'a str>,
+    version: Option<&'a str>,
+    strength: Option<u8>,
+    case_first: Option<CaseFirst>,
+    case_level: Option<bool>,
+    numeric: Option<bool>,
+    shifted: Option<bool>,
+    /// Only spaces are ignored, and not also punctuation.
+    space: Option<bool>,
+    normalization: Option<bool>,
+    backwards: Option<bool>,
+}
+impl<'a> Asked<'a> {
+    fn read(doc: &'a [u8]) -> Res<Asked<'a>> {
+        let mut asked = Asked::default();
         let mut seen: Vec<&[u8]> = vec![];
         for e in iter(doc) {
             let known: [&[u8]; 10] = [b"locale", b"caseLevel", b"caseFirst", b"strength", b"numericOrdering", b"alternate", b"maxVariable", b"normalization", b"backwards", b"version"];
@@ -130,59 +143,70 @@ impl Collation {
                 return err(IDL_DUPLICATE_FIELD, format!("BSON field 'collation.{key}' is a duplicate field"));
             }
             seen.push(e.key);
-            if e.key == b"backwards" {
+            asked.option(&e, &key)?;
+        }
+        Ok(asked)
+    }
+    fn option(&mut self, e: &El<'a>, key: &str) -> Res<()> {
+        if e.key == b"backwards" {
+            if e.t != BOOL {
+                return err(TYPE, format!("Field 'backwards' should be a boolean value, but found: {}", type_name(e.t)));
+            }
+            self.backwards = Some(e.v[0] != 0);
+            return Ok(());
+        }
+        if e.is_nullish() {
+            return Ok(());
+        }
+        match e.key {
+            b"caseLevel" | b"numericOrdering" | b"normalization" => {
                 if e.t != BOOL {
-                    return err(TYPE, format!("Field 'backwards' should be a boolean value, but found: {}", type_name(e.t)));
+                    return wrong_type(e, "type 'bool'");
                 }
-                backwards = Some(e.v[0] != 0);
-                continue;
+                let to = if e.key == b"caseLevel" { &mut self.case_level } else { if e.key == b"normalization" { &mut self.normalization } else { &mut self.numeric } };
+                *to = Some(e.v[0] != 0);
             }
-            if e.is_nullish() {
-                continue;
+            b"strength" => {
+                if !e.is_num() {
+                    return wrong_type(e, "types '[int, double, decimal, long]'");
+                }
+                // whole and within an int, as MongoDB reads it: decimals round, doubles are cut
+                let n = match e.t {
+                    DEC if !e.as_f64().is_nan() => e.as_dec().round(0, crate::types::dec::Round::Even).to_i64().map_or(e.as_f64() as i32, |x| x.0.clamp(i32::MIN as i64, i32::MAX as i64) as i32),
+                    I64 => e.as_i64().unwrap().clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                    _ => e.as_f64() as i32,
+                };
+                match n {
+                    1..=5 => self.strength = Some(n as u8),
+                    0 => return not_valid("0", "strength"),
+                    6.. => return bad(format!("BSON field 'strength' value must be <= 5, actual value '{n}'")),
+                    _ => return bad(format!("BSON field 'strength' value must be >= 0, actual value '{n}'")),
+                }
             }
-            match e.key {
-                b"caseLevel" | b"numericOrdering" | b"normalization" => {
-                    if e.t != BOOL {
-                        return wrong_type(&e, "type 'bool'");
-                    }
-                    let to = if e.key == b"caseLevel" { &mut case_level } else { if e.key == b"normalization" { &mut normalization } else { &mut numeric } };
-                    *to = Some(e.v[0] != 0);
-                }
-                b"strength" => {
-                    if !e.is_num() {
-                        return wrong_type(&e, "types '[int, double, decimal, long]'");
-                    }
-                    // whole and within an int, as MongoDB reads it: decimals round, doubles are cut
-                    let n = match e.t {
-                        DEC if !e.as_f64().is_nan() => e.as_dec().round(0, crate::types::dec::Round::Even).to_i64().map_or(e.as_f64() as i32, |x| x.0.clamp(i32::MIN as i64, i32::MAX as i64) as i32),
-                        I64 => e.as_i64().unwrap().clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                        _ => e.as_f64() as i32,
-                    };
-                    match n {
-                        1..=5 => strength = Some(n as u8),
-                        0 => return not_valid("0", "strength"),
-                        6.. => return bad(format!("BSON field 'strength' value must be <= 5, actual value '{n}'")),
-                        _ => return bad(format!("BSON field 'strength' value must be >= 0, actual value '{n}'")),
-                    }
-                }
-                _ => {
-                    let Some(s) = e.as_str().filter(|_| e.t == STR) else {
-                        return wrong_type(&e, "type 'string'");
-                    };
-                    match (e.key, s) {
-                        (b"locale", _) => locale = Some(s),
-                        (b"version", _) => version = Some(s),
-                        (b"caseFirst", "off") => case_first = Some(Off),
-                        (b"caseFirst", "lower") => case_first = Some(Lower),
-                        (b"caseFirst", "upper") => case_first = Some(Upper),
-                        (b"alternate", "shifted" | "non-ignorable") => shifted = Some(s == "shifted"),
-                        (b"maxVariable", "space" | "punct") => space = Some(s == "space"),
-                        _ => return not_valid(s, &key),
-                    }
+            _ => {
+                let Some(s) = e.as_str().filter(|_| e.t == STR) else {
+                    return wrong_type(e, "type 'string'");
+                };
+                match (e.key, s) {
+                    (b"locale", _) => self.locale = Some(s),
+                    (b"version", _) => self.version = Some(s),
+                    (b"caseFirst", "off") => self.case_first = Some(Off),
+                    (b"caseFirst", "lower") => self.case_first = Some(Lower),
+                    (b"caseFirst", "upper") => self.case_first = Some(Upper),
+                    (b"alternate", "shifted" | "non-ignorable") => self.shifted = Some(s == "shifted"),
+                    (b"maxVariable", "space" | "punct") => self.space = Some(s == "space"),
+                    _ => return not_valid(s, key),
                 }
             }
         }
-        let Some(locale) = locale else {
+        Ok(())
+    }
+}
+impl Collation {
+    /// Reads a collation document. None is the "simple" collation: plain byte order.
+    pub fn parse(doc: &[u8]) -> Res<Option<Collation>> {
+        let asked = Asked::read(doc)?;
+        let Some(locale) = asked.locale else {
             return err(IDL_FAILED_TO_PARSE, "BSON field 'collation.locale' is missing but a required field");
         };
         if locale == "simple" {
@@ -203,26 +227,37 @@ impl Collation {
             Found::Malformed => return bad(format!("Field 'locale' is not valid in: {}", shown(doc))),
             Found::Failed(why) => return err(OPERATION_FAILED, format!("Failed to create collator: {why}. Collation spec: {}", shown(doc))),
         };
-        if let Some(v) = version.filter(|v| *v != VERSION) {
+        if let Some(v) = asked.version.filter(|v| *v != VERSION) {
             return err(INCOMPATIBLE_COLLATION_VERSION, format!("Requested collation version {v} but the only available collator version was {VERSION}. Requested collation spec: {}", shown(doc)));
         }
+        let c = Collation::of(locale, record, &asked);
+        if c.backwards && c.strength == 1 {
+            return bad(format!("'backwards' is invalid with 'strength' of 1 in: {}", shown(doc)));
+        }
+        if c.case_first != Off && !c.case_level && c.strength < 3 {
+            return bad(format!("'caseFirst' is invalid unless 'caseLevel' is on or 'strength' is greater than 2 in: {}", shown(doc)));
+        }
+        Ok(Some(c))
+    }
+    /// The rules of a locale with the options that were asked for.
+    fn of(locale: &str, record: usize, asked: &Asked) -> Collation {
         // what is not given is as the locale has it
         let at = RECORDS + half(REC_INDEX + 2 * record) as usize;
         let options = half(at);
         let on = |bit: u16| options & bit != 0;
-        let space = space.unwrap_or(options >> 4 & 7 == 0);
+        let space = asked.space.unwrap_or(options >> 4 & 7 == 0);
         let own = half(at + 4);
         let ranges: Vec<u32> = (0..half(at + 6) as usize).map(|i| word(at + 24 + 4 * i)).collect();
         let mut c = Collation {
             locale: locale.into(),
-            strength: strength.unwrap_or((options >> 12) as u8 + 1),
-            case_level: case_level.unwrap_or(on(0x400)),
-            case_first: case_first.unwrap_or(if on(0x100) { Upper } else { if on(0x200) { Lower } else { Off } }),
-            numeric: numeric.unwrap_or(on(2)),
-            shifted: shifted.unwrap_or(on(4)),
+            strength: asked.strength.unwrap_or((options >> 12) as u8 + 1),
+            case_level: asked.case_level.unwrap_or(on(0x400)),
+            case_first: asked.case_first.unwrap_or(if on(0x100) { Upper } else { if on(0x200) { Lower } else { Off } }),
+            numeric: asked.numeric.unwrap_or(on(2)),
+            shifted: asked.shifted.unwrap_or(on(4)),
             space,
-            normalization: normalization.unwrap_or(on(1)),
-            backwards: backwards.unwrap_or(on(0x800)),
+            normalization: asked.normalization.unwrap_or(on(1)),
+            backwards: asked.backwards.unwrap_or(on(0x800)),
             top: (own != 0xFFFF && record != 0).then(|| Box::new(top(own as usize))),
             jamo: half(if half(at + 2) == 0xFFFF { RECORDS + 2 } else { at + 2 }) as usize,
             ascii: Box::new([0; 128]),
@@ -232,12 +267,6 @@ impl Collation {
             variable: 0,
             reorder: (!ranges.is_empty()).then(|| Box::new(Reorder::new(&ranges))),
         };
-        if c.backwards && c.strength == 1 {
-            return bad(format!("'backwards' is invalid with 'strength' of 1 in: {}", shown(doc)));
-        }
-        if c.case_first != Off && !c.case_level && c.strength < 3 {
-            return bad(format!("'caseFirst' is invalid unless 'caseLevel' is on or 'strength' is greater than 2 in: {}", shown(doc)));
-        }
         if c.shifted {
             c.variable = word(FIXED + if space { 32 } else { 36 });
         }
@@ -254,7 +283,7 @@ impl Collation {
         }
         c.quick = (0..128).filter(|&b| matches!(c.ascii[b], v if v & 0xFFFF == 0x0505 && v & 0xFFFF_0000 > c.variable && !compressible(v))).fold(0, |q, b| q | 1 << b);
         c.flat = c.strength < 5 && !c.case_level && !c.shifted;
-        Ok(Some(c))
+        c
     }
 
     /// The document with every option filled in, as listIndexes shows it.

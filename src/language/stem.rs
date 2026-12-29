@@ -227,6 +227,37 @@ impl Stemmer {
         }
         true
     }
+    /// LIT looks for a text at the cursor, SLICE puts it in the place of what is marked, and INSERT puts it at the cursor.
+    #[inline(always)]
+    fn text(&mut self, op: u8, back: bool, s: &[u8]) -> bool {
+        match op {
+            LIT => return self.literal(back, s),
+            SLICE => {
+                self.replace(self.bra, self.ket, s);
+                self.ket = self.bra + s.len();
+            }
+            _ => {
+                let at = self.c;
+                self.replace(at, at, s);
+                if back {
+                    self.c = at;
+                }
+            }
+        }
+        true
+    }
+    /// SETMARK keeps the cursor's place, TOMARK goes to a kept one unless the cursor is past it, and ATMARK asks if it is there.
+    #[inline(always)]
+    fn mark(&mut self, op: u8, back: bool, n: usize) -> bool {
+        let m = self.nums[n];
+        match op {
+            SETMARK => self.nums[n] = self.c,
+            TOMARK if if back { self.c < m } else { self.c > m } => return false,
+            TOMARK => self.c = m,
+            _ => return self.c == m,
+        }
+        true
+    }
     /// Runs the commands from pc to end; false when one fails.
     fn run(&mut self, mut pc: usize, stop: usize) -> bool {
         let code = self.code;
@@ -237,22 +268,7 @@ impl Stemmer {
                 LIT | SLICE | INSERT => {
                     let s = &code[pc + 1..pc + 1 + code[pc] as usize];
                     pc += 1 + s.len();
-                    match op {
-                        LIT => self.literal(back, s),
-                        SLICE => {
-                            self.replace(self.bra, self.ket, s);
-                            self.ket = self.bra + s.len();
-                            true
-                        }
-                        _ => {
-                            let at = self.c;
-                            self.replace(at, at, s);
-                            if back {
-                                self.c = at;
-                            }
-                            true
-                        }
-                    }
+                    self.text(op, back, s)
                 }
                 GROUP | NON => {
                     let n = self.grouped(back, u16_at(code, pc), op == NON);
@@ -309,16 +325,8 @@ impl Stemmer {
                     op != IS || self.bools & bit != 0
                 }
                 SETMARK | TOMARK | ATMARK => {
-                    let m = &mut self.nums[code[pc] as usize];
                     pc += 1;
-                    match op {
-                        SETMARK => *m = self.c,
-                        TOMARK if if back { self.c >= *m } else { self.c <= *m } => self.c = *m,
-                        TOMARK => return false,
-                        _ if self.c != *m => return false,
-                        _ => {}
-                    }
-                    true
+                    self.mark(op, back, code[pc - 1] as usize)
                 }
                 ATLIMIT => self.c == if back { self.start } else { self.end },
                 TOLIMIT => {
