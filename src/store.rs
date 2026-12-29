@@ -15,7 +15,7 @@ use crate::ids::Ids;
 use crate::index::*;
 use crate::spec::Kind;
 use crate::lock::{Lock, Reading, Writing};
-use crate::log::{DEL, Edit, LOCAL, Log, NOTE, PATCH, PUT, Place, RESTORE, rec_size};
+use crate::log::{DEL, Edit, LEAST, LOCAL, Log, NOTE, PATCH, PUT, Place, RESTORE, rec_size, splice};
 use crate::mvcc::{Extra, HISTORY_READ, WAIT, id_key_of, kept_before, only_id, unique_key};
 use crate::oplog;
 use crate::rebuild;
@@ -803,11 +803,14 @@ impl Db {
             let mut d = c.write();
             (d.ids, d.bytes, _) = seen.remove(&id).unwrap_or_default();
             d.patched = patches.remove(&id).unwrap_or_default();
+            let mut grown = 0;
             for (rid, p) in &d.patched {
-                if !log.patch_again(d.ids.off(*rid).unwrap(), *p)? {
+                let Some(more) = log.patch_again(d.ids.off(*rid).unwrap(), *p)? else {
                     return Err(io::Error::other(format!("a change to a document of {ns} does not fit the document. {RESTORE}")));
-                }
+                };
+                grown += more;
             }
+            d.bytes = d.bytes.wrapping_add_signed(grown);
             drop(d);
             defs.push((c.clone(), v));
             cat.colls.insert(ns, c);

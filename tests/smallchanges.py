@@ -4,7 +4,7 @@ scan and by each index. Between rounds the server is stopped, killed or loses it
 right; now and then the data also goes through --repairTo, or a backup made beside the writers.
 usage: smallchanges.py <server binary> <powercut.so> <port> [seconds] [seed]      (env ARGS: more options for the server)
 Build the server with --features tiny-segments: documents of 256 bytes count as large then, and segments are cleaned within seconds."""
-import os, random, shutil, signal, subprocess, sys, tempfile, threading, time
+import atexit, os, random, shutil, signal, subprocess, sys, tempfile, threading, time
 import bson, pymongo
 from pymongo.write_concern import WriteConcern
 
@@ -16,6 +16,8 @@ root = tempfile.mkdtemp(prefix="small")
 data, shadow = root + "/data", root + "/shadow"
 stats = dict(rounds=0, ops=0, stops=0, kills=0, power=0, repairs=0, patched=0)
 THREADS, KEYS = 4, 40
+running = []
+atexit.register(lambda: [p.kill() for p in running])
 
 def start(where=data):
     if where == data:
@@ -23,6 +25,7 @@ def start(where=data):
         if os.path.exists(data): shutil.copytree(data, shadow)
         else: os.mkdir(shadow)
     p = subprocess.Popen([binary, "--port", str(port), "--dbpath", where, *more], stdout=open(root + "/log", "a"), stderr=subprocess.STDOUT, env={**os.environ, "LD_PRELOAD": shim, "SHADOW": shadow} if where == data else os.environ)
+    running.append(p)
     c = pymongo.MongoClient("127.0.0.1", port, serverSelectionTimeoutMS=20000, retryWrites=False, directConnection=True)
     try: c.admin.command("ping")
     except Exception: sys.exit(f"seed {seed}: does not start: " + open(root + "/log").read()[-900:] + " " + root)
@@ -35,6 +38,7 @@ def fresh(r, i):
 def change(r, d):
     """An update and what it makes of the document."""
     d = {**d, "in": {**d["in"], "l": [dict(x) for x in d["in"]["l"]]}}; u = {}
+    if r.random() < .5: return resize(r, d)
     for _ in range(r.choice([1, 1, 1, 2, 4])):
         w = r.randrange(9); j = r.randrange(5)
         if w == 0: u.setdefault("$inc", {})["n"] = 1
@@ -44,7 +48,7 @@ def change(r, d):
         elif w == 4: u.setdefault("$max", {})["in.d"] = bson.Int64(r.randrange(100))
         elif w == 5: u.setdefault("$set", {})["f"] = r.random()
         elif w == 6: u.setdefault("$set", {})["k"] = r.randrange(5)  # has an index
-        elif w == 7: u.setdefault("$set", {})[f"in.l.{j}.t"] = r.choice(["abc", "def", "longer"])
+        elif w == 7: u.setdefault("$set", {})[f"in.l.{j}.t"] = r.choice(["abc", "abc", "longer"])
         else: u.setdefault("$bit", {})["in.n"] = {"xor": r.randrange(8)}
     for op, fields in u.items():
         for p, v in fields.items():
@@ -57,6 +61,27 @@ def change(r, d):
             else: at[k] = at[k] ^ v["xor"]
     return u, d
 
+def resize(r, d):
+    """The same with changes that make the document longer or shorter."""
+    u = {}; new = {"n": r.randrange(5), "t": "x" * r.choice([1, 5, 40])}; l = d["in"]["l"]
+    for w in r.sample(range(11), r.choice([1, 1, 2, 3])):
+        if w == 0 and len(l) < 60 and not any("in.l" in f for f in u.values()): u.setdefault("$push", {})["in.l"] = new; l.append(new)
+        elif w == 1 and len(l) > 5 and l is d["in"]["l"] and not any("in.l" in f for f in u.values()):
+            if r.random() < .5 and l[-1]["t"] != "abc": u["$pop"] = {"in.l": 1}; l.pop()
+            else: n = l[-1]["n"]; u["$pull"] = {"in.l": {"n": n, "t": {"$regex": "^x"}}}; d["in"]["l"] = l = [x for x in l if x["n"] != n or x["t"][0] != "x"]
+        elif w == 2: d["s"] = "y" * r.randrange(60); u.setdefault("$set", {})["s"] = d["s"]
+        elif w == 3 and "$unset" not in u: k = f"new{r.randrange(4)}"; d[k] = r.choice([1, "text", [1, 2], {"a": {"b": 1}}]); u.setdefault("$set", {})[k] = d[k]
+        elif w == 4: k = f"new{r.randrange(4, 8)}"; u.setdefault("$unset", {})[k] = 1; d.pop(k, None)
+        elif w == 5: k = f"new{r.randrange(4, 8)}"; u.setdefault("$push", {})[k] = 7; d[k] = d.get(k, []) + [7]
+        elif w == 6: d["n"] = r.randrange(1 << 20); u.setdefault("$set", {})["n"] = d["n"]
+        elif w == 7: k = f"in.o{r.randrange(3)}"; v = r.randrange(9); u.setdefault("$addToSet", {})[k] = v; a = d["in"].setdefault(k[3:], []); d["in"][k[3:]] = a if v in a else a + [v]
+        elif w == 8 and len(d["big"]) < 200_000: d["big"] += "z"; u.setdefault("$set", {})["big"] = d["big"]
+        elif w == 9: d["f"] = "text"[:r.randrange(5)] if isinstance(d["f"], float) else r.random(); u.setdefault("$set", {})["f"] = d["f"]
+        elif w == 10: u.setdefault("$push", {})["log"] = {"$each": [r.randrange(99)], "$slice": -20}; d["log"] = (d.get("log", []) + [u["$push"]["log"]["$each"][0]])[-20:]
+    a, b = u.get("$unset", {}), u.get("$push", {})
+    if any(k in b for k in a) or not u: return u, None
+    return u, d
+
 def writer(t, c, model, hist, r, stop):
     """hist: (key, document or None, flushed) in order. The last may be unanswered."""
     try:
@@ -67,7 +92,9 @@ def writer(t, c, model, hist, r, stop):
                 d = fresh(r, i); hist.append([i, d, False]); coll.replace_one({"_id": i}, d, upsert=True)
             elif k < .06: hist.append([i, None, False]); coll.delete_one({"_id": i}); d = None
             else:
-                u, d = change(r, cur); hist.append([i, d, False]); 
+                u, d = change(r, cur)
+                while d is None: u, d = change(r, cur)
+                hist.append([i, d, False]); 
                 if r.random() < .15:
                     after = r.random() < .5; got = coll.find_one_and_update({"_id": i}, u, return_document=after)
                     if got != (d if after else cur): return errors.append(f"{i} {u}: findAndModify gave another document")
@@ -102,7 +129,7 @@ while time.time() < end:
     if how in ("none", "stop"): stop.set(); [t.join() for t in ts]
     if errors: sys.exit(f"seed {seed}: {errors[:3]}; {root}")
     if how == "none": same(c, {k: v for m in models for k, v in m.items()}, "while it runs"); continue
-    stats["patched"] += c.t.command("serverStatus").get("kalkidb", {}).get("changedPages", 0) if how == "stop" else 0; stats["packed"] = max(stats.get("packed", 0), c.t.command("serverStatus")["kalkidb"]["segmentsCompressed"])
+    k = c.t.command("serverStatus")["kalkidb"]; stats["resized"] = max(stats.get("resized", 0), k["resizedBytes"]); stats["patched"] += c.t.command("serverStatus").get("kalkidb", {}).get("changedPages", 0) if how == "stop" else 0; stats["packed"] = max(stats.get("packed", 0), c.t.command("serverStatus")["kalkidb"]["segmentsCompressed"])
     down.set(); p.send_signal(signal.SIGTERM if how == "stop" else signal.SIGKILL); p.wait(); stop.set(); [t.join() for t in ts]; c.close()
     stats[{"stop": "stops", "kill": "kills", "power": "power"}[how]] += 1
     if how == "power": shutil.rmtree(data); shutil.copytree(shadow, data)

@@ -217,7 +217,7 @@ impl Data {
         }
         if !self.trees(rid).all(|i| i.def.apart(paths)) {
             let mut new = self.doc(log, rid).unwrap().to_vec();
-            edits.iter().for_each(|(at, b)| new[*at as usize..][..b.len()].copy_from_slice(b));
+            splice::apply(&mut new, edits);
             return self.replace_how(log, c, rid, &new, 0, edits, |k, r, d| log.put(k, c.id, r, d)).map(|_| true);
         }
         let off = self.ids.off(rid).unwrap();
@@ -228,6 +228,7 @@ impl Data {
             log.dead(old);
         }
         self.ids.changed(rid, off);
+        self.bytes = self.bytes.wrapping_add_signed(edits.iter().map(Edit::grows).sum());
         self.ver += 1;
         Ok(true)
     }
@@ -237,7 +238,11 @@ impl Data {
         if log.replicated() {
             oplog::describe(c, self.doc(log, rid), Some(doc), c.images());
         }
-        self.replace_by(log, c, rid, doc, 0, |k, r, d| log.put(k, c.id, r, d))
+        // of a large document only what is new, if that is not much
+        let old = self.doc(log, rid).unwrap();
+        let few = doc.len() >= LEAST && old.len() >= LEAST && !log.replicated() && self.extra.is_none() && c.capped.is_none();
+        let edits = if few { splice::between(old, doc, doc.len() / 4).unwrap_or_default() } else { vec![] };
+        self.replace_how(log, c, rid, doc, 0, &edits, |k, r, d| log.put(k, c.id, r, d))
     }
     pub fn replace_by(&mut self, log: &Log, c: &Coll, rid: u32, doc: &[u8], me: u64, put: impl FnMut(u32, u32, &[u8]) -> Res<Place>) -> Res<()> {
         self.replace_how(log, c, rid, doc, me, &[], put)

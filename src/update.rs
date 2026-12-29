@@ -4,6 +4,7 @@ use crate::agg;
 use crate::bson::*;
 use crate::err::*;
 use crate::expr::{self, SortSpec};
+use crate::log::{Edit, splice};
 use crate::query::{self, M, Path, key_str, seg_index};
 use crate::sorting;
 use crate::store::MAX_DOC;
@@ -505,45 +506,128 @@ impl Update {
         }
         Ok((new, forced))
     }
-    /// For an update that only gives fields new values of the same type and size: the bytes to put in the place of others, in order,
-    /// the paths of all fields it is about, and whether it counts as a change even if there are none. None: it does more than that, or may fail.
+    /// For an update of a few fields: what to put in the place of what in the document, in order, the paths of all fields it is about,
+    /// and whether it counts as a change even if there is nothing to do. None: it does more than that, or may fail.
     #[allow(clippy::type_complexity)]
-    pub fn edits(&self, old: &[u8]) -> Option<(Vec<crate::log::Edit>, Vec<&[Box<[u8]>]>, bool)> {
+    pub fn edits(&self, old: &[u8]) -> Option<(Vec<Edit>, Vec<&[Box<[u8]>]>, bool)> {
         let Update::Ops { items, positional: false, filters } = self else { return None };
         if items.len() > 16 || !filters.is_empty() {
             return None;
         }
+        let place = |b: &[u8]| (b.as_ptr() as usize - old.as_ptr() as usize) as u32;
         let cx = Cx { root: old, filters, insert: false, forced: Cell::new(false) };
         let (mut edits, mut paths) = (vec![], vec![]);
+        // the documents and arrays that get longer or shorter, and by how much
+        let mut sizes: Vec<(u32, u32, i64)> = vec![];
         for i in items.iter().filter(|i| !i.insert_only) {
-            if !matches!(i.op, Op::Set(_) | Op::Inc(_) | Op::Mul(_) | Op::Min(_) | Op::Max(_) | Op::Date(_) | Op::Bit(_)) || &*i.segs[0] == b"_id" || i.segs.iter().any(|s| s.is_empty() || s[0] == b'$') {
+            if &*i.segs[0] == b"_id" || matches!(i.op, Op::Rename(_)) || i.segs.iter().any(|s| s.is_empty() || s[0] == b'$') {
                 return None;
             }
-            let (mut d, mut array) = (old, false);
+            paths.push(&i.segs[..]);
+            let (mut d, mut array, mut by) = (old, false, 0);
+            // what the way there leads through
+            let mut through = vec![old];
             for (n, s) in i.segs.iter().enumerate() {
+                let last = n + 1 == i.segs.len();
                 // (a field may be there twice, and then both change)
                 let mut there = iter(d).filter(|e| e.key == &**s);
-                let (Some(e), None) = (there.next(), if array { None } else { there.next() }) else { return None };
-                if n + 1 < i.segs.len() {
+                let (e, None) = (there.next(), if array { None } else { there.next() }) else { return None };
+                let way = Way { up: None, key: s };
+                let Some(e) = e else {
+                    if array {
+                        return None;
+                    }
+                    if !i.op.creates() {
+                        break;
+                    }
+                    if !last {
+                        return None;
+                    }
+                    let Some(new) = i.op.apply(&cx, None, &way).ok()? else { break };
+                    let mut b = Vec::with_capacity(s.len() + new.b.len() + 2);
+                    b.raw(new.t, s, &new.b);
+                    if new.b.len() / 7 + i.segs.len() >= MAX_DEPTH && deeper(&b[s.len() + 2..], MAX_DEPTH - i.segs.len()) && matches!(new.t, DOC | ARRAY) {
+                        return None;
+                    }
+                    by = b.len() as i64;
+                    edits.push(Edit { at: place(d) + d.len() as u32 - 1, out: 0, new: b });
+                    break;
+                };
+                if !last {
                     if !matches!(e.t, DOC | ARRAY) {
                         return None;
                     }
                     (d, array) = (e.v, e.t == ARRAY);
+                    through.push(d);
                     continue;
                 }
-                let new = i.op.apply(&cx, Some(e), &Way { up: None, key: s }).ok()??;
-                if new.t != e.t || new.b.len() != e.v.len() || matches!(e.t, DOC | ARRAY) {
-                    return None;
+                let end = place(e.v) + e.v.len() as u32;
+                // at the end of an array, the most frequent change of all, nothing has to be read but how many there are
+                if let Op::Push { each, slice: None, sort: None, pos: None } = &i.op
+                    && e.t == ARRAY
+                {
+                    if each.iter().any(|v| matches!(v.t, DOC | ARRAY) && deeper(&v.b, MAX_DEPTH.saturating_sub(i.segs.len() + 1))) {
+                        return None;
+                    }
+                    if !each.is_empty() {
+                        let (mut b, n) = (vec![], iter(e.v).count());
+                        each.iter().enumerate().for_each(|(k, v)| b.raw(v.t, &idx(n + k), &v.b));
+                        by = b.len() as i64;
+                        through.push(e.v);
+                        edits.push(Edit { at: end - 1, out: 0, new: b });
+                        cx.forced.set(true);
+                    }
+                    break;
                 }
-                if new.b[..] != *e.v {
-                    edits.push(((e.v.as_ptr() as usize - old.as_ptr() as usize) as u32, new.b.to_vec()));
+                let new = match i.op.apply(&cx, Some(e), &way).ok()? {
+                    None if array => V::new(NULL, &[]),
+                    None => {
+                        let from = place(e.key) - 1;
+                        by = from as i64 - end as i64;
+                        edits.push(Edit { at: from, out: end - from, new: vec![] });
+                        break;
+                    }
+                    Some(v) => v,
+                };
+                if new.t == e.t && new.b[..] == *e.v {
+                    break;
+                }
+                by = new.b.len() as i64 - e.v.len() as i64;
+                if matches!(new.t, DOC | ARRAY) {
+                    if deeper(&new.b, MAX_DEPTH.saturating_sub(i.segs.len())) {
+                        return None;
+                    }
+                    if new.t == e.t {
+                        let at = place(e.v);
+                        edits.extend(splice::between(e.v, &new.b, old.len() / 4)?.into_iter().map(|x| Edit { at: x.at + at, ..x }));
+                        break;
+                    }
+                }
+                if new.t == e.t {
+                    edits.push(Edit { at: place(e.v), out: e.v.len() as u32, new: new.b.to_vec() });
+                } else {
+                    let mut b = Vec::with_capacity(e.key.len() + new.b.len() + 2);
+                    b.raw(new.t, e.key, &new.b);
+                    let from = place(e.key) - 1;
+                    edits.push(Edit { at: from, out: end - from, new: b });
                 }
             }
-            paths.push(&i.segs[..]);
+            if by != 0 {
+                for d in through {
+                    match sizes.iter_mut().find(|x| x.0 == place(d)) {
+                        Some(x) => x.2 += by,
+                        None => sizes.push((place(d), d.len() as u32, by)),
+                    }
+                }
+            }
         }
-        edits.sort_unstable();
+        if sizes.first().is_some_and(|s| s.1 as i64 + s.2 > MAX_DOC as i64) {
+            return None;
+        }
+        edits.extend(sizes.iter().filter(|s| s.2 != 0).map(|s| Edit { at: s.0, out: 4, new: ((s.1 as i64 + s.2) as u32).to_le_bytes().to_vec() }));
+        edits.sort_by_key(|e| e.at); // (what comes at one place stays in its order)
         // "a.0" and "a.00" may be one place, but only the first is looked up here
-        edits.windows(2).all(|w| w[0].0 + w[0].1.len() as u32 <= w[1].0).then_some((edits, paths, cx.forced.get()))
+        edits.windows(2).all(|w| w[0].at + w[0].out <= w[1].at).then_some((edits, paths, cx.forced.get()))
     }
     /// Refuses a new document with more than one _id.
     fn one_id(&self) -> Res<()> {

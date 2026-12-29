@@ -34,12 +34,11 @@ What to know before you move an application over. [compatibility.md](compatibili
   again. The limit is three quarters of the machine's or container's memory and leaves at least 128 MB of it, or half of a machine with less than 256 MB. `--memoryLimit <megabytes>` sets
   another, and 0 turns it off. Reads, deletes and updates that need no more index memory go on. The log warns from 90% on. Only indexes and the
   table of `_id`s count, not queries, so a limit close to the machine's memory can still be too much. Changes that a secondary copies are never refused.
-- **Small changes in large documents** are written without the rest of the document, from 4 KB on. That is so for `$inc`, `$set`, `$mul`, `$min`, `$max`,
-  `$bit` and `$currentDate` when every new value has the type and size of the old one: numbers, dates, booleans, ids and strings of the same length. Other
-  changes, such as `$push` and longer strings, write the whole document, and so do all changes in a replica set, in transactions, in capped collections and
-  where a validator looks at the document.
-- Each document changed that way takes 4 KB of memory or a little more, up to a 32nd of the machine's in all. When that is used up, documents are written
-  whole, and in the background those that were changed the longest ago. `db.serverStatus().kalkidb.changedPages` tells how many pages of 4 KB there are.
+- **Small changes in large documents** are written without the rest of the document, from 4 KB on. It makes no difference which command or operator they come
+  from. When more than a quarter of a document is new, it is written whole. So are all changes in a replica set, in transactions and in capped collections.
+- A document changed that way takes 4 KB of memory or a little more, up to a 32nd of the machine's in all. One that got longer or shorter is kept in memory,
+  up to an eighth of the machine's in all. When that is used up, documents are written whole, and in the background those that were changed the longest ago.
+  `db.serverStatus().kalkidb` tells how many pages of 4 KB there are (`changedPages`) and how many bytes such documents take (`resizedBytes`).
 - **Older versions can't open the data** once such a change was made. They say so and change nothing. `--repairTo` of this version writes a copy without such changes, which they can open.
 - **Fields that whole collections are searched by take memory too**, up to an eighth of the machine's: [columns](columns.md) say when, and how to change it.
 - **A damaged document keeps its data file.** The cleaner names it in the log and leaves the file as it is, until the document is replaced or deleted.
