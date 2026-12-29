@@ -61,7 +61,7 @@ impl Line {
         let mut l = Line { b: unsafe { &mut *(&raw mut B) }, n: 0 };
         l.put("{\"t\":{\"$date\":\"");
         let ms = crate::base::sys::wall_ms();
-        let (y, m, d) = crate::types::date::civil(ms.div_euclid(86_400_000));
+        let (y, m, d) = crate::base::clock::civil(ms.div_euclid(86_400_000));
         let t = ms.rem_euclid(86_400_000);
         for (n, wide, end) in [(y, 4, "-"), (m, 2, "-"), (d, 2, "T"), (t / 3_600_000, 2, ":"), (t / 60_000 % 60, 2, ":"), (t / 1000 % 60, 2, "."), (t % 1000, 3, "+00:00\"},\"s\":\"F\",\"c\":\"CONTROL\",\"id\":")] {
             l.number(n as u64, 10, wide);

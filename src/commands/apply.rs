@@ -2,12 +2,10 @@
 use crate::types::bson::*;
 use crate::commands::cmd::{Cx, Need, Spec, fit, ready, spec as command};
 use crate::base::err::*;
-use crate::engine::exec::MOVED;
-use crate::language::expr::json;
-use crate::storage::mvcc::WAIT;
-use crate::language::query::{M, key_str};
+use crate::types::show::json;
+use crate::language::query::M;
 use crate::commands::rights::On;
-use crate::storage::store::{Coll, MAX_DOC, NEXT_UUID, valid_db};
+use crate::storage::store::{Coll, NEXT_UUID, valid_db};
 use crate::language::update::Update;
 use std::sync::Arc;
 
@@ -93,16 +91,16 @@ fn check(list: &El) -> Res<()> {
         }
         let Some(op) = opt_str(e.v, "op") else {
             let got = get(e.v, b"op").map_or("missing", |e| type_name(e.t));
-            return if got == "missing" { err(4, "Wrong type for \"\". Expected a string, got a missing.") } else { err(TYPE, format!("Wrong type for \"op\". Expected a string, got a {got}.")) };
+            return if got == "missing" { err(NO_SUCH_KEY, "Wrong type for \"\". Expected a string, got a missing.") } else { err(TYPE, format!("Wrong type for \"op\". Expected a string, got a {got}.")) };
         };
         if op.is_empty() {
-            return err(20, format!("\"op\" field value cannot be empty: {i}"));
+            return err(ILLEGAL_OPERATION, format!("\"op\" field value cannot be empty: {i}"));
         }
         match opt_str(e.v, "ns") {
-            None if get(e.v, b"ns").is_some() => return err(20, format!("\"ns\" field is not a string: {i}")),
-            Some(n) if op != "n" && !n.is_empty() && !n.contains('.') => return err(73, format!("invalid ns: {n}")),
-            None => return err(20, format!("op does not contain required \"ns\" field: {i}")),
-            Some("") if op != "n" => return err(20, format!("\"ns\" field value cannot be empty when op type is not 'n': {i}")),
+            None if get(e.v, b"ns").is_some() => return err(ILLEGAL_OPERATION, format!("\"ns\" field is not a string: {i}")),
+            Some(n) if op != "n" && !n.is_empty() && !n.contains('.') => return err(INVALID_NAMESPACE, format!("invalid ns: {n}")),
+            None => return err(ILLEGAL_OPERATION, format!("op does not contain required \"ns\" field: {i}")),
+            Some("") if op != "n" => return err(ILLEGAL_OPERATION, format!("\"ns\" field value cannot be empty when op type is not 'n': {i}")),
             _ => {}
         }
         if op == "c" {
@@ -155,7 +153,7 @@ fn run(cx: &mut Cx, list: &El, done: &mut Vec<bool>) -> Res<()> {
         };
         done.push(r.is_ok());
         match r {
-            Err(e) if e.code == 8 => trouble = Err(e),
+            Err(e) if e.code == UNKNOWN_ERROR => trouble = Err(e),
             r => r?,
         }
     }
@@ -164,16 +162,16 @@ fn run(cx: &mut Cx, list: &El, done: &mut Vec<bool>) -> Res<()> {
 fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
     let (op, ns) = (opt_str(e, "op").unwrap_or(""), opt_str(e, "ns").unwrap_or(""));
     if let Some(x) = iter(e).find(|x| !FIELDS.iter().any(|f| f.as_bytes() == x.key)) {
-        return err(40415, format!("BSON field 'OplogEntryBase.{}' is an unknown field.", String::from_utf8_lossy(x.key)));
+        return err(IDL_UNKNOWN_FIELD, format!("BSON field 'OplogEntryBase.{}' is an unknown field.", String::from_utf8_lossy(x.key)));
     }
     if !OPS.contains(&op) {
         return bad(format!("Enumeration value '{op}' for field 'OplogEntryBase.op' is not a valid value."));
     }
     if op != "c" && !(valid_db(ns.split('.').next().unwrap_or("")) && ns.split_once('.').is_some_and(|n| !n.1.is_empty() && !n.1.starts_with('.') && !n.1.contains('\0'))) {
-        return err(73, format!("invalid ns: {}", ns.strip_suffix('.').unwrap_or(ns)));
+        return err(INVALID_NAMESPACE, format!("invalid ns: {}", ns.strip_suffix('.').unwrap_or(ns)));
     }
     let doc = match get(e, b"o") {
-        None => return err(40414, "BSON field 'OplogEntryBase.o' is missing but a required field"),
+        None => return err(IDL_FAILED_TO_PARSE, "BSON field 'OplogEntryBase.o' is missing but a required field"),
         Some(o) if o.t != DOC => return err(TYPE, format!("BSON field 'OplogEntryBase.o' is the wrong type '{}', expected type 'object'", type_name(o.t))),
         Some(o) => o.v,
     };
@@ -188,7 +186,7 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
     if op == "c" {
         return structure(cx, db, doc, ui);
     }
-    let trouble = || err(8, "applyOps had one or more errors applying ops");
+    let trouble = || err(UNKNOWN_ERROR, "applyOps had one or more errors applying ops");
     let c = match ui {
         Some(id) => with_uuid(cx, &id)?,
         None => cx.srv.db.coll(ns)?,
@@ -216,7 +214,7 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
         }
         x.end(y);
         x.end(d);
-        return err(4, format!("Failed to apply {what} due to missing _id: {}", json(&El { t: DOC, key: b"", v: &x })));
+        return err(NO_SUCH_KEY, format!("Failed to apply {what} due to missing _id: {}", json(&El { t: DOC, key: b"", v: &x })));
     };
     cx.run.free(&c.ns)?;
     let log = &cx.srv.db.log;
@@ -235,7 +233,7 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
         ("d", None) => Ok(()),
         // `b` asks for an upsert
         (_, None) if opt_bool(e, "b", false) => {
-            let old = if get(doc, b"_id").is_some() { EMPTY.to_vec() } else { crate::storage::oplog::doc(|o| o.el(&id)) };
+            let old = if get(doc, b"_id").is_some() { EMPTY.to_vec() } else { crate::types::bson::doc(|o| o.el(&id)) };
             let new = changed(&old, doc)?;
             fit(&c, &new, None, unchecked)?;
             ready(&new, false, &mut buf).and_then(|x| d.insert(log, &c, x)).map(|_| ())
@@ -323,7 +321,7 @@ fn differ_items(old: &El, diff: &[u8], o: &mut Vec<u8>, room: &mut usize) -> Res
     // Makes it longer, up to what fits in a document: each null takes its type, its number and a zero byte.
     fn grow(items: &mut Vec<V>, n: usize, room: &mut usize) -> Res<()> {
         let size: usize = (items.len()..n).map(|i| 3 + i.checked_ilog10().unwrap_or(0) as usize).sum();
-        let Some(left) = room.checked_sub(size) else { return err(10334, format!("Resulting document after update is larger than {MAX_DOC}")) };
+        let Some(left) = room.checked_sub(size) else { return err(BSON_OBJECT_TOO_LARGE, format!("Resulting document after update is larger than {MAX_DOC}")) };
         *room = left;
         items.resize(n, V::null());
         Ok(())
@@ -372,9 +370,9 @@ fn structure(cx: &mut Cx, db: &str, doc: &[u8], ui: Option<[u8; 16]>) -> Res<()>
             first.items().try_for_each(|e| permit(cx, e.v))?;
             return run(cx, &first, &mut vec![]);
         }
-        "createIndexes" | "startIndexBuild" | "commitIndexBuild" | "abortIndexBuild" => return err(115, format!("The {name} operation is not supported in applyOps mode")),
+        "createIndexes" | "startIndexBuild" | "commitIndexBuild" | "abortIndexBuild" => return err(COMMAND_NOT_SUPPORTED, format!("The {name} operation is not supported in applyOps mode")),
         "commitTransaction" | "abortTransaction" => return err(if name == "commitTransaction" { 50987 } else { 50972 }, format!("{name} is only used internally by secondaries.")),
-        "importCollection" => return err(40414, "BSON field 'importCollectionOplogEntry.catalogEntry' is missing but a required field"),
+        "importCollection" => return err(IDL_FAILED_TO_PARSE, "BSON field 'importCollectionOplogEntry.catalogEntry' is missing but a required field"),
         "createDatabaseMetadata" | "dropDatabaseMetadata" => return Ok(()),
         _ => {}
     }
@@ -400,7 +398,7 @@ fn structure(cx: &mut Cx, db: &str, doc: &[u8], ui: Option<[u8; 16]>) -> Res<()>
         }
     }
     if name == "collMod" && get(doc, b"dryRun").is_some_and(|e| e.truthy()) {
-        return err(72, "dry run mode is not applicable to oplog application or applyOps");
+        return err(INVALID_OPTIONS, "dry run mode is not applicable to oplog application or applyOps");
     }
     let on = if name == "renameCollection" { "admin" } else { db };
     body.str("$db", on);

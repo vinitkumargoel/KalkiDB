@@ -1,7 +1,7 @@
 //! What a helper makes of some documents for a $group: their keys, and what the accumulators are to get. The stage then takes
 //! that in as if it had read the documents itself, one after the other, down to the last digit of a sum.
 use crate::language::acc::{AccDef, Op, St};
-use crate::pipeline::agg::ByHash;
+use crate::base::hash::ByHash;
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::types::sum::Few;
@@ -73,7 +73,7 @@ pub struct Part {
     pub docs: u64,
 }
 fn odd<T>() -> Res<T> {
-    err(1, "")
+    err(INTERNAL_ERROR, "")
 }
 impl Part {
     /// Makes it empty, for these accumulators.

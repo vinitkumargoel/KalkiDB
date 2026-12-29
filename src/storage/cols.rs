@@ -165,7 +165,7 @@ struct Dict {
     id: u64,
     codes: Vec<u16>,
     vals: Vec<(u8, Box<[u8]>)>,
-    find: HashMap<u64, u16, std::hash::BuildHasherDefault<crate::pipeline::agg::Hash64>>,
+    find: HashMap<u64, u16, std::hash::BuildHasherDefault<crate::base::hash::Hash64>>,
     bytes: usize,
     /// Short values met lately and their numbers, which spares most rows a search in `find`.
     lately: Vec<(u128, u16)>,
@@ -2118,7 +2118,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::language::expr::random;
+    use crate::base::chance::random;
 
     fn some<T>(f: impl Fn(u64) -> T) -> [T; 64] {
         std::array::from_fn(|_| f((random() * 1e15) as u64))

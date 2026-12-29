@@ -173,7 +173,7 @@ pub(super) struct Pool {
 impl Pool {
     /// How many threads there may be.
     fn most() -> usize {
-        if crate::sharding::mesh::part() == Part::None && !crate::base::work::claims() { MAX_POOL } else { MAX_WAITERS }
+        if crate::base::cluster_part::part() == Part::None && !crate::base::work::claims() { MAX_POOL } else { MAX_WAITERS }
     }
     pub(super) fn give(self: &Arc<Pool>, srv: &Arc<Server>, j: Job) {
         let urgent = crate::base::work::is_urgent();
@@ -253,7 +253,7 @@ impl Pool {
         };
         drop(g);
         if !left.is_empty() {
-            crate::commands::server::say('E', "NETWORK", &format!("closing {} connections: no thread can be started for their commands: {e}", left.len()));
+            crate::base::report::say('E', "NETWORK", &format!("closing {} connections: no thread can be started for their commands: {e}", left.len()));
             left.into_iter().for_each(Job::refuse);
         }
     }

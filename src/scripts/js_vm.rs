@@ -1,7 +1,7 @@
 //! What JavaScript values are and where they live. Everything a script makes is held by number in the lists of one Vm, so
 //! cycles need no care: what cannot be reached is swept, and nearly all of it goes at the end of a call.
 use crate::types::bson::*;
-use crate::base::err::{Err, INTERRUPTED};
+use crate::base::err::{Err, INTERRUPTED, JS_INTERPRETER_FAILURE};
 use crate::scripts::js_comp::Module;
 use crate::scripts::js_lib::{self, Class, Spec};
 use crate::scripts::js_num;
@@ -57,6 +57,7 @@ macro_rules! keys {
     ($($c:ident = $s:expr),* $(,)?) => {
         #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
         enum KeyNo { $($c),* }
+        #[allow(dead_code)] // each name has one, needed or not
         pub mod key {
             use super::{Key, KeyNo};
             $(pub const $c: Key = Key(KeyNo::$c as u32);)*
@@ -521,7 +522,7 @@ impl Vm {
         if self.bytes.saturating_add(n) > 2 * self.most { Err(self.full()) } else { Ok(()) }
     }
     pub fn full(&self) -> Stop {
-        Err { code: 139, msg: "e-runtime message : 'uncaught exception: out of memory', file : 'none', line : 0, column : 1".into(), extra: vec![] }.into()
+        Err { code: JS_INTERPRETER_FAILURE, msg: "e-runtime message : 'uncaught exception: out of memory', file : 'none', line : 0, column : 1".into(), extra: vec![] }.into()
     }
     pub fn make(&mut self, kind: Kind, proto: Id) -> R<Id> {
         self.grow(size_of::<Obj>() + 16)?;

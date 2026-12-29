@@ -1,5 +1,6 @@
 //! Reading dates from text: usual ones quickly, any other the way the library timelib does (see `date_grammar`).
-use crate::types::date::{DAY, civil, days};
+use crate::base::clock::civil;
+use crate::types::date::{DAY, days};
 use crate::types::date_format::{Format, Part};
 use crate::types::date_grammar;
 use crate::base::err::*;
@@ -556,13 +557,13 @@ impl<'a> Reader<'a> {
             return self.refuse();
         }
         if [self.y, self.m, self.d].contains(&UNSET) {
-            return err(241, format!("an incomplete date/time string has been found, with elements missing: \"{}\"", String::from_utf8_lossy(self.all)));
+            return err(CONVERSION_FAILURE, format!("an incomplete date/time string has been found, with elements missing: \"{}\"", String::from_utf8_lossy(self.all)));
         }
         const BOTH: &str = "together with a timezone argument";
         let shift = match &self.shift {
             Shift::None => None,
-            Shift::By(_) if !matches!(z, Zone::Utc) => return err(241, format!("you cannot pass in a date/time string with GMT offset {BOTH}")),
-            Shift::Name(_, n) if !matches!(z, Zone::Utc) => return err(241, format!("you cannot pass in a date/time string with time zone information ('{n}') {BOTH}")),
+            Shift::By(_) if !matches!(z, Zone::Utc) => return err(CONVERSION_FAILURE, format!("you cannot pass in a date/time string with GMT offset {BOTH}")),
+            Shift::Name(_, n) if !matches!(z, Zone::Utc) => return err(CONVERSION_FAILURE, format!("you cannot pass in a date/time string with time zone information ('{n}') {BOTH}")),
             Shift::By(s) | Shift::Name(s, _) => Some(*s),
         };
         if self.h == UNSET {
@@ -572,11 +573,11 @@ impl<'a> Reader<'a> {
         let utc = local.and_then(|s| if let Some(by) = shift { s.checked_sub(by) } else { Some(z.to_utc_late(s)) });
         // counted in millionths, then cut off towards 1970
         let Some(us) = utc.and_then(|s| s.checked_mul(1_000_000)) else {
-            return err(159, "Overflow casting from a lower-precision duration to a higher-precision duration");
+            return err(DURATION_OVERFLOW, "Overflow casting from a lower-precision duration to a higher-precision duration");
         };
         match us.checked_add(self.us) {
             Some(us) => Ok(us / 1000),
-            None => err(159, format!("Overflow while adding {}\u{3bc}s to {}\u{3bc}s", self.us, us.wrapping_add(self.us))),
+            None => err(DURATION_OVERFLOW, format!("Overflow while adding {}\u{3bc}s to {}\u{3bc}s", self.us, us.wrapping_add(self.us))),
         }
     }
     #[cold]
@@ -588,7 +589,7 @@ impl<'a> Reader<'a> {
             let _ = write!(o, "; {at}: {what} '{}'", if c < 128 { c as char } else { char::REPLACEMENT_CHARACTER });
             work::room(o.len())?;
         }
-        err(241, o)
+        err(CONVERSION_FAILURE, o)
     }
     /// Puts every field in its range by moving the next larger one.
     fn settle(&mut self) -> Option<()> {

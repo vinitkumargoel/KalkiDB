@@ -2,11 +2,11 @@
 use crate::types::bson::*;
 use crate::types::collation;
 use crate::base::err::*;
-use crate::language::expr::json;
+use crate::types::show::json;
 use crate::storage::geokeys::{self, Geo};
 use crate::storage::index::{too_large, Def, Keys, MAX_KEY, SEEN_OTHER, cut_key};
 use crate::language::project::Proj;
-use crate::language::query::{self, M, P, Path, key_str};
+use crate::language::query::{self, M, P, Path};
 use crate::storage::sorted::Run;
 use crate::language::text;
 use std::collections::BTreeSet;
@@ -41,7 +41,7 @@ pub struct Wild {
 const PLUGINS: [&str; 6] = ["text", "2d", "2dsphere", "hashed", "wildcard", "geoHaystack"];
 
 fn refuse<T>(msg: impl Into<String>) -> Res<T> {
-    err(67, msg)
+    err(CANNOT_CREATE_INDEX, msg)
 }
 pub fn shown(d: &[u8]) -> String {
     json(&El { t: DOC, key: b"", v: d })
@@ -58,7 +58,7 @@ pub fn in_spec<T>(d: &[u8], r: Res<T>) -> Res<T> {
             return e;
         }
         // MongoDB has filled in the version when it gets to these
-        let d = if matches!(e.code, 67 | 6243700) && !e.msg.starts_with("The 'unique' field is required") { with_version(d) } else { shown(d) };
+        let d = if matches!(e.code, CANNOT_CREATE_INDEX | 6243700) && !e.msg.starts_with("The 'unique' field is required") { with_version(d) } else { shown(d) };
         Err { msg: format!("Error in specification {d} :: caused by :: {}", e.msg), ..e }
     })
 }
@@ -87,7 +87,7 @@ fn pattern(d: &[u8], k: &[u8]) -> Res<(Vec<(Path, bool)>, Kind)> {
                 }
                 let Some(p) = PLUGINS.iter().find(|p| **p == s) else { return refuse(format!("Unknown index plugin '{s}'")) };
                 if *p == "text" && crate::base::work::strict() {
-                    return err(323, "text indexes cannot be created with apiStrict: true");
+                    return err(API_STRICT_ERROR, "text indexes cannot be created with apiStrict: true");
                 }
                 if plugin.replace(p).is_some_and(|q| q != *p) {
                     return refuse("Can't use more than one index plugin for a single index.");
@@ -215,7 +215,7 @@ fn no_computed(p: &[u8]) -> Res<()> {
             return err(31324, "Cannot use positional projection in aggregation projection");
         }
         if e.t == DOC && get(e.v, b"$elemMatch").is_some() {
-            return err(168, "Cannot use $elemMatch in this context");
+            return err(INVALID_PIPELINE_OPERATOR, "Cannot use $elemMatch in this context");
         }
         if e.t == DOC && is_empty(e.v) {
             return err(51270, format!("Invalid empty sub-projection: {}", String::from_utf8_lossy(e.key)));
@@ -226,7 +226,7 @@ fn no_computed(p: &[u8]) -> Res<()> {
         if e.t == DOC && !is_empty(e.v) && iter(e.v).next().is_some_and(|f| !f.key.starts_with(b"$")) {
             no_computed(e.v)?;
         } else if !e.is_num() && e.t != BOOL {
-            if e.t == DOC && crate::language::expr::parse(&e).is_err_and(|x| x.code == 168) {
+            if e.t == DOC && crate::language::expr::parse(&e).is_err_and(|x| x.code == INVALID_PIPELINE_OPERATOR) {
                 return err(31325, format!("Unknown expression {}", iter(e.v).next().map_or("".into(), |f| String::from_utf8_lossy(f.key))));
             }
             return err(51271, "Bad projection specification, cannot use computed fields when parsing a spec in kBanComputedFields mode");
@@ -305,7 +305,7 @@ impl Wild {
 pub fn check(d: &[u8], def: &Def) -> Res<()> {
     match refused(d, def) {
         // these are only met when the index is made
-        Err(e) if !matches!(e.code, 197 | 16764 | 31303 | 13103) && !["The index name", "The field 'key' for an _id"].iter().any(|s| e.msg.starts_with(s)) => in_spec(d, Err(e)),
+        Err(e) if !matches!(e.code, INVALID_INDEX_SPECIFICATION_OPTION | 16764 | 31303 | 13103) && !["The index name", "The field 'key' for an _id"].iter().any(|s| e.msg.starts_with(s)) => in_spec(d, Err(e)),
         r => r,
     }
 }
@@ -324,11 +324,11 @@ fn refused(d: &[u8], def: &Def) -> Res<()> {
             return refuse("The 'unique' field is required when 'clustered' is specified");
         }
         if let Some(e) = iter(d).find(|e| !matches!(e.key, b"key" | b"name" | b"v" | b"clustered" | b"unique" | b"expireAfterSeconds" | b"collation")) {
-            return in_spec(d, err(197, format!("The field '{}' is not valid for a clustered index specification. Specification: {}", String::from_utf8_lossy(e.key), shown(d))));
+            return in_spec(d, err(INVALID_INDEX_SPECIFICATION_OPTION, format!("The field '{}' is not valid for a clustered index specification. Specification: {}", String::from_utf8_lossy(e.key), shown(d))));
         }
     } else if on_id {
         if let Some(e) = iter(d).find(|e| !matches!(e.key, b"key" | b"name" | b"v" | b"ns" | b"collation" | b"clustered" | b"originalSpec")) {
-            return err(197, format!("The field '{}' is not valid for an _id index specification. Specification: {}", String::from_utf8_lossy(e.key), with_version(d)));
+            return err(INVALID_INDEX_SPECIFICATION_OPTION, format!("The field '{}' is not valid for an _id index specification. Specification: {}", String::from_utf8_lossy(e.key), with_version(d)));
         }
     }
     if on_id && def.key[0].1 {
@@ -360,7 +360,7 @@ fn refused(d: &[u8], def: &Def) -> Res<()> {
         Some(s) if s.t != DOC => return refuse("\"storageEngine\" options must be a document if present"),
         Some(s) if iter(s.v).any(|e| e.key != b"wiredTiger") => {
             let n = iter(s.v).find(|e| e.key != b"wiredTiger").unwrap();
-            return err(72, format!("{} is not a registered storage engine for this server", String::from_utf8_lossy(n.key)));
+            return err(INVALID_OPTIONS, format!("{} is not a registered storage engine for this server", String::from_utf8_lossy(n.key)));
         }
         Some(s) if is_empty(s.v) => return refuse("Empty \"storageEngine\" options are invalid. Please remove the field or include valid options."),
         _ => {}
@@ -409,7 +409,7 @@ fn partial(p: &[u8], m: &M) -> Res<()> {
     fn banned(p: &[u8]) -> Res<()> {
         for e in iter(p) {
             match e.key {
-                b"$expr" | b"$jsonSchema" => return err(224, format!("{} is not allowed in this context", String::from_utf8_lossy(e.key))),
+                b"$expr" | b"$jsonSchema" => return err(QUERY_FEATURE_NOT_ALLOWED, format!("{} is not allowed in this context", String::from_utf8_lossy(e.key))),
                 b"$text" | b"$where" => return bad(format!("{} is not allowed in this context", String::from_utf8_lossy(e.key))),
                 b"$alwaysTrue" | b"$alwaysFalse" => return refuse(format!("Expression not supported in partial index: {}: 1", String::from_utf8_lossy(e.key))),
                 b"$and" | b"$or" | b"$nor" | b"$_internalSchemaXor" => e.items().try_for_each(|x| banned(x.v))?,
@@ -518,7 +518,7 @@ impl Text {
     fn around(&self, def: &Def, doc: &[u8]) -> Res<(Vec<u8>, Vec<u8>)> {
         let value = |(p, _): &(Path, bool)| match plain(doc, p) {
             Some(e) => Ok(e),
-            None => err(201, format!("Field '{}' of text index contains an array in document: {}", p.s, shown(doc))),
+            None => err(CANNOT_BUILD_INDEX_KEYS, format!("Field '{}' of text index contains an array in document: {}", p.s, shown(doc))),
         };
         let before = def.key[..self.before].iter().map(value).collect::<Res<Vec<_>>>()?;
         let mut tail = vec![];
@@ -811,7 +811,7 @@ pub fn filter(d: &[u8], rule: collation::Rule) -> Res<Option<(Vec<u8>, M)>> {
         None => Ok(None),
         Some(p) if p.t == DOC => {
             let m = collation::under(rule, || query::parse(p.v))?;
-            if depth(p.v) > 4 { bad("partialFilterExpression depth may not exceed 4").map_err(|e| Err { code: 67, ..e }) } else { Ok(Some((p.v.to_vec(), m))) }
+            if depth(p.v) > 4 { bad("partialFilterExpression depth may not exceed 4").map_err(|e| Err { code: CANNOT_CREATE_INDEX, ..e }) } else { Ok(Some((p.v.to_vec(), m))) }
         }
         Some(p) => err(TYPE, format!("The field 'partialFilterExpression' must be an object, but got {}", type_name(p.t))),
     }

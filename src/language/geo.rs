@@ -3,7 +3,7 @@
 //! operation, as MongoDB uses it, because answers at borders depend on every rounding.
 use crate::types::bson::*;
 use crate::base::err::*;
-use crate::language::expr::json;
+use crate::types::show::json;
 use crate::types::show::general;
 use crate::base::work;
 use std::collections::HashMap;
@@ -1024,14 +1024,13 @@ fn cell_id(f: usize, [i, j]: [i64; 2]) -> u64 {
 /// The smallest cell around a point. Everything is measured against it, so shapes match points a centimetre away.
 struct Leaf {
     f: usize,
-    ij: [i64; 2],
     uv: [P2; 2],
 }
 impl Leaf {
     fn new(p: &P3) -> Leaf {
         let (f, ij) = face_ij(p);
         let at = |i: i64| bend((1.0 / SIDE as f64) * i as f64);
-        Leaf { f, ij, uv: ij.map(|i| [at(i), at(i + 1)]) }
+        Leaf { f, uv: ij.map(|i| [at(i), at(i + 1)]) }
     }
     fn raw(&self, i: usize, j: usize) -> P3 {
         from_face(self.f, [self.uv[0][i], self.uv[1][j]])
@@ -1615,7 +1614,7 @@ impl Near {
         while all.next().is_some_and(|e| is_near(e.key) && is_obj(&e)) && all.peek().is_some_and(|x| is_near(x.key)) {
             over += 1;
         }
-        let rest = if over > 0 { crate::storage::oplog::doc(|o| iter(d.v).skip(over).for_each(|e| o.el(&e))) } else { vec![] };
+        let rest = if over > 0 { crate::types::bson::doc(|o| iter(d.v).skip(over).for_each(|e| o.el(&e))) } else { vec![] };
         let d = &El { v: if over > 0 { &rest } else { d.v }, ..*d };
         let e = iter(d.v).next().filter(|e| is_near(e.key) && is_obj(e));
         let Some(e) = e else { return bad(format!("near must be first in: {}", show(d))) };
@@ -1629,7 +1628,7 @@ impl Near {
             }
             // two numbers are a point whatever their names are, for which there is no index here
             if !sphere_op && is_legacy(&e) && iter(e.v).nth(1).is_some() {
-                return err(291, "error enumerating plans for query: planner returned error :: caused by :: unable to find index for $geoNear query");
+                return err(NO_QUERY_EXECUTION_PLANS, "error enumerating plans for query: planner returned error :: caused by :: unable to find index for $geoNear query");
             }
             let mut n = None;
             let (mut min, mut max) = (0.0, f64::MAX);

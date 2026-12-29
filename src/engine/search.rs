@@ -63,16 +63,16 @@ pub fn aim(d: &Data, m: &mut M) -> Res<()> {
     }
     let mut all = d.ready().filter_map(|i| if let Kind::Text(t) = &i.def.kind { Some((i, t)) } else { None }).peekable();
     if all.peek().is_none() {
-        return err(27, "text index required for $text query");
+        return err(INDEX_NOT_FOUND, "text index required for $text query");
     }
     match all.find(|(i, _)| !i.def.hidden && !crate::base::work::strict()) {
         Some((_, t)) => go(m, &t.spec),
-        None => err(291, "error enumerating plans for query: planner returned error :: caused by :: need exactly one text index for $text query"),
+        None => err(NO_QUERY_EXECUTION_PLANS, "error enumerating plans for query: planner returned error :: caused by :: need exactly one text index for $text query"),
     }
 }
 /// Refuses a `$text` asked of something that can have no text index.
 pub fn absent<T>(m: &M, coll: Option<&T>, ns: &str) -> Res<()> {
-    if coll.is_none() && m.has_text() { err(27, format!("text index required for $text query (no such collection '{ns}')")) } else { Ok(()) }
+    if coll.is_none() && m.has_text() { err(INDEX_NOT_FOUND, format!("text index required for $text query (no such collection '{ns}')")) } else { Ok(()) }
 }
 
 /// How a `$text` is answered.
@@ -95,7 +95,7 @@ impl Search {
     fn index<'a>(&self, d: &'a Data) -> Res<&'a Index> {
         match d.idx.iter().find(|i| i.def.name == self.name && matches!(&i.def.kind, Kind::Text(t) if self.find.on.as_ref().is_some_and(|x| Arc::ptr_eq(&x.0, &t.spec)))) {
             Some(i) => Ok(i),
-            None => err(crate::engine::exec::KILLED, format!("query plan killed :: index '{}' dropped", self.name)),
+            None => err(crate::base::err::QUERY_PLAN_KILLED, format!("query plan killed :: index '{}' dropped", self.name)),
         }
     }
 }

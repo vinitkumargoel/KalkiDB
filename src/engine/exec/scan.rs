@@ -641,7 +641,7 @@ impl Scan {
                     // at.rid is the record looked at last
                     let ids = &d.ids;
                     if at.begun && ids.up && ids.off(at.rid).is_none() {
-                        return err(136, format!("CollectionScan died due to position in capped collection being deleted. Last seen record id: RecordId({})", at.rid as i64 + 1));
+                        return err(CAPPED_POSITION_LOST, format!("CollectionScan died due to position in capped collection being deleted. Last seen record id: RecordId({})", at.rid as i64 + 1));
                     }
                     let (mut place, end) = (if at.begun { ids.place(at.rid) as i64 } else if *back { ids.len() as i64 } else { -1 }, ids.len() as i64);
                     loop {
@@ -687,7 +687,7 @@ impl Scan {
                 Access::Index { name, ranges, skip, back, covered, on_key, seek, .. } => {
                     let ix = d.index(name).filter(|i| i.done() && (at.born == 0 || at.born == i.born));
                     let Some(ix) = ix else {
-                        return err(KILLED, format!("query plan killed :: index '{name}' dropped"));
+                        return err(QUERY_PLAN_KILLED, format!("query plan killed :: index '{name}' dropped"));
                     };
                     at.born = ix.born;
                     if *skip > 0 && !at.begun {

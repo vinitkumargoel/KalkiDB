@@ -1,5 +1,6 @@
 //! $score, which gives each document a score, and $rankFusion and $scoreFusion, which merge the results of several pipelines
 //! into one order. The scores are not part of the documents: see meta.rs.
+use crate::types::show;
 use crate::pipeline::agg::{Agg, Env, Need, Sink, Stage, Step, docs};
 use crate::types::bson::*;
 use crate::base::err::*;
@@ -62,7 +63,7 @@ fn known(score: f64, detail: bool, write: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> 
 }
 /// An expression as the details show it.
 fn text(e: &El) -> String {
-    format!("{{ string: {} }}", expr::json(e).replace('"', "'"))
+    format!("{{ string: {} }}", show::json(e).replace('"', "'"))
 }
 
 // ---- $score ----
@@ -81,14 +82,14 @@ struct Score {
 pub fn score(e: &El) -> Res<Stage> {
     const AT: &str = "$score";
     if e.t != DOC {
-        return err(9, format!("The $score stage specification must be an object, found {}", type_name(e.t)));
+        return err(PARSE, format!("The $score stage specification must be an object, found {}", type_name(e.t)));
     }
     fields(AT, e.v, &[("score", "t!"), ("normalization", "s"), ("weight", "ndecimal, int, long, double"), ("scoreDetails", "b")])?;
     let scale = Scale::parse(AT, e.v)?;
     let given = get(e.v, b"weight").filter(El::is_num);
     let weight = given.map_or(1.0, |w| w.as_f64());
     let weight = if weight.is_nan() { 0.0 } else { weight };
-    let shown = || expr::json(&given.unwrap_or(El::MISSING));
+    let shown = || show::json(&given.unwrap_or(El::MISSING));
     if weight < 0.0 {
         return bad(format!("BSON field 'weight' value must be >= 0, actual value '{}'", shown()));
     }
@@ -182,7 +183,7 @@ struct Found {
 
 pub fn parse(name: &str, e: &El, at: &At) -> Res<Stage> {
     if e.t != DOC {
-        return err(9, format!("{name} must take a nested object but found: {}", stage::shown_field(e)));
+        return err(PARSE, format!("{name} must take a nested object but found: {}", stage::shown_field(e)));
     }
     let rank = name == "$rankFusion";
     let sub = |d: &[u8], k: &str| get(d, k.as_bytes()).filter(|x| x.t == DOC).map_or(EMPTY.to_vec(), |x| x.v.to_vec());
@@ -252,7 +253,7 @@ fn pipeline(p: &El, at: &At) -> Res<Vec<Stage>> {
     meta::knowing(0, || stage::parse_in(p, at, In::Fusion))
 }
 fn key_text<'a>(e: &El<'a>) -> Res<&'a str> {
-    crate::language::query::key_str(e.key)
+    crate::types::bson::key_str(e.key)
 }
 /// A pipeline may only choose documents, and must put them in an order or give them scores.
 fn check(name: &str, stages: &[El]) -> Res<()> {
@@ -307,7 +308,7 @@ fn weights(name: &str, d: &[u8], to: &mut [Input]) -> Res<()> {
         }
         let x = w.as_f64();
         if x.is_nan() || x < 0.0 {
-            return err(12559401, format!("{name}'s pipeline weight must be non-negative, but given {} for pipeline '{n}'.", expr::general(x, 6)));
+            return err(12559401, format!("{name}'s pipeline weight must be non-negative, but given {} for pipeline '{n}'.", show::general(x, 6)));
         }
         given.insert(*n, x + 0.0); // not -0
     }

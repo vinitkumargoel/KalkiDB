@@ -4,6 +4,7 @@ mod edit;
 mod script;
 mod show;
 
+use crate::base::err::AUTHENTICATION_FAILED;
 use crate::terminal::client::{Client, Options, USAGE as CONNECTION};
 use edit::{Editor, Typed};
 use script::{Engine, Form, Out};
@@ -121,7 +122,7 @@ fn start(args: Vec<String>) -> i32 {
     ask.prompt |= ask.todo.is_empty();
     let talks = ask.prompt && tty && !ask.quiet;
     let shown = o.shown();
-    let c = Client::connect(o).unwrap_or_else(|e| crate::base::stop::quit(format!("shell: {}", if e.code == 18 { format!("the sign-in failed: {}", e.msg) } else { e.msg })));
+    let c = Client::connect(o).unwrap_or_else(|e| crate::base::stop::quit(format!("shell: {}", if e.code == AUTHENTICATION_FAILED { format!("the sign-in failed: {}", e.msg) } else { e.msg })));
     if ask.prompt && tty {
         script::catch_signals();
     }

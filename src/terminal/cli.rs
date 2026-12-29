@@ -809,7 +809,7 @@ fn insert(a: &Asked, w: &mut Wire) -> Done<Option<Fail>> {
                 d
             }
             None => {
-                let id = V::new(OID, &crate::language::update::new_oid()).owned();
+                let id = V::new(OID, &crate::types::bson::new_oid()).owned();
                 let d = doc(|o| {
                     o.raw(id.t, b"_id", &id.b);
                     iter(&d).for_each(|e| o.el(&e));

@@ -1,12 +1,13 @@
 //! Aggregation expressions: reading and evaluating them. What the operators do is in the files that `ops` lists.
+use crate::types::show::json;
 use crate::language::project::USE;
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::language::logic::Rel;
 pub use crate::types::num::{add, multiply, subtract};
 use crate::language::ops::{self, Call, List, Run, array};
-use crate::language::query::key_str;
-pub use crate::types::show::{dec_string, general, json, to_string};
+use crate::types::bson::key_str;
+
 use crate::base::work;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
@@ -110,7 +111,6 @@ impl<'a> Ctx<'a> {
 
 thread_local! {
     static NOW: Cell<i64> = const { Cell::new(0) };
-    static RND: Cell<u64> = const { Cell::new(0) };
     /// Is this for $redact, where $$ROOT is another document than $$CURRENT, and which has variables of its own?
     static APART: Cell<bool> = const { Cell::new(false) };
     /// Are the values of a command's own variables being read?
@@ -278,24 +278,6 @@ pub fn stamp() -> [u8; 8] {
 pub fn now() -> i64 {
     NOW.get()
 }
-pub fn random_u64() -> u64 {
-    work::chance();
-    let mut x = RND.get();
-    if x == 0 {
-        let mut b = [0; 8];
-        crate::base::sys::random(&mut b);
-        x = u64::from_ne_bytes(b) | 1;
-    }
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    RND.set(x);
-    x.wrapping_mul(0x2545F4914F6CDD1D)
-}
-pub fn random() -> f64 {
-    (random_u64() >> 11) as f64 / (1u64 << 53) as f64
-}
-
 // ---- reading ----
 
 /// Is this a name with a dollar that cannot be in a path? The fields of a DBRef can.
@@ -322,7 +304,7 @@ pub fn path_segs(p: &str) -> Res<Vec<Box<[u8]>>> {
         Ok(s.as_bytes().into())
     });
     let v = v.collect::<Res<Vec<_>>>()?;
-    if v.len() >= MAX_PATH { err(15, "FieldPath is too long") } else { Ok(v) }
+    if v.len() >= MAX_PATH { err(OVERFLOW, "FieldPath is too long") } else { Ok(v) }
 }
 const MAX_PATH: usize = 200;
 /// Checks a name for a variable that a user defines.
@@ -448,7 +430,7 @@ pub fn parse(e: &El) -> Res<Ex> {
             }
             match ops::find(name) {
                 Some(op) => op.parse(&first),
-                None => err(168, format!("Unrecognized expression '{name}'")),
+                None => err(INVALID_PIPELINE_OPERATOR, format!("Unrecognized expression '{name}'")),
             }
         }
         _ => constant(e),

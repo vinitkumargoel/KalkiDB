@@ -5,7 +5,7 @@ use crate::types::bson::*;
 use crate::commands::cmd::{Cx, Session};
 use crate::base::err::*;
 use crate::sharding::mesh;
-use crate::storage::oplog::doc;
+use crate::types::bson::doc;
 use crate::storage::options::Series;
 use crate::network::peer::Peer;
 use crate::sharding::router;
@@ -107,7 +107,7 @@ impl Temp {
     pub fn new(db: &str, coll: &str, series: Option<&[u8]>, prefix: &str) -> Res<Temp> {
         let ns = format!("{db}.{coll}");
         if shard_key(&ns)?.is_some() {
-            return err(28769, format!("namespace '{ns}' is sharded so it can't be used for $out"));
+            return err(NAMESPACE_CANNOT_BE_SHARDED, format!("namespace '{ns}' is sharded so it can't be used for $out"));
         }
         let old = listed(db, coll)?;
         let options = old.as_ref().map_or(EMPTY, |d| opt_doc(d, "options"));
@@ -119,7 +119,7 @@ impl Temp {
                 Series::out(s, &ns)?;
                 Some(s)
             }
-            (Some(_), Some(d)) if opt_str(d, "type") == Some("view") => return err(166, format!("Namespace {ns} is a view, not a collection")),
+            (Some(_), Some(d)) if opt_str(d, "type") == Some("view") => return err(COMMAND_NOT_SUPPORTED_ON_VIEW, format!("Namespace {ns} is a view, not a collection")),
             (Some(s), Some(_)) => {
                 let Some(have) = get(options, b"timeseries") else { return err(7268700, "Cannot create a time-series collection from a non time-series collection or view.") };
                 Series::parse(have.v, &ns)?.agrees(s, &ns)?;

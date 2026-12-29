@@ -18,7 +18,7 @@ pub(super) fn add_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.str("$db", "admin");
     });
     let most = work::left().unwrap_or(SHORT);
-    let h = set1.ask(&hello, most).map_err(|e| Err { code: if e.code == 133 { work::look().err().map_or(133, |e| e.code) } else { e.code }, ..e })?;
+    let h = set1.ask(&hello, most).map_err(|e| Err { code: if e.code == FAILED_TO_SATISFY_READ_PREFERENCE { work::look().err().map_or(133, |e| e.code) } else { e.code }, ..e })?;
     if let Some(h) = get(&h, b"hosts") {
         set1.merge(&format!("{}/{}", set1.name, h.items().filter_map(|e| e.as_str()).collect::<Vec<_>>().join(",")));
     }
@@ -28,7 +28,7 @@ pub(super) fn add_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 o.str("shardAdded", &id);
                 return Ok(());
             }
-            return err(20, format!("a shard named {have} with the replica set {} exists already", host.split('/').next().unwrap_or("")));
+            return err(ILLEGAL_OPERATION, format!("a shard named {have} with the replica set {} exists already", host.split('/').next().unwrap_or("")));
         }
     }
     let list = set1.ask(
@@ -42,7 +42,7 @@ pub(super) fn add_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let names: Vec<String> = get(&list, b"databases").iter().flat_map(|a| a.items()).filter_map(|e| opt_str(e.v, "name").map(str::to_string)).filter(|n| !internal_db(n)).collect();
     for n in &names {
         if let Some(d) = boss.one("databases", n)? {
-            return err(20, format!("can't add shard '{at}' because a local database '{n}' exists in another {}", opt_str(&d, "primary").unwrap_or("")));
+            return err(ILLEGAL_OPERATION, format!("can't add shard '{at}' because a local database '{n}' exists in another {}", opt_str(&d, "primary").unwrap_or("")));
         }
     }
     let config = cx.srv.repl.as_ref().and_then(|r| r.config().map(|c| format!("{}/{}", r.name, c.members.iter().map(|m| m.host.clone()).collect::<Vec<_>>().join(",")))).unwrap_or_default();
@@ -55,7 +55,7 @@ pub(super) fn add_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }),
         SHORT,
     )
-    .map_err(|e| if e.code == 59 { fault(20, format!("{at} was not started with --shardsvr")) } else { e })?;
+    .map_err(|e| if e.code == COMMAND_NOT_FOUND { fault(ILLEGAL_OPERATION, format!("{at} was not started with --shardsvr")) } else { e })?;
     let mut w = vec![set(
         "shards",
         &with_id(&id),
@@ -87,7 +87,7 @@ pub(super) fn remove_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if !opt_bool(&d, "draining", false) {
         // those that are draining already take nothing, so they do not count
         if !usable(&boss)?.iter().any(|s| s != id) {
-            return err(20, "Operation not allowed because it would remove the last shard");
+            return err(ILLEGAL_OPERATION, "Operation not allowed because it would remove the last shard");
         }
         let u = doc(|o| {
             let s = o.begin_el(DOC, b"$set");
@@ -156,10 +156,10 @@ pub(super) fn database(srv: &Server, name: &str, primary: &str, ver: i64, uuid: 
 /// The database's document, after making one if there is none.
 pub(super) fn have_db(boss: &Boss, name: &str, primary: Option<&str>) -> Res<Vec<u8>> {
     if !crate::storage::store::valid_db(name) || name.is_empty() {
-        return err(73, format!("Invalid database name: '{name}'"));
+        return err(INVALID_NAMESPACE, format!("Invalid database name: '{name}'"));
     }
     if matches!(name, "admin" | "local") {
-        return err(72, format!("Cannot manually create or shard {name} db"));
+        return err(INVALID_OPTIONS, format!("Cannot manually create or shard {name} db"));
     }
     if name == "config" {
         return Ok(database(boss.srv, name, "config", 1, &[]));
@@ -168,14 +168,14 @@ pub(super) fn have_db(boss: &Boss, name: &str, primary: Option<&str>) -> Res<Vec
     if let Some(p) = primary
         && !shards.iter().any(|s| s.0 == p)
     {
-        return err(70, format!("Shard {p} not found"));
+        return err(SHARD_NOT_FOUND, format!("Shard {p} not found"));
     }
     let end = Instant::now() + SHORT / 2;
     let _one = loop {
         // one that is there needs no waiting for the end of a long change
         if let Some(d) = boss.one("databases", name)? {
             return match primary {
-                Some(p) if opt_str(&d, "primary") != Some(p) => err(48, format!("Database {name} could not be created :: caused by :: database already exists with options {}", json(&El { t: DOC, key: b"", v: &d }))),
+                Some(p) if opt_str(&d, "primary") != Some(p) => err(NAMESPACE_EXISTS, format!("Database {name} could not be created :: caused by :: database already exists with options {}", json(&El { t: DOC, key: b"", v: &d }))),
                 _ => Ok(d),
             };
         }
@@ -186,19 +186,19 @@ pub(super) fn have_db(boss: &Boss, name: &str, primary: Option<&str>) -> Res<Vec
         }
         drop(one);
         if Instant::now() > end {
-            return err(215, format!("Database {name} is being dropped, and a shard could not be reached for that yet"));
+            return err(DATABASE_DROP_PENDING, format!("Database {name} is being dropped, and a shard could not be reached for that yet"));
         }
         work::look()?;
         std::thread::sleep(Duration::from_millis(50));
     };
     let all = boss.rows("databases", EMPTY)?;
     if let Some(d) = all.iter().find_map(|d| opt_str(d, "_id").filter(|n| n.eq_ignore_ascii_case(name))) {
-        return err(13297, format!("db already exists with different case already have: [{d}] trying to create [{name}]"));
+        return err(DATABASE_DIFFER_CASE, format!("db already exists with different case already have: [{d}] trying to create [{name}]"));
     }
     let docs = boss.rows("shards", EMPTY)?;
     let load = |s: &str| all.iter().filter(|d| opt_str(d, "primary") == Some(s)).count();
     let p = primary.map(str::to_string).or_else(|| docs.iter().filter(|d| !opt_bool(d, "draining", false)).filter_map(|d| opt_str(d, "_id")).min_by_key(|s| load(s)).map(str::to_string));
-    let Some(p) = p else { return err(70, "Database cannot be created because no shards were found") };
+    let Some(p) = p else { return err(SHARD_NOT_FOUND, "Database cannot be created because no shards were found") };
     let d = database(boss.srv, name, &p, 1, &binary(4, &new_uuid()));
     boss.write(&set("databases", &with_id(name), &d))?;
     Ok(d)

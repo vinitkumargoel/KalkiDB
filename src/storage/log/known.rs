@@ -14,7 +14,7 @@ pub fn sign(m: &std::fs::Metadata) -> [u64; 2] {
     [m.len(), time.map_or(0, |t| t.as_nanos() as u64)]
 }
 fn now() -> u64 {
-    crate::engine::exec::now_ms() as u64 / 1000
+    crate::base::clock::now_ms() as u64 / 1000
 }
 /// Segments are read again after so many seconds.
 const WEEK: u64 = if cfg!(feature = "tiny-segments") { 0 } else { 7 * 86400 };

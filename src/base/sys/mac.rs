@@ -346,6 +346,7 @@ pub unsafe fn map_own_with(_: *mut u8, _: usize, _: &File, _: u64, _: impl FnOnc
 }
 pub unsafe fn disown(_: *mut u8, _: usize) {}
 /// Address space for a stack of which nothing can be used yet.
+#[cfg(feature = "embed")]
 pub fn reserve_stack(n: usize) -> io::Result<*mut u8> {
     super::reserve(n)
 }

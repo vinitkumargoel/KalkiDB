@@ -1,4 +1,5 @@
 //! The profiler: the profile command, and the entries that system.profile and the slow query log are made of.
+use crate::types::bson::doc;
 use super::*;
 
 pub(super) fn set_profile(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
@@ -157,7 +158,7 @@ fn note_entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<
     }
     let Some(p) = cx.srv.db.profiles.read().unwrap().get(cx.db).cloned() else { return };
     let ms = took.as_millis() as i64;
-    if p.level == 0 || cx.arg.as_str() == Some("system.profile") || p.level == 1 && p.filter.is_none() && (ms < p.slow_ms || p.sample < 1.0 && crate::language::expr::random() >= p.sample) {
+    if p.level == 0 || cx.arg.as_str() == Some("system.profile") || p.level == 1 && p.filter.is_none() && (ms < p.slow_ms || p.sample < 1.0 && crate::base::chance::random() >= p.sample) {
         return;
     }
     let o = entry(cx, op, took, len, failed, true);
@@ -184,7 +185,7 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
     let ms = took.as_millis() as i64;
     let mut o = vec![];
     let d = o.begin();
-    o.raw(OID, b"_id", &crate::language::update::new_oid());
+    o.raw(OID, b"_id", &crate::types::bson::new_oid());
     o.str("op", op);
     let about = || match (cx.arg.as_str().or(explained(cx)), cx.name) {
         (Some(c), _) => format!("{}.{c}", cx.db),
@@ -200,7 +201,7 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
     // getMore goes by the comment of its cursor, explain by that of the command it explains
     let from = if explained(cx).is_some() { Some(cx.arg.v) } else { origin };
     if let Some(e) = from.and_then(|x| get(x, b"comment")).filter(|_| get(&c, b"comment").is_none()) {
-        c = oplog::doc(|o| {
+        c = doc(|o| {
             iter(&c).for_each(|x| o.el(&x));
             o.el(&e);
         });

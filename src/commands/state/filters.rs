@@ -145,9 +145,9 @@ pub fn allowed(c: &Coll, q: &Query, run: &mut Run) -> Option<(Arc<Vec<V<'static>
 /// The collection a plan cache command names.
 fn coll_of(cx: &Cx) -> Res<Option<Arc<Coll>>> {
     match cx.arg.as_str() {
-        None => err(73, format!("Collection name has invalid type {}", type_name(cx.arg.t))),
-        Some("") if cx.name != "planCacheClear" => err(73, format!("Invalid namespace specified '{}'", cx.db)),
-        Some("") => err(73, format!("Invalid namespace specified: {}", cx.db)),
+        None => err(INVALID_NAMESPACE, format!("Collection name has invalid type {}", type_name(cx.arg.t))),
+        Some("") if cx.name != "planCacheClear" => err(INVALID_NAMESPACE, format!("Invalid namespace specified '{}'", cx.db)),
+        Some("") => err(INVALID_NAMESPACE, format!("Invalid namespace specified: {}", cx.db)),
         Some(_) => cx.srv.db.coll(&cx.ns()?),
     }
 }

@@ -236,7 +236,7 @@ impl Packs {
             threads: Mutex::default(),
             process: std::process::id(),
             own: std::ptr::from_ref(own()),
-            inside: cfg!(feature = "embed") && crate::commands::server::is_inside(),
+            inside: cfg!(feature = "embed") && crate::base::report::is_inside(),
         })
     }
     /// Sees to it that a part of the log can be read.

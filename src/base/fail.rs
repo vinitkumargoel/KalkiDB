@@ -7,9 +7,9 @@
 //!
 //! The order matters: a database counts as failed before any lock opens that was held when it happened. So whoever gets such a
 //! lock afterwards knows, and nobody confirms what rests on something that was lost.
+use crate::base::report;
 use crate::base::err::*;
 use crate::base::own::own;
-use crate::commands::server;
 use std::io;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
@@ -37,8 +37,6 @@ impl Own {
         cfg!(feature = "embed") && self.failed.load(SeqCst)
     }
 }
-/// MongoDB's number for a file that could not be read or written.
-pub const FAILED: i32 = 39;
 /// What unwinds a thread whose database has failed. It is no bug, so no panic is reported.
 struct Failed;
 
@@ -54,7 +52,7 @@ pub fn check() -> Res<()> {
 }
 #[cold]
 pub fn error() -> Err {
-    Err { code: FAILED, msg: said(), extra: vec![] }
+    Err { code: FILE_STREAM_FAILED, msg: said(), extra: vec![] }
 }
 fn said() -> String {
     format!("the database has failed and has to be closed and opened again, which shows what of the latest changes is saved: {}", why())
@@ -72,7 +70,7 @@ fn why() -> String {
 }
 /// Ends the process if it is a server. In an application, the database counts as failed from here on.
 pub fn mark(why: std::fmt::Arguments) {
-    if !cfg!(feature = "embed") || !server::is_inside() {
+    if !cfg!(feature = "embed") || !report::is_inside() {
         eprintln!("fatal: {why}");
         std::process::abort();
     }
@@ -174,7 +172,7 @@ mod bus {
     static CHANGING: Mutex<()> = Mutex::new(());
     /// See embed::renew. What it guards is changed in single steps.
     pub fn forked() {
-        crate::embedded::embed::renew(&CHANGING, ());
+        crate::base::fork::renew(&CHANGING, ());
     }
     static PAGE: AtomicUsize = AtomicUsize::new(4096);
     /// Who handled the signal before.

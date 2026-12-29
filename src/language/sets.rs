@@ -1,5 +1,5 @@
 //! Operators that take arrays as sets, in which each value counts once and its place does not matter.
-use crate::pipeline::agg::ByHash;
+use crate::base::hash::ByHash;
 use crate::types::bson::*;
 use crate::types::collation;
 use crate::base::err::*;

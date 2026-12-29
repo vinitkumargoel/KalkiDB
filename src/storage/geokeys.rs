@@ -4,7 +4,7 @@
 //! keys. A document has a key for every combination of a cell and a value of each other field.
 use crate::types::bson::*;
 use crate::base::err::*;
-use crate::language::expr::json;
+use crate::types::show::json;
 use crate::language::geo::{self, Grid, Near, Shape};
 use crate::storage::index::{too_large, Def, Keys, MAX_KEY, SEEN_OTHER, cut_key};
 use crate::language::query::Path;
@@ -26,7 +26,7 @@ pub enum Geo {
 use Geo::*;
 
 fn refuse<T>(msg: String) -> Res<T> {
-    err(67, msg)
+    err(CANNOT_CREATE_INDEX, msg)
 }
 /// Is this field of a key pattern a place?
 pub fn is_place(e: &El) -> bool {
@@ -75,15 +75,15 @@ pub fn check(g: &Geo, d: &[u8], k: &[u8]) -> Res<()> {
                 return err(16801, "2d has to be first in index");
             }
             if grid.bits == 0 {
-                return err(72, format!("bits for hash must be > 0 and <= 32, but {} bits were specified", given[0].unwrap_or(0.0) as i64));
+                return err(INVALID_OPTIONS, format!("bits for hash must be > 0 and <= 32, but {} bits were specified", given[0].unwrap_or(0.0) as i64));
             }
             let (min, max) = (crate::types::show::general(grid.min, 6), crate::types::show::general(grid.max, 6));
             if !(grid.max > grid.min) || !grid.min.is_finite() || grid.max.is_infinite() {
-                return err(72, format!("region for hash must be valid and have positive area, but [{min}, {max}] was specified"));
+                return err(INVALID_OPTIONS, format!("region for hash must be valid and have positive area, but [{min}, {max}] was specified"));
             }
             let scale = 2f64.powi(32) / (grid.max - grid.min);
             if !scale.is_finite() || scale <= 0.0 {
-                return err(72, format!("range [{min}, {max}] is either extremely small or large."));
+                return err(INVALID_OPTIONS, format!("range [{min}, {max}] is either extremely small or large."));
             }
         }
     }
@@ -230,10 +230,10 @@ impl Geo {
                     }
                     let one = |s: Shape| {
                         if matches!(s, Shape::Big(_)) {
-                            return err(2, "can't index geometry with strict winding order");
+                            return err(BAD_VALUE, "can't index geometry with strict winding order");
                         }
                         if old && matches!(s, Shape::Many(_)) {
-                            return err(2, "given geometry can't be indexed in the old index format");
+                            return err(BAD_VALUE, "given geometry can't be indexed in the old index format");
                         }
                         let c = geo::cells(&s, CELLS);
                         many |= c.len() > 1;
@@ -241,7 +241,7 @@ impl Geo {
                         Ok(())
                     };
                     geo::indexed(&e, if version[0].is_some_and(|v| v < 4) { 1 } else { 2 }).and_then(one).map_err(|x| Err {
-                        code: 510,
+                        code: GEO_KEY_EXTRACTION_FAILED,
                         extra: failing(&path.s, &x, &e),
                         msg: format!("Could not extract geo keys at path '{}' for document with _id {}: {}", path.s, get(doc, b"_id").map_or("{}".into(), |e| json(&e)), x.msg),
                     })
@@ -373,7 +373,7 @@ impl Geo {
         if let Flat { grid, .. } = self
             && grid.cell(n.centre.xy).is_none()
         {
-            let point: Vec<u8> = crate::storage::oplog::doc(|o| n.centre.xy.iter().enumerate().for_each(|(i, v)| o.f64(if i == 0 { "0" } else { "1" }, *v)));
+            let point: Vec<u8> = crate::types::bson::doc(|o| n.centre.xy.iter().enumerate().for_each(|(i, v)| o.f64(if i == 0 { "0" } else { "1" }, *v)));
             return err(16433, format!("point not in interval of [ {}, {} ] :: caused by :: {}", grid.min, grid.max, json(&El { t: DOC, key: b"", v: &point })));
         }
         Ok(())

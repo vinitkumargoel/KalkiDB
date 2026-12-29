@@ -1,11 +1,12 @@
 //! Stages that tell about the server and its collections, $documents, and what is said about stages that are not for here.
+use crate::types::show;
 use crate::commands::admin;
 use crate::pipeline::agg::{Env, Need, Sink, Stage, Step, made, shown};
 use crate::types::bson::*;
 use crate::base::err::*;
-use crate::engine::exec::now_ms;
-use crate::language::expr::{self, Ex};
-use crate::language::query::key_str;
+use crate::base::clock::now_ms;
+use crate::language::expr::Ex;
+use crate::types::bson::key_str;
 use crate::pipeline::stage::{At, NEEDS_ATLAS, choice, fields, shown_field};
 use crate::storage::store::{Coll, USES, Way};
 use crate::base::work::Mem;
@@ -61,10 +62,10 @@ pub fn parse(name: &str, e: &El, at: &At) -> Res<Stage> {
         "$listLocalSessions" | "$listSessions" => {
             session_owners(name, e)?;
             if name == "$listLocalSessions" && at.coll.is_some() {
-                return err(73, format!("{name} must be run against the database with {{aggregate: 1}}, not a collection"));
+                return err(INVALID_NAMESPACE, format!("{name} must be run against the database with {{aggregate: 1}}, not a collection"));
             }
             if name == "$listSessions" && (at.db, at.coll) != ("config", Some("system.sessions")) {
-                return err(73, format!("{name} may only be run against config.system.sessions"));
+                return err(INVALID_NAMESPACE, format!("{name} may only be run against config.system.sessions"));
             }
         }
         "$changeStream" if e.t != DOC => return err(6188500, format!("$changeStream must take a nested object but found: {}", shown_field(e))),
@@ -88,8 +89,8 @@ fn refused(name: &str, at: &At) -> Res<Stage> {
     match name {
         "$search" | "$searchMeta" | "$searchBeta" | "$vectorSearch" => err(NEEDS_ATLAS, format!("Using $search and $vectorSearch aggregation stages {NOT_HERE}{MORE}")),
         "$listSearchIndexes" => err(NEEDS_ATLAS, no_search_indexes()),
-        "$listSampledQueries" | "$_analyzeShardKeyReadWriteDistribution" => err(20, format!("{name} is not supported on a standalone mongod")),
-        "$listMqlEntities" => err(224, format!("{name} is not allowed with the current configuration. You may need to enable the corresponding feature flag")),
+        "$listSampledQueries" | "$_analyzeShardKeyReadWriteDistribution" => err(ILLEGAL_OPERATION, format!("{name} is not supported on a standalone mongod")),
+        "$listMqlEntities" => err(QUERY_FEATURE_NOT_ALLOWED, format!("{name} is not allowed with the current configuration. You may need to enable the corresponding feature flag")),
         "$listExtensions" => {
             admin_only(name, at)?;
             Ok(Stage::Step(Box::new(Given(vec![]))))
@@ -104,7 +105,7 @@ fn internal<T>(name: &str) -> Res<T> {
     err(5491300, format!("{name}' is not allowed in user requests"))
 }
 fn admin_only(name: &str, at: &At) -> Res<()> {
-    if at.db == "admin" && at.coll.is_none() { Ok(()) } else { err(73, format!("{name} must be run against the 'admin' database with {{aggregate: 1}}")) }
+    if at.db == "admin" && at.coll.is_none() { Ok(()) } else { err(INVALID_NAMESPACE, format!("{name} must be run against the 'admin' database with {{aggregate: 1}}")) }
 }
 /// Options that are true or false.
 fn flag(e: &El, name: &str) -> Res<()> {
@@ -130,12 +131,12 @@ fn coll_stats(e: &El) -> Res<()> {
     fields("$collStats.latencyStats", latency, &[("histograms", "b")])?;
     for k in ["count", "queryExecStats", "operationStats"] {
         if !is_empty(opt_doc(e.v, k)) {
-            return err(31170, format!("expected an empty object, but got {}", expr::json(&El { key: b"", ..get(e.v, k.as_bytes()).unwrap_or(El::MISSING) })));
+            return err(31170, format!("expected an empty object, but got {}", show::json(&El { key: b"", ..get(e.v, k.as_bytes()).unwrap_or(El::MISSING) })));
         }
     }
     // of these MongoDB overlooks fields it doesn't know
     let known = |x: &El| matches!(x.key, b"scale" | b"verbose" | b"waitForLock" | b"numericOnly");
-    let storage = &crate::storage::oplog::doc(|o| iter(opt_doc(e.v, "storageStats")).filter(known).for_each(|x| o.el(&x)))[..];
+    let storage = &crate::types::bson::doc(|o| iter(opt_doc(e.v, "storageStats")).filter(known).for_each(|x| o.el(&x)))[..];
     fields("$collStats.storageStats", storage, &[("scale", "ndouble, long, decimal, int"), ("verbose", "b"), ("waitForLock", "b"), ("numericOnly", "b")])?;
     if let Some(n) = get(storage, b"scale").filter(|n| n.is_num() && n.whole() < 1) {
         return bad(format!("BSON field 'scale' value must be >= 1, actual value '{}'", n.whole()));
@@ -194,7 +195,7 @@ fn session_owners(name: &str, e: &El) -> Res<()> {
         fields(&format!("{name}.users"), u.v, &[("user", "s!"), ("db", "s!")])?;
     }
     if opt_bool(e.v, "allUsers", false) && named {
-        return err(12, format!("{name} may not specify {{allUsers:true}} and {{users:[...]}} at the same time"));
+        return err(UNSUPPORTED_FORMAT, format!("{name} may not specify {{allUsers:true}} and {{users:[...]}} at the same time"));
     }
     Ok(())
 }
@@ -389,7 +390,7 @@ fn stats(db: &crate::storage::store::Db, ns: &str, host: &str, want: &[u8], c: O
         return err(NS_NOT_FOUND, format!("Unable to retrieve {k} in $collStats stage :: caused by :: Collection [{ns}] not found."));
     }
     if has("operationStats") {
-        return err(9, "BSON field '$collStats.operationStats' is an unknown field.");
+        return err(PARSE, "BSON field '$collStats.operationStats' is an unknown field.");
     }
     let d = o.begin();
     o.str("ns", ns);

@@ -1,15 +1,16 @@
 //! The dashboard: a small web server. The pages come out of the program itself, and ask for everything with the commands that
 //! drivers use too, so that the roles of whoever has signed in decide what they get. Commands and answers are BSON: no type
 //! gets lost on the way, and a form on another website can't send it.
+use crate::base::report;
 use crate::network::net::STACK;
 use crate::commands::auth::{self, Check};
 use crate::types::bson::*;
-use crate::commands::cmd::{Cx, MAX_MSG, MAX_STRANGER, Outcome, Server, Session, Who, handle};
+use crate::commands::cmd::{Cx, MAX_STRANGER, Outcome, Server, Session, Who, handle};
 use crate::base::err::*;
 use crate::commands::rights::On;
 use crate::storage::store::User;
 use crate::network::tls::Secure;
-use crate::{doors::agents, doors::apps, doors::data_api, commands::diary, doors::http, doors::mcp, commands::recent, commands::server, commands::status, base::waits};
+use crate::{doors::agents, doors::apps, doors::data_api, commands::diary, doors::http, doors::mcp, commands::recent, commands::status, base::waits};
 use aws_lc_rs::constant_time;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, ErrorKind, Read, Write as _};
@@ -174,10 +175,10 @@ pub fn start(srv: &Arc<Server>, all: Vec<TcpListener>, kind: Kind) -> io::Result
             "http" => format!("programs can send commands to {url}/v1/command"),
             _ => format!("dashboard on {url}"),
         };
-        server::say('I', "CONTROL", &said);
+        report::say('I', "CONTROL", &said);
         if what != "dashboard" && !at.ip().is_loopback() && srv.tls.as_ref().is_none_or(|t| t.mode() != 3) {
             let who = if what == "mcp" { "agents" } else { "programs" };
-            server::say('W', "ACCESS", &format!("{what}: {who} on other machines may send their keys and get data without encryption. Use --tlsMode requireTLS, or a web server in front that takes https only"));
+            report::say('W', "ACCESS", &format!("{what}: {who} on other machines may send their keys and get data without encryption. Use --tlsMode requireTLS, or a web server in front that takes https only"));
         }
     }
     Ok(())
@@ -277,7 +278,7 @@ pub fn refuse(code: &'static str, why: &str) -> Answer {
     Answer { code, kind: "text/plain; charset=utf-8", more: String::new(), body: why.as_bytes().to_vec() }
 }
 fn reply(f: impl FnOnce(&mut Vec<u8>)) -> Answer {
-    answer(BSON, crate::storage::oplog::doc(f))
+    answer(BSON, crate::types::bson::doc(f))
 }
 
 impl Web {
@@ -429,7 +430,7 @@ impl Visit {
     fn send(&mut self, a: Answer) -> io::Result<()> {
         let web = self.web.clone();
         let (_, most, time) = web.kind.most();
-        let good = matches!(web.kind, Kind::Apps(_)) || matches!(a.code, "200 OK" | "202 Accepted" | "304 Not Modified");
+        let good = matches!(web.kind, Kind::Apps(_)) || matches!(a.code, "CHUNK_RANGE_CLEANUP_PENDING OK" | "NETWORK_INTERFACE_EXCEEDED_TIME_LIMIT Accepted" | "304 Not Modified");
         if !self.last && good && a.body.len() <= LARGE && self.quiet() && !web.srv.quit.load(Acquire) {
             self.idle = web.idle.fetch_add(1, SeqCst) < most;
             if self.idle {
@@ -888,7 +889,7 @@ impl Web {
         }
         *w = (w.0 + 1, Instant::now());
         if w.0 == TRIES {
-            server::say('W', "ACCESS", &format!("dashboard: {TRIES} tries to sign in from {from}; it has to wait for a minute if this one fails too"));
+            report::say('W', "ACCESS", &format!("dashboard: {TRIES} tries to sign in from {from}; it has to wait for a minute if this one fails too"));
         }
         Ok(())
     }
@@ -1088,7 +1089,7 @@ fn logs(ask: &[u8]) -> Res<Vec<u8>> {
 const DASHBOARD: &str = "KalkiDB dashboard";
 /// A session as if this user had signed in, for a program of this name.
 pub fn session(srv: &Server, name: &str, addr: &str, client: IpAddr, server: IpAddr, user: Option<&Known>) -> Session {
-    let about = crate::storage::oplog::doc(|o| {
+    let about = crate::types::bson::doc(|o| {
         let a = o.begin_el(DOC, b"application");
         o.str("name", name);
         o.end(a);
@@ -1146,7 +1147,7 @@ pub fn run_while(srv: &Server, sess: &mut Session, stats: &status::Stats, body: 
             let done = loop {
                 match r.settled(srv, &w) {
                     Some(r) => break r,
-                    None if w.until.is_some_and(|t| t <= Instant::now()) || srv.quit.load(Acquire) || !wanted() => break err(64, "waiting for replication timed out"),
+                    None if w.until.is_some_and(|t| t <= Instant::now()) || srv.quit.load(Acquire) || !wanted() => break err(WRITE_CONCERN_TIMEOUT, "waiting for replication timed out"),
                     None => std::thread::sleep(Duration::from_millis(5)),
                 }
             };
@@ -1160,7 +1161,7 @@ pub fn run_while(srv: &Server, sess: &mut Session, stats: &status::Stats, body: 
 }
 /// Makes the first user, who may do everything.
 pub fn make_root(srv: &Server, name: &str, pw: &str) -> Res<()> {
-    let body = crate::storage::oplog::doc(|o| {
+    let body = crate::types::bson::doc(|o| {
         o.str("createUser", name);
         o.str("pwd", pw);
         o.raw(ARRAY, b"roles", &V::array([V::str("root")]).b);

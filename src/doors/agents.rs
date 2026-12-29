@@ -5,8 +5,8 @@
 use crate::types::bson::*;
 use crate::commands::cmd::{Cx, Server, Session};
 use crate::base::err::*;
-use crate::engine::exec::now_ms;
-use crate::storage::oplog::doc;
+use crate::base::clock::now_ms;
+use crate::types::bson::doc;
 use crate::commands::rights::On;
 use crate::storage::store::{Catalog, User};
 use crate::{commands::auth, doors::changes, doors::web};
@@ -255,7 +255,7 @@ pub fn find(cat: &Catalog, key: &str) -> Option<Agent> {
 pub fn agent(cat: &Catalog, id: &str) -> Res<Agent> {
     let name = format!("{NAME}{id}");
     let u = cat.users.iter().find(|u| u.name == name && u.db == "$external");
-    u.and_then(Agent::of).map_or_else(|| err(11, "There is no such agent any more."), Ok)
+    u.and_then(Agent::of).map_or_else(|| err(USER_NOT_FOUND, "There is no such agent any more."), Ok)
 }
 /// Why an agent whose key is right can't come in.
 pub fn turned_away(cat: &Catalog, a: &Agent, client: IpAddr, server: IpAddr) -> Option<&'static str> {
@@ -305,7 +305,7 @@ pub fn note(srv: &Server, entry: &[u8]) -> Res<()> {
             }),
         );
         // another one may have been faster
-        made.or_else(|e| if e.code == 48 { Ok(vec![]) } else { Err(e) })?;
+        made.or_else(|e| if e.code == NAMESPACE_EXISTS { Ok(vec![]) } else { Err(e) })?;
     }
     let r = ask(
         srv,
@@ -599,7 +599,7 @@ mod tests {
         assert_eq!(all(&b, "other"), all(&a, "other"));
         // rights are only for what needs no approval
         a.access.truncate(1);
-        let rights = crate::language::expr::json(&El { t: ARRAY, key: b"", v: &a.privileges() });
+        let rights = crate::types::show::json(&El { t: ARRAY, key: b"", v: &a.privileges() });
         assert!(rights.contains("\"update\"") && !rights.contains("remove") && !rights.contains("drop") && !rights.contains("create"), "{rights}");
     }
     #[test]

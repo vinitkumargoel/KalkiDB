@@ -1,4 +1,5 @@
 //! Where expressions use JavaScript: $function, and the $accumulator of a group.
+use crate::types::show;
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::language::expr::{self, Ctx, Ex};
@@ -99,7 +100,7 @@ impl Call {
         let (mut init, mut accumulate, mut merge, mut finalize) = (None, None, None, None);
         let (mut init_args, mut args) = (None, None);
         for x in iter(e.v) {
-            let k = crate::language::query::key_str(x.key)?;
+            let k = crate::types::bson::key_str(x.key)?;
             let to = match k {
                 "init" => &mut init,
                 "accumulate" => &mut accumulate,
@@ -173,7 +174,7 @@ impl Call {
             Call::Acc { args, .. } => {
                 let a = args.eval(c)?;
                 if a.t != ARRAY {
-                    return err(4544712, format!("$accumulator accumulateArgs must evaluate to an array: {}", expr::json(&a.el())));
+                    return err(4544712, format!("$accumulator accumulateArgs must evaluate to an array: {}", show::json(&a.el())));
                 }
                 Ok(a.owned())
             }
@@ -199,13 +200,13 @@ impl Call {
         if s.now.is_none() {
             let a = init_args.run(&s.key.0.b)?;
             if a.t != ARRAY {
-                return err(4544711, format!("$accumulator initArgs must evaluate to an array: {}", expr::json(&a.el())));
+                return err(4544711, format!("$accumulator initArgs must evaluate to an array: {}", show::json(&a.el())));
             }
             s.now = Some(init.as_ref().map_err(Err::clone)?.call(None, &iter(&a.b).collect::<Vec<_>>())?);
         }
         let Ok(f) = accumulate else {
             // it is a part of a script of MongoDB's
-            return err(139, "Failed to invoke JS function :: function id = 2: e-runtime message : '__accumulate is not a function', file : 'wasm:function', line : 1, column : 185\n@wasm:function:1:185\n");
+            return err(JS_INTERPRETER_FAILURE, "Failed to invoke JS function :: function id = 2: e-runtime message : '__accumulate is not a function', file : 'wasm:function', line : 1, column : 185\n@wasm:function:1:185\n");
         };
         let v = f.fold(&s.now.as_ref().unwrap().el(), &std::mem::take(&mut s.waiting))?;
         work::room(v.b.len())?;

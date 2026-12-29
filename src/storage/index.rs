@@ -16,7 +16,7 @@ pub const MAX_KEY: usize = 1024;
 /// Refuses the keys of one index for one document once they are too many to hold.
 pub fn too_large(size: usize, name: &str) -> Res<()> {
     if size > 100 << 20 {
-        return err(146, format!("the keys of index '{name}' for one document take more than 100 MB"));
+        return err(EXCEEDED_MEMORY_LIMIT, format!("the keys of index '{name}' for one document take more than 100 MB"));
     }
     Ok(())
 }
@@ -58,9 +58,9 @@ pub fn to_copy(d: &[u8]) -> Vec<u8> {
 }
 impl Def {
     pub fn parse(d: &[u8]) -> Res<Def> {
-        let Some(k) = get(d, b"key").filter(|k| k.t == DOC && !is_empty(k.v)) else { return err(67, format!("Error in specification {} :: caused by :: Index keys cannot be empty.", crate::language::expr::json(&El { t: DOC, key: b"", v: d }))) };
+        let Some(k) = get(d, b"key").filter(|k| k.t == DOC && !is_empty(k.v)) else { return err(CANNOT_CREATE_INDEX, format!("Error in specification {} :: caused by :: Index keys cannot be empty.", crate::types::show::json(&El { t: DOC, key: b"", v: d }))) };
         let (key, kind) = spec::fields(d, k.v)?;
-        let auto = || iter(k.v).map(|e| format!("{}_{}", String::from_utf8_lossy(e.key), crate::language::expr::to_string(&e).unwrap_or_default())).collect::<Vec<_>>().join("_");
+        let auto = || iter(k.v).map(|e| format!("{}_{}", String::from_utf8_lossy(e.key), crate::types::show::to_string(&e).unwrap_or_default())).collect::<Vec<_>>().join("_");
         let name = opt_str(d, "name").map(str::to_string).unwrap_or_else(auto).replace('\0', "");
         let rule = match get(d, b"collation") {
             None => None,
@@ -70,7 +70,7 @@ impl Def {
         let partial = spec::filter(d, rule)?;
         let sparse = opt_bool(d, "sparse", false);
         if sparse && partial.is_some() {
-            return err(67, "cannot mix \"partialFilterExpression\" and \"sparse\" options");
+            return err(CANNOT_CREATE_INDEX, "cannot mix \"partialFilterExpression\" and \"sparse\" options");
         }
         let ttl = spec::ttl(d, iter(k.v).count())?;
         let text = matches!(kind, Kind::Text(_));
@@ -566,7 +566,7 @@ impl Def {
                     }
                     (ARRAY, Some((s, rest))) if seg_index(s).is_some_and(|i| iter(p.e.v).nth(i).is_some()) => {
                         if iter(p.e.v).any(|x| x.t == DOC && get(x.v, s).is_some()) {
-                            let (name, items) = (String::from_utf8_lossy(s), crate::language::expr::json(&El { t: DOC, ..p.e }));
+                            let (name, items) = (String::from_utf8_lossy(s), crate::types::show::json(&El { t: DOC, ..p.e }));
                             return err(16746, format!("Ambiguous field name found in array (do not use numeric field names in embedded elements in an array), field: '{name}' for array: {items}"));
                         }
                         // key b"\0": taken by its place, and so not expanded again
@@ -579,7 +579,7 @@ impl Def {
                     // key b"\0" marks an array's own item, or one taken by its place: not expanded again
                     (ARRAY, _) if p.e.key != b"\0" || !p.rest.is_empty() => {
                         if array.is_some_and(|a| a.v.as_ptr() != p.e.v.as_ptr()) {
-                            return err(171, format!("cannot index parallel arrays [{}] [{}]", String::from_utf8_lossy(p.e.key), String::from_utf8_lossy(array.unwrap().key)));
+                            return err(CANNOT_INDEX_PARALLEL_ARRAYS, format!("cannot index parallel arrays [{}] [{}]", String::from_utf8_lossy(p.e.key), String::from_utf8_lossy(array.unwrap().key)));
                         }
                         array = Some(p.e);
                         break;
@@ -856,7 +856,7 @@ pub fn sort_keys(doc: &[u8], sort: &[(Path, bool)]) -> Res<Vec<Vec<u8>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::oplog::doc;
+    use crate::types::bson::doc;
     /// The paths stay sorted and single, whether they come a few or many at a time: they are searched.
     #[test]
     fn noted_paths_stay_sorted() {

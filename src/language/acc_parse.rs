@@ -1,10 +1,12 @@
 //! Reading accumulators, as $group and windows write them.
+use crate::types::show;
+use crate::types::show::json;
 use crate::language::acc::{AccDef, Op};
 use crate::types::bson::*;
 use crate::base::err::*;
-use crate::language::expr::{self, Ex, SortSpec, json};
+use crate::language::expr::{self, Ex, SortSpec};
 use crate::language::js_use;
-use crate::language::query::key_str;
+use crate::types::bson::key_str;
 
 const OPS: &[(&str, Op)] = &[
     ("$sum", Op::Sum),
@@ -102,7 +104,7 @@ fn of_group(field: &str, e: &El, early: bool) -> Res<AccDef> {
     let one = if e.t == DOC { iter(e.v).next() } else { None };
     let Some(a) = one else { return err(40234, format!("The field '{field}' must be an accumulator object")) };
     if iter(e.v).count() != 1 {
-        return err(40238, format!("The field '{field}' must specify one accumulator: {field}: {}", expr::json(e)));
+        return err(40238, format!("The field '{field}' must specify one accumulator: {field}: {}", show::json(e)));
     }
     let k = key_str(a.key)?;
     if k.starts_with('$') && a.t == ARRAY {
@@ -206,13 +208,13 @@ fn fractions(field: &str, name: &str, op: Op, a: &El) -> Res<AccDef> {
             "method" if x.t == NULL => false,
             "method" if x.t != STR => return err(TYPE, format!("BSON field '{name}.method' is the wrong type '{}', expected type 'string'", type_name(x.t))),
             "method" => method.replace(x).is_some(),
-            _ => return err(40415, format!("BSON field '{name}.{k}' is an unknown field.")),
+            _ => return err(IDL_UNKNOWN_FIELD, format!("BSON field '{name}.{k}' is an unknown field.")),
         };
         if twice {
-            return err(40413, format!("BSON field '{name}.{k}' is a duplicate field"));
+            return err(IDL_DUPLICATE_FIELD, format!("BSON field '{name}.{k}' is a duplicate field"));
         }
     }
-    let gone = |k: &str| fault(40414, format!("BSON field '{name}.{k}' is missing but a required field"));
+    let gone = |k: &str| fault(IDL_FAILED_TO_PARSE, format!("BSON field '{name}.{k}' is missing but a required field"));
     let input = input.ok_or_else(|| gone("input"))?;
     let method = method.ok_or_else(|| gone("method"))?;
     let half = V::array([V::f64(0.5)]);

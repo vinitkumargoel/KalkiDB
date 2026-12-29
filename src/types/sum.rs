@@ -319,6 +319,7 @@ impl Moving {
             _ => V::f64(v.el().as_f64() / n as f64),
         }
     }
+    #[cfg(test)]
     pub fn f64(&self) -> f64 {
         self.total().el().as_f64()
     }

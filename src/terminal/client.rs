@@ -4,7 +4,7 @@ use crate::commands::auth::{self, Mech};
 use crate::types::bson::*;
 use crate::replication::config::host_port;
 use crate::base::err::*;
-use crate::network::peer::{Peer, UNREACHABLE};
+use crate::network::peer::Peer;
 use crate::network::tls;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
@@ -349,7 +349,7 @@ const NO_ONE: Duration = Duration::from_secs(3);
 /// A command may take as long as it likes.
 const FOREVER: Duration = Duration::from_secs(365 * 86_400);
 fn lost<T>(msg: impl Into<String>) -> Res<T> {
-    err(UNREACHABLE, msg)
+    err(HOST_UNREACHABLE, msg)
 }
 impl Client {
     /// Connects and signs in. The options have to be `done`.
@@ -454,7 +454,7 @@ impl Client {
             let mut p = Peer::over(sock, config.clone().map(|c| (c, &h[..])))?;
             return match p.call(&self.greeting(self.login.as_ref()), most) {
                 Ok(d) => Ok((p, d)),
-                Err(e) if e.code != UNREACHABLE => Err(e),
+                Err(e) if e.code != HOST_UNREACHABLE => Err(e),
                 Err(e) if self.opts.tls => lost(format!("can't connect to {host}: {}", e.msg)),
                 Err(e) => lost(format!("can't connect to {host}: {}. If the server encrypts its connections, --tls is needed", e.msg)),
             };
@@ -489,7 +489,7 @@ impl Client {
                         reached = true;
                         let set = opt_str(&d, "setName");
                         if let Some(want) = self.opts.set.as_deref().filter(|w| set != Some(w)) {
-                            last = Some(fault(UNREACHABLE, format!("{h} is {}, not of {want}", set.map_or("in no replica set".into(), |s| format!("of the replica set {s}")))));
+                            last = Some(fault(HOST_UNREACHABLE, format!("{h} is {}, not of {want}", set.map_or("in no replica set".into(), |s| format!("of the replica set {s}")))));
                             continue;
                         }
                         if opt_bool(&d, "isWritablePrimary", false) {

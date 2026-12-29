@@ -1,4 +1,5 @@
 //! Reads pipelines: what each stage takes, and where it may stand.
+use crate::types::show;
 use crate::language::acc::AccDef;
 use crate::language::acc_parse::accs;
 use crate::pipeline::agg::{Key, Lookup, Need, Stage, far, fickle};
@@ -8,7 +9,7 @@ use crate::language::expr::{self, Ex, SortSpec};
 use crate::pipeline::geonear::{self, GeoNear};
 use crate::pipeline::optimize::optimize;
 use crate::language::project::{Proj, USE, names};
-use crate::language::query::{self, Path, key_str};
+use crate::language::query::{self, Path};
 use crate::{pipeline::bucket_auto, pipeline::densify, pipeline::fusion, pipeline::graph, pipeline::info, pipeline::merge, language::meta, pipeline::out, pipeline::redact, language::slots, base::work};
 
 /// Where a pipeline runs: its database, and its collection unless it runs on the database as a whole.
@@ -145,7 +146,7 @@ fn stable(name: &str, e: &El) -> Res<()> {
     ];
     match name {
         _ if NOT.contains(&name) => work::stable(name),
-        "$collStats" if e.t == DOC && iter(e.v).any(|x| x.key != b"count") => err(323, "only the 'count' option to $collStats is supported in API Version 1"),
+        "$collStats" if e.t == DOC && iter(e.v).any(|x| x.key != b"count") => err(API_STRICT_ERROR, "only the 'count' option to $collStats is supported in API Version 1"),
         _ => Ok(()),
     }
 }
@@ -235,10 +236,10 @@ fn within_facet(e: &El) -> Res<()> {
 fn placed(all: &[&str], at: &At) -> Res<()> {
     match (all.first(), at.coll) {
         (Some(&"$changeStream"), _) => {}
-        (None, None) => return err(73, "{aggregate: 1} is not valid for an empty pipeline."),
-        (Some(n), None) if !ALONE.contains(n) && *n != "$listCatalog" => return err(73, format!("{{aggregate: 1}} is not valid for '{}'; a collection is required.", shown(n))),
+        (None, None) => return err(INVALID_NAMESPACE, "{aggregate: 1} is not valid for an empty pipeline."),
+        (Some(n), None) if !ALONE.contains(n) && *n != "$listCatalog" => return err(INVALID_NAMESPACE, format!("{{aggregate: 1}} is not valid for '{}'; a collection is required.", shown(n))),
         (Some(n), Some(c)) if ALONE.contains(n) && !(*n == "$listSessions" && c == "system.sessions") => {
-            return err(73, format!("'{}' can only be run with database or cluster-level aggregation {{aggregate: 1}}", shown(n)));
+            return err(INVALID_NAMESPACE, format!("'{}' can only be run with database or cluster-level aggregation {{aggregate: 1}}", shown(n)));
         }
         _ => {}
     }
@@ -254,7 +255,7 @@ fn placed(all: &[&str], at: &At) -> Res<()> {
         }
     }
     match all.iter().find(|n| **n == "$changeStreamSplitLargeEvent") {
-        Some(n) if all[0] != "$changeStream" => err(20, format!("{n} can only be used in a $changeStream pipeline")),
+        Some(n) if all[0] != "$changeStream" => err(ILLEGAL_OPERATION, format!("{n} can only be used in a $changeStream pipeline")),
         _ => Ok(()),
     }
 }
@@ -316,7 +317,7 @@ pub fn fields(at: &str, d: &[u8], want: &[(&str, &str)]) -> Res<()> {
     let name = |k: &str| if k.is_empty() { at.to_string() } else { format!("{at}.{k}") };
     for e in iter(d) {
         let k = key_str(e.key)?;
-        let Some((_, t)) = want.iter().find(|w| w.0 == k) else { return err(40415, format!("BSON field '{}' is an unknown field.", name(k))) };
+        let Some((_, t)) = want.iter().find(|w| w.0 == k) else { return err(IDL_UNKNOWN_FIELD, format!("BSON field '{}' is an unknown field.", name(k))) };
         single(&name(""), d, &e)?;
         let (ok, types) = match t.as_bytes()[0] {
             _ if matches!(e.t, NULL | UNDEF) => continue,
@@ -334,14 +335,14 @@ pub fn fields(at: &str, d: &[u8], want: &[(&str, &str)]) -> Res<()> {
     }
     let there = |k: &str, t: &str| get(d, k.as_bytes()).is_some_and(|e| t.starts_with('t') || !matches!(e.t, NULL | UNDEF));
     match want.iter().find(|(k, t)| t.ends_with('!') && !there(k, t)) {
-        Some((k, _)) => err(40414, format!("BSON field '{}' is missing but a required field", name(k))),
+        Some((k, _)) => err(IDL_FAILED_TO_PARSE, format!("BSON field '{}' is missing but a required field", name(k))),
         None => Ok(()),
     }
 }
 /// Refuses a field that comes twice. A null doesn't count, it says the same as no field.
 pub fn single(at: &str, d: &[u8], e: &El) -> Res<()> {
     let there = |x: &El| x.key == e.key && !matches!(x.t, NULL | UNDEF);
-    if there(e) && iter(d).filter(there).count() > 1 { err(40413, format!("BSON field '{at}.{}' is a duplicate field", String::from_utf8_lossy(e.key))) } else { Ok(()) }
+    if there(e) && iter(d).filter(there).count() > 1 { err(IDL_DUPLICATE_FIELD, format!("BSON field '{at}.{}' is a duplicate field", String::from_utf8_lossy(e.key))) } else { Ok(()) }
 }
 /// A list of texts. Nulls in it count as not there.
 pub fn texts<'a>(at: &str, e: &El<'a>) -> Res<Vec<&'a str>> {
@@ -419,7 +420,7 @@ pub fn variables(e: Option<El>) -> Res<Vec<(String, Ex)>> {
 }
 /// A field as messages show it.
 pub fn shown_field(e: &El) -> String {
-    format!("{}: {}", String::from_utf8_lossy(e.key), expr::json(e))
+    format!("{}: {}", String::from_utf8_lossy(e.key), show::json(e))
 }
 /// Reads a stage written with others.
 pub fn written(at: &At, v: &mut Vec<Stage>, name: &str, arg: &[u8]) -> Res<()> {
@@ -617,7 +618,7 @@ fn bucket(e: &El) -> Res<Stage> {
     if e.t != DOC {
         return err(40201, format!("Argument to $bucket stage must be an object, but found type: {}.", type_name(e.t)));
     }
-    let plain = |x: &El| expr::json(&El { key: b"", ..*x });
+    let plain = |x: &El| show::json(&El { key: b"", ..*x });
     let (mut by, mut bounds, mut default) = (None, None::<Vec<V>>, None::<V>);
     let mut out = vec![AccDef::count("count")];
     for x in iter(e.v) {
@@ -678,7 +679,7 @@ fn boundaries(e: &El) -> Res<Vec<V<'static>>> {
     for x in iter(e.v) {
         match constant(&x)? {
             Some(c) if !x.as_str().is_some_and(|s| s.starts_with("$$")) => v.push(c),
-            _ => return err(40191, format!("The $bucket 'boundaries' field must be an array of constant values, but found value: {}.", expr::json(&El { key: b"", ..x }))),
+            _ => return err(40191, format!("The $bucket 'boundaries' field must be an array of constant values, but found value: {}.", show::json(&El { key: b"", ..x }))),
         }
     }
     if v.len() < 2 {
@@ -690,7 +691,7 @@ fn boundaries(e: &El) -> Res<Vec<V<'static>>> {
             return err(40193, format!("All values in the the 'boundaries' option to $bucket must have the same type. Found conflicting types {} and {}.", type_name(a.t), type_name(b.t)));
         }
         if a.cmp(&b).is_ge() {
-            return err(40194, format!("The 'boundaries' option to $bucket must be sorted, but elements {i} and {} are not in ascending order ({} is not less than {}).", i + 1, expr::json(&a), expr::json(&b)));
+            return err(40194, format!("The 'boundaries' option to $bucket must be sorted, but elements {i} and {} are not in ascending order ({} is not less than {}).", i + 1, show::json(&a), show::json(&b)));
         }
     }
     Ok(v)
@@ -717,9 +718,9 @@ fn sample(e: &El) -> Res<Stage> {
 /// The collection a stage names must be one: gives the database's name when there is none.
 pub fn named<'a>(stage: &str, s: &'a str, at: &At) -> Res<&'a str> {
     match s {
-        "" => err(73, format!("invalid {stage} namespace: {}", at.db)),
-        s if s.starts_with('.') => err(73, format!("Collection names cannot start with '.': {s}")),
-        s if s.contains('\0') => err(73, "namespaces cannot have embedded null characters"),
+        "" => err(INVALID_NAMESPACE, format!("invalid {stage} namespace: {}", at.db)),
+        s if s.starts_with('.') => err(INVALID_NAMESPACE, format!("Collection names cannot start with '.': {s}")),
+        s if s.contains('\0') => err(INVALID_NAMESPACE, "namespaces cannot have embedded null characters"),
         s => Ok(s),
     }
 }
@@ -785,7 +786,7 @@ fn union(e: &El, at: &At) -> Res<Stage> {
         _ => return err(PARSE, format!("the {NAME} stage specification must be an object or string, but found {}", type_name(e.t))),
     };
     if from == Some("") {
-        return err(73, format!("Namespace {}is not a valid collection name", at.db)).map_err(|e| at.running(e));
+        return err(INVALID_NAMESPACE, format!("Namespace {}is not a valid collection name", at.db)).map_err(|e| at.running(e));
     }
     if from.is_none() && pipe.is_none() {
         return err(PARSE, format!("{NAME} stage without explicit collection must have a pipeline with $documents as first stage"));

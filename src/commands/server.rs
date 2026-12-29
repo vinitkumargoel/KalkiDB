@@ -1,16 +1,16 @@
 //! Commands about the server itself rather than its data.
+use crate::base::report;
+use crate::base::report::say;
 use crate::commands::admin::VERSION;
 use crate::types::bson::*;
 use crate::commands::cmd::{self, Cx, Need, Spec};
 use crate::base::err::*;
-use crate::engine::exec::now_ms;
+use crate::base::clock::now_ms;
 use crate::storage::store::{READS, USES, WRITES};
 use crate::base::sys;
 use crate::{commands::params, commands::status};
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+use std::sync::atomic::Ordering::*;
 use std::sync::{LazyLock, Mutex, OnceLock};
-use std::time::Duration;
 
 pub fn spec(name: &str) -> Option<Spec> {
     use Need::*;
@@ -133,133 +133,31 @@ fn list_commands(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 
 // ---- the log ----
 
-/// The last lines of the log, and the warnings of the start.
-static LOG: Mutex<(u64, VecDeque<String>, Vec<String>)> = Mutex::new((0, VecDeque::new(), Vec::new()));
-
-static INSIDE: AtomicBool = AtomicBool::new(false);
-type Hears = Box<dyn Fn(&str) + Send>;
-static HEARS: Mutex<Option<Hears>> = Mutex::new(None);
-/// From here on the log goes to the application that the database runs in, if that wants it, and not to standard error.
-pub fn inside() {
-    INSIDE.store(true, Relaxed);
-}
-/// Does the database run inside an application?
-pub fn is_inside() -> bool {
-    INSIDE.load(Relaxed)
-}
 /// Why something cannot be had without a replica set: in MongoDB's words, or for an application.
 pub fn no_set(theirs: &'static str) -> &'static str {
-    if INSIDE.load(Relaxed) { "transactions, retryable writes and change streams need a database that is opened with the option for transactions" } else { theirs }
-}
-/// Somebody hears the log, or is about to.
-static HEARD: AtomicBool = AtomicBool::new(false);
-/// Commands that run while nobody does.
-static UNHEARD: AtomicUsize = AtomicUsize::new(0);
-/// Changing who hears, one at a time.
-static ONE: Mutex<()> = Mutex::new(());
-/// See embed::renew.
-#[cfg(feature = "embed")]
-pub fn forked() {
-    use crate::embedded::embed::renew;
-    renew(&LOG, (0, VecDeque::new(), vec![]));
-    renew(&MACHINE, None);
-    renew(&ONE, ());
-    renew(&HEARS, None);
-    UNHEARD.store(0, SeqCst); // those commands are not in this process
-}
-/// Who gets the lines of the log.
-pub fn hear(f: Option<Hears>) {
-    inside();
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    let some = f.is_some();
-    if some {
-        HEARD.store(true, SeqCst);
-        while UNHEARD.load(SeqCst) > 0 {
-            std::thread::sleep(Duration::from_micros(20));
-        }
-    }
-    *HEARS.lock().unwrap_or_else(|e| e.into_inner()) = f;
-    HEARD.store(some, SeqCst);
-}
-/// Runs a command whose caller has what a hearer may wait for, such as the lock of Python's interpreter. Any lock in here may
-/// belong to a thread that is telling a line, so nobody may hear it before the command has ended. None: somebody does already.
-pub fn unheard<T>(f: impl FnOnce() -> T) -> Option<T> {
-    UNHEARD.fetch_add(1, SeqCst);
-    let r = (!HEARD.load(SeqCst)).then(f);
-    UNHEARD.fetch_sub(1, SeqCst);
-    r
-}
-/// Writes a line where the operator sees it.
-pub fn tell(line: std::fmt::Arguments) {
-    if crate::commands::diary::on() {
-        crate::commands::diary::tell(&line.to_string());
-    }
-    show(line);
-}
-/// The same for a line whose end holds data, which the log files go without.
-pub fn tell_apart(line: &str, data: &str) {
-    crate::commands::diary::tell(line);
-    show(format_args!("{line}{data}"));
-}
-fn show(line: std::fmt::Arguments) {
-    if !INSIDE.load(Relaxed) {
-        return std::eprintln!("{line}");
-    }
-    match &*HEARS.lock().unwrap_or_else(|e| e.into_inner()) {
-        Some(f) => f(&line.to_string()),
-        // the database has failed, and somebody will ask why
-        None if line.to_string().starts_with("fatal") => std::eprintln!("kalkidb: {line}"),
-        None => {}
-    }
-}
-/// Writes to the log: the severity (I, W, E), the part of the server that speaks, and what it has to say.
-pub fn say(severity: char, part: &str, msg: &str) {
-    crate::commands::diary::say(severity, part, msg);
-    show(format_args!("{}{msg}", if severity == 'W' { "WARNING: " } else { "" }));
-    let mut text = String::new();
-    for c in msg.chars() {
-        match c {
-            '"' | '\\' => text.extend(['\\', c]),
-            c if c < ' ' => text.push_str(&format!("\\u{:04x}", c as u32)),
-            c => text.push(c),
-        }
-    }
-    let at = crate::types::date_format::iso(now_ms(), "+00:00").unwrap_or_default();
-    let ctx = std::thread::current().name().unwrap_or("main").to_string();
-    let line = format!(r#"{{"t":{{"$date":"{at}"}},"s":"{severity}","c":"{part}","id":0,"ctx":"{ctx}","msg":"{text}"}}"#);
-    let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
-    // an application never reads a command line, so PARSED stays unset there: hence the limit
-    if severity == 'W' && PARSED.get().is_none() && log.2.len() < 1024 {
-        log.2.push(line.clone());
-    }
-    log.0 += 1;
-    log.1.push_back(line);
-    if log.1.len() > 1024 {
-        log.1.pop_front();
-    }
+    if report::is_inside() { "transactions, retryable writes and change streams need a database that is opened with the option for transactions" } else { theirs }
 }
 fn get_log(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[("getLog", "s!")])?;
     let name = cx.arg.as_str().unwrap_or("");
-    let log = LOG.lock().unwrap();
-    let (all, lines): (u64, Vec<&String>) = match name {
+    let (all, lines) = match name {
         "*" => {
             o.raw(ARRAY, b"names", &V::array([V::str("global"), V::str("startupWarnings")]).b);
             return Ok(());
         }
-        "global" => (log.0, log.1.iter().collect()),
-        "startupWarnings" => (log.2.len() as u64, log.2.iter().collect()),
-        _ => return err(96, format!("No log named '{name}'")),
+        "global" => report::latest(),
+        "startupWarnings" => report::warnings(),
+        _ => return err(OPERATION_FAILED, format!("No log named '{name}'")),
     };
     o.int("totalLinesWritten", all as i64);
-    o.raw(ARRAY, b"log", &V::array(lines.into_iter().map(|l| V::str(l))).b);
+    o.raw(ARRAY, b"log", &V::array(lines.iter().map(|l| V::str(l))).b);
     Ok(())
 }
 /// Begins a new log file. What goes to standard error has none.
 fn log_rotate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     match cx.arg.as_str() {
         Some("server") => rotated(),
-        Some(_) => err(4, "Log rotation failed due to one or more errors"),
+        Some(_) => err(NO_SUCH_KEY, "Log rotation failed due to one or more errors"),
         None if cx.arg.is_num() || cx.arg.t == BOOL => rotated(),
         None => err(TYPE, format!("BSON field 'logRotate.logRotate' is the wrong type '{}', expected types '[bool, string]'", type_name(cx.arg.t))),
     }
@@ -267,7 +165,7 @@ fn log_rotate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 
 fn rotated() -> Res<()> {
     match crate::commands::diary::rotate() {
-        Some(Err(e)) => err(42, format!("the log files can't be written: {e}")),
+        Some(Err(e)) => err(LOG_WRITE_FAILED, format!("the log files can't be written: {e}")),
         _ => Ok(()),
     }
 }
@@ -293,14 +191,19 @@ fn build_info(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.end(d);
     o.i32("bits", 64);
     o.bool("debug", cfg!(debug_assertions));
-    o.i64("maxBsonObjectSize", crate::storage::store::MAX_DOC as i64);
+    o.i64("maxBsonObjectSize", crate::types::bson::MAX_DOC as i64);
     o.raw(ARRAY, b"storageEngines", &V::array([V::str("kalkidb")]).b);
     o.bool("opentelemetry", false);
     Ok(())
 }
 static MACHINE: Mutex<Option<i32>> = Mutex::new(None);
+/// See fork::renew.
+#[cfg(feature = "embed")]
+pub fn forked() {
+    crate::base::fork::renew(&MACHINE, None);
+}
 fn features(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let new = || (crate::language::expr::random_u64() >> 33) as i32;
+    let new = || (crate::base::chance::random_u64() >> 33) as i32;
     let mut m = MACHINE.lock().unwrap();
     let old = *m.get_or_insert_with(new);
     let d = o.begin_el(DOC, b"js");
@@ -441,7 +344,7 @@ fn set_version(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return err(7369100, "To proceed with the FCV downgrade, please re-run this command with 'confirm: true'.");
     }
     if v != crate::commands::admin::FCV {
-        return err(20, "this server always works as version 9.0");
+        return err(ILLEGAL_OPERATION, "this server always works as version 9.0");
     }
     Ok(())
 }
@@ -484,6 +387,6 @@ mod tests {
         for i in 0..1100 {
             say('W', "CONTROL", &format!("warning {i}"));
         }
-        assert!(LOG.lock().unwrap().2.len() <= 1024);
+        assert!(report::warnings().0 <= 1024);
     }
 }

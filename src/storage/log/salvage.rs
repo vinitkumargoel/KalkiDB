@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 pub enum Found<'a> {
     Good(u64, Rec<'a>),
     /// A record of a transaction whose end was never written: it did not happen.
-    Undone(Rec<'a>),
+    Undone,
     /// Bytes that hold no intact record.
     Bad(Bad<'a>),
 }
@@ -107,7 +107,7 @@ impl Salvage {
             }
         }
         let log = &s.log;
-        group.drain(..).for_each(|off| on(log, Found::Undone(log.rec(off))));
+        group.drain(..).for_each(|_| on(log, Found::Undone));
         Ok(s)
     }
     /// The intact records once more, those of unfinished transactions too.

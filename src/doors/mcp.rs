@@ -1,14 +1,15 @@
 //! The door for agents: a server for the Model Context Protocol, over HTTP at /mcp. web.rs reads the requests, agents.rs knows who has
 //! which key, and tools.rs does the work. Nothing is kept between two requests but how many there were, so any answer is complete in
 //! itself. It speaks the version of 2026-07-28, in which each request says all about itself, and those before, which begin with a greeting.
+use crate::base::report;
 use crate::doors::agents::{self, Agent};
 use crate::types::bson::*;
 use crate::commands::cmd::Server;
 use crate::base::err::*;
-use crate::engine::exec::now_ms;
+use crate::base::clock::now_ms;
 use crate::doors::tools::{self, Call, quoted};
 use crate::doors::web::{self, Answer, Request, refuse};
-use crate::{types::json_text, storage::oplog::doc, commands::server, base::work};
+use crate::{types::json_text, types::bson::doc, base::work};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Mutex, MutexGuard};
@@ -110,7 +111,7 @@ impl Door {
             let mut s = lock(&self.strange);
             s.1 += 1;
             if due(&mut s.0) {
-                server::say('W', "ACCESS", &format!("mcp: {} with a key that no agent has, the last one from {}", if s.1 == 1 { "a request".into() } else { format!("{} requests", s.1) }, from.client));
+                report::say('W', "ACCESS", &format!("mcp: {} with a key that no agent has, the last one from {}", if s.1 == 1 { "a request".into() } else { format!("{} requests", s.1) }, from.client));
                 s.1 = 0;
             }
             return Err(no("No agent has this key."));
@@ -192,7 +193,7 @@ fn check_modern(r: &Request, method: &str, params: &[u8]) -> Result<(), Wrong> {
 fn decoded(v: &str) -> Option<String> {
     let Some(b) = v.strip_prefix("=?base64?").and_then(|v| v.strip_suffix("?=")) else { return Some(v.into()) };
     let mut o = vec![];
-    crate::types::convert_bin::read_base64(b.as_bytes(), false, &mut o).ok()?;
+    crate::base::base64::read_base64(b.as_bytes(), false, &mut o).ok()?;
     String::from_utf8(o).ok()
 }
 fn unsupported(asked: &str) -> Wrong {
@@ -307,12 +308,12 @@ fn call(door: &Door, srv: &Server, a: &Agent, from: &From, client: &str, params:
                 o.int("bytes", text.len() as i64);
                 put_end(o, if c.asks { "asked" } else { "ok" }, "");
             }
-            Err(e) => put_end(o, if e.code == 13 { "refused" } else { "failed" }, &e.msg),
+            Err(e) => put_end(o, if e.code == UNAUTHORIZED { "refused" } else { "failed" }, &e.msg),
         }
     });
     // what nobody can look up later must not get out
     if let Err(e) = agents::note(srv, &e) {
-        server::say('E', "ACCESS", &format!("mcp: the log of what agents do can't be written: {}", e.msg));
+        report::say('E', "ACCESS", &format!("mcp: the log of what agents do can't be written: {}", e.msg));
         if let Some(id) = &c.write {
             return Ok((format!("The server can't write this call into its log. The change itself is recorded under the number {id}, and may have been made. Tell the person who runs the database."), true));
         }

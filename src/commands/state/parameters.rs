@@ -102,7 +102,7 @@ pub(super) fn put_parameter(name: &'static str, v: Vec<u8>) {
 }
 /// The table's line for a parameter.
 fn parameter(name: &str) -> Res<&'static str> {
-    CLUSTER_TABLE.lines().find(|l| l.split(' ').next() == Some(name)).map_or_else(|| err(4, format!("Unknown server parameter: {name}")), Ok)
+    CLUSTER_TABLE.lines().find(|l| l.split(' ').next() == Some(name)).map_or_else(|| err(NO_SUCH_KEY, format!("Unknown server parameter: {name}")), Ok)
 }
 pub(super) fn get_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let wrong = |t: u8| err(TYPE, format!("BSON field 'getClusterParameter.getClusterParameter' is the wrong type '{}', expected types '[string]'", type_name(t)));
@@ -144,21 +144,21 @@ pub(super) fn get_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 pub(super) fn set_parameter(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[(cx.name, "o!")])?;
     let mut it = cx.arg.items();
-    let Some(e) = it.next() else { return err(4, "No cluster parameter provided") };
+    let Some(e) = it.next() else { return err(NO_SUCH_KEY, "No cluster parameter provided") };
     if it.next().is_some() {
-        return err(72, "setClusterParameter only supports setting exactly one parameter");
+        return err(INVALID_OPTIONS, "setClusterParameter only supports setting exactly one parameter");
     }
-    let line = parameter(crate::language::query::key_str(e.key)?)?;
+    let line = parameter(crate::types::bson::key_str(e.key)?)?;
     if e.t != DOC {
         return bad("Cluster parameter value must be an object");
     }
     if let Some(k) = e.items().find(|k| k.key.first() == Some(&b'$')) {
         let k = String::from_utf8_lossy(k.key);
-        return err(52, format!("The dollar ($) prefixed field '{k}' in '{k}' is not allowed in the context of an update's replacement document. Consider using an aggregation pipeline with $replaceWith."));
+        return err(DOLLAR_PREFIXED_FIELD_NAME, format!("The dollar ($) prefixed field '{k}' in '{k}' is not allowed in the context of an update's replacement document. Consider using an aggregation pipeline with $replaceWith."));
     }
     let name = line.split(' ').next().unwrap();
     if get(e.v, b"clusterParameterTime").is_some() {
-        return err(40413, format!("Failed parsing ClusterServerParameter '{name}' :: caused by :: BSON field 'ClusterServerParameter.clusterParameterTime' is a duplicate field"));
+        return err(IDL_DUPLICATE_FIELD, format!("Failed parsing ClusterServerParameter '{name}' :: caused by :: BSON field 'ClusterServerParameter.clusterParameterTime' is a duplicate field"));
     }
     if get(e.v, b"_id").is_some() {
         return bad("Can't have multiple _id fields in one document");

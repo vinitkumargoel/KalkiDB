@@ -1,4 +1,6 @@
 //! What a command may say: which options each has, and how those that many share are read (collation, hint, sort, the stable API).
+use crate::types::show;
+use crate::types::bson::key_str;
 use super::*;
 /// Does this filter name one document's _id?
 pub fn by_id(filter: &[u8]) -> bool {
@@ -82,9 +84,9 @@ pub(super) fn takes(name: &str, k: &[u8]) -> bool {
 }
 pub(super) fn unknown<T>(name: &str, k: &[u8]) -> Res<T> {
     if k == b"jsonSchema" {
-        return err(4662500, format!("BSON field '{name}.jsonSchema' is an unknown field. This command may be meant for a mongocryptd process."));
+        return err(IDL_UNKNOWN_FIELD_POSSIBLE_MONGOCRYPTD, format!("BSON field '{name}.jsonSchema' is an unknown field. This command may be meant for a mongocryptd process."));
     }
-    err(40415, format!("BSON field '{name}.{}' is an unknown field.", String::from_utf8_lossy(k)))
+    err(IDL_UNKNOWN_FIELD, format!("BSON field '{name}.{}' is an unknown field.", String::from_utf8_lossy(k)))
 }
 /// A misspelled option must not be passed over: a find whose filter is ignored finds everything.
 pub fn known(name: &str, body: &[u8]) -> Res<()> {
@@ -111,7 +113,7 @@ pub fn collation(name: &str, d: &[u8]) -> Res<Option<Rule>> {
 /// Makes comparisons follow the collation that `d` asks for, or else the collection's own.
 pub fn collate(name: &str, d: &[u8], c: Option<&Coll>) -> Res<()> {
     collation::set(match collation(name, d)? {
-        Some(r) if c.is_some_and(|c| c.is_view() && !collation::same(r, c.rule)) => return err(167, "Cannot override a view's default collation"),
+        Some(r) if c.is_some_and(|c| c.is_view() && !collation::same(r, c.rule)) => return err(OPTION_NOT_SUPPORTED_ON_VIEW, "Cannot override a view's default collation"),
         Some(r) => r,
         None => c.and_then(|c| c.rule),
     });
@@ -124,7 +126,7 @@ pub(super) const STABLE: &[&str] = &[
 ];
 /// Refuses fields of a command that are not in the stable API.
 pub(super) fn stable(name: &str, e: &El) -> Res<()> {
-    let k = query::key_str(e.key)?;
+    let k = key_str(e.key)?;
     let not = match (name, k) {
         ("aggregate" | "count" | "delete" | "find" | "insert" | "update", "collectionUUID") => true,
         ("aggregate", "explain" | "isMapReduceCommand" | "resumeToken" | "startAt" | "requestResumeToken") => true,
@@ -140,7 +142,7 @@ pub(super) fn stable(name: &str, e: &El) -> Res<()> {
     if not { unstable(k) } else { Ok(()) }
 }
 fn unstable(k: &str) -> Res<()> {
-    err(323, format!("BSON field '{k}' is not allowed with apiStrict:true."))
+    err(API_STRICT_ERROR, format!("BSON field '{k}' is not allowed with apiStrict:true."))
 }
 pub fn hint(d: &[u8]) -> Res<Option<Vec<u8>>> {
     let Some(h) = get(d, b"hint").filter(|h| !(h.t == DOC && is_empty(h.v))) else { return Ok(None) };
@@ -182,15 +184,15 @@ pub fn sort(d: &[u8], key: &str) -> Res<expr::SortSpec> {
                 return err(13103, "too many compound keys");
             }
             let one = |e: &El| match (e.is_num().then(|| e.whole()), e.t) {
-                (Some(1), _) => Ok((query::Path::new(query::key_str(e.key)?), false)),
-                (Some(-1), _) => Ok((query::Path::new(query::key_str(e.key)?), true)),
+                (Some(1), _) => Ok((query::Path::new(key_str(e.key)?), false)),
+                (Some(-1), _) => Ok((query::Path::new(key_str(e.key)?), true)),
                 _ if e.is_num() => err(15975, "$sort key ordering must be 1 (for ascending) or -1 (for descending)"),
                 (_, DOC) => match get(e.v, b"$meta") {
                     Some(m) if iter(e.v).count() == 1 => meta::sort_path(&m).map(|p| (p, true)),
                     Some(_) => err(PARSE, "Cannot have additional keys in a $meta sort specification"),
                     _ => err(17312, "$meta is the only expression supported by $sort right now"),
                 },
-                _ => err(15974, format!("Illegal key in $sort specification: {}: {}", String::from_utf8_lossy(e.key), expr::json(e))),
+                _ => err(15974, format!("Illegal key in $sort specification: {}: {}", String::from_utf8_lossy(e.key), show::json(e))),
             };
             let mut v = vec![];
             for e in iter(s.v) {

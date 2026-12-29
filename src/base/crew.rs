@@ -261,7 +261,7 @@ mod tests {
                 assert_eq!(p, (n % 7 != 0).then_some(n * 10));
                 got.push(n);
                 match round % 3 {
-                    0 if n == 40 => err(1, "enough"),
+                    0 if n == 40 => err(INTERNAL_ERROR, "enough"),
                     1 if n == 40 => Ok(false),
                     _ => Ok(true),
                 }

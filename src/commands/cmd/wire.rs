@@ -1,4 +1,6 @@
 //! The messages of the protocol: taking one apart, running what it holds, and framing and compressing the reply.
+use crate::types::show;
+use crate::types::bson::MAX_MSG;
 use super::*;
 /// Handles one complete message, adding any reply to o.
 /// `until`: the command has waited, and may do so until then.
@@ -169,13 +171,14 @@ fn guarded(srv: &Server, sess: &mut Session, bug: &dyn Fn(&Session), o: &mut Vec
             write_error(&fail::error(), o);
             return Ran::Done(0);
         }
-        write_error(&Err { code: 1, msg: "internal error; the server's log says more".into(), extra: vec![] }, o);
+        write_error(&Err { code: INTERNAL_ERROR, msg: "internal error; the server's log says more".into(), extra: vec![] }, o);
         Ran::Done(0)
     })
 }
 /// The name of a command that comes from the application itself, and a list that belongs into it, once both are checked.
+#[cfg(feature = "embed")]
 pub fn sent<'a>(body: &'a [u8], list: Option<(&str, &[u8])>) -> Res<&'a str> {
-    let bad = |e: Option<Err>| e.unwrap_or_else(|| Err { code: 22, msg: "the command is not valid BSON".into(), extra: vec![] });
+    let bad = |e: Option<Err>| e.unwrap_or_else(|| Err { code: INVALID_BSON, msg: "the command is not valid BSON".into(), extra: vec![] });
     if taken(body).map_err(bad)?.len() != body.len() {
         return Err(bad(None));
     }
@@ -190,6 +193,7 @@ pub fn sent<'a>(body: &'a [u8], list: Option<(&str, &[u8])>) -> Res<&'a str> {
     Ok(iter(body).next().and_then(|e| std::str::from_utf8(e.key).ok()).unwrap_or(""))
 }
 /// Handles a command that sent() has checked, adding the reply to o: a document, without a message around it.
+#[cfg(feature = "embed")]
 #[allow(clippy::too_many_arguments)]
 pub fn direct(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], list: Option<(&str, &[u8])>, pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Outcome {
     let at = o.begin();
@@ -243,7 +247,7 @@ fn taken(p: &[u8]) -> Result<&[u8], Option<Err>> {
             Fault::Column(p) => (378, "Invalid BSON column", p),
         };
         let whose = match get(p, b"_id") {
-            Some(id) => format!("object with _id: {}", expr::json(&id).replace('"', "\\\"")),
+            Some(id) => format!("object with _id: {}", show::json(&id).replace('"', "\\\"")),
             None => "object with unknown _id".into(),
         };
         Some(Err { code, msg: format!("{what} in element with field name '{path}' in {whose}"), extra: vec![] })

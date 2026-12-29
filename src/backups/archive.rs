@@ -13,17 +13,17 @@
 //! Only what a majority has and what is on this disk goes there, so nothing in it is ever undone. That also makes it all the same
 //! which member writes, and does no harm when two do for a while: they write the same.
 //! A full backup counts only once the changes have passed its end, for the same reason.
+use crate::base::cluster_part;
 use crate::types::bson::*;
 use crate::commands::cmd::Server;
 use crate::base::err::*;
-use crate::engine::exec::now_ms;
+use crate::base::clock::now_ms;
 use crate::base::lock::Mutex;
 use crate::storage::log::{NOTE, Rec, Stamp};
-use crate::sharding::mesh;
 use crate::replication::member::{get_stamp, order, put_stamp};
-use crate::storage::oplog::{self, doc};
+use crate::storage::oplog;
 use crate::replication::pull::{self, Place};
-use crate::commands::server::say;
+use crate::base::report::say;
 use crate::backups::vault::{self, Key, Vault};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
@@ -34,6 +34,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 mod tool;
+#[cfg(not(feature = "embed"))]
 pub use tool::command;
 
 /// Bytes of records in one object, about.
@@ -171,7 +172,7 @@ impl Archive {
     }
     fn begin(at: &str, key: Option<Key>) -> io::Result<Archive> {
         let vault = Vault { place: vault::open(at)?, key };
-        let id = crate::base::hash::hex(&crate::language::update::new_oid());
+        let id = crate::base::hash::hex(&crate::types::bson::new_oid());
         let about = "This is a backup of a KalkiDB database. Do not change or rename anything in here.\nTo see what it holds:  kalkidb backup list --from <this place>\nTo bring it back:      kalkidb restore --from <this place> --dbpath <new directory>\nIf it is encrypted, both need --backupKey <file with the secret>.\n";
         vault.place.put("README.txt", &mut about.as_bytes())?;
         if vault.key.is_some() {
@@ -468,7 +469,7 @@ impl Keeper {
         };
         let now = now_ms();
         // (whether this member saves or another one: the secondaries can't)
-        if mesh::part() != mesh::Part::None && log.can_write() && now - log.last().wall >= self.plan.every as i64 * 1000 {
+        if cluster_part::part() != cluster_part::Part::None && log.can_write() && now - log.last().wall >= self.plan.every as i64 * 1000 {
             // The sets of a cluster are restored to one and the same moment. Of one where nothing changes only a record tells
             // that there is nothing more before it. (Should this one be deposed just now, the next primary does it.)
             let _ = log.put(NOTE, 0, 0, &oplog::notice("noop write so that the backup knows the time"));
@@ -598,7 +599,7 @@ impl Keeper {
             own = match std::fs::read(&file) {
                 Ok(b) if b.len() == 12 => b,
                 _ => {
-                    let id = crate::language::update::new_oid();
+                    let id = crate::types::bson::new_oid();
                     note(&file, &id)?;
                     id.to_vec()
                 }
@@ -637,9 +638,9 @@ impl Keeper {
             o.str("name", name);
             o.str("host", &srv.host());
             o.date("began", now_ms());
-            match mesh::part() {
-                mesh::Part::Config => o.str("part", "config"),
-                mesh::Part::Shard => o.str("part", "shard"),
+            match cluster_part::part() {
+                cluster_part::Part::Config => o.str("part", "config"),
+                cluster_part::Part::Shard => o.str("part", "shard"),
                 _ => {}
             }
         });

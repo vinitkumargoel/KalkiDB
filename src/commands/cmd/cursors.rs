@@ -1,4 +1,8 @@
 //! Cursors: keeping one, its further batches (getMore), and ending it (killCursors).
+use crate::types::bson::doc;
+use crate::base::cluster_part;
+use crate::base::clock;
+use crate::base::chance;
 use super::*;
 /// Writes the first batch and keeps the cursor when there may be more.
 pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bool, light: bool, o: &mut Vec<u8>) -> Res<()> {
@@ -31,7 +35,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         command: vec![],
         at: if router::on() { router::moment() } else { cx.run.view.as_ref().filter(|v| v.told).map(|v| v.snap.ts) },
         view: cx.run.view.clone().filter(|v| v.txn.is_none()),
-        tells: mesh::part() == Part::Shard && get(cx.body, b"_asks").is_some(),
+        tells: cluster_part::part() == Part::Shard && get(cx.body, b"_asks").is_some(),
         txn: txn_number(cx.body),
         api: cx.api(),
         rule: collation::current(),
@@ -56,7 +60,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
     let resume = if let Kind::Agg(a) = &cur.kind { a.token() } else { None };
     let mut id = 0;
     if more && !single {
-        id = (expr::random_u64() >> 1) as i64;
+        id = (chance::random_u64() >> 1) as i64;
         if cx.srv.auth {
             cur.needs = if cx.name == "find" { vec![(cx.db.into(), cx.arg.as_str().unwrap_or("").into(), "find")] } else { std::mem::take(&mut cx.needs) };
         }
@@ -92,7 +96,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
 }
 /// Tells a router not to keep the answer for the next time it asks the same.
 fn varies(o: &mut Vec<u8>) {
-    if work::varied() && mesh::part() == Part::Shard {
+    if work::varied() && cluster_part::part() == Part::Shard {
         o.bool("_varies", true);
     }
 }
@@ -258,8 +262,8 @@ impl Cur {
     }
     /// What currentOp tells about it. `op`: the operation that reads on with it.
     fn about(&self, id: i64, op: Option<i64>) -> Vec<u8> {
-        let ago = |t: Instant| exec::now_ms() - t.elapsed().as_millis() as i64;
-        oplog::doc(|o| {
+        let ago = |t: Instant| clock::now_ms() - t.elapsed().as_millis() as i64;
+        doc(|o| {
             o.i64("cursorId", id);
             o.raw(DATE, b"createdDate", &ago(self.born).to_le_bytes());
             o.raw(DATE, b"lastAccessDate", &ago(self.used).to_le_bytes());
@@ -286,7 +290,7 @@ impl Cur {
     }
     /// The entry of $currentOp for a cursor that nobody uses just now.
     pub fn idle(&self, id: i64, me: &str) -> Vec<u8> {
-        oplog::doc(|o| {
+        doc(|o| {
             o.str("type", "idleCursor");
             o.str("host", me);
             o.str("ns", &self.ns);
@@ -307,15 +311,15 @@ impl Cur {
 pub(super) fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let id = match cx.arg {
         e if e.t == I64 => e.as_i64().unwrap(),
-        e if e.t == NULL => return err(40414, "BSON field 'getMore.getMore' is missing but a required field"),
+        e if e.t == NULL => return err(IDL_FAILED_TO_PARSE, "BSON field 'getMore.getMore' is missing but a required field"),
         e => return err(TYPE, format!("BSON field 'getMore.getMore' is the wrong type '{}', expected type 'long'", type_name(e.t))),
     };
     match opt_str(cx.body, "collection") {
-        Some("") => return err(73, "Collection names cannot be empty"),
-        Some(c) if c.starts_with('.') => return err(73, format!("Collection names cannot start with '.': {c}")),
-        Some(c) if c.contains('\0') => return err(73, "Collection names cannot have embedded null characters"),
+        Some("") => return err(INVALID_NAMESPACE, "Collection names cannot be empty"),
+        Some(c) if c.starts_with('.') => return err(INVALID_NAMESPACE, format!("Collection names cannot start with '.': {c}")),
+        Some(c) if c.contains('\0') => return err(INVALID_NAMESPACE, "Collection names cannot have embedded null characters"),
         Some(_) => {}
-        None => return err(40414, "BSON field 'getMore.collection' is missing but a required field"),
+        None => return err(IDL_FAILED_TO_PARSE, "BSON field 'getMore.collection' is missing but a required field"),
     }
     let batch = match opt_int(cx.body, "batchSize", 0) {
         0 => usize::MAX,
@@ -354,7 +358,7 @@ pub(super) fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         let api = cx.api();
         if c.api != api {
-            return err(347, format!("API parameter mismatch: getMore used params {}, the cursor-creating command used {}", txn::braced(&api), txn::braced(&c.api)));
+            return err(API_MISMATCH_ERROR, format!("API parameter mismatch: getMore used params {}, the cursor-creating command used {}", txn::braced(&api), txn::braced(&c.api)));
         }
         if !c.waits && get(cx.body, b"maxTimeMS").is_some_and(|e| e.t != NULL) {
             return bad("cannot set maxTimeMS on getMore command for a non-awaitData cursor");
@@ -473,7 +477,7 @@ pub(super) fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (mut gone, mut none) = (vec![], vec![]);
     cx.ns()?; // which collection it names makes no difference
     let ids = get(cx.body, b"cursors").filter(|e| e.t != NULL);
-    let Some(all) = &ids else { return err(40414, "BSON field 'killCursors.cursors' is missing but a required field") };
+    let Some(all) = &ids else { return err(IDL_FAILED_TO_PARSE, "BSON field 'killCursors.cursors' is missing but a required field") };
     if let Some(e) = all.items().find(|e| e.t != I64 && !e.is_nullish()) {
         return err(TYPE, format!("BSON field 'killCursors.cursors.{}' is the wrong type '{}', expected type 'long'", String::from_utf8_lossy(e.key), type_name(e.t)));
     }

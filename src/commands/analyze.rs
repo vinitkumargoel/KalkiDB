@@ -3,7 +3,7 @@ use crate::pipeline::agg::Env;
 use crate::types::bson::*;
 use crate::commands::cmd::{self, Cx};
 use crate::base::err::*;
-use crate::storage::oplog::doc;
+use crate::types::bson::doc;
 use crate::{sharding::afar, replication::repl, sharding::router};
 
 /// So many documents tell whether the key grows with time.
@@ -56,36 +56,36 @@ fn listed<T>(field: &str) -> Res<T> {
 pub fn run(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let b = cx.body;
     let Some(ns) = cx.arg.as_str() else { return err(TYPE, format!("BSON field 'analyzeShardKey.analyzeShardKey' is the wrong type '{}', expected type 'string'", type_name(cx.arg.t))) };
-    let Some((db, coll)) = ns.split_once('.').filter(|n| !n.0.is_empty() && !n.1.is_empty()) else { return err(73, "The namespace is invalid") };
+    let Some((db, coll)) = ns.split_once('.').filter(|n| !n.0.is_empty() && !n.1.is_empty()) else { return err(INVALID_NAMESPACE, "The namespace is invalid") };
     if let Some(k) = get(b, b"key").filter(|k| k.t == DOC) {
         crate::sharding::cluster::check_key(k.v)?;
     }
     cx.fields(&[("key", "o!"), ("keyCharacteristics", "b"), ("readWriteDistribution", "b"), ("sampleRate", "n"), ("sampleSize", "n")])?;
     if !router::on() && !repl::in_a_set() {
-        return err(20, "Not supported on a standalone mongod");
+        return err(ILLEGAL_OPERATION, "Not supported on a standalone mongod");
     }
     let key = opt_doc(b, "key");
     let hashed = |e: &El| e.as_str() == Some("hashed");
     let (rate, size) = (get(b, b"sampleRate"), get(b, b"sampleSize"));
     if rate.is_some() && size.is_some() {
-        return err(72, "Cannot specify both 'sampleRate' and 'sampleSize'");
+        return err(INVALID_OPTIONS, "Cannot specify both 'sampleRate' and 'sampleSize'");
     }
     if let Some(r) = rate.filter(|r| !(r.as_f64() > 0.0 && r.as_f64() <= 1.0)) {
-        return bad(format!("BSON field 'sampleRate' value must be {}, actual value '{}'", if r.as_f64() > 1.0 { "<= 1" } else { "> 0" }, crate::language::expr::json(&r)));
+        return bad(format!("BSON field 'sampleRate' value must be {}, actual value '{}'", if r.as_f64() > 1.0 { "<= 1" } else { "> 0" }, crate::types::show::json(&r)));
     }
     if let Some(s) = size.filter(|s| s.as_f64() <= 0.0) {
-        return bad(format!("BSON field 'sampleSize' value must be > 0, actual value '{}'", crate::language::expr::json(&s)));
+        return bad(format!("BSON field 'sampleSize' value must be > 0, actual value '{}'", crate::types::show::json(&s)));
     }
     let (about, queries) = (opt_bool(b, "keyCharacteristics", true), opt_bool(b, "readWriteDistribution", true));
     if !about && !queries {
-        return err(72, "Cannot skip analyzing all metrics");
+        return err(INVALID_OPTIONS, "Cannot skip analyzing all metrics");
     }
     let sharded = router::on() && router::shard_key(ns)?.is_some();
     let indexes = if router::on() {
         afar::indexes(db, coll)?
     } else {
         match cx.srv.db.any(ns)? {
-            Some(c) if c.is_view() => return err(166, "The namespace corresponds to a view"),
+            Some(c) if c.is_view() => return err(COMMAND_NOT_SUPPORTED_ON_VIEW, "The namespace corresponds to a view"),
             c => c.map(|c| std::iter::once(crate::commands::admin::id_spec(c.rule)).chain(c.read_defs()).collect()),
         }
     };
@@ -102,7 +102,7 @@ pub fn run(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     };
     let fit = find(&|_, b| hashed(b) || b.is_num() && b.as_f64() > 0.0);
     if about && total == 0 {
-        return err(20, "Cannot analyze a shard key for an empty collection: CollectionIsEmptyLocally: Cannot analyze the characteristics of a shard key for an empty collection");
+        return err(ILLEGAL_OPERATION, "Cannot analyze a shard key for an empty collection: CollectionIsEmptyLocally: Cannot analyze the characteristics of a shard key for an empty collection");
     }
     let names: Vec<&str> = iter(key).map(|e| std::str::from_utf8(e.key).unwrap_or("")).collect();
     if about && !queries && fit.is_none() {
@@ -112,7 +112,7 @@ pub fn run(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 return listed(n);
             }
         }
-        return err(20, "Cannot analyze the characteristics of a shard key that does not have a supporting index");
+        return err(ILLEGAL_OPERATION, "Cannot analyze the characteristics of a shard key that does not have a supporting index");
     }
     let sample = match (rate, size) {
         (Some(r), _) => (r.as_f64() * total as f64).ceil() as i64,
@@ -216,5 +216,5 @@ pub fn run(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 pub fn configure(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    err(115, format!("{} is not supported: this server keeps no samples of queries, so that they cost nothing", cx.name))
+    err(COMMAND_NOT_SUPPORTED, format!("{} is not supported: this server keeps no samples of queries, so that they cost nothing", cx.name))
 }

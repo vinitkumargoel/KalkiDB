@@ -52,7 +52,7 @@ impl Asked {
                         return err(TYPE, format!("Field '{key}' should be a boolean value, but found: {}", type_name(e.t)));
                     }
                     if crate::base::work::strict() && matches!(e.key, b"showExpandedEvents" | b"showSystemEvents" | b"showRawUpdateDescription") {
-                        return err(323, format!("The '{key}' parameter to $changeStream is not supported in API Version 1"));
+                        return err(API_STRICT_ERROR, format!("The '{key}' parameter to $changeStream is not supported in API Version 1"));
                     }
                     match e.key {
                         b"allChangesForCluster" => all = e.truthy(),
@@ -61,7 +61,7 @@ impl Asked {
                         b"showRawUpdateDescription" => raw = e.truthy(),
                         b"matchCollectionUUIDForUpdateLookup" => same = e.truthy(),
                         b"showMigrationEvents" | b"showCommitTimestamp" | b"ignoreRemovedShards" => {} // there are none to tell of
-                        _ if e.truthy() => return err(115, format!("the $changeStream option '{key}' is not supported")),
+                        _ if e.truthy() => return err(COMMAND_NOT_SUPPORTED, format!("the $changeStream option '{key}' is not supported")),
                         _ => {}
                     }
                 }
@@ -86,7 +86,7 @@ impl Asked {
                     if e.t != DOC {
                         wrong("object")?;
                     }
-                    let token = || iter(e.v).map(|e| format!("{}: {}", String::from_utf8_lossy(e.key), crate::language::expr::json(&e))).collect::<Vec<_>>().join(", ");
+                    let token = || iter(e.v).map(|e| format!("{}: {}", String::from_utf8_lossy(e.key), crate::types::show::json(&e))).collect::<Vec<_>>().join(", ");
                     let Some(d) = get(e.v, b"_data") else { return err(40647, format!("Bad resume token: _data of missing or of wrong type. Expected string, got {{{}}}", token())) };
                     let Some(d) = d.as_str() else { return err(40647, format!("Bad resume token: _data of missing or of wrong type. Expected string, got {{{}}}", token())) };
                     if get(e.v, b"_typeBits").is_some_and(|b| b.t != BIN) {
@@ -96,7 +96,7 @@ impl Asked {
                         return err(40649, "invalid empty resume token");
                     }
                     if d.len() % 2 != 0 || !d.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        return err(9, "resume token string was not a valid hex string");
+                        return err(PARSE, "resume token string was not a valid hex string");
                     }
                     let t = Token::given(d)?;
                     if t.end && e.key == b"resumeAfter" {
@@ -115,9 +115,9 @@ impl Asked {
                         wrong("array")?;
                     }
                 }
-                b"_at" if !matches!(crate::sharding::mesh::part(), Part::None | Part::Router) => at = e.as_i64().unwrap_or(0) as u32,
-                b"_from" if !matches!(crate::sharding::mesh::part(), Part::None | Part::Router) => from.extend(e.as_str().and_then(Token::read).map(|t| ("_from", t))),
-                _ => return err(40415, format!("BSON field '$changeStream.{key}' is an unknown field.")),
+                b"_at" if !matches!(crate::base::cluster_part::part(), Part::None | Part::Router) => at = e.as_i64().unwrap_or(0) as u32,
+                b"_from" if !matches!(crate::base::cluster_part::part(), Part::None | Part::Router) => from.extend(e.as_str().and_then(Token::read).map(|t| ("_from", t))),
+                _ => return err(IDL_UNKNOWN_FIELD, format!("BSON field '$changeStream.{key}' is an unknown field.")),
             }
         }
         if from.len() > 1 {
@@ -127,13 +127,13 @@ impl Asked {
             return err(12888201, "matchCollectionUUIDForUpdateLookup may only be specified when fullDocument is 'updateLookup'");
         }
         if all && (dbname != "admin" || coll.is_some()) {
-            return err(72, format!("A $changeStream with 'allChangesForCluster:true' may only be opened on the 'admin' database, and with no collection name; found {}", coll.map_or_else(|| format!("{dbname}.$cmd.aggregate"), |c| format!("{dbname}.{c}"))));
+            return err(INVALID_OPTIONS, format!("A $changeStream with 'allChangesForCluster:true' may only be opened on the 'admin' database, and with no collection name; found {}", coll.map_or_else(|| format!("{dbname}.$cmd.aggregate"), |c| format!("{dbname}.{c}"))));
         }
         if crate::storage::store::internal_db(dbname) && !all && at == 0 {
-            return err(73, format!("$changeStream may not be opened on the internal {dbname} database"));
+            return err(INVALID_NAMESPACE, format!("$changeStream may not be opened on the internal {dbname} database"));
         }
         if let Some(c) = coll.filter(|c| c.starts_with("system.")) {
-            return err(73, format!("$changeStream may not be opened on the internal {dbname}.{c} collection"));
+            return err(INVALID_NAMESPACE, format!("$changeStream may not be opened on the internal {dbname}.{c} collection"));
         }
         Ok(Asked { all, full, same, before, expanded, system, raw, from: from.first().map(|f| f.1), at })
     }
@@ -147,10 +147,10 @@ pub fn check_stages(pipeline: &El) -> Res<()> {
     for (i, n) in names.iter().enumerate() {
         let n = String::from_utf8_lossy(n);
         if n == "$count" {
-            return err(20, "$group is not permitted in a $changeStream pipeline"); // which it stands for
+            return err(ILLEGAL_OPERATION, "$group is not permitted in a $changeStream pipeline"); // which it stands for
         }
         if !AFTER.contains(&&n[..]) {
-            return err(20, format!("{n} is not permitted in a $changeStream pipeline"));
+            return err(ILLEGAL_OPERATION, format!("{n} is not permitted in a $changeStream pipeline"));
         }
         if n == "$changeStreamSplitLargeEvent" && i + 1 < names.len() {
             return err(7182802, "$changeStreamSplitLargeEvent must be the last stage in the pipeline");
