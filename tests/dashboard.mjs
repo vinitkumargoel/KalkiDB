@@ -57,7 +57,7 @@ const ended = p => { same(p.wrong, []); return p.context().close() };
 
 const tests = {
   async "values keep their types and exact bytes"() {
-    const { decode, encode, show, parse } = require("../src/web/bson.js");
+    const { decode, encode, show, parse } = require("../src/doors/web/bson.js");
     let seed = 7;
     const r = n => { seed = Math.imul(seed ^ seed >>> 15, 0x2c1b3c6d) + 0x9e3779b9 | 0; return ((seed ^ seed >>> 13) >>> 0) % n };
     const pick = l => l[r(l.length)], bytes = n => Buffer.from(Array.from({ length: n }, () => r(256)));
@@ -231,7 +231,7 @@ const tests = {
     await boss.waitForSelector("text=used by the database");
     same(await boss.evaluate(async () => D.used === (await look("admin", { listDatabases: 1 })).totalSize), true);
     // any one of the four that is refused is the screen's error
-    const { encode } = require("../src/web/bson.js"), refusal = Buffer.from(encode({ ok: 0, code: 13, errmsg: "no" }));
+    const { encode } = require("../src/doors/web/bson.js"), refusal = Buffer.from(encode({ ok: 0, code: 13, errmsg: "no" }));
     boss.refused = true;
     for (const [path, holds] of [["past", ""], ["now", ""], ["look", "currentOp"], ["look", "top"]]) {
       await boss.route("**/api/" + path, r => !r.request().postDataBuffer().includes(holds) ? r.continue() : path === "look" ? r.fulfill({ body: refusal }) : r.fulfill({ status: 403, body: "no" }));

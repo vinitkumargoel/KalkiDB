@@ -188,6 +188,7 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 - [After a disaster](docs/recovery.md): damaged files, lost members, lost passwords and a wrong clock
 - [Images and websites](docs/images-and-websites.md): keeping files, or a whole site, in the database
 - [Limits](docs/limits.md): what differs from MongoDB
+- [How the source is laid out](docs/architecture.md): the layers and the rules for changing them
 - [Testing](docs/testing.md): how we try to break it, and how to run the tests
 - How it works inside: [transactions and replication](docs/replication.md), [sharding](docs/sharding.md)
 
@@ -195,5 +196,5 @@ Found an answer that differs from MongoDB's? [Open an issue](https://github.com/
 
 ## License
 
-[Apache 2.0](LICENSE). The sort orders of languages come from Unicode data ([license](src/collation-LICENSE.txt)) the rules for reading dates from
-timelib ([MIT](src/timelib-LICENSE.txt)), and the dashboard's font is Inter ([license](src/web/inter-LICENSE.txt)). MongoDB is a trademark of MongoDB, Inc., which has nothing to do with this project.
+[Apache 2.0](LICENSE). The sort orders of languages come from Unicode data ([license](src/types/collation-LICENSE.txt)) the rules for reading dates from
+timelib ([MIT](src/types/timelib-LICENSE.txt)), and the dashboard's font is Inter ([license](src/doors/web/inter-LICENSE.txt)). MongoDB is a trademark of MongoDB, Inc., which has nothing to do with this project.

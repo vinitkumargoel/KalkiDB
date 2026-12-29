@@ -20,8 +20,8 @@ strip --strip-debug -o out/usr/bin/kalkidb target/tuned/kalkidb
 rustc --edition 2024 -O -C panic=abort -C strip=symbols -o out/usr/bin/kalkidb-health docker/health.rs
 # the one library that the server needs and the image below doesn't have
 cp -L /$lib/libgcc_s.so.1 out/$lib/
-cp LICENSE src/*LICENSE.txt src/web/inter-LICENSE.txt out/usr/share/doc/kalkidb/
-cp src/stem/LICENSE out/usr/share/doc/kalkidb/stem-LICENSE.txt
+cp LICENSE src/types/*LICENSE.txt src/doors/web/inter-LICENSE.txt out/usr/share/doc/kalkidb/
+cp src/language/stem/LICENSE out/usr/share/doc/kalkidb/stem-LICENSE.txt
 RUN
 
 # Debian 13 with nothing but glibc, time zones and certificate authorities
