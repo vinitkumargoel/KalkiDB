@@ -450,6 +450,19 @@ pub fn prefetch<T>(p: *const T) {
 fn private(p: &Path) -> io::Result<File> {
     std::os::unix::fs::OpenOptionsExt::mode(File::options().read(true).write(true).create(true).truncate(true), 0o600).open(p)
 }
+/// How many names a file has. Nothing else is asked for: once somebody has seen a file's times, Linux since 6.13 gives the next write
+/// a new one to the nanosecond, and then each flush has to put the inode on disk besides the data, which takes twice as long.
+fn names(f: &File) -> io::Result<u64> {
+    // SAFETY: a plain C struct filled in by the call, which gets an empty name for the file itself.
+    unsafe {
+        let mut s: libc::statx = std::mem::zeroed();
+        if libc::statx(f.as_raw_fd(), c"".as_ptr(), libc::AT_EMPTY_PATH, libc::STATX_NLINK, &mut s) == 0 && s.stx_mask & libc::STATX_NLINK != 0 {
+            return Ok(s.stx_nlink as u64);
+        }
+    }
+    // a kernel or a sandbox that doesn't know the call
+    f.metadata().map(|m| m.nlink())
+}
 /// The slot that a segment's file belongs to, by its name.
 fn slot_of(path: &Path) -> Option<usize> {
     path.file_name()?.to_str()?.strip_suffix(".seg")?.parse().ok()
@@ -1265,7 +1278,7 @@ impl Log {
         let r = run();
         self.flushing.store(0, Relaxed);
         // a folder that is deleted under a running server takes writes until the next start, which finds nothing
-        if active.metadata().is_ok_and(|m| m.nlink() == 0) {
+        if names(&active).is_ok_and(|n| n == 0) {
             self.deleted();
             return at;
         }
@@ -1395,9 +1408,13 @@ impl Log {
                 self.sync();
             }
             let now = waited();
-            if now != had {
+            if now != had
+                && let Some(lacks) = self.lacks_some(now as u64)
+            {
                 had = now;
-                self.cold.store(COLD, Relaxed);
+                if lacks {
+                    self.cold.store(COLD, Relaxed);
+                }
             }
             if second.elapsed().as_secs() > 0 {
                 second = Instant::now();
@@ -1567,6 +1584,41 @@ mod tests {
         let there = file.exists();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(there);
+    }
+    /// A deleted file has no name left, however many it had, while a handle to it stays of use.
+    #[test]
+    fn deleted_files_are_noticed() {
+        let dir = std::env::temp_dir().join(format!("kalkidb-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (one, two) = (dir.join("one"), dir.join("two"));
+        let f = private(&one).unwrap();
+        assert_eq!(names(&f).unwrap(), 1);
+        std::fs::hard_link(&one, &two).unwrap();
+        assert_eq!(names(&f).unwrap(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(names(&f).unwrap(), 0);
+    }
+    /// Only what is missing from memory of the log itself counts, not that the process had to wait for something.
+    #[test]
+    fn missing_data_is_noticed() {
+        let dir = std::env::temp_dir().join(format!("kalkidb-lacks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| {}, |_| {}).unwrap();
+        assert_eq!(log.lacks_some(1), Some(false));
+        let first = log.put(PUT, 1, 1, &[7; 1000]).unwrap().off;
+        (2..2000).for_each(|i| _ = log.put(PUT, 1, i, &[7; 1000]).unwrap());
+        log.sync();
+        assert_eq!(log.lacks_some(1), Some(false));
+        let slot = (first / SEG) as usize;
+        log.forget(slot, &File::open(log.path(slot)).unwrap(), 0, CHUNK);
+        // (some file systems keep it all in memory)
+        let there = in_memory(log.addr(first) as usize, 1);
+        assert_eq!(log.lacks_some(1), Some(!there));
+        let still = log.reading.write().unwrap();
+        assert_eq!(log.lacks_some(1), None);
+        drop(still);
+        drop(log);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
     /// Parts of several logs may be asked for in one go, those below the newest log's mapping too.
     #[test]
