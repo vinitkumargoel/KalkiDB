@@ -750,6 +750,11 @@ impl Ids {
         let next = if self.last < second { self.len() } else { self.len().max(self.low) };
         (next < LIMIT as usize - 1).then(|| self.at(next as i64))
     }
+    /// next_rid() for this document and those that come after it, as long as nothing else happens. None: not one after the other.
+    pub fn next_rids(&mut self) -> Option<impl Fn(usize) -> u32 + use<>> {
+        let (base, len) = (self.base as i64, self.len() as i64);
+        (self.next_rid(None)? == self.at(len)).then_some(move |n| (base + len + n as i64).rem_euclid(LIMIT as i64) as u32)
+    }
     /// Finds places that are unused though `free` doesn't have them. They may have been given up as late as the newest.
     #[cold]
     fn look(&mut self) {

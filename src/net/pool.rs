@@ -52,7 +52,7 @@ impl Job {
     }
     /// Closes the connection instead of running its command.
     fn refuse(self) {
-        self.worker.inbox.lock().unwrap().push(Back { fd: self.fd, sess: self.sess, out: vec![], lsn: 0, close: true, wrote: false, sleeps: None, owes: None, bulky: None, tail: None });
+        self.worker.inbox.lock().unwrap().push_back(Back { fd: self.fd, sess: self.sess, out: vec![], lsn: 0, close: true, wrote: false, sleeps: None, owes: None, bulky: None, tail: None });
         self.worker.ring();
     }
 }
@@ -373,7 +373,7 @@ impl Pool {
             handle(srv, &mut sess, stats, &msg, true, until, &mut out)
         };
         crate::work::since(None);
-        worker.inbox.lock().unwrap().push(Back::of(srv, fd, sess, msg, r, out));
+        worker.inbox.lock().unwrap().push_back(Back::of(srv, fd, sess, msg, r, out));
         worker.ring();
     }
 }
@@ -382,10 +382,19 @@ impl Back {
     pub(super) fn of(srv: &Arc<Server>, fd: usize, sess: Box<Session>, msg: Vec<u8>, r: Outcome, out: Vec<u8>) -> Back {
         let (mut lsn, mut close, mut sleeps, mut owes) = (0, false, None, None);
         match r {
-            Outcome::Done(l) => lsn = l,
-            Outcome::Owes(l, w) => (lsn, owes) = (l, Some(w)),
+            Outcome::Done(l) => {
+                crate::spare::put(msg);
+                lsn = l
+            }
+            Outcome::Owes(l, w) => {
+                crate::spare::put(msg);
+                (lsn, owes) = (l, Some(w))
+            }
             Outcome::Later(until, news) => sleeps = Some(Sleep::new(srv, msg, until, news)),
-            _ => close = true,
+            _ => {
+                crate::spare::put(msg);
+                close = true
+            }
         }
         let wrote = crate::work::has_written();
         lsn = written_up_to(&srv.db.log, wrote, lsn);
