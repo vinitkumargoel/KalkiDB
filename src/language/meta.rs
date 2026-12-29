@@ -1,5 +1,6 @@
 //! What stages know about a document that is not in it, which `$meta` gives: scores.
 use crate::pipeline::agg::{Env, Sink, Stage, Step};
+pub use crate::language::context::{ask, asking, known, knowing, set_known_meta as set_known};
 use crate::types::bson::*;
 use crate::types::collation;
 use crate::base::err::*;
@@ -8,7 +9,7 @@ use crate::language::joint::least_values;
 use crate::language::sort_key::{over_array, sort_value};
 use crate::language::query::{M, Path};
 use crate::base::work::Mem;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 pub const SCORE: u8 = 1;
 pub const DETAILS: u8 = 2;
@@ -32,39 +33,13 @@ const MARK: u8 = 0;
 const FOREIGN: &[u8] = b"foreign";
 
 thread_local! {
-    /// What is known of the document now going through the stages: `{score, scoreDetails}`, or no bytes at all.
+    /// What is known of the document now going through the stages: `{score, scoreDetails}`, or no bytes at all. Stages hand on documents
+    /// alone, and most of them know nothing of this. Only `with` changes it.
     static NOW: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
-    /// What the stages parsed so far tell the next one.
-    static KNOWN: Cell<u8> = const { Cell::new(0) };
-    /// What the parts parsed so far ask for.
-    static ASKED: Cell<u8> = const { Cell::new(0) };
 }
 
 // ---- parsing ----
 
-pub fn known() -> u8 {
-    KNOWN.get()
-}
-pub fn set_known(what: u8) {
-    KNOWN.set(what);
-}
-/// Parses a part whose documents carry only what `what` says.
-pub fn knowing<T>(what: u8, f: impl FnOnce() -> T) -> T {
-    let was = KNOWN.replace(what);
-    let t = f();
-    KNOWN.set(was);
-    t
-}
-/// Gives also what the part it parses asks for.
-pub fn asking<T>(f: impl FnOnce() -> Res<T>) -> Res<(T, u8)> {
-    let was = ASKED.replace(0);
-    let t = f();
-    let asked = ASKED.replace(was);
-    Ok((t?, asked))
-}
-pub fn ask(what: u8) {
-    ASKED.set(ASKED.get() | what);
-}
 fn missing<T>(what: &str) -> Res<T> {
     err(40218, format!("query requires {what} metadata, but it is not available"))
 }
@@ -160,10 +135,14 @@ pub fn now() -> Vec<u8> {
 }
 /// Runs the stages that follow on a document that these things are known of.
 pub fn with<T>(meta: Vec<u8>, f: impl FnOnce() -> T) -> T {
-    let was = NOW.replace(meta);
-    let t = f();
-    NOW.set(was);
-    t
+    struct Back(Vec<u8>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            NOW.set(std::mem::take(&mut self.0));
+        }
+    }
+    let _back = Back(NOW.replace(meta));
+    f()
 }
 /// Writes what is known after the document it belongs to, for a stage that holds documents back.
 pub fn keep(o: &mut Vec<u8>) {

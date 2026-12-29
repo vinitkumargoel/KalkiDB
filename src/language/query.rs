@@ -13,7 +13,6 @@ use crate::regexes::regex::Regex;
 use crate::language::text::Find;
 use crate::language::schema::{self, Schema};
 use crate::base::work;
-use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 

@@ -1,7 +1,8 @@
 //! Aggregation expressions: reading and evaluating them. What the operators do is in the files that `ops` lists.
-use crate::types::build::{EMPTY_ARRAY, array, end_text};
+use crate::types::build::{array, end_text};
 use crate::types::show::json;
 use crate::language::project::USE;
+use crate::language::context::{self, Stored};
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::language::logic::Rel;
@@ -10,11 +11,15 @@ use crate::language::ops::{self, Call, List, Run};
 use crate::types::bson::key_str;
 
 use crate::base::work;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::Arc;
+
+// what is set around reading and evaluating, for those who do either
+pub use crate::language::context::{
+    Named, apart, cluster_time, early, failed, folding, from_store, giving, ignored, now, scoped, set_cluster_time, set_given, set_known, set_now, set_roles, stamp, to_store, trying, within,
+};
 
 #[derive(Debug, Clone)]
 pub enum Ex {
@@ -110,175 +115,6 @@ impl<'a> Ctx<'a> {
     }
 }
 
-thread_local! {
-    static NOW: Cell<i64> = const { Cell::new(0) };
-    /// Is this for $redact, where $$ROOT is another document than $$CURRENT, and which has variables of its own?
-    static APART: Cell<bool> = const { Cell::new(false) };
-    /// Are the values of a command's own variables being read?
-    static EARLY: Cell<bool> = const { Cell::new(false) };
-    /// The time of the replica set when the command began; 0 on a single server.
-    static CLUSTER: Cell<u64> = const { Cell::new(0) };
-    /// Is it an expression for the catalog that is being read?
-    static STORED: Cell<Stored> = const { Cell::new(Stored::No) };
-    /// The roles of the user whose command runs.
-    static ROLES: RefCell<Option<Arc<V<'static>>>> = const { RefCell::new(None) };
-    /// Names of the variables the caller will give values.
-    static GIVEN: RefCell<Vec<(String, Option<V<'static>>)>> = const { RefCell::new(vec![]) };
-    /// The variables of the operators around the expression being read.
-    static SCOPES: RefCell<Vec<Vec<Named>>> = const { RefCell::new(vec![]) };
-    /// The first error in working out a constant part, which counts only once everything is read.
-    static FAULT: RefCell<Fold> = const { RefCell::new(Fold::Off) };
-}
-/// A variable that an operator defines.
-pub struct Named {
-    pub name: String,
-    /// Its value if that is known already. It stands for the variable then.
-    pub value: Option<V<'static>>,
-    pub used: bool,
-}
-enum Fold {
-    Off,
-    /// Never of interest, see `ignored`.
-    Ignore,
-    Fine,
-    Failed(Err),
-}
-#[derive(Clone, Copy, PartialEq)]
-enum Stored {
-    No,
-    /// A client gives it.
-    Given,
-    /// The catalog has it. It was checked when it came there, and nothing in it may keep the server from starting.
-    Read,
-}
-/// Reads expressions that stay in the catalog.
-pub fn to_store<T>(f: impl FnOnce() -> T) -> T {
-    storing(if STORED.get() == Stored::Read { Stored::Read } else { Stored::Given }, f)
-}
-/// Reads expressions that the catalog holds.
-pub fn from_store<T>(f: impl FnOnce() -> T) -> T {
-    storing(Stored::Read, f)
-}
-fn storing<T>(s: Stored, f: impl FnOnce() -> T) -> T {
-    let was = STORED.replace(s);
-    let t = f();
-    STORED.set(was);
-    t
-}
-/// Parses expressions for `run_within`.
-pub fn apart<T>(f: impl FnOnce() -> T) -> T {
-    let was = APART.replace(true);
-    let t = f();
-    APART.set(was);
-    t
-}
-/// Fixes $$CLUSTER_TIME for the command that is starting.
-pub fn set_cluster_time(ts: u64) {
-    CLUSTER.set(ts);
-}
-/// That time, for another thread that works for the command.
-pub fn cluster_time() -> u64 {
-    CLUSTER.get()
-}
-pub fn set_roles(v: Option<Arc<V<'static>>>) {
-    ROLES.set(v);
-}
-/// Says which variables have values in the expressions read from now on.
-pub fn set_given(names: Vec<String>) {
-    GIVEN.set(names.into_iter().map(|n| (n, None)).collect());
-}
-/// The same for variables whose values are known, which take their place.
-pub fn set_known(vars: &[(String, V<'static>)]) {
-    GIVEN.set(vars.iter().map(|(n, v)| (n.clone(), Some(v.clone()))).collect());
-}
-/// Reads expressions that may use these variables too.
-pub fn giving<'x, T>(names: impl IntoIterator<Item = &'x str>, f: impl FnOnce() -> T) -> T {
-    let had = GIVEN.with_borrow_mut(|g| {
-        let n = g.len();
-        g.extend(names.into_iter().map(|n| (n.to_string(), None)));
-        n
-    });
-    let t = f();
-    GIVEN.with_borrow_mut(|g| g.truncate(had));
-    t
-}
-/// Reads an expression in which an operator defines these variables.
-pub fn scoped<T>(names: Vec<String>, f: impl FnOnce() -> T) -> T {
-    within(names.into_iter().map(|name| Named { name, value: None, used: false }).collect(), f).0
-}
-/// The same with what is known about the variables, and learned about them.
-pub fn within<T>(vars: Vec<Named>, f: impl FnOnce() -> T) -> (T, Vec<Named>) {
-    SCOPES.with_borrow_mut(|s| s.push(vars));
-    let t = f();
-    (t, SCOPES.with_borrow_mut(|s| s.pop()).unwrap_or_default())
-}
-/// Reads something that may turn out not to matter: an error in a constant part comes along.
-pub fn trying<T>(f: impl FnOnce() -> Res<T>) -> Res<(T, Option<Err>)> {
-    if FAULT.with_borrow(|f| matches!(f, Fold::Ignore)) {
-        return Ok((f()?, None));
-    }
-    let was = FAULT.replace(Fold::Fine);
-    let t = f();
-    let found = FAULT.replace(was);
-    Ok((t?, if let Fold::Failed(e) = found { Some(e) } else { None }))
-}
-/// Reads expressions, and gives an error in working out their constant parts if nothing else is wrong.
-/// Inside another call of this it is that one's to give.
-pub fn folding<T>(part: &str, f: impl FnOnce() -> Res<T>) -> Res<T> {
-    if FAULT.with_borrow(|f| matches!(f, Fold::Ignore)) {
-        return f();
-    }
-    let was = FAULT.replace(Fold::Fine);
-    let t = f();
-    match (FAULT.replace(was), t) {
-        (Fold::Failed(e), Ok(t)) => {
-            let e = if part.is_empty() { e } else { e.inside(part) };
-            FAULT.with_borrow_mut(|f| match f {
-                Fold::Off => Err(e),
-                Fold::Fine => {
-                    *f = Fold::Failed(e);
-                    Ok(t)
-                }
-                _ => Ok(t),
-            })
-        }
-        (_, t) => t,
-    }
-}
-/// Notes an error in a constant part.
-pub fn failed(e: Err) {
-    FAULT.with_borrow_mut(|f| {
-        if matches!(f, Fold::Fine) {
-            *f = Fold::Failed(e);
-        }
-    });
-}
-/// Reads expressions that may never be worked out, so that an error in a constant part does not matter yet.
-pub fn ignored<T>(f: impl FnOnce() -> T) -> T {
-    let was = FAULT.replace(Fold::Ignore);
-    let t = f();
-    FAULT.set(was);
-    t
-}
-/// Fixes $$NOW for the command that is starting.
-pub fn set_now(ms: i64) {
-    NOW.set(ms);
-    FAULT.set(Fold::Off); // a panic may have left it at something else
-}
-/// The bytes of a timestamp for this moment, each one later than the last.
-pub fn stamp() -> [u8; 8] {
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let new = |last: u64| (last + 1).max((now() as u64 / 1000) << 32 | 1);
-    let order = std::sync::atomic::Ordering::Relaxed;
-    let mut last = LAST.load(order);
-    while let Err(l) = LAST.compare_exchange_weak(last, new(last), order, order) {
-        last = l;
-    }
-    new(last).to_le_bytes()
-}
-pub fn now() -> i64 {
-    NOW.get()
-}
 // ---- reading ----
 
 /// Is this a name with a dollar that cannot be in a path? The fields of a DBRef can.
@@ -324,32 +160,12 @@ fn var_rest(s: &str) -> Res<&str> {
     }
     Ok(s)
 }
-/// A path from a variable of the operators around, if there is one with this name.
-fn place(name: &str, segs: &[Box<[u8]>]) -> Option<Ex> {
-    SCOPES.with_borrow_mut(|s| {
-        s.iter_mut().rev().enumerate().find_map(|(up, v)| {
-            let at = v.iter().rposition(|n| n.name == name)?;
-            if let Some(x) = &v[at].value {
-                return Some(Ex::Const(resolve_v(x.clone(), segs)));
-            }
-            v[at].used = true;
-            Some(Ex::Var(up as u32, at as u32, segs.to_vec()))
-        })
-    })
-}
-/// Reads the values of a command's variables, for which the variables of the system aren't there yet.
-pub fn early<T>(f: impl FnOnce() -> T) -> T {
-    let was = EARLY.replace(true);
-    let t = f();
-    EARLY.set(was);
-    t
-}
 /// Where a path starts that names no variable: in a `CURRENT` around it, or in the document.
 fn current(segs: Vec<Box<[u8]>>) -> Ex {
-    if let Some(x) = place("CURRENT", &segs) {
+    if let Some(x) = context::defined("CURRENT", &segs) {
         return x;
     }
-    match GIVEN.with_borrow(|g| g.iter().rfind(|n| n.0 == "CURRENT").map(|n| n.1.clone())) {
+    match context::given("CURRENT") {
         Some(Some(v)) => Ex::Const(resolve_v(v, &segs)),
         Some(None) => Ex::Path(Some("CURRENT".into()), segs),
         None => Ex::Path(None, segs),
@@ -366,25 +182,25 @@ fn variable(s: &str) -> Res<Ex> {
         Some("") => return err(40353, "FieldPath must not end with a '.'."),
         Some(r) => path_segs(r)?,
     };
-    if let Some(x) = place(name, &segs) {
+    if let Some(x) = context::defined(name, &segs) {
         return Ok(x);
     }
-    let apart = APART.get();
+    let apart = context::is_apart();
     Ok(match name {
         "ROOT" if apart => Ex::Path(Some(name.into()), segs),
         "ROOT" => Ex::Path(None, segs),
         "CURRENT" => current(segs),
-        "NOW" | "CLUSTER_TIME" | "USER_ROLES" if EARLY.get() => return err(51144, format!("Builtin variable '$${name}' is not available")),
+        "NOW" | "CLUSTER_TIME" | "USER_ROLES" if context::is_early() => return err(51144, format!("Builtin variable '$${name}' is not available")),
         "NOW" if segs.is_empty() => Ex::Now,
         "NOW" | "REMOVE" => Ex::Const(V::missing()),
-        "CLUSTER_TIME" if segs.is_empty() && (STORED.get() == Stored::Read || STORED.get() == Stored::Given && CLUSTER.get() > 0) => Ex::ClusterTime,
-        "CLUSTER_TIME" if CLUSTER.get() > 0 || STORED.get() == Stored::Read => Ex::Const(resolve_v(V::new(TS, &CLUSTER.get().to_le_bytes()), &segs)),
+        "CLUSTER_TIME" if segs.is_empty() && (context::stored() == Stored::Read || context::stored() == Stored::Given && cluster_time() > 0) => Ex::ClusterTime,
+        "CLUSTER_TIME" if cluster_time() > 0 || context::stored() == Stored::Read => Ex::Const(resolve_v(V::new(TS, &cluster_time().to_le_bytes()), &segs)),
         "CLUSTER_TIME" => return err(10071200, "system variable $$CLUSTER_TIME is not available in standalone mode"),
-        "USER_ROLES" => Ex::Const(resolve_v(ROLES.with_borrow(|r| r.as_ref().map_or(EMPTY_ARRAY, |r| V::clone(r))), &segs)),
+        "USER_ROLES" => Ex::Const(resolve_v(context::roles(), &segs)),
         "JS_SCOPE" | "IS_MR" => Ex::Meta(if name == "IS_MR" { "$$IS_MR" } else { "$$JS_SCOPE" }),
         "SEARCH_META" => return err(6347902, "Can't access $$SEARCH_META without a $search stage earlier in the pipeline"),
         "DESCEND" | "PRUNE" | "KEEP" if apart => Ex::Const(resolve_v(V::str(&name.to_lowercase()), &segs)),
-        _ => match GIVEN.with_borrow(|g| g.iter().rfind(|n| n.0 == name).map(|n| n.1.clone())) {
+        _ => match context::given(name) {
             Some(Some(v)) => Ex::Const(resolve_v(v, &segs)),
             Some(None) => Ex::Path(Some(name.into()), segs),
             None => return err(17276, format!("Use of undefined variable: {name}")),
@@ -503,7 +319,7 @@ fn resolve<'a>(e: El<'a>, segs: &[Box<[u8]>]) -> V<'a> {
         _ => V::missing(),
     }
 }
-fn resolve_v<'a>(v: V<'a>, segs: &[Box<[u8]>]) -> V<'a> {
+pub fn resolve_v<'a>(v: V<'a>, segs: &[Box<[u8]>]) -> V<'a> {
     match v.b {
         _ if segs.is_empty() => v,
         Bytes::Borrowed(b) => resolve(El { t: v.t, key: b"", v: b }, segs),
@@ -541,27 +357,18 @@ pub fn merge(a: &[u8], b: &[u8]) -> Vec<u8> {
     o
 }
 
-thread_local! {
-    /// The bytes of the constants that a command has worked out so far, and which command that is.
-    static SETTLED: std::cell::Cell<(u64, usize)> = const { std::cell::Cell::new((0, 0)) };
-}
 impl Ex {
     pub fn constant(&self) -> Option<El<'_>> {
         if let Ex::Const(v) = self { Some(v.el()) } else { None }
     }
     /// Works out an expression that needs no document. If that fails it stays as it is, to fail for each document.
     pub fn settled(self) -> Ex {
-        // values that take little to write down can be large: only so much is worked out before a command begins
-        const MANY: usize = 64 << 20;
-        let now = crate::base::work::serial();
-        let (cmd, sum) = SETTLED.get();
-        let sum = if cmd == now { sum } else { 0 };
-        if sum > MANY {
+        if !context::may_settle() {
             return self;
         }
         match self.run(EMPTY) {
             Ok(v) => {
-                SETTLED.set((now, sum + v.b.len()));
+                context::has_settled(v.b.len());
                 Ex::Const(v)
             }
             Err(e) => {
@@ -671,7 +478,7 @@ impl Ex {
             Ex::Compare(Rel::Cmp, a) => V::i32(self.order(a, c)? as i32),
             Ex::Compare(..) | Ex::And(_) | Ex::Or(_) => V::bool(self.test(c)?),
             Ex::Now => V::date(now()),
-            Ex::ClusterTime => V::own(TS, CLUSTER.get().to_le_bytes().to_vec()),
+            Ex::ClusterTime => V::own(TS, cluster_time().to_le_bytes().to_vec()),
             Ex::Meta(name) => crate::language::meta::value(name)?,
             Ex::Js(f) => f.eval(c)?,
             Ex::Obj(f) => {

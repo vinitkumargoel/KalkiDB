@@ -2,22 +2,13 @@
 use crate::types::show;
 use crate::types::bson::key_str;
 use super::*;
+pub use crate::language::context::NO_WHERE;
+use crate::language::context::{no_where, with_where};
 
-thread_local! {
-    /// May the filter being read have a $where? If not, why.
-    static WHERE: Cell<Option<&'static str>> = const { Cell::new(Some(NO_WHERE)) };
-}
 /// How many names a path in a filter may have.
 const MAX_PARTS: usize = 180;
-pub const NO_WHERE: &str = "$where is not allowed in this context";
-fn with_where<T>(why: Option<&'static str>, f: impl FnOnce() -> T) -> T {
-    let old = WHERE.replace(why);
-    let r = f();
-    WHERE.set(old);
-    r
-}
 fn where_of(e: &El) -> Res<Func> {
-    if let Some(why) = WHERE.get() {
+    if let Some(why) = no_where() {
         return bad(why);
     }
     match e.t {

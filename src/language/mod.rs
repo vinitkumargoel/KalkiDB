@@ -3,6 +3,7 @@ pub mod acc_parse;
 pub mod arith;
 pub mod arrays;
 pub mod calculus;
+pub mod context;
 pub mod convert_ops;
 pub mod date_ops;
 pub mod date_slots;
