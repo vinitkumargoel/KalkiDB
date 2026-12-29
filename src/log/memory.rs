@@ -49,6 +49,7 @@ pub fn missed() -> Option<(usize, usize)> {
 }
 /// Has the disk begin with these parts. Hold no lock that says they stay: what is gone meanwhile is passed over.
 pub fn ask(want: &mut Want) {
+    packed::fit(want);
     want.sort_unstable();
     want.dedup_by(|b, a| {
         // a short gap takes less time than another request; no part goes on in the next segment

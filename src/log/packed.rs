@@ -160,6 +160,11 @@ pub fn let_go() {
 pub(super) fn bring(at: usize, n: usize) {
     each(|p| p.blocks(at, n).for_each(|b| p.fill(b)));
 }
+/// Of parts that someone wants at once, the most urgent first, keeps those that fit into its share of the memory for unpacked blocks.
+/// With more than that, the first would be gone again when the last is there, and whoever waits would start over for nothing.
+pub(super) fn fit(want: &mut Vec<(usize, usize)>) {
+    each(|p| p.fit(want, p.share()));
+}
 /// Has it unpacked in the background. False: it is not packed.
 pub(super) fn bring_soon(at: usize, n: usize) -> bool {
     let mut ours = false;
@@ -168,7 +173,11 @@ pub(super) fn bring_soon(at: usize, n: usize) -> bool {
         for b in p.blocks(at, n) {
             ours = true;
             if p.states[b].load(Relaxed) == AWAY {
-                p.queue.lock().unwrap().push_back(b as u32);
+                let mut q = p.queue.lock().unwrap();
+                if q.len() >= p.share() {
+                    break; // it is only advice, and these would push out what others need now
+                }
+                q.push_back(b as u32);
                 any = true;
             }
         }
@@ -230,6 +239,20 @@ impl Packs {
             self.fill(b);
         }
         any
+    }
+    /// So many blocks one reader may ask for at a time.
+    fn share(&self) -> usize {
+        self.most / 8 + 1
+    }
+    /// See above. The first part always stays.
+    pub(super) fn fit(&self, want: &mut Vec<(usize, usize)>, share: usize) {
+        let mut some = std::collections::HashSet::new();
+        let mut fits = |&(at, n): &(usize, usize)| {
+            some.extend(self.blocks(at, n).take(share + 1));
+            some.len() <= share
+        };
+        let n = want.iter().take_while(|w| fits(w)).count();
+        want.truncate(n.max(1));
     }
     /// The packed blocks in a part of the map.
     fn blocks(&self, at: usize, n: usize) -> impl Iterator<Item = usize> + '_ {

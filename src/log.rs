@@ -1706,6 +1706,14 @@ mod tests {
             s.spawn(|| (0..100_000).for_each(|_| assert!(std::hint::black_box(before.data) == doc(7))));
         });
         assert!((0..2).all(|s| log.damage(s).is_none()));
+        // who wants more at once than there is room for gets the first of it, and at least one part
+        let part = |i: usize| (log.addr(((i * 7) % 2000) as u64 * packed::BLOCK + 4096) as usize, 100);
+        let mut want: Vec<(usize, usize)> = (0..400).map(part).collect();
+        log.packs.fit(&mut want, 10);
+        assert_eq!(want, (0..10).map(part).collect::<Vec<_>>());
+        want.insert(0, (log.addr(0) as usize, 1 << 20));
+        log.packs.fit(&mut want, 10);
+        assert_eq!(want.len(), 1);
         drop(log);
         let mut n = 0;
         let log = open(None, &mut n);
