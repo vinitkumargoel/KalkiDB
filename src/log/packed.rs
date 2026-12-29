@@ -370,7 +370,7 @@ pub(super) fn bring_soon(at: usize, n: usize) -> bool {
     ours
 }
 /// The part that gets its marks at once (sys::mark), and is made readable then: as much as one page of page tables is for.
-const CHUNK_BLOCKS: usize = ((2 << 20) / BLOCK) as usize;
+const CHUNK_BLOCKS: usize = if (2 << 20) / (BLOCK as usize) < BLOCKS { (2 << 20) / BLOCK as usize } else { BLOCKS };
 
 impl Packs {
     pub(super) fn new(base: usize, slots: usize) -> Arc<Packs> {

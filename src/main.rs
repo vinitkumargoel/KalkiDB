@@ -175,7 +175,6 @@ mod string;
 mod sum;
 mod sys;
 mod text;
-mod tight;
 mod tls;
 mod tools;
 mod turns;
