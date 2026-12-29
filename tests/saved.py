@@ -244,6 +244,8 @@ def backups_under_load():
     stop.set()
     for t in all: t.join()
     if bad: fail(f"a writer failed: {bad}")
+    # (the writers may all have just begun again with an empty one, and of those nothing is saved)
+    c.t.busy0.insert_many([{"_id": 1000 + i, "a": i % 100, "fill": "f" * 100} for i in range(600)])
     c.close(); s.send_signal(signal.SIGTERM); s.wait(); running.remove(s)
     # and one with nothing going on: its files must be there, and of use
     s, c = start(data, port + 2); running.append(s)

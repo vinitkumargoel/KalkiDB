@@ -18,7 +18,7 @@ use crate::base::sys::{self, FileExt};
 
 pub(super) const TABLES: &[u8; 8] = b"KALKIDX2";
 const START: &[u8; 8] = b"KALKIST1";
-const HEAD: usize = 36;
+const HEAD: usize = 40;
 
 fn head(magic: &[u8; 8], p: &Piece) -> Vec<u8> {
     let mut o = magic.to_vec();
@@ -32,7 +32,7 @@ fn open(path: &Path, magic: &[u8; 8]) -> Option<(Arc<Pages>, Vec<u8>)> {
     let file = File::options().read(true).write(true).open(path).ok()?;
     let mut h = [0; HEAD];
     file.read_exact_at(&mut h, 0).ok()?;
-    if h[..8] != *magic || hash_bytes(3, &h[..28]) != rd64(&h[28..]) {
+    if h[..8] != *magic || hash_bytes(3, &h[..32]) != rd64(&h[32..]) {
         return None;
     }
     let f = Pages::new(file, path);
@@ -375,7 +375,7 @@ pub fn fast(dir: &Path) -> Option<Fast> {
     }
     for _ in 0..n {
         let (id, uuid) = (num(&mut b)?, b.split_off(..16)?.try_into().ok()?);
-        let at = Piece::get(b.split_off(..20)?);
+        let at = Piece::get(b.split_off(..lazy::PIECE)?);
         let part = if at == Piece::default() {
             Some(part(&mut b)?.to_vec())
         } else if sign(dir, id).ok()? == [long(&mut b)?, long(&mut b)?] {
