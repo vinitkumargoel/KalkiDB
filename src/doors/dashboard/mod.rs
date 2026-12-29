@@ -406,7 +406,12 @@ impl Visit {
     }
     /// Has the client sent nothing beyond its request?
     fn quiet(&self) -> bool {
-        self.input.is_empty() && self.sock.set_nonblocking(true).is_ok() && matches!(self.sock.peek(&mut [0]), Err(e) if e.kind() == ErrorKind::WouldBlock) && self.sock.set_nonblocking(false).is_ok()
+        if !self.input.is_empty() || self.sock.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let nothing = matches!(self.sock.peek(&mut [0]), Err(e) if e.kind() == ErrorKind::WouldBlock);
+        // (also when there is something: the answer must not be sent without waiting)
+        self.sock.set_nonblocking(false).is_ok() && nothing
     }
     /// Waits for another request. False: the connection ends here.
     fn rest(&mut self) -> bool {
