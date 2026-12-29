@@ -313,8 +313,8 @@ impl Packs {
                 out.clear();
                 out.resize(BLOCK as usize, 0);
             }
-            self.patches.over(b / BLOCKS, b as u64 % BLOCKS as u64 * BLOCK, out);
             self.look_at(&pack);
+            self.patches.over(b / BLOCKS, b as u64 % BLOCKS as u64 * BLOCK, out);
             self.show(b, out)
         });
         if let Err(e) = r {

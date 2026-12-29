@@ -62,6 +62,8 @@ fn sign(dir: &Path, id: u32) -> io::Result<[u64; 2]> {
 pub struct Tables {
     bytes: u64,
     ids: Ids,
+    /// See Data::patched.
+    patched: HashMap<u32, u64>,
     /// Definition, what flags() said, keys. The last one is that of _ids in their order, if `ordered`.
     idx: Vec<(Vec<u8>, Vec<u8>, Tree)>,
     ordered: bool,
@@ -70,6 +72,11 @@ impl Tables {
     fn write(d: &Data, to: &mut lazy::Out, o: &mut Vec<u8>) -> io::Result<()> {
         o.extend_from_slice(&d.bytes.to_le_bytes());
         d.ids.save(to, o)?;
+        o.extend_from_slice(&(d.patched.len() as u32).to_le_bytes());
+        for (rid, at) in &d.patched {
+            o.extend_from_slice(&rid.to_le_bytes());
+            o.extend_from_slice(&at.to_le_bytes());
+        }
         let by_id = d.by_id.as_deref().filter(|i| i.done());
         for n in [d.ready().count() + by_id.is_some() as usize, by_id.is_some() as usize] {
             o.extend_from_slice(&(n as u32).to_le_bytes());
@@ -83,9 +90,10 @@ impl Tables {
     }
     fn read(from: &Arc<Pages>, b: &mut &[u8]) -> Option<Tables> {
         let (bytes, ids) = (long(b)?, Ids::open(from, b)?);
+        let patched = (0..num(b)?).map(|_| Some((num(b)?, long(b)?))).collect::<Option<_>>()?;
         let (n, ordered) = (num(b)?, num(b)? == 1);
         let idx = (0..n).map(|_| Some((validate(part(b)?).ok()?.to_vec(), validate(part(b)?).ok()?.to_vec(), Tree::open(from, b)?))).collect::<Option<_>>()?;
-        Some(Tables { bytes, ids, idx, ordered })
+        Some(Tables { bytes, ids, patched, idx, ordered })
     }
     /// What a collection with these indexes has. None: these are not the ones that were saved.
     fn into_data(mut self, c: &Coll, defs: &[Def]) -> Option<Data> {
@@ -105,7 +113,7 @@ impl Tables {
         if let Some((_, flags, tree)) = by_id {
             d.by_id = Some(Box::new(super::known(Index { tree, ..Index::new(id_def_of(c)) }, &flags).ok()?));
         }
-        d.ids = self.ids;
+        (d.ids, d.patched) = (self.ids, self.patched);
         Some(d)
     }
     /// How many bytes the file of the tables has of them, and how many are still right.
@@ -228,8 +236,6 @@ fn write(c: &Coll, d: &Data, log: &Log, dir: &Path) -> io::Result<Kept> {
     Ok(Kept { mark: Some(d.changes()), seq: points.last().map_or(0, |p| p.seq), defs, at: Some(Instant::now()), pages: None, tables: Some(at) })
 }
 
-/// A collection, its UUID, where its tables are, and its documents with small changes.
-type Listed = (u32, [u8; 16], Option<Piece>, Vec<(u32, u64)>);
 impl Db {
     /// Leaves everything as the next start wants it. The server stops, and all writes are on disk already.
     pub(super) fn leave(&self) {
@@ -239,17 +245,15 @@ impl Db {
         let all: Vec<Arc<Coll>> = self.catalog().iter().flat_map(|c| c.colls.values().cloned()).collect();
         // for the collections that have no file of their own
         let mut small = vec![];
-        let mut list: Vec<Listed> = vec![];
+        let mut list: Vec<(u32, [u8; 16], Option<Piece>)> = vec![];
         for c in all {
             let d = c.read();
-            // (not with the tables, which stay as they are when only the place of such a change is another)
-            let patched: Vec<(u32, u64)> = d.patched.iter().map(|p| (*p.0, *p.1)).collect();
             let mut k = d.kept.lock().unwrap();
             if quick(d.ids.count, d.bytes, &self.log) || self.log.tight() {
                 let there = k.mark.is_some();
                 drop(k);
                 whole &= !self.log.tight();
-                list.push((c.id, c.uuid, None, patched));
+                list.push((c.id, c.uuid, None));
                 drop(d);
                 if there {
                     self.forget_saved(&c);
@@ -262,7 +266,7 @@ impl Db {
             // (an index of _ids made since is worth it, too)
             let ordered = d.by_id.as_ref().is_some_and(|i| i.done() && k.pages.as_ref().is_none_or(|f| i.tree.same(f)[0] == 0));
             if lag == 0 && same && !ordered && k.tables.is_some() {
-                list.push((c.id, c.uuid, k.tables, patched));
+                list.push((c.id, c.uuid, k.tables));
                 continue;
             }
             if !whole && same && lag <= d.ids.count as u64 / 256 {
@@ -276,7 +280,7 @@ impl Db {
             }
             match write(&c, &d, &self.log, &self.dir) {
                 Ok(new) => {
-                    list.push((c.id, c.uuid, new.tables, patched));
+                    list.push((c.id, c.uuid, new.tables));
                     k = d.kept.lock().unwrap();
                     *k = new;
                 }
@@ -298,7 +302,7 @@ impl Db {
         }
     }
     /// False: something has changed, and there is no such file.
-    fn write_start(&self, to: &Path, small: &[Arc<Coll>], list: &[Listed], written: u64) -> io::Result<bool> {
+    fn write_start(&self, to: &Path, small: &[Arc<Coll>], list: &[(u32, [u8; 16], Option<Piece>)], written: u64) -> io::Result<bool> {
         let new = to.with_extension("new");
         let mut o = lazy::Out::new(sys::private_to_write(&new)?);
         o.raw(&[0; HEAD])?;
@@ -315,7 +319,7 @@ impl Db {
         put_part(&mut b, &self.export_past());
         b.extend_from_slice(&(list.len() as u32).to_le_bytes());
         let mut small = small.iter();
-        for (id, uuid, at, patched) in list {
+        for (id, uuid, at) in list {
             b.extend_from_slice(&id.to_le_bytes());
             b.extend_from_slice(uuid);
             match at {
@@ -329,11 +333,6 @@ impl Db {
                     Tables::write(&small.next().unwrap().read(), &mut o, &mut t)?;
                     put_part(&mut b, &t);
                 }
-            }
-            b.extend_from_slice(&(patched.len() as u32).to_le_bytes());
-            for (rid, off) in patched {
-                b.extend_from_slice(&rid.to_le_bytes());
-                b.extend_from_slice(&off.to_le_bytes());
             }
         }
         let at = o.put(&b)?;
@@ -384,8 +383,7 @@ pub fn fast(dir: &Path) -> Option<Fast> {
         } else {
             return None;
         };
-        let patched = (0..num(&mut b)?).map(|_| Some((num(&mut b)?, long(&mut b)?))).collect::<Option<_>>()?;
-        colls.insert(id, Left { uuid, at, small: part, patched });
+        colls.insert(id, Left { uuid, at, small: part });
     }
     let log = Log::open_known(dir, &mut facts).ok()??;
     Some(Fast { log, sessions, past, colls, from: f })
@@ -395,8 +393,6 @@ pub struct Left {
     uuid: [u8; 16],
     at: Piece,
     small: Option<Vec<u8>>,
-    /// The documents with small changes, and where in the log those are (see log/patch.rs).
-    pub patched: Vec<(u32, u64)>,
 }
 impl Left {
     /// The data of a collection. None: this is not what was saved.

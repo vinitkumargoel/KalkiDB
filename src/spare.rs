@@ -1,4 +1,4 @@
-//! Buffers of large replies, kept for the next ones. The allocator gets memory for each from the system and hands it back, and
+//! Buffers of large messages and replies, kept for the next ones. The allocator gets memory for each from the system and hands it back, and
 //! that the system has to clear all of its pages costs more than filling them.
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::*};
@@ -38,6 +38,20 @@ fn change(o: &mut Vec<u8>, more: usize) {
         // would keep double its size in memory for as long as a slow client takes to read it.
         None => o.reserve_exact(more.max(o.len()) + REST),
     }
+}
+/// Makes room in an empty buffer for a message of `n` bytes: the smallest one kept that has it. True: it is one of these.
+pub fn fit(o: &mut Vec<u8>, n: usize) -> bool {
+    if o.capacity() < n && n > LARGE && o.is_empty() {
+        USED.store(true, Relaxed);
+        let mut k = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = k.iter().rposition(|b| b.capacity() >= n) {
+            *o = k.remove(i);
+            return true;
+        }
+        drop(k);
+        o.reserve_exact(n);
+    }
+    false
 }
 /// Takes a buffer that is no longer needed.
 #[inline]

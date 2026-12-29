@@ -103,7 +103,7 @@ What a 4-core machine with 16 GB does when far more is asked of it than it can d
 - **Long commands take turns** once there are more than two for each core, so short ones beside them wait less. Beside 128 of the worst queries we know, a read by `_id`
   waited 1 to 6 seconds at worst.
 - **Hundreds of sorts whose clients have gone** end at their next look, but can hold up others for 1 to 3 seconds.
-- **While the disk stands still**, a quarter of the open connections wait for it. New ones are answered.
+- **While the disk stands still**, those who write wait for it, and now and then a reader whose command had just begun. With one core some of those who only read wait too, up to a quarter of all connections. New ones are answered.
 - **Change streams that wait** slow each write to what they watch: 0.02 ms for 10 of them, nearly 1 ms for 100, 50 to 100 ms for 1,000.
 - **Updates of many documents go on** when their client has gone, as in MongoDB.
 - **There is no limit on open cursors and sessions.** A million idle sessions cost little, but are only forgotten after 30 minutes.

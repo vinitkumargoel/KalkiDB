@@ -2,8 +2,8 @@
 deletes and index builds against a model, while segments fill up and get cleaned. After each round every document is read by _id, by a
 scan and by each index. Between rounds the server is stopped, killed or loses its power (powercut.c), and what it finds must be
 right; now and then the data also goes through --repairTo, or a backup made beside the writers.
-usage: smallchanges.py <server binary> <powercut.so> <port> [seconds] [seed]      (env ARGS: more options for the server;
-ENDS=stop: only stops in good order, after which the next start takes over what the last one left)
+usage: smallchanges.py <server binary> <powercut.so> <port> [seconds] [seed]      (env ARGS: more options for the server; ENDS=stop: only normal stops; KEYS: documents of each writer, 40.
+With thousands an index is made while the writers go on)
 Build the server with --features tiny-segments: documents of 256 bytes count as large then, and segments are cleaned within seconds."""
 import atexit, os, random, shutil, signal, subprocess, sys, tempfile, threading, time
 import bson, pymongo
@@ -16,10 +16,10 @@ secs, seed = float(sys.argv[4]) if len(sys.argv) > 4 else 50, int(sys.argv[5]) i
 R = random.Random(seed)
 root = tempfile.mkdtemp(prefix="small")
 data, shadow = root + "/data", root + "/shadow"
-stats = dict(rounds=0, ops=0, stops=0, kills=0, power=0, repairs=0, patched=0)
-THREADS, KEYS = 4, 40
+stats = dict(rounds=0, ops=0, stops=0, kills=0, power=0, repairs=0, patched=0, built=0, fast=0)
+THREADS, KEYS = 4, int(os.environ.get("KEYS", 40))
 running = []
-ends = os.environ.get("ENDS", "none stop kill power power").split()
+ends = os.environ.get("ENDS", "none stop stop kill power power").split()
 atexit.register(lambda: [p.kill() for p in running])
 
 def start(where=data):
@@ -57,6 +57,14 @@ def writer(t, c, model, hist, r, stop):
     except pymongo.errors.PyMongoError as e:
         if not down.is_set(): errors.append(repr(e)[:300])
 
+def builder(c, r, stop):
+    """Drops an index and makes it again beside the writers: what they change meanwhile must be in it."""
+    try:
+        while not stop.is_set():
+            f = r.choice(["k", "in.l.n"]); c.t.c.drop_index(f + "_1"); time.sleep(r.uniform(0, .02)); c.t.c.create_index(f); stats["built"] += 1; time.sleep(r.uniform(0, .1))
+    except pymongo.errors.PyMongoError as e:
+        if not down.is_set(): errors.append("index: " + repr(e)[:300])
+
 errors, down = [], threading.Event()
 def same(c, want, what):
     got = {d["_id"]: d for d in c.t.c.find()}; want = {k: v for k, v in want.items() if v is not None}
@@ -77,6 +85,8 @@ c.t.c.create_index("k"); c.t.c.create_index("in.l.n")
 while time.time() < end:
     stats["rounds"] += 1; hists = [[] for _ in range(THREADS)]; before = [dict(m) for m in models]; stop = threading.Event(); down.clear()
     ts = [threading.Thread(target=writer, args=(t, c, models[t], hists[t], random.Random(R.random()), stop)) for t in range(THREADS)]
+    c.t.c.create_index("k"); c.t.c.create_index("in.l.n")  # a kill may have come between drop and build
+    if R.random() < .5: ts.append(threading.Thread(target=builder, args=(c, random.Random(R.random()), stop)))
     [t.start() for t in ts]; time.sleep(R.uniform(.3, 3)); how = R.choice(ends)
     if how in ("none", "stop"): stop.set(); [t.join() for t in ts]
     if errors: sys.exit(f"seed {seed}: {errors[:3]}; {root}")
@@ -84,6 +94,7 @@ while time.time() < end:
     k = c.t.command("serverStatus")["kalkidb"]; stats["resized"] = max(stats.get("resized", 0), k["resizedBytes"]); stats["patched"] += c.t.command("serverStatus").get("kalkidb", {}).get("changedPages", 0) if how == "stop" else 0; stats["packed"] = max(stats.get("packed", 0), c.t.command("serverStatus")["kalkidb"]["segmentsCompressed"])
     down.set(); p.send_signal(signal.SIGTERM if how == "stop" else signal.SIGKILL); p.wait(); stop.set(); [t.join() for t in ts]; c.close()
     stats[{"stop": "stops", "kill": "kills", "power": "power"}[how]] += 1
+    if how == "stop": stats["fast"] += os.path.exists(data + "/start")  # the next start doesn't read the log
     if how == "power": shutil.rmtree(data); shutil.copytree(shadow, data)
     if how != "power" and R.random() < .4:
         shutil.rmtree(root + "/fixed", ignore_errors=True)
@@ -105,5 +116,7 @@ while time.time() < end:
         if not ok: sys.exit(f"seed {seed}: after {how}: thread {t} finds no state it had (least {least} of {len(h)}); {root}")
         models[t] = state
     same(c, {k: v for m in models for k, v in m.items()}, "after " + how)
+    said = [l for l in open(root + "/log", errors="replace") if "is damaged" in l or "panicked" in l]
+    if said: sys.exit(f"seed {seed}, after {how}: the server says {said[0]}; {root}")
 p.terminate(); p.wait(); shutil.rmtree(root)
 print("OK", stats)

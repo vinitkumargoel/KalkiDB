@@ -129,11 +129,11 @@ impl Log {
         let away = self.is_wide() && !in_memory(self.addr(first + from) as usize, 1);
         self.prefetch(first + from, STEP.min(end.saturating_sub(from)) as usize);
         while pos < end && pos - from < STEP {
-            let Some(r) = self.valid(slot, pos, end) else {
+            if !self.intact(first + pos) {
                 self.segs[slot].checked.store(now(), Relaxed); // once is enough to say
                 return Some(first + pos);
-            };
-            pos += r.size;
+            }
+            pos += self.rec(first + pos).size;
         }
         if away && let Ok(f) = File::open(self.path(slot)) {
             let from = from.next_multiple_of(4096);

@@ -14,7 +14,7 @@ use crate::ids::Ids;
 use crate::index::*;
 use crate::spec::Kind;
 use crate::lock::{Lock, Reading, Writing};
-use crate::log::{DEL, Edit, LEAST, LOCAL, Log, NOTE, PATCH, PUT, Patched, Place, RESTORE, Rec, Tells, rec_size, splice};
+use crate::log::{DEL, Edit, Hashed, LEAST, LOCAL, Log, NOTE, PATCH, PUT, Patched, Place, RESTORE, Rec, Tells, rec_size, splice};
 use crate::mvcc::{Extra, HISTORY_READ, WAIT, id_key_of, kept_before, only_id, unique_key};
 use crate::oplog;
 use crate::rebuild;
@@ -726,25 +726,14 @@ impl Fast {
             if !repl && c.name().starts_with(crate::out::TEMP) {
                 return None; // it has to go
             }
-            let mut left = self.colls.remove(&c.id)?;
-            let patched = std::mem::take(&mut left.patched);
-            let d = left.load(&c, &defs, &self.log, dir, &self.from)?;
-            let mut to = c.write();
-            (to.ids, to.idx, to.bytes, to.by_id, to.kept) = (d.ids, d.idx, d.bytes, d.by_id, d.kept);
-            for (rid, p) in patched {
-                let off = to.ids.off(rid)?;
-                if !self.log.is_patch(p) {
-                    return None; // reading everything tells what is wrong
-                }
-                if let Some(doc) = self.log.patch_again(off, p).ok()?? {
-                    if !self.log.has_room(doc.len()) {
-                        return None; // less memory than last time: the usual way writes some of them whole
-                    }
-                    self.log.holds_more(doc.capacity() as i64);
-                    to.grown.insert(rid, doc);
-                }
-                to.patched.insert(rid, p);
+            let left = self.colls.remove(&c.id)?;
+            let mut d = left.load(&c, &defs, &self.log, dir, &self.from)?;
+            if !d.patched.values().all(|p| self.log.is_patch(*p)) {
+                return None; // reading everything tells what is wrong
             }
+            d.patch_again(&self.log, None).ok()??; // (its size is known already)
+            let mut to = c.write();
+            (to.ids, to.patched, to.grown, to.idx, to.bytes, to.by_id, to.kept) = (d.ids, d.patched, d.grown, d.idx, d.bytes, d.by_id, d.kept);
             c.note(&to);
             drop(to);
             cat.colls.insert(c.ns.clone(), Arc::new(c));
@@ -929,29 +918,10 @@ impl Db {
                 let mut d = c.write();
                 (d.ids, d.bytes, _) = seen.remove(&id).unwrap_or_default();
                 d.patched = patches.remove(&id).unwrap_or_default();
-                let (mut grown, mut docs) = (0, HashMap::new());
-                for (rid, p) in d.patched.iter().map(|x| (*x.0, *x.1)).collect::<Vec<_>>() {
-                    let off = d.ids.off(rid).unwrap();
-                    let Some(more) = log.patch_again(off, p)? else {
-                        return Err(io::Error::other(format!("a change to a document of {ns} does not fit the document. {RESTORE}")));
-                    };
-                    if let Some(doc) = more {
-                        grown += doc.len() as i64 - log.rec(off).data.len() as i64;
-                        // there may be less memory than on the machine that wrote it
-                        if !log.has_room(doc.len())
-                            && let Ok(to) = log.keep(PUT, id, rid, &doc)
-                        {
-                            d.ids.moved(rid, to);
-                            d.patched.remove(&rid);
-                            log.dead(off);
-                            log.dead(p);
-                            continue;
-                        }
-                        log.holds_more(doc.capacity() as i64);
-                        docs.insert(rid, doc);
-                    }
-                }
-                (d.bytes, d.grown) = (d.bytes.wrapping_add_signed(grown), docs);
+                let Some(grown) = d.patch_again(&log, Some(id))? else {
+                    return Err(io::Error::other(format!("a change to a document of {ns} does not fit the document. {RESTORE}")));
+                };
+                d.bytes = d.bytes.wrapping_add_signed(grown);
                 drop(d);
                 defs.push((c.clone(), v));
                 cat.colls.insert(ns, c);
@@ -1656,6 +1626,31 @@ impl Data {
             i.uses.fetch_add(1, Relaxed);
         }
         full
+    }
+    /// After a start: brings the documents up to their latest small changes. Returns how much longer that makes them. None: one belongs
+    /// to another document, or there is too little memory. `whole`: then they are written whole instead, for the collection with this number.
+    fn patch_again(&mut self, log: &Log, whole: Option<u32>) -> io::Result<Option<i64>> {
+        let mut more = 0;
+        for (rid, p) in self.patched.iter().map(|x| (*x.0, *x.1)).collect::<Vec<_>>() {
+            let Some(off) = self.ids.off(rid) else { return Ok(None) };
+            let Some(new) = log.patch_again(off, p)? else { return Ok(None) };
+            let Some(doc) = new else { continue };
+            more += doc.len() as i64 - log.rec(off).data.len() as i64;
+            // there may be less memory than on the machine that wrote it
+            if !log.has_room(doc.len()) {
+                let Some(id) = whole else { return Ok(None) };
+                if let Ok(to) = log.keep(PUT, id, rid, &doc) {
+                    self.ids.moved(rid, to);
+                    self.patched.remove(&rid);
+                    log.dead(off);
+                    log.dead(p);
+                    continue;
+                }
+            }
+            log.holds_more(doc.capacity() as i64);
+            self.grown.insert(rid, doc);
+        }
+        Ok(Some(more))
     }
     /// Where the newest version of a record was written. Another version is at another place.
     pub fn version(&self, rid: u32) -> Option<u64> {

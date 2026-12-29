@@ -25,7 +25,6 @@ use super::*;
 pub(super) const PATCHED: u32 = 2;
 /// Smaller documents are written whole. A page of memory for each would be more than they take on the disk.
 pub const LEAST: usize = if cfg!(feature = "tiny-segments") { 256 } else { 4096 };
-const PAGE: u64 = 4096;
 const HEAD: usize = 12;
 /// Ranges with no more than this between them become one.
 const NEAR: u32 = 12;
@@ -57,12 +56,16 @@ pub(super) struct Patches {
     /// The same for the bytes of documents with memory of their own.
     held: AtomicU64,
     room: u64,
+    /// Bytes in a page: 4 KB, or up to 64 KB on some ARM machines. What goes back to showing the file goes by whole pages of the system.
+    page: u64,
 }
 impl Patches {
     pub(super) fn new() -> Patches {
+        let page = sys::page_size();
         Patches {
             slots: Mutex::default(), some: AtomicUsize::new(0), used: AtomicU64::new(0),
-            most: if cfg!(feature = "tiny-segments") { 100 } else { (crate::work::machine() / 32 / PAGE).max(1024) },
+            most: if cfg!(feature = "tiny-segments") { 100 } else { (crate::work::machine() / 32 / page).max(1024) },
+            page,
             held: AtomicU64::new(0),
             room: if cfg!(feature = "tiny-segments") { 2 << 20 } else { (crate::work::machine() / 8).max(16 << 20) },
         }
@@ -164,8 +167,8 @@ impl<'a> Patch<'a> {
         self.ranges.iter().map(|(at, _, b)| (doc + *at as u64, *b)).collect()
     }
     /// The pages of the slot that it changes, given where the document begins there.
-    fn pages(&self, doc: u64) -> BTreeSet<u32> {
-        self.ranges.iter().filter(|r| !r.2.is_empty()).flat_map(|(at, _, b)| ((doc + *at as u64) / PAGE) as u32..=((doc + *at as u64 + b.len() as u64 - 1) / PAGE) as u32).collect()
+    fn pages(&self, doc: u64, page: u64) -> BTreeSet<u32> {
+        self.ranges.iter().filter(|r| !r.2.is_empty()).flat_map(|(at, _, b)| ((doc + *at as u64) / page) as u32..=((doc + *at as u64 + b.len() as u64 - 1) / page) as u32).collect()
     }
 }
 /// The payload that says all of the earlier one and the edits, which are in order and apart. `doc`: the document so far, `len`: how
@@ -261,7 +264,7 @@ impl Log {
             Tells::Others(flags, extras) => {
                 let id = crate::bson::get(now, b"_id").map(|e| crate::mvcc::only_id(&e)).unwrap_or_default();
                 let data = splice::told(&id, now, edits, &new);
-                let mut new = New { kind: PATCH, coll, rid, data: &data, op: Some((extras, Stamp { flags, ..NEVER })) };
+                let mut new = New { kind: PATCH, coll, rid, data: &data, op: Some((extras, Stamp { flags, ..NEVER })), hashed: None };
                 let sum = new.sum();
                 let mut t = self.tail.lock().unwrap();
                 new.stamp(t.next(1)?);
@@ -276,7 +279,7 @@ impl Log {
     /// copy() for a record that tells only what is new in a document, with a patch that fits what this member has.
     pub fn copy_patch(&self, r: &Rec, patch: &[u8]) -> Res<Place> {
         let (data, Some(stamp)) = (splice::with_patch(r.data, patch), r.stamp()) else { return err(1, "a record from another member has no optime") };
-        let new = New { kind: PATCH, coll: r.coll, rid: r.rid, data: &data, op: Some((r.extras(), stamp)) };
+        let new = New { kind: PATCH, coll: r.coll, rid: r.rid, data: &data, op: Some((r.extras(), stamp)), hashed: None };
         let sum = new.sum();
         let mut t = self.tail.lock().unwrap();
         self.follows(&t, &stamp, false)?;
@@ -305,12 +308,12 @@ impl Log {
             if !moved && !self.has_room(now.len()) {
                 return Ok(None);
             }
-            let new = New { kind: PATCH, coll, rid, data: &new, op: None };
+            let new = New { kind: PATCH, coll, rid, data: &new, op: None, hashed: None };
             let sum = new.sum();
             return self.put_patch(&mut self.tail.lock().unwrap(), &new, sum).map(|p| Some(Patched::Elsewhere(p)));
         }
         let old = was.and_then(|p| Patch::read(self.rec(p).patch()));
-        let (pages, had) = (this.pages(doc), old.as_ref().map(|p| p.pages(doc)).unwrap_or_default());
+        let (pages, had) = (this.pages(doc, self.patches.page), old.as_ref().map(|p| p.pages(doc, self.patches.page)).unwrap_or_default());
         let more = pages.difference(&had).count() as u64;
         if more > 0 && self.patches.used.load(Relaxed) + more > self.patches.most {
             return Ok(None);
@@ -336,7 +339,7 @@ impl Log {
                 return Ok(None);
             }
         }
-        let rec = New { kind: PATCH, coll, rid, data: &new, op: None };
+        let rec = New { kind: PATCH, coll, rid, data: &new, op: None, hashed: None };
         let at = self.put_patch(&mut t, &rec, rec.sum());
         drop(t);
         let own = slots.entry(slot).or_default();
@@ -377,7 +380,7 @@ impl Log {
     }
     /// keep() for a patch that is still in use.
     pub fn keep_patch(&self, coll: u32, rid: u32, data: &[u8]) -> Res<u64> {
-        let new = New { kind: PATCH, coll, rid, data, op: None };
+        let new = New { kind: PATCH, coll, rid, data, op: None, hashed: None };
         let sum = new.sum();
         let mut t = self.tail.lock().unwrap();
         t.patching = true;
@@ -412,7 +415,7 @@ impl Log {
             self.patches.some.fetch_add(1, Release);
         }
         let own = slots.entry(slot).or_default();
-        self.patches.take_pages(own, this.pages(doc).iter());
+        self.patches.take_pages(own, this.pages(doc, self.patches.page).iter());
         own.put(doc, &this);
         self.show_new(slots, slot, packed, &this.places(doc));
         Ok(Some(None))
@@ -426,10 +429,11 @@ impl Log {
         let mut slots = self.patches.slots.lock().unwrap();
         let Some(own) = slots.get_mut(&slot) else { return };
         own.take(doc, &this);
-        self.give_up_pages(slot, own, this.pages(doc).iter());
+        self.give_up_pages(slot, own, this.pages(doc, self.patches.page).iter());
     }
     /// Pages of the slot that one patched document less has changes in.
     fn give_up_pages<'p>(&self, slot: usize, own: &mut Own, pages: impl Iterator<Item = &'p u32>) {
+        let page = self.patches.page;
         // (what push() is yet to map from the file is still memory that has nothing behind it)
         let shown = self.segs[slot].shown.load(Acquire) && !self.packs.is_packed(slot);
         for p in pages {
@@ -441,7 +445,7 @@ impl Log {
                 if shown {
                     // SAFETY: a page of a private mapping of a file, which comes back as the file has it. No other document that
                     // is in use has changes there.
-                    unsafe { sys::disown(self.addr(slot as u64 * SEG + *p as u64 * PAGE), PAGE as usize) };
+                    unsafe { sys::disown(self.addr(slot as u64 * SEG + *p as u64 * page), page as usize) };
                 }
             }
         }
@@ -506,7 +510,8 @@ impl Log {
         }
         let slots = self.patches.slots.lock().unwrap();
         let Some(own) = slots.get(&slot) else { return Ok(false) };
-        let mine: Vec<u64> = own.pages.keys().map(|p| *p as u64 * PAGE).filter(|p| (from..to).contains(p)).collect();
+        let page = self.patches.page;
+        let mine: Vec<u64> = own.pages.keys().map(|p| *p as u64 * page).filter(|p| (from..to).contains(p)).collect();
         if mine.is_empty() {
             return self.own_pages(slot, file, from, to).map(|_| true);
         }
@@ -515,7 +520,7 @@ impl Log {
         let write = |new: *mut u8| {
             for p in mine {
                 // SAFETY: both are pages of maps of ours, and `slots` is locked, so nobody writes to them.
-                unsafe { std::ptr::copy_nonoverlapping(self.addr(slot as u64 * SEG + p), new.add((p - from) as usize), PAGE as usize) };
+                unsafe { std::ptr::copy_nonoverlapping(self.addr(slot as u64 * SEG + p), new.add((p - from) as usize), page as usize) };
             }
         };
         // SAFETY: a part of our reservation, which shows the same bytes then.
