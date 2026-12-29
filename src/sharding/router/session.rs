@@ -1,6 +1,5 @@
 //! What a command that came to a router says of its session and of how it reads, for all that it has the shards do.
 use crate::commands::cmd::Cx;
-use crate::sharding::mesh;
 use crate::types::bson::*;
 use std::cell::RefCell;
 
@@ -18,9 +17,9 @@ pub(super) fn keep_options(cx: &Cx) {
                 let at = opt_str(e.v, "level") == Some("snapshot") && get(e.v, b"atClusterTime").is_none() && get(cx.body, b"autocommit").is_none();
                 let d = o.begin_el(DOC, b"readConcern");
                 iter(e.v).filter(|x| !(at && x.key == b"afterClusterTime")).for_each(|x| o.el(&x));
-                if at && mesh::now().is_ok_and(|t| t > 0) {
+                if at && cx.srv.cluster().time().is_ok_and(|t| t > 0) {
                     // the same moment on all shards
-                    o.raw(TS, b"atClusterTime", &mesh::clock().to_le_bytes());
+                    o.raw(TS, b"atClusterTime", &cx.srv.cluster().clock().now().to_le_bytes());
                 }
                 o.end(d);
             }
@@ -47,11 +46,6 @@ pub fn moment() -> Option<u64> {
 pub fn set_options(o: Vec<u8>) {
     OPTIONS.set(o);
 }
-pub fn put_common(o: &mut Vec<u8>, db: &str) {
-    mesh::put_clock(o);
-    o.str("$db", db);
-}
-
 pub fn options_of(k: &str) -> Option<Vec<u8>> {
     OPTIONS.with_borrow(|v| elements(v).find(|e| e.key == k.as_bytes()).map(|e| e.v.to_vec()))
 }

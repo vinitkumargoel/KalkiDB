@@ -18,9 +18,9 @@ mod search;
 mod send;
 mod session;
 mod write;
-pub use merge::{Merge, chores, let_go};
+pub use merge::{Merge, chores};
 pub use send::{again, at_first, command, know_shards, pass_on, rule_of, send_all, shard_key};
-pub use session::{moment, options, options_of, put_common, resume};
+pub use session::{moment, options, options_of, resume};
 pub use pipeline::other;
 pub use write::{Act, write};
 use send::R;
@@ -84,7 +84,7 @@ pub fn run(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
     cx.hears()?;
     across::enter(cx)?;
     let ends = matches!(cx.name, "commitTransaction" | "abortTransaction");
-    let r = if ends { across::end(cx, cx.srv.mesh.as_ref().unwrap(), o) } else { go(cx, local, o) };
+    let r = if ends { across::end(cx, cx.srv.cluster(), o) } else { go(cx, local, o) };
     if r.is_ok() && get(cx.body, b"autocommit").is_some() {
         across::put_token(o);
     }
@@ -120,7 +120,7 @@ fn go(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
     }
 }
 fn far_off(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
-    let mut r = R { m: cx.srv.mesh.as_ref().unwrap(), cx };
+    let mut r = R { m: cx.srv.cluster(), cx };
     match r.cx.name {
         "find" => r.find(local, o),
         "count" => r.count(o),

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 pub(super) fn be_shard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let (Some(name), Some(config)) = (cx.arg.as_str(), opt_str(cx.body, "config")) else { return bad("_beShard needs a name and the config servers") };
-    let m = cx.srv.mesh.as_ref().unwrap();
+    let m = cx.srv.cluster();
     if let Ok(n) = m.shard.name(cx.srv)
         && n != name
     {
@@ -34,7 +34,7 @@ pub(super) fn block(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(NOT_PRIMARY, "not primary");
     }
     let reads = opt_bool(cx.body, "reads", false);
-    let slot = cx.srv.mesh.as_ref().unwrap().shard.slot(ns);
+    let slot = cx.srv.cluster().shard.slot(ns);
     let end = Instant::now() + Duration::from_millis(opt_int(cx.body, "most", 5000) as u64);
     let mut s = slot.st.lock().unwrap();
     if opt_bool(cx.body, "tell", false) {
@@ -85,7 +85,7 @@ pub(super) fn unblock(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             })),
         )?;
     }
-    let shard = &cx.srv.mesh.as_ref().unwrap().shard;
+    let shard = &cx.srv.cluster().shard;
     shard.renew(ns);
     let slot = shard.slot(ns);
     let mut s = slot.st.lock().unwrap();
@@ -99,7 +99,7 @@ pub(super) fn unblock(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 }
 
 pub(super) fn sharding_state(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let m = cx.srv.mesh.as_ref().unwrap();
+    let m = cx.srv.cluster();
     let n = m.shard.name(cx.srv);
     o.bool("enabled", n.is_ok());
     if let Ok(n) = n {

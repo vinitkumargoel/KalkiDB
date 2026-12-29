@@ -4,18 +4,21 @@ use crate::base::cluster_part::{Part, be};
 use crate::base::err::*;
 use crate::commands::cmd::Server;
 use crate::sharding::route::Route;
+use crate::storage::store::Db;
+use crate::types::bson::*;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 
 mod answer;
 mod choice;
 mod clock;
+mod common;
 mod set;
 pub use answer::{batch, deposed, good, listing, lost, no_write_error, stmt_error};
 pub use choice::{Choice, Want};
-pub use clock::{clock, hear, listen, now, put_clock, put_times};
+pub use clock::{Clock, listen};
+pub use common::{Common, GivenUp};
 pub use set::{OWN, PATIENCE, Sent, Set, put_left};
-
 
 static SRV: OnceLock<Arc<Server>> = OnceLock::new();
 /// This server, for those who are not given it. Only a server of a sharded cluster is known here.
@@ -23,12 +26,20 @@ pub fn srv() -> Option<&'static Server> {
     SRV.get().map(|s| &**s)
 }
 pub fn meet(s: &Arc<Server>) {
+    let _ = s.cluster().common.server.set(Arc::downgrade(s));
     let _ = SRV.set(s.clone());
+}
+impl Server {
+    /// What it knows about its cluster. Only for what runs nowhere else.
+    pub fn cluster(&self) -> &Mesh {
+        self.mesh.as_ref().expect("not in a sharded cluster")
+    }
 }
 
 /// What a member of a sharded cluster knows about it.
 pub struct Mesh {
     pub part: Part,
+    common: Arc<Common>,
     /// Where the config servers are, once that is known: a shard learns it when it is added.
     config: RwLock<Option<Arc<Set>>>,
     sets: RwLock<HashMap<String, Arc<Set>>>,
@@ -36,11 +47,49 @@ pub struct Mesh {
     pub routes: RwLock<HashMap<String, Arc<Route>>>,
     pub shard: crate::sharding::shard::Shard,
     pub txns: crate::sharding::across::Txns,
+    /// What the config servers are changing.
+    pub holds: crate::sharding::cluster::Holds,
 }
 impl Mesh {
-    pub fn new(part: Part, config: Option<Set>) -> Mesh {
+    /// `config`: where the config servers are.
+    pub fn new(part: Part, config: Option<&str>, db: &Arc<Db>) -> Res<Mesh> {
         be(part);
-        Mesh { part, config: RwLock::new(config.map(Arc::new)), sets: RwLock::default(), routes: RwLock::default(), shard: Default::default(), txns: Default::default() }
+        let common = Common::new(if part == Part::Router { Clock::Own(Default::default()) } else { Clock::Log(db.clone()) });
+        let config = config.map(|at| Set::new("config", at, &common).map(Arc::new)).transpose()?;
+        Ok(Mesh { part, common, config: RwLock::new(config), sets: RwLock::default(), routes: RwLock::default(), shard: Default::default(), txns: Default::default(), holds: Default::default() })
+    }
+    pub fn clock(&self) -> &Clock {
+        &self.common.clock
+    }
+    /// The cluster time, which must not be long past. A router that has just started asks for it.
+    pub fn time(&self) -> Res<u64> {
+        if self.clock().now() == 0 {
+            self.config()?.ask(
+                &doc(|o| {
+                    o.i32("ping", 1);
+                    o.str("$db", "admin");
+                }),
+                PATIENCE,
+            )?;
+        }
+        Ok(self.clock().now())
+    }
+    /// The end of a command that goes to another server.
+    pub fn put_common(&self, o: &mut Vec<u8>, db: &str) {
+        self.clock().put(o);
+        o.str("$db", db);
+    }
+    /// The server itself, for a thread that may outlive the command that starts it.
+    pub fn server(&self) -> Option<Arc<Server>> {
+        self.common.server.get()?.upgrade()
+    }
+    /// The cursors that have been given up since the last time.
+    pub fn given_up(&self) -> Vec<GivenUp> {
+        std::mem::take(&mut self.common.given_up.lock().unwrap())
+    }
+    /// A set that is not, or not yet, one of the cluster's.
+    pub fn another(&self, id: &str, at: &str) -> Res<Arc<Set>> {
+        Set::new(id, at, &self.common).map(Arc::new)
     }
     pub fn config(&self) -> Res<Arc<Set>> {
         self.config.read().unwrap().clone().map_or_else(|| err(NOT_YET_INITIALIZED, "this server has not been added to a sharded cluster yet"), Ok)
@@ -49,7 +98,7 @@ impl Mesh {
         let mut c = self.config.write().unwrap();
         match &*c {
             Some(c) => c.merge(at),
-            None => *c = Some(Arc::new(Set::new("config", at)?)),
+            None => *c = Some(self.another("config", at)?),
         }
         Ok(())
     }
@@ -65,7 +114,7 @@ impl Mesh {
         s.retain(|k, _| shards.iter().any(|x| x.0 == *k));
         for (id, at) in shards {
             if !s.get(id).is_some_and(|x| at.starts_with(&format!("{}/", x.name))) {
-                s.insert(id.clone(), Arc::new(Set::new(id, at)?));
+                s.insert(id.clone(), self.another(id, at)?);
             }
         }
         Ok(())

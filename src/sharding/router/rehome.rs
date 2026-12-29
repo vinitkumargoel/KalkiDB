@@ -7,7 +7,7 @@ use crate::sharding::mesh::{self, Mesh};
 use crate::sharding::shard::put_majority;
 use crate::types::bson::*;
 use super::send::{route, start};
-use super::session::{options, put_common, set_options};
+use super::session::{options, set_options};
 use super::{LONG, run};
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,7 @@ pub(super) fn re_home(cx: &mut Cx, m: &Mesh, ns: &str, stmt: Option<i32>, name: 
                 iter(cx.body).filter(|e| matches!(e.key, b"lsid" | b"txnNumber" | b"autocommit" | b"startTransaction" | b"comment" | b"bypassDocumentValidation")).for_each(|e| o.el(&e));
                 more(o);
                 r.stamp(o);
-                put_common(o, db);
+                m.put_common(o, db);
             });
             let d = start(m, to, &b, &[(list, d)], false)?.answer(LONG).and_then(mesh::good)?;
             mesh::no_write_error(d.clone()).map(|_| d)

@@ -60,7 +60,7 @@ pub(super) fn split(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let ns = cx.arg.as_str().unwrap_or("");
     check_ns(ns)?;
     let boss = Boss::new(cx.srv)?;
-    let _one = Hold::new(ns)?;
+    let _one = Hold::new(cx.srv, ns)?;
     let t = boss.sharded(ns)?;
     let (c, mid) = match get(cx.body, b"middle") {
         Some(m) if m.t == DOC => {
@@ -174,7 +174,7 @@ pub(super) fn merge(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let ns = cx.arg.as_str().unwrap_or("");
     check_ns(ns)?;
     let boss = Boss::new(cx.srv)?;
-    let _one = Hold::new(ns)?;
+    let _one = Hold::new(cx.srv, ns)?;
     let t = boss.sharded(ns)?;
     let v: Vec<El> = get(cx.body, b"bounds").iter().flat_map(|a| a.items()).collect();
     if v.len() != 2 {
@@ -231,7 +231,7 @@ pub(super) fn move_chunk(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     check_ns(ns)?;
     let start = Instant::now();
     let boss = Boss::new(cx.srv)?;
-    let one = Hold::new(ns)?;
+    let one = Hold::new(cx.srv, ns)?;
     let t = boss.sharded(ns)?;
     let to = opt_str(cx.body, if cx.name == "moveRange" { "toShard" } else { "to" });
     let Some(to) = to else { return err(IDL_FAILED_TO_PARSE, format!("BSON field '{}.to' is missing but a required field", cx.name)) };

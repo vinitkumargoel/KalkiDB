@@ -1027,7 +1027,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         }
     }
     if part == Part::Router {
-        mesh::put_times(o);
+        srv.cluster().clock().put_times(o);
     }
     if gone {
         cx.lsn = 0; // it cannot have written anything, and the reply says so
@@ -1279,13 +1279,13 @@ impl<'a> Cx<'a> {
     /// Takes over the newest cluster time that the client knows of.
     pub fn hears(&self) -> Res<()> {
         if let Some(t) = get(self.body, b"$clusterTime").filter(|e| e.t == DOC).and_then(|e| get(e.v, b"clusterTime")).filter(|e| e.t == TS).map(|e| rd64(e.v))
-            && t > if router::on() { mesh::clock() } else { self.srv.db.log.clock() }
+            && t > if router::on() { self.srv.cluster().clock().now() } else { self.srv.db.log.clock() }
         {
             // a time far ahead would leave no room for optimes
             if (t >> 32) as i64 > clock::now_ms() / 1000 + 365 * 86400 {
                 return err(CLUSTER_TIME_FAILS_RATE_LIMITER, format!("New $clusterTime, {}, is too far from this node's wall clock time, {}.", t >> 32, clock::now_ms() / 1000));
             }
-            if router::on() { mesh::hear(t) } else { self.srv.db.log.advance(t) }
+            if router::on() { self.srv.cluster().clock().hear(t) } else { self.srv.db.log.advance(t) }
         }
         Ok(())
     }

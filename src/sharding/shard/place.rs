@@ -150,7 +150,7 @@ pub fn all_here(ns: &str) -> Res<()> {
         return Ok(());
     }
     let srv = mesh::srv().unwrap();
-    let m = srv.mesh.as_ref().unwrap();
+    let m = srv.cluster();
     let me = m.shard.name(srv)?;
     let r = m.shard.known(srv, ns)?;
     if r.table.is_none() && r.home.as_ref().is_none_or(|h| h.primary == me) { Ok(()) } else { err(COMMAND_ON_SHARDED_VIEW_NOT_SUPPORTED_ON_MONGOD, format!("{ns} is not all on this shard")) }
@@ -227,7 +227,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
     if let Some(r) = get(b, b"_range").filter(|e| e.t == DOC) {
         let k = Key::parse(opt_doc(r.v, "key"));
         let all = get(r.v, b"ranges").iter().flat_map(|a| a.items()).map(|x| (k.bound(opt_doc(x.v, "min")), k.bound(opt_doc(x.v, "max")))).collect();
-        let m = &cx.srv.mesh.as_ref().unwrap().shard;
+        let m = &cx.srv.cluster().shard;
         let own = if opt_bool(r.v, "own", false) && m.mixed(cx.srv, &ns)? {
             // what came here last may not have been noticed yet, so what is known will not do
             Some(Box::new(Piece::Own(Arc::new(m.ask(cx.srv, &ns, None, Ends::Nothing)?.0), m.name(cx.srv)?, None)))
@@ -245,7 +245,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
         return Ok(());
     }
     let srv = cx.srv;
-    let m = srv.mesh.as_ref().unwrap();
+    let m = srv.cluster();
     let me = m.shard.name(srv)?;
     let writes = session::writes(cx.name) && (cx.name != "aggregate" || state::puts_out(b));
     let primary = srv.db.log.can_write();

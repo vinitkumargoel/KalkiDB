@@ -143,7 +143,7 @@ pub struct Options {
     key_file: bool,
     pub part: Part,
     /// The config servers of a router's cluster.
-    pub config: Option<mesh::Set>,
+    pub config: Option<String>,
     /// None without --backupTo.
     pub backup: Option<archive::Plan>,
     /// The names of all options that were given.
@@ -243,7 +243,9 @@ impl Options {
             "--configsvr" => self.be(Part::Config),
             "--configdb" => {
                 self.be(Part::Router);
-                self.config = Some(mesh::Set::new("config", &val()).unwrap_or_else(|e| quit(format!("--configdb {}", e.msg))));
+                let at = val();
+                mesh::Set::read(&at).unwrap_or_else(|e| quit(format!("--configdb {}", e.msg)));
+                self.config = Some(at);
             }
             "--keyFile" => {
                 auth::read_key(&val()).unwrap_or_else(|e| quit(e));

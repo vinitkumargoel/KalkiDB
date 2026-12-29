@@ -111,54 +111,56 @@ pub fn theirs(name: &str) -> bool {
 // ---- one change at a time ----
 
 /// What is held, and by how many that share it. 0: by one alone.
-static BUSY: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
-static IDLE: Condvar = Condvar::new();
+#[derive(Default)]
+pub struct Holds {
+    busy: Mutex<HashMap<String, usize>>,
+    idle: Condvar,
+}
 /// The right to change a namespace.
-pub struct Hold(String);
-impl Hold {
+pub struct Hold<'a>(&'a Holds, String);
+impl<'a> Hold<'a> {
     /// What was decided about the namespace before has been carried out by then: until that, a shard may have the old
     /// collection under the name, and a copy of that would lose what the others have.
-    pub fn new(ns: &str) -> Res<Hold> {
-        let one = Hold::get(ns, false)?;
-        finish(|d| waits_for(d, ns) || !ns.contains('.') && opt_str(d, "ns").is_some_and(|n| n.split('.').next() == Some(ns)))?;
+    pub fn new(srv: &'a Server, ns: &str) -> Res<Hold<'a>> {
+        let one = Hold::get(srv, ns, false)?;
+        finish(srv, |d| waits_for(d, ns) || !ns.contains('.') && opt_str(d, "ns").is_some_and(|n| n.split('.').next() == Some(ns)))?;
         Ok(one)
     }
     /// Keeps a database where it is while one of its collections changes. Others may do the same. Comes before the hold on
     /// the collection.
-    pub fn share(ns: &str) -> Res<Hold> {
+    pub fn share(srv: &'a Server, ns: &str) -> Res<Hold<'a>> {
         let db = ns.split('.').next().unwrap();
-        let one = Hold::get(db, true)?;
-        finish(|d| waits_for(d, db))?;
+        let one = Hold::get(srv, db, true)?;
+        finish(srv, |d| waits_for(d, db))?;
         Ok(one)
     }
-    fn get(ns: &str, share: bool) -> Res<Hold> {
-        let mut b = BUSY.lock().unwrap();
+    fn get(srv: &'a Server, ns: &str, share: bool) -> Res<Hold<'a>> {
+        let holds = &srv.cluster().holds;
+        let mut all = holds.busy.lock().unwrap();
         loop {
-            let all = b.get_or_insert_default();
             match all.get_mut(ns) {
                 None => _ = all.insert(ns.into(), share as usize),
                 Some(n) if share && *n > 0 => *n += 1,
                 Some(_) => {
-                    drop(IDLE.wait_timeout(b, Duration::from_millis(50)).unwrap());
+                    drop(holds.idle.wait_timeout(all, Duration::from_millis(50)).unwrap());
                     work::look()?;
-                    b = BUSY.lock().unwrap();
+                    all = holds.busy.lock().unwrap();
                     continue;
                 }
             }
-            return Ok(Hold(ns.into()));
+            return Ok(Hold(holds, ns.into()));
         }
     }
 }
-impl Drop for Hold {
+impl Drop for Hold<'_> {
     fn drop(&mut self) {
-        let mut b = BUSY.lock().unwrap_or_else(|e| e.into_inner());
-        let all = b.get_or_insert_default();
-        match all.get_mut(&self.0) {
+        let mut all = self.0.busy.lock().unwrap_or_else(|e| e.into_inner());
+        match all.get_mut(&self.1) {
             Some(n) if *n > 1 => *n -= 1,
-            _ => _ = all.remove(&self.0),
+            _ => _ = all.remove(&self.1),
         }
-        drop(b);
-        IDLE.notify_all();
+        drop(all);
+        self.0.idle.notify_all();
     }
 }
 
@@ -166,8 +168,7 @@ fn waits_for(d: &[u8], ns: &str) -> bool {
     get(d, b"wait").iter().flat_map(|a| a.items()).any(|e| e.as_str() == Some(ns))
 }
 /// Carries out what has been decided, as far as it is still to be done.
-fn finish(which: impl Fn(&[u8]) -> bool) -> Res<()> {
-    let srv = mesh::srv().unwrap();
+fn finish(srv: &Server, which: impl Fn(&[u8]) -> bool) -> Res<()> {
     for d in rows(srv, "ddl", EMPTY)?.iter().filter(|d| which(d)) {
         carry_out(&Boss::new(srv)?, d)?;
     }
@@ -222,7 +223,7 @@ fn now_ts(srv: &Server) -> u64 {
 
 /// The primary of the config servers at work.
 pub struct Boss<'a> {
-    srv: &'a Server,
+    pub srv: &'a Server,
     m: &'a Mesh,
     own: Arc<Set>,
 }
@@ -231,7 +232,7 @@ impl<'a> Boss<'a> {
         if !srv.db.log.can_write() {
             return err(NOT_PRIMARY, "not primary");
         }
-        let b = Boss { srv, m: srv.mesh.as_ref().unwrap(), own: shard::own_set(srv)? };
+        let b = Boss { srv, m: srv.cluster(), own: shard::own_set(srv)? };
         b.m.learn(&b.shards()?)?;
         Ok(b)
     }
@@ -715,9 +716,9 @@ pub fn run(srv: &Arc<Server>) {
             let names: Vec<String> = get(&d, b"wait").iter().flat_map(|a| a.items()).filter_map(|e| e.as_str().map(str::to_string)).chain(opt_str(&d, "ns").map(str::to_string)).collect();
             {
                 // whoever decided it may be at it; a copy bears the name of what it is a copy of
-                let b = BUSY.lock().unwrap();
+                let all = srv.cluster().holds.busy.lock().unwrap();
                 let own = opt_str(&d, "ns").and_then(|n| n.split_once(".system.resharding.")).map(|x| format!("{}.", x.0));
-                if b.as_ref().is_some_and(|b| b.keys().any(|h| names.contains(h) || own.as_ref().is_some_and(|o| h.starts_with(o)))) {
+                if all.keys().any(|h| names.contains(h) || own.as_ref().is_some_and(|o| h.starts_with(o))) {
                     continue;
                 }
             }

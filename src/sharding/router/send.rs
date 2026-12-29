@@ -8,7 +8,7 @@ use crate::sharding::route::Route;
 use crate::sharding::shard::{put_majority, shards_in};
 use crate::types::bson::*;
 use crate::types::collation;
-use super::session::{moment, options, options_of, put_common, set_options};
+use super::session::{moment, options, options_of, set_options};
 use super::{LONG, go};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -127,7 +127,7 @@ impl<'a> R<'a, '_> {
             copy(o, self.cx.body, without);
             f(o);
             r.stamp(o);
-            put_common(o, self.cx.db);
+            self.m.put_common(o, self.cx.db);
         })
     }
     /// Sends commands to several shards at once and gives their answers, in the same order.
@@ -170,15 +170,15 @@ fn start_at(c: Choice, shard: &str, body: &[u8], seqs: &[(&str, &[u8])]) -> Res<
 }
 /// The shard key of a collection.
 pub fn shard_key(ns: &str) -> Res<Option<Vec<u8>>> {
-    Ok(route(mesh::srv().unwrap().mesh.as_ref().unwrap(), ns)?.sharded().map(|t| t.key.doc.clone()))
+    Ok(route(mesh::srv().unwrap().cluster(), ns)?.sharded().map(|t| t.key.doc.clone()))
 }
 /// The collation of a sharded collection. None: it is not sharded.
 pub fn rule_of(ns: &str) -> Res<Option<collation::Rule>> {
-    Ok(route(mesh::srv().unwrap().mesh.as_ref().unwrap(), ns)?.sharded().map(|t| t.rule))
+    Ok(route(mesh::srv().unwrap().cluster(), ns)?.sharded().map(|t| t.rule))
 }
 /// Runs a command at one of the shards that have a collection, for what need not be exact.
 pub fn at_first(ns: &str, body: &[u8]) -> Res<Vec<u8>> {
-    let m = mesh::srv().unwrap().mesh.as_ref().unwrap();
+    let m = mesh::srv().unwrap().cluster();
     let r = route(m, ns)?;
     m.set(r.table.as_ref().map_or(r.seat(), |t| t.owners()[0]))?.ask(body, LONG)
 }

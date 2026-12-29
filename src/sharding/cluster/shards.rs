@@ -9,7 +9,6 @@ use crate::types::bson::*;
 use crate::types::show::json;
 use super::collections::usable;
 use super::{Boss, Hold, SHORT, alter, now_ts, rows, set, shard_doc, unset, with_id};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 // ---- shards ----
@@ -17,13 +16,13 @@ use std::time::{Duration, Instant};
 pub(super) fn add_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let Some(at) = cx.arg.as_str() else { return err(TYPE, format!("BSON field 'addShard.addShard' is the wrong type '{}', expected type 'string'", type_name(cx.arg.t))) };
     let boss = Boss::new(cx.srv)?;
-    let _one = Hold::new("config.shards")?;
-    let new = Set::new("", at)?;
-    let id = opt_str(cx.body, "name").unwrap_or(&new.name).to_string();
+    let _one = Hold::new(cx.srv, "config.shards")?;
+    let (name, _) = Set::read(at)?;
+    let id = opt_str(cx.body, "name").unwrap_or(&name).to_string();
     if id == "config" {
         return bad("use of shard replica set with name 'config' is not allowed");
     }
-    let set1 = Arc::new(Set::new(&id, at)?);
+    let set1 = boss.m.another(&id, at)?;
     let hello = doc(|o| {
         o.i32("hello", 1);
         o.str("$db", "admin");
@@ -85,7 +84,7 @@ pub(super) fn add_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 pub(super) fn remove_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let Some(id) = cx.arg.as_str() else { return err(TYPE, "removeShard needs the name of a shard") };
     let boss = Boss::new(cx.srv)?;
-    let _one = Hold::new("config.shards")?;
+    let _one = Hold::new(cx.srv, "config.shards")?;
     let Ok(d) = shard_doc(&boss, id) else {
         // as if it had been removed already
         o.str("msg", "removeshard completed successfully");
@@ -190,7 +189,7 @@ pub(super) fn have_db(boss: &Boss, name: &str, primary: Option<&str>) -> Res<Vec
                 _ => Ok(d),
             };
         }
-        let one = Hold::get(name, false)?;
+        let one = Hold::get(boss.srv, name, false)?;
         // While the last database of this name is still being dropped, that would take what is written to a new one.
         if boss.one("databases", name)?.is_none() && boss.rows("ddl", &doc(|o| o.str("wait", name)))?.is_empty() {
             break one;

@@ -10,7 +10,6 @@ use crate::types::bson::*;
 use crate::types::show;
 use super::merge::open;
 use super::send::{R, copy, have_db, pass_on, repeat};
-use super::session::put_common;
 use super::{LONG, to_config};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -31,7 +30,7 @@ impl<'a> R<'a, '_> {
         let body = doc(|o| {
             copy(o, b, &["lsid", "txnNumber", "$readPreference"]);
             guard::put_user(self.cx, o);
-            put_common(o, self.cx.db);
+            self.m.put_common(o, self.cx.db);
         });
         let set = self.m.config()?;
         let end = Instant::now() + mesh::PATIENCE;
@@ -241,7 +240,7 @@ impl<'a> R<'a, '_> {
             let bare = doc(|o| {
                 o.str("listIndexes", me.cx.arg.as_str().unwrap_or(""));
                 r.stamp(o);
-                put_common(o, me.cx.db);
+                me.m.put_common(o, me.cx.db);
             });
             // to take a failure for an empty list would let anything pass
             let list = match me.one(t.owners()[0], bare, false) {
@@ -300,7 +299,7 @@ impl<'a> R<'a, '_> {
         // every shard knows some; the filter is for the whole
         let ask = doc(|o| {
             o.i32("listDatabases", 1);
-            put_common(o, "admin");
+            self.m.put_common(o, "admin");
         });
         self.route("config")?;
         let mut shards = self.m.shards();
@@ -406,7 +405,7 @@ impl<'a> R<'a, '_> {
         let shards = self.m.shards();
         let body = doc(|o| {
             copy(o, self.cx.body, &[]);
-            put_common(o, self.cx.db);
+            self.m.put_common(o, self.cx.db);
         });
         let all = repeat(self.m, &[], true, || self.all_good(&shards.iter().map(|s| (&s[..], body.clone())).collect::<Vec<_>>(), true))?;
         let r = o.begin_el(DOC, b"raw");

@@ -163,7 +163,7 @@ fn plan(boss: &Boss, t: &Table, ns: &str, all: &[Shards], zones: &[Range], size:
 }
 /// Looks at one collection. True: something has been moved.
 fn tend(boss: &Boss, ns: &str, all: &[Shards]) -> Res<bool> {
-    let _one = Hold::new(ns)?;
+    let _one = Hold::new(boss.srv, ns)?;
     let Some(t) = boss.route(ns)?.table.filter(|t| !t.whole) else { return Ok(false) };
     let zones = ranges(boss, &t, ns)?;
     for r in &zones {
@@ -342,7 +342,7 @@ pub fn merge_all(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let ns = cx.arg.as_str().unwrap_or("");
     let Some(at) = opt_str(cx.body, "shard") else { return err(IDL_FAILED_TO_PARSE, "BSON field 'mergeAllChunksOnShard.shard' is missing but a required field") };
     let boss = Boss::new(cx.srv)?;
-    let _one = Hold::new(ns)?;
+    let _one = Hold::new(cx.srv, ns)?;
     let t = boss.sharded(ns)?;
     let zones = ranges(&boss, &t, ns)?;
     let old = (crate::base::clock::now_ms() as u64 / 1000).saturating_sub(PAST);

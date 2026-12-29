@@ -48,7 +48,7 @@ pub fn run(srv: &Arc<Server>) {
 }
 
 fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> Res<()> {
-    let m = srv.mesh.as_ref().unwrap();
+    let m = srv.cluster();
     let id = opt_str(d, "_id").unwrap_or("");
     let name = || -> Res<Option<String>> { Ok(srv.db.catalog()?.colls.values().find(|c| of(d, &c.uuid)).map(|c| c.ns.to_string())) };
     let found = name()?;
@@ -122,7 +122,7 @@ pub fn own_set(srv: &Server) -> Res<Arc<Set>> {
         st.kept.config.as_ref().zip(st.me).map(|(c, i)| c.members[i].host.clone())
     });
     let host = host.unwrap_or_else(|| format!("127.0.0.1:{}", srv.port));
-    Ok(Arc::new(Set::new(mesh::OWN, &format!("{}/{host}", srv.repl.as_ref().map_or("none", |r| &r.name)))?))
+    srv.cluster().another(mesh::OWN, &format!("{}/{host}", srv.repl.as_ref().map_or("none", |r| &r.name)))
 }
 pub fn put_range(o: &mut Vec<u8>, key: &Key, min: &[u8], max: &[u8]) {
     let r = o.begin_el(DOC, b"_range");

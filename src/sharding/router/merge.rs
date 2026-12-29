@@ -2,6 +2,7 @@
 use crate::base::err::*;
 use crate::base::work;
 use crate::commands::follow::Step;
+use crate::commands::cmd::Server;
 use crate::commands::guard;
 use crate::engine::exec::sort_key;
 use crate::language::expr::SortSpec;
@@ -11,9 +12,9 @@ use crate::sharding::mesh::{self, Mesh, Set};
 use crate::types::bson::*;
 use crate::types::collation;
 use super::send::start_all;
-use super::session::{options, put_common};
+use super::session::options;
 use super::LONG;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub(super) fn put_asks(o: &mut Vec<u8>, asks: u8) {
@@ -94,37 +95,30 @@ pub struct Merge {
     /// The collation that the shards say they go by.
     pub(super) rule: collation::Rule,
 }
-/// Cursors at shards that nobody will ask any more.
-static DEAD: Mutex<Vec<(Arc<Set>, String, String, String, i64)>> = Mutex::new(vec![]);
 impl Drop for Merge {
     fn drop(&mut self) {
-        let mut d = DEAD.lock().unwrap_or_else(|e| e.into_inner());
-        d.extend(self.arms.iter().filter(|a| a.id != 0).map(|a| (a.set.clone(), a.host.clone(), self.db.clone(), self.coll.clone(), a.id)));
+        self.arms.iter().filter(|a| a.id != 0).for_each(|a| a.set.let_go(&a.host, &self.db, &self.coll, a.id));
     }
 }
-pub fn let_go(set: &Arc<Set>, host: &str, db: &str, coll: &str, id: i64) {
-    DEAD.lock().unwrap_or_else(|e| e.into_inner()).push((set.clone(), host.into(), db.into(), coll.into(), id));
-}
 /// What a router does by itself, for as long as it runs: it ends cursors that were given up.
-pub fn chores() {
+pub fn chores(srv: &Server) {
+    let m = srv.cluster();
     let mut n = 0u64;
     while !crate::base::stop::stopped() {
         std::thread::sleep(Duration::from_millis(100));
-        if let Some(m) = mesh::srv().and_then(|s| s.mesh.as_ref()) {
-            m.txns.expire();
-            n += 1;
-            if n % 10 == 0 {
-                mesh::srv().iter().for_each(|s| guard::tend(s));
-            }
+        m.txns.expire();
+        n += 1;
+        if n % 10 == 0 {
+            guard::tend(srv);
         }
-        for (set, host, db, coll, id) in std::mem::take(&mut *DEAD.lock().unwrap()) {
+        for c in m.given_up() {
             work::begin(false, None, vec![]);
             let d = doc(|o| {
-                o.str("killCursors", &coll);
-                o.raw(ARRAY, b"cursors", &V::array([V::i64(id)]).b);
-                o.str("$db", &db);
+                o.str("killCursors", &c.coll);
+                o.raw(ARRAY, b"cursors", &V::array([V::i64(c.id)]).b);
+                o.str("$db", &c.db);
             });
-            let _ = set.send(&host, &d, &[]).and_then(|s| s.answer(Duration::from_secs(5)));
+            let _ = c.set.send(&c.host, &d, &[]).and_then(|s| s.answer(Duration::from_secs(5)));
         }
     }
 }
@@ -226,7 +220,7 @@ impl Merge {
                         o.el(&e);
                     }
                 }
-                put_common(o, &self.db);
+                a.set.put_common(o, &self.db);
             })
         };
         let sent: Vec<(usize, Res<mesh::Sent>)> = self.arms.iter().enumerate().filter(|(_, a)| a.id != 0 && a.head().is_none()).map(|(i, a)| (i, a.set.send(&a.host, &body(a), &[]))).collect();

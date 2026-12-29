@@ -1,17 +1,15 @@
 //! A replica set of the cluster: who is primary, who does not answer, and connections that are kept for the next command.
 use crate::base::err::*;
-use crate::base::sys::{Event, Events};
 use crate::base::work;
 use crate::network::peer::Peer;
 use crate::types::bson::*;
 use super::answer::{deposed, good, lost};
 use super::choice::{Choice, News, Prefer, Want};
-use super::clock::note;
-use super::srv;
+use super::common::{Common, GivenUp};
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long one that asks nothing special waits for a set to have a primary.
@@ -36,6 +34,7 @@ pub struct Set {
     idle: Mutex<HashMap<String, Vec<(Peer, Instant)>>>,
     pub(super) turn: AtomicUsize,
     pub(super) ill: Mutex<HashMap<String, Ill>>,
+    common: Arc<Common>,
 }
 /// What speaks against a member of a set. That one is well is not noted: it may have frozen since, and a read would hang there.
 #[derive(Default)]
@@ -66,28 +65,10 @@ pub struct Sent {
     /// It opens a transaction there.
     pub first: bool,
 }
-/// Wakes the commands that wait for news when an answer comes in.
-fn pump() -> Option<&'static Events> {
-    static POLL: OnceLock<Option<Arc<Events>>> = OnceLock::new();
-    let start = || {
-        let p = Arc::new(Events::new(1).ok()?);
-        let all = p.clone();
-        std::thread::spawn(move || {
-            let mut evs = [Event::NONE; 64];
-            while !crate::base::stop::stopped() {
-                if all.wait(&mut evs, 1000).is_ok_and(|e| !e.is_empty()) {
-                    srv().iter().for_each(|s| s.ring());
-                }
-            }
-        });
-        Some(p)
-    };
-    POLL.get_or_init(start).as_deref()
-}
 impl Sent {
     /// When the answer comes, commands that wait for news run again.
     pub fn watch(&self) {
-        if let (Some(p), Some(e)) = (&self.peer, pump()) {
+        if let (Some(p), Some(e)) = (&self.peer, self.set.common.answers()) {
             e.once(p.fd(), 0);
         }
     }
@@ -107,7 +88,7 @@ impl Sent {
                 return err(e.code, format!("{} at {}", e.msg, self.host));
             }
         };
-        note(&d);
+        self.set.common.clock.note(&d);
         if self.first {
             crate::sharding::across::undo(&self.set.id, opt_int(&d, "code", 0) as i32);
         }
@@ -123,11 +104,29 @@ impl Sent {
 pub const OWN: &str = "/self";
 
 impl Set {
-    /// `at`: name/host:port,host:port
-    pub fn new(id: &str, at: &str) -> Res<Set> {
+    /// The name and the members in name/host:port,host:port
+    pub fn read(at: &str) -> Res<(String, Vec<String>)> {
         let Some((name, hosts)) = at.split_once('/').filter(|(n, h)| !n.is_empty() && !h.is_empty()) else { return bad(format!("{at}: this has to be the name of a replica set, a slash and its members")) };
         let hosts = hosts.split(',').map(|h| crate::replication::config::host_port(h).map(|_| h.to_string())).collect::<Res<Vec<_>>>()?;
-        Ok(Set { id: id.into(), name: name.into(), hosts: Mutex::new(hosts), first: Mutex::new(None), idle: Mutex::default(), turn: AtomicUsize::new(0), ill: Mutex::default() })
+        Ok((name.into(), hosts))
+    }
+    pub(super) fn new(id: &str, at: &str, common: &Arc<Common>) -> Res<Set> {
+        let (name, hosts) = Set::read(at)?;
+        Ok(Set { id: id.into(), name, hosts: Mutex::new(hosts), first: Mutex::new(None), idle: Mutex::default(), turn: AtomicUsize::new(0), ill: Mutex::default(), common: common.clone() })
+    }
+    #[cfg(test)]
+    pub fn of_nobody(id: &str, at: &str) -> Arc<Set> {
+        Arc::new(Set::new(id, at, &Common::new(super::Clock::Own(Default::default()))).unwrap())
+    }
+    /// Has a cursor there ended, by and by.
+    pub fn let_go(self: &Arc<Set>, host: &str, db: &str, coll: &str, id: i64) {
+        let one = GivenUp { set: self.clone(), host: host.into(), db: db.into(), coll: coll.into(), id };
+        self.common.given_up.lock().unwrap_or_else(|e| e.into_inner()).push(one);
+    }
+    /// The end of a command that goes there.
+    pub fn put_common(&self, o: &mut Vec<u8>, db: &str) {
+        self.common.clock.put(o);
+        o.str("$db", db);
     }
     pub fn at(&self) -> String {
         format!("{}/{}", self.name, self.hosts.lock().unwrap().join(","))
@@ -173,7 +172,7 @@ impl Set {
     fn hello(&self, host: &str, most: Duration) -> Res<Vec<u8>> {
         let mut p = self.take(host, most)?;
         let d = p.call(&hello(), most)?;
-        note(&d);
+        self.common.clock.note(&d);
         self.give(host, p);
         Ok(d)
     }
@@ -228,7 +227,7 @@ impl Set {
     /// The answer to a question that was sent.
     pub(super) fn hear(&self, host: &str, mut p: Peer, end: Instant) -> Res<Vec<u8>> {
         let d = p.recv(end.max(Instant::now() + LEAST), &|| true)?;
-        note(&d);
+        self.common.clock.note(&d);
         self.give(host, p);
         Ok(d)
     }

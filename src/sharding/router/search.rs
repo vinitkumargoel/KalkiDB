@@ -10,7 +10,6 @@ use crate::sharding::route::{Key, Route};
 use crate::types::bson::*;
 use crate::types::collation;
 use super::send::{Asked, answers, start};
-use super::session::put_common;
 use super::write::{Act, Outcome, put_how};
 use super::LONG;
 
@@ -50,7 +49,7 @@ pub(super) fn did_before(cx: &Cx, m: &Mesh, shards: &[&str], stmt: i32, meanwhil
                 o.el(&El { key: if k == "lsid" { b"session" } else { b"number" }, ..e });
             }
         }
-        put_common(o, "admin");
+        m.put_common(o, "admin");
     });
     let sent: Asked = shards.iter().map(|s| start(m, s, &b, &[], false)).collect();
     // a shard that cannot be reached is not waited for twice
@@ -78,7 +77,7 @@ pub(super) fn seek(cx: &Cx, m: &Mesh, r: &Route, ns: &str, shards: &[String], q:
             o.el(&e);
         }
         r.stamp(o);
-        put_common(o, db);
+        m.put_common(o, db);
     });
     shards.iter().map(|s| start(m, s, &b, &[], false)).collect()
 }
@@ -111,7 +110,7 @@ pub(super) fn one_of(cx: &Cx, m: &Mesh, ns: &str, act: Act, s: &[u8], i: usize, 
                 o.raw(ARRAY, b"stmtIds", &V::array([V::i32(cx.stmt(i))]).b);
             }
             r.stamp(o);
-            put_common(o, db);
+            m.put_common(o, db);
         });
         let d = start(m, to, &b, &[(list, stmt)], false)?.answer(LONG).and_then(mesh::good)?;
         match get(&d, b"writeErrors").and_then(|a| a.items().next()) {

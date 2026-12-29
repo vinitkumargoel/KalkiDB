@@ -67,7 +67,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
     NOW.set(None);
     let Some((key, num, true, start)) = txn::asked(cx)? else { return Ok(()) };
     let ends = matches!(cx.name, "commitTransaction" | "abortTransaction");
-    let all = &cx.srv.mesh.as_ref().unwrap().txns.0;
+    let all = &cx.srv.cluster().txns.0;
     let there = all.lock().unwrap().get(&key).cloned();
     let was = there.as_ref().map_or(-1, |t| t.lock().unwrap().num);
     if num < was {
@@ -89,7 +89,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
         }
         let rc = opt_doc(cx.body, "readConcern");
         let whole = opt_str(rc, "level") == Some("snapshot") && get(rc, b"atClusterTime").is_none();
-        let now = mesh::now()?;
+        let now = cx.srv.cluster().time()?;
         let concern = doc(|o| {
             iter(rc).filter(|x| !(whole && x.key == b"afterClusterTime")).for_each(|x| o.el(&x));
             if whole {
@@ -152,9 +152,9 @@ fn abort(cx: &Cx, shards: &[String], num: i64) {
     let b = doc(|o| {
         o.i32("abortTransaction", 1);
         put_session(cx, o, num);
-        router::put_common(o, "admin");
+        cx.srv.cluster().put_common(o, "admin");
     });
-    let m = cx.srv.mesh.as_ref().unwrap();
+    let m = cx.srv.cluster();
     let to: Vec<(&str, Vec<u8>)> = shards.iter().map(|s| (&s[..], b.clone())).collect();
     crate::base::work::aside(Duration::from_secs(5), || router::send_all(m, &to, false));
 }
@@ -261,7 +261,7 @@ fn commit(cx: &Cx, m: &Mesh, num: i64, readers: &[String], writers: &[String], o
                 o.el(&e);
             }
         }
-        router::put_common(o, "admin");
+        cx.srv.cluster().put_common(o, "admin");
     });
     // those that only read can fail without harm
     let to: Vec<(&str, Vec<u8>)> = readers.iter().map(|s| (&s[..], b.clone())).collect();
@@ -288,7 +288,7 @@ fn ask(cx: &Cx, m: &Mesh, at: &str, num: i64, shards: &[String]) -> Res<()> {
         o.raw(ARRAY, b"shards", &V::array(shards.iter().map(|s| V::str(s))).b);
         mesh::put_left(o);
         put_majority(o);
-        router::put_common(o, "admin");
+        cx.srv.cluster().put_common(o, "admin");
     });
     m.set(at)?.ask(&b, crate::base::work::left().unwrap_or(LONG).min(Duration::from_secs(60))).map(|_| ())
 }

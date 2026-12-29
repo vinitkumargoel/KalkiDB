@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 pub(super) fn carry_out(boss: &Boss, d: &[u8]) -> Res<()> {
     let text = |k: &str| opt_str(d, k).unwrap_or("");
     // by one at a time, and not again: the names may belong to other collections by then
-    let _one = Hold::get(&format!("/{}", text("_id")), false)?;
+    let _one = Hold::get(boss.srv, &format!("/{}", text("_id")), false)?;
     if boss.one("ddl", text("_id"))?.is_none() {
         return Ok(());
     }
@@ -128,7 +128,7 @@ pub(super) fn drop_collection(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let ns = cx.arg.as_str().unwrap_or("");
     check_ns(ns)?;
     let boss = Boss::new(cx.srv)?;
-    let _one = Hold::new(ns)?;
+    let _one = Hold::new(cx.srv, ns)?;
     let Some(t) = boss.route(ns)?.table else { return err(STALE_CONFIG, format!("{ns} is not sharded")) };
     let op = boss.begin(ns, t.owners().iter().map(|s| s.to_string()).collect())?;
     let d = decision(&op.id, "drop", ns, "", &t.uuid, &all_shards(&boss)?, &[ns], t.owners()[0]);
@@ -137,7 +137,7 @@ pub(super) fn drop_collection(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 pub(super) fn drop_database(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let name = cx.arg.as_str().unwrap_or("");
     let boss = Boss::new(cx.srv)?;
-    let _one = Hold::new(name)?;
+    let _one = Hold::new(cx.srv, name)?;
     let Some(db) = boss.one("databases", name)? else { return Ok(()) };
     let pre = format!("{name}.");
     for c in boss.rows("collections", EMPTY)? {
@@ -145,7 +145,7 @@ pub(super) fn drop_database(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         if !ns.starts_with(&pre) {
             continue;
         }
-        let _two = Hold::new(&ns)?;
+        let _two = Hold::new(cx.srv, &ns)?;
         let Some(t) = boss.route(&ns)?.table else { continue };
         let op = boss.begin(&ns, t.owners().iter().map(|s| s.to_string()).collect())?;
         let d = decision(&op.id, "drop", &ns, "", &t.uuid, &all_shards(&boss)?, &[&ns], t.owners()[0]);
@@ -165,8 +165,8 @@ pub(super) fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let boss = Boss::new(cx.srv)?;
     // always in the same order, so that two of them do not wait for each other
     let (a, b) = if from < to { (from, to) } else { (to, from) };
-    let _dbs = (Hold::share(a)?, Hold::share(b)?);
-    let _locks = (Hold::new(a)?, Hold::new(b)?);
+    let _dbs = (Hold::share(cx.srv, a)?, Hold::share(cx.srv, b)?);
+    let _locks = (Hold::new(cx.srv, a)?, Hold::new(cx.srv, b)?);
     let (rf, rt) = (boss.route(from)?, boss.route(to)?);
     if from.split('.').next() != to.split('.').next() {
         let home = |r: &Route| r.home.as_ref().map(|h| h.primary.clone());
@@ -225,7 +225,7 @@ pub(super) fn move_primary(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if !boss.shards()?.iter().any(|s| s.0 == to) {
         return err(SHARD_NOT_FOUND, format!("requested primary shard {to} does not exist :: caused by :: Shard {to} not found"));
     }
-    let _one = Hold::new(name)?;
+    let _one = Hold::new(cx.srv, name)?;
     let Some(db) = boss.one("databases", name)? else { return err(NS_NOT_FOUND, format!("Database {name} not found")) };
     let from = opt_str(&db, "primary").unwrap_or("").to_string();
     if from == to {
@@ -475,7 +475,7 @@ pub(super) fn reshard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         },
     };
     let boss = Boss::new(cx.srv)?;
-    let _locks = (Hold::share(ns)?, Hold::new(ns)?);
+    let _locks = (Hold::share(cx.srv, ns)?, Hold::new(cx.srv, ns)?);
     let t = boss.sharded(ns)?;
     if t.key.doc == k && !opt_bool(cx.body, "forceRedistribution", false) {
         return Ok(());
@@ -558,7 +558,7 @@ pub(super) fn whole(cx: &mut Cx, to: Option<&str>, sharded: bool) -> Res<()> {
     let ns = cx.arg.as_str().unwrap_or("");
     check_ns(ns)?;
     let boss = Boss::new(cx.srv)?;
-    let _locks = (Hold::share(ns)?, Hold::new(ns)?);
+    let _locks = (Hold::share(cx.srv, ns)?, Hold::new(cx.srv, ns)?);
     let r = boss.route(ns)?;
     let Some(home) = &r.home else { return err(NS_NOT_FOUND, format!("Database {} not found", ns.split('.').next().unwrap())) };
     if sharded != r.sharded().is_some() {

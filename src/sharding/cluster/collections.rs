@@ -282,7 +282,7 @@ pub(super) fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let count = opt_int(cx.body, "numInitialChunks", 0);
     let boss = Boss::new(cx.srv)?;
     have_db(&boss, wish.db, None)?;
-    let _locks = (Hold::share(ns)?, Hold::new(ns)?);
+    let _locks = (Hold::share(cx.srv, ns)?, Hold::new(cx.srv, ns)?);
     let Some(db) = boss.one("databases", wish.db)? else { return err(NS_NOT_FOUND, format!("Database {} was dropped meanwhile", wish.db)) };
     let route = boss.route(ns)?;
     if let Some(t) = route.sharded() {
@@ -370,7 +370,7 @@ pub(super) fn refine(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[("key", "o!")])?;
     let k = opt_doc(cx.body, "key");
     let boss = Boss::new(cx.srv)?;
-    let _one = Hold::new(ns)?;
+    let _one = Hold::new(cx.srv, ns)?;
     let t = boss.sharded(ns)?;
     if t.key.doc == k {
         return Ok(());

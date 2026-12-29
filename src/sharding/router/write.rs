@@ -12,7 +12,6 @@ use super::LONG;
 use super::rehome::re_home;
 use super::search::one_of;
 use super::send::{R, again, have_db, route, start};
-use super::session::put_common;
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -227,7 +226,7 @@ impl Round {
 }
 impl<'j, 'a> Job<'j, 'a> {
     fn new(cx: &'j mut Cx<'a>, ns: &'j str, act: Act, all: &'j [&'j [u8]], from: usize, each: bool) -> Job<'j, 'a> {
-        let m = cx.srv.mesh.as_ref().unwrap();
+        let m = cx.srv.cluster();
         let ordered = cx.ordered();
         let retry = get(cx.body, b"txnNumber").is_some() && get(cx.body, b"autocommit").is_none();
         let makes = act == Act::Insert || all.iter().any(|s| opt_bool(s, "upsert", false));
@@ -349,7 +348,7 @@ impl<'j, 'a> Job<'j, 'a> {
                     o.raw(ARRAY, b"stmtIds", &V::array(ks.iter().map(|&k| V::i32(self.cx.stmt(self.from + self.todo[k].0)))).b);
                 }
                 r.stamp(o);
-                put_common(o, db);
+                self.m.put_common(o, db);
             });
             start(self.m, shard, &body, &[(list, &docs)], false)
         };

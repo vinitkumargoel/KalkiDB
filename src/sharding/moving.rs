@@ -3,7 +3,7 @@
 //! and the config servers hand the chunk over. Until then the documents that are here already are nobody's.
 use crate::types::bson::*;
 use crate::sharding::cluster::listed_uuid;
-use crate::commands::cmd::Cx;
+use crate::commands::cmd::{Cx, Server};
 use crate::base::err::*;
 use crate::sharding::mesh::{self, Set};
 use crate::storage::oplog::{self, SessionPart};
@@ -55,7 +55,7 @@ struct Phase {
 pub fn take(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let b = cx.body;
     let text = |k: &str| opt_str(b, k).map_or_else(|| bad(format!("_take needs {k}")), |s| Ok(s.to_string()));
-    let m = cx.srv.mesh.as_ref().unwrap();
+    let m = cx.srv.cluster();
     m.shard.name(cx.srv)?;
     m.learn(&shard::shards_in(b))?;
     let donors = get(b, b"donors").iter().flat_map(|a| a.items()).filter_map(|e| e.as_str()).map(|s| m.set(s)).collect::<Res<Vec<_>>>()?;
@@ -77,7 +77,7 @@ pub fn take(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return err(NOT_PRIMARY, "not primary");
     }
     let own = shard::own_set(cx.srv)?;
-    // a small part of the server for the thread, which may outlive the command
+    let Some(srv) = m.server() else { return err(NOT_YET_INITIALIZED, "this server is still starting") };
     let mut all = m.shard.takes.lock().unwrap();
     all.retain(|_, t| {
         let s = t.st.lock().unwrap();
@@ -89,10 +89,9 @@ pub fn take(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let t = Arc::new(t);
     all.insert(t.id.clone(), t.clone());
     drop(all);
-    let cleaning = m.shard.cleaning.clone();
     let run = move || {
         work::begin(false, None, vec![]);
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.run(&own, &cleaning))).unwrap_or_else(|_| err(INTERNAL_ERROR, "internal error while a chunk was copied"));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.run(&srv, own))).unwrap_or_else(|_| err(INTERNAL_ERROR, "internal error while a chunk was copied"));
         let mut s = t.st.lock().unwrap();
         match r {
             Ok(()) => s.done = true,
@@ -111,7 +110,7 @@ pub fn taken(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if let Some(into) = opt_str(cx.body, "into") {
         // that copy is about to be removed, and whoever fills it would only bring it back
         let end = Instant::now() + Duration::from_secs(15);
-        let all: Vec<Arc<Take>> = cx.srv.mesh.as_ref().unwrap().shard.takes.lock().unwrap().values().filter(|t| t.into == into).cloned().collect();
+        let all: Vec<Arc<Take>> = cx.srv.cluster().shard.takes.lock().unwrap().values().filter(|t| t.into == into).cloned().collect();
         while !all.iter().all(|t| t.over()) {
             if Instant::now() > end {
                 return err(LOCK_BUSY, format!("{into} is still being filled"));
@@ -121,7 +120,7 @@ pub fn taken(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         return Ok(());
     }
-    let Some(t) = cx.srv.mesh.as_ref().unwrap().shard.takes.lock().unwrap().get(id).cloned() else { return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("this server does not know of the move {id}")) };
+    let Some(t) = cx.srv.cluster().shard.takes.lock().unwrap().get(id).cloned() else { return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("this server does not know of the move {id}")) };
     let upto = opt_int(cx.body, "upto", 0) as u64;
     let end = Instant::now() + Duration::from_millis(opt_int(cx.body, "most", 1000) as u64);
     let mut s = t.st.lock().unwrap();
@@ -162,191 +161,211 @@ impl Take {
     fn stopped(&self) -> Res<()> {
         if self.st.lock().unwrap().stop || crate::base::stop::stopped() { err(INTERRUPTED, "the move was called off") } else { Ok(()) }
     }
-    fn split(&self) -> (&str, &str) {
-        self.ns.split_once('.').unwrap_or((&self.ns, ""))
-    }
-    /// The database and the name here.
-    fn here(&self) -> (&str, &str) {
-        self.into.split_once('.').unwrap_or((&self.into, ""))
-    }
-    fn run(&self, own: &Arc<Set>, cleaning: &Mutex<()>) -> Res<()> {
+    fn run(&self, srv: &Server, own: Arc<Set>) -> Res<()> {
+        let shard = &srv.cluster().shard;
         // one that was given up could still write what is no longer so
-        let shard = &mesh::srv().unwrap().mesh.as_ref().unwrap().shard;
         let others: Vec<Arc<Take>> = shard.takes.lock().unwrap().values().filter(|t| t.into == self.into && t.op != self.op).cloned().collect();
         while others.iter().any(|t| !t.over()) {
             self.stopped()?;
             std::thread::sleep(Duration::from_millis(10));
         }
-        // what an earlier move left here may be on its way out, with the collection
-        let one = cleaning.lock().unwrap();
-        make(&self.from, own, &self.ns, &self.into, &self.uuid)?;
-        if self.into == self.ns {
-            let Some(one) = get(&self.range, b"ranges").and_then(|a| a.items().next()) else { return bad("a move needs a range") };
-            let (min, max) = (opt_doc(one.v, "min"), opt_doc(one.v, "max"));
-            let key = Key::parse(opt_doc(&self.range, "key"));
-            // nobody can be reading these as this shard's: it had none of them until now
-            let mark = doc(|o| {
-                o.str("_id", &self.id);
-                o.str("op", &self.op);
-                o.str("nss", &self.ns);
-                o.raw(BIN, b"uuid", &self.uuid);
-                o.doc("min", min);
-                o.doc("max", max);
-                o.bool("pending", true);
-            });
-            put(own, "config", RANGES.split_once('.').unwrap().1, &mark, true)?;
-            shard.coming(&self.ns);
-            // a query that saw neither has its snapshot by now
-            std::thread::sleep(Duration::from_millis(50));
-            let (lo, hi) = (key.bound(min), key.bound(max));
-            // when they were here before, somebody may still be reading them
-            let me = shard.name(mesh::srv().unwrap())?;
-            let end = Instant::now() + Duration::from_secs(10);
-            while shard.in_use(&self.ns, &self.uuid, &me, &lo, &hi) {
-                if Instant::now() > end {
-                    // a cursor that a dead router left can stay for minutes
-                    return err(EXCEEDED_TIME_LIMIT, format!("documents of {} that were here before are still being read", self.ns));
-                }
-                self.stopped()?;
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            shard::delete_range(own, &self.ns, &key, min, max)?;
-            // older marks go; this one stays, so queries go on looking at whose a document is
-            for d in state::rows(mesh::srv().unwrap(), RANGES, vec![])? {
-                let within = key.bound(opt_doc(&d, "min")) >= lo && key.bound(opt_doc(&d, "max")) <= hi;
-                let same = get(&d, b"uuid").is_some_and(|u| u.v == self.uuid);
-                if same && within && opt_str(&d, "_id") != Some(&self.id) {
-                    remove(own, opt_str(&d, "_id").unwrap_or(""))?;
-                }
+        {
+            // what an earlier move left here may be on its way out, with the collection
+            let _one = shard.cleaning.lock().unwrap();
+            make(&self.from, &own, &self.ns, &self.into, &self.uuid)?;
+            if self.into == self.ns {
+                self.make_room(srv, &own)?;
             }
         }
-        drop(one);
-        let from = self.from.primary(Instant::now() + mesh::PATIENCE)?;
-        let ask = |body: &[u8], most: Duration| self.from.send(&from, body, &[])?.answer(most).and_then(mesh::good);
-        let (dbname, coll) = self.split();
-        // the changes are listened to from before the copy begins
-        let first = ask(
-            &doc(|o| {
-                o.str("aggregate", coll);
-                let p = o.begin_el(ARRAY, b"pipeline");
-                let s = o.begin_el(DOC, b"0");
-                let c = o.begin_el(DOC, b"$changeStream");
-                o.bool("showMigrationEvents", true);
-                o.end(c);
-                o.end(s);
-                let s = o.begin_el(DOC, b"1");
-                let c = o.begin_el(DOC, b"$project");
-                o.i32("operationType", 1);
-                o.i32("documentKey", 1);
-                o.end(c);
-                o.end(s);
-                o.end(p);
-                o.doc("cursor", EMPTY);
-                o.str("$db", dbname);
-            }),
-            LONG,
-        )?;
-        let stream = opt_int(opt_doc(&first, "cursor"), "id", 0);
-        let mut next = Some(first);
-        self.copy(&ask, own)?;
-        // those that are being written right now come with the rest, later
-        let known = self.records(&ask, 0)?.saturating_sub(10 << 32);
-        loop {
+        let host = self.from.primary(Instant::now() + mesh::PATIENCE)?;
+        Copy { t: self, srv, own, host }.run()
+    }
+    /// Notes that the documents of the range are nobody's yet, and removes those that are here from before.
+    fn make_room(&self, srv: &Server, own: &Arc<Set>) -> Res<()> {
+        let shard = &srv.cluster().shard;
+        let Some(one) = get(&self.range, b"ranges").and_then(|a| a.items().next()) else { return bad("a move needs a range") };
+        let (min, max) = (opt_doc(one.v, "min"), opt_doc(one.v, "max"));
+        let key = Key::parse(opt_doc(&self.range, "key"));
+        // nobody can be reading these as this shard's: it had none of them until now
+        let mark = doc(|o| {
+            o.str("_id", &self.id);
+            o.str("op", &self.op);
+            o.str("nss", &self.ns);
+            o.raw(BIN, b"uuid", &self.uuid);
+            o.doc("min", min);
+            o.doc("max", max);
+            o.bool("pending", true);
+        });
+        put(own, "config", RANGES.split_once('.').unwrap().1, &mark, true)?;
+        shard.coming(&self.ns);
+        // a query that saw neither has its snapshot by now
+        std::thread::sleep(Duration::from_millis(50));
+        let (lo, hi) = (key.bound(min), key.bound(max));
+        // when they were here before, somebody may still be reading them
+        let me = shard.name(srv)?;
+        let end = Instant::now() + Duration::from_secs(10);
+        while shard.in_use(&self.ns, &self.uuid, &me, &lo, &hi) {
+            if Instant::now() > end {
+                // a cursor that a dead router left can stay for minutes
+                return err(EXCEEDED_TIME_LIMIT, format!("documents of {} that were here before are still being read", self.ns));
+            }
             self.stopped()?;
-            let d = match next.take() {
-                Some(d) => d,
-                None => ask(
-                    &doc(|o| {
-                        o.i64("getMore", stream);
-                        o.str("collection", coll);
-                        o.i32("maxTimeMS", 50);
-                        o.str("$db", dbname);
-                    }),
-                    LONG,
-                )?,
-            };
-            let c = opt_doc(&d, "cursor");
-            if opt_int(c, "id", 0) == 0 {
-                return err(INTERRUPTED, format!("{} was dropped or renamed while a chunk of it moved", self.ns));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        shard::delete_range(own, &self.ns, &key, min, max)?;
+        // older marks go; this one stays, so queries go on looking at whose a document is
+        for d in state::rows(srv, RANGES, vec![])? {
+            let within = key.bound(opt_doc(&d, "min")) >= lo && key.bound(opt_doc(&d, "max")) <= hi;
+            let same = get(&d, b"uuid").is_some_and(|u| u.v == self.uuid);
+            if same && within && opt_str(&d, "_id") != Some(&self.id) {
+                remove(own, opt_str(&d, "_id").unwrap_or(""))?;
+            }
+        }
+        Ok(())
+    }
+}
+/// The thread of a `Take` at work.
+struct Copy<'a> {
+    t: &'a Take,
+    srv: &'a Server,
+    /// This server, for commands that it sends itself.
+    own: Arc<Set>,
+    /// The member that everything is copied from, the primary when this began.
+    host: String,
+}
+impl Copy<'_> {
+    fn ask(&self, body: &[u8]) -> Res<Vec<u8>> {
+        self.t.from.send(&self.host, body, &[])?.answer(LONG).and_then(mesh::good)
+    }
+    /// The database and the collection, as the other side calls it.
+    fn there(&self) -> (&str, &str) {
+        self.t.ns.split_once('.').unwrap_or((&self.t.ns, ""))
+    }
+    /// The same here.
+    fn here(&self) -> (&str, &str) {
+        self.t.into.split_once('.').unwrap_or((&self.t.into, ""))
+    }
+    fn run(&self) -> Res<()> {
+        // the changes are listened to from before the copy begins
+        let first = self.listen()?;
+        let stream = opt_int(opt_doc(&first, "cursor"), "id", 0);
+        self.copy()?;
+        // those that are being written right now come with the rest, later
+        let known = self.records(0)?.saturating_sub(10 << 32);
+        self.follow(stream, first)?;
+        self.records(known)?;
+        let (db, coll) = self.there();
+        let _ = self.ask(&doc(|o| {
+            o.str("killCursors", coll);
+            o.raw(ARRAY, b"cursors", &V::array([V::i64(stream)]).b);
+            o.str("$db", db);
+        }));
+        // everything that came over is to outlive this member
+        put(&self.own, "config", "shardBarrier", &doc(|o| o.str("_id", "move")), true)
+    }
+    /// Opens a change stream of the collection. Gives its first batch.
+    fn listen(&self) -> Res<Vec<u8>> {
+        let (db, coll) = self.there();
+        self.ask(&doc(|o| {
+            o.str("aggregate", coll);
+            let p = o.begin_el(ARRAY, b"pipeline");
+            let s = o.begin_el(DOC, b"0");
+            let c = o.begin_el(DOC, b"$changeStream");
+            o.bool("showMigrationEvents", true);
+            o.end(c);
+            o.end(s);
+            let s = o.begin_el(DOC, b"1");
+            let c = o.begin_el(DOC, b"$project");
+            o.i32("operationType", 1);
+            o.i32("documentKey", 1);
+            o.end(c);
+            o.end(s);
+            o.end(p);
+            o.doc("cursor", EMPTY);
+            o.str("$db", db);
+        }))
+    }
+    /// Fetches what changes, until the last change that has to come over is here. `d`: the first batch of the stream.
+    fn follow(&self, stream: i64, mut d: Vec<u8>) -> Res<()> {
+        let (db, coll) = self.there();
+        loop {
+            self.t.stopped()?;
+            if opt_int(opt_doc(&d, "cursor"), "id", 0) == 0 {
+                return err(INTERRUPTED, format!("{} was dropped or renamed while a chunk of it moved", self.t.ns));
             }
             let mut ids: Vec<V> = mesh::batch(&d).filter_map(|e| get(opt_doc(e, "documentKey"), b"_id")).map(|e| V::new(e.t, e.v)).collect();
             ids.sort_by(|a, b| a.el().cmp(&b.el()));
             ids.dedup_by(|a, b| a.el().same(&b.el()));
             let at = shard::token_time(&d);
-            self.renew(&ask, own, &ids)?;
-            let mut s = self.st.lock().unwrap();
+            self.renew(&ids)?;
+            let mut s = self.t.st.lock().unwrap();
             if !s.steady && ids.len() < 100 {
                 s.steady = true;
-                self.cv.notify_all();
+                self.t.cv.notify_all();
             }
             // a promise is of what comes before its time: the last write itself may still be on its way
             if s.upto > 0 && at > s.upto && ids.is_empty() {
-                break;
+                return Ok(());
             }
-        }
-        self.records(&ask, known)?;
-        let _ = ask(
-            &doc(|o| {
-                o.str("killCursors", coll);
-                o.raw(ARRAY, b"cursors", &V::array([V::i64(stream)]).b);
-                o.str("$db", dbname);
-            }),
-            LONG,
-        );
-        // everything that came over is to outlive this member
-        put(own, "config", "shardBarrier", &doc(|o| o.str("_id", "move")), true)
-    }
-    fn copy(&self, ask: &dyn Fn(&[u8], Duration) -> Res<Vec<u8>>, own: &Arc<Set>) -> Res<()> {
-        let (db, coll) = self.split();
-        let mut d = ask(
-            &doc(|o| {
-                o.str("find", coll);
-                o.doc("_range", &self.range);
-                o.bool("noCursorTimeout", true);
+            drop(s);
+            d = self.ask(&doc(|o| {
+                o.i64("getMore", stream);
+                o.str("collection", coll);
+                o.i32("maxTimeMS", 50);
                 o.str("$db", db);
-            }),
-            LONG,
-        )?;
+            }))?;
+        }
+    }
+    /// Gives `f` the documents that a find gets at the other side, batch by batch.
+    fn find(&self, set: &Arc<Set>, host: &str, what: impl FnOnce(&mut Vec<u8>), mut f: impl FnMut(Vec<u8>) -> Res<()>) -> Res<()> {
+        let (db, coll) = self.there();
+        let ask = |body: &[u8]| set.send(host, body, &[])?.answer(LONG).and_then(mesh::good);
+        let mut d = ask(&doc(|o| {
+            o.str("find", coll);
+            what(o);
+            o.doc("_range", &self.t.range);
+            o.str("$db", db);
+        }))?;
         loop {
-            self.stopped()?;
-            let c = opt_doc(&d, "cursor");
-            let docs: Vec<u8> = mesh::batch(&d).flat_map(|d| d.iter().copied()).collect();
-            // It has come from another shard meanwhile, or two of them have it. From a single shard one comes twice when it was deleted
-            // and inserted again while this read. What is here may also be the copy that a document left behind when its shard key
-            // changed, or one with another shard key: those are not in this range, stay, and make this fail.
-            let twice = self.store(own, &docs)?;
-            self.renew(ask, own, &twice)?;
-            let id = opt_int(c, "id", 0);
+            let mut docs = vec![];
+            mesh::batch(&d).for_each(|d| docs.extend_from_slice(d));
+            f(docs)?;
+            let id = opt_int(opt_doc(&d, "cursor"), "id", 0);
             if id == 0 {
                 return Ok(());
             }
-            d = ask(
-                &doc(|o| {
-                    o.i64("getMore", id);
-                    o.str("collection", coll);
-                    o.str("$db", db);
-                }),
-                LONG,
-            )?;
+            d = ask(&doc(|o| {
+                o.i64("getMore", id);
+                o.str("collection", coll);
+                o.str("$db", db);
+            }))?;
         }
+    }
+    fn copy(&self) -> Res<()> {
+        let all = |o: &mut Vec<u8>| o.bool("noCursorTimeout", true);
+        self.find(&self.t.from, &self.host, all, |docs| {
+            self.t.stopped()?;
+            // It has come from another shard meanwhile, or two of them have it. From a single shard one comes twice when it was deleted
+            // and inserted again while this read. What is here may also be the copy that a document left behind when its shard key
+            // changed, or one with another shard key: those are not in this range, stay, and make this fail.
+            let twice = self.store(&docs)?;
+            self.renew(&twice)
+        })
     }
     /// Brings over what the other side knows of retryable writes to these documents, which may be repeated here from now on.
     /// Gives the time up to which that is.
-    fn records(&self, ask: &dyn Fn(&[u8], Duration) -> Res<Vec<u8>>, mut after: u64) -> Res<u64> {
-        let db = &mesh::srv().unwrap().db;
-        let (name, coll) = self.split();
+    fn records(&self, mut after: u64) -> Res<u64> {
+        let db = &self.srv.db;
+        let (name, coll) = self.there();
         let mut upto = 0;
         loop {
-            self.stopped()?;
-            let d = ask(
-                &doc(|o| {
-                    o.str("_records", coll);
-                    o.i64("after", after as i64);
-                    iter(&self.range_here).for_each(|e| o.el(&e));
-                    o.str("$db", name);
-                }),
-                LONG,
-            )?;
+            self.t.stopped()?;
+            let d = self.ask(&doc(|o| {
+                o.str("_records", coll);
+                o.i64("after", after as i64);
+                iter(&self.t.range_here).for_each(|e| o.el(&e));
+                o.str("$db", name);
+            }))?;
             for r in get(&d, b"records").iter().flat_map(|a| a.items()) {
                 let Some(part) = get(r.v, b"s").and_then(|s| SessionPart::try_from(s.v.get(5..)?).ok()) else { continue };
                 let stmt = opt_int(r.v, "t", 0) as i32;
@@ -360,7 +379,7 @@ impl Take {
                 }
                 let data = doc(|o| {
                     o.doc("n", &doc(|o| o.i32("$sessionMigrateInfo", 1)));
-                    o.raw(BIN, b"u", &self.uuid);
+                    o.raw(BIN, b"u", &self.t.uuid);
                     o.doc("d", opt_doc(r.v, "d"));
                 });
                 db.sessions.bring(db, &part, stmt, flags, &extras, &data)?;
@@ -375,7 +394,7 @@ impl Take {
         }
     }
     /// Inserts documents that are not there yet. Gives the _ids of those that are.
-    fn store(&self, own: &Arc<Set>, docs: &[u8]) -> Res<Vec<V<'static>>> {
+    fn store(&self, docs: &[u8]) -> Res<Vec<V<'static>>> {
         let (db, coll) = self.here();
         let mut twice = vec![];
         let mut rest = docs;
@@ -397,12 +416,12 @@ impl Take {
                 o.end(w);
                 o.str("$db", db);
             });
-            if mesh::srv().unwrap().db.coll(&self.into)?.is_none_or(|c| self.uuid.get(5..) != Some(&c.uuid[..])) {
+            if self.srv.db.coll(&self.t.into)?.is_none_or(|c| self.t.uuid.get(5..) != Some(&c.uuid[..])) {
                 // an insert would make another one
-                return err(INTERRUPTED, format!("{} was dropped while documents came in", self.into));
+                return err(INTERRUPTED, format!("{} was dropped while documents came in", self.t.into));
             }
-            let h = own.hosts()[0].clone();
-            let d = own.send(&h, &body, &[("documents", now)])?.answer(LONG).and_then(mesh::good)?;
+            let h = self.own.hosts()[0].clone();
+            let d = self.own.send(&h, &body, &[("documents", now)])?.answer(LONG).and_then(mesh::good)?;
             let errors: Vec<El> = get(&d, b"writeErrors").iter().flat_map(|a| a.items()).collect();
             if !errors.is_empty() && errors.iter().all(|e| opt_int(e.v, "code", 0) == DUP as i64) {
                 let at: std::collections::HashSet<i64> = errors.iter().map(|e| opt_int(e.v, "index", 0)).collect();
@@ -419,7 +438,7 @@ impl Take {
             } else {
                 mesh::no_write_error(d)?;
             }
-            let mut s = self.st.lock().unwrap();
+            let mut s = self.t.st.lock().unwrap();
             s.docs += count;
             s.bytes += n as i64;
             drop(s);
@@ -427,13 +446,14 @@ impl Take {
         }
         Ok(twice)
     }
-    fn renew(&self, ask: &dyn Fn(&[u8], Duration) -> Res<Vec<u8>>, own: &Arc<Set>, ids: &[V]) -> Res<()> {
+    /// Brings documents up to date.
+    fn renew(&self, ids: &[V]) -> Res<()> {
         for part in ids.chunks(500) {
             // on its way from one shard to another a document may be at both for a moment
             let mut tries = 0;
-            while let Err(e) = self.again(ask, own, part) {
+            while let Err(e) = self.again(part) {
                 tries += 1;
-                if e.code != DUP || self.donors.is_empty() || tries > 100 {
+                if e.code != DUP || self.t.donors.is_empty() || tries > 100 {
                     return Err(e);
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -442,10 +462,10 @@ impl Take {
         Ok(())
     }
     /// Brings some documents to the state they have at the other side, or the other sides.
-    fn again(&self, ask: &dyn Fn(&[u8], Duration) -> Res<Vec<u8>>, own: &Arc<Set>, ids: &[V]) -> Res<()> {
-        self.stopped()?;
-        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
-        let (db, coll) = self.split();
+    fn again(&self, ids: &[V]) -> Res<()> {
+        self.t.stopped()?;
+        let _turn = self.t.turn.lock().unwrap_or_else(|e| e.into_inner());
+        let (db, coll) = self.here();
         let among = |o: &mut Vec<u8>, key: &str| {
             let q = o.begin_el(DOC, key.as_bytes());
             let i = o.begin_el(DOC, b"_id");
@@ -454,48 +474,26 @@ impl Take {
             o.end(q);
         };
         let mut docs = vec![];
-        let mut read = |ask: &dyn Fn(&[u8], Duration) -> Res<Vec<u8>>| -> Res<()> {
-            let mut d = ask(
-                &doc(|o| {
-                    o.str("find", coll);
-                    among(o, "filter");
-                    o.doc("_range", &self.range);
-                    o.str("$db", db);
-                }),
-                LONG,
-            )?;
-            loop {
-                let c = opt_doc(&d, "cursor");
-                mesh::batch(&d).for_each(|d| docs.extend_from_slice(d));
-                let id = opt_int(c, "id", 0);
-                if id == 0 {
-                    return Ok(());
-                }
-                d = ask(
-                    &doc(|o| {
-                        o.i64("getMore", id);
-                        o.str("collection", coll);
-                        o.str("$db", db);
-                    }),
-                    LONG,
-                )?;
-            }
+        let mut read = |set: &Arc<Set>, host: &str| {
+            self.find(set, host, |o| among(o, "filter"), |mut some| {
+                docs.append(&mut some);
+                Ok(())
+            })
         };
-        read(ask)?;
-        for s in self.donors.iter().filter(|s| s.id != self.from.id) {
-            let at = s.primary(Instant::now() + mesh::PATIENCE)?;
-            read(&|body, most| s.send(&at, body, &[])?.answer(most).and_then(mesh::good))?;
+        read(&self.t.from, &self.host)?;
+        for s in self.t.donors.iter().filter(|s| s.id != self.t.from.id) {
+            read(s, &s.primary(Instant::now() + mesh::PATIENCE)?)?;
         }
-        own.ask(
+        self.own.ask(
             &doc(|o| {
-                o.str("delete", self.here().1);
+                o.str("delete", coll);
                 let a = o.begin_el(ARRAY, b"deletes");
                 let x = o.begin_el(DOC, b"0");
                 among(o, "q");
                 o.i32("limit", 0);
                 o.end(x);
                 o.end(a);
-                o.doc("_range", &self.range_here);
+                o.doc("_range", &self.t.range_here);
                 o.bool("_quiet", true);
                 let w = o.begin_el(DOC, b"writeConcern");
                 o.i32("w", 1);
@@ -505,8 +503,8 @@ impl Take {
             LONG,
         )
         .and_then(mesh::no_write_error)?;
-        let twice = self.store(own, &docs)?;
-        if twice.is_empty() { Ok(()) } else { err(DUP, format!("two shards have a document of {} with the _id {}", self.ns, crate::types::show::json(&twice[0].el()))) }
+        let twice = self.store(&docs)?;
+        if twice.is_empty() { Ok(()) } else { err(DUP, format!("two shards have a document of {} with the _id {}", self.t.ns, crate::types::show::json(&twice[0].el()))) }
     }
 }
 /// Records of retryable writes to documents of some ranges, for the shard that is about to get those.
@@ -699,14 +697,14 @@ mod tests {
     use super::*;
     #[test]
     fn who_asks_how_far_a_copy_is_waits_for_a_turn_without_the_lock() {
-        let set = Arc::new(Set::new("a", "a/localhost:1").unwrap());
+        let set = Set::of_nobody("a", "a/localhost:1");
         let text = String::new;
         let t = Arc::new(Take { id: text(), op: text(), ns: text(), into: text(), from: set, donors: vec![], turn: Arc::default(), range: vec![], range_here: vec![], uuid: vec![], st: Mutex::default(), cv: Condvar::new() });
         let body = doc(|o| {
             o.str("_taken", "1");
             o.i32("most", 100);
         });
-        let before = |srv: &crate::commands::cmd::Server| _ = srv.mesh.as_ref().unwrap().shard.takes.lock().unwrap().insert("1".into(), t.clone());
+        let before = |srv: &crate::commands::cmd::Server| _ = srv.cluster().shard.takes.lock().unwrap().insert("1".into(), t.clone());
         let (most, r) = shard::tests::worst("taken", &body, before, taken, |_| drop(t.st.lock().unwrap()));
         assert!(r.is_ok() && most < Duration::from_millis(500), "{most:?}");
     }

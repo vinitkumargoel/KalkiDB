@@ -86,7 +86,7 @@ pub struct Shard {
     slots: RwLock<HashMap<String, Arc<Slot>>>,
     pub takes: Mutex<HashMap<String, Arc<crate::sharding::moving::Take>>>,
     /// Held while ranges are cleaned, or a new one begins to come in.
-    pub cleaning: Arc<Mutex<()>>,
+    pub cleaning: Mutex<()>,
 }
 /// What a shard knows of a namespace, and who is at work in it.
 #[derive(Default)]
@@ -151,7 +151,7 @@ impl Shard {
             return Ok(n.clone());
         }
         let Some(d) = state::one(&srv.db, OWN, "shardIdentity")? else { return err(NOT_YET_INITIALIZED, "this server has not been added to a sharded cluster yet") };
-        srv.mesh.as_ref().unwrap().set_config(opt_str(&d, "config").unwrap_or(""))?;
+        srv.cluster().set_config(opt_str(&d, "config").unwrap_or(""))?;
         let n = opt_str(&d, "shardName").unwrap_or("").to_string();
         *self.me.write().unwrap() = Some(n.clone());
         Ok(n)
@@ -176,7 +176,7 @@ impl Shard {
     /// Asks the config servers where a namespace is. `known`: the change of its place that this shard has been told of.
     pub fn ask(&self, srv: &Server, ns: &str, known: Option<&str>, ends: Ends) -> Res<(Route, Option<String>)> {
         let me = self.name(srv)?;
-        let m = srv.mesh.as_ref().unwrap();
+        let m = srv.cluster();
         let d = m.config()?.ask(
             &doc(|o| {
                 o.str("_routing", ns);
@@ -340,7 +340,9 @@ pub mod tests {
     pub fn worst(name: &str, body: &[u8], before: impl FnOnce(&Server), run: fn(&mut Cx, &mut Vec<u8>) -> Res<()>, lock: impl Fn(&Server)) -> (Duration, Res<()>) {
         let dir = std::env::temp_dir().join(format!("kalkidb-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let srv = Server::new(Db::open(dir.to_str().unwrap(), false, None).unwrap(), None, false, 0, None, 1, Some(mesh::Mesh::new(Part::Shard, None)));
+        let db = Db::open(dir.to_str().unwrap(), false, None).unwrap();
+        let mesh = mesh::Mesh::new(Part::Shard, None, &db).unwrap();
+        let srv = Server::new(db, None, false, 0, None, 1, Some(mesh));
         srv.db.log.allow(Some(0));
         before(&srv);
         let r = turns::none_left(|| {
@@ -374,7 +376,7 @@ pub mod tests {
             o.str("id", "1");
             o.i32("most", 100);
         });
-        let of = |srv: &Server| srv.mesh.as_ref().unwrap().shard.slot("a.b");
+        let of = |srv: &Server| srv.cluster().shard.slot("a.b");
         let before = |srv: &Server| {
             let slot = of(srv);
             let mut s = slot.st.lock().unwrap();
