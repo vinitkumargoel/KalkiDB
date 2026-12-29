@@ -12,7 +12,11 @@ use std::time::Duration;
 
 /// What the system maps and reads at a time.
 pub const PAGE: usize = 4096;
-/// Usage counts the most memory in units of so many kilobytes.
+/// Can data files be compressed?
+pub const COMPRESSES: bool = true;
+/// Is a block of a file written where it was before? (Not on btrfs, see on_btrfs().)
+pub const IN_PLACE: bool = true;
+/// Usage counts the most memory in units of so many parts of a kilobyte.
 pub(super) const MAXRSS: i64 = 1;
 pub(super) const KEEPIDLE: i32 = libc::TCP_KEEPIDLE;
 
@@ -234,6 +238,16 @@ pub fn drop_cache(f: &File, from: u64, n: u64) {
     // SAFETY: advice only.
     unsafe { libc::posix_fadvise(f.as_raw_fd(), from as i64, n as i64, libc::POSIX_FADV_DONTNEED) };
 }
+/// Has the disk begin to read a part of a file, up to 1 MB, into the system's cache.
+pub fn read_soon(f: &File, from: u64, n: u64) {
+    // SAFETY: advice only.
+    unsafe { libc::posix_fadvise(f.as_raw_fd(), from as i64, n as i64, libc::POSIX_FADV_WILLNEED) };
+}
+/// Has the disk begin to write a part of a file, without waiting for it. Only a flush makes sure that it is there, and tells if it failed.
+pub fn begin_writing(f: &File, from: u64, n: u64) {
+    // SAFETY: a plain call on our own file.
+    unsafe { libc::sync_file_range(f.as_raw_fd(), from as i64, n as i64, libc::SYNC_FILE_RANGE_WRITE) };
+}
 /// Is this directory on btrfs?
 pub fn on_btrfs(dir: &Path) -> bool {
     let Ok(p) = c_path(dir) else { return false };
@@ -263,6 +277,20 @@ pub fn note(f: &File, name: &CStr, b: [u8; 8]) -> io::Result<()> {
     check(unsafe { libc::fsetxattr(f.as_raw_fd(), name.as_ptr(), b.as_ptr().cast(), b.len(), 0) })
 }
 
+/// Lets this process have as many files open as it may, and returns how many.
+pub fn raise_files() -> u64 {
+    // SAFETY: plain settings, with a record of ours.
+    unsafe {
+        let mut r: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) != 0 {
+            return 1024;
+        }
+        r.rlim_cur = r.rlim_max;
+        libc::setrlimit(libc::RLIMIT_NOFILE, &r);
+        r.rlim_max
+    }
+}
+
 // ---- memory and maps ----
 
 /// Lays new memory over a part of a reservation. All of it is there at once, so that using it for the first time costs nothing.
@@ -273,7 +301,14 @@ pub unsafe fn lay_memory(at: *mut u8, n: usize) -> io::Result<()> {
     let r = unsafe { libc::mmap(at.cast(), n, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_POPULATE, -1, 0) };
     if r == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
-/// [super::map_own], with something written into it before it is laid over `at`, all in one step: `write` gets where it is until then.
+/// Shows a part of a file at a place where one is shown already, and it may be written to: a page that is becomes our own copy, and the file stays as it is.
+/// # Safety
+/// Whoever reads there meanwhile must find the same bytes in the file.
+pub unsafe fn map_own(at: *mut u8, n: usize, file: &File, from: u64) -> io::Result<()> {
+    // SAFETY: the caller sees to it.
+    super::unix::mapped(unsafe { libc::mmap(at.cast(), n, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_FIXED | libc::MAP_NORESERVE, file.as_raw_fd(), from as i64) }).map(|_| ())
+}
+/// [map_own], with something written into it before it is laid over `at`, all in one step: `write` gets where it is until then.
 /// # Safety
 /// Whoever reads there meanwhile must find the same bytes in the file with what `write` puts over it.
 pub unsafe fn map_own_with(at: *mut u8, n: usize, file: &File, from: u64, write: impl FnOnce(*mut u8)) -> io::Result<()> {
@@ -292,7 +327,7 @@ pub unsafe fn map_own_with(at: *mut u8, n: usize, file: &File, from: u64, write:
     }
     Ok(())
 }
-/// Pages of [super::map_own] show the file again, without what was written to them.
+/// Pages of [map_own] show the file again, without what was written to them.
 /// # Safety
 /// Nobody needs that any more.
 pub unsafe fn disown(at: *mut u8, n: usize) {
@@ -506,6 +541,28 @@ pub fn errno() -> *mut i32 {
     unsafe { libc::__errno_location() }
 }
 
+/// Ends every connection there is, whoever holds it. A thread that waits for a dead disk can't close its own, and their clients
+/// would wait as long as it does instead of going to another member. Those who connect again get in, unless `doors` are to be shut too.
+pub fn cut_all(doors: bool) {
+    for f in std::fs::read_dir("/proc/self/fd").into_iter().flatten().flatten() {
+        let Some(fd) = f.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
+        // SAFETY: neither call touches our memory beyond `a`. On anything but a socket they fail, and a connection that another
+        // thread closes meanwhile was to end anyway.
+        unsafe {
+            let mut a: libc::sockaddr_storage = std::mem::zeroed();
+            let mut n = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            let of = if doors { libc::getsockname } else { libc::getpeername };
+            if of(fd, (&raw mut a).cast(), &mut n) == 0 && matches!(a.ss_family as i32, libc::AF_INET | libc::AF_INET6) {
+                libc::shutdown(fd, libc::SHUT_RDWR);
+            }
+        }
+    }
+}
+/// Ends the process without another look at anything.
+pub fn end_now() -> ! {
+    // SAFETY: it does not return.
+    unsafe { libc::_exit(1) }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

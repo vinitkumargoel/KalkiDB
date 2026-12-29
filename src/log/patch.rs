@@ -17,7 +17,7 @@
 //!
 //! In a packed segment (see packed.rs) the changes go over a block whenever it is unpacked, and over those that are unpacked already.
 //!
-//! Where the newest segment is written through its map ([sys::DIRECT], Windows), all documents are written whole.
+//! Where the system has no such pages ([sys::OWN_PAGES]), and in a replica set, that is what happens to all of them.
 //!
 //! Segments that may hold patches have the feature PATCHED. Programs that don't know it would show the documents as they were.
 use super::*;
@@ -252,7 +252,7 @@ impl Log {
     /// lock and snapshots need the older versions: so the new document is always kept elsewhere.
     #[allow(clippy::too_many_arguments)]
     fn patch_told(&self, coll: u32, rid: u32, off: u64, was: Option<u64>, now: &[u8], moved: bool, edits: &[Edit], tells: Tells) -> Res<Option<Patched>> {
-        if sys::DIRECT || !moved && (was.is_some() || !self.has_room(now.len())) {
+        if !moved && (was.is_some() || !self.has_room(now.len())) {
             return Ok(None);
         }
         let Some(new) = self.next_patch(off, was, now, edits) else { return Ok(None) };
@@ -295,12 +295,13 @@ impl Log {
         }
         let (slot, doc) = ((off / SEG) as usize, off % SEG + RHDR as u64);
         let base = self.rec(off);
-        if sys::DIRECT || !moved && !base.tail.is_empty() {
-            return Ok(None);
-        }
         let Some(new) = self.next_patch(off, was, now, edits) else { return Ok(None) };
         let this = Patch::read(&new).unwrap();
-        if moved || !this.level() {
+        let elsewhere = moved || !this.level() || !sys::OWN_PAGES;
+        if !elsewhere && !base.tail.is_empty() {
+            return Ok(None);
+        }
+        if elsewhere {
             if !moved && !self.has_room(now.len()) {
                 return Ok(None);
             }
@@ -391,7 +392,7 @@ impl Log {
         let (slot, base) = ((off / SEG) as usize, self.rec(off));
         let this = Patch::read(self.rec(patch).patch()).filter(|p| (p.sum, p.len as usize) == (self.sum(off), base.data.len()));
         let Some(this) = this else { return Ok(None) };
-        if !this.level() || self.replicated() {
+        if !this.level() || self.replicated() || !sys::OWN_PAGES {
             return Ok(Some(this.over(base.data, this.sum)));
         }
         let (packed, doc) = (self.packs.is_packed(slot), off % SEG + RHDR as u64);

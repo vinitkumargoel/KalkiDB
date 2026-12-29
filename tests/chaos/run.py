@@ -38,7 +38,7 @@ def main():
         o.server = mongodb.ROOT
 
     if o.one:  # a process of its own for each test
-        import archive, backup, cluster, history, keyfile, load, members, reshard, restore, shards, tests
+        import archive, backup, cluster, healing, history, keyfile, load, members, reshard, restore, shards, tests, together
         history.self_test()
         name, area, feature, f = next(t for t in tests.TESTS if t[0] == o.one)
         cx, t0 = tests.Cx(o.server, o.seed, o.seconds), time.time()
@@ -66,7 +66,7 @@ def main():
             cluster.clean()
             os._exit(bool(bad or gone))
 
-    import archive, backup, keyfile, members, reshard, restore, shards, tests
+    import archive, backup, healing, keyfile, members, reshard, restore, shards, tests, together
     picked = [t for t in tests.TESTS if any(x in t[0] for x in o.only.split(","))]
     if o.list:
         for name, _, feature, f in picked:

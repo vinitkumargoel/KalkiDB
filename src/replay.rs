@@ -18,7 +18,11 @@ pub struct Applier {
     version: u64,
     /// Settings kept in ordinary collections have changed.
     pub settings: bool,
+    /// Indexes that take long are built beside what follows, so that writes that wait for this member don't wait for them.
+    pub beside: Option<Arc<Db>>,
 }
+/// Collections with more documents get their indexes in this way.
+const LARGE: usize = if cfg!(feature = "tiny-segments") { 5_000 } else { 50_000 };
 /// There is no way back once the log has the record. A restart brings the data in line with the log.
 fn sure<T>(r: Res<T>) -> T {
     r.unwrap_or_else(|e| crate::fail::stop(format_args!("a change made by another member could not be carried out: {}", e.msg)))
@@ -156,11 +160,19 @@ impl Applier {
             }
         }
         // indexes first: that takes long, and reads go on meanwhile
+        let mut late: Vec<(Arc<Coll>, Vec<Vec<u8>>)> = vec![];
         if let Some((d, _)) = &delta {
             for (id, (_, defs)) in &d.colls {
                 let Some(c) = self.coll(db, *id) else { continue };
                 let has: Vec<String> = c.read().ready().map(|i| i.def.name.clone()).collect();
-                for x in defs.iter().filter(|x| !has.iter().any(|h| h == name_of(x))) {
+                let new: Vec<&Vec<u8>> = defs.iter().filter(|x| !has.iter().any(|h| h == name_of(x))).collect();
+                // (a unique one may be what a later record needs to be gone, see yield_to)
+                let plain = |x: &[u8]| !opt_bool(x, "unique", false) && !opt_bool(x, "prepareUnique", false);
+                if self.beside.is_some() && c.read().ids.count > LARGE && !new.is_empty() && new.iter().all(|x| plain(x)) {
+                    late.push((c, new.into_iter().cloned().collect()));
+                    continue;
+                }
+                for x in new {
                     c.build_index(&db.log, crate::index::Def::parse(x)?, |a, b| Ok(a.name == b.name), &mut || Ok(()))?;
                 }
             }
@@ -172,11 +184,12 @@ impl Applier {
         let old: Vec<Arc<Coll>> = ids.iter().filter_map(|&id| self.coll(db, id)).collect();
         let mut data: HashMap<u32, Changing> = HashMap::new();
         for c in &old {
-            data.insert(c.id, db.take(c)?);
+            data.insert(c.id, if delta.is_some() { db.take(c)? } else { db.take_docs(c)? });
         }
         let mut cat = delta.as_ref().map(|_| db.change_catalog());
         let places = db.log.copy_all(g)?;
         let ts = places[0].ts;
+        late.iter().for_each(|(c, defs)| c.set_late(defs));
         let mut now: HashMap<u32, Arc<Coll>> = old.iter().map(|c| (c.id, c.clone())).collect();
         if let (Some((delta, _)), Some(cat)) = (&mut delta, &mut cat) {
             sure(self.catalog(db, delta, cat, &mut data, &mut now, ts));
@@ -206,6 +219,12 @@ impl Applier {
             db.checkpoint(cat, note, ts);
         }
         drop(fresh);
+        drop((data, cat));
+        for (c, _) in late {
+            let db = self.beside.clone().unwrap();
+            let run = move || c.build_late(&db.log);
+            sure(std::thread::Builder::new().name("index".into()).stack_size(8 << 20).spawn(run).map_err(|e| e.into()));
+        }
         Ok(())
     }
     fn catalog(&mut self, db: &Db, delta: &mut Delta, cat: &mut Catalog, data: &mut HashMap<u32, Changing>, now: &mut HashMap<u32, Arc<Coll>>, ts: u64) -> Res<()> {

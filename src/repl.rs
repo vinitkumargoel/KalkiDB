@@ -144,6 +144,13 @@ pub struct State {
     /// Does not stand for election before that.
     pub frozen: Option<Instant>,
     pub maintenance: i32,
+    /// When the disk last did not answer for longer than the set does without a primary. None: it is well, and has been for a while.
+    pub stuck: Option<Instant>,
+    /// Members whose log no longer goes back to where this one is, and whether this one has records that no other has.
+    pub gone: Vec<String>,
+    pub apart: bool,
+    /// The primary's machine answers, but no server does there: it has ended, and nobody need wait for a sign of life.
+    pub fled: bool,
     /// What is known of the members, by their places. This one has an entry too, which says nothing.
     pub others: Vec<Other>,
     /// The last sign of life from a primary, and how long this member does without one before it stands for election.
@@ -162,6 +169,8 @@ pub struct State {
     pub tell: u64,
     /// This member is primary, but fetches what another one still has before it takes writes.
     pub catching: Option<Catching>,
+    /// It has said that there is no room to copy everything.
+    told: bool,
     /// When it may take over from a primary of lower priority.
     takeover: Option<Instant>,
 }
@@ -183,6 +192,12 @@ pub struct Repl {
     pub moves: AtomicU64,
     /// There are other members.
     several: AtomicBool,
+    /// They could go on without this one, as far as is known.
+    spare: AtomicBool,
+    /// The election timeout in milliseconds.
+    limit: AtomicU64,
+    /// Since when what is kept is being written, by log::millis(). 0: it is not.
+    keeping: AtomicU64,
     /// Transactions are to be ended, now that this member is no longer primary.
     purge: AtomicBool,
     /// It became primary, and may have to clear away what others left.
@@ -197,6 +212,10 @@ pub struct Repl {
 pub const NONE: &str = "not running with --replSet";
 fn none<T>() -> Res<T> {
     err(94, "no replset config has been received")
+}
+/// Tells the operator. On a thread of its own: the log may be on the disk that does not answer.
+fn say(msg: String) {
+    std::thread::spawn(move || crate::server::say('W', "REPL", &msg));
 }
 fn put_optime(o: &mut Vec<u8>, key: &str, s: &Stamp) {
     let d = o.begin_el(DOC, key.as_bytes());
@@ -241,6 +260,10 @@ impl Repl {
             elected: None,
             frozen: None,
             maintenance: 0,
+            stuck: None,
+            gone: vec![],
+            apart: false,
+            fled: false,
             others: vec![],
             heard: Instant::now(),
             patience: Duration::from_secs(10),
@@ -252,6 +275,7 @@ impl Repl {
             beat: 0,
             tell: 0,
             catching: None,
+            told: false,
             takeover: None,
         };
         let r = Repl {
@@ -264,6 +288,9 @@ impl Repl {
             told: Condvar::new(),
             moves: AtomicU64::new(0),
             several: AtomicBool::new(several),
+            spare: AtomicBool::new(false),
+            limit: AtomicU64::new(0),
+            keeping: AtomicU64::new(0),
             purge: AtomicBool::new(false),
             sweep: AtomicBool::new(false),
             base: Mutex::default(),
@@ -297,6 +324,9 @@ impl Repl {
     }
     /// Changes what is kept: on disk first, then in memory. When it cannot be written nothing changes.
     pub fn update(&self, st: &mut State, change: impl FnOnce(&mut Kept)) -> Res<()> {
+        if st.stuck.is_some() {
+            return err(NOT_READY, "this member's disk does not answer"); // whoever asks for the state would wait as well
+        }
         let mut next = st.kept.clone();
         change(&mut next);
         self.keep(&next)?;
@@ -304,7 +334,25 @@ impl Repl {
         Ok(())
     }
     pub fn keep(&self, k: &Kept) -> Res<()> {
-        k.write(&self.path).map_err(|e| e.into())
+        self.keeping.store(crate::log::millis(), Relaxed);
+        let r = k.write(&self.path);
+        self.keeping.store(0, Relaxed);
+        r.map_err(|e| e.into())
+    }
+    /// Ends the server if its disk hangs while a lock is held that everything here needs, as then it can neither hand over nor answer
+    /// anybody. The others see at once that it has ended. Takes no lock itself.
+    fn watch(&self, srv: &Server) {
+        const LEAST: Duration = Duration::from_secs(10);
+        while !srv.quit.load(Acquire) {
+            std::thread::sleep(Duration::from_millis(250));
+            let slow = srv.db.log.blocked().max(crate::log::ago(&self.keeping));
+            if slow >= LEAST.max(Duration::from_millis(self.limit.load(Relaxed))) && self.spare.load(Relaxed) {
+                say(format!("the disk has not finished a write for {} seconds, and nothing goes on without it. This server ends, so that another one takes over", slow.as_secs()));
+                std::thread::sleep(Duration::from_millis(100));
+                crate::sys::cut_all(true); // the process stays until the disk answers, and so would its connections
+                crate::sys::end_now();
+            }
+        }
     }
     /// Are there other members?
     pub fn several(&self) -> bool {
@@ -387,7 +435,7 @@ impl Repl {
     /// Runs for as long as the server does: finds this member in the configuration, and holds elections.
     pub fn run(&self, srv: &Arc<Server>) {
         self.commit(srv);
-        for (name, f) in [("copy", Repl::follow as fn(&Repl, &Arc<Server>)), ("report", |r, s| r.report(s))] {
+        for (name, f) in [("copy", Repl::follow as fn(&Repl, &Arc<Server>)), ("report", |r, s| r.report(s)), ("watch", |r, s| r.watch(s))] {
             let srv = srv.clone();
             let t = std::thread::Builder::new().name(name.into()).stack_size(8 << 20).spawn(move || {
                 let _vital = crate::net::Vital("replication");
@@ -411,7 +459,9 @@ impl Repl {
     /// Does whatever is to be done now. Returns how long there will be nothing else, unless there is news.
     fn look(&self, srv: &Arc<Server>) -> Duration {
         let mut st = self.lock();
-        if let Some(c) = st.offer.take() {
+        // (it goes to the disk while others wait for the state)
+        let well = st.stuck.is_none();
+        if let Some(c) = st.offer.take_if(|_| well) {
             if st.kept.config.as_ref().is_some_and(|old| !c.newer(old)) {
                 return Duration::ZERO;
             }
@@ -446,8 +496,16 @@ impl Repl {
         self.tend(srv, &mut st);
         let now = Instant::now();
         let limit = st.timeout();
+        srv.db.wait_for(c.members.iter().zip(&st.others).enumerate().filter(|(i, (m, x))| *i != me && !m.arbiter && x.applied.ts > 0).map(|(_, (_, x))| x.applied.ts).collect());
+        self.limit.store(limit.as_millis() as u64, Relaxed);
+        self.spare.store(c.members.iter().zip(&st.others).enumerate().filter(|(i, (m, x))| *i != me && m.vote() && x.up(limit)).count() >= c.majority(), Relaxed);
+        self.see_disk(srv, &mut st, limit);
+        st = match self.recover(srv, st) {
+            Ok(st) => st,
+            Err(wait) => return wait,
+        };
         if st.role == Role::Primary {
-            let there = c.members.iter().enumerate().filter(|(i, m)| m.votes > 0 && (*i == me || st.others[*i].up(limit))).count();
+            let there = c.members.iter().enumerate().filter(|(i, m)| m.vote() && (*i == me || st.others[*i].up(limit))).count();
             if there < c.majority() {
                 eprintln!("replication: cannot see a majority of the members");
                 self.step_down(srv, &mut st);
@@ -459,9 +517,10 @@ impl Repl {
                 }
                 return Duration::from_millis(20);
             }
+            self.take_in(srv, &mut st);
             return limit / 10;
         }
-        if st.role != Role::Secondary || st.maintenance > 0 || !c.members[me].electable() {
+        if st.role != Role::Secondary || st.resting() || !c.members[me].electable() {
             return Duration::from_secs(1);
         }
         if let Some(t) = st.frozen {
@@ -489,6 +548,7 @@ impl Repl {
             return Duration::from_millis(100);
         }
         st.takeover = None;
+        let fled = st.fled;
         // Whoever started the set becomes its first primary, as people expect: they go on there with creating a user. The others
         // give it time.
         let patience = if st.kept.term == 0 && st.starter || c.voters() == 1 { Duration::ZERO } else { st.patience };
@@ -508,9 +568,124 @@ impl Repl {
             // round is over and is long beside it: else the next round of two candidates would end like this one.
             let took = if st.others.iter().any(|x| x.heard > Some(now)) { now.elapsed() } else { Duration::ZERO };
             let random = (limit.min(Duration::from_millis(1500)) / 3).max((took * 2).min(limit / 2));
-            st.patience = (limit / 4).min(Duration::from_secs(1)).max(took) + random_ms(random.as_millis() as i64);
+            st.patience = if fled { Duration::from_millis(100) + random_ms(200) } else { (limit / 4).min(Duration::from_secs(1)).max(took) + random_ms(random.as_millis() as i64) };
         }
         if c.voters() == 1 { Duration::from_secs(1) } else { st.patience.min(Duration::from_millis(if hurry { 50 } else { 200 })) }
+    }
+    /// Notes whether the disk answers. A member whose disk does not is no good for reads or as primary, though it still talks to others.
+    fn see_disk(&self, srv: &Server, st: &mut State, limit: Duration) {
+        let (now, slow) = (Instant::now(), srv.db.log.stuck());
+        match st.stuck {
+            None if slow >= limit => {
+                st.stuck = Some(now);
+                say(format!("the disk has not finished a write for {} seconds", slow.as_secs()));
+                self.beat_now(st);
+                self.changed(srv);
+            }
+            Some(_) if slow >= Duration::from_secs(1) => st.stuck = Some(now),
+            Some(t) if now - t > limit => {
+                st.stuck = None;
+                say("the disk answers again".into());
+                self.beat_now(st);
+                self.changed(srv);
+            }
+            _ => {}
+        }
+    }
+    /// What this member does about its own faults, when the others can do without it: it hands over, or gets its data anew. Err: how long to
+    /// wait until the next look.
+    fn recover<'a>(&'a self, srv: &Arc<Server>, mut st: MutexGuard<'a, State>) -> Result<MutexGuard<'a, State>, Duration> {
+        let reigns = st.role == Role::Primary && st.catching.is_none();
+        if st.stuck.is_some() {
+            let Some(next) = self.successor(srv, &st).filter(|_| reigns) else { return Ok(st) };
+            say(format!("handing over to {}, as this server's disk does not answer", st.others[next].host));
+            self.step_down(srv, &mut st);
+            crate::sys::cut_all(false); // before the request to the next one, which would be cut too
+            hand_over(st, Some(next));
+            return Err(Duration::ZERO);
+        }
+        if !crate::params::on("resyncAutomatically") {
+            return Ok(st);
+        }
+        let hurt = srv.db.is_hurt();
+        if hurt && reigns && self.spared(&st) {
+            let next;
+            (st, next) = self.level(srv, st);
+            if next.is_some() {
+                say("handing over, as this server's data files are damaged".into());
+                self.step_down(srv, &mut st);
+                hand_over(st, next);
+                return Err(Duration::ZERO);
+            }
+        }
+        // only from a set that is alive, and has everything that was ever confirmed
+        let good = st.primary.is_some_and(|p| Some(p) != st.me && st.primary_up() && !st.others[p].damaged);
+        if !good || st.role == Role::Primary {
+            return Ok(st);
+        }
+        if hurt && st.role == Role::Secondary && self.spared(&st) {
+            self.anew(srv, &mut st, true, "its data files are damaged");
+        } else if st.role == Role::Recovering && !st.gone.is_empty() {
+            let (c, limit, mine) = (st.kept.config.as_ref().unwrap(), st.timeout(), order(&srv.db.log.last()));
+            // somebody else's log may go back further
+            let hope = |(i, x): (usize, &Other)| {
+                let use_it = Some(i) == st.primary || c.chaining && x.up(limit) && x.role == Role::Secondary && order(&x.applied) > mine;
+                Some(i) != st.me && !c.members[i].arbiter && use_it && !st.gone.contains(&x.host)
+            };
+            if !st.others.iter().enumerate().any(hope) {
+                let keep = st.apart;
+                self.anew(srv, &mut st, keep, "it was away for longer than the others' logs go back");
+            }
+        }
+        Ok(st)
+    }
+    /// Copies everything from the others again. What is here is moved aside if it is damaged, or if somebody may miss some of it: `keep`, or
+    /// this member has been primary, and has writes that no other member got. Returns only if that is not possible.
+    fn anew(&self, srv: &Server, st: &mut State, keep: bool, why: &str) {
+        let keep = keep || st.kept.led;
+        if keep && !srv.db.log.fits_twice() {
+            if !st.told {
+                say(format!("{why}, so this server has to copy everything from the others. It would keep its old files, but the disk has no room for both: empty its folder and start it again"));
+                st.told = true;
+            }
+            return;
+        }
+        match self.update(st, |k| (k.copying, k.copied, k.cut) = (if keep { 1 } else { 2 }, None, None)) {
+            Ok(()) => crate::pull::start_over(srv, &format!("{why}, so this server copies everything from the others")),
+            Err(e) => eprintln!("replication: {why}, but this server cannot start over: {}", e.msg),
+        }
+    }
+    /// For a start whose data files are damaged: where the set is alive without this member, its files are moved aside, and it copies the data
+    /// from the others. Returns why that is not possible.
+    pub fn rescue(&self, dir: &Path) -> String {
+        const WAIT: Duration = Duration::from_secs(60);
+        let c = match self.config() {
+            Some(c) if c.members.len() > 1 => c,
+            _ => return "there is no other member to copy the data from".into(),
+        };
+        let ask = oplog::doc(|o| {
+            o.i32("hello", 1);
+            o.str("$db", "admin");
+        });
+        let leads = |h: &str| {
+            let r = Peer::dial(h, Duration::from_secs(2)).and_then(|mut p| p.call(&ask, Duration::from_secs(2)));
+            r.is_ok_and(|d| opt_bool(&d, "isWritablePrimary", false) && opt_str(&d, "setName") == Some(&self.name))
+        };
+        let end = Instant::now() + WAIT;
+        loop {
+            if let Some(m) = c.members.iter().find(|m| leads(&m.host)) {
+                let mut st = self.lock();
+                let r = self.update(&mut st, |k| (k.copying, k.copied, k.cut) = (1, None, None));
+                return match r.and_then(|_| Ok(crate::pull::make_way(dir, 1)?)) {
+                    Ok(()) => crate::pull::again(&format!("{} is primary, so this server copies the data from the set", m.host)),
+                    Err(e) => format!("its files could not be moved aside: {}", e.msg),
+                };
+            }
+            if Instant::now() > end || crate::stopped() {
+                return "no primary was found to copy the data from".into();
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
     }
     /// Takes over a configuration in which this member has the given place, or none.
     fn adopt(&self, srv: &Server, st: &mut State, c: Config, me: Option<usize>) -> Res<()> {
@@ -669,7 +844,7 @@ impl Repl {
         let st = self.lock();
         let c = st.kept.config.as_ref();
         let few = c.is_some_and(|c| {
-            let arbiters = c.members.iter().filter(|m| m.votes > 0 && m.arbiter).count();
+            let arbiters = c.members.iter().filter(|m| m.vote() && m.arbiter).count();
             arbiters > 0 && c.voters() - arbiters <= c.majority()
         });
         Concern { w: if few { W::N(1) } else { W::Mode("majority".into()) }, j: false, most: 0, from: crate::session::IMPLICIT }
@@ -732,13 +907,13 @@ impl Repl {
                 o.raw(ARRAY, key.as_bytes(), &V::array(all).b);
             }
         };
-        list(o, "hosts", &|m| m.electable());
+        list(o, "hosts", &|m| !m.arbiter && m.priority > 0.0);
         list(o, "passives", &|m| !m.arbiter && m.priority == 0.0);
         list(o, "arbiters", &|m| m.arbiter);
         o.str("setName", &c.name);
         o.int("setVersion", c.version);
         o.bool(primary, writable);
-        o.bool("secondary", st.role == Role::Secondary || st.role == Role::Primary && !writable);
+        o.bool("secondary", st.role == Role::Secondary && st.stuck.is_none() || st.role == Role::Primary && !writable);
         if let Some(p) = st.primary {
             o.str("primary", &c.members[p].host);
         }
@@ -806,7 +981,7 @@ pub fn readable(cx: &Cx) -> Res<()> {
     }
     let mode = opt_str(opt_doc(cx.body, "$readPreference"), "mode");
     let st = r.lock();
-    if st.maintenance > 0 {
+    if st.resting() && st.role != Role::Primary {
         return err(NOT_READY, "node is recovering");
     }
     match st.role {

@@ -60,7 +60,7 @@ pub use patch::{LEAST, Patched, Tells, over_any};
 pub use splice::Edit;
 use patch::{PATCHED, Patches};
 use packed::{PACKED, Packs};
-pub use memory::{Asked, ask, fetch, in_memory, miss, missed, paced};
+pub use memory::{Asked, ago, ask, fetch, in_memory, millis, miss, missed, paced};
 use memory::*;
 pub use recover::{readable, settle};
 use recover::*;
@@ -75,6 +75,11 @@ const FEWEST: usize = SLOTS / 32;
 const SHDR: u64 = 64;
 const RHDR: usize = 16;
 pub const RESTORE: &str = "Restore a backup, or save what can be read with --repairTo <new directory>";
+/// Did the files not open because some are damaged or missing? Then other members may help. Everything else, such as a full disk, another
+/// server in the same directory or a newer format, is no fault of the data.
+pub fn is_damage(e: &io::Error) -> bool {
+    e.to_string().contains(RESTORE)
+}
 /// It begins with letters of the name that KalkiDB had first, because that is how all existing data files begin.
 const MAGIC: &[u8; 8] = b"SPDBSEG2";
 /// Up to format 1.
@@ -88,7 +93,7 @@ const FORMAT: u8 = 2;
 /// the data again.
 const FEATURES: u32 = PACKED | PATCHED;
 /// The window grows and shrinks by this much.
-const CHUNK: u64 = SEG / 128;
+const CHUNK: u64 = if SEG / 128 > sys::PAGE as u64 { SEG / 128 } else { sys::PAGE as u64 };
 /// Disk space new documents do not get, so that deleting and cleaning up still work on a full disk.
 const SPARE: u64 = 2 * SEG;
 /// A network thread waits so long at most for another one that hands writes to the files.
@@ -408,6 +413,8 @@ pub struct Log {
     sync_lock: Mutex<()>,
     /// How far the file "list" says the log had got: sequence number, position.
     listed: Mutex<(u64, u64)>,
+    /// How far it can say so by now. See owe().
+    owed: Mutex<Option<(u64, u64)>>,
     /// There is such a file.
     has_list: AtomicBool,
     /// Someone has deleted the files under the running server. What is in them can still be read, but nothing new would last.
@@ -422,6 +429,10 @@ pub struct Log {
     pub fsyncs: AtomicU64,
     /// When the flush that is running began, by millis(). 0: none is.
     flushing: AtomicU64,
+    /// The same for handing writes to the files.
+    pushing: AtomicU64,
+    /// The same for getting room in them, with the lock on the end of the log held.
+    holding: AtomicU64,
     /// How long the last one took, in microseconds.
     took: AtomicU64,
     /// Seconds for which documents may still be missing from memory.
@@ -507,6 +518,17 @@ pub fn prefetch<T>(p: *const T) {
 /// The slot that a segment's file belongs to, by its name.
 fn slot_of(path: &Path) -> Option<usize> {
     path.file_name()?.to_str()?.strip_suffix(".seg")?.parse().ok()
+}
+/// Has a segment that is longer than its records say where they end, in case a crash came before roll() could do it. The header of the
+/// next segment says it too, but that one may be cleaned away, which must find this on disk.
+fn note_end(file: &File, end: u64) -> io::Result<()> {
+    let mut there = [0; 4];
+    file.read_exact_at(&mut there, 44)?;
+    if u32::from_le_bytes(there) as u64 != end {
+        file.write_all_at(&(end as u32).to_le_bytes(), 44)?;
+        file.sync_all()?;
+    }
+    Ok(())
 }
 /// Copies the first `len` bytes of a file.
 fn copy_start(mut from: &File, mut to: &File, len: u64) -> io::Result<()> {
@@ -602,6 +624,7 @@ impl Log {
             synced: AtomicU64::new(0),
             sync_lock: Mutex::new(()),
             listed: Mutex::new((0, 0)),
+            owed: Mutex::new(None),
             has_list: AtomicBool::new(false),
             gone: AtomicBool::new(false),
             alone: AtomicBool::new(true),
@@ -611,6 +634,8 @@ impl Log {
             stop: AtomicBool::new(false),
             fsyncs: AtomicU64::new(0),
             flushing: AtomicU64::new(0),
+            pushing: AtomicU64::new(0),
+            holding: AtomicU64::new(0),
             took: AtomicU64::new(0),
             cold: AtomicU32::new(0),
             second: AtomicU32::new(1),
@@ -634,6 +659,7 @@ impl Log {
             let mut rest = vec![0; (m.len() - len) as usize];
             file.read_exact_at(&mut rest, len)?;
             if rest.iter().all(|&b| b == 0) {
+                note_end(&file, len)?;
                 return Ok(file); // it has been cut before, or never needed to be
             }
         }
@@ -645,6 +671,7 @@ impl Log {
                 file.set_len(len)?;
                 if sys::DIRECT {
                     file.set_len(sys::fit(len))?;
+                    note_end(&file, len)?;
                     self.mount(slot, &file)?;
                 }
             }
@@ -655,6 +682,7 @@ impl Log {
         if packed { self.write_plain(slot, &own, len)? } else { copy_start(&file, &own, len)? }
         if sys::DIRECT {
             own.set_len(sys::fit(len))?;
+            note_end(&own, len)?;
         }
         own.sync_all()?;
         drop(file); // not every system puts a file in the place of one that is open
@@ -1144,6 +1172,10 @@ impl Log {
     pub fn tight(&self) -> bool {
         self.tight_for(0)
     }
+    /// Is there room for as much again as the data files take?
+    pub fn fits_twice(&self) -> bool {
+        !self.tight_for(self.usage(&[]).0)
+    }
     /// The same once `more` bytes have been written.
     pub fn tight_for(&self, more: u64) -> bool {
         let short = |taken: u64| sys::disk(&self.dir).is_some_and(|(all, _, free)| free < SPARE.min(all / 4) + more + taken);
@@ -1163,7 +1195,7 @@ impl Log {
     fn extend(&self, t: &mut Tail, size: u64) -> io::Result<()> {
         let want = (t.pos + size.max(t.pos.clamp(256 << 10, 8 << 20))).next_multiple_of(sys::GRAIN);
         let want = want.min(SEG);
-        sys::reserve_room(&t.file, t.alloc, want)?;
+        self.while_held(|| sys::reserve_room(&t.file, t.alloc, want))?;
         if sys::DIRECT {
             self.map_to_write(t.slot, &t.file, t.alloc, want)?;
         }
@@ -1171,8 +1203,18 @@ impl Log {
         t.alloc = want;
         Ok(())
     }
+    /// Does something with the files while the end of the log is locked, and notes since when.
+    fn while_held<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.holding.store(millis(), Relaxed);
+        let r = f();
+        self.holding.store(0, Relaxed);
+        r
+    }
     /// Seals the current segment and starts the next one.
     fn roll(&self, t: &mut Tail) -> io::Result<()> {
+        self.while_held(|| self.begin_next(t))
+    }
+    fn begin_next(&self, t: &mut Tail) -> io::Result<()> {
         let slot = match t.free.last() {
             Some(&s) => s as usize,
             None if t.next_slot < self.slots => t.next_slot,
@@ -1328,7 +1370,10 @@ impl Log {
             }
             Ok(())
         };
-        if let Err(e) = run() {
+        self.pushing.store(millis(), Relaxed);
+        let r = run();
+        self.pushing.store(0, Relaxed);
+        if let Err(e) = r {
             return fail::leave(format_args!("writing the data files failed: {e}"));
         }
         self.pushed.store(upto, Release);
@@ -1406,10 +1451,9 @@ impl Log {
             self.flush_map(slot)?;
             active.sync_data()?;
             if mark {
-                match self.write_list(Some(at)) {
-                    // the data has its room; the older list is still right, it only knows less
-                    Err(e) if sys::no_space(&e) => eprintln!("the disk is full: the list of data files is not up to date"),
-                    r => r?,
+                *self.owed.lock().unwrap() = Some(at);
+                if stopping || self.took.load(Relaxed) < SPINS {
+                    self.owe()?;
                 }
             }
             Ok(())
@@ -1434,6 +1478,20 @@ impl Log {
         self.wake.notify_one();
         at
     }
+    /// Brings the file "list" up to date after segments got full. An older one is still right, it only knows less. That is why a
+    /// slow disk gets a new one once a second at most: its arm goes three times to other places for one, and while much is written,
+    /// several segments may get full in that time.
+    fn owe(&self) -> io::Result<()> {
+        let Some(at) = self.owed.lock().unwrap().take() else { return Ok(()) };
+        match self.write_list(Some(at)) {
+            // the data has its room
+            Err(e) if sys::no_space(&e) => {
+                eprintln!("the disk is full: the list of data files is not up to date");
+                Ok(())
+            }
+            r => r,
+        }
+    }
     /// Which part of the newest segment should get zeros with the flush that is about to begin.
     ///
     /// Its room is reserved, but the first write to a block of it changes what the file system has noted about the file. So the
@@ -1442,8 +1500,8 @@ impl Log {
     /// Whoever reads the file finds zeros there either way. This is only for a slow disk, and for flushes so small that the zeros last for some.
     fn zeros(&self, t: &Tail, upto: u64) -> Option<(u64, u64)> {
         let new = upto.saturating_sub(self.synced());
-        // (btrfs writes everything to a new place)
-        if sys::DIRECT || self.took.load(Relaxed) < SPINS || new == 0 || new > FILL / 8 || self.uncounted.is_some() || self.stop.load(Relaxed) || fail::over() || t.filled > t.pushed + new + 4096 {
+        // (btrfs and APFS write everything to a new place)
+        if sys::DIRECT || !sys::IN_PLACE || self.took.load(Relaxed) < SPINS || new == 0 || new > FILL / 8 || self.uncounted.is_some() || self.stop.load(Relaxed) || fail::over() || t.filled > t.pushed + new + 4096 {
             return None;
         }
         // no byte of a block that has records
@@ -1467,7 +1525,7 @@ impl Log {
             t.filled = at;
         } else if let Some(p) = t.left.iter().find(|p| p.last && Arc::ptr_eq(&p.file, file)) {
             // The segment was full meanwhile and had been cut to its length. (If that fails, the next start does it.)
-            _ = file.set_len(p.to);
+            _ = self.while_held(|| file.set_len(p.to));
         }
     }
     /// The files are no longer there. Where other members have the data, one of them takes over once this server has ended. The only
@@ -1583,11 +1641,33 @@ impl Log {
         w.enough = 0;
         std::mem::take(&mut w.n)
     }
+    /// Has the disk begin with what the files have got since `at`, a segment's number and a place in it, if that is much.
+    fn begin(&self, at: &mut (u64, u64)) {
+        const MUCH: u64 = SEG / 64;
+        let (files, end) = {
+            let t = self.tail.lock().unwrap();
+            let from = |seq: u64| if seq == at.0 { at.1 } else { 0 };
+            let full = t.sealed.len() as u64;
+            let mut files: Vec<_> = t.sealed.iter().enumerate().map(|(i, s)| (s.1.clone(), from(t.seq - full + i as u64), SEG)).collect();
+            // not the block that is still being filled
+            let end = (t.seq, t.pushed / 4096 * 4096);
+            files.push((t.file.clone(), from(t.seq), end.1));
+            (files, end)
+        };
+        if end.0 == at.0 && end.1 < at.1 + MUCH {
+            return;
+        }
+        for (file, from, to) in files.iter().filter(|f| f.1 < f.2) {
+            sys::begin_writing(file, *from, to - from);
+        }
+        *at = end;
+    }
     /// Flushes when asked, and every 100 ms anyway. `done` runs after each flush, also after one that another thread made.
     pub fn sync_loop(&self, done: impl Fn()) {
         let (mut second, mut had) = (Instant::now(), waited());
         let mut asked = 0;
         let mut told = 0; // a flush before the loop began has to be told too
+        let mut begun = (0, 0);
         while !self.stop.load(Relaxed) {
             if fail::failed() {
                 return fail::tell(); // a file that could not be read has been noted only
@@ -1597,8 +1677,18 @@ impl Log {
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
-            let g = self.want.lock().unwrap();
-            drop(self.wake.wait_timeout_while(g, Duration::from_millis(100), |w| w.upto <= self.synced() && self.synced() == told).unwrap());
+            // Much can come in until the next flush. A slow disk begins with it meanwhile, instead of resting first and having all to do then.
+            let looks = if self.took.load(Relaxed) < SPINS { 1 } else { 10 };
+            for i in 1..=looks {
+                let g = self.want.lock().unwrap();
+                let quiet = self.wake.wait_timeout_while(g, Duration::from_millis(100) / looks, |w| w.upto <= self.synced() && self.synced() == told).unwrap().1;
+                if !quiet.timed_out() {
+                    break;
+                }
+                if i < looks {
+                    self.begin(&mut begun);
+                }
+            }
             if self.synced() < self.written() {
                 asked = self.gather(asked);
                 self.sync();
@@ -1614,6 +1704,11 @@ impl Log {
             }
             if second.elapsed().as_secs() > 0 {
                 second = Instant::now();
+                if !fail::over()
+                    && let Err(e) = self.owe()
+                {
+                    fail::leave(format_args!("flushing to disk failed: {e}"));
+                }
                 self.second.fetch_add(1, Relaxed);
                 _ = self.cold.try_update(Relaxed, Relaxed, |n| n.checked_sub(1));
             }
@@ -1649,7 +1744,7 @@ impl Log {
             if sys::DIRECT {
                 self.unmap(slot)?;
             }
-            std::fs::remove_file(self.path(slot))
+            sys::remove(&self.path(slot))
         });
         if let Err(e) = gone {
             if sys::DIRECT && let Err(e) = File::open(self.path(slot)).and_then(|f| self.mount(slot, &f)) {
@@ -1801,14 +1896,60 @@ mod tests {
         drop(f); // the directory of an open file can't go on every system
         std::fs::remove_dir_all(&dir).unwrap();
     }
+    /// The server is killed after it has made a segment and before it has written into the one before where that ends. When the newer one
+    /// is cleaned away, the older one has to know.
+    #[test]
+    fn a_full_segment_knows_its_end() {
+        if !sys::DIRECT {
+            return; // a full segment is as long as its records are
+        }
+        let dir = std::env::temp_dir().join(format!("kalkidb-ends-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = || Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| {}, |_| {}).unwrap();
+        let log = open();
+        let data = vec![7; SEG as usize / 8];
+        (0..10).for_each(|i| _ = log.put(PUT, 1, i, &data).unwrap());
+        log.close();
+        drop(log);
+        let seg = dir.join("00000.seg");
+        let end = || rd32(&std::fs::read(&seg).unwrap()[44..]);
+        let right = end();
+        assert!(right as u64 > SEG / 8 * 7);
+        // both as it was left by the crash, and after a start that has cut it but not said so
+        for cut in [false, true] {
+            let f = File::options().read(true).write(true).open(&seg).unwrap();
+            f.write_all_at(&[0; 4], 44).unwrap();
+            f.set_len(if cut { sys::fit(right as u64) } else { SEG }).unwrap();
+            drop(f);
+            drop(open());
+            assert_eq!(end(), right);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    /// A name is free at once, and what whoever still has the file open reads there stays.
+    #[test]
+    fn removed_files_leave_their_name() {
+        let dir = std::env::temp_dir().join(format!("kalkidb-removed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (one, two) = (dir.join("one"), dir.join("two"));
+        std::fs::write(&one, "old").unwrap();
+        std::fs::hard_link(&one, &two).unwrap();
+        let open = File::open(&two).unwrap();
+        sys::remove(&one).unwrap();
+        assert!(!one.exists());
+        private(&one).unwrap().write_all(b"new").unwrap();
+        assert_eq!(std::fs::read(&two).unwrap(), b"old");
+        drop(open);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     /// On a slow disk zeros go behind the records. They must cover none, and leave a full segment as long as its records are.
     #[test]
     fn zeros_stay_behind_the_records() {
         let dir = std::env::temp_dir().join(format!("kalkidb-zeros-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let log = Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| {}, |_| {}).unwrap();
-        if sys::DIRECT || log.uncounted.is_some() {
-            return std::fs::remove_dir_all(&dir).unwrap(); // no records are written to the file, or it is btrfs, where this is of no use
+        if sys::DIRECT || !sys::IN_PLACE || log.uncounted.is_some() {
+            return std::fs::remove_dir_all(&dir).unwrap(); // no records are written to the file, or it is btrfs or APFS, where this is of no use
         }
         for i in 0..200 {
             log.took.store(SPINS, Relaxed);
@@ -1870,7 +2011,7 @@ mod tests {
     /// Compressed segments show the same records: at once, after a start, to who reads while blocks come and go, and after a cut.
     #[test]
     fn compressed_segments_read_the_same() {
-        if sys::DIRECT {
+        if !sys::COMPRESSES {
             return; // the server refuses to compress there
         }
         let dir = std::env::temp_dir().join(format!("kalkidb-packed-{}", std::process::id()));
