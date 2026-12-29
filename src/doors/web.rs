@@ -430,7 +430,7 @@ impl Visit {
     fn send(&mut self, a: Answer) -> io::Result<()> {
         let web = self.web.clone();
         let (_, most, time) = web.kind.most();
-        let good = matches!(web.kind, Kind::Apps(_)) || matches!(a.code, "CHUNK_RANGE_CLEANUP_PENDING OK" | "NETWORK_INTERFACE_EXCEEDED_TIME_LIMIT Accepted" | "304 Not Modified");
+        let good = matches!(web.kind, Kind::Apps(_)) || matches!(a.code, "200 OK" | "202 Accepted" | "304 Not Modified");
         if !self.last && good && a.body.len() <= LARGE && self.quiet() && !web.srv.quit.load(Acquire) {
             self.idle = web.idle.fetch_add(1, SeqCst) < most;
             if self.idle {
