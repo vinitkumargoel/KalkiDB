@@ -78,23 +78,14 @@ impl Pace {
         Pace(None)
     }
     fn helper() -> Pace {
-        Pace(Some(Self::lost()))
-    }
-    /// How often this thread had to make room for another.
-    fn lost() -> i64 {
-        // SAFETY: a plain call that fills in what it is given.
-        unsafe {
-            let mut u: libc::rusage = std::mem::zeroed();
-            libc::getrusage(libc::RUSAGE_THREAD, &mut u);
-            u.ru_nivcsw as i64
-        }
+        Pace(Some(crate::sys::pushed()))
     }
     /// Between two pieces of work, with nothing locked.
     pub fn keep(&mut self) {
         let Some(seen) = self.0 else { return };
-        if Self::lost() != seen {
+        if crate::sys::pushed() != seen {
             std::thread::sleep(REST);
-            self.0 = Some(Self::lost());
+            self.0 = Some(crate::sys::pushed());
         }
     }
 }
@@ -115,7 +106,7 @@ pub fn beside<T: Send>(helpers: usize, f: &(dyn Fn(&mut Pace) -> T + Sync), own:
                 f(&mut Pace::helper())
             };
             // without it the others do its part
-            quiet(|| Builder::new().name("helper".into()).stack_size(STACK).spawn_scoped(s, work)).ok()
+            crate::sys::quiet(|| Builder::new().name("helper".into()).stack_size(STACK).spawn_scoped(s, work)).ok()
         };
         let all: Vec<_> = (0..helpers).filter_map(help).collect();
         let mut done = vec![own()];

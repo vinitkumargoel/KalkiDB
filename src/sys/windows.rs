@@ -560,6 +560,10 @@ pub fn cores() -> i64 {
     // SAFETY: a plain query.
     unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) as i64 }
 }
+/// How often this thread had to make room for another: the system doesn't tell.
+pub fn pushed() -> i64 {
+    0
+}
 pub fn quiet<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
