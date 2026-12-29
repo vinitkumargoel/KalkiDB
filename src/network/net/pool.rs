@@ -241,7 +241,8 @@ impl Pool {
     }
     /// Starts a thread that the queue has counted already.
     fn start(self: &Arc<Pool>, srv: &Arc<Server>, extra: bool) {
-        let Err(e) = self.hire(srv, extra) else { return };
+        let hired = if extra || crate::base::work::room_for_thread() { self.hire(srv, extra) } else { Err(io::ErrorKind::OutOfMemory.into()) };
+        let Err(e) = hired else { return };
         // another thread gets to it, if there is one
         let mut g = self.queue.lock().unwrap();
         let left = if extra {
