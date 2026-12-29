@@ -230,49 +230,115 @@ fn note_entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<
 pub fn record(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) -> Vec<u8> {
     entry(cx, op_kind(cx.name), took, len, failed, false)
 }
+/// What a command looked at and changed since the last entry about it.
+struct Work {
+    keys: i64,
+    docs: i64,
+    inserted: i64,
+    matched: i64,
+    deleted: i64,
+    modified: i64,
+    /// Keys that indexes got and lost.
+    index_keys: [i64; 2],
+}
+impl Work {
+    fn of(cx: &Cx) -> Work {
+        let index_keys = crate::base::work::keys();
+        let was = cx.told.unwrap_or_default();
+        Work {
+            keys: cx.run.keys as i64 - was[0],
+            docs: cx.run.docs as i64 - was[1],
+            inserted: cx.did[0] - was[2],
+            matched: cx.did[1] - was[3],
+            deleted: cx.did[2] - was[4],
+            modified: cx.nmod - was[5],
+            index_keys,
+        }
+    }
+}
 /// `part`: it may be one statement of several, which tells of its own waits only.
 fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>, part: bool) -> Vec<u8> {
-    let keyed = crate::base::work::keys();
-    let was = cx.told.unwrap_or_default();
-    let (keys, docs, nmod) = (cx.run.keys as i64 - was[0], cx.run.docs as i64 - was[1], cx.nmod - was[5]);
-    let did = [cx.did[0] - was[2], cx.did[1] - was[3], cx.did[2] - was[4]];
-    let ms = took.as_millis() as i64;
+    let work = Work::of(cx);
+    let command = with_comment(cx, shown(cx.name, cx.command.as_deref().unwrap_or(cx.body)));
+    // what was wrong from the start looked at nothing
+    let seeks = SEEKS.contains(&cx.name) && !(failed.is_some() && cx.run.plan.is_empty() && work.docs == 0);
     let mut o = vec![];
     let d = o.begin();
     o.raw(OID, b"_id", &crate::types::bson::new_oid());
     o.str("op", op);
-    let about = || match (cx.arg.as_str().or(explained(cx)), cx.name) {
-        (Some(c), _) => format!("{}.{c}", cx.db),
-        (None, "dbStats") => cx.db.to_string(),
-        (None, "aggregate") => format!("{}.$cmd.aggregate", cx.db),
-        _ => format!("{}.$cmd", cx.db),
-    };
-    o.str("ns", &cx.ns.clone().unwrap_or_else(about));
+    o.str("ns", &cx.ns.clone().unwrap_or_else(|| about(cx)));
     o.bool("isFromPriorityPortConnection", false);
-    let c = cx.command.as_deref().unwrap_or(cx.body);
-    let mut c = shown(cx.name, c);
-    let origin = cx.cursor.1.as_deref();
-    // getMore goes by the comment of its cursor, explain by that of the command it explains
-    let from = if explained(cx).is_some() { Some(cx.arg.v) } else { origin };
-    if let Some(e) = from.and_then(|x| get(x, b"comment")).filter(|_| get(&c, b"comment").is_none()) {
-        c = doc(|o| {
-            iter(&c).for_each(|x| o.el(&x));
-            o.el(&e);
-        });
-    }
-    o.doc("command", &c);
-    if let Some(x) = origin {
+    o.doc("command", &command);
+    if let Some(x) = cx.cursor.1.as_deref() {
         o.doc("originatingCommand", x);
     }
     if cx.cursor.0 != 0 {
         o.i64("cursorid", cx.cursor.0);
     }
     o.int("opid", cx.srv.next_op.load(Relaxed));
-    // what was wrong from the start looked at nothing
-    let seeks = SEEKS.contains(&cx.name) && !(failed.is_some() && cx.run.plan.is_empty() && docs == 0);
+    put_work(cx, &work, seeks, &mut o);
+    if seeks && !matches!(&cx.run.plan[..], "" | "IDHACK" | "EOF") {
+        put_hashes(cx, &command, &mut o);
+    }
+    if !given(cx.name) {
+        o.i32("numYield", 0);
+    }
+    if matches!(cx.name, "find" | "aggregate" | "count" | "distinct") {
+        o.str("queryShapeHash", &seen::shape_hash(cx));
+    }
+    o.str("planRanker", "none");
+    if seeks && matches!(cx.name, "find" | "getMore" | "aggregate" | "distinct" | "mapReduce" | "mapreduce") {
+        o.str("queryFramework", "classic");
+    }
+    if len > 0 {
+        o.int("responseLength", len as i64);
+        o.str("protocol", "op_msg");
+    }
+    o.int("millis", took.as_millis() as i64);
+    o.int("micros", took.as_micros() as i64);
+    waits::put(&mut o, part);
+    let plan = summary(cx);
+    if !plan.is_empty() {
+        o.str("planSummary", &plan);
+    }
+    if let Some(e) = failed {
+        o.f64("ok", 0.0);
+        o.str("errMsg", &e.msg);
+        o.str("errName", crate::base::err::code_name(e.code));
+        o.i32("errCode", e.code);
+    }
+    o.date("ts", now_ms());
+    put_client(cx, &mut o);
+    o.end(d);
+    o
+}
+/// The commands that change documents tell of no yields and results between the numbers of their work.
+fn given(name: &str) -> bool {
+    !matches!(name, "insert" | "delete" | "update")
+}
+/// What a command is about that has noted no collection.
+fn about(cx: &Cx) -> String {
+    match (cx.arg.as_str().or(explained(cx)), cx.name) {
+        (Some(c), _) => format!("{}.{c}", cx.db),
+        (None, "dbStats") => cx.db.to_string(),
+        (None, "aggregate") => format!("{}.$cmd.aggregate", cx.db),
+        _ => format!("{}.$cmd", cx.db),
+    }
+}
+/// getMore goes by the comment of its cursor, explain by that of the command it explains.
+fn with_comment(cx: &Cx, command: Vec<u8>) -> Vec<u8> {
+    let from = if explained(cx).is_some() { Some(cx.arg.v) } else { cx.cursor.1.as_deref() };
+    let Some(e) = from.and_then(|x| get(x, b"comment")).filter(|_| get(&command, b"comment").is_none()) else { return command };
+    doc(|o| {
+        iter(&command).for_each(|x| o.el(&x));
+        o.el(&e);
+    })
+}
+/// How much was looked at, sorted, returned and changed.
+fn put_work(cx: &Cx, work: &Work, seeks: bool, o: &mut Vec<u8>) {
     if seeks {
-        o.int("keysExamined", keys);
-        o.int("docsExamined", docs);
+        o.int("keysExamined", work.keys);
+        o.int("docsExamined", work.docs);
     }
     if cx.run.sorts > 0 {
         o.bool("hasSortStage", true);
@@ -291,85 +357,59 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
     if seeks && (viewed || matches!(cx.name, "find" | "getMore" | "aggregate")) && !cx.open {
         o.bool("cursorExhausted", true);
     }
-    let given = !matches!(cx.name, "insert" | "delete" | "update");
-    if given {
+    if given(cx.name) {
         o.i32("numYield", 0);
     }
     let modifies = matches!(cx.name, "findAndModify" | "findandmodify");
     let removes = modifies && opt_bool(cx.body, "remove", false);
     match cx.name {
-        "insert" => o.int("ninserted", did[0]),
-        _ if cx.name == "delete" || removes => o.int("ndeleted", did[2]),
+        "insert" => o.int("ninserted", work.inserted),
+        _ if cx.name == "delete" || removes => o.int("ndeleted", work.deleted),
         _ if cx.name == "update" || modifies => {
-            o.int("nMatched", did[1]);
-            o.int("nModified", nmod);
-            o.i32("nUpserted", did[0] as i32);
+            o.int("nMatched", work.matched);
+            o.int("nModified", work.modified);
+            o.i32("nUpserted", work.inserted as i32);
         }
         _ => {}
     }
     let new = matches!(cx.name, "insert" | "update") || modifies && !removes;
-    if new && did[0] + nmod > 0 || cx.run.stored > Some(0) {
-        o.int("keysInserted", keyed[0]);
+    if new && work.inserted + work.modified > 0 || cx.run.stored > Some(0) {
+        o.int("keysInserted", work.index_keys[0]);
     }
-    if new && nmod > 0 || did[2] > 0 {
-        o.int("keysDeleted", keyed[1]);
+    if new && work.modified > 0 || work.deleted > 0 {
+        o.int("keysDeleted", work.index_keys[1]);
     }
-    if seeks && given && !matches!(cx.name, "mapReduce" | "mapreduce") {
+    if seeks && given(cx.name) && !matches!(cx.name, "mapReduce" | "mapreduce") {
         o.int("nreturned", cx.nret);
     }
-    if seeks && !matches!(&cx.run.plan[..], "" | "IDHACK" | "EOF") {
-        // getMore goes by the command that opened its cursor
-        let body = origin.unwrap_or(cx.body);
-        let name = if origin.is_some() { iter(body).next().map_or("", |e| std::str::from_utf8(e.key).unwrap_or("")) } else { cx.name };
-        let filter = match name {
-            "find" => opt_doc(body, "filter"),
-            "aggregate" => get(body, b"pipeline").and_then(|p| p.items().next()).and_then(|s| get(s.v, b"$match")).filter(|m| m.t == DOC).map_or(EMPTY, |m| m.v),
-            "update" | "delete" => opt_doc(&c, "q"),
-            _ => opt_doc(body, "query"),
-        };
-        let sort = get(body, b"sort").filter(|e| e.t == DOC).and_then(|e| crate::language::expr::parse_sort(&e).ok()).unwrap_or_default();
-        let coll = iter(body).next().and_then(|e| e.as_str().map(str::to_string)).and_then(|n| cx.srv.db.coll(&format!("{}.{n}", cx.db)).ok().flatten());
-        if let Ok(m) = query::parse_filter(filter) {
-            let (shape, key) = crate::commands::explain::hashes(&m, &sort, None, coll.as_deref());
-            o.str("planCacheShapeHash", &shape);
-            o.str("queryHash", &shape);
-            o.str("planCacheKey", &key);
-        }
+}
+/// The hashes that stand for the shape of the query and for its plans. `command`: as the entry shows it.
+fn put_hashes(cx: &Cx, command: &[u8], o: &mut Vec<u8>) {
+    // getMore goes by the command that opened its cursor
+    let origin = cx.cursor.1.as_deref();
+    let body = origin.unwrap_or(cx.body);
+    let name = if origin.is_some() { iter(body).next().map_or("", |e| std::str::from_utf8(e.key).unwrap_or("")) } else { cx.name };
+    let filter = match name {
+        "find" => opt_doc(body, "filter"),
+        "aggregate" => get(body, b"pipeline").and_then(|p| p.items().next()).and_then(|s| get(s.v, b"$match")).filter(|m| m.t == DOC).map_or(EMPTY, |m| m.v),
+        "update" | "delete" => opt_doc(command, "q"),
+        _ => opt_doc(body, "query"),
+    };
+    let sort = get(body, b"sort").filter(|e| e.t == DOC).and_then(|e| crate::language::expr::parse_sort(&e).ok()).unwrap_or_default();
+    let coll = iter(body).next().and_then(|e| e.as_str().map(str::to_string)).and_then(|n| cx.srv.db.coll(&format!("{}.{n}", cx.db)).ok().flatten());
+    if let Ok(m) = query::parse_filter(filter) {
+        let (shape, key) = crate::commands::explain::hashes(&m, &sort, None, coll.as_deref());
+        o.str("planCacheShapeHash", &shape);
+        o.str("queryHash", &shape);
+        o.str("planCacheKey", &key);
     }
-    if !given {
-        o.i32("numYield", 0);
+}
+fn put_client(cx: &Cx, o: &mut Vec<u8>) {
+    let (who, users) = (&cx.sess.who, &cx.sess.users);
+    o.str("client", who.addr.rsplit_once(':').map_or("", |x| x.0));
+    if !who.app().is_empty() {
+        o.str("appName", who.app());
     }
-    if matches!(cx.name, "find" | "aggregate" | "count" | "distinct") {
-        o.str("queryShapeHash", &seen::shape_hash(cx));
-    }
-    o.str("planRanker", "none");
-    if seeks && matches!(cx.name, "find" | "getMore" | "aggregate" | "distinct" | "mapReduce" | "mapreduce") {
-        o.str("queryFramework", "classic");
-    }
-    if len > 0 {
-        o.int("responseLength", len as i64);
-        o.str("protocol", "op_msg");
-    }
-    o.int("millis", ms);
-    o.int("micros", took.as_micros() as i64);
-    waits::put(&mut o, part);
-    let plan = summary(cx);
-    if !plan.is_empty() {
-        o.str("planSummary", &plan);
-    }
-    if let Some(e) = failed {
-        o.f64("ok", 0.0);
-        o.str("errMsg", &e.msg);
-        o.str("errName", crate::base::err::code_name(e.code));
-        o.i32("errCode", e.code);
-    }
-    o.date("ts", now_ms());
-    o.str("client", cx.sess.who.addr.rsplit_once(':').map_or("", |x| x.0));
-    if !cx.sess.who.app().is_empty() {
-        o.str("appName", cx.sess.who.app());
-    }
-    put_users(&mut o, "allUsers", &cx.sess.users);
-    o.str("user", &cx.sess.users.first().map_or(String::new(), |u| format!("{}@{}", u.0, u.1)));
-    o.end(d);
-    o
+    put_users(o, "allUsers", users);
+    o.str("user", &users.first().map_or(String::new(), |u| format!("{}@{}", u.0, u.1)));
 }
