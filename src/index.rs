@@ -5,6 +5,7 @@ use crate::collation::{self, Rule};
 use crate::err::*;
 use crate::plan::{Range, Seek, Test, after};
 use crate::query::{Cmp, M, P, Path, seg_index};
+use crate::sorted::Run;
 use crate::spec::{self, Kind};
 use std::sync::atomic::{AtomicU8, AtomicU64};
 
@@ -81,6 +82,10 @@ impl Def {
         };
         let flag = |k| opt_bool(d, k, false);
         Ok(Def { name, key, key_doc, unique: flag("unique"), prepare: flag("prepareUnique"), sparse, partial, ttl, hidden: flag("hidden"), rule, kind, v: opt_int(d, "v", 2) as i32, extra: spec::extras(d, text) })
+    }
+    /// Another one that is the same.
+    pub fn again(&self) -> Res<Def> {
+        Def::parse(&self.to_doc())
     }
     /// Is this its key pattern? 1 and 1.0 are the same.
     pub fn keyed(&self, key: &[u8]) -> bool {
@@ -192,6 +197,8 @@ pub struct Index {
     /// Of whatever a snapshot at this optime or later sees in another version, Extra::replaced() was told if its keys here changed.
     /// Known from the first change on that is remembered while the index is complete.
     pub from: u64,
+    /// Its tree is being made from all documents at once: what changes meanwhile.
+    pub late: Option<Late>,
 }
 pub const SEEN_I32: u8 = 1;
 pub const SEEN_I64: u8 = 2;
@@ -204,7 +211,7 @@ pub const SEEN_MISSING: u8 = 32; // looks like null in a key
 #[derive(Default)]
 pub struct Keys {
     /// Bytes the keys take together.
-    size: usize,
+    pub(crate) size: usize,
     pub v: Vec<Vec<u8>>,
     pub multikey: bool,
     /// As in Index.
@@ -217,11 +224,45 @@ pub struct Keys {
     want: Option<(Vec<u8>, Vec<u8>)>,
 }
 
+impl Keys {
+    /// Takes over what another says about types and shape, not its keys.
+    pub fn merge(&mut self, k: Keys) {
+        self.multikey |= k.multikey;
+        self.cut |= k.cut;
+        self.seen.iter_mut().zip(&k.seen).for_each(|(a, b)| *a |= b);
+        if !k.arrays.is_empty() {
+            self.arrays.resize(k.arrays.len(), 0);
+            self.arrays.iter_mut().zip(&k.arrays).for_each(|(a, b)| *a |= b);
+        }
+        let had = self.paths.len();
+        self.paths.extend(k.paths.into_iter().filter(|p| self.paths[..had].binary_search(p).is_err()).collect::<Vec<_>>());
+        if self.paths.len() > had {
+            self.paths.sort();
+        }
+    }
+}
+/// What came to an index while its first keys were gathered, in order: a key with its record id, and whether it was added.
+pub type Late = Vec<(bool, Vec<u8>)>;
+
 impl Index {
+    /// Adds a key with its record id, which must be new, or notes it for later.
+    pub fn add(&mut self, key: &[u8]) {
+        match &mut self.late {
+            Some(l) => l.push((true, key.to_vec())),
+            None => self.tree.insert(key),
+        }
+    }
+    /// Takes a key out.
+    pub fn cut_out(&mut self, key: &[u8]) {
+        match &mut self.late {
+            Some(l) => l.push((false, key.to_vec())),
+            None => _ = self.tree.remove(key),
+        }
+    }
     pub fn new(def: Def) -> Index {
         let seen = def.key.iter().map(|_| AtomicU8::new(0)).collect();
         static BORN: AtomicU64 = AtomicU64::new(0);
-        Index { def, tree: Tree::default(), multikey: false, arrays: vec![], cut: false, paths: vec![], seen, uses: AtomicU64::new(0), since: crate::expr::now(), upto: NO_RID, born: BORN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, from: u64::MAX }
+        Index { def, tree: Tree::default(), multikey: false, arrays: vec![], cut: false, paths: vec![], seen, uses: AtomicU64::new(0), since: crate::expr::now(), upto: NO_RID, born: BORN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, from: u64::MAX, late: None }
     }
     pub fn keys(&self, doc: &[u8]) -> Res<Keys> {
         self.def.keys(doc)
@@ -255,7 +296,7 @@ impl Index {
         self.note(&k);
         for key in &mut k.v {
             key.extend_from_slice(&rid.to_be_bytes());
-            self.tree.insert(key);
+            self.add(key);
         }
     }
     /// Do all documents with a key from lo up to hi match the filter, so that they need not be looked at? True only for the
@@ -548,17 +589,7 @@ impl Def {
             let mut o = Vec::with_capacity(32);
             for (i, (p, (_, desc))) in parts.iter().zip(&self.key).enumerate() {
                 encode_dir(&p.e, *desc, &mut o);
-                k.seen[i] |= match p.e.t {
-                    I32 => SEEN_I32,
-                    I64 => SEEN_I64,
-                    DOUBLE if p.e.as_f64() == 0.0 && p.e.as_f64().is_sign_negative() => SEEN_OTHER,
-                    DOUBLE => SEEN_F64,
-                    NULL => SEEN_NULL,
-                    MISSING => SEEN_MISSING,
-                    STR if self.rule.is_some() => SEEN_OTHER,
-                    STR | OID | BOOL | DATE | MINKEY | MAXKEY => 0,
-                    _ => SEEN_OTHER,
-                };
+                k.seen[i] |= type_seen(&p.e, self.rule.is_some());
             }
             if o.len() > MAX_KEY {
                 cut_key(&mut o);
@@ -608,6 +639,184 @@ impl Def {
             self.expand(parts.iter().map(|p| if !on(p) { *p } else { Part2 { e: if p.rest.is_empty() { undef } else { El::MISSING }, rest: &[] } }).collect(), k)?;
         }
         Ok(())
+    }
+}
+/// Gathers the keys of many documents, one behind the other in one piece of memory. What most documents are like goes a short way,
+/// and all else by Def::make().
+pub struct Gather<'d> {
+    def: &'d Def,
+    /// The first parts of the fields' paths, each once, and which of them each field begins with. None: always the long way.
+    quick: Option<(Names<'d>, Vec<usize>)>,
+    /// What the documents have said about types and shape; no keys.
+    pub told: Keys,
+    pub run: Run,
+    /// Each field has a path of one part, and no two are the same.
+    short: bool,
+    /// How far into the documents it had to read, at most, if that is to be found out.
+    pub measures: bool,
+    pub reach: usize,
+    reader: Option<crate::text::Reader>,
+}
+/// An index with more fields than this goes the long way.
+const FIELDS: usize = 8;
+impl<'d> Gather<'d> {
+    pub fn new(def: &'d Def, run: Run) -> Gather<'d> {
+        let plain = matches!(def.kind, Kind::Plain | Kind::Hashed | Kind::Geo(_)) && def.key.len() <= FIELDS && !def.key.iter().any(|(p, _)| p.numbered() || p.segs.is_empty());
+        let quick = plain.then(|| {
+            let mut names: Vec<&[u8]> = vec![];
+            let nth = def.key.iter().map(|(p, _)| {
+                names.iter().position(|n| **n == *p.segs[0]).unwrap_or_else(|| {
+                    names.push(&p.segs[0]);
+                    names.len() - 1
+                })
+            });
+            let nth = nth.collect();
+            (Names::new(names.into_iter()), nth)
+        });
+        let short = quick.as_ref().is_some_and(|(names, _)| names.len() == def.key.len()) && def.key.iter().all(|(p, _)| p.segs.len() == 1);
+        Gather { def, quick, short, measures: false, told: Keys { seen: vec![0; def.key.len()], ..Keys::default() }, run, reach: 0, reader: None }
+    }
+    /// Adds the keys of a document. The collation has to be the index's, see collation::under().
+    pub fn add(&mut self, doc: &[u8], rid: u32) -> Res<()> {
+        let def = self.def;
+        self.run.of(rid);
+        if def.partial.as_ref().is_some_and(|(_, m)| !m.matches(doc)) {
+            return Ok(());
+        }
+        let done = match &def.kind {
+            Kind::Geo(g) => self.place(g, doc)?,
+            Kind::Text(t) => {
+                let reader = self.reader.get_or_insert_with(|| t.reader());
+                t.gather(def, doc, reader, &mut self.told, &mut self.run)?;
+                true
+            }
+            Kind::Wild(w) => w.gather(def, doc, &mut self.told, &mut self.run)?,
+            _ => self.values(doc)?,
+        };
+        if !done {
+            self.run.back();
+            let k = def.make(doc)?;
+            for key in &k.v {
+                self.run.add(&def.name, |o| o.extend_from_slice(key))?;
+            }
+            self.told.merge(k);
+        }
+        if self.measures && (self.quick.is_none() || matches!(def.kind, Kind::Geo(_))) {
+            self.reach = self.reach.max(doc.len());
+        }
+        self.run.keep();
+        Ok(())
+    }
+    /// The first point of a document, alone in its index and in no array.
+    fn place(&mut self, g: &crate::geokeys::Geo, doc: &[u8]) -> Res<bool> {
+        let [(path, _)] = &self.def.key[..] else { return Ok(false) };
+        let mut e = El { t: DOC, key: b"", v: doc };
+        for s in &path.segs {
+            if e.t != DOC {
+                return Ok(false);
+            }
+            let Some(x) = get(e.v, s) else { return Ok(false) };
+            e = x;
+        }
+        let Some(cell) = g.one(&e) else { return Ok(false) };
+        self.told.seen[0] = SEEN_OTHER;
+        self.run.add(&self.def.name, |o| crate::geokeys::key_of(cell, o))?;
+        Ok(true)
+    }
+    /// Values that are in no array, or all in the items of one. False: it is not that simple.
+    fn values(&mut self, doc: &[u8]) -> Res<bool> {
+        let Some((names, nth)) = &self.quick else { return Ok(false) };
+        let (def, n) = (self.def, nth.len());
+        let (mut at, mut left) = ([El::MISSING; FIELDS], [0; FIELDS]);
+        // the array, and a bit for each field that goes through it
+        let (mut array, mut on) = (None::<El>, 0u32);
+        names.get(doc, &mut at[..names.len()]);
+        if !self.short {
+            let first = at;
+            for i in 0..n {
+                (at[i], left[i]) = down(first[nth[i]], &def.key[i].0.segs[1..]);
+            }
+        }
+        for (i, e) in at[..n].iter().enumerate() {
+            if e.t == ARRAY {
+                if array.is_some_and(|a| a.v.as_ptr() != e.v.as_ptr()) {
+                    return Ok(false);
+                }
+                (array, on) = (Some(*e), on | 1 << i);
+            }
+            if self.measures {
+                self.reach = self.reach.max(if e.t == MISSING { doc.len() } else { (e.v.as_ptr() as usize + e.v.len()).wrapping_sub(doc.as_ptr() as usize).min(doc.len()) });
+            }
+        }
+        let Some(a) = array else { return self.key(&at[..n]).map(|_| true) };
+        if matches!(def.kind, Kind::Hashed) || is_empty(a.v) {
+            return Ok(false);
+        }
+        for x in iter(a.v) {
+            for i in (0..n).filter(|i| on >> i & 1 != 0) {
+                at[i] = match (left[i], x.t) {
+                    (0, _) => x,
+                    (r, DOC) => {
+                        let segs = &def.key[i].0.segs;
+                        let (e, _) = down(x, &segs[segs.len() - r..]);
+                        if e.t == ARRAY {
+                            return Ok(false);
+                        }
+                        e
+                    }
+                    _ => El::MISSING,
+                };
+            }
+            self.key(&at[..n])?;
+        }
+        let k = &mut self.told;
+        k.multikey = true;
+        k.arrays.resize(n, 0);
+        for i in (0..n).filter(|i| on >> i & 1 != 0) {
+            k.arrays[i] |= 1 << (def.key[i].0.segs.len() - left[i]).min(63);
+        }
+        Ok(true)
+    }
+    /// Adds the key that these values make.
+    #[inline]
+    fn key(&mut self, v: &[El]) -> Res<()> {
+        let def = self.def;
+        if def.sparse && v.iter().all(|e| e.t == MISSING) {
+            return Ok(());
+        }
+        let cut = self.run.add(&def.name, |o| v.iter().zip(&def.key).for_each(|(e, (_, desc))| encode_dir(e, *desc, o)))?;
+        self.told.cut |= cut;
+        for (s, e) in self.told.seen.iter_mut().zip(v) {
+            *s |= type_seen(e, def.rule.is_some());
+        }
+        Ok(())
+    }
+}
+/// Follows a path through documents, up to an array or its end: what is there, and how many steps are left at an array.
+#[inline]
+fn down<'a>(mut e: El<'a>, segs: &[Box<[u8]>]) -> (El<'a>, usize) {
+    for (i, s) in segs.iter().enumerate() {
+        match e.t {
+            DOC => e = get(e.v, s).unwrap_or(El::MISSING),
+            ARRAY => return (e, segs.len() - i),
+            _ => return (El::MISSING, 0),
+        }
+    }
+    (e, 0)
+}
+/// What a value in a key says of its field, one of SEEN_...
+#[inline]
+fn type_seen(e: &El, ruled: bool) -> u8 {
+    match e.t {
+        I32 => SEEN_I32,
+        I64 => SEEN_I64,
+        DOUBLE if e.as_f64() == 0.0 && e.as_f64().is_sign_negative() => SEEN_OTHER,
+        DOUBLE => SEEN_F64,
+        NULL => SEEN_NULL,
+        MISSING => SEEN_MISSING,
+        STR if ruled => SEEN_OTHER,
+        STR | OID | BOOL | DATE | MINKEY | MAXKEY => 0,
+        _ => SEEN_OTHER,
     }
 }
 /// Adds the fields of a document that a filter reads, without what follows in their paths. False: it may read others too.

@@ -110,7 +110,7 @@ pub fn write(g: &Geo, o: &mut Vec<u8>) {
 // ---- keys ----
 
 /// The key of a cell. The numbers of a sphere's cells are signed in MongoDB, and order so.
-fn key_of(cell: u64, o: &mut Vec<u8>) {
+pub fn key_of(cell: u64, o: &mut Vec<u8>) {
     o.push(class(I64));
     o.extend_from_slice(&(cell ^ 1 << 63).to_be_bytes());
 }
@@ -286,6 +286,23 @@ impl Geo {
             let Some(n) = (0..at.len()).rev().find(|n| at[*n] + 1 < fields[*n].len()) else { return Ok(()) };
             at[n] += 1;
             at[n + 1..].fill(0);
+        }
+    }
+    /// The cell of a value that is one point, which most are. None: it is something else, or can't be indexed.
+    pub fn one(&self, e: &El) -> Option<u64> {
+        if !matches!(e.t, DOC | ARRAY) || is_empty(e.v) {
+            return None;
+        }
+        match self {
+            Flat { grid, .. } => {
+                let mut it = iter(e.v);
+                let (x, y) = (it.next().filter(El::is_num)?, it.next().filter(El::is_num)?);
+                grid.cell([x.as_f64(), y.as_f64()])
+            }
+            Sphere(version) => match geo::indexed(e, if version[0].is_some_and(|v| v < 4) { 1 } else { 2 }).ok()? {
+                Shape::Point(p) => p.on.as_ref().map(geo::cell),
+                _ => None,
+            },
         }
     }
     pub fn keys(&self, def: &Def, doc: &[u8], k: &mut Keys) -> Res<()> {

@@ -2,6 +2,7 @@
 //! the child node in an inner node. A node stores the prefix its keys share once, then the key tails back to back.
 use crate::work::Share;
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 const MAX_BYTES: usize = 3072;
 const MIN_BYTES: usize = 700;
@@ -21,8 +22,18 @@ fn grow<T>(v: &mut Vec<T>, more: usize) {
         v.reserve_exact(more + (v.len() + more) / 8);
     }
 }
-fn common(a: &[u8], b: &[u8]) -> usize {
-    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+/// How many bytes two keys have in common at their beginnings.
+#[inline]
+pub fn common(a: &[u8], b: &[u8]) -> usize {
+    let mut n = 0;
+    while let (Some(x), Some(y)) = (a.get(n..n + 8), b.get(n..n + 8)) {
+        let d = u64::from_le_bytes(x.try_into().unwrap()) ^ u64::from_le_bytes(y.try_into().unwrap());
+        if d != 0 {
+            return n + d.trailing_zeros() as usize / 8;
+        }
+        n += 8;
+    }
+    n + a[n..].iter().zip(&b[n..]).take_while(|(x, y)| x == y).count()
 }
 
 /// Many short keys in one piece of memory. While a tree is built, one beside each node would leave a hole there afterwards.
@@ -574,6 +585,11 @@ impl Tree {
         }
         p
     }
+    /// Is this key there?
+    pub fn has(&self, key: &[u8]) -> bool {
+        let mut k = vec![];
+        self.read(self.seek(key), &mut k) && k == key
+    }
     pub fn next(&self, p: Pos) -> Pos {
         self.settle(Pos { node: p.node, i: p.i + 1 })
     }
@@ -631,55 +647,60 @@ impl Tree {
         self.held + self.nodes.capacity() * std::mem::size_of::<Node>()
     }
     /// Builds from sorted, distinct keys: packed leaves, no splits.
+    #[cfg(test)]
     pub fn build(keys: &mut dyn Iterator<Item = &[u8]>) -> Tree {
-        let mut t = Tree::default();
-        let mut batch: Vec<&[u8]> = Vec::new();
-        let mut size = 0;
+        Tree::of([leaves(keys)])
+    }
+    /// Puts leaves side by side. The keys of each part come after those of the part before.
+    pub fn of(parts: impl IntoIterator<Item = Leaves>) -> Tree {
+        let mut t = Tree { nodes: vec![], ..Tree::default() };
         let mut level = Keys::default(); // separator + child of each finished node
-        let mut last: Option<&[u8]> = None;
-        t.nodes.clear();
-        for k in keys {
-            t.len += 1;
-            t.bytes += k.len();
-            if batch.len() >= 2 {
-                let p = common(batch[0], k);
-                if (size + k.len()).saturating_sub((batch.len() + 1) * p) + 2 * batch.len() > MAX_BYTES * 9 / 10 {
-                    t.close(&mut batch, &mut level, &mut last, true);
-                    size = 0;
+        let mut last: Vec<u8> = vec![];
+        for p in parts {
+            t.len += p.len;
+            t.bytes += p.bytes;
+            for (i, (n, sep)) in p.nodes.into_iter().zip(p.seps.iter()).enumerate() {
+                if i == 0 {
+                    let first = n.full(0);
+                    t.append(n, &mut level, Some(&last), &first);
+                } else {
+                    t.link(n, &mut level, &sep[..sep.len() - 4]);
                 }
             }
-            size += k.len();
-            batch.push(k);
+            if !p.last.is_empty() {
+                last = p.last;
+            }
         }
-        if batch.is_empty() && level.is_empty() {
+        if level.is_empty() {
             return Tree::default();
-        }
-        if !batch.is_empty() {
-            t.close(&mut batch, &mut level, &mut last, true);
         }
         t.crown(level);
         t
     }
-    /// The next node of a level, from the keys in `batch`. `level` gets what the level above has to say of it.
-    fn close<'a>(&mut self, batch: &mut Vec<&'a [u8]>, level: &mut Keys, last: &mut Option<&'a [u8]>, leaf: bool) {
-        let mut n = Node { leaf, prev: NONE, next: NONE, ..Default::default() };
+    /// The next node of a level above the leaves, from the keys in `batch`. `level` gets what the level above has to say of it.
+    fn close<'a>(&mut self, batch: &mut Vec<&'a [u8]>, level: &mut Keys, last: &mut Option<&'a [u8]>) {
+        let mut n = Node { leaf: false, prev: NONE, next: NONE, ..Default::default() };
         n.fill(batch.iter().copied());
         self.append(n, level, *last, batch[0]);
         *last = batch.last().copied();
         batch.clear();
     }
     /// Puts a node behind the others of its level. `last`: the key before its first one, which is `b`, if there is one.
-    fn append(&mut self, mut n: Node, level: &mut Keys, last: Option<&[u8]>, b: &[u8]) {
-        let id = self.nodes.len() as u32;
-        if !level.is_empty() {
-            n.prev = id - 1;
-            self.nodes[id as usize - 1].next = id;
-        }
+    fn append(&mut self, n: Node, level: &mut Keys, last: Option<&[u8]>, b: &[u8]) {
         let sep = match last.filter(|_| !level.is_empty()) {
             None => &[],
             Some(a) if n.leaf => &b[..(common(a, b) + 1).min(b.len())],
             Some(_) => &b[..b.len() - 4],
         };
+        self.link(n, level, sep);
+    }
+    /// The same with the separator that goes before it.
+    fn link(&mut self, mut n: Node, level: &mut Keys, sep: &[u8]) {
+        let id = self.nodes.len() as u32;
+        if !level.is_empty() {
+            n.prev = id - 1;
+            self.nodes[id as usize - 1].next = id;
+        }
         self.held += n.mem();
         self.nodes.push(n);
         level.push(sep, id);
@@ -693,13 +714,13 @@ impl Tree {
             let mut size = 0;
             for k in below.iter() {
                 if batch.len() >= 2 && size + k.len() + 2 > MAX_BYTES * 9 / 10 {
-                    self.close(&mut batch, &mut level, &mut last, false);
+                    self.close(&mut batch, &mut level, &mut last);
                     size = 0;
                 }
                 size += k.len() + 2;
                 batch.push(k);
             }
-            self.close(&mut batch, &mut level, &mut last, false);
+            self.close(&mut batch, &mut level, &mut last);
         }
         self.root = self.nodes.len() as u32 - 1;
         self.share.now(self.mem());
@@ -732,6 +753,154 @@ impl Tree {
             p = self.settle(Pos { node: p.node, i: n.n() });
         }
         false
+    }
+}
+/// Is a node as full as one that is packed gets, with one more key? `n` keys take `size` bytes with it, and it has `p` in common with
+/// the first.
+fn full(n: usize, size: usize, p: usize) -> bool {
+    n > 2 && size.saturating_sub(n * p) + 2 * (n - 1) > MAX_BYTES * 9 / 10
+}
+/// Packed leaves with keys in order, to become part of a tree.
+#[derive(Default)]
+pub struct Leaves {
+    nodes: Vec<Node>,
+    /// What separates each leaf from the one before it, but for the first.
+    seps: Keys,
+    last: Vec<u8>,
+    len: usize,
+    bytes: usize,
+    share: Share,
+}
+impl Leaves {
+    fn push(&mut self, n: Node, before: &[u8], first: &[u8]) {
+        self.seps.push(if self.nodes.is_empty() { &[] } else { &first[..(common(before, first) + 1).min(first.len())] }, 0);
+        self.nodes.push(n);
+    }
+    /// The first and the last key.
+    pub fn ends(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        self.nodes.first().map(|n| (n.full(0), self.last.clone()))
+    }
+    pub fn packed(self) -> impl Iterator<Item = Packed> {
+        self.nodes.into_iter().map(|n| Packed(Arc::new(n)))
+    }
+}
+/// Packs sorted, distinct keys.
+pub fn leaves<'a>(keys: &mut dyn Iterator<Item = &'a [u8]>) -> Leaves {
+    let mut l = Leaves::default();
+    let (mut batch, mut size): (Vec<&[u8]>, usize) = (vec![], 0);
+    let mut before: &[u8] = &[];
+    let mut held = 0;
+    let mut close = |batch: &mut Vec<&'a [u8]>, l: &mut Leaves| {
+        let mut n = Node { leaf: true, prev: NONE, next: NONE, ..Default::default() };
+        n.fill(batch.iter().copied());
+        held += n.mem() + std::mem::size_of::<Node>();
+        l.push(n, before, batch[0]);
+        before = batch[batch.len() - 1];
+        batch.clear();
+    };
+    for k in keys {
+        l.len += 1;
+        l.bytes += k.len();
+        if batch.len() >= 2 && full(batch.len() + 1, size + k.len(), common(batch[0], k)) {
+            close(&mut batch, &mut l);
+            size = 0;
+        }
+        size += k.len();
+        batch.push(k);
+    }
+    if !batch.is_empty() {
+        close(&mut batch, &mut l);
+    }
+    l.last = before.to_vec();
+    l.share.now(held);
+    l
+}
+/// The same for keys that come one by one and don't stay.
+#[derive(Default)]
+pub struct Pack {
+    out: Leaves,
+    buf: Vec<u8>,
+    ends: Vec<usize>,
+    held: usize,
+}
+impl Pack {
+    pub fn add(&mut self, k: &[u8]) {
+        let n = self.ends.len();
+        if n >= 2 && full(n + 1, self.buf.len() + k.len(), common(&self.buf[..self.ends[0]], k)) {
+            self.close();
+        }
+        (self.out.len, self.out.bytes) = (self.out.len + 1, self.out.bytes + k.len());
+        self.buf.extend_from_slice(k);
+        self.ends.push(self.buf.len());
+    }
+    fn close(&mut self) {
+        let mut n = Node { leaf: true, prev: NONE, next: NONE, ..Default::default() };
+        let key = |i: usize| &self.buf[if i == 0 { 0 } else { self.ends[i - 1] }..self.ends[i]];
+        n.fill((0..self.ends.len()).map(key));
+        self.held += n.mem() + std::mem::size_of::<Node>();
+        let before = std::mem::replace(&mut self.out.last, key(self.ends.len() - 1).to_vec());
+        self.out.push(n, &before, key(0));
+        self.out.share.now(self.held);
+        self.buf.clear();
+        self.ends.clear();
+    }
+    pub fn done(mut self) -> Leaves {
+        if !self.ends.is_empty() {
+            self.close();
+        }
+        self.out
+    }
+}
+/// A leaf that several threads may read.
+#[derive(Clone)]
+pub struct Packed(Arc<Node>);
+impl Packed {
+    pub fn first(&self) -> Vec<u8> {
+        self.0.full(0)
+    }
+    pub fn last(&self) -> Vec<u8> {
+        self.0.full(self.0.n() - 1)
+    }
+    pub fn mem(&self) -> usize {
+        self.0.mem() + std::mem::size_of::<Node>()
+    }
+    /// What all its keys begin with, and what follows in each.
+    pub fn keys(&self) -> (&[u8], impl ExactSizeIterator<Item = &[u8]>) {
+        (&self.0.prefix, (0..self.0.n()).map(|i| self.0.tail(i)))
+    }
+}
+/// Goes through the keys of leaves in order, and lets go of each leaf behind it.
+pub struct Walk {
+    left: std::vec::IntoIter<Packed>,
+    at: Option<Packed>,
+    i: usize,
+}
+impl Walk {
+    /// Begins at the first key that is not below `from`.
+    pub fn new(leaves: Vec<Packed>, from: Option<&[u8]>) -> Walk {
+        let mut left = leaves.into_iter();
+        let mut at = left.next();
+        let mut i = 0;
+        while let (Some(l), Some(from)) = (&at, from) {
+            i = l.0.lower(from);
+            if i < l.0.n() {
+                break;
+            }
+            (at, i) = (left.next(), 0);
+        }
+        Walk { left, at, i }
+    }
+    /// Copies the next key into `out`. False: there is none.
+    pub fn next(&mut self, out: &mut Vec<u8>) -> bool {
+        let Some(l) = &self.at else { return false };
+        out.clear();
+        out.extend_from_slice(&l.0.prefix);
+        out.extend_from_slice(l.0.tail(self.i));
+        self.i += 1;
+        if self.i == l.0.n() {
+            (self.at, self.i) = (self.left.next(), 0);
+        }
+        true
     }
 }
 /// Makes a tree of what leaves() copied.
