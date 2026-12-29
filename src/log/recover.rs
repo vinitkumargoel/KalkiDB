@@ -34,10 +34,14 @@ pub fn readable(dir: &Path) -> io::Result<()> {
         r => r?,
     };
     for (_, path) in all {
+        let start = Instant::now();
         let h = match File::open(&path) {
             Err(e) if !there(&e) => continue,
             f => header(&f?),
         };
+        if packed::is_slow(start) {
+            packed::FAR.store(true, Relaxed);
+        }
         let Some(h) = h.ok().filter(|h| intact(h)) else { continue };
         let (format, unknown) = (h[25], rd32(&h[26..]) & !FEATURES);
         let what = match () {

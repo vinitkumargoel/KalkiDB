@@ -386,6 +386,8 @@ pub struct Log {
     sync_lock: Mutex<()>,
     /// How far the file "list" says the log had got: sequence number, position.
     listed: Mutex<(u64, u64)>,
+    /// How far it can say so by now. See owe().
+    owed: Mutex<Option<(u64, u64)>>,
     /// There is such a file.
     has_list: AtomicBool,
     /// Someone has deleted the files under the running server. What is in them can still be read, but nothing new would last.
@@ -587,6 +589,7 @@ impl Log {
             synced: AtomicU64::new(0),
             sync_lock: Mutex::new(()),
             listed: Mutex::new((0, 0)),
+            owed: Mutex::new(None),
             has_list: AtomicBool::new(false),
             gone: AtomicBool::new(false),
             alone: AtomicBool::new(true),
@@ -1375,10 +1378,9 @@ impl Log {
             self.flush_map(slot)?;
             active.sync_data()?;
             if mark {
-                match self.write_list(Some(at)) {
-                    // the data has its room; the older list is still right, it only knows less
-                    Err(e) if sys::no_space(&e) => eprintln!("the disk is full: the list of data files is not up to date"),
-                    r => r?,
+                *self.owed.lock().unwrap() = Some(at);
+                if stopping || self.took.load(Relaxed) < SPINS {
+                    self.owe()?;
                 }
             }
             Ok(())
@@ -1402,6 +1404,20 @@ impl Log {
         drop(self.want.lock().unwrap());
         self.wake.notify_one();
         at
+    }
+    /// Brings the file "list" up to date after segments got full. An older one is still right, it only knows less. That is why a
+    /// slow disk gets a new one once a second at most: its arm goes three times to other places for one, and while much is written,
+    /// several segments may get full in that time.
+    fn owe(&self) -> io::Result<()> {
+        let Some(at) = self.owed.lock().unwrap().take() else { return Ok(()) };
+        match self.write_list(Some(at)) {
+            // the data has its room
+            Err(e) if sys::no_space(&e) => {
+                eprintln!("the disk is full: the list of data files is not up to date");
+                Ok(())
+            }
+            r => r,
+        }
     }
     /// Which part of the newest segment should get zeros with the flush that is about to begin.
     ///
@@ -1552,11 +1568,33 @@ impl Log {
         w.enough = 0;
         std::mem::take(&mut w.n)
     }
+    /// Has the disk begin with what the files have got since `at`, a segment's number and a place in it, if that is much.
+    fn begin(&self, at: &mut (u64, u64)) {
+        const MUCH: u64 = SEG / 64;
+        let (files, end) = {
+            let t = self.tail.lock().unwrap();
+            let from = |seq: u64| if seq == at.0 { at.1 } else { 0 };
+            let full = t.sealed.len() as u64;
+            let mut files: Vec<_> = t.sealed.iter().enumerate().map(|(i, s)| (s.1.clone(), from(t.seq - full + i as u64), SEG)).collect();
+            // not the block that is still being filled
+            let end = (t.seq, t.pushed / 4096 * 4096);
+            files.push((t.file.clone(), from(t.seq), end.1));
+            (files, end)
+        };
+        if end.0 == at.0 && end.1 < at.1 + MUCH {
+            return;
+        }
+        for (file, from, to) in files.iter().filter(|f| f.1 < f.2) {
+            sys::begin_writing(file, *from, to - from);
+        }
+        *at = end;
+    }
     /// Flushes when asked, and every 100 ms anyway. `done` runs after each flush, also after one that another thread made.
     pub fn sync_loop(&self, done: impl Fn()) {
         let (mut second, mut had) = (Instant::now(), waited());
         let mut asked = 0;
         let mut told = 0; // a flush before the loop began has to be told too
+        let mut begun = (0, 0);
         while !self.stop.load(Relaxed) {
             if fail::failed() {
                 return fail::tell(); // a file that could not be read has been noted only
@@ -1566,8 +1604,18 @@ impl Log {
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
-            let g = self.want.lock().unwrap();
-            drop(self.wake.wait_timeout_while(g, Duration::from_millis(100), |w| w.upto <= self.synced() && self.synced() == told).unwrap());
+            // Much can come in until the next flush. A slow disk begins with it meanwhile, instead of resting first and having all to do then.
+            let looks = if self.took.load(Relaxed) < SPINS { 1 } else { 10 };
+            for i in 1..=looks {
+                let g = self.want.lock().unwrap();
+                let quiet = self.wake.wait_timeout_while(g, Duration::from_millis(100) / looks, |w| w.upto <= self.synced() && self.synced() == told).unwrap().1;
+                if !quiet.timed_out() {
+                    break;
+                }
+                if i < looks {
+                    self.begin(&mut begun);
+                }
+            }
             if self.synced() < self.written() {
                 asked = self.gather(asked);
                 self.sync();
@@ -1583,6 +1631,11 @@ impl Log {
             }
             if second.elapsed().as_secs() > 0 {
                 second = Instant::now();
+                if !fail::over()
+                    && let Err(e) = self.owe()
+                {
+                    fail::leave(format_args!("flushing to disk failed: {e}"));
+                }
                 self.second.fetch_add(1, Relaxed);
                 _ = self.cold.try_update(Relaxed, Relaxed, |n| n.checked_sub(1));
             }
