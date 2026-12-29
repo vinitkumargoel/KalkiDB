@@ -329,15 +329,6 @@ pub fn chances() -> u64 {
 pub fn serial() -> u64 {
     SERIAL.get()
 }
-/// What this process has used of the machine so far.
-pub fn rusage() -> libc::rusage {
-    // SAFETY: a plain query into a zeroed record.
-    unsafe {
-        let mut r: libc::rusage = std::mem::zeroed();
-        libc::getrusage(libc::RUSAGE_SELF, &mut r);
-        r
-    }
-}
 /// The time the running command has left, if there is a limit.
 pub fn left() -> Option<std::time::Duration> {
     ENDS.with_borrow(|e| e.0.map(|t| t.saturating_duration_since(Instant::now())))
@@ -539,24 +530,14 @@ pub fn holds(n: usize) -> Res<()> {
 pub fn machine() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| {
-        // SAFETY: plain queries.
-        let all = unsafe {
-            let mut r: libc::rlimit = std::mem::zeroed();
-            let most = if libc::getrlimit(libc::RLIMIT_DATA, &mut r) == 0 { r.rlim_cur as u64 } else { u64::MAX };
-            most.min(libc::sysconf(libc::_SC_PHYS_PAGES) as u64 * libc::sysconf(libc::_SC_PAGESIZE) as u64)
-        };
+        let all = crate::sys::memory();
         let group = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"];
         group.iter().filter_map(|f| std::fs::read_to_string(f).ok()?.trim().parse::<u64>().ok()).fold(all.min(limit()), u64::min)
     })
 }
 /// Memory of its own that this process has, in bytes: without the pages of files, which the system takes back when it needs them.
 fn own() -> u64 {
-    let pages = std::fs::read_to_string("/proc/self/statm").ok().and_then(|s| {
-        let mut v = s.split(' ').skip(1).map_while(|x| x.parse::<u64>().ok());
-        Some(v.next()?.saturating_sub(v.next()?))
-    });
-    // SAFETY: a plain query.
-    pages.unwrap_or(0) * unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 } + crate::log::held()
+    crate::sys::own_memory() + crate::log::held()
 }
 /// Is there room for n bytes that are needed at once, going by what the process really has?
 pub fn fits(n: usize) -> Res<()> {
@@ -572,8 +553,7 @@ pub fn fits(n: usize) -> Res<()> {
 }
 /// Memory that is left for this process now: what the system can hand out, and what machine() has beside what is in use here.
 pub fn free() -> u64 {
-    let all = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| s.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.split_whitespace().next()?.parse::<u64>().ok()));
-    machine().saturating_sub(own()).min(all.map_or(u64::MAX, |k| k << 10))
+    machine().saturating_sub(own()).min(crate::sys::free_memory().unwrap_or(u64::MAX))
 }
 /// What was counted falls short of what is used: the allocator keeps some of what others have given back, and small pieces cost more than
 /// their size. So whenever this much more has been taken, a 64th of the machine, look at what the process really has.

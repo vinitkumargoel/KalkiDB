@@ -27,6 +27,10 @@ mod bulk;
 mod calculus;
 mod changes;
 mod check;
+#[cfg(not(feature = "embed"))]
+mod cli;
+#[cfg(not(feature = "embed"))]
+mod client;
 mod cluster;
 mod cmd;
 mod collation;
@@ -152,11 +156,14 @@ mod server;
 mod session;
 mod sets;
 mod shape;
+#[cfg(not(feature = "embed"))]
+mod shell;
 mod shard;
 mod show;
 mod shred;
 mod slide;
 mod slots;
+mod sorted;
 mod sorting;
 mod spare;
 mod spec;
@@ -167,6 +174,7 @@ mod stem;
 mod store;
 mod string;
 mod sum;
+mod sys;
 mod text;
 mod tls;
 mod tools;
@@ -188,10 +196,20 @@ mod work;
 mod zone;
 
 use std::sync::Arc;
+// (an application that has the database inside it chooses for itself)
+#[cfg(all(target_env = "musl", not(feature = "embed")))]
+#[global_allocator]
+static MEMORY: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 
+/// The program and what it was built from: a commit, or without one a number for the source, which is the same for the same source.
+const NAME: &str = concat!("kalkidb ", env!("CARGO_PKG_VERSION"), " (", env!("KALKIDB_BUILD"), ")");
 const USAGE: &str = "kalkidb: a small, fast database that speaks MongoDB's protocol
 
+  kalkidb shell [<address>]     type commands to a server, as in mongosh (docs/shell.md); kalkidb shell --help says more
+  kalkidb help                  the operations on a running server, such as find and insert, for AI agents and scripts (docs/cli.md)
+
+The server:
   --dbpath <dir>     where the data is kept (default: ./data)
   --port <n>         port to listen on (default: 27017)
   --bind_ip <addr>   addresses to listen on, separated by commas (default: 127.0.0.1; 0.0.0.0 for every one)
@@ -267,11 +285,13 @@ Environment:
 /// On a single core they take turns, and on two or three they give way to each other ([baton]).
 const LOOPS: usize = 4;
 static STOP: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Relaxed);
 }
 /// A page of a mapped file could not be read. Says which, and lets the signal end the process, as nobody can go on without it.
 /// Only what a signal handler may do: no memory, no locks.
+#[cfg(unix)]
 extern "C" fn on_bad_page(_: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
     use std::io::Write;
     let mut buf = [0u8; 256];
@@ -354,12 +374,57 @@ fn repair(from: &str, to: &str) -> ! {
     println!("\nThe whole report is in {}", std::path::Path::new(to).join(store::repair::REPORT).display());
     std::process::exit(if done.lost.is_empty() { 0 } else { 2 })
 }
+/// Has the signals end the server in good order, and says how many files it may have open.
+#[cfg(unix)]
+fn handlers() -> u64 {
+    let mut files = 1024;
+    // SAFETY: simple process settings; the handlers do only what they may.
+    unsafe {
+        for s in [libc::SIGTERM, libc::SIGINT] {
+            libc::signal(s, on_signal as *const () as libc::sighandler_t);
+        }
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        let mut a: libc::sigaction = std::mem::zeroed();
+        a.sa_sigaction = on_bad_page as *const () as libc::sighandler_t;
+        a.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+        libc::sigaction(libc::SIGBUS, &a, std::ptr::null_mut());
+        let mut r: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) == 0 {
+            r.rlim_cur = r.rlim_max;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &r);
+            files = r.rlim_max;
+        }
+    }
+    files
+}
+#[cfg(windows)]
+fn handlers() -> u64 {
+    sys::on_stop(|| STOP.store(true, Relaxed));
+    sys::on_bad_page(|addr| match log::place_of(addr) {
+        Some((slot, at)) => eprintln!("fatal: data file {slot:05}.seg can't be read at byte {at}: the disk failed there"),
+        None => eprintln!("fatal: memory at {addr:#x} can't be read"),
+    });
+    sys::most_files()
+}
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("restore") {
         return restore::command(std::env::args().skip(2));
     }
     if std::env::args().nth(1).as_deref() == Some("backup") {
         return archive::command(std::env::args().skip(2));
+    }
+    #[cfg(not(feature = "embed"))]
+    if std::env::args().nth(1).as_deref() == Some("shell") {
+        return shell::command(std::env::args().skip(2));
+    }
+    #[cfg(not(feature = "embed"))]
+    if let Some(name) = std::env::args().nth(1).filter(|a| cli::is(a)) {
+        cli::command(&name, std::env::args().skip(2))
+    }
+    // only a member of a set starts over, see pull::start_over
+    #[cfg(windows)]
+    if std::env::args().any(|a| a.split('=').next() == Some("--replSet")) {
+        sys::keep();
     }
     let (mut dir, mut port, mut bind, mut auth) = ("data".to_string(), 27017u16, "127.0.0.1".to_string(), false);
     let root = root_user();
@@ -435,7 +500,7 @@ fn main() {
             "--oplogSize" => oplog = val().parse().ok().filter(|n| *n > 0).unwrap_or_else(|| fail("--oplogSize needs a number of megabytes")),
             "--setParameter" => params::startup(&val()).unwrap_or_else(|e| fail(e)),
             "--help" | "-h" => return println!("{USAGE}"),
-            "--version" => return println!("kalkidb {} (MongoDB {} protocol)", env!("CARGO_PKG_VERSION"), admin::VERSION),
+            "--version" => return println!("{NAME}, MongoDB {} protocol", admin::VERSION),
             _ => tls.set(&k, &mut val).unwrap_or_else(|| Err(format!("unknown option {k}\n\n{USAGE}"))).unwrap_or_else(|e| fail(e)),
         }
     }
@@ -486,28 +551,8 @@ fn main() {
         own_dir = Some(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
     }
-    let mut files = 1024;
-    // SAFETY: simple process settings; the handlers do only what they may.
-    unsafe {
-        for s in [libc::SIGTERM, libc::SIGINT] {
-            libc::signal(s, on_signal as *const () as libc::sighandler_t);
-        }
-        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-        let mut a: libc::sigaction = std::mem::zeroed();
-        a.sa_sigaction = on_bad_page as *const () as libc::sighandler_t;
-        a.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-        libc::sigaction(libc::SIGBUS, &a, std::ptr::null_mut());
-        // few arenas: idle memory in each would add up
-        libc::mallopt(libc::M_ARENA_MAX, 4);
-        // each time one grows, every thread that needs a new page waits
-        libc::mallopt(libc::M_TOP_PAD, 1 << 20);
-        let mut r: libc::rlimit = std::mem::zeroed();
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) == 0 {
-            r.rlim_cur = r.rlim_max;
-            libc::setrlimit(libc::RLIMIT_NOFILE, &r);
-            files = r.rlim_max;
-        }
-    }
+    sys::set_up_memory();
+    let files = handlers();
     mesh::be(role);
     let parsed = parsed(&dir, port, &bind, auth, &tls);
     server::say('I', "CONTROL", &format!("starting: process {}, data in {dir}, {threads} threads, {} MB of memory", std::process::id(), work::machine() >> 20));
@@ -554,18 +599,18 @@ fn main() {
         web::make_root(&srv, &name, &pw).unwrap_or_else(|e| fail(format!("KALKIDB_ROOT_USERNAME: {}", e.msg)));
         server::say('I', "ACCESS", &format!("made the first user, {name}"));
     }
+    if shrink && cfg!(windows) {
+        fail("--compress doesn't work on Windows yet");
+    }
     if shrink {
         let at = srv.clone();
         std::thread::Builder::new().name("compress".into()).stack_size(1 << 20).spawn(move || at.db.log.shrink_loop()).unwrap_or_else(|e| bad(e));
     }
+    if role != mesh::Part::Router && srv.db.log.narrow() {
+        server::say('I', "STORAGE", &format!("this system gives a program less address space than others, so the data files can grow to {} GB here, not to 512", srv.db.log.most() >> 30));
+    }
+    let open = net::open(&bind, port).unwrap_or_else(|e| fail(e));
     let saving = save.map(|to| archive::start(&srv, archive::Plan { to, key: secret, ..plan }).unwrap_or_else(|e| bad(e)));
-    let msg = format!(
-        "kalkidb {}: {docs} documents in {n} collections, ready in {} ms on {bind}:{port} with {threads} threads{}",
-        env!("CARGO_PKG_VERSION"),
-        start.elapsed().as_millis(),
-        if auth { "" } else { ", no sign-in required" }
-    );
-    server::say('I', "CONTROL", &msg);
     recent::watch();
     let mut doors = web::Doors::default();
     if let Some(at) = door {
@@ -593,16 +638,25 @@ fn main() {
             Ok(()) => {}
         }
     }
-    let end = net::serve(srv.clone(), &bind, threads, parsed);
+    let ready = || {
+        let msg = format!(
+            "{NAME}: {docs} documents in {n} collections, ready in {} ms on {bind}:{port} with {threads} threads{}",
+            start.elapsed().as_millis(),
+            if auth { "" } else { ", no sign-in required" }
+        );
+        server::say('I', "CONTROL", &msg);
+    };
+    let end = net::serve(srv.clone(), open, threads, parsed, ready);
     if let Some(s) = saving {
         srv.repl.iter().for_each(|r| r.commit(&srv)); // the last flush has just been made
         archive::finish(s);
     }
     own_dir.iter().for_each(|d| _ = std::fs::remove_dir_all(d));
     if let Err(e) = end {
-        if e.raw_os_error() == Some(libc::EAGAIN) {
+        if sys::no_more_threads(&e) {
             fail("no more threads can be started: allow this user or container more of them (ulimit -u, TasksMax, pids limit)");
         }
         fail(format!("{bind}:{port}: {e}"));
     }
+    server::say('I', "CONTROL", "stopped cleanly");
 }

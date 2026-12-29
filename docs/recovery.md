@@ -13,7 +13,7 @@ Times are for a million documents (1 GB, two more indexes) on 4 cores.
 - `--oplog` needs `--replSet`, which works with one member too. Without it a backup made while others write can hold half of what they did at one moment.
 - Don't just copy the files of a running server: the copy may not start, or lack documents. `createBackup` makes one that does.
 - Restore a backup now and then to see that it works. `mongorestore --dryRun` does not notice a damaged archive.
-- A backup of a sharded cluster needs the config servers and all shards from the same time, with the balancer stopped. Config servers that are older than their
+- For a sharded cluster use [`--backupTo`](backups.md#a-sharded-cluster), which brings all of it back to one moment. Any other backup needs the config servers and all shards from the same time, with the balancer stopped. Config servers that are older than their
   shards do not know where pieces have gone since: documents are then missing from answers or come twice, and nothing warns of it.
 
 ## Undoing a mistake

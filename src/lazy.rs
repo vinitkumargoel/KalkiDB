@@ -9,7 +9,7 @@ use crate::bson::{hash_bytes, rd32, rd64};
 use crate::fail;
 use crate::lock::Mutex;
 use std::fs::File;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use crate::sys::{self, FileExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering::*};
@@ -64,8 +64,8 @@ impl Pages {
     }
     /// Is this still the file of that name, and has nobody else a link to it? Its length, then.
     pub fn own(&self) -> Option<u64> {
-        let (a, b) = (self.file.metadata().ok()?, std::fs::metadata(&self.path).ok()?);
-        (a.ino() == b.ino() && a.dev() == b.dev() && a.nlink() == 1).then_some(a.len())
+        let now = File::open(&self.path).ok()?;
+        (sys::identity(&now).ok()? == sys::identity(&self.file).ok()? && sys::names(&now).ok()? == 1).then_some(now.metadata().ok()?.len())
     }
     /// The next start does without the file.
     #[cold]

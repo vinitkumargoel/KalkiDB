@@ -97,8 +97,8 @@ struct Out {
     file: File,
     sum: u64,
     b: Vec<u8>,
-    /// Bytes since the last flush.
-    fresh: u64,
+    /// Bytes since the last flush. None: nobody else needs the disk.
+    fresh: Option<u64>,
 }
 impl Out {
     fn begin(&mut self, kind: u8) -> &mut Vec<u8> {
@@ -113,10 +113,12 @@ impl Out {
         self.b[..4].copy_from_slice(&n.to_le_bytes());
         self.b[4..12].copy_from_slice(&self.sum.to_le_bytes());
         self.file.write_all(&self.b)?;
-        self.fresh += self.b.len() as u64;
-        if self.fresh >= FLUSH {
-            self.fresh = 0;
-            self.file.sync_data()?;
+        if let Some(f) = &mut self.fresh {
+            *f += self.b.len() as u64;
+            if *f >= FLUSH {
+                *f = 0;
+                self.file.sync_data()?;
+            }
         }
         Ok(())
     }
@@ -134,9 +136,9 @@ fn place(b: &[u8]) -> Point {
     Point { seq: rd64(b), pos: rd32(&b[8..]), chain: rd64(&b[12..]) }
 }
 /// Writes the file of a collection. None: that was dropped or got another name meanwhile.
-fn write(c: &Coll, log: &Log, to: &Path) -> io::Result<Option<Kept>> {
-    let file = std::os::unix::fs::OpenOptionsExt::mode(File::options().write(true).create(true).truncate(true), 0o600).open(to)?;
-    let mut o = Out { file, sum: 0, b: Vec::with_capacity(PIECE * 5 / 4), fresh: 0 };
+fn write(c: &Coll, log: &Log, to: &Path, busy: bool) -> io::Result<Option<Kept>> {
+    let file = crate::sys::private_to_write(to)?;
+    let mut o = Out { file, sum: 0, b: Vec::with_capacity(PIECE * 5 / 4), fresh: busy.then_some(0) };
     o.file.write_all(MAGIC)?;
     let look = || Some(c.read()).filter(|_| !c.drop.load(Acquire));
     let b = o.begin(b'H');
@@ -193,7 +195,9 @@ fn write(c: &Coll, log: &Log, to: &Path) -> io::Result<Option<Kept>> {
     let end = log.points().pop().unwrap_or_default();
     put_place(o.begin(b'E'), &end);
     o.end()?;
-    o.file.sync_data()?;
+    if busy {
+        o.file.sync_data()?;
+    }
     Ok(Some(Kept { mark: Some(mark), seq: end.seq, defs, at: Some(Instant::now()), pages: None, tables: None }))
 }
 /// What an index knows about its keys besides them. It only ever learns more, so this is true of all keys copied before.
@@ -501,7 +505,8 @@ impl Db {
         if crate::gate::shut() {
             return; // someone copies the files
         }
-        if closing {
+        // (where the newest segment is written through a map, the time of its last change says little)
+        if closing && !crate::sys::DIRECT {
             return self.leave();
         }
         let all: Vec<Arc<Coll>> = self.catalog().iter().flat_map(|c| c.colls.values().cloned()).collect();
@@ -513,7 +518,7 @@ impl Db {
             let there = k.mark.is_some();
             let lag = k.mark.filter(|_| self.log.holds(k.seq)).map_or(u64::MAX, |m| d.changes().wrapping_sub(m));
             let other = there && k.defs != shapes(c.read_defs().iter().map(|x| &x[..]));
-            let soon = k.at.is_some_and(|t| t.elapsed() < OFTEN);
+            let soon = !closing && k.at.is_some_and(|t| t.elapsed() < OFTEN);
             drop(k);
             if little || full {
                 // nothing there is needed as little as these files
@@ -523,7 +528,7 @@ impl Db {
                 }
                 continue;
             }
-            if soon || !other && lag <= n as u64 / 2 {
+            if soon || !other && lag <= n as u64 / if closing { 256 } else { 2 } {
                 continue;
             }
             let size = d.ids.mem() + d.ready().map(|i| i.tree.mem()).sum::<usize>();
@@ -532,7 +537,7 @@ impl Db {
                 continue;
             }
             let (to, new) = (path(&self.dir, c.id), path(&self.dir, c.id).with_extension("idx.new"));
-            let r = write(&c, &self.log, &new).and_then(|r| {
+            let r = write(&c, &self.log, &new, !closing).and_then(|r| {
                 if r.is_some() {
                     std::fs::rename(&new, &to)?;
                 }

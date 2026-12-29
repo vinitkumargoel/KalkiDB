@@ -41,7 +41,7 @@ impl Key {
             Key::Ex(e) | Key::Bucket(e, ..) | Key::Field(_, e) => e.deps(out),
         }
     }
-    fn ex(&self) -> &Ex {
+    pub fn ex(&self) -> &Ex {
         match self {
             Key::Ex(e) | Key::Bucket(e, ..) | Key::Field(_, e) => e,
         }
@@ -1371,7 +1371,7 @@ fn pour(db: &Db, cu: &mut Cursor, run: &mut Run, pipe: &mut Pipe, aside: bool) -
 /// Reads a large collection with several threads, if all that is asked of the documents ends in a $group or $count. Others
 /// work out what each document has for it, and the stage itself takes that in here, in the order of the collection. What the
 /// cursor still has afterwards is for this thread alone, which keeps its place among the busy meanwhile.
-fn together(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<Option<Crew>> {
+fn together(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env, soon: &mut Soon) -> Res<Option<Crew>> {
     let alone = |s: &Stage| match s {
         Stage::Match(m) => !scripts(m),
         Stage::Project(p) => !p.scripts(),
@@ -1425,6 +1425,9 @@ fn together(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<Option<Crew>
     // slices that had to be read here because of what is in them
     let mut odd = 0;
     let mut take = |n: usize, p: Option<Box<Part>>| {
+        if soon.rings() && soon.come(cu, pipe, env)? {
+            return Ok(false);
+        }
         let op = &mut pipe.ops[at];
         match p.filter(|p| p.current(&all)) {
             Some(mut p) => {
@@ -1460,6 +1463,9 @@ fn together(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<Option<Crew>
         Ok(odd <= 8 + n / 4)
     };
     let left = crew::run(&mut crew, &stop, &helper, &mut |n| mine.read(n), &mut take)?;
+    if soon.came {
+        return Ok(Some(crew));
+    }
     let more = left.map_or(Ok(false), |n| cu.only(n * SLICE, usize::MAX))?;
     cu.done = !more;
     Ok(Some(crew))
@@ -1500,7 +1506,10 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
         let each = if scan || cu.records(&*cu.c.look()?, env.run, &mut Some((0, vec![])), 0, &mut vec![]) { 1 } else { KEY };
         let reads = if scan { Reads::All } else { cu.tally(env.run)?.map_or(Reads::All, |n| Reads::Some(n as usize * each)) };
         env.run.keys = keys;
-        if !crate::cols::prepare(&cu.c, &env.db.log, &names, values, reads, env.run)? {
+        if !crate::cols::prepare(&cu.c, env.db, &names, values, reads, env.run)? {
+            if let Some(w) = &mut env.run.wish {
+                w.sure = gather::easy(key, accs);
+            }
             return Ok(());
         }
     }
@@ -1522,6 +1531,56 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
         }
     }
     Ok(())
+}
+/// A $group that reads the documents while its columns are still being made.
+struct Soon {
+    wish: Option<crate::cols::Wish>,
+    /// Documents and keys that were read before it, and how many documents there are.
+    read: (u64, u64, u64),
+    /// It has been done with the columns.
+    came: bool,
+}
+impl Soon {
+    /// Call when by_columns() could do nothing.
+    fn new(cu: &Cursor, pipe: &Pipe, run: &mut Run) -> Res<Soon> {
+        let wish = run.wish.take().filter(|_| !cu.done && matches!(pipe.ops.first(), Some(Op { w: Work::Groups(_), .. })));
+        let n = if wish.is_some() { cu.places(run)? } else { None };
+        Ok(Soon { wish: wish.filter(|_| n.is_some()), read: (run.docs, run.keys, n.unwrap_or(0) as u64), came: false })
+    }
+    #[inline]
+    fn rings(&self) -> bool {
+        self.wish.as_ref().is_some_and(|w| w.rings())
+    }
+    /// Tries it with the columns, if they are there now. False: go on as before, nothing has happened.
+    fn come(&mut self, cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<bool> {
+        let (docs, keys, all) = self.read;
+        let Some(mut wish) = self.wish.take().filter(|_| !cu.done && crate::cols::early(env.run.docs - docs, all)) else { return Ok(false) };
+        wish.wait(env.run.docs - docs, all, env.run)?;
+        if !wish.came(&*cu.c.look()?) {
+            self.wish = Some(wish);
+            return Ok(false);
+        }
+        let Some(Op { w: Work::Groups(g), mem, .. }) = pipe.ops.first_mut() else { return Ok(false) };
+        if g.spilled() {
+            return Ok(false);
+        }
+        let was = (std::mem::replace(g, Groups::new()), std::mem::take(mem), env.run.docs, env.run.keys);
+        if env.run.on_disk && !crate::router::on() {
+            pipe.may_spill();
+        }
+        let mut other = cu.again();
+        (env.run.docs, env.run.keys) = (docs, keys);
+        by_columns(&mut other, pipe, env)?;
+        env.run.wish = None;
+        if other.done {
+            (cu.done, self.came) = (true, true);
+            return Ok(true);
+        }
+        if let Some(Op { w: Work::Groups(g), mem, .. }) = pipe.ops.first_mut() {
+            (*g, *mem, env.run.docs, env.run.keys) = was;
+        }
+        Ok(false)
+    }
 }
 /// Groups what a scan of the whole collection finds. False: it can't be done.
 fn grouped_by_scan(cu: &Cursor, names: &[String], (key, accs): (&Key, &[AccDef]), g: &mut Groups, way: &mut gather::Way, mem: &mut Mem, env: &mut Env) -> Res<bool> {
@@ -1550,7 +1609,7 @@ fn grouped_by_index(cu: &Cursor, names: &[String], (key, accs): (&Key, &[AccDef]
     let (mut at, mut rids) = (Some((0, vec![])), vec![]);
     let can = cu.records(&*cu.c.look()?, env.run, &mut Some((0, vec![])), 0, &mut rids);
     let Some(n) = (if can { cu.tally(env.run)? } else { None }) else { return Ok(false) };
-    if !crate::cols::prepare(&cu.c, &env.db.log, names, names.len(), Reads::Some(n as usize), env.run)? {
+    if !crate::cols::prepare(&cu.c, env.db, names, names.len(), Reads::Some(n as usize), env.run)? {
         return Ok(false);
     }
     env.run.keys -= n as u64;
@@ -1872,14 +1931,23 @@ impl Agg {
             if !cu.done && !pipe.closed {
                 by_columns(cu, pipe, env)?;
             }
-            let _place = if cu.done || pipe.closed { None } else { together(cu, pipe, env)? };
+            let mut soon = Soon::new(cu, pipe, env.run)?;
+            let _place = if cu.done || pipe.closed { None } else { together(cu, pipe, env, &mut soon)? };
             if !*aside {
-                cu.each(env.db, env.run, &mut |_, d| Ok(pipe.feed(d, &mut None)? && more(&pipe.out) && !pipe.out.full))?;
+                loop {
+                    cu.each(env.db, env.run, &mut |_, d| Ok(pipe.feed(d, &mut None)? && more(&pipe.out) && !pipe.out.full && !soon.rings()))?;
+                    if !soon.rings() || soon.come(cu, pipe, env)? {
+                        break;
+                    }
+                }
                 *aside = pipe.out.full;
             }
             if *aside {
                 // other collections are read with no lock held on this one
                 while !cu.done && !pipe.closed && more(&pipe.out) {
+                    if soon.rings() && soon.come(cu, pipe, env)? {
+                        break;
+                    }
                     let mut part = vec![];
                     let mut n = 0;
                     let told = cu.tells();

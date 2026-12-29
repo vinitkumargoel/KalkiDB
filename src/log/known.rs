@@ -7,11 +7,11 @@
 use super::recover::segments;
 use super::*;
 use crate::lazy::{long, num};
-use std::os::unix::fs::MetadataExt;
 
 /// Length and time of the last change.
 pub fn sign(m: &std::fs::Metadata) -> [u64; 2] {
-    [m.len(), (m.mtime() as u64).wrapping_mul(1_000_000_000).wrapping_add(m.mtime_nsec() as u64)]
+    let time = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    [m.len(), time.map_or(0, |t| t.as_nanos() as u64)]
 }
 fn now() -> u64 {
     crate::exec::now_ms() as u64 / 1000
@@ -28,7 +28,7 @@ impl Log {
         if self.synced() < self.written() || self.gone() || !t.left.is_empty() || !t.sealed.is_empty() {
             return Ok(None);
         }
-        if t.seq > 0 && t.file.metadata()?.nlink() < 2 && t.file.metadata()?.len() != t.pos {
+        if t.seq > 0 && names(&t.file)? < 2 && t.file.metadata()?.len() != t.pos {
             t.file.set_len(t.pos)?; // the next start would, and then it would be another file for the one after it
             t.file.sync_all()?;
         }
@@ -100,7 +100,7 @@ impl Log {
         if let Some((slot, seq, ..)) = &last {
             log.newest.store(seq * SLOTS as u64 + *slot as u64, Relaxed);
         }
-        let last = last.map(|(slot, seq, pos, f)| Ok::<_, io::Error>((slot, seq, pos, log.own_file(slot, f, pos)?))).transpose()?;
+        let last = last.map(|(slot, seq, pos, f)| Ok::<_, io::Error>((slot, seq, pos, log.own_file(slot, f, pos, true)?))).transpose()?;
         _ = std::fs::remove_file(log.dir.join(shrink::NEW));
         log.packs.lenient.store(false, Relaxed);
         log.marks = Mutex::new(k.marks);

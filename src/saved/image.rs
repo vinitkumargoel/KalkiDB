@@ -14,7 +14,7 @@ use crate::ids::Ids;
 use crate::btree::Tree;
 use crate::lazy::{self, Pages, Piece, long, num};
 use crate::store::{Fast, id_def_of};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use crate::sys::{self, FileExt};
 
 pub(super) const TABLES: &[u8; 8] = b"KALKIDX2";
 const START: &[u8; 8] = b"KALKIST1";
@@ -213,7 +213,7 @@ fn write(c: &Coll, d: &Data, log: &Log, dir: &Path) -> io::Result<Kept> {
     let mut o = match &adds {
         Some(f) => lazy::Out::behind(File::options().write(true).open(&to)?, f)?,
         None => {
-            let mut o = lazy::Out::new(File::options().write(true).create(true).truncate(true).mode(0o600).open(&new)?);
+            let mut o = lazy::Out::new(sys::private_to_write(&new)?);
             o.raw(&[0; HEAD])?;
             o
         }
@@ -222,7 +222,7 @@ fn write(c: &Coll, d: &Data, log: &Log, dir: &Path) -> io::Result<Kept> {
     let at = o.put(&b)?;
     o.done(&head(TABLES, &at))?;
     if adds.is_none() {
-        std::fs::rename(&new, &to)?;
+        sys::replace(&new, &to)?;
     }
     let defs = shapes(d.ready().map(|i| i.def.to_doc()).collect::<Vec<_>>().iter().map(|x| &x[..]));
     Ok(Kept { mark: Some(d.changes()), seq: points.last().map_or(0, |p| p.seq), defs, at: Some(Instant::now()), pages: None, tables: Some(at) })
@@ -296,7 +296,7 @@ impl Db {
     /// False: something has changed, and there is no such file.
     fn write_start(&self, to: &Path, small: &[Arc<Coll>], list: &[(u32, [u8; 16], Option<Piece>)], written: u64) -> io::Result<bool> {
         let new = to.with_extension("new");
-        let mut o = lazy::Out::new(File::options().write(true).create(true).truncate(true).mode(0o600).open(&new)?);
+        let mut o = lazy::Out::new(sys::private_to_write(&new)?);
         o.raw(&[0; HEAD])?;
         let mut b = vec![];
         // It gets this as the time of its last change, so that it tells of one, too. (Whole seconds, which every file system can keep.)
@@ -333,8 +333,8 @@ impl Db {
         if self.log.written() != written {
             return Ok(false);
         }
-        std::fs::rename(&new, to)?;
-        File::open(&self.dir)?.sync_all()?;
+        sys::replace(&new, to)?;
+        sys::sync_dir(&self.dir)?;
         Ok(true)
     }
 }

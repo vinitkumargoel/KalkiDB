@@ -4,6 +4,8 @@ Claude Code, Codex, Cursor and other AI agents can use the database: find data, 
 the [Model Context Protocol](https://modelcontextprotocol.io) with the server itself, so there is nothing else to install. At first an agent can only read. It changes something only with your
 permission: for a kind of change in general, or for each single change.
 
+An agent that can run commands in a terminal can also use [the command line](cli.md), which has every operation but no approvals and no hidden fields.
+
 ## Let one in
 
 1. Start the server with `--auth` and `--mcp`:

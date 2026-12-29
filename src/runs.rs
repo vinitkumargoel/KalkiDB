@@ -2,12 +2,12 @@
 //! merged in the end. The system removes the file when the command ends, however it ends.
 use crate::err::*;
 use crate::log::Log;
+use crate::sys::{self, FileExt, OpenOptionsExt};
 use crate::work;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// What a sort may hold in memory. In crash tests little, so that they sort on disk as well.
@@ -132,13 +132,11 @@ impl Drop for Room {
 }
 impl Runs {
     fn open(log: &Log) -> Res<Runs> {
-        let mut new = File::options();
-        new.read(true).write(true).mode(0o600);
-        let file = new.clone().custom_flags(libc::O_TMPFILE).open(log.dir()).or_else(|_| {
+        let file = sys::nameless(log.dir()).or_else(|_| {
             // not every file system has files without a name
             static N: AtomicU64 = AtomicU64::new(0);
             let path = log.dir().join(format!("sort-{}", N.fetch_add(1, Relaxed)));
-            let f = new.create(true).truncate(true).open(&path)?;
+            let f = File::options().read(true).write(true).mode(0o600).create(true).truncate(true).open(&path)?;
             std::fs::remove_file(path).map(|_| f)
         })?;
         Ok(Runs { file, ends: vec![], room: vec![] })

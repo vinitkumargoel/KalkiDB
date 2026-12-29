@@ -644,7 +644,7 @@ pub fn code_name(code: i32) -> &'static str {
 }
 impl From<std::io::Error> for Err {
     fn from(e: std::io::Error) -> Err {
-        let code = if e.raw_os_error() == Some(libc::ENOSPC) { 14031 } else { 1 };
+        let code = if crate::sys::is_disk_full(&e) { 14031 } else { 1 };
         Err { code, msg: format!("storage error: {e}"), extra: vec![] }
     }
 }
