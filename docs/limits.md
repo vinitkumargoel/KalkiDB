@@ -32,7 +32,7 @@ What to know before you move an application over. [compatibility.md](compatibili
 - **Documents that are not in memory** cost a hard disk about 10 ms each, so it finds a hundred or a few hundred of them in a second. Others need not wait
   meanwhile: reads of what is in memory and inserts go on. Inserts stay fast when `_id`s grow with time, as `ObjectId`s, counters and version 7
   UUIDs do. With random ones about one insert in 100 has to look at an old document, once there are ten million. The first range query or sort on `_id` reads the whole collection once, and again after a crash.
-- The `.idx` files take about 20 to 40 bytes for each of those documents, and up to half as much again after changes. They are written while the server stops, so give it
+- The `.idx` files are compressed. Measured with a million documents they took 8 bytes for each with an index on two fields, and 10 with one on an array of four strings, and they take up to half as much again after changes. They are written while the server stops, so give it
   the time: about a second for 20 million documents on an SSD. If it is killed meanwhile, nothing is lost, and the next start is as after a crash. They and `start` hold nothing that the data files don't, so you can delete them while the
   server is stopped and leave them out of copies of a backup. The first start then builds the indexes. They hold values of your documents, so keep them as private as the data.
 - All cores build the indexes, also those of a single collection. That needs memory for a moment beside what the indexes keep: opening 3 million
