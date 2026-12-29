@@ -36,8 +36,7 @@ const DEPTH: usize = 60;
 /// Sizes of a record's header and of the stamp behind a replicated document, as in log.rs.
 const RHDR: usize = 16;
 const STAMP: usize = 24;
-/// Kinds of streams: bytes, numbers, numbers with a fixed point, and 16 random bits or more next to each other.
-const TEXT: u8 = 0;
+/// Kinds of streams: bytes (0), numbers, numbers with a fixed point, and 16 random bits or more next to each other.
 const INTS: u8 = 1;
 const POINT: u8 = 2;
 const WIDE: u8 = 3;

@@ -23,12 +23,12 @@ pub fn create(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             o.str("backupTo", "a full backup has been asked for: serverStatus().kalkidb.backup tells when it is done");
             return Ok(());
         }
-        None => return err(40414, "BSON field 'createBackup.backupDir' is missing but a required field"),
+        None => return err(IDL_FAILED_TO_PARSE, "BSON field 'createBackup.backupDir' is missing but a required field"),
         Some(e) if e.t != STR => return err(TYPE, format!("BSON field 'createBackup.backupDir' is the wrong type '{}', expected type 'string'", type_name(e.t))),
         Some(e) => target(&cx.srv.db.dir, Path::new(e.as_str().unwrap_or("")))?,
     };
     let (bytes, copied) = cx.srv.db.backup(&to)?;
-    crate::commands::server::say('I', "COMMAND", &format!("backup: {bytes} bytes in {}, {copied} of them copied", to.display()));
+    crate::base::report::say('I', "COMMAND", &format!("backup: {bytes} bytes in {}, {copied} of them copied", to.display()));
     o.str("backupDir", &to.to_string_lossy());
     o.i64("bytes", bytes as i64);
     o.i64("copiedBytes", copied as i64);

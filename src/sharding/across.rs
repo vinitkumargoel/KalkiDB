@@ -5,10 +5,10 @@ use crate::commands::cmd::Cx;
 use crate::base::err::*;
 use crate::base::hash::hex;
 use crate::sharding::mesh::{self, Mesh};
-use crate::storage::oplog::doc;
+use crate::types::bson::doc;
 use crate::sharding::router::{self, again};
 use crate::sharding::shard::put_majority;
-use crate::storage::txn::{self, Key, NO_TXN};
+use crate::storage::txn::{self, Key};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -59,7 +59,7 @@ pub fn on() -> bool {
     NOW.with_borrow(Option::is_some)
 }
 fn aborted<T>(num: i64) -> Res<T> {
-    err(NO_TXN, format!("Transaction with {{ txnNumber: {num} }} has been aborted."))
+    err(NO_SUCH_TRANSACTION, format!("Transaction with {{ txnNumber: {num} }} has been aborted."))
 }
 
 /// Finds the transaction a command belongs to, or begins it.
@@ -71,11 +71,11 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
     let there = all.lock().unwrap().get(&key).cloned();
     let was = there.as_ref().map_or(-1, |t| t.lock().unwrap().num);
     if num < was {
-        return err(225, format!("txnNumber {num} is less than last txnNumber {was} seen in session {}", hex(&key[..16])));
+        return err(TRANSACTION_TOO_OLD, format!("txnNumber {num} is less than last txnNumber {was} seen in session {}", hex(&key[..16])));
     }
     if start {
         if num == was {
-            return err(117, format!("txnNumber {num} for session {} already started", hex(&key[..16])));
+            return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("txnNumber {num} for session {} already started", hex(&key[..16])));
         }
         if let Some(t) = there {
             let mut t = t.lock().unwrap();
@@ -106,7 +106,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
         if cx.name == "commitTransaction" {
             return Ok(()); // another router may have begun it
         }
-        return err(NO_TXN, format!("cannot continue txnId {was} for session {} with txnId {num}", hex(&key[..16])));
+        return err(NO_SUCH_TRANSACTION, format!("cannot continue txnId {was} for session {} with txnId {num}", hex(&key[..16])));
     };
     let state = {
         let mut t = t.lock().unwrap();
@@ -115,7 +115,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
     };
     match state {
         State::Aborted => return aborted(num),
-        State::Committed if cx.name != "commitTransaction" => return err(256, format!("Transaction with {{ txnNumber: {num} }} has been committed.")),
+        State::Committed if cx.name != "commitTransaction" => return err(TRANSACTION_COMMITTED, format!("Transaction with {{ txnNumber: {num} }} has been committed.")),
         _ => {}
     }
     NOW.set(Some(t));
@@ -221,7 +221,7 @@ pub fn end(cx: &mut Cx, m: &Mesh, o: &mut Vec<u8>) -> Res<()> {
             return err(50940, "Cannot recover the transaction decision without a recoveryToken");
         };
         let Some(at) = opt_str(token.v, "recoveryShardId") else {
-            return err(NO_TXN, "Recovery token is empty, meaning the transaction only performed reads and can be safely retried");
+            return err(NO_SUCH_TRANSACTION, "Recovery token is empty, meaning the transaction only performed reads and can be safely retried");
         };
         let at = at.to_string();
         if m.set(&at).is_err() {
@@ -237,7 +237,7 @@ pub fn end(cx: &mut Cx, m: &Mesh, o: &mut Vec<u8>) -> Res<()> {
     if cx.name == "abortTransaction" {
         t.lock().unwrap().state = State::Aborted;
         if readers.is_empty() && writers.is_empty() {
-            return err(NO_TXN, "no known command has been sent by this router for this transaction");
+            return err(NO_SUCH_TRANSACTION, "no known command has been sent by this router for this transaction");
         }
         abort(cx, &[writers, readers].concat(), num);
         return Ok(());
@@ -246,7 +246,7 @@ pub fn end(cx: &mut Cx, m: &Mesh, o: &mut Vec<u8>) -> Res<()> {
     t.lock().unwrap().state = State::Committed;
     let r = commit(cx, m, num, &readers, &writers, o);
     if let Err(e) = &r
-        && matches!(e.code, NO_TXN | crate::storage::mvcc::CONFLICT)
+        && matches!(e.code, NO_SUCH_TRANSACTION | crate::base::err::WRITE_CONFLICT)
     {
         t.lock().unwrap().state = State::Aborted;
     }
@@ -294,5 +294,5 @@ fn ask(cx: &Cx, m: &Mesh, at: &str, num: i64, shards: &[String]) -> Res<()> {
 }
 /// Does the transaction have to be run again as a whole after this?
 pub fn transient(code: i32) -> bool {
-    again(code) || txn::transient(code) || mesh::lost(code) || code == 133
+    again(code) || txn::transient(code) || mesh::lost(code) || code == FAILED_TO_SATISFY_READ_PREFERENCE
 }

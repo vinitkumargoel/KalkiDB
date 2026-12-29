@@ -10,16 +10,16 @@ pub(super) fn remove_zone(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     zone_of(cx, "$pull")
 }
 pub(super) fn zone_of(cx: &mut Cx, how: &str) -> Res<()> {
-    let (Some(id), Some(zone)) = (cx.arg.as_str(), opt_str(cx.body, "zone")) else { return err(40414, format!("BSON field '{}.zone' is missing but a required field", cx.name)) };
+    let (Some(id), Some(zone)) = (cx.arg.as_str(), opt_str(cx.body, "zone")) else { return err(IDL_FAILED_TO_PARSE, format!("BSON field '{}.zone' is missing but a required field", cx.name)) };
     let boss = Boss::new(cx.srv)?;
     let _one = Hold::new("config.shards")?;
     let d = boss.one("shards", id)?;
-    let Some(d) = d else { return err(70, format!("shard {id} does not exist")) };
+    let Some(d) = d else { return err(SHARD_NOT_FOUND, format!("shard {id} does not exist")) };
     if how == "$pull" {
         let used = |d: &[u8]| get(d, b"tags").iter().flat_map(|a| a.items()).any(|t| t.as_str() == Some(zone));
         let others = boss.rows("shards", EMPTY)?.iter().any(|x| opt_str(x, "_id") != Some(id) && used(x));
         if used(&d) && !others && !boss.rows("tags", &doc(|o| o.str("tag", zone)))?.is_empty() {
-            return err(29, "this is the only shard of the zone, which still has ranges");
+            return err(NON_EXISTENT_PATH, "this is the only shard of the zone, which still has ranges");
         }
     }
     let u = doc(|o| {
@@ -34,7 +34,7 @@ pub(super) fn zone_range(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     check_ns(ns)?;
     cx.fields(&[("min", "o!"), ("max", "o!")])?;
     let zone = get(cx.body, b"zone");
-    let Some(zone) = zone else { return err(4, "missing expected field \"zone\"") };
+    let Some(zone) = zone else { return err(NO_SUCH_KEY, "missing expected field \"zone\"") };
     let boss = Boss::new(cx.srv)?;
     let _one = Hold::new(ns)?;
     let r = boss.route(ns)?;
@@ -43,7 +43,7 @@ pub(super) fn zone_range(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         None => (Key::parse(&doc(|o| iter(min).for_each(|e| o.i32(&String::from_utf8_lossy(e.key), 1)))), min.to_vec(), max.to_vec()),
         Some(t) => {
             let (min, max) = (filled(&t.key, min), filled(&t.key, max));
-            fits(t, &min).and(fits(t, &max)).map_err(|e| Err { code: 61, ..e })?;
+            fits(t, &min).and(fits(t, &max)).map_err(|e| Err { code: SHARD_KEY_NOT_FOUND, ..e })?;
             (t.key.clone(), min, max)
         }
     };
@@ -66,15 +66,15 @@ pub(super) fn zone_range(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         };
     };
     if boss.rows("shards", &doc(|o| o.str("tags", zone)))?.is_empty() {
-        return err(177, format!("zone {zone} does not exist"));
+        return err(ZONE_NOT_FOUND, format!("zone {zone} does not exist"));
     }
     if old.is_some_and(|d| opt_str(d, "tag") == Some(zone)) {
         return Ok(());
     }
     if let Some(d) = have.iter().find(|d| key.bound(opt_doc(d, "min")) < hi && key.bound(opt_doc(d, "max")) > lo) {
-        return err(178, format!("Zone range: {} on  {zone} is overlapping with existing: {} on  {}", j(&min, &max), j(opt_doc(d, "min"), opt_doc(d, "max")), opt_str(d, "tag").unwrap_or("")));
+        return err(RANGE_OVERLAP_CONFLICT, format!("Zone range: {} on  {zone} is overlapping with existing: {} on  {}", j(&min, &max), j(opt_doc(d, "min"), opt_doc(d, "max")), opt_str(d, "tag").unwrap_or("")));
     }
-    let id = crate::language::update::new_oid();
+    let id = crate::types::bson::new_oid();
     boss.write(&set(
         "tags",
         &doc(|o| o.raw(OID, b"_id", &id)),

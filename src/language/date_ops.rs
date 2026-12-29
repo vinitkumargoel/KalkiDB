@@ -1,7 +1,8 @@
 //! Operators on dates.
+use crate::base::clock::civil;
 use crate::language::acc::show;
 use crate::types::bson::*;
-use crate::types::date::{self, Local, Unit, civil};
+use crate::types::date::{self, Local, Unit};
 use crate::types::date_format::{Format, READ, WRITE};
 use crate::language::date_slots::{no_name_is_utc, settle};
 use crate::types::date_text;
@@ -351,7 +352,7 @@ fn from_parts<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
     // MongoDB counts in millionths
     let local = (day * 86_400 + h * 3600 + min * 60).checked_add(s).filter(|_| ms.checked_mul(1000).is_some());
     let ms = local.and_then(|s| z.to_utc_late(s).checked_mul(1000)?.checked_add(ms));
-    ms.map_or_else(|| err(159, "Overflow casting from a lower-precision duration to a higher-precision duration"), |ms| Ok(V::date(ms)))
+    ms.map_or_else(|| err(DURATION_OVERFLOW, "Overflow casting from a lower-precision duration to a higher-precision duration"), |ms| Ok(V::date(ms)))
 }
 
 // ---- text ----
@@ -393,13 +394,13 @@ fn from_string<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
         if f.has(3) {
             return a.value(3);
         }
-        return err(241, format!("$dateFromString requires that 'dateString' be a string, found: {} with value {}", type_name(v.t), show(&v.el())));
+        return err(CONVERSION_FAILURE, format!("$dateFromString requires that 'dateString' be a string, found: {} with value {}", type_name(v.t), show(&v.el())));
     }
     let format = a.fixed.format.as_ref().or(given.as_ref());
     let Some(z) = zone.filter(|_| format.is_some() || !f.has(1)) else { return Ok(V::null()) };
     match date_text::read(v.el().str_bytes(), format, &z) {
         Ok(ms) => Ok(V::date(ms)),
-        Err(e) if e.code == 241 && f.has(3) => a.value(3),
+        Err(e) if e.code == CONVERSION_FAILURE && f.has(3) => a.value(3),
         Err(e) => Err(e),
     }
 }

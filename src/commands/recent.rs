@@ -68,8 +68,8 @@ static PAST: Mutex<Option<Past>> = Mutex::new(None);
 /// See embed::renew.
 #[cfg(feature = "embed")]
 pub fn forked() {
-    crate::embedded::embed::renew(&PAST, None);
-    crate::embedded::embed::renew(&SLOW, VecDeque::new());
+    crate::base::fork::renew(&PAST, None);
+    crate::base::fork::renew(&SLOW, VecDeque::new());
 }
 /// Starts keeping both, unless that has been done. The rings have their full size at once, but the system gives them memory only as they fill.
 pub fn start(srv: &Server) {

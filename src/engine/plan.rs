@@ -1095,12 +1095,12 @@ pub fn geo_field(d: &Data, ns: &str) -> Res<Path> {
         let mut v = d.ready().filter(|i| !i.def.hidden).filter_map(|i| iter(&i.def.key_doc).find(|e| e.as_str() == Some(kind)));
         if let Some(e) = v.next() {
             if v.next().is_some() {
-                return err(27, format!("There is more than one {kind} index on {ns}; unsure which to use for $geoNear"));
+                return err(INDEX_NOT_FOUND, format!("There is more than one {kind} index on {ns}; unsure which to use for $geoNear"));
             }
             return Ok(Path::new(&String::from_utf8_lossy(e.key)));
         }
     }
-    err(27, "$geoNear requires a 2d or 2dsphere index, but none were found")
+    err(INDEX_NOT_FOUND, "$geoNear requires a 2d or 2dsphere index, but none were found")
 }
 fn not_natural(w: &Want) -> Res<()> {
     let natural = |e: &El| e.t == DOC && get(e.v, b"$natural").is_some();
@@ -1146,7 +1146,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         if let Some(M::Text(f)) = all.iter().find(|m| matches!(m, M::Text(_))) {
             return match search::plan(d, f, all, w.scored) {
                 Some(s) => ready(Access::Text(Box::new(s)), w.sort.is_empty()),
-                None => err(291, "error enumerating plans for query: planner returned error :: caused by :: failed to use text index to satisfy $text query (if text index is compound, are equality predicates given for all prefix fields?)"),
+                None => err(NO_QUERY_EXECUTION_PLANS, "error enumerating plans for query: planner returned error :: caused by :: failed to use text index to satisfy $text query (if text index is compound, are equality predicates given for all prefix fields?)"),
             };
         }
     }
@@ -1170,14 +1170,14 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     }
     if let Some(h) = w.hint.filter(|_| w.only.is_none()) {
         if w.bounds.is_some() && h.t == DOC && get(h.v, b"$natural").is_some() {
-            return err(291, "error enumerating plans for query: planner returned error :: caused by :: min and max are incompatible with $natural");
+            return err(NO_QUERY_EXECUTION_PLANS, "error enumerating plans for query: planner returned error :: caused by :: min and max are incompatible with $natural");
         }
         let named = |i: &&Index| !i.def.hidden && El { t: DOC, key: b"", v: &i.def.key_doc }.same(h);
         if h.t == DOC
             && let (Some(a), Some(b)) = (d.ready().find(named), d.ready().filter(named).nth(1))
         {
             let show = |i: &Index| format!("kp: {}{} name: '({}, )' io: {}", crate::storage::spec::shown(&i.def.key_doc), if i.def.sparse { " sparse" } else { "" }, i.def.name, crate::storage::spec::shown(&i.def.to_doc()));
-            return err(27, format!("error enumerating plans for query: planner returned error :: caused by :: Hint matched multiple indexes, must hint by index name. Matched: {} and {}", show(a), show(b)));
+            return err(INDEX_NOT_FOUND, format!("error enumerating plans for query: planner returned error :: caused by :: Hint matched multiple indexes, must hint by index name. Matched: {} and {}", show(a), show(b)));
         }
         let found = match (h.t, h.as_str()) {
             (DOC, _) if get(h.v, b"$natural").is_some() => return ready(Access::Scan { back: natural.unwrap_or(opt_int(h.v, "$natural", 1) < 0) }, w.sort.is_empty() || natural.is_some()),
@@ -1287,7 +1287,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         c.retain(|c| c.bound > 0 || c.near.is_some() || sorts && c.sorted.is_some() || w.fields.is_some() && covers(c.i, w) || w.leads && leads(d, c, w));
     } else if c.is_empty() && d.ready().any(|i| Some(&i.def.name) == hinted.as_ref() && !matches!(i.def.kind, Kind::Plain | Kind::Hashed | Kind::Text(_) | Kind::Geo(_))) {
         let why = if wild.is_some() { "$hint: refusing to build whole-index solution, because it's a wildcard index" } else { "No query solutions" };
-        return err(291, format!("error enumerating plans for query: planner returned error :: caused by :: {why}"));
+        return err(NO_QUERY_EXECUTION_PLANS, format!("error enumerating plans for query: planner returned error :: caused by :: {why}"));
     } else if c.is_empty() {
         // the hinted index exists but may leave rows out: read all of it, as MongoDB does
         if let Some(i) = d.ready().find(|i| Some(&i.def.name) == hinted.as_ref()) {
@@ -1301,7 +1301,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
             return ready(Access::Scan { back: false }, false);
         }
         if c.is_empty() {
-            return err(291, "error enumerating plans for query: planner returned error :: caused by :: unable to find index for $geoNear query");
+            return err(NO_QUERY_EXECUTION_PLANS, "error enumerating plans for query: planner returned error :: caused by :: unable to find index for $geoNear query");
         }
         if let Some(n) = w.filter.near()
             && let Kind::Geo(g) = &c[0].i.def.kind
@@ -1483,7 +1483,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         }
     }
     if text {
-        return err(291, "error processing query: planner returned error :: caused by :: Failed to produce a solution for TEXT under OR - other non-TEXT clauses under OR have to be indexed as well.");
+        return err(NO_QUERY_EXECUTION_PLANS, "error processing query: planner returned error :: caused by :: Failed to produce a solution for TEXT under OR - other non-TEXT clauses under OR have to be indexed as well.");
     }
     // (a range out of an expression that leaves most of an index counts for nothing here)
     let vain = |b: &Cand| b.loose && hinted.is_none() && all.iter().any(|m| matches!(m, M::Span(..))) && size(b.i, &b.ranges) > b.i.tree.len / 2;
@@ -1665,7 +1665,7 @@ fn reach(b: Cand, w: &Want, all: &[M]) -> Access {
 /// The part of an index between find's min and max.
 fn between(d: &Data, w: &Want, hint: Option<&str>, b: &[Vec<u8>; 2]) -> Res<Choice> {
     let why = "error enumerating plans for query: planner returned error :: caused by :: ";
-    let Some(name) = hint else { return err(291, format!("{why}When using min()/max() a hint of which index to use must be provided")) };
+    let Some(name) = hint else { return err(NO_QUERY_EXECUTION_PLANS, format!("{why}When using min()/max() a hint of which index to use must be provided")) };
     let Some(i) = d.ready().chain(d.by_id.as_deref().filter(|i| i.done())).find(|i| i.def.name == name) else { return Ok(Choice::NeedById) };
     if !matches!(i.def.kind, Kind::Plain | Kind::Hashed | Kind::Geo(_)) || b.iter().any(|b| !is_empty(b) && !iter(b).map(|e| e.key).eq(iter(&i.def.key_doc).map(|e| e.key))) {
         return err(51174, format!("{why}The index chosen is not compatible with min/max"));
@@ -1885,7 +1885,7 @@ impl Shown {
             TS => format!("Timestamp({}, {})", rd32(&v.b[4..]), rd32(&v.b)),
             CODE => String::from_utf8_lossy(v.el().str_bytes()).into_owned(),
             BIN => format!("BinData({}, {})", v.b[4], crate::base::hash::hex(&v.b[5..]).to_uppercase()),
-            _ => crate::language::expr::json(&v.el()),
+            _ => crate::types::show::json(&v.el()),
         };
         let mut o = vec![];
         let d = o.begin();
@@ -1960,7 +1960,7 @@ impl Shown {
 /// The key of an index in text. The shell sends its numbers as doubles, but they read as whole ones.
 fn key_text(key: &[u8]) -> String {
     let part = |e: El| {
-        let v = if e.t == DOUBLE && e.as_f64().fract() == 0.0 { (e.as_f64() as i64).to_string() } else { crate::language::expr::json(&e) };
+        let v = if e.t == DOUBLE && e.as_f64().fract() == 0.0 { (e.as_f64() as i64).to_string() } else { crate::types::show::json(&e) };
         format!("{}: {v}", String::from_utf8_lossy(e.key))
     };
     format!("{{ {} }}", iter(key).map(part).collect::<Vec<_>>().join(", "))

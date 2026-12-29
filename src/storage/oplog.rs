@@ -15,7 +15,6 @@ pub const UPDATE: u8 = b'u';
 pub const REPLACE: u8 = b'r';
 pub const DELETE: u8 = b'd';
 pub const COMMAND: u8 = b'c';
-pub const NOOP: u8 = b'n';
 /// A change other members need but the oplog does not show, such as a capped collection letting go of old documents.
 pub const HIDDEN: u8 = b'x';
 // The optional parts of a trailer follow each other in this order.
@@ -393,7 +392,6 @@ fn diff_array(old: &[u8], new: &[u8], on: On, o: &mut Vec<u8>) {
 
 // ---- changes to the catalog ----
 
-pub use crate::types::bson::doc;
 pub fn uuid(o: &mut Vec<u8>, key: &str, u: &[u8; 16]) {
     o.bin(key, 4, u);
 }
@@ -407,7 +405,7 @@ pub fn lsid(o: &mut Vec<u8>, name: &str, key: &[u8]) {
 pub fn created(c: &Coll) {
     about(c, "create", None, |o| {
         let x = c.options();
-        if c.name().starts_with(crate::pipeline::out::TEMP) {
+        if c.name().starts_with(crate::storage::store::TEMP) {
             o.bool("temp", true);
         }
         x.put(o);
@@ -513,7 +511,7 @@ pub fn find<T>(log: &Log, ts: u64, f: impl Fn(&Rec) -> Option<T>) -> Res<T> {
         Some(s) => s.ts < ts,
         None => true,
     });
-    hit.map_or_else(|| err(217, "Incomplete history detected: the oplog no longer holds what an earlier run of this write did"), Ok)
+    hit.map_or_else(|| err(INCOMPLETE_TRANSACTION_HISTORY, "Incomplete history detected: the oplog no longer holds what an earlier run of this write did"), Ok)
 }
 
 #[cfg(test)]

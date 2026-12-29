@@ -52,8 +52,6 @@ pub(super) enum Esc {
     Char(char),
     Set(Points),
     N(N),
-    /// A reference by number to a group that may come later.
-    Nothing,
 }
 
 impl P {
@@ -319,7 +317,6 @@ impl P {
                 Esc::Char(c) => N::Char(c, self.o.i),
                 Esc::Set(s) => self.set(s),
                 Esc::N(n) => n,
-                Esc::Nothing => return Ok(None),
             },
             c => N::Char(c, self.o.i),
         }))

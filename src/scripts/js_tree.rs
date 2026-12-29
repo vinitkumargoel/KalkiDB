@@ -178,8 +178,8 @@ pub struct Class {
 pub enum Pat {
     /// A variable, or in an assignment anything that can be assigned to.
     To(Node),
-    Arr(Vec<Option<(Pat, Option<Node>)>>, Option<Box<Pat>>, u32),
-    Obj(Vec<(PKey, Pat, Option<Node>)>, Option<Box<Pat>>, u32),
+    Arr(Vec<Option<(Pat, Option<Node>)>>, Option<Box<Pat>>),
+    Obj(Vec<(PKey, Pat, Option<Node>)>, Option<Box<Pat>>),
 }
 #[derive(Debug, Default)]
 pub struct Fun {

@@ -74,7 +74,7 @@ fn mongo(t: u8, b: &[u8]) -> String {
         I32 => format!("Int32({})", rd32(b) as i32),
         DOUBLE => format!("Double({})", crate::scripts::js_num::show(f64::from_bits(rd64(b)))),
         I64 => format!("Long('{}')", rd64(b) as i64),
-        DEC => format!("Decimal128('{}')", crate::language::expr::dec_string(b)),
+        DEC => format!("Decimal128('{}')", crate::types::show::dec_string(b)),
         OID => format!("ObjectId('{}')", hex(b)),
         TS => format!("Timestamp({{ t: {}, i: {} }})", rd64(b) >> 32, rd32(b)),
         BIN if b[4] == 4 && b.len() == 21 => {
@@ -82,7 +82,7 @@ fn mongo(t: u8, b: &[u8]) -> String {
             format!("UUID('{}-{}-{}-{}-{}')", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
         }
         BIN if b[4] == 5 => format!("MD5('{}')", hex(&b[5..])),
-        BIN => format!("Binary.createFromBase64('{}', {})", crate::commands::auth::base64(&b[5..]), b[4]),
+        BIN => format!("Binary.createFromBase64('{}', {})", crate::base::base64::base64(&b[5..]), b[4]),
         DBPTR => format!("DBPointer({}, ObjectId('{}'))", quote(&String::from_utf8_lossy(&b[4..b.len() - 13])), hex(&b[b.len() - 12..])),
         t => format!("[{}]", type_name(t)),
     }

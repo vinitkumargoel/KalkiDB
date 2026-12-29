@@ -1,4 +1,5 @@
 //! The catalog's file, what a change of the catalog writes to the log, and what is read back from them.
+use crate::types::bson::doc;
 use super::*;
 
 /// The catalog as its file and the log describe it, before anything is made of it.
@@ -34,11 +35,6 @@ impl Stored {
         }
         self.users = list(b"users").unwrap_or(std::mem::take(&mut self.users));
         self.roles = list(b"roles").unwrap_or(std::mem::take(&mut self.roles));
-    }
-    /// How a collection compares strings: its _ids are looked up by that.
-    pub(super) fn rule(&self, id: u32) -> Rule {
-        let e = self.colls.get(&id)?;
-        Options::parse(opt_doc(e, "options"), "").ok()?.rule
     }
 }
 
@@ -147,7 +143,7 @@ impl Db {
         }
         let was = last.colls.iter().filter(|(id, x)| now.get(id).is_none_or(|n| n.1.ns != x.1.ns));
         let was = V::array(was.map(|(id, x)| {
-            V::own(DOC, oplog::doc(|o| {
+            V::own(DOC, doc(|o| {
                 o.i64("id", *id as i64);
                 o.str("ns", &x.1.ns);
                 oplog::uuid(o, "uuid", &x.1.uuid);
@@ -186,7 +182,7 @@ impl Db {
         let said_so = note.is_some();
         if let Some(note) = note {
             if validate(&note).is_err() {
-                return err(15, "these settings are nested too deeply to be stored");
+                return err(OVERFLOW, "these settings are nested too deeply to be stored");
             }
             let mut notes: Vec<Vec<u8>> = said.into_iter().map(|c| oplog::catalog_note(&[c], EMPTY)).collect();
             notes.push(note);
@@ -311,7 +307,7 @@ impl Db {
         });
         // what cannot be read back must not replace what can
         if validate(&o).is_err() {
-            return err(15, "these settings are nested too deeply to be stored");
+            return err(OVERFLOW, "these settings are nested too deeply to be stored");
         }
         // The writes before this change first: a renamed collection must not come back from a power cut without its documents.
         self.log.sync();

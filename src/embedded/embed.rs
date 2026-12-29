@@ -1,5 +1,7 @@
 //! The database inside another program: opened like a file, with commands that run on the threads which give them. There is no
 //! network and no message around a command, only the command document and the reply document of MongoDB's protocol.
+use crate::base::report;
+use crate::base::fork::renew;
 use crate::types::bson::*;
 use crate::commands::cmd::{self, Outcome, Server, Session, Who};
 use crate::base::err::*;
@@ -10,7 +12,7 @@ use crate::replication::repl::Repl;
 use crate::commands::status::Stats;
 use crate::base::sys;
 use crate::storage::store::{self, Db};
-use crate::{language::ejson, base::fail, storage::gate, pipeline::out, commands::server, commands::state, base::waits, base::work};
+use crate::{language::ejson, base::fail, storage::gate, pipeline::out, commands::state, base::waits, base::work};
 use std::cell::{Cell, UnsafeCell};
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -145,6 +147,7 @@ extern "C" fn child() {
     crate::types::collation::forked();
     crate::base::crew::forked();
     crate::base::fail::forked();
+    crate::base::report::forked();
     crate::commands::failpoint::forked();
     crate::commands::params::forked();
     crate::commands::recent::forked();
@@ -155,23 +158,6 @@ extern "C" fn child() {
     crate::base::work::forked();
     crate::types::zone::forked();
 }
-/// For a new process that a fork has made. A lock that another thread had at that moment stays closed there, as that thread is not in
-/// it, and what is behind the lock may be half changed: both begin anew. All locks that databases share have to come through here.
-/// Keeping them over a fork instead, as the one above, could wait forever: a thread may have one while it calls the application.
-pub fn renew<T>(m: &'static Mutex<T>, new: T) {
-    if let Err(TryLockError::WouldBlock) = m.try_lock() {
-        // SAFETY: this is the only thread, and it is in the handler above. What was there is not dropped, as it may be broken.
-        unsafe { std::ptr::write(std::ptr::from_ref(m).cast_mut(), Mutex::new(new)) };
-    }
-}
-/// The same for a lock with readers.
-pub fn renew_rw<T>(m: &'static RwLock<T>, new: T) {
-    if let Err(TryLockError::WouldBlock) = m.try_write() {
-        // SAFETY: as in renew().
-        unsafe { std::ptr::write(std::ptr::from_ref(m).cast_mut(), RwLock::new(new)) };
-    }
-}
-
 thread_local! {
     /// Where this thread looks for a seat first.
     static SEAT: Cell<usize> = const { Cell::new(usize::MAX) };
@@ -182,7 +168,7 @@ impl Database {
     pub fn open(dir: impl AsRef<Path>, options: Options) -> io::Result<Database> {
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
-            server::inside();
+            report::inside();
             // SAFETY: the handlers do nothing but what they say.
             unsafe { libc::pthread_atfork(Some(forking), Some(parent), Some(child)) };
         });
@@ -236,7 +222,7 @@ impl Database {
             Ok(e) => e.as_ref().unwrap().handle(&self.gone, body, list, pace != Pace::Any, reply),
             Err(e) => Err(e),
         };
-        let r = if pace == Pace::Brief { server::unheard(|| work::briefly(run)).unwrap_or(Ok(Ran::Later)) } else { run() };
+        let r = if pace == Pace::Brief { report::unheard(|| work::briefly(run)).unwrap_or(Ok(Ran::Later)) } else { run() };
         r.unwrap_or_else(|e| {
             if e.code == OFFLOAD {
                 return Ran::Later;
@@ -404,8 +390,8 @@ impl Engine {
         })
     }
     fn handle(&self, gone: &Arc<AtomicBool>, body: &[u8], list: Option<(&str, &[u8])>, quick: bool, reply: &mut Vec<u8>) -> Res<Ran> {
-        if body.len() + list.map_or(0, |l| l.1.len()) > cmd::MAX_MSG {
-            return err(10334, format!("a command can have {} bytes at most", cmd::MAX_MSG));
+        if body.len() + list.map_or(0, |l| l.1.len()) > MAX_MSG {
+            return err(BSON_OBJECT_TOO_LARGE, format!("a command can have {} bytes at most", MAX_MSG));
         }
         own::enter(self.own);
         fail::check()?;
@@ -422,7 +408,7 @@ impl Engine {
         self.seated(|s| {
             let name = s.stack.run(|| cmd::sent(body, list))?;
             if refused(name) {
-                return err(20, format!("{name} is for servers; this database runs inside an application"));
+                return err(ILLEGAL_OPERATION, format!("{name} is for servers; this database runs inside an application"));
             }
             if !Arc::ptr_eq(&s.sess.gone, gone) {
                 s.sess.gone = gone.clone();
@@ -506,7 +492,7 @@ impl Engine {
                     }
                 }
                 // there are no other members to wait for, and no message that could be broken
-                _ => return err(1, "internal error"),
+                _ => return err(INTERNAL_ERROR, "internal error"),
             }
         };
         let log = &srv.db.log;
@@ -621,7 +607,7 @@ impl Drop for Stack {
 }
 /// The last lines of the log go to `f` from now on: warnings, and what was found when a database was opened after a crash.
 pub fn log_to(f: Option<Box<dyn Fn(&str) + Send>>) {
-    server::hear(f);
+    report::hear(f);
 }
 
 #[cfg(test)]

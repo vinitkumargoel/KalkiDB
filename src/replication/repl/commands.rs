@@ -1,10 +1,11 @@
 //! The replSet commands, and the hand-over of a primary that steps down or stops.
+use crate::types::bson::doc;
 use super::*;
 
 // ---- commands ----
 
 pub(crate) fn repl<'a>(cx: &Cx<'a>) -> Res<&'a Arc<Repl>> {
-    cx.srv.repl.as_ref().map_or_else(|| err(76, NONE), Ok)
+    cx.srv.repl.as_ref().map_or_else(|| err(NO_REPLICATION_ENABLED, NONE), Ok)
 }
 pub fn is_self(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if let Some(r) = &cx.srv.repl {
@@ -15,7 +16,7 @@ pub fn is_self(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 impl Repl {
     /// Are all the members of a first configuration there, and without one of their own?
     fn quorum(&self, c: &Config, me: usize) -> Res<()> {
-        let ask = oplog::doc(|o| {
+        let ask = doc(|o| {
             o.str("replSetHeartbeat", &self.name);
             o.bool("checkEmpty", true);
             o.str("$db", "admin");
@@ -32,14 +33,14 @@ impl Repl {
                 }
             }
         });
-        if bad.is_empty() { Ok(()) } else { err(74, format!("replSetInitiate quorum check failed because not all proposed set members responded affirmatively: {}", bad.join(", "))) }
+        if bad.is_empty() { Ok(()) } else { err(NODE_NOT_FOUND, format!("replSetInitiate quorum check failed because not all proposed set members responded affirmatively: {}", bad.join(", "))) }
     }
     /// Puts a new configuration in force. A primary notes it in the log.
     fn change(&self, srv: &Server, st: &mut State, c: Config, me: usize) -> Res<()> {
         let version = c.version;
         self.adopt(srv, st, c, Some(me))?;
         if st.role == Role::Primary {
-            let d = oplog::doc(|o| {
+            let d = doc(|o| {
                 o.str("msg", "Reconfig set");
                 o.int("version", version);
             });
@@ -86,19 +87,19 @@ impl Repl {
 pub fn initiate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let r = repl(cx)?;
     if r.lock().kept.config.is_some() {
-        return err(23, "already initialized");
+        return err(ALREADY_INITIALIZED, "already initialized");
     }
     let mut c = if cx.arg.t == DOC && !is_empty(cx.arg.v) {
         let c = Config::parse(cx.arg.v)?;
         if c.name != r.name {
-            return err(INVALID, format!("Rejecting initiate with a set name that differs from command line set name, initiate set name: {}, command line set name: {}", c.name, r.name));
+            return err(INVALID_REPLICA_SET_CONFIG, format!("Rejecting initiate with a set name that differs from command line set name, initiate set name: {}, command line set name: {}", c.name, r.name));
         }
         c
     } else {
         let host = crate::commands::admin::host();
-        Config::parse(&oplog::doc(|o| {
+        Config::parse(&doc(|o| {
             o.str("_id", &r.name);
-            let m = oplog::doc(|o| {
+            let m = doc(|o| {
                 o.i32("_id", 0);
                 o.str("host", &format!("{host}:{}", cx.srv.port));
             });
@@ -107,18 +108,18 @@ pub fn initiate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     };
     c.term = 0;
     if c.id.is_none() {
-        c.id = Some(crate::language::update::new_oid());
+        c.id = Some(crate::types::bson::new_oid());
     }
     let Some(me) = r.find_me(cx.srv, &c) else {
-        return err(INVALID, format!("No host described in new configuration with {{version: {}, term: {}}} for replica set {} maps to this node", c.version, c.term, c.name));
+        return err(INVALID_REPLICA_SET_CONFIG, format!("No host described in new configuration with {{version: {}, term: {}}} for replica set {} maps to this node", c.version, c.term, c.name));
     };
     if !c.members[me].electable() {
-        return err(INVALID, format!("This node, {}, with _id MemberId({}) is not electable under the new configuration with {{version: {}, term: {}}} for replica set {}", c.members[me].host, c.members[me].id, c.version, c.term, c.name));
+        return err(INVALID_REPLICA_SET_CONFIG, format!("This node, {}, with _id MemberId({}) is not electable under the new configuration with {{version: {}, term: {}}} for replica set {}", c.members[me].host, c.members[me].id, c.version, c.term, c.name));
     }
     r.quorum(&c, me)?;
     let mut st = r.lock();
     if st.kept.config.is_some() {
-        return err(23, "already initialized");
+        return err(ALREADY_INITIALIZED, "already initialized");
     }
     r.found(cx.srv, &mut st, c, me)
 }
@@ -141,7 +142,7 @@ pub fn reconfig(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let r = repl(cx)?;
     let force = opt_bool(cx.body, "force", false);
     if !force && r.primary() && !r.wait_for(cx, |st| r.spread(st))? {
-        return err(308, "Cannot run replSetReconfig because the current config is not majority committed.");
+        return err(CURRENT_CONFIG_NOT_COMMITTED_YET, "Cannot run replSetReconfig because the current config is not majority committed.");
     }
     let (old, term) = {
         let st = r.lock();
@@ -155,9 +156,9 @@ pub fn reconfig(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return err(TYPE, "no configuration specified");
     }
     let mut c = Config::read(cx.arg.v)?;
-    c.check().map_err(|e| Err { code: INCOMPATIBLE, ..e })?;
+    c.check().map_err(|e| Err { code: NEW_REPLICA_SET_CONFIGURATION_INCOMPATIBLE, ..e })?;
     if c.name != r.name {
-        return err(INVALID, format!("Rejecting reconfig where new config set name differs from command line set name, new config set name: {}, old config set name: {}", c.name, r.name));
+        return err(INVALID_REPLICA_SET_CONFIG, format!("Rejecting reconfig where new config set name differs from command line set name, new config set name: {}, old config set name: {}", c.name, r.name));
     }
     c.term = if force { -1 } else { term };
     if force {
@@ -167,11 +168,11 @@ pub fn reconfig(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     c.welcome(&old, force);
     c.may_follow(&old, force)?;
     let Some(me) = r.find_me(cx.srv, &c) else {
-        return err(74, format!("No host described in new configuration with {{version: {}, term: {}}} for replica set {} maps to this node", c.version, c.term, c.name));
+        return err(NODE_NOT_FOUND, format!("No host described in new configuration with {{version: {}, term: {}}} for replica set {} maps to this node", c.version, c.term, c.name));
     };
     let mut st = r.lock();
     if st.kept.config.as_ref() != Some(&old) || st.kept.term != term {
-        return err(109, "Cannot run replSetReconfig because the node is currently updating its configuration");
+        return err(CONFIGURATION_IN_PROGRESS, "Cannot run replSetReconfig because the node is currently updating its configuration");
     }
     let able = c.members[me].electable();
     r.change(cx.srv, &mut st, c, me)?;
@@ -183,7 +184,7 @@ pub fn reconfig(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     drop(st);
     if !force && !r.wait_for(cx, |st| r.spread(st))? {
-        return err(50, "Reconfig finished but failed to propagate to a majority");
+        return err(TIMEOUT, "Reconfig finished but failed to propagate to a majority");
     }
     Ok(())
 }
@@ -197,17 +198,17 @@ pub fn note(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let data = match get(cx.body, b"data") {
         Some(e) if e.t == DOC => e.v,
         Some(e) => return wrong("data", &e, "object"),
-        None => return err(4, "Missing expected field \"data\""),
+        None => return err(NO_SUCH_KEY, "Missing expected field \"data\""),
     };
     if cx.db != "admin" {
         return err(UNAUTHORIZED, "appendOplogNote may only be run against the admin database.");
     }
     let log = &cx.srv.db.log;
     if !log.replicated() {
-        return err(76, "Must have replication set up to run \"appendOplogNote\"");
+        return err(NO_REPLICATION_ENABLED, "Must have replication set up to run \"appendOplogNote\"");
     }
     if let Some(m) = most.filter(|m| log.last().ts >= *m) {
-        return err(209, format!("Requested maxClusterTime {{ ts: Timestamp({}, {}) }} is less or equal to the last primary OpTime: {{ ts: Timestamp({}, {}) }}", m >> 32, m as u32, log.last().ts >> 32, log.last().ts as u32));
+        return err(STALE_CLUSTER_TIME, format!("Requested maxClusterTime {{ ts: Timestamp({}, {}) }} is less or equal to the last primary OpTime: {{ ts: Timestamp({}, {}) }}", m >> 32, m as u32, log.last().ts >> 32, log.last().ts as u32));
     }
     log.put(NOTE, 0, 0, &oplog::noop(data))?;
     cx.lsn = log.written();
@@ -310,7 +311,7 @@ pub fn status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 pub(super) fn hand_over(st: MutexGuard<State>, to: Option<usize>) {
     let Some(host) = to.map(|i| st.others[i].host.clone()) else { return };
     drop(st);
-    let ask = oplog::doc(|o| {
+    let ask = doc(|o| {
         o.i32("replSetStepUp", 1);
         o.bool("skipDryRun", true);
         o.str("$db", "admin");
@@ -429,7 +430,7 @@ pub fn stepdown(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             if force {
                 break None;
             }
-            return err(262, "No electable secondaries caught up as of the end of the catch-up period. Please use the replSetStepDown command with the argument {force: true} to force node to step down.");
+            return err(EXCEEDED_TIME_LIMIT, "No electable secondaries caught up as of the end of the catch-up period. Please use the replSetStepDown command with the argument {force: true} to force node to step down.");
         }
         st = r.told.wait_timeout(st, Duration::from_millis(50)).unwrap().0;
         if st.role != Role::Primary {
@@ -454,16 +455,16 @@ pub fn stepup(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return Ok(());
     }
     if st.role != Role::Secondary || st.resting() {
-        return err(125, "Election failed.");
+        return err(COMMAND_FAILED, "Election failed.");
     }
     st.frozen = None;
     drop(st);
     if !r.stand(cx.srv, !opt_bool(cx.body, "skipDryRun", false), "it was asked to") {
-        return err(125, "Election failed.");
+        return err(COMMAND_FAILED, "Election failed.");
     }
     // done when it takes writes
     if !r.wait_for(cx, |st| st.role != Role::Primary || st.catching.is_none())? || !cx.srv.db.log.can_write() {
-        return err(125, "Election failed.");
+        return err(COMMAND_FAILED, "Election failed.");
     }
     Ok(())
 }
@@ -499,7 +500,7 @@ pub fn maintenance(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     match (cx.arg.truthy(), st.role) {
         (_, Role::Primary) => return err(NOT_SECONDARY, "primaries can't modify maintenance mode"),
         (true, _) => st.maintenance += 1,
-        (false, _) if st.maintenance == 0 => return err(96, "already out of maintenance mode"),
+        (false, _) if st.maintenance == 0 => return err(OPERATION_FAILED, "already out of maintenance mode"),
         (false, _) => st.maintenance -= 1,
     }
     r.changed(cx.srv);
@@ -512,17 +513,17 @@ pub fn sync_from(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (Some(c), Some(_)) = (&st.kept.config, st.me) else { return none() };
     let host = cx.arg.as_str().unwrap_or("");
     if host.is_empty() {
-        return err(9, "Cannot parse HostAndPort from empty string");
+        return err(PARSE, "Cannot parse HostAndPort from empty string");
     }
     if st.role == Role::Primary {
         return err(NOT_SECONDARY, "primaries don't sync");
     }
     let host = crate::replication::config::host_port(host).map_or(host.to_string(), |(h, p)| format!("{h}:{p}"));
     match c.members.iter().position(|m| m.host == host) {
-        None => err(74, format!("Could not find member \"{host}\" in replica set")),
-        i if i == st.me => err(72, "I cannot sync from myself"),
-        Some(i) if c.members[i].arbiter => err(72, format!("Cannot sync from \"{host}\" because it is an arbiter")),
-        Some(i) if !st.others[i].up(st.timeout()) => err(UNREACHABLE, format!("I cannot reach the requested member: {host}")),
+        None => err(NODE_NOT_FOUND, format!("Could not find member \"{host}\" in replica set")),
+        i if i == st.me => err(INVALID_OPTIONS, "I cannot sync from myself"),
+        Some(i) if c.members[i].arbiter => err(INVALID_OPTIONS, format!("Cannot sync from \"{host}\" because it is an arbiter")),
+        Some(i) if !st.others[i].up(st.timeout()) => err(HOST_UNREACHABLE, format!("I cannot reach the requested member: {host}")),
         Some(i) => {
             if (st.others[i].applied.ts >> 32) + 10 < cx.srv.db.log.last().ts >> 32 {
                 o.str("warning", &format!("requested member \"{host}\" is more than 10 seconds behind us"));
@@ -544,15 +545,15 @@ pub fn abort_catch_up(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return none();
     }
     if st.catching.is_none() {
-        return err(20, "The node is not in catch-up mode.");
+        return err(ILLEGAL_OPERATION, "The node is not in catch-up mode.");
     }
     r.reign(cx.srv, &mut st);
     Ok(())
 }
 pub fn resize_oplog(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    let Some(r) = &cx.srv.repl else { return err(26, "oplog does not exist") };
+    let Some(r) = &cx.srv.repl else { return err(NS_NOT_FOUND, "oplog does not exist") };
     if let Some(e) = iter(cx.body).skip(1).find(|e| !matches!(e.key, b"size" | b"minRetentionHours") && !crate::commands::cmd::generic(e.key)) {
-        return err(40415, format!("BSON field 'replSetResizeOplog.{}' is an unknown field.", String::from_utf8_lossy(e.key)));
+        return err(IDL_UNKNOWN_FIELD, format!("BSON field 'replSetResizeOplog.{}' is an unknown field.", String::from_utf8_lossy(e.key)));
     }
     let (size, hours) = (get(cx.body, b"size"), get(cx.body, b"minRetentionHours"));
     for (k, e) in [("size", size), ("minRetentionHours", hours)] {
@@ -561,15 +562,15 @@ pub fn resize_oplog(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         }
     }
     if let Some(s) = size.filter(|s| s.as_f64().is_nan() || s.as_f64() < 990.0) {
-        return bad(format!("BSON field 'size' value must be >= 990, actual value '{}'", crate::language::expr::json(&s)));
+        return bad(format!("BSON field 'size' value must be >= 990, actual value '{}'", crate::types::show::json(&s)));
     }
     // megabytes, so 1 PB as in MongoDB; far more would be no bytes at all once shifted into them
     const MOST: i64 = 1 << 30;
     if let Some(s) = size.filter(|s| s.as_f64() > MOST as f64) {
-        return bad(format!("BSON field 'size' value must be <= {MOST}, actual value '{}'", crate::language::expr::json(&s)));
+        return bad(format!("BSON field 'size' value must be <= {MOST}, actual value '{}'", crate::types::show::json(&s)));
     }
     if let Some(h) = hours.filter(|h| h.as_f64() < 0.0) {
-        return bad(format!("BSON field 'minRetentionHours' value must be >= 0, actual value '{}'", crate::language::expr::json(&h)));
+        return bad(format!("BSON field 'minRetentionHours' value must be >= 0, actual value '{}'", crate::types::show::json(&h)));
     }
     let mut st = r.lock();
     r.update(&mut st, |k| {

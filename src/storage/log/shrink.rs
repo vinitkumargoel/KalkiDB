@@ -1,7 +1,7 @@
 //! `--compress`: packs the data files. A segment is written as always, and packed once it is full and on disk, into a file of its own
 //! that then takes the place of the old one. So a crash costs nothing, and backups keep the file they have. See packed.rs.
 use super::*;
-use crate::commands::server::say;
+use crate::base::report::say;
 use std::ffi::CStr;
 
 /// The file that is being written.

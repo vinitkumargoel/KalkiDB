@@ -15,9 +15,6 @@ pub struct Buf {
     w: Vec<u16>,
 }
 impl Buf {
-    pub fn len(&self) -> usize {
-        self.a.len().max(self.w.len())
-    }
     pub fn units(&mut self, u: &[u16]) {
         if self.w.is_empty() {
             self.w = self.a.drain(..).map(|c| c as u16).collect();

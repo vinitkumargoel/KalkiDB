@@ -29,10 +29,8 @@ impl How {
 
 /// MongoDB says this for its short forms too.
 pub const NO_ERROR: &str = "in $convert with no onError value";
-/// The code of values that cannot be converted, which are what onError is for.
-pub const FAILED: i32 = 241;
 pub fn failed<T>(msg: impl Into<String>) -> Res<T> {
-    err(FAILED, msg)
+    err(CONVERSION_FAILURE, msg)
 }
 /// The value as another type. It is neither null nor missing.
 #[inline]

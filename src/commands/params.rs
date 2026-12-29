@@ -37,8 +37,8 @@ pub static NEEDS_API: AtomicBool = AtomicBool::new(false);
 /// For a new process that a fork has made: see embed::renew().
 #[cfg(feature = "embed")]
 pub fn forked() {
-    crate::embedded::embed::renew_rw(&SET, BTreeMap::new());
-    crate::embedded::embed::renew_rw(&LEVELS, BTreeMap::new());
+    crate::base::fork::renew_rw(&SET, BTreeMap::new());
+    crate::base::fork::renew_rw(&LEVELS, BTreeMap::new());
 }
 fn find(name: &str) -> Option<&'static Param> {
     ALL.binary_search_by(|p| p.name.cmp(name)).ok().map(|i| &ALL[i])
@@ -74,7 +74,7 @@ impl Param {
         if name == "logLevel" {
             return match number(e) {
                 Some(n) if n > -1.0 && n < 2147483648.0 => Ok(V::i32((n as i32).min(5))),
-                _ => bad(format!("Invalid value for logLevel: logLevel: {}", crate::language::expr::json(e))),
+                _ => bad(format!("Invalid value for logLevel: logLevel: {}", crate::types::show::json(e))),
             };
         }
         if self.kind == b'b' {
@@ -83,7 +83,7 @@ impl Param {
         if name == "automationServiceDescriptor" {
             return match e.as_str() {
                 None => err(TYPE, format!("Value for parameter {name} must be of type 'string'")),
-                Some(s) if s.len() > 64 => err(15, format!("Value for parameter {name} must be no more than 64 bytes")),
+                Some(s) if s.len() > 64 => err(OVERFLOW, format!("Value for parameter {name} must be no more than 64 bytes")),
                 Some(s) => Ok(V::str(s)),
             };
         }
@@ -177,7 +177,7 @@ pub fn given() -> Vec<u8> {
 }
 fn unheard(p: &Param) {
     if !p.has('e') {
-        crate::commands::server::say('W', "CONTROL", &format!("the parameter {} is kept but changes nothing here", p.name));
+        crate::base::report::say('W', "CONTROL", &format!("the parameter {} is kept but changes nothing here", p.name));
     }
 }
 
@@ -271,7 +271,7 @@ fn mode(cx: &Cx) -> usize {
     cx.srv.tls.as_ref().map_or(0, |t| t.mode())
 }
 fn plain_text(e: &El) -> String {
-    e.as_str().map_or_else(|| crate::language::expr::json(e), String::from)
+    e.as_str().map_or_else(|| crate::types::show::json(e), String::from)
 }
 /// While the server runs, the TLS mode can only become one step stricter.
 fn next_mode(cx: &Cx, name: &str, e: &El) -> Res<V<'static>> {
@@ -345,22 +345,22 @@ pub fn get_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             }
         }
     }
-    if o.len() == mark { err(72, "no option found to get") } else { Ok(()) }
+    if o.len() == mark { err(INVALID_OPTIONS, "no option found to get") } else { Ok(()) }
 }
 pub fn set_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut new = vec![];
     let mut parts = None;
     for e in iter(cx.body).skip(1).filter(|e| !generic(e.key)) {
         let name = String::from_utf8_lossy(e.key);
-        let Some(p) = find(&name) else { return err(72, format!("attempted to set unrecognized parameter [{name}], use help:true to see options ")) };
+        let Some(p) = find(&name) else { return err(INVALID_OPTIONS, format!("attempted to set unrecognized parameter [{name}], use help:true to see options ")) };
         if p.barred() {
-            return err(72, format!("Server parameter: '{name}' is disabled"));
+            return err(INVALID_OPTIONS, format!("Server parameter: '{name}' is disabled"));
         }
         if !p.has('r') {
-            return err(20, format!("not allowed to change [{name}] at runtime"));
+            return err(ILLEGAL_OPERATION, format!("not allowed to change [{name}] at runtime"));
         }
         match p.name {
-            "logComponentVerbosity" if e.t != DOC => return err(TYPE, format!("log component verbosity is not a BSON object: logComponentVerbosity: {}", crate::language::expr::json(&e))),
+            "logComponentVerbosity" if e.t != DOC => return err(TYPE, format!("log component verbosity is not a BSON object: logComponentVerbosity: {}", crate::types::show::json(&e))),
             "logComponentVerbosity" => {
                 let mut l = vec![];
                 asked(e.v, "", &mut l)?;
@@ -372,7 +372,7 @@ pub fn set_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
     }
     if new.is_empty() && parts.is_none() {
-        return err(72, "no option found to set, use help:true to see options ");
+        return err(INVALID_OPTIONS, "no option found to set, use help:true to see options ");
     }
     new.sort_by_key(|(p, _)| p.name);
     let mut was = vec![];
@@ -407,7 +407,7 @@ pub fn set_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 #[cfg(all(test, feature = "embed"))]
 mod tests {
     use super::*;
-    use crate::embedded::embed::renew_rw;
+    use crate::base::fork::renew_rw;
     #[test]
     fn renewed_locks() {
         let m: &'static RwLock<i32> = Box::leak(Box::new(RwLock::new(1)));

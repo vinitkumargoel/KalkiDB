@@ -1,7 +1,7 @@
 //! Operators that convert values, tell their type, or make new ones.
 use crate::language::acc::show;
 use crate::types::bson::*;
-use crate::language::convert::{FAILED, How, convert};
+use crate::language::convert::{How, convert};
 use crate::types::convert_bin::{Format, UUID, no_format, takes_subtype};
 use crate::language::ejson::wrong;
 use crate::base::err::*;
@@ -32,12 +32,12 @@ pub const OPS: &[Op] = &[
     Op::list("$tsIncrement", 1, 1, |f, a| half(f, &a[0], 5687302, 0)),
     Op::own("$createObjectId", read_oid, |_, _| {
         crate::base::work::vary();
-        Ok(V::new(OID, &crate::language::update::new_oid()))
+        Ok(V::new(OID, &crate::types::bson::new_oid()))
     }).impure(),
     Op::own("$createUUID", |o, e| nothing(o, e, "$createUUID does not accept arguments", 10081901), |_, _| Ok(uuid())).impure(),
     Op::own("$currentDate", |o, e| nothing(o, e, "$currentDate does not currently accept arguments", 9428201), |_, _| {
         crate::base::work::vary();
-        Ok(V::date(crate::engine::exec::now_ms()))
+        Ok(V::date(crate::base::clock::now_ms()))
     })
     .impure(),
 ];
@@ -58,7 +58,7 @@ fn short<'a>(a: &mut [V<'a>], how: &How) -> Res<V<'a>> {
         return Ok(V::null());
     }
     let v = convert(v, how)?;
-    if v.t == STR && v.b.len() > MAX_TEXT + 5 { err(241, format!("Resulting string exceeds maximum size ({MAX_TEXT} bytes)")) } else { Ok(v) }
+    if v.t == STR && v.b.len() > MAX_TEXT + 5 { err(CONVERSION_FAILURE, format!("Resulting string exceeds maximum size ({MAX_TEXT} bytes)")) } else { Ok(v) }
 }
 const MAX_TEXT: usize = 16 << 20;
 
@@ -103,7 +103,7 @@ fn run_convert<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
         }
     };
     match convert(v, &how) {
-        Err(e) if e.code == FAILED && f.has(ON_ERROR) => f.args[ON_ERROR].eval(c),
+        Err(e) if e.code == CONVERSION_FAILURE && f.has(ON_ERROR) => f.args[ON_ERROR].eval(c),
         r => r,
     }
 }

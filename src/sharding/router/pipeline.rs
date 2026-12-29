@@ -275,10 +275,10 @@ pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &
         // the stages are read here once more, and may use the variables of a $lookup
         let r = repeat(m, &all, safe, || crate::language::expr::giving(vars.iter().map(|v| &v.0[..]), go));
         match r {
-            Err(e) if e.code == ELSEWHERE => {
+            Err(e) if e.code == COMMAND_ON_SHARDED_VIEW_NOT_SUPPORTED_ON_MONGOD => {
                 depth += 1;
                 if depth > 20 {
-                    return err(165, "View depth too deep or view cycle detected; maximum depth is 20");
+                    return err(VIEW_DEPTH_LIMIT_EXCEEDED, "View depth too deep or view cycle detected; maximum depth is 20");
                 }
                 let d = doc(|o| o.extend_from_slice(&e.extra));
                 match get(&d, b"resolvedView").filter(|v| v.t == DOC) {

@@ -1,12 +1,13 @@
 //! Connections: one event loop per core, a pool for long commands, and replies held until the log is on disk.
 mod pool;
 
+use crate::types::bson::MAX_MSG;
 use crate::base::baton::Baton;
 use crate::types::bson::rd32;
-use crate::commands::cmd::{MAX_MSG, MAX_STRANGER, Outcome, Server, Session, Who, handle, pack};
-use crate::base::err::Err;
+use crate::commands::cmd::{MAX_STRANGER, Outcome, Server, Session, Who, handle, pack};
+use crate::base::err::{Err, WRITE_CONCERN_TIMEOUT};
 use crate::replication::member::Owed;
-use crate::sharding::mesh::Part;
+use crate::base::cluster_part::Part;
 use crate::network::news::{News, Waits, look};
 use crate::commands::status::Stats;
 use crate::base::sys::{self, BROKEN, ENDS, Event, Events, IN, OUT, Sock, read_spare};
@@ -125,7 +126,7 @@ impl Conn {
         let whole = self.used && !self.input.is_empty();
         let fits = self.taken.input(if whole { self.input.capacity() } else { self.input.len() });
         if !fits {
-            crate::commands::server::say('W', "NETWORK", "closing a connection: there is too little memory left for the message it sends");
+            crate::base::report::say('W', "NETWORK", "closing a connection: there is too little memory left for the message it sends");
         }
         fits
     }
@@ -445,7 +446,7 @@ impl Loop {
                     self.owed.push(fd);
                     continue;
                 }
-                None => w.fail(&Err { code: 64, msg: "waiting for replication timed out".into(), extra: vec![] }, &mut c.out),
+                None => w.fail(&Err { code: WRITE_CONCERN_TIMEOUT, msg: "waiting for replication timed out".into(), extra: vec![] }, &mut c.out),
                 Some(Err(e)) => w.fail(&e, &mut c.out),
                 Some(Ok(())) => {}
             }
@@ -1377,7 +1378,7 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) -> bool {
         Ok(x) => x,
         Err(e) => {
             if !would_block(&e) {
-                crate::commands::server::say('W', "NETWORK", &format!("accept: {e}"));
+                crate::base::report::say('W', "NETWORK", &format!("accept: {e}"));
                 std::thread::sleep(Duration::from_millis(10)); // out of descriptors, most likely
             }
             return false;
@@ -1437,9 +1438,10 @@ pub fn open(bind: &str, port: u16) -> io::Result<Vec<TcpListener>> {
 pub fn serve(srv: Arc<Server>, listeners: Vec<TcpListener>, threads: usize, parsed: Vec<u8>, ready: impl FnOnce()) -> io::Result<()> {
     let open = listeners.iter().any(|l| l.local_addr().is_ok_and(|a| !a.ip().is_loopback()));
     if open && !srv.auth {
-        crate::commands::server::say('W', "CONTROL", "anyone who can reach this address can read and change everything. Start with --auth, or listen on 127.0.0.1.");
+        crate::base::report::say('W', "CONTROL", "anyone who can reach this address can read and change everything. Start with --auth, or listen on 127.0.0.1.");
     }
     _ = crate::commands::server::PARSED.set(parsed);
+    crate::base::report::started();
     let mut all = vec![];
     // A single processor has loops that take turns (Baton). With more, each has one at work, as others would only get in its way. The
     // rest is spare: one that the disk holds up leaves its clients to them.
@@ -1538,7 +1540,7 @@ pub fn serve(srv: Arc<Server>, listeners: Vec<TcpListener>, threads: usize, pars
         r = r.and(x);
     }
     if let Err(e) = srv.db.mend() {
-        crate::commands::server::say('E', "STORAGE", &format!("cleaning up: {}", e.msg));
+        crate::base::report::say('E', "STORAGE", &format!("cleaning up: {}", e.msg));
     }
     srv.db.log.close();
     srv.db.save_indexes(true);

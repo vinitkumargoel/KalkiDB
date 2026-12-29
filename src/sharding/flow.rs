@@ -8,7 +8,7 @@ use crate::types::collation;
 use crate::base::err::*;
 use crate::commands::follow::{self, Asked, Step, Tap, Token};
 use crate::sharding::mesh::{self, Sent, Set, Want};
-use crate::storage::oplog::doc;
+use crate::types::bson::doc;
 use crate::sharding::router;
 use crate::base::work;
 use std::collections::{HashMap, HashSet};
@@ -105,7 +105,7 @@ impl Arm {
 }
 /// A failure after which the stream goes on at the shard's new primary, or with a new cursor.
 fn passes(e: &Err) -> bool {
-    mesh::lost(e.code) || mesh::deposed(e.code) || matches!(e.code, CURSOR_NOT_FOUND | 133)
+    mesh::lost(e.code) || mesh::deposed(e.code) || matches!(e.code, CURSOR_NOT_FOUND | FAILED_TO_SATISFY_READ_PREFERENCE)
 }
 impl Flow {
     /// `list`: the pipeline after $changeStream.

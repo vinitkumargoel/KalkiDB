@@ -1,4 +1,5 @@
 //! Runs queries: cursors over a plan, and the writes that start from a query.
+use crate::base::clock::now_ms;
 use crate::types::bson::*;
 use crate::storage::btree::Pos;
 use crate::types::collation;
@@ -16,7 +17,7 @@ use crate::language::project::Proj;
 use crate::language::query::{M, Path};
 use crate::base::runs::{Runs, SORT_MEM};
 use crate::engine::search::{self, Hits};
-use crate::storage::mvcc::{Overlay, Seen, View, WAIT};
+use crate::storage::mvcc::{Overlay, Seen, View};
 use crate::storage::spec::Kind;
 use crate::commands::state::{self, Setting};
 use crate::storage::store::{Coll, Data, Db, Step, internal_db};
@@ -52,7 +53,7 @@ impl Lot {
         let mut picked = vec![];
         // Unused places are drawn again. It takes about places / n draws for each document, wherever those places are.
         for _ in 0..2 * want * places / n + 100 {
-            let rid = d.ids.at((crate::language::expr::random_u64() % places as u64) as i64);
+            let rid = d.ids.at((crate::base::chance::random_u64() % places as u64) as i64);
             if d.ids.off(rid).is_some() && self.drawn.insert(rid) {
                 picked.push(rid);
                 if picked.len() == want {
@@ -191,7 +192,7 @@ impl Run {
     /// May the command write to this collection?
     pub fn free(&self, ns: &str) -> Res<()> {
         match &self.blocked {
-            Some(why) if state::blocked(ns) => err(371, &**why),
+            Some(why) if state::blocked(ns) => err(USER_WRITES_BLOCKED, &**why),
             _ => Ok(()),
         }
     }
@@ -348,7 +349,7 @@ fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
             Choice::Ready(p) => {
                 if crate::commands::params::NO_SCAN.load(Relaxed) && matches!(p.access, Access::Scan { .. }) && !matches!(&q.filter, M::True) && !by_id(&q.filter) && !ours(&c.ns) {
                     let why = if hint.is_some() { "could not force a collection scan :: caused by :: not allowed to output a collection scan because 'notablescan' is enabled" } else { "No indexed plans available, and running with 'notablescan' 2" };
-                    return err(291, format!("error processing query: ns={} planner returned error :: caused by :: {why}", c.ns));
+                    return err(NO_QUERY_EXECUTION_PLANS, format!("error processing query: ns={} planner returned error :: caused by :: {why}", c.ns));
                 }
                 run.scans += matches!(p.access, Access::Scan { .. }) as u64;
                 run.saw(&p);
@@ -407,7 +408,7 @@ pub fn sort_key(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()> {
         if n > 1 || n == 1 && numbered {
             // fields inside one array are compared item by item, together
             let k = match crate::storage::index::sort_keys(doc, sort) {
-                Err(e) if e.code == 171 => return bad("cannot sort with keys that are parallel arrays"),
+                Err(e) if e.code == CANNOT_INDEX_PARALLEL_ARRAYS => return bad("cannot sort with keys that are parallel arrays"),
                 k => k?,
             };
             o.extend_from_slice(k.iter().min().map_or(&[][..], |k| k));
@@ -567,7 +568,7 @@ impl Rings {
     /// Begins the next ring.
     fn widen(&mut self, d: &Data, q: &Query) -> Res<()> {
         let Access::Index { name, .. } = &self.access else { return Ok(()) };
-        let gone = || err(KILLED, "query plan killed :: index dropped");
+        let gone = || err(QUERY_PLAN_KILLED, "query plan killed :: index dropped");
         let Some(i) = d.ready().find(|i| i.def.name == *name) else { return gone() };
         let Kind::Geo(g) = &i.def.kind else { return gone() };
         let far = if self.far < 0.0 {
@@ -1422,7 +1423,7 @@ impl Cursor {
             let along = match along {
                 None => None,
                 Some((name, back, from)) => match d.index(name).filter(|i| i.done() && !i.multikey && !i.cut) {
-                    None => return err(KILLED, format!("query plan killed :: index '{name}' dropped")),
+                    None => return err(QUERY_PLAN_KILLED, format!("query plan killed :: index '{name}' dropped")),
                     Some(i) => Some((i, back, from)),
                 },
             };
@@ -1469,7 +1470,7 @@ impl Cursor {
                     held.set(mem.max(room(&v)))?;
                 }
                 if mem > SORT_MEM && !run.on_disk && near.is_none() {
-                    return err(292, "Sort exceeded memory limit of 104857600 bytes, but did not opt in to external sorting.");
+                    return err(QUERY_EXCEEDED_MEMORY_LIMIT_NO_DISK_USE_ALLOWED, "Sort exceeded memory limit of 104857600 bytes, but did not opt in to external sorting.");
                 }
                 Ok(true)
             })?;
@@ -1548,9 +1549,9 @@ impl Cursor {
             }
             if self.gone(run) {
                 if let Some(now) = db.catalog()?.colls.values().find(|c| c.uuid == self.c.uuid && c.ns != self.c.ns && c.db_name() == self.c.db_name()) {
-                    return err(KILLED, format!("collection renamed from '{}' to '{}'. UUID {}", self.c.ns, now.ns, crate::storage::options::shown_uuid(&now.uuid)));
+                    return err(QUERY_PLAN_KILLED, format!("collection renamed from '{}' to '{}'. UUID {}", self.c.ns, now.ns, crate::storage::options::shown_uuid(&now.uuid)));
                 }
-                return err(KILLED, format!("collection dropped. UUID {}", crate::storage::options::shown_uuid(&self.c.uuid)));
+                return err(QUERY_PLAN_KILLED, format!("collection dropped. UUID {}", crate::storage::options::shown_uuid(&self.c.uuid)));
             }
             let mut looked = run.docs + run.keys;
             let c = self.c.clone();
@@ -1742,10 +1743,6 @@ fn plan_again(c: &Coll, run: &Run, e: Err) -> Res<()> {
         false => Ok(()),
     }
 }
-/// The command should look its collection up again.
-pub const MOVED: i32 = -2;
-/// An index or collection a query was using is gone.
-pub const KILLED: i32 = 175;
 
 /// The one _id a filter asks for.
 pub fn single_id(m: &M) -> Option<El<'_>> {
@@ -1757,9 +1754,6 @@ pub fn single_id(m: &M) -> Option<El<'_>> {
         M::Path(p, P::Cmp(Cmp::Eq, v)) if p.s == "_id" && !matches!(v.t, ARRAY | REGEX) => Some(v.el()),
         _ => None,
     })
-}
-pub fn now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 pub fn begin(run: &mut Run, body: &[u8]) {
     collation::set(None);

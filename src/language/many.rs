@@ -1,10 +1,11 @@
 //! Operators that make one value of many numbers: $min, $max, $sum, $avg and others, which are accumulators too; and $rand.
+use crate::types::show::json;
 use crate::language::acc::{self, AccDef, fractions};
 use crate::language::acc_parse;
 use crate::language::arith::{read, read_mixed};
 use crate::types::bson::*;
 use crate::base::err::*;
-use crate::language::expr::{Ex, json};
+use crate::language::expr::Ex;
 use crate::base::heap;
 use crate::language::ops::{Call, MANY, Op, array};
 use crate::types::percentile::percentile;
@@ -22,7 +23,7 @@ pub const OPS: &[Op] = &[
     Op::own("$maxN", read_few, |_, a| few(a, |x, y| x.cmp(y).is_gt())).impure(),
     Op::own("$median", read_ranks, ranks).impure(),
     Op::own("$percentile", read_ranks, ranks).impure(),
-    Op::own("$rand", read_rand, |_, _| Ok(V::f64(crate::language::expr::random()))).impure(),
+    Op::own("$rand", read_rand, |_, _| Ok(V::f64(crate::base::chance::random()))).impure(),
 ];
 
 /// Calls f with each of the values, or with the items of a single one that is an array.
@@ -95,7 +96,7 @@ fn read_ranks(op: &'static Op, e: &El) -> Res<Ex> {
         let code = if op.name == "$median" { 7436201 } else { 7436200 };
         return err(code, format!("specification must be an object; found {}: {}", op.name, json(e)));
     }
-    let Some(d) = acc_parse::operator("", e)? else { return err(1, "not an accumulator") };
+    let Some(d) = acc_parse::operator("", e)? else { return err(INTERNAL_ERROR, "not an accumulator") };
     let AccDef { arg, ps, late, .. } = d;
     // the fractions are worked out for each document if they are in a variable
     Ok(match late {

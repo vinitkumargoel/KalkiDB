@@ -1,7 +1,12 @@
 //! BSON reading, writing, ordering and the byte-comparable key encoding used by indexes and sorts.
+use crate::base::err::{Res, bad};
 use crate::types::collation;
 use crate::types::dec::Dec;
 use std::cmp::Ordering;
+
+/// The most bytes that a document may have, and a message.
+pub const MAX_DOC: usize = 16_777_216;
+pub const MAX_MSG: usize = 48_000_000;
 
 pub const MAX_DEPTH: usize = 180;
 /// The deepest nesting of a message.
@@ -1040,6 +1045,24 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
     assert!(crate::base::sys::random(&mut b), "no random numbers from the system");
     b
+}
+/// A new ObjectId: the time, a number of this process, and one that counts up.
+pub fn new_oid() -> [u8; 12] {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static N: AtomicU32 = AtomicU32::new(0);
+    static R: OnceLock<u64> = OnceLock::new();
+    let r = R.get_or_init(crate::base::chance::random_u64);
+    let mut o = [0u8; 12];
+    let now = (crate::base::clock::now_ms() / 1000) as u32;
+    o[..4].copy_from_slice(&now.to_be_bytes());
+    o[4..9].copy_from_slice(&r.to_le_bytes()[..5]);
+    o[9..].copy_from_slice(&N.fetch_add(1, Relaxed).to_be_bytes()[1..]);
+    o
+}
+/// The name of a field as text.
+pub fn key_str(k: &[u8]) -> Res<&str> {
+    std::str::from_utf8(k).or_else(|_| bad("field names must be valid UTF-8"))
 }
 /// Marks 16 random bytes as a UUID of version 4.
 pub fn as_v4(mut b: [u8; 16]) -> [u8; 16] {

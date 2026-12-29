@@ -2,14 +2,14 @@
 use crate::base::lock::Mutex;
 use crate::types::bson::*;
 use crate::commands::cmd::{Cx, Server};
-use crate::replication::config::{Config, INCOMPATIBLE, INVALID};
+use crate::replication::config::Config;
 use crate::base::err::*;
-use crate::engine::exec::now_ms;
+use crate::base::clock::now_ms;
 use crate::storage::log::{NOTE, Snap, Stamp};
 use crate::replication::member::{Other, order, random_ms};
 use crate::storage::oplog;
 use crate::base::own::own;
-use crate::network::peer::{Peer, UNREACHABLE};
+use crate::network::peer::Peer;
 use crate::commands::session::{Concern, W};
 use crate::storage::store::Db;
 use std::io;
@@ -107,7 +107,7 @@ impl Kept {
         self.hours.iter().for_each(|&h| db.hours.store((h * 3600.0) as u64, Release));
     }
     fn write(&self, path: &Path) -> io::Result<()> {
-        let d = oplog::doc(|o| {
+        let d = doc(|o| {
             if let Some(c) = &self.config {
                 o.doc("config", &c.to_doc());
             }
@@ -211,11 +211,11 @@ pub struct Repl {
 }
 pub const NONE: &str = "not running with --replSet";
 fn none<T>() -> Res<T> {
-    err(94, "no replset config has been received")
+    err(NOT_YET_INITIALIZED, "no replset config has been received")
 }
 /// Tells the operator. On a thread of its own: the log may be on the disk that does not answer.
 fn say(msg: String) {
-    std::thread::spawn(move || crate::commands::server::say('W', "REPL", &msg));
+    std::thread::spawn(move || crate::base::report::say('W', "REPL", &msg));
 }
 fn put_optime(o: &mut Vec<u8>, key: &str, s: &Stamp) {
     let d = o.begin_el(DOC, key.as_bytes());
@@ -361,7 +361,7 @@ impl Repl {
     }
     /// Which member of a configuration is this process? Asks each of them.
     fn find_me(&self, srv: &Server, c: &Config) -> Option<usize> {
-        let ask = oplog::doc(|o| {
+        let ask = doc(|o| {
             o.i32("_isSelf", 1);
             o.str("$db", "admin");
         });
@@ -401,19 +401,19 @@ impl Repl {
             let mut st = self.lock();
             match st.kept.config.as_ref().map(|c| c.members.len()) {
                 None => {
-                    let mut c = Config::parse(&oplog::doc(|o| {
+                    let mut c = Config::parse(&doc(|o| {
                         o.str("_id", &self.name);
-                        let m = oplog::doc(|o| {
+                        let m = doc(|o| {
                             o.i32("_id", 0);
                             o.str("host", "localhost:27017");
                         });
                         o.raw(ARRAY, b"members", &V::array([V::new(DOC, &m)]).b);
                     }))?;
-                    (c.term, c.id) = (0, Some(crate::language::update::new_oid()));
+                    (c.term, c.id) = (0, Some(crate::types::bson::new_oid()));
                     self.found(srv, &mut st, c, 0)?;
                 }
                 Some(1) => self.join(srv, &mut st, Some(0)),
-                Some(n) => return err(INVALID, format!("the data belongs to the replica set '{}' of {n} members; only a server can be one of several", self.name)),
+                Some(n) => return err(INVALID_REPLICA_SET_CONFIG, format!("the data belongs to the replica set '{}' of {n} members; only a server can be one of several", self.name)),
             }
         }
         if !self.stand(srv, true, "it is alone") {
@@ -664,7 +664,7 @@ impl Repl {
             Some(c) if c.members.len() > 1 => c,
             _ => return "there is no other member to copy the data from".into(),
         };
-        let ask = oplog::doc(|o| {
+        let ask = doc(|o| {
             o.i32("hello", 1);
             o.str("$db", "admin");
         });
@@ -768,7 +768,7 @@ impl Repl {
         let log = &srv.db.log;
         let r = self.keep(&next).and_then(|_| {
             st.kept = next;
-            let shard = crate::sharding::mesh::part() == crate::sharding::mesh::Part::Shard;
+            let shard = crate::base::cluster_part::part() == crate::base::cluster_part::Part::Shard;
             let _still = shard.then(|| srv.db.sessions.promises.copying.lock().unwrap());
             if shard {
                 crate::sharding::prepare::reopen(srv)?;
@@ -856,7 +856,7 @@ impl Repl {
         let st = self.lock();
         let Some(c) = &st.kept.config else { return Ok(()) };
         let data = c.members.iter().filter(|m| !m.arbiter);
-        let short = || err(100, "Not enough data-bearing nodes");
+        let short = || err(UNSATISFIABLE_WRITE_CONCERN, "Not enough data-bearing nodes");
         let values = |tag: &str| {
             let mut v: Vec<&str> = data.clone().flat_map(|m| m.tags.iter().filter(|t| t.0 == tag).map(|t| &t.1[..])).collect();
             v.sort();
@@ -867,10 +867,10 @@ impl Repl {
             W::N(n) if *n > data.clone().count() as i64 => short(),
             W::N(_) => Ok(()),
             W::Mode(m) if m == "majority" || c.modes.iter().any(|x| x.0 == *m) => Ok(()),
-            W::Mode(m) => err(79, format!("No write concern mode named '{m}' found in replica set configuration")),
+            W::Mode(m) => err(UNKNOWN_REPL_WRITE_CONCERN, format!("No write concern mode named '{m}' found in replica set configuration")),
             W::Tags(t) => {
                 if let Some((k, _)) = t.iter().find(|t| values(&t.0) == 0) {
-                    return err(4, format!("No replica set tag key {k} in config"));
+                    return err(NO_SUCH_KEY, format!("No replica set tag key {k} in config"));
                 }
                 if t.iter().any(|(k, n)| values(k) < *n) { short() } else { Ok(()) }
             }
@@ -985,7 +985,7 @@ pub fn readable(cx: &Cx) -> Res<()> {
     }
     match st.role {
         Role::Secondary | Role::Primary if mode.is_some_and(|m| m != "primary") => Ok(()),
-        Role::Secondary | Role::Primary => err(13435, "not primary and secondaryOk=false"),
+        Role::Secondary | Role::Primary => err(NOT_PRIMARY_NO_SECONDARY_OK, "not primary and secondaryOk=false"),
         _ => err(NOT_READY, "node is not in primary or recovering state"),
     }
 }
@@ -1001,7 +1001,7 @@ mod tests {
         let path = dir.join("replset");
         let kept = Kept { term: 3, vote: Some(1), rollbacks: 2, cut: Some(7), size: Some(990), ..Default::default() };
         kept.write(&path).unwrap();
-        let d = oplog::doc(|o| {
+        let d = doc(|o| {
             for (k, v) in [("term", 3), ("vote", 1), ("rollbacks", 2), ("cut", 7), ("size", 990)] {
                 o.i64(k, v);
             }

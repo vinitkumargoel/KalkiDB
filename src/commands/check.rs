@@ -18,10 +18,10 @@ pub fn absent<T>(at: &str) -> Res<T> {
 /// Options that clients have no use for, because members of a cluster send them to each other.
 pub fn internal(k: &[u8]) -> bool {
     if matches!(k, b"_range" | b"_quiet" | b"_uuid" | b"_there" | b"_moved" | b"_asks" | b"_began" | b"_open") {
-        return crate::sharding::mesh::part() == crate::sharding::mesh::Part::Shard;
+        return crate::base::cluster_part::part() == crate::base::cluster_part::Part::Shard;
     }
     if k == b"$as" {
-        return crate::sharding::mesh::part() == crate::sharding::mesh::Part::Config;
+        return crate::base::cluster_part::part() == crate::base::cluster_part::Part::Config;
     }
     matches!(k, b"$configServerState" | b"$replData" | b"$oplogQueryData" | b"$traceCtx" | b"tracking_info" | b"coordinator" | b"expectPrefix" | b"databaseVersion" | b"shardVersion" | b"requestGossipRoutingCache" | b"versionContext")
 }
@@ -127,7 +127,7 @@ fn value(at: &str, name: &str, k: Kind, e: &El) -> Res<()> {
 fn own(cmd: &str, e: &El, body: &[u8]) -> Res<()> {
     match (cmd, e.key) {
         ("find", b"awaitData") if e.t == BOOL && e.truthy() && !opt_bool(body, "tailable", false) => return err(PARSE, "Cannot set 'awaitData' without also setting 'tailable'"),
-        ("getMore", b"collection") if e.as_str() == Some("") => return err(73, "Collection names cannot be empty"),
+        ("getMore", b"collection") if e.as_str() == Some("") => return err(INVALID_NAMESPACE, "Collection names cannot be empty"),
         _ => {}
     }
     if let Some(k) = kind(cmd, e) {
@@ -227,7 +227,7 @@ pub fn option(cmd: &str, e: &El, body: &[u8]) -> Res<()> {
         b"$db" if e.t != STR => is(&at(), e, STR),
         b"rawData" => match e.t {
             BOOL if !e.truthy() || takes_raw(cmd) => Ok(()),
-            BOOL => err(72, "Command does not support the rawData option"),
+            BOOL => err(INVALID_OPTIONS, "Command does not support the rawData option"),
             t => err(TYPE, format!("Field 'rawData' should be a boolean value, but found: {}", type_name(t))),
         },
         b"shardVersion" => match e.t {
@@ -242,7 +242,7 @@ pub fn option(cmd: &str, e: &El, body: &[u8]) -> Res<()> {
             if (0..=i32::MAX as i64).contains(&n) { Ok(()) } else { bad(format!("BSON field 'maxTimeMS' value must be {bound}, actual value '{n}'")) }
         }
         b"maxTimeMSOpOnly" => match whole_ms(&at(), "maxTimeMSOpOnly", e)? {
-            0..=2147483747 => err(72, "Can not specify maxTimeMSOpOnly for non internal clients"),
+            0..=2147483747 => err(INVALID_OPTIONS, "Can not specify maxTimeMSOpOnly for non internal clients"),
             n => bad(format!("{n} value for maxTimeMSOpOnly is out of range [0, 2147483747]")),
         },
         b"$readPreference" => is(&at(), e, DOC).and_then(|_| read_preference(e.v)),
@@ -283,11 +283,11 @@ fn whole_ms(at: &str, name: &str, e: &El) -> Res<i64> {
     if let Some(n) = e.as_i64().filter(|n| e.t != DOUBLE || e.as_f64() == *n as f64) {
         return Ok(n);
     }
-    let shown = crate::language::expr::json(e);
+    let shown = crate::types::show::json(e);
     match e.as_f64() {
-        f if f.is_nan() => err(9, format!("Expected an integer, but found NaN in: {name}: nan")),
-        f if e.t == DOUBLE && f.abs() < 9.2e18 => err(9, format!("Expected an integer: {name}: {shown}")),
-        _ => err(9, format!("Cannot represent as a 64-bit integer: {name}: {shown}")),
+        f if f.is_nan() => err(PARSE, format!("Expected an integer, but found NaN in: {name}: nan")),
+        f if e.t == DOUBLE && f.abs() < 9.2e18 => err(PARSE, format!("Expected an integer: {name}: {shown}")),
+        _ => err(PARSE, format!("Cannot represent as a 64-bit integer: {name}: {shown}")),
     }
 }
 fn read_preference(d: &[u8]) -> Res<()> {
@@ -313,7 +313,7 @@ fn read_preference(d: &[u8]) -> Res<()> {
         match s.whole() {
             n if n < 0 => return bad("maxStalenessSeconds must be a non-negative integer"),
             1.. if primary => return bad("maxStalenessSeconds can not be set for the primary mode"),
-            1..90 => return err(160, "maxStalenessSeconds value cannot be less than 90"),
+            1..90 => return err(MAX_STALENESS_OUT_OF_RANGE, "maxStalenessSeconds value cannot be less than 90"),
             _ => {}
         }
     }
@@ -325,7 +325,7 @@ fn read_preference(d: &[u8]) -> Res<()> {
         if let Some(on) = get(h.v, b"enabled").filter(|e| !e.is_nullish()) {
             is("readPreference.hedge.enabled", &on, BOOL)?;
             if primary && on.truthy() {
-                return err(72, "cannot enable hedging for $readPreference mode \"primaryOnly\"");
+                return err(INVALID_OPTIONS, "cannot enable hedging for $readPreference mode \"primaryOnly\"");
             }
         }
     }
@@ -338,14 +338,14 @@ pub fn client(e: &El) -> Res<()> {
         return err(TYPE, "The client metadata document must be a document");
     }
     if e.v.len() > 512 {
-        return err(185, "The client metadata document must be less than or equal to 512 bytes");
+        return err(CLIENT_METADATA_DOCUMENT_TOO_LARGE, "The client metadata document must be less than or equal to 512 bytes");
     }
     for (part, needs) in [("application", &[][..]), ("driver", &["name", "version"]), ("os", &["type"])] {
         let Some(p) = get(e.v, part.as_bytes()) else {
             if needs.is_empty() {
                 continue;
             }
-            return err(183, format!("Missing required sub-document '{part}' {END}"));
+            return err(CLIENT_METADATA_MISSING_FIELD, format!("Missing required sub-document '{part}' {END}"));
         };
         if p.t != DOC {
             return err(TYPE, format!("The '{part}' field is required to be a BSON document {END}"));
@@ -353,9 +353,9 @@ pub fn client(e: &El) -> Res<()> {
         for k in if needs.is_empty() { &["name"] } else { needs } {
             match get(p.v, k.as_bytes()) {
                 None if needs.is_empty() => {}
-                None => return err(183, format!("Missing required field '{part}.{k}' {END}")),
+                None => return err(CLIENT_METADATA_MISSING_FIELD, format!("Missing required field '{part}.{k}' {END}")),
                 Some(x) if x.t != STR => return err(TYPE, format!("The '{part}.{k}' field must be a string {END}")),
-                Some(x) if needs.is_empty() && x.as_str().is_some_and(|s| s.len() > 128) => return err(184, format!("The '{part}.{k}' field must be less then or equal to 128 bytes {END}")),
+                Some(x) if needs.is_empty() && x.as_str().is_some_and(|s| s.len() > 128) => return err(CLIENT_METADATA_APP_NAME_TOO_LARGE, format!("The '{part}.{k}' field must be less then or equal to 128 bytes {END}")),
                 _ => {}
             }
         }
@@ -421,7 +421,7 @@ pub fn once(cmd: &str, body: &[u8]) -> Res<()> {
             !many.insert(k)
         };
         if twice {
-            return err(40413, format!("BSON field '{cmd}.{}' is a duplicate field", String::from_utf8_lossy(k)));
+            return err(IDL_DUPLICATE_FIELD, format!("BSON field '{cmd}.{}' is a duplicate field", String::from_utf8_lossy(k)));
         }
     }
     Ok(())
@@ -429,7 +429,7 @@ pub fn once(cmd: &str, body: &[u8]) -> Res<()> {
 
 /// Is this what a command says that was not understood, and so never ran?
 pub fn unread(code: i32, name: &str) -> bool {
-    matches!(code, 40413..=40415 | 40324 | 16990 | UNAUTHORIZED) || code == TYPE && name != "applyOps"
+    matches!(code, 40413..=IDL_UNKNOWN_FIELD | 40324 | 16990 | UNAUTHORIZED) || code == TYPE && name != "applyOps"
 }
 
 #[cfg(test)]

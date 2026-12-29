@@ -1,8 +1,10 @@
 //! $serializeEJSON and $deserializeEJSON: values as extended JSON, where {$oid: ".."} stands for an ObjectId, and back.
+use crate::base::base64::read_base64;
+use crate::base::base64::put_base64;
 use crate::language::acc::show;
 use crate::types::bson::*;
-use crate::language::convert::{FAILED, failed, read_dec, read_f64};
-use crate::types::convert_bin::{UUID, put_base64, put_hex, put_uuid, read_base64, read_uuid, unhex};
+use crate::language::convert::{failed, read_dec, read_f64};
+use crate::types::convert_bin::{UUID, put_hex, put_uuid, read_uuid, unhex};
 use crate::types::date::{DAY, days};
 use crate::types::date_format::iso;
 use crate::types::dec::Dec;
@@ -48,7 +50,7 @@ fn finish<'a>(f: &'a Call, c: &Ctx<'a>, on_error: usize, v: V<'a>, change: impl 
     }
     let mut o = Vec::with_capacity(v.b.len() + 64);
     match change(&v.el(), &mut o) {
-        Err(e) if e.code == FAILED && f.has(on_error) => return f.args[on_error].eval(c),
+        Err(e) if e.code == CONVERSION_FAILURE && f.has(on_error) => return f.args[on_error].eval(c),
         r => r?,
     }
     // its type and an empty name stand before the value
@@ -78,7 +80,7 @@ pub fn read_sent(text: &[u8]) -> Res<Vec<u8>> {
     if text.contains(&0) {
         return failed("a NUL is no part of JSON");
     }
-    let plain = crate::types::json_text::read_most(text, DOC, crate::commands::cmd::MAX_MSG)?;
+    let plain = crate::types::json_text::read_most(text, DOC, crate::types::bson::MAX_MSG)?;
     let _strict = Strict;
     LOOSE.set(true);
     let mut o = Vec::with_capacity(plain.b.len());

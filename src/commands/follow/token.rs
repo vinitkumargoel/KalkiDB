@@ -45,7 +45,7 @@ impl Token {
         match Token::parse(&s) {
             Some(t) => Ok(t),
             None if s.len() == 18 => err(50796, "Resume Token does not contain version"),
-            None if s.len() < 38 => err(15, "Invalid advance (1) past end of buffer[0] at offset: 0"),
+            None if s.len() < 38 => err(OVERFLOW, "Invalid advance (1) past end of buffer[0] at offset: 0"),
             None => err(50811, "KeyString format error: the resume token was not made by this server"),
         }
     }

@@ -37,7 +37,7 @@ pub(super) fn cut(boss: &Boss, t: &Table, c: &crate::sharding::route::Chunk, f: 
         o.raw(BIN, b"uuid", &t.uuid);
         o.doc("min", &c.min);
     });
-    let Some(d) = boss.rows("chunks", &q)?.into_iter().next() else { return err(STALE, "the chunk is gone") };
+    let Some(d) = boss.rows("chunks", &q)?.into_iter().next() else { return err(STALE_CONFIG, "the chunk is gone") };
     Ok(doc(|o| {
         for e in iter(&d) {
             if !f(&e, o) {
@@ -60,7 +60,7 @@ pub(super) fn split(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         }
         _ => {
             let c = named(&t, cx.body, ns)?;
-            let Some(m) = middle(&boss, &t, ns, c, None)? else { return err(87, "unable to find median in chunk because chunk is indivisible.") };
+            let Some(m) = middle(&boss, &t, ns, c, None)? else { return err(CANNOT_SPLIT, "unable to find median in chunk because chunk is indivisible.") };
             (c, m)
         }
     };
@@ -173,10 +173,10 @@ pub(super) fn merge(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let (lo, hi) = (t.key.bound(v[0].v), t.key.bound(v[1].v));
     let some: Vec<_> = t.chunks.iter().filter(|c| c.lo >= lo && c.lo < hi).collect();
     if some.is_empty() || some[0].lo != lo || t.key.bound(&some.last().unwrap().max) != hi {
-        return err(20, format!("could not merge chunks, collection {ns} does not contain chunks with these bounds"));
+        return err(ILLEGAL_OPERATION, format!("could not merge chunks, collection {ns} does not contain chunks with these bounds"));
     }
     if some.iter().any(|c| c.shard != some[0].shard) {
-        return err(20, format!("could not merge chunks, collection {ns} has chunks between these bounds on more than one shard"));
+        return err(ILLEGAL_OPERATION, format!("could not merge chunks, collection {ns} has chunks between these bounds on more than one shard"));
     }
     if some.len() == 1 {
         return Ok(());
@@ -224,9 +224,9 @@ pub(super) fn move_chunk(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let one = Hold::new(ns)?;
     let t = boss.sharded(ns)?;
     let to = opt_str(cx.body, if cx.name == "moveRange" { "toShard" } else { "to" });
-    let Some(to) = to else { return err(40414, format!("BSON field '{}.to' is missing but a required field", cx.name)) };
+    let Some(to) = to else { return err(IDL_FAILED_TO_PARSE, format!("BSON field '{}.to' is missing but a required field", cx.name)) };
     if !boss.shards()?.iter().any(|s| s.0 == to) {
-        return err(70, format!("Could not find destination shard :: caused by :: Shard {to} not found"));
+        return err(SHARD_NOT_FOUND, format!("Could not find destination shard :: caused by :: Shard {to} not found"));
     }
     let t = if cx.name == "moveRange" {
         // the range becomes a chunk of its own first
@@ -271,7 +271,7 @@ pub(super) fn move_chunk(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let end = Instant::now() + mesh::PATIENCE;
     let mut r = give(&boss, &t, ns, c, to, now);
     while let Err(e) = &r
-        && (mesh::lost(e.code) || mesh::deposed(e.code) || e.code == 117 || e.code == 125 && e.msg.starts_with(moving::AWAY))
+        && (mesh::lost(e.code) || mesh::deposed(e.code) || e.code == CONFLICTING_OPERATION_IN_PROGRESS || e.code == COMMAND_FAILED && e.msg.starts_with(moving::AWAY))
         && cx.srv.db.log.can_write()
         && Instant::now() < end
     {

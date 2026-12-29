@@ -35,7 +35,7 @@ pub fn serves(ix: &[u8], key: &[u8]) -> bool {
         && get(ix, b"collation").is_none()
 }
 pub(super) fn check_ns(ns: &str) -> Res<()> {
-    if ns.split_once('.').is_none_or(|(d, c)| d.is_empty() || c.is_empty()) { err(73, format!("Invalid namespace specified '{ns}'")) } else { Ok(()) }
+    if ns.split_once('.').is_none_or(|(d, c)| d.is_empty() || c.is_empty()) { err(INVALID_NAMESPACE, format!("Invalid namespace specified '{ns}'")) } else { Ok(()) }
 }
 pub fn check_key(k: &[u8]) -> Res<()> {
     let shown = || json(&El { t: DOC, key: b"", v: k });
@@ -63,7 +63,7 @@ pub(super) fn collection(srv: &Server, ns: &str, uuid: &[u8], key: &[u8], unique
     doc(|o| {
         o.str("_id", ns);
         o.raw(OID, b"lastmodEpoch", &random_bytes::<12>());
-        o.date("lastmod", crate::engine::exec::now_ms());
+        o.date("lastmod", crate::base::clock::now_ms());
         o.raw(TS, b"timestamp", &now_ts(srv).to_le_bytes());
         o.raw(BIN, b"uuid", uuid);
         o.doc("key", key);
@@ -80,7 +80,7 @@ pub(super) fn collection(srv: &Server, ns: &str, uuid: &[u8], key: &[u8], unique
 pub(super) fn chunk(srv: &Server, uuid: &[u8], min: &[u8], max: &[u8], at: &str, ver: (u64, u64)) -> Vec<u8> {
     let now = now_ts(srv).to_le_bytes();
     doc(|o| {
-        o.raw(OID, b"_id", &crate::language::update::new_oid());
+        o.raw(OID, b"_id", &crate::types::bson::new_oid());
         o.raw(BIN, b"uuid", uuid);
         o.doc("min", min);
         o.doc("max", max);
@@ -134,30 +134,30 @@ pub(super) fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let key = Key::parse(k);
     let unique = opt_bool(b, "unique", false);
     if key.hashed() && unique {
-        return err(72, "Hashed shard keys cannot be declared unique. It's possible to ensure uniqueness on the hashed field by declaring an additional (non-hashed) unique index on the field.");
+        return err(INVALID_OPTIONS, "Hashed shard keys cannot be declared unique. It's possible to ensure uniqueness on the hashed field by declaring an additional (non-hashed) unique index on the field.");
     }
     if get(b, b"timeseries").is_some() {
-        return err(238, "time-series collections cannot be sharded by this server");
+        return err(NOT_IMPLEMENTED, "time-series collections cannot be sharded by this server");
     }
     let (dbname, coll) = ns.split_once('.').unwrap();
     if internal_db(dbname) || coll.starts_with("system.") {
-        return err(20, format!("Special collection '{ns}' can't be registered in the sharding catalog"));
+        return err(ILLEGAL_OPERATION, format!("Special collection '{ns}' can't be registered in the sharding catalog"));
     }
     let count = opt_int(b, "numInitialChunks", 0);
     let boss = Boss::new(cx.srv)?;
     have_db(&boss, dbname, None)?;
     let _locks = (Hold::share(ns)?, Hold::new(ns)?);
-    let Some(db) = boss.one("databases", dbname)? else { return err(26, format!("Database {dbname} was dropped meanwhile")) };
+    let Some(db) = boss.one("databases", dbname)? else { return err(NS_NOT_FOUND, format!("Database {dbname} was dropped meanwhile")) };
     let route = boss.route(ns)?;
     if let Some(t) = route.sharded() {
         if t.key.doc == k && t.unique == unique {
             o.str("collectionsharded", ns);
             return Ok(());
         }
-        return err(23, format!("sharding already enabled for collection {ns} with options {}", json(&El { t: DOC, key: b"", v: &t.doc })));
+        return err(ALREADY_INITIALIZED, format!("sharding already enabled for collection {ns} with options {}", json(&El { t: DOC, key: b"", v: &t.doc })));
     }
     if route.table.is_some() {
-        return err(20, format!("{ns} was moved away from its database's primary shard: use reshardCollection"));
+        return err(ILLEGAL_OPERATION, format!("{ns} was moved away from its database's primary shard: use reshardCollection"));
     }
     // zones may have been given before there was a key: they have to go with it, and are written down in full
     let mut zones = vec![];
@@ -166,7 +166,7 @@ pub(super) fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let full = (filled(&key, min), filled(&key, max));
         if ![&full.0, &full.1].iter().all(|b| iter(b).map(|e| e.key).eq(iter(k).map(|e| e.key))) {
             let j = |d: &[u8]| json(&El { t: DOC, key: b"", v: d });
-            return err(61, format!("the zone range {} -->> {} of {ns} does not go with the shard key {}: its fields have to be the first ones of the key", j(min), j(max), j(k)));
+            return err(SHARD_KEY_NOT_FOUND, format!("the zone range {} -->> {} of {ns} does not go with the shard key {}: its fields have to be the first ones of the key", j(min), j(max), j(k)));
         }
         if full.0 != min || full.1 != max {
             let id = get(&d, b"_id").unwrap();
@@ -183,14 +183,14 @@ pub(super) fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let have = listed(&boss, &home, ns)?;
     if let Some(h) = &have {
         if opt_str(h, "type") == Some("view") {
-            return err(166, format!("Namespace {ns} is a view, not a collection"));
+            return err(COMMAND_NOT_SUPPORTED_ON_VIEW, format!("Namespace {ns} is a view, not a collection"));
         }
         let opts = opt_doc(h, "options");
         if opt_bool(opts, "capped", false) {
-            return err(72, "can't shard a capped collection");
+            return err(INVALID_OPTIONS, "can't shard a capped collection");
         }
         if opt_str(h, "type") == Some("timeseries") {
-            return err(238, "time-series collections cannot be sharded by this server");
+            return err(NOT_IMPLEMENTED, "time-series collections cannot be sharded by this server");
         }
         if get(opts, b"collation").is_some() && opt_str(opt_doc(b, "collation"), "locale") != Some("simple") {
             return bad("The default collation of collection to be sharded must be simple; pass collation: {locale: 'simple'} to say that this is known");
@@ -209,7 +209,7 @@ pub(super) fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
     };
     if count > 0 && !(key.hashed() && empty) {
-        return err(72, if key.hashed() { "numInitialChunks is not supported when the collection is not empty." } else { "numInitialChunks is only supported when the shard key is hashed." });
+        return err(INVALID_OPTIONS, if key.hashed() { "numInitialChunks is not supported when the collection is not empty." } else { "numInitialChunks is only supported when the shard key is hashed." });
     }
     let ix = if have.is_some() { indexes(&boss, &home, ns)? } else { vec![] };
     check_unique(ns, &ix, k)?;
@@ -218,11 +218,11 @@ pub(super) fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         && fit.is_some_and(|i| iter(opt_doc(i, "key")).count() != iter(k).count() || !(opt_bool(i, "unique", false) || opt_str(i, "name") == Some("_id_")))
         && !ix.iter().any(|i| opt_bool(i, "unique", false) && opt_doc(i, "key") == k)
     {
-        return err(72, format!("can't shard collection {ns}, index {} is not unique, but the shard key is to be", json(&El { t: DOC, key: b"", v: opt_doc(fit.unwrap(), "key") })));
+        return err(INVALID_OPTIONS, format!("can't shard collection {ns}, index {} is not unique, but the shard key is to be", json(&El { t: DOC, key: b"", v: opt_doc(fit.unwrap(), "key") })));
     }
     if fit.is_none() {
         if !empty && !(iter(k).count() == 1 && iter(k).next().unwrap().key == b"_id" && !key.hashed()) {
-            return err(72, "Please create an index that starts with the proposed shard key before sharding the collection. ");
+            return err(INVALID_OPTIONS, "Please create an index that starts with the proposed shard key before sharding the collection. ");
         }
         if have.is_none() {
             ask(&doc(|o| {
@@ -252,7 +252,7 @@ pub(super) fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             }))?;
         }
     }
-    let Some(now) = listed(&boss, &home, ns)? else { return err(117, format!("{ns} was dropped meanwhile")) };
+    let Some(now) = listed(&boss, &home, ns)? else { return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("{ns} was dropped meanwhile")) };
     let uuid = listed_uuid(&now);
     let shards: Vec<String> = usable(&boss)?;
     let op = boss.begin(ns, vec![home.clone()])?;
@@ -268,7 +268,7 @@ pub(super) fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             o.str("$db", dbname);
         }))?;
         if mesh::batch(&d).next().is_some() {
-            return err(117, format!("{ns} is no longer empty"));
+            return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("{ns} is no longer empty"));
         }
         for s in shards.iter().filter(|s| **s != home) {
             moving::make(&boss.m.set(&home)?, &boss.m.set(s)?, ns, ns, &uuid)?;
@@ -302,7 +302,7 @@ pub(super) fn check_unique(ns: &str, ix: &[Vec<u8>], k: &[u8]) -> Res<()> {
     let unique = |i: &[u8]| opt_bool(i, "unique", false) || opt_bool(i, "prepareUnique", false);
     for i in ix.iter().filter(|i| unique(i) && !prefixes(k, opt_doc(i, "key"))) {
         return err(
-            72,
+            INVALID_OPTIONS,
             format!(
                 "can't shard collection '{ns}' with unique index on {} and proposed shard key {}. Uniqueness can't be maintained unless shard key is a prefix",
                 json(&El { t: DOC, key: b"", v: opt_doc(i, "key") }),
@@ -329,13 +329,13 @@ pub(super) fn refine(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     check_key(k)?;
     if !k[4..].starts_with(&t.key.doc[4..t.key.doc.len() - 1]) {
         let j = |d: &[u8]| json(&El { t: DOC, key: b"", v: d });
-        return err(72, format!("refineCollectionShardKey shard key {} does not extend the current shard key {}", j(k), j(&t.key.doc)));
+        return err(INVALID_OPTIONS, format!("refineCollectionShardKey shard key {} does not extend the current shard key {}", j(k), j(&t.key.doc)));
     }
     let owners: Vec<String> = t.owners().iter().map(|s| s.to_string()).collect();
     let ix = indexes(&boss, &owners[0], ns)?;
     check_unique(ns, &ix, k)?;
     if !ix.iter().any(|i| serves(i, k)) {
-        return err(72, "Please create an index that starts with the proposed shard key before sharding the collection. ");
+        return err(INVALID_OPTIONS, "Please create an index that starts with the proposed shard key before sharding the collection. ");
     }
     let key = Key::parse(k);
     let wide = |d: &[u8], max: bool| {

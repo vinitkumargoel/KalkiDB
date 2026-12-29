@@ -1,8 +1,8 @@
 //! What a command may say about sessions, read concerns and write concerns, and the commands that end sessions.
+use crate::types::show;
 use crate::types::bson::*;
 use crate::commands::cmd::Cx;
 use crate::base::err::*;
-use crate::language::expr;
 use crate::commands::seen;
 use crate::storage::txn::{self, Key};
 
@@ -28,7 +28,7 @@ fn provenance(of: &str, e: &El) -> Res<()> {
 
 /// Commands that write, and so take a write concern.
 pub fn writes(name: &str) -> bool {
-    if crate::sharding::mesh::part() != crate::sharding::mesh::Part::None && (name.starts_with('_') || crate::sharding::cluster::theirs(name)) {
+    if crate::base::cluster_part::part() != crate::base::cluster_part::Part::None && (name.starts_with('_') || crate::sharding::cluster::theirs(name)) {
         // the other members get their records with these: if one waited until they had them, none would come
         return !matches!(name, "_pullRecords" | "_commonRecord" | "_copyData" | "_isSelf");
     }
@@ -74,7 +74,7 @@ pub fn check_own(cx: &Cx, e: &El) -> Res<()> {
         return missing(&field("id"));
     }
     if inner && (cx.srv.repl.is_none() || get(cx.body, b"autocommit").is_none()) {
-        return err(72, "Internal sessions are not supported outside of transactions");
+        return err(INVALID_OPTIONS, "Internal sessions are not supported outside of transactions");
     }
     Ok(())
 }
@@ -109,14 +109,14 @@ fn check_uid(e: &El, at: &str) -> Res<()> {
     if e.v[4] != 0 {
         return err(TYPE, format!("BSON field '{at}' is the wrong binData type '{}', expected type 'general'", subtype(e.v[4])));
     }
-    if e.v.len() != 37 { err(12, format!("Unsupported SHA256Block hash length: {}", e.v.len() - 5)) } else { Ok(()) }
+    if e.v.len() != 37 { err(UNSUPPORTED_FORMAT, format!("Unsupported SHA256Block hash length: {}", e.v.len() - 5)) } else { Ok(()) }
 }
 /// Checks binary data that has to be a UUID.
 pub fn check_uuid(e: &El, at: &str) -> Res<()> {
     if e.v[4] != 4 {
         return err(TYPE, format!("BSON field '{at}' is the wrong binData type '{}', expected type 'UUID'", subtype(e.v[4])));
     }
-    if e.v.len() != 21 { err(207, "uuid must be a 16-byte binary field with UUID (4) subtype") } else { Ok(()) }
+    if e.v.len() != 21 { err(INVALID_UUID, "uuid must be a 16-byte binary field with UUID (4) subtype") } else { Ok(()) }
 }
 
 /// Checks the cluster time a client passes along. 
@@ -145,7 +145,7 @@ pub fn check_id(e: &El, at: &str) -> Res<()> {
     for (i, x) in iter(e.v).enumerate() {
         // whoever looks one up later takes the first
         if iter(e.v).take(i).any(|y| y.key == x.key) {
-            return err(40413, format!("BSON field '{at}.{}' is a duplicate field", String::from_utf8_lossy(x.key)));
+            return err(IDL_DUPLICATE_FIELD, format!("BSON field '{at}.{}' is a duplicate field", String::from_utf8_lossy(x.key)));
         }
         match x.key {
             b"id" => id = Some(x).filter(|x| x.t != NULL),
@@ -213,7 +213,7 @@ impl Concern {
                             x.items()
                                 .map(|t| {
                                     let key = String::from_utf8_lossy(t.key);
-                                    if t.is_num() { Ok((key.into(), t.whole())) } else { err(PARSE, format!("tags must be a single level document with only number values; found: {key}: {}", expr::json(&t))) }
+                                    if t.is_num() { Ok((key.into(), t.whole())) } else { err(PARSE, format!("tags must be a single level document with only number values; found: {key}: {}", show::json(&t))) }
                                 })
                                 .collect::<Res<_>>()?,
                         ),
@@ -233,7 +233,7 @@ impl Concern {
             return err(PARSE, "fsync and j options cannot be used together");
         }
         if !writes(cmd) || cmd == "setClusterParameter" {
-            return err(72, "Command does not support writeConcern");
+            return err(INVALID_OPTIONS, "Command does not support writeConcern");
         }
         c.j |= fsync;
         Ok(c)
@@ -273,7 +273,7 @@ impl Concern {
         o.str("codeName", code_name(e.code));
         o.str("errmsg", &e.msg);
         let i = o.begin_el(DOC, b"errInfo");
-        if e.code == 64 {
+        if e.code == WRITE_CONCERN_TIMEOUT {
             o.bool("wtimeout", true);
         }
         let w = o.begin_el(DOC, b"writeConcern");
@@ -313,7 +313,7 @@ pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
                 }
                 let at_time = x.key[1] == b't';
                 if rd64(x.v) == 0 || at_time && rd64(x.v) >> 32 == 0 {
-                    return err(72, format!("{key} cannot be a null timestamp"));
+                    return err(INVALID_OPTIONS, format!("{key} cannot be a null timestamp"));
                 }
                 *(if at_time { &mut at } else { &mut after }) = true;
             }
@@ -325,15 +325,15 @@ pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
         }
     }
     if after && matches!(level, "linearizable" | "available") {
-        return err(72, "afterClusterTime field can be set only if level is equal to majority, local, or snapshot");
+        return err(INVALID_OPTIONS, "afterClusterTime field can be set only if level is equal to majority, local, or snapshot");
     }
     let snapshot = level == "snapshot";
     if at && !snapshot {
-        return err(72, "atClusterTime field can be set only if level is equal to snapshot");
+        return err(INVALID_OPTIONS, "atClusterTime field can be set only if level is equal to snapshot");
     }
     if at && after {
         return err(
-            72,
+            INVALID_OPTIONS,
             "Specifying a timestamp for readConcern snapshot in a causally consistent session is not allowed. See https://docs.mongodb.com/manual/core/read-isolation-consistency-recency/#causal-consistency",
         );
     }
@@ -341,7 +341,7 @@ pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
     // a transaction reads by the concern its first command brings, whichever that is
     let free = get(cx.body, b"autocommit").is_some();
     let shown = || {
-        let mut shown = expr::json(&El { t: DOC, key: b"", v: e.v });
+        let mut shown = show::json(&El { t: DOC, key: b"", v: e.v });
         if get(e.v, b"provenance").is_none() {
             shown.truncate(shown.len() - 2);
             shown += ", provenance: \"clientSupplied\" }";
@@ -350,32 +350,32 @@ pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
     };
     if !free && name != "setDefaultRWConcern" && (level != "local" && !(name == "mapReduce" && level == "available") && !reads(name) || snapshot && name == "count") {
         let what = if reads(name) { "read concern snapshot not supported" } else { "read concern not supported" };
-        return err(72, format!("Command {name} does not support {{ readConcern: {} }} :: caused by :: {what}", shown()));
+        return err(INVALID_OPTIONS, format!("Command {name} does not support {{ readConcern: {} }} :: caused by :: {what}", shown()));
     }
     if level != "local"
         && let Some(s) = crate::pipeline::stage::local_only(cx.body).filter(|_| name == "aggregate")
     {
-        return err(72, format!("Command {name} does not support {{ readConcern: {} }} :: caused by :: Aggregation stage {s} cannot run with a readConcern other than 'local'. Current readConcern: {level}", shown()));
+        return err(INVALID_OPTIONS, format!("Command {name} does not support {{ readConcern: {} }} :: caused by :: Aggregation stage {s} cannot run with a readConcern other than 'local'. Current readConcern: {level}", shown()));
     }
     if level == "linearizable"
         && let Some(s) = crate::pipeline::stage::stores(cx.body).filter(|_| name == "aggregate")
     {
-        return err(72, format!("Command {name} does not support {{ readConcern: {} }} :: caused by :: {s} cannot be used with a 'linearizable' read concern level", shown()));
+        return err(INVALID_OPTIONS, format!("Command {name} does not support {{ readConcern: {} }} :: caused by :: {s} cannot be used with a 'linearizable' read concern level", shown()));
     }
     if set {
         return Ok(());
     }
     if snapshot {
-        return err(123, "node needs to be a replica set member to use readConcern: snapshot");
+        return err(NOT_A_REPLICA_SET, "node needs to be a replica set member to use readConcern: snapshot");
     }
     if after && matches!(name, "ping" | "getMore" | "serverStatus" | "validate") {
-        return err(72, "afterClusterTime is not allowed for this command");
+        return err(INVALID_OPTIONS, "afterClusterTime is not allowed for this command");
     }
     if after {
-        return err(20, "Cannot specify afterClusterTime readConcern without replication enabled");
+        return err(ILLEGAL_OPERATION, "Cannot specify afterClusterTime readConcern without replication enabled");
     }
     if level == "linearizable" {
-        return err(123, "node needs to be a replica set member to use read concern");
+        return err(NOT_A_REPLICA_SET, "node needs to be a replica set member to use read concern");
     }
     Ok(())
 }
