@@ -25,6 +25,15 @@ lowest first. **A module uses its own folder and those above it in this table, n
 
 `src/main.rs` names the folders in this order and does nothing else. It is also the root of the library.
 
+The first lines of a folder's `mod.rs` say which of its files does what, where that is not plain from their names. Two folders have threads of
+their own that share something:
+
+- **`replication`:** what a member knows about its set is one `State` behind one lock, because an election, a new configuration and the commit point depend on
+  each other. Each part of it has a type with its own rules: `Election`, `Reached`, `Copies`, `Health`, `Beats`. Nothing outside of the folder sees the state;
+  others ask `Repl`.
+- **`backups`:** `createBackup` and `--backupTo` begin with the same copy (`snapshot.rs`). The threads of `--backupTo` share a `Keeper`, and commands reach it
+  through the trait `Saving` of `commands`.
+
 ## When something lower needs something higher
 
 In this order:
