@@ -7,7 +7,6 @@ use crate::fail;
 use crate::lock::Mutex;
 use crate::auth::{self, Cred, Mech};
 use crate::bson::*;
-use crate::btree::Tree;
 use crate::collation::{self, Rule};
 use crate::err::*;
 use crate::gate;
@@ -1488,7 +1487,8 @@ impl Data {
     }
     /// Refuses keys another document already has in a unique index.
     fn check_unique(i: &Index, k: &Keys, me: u32, ns: &str, doc: &[u8]) -> Res<()> {
-        if !i.def.unique && !i.def.prepare {
+        // (while its tree is made nobody can tell: that is looked at in the end)
+        if !i.def.unique && !i.def.prepare || i.late.is_some() {
             return Ok(());
         }
         let mut b = Vec::new();

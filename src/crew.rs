@@ -16,6 +16,7 @@ static BUSY: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "embed")]
 pub fn forked() {
     BUSY.store(0, SeqCst);
+    MAKERS.store(0, SeqCst);
 }
 fn most() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
@@ -39,6 +40,88 @@ impl Drop for Crew {
     fn drop(&mut self) {
         BUSY.fetch_sub(1 + self.0, SeqCst);
     }
+}
+/// Threads that make indexes, those of commands included.
+static MAKERS: AtomicUsize = AtomicUsize::new(0);
+/// Places for the threads of a command that makes an index: one for each core, less those that others have. An index is wanted soon,
+/// and it is work for the processor alone, so these may take all cores that have nothing else to do. They step back when others want
+/// them, see Pace.
+pub struct Makers(usize);
+impl Makers {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Makers {
+        static CORES: OnceLock<usize> = OnceLock::new();
+        let cores = *CORES.get_or_init(|| if cfg!(any(test, feature = "tiny-segments")) { 4 } else { std::thread::available_parallelism().map_or(1, |n| n.get()) });
+        let mut n = 0;
+        MAKERS.update(SeqCst, SeqCst, |all| {
+            n = cores.saturating_sub(all).max(1);
+            all + n
+        });
+        Makers(n)
+    }
+    /// How many there are beside the command's own thread.
+    pub fn helpers(&self) -> usize {
+        self.0 - 1
+    }
+}
+impl Drop for Makers {
+    fn drop(&mut self) {
+        MAKERS.fetch_sub(self.0, SeqCst);
+    }
+}
+/// Keeps a helper from taking a core that others want: when the system took it away from the helper since the last time, the helper
+/// rests for a moment.
+pub struct Pace(Option<i64>);
+impl Pace {
+    /// The command's own thread goes on like that of any other command.
+    pub fn own() -> Pace {
+        Pace(None)
+    }
+    fn helper() -> Pace {
+        Pace(Some(Self::lost()))
+    }
+    /// How often this thread had to make room for another.
+    fn lost() -> i64 {
+        // SAFETY: a plain call that fills in what it is given.
+        unsafe {
+            let mut u: libc::rusage = std::mem::zeroed();
+            libc::getrusage(libc::RUSAGE_THREAD, &mut u);
+            u.ru_nivcsw as i64
+        }
+    }
+    /// Between two pieces of work, with nothing locked.
+    pub fn keep(&mut self) {
+        let Some(seen) = self.0 else { return };
+        if Self::lost() != seen {
+            std::thread::sleep(REST);
+            self.0 = Some(Self::lost());
+        }
+    }
+}
+/// Several times as long as a short command takes.
+const REST: std::time::Duration = std::time::Duration::from_millis(3);
+/// Runs f on this thread and on so many helpers at once, and gives what each of them made.
+pub fn together<T: Send>(helpers: usize, f: &(dyn Fn(&mut Pace) -> T + Sync)) -> Vec<T> {
+    beside(helpers, f, || f(&mut Pace::own()))
+}
+/// The same with something else to do for this thread.
+pub fn beside<T: Send>(helpers: usize, f: &(dyn Fn(&mut Pace) -> T + Sync), own: impl FnOnce() -> T) -> Vec<T> {
+    let db = crate::own::own();
+    std::thread::scope(|s| {
+        let help = |_| {
+            let work = move || {
+                let _vital = Vital("helper");
+                crate::own::enter(db);
+                f(&mut Pace::helper())
+            };
+            // without it the others do its part
+            quiet(|| Builder::new().name("helper".into()).stack_size(STACK).spawn_scoped(s, work)).ok()
+        };
+        let all: Vec<_> = (0..helpers).filter_map(help).collect();
+        let mut done = vec![own()];
+        done.extend(all.into_iter().map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))));
+        done
+    })
 }
 /// What became of a slice.
 pub enum Slice<P> {
