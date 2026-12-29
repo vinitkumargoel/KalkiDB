@@ -13,6 +13,7 @@ Nothing has to be installed. In this directory:
 ```
 
 It listens on `localhost:27017`, and its dashboard is at <http://localhost:28017>. Ctrl+C stops it. If MongoDB has the port, add `--port 27018`.
+`./kalkidb shell` in another terminal is a prompt like `mongosh`.
 
 ## Install it as a service
 
@@ -49,7 +50,7 @@ KALKIDB_ROOT_USERNAME=admin
 KALKIDB_ROOT_PASSWORD='choose one'
 ```
 
-Then connect with `mongosh "mongodb://admin@<address>:27017"`, open port 27017 in the machine's firewall, and encrypt connections that leave your
+Then connect with `kalkidb shell mongodb://admin@<address>:27017`, open port 27017 in the machine's firewall, and encrypt connections that leave your
 network: `kalkidb --help` lists the options for TLS.
 
 ## Back it up all the time
@@ -62,7 +63,7 @@ sudo install -d -o kalkidb -g kalkidb -m 700 /mnt/backup/shop
 head -c 48 /dev/urandom | base64 -w0 | sudo install -o kalkidb -g kalkidb -m 600 /dev/stdin /etc/kalkidb/backup.key     # keep a copy of this file elsewhere!
 ```
 
-Put this into `/etc/kalkidb/kalkidb.conf`, restart the service, and run `rs.initiate()` once in `mongosh`:
+Put this into `/etc/kalkidb/kalkidb.conf`, restart the service, and run `kalkidb shell --eval 'rs.initiate()'` once:
 
 ```bash
 KALKIDB_OPTIONS="--replSet rs0 --backupTo /mnt/backup/shop --backupKey /etc/kalkidb/backup.key"
@@ -75,7 +76,7 @@ elsewhere), and restore as the service's user:
 sudo -u kalkidb kalkidb restore --from /mnt/backup/shop --backupKey /etc/kalkidb/backup.key --dbpath /var/lib/kalkidb
 ```
 
-Then start the service and run `rs.initiate()` again: the restored data begins a new set. [More about backups](docs/backups.md)
+Then start the service and run `rs.initiate()` as before: the restored data begins a new set. [More about backups](docs/backups.md)
 
 ## Update
 
@@ -119,5 +120,5 @@ If the installer finds no systemd, [turn it on](https://learn.microsoft.com/wind
 
 ## More
 
-In [docs](docs/): [the dashboard](docs/dashboard.md), [backups](docs/backups.md), [damaged data](docs/repair.md), [compression](docs/compression.md),
+In [docs](docs/): [the shell](docs/shell.md), [the dashboard](docs/dashboard.md), [backups](docs/backups.md), [damaged data](docs/repair.md), [compression](docs/compression.md),
 [what differs from MongoDB](docs/compatibility.md), [limits](docs/limits.md). KalkiDB is under the [Apache 2.0 license](LICENSE); `licenses` has those of what is in it.
