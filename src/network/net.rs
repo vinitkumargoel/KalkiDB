@@ -483,6 +483,8 @@ impl Loop {
             crate::base::work::allow(alone);
             crate::base::work::from(fd);
             crate::storage::log::missed();
+            // (its reply is complete when this ends)
+            let alone = crate::storage::log::alone();
             let risky = self.guarded() && self.srv.db.log.short_of_room(m.len());
             let apart = risky && !crate::commands::cmd::only_reads(crate::commands::cmd::name_of(m));
             // the replies before it are lent too then
@@ -497,6 +499,7 @@ impl Loop {
                 r = handle(&self.srv, &mut sess, &self.stats, &m, false, None, &mut out);
                 more = Some(m);
             }
+            drop(alone);
             self.take_back(lent);
             if apart {
                 self.out.append(&mut out);
