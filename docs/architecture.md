@@ -10,7 +10,7 @@ lowest first. **A module uses its own folder and those above it in this table, n
 | `regexes` | the engine for regular expressions |
 | `scripts` | the engine for JavaScript |
 | `language` | what MongoDB's language means for one document: expressions, filters, updates, projections, accumulators |
-| `storage` | the log, collections, indexes, [columns](columns.md), snapshots, transactions |
+| `storage` | the log, collections, indexes, [columns](columns.md), snapshots, transactions, and what is stored of users and roles |
 | `engine` | plans, scans, cursors, joins |
 | `pipeline` | the stages of aggregation |
 | `commands` | which command does what and who may send it, sessions, administration |
@@ -36,6 +36,16 @@ In this order:
 
 `cargo test` reads the source and fails when a module uses a higher layer. The uses that were there when the folders were made stand in
 `src/layers/exceptions.txt`. That list only gets shorter: the test also fails when a line in it is not needed any more.
+
+## How storage is closed
+
+- **Data changes in one place.** Every folder may read the documents and indexes of a collection (`Data`), but its parts cannot be changed from outside of
+  `storage`: records, indexes and the log have to change together. Others call `insert`, `replace`, `remove`, or what `store/indexes.rs` offers.
+- **Locks have an order:** one collection, then the catalog, then the end of the log. Only a commit locks several collections, in the order of their ids. A
+  build for tests stops at every lock on a collection by a thread that has the catalog locked, also when nobody was in the way. A collection that no other
+  thread can know of yet is locked with `write_new`.
+- **What a caller has to give comes as a value or a trait:** columns ask their `Caller` for time and memory, transactions keep what others hang on to them in
+  `keeps`, and options take the function that checks the stages of a view.
 
 ## Rules
 
