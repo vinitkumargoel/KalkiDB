@@ -350,6 +350,8 @@ impl Loop {
         work::allow(alone);
         work::from(fd);
         log::missed();
+        // (its reply is complete when this ends)
+        let packs = log::alone();
         let risky = self.guarded() && self.srv.db.log.short_of_room(m.len());
         let apart = risky && !cmd::only_reads(cmd::name_of(m));
         // the replies before it are lent too then
@@ -364,6 +366,7 @@ impl Loop {
             r = handle(&self.srv, sess, &self.stats, &m, false, None, &mut out);
             more = Some(m);
         }
+        drop(packs);
         self.take_back(lent);
         if apart {
             self.out.append(&mut out);

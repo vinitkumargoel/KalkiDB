@@ -13,6 +13,7 @@ There is nothing to set up. Columns are made when they pay off, follow every wri
 - `$group`, `$count` and `$sortByCount` at the start of a pipeline or after such a `$match`, also when an index finds the documents and its keys alone decide which match.
   Sums, averages, counts, minima and maxima read the columns instead of an index that finds more than about a thirtieth of the collection, unless there is a `hint`.
   Where the columns are there already and the index would be read key by key, as one that covers the query is, a 128th is enough
+- `$bucket` in the same places, by a field, with boundaries that are numbers or dates
 - a sort with a `limit`, by one field, or by one and then another
 - `distinct`
 
@@ -53,7 +54,8 @@ While a query reads columns, writers to that collection wait for a few thousandt
 Threads can share the reading of the documents, so columns are left aside where they would not be faster:
 
 - `$group` with more groups than a sixteenth of the documents, or more than about 131,000, and with an expression that is neither simple arithmetic on doubles nor the sum or average of a `$dateDiff` in days or less, without a time zone, and gets that many different
-  values. Also when the results of its expressions take more than 16 MB, or it collects much with `$push`. KalkiDB may only notice on the way. It then
+  values. By a field with whole numbers that lie close together, such as the ids of customers, there may be a group for every other document, up to about 262,000,
+  if only sums, averages and counts are asked for. Also when the results of its expressions take more than 16 MB, or it collects much with `$push`. KalkiDB may only notice on the way. It then
   begins again with the documents, and does so from the start the next time.
 - Groups, counts, sorts and `distinct` with `$sampleRate`, `$rand` or `$where` in the filter, as each document has to be asked exactly once.
 - Groups, sorts and `distinct` by a field that has an array, or a value of another type than most, in any document. Filters still use its column. (Whole numbers may be among others and doubles.)
