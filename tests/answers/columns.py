@@ -33,7 +33,7 @@ SPAN = lambda: datetime.datetime(R.randrange(1975, 2030), R.randrange(1, 13), 2,
 KINDS = [INT, BIG, REAL, DATE, FAR, SPAN, TEXT, LONG, lambda: R.choice([INT, REAL])(), lambda: R.choice([INT, LONG])(), lambda: R.choice([REAL, WILD])(), lambda: R.choice([TEXT, INT, DATE, ODD, WILD])(), lambda: R.choice([1, 2, 3]), lambda: R.choice([INT, TEXT, lambda: None, lambda: None, lambda: None, MinKey, MaxKey, lambda: True])()]
 KINDS += [lambda: R.randrange(3000), lambda: Int64(10**12 + R.randrange(400))]  # whole numbers close together
 NAMES = ["a", "b", "c", "d", "o.x", "o.y", "p.q.r"]
-def fresh(): return {**{n: (R.choice(KINDS), R.choice([0, 0, 0, 0.02, 0.3])) for n in NAMES}, "lists": R.choice([0, 0.01, 0.01, 1])}
+def fresh(): return {**{n: (R.choice(KINDS), R.choice([0, 0, 0, 0.02, 0.3])) for n in NAMES}, "lists": R.choice([0, 0.01, 0.01, 1]), "l": R.choice([0, 1, 1, 1, 1.01]), "keep": R.random() < .4}
 def value(kind): return ODD() if R.random() < kind[1] / 2 else kind[0]()
 def doc(i, kinds):
     d = {"_id": i}
@@ -42,6 +42,10 @@ def doc(i, kinds):
         *up, last = n.split("."); at = d
         for u in up: at = at.setdefault(u, {})
         at[last] = value(k)
+    if kinds["l"]:  # lists of documents, some of which are none
+        n = R.choice([0, 1, 1, 2, 3, 5, 5, R.choice([1, 40])]); d["l"] = [{**({"x": value(kinds["a"])} if R.random() < .97 else {}), "y": value(kinds["b"]), "s": {"z": R.randrange(9)}} for _ in range(n)]
+        if R.random() < .1: del d["l"]
+        elif R.random() < kinds["l"] - 1: d["l"] = R.choice([None, 5, {"x": 1, "y": 2.5}, [{"x": 1}, 7], [[{"x": 1}]], [{"x": [1, 2]}], "s", [None]])
     if R.random() < kinds["lists"]: d["o"] = [{"x": value(kinds["o.x"])}] if kinds["lists"] == 1 else R.choice([1, None, [{"x": 1}, {"x": "a", "y": 2}], [], "s"])
     return d
 def leaf(kinds):
@@ -90,6 +94,9 @@ def index(c, k):
     try: return c.t.c.create_index([(f, 1) for f in k.split(",")])
     except OperationFailure as e:  # two arrays in one document
         if e.code != 171: raise
+def large(l):
+    """May its groups have gone to disk?"""
+    return len(l) > 100 or sum(map(len, l)) > 100000
 def alike(l):
     def plain(x):
         if isinstance(x, dict): return {k: plain(v) for k, v in x.items()}
@@ -107,13 +114,24 @@ def query(kinds):
         key = R.choice([lambda: None, F, F, F, ex, lambda: {"a": F(), "b": F()}, lambda: {"a": F()}])()
         g = R.choice([{"$group": {"_id": key, **{f"n{i}": acc() for i in range(R.randrange(5))}}}] * 6 + [{"$count": "n"}, {"$sortByCount": F()}, bands()])
         return ("aggregate", R.choice([[], [{"$match": f}]]) + [g] + R.choice([[], [], [{"$sort": {"_id": 1}}]]), {})
+    L = lambda: "$l." + R.choice(["x", "x", "y", "y", "s.z", "none"])
+    def unwound():
+        key = R.choice([lambda: None, L, L, L, lambda: {"a": L(), "b": L()}, lambda: {"$multiply": [L(), 2]}, lambda: {"$type": L()}, lambda: {"a": L(), "b": F()}, lambda: "$l"])()
+        a = lambda: {R.choice(["$sum", "$sum", "$avg", "$min", "$max", "$first", "$last", "$push"]): R.choice([L, L, lambda: 1, lambda: {"$multiply": [L(), L()]}, lambda: {"$add": [L(), 1.5]}])()}
+        return ("aggregate", R.choice([[], [], [{"$match": f}]]) + [{"$unwind": R.choice(["$l"] * 5 + [{"path": "$l", "preserveNullAndEmptyArrays": True}])}, {"$group": {"_id": key, **{f"n{i}": a() for i in range(R.randrange(4))}}}] + R.choice([[], [{"$sort": {"_id": 1}}]]), {})
+    def pairs():
+        """A $group whose groups the next one only counts."""
+        k = {"p": R.choice([F, ex, lambda: 1])(), "q": F(), **R.choice([{}, {}, {"r": ex()}])}
+        then = R.choice(["$_id.p", "$_id.p", "$_id.q", None, {"$type": "$_id.p"}, {"x": "$_id.p"}, "$_id", "$_id.p.x"])
+        return ("aggregate", R.choice([[], [], [{"$match": f}]]) + [{"$group": {"_id": k}}, {"$group": {"_id": then, **R.choice([{"n": {"$sum": 1}}, {"n": {"$sum": 1}}, {"n": {"$sum": Int64(3)}, "m": {"$count": {}}}, {}, {"n": {"$sum": 1.5}}, {"n": {"$first": 1}}])}}] + R.choice([[], [{"$sort": {"_id": 1}}]]), {})
     def top(): return ("aggregate", [{"$match": f}, {"$sort": sort()}] + R.choice([[], [{"$limit": R.randrange(1, 9)}]]) + R.choice([[], [{"$project": {"a": 1, "o": 1}}]]), {})
     return R.choice([lambda: ("find", f, None, R.choice([0, 0, 1, 5]), R.choice([0, 0, 3]))] * 2 + [lambda: ("find", f, sort(), R.choice([0, 1, 3, 10, 40]), R.choice([0, 0, 0, 4]))] * 3 + [lambda: ("count", f, R.choice([{}, {}, {}, {"limit": 5}, {"skip": 3}]))] * 3
-                    + [lambda: ("distinct", R.choice(NAMES + ["o"]), f)] * 2 + [group] * 6 + [top])()
+                    + [lambda: ("distinct", R.choice(NAMES + ["o"]), f)] * 2 + [group] * 6 + [unwound] * 3 + [pairs] * 2 + [top])()
 def write(cs, kinds, n, ids):
     r = R.random()
     if r < 0.4: ops = [pymongo.ReplaceOne({"_id": i}, doc(i, kinds), upsert=True) for i in (R.choice(ids) for _ in range(R.choice([1, 3, 30])))]
     elif r < 0.6: ops = [pymongo.UpdateMany({"a": R.choice([1, {"$gt": 3}, None])}, {"$set": {R.choice(NAMES[:4]): value(kinds[R.choice(NAMES)])}})]
+    elif r < 0.75 and kinds["keep"]: ops = [pymongo.UpdateMany({"_id": {"$in": R.sample(ids, min(len(ids), R.choice([1, 1, 20])))}, "l": {"$type": "array"}}, R.choice([{"$push": {"l": {"x": value(kinds["a"]), "s": {"z": 3}}}}, {"$pop": {"l": 1}}]))]
     elif r < 0.75: ops = [pymongo.DeleteMany({"_id": {"$in": R.sample(ids, min(len(ids), R.choice([1, 5, 60])))}})]
     elif r < 0.95: new = range(ids[-1] + 1, ids[-1] + 1 + R.choice([1, 20, 300])); ops = [pymongo.InsertOne(doc(i, kinds)) for i in new]; ids += new
     else: ops = [pymongo.UpdateMany({}, {"$inc": {"z": 1}})]
@@ -149,19 +167,19 @@ try:
             if R.random() < 0.02: n0 = R.choice(NAMES); kinds[n0] = (R.choice(KINDS), 0.1)
             q = by_index(R.choice(ixs)) if ixs and R.random() < 0.1 else query(kinds); s = R.getstate(); a = ask(cs[0], q); R.setstate(s); b = ask(cs[1], q); done += 1; failed += isinstance(a, tuple)
             # groups that go to disk come in another order
-            if q[0] == "aggregate" and type(a) == type(b) == list and len(a) > 100: a.sort(); b.sort()
+            if q[0] == "aggregate" and type(a) == type(b) == list and large(a): a.sort(); b.sort()
             # which index will do also depends on long values it once had, and a restart forgets these. An index has null for a missing
             # field and undefined for an empty array, so after restarts both have to read the documents
             if files and ixs and a != b and q[0] in ("aggregate", "distinct"):
                 hint = {"hint": {"$natural": 1}}; R.setstate(s); plain = (*q[:2], hint) if q[0] == "aggregate" else (*q, hint); a, b = ask(cs[0], plain), ask(cs[1], plain); beside += 1
-                if type(a) == type(b) == list and len(a) > 100: a.sort(); b.sort()
+                if type(a) == type(b) == list and large(a): a.sort(); b.sort()
             # sums follow the columns instead of an index that finds much of a collection, so they come as without the index
             # (with the same groups all the same, apart from the last digit of a sum, and which of two equal values stands for both)
             if a != b and ixs and q[0] == "aggregate":
                 assert alike(a) == alike(b), (q, n, ixs, alike(a), alike(b))
                 b = ask(cs[1], (*q[:2], {"hint": {"$natural": 1}})); beside += 1
                 if alike(a) != alike(b): continue  # an index with all the fields gives null where one is missing, a document does not
-            if type(a) == type(b) == list and len(a) > 100: a.sort(); b.sort()
+            if type(a) == type(b) == list and large(a): a.sort(); b.sort()
             if a != b:
                 show = lambda a: a if not isinstance(a, list) else [decode(x) for x in a]
                 raise AssertionError((q, n, ixs, *([len(a), len(b)] + [(x, y) for x, y in zip(show(a), show(b)) if repr(x) != repr(y)][:2] if type(a) == type(b) == list else (str(show(a))[:400], str(show(b))[:400]))))

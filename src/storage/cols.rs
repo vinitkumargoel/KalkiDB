@@ -431,8 +431,11 @@ enum Body {
     Hash(Vec<u32>),
 }
 struct Column {
+    /// For a field of the items of a list: the list's path, a zero byte and the path in an item. `segs` is only the latter.
     path: Path,
     rows: usize,
+    /// How many places it has values for: a row each, or for a list an item each.
+    slots: usize,
     /// Has it ever had all rows? Then queries use it, and it is not one in the making.
     made: bool,
     /// The thread that makes columns is at it, or will be. Queries do without meanwhile.
@@ -446,6 +449,17 @@ struct Column {
     used: AtomicU64,
 }
 impl Column {
+    fn new(p: &str) -> Column {
+        let path = match p.split_once('\0') {
+            Some((_, of)) => Path { s: p.into(), segs: Path::new(of).segs },
+            None => Path::new(p),
+        };
+        Column { path, rows: 0, slots: 0, made: false, wished: false, body: Body::Dict(Dict::new()), odd: 0, got: None, used: AtomicU64::new(seconds()) }
+    }
+    /// The list whose items it is about.
+    fn list(&self) -> Option<&str> {
+        self.path.s.split_once('\0').map(|p| p.0)
+    }
     /// Has places for `n` rows. When it has to grow, then for all `all` at once: for a moment both the old and the new list are there.
     fn room(&mut self, n: usize, all: usize) {
         fn grow<T: Clone>(v: &mut Vec<T>, n: usize, all: usize, none: T) {
@@ -489,11 +503,11 @@ impl Column {
     }
     /// Has it looked at this row?
     fn knows(&self, i: usize) -> bool {
-        i < self.rows || self.had(i)
+        i < self.slots || self.had(i)
     }
     /// The document of a row that it had early is another one now.
     fn forget(&mut self, i: usize) {
-        if i >= self.rows && self.had(i) {
+        if i >= self.slots && self.had(i) {
             self.odd -= self.is_odd(i) as usize;
             self.got.as_mut().unwrap()[i / 64] &= !(1 << (i % 64));
         }
@@ -526,7 +540,7 @@ impl Column {
     /// Rows that it has room for, or only those that it has looked at when it does so in order.
     fn span(&self) -> usize {
         match &self.body {
-            _ if self.got.is_none() => self.rows,
+            _ if self.got.is_none() => self.slots,
             Body::Dict(d) => d.codes.len(),
             Body::Num(n) => n.vals.len(),
             Body::Hash(h) => h.len(),
@@ -578,6 +592,32 @@ impl Column {
         }
         self.odd += self.is_odd(i) as usize;
         anew
+    }
+    /// Keeps only these places, in this order. Those it has not come to yet are empty.
+    fn gather(&mut self, from: &[u32]) {
+        fn of<T: Clone>(v: &mut Vec<T>, from: &[u32], none: T) {
+            let mut n = Vec::with_capacity((from.len() + from.len() / 8).next_multiple_of(WORD));
+            n.extend(from.iter().map(|i| v.get(*i as usize).unwrap_or(&none).clone()));
+            n.resize(from.len().next_multiple_of(WORD), none);
+            *v = n;
+        }
+        self.slots = from.iter().rposition(|i| (*i as usize) < self.slots).map_or(0, |i| i + 1);
+        match &mut self.body {
+            Body::Dict(d) => of(&mut d.codes, from, ABSENT),
+            Body::Num(n) => {
+                of(&mut n.vals, from, 0);
+                if let Some(t) = &mut n.tags {
+                    of(t, from, PLAIN);
+                }
+                // each value may be in any zone now
+                let less = |a: u64, b: u64, d: bool| if d { f64::from_bits(a) < f64::from_bits(b) } else { (a as i64) < b as i64 };
+                let d = n.is_double();
+                let all = n.zones.iter().fold(if d { EMPTY_F } else { EMPTY_I }, |a, z| (if less(z.0, a.0, d) { z.0 } else { a.0 }, if less(a.1, z.1, d) { z.1 } else { a.1 }));
+                n.zones = vec![all; from.len().div_ceil(ZONE)];
+            }
+            Body::Hash(h) => of(h, from, NO_ROW),
+        }
+        self.odd = (0..self.slots).filter(|i| self.is_odd(*i)).count();
     }
     /// Are nearly all of the different values numbers, or nearly all dates?
     fn numbers(&self) -> bool {
@@ -641,12 +681,134 @@ impl Column {
     }
 }
 
+/// Where the items of a list are in the columns of its fields. They lie one after another as the documents do, until a list grows:
+/// then it gets new places at the end.
+struct List {
+    path: Path,
+    rows: usize,
+    first: Vec<u32>,
+    len: Vec<u16>,
+    /// How many places were given away, and how many of them are in use.
+    next: usize,
+    live: usize,
+    /// Rows of which only the document can tell, for something in the list is no document, or there is an array on the way to it.
+    odd: usize,
+    /// No list has moved, so that the places of a row follow those of the row before it.
+    neat: bool,
+    /// Rows that have changed since. They are looked at when a query wants the list, so that other queries need not wait for that, and
+    /// a row that changes again and again is looked at once. `bits`: is a row in it?
+    late: Vec<u32>,
+    bits: Vec<u64>,
+}
+/// The length of such a list.
+const UNKNOWN: u16 = u16::MAX;
+/// The items that $unwind makes of what a document has at a path. None: some are no documents, or it is hard to tell.
+fn items<'a>(doc: &'a [u8], segs: &[Box<[u8]>], out: &mut Vec<&'a [u8]>) -> bool {
+    out.clear();
+    match fetch(doc, segs) {
+        Got::Here(e) if e.t == ARRAY => {
+            for x in iter(e.v) {
+                if x.t != DOC || out.len() + 1 == UNKNOWN as usize {
+                    return false;
+                }
+                out.push(x.v);
+            }
+        }
+        Got::Here(e) if e.t == DOC => out.push(e.v),
+        Got::Here(e) if e.t == MISSING || e.is_nullish() => {}
+        _ => return false,
+    }
+    true
+}
+impl List {
+    fn new(path: &str) -> List {
+        List { path: Path::new(path), rows: 0, first: vec![], len: vec![], next: 0, live: 0, odd: 0, neat: true, late: vec![], bits: vec![] }
+    }
+    fn at(&self, i: usize) -> std::ops::Range<usize> {
+        let n = if self.len[i] == UNKNOWN { 0 } else { self.len[i] as usize };
+        self.first[i] as usize..self.first[i] as usize + n
+    }
+    /// Notes how many items a row has, None if that can't be told, and gives the places it had.
+    fn put(&mut self, i: usize, n: Option<usize>) -> std::ops::Range<usize> {
+        let new = i == self.rows;
+        if new {
+            self.first.push(self.next as u32);
+            self.len.push(0);
+            self.rows += 1;
+        }
+        let had = self.at(i);
+        self.odd -= (self.len[i] == UNKNOWN) as usize;
+        self.odd += n.is_none() as usize;
+        let len = n.unwrap_or(0);
+        if len > had.len() {
+            self.neat &= new;
+            self.first[i] = self.next as u32;
+            self.next += len;
+        } else {
+            self.neat &= len == had.len();
+        }
+        self.live = self.live + len - had.len();
+        self.len[i] = n.map_or(UNKNOWN, |n| n as u16);
+        had
+    }
+    /// About how many places it needs for so many rows.
+    fn guess(&self, all: usize) -> usize {
+        if self.rows < STEP.min(all) { all.saturating_mul(4) } else { (self.next as u128 * all as u128 / self.rows.max(1) as u128) as usize / 32 * 33 + WORD }
+    }
+    fn size(&self) -> usize {
+        (self.first.capacity() + self.late.capacity()) * 4 + self.len.capacity() * 2 + self.bits.capacity() * 8
+    }
+    fn is_in(&self, paths: &[&str]) -> bool {
+        paths.iter().any(|p| p.split_once('\0').is_some_and(|p| p.0 == self.path.s))
+    }
+    fn later(&mut self, i: usize) {
+        if self.bits.len() <= i / 64 {
+            self.bits.resize(self.rows.div_ceil(64), 0);
+        }
+        if self.bits[i / 64] >> (i % 64) & 1 == 0 {
+            self.bits[i / 64] |= 1 << (i % 64);
+            self.late.push(i as u32);
+        }
+    }
+    /// A document has changed, and so may its list have.
+    fn anew<'a>(&mut self, i: usize, doc: Option<&'a [u8]>, cols: &mut [Column], all: usize, list: &mut Vec<&'a [u8]>) {
+        let known = doc.is_none_or(|d| items(d, &self.path.segs, list));
+        if doc.is_none() || !known {
+            list.clear();
+        }
+        let had = self.put(i, known.then_some(list.len()));
+        let mut of: Vec<_> = cols.iter_mut().filter(|c| i < c.rows && c.list() == Some(&self.path.s)).collect();
+        put_items(self, i, had, list, &mut of, all);
+    }
+}
+/// Puts what the items of a row have into the columns of their fields.
+fn put_items(l: &List, i: usize, had: std::ops::Range<usize>, items: &[&[u8]], cols: &mut [&mut Column], all: usize) {
+    let to = l.at(i);
+    for c in cols {
+        let end = c.slots;
+        for k in had.clone().filter(|k| !to.contains(k) && *k < end) {
+            c.take(k, None);
+        }
+        if to.is_empty() {
+            continue;
+        }
+        // (the first few tell how many there will be)
+        c.room(to.end, if l.rows < STEP { to.end * 2 } else { l.guess(all) });
+        for (k, d) in to.clone().zip(items) {
+            c.put(k, Some(d));
+            c.slots = c.slots.max(k + 1);
+        }
+    }
+}
+
 /// How many documents were read for a field that has no column, and until when it gets none.
 #[derive(Default)]
 struct Heat(usize, u64);
 #[derive(Default)]
 pub struct Store {
     cols: Vec<Column>,
+    /// Those that have columns for fields of their items.
+    lists: Vec<List>,
     /// Rows that have a document, and how many rows have been looked at.
     live: Vec<u64>,
     rows: usize,
@@ -690,7 +852,7 @@ fn seed(c: &Coll, log: &Log, names: &[&str], run: &mut Run) -> Res<()> {
         s.extend(&d);
         let n = s.rows;
         let mut new: Vec<String> = vec![];
-        for col in s.cols.iter_mut().filter(|c| names.contains(&&*c.path.s) && c.rows == 0 && !c.made) {
+        for col in s.cols.iter_mut().filter(|c| names.contains(&&*c.path.s) && c.list().is_none() && c.rows == 0 && !c.made) {
             col.room(n, n);
             col.got = Some(vec![0; n.div_ceil(64)]);
             new.push(col.path.s.clone());
@@ -737,12 +899,14 @@ impl Store {
         self.col(path).filter(|i| self.cols[*i].rows == self.rows)
     }
     fn tally(&mut self) {
-        let n = self.cols.iter().map(Column::size).sum::<usize>() + self.live.capacity() * 8;
+        let Store { cols, lists, .. } = self;
+        lists.retain(|l| cols.iter().any(|c| c.list() == Some(&l.path.s)));
+        let n = self.cols.iter().map(Column::size).sum::<usize>() + self.lists.iter().map(List::size).sum::<usize>() + self.live.capacity() * 8;
         USED.fetch_add(n, Relaxed);
         USED.fetch_sub(std::mem::replace(&mut self.held, n), Relaxed);
     }
     fn clear(&mut self) {
-        (self.cols, self.live, self.rows) = (vec![], vec![], 0);
+        (self.cols, self.lists, self.live, self.rows) = (vec![], vec![], vec![], 0);
         self.tally();
     }
     fn has(&self, i: usize) -> bool {
@@ -751,12 +915,16 @@ impl Store {
     /// Has it seen all there is, for these fields?
     fn fresh(&self, d: &Data, paths: &[&str]) -> bool {
         let n = d.ids.len();
-        d.ids.plain() && d.ids.marks.upto.load(Relaxed) as usize >= n && n > 0 && self.rows == n && !d.ids.marks.any() && paths.iter().all(|p| self.col(p).is_none_or(|i| self.cols[i].rows == n))
+        d.ids.plain() && d.ids.marks.upto.load(Relaxed) as usize >= n && n > 0 && self.rows == n && !d.ids.marks.any() && paths.iter().all(|p| self.col(p).is_none_or(|i| self.cols[i].rows == n)) && self.late(paths) == 0
+    }
+    /// Rows of the lists of these fields that have changed since it looked at them.
+    fn late(&self, paths: &[&str]) -> usize {
+        self.lists.iter().filter(|l| l.is_in(paths)).map(|l| l.late.len()).sum()
     }
     /// How many documents it would have to look at to have seen all there is, for these fields.
     fn behind(&self, d: &Data, paths: &[&str]) -> usize {
         let n = d.ids.len();
-        self.cols.iter().filter(|c| paths.contains(&&*c.path.s)).map(|c| n - c.rows.min(n)).max().unwrap_or(0) + d.ids.marks.changed.lock().unwrap().list.len()
+        self.cols.iter().filter(|c| paths.contains(&&*c.path.s)).map(|c| n - c.rows.min(n)).max().unwrap_or(0) + self.late(paths) + d.ids.marks.changed.lock().unwrap().list.len()
     }
     /// Were the marks lost, or the collection emptied?
     fn lost(&self, d: &Data) -> bool {
@@ -779,6 +947,30 @@ impl Store {
         }
         ids.marks.upto.store(self.rows as u32, Relaxed);
     }
+    /// How many places a column needs for so many rows.
+    fn places(&self, c: &Column, rows: usize) -> usize {
+        match c.list() {
+            Some(p) => self.lists.iter().find(|l| l.path.s == p).map_or(rows.saturating_mul(4), |l| l.guess(rows)),
+            None => rows,
+        }
+    }
+    /// Lists that moved have left places behind. When they are too many all move together again.
+    fn tidy(&mut self) {
+        let Store { lists, cols, .. } = self;
+        for l in lists.iter_mut().filter(|l| l.next > l.live + l.live / 2 + STEP) {
+            let was: Vec<_> = (0..l.rows).map(|i| l.at(i)).collect();
+            l.next = 0;
+            for (i, w) in was.iter().enumerate() {
+                l.first[i] = l.next as u32;
+                l.next += w.len();
+            }
+            l.neat = true;
+            let from: Vec<u32> = was.into_iter().flat_map(|w| w.start as u32..w.end as u32).collect();
+            for c in cols.iter_mut().filter(|c| c.list() == Some(&l.path.s)) {
+                c.gather(&from);
+            }
+        }
+    }
     /// Looks at up to `most` documents that have changed, or are new to the columns of these fields. False: there are more.
     fn follow(&mut self, d: &Data, log: &Log, paths: &[&str], mut most: usize) -> bool {
         if self.lost(d) {
@@ -786,7 +978,7 @@ impl Store {
         }
         let ids = &d.ids;
         // A server that may have no more memory ends when it asks for some, but it can do without columns. What else goes on needs a part.
-        let wants = self.cols.iter().filter(|c| paths.contains(&&*c.path.s) || c.rows > 0).map(|c| c.wants(ids.len())).sum::<usize>();
+        let wants = self.cols.iter().filter(|c| paths.contains(&&*c.path.s) || c.rows > 0).map(|c| c.wants(self.places(c, ids.len()))).sum::<usize>();
         if wants > 0 && Vec::<u8>::new().try_reserve_exact(wants.saturating_add((work::machine() / 8).clamp(16 << 20, 1 << 30) as usize)).is_err() {
             FULL.store(seconds(), Relaxed);
             for c in self.cols.drain(..) {
@@ -796,6 +988,12 @@ impl Store {
             self.tally();
             return false;
         }
+        for p in self.cols.iter().filter_map(Column::list) {
+            if !self.lists.iter().any(|l| l.path.s == p) {
+                self.lists.push(List::new(p));
+            }
+        }
+        let mut list = vec![];
         let mut c = ids.marks.changed.lock().unwrap();
         while let Some(rid) = c.list.pop() {
             c.bits[rid as usize / 64] &= !(1 << (rid % 64));
@@ -808,8 +1006,11 @@ impl Store {
                 log.soon(o);
             }
             let doc = off.map(|o| d.at(log, rid, o));
-            for col in self.cols.iter_mut() {
+            for col in self.cols.iter_mut().filter(|c| c.list().is_none()) {
                 if i < col.rows { _ = col.put(i, doc) } else { col.forget(i) }
+            }
+            for l in self.lists.iter_mut().filter(|l| i < l.rows) {
+                if l.is_in(paths) { l.anew(i, doc, &mut self.cols, ids.len(), &mut list) } else { l.later(i) }
             }
             most -= 1;
             if most == 0 {
@@ -820,6 +1021,21 @@ impl Store {
             c.bits = vec![];
         }
         drop(c);
+        for l in self.lists.iter_mut().filter(|l| l.is_in(paths)) {
+            while let Some(rid) = l.late.pop() {
+                l.bits[rid as usize / 64] &= !(1 << (rid % 64));
+                if let Some(o) = l.late.len().checked_sub(8).and_then(|k| ids.off(l.late[k])) {
+                    log.soon(o);
+                }
+                l.anew(rid as usize, ids.off(rid).map(|o| d.at(log, rid, o)), &mut self.cols, ids.len(), &mut list);
+                most -= 1;
+                if most == 0 {
+                    return false;
+                }
+            }
+            (l.late, l.bits) = (vec![], vec![]);
+        }
+        self.tidy();
         let n = ids.len();
         self.extend(d);
         // those that are the farthest behind first
@@ -834,12 +1050,18 @@ impl Store {
             ids.offs(from, false, &mut offs[..k]);
             // fields of the document itself are found together, and the others one by one
             let (mut flat, mut deep): (Vec<&mut Column>, Vec<&mut Column>) = (vec![], vec![]);
+            let mut lists: Vec<(&mut List, Vec<&mut Column>)> = self.lists.iter_mut().map(|l| (l, vec![])).collect();
             for c in self.cols.iter_mut().filter(|c| wanted(c) && c.rows == from) {
+                if let Some(i) = c.list().and_then(|p| lists.iter().position(|l| l.0.path.s == p)) {
+                    lists[i].1.push(c);
+                    continue;
+                }
                 if c.path.segs.len() == 1 && flat.len() < Names::MOST { flat.push(c) } else { deep.push(c) }
             }
             let names: Vec<Box<[u8]>> = flat.iter().map(|c| c.path.segs[0].clone()).collect();
             let names = Names::new(names.iter().map(|n| &n[..]));
             let mut found = vec![El::MISSING; flat.len()];
+            let listed = lists.iter().any(|l| !l.1.is_empty());
             let seeded = flat.iter().chain(&deep).any(|c| c.got.is_some());
             flat.iter_mut().chain(&mut deep).for_each(|c| c.room(from + k, n));
             for (j, &o) in offs[..k].iter().enumerate() {
@@ -848,7 +1070,7 @@ impl Store {
                 }
                 let i = from + j;
                 // those that all columns have already need not be read
-                let doc = (o != 0 && flat.iter().chain(&deep).any(|c| !c.had(i))).then(|| d.at(log, ids.at(i as i64), o));
+                let doc = (o != 0 && (listed || flat.iter().chain(&deep).any(|c| !c.had(i)))).then(|| d.at(log, ids.at(i as i64), o));
                 if let Some(d) = doc
                     && flat.iter().any(|c| !c.had(i))
                 {
@@ -859,12 +1081,25 @@ impl Store {
                         c.take(i, doc.map(|_| Got::Here(*e)));
                     }
                     c.rows += 1;
+                    c.slots = c.rows;
                 }
                 for c in &mut deep {
                     if !c.had(i) {
                         c.put(i, doc);
                     }
                     c.rows += 1;
+                    c.slots = c.rows;
+                }
+                for (l, of) in lists.iter_mut().filter(|l| !l.1.is_empty()) {
+                    let known = doc.is_none_or(|d| items(d, &l.path.segs, &mut list));
+                    if doc.is_none() || !known {
+                        list.clear();
+                    }
+                    if l.rows == from + j {
+                        l.put(from + j, known.then_some(list.len()));
+                    }
+                    put_items(l, from + j, 0..0, &list, of, n);
+                    of.iter_mut().for_each(|c| c.rows += 1);
                 }
             }
             most -= k;
@@ -876,7 +1111,8 @@ impl Store {
     }
     /// Drops columns that can't tell most of their rows, as when a field lies inside arrays: to ask them first only takes time.
     fn give_up(&mut self) {
-        let vain: Vec<String> = self.cols.iter().filter(|c| c.rows >= 4 * STEP && c.odd > c.rows / 2).map(|c| c.path.s.clone()).collect();
+        let odd = |c: &Column| c.list().is_some_and(|p| self.lists.iter().any(|l| l.path.s == p && l.odd > c.rows / 2));
+        let vain: Vec<String> = self.cols.iter().filter(|c| c.rows >= 4 * STEP && (c.odd > c.slots / 2 || odd(c))).map(|c| c.path.s.clone()).collect();
         for p in vain {
             self.cols.retain(|c| c.path.s != p);
             *self.heat.entry(p).or_default() = Heat(0, seconds() + IDLE);
@@ -1207,6 +1443,9 @@ pub fn off() -> bool {
 }
 /// Can these paths have columns? Names that are numbers may be places in arrays.
 fn plain(p: &str) -> bool {
+    if let Some((list, of)) = p.split_once('\0') {
+        return plain(list) && plain(of);
+    }
     !p.is_empty() && !p.starts_with(['$', '\0']) && p.split('.').all(|s| !s.is_empty() && crate::language::query::seg_index(s.as_bytes()).is_none())
 }
 /// Does it ask nothing of any field that could have a column?
@@ -1341,7 +1580,7 @@ pub fn prepare(c: &Arc<Coll>, db: &Db, paths: &[String], values: usize, reads: R
         // while it reads. And if fields are kept in files of their own, it need not read the documents at all.
         let kept = wide && kept(c, &d, &db.log, &names);
         let cold = kept || db.log.is_wide() && away(&d, &db.log);
-        let need = n * 3 * names.iter().filter(|p| s.col(p).is_none()).count();
+        let need = n * 3 * names.iter().filter(|p| s.col(p).is_none()).map(|p| if p.contains('\0') { 4 } else { 1 }).sum::<usize>();
         for p in &names {
             if s.col(p).is_some() {
                 continue;
@@ -1370,7 +1609,7 @@ pub fn prepare(c: &Arc<Coll>, db: &Db, paths: &[String], values: usize, reads: R
             for p in &names {
                 if s.col(p).is_none() {
                     s.heat.remove(*p);
-                    s.cols.push(Column { path: Path::new(p), rows: 0, made: false, wished: false, body: Body::Dict(Dict::new()), odd: 0, got: None, used: AtomicU64::new(now) });
+                    s.cols.push(Column::new(p));
                 }
             }
         }
@@ -2267,9 +2506,45 @@ impl<'a> Field<'a> {
         if let Body::Num(n) = &self.0.body { (n.vals[i], n.tag(i)) } else { (0, 0) }
     }
 }
+/// The name of a column for a field that the items of a list have. `path` is that after an $unwind. None: it is not in the items.
+pub fn in_list(list: &str, path: &str) -> Option<String> {
+    path.strip_prefix(list)?.strip_prefix('.').map(|of| format!("{list}\0{of}"))
+}
+/// The documents of a collection, or the items of a list that they have, as $unwind gives them.
+#[derive(Clone, Copy)]
+pub struct Table<'a>(&'a Store, Option<&'a List>);
+impl<'a> Table<'a> {
+    pub fn field(&self, path: &str) -> Option<Field<'a>> {
+        match self.1 {
+            Some(l) => self.0.field(&in_list(&l.path.s, path)?),
+            None => self.0.field(path),
+        }
+    }
+    pub fn rows(&self) -> usize {
+        self.1.map_or(self.0.rows, |l| l.live)
+    }
+    /// The places of all items that so many rows from one on have, if they lie side by side.
+    pub fn span(&self, from: usize, n: usize) -> Option<(usize, usize)> {
+        let l = self.1.filter(|l| l.neat && n > 0)?;
+        let (a, b) = (l.first[from] as usize, l.at(from + n - 1).end);
+        Some((a, b - a))
+    }
+    /// The places of a row's items.
+    pub fn items(&self, row: usize) -> std::ops::Range<u32> {
+        let at = self.1.map_or(0..0, |l| l.at(row));
+        at.start as u32..at.end as u32
+    }
+}
 impl Store {
     pub fn field(&self, path: &str) -> Option<Field<'_>> {
         self.ready(path).map(|i| &self.cols[i]).filter(|c| c.tells()).map(Field)
+    }
+    pub fn all(&self) -> Table<'_> {
+        Table(self, None)
+    }
+    /// None: for some documents it can't tell what the list has.
+    pub fn unwound(&self, list: &str) -> Option<Table<'_>> {
+        self.lists.iter().find(|l| l.path.s == list && l.odd == 0 && l.late.is_empty() && l.rows == self.rows).map(|l| Table(self, Some(l)))
     }
     pub fn rows(&self) -> usize {
         self.rows
@@ -2390,7 +2665,7 @@ mod tests {
             |r| V::array(vec![V::f64(r)]),
         ];
         for round in 0..60 {
-            let mut c = Column { path: Path::new("a"), rows: 0, made: false, wished: false, body: Body::Dict(Dict::new()), odd: 0, got: None, used: AtomicU64::new(0) };
+            let mut c = Column::new("a");
             let (n, own, other) = ((random() * 9000.0) as usize + 1, kinds[round % 8], kinds[(random() * 8.0) as usize]);
             let mut rows: Vec<Option<Vec<u8>>> = vec![];
             for i in 0..n + n / 2 {
@@ -2409,6 +2684,7 @@ mod tests {
                 c.put(row, doc.as_deref());
                 if i < n {
                     c.rows += 1;
+                    c.slots = c.rows;
                     rows.push(doc);
                 } else {
                     rows[row] = doc;
