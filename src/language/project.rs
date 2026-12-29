@@ -1,9 +1,10 @@
 //! Projections: find's, $project, $addFields and $unset.
+use crate::types::show;
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::language::expr::{self, Ctx, Ex};
 use crate::pipeline::optimize::meet;
-use crate::language::query::{self, M, key_str};
+use crate::language::query::{self, M};
 use crate::base::work;
 use std::collections::HashMap;
 
@@ -78,14 +79,14 @@ fn added<'a>(d: &'a [u8], pre: &str, whole: &El, out: &mut Vec<(String, El<'a>)>
         let k = key_str(e.key)?;
         let nested = !pre.is_empty();
         if nested && k.contains('.') {
-            return err(40183, format!("cannot use dotted field name '{k}' in a sub object: {}", expr::json(&El { key: b"", ..*whole })));
+            return err(40183, format!("cannot use dotted field name '{k}' in a sub object: {}", show::json(&El { key: b"", ..*whole })));
         }
         let p = format!("{pre}{k}");
         names(&p)?;
         let fields = if e.t == DOC { iter(e.v).count() } else { 0 };
         let computes = fields > 0 && iter(e.v).any(|x| x.key.starts_with(b"$"));
         if computes && fields > 1 {
-            let of = |e: &El| expr::json(&El { key: b"", ..*e });
+            let of = |e: &El| show::json(&El { key: b"", ..*e });
             return err(40181, format!("an expression specification must contain exactly one field, the name of the expression. Found {fields} fields in {}, while parsing object {}", of(&e), of(whole)));
         }
         if fields > 0 && !computes {
@@ -94,7 +95,7 @@ fn added<'a>(d: &'a [u8], pre: &str, whole: &El, out: &mut Vec<(String, El<'a>)>
         }
         work::spend(1 + out.len() / 8)?;
         if let Some((q, _)) = out.iter().find(|(q, _)| meet(&p, q)) {
-            let whole = expr::json(&El { key: b"", ..*whole });
+            let whole = show::json(&El { key: b"", ..*whole });
             return err(40176, format!("specification contains two conflicting paths. Cannot specify both '{p}' and '{q}': {whole}"));
         }
         out.push((p, e));
@@ -122,7 +123,7 @@ pub fn names(path: &str) -> Res<()> {
         return err(40353, "FieldPath must not end with a '.'.");
     }
     if path.len() > 400 && path.split('.').count() > 200 {
-        return err(15, "FieldPath is too long");
+        return err(OVERFLOW, "FieldPath is too long");
     }
     match path.split('.').find(|s| s.is_empty() || expr::bad_dollar(s) || s.contains('\0')) {
         Some("") => err(15998, format!("{USE} be empty strings.")),
@@ -168,7 +169,7 @@ impl Spec {
                 DOC => self.rule(&e, k, &p)?,
                 BOOL => self.plain(&e, k, &p)?,
                 _ if e.is_num() => self.plain(&e, k, &p)?,
-                _ if self.excluding => return err(31310, format!("Cannot use an expression {k}: {} in an exclusion projection", expr::json(&e))),
+                _ if self.excluding => return err(31310, format!("Cannot use an expression {k}: {} in an exclusion projection", show::json(&e))),
                 _ => {
                     self.including = true;
                     self.put(k, &p, Child::Expr(expr::parse(&e)?))?;
@@ -279,7 +280,7 @@ impl Spec {
             return self.put(k, p, Child::Elem(query::elem_shown(&f)?));
         }
         if f.key == b"$elemMatch" {
-            return err(168, "Cannot use $elemMatch in this context");
+            return err(INVALID_PIPELINE_OPERATOR, "Cannot use $elemMatch in this context");
         }
         let name = key_str(f.key)?;
         if name == "$meta" {
@@ -289,7 +290,7 @@ impl Spec {
         } else {
             self.including = true;
         }
-        let x = expr::parse(e).or_else(|e| if e.code == 168 && e.msg == format!("Unrecognized expression '{name}'") { err(31325, format!("Unknown expression {name}")) } else { Err(e) })?;
+        let x = expr::parse(e).or_else(|e| if e.code == INVALID_PIPELINE_OPERATOR && e.msg == format!("Unrecognized expression '{name}'") { err(31325, format!("Unknown expression {name}")) } else { Err(e) })?;
         self.put(k, p, Child::Expr(x))
     }
     fn slice(&mut self, e: &El, f: &El, k: &str, p: &str) -> Res<()> {
@@ -329,7 +330,7 @@ impl Spec {
                 code,
                 format!(
                     "Invalid $slice syntax. The given syntax {} did not match the find() syntax because :: {why} :: The given syntax did not match the expression $slice syntax. :: caused by :: {m}",
-                    expr::json(&El { key: b"", ..*e })
+                    show::json(&El { key: b"", ..*e })
                 ),
             )
         };
@@ -417,7 +418,7 @@ impl Proj {
         let from = o.len();
         self.node(&self.n, doc, &Ctx::new(doc), at, o)?;
         if runs_deep(&o[from..]) {
-            return err(15, "cannot convert document to BSON because it exceeds the limit of 200 levels of nesting");
+            return err(OVERFLOW, "cannot convert document to BSON because it exceeds the limit of 200 levels of nesting");
         }
         work::check().map(|_| true)
     }
@@ -814,7 +815,7 @@ mod tests {
     use super::*;
     /// What a projection costs, in units of work.
     fn cost(rule: (&str, i32), doc: &[u8]) -> i64 {
-        let p = Proj::parse(&crate::storage::oplog::doc(|o| o.i32(rule.0, rule.1)), true).unwrap();
+        let p = Proj::parse(&crate::types::bson::doc(|o| o.i32(rule.0, rule.1)), true).unwrap();
         work::begin(false, None, vec![]);
         p.apply(doc, &M::True, &mut vec![]).unwrap();
         work::done()
@@ -823,7 +824,7 @@ mod tests {
     fn a_nested_field_costs_no_more_for_what_stands_beside_it() {
         let nested = |size: usize| {
             let level = |below: Option<&[u8]>| {
-                crate::storage::oplog::doc(|o| {
+                crate::types::bson::doc(|o| {
                     o.str("text", &"x".repeat(size));
                     o.i32("v", 1);
                     if let Some(d) = below {
@@ -845,9 +846,9 @@ mod tests {
     #[test]
     fn what_a_nested_field_is_looked_for_in_counts() {
         const N: usize = 200_000;
-        let numbers = crate::storage::oplog::doc(|o| (0..N).for_each(|i| o.i32(&i.to_string(), 1)));
-        let items = crate::storage::oplog::doc(|o| (0..N).for_each(|i| o.doc(&i.to_string(), &crate::storage::oplog::doc(|o| o.i32("x", 1)))));
-        let under = |t: u8, v: &[u8]| crate::storage::oplog::doc(|o| o.raw(t, b"a", v));
+        let numbers = crate::types::bson::doc(|o| (0..N).for_each(|i| o.i32(&i.to_string(), 1)));
+        let items = crate::types::bson::doc(|o| (0..N).for_each(|i| o.doc(&i.to_string(), &crate::types::bson::doc(|o| o.i32("x", 1)))));
+        let under = |t: u8, v: &[u8]| crate::types::bson::doc(|o| o.raw(t, b"a", v));
         for d in [under(DOC, &numbers), under(ARRAY, &numbers), under(ARRAY, &items)] {
             let n = cost(("a.y", 1), &d);
             assert!(n >= d.len() as i64 / 256, "{n} of {}", d.len());
@@ -855,10 +856,10 @@ mod tests {
     }
     #[test]
     fn a_field_that_is_there_twice_hides_no_other() {
-        let of = |names: &[&str]| crate::storage::oplog::doc(|o| names.iter().enumerate().for_each(|(i, n)| o.i32(n, i as i32)));
+        let of = |names: &[&str]| crate::types::bson::doc(|o| names.iter().enumerate().for_each(|(i, n)| o.i32(n, i as i32)));
         let kept = |rules: &[&str], names: &[&str]| {
             let mut o = vec![];
-            Proj::parse(&crate::storage::oplog::doc(|o| rules.iter().for_each(|n| o.i32(n, 1))), true).unwrap().apply(&of(names), &M::True, &mut o).unwrap();
+            Proj::parse(&crate::types::bson::doc(|o| rules.iter().for_each(|n| o.i32(n, 1))), true).unwrap().apply(&of(names), &M::True, &mut o).unwrap();
             iter(&o).map(|e| key_str(e.key).unwrap().to_string()).collect::<Vec<_>>().join(" ")
         };
         assert_eq!(kept(&["a", "g"], &["_id", "a", "a", "g", "x"]), "_id a a g");

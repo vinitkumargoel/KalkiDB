@@ -1,6 +1,7 @@
 //! Time zones, from the system's zoneinfo files, which its updates keep new. Small systems and containers have none, and some lack the
 //! older names: for these the program carries zones of its own (tools/zones.py).
-use crate::types::date::{civil, days};
+use crate::base::clock::civil;
+use crate::types::date::days;
 use crate::base::err::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -192,7 +193,7 @@ static KNOWN: Mutex<Vec<(String, Zone)>> = Mutex::new(vec![]);
 /// See embed::renew.
 #[cfg(feature = "embed")]
 pub fn forked() {
-    crate::embedded::embed::renew(&KNOWN, vec![]);
+    crate::base::fork::renew(&KNOWN, vec![]);
 }
 impl Zone {
     /// A zone by its name, or by its offset such as +05:30.

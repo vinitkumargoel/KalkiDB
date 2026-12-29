@@ -1,9 +1,11 @@
 //! What the server counts, and serverStatus.
+use crate::base::events::{self, Event, note, note_kind};
+use crate::commands::auth::WAYS;
 use crate::commands::admin;
 use crate::types::bson::*;
 use crate::commands::cmd::{Cx, Server};
 use crate::base::err::*;
-use crate::engine::exec::now_ms;
+use crate::base::clock::now_ms;
 use crate::commands::rights::On;
 use crate::commands::server;
 use crate::base::sys;
@@ -90,54 +92,13 @@ impl Stats {
     }
 }
 
-/// Rare events, counted for all threads together.
-#[derive(Clone, Copy)]
-pub enum Event {
-    TtlPass,
-    /// A turn for each rule that has something left to delete.
-    TtlRound,
-    TtlDeleted,
-    CursorTimeout,
-    Duplicate,
-    DefaultTimeout,
-    Conflict,
-    /// A command that ended because its client had left.
-    Left,
-    TtlTime,
-    TtlKeysDeleted,
-    TtlKeysSeen,
-    TtlDocsSeen,
-    /// Index builds, those that met a duplicate, and the keys sorted for them.
-    Build,
-    BuildFailed,
-    KeysSorted,
-    BytesSorted,
-    /// Looks for transactions that took too long, and those ended for it.
-    TxnPass,
-    TxnExpired,
-    /// Cursors that ended after more than one batch.
-    LongCursor,
-    /// Reads that took the default the administrator set, outside of transactions and inside.
-    ReadDefault,
-    TxnReadDefault,
-    /// Seven more: cursors by how long they were open.
-    CursorLife,
-    MechsAsked,
-    /// Six for each way to sign in, X509 first: speculative ones and others, each with all, then those that succeeded.
-    SignIn = Event::CursorLife as isize + 7,
-    /// Two for each command of CHANGERS: updates given as a pipeline, and those with arrayFilters.
-    Updates = Event::SignIn as isize + 12,
-    UnknownCommand = Event::Updates as isize + 6,
-    Events,
-}
-static EVENTS: [AtomicU64; Event::Events as usize] = [const { AtomicU64::new(0) }; Event::Events as usize];
 /// The commands with updates.
 const CHANGERS: [&str; 3] = ["update", "findAndModify", "bulkWrite"];
 /// Notes an update of a command by its kind.
 pub fn note_update(command: &str, pipeline: bool, filters: bool) {
     let i = CHANGERS.iter().position(|c| c.eq_ignore_ascii_case(command)).unwrap_or(0);
     for (k, _) in [pipeline, filters].iter().enumerate().filter(|x| *x.1) {
-        EVENTS[Event::Updates as usize + 2 * i + k].fetch_add(1, Relaxed);
+        note_kind(Event::Updates, 2 * i + k, 1);
     }
 }
 /// How long cursors were open: up to how many seconds, and the name of the counter.
@@ -152,7 +113,7 @@ const LIVES: [(u64, &str); 7] = [
 ];
 pub fn cursor_ends(secs: u64, long: bool) {
     let i = LIVES.iter().position(|l| secs < l.0).unwrap_or(6);
-    EVENTS[Event::CursorLife as usize + i].fetch_add(1, Relaxed);
+    note_kind(Event::CursorLife, i, 1);
     note(Event::LongCursor, long as u64);
 }
 /// The versions of the API that programs asked for, by the name each gave itself: 1 for version 1, 2 for none.
@@ -160,7 +121,7 @@ static APIS: Mutex<BTreeMap<Box<str>, u8>> = Mutex::new(BTreeMap::new());
 /// See embed::renew.
 #[cfg(feature = "embed")]
 pub fn forked() {
-    crate::embedded::embed::renew(&APIS, BTreeMap::new());
+    crate::base::fork::renew(&APIS, BTreeMap::new());
 }
 pub fn note_api(app: &str, api: u8) {
     let mut all = APIS.lock().unwrap();
@@ -183,18 +144,15 @@ fn waiting(port: u16) -> i64 {
     };
     all.lines().filter_map(queue).sum()
 }
-pub fn note(e: Event, n: u64) {
-    EVENTS[e as usize].fetch_add(n, Relaxed);
-}
-use crate::commands::auth::WAYS;
+
 /// Notes a sign-in: how, whether it came along with hello, and what became of it (None: it has only begun).
 pub fn signed_in(mech: &str, early: bool, ok: Option<bool>) {
     let Some(w) = WAYS.iter().position(|w| *w == mech) else { return };
-    let at = Event::SignIn as usize + 4 * w + if early { 0 } else { 2 };
+    let at = 4 * w + if early { 0 } else { 2 };
     match ok {
-        Some(true) => EVENTS[at + 1].fetch_add(1, Relaxed),
-        Some(false) => 0,
-        None => EVENTS[at].fetch_add(1, Relaxed),
+        Some(true) => note_kind(Event::SignIn, at + 1, 1),
+        Some(false) => {}
+        None => note_kind(Event::SignIn, at, 1),
     };
 }
 
@@ -363,7 +321,7 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.date("localTime", now_ms());
 
     let n = |what: usize| count(srv, what);
-    let event = |e: Event| EVENTS[e as usize].load(Relaxed);
+    let event = events::seen;
     let none = get(cx.body, b"none").is_some_and(|e| e.truthy());
     let wants = |name: &str| get(cx.body, name.as_bytes()).map_or(!none, |e| e.truthy());
     let mut v: HashMap<&str, V> = HashMap::new();
@@ -374,7 +332,7 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     // (told apart by the default in force now)
     put(match crate::commands::state::read_default() { "majority" => "readConcernCounters/nonTransactionOps/noneInfo/CWRC/majority", "available" => "readConcernCounters/nonTransactionOps/noneInfo/CWRC/available", _ => "readConcernCounters/nonTransactionOps/noneInfo/CWRC/local" }, event(Event::ReadDefault) as i64);
     put(if crate::commands::state::read_default() == "majority" { "readConcernCounters/transactionOps/noneInfo/CWRC/majority" } else { "readConcernCounters/transactionOps/noneInfo/CWRC/local" }, event(Event::TxnReadDefault) as i64);
-    LIVES.iter().enumerate().for_each(|(i, l)| put(l.1, EVENTS[Event::CursorLife as usize + i].load(Relaxed) as i64));
+    LIVES.iter().enumerate().for_each(|(i, l)| put(l.1, events::seen_kind(Event::CursorLife, i) as i64));
     for (k, e) in [
         ("metrics/cursor/moreThanOneBatch", Event::LongCursor),
         ("metrics/operation/killedDueToClientDisconnect", Event::Left),
@@ -503,7 +461,7 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut ways = vec![];
     for (w, way) in WAYS.iter().enumerate() {
         for (i, k) in ["speculativeAuthenticate/total", "speculativeAuthenticate/successful", "authenticate/total", "authenticate/successful"].into_iter().enumerate() {
-            ways.push((format!("security/authentication/mechanisms/{way}/ingress/{k}"), EVENTS[Event::SignIn as usize + 4 * w + i].load(Relaxed)));
+            ways.push((format!("security/authentication/mechanisms/{way}/ingress/{k}"), events::seen_kind(Event::SignIn, 4 * w + i)));
         }
     }
     ways.iter().for_each(|(k, n)| _ = v.insert(k, V::i64(*n as i64)));
@@ -548,7 +506,7 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let d = x.begin();
     for (i, name) in server::names().iter().enumerate().filter(|(_, n)| crate::commands::cmd::spec(n).is_some()) {
         let c = x.begin_el(DOC, name.as_bytes());
-        let updates = CHANGERS.iter().position(|c| *c == &name[..]).map(|k| [0, 1].map(|j| EVENTS[Event::Updates as usize + 2 * k + j].load(Relaxed) as i64));
+        let updates = CHANGERS.iter().position(|c| *c == &name[..]).map(|k| [0, 1].map(|j| events::seen_kind(Event::Updates, 2 * k + j) as i64));
         if let Some([_, filters]) = updates {
             x.i64("arrayFilters", filters);
         }
@@ -559,7 +517,7 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         x.i64("total", n(EACH + 2 * i) as i64);
         x.end(c);
     }
-    x.i64("<UNKNOWN>", EVENTS[Event::UnknownCommand as usize].load(Relaxed) as i64);
+    x.i64("<UNKNOWN>", events::seen(Event::UnknownCommand) as i64);
     x.end(d);
     v.insert("metrics/commands", V::new(DOC, &x));
     for (k, put) in [("kalkidb/waits", crate::base::waits::put_totals as fn(&mut Vec<u8>)), ("kalkidb/internalWork", crate::base::waits::put_work)] {

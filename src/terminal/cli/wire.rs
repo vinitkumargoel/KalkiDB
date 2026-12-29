@@ -71,7 +71,7 @@ impl Wire {
         self.allowed(d)?;
         let unreachable = |msg| fail(UNREACHABLE, "Unreachable", msg);
         if self.link.is_none() {
-            let mut c = Client::connect(self.place.options.clone()).map_err(|e| if e.code == crate::network::peer::UNREACHABLE { unreachable(e.msg) } else { Fail { exit: SIGN_IN, ..e.into() } })?;
+            let mut c = Client::connect(self.place.options.clone()).map_err(|e| if e.code == crate::base::err::HOST_UNREACHABLE { unreachable(e.msg) } else { Fail { exit: SIGN_IN, ..e.into() } })?;
             c.go = in_time;
             self.link = Some(c);
         }

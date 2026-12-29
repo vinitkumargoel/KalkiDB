@@ -3,7 +3,7 @@ use crate::types::bson::*;
 use crate::base::err::*;
 use crate::language::expr::{self, Ctx, Ex, Named, Scope, parse, var_name};
 use crate::language::ops::{Call, Op, list, named, values};
-use crate::language::query::key_str;
+use crate::types::bson::key_str;
 use std::cmp::Ordering;
 
 pub const OPS: &[Op] = &[
@@ -29,7 +29,7 @@ pub const OPS: &[Op] = &[
 ];
 /// For operators that become another kind of expression when they are read.
 fn unused<'a>(c: &Call, _: &mut [V<'a>]) -> Res<V<'a>> {
-    err(1, format!("{} cannot be called", c.name()))
+    err(INTERNAL_ERROR, format!("{} cannot be called", c.name()))
 }
 
 // ---- comparing ----

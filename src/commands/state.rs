@@ -1,13 +1,15 @@
 //! What an administrator sets for the whole server: index filters, query settings, cluster parameters, the usual read and
 //! write concern and the block on writes.
 //! All but the index filters are kept in the config database.
+use crate::types::show::json;
+use crate::base::clock::now_ms;
 use crate::base::lock::Mutex;
 use crate::types::bson::*;
 use crate::commands::cmd::{Cx, Need, Spec, sort};
 use crate::types::collation;
 use crate::base::err::*;
-use crate::engine::exec::{self, Query, Run, now_ms};
-use crate::language::expr::{Ex, json};
+use crate::engine::exec::{self, Query, Run};
+use crate::language::expr::Ex;
 use crate::language::query::{M, P};
 use crate::base::own::own;
 use crate::commands::rights::On;
@@ -135,7 +137,7 @@ pub fn start(cx: &mut Cx) -> Res<()> {
     if in_use(SETTINGS) && matches!(cx.name, "find" | "aggregate" | "distinct") {
         cx.run.settings = settings_for(cx.name, cx.body, cx.db);
         if cx.run.settings.as_ref().is_some_and(|s| s.reject) {
-            return err(411, "Query rejected by admin query settings");
+            return err(QUERY_REJECTED_BY_SETTINGS, "Query rejected by admin query settings");
         }
     }
     Ok(())
@@ -223,7 +225,7 @@ fn block_writes(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let now = in_use(BLOCK).then(|| own().state.blocked.read().unwrap().clone());
     if let Some(now) = now.as_ref().filter(|n| *n != reason) {
         let what = if on { "acquire user writes critical section with different options than" } else { "release user writes critical section with different reason than" };
-        return err(20, format!("Cannot {what} the already existing one. reason: {reason}, current: {now}"));
+        return err(ILLEGAL_OPERATION, format!("Cannot {what} the already existing one. reason: {reason}, current: {now}"));
     }
     if on == now.is_some() {
         return Ok(());

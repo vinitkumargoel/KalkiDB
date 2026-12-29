@@ -1,4 +1,5 @@
 //! The oplog as entries that can be read and queried, made from the records of the log.
+use crate::types::bson::doc;
 use super::*;
 
 // ---- the oplog ----
@@ -54,7 +55,7 @@ fn entries(db: &Db, names: &mut Names, log: &Log, group: &[At], out: &mut Vec<Ve
             }
             if r.kind == NOTE {
                 if let Some(n) = get(r.data, b"n") {
-                    ops.push(oplog::doc(|o| {
+                    ops.push(doc(|o| {
                         o.str("op", "n");
                         o.str("ns", "");
                         o.raw(DOC, b"o", n.v);
@@ -62,7 +63,7 @@ fn entries(db: &Db, names: &mut Names, log: &Log, group: &[At], out: &mut Vec<Ve
                 }
                 let quiet = opt_bool(r.data, "quiet", false);
                 for c in get(r.data, b"cmds").iter().flat_map(|c| c.items()) {
-                    let d = oplog::doc(|o| {
+                    let d = doc(|o| {
                         o.str("op", "c");
                         iter(c.v).filter(|e| e.key != b"at").for_each(|e| o.el(&e));
                         if get(opt_doc(c.v, "o"), b"dropDatabase").is_some() {
@@ -83,7 +84,7 @@ fn entries(db: &Db, names: &mut Names, log: &Log, group: &[At], out: &mut Vec<Ve
             }
             writes += 1;
             let n = names.name(db, r.coll, s.ts);
-            ops.push(oplog::doc(|o| {
+            ops.push(doc(|o| {
                 put_op(r, f, &p, n.as_deref(), o);
                 if f & (MODIFY | STATEMENT) == MODIFY | STATEMENT && f as u8 != INSERT {
                     o.str("needsRetryImage", if f & oplog::AFTER != 0 { "postImage" } else { "preImage" });
@@ -102,7 +103,7 @@ fn entries(db: &Db, names: &mut Names, log: &Log, group: &[At], out: &mut Vec<Ve
             continue;
         }
         let last = s.ts == ts(recs.last().unwrap());
-        out.push(oplog::doc(|o| {
+        out.push(doc(|o| {
             if let Some(s) = &session {
                 put_session(o, s);
             }

@@ -136,7 +136,7 @@ impl User {
     }
     pub fn from_entry(e: &[u8]) -> Res<User> {
         let u = if get(e, b"credentials").is_none() { old_user(e) } else { User::parse(e) };
-        u.map_or_else(|| err(1, "a user is damaged"), Ok)
+        u.map_or_else(|| err(INTERNAL_ERROR, "a user is damaged"), Ok)
     }
 }
 impl Role {
@@ -144,6 +144,6 @@ impl Role {
         self.to_doc()
     }
     pub fn from_entry(e: &[u8]) -> Res<Role> {
-        Role::parse(e).map_or_else(|| err(1, "a role is damaged"), Ok)
+        Role::parse(e).map_or_else(|| err(INTERNAL_ERROR, "a role is damaged"), Ok)
     }
 }

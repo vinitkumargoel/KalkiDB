@@ -6,7 +6,7 @@ use crate::types::bson::*;
 use crate::base::err::*;
 use crate::language::expr::{Ctx, Ex, Places, Scope, SortSpec, parse, scoped, var_name};
 use crate::language::ops::{Call, List, Op, fault, parts};
-use crate::language::query::key_str;
+use crate::types::bson::key_str;
 use crate::language::sorting;
 use crate::base::work;
 
@@ -151,7 +151,7 @@ fn reduce<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
         let vars = [V::of(x), acc, V::i32(i as i32)];
         let next = f.args[2].eval(&c.with(&Scope::new(&vars, c)))?.owned();
         if matches!(next.t, DOC | ARRAY) && runs_deep(&next.b) {
-            return err(15, "$reduce built a value that is nested too deeply");
+            return err(OVERFLOW, "$reduce built a value that is nested too deeply");
         }
         acc = next;
     }

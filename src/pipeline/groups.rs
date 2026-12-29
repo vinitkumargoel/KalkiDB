@@ -3,8 +3,9 @@
 //! behind the group. When memory is full again, half of the rest follows. In the end everything on disk is read in the
 //! order of the hashes, so that each group goes on where it stopped, with its documents in the order they came in, and
 //! only one has to be in memory at a time.
+use crate::base::hash::ByHash;
 use crate::language::acc::{AccDef, St};
-use crate::pipeline::agg::{ByHash, Env};
+use crate::pipeline::agg::Env;
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::language::expr::Ctx;

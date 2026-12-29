@@ -8,7 +8,7 @@ use crate::language::geo::Near;
 use crate::language::meta;
 use crate::storage::options::Series;
 use crate::engine::plan;
-use crate::language::query::{self, M, Path, key_str};
+use crate::language::query::{self, M, Path};
 use crate::storage::store::Data;
 
 #[derive(Clone)]
@@ -113,7 +113,7 @@ impl GeoNear {
     }
     /// Works out what to look for, once variables have their values, and in which field.
     pub fn open(&mut self, d: Option<&Data>, series: Option<&Series>, ns: &str) -> Res<M> {
-        let Some(d) = d else { return err(26, format!("$geoNear needs a collection to run, but {ns} does not exist")) };
+        let Some(d) = d else { return err(NS_NOT_FOUND, format!("$geoNear needs a collection to run, but {ns} does not exist")) };
         let mut n = centre(&self.near.run(EMPTY)?, self.spherical)?;
         if let Some(x) = &self.min {
             n.min = bound(x, "minDistance")?;

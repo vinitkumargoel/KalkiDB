@@ -1,5 +1,7 @@
 //! The router of a sharded cluster (--configdb): it keeps no data. Each command goes to the shards that have what it is about,
 //! and their answers become one.
+use crate::base::cluster_part;
+use crate::base::cluster_part::Part;
 use crate::pipeline::agg::{self, Agg, Env, Stage};
 use crate::types::bson::*;
 use crate::commands::cmd::{self, Cx, Kind, Run1};
@@ -7,13 +9,12 @@ use crate::base::err::*;
 use crate::engine::exec::{self, sort_key};
 use crate::language::expr::{self, SortSpec};
 use crate::commands::follow::{Step, Tap};
-use crate::sharding::mesh::{self, Choice, Mesh, Part, Set, Want};
-use crate::storage::mvcc::CONFLICT;
-use crate::storage::oplog::doc;
+use crate::sharding::mesh::{self, Choice, Mesh, Set, Want};
+use crate::types::bson::doc;
 use crate::language::geo::Near;
 use crate::language::query::{M, Path};
-use crate::sharding::route::{Key, Route, STALE, Table};
-use crate::sharding::shard::{self, MOVES};
+use crate::sharding::route::{Key, Route, Table};
+use crate::sharding::shard;
 use crate::sharding::shard::{put_majority, shards_in};
 use crate::pipeline::stage::{self, At};
 use crate::language::update::Update;
@@ -34,8 +35,6 @@ const LONG: Duration = Duration::from_secs(24 * 3600);
 /// Bytes of statements in one message to a shard.
 const MOST: usize = 30 << 20;
 const STALE_DB: i32 = 249;
-/// A view's shard says so when it does not have all that the view stands for.
-pub const ELSEWHERE: i32 = 169;
 
 /// Commands that a router answers by itself.
 fn own(name: &str) -> bool {
@@ -82,7 +81,7 @@ fn own(name: &str) -> bool {
     )
 }
 pub fn on() -> bool {
-    mesh::part() == Part::Router
+    cluster_part::part() == Part::Router
 }
 /// Runs a command that came to a router.
 pub fn run(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
@@ -118,7 +117,7 @@ fn go(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
     loop {
         match far_off(cx, local, o) {
             // the time was chosen here, so any newer one will do as well
-            Err(e) if matches!(e.code, crate::storage::txn::SNAPSHOT_GONE | 246) && tries < 20 && moment().is_some() && get(opt_doc(cx.body, "readConcern"), b"atClusterTime").is_none() => {
+            Err(e) if matches!(e.code, crate::base::err::SNAPSHOT_TOO_OLD | SNAPSHOT_UNAVAILABLE) && tries < 20 && moment().is_some() && get(opt_doc(cx.body, "readConcern"), b"atClusterTime").is_none() => {
                 std::thread::sleep(Duration::from_millis(tries));
                 tries += 1;
                 o.truncate(start);
@@ -168,10 +167,10 @@ fn far_off(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
         "getShardVersion" => r.version(o),
         "replSetGetStatus" => err(0, "replSetGetStatus is not supported through mongos"),
         "replSetGetConfig" | "replSetInitiate" | "replSetReconfig" | "replSetStepDown" | "applyOps" | "top" | "profile" | "fsync" | "fsyncUnlock" | "createBackup" | "compact" | "reIndex" => {
-            err(115, format!("{} is not supported through a router: send it to the shard", r.cx.name))
+            err(COMMAND_NOT_SUPPORTED, format!("{} is not supported through a router: send it to the shard", r.cx.name))
         }
         n if cluster::theirs(n) || to_config(n) => r.ask_config(o),
-        n => err(59, format!("no such cmd: {n}")),
+        n => err(COMMAND_NOT_FOUND, format!("no such cmd: {n}")),
     }
 }
 /// Commands about users and settings of the cluster, which the config servers keep.
@@ -512,7 +511,7 @@ struct R<'a, 'b> {
     cx: &'b mut Cx<'a>,
 }
 pub fn again(code: i32) -> bool {
-    matches!(code, STALE | STALE_DB)
+    matches!(code, STALE_CONFIG | STALE_DB)
 }
 /// The place of a namespace, as this router knows it.
 fn route(m: &Mesh, ns: &str) -> Res<Arc<Route>> {
@@ -683,7 +682,7 @@ pub fn command(db: &str, body: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
         body(o);
         o.str("$db", db);
     });
-    let never: Run1 = |cx, _| err(59, format!("{} cannot run here", cx.name));
+    let never: Run1 = |cx, _| err(COMMAND_NOT_FOUND, format!("{} cannot run here", cx.name));
     let (kept, rule) = (options(), collation::current());
     collation::set(None);
     let mut sess = crate::sharding::afar::session();
@@ -756,7 +755,7 @@ impl<'a> R<'a, '_> {
             let asks = if proj.is_some() || q.sort.iter().any(|s| s.0.s.starts_with('\0')) { q.asks } else { 0 };
             let late = (!q.sort.is_empty() || near.is_some() || asks != 0) && proj.is_some();
             if q.sort.iter().any(|s| s.0.s.starts_with('$')) {
-                return err(238, "this sort is not supported over several shards");
+                return err(NOT_IMPLEMENTED, "this sort is not supported over several shards");
             }
             let mut without = vec!["skip", "limit", "singleBatch"];
             if late {
@@ -781,7 +780,7 @@ impl<'a> R<'a, '_> {
             let g = open(self.m, &to, By { sort: q.sort.clone(), near, asks }, q.skip, q.limit, false)?;
             Ok((g, if late { proj.clone() } else { None }, met))
         })
-        .map_or_else(|e| if e.code == ELSEWHERE { Ok((None, None, M::True)) } else { Err(e) }, |(g, p, m)| Ok((Some(g), p, m)))?;
+        .map_or_else(|e| if e.code == COMMAND_ON_SHARDED_VIEW_NOT_SUPPORTED_ON_MONGOD { Ok((None, None, M::True)) } else { Err(e) }, |(g, p, m)| Ok((Some(g), p, m)))?;
         let Some(g) = g else {
             // a view whose documents are on several shards
             let p = crate::commands::users::stages(b)?;
@@ -837,7 +836,7 @@ impl<'a> R<'a, '_> {
             Ok(if limit > 0 { n.min(limit) } else { n })
         });
         let n = match n {
-            Err(e) if e.code == ELSEWHERE => {
+            Err(e) if e.code == COMMAND_ON_SHARDED_VIEW_NOT_SUPPORTED_ON_MONGOD => {
                 let mut p = vec![doc(|o| o.doc("$match", opt_doc(b, "query")))];
                 if skip > 0 {
                     p.push(doc(|o| o.i64("$skip", skip)));
@@ -858,7 +857,7 @@ impl<'a> R<'a, '_> {
     fn distinct(&mut self, o: &mut Vec<u8>) -> Res<()> {
         let ns = self.cx.ns()?;
         let b = self.cx.body;
-        let Some(key) = opt_str(b, "key") else { return err(40414, "BSON field 'distinct.key' is missing but a required field") };
+        let Some(key) = opt_str(b, "key") else { return err(IDL_FAILED_TO_PARSE, "BSON field 'distinct.key' is missing but a required field") };
         let r = repeat(self.m, &[&ns], !self.in_txn(), || {
             let r = self.route(&ns)?;
             let m = self.filter(b, &r)?;
@@ -867,7 +866,7 @@ impl<'a> R<'a, '_> {
             }
             let to: Vec<&str> = match r.sharded() {
                 None => vec![r.seat()],
-                Some(_) if moment().is_some() => return err(72, "Cannot run 'distinct' on a sharded collection with readConcern level 'snapshot'"),
+                Some(_) if moment().is_some() => return err(INVALID_OPTIONS, "Cannot run 'distinct' on a sharded collection with readConcern level 'snapshot'"),
                 Some(t) => t.aim(&m),
             };
             let body = self.body(&r, &[], |_| ());
@@ -881,7 +880,7 @@ impl<'a> R<'a, '_> {
             Ok(V::array(v))
         });
         let v = match r {
-            Err(e) if e.code == ELSEWHERE => {
+            Err(e) if e.code == COMMAND_ON_SHARDED_VIEW_NOT_SUPPORTED_ON_MONGOD => {
                 let p = vec![doc(|o| o.doc("$match", opt_doc(b, "query"))), doc(|o| o.doc("$project", &doc(|o| o.i32(key, 1))))];
                 let c = self.cx.arg.as_str().unwrap().to_string();
                 let path = crate::language::query::Path::new(key);
@@ -915,7 +914,7 @@ impl<'a> R<'a, '_> {
         agg::bind(&mut stages, &vars);
         if let Some(l) = opt_str(opt_doc(b, "readConcern"), "level").filter(|l| *l != "majority") {
             return err(
-                72,
+                INVALID_OPTIONS,
                 format!(
                     "Command aggregate does not support {{ readConcern: {{ level: \"{l}\", provenance: \"clientSupplied\" }} }} :: caused by :: Aggregation stage $changeStream cannot run with a readConcern other than 'majority'. Current readConcern: {l}"
                 ),
@@ -1006,7 +1005,7 @@ fn all_of(cx: &mut Cx, coll: &str, p: Vec<Vec<u8>>, body: &[u8]) -> Res<Vec<Vec<
 pub fn spec(name: &str) -> Option<crate::commands::cmd::Spec> {
     use crate::commands::cmd::{Need, Spec};
     fn never(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-        err(59, format!("no such command: '{}'", cx.name))
+        err(COMMAND_NOT_FOUND, format!("no such command: '{}'", cx.name))
     }
     if !on() {
         return None;

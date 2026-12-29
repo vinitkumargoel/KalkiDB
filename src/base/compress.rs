@@ -178,15 +178,6 @@ impl<'a> Win<'a> {
         self.n += 1;
         Some(())
     }
-    fn fill(&mut self, b: u8, len: usize) -> Option<()> {
-        if len > self.room() {
-            return None;
-        }
-        // SAFETY: len bytes from n on are within size.
-        unsafe { self.p.add(self.n).write_bytes(b, len) };
-        self.n += len;
-        Some(())
-    }
     /// Appends src[at..at + len].
     #[inline(always)]
     fn lit(&mut self, src: &[u8], at: usize, len: usize) -> Option<()> {

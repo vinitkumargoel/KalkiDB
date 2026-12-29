@@ -1,4 +1,6 @@
 //! Filter documents compiled to a tree, and matching them against stored documents.
+use crate::types::show;
+use crate::base::chance;
 use crate::types::bson::*;
 use crate::types::collation;
 use crate::types::dec::Dec;
@@ -97,10 +99,6 @@ impl Path {
         Path { s: String::new(), segs: vec![] }
     }
 }
-pub fn key_str(k: &[u8]) -> Res<&str> {
-    std::str::from_utf8(k).or_else(|_| bad("field names must be valid UTF-8"))
-}
-
 /// A test of bits, in words of 64 (their numbers, and what matters in each).
 #[derive(Debug, Clone)]
 pub struct Bits {
@@ -117,7 +115,7 @@ impl Bits {
             }
             BIN => x.v[5..].chunks(8).enumerate().map(|(i, c)| (i as u32, word(c))).collect(),
             _ if x.is_num() => vec![(0, whole(x).and_then(|n| natural(x, n)).or_else(|m| err(PARSE, m))? as u64)],
-            _ => return bad(format!("{} takes an Array, a number, or a BinData but received: {}: {}", if path.is_empty() { "(None)" } else { path }, key_str(x.key)?, expr::json(x))),
+            _ => return bad(format!("{} takes an Array, a number, or a BinData but received: {}: {}", if path.is_empty() { "(None)" } else { path }, key_str(x.key)?, show::json(x))),
         };
         m.sort_unstable();
         m.dedup_by(|b, a| {
@@ -344,7 +342,7 @@ impl M {
                 segs => walk(root, segs, None, &mut |e, items, _| if items { pred.test(e) } else { pred.one(e) }),
             },
             M::Expr(e) => root.t == DOC && e.eval(&expr::Ctx::new(root.v)).is_ok_and(|v| v.el().truthy()),
-            M::Sample(r) => expr::random() < *r,
+            M::Sample(r) => chance::random() < *r,
             M::Span(..) => true,
             M::Text(f) => root.t == DOC && f.score(root.v).is_some(),
             M::Part(p) => p.matches(root.v),

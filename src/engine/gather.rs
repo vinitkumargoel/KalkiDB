@@ -1,8 +1,9 @@
 //! $group over columns (see `cols`): which group each record belongs to and what its accumulators take in, without a look at the
 //! documents. What an expression makes of numbered values is worked out once for each combination of them. Everything is taken in
 //! in the order of the documents, so the result is, to the last digit and in the same order, what these give one by one.
+use crate::base::hash::Hash64;
 use crate::language::acc::{AccDef, Op, St};
-use crate::pipeline::agg::{Hash64, Key, set_path};
+use crate::pipeline::agg::{Key, set_path};
 use crate::types::bson::*;
 use crate::storage::cols::{Field, Moments, Order, Store};
 use crate::base::err::*;
@@ -427,8 +428,8 @@ impl<'a> Kinds<'a> {
 /// Arithmetic that gives a double for every row.
 enum Calc<'a> {
     Fixed(f64),
-    Real(&'a [u64], f64),
-    Whole(&'a [u64], f64),
+    Real(&'a [u64]),
+    Whole(&'a [u64]),
     Table(&'a [u16], Vec<f64>),
     Mul(Box<[Calc<'a>; 2]>),
     Add(Box<[Calc<'a>; 2]>),
@@ -437,10 +438,10 @@ enum Calc<'a> {
 impl<'a> Calc<'a> {
     fn field(f: Field<'a>) -> Option<(Calc<'a>, bool)> {
         if let Some(v) = f.reals() {
-            return Some((Calc::Real(v, f.size()), true));
+            return Some((Calc::Real(v), true));
         }
         if let Some((v, _)) = f.wholes() {
-            return Some((Calc::Whole(v, f.size()), false));
+            return Some((Calc::Whole(v), false));
         }
         let all: Vec<V> = (2..f.numbered()?).map(|c| f.of_code(c)).collect();
         if all.is_empty() || !all.iter().all(|v| matches!(v.t, I32 | I64 | DOUBLE)) {
@@ -485,17 +486,6 @@ impl<'a> Calc<'a> {
             _ => None,
         }
     }
-    /// No value is farther from zero, except NaN.
-    fn size(&self) -> f64 {
-        let up = |x: f64| x * (1.0 + 1e-12);
-        match self {
-            Calc::Fixed(x) => x.abs(),
-            Calc::Real(_, n) | Calc::Whole(_, n) => *n,
-            Calc::Table(_, v) => v.iter().fold(0.0, |a, b| a.max(b.abs())),
-            Calc::Mul(x) => up(x[0].size() * x[1].size()),
-            Calc::Add(x) | Calc::Sub(x) => up(x[0].size() + x[1].size()),
-        }
-    }
     /// The bytes it takes, with those for the rows it works on.
     fn held(&self) -> usize {
         match self {
@@ -528,8 +518,8 @@ impl<'a> Calc<'a> {
                 out.clear();
                 out.resize(rows.len(), *x);
             }
-            Calc::Real(v, _) => rows.copy(v, out, f64::from_bits),
-            Calc::Whole(v, _) => rows.copy(v, out, |x| x as i64 as f64),
+            Calc::Real(v) => rows.copy(v, out, f64::from_bits),
+            Calc::Whole(v) => rows.copy(v, out, |x| x as i64 as f64),
             Calc::Table(c, v) => rows.copy(c, out, |c| v[c as usize]),
         }
     }

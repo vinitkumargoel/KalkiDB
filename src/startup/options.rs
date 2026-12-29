@@ -1,11 +1,12 @@
 //! What the command line and the environment ask of the server: read once, checked, and handed to the start as a whole.
+use crate::base::cluster_part::Part;
 use crate::backups::{archive, vault};
 use crate::base::stop::quit;
 use crate::base::{compress, sys};
 use crate::commands::{admin, auth, params};
 use crate::doors::http;
 use crate::network::{tls, unread};
-use crate::sharding::mesh::{self, Part};
+use crate::sharding::mesh;
 use crate::types::bson::{DOC, Write};
 use std::collections::HashSet;
 use std::sync::Arc;

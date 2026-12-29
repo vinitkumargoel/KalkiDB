@@ -1,13 +1,14 @@
 //! Deletes documents whose TTL index says they are over. It has a thread of its own, so that a long pass keeps nothing else
 //! waiting: not the cleaning of the log, not the end of transactions and cursors that took too long, and not the server's end.
+use crate::base::events;
+use crate::base::events::Event;
+use crate::base::clock::now_ms;
 use crate::types::bson::*;
 use crate::base::err::*;
-use crate::engine::exec::{self, MOVED, Query, Run, Target, check_live, now_ms};
+use crate::engine::exec::{self, Query, Run, Target, check_live};
 use crate::storage::index::Def;
-use crate::storage::mvcc::WAIT;
 use crate::language::query::{Cmp, M, P, Path};
-use crate::commands::server::say;
-use crate::commands::status::{self, Event};
+use crate::base::report::say;
 use crate::storage::store::{Coll, Db, Step};
 use crate::{storage::gate, commands::params, commands::state, base::waits, base::work};
 use std::collections::VecDeque;
@@ -30,7 +31,7 @@ pub fn run(db: &Db, over: &Arc<AtomicBool>) {
         last = Instant::now();
         if params::on("ttlMonitorEnabled") {
             pass(db, over);
-            status::note(Event::TtlTime, last.elapsed().as_micros() as u64);
+            events::note(Event::TtlTime, last.elapsed().as_micros() as u64);
         }
     }
 }
@@ -79,8 +80,8 @@ impl Job {
             Some(f) => f,
             None => {
                 let f = exec::list(db, c, &Query { filter: self.filter.clone(), ..Default::default() }, &mut run);
-                status::note(Event::TtlKeysSeen, run.keys);
-                status::note(Event::TtlDocsSeen, run.docs);
+                events::note(Event::TtlKeysSeen, run.keys);
+                events::note(Event::TtlDocsSeen, run.docs);
                 self.found.insert(f?)
             }
         };
@@ -111,8 +112,8 @@ impl Job {
                     Err(e) if e.code == WAIT => continue,
                     r => r?,
                 }
-                status::note(Event::TtlDeleted, 1);
-                status::note(Event::TtlKeysDeleted, (was - keys(&t)) as u64 + 1); // and the _id
+                events::note(Event::TtlDeleted, 1);
+                events::note(Event::TtlKeysDeleted, (was - keys(&t)) as u64 + 1); // and the _id
             }
             drop(d);
             run.tick(0)?;
@@ -127,7 +128,7 @@ impl Job {
 }
 /// Deletes all that is due. The rules take turns, so that a large collection does not keep the others waiting.
 fn pass(db: &Db, over: &Arc<AtomicBool>) {
-    status::note(Event::TtlPass, 1);
+    events::note(Event::TtlPass, 1);
     let _work = waits::work(waits::Work::Expire);
     crate::language::expr::set_now(now_ms());
     let Ok(cat) = db.catalog() else { return };
@@ -140,7 +141,7 @@ fn pass(db: &Db, over: &Arc<AtomicBool>) {
     while let Some(mut j) = jobs.pop_front() {
         if left == 0 {
             left = jobs.len() + 1;
-            status::note(Event::TtlRound, 1);
+            events::note(Event::TtlRound, 1);
         }
         left -= 1;
         if !params::on("ttlMonitorEnabled") {

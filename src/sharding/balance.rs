@@ -5,7 +5,7 @@ use crate::sharding::cluster::{Boss, Hold, alter, divide, give, join, middle, na
 use crate::commands::cmd::{Cx, Server};
 use crate::base::err::*;
 use crate::sharding::mesh;
-use crate::storage::oplog::doc;
+use crate::types::bson::doc;
 use crate::sharding::route::{Chunk, Table};
 use crate::sharding::shard;
 use crate::{commands::state, base::work};
@@ -202,7 +202,7 @@ fn open(srv: &Server) -> Res<bool> {
     let w = opt_doc(&d, "activeWindow");
     let at = |k: &str| opt_str(w, k).and_then(|s| s.split_once(':')).and_then(|(h, m)| Some(h.parse::<i64>().ok()? * 60 + m.parse::<i64>().ok()?));
     let (Some(a), Some(b)) = (at("start"), at("stop")) else { return Ok(true) };
-    let now = crate::engine::exec::now_ms() / 60_000 % 1440;
+    let now = crate::base::clock::now_ms() / 60_000 % 1440;
     Ok(if a <= b { a <= now && now < b } else { now >= a || now < b })
 }
 fn round(srv: &Arc<Server>) -> Res<bool> {
@@ -222,7 +222,7 @@ fn round(srv: &Arc<Server>) -> Res<bool> {
         }
         match tend(&boss, ns, &all) {
             Ok(x) => did |= x,
-            Err(e) => crate::commands::server::say('W', "SHARDING", &format!("balancing {ns}: {}", e.msg)),
+            Err(e) => crate::base::report::say('W', "SHARDING", &format!("balancing {ns}: {}", e.msg)),
         }
     }
     Ok(did)
@@ -282,7 +282,7 @@ pub fn status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 pub fn compliant(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.arg.as_str().unwrap_or("");
     let boss = Boss::new(cx.srv)?;
-    let Some(t) = boss.route(ns)?.table.filter(|t| !t.whole) else { return err(118, format!("Collection unsharded or undefined :: {ns}")) };
+    let Some(t) = boss.route(ns)?.table.filter(|t| !t.whole) else { return err(NAMESPACE_NOT_SHARDED, format!("Collection unsharded or undefined :: {ns}")) };
     let size = chunk_size(&boss, &t)?;
     let zones = ranges(&boss, &t, ns)?;
     let split = zones.iter().any(|r| [&r.lo, &r.hi].iter().any(|at| t.at(at).lo != **at && **at < t.key.bound(&t.at(at).max)));
@@ -299,15 +299,15 @@ pub fn configure(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let ns = cx.arg.as_str().unwrap_or("");
     cx.fields(&[("chunkSize", "n"), ("defragmentCollection", "b"), ("enableAutoMerger", "b"), ("enableBalancing", "b")])?;
     if opt_bool(cx.body, "defragmentCollection", false) {
-        return err(238, "defragmentCollection is not supported: this server's storage does not depend on how many chunks there are");
+        return err(NOT_IMPLEMENTED, "defragmentCollection is not supported: this server's storage does not depend on how many chunks there are");
     }
     let boss = Boss::new(cx.srv)?;
     if boss.route(ns)?.table.is_none_or(|t| t.whole) {
-        return err(118, format!("Expected to match one doc for query {{ _id: \"{ns}\" }}"));
+        return err(NAMESPACE_NOT_SHARDED, format!("Expected to match one doc for query {{ _id: \"{ns}\" }}"));
     }
     let size = get(cx.body, b"chunkSize").map(|_| opt_int(cx.body, "chunkSize", 0));
     if let Some(n) = size.filter(|n| *n != 0 && !(1..=1024).contains(n)) {
-        return err(72, format!("Chunk size '{n}' out of range [1MB, 1GB]"));
+        return err(INVALID_OPTIONS, format!("Chunk size '{n}' out of range [1MB, 1GB]"));
     }
     let (on, merge) = (get(cx.body, b"enableBalancing"), get(cx.body, b"enableAutoMerger"));
     let sets = doc(|o| {
@@ -340,12 +340,12 @@ pub fn clear_flag(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 pub fn merge_all(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     const PAST: u64 = 300;
     let ns = cx.arg.as_str().unwrap_or("");
-    let Some(at) = opt_str(cx.body, "shard") else { return err(40414, "BSON field 'mergeAllChunksOnShard.shard' is missing but a required field") };
+    let Some(at) = opt_str(cx.body, "shard") else { return err(IDL_FAILED_TO_PARSE, "BSON field 'mergeAllChunksOnShard.shard' is missing but a required field") };
     let boss = Boss::new(cx.srv)?;
     let _one = Hold::new(ns)?;
     let t = boss.sharded(ns)?;
     let zones = ranges(&boss, &t, ns)?;
-    let old = (crate::engine::exec::now_ms() as u64 / 1000).saturating_sub(PAST);
+    let old = (crate::base::clock::now_ms() as u64 / 1000).saturating_sub(PAST);
     let good = |c: &Chunk| *c.shard == *at && c.since >> 32 < old;
     for run in t.chunks.chunk_by(|a, b| good(a) && good(b) && zone_of(&zones, a) == zone_of(&zones, b)).filter(|r| r.len() > 1) {
         // each time with what the last one left

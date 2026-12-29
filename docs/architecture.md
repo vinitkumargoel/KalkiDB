@@ -46,4 +46,7 @@ In this order:
 - **What a folder offers:** `pub(super)` or private is the rule. Another folder uses only what is offered on purpose. No `use super::*` outside of tests.
 - **Names say what a thing is.** A short general name such as `check` or `put` is for use within one file.
 - **Errors** have MongoDB's name for their code, from `src/base/err.rs`. Plain numbers are for codes that MongoDB gives no name either.
+- **What is shared:** the clock, random numbers, what the server says (`report`), counted events, base64 and the kind of server in a cluster are in `base`; ids and
+  the largest sizes of documents are in `types/bson.rs`. A `static` with a lock that databases share is renewed after a fork: write a `forked()` with
+  `base/fork.rs` and add it to the list in `embedded/embed.rs`.
 - **Speed and behaviour are measured,** with the tests that [testing.md](testing.md) names.

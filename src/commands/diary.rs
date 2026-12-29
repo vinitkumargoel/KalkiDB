@@ -5,10 +5,11 @@
 //!
 //! Nothing here may hold up the database or stop it. Lines go to a queue, and one thread writes them. When the disk is full or too
 //! slow, lines are dropped and counted. What happens again and again is written a few times a minute, and then counted.
+use crate::base::report;
 use crate::types::bson::*;
 use crate::commands::cmd::{Cx, Server, Session};
 use crate::base::err::*;
-use crate::engine::exec::now_ms;
+use crate::base::clock::now_ms;
 use crate::{commands::recent, base::sys, base::work};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -176,7 +177,7 @@ pub fn line(severity: char, part: &str, id: i64, msg: &str, attr: &[u8]) {
         put(&line_of(severity, part, id, std::thread::current().name().unwrap_or("main"), msg, attr));
     }
 }
-/// A line of server::say.
+/// A line of report::say.
 pub fn say(severity: char, part: &str, msg: &str) {
     line(severity, part, 0, msg, EMPTY);
 }
@@ -251,6 +252,7 @@ impl Files {
 }
 /// Begins to keep lines. They are written once [start] has said where.
 pub fn expect() {
+    report::to_files(report::Files { tell, say });
     ON.store(true, Relaxed);
 }
 /// There will be no files.
@@ -546,7 +548,7 @@ fn about(sess: &Session, body: &[u8], o: &mut Vec<u8>) {
 }
 /// Errors that are the server's or the machine's fault, and not the request's.
 fn grave(code: i32) -> bool {
-    matches!(code, 1 | 8 | 39 | 42 | 68 | 146 | DAMAGED | 14031 | 24 | 292)
+    matches!(code, INTERNAL_ERROR | UNKNOWN_ERROR | FILE_STREAM_FAILED | LOG_WRITE_FAILED | INDEX_ALREADY_EXISTS | EXCEEDED_MEMORY_LIMIT | DAMAGED | OUT_OF_DISK_SPACE | LOCK_TIMEOUT | QUERY_EXCEEDED_MEMORY_LIMIT_NO_DISK_USE_ALLOWED)
 }
 fn failed(sess: &Session, (body, seqs): (&[u8], &[(&str, &[u8])]), m: Met, ms: i64) {
     FAILED.fetch_add(1, Relaxed);

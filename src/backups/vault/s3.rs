@@ -6,7 +6,7 @@
 //!
 //! Every upload carries a SHA-256 of its bytes. The service checks it, and buckets that lock their objects ask for one.
 use super::{Item, Place, read_full};
-use crate::commands::auth::base64;
+use crate::base::base64::base64;
 use crate::base::hash::hex;
 use crate::base::lock::Mutex;
 use aws_lc_rs::{digest, hmac};
@@ -320,7 +320,7 @@ impl Inner {
     fn once(&self, method: &str, name: &str, query: &str, headers: &[(&str, String)], body: &[u8]) -> io::Result<Answer> {
         let path = format!("{}/{}", self.root, escape(name, true));
         let target = if query.is_empty() { path.clone() } else { format!("{path}?{query}") };
-        let h = signed(&self.keys()?, &self.region, &self.host.header(), method, &path, query, body, headers, crate::engine::exec::now_ms());
+        let h = signed(&self.keys()?, &self.region, &self.host.header(), method, &path, query, body, headers, crate::base::clock::now_ms());
         loop {
             let old = {
                 let mut idle = self.idle.lock().unwrap();

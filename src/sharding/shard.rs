@@ -1,15 +1,16 @@
 //! A shard's side of a sharded cluster. Routers say in each command which state of things they went by. A shard compares that
 //! with what it knows, and asks the config servers when the two differ; so nobody reads or writes documents where they no
 //! longer, or not yet, belong. While the config servers change where a collection lives, its shard holds commands back.
+use crate::base::cluster_part;
+use crate::base::cluster_part::Part;
 use crate::types::bson::*;
 use crate::commands::cmd::{Cx, Need, Server, Spec};
 use crate::base::err::*;
 use crate::commands::follow::Token;
-use crate::sharding::mesh::{self, Part, Set};
-use crate::storage::oplog::doc;
+use crate::sharding::mesh::{self, Set};
+use crate::types::bson::doc;
 use crate::language::query::M;
-use crate::sharding::route::{Key, Route, STALE};
-use crate::sharding::router::ELSEWHERE;
+use crate::sharding::route::{Key, Route};
 use crate::{types::collation, commands::params, commands::session, commands::state, base::work};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -30,7 +31,7 @@ const SEEN: &str = "config.shardVersions";
 const HELD: Duration = Duration::from_secs(10);
 
 pub fn options(name: &str) -> Option<&'static [&'static str]> {
-    if mesh::part() != Part::Shard {
+    if cluster_part::part() != Part::Shard {
         return None;
     }
     Some(match name {
@@ -50,7 +51,7 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
     })
 }
 pub fn spec(name: &str) -> Option<Spec> {
-    if mesh::part() != Part::Shard {
+    if cluster_part::part() != Part::Shard {
         return None;
     }
     Some(match name {
@@ -224,9 +225,9 @@ pub fn stays(ns: &str, old: &[u8], new: &[u8]) -> Res<()> {
     NOW.with_borrow(|n| {
         let Some(t) = n.route.as_ref().filter(|_| n.ns == ns).and_then(|r| r.sharded()) else { return Ok(()) };
         let k = match t.key.of(new) {
-            Err(e) if e.code == 61 => {
+            Err(e) if e.code == SHARD_KEY_NOT_FOUND => {
                 let p = t.key.fields.iter().find(|(p, _)| crate::types::bson::get_path(new, p.s.as_bytes()).is_none_or(|e| e.t == ARRAY)).map_or("", |(p, _)| &p.s);
-                return err(54, format!("After applying the update to the document, the field '{p}' was found to be an array or array descendant."));
+                return err(NOT_SINGLE_VALUE_FIELD, format!("After applying the update to the document, the field '{p}' was found to be an array or array descendant."));
             }
             k => k?,
         };
@@ -234,10 +235,10 @@ pub fn stays(ns: &str, old: &[u8], new: &[u8]) -> Res<()> {
             return Ok(());
         }
         if MANY.get() {
-            return err(72, "Multi-update operations are not allowed when updating the shard key field.");
+            return err(INVALID_OPTIONS, "Multi-update operations are not allowed when updating the shard key field.");
         }
         if n.routed && !n.again {
-            return err(20, "Must run update to shard key field in a multi-statement transaction or with retryWrites: true.");
+            return err(ILLEGAL_OPERATION, "Must run update to shard key field in a multi-statement transaction or with retryWrites: true.");
         }
         if *t.at(&k).shard != *n.me {
             return Err(moves(old, new));
@@ -255,12 +256,11 @@ pub fn document_key(ns: &str, d: &[u8]) -> Option<Vec<u8>> {
         Some(t.key.names(d))
     })
 }
-pub const MOVES: i32 = 283;
 fn moves(old: &[u8], new: &[u8]) -> Err {
     let mut extra = vec![];
     extra.doc("preImage", old);
     extra.doc("postImage", new);
-    Err { code: MOVES, msg: "Document shard key value updates that cause the doc to move shards must be sent with write batch of size 1".into(), extra }
+    Err { code: WOULD_CHANGE_OWNING_SHARD, msg: "Document shard key value updates that cause the doc to move shards must be sent with write batch of size 1".into(), extra }
 }
 /// The command came through a router: are these collections, which views and lookups name, all here? If not, the router has to
 /// put the pieces together.
@@ -272,7 +272,7 @@ pub fn all_here(ns: &str) -> Res<()> {
     let m = srv.mesh.as_ref().unwrap();
     let me = m.shard.name(srv)?;
     let r = m.shard.known(srv, ns)?;
-    if r.table.is_none() && r.home.as_ref().is_none_or(|h| h.primary == me) { Ok(()) } else { err(ELSEWHERE, format!("{ns} is not all on this shard")) }
+    if r.table.is_none() && r.home.as_ref().is_none_or(|h| h.primary == me) { Ok(()) } else { err(COMMAND_ON_SHARDED_VIEW_NOT_SUPPORTED_ON_MONGOD, format!("{ns} is not all on this shard")) }
 }
 /// Collections an aggregation reads besides its own.
 pub fn others(p: &El, out: &mut Vec<String>) {
@@ -317,7 +317,7 @@ pub fn tell_rule(cx: &Cx, o: &mut Vec<u8>) {
 }
 /// Tells the router what the view stands for that it asked for.
 pub fn explained(cx: &Cx, mut e: Err) -> Err {
-    if e.code == ELSEWHERE
+    if e.code == COMMAND_ON_SHARDED_VIEW_NOT_SUPPORTED_ON_MONGOD
         && let Some(n) = cx.arg.as_str()
         && let Ok(Some(c)) = cx.srv.db.any(&format!("{}.{n}", cx.db))
         && let Some(v) = c.options().view.clone()
@@ -337,7 +337,7 @@ impl Shard {
         if let Some(n) = &*self.me.read().unwrap() {
             return Ok(n.clone());
         }
-        let Some(d) = state::one(&srv.db, OWN, "shardIdentity")? else { return err(94, "this server has not been added to a sharded cluster yet") };
+        let Some(d) = state::one(&srv.db, OWN, "shardIdentity")? else { return err(NOT_YET_INITIALIZED, "this server has not been added to a sharded cluster yet") };
         srv.mesh.as_ref().unwrap().set_config(opt_str(&d, "config").unwrap_or(""))?;
         let n = opt_str(&d, "shardName").unwrap_or("").to_string();
         *self.me.write().unwrap() = Some(n.clone());
@@ -583,7 +583,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
         if asked {
             let mut extra = vec![];
             extra.str("ns", &ns);
-            return Err(Err { code: STALE, msg: format!("the routing information for {ns} is out of date"), extra });
+            return Err(Err { code: STALE_CONFIG, msg: format!("the routing information for {ns} is out of date"), extra });
         }
         m.shard.stale(&ns);
         asked = true;
@@ -627,10 +627,10 @@ pub fn entered(cx: &mut Cx) -> Res<()> {
     if came > began {
         let show = |t: u64| format!("Timestamp({}, {})", t >> 32, t as u32);
         let ns = NOW.with_borrow(|n| n.ns.clone());
-        return err(272, format!("Collection {ns} has undergone a catalog change operation at time {} and no longer satisfies the requirements for the current transaction which requires {}. Transaction will be aborted.", show(came), show(began)));
+        return err(MIGRATION_CONFLICT, format!("Collection {ns} has undergone a catalog change operation at time {} and no longer satisfies the requirements for the current transaction which requires {}. Transaction will be aborted.", show(came), show(began)));
     }
     if came > v.snap.ts && (cx.held.is_some() || given) {
-        return err(246, "Unable to read from a snapshot due to pending collection catalog changes: some of the data came to this shard after that time");
+        return err(SNAPSHOT_UNAVAILABLE, "Unable to read from a snapshot due to pending collection catalog changes: some of the data came to this shard after that time");
     }
     Ok(())
 }
@@ -643,7 +643,7 @@ fn be_shard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if let Ok(n) = m.shard.name(cx.srv)
         && n != name
     {
-        return err(20, format!("this server is the shard {n} already"));
+        return err(ILLEGAL_OPERATION, format!("this server is the shard {n} already"));
     }
     state::keep(
         &cx.srv.db,
@@ -675,14 +675,14 @@ fn block(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return Ok(());
     }
     if s.told.as_deref() != Some(id) {
-        return err(117, format!("this server has not been told of the change {id} of {ns}, or it has been given up"));
+        return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("this server has not been told of the change {id} of {ns}, or it has been given up"));
     }
     if let Some(b) = s.block.as_ref().filter(|b| b.id != id) {
-        return err(117, format!("{ns} is being changed by {}", b.id));
+        return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("{ns} is being changed by {}", b.id));
     }
     if reads && s.block.is_none() {
         // it gave up waiting, and writes have gone on
-        return err(117, format!("the change {id} of {ns} has been given up"));
+        return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("the change {id} of {ns} has been given up"));
     }
     s.block = Some(Block { id: id.into(), reads, since: Instant::now() });
     let mut over = false;
@@ -693,7 +693,7 @@ fn block(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 s.block = None;
                 slot.cv.notify_all();
             }
-            return err(46, format!("writes to {ns} did not end in time"));
+            return err(LOCK_BUSY, format!("writes to {ns} did not end in time"));
         }
         // whoever looks may have to wait for a turn, and every command here needs the lock
         drop(slot.cv.wait_timeout(s, Duration::from_millis(20)).unwrap());
@@ -733,7 +733,7 @@ fn moved_key(part: &[u8], num: i64, stmt: i32) -> String {
 }
 /// Did an earlier copy of this statement move a document away from here? Gives that before and after.
 pub fn moved_on(cx: &Cx, stmt: i32) -> Res<Option<Vec<u8>>> {
-    if mesh::part() != Part::Shard || !cx.srv.db.coll(MOVED_ON)?.is_some_and(|c| c.look().is_ok_and(|d| d.ids.count > 0)) {
+    if cluster_part::part() != Part::Shard || !cx.srv.db.coll(MOVED_ON)?.is_some_and(|c| c.look().is_ok_and(|d| d.ids.count > 0)) {
         return Ok(None);
     }
     let (Some(s), Some(n)) = (get(cx.body, b"lsid").filter(|s| s.t == DOC), get(cx.body, b"txnNumber").and_then(|n| n.as_i64())) else { return Ok(None) };
@@ -745,7 +745,7 @@ pub fn note_moved(cx: &mut Cx) -> Res<()> {
     let key = moved_key(&crate::storage::txn::key(cx, opt_doc(m.v, "lsid"))?, opt_int(m.v, "txnNumber", 0), opt_int(m.v, "stmt", 0) as i32);
     let d = doc(|o| {
         o.str("_id", &key);
-        o.raw(DATE, b"at", &crate::engine::exec::now_ms().to_le_bytes());
+        o.raw(DATE, b"at", &crate::base::clock::now_ms().to_le_bytes());
         for k in ["pre", "post"] {
             if let Some(e) = get(m.v, k.as_bytes()) {
                 o.el(&e);
@@ -799,12 +799,12 @@ pub fn run(srv: &Arc<Server>) {
             && !mesh::lost(e.code)
             && !mesh::deposed(e.code)
         {
-            crate::commands::server::say('W', "SHARDING", &format!("transactions over several shards: {}", e.msg));
+            crate::base::report::say('W', "SHARDING", &format!("transactions over several shards: {}", e.msg));
         }
         if let Err(e) = tend_moved(srv, &mut old)
             && !mesh::deposed(e.code)
         {
-            crate::commands::server::say('W', "SHARDING", &format!("records of moved documents: {}", e.msg));
+            crate::base::report::say('W', "SHARDING", &format!("records of moved documents: {}", e.msg));
         }
         let Ok(all) = ranges(srv, "") else { continue };
         for d in all {
@@ -812,7 +812,7 @@ pub fn run(srv: &Arc<Server>) {
                 && !mesh::lost(e.code)
                 && !mesh::deposed(e.code)
             {
-                crate::commands::server::say('W', "SHARDING", &format!("cleaning up after a move: {}", e.msg));
+                crate::base::report::say('W', "SHARDING", &format!("cleaning up after a move: {}", e.msg));
             }
         }
     }
@@ -826,7 +826,7 @@ fn tend_moved(srv: &Server, last: &mut Instant) -> Res<()> {
         return Ok(());
     }
     *last = Instant::now();
-    let end = crate::engine::exec::now_ms() - 30 * 60 * 1000;
+    let end = crate::base::clock::now_ms() - 30 * 60 * 1000;
     for d in state::rows(srv, MOVED_ON, vec![])? {
         if get(&d, b"at").is_some_and(|t| (rd64(t.v) as i64) < end) {
             state::keep(&srv.db, MOVED_ON, opt_str(&d, "_id").unwrap_or(""), None)?;

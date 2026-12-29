@@ -4,7 +4,7 @@ use crate::types::bson::*;
 use crate::base::err::*;
 use crate::language::expr::{SortSpec, parse_sort};
 use crate::base::heap;
-use crate::language::query::key_str;
+use crate::types::bson::key_str;
 use std::cmp::Ordering;
 
 /// Reads an order: 1 or -1 for the items themselves, or fields of theirs.

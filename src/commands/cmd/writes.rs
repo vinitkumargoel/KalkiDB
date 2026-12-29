@@ -1,8 +1,12 @@
 //! Commands that change documents: insert, update, delete and findAndModify.
+use crate::types::bson::key_str;
+use crate::types::bson::doc;
+use crate::base::events;
+use crate::base::cluster_part;
 use super::*;
 /// Does this error end a whole command, and not just one of its statements?
 pub fn ends_all(e: &Err) -> bool {
-    matches!(e.code, OFFLOAD | TIMEOUT | INTERRUPTED | CONFLICT | NOT_PRIMARY | 24 | 246)
+    matches!(e.code, OFFLOAD | TIMEOUT | INTERRUPTED | WRITE_CONFLICT | NOT_PRIMARY | LOCK_TIMEOUT | SNAPSHOT_UNAVAILABLE)
 }
 /// Past this much in the writeErrors of one reply, further entries come without their details (errInfo): one for each document
 /// of a batch makes a reply that the client can't take.
@@ -20,8 +24,8 @@ impl WriteErrors {
         if ends_all(&e) {
             return Err(e);
         }
-        if e.code == 11000 {
-            status::note(Event::Duplicate, 1);
+        if e.code == DUP {
+            events::note(Event::Duplicate, 1);
         }
         let d = self.buf.begin_el(DOC, &idx(self.n));
         self.buf.i32("index", index as i32);
@@ -34,10 +38,10 @@ impl WriteErrors {
         }
         self.buf.end(d);
         self.n += 1;
-        if self.n == 1 && e.code != shard::MOVES {
+        if self.n == 1 && e.code != WOULD_CHANGE_OWNING_SHARD {
             crate::commands::diary::met(&e, 1);
         }
-        self.moves += (e.code == shard::MOVES) as usize;
+        self.moves += (e.code == WOULD_CHANGE_OWNING_SHARD) as usize;
         Ok(())
     }
     pub(super) fn finish(self, cx: &mut Cx, o: &mut Vec<u8>) {
@@ -55,7 +59,7 @@ impl WriteErrors {
 }
 /// Adds what an error brings besides its text, all but errInfo.
 fn without_details(extra: &[u8], o: &mut Vec<u8>) {
-    let all = oplog::doc(|d| d.extend_from_slice(extra));
+    let all = doc(|d| d.extend_from_slice(extra));
     iter(&all).filter(|e| e.key != b"errInfo").for_each(|e| {
         o.push(e.t);
         o.extend_from_slice(e.key);
@@ -74,9 +78,9 @@ fn dollar(e: &El) -> Option<String> {
 }
 fn check_id(e: &El) -> Res<()> {
     match e.t {
-        ARRAY | REGEX | UNDEF => err(53, format!("The '_id' value cannot be of type {}", type_name(e.t))),
+        ARRAY | REGEX | UNDEF => err(INVALID_ID_FIELD, format!("The '_id' value cannot be of type {}", type_name(e.t))),
         DOC => match dollar(e) {
-            Some(k) => err(52, format!("_id fields may not contain '$'-prefixed fields: {k} is not valid for storage.")),
+            Some(k) => err(DOLLAR_PREFIXED_FIELD_NAME, format!("_id fields may not contain '$'-prefixed fields: {k} is not valid for storage.")),
             None => Ok(()),
         },
         _ => Ok(()),
@@ -89,7 +93,7 @@ fn empty(e: &El, stamp: bool) -> bool {
 /// Can the document be stored just as it came? An error: not at all.
 fn is_ready(d: &[u8], stamp: bool) -> Res<bool> {
     if d.len() > MAX_DOC {
-        return err(10334, format!("object to insert too large. size in bytes: {}, max size: {MAX_DOC}", d.len()));
+        return err(BSON_OBJECT_TOO_LARGE, format!("object to insert too large. size in bytes: {}, max size: {MAX_DOC}", d.len()));
     }
     match iter(d).next() {
         Some(e) if e.key == b"_id" && !iter(d).skip(1).any(|e| e.key == b"_id" || empty(&e, stamp)) => check_id(&e).map(|_| true),
@@ -182,13 +186,13 @@ fn writable(cx: &Cx) -> Res<()> {
 /// Can clients write to this collection at all?
 pub fn may_write(cx: &Cx, db: &str, name: &str) -> Res<()> {
     if db == "local" && name == "oplog.rs" && cx.srv.db.log.replicated() {
-        return err(73, "cannot write to local.oplog.rs");
+        return err(INVALID_NAMESPACE, "cannot write to local.oplog.rs");
     }
     // what a collection with a new shard key is called while it is filled
-    let filling = mesh::part() == Part::Shard && name.starts_with("system.resharding.");
+    let filling = cluster_part::part() == Part::Shard && name.starts_with("system.resharding.");
     match name {
-        "system.profile" | "system.views" => err(73, format!("cannot write to {db}.{name}")),
-        _ if name.starts_with("system.") && !crate::storage::store::plain_system(db, name) && !filling => err(73, format!("Invalid system namespace: {db}.{name}")),
+        "system.profile" | "system.views" => err(INVALID_NAMESPACE, format!("cannot write to {db}.{name}")),
+        _ if name.starts_with("system.") && !crate::storage::store::plain_system(db, name) && !filling => err(INVALID_NAMESPACE, format!("Invalid system namespace: {db}.{name}")),
         _ => Ok(()),
     }
 }
@@ -273,7 +277,7 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
                 }
             }
             let c = match cx.coll_or_new(ns) {
-                Err(e) if e.code == 13297 => {
+                Err(e) if e.code == DATABASE_DIFFER_CASE => {
                     for (i, _) in docs.by_ref().take(if ordered { 1 } else { usize::MAX }) {
                         report(i, Err(e.clone()))?;
                     }
@@ -486,14 +490,14 @@ fn put(d: &mut Target, rid: u32, old: &[u8], new: &[u8], (wrote, whole): (bool, 
 }
 /// An error that carrying out a change met, in MongoDB's words.
 fn refused(e: Err, by: &str) -> Err {
-    if e.code == CONFLICT || e.msg.contains("is a capped collection. Writes in") || e.msg.starts_with("Cannot remove from a capped") || e.msg.starts_with("Plan executor error") { e } else { e.writing(by) }
+    if e.code == WRITE_CONFLICT || e.msg.contains("is a capped collection. Writes in") || e.msg.starts_with("Cannot remove from a capped") || e.msg.starts_with("Plan executor error") { e } else { e.writing(by) }
 }
 /// A filter as it was written: MongoDB refuses $expr here even when it is a constant.
 fn no_expr(filter: Option<El>) -> Res<()> {
     fn there(d: &[u8]) -> bool {
         iter(d).any(|e| e.key == b"$expr" || matches!(e.key, b"$and" | b"$or" | b"$nor") && e.items().any(|x| there(x.v)))
     }
-    if filter.is_some_and(|f| f.t == DOC && there(f.v)) { err(224, "$expr is not allowed in the query predicate for an upsert") } else { Ok(()) }
+    if filter.is_some_and(|f| f.t == DOC && there(f.v)) { err(QUERY_FEATURE_NOT_ALLOWED, "$expr is not allowed in the query predicate for an upsert") } else { Ok(()) }
 }
 /// Inserts what an upsert makes, unless a match has appeared meanwhile (None: search again).
 fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> {
@@ -502,7 +506,7 @@ fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> 
     let new = u.upsert(&q.filter).map_err(|e| refused(e, by))?;
     let id = get(&new, b"_id").unwrap();
     if id.t == ARRAY && matches!(u, Update::Replace(..)) {
-        return err(54, format!("Plan executor error during {by} :: caused by :: After applying the update to the document, the (immutable) field '_id' was found to be an array or array descendant."));
+        return err(NOT_SINGLE_VALUE_FIELD, format!("Plan executor error during {by} :: caused by :: After applying the update to the document, the (immutable) field '_id' was found to be an array or array descendant."));
     }
     check_id(&id).map_err(|e| refused(e, by))?;
     cx.run.free(ns)?;
@@ -553,7 +557,7 @@ pub struct Wrote {
 }
 pub(super) fn not_stable(name: &str) -> Err {
     let msg = format!("Provided apiStrict:true, but the command {name} is not in API Version 1. Information on supported commands and migrations in API Version 1 can be found at https://dochub.mongodb.org/core/manual-versioned-api.");
-    Err { code: 323, msg, extra: vec![] }
+    Err { code: API_STRICT_ERROR, msg, extra: vec![] }
 }
 /// What a command calls the parts of an update or delete.
 pub struct Names {
@@ -566,7 +570,7 @@ pub struct Names {
 pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<Wrote> {
     if let Some(h) = &cx.held {
         if !h.in_txn() && opt_bool(s, "multi", false) {
-            return err(72, "Cannot use retryable writes with multi=true");
+            return err(INVALID_OPTIONS, "Cannot use retryable writes with multi=true");
         }
         if let Some(was) = cx.done(i) {
             if was.flags as u8 != oplog::INSERT {
@@ -595,7 +599,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                 None => cx.filter(get(s, at.q))?,
                 Some(c) => {
                     // they win over the command's variables of the same name
-                    let own = c.items().map(|e| Ok((query::key_str(e.key)?.to_string(), V::new(e.t, e.v)))).collect::<Res<Vec<_>>>()?;
+                    let own = c.items().map(|e| Ok((key_str(e.key)?.to_string(), V::new(e.t, e.v)))).collect::<Res<Vec<_>>>()?;
                     vars.retain(|v| own.iter().all(|o| o.0 != v.0));
                     vars.extend(own);
                     expr::set_known(&vars);
@@ -605,7 +609,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             if !vars.is_empty() {
                 filter.bind(&vars);
             }
-            let Some(u) = get(s, at.u) else { return err(40414, format!("BSON field '{}.{}' is missing but a required field", at.name, String::from_utf8_lossy(at.u))) };
+            let Some(u) = get(s, at.u) else { return err(IDL_FAILED_TO_PARSE, format!("BSON field '{}.{}' is missing but a required field", at.name, String::from_utf8_lossy(at.u))) };
             let own: Vec<_> = get(s, at.c).iter().flat_map(|c| c.items()).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect();
             let mut u = expr::giving(own.iter().map(|n| &n[..]), || Update::parse(&u, get(s, b"arrayFilters")))?;
             kind = (matches!(u, Update::Pipe(_)), get(s, b"arrayFilters").is_some());
@@ -683,7 +687,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
         };
         match one() {
             Err(e) if e.code == MOVED && cx.run.changes == before => {} // look the collection up again
-            Err(e) if e.code == MOVED => break err(KILLED, "query plan killed :: collection dropped"),
+            Err(e) if e.code == MOVED => break err(QUERY_PLAN_KILLED, "query plan killed :: collection dropped"),
             r => break r,
         }
     };
@@ -776,7 +780,7 @@ pub fn delete_one(cx: &mut Cx, ns: &str, s: &[u8], named: (&str, &[u8]), many: b
     let (name, q) = named;
     if let Some(h) = &cx.held {
         if !h.in_txn() && many {
-            return err(72, format!("Cannot use retryable writes with {}", if cx.name == "delete" { "limit=0" } else { "multi=true" }));
+            return err(INVALID_OPTIONS, format!("Cannot use retryable writes with {}", if cx.name == "delete" { "limit=0" } else { "multi=true" }));
         }
         if cx.done(i).is_some() {
             *n += 1;
@@ -793,7 +797,7 @@ pub fn delete_one(cx: &mut Cx, ns: &str, s: &[u8], named: (&str, &[u8]), many: b
             fits(&q.filter, coll.as_deref(), ns, false)?;
             let Some(c) = coll else { return Ok(()) };
             if c.capped.is_some() && cx.run.view.as_ref().is_some_and(|v| v.txn.is_some()) {
-                return err(20, format!("Cannot remove from a capped collection in a multi-document transaction: {ns}"));
+                return err(ILLEGAL_OPERATION, format!("Cannot remove from a capped collection in a multi-document transaction: {ns}"));
             }
             if !many {
                 *n += exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| d.remove(rid, old)).map_err(|e| refused(e, "delete"))?.is_some() as i64;
@@ -811,7 +815,7 @@ pub fn delete_one(cx: &mut Cx, ns: &str, s: &[u8], named: (&str, &[u8]), many: b
         };
         match one() {
             Err(e) if e.code == MOVED && cx.run.changes == before => {} // look the collection up again
-            Err(e) if e.code == MOVED => break err(KILLED, "query plan killed :: collection dropped"),
+            Err(e) if e.code == MOVED => break err(QUERY_PLAN_KILLED, "query plan killed :: collection dropped"),
             r => break r,
         }
     };
@@ -874,7 +878,7 @@ pub fn statement(name: &str, s: &[u8]) -> Res<()> {
             }
             b"limit" | b"sampleId" if !update => {}
             b"collation" => {}
-            k => return err(40415, format!("BSON field '{name}.{name}s.{}' is an unknown field.", String::from_utf8_lossy(k))),
+            k => return err(IDL_UNKNOWN_FIELD, format!("BSON field '{name}.{name}s.{}' is an unknown field.", String::from_utf8_lossy(k))),
         }
     }
     check::statement(name, s)
@@ -882,9 +886,9 @@ pub fn statement(name: &str, s: &[u8]) -> Res<()> {
 /// Checks an update or delete that is to be explained, which has only one statement.
 pub fn explained(cx: &Cx, name: &str, all: &[Vec<u8>]) -> Res<()> {
     let s = match all {
-        [] => return err(16, format!("Write batch sizes must be between 1 and {MAX_WRITES}. Got 0 operations.")),
+        [] => return err(INVALID_LENGTH, format!("Write batch sizes must be between 1 and {MAX_WRITES}. Got 0 operations.")),
         [s] => s,
-        _ => return err(16, "explained write batches must be of size 1"),
+        _ => return err(INVALID_LENGTH, "explained write batches must be of size 1"),
     };
     statement(name, s)?;
     if name == "update" {

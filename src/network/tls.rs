@@ -1,5 +1,6 @@
 //! Encrypted connections: the settings, the certificates and the names in clients' certificates. The rustls library does
 //! the protocol and the cryptography.
+use crate::base::err::INVALID_SSL_CONFIGURATION;
 use crate::commands::cmd::Server;
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -374,7 +375,7 @@ fn load(o: &Options) -> Result<Loaded, String> {
     Ok(Loaded { config: pair(config, Some(asked))?, web: pair(web, None)?, out: Arc::new(out), check, subject: about.name, expires: about.end })
 }
 fn in_time(path: &str, c: &Cert) -> Result<(), String> {
-    let now = crate::engine::exec::now_ms();
+    let now = crate::base::clock::now_ms();
     if now < c.start || now > c.end { Err(format!("{path}: the certificate {}", if now > c.end { "has expired" } else { "does not count yet" })) } else { Ok(()) }
 }
 impl Tls {
@@ -495,7 +496,7 @@ impl Secure {
         t.done[v].fetch_add(1, Relaxed);
         if t.opts.log.as_ref().is_some_and(|l| l.split(',').any(|x| x == VERSIONS[v + 2])) {
             let from = sock.peer_addr().map_or("a client that has left".into(), |a| a.to_string());
-            crate::commands::server::say('I', "NETWORK", &format!("connection from {from} uses {}", VERSIONS[v + 2]));
+            crate::base::report::say('I', "NETWORK", &format!("connection from {from} uses {}", VERSIONS[v + 2]));
         }
         let Some([me, rest @ ..]) = self.conn.peer_certificates() else { return Ok(None) };
         // one that was let in without holding is no proof of anything
@@ -561,7 +562,7 @@ fn quick(full: &ServerConfig, mut first: &[u8]) -> bool {
 /// rotateCertificates
 pub fn rotate(srv: &Server) -> crate::base::err::Res<()> {
     let Some(t) = &srv.tls else { return Ok(()) };
-    t.reload().or_else(|e| crate::base::err::err(140, e))
+    t.reload().or_else(|e| crate::base::err::err(INVALID_SSL_CONFIGURATION, e))
 }
 
 // ---- names in certificates ----

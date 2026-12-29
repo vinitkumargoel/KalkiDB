@@ -766,7 +766,7 @@ mod tests {
         Dec::parse(s).unwrap()
     }
     fn text(x: Dec) -> String {
-        crate::language::expr::dec_string(&x.bytes())
+        crate::types::show::dec_string(&x.bytes())
     }
     /// The answers are those of MongoDB 9.0.9.
     #[test]

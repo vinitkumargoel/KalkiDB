@@ -1,9 +1,10 @@
 //! $jsonSchema: its compiled form and matching, and the explanation of why a document fails a collection's validator.
+use crate::types::show;
 use crate::types::bson::*;
 use crate::types::dec::Dec;
 use crate::base::err::*;
 use crate::language::expr;
-use crate::language::query::{self, Cmp, key_str};
+use crate::language::query::{self, Cmp};
 use crate::regexes::regex::Regex;
 use crate::base::work;
 
@@ -135,7 +136,7 @@ fn types(e: &El) -> Res<Vec<u8>> {
 }
 /// A length or a count.
 fn size(e: &El) -> Res<i64> {
-    let show = || format!("{}: {}", clip(e), if e.is_num() && e.as_f64().is_nan() { "nan".into() } else { expr::json(e) });
+    let show = || format!("{}: {}", clip(e), if e.is_num() && e.as_f64().is_nan() { "nan".into() } else { show::json(e) });
     if !e.is_num() {
         return err(PARSE, format!("Expected a number in: {}", show()));
     }
@@ -181,7 +182,7 @@ fn encryption(e: &El) -> Res<Option<Vec<u8>>> {
                 }
                 _ => return err(51085, format!("Expected either string or array of UUID for EncryptSchemaKeyId, found {}", type_name(x.t))),
             },
-            _ => return err(40415, format!("BSON field '{k}.{}' is an unknown field.", clip(&x))),
+            _ => return err(IDL_UNKNOWN_FIELD, format!("BSON field '{k}.{}' is an unknown field.", clip(&x))),
         }
     }
     Ok(had)

@@ -942,7 +942,7 @@ impl<'f> Comp<'f> {
                 }
                 _ => return Err(Bad { msg: "invalid destructuring target".into(), pos: n.pos }),
             },
-            Pat::Arr(v, rest, _) => {
+            Pat::Arr(v, rest) => {
                 let t = self.slot()?;
                 self.emit(Op::GetIter(t));
                 for x in v {
@@ -963,7 +963,7 @@ impl<'f> Comp<'f> {
                 }
                 self.emit(Op::IterClose(t));
             }
-            Pat::Obj(v, rest, _) => {
+            Pat::Obj(v, rest) => {
                 let from = {
                     let at = self.here();
                     let c = &self.f().code;

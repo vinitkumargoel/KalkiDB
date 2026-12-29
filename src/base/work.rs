@@ -106,7 +106,7 @@ static ROUND: AtomicUsize = AtomicUsize::new(0);
 static OPEN: AtomicUsize = AtomicUsize::new(0);
 /// With 'apiStrict', refuses what is not in MongoDB's stable API.
 pub fn stable(name: &str) -> Res<()> {
-    if STRICT.get() { err(323, format!("{name} is not allowed with 'apiStrict: true' in API Version 1")) } else { Ok(()) }
+    if STRICT.get() { err(API_STRICT_ERROR, format!("{name} is not allowed with 'apiStrict: true' in API Version 1")) } else { Ok(()) }
 }
 pub fn strict() -> bool {
     STRICT.get()
@@ -170,6 +170,7 @@ pub fn keys() -> [i64; 2] {
     KEYED.replace([0; 2])
 }
 /// Runs a command that gives up early, and makes one change at most.
+#[cfg(feature = "embed")]
 pub fn briefly<T>(f: impl FnOnce() -> T) -> T {
     MOST.set(BRIEF);
     let r = f();
@@ -200,6 +201,7 @@ pub fn from(conn: usize) {
 }
 /// The same for a thread of an application, which waits for the command alone, unless `quick`: then it has other things to do.
 #[inline]
+#[cfg(any(test, feature = "embed"))]
 pub fn from_app(quick: bool) {
     LAST.set((0, if quick { 0 } else { OWN }));
     OTHERS.set(true);
@@ -382,7 +384,7 @@ fn ask() -> bool {
     GIVEN.set(spent + n);
     let why = ENDS.with_borrow(|(deadline, flags)| {
         if fail::failed() {
-            fail::FAILED
+            FILE_STREAM_FAILED
         } else if spent > most {
             OFFLOAD
         } else if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -421,7 +423,7 @@ pub fn check() -> Res<()> {
 #[cold]
 fn stopped() -> Res<()> {
     let c = STOP.get();
-    if c == fail::FAILED {
+    if c == FILE_STREAM_FAILED {
         return fail::check();
     }
     err(
@@ -526,7 +528,7 @@ pub fn room(n: usize) -> Res<()> {
 }
 /// May one stage hold this much?
 pub fn holds(n: usize) -> Res<()> {
-    if n > MAX_STAGE { err(292, format!("Exceeded memory limit of {MAX_STAGE} bytes, and writing to disk is not supported.")) } else { Ok(()) }
+    if n > MAX_STAGE { err(QUERY_EXCEEDED_MEMORY_LIMIT_NO_DISK_USE_ALLOWED, format!("Exceeded memory limit of {MAX_STAGE} bytes, and writing to disk is not supported.")) } else { Ok(()) }
 }
 /// Memory this process can count on: the machine's, or its container's when that is less.
 pub fn machine() -> u64 {
@@ -692,7 +694,7 @@ pub fn grow_much(n: usize) -> Res<()> {
 #[cold]
 fn no_room() -> Res<()> {
     let (n, most) = indexed();
-    err(146, format!("The indexes take {} MB of memory, and the limit is {} MB: delete indexes or a large part of the documents, or start the server with a higher --memoryLimit", n >> 20, most >> 20))
+    err(EXCEEDED_MEMORY_LIMIT, format!("The indexes take {} MB of memory, and the limit is {} MB: delete indexes or a large part of the documents, or start the server with a higher --memoryLimit", n >> 20, most >> 20))
 }
 /// The most that INDEXED was since memory was last handed back because of it, and what it was a second ago.
 static PEAK: AtomicUsize = AtomicUsize::new(0);

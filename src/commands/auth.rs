@@ -1,4 +1,6 @@
 //! Signing in: passwords (SCRAM), certificates, and from where users may come.
+use crate::base::base64::unbase64;
+use crate::base::base64::base64;
 use crate::types::bson::*;
 use crate::commands::cmd::Session;
 use crate::base::err::*;
@@ -9,27 +11,6 @@ use crate::storage::store::{Catalog, User};
 use aws_lc_rs::{constant_time, digest, hmac, pbkdf2};
 use std::net::IpAddr;
 use std::num::NonZeroU32;
-
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-pub fn base64(p: &[u8]) -> String {
-    let mut o = Vec::new();
-    crate::types::convert_bin::put_base64(p, false, &mut o);
-    o.into_iter().map(char::from).collect()
-}
-/// Takes missing and excess padding, as stored credentials and other clients' messages may have it: unlike convert_bin's reader.
-pub fn unbase64(s: &str) -> Option<Vec<u8>> {
-    let mut o = vec![];
-    let (mut x, mut n) = (0u32, 0);
-    for b in s.trim_end_matches('=').bytes() {
-        x = x << 6 | B64.iter().position(|&c| c == b)? as u32;
-        n += 6;
-        if n >= 8 {
-            n -= 8;
-            o.push((x >> n) as u8);
-        }
-    }
-    Some(o)
-}
 
 // ---- passwords ----
 
@@ -69,7 +50,7 @@ pub fn read_key(path: &str) -> Result<(), String> {
     Ok(())
 }
 fn key(path: &str, text: String) -> Result<Key, String> {
-    if text.bytes().any(|b| b != b'=' && !B64.contains(&b)) {
+    if text.bytes().any(|b| b != b'=' && !matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/')) {
         return Err(format!("invalid char in key file {path}: it may hold letters, digits, +, / and ="));
     }
     if !(6..=1024).contains(&text.len()) {
@@ -87,7 +68,7 @@ pub fn join(ask: &mut dyn FnMut(&[u8]) -> Res<Vec<u8>>) -> Res<()> {
     for k in keys() {
         last = join_with(k, ask);
         // another member may know one of the others
-        if last.as_ref().is_ok() || last.as_ref().is_err_and(|e| e.code != 18) {
+        if last.as_ref().is_ok() || last.as_ref().is_err_and(|e| e.code != AUTHENTICATION_FAILED) {
             break;
         }
     }
@@ -107,7 +88,7 @@ pub fn sign_in(m: Mech, user: &str, db: &str, pw: &str, ask: &mut dyn FnMut(&[u8
 fn prove(m: Mech, (user, db): (&str, &str), salted: &dyn Fn(&[u8], u32) -> Vec<u8>, ask: &mut dyn FnMut(&[u8]) -> Res<Vec<u8>>) -> Res<()> {
     let mut id = 1;
     let mut send = |name: &str, msg: &str| -> Res<(String, bool)> {
-        let d = ask(&crate::storage::oplog::doc(|o| {
+        let d = ask(&crate::types::bson::doc(|o| {
             o.i32(name, 1);
             if name == "saslStart" {
                 o.str("mechanism", m.name());
@@ -309,7 +290,7 @@ pub struct Scram {
     ok: bool,
 }
 pub fn auth_failed<T>() -> Res<T> {
-    err(18, "Authentication failed.")
+    err(AUTHENTICATION_FAILED, "Authentication failed.")
 }
 fn payload(p: &[u8]) -> Vec<u8> {
     binary(0, p)
@@ -329,7 +310,7 @@ impl Scram {
             Some(m) => match Mech::of(m) {
                 Some(m) if params::admits(m.name()) => m,
                 Some(_) => return auth_failed(),
-                None => return err(334, format!("Received authentication for mechanism {m} which is unknown or not enabled")),
+                None => return err(MECHANISM_UNAVAILABLE, format!("Received authentication for mechanism {m} which is unknown or not enabled")),
             },
             None if get(body, b"mechanism").is_some() => return err(TYPE, "BSON field 'saslStart.mechanism' is the wrong type, expected type 'string'"),
             None => return crate::base::err::missing("saslStart.mechanism"),
@@ -352,7 +333,7 @@ impl Scram {
         let own = if (&user[..], db) == MEMBER && mech == Mech::Sha256 { keys() } else { &[] };
         let cred = match cat.users.iter().find(|u| u.db == db && u.name == user) {
             Some(u) if u.db == "$external" => return auth_failed(),
-            Some(u) if u.cred(mech).is_none() => return err(334, format!("Unable to use {0} based authentication for user without any {0} credentials registered", mech.name())),
+            Some(u) if u.cred(mech).is_none() => return err(MECHANISM_UNAVAILABLE, format!("Unable to use {0} based authentication for user without any {0} credentials registered", mech.name())),
             u => u.and_then(|u| u.cred(mech)).or(own.first().map(|k| &k.cred)).cloned(),
         };
         let real = cred.is_some();
@@ -372,7 +353,7 @@ impl Scram {
         match get(body, b"conversationId") {
             None => return crate::base::err::missing("saslContinue.conversationId"),
             Some(c) if !matches!(c.t, I32 | I64) => return err(TYPE, format!("BSON field 'saslContinue.conversationId' is the wrong type '{}', expected type 'int'", type_name(c.t))),
-            Some(c) if c.as_i64() != Some(1) => return err(17, "sasl: Mismatched conversation id"),
+            Some(c) if c.as_i64() != Some(1) => return err(PROTOCOL_ERROR, "sasl: Mismatched conversation id"),
             _ => {}
         }
         o.i32("conversationId", 1);
@@ -438,12 +419,12 @@ pub fn limits(cmd: &str, e: &El) -> Res<Vec<u8>> {
             return wrong(format!(".{i}"), r.t, "object");
         }
         if is_empty(r.v) {
-            return err(162, "At least one of 'clientSource' or 'serverAddress' must be set");
+            return err(COLLECTION_IS_EMPTY, "At least one of 'clientSource' or 'serverAddress' must be set");
         }
         for f in iter(r.v) {
             let key = String::from_utf8_lossy(f.key);
             if !matches!(f.key, b"clientSource" | b"serverAddress") {
-                return err(40415, format!("{field}.{key}' is an unknown field."));
+                return err(IDL_UNKNOWN_FIELD, format!("{field}.{key}' is an unknown field."));
             }
             if f.t != ARRAY {
                 return wrong(format!(".{key}"), f.t, "array");
@@ -509,7 +490,7 @@ pub fn certificate(cat: &Catalog, sess: &mut Session, db: &str, asked: Option<&s
         return Ok(name);
     }
     if !cat.users.iter().any(|u| u.db == db && u.name == name) {
-        return err(11, format!("Could not find user \"{name}\" for db \"$external\""));
+        return err(USER_NOT_FOUND, format!("Could not find user \"{name}\" for db \"$external\""));
     }
     signed_in(cat, sess, (name.clone(), db.into()))?;
     Ok(name)
@@ -517,7 +498,7 @@ pub fn certificate(cat: &Catalog, sess: &mut Session, db: &str, asked: Option<&s
 /// Signs in with the certificate by saslStart: the one step is empty, because the handshake has proved it all.
 pub fn certificate_step(cat: &Catalog, sess: &mut Session, db: &str, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
     if db != "$external" {
-        return err(334, format!("Unsupported mechanism '{X509}' on authentication database '{db}'"));
+        return err(MECHANISM_UNAVAILABLE, format!("Unsupported mechanism '{X509}' on authentication database '{db}'"));
     }
     if !text(body)?.is_empty() {
         return auth_failed();

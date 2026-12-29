@@ -4,7 +4,7 @@ use crate::types::convert_bin::{FLOAT32, INT8, vector_parts};
 use crate::base::err::*;
 use crate::language::expr::{Ex, parse};
 use crate::language::ops::{Call, Op};
-use crate::language::query::key_str;
+use crate::types::bson::key_str;
 use crate::base::work;
 
 pub const OPS: &[Op] = &[

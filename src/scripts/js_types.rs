@@ -1,7 +1,8 @@
 //! Dates and MongoDB's own types for scripts, with the functions its shell and server share.
+use crate::types::show;
+use crate::base::clock;
 use crate::types::bson::*;
 use crate::types::date;
-use crate::language::expr;
 use crate::base::hash::{hex, md5};
 use crate::scripts::js::{to_bson, value_of};
 use crate::scripts::js_lib::*;
@@ -32,7 +33,7 @@ fn time(p: [f64; 7]) -> f64 {
 }
 fn parts(t: f64) -> [f64; 7] {
     let p = date::Local::new(t as i64, &Zone::Utc);
-    let (y, m, d) = date::civil(p.day);
+    let (y, m, d) = clock::civil(p.day);
     [y, m - 1, d, p.hour(), p.minute(), p.second(), p.ms as i64].map(|x| x as f64)
 }
 /// 0 is Sunday.
@@ -56,7 +57,7 @@ fn date(js: &mut Js, t: f64) -> R<Val> {
     Ok(Obj(js.make(Kind::Date(clip(t)), p)?))
 }
 fn now() -> f64 {
-    crate::engine::exec::now_ms() as f64
+    crate::base::clock::now_ms() as f64
 }
 fn year(y: f64) -> f64 {
     let y = y.trunc();
@@ -533,14 +534,14 @@ pub fn shell_text(js: &mut Js, v: Val) -> R<String> {
             let n = rd64(&b) as i64;
             if n.unsigned_abs() < 1 << 31 { format!("NumberLong({n})") } else { format!("NumberLong(\"{n}\")") }
         }
-        DEC => format!("NumberDecimal(\"{}\")", expr::dec_string(&b)),
+        DEC => format!("NumberDecimal(\"{}\")", show::dec_string(&b)),
         OID => format!("ObjectId(\"{}\")", hex(&b)),
         TS => format!("Timestamp({}, {})", rd64(&b) >> 32, rd32(&b)),
         BIN if b[4] == 4 && b.len() == 21 => {
             let h = hex(&b[5..]);
             format!("UUID(\"{}-{}-{}-{}-{}\")", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
         }
-        BIN => format!("BinData({},\"{}\")", b[4], crate::commands::auth::base64(&b[5..])),
+        BIN => format!("BinData({},\"{}\")", b[4], crate::base::base64::base64(&b[5..])),
         DBPTR => format!("DBPointer(\"{}\", ObjectId(\"{}\"))", String::from_utf8_lossy(&b[4..b.len() - 13]), hex(&b[b.len() - 12..])),
         _ => "[object Object]".into(),
     })
@@ -635,7 +636,7 @@ pub fn new_dec(js: &mut Js, _: Val, a: &Args) -> R<Val> {
 }
 pub fn new_oid(js: &mut Js, _: Val, a: &Args) -> R<Val> {
     let b: Box<[u8]> = if a.1 == 0 {
-        Box::new(crate::language::update::new_oid())
+        Box::new(crate::types::bson::new_oid())
     } else {
         let s = js.display(a.at(js, 0))?;
         if s.len() != 24 {
@@ -661,7 +662,7 @@ pub fn new_bin(js: &mut Js, _: Val, a: &Args) -> R<Val> {
         _ => return js.mongo_error(2, "BinData subtype must be a Number between 0 and 255 inclusive"),
     };
     let s = js.display(a.at(js, 1))?;
-    match crate::commands::auth::unbase64(&s).filter(|_| s.len() % 4 == 0) {
+    match crate::base::base64::unbase64(&s).filter(|_| s.len() % 4 == 0) {
         Some(b) => bin(js, sub, &b),
         None => js.mongo_error(10270, "invalid base64"),
     }
@@ -856,11 +857,11 @@ pub static BIN_PROTO: &[Spec] = &[
     f("tojson", 0, shown),
     f("toJSON", 0, |js, this, _| {
         let b = inside(js, this, BIN, "BinData method")?;
-        tagged(js, &[("$binary", &crate::commands::auth::base64(&b[5..])), ("$type", &hex(&b[4..5]))])
+        tagged(js, &[("$binary", &crate::base::base64::base64(&b[5..])), ("$type", &hex(&b[4..5]))])
     }),
     f("base64", 0, |js, this, _| {
         let b = inside(js, this, BIN, "BinData method")?;
-        js.str(&crate::commands::auth::base64(&b[5..]))
+        js.str(&crate::base::base64::base64(&b[5..]))
     }),
     f("hex", 0, |js, this, _| {
         let b = inside(js, this, BIN, "BinData method")?;
@@ -925,7 +926,7 @@ pub static POINTER_PROTO: &[Spec] = &[
 pub static CODE_PROTO: &[Spec] = &[f("toString", 0, |js, this, _| {
     let (c, s) = (js.get(this, key::CODE)?, js.get(this, key::SCOPE)?);
     let c = js.display(c)?;
-    let s = if s == Undef { "{}".into() } else { expr::json(&to_bson(js, s)?.el()) };
+    let s = if s == Undef { "{}".into() } else { show::json(&to_bson(js, s)?.el()) };
     js.str(&format!("Code({{\"code\":\"{c}\",\"scope\":{s}\"}})"))
 })];
 
@@ -1031,7 +1032,7 @@ pub fn binary_equal(js: &mut Js, _: Val, a: &Args) -> R<Val> {
 }
 pub fn to_base64(js: &mut Js, _: Val, a: &Args) -> R<Val> {
     let v = to_bson(js, a.at(js, 0))?;
-    js.str(&crate::commands::auth::base64(&v.b))
+    js.str(&crate::base::base64::base64(&v.b))
 }
 /// new Function(names.., body)
 pub fn function(js: &mut Js, a: &Args) -> R<Val> {

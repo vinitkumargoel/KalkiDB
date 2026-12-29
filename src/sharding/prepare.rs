@@ -12,12 +12,12 @@ use crate::base::err::*;
 use crate::base::hash::hex;
 use crate::storage::log::{NOTE, Snap};
 use crate::sharding::mesh;
-use crate::storage::mvcc::{CONFLICT, Change, Changes, Seen, View};
-use crate::storage::oplog::{self, SessionPart, doc, part_number, session_part};
+use crate::storage::mvcc::{Change, Changes, Seen, View};
+use crate::storage::oplog::{self, SessionPart, part_number, session_part};
 use crate::sharding::shard::put_majority;
 use crate::commands::state;
 use crate::storage::store::{Coll, Db};
-use crate::storage::txn::{self, Key, Kind, NO_TXN, Open};
+use crate::storage::txn::{self, Key, Kind, Open};
 use crate::base::work;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
@@ -69,7 +69,7 @@ impl Promises {
     }
     /// Refuses to read at times of which this member does not know enough.
     pub fn known(&self, at: Option<u64>) -> Res<()> {
-        if at.is_some_and(|t| t < self.since.load(Acquire)) { err(246, "Unable to read from a snapshot: this member was not primary at that time") } else { Ok(()) }
+        if at.is_some_and(|t| t < self.since.load(Acquire)) { err(SNAPSHOT_UNAVAILABLE, "Unable to read from a snapshot: this member was not primary at that time") } else { Ok(()) }
     }
     pub fn reigns(&self, ts: u64) {
         self.since.store(ts, Release);
@@ -88,7 +88,7 @@ impl Promises {
     }
 }
 fn gone<T>(part: &SessionPart) -> Res<T> {
-    err(NO_TXN, format!("Transaction with {{ txnNumber: {} }} has been aborted.", part_number(part)))
+    err(NO_SUCH_TRANSACTION, format!("Transaction with {{ txnNumber: {} }} has been aborted.", part_number(part)))
 }
 fn session(part: &SessionPart) -> &Key {
     part.first_chunk().unwrap()
@@ -192,7 +192,7 @@ pub fn prepare(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 fn promise(db: &Arc<Db>, part: &SessionPart, open: &Open, by: String, term: i64) -> Res<u64> {
     let c = open.view.txn.as_ref().unwrap();
     if !c.made.lock().unwrap().is_empty() {
-        return err(txn::NOT_IN_TXN, "Cannot create new collections or indexes in a transaction that writes to several shards");
+        return err(OPERATION_NOT_SUPPORTED_IN_TRANSACTION, "Cannot create new collections or indexes in a transaction that writes to several shards");
     }
     if c.ops.lock().unwrap().is_empty() {
         c.settle(db);
@@ -205,7 +205,7 @@ fn promise(db: &Arc<Db>, part: &SessionPart, open: &Open, by: String, term: i64)
         for x in &colls {
             let d = x.change()?;
             if x.drop.load(Acquire) || x.altered.load(Acquire) > open.view.snap.ts || d.idx.iter().any(|i| !i.done()) {
-                return err(CONFLICT, format!("Caused by :: the indexes of {} have changed :: Please retry your operation or multi-document transaction.", x.ns));
+                return err(WRITE_CONFLICT, format!("Caused by :: the indexes of {} have changed :: Please retry your operation or multi-document transaction.", x.ns));
             }
             x.promised.fetch_add(1, AcqRel);
             held.push(x);
@@ -307,7 +307,7 @@ fn carry_out(srv: &Server, part: &SessionPart, at: Option<u64>, term: i64) -> Re
                 // a primary that has been replaced may still try to take back what the new one goes on with
                 if at.is_none() && db.sessions.promises.open.lock().unwrap().get(part).is_some_and(|p| p.term > term) {
                     s.kind = Kind::Prepared(x);
-                    return err(NO_TXN, "a newer primary is in charge of this transaction");
+                    return err(NO_SUCH_TRANSACTION, "a newer primary is in charge of this transaction");
                 }
                 s.busy = true;
                 break x;
@@ -320,7 +320,7 @@ fn carry_out(srv: &Server, part: &SessionPart, at: Option<u64>, term: i64) -> Re
             }
             k => {
                 s.kind = k;
-                return if at.is_some() && matches!(s.kind, Kind::Open(_)) { err(NO_TXN, "the transaction has not promised to commit") } else { Ok(()) };
+                return if at.is_some() && matches!(s.kind, Kind::Open(_)) { err(NO_SUCH_TRANSACTION, "the transaction has not promised to commit") } else { Ok(()) };
             }
         }
     };
@@ -412,7 +412,7 @@ fn again(srv: &Server, snap: Snap, ops: &[u8]) -> Res<Open> {
     let mut names = vec![];
     for d in crate::pipeline::agg::docs(ops) {
         let ns = opt_str(d, "ns").unwrap_or("");
-        let lost = || err(1, format!("a transaction that has promised to commit cannot be taken up again: {ns}"));
+        let lost = || err(INTERNAL_ERROR, format!("a transaction that has promised to commit cannot be taken up again: {ns}"));
         let Some(x) = c.coll(db, ns, snap.ts)? else { return lost() };
         if !names.contains(&ns) {
             names.push(ns);
@@ -604,7 +604,7 @@ fn vote(srv: &Server, run: &Charge, shards: &[String]) -> Res<u64> {
         db.sessions.promises.runs.lock().unwrap().insert(*part, Run::Refused(Instant::now()));
         sure(srv)?;
         send(srv, shards, Duration::from_secs(5), &ask("_decide"));
-        return if txn::transient(e.code) { Err(e) } else { err(NO_TXN, format!("Transaction was aborted :: caused by :: {}", e.msg)) };
+        return if txn::transient(e.code) { Err(e) } else { err(NO_SUCH_TRANSACTION, format!("Transaction was aborted :: caused by :: {}", e.msg)) };
     }
     if at == 0 {
         return Ok(0); // nobody had anything to change
@@ -655,7 +655,7 @@ pub fn outcome(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             Ok(())
         }
         Ok(None) => Ok(()),
-        Err(e) if e.code == NO_TXN => {
+        Err(e) if e.code == NO_SUCH_TRANSACTION => {
             o.bool("aborted", true);
             Ok(())
         }
@@ -701,7 +701,7 @@ pub fn tend(srv: &Server) -> Res<()> {
             mesh::put_clock(o);
             o.str("$db", "admin");
         });
-        let r = send(srv, &[by], Duration::from_secs(5), &b).pop().unwrap_or_else(|| err(1, ""));
+        let r = send(srv, &[by], Duration::from_secs(5), &b).pop().unwrap_or_else(|| err(INTERNAL_ERROR, ""));
         let mut s = state.lock().unwrap();
         s.kind = kind;
         s.done();

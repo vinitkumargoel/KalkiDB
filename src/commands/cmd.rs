@@ -4,6 +4,14 @@ mod cursors;
 mod wire;
 mod writes;
 
+use crate::types::show;
+use crate::base::report;
+use crate::base::events;
+use crate::base::events::Event;
+use crate::base::cluster_part;
+use crate::base::cluster_part::Part;
+use crate::base::clock;
+use crate::base::chance;
 use crate::base::fail;
 use crate::base::lock::Mutex;
 use crate::commands::admin;
@@ -18,8 +26,8 @@ use crate::sharding::cluster;
 use crate::base::compress;
 use crate::types::collation::{self, Rule};
 use crate::base::err::*;
-use crate::engine::exec::{self, Cursor, KILLED, MOVED, Query, Run, Target, check_live, find_any, find_coll};
-use crate::sharding::mesh::{self, Mesh, Part};
+use crate::engine::exec::{self, Cursor, Query, Run, Target, check_live, find_any, find_coll};
+use crate::sharding::mesh::{self, Mesh};
 use crate::commands::explain;
 use crate::commands::failpoint::{self, Failure, Halt};
 use crate::language::expr;
@@ -31,7 +39,7 @@ use crate::storage::log::PUT;
 use crate::replication::member::Owed;
 use crate::language::meta;
 use crate::network::news::{self, Book, News, Place, Watch};
-use crate::storage::mvcc::{CONFLICT, View, WAIT};
+use crate::storage::mvcc::View;
 use crate::storage::oplog;
 use crate::storage::options::{Options, invalid};
 use crate::commands::params;
@@ -46,11 +54,11 @@ use crate::commands::server;
 use crate::commands::session::{self, Concern, W};
 use crate::pipeline::stage::{self, At};
 use crate::commands::state;
-use crate::commands::status::{self, Event, Stats};
-use crate::storage::store::{Catalog, Coll, Db, MAX_DOC, Made, USED, USES};
+use crate::commands::status::{self, Stats};
+use crate::storage::store::{Catalog, Coll, Db, Made, USED, USES};
 use crate::network::tls::Tls;
 use crate::storage::txn::{self, Held};
-use crate::language::update::{Update, new_oid};
+use crate::language::update::Update;
 use crate::commands::upkeep;
 use crate::commands::users;
 use crate::base::waits;
@@ -64,7 +72,9 @@ use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 #[allow(unused_imports)] // some are for the embed build, or for other files alone
-pub use wire::{handle, LARGE, large, name_of, only_reads, pack, sent, direct, MORE_TO_COME, EXHAUST};
+pub use wire::{handle, LARGE, large, name_of, only_reads, pack, MORE_TO_COME, EXHAUST};
+#[cfg(feature = "embed")]
+pub use wire::{sent, direct};
 use wire::LONG;
 pub use args::{by_id, generic, options, known, collation, collate, hint, natural, sort};
 use args::{takes, unknown, names, STABLE, stable};
@@ -74,7 +84,6 @@ use cursors::{get_more, kill_cursors};
 pub use writes::{ends_all, ready, may_write, fit, insert_all, Wrote, Names, update_one, starts_over, supplied, delete_one, statement, explained, modification};
 use writes::{WriteErrors, fits, insert, not_stable, update, delete, find_and_modify};
 
-pub const MAX_MSG: usize = 48_000_000;
 const BATCH_BYTES: usize = 16 << 20;
 /// What an insert may leave in memory before it hands it to the files.
 const UNWRITTEN: u64 = 4 << 20;
@@ -281,7 +290,7 @@ impl Server {
             if n > most / 10 * 9 && full.is_none_or(|t| t.elapsed().as_secs() >= 600) {
                 full = Some(Instant::now());
                 let then = if n < most { "at the limit, new documents will be refused" } else { "new documents are refused" };
-                server::say('W', "STORAGE", &format!("the indexes take {} MB of memory, and the limit (--memoryLimit) is {} MB: {then}", n >> 20, most >> 20));
+                report::say('W', "STORAGE", &format!("the indexes take {} MB of memory, and the limit (--memoryLimit) is {} MB: {then}", n >> 20, most >> 20));
             }
             if crate::storage::gate::shut() {
                 continue;
@@ -290,7 +299,7 @@ impl Server {
             more = matches!(r, Ok(true));
             if let Err(e) = r {
                 if said.0 != e.msg || said.1.elapsed().as_secs() >= 600 {
-                    server::say('E', "STORAGE", &format!("cleaning up: {}", e.msg));
+                    report::say('E', "STORAGE", &format!("cleaning up: {}", e.msg));
                     said = (e.msg, Instant::now());
                 }
             }
@@ -313,7 +322,7 @@ impl Server {
                     all.shrink_to_fit();
                 }
                 drop(all);
-                status::note(Event::CursorTimeout, gone as u64);
+                events::note(Event::CursorTimeout, gone as u64);
                 if gone > 1000 {
                     crate::network::net::trim();
                 }
@@ -609,7 +618,7 @@ fn by_uuid(e: &El) -> bool {
 fn named_by(srv: &Server, body: &[u8], id: &El, db: &str) -> Res<Vec<u8>> {
     let all = srv.db.catalog()?;
     let Some(name) = all.colls.values().find(|c| c.uuid == id.v[5..]).and_then(|c| c.ns.split_once('.')).filter(|n| n.0 == db) else { return err(NS_NOT_FOUND, "Unable to resolve uuid") };
-    Ok(oplog::doc(|o| {
+    Ok(doc(|o| {
         o.str(&String::from_utf8_lossy(id.key), name.1);
         iter(body).skip(1).for_each(|e| o.el(&e));
     }))
@@ -647,7 +656,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     let named = get(body, b"$db");
     // the old message has no such field
     if strict && named.is_none() {
-        return fail(&Err { code: 40414, msg: format!("BSON field '{name}.$db' is missing but a required field"), extra: vec![] }, o);
+        return fail(&Err { code: IDL_FAILED_TO_PARSE, msg: format!("BSON field '{name}.$db' is missing but a required field"), extra: vec![] }, o);
     }
     if let Some(Err(e)) = named.map(|e| check::option(name, &e, body)) {
         return fail(&e, o);
@@ -655,11 +664,11 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     let db = named.and_then(|e| e.as_str()).unwrap_or("admin");
     // a dot here would name another database's collections, past the rights check
     if !crate::storage::store::valid_db(db) {
-        return fail(&Err { code: 73, msg: format!("Invalid database name: '{}'", &db[..(0..=db.len().min(80)).rev().find(|&i| db.is_char_boundary(i)).unwrap()]), extra: vec![] }, o);
+        return fail(&Err { code: INVALID_NAMESPACE, msg: format!("Invalid database name: '{}'", &db[..(0..=db.len().min(80)).rev().find(|&i| db.is_char_boundary(i)).unwrap()]), extra: vec![] }, o);
     }
     let Some(sp) = spec(name) else {
-        status::note(Event::UnknownCommand, 1);
-        return fail(&Err { code: 59, msg: format!("no such command: '{name}'"), extra: vec![] }, o);
+        events::note(Event::UnknownCommand, 1);
+        return fail(&Err { code: COMMAND_NOT_FOUND, msg: format!("no such command: '{name}'"), extra: vec![] }, o);
     };
     // a command that a fail point meets may have to sleep, and batches that follow each other would hold up other clients
     let test = failpoint::any();
@@ -682,7 +691,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
             return fail(&not_stable(name), o);
         }
         if txn::barred(name, body) {
-            return fail(&Err { code: 263, msg: format!("Cannot run '{name}' in a multi-document transaction."), extra: vec![] }, o);
+            return fail(&Err { code: OPERATION_NOT_SUPPORTED_IN_TRANSACTION, msg: format!("Cannot run '{name}' in a multi-document transaction."), extra: vec![] }, o);
         }
         return fail(&Err { code: UNAUTHORIZED, msg: format!("{name} may only be run against the admin database."), extra: vec![] }, o);
     }
@@ -712,7 +721,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         None
     };
     USED.with_borrow_mut(|u| *u = None);
-    let part = mesh::part();
+    let part = cluster_part::part();
     if part == Part::Router {
         mesh::listen();
     }
@@ -762,7 +771,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if let Some(h) = cx.held.take() {
         // a document that belongs on another shard now has not been changed here, and of a view that is not all here nothing has
         // been read: the router goes on from there
-        let why = r.as_ref().err().map(|e| e.code).or(cx.failed.then_some(1)).filter(|c| !matches!(*c, shard::MOVES | router::ELSEWHERE));
+        let why = r.as_ref().err().map(|e| e.code).or(cx.failed.then_some(1)).filter(|c| !matches!(*c, WOULD_CHANGE_OWNING_SHARD | COMMAND_ON_SHARDED_VIEW_NOT_SUPPORTED_ON_MONGOD));
         txn::leave(h, name, why, moved);
     }
     let mut unmet = false;
@@ -785,7 +794,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
             });
             let mut e = in_script(e, name, &cx.ns.take().unwrap_or_else(|| arg.as_str().map_or_else(|| format!("{db}.$cmd.{name}"), |c| format!("{db}.{c}"))));
             let label = match txn {
-                Some(true) if if op_ends(name) { (txn::transient(e.code) && !txn::retriable(e.code)) && (e.code != txn::NO_TXN || short.is_none()) } else { txn::transient(e.code) || part == Part::Router && crate::sharding::across::transient(e.code) } => "TransientTransactionError",
+                Some(true) if if op_ends(name) { (txn::transient(e.code) && !txn::retriable(e.code)) && (e.code != NO_SUCH_TRANSACTION || short.is_none()) } else { txn::transient(e.code) || part == Part::Router && crate::sharding::across::transient(e.code) } => "TransientTransactionError",
                 Some(t) if txn::retriable(e.code) && (!t || op_ends(name)) => "RetryableWriteError",
                 _ => "",
             };
@@ -795,9 +804,9 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
                 if label == "RetryableWriteError" && replicated && srv.db.log.written() == wrote && !cx.fault.hit {
                     labels.push("NoWritesPerformed");
                 }
-            } else if matches!(e.code, 280 | 286 | 464) {
+            } else if matches!(e.code, CHANGE_STREAM_FATAL_ERROR | CHANGE_STREAM_HISTORY_LOST | SHARD_REMOVED_ERROR) {
                 labels.push("NonResumableChangeStreamError");
-            } else if (txn::retriable(e.code) || matches!(e.code, 13388 | 150 | 234 | 133 | 175)) && cx.streams() {
+            } else if (txn::retriable(e.code) || matches!(e.code, STALE_CONFIG | STALE_EPOCH | RETRY_CHANGE_STREAM | FAILED_TO_SATISFY_READ_PREFERENCE | QUERY_PLAN_KILLED)) && cx.streams() {
                 labels.push("ResumableChangeStreamError");
             }
             if txn::overloaded(e.code) {
@@ -811,11 +820,11 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
                 if base > 0 && has("SystemOverloadedError") && has("RetryableError") {
                     e.extra.i64("baseBackoffMS", base);
                 }
-            } else if !labels.is_empty() && !(part == Part::Router && get(&oplog::doc(|o| o.extend_from_slice(&e.extra)), b"errorLabels").is_some()) {
+            } else if !labels.is_empty() && !(part == Part::Router && get(&doc(|o| o.extend_from_slice(&e.extra)), b"errorLabels").is_some()) {
                 e.extra.raw(ARRAY, b"errorLabels", &V::array(labels.into_iter().map(V::str)).b);
             }
             e.extra.extend(short.into_iter().flatten());
-            if matches!(e.code, NOT_PRIMARY | 13435 | 13436 | 11602 | 189)
+            if matches!(e.code, NOT_PRIMARY | NOT_PRIMARY_NO_SECONDARY_OK | NOT_READY | INTERRUPTED_DUE_TO_REPL_STATE_CHANGE | STEPPED_DOWN)
                 && let Some(r) = &srv.repl
             {
                 r.put_topology(&mut e.extra);
@@ -826,7 +835,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         Ok(()) => {
             if let Some(c) = cx.concern.as_ref().filter(|_| name != "aggregate" || agg_writes(body))
                 && let Some(r) = &srv.repl
-                && let Err(e) = r.can_meet(&c.w).and_then(|_| if c.most < 0 && c.majority() { err(64, "waiting for replication timed out") } else { Ok(()) })
+                && let Err(e) = r.can_meet(&c.w).and_then(|_| if c.most < 0 && c.majority() { err(WRITE_CONCERN_TIMEOUT, "waiting for replication timed out") } else { Ok(()) })
             {
                 unmet = true;
                 c.put_error(&e, o);
@@ -868,14 +877,14 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     }
     // what isn't well formed was never the command it names
     match &failed {
-        Some(e) if matches!(e.code, TYPE | 40413..=40415) => stats.add(status::FAILED, 1),
+        Some(e) if matches!(e.code, TYPE | 40413..=IDL_UNKNOWN_FIELD) => stats.add(status::FAILED, 1),
         _ => stats.command(name, failed.is_some()),
     }
     if cx.run.new.is_some() && failed.is_none() {
         seen::plan(&cx);
     }
     if sort == 1 || matches!(name, "count" | "distinct") {
-        let sampled = if pooled { expr::random_u64() % seen::ONE_IN == 0 } else { weight > 0 && stats.get(status::REQUESTS) % (seen::ONE_IN / 16 * 16) == 0 };
+        let sampled = if pooled { chance::random_u64() % seen::ONE_IN == 0 } else { weight > 0 && stats.get(status::REQUESTS) % (seen::ONE_IN / 16 * 16) == 0 };
         if let Some(t) = start.filter(|_| sampled && failed.is_none()) {
             seen::query(&cx, t.elapsed().as_micros() as i64);
         }
@@ -889,7 +898,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         let level = cx.asks.concern.filter(|_| cx.asks.txn != 1).unwrap_or(0);
         stats.add(status::LEVEL + level + if cx.asks.txn > 0 { status::IN_TXN } else { 0 }, 1);
         if level == 0 && state::has_read_default() {
-            status::note(if cx.asks.txn > 0 { Event::TxnReadDefault } else { Event::ReadDefault }, 1);
+            events::note(if cx.asks.txn > 0 { Event::TxnReadDefault } else { Event::ReadDefault }, 1);
         }
     }
     if cx.sess.apis != 3 {
@@ -900,9 +909,9 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         }
     }
     match &failed {
-        Some(e) if e.code == TIMEOUT && get(body, b"maxTimeMS").is_none() => status::note(Event::DefaultTimeout, 1),
-        Some(e) if e.code == CONFLICT => status::note(Event::Conflict, 1),
-        Some(e) if e.code == INTERRUPTED && cx.sess.gone.load(Relaxed) => status::note(Event::Left, 1),
+        Some(e) if e.code == TIMEOUT && get(body, b"maxTimeMS").is_none() => events::note(Event::DefaultTimeout, 1),
+        Some(e) if e.code == WRITE_CONFLICT => events::note(Event::Conflict, 1),
+        Some(e) if e.code == INTERRUPTED && cx.sess.gone.load(Relaxed) => events::note(Event::Left, 1),
         _ => {}
     }
     if sort > 0 {
@@ -1073,7 +1082,7 @@ pub fn op_kind(name: &str) -> &'static str {
 /// A command as others may see it: large parts cut, secrets left out.
 pub fn shown(name: &str, body: &[u8]) -> Vec<u8> {
     let secret = matches!(name, "createUser" | "updateUser" | "saslStart" | "saslContinue" | "hello" | "isMaster" | "ismaster");
-    let named = mesh::part() == Part::Config && get(body, b"$as").is_some();
+    let named = cluster_part::part() == Part::Config && get(body, b"$as").is_some();
     if body.len() < 10_000 && !secret && !named {
         return body.to_vec();
     }
@@ -1120,28 +1129,28 @@ impl<'a> Cx<'a> {
     }
     /// The API parameters as errors show them. Shards don't hear of them.
     pub fn api(&self) -> String {
-        if get(self.body, b"apiVersion").is_none() || matches!(mesh::part(), Part::Shard | Part::Config) {
+        if get(self.body, b"apiVersion").is_none() || matches!(cluster_part::part(), Part::Shard | Part::Config) {
             return String::new();
         }
-        let part = |k: &str| get(self.body, k.as_bytes()).map(|e| format!("{k}: {}", expr::json(&e)));
+        let part = |k: &str| get(self.body, k.as_bytes()).map(|e| format!("{k}: {}", show::json(&e)));
         ["apiVersion", "apiStrict", "apiDeprecationErrors"].iter().filter_map(|k| part(k)).collect::<Vec<_>>().join(", ")
     }
     pub fn ns(&self) -> Res<String> {
         match self.arg.as_str() {
-            Some(c) if c.contains('\0') => err(73, "namespaces cannot have embedded null characters"),
-            Some(c) if c.starts_with('.') => err(73, format!("Collection names cannot start with '.': {c}")),
+            Some(c) if c.contains('\0') => err(INVALID_NAMESPACE, "namespaces cannot have embedded null characters"),
+            Some(c) if c.starts_with('.') => err(INVALID_NAMESPACE, format!("Collection names cannot start with '.': {c}")),
             Some(c) if c.contains('$') => match self.name {
-                "find" | "distinct" => err(73, format!("Invalid collection name specified '{}.{c}'", self.db)),
-                "update" | "delete" | "findAndModify" | "findandmodify" => err(73, format!("Invalid collection name: {c}")),
+                "find" | "distinct" => err(INVALID_NAMESPACE, format!("Invalid collection name specified '{}.{c}'", self.db)),
+                "update" | "delete" | "findAndModify" | "findandmodify" => err(INVALID_NAMESPACE, format!("Invalid collection name: {c}")),
                 _ => Ok(format!("{}.{c}", self.db)),
             },
-            Some(c) if matches!(self.name, "update" | "delete") && self.db.len() + c.len() >= 255 => err(73, format!("Fully qualified namespace is too long. Namespace: {}.{c} Max: 255", self.db)),
+            Some(c) if matches!(self.name, "update" | "delete") && self.db.len() + c.len() >= 255 => err(INVALID_NAMESPACE, format!("Fully qualified namespace is too long. Namespace: {}.{c} Max: 255", self.db)),
             // format!() takes ten times as long, and nearly all commands come by here
             Some(c) if !c.is_empty() => Ok([self.db, ".", c].concat()),
-            Some(_) if matches!(self.name, "validate" | "reIndex" | "compact") => err(73, format!("Invalid namespace specified '{}'", self.db)),
-            Some(_) => err(73, format!("Invalid namespace specified: {}", self.db)),
-            None if by_uuid(&self.arg) => err(73, "Collection name must be provided. UUID is not valid in this context"),
-            None => err(73, format!("Collection name has invalid type {}", type_name(self.arg.t))),
+            Some(_) if matches!(self.name, "validate" | "reIndex" | "compact") => err(INVALID_NAMESPACE, format!("Invalid namespace specified '{}'", self.db)),
+            Some(_) => err(INVALID_NAMESPACE, format!("Invalid namespace specified: {}", self.db)),
+            None if by_uuid(&self.arg) => err(INVALID_NAMESPACE, "Collection name must be provided. UUID is not valid in this context"),
+            None => err(INVALID_NAMESPACE, format!("Collection name has invalid type {}", type_name(self.arg.t))),
         }
     }
     /// Checks the types of a command's fields: s text, o object, a array, n number, b true or false, f that or a number. A ! says
@@ -1151,7 +1160,7 @@ impl<'a> Cx<'a> {
             let e = if *k == self.name { Some(self.arg) } else { get(self.body, k.as_bytes()) };
             let Some(e) = e.filter(|e| !matches!(e.t, NULL | UNDEF)) else {
                 if t.ends_with('!') {
-                    return err(40414, format!("BSON field '{}.{k}' is missing but a required field", self.name));
+                    return err(IDL_FAILED_TO_PARSE, format!("BSON field '{}.{k}' is missing but a required field", self.name));
                 }
                 continue;
             };
@@ -1221,11 +1230,11 @@ impl<'a> Cx<'a> {
         if self.sess.users.is_empty() {
             return err(UNAUTHORIZED, format!("Command {} requires authentication", self.name));
         }
-        err(UNAUTHORIZED, format!("not authorized on {} to execute command {}", self.db, expr::json(&El { t: DOC, key: b"", v: &shown(self.name, self.body) })))
+        err(UNAUTHORIZED, format!("not authorized on {} to execute command {}", self.db, show::json(&El { t: DOC, key: b"", v: &shown(self.name, self.body) })))
     }
     /// Who has no right to it learns that first, and not whether this member would do it.
     fn unsigned(&mut self, e: Err) -> Err {
-        if self.srv.auth && matches!(e.code, NOT_PRIMARY | 13435 | 13436) {
+        if self.srv.auth && matches!(e.code, NOT_PRIMARY | NOT_PRIMARY_NO_SECONDARY_OK | NOT_READY) {
             // these look into their rights by themselves
             let r = match self.name {
                 "listCollections" => admin::sees_own(self).map(|_| ()),
@@ -1242,7 +1251,7 @@ impl<'a> Cx<'a> {
                 return e;
             }
         }
-        if self.srv.auth && self.sess.users.is_empty() && matches!(e.code, NOT_PRIMARY | 13435 | 13436) && !users::nobody(self) {
+        if self.srv.auth && self.sess.users.is_empty() && matches!(e.code, NOT_PRIMARY | NOT_PRIMARY_NO_SECONDARY_OK | NOT_READY) && !users::nobody(self) {
             return Err { code: UNAUTHORIZED, msg: format!("Command {} requires authentication", self.name), extra: vec![] };
         }
         e
@@ -1253,7 +1262,7 @@ impl<'a> Cx<'a> {
         }
         guard::restore(self);
         self.refresh()?;
-        if mesh::part() == Part::Config && self.sess.ids.iter().any(auth::is_member) {
+        if cluster_part::part() == Part::Config && self.sess.ids.iter().any(auth::is_member) {
             guard::act_as(self)?;
         }
         let c = self.arg.as_str().unwrap_or("");
@@ -1273,8 +1282,8 @@ impl<'a> Cx<'a> {
             && t > if router::on() { mesh::clock() } else { self.srv.db.log.clock() }
         {
             // a time far ahead would leave no room for optimes
-            if (t >> 32) as i64 > exec::now_ms() / 1000 + 365 * 86400 {
-                return err(205, format!("New $clusterTime, {}, is too far from this node's wall clock time, {}.", t >> 32, exec::now_ms() / 1000));
+            if (t >> 32) as i64 > clock::now_ms() / 1000 + 365 * 86400 {
+                return err(CLUSTER_TIME_FAILS_RATE_LIMITER, format!("New $clusterTime, {}, is too far from this node's wall clock time, {}.", t >> 32, clock::now_ms() / 1000));
             }
             if router::on() { mesh::hear(t) } else { self.srv.db.log.advance(t) }
         }
@@ -1296,7 +1305,7 @@ impl<'a> Cx<'a> {
         let rc = opt_doc(self.body, "readConcern");
         if self.name == "getMore" {
             // a cursor goes on as it began
-            return if get(rc, b"afterClusterTime").is_some() && self.held.is_none() { err(72, "afterClusterTime is not allowed for this command") } else { Ok(()) };
+            return if get(rc, b"afterClusterTime").is_some() && self.held.is_none() { err(INVALID_OPTIONS, "afterClusterTime is not allowed for this command") } else { Ok(()) };
         }
         let usual = if state::has_read_default() && self.held.is_none() && session::reads(self.name) && opt_str(rc, "level").is_none() { state::read_default() } else { "" };
         if self.held.is_none() && (!is_empty(rc) || !usual.is_empty()) {
@@ -1330,7 +1339,7 @@ impl<'a> Cx<'a> {
             }
             if opt_str(rc, "level") == Some("snapshot") {
                 if !matches!(self.name, "find" | "aggregate" | "distinct") {
-                    return err(72, format!("{} command does not support read concern snapshot outside of a transaction", self.name));
+                    return err(INVALID_OPTIONS, format!("{} command does not support read concern snapshot outside of a transaction", self.name));
                 }
                 let (at, _) = txn::snapshot_of(self)?;
                 if shared && at.is_none() {
@@ -1405,7 +1414,7 @@ impl<'a> Cx<'a> {
     }
     /// Must clients name a version of the API, and has this one not? Other members of a cluster need not.
     fn versioned(&self) -> Res<()> {
-        let own = self.name.starts_with('_') || self.name.starts_with("replSet") || matches!(mesh::part(), Part::Shard | Part::Config);
+        let own = self.name.starts_with('_') || self.name.starts_with("replSet") || matches!(cluster_part::part(), Part::Shard | Part::Config);
         if params::NEEDS_API.load(Relaxed) && !own && get(self.body, b"apiVersion").is_none() {
             return err(498870, "The apiVersion parameter is required, please configure your MongoClient's API version");
         }
@@ -1423,7 +1432,7 @@ impl<'a> Cx<'a> {
         }
         self.failed = true;
         o.i32("n", 0);
-        o.raw(ARRAY, b"writeErrors", &V::array([V::new(DOC, &oplog::doc(|o| {
+        o.raw(ARRAY, b"writeErrors", &V::array([V::new(DOC, &doc(|o| {
             o.i32("index", 0);
             o.i32("code", code);
             o.str("errmsg", msg);
@@ -1524,19 +1533,19 @@ impl<'a> Cx<'a> {
     pub fn check_stmts(&self, n: usize) -> Res<()> {
         let Some(ids) = get(self.body, b"stmtIds").filter(|a| a.t == ARRAY) else { return Ok(()) };
         if get(self.body, b"stmtId").is_some_and(|e| !e.is_nullish()) {
-            return err(72, "May not specify both stmtId and stmtIds in write command.");
+            return err(INVALID_OPTIONS, "May not specify both stmtId and stmtIds in write command.");
         }
         if let Some(i) = ids.items().filter_map(|e| e.as_i64()).find(|i| *i < -1) {
-            return err(72, format!("Statement id must be non-negative. Got {i}"));
+            return err(INVALID_OPTIONS, format!("Statement id must be non-negative. Got {i}"));
         }
         let mut seen = HashSet::new();
         // -1 stands for none
         if let Some(twice) = ids.items().filter_map(|e| e.as_i64()).find(|&i| i != -1 && !seen.insert(i)) {
-            return err(72, format!("Statement ids must be unique within a write command. Found duplicate statement id {twice}"));
+            return err(INVALID_OPTIONS, format!("Statement ids must be unique within a write command. Found duplicate statement id {twice}"));
         }
         let k = ids.items().count();
         if k != n {
-            return err(16, format!("Number of statement ids must match the number of batch entries. Got {k} statement ids but {n} operations. Statement ids: {}", expr::json(&ids)));
+            return err(INVALID_LENGTH, format!("Number of statement ids must match the number of batch entries. Got {k} statement ids but {n} operations. Statement ids: {}", show::json(&ids)));
         }
         Ok(())
     }
@@ -1560,7 +1569,7 @@ impl<'a> Cx<'a> {
             Some(c) => extra.str("actualCollection", c.name()),
             None => extra.raw(NULL, b"actualCollection", &[]),
         }
-        Err(Err { code: 361, msg: "Collection UUID does not match that specified".into(), extra })
+        Err(Err { code: COLLECTION_UUID_MISMATCH, msg: "Collection UUID does not match that specified".into(), extra })
     }
     /// The collection to insert into, made if there is none.
     pub fn coll_or_new(&self, ns: &str) -> Res<Arc<Coll>> {
@@ -1602,15 +1611,15 @@ impl<'a> Cx<'a> {
                     }
                 }
                 b"$clusterTime" => session::cluster_time(self.name, &e)?,
-                b"apiVersion" if e.as_str() != Some("1") => return err(322, "API version must be \"1\""),
+                b"apiVersion" if e.as_str() != Some("1") => return err(API_VERSION_ERROR, "API version must be \"1\""),
                 b"apiStrict" | b"apiDeprecationErrors" if get(self.body, b"apiVersion").is_none() => return err(4886600, "Provided apiStrict and/or apiDeprecationErrors without passing apiVersion"),
                 b"apiStrict" if e.truthy() && !STABLE.contains(&self.name) => return Err(not_stable(self.name)),
                 b"txnNumber" | b"autocommit" | b"startTransaction" if e.is_nullish() => {}
                 b"txnNumber" if e.t != I64 => return err(TYPE, format!("BSON field '{}.txnNumber' is the wrong type '{}', expected type 'long'", self.name, type_name(e.t))),
                 b"autocommit" | b"startTransaction" if e.t != BOOL => return err(TYPE, format!("BSON field '{}.{}' is the wrong type '{}', expected type 'bool'", self.name, String::from_utf8_lossy(e.key), type_name(e.t))),
-                b"autocommit" if !self.has("txnNumber") => return err(72, "'autocommit' field requires a transaction number to also be specified"),
-                b"startTransaction" if !self.has("autocommit") => return err(72, "'startTransaction' field requires 'autocommit' field to also be specified"),
-                b"txnNumber" | b"autocommit" | b"startTransaction" if !self.srv.db.log.replicated() && !router::on() => return err(20, server::no_set("Transaction numbers are only allowed on a replica set member or mongos")),
+                b"autocommit" if !self.has("txnNumber") => return err(INVALID_OPTIONS, "'autocommit' field requires a transaction number to also be specified"),
+                b"startTransaction" if !self.has("autocommit") => return err(INVALID_OPTIONS, "'startTransaction' field requires 'autocommit' field to also be specified"),
+                b"txnNumber" | b"autocommit" | b"startTransaction" if !self.srv.db.log.replicated() && !router::on() => return err(ILLEGAL_OPERATION, server::no_set("Transaction numbers are only allowed on a replica set member or mongos")),
                 b"apiVersion" => self.asks.api = true,
                 b"autocommit" => self.asks.txn |= 1,
                 b"startTransaction" => self.asks.txn |= 2,
@@ -1637,7 +1646,7 @@ impl<'a> Cx<'a> {
     /// The documents of a write, and how many there are.
     pub fn docs(&self, name: &str) -> Res<(Docs<'a>, usize)> {
         match self.list(name)? {
-            (_, n) if n == 0 || n > MAX_WRITES => err(16, format!("Write batch sizes must be between 1 and {MAX_WRITES}. Got {n} operations.")),
+            (_, n) if n == 0 || n > MAX_WRITES => err(INVALID_LENGTH, format!("Write batch sizes must be between 1 and {MAX_WRITES}. Got {n} operations.")),
             r => Ok(r),
         }
     }
@@ -1660,7 +1669,7 @@ impl<'a> Cx<'a> {
                 }
                 Ok((Docs::Array(iter(e.v)), n))
             }
-            _ => err(40414, format!("BSON field '{}.{name}' is missing but a required field", self.name)),
+            _ => err(IDL_FAILED_TO_PARSE, format!("BSON field '{}.{name}' is missing but a required field", self.name)),
         }
     }
     /// The statements of an update or delete. After the first change a command has to stay on its thread, so a list
@@ -1679,7 +1688,7 @@ impl<'a> Cx<'a> {
     }
     pub fn vars(&self, from: &[u8]) -> Res<Vec<(String, V<'static>)>> {
         let one = |e: El| -> Res<(String, V<'static>)> {
-            let k = query::key_str(e.key)?;
+            let k = key_str(e.key)?;
             if matches!(k, "NOW" | "CLUSTER_TIME" | "JS_SCOPE" | "IS_MR" | "USER_ROLES") {
                 return err(4738901, format!("Attempt to set internal constant: {k}"));
             }
@@ -1743,7 +1752,7 @@ impl<'a> Cx<'a> {
 /// Checks what the types of find's options do not say.
 fn find_options(b: &[u8]) -> Res<()> {
     if get(b, b"writeConcern").is_some_and(|e| e.t == DOC) {
-        return err(72, "Command does not support writeConcern");
+        return err(INVALID_OPTIONS, "Command does not support writeConcern");
     }
     if opt_bool(b, "awaitData", false) && !opt_bool(b, "tailable", false) {
         return err(PARSE, "Cannot set 'awaitData' without also setting 'tailable'");
@@ -1759,7 +1768,7 @@ fn field_path(s: &str) -> Res<()> {
         return err(40353, "FieldPath must not end with a '.'.");
     }
     if s.len() > 400 && s.split('.').count() > 200 {
-        return err(15, "FieldPath is too long");
+        return err(OVERFLOW, "FieldPath is too long");
     }
     for part in s.split('.') {
         if part.is_empty() {
@@ -1785,7 +1794,7 @@ pub fn projection(b: &[u8], vars: &[(String, V<'static>)]) -> Res<Option<Proj>> 
 }
 /// What a router wants to know of each document.
 fn told(b: &[u8]) -> u8 {
-    if mesh::part() == Part::Shard { opt_int(b, "_asks", 0) as u8 } else { 0 }
+    if cluster_part::part() == Part::Shard { opt_int(b, "_asks", 0) as u8 } else { 0 }
 }
 pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
     find_options(b)?;
@@ -1796,7 +1805,7 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
     let sorted = if sort.is_empty() { 0 } else { meta::SORT };
     let (proj, asks) = meta::knowing(known | sorted | meta::FIND, || meta::asking(|| projection(b, &vars)))?;
     if (filter.computes() || asks_expr(opt_doc(b, "filter"))) && proj.as_ref().is_some_and(Proj::positional) {
-        return err(224, "$expr is not allowed in this context");
+        return err(QUERY_FEATURE_NOT_ALLOWED, "$expr is not allowed in this context");
     }
     if filter.scripts() && proj.as_ref().is_some_and(Proj::positional) {
         return bad("$where is not allowed in this context");
@@ -1866,11 +1875,11 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if series || coll.as_ref().is_some_and(|c| c.is_view()) || oplog || coll.is_none() && users::system(cx, cx.arg.as_str().unwrap())?.is_some() {
         for k in ["min", "max", "returnKey", "showRecordId"] {
             if get(b, k.as_bytes()).is_some_and(|e| if e.t == DOC { !is_empty(e.v) } else { e.truthy() }) {
-                return err(168, format!("Option {k} not supported in aggregation."));
+                return err(INVALID_PIPELINE_OPERATOR, format!("Option {k} not supported in aggregation."));
             }
         }
         if opt_bool(b, "tailable", false) && !oplog {
-            return err(168, "Tailable cursors are not supported in aggregation.");
+            return err(INVALID_PIPELINE_OPERATOR, "Tailable cursors are not supported in aggregation.");
         }
     }
     if !series && (coll.as_ref().is_some_and(|c| c.is_view()) || oplog || coll.is_none() && users::system(cx, cx.arg.as_str().unwrap())?.is_some()) {
@@ -1932,7 +1941,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         query::unordered_too(&q.filter)?;
     }
     if tail && coll.as_ref().is_some_and(|c| c.series) {
-        return err(168, "Tailable cursors are not supported in aggregation.");
+        return err(INVALID_PIPELINE_OPERATOR, "Tailable cursors are not supported in aggregation.");
     }
     if tail {
         if single {
@@ -1947,7 +1956,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if q.filter.near().is_some() {
             return bad("Tailable cursors and geo $near cannot be used together");
         }
-        q.hint = Some(oplog::doc(|o| o.doc("", &oplog::doc(|o| o.i32("$natural", 1)))));
+        q.hint = Some(doc(|o| o.doc("", &doc(|o| o.i32("$natural", 1)))));
     }
     let batch = opt_int(b, "batchSize", 101);
     fits(&q.filter, coll.as_deref(), &ns, true)?;
@@ -1966,7 +1975,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     open_cursor(cx, Kind::Find(Box::new(cu), proj), ns, batch as usize, single, light, o)
 }
 fn end_txn(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    let Some(h) = &mut cx.held else { return err(20, server::no_set("Transaction numbers are only allowed on a replica set member or mongos")) };
+    let Some(h) = &mut cx.held else { return err(ILLEGAL_OPERATION, server::no_set("Transaction numbers are only allowed on a replica set member or mongos")) };
     if cx.name == "abortTransaction" { txn::rollback(h) } else { txn::commit(h).map(|_| ()) }
 }
 /// The collections a pipeline on `from` reads, and the right that takes for each.
@@ -2027,7 +2036,7 @@ fn deep(cx: &Cx, db: &str, name: &str, seen: &mut Vec<String>) -> Res<()> {
     while let Some(v) = find_any(&cx.srv.db, &cx.run, &on)?.and_then(|c| c.options().view.clone()) {
         depth += 1;
         if depth >= 20 {
-            return err(165, format!("Failed to resolve view '{ns} :: caused by :: View depth too deep or view cycle detected; maximum depth is 20"));
+            return err(VIEW_DEPTH_LIMIT_EXCEEDED, format!("Failed to resolve view '{ns} :: caused by :: View depth too deep or view cycle detected; maximum depth is 20"));
         }
         for (db, c, _) in reads(db, &v.on, &El { t: ARRAY, key: b"", v: &v.pipeline })?.iter().filter(|r| r.2 == "find") {
             deep(cx, db, c, seen)?;
@@ -2044,7 +2053,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     if let Some(v) = coll.as_deref().filter(|c| c.is_view())
         && collation("aggregate", body)?.is_some_and(|r| !collation::same(r, v.rule))
     {
-        return err(167, "Cannot override a view's default collation");
+        return err(OPTION_NOT_SUPPORTED_ON_VIEW, "Cannot override a view's default collation");
     }
     // a change stream does not take on the collation of its collection
     let stream = is_change_stream(body);
@@ -2067,7 +2076,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     for (db, c, _) in read.iter().filter(|r| r.2 == "find" && Some(&r.1[..]) != from) {
         let ns = format!("{db}.{c}");
         if find_any(&srv.db, &cx.run, &ns)?.is_some_and(|v| v.is_view() && !collation::same(rule, v.rule)) {
-            return err(167, format!("Cannot override a view's default collation{ns}"));
+            return err(OPTION_NOT_SUPPORTED_ON_VIEW, format!("Cannot override a view's default collation{ns}"));
         }
     }
     read.iter().filter(|r| r.2 == "find").try_for_each(|r| deep(cx, &r.0, &r.1, &mut vec![]))?;
@@ -2078,7 +2087,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         && n == "$changeStream"
         && let Some(n) = from.filter(|n| n.starts_with("system."))
     {
-        return err(73, format!("$changeStream may not be opened on the internal {}.{n} collection", cx.db));
+        return err(INVALID_NAMESPACE, format!("$changeStream may not be opened on the internal {}.{n} collection", cx.db));
     }
     let mut made = None;
     if let Some(Stage::Source(n, e)) = stages.first()
@@ -2096,10 +2105,10 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         && n == "$changeStream"
     {
         if coll.as_deref().is_some_and(Coll::is_view) {
-            return err(166, format!("Namespace {ns} is a view, not a collection"));
+            return err(COMMAND_NOT_SUPPORTED_ON_VIEW, format!("Namespace {ns} is a view, not a collection"));
         }
         if let Some(l) = opt_str(opt_doc(body, "readConcern"), "level").filter(|l| *l != "majority") {
-            return err(72, format!("Command aggregate does not support {{ readConcern: {{ level: \"{l}\", provenance: \"clientSupplied\" }} }} :: caused by :: Aggregation stage $changeStream cannot run with a readConcern other than 'majority'. Current readConcern: {l}"));
+            return err(INVALID_OPTIONS, format!("Command aggregate does not support {{ readConcern: {{ level: \"{l}\", provenance: \"clientSupplied\" }} }} :: caused by :: Aggregation stage $changeStream cannot run with a readConcern other than 'majority'. Current readConcern: {l}"));
         }
         let s = Stream::open(&srv.db, cx.db, from, &get(e, b"").unwrap())?;
         follow::check_stages(&p)?;
@@ -2125,13 +2134,13 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
 pub fn exact_out(b: &[u8]) -> Res<()> {
     let out = get(b, b"pipeline").and_then(|p| p.items().filter_map(|s| iter(s.v).next()).find(|s| matches!(s.key, b"$out" | b"$merge")).map(|s| String::from_utf8_lossy(s.key).into_owned()));
     match out.filter(|_| opt_str(opt_doc(b, "readConcern"), "level") == Some("linearizable")) {
-        Some(s) => err(72, format!("Command aggregate does not support {{ readConcern: {{ level: \"linearizable\", provenance: \"clientSupplied\" }} }} :: caused by :: {s} cannot be used with a 'linearizable' read concern level")),
+        Some(s) => err(INVALID_OPTIONS, format!("Command aggregate does not support {{ readConcern: {{ level: \"linearizable\", provenance: \"clientSupplied\" }} }} :: caused by :: {s} cannot be used with a 'linearizable' read concern level")),
         None => Ok(()),
     }
 }
 fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if get(cx.body, b"pipeline").is_none() {
-        return err(40414, "BSON field 'aggregate.pipeline' is missing but a required field");
+        return err(IDL_FAILED_TO_PARSE, "BSON field 'aggregate.pipeline' is missing but a required field");
     }
     if opt_bool(cx.body, "explain", false) {
         if get(cx.body, b"writeConcern").is_some() {
@@ -2142,7 +2151,7 @@ fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     match cx.arg.as_str() {
         Some(_) => _ = cx.ns()?,
         _ if cx.arg.is_num() && (cx.arg.as_f64() == 1.0) => {}
-        _ if !cx.arg.is_num() => return err(73, format!("Collection name has invalid type {}", type_name(cx.arg.t))),
+        _ if !cx.arg.is_num() => return err(INVALID_NAMESPACE, format!("Collection name has invalid type {}", type_name(cx.arg.t))),
         _ => return bad("Invalid command format: the 'aggregate' field must specify a collection name or 1"),
     }
     stage::listed(&get(cx.body, b"pipeline").unwrap_or(El::MISSING))?;
@@ -2190,7 +2199,7 @@ fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             return bad("limit value is not a valid number");
         }
         if l.as_i64().is_none() {
-            return err(PARSE, format!("Expected an integer: limit: {}", expr::json(&l)));
+            return err(PARSE, format!("Expected an integer: limit: {}", show::json(&l)));
         }
     }
     let ns = cx.ns()?;
@@ -2216,7 +2225,7 @@ fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let Some(key) = opt_str(cx.body, "key") else { return err(40414, "BSON field 'distinct.key' is missing but a required field") };
+    let Some(key) = opt_str(cx.body, "key") else { return err(IDL_FAILED_TO_PARSE, "BSON field 'distinct.key' is missing but a required field") };
     if key.contains('\0') {
         return err(9527900, "illegal embedded NUL byte");
     }
@@ -2229,7 +2238,7 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let c = c.look()?;
         let mut same = c.ready().filter(|i| !i.def.hidden && El { t: DOC, key: b"", v: &i.def.key_doc }.same(&h));
         if let (Some(i), Some(_)) = (same.next(), same.next()) {
-            hint = Some(oplog::doc(|o| o.str("", &i.def.name)));
+            hint = Some(doc(|o| o.str("", &i.def.name)));
         }
     }
     let filter = expr::early(|| cx.filter(get(cx.body, b"query").filter(|q| !q.is_nullish()))).map_err(|e| no_builtin(e, "distinct", &ns))?;

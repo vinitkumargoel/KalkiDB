@@ -68,7 +68,7 @@ fn within<'a>(c: &Call, a: &[V<'a>], (low, high, text): Range, f: fn(f64) -> f64
         }
     };
     if !inside {
-        let shown = if x.t == DEC { crate::language::expr::dec_string(x.v) } else { general(x.as_f64(), 6) };
+        let shown = if x.t == DEC { crate::types::show::dec_string(x.v) } else { general(x.as_f64(), 6) };
         return err(50989, format!("cannot apply {} to {shown}, value must be in {text}", c.name()));
     }
     real(c, a, f, d)

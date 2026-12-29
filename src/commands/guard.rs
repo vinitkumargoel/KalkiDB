@@ -5,7 +5,7 @@ use crate::types::bson::*;
 use crate::commands::cmd::{self, Cx, Server};
 use crate::base::err::*;
 use crate::storage::store::{Role, User};
-use crate::storage::oplog::doc;
+use crate::types::bson::doc;
 use crate::pipeline::stage::{self, At};
 use crate::{commands::admin, commands::explain, commands::rights, sharding::router, commands::upkeep, commands::users};
 use std::hash::Hasher;
@@ -39,7 +39,7 @@ pub fn learn(srv: &Server) -> Res<()> {
     });
     let d = srv.mesh.as_ref().unwrap().config()?.ask(&ask, Duration::from_secs(5))?;
     let (Some(u), Some(r)) = (get(&d, b"users"), get(&d, b"roles")) else { return Ok(()) };
-    let odd = || Err { code: 8, msg: "the config servers have users or roles that this router does not understand".into(), extra: vec![] };
+    let odd = || Err { code: UNKNOWN_ERROR, msg: "the config servers have users or roles that this router does not understand".into(), extra: vec![] };
     let users: Vec<User> = u.items().map(|d| User::parse(d.v)).collect::<Option<_>>().ok_or_else(odd)?;
     let roles: Vec<Role> = r.items().map(|d| Role::parse(d.v)).collect::<Option<_>>().ok_or_else(odd)?;
     let mut cat = srv.db.change_catalog();

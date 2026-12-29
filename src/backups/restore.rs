@@ -7,7 +7,7 @@
 use crate::backups::archive::{Archive, Full, Line, chain};
 use crate::types::bson::*;
 use crate::base::err::*;
-use crate::language::expr::json;
+use crate::types::show::json;
 use crate::storage::log::{Log, NOTE, Rec, SEG, Stamp};
 use crate::replication::member::get_stamp;
 use crate::replication::pull::{Place, get_recs, place};
@@ -212,8 +212,8 @@ fn run(ask: &Ask) -> Res<Done> {
     };
     let made = match std::fs::read_dir(&ask.to).map(|mut d| d.next().is_none()) {
         Ok(true) => false,
-        Ok(false) if ask.to.join(STAGE).exists() => return err(1, format!("{} is left over from a restore that was cut short: delete it first", ask.to.display())),
-        Ok(false) => return err(1, format!("{} is not empty: give a new directory", ask.to.display())),
+        Ok(false) if ask.to.join(STAGE).exists() => return err(INTERNAL_ERROR, format!("{} is left over from a restore that was cut short: delete it first", ask.to.display())),
+        Ok(false) => return err(INTERNAL_ERROR, format!("{} is not empty: give a new directory", ask.to.display())),
         Err(e) if e.kind() == ErrorKind::NotFound => {
             std::fs::DirBuilder::new().mode(0o700).create(&ask.to).or_else(|e| at(&ask.to, e))?;
             true
@@ -238,32 +238,32 @@ fn run(ask: &Ask) -> Res<Done> {
     r
 }
 fn at<T>(p: &Path, e: io::Error) -> Res<T> {
-    err(1, format!("{}: {e}", p.display()))
+    err(INTERNAL_ERROR, format!("{}: {e}", p.display()))
 }
 /// The configuration of a config server is only valid for one, so this takes the part that the data was made in.
 fn play(dir: &Path) {
     let d = std::fs::read(dir.join("replset")).unwrap_or_default();
     let keeps = crate::storage::store::sealed(&d).is_some_and(|d| opt_bool(opt_doc(d, "config"), "configsvr", false));
-    crate::sharding::mesh::be(if keeps { crate::sharding::mesh::Part::Config } else { crate::sharding::mesh::Part::None });
+    crate::base::cluster_part::be(if keeps { crate::base::cluster_part::Part::Config } else { crate::base::cluster_part::Part::None });
 }
 /// Makes sure that a directory holds a database which nobody changes, now or while the file returned is open.
 fn source(dir: &Path) -> Res<Option<File>> {
     if !dir.join("catalog").exists() {
-        return err(1, format!("{} is no backup: it has no file \"catalog\"", dir.display()));
+        return err(INTERNAL_ERROR, format!("{} is no backup: it has no file \"catalog\"", dir.display()));
     }
     if dir.extension().is_some_and(|x| x == "partial") {
-        return err(1, format!("{} is a backup that was cut short", dir.display()));
+        return err(INTERNAL_ERROR, format!("{} is a backup that was cut short", dir.display()));
     }
     play(dir);
     if Repl::half(dir)? {
-        return err(1, format!("{} holds only a part of the data: the server was still copying it from another member", dir.display()));
+        return err(INTERNAL_ERROR, format!("{} holds only a part of the data: the server was still copying it from another member", dir.display()));
     }
     let lock = match File::open(dir.join("lock")) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None), // a backup nobody has opened
         r => r.or_else(|e| at(&dir.join("lock"), e))?,
     };
     match lock.try_lock() {
-        Err(TryLockError::WouldBlock) => err(1, format!("a server is using {}: make a backup of it with createBackup, and use that", dir.display())),
+        Err(TryLockError::WouldBlock) => err(INTERNAL_ERROR, format!("a server is using {}: make a backup of it with createBackup, and use that", dir.display())),
         Err(TryLockError::Error(e)) => at(dir, e),
         Ok(()) => Ok(Some(lock)),
     }
@@ -299,7 +299,7 @@ fn settle(stage: &Path, to: &Path) -> Res<()> {
     Ok(())
 }
 fn text(p: &Path) -> Res<&str> {
-    p.to_str().ok_or_else(|| Err { code: 1, msg: "the name of the directory must be valid UTF-8".into(), extra: vec![] })
+    p.to_str().ok_or_else(|| Err { code: INTERNAL_ERROR, msg: "the name of the directory must be valid UTF-8".into(), extra: vec![] })
 }
 fn fill(backup: &Path, changes: &Path, ask: &Ask, stage: &Path) -> Res<Done> {
     let before = ask.before.unwrap();
@@ -313,7 +313,7 @@ fn fill(backup: &Path, changes: &Path, ask: &Ask, stage: &Path) -> Res<Done> {
     }
     let cut = Repl::to_cut(backup)?;
     if cut.is_some() {
-        return err(1, format!("{} was about to undo changes that its set never confirmed: start and stop a server on it first, or use another backup", backup.display()));
+        return err(INTERNAL_ERROR, format!("{} was about to undo changes that its set never confirmed: start and stop a server on it first, or use another backup", backup.display()));
     }
     let db = Db::open(text(stage)?, true, None).or_else(|e| at(backup, e))?;
     let (entries, left) = replay(backup, changes, before, &db)?;
@@ -373,13 +373,13 @@ impl<'a> Replay<'a> {
 /// they are, and what the first one left out is.
 fn replay(backup: &Path, changes: &Path, before: Before, db: &Db) -> Res<(u64, Option<String>)> {
     let (old, new) = (backup.display(), changes.display());
-    let none = |dir| err(1, format!("{dir} has no operation log, which says when each change was made: the server has to run with --replSet, if only as a set of one member"));
+    let none = |dir| err(INTERNAL_ERROR, format!("{dir} has no operation log, which says when each change was made: the server has to run with --replSet, if only as a set of one member"));
     let begin = db.log.last();
     if begin.ts == 0 {
         return none(old);
     }
     if before.reached(&begin) {
-        return err(1, format!("{old} is too new: its last change is from {}, and changes from {before} on are to be left out. Use an older backup", when(&begin)));
+        return err(INTERNAL_ERROR, format!("{old} is too new: its last change is from {}, and changes from {before} on are to be left out. Use an older backup", when(&begin)));
     }
     let log = Log::look(text(changes)?).or_else(|e| at(changes, e))?;
     let end = log.last();
@@ -387,14 +387,14 @@ fn replay(backup: &Path, changes: &Path, before: Before, db: &Db) -> Res<(u64, O
         return none(new);
     }
     if end.ts < begin.ts {
-        return err(1, format!("{new} ends at {}, before {old}, which ends at {}. --backup names the older one, and --changes the newer one", when(&end), when(&begin)));
+        return err(INTERNAL_ERROR, format!("{new} ends at {}, before {old}, which ends at {}. --backup names the older one, and --changes the newer one", when(&end), when(&begin)));
     }
     let mut next = match place(&log, &begin) {
         Place::Here(p) if same(&log, &begin) => p,
         Place::Gone => {
-            return err(1, format!("there is a gap: {old} ends at {}, and the operation log in {new} begins after that. Use backups that are closer together, or keep a longer log with --oplogSize", when(&begin)));
+            return err(INTERNAL_ERROR, format!("there is a gap: {old} ends at {}, and the operation log in {new} begins after that. Use backups that are closer together, or keep a longer log with --oplogSize", when(&begin)));
         }
-        _ => return err(1, format!("{new} does not go on from {old}, which ends at {}: they are of different servers, or that change was undone in a rollback", when(&begin))),
+        _ => return err(INTERNAL_ERROR, format!("{new} does not go on from {old}, which ends at {}: they are of different servers, or that change was undone in a rollback", when(&begin))),
     };
     let mut to = Replay::new(db, Some(before));
     loop {
@@ -434,13 +434,13 @@ const HANDS: usize = 4;
 /// Makes the data out of the newest full backup before the moment and the changes after it.
 fn fetch(from: &str, line: Option<&str>, key: &Option<Key>, ask: &Ask, stage: &Path) -> Res<Done> {
     let before = ask.before;
-    let a = Archive::open(from, key.clone())?.ok_or_else(|| Err { code: 1, msg: format!("{from} holds no backup"), extra: vec![] })?;
+    let a = Archive::open(from, key.clone())?.ok_or_else(|| Err { code: INTERNAL_ERROR, msg: format!("{from} holds no backup"), extra: vec![] })?;
     let a = Arc::new(a);
     let mut lines = a.lines()?;
     if let Some(l) = line {
         lines.retain(|x| x.id == l);
         if lines.is_empty() {
-            return err(1, format!("{from} has no line {l}: kalkidb backup list shows them"));
+            return err(INTERNAL_ERROR, format!("{from} has no line {l}: kalkidb backup list shows them"));
         }
     }
     let mut notes = vec![];
@@ -448,7 +448,7 @@ fn fetch(from: &str, line: Option<&str>, key: &Option<Key>, ask: &Ask, stage: &P
         && lines.iter().any(|l| !l.part.is_empty())
     {
         // each server has a clock of its own, but the optimes of a cluster go along with each other
-        return err(1, format!("this is a part of a sharded cluster, and a time is not the same moment on all its servers. --before {}:0 is, or what kalkidb backup common says", ms / 1000));
+        return err(INTERNAL_ERROR, format!("this is a part of a sharded cluster, and a time is not the same moment on all its servers. --before {}:0 is, or what kalkidb backup common says", ms / 1000));
     }
     // the newest line that goes back far enough, and its full backups that do, newest first
     for l in lines.iter().rev() {
@@ -476,7 +476,7 @@ fn fetch(from: &str, line: Option<&str>, key: &Option<Key>, ask: &Ask, stage: &P
                 Err(e) if matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::NotFound) => {
                     let made = time(f.wall);
                     if fulls.is_empty() {
-                        return err(1, format!("the full backup of {made} is damaged, and there is no older one: {e}"));
+                        return err(INTERNAL_ERROR, format!("the full backup of {made} is damaged, and there is no older one: {e}"));
                     }
                     let m = format!("WARNING: the full backup of {made} is damaged, so an older one was used, with more changes on top: {e}");
                     eprintln!("restore: {m}");
@@ -488,8 +488,8 @@ fn fetch(from: &str, line: Option<&str>, key: &Option<Key>, ask: &Ask, stage: &P
         }
     }
     match before {
-        Some(b) => err(1, format!("{from} holds no full backup from before {b}: kalkidb backup list shows how far it goes back")),
-        None => err(1, format!("{from} holds no full backup yet")),
+        Some(b) => err(INTERNAL_ERROR, format!("{from} holds no full backup from before {b}: kalkidb backup list shows how far it goes back")),
+        None => err(INTERNAL_ERROR, format!("{from} holds no full backup yet")),
     }
 }
 fn end_of(a: &Archive, f: &Full) -> Res<Stamp> {
@@ -540,7 +540,7 @@ fn go_on(a: &Arc<Archive>, l: &Line, f: &Full, ask: &Ask, stage: &Path, mut note
             let b = match r {
                 Ok(b) => b,
                 Err(e) if matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::NotFound) => {
-                    return err(1, format!("changes are damaged: {e}. What came before them can be restored with --before {}:{}", p.from.ts >> 32, p.from.ts as u32 + 1));
+                    return err(INTERNAL_ERROR, format!("changes are damaged: {e}. What came before them can be restored with --before {}:{}", p.from.ts >> 32, p.from.ts as u32 + 1));
                 }
                 Err(e) => return at(Path::new(&p.name), e),
             };
@@ -553,7 +553,7 @@ fn go_on(a: &Arc<Archive>, l: &Line, f: &Full, ask: &Ask, stage: &Path, mut note
                     i += 1;
                 }
                 i += 1;
-                let Some(s) = recs[i - 1].stamp() else { return err(1, format!("{} is damaged", p.name)) };
+                let Some(s) = recs[i - 1].stamp() else { return err(INTERNAL_ERROR, format!("{} is damaged", p.name)) };
                 if s.ts <= begin.ts {
                     (from, whole) = (i, i);
                 } else if to.reached(&s) {
@@ -570,7 +570,7 @@ fn go_on(a: &Arc<Archive>, l: &Line, f: &Full, ask: &Ask, stage: &Path, mut note
         if left.is_none() {
             let last = db.log.last();
             match (more, before) {
-                (Some(m), Some(b)) => return err(1, format!("changes between {} and {} are missing from the backup, so {b} can't be restored. --before {}:{} brings back everything up to there", when(&last), when(&m.from), last.ts >> 32, last.ts as u32 + 1)),
+                (Some(m), Some(b)) => return err(INTERNAL_ERROR, format!("changes between {} and {} are missing from the backup, so {b} can't be restored. --before {}:{} brings back everything up to there", when(&last), when(&m.from), last.ts >> 32, last.ts as u32 + 1)),
                 (Some(m), None) => notes.push(format!("WARNING: this is not the newest data. Changes between {} and {} are missing from the backup, and no full backup has been made since", when(&last), when(&m.from))),
                 (None, Some(Before::Time(ms))) if a.told(&l.id) >= ms => {} // nothing happened between the last change and that moment
                 (None, Some(Before::Optime(ts))) if end.ts + 1 >= ts => {}
@@ -602,7 +602,7 @@ fn resettle(db: &Db, hosts: &[String]) -> Res<(Option<&'static str>, Vec<String>
     let put = |ns: &str, d: &[u8], key: &str| -> Res<String> {
         let at = opt_str(d, key).unwrap_or("");
         let Some(new) = now(at) else { return Ok(at.into()) };
-        let d = crate::storage::oplog::doc(|o| iter(d).for_each(|e| if e.key == key.as_bytes() { o.str(key, new) } else { o.el(&e) }));
+        let d = crate::types::bson::doc(|o| iter(d).for_each(|e| if e.key == key.as_bytes() { o.str(key, new) } else { o.el(&e) }));
         // as its primary would: nobody else has this data
         db.log.allow(Some(db.log.last().term));
         let r = crate::commands::state::keep(db, ns, opt_str(&d, "_id").unwrap_or(""), Some(&d));
@@ -624,7 +624,7 @@ fn resettle(db: &Db, hosts: &[String]) -> Res<(Option<&'static str>, Vec<String>
         notes.push(format!("These config servers will look for the shard {} at {at}.", opt_str(d, "_id").unwrap_or("")));
     }
     if notes.is_empty() {
-        return if hosts.is_empty() { Ok((None, notes)) } else { err(1, "--hosts is for a sharded cluster, and this data is of none") };
+        return if hosts.is_empty() { Ok((None, notes)) } else { err(INTERNAL_ERROR, "--hosts is for a sharded cluster, and this data is of none") };
     }
     notes.push("If one of them has moved, restore with --hosts.".into());
     Ok((Some(if own.is_some() { "shard" } else { "config" }), notes))
@@ -661,7 +661,7 @@ fn describe(db: &Db, group: &[Rec]) -> String {
             crate::storage::oplog::HIDDEN => "internal change of",
             _ => "update of",
         };
-        let id = get(r.data, b"_id").map_or(String::new(), |id| format!(" {}", short(&crate::storage::oplog::doc(|o| o.el(&id)))));
+        let id = get(r.data, b"_id").map_or(String::new(), |id| format!(" {}", short(&crate::types::bson::doc(|o| o.el(&id)))));
         format!("{kind} {ns}{id}")
     };
     let (Some(first), Some(last)) = (group.first(), group.last()) else { return String::new() };

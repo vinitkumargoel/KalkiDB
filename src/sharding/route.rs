@@ -4,13 +4,11 @@ use crate::types::bson::*;
 use crate::types::collation;
 use crate::base::err::*;
 use crate::base::hash::Md5;
-use crate::storage::oplog::doc;
+use crate::types::bson::doc;
 use crate::engine::plan;
 use crate::language::query::{M, Path};
 use std::sync::Arc;
 
-/// The router's idea of where the documents are is out of date.
-pub const STALE: i32 = 13388;
 
 #[derive(Clone)]
 pub struct Home {
@@ -110,7 +108,7 @@ impl Key {
             for s in &p.segs {
                 e = if e.t == DOC { get(e.v, s).unwrap_or(El::MISSING) } else { El::MISSING };
                 if e.t == ARRAY {
-                    return err(61, format!("Shard key cannot contain array values or array descendants, but {} has them in {}", p.s, crate::language::expr::json(&El { t: DOC, key: b"", v: d })));
+                    return err(SHARD_KEY_NOT_FOUND, format!("Shard key cannot contain array values or array descendants, but {} has them in {}", p.s, crate::types::show::json(&El { t: DOC, key: b"", v: d })));
                 }
             }
             out.push(e);
@@ -247,7 +245,7 @@ impl Route {
         let mut r = self.clone();
         for c in r.table.iter_mut().flat_map(|t| &mut t.chunks).filter(|c| c.since > ts) {
             let Some(old) = c.before.iter().find(|x| x.0 <= ts) else {
-                return err(246, format!("Unable to read from a snapshot of {}: it is not known any more where all of its data was at that time", self.ns));
+                return err(SNAPSHOT_UNAVAILABLE, format!("Unable to read from a snapshot of {}: it is not known any more where all of its data was at that time", self.ns));
             };
             (c.since, c.shard) = old.clone();
         }
@@ -292,7 +290,7 @@ impl Route {
                 // read while they changed, two of them may overlap or leave a gap
                 let whole = chunks.first().is_some_and(|c| iter(&c.min).all(|e| e.t == MINKEY)) && chunks.last().is_some_and(|c| iter(&c.max).all(|e| e.t == MAXKEY)) && chunks.windows(2).all(|w| w[0].max == w[1].min);
                 if !whole {
-                    return err(STALE, format!("no chunks are known of {ns}"));
+                    return err(STALE_CONFIG, format!("no chunks are known of {ns}"));
                 }
                 let version = chunks.iter().map(|c| c.at >> 32).max().unwrap();
                 let flag = |k| opt_bool(c.v, k, false);
