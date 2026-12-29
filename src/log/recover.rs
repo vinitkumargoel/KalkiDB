@@ -93,6 +93,8 @@ pub(super) struct Head {
     pub(super) inside: bool,
     /// The file "list" was there before it.
     pub(super) listed: bool,
+    /// Where its records end, where the file is longer than that. 0: it isn't.
+    pub(super) end: u64,
     /// The newest optime before it, in case all records that have one are cleaned away.
     pub(super) start: Stamp,
 }
@@ -104,7 +106,7 @@ impl Head {
         }
         let known = sum_before(h) == rd32(&h[60..]);
         let start = if known { Stamp { ts: rd64(&h[48..]), term: rd32(&h[56..]), ..NEVER } } else { NEVER };
-        Some(Head { seq: rd64(&h[8..]), want: rd64(&h[16..]), safe: h[40] == 1, inside: h[24] == 1, listed: h[30] == 1, start })
+        Some(Head { seq: rd64(&h[8..]), want: rd64(&h[16..]), safe: h[40] == 1, inside: h[24] == 1, listed: h[30] == 1, end: rd32(&h[44..]) as u64, start })
     }
 }
 impl Log {
@@ -256,7 +258,8 @@ impl Log {
             let is_last = i + 1 == seqs.len();
             if !is_last {
                 let next = found.get(&(seq + 1));
-                let (want, safe) = next.map_or((len, true), |n| (n.3.want, n.3.safe));
+                let own = if head.end != 0 { head.end } else { len };
+                let (want, safe) = next.map_or((own, true), |n| (n.3.want, n.3.safe));
                 if pos != want {
                     if safe {
                         return Err(io::Error::other(format!("segment {slot:05}.seg is damaged at byte {pos} of {want}. {RESTORE}")));
@@ -323,6 +326,9 @@ impl Log {
             }
             // newest first: a crash in here leaves a log that merely ends later
             for &(slot, _) in rest[1..].iter().rev() {
+                if sys::DIRECT {
+                    log.unmap(slot)?;
+                }
                 std::fs::remove_file(log.path(slot))?;
                 sys::sync_dir(&log.dir)?;
                 taken[slot] = false;
@@ -389,9 +395,22 @@ impl Log {
             (t.slot, t.seq, t.pos, t.alloc, t.file) = (slot, seq, pos, pos, Arc::new(file));
             t.file.sync_all()?;
             sys::sync_dir(&log.dir)?;
+            let old = log.format(slot) < FORMAT;
+            if sys::DIRECT {
+                let room = SEG.min((pos + 1).next_multiple_of(sys::GRAIN));
+                log.unmap(slot)?;
+                let t = log.tail.get_mut().unwrap();
+                sys::reserve_room(&t.file, pos, room)?;
+                // it is not full after all, if it once was
+                t.file.write_all_at(&[0; 4], 44)?;
+                (t.alloc, t.window, t.pushed, t.old) = (room, SEG, pos, old);
+                let file = t.file.clone();
+                log.map_to_write(slot, &file, 0, room)?;
+                return Ok(log);
+            }
             // the window starts at the chunk the next record goes to, with what the file has of it
             let from = pos / CHUNK * CHUNK;
-            let (have, old) = (log.bytes(slot, from, pos).to_vec(), log.format(slot) < FORMAT);
+            let have = log.bytes(slot, from, pos).to_vec();
             if from < SEG {
                 log.lay(slot, from, SEG.min(from + CHUNK))?; // else it is full, and there is nothing to lay
             }

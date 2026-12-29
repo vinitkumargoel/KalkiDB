@@ -14,9 +14,7 @@ use crate::own::{Own, own};
 use crate::shred;
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::atomic::{AtomicI32, AtomicPtr};
-use std::sync::{Mutex, Once, OnceLock, Weak};
+use std::sync::{Mutex, OnceLock, Weak};
 use std::thread::{JoinHandle, Thread};
 
 /// In a header: the file is packed. Programs that don't know it refuse the data.
@@ -331,7 +329,7 @@ impl Packs {
     /// The content is all there before anybody can read any of it.
     fn show(&self, b: usize, content: &[u8]) -> io::Result<()> {
         self.room.get().unwrap().write_all_at(content, b as u64 * BLOCK)?;
-        let open = || check(unsafe { libc::mprotect(self.addr(b), BLOCK as usize, libc::PROT_READ) }); // SAFETY: a part of our reservation
+        let open = || unsafe { sys::show(self.addr(b).cast(), BLOCK as usize) }; // SAFETY: a part of our reservation
         // too many mappings: fewer blocks, fewer mappings. (who holds the hand may be waiting for this block, so no waiting for it)
         for _ in 0..1000 {
             if open().is_ok() {
@@ -414,8 +412,8 @@ impl Packs {
     fn hide(&self, b: usize, n: usize) {
         let len = n * BLOCK as usize;
         // SAFETY: a part of our reservation. Who reads there waits in the handler.
-        let shut = unsafe { libc::mprotect(self.addr(b), len, libc::PROT_NONE) };
-        if shut == 0 {
+        let shut = unsafe { sys::hide(self.addr(b).cast(), len) };
+        if shut.is_ok() {
             sys::punch(self.room.get().unwrap(), b as u64 * BLOCK, len as u64);
         }
         // Else there is no mapping to spare for the parts before and behind it. It stays readable then, with the right content.
@@ -448,10 +446,9 @@ impl Packs {
         // SAFETY: replaces a part of our own reservation in one step.
         let r = unsafe {
             let at = slot * SEG as usize;
-            libc::mmap((self.base + at) as *mut _, SEG as usize, libc::PROT_NONE, libc::MAP_SHARED | libc::MAP_FIXED | libc::MAP_NORESERVE, room.as_raw_fd(), at as i64)
+            sys::map_hidden((self.base + at) as *mut u8, SEG as usize, room, at as u64)
         };
-        if r == libc::MAP_FAILED {
-            let e = io::Error::last_os_error();
+        if let Err(e) = r {
             self.on[slot].store(false, SeqCst);
             *self.files[slot].write().unwrap() = None;
             return Err(e);
@@ -564,9 +561,19 @@ impl Packs {
     }
 }
 
+#[cfg(windows)]
+mod signal {
+    // compressed segments can't be opened yet, so nobody gets here
+    pub fn watch(_: &super::Packs, _: std::fs::File) {}
+    pub fn unwatch(_: usize) {}
+}
 /// Who comes upon a block that is away gets a signal.
+#[cfg(unix)]
 mod signal {
     use super::*;
+    use std::os::fd::OwnedFd;
+    use std::sync::Once;
+    use std::sync::atomic::{AtomicI32, AtomicPtr};
     use std::cell::UnsafeCell;
     use std::mem::MaybeUninit;
     use std::ptr::null_mut;

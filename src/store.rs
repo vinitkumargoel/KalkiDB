@@ -600,10 +600,11 @@ pub fn write_whole(file: &Path, parts: &[&[u8]]) -> io::Result<()> {
         io::Write::write_all(&mut f, p)?;
     }
     f.sync_all()?;
-    let dir = std::fs::File::open(file.parent().unwrap())?;
+    drop(f);
+    let dir = crate::sys::dir_to_sync(file.parent().unwrap())?;
     fail::check()?;
     std::fs::rename(&tmp, file)?;
-    if let Err(e) = dir.sync_all() {
+    if let Err(e) = crate::sys::settled(file).and_then(|_| dir.sync_all()) {
         fail::leave(format_args!("flushing {} to disk failed after it was replaced: {e}", file.display()));
         return Err(fail::error().into());
     }

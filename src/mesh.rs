@@ -10,7 +10,7 @@ use crate::sys::{self, Event, Events};
 use crate::work;
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::io::{PipeReader, PipeWriter, Read, Write as _};
+use std::io::{Read, Write as _};
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 use std::time::{Duration, Instant};
@@ -531,7 +531,7 @@ fn hello() -> Vec<u8> {
 /// The time that is left at least, so that what has come in already is read.
 const LEAST: Duration = Duration::from_millis(10);
 /// Where threads put answers, and a pipe that wakes who waits for them.
-type News = (mpsc::Sender<(String, Res<Vec<u8>>)>, PipeWriter);
+type News = (mpsc::Sender<(String, Res<Vec<u8>>)>, sys::Horn);
 /// A member that was asked how it is.
 struct Open {
     host: String,
@@ -558,7 +558,7 @@ pub struct Choice {
     asked: Vec<String>,
     /// Who may be read from.
     seen: Vec<Seen>,
-    news: Option<(mpsc::Receiver<(String, Res<Vec<u8>>)>, PipeReader, News)>,
+    news: Option<(mpsc::Receiver<(String, Res<Vec<u8>>)>, sys::Ear, News)>,
 }
 impl Choice {
     /// The primary, for those who want it before all others.
@@ -580,7 +580,7 @@ impl Choice {
     }
     fn news(&mut self) -> Option<News> {
         if self.news.is_none() {
-            let ((tx, rx), (r, w)) = (mpsc::channel(), std::io::pipe().ok()?);
+            let ((tx, rx), (r, w)) = (mpsc::channel(), sys::horn().ok()?);
             self.news = Some((rx, r, (tx, w)));
         }
         let (tx, w) = &self.news.as_ref()?.2;
