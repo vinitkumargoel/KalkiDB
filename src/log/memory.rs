@@ -210,6 +210,13 @@ impl Log {
                 return false;
             }
         }
+        if self.packs.is_away(off) && self.packs.aside(off, RHDR as u64, false).is_some_and(|p| {
+            // SAFETY: the start of a record.
+            let n = unsafe { rd32(std::slice::from_raw_parts(p, RHDR)) } & 0xFFF_FFFF;
+            self.packs.aside(off, RHDR as u64 + n as u64, false).is_some()
+        }) {
+            return true;
+        }
         let at = self.addr(off) as usize;
         let last = (at + RHDR - 1) / 4096;
         let (note, now) = (&FOUND[last % FOUND.len()], (last as u64) << 32 | self.second.load(Relaxed) as u64);

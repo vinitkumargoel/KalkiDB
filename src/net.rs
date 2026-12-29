@@ -494,6 +494,8 @@ impl Loop {
             crate::work::allow(alone);
             crate::work::from(fd);
             crate::log::missed();
+            // (its reply is complete when this ends)
+            let alone = crate::log::alone();
             let mut r = handle(&self.srv, &mut sess, &self.stats, m, false, None, &mut self.out);
             crate::work::paid(matches!(r, Outcome::Offload));
             let mut more = None;
@@ -502,6 +504,7 @@ impl Loop {
                 r = handle(&self.srv, &mut sess, &self.stats, &m, false, None, &mut self.out);
                 more = Some(m);
             }
+            drop(alone);
             let m = more.as_deref().unwrap_or(m);
             match r {
                 Outcome::Done(lsn) => {

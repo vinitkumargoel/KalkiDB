@@ -2,7 +2,9 @@
 //! can be read on their own (see shred.rs). Records keep their offsets, and readers see the same memory as before.
 //!
 //! File: the segment's header with the feature PACKED, then for each block its size and a hash, the length of the segment before
-//! a hash over all that, and the blocks. It is written beside the old file, flushed, and takes its name in one step.
+//! a hash over all that, the dictionary, and the blocks. It is written beside the old file, flushed, and takes its name in one step.
+//! The dictionary (squeeze.rs): u32 its size in the file, u32 its size, u64 its hash, content. Files without the feature SHARED, which are
+//! those from before there were dictionaries, lack all that. Without a dictionary the sizes are 0.
 //!
 //! Unpacked blocks lie in a file in memory, at the same place as in the address space. Those that are not there can't be read:
 //! who wants a record asks need() first, which unpacks its blocks. When they take too much memory, those that nobody has asked for
@@ -12,6 +14,7 @@
 use super::*;
 use crate::own::{Own, own};
 use crate::shred;
+use crate::squeeze::{self, Dict, Writer};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -22,11 +25,19 @@ use std::thread::{JoinHandle, Thread};
 
 /// In a header: the file is packed. Programs that don't know it refuse the data.
 pub(super) const PACKED: u32 = 1;
-/// Blocks in a segment. Larger ones get smaller when packed (256 KB: 12% more than 64 KB), but reading a single document takes longer.
-pub(super) const BLOCKS: usize = if cfg!(feature = "tiny-segments") { 32 } else { 1024 };
+/// And this: its blocks may refer to a dictionary, and are written in the way of shred.rs that goes with it.
+pub(super) const SHARED: u32 = 4;
+/// What comes before a dictionary.
+const DHDR: usize = 16;
+/// Blocks in a segment. Larger ones get smaller when packed (64 KB: 5% more than 32 KB), but reading a single document takes longer.
+pub(super) const BLOCKS: usize = if cfg!(feature = "tiny-segments") { 32 } else { 2048 };
 pub(super) const BLOCK: u64 = SEG / BLOCKS as u64;
+/// Files without the feature SHARED have so many instead, each for several of ours.
+const BLOCKS_1: usize = if cfg!(feature = "tiny-segments") { 32 } else { 1024 };
 /// Size of what lies before the first block.
 const START: u64 = SHDR + BLOCKS as u64 * 12 + 16;
+
+const ROOMS: usize = 32;
 
 // What a block is. Of segments that are not packed all are READY.
 const READY: u8 = 0;
@@ -41,10 +52,38 @@ pub(super) struct Pack {
     file: File,
     /// Of each block: where it is, its size and hash.
     at: Vec<(u64, usize, u64)>,
+    /// So many of our blocks each of them is for.
+    span: usize,
+    dict: Shared,
     /// Length of the segment before it was packed.
     pub(super) len: u64,
     /// And now.
     pub(super) size: u64,
+}
+/// The dictionary of a packed file, which is only read when a block is wanted.
+struct Shared {
+    packed: usize,
+    size: usize,
+    hash: u64,
+    there: OnceLock<Arc<Dict>>,
+}
+impl Shared {
+    fn get(&self, file: &File) -> io::Result<Option<&Dict>> {
+        if self.size == 0 {
+            return Ok(None);
+        }
+        if self.there.get().is_none() {
+            let mut b = vec![0; self.packed];
+            let mut read = Ok(());
+            let d = Dict::find(self.hash, || {
+                read = file.read_exact_at(&mut b, START + DHDR as u64);
+                read.is_ok().then(|| squeeze::unpack_dict(&b, self.size))?
+            });
+            read?;
+            _ = self.there.set(d.ok_or_else(|| damaged("the dictionary of its compressed blocks is damaged"))?);
+        }
+        Ok(self.there.get().map(|d| &**d))
+    }
 }
 fn damaged(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what)
@@ -55,39 +94,191 @@ impl Pack {
         if !intact(h) || rd32(&h[26..]) & PACKED == 0 {
             return Ok(None);
         }
-        let mut b = vec![0; (START - SHDR) as usize];
+        let shared = rd32(&h[26..]) & SHARED != 0;
+        let blocks = if shared { BLOCKS } else { BLOCKS_1 };
+        let mut b = vec![0; blocks * 12 + 16];
         file.read_exact_at(&mut b, SHDR)?;
         let (all, sum) = b.split_at(b.len() - 8);
         let len = rd32(&all[all.len() - 8..]) as u64;
-        if rd32(&all[all.len() - 4..]) as u64 != BLOCK {
+        if rd32(&all[all.len() - 4..]) as u64 != SEG / blocks as u64 {
             return Err(damaged("the list of its compressed blocks is damaged, or it has blocks of another size than this version reads"));
         }
         if hash_bytes(6, all) != rd64(sum) || !(SHDR..=SEG).contains(&len) {
             return Err(damaged("the list of its compressed blocks is damaged"));
         }
-        let mut next = START;
-        let at = all[..BLOCKS * 12].chunks_exact(12).map(|e| {
+        let mut next = SHDR + b.len() as u64;
+        let mut dict = Shared { packed: 0, size: 0, hash: 0, there: OnceLock::new() };
+        if shared {
+            let mut d = [0; DHDR];
+            file.read_exact_at(&mut d, START)?;
+            (dict.packed, dict.size, dict.hash) = (rd32(&d) as usize, rd32(&d[4..]) as usize, rd64(&d[8..]));
+            if dict.packed > SEG as usize || dict.size > squeeze::MOST {
+                return Err(damaged("the size of its dictionary is damaged"));
+            }
+            next += (DHDR + dict.packed) as u64;
+        }
+        let at = all[..blocks * 12].chunks_exact(12).map(|e| {
             let n = rd32(e) as usize;
             next += n as u64;
             (next - n as u64, n, rd64(&e[4..]))
         });
         let at = at.collect();
-        Ok(Some(Pack { file: file.try_clone()?, at, len, size: next }))
+        Ok(Some(Pack { file: file.try_clone()?, at, span: BLOCKS / blocks, dict, len, size: next }))
+    }
+    /// Unpacks a block for one reader, at least the record that the byte `enough` belongs to, with an end that may be anywhere behind that.
+    /// `wait`: also when the disk has to be read. False: it would have to.
+    fn read_part(&self, block: usize, sum: shred::Sum, enough: usize, wait: bool, out: &mut Vec<u8>) -> io::Result<bool> {
+        thread_local!(static Z: RefCell<Vec<u8>> = const { RefCell::new(vec![]) });
+        let want = self.len.saturating_sub(block as u64 * BLOCK).min(BLOCK) as usize;
+        if want == 0 || self.span > 1 {
+            return Ok(false);
+        }
+        let (at, n, seal) = self.at[block];
+        Z.with_borrow_mut(|z| {
+            z.resize(n, 0);
+            if wait || !read_now(&self.file, z, at) {
+                if !wait {
+                    return Ok(false);
+                }
+                self.file.read_exact_at(z, at)?;
+            }
+            if shred::seal(z) != seal || shred::unpack_to(z, sum, self.dict.get(&self.file)?, enough, out).is_none() {
+                return Err(damaged("a compressed block is damaged"));
+            }
+            Ok(true)
+        })
     }
     /// Unpacks a block. What lies behind the end of the segment is zero.
     fn read(&self, block: usize, sum: shred::Sum, out: &mut Vec<u8>) -> io::Result<()> {
         out.clear();
-        let (at, n, seal) = self.at[block];
-        let want = self.len.saturating_sub(block as u64 * BLOCK).min(BLOCK) as usize;
+        let (at, n, seal) = self.at[block / self.span];
+        let (first, size) = ((block / self.span * self.span) as u64 * BLOCK, self.span as u64 * BLOCK);
+        let want = self.len.saturating_sub(first).min(size) as usize;
         if want > 0 {
             let mut z = vec![0; n];
             self.file.read_exact_at(&mut z, at)?;
-            if shred::seal(&z) != seal || shred::unpack(&z, sum, out).is_none() || out.len() != want {
+            if shred::seal(&z) != seal || shred::unpack(&z, sum, self.dict.get(&self.file)?, out).is_none() || out.len() != want {
                 return Err(damaged("a compressed block is damaged"));
             }
         }
-        out.resize(BLOCK as usize, 0);
+        out.resize(size as usize, 0);
+        if self.span > 1 {
+            out.drain(..(block % self.span) * BLOCK as usize);
+            out.truncate(BLOCK as usize);
+        }
         Ok(())
+    }
+}
+/// Reads from a file what is in memory already. False: some of it is not.
+fn read_now(f: &File, b: &mut [u8], at: u64) -> bool {
+    let v = libc::iovec { iov_base: b.as_mut_ptr().cast(), iov_len: b.len() };
+    // SAFETY: b has room for as much as is asked for.
+    unsafe { libc::preadv2(f.as_raw_fd(), &v, 1, at as i64, libc::RWF_NOWAIT) == b.len() as isize }
+}
+
+// ---- for one command alone ----
+
+/// Blocks that a command has unpacked for itself. When more is in use than there is room for, a block that is read for one document
+/// is seldom asked for again before it has to go. Showing it to all and hiding it again takes the kernel longer than unpacking.
+#[derive(Default)]
+struct Aside {
+    /// So many more blocks this command may unpack. 0: it has to share them, or let another thread do it.
+    left: usize,
+    parts: Vec<Part>,
+    /// Memory for the next ones.
+    spare: Vec<Vec<u8>>,
+    n: u32,
+}
+struct Part {
+    packs: usize,
+    first: usize,
+    b: Vec<u8>,
+}
+thread_local!(static ASIDE: RefCell<Aside> = RefCell::default());
+/// While this lives, what Log::rec() gives this thread may lie in memory of its own. So nothing of it may be in use afterwards.
+pub struct Alone(());
+/// For a command that reads a few documents.
+pub fn alone() -> Alone {
+    if ANY.load(Relaxed) {
+        ASIDE.with_borrow_mut(|a| a.left = 40);
+    }
+    Alone(())
+}
+impl Drop for Alone {
+    fn drop(&mut self) {
+        if !ANY.load(Relaxed) {
+            return;
+        }
+        ASIDE.with_borrow_mut(|a| {
+            a.left = 0;
+            while let Some(mut p) = a.parts.pop() {
+                if cfg!(feature = "tiny-segments") {
+                    p.b.fill(0xDD); // who still reads it is to be found out
+                }
+                p.b.clear();
+                if a.spare.len() < 40 {
+                    a.spare.push(p.b);
+                }
+            }
+        })
+    }
+}
+impl Packs {
+    /// Has a block unpacked in the background. False: too much is asked for already.
+    fn soon(&self, b: usize) -> bool {
+        if self.states[b].load(Relaxed) == AWAY {
+            let mut q = self.queue.lock().unwrap();
+            if q.len() >= self.share() {
+                return false; // it is only advice, and these would push out what others need now
+            }
+            q.push_back(b as u32);
+            drop(q);
+            self.bell.notify_one();
+        }
+        true
+    }
+    pub(super) fn is_away(&self, off: u64) -> bool {
+        self.states[(off / BLOCK) as usize].load(Acquire) >= AWAY
+    }
+    /// Where this thread can read these bytes, if it may have them for itself.
+    #[inline(never)]
+    pub(super) fn aside(&self, off: u64, n: u64, wait: bool) -> Option<*const u8> {
+        let (a, z) = ((off / BLOCK) as usize, ((off + n.max(1) - 1) / BLOCK) as usize);
+        let from = (off % BLOCK) as usize;
+        let me = std::ptr::from_ref(self) as usize;
+        ASIDE.with_borrow_mut(|s| {
+            let end = from + n as usize;
+            if let Some(p) = s.parts.iter().find(|p| p.packs == me && p.first <= a && (a - p.first) * BLOCK as usize + end <= p.b.len()) {
+                // SAFETY: just looked: it lies within. The memory stays where it is until the command is over.
+                return Some(unsafe { p.b.as_ptr().add((a - p.first) * BLOCK as usize + from) });
+            }
+            if s.left <= z - a || a / BLOCKS != z / BLOCKS || !self.is_packed(a / BLOCKS) {
+                return None;
+            }
+            // While there is room, and now and then later, another thread makes it one for all: what is asked for often gets there soon.
+            s.n = s.n.wrapping_add(1);
+            if self.held.load(Relaxed) < self.most - self.most / 8 || s.n % 32 == 0 {
+                (a..=z).for_each(|b| _ = self.soon(b));
+            }
+            let (pack, sum) = self.files[a / BLOCKS].read().unwrap().clone()?;
+            let mut b = s.spare.pop().unwrap_or_default();
+            for i in a..=z {
+                let enough = if i == z { end - (z - a) * BLOCK as usize } else { usize::MAX };
+                match pack.read_part(i % BLOCKS, sum, enough, wait, &mut b) {
+                    Ok(true) if b.len() >= end.min((i - a + 1) * BLOCK as usize) => {}
+                    // damage is for those to tell of who share it
+                    _ => {
+                        b.clear();
+                        s.spare.push(b);
+                        return None;
+                    }
+                }
+            }
+            s.left -= z - a + 1;
+            s.parts.push(Part { packs: me, first: a, b });
+            // SAFETY: as above.
+            Some(unsafe { s.parts.last().unwrap().b.as_ptr().add(from) })
+        })
     }
 }
 /// The checksum of the record that r begins with, by the format of its segment.
@@ -115,8 +306,9 @@ pub(super) struct Packs {
     /// Which slots have a packed file.
     on: Box<[AtomicBool]>,
     files: Box<[RwLock<Option<(Arc<Pack>, shred::Sum)>>]>,
-    /// The file in memory. There is none until the first segment is packed, and no threads either.
-    room: OnceLock<File>,
+    /// The files in memory: a slot has its place in one of them. Who writes to a file or makes a hole in it holds up all others that do.
+    /// There are none until the first segment is packed, and no threads either.
+    rooms: OnceLock<Vec<File>>,
     /// Blocks that are unpacked, in the order in which the hand comes by. Whoever changes what a slot is holds this.
     hand: Mutex<VecDeque<u32>>,
     held: AtomicUsize,
@@ -129,6 +321,9 @@ pub(super) struct Packs {
     queue: Mutex<VecDeque<u32>>,
     bell: Condvar,
     /// The thread that lets go of blocks, and how many it is to leave. usize::MAX: it has nothing to do.
+    /// Can marks be used? And which chunks have had theirs: 0 not yet, 1 someone is at it, 2 yes.
+    marks: OnceLock<bool>,
+    chunks: Box<[AtomicU8]>,
     maid: OnceLock<Thread>,
     leave: AtomicUsize,
     closed: AtomicBool,
@@ -136,6 +331,8 @@ pub(super) struct Packs {
     process: u32,
     own: *const Own,
     inside: bool,
+    /// The dictionary that was used last, and how well.
+    pub(super) last: Mutex<Last>,
 }
 // SAFETY: `own` lives as long as the database, and what it is used for are atomics.
 unsafe impl Send for Packs {}
@@ -163,6 +360,19 @@ pub fn let_go() {
 pub(super) fn bring(at: usize, n: usize) {
     each(|p| p.blocks(at, n).for_each(|b| p.fill(b)));
 }
+/// Does the kernel know the marks, for a mapping of this file?
+fn can_mark(room: &File) -> bool {
+    // SAFETY: a mapping of our own that nobody else knows of.
+    unsafe {
+        let p = libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ, libc::MAP_SHARED, room.as_raw_fd(), 0);
+        if p == libc::MAP_FAILED {
+            return false;
+        }
+        let can = libc::madvise(p, 4096, GUARD) == 0 && libc::madvise(p, 4096, UNGUARD) == 0;
+        libc::munmap(p, 4096);
+        can
+    }
+}
 /// Of parts that someone wants at once, the most urgent first, keeps those that fit into its share of the memory for unpacked blocks.
 /// With more than that, the first would be gone again when the last is there, and whoever waits would start over for nothing.
 pub(super) fn fit(want: &mut Vec<(usize, usize)>) {
@@ -174,19 +384,20 @@ pub(super) fn bring_soon(at: usize, n: usize) -> bool {
     each(|p| {
         for b in p.blocks(at, n) {
             ours = true;
-            if p.states[b].load(Relaxed) == AWAY {
-                let mut q = p.queue.lock().unwrap();
-                if q.len() >= p.share() {
-                    break; // it is only advice, and these would push out what others need now
-                }
-                q.push_back(b as u32);
-                drop(q);
-                p.bell.notify_one();
+            if !p.soon(b) {
+                break;
             }
         }
     });
     ours
 }
+/// Marks in the page tables make parts of a mapping unreadable without splitting it (Linux 6.15 for a file in memory). mprotect() makes a
+/// mapping of its own for each part, and holds up all threads of the process each time, those that merely touch a new page too.
+const GUARD: i32 = 102;
+const UNGUARD: i32 = 103;
+/// The part that gets its marks at once, and is made readable then: as much as one page of page tables is for.
+const CHUNK_BLOCKS: usize = ((2 << 20) / BLOCK) as usize;
+
 /// So many mappings a process may have.
 fn mappings() -> usize {
     std::fs::read_to_string("/proc/sys/vm/max_map_count").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(65530)
@@ -204,16 +415,18 @@ impl Packs {
             states: zeros(SLOTS * BLOCKS),
             on: (0..SLOTS).map(|_| AtomicBool::new(false)).collect(),
             files: (0..SLOTS).map(|_| RwLock::new(None)).collect(),
-            room: OnceLock::new(),
+            rooms: OnceLock::new(),
             hand: Mutex::default(),
             held: AtomicUsize::new(0),
             // the tests' data would all fit, and nothing would ever go
-            most: if cfg!(feature = "tiny-segments") { 12 } else { most },
+            most: std::env::var("KMOST").ok().and_then(|m| m.parse::<usize>().ok()).map_or(if cfg!(feature = "tiny-segments") { 12 } else { most }, |m| (m << 20) / BLOCK as usize),
             runs: AtomicI64::new(0),
             most_runs: (mappings().saturating_sub(16 << 10) / 2).max(16) as i64,
             lenient: AtomicBool::new(true),
             queue: Mutex::default(),
             bell: Condvar::new(),
+            marks: OnceLock::new(),
+            chunks: zeros(SLOTS * BLOCKS / CHUNK_BLOCKS + 1),
             maid: OnceLock::new(),
             leave: AtomicUsize::new(usize::MAX),
             closed: AtomicBool::new(false),
@@ -221,6 +434,7 @@ impl Packs {
             process: std::process::id(),
             own: std::ptr::from_ref(own()),
             inside: cfg!(feature = "embed") && crate::server::is_inside(),
+            last: Mutex::default(),
         })
     }
     /// Sees to it that a part of the log can be read.
@@ -269,6 +483,9 @@ impl Packs {
         let all = (0..SLOTS).filter(|s| self.is_packed(*s)).filter_map(|s| self.files[s].read().unwrap().as_ref().map(|p| [p.0.len, p.0.size]));
         all.fold([0, 0], |a, b| [a[0] + b[0], a[1] + b[1]])
     }
+    fn room(&self, slot: usize) -> &File {
+        &self.rooms.get().unwrap()[slot % ROOMS]
+    }
     fn addr(&self, block: usize) -> *mut libc::c_void {
         (self.base + block * BLOCK as usize) as *mut _
     }
@@ -309,7 +526,7 @@ impl Packs {
         let runs = self.runs.fetch_add(self.joins(b), Relaxed);
         if now > self.most - self.most / 32 {
             self.leave(self.most - self.most / 16);
-        } else if runs > self.most_runs {
+        } else if runs > self.most_runs && !self.marks() {
             self.leave(now - now / 16);
         }
         if now > self.most {
@@ -334,10 +551,44 @@ impl Packs {
         let there = |b: Option<usize>| b.and_then(|b| self.states.get(b).filter(|_| self.is_packed(b / BLOCKS))).is_some_and(|s| s.load(Relaxed) < AWAY) as i64;
         1 - there(b.checked_sub(1)) - there(Some(b + 1))
     }
+    /// Makes blocks readable, or not. With marks each call is for blocks of one chunk, or more that have theirs.
+    fn open(&self, b: usize, n: usize, yes: bool) -> io::Result<()> {
+        // SAFETY: a part of our reservation. Who reads there when it is shut waits in the handler.
+        check(unsafe {
+            if self.marks() {
+                libc::madvise(self.addr(b), n * BLOCK as usize, if yes { UNGUARD } else { GUARD })
+            } else {
+                libc::mprotect(self.addr(b), n * BLOCK as usize, if yes { libc::PROT_READ } else { libc::PROT_NONE })
+            }
+        })
+    }
+    fn marks(&self) -> bool {
+        self.marks.get() == Some(&true)
+    }
+    /// Has the chunk of a block get its marks, so that it can be readable but for them.
+    fn mark(&self, b: usize) -> io::Result<()> {
+        let c = b / CHUNK_BLOCKS;
+        let (state, mut tries) = (&self.chunks[c], 0);
+        loop {
+            match state.compare_exchange(0, 1, AcqRel, Acquire) {
+                Ok(_) => break,
+                Err(2) => return Ok(()),
+                Err(_) => Self::wait(&mut tries),
+            }
+        }
+        let (at, len) = (self.addr(c * CHUNK_BLOCKS), CHUNK_BLOCKS * BLOCK as usize);
+        // SAFETY: a part of our reservation, in which nothing can be read yet.
+        let r = check(unsafe { libc::madvise(at, len, GUARD) }).and_then(|_| check(unsafe { libc::mprotect(at, len, libc::PROT_READ) }));
+        state.store(if r.is_ok() { 2 } else { 0 }, Release);
+        r
+    }
     /// The content is all there before anybody can read any of it.
     fn show(&self, b: usize, content: &[u8]) -> io::Result<()> {
-        self.room.get().unwrap().write_all_at(content, b as u64 * BLOCK)?;
-        let open = || check(unsafe { libc::mprotect(self.addr(b), BLOCK as usize, libc::PROT_READ) }); // SAFETY: a part of our reservation
+        self.room(b / BLOCKS).write_all_at(content, b as u64 * BLOCK)?;
+        if self.marks() {
+            self.mark(b)?;
+        }
+        let open = || self.open(b, 1, true);
         // too many mappings: fewer blocks, fewer mappings. (who holds the hand may be waiting for this block, so no waiting for it)
         for _ in 0..1000 {
             if open().is_ok() {
@@ -419,11 +670,9 @@ impl Packs {
     /// Takes the memory of BUSY blocks away.
     fn hide(&self, b: usize, n: usize) {
         let len = n * BLOCK as usize;
-        // SAFETY: a part of our reservation. Who reads there waits in the handler.
-        let shut = unsafe { libc::mprotect(self.addr(b), len, libc::PROT_NONE) };
-        if shut == 0 {
+        if self.open(b, n, false).is_ok() {
             // SAFETY: a plain call on our own file.
-            unsafe { libc::fallocate(self.room.get().unwrap().as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, b as i64 * BLOCK as i64, len as i64) };
+            unsafe { libc::fallocate(self.room(b / BLOCKS).as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, b as i64 * BLOCK as i64, len as i64) };
         }
         // Else there is no mapping to spare for the parts before and behind it. It stays readable then, with the right content.
     }
@@ -449,7 +698,7 @@ impl Packs {
         self.take_off(slot);
         let _hand = self.hand.lock().unwrap();
         *self.files[slot].write().unwrap() = Some((Arc::new(pack), sum_by(format)));
-        let room = self.room.get().unwrap();
+        let room = self.room(slot);
         // Who reads on without having asked again gets the signal from here on, and waits until the blocks are said to be away.
         self.on[slot].store(true, SeqCst);
         // SAFETY: replaces a part of our own reservation in one step.
@@ -463,6 +712,7 @@ impl Packs {
             *self.files[slot].write().unwrap() = None;
             return Err(e);
         }
+        self.chunks[slot * BLOCKS / CHUNK_BLOCKS..][..BLOCKS / CHUNK_BLOCKS].iter().for_each(|c| c.store(0, Release));
         self.states[slot * BLOCKS..][..BLOCKS].iter().for_each(|s| s.store(AWAY, Release));
         Ok(())
     }
@@ -493,20 +743,24 @@ impl Packs {
     /// Makes what the first packed segment needs.
     fn begin(self: &Arc<Self>) -> io::Result<()> {
         let mut threads = self.threads.lock().unwrap();
-        if self.room.get().is_some() {
+        if self.rooms.get().is_some() {
             return Ok(());
         }
         // SAFETY: plain system calls, whose results are looked at.
-        let (room, [from, to]) = unsafe {
-            let fd = libc::memfd_create(c"kalkidb-unpacked".as_ptr(), libc::MFD_CLOEXEC);
-            check(fd)?;
-            let room = File::from_raw_fd(fd);
+        let (rooms, [from, to]) = unsafe {
+            let one = |_| {
+                let fd = libc::memfd_create(c"kalkidb-unpacked".as_ptr(), libc::MFD_CLOEXEC);
+                check(fd)?;
+                let f = File::from_raw_fd(fd);
+                f.set_len(SLOTS as u64 * SEG).map(|()| f)
+            };
+            let rooms = (0..ROOMS).map(one).collect::<io::Result<Vec<File>>>()?;
             let mut p = [0; 2];
             check(libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC))?;
-            (room, p.map(|f| OwnedFd::from_raw_fd(f)))
+            (rooms, p.map(|f| OwnedFd::from_raw_fd(f)))
         };
-        room.set_len(SLOTS as u64 * SEG)?;
-        _ = self.room.set(room);
+        _ = self.marks.set(can_mark(&rooms[0]) && std::env::var("NOMARK").is_err());
+        _ = self.rooms.set(rooms);
         signal::watch(self, to);
         ALL.lock().unwrap().push(Arc::downgrade(self));
         ANY.store(true, SeqCst);
@@ -562,7 +816,7 @@ impl Packs {
     }
     /// Before the address space goes. The threads must not touch it any more.
     pub(super) fn close(&self) {
-        if self.room.get().is_none() || self.process != std::process::id() {
+        if self.rooms.get().is_none() || self.process != std::process::id() {
             return; // (after a fork the threads are in the other process)
         }
         ALL.lock().unwrap().retain(|p| !std::ptr::eq(p.as_ptr(), self));
@@ -688,8 +942,80 @@ mod signal {
     }
 }
 
+/// What packing a segment teaches for the next one. Making a dictionary takes as long as packing 50 MB, and files that follow each other
+/// mostly hold the same kind of documents.
+#[derive(Default)]
+pub(super) struct Last {
+    /// None: a dictionary did not help.
+    dict: Option<Arc<Writer>>,
+    /// What was left of a byte, in the samples. 0: nothing has been packed yet.
+    rate: f64,
+}
+/// Where in each block the first record begins that does so there, or its end.
+fn first_records(from: &File, len: u64) -> io::Result<Vec<usize>> {
+    let (mut all, mut b) = (vec![], vec![]);
+    let mut next = SHDR; // where the next record begins
+    for at in (0..len).step_by(BLOCK as usize) {
+        let end = (at + BLOCK).min(len);
+        all.push((next.max(at) - at).min(end - at) as usize);
+        if next < end {
+            b.resize((end - at) as usize, 0);
+            from.read_exact_at(&mut b, at)?;
+        }
+        while next < end {
+            // (records begin at multiples of 8, so its length lies in this block)
+            next += rec_size((rd32(&b[(next - at) as usize..]) & 0xFFF_FFFF) as usize);
+        }
+    }
+    Ok(all)
+}
+/// Finds the dictionary for a file. None: it is better without one.
+fn dictionary(from: &File, len: u64, starts: &dyn Fn(u64) -> usize, sum: shred::Sum, last: &Mutex<Last>) -> io::Result<Option<Arc<Writer>>> {
+    // (blocks that are cut short at the end are not worth looking at)
+    let blocks = len / BLOCK;
+    let some = |n: u64, first: u64| -> io::Result<Vec<(Vec<u8>, usize)>> {
+        let step = (blocks / n).max(1);
+        let one = |i| {
+            let mut b = vec![0; BLOCK as usize];
+            from.read_exact_at(&mut b, i * BLOCK).map(|()| (b, starts(i)))
+        };
+        (first.min(step - 1)..blocks).step_by(step as usize).map(one).collect()
+    };
+    let tests = some(16, 5)?;
+    let all: usize = tests.iter().map(|t| t.0.len()).sum();
+    if all == 0 {
+        return Ok(None);
+    }
+    let try_it = |w: Option<&Writer>| {
+        let mut way = shred::Way::Both;
+        tests.iter().map(|(d, lead)| shred::pack(d, *lead, &mut way, sum, w).len()).sum::<usize>() as f64 / all as f64
+    };
+    let mut l = last.lock().unwrap_or_else(|e| e.into_inner());
+    // what the dictionary itself takes counts too
+    let cost = |w: &Writer| w.packed.len() as f64 / len as f64;
+    let now = try_it(l.dict.as_deref()) + l.dict.as_deref().map_or(0.0, cost);
+    if l.rate != 0.0 && now <= l.rate * 1.05 {
+        return Ok(l.dict.clone());
+    }
+    let mut best = (if l.dict.is_some() { try_it(None) } else { now }, None);
+    if l.dict.is_some() && now < best.0 {
+        best = (now, l.dict.clone());
+    }
+    let mut texts = vec![];
+    some(160, 0)?.iter().for_each(|(d, lead)| shred::texts(d, *lead, &mut texts));
+    if let Some(w) = Writer::train(&texts) {
+        let r = try_it(Some(&w)) + cost(&w);
+        // each reader has to load it, so a little is not enough
+        if r < best.0 * 0.98 {
+            best = (r, Some(Arc::new(w)));
+        }
+    }
+    (l.rate, l.dict) = best;
+    Ok(l.dict.clone())
+}
+
 /// Writes the packed form of a full segment's file into another one, and flushes it. None: it would hardly be smaller, or `stop` says so.
-pub(super) fn write(from: &File, to: &File, stop: impl Fn() -> bool, threads: usize, mut now: impl FnMut() -> usize) -> io::Result<Option<Pack>> {
+pub(super) fn write(from: &File, to: &File, stop: impl Fn() -> bool, threads: usize, mut now: impl FnMut() -> usize, last: &Mutex<Last>) -> io::Result<Option<Pack>> {
     let len = from.metadata()?.len();
     let mut h = header(from)?;
     let sum = sum_by(h[25]);
@@ -697,8 +1023,19 @@ pub(super) fn write(from: &File, to: &File, stop: impl Fn() -> bool, threads: us
     const EACH: usize = if cfg!(feature = "tiny-segments") { 2 } else { 16 };
     let mut ways = vec![shred::Way::Both; threads];
     let mut index = Vec::with_capacity((START - SHDR) as usize);
-    let mut at = START;
-    let mut next = SHDR; // where the next record begins
+    let first = first_records(from, len)?;
+    let with = dictionary(from, len, &|i| first[i as usize], sum, last)?;
+    let with = with.as_deref();
+    let mut shared = vec![0; DHDR];
+    if let Some(w) = with {
+        shared.clear();
+        shared.extend_from_slice(&(w.packed.len() as u32).to_le_bytes());
+        shared.extend_from_slice(&(w.dict.size as u32).to_le_bytes());
+        shared.extend_from_slice(&w.dict.hash.to_le_bytes());
+        shared.extend_from_slice(&w.packed);
+    }
+    to.write_all_at(&shared, START)?;
+    let mut at = START + shared.len() as u64;
     let mut b = vec![];
     let mut start = 0;
     while start < len {
@@ -708,19 +1045,9 @@ pub(super) fn write(from: &File, to: &File, stop: impl Fn() -> bool, threads: us
         let threads = now().clamp(1, threads);
         b.resize((len - start).min((threads * EACH) as u64 * BLOCK) as usize, 0);
         from.read_exact_at(&mut b, start)?;
-        let leads = (0..b.len()).step_by(BLOCK as usize).map(|i| {
-            let (at, end) = (start + i as u64, (start + i as u64 + BLOCK).min(len));
-            let lead = (next.max(at) - at).min(end - at);
-            while next < end {
-                // (records begin at multiples of 8, so its length lies in this block)
-                next += rec_size((rd32(&b[(next - start) as usize..]) & 0xFFF_FFFF) as usize);
-            }
-            lead as usize
-        });
-        let leads: Vec<usize> = leads.collect();
-        let blocks: Vec<(&[u8], usize)> = b.chunks(BLOCK as usize).zip(leads).collect();
+        let blocks: Vec<(&[u8], usize)> = b.chunks(BLOCK as usize).zip(first[(start / BLOCK) as usize..].iter().copied()).collect();
         let done: Vec<Vec<Vec<u8>>> = std::thread::scope(|s| {
-            let all: Vec<_> = blocks.chunks(EACH).zip(&mut ways).map(|(part, way)| s.spawn(move || part.iter().map(|(d, lead)| shred::pack(d, *lead, way, sum)).collect())).collect();
+            let all: Vec<_> = blocks.chunks(EACH).zip(&mut ways).map(|(part, way)| s.spawn(move || part.iter().map(|(d, lead)| shred::pack(d, *lead, way, sum, with)).collect())).collect();
             all.into_iter().map(|t| t.join().unwrap()).collect()
         });
         for z in done.into_iter().flatten() {
@@ -740,7 +1067,7 @@ pub(super) fn write(from: &File, to: &File, stop: impl Fn() -> bool, threads: us
     index.extend_from_slice(&(BLOCK as u32).to_le_bytes());
     let seal = hash_bytes(6, &index);
     index.extend_from_slice(&seal.to_le_bytes());
-    let features = rd32(&h[26..]) | PACKED;
+    let features = rd32(&h[26..]) | PACKED | SHARED;
     h[26..30].copy_from_slice(&features.to_le_bytes());
     let seal = hash_bytes(1, &h[8..32]);
     h[32..40].copy_from_slice(&seal.to_le_bytes());
