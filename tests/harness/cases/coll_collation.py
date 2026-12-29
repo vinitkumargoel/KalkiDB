@@ -1,6 +1,6 @@
 """Collation: the order of every language MongoDB knows, each option, the default of a collection, and random strings."""
 import itertools, random
-from bson import Regex
+from bson import Code, Regex
 from cases._make import no as bad, EN2
 
 A = "Collection types, validation and collation"
@@ -54,6 +54,21 @@ case(F, "a unique _id follows it", {"c": {"options": {"collation": EN2}}}, [{"in
 case(F, "how it is listed in full, and what can't be changed", {}, [{"create": "a", "collation": {"locale": "fr_CA"}}, {"create": "b", "collation": {"locale": "da", "strength": 1, "numericOrdering": True}}, {"create": "c", "collation": {"locale": "simple"}}, {"createIndexes": "a", "indexes": [{"key": {"x": 1}, "name": "x"}]}, bad({"collMod": "a", "collation": {"locale": "en"}}), bad({"create": "a"}), {"create": "a", "collation": {"locale": "fr_CA"}}, {"aggregate": "a", "pipeline": [{"$out": "e"}], "cursor": {}}])
 F = "Collation: simple"
 case(F, "bytes decide without a collation", W, [order(None), order({"locale": "simple"}), order(None, -1), find({"s": {"$gt": "a", "$lt": "b"}}, None), find({"s": "a"}, {"locale": "simple"}), agg(None, {"$group": {"_id": "$s"}}, {"$sort": {"_id": 1}})])
+
+# ---------------------------------------------------------------- the keys of a sort
+# They are no valid text and arrive with replacements, so their lengths and hashes are compared as well. Pipelines come before the index: in
+# one whose sort goes along an index with a collation, MongoDB applies the collation to the keys once more.
+KEY = {"$meta": "sortKey"}
+BYTES = {"$project": {"n": {"$bsonSize": {"k": KEY}}, "h": {"$toHashedIndexKey": KEY}}}
+MIXED = [*WORDS, None, 1, True, Code("B"), Regex("A", "i"), b"A", {"x": "á", "y": {"z": "B"}}, {"x": ["a", "B"]}, ["B", "á"], [["B"]], [{"x": "A"}], []]
+KEYED = [{"_id": i, "s": s, "e": [{"p": "A", "q": "b"}, {"p": "á", "q": "C"}], "w": "Z"} for i, s in enumerate(MIXED)]
+for o in (None, {"strength": 1}, {"strength": 2}, {}, {"strength": 1, "caseLevel": True}, {"strength": 5, "alternate": "shifted"}, {"numericOrdering": True}):
+    c = o if o is None else {"locale": "en", **o}
+    for by in ({"s": 1, "_id": 1}, {"s": -1, "_id": 1}, {"w": 1, "s": -1, "_id": 1}, {"e.p": 1, "e.q": -1, "_id": 1}, {"s.x": 1, "_id": 1}, {"s.0": 1, "_id": 1}):
+        case("Collation: strength", f"the sort key: {o} by {by}", {"c": KEYED}, [find({}, c, sort=by, projection={"k": KEY}), agg(c, {"$sort": by}, {"$project": {"k": KEY}}), agg(c, {"$sort": by}, BYTES),
+             agg(c, {"$setWindowFields": {"sortBy": by, "output": {"n": {"$sum": 1, "window": {"documents": ["unbounded", "current"]}}}}}, BYTES),
+             {"createIndexes": "c", "indexes": [{"key": by, "name": "i", **({"collation": c} if c else {})}]}, find({}, c, sort=by, projection={"k": KEY}, hint="i")])
+case("Default collation of a collection", "the sort key follows it", PEOPLE, [find({}, None, sort={"s": 1, "_id": 1}, projection={"k": KEY}), agg(None, {"$sort": {"s": 1, "_id": 1}}, BYTES), find({}, {"locale": "simple"}, sort={"s": 1, "_id": 1}, projection={"k": KEY})])
 
 # ---------------------------------------------------------------- random strings, languages and options
 PARTS = ["a", "A", "b", "z", "ä", "å", "é", "e\u0301", "ø", "ß", "ch", "ll", "dž", "i", "ı", "İ", " ", "-", ".", "_", "'", "1", "10", "02", "9", "$", "\u0301", "\u0308", "ﬁ", "ё", "й", "и\u0306", "α", "ά", "ש", "ا", "か", "が", "ー", "日", "가", "각", "ก", "เ", "क", "🙂", "\u200d", "\0", "ａ", "Ⅳ"]

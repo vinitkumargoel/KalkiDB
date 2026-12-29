@@ -218,7 +218,25 @@ pub fn anew<T>(f: impl FnOnce() -> T) -> T {
     o.end(a);
     with(o, f)
 }
-/// The values a document was sorted by.
+/// Writes a value with its texts, at any depth, as the bytes that the collation compares. They need not be valid UTF-8.
+fn collated(c: &collation::Collation, key: &[u8], v: &El, o: &mut Vec<u8>) {
+    match v.t {
+        STR => {
+            let a = o.begin_el(STR, key);
+            c.key(&v.text(), o);
+            o.push(0);
+            let n = (o.len() - a - 4) as u32;
+            o[a..a + 4].copy_from_slice(&n.to_le_bytes());
+        }
+        DOC | ARRAY => {
+            let a = o.begin_el(v.t, key);
+            iter(v.v).for_each(|e| collated(c, e.key, &e, o));
+            o.end(a);
+        }
+        t => o.raw(t, key, v.v),
+    }
+}
+/// The values a document was sorted by. Under a collation they compare byte by byte as they were sorted, as in MongoDB.
 pub fn sort_values(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()> {
     // fields inside one array are compared item by item, together, and an item an array gives by its place whole
     let fields: Vec<_> = sort.iter().filter(|s| s.0.segs.first().is_none_or(|s| sorted_by(s).is_none())).cloned().collect();
@@ -241,7 +259,10 @@ pub fn sort_values(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()
                     Some(e) => V::of(e).owned(),
                     None => crate::exec::sort_value(doc, one),
                 };
-                o.raw(v.t, i.to_string().as_bytes(), &v.b);
+                match collation::current() {
+                    Some(c) => collated(c, i.to_string().as_bytes(), &v.el(), o),
+                    None => o.raw(v.t, i.to_string().as_bytes(), &v.b),
+                }
             }
         }
     }
