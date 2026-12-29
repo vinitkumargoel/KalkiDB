@@ -1,6 +1,11 @@
 //! Builds the events of a change stream: their head, what an update changed, and the splitting of one too large.
 use crate::types::bson::doc;
-use super::*;
+use crate::types::bson::*;
+use crate::base::err::*;
+use crate::storage::oplog::{self, *};
+use super::Place;
+use super::entry::put_session;
+use super::token::Token;
 
 /// Cuts an event that is too large for one document between its fields, leaving out the first parts.
 pub fn split(event: &[u8], skip: u32) -> Res<Vec<Vec<u8>>> {

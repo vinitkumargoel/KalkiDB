@@ -3,27 +3,25 @@
 A program begins with `from lab import *` and takes the server program as its argument. It ends with verdict() (0: right,
 1: the bug is there), setup() (2: could not test) or skip() (3: this build cannot show it). All servers are killed by their
 own pid and their folders removed at the end, also after an exception."""
-import atexit, os, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time, traceback, uuid
+import os, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time, traceback, uuid
 import bson, pymongo
 from bson.binary import Binary
 from bson.int64 import Int64
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from common import servers
+from common.servers import until
 
 PROGRAM = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else None
-HOME = tempfile.mkdtemp(prefix="lab-")
-ALL = []
-
-
-def _end():
-    for s in ALL:
-        s.kill()
-    shutil.rmtree(HOME, ignore_errors=True)
+HOME = servers.home()
+ALL = servers.ALL
+port = servers.free_port
 
 
 def _leave(code):
     """Ends at once, from any thread."""
     sys.stdout.flush()
     sys.stderr.flush()
-    _end()
+    servers.end()
     os._exit(code)
 
 
@@ -39,51 +37,11 @@ def _thread_ended(a):
         _leave(a.exc_value.code)
 
 
-atexit.register(_end)
 sys.excepthook = _broken
 threading.excepthook = _thread_ended
 
-_given = set()
 
-
-def port():
-    """A port nobody listens on, never the same one twice in a process. Programs run side by side, so none are fixed."""
-    while True:
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            p = s.getsockname()[1]
-        if p not in _given:
-            _given.add(p)
-            return p
-
-
-_port = port
-
-
-def _listens(pid, p):
-    """Is it this process that listens there? Another may have taken the port, and then ours ends a moment later."""
-    wanted = set()
-    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
-        if not os.path.exists(table):   # no IPv6 here
-            continue
-        with open(table) as f:
-            for line in list(f)[1:]:
-                x = line.split()
-                if x[3] == "0A" and x[1].endswith(f":{p:04X}"):
-                    wanted.add(f"socket:[{x[9]}]")
-    try:
-        for fd in os.listdir(f"/proc/{pid}/fd"):
-            try:
-                if os.readlink(f"/proc/{pid}/fd/{fd}") in wanted:
-                    return True
-            except OSError:
-                pass
-    except OSError:
-        pass
-    return False
-
-
-class Lost(Exception):
+class Lost(OSError):
     """The server closed the connection."""
 
 
@@ -132,64 +90,26 @@ class Wire:
         self.s.close()
 
 
-class Server:
-    """A server of the program's own, with --dashboard off unless `more` has --dashboard. A router (--configdb) has no data."""
+class Server(servers.Server):
+    """A server of the program's own, and what lab adds to those of all tests: a client, and commands without a driver."""
 
     def __init__(self, *more, program=PROGRAM, port=None, dir=None, start=True):
         if not program:
             setup("no server program given")
-        self.program, self.more = os.path.abspath(program), list(more)
-        if "--dashboard" not in self.more:
-            self.more += ["--dashboard", "off"]
-        self.port = port or _port()
-        self.name = str(self.port)
-        self.dir = dir or f"{HOME}/{self.port}"
-        self.p = self._c = None
-        self.ended = self.died = False   # ended: by the program. died: by itself, at some time.
+        port = port or servers.free_port()
+        super().__init__(program, *more, port=port, dir=dir or f"{HOME}/{port}", start=False)
+        self.logfile = f"{HOME}/{port}.log"   # two on the same port write to the same one
+        self.name, self._c = str(port), None
         if "--configdb" not in self.more:
             os.makedirs(self.dir, exist_ok=True)
-        ALL.append(self)
         if start and not self.start():
             setup(f"the server did not start:\n{self.log()[-2000:]}")
-
-    def start(self):
-        """Is it listening? False: it has ended, or takes more than a minute."""
-        self._note_death()
-        data = [] if "--configdb" in self.more else ["--dbpath", self.dir]
-        self.ended = False
-        with open(f"{HOME}/{self.port}.log", "ab") as log:
-            self.p = subprocess.Popen([self.program, *data, "--port", str(self.port), *self.more], stdin=subprocess.DEVNULL, stdout=log, stderr=log)
-        end = time.time() + 60
-        while time.time() < end and self.p.poll() is None:
-            if _listens(self.p.pid, self.port):
-                return True
-            time.sleep(.02)
-        return False
-
-    def _note_death(self):
-        if self.p and not self.ended and self.p.poll() is not None:
-            self.died = True
 
     @property
     def c(self):
         if self._c is None:
             self._c = pymongo.MongoClient("127.0.0.1", self.port, directConnection=True, retryWrites=False, connectTimeoutMS=10000, serverSelectionTimeoutMS=15000, socketTimeoutMS=50000)
         return self._c
-
-    def _signal(self, how, secs):
-        if not self.p:
-            return
-        self._note_death()
-        self.ended = True
-        if self.p.poll() is None:
-            self.p.send_signal(how)
-        self.p.wait(secs)
-
-    def stop(self):
-        self._signal(signal.SIGTERM, 30)
-
-    def kill(self):
-        self._signal(signal.SIGKILL, None)
 
     def run(self, cmd, db="admin", timeout=20):
         w = Wire(self.port, timeout)
@@ -204,13 +124,6 @@ class Server:
             return w.ok(cmd, db)
         finally:
             w.close()
-
-    def log(self):
-        with open(f"{HOME}/{self.port}.log", errors="replace") as f:
-            return f.read()
-
-    def panicked(self):
-        return "panicked" in self.log()
 
 
 def primary(s):
@@ -266,18 +179,6 @@ class Cluster:
         return self.servers[name].log()
 
 
-def until(f, secs=30):
-    end = time.time() + secs
-    while time.time() < end:
-        try:
-            if f():
-                return True
-        except (OSError, Lost, pymongo.errors.PyMongoError):
-            pass
-        time.sleep(.05)
-    return False
-
-
 def attempt(f, *a, **k):
     """The answer, or the error as text."""
     try:
@@ -322,7 +223,7 @@ def verdict(bug, text, dead_ok=False):
     if not bug and not dead_ok:
         time.sleep(.2)   # one that the last command brought down may still be on its way
         for s in ALL:
-            s._note_death()
+            s.note_death()
             if s.died or s.p and s.panicked():
                 print(s.log()[-2000:])
                 bug, text = True, f"{text}; but server {s.name} {'died' if s.died else 'panicked'}"

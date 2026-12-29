@@ -1,12 +1,13 @@
 """The reply to a write with j: true comes only once it is on disk, also when replies before it were waiting for a slow client:
 the room that the client then makes must not send it early."""
 from lab import *
+from common.shims import shim
 
 SLOW = 4000   # ms that each flush takes from here on
-lib = f"{HOME}/fail.so"
-source = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fail.c")
-if subprocess.run(["cc", "-shared", "-fPIC", "-O2", "-w", "-o", lib, source, "-ldl"]).returncode:
-    setup("tests/fail.c cannot be built")
+try:
+    lib = shim("fail")
+except (OSError, subprocess.CalledProcessError) as e:
+    setup(f"tests/common/fail.c cannot be built: {e}")
 s = Server(start=False)
 if not s.start():
     setup("the server did not start")

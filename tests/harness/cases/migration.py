@@ -4,7 +4,7 @@ import datetime, struct, threading, time
 import bson
 from bson import Binary, DBRef, Decimal128, Int64, ObjectId, Regex, SON
 from lib import Ref
-from wire import Wire
+from common.wire import Wire
 
 AREA = "Moving an application"
 REPORTED, FIXED, SENT = "Differences reported for other databases", "Wrong answers once given by MongoDB", "What applications and libraries send"

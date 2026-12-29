@@ -9,7 +9,7 @@ import argparse, collections, json, os, re, signal, socket, struct, sys, threadi
 import bson
 sys.path[:0] = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "../harness")]
 from lib import documents, only_order, text, tidy  # noqa: E402
-from wire import CODEC  # noqa: E402
+from common.wire import CODEC  # noqa: E402
 
 OP_REPLY, OP_QUERY, OP_MSG = 1, 2004, 2013
 HELLO = {"hello", "ismaster", "isMaster"}
