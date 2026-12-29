@@ -208,6 +208,7 @@ pub fn nameless(dir: &Path) -> io::Result<File> {
     File::options().read(true).write(true).create(true).truncate(true).custom_flags(fs::FILE_FLAG_DELETE_ON_CLOSE).attributes(fs::FILE_ATTRIBUTE_TEMPORARY).open(path)
 }
 pub fn drop_cache(_: &File, _: u64, _: u64) {}
+pub fn begin_writing(_: &File, _: u64, _: u64) {}
 pub fn on_btrfs(_: &Path) -> bool {
     false
 }

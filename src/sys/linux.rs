@@ -233,6 +233,11 @@ pub fn drop_cache(f: &File, from: u64, n: u64) {
     // SAFETY: advice only.
     unsafe { libc::posix_fadvise(f.as_raw_fd(), from as i64, n as i64, libc::POSIX_FADV_DONTNEED) };
 }
+/// Has the disk begin to write a part of a file, without waiting for it. Only a flush makes sure that it is there, and tells if it failed.
+pub fn begin_writing(f: &File, from: u64, n: u64) {
+    // SAFETY: a plain call on our own file.
+    unsafe { libc::sync_file_range(f.as_raw_fd(), from as i64, n as i64, libc::SYNC_FILE_RANGE_WRITE) };
+}
 /// Is this directory on btrfs?
 pub fn on_btrfs(dir: &Path) -> bool {
     let Ok(p) = c_path(dir) else { return false };
