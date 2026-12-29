@@ -781,6 +781,10 @@ impl Tree {
     pub fn fill(&self) -> std::io::Result<()> {
         self.nodes.fill()
     }
+    /// What may still be in the file.
+    pub fn table(&self) -> &dyn lazy::Fetch {
+        &self.nodes
+    }
     /// See Table::same().
     pub fn same(&self, from: &std::sync::Arc<Pages>) -> [u64; 2] {
         self.nodes.same(from)
