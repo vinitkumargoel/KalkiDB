@@ -27,7 +27,7 @@ What to know before you move an application over. [compatibility.md](compatibili
   meanwhile: reads of what is in memory and inserts go on. Inserts stay fast when `_id`s grow with time, as `ObjectId`s, counters and version 7
   UUIDs do. With random ones about one insert in 100 has to look at an old document, once there are ten million. The first range query or sort on `_id` after a start reads the whole collection once.
 - The `.idx` files take about 40 bytes for each of those documents. They hold nothing that the data files don't, so you can delete them while the
-  server is stopped and leave them out of backups. They hold values of your documents, so keep them as private as the data.
+  server is stopped and leave them out of copies of a backup. The first start then builds the indexes. They hold values of your documents, so keep them as private as the data.
 - All cores build the indexes, also those of a single collection. That needs memory for a moment beside what the indexes keep: opening 3 million
   documents with 3 extra indexes that were not saved took up to 390 MB instead of 209 MB on 4 cores. When too little is left, large indexes are built one after the other.
 - **New documents are refused when indexes fill the memory**, with code 146, instead of the system ending the server, which could then not start
