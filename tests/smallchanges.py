@@ -1,4 +1,4 @@
-"""Small changes in large documents, which the log gets without the rest of the document (src/log/patch.rs): random updates, replacements,
+"""Small changes in large documents, which the log gets without the rest of the document (src/storage/log/patch.rs): random updates, replacements,
 deletes and index builds against a model, while segments fill up and get cleaned. After each round every document is read by _id, by a
 scan and by each index. Between rounds the server is stopped, killed or loses its power (powercut.c), and what it finds must be
 right; now and then the data also goes through --repairTo, or a backup made beside the writers.

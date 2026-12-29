@@ -10,7 +10,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | Test | What it does |
 | --- | --- |
 | `tests/compare.py` | sends the same random commands to KalkiDB and MongoDB and compares the answers |
-| `cargo test` | index tree, regular expressions, password hashes, roles, JavaScript |
+| `cargo test` | index tree, regular expressions, password hashes, roles, JavaScript, and that no module uses a [higher layer](architecture.md) |
 | `tests/cases/js.py` | 887 cases of server-side JavaScript that are run on KalkiDB and MongoDB and compared |
 | `tests/crash.py` | kills the server or cuts its power (`powercut.c`), also on a disk that is slow to flush, and checks every confirmed write, and every index that a client was told of |
 | `tests/smallchanges.py` | small changes in large documents, beside replacements, deletes and cleaning: every document must be right by `_id`, in a scan and by indexes, also after stops, kills, power cuts and repairs, with `--compress`, and with `ENDS=stop` after normal stops only |
@@ -98,10 +98,30 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 
 ## Checks on every change
 
-Nothing runs by itself on GitHub, so run these yourself before you merge a change: `cargo test --workspace`, `tests/bugs/run.py`, `tests/sweep.py`,
-`tests/disk.py` with `fail` and `damage`, a minute of `tests/crash.py`, `tests/upgrade.py --kept`, and the tests of the Node.js and Python packages against a debug build of the library. If you change the Docker image, also build it and test it with `tests/image.py` ([how](docker.md#make-a-new-version)). The other tests need MongoDB, hours, root or a machine of their own, so run those that fit your change.
+Nothing runs by itself on GitHub, so run these yourself before you merge a change. One command builds what they need, runs several at a time and prints a table for the pull request:
 
-To run the sweep, which takes about five minutes on four cores:
+```bash
+python3 tests/run.py                       # all of them
+python3 tests/run.py --only bugs,sweep     # some of them; --list shows all
+python3 tests/run.py --base origin/main    # also compares answers and speed with another version, which it builds too
+```
+
+| Check | What it runs |
+| --- | --- |
+| `unit` | `cargo test --workspace`, which includes the Rust package |
+| `embed` | `cargo check` of the library and the Rust engine, which leave out parts of the source |
+| `bugs` | `tests/bugs/run.py` |
+| `sweep` | `tests/sweep.py` |
+| `disk` | `tests/disk.py` with `fail` and `damage` |
+| `crash` | a minute of `tests/crash.py` |
+| `kept` | `tests/upgrade.py --kept` |
+| `node`, `python` | the tests of these packages against a debug build of the library |
+| `harness`, `speed` | only with `--base`: `tests/harness/run.py` and `tests/harness/speed.py` with release builds of both versions |
+
+It needs cargo, `cc`, node and pymongo. What each check printed stays in `target/checks/logs`, and the files of one that failed in `target/checks/files`.
+If you change the Docker image, also build it and test it with `tests/image.py` ([how](docker.md#make-a-new-version)). The other tests need MongoDB, hours, root or a machine of their own, so run those that fit your change.
+
+To run the sweep alone, which takes about five minutes on four cores:
 
 ```bash
 cargo build --features tiny-segments

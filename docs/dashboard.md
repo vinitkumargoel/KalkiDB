@@ -61,5 +61,5 @@ It adds 1% to the program and at most 400 KB of memory while in use. No library 
 
 ## Changing it
 
-The pages are plain files in `src/web/`. After a change, run `python3 tools/pack_web.py` and then `cargo build`. [DESIGN.md](../DESIGN.md)
+The pages are plain files in `src/doors/web/`. After a change, run `python3 tools/pack_web.py` and then `cargo build`. [DESIGN.md](../DESIGN.md)
 says how they should look, and [testing.md](testing.md) how they are tested.

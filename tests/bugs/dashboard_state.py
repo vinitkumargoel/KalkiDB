@@ -1,11 +1,11 @@
 """In the dashboard nothing of one collection is shown for another, and a history answer is filed under the range it was asked for.
 
-Runs parts of src/web/app.js with node and stands in for the page. The argument (the server program) is not used."""
+Runs parts of src/doors/web/app.js with node and stands in for the page. The argument (the server program) is not used."""
 import os, shutil, subprocess, sys
 
 if not shutil.which("node"):
     sys.exit(3)
-app = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../src/web/app.js")
+app = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../src/doors/web/app.js")
 JS = r"""
 const src = require("fs").readFileSync(process.argv[1], "utf8").split("\n");
 const from = start => src.findIndex(l => l.startsWith(start));
