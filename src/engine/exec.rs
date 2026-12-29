@@ -15,7 +15,7 @@ use crate::storage::log::{self, Asked, Log};
 use crate::engine::plan::{self, Access, Choice, Plan, Want};
 use crate::language::project::Proj;
 use crate::language::query::{M, Path};
-use crate::base::runs::{Runs, SORT_MEM};
+use crate::storage::runs::{Runs, SORT_MEM};
 use crate::engine::search::{self, Hits};
 use crate::storage::mvcc::{Overlay, Seen, View};
 use crate::storage::spec::Kind;
@@ -1369,7 +1369,7 @@ impl Cursor {
         let mut worst: Option<Box<[u8]>> = None;
         let room = |v: &Vec<(Box<[u8]>, u32)>| v.capacity() * std::mem::size_of::<(Box<[u8]>, u32)>();
         // what does not fit in memory goes to disk, sorted
-        let (most, mut runs) = (crate::base::runs::share(), None);
+        let (most, mut runs) = (crate::storage::runs::share(), None);
         let spill = |runs: &mut Option<Runs>, v: &mut Vec<(Box<[u8]>, u32)>, size: usize| {
             v.sort_unstable();
             Runs::add(runs, &db.log, size, v.iter().map(|(k, rid)| (&k[..], *rid as u64, &[][..])))?;

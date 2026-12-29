@@ -21,6 +21,8 @@ pub use windows::*;
 /// The terminal of `kalkidb shell`
 #[cfg(not(feature = "embed"))]
 pub mod terminal;
+/// How much a thread for long commands gives way to the others, as nice(1) counts it: see patient().
+pub const NICE: i32 = 5;
 #[cfg(windows)]
 /// What the system maps and reads at a time.
 pub const PAGE: usize = 4096;

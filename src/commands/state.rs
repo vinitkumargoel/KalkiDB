@@ -11,7 +11,7 @@ use crate::base::err::*;
 use crate::engine::exec::{self, Query, Run};
 use crate::language::expr::Ex;
 use crate::language::query::{M, P};
-use crate::base::own::own;
+use crate::base::own::Part;
 use crate::commands::rights::On;
 use crate::base::waits;
 use crate::commands::session::{self, CUSTOM, Concern, IMPLICIT, W};
@@ -63,7 +63,7 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
 
 /// These settings, for one database.
 #[derive(Default)]
-pub struct Own {
+struct Own {
     /// Which of them are in use. A command that finds none set has nothing more to look at.
     in_use: AtomicU8,
     /// By the ids of the collections.
@@ -76,6 +76,10 @@ pub struct Own {
     /// Held while one of the documents in the config database and its copy here change.
     change: Mutex<()>,
 }
+static OWN: Part<Own> = Part::new();
+fn own() -> &'static Own {
+    OWN.here()
+}
 const FILTERS: u8 = 1;
 const SETTINGS: u8 = 2;
 const LIMIT: u8 = 4;
@@ -86,10 +90,10 @@ const READ: u8 = 32;
 const WRITE: u8 = 64;
 
 fn in_use(what: u8) -> bool {
-    own().state.in_use.load(SeqCst) & what != 0
+    own().in_use.load(SeqCst) & what != 0
 }
 fn set_use(what: u8, on: bool) {
-    if on { own().state.in_use.fetch_or(what, SeqCst) } else { own().state.in_use.fetch_and(!what, SeqCst) };
+    if on { own().in_use.fetch_or(what, SeqCst) } else { own().in_use.fetch_and(!what, SeqCst) };
 }
 
 /// Does an aggregation write what it finds to a collection?
@@ -113,7 +117,7 @@ pub fn start(cx: &mut Cx) -> Res<()> {
         }
         let inside = get(cx.body, b"autocommit").is_some() && !matches!(cx.name, "commitTransaction" | "abortTransaction");
         if !inside && cx.concern.as_ref().is_none_or(|c| c.from == IMPLICIT) {
-            let usual = own().state.concerns.read().unwrap().write.clone();
+            let usual = own().concerns.read().unwrap().write.clone();
             cx.concern = match (usual, cx.concern.take()) {
                 (Some(d), Some(c)) if c.j || c.most != 0 => Some(Concern { w: d.w, from: CUSTOM, ..c }),
                 (d, c) => d.or(c),
@@ -122,7 +126,7 @@ pub fn start(cx: &mut Cx) -> Res<()> {
     }
     if in_use(LIMIT) && get(cx.body, b"maxTimeMS").is_none() && matches!(cx.name, "find" | "aggregate" | "count" | "distinct" | "dbHash") && cx.srv.auth && !cx.may(&On::Cluster, "bypassDefaultMaxTimeMS") {
         if !puts_out(cx.body) {
-            exec::limit(&mut cx.run, own().state.cluster.read().unwrap().get("defaultMaxTimeMS").map_or(0, |d| opt_int(d, "readOperations", 0)));
+            exec::limit(&mut cx.run, own().cluster.read().unwrap().get("defaultMaxTimeMS").map_or(0, |d| opt_int(d, "readOperations", 0)));
         }
     }
     if in_use(BLOCK) && !(cx.srv.auth && cx.may(&On::Cluster, "bypassWriteBlockingMode")) {
@@ -131,7 +135,7 @@ pub fn start(cx: &mut Cx) -> Res<()> {
             "aggregate" => format!("Executor error during aggregate command on namespace: {}.{} :: caused by :: ", cx.db, cx.arg.as_str().unwrap_or("")),
             _ => String::new(),
         };
-        cx.run.blocked = Some(format!("{at}User writes blocked, reason: {}", own().state.blocked.read().unwrap()).into());
+        cx.run.blocked = Some(format!("{at}User writes blocked, reason: {}", own().blocked.read().unwrap()).into());
         structure(cx)?;
     }
     if in_use(SETTINGS) && matches!(cx.name, "find" | "aggregate" | "distinct") {
@@ -164,7 +168,7 @@ pub fn load(db: &Db) -> Res<()> {
     // the primary may have lifted it since this ran before
     match one(SECTIONS, "")?.filter(|d| opt_bool(d, "blockUserWrites", false)) {
         Some(d) => {
-            *own().state.blocked.write().unwrap() = opt_str(&d, "blockUserWritesReason").unwrap_or(REASONS[0]).into();
+            *own().blocked.write().unwrap() = opt_str(&d, "blockUserWritesReason").unwrap_or(REASONS[0]).into();
             set_use(BLOCK, true);
         }
         None => set_use(BLOCK, false),
@@ -221,8 +225,8 @@ fn block_writes(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return bad(format!("Enumeration value '{reason}' for field 'setUserWriteBlockMode.reason' is not a valid value."));
     }
     of_a_set(cx, "cannot be run on standalones")?;
-    let _one = own().state.change.lock().unwrap();
-    let now = in_use(BLOCK).then(|| own().state.blocked.read().unwrap().clone());
+    let _one = own().change.lock().unwrap();
+    let now = in_use(BLOCK).then(|| own().blocked.read().unwrap().clone());
     if let Some(now) = now.as_ref().filter(|n| *n != reason) {
         let what = if on { "acquire user writes critical section with different options than" } else { "release user writes critical section with different reason than" };
         return err(ILLEGAL_OPERATION, format!("Cannot {what} the already existing one. reason: {reason}, current: {now}"));
@@ -238,7 +242,7 @@ fn block_writes(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     o.str("blockUserWritesReason", reason);
     o.end(d);
     keep(&cx.srv.db, SECTIONS, "", on.then_some(&o[..]))?;
-    *own().state.blocked.write().unwrap() = reason.into();
+    *own().blocked.write().unwrap() = reason.into();
     set_use(BLOCK, on);
     Ok(())
 }

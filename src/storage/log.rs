@@ -56,7 +56,6 @@ mod recover;
 mod salvage;
 mod shrink;
 pub use known::sign;
-pub use packed::{held, let_go};
 pub use patch::{Edit, LEAST};
 use patch::{PATCHED, Patches};
 use packed::{PACKED, Packs};
@@ -67,6 +66,11 @@ use recover::*;
 pub use salvage::{Bad, Found, Salvage};
 
 /// Small in crash tests, so that segments fill, get cleaned and are reused quickly.
+/// Names a place in the log for whoever reads that it can't be read.
+#[cfg(feature = "embed")]
+fn unreadable(off: u64) -> String {
+    format!("the data file {:05}.seg cannot be read at byte {}", off / SEG, off % SEG)
+}
 pub const SEG: u64 = if cfg!(feature = "tiny-segments") { 1 << 20 } else { 64 << 20 };
 
 const SLOTS: usize = 8192; // 512 GB

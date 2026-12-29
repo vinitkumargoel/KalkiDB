@@ -2,7 +2,7 @@
 //! drivers use too, so that the roles of whoever has signed in decide what they get. Commands and answers are BSON: no type
 //! gets lost on the way, and a form on another website can't send it.
 use crate::base::report;
-use crate::network::net::STACK;
+use crate::base::threads::STACK;
 use crate::commands::auth::{self, Check};
 use crate::types::bson::*;
 use crate::commands::cmd::{Cx, MAX_STRANGER, Outcome, Server, Session, Who, handle};
@@ -10,7 +10,7 @@ use crate::base::err::*;
 use crate::commands::rights::On;
 use crate::storage::store::User;
 use crate::network::tls::Secure;
-use crate::{doors::agents, doors::apps, doors::data_api, commands::diary, doors::http, doors::mcp, commands::recent, commands::status, base::waits};
+use crate::{doors::agents, doors::apps, doors::data_api, commands::diary, commands::owed, doors::http, doors::mcp, commands::recent, commands::status, base::waits};
 use aws_lc_rs::constant_time;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, ErrorKind, Read, Write as _};
@@ -339,7 +339,7 @@ impl Web {
             }
             drop(v);
             if big || crate::base::work::was_big() {
-                crate::network::net::trim();
+                crate::base::work::trim();
             }
         });
     }
@@ -1141,7 +1141,7 @@ pub fn run_while(srv: &Server, sess: &mut Session, stats: &status::Stats, body: 
         if lsn > srv.db.log.synced() {
             let start = Instant::now();
             srv.db.log.sync();
-            waits::waited(waits::Why::Disk, start, waits::tail().as_ref(), owes.is_none());
+            owed::waited(waits::Why::Disk, start, owed::tail().as_ref(), owes.is_none());
         }
         if let (Some(w), Some(r)) = (owes, &srv.repl) {
             let done = loop {
@@ -1151,7 +1151,7 @@ pub fn run_while(srv: &Server, sess: &mut Session, stats: &status::Stats, body: 
                     None => std::thread::sleep(Duration::from_millis(5)),
                 }
             };
-            waits::waited(waits::Why::Members, w.since, w.tail.as_ref(), true);
+            owed::waited(waits::Why::Members, w.since, w.tail.as_ref(), true);
             if let Err(e) = done {
                 w.fail(&e, &mut o);
             }

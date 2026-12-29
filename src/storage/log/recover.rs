@@ -158,7 +158,7 @@ impl Log {
             return Err(log.beyond(&log.path(f.0)));
         }
         #[cfg(feature = "embed")]
-        fail::watch(log.base, SEG as usize * log.slots);
+        fail::watch(log.base, SEG as usize * log.slots, unreadable);
         let list = read_list(&log.dir)?;
         if list.is_none() && found.values().any(|f| f.3.listed) {
             return Err(io::Error::other(format!("the file \"list\" is missing, which says what data files there have to be: some of those may be missing too. {RESTORE}")));

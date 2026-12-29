@@ -12,6 +12,7 @@
 use super::*;
 use crate::base::own::{Own, own};
 use crate::storage::shred;
+use crate::base::work;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock, Weak};
@@ -158,14 +159,9 @@ pub(super) struct Packs {
 unsafe impl Send for Packs {}
 unsafe impl Sync for Packs {}
 
-/// Bytes of all unpacked blocks.
-static HELD: AtomicUsize = AtomicUsize::new(0);
 /// All logs with packed segments.
 static ALL: Mutex<Vec<Weak<Packs>>> = Mutex::new(vec![]);
 static ANY: AtomicBool = AtomicBool::new(false);
-pub fn held() -> u64 {
-    HELD.load(Relaxed) as u64
-}
 fn each(mut f: impl FnMut(&Arc<Packs>)) {
     if ANY.load(Relaxed) {
         let all: Vec<Arc<Packs>> = ALL.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
@@ -173,7 +169,7 @@ fn each(mut f: impl FnMut(&Arc<Packs>)) {
     }
 }
 /// Memory runs out: most unpacked blocks go.
-pub fn let_go() {
+fn let_go() {
     each(|p| p.trim(p.held.load(Relaxed) / 4));
 }
 /// Unpacks what is in this part of the map, if it is packed.
@@ -206,7 +202,7 @@ pub(super) fn bring_soon(at: usize, n: usize) -> bool {
 }
 impl Packs {
     pub(super) fn new(base: usize, slots: usize, patches: Arc<super::Patches>) -> Arc<Packs> {
-        let most = ((crate::base::work::machine() / 2 / BLOCK) as usize).max(16);
+        let most = ((work::machine() / 2 / BLOCK) as usize).max(16);
         let half = if cfg!(feature = "tiny-segments") { 12 } else { most };
         let zeros = |n: usize| -> Box<[AtomicU8]> {
             // SAFETY: zero is a valid value, and memory that nobody touches costs nothing.
@@ -321,7 +317,7 @@ impl Packs {
             self.lost(b, e);
         }
         self.states[b].store(READY, Release);
-        HELD.fetch_add(BLOCK as usize, Relaxed);
+        work::unpacked(BLOCK as isize);
         let now = self.held.fetch_add(1, Relaxed) + 1;
         self.hand.lock().unwrap().push_back(b as u32);
         let runs = self.runs.fetch_add(self.joins(b), Relaxed);
@@ -347,7 +343,7 @@ impl Packs {
         if times % 1024 == 0 {
             self.divide();
         }
-        if times % 128 == 0 && crate::base::work::free() < crate::base::work::machine() / 8 {
+        if times % 128 == 0 && work::free() < crate::base::work::machine() / 8 {
             self.leave(now / 2);
         }
     }
@@ -357,7 +353,7 @@ impl Packs {
         if cfg!(feature = "tiny-segments") {
             return true;
         }
-        let (all, files) = (crate::base::work::machine(), self.sizes()[1]);
+        let (all, files) = (work::machine(), self.sizes()[1]);
         let rest = all.saturating_sub(sys::own_memory() + all / 8);
         let fits = files + all / 16 <= rest;
         let most = if fits { ((rest - files) / BLOCK) as usize } else { self.half };
@@ -517,7 +513,7 @@ impl Packs {
     fn leaves(&self, b: usize) {
         self.runs.fetch_sub(self.joins(b), Relaxed);
         self.held.fetch_sub(1, Relaxed);
-        HELD.fetch_sub(BLOCK as usize, Relaxed);
+        work::unpacked(-(BLOCK as isize));
     }
     /// Takes the memory of BUSY blocks away.
     fn hide(&self, b: usize, n: usize) {
@@ -605,6 +601,7 @@ impl Packs {
         signal::watch(self, to);
         ALL.lock().unwrap().push(Arc::downgrade(self));
         ANY.store(true, SeqCst);
+        work::on_shortage(let_go);
         // for those who got the signal
         let me = self.clone();
         let mut from = File::from(from);
@@ -696,7 +693,7 @@ impl Packs {
         signal::unwatch(self.base);
         let all = std::mem::take(&mut *self.threads.lock().unwrap());
         all.into_iter().for_each(|t| _ = t.join());
-        HELD.fetch_sub(self.held.swap(0, Relaxed) * BLOCK as usize, Relaxed);
+        work::unpacked(-((self.held.swap(0, Relaxed) * BLOCK as usize) as isize));
     }
 }
 

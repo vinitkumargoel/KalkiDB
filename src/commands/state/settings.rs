@@ -55,11 +55,11 @@ impl Setting {
 }
 pub(super) fn put_settings(all: Settings) {
     set_use(SETTINGS, !all.is_empty());
-    *own().state.settings.write().unwrap() = all;
+    *own().settings.write().unwrap() = all;
 }
 /// Every query setting, for the stage $querySettings.
 pub fn list_settings(shapes: bool, o: &mut Vec<u8>) {
-    for s in own().state.settings.read().unwrap().values() {
+    for s in own().settings.read().unwrap().values() {
         let d = o.begin();
         s.write(true, o);
         if let Some(q) = s.query.as_ref().filter(|_| shapes) {
@@ -70,7 +70,7 @@ pub fn list_settings(shapes: bool, o: &mut Vec<u8>) {
 }
 /// How many there are, their size in bytes, and how many of them reject.
 pub fn count_settings() -> [i64; 3] {
-    let all = own().state.settings.read().unwrap();
+    let all = own().settings.read().unwrap();
     [all.len() as i64, all.values().map(|s| s.doc().len() as i64 + s.query.as_ref().map_or(0, |q| q.len() as i64)).sum(), all.values().filter(|s| s.reject).count() as i64]
 }
 /// Refuses a query that no one could run, whose shape would never come up.
@@ -90,7 +90,7 @@ pub fn settings_for(name: &str, b: &[u8], db: &str) -> Option<Arc<Setting>> {
     if !in_use(SETTINGS) || crate::storage::store::internal_db(db) {
         return None;
     }
-    own().state.settings.read().unwrap().get(&crate::commands::seen::hash_of(b, &format!("{db}.{}", get(b, name.as_bytes())?.as_str().unwrap_or("")))?).cloned()
+    own().settings.read().unwrap().get(&crate::commands::seen::hash_of(b, &format!("{db}.{}", get(b, name.as_bytes())?.as_str().unwrap_or("")))?).cloned()
 }
 /// The shape a command names by its hash or describes with a query, and that query.
 fn named(cx: &Cx) -> Res<(String, Option<Vec<u8>>)> {
@@ -215,8 +215,8 @@ pub(super) fn set_settings(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if new.is_empty() {
         return err(8727502, "settings field in setQuerySettings command cannot be empty");
     }
-    let _one = own().state.change.lock().unwrap();
-    let mut all = own().state.settings.read().unwrap().clone();
+    let _one = own().change.lock().unwrap();
+    let mut all = own().settings.read().unwrap().clone();
     let old = all.get(&hash).cloned();
     let mut fields = vec![];
     for k in ["indexHints", "queryFramework", "reject", "comment"] {
@@ -242,8 +242,8 @@ pub(super) fn set_settings(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 pub(super) fn remove_settings(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let (hash, _) = named(cx)?;
     of_a_set(cx, "can only run on replica sets or sharded clusters")?;
-    let _one = own().state.change.lock().unwrap();
-    let mut all = own().state.settings.read().unwrap().clone();
+    let _one = own().change.lock().unwrap();
+    let mut all = own().settings.read().unwrap().clone();
     if all.remove(&hash).is_some() {
         save_settings(cx, all)?;
     }

@@ -5,32 +5,29 @@ use crate::types::bson::MAX_MSG;
 use crate::base::baton::Baton;
 use crate::types::bson::rd32;
 use crate::commands::cmd::{MAX_STRANGER, Outcome, Server, Session, Who, handle, pack};
+use crate::commands::owed::{self, Owed, Tail};
 use crate::base::err::{Err, WRITE_CONCERN_TIMEOUT};
-use crate::replication::member::Owed;
 use crate::base::cluster_part::Part;
 use crate::network::news::{News, Waits, look};
 use crate::commands::status::Stats;
+use crate::base::threads::{STACK, Vital};
 use crate::base::sys::{self, BROKEN, ENDS, Event, Events, IN, OUT, Sock, read_spare};
 use crate::network::tls::Secure;
 use crate::network::unread::Unread;
-use crate::base::waits::{self, Tail, Why};
+use crate::base::waits::{self, Why};
 use crate::base::work::{Bulky, Mem};
-use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-pub use pool::settled;
-use pool::{Back, Job, LEAVE, Packs, Pool};
+use pool::{Back, Job, Packs, Pool};
 
 const RBUF: usize = 256 * 1024;
 const WAKE: u64 = u64::MAX;
 /// Listeners' tokens start here; below are the connections, by descriptor.
 const LISTENER: u64 = 1 << 32;
-/// Regular expressions and nested documents recurse.
-pub const STACK: usize = 16 << 20;
 const MAX_POOL: usize = 128;
 /// The same in a sharded cluster, where most of them only wait for other servers, and while there are transactions: when all
 /// threads waited for one of these to end, the command that ends it would need another.
@@ -39,8 +36,6 @@ const MAX_WAITERS: usize = 4096;
 const AT_ONE: usize = 32;
 /// Threads beyond these for commands such as currentOp, by which someone finds and ends what keeps the others busy.
 const MAX_EXTRA: usize = 4;
-/// How much a pool thread gives way to the others, as nice(1) counts it.
-pub const NICE: i32 = 5;
 /// New connections taken in one round.
 const ACCEPTS: usize = 64;
 
@@ -203,16 +198,6 @@ impl Conn {
         !self.busy() && self.input.is_empty() && self.wait == 0 && !self.muted && !self.dead
     }
 }
-/// Ends the process when a thread it cannot do without ends in a panic. A restart recovers; half a server would not. In an
-/// application the database fails.
-pub struct Vital(pub &'static str);
-impl Drop for Vital {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            crate::base::fail::mark(format_args!("the {} thread failed; stopping", self.0));
-        }
-    }
-}
 /// Replies to one client, or in one round, that may gather before they are sent.
 const BACKLOG: usize = 4 << 20;
 /// Bytes of a long reply to send before others have their turn.
@@ -285,11 +270,6 @@ impl Worker {
 fn written_up_to(log: &crate::storage::log::Log, wrote: bool, lsn: u64) -> u64 {
     if wrote && log.lags() { lsn.max(log.written()) } else { lsn }
 }
-/// Gives memory that big queries used back to the system.
-pub fn trim() {
-    let _work = waits::work(waits::Work::Trim);
-    sys::trim_memory();
-}
 
 fn would_block(e: &io::Error) -> bool {
     matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
@@ -353,7 +333,7 @@ fn sync_alone(log: &crate::storage::log::Log, slow: &mut Option<Instant>) {
     let t = Instant::now();
     if slow.is_none_or(|s| s <= t) {
         log.sync_soon(SLOW);
-        waits::waited(Why::Disk, t, waits::tail().as_ref(), true);
+        owed::waited(Why::Disk, t, owed::tail().as_ref(), true);
         *slow = (t.elapsed() > SLOW).then(|| t + REST);
     }
 }
@@ -450,7 +430,7 @@ impl Loop {
                 Some(Err(e)) => w.fail(&e, &mut c.out),
                 Some(Ok(())) => {}
             }
-            waits::waited(Why::Members, w.since, w.tail.as_ref(), true);
+            owed::waited(Why::Members, w.since, w.tail.as_ref(), true);
             self.srv.asleep.fetch_sub(1, SeqCst);
             if c.wait == 0 {
                 self.drain(fd);
@@ -539,7 +519,7 @@ impl Loop {
                 }
                 Outcome::Packs(lsn, kind) => {
                     wrote = crate::base::work::has_written();
-                    self.pool.give(&self.srv, Job::packs(&self.me, fd, sess, self.out.split_off(mark), Packs { kind, lsn, wrote, tail: waits::tail() }));
+                    self.pool.give(&self.srv, Job::packs(&self.me, fd, sess, self.out.split_off(mark), Packs { kind, lsn, wrote, tail: owed::tail() }));
                     break;
                 }
                 Outcome::Later(until, news) => {
@@ -568,7 +548,7 @@ impl Loop {
                 self.out.truncate(start);
                 if late {
                     c.wait = wait;
-                    c.park(waits::tail());
+                    c.park(owed::tail());
                     self.parked.push(fd);
                     self.srv.db.log.ask_sync(wait);
                 }
@@ -1018,7 +998,7 @@ impl Loop {
                 _ => w.job,
             };
             match r {
-                Outcome::Packs(lsn, kind) => self.pool.give(&self.srv, Job::packs(&self.me, fd, sess, out, Packs { kind, lsn, wrote: crate::base::work::has_written(), tail: waits::tail() })),
+                Outcome::Packs(lsn, kind) => self.pool.give(&self.srv, Job::packs(&self.me, fd, sess, out, Packs { kind, lsn, wrote: crate::base::work::has_written(), tail: owed::tail() })),
                 r => self.land(Back::of(&self.srv, fd, sess, msg, r, out)),
             }
         }
@@ -1111,7 +1091,7 @@ impl Loop {
                     self.pool.give(&self.srv, Job::new(&self.me, fd, sess, m, Some(until)));
                     continue;
                 }
-                Outcome::Packs(lsn, kind) => self.pool.give(&self.srv, Job::packs(&self.me, fd, sess, out, Packs { kind, lsn, wrote, tail: waits::tail() })),
+                Outcome::Packs(lsn, kind) => self.pool.give(&self.srv, Job::packs(&self.me, fd, sess, out, Packs { kind, lsn, wrote, tail: owed::tail() })),
                 Outcome::Close => {
                     c.sess = Some(sess);
                     self.close(fd);
@@ -1126,7 +1106,7 @@ impl Loop {
                     let lsn = written_up_to(&self.srv.db.log, wrote, lsn);
                     if lsn > self.srv.db.log.synced() {
                         c.wait = lsn;
-                        c.park(waits::tail());
+                        c.park(owed::tail());
                         self.parked.push(fd);
                         self.srv.db.log.ask_sync(lsn);
                     }
@@ -1140,7 +1120,7 @@ impl Loop {
                     let lsn = written_up_to(&self.srv.db.log, wrote, lsn);
                     if lsn > self.srv.db.log.synced() {
                         c.wait = lsn;
-                        c.park(waits::tail());
+                        c.park(owed::tail());
                         self.parked.push(fd);
                         self.srv.db.log.ask_sync(lsn);
                     }
@@ -1218,7 +1198,7 @@ impl Loop {
             let c = self.conns[fd].as_mut().unwrap();
             (c.wait, c.wrote) = (0, false);
             if let Some(s) = c.since.take() {
-                waits::waited(Why::Disk, s.0, s.1.as_ref(), c.owes.is_none());
+                owed::waited(Why::Disk, s.0, s.1.as_ref(), c.owes.is_none());
             }
             self.drain(fd);
         }
@@ -1458,7 +1438,7 @@ pub fn serve(srv: Arc<Server>, listeners: Vec<TcpListener>, threads: usize, pars
     pool.hire(&srv, false)?;
     {
         let (pool, srv) = (pool.clone(), srv.clone());
-        let _ = LEAVE.set(Box::new(move |at| pool.leave(&srv, at)));
+        crate::base::work::on_settled(move |at| pool.leave(&srv, at));
     }
     {
         let all = all.clone();

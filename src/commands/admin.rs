@@ -22,7 +22,7 @@ use crate::commands::state;
 use crate::commands::status;
 use crate::storage::store::{Coll, Data, Db, Profile, id_key, is_id_key, put_roles};
 use crate::commands::users;
-use crate::base::waits;
+use crate::commands::waiting;
 use crate::{replication::member, replication::pull, replication::repl, commands::session, storage::txn};
 use std::sync::{Arc, LazyLock};
 use std::sync::atomic::{AtomicI64, Ordering::*};
@@ -974,7 +974,7 @@ fn op_doc(i: &OpInfo, me: &str, o: &mut Vec<u8>) {
         o.str("queryShapeHash", &s);
     }
     o.doc("locks", EMPTY);
-    let locked = waits::put_now(&i.waits, o);
+    let locked = waiting::put_now(&i.waits, o);
     o.bool("waitingForLock", locked);
     o.doc("lockStats", EMPTY);
     o.bool("waitingForFlowControl", false);

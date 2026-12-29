@@ -5,14 +5,14 @@ use crate::base::fork::renew;
 use crate::types::bson::*;
 use crate::commands::cmd::{self, Outcome, Server, Session, Who};
 use crate::base::err::*;
-use crate::network::net::STACK;
+use crate::base::threads::STACK;
 use crate::network::news::{self, Waits};
 use crate::base::own::{self, Own};
 use crate::replication::repl::Repl;
 use crate::commands::status::Stats;
 use crate::base::sys;
 use crate::storage::store::{self, Db};
-use crate::{language::ejson, base::fail, storage::gate, pipeline::out, commands::state, base::waits, base::work};
+use crate::{language::ejson, base::fail, storage::gate, pipeline::out, commands::seen, commands::state, base::waits, base::work};
 use std::cell::{Cell, UnsafeCell};
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -154,7 +154,6 @@ extern "C" fn child() {
     crate::commands::server::forked();
     crate::commands::status::forked();
     crate::base::waits::forked();
-    crate::storage::cols::forked();
     crate::base::work::forked();
     crate::types::zone::forked();
 }
@@ -383,7 +382,7 @@ impl Engine {
                 own::enter(own);
                 // when the database fails, the thread just ends
                 _ = fail::caught(|| {
-                    let _vital = crate::network::net::Vital(name);
+                    let _vital = crate::base::threads::Vital(name);
                     f(&srv)
                 });
             })
@@ -514,7 +513,7 @@ impl Engine {
             if log.synced() < lsn {
                 log.sync();
             }
-            waits::waited(waits::Why::Disk, start, None, false);
+            waits::waited(waits::Why::Disk, start);
         }
         self.srv.repl.iter().for_each(|r| r.commit(&self.srv));
     }
@@ -549,7 +548,7 @@ impl Drop for Engine {
             self.srv.db.save_indexes(true);
         }
         self.srv.db.clear();
-        self.own.seen.clear();
+        seen::clear();
         if fail::failed() {
             failures(|f| f.insert(self.path.clone()));
         }

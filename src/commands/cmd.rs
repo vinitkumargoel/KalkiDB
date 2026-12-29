@@ -36,7 +36,7 @@ use crate::commands::guard;
 use crate::scripts::js;
 use crate::base::hash::{crc32c, hex};
 use crate::storage::log::PUT;
-use crate::replication::member::Owed;
+use crate::commands::owed::{self, Owed};
 use crate::language::meta;
 use crate::network::news::{self, Book, News, Place, Watch};
 use crate::storage::mvcc::View;
@@ -324,7 +324,7 @@ impl Server {
                 drop(all);
                 events::note(Event::CursorTimeout, gone as u64);
                 if gone > 1000 {
-                    crate::network::net::trim();
+                    crate::base::work::trim();
                 }
             }
         }
@@ -700,7 +700,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     cx.run.unchecked = matches!(name, "aggregate" | "mapReduce" | "mapreduce") && opt_bool(body, "bypassDocumentValidation", false);
     // one of 16 short commands is timed for all of them
     let weight = if pooled { 1 } else { 16 * (stats.get(status::REQUESTS) % 16 == 0) as u64 };
-    let before = waits::begin(name);
+    let before = waits::begin(server::hot(name));
     crate::base::lock::begin();
     let start = (profiling || weight > 0).then(Instant::now);
     let about = crate::commands::recent::clock();
@@ -1035,10 +1035,10 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if (cx.lsn > 0 || owes.is_some()) && crate::commands::recent::watched() {
         // the reply is held back until the write is safe, by a thread that no longer has the command
         let ns = cx.ns.take().unwrap_or_else(|| arg.as_str().map_or_else(|| format!("{db}.$cmd"), |c| format!("{db}.{c}")));
-        let tail = waits::Tail { name: name.into(), ns, who: cx.sess.who.clone() };
+        let tail = owed::Tail { name: name.into(), ns, who: cx.sess.who.clone() };
         match &mut owes {
             Some(w) => w.tail = Some(tail),
-            None => waits::set_tail(tail),
+            None => owed::set_tail(tail),
         }
     }
     match owes {

@@ -8,7 +8,8 @@ use crate::base::clock::now_ms;
 use crate::storage::log::Stamp;
 use crate::network::peer::Peer;
 use crate::replication::repl::{repl, Repl, Role, State};
-use crate::commands::session::{Concern, W};
+use crate::commands::owed::Owed;
+use crate::commands::session::W;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering::*;
 use std::sync::{Arc, mpsc};
@@ -572,42 +573,6 @@ impl Repl {
     pub fn tell(&self, st: &mut State) {
         st.tell += 1;
         self.told.notify_all();
-    }
-}
-
-/// A reply that waits until its write has got as far as was asked.
-pub struct Owed {
-    pub ts: u64,
-    pub term: i64,
-    pub concern: Concern,
-    pub until: Option<Instant>,
-    /// Where the reply begins in the connection's output, and where its document does.
-    pub at: usize,
-    pub doc: usize,
-    /// Without the wait the whole command has failed, as with linearizable reads.
-    pub whole: bool,
-    /// The driver may send the command again.
-    pub retry: bool,
-    /// Since when, and for which command.
-    pub since: Instant,
-    pub tail: Option<crate::base::waits::Tail>,
-}
-impl Owed {
-    /// Changes the reply, the last one in `out`, to say that the wait has failed.
-    pub fn fail(&self, e: &Err, out: &mut Vec<u8>) {
-        if self.whole {
-            out.truncate(self.doc + 4);
-            crate::commands::cmd::write_error(e, out);
-        } else {
-            out.pop();
-            self.concern.put_error(e, out);
-            if self.retry && crate::storage::txn::retriable(e.code) {
-                out.raw(ARRAY, b"errorLabels", &V::array([V::str("RetryableWriteError")]).b);
-            }
-        }
-        out.end(self.doc);
-        let n = (out.len() - self.at) as u32;
-        out[self.at..self.at + 4].copy_from_slice(&n.to_le_bytes());
     }
 }
 

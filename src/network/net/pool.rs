@@ -147,22 +147,6 @@ impl Queue {
         crate::base::work::taken(self.jobs.len() >= self.idle && self.threads >= Pool::most());
     }
 }
-thread_local! {
-    /// The collection for which the running command has one of the places (AT_ONE).
-    static PLACE: Cell<u32> = const { Cell::new(0) };
-}
-/// Lets go of a place at a collection.
-pub(super) static LEAVE: OnceLock<Box<dyn Fn(u32) + Send + Sync>> = OnceLock::new();
-/// The running command got into its collection and has worked for a while, so its place goes to the next one: slow reports would keep
-/// those who want to write waiting for as long as they run.
-pub fn settled() {
-    let at = PLACE.replace(0);
-    if at != 0
-        && let Some(f) = LEAVE.get()
-    {
-        f(at);
-    }
-}
 #[derive(Default)]
 pub(super) struct Pool {
     pub(super) queue: Mutex<Queue>,
@@ -214,7 +198,7 @@ impl Pool {
         drop(g);
         self.start(srv, false);
     }
-    /// See `settled`.
+    /// Gives a command's place at a collection to the next one, see `work::on_settled`.
     pub(super) fn leave(self: &Arc<Pool>, srv: &Arc<Server>, at: u32) {
         let mut g = self.queue.lock().unwrap();
         let Some(j) = g.next(at) else { return };
@@ -299,7 +283,7 @@ impl Pool {
     fn run(self: &Arc<Pool>, srv: &Arc<Server>) {
         let _vital = Vital("pool");
         // The network threads answer everyone else meanwhile, so they come first when there are too few processors.
-        crate::base::sys::patient(NICE);
+        crate::base::sys::patient(crate::base::sys::NICE);
         crate::base::turns::play();
         let stats = srv.thread_stats();
         self.queue.lock().unwrap().starting = false;
@@ -315,7 +299,7 @@ impl Pool {
                     if crate::base::work::was_big() {
                         g.idle -= 1;
                         drop(g);
-                        trim();
+                        crate::base::work::trim();
                         g = self.queue.lock().unwrap();
                         g.idle += 1;
                     }
@@ -344,14 +328,14 @@ impl Pool {
             }
             let mut next = Some(job);
             while let Some(job) = next {
-                PLACE.set(job.at);
+                crate::base::work::takes_place(job.at);
                 Pool::work(srv, &stats, job);
-                let at = PLACE.replace(0);
+                let at = crate::base::work::leaves_place();
                 next = if at == 0 { None } else { self.queue.lock().unwrap().next(at) };
             }
         }
         srv.retire(&stats);
-        trim();
+        crate::base::work::trim();
     }
     fn work(srv: &Arc<Server>, stats: &Stats, job: Job) {
         let Job { worker, fd, mut sess, mut msg, until, packs, since, ends: _, at: _, _held, moving } = job;
@@ -361,7 +345,7 @@ impl Pool {
         _ = crate::base::work::has_written();
         let r = if let Some(p) = packs {
             waits::over();
-            p.tail.into_iter().for_each(waits::set_tail);
+            p.tail.into_iter().for_each(owed::set_tail);
             if p.wrote {
                 crate::base::work::wrote();
             }
@@ -398,6 +382,6 @@ impl Back {
         }
         let wrote = crate::base::work::has_written();
         lsn = written_up_to(&srv.db.log, wrote, lsn);
-        Back { fd, sess, out, lsn, close, wrote, sleeps, owes, bulky: crate::base::work::handed(), tail: waits::tail() }
+        Back { fd, sess, out, lsn, close, wrote, sleeps, owes, bulky: crate::base::work::handed(), tail: owed::tail() }
     }
 }

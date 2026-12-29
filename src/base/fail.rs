@@ -21,6 +21,8 @@ pub struct Own {
     why: OnceLock<String>,
     /// One more than the offset in the log at which a file could not be read. A signal handler sets it, which can do no more.
     unread: AtomicU64,
+    /// Says that the log cannot be read at an offset. The log sets it, which knows its files.
+    unreadable: OnceLock<fn(u64) -> String>,
     told: AtomicBool,
     /// Wakes the commands that wait for news.
     wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
@@ -62,10 +64,7 @@ fn why() -> String {
     match (f.why.get(), f.unread.load(SeqCst)) {
         (Some(w), _) => w.clone(),
         (_, 0) => "it is not known why".into(),
-        (_, at) => {
-            let at = at - 1;
-            format!("the data file {:05}.seg cannot be read at byte {}", at / crate::storage::log::SEG, at % crate::storage::log::SEG)
-        }
+        (_, at) => f.unreadable.get().map_or_else(|| format!("the log cannot be read at byte {}", at - 1), |say| say(at - 1)),
     }
 }
 /// Ends the process if it is a server. In an application, the database counts as failed from here on.
@@ -170,7 +169,7 @@ mod bus {
     }
     static ALL: AtomicPtr<Watched> = AtomicPtr::new(null_mut());
     static CHANGING: Mutex<()> = Mutex::new(());
-    /// See embed::renew. What it guards is changed in single steps.
+    /// See fork::renew. What it guards is changed in single steps.
     pub fn forked() {
         crate::base::fork::renew(&CHANGING, ());
     }
@@ -186,8 +185,9 @@ mod bus {
         // SAFETY: null, or one that lives forever.
         std::iter::from_fn(move || unsafe { p.as_ref() }.inspect(|w| p = w.next))
     }
-    /// A file that cannot be read in this address space makes the running command's database fail.
-    pub fn watch(base: *const u8, size: usize) {
+    /// A file that cannot be read in this address space makes the running command's database fail. `unreadable` says it for an offset.
+    pub fn watch(base: *const u8, size: usize, unreadable: fn(u64) -> String) {
+        _ = own().fail.unreadable.set(unreadable);
         static ONCE: Once = Once::new();
         ONCE.call_once(install);
         let _one = CHANGING.lock().unwrap_or_else(|e| e.into_inner());

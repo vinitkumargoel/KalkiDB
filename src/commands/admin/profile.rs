@@ -298,7 +298,7 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
     }
     o.int("millis", ms);
     o.int("micros", took.as_micros() as i64);
-    waits::put(&mut o, part);
+    waiting::put(&mut o, part);
     let plan = summary(cx);
     if !plan.is_empty() {
         o.str("planSummary", &plan);

@@ -377,7 +377,20 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     put("network/bytesOut", n(BYTES_OUT) as i64);
     let mut packed = vec![];
     let d = packed.begin();
-    let saved = crate::base::compress::stats(&mut packed);
+    // how much larger the messages were than what went over the network, in and out
+    let mut saved = [0, 0];
+    for c in crate::base::compress::stats() {
+        let k = packed.begin_el(DOC, c.name.as_bytes());
+        for (name, [from, to]) in [("compressor", c.packed), ("decompressor", c.unpacked)] {
+            let d = packed.begin_el(DOC, name.as_bytes());
+            packed.i64("bytesIn", from);
+            packed.i64("bytesOut", to);
+            packed.end(d);
+        }
+        packed.end(k);
+        saved[0] += c.unpacked[1] - c.unpacked[0];
+        saved[1] += c.packed[0] - c.packed[1];
+    }
     packed.end(d);
     put("network/physicalBytesIn", n(BYTES_IN) as i64 - saved[0]);
     put("network/physicalBytesOut", n(BYTES_OUT) as i64 - saved[1]);
@@ -520,7 +533,7 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     x.i64("<UNKNOWN>", events::seen(Event::UnknownCommand) as i64);
     x.end(d);
     v.insert("metrics/commands", V::new(DOC, &x));
-    for (k, put) in [("kalkidb/waits", crate::base::waits::put_totals as fn(&mut Vec<u8>)), ("kalkidb/internalWork", crate::base::waits::put_work)] {
+    for (k, put) in [("kalkidb/waits", crate::commands::waiting::put_totals as fn(&mut Vec<u8>)), ("kalkidb/internalWork", crate::commands::waiting::put_work)] {
         let mut x = vec![];
         let d = x.begin();
         put(&mut x);
