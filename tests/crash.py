@@ -2,7 +2,7 @@
 answered writes must survive), or the power goes (powercut.c: everything flushed for a j:true answer must survive, and
 what survives must be a prefix of what each client did). An index that two clients ask for at once must survive as soon as one of
 them has its answer. Saved indexes (*.idx) come through a power cut whole, torn, old or not at all.
-Now and then it is stopped in the ordinary way.
+Now and then it is stopped in the ordinary way. Every third server has a disk as slow as a hard disk, for which the log is written in another way.
 usage: crash.py <server binary> <powercut.so> <port> [seconds] [seed]      (env ARGS: more options for the server, such as --compress)
 Build the server with --features tiny-segments, so segments fill up, get cleaned and are reused within seconds."""
 import os, random, shutil, signal, subprocess, sys, tempfile, threading, time
@@ -16,6 +16,7 @@ R = random.Random(seed)
 root = tempfile.mkdtemp(prefix="crash")
 data, shadow = root + "/data", root + "/shadow"
 THREADS, KEYS = 4, 120
+starts = [0]
 stats = dict(kills=0, power=0, stops=0, indexes=0, ops=0, lost_unflushed=0)
 
 def start():
@@ -23,7 +24,8 @@ def start():
     shutil.rmtree(shadow, ignore_errors=True)
     if os.path.exists(data): shutil.copytree(data, shadow)
     else: os.mkdir(shadow)
-    p = subprocess.Popen([binary, "--port", str(port), "--dbpath", data, *more], stdout=open(root + "/log", "a"), stderr=subprocess.STDOUT, env={**os.environ, "LD_PRELOAD": shim, "SHADOW": shadow})
+    starts[0] += 1; slow = {"SLOWFLUSH": "4000"} if starts[0] % 3 == 0 else {}
+    p = subprocess.Popen([binary, "--port", str(port), "--dbpath", data, *more], stdout=open(root + "/log", "a"), stderr=subprocess.STDOUT, env={**os.environ, "LD_PRELOAD": shim, "SHADOW": shadow, **slow})
     c = pymongo.MongoClient("127.0.0.1", port, serverSelectionTimeoutMS=20000, retryWrites=False, directConnection=True)
     try:
         c.admin.command("ping")
