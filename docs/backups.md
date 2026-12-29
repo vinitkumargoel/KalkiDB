@@ -26,6 +26,9 @@ backup has and how many of them were copied (`copiedBytes`). Percona's MongoDB h
   Nothing changes in it, so take your time.
 - **It takes almost no space at first,** at most 64 MB. As the server cleans up old files, the backup keeps them, up to the full size of the data at
   that moment. Delete backups you have copied.
+- **The first start on it is fast,** because the saved indexes come along (the `.idx` files, [more](limits.md#data-and-memory)). A backup made by an
+  older version lacks them, and a server of another version than the one that saved them can't use them. The first start then builds the indexes,
+  which takes about 4 times as long.
 - With `--auth` it takes the right `fsync`, which the roles `hostManager`, `clusterAdmin` and `root` have. The files belong to the server's system
   user, and nobody else can read them.
 - A backup in the making is called `<backupDir>.partial`. If the server dies meanwhile, that directory stays: delete it.

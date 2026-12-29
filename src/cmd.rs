@@ -1126,7 +1126,8 @@ impl<'a> Cx<'a> {
                 _ => Ok(format!("{}.{c}", self.db)),
             },
             Some(c) if matches!(self.name, "update" | "delete") && self.db.len() + c.len() >= 255 => err(73, format!("Fully qualified namespace is too long. Namespace: {}.{c} Max: 255", self.db)),
-            Some(c) if !c.is_empty() => Ok(format!("{}.{c}", self.db)),
+            // format!() takes ten times as long, and nearly all commands come by here
+            Some(c) if !c.is_empty() => Ok([self.db, ".", c].concat()),
             Some(_) if matches!(self.name, "validate" | "reIndex" | "compact") => err(73, format!("Invalid namespace specified '{}'", self.db)),
             Some(_) => err(73, format!("Invalid namespace specified: {}", self.db)),
             None if by_uuid(&self.arg) => err(73, "Collection name must be provided. UUID is not valid in this context"),

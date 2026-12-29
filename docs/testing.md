@@ -13,7 +13,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `cargo test` | index tree, regular expressions, password hashes, roles, JavaScript |
 | `tests/cases/js.py` | 887 cases of server-side JavaScript that are run on KalkiDB and MongoDB and compared |
 | `tests/crash.py` | kills the server or cuts its power (`powercut.c`) and checks every confirmed write, and every index that a client was told of |
-| `tests/saved.py` | indexes saved on disk, also damaged, old and swapped files, must say what indexes built from the documents say |
+| `tests/saved.py` | indexes saved on disk, also damaged, old and swapped files and those in backups made under load, must say what indexes built from the documents say |
 | `tests/embedded/library.c` | the library: opening and closing at any time, forks, two processes on one directory, threads with little room |
 | `tests/embedded/failing.c` | the library on a disk that fails: every command gets an answer, other databases go on, and what was confirmed is there after opening again |
 | `tests/embedded/bridge.c` | lets the library answer in the place of the server, so that most tests here can run against it: give them `target/bridge` as the server |
@@ -48,6 +48,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/sameindex.py` | an index is dropped and made again under the same name, by another field, while others read: they get every document or an error |
 | `tests/notscan.py` | the same for `$ne`, `$nin`, `$not` and `$exists` over values of every type and kinds of index |
 | `tests/countscan.py` | counts by an index, with `count` and in pipelines, must say what a scan and MongoDB say, also in transactions and while others write |
+| `tests/arrayskip.py` | counts by an index on arrays must say what a scan says, and pages far from the start must leave out exactly what the same query gives before them, also in batches, pipelines, transactions and beside writers. With the port of another build it compares every answer with that one's |
 | `tests/snapscan.py` | random reads in transactions, of snapshots and with open cursors, while others write: they must find what a simple model holds, and indexes of all kinds, also ones made later, what a scan of the same snapshot finds. Run it with a debug build too (`cargo build`): that one checks at each such read that `Extra::replaced` was told of all keys that changed |
 | `tests/builds.py` | builds and drops indexes, and changes and deletes documents in masses, while others read and write: indexes must find what scans find, and nobody may wait for long |
 | `tests/planscan.py` | matches that are few or many, spread out or all at one end of the order asked for: which index is used may change how much is read, never the answer, and `explain` must show that little is read |
@@ -84,8 +85,8 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 
 ## Checks on every change
 
-GitHub runs [these](../.github/workflows/checks.yml) for each pull request and each change to `main`: `cargo test --workspace`, `tests/bugs/run.py`, `tests/sweep.py`,
-`tests/disk.py` with `fail` and `damage`, a minute of `tests/crash.py`, `tests/upgrade.py --kept`, and the tests of the Node.js and Python packages against a debug build of the library. Changes to the Docker image are also [built and tested](../.github/workflows/image.yml) with `tests/image.py`. The other tests need MongoDB, hours, root or a machine of their own, so run those that fit your change yourself.
+Nothing runs by itself on GitHub, so run these yourself before you merge a change: `cargo test --workspace`, `tests/bugs/run.py`, `tests/sweep.py`,
+`tests/disk.py` with `fail` and `damage`, a minute of `tests/crash.py`, `tests/upgrade.py --kept`, and the tests of the Node.js and Python packages against a debug build of the library. If you change the Docker image, also build it and test it with `tests/image.py` ([how](docker.md#make-a-new-version)). The other tests need MongoDB, hours, root or a machine of their own, so run those that fit your change.
 
 To run the sweep, which takes about five minutes on four cores:
 

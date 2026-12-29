@@ -3,6 +3,8 @@ use super::*;
 
 /// For so many seconds after a document was not in memory, all are looked for before they are read.
 pub(super) const COLD: u32 = 30;
+/// So many places tell whether the log is in memory: they find it out nearly always when one page in 300 is missing.
+const PLACES: u64 = 1000;
 /// The pages last found in memory: their number, and in the lower half the second in which that was. To ask the kernel takes longer
 /// than to read a document, and most are read again and again.
 pub(super) static FOUND: [AtomicU64; 1 << 15] = [const { AtomicU64::new(0) }; 1 << 15];
@@ -12,7 +14,7 @@ pub(super) const PIECE: u64 = 1 << 20;
 pub(super) const AHEAD: u64 = 8;
 /// The disk is behind when a flush takes longer than this.
 pub(super) const BEHIND: u64 = 250;
-/// How often this process had to wait for the disk where nobody had looked first.
+/// How often this process had to wait for the disk where nobody had looked first, for the log or anything else.
 pub(super) fn waited() -> i64 {
     crate::work::rusage().ru_majflt as i64
 }
@@ -175,6 +177,20 @@ impl Asked {
 }
 
 impl Log {
+    /// Is some of the log missing from memory? Looks at places all over it, others each time. That the process had to wait for the disk
+    /// does not say so: that may have been for a part of the program, or for something else of the application that this runs in.
+    /// None: there is no telling now, as a segment is being deleted.
+    pub(super) fn lacks_some(&self, seed: u64) -> Option<bool> {
+        let _still = self.reading.try_read().ok()?;
+        let full = self.segs.iter().enumerate().filter(|(_, s)| s.seq.load(Acquire) != 0 && s.used.load(Acquire) > 0);
+        let all: Vec<(u64, u64)> = full.map(|(i, s)| (i as u64 * SEG, s.used.load(Acquire) as u64)).collect();
+        let lacks = |i: u64| {
+            let h = hash_bytes(seed, &i.to_le_bytes());
+            let (at, used) = all[(h >> 32) as usize % all.len()];
+            !in_memory(self.addr(at + (h & 0xFFFF_FFFF) % used) as usize, 1)
+        };
+        Some(!all.is_empty() && (0..PLACES).any(lacks))
+    }
     /// Is the record at off in memory? As long as nothing was missing lately, the answer is yes without a look.
     #[inline]
     pub fn there(&self, off: u64) -> bool {

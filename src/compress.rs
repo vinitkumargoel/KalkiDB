@@ -1,8 +1,10 @@
-//! Snappy, zlib and zstd for compressed messages (OP_COMPRESSED), each message on its own.
-//! `expand` reads what strangers send: every length and distance is checked, and all output goes through `Win`.
+//! Snappy, zlib and zstd for compressed messages (OP_COMPRESSED), each message on its own. zstd is done by the standard library.
+//! `expand` reads what strangers send: every length and distance is checked, and what snappy and zlib write goes through `Win`.
 use crate::bson::{DOC, Write};
 use std::cell::RefCell;
+use std::io::Cursor;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use zstd_safe::{CCtx, DCtx};
 
 pub const SNAPPY: u8 = 1;
 pub const ZLIB: u8 = 2;
@@ -61,21 +63,22 @@ struct Pack {
     seen: Vec<u32>,
     base: u32,
     seqs: Vec<Seq>,
-    lits: Vec<u8>,
-    plain: Vec<Enc>,
 }
 thread_local! {
-    static PACK: RefCell<Pack> = const { RefCell::new(Pack { seen: vec![], base: 1, seqs: vec![], lits: vec![], plain: vec![] }) };
+    static PACK: RefCell<Pack> = const { RefCell::new(Pack { seen: vec![], base: 1, seqs: vec![] }) };
     static INFLATE: RefCell<Option<Box<Inflate>>> = const { RefCell::new(None) };
-    static UNZSTD: RefCell<Option<Box<Unzstd>>> = const { RefCell::new(None) };
+    static PACK_ZSTD: RefCell<Option<CCtx<'static>>> = const { RefCell::new(None) };
+    static UNZSTD: RefCell<Option<DCtx<'static>>> = const { RefCell::new(None) };
 }
 
 /// Appends data to out in compressed form. An unknown kind is copied, as kind 0 (noop) asks for.
 pub fn compress(kind: u8, data: &[u8], out: &mut Vec<u8>) {
+    if kind == ZSTD {
+        return PACK_ZSTD.with_borrow_mut(|c| zstd(c.get_or_insert_with(CCtx::create), data, out));
+    }
     PACK.with_borrow_mut(|s| match kind {
         SNAPPY => snappy(s, data, out),
         ZLIB => deflate(s, data, out),
-        ZSTD => zstd(s, data, out),
         _ => out.extend_from_slice(data),
     })
 }
@@ -92,11 +95,13 @@ pub fn expand(kind: u8, data: &[u8], size: usize, out: &mut Vec<u8>) -> bool {
     if size > data.len().saturating_mul(most) {
         return false;
     }
+    if kind == ZSTD {
+        return UNZSTD.with_borrow_mut(|c| unzstd(c.get_or_insert_with(DCtx::create), data, size, out));
+    }
     let Some(mut w) = Win::new(out, size) else { return false };
     let done = match kind {
         SNAPPY => unsnappy(data, &mut w),
         ZLIB => INFLATE.with_borrow_mut(|t| inflate(t.get_or_insert_with(Default::default), data, &mut w)),
-        ZSTD => UNZSTD.with_borrow_mut(|t| t.get_or_insert_with(Default::default).run(data, &mut w)),
         _ => w.lit(data, 0, data.len()),
     };
     done.is_some() && w.finish()
@@ -126,8 +131,6 @@ struct Win<'a> {
     p: *mut u8,
     n: usize,
     size: usize,
-    /// Matches reach no further back than this: a zstd frame can't see the one before.
-    from: usize,
     /// Blocks with tables that may still come. Building tables takes longer than reading a tiny block, so a message
     /// of nothing but such blocks would keep a thread busy for many seconds. Encoders make far larger ones.
     blocks: usize,
@@ -137,7 +140,7 @@ impl<'a> Win<'a> {
         out.try_reserve_exact(size.checked_add(SLACK)?).ok()?;
         // SAFETY: the end of the vector's contents is within its buffer.
         let p = unsafe { out.as_mut_ptr().add(out.len()) };
-        Some(Win { out, p, n: 0, size, from: 0, blocks: 1000 + size / 100 })
+        Some(Win { out, p, n: 0, size, blocks: 1000 + size / 100 })
     }
     fn block(&mut self) -> Option<()> {
         self.blocks = self.blocks.checked_sub(1)?;
@@ -150,10 +153,10 @@ impl<'a> Win<'a> {
         }
         self.n == self.size
     }
-    /// What was written since `from`.
+    /// What was written.
     fn done(&self) -> &[u8] {
-        // SAFETY: the first n bytes are written, and from <= n.
-        unsafe { std::slice::from_raw_parts(self.p.add(self.from), self.n - self.from) }
+        // SAFETY: the first n bytes are written.
+        unsafe { std::slice::from_raw_parts(self.p, self.n) }
     }
     fn room(&self) -> usize {
         self.size - self.n
@@ -198,7 +201,7 @@ impl<'a> Win<'a> {
     /// Appends len bytes that start dist back. They may overlap what is being written.
     #[inline(always)]
     fn copy(&mut self, dist: usize, len: usize) -> Option<()> {
-        if dist.wrapping_sub(1) >= self.n - self.from || len > self.room() {
+        if dist.wrapping_sub(1) >= self.n || len > self.room() {
             return None;
         }
         // SAFETY: the source starts within what is written. Steps are no longer than the distance to their source, so
@@ -268,42 +271,57 @@ impl<'a> Finder<'a> {
         f
     }
     /// Calls f(first literal, literals, match length, distance) for the matches in d[from..to]; returns where the literals
-    /// after the last one start. With REP the last distance, rep, is tried first: zstd writes it in few bits.
+    /// after the last one start.
     #[inline(always)]
-    fn run<const REP: bool>(&mut self, d: &[u8], from: usize, to: usize, mut rep: usize, mut f: impl FnMut(usize, usize, usize, usize)) -> usize {
+    fn run(&mut self, d: &[u8], from: usize, to: usize, mut f: impl FnMut(usize, usize, usize, usize)) -> usize {
+        assert!(from <= to && to <= d.len() && self.seen.len() >= 1 << self.bits && self.bits < 32);
         let (mut i, mut lit) = (from, from);
-        let shift = 64 - self.bits;
-        let seen = &mut self.seen[..1 << self.bits];
-        let hash = |v: u64| ((v << 24).wrapping_mul(0x9E37_79B1_85EB_CA87) >> shift) as usize;
+        let (shift, base, seen) = (64 - self.bits, self.base, self.seen.as_mut_ptr());
+        // SAFETY (of all that follow): a hash has self.bits bits, and seen as many places. Bytes are read at i, while
+        // i + 9 <= to, and at places before those.
+        let slot = |v: u64| unsafe { &mut *seen.add(((v << 24).wrapping_mul(0x9E37_79B1_85EB_CA87) >> shift) as usize) };
+        let at32 = |k: usize| unsafe { d.as_ptr().add(k).cast::<u32>().read_unaligned() };
+        let at64 = |k: usize| unsafe { d.as_ptr().add(k).cast::<u64>().read_unaligned() };
+        let at128 = |k: usize| unsafe { d.as_ptr().add(k).cast::<u128>().read_unaligned() };
         while i + 9 <= to {
-            let v = ld64(d, i);
-            let slot = &mut seen[hash(v)];
-            let mut c = slot.wrapping_sub(self.base) as usize;
-            *slot = self.base + i as u32;
-            let mut n;
-            if REP && rep > 0 && rep <= i && ld32(d, i + 1 - rep) == (v >> 8) as u32 {
-                i += 1;
-                c = i - rep;
-                n = 4;
-            } else if c < i && i - c <= self.far && ld32(d, c) == v as u32 {
-                n = 4;
-                while i > lit && c > 0 && d[i - 1] == d[c - 1] {
-                    (i, c, n) = (i - 1, c - 1, n + 1);
+            let v = at64(i);
+            let s = slot(v);
+            let c = s.wrapping_sub(base) as usize;
+            *s = base + i as u32;
+            // how many bytes before i belong to the match as well
+            let mut k = 0;
+            if c < i && i - c <= self.far && at32(c) == v as u32 {
+                if c >= 8 {
+                    k = ((at64(i - 8) ^ at64(c - 8)).leading_zeros() as usize / 8).min(i - lit);
+                }
+                while (k >= 8 || c < 8) && k < c.min(i - lit) && d[i - k - 1] == d[c - k - 1] {
+                    k += 1;
                 }
             } else {
                 // look less closely the longer nothing is found
                 i += 1 + ((i - lit) >> 6);
                 continue;
             }
-            n += same(d, c + n, i + n, to);
-            rep = i - c;
-            f(lit, i - lit, n, rep);
+            // Where to go on is what everything after this waits for. So it comes first, without what lies before i, and with
+            // 16 bytes in one go: few matches are longer, and whether they are longer than 8 can't be foreseen.
+            let mut n = 16;
+            if i + 16 <= to {
+                let x = at128(i) ^ at128(c);
+                if x != 0 {
+                    n = x.trailing_zeros() as usize / 8;
+                } else {
+                    n += same(d, c + 16, i + 16, to);
+                }
+            } else {
+                n = 4 + same(d, c + 4, i + 4, to);
+            }
+            f(lit, i - k - lit, n + k, i - c);
             let start = i;
             i += n;
             lit = i;
             if i + 9 <= to {
                 for k in [start + 2, i - 2] {
-                    seen[hash(ld64(d, k))] = self.base + k as u32;
+                    *slot(at64(k)) = base + k as u32;
                 }
             }
         }
@@ -363,7 +381,7 @@ fn snappy(s: &mut Pack, d: &[u8], out: &mut Vec<u8>) {
         }
         push(out, d, at, n);
     };
-    let rest = m.run::<false>(d, 0, d.len(), 0, |at, ll, mut ml, off| {
+    let rest = m.run(d, 0, d.len(), |at, ll, mut ml, off| {
         lit(out, at, ll);
         while ml > 0 {
             if (4..12).contains(&ml) && off < 2048 {
@@ -421,7 +439,7 @@ fn unsnappy(d: &[u8], w: &mut Win) -> Option<()> {
     Some(())
 }
 
-// ---- bits, first one lowest: zlib reads them forward, zstd from the end back ----
+// ---- bits, first one lowest: as zlib has them ----
 
 struct Bits<'a> {
     out: &'a mut Vec<u8>,
@@ -571,7 +589,7 @@ fn deflate(s: &mut Pack, d: &[u8], out: &mut Vec<u8>) {
         let to = d.len().min(from + BLOCK);
         s.seqs.clear();
         let (mut lits, mut dists) = ([0u32; 286], [0u32; 30]);
-        let rest = m.run::<false>(d, from, to, 0, |at, mut ll, mut ml, off| {
+        let rest = m.run(d, from, to, |at, mut ll, mut ml, off| {
             d[at..at + ll].iter().for_each(|&b| lits[b as usize] += 1);
             while ml > 0 {
                 let k = if ml > 258 && ml < 261 { 255 } else { ml.min(258) };
@@ -944,820 +962,73 @@ fn inflate_block(t: &Inflate, b: &mut In, w: &mut Win) -> Option<()> {
     }
 }
 
-// ---- zstd: what both directions share ----
+// ---- zstd, by the standard library ----
 
 const MAGIC: u32 = 0xFD2F_B528;
-/// Largest number of symbols in an FSE table: the 53 codes of match lengths.
-const SYMS: usize = 53;
-/// Extra bits of the codes for literal lengths and match lengths, and the first value of each code.
-const LL_X: [u8; 36] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
-const ML_X: [u8; 53] = {
-    let (mut x, end) = ([0; 53], [1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
-    let mut i = 0;
-    while i < 21 {
-        x[32 + i] = end[i];
-        i += 1;
-    }
-    x
-};
-const LL_V: [u32; 36] = firsts(&LL_X, 0);
-const ML_V: [u32; 53] = firsts(&ML_X, 3);
-const fn firsts<const N: usize>(x: &[u8; N], mut v: u32) -> [u32; N] {
-    let (mut out, mut i) = ([0; N], 0);
-    while i < N {
-        out[i] = v;
-        v += 1 << x[i];
-        i += 1;
-    }
-    out
-}
-/// Codes of the short lengths; those of longer ones follow from the highest bit.
-const LL_C: [u8; 64] = codes_of(&LL_V, 0);
-const ML_C: [u8; 128] = codes_of(&ML_V, 3);
-const fn codes_of<const N: usize, const M: usize>(first: &[u32; M], least: u32) -> [u8; N] {
-    let (mut out, mut i, mut c) = ([0; N], 0, 0);
-    while i < N {
-        while c + 1 < M && first[c + 1] <= i as u32 + least {
-            c += 1;
-        }
-        out[i] = c as u8;
-        i += 1;
-    }
-    out
-}
-/// The predefined distributions for literal lengths, offsets and match lengths, with the log2 of their sum.
-const PLAIN: [(&[i16], u32); 3] = [
-    (&[4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1], 6),
-    (&[1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1], 5),
-    (&[1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1], 6),
-];
-/// Most log2 of the table size that each of the three may have.
-const MAX_LOG: [u32; 3] = [9, 8, 9];
-/// Which symbol each state of an FSE table stands for. norm adds up to 1 << log, with -1 counting as 1.
-fn spread(norm: &[i16], log: u32) -> [u8; 512] {
-    let (size, mut out) = (1usize << log, [0; 512]);
-    let mut high = size;
-    for (s, _) in norm.iter().enumerate().filter(|(_, n)| **n == -1) {
-        high -= 1;
-        out[high] = s as u8;
-    }
-    let mut at = 0;
-    for (s, &n) in norm.iter().enumerate() {
-        for _ in 0..n.max(0) {
-            out[at] = s as u8;
-            loop {
-                at = (at + (size >> 1) + (size >> 3) + 3) & (size - 1);
-                if at < high {
-                    break;
-                }
-            }
-        }
-    }
-    out
-}
+/// How hard the library tries. 3, what it does by itself, makes data up to a tenth smaller and takes up to twice as long.
+const LEVEL: i32 = 1;
 
-// ---- zstd: reading ----
-
-/// A state of an FSE table: its symbol as first value and extra bits, and the way to the next state.
-#[derive(Clone, Copy, Default)]
-struct Cell {
-    v: u32,
-    next: u16,
-    nb: u8,
-    x: u8,
+fn zstd(c: &mut CCtx, d: &[u8], out: &mut Vec<u8>) {
+    let at = out.len();
+    out.reserve(zstd_safe::compress_bound(d.len()));
+    c.compress(&mut behind(out, at), d, LEVEL).expect("there is room for all that it may write");
 }
-struct Fse {
-    cells: [Cell; 512],
-    log: u32,
+fn unzstd(c: &mut DCtx, d: &[u8], size: usize, out: &mut Vec<u8>) -> bool {
+    if few_blocks(d, 1000 + size / 100) != Some(true) || out.try_reserve_exact(size).is_err() {
+        return false;
+    }
+    let at = out.len();
+    let good = c.decompress(&mut behind(out, at), d) == Ok(size);
+    if !good {
+        out.truncate(at);
+    }
+    good
 }
-impl Fse {
-    fn build(&mut self, norm: &[i16], log: u32, value: impl Fn(usize) -> (u32, u8)) {
-        let mut seen: [u16; SYMS] = std::array::from_fn(|s| norm.get(s).map_or(0, |n| n.unsigned_abs()));
-        for (c, &s) in self.cells[..1 << log].iter_mut().zip(&spread(norm, log)) {
-            let n = &mut seen[s as usize];
-            let nb = log - n.ilog2();
-            let (v, x) = value(s as usize);
-            *c = Cell { v, x, nb: nb as u8, next: (*n << nb) - (1 << log) };
-            *n += 1;
+/// The room a vector has behind its first `at` bytes, for the library to write to.
+fn behind(out: &mut Vec<u8>, at: usize) -> Cursor<&mut Vec<u8>> {
+    let mut c = Cursor::new(out);
+    c.set_position(at as u64);
+    c
+}
+/// Walks over the blocks of all frames without reading them: are there no more than `most` with tables of their own? Building
+/// tables takes longer than reading a tiny block, so a message of nothing but such blocks would keep a thread busy for many
+/// seconds. Encoders make far larger ones. None: it ends too early.
+fn few_blocks(mut d: &[u8], mut most: usize) -> Option<bool> {
+    fn take(d: &mut &[u8], n: usize) -> Option<u32> {
+        let (a, b) = d.split_at_checked(n)?;
+        *d = b;
+        Some(ld_end(a, 0) as u32)
+    }
+    while !d.is_empty() {
+        let magic = take(&mut d, 4)?;
+        if magic & !15 == 0x184D_2A50 {
+            let n = take(&mut d, 4)? as usize;
+            d = d.get(n..)?;
+            continue;
         }
-        self.log = log;
-    }
-}
-/// Reads a distribution of up to max symbols: (norm, log, bytes read).
-fn read_norm(d: &[u8], max_log: u32, max: usize) -> Option<([i16; SYMS], u32, usize)> {
-    let (mut norm, mut s) = ([0i16; SYMS], 0);
-    let log = (*d.first()? & 15) as u32 + 5;
-    if log > max_log {
-        return None;
-    }
-    let (mut at, mut left) = (4, 1i32 << log);
-    let look = |at: usize| (ld_end(d, at / 8) >> (at % 8)) as i32;
-    while left > 0 {
-        if s >= max {
+        if magic != MAGIC {
             return None;
         }
-        // values up to left + 1 are possible: the smaller ones take a bit less
-        let bits = (left + 1).ilog2() + 1;
-        let (half, short) = ((1 << (bits - 1)) - 1, (1 << bits) - 2 - left);
-        let mut v = look(at) & ((1 << bits) - 1);
-        at += bits as usize;
-        if v & half < short {
-            v &= half;
-            at -= 1;
-        } else if v > half {
-            v -= short;
-        }
-        norm[s] = v as i16 - 1;
-        left -= (v - 1).abs();
-        s += 1;
-        while v == 1 {
-            // further symbols that don't occur; 3 means that more follow
-            let n = look(at) & 3;
-            at += 2;
-            s += n as usize;
-            if n < 3 {
-                break;
-            }
-            if s > max {
-                return None;
-            }
-        }
-    }
-    let used = at.div_ceil(8);
-    (left == 0 && s <= max && used <= d.len()).then_some((norm, log, used))
-}
-/// Reads bits from the end of d to its start.
-struct Back<'a> {
-    d: &'a [u8],
-    at: usize,
-    acc: u64,
-    /// Bits of acc already read. Over 64 means that more was read than there is.
-    used: u32,
-}
-impl<'a> Back<'a> {
-    fn new(d: &'a [u8]) -> Option<Back<'a>> {
-        // the highest bit set in the last byte marks the end
-        let mark = d.last().filter(|b| **b > 0)?.leading_zeros() + 1;
-        let at = d.len().saturating_sub(8);
-        Some(Back { d, at, acc: ld_end(d, at), used: mark + 8 * 8usize.saturating_sub(d.len()) as u32 })
-    }
-    /// Makes 57 bits ready, or all that is left.
-    #[inline(always)]
-    fn fill(&mut self) {
-        let k = (self.used as usize / 8).min(self.at);
-        if k > 0 {
-            self.at -= k;
-            self.used -= 8 * k as u32;
-            self.acc = ld64(self.d, self.at);
-        }
-    }
-    #[inline(always)]
-    fn get(&mut self, k: u32) -> usize {
-        let v = (self.acc << (self.used & 63)) >> 1 >> (63 - k);
-        self.used += k;
-        v as usize
-    }
-    fn done(&self) -> Option<()> {
-        (self.at == 0 && self.used == 64).then_some(())
-    }
-}
-/// The next n bytes (at most 8) as a number.
-fn take(d: &mut &[u8], n: usize) -> Option<u64> {
-    let (a, b) = d.split_at_checked(n)?;
-    *d = b;
-    Some(ld_end(a, 0))
-}
-/// The distance an offset value stands for: 1 to 3 pick one of the last three distances, which are brought up to date.
-#[inline(always)]
-fn distance(reps: &mut [usize; 3], v: usize, ll: usize) -> usize {
-    let k = if v > 3 { 4 } else { v + (ll == 0) as usize };
-    let off = match k {
-        1 => return reps[0],
-        2 | 3 => reps[k - 1],
-        _ if v > 3 => v - 3,
-        _ => reps[0] - 1,
-    };
-    if k > 2 {
-        reps[2] = reps[1];
-    }
-    reps[1] = reps[0];
-    reps[0] = off;
-    off
-}
-/// Tables of the last blocks, which later blocks of a frame may use again.
-struct Unzstd {
-    fse: [Fse; 3],
-    /// The table can be repeated in this frame.
-    set: [bool; 3],
-    /// The table holds the predefined distribution, whichever message that was for.
-    plain: [bool; 3],
-    /// Huffman code: symbol and, from bit 8, length.
-    huff: [u16; 2048],
-    /// Length of its longest code, 0 for no table yet.
-    log: u32,
-    weights: Fse,
-    lits: Vec<u8>,
-}
-impl Default for Unzstd {
-    fn default() -> Self {
-        let fse = || Fse { cells: [Cell::default(); 512], log: 0 };
-        Unzstd { fse: [fse(), fse(), fse()], set: [false; 3], plain: [false; 3], huff: [0; 2048], log: 0, weights: fse(), lits: vec![] }
-    }
-}
-impl Unzstd {
-    fn run(&mut self, mut d: &[u8], w: &mut Win) -> Option<()> {
-        while !d.is_empty() {
-            let magic = u32::from_le_bytes(*d.first_chunk()?);
-            d = &d[4..];
-            if magic & !15 == 0x184D_2A50 {
-                let n = u32::from_le_bytes(*d.first_chunk()?) as usize;
-                d = d[4..].get(n..)?;
-            } else if magic == MAGIC {
-                d = self.frame(d, w)?;
-            } else {
-                return None;
-            }
-        }
-        Some(())
-    }
-    /// Reads a frame after its magic number and returns what follows it.
-    fn frame<'a>(&mut self, mut d: &'a [u8], w: &mut Win) -> Option<&'a [u8]> {
+        // what comes before the blocks: flags, the window, a dictionary's number and the size
         let flags = take(&mut d, 1)? as usize;
         let single = flags >> 5 & 1;
-        // The window size is of no interest: matches may reach all of the frame, which is no larger than we expect.
-        take(&mut d, 1 - single)?;
-        let dict = take(&mut d, [0, 1, 2, 4][flags & 3])?;
-        let n = [single, 2, 4, 8][flags >> 6];
-        let size = take(&mut d, n)? + if n == 2 { 256 } else { 0 };
-        if flags & 8 != 0 || dict != 0 || n > 0 && size > w.room() as u64 {
-            return None;
-        }
-        w.from = w.n;
-        (self.set, self.log) = ([false; 3], 0);
-        let mut reps = [1, 4, 8];
+        d = d.get(1 - single + [0, 1, 2, 4][flags & 3] + [single, 2, 4, 8][flags >> 6]..)?;
         loop {
             let head = take(&mut d, 3)? as usize;
-            let len = head >> 3;
-            match head >> 1 & 3 {
-                0 => {
-                    let (a, b) = d.split_at_checked(len)?;
-                    w.lit(a, 0, len)?;
-                    d = b;
-                }
-                1 => {
-                    w.fill(*d.first()?, len)?;
-                    d = &d[1..];
-                }
-                2 => {
-                    let (a, b) = d.split_at_checked(len)?;
-                    self.block(a, w, &mut reps)?;
-                    d = b;
-                }
-                _ => return None,
+            let kind = head >> 1 & 3;
+            if kind == 2 {
+                let Some(left) = most.checked_sub(1) else { return Some(false) };
+                most = left;
             }
+            // a block of one byte repeated holds just that
+            d = d.get(if kind == 1 { 1 } else { head >> 3 }..)?;
             if head & 1 == 1 {
                 break;
             }
         }
-        if n > 0 && size != w.done().len() as u64 || flags & 4 != 0 && take(&mut d, 4)? != crate::hash::xxh64(w.done()) & 0xFFFF_FFFF {
-            return None;
-        }
-        Some(d)
+        d = d.get(flags & 4..)?; // the checksum
     }
-    /// Reads a compressed block: literals, then the sequences that place them among matches.
-    fn block(&mut self, d: &[u8], w: &mut Win, reps: &mut [usize; 3]) -> Option<()> {
-        w.block()?;
-        let (used, start, len) = self.literals(d, w.room())?;
-        let (lits, mut at) = if let Some(at) = start { (&d[..used], at) } else { (&self.lits[..], 0) };
-        let end = at + len;
-        let mut d = &d[used..];
-        let n = match take(&mut d, 1)? as usize {
-            n @ 0..128 => n,
-            255 => take(&mut d, 2)? as usize + 0x7F00,
-            n => (n - 128) << 8 | take(&mut d, 1)? as usize,
-        };
-        if n == 0 {
-            return if d.is_empty() { w.lit(lits, at, len) } else { None };
-        }
-        let modes = take(&mut d, 1)?;
-        if modes & 3 != 0 {
-            return None;
-        }
-        for t in 0..3 {
-            let value = |s: usize| match t {
-                0 => (LL_V[s], LL_X[s]),
-                1 => (1 << s, s as u8),
-                _ => (ML_V[s], ML_X[s]),
-            };
-            let (max, f) = ([LL_V.len(), 32, ML_V.len()][t], &mut self.fse[t]);
-            let mode = modes >> (6 - 2 * t) & 3;
-            match mode {
-                0 if self.plain[t] => {}
-                0 => f.build(PLAIN[t].0, PLAIN[t].1, value),
-                1 => {
-                    let (v, x) = value(take(&mut d, 1).filter(|s| *s < max as u64)? as usize);
-                    f.cells[0] = Cell { v, x, next: 0, nb: 0 };
-                    f.log = 0;
-                }
-                2 => {
-                    let (norm, log, used) = read_norm(d, MAX_LOG[t], max)?;
-                    f.build(&norm, log, value);
-                    d = &d[used..];
-                }
-                _ if self.set[t] => continue,
-                _ => return None,
-            }
-            (self.plain[t], self.set[t]) = (mode == 0, true);
-        }
-        let [lt, ot, mt] = &self.fse;
-        let mut b = Back::new(d)?;
-        let (mut l, mut o, mut m) = (b.get(lt.log), b.get(ot.log), b.get(mt.log));
-        for left in (0..n).rev() {
-            let (lc, oc, mc) = (lt.cells[l & 511], ot.cells[o & 511], mt.cells[m & 511]);
-            b.fill();
-            let v = oc.v as usize + b.get(oc.x as u32);
-            let ml = mc.v as usize + b.get(mc.x as u32);
-            if lc.x + oc.x + mc.x > 30 {
-                b.fill(); // the states take up to 26 of the 57 bits
-            }
-            let ll = lc.v as usize + b.get(lc.x as u32);
-            if left > 0 {
-                l = lc.next as usize + b.get(lc.nb as u32);
-                m = mc.next as usize + b.get(mc.nb as u32);
-                o = oc.next as usize + b.get(oc.nb as u32);
-            }
-            if ll > end - at {
-                return None;
-            }
-            w.lit(lits, at, ll)?;
-            at += ll;
-            w.copy(distance(reps, v, ll), ml)?;
-        }
-        b.done()?;
-        w.lit(lits, at, end - at)
-    }
-    /// Reads the literals of a block. Returns the bytes used and the number of literals, which are
-    /// in d at the start given, or else in self.lits.
-    fn literals(&mut self, d: &[u8], room: usize) -> Option<(usize, Option<usize>, usize)> {
-        let (b, form) = (ld_end(d, 0) as usize, *d.first()? >> 2 & 3);
-        if b & 2 == 0 {
-            let (h, len) = match form {
-                1 => (2, b >> 4 & 0xFFF),
-                3 => (3, b >> 4 & 0xF_FFFF),
-                _ => (1, b >> 3 & 31),
-            };
-            if len > room {
-                return None;
-            }
-            if b & 1 == 0 {
-                return (h + len <= d.len()).then_some((h + len, Some(h), len));
-            }
-            let x = *d.get(h)?;
-            self.space(len)?.fill(x);
-            return Some((h + 1, None, len));
-        }
-        let (h, k) = [(3, 10), (3, 10), (4, 14), (5, 18)][form as usize];
-        let (len, packed) = (b >> 4 & ((1 << k) - 1), b >> (4 + k) & ((1 << k) - 1));
-        let mut s = d.get(h..h + packed)?;
-        if len == 0 || len > room {
-            return None;
-        }
-        if b & 1 == 0 {
-            s = &s[self.tree(s)?..];
-        }
-        if self.log == 0 {
-            return None;
-        }
-        let (log, huff) = (self.log, self.huff);
-        let out = self.space(len)?;
-        if form == 0 {
-            unhuff([Back::new(s)?], [out], &huff, log)?;
-        } else {
-            let (jump, mut s) = s.split_at_checked(6)?;
-            let mut part = |i: usize| {
-                let (a, b) = s.split_at_checked(ld_end(jump, 2 * i) as u16 as usize)?;
-                s = b;
-                Back::new(a)
-            };
-            let (b0, b1, b2) = (part(0)?, part(1)?, part(2)?);
-            let each = len.div_ceil(4);
-            let (o0, out) = out.split_at_mut_checked(each)?;
-            let (o1, out) = out.split_at_mut_checked(each)?;
-            let (o2, o3) = out.split_at_mut_checked(each)?;
-            unhuff([b0, b1, b2, Back::new(s)?], [o0, o1, o2, o3], &huff, log)?;
-        }
-        Some((h + packed, None, len))
-    }
-    /// The first n bytes of self.lits, and some more behind them for short copies.
-    fn space(&mut self, n: usize) -> Option<&mut [u8]> {
-        if n > 128 << 10 {
-            return None;
-        }
-        if self.lits.len() < n + SLACK {
-            self.lits.resize(n + SLACK, 0);
-        }
-        Some(&mut self.lits[..n])
-    }
-    /// Reads the description of a Huffman code and returns its size. Each symbol up to the last but
-    /// one has a weight: how many bits its code is shorter than the longest, plus 1, or 0 if unused.
-    fn tree(&mut self, d: &[u8]) -> Option<usize> {
-        let (h, mut weight, mut n) = (*d.first()? as usize, [0u8; 256], 0);
-        let used = if h >= 128 {
-            n = h - 127;
-            let d = d.get(1..1 + n.div_ceil(2))?;
-            (0..n).for_each(|i| weight[i] = if i % 2 == 0 { d[i / 2] >> 4 } else { d[i / 2] & 15 });
-            1 + d.len()
-        } else {
-            let d = d.get(1..1 + h)?;
-            let (norm, log, used) = read_norm(d, 6, 12)?;
-            self.weights.build(&norm, log, |s| (s as u32, 0));
-            let mut b = Back::new(&d[used..])?;
-            // two states take turns until one finds too few bits left; then the other has the last symbol
-            let mut state = [b.get(log), b.get(log)];
-            loop {
-                let c = self.weights.cells[state[n & 1] & 511];
-                *weight[..255].get_mut(n)? = c.v as u8;
-                n += 1;
-                b.fill();
-                state[(n - 1) & 1] = c.next as usize + b.get(c.nb as u32);
-                if b.used > 64 {
-                    *weight[..255].get_mut(n)? = self.weights.cells[state[n & 1] & 511].v as u8;
-                    n += 1;
-                    break;
-                }
-            }
-            1 + h
-        };
-        // the last weight is what brings the sum to a power of two
-        let sum: u32 = weight[..n].iter().map(|w| 1 << w >> 1).sum();
-        let log = sum.checked_ilog2()? + 1;
-        let rest = (1 << log) - sum;
-        if log > 11 || !rest.is_power_of_two() {
-            return None;
-        }
-        weight[n] = rest.ilog2() as u8 + 1;
-        let mut at = [0usize; 14];
-        weight[..=n].iter().for_each(|&w| at[w as usize + 1] += 1 << w >> 1);
-        (1..14).for_each(|w| at[w] += at[w - 1]);
-        for (s, &w) in weight[..=n].iter().enumerate().filter(|(_, w)| **w > 0) {
-            let (at, n) = (&mut at[w as usize], 1 << (w - 1));
-            self.huff[*at..*at + n].fill(s as u16 | (log as u16 + 1 - w as u16) << 8);
-            *at += n;
-        }
-        self.log = log;
-        Some(used)
-    }
-}
-/// Reads N Huffman streams side by side, which keeps more of the processor busy than one after the other.
-fn unhuff<const N: usize>(mut b: [Back; N], mut out: [&mut [u8]; N], huff: &[u16; 2048], log: u32) -> Option<()> {
-    let one = |b: &mut Back| {
-        let e = huff[((b.acc << (b.used & 63)) >> (64 - log)) as usize & 2047];
-        b.used += (e >> 8) as u32;
-        e as u8
-    };
-    let rounds = out[N - 1].len() / 5;
-    for r in 0..rounds {
-        b.iter_mut().for_each(|b| b.fill());
-        let to: [&mut [u8; 5]; N] = out.each_mut().map(|o| (&mut o[r * 5..r * 5 + 5]).try_into().unwrap());
-        for k in 0..5 {
-            for s in 0..N {
-                to[s][k] = one(&mut b[s]);
-            }
-        }
-    }
-    for (b, out) in b.iter_mut().zip(out) {
-        for x in &mut out[rounds * 5..] {
-            b.fill();
-            *x = one(b);
-        }
-        b.done()?;
-    }
-    Some(())
-}
-// ---- zstd: writing ----
-
-/// Turns symbols into bits, last symbol first, for an FSE table.
-struct Enc {
-    next: [u16; 512],
-    /// For each symbol: where its states start in next, and a number that gives the bits to write when added to the state.
-    sym: [(i32, u32); SYMS],
-    log: u32,
-}
-impl Enc {
-    fn new(norm: &[i16], log: u32) -> Enc {
-        let mut e = Enc { next: [0; 512], sym: [(0, 0); SYMS], log };
-        let (size, mut at, mut sum) = (1usize << log, [0usize; SYMS], 0);
-        for (s, n) in norm.iter().map(|n| n.unsigned_abs() as u32).enumerate().filter(|(_, n)| *n > 0) {
-            let most = log - if n > 1 { (n - 1).ilog2() } else { 0 };
-            at[s] = sum;
-            e.sym[s] = (sum as i32 - n as i32, (most << 16).wrapping_sub(n << most));
-            sum += n as usize;
-        }
-        for (i, &s) in spread(norm, log)[..size].iter().enumerate() {
-            e.next[at[s as usize]] = (size + i) as u16;
-            at[s as usize] += 1;
-        }
-        e
-    }
-    /// The state that says s without having written anything.
-    fn first(&self, s: usize) -> u32 {
-        let (at, bits) = self.sym[s];
-        let nb = bits.wrapping_add(1 << 15) >> 16;
-        self.next[(((nb << 16).wrapping_sub(bits) >> nb) as i32 + at) as usize] as u32
-    }
-    #[inline(always)]
-    fn put(&self, b: &mut Bits, state: &mut u32, s: usize) {
-        let (at, bits) = self.sym[s];
-        let nb = state.wrapping_add(bits) >> 16;
-        b.add(*state & ((1 << nb) - 1), nb);
-        *state = self.next[((*state >> nb) as i32 + at) as usize & 511] as u32;
-    }
-    fn last(&self, b: &mut Bits, state: u32) {
-        b.put(state & ((1 << self.log) - 1), self.log);
-    }
-}
-/// Scales counts to a sum of 1 << log, keeping at least 1 for what occurs.
-fn scale(count: &[u32], total: u32, max_log: u32) -> ([i16; SYMS], u32) {
-    let last = count.iter().rposition(|c| *c > 0).unwrap_or(0) as u32;
-    let least = (total.ilog2() + 1).min(last.max(1).ilog2() + 2);
-    let log = ((total - 1).max(1).ilog2().saturating_sub(2)).max(least).clamp(5, max_log);
-    let (mut norm, mut left) = ([0i16; SYMS], 1i32 << log);
-    for (n, &c) in norm.iter_mut().zip(count).filter(|(_, c)| **c > 0) {
-        *n = ((c << log) + total / 2).checked_div(total).unwrap().max(1) as i16;
-        left -= *n as i32;
-    }
-    // rounding is made up for where it matters least: by the most frequent
-    while left != 0 {
-        let top = norm.iter_mut().max().unwrap();
-        let k = if left > 0 { left } else { -1 };
-        *top += k as i16;
-        left -= k;
-    }
-    (norm, log)
-}
-fn write_norm(b: &mut Bits, norm: &[i16], log: u32) {
-    b.put(log - 5, 4);
-    let (mut left, mut s) = (1i32 << log, 0);
-    while left > 0 {
-        let n = norm[s] as i32;
-        let bits = (left + 1).ilog2() + 1;
-        let (half, short) = ((1 << (bits - 1)) - 1, (1 << bits) - 2 - left);
-        let v = n + 1;
-        if v < short {
-            b.put(v as u32, bits - 1);
-        } else {
-            b.put((if v > half { v + short } else { v }) as u32, bits);
-        }
-        left -= n.abs();
-        s += 1;
-        if n == 0 {
-            let mut more = norm[s..].iter().take_while(|n| **n == 0).count();
-            s += more;
-            while more >= 3 {
-                b.put(3, 2);
-                more -= 3;
-            }
-            b.put(more as u32, 2);
-        }
-    }
-}
-fn zstd(s: &mut Pack, d: &[u8], out: &mut Vec<u8>) {
-    if s.plain.is_empty() {
-        s.plain = PLAIN.iter().map(|(n, log)| Enc::new(n, *log)).collect();
-    }
-    out.extend_from_slice(&MAGIC.to_le_bytes());
-    // one segment: the size stands for the window as well
-    let n = d.len();
-    match n {
-        0..256 => out.extend_from_slice(&[0x20, n as u8]),
-        256..65792 => out.extend_from_slice(&[0x60, (n - 256) as u8, ((n - 256) >> 8) as u8]),
-        _ => {
-            out.push(0xA0);
-            out.extend_from_slice(&(n as u32).to_le_bytes());
-        }
-    }
-    let mut m = Finder::new(&mut s.seen, &mut s.base, n, 15, usize::MAX);
-    let (mut from, mut reps, mut rep) = (0, [1, 4, 8], 0);
-    loop {
-        let to = n.min(from + BLOCK);
-        s.seqs.clear();
-        s.lits.clear();
-        let rest = m.run::<true>(d, from, to, rep, |at, ll, ml, off| {
-            push(&mut s.lits, d, at, ll);
-            s.seqs.push(Seq { off: off as u32, ll: ll as u16, ml: ml as u16 });
-            rep = off;
-        });
-        s.lits.extend_from_slice(&d[rest..to]);
-        let (head, old) = (out.len(), reps);
-        out.extend_from_slice(&[0; 3]);
-        write_literals(&s.lits, out);
-        write_seqs(&mut s.seqs, &mut reps, &s.plain, out);
-        let mut size = out.len() - head - 3;
-        let mut kind = 2;
-        if size >= to - from {
-            out.truncate(head + 3);
-            out.extend_from_slice(&d[from..to]);
-            (size, kind, reps) = (to - from, 0, old);
-        }
-        let h = (size << 3 | kind << 1 | (to == n) as usize) as u32;
-        out[head..head + 3].copy_from_slice(&h.to_le_bytes()[..3]);
-        from = to;
-        if to == n {
-            break;
-        }
-    }
-}
-fn write_literals(l: &[u8], out: &mut Vec<u8>) {
-    let n = l.len();
-    let head = out.len();
-    if n >= 64 && write_huffman(l, out).is_some() {
-        return;
-    }
-    out.truncate(head);
-    let same = n > 3 && l.iter().all(|b| *b == l[0]);
-    let kind = same as u32;
-    match n {
-        0..32 => out.push((kind | (n as u32) << 3) as u8),
-        32..4096 => out.extend_from_slice(&(kind | 1 << 2 | (n as u32) << 4).to_le_bytes()[..2]),
-        _ => out.extend_from_slice(&(kind | 3 << 2 | (n as u32) << 4).to_le_bytes()[..3]),
-    }
-    out.extend_from_slice(if same { &l[..1] } else { l });
-}
-/// None when it doesn't pay: the caller then drops what was written.
-fn write_huffman(l: &[u8], out: &mut Vec<u8>) -> Option<()> {
-    let (n, head) = (l.len(), out.len());
-    let mut count = [0u32; 256];
-    l.iter().for_each(|&b| count[b as usize] += 1);
-    let mut lens = [0u8; 256];
-    huffman(&count, 11, &mut lens);
-    let bits: u32 = count.iter().zip(&lens).map(|(c, &l)| c * l as u32).sum();
-    let log = *lens.iter().max()? as u32;
-    if bits as usize / 8 + 16 > n - n / 32 || log < 2 && count.contains(&(n as u32)) {
-        return None;
-    }
-    let (h, k, form) = match n {
-        0..256 => (3, 10, 0),
-        256..1024 => (3, 10, 1),
-        1024..16384 => (4, 14, 2),
-        _ => (5, 18, 3),
-    };
-    out.resize(head + h, 0);
-    write_tree(&lens, log, out)?;
-    // codes count up from the longest, by symbol within a length
-    let (mut code, mut at) = ([(0u16, 0u8); 256], 0);
-    for l in (1..=log).rev() {
-        for s in (0..256).filter(|&s| lens[s] as u32 == l) {
-            code[s] = ((at >> (log - l)) as u16, l as u8);
-            at += 1 << (log - l);
-        }
-    }
-    let jump = out.len();
-    if form > 0 {
-        out.extend_from_slice(&[0; 6]);
-    }
-    for (i, part) in l.chunks(if form > 0 { n.div_ceil(4) } else { n }).enumerate() {
-        let start = out.len();
-        let mut b = Bits::new(out);
-        for p in part.rchunks(5) {
-            p.iter().rev().for_each(|&x| b.add(code[x as usize].0 as u32, code[x as usize].1 as u32));
-            b.flush();
-        }
-        b.put(1, 1);
-        b.end();
-        let size = (out.len() - start) as u16;
-        if i < 3 && form > 0 {
-            out[jump + 2 * i..jump + 2 * i + 2].copy_from_slice(&size.to_le_bytes());
-        }
-    }
-    let packed = out.len() - head - h;
-    let v = 2 | form << 2 | (n as u64) << 4 | (packed as u64) << (4 + k);
-    out[head..head + h].copy_from_slice(&v.to_le_bytes()[..h]);
-    (packed + h < n).then_some(())
-}
-fn write_tree(lens: &[u8; 256], log: u32, out: &mut Vec<u8>) -> Option<()> {
-    let n = lens.iter().rposition(|l| *l > 0)?;
-    let weight = lens.map(|l| if l > 0 { log as u8 + 1 - l } else { 0 });
-    let (weight, head) = (&weight[..n], out.len());
-    let mut count = [0u32; 12];
-    weight.iter().for_each(|&w| count[w as usize] += 1);
-    if n > 2 && !count.contains(&(n as u32)) {
-        let (norm, log) = scale(&count, n as u32, 6);
-        out.push(0);
-        let mut b = Bits::new(out);
-        write_norm(&mut b, &norm, log);
-        b.end();
-        let (e, mut state) = (Enc::new(&norm, log), [0; 2]);
-        for (i, &w) in weight.iter().enumerate().rev() {
-            if i + 2 >= n {
-                state[i & 1] = e.first(w as usize);
-            } else {
-                e.put(&mut b, &mut state[i & 1], w as usize);
-                b.flush();
-            }
-        }
-        e.last(&mut b, state[1]);
-        e.last(&mut b, state[0]);
-        b.put(1, 1);
-        b.end();
-        let size = out.len() - head - 1;
-        if size < 128 && (size < n.div_ceil(2) || n > 128) {
-            out[head] = size as u8;
-            return Some(());
-        }
-        out.truncate(head);
-    }
-    if n > 128 {
-        return None;
-    }
-    out.push(127 + n as u8);
-    out.extend(weight.chunks(2).map(|p| p[0] << 4 | p.get(1).unwrap_or(&0)));
-    Some(())
-}
-fn ll_code(v: u32) -> usize {
-    if v < 64 { LL_C[v as usize] as usize } else { v.ilog2() as usize + 19 }
-}
-fn ml_code(ml: u32) -> usize {
-    if ml < 131 { ML_C[ml as usize - 3] as usize } else { (ml - 3).ilog2() as usize + 36 }
-}
-/// Writes the sequences. Their offsets become offset values on the way.
-fn write_seqs(seqs: &mut [Seq], reps: &mut [usize; 3], plain: &[Enc], out: &mut Vec<u8>) {
-    let n = seqs.len();
-    match n {
-        0..128 => out.push(n as u8),
-        128..0x7F00 => out.extend_from_slice(&[(n >> 8) as u8 + 128, n as u8]),
-        _ => out.extend_from_slice(&[255, (n - 0x7F00) as u8, ((n - 0x7F00) >> 8) as u8]),
-    }
-    if n == 0 {
-        return;
-    }
-    let mut count = [[0u32; SYMS]; 3];
-    for s in seqs.iter_mut() {
-        let (ll, off, r) = (s.ll as usize, s.off as usize, *reps);
-        let near = if ll > 0 { r } else { [r[1], r[2], r[0] - 1] };
-        let v = near.iter().position(|r| *r == off).map_or(off + 3, |k| k + 1);
-        distance(reps, v, ll);
-        s.off = v as u32;
-        count[0][ll_code(ll as u32)] += 1;
-        count[1][s.off.ilog2() as usize] += 1;
-        count[2][ml_code(s.ml as u32)] += 1;
-    }
-    let modes = out.len();
-    out.push(0);
-    let own: [Option<Enc>; 3] = std::array::from_fn(|t| {
-        let (enc, mode) = pick_table(&count[t], n as u32, t, out)?;
-        out[modes] |= mode << (6 - 2 * t);
-        Some(enc)
-    });
-    let [lt, ot, mt] = std::array::from_fn(|t| own[t].as_ref().unwrap_or(&plain[t]));
-    let mut b = Bits::new(out);
-    let mut states = None;
-    for s in seqs.iter().rev() {
-        let (ll, ml) = (s.ll as u32, s.ml as u32);
-        let (lc, oc, mc) = (ll_code(ll), s.off.ilog2(), ml_code(ml));
-        if let Some((l, o, m)) = &mut states {
-            ot.put(&mut b, o, oc as usize);
-            mt.put(&mut b, m, mc);
-            lt.put(&mut b, l, lc);
-        } else {
-            states = Some((lt.first(lc), ot.first(oc as usize), mt.first(mc)));
-        }
-        b.add(ll - LL_V[lc], LL_X[lc] as u32);
-        b.flush(); // 26 bits of states and 16 here, then up to 16 and 26
-        b.add(ml - ML_V[mc], ML_X[mc] as u32);
-        b.put(s.off - (1 << oc), oc);
-    }
-    if let Some((l, o, m)) = states {
-        mt.last(&mut b, m);
-        ot.last(&mut b, o);
-        lt.last(&mut b, l);
-    }
-    b.put(1, 1);
-    b.end();
-}
-/// Writes a table made for these counts when that is shorter than using the predefined one.
-fn pick_table(count: &[u32; SYMS], total: u32, t: usize, out: &mut Vec<u8>) -> Option<(Enc, u8)> {
-    let cost = |norm: &[i16], log: u32| -> f32 { count.iter().zip(norm).filter(|(c, _)| **c > 0).map(|(&c, n)| c as f32 * (log as f32 - (n.unsigned_abs() as f32).log2())).sum() };
-    let plain = cost(PLAIN[t].0, PLAIN[t].1);
-    if let Some(s) = count.iter().position(|c| *c == total) {
-        if plain <= 8.0 {
-            return None;
-        }
-        out.push(s as u8);
-        return Some((Enc::new(&std::array::from_fn::<_, SYMS, _>(|i| (i == s) as i16), 0), 1));
-    }
-    if total < 16 {
-        return None;
-    }
-    let head = out.len();
-    let (norm, log) = scale(count, total, MAX_LOG[t]);
-    let mut b = Bits::new(out);
-    write_norm(&mut b, &norm, log);
-    b.end();
-    if cost(&norm, log) + 8.0 * (out.len() - head) as f32 >= plain {
-        out.truncate(head);
-        return None;
-    }
-    Some((Enc::new(&norm, log), 2))
+    Some(true)
 }
 
 #[cfg(test)]
@@ -1934,8 +1205,9 @@ mod tests {
             assert!(!expand(kind, d, i32::MAX as usize, &mut out) && !expand(kind, d, usize::MAX, &mut out) && !expand(kind, d, 1, &mut out));
         }
         assert_eq!(out.capacity().max(100), 100);
-        // the largest window there is, on a frame of one byte, costs nothing
-        assert!(expand(ZSTD, b"\x28\xb5\x2f\xfd\0\xff\x09\0\0a", 1, &mut out) && out == b"a");
+        // the largest window there is, on a frame of one byte, is refused, and one of 2 GB costs nothing
+        assert!(!expand(ZSTD, b"\x28\xb5\x2f\xfd\0\xff\x09\0\0a", 1, &mut out) && out.is_empty());
+        assert!(expand(ZSTD, b"\x28\xb5\x2f\xfd\0\xa8\x09\0\0a", 1, &mut out) && out == b"a");
         assert!(out.capacity() < 100);
     }
     /// Tiny blocks, each with tables of its own to build, are only read up to a number that takes no time.

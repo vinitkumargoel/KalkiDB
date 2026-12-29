@@ -657,7 +657,7 @@ pub struct Cursor {
     pub q: Query,
     pub plan: Plan,
     /// The query's filter with quick tests first, where that is another order.
-    quick: Option<M>,
+    quick: Option<Box<M>>,
     scan: Scan,
     /// A $near that has not looked at all of its index yet.
     rings: Option<Box<Rings>>,
@@ -684,6 +684,9 @@ pub struct Cursor {
     /// It gives a random part of the collection.
     lot: Option<Box<Lot>>,
 }
+/// Each query makes one, and glibc tidies all the memory freed before when it is asked for 1 KiB or more: that took a tenth of the time of
+/// a short query. What few cursors need belongs in boxes of its own.
+const _: () = assert!(size_of::<Cursor>() <= 960);
 
 impl Cursor {
     pub fn open(db: &Db, c: Arc<Coll>, q: Query, run: &mut Run) -> Res<Cursor> {
@@ -725,7 +728,7 @@ impl Cursor {
         let quick = (!matches!(plan.access, Access::Ids(_)) && q.filter.waits()).then(|| {
             let mut m = q.filter.clone();
             m.quick_first();
-            m
+            Box::new(m)
         });
         let mut cu = Cursor { quick, scan, rids: false, skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, rings: None, list: None, more: false, ver: None, done: false, size: (usize::MAX, usize::MAX), seen: 0, told: 0, next: cols::LEAST as u64 / 4, resumed: false, lot: None };
         if let Some(other) = cu.plan.other.take() {
@@ -768,7 +771,7 @@ impl Cursor {
             same &= self.ver.replace(d.ver).is_none_or(|v| v == d.ver);
             let looked = run.docs + run.keys;
             self.scan.most = CHUNK.min((most as u64 + keys - run.keys) as i64);
-            go = self.scan.step(&c, &d, &db.log, self.quick.as_ref().unwrap_or(&self.q.filter), run, &mut |rid, _, _| {
+            go = self.scan.step(&c, &d, &db.log, self.quick.as_deref().unwrap_or(&self.q.filter), run, &mut |rid, _, _| {
                 list.push(rid);
                 Ok(list.len() < top)
             })?;
@@ -845,7 +848,9 @@ impl Cursor {
         }
         let at = if from == 0 { At::default() } else { At { begun: true, rid: from as u32 - 1, ..At::default() } };
         (self.scan.at, self.scan.end, self.scan.branch, self.scan.done, self.done) = (at, to, 0, false, false);
-        self.scan.picked.list.clear();
+        if let Some(c) = &mut self.scan.cols {
+            c.picked.list.clear();
+        }
         self.scan.settle();
         Ok(true)
     }
@@ -882,7 +887,7 @@ impl Cursor {
             // the few that are asked for, all under this one lock
             let mut list = vec![];
             let Cursor { scan, q, quick, .. } = self;
-            let m = quick.as_ref().unwrap_or(&q.filter);
+            let m = quick.as_deref().unwrap_or(&q.filter);
             let mut go = true;
             while go && !scan.done {
                 go = scan.walk(&d, &db.log, m, None, run, &mut |rid, _, _| {
@@ -931,7 +936,7 @@ impl Cursor {
     }
     /// Has columns made for the fields of its filter, if it is worth it, and uses them.
     pub fn aid(&mut self, db: &Db, run: &mut Run, reads: Reads) -> Res<()> {
-        if self.scan.picks.is_some() || !self.scans(run) || cols::blind(&self.q.filter) {
+        if self.scan.cols.as_ref().is_some_and(|c| c.picks.is_some()) || !self.scans(run) || cols::blind(&self.q.filter) {
             return Ok(());
         }
         let mut names = vec![];
@@ -940,7 +945,7 @@ impl Cursor {
             run.heavy()?;
         }
         if cols::prepare(&self.c, &db.log, &names, false, reads, run)? {
-            self.scan.picks = Some(names);
+            self.scan.cols.get_or_insert_default().picks = Some(names);
         }
         Ok(())
     }
@@ -1110,12 +1115,16 @@ impl Cursor {
     pub fn tally(&self, run: &mut Run) -> Res<Option<i64>> {
         const STEP: usize = 1 << 18; // about 0.1 ms, as writers wait meanwhile
         let Cursor { scan, q, left, .. } = self;
-        let [Access::Index { name, ranges, skip: 0, dedup: false, .. }] = &scan.access[..] else { return Ok(None) };
-        if run.view.is_some() || self.done || self.list.is_some() || self.rings.is_some() || scan.leap.is_some() || scan.seen.is_some() || scan.done || scan.branch > 0 || scan.at.n > 0 || scan.at.begun {
+        let [Access::Index { name, ranges, skip: 0, dedup, .. }] = &scan.access[..] else { return Ok(None) };
+        if run.view.is_some() || self.done || self.list.is_some() || self.rings.is_some() || scan.leap.is_some() || scan.done || scan.branch > 0 || scan.at.n > 0 || scan.at.begun {
             return Ok(None);
         }
         let skip = self.skip.max(0) as usize;
         let want = if *left < 0 { usize::MAX } else { skip.saturating_add(*left as usize) };
+        if *dedup {
+            let Some(n) = self.tally_once(name, ranges, want, run)? else { return Ok(None) };
+            return Ok(Some(n.saturating_sub(skip) as i64));
+        }
         let mut n = 0;
         for (lo, hi) in ranges {
             let mut from = Some(lo.clone());
@@ -1137,6 +1146,39 @@ impl Cursor {
         run.keys += n as u64;
         Ok(Some(n.saturating_sub(skip) as i64))
     }
+    /// tally() where arrays may lead to a document by several keys: the record ids in the keys tell which are the same. Stops at `want`.
+    fn tally_once(&self, name: &str, ranges: &[plan::Range], want: usize, run: &mut Run) -> Res<Option<usize>> {
+        const STEP: usize = 1 << 14; // here each key is read
+        // the first `once` are in order, each there once
+        let (mut rids, mut once, mut keys) = (vec![], 0, 0);
+        let settle = |rids: &mut Vec<u32>| {
+            // (not sort_unstable: keys of the same value come in the order of their records, and it makes use of such runs)
+            rids.sort();
+            rids.dedup();
+            rids.len()
+        };
+        for (lo, hi) in ranges {
+            let mut from = Some(lo.clone());
+            while let Some(key) = from.take().filter(|_| once < want) {
+                let d = self.c.look()?;
+                let Some(ix) = d.index(name).filter(|i| !self.gone(run) && i.leads(&self.q.filter, lo, hi)) else { return Ok(None) };
+                let had = rids.len();
+                from = ix.tree.rids(&key, hi, had + STEP.min((want - once).max(1024)), &mut rids);
+                drop(d);
+                let some = rids.len() - had;
+                keys += some as u64;
+                // now and then, so that documents with very many keys don't fill the memory
+                if rids.len() >= want || rids.len() > 2 * once + 16 * STEP {
+                    once = settle(&mut rids);
+                }
+                if from.is_some() {
+                    run.tick(some as i64 / 16)?;
+                }
+            }
+        }
+        run.keys += keys;
+        Ok(Some(settle(&mut rids).min(want)))
+    }
     /// Does `$meta` have anything to give for the documents this finds?
     pub fn tells(&self) -> bool {
         self.q.asks != 0 || self.q.filter.has_text()
@@ -1149,7 +1191,7 @@ impl Cursor {
             return Ok(false);
         }
         let Cursor { scan, q, quick, c, ver, .. } = self;
-        let m = quick.as_ref().unwrap_or(&q.filter);
+        let m = quick.as_deref().unwrap_or(&q.filter);
         // the first ones so far, the last of them on top; equal ones by their record, as sort() has them
         let mut first: std::collections::BinaryHeap<(Box<[u8]>, u32)> = Default::default();
         let (mut k, mut same, mut begun) = (vec![], true, false);
@@ -1245,7 +1287,7 @@ impl Cursor {
         self.aid(db, run, Reads::All)?;
         self.next = u64::MAX;
         let Cursor { scan, q, quick, c, ver, .. } = self;
-        let m = quick.as_ref().unwrap_or(&q.filter);
+        let m = quick.as_deref().unwrap_or(&q.filter);
         let near = if q.sort.is_empty() { q.filter.near() } else { None };
         if run.on_disk {
             held.share();
@@ -1358,11 +1400,18 @@ impl Cursor {
                 }
                 return err(KILLED, format!("collection dropped. UUID {}", crate::options::shown_uuid(&self.c.uuid)));
             }
-            let looked = run.docs + run.keys;
+            let mut looked = run.docs + run.keys;
             let c = self.c.clone();
             let d = c.look()?;
+            if self.skip > 0 && self.list.is_none() && run.view.is_none() && let Some((keys, cost)) = self.scan.pass_over(&d, &self.q.filter, &mut self.skip) {
+                drop(d);
+                run.keys += keys;
+                looked += keys - cost;
+                run.tick((run.docs + run.keys - looked) as i64)?;
+                continue;
+            }
             let Cursor { skip, left, q, quick, scan, list, ver, size, .. } = self;
-            let m = quick.as_ref().unwrap_or(&q.filter);
+            let m = quick.as_deref().unwrap_or(&q.filter);
             *size = (d.ids.count, d.bytes as usize);
             let same = *ver == Some(d.ver);
             let index = (q.asks & crate::meta::INDEX != 0 && q.filter.near().is_none()).then(|| scan.access.clone());
@@ -1456,6 +1505,7 @@ impl Cursor {
     }
 }
 /// The projected document (or the whole one) appended to o.
+#[inline]
 pub fn emit(doc: &[u8], p: &Option<Proj>, m: &M, o: &mut Vec<u8>) -> Res<()> {
     match p {
         None => o.extend_from_slice(doc),

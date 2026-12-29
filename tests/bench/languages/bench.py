@@ -2,12 +2,12 @@
 Both make a document or a row of 10 values and read all of them back. Prints the median of the rounds, per second.
 SQLite: a table with a column for each value and whole numbers as ids, write-ahead log, synchronous = normal. Before: pip install ./packages/python"""
 import shutil, sqlite3, statistics, sys, tempfile, time
-import kalkidb
+import kalkidb as engine  # the function below has the name of the module
 N, SECS = 50_000, 1.0
 
 def doc(i): return {"_id": i, "username": f"user{i:012}", "email": f"user{i}@example.com", "age": i % 60, "group": i * 7919 % 1000, "balance": i / 7, "created": 1700000000000 + i, "active": True, "city": "Bengaluru", "bio": "x" * 80}
 def kalkidb(folder):
-    c = kalkidb.Client(folder); t = c.bench.docs; t.insert_many([doc(i) for i in range(N)]); t.create_index([("group", 1), ("created", -1)])
+    c = engine.Client(folder); t = c.bench.docs; t.insert_many([doc(i) for i in range(N)]); t.create_index([("group", 1), ("created", -1)])
     yield "Insert", lambda i: t.insert_one(doc(N + i))
     yield "Read by id", lambda i: t.find_one({"_id": i * 7919 % N})
     yield "Update", lambda i: t.update_one({"_id": i * 7919 % N}, {"$inc": {"age": 1}})
