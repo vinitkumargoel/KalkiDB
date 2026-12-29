@@ -263,7 +263,10 @@ struct New<'a> {
     rid: u32,
     data: &'a [u8],
     op: Option<(&'a [u8], Stamp)>,
+    hashed: Hashed,
 }
+/// The hash of a record's data, if someone has worked it out already, and the record id for which: see [Log::hash_ahead].
+pub type Hashed = Option<(u32, u64)>;
 impl New<'_> {
     fn head(&self) -> u32 {
         let n = self.data.len() + self.op.map_or(0, |(e, _)| e.len() + STAMP);
@@ -271,7 +274,10 @@ impl New<'_> {
     }
     /// The checksum of everything but the stamp, worked out before the log is locked.
     fn sum(&self) -> u32 {
-        checksum(fold, self.head(), self.coll, self.rid, self.data) ^ self.op.map_or(0, |(e, _)| sum_extras(fold, e))
+        let h = self.hashed.filter(|h| h.0 == self.rid).map(|h| h.1);
+        debug_assert!(h.is_none_or(|h| h == hash_bytes(seed(self.head(), self.rid), self.data)));
+        let h = h.unwrap_or_else(|| hash_bytes(seed(self.head(), self.rid), self.data));
+        checksum_of(fold, h, self.coll) ^ self.op.map_or(0, |(e, _)| sum_extras(fold, e))
     }
     fn stamp(&mut self, s: Stamp) {
         if let Some((_, own)) = &mut self.op {
@@ -291,7 +297,7 @@ pub struct Group<'a> {
 impl Group<'_> {
     /// Adds a record to the oplog entry with this number. The last record is the one that makes the group count.
     pub fn put(&mut self, kind: u32, coll: u32, rid: u32, data: &[u8], entry: u32, flags: u32, extras: &[u8], last: bool) -> Place {
-        let mut new = New { kind: kind | if last { 0 } else { PART }, coll, rid, data, op: Some((extras, Stamp { flags, ..self.first })) };
+        let mut new = New { hashed: None, kind: kind | if last { 0 } else { PART }, coll, rid, data, op: Some((extras, Stamp { flags, ..self.first })) };
         let sum = new.sum();
         new.stamp(Stamp { ts: self.first.ts + entry as u64, ..self.first });
         self.t.group = self.open;
@@ -415,6 +421,8 @@ pub struct Log {
     pushing: AtomicU64,
     /// The same for getting room in them, with the lock on the end of the log held.
     holding: AtomicU64,
+    /// When `written` gets here, the files need more room.
+    room: AtomicU64,
     /// How long the last one took, in microseconds.
     took: AtomicU64,
     /// Seconds for which documents may still be missing from memory.
@@ -459,7 +467,13 @@ pub fn rec_size(n: usize) -> u64 {
 }
 type Fold = fn(u64) -> u32;
 fn checksum(fold: Fold, a: u32, coll: u32, rid: u32, data: &[u8]) -> u32 {
-    fold(hash_bytes((a as u64) << 32 | rid as u64, data) ^ (coll as u64).wrapping_mul(K))
+    checksum_of(fold, hash_bytes(seed(a, rid), data), coll)
+}
+fn seed(head: u32, rid: u32) -> u64 {
+    (head as u64) << 32 | rid as u64
+}
+fn checksum_of(fold: Fold, h: u64, coll: u32) -> u32 {
+    fold(h ^ (coll as u64).wrapping_mul(K))
 }
 const K: u64 = 0x9E3779B97F4A7C15;
 /// Makes 32 bits of a hash, each of which depends on all of its bits.
@@ -616,6 +630,7 @@ impl Log {
             flushing: AtomicU64::new(0),
             pushing: AtomicU64::new(0),
             holding: AtomicU64::new(0),
+            room: AtomicU64::new(0),
             took: AtomicU64::new(0),
             cold: AtomicU32::new(0),
             second: AtomicU32::new(1),
@@ -863,15 +878,27 @@ impl Log {
     /// Appends a record. It is visible to every thread at once and on disk after the next sync. On a member of a replica set
     /// it gets a trailer with what oplog::note() said about the write.
     pub fn put(&self, kind: u32, coll: u32, rid: u32, data: &[u8]) -> Res<Place> {
+        self.put_hashed(kind, coll, rid, data, None)
+    }
+    /// Hashes documents that are about to be written one by one, for put_hashed(): together that takes much less time.
+    /// `rid`: the record id that each will probably get.
+    pub fn hash_ahead(&self, docs: &[&[u8]], rid: impl Fn(usize) -> u32) -> Vec<(u32, u64)> {
+        if self.replicated() {
+            return vec![]; // their records say more than this
+        }
+        let all: Vec<_> = docs.iter().enumerate().map(|(n, data)| (seed(New { kind: PUT, coll: 0, rid: rid(n), data, op: None, hashed: None }.head(), rid(n)), *data)).collect();
+        crate::bson::hash_all(&all).into_iter().enumerate().map(|(n, h)| (rid(n), h)).collect()
+    }
+    pub fn put_hashed(&self, kind: u32, coll: u32, rid: u32, data: &[u8], hashed: Hashed) -> Res<Place> {
         if self.repl.load(Relaxed) && coll & LOCAL == 0 {
             return crate::oplog::noted(kind, |flags, extras| self.put_op(kind, coll, rid, data, flags, extras));
         }
-        let new = New { kind, coll, rid, data, op: None };
+        let new = New { kind, coll, rid, data, op: None, hashed: hashed.filter(|_| kind == PUT) };
         let sum = new.sum();
         self.append(&mut self.tail.lock().unwrap(), &new, sum, kind == DEL)
     }
     fn put_op(&self, kind: u32, coll: u32, rid: u32, data: &[u8], flags: u32, extras: &[u8]) -> Res<Place> {
-        let mut new = New { kind, coll, rid, data, op: Some((extras, Stamp { ts: 0, wall: 0, term: 0, flags })) };
+        let mut new = New { hashed: None, kind, coll, rid, data, op: Some((extras, Stamp { ts: 0, wall: 0, term: 0, flags })) };
         let sum = new.sum();
         let mut t = self.tail.lock().unwrap();
         let s = t.next(1)?;
@@ -886,7 +913,7 @@ impl Log {
     }
     /// put() for the cleaner, which frees more than it writes and may use the spare space. Copies are not in the oplog.
     pub fn keep(&self, kind: u32, coll: u32, rid: u32, data: &[u8]) -> Res<u64> {
-        let new = New { kind, coll, rid, data, op: None };
+        let new = New { kind, coll, rid, data, op: None, hashed: None };
         let sum = new.sum();
         self.append(&mut self.tail.lock().unwrap(), &new, sum, true).map(|p| p.off)
     }
@@ -932,7 +959,7 @@ impl Log {
         if stamp.ts < t.last.ts || stamp.ts == t.last.ts && !inside {
             return err(1, "a record from another member is older than what is here");
         }
-        let new = New { kind: r.kind | if r.part { PART } else { 0 }, coll: r.coll, rid: r.rid, data: r.data, op: Some((r.extras(), stamp)) };
+        let new = New { hashed: None, kind: r.kind | if r.part { PART } else { 0 }, coll: r.coll, rid: r.rid, data: r.data, op: Some((r.extras(), stamp)) };
         let sum = new.sum();
         t.group = inside;
         let p = self.append(t, &new, sum, inside)?;
@@ -959,6 +986,7 @@ impl Log {
         }
         if t.pos + size > t.alloc {
             self.extend(t, size)?;
+            self.room.store(self.written() + t.alloc - t.pos, Relaxed);
         }
         if t.pos + size > t.window {
             let end = (t.pos + size).div_ceil(CHUNK) * CHUNK;
@@ -1272,6 +1300,10 @@ impl Log {
         if self.written().saturating_sub(self.pushed.load(Acquire)) > bytes {
             self.push();
         }
+    }
+    /// Whoever writes so much may have to get room in the files first, or to wait for someone who does.
+    pub fn short_of_room(&self, bytes: usize) -> bool {
+        self.written.load(Relaxed) + 2 * bytes as u64 + (512 << 10) > self.room.load(Relaxed) || self.holding.load(Relaxed) != 0
     }
     pub fn all_pushed(&self) -> bool {
         self.pushed.load(Acquire) >= self.written()
