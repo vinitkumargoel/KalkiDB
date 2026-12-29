@@ -1761,8 +1761,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kalkidb-zeros-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let log = Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| {}, |_| {}).unwrap();
-        if sys::DIRECT || log.uncounted.is_some() {
-            return std::fs::remove_dir_all(&dir).unwrap(); // no records are written to the file, or it is btrfs, where this is of no use
+        if sys::DIRECT || !sys::IN_PLACE || log.uncounted.is_some() {
+            return std::fs::remove_dir_all(&dir).unwrap(); // no records are written to the file, or it is btrfs or APFS, where this is of no use
         }
         for i in 0..200 {
             log.took.store(SPINS, Relaxed);
@@ -1824,7 +1824,7 @@ mod tests {
     /// Compressed segments show the same records: at once, after a start, to who reads while blocks come and go, and after a cut.
     #[test]
     fn compressed_segments_read_the_same() {
-        if sys::DIRECT {
+        if !sys::COMPRESSES {
             return; // the server refuses to compress there
         }
         let dir = std::env::temp_dir().join(format!("kalkidb-packed-{}", std::process::id()));

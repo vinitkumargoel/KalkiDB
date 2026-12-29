@@ -26,7 +26,7 @@ KalkiDB is one program, written in Rust, that speaks the MongoDB 9.0 protocol. P
 yet: `tools/package.sh all` makes them, with nothing but Docker. [What it installs, and where it runs](installer/README.md)
 
 **From source**, you need Linux, [Rust](https://rustup.rs) and a C compiler. The build takes a few minutes.
-(A build for [Windows](docs/windows.md) exists, but has only been tried under Wine.)
+(Builds for [Windows](docs/windows.md) and [macOS](docs/macos.md) exist, but have only been tried in programs that imitate these systems.)
 
 ```bash
 git clone https://github.com/vinitkumargoel/kalkidb
@@ -181,6 +181,7 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 - [Inside your application](docs/embedded.md): Python, Node.js, Rust and C, without a server
 - [KalkiDB or SQLite?](docs/sqlite.md): numbers, features, and which to take when
 - [On Windows](docs/windows.md): how to build it, what is different, and what nobody has tried yet
+- [On macOS](docs/macos.md): how to build it, what is different, and what nobody has tried yet
 - [Backups](docs/backups.md): saving every change on another machine, copying the data while it is in use, restoring it, and undoing a mistake
 - [After a disaster](docs/recovery.md): damaged files, lost members, lost passwords and a wrong clock
 - [Images and websites](docs/images-and-websites.md): keeping files, or a whole site, in the database
