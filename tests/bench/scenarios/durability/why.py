@@ -1,6 +1,6 @@
 from bench import *
 import statistics as st
-OLD=H+"/old/target/release/sandpiperdb"; NEW=H+"/new-target/release/kalkidb"; E={"LD_PRELOAD":H+"/nostat.so"}
+OLD=H+"/old/kalkidb"; NEW=H+"/new-target/release/kalkidb"; E={"LD_PRELOAD":H+"/nostat.so"}
 V=[("old-plain",OLD,None),("new-plain",NEW,None),("new-plain, statx without times",NEW,E),("tuned",OURS,None),("tuned, statx without times",OURS,E)]
 R={}
 for r in range(1,4):

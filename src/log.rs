@@ -63,6 +63,7 @@ const SLOTS: usize = 8192; // 512 GB
 const SHDR: u64 = 64;
 const RHDR: usize = 16;
 pub const RESTORE: &str = "Restore a backup, or save what can be read with --repairTo <new directory>";
+/// It begins with letters of the name that KalkiDB had first, because that is how all existing data files begin.
 const MAGIC: &[u8; 8] = b"SPDBSEG2";
 /// Up to format 1.
 const MAGIC_1: &[u8; 8] = b"SPDBSEG1";

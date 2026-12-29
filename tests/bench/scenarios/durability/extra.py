@@ -1,6 +1,6 @@
 import sys,json; from bench import *
 what=sys.argv[1]; out=sys.argv[2]; N=int(sys.argv[3])
-OLD=H+"/old/target/release/sandpiperdb"; NEW=H+"/new-target/release/kalkidb"
+OLD=H+"/old/kalkidb"; NEW=H+"/new-target/release/kalkidb"
 def go(rnd,i,kinds,k,**a):
     for kind in (kinds if (rnd+i)%2 else kinds[::-1]):
         env=None

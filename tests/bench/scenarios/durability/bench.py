@@ -27,7 +27,7 @@ class Server:
             if p.isdigit():
                 try: c = open(f"/proc/{p}/cmdline").read().split("\0"); 
                 except OSError: continue
-                if str(PORT) in c and os.path.basename(os.readlink(f"/proc/{p}/exe")).startswith(("mongod", "kalkidb", "sandpiperdb")): return int(p)
+                if str(PORT) in c and os.path.basename(os.readlink(f"/proc/{p}/exe")).startswith(("mongod", "kalkidb")): return int(p)
     def stop(s): s.c.close(); s.p.terminate(); s.p.wait()
 def find(x, k):
     if isinstance(x, dict):
