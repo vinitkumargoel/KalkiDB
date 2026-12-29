@@ -556,8 +556,33 @@ impl Log {
         let full = all.filter(|(i, seq, s)| *seq != 0 && *seq < sure && !vain.contains(seq) && s.live.load(Relaxed) > s.used.load(Relaxed) / 2 && has.get(i).is_none_or(|x| x.seq != *seq));
         full.min_by_key(|x| x.1).map(|x| (x.0, x.1))
     }
+    /// False: it can't be made, or the server ends. True as well when the segment was cleaned away meanwhile and needs none.
     fn make_strip(&self, slot: usize, seq: u64, there: bool) -> io::Result<bool> {
         let (end, chain) = (self.end(slot), self.segs[slot].chain.load(Relaxed));
+        let mut all = match self.take_apart(slot, seq, there, end) {
+            Ok(all) => all,
+            Err(done) => return Ok(done),
+        };
+        let kept = smallest(&mut all, (end - Log::first(slot)) / SHARE);
+        let (dir, data) = lay_out(&all, &kept);
+        let Some(head) = heading(&dir, seq, self.segs[slot].used.load(Acquire) as u64, chain) else { return Ok(false) };
+        let (to, new) = (self.strip_path(slot), self.strip_path(slot).with_extension("fld.new"));
+        let mut file = private(&new)?;
+        file.write_all(&head)?;
+        file.write_all(&data)?;
+        drop(file);
+        let _still = self.reading.read().unwrap();
+        if self.segs[slot].seq.load(Acquire) != seq {
+            _ = std::fs::remove_file(&new);
+            return Ok(true);
+        }
+        sys::replace(&new, &to)?;
+        let Some(s) = Strip::open(&to, slot, &self.segs[slot]) else { return Ok(false) };
+        self.strips.lock().unwrap().insert(slot, Arc::new(s));
+        Ok(true)
+    }
+    /// The fields of a segment's documents, for each collection that has enough of them there. Otherwise what make_strip() returns.
+    fn take_apart(&self, slot: usize, seq: u64, there: bool, end: u64) -> Result<Vec<Making>, bool> {
         let mut all: HashMap<u32, Making> = HashMap::new();
         let mut few: HashMap<u32, usize> = HashMap::new();
         let mut copy = vec![];
@@ -566,7 +591,7 @@ impl Log {
             let mut off = Log::first(slot);
             while off < end {
                 if self.stop.load(Relaxed) || self.gone() {
-                    return Ok(false);
+                    return Err(false);
                 }
                 let to = (off / PIECE + 1) * PIECE;
                 if !there && pass == 0 {
@@ -574,11 +599,11 @@ impl Log {
                 }
                 let _still = self.reading.read().unwrap();
                 if self.segs[slot].seq.load(Acquire) != seq {
-                    return Ok(true); // cleaned away
+                    return Err(true); // cleaned away
                 }
                 while off < end && off < to {
                     // (one that is damaged ends it)
-                    let Some(r) = self.step(off) else { return Ok(false) };
+                    let Some(r) = self.step(off) else { return Err(false) };
                     if r.kind & 3 == PUT {
                         if pass == 0 {
                             *few.entry(r.coll).or_default() += 1;
@@ -601,95 +626,93 @@ impl Log {
                 }
             }
         }
-        // the smallest streams first, up to what they may take together
-        let mut streams = vec![];
-        let mut o = vec![];
         let mut all: Vec<Making> = all.into_values().collect();
         all.sort_unstable_by_key(|m| m.coll);
-        for (k, m) in all.iter_mut().enumerate() {
-            let rows = m.rids.len();
-            for (i, f) in m.fields.iter_mut().enumerate() {
-                f.fill(rows);
-                if let Some((kind, b)) = f.stream() {
-                    streams.push((b.len(), k, i, kind, b));
-                }
-            }
-        }
-        streams.sort_unstable_by_key(|s| (s.0, s.1, s.2));
-        let (mut left, mut kept) = ((end - Log::first(slot)) / SHARE, HashMap::new());
-        for (n, k, i, kind, b) in streams {
-            left = left.saturating_sub(n as u64);
-            if left > 0 {
-                kept.insert((k, i), (kind, b));
-            }
-        }
-        let mut data = vec![];
-        let mut chunk = |b: &[u8]| {
-            let c = Chunk { at: data.len() as u64, len: b.len() as u32, hash: hash_bytes(7, b) };
-            data.extend_from_slice(b);
-            c
-        };
-        // places are counted from the first stream until the directory's size is known
-        let mut dir = vec![];
-        for (k, m) in all.iter().enumerate() {
-            let mut b = vec![];
-            put_nums(&mut b, &m.rids, true);
-            put_nums(&mut b, &m.places, true);
-            let places = chunk(&b);
-            let fields = m.fields.iter().enumerate().map(|(i, f)| match kept.get(&(k, i)) {
-                Some((kind, b)) => Kept { path: f.path.clone(), kind: *kind, arrays: f.arrays, at: chunk(b) },
-                None => Kept { path: f.path.clone(), kind: SKIPPED, arrays: f.arrays, at: Chunk::default() },
-            });
-            let fields = fields.collect();
-            dir.push(Part { coll: m.coll, rows: m.rids.len(), whole: m.whole, places, fields });
-        }
-        let plain = |shift: u64| {
-            let mut d = (dir.len() as u32).to_le_bytes().to_vec();
-            let put = |d: &mut Vec<u8>, c: &Chunk| {
-                d.extend_from_slice(&(c.at + shift).to_le_bytes());
-                d.extend_from_slice(&c.len.to_le_bytes());
-                d.extend_from_slice(&c.hash.to_le_bytes());
-            };
-            for p in &dir {
-                [p.coll, p.rows as u32, p.fields.len() as u32].iter().for_each(|x| d.extend_from_slice(&x.to_le_bytes()));
-                d.push(p.whole as u8);
-                put(&mut d, &p.places);
-                for f in &p.fields {
-                    d.extend_from_slice(&(f.path.len() as u32).to_le_bytes());
-                    d.extend_from_slice(&[f.kind, f.arrays as u8]);
-                    put(&mut d, &f.at);
-                    d.extend_from_slice(&f.path);
-                }
-            }
-            d
-        };
-        // room for the directory in whole blocks
-        let start = (HEAD + plain(0).len() + 1024).next_multiple_of(4096);
-        let d = plain(start as u64);
-        let mut z = vec![];
-        compress(ZSTD, &d, &mut z);
-        if HEAD + z.len() > start {
-            return Ok(false);
-        }
-        o.extend_from_slice(MAGIC);
-        [seq, self.segs[slot].used.load(Acquire) as u64, chain].iter().chain(hash_key(None)).for_each(|x| o.extend_from_slice(&x.to_le_bytes()));
-        [d.len() as u32, z.len() as u32].iter().for_each(|x| o.extend_from_slice(&x.to_le_bytes()));
-        let sum = hash_bytes(8, &o);
-        o.extend_from_slice(&sum.to_le_bytes());
-        o.extend_from_slice(&hash_bytes(9, &z).to_le_bytes());
-        o.extend_from_slice(&z);
-        o.resize(start, 0);
-        o.extend_from_slice(&data);
-        let (to, new) = (self.strip_path(slot), self.strip_path(slot).with_extension("fld.new"));
-        private(&new)?.write_all(&o)?;
-        let _still = self.reading.read().unwrap();
-        if self.segs[slot].seq.load(Acquire) != seq {
-            _ = std::fs::remove_file(&new);
-            return Ok(true);
-        }
-        sys::replace(&new, &to)?;
-        let Some(s) = Strip::open(&to, slot, &self.segs[slot]) else { return Ok(false) };
-        self.strips.lock().unwrap().insert(slot, Arc::new(s));
-        Ok(true)
+        Ok(all)
     }
+}
+/// The streams to keep, by the places of their collection and field: the smallest, up to so many bytes together.
+fn smallest(all: &mut [Making], mut left: u64) -> HashMap<(usize, usize), (u8, Vec<u8>)> {
+    let mut streams = vec![];
+    for (k, m) in all.iter_mut().enumerate() {
+        let rows = m.rids.len();
+        for (i, f) in m.fields.iter_mut().enumerate() {
+            f.fill(rows);
+            if let Some((kind, b)) = f.stream() {
+                streams.push((b.len(), k, i, kind, b));
+            }
+        }
+    }
+    streams.sort_unstable_by_key(|s| (s.0, s.1, s.2));
+    let mut kept = HashMap::new();
+    for (n, k, i, kind, b) in streams {
+        left = left.saturating_sub(n as u64);
+        if left > 0 {
+            kept.insert((k, i), (kind, b));
+        }
+    }
+    kept
+}
+/// The directory and the streams one after the other. Places are counted from the first of them.
+fn lay_out(all: &[Making], kept: &HashMap<(usize, usize), (u8, Vec<u8>)>) -> (Vec<Part>, Vec<u8>) {
+    let mut data = vec![];
+    let mut chunk = |b: &[u8]| {
+        let c = Chunk { at: data.len() as u64, len: b.len() as u32, hash: hash_bytes(7, b) };
+        data.extend_from_slice(b);
+        c
+    };
+    let mut dir = vec![];
+    for (k, m) in all.iter().enumerate() {
+        let mut b = vec![];
+        put_nums(&mut b, &m.rids, true);
+        put_nums(&mut b, &m.places, true);
+        let places = chunk(&b);
+        let fields = m.fields.iter().enumerate().map(|(i, f)| match kept.get(&(k, i)) {
+            Some((kind, b)) => Kept { path: f.path.clone(), kind: *kind, arrays: f.arrays, at: chunk(b) },
+            None => Kept { path: f.path.clone(), kind: SKIPPED, arrays: f.arrays, at: Chunk::default() },
+        });
+        let fields = fields.collect();
+        dir.push(Part { coll: m.coll, rows: m.rids.len(), whole: m.whole, places, fields });
+    }
+    (dir, data)
+}
+/// What comes before the streams, in whole blocks. None: the directory takes more room compressed than it does otherwise.
+fn heading(dir: &[Part], seq: u64, used: u64, chain: u64) -> Option<Vec<u8>> {
+    let plain = |shift: u64| {
+        let mut d = (dir.len() as u32).to_le_bytes().to_vec();
+        let put = |d: &mut Vec<u8>, c: &Chunk| {
+            d.extend_from_slice(&(c.at + shift).to_le_bytes());
+            d.extend_from_slice(&c.len.to_le_bytes());
+            d.extend_from_slice(&c.hash.to_le_bytes());
+        };
+        for p in dir {
+            [p.coll, p.rows as u32, p.fields.len() as u32].iter().for_each(|x| d.extend_from_slice(&x.to_le_bytes()));
+            d.push(p.whole as u8);
+            put(&mut d, &p.places);
+            for f in &p.fields {
+                d.extend_from_slice(&(f.path.len() as u32).to_le_bytes());
+                d.extend_from_slice(&[f.kind, f.arrays as u8]);
+                put(&mut d, &f.at);
+                d.extend_from_slice(&f.path);
+            }
+        }
+        d
+    };
+    // room for the directory in whole blocks
+    let start = (HEAD + plain(0).len() + 1024).next_multiple_of(4096);
+    let d = plain(start as u64);
+    let mut z = vec![];
+    compress(ZSTD, &d, &mut z);
+    if HEAD + z.len() > start {
+        return None;
+    }
+    let mut o = MAGIC.to_vec();
+    [seq, used, chain].iter().chain(hash_key(None)).for_each(|x| o.extend_from_slice(&x.to_le_bytes()));
+    [d.len() as u32, z.len() as u32].iter().for_each(|x| o.extend_from_slice(&x.to_le_bytes()));
+    let sum = hash_bytes(8, &o);
+    o.extend_from_slice(&sum.to_le_bytes());
+    o.extend_from_slice(&hash_bytes(9, &z).to_le_bytes());
+    o.extend_from_slice(&z);
+    o.resize(start, 0);
+    Some(o)
 }
