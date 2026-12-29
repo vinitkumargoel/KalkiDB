@@ -641,7 +641,7 @@ impl Store {
             if let Some(o) = c.list.len().checked_sub(8).and_then(|k| ids.off(c.list[k])) {
                 log.soon(o);
             }
-            let doc = off.map(|o| log.rec(o).data);
+            let doc = off.map(|o| d.at(log, rid, o));
             for col in self.cols.iter_mut().filter(|c| i < c.rows) {
                 col.put(i, doc);
             }
@@ -690,7 +690,7 @@ impl Store {
                 if let Some(&o) = offs[..k].get(j + 8).filter(|o| **o != 0) {
                     log.near(o, 4);
                 }
-                let doc = (o != 0).then(|| log.rec(o).data);
+                let doc = (o != 0).then(|| d.at(log, ids.at((from + j) as i64), o));
                 if let Some(d) = doc
                     && !flat.is_empty()
                 {

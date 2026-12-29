@@ -15,7 +15,7 @@ use crate::ids::Ids;
 use crate::index::*;
 use crate::spec::Kind;
 use crate::lock::{Lock, Reading, Writing};
-use crate::log::{DEL, Edit, LEAST, LOCAL, Log, NOTE, PATCH, PUT, Place, RESTORE, rec_size, splice};
+use crate::log::{DEL, Edit, LEAST, LOCAL, Log, NOTE, PATCH, PUT, Patched, Place, RESTORE, rec_size, splice};
 use crate::mvcc::{Extra, HISTORY_READ, WAIT, id_key_of, kept_before, only_id, unique_key};
 use crate::oplog;
 use crate::rebuild;
@@ -154,6 +154,8 @@ pub struct Data {
     pub ids: Ids,
     /// Records with small changes since they were last written whole, and where the log has these. See log/patch.rs.
     pub patched: HashMap<u32, u64>,
+    /// Those of them that have changed their size, or that may not change in the log: the documents as they are now.
+    grown: HashMap<u32, Vec<u8>>,
     pub idx: Vec<Index>,
     /// Size of all documents.
     pub bytes: u64,
@@ -803,14 +805,18 @@ impl Db {
             let mut d = c.write();
             (d.ids, d.bytes, _) = seen.remove(&id).unwrap_or_default();
             d.patched = patches.remove(&id).unwrap_or_default();
-            let mut grown = 0;
+            let (mut grown, mut docs) = (0, HashMap::new());
             for (rid, p) in &d.patched {
                 let Some(more) = log.patch_again(d.ids.off(*rid).unwrap(), *p)? else {
                     return Err(io::Error::other(format!("a change to a document of {ns} does not fit the document. {RESTORE}")));
                 };
-                grown += more;
+                if let Some(doc) = more {
+                    grown += doc.len() as i64 - log.rec(d.ids.off(*rid).unwrap()).data.len() as i64;
+                    log.holds_more(doc.capacity() as i64);
+                    docs.insert(*rid, doc);
+                }
             }
-            d.bytes = d.bytes.wrapping_add_signed(grown);
+            (d.bytes, d.grown) = (d.bytes.wrapping_add_signed(grown), docs);
             drop(d);
             defs.push((c.clone(), v));
             cat.colls.insert(ns, c);
@@ -1469,7 +1475,19 @@ impl Data {
         if self.patched.is_empty() { self.ids.off(rid) } else { self.patched.get(&rid).copied().or_else(|| self.ids.off(rid)) }
     }
     pub fn doc<'a>(&self, log: &'a Log, rid: u32) -> Option<&'a [u8]> {
-        self.ids.off(rid).map(|o| log.rec(o).data)
+        self.ids.off(rid).map(|o| self.at(log, rid, o))
+    }
+    /// The same for whoever knows already where it was written.
+    #[inline]
+    pub fn at<'a>(&self, log: &'a Log, rid: u32, off: u64) -> &'a [u8] {
+        if self.grown.is_empty() {
+            return log.rec(off).data;
+        }
+        match self.grown.get(&rid) {
+            // SAFETY: as in Log::rec(), whoever reads a document holds the lock of its collection, and is done with it when it changes it.
+            Some(d) => unsafe { std::slice::from_raw_parts(d.as_ptr(), d.len()) },
+            None => log.rec(off).data,
+        }
     }
     /// The usual size of a document here.
     pub fn usual(&self) -> usize {

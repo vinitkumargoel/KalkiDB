@@ -56,9 +56,9 @@ mod salvage;
 mod shrink;
 pub mod splice;
 pub use packed::{held, let_go};
-pub use patch::LEAST;
+pub use patch::{LEAST, Patched};
 pub use splice::Edit;
-use patch::{MOVED, PATCHED, Patches};
+use patch::{PATCHED, Patches};
 use packed::{PACKED, Packs};
 pub use memory::{Asked, ask, fetch, in_memory, miss, missed, paced};
 use memory::*;
@@ -732,8 +732,7 @@ impl Log {
         // SAFETY: inside the file.
         let h = unsafe { std::slice::from_raw_parts(self.addr(slot as u64 * SEG + pos), RHDR) };
         let a = rd32(h);
-        // (what looks like a document elsewhere is one only if rec() finds it there: a damaged file may say so, too)
-        let size = if a & MOVED != 0 { self.rec(slot as u64 * SEG + pos).size } else { rec_size((a & 0xFFF_FFFF) as usize) };
+        let size = rec_size((a & 0xFFF_FFFF) as usize);
         if a == 0 || pos + size > len || a >> 28 & OP != 0 && (a & 0xFFF_FFFF) < 4 {
             return None;
         }
@@ -808,11 +807,6 @@ impl Log {
             let p = self.addr(off);
             let h = std::slice::from_raw_parts(p, RHDR);
             let a = rd32(h);
-            if a & MOVED != 0
-                && let Some(r) = self.rec_elsewhere(off)
-            {
-                return r;
-            }
             let n = (a & 0xFFF_FFFF) as usize;
             self.need(off + RHDR as u64, n as u64);
             let (mut data, mut tail) = (std::slice::from_raw_parts(p.add(RHDR), n), &[][..]);
@@ -821,15 +815,6 @@ impl Log {
             }
             Rec { kind: a >> 28 & 3, coll: rd32(&h[4..]), rid: rd32(&h[8..]), data, size: rec_size(n), tail, part: a >> 28 & PART != 0 }
         }
-    }
-    /// rec() for a document that has changed its size, see patch.rs. None: it only looks like one, in a damaged file.
-    #[cold]
-    #[inline(never)]
-    fn rec_elsewhere(&self, off: u64) -> Option<Rec<'_>> {
-        let data = self.moved(off)?;
-        let h = self.bytes((off / SEG) as usize, off % SEG, off % SEG + RHDR as u64);
-        let a = rd32(h);
-        Some(Rec { kind: a >> 28 & 3, coll: rd32(&h[4..]), rid: rd32(&h[8..]), data, size: rec_size((a & (MOVED - 1)) as usize), tail: &[], part: a >> 28 & PART != 0 })
     }
     /// Unpacks what is needed of a compressed segment. If that happens, commands should look first and wait without a lock, from now on.
     #[inline(always)]

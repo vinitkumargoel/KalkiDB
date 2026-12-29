@@ -39,7 +39,15 @@ impl Db {
                 asked.ask(&self.log, off);
                 self.log.dead(off);
             }
-            d.patched.iter().for_each(|(rid, p)| _ = d.ids.off(*rid).map(|off| self.log.unpatch(off, *p)));
+            for (rid, p) in &d.patched {
+                match d.grown.get(rid) {
+                    Some(x) => {
+                        self.log.holds_more(-(x.capacity() as i64));
+                        self.log.dead(*p);
+                    }
+                    None => _ = d.ids.off(*rid).map(|off| self.log.unpatch(off, *p)),
+                }
+            }
             self.unsave(&c);
         }
         if self.behind.load(Acquire) {
@@ -130,12 +138,11 @@ impl Db {
             if !self.log.intact(off) {
                 continue; // the copy would pass for intact
             }
-            let to = self.log.keep(PUT, c.id, rid, self.log.rec(off).data)?;
+            let to = self.log.keep(PUT, c.id, rid, d.at(&self.log, rid, off))?;
             d.ids.moved(rid, to);
             d.moved += 1;
-            d.patched.remove(&rid);
             self.log.dead(off);
-            self.log.unpatch(off, p);
+            d.unpatch(&self.log, rid, off, false);
             drop(d);
             c.give_way();
         }
@@ -302,14 +309,12 @@ impl Db {
                 if (live || patch || !matches!(r.kind, PUT | PATCH) || r.data.len() < 5) && !self.log.intact(off) {
                     bad.get_or_insert(off);
                 } else if live {
-                    let to = self.log.keep(PUT, coll, r.rid, r.data)?;
+                    let to = self.log.keep(PUT, coll, r.rid, d.at(&self.log, r.rid, off))?;
                     d.ids.moved(r.rid, to);
                     d.moved += 1;
                     self.log.dead(off);
                     // the copy has its small changes in it
-                    if let Some(p) = d.patched.remove(&r.rid) {
-                        self.log.unpatch(off, p);
-                    }
+                    d.unpatch(&self.log, r.rid, off, false);
                 } else if patch {
                     let to = self.log.keep_patch(coll, r.rid, r.data)?;
                     d.patched.insert(r.rid, to);

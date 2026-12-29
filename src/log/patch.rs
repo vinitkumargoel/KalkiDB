@@ -9,9 +9,8 @@
 //! for each place it is made in. How many pages there may be is limited: beyond that documents are written whole, as they
 //! are when a patch would get so large that this is less work in all.
 //!
-//! A document that changes its size can't stay where it is. It gets memory of its own then, with some room behind it, and the
-//! beginning of its record in the map says where that is ([MOVED]), which rec() follows. So its place in the log stays its name for
-//! everybody else. There is a limit for this memory, too.
+//! A document that changes its size can't stay where it is. Its collection keeps it in memory of its own then, with some room behind
+//! it (`Data::grown`). Its place in the log stays its name for everybody else. There is a limit for this memory, too.
 //!
 //! A patch: u32 checksum of the base, u32 length of its document, u32 number of ranges; for each range u32 position in the
 //! base, u32 bytes that are taken out there, u32 bytes that come in; then all bytes that come in.
@@ -31,48 +30,6 @@ const HEAD: usize = 12;
 /// Ranges with no more than this between them become one.
 const NEAR: u32 = 12;
 
-/// A bit in the length of a record that is far beyond a segment: the document is elsewhere in memory. Never in a file.
-pub(super) const MOVED: u32 = 1 << 27;
-/// So much of a record in the map is written over then: its head, and where the document is, how long it is, and a check of both.
-const TOP: usize = RHDR + 24;
-
-/// What a damaged file can't have by chance.
-fn secret() -> u64 {
-    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *S.get_or_init(|| {
-        let mut b = [0; 8];
-        sys::random(&mut b);
-        u64::from_le_bytes(b)
-    })
-}
-/// The document that a record with [MOVED] leads to. None: it doesn't, the file is damaged.
-/// # Safety
-/// So many bytes as TOP can be read there, and whoever uses the document holds the lock of its collection.
-pub(super) unsafe fn elsewhere<'a>(p: *const u8) -> Option<&'a [u8]> {
-    // SAFETY: the caller sees to it, and only head() writes what passes the check.
-    unsafe {
-        let b = std::slice::from_raw_parts(p.add(RHDR), TOP - RHDR);
-        let (at, n) = (rd64(b), rd64(&b[8..]));
-        (rd64(&b[16..]) == (at ^ n.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ secret()).then(|| std::slice::from_raw_parts(at as *const u8, n as usize))
-    }
-}
-/// The beginning of a record whose document is elsewhere now.
-fn head(was: &[u8; TOP], doc: &[u8]) -> [u8; TOP] {
-    let mut h = *was;
-    let (at, n) = (doc.as_ptr() as u64, doc.len() as u64);
-    h[..4].copy_from_slice(&(rd32(was) | MOVED).to_le_bytes());
-    h[RHDR..RHDR + 8].copy_from_slice(&at.to_le_bytes());
-    h[RHDR + 8..RHDR + 16].copy_from_slice(&n.to_le_bytes());
-    h[RHDR + 16..].copy_from_slice(&((at ^ n.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ secret()).to_le_bytes());
-    h
-}
-/// A document that has changed its size.
-struct Grown {
-    /// What the record began with.
-    was: [u8; TOP],
-    doc: Vec<u8>,
-}
-
 /// What is changed in a slot.
 #[derive(Default)]
 pub(super) struct Own {
@@ -80,8 +37,6 @@ pub(super) struct Own {
     pages: HashMap<u32, u32>,
     /// The new bytes of all patches, by their places in the slot.
     ranges: BTreeMap<u32, Box<[u8]>>,
-    /// The documents that have memory of their own, by the places of their records.
-    grown: HashMap<u32, Grown>,
 }
 impl Own {
     fn put(&mut self, doc: u64, p: &Patch) {
@@ -102,8 +57,6 @@ pub(super) struct Patches {
     /// The same for the bytes of documents with memory of their own.
     held: AtomicU64,
     room: u64,
-    /// Memory of such documents that somebody may still be reading.
-    old: Mutex<Vec<Vec<u8>>>,
 }
 impl Patches {
     pub(super) fn new() -> Patches {
@@ -112,7 +65,6 @@ impl Patches {
             most: if cfg!(feature = "tiny-segments") { 100 } else { (crate::work::machine() / 32 / PAGE).max(1024) },
             held: AtomicU64::new(0),
             room: if cfg!(feature = "tiny-segments") { 2 << 20 } else { (crate::work::machine() / 8).max(16 << 20) },
-            old: Mutex::default(),
         }
     }
     /// Are there patched documents in the slot, or have there been?
@@ -137,7 +89,6 @@ impl Patches {
         if let Some(p) = self.slots.lock().unwrap().remove(&slot) {
             self.some.fetch_sub(1, Release);
             self.used.fetch_sub(p.pages.len() as u64, Relaxed);
-            self.held.fetch_sub(p.grown.values().map(|g| g.doc.capacity() as u64).sum(), Relaxed);
         }
     }
     /// Puts the changes over a part of a slot as the file has it.
@@ -217,10 +168,6 @@ impl<'a> Patch<'a> {
         self.ranges.iter().filter(|r| !r.2.is_empty()).flat_map(|(at, _, b)| ((doc + *at as u64) / PAGE) as u32..=((doc + *at as u64 + b.len() as u64 - 1) / PAGE) as u32).collect()
     }
 }
-/// The pages of the slot that hold the beginning of a record.
-fn top_pages(rec: u64) -> BTreeSet<u32> {
-    ((rec / PAGE) as u32..=((rec + TOP as u64 - 1) / PAGE) as u32).collect()
-}
 /// The payload that says all of the earlier one and the edits, which are in order and apart. `doc`: the document so far, `len`: how
 /// long the base is.
 fn merged(sum: u32, len: usize, doc: &[u8], was: Option<&Patch>, edits: &[Edit]) -> Vec<u8> {
@@ -261,39 +208,52 @@ fn merged(sum: u32, len: usize, doc: &[u8], was: Option<&Patch>, edits: &[Edit])
     o
 }
 
+/// Where a patch is, and the document that it belongs to.
+#[derive(Clone, Copy)]
+pub enum Patched {
+    /// The document has been changed in its place.
+    Here(u64),
+    /// Whoever asked has to keep the new document, and then to let go of the earlier patch.
+    Elsewhere(u64),
+}
+
 impl Log {
-    /// Changes a few bytes of the document at `off`, whose latest patch is at `was`. `edits` are in order and apart, and the
-    /// document's collection is locked. Returns where the new patch is. None: nothing was done, and the document has to be written whole.
-    pub fn patch(&self, coll: u32, rid: u32, off: u64, was: Option<u64>, edits: &[Edit]) -> Res<Option<u64>> {
+    /// The payload of the next patch of the document at `off`, which is `now` so far. None: it is better written whole.
+    fn next_patch(&self, off: u64, was: Option<u64>, now: &[u8], edits: &[Edit]) -> Option<Vec<u8>> {
+        if now.len() < LEAST || self.format((off / SEG) as usize) < FORMAT {
+            return None;
+        }
+        let was = match was {
+            None => None,
+            Some(p) => Some(Patch::read(self.rec(p).data)?),
+        };
+        let new = merged(self.sum(off), self.rec(off).data.len(), now, was.as_ref(), edits);
+        // Each patch repeats those before it. A document gets written whole once that costs as much as it saves.
+        let (n, one, len) = (new.len() as u64, edits.iter().map(|e| 12 + e.new.len() as u64).sum::<u64>(), now.len() as u64);
+        (n * 4 <= len && (was.is_none() || n * n <= 2 * one * len)).then_some(new)
+    }
+    /// Makes edits to the document at `off`, whose latest patch is at `was`, and which is `now` so far: elsewhere than in the log if
+    /// `moved`. The edits are in order and apart, and the document's collection is locked. None: nothing was done, and the document has to be
+    /// written whole.
+    #[allow(clippy::too_many_arguments)]
+    pub fn patch(&self, coll: u32, rid: u32, off: u64, was: Option<u64>, now: &[u8], moved: bool, edits: &[Edit]) -> Res<Option<Patched>> {
         let (slot, doc) = ((off / SEG) as usize, off % SEG + RHDR as u64);
         let base = self.rec(off);
-        if sys::DIRECT || base.data.len() < LEAST || self.format(slot) < FORMAT || !base.tail.is_empty() {
+        if sys::DIRECT || !base.tail.is_empty() {
             return Ok(None);
         }
-        let old = match was {
-            None => None,
-            Some(p) => match Patch::read(self.rec(p).data) {
-                None => return Ok(None),
-                p => p,
-            },
-        };
-        let (pos, len) = ((off % SEG) as u32, self.length(off));
-        let new = merged(self.sum(off), len, base.data, old.as_ref(), edits);
-        // Each patch repeats those before it. A document gets written whole once that costs as much as it saves.
-        let (n, one) = (new.len() as u64, edits.iter().map(|e| 12 + e.new.len() as u64).sum::<u64>());
-        if n * 4 > base.data.len() as u64 || old.is_some() && n * n > 2 * one * base.data.len() as u64 {
-            return Ok(None);
-        }
+        let Some(new) = self.next_patch(off, was, now, edits) else { return Ok(None) };
         let this = Patch::read(&new).unwrap();
-        // (once it has memory of its own it stays there, until it is written whole)
-        let was_moved = self.moved(off).is_some();
-        let moves = was_moved || !this.level();
-        let had_pages = if was_moved { top_pages(pos as u64) } else { old.as_ref().map(|p| p.pages(doc)).unwrap_or_default() };
-        let now = if moves { top_pages(pos as u64) } else { this.pages(doc) };
-        if moves && !was_moved && self.patches.held.load(Relaxed) + base.data.len() as u64 > self.patches.room {
-            return Ok(None);
+        if moved || !this.level() {
+            if !moved && !self.has_room(now.len()) {
+                return Ok(None);
+            }
+            let at = self.put_patch(&mut self.tail.lock().unwrap(), &New { kind: PATCH, coll, rid, data: &new, op: None })?;
+            return Ok(Some(Patched::Elsewhere(at.off)));
         }
-        let more = now.difference(&had_pages).count() as u64;
+        let old = was.and_then(|p| Patch::read(self.rec(p).data));
+        let (pages, had) = (this.pages(doc), old.as_ref().map(|p| p.pages(doc)).unwrap_or_default());
+        let more = pages.difference(&had).count() as u64;
         if more > 0 && self.patches.used.load(Relaxed) + more > self.patches.most {
             return Ok(None);
         }
@@ -318,48 +278,44 @@ impl Log {
                 return Ok(None);
             }
         }
-        if !t.patched {
-            if self.tight() {
-                return Err(sys::disk_full().into());
-            }
-            t.patching = true;
-            self.roll(&mut t)?;
-        }
-        let rec = New { kind: PATCH, coll, rid, data: &new, op: None };
-        let sum = rec.sum();
-        t.patching = true; // should it begin another segment
-        let at = self.append(&mut t, &rec, sum, false);
-        t.patching = true;
+        let at = self.put_patch(&mut t, &New { kind: PATCH, coll, rid, data: &new, op: None });
         drop(t);
         let own = slots.entry(slot).or_default();
         if !there {
             self.patches.some.fetch_add(1, Release);
         }
         let at = at?.off;
-        self.patches.take_pages(own, now.difference(&had_pages));
-        if !was_moved {
-            old.iter().for_each(|o| own.take(doc, o));
+        self.patches.take_pages(own, pages.difference(&had));
+        old.iter().for_each(|o| own.take(doc, o));
+        own.put(doc, &this);
+        self.show_new(slots, slot, packed, &this.places(doc));
+        if let Some(p) = was {
+            self.dead(p);
         }
-        if moves {
-            let g = own.grown.entry(pos).or_insert_with(|| Grown { was: self.top(off), doc: vec![] });
-            let had = g.doc.capacity();
-            if !was_moved || (g.doc.len() as i64 + edits.iter().map(Edit::grows).sum::<i64>()) as usize > had {
-                let mut d = Vec::with_capacity(base.data.len() + base.data.len() / 16 + new.len());
-                d.extend_from_slice(base.data);
-                self.let_go(std::mem::replace(&mut g.doc, d));
+        Ok(Some(Patched::Here(at)))
+    }
+    /// Appends a patch, in a segment that may have some.
+    fn put_patch(&self, t: &mut Tail, new: &New) -> Res<Place> {
+        if !t.patched {
+            if self.tight() {
+                return Err(sys::disk_full().into());
             }
-            splice::apply(&mut g.doc, edits);
-            self.patches.held.fetch_add(g.doc.capacity() as u64, Relaxed);
-            self.patches.held.fetch_sub(had as u64, Relaxed);
-            let top = head(&g.was, &g.doc);
-            own.ranges.insert(pos, top.into());
-            self.give_up_pages(slot, own, had_pages.difference(&now));
-            self.show_new(slots, slot, packed, &[(pos as u64, &top)]);
-        } else {
-            own.put(doc, &this);
-            self.show_new(slots, slot, packed, &this.places(doc));
+            t.patching = true;
+            self.roll(t)?;
         }
-        Ok(Some(at))
+        let sum = new.sum();
+        t.patching = true; // should it begin another segment
+        let at = self.append(t, new, sum, false);
+        t.patching = true;
+        at
+    }
+    /// Is there room in memory for one more document of this size that has changed its size?
+    fn has_room(&self, n: usize) -> bool {
+        self.patches.held.load(Relaxed) + n as u64 <= self.patches.room
+    }
+    /// A collection keeps so many bytes more, or less, of documents that have changed their size.
+    pub fn holds_more(&self, n: i64) {
+        self.patches.held.fetch_add(n as u64, Relaxed);
     }
     /// keep() for a patch that is still in use.
     pub fn keep_patch(&self, coll: u32, rid: u32, data: &[u8]) -> Res<u64> {
@@ -372,12 +328,15 @@ impl Log {
         }
         self.append(&mut t, &new, sum, true).map(|p| p.off)
     }
-    /// After a start: brings a document up to its latest patch, and returns by how much that makes it longer. None: the patch belongs
-    /// to another one.
-    pub fn patch_again(&self, off: u64, patch: u64) -> io::Result<Option<i64>> {
+    /// After a start: brings a document up to its latest patch, or returns the document if it is not in its place any more. None: the
+    /// patch belongs to another one.
+    pub fn patch_again(&self, off: u64, patch: u64) -> io::Result<Option<Option<Vec<u8>>>> {
         let (slot, base) = ((off / SEG) as usize, self.rec(off));
         let this = Patch::read(self.rec(patch).data).filter(|p| (p.sum, p.len as usize) == (self.sum(off), base.data.len()));
         let Some(this) = this else { return Ok(None) };
+        if !this.level() {
+            return Ok(Some(this.over(base.data, this.sum)));
+        }
         let (packed, doc) = (self.packs.is_packed(slot), off % SEG + RHDR as u64);
         let mut slots = self.patches.slots.lock().unwrap();
         if !slots.contains_key(&slot) {
@@ -389,23 +348,12 @@ impl Log {
             self.patches.some.fetch_add(1, Release);
         }
         let own = slots.entry(slot).or_default();
-        if this.level() {
-            self.patches.take_pages(own, this.pages(doc).iter());
-            own.put(doc, &this);
-            self.show_new(slots, slot, packed, &this.places(doc));
-        } else {
-            let pos = (off % SEG) as u32;
-            let g = Grown { was: self.top(off), doc: this.over(base.data, this.sum).unwrap() };
-            let top = head(&g.was, &g.doc);
-            self.patches.take_pages(own, top_pages(pos as u64).iter());
-            self.patches.held.fetch_add(g.doc.capacity() as u64, Relaxed);
-            own.ranges.insert(pos, top.into());
-            own.grown.insert(pos, g);
-            self.show_new(slots, slot, packed, &[(pos as u64, &top)]);
-        }
-        Ok(Some(this.grows()))
+        self.patches.take_pages(own, this.pages(doc).iter());
+        own.put(doc, &this);
+        self.show_new(slots, slot, packed, &this.places(doc));
+        Ok(Some(None))
     }
-    /// The document at `off` is no longer in use, and with it the patch. Its pages go back to showing the file.
+    /// The document at `off` is no longer in use in its place, and with it the patch. Its pages go back to showing the file.
     pub fn unpatch(&self, off: u64, patch: u64) {
         self.dead(patch);
         let slot = (off / SEG) as usize;
@@ -413,25 +361,8 @@ impl Log {
         let Some(this) = Patch::read(self.rec(patch).data) else { return };
         let mut slots = self.patches.slots.lock().unwrap();
         let Some(own) = slots.get_mut(&slot) else { return };
-        let pos = (off % SEG) as u32;
-        let Some(g) = own.grown.remove(&pos) else {
-            own.take(doc, &this);
-            self.give_up_pages(slot, own, this.pages(doc).iter());
-            return;
-        };
-        // whoever comes by the record must not follow it to memory that is gone
-        own.ranges.remove(&pos);
-        let packed = self.packs.is_packed(slot);
-        if !packed {
-            self.write_over(slot, &[(pos as u64, &g.was)]);
-        }
-        self.give_up_pages(slot, own, top_pages(pos as u64).iter());
-        drop(slots);
-        if packed {
-            self.packs.again(slot, [(pos as u64, &g.was[..])].into_iter());
-        }
-        self.patches.held.fetch_sub(g.doc.capacity() as u64, Relaxed);
-        self.let_go(g.doc);
+        own.take(doc, &this);
+        self.give_up_pages(slot, own, this.pages(doc).iter());
     }
     /// Pages of the slot that one patched document less has changes in.
     fn give_up_pages<'p>(&self, slot: usize, own: &mut Own, pages: impl Iterator<Item = &'p u32>) {
@@ -450,36 +381,6 @@ impl Log {
                 }
             }
         }
-    }
-    /// Frees the memory of a document that has moved. Whoever goes through the log without the lock of a collection may still be at it.
-    fn let_go(&self, d: Vec<u8>) {
-        if d.capacity() == 0 {
-            return;
-        }
-        let mut old = self.patches.old.lock().unwrap();
-        old.push(d);
-        if self.reading.try_write().is_ok() {
-            old.clear();
-        }
-    }
-    /// What the record at `off` begins with in the map.
-    fn top(&self, off: u64) -> [u8; TOP] {
-        self.bytes((off / SEG) as usize, off % SEG, off % SEG + TOP as u64).try_into().unwrap()
-    }
-    /// How long the document is that the record at `off` was written with.
-    fn length(&self, off: u64) -> usize {
-        (rd32(self.bytes((off / SEG) as usize, off % SEG, off % SEG + 4)) & (MOVED - 1)) as usize
-    }
-    /// The document of the record at `off`, if it has memory of its own.
-    pub(super) fn moved(&self, off: u64) -> Option<&[u8]> {
-        let (slot, pos) = ((off / SEG) as usize, off % SEG);
-        // (a damaged file may say anything)
-        if self.patches.held.load(Relaxed) == 0 || pos + TOP as u64 > self.segs[slot].used.load(Acquire) as u64 {
-            return None;
-        }
-        // SAFETY: that much of the segment is there.
-        let of = |off| unsafe { elsewhere(self.addr(off)) };
-        (rd32(self.bytes(slot, pos, pos + TOP as u64)) & MOVED != 0).then(|| of(off)).flatten()
     }
     /// The document at `off` with its latest patch, for a log that has not been opened for use. None: the patch belongs to another one.
     pub fn patched(&self, off: u64, patch: u64) -> Option<Vec<u8>> {

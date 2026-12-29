@@ -22,7 +22,7 @@ impl Data {
             }
             let Some(off) = self.ids.off(rid) else { continue };
             asked.ask(log, off);
-            let k = ix.keys(log.rec(off).data)?;
+            let k = ix.keys(self.at(log, rid, off))?;
             ix.note(&k);
             for key in &k.v {
                 buf.resize(buf.len().div_ceil(4) * 4, 0);
