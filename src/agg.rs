@@ -1535,8 +1535,10 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
 /// A $group that reads the documents while its columns are still being made.
 struct Soon {
     wish: Option<crate::cols::Wish>,
-    /// Documents and keys that were read before it, and how many documents there are.
+    /// Documents and keys that were read before it, and how many documents there are, or keys where it goes by an index.
     read: (u64, u64, u64),
+    /// Begins again from the start, with the same plan. Only for one that goes by an index.
+    start: Option<Cursor>,
     /// It has been done with the columns.
     came: bool,
 }
@@ -1544,8 +1546,14 @@ impl Soon {
     /// Call when by_columns() could do nothing.
     fn new(cu: &Cursor, pipe: &Pipe, run: &mut Run) -> Res<Soon> {
         let wish = run.wish.take().filter(|_| !cu.done && matches!(pipe.ops.first(), Some(Op { w: Work::Groups(_), .. })));
-        let n = if wish.is_some() { cu.places(run)? } else { None };
-        Ok(Soon { wish: wish.filter(|_| n.is_some()), read: (run.docs, run.keys, n.unwrap_or(0) as u64), came: false })
+        let (docs, keys) = (run.docs, run.keys);
+        let (mut n, mut start) = (if wish.is_some() { cu.places(run)?.map(|n| n as u64) } else { None }, None);
+        // by_columns() has seen to it that the order does not matter
+        if wish.is_some() && n.is_none() {
+            n = cu.span(run)?;
+            start = n.map(|_| cu.anew());
+        }
+        Ok(Soon { wish: wish.filter(|_| n.is_some()), read: (docs, keys, n.unwrap_or(0)), start, came: false })
     }
     #[inline]
     fn rings(&self) -> bool {
@@ -1554,8 +1562,9 @@ impl Soon {
     /// Tries it with the columns, if they are there now. False: go on as before, nothing has happened.
     fn come(&mut self, cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<bool> {
         let (docs, keys, all) = self.read;
-        let Some(mut wish) = self.wish.take().filter(|_| !cu.done && crate::cols::early(env.run.docs - docs, all)) else { return Ok(false) };
-        wish.wait(env.run.docs - docs, all, env.run)?;
+        let done = if self.start.is_some() { env.run.keys - keys } else { env.run.docs - docs };
+        let Some(mut wish) = self.wish.take().filter(|_| !cu.done && crate::cols::early(done, all)) else { return Ok(false) };
+        wish.wait(done, all, env.run)?;
         if !wish.came(&*cu.c.look()?) {
             self.wish = Some(wish);
             return Ok(false);
@@ -1568,7 +1577,7 @@ impl Soon {
         if env.run.on_disk && !crate::router::on() {
             pipe.may_spill();
         }
-        let mut other = cu.again();
+        let mut other = self.start.take().unwrap_or_else(|| cu.again());
         (env.run.docs, env.run.keys) = (docs, keys);
         by_columns(&mut other, pipe, env)?;
         env.run.wish = None;

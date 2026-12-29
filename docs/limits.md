@@ -10,7 +10,7 @@ What to know before you move an application over. [compatibility.md](compatibili
   move all the time too. Neither loses data: try again when there is less to do.
 - **Replica sets** work (`--replSet`, with `--keyFile` when users sign in), but a MongoDB server cannot be a member of one.
   [replication.md](replication.md) lists where they differ. After a failover, a snapshot session may be refused as too old,
-  which MongoDB would go on with.
+  which MongoDB would go on with. [What each failure does](high-availability.md)
 
 ## Data and memory
 

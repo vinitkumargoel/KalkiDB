@@ -29,6 +29,10 @@ const LIFE: Duration = Duration::from_secs(3600);
 /// Size at which a transaction's oplog entry ends and another begins.
 const ENTRY: usize = 15 << 20;
 
+/// Bytes that Sessions::export() writes for a statement, and how many of these one record of the log takes.
+const ROW: usize = 72;
+const ROWS: usize = 10_000;
+
 /// Session id and hash of its user.
 pub type Key = [u8; 48];
 /// A statement of a retryable write that has been carried out.
@@ -132,6 +136,14 @@ pub struct Sessions {
     pub promises: crate::prepare::Promises,
     swept: AtomicU64,
 }
+/// Cuts what Sessions::export() wrote into pieces that each fit into a record. In one piece, a million statements that clients may
+/// still repeat were more than a data file holds, and no member could make its first copy.
+pub fn in_parts(d: &[u8]) -> Vec<Vec<u8>> {
+    let all = get(d, b"sessions").and_then(|s| s.v.get(5..)).unwrap_or(&[]);
+    // (at least one: the first record's segment is what notes where the copy began)
+    let first = all.is_empty().then_some(all);
+    first.into_iter().chain(all.chunks(ROW * ROWS)).map(|c| oplog::doc(|d| d.bin("sessions", 0, c))).collect()
+}
 impl Sessions {
     fn part(&self, k: &Key) -> &Mutex<HashMap<Key, Shared>> {
         &self.parts[(k[0] ^ k[7]) as usize % 16]
@@ -190,7 +202,7 @@ impl Sessions {
     }
     /// Reads back what export() wrote.
     pub fn take_in(&self, d: &[u8]) {
-        for r in get(d, b"sessions").and_then(|s| s.v.get(5..)).unwrap_or(&[]).chunks_exact(72) {
+        for r in get(d, b"sessions").and_then(|s| s.v.get(5..)).unwrap_or(&[]).chunks_exact(ROW) {
             let st = self.get(r.first_chunk().unwrap());
             let mut st = st.lock().unwrap();
             let num = rd64(&r[48..]) as i64;
@@ -869,5 +881,20 @@ mod tests {
             let Kind::Writes(v) = &k else { panic!() };
             assert!(v.list.len() == N as usize && v.list.len() - v.sorted as usize <= 72, "{} of {} in order", v.sorted, v.list.len());
         }
+    }
+    #[test]
+    fn sessions_with_many_statements_come_in_parts() {
+        let from = Sessions::default();
+        let n = ROWS as i32 * 2 + 7;
+        let (a, b) = ([1u8; 48], [2u8; 48]);
+        from.get(&a).lock().unwrap().kind = Kind::Committed(9);
+        (0..n).for_each(|stmt| from.get(&b).lock().unwrap().kind.add(Done { stmt, ts: stmt as u64 + 1, flags: 0 }));
+        let parts = in_parts(&from.export());
+        assert!(parts.len() == 3 && parts.iter().all(|p| p.len() < 1 << 20));
+        let to = Sessions::default();
+        parts.iter().for_each(|p| to.take_in(p));
+        assert!(matches!(to.get(&a).lock().unwrap().kind, Kind::Committed(9)));
+        assert!((0..n).all(|i| to.get(&b).lock().unwrap().kind.find(i).is_some_and(|d| d.ts == i as u64 + 1)));
+        assert_eq!(in_parts(&Sessions::default().export()).len(), 1);
     }
 }

@@ -29,6 +29,10 @@ use windows_sys::Win32::System::Threading::*;
 pub type Sock = usize;
 /// The log writes into the maps of its files. See log.rs.
 pub const DIRECT: bool = true;
+/// Can data files be compressed?
+pub const COMPRESSES: bool = false;
+/// Is a block of a file written where it was before?
+pub const IN_PLACE: bool = true;
 /// Files grow in steps of this size, because maps begin at multiples of it only.
 pub const GRAIN: u64 = 64 << 10;
 /// The length to give a file that has so many bytes, with zeros at the end: one that maps well.
@@ -1023,6 +1027,12 @@ pub fn random(b: &mut [u8]) -> bool {
     use windows_sys::Win32::Security::Cryptography::*;
     // SAFETY: fills b.
     unsafe { BCryptGenRandom(null_mut(), b.as_mut_ptr(), b.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0 }
+}
+/// Would end every connection. Windows has no list of them to go by, so here clients wait until their own time is up, or this process ends.
+pub fn cut_all(_doors: bool) {}
+/// Ends the process without another look at anything.
+pub fn end_now() -> ! {
+    std::process::abort()
 }
 
 #[cfg(test)]

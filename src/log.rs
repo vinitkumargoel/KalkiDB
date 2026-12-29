@@ -56,7 +56,7 @@ mod shrink;
 mod strips;
 pub use packed::{held, let_go};
 use packed::{PACKED, Packs};
-pub use memory::{Asked, ask, fetch, in_memory, miss, missed, paced};
+pub use memory::{Asked, ago, ask, fetch, in_memory, millis, miss, missed, paced};
 use memory::*;
 pub use recover::{readable, settle};
 use recover::*;
@@ -72,6 +72,11 @@ const FEWEST: usize = SLOTS / 32;
 const SHDR: u64 = 64;
 const RHDR: usize = 16;
 pub const RESTORE: &str = "Restore a backup, or save what can be read with --repairTo <new directory>";
+/// Did the files not open because some are damaged or missing? Then other members may help. Everything else, such as a full disk, another
+/// server in the same directory or a newer format, is no fault of the data.
+pub fn is_damage(e: &io::Error) -> bool {
+    e.to_string().contains(RESTORE)
+}
 /// It begins with letters of the name that KalkiDB had first, because that is how all existing data files begin.
 const MAGIC: &[u8; 8] = b"SPDBSEG2";
 /// Up to format 1.
@@ -85,7 +90,7 @@ const FORMAT: u8 = 2;
 /// the data again.
 const FEATURES: u32 = PACKED;
 /// The window grows and shrinks by this much.
-const CHUNK: u64 = SEG / 128;
+const CHUNK: u64 = if SEG / 128 > sys::PAGE as u64 { SEG / 128 } else { sys::PAGE as u64 };
 /// Disk space new documents do not get, so that deleting and cleaning up still work on a full disk.
 const SPARE: u64 = 2 * SEG;
 /// A network thread waits so long at most for another one that hands writes to the files.
@@ -407,6 +412,10 @@ pub struct Log {
     pub fsyncs: AtomicU64,
     /// When the flush that is running began, by millis(). 0: none is.
     flushing: AtomicU64,
+    /// The same for handing writes to the files.
+    pushing: AtomicU64,
+    /// The same for getting room in them, with the lock on the end of the log held.
+    holding: AtomicU64,
     /// How long the last one took, in microseconds.
     took: AtomicU64,
     /// Seconds for which documents may still be missing from memory.
@@ -606,6 +615,8 @@ impl Log {
             stop: AtomicBool::new(false),
             fsyncs: AtomicU64::new(0),
             flushing: AtomicU64::new(0),
+            pushing: AtomicU64::new(0),
+            holding: AtomicU64::new(0),
             took: AtomicU64::new(0),
             cold: AtomicU32::new(0),
             second: AtomicU32::new(1),
@@ -1129,6 +1140,10 @@ impl Log {
     pub fn tight(&self) -> bool {
         self.tight_for(0)
     }
+    /// Is there room for as much again as the data files take?
+    pub fn fits_twice(&self) -> bool {
+        !self.tight_for(self.usage(&[]).0)
+    }
     /// The same once `more` bytes have been written.
     pub fn tight_for(&self, more: u64) -> bool {
         let short = |taken: u64| sys::disk(&self.dir).is_some_and(|(all, _, free)| free < SPARE.min(all / 4) + more + taken);
@@ -1148,7 +1163,7 @@ impl Log {
     fn extend(&self, t: &mut Tail, size: u64) -> io::Result<()> {
         let want = (t.pos + size.max(t.pos.clamp(256 << 10, 8 << 20))).next_multiple_of(sys::GRAIN);
         let want = want.min(SEG);
-        sys::reserve_room(&t.file, t.alloc, want)?;
+        self.while_held(|| sys::reserve_room(&t.file, t.alloc, want))?;
         if sys::DIRECT {
             self.map_to_write(t.slot, &t.file, t.alloc, want)?;
         }
@@ -1156,8 +1171,18 @@ impl Log {
         t.alloc = want;
         Ok(())
     }
+    /// Does something with the files while the end of the log is locked, and notes since when.
+    fn while_held<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.holding.store(millis(), Relaxed);
+        let r = f();
+        self.holding.store(0, Relaxed);
+        r
+    }
     /// Seals the current segment and starts the next one.
     fn roll(&self, t: &mut Tail) -> io::Result<()> {
+        self.while_held(|| self.begin_next(t))
+    }
+    fn begin_next(&self, t: &mut Tail) -> io::Result<()> {
         let slot = match t.free.last() {
             Some(&s) => s as usize,
             None if t.next_slot < self.slots => t.next_slot,
@@ -1307,7 +1332,10 @@ impl Log {
             }
             Ok(())
         };
-        if let Err(e) = run() {
+        self.pushing.store(millis(), Relaxed);
+        let r = run();
+        self.pushing.store(0, Relaxed);
+        if let Err(e) = r {
             return fail::leave(format_args!("writing the data files failed: {e}"));
         }
         self.pushed.store(upto, Release);
@@ -1434,8 +1462,8 @@ impl Log {
     /// Whoever reads the file finds zeros there either way. This is only for a slow disk, and for flushes so small that the zeros last for some.
     fn zeros(&self, t: &Tail, upto: u64) -> Option<(u64, u64)> {
         let new = upto.saturating_sub(self.synced());
-        // (btrfs writes everything to a new place)
-        if sys::DIRECT || self.took.load(Relaxed) < SPINS || new == 0 || new > FILL / 8 || self.uncounted.is_some() || self.stop.load(Relaxed) || fail::over() || t.filled > t.pushed + new + 4096 {
+        // (btrfs and APFS write everything to a new place)
+        if sys::DIRECT || !sys::IN_PLACE || self.took.load(Relaxed) < SPINS || new == 0 || new > FILL / 8 || self.uncounted.is_some() || self.stop.load(Relaxed) || fail::over() || t.filled > t.pushed + new + 4096 {
             return None;
         }
         // no byte of a block that has records
@@ -1459,7 +1487,7 @@ impl Log {
             t.filled = at;
         } else if let Some(p) = t.left.iter().find(|p| p.last && Arc::ptr_eq(&p.file, file)) {
             // The segment was full meanwhile and had been cut to its length. (If that fails, the next start does it.)
-            _ = file.set_len(p.to);
+            _ = self.while_held(|| file.set_len(p.to));
         }
     }
     /// The files are no longer there. Where other members have the data, one of them takes over once this server has ended. The only
@@ -1882,8 +1910,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kalkidb-zeros-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let log = Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| {}, |_| {}).unwrap();
-        if sys::DIRECT || log.uncounted.is_some() {
-            return std::fs::remove_dir_all(&dir).unwrap(); // no records are written to the file, or it is btrfs, where this is of no use
+        if sys::DIRECT || !sys::IN_PLACE || log.uncounted.is_some() {
+            return std::fs::remove_dir_all(&dir).unwrap(); // no records are written to the file, or it is btrfs or APFS, where this is of no use
         }
         for i in 0..200 {
             log.took.store(SPINS, Relaxed);
@@ -1945,7 +1973,7 @@ mod tests {
     /// Compressed segments show the same records: at once, after a start, to who reads while blocks come and go, and after a cut.
     #[test]
     fn compressed_segments_read_the_same() {
-        if sys::DIRECT {
+        if !sys::COMPRESSES {
             return; // the server refuses to compress there
         }
         let dir = std::env::temp_dir().join(format!("kalkidb-packed-{}", std::process::id()));
