@@ -5,7 +5,7 @@ use crate::types::bson::*;
 use crate::language::ejson;
 use crate::doors::http::{self, BAD, Caller, No, Runner};
 use crate::types::bson::doc;
-use crate::doors::web::Answer;
+use crate::doors::dashboard::Answer;
 
 pub const EJSON: &str = "application/ejson";
 const ACTIONS: &[&str] = &["findOne", "find", "insertOne", "insertMany", "updateOne", "updateMany", "deleteOne", "deleteMany", "aggregate"];

@@ -10,7 +10,7 @@ use crate::base::err::*;
 use crate::commands::rights::On;
 use crate::storage::store::User;
 use crate::network::tls::Secure;
-use crate::{doors::agents, doors::apps, doors::data_api, commands::diary, doors::http, doors::mcp, commands::recent, commands::status, base::waits};
+use crate::{doors::agents, doors::http::apps, doors::http::data_api, commands::diary, doors::http, doors::agents::mcp, commands::recent, commands::status, base::waits};
 use aws_lc_rs::constant_time;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, ErrorKind, Read, Write as _};
@@ -19,17 +19,17 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// Path, kind and content of every file, packed with zlib. tools/pack_web.py makes them from src/web.
+/// Path, kind and content of every file, packed with zlib. tools/pack_web.py makes them from src/doors/web.
 type File = (&'static str, &'static str, &'static [u8]);
 const FILES: &[File] = &[
-    ("/", "text/html; charset=utf-8", include_bytes!("web/packed/index.html.z")),
-    ("/app.css", "text/css; charset=utf-8", include_bytes!("web/packed/app.css.z")),
-    ("/bson.js", "text/javascript; charset=utf-8", include_bytes!("web/packed/bson.js.z")),
-    ("/app.js", "text/javascript; charset=utf-8", include_bytes!("web/packed/app.js.z")),
-    ("/logo.svg", "image/svg+xml", include_bytes!("web/packed/logo.svg.z")),
-    ("/icon.svg", "image/svg+xml", include_bytes!("web/packed/icon.svg.z")),
+    ("/", "text/html; charset=utf-8", include_bytes!("../web/packed/index.html.z")),
+    ("/app.css", "text/css; charset=utf-8", include_bytes!("../web/packed/app.css.z")),
+    ("/bson.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/bson.js.z")),
+    ("/app.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/app.js.z")),
+    ("/logo.svg", "image/svg+xml", include_bytes!("../web/packed/logo.svg.z")),
+    ("/icon.svg", "image/svg+xml", include_bytes!("../web/packed/icon.svg.z")),
     // a font of this kind is packed already
-    ("/inter.woff2", "font/woff2", include_bytes!("web/inter.woff2")),
+    ("/inter.woff2", "font/woff2", include_bytes!("../web/inter.woff2")),
 ];
 const BSON: &str = "application/bson";
 /// The pages can load and do nothing but what comes from here, and no other page can show them inside itself.

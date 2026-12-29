@@ -7,8 +7,8 @@ use crate::types::bson::*;
 use crate::commands::cmd::Server;
 use crate::base::err::*;
 use crate::base::clock::now_ms;
-use crate::doors::tools::{self, Call, quoted};
-use crate::doors::web::{self, Answer, Request, refuse};
+use crate::doors::agents::tools::{self, Call, quoted};
+use crate::doors::dashboard::{self, Answer, Request, refuse};
 use crate::{types::json_text, types::bson::doc, base::work};
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -282,7 +282,7 @@ fn call(door: &Door, srv: &Server, a: &Agent, from: &From, client: &str, params:
             return Ok((why, true));
         }
     };
-    let sess = web::session(srv, &format!("KalkiDB agent {}", a.label), &from.addr, from.client, from.server, Some(&((a.name(), "$external".into()), a.user)));
+    let sess = dashboard::session(srv, &format!("KalkiDB agent {}", a.label), &from.addr, from.client, from.server, Some(&((a.name(), "$external".into()), a.user)));
     let mut c = Call::new(srv, a, sess);
     (c.client, c.from) = (client.chars().filter(|c| !c.is_control()).take(100).collect(), from.client.to_string());
     let known = tools::known(a, name);

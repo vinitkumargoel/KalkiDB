@@ -1,15 +1,17 @@
 //! The door for programs that speak HTTP: POST /v1/command takes one command of MongoDB's, in JSON or BSON, and gives its reply in the
 //! same form. /v1/batch takes several, and data_api.rs knows a third way. web.rs reads the requests, and apps.rs knows who has which key. Nothing is kept between two requests but how many
 //! there were: cursors and transactions are found by their ids, as when a driver uses several connections.
+pub mod apps;
+pub mod data_api;
 use crate::base::report;
-use crate::doors::apps::{self, App};
+use crate::doors::http::apps::App;
 use crate::types::bson::*;
 use crate::commands::cmd::{Server, write_error};
 use crate::base::err::*;
 use crate::base::clock::now_ms;
 use crate::types::bson::doc;
-use crate::doors::web::{self, Answer, Request};
-use crate::{commands::auth, doors::data_api, language::ejson, base::work};
+use crate::doors::dashboard::{self, Answer, Request};
+use crate::{commands::auth, language::ejson, base::work};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering::*};
@@ -426,7 +428,7 @@ pub struct Runner<'a> {
 }
 impl<'a> Runner<'a> {
     pub fn new(c: &'a Caller<'a>) -> Runner<'a> {
-        let sess = web::session(c.srv, &format!("KalkiDB HTTP {}", c.app.label), c.addr, c.client, c.server, Some(&((c.app.name(), "$external".into()), c.app.user)));
+        let sess = dashboard::session(c.srv, &format!("KalkiDB HTTP {}", c.app.label), c.addr, c.client, c.server, Some(&((c.app.name(), "$external".into()), c.app.user)));
         Runner { c, sess, until: Instant::now() + Duration::from_secs(c.app.seconds() as u64) }
     }
     fn left(&self) -> i64 {
@@ -477,14 +479,14 @@ impl<'a> Runner<'a> {
         let (srv, until) = (self.c.srv, self.until.max(Instant::now()) + GRACE);
         let body = limited(srv, most, body);
         let stats = srv.thread_stats();
-        let o = web::run_while(srv, &mut self.sess, &stats, &body, &|| (self.c.there)() && !srv.quit.load(Acquire) && Instant::now() < until);
+        let o = dashboard::run_while(srv, &mut self.sess, &stats, &body, &|| (self.c.there)() && !srv.quit.load(Acquire) && Instant::now() < until);
         srv.retire(&stats);
         o
     }
     /// Runs what has to be done also when nobody waits any more: a transaction that failed must not keep its locks.
     fn finish(&mut self, end: &[u8]) {
         let stats = self.c.srv.thread_stats();
-        web::run(self.c.srv, &mut self.sess, &stats, end);
+        dashboard::run(self.c.srv, &mut self.sess, &stats, end);
         self.c.srv.retire(&stats);
     }
 }

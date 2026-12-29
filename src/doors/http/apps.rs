@@ -391,7 +391,7 @@ pub fn command(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let by = cx.sess.users.first().map_or(String::new(), |u| u.0.clone());
     let (srv, door) = (cx.srv, crate::doors::http::DOOR.get().map(|d| &**d));
-    let mut sess = crate::doors::web::session(srv, "manageApiKeys", &cx.sess.who.addr, cx.sess.client, cx.sess.server, None);
+    let mut sess = crate::doors::dashboard::session(srv, "manageApiKeys", &cx.sess.who.addr, cx.sess.client, cx.sess.server, None);
     (sess.users, sess.ids) = (cx.sess.users.clone(), cx.sess.ids.clone());
     let given = cx.body;
     // on a thread of its own, since the commands that this one runs begin and end as commands do

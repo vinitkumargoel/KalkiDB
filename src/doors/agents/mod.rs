@@ -2,6 +2,9 @@
 //! database "$external" with a role of its own, so that the rights hold for it as for everybody else. What rights can't say (hidden
 //! fields, what it has to ask for, limits, when the key ends) is kept in the user's customData, and tools.rs sees to it. What agents
 //! change, and what becomes of agents, is written down by changes.rs.
+pub mod changes;
+pub mod mcp;
+pub mod tools;
 use crate::types::bson::*;
 use crate::commands::cmd::{Cx, Server, Session};
 use crate::base::err::*;
@@ -9,7 +12,7 @@ use crate::base::clock::now_ms;
 use crate::types::bson::doc;
 use crate::commands::rights::On;
 use crate::storage::store::{Catalog, User};
-use crate::{commands::auth, doors::changes, doors::web};
+use crate::{commands::auth, doors::dashboard};
 use aws_lc_rs::{constant_time, digest};
 use std::net::IpAddr;
 
@@ -275,7 +278,7 @@ pub fn turned_away(cat: &Catalog, a: &Agent, client: IpAddr, server: IpAddr) -> 
 /// Runs a command to its end, as this session.
 pub fn ask(srv: &Server, sess: &mut Session, body: &[u8]) -> Res<Vec<u8>> {
     let stats = srv.thread_stats();
-    let o = web::run(srv, sess, &stats, body);
+    let o = dashboard::run(srv, sess, &stats, body);
     srv.retire(&stats);
     match o {
         Some(o) if get(&o, b"ok").is_some_and(|x| x.truthy()) => Ok(o),
@@ -286,7 +289,7 @@ pub fn ask(srv: &Server, sess: &mut Session, body: &[u8]) -> Res<Vec<u8>> {
 /// A session of the server itself.
 pub fn own(srv: &Server) -> Session {
     let here = IpAddr::from([127, 0, 0, 1]);
-    let mut s = web::session(srv, "KalkiDB agents", "127.0.0.1:0", here, here, None);
+    let mut s = dashboard::session(srv, "KalkiDB agents", "127.0.0.1:0", here, here, None);
     auth::be_member(&mut s);
     s
 }
