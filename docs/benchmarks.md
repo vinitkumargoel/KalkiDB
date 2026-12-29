@@ -34,9 +34,11 @@ DocumentDB is the open source one, in its official Docker image: PostgreSQL 17 w
 - **Full scan and group by** are answered from [columns](columns.md), numbers kept in memory. The first query or two for a field
   still read the documents, about 55 scans a second.
 - **Slower than before:** bulk loads by a quarter, updates by 28% and mixed work by 18% compared with commit `d0a6768`. Measured without the
-  work that comes before them in a round, updates are as fast as before.
+  work that comes before them in a round, updates are as fast as before. Later commits improve this
+  (issues [149](https://github.com/vinitkumargoel/kalkidb/issues/149) and [155](https://github.com/vinitkumargoel/kalkidb/issues/155)), which these figures don't include.
 - **Settings:** DocumentDB puts every write on disk before it answers unless told otherwise. That was switched off
-  (`synchronous_commit`) except for `j: true`, so that all three promise the same. The rest are defaults. With a cache of a quarter of
+  (`synchronous_commit`) except for `j: true`, so that all three promise the same. KalkiDB ran with `--threads 2`, one event loop for each core, where
+  its default is at least 4: with those, its slowest reads take longer ([issue 156](https://github.com/vinitkumargoel/kalkidb/issues/156)). The rest are defaults. With a cache of a quarter of
   the machine's memory (`documentdb-tuned` in `tests/bench/run.py`) it used 563 MB in an earlier
   round on another machine; most speeds changed little, but it made 1.7 full scans a second.
 - DocumentDB's connections were signed in before the clock started; the other two ran without users. No connection was encrypted.
@@ -124,7 +126,7 @@ Under load in the same rounds, brought up to date in the same way:
 
 Reads, inserts and updates do not use columns. The lead over MongoDB is larger here than in the first table because MongoDB lost more on the slower machine.
 
-SQLite is a library, not a server, so it has [a page of its own](sqlite.md). So has [a server with 1 core and 1 GB](small-servers.md).
+[Twelve more situations](scenarios.md), from hard disks to 100 million documents, were measured beside MongoDB. SQLite is a library, not a server, so it has [a page of its own](sqlite.md). So has [a server with 1 core and 1 GB](small-servers.md).
 
 ## Run it yourself
 

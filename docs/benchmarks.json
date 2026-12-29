@@ -1140,5 +1140,807 @@
     }
    ]
   }
+ ],
+ "scenarios_note": "KalkiDB 21a66c9 and MongoDB 9.0.9, both measured on 29 December 2026 on the same machine, in turns. Each scenario had a machine of its own, so compare within a scenario only.",
+ "scenarios": [
+  {
+   "id": "hard-disks",
+   "title": "Server hard disks (simulated)",
+   "what": "A simulated 7,200 rpm server drive. No physical disk was used, so every number here is simulated. 1 million documents fit in memory; 16 million do not, as each server had 2 GB.",
+   "page": "docs/scenarios/hard-disks.md",
+   "all_numbers": "docs/scenarios/data/hard-disks.json",
+   "rows": [
+    {
+     "label": "Inserts, 64 clients, 1 million documents",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 111645, "mongodb": 27919},
+     "kalkidb_times_better": 4.0
+    },
+    {
+     "label": "Updates, 64 clients, 1 million",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 113583, "mongodb": 11268},
+     "kalkidb_times_better": 10.1
+    },
+    {
+     "label": "Inserts confirmed on disk, 64 clients, 1 million",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 881, "mongodb": 843},
+     "kalkidb_times_better": 1.05
+    },
+    {
+     "label": "Updates confirmed on disk, 16 clients, 1 million",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 307, "mongodb": 501},
+     "kalkidb_times_better": 0.613
+    },
+    {
+     "label": "Reads by id, 1 client, 16 million",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 225, "mongodb": 99.6},
+     "kalkidb_times_better": 2.26
+    },
+    {
+     "label": "Reads by id, 64 clients, 16 million",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 899, "mongodb": 494},
+     "kalkidb_times_better": 1.82
+    },
+    {
+     "label": "Indexed query, 16 clients, 16 million",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 46.0, "mongodb": 51.0},
+     "kalkidb_times_better": 0.902
+    },
+    {
+     "label": "Bulk load of 16 million documents",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 352252, "mongodb": 444654},
+     "kalkidb_times_better": 0.792
+    },
+    {
+     "label": "First search of all 16 million",
+     "unit": "s",
+     "better": "lower",
+     "values": {"kalkidb": 23.1, "mongodb": 24.2},
+     "kalkidb_times_better": 1.05
+    },
+    {
+     "label": "Second search, which makes the column",
+     "unit": "s",
+     "better": "lower",
+     "values": {"kalkidb": 76.9, "mongodb": 17.7},
+     "kalkidb_times_better": 0.23
+    },
+    {
+     "label": "Third search and later ones",
+     "unit": "s",
+     "better": "lower",
+     "values": {"kalkidb": 0.014, "mongodb": 18.9},
+     "kalkidb_times_better": 1350.0
+    },
+    {
+     "label": "Open 16 million documents",
+     "unit": "s",
+     "better": "lower",
+     "values": {"kalkidb": 28.5, "mongodb": 1.96},
+     "kalkidb_times_better": 0.0688
+    },
+    {
+     "label": "Disk, 16 million documents",
+     "unit": "MB",
+     "better": "lower",
+     "values": {"kalkidb": 5128, "mongodb": 2945},
+     "kalkidb_times_better": 0.574
+    }
+   ],
+   "note": "KalkiDB is well ahead where memory does the work. The disk sets the pace of confirmed writes, so those are mostly even. The page also has a 15,000 rpm drive, where most leads on large data are smaller, and a script for a real disk."
+  },
+  {
+   "id": "many-connections",
+   "title": "Many connections",
+   "what": "From 1 to 7,500 connections on 2 cores, busy and idle.",
+   "page": "docs/scenarios/many-connections.md",
+   "all_numbers": "docs/scenarios/data/many-connections.json",
+   "rows": [
+    {
+     "label": "Reads, 256 connections",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 266394, "mongodb": 39100},
+     "kalkidb_times_better": 6.81
+    },
+    {
+     "label": "Reads, 7,500 connections",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 183824, "mongodb": 26280},
+     "kalkidb_times_better": 6.99
+    },
+    {
+     "label": "Updates, 7,500 connections",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 103914, "mongodb": 15035},
+     "kalkidb_times_better": 6.91
+    },
+    {
+     "label": "Inserts, 7,500 connections",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 121752, "mongodb": 18481},
+     "kalkidb_times_better": 6.59
+    },
+    {
+     "label": "Slowest 1% of reads take at least, 7,500 connections",
+     "unit": "ms",
+     "better": "lower",
+     "values": {"kalkidb": 75.5, "mongodb": 336},
+     "kalkidb_times_better": 4.45
+    },
+    {
+     "label": "Slowest 1% of reads take at least, 64 connections",
+     "unit": "ms",
+     "better": "lower",
+     "values": {"kalkidb": 4.26, "mongodb": 1.75},
+     "kalkidb_times_better": 0.411
+    },
+    {
+     "label": "Slowest 1% of reads take at least, 16 connections",
+     "unit": "ms",
+     "better": "lower",
+     "values": {"kalkidb": 4.06, "mongodb": 0.41},
+     "kalkidb_times_better": 0.101
+    }
+   ],
+   "note": "An idle connection costs KalkiDB about 2 KB and MongoDB about 123 KB. With the default of 4 event loops on 2 cores, KalkiDB's slowest reads take longer than MongoDB's (issue 156)."
+  },
+  {
+   "id": "latency",
+   "title": "Response times at a fixed rate",
+   "what": "How long an answer takes when requests arrive on a timetable. It counts from the moment a request was due.",
+   "page": "docs/scenarios/latency.md",
+   "all_numbers": "docs/scenarios/data/latency.json",
+   "rows": [
+    {
+     "label": "10,000 mixed requests a second for 130 s: slowest 1% take at least",
+     "unit": "ms",
+     "better": "lower",
+     "values": {"kalkidb": 0.2, "mongodb": 3.54},
+     "kalkidb_times_better": 17.7
+    },
+    {
+     "label": "The same: slowest 0.1% take at least",
+     "unit": "ms",
+     "better": "lower",
+     "values": {"kalkidb": 1.6, "mongodb": 34},
+     "kalkidb_times_better": 21.2
+    },
+    {
+     "label": "The same: the slowest answer",
+     "unit": "ms",
+     "better": "lower",
+     "values": {"kalkidb": 15, "mongodb": 60},
+     "kalkidb_times_better": 4.0
+    },
+    {
+     "label": "Highest tested rate of mixed work with 99% answered within 5 ms",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 100000, "mongodb": 10000},
+     "kalkidb_times_better": 10.0
+    },
+    {
+     "label": "Highest tested rate of writes with 99% answered within 5 ms",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 100000, "mongodb": 10000},
+     "kalkidb_times_better": 10.0
+    },
+    {
+     "label": "20,000 reads a second: slowest 1% take at least",
+     "unit": "ms",
+     "better": "lower",
+     "values": {"kalkidb": 0.11, "mongodb": 0.09},
+     "kalkidb_times_better": 0.818
+    }
+   ],
+   "note": "At low rates of plain reads the two are close. KalkiDB can't hold 150,000 writes a second on two cores."
+  },
+  {
+   "id": "ycsb",
+   "title": "Mixed work: YCSB A to F",
+   "what": "The usual cloud benchmark, with PingCAP's go-ycsb 1.0.3: 1 million documents of 1 KB and 64 connections. The server had 1 core and the client 3.",
+   "page": "docs/scenarios/ycsb.md",
+   "all_numbers": "docs/scenarios/data/ycsb.json",
+   "rows": [
+    {
+     "label": "A: half reads, half updates",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 67960, "mongodb": 16319},
+     "kalkidb_times_better": 4.16
+    },
+    {
+     "label": "B: 95% reads, 5% updates",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 67007, "mongodb": 23600},
+     "kalkidb_times_better": 2.84
+    },
+    {
+     "label": "C: reads only",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 68497, "mongodb": 26172},
+     "kalkidb_times_better": 2.62
+    },
+    {
+     "label": "D: 95% reads of the newest, 5% inserts",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 62805, "mongodb": 26316},
+     "kalkidb_times_better": 2.39
+    },
+    {
+     "label": "E: 95% short scans, 5% inserts",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 8658, "mongodb": 8440},
+     "kalkidb_times_better": 1.03
+    },
+    {
+     "label": "F: half reads, half read-modify-write",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 42106, "mongodb": 11519},
+     "kalkidb_times_better": 3.66
+    }
+   ],
+   "note": "With 2 cores for each side the YCSB client is the limit: 1.7x in A, 1.4x in F and about even in the others, and loading one document at a time is 0.9x. Don't compare with results of the Java YCSB."
+  },
+  {
+   "id": "durability",
+   "title": "Writes confirmed on disk",
+   "what": "Inserts of one document at each level of safety.",
+   "page": "docs/scenarios/durability.md",
+   "all_numbers": "docs/scenarios/data/durability.json",
+   "rows": [
+    {
+     "label": "In memory first (`w: 1`), 64 clients",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 295230, "mongodb": 47395},
+     "kalkidb_times_better": 6.23
+    },
+    {
+     "label": "On disk (`j: true`), 256 clients",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 169300, "mongodb": 38143},
+     "kalkidb_times_better": 4.44
+    },
+    {
+     "label": "On disk (`j: true`), 64 clients",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 114062, "mongodb": 38382},
+     "kalkidb_times_better": 2.97
+    },
+    {
+     "label": "On disk (`j: true`), 8 clients",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 26021, "mongodb": 25166},
+     "kalkidb_times_better": 1.03
+    },
+    {
+     "label": "On disk (`j: true`), 1 client",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 6532, "mongodb": 6284},
+     "kalkidb_times_better": 1.04
+    },
+    {
+     "label": "On disk, 64 clients, 1 ms added to each sync",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 23284, "mongodb": 21222},
+     "kalkidb_times_better": 1.1
+    }
+   ],
+   "note": "This disk confirms a write in about 0.1 ms, and nothing tells it to empty its own cache. With 1 ms more, a simulation, the lead with 64 clients falls from 3.0x to 1.1x. Neither lost a write confirmed on disk in a simulated power cut."
+  },
+  {
+   "id": "transactions",
+   "title": "Transactions",
+   "what": "Transactions over several documents, on disk before the answer, on a replica set of one member.",
+   "page": "docs/scenarios/transactions.md",
+   "all_numbers": "docs/scenarios/data/transactions.json",
+   "rows": [
+    {
+     "label": "2 updates, 1 client",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 3275, "mongodb": 1666},
+     "kalkidb_times_better": 1.97
+    },
+    {
+     "label": "2 updates, 64 clients",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 28674, "mongodb": 7740},
+     "kalkidb_times_better": 3.7
+    },
+    {
+     "label": "Transfer: read, 2 updates, insert; 64 clients",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 19538, "mongodb": 4276},
+     "kalkidb_times_better": 4.57
+    },
+    {
+     "label": "64 clients on the same 10 accounts, with the drivers' pause",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 8704, "mongodb": 1715},
+     "kalkidb_times_better": 5.08
+    },
+    {
+     "label": "100 updates in one command, 16 clients",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 1427, "mongodb": 1010},
+     "kalkidb_times_better": 1.41
+    },
+    {
+     "label": "Totals over all accounts beside writers",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 14.9, "mongodb": 15.2},
+     "kalkidb_times_better": 0.98
+    }
+   ],
+   "note": "KalkiDB's totals in a snapshot become 8 times slower beside writers, MongoDB's 2.4 times, so its lead there is gone."
+  },
+  {
+   "id": "aggregation-reports",
+   "title": "Reports and dashboards",
+   "what": "24 aggregation reports over a web shop with 1 million orders, with an ordinary application's indexes.",
+   "page": "docs/scenarios/aggregation-reports.md",
+   "all_numbers": "docs/scenarios/data/aggregation-reports.json",
+   "rows": [
+    {
+     "label": "All 24 reports in a row, first time",
+     "unit": "s",
+     "better": "lower",
+     "values": {"kalkidb": 5.0, "mongodb": 10.0},
+     "kalkidb_times_better": 2.0
+    },
+    {
+     "label": "All 24 reports in a row, fourth time",
+     "unit": "s",
+     "better": "lower",
+     "values": {"kalkidb": 3.3, "mongodb": 9.7},
+     "kalkidb_times_better": 2.94
+    },
+    {
+     "label": "20 largest orders, from the third run on",
+     "unit": "ms",
+     "better": "lower",
+     "values": {"kalkidb": 0.9, "mongodb": 246},
+     "kalkidb_times_better": 273.0
+    },
+    {
+     "label": "Orders and revenue by status, first run",
+     "unit": "ms",
+     "better": "lower",
+     "values": {"kalkidb": 164, "mongodb": 519},
+     "kalkidb_times_better": 3.16
+    },
+    {
+     "label": "Orders and revenue by status, from the third run on",
+     "unit": "ms",
+     "better": "lower",
+     "values": {"kalkidb": 8.19, "mongodb": 214},
+     "kalkidb_times_better": 26.1
+    },
+    {
+     "label": "Revenue by category with joins, from the third run on",
+     "unit": "ms",
+     "better": "lower",
+     "values": {"kalkidb": 204, "mongodb": 990},
+     "kalkidb_times_better": 4.85
+    },
+    {
+     "label": "Top 10 customers, with names, from the third run on",
+     "unit": "ms",
+     "better": "lower",
+     "values": {"kalkidb": 633, "mongodb": 613},
+     "kalkidb_times_better": 0.968
+    },
+    {
+     "label": "Revenue by day, second run",
+     "unit": "ms",
+     "better": "lower",
+     "values": {"kalkidb": 115, "mongodb": 48.6},
+     "kalkidb_times_better": 0.423
+    },
+    {
+     "label": "Key figures with indexes made for the reports",
+     "unit": "ms",
+     "better": "lower",
+     "values": {"kalkidb": 69.9, "mongodb": 25.3},
+     "kalkidb_times_better": 0.362
+    }
+   ],
+   "note": "The leads of 26x to 275x begin with the third run, once fields are in columns. On the second run, which copies them, 3 of the 24 reports are slower than MongoDB. Issue 163 is about the last row."
+  },
+  {
+   "id": "indexes-sorts",
+   "title": "Every kind of index",
+   "what": "49 kinds of query over 17 kinds of index, 1 million documents, 64 connections.",
+   "page": "docs/scenarios/indexes-sorts.md",
+   "all_numbers": "docs/scenarios/data/indexes-sorts.json",
+   "rows": [
+    {
+     "label": "Exact match on a field",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 169454, "mongodb": 31630},
+     "kalkidb_times_better": 5.36
+    },
+    {
+     "label": "Match, sort by a second field, take 20",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 88144, "mongodb": 20568},
+     "kalkidb_times_better": 4.29
+    },
+    {
+     "label": "Text search, best 20 of two words",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 300, "mongodb": 104},
+     "kalkidb_times_better": 2.88
+    },
+    {
+     "label": "Nearest 20 places (2dsphere)",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 3641, "mongodb": 2254},
+     "kalkidb_times_better": 1.62
+    },
+    {
+     "label": "Inserts with 8 indexes",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 25992, "mongodb": 7773},
+     "kalkidb_times_better": 3.34
+    },
+    {
+     "label": "Build an index on one field",
+     "unit": "s",
+     "better": "lower",
+     "values": {"kalkidb": 1.17, "mongodb": 0.92},
+     "kalkidb_times_better": 0.786
+    },
+    {
+     "label": "Build a unique index",
+     "unit": "s",
+     "better": "lower",
+     "values": {"kalkidb": 1.19, "mongodb": 0.78},
+     "kalkidb_times_better": 0.655
+    },
+    {
+     "label": "Skip 10,000, take 20",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 655, "mongodb": 718},
+     "kalkidb_times_better": 0.912
+    },
+    {
+     "label": "Count documents with any of 3 tags",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 296, "mongodb": 1541},
+     "kalkidb_times_better": 0.192
+    }
+   ],
+   "note": "KalkiDB is faster in 45 of 48 kinds of query with 64 connections, typically 3.6x, and all 28,023 compared answers agree. Counting several array values (issue 160) and paging with skip (issue 161) are slower."
+  },
+  {
+   "id": "document-sizes",
+   "title": "Small and large documents",
+   "what": "Documents of 100 bytes to 8 MB, flat and nested, text and random bytes. These rows are flat text with 16 connections.",
+   "page": "docs/scenarios/document-sizes.md",
+   "all_numbers": "docs/scenarios/data/document-sizes.json",
+   "rows": [
+    {
+     "label": "Read, 1 KB",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 165915, "mongodb": 49770},
+     "kalkidb_times_better": 3.33
+    },
+    {
+     "label": "Read, 100 KB",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 45772, "mongodb": 29613},
+     "kalkidb_times_better": 1.55
+    },
+    {
+     "label": "Read, 8 MB",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 489, "mongodb": 252},
+     "kalkidb_times_better": 1.94
+    },
+    {
+     "label": "Read one field of 8 MB",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 114562, "mongodb": 1304},
+     "kalkidb_times_better": 87.9
+    },
+    {
+     "label": "Insert, 100 KB",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 10280, "mongodb": 2451},
+     "kalkidb_times_better": 4.19
+    },
+    {
+     "label": "Update one number in 1 KB",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 96054, "mongodb": 19066},
+     "kalkidb_times_better": 5.04
+    },
+    {
+     "label": "Update one number in 100 KB",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 8658, "mongodb": 9530},
+     "kalkidb_times_better": 0.908
+    },
+    {
+     "label": "Update one number in 1 MB",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 795, "mongodb": 1531},
+     "kalkidb_times_better": 0.519
+    },
+    {
+     "label": "Data files for 255 MB of text in 10 KB documents",
+     "unit": "MB",
+     "better": "lower",
+     "values": {"kalkidb": 260, "mongodb": 174},
+     "kalkidb_times_better": 0.669
+    }
+   ],
+   "note": "KalkiDB writes the whole document again for each change, so small updates of large documents are slower than MongoDB's. MongoDB compresses by default and KalkiDB does not (how to)."
+  },
+  {
+   "id": "recovery-and-backups",
+   "title": "Restarts, crashes and backups",
+   "what": "How long until the first answer, what a kill costs, and what a backup does to the work beside it.",
+   "page": "docs/scenarios/recovery-and-backups.md",
+   "all_numbers": "docs/scenarios/data/recovery-and-backups.json",
+   "rows": [
+    {
+     "label": "First answer after a kill, 1 million documents",
+     "unit": "s",
+     "better": "lower",
+     "values": {"kalkidb": 1.3, "mongodb": 3.87},
+     "kalkidb_times_better": 2.98
+    },
+    {
+     "label": "First answer after a kill, 20 million documents",
+     "unit": "s",
+     "better": "lower",
+     "values": {"kalkidb": 7.09, "mongodb": 27.1},
+     "kalkidb_times_better": 3.82
+    },
+    {
+     "label": "First answer after a clean stop, 1 million documents",
+     "unit": "s",
+     "better": "lower",
+     "values": {"kalkidb": 0.219, "mongodb": 0.346},
+     "kalkidb_times_better": 1.58
+    },
+    {
+     "label": "First answer after a clean stop, 5 million documents",
+     "unit": "s",
+     "better": "lower",
+     "values": {"kalkidb": 0.94, "mongodb": 0.335},
+     "kalkidb_times_better": 0.356
+    },
+    {
+     "label": "First answer after a clean stop, 20 million documents",
+     "unit": "s",
+     "better": "lower",
+     "values": {"kalkidb": 3.9, "mongodb": 0.465},
+     "kalkidb_times_better": 0.119
+    },
+    {
+     "label": "mongorestore of 5 million documents",
+     "unit": "s",
+     "better": "lower",
+     "values": {"kalkidb": 48.2, "mongodb": 64.8},
+     "kalkidb_times_better": 1.34
+    },
+    {
+     "label": "First answer on restored files, 5 million documents",
+     "unit": "s",
+     "better": "lower",
+     "values": {"kalkidb": 5.42, "mongodb": 2.04},
+     "kalkidb_times_better": 0.376
+    },
+    {
+     "label": "Reads during mongodump",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 232445, "mongodb": 46902},
+     "kalkidb_times_better": 4.96
+    }
+   ],
+   "note": "With default settings a single MongoDB server lost the last writes in each of 3 kills (439 of 442,900) and KalkiDB none. With j: true neither lost any. A power cut can cost either of them the last 100 ms without j: true."
+  },
+  {
+   "id": "stability",
+   "title": "Long runs",
+   "what": "15 minutes at full speed and 7 at a steady load, then 80% of 2 million documents deleted. Two rounds instead of three; figures are their mean.",
+   "page": "docs/scenarios/stability.md",
+   "all_numbers": "docs/scenarios/data/stability.json",
+   "rows": [
+    {
+     "label": "15 minutes of inserts, updates and deletes",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 102600, "mongodb": 13900},
+     "kalkidb_times_better": 7.38
+    },
+    {
+     "label": "The same: slowest 1% take at least",
+     "unit": "ms",
+     "better": "lower",
+     "values": {"kalkidb": 1.9, "mongodb": 20.0},
+     "kalkidb_times_better": 10.5
+    },
+    {
+     "label": "8,000 operations a second: slowest 1% take at least",
+     "unit": "ms",
+     "better": "lower",
+     "values": {"kalkidb": 0.18, "mongodb": 71},
+     "kalkidb_times_better": 394.0
+    },
+    {
+     "label": "8,000 operations a second: the longest",
+     "unit": "ms",
+     "better": "lower",
+     "values": {"kalkidb": 106, "mongodb": 406},
+     "kalkidb_times_better": 3.83
+    },
+    {
+     "label": "Disk after deleting 80% of the documents",
+     "unit": "MB",
+     "better": "lower",
+     "values": {"kalkidb": 246, "mongodb": 1842},
+     "kalkidb_times_better": 7.49
+    },
+    {
+     "label": "The same, after `compact`",
+     "unit": "MB",
+     "better": "lower",
+     "values": {"kalkidb": 246, "mongodb": 546},
+     "kalkidb_times_better": 2.22
+    },
+    {
+     "label": "Own memory after the deletes",
+     "unit": "MB",
+     "better": "lower",
+     "values": {"kalkidb": 86, "mongodb": 1421},
+     "kalkidb_times_better": 16.5
+    }
+   ],
+   "note": "Neither slows down over time. KalkiDB stalled for up to 146 ms at the steady load, for a reason not yet known, and it keeps memory after mass deletes (issue 165)."
+  },
+  {
+   "id": "growth",
+   "title": "As the data grows",
+   "what": "100,000 to 100 million documents on 2 cores and 4 GB. With 100 million, 29 GB of data are far more than the memory.",
+   "page": "docs/scenarios/growth.md",
+   "all_numbers": "docs/scenarios/data/growth.json",
+   "rows": [
+    {
+     "label": "Reads by id, 1 million documents, 64 connections",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 234837, "mongodb": 45851},
+     "kalkidb_times_better": 5.12
+    },
+    {
+     "label": "Reads by id, 10 million",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 188916, "mongodb": 22059},
+     "kalkidb_times_better": 8.56
+    },
+    {
+     "label": "Reads by id, 100 million",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 53756, "mongodb": 11426},
+     "kalkidb_times_better": 4.7
+    },
+    {
+     "label": "Newest 20 of a group, 100 million, 16 connections",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 74460, "mongodb": 20989},
+     "kalkidb_times_better": 3.55
+    },
+    {
+     "label": "Inserts, 100 million, 64 connections",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 69878, "mongodb": 31409},
+     "kalkidb_times_better": 2.22
+    },
+    {
+     "label": "Updates, 100 million, 64 connections",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 31970, "mongodb": 4709},
+     "kalkidb_times_better": 6.79
+    },
+    {
+     "label": "Bulk load to 100 million, documents",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 480624, "mongodb": 478214},
+     "kalkidb_times_better": 1.01
+    },
+    {
+     "label": "Slowest 1% of reads take at least, 1 million",
+     "unit": "ms",
+     "better": "lower",
+     "values": {"kalkidb": 4.2, "mongodb": 1.93},
+     "kalkidb_times_better": 0.46
+    },
+    {
+     "label": "Own memory, 100 million",
+     "unit": "MB",
+     "better": "lower",
+     "values": {"kalkidb": 2099, "mongodb": 1869},
+     "kalkidb_times_better": 0.89
+    },
+    {
+     "label": "Disk, 100 million",
+     "unit": "MB",
+     "better": "lower",
+     "values": {"kalkidb": 32567, "mongodb": 17232},
+     "kalkidb_times_better": 0.529
+    },
+    {
+     "label": "Start, 100 million",
+     "unit": "s",
+     "better": "lower",
+     "values": {"kalkidb": 33.1, "mongodb": 0.79},
+     "kalkidb_times_better": 0.0239
+    }
+   ],
+   "note": "The lead is largest at 10 million documents, where MongoDB's cache is full and KalkiDB's files still fit in memory, so those rows aren't typical. KalkiDB's memory grows by about 21 bytes for each document here, because its indexes must fit in memory."
+  }
  ]
 }
