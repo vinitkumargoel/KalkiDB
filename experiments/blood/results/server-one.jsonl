@@ -1,42 +1,63 @@
-{"name": "rust", "round": 0, "conns": 1, "row": ["idle", {"rss": 2168, "peak": 2168, "cpu": 0.03}]}
-{"name": "rust", "round": 0, "conns": 1, "row": ["bulk", "435038", {"rss": 160856, "peak": 160856, "cpu": 0.61}]}
-{"name": "rust", "round": 0, "conns": 1, "row": ["get", "30581", "30858", "60884", "97657", "323465", {"rss": 160860, "peak": 160860, "cpu": 0.99}]}
-{"name": "rust", "round": 0, "conns": 1, "row": ["email", "30067", "31007", "61980", "115577", "529839", {"rss": 160860, "peak": 160860, "cpu": 0.97}]}
-{"name": "rust", "round": 0, "conns": 1, "row": ["mixed", "29015", "31390", "65423", "143738", "723564", {"rss": 170008, "peak": 170008, "cpu": 0.99}]}
-{"name": "rust", "round": 0, "conns": 1, "row": ["insert", "28332", "31539", "66129", "116163", "697255", {"rss": 187920, "peak": 187920, "cpu": 0.98}]}
-{"name": "rust", "round": 0, "conns": 1, "row": ["cgroup_peak", 186536]}
-{"name": "blood", "round": 0, "conns": 1, "row": ["idle", {"rss": 1896, "peak": 1896, "cpu": 0.03}]}
-{"name": "blood", "round": 0, "conns": 1, "row": ["bulk", "435163", {"rss": 165056, "peak": 165056, "cpu": 0.62}]}
-{"name": "blood", "round": 0, "conns": 1, "row": ["get", "30462", "30929", "60958", "87173", "367010", {"rss": 165056, "peak": 165056, "cpu": 0.98}]}
-{"name": "blood", "round": 0, "conns": 1, "row": ["email", "29962", "31164", "61087", "94838", "432877", {"rss": 165056, "peak": 165056, "cpu": 0.99}]}
-{"name": "blood", "round": 0, "conns": 1, "row": ["mixed", "29306", "31307", "62745", "108113", "2017160", {"rss": 176664, "peak": 176664, "cpu": 0.99}]}
-{"name": "blood", "round": 0, "conns": 1, "row": ["insert", "28482", "31464", "63841", "128253", "570748", {"rss": 192008, "peak": 192008, "cpu": 0.97}]}
-{"name": "blood", "round": 0, "conns": 1, "row": ["cgroup_peak", 191172]}
-{"name": "blood", "round": 1, "conns": 1, "row": ["idle", {"rss": 1784, "peak": 1784, "cpu": 0.02}]}
-{"name": "blood", "round": 1, "conns": 1, "row": ["bulk", "396477", {"rss": 164944, "peak": 164944, "cpu": 0.69}]}
-{"name": "blood", "round": 1, "conns": 1, "row": ["get", "30572", "30860", "60299", "83270", "634952", {"rss": 164944, "peak": 164944, "cpu": 1.0}]}
-{"name": "blood", "round": 1, "conns": 1, "row": ["email", "29700", "31363", "62234", "93510", "415362", {"rss": 164944, "peak": 164944, "cpu": 0.99}]}
-{"name": "blood", "round": 1, "conns": 1, "row": ["mixed", "28935", "31846", "63807", "117018", "1956150", {"rss": 176452, "peak": 176452, "cpu": 0.98}]}
-{"name": "blood", "round": 1, "conns": 1, "row": ["insert", "28366", "31617", "64581", "113374", "375475", {"rss": 191732, "peak": 191732, "cpu": 0.98}]}
-{"name": "blood", "round": 1, "conns": 1, "row": ["cgroup_peak", 190896]}
-{"name": "rust", "round": 1, "conns": 1, "row": ["idle", {"rss": 2200, "peak": 2200, "cpu": 0.03}]}
-{"name": "rust", "round": 1, "conns": 1, "row": ["bulk", "403023", {"rss": 160876, "peak": 160876, "cpu": 0.68}]}
-{"name": "rust", "round": 1, "conns": 1, "row": ["get", "30129", "31230", "61571", "81090", "623348", {"rss": 160880, "peak": 160880, "cpu": 1.0}]}
-{"name": "rust", "round": 1, "conns": 1, "row": ["email", "29312", "31313", "62626", "91623", "584764", {"rss": 160880, "peak": 160880, "cpu": 0.99}]}
-{"name": "rust", "round": 1, "conns": 1, "row": ["mixed", "29023", "31480", "65644", "135586", "395497", {"rss": 170032, "peak": 170032, "cpu": 0.99}]}
-{"name": "rust", "round": 1, "conns": 1, "row": ["insert", "27830", "31801", "69770", "144052", "742724", {"rss": 187644, "peak": 187644, "cpu": 0.97}]}
-{"name": "rust", "round": 1, "conns": 1, "row": ["cgroup_peak", 186284]}
-{"name": "rust", "round": 2, "conns": 1, "row": ["idle", {"rss": 2092, "peak": 2092, "cpu": 0.02}]}
-{"name": "rust", "round": 2, "conns": 1, "row": ["bulk", "411025", {"rss": 160856, "peak": 160856, "cpu": 0.67}]}
-{"name": "rust", "round": 2, "conns": 1, "row": ["get", "30335", "31200", "60271", "77575", "404802", {"rss": 160860, "peak": 160860, "cpu": 1.0}]}
-{"name": "rust", "round": 2, "conns": 1, "row": ["email", "30064", "31060", "60304", "84396", "668117", {"rss": 160860, "peak": 160860, "cpu": 0.99}]}
-{"name": "rust", "round": 2, "conns": 1, "row": ["mixed", "28669", "31546", "67712", "152713", "936322", {"rss": 169896, "peak": 169896, "cpu": 1.0}]}
-{"name": "rust", "round": 2, "conns": 1, "row": ["insert", "27776", "31780", "70371", "156017", "728924", {"rss": 187468, "peak": 187468, "cpu": 0.97}]}
-{"name": "rust", "round": 2, "conns": 1, "row": ["cgroup_peak", 186284]}
-{"name": "blood", "round": 2, "conns": 1, "row": ["idle", {"rss": 1880, "peak": 1880, "cpu": 0.03}]}
-{"name": "blood", "round": 2, "conns": 1, "row": ["bulk", "448131", {"rss": 165040, "peak": 165040, "cpu": 0.58}]}
-{"name": "blood", "round": 2, "conns": 1, "row": ["get", "30459", "30879", "62227", "117029", "777996", {"rss": 165040, "peak": 165040, "cpu": 1.0}]}
-{"name": "blood", "round": 2, "conns": 1, "row": ["email", "29996", "31007", "61837", "112094", "673904", {"rss": 165040, "peak": 165040, "cpu": 0.99}]}
-{"name": "blood", "round": 2, "conns": 1, "row": ["mixed", "29096", "31320", "64057", "129429", "1884301", {"rss": 176588, "peak": 176588, "cpu": 0.98}]}
-{"name": "blood", "round": 2, "conns": 1, "row": ["insert", "28522", "31412", "64277", "135200", "501452", {"rss": 191956, "peak": 191956, "cpu": 0.96}]}
-{"name": "blood", "round": 2, "conns": 1, "row": ["cgroup_peak", 190992]}
+{"name": "rust", "round": 0, "conns": 1, "row": ["idle", {"rss": 2320, "peak": 2320, "cpu": 0.02}]}
+{"name": "rust", "round": 0, "conns": 1, "row": ["bulk", "434418", {"rss": 161060, "peak": 161060, "cpu": 0.62}]}
+{"name": "rust", "round": 0, "conns": 1, "row": ["get", "28638", "31411", "61753", "99990", "516257", {"rss": 161064, "peak": 161064, "cpu": 0.99}]}
+{"name": "rust", "round": 0, "conns": 1, "row": ["email", "28224", "31436", "62420", "111121", "505081", {"rss": 161064, "peak": 161064, "cpu": 0.98}]}
+{"name": "rust", "round": 0, "conns": 1, "row": ["mixed", "27278", "31957", "69020", "162226", "439517", {"rss": 169652, "peak": 169652, "cpu": 0.99}]}
+{"name": "rust", "round": 0, "conns": 1, "row": ["insert", "26561", "32081", "68243", "132237", "363366", {"rss": 186444, "peak": 186444, "cpu": 0.99}]}
+{"name": "rust", "round": 0, "conns": 1, "row": ["cgroup_peak", 184988]}
+{"name": "blood", "round": 0, "conns": 1, "row": ["idle", {"rss": 2044, "peak": 2044, "cpu": 0.03}]}
+{"name": "blood", "round": 0, "conns": 1, "row": ["bulk", "430115", {"rss": 165204, "peak": 165204, "cpu": 0.62}]}
+{"name": "blood", "round": 0, "conns": 1, "row": ["get", "28702", "31325", "61143", "102002", "362382", {"rss": 165204, "peak": 165204, "cpu": 0.99}]}
+{"name": "blood", "round": 0, "conns": 1, "row": ["email", "27941", "31493", "64132", "128532", "533336", {"rss": 165204, "peak": 165204, "cpu": 0.99}]}
+{"name": "blood", "round": 0, "conns": 1, "row": ["mixed", "27538", "31735", "64898", "121795", "2100813", {"rss": 176336, "peak": 176336, "cpu": 0.98}]}
+{"name": "blood", "round": 0, "conns": 1, "row": ["insert", "26946", "31817", "63950", "95276", "678137", {"rss": 190856, "peak": 190856, "cpu": 0.99}]}
+{"name": "blood", "round": 0, "conns": 1, "row": ["cgroup_peak", 189812]}
+{"name": "cpp", "round": 0, "conns": 1, "row": ["idle", {"rss": 1956, "peak": 1956, "cpu": 0.02}]}
+{"name": "cpp", "round": 0, "conns": 1, "row": ["bulk", "367220", {"rss": 160460, "peak": 245348, "cpu": 0.81}]}
+{"name": "cpp", "round": 0, "conns": 1, "row": ["get", "28528", "31285", "61303", "88968", "364676", {"rss": 160524, "peak": 245348, "cpu": 0.98}]}
+{"name": "cpp", "round": 0, "conns": 1, "row": ["email", "26970", "31647", "69740", "221164", "684939", {"rss": 160524, "peak": 245348, "cpu": 0.97}]}
+{"name": "cpp", "round": 0, "conns": 1, "row": ["mixed", "27464", "31852", "64184", "113619", "2099593", {"rss": 173340, "peak": 245348, "cpu": 0.99}]}
+{"name": "cpp", "round": 0, "conns": 1, "row": ["insert", "26788", "32095", "65389", "112529", "308348", {"rss": 187820, "peak": 245348, "cpu": 0.97}]}
+{"name": "cpp", "round": 0, "conns": 1, "row": ["cgroup_peak", 244664]}
+{"name": "blood", "round": 1, "conns": 1, "row": ["idle", {"rss": 1972, "peak": 1972, "cpu": 0.03}]}
+{"name": "blood", "round": 1, "conns": 1, "row": ["bulk", "444546", {"rss": 165132, "peak": 165132, "cpu": 0.58}]}
+{"name": "blood", "round": 1, "conns": 1, "row": ["get", "29386", "30743", "59386", "89924", "308667", {"rss": 165132, "peak": 165132, "cpu": 0.98}]}
+{"name": "blood", "round": 1, "conns": 1, "row": ["email", "28840", "31075", "60435", "90972", "567957", {"rss": 165132, "peak": 165132, "cpu": 0.98}]}
+{"name": "blood", "round": 1, "conns": 1, "row": ["mixed", "27820", "31769", "63018", "103651", "2050015", {"rss": 176340, "peak": 176340, "cpu": 0.99}]}
+{"name": "blood", "round": 1, "conns": 1, "row": ["insert", "27124", "31788", "64410", "130489", "390027", {"rss": 190952, "peak": 190952, "cpu": 0.98}]}
+{"name": "blood", "round": 1, "conns": 1, "row": ["cgroup_peak", 189832]}
+{"name": "cpp", "round": 1, "conns": 1, "row": ["idle", {"rss": 1952, "peak": 1952, "cpu": 0.03}]}
+{"name": "cpp", "round": 1, "conns": 1, "row": ["bulk", "373028", {"rss": 160456, "peak": 245384, "cpu": 0.79}]}
+{"name": "cpp", "round": 1, "conns": 1, "row": ["get", "28660", "31372", "62720", "115762", "373508", {"rss": 160460, "peak": 245384, "cpu": 0.99}]}
+{"name": "cpp", "round": 1, "conns": 1, "row": ["email", "28270", "31561", "63245", "118945", "379521", {"rss": 160460, "peak": 245384, "cpu": 0.99}]}
+{"name": "cpp", "round": 1, "conns": 1, "row": ["mixed", "27280", "31984", "69228", "147701", "1962686", {"rss": 173224, "peak": 245384, "cpu": 0.98}]}
+{"name": "cpp", "round": 1, "conns": 1, "row": ["insert", "26446", "32300", "69226", "145815", "584000", {"rss": 187524, "peak": 245384, "cpu": 0.98}]}
+{"name": "cpp", "round": 1, "conns": 1, "row": ["cgroup_peak", 244656]}
+{"name": "rust", "round": 1, "conns": 1, "row": ["idle", {"rss": 2272, "peak": 2272, "cpu": 0.03}]}
+{"name": "rust", "round": 1, "conns": 1, "row": ["bulk", "406953", {"rss": 160948, "peak": 160948, "cpu": 0.67}]}
+{"name": "rust", "round": 1, "conns": 1, "row": ["get", "28076", "31670", "65308", "123027", "407289", {"rss": 160952, "peak": 160952, "cpu": 0.99}]}
+{"name": "rust", "round": 1, "conns": 1, "row": ["email", "28322", "31479", "62212", "130074", "307447", {"rss": 160952, "peak": 160952, "cpu": 0.99}]}
+{"name": "rust", "round": 1, "conns": 1, "row": ["mixed", "27572", "31798", "67508", "154508", "390085", {"rss": 169636, "peak": 169636, "cpu": 0.98}]}
+{"name": "rust", "round": 1, "conns": 1, "row": ["insert", "26957", "32013", "66755", "113018", "315589", {"rss": 186700, "peak": 186700, "cpu": 0.96}]}
+{"name": "rust", "round": 1, "conns": 1, "row": ["cgroup_peak", 185476]}
+{"name": "cpp", "round": 2, "conns": 1, "row": ["idle", {"rss": 1976, "peak": 1976, "cpu": 0.03}]}
+{"name": "cpp", "round": 2, "conns": 1, "row": ["bulk", "394946", {"rss": 160480, "peak": 245504, "cpu": 0.74}]}
+{"name": "cpp", "round": 2, "conns": 1, "row": ["get", "28660", "31362", "63791", "125476", "386450", {"rss": 160484, "peak": 245504, "cpu": 0.99}]}
+{"name": "cpp", "round": 2, "conns": 1, "row": ["email", "27848", "31627", "64435", "121952", "1065799", {"rss": 160484, "peak": 245504, "cpu": 0.98}]}
+{"name": "cpp", "round": 2, "conns": 1, "row": ["mixed", "27754", "31776", "63994", "101265", "1996499", {"rss": 173376, "peak": 245504, "cpu": 0.99}]}
+{"name": "cpp", "round": 2, "conns": 1, "row": ["insert", "26952", "31982", "65146", "134416", "1324620", {"rss": 187952, "peak": 245504, "cpu": 0.98}]}
+{"name": "cpp", "round": 2, "conns": 1, "row": ["cgroup_peak", 244948]}
+{"name": "rust", "round": 2, "conns": 1, "row": ["idle", {"rss": 2268, "peak": 2268, "cpu": 0.02}]}
+{"name": "rust", "round": 2, "conns": 1, "row": ["bulk", "440805", {"rss": 161032, "peak": 161032, "cpu": 0.61}]}
+{"name": "rust", "round": 2, "conns": 1, "row": ["get", "28850", "31236", "62525", "112630", "408384", {"rss": 161036, "peak": 161036, "cpu": 0.99}]}
+{"name": "rust", "round": 2, "conns": 1, "row": ["email", "28373", "31399", "62807", "116772", "465487", {"rss": 161036, "peak": 161036, "cpu": 0.98}]}
+{"name": "rust", "round": 2, "conns": 1, "row": ["mixed", "27580", "31751", "66674", "141854", "453971", {"rss": 169720, "peak": 169720, "cpu": 0.99}]}
+{"name": "rust", "round": 2, "conns": 1, "row": ["insert", "26748", "32022", "69116", "144397", "612132", {"rss": 186636, "peak": 186636, "cpu": 0.97}]}
+{"name": "rust", "round": 2, "conns": 1, "row": ["cgroup_peak", 185268]}
+{"name": "blood", "round": 2, "conns": 1, "row": ["idle", {"rss": 2124, "peak": 2124, "cpu": 0.02}]}
+{"name": "blood", "round": 2, "conns": 1, "row": ["bulk", "424978", {"rss": 165284, "peak": 165284, "cpu": 0.62}]}
+{"name": "blood", "round": 2, "conns": 1, "row": ["get", "28827", "31127", "62556", "111604", "397825", {"rss": 165284, "peak": 165284, "cpu": 1.0}]}
+{"name": "blood", "round": 2, "conns": 1, "row": ["email", "28508", "31306", "62904", "127007", "455521", {"rss": 165284, "peak": 165284, "cpu": 0.98}]}
+{"name": "blood", "round": 2, "conns": 1, "row": ["mixed", "27856", "31692", "62621", "93520", "2137850", {"rss": 176500, "peak": 176500, "cpu": 0.98}]}
+{"name": "blood", "round": 2, "conns": 1, "row": ["insert", "27347", "31677", "62751", "107177", "509892", {"rss": 191236, "peak": 191236, "cpu": 0.97}]}
+{"name": "blood", "round": 2, "conns": 1, "row": ["cgroup_peak", 190136]}

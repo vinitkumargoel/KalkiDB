@@ -1,0 +1,840 @@
+{"name": "rust", "round": 0, "row": ["rate", "insert.num", "500000", "226945234", "500000"]}
+{"name": "rust", "round": 0, "row": ["spread", "insert.num", "509", "2523", "20826", "463879"]}
+{"name": "rust", "round": 0, "row": ["mem", "num", "14672421", "15800", "13000000"]}
+{"name": "rust", "round": 0, "row": ["rate", "seek.num", "1000000", "515072988", "2588412046796121704"]}
+{"name": "rust", "round": 0, "row": ["spread", "seek.num", "464", "956", "1326", "880944"]}
+{"name": "rust", "round": 0, "row": ["rate", "range100.num", "20000", "23063063", "1343124199206942085"]}
+{"name": "rust", "round": 0, "row": ["rate", "scan.num", "1000000", "7501754", "16061505352039932019"]}
+{"name": "rust", "round": 0, "row": ["check", "back.num", "17118598853685287290"]}
+{"name": "rust", "round": 0, "row": ["rate", "remove.num", "500000", "316111680", "500000"]}
+{"name": "rust", "round": 0, "row": ["check", "left.num", "5646599716341767254", "500000", "8740567"]}
+{"name": "rust", "round": 0, "row": ["rate", "append.num", "1000000", "160146435", "8419060"]}
+{"name": "rust", "round": 0, "row": ["rate", "insert.text", "500000", "246040781", "500000"]}
+{"name": "rust", "round": 0, "row": ["spread", "insert.text", "547", "2814", "21540", "426573"]}
+{"name": "rust", "round": 0, "row": ["mem", "text", "16986788", "18372", "21000000"]}
+{"name": "rust", "round": 0, "row": ["rate", "seek.text", "1000000", "510278737", "2588412046796121704"]}
+{"name": "rust", "round": 0, "row": ["spread", "seek.text", "471", "1117", "9651", "350628"]}
+{"name": "rust", "round": 0, "row": ["rate", "range100.text", "20000", "34436624", "1729666682330773683"]}
+{"name": "rust", "round": 0, "row": ["rate", "scan.text", "1000000", "7222512", "3303027770629730481"]}
+{"name": "rust", "round": 0, "row": ["check", "back.text", "6351067133939653812"]}
+{"name": "rust", "round": 0, "row": ["rate", "remove.text", "500000", "288342487", "500000"]}
+{"name": "rust", "round": 0, "row": ["check", "left.text", "17436070972176051195", "500000", "10063463"]}
+{"name": "rust", "round": 0, "row": ["rate", "append.text", "1000000", "176259568", "12289447"]}
+{"name": "rust", "round": 0, "row": ["rate", "field._id", "2000000", "34146680", "18284682603564704415"]}
+{"name": "rust", "round": 0, "row": ["rate", "field.city", "2000000", "46355219", "16989721395600679179"]}
+{"name": "rust", "round": 0, "row": ["rate", "field.score", "2000000", "98995367", "323984012135695211"]}
+{"name": "rust", "round": 0, "row": ["rate", "field.nothing", "2000000", "109028443", "0"]}
+{"name": "rust", "round": 0, "row": ["check", "pack.docs", "852994505283214827", "9519124"]}
+{"name": "rust", "round": 0, "row": ["rate", "pack.docs", "213647360", "448968377", "76152992"]}
+{"name": "rust", "round": 0, "row": ["rate", "unpack.docs", "213647360", "107402675", "473464"]}
+{"name": "rust", "round": 0, "row": ["check", "pack.text", "11618655751008514179", "2086413"]}
+{"name": "rust", "round": 0, "row": ["rate", "pack.text", "90439680", "295338008", "41728260"]}
+{"name": "rust", "round": 0, "row": ["rate", "unpack.text", "90439680", "83575188", "209860"]}
+{"name": "rust-v3", "round": 0, "row": ["rate", "insert.num", "500000", "224054987", "500000"]}
+{"name": "rust-v3", "round": 0, "row": ["spread", "insert.num", "494", "2429", "18318", "619913"]}
+{"name": "rust-v3", "round": 0, "row": ["mem", "num", "14672421", "15800", "13000000"]}
+{"name": "rust-v3", "round": 0, "row": ["rate", "seek.num", "1000000", "473224768", "2588412046796121704"]}
+{"name": "rust-v3", "round": 0, "row": ["spread", "seek.num", "444", "937", "1262", "595473"]}
+{"name": "rust-v3", "round": 0, "row": ["rate", "range100.num", "20000", "21804420", "1343124199206942085"]}
+{"name": "rust-v3", "round": 0, "row": ["rate", "scan.num", "1000000", "6698717", "16061505352039932019"]}
+{"name": "rust-v3", "round": 0, "row": ["check", "back.num", "17118598853685287290"]}
+{"name": "rust-v3", "round": 0, "row": ["rate", "remove.num", "500000", "279645462", "500000"]}
+{"name": "rust-v3", "round": 0, "row": ["check", "left.num", "5646599716341767254", "500000", "8740567"]}
+{"name": "rust-v3", "round": 0, "row": ["rate", "append.num", "1000000", "158729042", "8419060"]}
+{"name": "rust-v3", "round": 0, "row": ["rate", "insert.text", "500000", "248785042", "500000"]}
+{"name": "rust-v3", "round": 0, "row": ["spread", "insert.text", "566", "2911", "26446", "1544003"]}
+{"name": "rust-v3", "round": 0, "row": ["mem", "text", "16986788", "18332", "21000000"]}
+{"name": "rust-v3", "round": 0, "row": ["rate", "seek.text", "1000000", "548280479", "2588412046796121704"]}
+{"name": "rust-v3", "round": 0, "row": ["spread", "seek.text", "520", "1105", "1572", "238009"]}
+{"name": "rust-v3", "round": 0, "row": ["rate", "range100.text", "20000", "34088472", "1729666682330773683"]}
+{"name": "rust-v3", "round": 0, "row": ["rate", "scan.text", "1000000", "8881962", "3303027770629730481"]}
+{"name": "rust-v3", "round": 0, "row": ["check", "back.text", "6351067133939653812"]}
+{"name": "rust-v3", "round": 0, "row": ["rate", "remove.text", "500000", "306068417", "500000"]}
+{"name": "rust-v3", "round": 0, "row": ["check", "left.text", "17436070972176051195", "500000", "10063463"]}
+{"name": "rust-v3", "round": 0, "row": ["rate", "append.text", "1000000", "174808262", "12289447"]}
+{"name": "rust-v3", "round": 0, "row": ["rate", "field._id", "2000000", "43500403", "18284682603564704415"]}
+{"name": "rust-v3", "round": 0, "row": ["rate", "field.city", "2000000", "48554034", "16989721395600679179"]}
+{"name": "rust-v3", "round": 0, "row": ["rate", "field.score", "2000000", "125180504", "323984012135695211"]}
+{"name": "rust-v3", "round": 0, "row": ["rate", "field.nothing", "2000000", "147529970", "0"]}
+{"name": "rust-v3", "round": 0, "row": ["check", "pack.docs", "852994505283214827", "9519124"]}
+{"name": "rust-v3", "round": 0, "row": ["rate", "pack.docs", "213647360", "432495833", "76152992"]}
+{"name": "rust-v3", "round": 0, "row": ["rate", "unpack.docs", "213647360", "106056588", "473464"]}
+{"name": "rust-v3", "round": 0, "row": ["check", "pack.text", "11618655751008514179", "2086413"]}
+{"name": "rust-v3", "round": 0, "row": ["rate", "pack.text", "90439680", "286147907", "41728260"]}
+{"name": "rust-v3", "round": 0, "row": ["rate", "unpack.text", "90439680", "83590105", "209860"]}
+{"name": "rust-words", "round": 0, "row": ["rate", "insert.num", "500000", "204918862", "500000"]}
+{"name": "rust-words", "round": 0, "row": ["spread", "insert.num", "451", "2351", "14074", "113690"]}
+{"name": "rust-words", "round": 0, "row": ["mem", "num", "14672421", "15800", "13000000"]}
+{"name": "rust-words", "round": 0, "row": ["rate", "seek.num", "1000000", "395643607", "2588412046796121704"]}
+{"name": "rust-words", "round": 0, "row": ["spread", "seek.num", "392", "842", "1129", "136599"]}
+{"name": "rust-words", "round": 0, "row": ["rate", "range100.num", "20000", "20363105", "1343124199206942085"]}
+{"name": "rust-words", "round": 0, "row": ["rate", "scan.num", "1000000", "6965967", "16061505352039932019"]}
+{"name": "rust-words", "round": 0, "row": ["check", "back.num", "17118598853685287290"]}
+{"name": "rust-words", "round": 0, "row": ["rate", "remove.num", "500000", "224356351", "500000"]}
+{"name": "rust-words", "round": 0, "row": ["check", "left.num", "5646599716341767254", "500000", "8740567"]}
+{"name": "rust-words", "round": 0, "row": ["rate", "append.num", "1000000", "162033116", "8419060"]}
+{"name": "rust-words", "round": 0, "row": ["rate", "insert.text", "500000", "220136586", "500000"]}
+{"name": "rust-words", "round": 0, "row": ["spread", "insert.text", "507", "2764", "19726", "370524"]}
+{"name": "rust-words", "round": 0, "row": ["mem", "text", "16986788", "18308", "21000000"]}
+{"name": "rust-words", "round": 0, "row": ["rate", "seek.text", "1000000", "471097472", "2588412046796121704"]}
+{"name": "rust-words", "round": 0, "row": ["spread", "seek.text", "444", "938", "1237", "53214"]}
+{"name": "rust-words", "round": 0, "row": ["rate", "range100.text", "20000", "29505653", "1729666682330773683"]}
+{"name": "rust-words", "round": 0, "row": ["rate", "scan.text", "1000000", "10090747", "3303027770629730481"]}
+{"name": "rust-words", "round": 0, "row": ["check", "back.text", "6351067133939653812"]}
+{"name": "rust-words", "round": 0, "row": ["rate", "remove.text", "500000", "287579408", "500000"]}
+{"name": "rust-words", "round": 0, "row": ["check", "left.text", "17436070972176051195", "500000", "10063463"]}
+{"name": "rust-words", "round": 0, "row": ["rate", "append.text", "1000000", "175778265", "12289447"]}
+{"name": "rust-words", "round": 0, "row": ["rate", "field._id", "2000000", "36817259", "18284682603564704415"]}
+{"name": "rust-words", "round": 0, "row": ["rate", "field.city", "2000000", "46719374", "16989721395600679179"]}
+{"name": "rust-words", "round": 0, "row": ["rate", "field.score", "2000000", "105786923", "323984012135695211"]}
+{"name": "rust-words", "round": 0, "row": ["rate", "field.nothing", "2000000", "120701418", "0"]}
+{"name": "rust-words", "round": 0, "row": ["check", "pack.docs", "852994505283214827", "9519124"]}
+{"name": "rust-words", "round": 0, "row": ["rate", "pack.docs", "213647360", "434396559", "76152992"]}
+{"name": "rust-words", "round": 0, "row": ["rate", "unpack.docs", "213647360", "117248921", "473464"]}
+{"name": "rust-words", "round": 0, "row": ["check", "pack.text", "11618655751008514179", "2086413"]}
+{"name": "rust-words", "round": 0, "row": ["rate", "pack.text", "90439680", "290405744", "41728260"]}
+{"name": "rust-words", "round": 0, "row": ["rate", "unpack.text", "90439680", "82912693", "209860"]}
+{"name": "blood-plain", "round": 0, "row": ["rate", "insert.num", "500000", "227439863", "500000"]}
+{"name": "blood-plain", "round": 0, "row": ["spread", "insert.num", "621", "1918", "25240", "281601"]}
+{"name": "blood-plain", "round": 0, "row": ["mem", "num", "16553424", "20940", "13000000"]}
+{"name": "blood-plain", "round": 0, "row": ["rate", "seek.num", "1000000", "752216489", "2588412046796121704"]}
+{"name": "blood-plain", "round": 0, "row": ["spread", "seek.num", "794", "1560", "20025", "1184075"]}
+{"name": "blood-plain", "round": 0, "row": ["rate", "range100.num", "20000", "29673237", "1343124199206942085"]}
+{"name": "blood-plain", "round": 0, "row": ["rate", "scan.num", "1000000", "7297885", "16061505352039932019"]}
+{"name": "blood-plain", "round": 0, "row": ["check", "back.num", "17118598853685287290"]}
+{"name": "blood-plain", "round": 0, "row": ["rate", "remove.num", "500000", "350080812", "500000"]}
+{"name": "blood-plain", "round": 0, "row": ["check", "left.num", "5646599716341767254", "500000", "9703776"]}
+{"name": "blood-plain", "round": 0, "row": ["rate", "append.num", "1000000", "166386592", "10498704"]}
+{"name": "blood-plain", "round": 0, "row": ["rate", "insert.text", "500000", "247147099", "500000"]}
+{"name": "blood-plain", "round": 0, "row": ["spread", "insert.text", "719", "2148", "27883", "655806"]}
+{"name": "blood-plain", "round": 0, "row": ["mem", "text", "19054088", "23352", "21000000"]}
+{"name": "blood-plain", "round": 0, "row": ["rate", "seek.text", "1000000", "922127786", "2588412046796121704"]}
+{"name": "blood-plain", "round": 0, "row": ["spread", "seek.text", "848", "1626", "18634", "344573"]}
+{"name": "blood-plain", "round": 0, "row": ["rate", "range100.text", "20000", "32183395", "1729666682330773683"]}
+{"name": "blood-plain", "round": 0, "row": ["rate", "scan.text", "1000000", "6610422", "3303027770629730481"]}
+{"name": "blood-plain", "round": 0, "row": ["check", "back.text", "6351067133939653812"]}
+{"name": "blood-plain", "round": 0, "row": ["rate", "remove.text", "500000", "404386147", "500000"]}
+{"name": "blood-plain", "round": 0, "row": ["check", "left.text", "17436070972176051195", "500000", "11134408"]}
+{"name": "blood-plain", "round": 0, "row": ["rate", "append.text", "1000000", "189286871", "14621136"]}
+{"name": "blood-plain", "round": 0, "row": ["rate", "field._id", "2000000", "30990781", "18284682603564704415"]}
+{"name": "blood-plain", "round": 0, "row": ["rate", "field.city", "2000000", "47275972", "16989721395600679179"]}
+{"name": "blood-plain", "round": 0, "row": ["rate", "field.score", "2000000", "137877003", "323984012135695211"]}
+{"name": "blood-plain", "round": 0, "row": ["rate", "field.nothing", "2000000", "154769052", "0"]}
+{"name": "blood-plain", "round": 0, "row": ["check", "pack.docs", "852994505283214827", "9519124"]}
+{"name": "blood-plain", "round": 0, "row": ["rate", "pack.docs", "213647360", "438920397", "76152992"]}
+{"name": "blood-plain", "round": 0, "row": ["rate", "unpack.docs", "213647360", "96510830", "473464"]}
+{"name": "blood-plain", "round": 0, "row": ["extra", "pack-package.docs", "213647360", "198669832", "9566854"]}
+{"name": "blood-plain", "round": 0, "row": ["extra", "unpack-package.docs", "213647360", "76197720", "0"]}
+{"name": "blood-plain", "round": 0, "row": ["check", "pack.text", "11618655751008514179", "2086413"]}
+{"name": "blood-plain", "round": 0, "row": ["rate", "pack.text", "90439680", "330180751", "41728260"]}
+{"name": "blood-plain", "round": 0, "row": ["rate", "unpack.text", "90439680", "85073720", "209860"]}
+{"name": "blood-plain", "round": 0, "row": ["extra", "pack-package.text", "90439680", "180692418", "2117611"]}
+{"name": "blood-plain", "round": 0, "row": ["extra", "unpack-package.text", "90439680", "65408147", "0"]}
+{"name": "blood", "round": 0, "row": ["rate", "insert.num", "500000", "279444524", "500000"]}
+{"name": "blood", "round": 0, "row": ["spread", "insert.num", "780", "1702", "33587", "192524"]}
+{"name": "blood", "round": 0, "row": ["mem", "num", "16553424", "20940", "13000000"]}
+{"name": "blood", "round": 0, "row": ["rate", "seek.num", "1000000", "617603480", "2588412046796121704"]}
+{"name": "blood", "round": 0, "row": ["spread", "seek.num", "642", "1220", "2506", "676387"]}
+{"name": "blood", "round": 0, "row": ["rate", "range100.num", "20000", "31532952", "1343124199206942085"]}
+{"name": "blood", "round": 0, "row": ["rate", "scan.num", "1000000", "7439638", "16061505352039932019"]}
+{"name": "blood", "round": 0, "row": ["check", "back.num", "17118598853685287290"]}
+{"name": "blood", "round": 0, "row": ["rate", "remove.num", "500000", "401995540", "500000"]}
+{"name": "blood", "round": 0, "row": ["check", "left.num", "5646599716341767254", "500000", "9703776"]}
+{"name": "blood", "round": 0, "row": ["rate", "append.num", "1000000", "142998272", "10498704"]}
+{"name": "blood", "round": 0, "row": ["rate", "insert.text", "500000", "224512559", "500000"]}
+{"name": "blood", "round": 0, "row": ["spread", "insert.text", "537", "1469", "10560", "1548346"]}
+{"name": "blood", "round": 0, "row": ["mem", "text", "19054088", "23372", "21000000"]}
+{"name": "blood", "round": 0, "row": ["rate", "seek.text", "1000000", "468083254", "2588412046796121704"]}
+{"name": "blood", "round": 0, "row": ["spread", "seek.text", "457", "960", "1288", "48296"]}
+{"name": "blood", "round": 0, "row": ["rate", "range100.text", "20000", "24811794", "1729666682330773683"]}
+{"name": "blood", "round": 0, "row": ["rate", "scan.text", "1000000", "6138044", "3303027770629730481"]}
+{"name": "blood", "round": 0, "row": ["check", "back.text", "6351067133939653812"]}
+{"name": "blood", "round": 0, "row": ["rate", "remove.text", "500000", "281237541", "500000"]}
+{"name": "blood", "round": 0, "row": ["check", "left.text", "17436070972176051195", "500000", "11134408"]}
+{"name": "blood", "round": 0, "row": ["rate", "append.text", "1000000", "134400072", "14621136"]}
+{"name": "blood", "round": 0, "row": ["rate", "field._id", "2000000", "29865633", "18284682603564704415"]}
+{"name": "blood", "round": 0, "row": ["rate", "field.city", "2000000", "46164481", "16989721395600679179"]}
+{"name": "blood", "round": 0, "row": ["rate", "field.score", "2000000", "110372707", "323984012135695211"]}
+{"name": "blood", "round": 0, "row": ["rate", "field.nothing", "2000000", "115067327", "0"]}
+{"name": "blood", "round": 0, "row": ["check", "pack.docs", "852994505283214827", "9519124"]}
+{"name": "blood", "round": 0, "row": ["rate", "pack.docs", "213647360", "433386980", "76152992"]}
+{"name": "blood", "round": 0, "row": ["rate", "unpack.docs", "213647360", "96201796", "473464"]}
+{"name": "blood", "round": 0, "row": ["extra", "pack-package.docs", "213647360", "196341381", "9566854"]}
+{"name": "blood", "round": 0, "row": ["extra", "unpack-package.docs", "213647360", "74824588", "0"]}
+{"name": "blood", "round": 0, "row": ["check", "pack.text", "11618655751008514179", "2086413"]}
+{"name": "blood", "round": 0, "row": ["rate", "pack.text", "90439680", "304291180", "41728260"]}
+{"name": "blood", "round": 0, "row": ["rate", "unpack.text", "90439680", "80553521", "209860"]}
+{"name": "blood", "round": 0, "row": ["extra", "pack-package.text", "90439680", "171495932", "2117611"]}
+{"name": "blood", "round": 0, "row": ["extra", "unpack-package.text", "90439680", "64728814", "0"]}
+{"name": "rust-v3", "round": 1, "row": ["rate", "insert.num", "500000", "222951942", "500000"]}
+{"name": "rust-v3", "round": 1, "row": ["spread", "insert.num", "499", "2447", "15944", "88465"]}
+{"name": "rust-v3", "round": 1, "row": ["mem", "num", "14672421", "15812", "13000000"]}
+{"name": "rust-v3", "round": 1, "row": ["rate", "seek.num", "1000000", "457971398", "2588412046796121704"]}
+{"name": "rust-v3", "round": 1, "row": ["spread", "seek.num", "443", "906", "1206", "142447"]}
+{"name": "rust-v3", "round": 1, "row": ["rate", "range100.num", "20000", "21152028", "1343124199206942085"]}
+{"name": "rust-v3", "round": 1, "row": ["rate", "scan.num", "1000000", "6611813", "16061505352039932019"]}
+{"name": "rust-v3", "round": 1, "row": ["check", "back.num", "17118598853685287290"]}
+{"name": "rust-v3", "round": 1, "row": ["rate", "remove.num", "500000", "265685924", "500000"]}
+{"name": "rust-v3", "round": 1, "row": ["check", "left.num", "5646599716341767254", "500000", "8740567"]}
+{"name": "rust-v3", "round": 1, "row": ["rate", "append.num", "1000000", "148694682", "8419060"]}
+{"name": "rust-v3", "round": 1, "row": ["rate", "insert.text", "500000", "246341362", "500000"]}
+{"name": "rust-v3", "round": 1, "row": ["spread", "insert.text", "544", "2781", "22417", "303483"]}
+{"name": "rust-v3", "round": 1, "row": ["mem", "text", "16986788", "18308", "21000000"]}
+{"name": "rust-v3", "round": 1, "row": ["rate", "seek.text", "1000000", "525940435", "2588412046796121704"]}
+{"name": "rust-v3", "round": 1, "row": ["spread", "seek.text", "471", "996", "1375", "762656"]}
+{"name": "rust-v3", "round": 1, "row": ["rate", "range100.text", "20000", "24623486", "1729666682330773683"]}
+{"name": "rust-v3", "round": 1, "row": ["rate", "scan.text", "1000000", "7057250", "3303027770629730481"]}
+{"name": "rust-v3", "round": 1, "row": ["check", "back.text", "6351067133939653812"]}
+{"name": "rust-v3", "round": 1, "row": ["rate", "remove.text", "500000", "288233657", "500000"]}
+{"name": "rust-v3", "round": 1, "row": ["check", "left.text", "17436070972176051195", "500000", "10063463"]}
+{"name": "rust-v3", "round": 1, "row": ["rate", "append.text", "1000000", "174708564", "12289447"]}
+{"name": "rust-v3", "round": 1, "row": ["rate", "field._id", "2000000", "32123290", "18284682603564704415"]}
+{"name": "rust-v3", "round": 1, "row": ["rate", "field.city", "2000000", "44993233", "16989721395600679179"]}
+{"name": "rust-v3", "round": 1, "row": ["rate", "field.score", "2000000", "117355267", "323984012135695211"]}
+{"name": "rust-v3", "round": 1, "row": ["rate", "field.nothing", "2000000", "140539563", "0"]}
+{"name": "rust-v3", "round": 1, "row": ["check", "pack.docs", "852994505283214827", "9519124"]}
+{"name": "rust-v3", "round": 1, "row": ["rate", "pack.docs", "213647360", "430314167", "76152992"]}
+{"name": "rust-v3", "round": 1, "row": ["rate", "unpack.docs", "213647360", "106921099", "473464"]}
+{"name": "rust-v3", "round": 1, "row": ["check", "pack.text", "11618655751008514179", "2086413"]}
+{"name": "rust-v3", "round": 1, "row": ["rate", "pack.text", "90439680", "292600616", "41728260"]}
+{"name": "rust-v3", "round": 1, "row": ["rate", "unpack.text", "90439680", "84336851", "209860"]}
+{"name": "rust-words", "round": 1, "row": ["rate", "insert.num", "500000", "201692444", "500000"]}
+{"name": "rust-words", "round": 1, "row": ["spread", "insert.num", "456", "2366", "14268", "275122"]}
+{"name": "rust-words", "round": 1, "row": ["mem", "num", "14672421", "15828", "13000000"]}
+{"name": "rust-words", "round": 1, "row": ["rate", "seek.num", "1000000", "382699555", "2588412046796121704"]}
+{"name": "rust-words", "round": 1, "row": ["spread", "seek.num", "376", "768", "1049", "144207"]}
+{"name": "rust-words", "round": 1, "row": ["rate", "range100.num", "20000", "20512679", "1343124199206942085"]}
+{"name": "rust-words", "round": 1, "row": ["rate", "scan.num", "1000000", "6758384", "16061505352039932019"]}
+{"name": "rust-words", "round": 1, "row": ["check", "back.num", "17118598853685287290"]}
+{"name": "rust-words", "round": 1, "row": ["rate", "remove.num", "500000", "232721852", "500000"]}
+{"name": "rust-words", "round": 1, "row": ["check", "left.num", "5646599716341767254", "500000", "8740567"]}
+{"name": "rust-words", "round": 1, "row": ["rate", "append.num", "1000000", "159900151", "8419060"]}
+{"name": "rust-words", "round": 1, "row": ["rate", "insert.text", "500000", "218948237", "500000"]}
+{"name": "rust-words", "round": 1, "row": ["spread", "insert.text", "489", "2685", "15476", "246567"]}
+{"name": "rust-words", "round": 1, "row": ["mem", "text", "16986788", "18312", "21000000"]}
+{"name": "rust-words", "round": 1, "row": ["rate", "seek.text", "1000000", "438360352", "2588412046796121704"]}
+{"name": "rust-words", "round": 1, "row": ["spread", "seek.text", "431", "903", "1172", "55602"]}
+{"name": "rust-words", "round": 1, "row": ["rate", "range100.text", "20000", "24891860", "1729666682330773683"]}
+{"name": "rust-words", "round": 1, "row": ["rate", "scan.text", "1000000", "6983469", "3303027770629730481"]}
+{"name": "rust-words", "round": 1, "row": ["check", "back.text", "6351067133939653812"]}
+{"name": "rust-words", "round": 1, "row": ["rate", "remove.text", "500000", "248602470", "500000"]}
+{"name": "rust-words", "round": 1, "row": ["check", "left.text", "17436070972176051195", "500000", "10063463"]}
+{"name": "rust-words", "round": 1, "row": ["rate", "append.text", "1000000", "169474443", "12289447"]}
+{"name": "rust-words", "round": 1, "row": ["rate", "field._id", "2000000", "30529033", "18284682603564704415"]}
+{"name": "rust-words", "round": 1, "row": ["rate", "field.city", "2000000", "43951549", "16989721395600679179"]}
+{"name": "rust-words", "round": 1, "row": ["rate", "field.score", "2000000", "92035665", "323984012135695211"]}
+{"name": "rust-words", "round": 1, "row": ["rate", "field.nothing", "2000000", "93566042", "0"]}
+{"name": "rust-words", "round": 1, "row": ["check", "pack.docs", "852994505283214827", "9519124"]}
+{"name": "rust-words", "round": 1, "row": ["rate", "pack.docs", "213647360", "427808028", "76152992"]}
+{"name": "rust-words", "round": 1, "row": ["rate", "unpack.docs", "213647360", "106456346", "473464"]}
+{"name": "rust-words", "round": 1, "row": ["check", "pack.text", "11618655751008514179", "2086413"]}
+{"name": "rust-words", "round": 1, "row": ["rate", "pack.text", "90439680", "290348816", "41728260"]}
+{"name": "rust-words", "round": 1, "row": ["rate", "unpack.text", "90439680", "83630015", "209860"]}
+{"name": "blood-plain", "round": 1, "row": ["rate", "insert.num", "500000", "222665863", "500000"]}
+{"name": "blood-plain", "round": 1, "row": ["spread", "insert.num", "586", "1560", "11964", "382264"]}
+{"name": "blood-plain", "round": 1, "row": ["mem", "num", "16553424", "20912", "13000000"]}
+{"name": "blood-plain", "round": 1, "row": ["rate", "seek.num", "1000000", "694574272", "2588412046796121704"]}
+{"name": "blood-plain", "round": 1, "row": ["spread", "seek.num", "644", "1321", "1912", "188075"]}
+{"name": "blood-plain", "round": 1, "row": ["rate", "range100.num", "20000", "27778984", "1343124199206942085"]}
+{"name": "blood-plain", "round": 1, "row": ["rate", "scan.num", "1000000", "6628853", "16061505352039932019"]}
+{"name": "blood-plain", "round": 1, "row": ["check", "back.num", "17118598853685287290"]}
+{"name": "blood-plain", "round": 1, "row": ["rate", "remove.num", "500000", "330948651", "500000"]}
+{"name": "blood-plain", "round": 1, "row": ["check", "left.num", "5646599716341767254", "500000", "9703776"]}
+{"name": "blood-plain", "round": 1, "row": ["rate", "append.num", "1000000", "169056577", "10498704"]}
+{"name": "blood-plain", "round": 1, "row": ["rate", "insert.text", "500000", "247151449", "500000"]}
+{"name": "blood-plain", "round": 1, "row": ["spread", "insert.text", "683", "2015", "25624", "307736"]}
+{"name": "blood-plain", "round": 1, "row": ["mem", "text", "19054088", "23352", "21000000"]}
+{"name": "blood-plain", "round": 1, "row": ["rate", "seek.text", "1000000", "750593185", "2588412046796121704"]}
+{"name": "blood-plain", "round": 1, "row": ["spread", "seek.text", "789", "1540", "18452", "45243"]}
+{"name": "blood-plain", "round": 1, "row": ["rate", "range100.text", "20000", "28946454", "1729666682330773683"]}
+{"name": "blood-plain", "round": 1, "row": ["rate", "scan.text", "1000000", "6363318", "3303027770629730481"]}
+{"name": "blood-plain", "round": 1, "row": ["check", "back.text", "6351067133939653812"]}
+{"name": "blood-plain", "round": 1, "row": ["rate", "remove.text", "500000", "398146839", "500000"]}
+{"name": "blood-plain", "round": 1, "row": ["check", "left.text", "17436070972176051195", "500000", "11134408"]}
+{"name": "blood-plain", "round": 1, "row": ["rate", "append.text", "1000000", "183095405", "14621136"]}
+{"name": "blood-plain", "round": 1, "row": ["rate", "field._id", "2000000", "27156168", "18284682603564704415"]}
+{"name": "blood-plain", "round": 1, "row": ["rate", "field.city", "2000000", "45749755", "16989721395600679179"]}
+{"name": "blood-plain", "round": 1, "row": ["rate", "field.score", "2000000", "125792641", "323984012135695211"]}
+{"name": "blood-plain", "round": 1, "row": ["rate", "field.nothing", "2000000", "127109360", "0"]}
+{"name": "blood-plain", "round": 1, "row": ["check", "pack.docs", "852994505283214827", "9519124"]}
+{"name": "blood-plain", "round": 1, "row": ["rate", "pack.docs", "213647360", "434036635", "76152992"]}
+{"name": "blood-plain", "round": 1, "row": ["rate", "unpack.docs", "213647360", "96115887", "473464"]}
+{"name": "blood-plain", "round": 1, "row": ["extra", "pack-package.docs", "213647360", "191622486", "9566854"]}
+{"name": "blood-plain", "round": 1, "row": ["extra", "unpack-package.docs", "213647360", "74736575", "0"]}
+{"name": "blood-plain", "round": 1, "row": ["check", "pack.text", "11618655751008514179", "2086413"]}
+{"name": "blood-plain", "round": 1, "row": ["rate", "pack.text", "90439680", "301631417", "41728260"]}
+{"name": "blood-plain", "round": 1, "row": ["rate", "unpack.text", "90439680", "80397582", "209860"]}
+{"name": "blood-plain", "round": 1, "row": ["extra", "pack-package.text", "90439680", "172755940", "2117611"]}
+{"name": "blood-plain", "round": 1, "row": ["extra", "unpack-package.text", "90439680", "65031957", "0"]}
+{"name": "blood", "round": 1, "row": ["rate", "insert.num", "500000", "206169393", "500000"]}
+{"name": "blood", "round": 1, "row": ["spread", "insert.num", "500", "1209", "10118", "237242"]}
+{"name": "blood", "round": 1, "row": ["mem", "num", "16553424", "20912", "13000000"]}
+{"name": "blood", "round": 1, "row": ["rate", "seek.num", "1000000", "428743261", "2588412046796121704"]}
+{"name": "blood", "round": 1, "row": ["spread", "seek.num", "392", "796", "1078", "67157"]}
+{"name": "blood", "round": 1, "row": ["rate", "range100.num", "20000", "24269439", "1343124199206942085"]}
+{"name": "blood", "round": 1, "row": ["rate", "scan.num", "1000000", "6617823", "16061505352039932019"]}
+{"name": "blood", "round": 1, "row": ["check", "back.num", "17118598853685287290"]}
+{"name": "blood", "round": 1, "row": ["rate", "remove.num", "500000", "266629931", "500000"]}
+{"name": "blood", "round": 1, "row": ["check", "left.num", "5646599716341767254", "500000", "9703776"]}
+{"name": "blood", "round": 1, "row": ["rate", "append.num", "1000000", "143065479", "10498704"]}
+{"name": "blood", "round": 1, "row": ["rate", "insert.text", "500000", "227574548", "500000"]}
+{"name": "blood", "round": 1, "row": ["spread", "insert.text", "537", "1501", "10382", "262253"]}
+{"name": "blood", "round": 1, "row": ["mem", "text", "19054088", "23352", "21000000"]}
+{"name": "blood", "round": 1, "row": ["rate", "seek.text", "1000000", "509835794", "2588412046796121704"]}
+{"name": "blood", "round": 1, "row": ["spread", "seek.text", "474", "982", "1304", "1003463"]}
+{"name": "blood", "round": 1, "row": ["rate", "range100.text", "20000", "25461243", "1729666682330773683"]}
+{"name": "blood", "round": 1, "row": ["rate", "scan.text", "1000000", "6519205", "3303027770629730481"]}
+{"name": "blood", "round": 1, "row": ["check", "back.text", "6351067133939653812"]}
+{"name": "blood", "round": 1, "row": ["rate", "remove.text", "500000", "311972262", "500000"]}
+{"name": "blood", "round": 1, "row": ["check", "left.text", "17436070972176051195", "500000", "11134408"]}
+{"name": "blood", "round": 1, "row": ["rate", "append.text", "1000000", "133986729", "14621136"]}
+{"name": "blood", "round": 1, "row": ["rate", "field._id", "2000000", "57966328", "18284682603564704415"]}
+{"name": "blood", "round": 1, "row": ["rate", "field.city", "2000000", "69304212", "16989721395600679179"]}
+{"name": "blood", "round": 1, "row": ["rate", "field.score", "2000000", "181373039", "323984012135695211"]}
+{"name": "blood", "round": 1, "row": ["rate", "field.nothing", "2000000", "209010075", "0"]}
+{"name": "blood", "round": 1, "row": ["check", "pack.docs", "852994505283214827", "9519124"]}
+{"name": "blood", "round": 1, "row": ["rate", "pack.docs", "213647360", "432188522", "76152992"]}
+{"name": "blood", "round": 1, "row": ["rate", "unpack.docs", "213647360", "96944632", "473464"]}
+{"name": "blood", "round": 1, "row": ["extra", "pack-package.docs", "213647360", "192703658", "9566854"]}
+{"name": "blood", "round": 1, "row": ["extra", "unpack-package.docs", "213647360", "76310348", "0"]}
+{"name": "blood", "round": 1, "row": ["check", "pack.text", "11618655751008514179", "2086413"]}
+{"name": "blood", "round": 1, "row": ["rate", "pack.text", "90439680", "303518059", "41728260"]}
+{"name": "blood", "round": 1, "row": ["rate", "unpack.text", "90439680", "81479086", "209860"]}
+{"name": "blood", "round": 1, "row": ["extra", "pack-package.text", "90439680", "173821039", "2117611"]}
+{"name": "blood", "round": 1, "row": ["extra", "unpack-package.text", "90439680", "65291321", "0"]}
+{"name": "rust", "round": 1, "row": ["rate", "insert.num", "500000", "223394634", "500000"]}
+{"name": "rust", "round": 1, "row": ["spread", "insert.num", "498", "2429", "15615", "203630"]}
+{"name": "rust", "round": 1, "row": ["mem", "num", "14672421", "15804", "13000000"]}
+{"name": "rust", "round": 1, "row": ["rate", "seek.num", "1000000", "454270864", "2588412046796121704"]}
+{"name": "rust", "round": 1, "row": ["spread", "seek.num", "450", "936", "1302", "185181"]}
+{"name": "rust", "round": 1, "row": ["rate", "range100.num", "20000", "21229546", "1343124199206942085"]}
+{"name": "rust", "round": 1, "row": ["rate", "scan.num", "1000000", "6816721", "16061505352039932019"]}
+{"name": "rust", "round": 1, "row": ["check", "back.num", "17118598853685287290"]}
+{"name": "rust", "round": 1, "row": ["rate", "remove.num", "500000", "291778218", "500000"]}
+{"name": "rust", "round": 1, "row": ["check", "left.num", "5646599716341767254", "500000", "8740567"]}
+{"name": "rust", "round": 1, "row": ["rate", "append.num", "1000000", "168761740", "8419060"]}
+{"name": "rust", "round": 1, "row": ["rate", "insert.text", "500000", "242247433", "500000"]}
+{"name": "rust", "round": 1, "row": ["spread", "insert.text", "544", "2791", "21807", "589153"]}
+{"name": "rust", "round": 1, "row": ["mem", "text", "16986788", "18320", "21000000"]}
+{"name": "rust", "round": 1, "row": ["rate", "seek.text", "1000000", "546342934", "2588412046796121704"]}
+{"name": "rust", "round": 1, "row": ["spread", "seek.text", "474", "1011", "1373", "50167"]}
+{"name": "rust", "round": 1, "row": ["rate", "range100.text", "20000", "23892347", "1729666682330773683"]}
+{"name": "rust", "round": 1, "row": ["rate", "scan.text", "1000000", "7209381", "3303027770629730481"]}
+{"name": "rust", "round": 1, "row": ["check", "back.text", "6351067133939653812"]}
+{"name": "rust", "round": 1, "row": ["rate", "remove.text", "500000", "307265438", "500000"]}
+{"name": "rust", "round": 1, "row": ["check", "left.text", "17436070972176051195", "500000", "10063463"]}
+{"name": "rust", "round": 1, "row": ["rate", "append.text", "1000000", "178043921", "12289447"]}
+{"name": "rust", "round": 1, "row": ["rate", "field._id", "2000000", "37407393", "18284682603564704415"]}
+{"name": "rust", "round": 1, "row": ["rate", "field.city", "2000000", "45401555", "16989721395600679179"]}
+{"name": "rust", "round": 1, "row": ["rate", "field.score", "2000000", "114428488", "323984012135695211"]}
+{"name": "rust", "round": 1, "row": ["rate", "field.nothing", "2000000", "137124897", "0"]}
+{"name": "rust", "round": 1, "row": ["check", "pack.docs", "852994505283214827", "9519124"]}
+{"name": "rust", "round": 1, "row": ["rate", "pack.docs", "213647360", "447375215", "76152992"]}
+{"name": "rust", "round": 1, "row": ["rate", "unpack.docs", "213647360", "108048804", "473464"]}
+{"name": "rust", "round": 1, "row": ["check", "pack.text", "11618655751008514179", "2086413"]}
+{"name": "rust", "round": 1, "row": ["rate", "pack.text", "90439680", "290911004", "41728260"]}
+{"name": "rust", "round": 1, "row": ["rate", "unpack.text", "90439680", "83816531", "209860"]}
+{"name": "rust-words", "round": 2, "row": ["rate", "insert.num", "500000", "211734435", "500000"]}
+{"name": "rust-words", "round": 2, "row": ["spread", "insert.num", "457", "2417", "15063", "250919"]}
+{"name": "rust-words", "round": 2, "row": ["mem", "num", "14672421", "15800", "13000000"]}
+{"name": "rust-words", "round": 2, "row": ["rate", "seek.num", "1000000", "403486752", "2588412046796121704"]}
+{"name": "rust-words", "round": 2, "row": ["spread", "seek.num", "407", "909", "1232", "62937"]}
+{"name": "rust-words", "round": 2, "row": ["rate", "range100.num", "20000", "21400409", "1343124199206942085"]}
+{"name": "rust-words", "round": 2, "row": ["rate", "scan.num", "1000000", "6898696", "16061505352039932019"]}
+{"name": "rust-words", "round": 2, "row": ["check", "back.num", "17118598853685287290"]}
+{"name": "rust-words", "round": 2, "row": ["rate", "remove.num", "500000", "230569855", "500000"]}
+{"name": "rust-words", "round": 2, "row": ["check", "left.num", "5646599716341767254", "500000", "8740567"]}
+{"name": "rust-words", "round": 2, "row": ["rate", "append.num", "1000000", "158557108", "8419060"]}
+{"name": "rust-words", "round": 2, "row": ["rate", "insert.text", "500000", "225429292", "500000"]}
+{"name": "rust-words", "round": 2, "row": ["spread", "insert.text", "497", "2736", "18736", "330497"]}
+{"name": "rust-words", "round": 2, "row": ["mem", "text", "16986788", "18308", "21000000"]}
+{"name": "rust-words", "round": 2, "row": ["rate", "seek.text", "1000000", "490969670", "2588412046796121704"]}
+{"name": "rust-words", "round": 2, "row": ["spread", "seek.text", "461", "996", "1369", "185599"]}
+{"name": "rust-words", "round": 2, "row": ["rate", "range100.text", "20000", "26437954", "1729666682330773683"]}
+{"name": "rust-words", "round": 2, "row": ["rate", "scan.text", "1000000", "7253465", "3303027770629730481"]}
+{"name": "rust-words", "round": 2, "row": ["check", "back.text", "6351067133939653812"]}
+{"name": "rust-words", "round": 2, "row": ["rate", "remove.text", "500000", "281008964", "500000"]}
+{"name": "rust-words", "round": 2, "row": ["check", "left.text", "17436070972176051195", "500000", "10063463"]}
+{"name": "rust-words", "round": 2, "row": ["rate", "append.text", "1000000", "174486957", "12289447"]}
+{"name": "rust-words", "round": 2, "row": ["rate", "field._id", "2000000", "54083560", "18284682603564704415"]}
+{"name": "rust-words", "round": 2, "row": ["rate", "field.city", "2000000", "46440371", "16989721395600679179"]}
+{"name": "rust-words", "round": 2, "row": ["rate", "field.score", "2000000", "97955388", "323984012135695211"]}
+{"name": "rust-words", "round": 2, "row": ["rate", "field.nothing", "2000000", "131214453", "0"]}
+{"name": "rust-words", "round": 2, "row": ["check", "pack.docs", "852994505283214827", "9519124"]}
+{"name": "rust-words", "round": 2, "row": ["rate", "pack.docs", "213647360", "424650814", "76152992"]}
+{"name": "rust-words", "round": 2, "row": ["rate", "unpack.docs", "213647360", "106653251", "473464"]}
+{"name": "rust-words", "round": 2, "row": ["check", "pack.text", "11618655751008514179", "2086413"]}
+{"name": "rust-words", "round": 2, "row": ["rate", "pack.text", "90439680", "290372860", "41728260"]}
+{"name": "rust-words", "round": 2, "row": ["rate", "unpack.text", "90439680", "83051270", "209860"]}
+{"name": "blood-plain", "round": 2, "row": ["rate", "insert.num", "500000", "227004345", "500000"]}
+{"name": "blood-plain", "round": 2, "row": ["spread", "insert.num", "650", "1900", "25959", "344181"]}
+{"name": "blood-plain", "round": 2, "row": ["mem", "num", "16553424", "20912", "13000000"]}
+{"name": "blood-plain", "round": 2, "row": ["rate", "seek.num", "1000000", "745506826", "2588412046796121704"]}
+{"name": "blood-plain", "round": 2, "row": ["spread", "seek.num", "813", "1621", "20908", "2085856"]}
+{"name": "blood-plain", "round": 2, "row": ["rate", "range100.num", "20000", "29964976", "1343124199206942085"]}
+{"name": "blood-plain", "round": 2, "row": ["rate", "scan.num", "1000000", "6865390", "16061505352039932019"]}
+{"name": "blood-plain", "round": 2, "row": ["check", "back.num", "17118598853685287290"]}
+{"name": "blood-plain", "round": 2, "row": ["rate", "remove.num", "500000", "370354276", "500000"]}
+{"name": "blood-plain", "round": 2, "row": ["check", "left.num", "5646599716341767254", "500000", "9703776"]}
+{"name": "blood-plain", "round": 2, "row": ["rate", "append.num", "1000000", "167555250", "10498704"]}
+{"name": "blood-plain", "round": 2, "row": ["rate", "insert.text", "500000", "249453599", "500000"]}
+{"name": "blood-plain", "round": 2, "row": ["spread", "insert.text", "685", "1996", "26360", "479316"]}
+{"name": "blood-plain", "round": 2, "row": ["mem", "text", "19054088", "23352", "21000000"]}
+{"name": "blood-plain", "round": 2, "row": ["rate", "seek.text", "1000000", "896844772", "2588412046796121704"]}
+{"name": "blood-plain", "round": 2, "row": ["spread", "seek.text", "907", "1698", "20087", "454681"]}
+{"name": "blood-plain", "round": 2, "row": ["rate", "range100.text", "20000", "34775309", "1729666682330773683"]}
+{"name": "blood-plain", "round": 2, "row": ["rate", "scan.text", "1000000", "9274714", "3303027770629730481"]}
+{"name": "blood-plain", "round": 2, "row": ["check", "back.text", "6351067133939653812"]}
+{"name": "blood-plain", "round": 2, "row": ["rate", "remove.text", "500000", "389335436", "500000"]}
+{"name": "blood-plain", "round": 2, "row": ["check", "left.text", "17436070972176051195", "500000", "11134408"]}
+{"name": "blood-plain", "round": 2, "row": ["rate", "append.text", "1000000", "183328180", "14621136"]}
+{"name": "blood-plain", "round": 2, "row": ["rate", "field._id", "2000000", "38276630", "18284682603564704415"]}
+{"name": "blood-plain", "round": 2, "row": ["rate", "field.city", "2000000", "51635426", "16989721395600679179"]}
+{"name": "blood-plain", "round": 2, "row": ["rate", "field.score", "2000000", "132734417", "323984012135695211"]}
+{"name": "blood-plain", "round": 2, "row": ["rate", "field.nothing", "2000000", "154543113", "0"]}
+{"name": "blood-plain", "round": 2, "row": ["check", "pack.docs", "852994505283214827", "9519124"]}
+{"name": "blood-plain", "round": 2, "row": ["rate", "pack.docs", "213647360", "434211364", "76152992"]}
+{"name": "blood-plain", "round": 2, "row": ["rate", "unpack.docs", "213647360", "96168486", "473464"]}
+{"name": "blood-plain", "round": 2, "row": ["extra", "pack-package.docs", "213647360", "193622144", "9566854"]}
+{"name": "blood-plain", "round": 2, "row": ["extra", "unpack-package.docs", "213647360", "74884797", "0"]}
+{"name": "blood-plain", "round": 2, "row": ["check", "pack.text", "11618655751008514179", "2086413"]}
+{"name": "blood-plain", "round": 2, "row": ["rate", "pack.text", "90439680", "301655408", "41728260"]}
+{"name": "blood-plain", "round": 2, "row": ["rate", "unpack.text", "90439680", "80096702", "209860"]}
+{"name": "blood-plain", "round": 2, "row": ["extra", "pack-package.text", "90439680", "177328487", "2117611"]}
+{"name": "blood-plain", "round": 2, "row": ["extra", "unpack-package.text", "90439680", "65944781", "0"]}
+{"name": "blood", "round": 2, "row": ["rate", "insert.num", "500000", "205109942", "500000"]}
+{"name": "blood", "round": 2, "row": ["spread", "insert.num", "491", "1179", "9382", "255097"]}
+{"name": "blood", "round": 2, "row": ["mem", "num", "16553424", "20912", "13000000"]}
+{"name": "blood", "round": 2, "row": ["rate", "seek.num", "1000000", "453480641", "2588412046796121704"]}
+{"name": "blood", "round": 2, "row": ["spread", "seek.num", "427", "940", "1447", "295653"]}
+{"name": "blood", "round": 2, "row": ["rate", "range100.num", "20000", "26591227", "1343124199206942085"]}
+{"name": "blood", "round": 2, "row": ["rate", "scan.num", "1000000", "7048974", "16061505352039932019"]}
+{"name": "blood", "round": 2, "row": ["check", "back.num", "17118598853685287290"]}
+{"name": "blood", "round": 2, "row": ["rate", "remove.num", "500000", "290567799", "500000"]}
+{"name": "blood", "round": 2, "row": ["check", "left.num", "5646599716341767254", "500000", "9703776"]}
+{"name": "blood", "round": 2, "row": ["rate", "append.num", "1000000", "151886039", "10498704"]}
+{"name": "blood", "round": 2, "row": ["rate", "insert.text", "500000", "224429568", "500000"]}
+{"name": "blood", "round": 2, "row": ["spread", "insert.text", "550", "1566", "11492", "1105894"]}
+{"name": "blood", "round": 2, "row": ["mem", "text", "19054088", "23352", "21000000"]}
+{"name": "blood", "round": 2, "row": ["rate", "seek.text", "1000000", "543492883", "2588412046796121704"]}
+{"name": "blood", "round": 2, "row": ["spread", "seek.text", "484", "1021", "1417", "533673"]}
+{"name": "blood", "round": 2, "row": ["rate", "range100.text", "20000", "30978754", "1729666682330773683"]}
+{"name": "blood", "round": 2, "row": ["rate", "scan.text", "1000000", "7200820", "3303027770629730481"]}
+{"name": "blood", "round": 2, "row": ["check", "back.text", "6351067133939653812"]}
+{"name": "blood", "round": 2, "row": ["rate", "remove.text", "500000", "351385962", "500000"]}
+{"name": "blood", "round": 2, "row": ["check", "left.text", "17436070972176051195", "500000", "11134408"]}
+{"name": "blood", "round": 2, "row": ["rate", "append.text", "1000000", "134753160", "14621136"]}
+{"name": "blood", "round": 2, "row": ["rate", "field._id", "2000000", "34384862", "18284682603564704415"]}
+{"name": "blood", "round": 2, "row": ["rate", "field.city", "2000000", "48344401", "16989721395600679179"]}
+{"name": "blood", "round": 2, "row": ["rate", "field.score", "2000000", "156306683", "323984012135695211"]}
+{"name": "blood", "round": 2, "row": ["rate", "field.nothing", "2000000", "177019702", "0"]}
+{"name": "blood", "round": 2, "row": ["check", "pack.docs", "852994505283214827", "9519124"]}
+{"name": "blood", "round": 2, "row": ["rate", "pack.docs", "213647360", "436365543", "76152992"]}
+{"name": "blood", "round": 2, "row": ["rate", "unpack.docs", "213647360", "96478426", "473464"]}
+{"name": "blood", "round": 2, "row": ["extra", "pack-package.docs", "213647360", "192432636", "9566854"]}
+{"name": "blood", "round": 2, "row": ["extra", "unpack-package.docs", "213647360", "77626361", "0"]}
+{"name": "blood", "round": 2, "row": ["check", "pack.text", "11618655751008514179", "2086413"]}
+{"name": "blood", "round": 2, "row": ["rate", "pack.text", "90439680", "306301726", "41728260"]}
+{"name": "blood", "round": 2, "row": ["rate", "unpack.text", "90439680", "79950457", "209860"]}
+{"name": "blood", "round": 2, "row": ["extra", "pack-package.text", "90439680", "172504227", "2117611"]}
+{"name": "blood", "round": 2, "row": ["extra", "unpack-package.text", "90439680", "64891357", "0"]}
+{"name": "rust", "round": 2, "row": ["rate", "insert.num", "500000", "222563256", "500000"]}
+{"name": "rust", "round": 2, "row": ["spread", "insert.num", "496", "2411", "15760", "143673"]}
+{"name": "rust", "round": 2, "row": ["mem", "num", "14672421", "15804", "13000000"]}
+{"name": "rust", "round": 2, "row": ["rate", "seek.num", "1000000", "466538192", "2588412046796121704"]}
+{"name": "rust", "round": 2, "row": ["spread", "seek.num", "448", "878", "1232", "273865"]}
+{"name": "rust", "round": 2, "row": ["rate", "range100.num", "20000", "22757825", "1343124199206942085"]}
+{"name": "rust", "round": 2, "row": ["rate", "scan.num", "1000000", "6704524", "16061505352039932019"]}
+{"name": "rust", "round": 2, "row": ["check", "back.num", "17118598853685287290"]}
+{"name": "rust", "round": 2, "row": ["rate", "remove.num", "500000", "265755789", "500000"]}
+{"name": "rust", "round": 2, "row": ["check", "left.num", "5646599716341767254", "500000", "8740567"]}
+{"name": "rust", "round": 2, "row": ["rate", "append.num", "1000000", "157719282", "8419060"]}
+{"name": "rust", "round": 2, "row": ["rate", "insert.text", "500000", "239768023", "500000"]}
+{"name": "rust", "round": 2, "row": ["spread", "insert.text", "534", "2759", "18766", "767811"]}
+{"name": "rust", "round": 2, "row": ["mem", "text", "16986788", "18308", "21000000"]}
+{"name": "rust", "round": 2, "row": ["rate", "seek.text", "1000000", "522722525", "2588412046796121704"]}
+{"name": "rust", "round": 2, "row": ["spread", "seek.text", "486", "998", "1360", "134704"]}
+{"name": "rust", "round": 2, "row": ["rate", "range100.text", "20000", "25711808", "1729666682330773683"]}
+{"name": "rust", "round": 2, "row": ["rate", "scan.text", "1000000", "7103419", "3303027770629730481"]}
+{"name": "rust", "round": 2, "row": ["check", "back.text", "6351067133939653812"]}
+{"name": "rust", "round": 2, "row": ["rate", "remove.text", "500000", "300717841", "500000"]}
+{"name": "rust", "round": 2, "row": ["check", "left.text", "17436070972176051195", "500000", "10063463"]}
+{"name": "rust", "round": 2, "row": ["rate", "append.text", "1000000", "182895986", "12289447"]}
+{"name": "rust", "round": 2, "row": ["rate", "field._id", "2000000", "33235858", "18284682603564704415"]}
+{"name": "rust", "round": 2, "row": ["rate", "field.city", "2000000", "45898617", "16989721395600679179"]}
+{"name": "rust", "round": 2, "row": ["rate", "field.score", "2000000", "107499088", "323984012135695211"]}
+{"name": "rust", "round": 2, "row": ["rate", "field.nothing", "2000000", "119216257", "0"]}
+{"name": "rust", "round": 2, "row": ["check", "pack.docs", "852994505283214827", "9519124"]}
+{"name": "rust", "round": 2, "row": ["rate", "pack.docs", "213647360", "444981052", "76152992"]}
+{"name": "rust", "round": 2, "row": ["rate", "unpack.docs", "213647360", "106337494", "473464"]}
+{"name": "rust", "round": 2, "row": ["check", "pack.text", "11618655751008514179", "2086413"]}
+{"name": "rust", "round": 2, "row": ["rate", "pack.text", "90439680", "291325237", "41728260"]}
+{"name": "rust", "round": 2, "row": ["rate", "unpack.text", "90439680", "84605864", "209860"]}
+{"name": "rust-v3", "round": 2, "row": ["rate", "insert.num", "500000", "218644150", "500000"]}
+{"name": "rust-v3", "round": 2, "row": ["spread", "insert.num", "508", "2457", "18725", "539499"]}
+{"name": "rust-v3", "round": 2, "row": ["mem", "num", "14672421", "15812", "13000000"]}
+{"name": "rust-v3", "round": 2, "row": ["rate", "seek.num", "1000000", "492400514", "2588412046796121704"]}
+{"name": "rust-v3", "round": 2, "row": ["spread", "seek.num", "460", "973", "1350", "1066324"]}
+{"name": "rust-v3", "round": 2, "row": ["rate", "range100.num", "20000", "22472406", "1343124199206942085"]}
+{"name": "rust-v3", "round": 2, "row": ["rate", "scan.num", "1000000", "6801621", "16061505352039932019"]}
+{"name": "rust-v3", "round": 2, "row": ["check", "back.num", "17118598853685287290"]}
+{"name": "rust-v3", "round": 2, "row": ["rate", "remove.num", "500000", "273776012", "500000"]}
+{"name": "rust-v3", "round": 2, "row": ["check", "left.num", "5646599716341767254", "500000", "8740567"]}
+{"name": "rust-v3", "round": 2, "row": ["rate", "append.num", "1000000", "155782182", "8419060"]}
+{"name": "rust-v3", "round": 2, "row": ["rate", "insert.text", "500000", "318956308", "500000"]}
+{"name": "rust-v3", "round": 2, "row": ["spread", "insert.text", "828", "3413", "36209", "200341"]}
+{"name": "rust-v3", "round": 2, "row": ["mem", "text", "16986788", "18328", "21000000"]}
+{"name": "rust-v3", "round": 2, "row": ["rate", "seek.text", "1000000", "767179838", "2588412046796121704"]}
+{"name": "rust-v3", "round": 2, "row": ["spread", "seek.text", "729", "1380", "21033", "189560"]}
+{"name": "rust-v3", "round": 2, "row": ["rate", "range100.text", "20000", "40116271", "1729666682330773683"]}
+{"name": "rust-v3", "round": 2, "row": ["rate", "scan.text", "1000000", "10441280", "3303027770629730481"]}
+{"name": "rust-v3", "round": 2, "row": ["check", "back.text", "6351067133939653812"]}
+{"name": "rust-v3", "round": 2, "row": ["rate", "remove.text", "500000", "483907061", "500000"]}
+{"name": "rust-v3", "round": 2, "row": ["check", "left.text", "17436070972176051195", "500000", "10063463"]}
+{"name": "rust-v3", "round": 2, "row": ["rate", "append.text", "1000000", "177404706", "12289447"]}
+{"name": "rust-v3", "round": 2, "row": ["rate", "field._id", "2000000", "39197307", "18284682603564704415"]}
+{"name": "rust-v3", "round": 2, "row": ["rate", "field.city", "2000000", "44915732", "16989721395600679179"]}
+{"name": "rust-v3", "round": 2, "row": ["rate", "field.score", "2000000", "114483325", "323984012135695211"]}
+{"name": "rust-v3", "round": 2, "row": ["rate", "field.nothing", "2000000", "122835989", "0"]}
+{"name": "rust-v3", "round": 2, "row": ["check", "pack.docs", "852994505283214827", "9519124"]}
+{"name": "rust-v3", "round": 2, "row": ["rate", "pack.docs", "213647360", "428184756", "76152992"]}
+{"name": "rust-v3", "round": 2, "row": ["rate", "unpack.docs", "213647360", "105647734", "473464"]}
+{"name": "rust-v3", "round": 2, "row": ["check", "pack.text", "11618655751008514179", "2086413"]}
+{"name": "rust-v3", "round": 2, "row": ["rate", "pack.text", "90439680", "289483193", "41728260"]}
+{"name": "rust-v3", "round": 2, "row": ["rate", "unpack.text", "90439680", "84807391", "209860"]}
+{"name": "blood-plain", "round": 3, "row": ["rate", "insert.num", "500000", "231436466", "500000"]}
+{"name": "blood-plain", "round": 3, "row": ["spread", "insert.num", "659", "1946", "27092", "237796"]}
+{"name": "blood-plain", "round": 3, "row": ["mem", "num", "16553424", "20912", "13000000"]}
+{"name": "blood-plain", "round": 3, "row": ["rate", "seek.num", "1000000", "758955215", "2588412046796121704"]}
+{"name": "blood-plain", "round": 3, "row": ["spread", "seek.num", "760", "1497", "20010", "201212"]}
+{"name": "blood-plain", "round": 3, "row": ["rate", "range100.num", "20000", "29163489", "1343124199206942085"]}
+{"name": "blood-plain", "round": 3, "row": ["rate", "scan.num", "1000000", "6775305", "16061505352039932019"]}
+{"name": "blood-plain", "round": 3, "row": ["check", "back.num", "17118598853685287290"]}
+{"name": "blood-plain", "round": 3, "row": ["rate", "remove.num", "500000", "320645478", "500000"]}
+{"name": "blood-plain", "round": 3, "row": ["check", "left.num", "5646599716341767254", "500000", "9703776"]}
+{"name": "blood-plain", "round": 3, "row": ["rate", "append.num", "1000000", "177931314", "10498704"]}
+{"name": "blood-plain", "round": 3, "row": ["rate", "insert.text", "500000", "258552649", "500000"]}
+{"name": "blood-plain", "round": 3, "row": ["spread", "insert.text", "707", "2026", "26419", "1381164"]}
+{"name": "blood-plain", "round": 3, "row": ["mem", "text", "19054088", "23352", "21000000"]}
+{"name": "blood-plain", "round": 3, "row": ["rate", "seek.text", "1000000", "930835304", "2588412046796121704"]}
+{"name": "blood-plain", "round": 3, "row": ["spread", "seek.text", "980", "1761", "21360", "2774752"]}
+{"name": "blood-plain", "round": 3, "row": ["rate", "range100.text", "20000", "34548829", "1729666682330773683"]}
+{"name": "blood-plain", "round": 3, "row": ["rate", "scan.text", "1000000", "8561937", "3303027770629730481"]}
+{"name": "blood-plain", "round": 3, "row": ["check", "back.text", "6351067133939653812"]}
+{"name": "blood-plain", "round": 3, "row": ["rate", "remove.text", "500000", "455499351", "500000"]}
+{"name": "blood-plain", "round": 3, "row": ["check", "left.text", "17436070972176051195", "500000", "11134408"]}
+{"name": "blood-plain", "round": 3, "row": ["rate", "append.text", "1000000", "190202660", "14621136"]}
+{"name": "blood-plain", "round": 3, "row": ["rate", "field._id", "2000000", "34212591", "18284682603564704415"]}
+{"name": "blood-plain", "round": 3, "row": ["rate", "field.city", "2000000", "49872427", "16989721395600679179"]}
+{"name": "blood-plain", "round": 3, "row": ["rate", "field.score", "2000000", "122870407", "323984012135695211"]}
+{"name": "blood-plain", "round": 3, "row": ["rate", "field.nothing", "2000000", "141861162", "0"]}
+{"name": "blood-plain", "round": 3, "row": ["check", "pack.docs", "852994505283214827", "9519124"]}
+{"name": "blood-plain", "round": 3, "row": ["rate", "pack.docs", "213647360", "435449025", "76152992"]}
+{"name": "blood-plain", "round": 3, "row": ["rate", "unpack.docs", "213647360", "98746411", "473464"]}
+{"name": "blood-plain", "round": 3, "row": ["extra", "pack-package.docs", "213647360", "193202481", "9566854"]}
+{"name": "blood-plain", "round": 3, "row": ["extra", "unpack-package.docs", "213647360", "75338775", "0"]}
+{"name": "blood-plain", "round": 3, "row": ["check", "pack.text", "11618655751008514179", "2086413"]}
+{"name": "blood-plain", "round": 3, "row": ["rate", "pack.text", "90439680", "302932541", "41728260"]}
+{"name": "blood-plain", "round": 3, "row": ["rate", "unpack.text", "90439680", "80474166", "209860"]}
+{"name": "blood-plain", "round": 3, "row": ["extra", "pack-package.text", "90439680", "172577905", "2117611"]}
+{"name": "blood-plain", "round": 3, "row": ["extra", "unpack-package.text", "90439680", "64877208", "0"]}
+{"name": "blood", "round": 3, "row": ["rate", "insert.num", "500000", "205295570", "500000"]}
+{"name": "blood", "round": 3, "row": ["spread", "insert.num", "496", "1167", "9918", "188804"]}
+{"name": "blood", "round": 3, "row": ["mem", "num", "16553424", "20912", "13000000"]}
+{"name": "blood", "round": 3, "row": ["rate", "seek.num", "1000000", "409685957", "2588412046796121704"]}
+{"name": "blood", "round": 3, "row": ["spread", "seek.num", "395", "793", "1071", "1163931"]}
+{"name": "blood", "round": 3, "row": ["rate", "range100.num", "20000", "24879234", "1343124199206942085"]}
+{"name": "blood", "round": 3, "row": ["rate", "scan.num", "1000000", "6604845", "16061505352039932019"]}
+{"name": "blood", "round": 3, "row": ["check", "back.num", "17118598853685287290"]}
+{"name": "blood", "round": 3, "row": ["rate", "remove.num", "500000", "263799371", "500000"]}
+{"name": "blood", "round": 3, "row": ["check", "left.num", "5646599716341767254", "500000", "9703776"]}
+{"name": "blood", "round": 3, "row": ["rate", "append.num", "1000000", "142782200", "10498704"]}
+{"name": "blood", "round": 3, "row": ["rate", "insert.text", "500000", "226032066", "500000"]}
+{"name": "blood", "round": 3, "row": ["spread", "insert.text", "540", "1440", "10623", "362034"]}
+{"name": "blood", "round": 3, "row": ["mem", "text", "19054088", "23352", "21000000"]}
+{"name": "blood", "round": 3, "row": ["rate", "seek.text", "1000000", "481496799", "2588412046796121704"]}
+{"name": "blood", "round": 3, "row": ["spread", "seek.text", "470", "991", "1336", "143271"]}
+{"name": "blood", "round": 3, "row": ["rate", "range100.text", "20000", "26056663", "1729666682330773683"]}
+{"name": "blood", "round": 3, "row": ["rate", "scan.text", "1000000", "6442656", "3303027770629730481"]}
+{"name": "blood", "round": 3, "row": ["check", "back.text", "6351067133939653812"]}
+{"name": "blood", "round": 3, "row": ["rate", "remove.text", "500000", "300473522", "500000"]}
+{"name": "blood", "round": 3, "row": ["check", "left.text", "17436070972176051195", "500000", "11134408"]}
+{"name": "blood", "round": 3, "row": ["rate", "append.text", "1000000", "133728059", "14621136"]}
+{"name": "blood", "round": 3, "row": ["rate", "field._id", "2000000", "29651841", "18284682603564704415"]}
+{"name": "blood", "round": 3, "row": ["rate", "field.city", "2000000", "47275108", "16989721395600679179"]}
+{"name": "blood", "round": 3, "row": ["rate", "field.score", "2000000", "114056452", "323984012135695211"]}
+{"name": "blood", "round": 3, "row": ["rate", "field.nothing", "2000000", "111425386", "0"]}
+{"name": "blood", "round": 3, "row": ["check", "pack.docs", "852994505283214827", "9519124"]}
+{"name": "blood", "round": 3, "row": ["rate", "pack.docs", "213647360", "436735798", "76152992"]}
+{"name": "blood", "round": 3, "row": ["rate", "unpack.docs", "213647360", "96104780", "473464"]}
+{"name": "blood", "round": 3, "row": ["extra", "pack-package.docs", "213647360", "192843141", "9566854"]}
+{"name": "blood", "round": 3, "row": ["extra", "unpack-package.docs", "213647360", "76074956", "0"]}
+{"name": "blood", "round": 3, "row": ["check", "pack.text", "11618655751008514179", "2086413"]}
+{"name": "blood", "round": 3, "row": ["rate", "pack.text", "90439680", "306281543", "41728260"]}
+{"name": "blood", "round": 3, "row": ["rate", "unpack.text", "90439680", "80221100", "209860"]}
+{"name": "blood", "round": 3, "row": ["extra", "pack-package.text", "90439680", "171709441", "2117611"]}
+{"name": "blood", "round": 3, "row": ["extra", "unpack-package.text", "90439680", "65080075", "0"]}
+{"name": "rust", "round": 3, "row": ["rate", "insert.num", "500000", "225726274", "500000"]}
+{"name": "rust", "round": 3, "row": ["spread", "insert.num", "504", "2380", "15203", "120345"]}
+{"name": "rust", "round": 3, "row": ["mem", "num", "14672421", "15804", "13000000"]}
+{"name": "rust", "round": 3, "row": ["rate", "seek.num", "1000000", "457585087", "2588412046796121704"]}
+{"name": "rust", "round": 3, "row": ["spread", "seek.num", "450", "887", "1209", "115454"]}
+{"name": "rust", "round": 3, "row": ["rate", "range100.num", "20000", "21480293", "1343124199206942085"]}
+{"name": "rust", "round": 3, "row": ["rate", "scan.num", "1000000", "6730404", "16061505352039932019"]}
+{"name": "rust", "round": 3, "row": ["check", "back.num", "17118598853685287290"]}
+{"name": "rust", "round": 3, "row": ["rate", "remove.num", "500000", "264958067", "500000"]}
+{"name": "rust", "round": 3, "row": ["check", "left.num", "5646599716341767254", "500000", "8740567"]}
+{"name": "rust", "round": 3, "row": ["rate", "append.num", "1000000", "159938008", "8419060"]}
+{"name": "rust", "round": 3, "row": ["rate", "insert.text", "500000", "242227835", "500000"]}
+{"name": "rust", "round": 3, "row": ["spread", "insert.text", "530", "2769", "20018", "563842"]}
+{"name": "rust", "round": 3, "row": ["mem", "text", "16986788", "18316", "21000000"]}
+{"name": "rust", "round": 3, "row": ["rate", "seek.text", "1000000", "512113205", "2588412046796121704"]}
+{"name": "rust", "round": 3, "row": ["spread", "seek.text", "462", "917", "1228", "137109"]}
+{"name": "rust", "round": 3, "row": ["rate", "range100.text", "20000", "22804787", "1729666682330773683"]}
+{"name": "rust", "round": 3, "row": ["rate", "scan.text", "1000000", "6998290", "3303027770629730481"]}
+{"name": "rust", "round": 3, "row": ["check", "back.text", "6351067133939653812"]}
+{"name": "rust", "round": 3, "row": ["rate", "remove.text", "500000", "275662231", "500000"]}
+{"name": "rust", "round": 3, "row": ["check", "left.text", "17436070972176051195", "500000", "10063463"]}
+{"name": "rust", "round": 3, "row": ["rate", "append.text", "1000000", "174041527", "12289447"]}
+{"name": "rust", "round": 3, "row": ["rate", "field._id", "2000000", "30799801", "18284682603564704415"]}
+{"name": "rust", "round": 3, "row": ["rate", "field.city", "2000000", "45077386", "16989721395600679179"]}
+{"name": "rust", "round": 3, "row": ["rate", "field.score", "2000000", "103322959", "323984012135695211"]}
+{"name": "rust", "round": 3, "row": ["rate", "field.nothing", "2000000", "109668620", "0"]}
+{"name": "rust", "round": 3, "row": ["check", "pack.docs", "852994505283214827", "9519124"]}
+{"name": "rust", "round": 3, "row": ["rate", "pack.docs", "213647360", "446218895", "76152992"]}
+{"name": "rust", "round": 3, "row": ["rate", "unpack.docs", "213647360", "108970837", "473464"]}
+{"name": "rust", "round": 3, "row": ["check", "pack.text", "11618655751008514179", "2086413"]}
+{"name": "rust", "round": 3, "row": ["rate", "pack.text", "90439680", "289962491", "41728260"]}
+{"name": "rust", "round": 3, "row": ["rate", "unpack.text", "90439680", "83587897", "209860"]}
+{"name": "rust-v3", "round": 3, "row": ["rate", "insert.num", "500000", "224114515", "500000"]}
+{"name": "rust-v3", "round": 3, "row": ["spread", "insert.num", "487", "2361", "14745", "217488"]}
+{"name": "rust-v3", "round": 3, "row": ["mem", "num", "14672421", "15804", "13000000"]}
+{"name": "rust-v3", "round": 3, "row": ["rate", "seek.num", "1000000", "450232386", "2588412046796121704"]}
+{"name": "rust-v3", "round": 3, "row": ["spread", "seek.num", "441", "877", "1203", "138729"]}
+{"name": "rust-v3", "round": 3, "row": ["rate", "range100.num", "20000", "21748319", "1343124199206942085"]}
+{"name": "rust-v3", "round": 3, "row": ["rate", "scan.num", "1000000", "6758439", "16061505352039932019"]}
+{"name": "rust-v3", "round": 3, "row": ["check", "back.num", "17118598853685287290"]}
+{"name": "rust-v3", "round": 3, "row": ["rate", "remove.num", "500000", "255216696", "500000"]}
+{"name": "rust-v3", "round": 3, "row": ["check", "left.num", "5646599716341767254", "500000", "8740567"]}
+{"name": "rust-v3", "round": 3, "row": ["rate", "append.num", "1000000", "150225959", "8419060"]}
+{"name": "rust-v3", "round": 3, "row": ["rate", "insert.text", "500000", "237878307", "500000"]}
+{"name": "rust-v3", "round": 3, "row": ["spread", "insert.text", "530", "2757", "18295", "255311"]}
+{"name": "rust-v3", "round": 3, "row": ["mem", "text", "16986788", "18324", "21000000"]}
+{"name": "rust-v3", "round": 3, "row": ["rate", "seek.text", "1000000", "496830311", "2588412046796121704"]}
+{"name": "rust-v3", "round": 3, "row": ["spread", "seek.text", "479", "991", "1409", "597193"]}
+{"name": "rust-v3", "round": 3, "row": ["rate", "range100.text", "20000", "24065808", "1729666682330773683"]}
+{"name": "rust-v3", "round": 3, "row": ["rate", "scan.text", "1000000", "7266740", "3303027770629730481"]}
+{"name": "rust-v3", "round": 3, "row": ["check", "back.text", "6351067133939653812"]}
+{"name": "rust-v3", "round": 3, "row": ["rate", "remove.text", "500000", "289293540", "500000"]}
+{"name": "rust-v3", "round": 3, "row": ["check", "left.text", "17436070972176051195", "500000", "10063463"]}
+{"name": "rust-v3", "round": 3, "row": ["rate", "append.text", "1000000", "174538817", "12289447"]}
+{"name": "rust-v3", "round": 3, "row": ["rate", "field._id", "2000000", "34315759", "18284682603564704415"]}
+{"name": "rust-v3", "round": 3, "row": ["rate", "field.city", "2000000", "44164407", "16989721395600679179"]}
+{"name": "rust-v3", "round": 3, "row": ["rate", "field.score", "2000000", "93034737", "323984012135695211"]}
+{"name": "rust-v3", "round": 3, "row": ["rate", "field.nothing", "2000000", "90039390", "0"]}
+{"name": "rust-v3", "round": 3, "row": ["check", "pack.docs", "852994505283214827", "9519124"]}
+{"name": "rust-v3", "round": 3, "row": ["rate", "pack.docs", "213647360", "428604832", "76152992"]}
+{"name": "rust-v3", "round": 3, "row": ["rate", "unpack.docs", "213647360", "108169635", "473464"]}
+{"name": "rust-v3", "round": 3, "row": ["check", "pack.text", "11618655751008514179", "2086413"]}
+{"name": "rust-v3", "round": 3, "row": ["rate", "pack.text", "90439680", "289577431", "41728260"]}
+{"name": "rust-v3", "round": 3, "row": ["rate", "unpack.text", "90439680", "84216332", "209860"]}
+{"name": "rust-words", "round": 3, "row": ["rate", "insert.num", "500000", "197028518", "500000"]}
+{"name": "rust-words", "round": 3, "row": ["spread", "insert.num", "451", "2365", "15553", "1045860"]}
+{"name": "rust-words", "round": 3, "row": ["mem", "num", "14672421", "15800", "13000000"]}
+{"name": "rust-words", "round": 3, "row": ["rate", "seek.num", "1000000", "388054082", "2588412046796121704"]}
+{"name": "rust-words", "round": 3, "row": ["spread", "seek.num", "372", "746", "1050", "186868"]}
+{"name": "rust-words", "round": 3, "row": ["rate", "range100.num", "20000", "19600280", "1343124199206942085"]}
+{"name": "rust-words", "round": 3, "row": ["rate", "scan.num", "1000000", "6688211", "16061505352039932019"]}
+{"name": "rust-words", "round": 3, "row": ["check", "back.num", "17118598853685287290"]}
+{"name": "rust-words", "round": 3, "row": ["rate", "remove.num", "500000", "212944823", "500000"]}
+{"name": "rust-words", "round": 3, "row": ["check", "left.num", "5646599716341767254", "500000", "8740567"]}
+{"name": "rust-words", "round": 3, "row": ["rate", "append.num", "1000000", "157627689", "8419060"]}
+{"name": "rust-words", "round": 3, "row": ["rate", "insert.text", "500000", "218949089", "500000"]}
+{"name": "rust-words", "round": 3, "row": ["spread", "insert.text", "489", "2683", "13528", "74020"]}
+{"name": "rust-words", "round": 3, "row": ["mem", "text", "16986788", "18312", "21000000"]}
+{"name": "rust-words", "round": 3, "row": ["rate", "seek.text", "1000000", "432517248", "2588412046796121704"]}
+{"name": "rust-words", "round": 3, "row": ["spread", "seek.text", "399", "785", "1034", "53485"]}
+{"name": "rust-words", "round": 3, "row": ["rate", "range100.text", "20000", "20845729", "1729666682330773683"]}
+{"name": "rust-words", "round": 3, "row": ["rate", "scan.text", "1000000", "6839448", "3303027770629730481"]}
+{"name": "rust-words", "round": 3, "row": ["check", "back.text", "6351067133939653812"]}
+{"name": "rust-words", "round": 3, "row": ["rate", "remove.text", "500000", "243973915", "500000"]}
+{"name": "rust-words", "round": 3, "row": ["check", "left.text", "17436070972176051195", "500000", "10063463"]}
+{"name": "rust-words", "round": 3, "row": ["rate", "append.text", "1000000", "167752102", "12289447"]}
+{"name": "rust-words", "round": 3, "row": ["rate", "field._id", "2000000", "32679202", "18284682603564704415"]}
+{"name": "rust-words", "round": 3, "row": ["rate", "field.city", "2000000", "44138272", "16989721395600679179"]}
+{"name": "rust-words", "round": 3, "row": ["rate", "field.score", "2000000", "94776522", "323984012135695211"]}
+{"name": "rust-words", "round": 3, "row": ["rate", "field.nothing", "2000000", "87839460", "0"]}
+{"name": "rust-words", "round": 3, "row": ["check", "pack.docs", "852994505283214827", "9519124"]}
+{"name": "rust-words", "round": 3, "row": ["rate", "pack.docs", "213647360", "426285566", "76152992"]}
+{"name": "rust-words", "round": 3, "row": ["rate", "unpack.docs", "213647360", "106211284", "473464"]}
+{"name": "rust-words", "round": 3, "row": ["check", "pack.text", "11618655751008514179", "2086413"]}
+{"name": "rust-words", "round": 3, "row": ["rate", "pack.text", "90439680", "288498173", "41728260"]}
+{"name": "rust-words", "round": 3, "row": ["rate", "unpack.text", "90439680", "82965310", "209860"]}
+{"name": "blood", "round": 4, "row": ["rate", "insert.num", "500000", "206815962", "500000"]}
+{"name": "blood", "round": 4, "row": ["spread", "insert.num", "492", "1078", "8789", "186296"]}
+{"name": "blood", "round": 4, "row": ["mem", "num", "16553424", "20912", "13000000"]}
+{"name": "blood", "round": 4, "row": ["rate", "seek.num", "1000000", "408208654", "2588412046796121704"]}
+{"name": "blood", "round": 4, "row": ["spread", "seek.num", "397", "783", "1059", "47893"]}
+{"name": "blood", "round": 4, "row": ["rate", "range100.num", "20000", "23865454", "1343124199206942085"]}
+{"name": "blood", "round": 4, "row": ["rate", "scan.num", "1000000", "6761340", "16061505352039932019"]}
+{"name": "blood", "round": 4, "row": ["check", "back.num", "17118598853685287290"]}
+{"name": "blood", "round": 4, "row": ["rate", "remove.num", "500000", "264586848", "500000"]}
+{"name": "blood", "round": 4, "row": ["check", "left.num", "5646599716341767254", "500000", "9703776"]}
+{"name": "blood", "round": 4, "row": ["rate", "append.num", "1000000", "142268258", "10498704"]}
+{"name": "blood", "round": 4, "row": ["rate", "insert.text", "500000", "227380787", "500000"]}
+{"name": "blood", "round": 4, "row": ["spread", "insert.text", "518", "1274", "9046", "199797"]}
+{"name": "blood", "round": 4, "row": ["mem", "text", "19054088", "23368", "21000000"]}
+{"name": "blood", "round": 4, "row": ["rate", "seek.text", "1000000", "440657227", "2588412046796121704"]}
+{"name": "blood", "round": 4, "row": ["spread", "seek.text", "419", "813", "1063", "70913"]}
+{"name": "blood", "round": 4, "row": ["rate", "range100.text", "20000", "24199060", "1729666682330773683"]}
+{"name": "blood", "round": 4, "row": ["rate", "scan.text", "1000000", "6080425", "3303027770629730481"]}
+{"name": "blood", "round": 4, "row": ["check", "back.text", "6351067133939653812"]}
+{"name": "blood", "round": 4, "row": ["rate", "remove.text", "500000", "277144959", "500000"]}
+{"name": "blood", "round": 4, "row": ["check", "left.text", "17436070972176051195", "500000", "11134408"]}
+{"name": "blood", "round": 4, "row": ["rate", "append.text", "1000000", "133517280", "14621136"]}
+{"name": "blood", "round": 4, "row": ["rate", "field._id", "2000000", "27627430", "18284682603564704415"]}
+{"name": "blood", "round": 4, "row": ["rate", "field.city", "2000000", "45224642", "16989721395600679179"]}
+{"name": "blood", "round": 4, "row": ["rate", "field.score", "2000000", "121105471", "323984012135695211"]}
+{"name": "blood", "round": 4, "row": ["rate", "field.nothing", "2000000", "125405295", "0"]}
+{"name": "blood", "round": 4, "row": ["check", "pack.docs", "852994505283214827", "9519124"]}
+{"name": "blood", "round": 4, "row": ["rate", "pack.docs", "213647360", "432313509", "76152992"]}
+{"name": "blood", "round": 4, "row": ["rate", "unpack.docs", "213647360", "97681425", "473464"]}
+{"name": "blood", "round": 4, "row": ["extra", "pack-package.docs", "213647360", "191943342", "9566854"]}
+{"name": "blood", "round": 4, "row": ["extra", "unpack-package.docs", "213647360", "76247253", "0"]}
+{"name": "blood", "round": 4, "row": ["check", "pack.text", "11618655751008514179", "2086413"]}
+{"name": "blood", "round": 4, "row": ["rate", "pack.text", "90439680", "301355652", "41728260"]}
+{"name": "blood", "round": 4, "row": ["rate", "unpack.text", "90439680", "79899111", "209860"]}
+{"name": "blood", "round": 4, "row": ["extra", "pack-package.text", "90439680", "172137878", "2117611"]}
+{"name": "blood", "round": 4, "row": ["extra", "unpack-package.text", "90439680", "64732258", "0"]}
+{"name": "rust", "round": 4, "row": ["rate", "insert.num", "500000", "279876147", "500000"]}
+{"name": "rust", "round": 4, "row": ["spread", "insert.num", "727", "3019", "34366", "141201"]}
+{"name": "rust", "round": 4, "row": ["mem", "num", "14672421", "15800", "13000000"]}
+{"name": "rust", "round": 4, "row": ["rate", "seek.num", "1000000", "674886174", "2588412046796121704"]}
+{"name": "rust", "round": 4, "row": ["spread", "seek.num", "674", "1265", "1935", "248260"]}
+{"name": "rust", "round": 4, "row": ["rate", "range100.num", "20000", "34007753", "1343124199206942085"]}
+{"name": "rust", "round": 4, "row": ["rate", "scan.num", "1000000", "10075793", "16061505352039932019"]}
+{"name": "rust", "round": 4, "row": ["check", "back.num", "17118598853685287290"]}
+{"name": "rust", "round": 4, "row": ["rate", "remove.num", "500000", "398675781", "500000"]}
+{"name": "rust", "round": 4, "row": ["check", "left.num", "5646599716341767254", "500000", "8740567"]}
+{"name": "rust", "round": 4, "row": ["rate", "append.num", "1000000", "167265469", "8419060"]}
+{"name": "rust", "round": 4, "row": ["rate", "insert.text", "500000", "241167442", "500000"]}
+{"name": "rust", "round": 4, "row": ["spread", "insert.text", "529", "2727", "15844", "1059475"]}
+{"name": "rust", "round": 4, "row": ["mem", "text", "16986788", "18324", "21000000"]}
+{"name": "rust", "round": 4, "row": ["rate", "seek.text", "1000000", "514099371", "2588412046796121704"]}
+{"name": "rust", "round": 4, "row": ["spread", "seek.text", "463", "953", "1292", "208517"]}
+{"name": "rust", "round": 4, "row": ["rate", "range100.text", "20000", "24668982", "1729666682330773683"]}
+{"name": "rust", "round": 4, "row": ["rate", "scan.text", "1000000", "7266840", "3303027770629730481"]}
+{"name": "rust", "round": 4, "row": ["check", "back.text", "6351067133939653812"]}
+{"name": "rust", "round": 4, "row": ["rate", "remove.text", "500000", "286549652", "500000"]}
+{"name": "rust", "round": 4, "row": ["check", "left.text", "17436070972176051195", "500000", "10063463"]}
+{"name": "rust", "round": 4, "row": ["rate", "append.text", "1000000", "177694215", "12289447"]}
+{"name": "rust", "round": 4, "row": ["rate", "field._id", "2000000", "38540484", "18284682603564704415"]}
+{"name": "rust", "round": 4, "row": ["rate", "field.city", "2000000", "45680974", "16989721395600679179"]}
+{"name": "rust", "round": 4, "row": ["rate", "field.score", "2000000", "112741587", "323984012135695211"]}
+{"name": "rust", "round": 4, "row": ["rate", "field.nothing", "2000000", "118363374", "0"]}
+{"name": "rust", "round": 4, "row": ["check", "pack.docs", "852994505283214827", "9519124"]}
+{"name": "rust", "round": 4, "row": ["rate", "pack.docs", "213647360", "445239591", "76152992"]}
+{"name": "rust", "round": 4, "row": ["rate", "unpack.docs", "213647360", "106543296", "473464"]}
+{"name": "rust", "round": 4, "row": ["check", "pack.text", "11618655751008514179", "2086413"]}
+{"name": "rust", "round": 4, "row": ["rate", "pack.text", "90439680", "306877249", "41728260"]}
+{"name": "rust", "round": 4, "row": ["rate", "unpack.text", "90439680", "83682424", "209860"]}
+{"name": "rust-v3", "round": 4, "row": ["rate", "insert.num", "500000", "227813853", "500000"]}
+{"name": "rust-v3", "round": 4, "row": ["spread", "insert.num", "514", "2527", "20948", "1792435"]}
+{"name": "rust-v3", "round": 4, "row": ["mem", "num", "14672421", "15804", "13000000"]}
+{"name": "rust-v3", "round": 4, "row": ["rate", "seek.num", "1000000", "473020308", "2588412046796121704"]}
+{"name": "rust-v3", "round": 4, "row": ["spread", "seek.num", "460", "967", "1352", "1735867"]}
+{"name": "rust-v3", "round": 4, "row": ["rate", "range100.num", "20000", "22456808", "1343124199206942085"]}
+{"name": "rust-v3", "round": 4, "row": ["rate", "scan.num", "1000000", "6888269", "16061505352039932019"]}
+{"name": "rust-v3", "round": 4, "row": ["check", "back.num", "17118598853685287290"]}
+{"name": "rust-v3", "round": 4, "row": ["rate", "remove.num", "500000", "284704742", "500000"]}
+{"name": "rust-v3", "round": 4, "row": ["check", "left.num", "5646599716341767254", "500000", "8740567"]}
+{"name": "rust-v3", "round": 4, "row": ["rate", "append.num", "1000000", "161083275", "8419060"]}
+{"name": "rust-v3", "round": 4, "row": ["rate", "insert.text", "500000", "322373169", "500000"]}
+{"name": "rust-v3", "round": 4, "row": ["spread", "insert.text", "861", "3911", "41601", "558313"]}
+{"name": "rust-v3", "round": 4, "row": ["mem", "text", "16986788", "18324", "21000000"]}
+{"name": "rust-v3", "round": 4, "row": ["rate", "seek.text", "1000000", "814419030", "2588412046796121704"]}
+{"name": "rust-v3", "round": 4, "row": ["spread", "seek.text", "771", "1451", "27429", "239578"]}
+{"name": "rust-v3", "round": 4, "row": ["rate", "range100.text", "20000", "38423044", "1729666682330773683"]}
+{"name": "rust-v3", "round": 4, "row": ["rate", "scan.text", "1000000", "10418274", "3303027770629730481"]}
+{"name": "rust-v3", "round": 4, "row": ["check", "back.text", "6351067133939653812"]}
+{"name": "rust-v3", "round": 4, "row": ["rate", "remove.text", "500000", "453849171", "500000"]}
+{"name": "rust-v3", "round": 4, "row": ["check", "left.text", "17436070972176051195", "500000", "10063463"]}
+{"name": "rust-v3", "round": 4, "row": ["rate", "append.text", "1000000", "182757053", "12289447"]}
+{"name": "rust-v3", "round": 4, "row": ["rate", "field._id", "2000000", "33679739", "18284682603564704415"]}
+{"name": "rust-v3", "round": 4, "row": ["rate", "field.city", "2000000", "45268129", "16989721395600679179"]}
+{"name": "rust-v3", "round": 4, "row": ["rate", "field.score", "2000000", "99989008", "323984012135695211"]}
+{"name": "rust-v3", "round": 4, "row": ["rate", "field.nothing", "2000000", "110494347", "0"]}
+{"name": "rust-v3", "round": 4, "row": ["check", "pack.docs", "852994505283214827", "9519124"]}
+{"name": "rust-v3", "round": 4, "row": ["rate", "pack.docs", "213647360", "432000272", "76152992"]}
+{"name": "rust-v3", "round": 4, "row": ["rate", "unpack.docs", "213647360", "113288784", "473464"]}
+{"name": "rust-v3", "round": 4, "row": ["check", "pack.text", "11618655751008514179", "2086413"]}
+{"name": "rust-v3", "round": 4, "row": ["rate", "pack.text", "90439680", "288121564", "41728260"]}
+{"name": "rust-v3", "round": 4, "row": ["rate", "unpack.text", "90439680", "83420176", "209860"]}
+{"name": "rust-words", "round": 4, "row": ["rate", "insert.num", "500000", "199924706", "500000"]}
+{"name": "rust-words", "round": 4, "row": ["spread", "insert.num", "448", "2447", "18131", "279435"]}
+{"name": "rust-words", "round": 4, "row": ["mem", "num", "14672421", "15816", "13000000"]}
+{"name": "rust-words", "round": 4, "row": ["rate", "seek.num", "1000000", "384946455", "2588412046796121704"]}
+{"name": "rust-words", "round": 4, "row": ["spread", "seek.num", "366", "716", "970", "80605"]}
+{"name": "rust-words", "round": 4, "row": ["rate", "range100.num", "20000", "19120931", "1343124199206942085"]}
+{"name": "rust-words", "round": 4, "row": ["rate", "scan.num", "1000000", "6567417", "16061505352039932019"]}
+{"name": "rust-words", "round": 4, "row": ["check", "back.num", "17118598853685287290"]}
+{"name": "rust-words", "round": 4, "row": ["rate", "remove.num", "500000", "216404244", "500000"]}
+{"name": "rust-words", "round": 4, "row": ["check", "left.num", "5646599716341767254", "500000", "8740567"]}
+{"name": "rust-words", "round": 4, "row": ["rate", "append.num", "1000000", "161853913", "8419060"]}
+{"name": "rust-words", "round": 4, "row": ["rate", "insert.text", "500000", "214832522", "500000"]}
+{"name": "rust-words", "round": 4, "row": ["spread", "insert.text", "479", "2666", "14617", "196978"]}
+{"name": "rust-words", "round": 4, "row": ["mem", "text", "16986788", "18324", "21000000"]}
+{"name": "rust-words", "round": 4, "row": ["rate", "seek.text", "1000000", "435057617", "2588412046796121704"]}
+{"name": "rust-words", "round": 4, "row": ["spread", "seek.text", "427", "909", "1261", "503114"]}
+{"name": "rust-words", "round": 4, "row": ["rate", "range100.text", "20000", "23471742", "1729666682330773683"]}
+{"name": "rust-words", "round": 4, "row": ["rate", "scan.text", "1000000", "6965576", "3303027770629730481"]}
+{"name": "rust-words", "round": 4, "row": ["check", "back.text", "6351067133939653812"]}
+{"name": "rust-words", "round": 4, "row": ["rate", "remove.text", "500000", "248829029", "500000"]}
+{"name": "rust-words", "round": 4, "row": ["check", "left.text", "17436070972176051195", "500000", "10063463"]}
+{"name": "rust-words", "round": 4, "row": ["rate", "append.text", "1000000", "168457920", "12289447"]}
+{"name": "rust-words", "round": 4, "row": ["rate", "field._id", "2000000", "28593209", "18284682603564704415"]}
+{"name": "rust-words", "round": 4, "row": ["rate", "field.city", "2000000", "43315990", "16989721395600679179"]}
+{"name": "rust-words", "round": 4, "row": ["rate", "field.score", "2000000", "89447953", "323984012135695211"]}
+{"name": "rust-words", "round": 4, "row": ["rate", "field.nothing", "2000000", "89884495", "0"]}
+{"name": "rust-words", "round": 4, "row": ["check", "pack.docs", "852994505283214827", "9519124"]}
+{"name": "rust-words", "round": 4, "row": ["rate", "pack.docs", "213647360", "429734077", "76152992"]}
+{"name": "rust-words", "round": 4, "row": ["rate", "unpack.docs", "213647360", "108917607", "473464"]}
+{"name": "rust-words", "round": 4, "row": ["check", "pack.text", "11618655751008514179", "2086413"]}
+{"name": "rust-words", "round": 4, "row": ["rate", "pack.text", "90439680", "291401373", "41728260"]}
+{"name": "rust-words", "round": 4, "row": ["rate", "unpack.text", "90439680", "82786077", "209860"]}
+{"name": "blood-plain", "round": 4, "row": ["rate", "insert.num", "500000", "219851437", "500000"]}
+{"name": "blood-plain", "round": 4, "row": ["spread", "insert.num", "586", "1765", "19404", "453479"]}
+{"name": "blood-plain", "round": 4, "row": ["mem", "num", "16553424", "20912", "13000000"]}
+{"name": "blood-plain", "round": 4, "row": ["rate", "seek.num", "1000000", "745047669", "2588412046796121704"]}
+{"name": "blood-plain", "round": 4, "row": ["spread", "seek.num", "810", "1585", "19673", "1176700"]}
+{"name": "blood-plain", "round": 4, "row": ["rate", "range100.num", "20000", "28429359", "1343124199206942085"]}
+{"name": "blood-plain", "round": 4, "row": ["rate", "scan.num", "1000000", "6889989", "16061505352039932019"]}
+{"name": "blood-plain", "round": 4, "row": ["check", "back.num", "17118598853685287290"]}
+{"name": "blood-plain", "round": 4, "row": ["rate", "remove.num", "500000", "335850070", "500000"]}
+{"name": "blood-plain", "round": 4, "row": ["check", "left.num", "5646599716341767254", "500000", "9703776"]}
+{"name": "blood-plain", "round": 4, "row": ["rate", "append.num", "1000000", "169535544", "10498704"]}
+{"name": "blood-plain", "round": 4, "row": ["rate", "insert.text", "500000", "247035184", "500000"]}
+{"name": "blood-plain", "round": 4, "row": ["spread", "insert.text", "700", "2098", "27139", "554075"]}
+{"name": "blood-plain", "round": 4, "row": ["mem", "text", "19054088", "23352", "21000000"]}
+{"name": "blood-plain", "round": 4, "row": ["rate", "seek.text", "1000000", "927214782", "2588412046796121704"]}
+{"name": "blood-plain", "round": 4, "row": ["spread", "seek.text", "876", "1650", "19527", "245122"]}
+{"name": "blood-plain", "round": 4, "row": ["rate", "range100.text", "20000", "29743372", "1729666682330773683"]}
+{"name": "blood-plain", "round": 4, "row": ["rate", "scan.text", "1000000", "6614007", "3303027770629730481"]}
+{"name": "blood-plain", "round": 4, "row": ["check", "back.text", "6351067133939653812"]}
+{"name": "blood-plain", "round": 4, "row": ["rate", "remove.text", "500000", "409551960", "500000"]}
+{"name": "blood-plain", "round": 4, "row": ["check", "left.text", "17436070972176051195", "500000", "11134408"]}
+{"name": "blood-plain", "round": 4, "row": ["rate", "append.text", "1000000", "183272530", "14621136"]}
+{"name": "blood-plain", "round": 4, "row": ["rate", "field._id", "2000000", "29762003", "18284682603564704415"]}
+{"name": "blood-plain", "round": 4, "row": ["rate", "field.city", "2000000", "46900653", "16989721395600679179"]}
+{"name": "blood-plain", "round": 4, "row": ["rate", "field.score", "2000000", "118138216", "323984012135695211"]}
+{"name": "blood-plain", "round": 4, "row": ["rate", "field.nothing", "2000000", "132152876", "0"]}
+{"name": "blood-plain", "round": 4, "row": ["check", "pack.docs", "852994505283214827", "9519124"]}
+{"name": "blood-plain", "round": 4, "row": ["rate", "pack.docs", "213647360", "435139300", "76152992"]}
+{"name": "blood-plain", "round": 4, "row": ["rate", "unpack.docs", "213647360", "99740472", "473464"]}
+{"name": "blood-plain", "round": 4, "row": ["extra", "pack-package.docs", "213647360", "198625447", "9566854"]}
+{"name": "blood-plain", "round": 4, "row": ["extra", "unpack-package.docs", "213647360", "75594686", "0"]}
+{"name": "blood-plain", "round": 4, "row": ["check", "pack.text", "11618655751008514179", "2086413"]}
+{"name": "blood-plain", "round": 4, "row": ["rate", "pack.text", "90439680", "307666398", "41728260"]}
+{"name": "blood-plain", "round": 4, "row": ["rate", "unpack.text", "90439680", "80453179", "209860"]}
+{"name": "blood-plain", "round": 4, "row": ["extra", "pack-package.text", "90439680", "172008351", "2117611"]}
+{"name": "blood-plain", "round": 4, "row": ["extra", "unpack-package.text", "90439680", "64653087", "0"]}
