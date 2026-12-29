@@ -245,10 +245,6 @@ pub fn patient(nice: i32) {
 }
 /// Linux ends short waits late unless it is told not to.
 pub fn punctual() {}
-/// Only Linux has slices that a thread can choose.
-pub fn slices_of(_ns: u64) -> bool {
-    false
-}
 
 // ---- files ----
 
