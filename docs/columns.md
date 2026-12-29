@@ -25,7 +25,7 @@ There is nothing to set up. Columns are made when they pay off, follow every wri
   A thread of its own makes it then, one collection after the other, and no query waits for that. The one that asked reads the documents as before, and so do others until the
   column is there. A count, a `$group` or a sort with a limit that reads the whole collection goes over to the columns if they are ready before it has read half of the documents, as they often are.
   To make columns takes about as long as one to four scans, the more fields the longer. Where no core is to spare, that thread
-  rests most of the time while queries run: they take about a tenth longer then, and the columns come later. A query that would take half as long again as the rest of that work waits for it instead. A further batch of a cursor never makes one. Queries that an index answers count for the few documents they read,
+  rests most of the time while queries run: they take about a tenth longer then, and the columns come later. A query that would take half as long again as the rest of that work waits for it instead. So does one that is not the first to want these columns, if waiting costs it at most a quarter more: those that follow gain by it. A further batch of a cursor never makes one. Queries that an index answers count for the few documents they read,
   and sums that are taken out of the keys of an index for eight times as many documents as keys, which take about as long.
 - Where more than half of the documents have an array there, the column is dropped and not tried again for 15 minutes.
 - A field with more than 60,000 different strings or ids gets one for filters only. A `$group`, sort or `distinct` by it gives up making it as soon as that shows, and
