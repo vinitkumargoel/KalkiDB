@@ -14,6 +14,8 @@ use std::time::Duration;
 pub const PAGE: usize = 4096;
 /// Can data files be compressed?
 pub const COMPRESSES: bool = true;
+/// Can the log have only the changed bytes of a document, see log/patch.rs?
+pub const PATCHES: bool = true;
 /// Is a block of a file written where it was before? (Not on btrfs, see on_btrfs().)
 pub const IN_PLACE: bool = true;
 /// Usage counts the most memory in units of so many parts of a kilobyte.
@@ -279,6 +281,40 @@ pub unsafe fn lay_memory(at: *mut u8, n: usize) -> io::Result<()> {
     // SAFETY: the caller sees to it.
     let r = unsafe { libc::mmap(at.cast(), n, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_POPULATE, -1, 0) };
     if r == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+/// [super::map_file], but it may be written to: a page that is becomes our own copy, and the file stays as it is.
+/// # Safety
+/// As in [super::map_file].
+pub unsafe fn map_own(at: *mut u8, n: usize, file: &File, from: u64) -> io::Result<()> {
+    // SAFETY: the caller sees to it.
+    let r = unsafe { libc::mmap(at.cast(), n, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_FIXED | libc::MAP_NORESERVE, file.as_raw_fd(), from as i64) };
+    if r == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+/// [map_own], with something written into it before it is laid over `at`, all in one step: `write` gets where it is until then.
+/// # Safety
+/// Whoever reads there meanwhile must find the same bytes in the file with what `write` puts over it.
+pub unsafe fn map_own_with(at: *mut u8, n: usize, file: &File, from: u64, write: impl FnOnce(*mut u8)) -> io::Result<()> {
+    // SAFETY: a new mapping where the system finds room, which then moves. The caller sees to the rest.
+    unsafe {
+        let new = libc::mmap(std::ptr::null_mut(), n, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_NORESERVE, file.as_raw_fd(), from as i64);
+        if new == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        write(new.cast());
+        if libc::mremap(new, n, n, libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED, at.cast::<libc::c_void>()) == libc::MAP_FAILED {
+            let e = io::Error::last_os_error();
+            libc::munmap(new, n);
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+/// Pages of [map_own] show the file again, without what was written to them.
+/// # Safety
+/// Nobody needs that any more.
+pub unsafe fn disown(at: *mut u8, n: usize) {
+    // SAFETY: the caller sees to it.
+    unsafe { libc::madvise(at.cast(), n, libc::MADV_DONTNEED) };
 }
 /// Address space for a stack of which nothing can be used yet.
 pub fn reserve_stack(n: usize) -> io::Result<*mut u8> {

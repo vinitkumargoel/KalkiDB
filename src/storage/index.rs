@@ -506,6 +506,12 @@ impl Def {
         let read = |d| iter(d).filter(reads).map(|e| (e.key, e.t, e.v));
         read(old).eq(read(new))
     }
+    /// Can changes to these fields alone, which leave all others as they are, not change any key? False also where that is not certain.
+    pub fn apart(&self, paths: &[&[Box<[u8]>]]) -> bool {
+        // two paths lead to different places if they part at names, as a number may be left out or stand for a place in an array
+        let part = |a: &[Box<[u8]>], b: &[Box<[u8]>]| a.iter().zip(b).find(|(x, y)| x != y || x[0].is_ascii_digit()).is_some_and(|(x, y)| !x[0].is_ascii_digit() && !y[0].is_ascii_digit());
+        self.partial.is_none() && matches!(self.kind, Kind::Plain | Kind::Hashed) && self.key.iter().all(|(p, _)| paths.iter().all(|q| part(&p.segs, q)))
+    }
     fn make(&self, doc: &[u8]) -> Res<Keys> {
         let mut k = Keys { seen: vec![0; self.key.len()], ..Default::default() };
         if self.partial.as_ref().is_some_and(|(_, m)| !m.matches(doc)) {

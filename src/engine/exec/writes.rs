@@ -46,6 +46,18 @@ impl<'a> Target<'a> {
             Some(v) => v.txn.as_ref().unwrap().replace(self.d, &self.db.log, self.c, v.snap.ts, rid, old, doc),
         }
     }
+    /// Carries out an update by changing the document in place, if it can be done that way. Says whether something changed.
+    /// None: nothing was done.
+    pub fn tweak(&mut self, rid: u32, old: &[u8], u: &crate::language::update::Update) -> Res<Option<bool>> {
+        if old.len() < crate::storage::log::LEAST || self.view.is_some() || self.c.choosy.load(Acquire) || self.db.log.replicated() || crate::sharding::shard::on() {
+            return Ok(None);
+        }
+        let Some((edits, paths, forced)) = u.edits(old) else { return Ok(None) };
+        if edits.is_empty() {
+            return Ok(Some(forced));
+        }
+        Ok(self.d.tweak(&self.db.log, self.c, rid, &edits, &paths)?.then_some(true))
+    }
     pub fn remove(&mut self, rid: u32, old: &[u8]) -> Res<()> {
         self.open()?;
         match self.view {

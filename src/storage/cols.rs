@@ -1792,7 +1792,7 @@ impl<'a> Pick<'a> {
     }
     /// Where a record is.
     pub fn off(&self, rid: u32) -> Option<u64> {
-        self.d.ids.off(rid)
+        self.d.version(rid)
     }
     /// The records in this part of the rows of which the columns can't tell whether they match. None: they are too many.
     pub fn unsure(&self, from: usize, to: usize) -> Option<Vec<u32>> {

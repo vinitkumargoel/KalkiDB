@@ -39,6 +39,7 @@ impl Db {
                 asked.ask(&self.log, off);
                 self.log.dead(off);
             }
+            d.patched.iter().for_each(|(rid, p)| _ = d.ids.off(*rid).map(|off| self.log.unpatch(off, *p)));
             self.unsave(&c);
         }
         if self.behind.load(Acquire) {
@@ -68,6 +69,7 @@ impl Db {
             let n = old.partition_point(|x| x.0 <= self.committed.load(Acquire));
             old[..n.saturating_sub(1)].iter().try_for_each(|x| std::fs::remove_file(&x.1))?;
         }
+        self.fold()?;
         let mut stuck = self.stuck.lock().unwrap();
         if accounted || self.dropped.lock().unwrap().is_empty() {
             stuck.clear();
@@ -99,6 +101,45 @@ impl Db {
             }
         }
         Ok(false)
+    }
+    /// When small changes take up most of the memory they may have: writes documents whole that have not been changed for the longest
+    /// time, so that there is room for those that are changed now.
+    fn fold(&self) -> Res<()> {
+        if !self.log.full_of_patches(false) {
+            return Ok(());
+        }
+        let now = self.log.segs[self.log.active_slot()].seq.load(Relaxed);
+        let all: Vec<Arc<Coll>> = self.cat.read(None).unwrap().colls.values().cloned().collect();
+        let mut old: Vec<(u64, u64, usize, u32)> = vec![];
+        for (n, c) in all.iter().enumerate() {
+            let seq = |p: u64| self.log.info(p).seq.load(Relaxed);
+            // what is in one of the newest segments may well change again
+            old.extend(c.read().patched.iter().map(|(rid, p)| (seq(*p), *p, n, *rid)).filter(|x| x.0 + 2 <= now));
+        }
+        old.sort_unstable();
+        for (_, p, n, rid) in old {
+            if !self.log.full_of_patches(true) || self.log.tight() {
+                break;
+            }
+            let c = &all[n];
+            let mut d = c.write();
+            if c.drop.load(Acquire) || d.patched.get(&rid) != Some(&p) {
+                continue;
+            }
+            let off = d.ids.off(rid).unwrap();
+            if !self.log.intact(off) {
+                continue; // the copy would pass for intact
+            }
+            let to = self.log.keep(PUT, c.id, rid, self.log.rec(off).data)?;
+            d.ids.moved(rid, to);
+            d.moved += 1;
+            d.patched.remove(&rid);
+            self.log.dead(off);
+            self.log.unpatch(off, p);
+            drop(d);
+            c.give_way();
+        }
+        Ok(())
     }
     /// The optime up to which nobody needs what the log has: no rollback goes there, and the catalog's file has it.
     pub(super) fn settled_to(&self) -> u64 {
@@ -235,7 +276,7 @@ impl Db {
                 bad.get_or_insert(off);
                 break;
             };
-            if dead && r.kind == PUT && r.data.len() >= 5 {
+            if dead && matches!(r.kind, PUT | PATCH) && r.data.len() >= 5 {
                 off += r.size;
                 continue;
             }
@@ -271,13 +312,23 @@ impl Db {
                     break;
                 }
                 let live = r.kind == PUT && d.ids.off(r.rid) == Some(off);
+                let patch = r.kind == PATCH && d.patched.get(&r.rid) == Some(&off);
                 // a document that has been replaced may be damaged; what looks like one must not be a deletion, which has none
-                if (live || r.kind != PUT || r.data.len() < 5) && !self.log.intact(off) {
+                if (live || patch || !matches!(r.kind, PUT | PATCH) || r.data.len() < 5) && !self.log.intact(off) {
                     bad.get_or_insert(off);
                 } else if live {
                     let to = self.log.keep(PUT, coll, r.rid, r.data)?;
                     d.ids.moved(r.rid, to);
                     d.moved += 1;
+                    self.log.dead(off);
+                    // the copy has its small changes in it
+                    if let Some(p) = d.patched.remove(&r.rid) {
+                        self.log.unpatch(off, p);
+                    }
+                } else if patch {
+                    let to = self.log.keep_patch(coll, r.rid, r.data)?;
+                    d.patched.insert(r.rid, to);
+                    d.moved += 1; // what is saved of the collection has the old place
                     self.log.dead(off);
                 } else if r.kind == DEL && !oldest && d.ids.off(r.rid).is_none() && !c.drop.load(Acquire) && marked.insert((coll, r.rid)) {
                     self.log.keep(DEL, coll, r.rid, &[])?;

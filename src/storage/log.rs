@@ -51,11 +51,14 @@ use std::time::{Duration, Instant};
 mod known;
 mod memory;
 mod packed;
+mod patch;
 mod recover;
 mod salvage;
 mod shrink;
 pub use known::sign;
 pub use packed::{held, let_go};
+pub use patch::{Edit, LEAST};
+use patch::{PATCHED, Patches};
 use packed::{PACKED, Packs};
 pub use memory::{Asked, ago, ask, fetch, in_memory, millis, miss, missed, paced};
 use memory::*;
@@ -88,7 +91,7 @@ const FORMAT: u8 = 2;
 /// The features this program knows, one bit each: what only some segments have, and who doesn't know it can't read them. A segment
 /// has a feature's bit from its beginning, and only if it may use it: once the last of them is cleaned away, older programs can read
 /// the data again.
-const FEATURES: u32 = PACKED;
+const FEATURES: u32 = PACKED | PATCHED;
 /// The window grows and shrinks by this much.
 const CHUNK: u64 = if SEG / 128 > sys::PAGE as u64 { SEG / 128 } else { sys::PAGE as u64 };
 /// Disk space new documents do not get, so that deleting and cleaning up still work on a full disk.
@@ -99,6 +102,8 @@ const STANDS: Duration = Duration::from_millis(20);
 const SPINS: u64 = 2000;
 /// So much of the newest segment gets its zeros at a time, see zeros().
 const FILL: u64 = 1 << 20;
+/// A small change to a document, see patch.rs.
+pub const PATCH: u32 = 0;
 pub const PUT: u32 = 1;
 pub const DEL: u32 = 2;
 /// Not about one document: a change to the catalog or a notice to other members.
@@ -173,6 +178,8 @@ pub struct SegInfo {
     pub live: AtomicU32,
     /// Bytes of delete markers, which only the oldest segment can drop.
     pub tomb: AtomicU32,
+    /// It is full, and all of it is shown from its file.
+    shown: AtomicBool,
     /// How many entries of the oplog begin here.
     pub entries: AtomicU32,
     /// Which checksum the records have, when a repair had to find out by trying: 1 is fold_1(), 2 is fold(). Else 0, and the header says.
@@ -244,6 +251,10 @@ struct Tail {
     unmarked: u64,
     /// The active segment is of an older format, so the next record begins a new one.
     old: bool,
+    /// It may hold patches.
+    patched: bool,
+    /// There were some since it began, or one is about to come: the next one may hold them, too.
+    patching: bool,
 }
 
 impl Tail {
@@ -377,6 +388,7 @@ pub struct Log {
     slots: usize,
     /// Those segments whose files are compressed.
     packs: Arc<Packs>,
+    patches: Arc<Patches>,
     tail: Apart<Mutex<Tail>>,
     pub segs: Box<[SegInfo]>,
     /// The sequence number of the newest segment, times SLOTS, and its slot.
@@ -598,6 +610,7 @@ impl Log {
         MAPPED_SLOTS.store(slots, Relaxed);
         MAPPED.store(base as usize, Relaxed);
         let segs = (0..SLOTS).map(|_| SegInfo::default()).collect();
+        let patches = Arc::new(Patches::new());
         Ok(Log {
             roomy: crate::base::work::machine() / 2,
             wide: AtomicBool::new(false),
@@ -607,8 +620,9 @@ impl Log {
             dir,
             base,
             slots,
-            packs: Packs::new(base as usize, slots),
-            tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(sys::no_file()?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], filled: 0, sealed: vec![], dir_dirty: false, last: NEVER, since: 0, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0, old: false })),
+            packs: Packs::new(base as usize, slots, patches.clone()),
+            patches,
+            tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(sys::no_file()?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], filled: 0, sealed: vec![], dir_dirty: false, last: NEVER, since: 0, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0, old: false, patched: false, patching: false })),
             segs,
             newest: AtomicU64::new(0),
             written: Apart(AtomicU64::new(0)),
@@ -724,6 +738,11 @@ impl Log {
         if self.packs.forget(slot, from, len) {
             return sys::drop_cache(file, 0, 0);
         }
+        // pages with small changes are our own, and would not come back with them
+        let patches = self.patches.lock();
+        if patches.contains_key(&slot) {
+            return;
+        }
         // SAFETY: the map is of a file that nobody writes to through it, so its pages come back when they are read again.
         unsafe { sys::let_go(self.addr(slot as u64 * SEG + from), len as usize) };
         sys::drop_cache(file, from, len);
@@ -795,7 +814,7 @@ impl Log {
     /// Is the record at off as it was written? For whoever makes a copy, which gets a checksum of its own.
     pub fn intact(&self, off: u64) -> bool {
         let slot = (off / SEG) as usize;
-        self.valid(slot, off % SEG, self.segs[slot].used.load(Acquire) as u64).is_some()
+        self.valid(slot, off % SEG, self.segs[slot].used.load(Acquire) as u64).is_some() || self.patches.has(slot) && self.valid_in_file(slot, off % SEG)
     }
     /// rec() for walking through a segment that may be damaged. None: there is no telling where the next record begins.
     pub fn step(&self, off: u64) -> Option<Rec<'_>> {
@@ -1020,7 +1039,7 @@ impl Log {
         // whoever reads the log without its lock may go up to here
         s.used.store(t.pos as u32, Release);
         match new.kind & 3 {
-            PUT => _ = s.live.fetch_add(size as u32, Relaxed),
+            PUT | PATCH => _ = s.live.fetch_add(size as u32, Relaxed),
             DEL => _ = s.tomb.fetch_add(size as u32, Relaxed),
             _ => {}
         }
@@ -1234,6 +1253,7 @@ impl Log {
         h[16..24].copy_from_slice(&t.pos.to_le_bytes());
         h[24] = t.group as u8;
         h[25] = FORMAT;
+        h[26..30].copy_from_slice(&if t.patching { PATCHED } else { 0 }.to_le_bytes());
         h[30] = self.has_list.load(Relaxed) as u8;
         h[48..56].copy_from_slice(&t.last.ts.to_le_bytes());
         h[56..60].copy_from_slice(&t.last.term.to_le_bytes());
@@ -1274,11 +1294,13 @@ impl Log {
         i.live.store(0, Relaxed);
         i.tomb.store(0, Relaxed);
         i.chain.store(0, Relaxed);
+        i.shown.store(false, Relaxed);
         self.checked(slot);
         i.seq.store(t.seq + 1, Release);
         self.newest.store((t.seq + 1) * SLOTS as u64 + slot as u64, Release);
         (t.slot, t.seq, t.pos, t.alloc, t.file, t.dir_dirty) = (slot, t.seq + 1, SHDR, alloc, file, true);
         (t.window, t.pushed, t.filled, t.old) = (window, SHDR, 0, false);
+        t.patched = std::mem::take(&mut t.patching);
         self.measure();
         Ok(())
     }
@@ -1359,8 +1381,11 @@ impl Log {
             for p in parts.iter().filter(|_| !sys::DIRECT) {
                 p.file.write_all_at(self.bytes(p.slot, p.from, p.to), p.from)?;
                 let (a, b) = (p.from / CHUNK * CHUNK, if p.last { SEG } else { p.to / CHUNK * CHUNK });
-                if a < b {
+                if a < b && !self.map_patched(p.slot, &p.file, a, b)? {
                     self.map(p.slot, &p.file, a, b)?;
+                }
+                if p.last {
+                    self.segs[p.slot].shown.store(true, Release);
                 }
             }
             Ok(())
@@ -1758,6 +1783,7 @@ impl Log {
     /// Puts plain reserved address space back in place of a segment's file.
     fn unmap(&self, slot: usize) -> io::Result<()> {
         self.packs.take_off(slot);
+        self.patches.drop_slot(slot);
         // SAFETY: a part of our own reservation that nobody reads any more.
         unsafe { sys::clear(self.addr(slot as u64 * SEG), SEG as usize) }
     }

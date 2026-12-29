@@ -62,6 +62,8 @@ fn sign(dir: &Path, id: u32) -> io::Result<[u64; 2]> {
 pub struct Tables {
     bytes: u64,
     ids: Ids,
+    /// See Data::patched.
+    patched: HashMap<u32, u64>,
     /// Definition, what flags() said, keys. The last one is that of _ids in their order, if `ordered`.
     idx: Vec<(Vec<u8>, Vec<u8>, Tree)>,
     ordered: bool,
@@ -70,6 +72,11 @@ impl Tables {
     fn write(d: &Data, to: &mut lazy::Out, o: &mut Vec<u8>) -> io::Result<()> {
         o.extend_from_slice(&d.bytes.to_le_bytes());
         d.ids.save(to, o)?;
+        o.extend_from_slice(&(d.patched.len() as u32).to_le_bytes());
+        for (rid, at) in &d.patched {
+            o.extend_from_slice(&rid.to_le_bytes());
+            o.extend_from_slice(&at.to_le_bytes());
+        }
         let by_id = d.by_id.as_deref().filter(|i| i.done());
         for n in [d.ready().count() + by_id.is_some() as usize, by_id.is_some() as usize] {
             o.extend_from_slice(&(n as u32).to_le_bytes());
@@ -83,9 +90,10 @@ impl Tables {
     }
     fn read(from: &Arc<Pages>, b: &mut &[u8]) -> Option<Tables> {
         let (bytes, ids) = (long(b)?, Ids::open(from, b)?);
+        let patched = (0..num(b)?).map(|_| Some((num(b)?, long(b)?))).collect::<Option<_>>()?;
         let (n, ordered) = (num(b)?, num(b)? == 1);
         let idx = (0..n).map(|_| Some((validate(part(b)?).ok()?.to_vec(), validate(part(b)?).ok()?.to_vec(), Tree::open(from, b)?))).collect::<Option<_>>()?;
-        Some(Tables { bytes, ids, idx, ordered })
+        Some(Tables { bytes, ids, patched, idx, ordered })
     }
     /// What a collection with these indexes has. None: these are not the ones that were saved.
     fn into_data(mut self, c: &Coll, defs: &[Def]) -> Option<Data> {
@@ -105,7 +113,7 @@ impl Tables {
         if let Some((_, flags, tree)) = by_id {
             d.by_id = Some(Box::new(super::known(Index { tree, ..Index::new(id_def_of(c)) }, &flags).ok()?));
         }
-        d.ids = self.ids;
+        (d.ids, d.patched) = (self.ids, self.patched);
         Some(d)
     }
     /// How many bytes the file of the tables has of them, and how many are still right.

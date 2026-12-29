@@ -14,7 +14,7 @@ use crate::storage::ids::Ids;
 use crate::storage::index::*;
 use crate::storage::spec::Kind;
 use crate::base::lock::{Lock, Reading, Writing};
-use crate::storage::log::{DEL, Hashed, LOCAL, Log, NOTE, PUT, Place, RESTORE, rec_size};
+use crate::storage::log::{DEL, Edit, Hashed, LOCAL, Log, NOTE, PATCH, PUT, Place, RESTORE, rec_size};
 use crate::storage::mvcc::{Extra, HISTORY_READ, WAIT, id_key_of, kept_before, only_id, unique_key};
 use crate::storage::oplog;
 use crate::storage::rebuild;
@@ -153,6 +153,8 @@ pub const WRITES: [usize; 5] = [2, 3, 4, 6, 9];
 #[derive(Default)]
 pub struct Data {
     pub ids: Ids,
+    /// Records with small changes since they were last written whole, and where the log has these. See log/patch.rs.
+    pub patched: HashMap<u32, u64>,
     pub idx: Vec<Index>,
     /// Size of all documents.
     pub bytes: u64,
@@ -720,8 +722,11 @@ impl Fast {
             }
             let left = self.colls.remove(&c.id)?;
             let d = left.load(&c, &defs, &self.log, dir, &self.from)?;
+            if !d.patch_again(&self.log).ok()? {
+                return None;
+            }
             let mut to = c.write();
-            (to.ids, to.idx, to.bytes, to.by_id, to.kept) = (d.ids, d.idx, d.bytes, d.by_id, d.kept);
+            (to.ids, to.patched, to.idx, to.bytes, to.by_id, to.kept) = (d.ids, d.patched, d.idx, d.bytes, d.by_id, d.kept);
             c.note(&to);
             drop(to);
             cat.colls.insert(c.ns.clone(), Arc::new(c));
@@ -741,7 +746,7 @@ impl Db {
         if some {
             for c in std::mem::take(&mut *gone) {
                 let d = std::mem::take(&mut *c.write());
-                d.ids.all().filter_map(|r| d.ids.off(r)).for_each(|off| self.log.dead(off));
+                d.ids.all().filter_map(|r| d.ids.off(r)).chain(d.patched.values().copied()).for_each(|off| self.log.dead(off));
             }
         }
         some
@@ -803,12 +808,30 @@ impl Db {
             crate::storage::log::readable(Path::new(dir))?;
             // with the size of the documents
             let mut seen: HashMap<u32, (Ids, u64, Sizes)> = HashMap::new();
+            let mut patches: HashMap<u32, HashMap<u32, u64>> = HashMap::new();
             let mut room = SizePages::default();
             let mut lost = Lost::new(dir);
             let mut past = Past::new();
             let mut history = History { from: kept.iter().map(|k| k.1).min().unwrap_or(u64::MAX), ..Default::default() };
             let mut replay = |seen: &mut HashMap<u32, (Ids, u64, Sizes)>, log: &Log, off: u64, r: &crate::storage::log::Rec| {
                 let (ids, bytes, sizes) = seen.entry(r.coll).or_default();
+                if r.kind == PATCH {
+                    // (its document may be cleaned away already, when a newer version follows)
+                    if ids.off(r.rid).is_some() {
+                        log.info(off).live.fetch_add(r.size as u32, Relaxed);
+                        if let Some(old) = patches.entry(r.coll).or_default().insert(r.rid, off) {
+                            log.dead(old);
+                        }
+                        ids.recover(r.rid, ids.off(r.rid)); // it has changed
+                    }
+                    return;
+                }
+                if !patches.is_empty()
+                    && matches!(r.kind, PUT | DEL)
+                    && let Some(old) = patches.get_mut(&r.coll).and_then(|p| p.remove(&r.rid))
+                {
+                    log.dead(old);
+                }
                 let at = match r.kind {
                     PUT => {
                         *bytes += r.data.len() as u64;
@@ -877,6 +900,10 @@ impl Db {
                 let (id, ns, c) = (c.id, c.ns.clone(), Arc::new(c));
                 let mut d = c.write();
                 (d.ids, d.bytes, _) = seen.remove(&id).unwrap_or_default();
+                d.patched = patches.remove(&id).unwrap_or_default();
+                if !d.patch_again(&log)? {
+                    return Err(io::Error::other(format!("a change to a document of {ns} does not fit the document. {RESTORE}")));
+                }
                 drop(d);
                 defs.push((c.clone(), v));
                 cat.colls.insert(ns, c);
@@ -890,6 +917,7 @@ impl Db {
                     }
                 }
             }
+            patches.values().flat_map(|p| p.values()).for_each(|&p| log.dead(p));
             drop(room);
             // Snapshots from before collections were dropped or renamed would need those. From before a cut they are gone with it.
             history.from = history.from.max(gone);
@@ -1541,6 +1569,20 @@ impl Data {
             i.uses.fetch_add(1, Relaxed);
         }
         full
+    }
+    /// After a start: brings the documents up to their latest small changes. False: one belongs to another document.
+    fn patch_again(&self, log: &Log) -> io::Result<bool> {
+        for (rid, p) in &self.patched {
+            let Some(off) = self.ids.off(*rid) else { return Ok(false) };
+            if !log.patch_again(off, *p)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    /// Where the newest version of a record was written. Another version is at another place.
+    pub fn version(&self, rid: u32) -> Option<u64> {
+        if self.patched.is_empty() { self.ids.off(rid) } else { self.patched.get(&rid).copied().or_else(|| self.ids.off(rid)) }
     }
     pub fn doc<'a>(&self, log: &'a Log, rid: u32) -> Option<&'a [u8]> {
         self.ids.off(rid).map(|o| log.rec(o).data)

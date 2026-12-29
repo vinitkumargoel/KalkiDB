@@ -212,6 +212,10 @@ pub fn narrowed() -> bool {
 pub fn many(on: bool) {
     MANY.set(on);
 }
+/// Does this server belong to a sharded cluster, and the command come from a router?
+pub fn on() -> bool {
+    ON.get()
+}
 /// Refuses a new version of a document that belongs to another shard.
 pub fn stays(ns: &str, old: &[u8], new: &[u8]) -> Res<()> {
     if !ON.get() {

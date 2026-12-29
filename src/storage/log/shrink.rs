@@ -98,6 +98,8 @@ impl Log {
                     let format = header(&file)?[25];
                     // The cleaner must not delete the old file and use its slot again meanwhile.
                     let _still = self.reading.read().unwrap();
+                    // Nor may a document in it be patched just now: what is new in it goes over the blocks from here on.
+                    let _patches = self.patches.lock();
                     if self.segs[slot].seq.load(Acquire) == seq {
                         std::fs::rename(&new, self.path(slot))?;
                         self.packs.lay(slot, pack, format)?;

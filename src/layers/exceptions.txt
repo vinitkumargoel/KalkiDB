@@ -69,6 +69,7 @@ language::sets -> pipeline::agg
 language::slots -> pipeline::agg
 language::update -> engine::exec
 language::update -> pipeline::agg
+language::update -> storage::log
 language::update -> storage::store
 
 ## storage
@@ -109,6 +110,7 @@ storage::txn -> sharding::shard
 engine::exec -> commands::params
 engine::exec -> commands::seen
 engine::exec -> commands::state
+engine::exec -> sharding::shard
 engine::gather -> pipeline::agg
 engine::gather -> pipeline::groups
 engine::join -> pipeline::agg
