@@ -5,7 +5,7 @@ usage: columnrules.py <server binary> <free port> [rule]...
 Any build will do but one with tiny-segments, whose limits are others."""
 import collections, datetime, os, random, shutil, subprocess, sys, tempfile, threading, time
 import pymongo
-from bson import Int64, MinKey
+from bson import Decimal128, Int64, MinKey
 from pymongo.errors import PyMongoError
 
 exe, port, only = sys.argv[1], int(sys.argv[2]), sys.argv[3:]; R = random.Random(1)
@@ -166,6 +166,27 @@ def writers_wait_little_for_sums(c, t):
     add = lambda j: {"$sum": {"$multiply": ["$a", {"$add": ["$b", j]}]}}
     for g in [{"_id": "$k", "w": add(1), "x": add(2), "y": add(3), "z": add(4)}, {"_id": {"$add": ["$a", 1]}}, {"_id": "$u", "s": {"$sum": "$a"}, "f": {"$push": "$b"}}, {"_id": {"$concat": [{"$toString": "$a"}, "-", {"$toString": "$b"}]}}]:
         waits(t, lambda: list(t.aggregate([{"$group": g}, {"$count": "n"}], allowDiskUse=True)))
+
+@rule()
+def sums_beside_changing_types(c, t):
+    """A sum goes on in another way when a column gets values of other types between two parts of it. What was added up before still counts."""
+    N, last = 900000, range(899000, 900000); fill(t, N, lambda i: {"_id": i, "g": i % 5 if i < 899000 else 9, "u": i // 9, "a": i % 7 + .5, "b": i % 3 + .5, "n": i % 11})
+    asks = [[{"$group": {"_id": "$g", "x": {"$sum": {"$multiply": ["$a", "$b"]}}, "y": {"$sum": "$n"}, "z": {"$avg": "$a"}, "c": {"$sum": 2}}}],
+            [{"$group": {"_id": "$u", "x": {"$sum": "$a"}, "y": {"$sum": "$n"}, "c": {"$sum": 2}}}, {"$match": {"_id": {"$lt": 99000}}}, {"$group": {"_id": None, "x": {"$sum": "$x"}, "y": {"$sum": "$y"}, "c": {"$sum": "$c"}}}],
+            [{"$bucket": {"groupBy": "$n", "boundaries": [0, 4, 7, 11], "default": "other", "output": {"c": {"$sum": {"$cond": [{"$lt": ["$_id", 899000]}, 1, 0]}}}}}, {"$match": {"c": {"$gt": 0}}}]]
+    ask = lambda q: groups(t, *q, {"$match": {"_id": {"$ne": 9}}})
+    right = [ask(q) for q in asks]; stop, n = threading.Event(), []
+    for q in asks: [(ask(q), settle(c)) for _ in range(3)]
+    def write():
+        while not stop.is_set():
+            f, v = random.choice([("a", None), ("a", "text"), ("a", 1), ("a", 2.5), ("a", Int64(2**60)), ("a", Decimal128("1.5")), ("a", [1, 2]), ("b", Decimal128("2")), ("b", 3), ("b", None), ("b", 1.5), ("n", 1.5), ("n", 3), ("n", None), ("u", None), ("u", 99999), ("u", 10**12)])
+            t.update_one({"_id": random.choice(last)}, {"$set": {f: v}}); n.append(1); time.sleep(random.choice([0, .001, .01]))
+    before = status(c)["columnReads"]; w = threading.Thread(target=write); w.start()
+    try:
+        for k in range(150):
+            i = k % 3; got = ask(asks[i]); assert got == right[i], (i, got, right[i])
+    finally: stop.set(); w.join()
+    print(f"  {len(n)} changes, columns read {status(c)['columnReads'] - before} times"); assert status(c)["columnReads"] > before
 
 @rule()
 def values_nobody_asks_for(c, t):
