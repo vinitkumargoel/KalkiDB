@@ -27,6 +27,8 @@ mod bulk;
 mod calculus;
 mod changes;
 mod check;
+#[cfg(not(feature = "embed"))]
+mod client;
 mod cluster;
 mod cmd;
 mod collation;
