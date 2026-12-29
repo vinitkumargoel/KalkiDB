@@ -746,6 +746,10 @@ impl Ex {
     pub fn draws(&self) -> bool {
         matches!(self, Ex::Js(_)) || matches!(self, Ex::Call(f) if !f.op.pure) || self.parts().into_iter().any(Ex::draws)
     }
+    /// Does it give the same each time, and need no more than the document?
+    pub fn steady(&self) -> bool {
+        !matches!(self, Ex::Js(_) | Ex::Meta(_)) && !matches!(self, Ex::Call(c) if !c.op.pure) && self.parts().into_iter().all(Ex::steady)
+    }
     /// Replaces variables with fixed values, before a sub-pipeline runs.
     pub fn bind(&mut self, vars: &[(String, V<'static>)]) {
         let each = |v: &mut [Ex]| v.iter_mut().for_each(|x| x.bind(vars));

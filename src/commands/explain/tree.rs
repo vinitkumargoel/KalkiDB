@@ -85,7 +85,7 @@ impl Tree<'_> {
         o
     }
     fn counts(&self) -> (i64, i64, i64) {
-        self.ran.map_or((0, 0, 0), |(n, r)| (n, r.keys as i64, r.docs as i64))
+        self.ran.map_or((0, 0, 0), |(n, r)| (n, r.count.keys as i64, r.count.docs as i64))
     }
     fn plain(&self, name: &str, more: &mut dyn FnMut(&mut Vec<u8>), input: Vec<u8>) -> Vec<u8> {
         let n = self.counts().0;
@@ -471,8 +471,8 @@ impl Tree<'_> {
             }
             o.str("type", if writes || s.sort.iter().any(|(p, _)| p.s.starts_with('\0')) { "default" } else { "simple" });
             if let Some((_, r)) = self.ran {
-                o.bool("usedDisk", r.spills > 0);
-                o.int("spills", r.spills as i64);
+                o.bool("usedDisk", r.count.spills > 0);
+                o.int("spills", r.count.spills as i64);
             }
         };
         self.plain("SORT", &mut more, x)

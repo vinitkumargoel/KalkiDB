@@ -2,9 +2,10 @@
 use crate::base::{fail, report, waits, work};
 use crate::base::events::{self, Event};
 use crate::base::lock::Mutex;
-use crate::commands::params;
+use crate::commands::{params, state};
 use crate::commands::cmd::cursors::Cur;
 use crate::commands::status::{Counters, Stats};
+use crate::engine::exec;
 use crate::network::news::Book;
 use crate::network::tls::Tls;
 use crate::replication::repl::Repl;
@@ -77,6 +78,7 @@ impl Server {
         format!("{}:{}", crate::base::sys::host_name(), self.port)
     }
     pub fn new(db: Arc<Db>, repl: Option<Arc<Repl>>, auth: bool, port: u16, tls: Option<Tls>, max_conns: i64, mesh: Option<Mesh>) -> Server {
+        exec::set_rules(&state::OfServer);
         let settled = AtomicBool::new(db.catalog().is_ok_and(|c| !c.users.is_empty()));
         Server {
             settled,

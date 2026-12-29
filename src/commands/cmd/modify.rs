@@ -4,7 +4,7 @@ use crate::base::err::*;
 use crate::commands::cmd::aggregate::may_modify;
 use crate::commands::cmd::args::{collate, hint, natural, sort};
 use crate::commands::cmd::context::Cx;
-use crate::commands::cmd::writes::{modification, no_expr, put, refused, series, upsert, writable};
+use crate::commands::cmd::writes::{modification, no_expr, put, refused, series, tweak, upsert, writable};
 use crate::engine::exec::{self, Query, find_coll};
 use crate::engine::search::absent;
 use crate::language::{expr, meta};
@@ -80,7 +80,7 @@ pub(super) fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                         o.raw(DOC, b"value", &[]);
                         exec::emit(old, &proj, &q.filter, o)?;
                     }
-                    if let Some(did) = d.tweak(rid, old, u).map_err(|e| refused(e, by.0))? {
+                    if let Some(did) = tweak(d, rid, old, u).map_err(|e| refused(e, by.0))? {
                         changed.set(did);
                         if new {
                             o.raw(DOC, b"value", d.d.doc(&db.log, rid).unwrap());

@@ -158,7 +158,7 @@ fn warm(cx: &mut Cx, c: &Coll, left: &VecDeque<(usize, &[u8])>) -> Res<()> {
         let d = c.look()?;
         let mut lacks = false;
         for id in left.iter().take(64).filter_map(|x| get(x.1, b"_id")) {
-            lacks |= d.lacks_id(&cx.srv.db.log, &id, &mut cx.run.cold);
+            lacks |= d.lacks_id(&cx.srv.db.log, &id, &mut cx.run.limits.cold);
         }
         drop(d);
         if !lacks {
@@ -309,7 +309,7 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
             db.wait()?;
         }
     }
-    cx.run.changes += 1;
+    cx.run.writes.changes += 1;
     Ok(())
 }
 pub(super) fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {

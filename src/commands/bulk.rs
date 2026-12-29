@@ -172,7 +172,7 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let Op(does, at, s) = ops[i];
         let ns = names[at];
         let from = i;
-        let (start, seen) = (profiled.then(Instant::now), [cx.run.keys, cx.run.docs]);
+        let (start, seen) = (profiled.then(Instant::now), [cx.run.count.keys, cx.run.count.docs]);
         let note = |cx: &mut Cx, name, e: Option<&Err>, did, nmod| {
             if let Some(t) = start {
                 crate::commands::admin::profile_bulk(cx, ns, name, &told(s), &statement(does, s), t.elapsed(), e, did, nmod, seen);

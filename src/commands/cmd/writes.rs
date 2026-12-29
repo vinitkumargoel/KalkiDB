@@ -169,6 +169,10 @@ pub(super) fn series(c: &Coll, name: &str, m: &M, u: Option<&El>, multi: bool, u
     }
     Ok(())
 }
+/// Target::tweak(), where a change can't move a document to another shard.
+pub(super) fn tweak(d: &mut Target, rid: u32, old: &[u8], u: &Update) -> Res<Option<bool>> {
+    if shard::on() { Ok(None) } else { d.tweak(rid, old, u) }
+}
 /// Stores a document's new version, and says whether it changed. `by`: the command, and whether it may leave documents invalid.
 /// `wrote`: it counts as a change even when the document is the same. The oplog and change streams then tell it.
 /// `whole`: it was given as a whole, and then a validator sees it even when it is the same.
@@ -214,15 +218,15 @@ pub(super) fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option
             let mut d = c.change()?;
             Target::new(&mut d, db, &c, view.as_ref()).insert(&new)?;
         }
-        cx.run.changes += 1;
+        cx.run.writes.changes += 1;
         return Ok(Some(new));
     }
-    let looked = (cx.run.keys, cx.run.docs);
+    let looked = (cx.run.count.keys, cx.run.count.docs);
     loop {
         let mut d = c.change()?;
         check_live(&c)?;
         let there = exec::exists_locked(db, &c, &d, q, &mut cx.run)?;
-        (cx.run.keys, cx.run.docs) = looked; // this second look is our own
+        (cx.run.count.keys, cx.run.count.docs) = looked; // this second look is our own
         if there {
             oplog::marks(was); // it will be changed instead
             return Ok(None);
@@ -238,7 +242,7 @@ pub(super) fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option
             }
         };
     }
-    cx.run.changes += 1;
+    cx.run.writes.changes += 1;
     Ok(Some(new))
 }
 /// What one statement of an update did.
@@ -276,9 +280,9 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
     // is it a pipeline, and has it arrayFilters?
     let mut kind = (false, false);
     let r = loop {
-        let before = cx.run.changes;
+        let before = cx.run.writes.changes;
         match Change::read(cx, ns, s, at, &mut kind).and_then(|c| c.carry_out(cx, ns)) {
-            Err(e) if e.code == MOVED && cx.run.changes == before => {} // look the collection up again
+            Err(e) if e.code == MOVED && cx.run.writes.changes == before => {} // look the collection up again
             Err(e) if e.code == MOVED => break err(QUERY_PLAN_KILLED, "query plan killed :: collection dropped"),
             r => break r,
         }
@@ -373,7 +377,7 @@ impl Change {
                     // these may take long for each document
                     let few = if self.slow { 1 } else { exec::FEW };
                     exec::change_many(db, &c, q2, &mut cx.run, few, &mut |d, rid, old| {
-                        if let Some(did) = d.tweak(rid, old, u).map_err(|e| refused(e, by.0))? {
+                        if let Some(did) = tweak(d, rid, old, u).map_err(|e| refused(e, by.0))? {
                             changed += did as i64;
                             hits += 1;
                             return Ok(());
@@ -386,7 +390,7 @@ impl Change {
                     .map_err(|e| refused(e, by.0))?;
                     modified = changed;
                 } else if let Some(x) = exec::change_one(db, &c, q, &mut cx.run, &mut |d, rid, old| {
-                    if let Some(did) = d.tweak(rid, old, u).map_err(|e| refused(e, by.0))? {
+                    if let Some(did) = tweak(d, rid, old, u).map_err(|e| refused(e, by.0))? {
                         return Ok(did);
                     }
                     let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
@@ -499,7 +503,7 @@ pub fn delete_one(cx: &mut Cx, ns: &str, s: &[u8], named: (&str, &[u8]), many: b
         }
     }
     let r = loop {
-        let before = cx.run.changes;
+        let before = cx.run.writes.changes;
         let mut one = || -> Res<()> {
             collate(name, s, find_coll(&cx.srv.db, &cx.run, ns)?.as_deref())?;
             let q = Query { filter: cx.filter(get(s, q))?, hint: hint(s)?, ..Default::default() };
@@ -525,7 +529,7 @@ pub fn delete_one(cx: &mut Cx, ns: &str, s: &[u8], named: (&str, &[u8]), many: b
             .map_err(|e| refused(e, "delete"))
         };
         match one() {
-            Err(e) if e.code == MOVED && cx.run.changes == before => {} // look the collection up again
+            Err(e) if e.code == MOVED && cx.run.writes.changes == before => {} // look the collection up again
             Err(e) if e.code == MOVED => break err(QUERY_PLAN_KILLED, "query plan killed :: collection dropped"),
             r => break r,
         }
