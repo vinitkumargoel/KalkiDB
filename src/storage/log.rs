@@ -62,7 +62,7 @@ pub use packed::{alone, held, let_go};
 pub use patch::{Edit, LEAST};
 use patch::{PATCHED, Patches};
 use packed::{PACKED, Packs, SHARED};
-pub use memory::{Asked, ago, ask, fetch, in_memory, millis, miss, missed, paced};
+pub use memory::{Asked, ago, ask, fetch, in_memory, millis, miss, missed, paced, urgent};
 use memory::*;
 pub use recover::{readable, settle};
 use recover::*;
@@ -918,7 +918,13 @@ impl Log {
     }
     /// How large the compressed segments were before, and how large their files are.
     pub fn packed(&self) -> [u64; 2] {
-        self.packs.sizes()
+        let (all, copies) = (self.packs.sizes(|_| true), self.copied());
+        [all[0] - copies[0].min(all[0]), all[1] - copies[1].min(all[1])]
+    }
+    /// The same for the segments that have a compressed copy beside them.
+    pub fn copied(&self) -> [u64; 2] {
+        let copies = self.copies.lock().unwrap().clone();
+        if copies.is_empty() { [0; 2] } else { self.packs.sizes(|s| copies.contains(&s)) }
     }
     /// Has the processor fetch the start of a record that is needed soon.
     #[inline]

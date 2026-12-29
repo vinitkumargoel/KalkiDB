@@ -171,6 +171,9 @@ def copy():
     a.c.admin.command("fsync"); time.sleep(3) # (the end of the newest file is still in memory)
     file = sorted(glob.glob(a.dir + "/*.seg"), key=lambda f: open(f, "rb").read(16)[8:][::-1])[-3]; d = open(file, "rb").read(); at = d.rindex(pad.encode())
     with open(file, "r+b") as f: f.seek(at + 500); f.write(b"y")
+    copy = file[:-3] + "pak"        # on a hard disk, and in these builds, reads go to a compressed copy, which has to be damaged too
+    if os.path.exists(copy):
+        with open(copy, "r+b") as f: f.seek(0, 2); n = f.tell(); f.seek(0); f.write(b"\0" * n)
     b.start(); said = until(lambda: "is damaged at byte" in b.said(), 30); check(said, f"a damaged document was copied without a word: {b.said()[-300:]}"); a.kill(); b.kill()
 
 for x in wanted or ("damage", "catalog", "power", "page", "memory", "plan", "copy"): t = time.time(); was = bad; globals()[x](); print(f"{x}: {'OK' if bad == was else 'FAILED'}, {time.time() - t:.0f} s", flush=True)

@@ -38,6 +38,22 @@ pub(super) const SLOW: u32 = 2000;
 pub(super) const AROUND: u64 = 128 << 10;
 /// How many documents were not there when somebody wanted them.
 pub(super) static LACKED: AtomicU64 = AtomicU64::new(0);
+/// So many read something from the disk now that somebody waits for, and that is a small part of what the background wants to read.
+static URGENT: AtomicUsize = AtomicUsize::new(0);
+/// While this lives, what is read ahead of time waits.
+pub struct Urgent(());
+pub fn urgent() -> Urgent {
+    URGENT.fetch_add(1, Relaxed);
+    Urgent(())
+}
+impl Drop for Urgent {
+    fn drop(&mut self) {
+        URGENT.fetch_sub(1, Relaxed);
+    }
+}
+pub(super) fn is_urgent() -> bool {
+    URGENT.load(Relaxed) > 0
+}
 /// Notes how long the disk took for one document.
 pub fn paced(took: Duration) {
     let (us, was) = (took.as_micros().clamp(1, 1 << 20) as u32, PACE.load(Relaxed));

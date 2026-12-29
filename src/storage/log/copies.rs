@@ -12,6 +12,8 @@ const TINY: bool = cfg!(feature = "tiny-segments");
 const PAUSE: Duration = Duration::from_millis(if TINY { 20 } else { 500 });
 /// Whoever writes more than this between two looks needs the disk and the cores for that.
 const MUCH: u64 = 8 << 20;
+/// The data comes first: a copy needs so much free room on the disk, and a part in so many of all.
+const FREE: (u64, u64) = (4 << 30, 10);
 /// So long a read takes only with an arm, or a disk far away.
 const FAR: Duration = Duration::from_millis(2);
 const END: usize = 16;
@@ -90,12 +92,14 @@ impl Log {
         }
         sys::patient(19);
         self.find_copies();
-        let (mut done, mut last) = (HashSet::new(), self.written());
+        let (mut done, mut last, mut quiet) = (HashSet::new(), self.written(), 0);
         let (mut far, mut lacked) = (None, super::memory::LACKED.load(Relaxed));
         while !self.stop.load(Relaxed) && !fail::failed() && !self.gone() {
             let wrote = self.written() - last;
             last += wrote;
-            let next = self.next_to_shrink(&done).filter(|_| wrote < MUCH);
+            quiet = if wrote < MUCH { quiet + 1 } else { 0 };
+            let room = || sys::disk(&self.dir).is_none_or(|d| d.2 > FREE.0.max(d.0 / FREE.1));
+            let next = self.next_to_shrink(&done).filter(|_| TINY || quiet > 1 && room());
             self.packing.store(next.is_some() && far == Some(true), Relaxed);
             let Some((slot, seq, _)) = next else {
                 pause();
@@ -103,6 +107,10 @@ impl Log {
             };
             if !*far.get_or_insert_with(|| TINY || self.is_far(slot)) {
                 return;
+            }
+            if super::memory::is_urgent() {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
             }
             let start = Instant::now();
             let busy = !TINY && super::memory::LACKED.load(Relaxed).wrapping_sub(lacked) > 4;

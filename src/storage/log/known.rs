@@ -125,6 +125,12 @@ impl Log {
         })?;
         let end = self.segs[slot].used.load(Acquire) as u64;
         let (from, first) = (pos, slot as u64 * SEG);
+        // reads go to the copy, so nobody else would find out about the file itself
+        if self.copies.lock().unwrap().contains(&slot) {
+            let r = self.check_file(slot, &mut pos, end.min(from + STEP));
+            if r.is_ok() && pos < end { *at = Some((slot, seq, pos)) } else { self.checked(slot) }
+            return r.err().map(|bad| first + bad);
+        }
         // what is not in memory now need not be there afterwards
         let away = self.is_wide() && !in_memory(self.addr(first + from) as usize, 1);
         self.prefetch(first + from, STEP.min(end.saturating_sub(from)) as usize);
@@ -141,6 +147,44 @@ impl Log {
         }
         if pos < end { *at = Some((slot, seq, pos)) } else { self.segs[slot].checked.store(now(), Relaxed) }
         None
+    }
+    /// Checks the records of a segment's file from `pos` on that begin before `upto`. Err: where it is damaged.
+    fn check_file(&self, slot: usize, pos: &mut u64, upto: u64) -> Result<(), u64> {
+        let Ok(file) = File::open(self.path(slot)) else { return Err(*pos) };
+        let Ok(h) = header(&file) else { return Err(0) };
+        let sum = packed::sum_by(h[25]);
+        // (as much as the disk brings in one go; the system need not keep it)
+        const LOT: usize = 1 << 20;
+        let (mut b, mut at) = (vec![], *pos);
+        while *pos < upto {
+            let have = |b: &Vec<u8>, at: u64, n: usize| *pos >= at && (*pos - at) as usize + n <= b.len();
+            let need = if have(&b, at, RHDR) { rec_size((rd32(&b[(*pos - at) as usize..]) & 0xFFF_FFFF) as usize) as usize } else { RHDR };
+            if !have(&b, at, need) {
+                at = *pos;
+                b.resize(need.max(LOT).min(SEG as usize), 0);
+                let mut n = 0;
+                while n < b.len() {
+                    match file.read_at(&mut b[n..], at + n as u64) {
+                        Ok(0) => break,
+                        Ok(k) => n += k,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+                b.truncate(n);
+                if n < need {
+                    return Err(*pos);
+                }
+                continue;
+            }
+            let r = &b[(*pos - at) as usize..];
+            if sum(r) != Some(rd32(&r[12..])) {
+                return Err(*pos);
+            }
+            *pos += need as u64;
+        }
+        sys::drop_cache(&file, 0, 0);
+        Ok(())
     }
     /// All of a segment has just been checked, or written.
     pub(super) fn checked(&self, slot: usize) {

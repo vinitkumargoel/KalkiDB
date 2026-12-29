@@ -57,6 +57,18 @@ Requests a second with 2 cores and 4 GB of memory, one run each on 29 December 2
 
 After a clean stop, 10 million compressed documents open in 0.7 seconds, about as fast as MongoDB. After a crash the start reads and checks all data files, which takes about 1.5 times as long when they are compressed (30 million documents: 14.8 instead of 8.8 seconds).
 
+## Without the option: copies on hard disks
+
+A hard disk needs about a hundredth of a second to find a document that is not in memory. Compressed, several times as many documents fit there. So on such a disk, once the data takes more than half of the memory, the server
+puts a small compressed copy of each full data file (64 MB) beside it, `<number>.pak`, and reads from that. This is for Linux, and happens by itself.
+
+- **The data files stay as they are.** Whatever is written goes there alone, and older versions can open them as before. A copy holds nothing that they don't: where one is damaged, missing or out of date, the data file is read.
+  You can delete the copies while the server is stopped, and leave them out of copies of a backup. They hold your documents, so keep them as private as the data.
+- They need more room on the disk, as much as the table above says for `--compress`: with the documents of our benchmark a fifth of the data. No more are made when less than 4 GB or a tenth of the disk is free.
+- A thread with the lowest priority makes them, and waits while much is written. When queries need the disk too, it rests half of the time.
+- Whether a disk is slow is measured: it is when most reads of 4 KB from different places take more than 2 thousandths of a second.
+- `db.serverStatus().kalkidb.copyBytes` tells how large they are.
+
 ## Pictures
 
 JPEG, PNG and WebP are compressed already, so nothing that loses nothing makes them much smaller. Three things do help, in your application, before

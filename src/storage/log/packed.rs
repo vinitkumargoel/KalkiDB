@@ -327,7 +327,7 @@ fn sum_of(fold: Fold, r: &[u8]) -> Option<u32> {
     }
     Some(sum)
 }
-fn sum_by(format: u8) -> shred::Sum {
+pub(super) fn sum_by(format: u8) -> shred::Sum {
     if format < 2 { |r| sum_of(fold_1, r) } else { |r| sum_of(fold, r) }
 }
 
@@ -506,8 +506,8 @@ impl Packs {
     pub(super) fn keeps(&self, slot: usize) -> bool {
         self.is_packed(slot) && self.divide().1
     }
-    pub(super) fn sizes(&self) -> [u64; 2] {
-        let all = (0..self.on.len()).filter(|s| self.is_packed(*s)).filter_map(|s| self.files[s].read().unwrap().as_ref().map(|p| [p.0.len, p.0.size]));
+    pub(super) fn sizes(&self, which: impl Fn(usize) -> bool) -> [u64; 2] {
+        let all = (0..self.on.len()).filter(|s| self.is_packed(*s) && which(*s)).filter_map(|s| self.files[s].read().unwrap().as_ref().map(|p| [p.0.len, p.0.size]));
         all.fold([0, 0], |a, b| [a[0] + b[0], a[1] + b[1]])
     }
     fn room(&self, slot: usize) -> &File {
@@ -584,7 +584,7 @@ impl Packs {
     /// disk with an arm a hundred times as long. With such a disk they do so too if only a part of them fits: a cached byte of them
     /// stands for several of what is unpacked.
     fn divide(&self) -> (u64, bool) {
-        let (all, files) = (crate::base::work::machine(), self.sizes()[1]);
+        let (all, files) = (crate::base::work::machine(), self.sizes(|_| true)[1]);
         if cfg!(feature = "tiny-segments") {
             return (files, true);
         }
@@ -621,6 +621,9 @@ impl Packs {
             // (a fault is told when somebody needs the block)
             while !self.closed.load(Relaxed) && at < pack.size && left > 0 {
                 if at % LOT == 0 {
+                    while super::memory::is_urgent() && !self.closed.load(Relaxed) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                     (0..LOT).step_by(b.len()).for_each(|i| sys::read_soon(&pack.file, at + i, b.len() as u64));
                 }
                 let Ok(n @ 1..) = pack.file.read_at(&mut b, at) else { break };
@@ -910,7 +913,7 @@ impl Packs {
             let mut had = 0;
             loop {
                 std::thread::park();
-                let (now, start) = (me.sizes()[1], Instant::now());
+                let (now, start) = (me.sizes(|_| true)[1], Instant::now());
                 me.warm(now == had);
                 // Files that have to be read again and again have no room after all: that may take a tenth of the disk's time, not more.
                 // While there are ever more, at a start, the next time is soon.
