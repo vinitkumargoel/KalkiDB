@@ -1,5 +1,5 @@
 """starts.py N ROUND KILLAT: time to first answer. Clean stop and kill at the KILLAT-th confirmed write, warm and cold file cache."""
-from common import *
+from shared import *
 n,rnd,killat=int(sys.argv[1]),int(sys.argv[2]),int(sys.argv[3])
 def first(db,name,kind,cache,want=None,**k):
     s=Server(db,name,wait=False); a=s.answer({"find":"docs","filter":{"_id":oid(12345)},"limit":1,"$db":"bench"}); assert s.r["cursor"]["firstBatch"]

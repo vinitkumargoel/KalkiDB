@@ -4,7 +4,6 @@ use crate::pipeline::agg::{Env, Stage};
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::storage::log::{Log, NOTE, Rec};
-use crate::base::cluster_part::Part;
 use crate::storage::oplog::{self, *};
 use crate::language::query::M;
 use crate::storage::store::{Db, Named};
@@ -12,15 +11,15 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-mod entry;
-pub use entry::*;
-mod token;
-pub use token::*;
 mod asked;
-pub use asked::*;
 mod describe;
-pub use describe::*;
-use describe::describe; // not the one of the oplog
+mod entry;
+mod token;
+pub use asked::{Asked, check_stages};
+pub use describe::split;
+pub use entry::{Oplog, Step, Tap};
+pub use token::Token;
+use describe::{describe, expand, head, no_image, o_session, put_ns};
 
 const BAD_TOKEN: i32 = 260;
 /// The log has moved past a reader that is open.
