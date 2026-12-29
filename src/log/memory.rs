@@ -183,7 +183,8 @@ impl Log {
     /// None: there is no telling now, as a segment is being deleted.
     pub(super) fn lacks_some(&self, seed: u64) -> Option<bool> {
         let _still = self.reading.try_read().ok()?;
-        let full = self.segs.iter().enumerate().filter(|(_, s)| s.seq.load(Acquire) != 0 && s.used.load(Acquire) > 0);
+        // (what is packed is mostly not unpacked, and nobody waits for the disk by touching it: see Packs::need)
+        let full = self.segs.iter().enumerate().filter(|(i, s)| s.seq.load(Acquire) != 0 && s.used.load(Acquire) > 0 && !self.packs.is_packed(*i));
         let all: Vec<(u64, u64)> = full.map(|(i, s)| (i as u64 * SEG, s.used.load(Acquire) as u64)).collect();
         let lacks = |i: u64| {
             let h = hash_bytes(seed, &i.to_le_bytes());
