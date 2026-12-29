@@ -67,7 +67,7 @@ impl Salvage {
             let want = match next {
                 Some(h) => Some(h.want),
                 None if last => (g.seq == Some(end.0)).then_some(end.1),
-                None => Some(g.len),
+                None => Some(g.head.as_ref().map(|h| h.end).filter(|&e| e != 0).unwrap_or(g.len)),
             };
             let used = g.len - log.bytes(g.slot, 0, g.len).iter().rev().take_while(|&&b| b == 0).count() as u64;
             let used = used.next_multiple_of(8).clamp(SHDR, g.len);

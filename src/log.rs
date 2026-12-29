@@ -5,7 +5,8 @@
 //! reused; the sequence number in the header gives the order segments were written in.
 //!
 //! Header: 8 bytes magic, u64 sequence number, u64 end of the segment before, u8 starts inside a group, u8 format, u32 features,
-//! 2 bytes to spare, u64 checksum of all that but the magic, u8 the segment before is on disk, 7 bytes unused, u64 optime and u32 term
+//! 2 bytes to spare, u64 checksum of all that but the magic, u8 the segment before is on disk, 3 bytes unused, u32 where its records
+//! end if the file is longer, or 0, u64 optime and u32 term
 //! of the newest record before it, u32 checksum of those two. A program refuses a format or a feature it doesn't know, before it
 //! changes anything, so the first 40 bytes must mean the same in every format. The bytes to spare were always 0 and are not looked
 //! at: they can tell what a program may as well not know. The first of them is 1 when "list" was there before the segment. Programs from before there was a format, which wrote 0 there, look at
@@ -24,6 +25,12 @@
 //! A backup shares the files of full segments through hard links. So a file may be written to only while it has a single name:
 //! while it is being filled. What has to change an older one, such as a rollback, puts a new file in its place.
 //!
+//! Where the system can't exchange a part of a map under its readers ([sys::DIRECT], Windows), there is no window: the newest segment is
+//! mapped for writing, a part more each time it grows, and records are written into the map. They are in the file at once then, and
+//! survive this process, so push() only counts them. A flush hands the map's pages to the disk before it flushes the file. A full
+//! segment keeps the room it had, with zeros, until the next start cuts it, as a file that is mapped can't be cut. The zeros end it
+//! for whoever reads it. And before a file is deleted or replaced, its map goes.
+//!
 //! Files are mapped read-only. The part being written is plain memory (the window) lying over its place in the map, so a
 //! record can be read at its offset at once. push() writes the window to the file, many records per call, and lays the
 //! file back over each full chunk. Writing through the map instead would cost a page fault per page and an interrupt to
@@ -35,8 +42,7 @@ use crate::lock::Mutex;
 use crate::sys::{self, FileExt, names, private};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
-use std::io::{self, Read, Write};
-use std::os::unix::fs::MetadataExt;
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicI64, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, MutexGuard, RwLock, RwLockReadGuard};
@@ -208,8 +214,8 @@ struct Tail {
     left: Vec<Part>,
     /// Up to here the active segment's file has been written once, with zeros behind the records. Its room may reach further.
     filled: u64,
-    /// Sealed segments not yet on disk, and the file that follows each.
-    sealed: Vec<(Arc<File>, Arc<File>)>,
+    /// Sealed segments not yet on disk: slot, file, and the file that follows.
+    sealed: Vec<(usize, Arc<File>, Arc<File>)>,
     dir_dirty: bool,
     /// The newest record's optime, wall clock and term.
     last: Stamp,
@@ -475,7 +481,8 @@ fn slot_of(path: &Path) -> Option<usize> {
     path.file_name()?.to_str()?.strip_suffix(".seg")?.parse().ok()
 }
 /// Copies the first `len` bytes of a file.
-fn copy_start(from: &File, mut to: &File, len: u64) -> io::Result<()> {
+fn copy_start(mut from: &File, mut to: &File, len: u64) -> io::Result<()> {
+    from.rewind()?; // on Windows, reading at a place has moved it
     if io::copy(&mut from.take(len), &mut to)? == len { Ok(()) } else { Err(io::ErrorKind::UnexpectedEof.into()) }
 }
 fn check(r: i32) -> io::Result<()> {
@@ -501,7 +508,7 @@ fn write_list_to(dir: &Path, end: (u64, u64), seqs: impl Iterator<Item = u64>) -
     let mut f = private(&new)?;
     f.write_all(&b)?;
     f.sync_all()?;
-    std::fs::rename(&new, dir.join("list"))?;
+    sys::replace(&new, &dir.join("list"))?;
     sys::sync_dir(dir)
 }
 /// Where the newest log's files are mapped, for place_of().
@@ -560,20 +567,42 @@ impl Log {
         })
     }
     /// Cuts the file of a segment to `len` bytes, for writing on from there. If a backup has the file too, this one gets its own.
-    fn own_file(&self, slot: usize, file: File, len: u64) -> io::Result<File> {
+    fn own_file(&self, slot: usize, file: File, len: u64, grows: bool) -> io::Result<File> {
         let m = file.metadata()?;
         let packed = self.packs.is_packed(slot);
-        if m.nlink() < 2 && !packed {
-            if m.len() != len {
+        let shared = names(&file)? > 1;
+        if sys::DIRECT && m.len() == sys::fit(len) && !(grows && shared) && !packed {
+            let mut rest = vec![0; (m.len() - len) as usize];
+            file.read_exact_at(&mut rest, len)?;
+            if rest.iter().all(|&b| b == 0) {
+                return Ok(file); // it has been cut before, or never needed to be
+            }
+        }
+        if !shared && !packed {
+            if m.len() != len || sys::DIRECT {
+                if sys::DIRECT {
+                    self.unmap(slot)?;
+                }
                 file.set_len(len)?;
+                if sys::DIRECT {
+                    file.set_len(sys::fit(len))?;
+                    self.mount(slot, &file)?;
+                }
             }
             return Ok(file);
         }
         let new = self.dir.join("segment.new");
         let own = private(&new)?;
         if packed { self.write_plain(slot, &own, len)? } else { copy_start(&file, &own, len)? }
+        if sys::DIRECT {
+            own.set_len(sys::fit(len))?;
+        }
         own.sync_all()?;
-        std::fs::rename(&new, self.path(slot))?;
+        drop(file); // not every system puts a file in the place of one that is open
+        if sys::DIRECT {
+            self.unmap(slot)?;
+        }
+        sys::replace(&new, &self.path(slot))?;
         sys::sync_dir(&self.dir)?;
         self.mount(slot, &own)?;
         Ok(own)
@@ -625,6 +654,15 @@ impl Log {
     fn lay(&self, slot: usize, from: u64, to: u64) -> io::Result<()> {
         // SAFETY: a part of our own reservation.
         unsafe { sys::lay_memory(self.addr(slot as u64 * SEG + from), (to - from) as usize) }
+    }
+    /// Shows from..to of a file, which is that long, where the slot shows nothing yet, for writing.
+    fn map_to_write(&self, slot: usize, file: &File, from: u64, to: u64) -> io::Result<()> {
+        // SAFETY: a part of our own reservation. Only append() writes there, behind what anyone reads.
+        unsafe { sys::map_to_write(self.addr(slot as u64 * SEG + from), (to - from) as usize, file, from) }
+    }
+    /// Hands to the disk what was written into the map of a segment. Its file has to be flushed after that.
+    fn flush_map(&self, slot: usize) -> io::Result<()> {
+        if sys::DIRECT { sys::flush_map(self.addr(slot as u64 * SEG), SEG as usize) } else { Ok(()) }
     }
     fn bytes(&self, slot: usize, from: u64, to: u64) -> &[u8] {
         if from < to {
@@ -1052,9 +1090,12 @@ impl Log {
         !self.tail.is_poisoned() && !self.push_lock.is_poisoned() && !self.sync_lock.is_poisoned()
     }
     fn extend(&self, t: &mut Tail, size: u64) -> io::Result<()> {
-        let want = (t.pos + size.max(t.pos.clamp(256 << 10, 8 << 20))).div_ceil(4096) * 4096;
+        let want = (t.pos + size.max(t.pos.clamp(256 << 10, 8 << 20))).next_multiple_of(sys::GRAIN);
         let want = want.min(SEG);
         sys::reserve_room(&t.file, t.alloc, want)?;
+        if sys::DIRECT {
+            self.map_to_write(t.slot, &t.file, t.alloc, want)?;
+        }
         self.uncounted.as_ref().inspect(|u| _ = u.fetch_add(want - t.alloc, Relaxed));
         t.alloc = want;
         Ok(())
@@ -1074,6 +1115,9 @@ impl Log {
             }
         }
         let path = self.path(slot);
+        if sys::DIRECT {
+            self.unmap(slot)?; // the last segment that failed to start may have left something here
+        }
         let file = private(&path)?;
         let mut h = [0u8; SHDR as usize];
         h[..8].copy_from_slice(MAGIC);
@@ -1090,13 +1134,25 @@ impl Log {
         h[32..40].copy_from_slice(&sum.to_le_bytes());
         file.write_all_at(&h, 0)?;
         let file = Arc::new(file);
-        // the last segment that failed to start may have left something here
-        self.lay(slot, 0, CHUNK)?;
-        // SAFETY: just laid there, and nobody reads this slot yet. The header says how to check what follows it.
-        unsafe { std::ptr::copy_nonoverlapping(h.as_ptr(), self.addr(slot as u64 * SEG), h.len()) };
+        let (alloc, window) = if sys::DIRECT {
+            sys::reserve_room(&file, 0, sys::GRAIN)?;
+            self.map_to_write(slot, &file, 0, sys::GRAIN)?;
+            (sys::GRAIN, SEG)
+        } else {
+            // the last segment that failed to start may have left something here
+            self.lay(slot, 0, CHUNK)?;
+            // SAFETY: just laid there, and nobody reads this slot yet. The header says how to check what follows it.
+            unsafe { std::ptr::copy_nonoverlapping(h.as_ptr(), self.addr(slot as u64 * SEG), h.len()) };
+            (SHDR, CHUNK)
+        };
         if t.seq > 0 {
-            t.file.set_len(t.pos)?;
-            let old = (t.file.clone(), file.clone());
+            if sys::DIRECT {
+                // the file can't be cut now, so it says where it ends. This is flushed together with its last records
+                t.file.write_all_at(&(t.pos as u32).to_le_bytes(), 44)?;
+            } else {
+                t.file.set_len(t.pos)?;
+            }
+            let old = (t.slot, t.file.clone(), file.clone());
             t.sealed.push(old);
             let part = Part { file: t.file.clone(), slot: t.slot, from: t.pushed, to: t.pos, last: true };
             t.left.push(part);
@@ -1111,8 +1167,8 @@ impl Log {
         i.chain.store(0, Relaxed);
         i.seq.store(t.seq + 1, Release);
         self.newest.store((t.seq + 1) * SLOTS as u64 + slot as u64, Release);
-        (t.slot, t.seq, t.pos, t.alloc, t.file, t.dir_dirty) = (slot, t.seq + 1, SHDR, SHDR, file, true);
-        (t.window, t.pushed, t.filled, t.old) = (CHUNK, SHDR, 0, false);
+        (t.slot, t.seq, t.pos, t.alloc, t.file, t.dir_dirty) = (slot, t.seq + 1, SHDR, alloc, file, true);
+        (t.window, t.pushed, t.filled, t.old) = (window, SHDR, 0, false);
         self.measure();
         Ok(())
     }
@@ -1185,7 +1241,8 @@ impl Log {
             return;
         }
         let run = || -> io::Result<()> {
-            for p in &parts {
+            // (else they are there already)
+            for p in parts.iter().filter(|_| !sys::DIRECT) {
                 p.file.write_all_at(self.bytes(p.slot, p.from, p.to), p.from)?;
                 let (a, b) = (p.from / CHUNK * CHUNK, if p.last { SEG } else { p.to / CHUNK * CHUNK });
                 if a < b {
@@ -1228,7 +1285,7 @@ impl Log {
         self.sync_with(self.sync_lock.lock().unwrap())
     }
     fn sync_with(&self, _one: MutexGuard<()>) -> (u64, u64) {
-        let (sealed, active, dir, upto, ts, at) = loop {
+        let (sealed, (slot, active), dir, upto, ts, at) = loop {
             self.push();
             let _still = self.push_lock.lock().unwrap();
             let mut t = self.tail.lock().unwrap();
@@ -1238,10 +1295,10 @@ impl Log {
             }
             let upto = self.pushed.load(Acquire);
             let zeros = self.zeros(&t, upto);
-            let all = (std::mem::take(&mut t.sealed), t.file.clone(), std::mem::take(&mut t.dir_dirty), upto, t.pushed_ts, (t.seq, t.pushed));
+            let all = (std::mem::take(&mut t.sealed), (t.slot, t.file.clone()), std::mem::take(&mut t.dir_dirty), upto, t.pushed_ts, (t.seq, t.pushed));
             drop(t);
             if let Some((from, to)) = zeros {
-                self.fill(&all.1, from, to);
+                self.fill(&all.1.1, from, to);
             }
             break all;
         };
@@ -1260,7 +1317,8 @@ impl Log {
         self.flushing.store(millis(), Relaxed);
         let start = Instant::now();
         let run = || -> io::Result<()> {
-            for (f, next) in sealed {
+            for (slot, f, next) in sealed {
+                self.flush_map(slot)?;
                 f.sync_all()?;
                 // reaches the disk with that segment, below
                 next.write_all_at(&[1], 40)?;
@@ -1268,6 +1326,7 @@ impl Log {
             if dir {
                 self.with_handle(|| sys::sync_dir(&self.dir))?;
             }
+            self.flush_map(slot)?;
             active.sync_data()?;
             if mark {
                 match self.write_list(Some(at)) {
@@ -1307,7 +1366,7 @@ impl Log {
     fn zeros(&self, t: &Tail, upto: u64) -> Option<(u64, u64)> {
         let new = upto.saturating_sub(self.synced());
         // (btrfs writes everything to a new place)
-        if self.took.load(Relaxed) < SPINS || new == 0 || new > FILL / 8 || self.uncounted.is_some() || self.stop.load(Relaxed) || fail::over() || t.filled > t.pushed + new + 4096 {
+        if sys::DIRECT || self.took.load(Relaxed) < SPINS || new == 0 || new > FILL / 8 || self.uncounted.is_some() || self.stop.load(Relaxed) || fail::over() || t.filled > t.pushed + new + 4096 {
             return None;
         }
         // no byte of a block that has records
@@ -1383,6 +1442,9 @@ impl Log {
         let Some((slot, file)) = newest else { return Err(io::Error::other(format!("segment number {} is gone", end.0))) };
         let new = private(&to.join(format!("{slot:05}.seg")))?;
         copy_start(&file, &new, end.1)?;
+        if sys::DIRECT {
+            new.set_len(sys::fit(end.1))?;
+        }
         new.sync_all()?;
         write_list_to(to, end, seqs.into_iter())?;
         Ok((bytes + end.1, end.1))
@@ -1506,7 +1568,16 @@ impl Log {
         fail::check()?;
         let _alone = self.reading.write().unwrap();
         let seq = self.segs[slot].seq.swap(0, AcqRel);
-        if let Err(e) = self.write_list(None).and_then(|_| std::fs::remove_file(self.path(slot))) {
+        let gone = self.write_list(None).and_then(|_| {
+            if sys::DIRECT {
+                self.unmap(slot)?;
+            }
+            std::fs::remove_file(self.path(slot))
+        });
+        if let Err(e) = gone {
+            if sys::DIRECT && let Err(e) = File::open(self.path(slot)).and_then(|f| self.mount(slot, &f)) {
+                fail::stop(format_args!("a data file can't be shown again after it could not be deleted: {e}"));
+            }
             // Its records come back with a restart, so the deletions that belong to them have to stay.
             self.segs[slot].seq.store(seq, Release);
             return Err(e);
@@ -1647,8 +1718,10 @@ mod tests {
         assert_eq!(names(&f).unwrap(), 1);
         std::fs::hard_link(&one, &two).unwrap();
         assert_eq!(names(&f).unwrap(), 2);
+        [&one, &two].iter().for_each(|p| std::fs::remove_file(p).unwrap());
+        assert_eq!(names(&f).unwrap(), 0); // (Wine still counts them)
+        drop(f); // the directory of an open file can't go on every system
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(names(&f).unwrap(), 0);
     }
     /// On a slow disk zeros go behind the records. They must cover none, and leave a full segment as long as its records are.
     #[test]
@@ -1656,8 +1729,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kalkidb-zeros-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let log = Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| {}, |_| {}).unwrap();
-        if log.uncounted.is_some() {
-            return std::fs::remove_dir_all(&dir).unwrap(); // btrfs, where this is of no use
+        if sys::DIRECT || log.uncounted.is_some() {
+            return std::fs::remove_dir_all(&dir).unwrap(); // no records are written to the file, or it is btrfs, where this is of no use
         }
         for i in 0..200 {
             log.took.store(SPINS, Relaxed);
@@ -1719,6 +1792,9 @@ mod tests {
     /// Compressed segments show the same records: at once, after a start, to who reads while blocks come and go, and after a cut.
     #[test]
     fn compressed_segments_read_the_same() {
+        if sys::DIRECT {
+            return; // the server refuses to compress there
+        }
         let dir = std::env::temp_dir().join(format!("kalkidb-packed-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut n = 0;
@@ -1996,7 +2072,12 @@ mod tests {
                 log.sync();
                 assert_eq!(log.tail.lock().unwrap().seq, 2, "one new segment is enough");
             }
-            assert!(std::fs::read(&seg).unwrap() == s, "it changed the older segment");
+            let mut now = std::fs::read(&seg).unwrap();
+            if sys::DIRECT {
+                assert!(now.len() as u64 == sys::fit(s.len() as u64) && now.drain(s.len()..).all(|b| b == 0)); // whole pages, which end in zeros
+                assert_eq!(now.splice(44..48, [0; 4]).collect::<Vec<_>>(), (s.len() as u32).to_le_bytes()); // so it says where it ends
+            }
+            assert!(now == s, "it changed the older segment");
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }
@@ -2031,6 +2112,10 @@ mod tests {
     /// A backup shares files with the log it was made of. Whichever of the two is rolled back, the other must not notice.
     #[test]
     fn a_rollback_leaves_backups_alone() {
+        // in the middle of the first segment, and at its very end, where nothing has to be cut
+        [3, 7].into_iter().for_each(rolled_back_beside_a_backup);
+    }
+    fn rolled_back_beside_a_backup(kept: usize) {
         let root = std::env::temp_dir().join(format!("kalkidb-shared-{}", std::process::id()));
         let (here, there) = (root.join("data"), root.join("backup"));
         [&here, &there].iter().for_each(|d| std::fs::create_dir_all(d).unwrap());
@@ -2055,15 +2140,15 @@ mod tests {
         assert!(copied < SEG && all > 2 * SEG, "{copied} of {all} bytes were copied");
         log.close();
         drop(log);
-        // the first segment has the third record, and both directories have the segment
+        // the first segment has the record, and both directories have the segment
         for (one, other) in [(&here, &there), (&there, &here)] {
             let before = files(other);
-            let (log, n) = open(one, Some(times[2]));
-            assert_eq!(n, 3);
+            let (log, n) = open(one, Some(times[kept - 1]));
+            assert_eq!(n, kept);
             (0..3).for_each(|_| _ = log.put_op(NOTE, 0, 0, &data, b'n' as u32, &[]).unwrap());
             log.close();
             drop(log);
-            assert_eq!(open(one, None).1, 6);
+            assert_eq!(open(one, None).1, kept + 3);
             assert!(files(other) == before, "a rollback in {} changed {}", one.display(), other.display());
             if other == &there {
                 assert_eq!(open(other, None).1, 20);

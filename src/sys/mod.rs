@@ -10,5 +10,12 @@ pub use unix::*;
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::*;
-#[cfg(not(target_os = "linux"))]
-compile_error!("KalkiDB needs Linux. On other systems it runs in a container: see docs/docker.md");
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::*;
+#[cfg(windows)]
+/// What the system maps and reads at a time.
+pub const PAGE: usize = 4096;
+#[cfg(not(any(target_os = "linux", windows)))]
+compile_error!("KalkiDB needs Linux or Windows. On other systems it runs in a container: see docs/docker.md");

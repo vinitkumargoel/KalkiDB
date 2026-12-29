@@ -52,9 +52,8 @@ const MEMBER_ID: [u8; 16] = [0xFF; 16];
 const KEY_ROUNDS: u32 = 15_000;
 /// Reads the key file, which nobody but its owner may be able to.
 pub fn read_key(path: &str) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
     let e = |e: std::io::Error| format!("--keyFile {path}: {e}");
-    if std::fs::metadata(path).map_err(e)?.permissions().mode() & 0o077 != 0 {
+    if !crate::sys::is_private(&std::fs::metadata(path).map_err(e)?) {
         return Err(format!("permissions on {path} are too open"));
     }
     let text = std::fs::read_to_string(path).map_err(e)?;

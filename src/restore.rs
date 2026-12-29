@@ -15,7 +15,6 @@ use crate::store::{Db, RESTORING as STAGE};
 use crate::sys::{self, DirBuilderExt, OpenOptionsExt};
 use std::fs::{File, TryLockError};
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::*;
 use std::time::{Duration, Instant};
@@ -194,7 +193,7 @@ fn source(dir: &Path) -> Res<Option<File>> {
 fn bring(file: &Path, to: &Path) -> io::Result<()> {
     let to = to.join(file.file_name().unwrap());
     // a file that is not to be written to could not be opened under the new name either
-    if file.metadata()?.mode() & 0o200 != 0 && std::fs::hard_link(file, &to).is_ok() {
+    if !sys::is_read_only(&file.metadata()?) && std::fs::hard_link(file, &to).is_ok() {
         return Ok(());
     }
     let mut new = File::options().write(true).create_new(true).mode(0o600).open(&to)?;

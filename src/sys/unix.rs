@@ -6,6 +6,7 @@ use std::net::TcpStream;
 use std::os::fd::AsRawFd;
 pub use std::os::fd::RawFd as Sock;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 pub use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -42,6 +43,43 @@ pub fn other_disk(e: &io::Error) -> bool {
 
 // ---- files ----
 
+/// Whether the log writes into the maps of its files instead of handing its writes to them. See log.rs.
+pub const DIRECT: bool = false;
+/// Files grow by multiples of this.
+pub const GRAIN: u64 = 4096;
+/// The length to give a file that has so many bytes.
+pub fn fit(len: u64) -> u64 {
+    len
+}
+/// Never called, as [DIRECT] is false.
+pub unsafe fn map_to_write(_: *mut u8, _: usize, _: &File, _: u64) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+pub fn flush_map(_: *const u8, _: usize) -> io::Result<()> {
+    Ok(())
+}
+/// Gives a file, which has been flushed, the name of another one in its place. [sync_dir] has that reach the disk.
+pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::rename(from, to)
+}
+/// Has it reach the disk that a file has its name, where the flush of the directory may not do that.
+pub fn settled(_: &Path) -> io::Result<()> {
+    Ok(())
+}
+/// May only the owner read this?
+pub fn is_private(m: &std::fs::Metadata) -> bool {
+    m.mode() & 0o077 == 0
+}
+/// May its owner not write to it?
+pub fn is_read_only(m: &std::fs::Metadata) -> bool {
+    m.mode() & 0o200 == 0
+}
+/// Runs a program in the place of this one. Returns only if that fails.
+pub fn again(program: std::path::PathBuf, name: std::ffi::OsString, args: std::env::ArgsOs) -> io::Error {
+    use std::os::unix::process::CommandExt;
+    std::process::Command::new(program).arg0(name).args(args).exec()
+}
+
 /// Creates or empties a file only this user can read.
 pub fn private(p: &Path) -> io::Result<File> {
     File::options().read(true).write(true).create(true).truncate(true).mode(0o600).open(p)
@@ -60,7 +98,11 @@ pub fn no_file() -> io::Result<File> {
 }
 /// Has what happened to the names in a directory reach the disk.
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
+    dir_to_sync(dir)?.sync_all()
+}
+/// The same in two steps, for who has to know beforehand that it can be opened.
+pub fn dir_to_sync(dir: &Path) -> io::Result<File> {
+    File::open(dir)
 }
 pub(super) fn c_path(p: &Path) -> io::Result<CString> {
     Ok(CString::new(p.as_os_str().as_bytes())?)
@@ -103,6 +145,26 @@ pub unsafe fn clear(at: *mut u8, n: usize) -> io::Result<()> {
 pub unsafe fn map_file(at: *mut u8, n: usize, file: &File, from: u64) -> io::Result<()> {
     // SAFETY: the caller sees to it.
     mapped(unsafe { libc::mmap(at.cast(), n, libc::PROT_READ, libc::MAP_SHARED | libc::MAP_FIXED | libc::MAP_NORESERVE, file.as_raw_fd(), from as i64) }).map(|_| ())
+}
+/// The same for a file whose parts are only shown later, with [show]. Until then nothing can be read there.
+/// # Safety
+/// As in [map_file]: whoever reads there meanwhile has to be ready for the signal.
+pub unsafe fn map_hidden(at: *mut u8, n: usize, file: &File, from: u64) -> io::Result<()> {
+    // SAFETY: the caller sees to it.
+    mapped(unsafe { libc::mmap(at.cast(), n, libc::PROT_NONE, libc::MAP_SHARED | libc::MAP_FIXED | libc::MAP_NORESERVE, file.as_raw_fd(), from as i64) }).map(|_| ())
+}
+/// Lets a part of a map be read, or not.
+/// # Safety
+/// It is one of [map_hidden].
+pub unsafe fn show(at: *mut u8, n: usize) -> io::Result<()> {
+    // SAFETY: the caller sees to it.
+    check(unsafe { libc::mprotect(at.cast(), n, libc::PROT_READ) })
+}
+/// # Safety
+/// As in [show].
+pub unsafe fn hide(at: *mut u8, n: usize) -> io::Result<()> {
+    // SAFETY: the caller sees to it.
+    check(unsafe { libc::mprotect(at.cast(), n, libc::PROT_NONE) })
 }
 /// Gives address space back.
 /// # Safety
@@ -263,6 +325,12 @@ pub fn wait_for(socks: impl Iterator<Item = Option<Sock>>, most: i32) -> Vec<boo
     // SAFETY: `fds` lives through the call, which is told its length. A negative descriptor is passed over.
     unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, most) };
     fds.iter().map(|f| f.revents != 0).collect()
+}
+/// Two ends of a line that goes by [wait_for]: one thread writes a byte to wake another.
+pub type Ear = io::PipeReader;
+pub type Horn = io::PipeWriter;
+pub fn horn() -> io::Result<(Ear, Horn)> {
+    io::pipe()
 }
 /// Ends a connection that another thread may be using.
 pub fn shut(sock: Sock) {
