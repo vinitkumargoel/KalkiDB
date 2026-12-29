@@ -40,7 +40,6 @@ language::update -> storage::log
 ## storage
 storage::cols -> engine::exec
 storage::cols -> network::net
-storage::cols -> pipeline::gather
 storage::index -> engine::plan
 storage::oplog -> commands::admin
 storage::oplog -> sharding::shard
