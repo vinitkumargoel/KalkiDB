@@ -269,7 +269,7 @@ impl Log {
                     eprintln!("recovery: dropping writes that had not reached the disk after segment {slot:05} byte {pos}");
                     for (_, (s, ..)) in std::mem::take(&mut found) {
                         if !only {
-                            std::fs::remove_file(log.path(s))?;
+                            sys::remove(&log.path(s))?;
                         }
                         taken[s] = false;
                     }
@@ -330,7 +330,7 @@ impl Log {
                 if sys::DIRECT {
                     log.unmap(slot)?;
                 }
-                std::fs::remove_file(log.path(slot))?;
+                sys::remove(&log.path(slot))?;
                 sys::sync_dir(&log.dir)?;
                 taken[slot] = false;
                 for a in [&log.segs[slot].used, &log.segs[slot].live, &log.segs[slot].tomb, &log.segs[slot].entries] {
@@ -379,6 +379,7 @@ impl Log {
         }
         if !only {
             _ = std::fs::remove_file(log.dir.join(shrink::NEW)); // half of one that was being compressed
+            sys::remove_rest(&log.dir);
             log.packs.lenient.store(false, Relaxed);
         }
         log.marks = Mutex::new(marks);

@@ -480,6 +480,17 @@ pub fn prefetch<T>(p: *const T) {
 fn slot_of(path: &Path) -> Option<usize> {
     path.file_name()?.to_str()?.strip_suffix(".seg")?.parse().ok()
 }
+/// Has a segment that is longer than its records say where they end, in case a crash came before roll() could do it. The header of the
+/// next segment says it too, but that one may be cleaned away, which must find this on disk.
+fn note_end(file: &File, end: u64) -> io::Result<()> {
+    let mut there = [0; 4];
+    file.read_exact_at(&mut there, 44)?;
+    if u32::from_le_bytes(there) as u64 != end {
+        file.write_all_at(&(end as u32).to_le_bytes(), 44)?;
+        file.sync_all()?;
+    }
+    Ok(())
+}
 /// Copies the first `len` bytes of a file.
 fn copy_start(mut from: &File, mut to: &File, len: u64) -> io::Result<()> {
     from.rewind()?; // on Windows, reading at a place has moved it
@@ -575,6 +586,7 @@ impl Log {
             let mut rest = vec![0; (m.len() - len) as usize];
             file.read_exact_at(&mut rest, len)?;
             if rest.iter().all(|&b| b == 0) {
+                note_end(&file, len)?;
                 return Ok(file); // it has been cut before, or never needed to be
             }
         }
@@ -586,6 +598,7 @@ impl Log {
                 file.set_len(len)?;
                 if sys::DIRECT {
                     file.set_len(sys::fit(len))?;
+                    note_end(&file, len)?;
                     self.mount(slot, &file)?;
                 }
             }
@@ -596,6 +609,7 @@ impl Log {
         if packed { self.write_plain(slot, &own, len)? } else { copy_start(&file, &own, len)? }
         if sys::DIRECT {
             own.set_len(sys::fit(len))?;
+            note_end(&own, len)?;
         }
         own.sync_all()?;
         drop(file); // not every system puts a file in the place of one that is open
@@ -1572,7 +1586,7 @@ impl Log {
             if sys::DIRECT {
                 self.unmap(slot)?;
             }
-            std::fs::remove_file(self.path(slot))
+            sys::remove(&self.path(slot))
         });
         if let Err(e) = gone {
             if sys::DIRECT && let Err(e) = File::open(self.path(slot)).and_then(|f| self.mount(slot, &f)) {
@@ -1721,6 +1735,52 @@ mod tests {
         [&one, &two].iter().for_each(|p| std::fs::remove_file(p).unwrap());
         assert_eq!(names(&f).unwrap(), 0); // (Wine still counts them)
         drop(f); // the directory of an open file can't go on every system
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    /// The server is killed after it has made a segment and before it has written into the one before where that ends. When the newer one
+    /// is cleaned away, the older one has to know.
+    #[test]
+    fn a_full_segment_knows_its_end() {
+        if !sys::DIRECT {
+            return; // a full segment is as long as its records are
+        }
+        let dir = std::env::temp_dir().join(format!("kalkidb-ends-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = || Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| {}, |_| {}).unwrap();
+        let log = open();
+        let data = vec![7; SEG as usize / 8];
+        (0..10).for_each(|i| _ = log.put(PUT, 1, i, &data).unwrap());
+        log.close();
+        drop(log);
+        let seg = dir.join("00000.seg");
+        let end = || rd32(&std::fs::read(&seg).unwrap()[44..]);
+        let right = end();
+        assert!(right as u64 > SEG / 8 * 7);
+        // both as it was left by the crash, and after a start that has cut it but not said so
+        for cut in [false, true] {
+            let f = File::options().read(true).write(true).open(&seg).unwrap();
+            f.write_all_at(&[0; 4], 44).unwrap();
+            f.set_len(if cut { sys::fit(right as u64) } else { SEG }).unwrap();
+            drop(f);
+            drop(open());
+            assert_eq!(end(), right);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    /// A name is free at once, and what whoever still has the file open reads there stays.
+    #[test]
+    fn removed_files_leave_their_name() {
+        let dir = std::env::temp_dir().join(format!("kalkidb-removed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (one, two) = (dir.join("one"), dir.join("two"));
+        std::fs::write(&one, "old").unwrap();
+        std::fs::hard_link(&one, &two).unwrap();
+        let open = File::open(&two).unwrap();
+        sys::remove(&one).unwrap();
+        assert!(!one.exists());
+        private(&one).unwrap().write_all(b"new").unwrap();
+        assert_eq!(std::fs::read(&two).unwrap(), b"old");
+        drop(open);
         std::fs::remove_dir_all(&dir).unwrap();
     }
     /// On a slow disk zeros go behind the records. They must cover none, and leave a full segment as long as its records are.
