@@ -11,7 +11,7 @@ use crate::base::stop::{on_quit, quit};
 use crate::base::{sys, work};
 use crate::base::report::say;
 use crate::commands::{cmd::Server, diary, params, recent, state};
-use crate::doors::{self, changes, http, mcp, web};
+use crate::doors::{self, agents, dashboard, http, web_server};
 use crate::network::{net, tls::Tls, unread};
 use crate::pipeline::stages::out;
 use crate::replication::{self, repl::Repl};
@@ -146,7 +146,7 @@ fn apply(o: &Options) {
     o.column_memory.into_iter().for_each(cols::limit);
     o.index_memory.into_iter().for_each(work::limit_indexes);
     o.reply_memory.into_iter().for_each(unread::allow);
-    o.agent_history.into_iter().for_each(|days| changes::DAYS.store(days, Relaxed));
+    o.agent_history.into_iter().for_each(|days| agents::keep_days(days));
 }
 /// Is there a database in this directory?
 fn holds_data(dir: &str) -> io::Result<bool> {
@@ -207,7 +207,7 @@ fn make_root(o: &Options, srv: &Arc<Server>) {
     if srv.repl.is_some() {
         quit("KALKIDB_ROOT_USERNAME can't make a user in a replica set: run rs.initiate() from this machine, then create the user");
     }
-    web::make_root(srv, name, pw).unwrap_or_else(|e| quit(format!("KALKIDB_ROOT_USERNAME: {}", e.msg)));
+    dashboard::make_root(srv, name, pw).unwrap_or_else(|e| quit(format!("KALKIDB_ROOT_USERNAME: {}", e.msg)));
     say('I', "ACCESS", &format!("made the first user, {name}"));
 }
 /// Has the data files compressed, if that is asked for, and says how large they can grow where that is less than elsewhere.
@@ -222,30 +222,22 @@ fn files_in_background(o: &Options, srv: &Arc<Server>) {
 }
 /// Opens the addresses for agents, for HTTP and for the dashboard, which shows where the other two are.
 fn open_doors(o: &Options, srv: &Arc<Server>) {
-    let mut doors = web::Doors::default();
-    let agents = |at: &str, doors: &mut web::Doors| -> io::Result<()> {
-        let l = web::listen(at, o.auth)?;
-        doors.agents = Some(l[0].local_addr()?);
-        web::start(srv, l, web::Kind::Agents(mcp::Door::default()))
-    };
-    let apps = |at: &str, doors: &mut web::Doors| -> io::Result<()> {
-        let l = web::listen(at, o.auth)?;
-        let _ = http::DOOR.set(o.apps.clone());
-        doors.apps = Some((l[0].local_addr()?, o.apps.clone()));
-        web::start(srv, l, web::Kind::Apps(o.apps.clone()))
-    };
+    let listen = |at: &str| web_server::listen(at, o.auth);
+    let mut others = dashboard::Others::default();
     if let Some(at) = &o.mcp {
-        agents(at, &mut doors).unwrap_or_else(|e| quit(format!("--mcp {at}: {e}")));
+        let first = listen(at).and_then(|l| agents::open(srv, l));
+        others.agents = Some(first.unwrap_or_else(|e| quit(format!("--mcp {at}: {e}"))));
     }
     if let Some(at) = &o.http {
-        apps(at, &mut doors).unwrap_or_else(|e| quit(format!("--http {at}: {e}")));
+        let first = listen(at).and_then(|l| http::open(srv, l, o.apps.clone()));
+        others.apps = Some((first.unwrap_or_else(|e| quit(format!("--http {at}: {e}"))), o.apps.clone()));
     }
     // (a server in a sharded cluster has none unless it is asked for)
     let usual = || o.port.checked_add(1000).filter(|_| o.part == Part::None).map(|p| format!("127.0.0.1:{p}"));
     let Some(at) = o.dashboard.clone().or_else(usual).filter(|a| a != "off") else { return };
-    match web::listen(&at, o.auth).and_then(|l| web::start(srv, l, web::Kind::Pages(doors))) {
+    match listen(&at).and_then(|l| dashboard::open(srv, l, others)) {
         Err(e) if o.dashboard.is_some() => quit(format!("--dashboard {at}: {e}")),
         Err(e) => say('I', "CONTROL", &format!("no dashboard: {at}: {e}. --dashboard names another address")),
-        Ok(()) => {}
+        Ok(_) => {}
     }
 }

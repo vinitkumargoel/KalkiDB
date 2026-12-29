@@ -25,6 +25,17 @@ lowest first. **A module uses its own folder and those above it in this table, n
 
 `src/main.rs` names the folders in this order and does nothing else. It is also the root of the library.
 
+## The doors
+
+`web_server` reads requests, writes answers, and counts connections. It knows nothing of what is asked: each door is a `Service` with
+`Rules` (how many requests and connections, how long they may take) and one function that answers. The three doors are `dashboard`, `http` and `agents`. They share
+
+- `run`: carries out a command for a user, to its end, and gives the reply;
+- `keys`: a key is a user of `$external` with a role, an end, addresses and limits. `http/apps.rs` and `agents/agent.rs` add what their kind may do;
+- `limits`: calls in a minute, and how often the log hears of who is turned away.
+
+The trail of what agents change is written in `agents/changes`. That nobody else may write there is a rule of `commands` (`commands/trail.rs`).
+
 ## When something lower needs something higher
 
 In this order:

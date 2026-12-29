@@ -1,11 +1,12 @@
 //! The addresses of MongoDB's Atlas Data API, which ended in September 2025, so that programs written for it only need another address
-//! and key: POST .../endpoint/data/v1/action/findOne and eight more. Each becomes one command. http.rs knows the rest.
-use crate::base::err::{PARSE, UNAUTHORIZED};
-use crate::types::bson::*;
+//! and key: POST .../endpoint/data/v1/action/findOne and eight more. Each becomes one command. mod.rs knows the rest.
+use super::replies::{BAD, No, failed};
+use super::runner::{Caller, Runner};
+use crate::base::err::{BAD_VALUE, BSON_OBJECT_TOO_LARGE, COMMAND_NOT_FOUND, PARSE, UNAUTHORIZED};
+use crate::doors::web_server::Answer;
 use crate::language::ejson;
-use crate::doors::http::{self, BAD, Caller, No, Runner};
 use crate::types::bson::doc;
-use crate::doors::web::Answer;
+use crate::types::bson::*;
 
 pub const EJSON: &str = "application/ejson";
 const ACTIONS: &[&str] = &["findOne", "find", "insertOne", "insertMany", "updateOne", "updateMany", "deleteOne", "deleteMany", "aggregate"];
@@ -41,13 +42,10 @@ pub fn refuse(status: &'static str, code: i32, why: &str) -> Answer {
     let _ = ejson::write_document(&d, &mut body);
     Answer { code: status, kind: "application/json", more: "Cache-Control: no-store\r\n".into(), body }
 }
-/// The result of an action, and whether it is to be plain JSON.
-pub fn answer(c: &Caller, run: &mut Runner, d: &[u8]) -> Result<(bool, Vec<u8>), No> {
-    let bad = |why: String| (BAD, 9, why);
-    let name = action(&c.r.path).filter(|n| ACTIONS.contains(n)).ok_or_else(|| ("404 Not Found", 59, format!("There is no such action. There are: {}.", ACTIONS.join(", "))))?;
-    let (find, many) = (name.starts_with("find"), name.ends_with("Many"));
-    // what it takes, and of which type. The first are needed.
-    let fields: &[(&str, &[u8])] = match name {
+/// The fields that an action takes, and of which types. The first are needed.
+type Fields = &'static [(&'static str, &'static [u8])];
+fn fields_of(name: &str) -> Fields {
+    match name {
         "findOne" => &[("filter", &[DOC]), ("projection", &[DOC]), ("sort", &[DOC])],
         "find" => &[("filter", &[DOC]), ("projection", &[DOC]), ("sort", &[DOC]), ("limit", &[I32, I64, DOUBLE]), ("skip", &[I32, I64, DOUBLE])],
         "insertOne" => &[("document", &[DOC])],
@@ -55,14 +53,18 @@ pub fn answer(c: &Caller, run: &mut Runner, d: &[u8]) -> Result<(bool, Vec<u8>),
         "updateOne" | "updateMany" => &[("filter", &[DOC]), ("update", &[DOC, ARRAY]), ("upsert", &[BOOL])],
         "aggregate" => &[("pipeline", &[ARRAY])],
         _ => &[("filter", &[DOC])],
-    };
+    }
+}
+/// Is all there that the action needs, and nothing that it doesn't know?
+fn check(name: &str, d: &[u8]) -> Result<(), No> {
+    let fields = fields_of(name);
     for e in iter(d) {
         let known = match e.key {
             b"dataSource" | b"database" | b"collection" => e.t == STR,
             k => fields.iter().any(|(n, t)| n.as_bytes() == k && t.contains(&e.t)),
         };
         if !known {
-            return Err(bad(format!(
+            return Err(No::bad(format!(
                 "The field \"{}\" is unknown, or has the wrong type. {name} takes: database, collection, {}.",
                 String::from_utf8_lossy(e.key),
                 fields.iter().map(|f| f.0).collect::<Vec<_>>().join(", ")
@@ -70,18 +72,39 @@ pub fn answer(c: &Caller, run: &mut Runner, d: &[u8]) -> Result<(bool, Vec<u8>),
         }
     }
     // a find without a filter found everything. To delete or change everything, say so.
-    let optional = |n: &str| find && n == "filter" || matches!(n, "projection" | "sort" | "limit" | "skip" | "upsert");
+    let optional = |n: &str| name.starts_with("find") && n == "filter" || matches!(n, "projection" | "sort" | "limit" | "skip" | "upsert");
     if let Some(n) = ["database", "collection"].into_iter().chain(fields.iter().map(|f| f.0)).find(|n| !optional(n) && get(d, n.as_bytes()).is_none()) {
-        return Err(bad(format!("\"{n}\" is missing.")));
+        return Err(No::bad(format!("\"{n}\" is missing.")));
     }
     if let Some(u) = get(d, b"update").filter(|u| u.t == DOC)
         && iter(u.v).next().is_none_or(|e| !e.key.starts_with(b"$"))
     {
-        return Err(bad("The update has to begin with an operator such as $set.".into()));
+        return Err(No::bad("The update has to begin with an operator such as $set."));
     }
-    let mut ids = vec![];
+    Ok(())
+}
+/// The documents to insert. Those without an _id get one, and `ids` gets all of them.
+fn put_documents(d: &[u8], ids: &mut Vec<V>, o: &mut Vec<u8>) {
+    let list = o.begin_el(ARRAY, b"documents");
+    let all: Vec<El> = get(d, b"document").into_iter().chain(get(d, b"documents").into_iter().flat_map(|l| iter(l.v))).collect();
+    for (i, x) in all.iter().enumerate() {
+        let id = (x.t == DOC).then(|| get(x.v, b"_id").map_or_else(|| V::new(OID, &crate::types::bson::new_oid()), |e| V::new(e.t, e.v))).unwrap_or(V::null()).owned();
+        if x.t != DOC || get(x.v, b"_id").is_some() {
+            o.raw(x.t, &idx(i), x.v);
+        } else {
+            let at = o.begin_el(DOC, &idx(i));
+            o.raw(id.t, b"_id", &id.b);
+            iter(x.v).for_each(|e| o.el(&e));
+            o.end(at);
+        }
+        ids.push(id);
+    }
+    o.end(list);
+}
+/// The command that an action becomes. `ids`: gets those of what it inserts.
+fn command(name: &str, d: &[u8], ids: &mut Vec<V>) -> Vec<u8> {
     let coll = opt_str(d, "collection").unwrap_or("");
-    let body = doc(|o| {
+    doc(|o| {
         let copy = |o: &mut Vec<u8>, names: &[&str]| names.iter().filter_map(|n| get(d, n.as_bytes())).for_each(|e| o.el(&e));
         // a list with one statement
         let one = |o: &mut Vec<u8>, name: &str, f: &dyn Fn(&mut Vec<u8>)| {
@@ -108,21 +131,7 @@ pub fn answer(c: &Caller, run: &mut Runner, d: &[u8]) -> Result<(bool, Vec<u8>),
             }
             "insertOne" | "insertMany" => {
                 o.str("insert", coll);
-                let list = o.begin_el(ARRAY, b"documents");
-                let all: Vec<El> = get(d, b"document").into_iter().chain(get(d, b"documents").into_iter().flat_map(|l| iter(l.v))).collect();
-                for (i, x) in all.iter().enumerate() {
-                    let id = (x.t == DOC).then(|| get(x.v, b"_id").map_or_else(|| V::new(OID, &crate::types::bson::new_oid()), |e| V::new(e.t, e.v))).unwrap_or(V::null()).owned();
-                    if x.t != DOC || get(x.v, b"_id").is_some() {
-                        o.raw(x.t, &idx(i), x.v);
-                    } else {
-                        let at = o.begin_el(DOC, &idx(i));
-                        o.raw(id.t, b"_id", &id.b);
-                        iter(x.v).for_each(|e| o.el(&e));
-                        o.end(at);
-                    }
-                    ids.push(id);
-                }
-                o.end(list);
+                put_documents(d, ids, o);
             }
             "updateOne" | "updateMany" => {
                 o.str("update", coll);
@@ -130,36 +139,23 @@ pub fn answer(c: &Caller, run: &mut Runner, d: &[u8]) -> Result<(bool, Vec<u8>),
                     if let Some(u) = get(d, b"update") {
                         o.raw(u.t, b"u", u.v);
                     }
-                    o.bool("multi", many);
+                    o.bool("multi", name == "updateMany");
                     copy(o, &["upsert"]);
                 });
             }
             _ => {
                 o.str("delete", coll);
-                one(o, "deletes", &|o| o.i32("limit", !many as i32));
+                one(o, "deletes", &|o| o.i32("limit", (name == "deleteOne") as i32));
             }
         }
         o.str("$db", opt_str(d, "database").unwrap_or(""));
-    });
-    let r = run.run(&body)?;
-    let first = get(&r, b"writeErrors").and_then(|l| iter(l.v).next()).filter(|e| e.t == DOC);
-    if http::failed(&r) || first.is_some() {
-        let e = first.map_or(&r[..], |e| e.v);
-        let code = opt_int(e, "code", 0) as i32;
-        return Err((if code == UNAUTHORIZED { "403 Forbidden" } else { BAD }, if code == PARSE { 2 } else { code }, opt_str(e, "errmsg").unwrap_or("The action failed.").into()));
-    }
-    let cursor = get(&r, b"cursor");
-    if let Some(id) = cursor.as_ref().and_then(|c| get(c.v, b"id")).filter(|i| i.as_i64().unwrap_or(0) != 0) {
-        let _ = run.run(&doc(|o| {
-            o.str("killCursors", coll);
-            o.raw(ARRAY, b"cursors", &V::array([V::new(id.t, id.v)]).b);
-            o.str("$db", opt_str(d, "database").unwrap_or(""));
-        }));
-        return Err((BAD, 10334, "The result has more than 16 MB. Ask for less, with limit and skip.".into()));
-    }
-    let batch = cursor.as_ref().and_then(|c| get(c.v, b"firstBatch"));
-    let count = |k: &str| opt_int(&r, k, 0);
-    let o = doc(|o| match name {
+    })
+}
+/// What the action gives back, from the reply `r` to its command.
+fn result(name: &str, r: &[u8], ids: Vec<V>) -> Vec<u8> {
+    let batch = get_path(r, b"cursor.firstBatch");
+    let count = |k: &str| opt_int(r, k, 0);
+    doc(|o| match name {
         "findOne" => {
             let x = batch.and_then(|b| iter(b.v).next());
             o.raw(x.as_ref().map_or(NULL, |x| x.t), b"document", x.as_ref().map_or(&[], |x| x.v));
@@ -168,7 +164,7 @@ pub fn answer(c: &Caller, run: &mut Runner, d: &[u8]) -> Result<(bool, Vec<u8>),
         "insertOne" => o.raw(ids[0].t, b"insertedId", &ids[0].b),
         "insertMany" => o.raw(ARRAY, b"insertedIds", &V::array(ids).b),
         "updateOne" | "updateMany" => {
-            let new = get(&r, b"upserted").and_then(|l| iter(l.v).next()).and_then(|u| get(u.v, b"_id"));
+            let new = get(r, b"upserted").and_then(|l| iter(l.v).next()).and_then(|u| get(u.v, b"_id"));
             o.int("matchedCount", count("n") - new.is_some() as i64);
             o.int("modifiedCount", count("nModified"));
             if let Some(id) = new {
@@ -176,8 +172,29 @@ pub fn answer(c: &Caller, run: &mut Runner, d: &[u8]) -> Result<(bool, Vec<u8>),
             }
         }
         _ => o.int("deletedCount", count("n")),
-    });
-    Ok((!c.r.accept.contains(EJSON), o))
+    })
+}
+/// The result of an action, and whether it is to be plain JSON.
+pub(super) fn answer(c: &Caller, run: &mut Runner, d: &[u8]) -> Result<(bool, Vec<u8>), No> {
+    let name = action(&c.r.path).filter(|n| ACTIONS.contains(n)).ok_or_else(|| No::new("404 Not Found", COMMAND_NOT_FOUND, format!("There is no such action. There are: {}.", ACTIONS.join(", "))))?;
+    check(name, d)?;
+    let mut ids = vec![];
+    let r = run.run(&command(name, d, &mut ids))?;
+    let first = get(&r, b"writeErrors").and_then(|l| iter(l.v).next()).filter(|e| e.t == DOC);
+    if failed(&r) || first.is_some() {
+        let e = first.map_or(&r[..], |e| e.v);
+        let code = opt_int(e, "code", 0) as i32;
+        return Err(No::new(if code == UNAUTHORIZED { "403 Forbidden" } else { BAD }, if code == PARSE { BAD_VALUE } else { code }, opt_str(e, "errmsg").unwrap_or("The action failed.")));
+    }
+    if let Some(id) = get_path(&r, b"cursor.id").filter(|i| i.as_i64().unwrap_or(0) != 0) {
+        let _ = run.run(&doc(|o| {
+            o.str("killCursors", opt_str(d, "collection").unwrap_or(""));
+            o.raw(ARRAY, b"cursors", &V::array([V::new(id.t, id.v)]).b);
+            o.str("$db", opt_str(d, "database").unwrap_or(""));
+        }));
+        return Err(No::new(BAD, BSON_OBJECT_TOO_LARGE, "The result has more than 16 MB. Ask for less, with limit and skip."));
+    }
+    Ok((!c.r.accept.contains(EJSON), result(name, &r, ids)))
 }
 
 #[cfg(test)]

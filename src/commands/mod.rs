@@ -22,5 +22,6 @@ pub mod shape;
 pub mod state;
 pub mod status;
 pub mod table;
+pub mod trail;
 pub mod upkeep;
 pub mod users;
