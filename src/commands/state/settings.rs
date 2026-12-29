@@ -102,7 +102,7 @@ fn named(cx: &Cx) -> Res<(String, Option<Vec<u8>>)> {
                 return bad("Hash input is not a hex string");
             }
             if s.len() != 64 {
-                return err(16, format!("Unsupported SHA256Block hash length: {}", s.len() / 2));
+                return err(INVALID_LENGTH, format!("Unsupported SHA256Block hash length: {}", s.len() / 2));
             }
             Ok((s.to_uppercase(), None))
         }
@@ -114,10 +114,10 @@ fn named(cx: &Cx) -> Res<(String, Option<Vec<u8>>)> {
                 b"distinct" => ("distinct", "distinctCommandRequest"),
                 _ => return err(7746402, format!("QueryShape can not be computed for command: {}", json(&e))),
             };
-            let Some(db) = opt_str(e.v, "$db") else { return err(40414, format!("BSON field '{request}.$db' is missing but a required field")) };
+            let Some(db) = opt_str(e.v, "$db") else { return err(IDL_FAILED_TO_PARSE, format!("BSON field '{request}.$db' is missing but a required field")) };
             crate::commands::cmd::known(name, e.v)?;
             if db.is_empty() && let Some(c) = get(e.v, name.as_bytes()).filter(|c| c.t == STR) {
-                return err(73, format!("Invalid namespace specified: .{}", c.as_str().unwrap_or("")));
+                return err(INVALID_NAMESPACE, format!("Invalid namespace specified: .{}", c.as_str().unwrap_or("")));
             }
             crate::language::expr::set_given(iter(opt_doc(e.v, "let")).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect());
             if cx.name == "setQuerySettings" {
@@ -149,17 +149,17 @@ fn setting_fields(d: &[u8]) -> Res<Vec<(&'static str, V<'static>)>> {
                         return if e.t == ARRAY {
                             err(10065, format!("invalid parameter: expected an object ({})", String::from_utf8_lossy(h.key)))
                         } else {
-                            err(9, "'indexHints' must be an object or an array")
+                            err(PARSE, "'indexHints' must be an object or an array")
                         };
                     }
                     let part = |k: &str, t: u8| match get(h.v, k.as_bytes()).filter(|e| !e.is_nullish()) {
-                        None => err(40414, format!("BSON field 'IndexHintSpec.{k}' is missing but a required field")),
+                        None => err(IDL_FAILED_TO_PARSE, format!("BSON field 'IndexHintSpec.{k}' is missing but a required field")),
                         Some(e) if e.t != t => err(TYPE, format!("BSON field 'IndexHintSpec.{k}' is the wrong type '{}', expected type '{}'", type_name(e.t), type_name(t))),
                         Some(e) => Ok(e),
                     };
                     let ns = part("ns", DOC)?;
                     if part("allowedIndexes", ARRAY)?.items().any(|i| !matches!(i.t, STR | DOC)) {
-                        return err(9, "Hint must be a string or an object");
+                        return err(PARSE, "Hint must be a string or an object");
                     }
                     for (part, code) in [("db", 8727500), ("coll", 8727501)] {
                         match get(ns.v, part.as_bytes()).filter(|e| !e.is_nullish()) {
@@ -197,7 +197,7 @@ fn save_settings(cx: &Cx, all: Settings) -> Res<()> {
     o.end(a);
     o.end(d);
     if o.len() > 16 << 20 {
-        return err(10334, "the query settings of all queries together must fit into 16 MB");
+        return err(BSON_OBJECT_TOO_LARGE, "the query settings of all queries together must fit into 16 MB");
     }
     keep(&cx.srv.db, PARAMETERS, "querySettings", Some(&o).filter(|_| !all.is_empty()).map(|o| &o[..]))?;
     put_settings(all);
@@ -205,7 +205,7 @@ fn save_settings(cx: &Cx, all: Settings) -> Res<()> {
 }
 /// Refuses a command that MongoDB leaves to replica sets.
 pub(super) fn of_a_set(cx: &Cx, why: &str) -> Res<()> {
-    if cx.srv.repl.is_some() { Ok(()) } else { err(20, format!("{} {why}", cx.name)) }
+    if cx.srv.repl.is_some() { Ok(()) } else { err(ILLEGAL_OPERATION, format!("{} {why}", cx.name)) }
 }
 pub(super) fn set_settings(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[("settings", "o!")])?;

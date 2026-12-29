@@ -2,18 +2,19 @@
 //! change to that. Their primary alone makes changes, one at a time for each namespace, in the same steps: it notes the change,
 //! tells the shards that have the data, has the data copied while writes go on, has writes and then reads held back, and
 //! commits. Who takes over after a failure undoes a change that was not committed simply by asking (see `routing`).
+use crate::base::cluster_part;
+use crate::base::cluster_part::Part;
 use crate::pipeline::agg;
 use crate::types::bson::*;
 use crate::commands::cmd::{Cx, Need, Server, Spec};
 use crate::base::err::*;
-use crate::language::expr::json;
+use crate::types::show::json;
 use crate::base::hash::hex;
-use crate::sharding::mesh::{self, Mesh, Part, Set};
+use crate::sharding::mesh::{self, Mesh, Set};
 use crate::sharding::moving;
-use crate::storage::mvcc::CONFLICT;
-use crate::storage::oplog::{self, doc};
+use crate::storage::oplog;
 use crate::language::query;
-use crate::sharding::route::{Key, Route, STALE, Table};
+use crate::sharding::route::{Key, Route, Table};
 use crate::sharding::shard::{self, put_majority};
 use crate::storage::store::internal_db;
 use crate::{commands::state, base::work};
@@ -39,7 +40,7 @@ const SHORT: Duration = Duration::from_secs(20);
 
 pub fn spec(name: &str) -> Option<Spec> {
     use Need::*;
-    if mesh::part() != Part::Config {
+    if cluster_part::part() != Part::Config {
         return Option::None;
     }
     Some(match name {
@@ -260,7 +261,7 @@ impl<'a> Boss<'a> {
         Route::read(ns, &doc(|o| put_routing(self.srv, ns, o).unwrap_or(())))
     }
     pub fn sharded(&self, ns: &str) -> Res<Table> {
-        self.route(ns)?.table.filter(|t| !t.whole).map_or_else(|| err(118, format!("Command not supported on unsharded collection {ns}")), Ok)
+        self.route(ns)?.table.filter(|t| !t.whole).map_or_else(|| err(NAMESPACE_NOT_SHARDED, format!("Command not supported on unsharded collection {ns}")), Ok)
     }
     /// Asks a shard's primary.
     pub fn ask(&self, id: &str, body: &[u8], most: Duration) -> Res<Vec<u8>> {
@@ -301,7 +302,7 @@ impl<'a> Boss<'a> {
             }),
         ))?;
         if n != 1 && !terms.is_empty() {
-            return err(117, format!("a shard that has {ns} got a new primary"));
+            return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("a shard that has {ns} got a new primary"));
         }
         Ok(op)
     }
@@ -311,7 +312,7 @@ impl<'a> Boss<'a> {
         loop {
             // others may change the same collections of config, or be the first to make them
             match self.try_commit(guard, writes) {
-                Err(e) if e.code == CONFLICT && n < 200 => std::thread::sleep(Duration::from_millis(5)),
+                Err(e) if e.code == WRITE_CONFLICT && n < 200 => std::thread::sleep(Duration::from_millis(5)),
                 r => return r,
             }
             n += 1;
@@ -346,7 +347,7 @@ impl<'a> Boss<'a> {
             let d = say(&|o| unset("pending", &q).put(o), false)?;
             if opt_int(&d, "n", 0) != 1 {
                 let _ = say(&|o| o.i32("abortTransaction", 1), true);
-                return err(117, format!("the change of {ns} was ended by a shard that has a new primary"));
+                return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("the change of {ns} was ended by a shard that has a new primary"));
             }
         }
         for w in writes {
@@ -609,7 +610,7 @@ fn put_routing(srv: &Server, ns: &str, o: &mut Vec<u8>) -> Res<()> {
                 }
             }
             // where it was before matters as long as someone may read what there was then
-            if get(d, b"onCurrentShardSince").is_some_and(|t| rd64(t.v) >> 32 > (crate::engine::exec::now_ms() / 1000 - 600) as u64)
+            if get(d, b"onCurrentShardSince").is_some_and(|t| rd64(t.v) >> 32 > (crate::base::clock::now_ms() / 1000 - 600) as u64)
                 && let Some(h) = get(d, b"history").filter(|h| h.items().count() > 1)
             {
                 o.el(&h);
@@ -632,13 +633,13 @@ fn routing(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if rows(srv, "ddl", &doc(|o| o.str("wait", ns)))?.first().is_some() {
         // what was decided about it has yet to be carried out
         if opt_bool(cx.body, "now", false) {
-            return err(272, format!("{ns} is being changed, and that may have to wait for this very transaction"));
+            return err(MIGRATION_CONFLICT, format!("{ns} is being changed, and that may have to wait for this very transaction"));
         }
         cx.run.heavy()?;
         let end = Instant::now() + SHORT;
         while rows(srv, "ddl", &doc(|o| o.str("wait", ns)))?.first().is_some() {
             if Instant::now() > end {
-                return err(STALE, format!("{ns} is being changed"));
+                return err(STALE_CONFIG, format!("{ns} is being changed"));
             }
             work::look()?;
             std::thread::sleep(Duration::from_millis(20));
@@ -701,7 +702,7 @@ fn routing(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 fn shard_doc(boss: &Boss, id: &str) -> Res<Vec<u8>> {
-    boss.one("shards", id)?.map_or_else(|| err(70, format!("Shard {id} not found")), Ok)
+    boss.one("shards", id)?.map_or_else(|| err(SHARD_NOT_FOUND, format!("Shard {id} not found")), Ok)
 }
 
 /// What the primary does by itself, for as long as the server runs: it carries out decisions that a failure interrupted.
@@ -723,7 +724,7 @@ pub fn run(srv: &Arc<Server>) {
                 }
             }
             if let Err(e) = Boss::new(srv).and_then(|b| carry_out(&b, &d)) {
-                crate::commands::server::say('W', "SHARDING", &format!("carrying out {}: {}", opt_str(&d, "do").unwrap_or(""), e.msg));
+                crate::base::report::say('W', "SHARDING", &format!("carrying out {}: {}", opt_str(&d, "do").unwrap_or(""), e.msg));
             }
         }
     }

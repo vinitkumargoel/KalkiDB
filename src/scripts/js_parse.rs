@@ -639,7 +639,7 @@ impl<'a> Parser<'a> {
                 }
             }
             self.next()?;
-            Pat::Arr(v, rest, pos)
+            Pat::Arr(v, rest)
         } else if self.eat("{")? {
             let (mut v, mut rest) = (vec![], None);
             while !self.is("}") {
@@ -666,7 +666,7 @@ impl<'a> Parser<'a> {
                 }
             }
             self.next()?;
-            Pat::Obj(v, rest, pos)
+            Pat::Obj(v, rest)
         } else {
             let n = self.binding()?;
             if self.strict() && matches!(self.text(n), "eval" | "arguments") {
@@ -680,7 +680,6 @@ impl<'a> Parser<'a> {
     }
     /// Reads an expression that turned out to be the target of an assignment as a pattern.
     fn to_pat(&mut self, n: Node) -> R<Pat> {
-        let pos = n.pos;
         let bad = |s: &Self| Err(Bad { msg: "invalid destructuring target".into(), pos: s.at });
         let split = |s: &mut Self, x: Node| -> R<(Pat, Option<Node>)> {
             match x.e {
@@ -702,7 +701,7 @@ impl<'a> Parser<'a> {
                         Some(x) => out.push(Some(split(self, x)?)),
                     }
                 }
-                Pat::Arr(out, rest, pos)
+                Pat::Arr(out, rest)
             }
             E::Obj(v) => {
                 let (mut out, mut rest) = (vec![], None);
@@ -717,7 +716,7 @@ impl<'a> Parser<'a> {
                         _ => return bad(self),
                     }
                 }
-                Pat::Obj(out, rest, pos)
+                Pat::Obj(out, rest)
             }
             _ => return bad(self),
         })
@@ -1514,11 +1513,11 @@ pub fn bound(p: &Pat, out: &mut Vec<Name>) {
     match p {
         Pat::To(Node { e: E::Name(n), .. }) => out.push(*n),
         Pat::To(_) => {}
-        Pat::Arr(v, r, _) => {
+        Pat::Arr(v, r) => {
             v.iter().flatten().for_each(|x| bound(&x.0, out));
             r.iter().for_each(|x| bound(x, out));
         }
-        Pat::Obj(v, r, _) => {
+        Pat::Obj(v, r) => {
             v.iter().for_each(|x| bound(&x.1, out));
             r.iter().for_each(|x| bound(x, out));
         }

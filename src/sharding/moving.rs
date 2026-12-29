@@ -6,7 +6,7 @@ use crate::sharding::cluster::listed_uuid;
 use crate::commands::cmd::Cx;
 use crate::base::err::*;
 use crate::sharding::mesh::{self, Set};
-use crate::storage::oplog::{self, SessionPart, doc};
+use crate::storage::oplog::{self, SessionPart};
 use crate::sharding::route::Key;
 use crate::sharding::shard::{self, RANGES, put_majority};
 use crate::{commands::state, base::work};
@@ -92,16 +92,16 @@ pub fn take(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let cleaning = m.shard.cleaning.clone();
     let run = move || {
         work::begin(false, None, vec![]);
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.run(&own, &cleaning))).unwrap_or_else(|_| err(1, "internal error while a chunk was copied"));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.run(&own, &cleaning))).unwrap_or_else(|_| err(INTERNAL_ERROR, "internal error while a chunk was copied"));
         let mut s = t.st.lock().unwrap();
         match r {
             Ok(()) => s.done = true,
             // a duplicate key would look as if the client had written one
-            Err(e) => s.failed = Some(if e.code == DUP { Err { code: 125, ..e } } else { e }),
+            Err(e) => s.failed = Some(if e.code == DUP { Err { code: COMMAND_FAILED, ..e } } else { e }),
         }
         t.cv.notify_all();
     };
-    std::thread::Builder::new().name("moving".into()).stack_size(8 << 20).spawn(run).map(|_| ()).or_else(|e| err(8, e.to_string()))
+    std::thread::Builder::new().name("moving".into()).stack_size(8 << 20).spawn(run).map(|_| ()).or_else(|e| err(UNKNOWN_ERROR, e.to_string()))
 }
 /// Begins what is said when the other shard of a move could not be reached, so that the move is worth another try.
 pub const AWAY: &str = "Data transfer error: ";
@@ -114,14 +114,14 @@ pub fn taken(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let all: Vec<Arc<Take>> = cx.srv.mesh.as_ref().unwrap().shard.takes.lock().unwrap().values().filter(|t| t.into == into).cloned().collect();
         while !all.iter().all(|t| t.over()) {
             if Instant::now() > end {
-                return err(46, format!("{into} is still being filled"));
+                return err(LOCK_BUSY, format!("{into} is still being filled"));
             }
             std::thread::sleep(Duration::from_millis(10));
             work::look()?;
         }
         return Ok(());
     }
-    let Some(t) = cx.srv.mesh.as_ref().unwrap().shard.takes.lock().unwrap().get(id).cloned() else { return err(117, format!("this server does not know of the move {id}")) };
+    let Some(t) = cx.srv.mesh.as_ref().unwrap().shard.takes.lock().unwrap().get(id).cloned() else { return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("this server does not know of the move {id}")) };
     let upto = opt_int(cx.body, "upto", 0) as u64;
     let end = Instant::now() + Duration::from_millis(opt_int(cx.body, "most", 1000) as u64);
     let mut s = t.st.lock().unwrap();
@@ -141,7 +141,7 @@ pub fn taken(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if let Some(e) = &s.failed {
         // it was somebody else who could not be reached: asking this server again would not help
         let away = mesh::lost(e.code) || mesh::deposed(e.code);
-        return Err(if away { Err { code: 125, msg: format!("{AWAY}{}", e.msg), extra: vec![] } } else { e.clone() });
+        return Err(if away { Err { code: COMMAND_FAILED, msg: format!("{AWAY}{}", e.msg), extra: vec![] } } else { e.clone() });
     }
     if s.done && !cx.srv.db.log.can_write() {
         return err(NOT_PRIMARY, "not primary");
@@ -205,7 +205,7 @@ impl Take {
             while shard.in_use(&self.ns, &self.uuid, &me, &lo, &hi) {
                 if Instant::now() > end {
                     // a cursor that a dead router left can stay for minutes
-                    return err(262, format!("documents of {} that were here before are still being read", self.ns));
+                    return err(EXCEEDED_TIME_LIMIT, format!("documents of {} that were here before are still being read", self.ns));
                 }
                 self.stopped()?;
                 std::thread::sleep(Duration::from_millis(20));
@@ -506,7 +506,7 @@ impl Take {
         )
         .and_then(shard::no_write_error)?;
         let twice = self.store(own, &docs)?;
-        if twice.is_empty() { Ok(()) } else { err(DUP, format!("two shards have a document of {} with the _id {}", self.ns, crate::language::expr::json(&twice[0].el()))) }
+        if twice.is_empty() { Ok(()) } else { err(DUP, format!("two shards have a document of {} with the _id {}", self.ns, crate::types::show::json(&twice[0].el()))) }
     }
 }
 /// Records of retryable writes to documents of some ranges, for the shard that is about to get those.
@@ -628,7 +628,7 @@ pub fn make(from: &Arc<Set>, to: &Arc<Set>, ns: &str, into: &str, uuid: &[u8]) -
     let Some(there) = have(from, coll)? else { return err(NS_NOT_FOUND, format!("{ns} does not exist on the shard {}", from.id)) };
     match have(to, new)? {
         Some(d) if listed_uuid(&d) == uuid => {}
-        Some(_) => return err(207, format!("{ns} exists on both shards, but with different ids")),
+        Some(_) => return err(INVALID_UUID, format!("{ns} exists on both shards, but with different ids")),
         None => {
             to.ask(
                 &doc(|o| {
@@ -674,7 +674,7 @@ pub fn make(from: &Arc<Set>, to: &Arc<Set>, ns: &str, into: &str, uuid: &[u8]) -
                 LONG,
             );
             if let Err(e) = gone
-                && e.code != 27
+                && e.code != INDEX_NOT_FOUND
             {
                 return Err(e);
             }

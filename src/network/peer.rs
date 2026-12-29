@@ -8,7 +8,6 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
-pub const UNREACHABLE: i32 = 6;
 /// How often a wait looks whether it still makes sense.
 const LOOK: Duration = Duration::from_millis(50);
 /// The largest answer taken from another member.
@@ -45,10 +44,10 @@ impl Line {
 }
 /// Does this error say that the machine is there, but no server at that port?
 pub fn refused(e: &Err) -> bool {
-    e.code == UNREACHABLE && e.msg == std::io::Error::from_raw_os_error(libc::ECONNREFUSED).to_string()
+    e.code == HOST_UNREACHABLE && e.msg == std::io::Error::from_raw_os_error(libc::ECONNREFUSED).to_string()
 }
 fn lost<T>(e: std::io::Error) -> Res<T> {
-    err(UNREACHABLE, e.to_string())
+    err(HOST_UNREACHABLE, e.to_string())
 }
 impl Peer {
     pub fn dial(host: &str, most: Duration) -> Res<Peer> {
@@ -58,7 +57,7 @@ impl Peer {
             match TcpStream::connect_timeout(&a, most) {
                 Ok(sock) => {
                     let _ = sock.set_nodelay(true);
-                    let line = match crate::network::tls::dial(&h, sock).or_else(|e| err(UNREACHABLE, e))? {
+                    let line = match crate::network::tls::dial(&h, sock).or_else(|e| err(HOST_UNREACHABLE, e))? {
                         Ok(t) => Line::Tls(Box::new(t)),
                         Err(sock) => Line::Plain(sock),
                     };
@@ -76,7 +75,7 @@ impl Peer {
     /// The connection of a program to a server, which has nothing to do with the members of a set.
     pub fn over(sock: TcpStream, tls: Option<(std::sync::Arc<rustls::ClientConfig>, &str)>) -> Res<Peer> {
         let line = match tls {
-            Some((c, host)) => Line::Tls(Box::new(crate::network::tls::line(c, host, sock).or_else(|e| err(UNREACHABLE, e))?)),
+            Some((c, host)) => Line::Tls(Box::new(crate::network::tls::line(c, host, sock).or_else(|e| err(HOST_UNREACHABLE, e))?)),
             None => Line::Plain(sock),
         };
         Ok(Peer { line, more: false })
@@ -98,7 +97,7 @@ impl Peer {
         if !self.more {
             self.send_as(body, &[], flags, most)?;
         } else if flags & EXHAUST == 0 {
-            return err(UNREACHABLE, "an answer to an earlier command is still on its way");
+            return err(HOST_UNREACHABLE, "an answer to an earlier command is still on its way");
         }
         let d = self.recv(end, go)?;
         if get(&d, b"ok").is_some_and(|k| k.truthy()) {
@@ -137,13 +136,13 @@ impl Peer {
         self.fill(&mut head, end, go)?;
         let len = rd32(&head) as usize;
         if !(26..=MOST).contains(&len) || rd32(&head[12..]) != 2013 {
-            return err(UNREACHABLE, "the other side answered something else than a message");
+            return err(HOST_UNREACHABLE, "the other side answered something else than a message");
         }
         self.more = rd32(&head[16..]) & MORE_TO_COME != 0;
         let mut d = vec![0; len - 21];
         self.fill(&mut d, end, go)?;
         if validate(&d).map_or(0, <[u8]>::len) != d.len() {
-            return err(UNREACHABLE, "the answer is damaged");
+            return err(HOST_UNREACHABLE, "the answer is damaged");
         }
         Ok(d)
     }
@@ -168,14 +167,14 @@ impl Peer {
         while !b.is_empty() {
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return err(UNREACHABLE, "no answer in time");
+                return err(HOST_UNREACHABLE, "no answer in time");
             }
             if !go() {
-                return err(UNREACHABLE, "no longer needed");
+                return err(HOST_UNREACHABLE, "no longer needed");
             }
             self.line.sock().set_read_timeout(Some(left.min(LOOK))).or_else(lost)?;
             match self.line.read(b) {
-                Ok(0) => return err(UNREACHABLE, "connection closed"),
+                Ok(0) => return err(HOST_UNREACHABLE, "connection closed"),
                 Ok(n) => b = &mut b[n..],
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted | std::io::ErrorKind::TimedOut) => {}
                 Err(e) => return lost(e),

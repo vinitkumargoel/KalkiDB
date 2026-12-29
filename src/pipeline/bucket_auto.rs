@@ -1,4 +1,5 @@
 //! $bucketAuto: as many groups of about the same size as asked for, by the order of a value.
+use crate::types::show;
 use crate::language::acc::AccDef;
 use crate::language::acc_parse::{fixed, plain_accs};
 use crate::pipeline::agg::{Env, Sink, Step, made};
@@ -7,7 +8,7 @@ use crate::base::err::*;
 use crate::language::meta;
 use crate::language::expr::{self, Ctx, Ex};
 use crate::base::heap;
-use crate::language::query::key_str;
+use crate::types::bson::key_str;
 use crate::types::round::Rounder;
 use crate::pipeline::stage::computed;
 use crate::base::work::{self, Mem};
@@ -31,7 +32,7 @@ impl BucketAuto {
         if e.t != DOC {
             return err(40240, format!("The argument to $bucketAuto must be an object, but found type: {}", type_name(e.t)));
         }
-        let plain = |x: &El| expr::json(&El { key: b"", ..*x });
+        let plain = |x: &El| show::json(&El { key: b"", ..*x });
         let (mut by, mut buckets, mut round) = (None, None, None);
         let mut out = vec![AccDef::count("count")];
         for x in iter(e.v) {
@@ -40,7 +41,7 @@ impl BucketAuto {
                 "groupBy" => by = Some(expr::parse(&x)?),
                 "buckets" if !x.is_num() => return err(40241, format!("The $bucketAuto 'buckets' field must be a numeric value, but found type: {}", type_name(x.t))),
                 "buckets" => match x.as_i64().and_then(|n| i32::try_from(n).ok()) {
-                    None => return err(40242, format!("The $bucketAuto 'buckets' field must be representable as a 32-bit integer, but found {}", expr::general(x.as_f64(), 6))),
+                    None => return err(40242, format!("The $bucketAuto 'buckets' field must be representable as a 32-bit integer, but found {}", show::general(x.as_f64(), 6))),
                     Some(n) if n <= 0 => return err(40243, format!("The $bucketAuto 'buckets' field must be greater than 0, but found: {n}")),
                     Some(n) => buckets = Some(n as usize),
                 },

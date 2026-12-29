@@ -4,7 +4,7 @@ use crate::pipeline::agg::{Env, Stage};
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::storage::log::{Log, NOTE, Rec};
-use crate::sharding::mesh::Part;
+use crate::base::cluster_part::Part;
 use crate::storage::oplog::{self, *};
 use crate::language::query::M;
 use crate::storage::store::{Db, Named};
@@ -22,11 +22,10 @@ mod describe;
 pub use describe::*;
 use describe::describe; // not the one of the oplog
 
-pub const HISTORY_LOST: i32 = 286;
 const BAD_TOKEN: i32 = 260;
 /// The log has moved past a reader that is open.
 fn overtaken<T>() -> Res<T> {
-    err(136, "Error in $cursor stage :: caused by :: CollectionScan died due to position in capped collection being deleted.")
+    err(CAPPED_POSITION_LOST, "Error in $cursor stage :: caused by :: CollectionScan died due to position in capped collection being deleted.")
 }
 /// How much is made ready at once: records, and bytes of documents.
 const AHEAD: usize = 256;
@@ -80,7 +79,7 @@ impl Reader {
         let (seq, before) = db.log.floor();
         if r.at.0 <= seq {
             if before > ts {
-                return err(HISTORY_LOST, "Resume of change stream was not possible, as the resume point may no longer be in the oplog.");
+                return err(CHANGE_STREAM_HISTORY_LOST, "Resume of change stream was not possible, as the resume point may no longer be in the oplog.");
             }
             if r.at.0 < seq {
                 r.at = db.log.first_of(seq);
@@ -251,7 +250,7 @@ impl Stream {
         if let Some(c) = coll
             && db.coll(&format!("{dbname}.{c}")).ok().flatten().is_some_and(|c| c.series)
         {
-            return err(115, format!("Cannot run aggregation on timeseries with namespace {dbname}.{c}"));
+            return err(COMMAND_NOT_SUPPORTED, format!("Cannot run aggregation on timeseries with namespace {dbname}.{c}"));
         }
         // everything that happens from now on
         let start = from.unwrap_or_else(|| Token::before(db.log.last().ts + 1));
@@ -373,7 +372,7 @@ impl Stream {
     fn meets(&mut self, ts: u64, wanted: bool) -> Res<()> {
         if self.sought && ts == self.from.ts && self.count.1 == self.from.n {
             if !wanted {
-                return err(280, format!("cannot resume stream; the resume token was not found. {{_data: \"{}\", _typeBits: BinData(0, \"828000\")}}", self.from.hex()));
+                return err(CHANGE_STREAM_FATAL_ERROR, format!("cannot resume stream; the resume token was not found. {{_data: \"{}\", _typeBits: BinData(0, \"828000\")}}", self.from.hex()));
             }
             self.sought = false;
         }

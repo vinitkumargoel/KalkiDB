@@ -6,16 +6,13 @@ use crate::types::bson::*;
 use crate::base::err::*;
 use crate::storage::index::{Index, MAX_KEY, cut_key};
 use crate::storage::log::{Log, Snap};
-use crate::engine::exec::now_ms;
+use crate::base::clock::now_ms;
 use crate::storage::store::{Coll, Data, write_whole};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// A transaction has claimed the document or key: wait for its end and try again.
-pub const WAIT: i32 = -3;
-pub const CONFLICT: i32 = 112;
 /// Record ids from here on stand for documents a transaction has inserted. They get real ones when it commits.
 pub const FIRST_NEW: u32 = 0xF000_0000;
 
@@ -429,7 +426,7 @@ impl<'a> Seen<'a> {
 }
 
 fn conflict<T>() -> Res<T> {
-    err(CONFLICT, "Caused by :: Write conflict during plan execution and yielding is disabled. :: Please retry your operation or multi-document transaction.")
+    err(WRITE_CONFLICT, "Caused by :: Write conflict during plan execution and yielding is disabled. :: Please retry your operation or multi-document transaction.")
 }
 impl Changes {
     pub fn new(id: u64) -> Changes {

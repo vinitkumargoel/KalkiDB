@@ -3,6 +3,8 @@
 //! Lock order: one collection's data, then the catalog, then the log's tail. No thread holds two collections at once, except
 //! to commit a transaction: that locks them in the order of their ids. A collection can be in use for long, so nobody waits
 //! for one with the catalog locked.
+use crate::base::events::note;
+use crate::base::events::Event;
 use crate::base::fail;
 use crate::base::lock::Mutex;
 use crate::commands::auth::{self, Cred, Mech};
@@ -15,11 +17,10 @@ use crate::storage::index::*;
 use crate::storage::spec::Kind;
 use crate::base::lock::{Lock, Reading, Writing};
 use crate::storage::log::{DEL, Edit, Hashed, LEAST, LOCAL, Log, NOTE, PATCH, PUT, Patched, Place, RESTORE, Rec, Tells, rec_size, splice};
-use crate::storage::mvcc::{Extra, HISTORY_READ, WAIT, id_key_of, kept_before, only_id, unique_key};
+use crate::storage::mvcc::{Extra, HISTORY_READ, id_key_of, kept_before, only_id, unique_key};
 use crate::storage::oplog;
 use crate::storage::rebuild;
 use crate::storage::options::Options;
-use crate::commands::status::{Event, note};
 use crate::base::waits::{self, Why};
 use crate::base::work;
 use std::borrow::Cow;
@@ -59,7 +60,9 @@ const FOR_COPIES: u64 = if cfg!(feature = "tiny-segments") { 64 } else { 128 };
 const SILENT: Duration = Duration::from_secs(600);
 /// Collections up to this size are indexed in one step.
 const SMALL: (usize, u64) = (2000, 16 << 20);
-pub const MAX_DOC: usize = 16_777_216;
+
+/// What the names of the collections that $out is filling begin with, after the database.
+pub const TEMP: &str = "tmp.agg_out.";
 
 pub struct Coll {
     pub id: u32,
@@ -456,7 +459,7 @@ impl Catalog {
         if !self.colls.range(format!("{db}.")..).next().is_some_and(|(n, _)| there(n))
             && let Some(d) = self.colls.values().map(|c| c.db_name()).find(|d| d.eq_ignore_ascii_case(db))
         {
-            return err(13297, format!("db already exists with different case already have: [{d}] trying to create [{db}]"));
+            return err(DATABASE_DIFFER_CASE, format!("db already exists with different case already have: [{d}] trying to create [{db}]"));
         }
         Ok(())
     }
@@ -672,7 +675,7 @@ pub fn plain_system(db: &str, name: &str) -> bool {
 }
 pub fn valid_ns(ns: &str) -> bool {
     let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
-    let system = name.starts_with("system.") && name != "system.profile" && !plain_system(db, name) && !(name.starts_with("system.resharding.") && crate::sharding::mesh::part() == crate::sharding::mesh::Part::Shard);
+    let system = name.starts_with("system.") && name != "system.profile" && !plain_system(db, name) && !(name.starts_with("system.resharding.") && crate::base::cluster_part::part() == crate::base::cluster_part::Part::Shard);
     valid_db(db) && !db.contains('$') && !name.is_empty() && !name.starts_with('.') && !name.contains(['$', '\0']) && !system && ns.len() <= 255
 }
 /// Refuses names no collection may have.
@@ -723,7 +726,7 @@ impl Fast {
         let mut cat = Catalog { next: stored.next, next_local: stored.next_local, ..Default::default() };
         for e in stored.colls.values() {
             let (c, defs) = Coll::from_entry(e).ok()?;
-            if !repl && c.name().starts_with(crate::pipeline::out::TEMP) {
+            if !repl && c.name().starts_with(crate::storage::store::TEMP) {
                 return None; // it has to go
             }
             let left = self.colls.remove(&c.id)?;
@@ -911,7 +914,7 @@ impl Db {
             let mut defs: Vec<(Arc<Coll>, Vec<Def>)> = vec![];
             for e in stored.colls.values() {
                 let (c, v) = Coll::from_entry(e).map_err(|e| bad(&e.msg))?;
-                if !repl && c.name().starts_with(crate::pipeline::out::TEMP) {
+                if !repl && c.name().starts_with(crate::storage::store::TEMP) {
                     continue; // the server stopped while an $out was filling it (in a set, the primary may still be at it, or drops it)
                 }
                 let (id, ns, c) = (c.id, c.ns.clone(), Arc::new(c));
@@ -1040,7 +1043,7 @@ impl Db {
         self.any(ns)?.map(|c| self.no_view(c)).transpose()
     }
     pub fn no_view(&self, c: Arc<Coll>) -> Res<Arc<Coll>> {
-        if c.is_view() { err(166, format!("Namespace {} is a view, not a collection", c.ns)) } else { Ok(c) }
+        if c.is_view() { err(COMMAND_NOT_SUPPORTED_ON_VIEW, format!("Namespace {} is a view, not a collection", c.ns)) } else { Ok(c) }
     }
     /// The collection or view of this name.
     pub fn any(&self, ns: &str) -> Res<Option<Arc<Coll>>> {
@@ -1090,7 +1093,7 @@ impl Db {
         crate::base::sys::disk(self.dir.as_ref()).map_or((0, 0), |(all, free, _)| (all - free, all))
     }
     pub fn create(&self, ns: &str, options: Options) -> Res<Arc<Coll>> {
-        check_ns(ns).or_else(|e| err(73, e))?;
+        check_ns(ns).or_else(|e| err(INVALID_NAMESPACE, e))?;
         if work::movable() {
             return err(OFFLOAD, ""); // this waits for the disk
         }
@@ -1133,7 +1136,7 @@ impl Db {
     /// A collection only one transaction knows.
     pub fn alloc_private(&self, ns: &str, options: Options) -> Res<Arc<Coll>> {
         if !valid_ns(ns) {
-            return err(73, format!("Invalid namespace specified '{ns}'"));
+            return err(INVALID_NAMESPACE, format!("Invalid namespace specified '{ns}'"));
         }
         Ok(self.alloc(&mut self.change_catalog(), ns, options))
     }
@@ -1166,7 +1169,7 @@ impl Db {
             return Ok(Some(c.clone()));
         }
         if self.moved.lock().unwrap().iter().any(|m| m.0 == ns && m.1 > ts) {
-            return err(246, format!("Unable to read from a snapshot due to pending collection catalog changes to collection '{ns}'; please retry the operation."));
+            return err(SNAPSHOT_UNAVAILABLE, format!("Unable to read from a snapshot due to pending collection catalog changes to collection '{ns}'; please retry the operation."));
         }
         Ok(None)
     }
@@ -1185,7 +1188,7 @@ impl Db {
     pub fn alter(&self, c: &Coll, change: impl FnOnce(&mut Options) -> Res<()>) -> Res<()> {
         let cat = self.change_catalog();
         if c.drop.load(Acquire) {
-            return err(crate::engine::exec::MOVED, "");
+            return err(crate::base::err::MOVED, "");
         }
         let old = c.options();
         let mut new = (*old).clone();
@@ -1262,20 +1265,20 @@ impl Db {
     pub fn rename(&self, from: &str, to: &str, replace: bool) -> Res<()> {
         for (what, n) in [("source", from), ("target", to)] {
             if n.split_once('.').is_none_or(|(_, c)| c.is_empty() || c.starts_with('.')) {
-                return err(73, format!("Invalid {what} namespace: {n}"));
+                return err(INVALID_NAMESPACE, format!("Invalid {what} namespace: {n}"));
             }
-            check_ns(n).or_else(|e| err(20, format!("error with {what} namespace: {e}")))?;
+            check_ns(n).or_else(|e| err(ILLEGAL_OPERATION, format!("error with {what} namespace: {e}")))?;
         }
         if from == to {
-            return err(20, "Can't rename a collection to itself");
+            return err(ILLEGAL_OPERATION, "Can't rename a collection to itself");
         }
         loop {
             let Some(c) = self.catalog()?.colls.get(from).cloned() else { return err(NS_NOT_FOUND, format!("Source collection {from} does not exist")) };
             if c.is_view() {
-                return err(166, format!("cannot rename view: {from}"));
+                return err(COMMAND_NOT_SUPPORTED_ON_VIEW, format!("cannot rename view: {from}"));
             }
             if self.catalog()?.colls.get(to).is_some_and(|c| c.is_view()) {
-                return err(48, format!("a view already exists with that name: {to}"));
+                return err(NAMESPACE_EXISTS, format!("a view already exists with that name: {to}"));
             }
             self.catalog()?.other_case(to)?;
             let mut d = self.take(&c)?;
@@ -1299,7 +1302,7 @@ impl Db {
                 self.wait()?;
             } else if !c.drop.load(Acquire) {
                 match self.move_to(&c, &mut d, to, c.options(), replace, old.as_deref().zip(lock.as_deref().map(|d| d.ids.count as i64))) {
-                    Err(e) if e.code == crate::engine::exec::MOVED => {} // the target is another one by now
+                    Err(e) if e.code == crate::base::err::MOVED => {} // the target is another one by now
                     r => return r,
                 }
             }
@@ -1322,10 +1325,10 @@ impl Db {
     fn move_to(&self, c: &Coll, d: &mut Data, to: &str, options: Arc<Options>, replace: bool, there: Option<(&Coll, i64)>) -> Res<()> {
         let mut cat = self.change_catalog();
         if c.drop.load(Acquire) || cat.colls.get(to).map(Arc::as_ptr) != there.map(|t| std::ptr::from_ref(t.0)) {
-            return err(crate::engine::exec::MOVED, "");
+            return err(crate::base::err::MOVED, "");
         }
         if cat.colls.contains_key(to) && !replace {
-            return err(48, "target namespace exists");
+            return err(NAMESPACE_EXISTS, "target namespace exists");
         }
         d.drop_half_by_id();
         // Their builders find them gone from the old Coll and give up; the new one would hold them half built for good.
@@ -1436,7 +1439,7 @@ impl Lost {
             let uuid = s.colls.get(&id).and_then(|e| Some(crate::base::hash::hex(get(e, b"uuid")?.v.get(5..21)?)));
             let dir = self.dir.join(uuid.unwrap_or(format!("collection-{id}")));
             std::fs::create_dir_all(&dir)?;
-            std::fs::write(dir.join(format!("removed.{}.bson", crate::engine::exec::now_ms())), docs)?;
+            std::fs::write(dir.join(format!("removed.{}.bson", crate::base::clock::now_ms())), docs)?;
         }
         Ok(self.own)
     }
@@ -1530,7 +1533,7 @@ fn dup(ns: &str, i: &Def, doc: &[u8], key: &[u8]) -> Err {
         kv.end(a);
         kv
     });
-    let json = |v: &[u8]| crate::language::expr::json(&El { t: DOC, key: b"", v });
+    let json = |v: &[u8]| crate::types::show::json(&El { t: DOC, key: b"", v });
     let mut extra = Vec::new();
     extra.doc("keyPattern", &i.key_doc);
     let Some(rule) = i.rule else {
@@ -1549,8 +1552,8 @@ fn dup(ns: &str, i: &Def, doc: &[u8], key: &[u8]) -> Err {
         which.bool(&n.to_string(), hex.is_some());
         match hex {
             Some(h) => {
-                said.str(crate::language::query::key_str(e.key).unwrap_or(""), &format!("CollationKey(0x{h})"));
-                hexed.str(crate::language::query::key_str(e.key).unwrap_or(""), &h);
+                said.str(crate::types::bson::key_str(e.key).unwrap_or(""), &format!("CollationKey(0x{h})"));
+                hexed.str(crate::types::bson::key_str(e.key).unwrap_or(""), &h);
             }
             None => {
                 said.el(&e);
@@ -1734,10 +1737,10 @@ impl Data {
     /// Can any collection store this document?
     pub fn acceptable(doc: &[u8]) -> Res<()> {
         if doc.len() > MAX_DOC + 16384 {
-            return err(10334, format!("BSONObj size: {} is invalid. Size must be between 0 and 16793600(16MB)", doc.len()));
+            return err(BSON_OBJECT_TOO_LARGE, format!("BSONObj size: {} is invalid. Size must be between 0 and 16793600(16MB)", doc.len()));
         }
         if too_deep(doc) {
-            return err(15, format!("cannot insert document :: caused by :: object exceeds {MAX_DEPTH} levels of nesting"));
+            return err(OVERFLOW, format!("cannot insert document :: caused by :: object exceeds {MAX_DEPTH} levels of nesting"));
         }
         Ok(())
     }

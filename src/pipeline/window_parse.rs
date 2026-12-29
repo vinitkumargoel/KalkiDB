@@ -1,4 +1,5 @@
 //! Reading $setWindowFields.
+use crate::types::show::json;
 use crate::language::acc::{AccDef, Op};
 use crate::language::acc_parse::{constant, operator};
 use crate::pipeline::agg::{Stage, place};
@@ -6,8 +7,8 @@ use crate::types::bson::*;
 use crate::types::date::Unit;
 use crate::types::dec::Dec;
 use crate::base::err::*;
-use crate::language::expr::{self, Ex, SortSpec, json};
-use crate::language::query::{Path, key_str};
+use crate::language::expr::{self, Ex, SortSpec};
+use crate::language::query::Path;
 use crate::pipeline::slide::Pair;
 use crate::base::work;
 
@@ -105,10 +106,10 @@ pub fn stage(e: &El) -> Res<Stage> {
             k @ ("sortBy" | "output") if x.t != DOC => return wrong(&format!("$setWindowFields.{k}"), &x, "object"),
             "sortBy" => sort = crate::pipeline::stage::sort_spec(&x)?,
             "output" => out = Some(x),
-            k => return err(40415, format!("BSON field '$setWindowFields.{k}' is an unknown field.")),
+            k => return err(IDL_UNKNOWN_FIELD, format!("BSON field '$setWindowFields.{k}' is an unknown field.")),
         }
     }
-    let Some(out) = out else { return err(40414, "BSON field '$setWindowFields.output' is missing but a required field") };
+    let Some(out) = out else { return err(IDL_FAILED_TO_PARSE, "BSON field '$setWindowFields.output' is missing but a required field") };
     let sorted = get(e.v, b"sortBy").is_some_and(|s| s.t == DOC);
     let out = iter(out.v).map(|x| window(&x, sorted, &sort)).collect::<Res<Vec<Win>>>()?;
     let inside = |a: &Win, b: &Win| b.to.segs.starts_with(&a.to.segs);
@@ -323,11 +324,11 @@ impl<'a> Spec<'a> {
                 "$minMaxScaler" | "window" if x.t == NULL => {}
                 k @ ("$minMaxScaler" | "window") if x.t != DOC => return wrong(&format!("root.{k}"), &x, "object"),
                 "$minMaxScaler" | "window" => {}
-                k => return err(40415, format!("BSON field 'root.{k}' is an unknown field.")),
+                k => return err(IDL_UNKNOWN_FIELD, format!("BSON field 'root.{k}' is an unknown field.")),
             }
         }
         if self.f.t == NULL {
-            return err(40414, format!("BSON field '{at}' is missing but a required field"));
+            return err(IDL_FAILED_TO_PARSE, format!("BSON field '{at}' is missing but a required field"));
         }
         let (mut input, mut min, mut max) = (None, None, None);
         for x in iter(self.f.v) {
@@ -336,10 +337,10 @@ impl<'a> Spec<'a> {
                 "input" => input = Some(expr::parse(&x)?),
                 "min" => min = Some(limit(&x)?),
                 "max" => max = Some(limit(&x)?),
-                k => return err(40415, format!("BSON field '{at}.{k}' is an unknown field.")),
+                k => return err(IDL_UNKNOWN_FIELD, format!("BSON field '{at}.{k}' is an unknown field.")),
             }
         }
-        let Some(input) = input else { return err(40414, format!("BSON field '{at}.input' is missing but a required field")) };
+        let Some(input) = input else { return err(IDL_FAILED_TO_PARSE, format!("BSON field '{at}.input' is missing but a required field")) };
         w.fun = match (min, max) {
             (None, None) => Fun::Scale(V::i32(0), V::i32(1)),
             (Some(a), Some(b)) if a.el().cmp(&b.el()).is_lt() => Fun::Scale(a, b),

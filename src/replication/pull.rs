@@ -4,11 +4,10 @@ use crate::replication::replay::Applier;
 use crate::types::bson::*;
 use crate::commands::cmd::{Cx, Server};
 use crate::base::err::*;
-use crate::engine::exec::now_ms;
+use crate::base::clock::now_ms;
 use crate::storage::log::{DEL, LEAST, Log, NOTE, PATCH, PUT, Patched, Rec, Stamp, Tells, splice};
 use crate::replication::member::{get_stamp, order, put_stamp};
-use crate::storage::oplog;
-use crate::network::peer::{Peer, UNREACHABLE};
+use crate::network::peer::Peer;
 use crate::replication::repl::{repl, Repl, Role, State};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -44,7 +43,7 @@ pub fn put_rec(o: &mut Vec<u8>, r: &Rec) {
 pub fn get_recs(mut b: &[u8]) -> Res<Vec<Rec<'_>>> {
     let mut v = vec![];
     while !b.is_empty() {
-        let cut = || Err { code: 1, msg: "records from another member are damaged".into(), extra: vec![] };
+        let cut = || Err { code: INTERNAL_ERROR, msg: "records from another member are damaged".into(), extra: vec![] };
         let h = b.get(..HEAD).ok_or_else(cut)?;
         let (k, n, t) = (rd32(h), (rd32(&h[12..]) & !SMALL) as usize, rd32(&h[16..]) as usize);
         let data = b.get(HEAD..HEAD + n).ok_or_else(cut)?;
@@ -61,7 +60,7 @@ fn put_recs(o: &mut Vec<u8>, b: &[u8]) {
 fn recs_of(d: &[u8]) -> Res<&[u8]> {
     let b = get(d, b"recs").filter(|e| e.t == BIN).and_then(|e| e.v.get(5..)).unwrap_or(&[]);
     if hash_bytes(9, b) != opt_int(d, "sum", 0) as u64 {
-        return err(1, "records from another member were damaged on the way");
+        return err(INTERNAL_ERROR, "records from another member were damaged on the way");
     }
     Ok(b)
 }
@@ -290,7 +289,7 @@ pub fn copy(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 
 /// Starts this process over: what is on disk is all that counts. The clients connect again.
 pub fn start_over(srv: &Server, why: &str) -> ! {
-    if crate::commands::server::is_inside() {
+    if crate::base::report::is_inside() {
         crate::base::fail::stop(format_args!("replication has to start over: {why}")); // the process is not ours
     }
     srv.db.log.sync();
@@ -308,13 +307,13 @@ pub fn again(why: &str) -> ! {
 /// Which process answers there? It is another one after a restart.
 fn process_of(p: &mut Peer) -> Res<[u8; 12]> {
     let d = p.call(
-        &oplog::doc(|o| {
+        &doc(|o| {
             o.i32("_isSelf", 1);
             o.str("$db", "admin");
         }),
         Duration::from_secs(5),
     )?;
-    get(&d, b"id").and_then(|e| e.v.try_into().ok()).map_or_else(|| err(1, "it does not say which process it is"), Ok)
+    get(&d, b"id").and_then(|e| e.v.try_into().ok()).map_or_else(|| err(INTERNAL_ERROR, "it does not say which process it is"), Ok)
 }
 struct Source {
     id: i64,
@@ -373,7 +372,7 @@ impl Repl {
                     said = msg;
                 }
                 let mut st = self.lock();
-                if e.code == UNREACHABLE && self.moves.load(Acquire) == src.moves {
+                if e.code == HOST_UNREACHABLE && self.moves.load(Acquire) == src.moves {
                     self.beat_now(&mut st); // if it has ended, the heartbeats find out at once
                 }
                 if self.moves.load(Acquire) == src.moves
@@ -394,7 +393,7 @@ impl Repl {
             let from = st.source.as_ref().and_then(|h| st.others.iter().find(|x| x.host == *h));
             (st.kept.term, st.timeout(), from.is_some_and(|x| x.ping >= FAR))
         };
-        let body = oplog::doc(|o| {
+        let body = doc(|o| {
             o.i32("_pullRecords", 1);
             o.i64("id", me);
             o.i64("term", term);
@@ -452,14 +451,14 @@ impl Repl {
                     // the primary always knows better, whatever it has
                     let last = get_stamp(&d, "last");
                     if order(&last) < order(&after) {
-                        return err(1, format!("it is behind this member, at {:?}", order(&last)));
+                        return err(INTERNAL_ERROR, format!("it is behind this member, at {:?}", order(&last)));
                     }
                     // it has got further since, but whether from where this member is has not been looked at
                     continue;
                 }
                 Some("gone") => {
                     self.no_way(srv, &src.host, false);
-                    return err(1, "its log does not go back as far as this member's end");
+                    return err(INTERNAL_ERROR, "its log does not go back as far as this member's end");
                 }
                 Some(_) => continue,
             }
@@ -554,7 +553,7 @@ impl Repl {
         {
             let mut st = self.lock();
             if st.role == Role::Primary {
-                return err(1, "its records differ from those of this primary");
+                return err(INTERNAL_ERROR, "its records differ from those of this primary");
             }
             st.role = Role::Rollback;
             self.changed(srv);
@@ -584,7 +583,7 @@ impl Repl {
                 drop(st);
                 r?;
                 self.no_way(srv, &src.host, true);
-                err(1, "there is no common record left in the logs, so this member cannot go back")
+                err(INTERNAL_ERROR, "there is no common record left in the logs, so this member cannot go back")
             }
         }
     }
@@ -626,7 +625,7 @@ impl Repl {
             let part = own.split_off(own.len().saturating_sub(COMPARE));
             let b: Vec<u8> = part.iter().flat_map(|(ts, t)| ts.to_le_bytes().into_iter().chain(t.to_le_bytes())).collect();
             let d = p.call(
-                &oplog::doc(|o| {
+                &doc(|o| {
                     o.i32("_commonRecord", 1);
                     o.bin("at", 0, &b);
                     o.str("$db", "admin");
@@ -659,7 +658,7 @@ impl Repl {
         }
         set(2)?;
         let ask = |p: &mut Peer, id: i64, from: i64| {
-            let b = oplog::doc(|o| {
+            let b = doc(|o| {
                 o.i64("_copyData", id);
                 o.i64("from", from);
                 o.i64("id", src.id);
@@ -672,7 +671,7 @@ impl Repl {
         let source = process_of(p)?;
         // A broken connection is no reason to begin again: the source keeps what this member needs next, for as long as it runs.
         let back = |p: &mut Peer, e: Err| -> Res<()> {
-            if e.code != UNREACHABLE || srv.quit.load(Acquire) {
+            if e.code != HOST_UNREACHABLE || srv.quit.load(Acquire) {
                 return Err(e);
             }
             let since = Instant::now();
@@ -688,7 +687,7 @@ impl Repl {
                         eprintln!("replication: the first copy goes on after {} s", since.elapsed().as_secs());
                         return Ok(());
                     }
-                    Ok(_) => return err(1, "it has started again meanwhile"), // and may have undone changes
+                    Ok(_) => return err(INTERNAL_ERROR, "it has started again meanwhile"), // and may have undone changes
                     Err(_) => {}
                 }
             }
@@ -716,7 +715,7 @@ impl Repl {
                 };
                 match opt_str(&d, "verdict") {
                     Some("again") => continue,
-                    Some(v) => return err(1, format!("the log moved on meanwhile ({v})")),
+                    Some(v) => return err(INTERNAL_ERROR, format!("the log moved on meanwhile ({v})")),
                     None => {}
                 }
                 let b = recs_of(&d)?;
@@ -829,7 +828,7 @@ impl Copied {
             return self.small(log, r);
         }
         if g.iter().any(|r| r.kind == PATCH) {
-            return err(1, "a record is not known to this version");
+            return err(INTERNAL_ERROR, "a record is not known to this version");
         }
         for (r, p) in g.iter().zip(log.copy_all(g)?) {
             match r.kind {
@@ -855,7 +854,7 @@ impl Copied {
             }
             None => log.version(off, was.unwrap_or(0)).into_owned(),
         };
-        let Some(steps) = splice::Steps::read(r.data).filter(|s| s.fit(&doc)) else { return err(1, "a change does not fit the document that has been copied") };
+        let Some(steps) = splice::Steps::read(r.data).filter(|s| s.fit(&doc)) else { return err(INTERNAL_ERROR, "a change does not fit the document that has been copied") };
         let base = log.rec(off).data.len() as u64;
         // (all of these will be in memory when the copy is opened)
         let room = was.is_some() || log.has_room((self.patched + base) as usize * 2);

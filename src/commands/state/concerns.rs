@@ -26,6 +26,7 @@ pub(super) fn put_concerns(c: Concerns) {
 }
 /// Inside an application, writes that say nothing about it do not wait for the disk, whether there are transactions or not. A
 /// member of a replica set would wait until a majority has them, which here is this disk.
+#[cfg(feature = "embed")]
 pub fn no_waiting() {
     let mut c = own().state.concerns.read().unwrap().clone();
     c.write.get_or_insert(Concern { w: W::N(1), j: false, most: 0, from: CUSTOM });
@@ -93,7 +94,7 @@ pub(super) fn set_concerns(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if let Some(e) = write {
         if is_empty(e.v) {
             if c.write.is_some() {
-                return err(20, "The global default write concern cannot be unset once it is set.");
+                return err(ILLEGAL_OPERATION, "The global default write concern cannot be unset once it is set.");
             }
         } else {
             let w = Concern::parse(&e, cx.name)?;
@@ -108,7 +109,7 @@ pub(super) fn set_concerns(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             }
             if let Some(r) = &cx.srv.repl
                 && let Err(e) = r.can_meet(&w.w)
-                && e.code == 79
+                && e.code == UNKNOWN_REPL_WRITE_CONCERN
             {
                 return Err(e);
             }

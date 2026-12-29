@@ -4,9 +4,8 @@ use crate::types::bson::*;
 use crate::commands::cmd::{Cx, Server};
 use crate::replication::config::Config;
 use crate::base::err::*;
-use crate::engine::exec::now_ms;
+use crate::base::clock::now_ms;
 use crate::storage::log::Stamp;
-use crate::storage::oplog;
 use crate::network::peer::Peer;
 use crate::replication::repl::{repl, Repl, Role, State};
 use crate::commands::session::{Concern, W};
@@ -92,7 +91,7 @@ impl State {
     pub fn note_small(&self, srv: &Server) {
         let c = self.kept.config.as_ref();
         let all = c.filter(|c| c.members.len() == self.others.len()).is_some_and(|c| c.members.iter().zip(&self.others).enumerate().all(|(i, (m, x))| Some(i) == self.me || m.arbiter || x.small));
-        srv.db.log.allow_small(all && self.me.is_some() && crate::sharding::mesh::part() != crate::sharding::mesh::Part::Shard);
+        srv.db.log.allow_small(all && self.me.is_some() && crate::base::cluster_part::part() != crate::base::cluster_part::Part::Shard);
     }
     pub fn timeout(&self) -> Duration {
         Duration::from_millis(self.kept.config.as_ref().map_or(10_000, |c| c.election_timeout) as u64)
@@ -246,7 +245,7 @@ impl Repl {
             let most = Duration::from_millis(c.heartbeat_timeout.min(c.election_timeout) as u64);
             let mut pause = Duration::from_millis(c.heartbeat.min(c.election_timeout / 2).max(1) as u64);
             let theirs = st.others[i].config;
-            let body = oplog::doc(|o| {
+            let body = doc(|o| {
                 o.str("replSetHeartbeat", &self.name);
                 self.describe(srv, &st, st.others[i].heard.map(|_| theirs), o);
                 o.str("$db", "admin");
@@ -343,7 +342,7 @@ impl Repl {
         let (mut open, rx, need, mut votes, most) = {
             let st = self.lock();
             let (Some(c), Some(me)) = (&st.kept.config, st.me) else { return (0, None) };
-            let body = oplog::doc(|o| {
+            let body = doc(|o| {
                 o.i32("replSetRequestVotes", 1);
                 o.str("setName", &self.name);
                 o.bool("dryRun", dry);
@@ -534,7 +533,7 @@ impl Repl {
             let most = st.timeout();
             let body = to.as_ref().filter(|_| out < 2).map(|to| {
                 told = st.tell;
-                oplog::doc(|o| {
+                doc(|o| {
                     o.i32("replSetUpdatePosition", 1);
                     o.i64("term", st.kept.term);
                     let a = o.begin_el(ARRAY, b"at");
@@ -630,7 +629,7 @@ pub fn heartbeat(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let r = repl(cx)?;
     let name = cx.arg.as_str().unwrap_or("");
     if name != r.name {
-        return err(192, format!("replica set names do not match, ours: {}; remote node's: {name}", r.name));
+        return err(FAIL_POINT_ENABLED, format!("replica set names do not match, ours: {}; remote node's: {name}", r.name));
     }
     let mut st = r.lock();
     r.learn(cx.srv, &mut st, cx.body);

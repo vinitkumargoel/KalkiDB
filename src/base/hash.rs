@@ -147,6 +147,20 @@ pub fn crc32c(p: &[u8]) -> u32 {
     !p.iter().fold(!0, |c, &b| c >> 8 ^ TABLE[(c as u8 ^ b) as usize])
 }
 
+/// For keys that are hashes already.
+#[derive(Default)]
+pub struct Hash64(u64);
+impl std::hash::Hasher for Hash64 {
+    fn write(&mut self, _: &[u8]) {}
+    fn write_u64(&mut self, x: u64) {
+        self.0 = x;
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+pub type ByHash = std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<Hash64>>;
+
 #[cfg(test)]
 mod tests {
     use super::*;

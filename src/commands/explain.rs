@@ -172,7 +172,7 @@ impl Tree<'_> {
     }
     fn ids(&self, v: &[V], filter: &Part) -> (Vec<u8>, Part) {
         let all = V::array(v.iter().map(|v| {
-            let t = crate::language::expr::json(&v.el());
+            let t = crate::types::show::json(&v.el());
             V::str(&format!("[{t}, {t}]"))
         }));
         let left = filter.left(&|m| matches!(m, M::Path(p, _) if p.s == "_id") && v.iter().all(|v| m.matches(&doc_of("_id", v.t, &v.b))));
@@ -494,7 +494,7 @@ fn text_of(a: &Access) -> Option<&crate::language::text::Query> {
 
 pub fn explain(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if cx.arg.is_nullish() {
-        return err(40414, "BSON field 'explain.explain' is missing but a required field");
+        return err(IDL_FAILED_TO_PARSE, "BSON field 'explain.explain' is missing but a required field");
     }
     if cx.arg.t != DOC {
         return err(TYPE, format!("BSON field 'explain.explain' is the wrong type '{}', expected type 'object'", type_name(cx.arg.t)));
@@ -513,21 +513,21 @@ pub fn explain(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if !matches!(name, b"find" | b"count" | b"distinct" | b"aggregate" | b"update" | b"delete" | b"findAndModify" | b"findandmodify" | b"mapReduce" | b"mapreduce" | b"bulkWrite") {
         let name = String::from_utf8_lossy(name);
         if crate::commands::cmd::options(&name).is_none() {
-            return err(59, format!("Explain failed due to unknown command: {name}"));
+            return err(COMMAND_NOT_FOUND, format!("Explain failed due to unknown command: {name}"));
         }
-        return err(20, format!("Cannot explain cmd: {name}"));
+        return err(ILLEGAL_OPERATION, format!("Cannot explain cmd: {name}"));
     }
     if let Some(e) = get(b, b"$db") {
         if name != b"bulkWrite" && e.as_str() != Some(cx.db) {
-            return err(73, format!("Mismatched $db in explain command. Expected {} but got {}", cx.db, e.as_str().unwrap_or("")));
+            return err(INVALID_NAMESPACE, format!("Mismatched $db in explain command. Expected {} but got {}", cx.db, e.as_str().unwrap_or("")));
         }
-        return err(40413, format!("BSON field '{}.$db' is a duplicate field", String::from_utf8_lossy(name)));
+        return err(IDL_DUPLICATE_FIELD, format!("BSON field '{}.$db' is a duplicate field", String::from_utf8_lossy(name)));
     }
     if get(b, b"writeConcern").is_some() && name == b"aggregate" {
-        return err(9, "Aggregation explain does not support the 'writeConcern' option");
+        return err(PARSE, "Aggregation explain does not support the 'writeConcern' option");
     }
     if get(b, b"explain").is_some() && name == b"aggregate" {
-        return err(9, "The 'explain' option is illegal when an explain verbosity is also provided");
+        return err(PARSE, "The 'explain' option is illegal when an explain verbosity is also provided");
     }
     if iter(b).next().is_some_and(|e| e.key == b"bulkWrite") {
         if cx.db != "admin" {
@@ -546,7 +546,7 @@ pub fn explain_of(cx: &mut Cx, b: &[u8], run: bool, o: &mut Vec<u8>) -> Res<()> 
 }
 /// The projection that gives these fields, and no _id unless it is one of them.
 fn only(fields: &[String]) -> Vec<u8> {
-    crate::storage::oplog::doc(|o| {
+    crate::types::bson::doc(|o| {
         fields.iter().for_each(|f| o.i32(f, 1));
         if !fields.iter().any(|f| f == "_id") {
             o.i32("_id", 0);
@@ -590,15 +590,15 @@ pub fn may(cx: &mut Cx, db: &str, coll: &str, name: &str, b: &[u8]) -> Res<()> {
 }
 /// The same in any database. `command`: what the client asked to have explained.
 fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowed: bool, o: &mut Vec<u8>) -> Res<()> {
-    let Some(first) = iter(b).next() else { return err(59, "Explain failed due to unknown command: ") };
-    let name = query::key_str(first.key)?;
+    let Some(first) = iter(b).next() else { return err(COMMAND_NOT_FOUND, "Explain failed due to unknown command: ") };
+    let name = key_str(first.key)?;
     crate::commands::cmd::known(name, b)?;
     let coll = match first.as_str() {
-        Some("") => return err(73, format!("Invalid namespace specified: {db}")),
+        Some("") => return err(INVALID_NAMESPACE, format!("Invalid namespace specified: {db}")),
         Some(c) => c,
         None if name == "aggregate" => "",
-        None if first.t == BIN && first.v.len() == 21 && first.v[4] == 4 => return err(73, "Providing collection UUID for explain is forbidden"),
-        None => return err(73, format!("Collection name has invalid type {}", type_name(first.t))),
+        None if first.t == BIN && first.v.len() == 21 && first.v[4] == 4 => return err(INVALID_NAMESPACE, "Providing collection UUID for explain is forbidden"),
+        None => return err(INVALID_NAMESPACE, format!("Collection name has invalid type {}", type_name(first.t))),
     };
     let mut ns = format!("{db}.{coll}");
     if !allowed {
@@ -664,7 +664,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
             q.filter = cx.filter(get(b, b"query").filter(|q| !q.is_nullish()))?;
             crate::commands::cmd::modification(cx, b)?;
             if c.is_none() && crate::commands::admin::colls(&cx.srv.db, db)?.is_empty() {
-                return err(26, format!("database {db} does not exist"));
+                return err(NS_NOT_FOUND, format!("database {db} does not exist"));
             }
             (q.sort, q.hint) = (meta::knowing(meta::of_filter(&q.filter), || crate::commands::cmd::sort(b, "sort"))?, hint(b)?);
             natural(&q.sort, b)?;
@@ -740,7 +740,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
                         let spec = if p.t == DOC {
                             p.v.to_vec()
                         } else {
-                            crate::storage::oplog::doc(|o| if p.t == STR { o.i32(p.as_str().unwrap_or(""), 0) } else { p.items().filter_map(|x| x.as_str()).for_each(|k| o.i32(k, 0)) })
+                            crate::types::bson::doc(|o| if p.t == STR { o.i32(p.as_str().unwrap_or(""), 0) } else { p.items().filter_map(|x| x.as_str()).for_each(|k| o.i32(k, 0)) })
                         };
                         let whole = iter(&spec).all(whole);
                         rest.remove(0);
@@ -776,7 +776,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
                 }
             }
         }
-        _ => return err(59, format!("Explain failed due to unknown command: {name}")),
+        _ => return err(COMMAND_NOT_FOUND, format!("Explain failed due to unknown command: {name}")),
     }
     let quick = counted.is_some() || s.name == "COUNT" && matches!(q.filter, M::True) && q.hint.is_none();
     if !matches!(name, "aggregate" | "mapReduce" | "mapreduce") && !view {
@@ -942,7 +942,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
     if !coll.is_empty() || name == "aggregate" {
         crate::commands::seen::hash_of(b, &format!("{db}.{coll}")).iter().for_each(|h| o.str("queryShapeHash", h));
     }
-    if o.len() + command.len() > crate::storage::store::MAX_DOC {
+    if o.len() + command.len() > crate::types::bson::MAX_DOC {
         o.str("warning", "'command' has been omitted due to BSON size limit");
     } else {
         let d = o.begin_el(DOC, b"command");

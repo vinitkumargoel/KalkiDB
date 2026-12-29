@@ -46,8 +46,8 @@ fn change(db: &Db, c: &Coll, d: &mut Changing, r: &Rec, p: Place) {
 fn follow(db: &Db, c: &Coll, d: &mut Data, r: &Rec) -> Res<()> {
     let steps = Steps::read(r.data).filter(|s| d.doc(&db.log, r.rid).is_some_and(|doc| s.fit(doc)));
     let Some(steps) = steps else {
-        let id = crate::language::expr::json(&get(r.doc(), b"_id").unwrap_or(El::MISSING));
-        return err(1, format!("a change to the document of {} with _id {id} does not fit the document that is here. This member's data differs from the others': empty its folder, and it copies the data again", c.ns));
+        let id = crate::types::show::json(&get(r.doc(), b"_id").unwrap_or(El::MISSING));
+        return err(INTERNAL_ERROR, format!("a change to the document of {} with _id {id} does not fit the document that is here. This member's data differs from the others': empty its folder, and it copies the data again", c.ns));
     };
     d.follow(&db.log, c, r, &steps.edits)
 }
@@ -151,7 +151,7 @@ impl Applier {
     }
     fn group(&mut self, db: &Db, g: &[Rec]) -> Res<()> {
         if g.iter().any(|r| r.kind == PATCH) {
-            return err(1, "a record from another member is not known to this version");
+            return err(INTERNAL_ERROR, "a record from another member is not known to this version");
         }
         let mut delta = None;
         for r in g.iter().filter(|r| r.kind == NOTE) {

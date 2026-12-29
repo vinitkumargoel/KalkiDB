@@ -159,7 +159,7 @@ impl Db {
     pub(super) fn recent(&self) -> u64 {
         match self.hours.load(Relaxed) {
             0 => u64::MAX,
-            h => self.log.seek(((crate::engine::exec::now_ms() / 1000).max(0) as u64).saturating_sub(h) << 32).0.saturating_sub(1),
+            h => self.log.seek(((crate::base::clock::now_ms() / 1000).max(0) as u64).saturating_sub(h) << 32).0.saturating_sub(1),
         }
     }
     /// A member begins its first copy, or goes on with it, and will need the log from this segment on.
@@ -419,7 +419,7 @@ impl Db {
                 false => "until the data is repaired with --repairTo <new directory>",
             };
             let msg = format!("{} The cleaner leaves the file as it is. The server will not start again from these files {way}", self.told(off));
-            crate::commands::server::say('E', "STORAGE", &msg);
+            crate::base::report::say('E', "STORAGE", &msg);
         }
     }
     /// Says which record is damaged, as far as that can be read.
@@ -438,7 +438,7 @@ impl Db {
 /// The _id of a document that may be damaged.
 pub(super) fn readable_id(doc: &[u8]) -> Option<String> {
     validate(doc).ok()?;
-    get(doc, b"_id").map(|e| crate::language::expr::json(&e))
+    get(doc, b"_id").map(|e| crate::types::show::json(&e))
 }
 /// A segment that could not be cleaned because of a damaged record.
 pub(super) struct Hurt {

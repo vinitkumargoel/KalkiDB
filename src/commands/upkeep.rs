@@ -43,7 +43,7 @@ fn data_size(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.arg.as_str().unwrap_or("");
     let (d, c) = ns.split_once('.').unwrap_or((ns, ""));
     if !valid_ns(ns) {
-        return err(73, format!("Namespace {ns}is not a valid collection name"));
+        return err(INVALID_NAMESPACE, format!("Namespace {ns}is not a valid collection name"));
     }
     cx.need(On::Ns(d, c), "find")?;
     let (min, max, guess) = (opt_doc(cx.body, "min"), opt_doc(cx.body, "max"), opt_bool(cx.body, "estimate", false));
@@ -91,7 +91,7 @@ fn range(cx: &mut Cx, c: &Coll, min: &[u8], max: &[u8], one: &mut dyn FnMut(usiz
     let key = Some(opt_doc(cx.body, "keyPattern")).filter(|k| !is_empty(k)).unwrap_or(&asc);
     for b in [min, max] {
         if !names(key).starts_with(&names(b)) {
-            let show = |d| crate::language::expr::json(&El { t: DOC, key: b"", v: d });
+            let show = |d| crate::types::show::json(&El { t: DOC, key: b"", v: d });
             return err(12153300, format!("field names of bound {} do not match those of keyPattern {}", show(b), show(key)));
         }
     }
@@ -103,7 +103,7 @@ fn range(cx: &mut Cx, c: &Coll, min: &[u8], max: &[u8], one: &mut dyn FnMut(usiz
     let d = c.read();
     let starts = |i: &Index| iter(&i.def.key_doc).zip(iter(key)).filter(|(a, b)| a.key == b.key && a.cmp(b).is_eq()).count() == iter(key).count();
     let Some(i) = (if on_id { d.by_id.as_deref() } else { d.ready().find(|i| i.def.partial.is_none() && starts(i)) }) else {
-        return err(96, "Couldn't find valid index containing key pattern");
+        return err(OPERATION_FAILED, "Couldn't find valid index containing key pattern");
     };
     let bound = |b: &[u8]| {
         let mut k = vec![];
@@ -130,11 +130,11 @@ fn the(cx: &Cx, code: i32, msg: impl Fn(&str) -> String) -> Res<Arc<Coll>> {
 }
 fn re_index(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if cx.srv.repl.is_some() {
-        return err(20, "reIndex is only allowed on a standalone mongod instance.");
+        return err(ILLEGAL_OPERATION, "reIndex is only allowed on a standalone mongod instance.");
     }
     let c = the(cx, NS_NOT_FOUND, |_| "collection does not exist".into())?;
     if c.series {
-        return err(115, "reIndex is not supported on timeseries collections");
+        return err(COMMAND_NOT_SUPPORTED, "reIndex is not supported on timeseries collections");
     }
     rebuild(cx, &c)?;
     let d = c.read();
@@ -155,7 +155,7 @@ fn rebuild(cx: &mut Cx, c: &Coll) -> Res<()> {
     let mut d = cx.srv.db.take(c)?;
     check_live(c)?;
     if let Some(i) = d.idx.iter().find(|i| !i.done()) {
-        return err(12586, format!("cannot perform operation: an index build is currently running: {}", i.def.name));
+        return err(BACKGROUND_OPERATION_IN_PROGRESS_FOR_DATABASE, format!("cannot perform operation: an index build is currently running: {}", i.def.name));
     }
     let new = d.idx.iter().map(|i| d.build(log, Def::parse(&i.def.to_doc())?, &c.ns, &mut || cx.run.tick(0))).collect::<Res<Vec<_>>>()?;
     d.idx = new;
@@ -169,7 +169,7 @@ fn rebuild(cx: &mut Cx, c: &Coll) -> Res<()> {
 /// The size of a capped collection to be.
 fn cap(cx: &Cx) -> Res<i64> {
     match opt_int(cx.body, "size", 0) {
-        ..=0 => err(72, "Capped collection size must be greater than zero"),
+        ..=0 => err(INVALID_OPTIONS, "Capped collection size must be greater than zero"),
         n if n > 1 << 50 => bad("size cannot exceed 1 PB"),
         n => Ok(n),
     }
@@ -184,13 +184,13 @@ fn convert(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     // as if copied to a collection with this name first
     let between = format!("{}.tmp00000.convertToCapped.{name}", cx.db);
     if between.len() > 255 {
-        return err(73, format!("Fully qualified namespace is too long. Namespace: {between} Max: 255"));
+        return err(INVALID_NAMESPACE, format!("Fully qualified namespace is too long. Namespace: {between} Max: 255"));
     }
     if name.starts_with("system.") {
         return bad(format!("Invalid namespace: {between}"));
     }
     if !valid_ns(&ns) {
-        return err(73, format!("Invalid collection name: {ns}"));
+        return err(INVALID_NAMESPACE, format!("Invalid collection name: {ns}"));
     }
     let c = the(cx, NS_NOT_FOUND, |n| format!("source collection {n} does not exist"))?;
     check_live(&c)?;
@@ -203,7 +203,7 @@ fn convert(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     d.evict(&db.log, &c)
 }
 fn no_series(c: &Coll) -> Res<()> {
-    if c.series { err(20, "Cannot convert a timeseries collection to a capped collection") } else { Ok(()) }
+    if c.series { err(ILLEGAL_OPERATION, "Cannot convert a timeseries collection to a capped collection") } else { Ok(()) }
 }
 pub fn may_clone(cx: &mut Cx) -> Res<()> {
     let to = opt_str(cx.body, "toCollection").unwrap_or("");
@@ -218,20 +218,20 @@ fn clone(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let to = opt_str(cx.body, "toCollection").unwrap_or("");
     let from = cx.arg.as_str().unwrap_or("");
     if from.is_empty() || from.contains('$') {
-        return err(73, format!("Invalid source collection name: {from}"));
+        return err(INVALID_NAMESPACE, format!("Invalid source collection name: {from}"));
     }
     may_clone(cx)?;
     let size = cap(cx)?;
     let new = format!("{}.{to}", cx.db);
     if !valid_ns(&new) {
-        return err(73, format!("Invalid target collection name: {to}"));
+        return err(INVALID_NAMESPACE, format!("Invalid target collection name: {to}"));
     }
     let db = &cx.srv.db;
     let there = cx.srv.db.catalog()?.colls.values().any(|c| c.db_name() == cx.db);
     let from = the(cx, NS_NOT_FOUND, |n| if there { format!("source collection {n} does not exist") } else { format!("database {} not found", cx.db) })?;
     no_series(&from)?;
     if db.coll(&new)?.is_some() {
-        return err(48, format!("cloneCollectionAsCapped failed - destination collection {new} already exists. source collection: {}", from.ns));
+        return err(NAMESPACE_EXISTS, format!("cloneCollectionAsCapped failed - destination collection {new} already exists. source collection: {}", from.ns));
     }
     // only the newest documents have room in the new collection
     let (mut rid, end) = {
@@ -271,7 +271,7 @@ fn clone(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 
 fn db_hash(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if cx.arg.as_str() == Some("") {
-        return err(73, "Cannot pass empty string for 'dbHash' field");
+        return err(INVALID_NAMESPACE, "Cannot pass empty string for 'dbHash' field");
     }
     let mut only = vec![];
     for e in get(cx.body, b"collections").filter(|c| c.t == ARRAY).iter().flat_map(|c| c.items()) {
@@ -325,7 +325,7 @@ fn file_md5(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let root = match get(cx.body, b"root") {
         None => "fs",
         Some(r) if r.t == STR => r.as_str().unwrap_or(""),
-        Some(_) => return err(73, "'root' must be of type String"),
+        Some(_) => return err(INVALID_NAMESPACE, "'root' must be of type String"),
     };
     let name = format!("{root}.chunks");
     crate::pipeline::stage::named("filemd5", &name, &crate::pipeline::stage::At { db: cx.db, coll: None })?;
@@ -344,7 +344,7 @@ fn file_md5(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let d = c.read();
         let fits = |i: &&Index| iter(&i.def.key_doc).map(|e| (e.key, e.as_i64())).take(2).eq([(&b"files_id"[..], Some(1)), (&b"n"[..], Some(1))]) && i.def.partial.is_none();
         let Some(i) = d.ready().find(fits) else {
-            return err(291, format!("error enumerating plans for query: ns={ns} planner returned error :: caused by :: No indexed plans available, and running with 'notablescan' 2"));
+            return err(NO_QUERY_EXECUTION_PLANS, format!("error enumerating plans for query: ns={ns} planner returned error :: caused by :: No indexed plans available, and running with 'notablescan' 2"));
         };
         let mut from = vec![];
         encode(&cx.arg, &mut from);
@@ -400,16 +400,16 @@ fn metadata(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (db, coll) = (opt_str(cx.body, "db"), opt_str(cx.body, "collection"));
     match db.unwrap_or(cx.db) {
         "" => return err(28539, "need a valid database name"),
-        d if d.contains('\0') => return err(73, "namespace cannot have embedded null characters"),
-        d if d.contains('.') => return err(73, format!("'.' is an invalid character in a db name: {d}")),
-        d if d.len() > 63 => return err(73, format!("db name must be at most 63 characters, found: {}", d.len())),
+        d if d.contains('\0') => return err(INVALID_NAMESPACE, "namespace cannot have embedded null characters"),
+        d if d.contains('.') => return err(INVALID_NAMESPACE, format!("'.' is an invalid character in a db name: {d}")),
+        d if d.len() > 63 => return err(INVALID_NAMESPACE, format!("db name must be at most 63 characters, found: {}", d.len())),
         d if !crate::storage::store::valid_db(d) => return err(13280, format!("invalid db name: {d}")),
         _ => {}
     }
     match coll {
-        Some(c) if c.contains('\0') => return err(73, "namespaces cannot have embedded null characters"),
-        Some("") => return err(73, format!("Namespace {} is not a valid collection name", db.unwrap_or("admin"))),
-        Some(c) if c.starts_with('.') => return err(73, format!("Collection names cannot start with '.': {c}")),
+        Some(c) if c.contains('\0') => return err(INVALID_NAMESPACE, "namespaces cannot have embedded null characters"),
+        Some("") => return err(INVALID_NAMESPACE, format!("Namespace {} is not a valid collection name", db.unwrap_or("admin"))),
+        Some(c) if c.starts_with('.') => return err(INVALID_NAMESPACE, format!("Collection names cannot start with '.': {c}")),
         _ => {}
     }
     match (db, coll) {
@@ -443,7 +443,7 @@ fn db_check(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return err(TYPE, format!("BSON field '.dbCheck' is the wrong type '{}', expected types '[decimal, int, double, long]'", type_name(cx.arg.t)));
     }
     if get(cx.body, b"secondaryIndex").is_some() && opt_str(cx.body, "validateMode") != Some("extraIndexKeysCheck") {
-        return err(72, "When validateMode is set to dataConsistency or dataConsistencyAndMissingIndexKeysCheck, the secondaryIndex parameter cannot be set.");
+        return err(INVALID_OPTIONS, "When validateMode is set to dataConsistency or dataConsistencyAndMissingIndexKeysCheck, the secondaryIndex parameter cannot be set.");
     }
     let known = ["validateMode", "secondaryIndex", "skipLookupForExtraKeys", "minKey", "maxKey", "start", "end", "maxCount", "maxSize", "maxDocsPerBatch", "maxBatchTimeMillis", "batchWriteConcern", "bsonValidateMode"];
     let one = cx.arg.t == STR;
@@ -454,7 +454,7 @@ fn db_check(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             "maxDocsPerBatch" | "maxBatchTimeMillis" if e.as_f64() < 1.0 => return bad(format!("BSON field '{k}' value must be >= 1, actual value '{}'", e.as_i64().unwrap_or(0))),
             "validateMode" => match e.as_str() {
                 Some("dataConsistency" | "dataConsistencyAndMissingIndexKeysCheck") => {}
-                Some("extraIndexKeysCheck") if get(cx.body, b"secondaryIndex").is_none() => return err(72, "When validateMode is set to extraIndexKeysCheck, the secondaryIndex parameter must be set."),
+                Some("extraIndexKeysCheck") if get(cx.body, b"secondaryIndex").is_none() => return err(INVALID_OPTIONS, "When validateMode is set to extraIndexKeysCheck, the secondaryIndex parameter must be set."),
                 Some("extraIndexKeysCheck") => {}
                 Some(v) => return bad(format!("Enumeration value '{v}' for field '.validateMode' is not a valid value.")),
                 None => return err(TYPE, format!("BSON field '.validateMode' is the wrong type '{}', expected type 'string'", type_name(e.t))),
@@ -530,22 +530,22 @@ pub fn validate_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     let [full, meta, background, repair, multikey, fast, bson] = ["full", "metadata", "background", "repair", "fixMultikey", "enforceFastCount", "checkBSONConformance"].map(|k| opt_bool(cx.body, k, false));
     if background && fast {
-        return err(72, "Running the validate command with both { background: true } and { enforceFastCount: true } or { enforceFastSize: true } is not supported.");
+        return err(INVALID_OPTIONS, "Running the validate command with both { background: true } and { enforceFastCount: true } or { enforceFastSize: true } is not supported.");
     }
     if bson && repair {
-        return err(72, "Running the validate command with both { checkBSONConformance: true } and { repair: true } is not supported.");
+        return err(INVALID_OPTIONS, "Running the validate command with both { checkBSONConformance: true } and { repair: true } is not supported.");
     }
     if background && full {
-        return err(72, "Running the validate command with both { background: true } and { full: true } is not supported.");
+        return err(INVALID_OPTIONS, "Running the validate command with both { background: true } and { full: true } is not supported.");
     }
     if background && repair {
-        return err(72, "Running the validate command with both { background: true } and { repair: true } is not supported.");
+        return err(INVALID_OPTIONS, "Running the validate command with both { background: true } and { repair: true } is not supported.");
     }
     if meta && (full || repair || multikey || fast || bson || background) {
-        return err(72, "Running the validate command with { metadata: true } is not supported with any other options");
+        return err(INVALID_OPTIONS, "Running the validate command with { metadata: true } is not supported with any other options");
     }
     if background && cx.srv.repl.is_none() {
-        return err(115, "Running the validate command with { background: true } is not supported in standalone mode");
+        return err(COMMAND_NOT_SUPPORTED, "Running the validate command with { background: true } is not supported in standalone mode");
     }
     let c = the(cx, NS_NOT_FOUND, |n| format!("Collection '{n}' does not exist to validate."))?;
     let (mut keys, mut errors) = if meta { (vec![0; specs(&c, &c.read()).len()], vec![]) } else { check(cx, &c.read())? };
@@ -624,7 +624,7 @@ fn auto_compact(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if !cx.arg.truthy() {
         *now = None;
     } else if now.is_some_and(|n| n != new) {
-        return err(23, "Cannot reconfigure background compaction while it's already running.");
+        return err(ALREADY_INITIALIZED, "Cannot reconfigure background compaction while it's already running.");
     } else {
         *now = Some(new);
     }

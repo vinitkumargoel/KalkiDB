@@ -5,8 +5,8 @@ use crate::doors::agents::{self, Agent, Mode, ask};
 use crate::types::bson::*;
 use crate::commands::cmd::{Cx, Server, Session};
 use crate::base::err::*;
-use crate::engine::exec::now_ms;
-use crate::storage::oplog::doc;
+use crate::base::clock::now_ms;
+use crate::types::bson::doc;
 use crate::commands::rights::On;
 use crate::doors::tools::{self, Call, index_name, json, quoted_data, short};
 use std::sync::OnceLock;
@@ -241,14 +241,14 @@ fn place(c: &mut Call, kind: usize) -> Res<(String, String, Mode)> {
     let mode = c.agent.may_change(&db, &coll, kind);
     if mode == Mode::Off {
         let why = if hide.is_empty() { "The person who runs the database can allow it" } else { "It has fields that are hidden from you" };
-        return err(13, format!("You may not {} in {db}.{coll}. {why}", ["add documents", "change documents", "delete documents", "create anything", "drop anything"][kind]));
+        return err(UNAUTHORIZED, format!("You may not {} in {db}.{coll}. {why}", ["add documents", "change documents", "delete documents", "create anything", "drop anything"][kind]));
     }
     Ok((db, coll, mode))
 }
 /// The collection has to be there, and be one that can be written to.
 fn there(c: &Call, db: &str, coll: &str) -> Res<[u8; 16]> {
     match c.srv.db.any(&format!("{db}.{coll}"))? {
-        None => err(26, format!("There is no collection {db}.{coll}")),
+        None => err(NS_NOT_FOUND, format!("There is no collection {db}.{coll}")),
         Some(x) if x.is_view() => bad(format!("{db}.{coll} is a view, which can't be changed")),
         Some(x) => Ok(x.uuid),
     }
@@ -264,7 +264,7 @@ fn found(c: &mut Call, db: &str, coll: &str, filter: &[u8]) -> Res<(Vec<V<'stati
     tools::guard(c, db, coll, &stages)?;
     let ids: Vec<V> = c.documents(db, Some(coll), &stages, most + 2)?.iter().filter_map(|d| get(d, b"_id").map(|i| V::of(i).owned())).collect();
     if ids.len() as i64 > most {
-        return err(13, format!("This filter finds more than {most} documents, which is the most that you may change with one call. Change them in smaller groups"));
+        return err(UNAUTHORIZED, format!("This filter finds more than {most} documents, which is the most that you may change with one call. Change them in smaller groups"));
     }
     let first = [stage("$match", |o| o.doc("_id", &doc(|o| o.raw(ARRAY, b"$in", &V::array(ids.iter().take(3).cloned()).b)))), doc(|o| o.i32("$limit", 3))];
     let sample = c.documents(db, Some(coll), &first, 4)?.iter().map(|d| short(&text(d), 2000)).collect();
@@ -283,7 +283,7 @@ pub fn insert(c: &mut Call) -> Res<String> {
             // it gets its _id here, so that the trail knows it
             match get(e.v, b"_id") {
                 Some(i) => o.el(&i),
-                None => o.raw(OID, b"_id", &crate::language::update::new_oid()),
+                None => o.raw(OID, b"_id", &crate::types::bson::new_oid()),
             }
             iter(e.v).filter(|x| x.key != b"_id").for_each(|x| o.el(&x));
         }));
@@ -385,7 +385,7 @@ pub fn create_index(c: &mut Call) -> Res<String> {
 pub fn drop_any(c: &mut Call) -> Res<String> {
     let (db, coll, mode) = place(c, 4)?;
     let to = coll.clone();
-    let Some(found) = c.srv.db.any(&format!("{db}.{coll}"))? else { return err(26, format!("There is no collection {db}.{coll}")) };
+    let Some(found) = c.srv.db.any(&format!("{db}.{coll}"))? else { return err(NS_NOT_FOUND, format!("There is no collection {db}.{coll}")) };
     if let Some(index) = c.text("index")?.map(str::to_string) {
         if index == "_id_" || !found.read().idx.iter().any(|i| i.def.name == index) {
             return bad(format!("{db}.{coll} has no index \"{index}\" that can be dropped"));
@@ -439,7 +439,7 @@ fn settle(c: &mut Call, mode: Mode, p: Plan) -> Res<String> {
             return Ok(waiting(opt_str(d, "_id").unwrap_or("")));
         }
         if all.len() as i64 >= MOST_WAITING {
-            return err(13, format!("{MOST_WAITING} of your changes are waiting for approval already. Wait until a person has decided about them"));
+            return err(UNAUTHORIZED, format!("{MOST_WAITING} of your changes are waiting for approval already. Wait until a person has decided about them"));
         }
     }
     let entry = doc(|o| {
@@ -479,7 +479,7 @@ fn settle(c: &mut Call, mode: Mode, p: Plan) -> Res<String> {
     ended?;
     match r.why {
         None => Ok(said(p.act, &r)),
-        Some(why) => err(if why.code == 13 { 13 } else { 1 }, format!("{}. {} document(s) had been changed by then", why.msg.trim_end_matches('.'), r.done)),
+        Some(why) => err(if why.code == UNAUTHORIZED { 13 } else { 1 }, format!("{}. {} document(s) had been changed by then", why.msg.trim_end_matches('.'), r.done)),
     }
 }
 fn waiting(id: &str) -> String {
@@ -573,7 +573,7 @@ fn make_new(srv: &Server, sess: &mut Session, id: &str, db: &str, coll: &str, ru
     m.done = match &r {
         Ok(r) => opt_int(r, "n", 0),
         // it may have been stopped on its way: they were added in their order
-        Err(e) if e.code != 13 => {
+        Err(e) if e.code != UNAUTHORIZED => {
             let ids = V::array(docs.iter().filter_map(|d| get(d, b"_id")).map(V::of));
             let these = doc(|o| o.doc("_id", &doc(|o| o.raw(ARRAY, b"$in", &ids.b))));
             count(srv, db, coll, &these)?
@@ -618,7 +618,7 @@ fn alter(srv: &Server, sess: &mut Session, id: &str, db: &str, coll: &str, run: 
         )?;
         let now: Vec<Vec<u8>> = get_path(&r, b"cursor.firstBatch").iter().flat_map(|b| b.items()).map(|d| d.v.to_vec()).collect();
         if let Some(d) = now.iter().find(|d| d.len() > MAX_DOC) {
-            return bad(format!("The document with the _id {} is too large to be kept in the trail of changes", get(d, b"_id").map_or(String::new(), |i| crate::language::expr::json(&i))));
+            return bad(format!("The document with the _id {} is too large to be kept in the trail of changes", get(d, b"_id").map_or(String::new(), |i| crate::types::show::json(&i))));
         }
         // large ones may not all fit into one answer: the rest is asked for again
         let cut = now.iter().map(|d| d.len()).sum::<usize>() > MAX_DOC;
@@ -668,7 +668,7 @@ fn alter(srv: &Server, sess: &mut Session, id: &str, db: &str, coll: &str, run: 
                 Ok(r) => r,
                 Err(e) => {
                     // (what may have happened all the same stays in the trail)
-                    remove(srv, CHANGES, &if matches!(e.code, 64 | TIMEOUT) { rows(id, |o| o.doc("n", &doc(|o| o.i64("$gt", at)))) } else { rest() })?;
+                    remove(srv, CHANGES, &if matches!(e.code, WRITE_CONCERN_TIMEOUT | TIMEOUT) { rows(id, |o| o.doc("n", &doc(|o| o.i64("$gt", at)))) } else { rest() })?;
                     return Err(e);
                 }
             };
@@ -817,7 +817,7 @@ pub fn manage(srv: &Server, sess: &mut Session, by: &str, body: &[u8], o: &mut V
                 Ok(if yes { agents && data } else { agents || data })
             })?;
             if !may {
-                return err(13, format!("To decide about this, your own user needs the right to change users and to do the same in {db}.{coll}."));
+                return err(UNAUTHORIZED, format!("To decide about this, your own user needs the right to change users and to do the same in {db}.{coll}."));
             }
             // of several who decide at the same moment, one finds it waiting
             let still = doc(|o| {

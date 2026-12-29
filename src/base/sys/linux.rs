@@ -314,6 +314,7 @@ pub unsafe fn disown(at: *mut u8, n: usize) {
     unsafe { libc::madvise(at.cast(), n, libc::MADV_DONTNEED) };
 }
 /// Address space for a stack of which nothing can be used yet.
+#[cfg(feature = "embed")]
 pub fn reserve_stack(n: usize) -> io::Result<*mut u8> {
     // SAFETY: a new mapping, where the system finds room.
     let p = unsafe { libc::mmap(std::ptr::null_mut(), n, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_STACK, -1, 0) };

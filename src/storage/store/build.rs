@@ -355,7 +355,7 @@ impl Coll {
         loop {
             let mut d = self.write();
             if self.drop.load(Acquire) {
-                return err(crate::engine::exec::MOVED, "");
+                return err(crate::base::err::MOVED, "");
             }
             let mut wait = self.promised.load(Acquire) > 0;
             for i in &d.idx {

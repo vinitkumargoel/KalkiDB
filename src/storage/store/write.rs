@@ -109,7 +109,7 @@ impl Data {
             }
         }
         self.ids.up = c.capped.is_some();
-        let Some(rid) = at.or_else(|| self.ids.next_rid(None)) else { return err(1, "the collection has reached 4 billion documents") };
+        let Some(rid) = at.or_else(|| self.ids.next_rid(None)) else { return err(INTERNAL_ERROR, "the collection has reached 4 billion documents") };
         let mut keys = Vec::with_capacity(self.idx.len() + 1);
         let extra = std::mem::take(&mut self.extra);
         let r: Res<()> = self.trees(rid).try_for_each(|i| {

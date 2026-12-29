@@ -47,7 +47,7 @@ pub(super) fn goal(t: &Table, act: Act, s: &[u8], m: impl Fn(&[u8]) -> Res<M>) -
         let to: Vec<String> = t.aim(&m).iter().map(|s| s.to_string()).collect();
         let up = act == Act::Update && opt_bool(s, "upsert", false);
         if up && many && !t.pinned(&m) {
-            return err(61, "An upsert on a sharded collection must contain the shard key and have the simple collation when {multi: true}");
+            return err(SHARD_KEY_NOT_FOUND, "An upsert on a sharded collection must contain the shard key and have the simple collation when {multi: true}");
         }
         Ok(if to.len() == 1 && (!up || t.pinned(&m)) {
             Goal::One(to.into_iter().next().unwrap())
@@ -205,7 +205,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize, each: 
     while !todo.is_empty() {
         work::look()?;
         let r = route(m, ns).and_then(|r| match r.home {
-            None if makes && Instant::now() > end => err(26, format!("the database of {ns} is dropped again and again")),
+            None if makes && Instant::now() > end => err(NS_NOT_FOUND, format!("the database of {ns} is dropped again and again")),
             None if makes => have_db(m, ns).map(|_| r), // it was dropped since this command began
             _ => Ok(r),
         });
@@ -350,10 +350,10 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize, each: 
                 }
             }
         }
-        while let Some(p) = out.errors.iter().position(|e| e.1.code == MOVES) {
+        while let Some(p) = out.errors.iter().position(|e| e.1.code == WOULD_CHANGE_OWNING_SHARD) {
             let (at, e) = out.errors.remove(p);
             if all.len() > 1 {
-                out.errors.push((at, Err { code: 72, msg: e.msg, extra: vec![] }));
+                out.errors.push((at, Err { code: INVALID_OPTIONS, msg: e.msg, extra: vec![] }));
                 continue;
             }
             match re_home(cx, m, ns, retry.then(|| cx.stmt(at)), act.names().0, all[0], &e) {
@@ -372,7 +372,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize, each: 
             m.forget(ns);
             if across::on() && todo.iter().any(|(i, d)| many(d) && done.contains_key(i)) {
                 // what has moved to a shard that is done would be skipped, and that shard cannot tell it from what it has changed
-                return err(crate::storage::mvcc::CONFLICT, format!("{ns} moved between shards during the statement. Please retry the transaction."));
+                return err(crate::base::err::WRITE_CONFLICT, format!("{ns} moved between shards during the statement. Please retry the transaction."));
             }
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -440,7 +440,7 @@ pub(super) fn together(all: Vec<(usize, Err)>) -> (usize, Err) {
     extra.raw(ARRAY, b"causedBy", &V::array(why).b);
     extra.end(i);
     let msg = all.iter().map(|e| &e.1.msg[..]).collect::<Vec<_>>().join(" :: and :: ");
-    (all[0].0, Err { code: 65, msg, extra })
+    (all[0].0, Err { code: MULTIPLE_ERRORS_OCCURRED, msg, extra })
 }
 /// Gives a document that an update moves out of its shard its new place. In a transaction, that removes it on one shard and
 /// adds it on the other. A retryable write, whose statement has the number `stmt`, gets a transaction of its own. Gives that one's answer.
@@ -450,7 +450,7 @@ pub(super) fn re_home(cx: &mut Cx, m: &Mesh, ns: &str, stmt: Option<i32>, name: 
     let (db, coll) = ns.split_once('.').unwrap();
     if across::on() {
         let r = route(m, ns)?;
-        let Some(t) = r.sharded() else { return err(STALE, format!("the routing information for {ns} is out of date")) };
+        let Some(t) = r.sharded() else { return err(STALE_CONFIG, format!("the routing information for {ns} is out of date")) };
         let send = |to: &str, name: &str, list: &str, d: &[u8], more: &dyn Fn(&mut Vec<u8>)| {
             let b = doc(|o| {
                 o.str(name, coll);
@@ -476,13 +476,13 @@ pub(super) fn re_home(cx: &mut Cx, m: &Mesh, ns: &str, stmt: Option<i32>, name: 
             }
         })?;
         if opt_int(&d, "n", 0) != 1 {
-            return err(CONFLICT, "the document was changed by somebody else while it moved to another shard");
+            return err(WRITE_CONFLICT, "the document was changed by somebody else while it moved to another shard");
         }
         send(&t.at(&t.key.of(post)?).shard, "insert", "documents", post, &|_| ()).map_err(|e| if e.code == DUP { e.inside("Failed to update document's shard key value") } else { e })?;
         HOMED.set(true);
         return Ok(vec![]);
     }
-    let Some(stmt) = stmt else { return err(20, "Must run update to shard key field in a multi-statement transaction or with retryWrites: true.") };
+    let Some(stmt) = stmt else { return err(ILLEGAL_OPERATION, "Must run update to shard key field in a multi-statement transaction or with retryWrites: true.") };
     let kept = options();
     let (mut turn, end) = (0, Instant::now() + mesh::PATIENCE);
     let r = loop {
@@ -537,7 +537,7 @@ pub(super) fn own_txn(cx: &mut Cx, db: &str, name: &str, coll: &str, s: &[u8], s
         o.end(f);
         o.str("$db", db);
     });
-    let never: Run1 = |cx, _| err(59, format!("{} cannot run here", cx.name));
+    let never: Run1 = |cx, _| err(COMMAND_NOT_FOUND, format!("{} cannot run here", cx.name));
     HOMED.set(false);
     let mut out = vec![];
     let at = out.begin();
@@ -565,7 +565,7 @@ pub(super) fn own_txn(cx: &mut Cx, db: &str, name: &str, coll: &str, s: &[u8], s
         let _ = end(cx, "abortTransaction");
         r?;
         // it is no longer the document that it was
-        return err(STALE, "the document has changed");
+        return err(STALE_CONFIG, "the document has changed");
     }
     end(cx, "commitTransaction")?;
     Ok(out)
@@ -746,7 +746,7 @@ pub(super) fn made_of(cx: &Cx, s: &[u8], new: Option<&Update>) -> Res<Vec<u8>> {
     let mut u = expr::giving(own.iter().map(|n| &n[..]), || Update::parse(&get(s, b"u").or_else(|| get(s, b"update")).unwrap_or(El::MISSING), get(s, b"arrayFilters")))?;
     let mut vars = cx.vars(cx.body)?;
     for e in get(s, b"c").iter().flat_map(|c| c.items()) {
-        vars.push((crate::language::query::key_str(e.key)?.to_string(), V::new(e.t, e.v)));
+        vars.push((crate::types::bson::key_str(e.key)?.to_string(), V::new(e.t, e.v)));
     }
     u.bind(&vars);
     let mut f = cx.filter(get(s, b"q").or_else(|| get(s, b"query")))?;
@@ -835,7 +835,7 @@ impl<'a> R<'a, '_> {
             }
         })
         .or_else(|e| {
-            if e.code != MOVES {
+            if e.code != WOULD_CHANGE_OWNING_SHARD {
                 return Err(e);
             }
             let d = re_home(self.cx, self.m, &ns, retry.then(|| self.cx.stmt(0)), "findAndModify", EMPTY, &e)?;

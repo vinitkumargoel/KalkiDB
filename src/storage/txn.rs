@@ -5,7 +5,7 @@ use crate::types::bson::*;
 use crate::commands::cmd::Cx;
 use crate::base::err::*;
 use crate::storage::log::{NOTE, Snap, Stamp, rec_size};
-use crate::storage::mvcc::{CONFLICT, Change, Changes, View};
+use crate::storage::mvcc::{Change, Changes, View};
 use crate::storage::oplog::{self, SessionPart, TXN};
 use crate::sharding::shard::Pass;
 use crate::storage::store::{Changing, Coll, Db};
@@ -15,9 +15,6 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::*};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub const NO_TXN: i32 = 251;
-pub const SNAPSHOT_GONE: i32 = 239;
-pub const NOT_IN_TXN: i32 = 263;
 /// A session nobody has used for this long is forgotten.
 const IDLE: Duration = Duration::from_secs(30 * 60);
 /// Longest a transaction may stay open.
@@ -142,7 +139,7 @@ pub fn in_parts(d: &[u8]) -> Vec<Vec<u8>> {
     let all = get(d, b"sessions").and_then(|s| s.v.get(5..)).unwrap_or(&[]);
     // (at least one: the first record's segment is what notes where the copy began)
     let first = all.is_empty().then_some(all);
-    first.into_iter().chain(all.chunks(ROW * ROWS)).map(|c| oplog::doc(|d| d.bin("sessions", 0, c))).collect()
+    first.into_iter().chain(all.chunks(ROW * ROWS)).map(|c| doc(|d| d.bin("sessions", 0, c))).collect()
 }
 impl Sessions {
     fn part(&self, k: &Key) -> &Mutex<HashMap<Key, Shared>> {
@@ -198,7 +195,7 @@ impl Sessions {
                 }
             }
         }
-        oplog::doc(|d| d.bin("sessions", 0, &o))
+        doc(|d| d.bin("sessions", 0, &o))
     }
     /// Is there a transaction that has promised to commit?
     pub fn promised(&self) -> bool {
@@ -292,8 +289,8 @@ impl Sessions {
     pub fn expire(&self, db: &Db) {
         let life = Duration::from_secs(LIFETIME.load(Relaxed));
         let n = self.end(db, |_, s| s.began.is_some_and(|t| t.elapsed() > life));
-        crate::commands::status::note(crate::commands::status::Event::TxnPass, 1);
-        crate::commands::status::note(crate::commands::status::Event::TxnExpired, n as u64);
+        crate::base::events::note(crate::base::events::Event::TxnPass, 1);
+        crate::base::events::note(crate::base::events::Event::TxnExpired, n as u64);
         // there may be a million of them: a part each time
         let turn = self.swept.fetch_add(1, Relaxed) as usize;
         if let Some(p) = self.parts.get(turn % self.parts.len()) {
@@ -513,37 +510,37 @@ pub fn asked(cx: &Cx) -> Res<Option<(Key, i64, bool, bool)>> {
     let num = given("txnNumber");
     let (auto, start) = (given("autocommit"), opt_bool(b, "startTransaction", false));
     if !start && given("startTransaction").is_some() {
-        return err(72, "Specifying startTransaction=false is not allowed.");
+        return err(INVALID_OPTIONS, "Specifying startTransaction=false is not allowed.");
     }
     let ends = matches!(cx.name, "commitTransaction" | "abortTransaction");
     let Some(num) = num else {
         if auto.is_some() {
-            return err(72, "'autocommit' field requires a transaction number to also be specified");
+            return err(INVALID_OPTIONS, "'autocommit' field requires a transaction number to also be specified");
         }
         if ends {
-            return err(125, format!("{} must be run within a transaction", cx.name));
+            return err(COMMAND_FAILED, format!("{} must be run within a transaction", cx.name));
         }
         if start {
-            return err(72, "'startTransaction' field requires a transaction number to also be specified");
+            return err(INVALID_OPTIONS, "'startTransaction' field requires a transaction number to also be specified");
         }
         return Ok(None);
     };
-    let Some(lsid) = get(b, b"lsid").filter(|e| e.t == DOC) else { return err(72, "Transaction number requires a session ID to also be specified") };
+    let Some(lsid) = get(b, b"lsid").filter(|e| e.t == DOC) else { return err(INVALID_OPTIONS, "Transaction number requires a session ID to also be specified") };
     let Some(num) = num.as_i64().filter(|_| num.t == I64) else { return err(TYPE, format!("BSON field 'OperationSessionInfo.txnNumber' is the wrong type '{}', expected type 'long'", type_name(num.t))) };
     if num < 0 {
-        return err(72, "Transaction number cannot be negative");
+        return err(INVALID_OPTIONS, "Transaction number cannot be negative");
     }
     if auto.is_some_and(|a| a.truthy()) {
-        return err(72, "Specifying autocommit=true is not allowed.");
+        return err(INVALID_OPTIONS, "Specifying autocommit=true is not allowed.");
     }
     let txn = auto.is_some();
     if start && !txn {
-        return err(72, "'autocommit' field must be false when 'startTransaction' is true"); // it was left out
+        return err(INVALID_OPTIONS, "'autocommit' field must be false when 'startTransaction' is true"); // it was left out
     }
     if txn {
         allowed(cx, start)?;
     } else if !retryable(cx.name) {
-        return if !NO_SESSION.contains(&cx.name) { err(50768, format!("txnNumber may only be provided for multi-document transactions and retryable write commands. autocommit:false was not provided, and {} is not a retryable write command.", cx.name)) } else { err(50889, "It is illegal to provide a txnNumber for this command") };
+        return if !NO_SESSION.contains(&cx.name) { err(NOT_A_RETRYABLE_WRITE_COMMAND, format!("txnNumber may only be provided for multi-document transactions and retryable write commands. autocommit:false was not provided, and {} is not a retryable write command.", cx.name)) } else { err(50889, "It is illegal to provide a txnNumber for this command") };
     }
     Ok(Some((key(cx, lsid.v)?, num, txn, start)))
 }
@@ -576,23 +573,23 @@ pub fn fits(cx: &Cx) -> Res<()> {
     if let Some(n) = cx.arg.as_str().filter(|n| n.starts_with("system.")) {
         let ns = format!("{}.{n}", cx.db);
         match cx.name {
-            "create" if n == "system.js" => return err(NOT_IN_TXN, format!("Cannot create system collection {ns} within a transaction.")),
-            "createIndexes" => return err(NOT_IN_TXN, format!("Cannot write to system collection {ns} within a transaction.")),
+            "create" if n == "system.js" => return err(OPERATION_NOT_SUPPORTED_IN_TRANSACTION, format!("Cannot create system collection {ns} within a transaction.")),
+            "createIndexes" => return err(OPERATION_NOT_SUPPORTED_IN_TRANSACTION, format!("Cannot write to system collection {ns} within a transaction.")),
             "insert" | "update" | "delete" | "findAndModify" | "findandmodify" => return err(50791, format!("Cannot write to system collection {ns} within a transaction.")),
             _ => {}
         }
     }
     if cx.name == "find" && opt_bool(b, "tailable", false) {
-        return err(72, "It is illegal to open a tailable cursor in a transaction");
+        return err(INVALID_OPTIONS, "It is illegal to open a tailable cursor in a transaction");
     }
     for s in get(b, b"pipeline").iter().flat_map(|p| p.items()).filter_map(|s| s.items().next()) {
         match s.key {
-            b"$out" | b"$merge" => return err(NOT_IN_TXN, format!("{} cannot be used in a transaction", String::from_utf8_lossy(s.key))),
+            b"$out" | b"$merge" => return err(OPERATION_NOT_SUPPORTED_IN_TRANSACTION, format!("{} cannot be used in a transaction", String::from_utf8_lossy(s.key))),
             b"$changeStream" | b"$currentOp" | b"$listLocalSessions" | b"$listSessions" | b"$planCacheStats" => {
-                return err(NOT_IN_TXN, format!("Operation not permitted in transaction :: caused by :: Aggregation stage {} cannot run within a multi-document transaction.", String::from_utf8_lossy(s.key)));
+                return err(OPERATION_NOT_SUPPORTED_IN_TRANSACTION, format!("Operation not permitted in transaction :: caused by :: Aggregation stage {} cannot run within a multi-document transaction.", String::from_utf8_lossy(s.key)));
             }
             b"$collStats" | b"$indexStats" | b"$listCatalog" | b"$unionWith" => {
-                return err(NOT_IN_TXN, format!("Stage not supported inside of a multi-document transaction: {}", String::from_utf8_lossy(s.key)));
+                return err(OPERATION_NOT_SUPPORTED_IN_TRANSACTION, format!("Stage not supported inside of a multi-document transaction: {}", String::from_utf8_lossy(s.key)));
             }
             _ => {}
         }
@@ -606,7 +603,7 @@ pub fn braced(api: &str) -> String {
 /// The checks a statement of a transaction has to pass whatever the state of its session.
 fn allowed(cx: &Cx, start: bool) -> Res<()> {
     let b = cx.body;
-    let no = |m: String| err(NOT_IN_TXN, m);
+    let no = |m: String| err(OPERATION_NOT_SUPPORTED_IN_TRANSACTION, m);
     if matches!(cx.name, "ping" | "hello" | "isMaster" | "ismaster") {
         return no("This command is not supported in transactions".into());
     }
@@ -619,7 +616,7 @@ fn allowed(cx: &Cx, start: bool) -> Res<()> {
         return err(UNAUTHORIZED, format!("{} may only be run against the admin database.", cx.name));
     }
     if !ends {
-        if cx.db == "local" || cx.db == "config" && crate::sharding::mesh::part() != crate::sharding::mesh::Part::Config {
+        if cx.db == "local" || cx.db == "config" && crate::base::cluster_part::part() != crate::base::cluster_part::Part::Config {
             let quote = if cx.db == "local" { "'" } else { "" };
             return no(format!("Cannot run command against the {quote}{}{quote} database in a transaction.", cx.db));
         }
@@ -627,7 +624,7 @@ fn allowed(cx: &Cx, start: bool) -> Res<()> {
             return no(format!("Cannot run command against the '{}.{n}' collection in a transaction.", cx.db));
         }
         if get(b, b"writeConcern").is_some() {
-            return err(72, "writeConcern is not allowed within a multi-statement transaction");
+            return err(INVALID_OPTIONS, "writeConcern is not allowed within a multi-statement transaction");
         }
         if start && cx.name == "killCursors" {
             return no(format!("Cannot run {} as the first operation in a multi-document transaction.", cx.name));
@@ -636,13 +633,13 @@ fn allowed(cx: &Cx, start: bool) -> Res<()> {
     if let Some(l) = opt_str(opt_doc(b, "readConcern"), "level")
         && !matches!(l, "local" | "majority" | "snapshot")
     {
-        return err(72, "The readConcern level must be either 'local' (default), 'majority' or 'snapshot' in order to run in a transaction");
+        return err(INVALID_OPTIONS, "The readConcern level must be either 'local' (default), 'majority' or 'snapshot' in order to run in a transaction");
     }
     if start && ends {
         return no(format!("Cannot start a transaction with {}", if cx.name == "commitTransaction" { "a commit" } else { "an abort" }));
     }
     if !start && get(b, b"readConcern").is_some_and(|r| r.t == DOC && !is_empty(r.v)) {
-        return err(72, "Only the first command in a transaction may specify a readConcern");
+        return err(INVALID_OPTIONS, "Only the first command in a transaction may specify a readConcern");
     }
     Ok(())
 }
@@ -652,7 +649,7 @@ fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<St
         let writes = matches!(s.kind, Kind::Writes(_) | Kind::None);
         let what = if writes { "retryable write" } else { "transaction" };
         return err(
-            225,
+            TRANSACTION_TOO_OLD,
             if txn {
                 format!(
                     "Cannot start transaction with {{ txnNumber: {num} }} on session {} because a newer {what} with txnNumberAndRetryCounter {{ txnNumber: {}, txnRetryCounter: {} }} has already started on this session.",
@@ -676,7 +673,7 @@ fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<St
     if let Some((snap, level)) = start {
         makes(cx, &level)?;
         if num == s.num {
-            return err(117, "Only servers in a sharded cluster can start a new transaction at the active transaction number");
+            return err(CONFLICTING_OPERATION_IN_PROGRESS, "Only servers in a sharded cluster can start a new transaction at the active transaction number");
         }
         let was = (s.num, matches!(s.kind, Kind::None));
         if let Some(o) = s.take_open() {
@@ -690,11 +687,11 @@ fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<St
     }
     if txn {
         if num > s.num || matches!(s.kind, Kind::None | Kind::Writes(_)) {
-            return err(NO_TXN, format!("Given transaction number {num} on session {} using txnRetryCounter 0 does not match any in-progress transactions. The active transaction number is {}", session_name(&k), s.num));
+            return err(NO_SUCH_TRANSACTION, format!("Given transaction number {num} on session {} using txnRetryCounter 0 does not match any in-progress transactions. The active transaction number is {}", session_name(&k), s.num));
         }
         match &s.kind {
             Kind::Open(o) if cx.api() != o.api => {
-                return err(347, format!("API parameter mismatch: {} used params {}, the transaction's first command used {}", cx.name, braced(&cx.api()), braced(&o.api)));
+                return err(API_MISMATCH_ERROR, format!("API parameter mismatch: {} used params {}, the transaction's first command used {}", cx.name, braced(&cx.api()), braced(&o.api)));
             }
             Kind::Open(o) => {
                 if let Err(e) = makes(cx, &o.level) {
@@ -706,8 +703,8 @@ fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<St
                 cx.run.view = Some(o.view.clone());
             }
             Kind::Committed(_) if cx.name == "commitTransaction" => {}
-            Kind::Committed(_) => return err(256, format!("Transaction with {{ txnNumber: {num} }} has been committed.")),
-            _ => return err(NO_TXN, format!("Transaction with {{ txnNumber: {num} }} has been aborted.")),
+            Kind::Committed(_) => return err(TRANSACTION_COMMITTED, format!("Transaction with {{ txnNumber: {num} }} has been committed.")),
+            _ => return err(NO_SUCH_TRANSACTION, format!("Transaction with {{ txnNumber: {num} }} has been aborted.")),
         }
         let kind = std::mem::take(&mut s.kind);
         return Ok(held(&mut s, kind, None));
@@ -724,21 +721,21 @@ fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<St
         Kind::None => Ok(held(&mut s, Kind::Writes(Stmts::default()), None)),
         k => {
             s.kind = k;
-            err(217, "Cannot retry a retryable write that has been converted into a transaction")
+            err(INCOMPLETE_TRANSACTION_HISTORY, "Cannot retry a retryable write that has been converted into a transaction")
         }
     }
 }
 /// May this command run in a transaction that reads at this level? Collections are made as they are now.
 fn makes(cx: &Cx, level: &str) -> Res<()> {
     if matches!(cx.name, "create" | "createIndexes") && matches!(level, "majority" | "snapshot") {
-        return err(72, format!("Command {} does not support this transaction's {{ readConcern: {{ level: \"{level}\", provenance: \"clientSupplied\" }} }} :: caused by :: read concern not supported", cx.name));
+        return err(INVALID_OPTIONS, format!("Command {} does not support this transaction's {{ readConcern: {{ level: \"{level}\", provenance: \"clientSupplied\" }} }} :: caused by :: read concern not supported", cx.name));
     }
     Ok(())
 }
 /// A session as errors name it: its id, and a hash of its user.
 fn session_name(k: &Key) -> String {
     let h = hex(&k[..16]);
-    format!("{}-{}-{}-{}-{} - {} -  - ", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..], crate::commands::auth::base64(&k[16..]))
+    format!("{}-{}-{}-{}-{} - {} -  - ", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..], crate::base::base64::base64(&k[16..]))
 }
 /// What a new transaction will read, and how it calls that.
 fn at_start(cx: &mut Cx) -> Res<(Snap, String)> {
@@ -756,7 +753,7 @@ pub fn snapshot(cx: &Cx, at: Option<u64>) -> Res<Snap> {
     let Some(snap) = db.log.snapshot(at) else {
         // so that the next one finds it
         db.window.follow(&db.log, &db.dir);
-        return err(SNAPSHOT_GONE, "Read timestamp is older than the oldest available timestamp.");
+        return err(SNAPSHOT_TOO_OLD, "Read timestamp is older than the oldest available timestamp.");
     };
     db.sessions.promises.decided(db, snap.ts)?;
     Ok(snap)
@@ -781,7 +778,7 @@ pub fn reach(srv: &crate::commands::cmd::Server, t: u64, what: &str) -> Res<()> 
     }
     if t > log.clock() {
         let show = |t: u64| format!("{{ ts: Timestamp({}, {}) }}", t >> 32, t as u32);
-        return err(72, format!("readConcern {what} value must not be greater than the current clusterTime. Requested clusterTime: {}; current clusterTime: {}", show(t), show(log.clock())));
+        return err(INVALID_OPTIONS, format!("readConcern {what} value must not be greater than the current clusterTime. Requested clusterTime: {}; current clusterTime: {}", show(t), show(log.clock())));
     }
     log.put(NOTE, 0, 0, &oplog::notice("noop write for a read at a later cluster time")).map(|_| ())
 }
@@ -811,15 +808,28 @@ pub fn leave(mut h: Held, name: &str, failed: Option<i32>, moved: bool) {
 }
 /// The label that tells a driver to run the whole transaction again.
 pub fn transient(code: i32) -> bool {
-    matches!(code, CONFLICT | NO_TXN | 24 | 246 | 267 | 272 | SNAPSHOT_GONE | 13388 | 150) || retriable(code) && code != 358
+    matches!(code, WRITE_CONFLICT | NO_SUCH_TRANSACTION | LOCK_TIMEOUT | SNAPSHOT_UNAVAILABLE | PREPARED_TRANSACTION_IN_PROGRESS | MIGRATION_CONFLICT | SNAPSHOT_TOO_OLD | STALE_CONFIG | STALE_EPOCH) || retriable(code) && code != INTERNAL_TRANSACTION_NOT_SUPPORTED
 }
 /// Errors of a moment, after which the same may well succeed.
 pub fn retriable(code: i32) -> bool {
-    matches!(code, 6 | 7 | 89 | 91 | 134 | 189 | 262 | 317 | 358 | 384 | 402 | 406 | 407 | 412 | 453 | 462 | 471 | 485 | 488 | 506 | 512 | 521 | 9001 | NOT_PRIMARY | 11600 | 11602 | 13435 | 13436 | 50915 | 91331 | 10045600)
+    matches!(
+        code,
+        HOST_UNREACHABLE | HOST_NOT_FOUND | NETWORK_TIMEOUT | SHUTDOWN_IN_PROGRESS | READ_CONCERN_MAJORITY_NOT_AVAILABLE_YET | STEPPED_DOWN | EXCEEDED_TIME_LIMIT
+            | CONNECTION_POOL_EXPIRED | INTERNAL_TRANSACTION_NOT_SUPPORTED | CONNECTION_ERROR | RESOURCE_EXHAUSTED
+            | MIGRATION_BLOCKING_OPERATION_COORDINATOR_CLEANING_UP | POOLED_CONNECTION_ACQUISITION_EXCEEDED_TIME_LIMIT | UPDATES_STILL_PENDING
+            | INTERRUPTED_DUE_TO_RESHARDING_CRITICAL_SECTION | INGRESS_REQUEST_RATE_LIMIT_EXCEEDED | INTERRUPTED_DUE_TO_ADD_SHARD
+            | INTERRUPTED_DUE_TO_TIMESERIES_UPGRADE_DOWNGRADE | PRIMARY_ONLY_SERVICE_INITIALIZING | NODE_IN_STEP_DOWN_PERIOD | 512 | QUERY_MEMORY_LIMIT_EXCEEDED
+            | SOCKET_EXCEPTION | NOT_PRIMARY | INTERRUPTED_AT_SHUTDOWN | INTERRUPTED_DUE_TO_REPL_STATE_CHANGE | NOT_PRIMARY_NO_SECONDARY_OK | NOT_READY
+            | BACKUP_CURSOR_OPEN_CONFLICT_WITH_CHECKPOINT | RETRIABLE_REMOTE_COMMAND_FAILURE | INTERRUPTED_DUE_TO_FCV_CHANGE
+    )
 }
 /// The server had too much to do.
 pub fn overloaded(code: i32) -> bool {
-    matches!(code, 433 | 449 | 450 | 462 | 473 | 489 | 512 | 521 | 530)
+    matches!(
+        code,
+        ADMISSION_QUEUE_OVERFLOW | RATE_LIMIT_EXCEEDED | POOLED_CONNECTION_ACQUISITION_REJECTED | INGRESS_REQUEST_RATE_LIMIT_EXCEEDED
+            | INTERRUPTED_DUE_TO_OVERLOAD | SEARCH_REQUEST_REJECTED_DUE_TO_OVERLOAD | 512 | QUERY_MEMORY_LIMIT_EXCEEDED | SEARCH_REQUEST_CANCELED_DUE_TO_OVERLOAD
+    )
 }
 
 /// commitTransaction. Returns the optime to wait for.
@@ -827,7 +837,7 @@ pub fn commit(h: &mut Held) -> Res<u64> {
     let o = match &h.kind {
         Kind::Committed(ts) => return Ok(*ts), // asked twice
         Kind::Open(o) => o,
-        _ => return err(NO_TXN, "Transaction has been aborted."),
+        _ => return err(NO_SUCH_TRANSACTION, "Transaction has been aborted."),
     };
     let c = o.view.txn.as_ref().unwrap();
     match c.commit(&h.db, o.view.snap.ts, &h.part, None) {
@@ -851,7 +861,7 @@ pub fn rollback(h: &mut Held) -> Res<()> {
         Kind::Open(o) => abort(&h.db, &o),
         k => {
             h.kind = k;
-            return err(NO_TXN, "Transaction has been aborted.");
+            return err(NO_SUCH_TRANSACTION, "Transaction has been aborted.");
         }
     }
     Ok(())

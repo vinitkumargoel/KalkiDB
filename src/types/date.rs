@@ -1,4 +1,5 @@
 //! Calendar arithmetic with dates, in time zones.
+use crate::base::clock::{ERAS, civil};
 use crate::base::err::*;
 use crate::types::zone::Zone;
 
@@ -14,21 +15,6 @@ pub fn days(y: i64, m: i64, d: i64) -> i64 {
     let day = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
     (y * 365 + y / 4 - y / 100 + y / 400) as i64 + day - 719_468 - 146_097 * ERAS
 }
-/// Year, month and day of a number of days since 1970-01-01.
-#[inline]
-pub fn civil(days: i64) -> (i64, i64, i64) {
-    let z = (days + 719_468 + 146_097 * ERAS) as u64;
-    let era = z / 146_097;
-    let doe = (z % 146_097) as u32;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    ((era * 400) as i64 + yoe as i64 - 400 * ERAS + (m <= 2) as i64, m as i64, (doy - (153 * mp + 2) / 5 + 1) as i64)
-}
-/// Any date there is lies less than so many times 400 years from 1970.
-const ERAS: i64 = 10_000_000;
-
 /// The time on a clock and its day. What the calendar says about the day is worked out when it is asked for.
 #[derive(Clone, Copy)]
 pub struct Local {
@@ -164,7 +150,7 @@ pub fn add(ms: i64, unit: Unit, n: i64, z: &Zone) -> Res<i64> {
     unit.limit(n)?;
     let new = match unit.fixed() {
         Some(1) => match ms.checked_add(n) {
-            None => return err(159, format!("Overflow while adding {n}ms to {}ms", ms.wrapping_add(n))),
+            None => return err(DURATION_OVERFLOW, format!("Overflow while adding {n}ms to {}ms", ms.wrapping_add(n))),
             new => new,
         },
         Some(size) => ms.div_euclid(1000).checked_add(n * (size / 1000)).and_then(|s| s.checked_mul(1000)?.checked_add(ms.rem_euclid(1000))),

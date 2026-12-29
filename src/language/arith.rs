@@ -70,7 +70,7 @@ fn later(date: i64, by: &El, back: bool) -> Res<V<'static>> {
     };
     match ms.and_then(|ms| if back { date.checked_sub(ms) } else { date.checked_add(ms) }) {
         Some(d) => Ok(V::date(d)),
-        None => err(15, "date overflow"),
+        None => err(OVERFLOW, "date overflow"),
     }
 }
 
@@ -97,7 +97,7 @@ fn subtract<'a>(_: &Call, a: &mut [V<'a>]) -> Res<V<'a>> {
         _ if x.is_nullish() || y.is_nullish() => V::null(),
         (DATE, DATE) => match x.millis().checked_sub(y.millis()) {
             Some(d) => V::i64(d),
-            None => return err(15, "date overflow"),
+            None => return err(OVERFLOW, "date overflow"),
         },
         (DATE, _) if y.is_num() => later(x.millis(), &y, true)?,
         _ => return err(TYPE, format!("can't $subtract {} from {}", type_name(y.t), if x.t == DATE { "Date" } else { type_name(x.t) })),

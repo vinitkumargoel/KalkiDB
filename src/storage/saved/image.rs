@@ -308,7 +308,7 @@ impl Db {
         o.raw(&[0; HEAD])?;
         let mut b = vec![];
         // It gets this as the time of its last change, so that it tells of one, too. (Whole seconds, which every file system can keep.)
-        let time = crate::engine::exec::now_ms() as u64 / 1000;
+        let time = crate::base::clock::now_ms() as u64 / 1000;
         for x in [SOURCE.parse::<u64>().unwrap(), rounding(), time].iter().chain(hash_key(None)) {
             b.extend_from_slice(&x.to_le_bytes());
         }

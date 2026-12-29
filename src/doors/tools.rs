@@ -5,7 +5,7 @@ use crate::doors::agents::{Agent, ask, overlap};
 use crate::types::bson::*;
 use crate::commands::cmd::{Server, Session};
 use crate::base::err::*;
-use crate::storage::oplog::doc;
+use crate::types::bson::doc;
 use crate::{doors::changes, language::ejson, types::json_text, commands::recent, base::work};
 
 /// A collection with more documents than this is not read from one end to the other, unless the agent may do that.
@@ -634,7 +634,7 @@ impl Fields {
 }
 fn describe(c: &mut Call) -> Res<String> {
     let (db, coll, hide) = c.collection()?;
-    let Some(found) = c.srv.db.any(&format!("{db}.{coll}"))? else { return err(26, format!("There is no collection {db}.{coll}")) };
+    let Some(found) = c.srv.db.any(&format!("{db}.{coll}"))? else { return err(NS_NOT_FOUND, format!("There is no collection {db}.{coll}")) };
     let view = found.is_view();
     drop(found);
     let seen = |path: &str| !hide.iter().any(|h| overlap(h, path));

@@ -36,7 +36,7 @@
 //! file back over each full chunk. Writing through the map instead would cost a page fault per page and an interrupt to
 //! every core whenever the kernel writes a page back.
 use crate::types::bson::{hash_bytes, rd32, rd64};
-use crate::base::err::{Res, err};
+use crate::base::err::{Res, err, FILE_STREAM_FAILED, INTERNAL_ERROR};
 use crate::base::fail;
 use crate::base::lock::Mutex;
 use crate::base::sys::{self, FileExt, names, private};
@@ -271,7 +271,7 @@ impl Tail {
     /// The stamp for the next record, or the first of n that will follow each other.
     fn next(&mut self, n: u32) -> Res<Stamp> {
         let Some(term) = self.writing else { return err(crate::base::err::NOT_PRIMARY, "not primary") };
-        let now = crate::engine::exec::now_ms();
+        let now = crate::base::clock::now_ms();
         let ts = ((now / 1000) as u64).wrapping_shl(32).max(self.last.ts.max(self.clock)) + 1;
         self.clock = ts + n as u64 - 1;
         Ok(Stamp { ts, wall: now.max(self.last.wall), term, flags: 0 })
@@ -554,9 +554,6 @@ fn note_end(file: &File, end: u64) -> io::Result<()> {
 fn copy_start(mut from: &File, mut to: &File, len: u64) -> io::Result<()> {
     from.rewind()?; // on Windows, reading at a place has moved it
     if io::copy(&mut from.take(len), &mut to)? == len { Ok(()) } else { Err(io::ErrorKind::UnexpectedEof.into()) }
-}
-fn check(r: i32) -> io::Result<()> {
-    if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 /// How far the log in a directory had got, and the sequence numbers of the segments there must be. None: there is no such file.
 fn read_list(dir: &std::path::Path) -> io::Result<Option<((u64, u64), Vec<u64>)>> {
@@ -989,12 +986,12 @@ impl Log {
             return err(crate::base::err::NOT_PRIMARY, "this member writes its own records now");
         }
         if s.ts < t.last.ts || s.ts == t.last.ts && !inside {
-            return err(1, "a record from another member is older than what is here");
+            return err(INTERNAL_ERROR, "a record from another member is older than what is here");
         }
         Ok(())
     }
     fn copy_to(&self, t: &mut Tail, r: &Rec, inside: bool) -> Res<Place> {
-        let Some(stamp) = r.stamp() else { return err(1, "a record from another member has no optime") };
+        let Some(stamp) = r.stamp() else { return err(INTERNAL_ERROR, "a record from another member has no optime") };
         self.follows(t, &stamp, inside)?;
         let new = New { hashed: None, kind: r.kind | if r.part { PART } else { 0 }, coll: r.coll, rid: r.rid, data: r.data, op: Some((r.extras(), stamp)) };
         let sum = new.sum();
@@ -1118,7 +1115,7 @@ impl Log {
     pub fn begin_after(&self, s: Stamp) -> Res<()> {
         let mut t = self.tail.lock().unwrap();
         if t.seq != 0 {
-            return err(1, "the log is not empty");
+            return err(INTERNAL_ERROR, "the log is not empty");
         }
         (t.last, t.since, t.clock, t.pushed_ts) = (s, s.ts, t.clock.max(s.ts), s.ts);
         self.ts.store(s.ts, Release);
@@ -1577,11 +1574,11 @@ impl Log {
     /// one that has it stays, without taking any more writes, so that everything can be read out of it.
     fn deleted(&self) {
         let dir = self.dir.display();
-        if crate::commands::server::is_inside() || !self.alone.load(Relaxed) {
+        if crate::base::report::is_inside() || !self.alone.load(Relaxed) {
             return fail::leave(format_args!("the data files in {dir} have been deleted. Nothing written from now on would last"));
         }
         if !self.gone.swap(true, SeqCst) {
-            crate::commands::server::say('E', "STORAGE", &format!("the data files in {dir} have been deleted. Do not stop this server: it still has all data until then. Save it with mongodump. Writes are refused from now on"));
+            crate::base::report::say('E', "STORAGE", &format!("the data files in {dir} have been deleted. Do not stop this server: it still has all data until then. Save it with mongodump. Writes are refused from now on"));
         }
     }
     /// Have the files been deleted? Then no write gets on disk any more.
@@ -1591,7 +1588,7 @@ impl Log {
     }
     pub fn lost(&self) -> crate::base::err::Err {
         let msg = format!("the data files in {} have been deleted, so nothing can be written any more. The data can still be read: save it with mongodump before the server is stopped", self.dir.display());
-        crate::base::err::fault(fail::FAILED, msg)
+        crate::base::err::fault(FILE_STREAM_FAILED, msg)
     }
     /// Puts the log as it is now into another directory of the same file system, without holding up writes: links to the full
     /// segments, which no longer change, and a copy of the newest one up to the last record on disk. `catalog` adds the catalog

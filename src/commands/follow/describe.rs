@@ -1,16 +1,17 @@
 //! Builds the events of a change stream: their head, what an update changed, and the splitting of one too large.
+use crate::types::bson::doc;
 use super::*;
 
 /// Cuts an event that is too large for one document between its fields, leaving out the first parts.
 pub fn split(event: &[u8], skip: u32) -> Res<Vec<Vec<u8>>> {
-    let Some(token) = Token::of(event) else { return err(280, "the event has no resume token") };
+    let Some(token) = Token::of(event) else { return err(CHANGE_STREAM_FATAL_ERROR, "the event has no resume token") };
     let mut parts: Vec<Vec<El>> = vec![vec![]];
     let mut size = 0;
     let mut all: Vec<El> = iter(event).filter(|e| e.key != b"_id").collect();
     all.sort_by_key(|e| (e.key.len() + e.v.len(), e.key)); // small fields first, as MongoDB does
     for e in all {
         let n = e.key.len() + e.v.len() + 2;
-        if size + n > crate::storage::store::MAX_DOC - 512 && !parts.last().unwrap().is_empty() {
+        if size + n > crate::types::bson::MAX_DOC - 512 && !parts.last().unwrap().is_empty() {
             parts.push(vec![]);
             size = 0;
         }
@@ -19,7 +20,7 @@ pub fn split(event: &[u8], skip: u32) -> Res<Vec<Vec<u8>>> {
     }
     let of = parts.len();
     let make = |(i, p): (usize, &Vec<El>)| {
-        oplog::doc(|o| {
+        doc(|o| {
             Token { fragment: i as u32 + 1, ..token }.put("_id", o);
             let d = o.begin_el(DOC, b"splitEvent");
             o.i32("fragment", i as i32 + 1);
@@ -31,7 +32,7 @@ pub fn split(event: &[u8], skip: u32) -> Res<Vec<Vec<u8>>> {
     Ok(parts.iter().enumerate().skip(skip as usize).map(make).collect())
 }
 pub(super) fn no_image<T>(field: &str, what: &str, ns: &str, id: &El) -> Res<T> {
-    err(47, format!("Change stream was configured to require a {what} for all update, delete and replace events ({field}), but the {what} was not found for event on {ns} with _id {}", crate::language::expr::json(id)))
+    err(NO_MATCHING_DOCUMENT, format!("Change stream was configured to require a {what} for all update, delete and replace events ({field}), but the {what} was not found for event on {ns} with _id {}", crate::types::show::json(id)))
 }
 pub(super) fn o_session(o: &mut Vec<u8>, s: &SessionPart) {
     let mut x = vec![];

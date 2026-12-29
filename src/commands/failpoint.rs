@@ -3,7 +3,7 @@
 use crate::types::bson::*;
 use crate::commands::cmd::{Cx, Need, Spec};
 use crate::base::err::*;
-use crate::language::expr::random_u64;
+use crate::base::chance::random_u64;
 use crate::commands::params;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering::*};
@@ -52,7 +52,7 @@ static SET: AtomicU32 = AtomicU32::new(0);
 /// See embed::renew.
 #[cfg(feature = "embed")]
 pub fn forked() {
-    POINTS.iter().for_each(|p| crate::embedded::embed::renew(p, Point { name: "", mode: Mode::Off, data: vec![], met: 0 }));
+    POINTS.iter().for_each(|p| crate::base::fork::renew(p, Point { name: "", mode: Mode::Off, data: vec![], met: 0 }));
 }
 
 /// Is any point set? Otherwise there is nothing else to ask here.
@@ -126,8 +126,8 @@ fn configure(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(UNAUTHORIZED, "configureFailPoint may only be run against the admin database.");
     }
     let name = cx.arg.as_str().unwrap_or("");
-    let Some(i) = POINTS.iter().position(|p| p.lock().unwrap().name == name) else { return err(266, format!("{name} not found")) };
-    let Some(m) = get(cx.body, b"mode") else { return err(20, "When setting a failpoint, you must supply a 'mode'") };
+    let Some(i) = POINTS.iter().position(|p| p.lock().unwrap().name == name) else { return err(FAIL_POINT_SET_FAILED, format!("{name} not found")) };
+    let Some(m) = get(cx.body, b"mode") else { return err(ILLEGAL_OPERATION, "When setting a failpoint, you must supply a 'mode'") };
     let mode = mode(&m)?;
     let data = match get(cx.body, b"data") {
         Some(d) if d.t != DOC => return err(TYPE, "the 'data' option must be a JSON object"),
@@ -184,7 +184,7 @@ pub fn command(cx: &mut Cx) -> Res<()> {
     if opt_bool(&d, "blockConnection", false) {
         let ms = opt_int(&d, "blockTimeMS", 0);
         if ms < 0 {
-            return err(72, "'blockTimeMS' must be non-negative");
+            return err(INVALID_OPTIONS, "'blockTimeMS' must be non-negative");
         }
         std::thread::sleep(Duration::from_millis(ms as u64));
         crate::base::work::check()?;
@@ -194,7 +194,7 @@ pub fn command(cx: &mut Cx) -> Res<()> {
     }
     if opt_bool(&d, "closeConnection", false) {
         cx.fault.close = true;
-        return err(9001, "the connection is closed on demand");
+        return err(SOCKET_EXCEPTION, "the connection is closed on demand");
     }
     let Some(code) = get(&d, b"errorCode").and_then(|c| c.as_i64()).filter(|c| *c != 0) else { return Ok(()) };
     let mut e = Err { code: code as i32, msg: opt_str(&d, "errorMsg").unwrap_or("Failing command via 'failCommand' failpoint").into(), extra: vec![] };
@@ -270,7 +270,7 @@ pub fn cut<'a>(seqs: &[(&'a str, &'a [u8])], n: usize) -> Vec<(&'a str, &'a [u8]
 pub fn parameter(name: &str) -> Option<Vec<u8>> {
     let name = name.strip_prefix("failpoint.")?;
     let p = POINTS.iter().map(|p| p.lock().unwrap()).find(|p| p.name == name)?;
-    Some(crate::storage::oplog::doc(|o| {
+    Some(crate::types::bson::doc(|o| {
         o.i32("mode", match p.mode { Mode::Off => 0, Mode::Always => 1, Mode::Chance(_) => 2, Mode::Times(_) => 3, Mode::Skip(_) => 4 });
         o.doc("data", if p.data.is_empty() { EMPTY } else { &p.data });
         o.i64("timesEntered", p.met);

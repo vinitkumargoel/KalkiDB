@@ -50,10 +50,10 @@ fn number(cmd: &str, field: &str, e: &El) -> Res<i64> {
     err(TYPE, format!("BSON field '{cmd}.{field}' is the wrong type '{}', expected types '[long, int, decimal, double]'", type_name(e.t)))
 }
 fn json(d: &[u8]) -> String {
-    crate::language::expr::json(&El { t: DOC, key: b"", v: d })
+    crate::types::show::json(&El { t: DOC, key: b"", v: d })
 }
 pub fn invalid<T>(m: impl Into<String>) -> Res<T> {
-    err(72, m)
+    err(INVALID_OPTIONS, m)
 }
 
 /// A condition every document has to meet.
@@ -145,7 +145,7 @@ impl Series {
         }
         let Some(time) = time else { return missing("create.timeseries.timeField") };
         if time.is_empty() && meta.is_some() {
-            return err(67, "Failed to create timeseries collection :: caused by :: Index keys cannot contain an empty field.");
+            return err(CANNOT_CREATE_INDEX, "Failed to create timeseries collection :: caused by :: Index keys cannot contain an empty field.");
         }
         if [Some(&time), meta.as_ref()].into_iter().flatten().any(|f| f.starts_with('$')) {
             return bad("The 'timeField' or 'metaField' cannot start with '$'");
@@ -186,7 +186,7 @@ impl Series {
     }
     /// The last time that expires now. MongoDB deletes whole buckets, and each only when the last time it could hold has expired.
     pub fn due(&self, secs: i64) -> i64 {
-        let end = crate::engine::exec::now_ms() / 1000 - secs - self.span;
+        let end = crate::base::clock::now_ms() / 1000 - secs - self.span;
         let round = match self.granularity {
             Some("seconds") => 60,
             Some("minutes") => 3600,
@@ -363,7 +363,7 @@ pub fn images(cmd: &str, e: &El, ns: &str) -> Res<bool> {
     get(d, b"enabled").filter(|x| x.t != NULL).map_or_else(|| missing(&format!("{at}.enabled")), |x| {
         let db = ns.split('.').next().unwrap_or(ns);
         if x.truthy() && crate::storage::store::internal_db(db) {
-            return err(72, format!("changeStreamPreAndPostImages collection option is not supported on the {db} database"));
+            return err(INVALID_OPTIONS, format!("changeStreamPreAndPostImages collection option is not supported on the {db} database"));
         }
         Ok(x.truthy())
     })
@@ -383,13 +383,13 @@ pub fn view_on(cmd: &str, e: &El) -> Res<String> {
 /// The name of the collection that a view shows.
 fn shown(on: &str) -> Res<String> {
     if on.contains('\0') {
-        return err(73, "namespaces cannot have embedded null characters");
+        return err(INVALID_NAMESPACE, "namespaces cannot have embedded null characters");
     }
     if on.contains('$') {
-        return err(73, format!("invalid name for 'viewOn': {on}"));
+        return err(INVALID_NAMESPACE, format!("invalid name for 'viewOn': {on}"));
     }
     if on.starts_with('.') {
-        return err(73, format!("Collection names cannot start with '.': {on}"));
+        return err(INVALID_NAMESPACE, format!("Collection names cannot start with '.': {on}"));
     }
     Ok(on.into())
 }
@@ -407,12 +407,12 @@ pub fn pipeline(cmd: &str, e: &El, ns: &str) -> Res<Vec<u8>> {
             if matches!(x.key, b"$out" | b"$merge") {
                 let k = String::from_utf8_lossy(x.key);
                 return err(
-                    167,
+                    OPTION_NOT_SUPPORTED_ON_VIEW,
                     format!("Invalid pipeline for view {ns} :: caused by :: The aggregation stage {k} in location {i} of the pipeline cannot be used in the view definition of {ns} because it writes to disk"),
                 );
             }
             if x.key == b"$changeStream" && crate::replication::repl::in_a_set() {
-                return err(167, format!("Invalid pipeline for view {ns} :: caused by :: $changeStream cannot be used in a view definition"));
+                return err(OPTION_NOT_SUPPORTED_ON_VIEW, format!("Invalid pipeline for view {ns} :: caused by :: $changeStream cannot be used in a view definition"));
             }
         }
         Ok(())
@@ -470,7 +470,7 @@ fn settings(s: &str) -> Res<()> {
                 }
                 // dumps of other servers say how they were compressed: that is taken and changes nothing
                 if name == "type" && value != "file" || name == "block_compressor" && !["", "none", "snappy", "zlib", "zstd"].contains(&value.trim_matches('"')) {
-                    return err(20, format!("Configuration of the WiredTiger '{name}' option is not supported."));
+                    return err(ILLEGAL_OPERATION, format!("Configuration of the WiredTiger '{name}' option is not supported."));
                 }
                 from = i + 1;
             }
@@ -502,23 +502,23 @@ fn id_index(d: &[u8], rule: Rule) -> Res<()> {
         }
     }
     if let Some(v) = get(d, b"v").filter(|v| v.as_i64().is_none_or(|n| i32::try_from(n).is_err())) {
-        return bad(format!("Index version must be representable as a 32-bit integer, but got {}", crate::language::expr::json(&v)));
+        return bad(format!("Index version must be representable as a 32-bit integer, but got {}", crate::types::show::json(&v)));
     }
     let key = opt_doc(d, "key");
     if is_empty(key) {
-        return err(67, "Index keys cannot be empty.");
+        return err(CANNOT_CREATE_INDEX, "Index keys cannot be empty.");
     }
     if opt_str(d, "name") == Some("") {
-        return err(67, format!("Error in specification {} :: caused by :: index name cannot be empty", json(d)));
+        return err(CANNOT_CREATE_INDEX, format!("Error in specification {} :: caused by :: index name cannot be empty", json(d)));
     }
     crate::storage::spec::fields(d, key).map_err(|e| Err { msg: e.msg.rsplit(" :: caused by :: ").next().unwrap_or("").into(), ..e })?;
     if let Some(v) = get(d, b"v").filter(|v| !matches!(v.as_i64(), Some(1 | 2))) {
-        return err(67, format!("Invalid index specification {}; cannot create an index with v={}", json(d), crate::language::expr::json(&v)));
+        return err(CANNOT_CREATE_INDEX, format!("Invalid index specification {}; cannot create an index with v={}", json(d), crate::types::show::json(&v)));
     }
     if let Some(x) = iter(d).find(|x| !known(x.key)) {
         let own = matches!(x.key, b"unique" | b"sparse" | b"expireAfterSeconds" | b"partialFilterExpression" | b"hidden" | b"background" | b"prepareUnique" | b"storageEngine" | b"weights" | b"wildcardProjection");
         let (what, shown) = if own { ("_id index", crate::storage::spec::with_version(d)) } else { ("index", json(d)) };
-        return err(197, format!("The field '{}' is not valid for an {what} specification. Specification: {shown}", String::from_utf8_lossy(x.key)));
+        return err(INVALID_INDEX_SPECIFICATION_OPTION, format!("The field '{}' is not valid for an {what} specification. Specification: {shown}", String::from_utf8_lossy(x.key)));
     }
     if !(El { t: DOC, key: b"", v: &crate::storage::store::id_key() }).same(&El { t: DOC, key: b"", v: key }) {
         return bad(format!("The field 'key' for an _id index must be {{_id: 1}}, but got {}", json(key)));
@@ -587,7 +587,7 @@ pub fn no_check(ns: &str, uuid: Option<&[u8; 16]>) -> Res<()> {
 }
 /// Documents that expire by a date cannot be kept for longer than dates go back.
 pub fn recent(n: i64) -> Res<()> {
-    let now = crate::engine::exec::now_ms() / 1000;
+    let now = crate::base::clock::now_ms() / 1000;
     if n > now && n <= i32::MAX as i64 {
         return invalid(format!("TTL index 'expireAfterSeconds' option cannot exceed time since last epoch ({now}s) found {n}"));
     }
@@ -759,7 +759,7 @@ impl Options {
         }
         let lax = matches!(self.level, Some(Level::Moderate)) || !matches!(self.action, None | Some(Action::Error));
         if lax && self.check.as_ref().is_some_and(|c| iter(&c.doc).any(|e| e.key == b"$jsonSchema" && asks(e.v, false))) {
-            return err(224, "Encryption-related validator keywords are not allowed in this context");
+            return err(QUERY_FEATURE_NOT_ALLOWED, "Encryption-related validator keywords are not allowed in this context");
         }
         Ok(())
     }
@@ -849,8 +849,8 @@ impl Options {
         }
         let action = self.action.unwrap_or(Action::Error);
         if action != Action::Error {
-            let id = get(doc, b"_id").map_or(String::new(), |i| crate::language::expr::json(&i));
-            crate::commands::server::tell_apart(&format!("{ns}: a document would fail validation"), &format!(": _id {id}"));
+            let id = get(doc, b"_id").map_or(String::new(), |i| crate::types::show::json(&i));
+            crate::base::report::tell_apart(&format!("{ns}: a document would fail validation"), &format!(": _id {id}"));
         }
         if action == Action::Warn {
             return Ok(());
@@ -862,7 +862,7 @@ impl Options {
         }
         extra.doc("details", &crate::language::schema::details(&c.doc, doc));
         extra.end(d);
-        Err(Err { code: 121, msg: "Document failed validation".into(), extra })
+        Err(Err { code: DOCUMENT_VALIDATION_FAILURE, msg: "Document failed validation".into(), extra })
     }
 }
 fn clustered(e: &El) -> Res<String> {
@@ -887,13 +887,13 @@ fn clustered(e: &El) -> Res<String> {
     let Some(key) = key else { return missing("create.clusteredIndex.key") };
     let Some(unique) = unique else { return missing("create.clusteredIndex.unique") };
     if !(El { t: DOC, key: b"", v: key }).same(&El { t: DOC, key: b"", v: &crate::storage::store::id_key() }) {
-        return err(197, "The clusteredIndex option is only supported for key: {_id: 1}");
+        return err(INVALID_INDEX_SPECIFICATION_OPTION, "The clusteredIndex option is only supported for key: {_id: 1}");
     }
     if !unique {
         return err(5979700, "The clusteredIndex option requires unique: true to be specified");
     }
     if name.is_empty() || name.contains('\0') {
-        return err(67, if name.is_empty() { "The clusteredIndex name cannot be empty" } else { "The clusteredIndex name cannot contain NUL bytes" });
+        return err(CANNOT_CREATE_INDEX, if name.is_empty() { "The clusteredIndex name cannot be empty" } else { "The clusteredIndex name cannot contain NUL bytes" });
     }
     if v != 2 {
         return err(5979704, format!("Invalid clusteredIndex specification {{ v: {v}, key: {{ _id: 1 }}, name: \"{name}\", unique: true }}; cannot create a clusteredIndex with v={v}"));

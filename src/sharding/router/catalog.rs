@@ -1,4 +1,5 @@
 //! Commands about collections, indexes and what is known of them.
+use crate::types::show;
 use super::*;
 
 // ---- collections, indexes and what is known of them ----
@@ -8,10 +9,10 @@ impl<'a> R<'a, '_> {
         let b = self.cx.body;
         if let Some(l) = cluster::options(self.cx.name) {
             if self.cx.db != "admin" && self.cx.name != "checkMetadataConsistency" {
-                return err(13, format!("{} may only be run against the admin database.", self.cx.name));
+                return err(UNAUTHORIZED, format!("{} may only be run against the admin database.", self.cx.name));
             }
             if let Some(e) = iter(b).skip(1).find(|e| !cmd::generic(e.key) && !l.iter().any(|x| x.as_bytes() == e.key)) {
-                return err(40415, format!("BSON field '{}.{}' is an unknown field.", self.cx.name, String::from_utf8_lossy(e.key)));
+                return err(IDL_UNKNOWN_FIELD, format!("BSON field '{}.{}' is an unknown field.", self.cx.name, String::from_utf8_lossy(e.key)));
             }
         }
         let body = doc(|o| {
@@ -68,14 +69,14 @@ impl<'a> R<'a, '_> {
                 return err(NS_NOT_FOUND, format!("Database {} doesn't exist", self.cx.db));
             }
             if r.sharded().is_some() && name.contains("apped") {
-                return err(20, "can't convert a sharded collection to a capped one");
+                return err(ILLEGAL_OPERATION, "can't convert a sharded collection to a capped one");
             }
             let at = r.table.as_ref().map_or(r.seat(), |t| t.owners()[0]);
             self.one(at, self.body(&r, &[], |_| ()), true)
         })?;
         if get(&d, b"cursor").is_some_and(|c| c.t == DOC && opt_int(c.v, "id", 0) != 0) {
             // all of it at once is easier than a cursor there
-            return err(1, "the list is too long for one batch");
+            return err(INTERNAL_ERROR, "the list is too long for one batch");
         }
         pass_on(&d, o);
         Ok(())
@@ -122,7 +123,7 @@ impl<'a> R<'a, '_> {
     pub(super) fn drop_database(&mut self) -> Res<()> {
         self.cx.fields(&[(self.cx.name, "n!")])?;
         if matches!(self.cx.db, "admin" | "config") {
-            return err(20, format!("Cannot drop '{}' database", self.cx.db));
+            return err(ILLEGAL_OPERATION, format!("Cannot drop '{}' database", self.cx.db));
         }
         let db = self.cx.db.to_string();
         self.config(|o| o.str("_dropDatabase", &db))?;
@@ -180,7 +181,7 @@ impl<'a> R<'a, '_> {
             let to: Vec<_> = without.iter().map(|s| (*s, body.clone())).collect();
             for (s, d) in without.iter().zip(self.all(&to, false)) {
                 match d.and_then(mesh::good) {
-                    Err(e) if matches!(e.code, NS_NOT_FOUND | 27) => {} // no such index: the change was there before it
+                    Err(e) if matches!(e.code, NS_NOT_FOUND | INDEX_NOT_FOUND) => {} // no such index: the change was there before it
                     d => all.push((s.to_string(), d?)),
                 }
             }
@@ -215,8 +216,8 @@ impl<'a> R<'a, '_> {
             for s in docs {
                 let k = opt_doc(s, "key");
                 if (opt_bool(s, "unique", false) || opt_bool(s, "prepareUnique", false)) && !cluster::prefixes(&t.key.doc, k) {
-                    let j = |d: &[u8]| expr::json(&El { t: DOC, key: b"", v: d });
-                    return err(67, format!("cannot create index with 'unique' or 'prepareUnique' option over {} with shard key pattern {}", j(k), j(&t.key.doc)));
+                    let j = |d: &[u8]| show::json(&El { t: DOC, key: b"", v: d });
+                    return err(CANNOT_CREATE_INDEX, format!("cannot create index with 'unique' or 'prepareUnique' option over {} with shard key pattern {}", j(k), j(&t.key.doc)));
                 }
             }
             Ok(())
@@ -244,7 +245,7 @@ impl<'a> R<'a, '_> {
             let serves = |i: &&Vec<u8>| cluster::serves(i, &t.key.doc);
             let only_id = iter(&t.key.doc).count() == 1 && get(&t.key.doc, b"_id").is_some_and(|e| e.t != STR);
             if which.as_str() != Some("*") && !only_id && all.iter().filter(serves).any(|i| goes(i)) && !all.iter().filter(serves).any(|i| !goes(i)) {
-                return err(370, "Cannot drop the only compatible index for this collection's shard key");
+                return err(CANNOT_DROP_SHARD_KEY_INDEX, "Cannot drop the only compatible index for this collection's shard key");
             }
             Ok(())
         })
@@ -437,7 +438,7 @@ impl<'a> R<'a, '_> {
         let ns = self.cx.arg.as_str().unwrap_or("").to_string();
         self.m.forget(&ns);
         let r = self.route(&ns)?;
-        let Some(t) = &r.table else { return err(118, format!("Collection {ns} is not sharded.")) };
+        let Some(t) = &r.table else { return err(NAMESPACE_NOT_SHARDED, format!("Collection {ns} is not sharded.")) };
         o.raw(TS, b"version", &t.chunks.iter().map(|c| c.at).max().unwrap_or(0).to_le_bytes());
         o.raw(OID, b"versionEpoch", &t.epoch);
         Ok(())

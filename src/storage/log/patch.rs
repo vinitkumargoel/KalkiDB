@@ -280,7 +280,7 @@ impl Log {
     }
     /// copy() for a record that tells only what is new in a document, with a patch that fits what this member has.
     pub fn copy_patch(&self, r: &Rec, patch: &[u8]) -> Res<Place> {
-        let (data, Some(stamp)) = (splice::with_patch(r.data, patch), r.stamp()) else { return err(1, "a record from another member has no optime") };
+        let (data, Some(stamp)) = (splice::with_patch(r.data, patch), r.stamp()) else { return err(INTERNAL_ERROR, "a record from another member has no optime") };
         let new = New { kind: PATCH, coll: r.coll, rid: r.rid, data: &data, op: Some((r.extras(), stamp)), hashed: None };
         let sum = new.sum();
         let mut t = self.tail.lock().unwrap();

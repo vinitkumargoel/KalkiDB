@@ -54,9 +54,7 @@ pub fn apply(d: &mut Vec<u8>, edits: &[Edit]) {
 /// u32 length of all; u32 length of the steps; the steps: {_id: ...}, u32 length of the document before, u32 checksum of the bytes that
 /// are taken out, u32 number of edits, for each u32 position, u32 bytes out, u32 bytes in, then all bytes that come in. Behind the
 /// steps follows a patch (see patch.rs), which is of use only where the record is: other members get the record without it.
-pub struct Steps<'a> {
-    /// {_id: ...}
-    pub id: &'a [u8],
+pub struct Steps {
     len: u32,
     sum: u32,
     pub edits: Vec<Edit>,
@@ -90,8 +88,8 @@ pub fn without_patch(rec: &[u8]) -> &[u8] {
 pub fn id_of(rec: &[u8]) -> &[u8] {
     rec.get(8..12).and_then(|n| rec.get(8..8 + rd32(n) as usize)).filter(|d| d.len() >= 5).unwrap_or(&[5, 0, 0, 0, 0])
 }
-impl<'a> Steps<'a> {
-    pub fn read(rec: &'a [u8]) -> Option<Steps<'a>> {
+impl Steps {
+    pub fn read(rec: &[u8]) -> Option<Steps> {
         let b = without_patch(rec).get(8..)?;
         let (id, b) = b.split_at_checked(b.get(..4).map(rd32)? as usize)?;
         let h = b.get(..12)?;
@@ -107,7 +105,7 @@ impl<'a> Steps<'a> {
             (rest, end) = (more, at + out);
             edits.push(Edit { at, out, new: new.to_vec() });
         }
-        (id.len() >= 5 && rest.is_empty()).then_some(Steps { id, len, sum, edits })
+        (id.len() >= 5 && rest.is_empty()).then_some(Steps { len, sum, edits })
     }
     /// Is this the document that they were made to?
     pub fn fit(&self, doc: &[u8]) -> bool {

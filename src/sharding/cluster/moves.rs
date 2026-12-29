@@ -117,7 +117,7 @@ pub(super) fn drop_collection(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     check_ns(ns)?;
     let boss = Boss::new(cx.srv)?;
     let _one = Hold::new(ns)?;
-    let Some(t) = boss.route(ns)?.table else { return err(STALE, format!("{ns} is not sharded")) };
+    let Some(t) = boss.route(ns)?.table else { return err(STALE_CONFIG, format!("{ns} is not sharded")) };
     let op = boss.begin(ns, t.owners().iter().map(|s| s.to_string()).collect())?;
     let d = decision(&op.id, "drop", ns, "", &t.uuid, &all_shards(&boss)?, &[ns], t.owners()[0]);
     decide(op, &boss, forget(&t, ns), d)
@@ -148,7 +148,7 @@ pub(super) fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     check_ns(from)?;
     check_ns(to)?;
     if from == to {
-        return err(20, "Can't rename a collection to itself");
+        return err(ILLEGAL_OPERATION, "Can't rename a collection to itself");
     }
     let boss = Boss::new(cx.srv)?;
     // always in the same order, so that two of them do not wait for each other
@@ -159,17 +159,17 @@ pub(super) fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if from.split('.').next() != to.split('.').next() {
         let home = |r: &Route| r.home.as_ref().map(|h| h.primary.clone());
         if rf.table.is_some() || rt.table.is_some() || rt.home.is_some() && home(&rf) != home(&rt) {
-            return err(20, "Source and destination collections must be on same shard");
+            return err(ILLEGAL_OPERATION, "Source and destination collections must be on same shard");
         }
     }
     let seat = rf.seat().to_string();
     let Some(have) = listed(&boss, &seat, from)? else { return err(NS_NOT_FOUND, format!("Source collection {from} does not exist")) };
     if opt_str(&have, "type") == Some("view") {
-        return err(166, format!("Namespace {from} is a view, not a collection"));
+        return err(COMMAND_NOT_SUPPORTED_ON_VIEW, format!("Namespace {from} is a view, not a collection"));
     }
     let uuid = listed_uuid(&have);
     if (rt.table.is_some() || rt.home.is_some() && listed(&boss, rt.seat(), to)?.is_some()) && !opt_bool(cx.body, "dropTarget", false) {
-        return err(48, format!("Target collection {to} exists"));
+        return err(NAMESPACE_EXISTS, format!("Target collection {to} exists"));
     }
     let owners = |r: &Route| r.table.as_ref().map_or_else(|| vec![r.seat().to_string()], |t| t.owners().iter().map(|s| s.to_string()).collect());
     let target = boss.begin(to, if rt.home.is_some() { owners(&rt) } else { vec![] })?;
@@ -205,16 +205,16 @@ pub(super) fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 }
 pub(super) fn move_primary(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let Some(name) = cx.arg.as_str() else { return err(TYPE, "movePrimary needs the name of a database") };
-    let Some(to) = opt_str(cx.body, "to") else { return err(40414, "BSON field 'movePrimary.to' is missing but a required field") };
+    let Some(to) = opt_str(cx.body, "to") else { return err(IDL_FAILED_TO_PARSE, "BSON field 'movePrimary.to' is missing but a required field") };
     if internal_db(name) {
-        return err(72, format!("Can't move primary for {name} database"));
+        return err(INVALID_OPTIONS, format!("Can't move primary for {name} database"));
     }
     let boss = Boss::new(cx.srv)?;
     if !boss.shards()?.iter().any(|s| s.0 == to) {
-        return err(70, format!("requested primary shard {to} does not exist :: caused by :: Shard {to} not found"));
+        return err(SHARD_NOT_FOUND, format!("requested primary shard {to} does not exist :: caused by :: Shard {to} not found"));
     }
     let _one = Hold::new(name)?;
-    let Some(db) = boss.one("databases", name)? else { return err(26, format!("Database {name} not found")) };
+    let Some(db) = boss.one("databases", name)? else { return err(NS_NOT_FOUND, format!("Database {name} not found")) };
     let from = opt_str(&db, "primary").unwrap_or("").to_string();
     if from == to {
         return Ok(());
@@ -328,14 +328,14 @@ pub(super) fn bring(op: &Op, boss: &Boss, db: &str, from: &str, to: &str, moved:
         op.stop_writes()?;
         let now = entries(boss, from, db)?;
         if moved.iter().any(|e| !now.contains(e)) {
-            return err(117, format!("a collection of {db} was dropped or changed while the database was copied"));
+            return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("a collection of {db} was dropped or changed while the database was copied"));
         }
         new = now.into_iter().filter(|e| !moved.contains(e)).collect();
         if new.is_empty() {
             break;
         }
         if round == ROUNDS {
-            return err(117, format!("collections kept being made in {db} while it was copied"));
+            return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("collections kept being made in {db} while it was copied"));
         }
     }
     Ok(())
@@ -364,7 +364,7 @@ pub(super) fn leave(op: &Op, boss: &Boss, db: &str, to: &str, moved: &[Entry], v
             o.str("$db", db);
         });
         if let Err(e) = boss.ask(to, &d, left()) {
-            crate::commands::server::say('W', "SHARDING", &format!("removing what was copied of {db}.{coll} from {to}: {}", e.msg));
+            crate::base::report::say('W', "SHARDING", &format!("removing what was copied of {db}.{coll} from {to}: {}", e.msg));
         }
     };
     for v in views {
@@ -452,7 +452,7 @@ pub(super) fn reshard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     for o in ["zones", "presetReshardedChunks", "shardDistribution"] {
         if get(cx.body, o.as_bytes()).is_some() {
-            return err(238, format!("reshardCollection does not support {o}"));
+            return err(NOT_IMPLEMENTED, format!("reshardCollection does not support {o}"));
         }
     }
     let chunks = match get(cx.body, b"numInitialChunks").filter(|e| !e.is_nullish()) {
@@ -470,7 +470,7 @@ pub(super) fn reshard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     let shards = usable(&boss)?;
     if shards.is_empty() {
-        return err(20, "there is no shard to put the collection on: all of them are draining");
+        return err(ILLEGAL_OPERATION, "there is no shard to put the collection on: all of them are draining");
     }
     let seat = t.owners()[0].to_string();
     let ix = indexes(&boss, &seat, ns)?;
@@ -548,17 +548,17 @@ pub(super) fn whole(cx: &mut Cx, to: Option<&str>, sharded: bool) -> Res<()> {
     let boss = Boss::new(cx.srv)?;
     let _locks = (Hold::share(ns)?, Hold::new(ns)?);
     let r = boss.route(ns)?;
-    let Some(home) = &r.home else { return err(26, format!("Database {} not found", ns.split('.').next().unwrap())) };
+    let Some(home) = &r.home else { return err(NS_NOT_FOUND, format!("Database {} not found", ns.split('.').next().unwrap())) };
     if sharded != r.sharded().is_some() {
-        return if sharded { err(118, format!("Namespace must be sharded to perform an unshardCollection command: {ns}")) } else { err(72, format!("{ns} is sharded: use unshardCollection or moveRange")) };
+        return if sharded { err(NAMESPACE_NOT_SHARDED, format!("Namespace must be sharded to perform an unshardCollection command: {ns}")) } else { err(INVALID_OPTIONS, format!("{ns} is sharded: use unshardCollection or moveRange")) };
     }
     let to = to.unwrap_or(&home.primary).to_string();
     if !boss.shards()?.iter().any(|s| s.0 == to) {
-        return err(70, format!("Shard {to} not found"));
+        return err(SHARD_NOT_FOUND, format!("Shard {to} not found"));
     }
     match listed(&boss, r.seat(), ns)? {
         None => return err(NS_NOT_FOUND, format!("Collection {ns} does not exist")),
-        Some(d) if opt_str(&d, "type") != Some("collection") => return err(166, format!("{ns} is not a collection of documents that can be moved")),
+        Some(d) if opt_str(&d, "type") != Some("collection") => return err(COMMAND_NOT_SUPPORTED_ON_VIEW, format!("{ns} is not a collection of documents that can be moved")),
         _ => {}
     }
     if !sharded && r.seat() == to {
@@ -571,6 +571,6 @@ pub(super) fn unshard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     whole(cx, to.as_deref(), true)
 }
 pub(super) fn move_collection(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    let Some(to) = opt_str(cx.body, "toShard").map(str::to_string) else { return err(40414, "BSON field 'moveCollection.toShard' is missing but a required field") };
+    let Some(to) = opt_str(cx.body, "toShard").map(str::to_string) else { return err(IDL_FAILED_TO_PARSE, "BSON field 'moveCollection.toShard' is missing but a required field") };
     whole(cx, Some(&to), false)
 }

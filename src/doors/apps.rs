@@ -1,16 +1,17 @@
 //! API keys: with one, a program uses the database over HTTP (http.rs) from where it can't open a connection of its own, as in a Worker of
 //! Cloudflare. Each is a user of the database "$external" with a role of its own, as agents are, so the rights hold for it as for
 //! everybody else. When it ends and how much it may ask is kept in the user's customData.
+use crate::base::report;
 use crate::doors::agents::{ask, closed, drop_role, save, sources};
 use crate::types::bson::*;
 use crate::commands::cmd::{Cx, Server, Session};
 use crate::base::err::*;
-use crate::engine::exec::now_ms;
+use crate::base::clock::now_ms;
 use crate::doors::http::Door;
-use crate::storage::oplog::doc;
+use crate::types::bson::doc;
 use crate::commands::rights::On;
 use crate::storage::store::{Catalog, User};
-use crate::{commands::auth, commands::server};
+use crate::{commands::auth};
 use aws_lc_rs::{constant_time, digest};
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -184,7 +185,7 @@ pub fn find(cat: &Catalog, key: &str) -> Option<App> {
 fn app(cat: &Catalog, id: &str) -> Res<App> {
     let name = format!("{NAME}{id}");
     let u = cat.users.iter().find(|u| u.name == name && u.db == "$external");
-    u.and_then(App::of).map_or_else(|| err(11, "There is no such key any more."), Ok)
+    u.and_then(App::of).map_or_else(|| err(USER_NOT_FOUND, "There is no such key any more."), Ok)
 }
 /// Why someone whose key is right can't come in, and whether a new key would help.
 pub fn turned_away(cat: &Catalog, a: &App, client: IpAddr, server: IpAddr) -> Option<(&'static str, bool)> {
@@ -287,7 +288,7 @@ pub fn manage(srv: &Server, sess: &mut Session, door: Option<&Door>, by: &str, b
     may?;
     let _alone = opt_str(body, "id").map(Changing::begin).transpose()?;
     let old = || app(&*srv.db.catalog()?, opt_str(body, "id").unwrap_or(""));
-    let told = |a: &App, what: &str| server::say('I', "ACCESS", &format!("API key {} ({}) {what} by {by}", a.id, a.label));
+    let told = |a: &App, what: &str| report::say('I', "ACCESS", &format!("API key {} ({}) {what} by {by}", a.id, a.label));
     match opt_str(body, "do").unwrap_or("") {
         "list" => {
             let cat = srv.db.catalog()?;
@@ -364,7 +365,7 @@ pub fn manage(srv: &Server, sess: &mut Session, door: Option<&Door>, by: &str, b
 /// than was meant.
 pub fn command(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     const ACTIONS: [(&str, &str); 7] = [("create", "new"), ("list", "list"), ("change", "change"), ("renew", "key"), ("stop", "stop"), ("start", "stop"), ("delete", "delete")];
-    if crate::sharding::mesh::part() != crate::sharding::mesh::Part::None {
+    if crate::base::cluster_part::part() != crate::base::cluster_part::Part::None {
         return bad("API keys can't be used with a sharded cluster yet.");
     }
     let what = cx.arg.as_str().unwrap_or("");
@@ -450,7 +451,7 @@ mod tests {
     #[test]
     fn rights_of_each_level() {
         let mut a = some();
-        let rights = |a: &App| crate::language::expr::json(&El { t: ARRAY, key: b"", v: &a.privileges() });
+        let rights = |a: &App| crate::types::show::json(&El { t: ARRAY, key: b"", v: &a.privileges() });
         assert!(rights(&a).contains("\"insert\"") && !rights(&a).contains("drop") && !rights(&a).contains("create"));
         a.places.truncate(1);
         assert!(!rights(&a).contains("insert") && !rights(&a).contains("remove") && rights(&a).contains("listCollections"));

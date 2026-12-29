@@ -25,7 +25,7 @@ impl Changes {
                 let most = LOCK_WAIT.load(Relaxed);
                 let until = *patience.get_or_insert_with(|| Instant::now() + if most < 0 { LIFE } else { Duration::from_millis(most as u64) });
                 if Instant::now() >= until {
-                    return err(24, format!("Unable to acquire IX lock on '{{Collection : {ns}}}' within {most}ms."));
+                    return err(LOCK_TIMEOUT, format!("Unable to acquire IX lock on '{{Collection : {ns}}}' within {most}ms."));
                 }
                 drop(_still);
                 db.wait()?;
@@ -91,10 +91,10 @@ impl Changes {
         for c in &colls {
             data.push((c.id, c.change()?));
             if c.drop.load(Acquire) {
-                return err(CONFLICT, format!("collection {} was dropped", c.ns));
+                return err(WRITE_CONFLICT, format!("collection {} was dropped", c.ns));
             }
             if at.is_none() && c.altered.load(Acquire) > ts && !self.made.lock().unwrap().contains_key(&c.ns) {
-                return err(CONFLICT, format!("Caused by :: the indexes of {} have changed :: Please retry your operation or multi-document transaction.", c.ns));
+                return err(WRITE_CONFLICT, format!("Caused by :: the indexes of {} have changed :: Please retry your operation or multi-document transaction.", c.ns));
             }
         }
         let place: HashMap<u32, usize> = colls.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
@@ -113,7 +113,7 @@ impl Changes {
         if !made.is_empty() {
             let mut c = db.change_catalog();
             if let Some(m) = made.iter().find(|m| c.colls.contains_key(&m.ns)) {
-                return err(CONFLICT, format!("Caused by :: Collection namespace '{}' is already in use. :: Please retry your operation or multi-document transaction.", m.ns));
+                return err(WRITE_CONFLICT, format!("Caused by :: Collection namespace '{}' is already in use. :: Please retry your operation or multi-document transaction.", m.ns));
             }
             for m in &made {
                 c.colls.insert(m.ns.clone(), m.clone());

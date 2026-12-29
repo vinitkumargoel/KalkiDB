@@ -1,7 +1,8 @@
 //! The mapReduce command: a pipeline of $match, $sort and $limit, then a stage that runs the scripts, then perhaps $out or
 //! $merge.
+use crate::base::hash::ByHash;
 use crate::sharding::afar::listed;
-use crate::pipeline::agg::{Agg, ByHash, Env, Sink, Stage, Step, bind, made};
+use crate::pipeline::agg::{Agg, Env, Sink, Stage, Step, bind, made};
 use crate::types::bson::*;
 use crate::commands::check;
 use crate::types::collation;
@@ -148,7 +149,7 @@ fn target<'a>(e: &El<'a>, db: &'a str) -> Res<Target<'a>> {
                     return bad("'inline' takes only numeric '1'");
                 }
                 if iter(e.v).count() > 1 {
-                    return err(72, "'inline' must be specified alone");
+                    return err(INVALID_OPTIONS, "'inline' must be specified alone");
                 }
                 t.mode = Mode::Inline;
                 return Ok(t);
@@ -180,13 +181,13 @@ fn target<'a>(e: &El<'a>, db: &'a str) -> Res<Target<'a>> {
                 }
             }
             if t.other && crate::storage::store::internal_db(t.db) {
-                return err(115, "cannot target internal database as output");
+                return err(COMMAND_NOT_SUPPORTED, "cannot target internal database as output");
             }
         }
         _ => return bad("'out' must be either a string or an object"),
     }
     if t.coll.is_empty() {
-        return err(73, format!("Namespace {}is not a valid collection name", t.db));
+        return err(INVALID_NAMESPACE, format!("Namespace {}is not a valid collection name", t.db));
     }
     Ok(t)
 }
@@ -295,16 +296,16 @@ pub fn open(cx: &mut Cx, body: &[u8], from: &El, dry: bool) -> Res<Job> {
         None => EMPTY.to_vec(),
     };
     let to = target(&field("out"), cx.db)?;
-    let Some(coll) = from.as_str() else { return err(73, format!("Collection name has invalid type {}", type_name(from.t))) };
+    let Some(coll) = from.as_str() else { return err(INVALID_NAMESPACE, format!("Collection name has invalid type {}", type_name(from.t))) };
     match coll {
-        "" => return err(73, format!("Invalid namespace specified: {}", cx.db)),
+        "" => return err(INVALID_NAMESPACE, format!("Invalid namespace specified: {}", cx.db)),
         _ => stage::named("mapReduce", coll, &At { db: cx.db, coll: None })?,
     };
     let ns = format!("{}.{coll}", cx.db);
     let c = find_any(&cx.srv.db, &cx.run, &ns)?;
     let far = if router::on() { listed(cx.db, coll)? } else { None };
     if c.as_ref().is_some_and(|c| c.is_view()) || far.as_ref().is_some_and(|d| opt_str(d, "type") == Some("view")) {
-        return err(166, "mapReduce on a view is not supported");
+        return err(COMMAND_NOT_SUPPORTED_ON_VIEW, "mapReduce on a view is not supported");
     }
     if c.as_ref().is_some_and(|c| c.series) {
         return err(11574100, "mapReduce on a timeseries collection is not supported");
@@ -345,7 +346,7 @@ pub fn open(cx: &mut Cx, body: &[u8], from: &El, dry: bool) -> Res<Job> {
     let (last, plain) = (store(&scope), store(EMPTY));
     run.push(Stage::Step(Box::new(Reduce { map, reduce, finalize, scope, find: Default::default(), groups: vec![], size: 0 })));
     if let Some(l) = last {
-        let end = parse(std::slice::from_ref(&l)).map_err(|e| if e.code == 73 { e } else { e.inside(INTERNAL) })?;
+        let end = parse(std::slice::from_ref(&l)).map_err(|e| if e.code == INVALID_NAMESPACE { e } else { e.inside(INTERNAL) })?;
         run.extend(end.into_iter().filter(|_| !dry));
         stages.extend(plain);
     }
@@ -375,7 +376,7 @@ fn allowed(cx: &mut Cx, to: &Target, out: &El) -> Res<()> {
         } else {
             "Cannot use mapReduce to create a new sharded collection. Please create and shard the target collection before proceeding."
         };
-        return err(72, why).map_err(|e: Err| e.inside(INTERNAL));
+        return err(INVALID_OPTIONS, why).map_err(|e: Err| e.inside(INTERNAL));
     }
     if to.coll.starts_with("system.") {
         return err(17385, format!("Can't output mapReduce results to special collection {}", to.coll));
@@ -389,7 +390,7 @@ fn allowed(cx: &mut Cx, to: &Target, out: &El) -> Res<()> {
     let ns = format!("{}.{}", to.db, to.coll);
     let far = router::on() && listed(to.db, to.coll)?.is_some_and(|d| opt_str(&d, "type") == Some("view"));
     if far || find_any(&cx.srv.db, &cx.run, &ns)?.is_some_and(|c| c.is_view()) {
-        return err(166, format!("Namespace {ns} is a view, not a collection"));
+        return err(COMMAND_NOT_SUPPORTED_ON_VIEW, format!("Namespace {ns} is a view, not a collection"));
     }
     Ok(())
 }
@@ -451,8 +452,8 @@ pub fn run(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let a = o.begin_el(ARRAY, b"results");
     for (i, d) in crate::pipeline::agg::docs(&all).enumerate() {
         o.raw(DOC, &idx(i), d);
-        if o.len() > crate::storage::store::MAX_DOC {
-            return err(10334, "BSONObj size: the results of an inline mapReduce exceed the maximum of 16793600 bytes. Use another output option.");
+        if o.len() > crate::types::bson::MAX_DOC {
+            return err(BSON_OBJECT_TOO_LARGE, "BSONObj size: the results of an inline mapReduce exceed the maximum of 16793600 bytes. Use another output option.");
         }
     }
     o.end(a);

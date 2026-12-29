@@ -3,7 +3,6 @@
 //! handed over as they are, and only the fields a script asks for are read.
 use crate::types::bson::*;
 use crate::base::err::*;
-use crate::engine::exec::MOVED;
 use crate::scripts::js_comp::{Module, compile};
 use crate::scripts::js_lib::{self, Class};
 use crate::scripts::js_parse::{Bad, E, Parser, S};
@@ -68,7 +67,7 @@ fn as_function(src: &str) -> Result<String, Bad> {
     })
 }
 fn refused<T>(src: &str, msg: &str, place: &str) -> Res<T> {
-    err(139, format!("Failed to create JS function :: source = {src}: {msg}, {place}"))
+    err(JS_INTERPRETER_FAILURE, format!("Failed to create JS function :: source = {src}: {msg}, {place}"))
 }
 impl Func {
     /// Compiles the function of a $function or $accumulator.
@@ -174,7 +173,7 @@ impl Func {
             Err(Stop::Fatal(mut e)) => {
                 if e.msg.starts_with("Failed to create") {
                     // as if found when the query was read
-                } else if e.code == 139 || e.msg.starts_with(BAD) {
+                } else if e.code == JS_INTERPRETER_FAILURE || e.msg.starts_with(BAD) {
                     e.msg = format!("Failed to invoke JS {} :: function id = {}: {}", self.0.what, id(&js), e.msg);
                 }
                 failed(&e);
@@ -231,7 +230,7 @@ impl<'d> Js<'d> {
                 let v = self.evaluate(m)?;
                 if !self.callable(v) {
                     let e: Stop = Err {
-                        code: 139,
+                        code: JS_INTERPRETER_FAILURE,
                         msg: format!("Failed to create JS function :: source = {}: e-type message : 'createFunction: evaluated value is not a function', file : 'none', line : 0, column : 0", f.m.src),
                         extra: vec![],
                     }
@@ -350,7 +349,7 @@ impl<'d> Js<'d> {
 /// Adds what one document of system.js defines to the global variables that scripts see.
 pub fn stored(doc: &[u8], scope: &mut Vec<u8>) -> Res<()> {
     let id = get(doc, b"_id").unwrap_or(El::MISSING);
-    let Some(name) = id.as_str() else { return err(10209, format!("name has to be a string: _id: {}", crate::language::expr::json(&El { key: b"", ..id }))) };
+    let Some(name) = id.as_str() else { return err(10209, format!("name has to be a string: _id: {}", crate::types::show::json(&El { key: b"", ..id }))) };
     let Some(v) = get(doc, b"value") else { return err(10210, "value has to be set") };
     match v.t {
         CODEWS => return err(4546000, format!("BSON type 'CodeWithScope' not supported in system.js scripts. As an alternative use 'Code'. Script _id value: '{name}'")),
@@ -483,7 +482,7 @@ fn write(js: &mut Js, name: &[u8], v: Val, was: Option<&El>, depth: usize, o: &m
         Str(s) => {
             let s = js.string(s);
             if s.len() > 16 << 20 {
-                return Err(Err { code: 10334, msg: format!("RCString too large. Size {} exceeds maximum 16777216", s.len()), extra: vec![] }.into());
+                return Err(Err { code: BSON_OBJECT_TOO_LARGE, msg: format!("RCString too large. Size {} exceeds maximum 16777216", s.len()), extra: vec![] }.into());
             }
             o.raw(STR, name, &V::str(&s).b);
             return Ok(());
@@ -621,7 +620,7 @@ fn emit(js: &mut Js, _: Val, a: &Args) -> R<Val> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::language::expr::json;
+    use crate::types::show::json;
 
     fn doc() -> Vec<u8> {
         let mut o = vec![];
@@ -702,7 +701,7 @@ mod tests {
         .unwrap();
         assert_eq!(out.len(), 2);
         assert!(out[1].starts_with("\"x\""));
-        let stop = f.call_emit(Some(&El { t: DOC, key: b"", v: &d }), &[], &mut |_, _| err(292, "full"));
+        let stop = f.call_emit(Some(&El { t: DOC, key: b"", v: &d }), &[], &mut |_, _| err(QUERY_EXCEEDED_MEMORY_LIMIT_NO_DISK_USE_ALLOWED, "full"));
         assert_eq!(stop.unwrap_err().code, 292);
         assert!(run("emit(1, 2)").unwrap_err().contains("emit is not defined"));
     }

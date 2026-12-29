@@ -243,10 +243,6 @@ pub fn patient(nice: i32) {
 }
 /// Linux ends short waits late unless it is told not to.
 pub fn punctual() {}
-/// Only Linux has slices that a thread can choose.
-pub fn slices_of(_ns: u64) -> bool {
-    false
-}
 
 // ---- files ----
 
@@ -336,6 +332,7 @@ pub unsafe fn lay_memory(at: *mut u8, n: usize) -> io::Result<()> {
     if r == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 /// Address space for a stack of which nothing can be used yet.
+#[cfg(feature = "embed")]
 pub fn reserve_stack(n: usize) -> io::Result<*mut u8> {
     super::reserve(n)
 }

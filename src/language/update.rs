@@ -1,13 +1,14 @@
 //! Update documents: operators, replacements and pipelines.
+use crate::types::show;
 use std::collections::HashMap;
 use crate::pipeline::agg;
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::language::expr::{self, SortSpec};
 use crate::storage::log::{Edit, splice};
-use crate::language::query::{self, M, Path, key_str, seg_index};
+use crate::language::query::{self, M, Path, seg_index};
 use crate::language::sorting;
-use crate::storage::store::MAX_DOC;
+use crate::types::bson::MAX_DOC;
 use crate::base::work;
 use std::cell::Cell;
 use std::cmp::Ordering;
@@ -83,18 +84,18 @@ fn joined(segs: &[Box<[u8]>]) -> String {
     segs.iter().map(|s| text(s)).collect::<Vec<_>>().join(".")
 }
 fn shown(e: &El) -> String {
-    format!("{}: {}", text(e.key), expr::json(e))
+    format!("{}: {}", text(e.key), show::json(e))
 }
 /// The parts of a dotted path that is going to be written.
 fn segments(path: &str) -> Res<Segs> {
     if path.is_empty() {
-        return err(56, "An empty update path is not valid.");
+        return err(EMPTY_FIELD_NAME, "An empty update path is not valid.");
     }
     if path.bytes().filter(|b| *b == b'.').count() > 255 {
         return err(10396001, "Field paths cannot contain more than 255 '.'");
     }
     if path.split('.').any(str::is_empty) {
-        return err(56, format!("The update path '{path}' contains an empty field name, which is not allowed."));
+        return err(EMPTY_FIELD_NAME, format!("The update path '{path}' contains an empty field name, which is not allowed."));
     }
     if path.contains('\0') {
         return err(9867600, "Field name can't contain null bytes");
@@ -131,7 +132,7 @@ fn conflicts(items: &[Item]) -> Res<()> {
     for (k, p) in all.iter().enumerate() {
         work::spend(k)?;
         if let Some(n) = all[..k].iter().filter_map(|q| clash(q, p)).min() {
-            return err(40, format!("Updating the path '{}' would create a conflict at '{}'", joined(p), joined(&p[..n])));
+            return err(CONFLICTING_UPDATE_OPERATORS, format!("Updating the path '{}' would create a conflict at '{}'", joined(p), joined(&p[..n])));
         }
     }
     Ok(())
@@ -227,7 +228,7 @@ impl Update {
         if !filters.is_empty() {
             let used: std::collections::HashSet<&[u8]> = items.iter().flat_map(|i| i.segs.iter().filter_map(|s| filter_of(s))).collect();
             if let Some(f) = filters.iter().find(|f| !used.contains(f.0.as_bytes())) {
-                return err(PARSE, format!("The array filter for identifier '{}' was not used in the update {}", f.0, expr::json(u)));
+                return err(PARSE, format!("The array filter for identifier '{}' was not used in the update {}", f.0, show::json(u)));
             }
         }
         items.sort_by(|a, b| path_cmp(&a.segs, &b.segs));
@@ -378,7 +379,7 @@ impl Update {
         if !push {
             array()?;
             if iter(e.v).nth(1).is_some() {
-                return bad(format!("Found unexpected fields after $each in $addToSet: {}", expr::json(e)));
+                return bad(format!("Found unexpected fields after $each in $addToSet: {}", show::json(e)));
             }
             return Ok(Op::AddToSet(vals()));
         }
@@ -452,7 +453,7 @@ impl Update {
                         if let Op::Rename(to) = &i.op {
                             let Some(v) = moved(old, &i.segs, to)? else { continue };
                             if to.s == "_id" && !insert {
-                                return err(66, "Performing an update on the path '_id' would modify the immutable field '_id'");
+                                return err(IMMUTABLE_FIELD, "Performing an update on the path '_id' would modify the immutable field '_id'");
                             }
                             extra.push(Item { segs: to.segs.clone(), op: Op::Set(v), insert_only: false });
                         }
@@ -484,14 +485,14 @@ impl Update {
             && !was.is_some_and(|w| (w.t, w.v) == (id.t, id.v) && !insert)
         {
             if insert && id.t == ARRAY && !matches!(self, Update::Ops { .. }) && (new != old || matches!(self, Update::Replace(..))) {
-                return err(54, "After applying the update to the document, the (immutable) field '_id' was found to be an array or array descendant.");
+                return err(NOT_SINGLE_VALUE_FIELD, "After applying the update to the document, the (immutable) field '_id' was found to be an array or array descendant.");
             }
             if matches!(id.t, ARRAY | REGEX | UNDEF) {
-                return err(53, format!("The '_id' value cannot be of type {}", type_name(id.t)));
+                return err(INVALID_ID_FIELD, format!("The '_id' value cannot be of type {}", type_name(id.t)));
             }
             inner_dollars(&id, "_id")?;
             if was.is_some_and(|w| !w.same(&id)) {
-                return err(66, format!("After applying the update, the (immutable) field '_id' was found to have been altered to {}", shown(&id)));
+                return err(IMMUTABLE_FIELD, format!("After applying the update, the (immutable) field '_id' was found to have been altered to {}", shown(&id)));
             }
         }
         if matches!(self, Update::Replace(..)) && !insert {
@@ -499,10 +500,10 @@ impl Update {
         }
         work::check()?;
         if too_deep(&new) {
-            return err(15, format!("Document exceeds maximum nesting depth of {MAX_DEPTH}"));
+            return err(OVERFLOW, format!("Document exceeds maximum nesting depth of {MAX_DEPTH}"));
         }
         if new.len() > MAX_DOC {
-            return err(10334, format!("Resulting document after update is larger than {MAX_DOC}"));
+            return err(BSON_OBJECT_TOO_LARGE, format!("Resulting document after update is larger than {MAX_DOC}"));
         }
         Ok((new, forced))
     }
@@ -645,19 +646,19 @@ impl Update {
         }
         if matches!(self, Update::Replace(..)) {
             if let Some(e) = eq.iter().find(|e| e.0.starts_with("_id.")) {
-                return err(111, format!("field at '_id' must be exactly specified, field at sub-path '{}'found", e.0));
+                return err(NOT_EXACT_VALUE_FIELD, format!("field at '_id' must be exactly specified, field at sub-path '{}'found", e.0));
             }
             eq.retain(|e| e.0 == "_id");
         }
         if eq.iter().any(|e| e.0.is_empty()) {
-            return err(20, "Cannot call setValue on the root object");
+            return err(ILLEGAL_OPERATION, "Cannot call setValue on the root object");
         }
         let items: Vec<Item> = eq.into_iter().map(|(p, v)| Item { segs: split(&p), op: Op::Set(v), insert_only: false }).collect();
         let mut order: Vec<&Item> = items.iter().collect();
         order.sort_by(|a, b| path_cmp(&a.segs, &b.segs));
         if let Some(w) = order.windows(2).find(|w| w[1].segs.starts_with(&w[0].segs)) {
             let (a, b) = (joined(&w[0].segs), joined(&w[1].segs));
-            return err(54, if a == b { format!("cannot infer query fields to set, path '{a}' is matched twice") } else { format!("cannot infer query fields to set, both paths '{b}' and '{a}' are matched") });
+            return err(NOT_SINGLE_VALUE_FIELD, if a == b { format!("cannot infer query fields to set, path '{a}' is matched twice") } else { format!("cannot infer query fields to set, both paths '{b}' and '{a}' are matched") });
         }
         let mut start = Vec::new();
         edit(&Cx { root: EMPTY, filters: &[], insert: true, forced: Cell::new(false) }, None, EMPTY, false, &order, 0, &mut start)?;
@@ -705,16 +706,16 @@ fn fixed_id<T>(old: &[u8], new: &[u8], list: &[&Item]) -> Res<T> {
     for i in list.iter().filter(|i| &*i.segs[0] == b"_id") {
         let (a, b) = (find(old, &i.segs), find(new, &i.segs));
         if a.as_ref().is_some_and(|a| b.as_ref().is_none_or(|b| (a.t, &a.b) != (b.t, &b.b))) {
-            return err(66, format!("Performing an update on the path '{}' would modify the immutable field '_id'", joined(&i.segs)));
+            return err(IMMUTABLE_FIELD, format!("Performing an update on the path '{}' would modify the immutable field '_id'", joined(&i.segs)));
         }
         if a.is_none() && b.is_some() {
             let n = (1..i.segs.len()).rev().find(|n| find(old, &i.segs[..*n]).is_some()).unwrap_or(1);
             let v = find(new, &i.segs[..n]).unwrap_or(V::null());
             let e = El { key: &i.segs[n - 1], ..v.el() };
-            return err(66, format!("Updating the path '{}' to {} would modify the immutable field '_id'", joined(&i.segs[..n]), shown(&e)));
+            return err(IMMUTABLE_FIELD, format!("Updating the path '{}' to {} would modify the immutable field '_id'", joined(&i.segs[..n]), shown(&e)));
         }
     }
-    err(66, "Performing an update on the path '_id' would modify the immutable field '_id'")
+    err(IMMUTABLE_FIELD, "Performing an update on the path '_id' would modify the immutable field '_id'")
 }
 /// Refuses top-level names that start with "$", but for a reference's fields and those `old` has the same.
 fn dollars(d: &[u8], old: Option<&[u8]>) -> Res<()> {
@@ -729,19 +730,19 @@ fn dollars(d: &[u8], old: Option<&[u8]>) -> Res<()> {
     Ok(())
 }
 fn dollar(e: &El, prev: Option<&[u8]>, next: Option<&[u8]>, path: &str) -> Res<()> {
-    let string = || if e.t == STR { Ok(()) } else { err(55, format!("The DBRef {} field must be a String, not a {}", text(e.key), type_name(e.t))) };
+    let string = || if e.t == STR { Ok(()) } else { err(INVALID_DB_REF, format!("The DBRef {} field must be a String, not a {}", text(e.key), type_name(e.t))) };
     match e.key {
         b"$ref" => {
             string()?;
-            if next == Some(b"$id") { Ok(()) } else { err(55, "The DBRef $ref field must be followed by a $id field") }
+            if next == Some(b"$id") { Ok(()) } else { err(INVALID_DB_REF, "The DBRef $ref field must be followed by a $id field") }
         }
         b"$id" if prev == Some(b"$ref") => Ok(()),
-        b"$id" => err(55, "Found $id field without a $ref before it, which is invalid."),
+        b"$id" => err(INVALID_DB_REF, "Found $id field without a $ref before it, which is invalid."),
         b"$db" => {
             string()?;
-            if prev == Some(b"$id") { Ok(()) } else { err(55, "Found $db field without a $id before it, which is invalid.") }
+            if prev == Some(b"$id") { Ok(()) } else { err(INVALID_DB_REF, "Found $db field without a $id before it, which is invalid.") }
         }
-        k => err(52, format!("The dollar ($) prefixed field '{}' in '{path}' is not allowed in the context of an update's replacement document. Consider using an aggregation pipeline with $replaceWith.", text(k))),
+        k => err(DOLLAR_PREFIXED_FIELD_NAME, format!("The dollar ($) prefixed field '{}' in '{path}' is not allowed in the context of an update's replacement document. Consider using an aggregation pipeline with $replaceWith.", text(k))),
     }
 }
 /// The same for every name inside _id. A document nested too deeply was refused before.
@@ -792,7 +793,7 @@ fn moved(root: &[u8], from: &Segs, to: &Path) -> Res<Option<V<'static>>> {
         if e.t == DOC || e.t == ARRAY && place(&from[n]).is_some() {
             return Ok(None);
         }
-        return err(28, format!("cannot use the part ({} of {}) to traverse the element ({{{}}})", text(&from[n - 1]), joined(from), shown(&e)));
+        return err(PATH_NOT_VIABLE, format!("cannot use the part ({} of {}) to traverse the element ({{{}}})", text(&from[n - 1]), joined(from), shown(&e)));
     }
     if let Some(a) = inside {
         return array("source", from, a);
@@ -801,20 +802,6 @@ fn moved(root: &[u8], from: &Segs, to: &Path) -> Res<Option<V<'static>>> {
         return array("destination", &to.segs, a);
     }
     Ok(Some(V::new(e.t, e.v)))
-}
-
-pub fn new_oid() -> [u8; 12] {
-    use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-    static N: AtomicU32 = AtomicU32::new(0);
-    static R: OnceLock<u64> = OnceLock::new();
-    let r = R.get_or_init(expr::random_u64);
-    let mut o = [0u8; 12];
-    let now = (crate::engine::exec::now_ms() / 1000) as u32;
-    o[..4].copy_from_slice(&now.to_be_bytes());
-    o[4..9].copy_from_slice(&r.to_le_bytes()[..5]);
-    o[9..].copy_from_slice(&N.fetch_add(1, Relaxed).to_be_bytes()[1..]);
-    o
 }
 
 /// What the parts of an edit share.
@@ -867,10 +854,10 @@ fn blocked(cx: &Cx, e: Option<&El>, way: &Way, items: &[&Item], d: usize) -> Res
         }
         let Some(e) = e else { continue };
         if cx.creates(i) {
-            return err(28, format!("Cannot create field '{}' in element {{{}}}", text(&rest[0]), shown(e)));
+            return err(PATH_NOT_VIABLE, format!("Cannot create field '{}' in element {{{}}}", text(&rest[0]), shown(e)));
         }
         if i.op.strict() {
-            return err(28, format!("Cannot use the part ({}) of ({}) to traverse the element ({{{}}})", text(&rest[0]), on(Some(way), rest), shown(e)));
+            return err(PATH_NOT_VIABLE, format!("Cannot use the part ({}) of ({}) to traverse the element ({{{}}})", text(&rest[0]), on(Some(way), rest), shown(e)));
         }
     }
     Ok(())
@@ -930,7 +917,7 @@ fn edit(cx: &Cx, way: Option<&Way>, old: &[u8], array: bool, items: &[&Item], d:
             // but "a.0" and "a.00" are two, one after the other
             let apart = !by_filter && mine.windows(2).all(|w| w[0].segs[d] != w[1].segs[d]) && mine.iter().all(|i| i.segs.len() == d + 1);
             if !apart && mine.iter().any(|i| i.segs.len() == d + 1) {
-                return err(40, format!("Update created a conflict at '{}'", here.path()));
+                return err(CONFLICTING_UPDATE_OPERATORS, format!("Update created a conflict at '{}'", here.path()));
             }
             if by_filter {
                 mine.sort_by(|a, b| path_cmp(&a.segs[d + 1..], &b.segs[d + 1..]));
@@ -966,7 +953,7 @@ fn edit(cx: &Cx, way: Option<&Way>, old: &[u8], array: bool, items: &[&Item], d:
         let group = &items[k..end];
         work::spend(1 + (end - k))?;
         if o.len() > 2 * MAX_DOC {
-            return err(10334, format!("Resulting document after update is larger than {MAX_DOC}"));
+            return err(BSON_OBJECT_TOO_LARGE, format!("Resulting document after update is larger than {MAX_DOC}"));
         }
         k = end;
         let here = Way { up: way, key: s };
@@ -979,13 +966,13 @@ fn edit(cx: &Cx, way: Option<&Way>, old: &[u8], array: bool, items: &[&Item], d:
             continue;
         }
         if group.len() > 1 && group.iter().any(|i| i.segs.len() == d + 1) || i.is_some_and(|i| i < n) {
-            return err(40, format!("Update created a conflict at '{}'", here.path()));
+            return err(CONFLICTING_UPDATE_OPERATORS, format!("Update created a conflict at '{}'", here.path()));
         }
         let at;
         let mut key: &[u8] = s;
         if let Some(i) = i {
             if i > n + 1_500_000 {
-                return err(34, "can't backfill more than 1500000 elements");
+                return err(CANNOT_BACKFILL_ARRAY, "can't backfill more than 1500000 elements");
             }
             while n < i {
                 o.raw(NULL, &idx(n), &[]);
@@ -1039,7 +1026,7 @@ impl Op {
                     Some(e) if e.is_num() => {
                         let r = if inc { expr::add(&e, &v.el()) } else { expr::multiply(&e, &v.el()) };
                         if r.t == DOUBLE && e.is_int() && v.el().is_int() {
-                            return bad(format!("Failed to apply {name} operations to current value ((Number{}){}) for document {}", if e.t == I32 { "Int" } else { "Long" }, expr::json(&e), cx.id()));
+                            return bad(format!("Failed to apply {name} operations to current value ((Number{}){}) for document {}", if e.t == I32 { "Int" } else { "Long" }, show::json(&e), cx.id()));
                         }
                         // -0.0 and 1.0 stay as they are when nothing is added
                         if r.t == e.t && (r.t == DOUBLE && r.el().as_f64() == e.as_f64() || r.t == DEC && !e.as_f64().is_nan() && r.el().cmp(&e).is_eq()) {

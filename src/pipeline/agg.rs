@@ -1,4 +1,6 @@
 //! Aggregation pipelines. Documents are pushed through the stages one at a time.
+use crate::types::show;
+use crate::base::chance;
 use crate::language::acc::AccDef;
 use crate::types::bson::*;
 use crate::storage::cols::Reads;
@@ -20,7 +22,7 @@ use crate::language::query::{Cmp, M, P, Path, among};
 use crate::base::runs::{self, Items, Runs};
 use crate::engine::search::absent;
 use crate::pipeline::stage::{self, At, parse};
-use crate::storage::store::{Db, MAX_DOC};
+use crate::storage::store::Db;
 use crate::pipeline::window::windows;
 use crate::pipeline::window_parse::Win;
 use crate::base::work::{self, Mem};
@@ -259,18 +261,6 @@ pub fn place(p: &str) -> Res<Path> {
 }
 // ---- running ----
 
-#[derive(Default)]
-pub struct Hash64(u64);
-impl std::hash::Hasher for Hash64 {
-    fn write(&mut self, _: &[u8]) {}
-    fn write_u64(&mut self, x: u64) {
-        self.0 = x;
-    }
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-pub type ByHash = HashMap<u64, u32, std::hash::BuildHasherDefault<Hash64>>;
 enum Work {
     None,
     Left(i64),
@@ -340,14 +330,14 @@ impl<'a> Env<'a> {
 /// Looks at a document that leaves the pipeline.
 pub fn fits(doc: &[u8]) -> Res<()> {
     const MOST: usize = MAX_DOC + 16384;
-    if doc.len() > MOST { err(10334, format!("Serializing Document failed :: caused by :: Size {} exceeds maximum {MOST}", doc.len())) } else { Ok(()) }
+    if doc.len() > MOST { err(BSON_OBJECT_TOO_LARGE, format!("Serializing Document failed :: caused by :: Size {} exceeds maximum {MOST}", doc.len())) } else { Ok(()) }
 }
 /// Looks at a document a stage made: later stages and clients must be able to handle it.
 pub fn made(doc: &[u8]) -> Res<()> {
     work::spend(doc.len() / 64 + 1)?;
     work::room(doc.len())?;
     if runs_deep(doc) {
-        return err(15, "cannot convert document to BSON because it exceeds the limit of 200 levels of nesting");
+        return err(OVERFLOW, "cannot convert document to BSON because it exceeds the limit of 200 levels of nesting");
     }
     Ok(())
 }
@@ -474,7 +464,7 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
         (Stage::Split(skip), _) => {
             if doc.len() <= MAX_DOC {
                 if *skip > 0 {
-                    return err(280, "Attempted to resume from a split event fragment, but the event in the resumed stream was not large enough to be split");
+                    return err(CHANGE_STREAM_FATAL_ERROR, "Attempted to resume from a split event fragment, but the event in the resumed stream was not large enough to be split");
                 }
                 return feed(rest, doc, out, env);
             }
@@ -699,7 +689,7 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
                 mem.grow(doc.len() as isize + 24)?;
                 v.push(held(doc));
             } else {
-                let i = expr::random_u64() % *seen;
+                let i = chance::random_u64() % *seen;
                 if let Some(x) = v.get_mut(i as usize) {
                     mem.grow(doc.len() as isize - x.len() as isize)?;
                     *x = held(doc);
@@ -865,7 +855,7 @@ impl Op {
             (Stage::Window { by, sort, out }, Work::Docs(docs, _)) => windows(docs, by, sort, out, sink, env)?,
             (Stage::Sample(_), Work::Docs(mut v, _)) => {
                 for i in (1..v.len()).rev() {
-                    v.swap(i, (expr::random_u64() % (i as u64 + 1)) as usize);
+                    v.swap(i, (chance::random_u64() % (i as u64 + 1)) as usize);
                 }
                 for x in v {
                     if !meta::give(&x, |d| sink(d, env))? {
@@ -914,7 +904,7 @@ pub fn shown(e: &El) -> String {
         DOC => format!("{{{}}}", list(true)),
         ARRAY => format!("[{}]", list(false)),
         DATE => crate::types::date_format::iso(e.millis(), "Z").unwrap_or_default(),
-        _ => expr::json(e),
+        _ => show::json(e),
     }
 }
 /// Shows the fields that the expression reads of the document.
@@ -988,7 +978,7 @@ pub fn set_path(doc: &[u8], segs: &[Box<[u8]>], v: Option<&El>, o: &mut Vec<u8>)
 /// How many pipelines may wait for one another.
 pub const NESTED: usize = 20;
 pub fn too_deep<T>() -> Res<T> {
-    err(232, format!("Maximum number of nested sub-pipelines exceeded. Limit is {NESTED}"))
+    err(MAX_SUB_PIPELINE_DEPTH_EXCEEDED, format!("Maximum number of nested sub-pipelines exceeded. Limit is {NESTED}"))
 }
 /// Counts the pipelines that wait for one another on this thread: views may hold more of them than their text shows.
 pub struct Deep;
@@ -1058,7 +1048,7 @@ impl Lookup {
         let v = self.local.as_ref().map_or_else(Vec::new, |l| local_values(doc, l));
         let mut key = None;
         if let Some(m) = self.memo.as_ref().filter(|_| !work::varied()) {
-            let k = crate::storage::oplog::doc(|o| {
+            let k = crate::types::bson::doc(|o| {
                 vars.iter().for_each(|(n, x)| o.raw(x.t, n.as_bytes(), &x.b));
                 v.iter().for_each(|x| o.raw(x.t, b"", &x.b));
             });
@@ -1069,14 +1059,14 @@ impl Lookup {
         }
         let mut pipe = f.0.clone();
         if let Some(f) = self.foreign.as_ref().filter(|_| !v.is_empty()) {
-            let eq = |x: &V| crate::storage::oplog::doc(|o| o.doc(&f.s, &crate::storage::oplog::doc(|o| o.raw(x.t, b"$eq", &x.b))));
+            let eq = |x: &V| crate::types::bson::doc(|o| o.doc(&f.s, &crate::types::bson::doc(|o| o.raw(x.t, b"$eq", &x.b))));
             let m = match &v[..] {
                 [x] => eq(x),
                 // a regular expression among them stands for itself
-                v if v.iter().any(|x| x.t == REGEX) => crate::storage::oplog::doc(|o| o.raw(ARRAY, b"$or", &V::array(v.iter().map(|x| V::own(DOC, eq(x)))).b)),
-                v => crate::storage::oplog::doc(|o| o.doc(&f.s, &crate::storage::oplog::doc(|o| o.raw(ARRAY, b"$in", &V::array(v.iter().map(|x| V::new(x.t, &x.b))).b)))),
+                v if v.iter().any(|x| x.t == REGEX) => crate::types::bson::doc(|o| o.raw(ARRAY, b"$or", &V::array(v.iter().map(|x| V::own(DOC, eq(x)))).b)),
+                v => crate::types::bson::doc(|o| o.doc(&f.s, &crate::types::bson::doc(|o| o.raw(ARRAY, b"$in", &V::array(v.iter().map(|x| V::new(x.t, &x.b))).b)))),
             };
-            pipe.insert(0, crate::storage::oplog::doc(|o| o.doc("$match", &m)));
+            pipe.insert(0, crate::types::bson::doc(|o| o.doc("$match", &m)));
         }
         Ok((crate::sharding::router::other(env.dbname, &self.from, pipe, &vars, 0)?, key))
     }
@@ -1183,7 +1173,7 @@ impl Stage {
     }
     /// What such a stage makes of so many documents.
     fn count(&self, n: i64) -> Vec<u8> {
-        crate::storage::oplog::doc(|d| match self {
+        crate::types::bson::doc(|d| match self {
             Stage::Count(f) => d.int(f, n),
             Stage::Group(Key::Ex(Ex::Const(id)), acc) => {
                 d.raw(if id.t == MISSING { NULL } else { id.t }, b"_id", &id.b);
@@ -1662,7 +1652,7 @@ impl Agg {
         let part = token.map_or(0, |t| t.fragment);
         match stages.last_mut() {
             Some(Stage::Split(n)) => *n = part,
-            _ if part > 0 => return err(280, "To resume from a split event, the $changeStream pipeline must include a $changeStreamSplitLargeEvent stage"),
+            _ if part > 0 => return err(CHANGE_STREAM_FATAL_ERROR, "To resume from a split event, the $changeStream pipeline must include a $changeStreamSplitLargeEvent stage"),
             _ => {}
         }
         Ok(Agg { cursor: None, token, next: None, tap: Some(tap), dry: false, input: vec![], aside: false, pipe: Pipe::new(stages), covered: false, counted: None, moved: false, pos: 0, given: 0, done: false, lead: false, tells: false })
@@ -1744,7 +1734,7 @@ impl Agg {
             // what the view shows, then what is asked of it
             depth += 1;
             if depth >= 20 {
-                return err(165, "View depth too deep or view cycle detected; maximum depth is 20");
+                return err(VIEW_DEPTH_LIMIT_EXCEEDED, "View depth too deep or view cycle detected; maximum depth is 20");
             }
             let p = El { t: ARRAY, key: b"", v: &v.pipeline };
             if fickle(p.v) {
@@ -1781,7 +1771,7 @@ impl Agg {
         }
         let Some(c) = coll else {
             if from.is_none() {
-                return err(73, "{aggregate: 1} is not valid for this pipeline; a collection name is needed");
+                return err(INVALID_NAMESPACE, "{aggregate: 1} is not valid for this pipeline; a collection name is needed");
             }
             a.pipe = Pipe::new(stages);
             return Ok(a);
@@ -2031,10 +2021,10 @@ impl Agg {
         if self.token.is_some() {
             let Some(t) = Token::of(d) else {
                 return err(
-                    280,
+                    CHANGE_STREAM_FATAL_ERROR,
                     format!(
                         "Encountered an event whose _id field, which contains the resume token, was modified by the pipeline. Modifying the _id field of an event makes it impossible to resume the stream from that point. Only transformations that retain the unmodified _id field are allowed. Found: {}",
-                        get(d, b"_id").map_or("no _id".into(), |e| expr::json(&e))
+                        get(d, b"_id").map_or("no _id".into(), |e| show::json(&e))
                     ),
                 );
             };
@@ -2104,7 +2094,7 @@ pub fn parse_update(u: &El) -> Res<Vec<Stage>> {
         return v;
     }
     match stage::beyond_update(u) {
-        Some(n) => err(72, format!("{n} is not allowed to be used within an update")),
+        Some(n) => err(INVALID_OPTIONS, format!("{n} is not allowed to be used within an update")),
         None => v,
     }
 }

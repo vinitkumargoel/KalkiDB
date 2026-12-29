@@ -149,7 +149,7 @@ impl Runs {
         // half of the room is for the data, however many large queries there are
         let room = Room(size as u64);
         if log.tight_for(ON_DISK.fetch_add(room.0, Relaxed) + room.0) {
-            return err(14031, "The disk is too full to go on there with what does not fit in memory");
+            return err(OUT_OF_DISK_SPACE, "The disk is too full to go on there with what does not fit in memory");
         }
         let r = match runs {
             Some(r) => r,

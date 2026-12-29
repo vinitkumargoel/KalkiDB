@@ -43,6 +43,7 @@ pub fn counter() -> Arc<AtomicU64> {
 }
 /// Runs a command that is not in the pool as a network thread does. It must not wait here either: the program that is to
 /// open the gate may wait for this thread, and so may a transaction that begins.
+#[cfg(feature = "embed")]
 pub fn swift<T>(busy: &AtomicU64, f: impl FnOnce() -> T) -> T {
     busy.fetch_add(1, SeqCst);
     let r = free(f);
@@ -98,7 +99,7 @@ pub fn close(db: &Db, most: Option<Duration>) -> Res<u32> {
     own().gate.shut.store(true, SeqCst);
     let mut look = || {
         work::look()?;
-        if until.is_some_and(|u| Instant::now() >= u) { err(24, "Timed out waiting for the writes under way to end") } else { Ok(()) }
+        if until.is_some_and(|u| Instant::now() >= u) { err(LOCK_TIMEOUT, "Timed out waiting for the writes under way to end") } else { Ok(()) }
     };
     let loops = own().gate.loops.lock().unwrap().clone();
     let r = loops.iter().try_for_each(|l| {

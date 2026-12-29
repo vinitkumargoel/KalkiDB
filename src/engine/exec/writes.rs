@@ -15,13 +15,13 @@ impl<'a> Target<'a> {
     /// May a transaction write here at all?
     fn open(&self) -> Res<()> {
         if self.view.is_some() && self.c.capped.is_some() {
-            return err(263, format!("Collection '{}' is a capped collection. Writes in transactions are not allowed on capped collections.", self.c.ns));
+            return err(OPERATION_NOT_SUPPORTED_IN_TRANSACTION, format!("Collection '{}' is a capped collection. Writes in transactions are not allowed on capped collections.", self.c.ns));
         }
         if self.view.is_some() && self.c.series {
-            return err(263, format!("Cannot write to a time-series collection in a multi-document transaction: {}", self.c.ns));
+            return err(OPERATION_NOT_SUPPORTED_IN_TRANSACTION, format!("Cannot write to a time-series collection in a multi-document transaction: {}", self.c.ns));
         }
         if self.view.is_some_and(|v| self.c.drop.load(Acquire) || self.c.altered.load(Acquire) > v.snap.ts) {
-            return err(crate::storage::mvcc::CONFLICT, format!("Caused by :: Unable to write to collection '{}' due to catalog changes; please retry the operation :: Please retry your operation or multi-document transaction.", self.c.ns));
+            return err(crate::base::err::WRITE_CONFLICT, format!("Caused by :: Unable to write to collection '{}' due to catalog changes; please retry the operation :: Please retry your operation or multi-document transaction.", self.c.ns));
         }
         Ok(())
     }
@@ -139,7 +139,7 @@ fn change_first<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut dyn
             })
         });
         match found {
-            Err(e) if e.code == KILLED => {
+            Err(e) if e.code == QUERY_PLAN_KILLED => {
                 plan_again(c, run, e)?;
                 continue;
             }
@@ -277,7 +277,7 @@ fn find_few(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, few: usize, passed
     });
     run.budget = budget;
     match r {
-        Err(e) if e.code == KILLED => return Ok(None), // the pool makes another plan
+        Err(e) if e.code == QUERY_PLAN_KILLED => return Ok(None), // the pool makes another plan
         r => r?,
     }
     if fits && rids.is_empty() {
@@ -379,7 +379,7 @@ fn list_passed(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, passed: &mut Pa
             passed.note(rid, doc);
             Ok(true)
         }) {
-            Err(e) if e.code == KILLED => {
+            Err(e) if e.code == QUERY_PLAN_KILLED => {
                 plan_again(c, run, e)?;
                 rids.clear();
                 continue;

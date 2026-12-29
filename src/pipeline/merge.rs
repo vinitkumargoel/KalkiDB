@@ -7,14 +7,13 @@ use crate::base::err::*;
 use crate::language::expr::{self, Ex};
 use crate::storage::index::Index;
 use crate::storage::log::Log;
-use crate::storage::mvcc::WAIT;
 use crate::storage::options::Options;
 use crate::pipeline::out::check_target;
 use crate::language::query::{M, Path};
 use crate::pipeline::stage::{At, choice, fields, named, path, variables};
 use crate::storage::oplog;
 use crate::storage::store::{Coll, Data, valid_db};
-use crate::language::update::{Update, new_oid};
+use crate::language::update::Update;
 use crate::base::work::{self, Mem};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Acquire;
@@ -148,7 +147,7 @@ impl Merge {
         self.n = 0;
         match first {
             Some(e) => Err(e),
-            None if alone && self.r.missed == Missed::Fail => err(13113, format!("{NAME} could not find a matching document in the target collection for at least one document in the source collection")),
+            None if alone && self.r.missed == Missed::Fail => err(MERGE_STAGE_NO_MATCHING_DOCUMENT, format!("{NAME} could not find a matching document in the target collection for at least one document in the source collection")),
             None => Ok(()),
         }
     }
@@ -179,7 +178,7 @@ impl Merge {
                 let vars = if r.lets.is_empty() { None } else { docs.next() };
                 // null would find another one, and be the _id of what is added
                 let made = (r.on.iter().any(|p| p.s == "_id") && get(d, b"_id").is_none()).then(|| {
-                    oplog::doc(|o| {
+                    doc(|o| {
                         o.raw(OID, b"_id", &new_oid());
                         iter(d).for_each(|e| o.el(&e));
                     })
@@ -215,7 +214,7 @@ impl Merge {
         self.n = 0;
         match first {
             Some(e) => Err(e),
-            None if alone && self.r.missed == Missed::Fail => err(13113, format!("{NAME} could not find a matching document in the target collection for at least one document in the source collection")),
+            None if alone && self.r.missed == Missed::Fail => err(MERGE_STAGE_NO_MATCHING_DOCUMENT, format!("{NAME} could not find a matching document in the target collection for at least one document in the source collection")),
             None => Ok(()),
         }
     }
@@ -261,7 +260,7 @@ impl Rules {
     }
     /// The update that merges a document.
     fn statement(&self, d: &[u8], vars: Option<&[u8]>, up: bool) -> Vec<u8> {
-        crate::storage::oplog::doc(|o| {
+        crate::types::bson::doc(|o| {
             let q = o.begin_el(DOC, b"q");
             for p in &self.on {
                 let e = agg::under(d, &p.segs).unwrap_or(El::MISSING);
@@ -270,7 +269,7 @@ impl Rules {
                 o.end(x);
             }
             o.end(q);
-            let with = |o: &mut Vec<u8>, op: &str| o.doc("u", &crate::storage::oplog::doc(|o| o.doc(op, d)));
+            let with = |o: &mut Vec<u8>, op: &str| o.doc("u", &crate::types::bson::doc(|o| o.doc(op, d)));
             match &self.matched {
                 Matched::Replace | Matched::Fail => o.doc("u", d),
                 Matched::Merge => with(o, "$set"),
@@ -366,10 +365,10 @@ impl Rules {
             return err(5786800, format!("{NAME} 'into' field cannot be an empty string"));
         }
         if self.db.contains('.') {
-            return err(73, format!("'.' is an invalid character in a db name: {}", self.db));
+            return err(INVALID_NAMESPACE, format!("'.' is an invalid character in a db name: {}", self.db));
         }
         if !valid_db(&self.db) {
-            return err(73, format!("Invalid namespace specified '{}'", self.ns()));
+            return err(INVALID_NAMESPACE, format!("Invalid namespace specified '{}'", self.ns()));
         }
         named(NAME, &self.coll, at)?;
         check_target("Cannot $merge", (31319, 31320), &self.db, &self.coll)
@@ -467,7 +466,7 @@ impl Rules {
             return Ok(true);
         };
         if let Some(id) = get(doc, b"_id").filter(|id| matches!(id.t, ARRAY | REGEX | UNDEF) && matches!(self.matched, Matched::Replace | Matched::Merge)) {
-            return err(53, format!("The '_id' value cannot be of type {}", type_name(id.t)));
+            return err(INVALID_ID_FIELD, format!("The '_id' value cannot be of type {}", type_name(id.t)));
         }
         let u = match (&self.matched, pipe) {
             (Matched::Fail, _) => {
@@ -512,7 +511,7 @@ impl Rules {
             66 => "$merge failed to update the matching document, did you attempt to modify the _id or the shard key?",
             _ => "",
         };
-        let whole = e.code == 121 && self.missed == Missed::Insert && matches!(self.matched, Matched::Replace | Matched::Merge | Matched::Keep);
+        let whole = e.code == DOCUMENT_VALIDATION_FAILURE && self.missed == Missed::Insert && matches!(self.matched, Matched::Replace | Matched::Merge | Matched::Keep);
         let e = if fails || whole || e.msg.starts_with("Plan executor error during update") { e } else { e.writing("update") };
         if what.is_empty() { e } else { e.inside(what) }
     }
