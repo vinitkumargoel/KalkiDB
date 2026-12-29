@@ -103,9 +103,6 @@ pub fn spec(name: &str) -> Option<Spec> {
         _ => return Option::None,
     })
 }
-pub fn host() -> String {
-    crate::base::sys::host_name()
-}
 /// The documents of $querySettings, $currentOp, $listSessions, $listLocalSessions, $queryStats, $listClusterCatalog and $listCatalog.
 pub fn source(cx: &mut Cx, name: &str, e: &El) -> Res<Vec<u8>> {
     let mut o = vec![];
