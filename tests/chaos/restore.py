@@ -70,15 +70,27 @@ def differs(want, got):
 class Work:
     """Clients that change everything there is to change, and can be made to stand still for a look."""
 
-    def __init__(self, s, seed):
+    def __init__(self, s, seed, begins=True):
         self.s, self.bad, self.over, self.n = s, [], False, 0
         self.gate, self.busy, self.held = threading.Condition(), 0, False
-        c = s.client()
+        if begins:
+            self.begin(s.client(), seed)
+        self.start(seed)
+
+    @classmethod
+    def again(cls, s, seed):
+        """Goes on with the data that another one has left."""
+        return cls(s, seed, False)
+
+    def begin(self, c, seed):
         c.app.bank.insert_many([{"_id": i, "n": 100} for i in range(20)])
         c.app.bank.create_index([("n", 1)])
         c.app.source.insert_many([{"_id": i, "x": "s" * 700} for i in range(1500)])
         c.app.create_collection("ring", capped=True, size=60000, max=300)
         c.app.create_collection("seq")
+
+    def start(self, seed):
+        self.seed = seed
         kinds = [self.count, self.count, self.pay, self.pay, self.update, self.structure, self.out, self.users]
         self.threads = [threading.Thread(target=self.run, args=(f, random.Random(seed * 100 + i), i), daemon=True) for i, f in enumerate(kinds)]
         for t in self.threads:
@@ -105,14 +117,14 @@ class Work:
             i += 1
 
     def count(self, c, R, who, i):
-        c.app.seq.insert_one({"_id": f"{who}/{i}", "w": who, "n": i, "x": "x" * R.randrange(2000)})
+        c.app.seq.insert_one({"_id": f"{self.seed}/{who}/{i}", "w": who, "n": i, "x": "x" * R.randrange(2000)})
 
     def pay(self, c, R, who, i):
         a, b = R.sample(range(20), 2)
         with c.start_session() as s, s.start_transaction():
             c.app.bank.update_one({"_id": a}, {"$inc": {"n": -1}}, session=s)
             c.app.bank.update_one({"_id": b}, {"$inc": {"n": 1}}, session=s)
-            c.app.paid.insert_one({"_id": f"{who}/{i}", "a": a, "b": b, "x": "t" * R.choice([10, 10, 200000])}, session=s)
+            c.app.paid.insert_one({"_id": f"{self.seed}/{who}/{i}", "a": a, "b": b, "x": "t" * R.choice([10, 10, 200000])}, session=s)
 
     def update(self, c, R, who, i):
         k = R.randrange(60)

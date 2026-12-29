@@ -147,7 +147,7 @@ Of the 561 features we test, 538 give MongoDB's answer in every case and 23 diff
 
 ## Before you rely on it
 
-A single server passes all our tests that kill it, cut its power, fill its disk and attack it. What it doesn't have yet is months of real use, so keep [backups](docs/backups.md) and check these:
+A single server passes all our tests that kill it, cut its power, fill its disk and attack it. What it doesn't have yet is months of real use, so keep [a backup with `--backupTo`](docs/backups.md) and check these:
 
 - **Sharding is the newest part.** Its known faults are fixed and it passes our tests, but use a single server or a replica set where you can.
 - **Indexes must fit in memory.** A start also reads and checks all data, so big collections start more slowly.
@@ -173,7 +173,7 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 - [Repairing damaged data](docs/repair.md): what `--repairTo` saves, and what its report means
 - [Inside your application](docs/embedded.md): Python, Node.js, Rust and C, without a server
 - [KalkiDB or SQLite?](docs/sqlite.md): numbers, features, and which to take when
-- [Backups](docs/backups.md): copying the data while it is in use, restoring it, and undoing a mistake
+- [Backups](docs/backups.md): saving every change on another machine, copying the data while it is in use, restoring it, and undoing a mistake
 - [After a disaster](docs/recovery.md): damaged files, lost members, lost passwords and a wrong clock
 - [Images and websites](docs/images-and-websites.md): keeping files, or a whole site, in the database
 - [Limits](docs/limits.md): what differs from MongoDB
