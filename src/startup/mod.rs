@@ -15,7 +15,7 @@ use crate::doors::{self, agents, dashboard, http, web_server};
 use crate::network::{net, tls::Tls, unread};
 use crate::pipeline::stages::out;
 use crate::replication::{self, repl::Repl};
-use crate::sharding::{cluster, mesh, router, shard};
+use crate::sharding::{afar, cluster, mesh, router, shard};
 use crate::storage::{cols, log, store, store::Db};
 use crate::terminal::{cli, shell};
 use crate::types::bson::{DOC, El};
@@ -103,6 +103,7 @@ fn serve() {
     if o.part != Part::None {
         mesh::meet(&srv);
     }
+    afar::meet(&srv);
     let (colls, docs) = {
         let c = srv.db.catalog().unwrap();
         (c.colls.len(), c.colls.values().map(|c| c.read().ids.count).sum::<usize>())

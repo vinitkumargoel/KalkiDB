@@ -20,7 +20,7 @@ mod send;
 mod session;
 mod write;
 pub use merge::{Merge, chores};
-pub use send::{again, at_first, command, know_shards, pass_on, send_all, shard_key, sharded};
+pub use send::{again, at_first, command, know_shards, pass_on, send_all, sharded};
 pub use session::{moment, options, options_of, resume};
 pub use pipeline::other;
 pub use write::{Act, write};
@@ -49,6 +49,9 @@ pub fn run(cx: &mut Cx, local: Handler, o: &mut Vec<u8>) -> Res<()> {
     r
 }
 fn go(cx: &mut Cx, local: Handler, o: &mut Vec<u8>) -> Res<()> {
+    session::during(|| carry_out(cx, local, o))
+}
+fn carry_out(cx: &mut Cx, local: Handler, o: &mut Vec<u8>) -> Res<()> {
     if cx.name == "getMore" || cx.name == "bulkWrite" {
         cx.run.heavy()?;
         if cx.name == "bulkWrite" {
