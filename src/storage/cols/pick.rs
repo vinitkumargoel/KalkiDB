@@ -5,7 +5,7 @@ use crate::base::work;
 use crate::language::query::M;
 use crate::storage::log::Log;
 use crate::storage::store::Data;
-use super::{BLOCK, UNSURE, WORD, simd};
+use super::{BLOCK, UNSURE, WORD, ZONE, simd};
 use super::column::Body;
 use super::filter::{Test, Told, compile};
 use super::num::{NIL, NONE, Num, PLAIN, SHORT};
@@ -62,6 +62,14 @@ impl<'a> Pick<'a> {
         let mut docs = 0;
         let (mut said, mut at, end) = ([(0, 0); BLOCK], from / WORD, to.div_ceil(WORD));
         while at < end {
+            // a zone without a match needs no look at its rows
+            if self.test.misses(at * WORD / ZONE) {
+                let next = ((at * WORD / ZONE + 1) * (ZONE / WORD)).min(end);
+                docs += (at..next).map(|w| (self.s.live[w] & within(w, from, to)).count_ones() as u64).sum::<u64>();
+                work::spend(4 * (next - at))?;
+                at = next;
+                continue;
+            }
             let said = &mut said[..(BLOCK - at % BLOCK).min(end - at)];
             self.test.words(at, said);
             for (w, (sure, may)) in (at..).zip(&*said) {

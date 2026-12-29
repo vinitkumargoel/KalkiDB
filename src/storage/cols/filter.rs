@@ -216,6 +216,17 @@ impl Test<'_> {
             Test::Codes(..) | Test::Bits(..) | Test::Whole(..) | Test::Real(..) | Test::Each(..) | Test::There(..) => s.cols.iter().all(|c| c.odd == 0),
         }
     }
+    /// Is it sure without a look at the rows of a zone that none of them matches?
+    pub(super) fn misses(&self, zone: usize) -> bool {
+        match self {
+            Test::Whole(n, lo, hi, _) => n.tags.is_none() && n.zones.get(zone).is_none_or(|z| z.0 as i64 > *hi || (z.1 as i64) < *lo),
+            // (NaN is in no range)
+            Test::Real(n, lo, hi, _) => n.tags.is_none() && n.zones.get(zone).is_none_or(|z| f64::from_bits(z.0) > *hi || f64::from_bits(z.1) < *lo),
+            Test::And(v) => v.iter().any(|t| t.misses(zone)),
+            Test::Or(v) => v.iter().all(|t| t.misses(zone)),
+            _ => false,
+        }
+    }
     /// What it says of each of so many words from `w` on, all in one zone. A range of numbers is looked for in all of them at once.
     pub(super) fn words(&self, w: usize, out: &mut [Two]) {
         let mut found = [0; BLOCK];
@@ -271,7 +282,11 @@ impl Test<'_> {
                 if few.len() < 4 {
                     few.iter().for_each(|x| sure |= simd::eq16(c, *x));
                 } else {
-                    c.iter().enumerate().for_each(|(i, c)| sure |= (ok[*c as usize] as u64) << i);
+                    // eight at a time, as this is most of what a filter on many values takes: that is twice as fast as one by one
+                    let ok = |c: u16| ok[c as usize] as u64;
+                    for (i, c) in c.as_chunks::<8>().0.iter().enumerate() {
+                        sure |= (ok(c[0]) | ok(c[1]) << 1 | ok(c[2]) << 2 | ok(c[3]) << 3 | ok(c[4]) << 4 | ok(c[5]) << 5 | ok(c[6]) << 6 | ok(c[7]) << 7) << (8 * i);
+                    }
                 }
                 (sure, sure | simd::eq16(c, ODD))
             }
