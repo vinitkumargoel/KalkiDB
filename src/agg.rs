@@ -1478,7 +1478,7 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
     let scan = cu.places(env.run)?.is_some();
     // (a field in a document that is missing in it as a whole would need more care)
     let deep = cu.fills() && names.iter().any(|n| n.contains('.'));
-    let whole = scan || any_order && !deep && cu.broad(env.run)?;
+    let whole = scan || any_order && !deep && cu.broad(env.run, &names)?;
     let (Key::Ex(by) | Key::Bucket(by, ..) | Key::Field(_, by)) = &*key;
     let kind = std::mem::discriminant(&*key);
     let args: Vec<_> = accs.iter().map(|a| (a.op, &a.arg)).collect();
@@ -1487,11 +1487,12 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
         return Ok(());
     }
     if whole {
+        let values = names.len();
         crate::cols::fields(&cu.q.filter, &mut names);
         // an index reads fewer documents
         let reads = if scan { Reads::All } else { cu.tally(env.run)?.map_or(Reads::All, |n| Reads::Some(n as usize)) };
         env.run.keys = keys;
-        if !crate::cols::prepare(&cu.c, &env.db.log, &names, true, reads, env.run)? {
+        if !crate::cols::prepare(&cu.c, &env.db.log, &names, values, reads, env.run)? {
             return Ok(());
         }
     }
@@ -1541,7 +1542,7 @@ fn grouped_by_index(cu: &Cursor, names: &[String], (key, accs): (&Key, &[AccDef]
     let (mut at, mut rids) = (Some((0, vec![])), vec![]);
     let can = cu.records(&*cu.c.look()?, env.run, &mut Some((0, vec![])), 0, &mut rids);
     let Some(n) = (if can { cu.tally(env.run)? } else { None }) else { return Ok(false) };
-    if !crate::cols::prepare(&cu.c, &env.db.log, names, true, Reads::Some(n as usize), env.run)? {
+    if !crate::cols::prepare(&cu.c, &env.db.log, names, names.len(), Reads::Some(n as usize), env.run)? {
         return Ok(false);
     }
     env.run.keys -= n as u64;

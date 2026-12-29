@@ -53,6 +53,52 @@ def nothing_and_null(c, t):
     assert said.count(said[0]) == 5, said
 
 @rule()
+def strings_that_differ(c, t):
+    """A column that can't give its values back is of no use to a $group, which must not go to the end of the collection for it."""
+    fill(t, 150000, lambda i: {"_id": i, "name": f"somebody {i}", "b": i % 90})
+    q = [{"$group": {"_id": "$name", "n": {"$sum": "$b"}}}, {"$group": {"_id": None, "n": {"$sum": "$n"}, "of": {"$sum": 1}}}]
+    before = status(c)["columnBytes"]
+    for _ in range(5): assert list(t.aggregate(q)) == [{"_id": None, "n": sum(i % 90 for i in range(150000)), "of": 150000}] and status(c)["columnBytes"] <= before + 1000, status(c)
+    find = lambda: [d["_id"] for d in t.find({"name": "somebody 77"})]
+    for _ in range(4): assert find() == [77]
+    reads(c, find)  # which still gets one
+
+@rule()
+def time_between(c, t):
+    """$dateDiff between fields with many different dates, of which some are missing, null or long ago."""
+    day = datetime.datetime(2025, 1, 1); H = datetime.timedelta(hours=1)
+    def doc(i):
+        d = {"_id": i, "k": i % 7, "a": day + i * H / 7}
+        if i % 5: d["b"] = None if i % 11 == 0 else d["a"] + H * (i % 1000 / 3 - 40)
+        if i % 999 == 0: d["a"] = datetime.datetime(1900, 1, 1, 0, 0, 0, 1000)
+        return d
+    fill(t, 40000, doc)
+    for unit in ["millisecond", "second", "minute", "hour", "day", "week", "month"]:
+        lapse = {"$dateDiff": {"startDate": "$a", "endDate": "$b", "unit": unit}}
+        g = {"$group": {"_id": "$k", "s": {"$sum": lapse}, "m": {"$avg": lapse}, "n": {"$sum": 1}}}
+        want = groups(t, {"$match": {"$expr": {"$gte": ["$_id", 0]}}}, g, hint="_id_")
+        said = [groups(t, g) for _ in range(4)] + [groups(t, {"$match": {"a": {"$exists": True}}}, g) for _ in range(3)]
+        assert all(x == want for x in said), unit
+        if unit not in ("week", "month"): reads(c, lambda: groups(t, g))
+    t.update_one({"_id": 3}, {"$set": {"b": "never"}})
+    for _ in range(3):
+        try: groups(t, g); assert False
+        except PyMongoError as e: assert e.code == 7157922, e
+
+@rule()
+def an_index_that_covers(c, t):
+    """It is read until there are columns, and then these if it has more than a few keys to give."""
+    fill(t, 200000, lambda i: {"_id": i, "a": i % 80, "b": i % 7, "v": i % 1000 / 4, **({"w": i} if i % 3 else {})})
+    q = lambda n: [{"$match": {"a": {"$lt": n}, "b": {"$gte": 3}}}, {"$group": {"_id": None, "n": {"$sum": 1}, "v": {"$sum": "$v"}, "w": {"$max": "$w"}, "l": {"$min": "$w"}}}]
+    t.create_index([("a", 1), ("b", 1), ("v", 1), ("w", 1)])
+    want = {n: groups(t, *q(n)) for n in (1, 2)}; assert status(c)["columnReads"] == 0
+    for _ in range(3): assert groups(t, *q(2), hint={"$natural": 1}) == want[2]
+    reads(c, lambda: groups(t, *q(2)))
+    for k in (1, 2): assert groups(t, *q(k)) == want[k]
+    t.insert_one({"_id": -1, "a": 0, "b": 5, "v": 0.5, "w": 10 ** 9}); want = groups(t, *q(2), hint={"$natural": 1})
+    assert groups(t, *q(2)) == want and "1000000000" in want[0]
+
+@rule()
 def the_second_query(c, t):
     fill(t, 50000, lambda i: {"_id": i, "a": i % 50, "b": i, "c": i % 9, "d": i, "e": i})
     for q in [lambda: t.count_documents({"a": 1}), lambda: list(t.find().sort("b", 1).limit(3)), lambda: t.distinct("c"), lambda: list(t.aggregate([{"$group": {"_id": None, "n": {"$sum": "$d"}}}])), lambda: list(t.aggregate([{"$match": {"e": 1}}, {"$group": {"_id": None, "n": {"$push": "$$ROOT"}}}]))]:
@@ -142,7 +188,7 @@ def a_batch_makes_no_column(c, t):
 @rule()
 def one_write_before_each_query(c, t):
     """What turns out not to be possible with columns alone still uses the one of the filter."""
-    fill(t, 300000, lambda i: {"_id": i, "city": i % 300, "arr": [i, i + 1], "g": i % 9, **({"s": "x" * 900 + str(i)} if i < 60000 else {})})
+    fill(t, 300000, lambda i: {"_id": i, "city": i % 300, "arr": [i, i + 1], "g": i % 9, **({"s": "x" * 900 + str(i % 5000)} if i < 60000 else {})})
     for q in [lambda: list(t.find({"city": 7}).sort("arr", 1).limit(10)), lambda: t.distinct("arr", {"city": 7}), lambda: list(t.aggregate([{"$match": {"city": 7}}, {"$group": {"_id": "$arr"}}]))]:
         for _ in range(4): q()
         for i in range(4): t.update_one({"_id": i}, {"$inc": {"city": 1}}); reads(c, q)

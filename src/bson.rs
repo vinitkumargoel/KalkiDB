@@ -348,6 +348,27 @@ pub fn get<'a>(doc: &'a [u8], key: &[u8]) -> Option<El<'a>> {
     }
     None
 }
+/// So many names at most for `get_all`.
+pub const AT_ONCE: usize = 64;
+/// The first fields with these names, found in one walk: `out` has a place for each, and keeps what was there for those that are missing.
+/// Of names that are given twice only the first is looked for.
+pub fn get_all<'a>(doc: &'a [u8], names: &[&[u8]], out: &mut [El<'a>]) {
+    let mut left = names.len();
+    let mut met = 0u64;
+    for e in iter(doc) {
+        for (i, n) in names.iter().enumerate() {
+            if n.len() == e.key.len() && met >> i & 1 == 0 && same_bytes(n, e.key) {
+                out[i] = e;
+                met |= 1 << i;
+                left -= 1;
+                break;
+            }
+        }
+        if left == 0 {
+            return;
+        }
+    }
+}
 /// Follows a dotted path through documents only (no arrays).
 pub fn get_path<'a>(doc: &'a [u8], path: &[u8]) -> Option<El<'a>> {
     let mut d = doc;

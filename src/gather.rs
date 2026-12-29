@@ -4,7 +4,7 @@
 use crate::acc::{AccDef, Op, St};
 use crate::agg::{Hash64, Key, set_path};
 use crate::bson::*;
-use crate::cols::{Field, Order, Store};
+use crate::cols::{Field, Moments, Order, Store};
 use crate::err::*;
 use crate::expr::{Ctx, Ex};
 use crate::groups::Groups;
@@ -523,6 +523,29 @@ impl<'a> Calc<'a> {
     }
 }
 
+/// How many times a unit of time begins between two dates of each row, as $dateDiff counts. None where one of them is missing or null.
+struct Lapse<'a> {
+    from: Moments<'a>,
+    to: Moments<'a>,
+    unit: i64,
+}
+impl<'a> Lapse<'a> {
+    fn new(e: &Ex, s: &'a Store) -> Option<Lapse<'a>> {
+        let Ex::Call(c) = e else { return None };
+        let unit = crate::date_ops::span(c)?;
+        let date = |i: usize| match &c.args[i] {
+            e @ Ex::Path(None, _) => s.field(&named(e).pop()?)?.moments(),
+            _ => None,
+        };
+        Some(Lapse { from: date(0)?, to: date(1)?, unit })
+    }
+    #[inline(always)]
+    fn of(&self, row: usize) -> Option<i64> {
+        let (a, b) = (self.from.of(row)?, self.to.of(row)?);
+        Some(b.div_euclid(self.unit) - a.div_euclid(self.unit))
+    }
+}
+
 /// Where an accumulator gets its values from.
 enum From<'a> {
     Fixed(&'a V<'static>),
@@ -530,6 +553,7 @@ enum From<'a> {
     /// Worked out once for each combination.
     Table(Kinds<'a>),
     Calc(Calc<'a>),
+    Lapse(Lapse<'a>),
 }
 impl<'a> From<'a> {
     /// None: it would have to be worked out for so many rows that this is best left to the threads that read the documents.
@@ -546,6 +570,12 @@ impl<'a> From<'a> {
             && let Some((c, true)) = Calc::new(&a.arg, s)
         {
             return Some(From::Calc(c));
+        }
+        if matches!(a.op, Op::Sum | Op::Avg)
+            && k.space() > BATCH
+            && let Some(l) = Lapse::new(&a.arg, s)
+        {
+            return Some(From::Lapse(l));
         }
         (!k.many()).then_some(From::Table(k))
     }
@@ -668,6 +698,7 @@ pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Wa
             From::Table(k) => k.size(),
             From::Field(f) => f.numbered().unwrap_or(0) * 24,
             From::Calc(c) => c.held(),
+            From::Lapse(l) => l.from.held() + l.to.held(),
             From::Fixed(_) => 0,
         };
         if held > ROOM {
@@ -681,7 +712,7 @@ pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Wa
         beside.push(match (a.op, f) {
             (_, From::Fixed(v)) if sum && matches!(v.t, I32 | I64) => Beside::Times,
             (_, From::Field(f)) if sum => Small::new(*f, s.rows()).map_or(Beside::Sums(vec![]), |x| Beside::Small(x, vec![])),
-            (_, From::Calc(_)) => Beside::Sums(vec![]),
+            (_, From::Calc(_) | From::Lapse(_)) => Beside::Sums(vec![]),
             (Op::First, From::Field(_)) => Beside::First(vec![]),
             (Op::Last, From::Field(_)) => Beside::Last,
             (Op::Min | Op::Max, From::Field(f)) => match (f.wholes(), f.reals(), f.codes()) {
@@ -765,6 +796,11 @@ pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Wa
                             c.run(rows, &mut reals);
                             gs.iter().zip(&reals).for_each(|(g, x)| t[*g as usize].add_f64(*x));
                         }
+                        From::Lapse(l) => gs.iter().enumerate().for_each(|(i, g)| {
+                            if let Some(x) = l.of(rows.at(i)) {
+                                t[*g as usize].add_whole(x, true);
+                            }
+                        }),
                         From::Field(f) => {
                             if let Some(v) = f.reals() {
                                 rows.with(v, &gs, |g, x| t[g as usize].add_f64(f64::from_bits(x)));
@@ -844,7 +880,7 @@ pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Wa
                             }
                             gs.iter().zip(&nums).try_for_each(|(g, n)| take(*g, l, V::of(kinds.vals[*n as usize].el())))?;
                         }
-                        From::Calc(_) => {}
+                        From::Calc(_) | From::Lapse(_) => {}
                     }
                     // what collects so much under one lock gains nothing here
                     mem.grow(std::mem::take(&mut grew))?;

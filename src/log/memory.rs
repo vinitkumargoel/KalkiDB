@@ -5,7 +5,8 @@ use super::*;
 pub(super) const COLD: u32 = 30;
 /// The pages last found in memory: their number, and in the lower half the second in which that was. To ask the kernel takes longer
 /// than to read a document, and most are read again and again.
-pub(super) static FOUND: [AtomicU64; 1 << 15] = [const { AtomicU64::new(0) }; 1 << 15];
+/// There are enough of them for half a gigabyte: with fewer, whoever reads documents in the order of an index asked anew for nearly each.
+pub(super) static FOUND: [AtomicU64; 1 << 17] = [const { AtomicU64::new(0) }; 1 << 17];
 /// What is read from the disk in one go where documents next to each other are needed.
 pub(super) const PIECE: u64 = 1 << 20;
 /// So many of these a scan asks for ahead of its place.
