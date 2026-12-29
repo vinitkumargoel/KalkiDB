@@ -2,7 +2,7 @@
 use crate::base::{fail, report, waits, work};
 use crate::base::events::{self, Event};
 use crate::base::lock::Mutex;
-use crate::commands::{admin, params};
+use crate::commands::params;
 use crate::commands::cmd::cursors::Cur;
 use crate::commands::status::{Counters, Stats};
 use crate::network::news::Book;
@@ -74,7 +74,7 @@ pub struct Server {
 impl Server {
     /// This server's name and port, as replies give them.
     pub fn host(&self) -> String {
-        format!("{}:{}", admin::host(), self.port)
+        format!("{}:{}", crate::base::sys::host_name(), self.port)
     }
     pub fn new(db: Arc<Db>, repl: Option<Arc<Repl>>, auth: bool, port: u16, tls: Option<Tls>, max_conns: i64, mesh: Option<Mesh>) -> Server {
         let settled = AtomicBool::new(db.catalog().is_ok_and(|c| !c.users.is_empty()));
@@ -137,6 +137,7 @@ impl Server {
         let mut full: Option<Instant> = None;
         let mut more = false;
         loop {
+            self.db.bring_in(|| self.quit.load(Acquire) || crate::base::stop::stopped() || fail::failed());
             for _ in 0..if more { 1 } else { 5 } {
                 std::thread::park_timeout(Duration::from_millis(if more { 0 } else { 200 })); // whoever sets `quit` may wake it
                 if fail::failed() {
@@ -158,6 +159,7 @@ impl Server {
             }
             crate::network::unread::tidy();
             crate::base::spare::tidy();
+            self.db.log.tidy();
             crate::commands::recent::tick(self);
             crate::commands::diary::tick(self);
             work::relief();

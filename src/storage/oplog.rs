@@ -148,6 +148,26 @@ pub fn describe(c: &Coll, old: Option<&[u8]>, new: Option<&[u8]>, images: bool) 
         }
     });
 }
+/// describe() for a few fields of a large document, without a look at the rest of it. False: something else is to be said, too.
+pub fn describe_few(c: &Coll, old: &[u8], u: &Update) -> bool {
+    if NOW.with_borrow(|n| n.replacement || n.hidden || n.marks & MODIFY != 0) || c.images() || crate::sharding::shard::on() {
+        return false;
+    }
+    let touched = u.touched();
+    let was = doc(|o| iter(old).filter(|e| e.key == b"_id" || touched.iter().any(|t| *t.0[0] == *e.key)).for_each(|e| o.el(&e)));
+    let Ok((new, _)) = u.apply(&was, &crate::language::query::M::True, false) else { return false };
+    if cfg!(feature = "tiny-segments") {
+        // for tests: a look at all of it says the same
+        let whole = u.apply(old, &crate::language::query::M::True, false).ok().map(|n| n.0);
+        describe(c, Some(old), whole.as_deref(), false);
+        let all = NOW.with_borrow(|n| n.diff.clone());
+        describe(c, Some(&was), Some(&new), false);
+        NOW.with_borrow(|n| assert_eq!(n.diff, all, "{:?}", crate::types::show::json(&El { t: DOC, key: b"", v: &was })));
+        return brief();
+    }
+    describe(c, Some(&was), Some(&new), false);
+    brief()
+}
 fn command(db: &str, cmd: Vec<u8>, uuid: Option<[u8; 16]>, old: Option<Vec<u8>>) {
     NOW.with_borrow_mut(|n| n.commands.push(Command { db: db.into(), cmd, uuid, old, at: n.at }));
 }
@@ -168,6 +188,10 @@ fn about(c: &Coll, name: &str, old: Option<Vec<u8>>, rest: impl FnOnce(&mut Vec<
 }
 pub fn commands() -> Vec<Command> {
     NOW.with_borrow_mut(|n| std::mem::take(&mut n.commands))
+}
+/// Does what will be said of the next change leave open how the whole document is before or after it? Then the record need not have it.
+pub fn brief() -> bool {
+    NOW.with_borrow(|n| n.update && !n.whole && !n.hidden && !n.images && !n.diff.is_empty() && n.before.is_empty() && n.key.is_empty())
 }
 /// Hands the flags and optional parts for a record of this kind to f.
 pub fn noted<T>(kind: u32, f: impl FnOnce(u32, &[u8]) -> T) -> T {
@@ -477,9 +501,9 @@ pub fn notice(msg: &str) -> Vec<u8> {
 pub fn noop(d: &[u8]) -> Vec<u8> {
     doc(|o| o.doc("n", d))
 }
-/// The document in the record of a retryable write, which may have come from another shard.
+/// The document in the record of a retryable write, or {_id: ...} if it tells only what is new in it. It may have come from another shard.
 pub fn kept<'a>(r: &Rec<'a>) -> &'a [u8] {
-    if r.kind == NOTE { opt_doc(r.data, "d") } else { r.data }
+    if r.kind == NOTE { opt_doc(r.data, "d") } else { r.doc() }
 }
 pub fn indexed(c: &Coll, def: &[u8]) {
     about(c, "createIndexes", None, |o| {

@@ -17,7 +17,7 @@ impl<'a> R<'a, '_> {
         }
         let body = doc(|o| {
             copy(o, b, &["lsid", "txnNumber", "$readPreference"]);
-            guard::put_user(self.cx, o);
+            permit::put_user(self.cx, o);
             put_common(o, self.cx.db);
         });
         let set = self.m.config()?;
@@ -31,7 +31,7 @@ impl<'a> R<'a, '_> {
             }
         };
         if self.cx.srv.auth && !self.cx.command.is_clusters() {
-            guard::learn(self.cx.srv)?;
+            permit::learn(self.cx.srv)?;
         }
         // the router has seen what it changed
         if let Some(n) = self.cx.arg.as_str() {

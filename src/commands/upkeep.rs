@@ -516,28 +516,42 @@ fn misfits(cx: &mut Cx, d: &Data, k: &Check) -> Res<i32> {
     }
     Ok(n)
 }
+/// How validate is to look at a collection.
+struct Validation {
+    /// Only at what the catalog says of it.
+    meta: bool,
+    repair: bool,
+    multikey: bool,
+}
+impl Validation {
+    fn read(cx: &Cx) -> Res<Validation> {
+        let [full, meta, background, repair, multikey, fast, bson] = ["full", "metadata", "background", "repair", "fixMultikey", "enforceFastCount", "checkBSONConformance"].map(|k| opt_bool(cx.body, k, false));
+        let clash = |what: &str| err(INVALID_OPTIONS, format!("Running the validate command with both {what} is not supported."));
+        if background && fast {
+            return clash("{ background: true } and { enforceFastCount: true } or { enforceFastSize: true }");
+        }
+        if bson && repair {
+            return clash("{ checkBSONConformance: true } and { repair: true }");
+        }
+        if background && full {
+            return clash("{ background: true } and { full: true }");
+        }
+        if background && repair {
+            return clash("{ background: true } and { repair: true }");
+        }
+        if meta && (full || repair || multikey || fast || bson || background) {
+            return err(INVALID_OPTIONS, "Running the validate command with { metadata: true } is not supported with any other options");
+        }
+        if background && cx.srv.repl.is_none() {
+            return err(COMMAND_NOT_SUPPORTED, "Running the validate command with { background: true } is not supported in standalone mode");
+        }
+        Ok(Validation { meta, repair, multikey })
+    }
+}
 /// validate: checks a collection and reports.
 pub fn validate_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
-    let [full, meta, background, repair, multikey, fast, bson] = ["full", "metadata", "background", "repair", "fixMultikey", "enforceFastCount", "checkBSONConformance"].map(|k| opt_bool(cx.body, k, false));
-    if background && fast {
-        return err(INVALID_OPTIONS, "Running the validate command with both { background: true } and { enforceFastCount: true } or { enforceFastSize: true } is not supported.");
-    }
-    if bson && repair {
-        return err(INVALID_OPTIONS, "Running the validate command with both { checkBSONConformance: true } and { repair: true } is not supported.");
-    }
-    if background && full {
-        return err(INVALID_OPTIONS, "Running the validate command with both { background: true } and { full: true } is not supported.");
-    }
-    if background && repair {
-        return err(INVALID_OPTIONS, "Running the validate command with both { background: true } and { repair: true } is not supported.");
-    }
-    if meta && (full || repair || multikey || fast || bson || background) {
-        return err(INVALID_OPTIONS, "Running the validate command with { metadata: true } is not supported with any other options");
-    }
-    if background && cx.srv.repl.is_none() {
-        return err(COMMAND_NOT_SUPPORTED, "Running the validate command with { background: true } is not supported in standalone mode");
-    }
+    let Validation { meta, repair, multikey } = Validation::read(cx)?;
     let c = the(cx, NS_NOT_FOUND, |n| format!("Collection '{n}' does not exist to validate."))?;
     let (mut keys, mut errors) = if meta { (vec![0; specs(&c, &c.read()).len()], vec![]) } else { check(cx, &c.read())? };
     let broken = !errors.is_empty();

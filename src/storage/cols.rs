@@ -807,7 +807,7 @@ impl Store {
             if let Some(o) = c.list.len().checked_sub(8).and_then(|k| ids.off(c.list[k])) {
                 log.soon(o);
             }
-            let doc = off.map(|o| log.rec(o).data);
+            let doc = off.map(|o| d.at(log, rid, o));
             for col in self.cols.iter_mut() {
                 if i < col.rows { _ = col.put(i, doc) } else { col.forget(i) }
             }
@@ -848,7 +848,7 @@ impl Store {
                 }
                 let i = from + j;
                 // those that all columns have already need not be read
-                let doc = (o != 0 && flat.iter().chain(&deep).any(|c| !c.had(i))).then(|| log.rec(o).data);
+                let doc = (o != 0 && flat.iter().chain(&deep).any(|c| !c.had(i))).then(|| d.at(log, ids.at(i as i64), o));
                 if let Some(d) = doc
                     && flat.iter().any(|c| !c.had(i))
                 {
@@ -2139,6 +2139,8 @@ pub fn values(p: &Pick, part: std::ops::Range<usize>, path: &str, f: &mut dyn Fn
     let Some(c) = p.s.ready(path).map(|i| &p.s.cols[i]).filter(|c| c.tells()) else { return Ok(None) };
     let mut met = std::collections::HashSet::new();
     let mut seen = if let Body::Dict(d) = &c.body { vec![false; d.vals.len()] } else { vec![] };
+    // most fields that this is asked of have few values, which are all met long before the last row
+    let mut unmet = if seen.is_empty() { usize::MAX } else { seen.len() };
     let mut go = true;
     let docs = p.matches(part.start, part.end, &mut |w, mut bits| {
         while bits != 0 && go {
@@ -2150,7 +2152,8 @@ pub fn values(p: &Pick, part: std::ops::Range<usize>, path: &str, f: &mut dyn Fn
                 Body::Hash(_) => false,
             };
             if new {
-                go = f(&c.value(i).el())?;
+                unmet -= 1;
+                go = f(&c.value(i).el())? && unmet > 0;
             }
         }
         Ok(())
