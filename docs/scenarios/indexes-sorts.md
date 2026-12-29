@@ -1,5 +1,7 @@
 # KalkiDB and MongoDB on every kind of index
 
+> **Fixed after these measurements:** paging with `skip`, counts of any of several array values, and mass deletes. [Before and after](after-the-fixes.md)
+
 Median (lowest to highest) of 3 rounds in turns, 29 December 2026. KalkiDB 21a66c9 (tuned build), MongoDB 9.0.9, 1 million documents, 2 cores and 8 GB for each server,
 the client on 2 other cores of the same Xeon at 2.3 GHz. Both with their default durability. **Bold**: KalkiDB is slower or larger. `~`: the rounds of the two overlap, so the difference isn't certain.
 

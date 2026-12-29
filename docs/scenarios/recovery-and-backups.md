@@ -1,5 +1,7 @@
 # KalkiDB and MongoDB: recovery, import and backup
 
+> **Fixed after these measurements:** a copy of the files has the saved indexes too, so the first start from it is faster and the copy larger. [Before and after](after-the-fixes.md)
+
 29 December 2026. KalkiDB main at 21a66c9 (tuned build), MongoDB Community 9.0.9 (Docker image mongo:9.0.9, its program run without a container), tools 100.20.1.
 Figures are medians of 3 rounds, with the lowest and highest in brackets. "Better" compares medians.
 

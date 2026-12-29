@@ -1,5 +1,7 @@
 # Stability over long runs: KalkiDB and MongoDB 9.0.9
 
+> **Fixed after these measurements:** KalkiDB gives back most of the memory of its indexes after mass deletes. [Before and after](after-the-fixes.md)
+
 Neither database slowed down under sustained inserts, updates and deletes. KalkiDB did 7.4 times the work, and gave disk space back by itself after a mass delete; MongoDB did so
 only when told to `compact`. KalkiDB had latency spikes of up to 146 ms at a steady load, and kept more memory than it needed after the deletes.
 
