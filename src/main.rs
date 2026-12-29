@@ -165,6 +165,7 @@ mod stem;
 mod store;
 mod string;
 mod sum;
+mod sys;
 mod text;
 mod tls;
 mod tools;
@@ -455,6 +456,7 @@ fn main() {
         let _ = std::fs::remove_dir_all(&dir);
     }
     let mut files = 1024;
+    sys::set_up_memory();
     // SAFETY: simple process settings; the handlers do only what they may.
     unsafe {
         for s in [libc::SIGTERM, libc::SIGINT] {
@@ -465,10 +467,6 @@ fn main() {
         a.sa_sigaction = on_bad_page as *const () as libc::sighandler_t;
         a.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
         libc::sigaction(libc::SIGBUS, &a, std::ptr::null_mut());
-        // few arenas: idle memory in each would add up
-        libc::mallopt(libc::M_ARENA_MAX, 4);
-        // each time one grows, every thread that needs a new page waits
-        libc::mallopt(libc::M_TOP_PAD, 1 << 20);
         let mut r: libc::rlimit = std::mem::zeroed();
         if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) == 0 {
             r.rlim_cur = r.rlim_max;
@@ -563,7 +561,7 @@ fn main() {
     let end = net::serve(srv, &bind, threads, parsed);
     own_dir.iter().for_each(|d| _ = std::fs::remove_dir_all(d));
     if let Err(e) = end {
-        if e.raw_os_error() == Some(libc::EAGAIN) {
+        if sys::no_more_threads(&e) {
             fail("no more threads can be started: allow this user or container more of them (ulimit -u, TasksMax, pids limit)");
         }
         fail(format!("{bind}:{port}: {e}"));

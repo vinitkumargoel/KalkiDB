@@ -23,27 +23,7 @@ const SLICE: u64 = 100_000;
 /// Linux puts a thread that yields behind all others by a whole slice. Beside another busy program that is 3 ms for each round, and
 /// little would get done, so the slice has to be short. Before Linux 6.12 it can't be, and the loops go on as they are.
 pub fn gives_way(loops: usize) -> bool {
-    (2..loops).contains(&std::thread::available_parallelism().map_or(loops, |n| n.get())) && short_slices()
-}
-fn attributes() -> Option<libc::sched_attr> {
-    const SIZE: u32 = size_of::<libc::sched_attr>() as u32;
-    // SAFETY: plain numbers, for which zero is a value.
-    let mut a: libc::sched_attr = unsafe { std::mem::zeroed() };
-    // SAFETY: the kernel writes no more than SIZE bytes into a. 0 is the calling thread.
-    (unsafe { libc::syscall(libc::SYS_sched_getattr, 0, &raw mut a, SIZE, 0) } == 0).then_some(a)
-}
-/// Gives the calling thread short slices, if the kernel can and nobody has chosen another way to schedule it.
-fn short_slices() -> bool {
-    let Some(mut a) = attributes().filter(|a| a.sched_policy == libc::SCHED_OTHER as u32) else { return false };
-    a.sched_runtime = SLICE;
-    if a.sched_nice >= 0 {
-        // threads that it starts for long commands get ordinary slices. They would lose a nice value below 0, too
-        a.sched_flags |= libc::SCHED_FLAG_RESET_ON_FORK as u64;
-    }
-    // SAFETY: a lives until the call returns, and says how long it is.
-    let set = unsafe { libc::syscall(libc::SYS_sched_setattr, 0, &raw const a, 0) } == 0;
-    // an older kernel takes the call and forgets the slice
-    set && attributes().is_some_and(|a| a.sched_runtime == SLICE)
+    (2..loops).contains(&std::thread::available_parallelism().map_or(loops, |n| n.get())) && crate::sys::slices_of(SLICE)
 }
 #[derive(Default)]
 struct Line {
@@ -154,20 +134,6 @@ mod tests {
     fn nobody_waits_with_more_processors() {
         let b = Baton::among(4, 2);
         assert!((0..4).all(|me| b.alone(me) && !b.take(me, || None)));
-    }
-    #[test]
-    fn only_loops_have_short_slices() {
-        std::thread::spawn(|| {
-            assert!(!gives_way(1) && attributes().is_none_or(|a| a.sched_runtime != SLICE));
-            if short_slices() {
-                let nice = attributes().unwrap().sched_nice;
-                let of_its_own = std::thread::spawn(|| attributes().unwrap()).join().unwrap();
-                assert!(nice < 0 || of_its_own.sched_runtime != SLICE);
-                assert_eq!(of_its_own.sched_nice, nice);
-            }
-        })
-        .join()
-        .unwrap();
     }
     #[test]
     fn one_that_was_asleep_comes_first() {

@@ -1,10 +1,9 @@
 //! A readers-writer lock whose waiting can have a limit. Network threads serve many clients, so they must not sleep behind
 //! one slow command: they give up after a moment and hand their command to a pool thread, which may wait.
-use crate::fail;
+use crate::{fail, sys};
 use crate::waits::{self, Why};
 use std::cell::{Cell, UnsafeCell};
 use std::ops::{Deref, DerefMut};
-use std::ptr::null;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{self, LockResult, MutexGuard, OnceLock, TryLockError, TryLockResult};
 use std::time::{Duration, Instant};
@@ -98,17 +97,11 @@ fn now() -> u64 {
 }
 /// Sleeps until `word` is no longer `seen`, or a wake-up, or the time is over.
 fn sleep(word: &AtomicU32, seen: u32, until: Option<Instant>) {
-    let t = until.map(|u| u.saturating_duration_since(Instant::now())).map(|d| libc::timespec { tv_sec: d.as_secs() as _, tv_nsec: d.subsec_nanos() as _ });
-    // SAFETY: word and t outlive the call.
-    unsafe { libc::syscall(libc::SYS_futex, word.as_ptr(), libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG, seen, t.as_ref().map_or(null(), |t| t as *const _)) };
+    sys::sleep_on(word, seen, until.map(|u| u.saturating_duration_since(Instant::now())));
 }
 fn wake(word: &AtomicU32, n: i32) {
     word.fetch_add(1, SeqCst);
-    rouse(word, n);
-}
-fn rouse(word: &AtomicU32, n: i32) {
-    // SAFETY: a plain call on our own word.
-    unsafe { libc::syscall(libc::SYS_futex, word.as_ptr(), libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG, n) };
+    sys::wake_on(word, n);
 }
 
 impl<T> Lock<T> {
@@ -216,7 +209,7 @@ impl<T> Lock<T> {
         self.long.fetch_sub(job as u32, SeqCst);
         self.turns.fetch_add(!job as u32, SeqCst);
         if self.giving.load(SeqCst) > 0 {
-            rouse(&self.turns, i32::MAX);
+            sys::wake_on(&self.turns, i32::MAX);
         }
         // Whoever changes something as the wait begins is most likely the one who does so for long. But between two steps of a
         // long change others may read for a moment, and that is not what the wait was about.

@@ -32,10 +32,10 @@ use crate::bson::{hash_bytes, rd32, rd64};
 use crate::err::{Res, err};
 use crate::fail;
 use crate::lock::Mutex;
+use crate::sys::{self, FileExt, names, private};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicI64, AtomicU64, AtomicUsize, Ordering::*};
@@ -54,7 +54,6 @@ use memory::*;
 pub use recover::{readable, settle};
 use recover::*;
 pub use salvage::{Bad, Found, Salvage};
-use shrink::on_btrfs;
 
 /// Small in crash tests, so that segments fill, get cleaned and are reused quickly.
 pub const SEG: u64 = if cfg!(feature = "tiny-segments") { 1 << 20 } else { 64 << 20 };
@@ -421,7 +420,7 @@ impl Drop for Log {
         fail::unwatch(self.base);
         self.packs.close();
         // SAFETY: the mapping that open() made. What was read from it was borrowed from this log.
-        unsafe { libc::munmap(self.base.cast(), SEG as usize * SLOTS) };
+        unsafe { sys::unmap(self.base, SEG as usize * SLOTS) };
     }
 }
 
@@ -471,23 +470,6 @@ pub fn prefetch<T>(p: *const T) {
     #[cfg(not(target_arch = "x86_64"))]
     let _ = p;
 }
-/// Creates or empties a file only this user can read.
-fn private(p: &Path) -> io::Result<File> {
-    std::os::unix::fs::OpenOptionsExt::mode(File::options().read(true).write(true).create(true).truncate(true), 0o600).open(p)
-}
-/// How many names a file has. Nothing else is asked for: once somebody has seen a file's times, Linux since 6.13 gives the next write
-/// a new one to the nanosecond, and then each flush has to put the inode on disk besides the data, which takes twice as long.
-fn names(f: &File) -> io::Result<u64> {
-    // SAFETY: a plain C struct filled in by the call, which gets an empty name for the file itself.
-    unsafe {
-        let mut s: libc::statx = std::mem::zeroed();
-        if libc::statx(f.as_raw_fd(), c"".as_ptr(), libc::AT_EMPTY_PATH, libc::STATX_NLINK, &mut s) == 0 && s.stx_mask & libc::STATX_NLINK != 0 {
-            return Ok(s.stx_nlink as u64);
-        }
-    }
-    // a kernel or a sandbox that doesn't know the call
-    f.metadata().map(|m| m.nlink())
-}
 /// The slot that a segment's file belongs to, by its name.
 fn slot_of(path: &Path) -> Option<usize> {
     path.file_name()?.to_str()?.strip_suffix(".seg")?.parse().ok()
@@ -520,7 +502,7 @@ fn write_list_to(dir: &Path, end: (u64, u64), seqs: impl Iterator<Item = u64>) -
     f.write_all(&b)?;
     f.sync_all()?;
     std::fs::rename(&new, dir.join("list"))?;
-    File::open(dir)?.sync_all()
+    sys::sync_dir(dir)
 }
 /// Where the newest log's files are mapped, for place_of().
 static MAPPED: AtomicUsize = AtomicUsize::new(0);
@@ -533,23 +515,19 @@ pub fn place_of(addr: usize) -> Option<(usize, usize)> {
 impl Log {
     /// A log without any files yet. Reserves address space only.
     fn blank(dir: PathBuf) -> io::Result<Log> {
-        // SAFETY: reserves address space only.
-        let base = unsafe { libc::mmap(std::ptr::null_mut(), SEG as usize * SLOTS, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0) };
-        if base == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
+        let base = sys::reserve(SEG as usize * SLOTS)?;
         MAPPED.store(base as usize, Relaxed);
         let segs = (0..SLOTS).map(|_| SegInfo::default()).collect();
         Ok(Log {
             roomy: crate::work::machine() / 2,
             wide: AtomicBool::new(false),
-            uncounted: on_btrfs(&dir).then(AtomicU64::default),
+            uncounted: sys::on_btrfs(&dir).then(AtomicU64::default),
             shrunk: AtomicU64::new(0),
             around: AtomicI64::new(crate::work::machine() as i64 / 2),
             dir,
-            base: base.cast(),
+            base,
             packs: Packs::new(base as usize),
-            tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(File::open("/dev/null")?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], filled: 0, sealed: vec![], dir_dirty: false, last: NEVER, since: 0, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0, old: false })),
+            tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(sys::no_file()?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], filled: 0, sealed: vec![], dir_dirty: false, last: NEVER, since: 0, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0, old: false })),
             segs,
             newest: AtomicU64::new(0),
             written: Apart(AtomicU64::new(0)),
@@ -562,7 +540,7 @@ impl Log {
             has_list: AtomicBool::new(false),
             gone: AtomicBool::new(false),
             alone: AtomicBool::new(true),
-            spare: Mutex::new(File::open("/dev/null").ok()),
+            spare: Mutex::new(sys::no_file().ok()),
             want: Mutex::default(),
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -596,7 +574,7 @@ impl Log {
         if packed { self.write_plain(slot, &own, len)? } else { copy_start(&file, &own, len)? }
         own.sync_all()?;
         std::fs::rename(&new, self.path(slot))?;
-        File::open(&self.dir)?.sync_all()?;
+        sys::sync_dir(&self.dir)?;
         self.mount(slot, &own)?;
         Ok(own)
     }
@@ -609,18 +587,13 @@ impl Log {
     }
     /// Lays the file over from..to of its slot. Readers there see the same bytes before and after.
     fn map(&self, slot: usize, file: &File, from: u64, to: u64) -> io::Result<()> {
-        // SAFETY: replaces a part of our own reservation in one step.
-        unsafe {
-            let (at, n) = (self.addr(slot as u64 * SEG + from).cast(), (to - from) as usize);
-            let r = libc::mmap(at, n, libc::PROT_READ, libc::MAP_SHARED | libc::MAP_FIXED | libc::MAP_NORESERVE, file.as_raw_fd(), from as i64);
-            if r == libc::MAP_FAILED {
-                return Err(io::Error::last_os_error());
-            }
-            // Data that fits in memory is read in larger pieces, so a file cache that was
-            // emptied fills again quickly. Beyond that a miss should cost one page only.
-            if self.wide.load(Relaxed) {
-                libc::madvise(at, n, libc::MADV_RANDOM);
-            }
+        let (at, n) = (self.addr(slot as u64 * SEG + from), (to - from) as usize);
+        // SAFETY: a part of our own reservation, and the file has what was there.
+        unsafe { sys::map_file(at, n, file, from)? };
+        // Data that fits in memory is read in larger pieces, so a file cache that was
+        // emptied fills again quickly. Beyond that a miss should cost one page only.
+        if self.wide.load(Relaxed) {
+            sys::advise(at, n, sys::Read::Random);
         }
         Ok(())
     }
@@ -628,7 +601,7 @@ impl Log {
     fn measure(&self) {
         let all = || self.segs.iter().enumerate().filter(|(_, s)| s.seq.load(Relaxed) != 0).map(|(i, _)| i);
         if all().count() as u64 * SEG > self.roomy && !self.wide.swap(true, Relaxed) {
-            all().for_each(|slot| self.advise(slot, libc::MADV_RANDOM));
+            all().for_each(|slot| self.advise(slot, sys::Read::Random));
         }
     }
     /// Is there more data than fits in memory?
@@ -638,29 +611,20 @@ impl Log {
     /// Lets go of a part of a file in memory.
     fn forget(&self, slot: usize, file: &File, from: u64, len: u64) {
         if self.packs.forget(slot, from, len) {
-            // SAFETY: advice only.
-            unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
-            return;
+            return sys::drop_cache(file, 0, 0);
         }
         // SAFETY: the map is of a file that nobody writes to through it, so its pages come back when they are read again.
-        unsafe {
-            libc::madvise(self.addr(slot as u64 * SEG + from).cast(), len as usize, libc::MADV_DONTNEED);
-            libc::posix_fadvise(file.as_raw_fd(), from as i64, len as i64, libc::POSIX_FADV_DONTNEED);
-        }
+        unsafe { sys::let_go(self.addr(slot as u64 * SEG + from), len as usize) };
+        sys::drop_cache(file, from, len);
     }
     /// Tells the kernel how the file of a segment will be read.
-    fn advise(&self, slot: usize, how: i32) {
-        // SAFETY: advice only.
-        unsafe { libc::madvise(self.addr(slot as u64 * SEG).cast(), SEG as usize, how) };
+    fn advise(&self, slot: usize, how: sys::Read) {
+        sys::advise(self.addr(slot as u64 * SEG), SEG as usize, how);
     }
     /// Lays window memory over from..to of a slot that nobody reads yet.
     fn lay(&self, slot: usize, from: u64, to: u64) -> io::Result<()> {
-        // SAFETY: as in map().
-        let r = unsafe {
-            let at = self.addr(slot as u64 * SEG + from).cast();
-            libc::mmap(at, (to - from) as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_POPULATE, -1, 0)
-        };
-        if r == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(()) }
+        // SAFETY: a part of our own reservation.
+        unsafe { sys::lay_memory(self.addr(slot as u64 * SEG + from), (to - from) as usize) }
     }
     fn bytes(&self, slot: usize, from: u64, to: u64) -> &[u8] {
         if from < to {
@@ -825,7 +789,7 @@ impl Log {
     pub fn group(&self, size: u64, entries: u32) -> Res<Group<'_>> {
         let mut t = self.tail.lock().unwrap();
         if self.tight_for(size) {
-            return Err(io::Error::from_raw_os_error(libc::ENOSPC).into());
+            return Err(sys::disk_full().into());
         }
         let first = t.next(entries)?;
         Ok(Group { log: self, last: first.ts + entries as u64 - 1, first, t, open: false })
@@ -839,7 +803,7 @@ impl Log {
     pub fn copy_all(&self, g: &[Rec]) -> Res<Vec<Place>> {
         let mut t = self.tail.lock().unwrap();
         if self.tight_for(g.iter().map(|r| r.size).sum()) {
-            return Err(io::Error::from_raw_os_error(libc::ENOSPC).into());
+            return Err(sys::disk_full().into());
         }
         let last = g.last().and_then(|r| r.stamp()).map_or(0, |s| s.ts);
         let mut out = Vec::with_capacity(g.len());
@@ -880,10 +844,10 @@ impl Log {
         let n = new.data.len() + stamp.map_or(0, |_| extras.len() + STAMP);
         let size = rec_size(n);
         if size > SEG - SHDR {
-            return Err(io::Error::from_raw_os_error(libc::EFBIG).into()); // only with segments made tiny for tests
+            return Err(sys::too_large().into()); // only with segments made tiny for tests
         }
         if (t.old || t.pos + size > SEG || t.pos + size > t.alloc) && !spare && self.tight() {
-            return Err(io::Error::from_raw_os_error(libc::ENOSPC).into());
+            return Err(sys::disk_full().into());
         }
         if t.old || t.pos + size > SEG {
             self.roll(t)?;
@@ -1073,25 +1037,13 @@ impl Log {
     }
     /// The same once `more` bytes have been written.
     pub fn tight_for(&self, more: u64) -> bool {
-        use std::os::unix::ffi::OsStrExt;
-        let Ok(p) = std::ffi::CString::new(self.dir.as_os_str().as_bytes()) else { return false };
-        let short = |taken: u64| {
-            // SAFETY: a plain C struct filled in by the call.
-            unsafe {
-                let mut s: libc::statvfs = std::mem::zeroed();
-                if libc::statvfs(p.as_ptr(), &mut s) != 0 {
-                    return false;
-                }
-                let b = s.f_frsize as u64;
-                (s.f_bavail as u64 * b) < SPARE.min(s.f_blocks as u64 * b / 4) + more + taken
-            }
-        };
+        let short = |taken: u64| sys::disk(&self.dir).is_some_and(|(all, _, free)| free < SPARE.min(all / 4) + more + taken);
         let taken = self.uncounted.as_ref().map_or(0, |u| u.load(Relaxed));
         if taken == 0 || short(0) || !short(taken) {
             return short(0);
         }
         // Only if it may be so: this takes as long as a flush. The fuller the disk, the sooner it comes again.
-        shrink::settle_space(&self.dir);
+        sys::settle_space(&self.dir);
         self.uncounted.as_ref().inspect(|u| _ = u.fetch_sub(taken, Relaxed));
         short(0)
     }
@@ -1102,14 +1054,7 @@ impl Log {
     fn extend(&self, t: &mut Tail, size: u64) -> io::Result<()> {
         let want = (t.pos + size.max(t.pos.clamp(256 << 10, 8 << 20))).div_ceil(4096) * 4096;
         let want = want.min(SEG);
-        // SAFETY: plain system call on our file.
-        let r = unsafe { libc::fallocate(t.file.as_raw_fd(), 0, t.alloc as i64, (want - t.alloc) as i64) };
-        if let Err(e) = check(r) {
-            if e.raw_os_error() != Some(libc::EOPNOTSUPP) {
-                return Err(e);
-            }
-            t.file.set_len(want)?;
-        }
+        sys::reserve_room(&t.file, t.alloc, want)?;
         self.uncounted.as_ref().inspect(|u| _ = u.fetch_add(want - t.alloc, Relaxed));
         t.alloc = want;
         Ok(())
@@ -1124,7 +1069,7 @@ impl Log {
         if !self.has_list.load(Relaxed) && t.seq == 0 {
             match self.write_list(None) {
                 // it is only missing then
-                Err(e) if !matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) => return Err(e),
+                Err(e) if !sys::no_space(&e) => return Err(e),
                 _ => {}
             }
         }
@@ -1143,7 +1088,7 @@ impl Log {
         h[60..].copy_from_slice(&sum.to_le_bytes());
         let sum = hash_bytes(1, &h[8..32]);
         h[32..40].copy_from_slice(&sum.to_le_bytes());
-        std::os::unix::fs::FileExt::write_all_at(&file, &h, 0)?;
+        file.write_all_at(&h, 0)?;
         let file = Arc::new(file);
         // the last segment that failed to start may have left something here
         self.lay(slot, 0, CHUNK)?;
@@ -1241,7 +1186,7 @@ impl Log {
         }
         let run = || -> io::Result<()> {
             for p in &parts {
-                std::os::unix::fs::FileExt::write_all_at(&*p.file, self.bytes(p.slot, p.from, p.to), p.from)?;
+                p.file.write_all_at(self.bytes(p.slot, p.from, p.to), p.from)?;
                 let (a, b) = (p.from / CHUNK * CHUNK, if p.last { SEG } else { p.to / CHUNK * CHUNK });
                 if a < b {
                     self.map(p.slot, &p.file, a, b)?;
@@ -1318,16 +1263,16 @@ impl Log {
             for (f, next) in sealed {
                 f.sync_all()?;
                 // reaches the disk with that segment, below
-                std::os::unix::fs::FileExt::write_all_at(&*next, &[1], 40)?;
+                next.write_all_at(&[1], 40)?;
             }
             if dir {
-                self.with_handle(|| File::open(&self.dir)?.sync_all())?;
+                self.with_handle(|| sys::sync_dir(&self.dir))?;
             }
             active.sync_data()?;
             if mark {
                 match self.write_list(Some(at)) {
                     // the data has its room; the older list is still right, it only knows less
-                    Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) => eprintln!("the disk is full: the list of data files is not up to date"),
+                    Err(e) if sys::no_space(&e) => eprintln!("the disk is full: the list of data files is not up to date"),
                     r => r?,
                 }
             }
@@ -1376,7 +1321,7 @@ impl Log {
         let mut at = from;
         while at < to {
             // No harm if it fails: they only save time, and if the disk has a fault, the flush tells.
-            match std::os::unix::fs::FileExt::write_at(&**file, &ZEROS[..ZEROS.len().min((to - at) as usize)], at) {
+            match file.write_at(&ZEROS[..ZEROS.len().min((to - at) as usize)], at) {
                 Ok(n) if n > 0 => at += n as u64,
                 _ => break,
             }
@@ -1456,13 +1401,13 @@ impl Log {
     fn with_handle(&self, f: impl Fn() -> io::Result<()>) -> io::Result<()> {
         let end = Instant::now() + Duration::from_secs(10);
         let mut r = f();
-        while r.as_ref().is_err_and(|e| matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))) && Instant::now() < end {
+        while r.as_ref().is_err_and(sys::no_more_files) && Instant::now() < end {
             let mut spare = self.spare.lock().unwrap();
             if spare.take().is_none() {
                 std::thread::sleep(Duration::from_millis(10));
             }
             r = f();
-            *spare = File::open("/dev/null").ok();
+            *spare = sys::no_file().ok();
         }
         r
     }
@@ -1575,14 +1520,8 @@ impl Log {
     /// Puts plain reserved address space back in place of a segment's file.
     fn unmap(&self, slot: usize) -> io::Result<()> {
         self.packs.take_off(slot);
-        // SAFETY: replaces a part of our own reservation that nobody reads any more.
-        unsafe {
-            let at = self.addr(slot as u64 * SEG).cast();
-            if libc::mmap(at, SEG as usize, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED, -1, 0) == libc::MAP_FAILED {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(())
+        // SAFETY: a part of our own reservation that nobody reads any more.
+        unsafe { sys::clear(self.addr(slot as u64 * SEG), SEG as usize) }
     }
     /// Copies the records from `at` on into `f`, in the order they were written, until it says stop or the log ends. `at` is a
     /// segment's sequence number and a position in it, and is moved on. Hold `reading` meanwhile. False: the place is gone.

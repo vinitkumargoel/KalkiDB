@@ -9,9 +9,9 @@ use crate::cmd::Cx;
 use crate::err::*;
 use crate::repl::Repl;
 use crate::store::{Db, older_catalogs};
-use std::fs::{File, hard_link};
+use crate::sys::{self, DirBuilderExt};
+use std::fs::hard_link;
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 /// MongoDB's code for a backup that cannot be made.
@@ -59,7 +59,7 @@ impl Db {
         }
         let r = self.fill(&part).and_then(|n| {
             std::fs::rename(&part, to)?;
-            File::open(to.parent().unwrap())?.sync_all()?;
+            sys::sync_dir(to.parent().unwrap())?;
             Ok(n)
         });
         if r.is_err() {
@@ -72,7 +72,7 @@ impl Db {
         // most of the work of the flush below, before anything is locked
         self.log.sync();
         if self.log.tight_for(crate::log::SEG) {
-            return Err(io::Error::from_raw_os_error(libc::ENOSPC).into());
+            return Err(sys::disk_full().into());
         }
         // Before the log: a start uses such a file only if the log goes at least as far as it did when the file was done.
         let indexes = indexes(&self.dir, dir);
@@ -86,8 +86,8 @@ impl Db {
             drop(cat);
             Ok(())
         });
-        let (bytes, copied) = n.or_else(|e| match e.raw_os_error() {
-            Some(libc::EXDEV) => err(CANNOT, "a backup shares files with the data directory, so it must be on the same file system and mount. Make it there, then copy it to where it is to be kept"),
+        let (bytes, copied) = n.or_else(|e| match e {
+            e if sys::other_disk(&e) => err(CANNOT, "a backup shares files with the data directory, so it must be on the same file system and mount. Make it there, then copy it to where it is to be kept"),
             _ => Err(e.into()),
         })?;
         // After the log: it must not know of less than the records do, such as the newest term.
@@ -95,7 +95,7 @@ impl Db {
         if Repl::half(dir)? {
             return err(CANNOT, "this member is still copying its data from another one");
         }
-        File::open(dir)?.sync_all()?;
+        sys::sync_dir(dir)?;
         Ok((bytes + indexes, copied))
     }
 }

@@ -17,7 +17,7 @@ pub(super) fn segments(dir: &Path) -> io::Result<Vec<(usize, PathBuf)>> {
 pub(super) fn header(file: &File) -> io::Result<[u8; SHDR as usize]> {
     let mut h = [0; SHDR as usize];
     if file.metadata()?.len() >= SHDR {
-        std::os::unix::fs::FileExt::read_exact_at(file, &mut h, 0)?;
+        file.read_exact_at(&mut h, 0)?;
     }
     Ok(h)
 }
@@ -56,7 +56,6 @@ pub fn readable(dir: &Path) -> io::Result<()> {
 /// to readers, but no later flush would try again, and what is confirmed after it would be lost together with it. So everything
 /// behind the place up to which the log was certainly on disk is written once more.
 pub fn settle(dir: &std::path::Path) -> io::Result<()> {
-    use std::os::unix::fs::FileExt;
     let sure = read_list(dir)?.map_or(0, |l| l.0.0);
     let mut b = vec![0; 1 << 20];
     for e in std::fs::read_dir(dir)? {
@@ -81,7 +80,7 @@ pub fn settle(dir: &std::path::Path) -> io::Result<()> {
         }
         file.sync_all()?;
     }
-    File::open(dir)?.sync_all()
+    sys::sync_dir(dir)
 }
 
 /// What a segment's header says.
@@ -187,7 +186,7 @@ impl Log {
             let Some((slot, mut file, len, head)) = found.remove(seq) else { break };
             log.mount(slot, &file)?;
             // read from one end to the other now, and the first to go when memory is full
-            log.advise(slot, libc::MADV_SEQUENTIAL);
+            log.advise(slot, sys::Read::InOrder);
             log.segs[slot].seq.store(*seq, Relaxed);
             if !head.inside {
                 // of a group that goes on in here the end may be missing, and then it never happened
@@ -292,7 +291,7 @@ impl Log {
                 // The process ended before it had flushed this segment. What is written from now on is confirmed on its own flush, so
                 // a power cut must not take this one, and with it all that follows.
                 file.sync_all()?;
-                std::os::unix::fs::FileExt::write_all_at(&File::options().write(true).open(log.path(n.0))?, &[1], 40)?;
+                File::options().write(true).open(log.path(n.0))?.write_all_at(&[1], 40)?;
             }
             before.extend(last.take().map(|x: (usize, u64, u64, File)| (x.0, x.1)));
             last = Some((slot, *seq, pos, file));
@@ -325,7 +324,7 @@ impl Log {
             // newest first: a crash in here leaves a log that merely ends later
             for &(slot, _) in rest[1..].iter().rev() {
                 std::fs::remove_file(log.path(slot))?;
-                File::open(&log.dir)?.sync_all()?;
+                sys::sync_dir(&log.dir)?;
                 taken[slot] = false;
                 for a in [&log.segs[slot].used, &log.segs[slot].live, &log.segs[slot].tomb, &log.segs[slot].entries] {
                     a.store(0, Relaxed);
@@ -376,7 +375,7 @@ impl Log {
             log.packs.lenient.store(false, Relaxed);
         }
         log.marks = Mutex::new(marks);
-        log.segs.iter().enumerate().filter(|(_, s)| s.seq.load(Relaxed) != 0).for_each(|(slot, _)| log.advise(slot, libc::MADV_NORMAL));
+        log.segs.iter().enumerate().filter(|(_, s)| s.seq.load(Relaxed) != 0).for_each(|(slot, _)| log.advise(slot, sys::Read::Usual));
         log.measure();
         log.cold.store(if log.wide.load(Relaxed) { COLD } else { 0 }, Relaxed);
         for a in [&log.ts, &log.safe_ts] {
@@ -389,7 +388,7 @@ impl Log {
         if let Some((slot, seq, pos, file)) = last {
             (t.slot, t.seq, t.pos, t.alloc, t.file) = (slot, seq, pos, pos, Arc::new(file));
             t.file.sync_all()?;
-            File::open(&log.dir)?.sync_all()?;
+            sys::sync_dir(&log.dir)?;
             // the window starts at the chunk the next record goes to, with what the file has of it
             let from = pos / CHUNK * CHUNK;
             let (have, old) = (log.bytes(slot, from, pos).to_vec(), log.format(slot) < FORMAT);

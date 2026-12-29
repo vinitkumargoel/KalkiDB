@@ -2,7 +2,6 @@
 use super::packed::Pack;
 use super::*;
 use std::collections::{BTreeSet, HashMap};
-use std::os::unix::fs::FileExt;
 
 /// What a walk through a damaged log comes across, in the order it was written.
 pub enum Found<'a> {

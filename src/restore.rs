@@ -12,9 +12,10 @@ use crate::pull::{Place, place};
 use crate::repl::Repl;
 use crate::replay::Applier;
 use crate::store::{Db, RESTORING as STAGE};
+use crate::sys::{self, DirBuilderExt, OpenOptionsExt};
 use std::fs::{File, TryLockError};
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::*;
 use std::time::{Duration, Instant};
@@ -226,10 +227,10 @@ fn fill(ask: &Ask, stage: &Path) -> Res<Done> {
     for f in files {
         std::fs::rename(&f, ask.to.join(f.file_name().unwrap()))?;
     }
-    File::open(&ask.to)?.sync_all()?;
+    sys::sync_dir(&ask.to)?;
     std::fs::rename(stage.join("catalog"), ask.to.join("catalog"))?;
     std::fs::remove_dir_all(stage)?;
-    File::open(&ask.to)?.sync_all()?;
+    sys::sync_dir(&ask.to)?;
     Ok(done)
 }
 /// Makes the changes that come after the end of the backup, up to the moment asked for. Returns how many entries of the oplog

@@ -14,8 +14,7 @@ use crate::own::{Own, own};
 use crate::shred;
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::os::fd::{FromRawFd, OwnedFd};
-use std::os::unix::fs::FileExt;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicI32, AtomicPtr};
 use std::sync::{Mutex, Once, OnceLock, Weak};
 use std::thread::{JoinHandle, Thread};
@@ -187,11 +186,6 @@ pub(super) fn bring_soon(at: usize, n: usize) -> bool {
     });
     ours
 }
-/// So many mappings a process may have.
-fn mappings() -> usize {
-    std::fs::read_to_string("/proc/sys/vm/max_map_count").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(65530)
-}
-
 impl Packs {
     pub(super) fn new(base: usize) -> Arc<Packs> {
         let most = ((crate::work::machine() / 2 / BLOCK) as usize).max(16);
@@ -210,7 +204,7 @@ impl Packs {
             // the tests' data would all fit, and nothing would ever go
             most: if cfg!(feature = "tiny-segments") { 12 } else { most },
             runs: AtomicI64::new(0),
-            most_runs: (mappings().saturating_sub(16 << 10) / 2).max(16) as i64,
+            most_runs: (sys::mappings().saturating_sub(16 << 10) / 2).max(16) as i64,
             lenient: AtomicBool::new(true),
             queue: Mutex::default(),
             bell: Condvar::new(),
@@ -422,8 +416,7 @@ impl Packs {
         // SAFETY: a part of our reservation. Who reads there waits in the handler.
         let shut = unsafe { libc::mprotect(self.addr(b), len, libc::PROT_NONE) };
         if shut == 0 {
-            // SAFETY: a plain call on our own file.
-            unsafe { libc::fallocate(self.room.get().unwrap().as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, b as i64 * BLOCK as i64, len as i64) };
+            sys::punch(self.room.get().unwrap(), b as u64 * BLOCK, len as u64);
         }
         // Else there is no mapping to spare for the parts before and behind it. It stays readable then, with the right content.
     }
@@ -496,15 +489,7 @@ impl Packs {
         if self.room.get().is_some() {
             return Ok(());
         }
-        // SAFETY: plain system calls, whose results are looked at.
-        let (room, [from, to]) = unsafe {
-            let fd = libc::memfd_create(c"kalkidb-unpacked".as_ptr(), libc::MFD_CLOEXEC);
-            check(fd)?;
-            let room = File::from_raw_fd(fd);
-            let mut p = [0; 2];
-            check(libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC))?;
-            (room, p.map(|f| OwnedFd::from_raw_fd(f)))
-        };
+        let (room, [from, to]) = (sys::memory_file(c"kalkidb-unpacked")?, sys::pipe()?);
         room.set_len(SLOTS as u64 * SEG)?;
         _ = self.room.set(room);
         signal::watch(self, to);
@@ -660,14 +645,14 @@ mod signal {
                 if !(*w.on.load(Relaxed).add(b / BLOCKS)).load(Acquire) {
                     continue; // nothing may be read there
                 }
-                let errno = *libc::__errno_location();
+                let errno = *sys::errno();
                 // The access is tried again when this returns, so whatever is not as it should be yet comes back here.
                 if (*w.states.load(Relaxed).add(b)).load(Acquire) == AWAY {
                     let b = b as u64;
                     libc::write(w.pipe.load(Relaxed), (&raw const b).cast(), 8);
                 }
                 libc::nanosleep(&libc::timespec { tv_sec: 0, tv_nsec: 50_000 }, null_mut());
-                *libc::__errno_location() = errno;
+                *sys::errno() = errno;
                 return;
             }
             // not ours: who was there before, or the end that the signal has without anyone

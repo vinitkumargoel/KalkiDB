@@ -286,7 +286,7 @@ pub fn start_over(srv: &Server, why: &str) -> ! {
     srv.db.log.sync();
     let mut args = std::env::args_os();
     let name = args.next().unwrap_or_default();
-    let exe = std::env::current_exe().ok().filter(|p| p.exists()).unwrap_or("/proc/self/exe".into());
+    let exe = crate::sys::program();
     let e = std::process::Command::new(exe).arg0(name).args(args).exec();
     crate::fail::stop(format_args!("cannot start over: {e}"))
 }
