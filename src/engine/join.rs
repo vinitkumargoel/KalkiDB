@@ -221,7 +221,7 @@ impl Join {
     /// The records among which a query finds all it is to find, if a table knows them. They are in the order of its plan.
     pub fn pick(&mut self, db: &Db, c: &Arc<Coll>, q: &Query, plan: &Plan, run: &mut Run) -> Res<Option<Vec<u32>>> {
         // an index that gives all documents in the order asked for reads as much, and few are sorted at once
-        self.scans = plan.whole(q);
+        self.scans = plan.reads_all(q);
         if !self.scans {
             return Ok(None);
         }
@@ -294,7 +294,7 @@ impl Join {
             return Ok(false);
         }
         let (mut at, mut rids, mut mem, mut ok) = (Vec::with_capacity(count), Vec::with_capacity(count), Mem::default(), true);
-        Cursor::whole(c.clone()).each(db, run, &mut |rid, doc| {
+        Cursor::over_all(c.clone()).each(db, run, &mut |rid, doc| {
             let n = rids.len() as u64;
             hashes(&path, doc, &mut |h| at.push(h & !0xffff_ffff | n));
             rids.push(rid);

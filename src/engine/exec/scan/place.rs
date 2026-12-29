@@ -17,7 +17,7 @@ pub(in crate::engine::exec) struct At {
 }
 impl At {
     /// The key is that of this record, which was not given yet: makes it the one before.
-    pub(in crate::engine::exec) fn before(&mut self, rid: u32, back: bool) {
+    pub(super) fn before(&mut self, rid: u32, back: bool) {
         let n = self.key.len() - 4;
         self.key[n..].copy_from_slice(&if back { rid + 1 } else { rid - 1 }.to_be_bytes());
         (self.begun, self.again) = (true, true);

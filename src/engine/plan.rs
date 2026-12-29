@@ -2,8 +2,11 @@
 mod bounds;
 mod candidate;
 mod choose;
+mod compare;
 mod conditions;
+mod either;
 mod geo;
+mod hint;
 mod hop;
 mod reach;
 mod shown;
@@ -72,14 +75,21 @@ pub struct Plan {
     /// It would go through a whole index if the branches of an $or did not say where in it to begin or end.
     pub trimmed: bool,
 }
-/// Another way to the documents, how many keys to look at before taking it, which is no more than takes about as long, and its `lead`.
-pub type Other = (Access, usize, Option<(usize, bool)>);
+/// Another way to the documents.
+#[derive(Debug, Clone)]
+pub struct Other {
+    pub access: Access,
+    /// How many keys to look at before taking it, which is no more than takes about as long.
+    pub after: usize,
+    /// As in Plan.
+    pub lead: Option<(usize, bool)>,
+}
 impl Plan {
     pub fn new(access: Access, sorted: bool) -> Plan {
         Plan { access, sorted, near: None, rivals: false, lead: None, other: None, trimmed: false }
     }
     /// Does it go through the whole collection, at most in the order of a sort?
-    pub fn whole(&self, q: &crate::engine::exec::Query) -> bool {
+    pub fn reads_all(&self, q: &crate::engine::exec::Query) -> bool {
         match &self.access {
             Access::Scan { .. } => true,
             Access::Index { skip: 0, .. } if self.trimmed => true,

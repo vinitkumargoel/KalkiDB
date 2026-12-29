@@ -42,216 +42,259 @@ pub(super) fn candidates<'a>(i: &'a Index, all: &[M], ps: &[Pred], sort: &[(Path
         Kind::Geo(g) => geo_candidate(i, g, all, ps, sort).into_iter().collect(),
     }
 }
+/// The keys of an index as a query sees them.
+struct Keys<'a, 'q> {
+    i: &'a Index,
+    key: &'q [(Path, bool)],
+    /// See candidate().
+    wild: Option<(Vec<Iv>, bool)>,
+    /// Which field of a wildcard index's keys holds the path.
+    on_path: Option<usize>,
+    multikey: bool,
+}
+/// What a filter says about the fields of the keys.
+struct Said {
+    fields: Vec<Option<Vec<Iv>>>,
+    /// Only a loose condition speaks for the first one.
+    loose: bool,
+}
+/// Where the keys that can match lie.
+struct Spans {
+    ranges: Vec<Range>,
+    /// So many of the first fields narrow them.
+    bound: usize,
+    /// Which fields are fixed to one value.
+    single: Vec<bool>,
+    near: Option<Vec<Vec<u8>>>,
+}
+/// Two conditions are met by one key when they stand in one $elemMatch and there is no array behind its own.
+fn one_key(a: Option<(*const M, usize)>, b: Option<(*const M, usize)>, arrays: u64) -> bool {
+    match (a, b) {
+        _ if arrays == 0 => true,
+        (Some(a), Some(b)) => a == b && arrays >> a.1.min(63) <= 1,
+        _ => false,
+    }
+}
 /// `wild`: the paths to look under in a wildcard index, and whether arrays are on them. They stand in for the first field
 /// of `key` named $_path. `skip`: as in Access.
 pub(super) fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool)>, skip: usize, all: &[M], ps: &[Pred], sort: &[(Path, bool)]) -> Option<Cand<'a>> {
-    let on_path = wild.as_ref().and_then(|_| key.iter().position(|(p, _)| p.s == "$_path"));
-    let multikey = wild.as_ref().map_or(i.multikey, |w| w.1);
     let same = collation::same(i.def.rule, collation::current());
     if i.def.partial.as_ref().is_some_and(|(_, m)| !implies(all, m) || !same && wordy(m)) {
         return None;
     }
-    let arrays = |n: usize| if wild.is_some() { if multikey && on_path.is_some_and(|p| n == p + 1) { u64::MAX } else { 0 } } else { i.arrays.get(n).copied().unwrap_or(0) };
-    // Two conditions are met by one key when they stand in one $elemMatch and there is no array behind its own.
-    let one = |a: Option<(*const M, usize)>, b: Option<(*const M, usize)>, arrays: u64| match (a, b) {
-        _ if arrays == 0 => true,
-        (Some(a), Some(b)) => a == b && arrays >> a.1.min(63) <= 1,
-        _ => false,
+    let on_path = wild.as_ref().and_then(|_| key.iter().position(|(p, _)| p.s == "$_path"));
+    let k = Keys { i, key, on_path, multikey: wild.as_ref().map_or(i.multikey, |w| w.1), wild };
+    let Said { fields, loose } = k.said(all, ps);
+    if i.def.sparse && !matches!(i.def.kind, Kind::Geo(_)) && !k.has_one(ps) {
+        return None;
+    }
+    let Some(s) = k.spans(&fields, skip, all, ps) else {
+        return Some(Cand { i, key_doc: None, dedup: false, ranges: vec![], bound: 99, sorted: Some(false), lead: None, fields, near: None, loose: false, skip: 0 });
     };
-    let mut fields: Vec<Option<Vec<Iv>>> = vec![];
-    let mut elems = vec![];
-    let mut weak = false;
-    for (n, (path, _)) in key.iter().enumerate() {
-        if on_path == Some(n) {
-            fields.push(wild.as_ref().map(|w| w.0.clone()));
-            elems.push(None);
-            continue;
+    let (sorted, lead) = if !i.cut && same && (!k.multikey || k.sorts_arrays(&fields, sort)) { k.order(&s.single, sort) } else { (None, None) };
+    Some(Cand { i, key_doc: None, dedup: i.multikey, ranges: s.ranges, bound: s.bound, sorted, lead, fields, near: s.near, loose, skip })
+}
+impl Keys<'_, '_> {
+    /// Which steps of the path of the nth field have arrays on them, a bit for each.
+    fn arrays(&self, n: usize) -> u64 {
+        match self.wild {
+            Some(_) if self.multikey && self.on_path.is_some_and(|p| n == p + 1) => u64::MAX,
+            Some(_) => 0,
+            None => self.i.arrays.get(n).copied().unwrap_or(0),
         }
-        if let Kind::Geo(g) = &i.def.kind {
-            let place = iter(&i.def.key_doc).nth(n).is_some_and(|e| is_place(&e));
-            if place || g.flat() {
-                fields.push(if place { places(g, path, all, ps) } else { None });
+    }
+    /// Those that two fields share.
+    fn shared(&self, a: usize, b: usize) -> u64 {
+        let steps = self.key[a].0.segs.iter().zip(&self.key[b].0.segs).take_while(|(a, b)| a == b).count();
+        self.arrays(a) & self.arrays(b) & ((2u64 << steps.min(62)) - 1)
+    }
+    fn said(&self, all: &[M], ps: &[Pred]) -> Said {
+        let i = self.i;
+        let mut fields: Vec<Option<Vec<Iv>>> = vec![];
+        let mut elems = vec![];
+        let mut weak = false;
+        for (n, (path, _)) in self.key.iter().enumerate() {
+            if self.on_path == Some(n) {
+                fields.push(self.wild.as_ref().map(|w| w.0.clone()));
                 elems.push(None);
                 continue;
             }
-        }
-        // On an array that two fields share, different items may meet their conditions.
-        let shared = |elem| {
-            key[..n].iter().enumerate().any(|(k, (q, _))| {
-                let steps = q.segs.iter().zip(&path.segs).take_while(|(a, b)| a == b).count();
-                let both = arrays(k) & arrays(n) & ((2u64 << steps.min(62)) - 1);
-                fields[k].is_some() && !one(elems[k], elem, both)
-            })
-        };
-        let mut iv: Option<(Vec<Iv>, _)> = None;
-        let numbered = path.numbered();
-        // a list that is itself an item, taken by its place, is one key as a whole
-        let whole = path.segs.len() > 1 && path.segs.last().is_some_and(|s| crate::language::query::seg_index(s).is_some());
-        for p in ps.iter().filter(|p| p.path == path.s) {
-            if whole && p.elem.is_some_and(|e| e.1 == path.segs.len()) {
-                continue;
-            }
-            // "0" may be an item's place or a field that the items lack, and an index has only one of the two
-            if numbered && p.p.test(&El::MISSING) {
-                continue;
-            }
-            // an array found at a place in another has one key, not one for each item
-            if numbered && p.elem.is_some_and(|(_, at)| at == path.segs.len()) {
-                continue;
-            }
-            let Some(b) = bounds(p.p, i.def.rule) else { continue };
-            if shared(p.elem) {
-                continue;
-            }
-            iv = Some(match iv {
-                None => (b, p.elem),
-                Some((a, e)) if one(e, p.elem, arrays(n)) => (both(a, &b), e.or(p.elem)),
-                Some((a, _)) if points(&b) <= points(&a) => (b, p.elem),
-                Some(a) => a,
-            });
-        }
-        if wild.is_none() && matches!(i.def.kind, Kind::Plain) && !numbered && (iv.is_none() || arrays(n) == 0) {
-            for b in all.iter().filter_map(|m| loose(m, &path.s, i, multikey)) {
-                if shared(None) {
-                    break;
+            if let Kind::Geo(g) = &i.def.kind {
+                let place = iter(&i.def.key_doc).nth(n).is_some_and(|e| is_place(&e));
+                if place || g.flat() {
+                    fields.push(if place { places(g, path, all, ps) } else { None });
+                    elems.push(None);
+                    continue;
                 }
-                weak |= n == 0 && iv.is_none();
+            }
+            // on an array that two fields share, different items may meet their conditions
+            let apart = |elem| (0..n).any(|k| fields[k].is_some() && !one_key(elems[k], elem, self.shared(k, n)));
+            let mut iv: Option<(Vec<Iv>, _)> = None;
+            let numbered = path.numbered();
+            // a list that is itself an item, taken by its place, is one key as a whole
+            let whole = path.segs.len() > 1 && path.segs.last().is_some_and(|s| crate::language::query::seg_index(s).is_some());
+            for p in ps.iter().filter(|p| p.path == path.s) {
+                if whole && p.elem.is_some_and(|e| e.1 == path.segs.len()) {
+                    continue;
+                }
+                // "0" may be an item's place or a field that the items lack, and an index has only one of the two
+                if numbered && p.p.test(&El::MISSING) {
+                    continue;
+                }
+                // an array found at a place in another has one key, not one for each item
+                if numbered && p.elem.is_some_and(|(_, at)| at == path.segs.len()) {
+                    continue;
+                }
+                let Some(b) = bounds(p.p, i.def.rule) else { continue };
+                if apart(p.elem) {
+                    continue;
+                }
                 iv = Some(match iv {
-                    None => (b, None),
-                    Some((a, e)) if arrays(n) == 0 => (both(a, &b), e),
+                    None => (b, p.elem),
+                    Some((a, e)) if one_key(e, p.elem, self.arrays(n)) => (both(a, &b), e.or(p.elem)),
+                    Some((a, _)) if points(&b) <= points(&a) => (b, p.elem),
                     Some(a) => a,
                 });
             }
+            if self.wild.is_none() && matches!(i.def.kind, Kind::Plain) && !numbered && (iv.is_none() || self.arrays(n) == 0) {
+                for b in all.iter().filter_map(|m| loose(m, &path.s, i, self.multikey)) {
+                    if apart(None) {
+                        break;
+                    }
+                    weak |= n == 0 && iv.is_none();
+                    iv = Some(match iv {
+                        None => (b, None),
+                        Some((a, e)) if self.arrays(n) == 0 => (both(a, &b), e),
+                        Some(a) => a,
+                    });
+                }
+            }
+            let (f, e) = iv.unzip();
+            fields.push(f);
+            elems.push(e.flatten());
         }
-        let (f, e) = iv.unzip();
-        fields.push(f);
-        elems.push(e.flatten());
+        Said { fields, loose: weak }
     }
-    if i.def.sparse && !matches!(i.def.kind, Kind::Geo(_)) {
-        // rows missing every field are not in the index
-        let has = key.iter().any(|(p, _)| {
+    /// Is a document that matches sure to have one of the fields? A sparse index leaves out those with none.
+    fn has_one(&self, ps: &[Pred]) -> bool {
+        self.key.iter().any(|(p, _)| {
             ps.iter().any(|x| {
                 x.path == p.s && {
                     let m = M::Path(p.clone(), x.p.clone());
                     implies(std::slice::from_ref(&m), &M::Path(p.clone(), P::Exists))
                 }
             })
-        });
-        if !has {
-            return None;
-        }
+        })
     }
-    let mut pre: Vec<Vec<u8>> = vec![vec![]];
-    let mut single = vec![false; skip]; // fields fixed to one value
-    let mut cut = false;
-    // no key is longer than this, so longer bounds only cost memory
-    let clip = |(mut lo, mut hi): Range| {
-        lo.truncate(MAX_KEY);
-        if hi.len() > MAX_KEY {
-            hi.truncate(MAX_KEY);
-            hi = after(&hi);
-        }
-        (lo, hi)
-    };
-    let mut bound = skip;
-    let mut ranges: Option<Vec<Range>> = None;
-    let mut near = None;
-    let around = if matches!(i.def.kind, Kind::Geo(_)) { all.iter().find_map(M::near).map(|n| &n.path) } else { None };
-    for ((path, desc), iv) in key.iter().zip(&fields).skip(skip) {
-        if around == Some(path) && !cut && near.is_none() {
-            near = Some(pre.clone());
-        }
-        let Some(iv) = iv else { break };
-        if cut {
-            break; // nothing after a key's cut can narrow it
-        }
-        bound += 1;
-        if iv.is_empty() {
-            return Some(Cand { i, key_doc: None, dedup: false, ranges: vec![], bound: 99, sorted: Some(false), lead: None, fields, near: None, loose: false, skip: 0 });
-        }
-        if iv.iter().all(Iv::is_point) && (pre.len() * iv.len() <= MAX_RANGES || pre.len() == 1 && wild.is_none() && apart(i, &pre[0], iv, *desc)) {
-            single.push(iv.len() == 1);
-            pre = pre
-                .iter()
-                .flat_map(|p| {
-                    iv.iter()
-                        .map(|x| {
-                            let mut k = p.clone();
-                            k.extend(x.lo.0.iter().take(MAX_KEY).map(|b| if *desc { !b } else { *b }));
-                            if k.len() > MAX_KEY - 16 {
-                                k.truncate(MAX_KEY - 16); // long keys are cut in the index
-                                cut = true;
-                            }
-                            k
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-            continue;
-        }
-        if pre.len() * iv.len() > MAX_RANGES {
-            // too many: cover them with one range
-            let lo = iv.iter().map(|x| clip(x.range(*desc)).0).min().unwrap();
-            let hi = iv.iter().map(|x| clip(x.range(*desc)).1).max().unwrap();
-            ranges = Some(pre.iter().map(|p| ([&p[..], &lo].concat(), [&p[..], &hi].concat())).collect());
-        } else {
-            ranges = Some(
-                pre.iter()
+    /// None: no key can match.
+    fn spans(&self, fields: &[Option<Vec<Iv>>], skip: usize, all: &[M], ps: &[Pred]) -> Option<Spans> {
+        let (i, key) = (self.i, self.key);
+        let mut pre: Vec<Vec<u8>> = vec![vec![]];
+        let mut single = vec![false; skip]; // fields fixed to one value
+        let mut cut = false;
+        // no key is longer than this, so longer bounds only cost memory
+        let clip = |(mut lo, mut hi): Range| {
+            lo.truncate(MAX_KEY);
+            if hi.len() > MAX_KEY {
+                hi.truncate(MAX_KEY);
+                hi = after(&hi);
+            }
+            (lo, hi)
+        };
+        let mut bound = skip;
+        let mut ranges: Option<Vec<Range>> = None;
+        let mut near = None;
+        let around = if matches!(i.def.kind, Kind::Geo(_)) { all.iter().find_map(M::near).map(|n| &n.path) } else { None };
+        for ((path, desc), iv) in key.iter().zip(fields).skip(skip) {
+            if around == Some(path) && !cut && near.is_none() {
+                near = Some(pre.clone());
+            }
+            let Some(iv) = iv else { break };
+            if cut {
+                break; // nothing after a key's cut can narrow it
+            }
+            bound += 1;
+            if iv.is_empty() {
+                return None;
+            }
+            if iv.iter().all(Iv::is_point) && (pre.len() * iv.len() <= MAX_RANGES || pre.len() == 1 && self.wild.is_none() && apart(i, &pre[0], iv, *desc)) {
+                single.push(iv.len() == 1);
+                pre = pre
+                    .iter()
                     .flat_map(|p| {
                         iv.iter()
                             .map(|x| {
-                                let (a, b) = clip(x.range(*desc));
-                                ([&p[..], &a].concat(), [&p[..], &b].concat())
+                                let mut k = p.clone();
+                                k.extend(x.lo.0.iter().take(MAX_KEY).map(|b| if *desc { !b } else { *b }));
+                                if k.len() > MAX_KEY - 16 {
+                                    k.truncate(MAX_KEY - 16); // long keys are cut in the index
+                                    cut = true;
+                                }
+                                k
                             })
                             .collect::<Vec<_>>()
                     })
-                    .collect(),
-            );
-        }
-        break;
-    }
-    if near.is_none() && key.iter().any(|k| Some(&k.0) == around) && key.first().is_some_and(|k| Some(&k.0) == around || ps.iter().any(|p| p.path == k.0.s)) {
-        near = Some(vec![]);
-    }
-    let mut ranges = ranges.unwrap_or_else(|| {
-        pre.into_iter()
-            .map(|p| {
-                let hi = if p.is_empty() { vec![255; 8] } else { after(&p) };
-                (p, hi)
-            })
-            .collect()
-    });
-    if i.cut {
-        for r in &mut ranges {
-            if r.0.len() > MAX_KEY - 16 {
-                r.0.truncate(MAX_KEY - 16);
+                    .collect();
+                continue;
             }
-            if r.1.len() > MAX_KEY - 16 {
-                r.1.truncate(MAX_KEY - 16);
-                r.1 = after(&r.1);
+            if pre.len() * iv.len() > MAX_RANGES {
+                // too many: cover them with one range
+                let lo = iv.iter().map(|x| clip(x.range(*desc)).0).min().unwrap();
+                let hi = iv.iter().map(|x| clip(x.range(*desc)).1).max().unwrap();
+                ranges = Some(pre.iter().map(|p| ([&p[..], &lo].concat(), [&p[..], &hi].concat())).collect());
+            } else {
+                ranges = Some(
+                    pre.iter()
+                        .flat_map(|p| {
+                            iv.iter()
+                                .map(|x| {
+                                    let (a, b) = clip(x.range(*desc));
+                                    ([&p[..], &a].concat(), [&p[..], &b].concat())
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .collect(),
+                );
+            }
+            break;
+        }
+        if near.is_none() && key.iter().any(|k| Some(&k.0) == around) && key.first().is_some_and(|k| Some(&k.0) == around || ps.iter().any(|p| p.path == k.0.s)) {
+            near = Some(vec![]);
+        }
+        let mut ranges = ranges.unwrap_or_else(|| {
+            pre.into_iter()
+                .map(|p| {
+                    let hi = if p.is_empty() { vec![255; 8] } else { after(&p) };
+                    (p, hi)
+                })
+                .collect()
+        });
+        if i.cut {
+            for r in &mut ranges {
+                if r.0.len() > MAX_KEY - 16 {
+                    r.0.truncate(MAX_KEY - 16);
+                }
+                if r.1.len() > MAX_KEY - 16 {
+                    r.1.truncate(MAX_KEY - 16);
+                    r.1 = after(&r.1);
+                }
             }
         }
+        ranges.sort();
+        ranges.dedup();
+        Some(Spans { ranges: merge(ranges), bound, single, near })
     }
-    ranges.sort();
-    ranges.dedup();
-    let merged = merge(ranges);
-    // Does walking the index give the wanted order?
-    let fixed = |n: usize| single.get(n) == Some(&true);
-    let mut sorted = None;
-    let mut lead = None;
-    // The first key met of a document with arrays must be the one it is sorted by, so no key of it may be left out.
-    let whole = || {
+    /// The first key met of a document with arrays must be the one it is sorted by, so no key of it may be left out.
+    fn sorts_arrays(&self, fields: &[Option<Vec<Iv>>], sort: &[(Path, bool)]) -> bool {
         let sort_on = |p: &Path| sort.iter().any(|(q, _)| q.s == p.s);
-        matches!(i.def.kind, Kind::Plain)
-            && key.iter().enumerate().filter(|(n, (p, _))| arrays(*n) != 0 && sort_on(p)).all(|(n, (p, _))| {
-                fields[n].is_none()
-                    && key.iter().enumerate().all(|(k, (q, _))| {
-                        let steps = q.segs.iter().zip(&p.segs).take_while(|(a, b)| a == b).count();
-                        fields[k].is_none() || arrays(k) & arrays(n) & ((2u64 << steps.min(62)) - 1) == 0
-                    })
-            })
-    };
-    if !i.cut && same && (!multikey || whole()) {
+        let all_kept = |n: usize| fields[n].is_none() && (0..self.key.len()).all(|k| fields[k].is_none() || self.shared(k, n) == 0);
+        matches!(self.i.def.kind, Kind::Plain) && self.key.iter().enumerate().filter(|(n, (p, _))| self.arrays(*n) != 0 && sort_on(p)).all(|(n, _)| all_kept(n))
+    }
+    /// Does walking the index give the wanted order, and if not all of it, how much? As `sorted` and `lead` of a candidate.
+    #[allow(clippy::type_complexity)]
+    fn order(&self, single: &[bool], sort: &[(Path, bool)]) -> (Option<bool>, Option<(usize, bool)>) {
+        let key = self.key;
+        let fixed = |n: usize| single.get(n) == Some(&true);
         let mut back = None;
         let mut n = 0;
         let mut gives = |(p, desc): &(Path, bool)| {
@@ -266,11 +309,10 @@ pub(super) fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Ve
             q.s == p.s && *back.get_or_insert(d != desc) == (d != desc)
         };
         match sort.iter().position(|s| !gives(s)) {
-            None => sorted = Some(back.unwrap_or(false)),
-            Some(n) => lead = back.filter(|_| n > 0 && !multikey && matches!(i.def.kind, Kind::Plain)).map(|b| (n, b)),
+            None => (Some(back.unwrap_or(false)), None),
+            Some(n) => (None, back.filter(|_| n > 0 && !self.multikey && matches!(self.i.def.kind, Kind::Plain)).map(|b| (n, b))),
         }
     }
-    Some(Cand { i, key_doc: None, dedup: i.multikey, ranges: merged, bound, sorted, lead, fields, near, loose: weak, skip })
 }
 /// Do so many values lie so far apart in the index that looking each up is faster than reading all between them?
 fn apart(i: &Index, before: &[u8], iv: &[Iv], desc: bool) -> bool {

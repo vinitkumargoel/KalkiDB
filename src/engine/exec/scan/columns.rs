@@ -13,10 +13,10 @@ pub(in crate::engine::exec) struct ByColumns {
     pub(in crate::engine::exec) picks: Option<Vec<String>>,
     pub(in crate::engine::exec) picked: Picked,
     /// Where the scan was before these.
-    pub(in crate::engine::exec) before: At,
+    pub(super) before: At,
 }
 impl ByColumns {
-    pub(in crate::engine::exec) fn helps(&self) -> bool {
+    pub(super) fn helps(&self) -> bool {
         self.picks.is_some() || self.picked.at < self.picked.list.len()
     }
 }
@@ -26,17 +26,17 @@ pub(in crate::engine::exec) struct Picked {
     /// Each with the number of documents up to it.
     pub(in crate::engine::exec) list: Vec<(u32, u32)>,
     /// How many of them were looked at, and how many documents have been passed until then.
-    pub(in crate::engine::exec) at: usize,
-    pub(in crate::engine::exec) passed: u32,
+    pub(super) at: usize,
+    pub(super) passed: u32,
     /// All documents in this part.
-    pub(in crate::engine::exec) docs: u32,
+    pub(super) docs: u32,
     /// How often the next part is twice as long: whoever wants few documents should not have to wait for a long one.
-    pub(in crate::engine::exec) more: u8,
+    pub(super) more: u8,
     /// What is known of the filter.
-    pub(in crate::engine::exec) told: cols::Told,
+    pub(super) told: cols::Told,
 }
 impl Picked {
-    pub(in crate::engine::exec) fn pass(&mut self, docs: u32, run: &mut Run) {
+    pub(super) fn pass(&mut self, docs: u32, run: &mut Run) {
         run.count.docs += (docs - self.passed) as u64;
         self.passed = docs;
     }

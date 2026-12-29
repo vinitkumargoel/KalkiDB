@@ -1,16 +1,18 @@
 //! Finding the order of a query's documents before the first is given.
 use crate::base::err::*;
-use crate::base::runs::{Runs, SORT_MEM};
-use crate::engine::exec::cursor::Cursor;
+use crate::engine::exec::cursor::{Cursor, Order};
 use crate::engine::exec::document::told;
 use crate::engine::exec::planning::used;
 use crate::engine::exec::run::Run;
 use crate::engine::exec::scan::{At, CHUNK, Scan};
 use crate::engine::exec::sort_key::sort_key;
-use crate::engine::plan::{self, Access};
+use crate::engine::exec::sorter::Sorter;
+use crate::engine::plan::{self, Access, Other};
+use crate::language::meta;
 use crate::storage::cols::{self, Reads};
+use crate::storage::index::Index;
 use crate::storage::mvcc::{Seen, View};
-use crate::storage::store::{Data, Db};
+use crate::storage::store::{Coll, Data, Db};
 
 /// The records that can be among the first of a sort.
 struct Narrow {
@@ -57,7 +59,7 @@ impl Cursor {
                 })?;
                 run.tick(CHUNK)?;
             }
-            self.list = Some(list.into_iter());
+            self.order.list = Some(list.into_iter());
             return Ok(());
         }
         let asked = self.q.sort.clone();
@@ -73,7 +75,7 @@ impl Cursor {
     }
     /// Looks for the first documents along the index that gives the order, and takes the other way if they do not come soon.
     #[cold]
-    pub(super) fn attempt(&mut self, db: &Db, run: &mut Run, (other, most, lead): plan::Other) -> Res<()> {
+    pub(super) fn attempt(&mut self, db: &Db, run: &mut Run, Other { access: other, after: most, lead }: Other) -> Res<()> {
         let c = self.c.clone();
         let top = if self.q.limit > 0 { self.q.limit.saturating_add(self.q.skip) } else { plan::FIRST } as usize;
         let (keys, docs, budget, first) = (run.count.keys, run.count.docs, run.limits.budget, self.plan.access.clone());
@@ -86,7 +88,7 @@ impl Cursor {
                     break; // the index need not keep to the order of the snapshot, so all of it would be read
                 }
             }
-            same &= self.ver.replace(d.ver).is_none_or(|v| v == d.ver);
+            same &= self.order.ver.replace(d.ver).is_none_or(|v| v == d.ver);
             let looked = run.count.docs + run.count.keys;
             self.scan.most = CHUNK.min((most as u64 + keys - run.count.keys) as i64);
             go = self.scan.step(&c, &d, &db.log, self.quick.as_deref().unwrap_or(&self.q.filter), run, &mut |rid, _, _| {
@@ -97,23 +99,23 @@ impl Cursor {
             run.tick((run.count.docs + run.count.keys - looked) as i64)?;
         }
         if !same || run.view.is_some() {
-            self.ver = None;
+            self.order.ver = None;
         }
         let found = !go || self.scan.done;
         let covered = matches!(first, Access::Index { covered: true, .. });
         if found && !covered && !self.q.keys {
-            self.list = Some(list.into_iter());
-            (self.more, self.scan.most) = (!self.scan.done && run.view.is_none(), CHUNK);
+            self.order.list = Some(list.into_iter());
+            (self.order.more, self.scan.most) = (!self.scan.done && run.view.is_none(), CHUNK);
             // Whoever wants all of them does not need the whole index either. (An expression may fail on documents that only the index
             // comes by, and an index that stands in for documents shows missing fields in another way.)
             let bare = |a: &Access| !matches!(a, Access::Index { covered: true, .. });
             let same = bare(&other) && if let Access::Or(v) = &other { v.iter().all(bare) } else { true };
-            if self.more && self.q.limit <= 0 && run.on_disk && same && !self.tells() && !self.q.filter.may_fail() && self.exact(&first)? {
-                self.rest = Some(Box::new((other, most as i64 - (run.count.keys - keys) as i64)));
+            if self.order.more && self.q.limit <= 0 && run.on_disk && same && !self.tells() && !self.q.filter.may_fail() && self.exact(&first)? {
+                self.order.rest = Some(Box::new((other, most as i64 - (run.count.keys - keys) as i64)));
             }
         } else {
             // what was read in vain, or is read again for its keys, is not part of the plan
-            (run.count.keys, run.count.docs, run.limits.budget, self.ver) = (keys, docs, budget, None);
+            (run.count.keys, run.count.docs, run.limits.budget, self.order.ver) = (keys, docs, budget, None);
             if !found {
                 (self.plan.access, self.plan.sorted, self.plan.lead, self.plan.trimmed) = (other, false, lead, false);
                 if run.planned.summary == first.summary() {
@@ -158,10 +160,10 @@ impl Cursor {
             run.planned.summary.clear();
         }
         (self.plan.access, self.plan.sorted, self.plan.lead, self.plan.trimmed) = (other, false, None, false);
-        (self.scan, self.ver, self.more) = (Scan::new(self.plan.access.clone(), &self.q), None, false);
+        (self.scan, self.order.ver, self.order.more) = (Scan::new(self.plan.access.clone(), &self.q), None, false);
         run.saw(&self.plan);
         used(&*self.c.look()?, &self.plan.access);
-        self.sort_all(db, run, None, Some((&name, back, &from)))
+        self.sort_all(db, run, None, Some(Along { index: &name, back, after: &from }))
     }
     /// sort() where each range of an index has its documents in order: leaves a range as soon as the rest of it comes too late.
     /// False: it is not so, and nothing was read.
@@ -170,7 +172,7 @@ impl Cursor {
         if self.q.limit <= 0 || top > plan::TRY {
             return Ok(false);
         }
-        let Cursor { scan, q, quick, c, ver, .. } = self;
+        let Cursor { scan, q, quick, c, order: Order { ver, .. }, .. } = self;
         let m = quick.as_deref().unwrap_or(&q.filter);
         // the first ones so far, the last of them on top; equal ones by their record, as sort() has them
         let mut first: std::collections::BinaryHeap<(Box<[u8]>, u32)> = Default::default();
@@ -224,7 +226,7 @@ impl Cursor {
                 *ver = None;
             }
             run.count.sorts += 1;
-            self.list = Some(first.into_sorted_vec().into_iter().map(|x| x.1).collect::<Vec<_>>().into_iter());
+            self.order.list = Some(first.into_sorted_vec().into_iter().map(|x| x.1).collect::<Vec<_>>().into_iter());
         }
         Ok(begun)
     }
@@ -281,78 +283,47 @@ impl Cursor {
             if some.holds(&*self.c.look()?, top) {
                 return Ok(true);
             }
-            (*done, self.list) = (false, None);
+            (*done, self.order.list) = (false, None);
             run.count.sorts -= 1;
         }
         Ok(false)
     }
-    /// `along`: the order is that of the keys in this index, backwards or not, and only those that come after this one count.
-    fn sort_all(&mut self, db: &Db, run: &mut Run, lead: Option<usize>, along: Option<(&str, bool, &[u8])>) -> Res<()> {
+    /// `along`: the order is that of the keys in this index.
+    fn sort_all(&mut self, db: &Db, run: &mut Run, lead: Option<usize>, along: Option<Along>) -> Res<()> {
         let tell = self.tells() && self.q.sort.iter().any(|(p, _)| p.s.starts_with('\0'));
         let top = if self.q.limit > 0 { self.q.limit.saturating_add(self.q.skip) as usize } else { usize::MAX };
-        let mut v: Vec<(Box<[u8]>, u32)> = vec![];
-        let (mut mem, mut k, mut held) = (0, vec![], crate::base::work::Mem::default());
-        let mut worst: Option<Box<[u8]>> = None;
-        let room = |v: &Vec<(Box<[u8]>, u32)>| v.capacity() * std::mem::size_of::<(Box<[u8]>, u32)>();
-        // what does not fit in memory goes to disk, sorted
-        let (most, mut runs) = (crate::base::runs::share(), None);
-        let spill = |runs: &mut Option<Runs>, v: &mut Vec<(Box<[u8]>, u32)>, size: usize| {
-            v.sort_unstable();
-            Runs::add(runs, &db.log, size, v.iter().map(|(k, rid)| (&k[..], *rid as u64, &[][..])))?;
-            *v = vec![];
-            Ok::<_, Err>(())
-        };
-        // columns that are still being made may tell sooner than the documents do
         let mut wish = match run.columns.wish.take() {
-            Some(w) if lead.is_none() && along.is_none() => {
-                let mut o = self.again();
-                (o.q.sort, o.q.limit, o.q.skip) = (self.q.sort.clone(), self.q.limit, self.q.skip);
-                Some((w, o, run.count.docs, run.count.keys, self.c.look()?.ids.len() as u64))
+            Some(made) if lead.is_none() && along.is_none() => {
+                let mut by = self.again();
+                (by.q.sort, by.q.limit, by.q.skip) = (self.q.sort.clone(), self.q.limit, self.q.skip);
+                Some(Wish { made, by, docs: run.count.docs, keys: run.count.keys, all: self.c.look()?.ids.len() as u64 })
             }
             _ => None,
         };
         self.aid(db, run, Reads::All)?;
-        self.next = u64::MAX;
-        let Cursor { scan, q, quick, c, ver, .. } = self;
+        self.stop_asking();
+        let Cursor { scan, q, quick, c, order: Order { ver, list, .. }, .. } = self;
         let m = quick.as_deref().unwrap_or(&q.filter);
         let near = if q.sort.is_empty() { q.filter.near() } else { None };
-        if run.on_disk {
-            held.share();
-        }
+        let mut sorter = Sorter::new(&db.log, top, near.is_some(), run);
         let mut same = true;
         let keys = std::mem::take(&mut scan.keys); // the order is that of the documents
-        let (mut met, mut edge, mut go) = (0, None, true);
+        let (mut met, mut edge, mut go, mut k) = (0, None, true, vec![]);
         while go && !scan.done {
-            if let Some((w, other, docs, keys, all)) = wish.as_mut().filter(|w| w.0.rings()) {
-                let early = cols::early(run.count.docs - *docs, *all);
-                if early {
-                    w.wait(run.count.docs - *docs, *all, run)?;
-                    if !w.came(&*c.look()?) {
-                        continue;
-                    }
-                }
-                let was = (run.count.docs, run.count.keys);
-                if early {
-                    (run.count.docs, run.count.keys) = (*docs, *keys);
-                    if other.sort_by_columns(db, run, top)? {
-                        (self.list, self.ver) = (other.list.take(), other.ver);
-                        scan.done = true;
+            if let Some(w) = wish.as_mut().filter(|w| w.made.rings()) {
+                match w.answer(c, db, run, top)? {
+                    Told::Wait => continue,
+                    Told::Sorted => {
+                        (*list, *ver, scan.done) = (w.by.order.list.take(), w.by.order.ver, true);
                         return Ok(());
                     }
-                    (run.count.docs, run.count.keys) = was;
+                    Told::Nothing => wish = None,
                 }
-                wish = None;
             }
             let d = c.look()?;
             same &= ver.replace(d.ver).is_none_or(|v| v == d.ver);
             let looked = run.count.docs + run.count.keys;
-            let along = match along {
-                None => None,
-                Some((name, back, from)) => match d.index(name).filter(|i| i.done() && !i.multikey && !i.cut) {
-                    None => return err(QUERY_PLAN_KILLED, format!("query plan killed :: index '{name}' dropped")),
-                    Some(i) => Some((i, back, from)),
-                },
-            };
+            let along = along.as_ref().map(|a| a.find(&d).map(|i| (a, i))).transpose()?;
             go = scan.step(c, &d, &db.log, m, run, &mut |rid, doc, run| {
                 k.clear();
                 met += 1;
@@ -364,52 +335,21 @@ impl Cursor {
                     }
                     k.clear();
                 }
-                if let Some((i, back, from)) = along {
-                    let Some(key) = i.keys(doc)?.v.pop() else { return Ok(true) };
-                    k.extend_from_slice(&key);
-                    k.extend_from_slice(&rid.to_be_bytes());
-                    if if back { k[..] >= *from } else { k[..] <= *from } {
-                        return Ok(true);
+                match (along, near) {
+                    (Some((a, i)), _) => {
+                        if !a.key(i, rid, doc, &mut k)? {
+                            return Ok(true);
+                        }
                     }
-                    if back {
-                        k.iter_mut().for_each(|b| *b = !*b);
-                    }
+                    (_, Some(n)) => n.sort_key(doc, &mut k),
+                    _ if tell => meta::with(told(q, None, run.score, rid, doc)?, || sort_key(doc, &q.sort, &mut k))?,
+                    _ => sort_key(doc, &q.sort, &mut k)?,
                 }
-                match near {
-                    _ if along.is_some() => {}
-                    Some(n) => n.sort_key(doc, &mut k),
-                    None if tell => crate::language::meta::with(told(q, None, run.score, rid, doc)?, || sort_key(doc, &q.sort, &mut k))?,
-                    None => sort_key(doc, &q.sort, &mut k)?,
-                }
-                if worst.as_ref().is_some_and(|w| k[..] > w[..]) {
-                    return Ok(true);
-                }
-                mem += k.len() + 40;
-                v.push((k[..].into(), rid));
-                if top < 100_000 && v.len() > top * 2 + 256 {
-                    v.select_nth_unstable(top);
-                    v.truncate(top + 1);
-                    worst = v.iter().max().map(|x| x.0.clone());
-                    mem = v.iter().map(|x| x.0.len() + 40).sum();
-                }
-                if v.len() % 1024 == 0 {
-                    held.set(mem.max(room(&v)))?;
-                }
-                if mem > SORT_MEM && !run.on_disk && near.is_none() {
-                    return err(QUERY_EXCEEDED_MEMORY_LIMIT_NO_DISK_USE_ALLOWED, "Sort exceeded memory limit of 104857600 bytes, but did not opt in to external sorting.");
-                }
+                sorter.add(&k, rid)?;
                 Ok(true)
             })?;
             drop(d);
-            if run.on_disk {
-                held.set(mem.max(room(&v)))?;
-                if held.full(most) {
-                    run.heavy()?;
-                    spill(&mut runs, &mut v, mem)?;
-                    mem = 0;
-                    held.set(0)?;
-                }
-            }
+            sorter.relieve(run)?;
             run.tick((run.count.docs + run.count.keys - looked) as i64)?;
         }
         scan.keys = keys;
@@ -417,29 +357,74 @@ impl Cursor {
             *ver = None;
         }
         run.count.sorts += 1;
-        let list = if runs.is_some() {
-            spill(&mut runs, &mut v, mem)?;
-            drop(v);
-            let (runs, mut list) = (runs.unwrap(), vec![]);
-            run.count.spills += runs.count();
-            // the list takes far less than the indexes do, so it must not fail either
-            held = crate::base::work::Mem::default();
-            held.share();
-            runs.merge(&mut |rid, _| {
-                list.push(rid as u32);
-                if list.len() % 65536 == 0 {
-                    held.set(list.len() * 4)?;
-                }
-                Ok(list.len() < top)
-            })?;
-            list
-        } else {
-            held.settle();
-            v.sort_unstable();
-            v.truncate(top);
-            v.into_iter().map(|x| x.1).collect()
-        };
-        self.list = Some(list.into_iter());
+        *list = Some(sorter.finish(run)?.into_iter());
         Ok(())
+    }
+}
+/// The order of an index's keys, backwards or not, for the documents whose keys come after this one.
+struct Along<'a> {
+    index: &'a str,
+    back: bool,
+    after: &'a [u8],
+}
+impl Along<'_> {
+    fn find<'d>(&self, d: &'d Data) -> Res<&'d Index> {
+        match d.index(self.index).filter(|i| i.done() && !i.multikey && !i.cut) {
+            None => err(QUERY_PLAN_KILLED, format!("query plan killed :: index '{}' dropped", self.index)),
+            Some(i) => Ok(i),
+        }
+    }
+    /// Makes the key to sort a document by. False: it is not one of them.
+    fn key(&self, i: &Index, rid: u32, doc: &[u8], k: &mut Vec<u8>) -> Res<bool> {
+        let Some(key) = i.keys(doc)?.v.pop() else { return Ok(false) };
+        k.extend_from_slice(&key);
+        k.extend_from_slice(&rid.to_be_bytes());
+        if if self.back { k[..] >= *self.after } else { k[..] <= *self.after } {
+            return Ok(false);
+        }
+        if self.back {
+            k.iter_mut().for_each(|b| *b = !*b);
+        }
+        Ok(true)
+    }
+}
+/// Columns that are still being made while a sort reads documents. They may tell sooner what comes first.
+struct Wish {
+    made: cols::Wish,
+    /// Would sort by them.
+    by: Cursor,
+    /// What was counted before the sort, and how many places it has to look at.
+    docs: u64,
+    keys: u64,
+    all: u64,
+}
+/// What columns say that a sort has waited for.
+enum Told {
+    /// They are not there yet.
+    Wait,
+    /// All is sorted.
+    Sorted,
+    /// They came too late, or can't tell.
+    Nothing,
+}
+impl Wish {
+    #[cold]
+    fn answer(&mut self, c: &Coll, db: &Db, run: &mut Run, top: usize) -> Res<Told> {
+        let done = run.count.docs - self.docs;
+        if !cols::early(done, self.all) {
+            return Ok(Told::Nothing);
+        }
+        self.made.wait(done, self.all, run)?;
+        if !self.made.came(&*c.look()?) {
+            return Ok(Told::Wait);
+        }
+        // what was read in vain does not count
+        let was = (run.count.docs, run.count.keys);
+        (run.count.docs, run.count.keys) = (self.docs, self.keys);
+        if self.by.sort_by_columns(db, run, top)? {
+            return Ok(Told::Sorted);
+        }
+        (run.count.docs, run.count.keys) = was;
+        Ok(Told::Nothing)
     }
 }

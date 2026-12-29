@@ -13,9 +13,10 @@ mod run;
 mod scan;
 mod sort;
 mod sort_key;
+mod sorter;
 mod writes;
 
-pub use count::{count, whole};
+pub use count::{count, count_unfiltered};
 pub use cursor::Cursor;
 pub use document::emit;
 pub use find::{check_live, find_any, find_coll, matches};

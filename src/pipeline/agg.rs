@@ -1778,7 +1778,7 @@ impl Agg {
         };
         // counting everything needs no documents
         if stages.first().is_some_and(Stage::counts)
-            && let Some(n) = crate::engine::exec::whole(env.db, &c, &q, env.run)?
+            && let Some(n) = crate::engine::exec::count_unfiltered(env.db, &c, &q, env.run)?
         {
             a.counted = Some(n);
             a.input = if n > 0 { stages[0].count(n) } else { vec![] };
@@ -1838,7 +1838,7 @@ impl Agg {
         if let Some(Op { s: Stage::Sample(k), .. }) = a.pipe.ops.first()
             && q.any_order()
             && (q.skip, q.limit, q.asks) == (0, 0, 0)
-            && let Some(cu) = Cursor::some(&c, *k, env.run)?
+            && let Some(cu) = Cursor::sample(&c, *k, env.run)?
         {
             a.cursor = Some(cu);
             return Ok(a);

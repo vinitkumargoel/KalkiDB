@@ -1,6 +1,6 @@
 //! Where a cursor can use columns in place of documents.
 use crate::base::err::*;
-use crate::engine::exec::cursor::Cursor;
+use crate::engine::exec::cursor::{Cursor, Order};
 use crate::engine::exec::run::Run;
 use crate::engine::exec::scan::TRIES;
 use crate::engine::plan::Access;
@@ -28,7 +28,7 @@ impl Cursor {
     }
     /// Is it about to read a whole collection, with nothing but its filter to go by?
     pub(super) fn scans(&self, run: &Run) -> bool {
-        let Cursor { scan, list, rings, .. } = self;
+        let Cursor { scan, order: Order { list, rings, .. }, .. } = self;
         matches!(scan.access[..], [Access::Scan { .. }]) && scan.branch == 0 && !scan.done && !self.done && list.is_none() && rings.is_none() && !scan.tail && run.view.is_none() && self.c.capped.is_none()
     }
     /// How many documents it will give, when columns can tell. None: nothing has been read yet.

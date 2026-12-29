@@ -11,7 +11,7 @@ pub(super) struct Parts {
     /// For each field, up to the last that matters: is it in the documents, and what the filter asks of it.
     fields: Vec<(bool, Vec<Vec<plan::Range>>)>,
     /// These are all that the filter asks.
-    pub(in crate::engine::exec) tested: bool,
+    pub(super) tested: bool,
     nested: bool,
 }
 #[derive(PartialEq)]
@@ -24,7 +24,7 @@ pub(super) enum Entry {
 }
 impl Parts {
     /// For the keys from lo up to hi. `read` are the fields that are read besides the filter's.
-    pub(in crate::engine::exec) fn new(ix: &Index, m: &M, read: &[String], lo: &[u8], hi: &[u8]) -> Option<Parts> {
+    pub(super) fn new(ix: &Index, m: &M, read: &[String], lo: &[u8], hi: &[u8]) -> Option<Parts> {
         if ix.multikey || ix.cut || ix.def.rule.is_some() || collation::current().is_some() || !matches!(ix.def.kind, crate::storage::spec::Kind::Plain) {
             return None;
         }
@@ -47,7 +47,7 @@ impl Parts {
     }
     /// Makes the document of a key, with null for missing fields.
     #[inline]
-    pub(in crate::engine::exec) fn read<'a>(&self, ix: &Index, key: &[u8], doc: &mut dyn FnMut() -> &'a [u8], o: &mut Vec<u8>) -> Entry {
+    pub(super) fn read<'a>(&self, ix: &Index, key: &[u8], doc: &mut dyn FnMut() -> &'a [u8], o: &mut Vec<u8>) -> Entry {
         o.clear();
         let s = o.begin();
         let (mut at, mut whole) = (0, true);
