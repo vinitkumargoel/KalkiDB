@@ -37,9 +37,11 @@ What to know before you move an application over. [compatibility.md](compatibili
   another, and 0 turns it off. Reads, deletes and updates that need no more index memory go on. The log warns from 90% on. Only indexes and the
   table of `_id`s count, not queries, so a limit close to the machine's memory can still be too much. Changes that a secondary copies are never refused.
 - **Small changes in large documents** are written without the rest of the document, from 4 KB on. It makes no difference which command or operator they come
-  from. When more than a quarter of a document is new, it is written whole. So are all changes in a replica set, in transactions and in capped collections.
-- A document changed that way takes 4 KB of memory or a little more, up to a 32nd of the machine's in all. One that got longer or shorter is kept in memory,
-  up to an eighth of the machine's in all. When that is used up, documents are written whole, and in the background those that were changed the longest ago.
+  from. When more than a quarter of a document is new, it is written whole. So are all changes in transactions, in sharded clusters and in capped collections.
+- In a replica set the other members get only what is new, too, once all of them run a version that knows this. Written whole are replacements, the changes of
+  a `findAndModify` that a driver may repeat, and changes in collections that keep pre- and post-images.
+- On Linux, a document changed that way takes 4 KB of memory or a little more, up to a 32nd of the machine's in all. One that got longer or shorter, and in a
+  replica set and on other systems each one that was changed, is kept in memory whole, up to an eighth of the machine's in all. When that is used up, documents are written whole, and in the background those that were changed the longest ago.
   `db.serverStatus().kalkidb` tells how many pages of 4 KB there are (`changedPages`) and how many bytes such documents take (`resizedBytes`).
 - **Older versions can't open the data** once such a change was made. They say so and change nothing. `--repairTo` of this version writes a copy without such changes, which they can open.
 - **Fields that whole collections are searched by take memory too**, up to an eighth of the machine's: [columns](columns.md) say when, and how to change it.

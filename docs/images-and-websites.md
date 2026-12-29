@@ -19,8 +19,8 @@ db.photos.createIndex({ album: 1, created: -1 })
 ```
 
 - **Lists stay fast.** A query reads whole documents from the disk, also when the projection leaves the image out.
-- **Small changes stay small.** Any change to a document writes all of it again. Counting a view in the document of an 800 KB image writes 800 KB,
-  and counting 1,350 of them made the data folder grow by 1 GB within 10 seconds, before old versions were cleaned up.
+- **Small changes stay small.** A replacement, and any change in a sharded cluster or a transaction, writes all of a document again. Counting a view in the document
+  of an 800 KB image that way writes 800 KB, while `$inc` alone writes less than 1 KB ([limits](limits.md)).
 - **Thumbnails** go in a collection of their own, for the same reasons.
 
 **Store files as binary, not as base64 text.** Text takes a third more space, and a document then holds an image of 12 MB at most.
