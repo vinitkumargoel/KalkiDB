@@ -10,11 +10,11 @@ use crate::err::*;
 use crate::exec::Run;
 use crate::log::{Asked, Log};
 use crate::query::{Cmp, M, P, Path};
-use crate::store::{Coll, Data};
+use crate::store::{Coll, Data, Db};
 use crate::work;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 /// Rows whose answers fit in one word.
@@ -430,6 +430,8 @@ struct Column {
     rows: usize,
     /// Has it ever had all rows? Then queries use it, and it is not one in the making.
     made: bool,
+    /// The thread that makes columns is at it, or will be. Queries do without meanwhile.
+    wished: bool,
     body: Body,
     /// Rows of which only the document can tell.
     odd: usize,
@@ -745,14 +747,105 @@ impl Store {
 #[derive(Default)]
 pub struct Columns {
     store: RwLock<Store>,
-    /// Held by the query that makes columns. Others go on without meanwhile.
+    /// Held by who makes columns. Others go on without meanwhile.
     making: Mutex<()>,
+    news: Arc<News>,
     pub vain: Vain,
 }
+/// What queries and the thread that makes columns tell each other without a lock.
+#[derive(Default)]
+struct News {
+    /// How often that thread was done with some.
+    turns: AtomicU64,
+    /// How many queries wait for the lock. Whoever makes columns takes it again and again, and has to let them have it in between.
+    queue: AtomicU32,
+    /// So many nanoseconds of work are left for the thread, which has found that it shares a processor with others. 0: it has one for itself.
+    left: AtomicU64,
+    /// How many queries do nothing until it is done.
+    wanted: AtomicU32,
+}
+impl News {
+    /// Until nobody waits for the columns any more, though not for long. No lock may be held.
+    fn give_way(&self) {
+        for _ in 0..50 {
+            if self.queue.load(Relaxed) == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_micros(20));
+        }
+    }
+}
+/// How long this thread has had a processor.
+fn worked() -> Duration {
+    // SAFETY: a plain call that fills in our own variable.
+    let t = unsafe {
+        let mut t: libc::timespec = std::mem::zeroed();
+        libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t);
+        t
+    };
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+/// Sees to it that the thread that makes columns takes little from the queries where there is no processor to spare.
+struct Pace {
+    /// How long it had worked after the first step, which takes longer, and the rows it had looked at.
+    first: Option<(Duration, usize)>,
+    rested: Duration,
+    looked: Duration,
+    at: Instant,
+}
+impl Pace {
+    fn new() -> Pace {
+        let now = worked();
+        Pace { first: None, rested: now, looked: now, at: Instant::now() }
+    }
+    /// What went by since the last step was a wait for something else.
+    fn waited(&mut self) {
+        (self.looked, self.at) = (worked(), Instant::now());
+    }
+    /// After each step, with no lock held. `done` rows of `all` have been looked at.
+    fn step(&mut self, news: &News, done: usize, all: usize) {
+        const LOOK: Duration = Duration::from_millis(1);
+        /// It rests so many times as long as it has worked.
+        const REST: u32 = 7;
+        let now = worked();
+        let (first, from) = *self.first.get_or_insert((now, done));
+        let ran = now - self.looked;
+        if ran < LOOK {
+            return;
+        }
+        if self.at.elapsed().saturating_sub(ran) > ran / 2 {
+            if done - from.min(done) >= 8 * STEP {
+                let each = (now - first).as_nanos() as u64 / (done - from) as u64;
+                news.left.store((each * all.saturating_sub(done) as u64).max(1), Relaxed);
+            }
+            let end = Instant::now() + ((now - self.rested) * REST).min(Duration::from_millis(35));
+            while news.wanted.load(Relaxed) == 0 && Instant::now() < end {
+                std::thread::sleep(LOOK);
+            }
+            self.rested = now;
+        }
+        self.waited();
+    }
+}
 impl Columns {
+    fn read(&self) -> Option<RwLockReadGuard<'_, Store>> {
+        if let Ok(s) = self.store.try_read() {
+            return Some(s);
+        }
+        self.news.queue.fetch_add(1, Relaxed);
+        let s = self.store.read().ok();
+        self.news.queue.fetch_sub(1, Relaxed);
+        s
+    }
+    fn write(&self) -> Option<RwLockWriteGuard<'_, Store>> {
+        self.news.queue.fetch_add(1, Relaxed);
+        let s = self.store.write().ok();
+        self.news.queue.fetch_sub(1, Relaxed);
+        s
+    }
     /// Forgets columns that nobody has asked for lately.
     pub fn rest(&self) {
-        if self.store.read().is_ok_and(|s| s.held == 0) {
+        if self.read().is_some_and(|s| s.held == 0) {
             return;
         }
         // memory runs out, or the indexes want it
@@ -764,7 +857,7 @@ impl Columns {
         } else {
             IDLE
         };
-        let Ok(mut s) = self.store.write() else { return };
+        let Some(mut s) = self.write() else { return };
         s.cols.retain(|c| c.used.load(Relaxed) + idle > seconds());
         if s.cols.is_empty() {
             s.clear();
@@ -774,7 +867,7 @@ impl Columns {
     /// The columns as of the data that is locked. None: too much has changed.
     pub fn view(&self, d: &Data, log: &Log, paths: &[&str]) -> Option<RwLockReadGuard<'_, Store>> {
         for tries in 0..3 {
-            let s = self.store.read().ok()?;
+            let s = self.read()?;
             if s.fresh(d, paths) {
                 READS.fetch_add(1, Relaxed);
                 return Some(s);
@@ -783,7 +876,7 @@ impl Columns {
                 return None;
             }
             drop(s);
-            let mut s = self.store.write().ok()?;
+            let mut s = self.write()?;
             if s.lost(d) || !s.fresh(d, paths) && !s.follow(d, log, paths, BEHIND) {
                 return None;
             }
@@ -808,9 +901,143 @@ impl Columns {
                 _ => false,
             }
         }
-        let Ok(s) = self.store.read() else { return false };
+        let Some(s) = self.read() else { return false };
         let names: Vec<&str> = paths.iter().map(|p| &p[..]).collect();
         s.rows > 0 && !s.lost(d) && s.behind(d, &names) <= BEHIND && names.iter().all(|p| s.ready(p).is_some()) && names[..values].iter().all(|p| s.field(p).is_some()) && swift(&s, m)
+    }
+}
+/// Is it worth it for a query to begin again with columns, after it has read `done` of `all` documents?
+pub fn early(done: u64, all: u64) -> bool {
+    done <= all / 2
+}
+/// What a query waits for that has begun to read the documents, because the columns for it are still being made. Once they are there
+/// it may be faster to begin again with them.
+pub struct Wish {
+    news: Arc<News>,
+    seen: u64,
+    names: Vec<String>,
+    values: usize,
+    /// How long this thread had worked when it began, and whether it has thought about waiting.
+    began: Duration,
+    thought: bool,
+    /// Columns are sure to do for the query, so that it may wait for them.
+    pub sure: bool,
+}
+impl Wish {
+    fn new(d: &Data, names: &[&str], values: usize) -> Wish {
+        let news = d.cols.news.clone();
+        Wish { seen: news.turns.load(Acquire), news, names: names.iter().map(|n| n.to_string()).collect(), values, began: worked(), thought: false, sure: true }
+    }
+    /// Is there something new since the last look?
+    #[inline]
+    pub fn rings(&self) -> bool {
+        self.news.turns.load(Relaxed) != self.seen || !self.thought && self.news.left.load(Relaxed) != 0
+    }
+    /// Where the query and the thread that makes the columns are in each other's way, the query waits if it would take half as long again
+    /// by itself. It has read `done` documents of `all`. No lock may be held.
+    pub fn wait(&mut self, done: u64, all: u64, run: &mut Run) -> Res<()> {
+        let left = self.news.left.load(Relaxed);
+        if self.thought || left == 0 || self.news.turns.load(Acquire) != self.seen {
+            return Ok(());
+        }
+        self.thought = true;
+        let mine = (worked() - self.began).as_nanos() as u64 / done.max(1) * all.saturating_sub(done);
+        if !self.sure || mine / 3 * 2 < left {
+            return Ok(());
+        }
+        self.news.wanted.fetch_add(1, Relaxed);
+        let end = Instant::now() + Duration::from_nanos(left * 2);
+        let mut r = Ok(());
+        while r.is_ok() && self.news.turns.load(Acquire) == self.seen && Instant::now() < end {
+            std::thread::sleep(Duration::from_micros(500));
+            r = run.tick(0);
+        }
+        self.news.wanted.fetch_sub(1, Relaxed);
+        r
+    }
+    /// Are they there now, up to a few rows that whoever uses them adds?
+    pub fn came(&mut self, d: &Data) -> bool {
+        let turns = self.news.turns.load(Acquire);
+        if std::mem::replace(&mut self.seen, turns) == turns {
+            return false;
+        }
+        let Some(s) = d.cols.read() else { return false };
+        let names: Vec<&str> = self.names.iter().map(|n| &n[..]).collect();
+        let has = |(i, p): (usize, &&str)| s.col(p).is_some_and(|c| i >= self.values || !matches!(s.cols[c].body, Body::Hash(_)));
+        s.rows > 0 && !s.lost(d) && s.behind(d, &names) <= STEP && names.iter().enumerate().all(has)
+    }
+}
+/// The columns that queries of a database have asked for. A thread of its own makes them, so that queries need not wait for that.
+#[derive(Default)]
+pub struct Maker {
+    jobs: Mutex<Jobs>,
+    bell: Condvar,
+}
+#[derive(Default)]
+struct Jobs {
+    list: VecDeque<(Arc<Coll>, Vec<String>, usize)>,
+    /// Is there a thread for them?
+    open: bool,
+    over: bool,
+}
+impl Maker {
+    /// Is there a thread to leave a job to? Otherwise whoever asks has to do it.
+    fn takes(&self) -> bool {
+        // the tests are to try both ways
+        static N: AtomicU32 = AtomicU32::new(0);
+        if cfg!(feature = "tiny-segments") && N.fetch_add(1, Relaxed) % 2 == 0 {
+            return false;
+        }
+        let j = self.jobs.lock().unwrap();
+        j.open && !j.over
+    }
+    fn give(&self, c: &Arc<Coll>, names: &[&str], values: usize) {
+        let mut j = self.jobs.lock().unwrap();
+        j.list.push_back((c.clone(), names.iter().map(|n| n.to_string()).collect(), values));
+        self.bell.notify_one();
+    }
+    /// Makes columns until stop() is called and `over` raised.
+    pub fn run(db: &Db, over: &Arc<AtomicBool>) {
+        let me = &db.maker;
+        // SAFETY: a plain call; 0 is this thread. It comes after those that answer clients, like the pool's.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::setpriority(libc::PRIO_PROCESS, 0, crate::net::NICE)
+        };
+        me.jobs.lock().unwrap().open = true;
+        loop {
+            let (c, names, values) = {
+                let mut j = me.bell.wait_while(me.jobs.lock().unwrap(), |j| j.list.is_empty() && !j.over).unwrap();
+                if j.over {
+                    j.list.clear();
+                    return;
+                }
+                j.list.pop_front().unwrap()
+            };
+            work::begin(false, None, vec![over.clone()]);
+            let mut run = Run { gone: Some(over.clone()), ..Run::default() };
+            let names: Vec<&str> = names.iter().map(|n| &n[..]).collect();
+            let done = make(&c, &db.log, &names, values, true, &mut run);
+            let Ok(d) = c.look() else { continue };
+            if let Some(mut s) = d.cols.write() {
+                s.cols.iter_mut().filter(|c| names.contains(&&*c.path.s)).for_each(|c| c.wished = false);
+                // nobody would go on with what was left half done
+                if !matches!(done, Ok(true)) {
+                    s.cols.retain(|c| c.made || c.wished);
+                    if s.cols.is_empty() {
+                        s.clear();
+                    }
+                    s.tally();
+                }
+            }
+            d.cols.news.left.store(0, Relaxed);
+            d.cols.news.turns.fetch_add(1, Release);
+        }
+    }
+    /// Ends the thread, once `over` is raised.
+    pub fn stop(&self) {
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).over = true;
+        self.bell.notify_all();
     }
 }
 /// Were they turned off?
@@ -884,9 +1111,11 @@ pub enum Reads {
 }
 /// Sees to it that the columns for these fields are there and nearly up to date, if they are worth it. False: do without.
 /// `values`: so many of them, which come first, have to give the value of each row, and without all columns there is no point. 0: they
-/// are only for a filter, to which each is of use. No lock may be held.
-pub fn prepare(c: &Coll, log: &Log, paths: &[String], values: usize, reads: Reads, run: &mut Run) -> Res<bool> {
+/// are only for a filter, to which each is of use. No lock may be held. What takes long is left to another thread: the query does without
+/// then, and `run.wish` says what to look out for.
+pub fn prepare(c: &Arc<Coll>, db: &Db, paths: &[String], values: usize, reads: Reads, run: &mut Run) -> Res<bool> {
     let must = values > 0;
+    run.wish = None;
     if paths.is_empty() || run.view.is_some() || c.capped.is_some() || crate::collation::current().is_some() || held().1 == 0 || must && !paths.iter().all(|p| plain(p)) {
         return Ok(false);
     }
@@ -898,7 +1127,7 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], values: usize, reads: Read
         }
         // a scan of all that is too long for this thread is not counted before it has moved to another
         let far = matches!(reads, Reads::All) && d.ids.len() > QUICK && !run.stays();
-        let Ok(s) = d.cols.store.read() else { return Ok(false) };
+        let Some(s) = d.cols.read() else { return Ok(false) };
         if names[..values].iter().any(|p| s.col(p).map_or_else(|| s.dull.get(*p).is_some_and(|t| *t > seconds()), |i| matches!(s.cols[i].body, Body::Hash(_)))) {
             return Ok(false);
         }
@@ -912,9 +1141,13 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], values: usize, reads: Read
             run.heavy()?;
             return Ok(false);
         }
-        let Ok(mut s) = d.cols.store.write() else { return Ok(false) };
+        let Some(mut s) = d.cols.write() else { return Ok(false) };
         if s.lost(&d) {
             s.clear();
+        }
+        if s.cols.iter().any(|c| c.wished && names.contains(&&*c.path.s)) {
+            run.wish = Some(Wish::new(&d, &names, values));
+            return Ok(false);
         }
         let now = seconds();
         if s.heat.len() > KNOWN {
@@ -944,9 +1177,9 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], values: usize, reads: Read
         if !all && must {
             return Ok(false);
         }
-        // what takes long begins again in another thread: before anything is settled here
-        let away = !run.stays();
-        if need > 0 && all && n > 4 * STEP && away {
+        // what takes long is for the thread that makes columns, or begins again in another thread before anything is settled here
+        let here = !db.maker.takes();
+        if need > 0 && all && n > 4 * STEP && here && !run.stays() {
             drop(s);
             drop(d);
             run.heavy()?;
@@ -961,7 +1194,7 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], values: usize, reads: Read
             for p in &names {
                 if s.col(p).is_none() {
                     s.heat.remove(*p);
-                    s.cols.push(Column { path: Path::new(p), rows: 0, made: false, body: Body::Dict(Dict::new()), odd: 0, used: AtomicU64::new(now) });
+                    s.cols.push(Column { path: Path::new(p), rows: 0, made: false, wished: false, body: Body::Dict(Dict::new()), odd: 0, used: AtomicU64::new(now) });
                 }
             }
         }
@@ -974,28 +1207,44 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], values: usize, reads: Read
             if behind > s.spent || behind > 4 * STEP && !make {
                 return Ok(false);
             }
-            if behind > 4 * STEP && away {
+        }
+        s.spent = 0;
+        if s.behind(&d, &names) > 4 * STEP {
+            if !here {
+                db.maker.give(c, &names, values);
+                s.cols.iter_mut().filter(|c| names.contains(&&*c.path.s)).for_each(|c| c.wished = true);
+                run.wish = Some(Wish::new(&d, &names, values));
+                return Ok(false);
+            }
+            if !run.stays() {
                 drop(s);
                 drop(d);
                 run.heavy()?;
                 return Ok(false);
             }
         }
-        s.spent = 0;
     }
-    let (mut waits, away, mut asked) = (0, !run.stays(), Asked::default());
+    make(c, &db.log, &names, values, false, run)
+}
+/// Has the columns for these fields look at all documents that are new to them. False: they are of no use, or others are at it.
+fn make(c: &Coll, log: &Log, names: &[&str], values: usize, waits_its_turn: bool, run: &mut Run) -> Res<bool> {
+    let (mut waits, away, mut asked, mut pace) = (0, !run.stays(), Asked::default(), Pace::new());
     loop {
         let d = c.look()?;
-        if d.ids.up {
+        if d.ids.up || c.drop.load(Acquire) {
             return Ok(false);
         }
-        let Ok(making) = d.cols.making.try_lock() else { return Ok(false) };
+        // whoever is at it holds this only for a moment, but a query has better things to do
+        let making = match if waits_its_turn { d.cols.making.lock().ok() } else { d.cols.making.try_lock().ok() } {
+            Some(m) => m,
+            None => return Ok(false),
+        };
         let (n, from) = {
             let Ok(s) = d.cols.store.read() else { return Ok(false) };
             if !names.iter().any(|p| s.col(p).is_some()) {
                 return Ok(false); // others wanted the room
             }
-            (s.behind(&d, &names), s.cols.iter().filter(|c| names.contains(&&*c.path.s)).map(|c| c.rows).min().unwrap_or(0))
+            (s.behind(&d, names), s.cols.iter().filter(|c| names.contains(&&*c.path.s)).map(|c| c.rows).min().unwrap_or(0))
         };
         if n <= STEP {
             return Ok(true);
@@ -1008,6 +1257,7 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], values: usize, reads: Read
             drop(d);
             waits += 1;
             run.tick(1)?;
+            pace.waited();
             continue;
         }
         if n > 4 * STEP && away {
@@ -1018,7 +1268,8 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], values: usize, reads: Read
         }
         {
             let Ok(mut s) = d.cols.store.write() else { return Ok(false) };
-            s.follow(&d, log, &names, STEP);
+            s.follow(&d, log, names, STEP);
+            s.cols.iter().filter(|c| names.contains(&&*c.path.s)).for_each(|c| c.used.store(seconds(), Relaxed));
             s.give_up();
             // No use going on: the documents have to be read for these. A filter that asks for one gets its column all the same.
             let dull: Vec<String> = s.cols.iter().filter(|c| !c.made && names[..values].contains(&&*c.path.s) && matches!(c.body, Body::Hash(_))).map(|c| c.path.s.clone()).collect();
@@ -1034,7 +1285,7 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], values: usize, reads: Read
                 s.tally();
                 return Ok(false);
             }
-            if held().0 > held().1 && !s.yield_some(&names, 0) {
+            if held().0 > held().1 && !s.yield_some(names, 0) {
                 FULL.store(seconds(), Relaxed);
                 // the ones that were still in the making
                 let new: Vec<String> = s.cols.iter().filter(|c| !c.made).map(|c| c.path.s.clone()).collect();
@@ -1045,8 +1296,13 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], values: usize, reads: Read
             }
         }
         waits = 0;
+        let (news, all) = (d.cols.news.clone(), d.ids.len());
         drop(making);
         drop(d);
+        if waits_its_turn {
+            pace.step(&news, from + STEP, all);
+        }
+        news.give_way();
         run.tick(STEP as i64 / 16)?;
         work::spend(STEP * 8)?;
     }
@@ -1941,7 +2197,7 @@ mod tests {
             |r| V::array(vec![V::f64(r)]),
         ];
         for round in 0..60 {
-            let mut c = Column { path: Path::new("a"), rows: 0, made: false, body: Body::Dict(Dict::new()), odd: 0, used: AtomicU64::new(0) };
+            let mut c = Column { path: Path::new("a"), rows: 0, made: false, wished: false, body: Body::Dict(Dict::new()), odd: 0, used: AtomicU64::new(0) };
             let (n, own, other) = ((random() * 9000.0) as usize + 1, kinds[round % 8], kinds[(random() * 8.0) as usize]);
             let mut rows: Vec<Option<Vec<u8>>> = vec![];
             for i in 0..n + n / 2 {

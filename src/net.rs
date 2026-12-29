@@ -39,7 +39,7 @@ const AT_ONE: usize = 32;
 /// Threads beyond these for commands such as currentOp, by which someone finds and ends what keeps the others busy.
 const MAX_EXTRA: usize = 4;
 /// How much a pool thread gives way to the others, as nice(1) counts it.
-const NICE: i32 = 5;
+pub const NICE: i32 = 5;
 /// New connections taken in one round.
 const ACCEPTS: usize = 64;
 
@@ -1345,6 +1345,11 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> i
         let expiry = std::thread::Builder::new().name("expiry".into()).stack_size(crate::expire::STACK).spawn(move || {
             let _vital = Vital("expiry");
             crate::expire::run(&s.db, &s.expired)
+        })?;
+        let s = srv.clone();
+        std::thread::Builder::new().name("columns".into()).stack_size(STACK).spawn(move || {
+            let _vital = Vital("columns");
+            crate::cols::Maker::run(&s.db, &s.expired)
         })?;
         let (all, srv) = (all.clone(), srv.clone());
         std::thread::Builder::new().name("chores".into()).stack_size(STACK).spawn(move || {
