@@ -8,9 +8,6 @@ types::convert_bin -> language::ops
 types::json_text -> language::convert
 types::sum -> language::expr
 
-## regexes
-regexes::regex -> language::string
-
 ## language
 language::acc -> engine::exec
 language::acc_parse -> pipeline::stage
@@ -73,7 +70,6 @@ commands::analyze -> sharding::cluster
 commands::analyze -> sharding::mesh
 commands::analyze -> sharding::router
 commands::bulk -> sharding::router
-commands::cmd -> network::net
 commands::cmd -> network::news
 commands::cmd -> network::tls
 commands::cmd -> network::unread

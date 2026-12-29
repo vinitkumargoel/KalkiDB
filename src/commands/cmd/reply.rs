@@ -217,7 +217,7 @@ pub fn write_error(e: &Err, o: &mut Vec<u8>) {
 }
 /// Errors of scripts say which command ran them.
 fn in_script(e: Err, name: &str, ns: &str) -> Err {
-    if !crate::scripts::js::has_failed() || e.msg.contains("xecutor error during ") {
+    if !crate::scripts::function::has_failed() || e.msg.contains("xecutor error during ") {
         return e;
     }
     match name {

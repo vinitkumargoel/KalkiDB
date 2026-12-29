@@ -15,6 +15,7 @@ pub mod percentile;
 pub mod quad;
 pub mod quad_fn;
 pub mod round;
+pub mod search;
 pub mod show;
 pub mod sum;
 pub mod unicode;

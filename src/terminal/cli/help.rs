@@ -164,7 +164,11 @@ pub fn text(of: &str) -> Option<String> {
             let _ = writeln!(s, "  {:<48} {}", format!("{} {}", v.name, v.takes), v.about);
         }
         s.push_str(REST);
-        let _ = writeln!(s, "\nWhere the server is: mongodb://<user>:<password>@<host>:<port>/<database>, best in KALKIDB_URI, or\n{}\n  The operations never ask for a password: a missing one is an error.", crate::terminal::client::USAGE);
+        let _ = writeln!(
+            s,
+            "\nWhere the server is: mongodb://<user>:<password>@<host>:<port>/<database>, best in KALKIDB_URI, or\n{}\n  The operations never ask for a password: a missing one is an error.",
+            crate::terminal::client::USAGE
+        );
         s.push_str("\nkalkidb <operation> --help shows its options and an example. kalkidb --help is about starting a server.\n");
         return Some(s);
     }

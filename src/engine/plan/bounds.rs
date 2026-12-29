@@ -1,6 +1,6 @@
 //! Which keys of an index the conditions of a filter leave.
 use crate::language::query::{Cmp, M, P, Path};
-use crate::regexes::regex::Regex;
+use crate::regexes::Regex;
 use crate::storage::index::Index;
 use crate::types::bson::*;
 use crate::types::collation::{self, Rule};

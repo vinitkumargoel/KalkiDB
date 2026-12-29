@@ -5,7 +5,7 @@ use crate::engine::plan::candidate::candidates;
 use crate::engine::plan::conditions::preds;
 use crate::engine::plan::trim::trim;
 use crate::language::query::{M, P, Path};
-use crate::regexes::regex::Regex;
+use crate::regexes::Regex;
 use crate::storage::geokeys::is_place;
 use crate::storage::index::Index;
 use crate::storage::spec::Kind;
