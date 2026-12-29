@@ -2,17 +2,15 @@
 """Sorts and groups that do not fit in memory. Sorts must answer what Python's sort does, groups what they answer without the
 disk, to the last digit, and nothing may stay behind on disk.
 usage: spill.py <server binary> <free port> [seed]    Build the server with --features tiny-segments: 1 MB is much for a sort then."""
-import os, random, shutil, signal, subprocess, sys, tempfile, time
-import bson, pymongo
+import os, random, sys
+import bson
 from pymongo.errors import OperationFailure, PyMongoError
+from common.servers import Server
 
 exe, port, seed = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) > 3 else random.randrange(1 << 30)
-R = random.Random(seed); data = tempfile.mkdtemp(prefix="spill"); log = open(data + ".log", "w+")
-def start():
-    p = subprocess.Popen([exe, "--port", str(port), "--dbpath", data], stdout=log, stderr=log)
-    c = pymongo.MongoClient("127.0.0.1", port, directConnection=True, retryReads=False, serverSelectionTimeoutMS=15000); c.admin.command("ping"); return p, c
-def files(): return {f for f in os.listdir(data) if f.startswith("sort-")}
-def held(p): return [l for l in (os.readlink(f"/proc/{p.pid}/fd/{f}") for f in os.listdir(f"/proc/{p.pid}/fd")) if "deleted" in l and data in l]
+R = random.Random(seed); s = Server(exe, port=port)
+def files(): return {f for f in os.listdir(s.dir) if f.startswith("sort-")}
+def held(): return [l for l in (os.readlink(f"/proc/{s.p.pid}/fd/{f}") for f in os.listdir(f"/proc/{s.p.pid}/fd")) if "deleted" in l and s.dir in l]
 
 def key(): return R.choice([None, R.randrange(3000), float(R.randrange(3000)), str(R.randrange(3000)), "sS"[R.randrange(2)] + str(R.randrange(900)), [R.randrange(60), R.randrange(60)], {"a": R.randrange(3000)}, float("nan"), bson.Decimal128(str(R.randrange(3000)))])
 def grouped(i): return {"_id": i, "v": R.choice([None, R.randrange(1000), R.random() * 10 ** R.randrange(-9, 9), bson.Int64(1 << 60), bson.Decimal128("0.1"), "s%d" % R.randrange(99)]), "n": R.randrange(1000), "a": [R.randrange(9)] * R.randrange(3), "x": R.random() * 1e9, "p": "z" * R.randrange(300), "t": R.choice(["one", "one two", "two one one"]), **({"k": key()} if R.random() < .95 else {})}
@@ -48,7 +46,7 @@ def groups(rounds):
     # few of many groups are asked for, and a cursor reads the rest a few at a time
     assert len(list(c.t.g.aggregate([{"$group": {"_id": "$_id", "p": {"$push": "$p"}}}, {"$limit": 15000}], batchSize=1000))) == 15000, "$limit"
     c.t.command("profile", 0); assert seen["on disk"] > len(ACCS) and seen["refused"] < rounds, seen; return seen
-p, c = start(); raw = c.t.get_collection("g", codec_options=bson.codec_options.CodecOptions(document_class=bson.raw_bson.RawBSONDocument))
+c = s.client(); raw = c.t.get_collection("g", codec_options=bson.codec_options.CodecOptions(document_class=bson.raw_bson.RawBSONDocument))
 try:
     seen = groups(120)
     # keys repeat, so that the order of equal ones shows, and a few documents are larger than the buffer of a run
@@ -77,9 +75,8 @@ try:
     for i in range(40):
         try: list(c.t.c.find({}, {"_id": 1}).sort("k", 1).max_time_ms(R.randrange(1, 60)) if i % 2 else c.t.c.aggregate([{"$group": {"_id": "$_id", "s": {"$push": "$s"}}}], maxTimeMS=R.randrange(1, 90)))
         except PyMongoError as e: assert getattr(e, "code", 0) == 50, e
-    assert not files() and not held(p), (files(), held(p))
-    c.close(); p.send_signal(signal.SIGKILL); p.wait(); p, c = start(); assert not files() and c.t.c.count_documents({}) == 60000
-    log.flush(); log.seek(0); assert "panicked" not in log.read()
+    assert not files() and not held(), (files(), held())
+    c.close(); s.kill(); s.start(); c = s.client(); assert not files() and c.t.c.count_documents({}) == 60000
+    s.finish()
     print(f"spill: OK, {n} sorts with limits, groups {seen}, seed {seed}")
-except BaseException: print("seed", seed); log.seek(0); print(log.read()[-800:]); raise
-finally: p.kill(); p.wait(); shutil.rmtree(data)
+except BaseException: print("seed", seed, s.log()[-800:]); raise

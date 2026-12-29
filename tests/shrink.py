@@ -2,25 +2,19 @@
 killed; text must take less space, and pictures no more; and a full disk must refuse writes, lose nothing and take writes again after deletes.
 usage: shrink.py <server binary> <port> [seconds] [seed]      needs root and pymongo
 Build the server with --features tiny-segments, so that files fill up, get compressed and are cleaned within seconds."""
-import os, random, shutil, signal, subprocess, sys, tempfile, threading, time
-import pymongo
+import os, random, shutil, signal, subprocess, sys, threading, time
 from pymongo.errors import OperationFailure, PyMongoError
+from common.servers import ALL, Server, home
 
 exe, port = sys.argv[1], int(sys.argv[2])
 secs, seed = float(sys.argv[3]) if len(sys.argv) > 3 else 60, int(sys.argv[4]) if len(sys.argv) > 4 else 1
-root = tempfile.mkdtemp(prefix="shrink"); log = root + "/log"; running = []
+root = home()
 WORDS = [bytes(random.Random(i).choices(b"abcdefghijklmnopqrstuvwxyz", k=3 + i % 7)).decode() for i in range(500)]
 
-def start(data, *more, ok=True):
-    p = subprocess.Popen([exe, "--port", str(port), "--dbpath", data, "--dashboard", "off", *more], stdout=open(log, "a"), stderr=subprocess.STDOUT); running.append(p)
-    c = pymongo.MongoClient("127.0.0.1", port, serverSelectionTimeoutMS=300, retryWrites=False)
-    for _ in range(100):
-        try: c.admin.command("ping"); return p, c
-        except PyMongoError:
-            if p.poll() is not None: break
-    assert not ok, open(log).read()[-1500:]
-    return p, None
-def end(p, c, how): c.close(); p.send_signal(how); code = p.wait(60); assert code == (0 if how == signal.SIGTERM else -how), code
+def start(data, *more):
+    s = Server(exe, *more, port=port, dir=data, log=f"{root}/server.log"); return s, s.client(socketTimeoutMS=60000)
+def end(s, c, how): c.close(); code = s.signal(how); assert code == (0 if how == signal.SIGTERM else -how), code
+def said(): return ALL[-1].log()
 def disk(name, mb):
     f, d = f"{root}/{name}.img", f"{root}/{name}"; os.mkdir(d)
     with open(f, "wb") as x: x.truncate(mb << 20)
@@ -48,7 +42,7 @@ def same(kind, args=("--compress",)):
             if s: assert got.get(s[0]) in s[1:], "neither the old nor the new version"; have[t].pop(s[0], None); have[t].update({s[0]: got[s[0]]} if s[0] in got else {}); sure[t] = None
         want = {k: v for m in have for k, v in m.items()}; assert got == want, (len(got), len(want), [k for k in want if got.get(k) != want[k]][:5])
         ts = [threading.Thread(target=write, args=(t, c, turn)) for t in range(4)]; [x.start() for x in ts]; time.sleep(R.uniform(3, 7)); total += shrunk(c)
-        if R.random() < .7: p.kill(); [x.join() for x in ts]; c.close(); p.wait()
+        if R.random() < .7: p.kill(); [x.join() for x in ts]; c.close()
         else: stop.set(); [x.join() for x in ts]; end(p, c, signal.SIGTERM)
     p, c = start(d + "/data", *args); n = -1
     while args and n != shrunk(c): n = shrunk(c); time.sleep(4)
@@ -71,7 +65,7 @@ def full(args):
         def run(t):
             try: fill(t)
             except Exception as e: bad.append(e)
-        ts = [threading.Thread(target=run, args=(t,)) for t in range(4)]; [x.start() for x in ts]; [x.join() for x in ts]; assert not bad, (bad[0], open(log).read()[-800:])
+        ts = [threading.Thread(target=run, args=(t,)) for t in range(4)]; [x.start() for x in ts]; [x.join() for x in ts]; assert not bad, (bad[0], said()[-800:])
         end(p, c, [signal.SIGKILL, signal.SIGTERM][turn % 2]); p, c = start(d + "/data", *args)
         got = {x["_id"] for x in c.db.c.find({}, {"_id": 1})}; assert got == set().union(*have), (len(got), sum(map(len, have)))
         assert c.db.c.delete_many({}).deleted_count == len(got) > 1000; until = time.time() + 60
@@ -87,8 +81,8 @@ try:
     n, part = same("text"); assert n > 5 and part < .6, (n, part)
     n, part = same("pictures"); assert n == 0 and part < 1.3, (n, part)
     full(()); full(("--compress",))
-    t = open(log, errors="replace").read(); assert "panicked" not in t and "could not be compressed" not in t, t[-2000:]
+    t = said(); assert "panicked" not in t and "could not be compressed" not in t, t[-2000:]
     print("OK")
 finally:
-    [p.kill() for p in running if p.poll() is None]; time.sleep(.3)
-    [subprocess.run(["umount", "-l", f"{root}/{d}"], stderr=subprocess.DEVNULL) for d in os.listdir(root) if os.path.isdir(f"{root}/{d}")]; shutil.rmtree(root, ignore_errors=True)
+    [s.kill() for s in ALL]
+    [subprocess.run(["umount", "-l", f"{root}/{d}"], stderr=subprocess.DEVNULL) for d in os.listdir(root) if os.path.isdir(f"{root}/{d}")]

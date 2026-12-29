@@ -7,28 +7,24 @@ usage: disk.py <server binary> <port> <section>...   sections: full fail damage 
   cold    data three times the memory the server sees, scattered by updates: starts, index builds, sorts on _id and drops find
           everything, and read the disk in large pieces (needs cgroups)
 Build the server with --features tiny-segments. "full", "memory" and "cold" need root."""
-import os, random, shutil, signal, subprocess, sys, tempfile, threading, time
+import os, random, shutil, signal, subprocess, sys, threading, time
 import bson, pymongo
-from pymongo.errors import AutoReconnect, OperationFailure, PyMongoError
+from pymongo.errors import AutoReconnect, OperationFailure
+from common.servers import ALL, Server, home
 exe, port, sections = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
 N, SEED = int(os.environ.get("N", 40)), int(os.environ.get("SEED", 1)); R = random.Random(SEED)
-root = tempfile.mkdtemp(prefix="disk"); log = root + "/log"; here = os.path.dirname(os.path.abspath(__file__))
+root = home(); here = os.path.dirname(os.path.abspath(__file__))
 
 def start(data, wait=20, wrap=(), **env):
     """The server and a client, or the server's last words when it would not start."""
-    at = os.path.getsize(log) if os.path.exists(log) else 0
-    p = subprocess.Popen([*wrap, exe, "--port", str(port), "--dbpath", data], stdout=open(log, "a"), stderr=subprocess.STDOUT, env={**os.environ, **env}); running.append(p)
-    c = pymongo.MongoClient("127.0.0.1", port, serverSelectionTimeoutMS=300, retryWrites=False, retryReads=False, socketTimeoutMS=300000)
-    end = time.time() + wait
-    while time.time() < end:
-        try: c.admin.command("ping"); return p, c, ""
-        except PyMongoError:
-            if p.poll() is not None: break
-    p.kill(); p.wait(); return None, None, open(log, errors="replace").read()[at:]
-def stop(p, c, how=signal.SIGKILL):
-    c.close(); p.send_signal(how); assert p.wait(60) in ((0,) if how == signal.SIGTERM else (-how, -signal.SIGABRT)), p.returncode
+    s = Server(exe, port=port, dir=data, env=env, wrap=wrap, start=False)
+    if not s.start(wait): s.kill(); return None, None, s.said()
+    return s, s.client(serverSelectionTimeoutMS=300, socketTimeoutMS=300000), ""
+def stop(s, c, how=signal.SIGKILL):
+    c.close(); code = s.signal(how); assert code in ((0,) if how == signal.SIGTERM else (-how, -signal.SIGABRT)), code
+def said(): return "".join(s.log() for s in {s.logfile: s for s in ALL if os.path.exists(s.logfile)}.values())
 def no_panic(what):
-    t = open(log, errors="replace").read(); assert "panicked" not in t, (what, t[t.index("panicked") - 300:][:1200])
+    t = said(); assert "panicked" not in t, (what, t[t.index("panicked") - 300:][:1200])
 def valid(c, name="c"):
     v = c.db.command("validate", name, full=True); assert v["valid"], v
 
@@ -87,7 +83,7 @@ def fail():
                     except AutoReconnect: return
                     except OperationFailure: open_[t].pop(i, None); refused[0] += 1  # refused: must have changed nothing
             ts = [threading.Thread(target=client, args=(t,)) for t in range(4)]; [t.start() for t in ts]; [t.join() for t in ts]
-            died = p.poll() is not None
+            died = not p.alive()
             seen["stopped" if died else "refused" if refused[0] else "never happened"] += 1
             stop(p, c)
         no_panic(what)
@@ -123,12 +119,12 @@ def damage():
         if not p:
             assert len(why.strip()) > 20, (what, why); seen["refused"] += 1
         else:
-            t = open(log, errors="replace").read(); said = t.split("documents in")[-2]
+            found = said().split("documents in")[-2]
             got = {d["_id"]: d for d in c.db.c.find()}
             for i, d in got.items(): assert d == docs[i], (what, i)
             valid(c) if got else 0
             if len(got) < len(docs):
-                assert "recovery:" in said, (what, len(got), "documents lost without a word"); seen["dropped the end"] += 1
+                assert "recovery:" in found, (what, len(got), "documents lost without a word"); seen["dropped the end"] += 1
                 assert sorted(got) == list(range(len(got))), (what, "a hole in what was kept")
             else: seen["unharmed"] += 1
             stop(p, c, signal.SIGTERM)
@@ -148,7 +144,7 @@ def memory():
     n, deaths = 0, 0; stats = {}
     def again():
         nonlocal p, c, deaths
-        deaths += 1; c.close(); p.wait(30); p, c, why = start(root + "/mem", wait=60, wrap=inside(g)); assert p, why
+        deaths += 1; c.close(); p.p.wait(30); p, c, why = start(root + "/mem", wait=60, wrap=inside(g)); assert p, why
     for b in range(400):
         c.db.c.insert_many([{"_id": n + i, "k": i, "s": os.urandom(2000).hex()} for i in range(1000)]); n += 1000
     heavy = {"sort": [{"$sort": {"s": 1}}, {"$limit": 200000}, {"$count": "n"}], "group": [{"$group": {"_id": "$s", "x": {"$push": "$$ROOT"}}}, {"$count": "n"}], "push": [{"$group": {"_id": None, "x": {"$push": "$s"}}}], "scan": [{"$match": {"s": {"$regex": "zz"}}}]}
@@ -166,7 +162,7 @@ def cold():
     seen, g = cgroup(80); data = root + "/cold"
     wrap = ("unshare", "-m", "sh", "-c", f'echo $$ > {g}/cgroup.procs; mount --bind {g} {seen}; exec "$@"', "sh")
     begin = lambda: start(data, wait=60, wrap=wrap)
-    faults = lambda: int(open(f"/proc/{p.pid}/stat").read().rsplit(")", 1)[1].split()[9])
+    faults = lambda: int(open(f"/proc/{p.p.pid}/stat").read().rsplit(")", 1)[1].split()[9])
     live = lambda: c.admin.command("serverStatus")["kalkidb"]["liveBytes"]
     p, c, why = begin(); assert p, why; have = {"a": {}, "b": {}, "ring": {}}; most = 0
     c.db.create_collection("ring", capped=True, size=20 << 20); c.db.a.create_index("k"); c.db.a.create_index([("u", 1)], unique=True); c.db.b.create_index("l")
@@ -205,8 +201,6 @@ def cold():
     rest = sum(len(bson.encode(d)) + 24 for d in have["b"].values())
     while live() > rest * 1.01: assert time.time() < end, (live(), rest); time.sleep(.1)
     stop(p, c); print("cold: OK,", n, "documents, at most", most, "waits for a page"); time.sleep(.5); os.rmdir(g); no_panic("cold")
-running = []
 try:
     for s in sections: globals()[s]()
-except BaseException: [q.kill() for q in running]; print(open(log, errors="replace").read()[-1500:]); raise
-shutil.rmtree(root, ignore_errors=True)
+except BaseException: print(said()[-1500:]); raise

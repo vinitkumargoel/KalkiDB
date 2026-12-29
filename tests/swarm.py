@@ -4,10 +4,11 @@ features each time: what always runs together hides what only goes wrong alone. 
 must look like and checks every answer; on top come index and collection changes, killed commands, vanishing clients,
 time limits, user changes, and the server killed and started again in the middle.
 usage: swarm.py <server binary> <free port> [seconds] [seed]"""
-import copy, os, random, shutil, signal, subprocess, sys, tempfile, threading, time
+import copy, random, signal, sys, threading, time
 import pymongo
 from pymongo import DeleteOne, InsertOne, ReplaceOne, ReturnDocument, UpdateMany, UpdateOne
 from pymongo.errors import AutoReconnect, BulkWriteError, ExecutionTimeout, OperationFailure, PyMongoError
+from common.servers import Failed, Server, keep_files
 
 binary, port = sys.argv[1], int(sys.argv[2])
 secs = float(sys.argv[3]) if len(sys.argv) > 3 else 60
@@ -25,19 +26,15 @@ class Round:
         self.on = {f for f in FEATURES if R.random() < R.choice([.3, .6, .9])} | {"insert", "find"}
         self.clients = R.choice([1, 2, 5, 12, 30]); self.auth = R.random() < .5; self.size = R.choice([10, 200, 3000]); self.ids = R.choice([5, 50, 500])
         self.flags = ["--threads", str(R.choice([1, 2, 4, 7]))] + (["--auth"] if self.auth else [])
-        self.dir = tempfile.mkdtemp(prefix="swarm"); self.log = open(self.dir + ".log", "w+"); self.ops = 0; self.up = threading.Event(); self.gate = threading.RLock(); self.stops = 0; self.counts = {}
+        self.server = Server(binary, *self.flags, port=port, start=False); self.ops = 0; self.up = threading.Event(); self.gate = threading.RLock(); self.stops = 0; self.counts = {}
         self.start()
         if self.auth: self.client(False).admin.command("createUser", "root", pwd="r", roles=["root"])
     def start(self):
-        self.p = subprocess.Popen([binary, "--port", str(port), "--dbpath", self.dir, *self.flags], stdout=self.log, stderr=self.log)
-        for _ in range(400):
-            try: pymongo.MongoClient("127.0.0.1", port, serverSelectionTimeoutMS=100, directConnection=True).admin.command("ping"); break
-            except PyMongoError: time.sleep(.02)
-        else: wrong("server does not start")
+        if not self.server.start(): wrong("server does not start")
         self.up.set()
     def client(self, signed=True, **o):
         if self.auth and signed: o.update(username="root", password="r")
-        return pymongo.MongoClient("127.0.0.1", port, directConnection=True, retryWrites=False, retryReads=False, serverSelectionTimeoutMS=15000, **o)
+        return self.server.client(**o)
     def run(self, secs):
         self.end = time.time() + secs
         c = self.client(); 
@@ -61,13 +58,10 @@ class Round:
             s = c.sw.command("collStats", "cap")
             if s["size"] > 50000 + 5000: wrong(f"capped collection holds {s['size']}")
         r = c.admin.command("serverStatus")["mem"]["resident"]
-        self.p.send_signal(signal.SIGTERM)
-        try:
-            if self.p.wait(30) != 0: wrong(f"exit code {self.p.returncode}")
-        except subprocess.TimeoutExpired: wrong("does not stop"); self.p.kill()
-        self.log.flush(); t = open(self.dir + ".log", errors="replace").read()
-        if "panicked" in t or "fatal" in t: wrong("internal failure: " + "\n".join(l for l in t.splitlines() if "panicked" in l or "fatal" in l)[:600])
-        shutil.rmtree(self.dir); os.unlink(self.dir + ".log"); return r
+        if "fatal" in (t := self.server.log()): wrong("internal failure: " + "\n".join(l for l in t.splitlines() if "fatal" in l)[:600])
+        try: self.server.finish()
+        except Failed as e: wrong(str(e))
+        return r
     def trouble(self, k):
         """What administrators and accidents do."""
         R = random.Random(seed * 77 + self.n * 10 + k); c = self.client(); d = c.sw
@@ -109,7 +103,7 @@ class Round:
                 elif f == "hide": d.command("collMod", "c", index={"keyPattern": {"v": 1}, "hidden": R.random() < .5})
                 elif f == "capped": d.cap.insert_many([{"p": "x" * R.randrange(800)} for _ in range(50)])
                 elif f == "restart" and k == 0 and R.random() < .15:
-                    self.up.clear(); self.p.send_signal(R.choice([signal.SIGKILL, signal.SIGTERM])); self.p.wait(); self.stops += 1; self.start()
+                    self.up.clear(); self.server.signal(R.choice([signal.SIGKILL, signal.SIGTERM])); self.stops += 1; self.start()
             except OperationFailure as e:
                 if e.code not in (13, 18, 26, 27, 11, 48, 51003, 175, 43, 85, 11601, 20, 276): wrong(f"{f}: {e}")
             except AutoReconnect: self.up.wait(20)
@@ -244,7 +238,7 @@ while time.time() - t0 < secs and not bad:
     r = Round(n)
     try: peak = max(peak, r.run(min(S.choice([2, 4, 8]), secs)) or 0)
     except Exception as e:
-        import traceback; r.log.flush(); wrong(f"{traceback.format_exc()[-700:]}\nserver: {r.p.poll()} {open(r.dir + '.log').read()[-1500:]}"); r.p.kill(); print("data kept in", r.dir)
+        import traceback; wrong(f"{traceback.format_exc()[-700:]}\nserver: {r.server.p.poll()} {r.server.log()[-1500:]}"); r.server.kill(); keep_files()
     n += 1; ops += r.ops; stops += r.stops
 print(f"swarm seed {seed}: {n} rounds, {ops} operations, {stops} restarts, at most {peak} MB;", "OK" if not bad else f"last round {r.n}: {sorted(r.on)} {r.flags} {r.clients} clients\n" + "\n".join(bad))
 sys.exit(bool(bad))

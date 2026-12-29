@@ -2,18 +2,16 @@
 only those that can be among them. Random searches, alone and while documents change.
 usage: textbest.py <server binary> <port> [seed]
 Build the server with --features tiny-segments: it then says of many documents that they are not in memory."""
-import atexit, random, shutil, subprocess, sys, tempfile, threading
+import random, sys, threading
 import os
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "harness"))
 import threads as thread_errors
 thread_errors.watch()
-import pymongo
+from common.servers import Server
 
 binary, port, seed = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) > 3 else 1
-R, root = random.Random(seed), tempfile.mkdtemp(prefix="textbest")
-server = subprocess.Popen([binary, "--port", str(port), "--dbpath", root, "--dashboard", "off"], stderr=subprocess.DEVNULL)
-atexit.register(lambda: (server.kill(), server.wait(), shutil.rmtree(root)))
-c = pymongo.MongoClient("127.0.0.1", port, serverSelectionTimeoutMS=20000).t.docs
+R, server = random.Random(seed), Server(binary, port=port)
+c = server.client().t.docs
 WORDS = "river stone garden market window yellow coffee history engine mountain paper silver village ocean painter winter".split() + [f"w{i}" for i in range(40)]
 SCORE, N = {"$meta": "textScore"}, 3000
 text = lambda r, n: " ".join(r.choices(WORDS, k=n))

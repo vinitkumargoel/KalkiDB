@@ -3,16 +3,16 @@
 memory, lost documents or gave rights away.
 usage: audit.py <server binary> <free port> [section]...      sections: script query wire replies rights set cluster
 Uses up to 5 ports from the given one on."""
-import ctypes, ctypes.util, hashlib, os, random, resource, select, shutil, socket, ssl, struct, subprocess, sys, tempfile, threading, time, uuid, zlib
+import ctypes, ctypes.util, hashlib, os, random, resource, select, socket, ssl, struct, subprocess, sys, threading, time, uuid, zlib
 import bson, pymongo
 from bson import Binary, Timestamp
 from bson.raw_bson import RawBSONDocument
 from pymongo.errors import PyMongoError
 from pymongo.write_concern import WriteConcern
+from common.servers import Failed, Server, end, folder
 
 binary, port, wanted = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
 bad = done = 0
-servers = []
 def check(ok, what):
     global bad, done
     done += 1
@@ -20,33 +20,18 @@ def check(ok, what):
         bad += 1
         print("FAILED:", str(what)[:500], flush=True)
 
-class Server:
+class Audited(Server):
     """`gb`: the memory it may have."""
-    def __init__(self, at, *flags, gb=4, data=True):
-        self.port, self.flags, self.gb, self.dir = at, flags, gb, tempfile.mkdtemp(prefix="audit")
-        if data: self.flags += ("--dbpath", self.dir)
-        self.start(); servers.append(self)
-    def start(self):
-        limit = lambda: resource.setrlimit(resource.RLIMIT_DATA, (self.gb << 30, self.gb << 30))
-        self.log = open(self.dir + ".log", "a")
-        self.p = subprocess.Popen([binary, "--port", str(self.port), *self.flags], stdout=self.log, stderr=self.log, preexec_fn=limit)
-        for _ in range(200):
-            try: return socket.create_connection(("127.0.0.1", self.port), 1).close()
-            except OSError: time.sleep(.05)
-    def alive(self): return self.p.poll() is None
-    def peak(self): return next(int(l.split()[1]) // 1024 for l in open(f"/proc/{self.p.pid}/status") if l.startswith("VmHWM"))
-    def text(self): return open(self.dir + ".log", errors="replace").read()
-    def stop(self, sig=9): self.p.send_signal(sig); self.p.wait()
+    def __init__(self, at, *flags, gb=4): super().__init__(binary, *flags, port=at, limits={resource.RLIMIT_DATA: gb << 30})
+    def peak(self): return self.memory("VmHWM")
     def end(self):
-        check(self.alive(), f"the server on port {self.port} died: {self.p.returncode} {self.text()[-400:]}")
-        self.stop(); t = self.text()
-        check("panicked" not in t, "internal failure: " + "\n".join(l for l in t.splitlines() if "panicked" in l)[:400])
-        shutil.rmtree(self.dir); os.unlink(self.dir + ".log")
+        try: self.finish()
+        except Failed as e: check(False, e)
 def client(at=None, user=None, src="admin", **o):
     if user: o |= {"username": user, "password": "pw", "authSource": src}
     return pymongo.MongoClient("127.0.0.1", at or port, directConnection=True, serverSelectionTimeoutMS=5000, socketTimeoutMS=60000, retryReads=False, retryWrites=False, **o)
 def member(at, name, *flags, **o):
-    s = Server(at, "--replSet", name, *flags, **o)
+    s = Audited(at, "--replSet", name, *flags, **o)
     client(at).admin.command("replSetInitiate", {"_id": name, "members": [{"_id": 0, "host": f"127.0.0.1:{at}"}], **({"configsvr": True} if "--configsvr" in flags else {})})
     primary(at)
     return s
@@ -68,14 +53,14 @@ def cases(all_, ask, server, most=700):
         try: got = ask(what)
         except PyMongoError as e: got, failed = getattr(e, "code", None) or type(e).__name__, True   # a result may be a number too
         took = time.time() - t
-        if not server.alive(): check(False, f"{name}: the server died"); server.start(); primary(server.port) if "--replSet" in server.flags else None; continue
+        if not server.alive(): check(False, f"{name}: the server died"); server.start(); primary(server.port) if "--replSet" in server.more else None; continue
         check(want is ... or (failed and got not in ("AutoReconnect", 1) if want is None else got == want), f"{name}: {str(got)[:200]}, not {want}")
         check(took < 15 and server.peak() < most, f"{name}: {took:.1f} s, {server.peak()} MB")
         open(f"/proc/{server.p.pid}/clear_refs", "w").write("5")
 
 def certificate():
     """A directory with a key and a certificate that signs itself."""
-    d = tempfile.mkdtemp(prefix="audit"); subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-keyout", "k", "-out", "c", "-subj", "/CN=localhost"], cwd=d, check=True, capture_output=True)
+    d = folder(); subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-keyout", "k", "-out", "c", "-subj", "/CN=localhost"], cwd=d, check=True, capture_output=True)
     open(d + "/kc", "w").write(open(d + "/k").read() + open(d + "/c").read()); return d
 def encrypted(mode, d): return "--tlsMode", mode, "--tlsCertificateKeyFile", d + "/kc", "--tlsCAFile", d + "/c", "--tlsAllowConnectionsWithoutCertificates"
 
@@ -99,7 +84,7 @@ admin = el(2, "$db", i32(6) + b"admin\0")
 # ---- JavaScript ----
 
 def script():
-    s = Server(port); c = client().t; c.c.insert_one({"_id": 1})
+    s = Audited(port); c = client().t; c.c.insert_one({"_id": 1})
     J = {
         # time and memory that were not counted
         "jobs": ("var f=()=>1;for(;;)__job(f)", None), "replacement grows": ("return ('b'+'a'.repeat(1e7)).replace('b',\"$'\".repeat(1e6)).length", None),
@@ -148,8 +133,8 @@ def query():
     def newest():
         # what is stored must still be read after a restart, also by a server alone
         d.command("create", "cv", viewOn="c", pipeline=[{"$match": {"$expr": {"$lt": ["$t", "$$CLUSTER_TIME"]}}}]); d.command("create", "cc", validator={"$expr": {"$lt": ["$t", "$$CLUSTER_TIME"]}})
-        s.stop(15); s.start(); primary(port); r = [len(list(client().t.cv.find())), answer(lambda: client().t.cc.insert_one({"t": Timestamp(4_000_000_000, 1)}))]
-        had = s.flags; s.stop(15); s.flags = tuple(f for f in had if f not in ("--replSet", "r")); s.start(); r.append(client().t.c.count_documents({})); s.stop(15); s.flags = had; s.start(); primary(port); return r
+        s.stop(); s.start(); primary(port); r = [len(list(client().t.cv.find())), answer(lambda: client().t.cc.insert_one({"t": Timestamp(4_000_000_000, 1)}))]
+        had = s.more; s.stop(); s.more = [f for f in had if f not in ("--replSet", "r")]; s.start(); r.append(client().t.c.count_documents({})); s.stop(); s.more = had; s.start(); primary(port); return r
     fuse = lambda n, w: one([{"$rankFusion": {"input": {"pipelines": {f"p{i:0>98}": [{"$sort": {"a": 1}}] for i in range(n)}}, "combination": {"weights": {f"{w}{i:0>98}": 1 for i in range(n)}}}}], "c", maxTimeMS=3000)
     find = lambda f, **k: len(list(d.c.find(f, **k)))
     Q = {
@@ -175,7 +160,7 @@ def query():
 # ---- messages ----
 
 def wire():
-    s = Server(port); c = client()
+    s = Audited(port); c = client()
     # columns within columns
     n, size, sizes = 300_000, 5, []
     for _ in range(n): sizes.append((size + 16, size + 3)); size += 16
@@ -194,7 +179,7 @@ def wire():
     check(answer(lambda: change(l)) == 10334 and s.peak() < 700, f"a long array in a difference: {s.peak()} MB"); change({"a": True, "l": 3}); check(c.d.e.find_one()["a"][1:] == [None, None], "a longer array")
     s.end()
     # bytes behind the end of an encrypted connection
-    d = certificate(); s = Server(port, *encrypted("requireTLS", d), "--threads", "2"); x = ssl._create_unverified_context(); ends = []
+    d = certificate(); s = Audited(port, *encrypted("requireTLS", d), "--threads", "2"); x = ssl._create_unverified_context(); ends = []
     for _ in range(8):
         k = socket.create_connection(("127.0.0.1", port), 5); i, o = ssl.MemoryBIO(), ssl.MemoryBIO(); t = x.wrap_bio(i, o)
         while True:
@@ -205,7 +190,7 @@ def wire():
         except ssl.SSLWantReadError: pass
         k.sendall(o.read() + b"\x17\x03\x03\0\x20" + bytes(32)); ends.append(k)
     time.sleep(.3); check(answer(lambda: client(tls=True, tlsAllowInvalidCertificates=True).admin.command("ping")["ok"]) == 1, "others are held up by who goes on after the end")
-    s.end(); shutil.rmtree(d)
+    s.end()
 
 # ---- long messages and replies, which leave the network thread ----
 
@@ -246,7 +231,7 @@ def packers():
     return v
 
 def replies():
-    keys, kinds = certificate(), packers(); s = Server(port, "--threads", "1", *encrypted("allowTLS", keys)); t = client().t; R = random.Random(5)
+    keys, kinds = certificate(), packers(); s = Audited(port, "--threads", "1", *encrypted("allowTLS", keys)); t = client().t; R = random.Random(5)
     docs = [{"_id": i, "x": R.randbytes(300).hex() + "e" * 400} for i in range(12_000)]; t.c.insert_many(docs)
     def message(cmd, n, packed, flags=0):
         b = struct.pack("<IB", flags, 0) + bson.encode({**cmd, "$db": "t"})
@@ -332,12 +317,12 @@ def replies():
     r = x.t.command({"killCursors": "c", "cursors": [bson.Int64(id)]}); check(r["cursorsKilled"] == [id], f"ending a cursor in use: {r}")
     r = reply(k)[3]; check(r["ok"] == 0 and r["code"] == 11601, f"a batch of a cursor that was ended: {str(r)[:200]}")
     r = answer(lambda: x.t.command({"getMore": bson.Int64(id), "collection": "c"})); check(r == 43, f"a cursor that was ended: {str(r)[:200]}")
-    s.end(); shutil.rmtree(keys)
+    s.end()
 
 # ---- rights ----
 
 def rights():
-    s = Server(port, "--auth"); client().admin.command("createUser", "root", pwd="pw", roles=["root"]); r = client(user="root")
+    s = Audited(port, "--auth"); client().admin.command("createUser", "root", pwd="pw", roles=["root"]); r = client(user="root")
     r.shop.o.insert_one({"_id": 1}); r.admin.command("createUser", "dba", pwd="pw", roles=["dbAdminAnyDatabase"]); dba = client(user="dba")
     ops = lambda op: {"applyOps": [{"op": op, "ns": "shop.o", "o2": {"_id": 1}, "o": {"$set": {"paid": True}}}]}
     for op in "u", "xi": check(answer(lambda: dba.admin.command(ops(op))) == 13, f"applyOps {op} without the right to write")
@@ -391,7 +376,7 @@ def set_():
 
 def cluster():
     config, a, b = member(port, "config", "--configsvr", gb=3), member(port + 1, "a", "--shardsvr"), member(port + 2, "b", "--shardsvr")
-    routers = [Server(port + i, "--configdb", f"config/127.0.0.1:{port}", data=False) for i in (3, 4)]; r, q = client(port + 3), client(port + 4)
+    routers = [Audited(port + i, "--configdb", f"config/127.0.0.1:{port}") for i in (3, 4)]; r, q = client(port + 3), client(port + 4)
     for i, n in enumerate("ab"): r.admin.command("addShard", f"{n}/127.0.0.1:{port + 1 + i}")
     c = r.app.c
     # a router that has not heard that a database was dropped
@@ -427,7 +412,7 @@ def cluster():
     [t.join() for t in th]; time.sleep(.3); stop[0] = True; w.join(); have = {x["_id"] for x in c.find({}, {"_id": 1})}
     check(got == {"collection": 1, "database": 1} and sure, f"{got}"); check(not set(sure) - have and len(have) >= 60_000 + len(sure), f"{len(set(sure) - have)} of {len(sure)} confirmed writes lost")
     # a drop that waits for a shard must not take what is written later
-    r.admin.command("enableSharding", "three", primaryShard="a"); c = r.three.c; c.insert_one({"_id": "old"}); b.stop(); check(isinstance(answer(lambda: r.three.command("dropDatabase")), (int, str)), "a drop without one of the shards")
+    r.admin.command("enableSharding", "three", primaryShard="a"); c = r.three.c; c.insert_one({"_id": "old"}); b.kill(); check(isinstance(answer(lambda: r.three.command("dropDatabase")), (int, str)), "a drop without one of the shards")
     got = answer(lambda: c.insert_one({"_id": 1})); b.start(); primary(port + 2); time.sleep(1.5); have = c.count_documents({"_id": 1}); check(have == 1 or got == 215, f"a write during a drop: {got}, then {have}")
     end = time.time() + 20
     while isinstance(got := answer(lambda: c.insert_one({"_id": 2})), int) and time.time() < end: time.sleep(.2)
@@ -438,11 +423,10 @@ S = {"script": script, "query": query, "wire": wire, "replies": replies, "rights
 if unknown := [w for w in wanted if w not in S]: sys.exit(f"no such section: {unknown}; there are {list(S)}")
 for name, f in S.items():
     if wanted and name not in wanted: continue
-    before, t = (bad, done), time.time(); servers.clear()
+    before, t = (bad, done), time.time()
     try: f()
     except Exception as e:
         import traceback; check(False, f"{name}: {e!r:.200} " + traceback.format_exc()[-500:])
-    for s in servers:
-        if s.alive(): s.stop()
+    end()
     print(f"{name}: {done - before[1]} checks, {bad - before[0]} failed, {time.time() - t:.0f} s", flush=True)
 sys.exit(bad > 0)

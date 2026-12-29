@@ -2,23 +2,16 @@
 usage: repair.py <server binary> <port>   (env N: rounds, SEED, JOBS: how many at once)
 Every repair must open, hold only documents that were really written, tell of each one that is missing, old or back again,
 and leave the damaged directory as it was. Build the server with --features tiny-segments; fail.so (see fail.c) adds bad disk blocks."""
-import atexit, hashlib, os, random, re, shutil, signal, subprocess, sys, tempfile, time
+import hashlib, os, random, re, shutil, signal, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
-import pymongo
-from pymongo.errors import PyMongoError
+from common.servers import Server, home
 exe, port = sys.argv[1], int(sys.argv[2]); ROUNDS = range(int(os.environ.get("FROM", 0)), int(os.environ.get("N", 200))); N, SEED, JOBS = (int(os.environ.get(k, d)) for k, d in (("N", 200), ("SEED", 1), ("JOBS", 4)))
-root = tempfile.mkdtemp(prefix="repair"); so = os.environ.get("FAILSO", os.path.dirname(os.path.abspath(__file__)) + "/fail.so"); running = []
+root = home(); so = os.environ.get("FAILSO", os.path.dirname(os.path.abspath(__file__)) + "/fail.so")
 if not os.path.exists(so): print(f"no {so} (see fail.c): no page is made unreadable in these rounds", flush=True)
-atexit.register(lambda: [p.kill() for p in running])
 
 def start(data, at, *more):
-    log = open(data + ".log", "a+"); p = subprocess.Popen([exe, "--port", str(at), "--dbpath", data, "--dashboard", "off", *more], stdout=log, stderr=log); running.append(p)
-    c = pymongo.MongoClient("127.0.0.1", at, serverSelectionTimeoutMS=300, directConnection=True)
-    for _ in range(100):
-        try: c.admin.command("ping"); return p, c
-        except PyMongoError: assert p.poll() is None, (p.returncode, open(data + ".log").read()[-600:])
-    raise SystemExit("the server does not answer")
-def stop(p, c, how=signal.SIGTERM): c.close(); p.send_signal(how); p.wait(30)
+    s = Server(exe, *more, port=at, dir=data); return s, s.client()
+def stop(s, c, how=signal.SIGTERM): c.close(); s.signal(how, 30)
 def repair(src, dst, **env):
     r = subprocess.run([exe, "--dbpath", src, "--repairTo", dst], capture_output=True, text=True, env={**os.environ, **env}, timeout=60)
     assert "panicked" not in r.stderr + r.stdout, r.stderr
@@ -30,9 +23,7 @@ def make(name, at, repl):
     """A database with updates, deletes, transactions and a cleaner that has run. `ever`: all versions of each _id, None when deleted."""
     d = f"{root}/{name}"; q = random.Random(SEED); p, c = start(d, at, *(["--replSet", "r", "--oplogSize", "1"] if repl else [])); ever = {"c": {}, "e": {}}
     if repl:
-        c.admin.command("replSetInitiate", {"_id": "r", "members": [{"_id": 0, "host": f"127.0.0.1:{at}"}]})
-        while not c.admin.command("hello")["isWritablePrimary"]: time.sleep(.05)
-        c.close(); c = pymongo.MongoClient("127.0.0.1", at, directConnection=True)
+        p.initiate("r"); c.close(); c = p.client()
     db = c.db; db.c.create_index("k"); db.c.create_index("u", unique=True); db.create_collection("e", collation={"locale": "en", "strength": 2}); db.create_collection("v", viewOn="c", pipeline=[]); db.gone.insert_many([{"x": "y" * 500}] + [{"x": i} for i in range(200)]); db.gone.drop()
     c.admin.command("createUser", "u", pwd="p", roles=["root"])
     def put(s, coll, i, session=None):
@@ -112,4 +103,3 @@ bases = [make("plain", port, False), make("set", port + 1, True)]
 [edges(b[0], b[1]) for b in bases]
 with ThreadPoolExecutor(JOBS) as x: out = list(x.map(lambda r: one(r, *bases[r % 2]), ROUNDS))
 print(f"repair: OK, {N} rounds: {sum(o[0] == 0 for o in out)} lost nothing, {sum(o[2] for o in out)} could not name all that was lost, {sum(o[1] for o in out)} documents missing or old, each told")
-shutil.rmtree(root)

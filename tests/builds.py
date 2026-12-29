@@ -2,16 +2,14 @@
 """Indexes are built and dropped, and documents deleted and changed in masses, while others read, write and keep snapshots: an index must
 find what a scan finds, a snapshot must stay as it is, everyone must get on meanwhile, and all has to be right in the end.
 usage: builds.py <server binary> <free port> [seconds] [seed]"""
-import subprocess, sys, tempfile, time, shutil, threading, random, os
-import pymongo
+import sys, time, threading, random
 from pymongo.errors import PyMongoError
+from common.servers import Server
 binary, port, secs, seed = sys.argv[1], int(sys.argv[2]), float((sys.argv[3:4] or [20])[0]), int((sys.argv[4:5] or [random.randrange(1 << 30)])[0])
-d=tempfile.mkdtemp(prefix="builds"); p=subprocess.Popen([binary,"--dbpath",d,"--port",str(port),"--replSet","rs"],stdout=open(d+"/log","w"),stderr=subprocess.STDOUT)
-C=lambda: pymongo.MongoClient("127.0.0.1",port,directConnection=True,socketTimeoutMS=60000)
+server=Server(binary,"--replSet","rs",port=port); C=lambda: server.client(socketTimeoutMS=60000)
 bad=[]
 try:
-    time.sleep(.5); a=C(); a.admin.command("replSetInitiate",{"_id":"rs","members":[{"_id":0,"host":f"127.0.0.1:{port}"}]})
-    while not a.admin.command("hello")["isWritablePrimary"]: time.sleep(.05)
+    server.initiate(); a=C()
     R=random.Random(seed); n=[0]
     def doc(R): n[0]+=1; return {"_id":n[0]*1000+R.randrange(1000),"u":n[0]*1000+R.randrange(1000),"a":R.randrange(500),"l":[R.randrange(300) for _ in range(R.choice([0,1,5,40]))],"p":"x"*R.choice([5,200,9000])}
     c=a.t.c; [c.insert_many([doc(R) for _ in range(1000)],ordered=False) for _ in range(12)]
@@ -55,6 +53,5 @@ try:
     for k, most in {"read": 5, "insert": 10, "delete": 60, "build": 60}.items():
         if slow.get(k, 0) > most: bad.append(f"{k} took {slow[k]:.1f} s")
     print("FAILED" if bad else "fine", len(bad), bad[:4])
-finally:
-    p.kill(); p.wait(); shutil.rmtree(d)
+except BaseException: print(server.log()[-1500:]); raise
 sys.exit(bool(bad))

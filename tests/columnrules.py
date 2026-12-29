@@ -3,10 +3,11 @@
 at random; this is about when columns are made and dropped, whom they keep waiting, and cases that random data rarely has.
 usage: columnrules.py <server binary> <free port> [rule]...
 Any build will do but one with tiny-segments, whose limits are others."""
-import collections, datetime, os, random, shutil, subprocess, sys, tempfile, threading, time
+import collections, datetime, random, sys, threading, time
 import pymongo
 from bson import Int64, MinKey
 from pymongo.errors import PyMongoError
+from common.servers import Failed, Server
 
 exe, port, only = sys.argv[1], int(sys.argv[2]), sys.argv[3:]; R = random.Random(1)
 rules = []
@@ -354,11 +355,7 @@ def beside_everything(c, t):
 
 bad = 0
 for i, (name, options, f) in enumerate(r for r in rules if not only or r[0] in only):
-    d = tempfile.mkdtemp(prefix="rules"); log = open(d + ".log", "w+")
-    p = subprocess.Popen([exe, "--port", str(port), "--dbpath", d, "--dashboard", "off", *options], stdout=log, stderr=log)
-    try:
-        c = pymongo.MongoClient("127.0.0.1", port, serverSelectionTimeoutMS=15000); c.admin.command("ping"); f(c, c.t.c)
-        log.seek(0); assert p.poll() is None and "panicked" not in log.read(); print("ok    ", name)
-    except (AssertionError, PyMongoError) as e: bad += 1; print("FAILED", name, repr(e)[:600])
-    finally: p.kill(); p.wait(); log.close(); os.unlink(d + ".log"); shutil.rmtree(d, ignore_errors=True)
+    s = Server(exe, *options, port=port)
+    try: c = s.client(); f(c, c.t.c); s.finish(); print("ok    ", name)
+    except (AssertionError, Failed, PyMongoError) as e: bad += 1; print("FAILED", name, repr(e)[:600]); s.kill()
 sys.exit(bad > 0)

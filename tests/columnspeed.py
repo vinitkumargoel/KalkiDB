@@ -5,18 +5,13 @@ alone and then beside clients that write. Shows those that take longer with colu
 
 Usage: columnspeed.py <binary, a release build> <port> [documents] [only those with this in their name]
 """
-import atexit, datetime, random, statistics, subprocess, sys, tempfile, threading, time
-import pymongo
+import datetime, random, statistics, sys, threading, time
+from common.servers import Server
 from bson import Int64
 
 exe, port = sys.argv[1], int(sys.argv[2]); N = int(sys.argv[3]) if len(sys.argv) > 3 else 400000; only = sys.argv[4] if len(sys.argv) > 4 else ""
-R = random.Random(5); running = []
-atexit.register(lambda: [p.kill() for p in running])
-def server(i, *options):
-    d = tempfile.mkdtemp(prefix="columnspeed")
-    running.append(subprocess.Popen([exe, "--port", str(port + i), "--dbpath", d, "--dashboard", "off", *options], stdout=open(d + ".log", "w"), stderr=subprocess.STDOUT))
-    c = pymongo.MongoClient(port=port + i, directConnection=True); c.admin.command("ping"); return c
-cs = [server(0), server(1, "--columnMemory", "0")]
+R = random.Random(5)
+cs = [Server(exe, *options, port=port + i).client() for i, options in enumerate([[], ["--columnMemory", "0"]])]
 day = datetime.datetime(2024, 1, 1)
 def doc(i):
     d = {"_id": i, "few": i % 7, "some": R.randrange(300), "many": R.randrange(50000), "own": R.randrange(10 ** 9), "half": i // 2, "price": R.randrange(300) / 4, "real": R.random() * 1000, "long": Int64(R.randrange(10 ** 14)),

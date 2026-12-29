@@ -3,11 +3,11 @@
 change, every other client must see it; a transaction that makes a collection is seen whole or not at all; a right that was
 taken is gone everywhere; and clients of other collections do not wait for the disk.
 usage: catalog.py <server binary> <fail.so> <port> [seconds] [seed]      (fail.so: see fail.c)"""
-import os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time
-import pymongo
-from pymongo.errors import OperationFailure, PyMongoError
+import os, random, sys, threading, time
+from pymongo.errors import OperationFailure
 from pymongo.read_concern import ReadConcern
 from pymongo.write_concern import WriteConcern
+from common.servers import Failed, Server
 
 binary, shim, port = sys.argv[1], os.path.abspath(sys.argv[2]), int(sys.argv[3])
 secs, seed = float(sys.argv[4]) if len(sys.argv) > 4 else 20, int(sys.argv[5]) if len(sys.argv) > 5 else 1
@@ -17,22 +17,14 @@ def check(ok, what, info=""):
         done[what] = done.get(what, 0) + 1
         if not ok: bad.append(what); print(f"FAILED: {what}: {str(info)[:300]}", flush=True)
 
-class Server:
+class Slow(Server):
+    """On a disk whose flushes take `slow` ms."""
     def __init__(self, slow, *flags):
-        self.dir = tempfile.mkdtemp(prefix="catalog"); self.member = "--replSet" in flags
-        self.p = subprocess.Popen([binary, "--port", str(port), "--dbpath", self.dir, "--dashboard", "off", *flags], stdout=subprocess.DEVNULL, stderr=open(self.dir + ".log", "w"), env={**os.environ, "LD_PRELOAD": shim, "SLOW": str(slow)})
-        while True:
-            try: socket.create_connection(("127.0.0.1", port), 1).close(); break
-            except OSError:
-                if self.p.poll() is not None: sys.exit("does not start: " + open(self.dir + ".log").read()[-500:])
-                time.sleep(.05)
-        if self.member:
-            self.client().admin.command("replSetInitiate", {"_id": "rs", "members": [{"_id": 0, "host": f"127.0.0.1:{port}"}]})
-            while not self.client().admin.command("hello").get("isWritablePrimary"): time.sleep(.05)
-    def client(self, **o): return pymongo.MongoClient("127.0.0.1", port, directConnection=True, retryWrites=False, retryReads=False, socketTimeoutMS=60000, **o)
+        super().__init__(binary, *flags, port=port, env={"LD_PRELOAD": shim, "SLOW": str(slow)}); self.member = "--replSet" in flags
+        if self.member: self.initiate()
     def end(self):
-        check(self.p.poll() is None, "the server lives", open(self.dir + ".log").read()[-500:]); self.p.send_signal(signal.SIGTERM); self.p.wait(60)
-        shutil.rmtree(self.dir); os.unlink(self.dir + ".log")
+        try: self.finish(60); check(True, "the server lives")
+        except Failed as e: check(False, "the server lives", e)
 
 def together(*work):
     """Runs all until the first few seconds are over; an exception in one of them is a failure."""
@@ -125,10 +117,10 @@ def churn(s, c, k):
     return go
 
 for member in (False, True):
-    s = Server(3, *(["--replSet", "rs"] if member else []))
+    s = Slow(3, *(["--replSet", "rs"] if member else []))
     together(*(actor(s, k) for k in range(4)), *(churn(s, s.client(), k) for k in range(2)), *(whole(s) if member else [])); s.end()
 # others must not wait: each flush takes 100 ms, and there is always one under way
-s = Server(100, "--auth"); s.client().admin.command("createUser", "root", pwd="p", roles=["root"]); root = lambda: s.client(username="root", password="p")
+s = Slow(100, "--auth"); s.client().admin.command("createUser", "root", pwd="p", roles=["root"]); root = lambda: s.client(username="root", password="p")
 c = root(); [c.t[f"o{i}"].insert_one({"_id": 1, "n": 0}) for i in range(20)]; took = []
 def other(k):
     c, i = root(), [k]
@@ -137,5 +129,5 @@ def other(k):
     return go
 together(churn(s, root(), 0), *(other(k) for k in range(4))); took.sort()
 check(took[len(took) // 2] < .05, "others do not wait for the disk", f"a write and a read took {took[len(took) // 2] * 1000:.0f} ms in the median"); s.end()
-s = Server(3, "--auth"); s.client().admin.command("createUser", "root", pwd="p", roles=["root"]); together(rights(s, root()), churn(s, root(), 0)); s.end()
+s = Slow(3, "--auth"); s.client().admin.command("createUser", "root", pwd="p", roles=["root"]); together(rights(s, root()), churn(s, root(), 0)); s.end()
 print("; ".join(f"{k}: {n}" for k, n in done.items()) + f"; seed {seed}, {len(bad)} failed"); sys.exit(bool(bad))

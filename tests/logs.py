@@ -5,42 +5,34 @@
     cargo build && python3 tests/logs.py [target/debug/kalkidb]
 
 It needs a debug build, which has the command crashOnPurpose, and pymongo."""
-import atexit, glob, json, os, shutil, signal, subprocess, sys, tempfile, time, urllib.error, urllib.request
+import glob, json, os, shutil, signal, subprocess, sys, time, urllib.error, urllib.request
 import bson, pymongo
+from common import servers
 
 exe = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "target/debug/kalkidb")
-root = tempfile.mkdtemp(prefix="kalkidb-logs-"); atexit.register(shutil.rmtree, root, True)
+root = servers.home()
 home = f"{root}/home"; os.mkdir(home); env = {**os.environ, "HOME": home}
 SECRETS = ["hunter2", "Zed", "zed@example.com", "4111111111111111", "top secret"]
-bad = 0; running = []; port = 28400
-atexit.register(lambda: [s.p.kill() for s in running if s.p.poll() is None])
+bad = 0
 
 def check(ok, what):
     global bad
-    if not ok: bad += 1; print("FAILED:", what)
+    if not ok: bad += 1; print("FAILED:", what); servers.keep_files()
 
-class Server:
+class Server(servers.Server):
+    """`up`: whether it is to start, as one on the data of another can't."""
     def __init__(self, name, *options, up=True, dash=False):
-        global port
-        port += 2; self.port = port; self.dir = f"{root}/{name}"; self.err = open(f"{root}/err", "w+")
-        self.p = subprocess.Popen([exe, "--dbpath", self.dir, "--port", str(port), "--dashboard", f"127.0.0.1:{port + 1}" if dash else "off", *options], stderr=self.err, env=env); running.append(self)
-        if up:
-            self.c = pymongo.MongoClient("127.0.0.1", port, directConnection=True, serverSelectionTimeoutMS=8000); self.c.admin.command("ping")
-    def end(self, how=signal.SIGTERM):
-        if hasattr(self, "c"): self.c.close()
-        self.p.send_signal(how); return self.p.wait(20)
+        port = servers.free_port(2)
+        super().__init__(exe, "--dashboard", f"127.0.0.1:{port + 1}" if dash else "off", *options, port=port, dir=f"{root}/{name}", env={"HOME": home}, start=up)
+        if not up: self.start()
+        self.c = self.client()
+    def end(self, how=signal.SIGTERM): self.c.close(); return self.signal(how, 20)
     def text(self): return "".join(open(f).read() for f in sorted(glob.glob(f"{self.dir}/logs/*.log")))
     def lines(self, number=None): return [l for l in map(json.loads, self.text().splitlines()) if number is None or l["id"] == number]
 def fails(f):
     try: f()
     except pymongo.errors.PyMongoError as e: return e
     raise SystemExit("this should have failed")
-def until(f, secs=10):
-    t = time.time()
-    while time.time() - t < secs:
-        if r := f(): return r
-        time.sleep(.05)
-    return f()
 def tool(*a): return subprocess.run([exe, *a], capture_output=True, text=True, env=env, cwd=root, timeout=30)
 
 def errors():
@@ -139,18 +131,18 @@ def dashboard():
     code, text, _ = ask("/api/logs", frame); check(code == 200 and [json.loads(l)["id"] for l in text.splitlines()][:2] == [70000, 70001], (code, text[:200]))
     check(ask("/api/logs", {})[0] == 400 and ask("/api/logs", {"from": frame["to"], "to": frame["from"]})[0] == 400, "a wrong time frame")
     s.c.admin.command("createUser", "root", pwd="p", roles=["root"]); s.c.admin.command("createUser", "reader", pwd="p", roles=["readAnyDatabase"]); s.end()
-    s = Server("dash", "--auth", up=False, dash=True); at = f"http://127.0.0.1:{s.port + 1}"
+    s = Server("dash", "--auth", dash=True); at = f"http://127.0.0.1:{s.port + 1}"
     def up():
         try: return ask("/api/logs", frame)
         except OSError: return None
-    check((until(up) or [0])[0] == 401, "without signing in")
+    check((servers.until(up) or [0])[0] == 401, "without signing in")
     for user, want in ("root", 200), ("reader", 403): c = ask("/api/signin", {"user": user, "pwd": "p"})[2].split(";")[0]; check(ask("/api/logs", frame, c)[0] == want, f"{user} should get {want}")
     s.end()
 
 def trouble():
     """Files that can't be written, no files at all, and programs that reach no server"""
     os.makedirs(f"{root}/file"); open(f"{root}/file/logs", "w").close()
-    s = Server("file"); s.c.shop.c.insert_one({}); s.err.seek(0); check("there will be no log files" in s.err.read(), "it does not say that there are none"); s.end()
+    s = Server("file"); s.c.shop.c.insert_one({}); check("there will be no log files" in s.log(), "it does not say that there are none"); s.end()
     s = Server("off", "--logDir", "off"); fails(lambda: s.c.shop.command("nope", 1)); s.end(); check(not os.path.exists(f"{s.dir}/logs"), "off")
     s = Server("moved", "--logDir", f"{root}/elsewhere"); s.end(); check(glob.glob(f"{root}/elsewhere/*.log") and not os.path.exists(f"{s.dir}/logs"), "--logDir")
     s = Server("gone"); shutil.rmtree(f"{s.dir}/logs"); s.c.admin.command("ping"); fails(lambda: s.c.shop.command("nope", 1)); e = fails(lambda: s.c.admin.command("logRotate")); check(e.code == 42, e); s.c.shop.c.insert_one({}); check(s.end() == 0, "it does not end well without its files")

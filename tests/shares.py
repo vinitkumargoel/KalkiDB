@@ -2,20 +2,20 @@
 """Many large sorts and groups at once on a server with little memory: each must get its answer, by going to disk sooner than it would alone,
 and the server must stay within its memory, also when the indexes have taken what they may.
 usage: shares.py <server binary> <free port> [seed]    Needs root: the server sees a memory limit that is made up, in a mount namespace of its own."""
-import os, random, shutil, subprocess, sys, tempfile, threading, time
-import pymongo
+import os, random, sys, threading, time
 from pymongo.errors import BulkWriteError, OperationFailure
+from common.servers import Server, home
 
 exe, port, seed = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) > 3 else random.randrange(1 << 30)
 R = random.Random(seed); MB = 384; N = 60000; PAD = "x" * 1000
 LIMITS = [f for f in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes") if os.path.exists(f)]
 if not LIMITS: sys.exit("shares: there is no memory limit to replace here (needs cgroups)")
-data = tempfile.mkdtemp(prefix="shares"); log = data + ".log"; made_up = data + ".max"; open(made_up, "w").write(str(MB << 20))
+made_up = home() + "/max"; open(made_up, "w").write(str(MB << 20))
 
 def start(*more):
-    p = subprocess.Popen(["unshare", "-m", "sh", "-c", 'm=$1; f=$2; shift 2; mount --bind "$m" "$f" && exec "$@"', "sh", made_up, LIMITS[0], exe, "--port", str(port), "--dbpath", data, *more], stdout=open(log, "a"), stderr=subprocess.STDOUT)
-    c = pymongo.MongoClient("127.0.0.1", port, directConnection=True, retryReads=False, serverSelectionTimeoutMS=15000, maxPoolSize=None); c.admin.command("ping"); return p, c
-def own(): return next(int(l.split()[1]) >> 10 for l in open(f"/proc/{p.pid}/status") if l.startswith("RssAnon"))
+    s = Server(exe, *more, port=port, dir=home() + "/data", wrap=["unshare", "-m", "sh", "-c", 'm=$1; f=$2; shift 2; mount --bind "$m" "$f" && exec "$@"', "sh", made_up, LIMITS[0]])
+    return s, s.client(maxPoolSize=None)
+def own(): return s.memory("RssAnon")
 SORT = [{"$set": {"q": {"$add": ["$k", 1]}}}, {"$sort": {"q": 1}}, {"$group": {"_id": None, "n": {"$sum": 1}, "first": {"$first": "$q"}, "last": {"$last": "$q"}, "size": {"$sum": {"$strLenCP": "$s"}}}}]
 GROUP = [{"$group": {"_id": "$k", "s": {"$push": "$s"}}}, {"$group": {"_id": None, "n": {"$sum": 1}, "first": {"$min": "$_id"}, "last": {"$max": "$_id"}, "size": {"$sum": {"$strLenCP": {"$first": "$s"}}}}}]
 def sort(): assert list(c.t.c.aggregate(SORT)) == [{"_id": None, "n": N, "first": 1, "last": N, "size": N * 1000}], "$sort"
@@ -36,7 +36,7 @@ def together(what):
     for t in all: t.start()
     while any(t.is_alive() for t in all): most = max(most, own()); time.sleep(.01)
     assert not failed, (len(failed), "of", len(what), failed[:3]); return most
-p, c = start()
+s, c = start()
 try:
     order = list(range(N)); R.shuffle(order)
     for i in range(0, N, 10000): c.t.c.insert_many([{"_id": i + j, "k": k, "s": PAD} for j, k in enumerate(order[i:i + 10000])])
@@ -48,14 +48,13 @@ try:
     for f in late: f.__name__ = "late"
     peaks["one after another"] = together(late)
     # the indexes have all they may: documents are refused, large queries go on
-    c.close(); p.terminate(); assert p.wait(30) == 0; p, c = start("--memoryLimit", "200"); c.t.keys.create_index("w"); n = 0
+    c.close(); assert s.stop(30) == 0; s, c = start("--memoryLimit", "200"); c.t.keys.create_index("w"); n = 0
     try:
         while n < 1 << 20: c.t.keys.insert_many([{"_id": n + i, "w": f"{n + i:09}" + PAD[:900]} for i in range(5000)]); n += 5000
         assert 0, "the indexes grew beyond their limit"
     except BulkWriteError as e: assert {x["code"] for x in e.details["writeErrors"]} == {146}, e.details["writeErrors"][:2]
     assert own() > 180, own()
     peaks["indexes at their limit"] = together([sort, group, find] * 6); assert peaks["indexes at their limit"] < MB, peaks
-    assert "panicked" not in open(log).read()
+    assert not s.panicked()
     print(f"shares: OK, at most this many MB of {MB}: {peaks}, seed {seed}")
-except BaseException: print("seed", seed); print(open(log).read()[-800:]); raise
-finally: p.kill(); p.wait(); shutil.rmtree(data); os.remove(made_up); os.remove(log)
+except BaseException: print("seed", seed); print(s.log()[-800:]); raise

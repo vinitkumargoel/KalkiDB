@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Encrypted connections: who gets in, large messages both ways, slow and broken clients, and certificate sign-in.
 usage: tls.py <server binary>     needs pymongo and the openssl command"""
-import atexit, os, re, shutil, socket, ssl, struct, subprocess, sys, tempfile, threading, time
+import os, re, socket, ssl, struct, subprocess, sys, threading, time
 import bson, pymongo
+from common.servers import Server, folder, free_port, home, keep_files
 
-d = tempfile.mkdtemp(prefix="tls-")
+d = home()
 f = lambda n: f"{d}/{n}"
 sh = lambda *a: subprocess.run(a, check=True, capture_output=True, cwd=d)
 def authority(n):
@@ -23,20 +24,8 @@ open(f("locked"), "w").write(open(f("server.crt")).read() + open(f("locked.key")
 cert("client", '/C=DE/ST=B, x/L=Köln/O=a"b\\\\c/CN=#app'); cert("stranger", "/CN=stranger", by="other")
 DN = 'CN=\\#app,O=a\\"b\\\\c,L=K\\C3\\B6ln,ST=B\\, x,C=DE'
 
-procs, bad, done = [], 0, False
-def end():
-    for p in procs: p.kill()
-    for p in procs: p.wait()
-    if done and not bad: shutil.rmtree(d, ignore_errors=True)   # else the files stay, to look into
-    else: print("the files are in", d)
-atexit.register(end)
-def serve(*a):
-    s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
-    procs.append(subprocess.Popen([sys.argv[1], "--dbpath", f(f"db{port}"), "--port", str(port), "--tlsCertificateKeyFile", f("server"), "--tlsCAFile", f("ca.pem"), *a], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-    for _ in range(100):
-        try: socket.create_connection(("127.0.0.1", port)).close(); return port
-        except OSError: time.sleep(0.05)
-    sys.exit("the server did not start")
+bad = 0
+def serve(*a): return Server(sys.argv[1], "--tlsCertificateKeyFile", f("server"), "--tlsCAFile", f("ca.pem"), *a).port
 def client(port, cert=None, tls=True, **k):
     if tls: k |= {"tls": True, "tlsCAFile": f("ca.pem")}
     if cert: k["tlsCertificateKeyFile"] = f(cert)
@@ -130,7 +119,7 @@ for groups, got in [("X25519:P-256:P-384", "X25519"), ("P-256:P-384", "prime256v
     for v in ("-tls1_3", "-tls1_2"):
         # nothing can be done about a guess that this server does not know
         check(f"greets once: {groups} {v}", (1 if got or v == "-tls1_2" else 2, got or "secp384r1"), lambda: greets(groups, v))
-s = socket.socket(); s.bind(("127.0.0.1", 0)); page = s.getsockname()[1]; s.close(); serve("--tlsMode", "requireTLS", "--auth", "--dashboard", f"127.0.0.1:{page}"); time.sleep(0.3)
+page = free_port(); serve("--tlsMode", "requireTLS", "--auth", "--dashboard", f"127.0.0.1:{page}"); time.sleep(0.3)
 check("the dashboard: greets once", [(1, "X25519"), (1, "secp384r1")], lambda: [greets(g, port=page) for g in ("X25519:P-256:P-384", "P-384:X25519")])
 def p384(cert=None):
     c = ssl.create_default_context(cafile=f("ca.pem")); c.set_ecdh_curve("secp384r1")
@@ -202,7 +191,7 @@ check("roles in the certificate", ([], 1, 13), lambda: (lambda c: (list(c.t.c.fi
 check("roles in a certificate that does not hold", 18, ping(client(lax, "forged", authMechanism="MONGODB-X509")))
 def starts(*a, **files):
     """Does a server start with these options, and who can connect?"""
-    a = ["--dbpath", tempfile.mkdtemp(dir=d), "--port", "0", *a]
+    a = ["--dbpath", folder(), "--port", "0", *a]
     p = subprocess.Popen([sys.argv[1], *a], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try: p.wait(1); return False
     except subprocess.TimeoutExpired: p.kill(); return True
@@ -226,5 +215,5 @@ name = lambda n: code(lambda: c["$external"].command("createUser", n, roles=[]))
 check("no user is named like a member", [2, 2, 0, 0], lambda: [name("CN=me,OU=db,O=Srv,DC=x"), name("DC=x, O=Srv, OU=db, CN=me"), name("CN=me,OU=db"), name("CN=me,OU=db,O=srv,DC=x")])
 check("$external has no roles", 31, lambda: c["$external"].command("createUser", "CN=q", roles=["read"]))
 check("the first user is made once only", 13, lambda: (c["$external"].command("dropAllUsersFromDatabase"), c.admin.command("dropUser", "root"), client(steps).admin.command("createUser", "x", pwd="p", roles=["root"])))
-done = True
+if bad: keep_files()
 print("all good" if not bad else f"{bad} FAILED"); sys.exit(bad > 0)

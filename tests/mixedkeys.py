@@ -2,16 +2,16 @@
 """Numbers of several types look alike in the keys of an index. What a covered query makes of such keys must be what a scan finds in
 the documents, to the byte, with types that change, nested fields, nulls and missing fields, both directions, and beside writers' changes.
 usage: mixedkeys.py <server binary> <free port> [seconds] [seed]"""
-import math, random, shutil, subprocess, sys, tempfile, time
+import math, random, sys, time
 import pymongo
-from bson import Decimal128, Int64, encode
+from bson import Decimal128, Int64
 from bson.raw_bson import RawBSONDocument
+from common.servers import Server
 
 exe, port = sys.argv[1], int(sys.argv[2]); seconds = float(sys.argv[3]) if len(sys.argv) > 3 else 30
 seed = int(sys.argv[4]) if len(sys.argv) > 4 else random.randrange(1 << 30)
-R = random.Random(seed); data = tempfile.mkdtemp(prefix="mixedkeys")
-p = subprocess.Popen([exe, "--port", str(port), "--dbpath", data, "--dashboard", "off", "--columnMemory", "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-c = pymongo.MongoClient("127.0.0.1", port, directConnection=True, document_class=RawBSONDocument, serverSelectionTimeoutMS=15000); t = c.t.t
+R = random.Random(seed)
+server = Server(exe, "--columnMemory", "0", port=port); t = server.client(document_class=RawBSONDocument).t.t
 INT, LONG, REAL = lambda: R.randrange(-5, 6), lambda: Int64(R.choice([R.randrange(-5, 6), 2**53 + R.randrange(9), -2**60])), lambda: R.choice([R.randrange(-5, 6) / 4, float(R.randrange(1, 6)), 1e300, 2.0**53 + 2, 0.1])
 ODD = lambda: R.choice([None, "text", math.nan, math.inf, -math.inf, True])
 RARE = lambda: R.choice([Decimal128("1.5"), Decimal128("2"), -0.0, {"x": 1}])
@@ -50,4 +50,4 @@ try:
                 a, b = bare(a), bare(b)
             n += 1; assert a == b, (seed, len(a), len(b), key, m, both, [x for x in a if x not in b][:3], [x for x in b if x not in a][:3])
     print(f"mixedkeys: OK, {n} queries, seed {seed}")
-finally: p.terminate(); p.wait(); shutil.rmtree(data, ignore_errors=True)
+except BaseException: print(server.log()[-1500:]); raise

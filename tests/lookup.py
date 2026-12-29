@@ -3,25 +3,19 @@
 find what going through the collection finds: every random join runs on all documents at once, which uses the table, and on
 one document at a time, which never does. Also joins beside writes, and between batches of a cursor.
 usage: lookup.py [seed] [seconds] [server or port]"""
-import datetime, os, random, socket, subprocess, sys, tempfile, threading, time
+import datetime, os, random, sys, threading, time
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "harness"))
 import threads as thread_errors
 thread_errors.watch()
 import pymongo
 from bson import Binary, Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex, Timestamp, encode
+from common.servers import Server
 
 seed = int(sys.argv[1]) if len(sys.argv) > 1 else 1
 seconds = float(sys.argv[2]) if len(sys.argv) > 2 else 20
 where = sys.argv[3] if len(sys.argv) > 3 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "../target/release/kalkidb")
 R = random.Random(seed)
-proc = None
-if where.isdigit():
-    port = int(where)
-else:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
-    folder = tempfile.TemporaryDirectory()
-    proc = subprocess.Popen([where, "--port", str(port), "--dbpath", folder.name, "--dashboard", "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+port = int(where) if where.isdigit() else Server(where).port
 client = pymongo.MongoClient("127.0.0.1", port, directConnection=True, serverSelectionTimeoutMS=20000)
 client.drop_database("lookups"); db = client.lookups
 failed = []
@@ -125,11 +119,8 @@ def beside_writes():
         for w in writers: w.join()
     return runs
 
-try:
-    n = joins(); few_looks(); between_batches(); m = beside_writes()
-    client.drop_database("lookups")
-finally:
-    if proc: proc.terminate(); proc.wait()
+n = joins(); few_looks(); between_batches(); m = beside_writes()
+client.drop_database("lookups")
 failed += thread_errors.failed()
 print(f"seed {seed}: {'FAILED, ' + str(len(failed)) + ' wrong' if failed else 'OK'}, {n} random joins, {m} beside writes")
 sys.exit(bool(failed))

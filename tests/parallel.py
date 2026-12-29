@@ -3,21 +3,20 @@
 of the groups, the last digit of sums and the errors too. A $limit larger than the collection keeps a pipeline to one thread.
 usage: parallel.py <server binary> <free port> [seconds] [seed]
 Build the server with --features tiny-segments: it cuts collections into small slices then, and shares even small ones."""
-import random, shutil, subprocess, sys, tempfile, threading, time
+import random, sys, threading, time
 import os
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "harness"))
 import threads as thread_errors
 thread_errors.watch()
-import pymongo
 from bson import Decimal128, Int64, decode
 from bson.raw_bson import RawBSONDocument
 from pymongo.errors import OperationFailure
+from common.servers import Server
 
 exe, port = sys.argv[1], int(sys.argv[2]); seconds = float(sys.argv[3]) if len(sys.argv) > 3 else 30
 seed = int(sys.argv[4]) if len(sys.argv) > 4 else random.randrange(1 << 30)
-R = random.Random(seed); data = tempfile.mkdtemp(prefix="parallel"); log = open(data + ".log", "w+")
-p = subprocess.Popen([exe, "--port", str(port), "--dbpath", data], stdout=log, stderr=log)
-client = lambda: pymongo.MongoClient("127.0.0.1", port, directConnection=True, document_class=RawBSONDocument, serverSelectionTimeoutMS=15000)
+R = random.Random(seed); server = Server(exe, port=port)
+client = lambda: server.client(document_class=RawBSONDocument)
 
 INTS = lambda: R.choice([R.randrange(-9, 9), R.randrange(1 << 31), Int64(R.randrange(1 << 40)), True, None])
 WIDE = lambda: R.choice([Int64(1 << 53), Int64((1 << 63) - 1), Int64(-(1 << 63)), 1, Int64(3)])
@@ -81,7 +80,6 @@ try:
             except OperationFailure as e: wrong.extend([e] if e.code != 50 else [])
     all = [threading.Thread(target=f, args=a) for f, a in [(write, (1,)), (write, (2,)), (read, ()), (read, ()), (read, ()), (give_up, ())]]
     [t.start() for t in all]; time.sleep(min(10, seconds)); stop.set(); [t.join() for t in all]; assert not wrong + thread_errors.failed(), (wrong + thread_errors.failed())[:3]
-    log.flush(); log.seek(0); assert p.poll() is None and "panicked" not in log.read()
+    server.finish()
     print(f"parallel: OK, {done} pipelines, {failed} of them with errors, seed {seed}")
-except BaseException: print("seed", seed); log.seek(0); print(log.read()[-800:]); raise
-finally: p.kill(); p.wait(); shutil.rmtree(data)
+except BaseException: print("seed", seed, server.log()[-800:]); raise

@@ -4,17 +4,18 @@ the same to the byte for random filters, counts, sorts, $group and distinct, wit
 change. Then documents are read beside writers.
 usage: columns.py <server binary> <two free ports> [seconds] [seed]
 Build the server with --features tiny-segments: small collections get columns then, and all limits are low."""
-import datetime, random, shutil, subprocess, sys, tempfile, threading, time
+import datetime, random, sys, threading, time
 import pymongo
 from bson import Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex, decode
 from bson.raw_bson import RawBSONDocument
 from pymongo.errors import BulkWriteError, OperationFailure
+from common.servers import Server
 
 exe, port = sys.argv[1], int(sys.argv[2]); seconds = float(sys.argv[3]) if len(sys.argv) > 3 else 30
 seed = int(sys.argv[4]) if len(sys.argv) > 4 else random.randrange(1 << 30)
-R = random.Random(seed); data = tempfile.mkdtemp(prefix="columns"); log = open(data + ".log", "w+")
-ps = [subprocess.Popen([exe, "--port", str(port + i), "--dbpath", f"{data}/{i}", "--dashboard", "off", *more], stdout=log, stderr=log) for i, more in enumerate([[], ["--columnMemory", "0"]])]
-client = lambda i: pymongo.MongoClient("127.0.0.1", port + i, directConnection=True, document_class=RawBSONDocument, serverSelectionTimeoutMS=15000)
+R = random.Random(seed)
+servers = [Server(exe, *more, port=port + i) for i, more in enumerate([[], ["--columnMemory", "0"]])]
+client = lambda i: servers[i].client(document_class=RawBSONDocument)
 
 DAY = datetime.datetime(2024, 1, 1)
 INT = lambda: R.randrange(-20, 20)
@@ -152,7 +153,6 @@ try:
             if (x := [d["_id"] for d in m.t.c.find({"mark": v})]) != [i] and m.t.c.find_one({"_id": i})["mark"] == v: wrong.append((i, x))
     all = [threading.Thread(target=f, args=a) for f, a in [(writer, (1,)), (writer, (2,)), (reader, ()), (reader, ()), (reader, ())]]
     [t.start() for t in all]; time.sleep(min(10, seconds)); stop.set(); [t.join() for t in all]; assert not wrong, wrong[:3]
-    log.flush(); log.seek(0); assert [p.poll() for p in ps] == [None, None] and "panicked" not in log.read()
+    for s in servers: s.finish()
     print(f"columns: OK, {done} queries, {failed} of them with errors, {used} times columns were read, {beside} times beside an index, seed {seed}")
-except BaseException: print("seed", seed); log.flush(); log.seek(0); print(log.read()[-1500:]); raise
-finally: [p.kill() for p in ps]; [p.wait() for p in ps]; shutil.rmtree(data)
+except BaseException: print("seed", seed, *(s.log()[-1500:] for s in servers)); raise

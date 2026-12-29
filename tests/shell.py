@@ -3,27 +3,15 @@
 usage: shell.py <server binary> [--mongosh <command>]     needs the openssl command
 With --mongosh, for example "npx mongosh", every line of cases/shell.txt is also given to mongosh, and must be answered with the same text.
 The lines behind // have other words in an error, or write a date in extended JSON with its milliseconds."""
-import atexit, json, os, pty, re, select, shutil, signal, socket, subprocess, sys, tempfile, time
+import json, os, pty, re, select, signal, subprocess, sys, time
+from common.servers import Server, free_port, home
 
 KALKIDB = os.path.abspath(sys.argv[1])
 HERE = os.path.dirname(os.path.abspath(__file__))
-d = tempfile.mkdtemp(prefix="shell-")
-procs, bad, checks = [], 0, 0
+d = home()
+bad, checks = 0, 0
 ENV = {**{k: v for k, v in os.environ.items() if not k.startswith("KALKIDB_") and k != "NO_COLOR"}, "HOME": d, "TERM": "xterm"}
-def end():
-    for p in procs: p.kill()
-    for p in procs: p.wait()
-    shutil.rmtree(d, ignore_errors=True)
-atexit.register(end)
-def free():
-    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
-def serve(*a, port=None, env={}):
-    port = port or free()
-    procs.append(subprocess.Popen([KALKIDB, "--dbpath", f"{d}/db{port}", "--port", str(port), "--dashboard", "off", *a], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**ENV, **env}))
-    for _ in range(200):
-        try: socket.create_connection(("127.0.0.1", port)).close(); return port
-        except OSError: time.sleep(0.05)
-    sys.exit("the server did not start")
+def serve(*a, env={}): return Server(KALKIDB, *a, env=env).port
 def shell(*a, stdin="", env={}):
     p = subprocess.run([KALKIDB, "shell", *map(str, a)], input=stdin, capture_output=True, text=True, env={**ENV, **env}, timeout=60)
     return p.returncode, p.stdout.rstrip("\n"), p.stderr.rstrip("\n")
@@ -102,7 +90,7 @@ check("a file that is not there", shell(*at, f"{d}/c.js")[0], 1)
 check("lines from another program", shell(*at, stdin="use shop\ndb.x.insertOne({\n _id: 1 })\nnope\nvar q = 5\nfunction g(a) {\n  return a * q\n}\ng(3)\nshow collections\n"), (1, "switched to db shop\n{ acknowledged: true, insertedId: 1 }\n15\nx", "ReferenceError: nope is not defined"))
 check("quit with a code", shell(*at, "--eval", "quit(3)")[0], 3)
 check("an unknown option", shell("--nope")[0], 1)
-check("no server", (lambda r: (r[0], "refused" in r[2]))(shell("--port", free(), "--eval", "1")), (1, True))
+check("no server", (lambda r: (r[0], "refused" in r[2]))(shell("--port", free_port(), "--eval", "1")), (1, True))
 check("the help", shell("--help")[1].startswith("kalkidb shell"), True)
 p = subprocess.run(f"{KALKIDB} shell --port {port} --quiet --eval 'for (;;) print(1)' | head -1", shell=True, capture_output=True, text=True, timeout=20)
 check("the reader leaves", (p.stdout, p.stderr), ("1\n", ""))
@@ -210,10 +198,10 @@ def asked():
     t.keys("exit\r"); assert os.waitstatus_to_exitcode(os.waitpid(t.pid, 0)[1]) == 0
 attempt("a password that is asked for", asked)
 def comes_back():
-    p = serve()
+    s = Server(KALKIDB); p = s.port
     t = Terminal("--port", p, "--quiet"); t.until("test> "); t.do("db.k.insertOne({_id: 1})", "acknowledged")
-    procs[-1].terminate(); procs[-1].wait()
-    t.do("db.k.find()", "MongoNetworkError"); serve(port=p); t.do("db.k.find()", "[ { _id: 1 } ]")
+    s.stop()
+    t.do("db.k.find()", "MongoNetworkError"); s.start(); t.do("db.k.find()", "[ { _id: 1 } ]")
     os.kill(t.pid, signal.SIGKILL); os.waitpid(t.pid, 0)
 attempt("a server that comes back", comes_back)
 

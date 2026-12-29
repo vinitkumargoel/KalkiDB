@@ -12,6 +12,7 @@ Build the server with --features tiny-segments, so that the workload fills segme
 import collections, concurrent.futures as cf, errno, os, shutil, signal, subprocess, sys, tempfile, threading, time
 import pymongo
 from pymongo.errors import AutoReconnect, NetworkTimeout, OperationFailure, PyMongoError
+from common import servers
 
 exe, so, first_port = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]), int(sys.argv[3])
 SCENARIOS = {"new": (False, False), "reopen": (False, True), "set": (True, False), "resume": (True, True)}   # in a set? on what a kill left?
@@ -20,25 +21,22 @@ JOBS, ONLY = int(os.environ.get("JOBS", 3 * (os.cpu_count() or 1))), os.environ.
 root = tempfile.mkdtemp(prefix="sweep", dir="/dev/shm" if os.access("/dev/shm", os.W_OK) and shutil.disk_usage("/dev/shm").free > 2 << 30 else None)
 FOREVER = 10**9
 BIG = 300_000
-running = set()
 
 class Wrong(Exception):
     """The server broke a promise."""
 
-class Server:
+class Server(servers.Server):
     """One server and a client, on a directory of its own. `fail`: what to give sweep.so."""
     def __init__(self, home, port, in_set, fail=None, seen=None):
-        self.home, self.port, self.in_set, self.logfile = home, port, in_set, home + "/log"
-        self.at = os.path.getsize(self.logfile) if os.path.exists(self.logfile) else 0
-        env = {**os.environ, "LD_PRELOAD": so, "SWEEP_DIR": home + "/data"} if fail or seen else dict(os.environ)
+        self.home, self.in_set = home, in_set
+        env = {"LD_PRELOAD": so, "SWEEP_DIR": home + "/data"} if fail or seen else {}
         if fail: env["SWEEP"] = fail
         if seen: env["SWEEP_SEEN"] = seen
-        more = ["--replSet", "rs", "--oplogSize", "1"] if in_set else []
-        with open(self.logfile, "ab") as log:
-            self.p = subprocess.Popen([exe, "--port", str(port), "--dbpath", home + "/data", "--dashboard", "off", "--threads", "2", *more], stdout=log, stderr=log, env=env); running.add(self.p)
+        super().__init__(exe, "--threads", "2", *(["--replSet", "rs", "--oplogSize", "1"] if in_set else []), port=port, dir=home + "/data", env=env, start=False)
+        self.start(30)
         self.c = self.connect()
         try: self.up = self.wait()
-        except Wrong: self.p.kill(); self.p.wait(); running.discard(self.p); raise
+        except Wrong: self.over(); raise
         self.c.close(); self.c = self.connect()   # the first one may still take a member of a set for a single server
     def connect(self): return pymongo.MongoClient("127.0.0.1", self.port, directConnection=True, retryWrites=False, retryReads=False, serverSelectionTimeoutMS=500, socketTimeoutMS=20000)
     def wait(self):
@@ -56,16 +54,17 @@ class Server:
             time.sleep(.01)
         if self.in_set and self.failed(): return False   # without its settings it never becomes primary
         raise Wrong("does not take writes after 30 seconds")
-    def said(self):
-        with open(self.logfile, errors="replace") as f: f.seek(self.at); return f.read()
+    def over(self):
+        """Dead, and nothing that has to be ended at the end: there are thousands of them."""
+        self.kill()
+        if self in servers.ALL: servers.ALL.remove(self)
     def failed(self): return "sweep.so:" in self.said()
     def stop(self, how=signal.SIGTERM):
         """Ends it, and checks that it gave a reason if it ended by itself."""
         self.c.close()
-        if self.p.poll() is None: self.p.send_signal(how)
-        try: code = self.p.wait(30)
-        except subprocess.TimeoutExpired: self.p.kill(); self.p.wait(); raise Wrong("does not stop when told to") from None
-        running.discard(self.p); text = self.said(); own = [l for l in text.splitlines() if not l.startswith("sweep.so:")]
+        try: code = self.signal(how, 30)
+        except subprocess.TimeoutExpired: self.over(); raise Wrong("does not stop when told to") from None
+        self.over(); text = self.said(); own = [l for l in text.splitlines() if not l.startswith("sweep.so:")]
         if "panicked" in text: raise Wrong("a thread panicked")
         if code == -how or code == 0: return
         if code not in (1, -signal.SIGABRT): raise Wrong(f"ended with code {code}")
@@ -221,9 +220,9 @@ def attempt(name, fail=None, seen=None):
             if wrong := differs(s.state(), *states): raise Wrong(f"after a restart: {wrong}")
             s.validate(); s.stop(signal.SIGKILL); wrong = None
         except (Wrong, PyMongoError) as e: wrong = str(e) if isinstance(e, Wrong) else f"{type(e).__name__}: {e}"; hit = True
-        with open(home + "/log", errors="replace") as f: return hit, wrong, did, f.read()
+        with open(home + "/data.log", errors="replace") as f: return hit, wrong, did, f.read()
     finally:
-        if s and s.p.poll() is None: s.p.kill(); s.p.wait(); running.discard(s.p)
+        if s: s.over()
         shutil.rmtree(home, ignore_errors=True)
         with turn: ports.append(port)
 
@@ -272,7 +271,7 @@ try:
     else:
         with cf.ThreadPoolExecutor(JOBS) as pool: bad = sum(sweep(name, pool) for name in chosen)
 finally:
-    for p in running: p.kill(); p.wait()
+    servers.end()
     shutil.rmtree(root, ignore_errors=True)
 print(f"{time.time() - begin:.0f} seconds")
 sys.exit(bool(bad))

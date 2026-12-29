@@ -5,15 +5,15 @@ end, and must list the same documents in the same order as in a copy of the data
 which take the saved files along, also while documents and indexes change and the files are replaced.
 usage: saved.py <server binary> <port> [seconds] [seed]
 Uses this port and the next 2. Build the server with --features tiny-segments: then small collections are saved too, and often."""
-import atexit, datetime, os, random, shutil, signal, subprocess, sys, tempfile, threading, time
+import datetime, os, random, shutil, signal, sys, threading, time
 import pymongo
 from bson import ObjectId, Decimal128
-from bson.son import SON
+from common import servers
 
 binary, port = sys.argv[1], int(sys.argv[2])
 secs, seed = float(sys.argv[3]) if len(sys.argv) > 3 else 60, int(sys.argv[4]) if len(sys.argv) > 4 else 1
 R = random.Random(seed)
-root = tempfile.mkdtemp(prefix="saved")
+root = servers.home()
 data, plain, old, back = root + "/data", root + "/plain", root + "/old", root + "/backup"
 stats = dict(backups=0, backups_used=0, starts=0, used=0, unused=0, spoiled=0, back=0, indexes=0)
 FRENCH = {"locale": "fr", "strength": 1}
@@ -29,15 +29,10 @@ FINE = (2, 9, 14, 20, 26, 28, 67, 72, 171, 510, 11000, 13068, 16755, 16766, 1728
 used = 0
 
 def start(d, p):
-    log = open(f"{d}.log", "a")
-    s = subprocess.Popen([binary, "--port", str(p), "--dbpath", d, "--dashboard", "off"], stdout=log, stderr=log)
-    c = pymongo.MongoClient("127.0.0.1", p, serverSelectionTimeoutMS=20000, directConnection=True, retryReads=False)
-    try: c.admin.command("ping")
-    except Exception: fail("does not start: " + open(f"{d}.log").read()[-600:])
-    return s, c
+    s = servers.Server(binary, port=p, dir=d); return s, s.client()
 
 def fail(why):
-    sys.exit(f"seed {seed}: {why}; files in {root}")
+    servers.fail(f"seed {seed}: {why}")
 
 def value():
     k = R.random()
@@ -150,15 +145,13 @@ def spoil():
     os.remove(f)
     open(f, "wb").write(b)
 
-running = []
-atexit.register(lambda: [s.kill() for s in running])
 os.mkdir(data)
 
 def lost_changes():
     """Changes that a file knows are gone from the data, while the older versions of those documents are as they were. A power cut or a rollback
     does that, too. Nothing about those documents may come from the file."""
     def run(f):
-        s, c = start(data, port); running.append(s); f(c.t.lost); c.close(); s.send_signal(signal.SIGTERM); s.wait(); running.remove(s)
+        s, c = start(data, port); f(c.t.lost); c.close(); s.stop()
     run(lambda b: (b.create_index("a"), b.insert_many([{"_id": i, "a": i, "fill": "f" * 3000} for i in range(1000)])))
     shutil.copytree(data, old)
     run(lambda b: b.update_many({"_id": {"$gte": 100, "$lt": 200}}, {"$inc": {"a": 5000}}))
@@ -175,9 +168,9 @@ def lost_changes():
 def bad_disk():
     """A disk that returns other bytes than it was given, which neither length nor time of a file tells. Either nobody notices, as the
     bytes are not needed, or the server says so and stops, and the next start builds the indexes from the documents."""
-    s, c = start(data, port); running.append(s)
+    s, c = start(data, port)
     b = c.t.rot; b.create_index("a"); b.insert_many([{"_id": i, "a": -i} for i in range(20000)])
-    c.close(); s.send_signal(signal.SIGTERM); s.wait(); running.remove(s)
+    c.close(); s.stop()
     shutil.copytree(data, old)
     stopped = 0
     for n in range(12):
@@ -187,15 +180,15 @@ def bad_disk():
         x[R.randrange(len(x))] ^= 4
         open(f, "r+b").write(x); os.utime(f, ns=(t.st_atime_ns, t.st_mtime_ns))
         for again in range(2):
-            s, c = start(data, port); running.append(s)
+            s, c = start(data, port)
             try:
                 ok = [x["_id"] for x in c.t.rot.find(hint="a_1")] == list(range(19999, -1, -1)) and all(c.t.rot.find_one({"_id": i}) for i in range(0, 20000, 100))
                 if not ok: fail("a damaged file changes what a query finds")
-                c.close(); s.kill(); s.wait(); running.remove(s)
+                c.close(); s.kill()
                 break
             except pymongo.errors.AutoReconnect:
                 if again: fail("does not get over a damaged file")
-                c.close(); s.wait(); running.remove(s); stopped += 1
+                c.close(); s.p.wait(); stopped += 1
                 if "start the server again" not in open(f"{data}.log").read(): fail("stops without a word about the damaged file")
     if not stopped: fail("damage was never noticed")
     for x in (data, old): shutil.rmtree(x)
@@ -211,17 +204,17 @@ def look_at_backup():
     shutil.rmtree(plain, ignore_errors=True); shutil.copytree(back, plain)
     was = saved(back)
     forget(plain)
-    two = [start(back, port), start(plain, port + 1)]; running.extend(s for s, _ in two)
+    two = [start(back, port), start(plain, port + 1)]
     now = saved(back)
     stats["backups"] += 1; stats["backups_used"] += sum(now.get(f) == i for f, i in was.items())
     same(two[0][1], two[1][1])
-    for s, c in two: c.close(); s.kill(); s.wait(); running.remove(s)
+    for s, c in two: c.close(); s.kill()
     shutil.rmtree(back)
     return len(was)
 
 def backups_under_load():
     """Backups while documents change, collections and indexes come and go, and the saved files are replaced."""
-    s, c = start(data, port + 2); running.append(s)
+    s, c = start(data, port + 2)
     stop, bad = threading.Event(), []
     def write(t):
         r, b, n = random.Random(seed * 10 + t), c.t[f"busy{t}"], 0
@@ -244,10 +237,10 @@ def backups_under_load():
     stop.set()
     for t in all: t.join()
     if bad: fail(f"a writer failed: {bad}")
-    c.close(); s.send_signal(signal.SIGTERM); s.wait(); running.remove(s)
+    c.close(); s.stop()
     # and one with nothing going on: its files must be there, and of use
-    s, c = start(data, port + 2); running.append(s)
-    c.admin.command("createBackup", 1, backupDir=back); c.close(); s.kill(); s.wait(); running.remove(s)
+    s, c = start(data, port + 2)
+    c.admin.command("createBackup", 1, backupDir=back); c.close(); s.kill()
     used = stats["backups_used"]
     if not had or not look_at_backup() or stats["backups_used"] == used: fail("backups have no saved files, or a start on one doesn't use them")
     shutil.rmtree(data); os.mkdir(data)
@@ -269,13 +262,13 @@ while time.time() - begin < secs:
     shutil.rmtree(plain, ignore_errors=True); shutil.copytree(data, plain)
     forget(plain)
     was = saved()
-    s, c = start(data, port); running = [s]
+    s, c = start(data, port)
     now = saved()
     stats["starts"] += 1
     for f, i in was.items(): stats["used" if now.get(f) == i else "unused"] += 1
-    s2, c2 = start(plain, port + 1); running.append(s2)
+    s2, c2 = start(plain, port + 1)
     same(c, c2)
-    c2.close(); s2.kill(); s2.wait()
+    c2.close(); s2.kill()
     few = R.random() < .5
     for _ in range(R.choice([0, 1, 3, 20])):
         try: change(c, few)
@@ -286,8 +279,7 @@ while time.time() - begin < secs:
     if R.random() < .3: time.sleep(R.random() * 2.5)  # files are saved while it runs, too
     if copy := R.random() < .3: c.admin.command("createBackup", 1, backupDir=back)
     c.close()
-    s.send_signal(R.choice([signal.SIGTERM, signal.SIGKILL])); s.wait(); running = []
+    s.signal(R.choice([signal.SIGTERM, signal.SIGKILL]))
     if copy: look_at_backup()
 print(f"seed {seed}: OK {stats}")
 if not stats["used"]: sys.exit("no saved file was ever used")
-shutil.rmtree(root)

@@ -4,30 +4,26 @@ wait while writers insert, update, delete, drop, rename and commit or abort tran
 reads the log afterwards gives. Other checks: tailable cursors, readers of the oplog, a waiting hello, killed cursors, idle resume tokens.
 Usage: streams.py <binary> [--port 27100] [--on set|three|cluster] [--seconds 10] [--seed n] [--streams 60]
 three: also on a member that copies, and nothing may be told before a majority has it. cluster: through a router, while chunks move, and then bursts with nothing after them."""
-import argparse, os, random, shutil, signal, subprocess, sys, tempfile, threading, time, uuid
+import argparse, os, random, signal, sys, threading, time, uuid
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "harness"))
 from bson import Binary, Int64, Timestamp
 from wire import Wire
+from common.servers import ALL, Server, keep_files, until
 A = argparse.ArgumentParser(); A.add_argument("binary"); A.add_argument("--port", type=int, default=27100); A.add_argument("--on", default="set", choices=["set", "three", "cluster"])
 A.add_argument("--seconds", type=float, default=10); A.add_argument("--seed", type=int, default=0); A.add_argument("--streams", type=int, default=60); a = A.parse_args()
 SOON, LONG = 5, 60_000   # seconds until an event must be there, and the milliseconds a getMore would wait without one
 seed = a.seed or random.randrange(1 << 30); print("seed", seed, flush=True)
-home = tempfile.mkdtemp(prefix="streams-", dir=os.environ.get("TMPDIR")); procs, bad = [], []
+bad = []
 def wrong(s):
     bad.append(s); print(f"WRONG: {s}\n", end="", flush=True)
-def start(port, *more):
-    os.makedirs(f"{home}/{port}", exist_ok=True)
-    p = subprocess.Popen([a.binary, *([] if "--configdb" in more else ["--dbpath", f"{home}/{port}"]), "--port", str(port), *more], stdout=open(f"{home}/{port}.log", "ab"), stderr=subprocess.STDOUT); procs.append(p); Wire(port).close(); return p
+def start(port, *more): return Server(a.binary, *more, port=port)
 def ask(port, cmd, db="admin"):
     w = Wire(port); r = w.run({**cmd, "$db": db}); w.close()
     if r.get("ok") != 1: raise RuntimeError(f"{next(iter(cmd))}: {r}")
     return r
 def initiate(ports, name, **more):
     ask(ports[0], {"replSetInitiate": {"_id": name, "members": [{"_id": i, "host": f"127.0.0.1:{p}", "priority": 2 if i == 0 else 1} for i, p in enumerate(ports)], **more}})
-    end = time.time() + 60
-    while not all(ask(p, {"hello": 1}).get("isWritablePrimary" if i == 0 else "secondary") for i, p in enumerate(ports)):
-        if time.time() > end: raise SystemExit("no primary")
-        time.sleep(.1)
+    if not until(lambda: all(ask(p, {"hello": 1}).get("isWritablePrimary" if i == 0 else "secondary") for i, p in enumerate(ports)), 60): sys.exit("no primary")
 
 class Stream(threading.Thread):
     """Reads a change stream until told to stop, with waits of random length, and sometimes goes on from its last token with a new cursor."""
@@ -198,9 +194,9 @@ def majority(port, others):
     """With the other members stopped a write is not safe, and no stream may tell of it."""
     w, x = Wire(port), Wire(port); x.run({"insert": "m", "documents": [{"_id": 0}], "$db": "one"}); s = w.run({"aggregate": "m", "pipeline": [{"$changeStream": {}}], "cursor": {}, "$db": "one"}); out = []
     t = threading.Thread(target=lambda: out.append((w.run(more(s, "one.m")), time.time())), daemon=True); t.start(); time.sleep(.3)
-    for p in others: p.send_signal(signal.SIGSTOP)
+    for s_ in others: s_.p.send_signal(signal.SIGSTOP)
     r = x.run({"insert": "m", "documents": [{"_id": 1}], "writeConcern": {"w": 1}, "$db": "one"}); time.sleep(1.5); early = list(out)
-    for p in others: p.send_signal(signal.SIGCONT)
+    for s_ in others: s_.p.send_signal(signal.SIGCONT)
     t.join(SOON)
     if r.get("n") != 1: wrong(f"majority: {r}")
     if early: wrong(f"told of a write that no majority had: {early}")
@@ -229,7 +225,7 @@ def bursts(port, router):
         if rnd.random() < .5: time.sleep(rnd.choice([.0002, .001, .003, .02]))
     for g in got.values():
         if not bad and sorted(i for _, i in g) != list(range(sent)): wrong(f"bursts: {len(g)} events of {sent} documents")
-    spent = lambda: sum(map(int, open(f"/proc/{router.pid}/stat").read().rsplit(")", 1)[1].split()[11:13])) / os.sysconf("SC_CLK_TCK")
+    spent = lambda: sum(map(int, open(f"/proc/{router.p.pid}/stat").read().rsplit(")", 1)[1].split()[11:13])) / os.sysconf("SC_CLK_TCK")
     time.sleep(1); t = spent(); time.sleep(3); t = spent() - t
     if t > 1: wrong(f"a router with three streams that wait used {t:.1f} s of processor time in 3 s")
     print(f"{sent} events of bursts, the slowest burst after {worst:.2f} s; idle for 3 s the router used {t:.2f} s", flush=True); halt.append(1); x.close()
@@ -283,13 +279,10 @@ def main():
     if a.on == "cluster": bursts(P, router)
     else: singles(P); tails(P)
     if a.on == "set": start(P + 1); tails(P + 1)
-    if a.on == "three": majority(P, procs[1:])
-    for p in procs:
-        if p.poll() is not None: wrong(f"a server ended: {p.args}")
+    if a.on == "three": majority(P, ALL[1:])
+    for s in ALL:
+        if not s.alive(): wrong(f"the server on port {s.port} ended")
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
-try: main()
-finally:
-    for p in procs: p.kill(); p.wait()
-    if bad: print(f"logs: {home}")
-    else: shutil.rmtree(home, ignore_errors=True)
+main()
+if bad: keep_files()
 print("FAILED" if bad else "fine"); sys.exit(bool(bad))

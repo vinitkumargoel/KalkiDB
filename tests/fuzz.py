@@ -1,15 +1,14 @@
 """Sends damaged wire messages to a server and checks that it neither dies, hangs nor fails inside.
 usage: fuzz.py <server binary> <port> <seconds> <seed>   (use a debug build: it checks for overflows)"""
-import os, random, shutil, socket, struct, subprocess, sys, tempfile, time
-import bson, pymongo
+import random, socket, struct, sys, time
+import bson
 from bson import Int64, ObjectId
 from bson.codec_options import CodecOptions, DatetimeConversion
+from common.servers import Server, fail, keep_files
 
 binary, port, secs, seed = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), int(sys.argv[4])
 R = random.Random(seed)
-root = tempfile.mkdtemp(prefix="fuzz")
-log = open(root + "/log", "w")
-server = subprocess.Popen([binary, "--port", str(port), "--dbpath", root + "/d"], stdout=log, stderr=log)
+server = Server(binary, port=port)
 
 def message(body, seq=None):
     s = b"\0" + bson.encode({**body, "$db": "f"})
@@ -79,7 +78,7 @@ def connect():
     for _ in range(100):
         try: return socket.create_connection(("127.0.0.1", port), 5)
         except OSError: time.sleep(.05)
-    sys.exit(f"seed {seed}: the server is gone: " + open(root + "/log").read()[-1500:])
+    fail(f"seed {seed}: the server is gone: " + server.log()[-1500:])
 
 s, sent, closed, good, slow, bad, begin = connect(), 0, 0, 0, 0, 0, time.time()
 while time.time() - begin < secs:
@@ -99,20 +98,17 @@ while time.time() - begin < secs:
             left -= len(r); body += r
         reply = bson.decode(body[17:]); good += reply.get("ok") == 1
         if time.time() - t0 > 1: slow += 1; print("slow", round(time.time() - t0, 1), m[21:400])
-    except socket.timeout: sys.exit(f"seed {seed}: HANG on {m!r}")
+    except socket.timeout: fail(f"seed {seed}: HANG on {m!r}")
     except bson.errors.InvalidBSON as e: 
         if "year" not in str(e) and "date" not in str(e) and "utf-8" not in str(e) and "regular" not in str(e): bad += 1; print("bad reply", str(e)[:200], m[:300], body[:300])
     except OSError: closed += 1; s.close(); s = connect()
-c = pymongo.MongoClient("127.0.0.1", port)
+c = server.client()
 anyway = CodecOptions(datetime_conversion=DatetimeConversion.DATETIME_AUTO)   # what was stored may hold dates that Python has no type for
 valid = [c.f.command("validate", n, codec_options=anyway)["valid"] for n in c.f.list_collection_names()]
-text = open(root + "/log").read()
-died = server.poll() is not None
+text, died = server.log(), not server.alive()
 print(f"seed {seed}: {sent} messages, {good} done, {closed} connections closed, {slow} slow, {bad} bad replies, {text.count('panicked')} internal failures, collections valid: {all(valid)}")
-if "panicked" in text and "BT" in __import__("os").environ: open("/tmp/fuzzlog", "w").write(text)
 if "panicked" in text: print("\n".join(sorted({l + " " + n for l, n in zip(text.split("\n"), text.split("\n")[1:]) if "panicked" in l}))[:3000])
-server.terminate(); server.wait()
+server.stop()
 failed = died or "panicked" in text or not all(valid) or bad > 0
-if failed: print(f"seed {seed}: FAILED, the data and the log are in {root}")
-else: shutil.rmtree(root)
+if failed: print(f"seed {seed}: FAILED"); keep_files()
 sys.exit(failed)

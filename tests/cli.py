@@ -2,21 +2,12 @@
 """The operations of the command line, such as kalkidb find: each one against a server, what they print, the numbers they end with, --readOnly, limits,
 transactions, changes, and signing in.
 usage: cli.py <server binary>     needs nothing else"""
-import atexit, json, os, shutil, socket, subprocess, sys, tempfile, threading, time
+import json, os, subprocess, sys, threading, time
+from common.servers import Server, home
 
-exe, d, procs, bad = os.path.abspath(sys.argv[1]), tempfile.mkdtemp(prefix="cli-"), [], 0
-def end():
-    for p in procs: p.kill(); p.wait()
-    shutil.rmtree(d, ignore_errors=True)
-atexit.register(end)
+exe, d, bad = os.path.abspath(sys.argv[1]), home(), 0
 CLEAN = {k: v for k, v in os.environ.items() if not k.startswith("KALKIDB_")}
-def serve(*a, **env):
-    s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
-    procs.append(subprocess.Popen([exe, "--dbpath", f"{d}/{port}", "--port", str(port), "--dashboard", "off", *a], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=CLEAN | env))
-    for _ in range(200):
-        try: socket.create_connection(("127.0.0.1", port)).close(); return port
-        except OSError: time.sleep(0.05)
-    sys.exit("the server did not start")
+def serve(*a, **env): return Server(exe, *a, env=env).port
 def run(port, *a, stdin=None, **env):
     """The number it ends with, its answer and its error."""
     a = [x if isinstance(x, str) else json.dumps(x) for x in a]

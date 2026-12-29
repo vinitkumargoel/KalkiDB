@@ -5,15 +5,16 @@ them has its answer. Saved indexes (*.idx) come through a power cut whole, torn,
 Now and then it is stopped in the ordinary way. Every third server has a disk as slow as a hard disk, for which the log is written in another way.
 usage: crash.py <server binary> <powercut.so> <port> [seconds] [seed]      (env ARGS: more options for the server, such as --compress)
 Build the server with --features tiny-segments, so segments fill up, get cleaned and are reused within seconds."""
-import os, random, shutil, signal, subprocess, sys, tempfile, threading, time
+import os, random, shutil, signal, sys, threading, time
 import pymongo
 from pymongo.write_concern import WriteConcern
+from common.servers import Server, fail, home
 
 more = os.environ.get("ARGS", "").split()  # such as --compress
-binary, shim, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+binary, shim, port = sys.argv[1], os.path.abspath(sys.argv[2]), int(sys.argv[3])
 secs, seed = float(sys.argv[4]) if len(sys.argv) > 4 else 60, int(sys.argv[5]) if len(sys.argv) > 5 else 1
 R = random.Random(seed)
-root = tempfile.mkdtemp(prefix="crash")
+root = home()
 data, shadow = root + "/data", root + "/shadow"
 THREADS, KEYS = 4, 120
 starts = [0]
@@ -25,13 +26,9 @@ def start():
     if os.path.exists(data): shutil.copytree(data, shadow)
     else: os.mkdir(shadow)
     starts[0] += 1; slow = {"SLOWFLUSH": "4000"} if starts[0] % 3 == 0 else {}
-    p = subprocess.Popen([binary, "--port", str(port), "--dbpath", data, *more], stdout=open(root + "/log", "a"), stderr=subprocess.STDOUT, env={**os.environ, "LD_PRELOAD": shim, "SHADOW": shadow, **slow})
-    c = pymongo.MongoClient("127.0.0.1", port, serverSelectionTimeoutMS=20000, retryWrites=False, directConnection=True)
-    try:
-        c.admin.command("ping")
-        c = pymongo.MongoClient("127.0.0.1", port, serverSelectionTimeoutMS=300, retryWrites=False, directConnection=True)
-    except Exception: sys.exit(f"seed {seed}: does not start: " + open(root + "/log").read()[-600:] + root)
-    return p, c
+    s = Server(binary, *more, port=port, dir=data, env={"LD_PRELOAD": shim, "SHADOW": shadow, **slow}, start=False)
+    if not s.start(20): fail(f"seed {seed}: does not start: " + s.log()[-600:])
+    return s, s.client(retryReads=True, serverSelectionTimeoutMS=300)
 
 def writer(t, c, state, hist, rnd, stop):
     """hist: (change, flushed) in order; a change is {(collection, id): document or None}. The last may be unanswered."""
@@ -72,7 +69,7 @@ def writer(t, c, state, hist, rnd, stop):
             for x in [x for x, v in state.items() if v is None]: del state[x]
             stats["ops"] += 1
     except pymongo.errors.OperationFailure as e:
-        if not stop.is_set(): print("operation failed:", e); server.kill(); os._exit(1)
+        if not stop.is_set(): print("operation failed:", e, "files in", root); server.kill(); os._exit(1)
     except pymongo.errors.PyMongoError: pass
 
 def ensurer(c, sure, stop):
@@ -107,16 +104,16 @@ while time.time() - begin < secs:
         if not ok:
             want = {a: b for a, b in view.items() if b is not None}
             diff = [a for a in set(want) | set(have) if want.get(a) != have.get(a)]
-            sys.exit(f"seed {seed}: WRONG after {'power cut' if power else 'kill'}: thread {t}, {len(hist)} changes, at least {least} must be there; differs from the full state at {diff[:5]}; files in {root}")
+            fail(f"seed {seed}: WRONG after {'power cut' if power else 'kill'}: thread {t}, {len(hist)} changes, at least {least} must be there; differs from the full state at {diff[:5]}; files in {root}")
         states[t] = have
     have = {n: c.e[n].index_information() for n in c.e.list_collection_names()}
     lost = [n for n in sorted(set(sure)) if f"x{n}_1" not in have.get(f"e{n // 50}", {})]
-    if lost: sys.exit(f"seed {seed}: WRONG after {'power cut' if power else 'kill'}: indexes {lost[:5]} are gone, of {len(set(sure))} that clients were told of; files in {root}")
+    if lost: fail(f"seed {seed}: WRONG after {'power cut' if power else 'kill'}: indexes {lost[:5]} are gone, of {len(set(sure))} that clients were told of; files in {root}")
     stats["ensured"] = stats.get("ensured", 0) + len(set(sure))
     c.drop_database("e"); sure = []
     for name in c.t.list_collection_names():
         v = c.t.command("validate", name, full=True)
-        if not v["valid"]: sys.exit(f"seed {seed}: INVALID {name}: {v} {root}")
+        if not v["valid"]: fail(f"seed {seed}: INVALID {name}: {v} {root}")
     before = [dict(s) for s in states]
     hists = [[] for _ in range(THREADS)]
     stop = threading.Event()
@@ -129,9 +126,9 @@ while time.time() - begin < secs:
     if stop_first: stop.set(); [t.join() for t in ts]
     end = stop_first and R.random() < .5
     if end: power = False
-    if p.poll() is not None:   # the kill below would hide it
-        stop.set(); sys.exit(f"seed {seed}: WRONG the server ended by itself, code {p.returncode}; files in {root}")
-    p.send_signal(signal.SIGTERM if end else signal.SIGKILL); p.wait(); stop.set()
+    if not p.alive():   # the kill below would hide it
+        stop.set(); fail(f"seed {seed}: WRONG the server ended by itself, code {p.p.returncode}")
+    p.signal(signal.SIGTERM if end else signal.SIGKILL); stop.set()
     for t in ts: t.join()
     c.close()
     if power:
@@ -168,7 +165,6 @@ while time.time() - begin < secs:
                 last = max(segs, key=lambda f: open(f"{data}/{f}", "rb").read(16)[8:16][::-1])
                 with open(f"{data}/{last}", "r+b") as f:
                     b = f.read(); end = len(b.rstrip(b"\0")) + 15 & ~7; f.seek(end); f.write(os.urandom(R.randrange(1, 200)))
-log = open(root + "/log", errors="replace").read()
-if "panicked" in log: sys.exit(f"seed {seed}: WRONG the server's log has a panic: " + next(l for l in log.splitlines() if "panicked" in l)[:500] + f"; files in {root}")
+log = p.log()
+if "panicked" in log: fail(f"seed {seed}: WRONG the server's log has a panic: " + next(l for l in log.splitlines() if "panicked" in l)[:500])
 print(f"seed {seed}: OK {stats}, recoveries that dropped a tail: {log.count('dropping writes')}, slots used: {len([f for f in os.listdir(data) if f.endswith('.seg')])}")
-shutil.rmtree(root)

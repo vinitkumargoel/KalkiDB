@@ -1,26 +1,18 @@
 #!/usr/bin/env python3
 """Index filters, query settings, cluster parameters and the block on writes: what they do, to whom, and what a restart keeps.
 usage: state.py <server binary>     needs pymongo"""
-import atexit, os, shutil, socket, subprocess, sys, tempfile, time
+import os, sys, time
 import pymongo
 from pymongo.errors import OperationFailure
+from common.servers import Server, home, keep_files
 
-d, procs, bad, done = tempfile.mkdtemp(prefix="state-"), [], 0, False
-def end():
-    for p in procs: p.kill()
-    for p in procs: p.wait()
-    if done and not bad: shutil.rmtree(d, ignore_errors=True)   # else the files stay, to look into
-    else: print("the files are in", d)
-atexit.register(end)
-s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+bad, server = 0, Server(sys.argv[1], start=False)
 def serve(*a):
-    # the same port each time, because the configuration of the set names it
-    procs.append(subprocess.Popen([sys.argv[1], "--dbpath", d, "--port", str(port), *a], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-    for _ in range(100):
-        try: socket.create_connection(("127.0.0.1", port)).close(); return port
-        except OSError: time.sleep(0.05)
-    sys.exit("the server did not start")
-def stop(): procs[-1].terminate(); procs[-1].wait()
+    # the same port and data each time, because the configuration of the set names it
+    server.more = [*a, "--dashboard", "off"]
+    if not server.start(): sys.exit("the server did not start")
+    return server.port
+stop = server.stop
 def check(what, got, want=True):
     global bad
     if got != want: bad += 1; print(f"WRONG {what}: {got!r}, not {want!r}")
@@ -81,7 +73,7 @@ c.admin.command("setUserWriteBlockMode", 1, **{"global": True, "reason": "DiskUs
 stop()
 
 # all of it but index filters is there after a restart
-key = os.path.join(d, "key")
+key = os.path.join(home(), "key")
 with open(os.open(key, os.O_CREAT | os.O_WRONLY, 0o600), "w") as f: f.write("c3RhdGU" * 4)
 port = serve("--auth", "--keyFile", key, "--replSet", "rs")
 c = pymongo.MongoClient("127.0.0.1", port, username="root", password="p", directConnection=True); db = c.shop
@@ -135,5 +127,5 @@ for _ in range(1500): db.t.count_documents({"a": 1})
 q = [x for x in c.admin.aggregate([{"$queryStats": {}}]) if x["key"]["queryShape"]["command"] == "aggregate"]
 check("a sample of the queries", (len(q), q[0]["key"]["queryShape"]["pipeline"][0], 5 <= q[0]["metrics"]["execCount"] <= 40) if q else None, (1, {"$match": {"a": {"$eq": "?number"}}}, True))
 check("only in a set", [code(c.admin.command, "setQuerySettings", {**find, "$db": "shop"}, settings={"reject": True}), code(c.admin.command, "removeQuerySettings", h)] + [code(c.admin.command, "setUserWriteBlockMode", 1, **{"global": True})], [20] * 3)
-done = True
+if bad: keep_files()
 print("FAILED" if bad else "good"); sys.exit(bool(bad))

@@ -3,7 +3,7 @@ kind, options, users, settings, the oplog, resume tokens and repeated writes. Th
 usage: upgrade.py <old binary> <new binary> [port] [alone|set|rolling]     needs pymongo; uses this port and the next 2
        upgrade.py --make <binary> <file.tar.xz>        keeps the data that this version makes, for later versions to be tested with
        upgrade.py --kept <new binary> [port]           opens all that tests/versions/ keeps, which needs no old binary"""
-import atexit, datetime, glob, hashlib, json, os, shutil, signal, subprocess, sys, tarfile, tempfile, time, uuid
+import datetime, glob, hashlib, os, shutil, signal, subprocess, sys, tarfile, time, uuid
 import pymongo
 from bson import Binary, Code, Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex, Timestamp, json_util
 from bson.son import SON
@@ -12,41 +12,29 @@ from pymongo.errors import OperationFailure, PyMongoError
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(f"{HERE}/harness")
 from wire import Wire  # noqa: E402
+from common import servers  # noqa: E402
 SET = "rs0"
-root = tempfile.mkdtemp(prefix="upgrade-")
-running, bad = [], []
-atexit.register(lambda: ([s.kill() for s in running], shutil.rmtree(root, ignore_errors=True)))
+root, bad = servers.home(), []
 LSID = Binary(uuid.UUID(int=77).bytes, 4)
 
 def check(what, good, more=""):
     print(("ok    " if good else "WRONG ") + what + (f": {str(more)[:1500]}" if more and not good else ""), flush=True)
     if not good: bad.append(what)
 
-class Server:
-    def __init__(self, binary, d, port, *args, member=False, sign_in=True):
-        self.d, self.port, self.member = d, port, member
-        self.log = f"{root}/log{len(running)}"
+class Server(servers.Server):
+    def __init__(self, binary, d, port, *args, member=False):
+        self.d, self.member = d, member
         key = f"{root}/key"
         if not os.path.exists(key):
             with open(key, "w") as f: f.write("c2FuZHBpcGVyc2FuZHBpcGVy\n")
             os.chmod(key, 0o400)
-        more = ["--replSet", SET, "--keyFile", key] if member else ["--auth"]
-        self.begun = time.time()
-        with open(self.log, "ab") as log:
-            self.p = subprocess.Popen([binary, "--port", str(port), "--dbpath", d, "--dashboard", "off", *more, *args], stdout=log, stderr=log,
-                                      env={**os.environ, **({} if member else {"KALKIDB_ROOT_USERNAME": "admin", "KALKIDB_ROOT_PASSWORD": "s3cret"})})
-        running.append(self.p)
-        self.c = self.client()
-        end = time.time() + 60
-        while True:
-            if self.p.poll() is not None: raise RuntimeError(f"does not start: {self.said()}")
-            try: self.client(username=None, password=None).admin.command("hello"); break
-            except PyMongoError:
-                if time.time() > end: raise
-        self.took = time.time() - self.begun
+        begun = time.time()
+        super().__init__(binary, *(["--replSet", SET, "--keyFile", key] if member else ["--auth"]), *args, port=port, dir=d, start=False,
+                         env={} if member else {"KALKIDB_ROOT_USERNAME": "admin", "KALKIDB_ROOT_PASSWORD": "s3cret"})
+        if not self.start(): raise RuntimeError(f"does not start: {self.last_words()}")
+        self.c = self.client(); self.took = time.time() - begun
     def client(self, **o):
-        return pymongo.MongoClient("127.0.0.1", self.port, directConnection=True, serverSelectionTimeoutMS=2000, **{"username": "admin", "password": "s3cret", **o})
-    def said(self): return open(self.log, errors="replace").read()[-1500:]
+        return super().client(**{"username": "admin", "password": "s3cret", "retryReads": True, "retryWrites": True, "serverSelectionTimeoutMS": 2000, **o})
     def ready(self):
         """A set of one, whose name for itself may be of another port: the data moves about in these tests."""
         me = f"127.0.0.1:{self.port}"
@@ -58,12 +46,12 @@ class Server:
                 self.c.admin.command("replSetReconfig", conf, force=True)
         end = time.time() + 30
         while not self.c.admin.command("hello")["isWritablePrimary"]:
-            if time.time() > end: raise RuntimeError(f"no primary: {self.said()}")
+            if time.time() > end: raise RuntimeError(f"no primary: {self.said()[-1500:]}")
             time.sleep(.05)
         self.c.close(); self.c = self.client()
         return self
     def stop(self, how=signal.SIGTERM):
-        self.c.close(); self.p.send_signal(how); self.p.wait(60)
+        self.c.close(); self.signal(how)
 
 # ---- the data
 FRENCH = {"locale": "fr", "strength": 1}
@@ -217,9 +205,9 @@ def rolling(old, new, port):
         end = time.time() + 30
         while time.time() < end:
             for m in ms:
-                if m.p.poll() is None and m.client().admin.command("hello")["isWritablePrimary"]: return m
+                if m.alive() and m.client().admin.command("hello")["isWritablePrimary"]: return m
             time.sleep(.1)
-        raise RuntimeError("no primary: " + "\n".join(m.said() for m in ms))
+        raise RuntimeError("no primary: " + "\n".join(m.said()[-1500:] for m in ms))
     m = s(); m.c.close(); m.c = m.client(); make(m)
     import threading
     sure, stop, errors = [], threading.Event(), []
@@ -237,7 +225,7 @@ def rolling(old, new, port):
                 x = c.admin.command("replSetGetStatus")["members"]
                 if sorted(y["state"] for y in x) == [1, 2, 2] and max(y["optime"]["ts"].time for y in x) - min(y["optime"]["ts"].time for y in x) < 3: return
             except PyMongoError: pass
-            if time.time() > end: raise RuntimeError("not healthy: " + "\n".join(m.said() for m in ms))
+            if time.time() > end: raise RuntimeError("not healthy: " + "\n".join(m.said()[-1500:] for m in ms))
             time.sleep(.2)
     for binary, name in [(new, "to the new version"), (old, "back to the old one"), (new, "and to the new one again")]:
         primary = s(); order = [i for i in range(3) if ms[i] is not primary] + [ms.index(primary)]

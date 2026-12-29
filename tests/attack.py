@@ -2,9 +2,10 @@
 """Attacks a server the way a hostile client would, and checks that it keeps its secrets, its limits and its other clients.
 usage: attack.py <server binary> <free port> [section]...      sections: rights signin wire slow heavy script crowd leave
        attack.py --other <port> rights                         the same rights on an empty MongoDB started with --auth"""
-import base64, hashlib, hmac, os, random, shutil, socket, struct, subprocess, sys, tempfile, threading, time
+import base64, hashlib, hmac, os, random, resource, socket, struct, sys, threading, time
 import bson, pymongo
 from pymongo.errors import OperationFailure, PyMongoError
+from common.servers import Failed, Server
 
 args = sys.argv[1:]
 other = args and args[0] == "--other"
@@ -18,25 +19,12 @@ def check(ok, what):
         bad += 1
         print("FAILED:", str(what)[:700], flush=True)
 
-class Server:
+class Attacked(Server):
     def __init__(self, *flags, limit=None):
-        self.dir = tempfile.mkdtemp(prefix="attack")
-        pre = (lambda: __import__("resource").setrlimit(__import__("resource").RLIMIT_NOFILE, (limit, limit))) if limit else None
-        self.log = open(self.dir + ".log", "w+")
-        self.p = subprocess.Popen([binary, "--port", str(port), "--dbpath", self.dir, *flags], stdout=self.log, stderr=self.log, preexec_fn=pre)
-        for _ in range(100):
-            try: socket.create_connection(("127.0.0.1", port), 1).close(); break
-            except OSError: time.sleep(.05)
-    def text(self): self.log.flush(); return open(self.dir + ".log", errors="replace").read()
-    def rss(self): return next(int(l.split()[1]) // 1024 for l in open(f"/proc/{self.p.pid}/status") if l.startswith("VmRSS"))
-    def stop(self):
-        check(self.p.poll() is None, f"server died: {self.p.returncode} {self.text()[-600:]}")
-        self.p.terminate()
-        try: check(self.p.wait(30) == 0, "clean stop")
-        except subprocess.TimeoutExpired: check(False, "does not stop"); self.p.kill()
-        t = self.text()
-        check("panicked" not in t, "internal failure: " + "\n".join(l for l in t.splitlines() if "panicked" in l)[:600])
-        shutil.rmtree(self.dir); os.unlink(self.dir + ".log")
+        super().__init__(binary, *flags, port=port, limits={resource.RLIMIT_NOFILE: limit} if limit else None)
+    def end(self):
+        try: self.finish()
+        except Failed as e: check(False, e)
 
 def client(user=None, pw=None, src="admin", **o):
     if user: o.update(username=user, password=pw, authSource=src)
@@ -123,7 +111,7 @@ def rights():
     try: ro2 = client("owner", "pw", "one"); ro2.two.command("createUser", "z", pwd="HUSH-HUSH3", roles=[])
     except OperationFailure as e: check("HUSH" not in str(e), "password in an error")
     check("HUSH" not in str(list(r.one["system.profile"].find())), "password in the profiler"); r.one.command("profile", 0)
-    check("HUSH" not in server.text(), "password in the log")
+    check("HUSH" not in server.log(), "password in the log")
     # what cannot be stored must change nothing
     deep = {}
     for _ in range(170): deep = {"a": deep}
@@ -187,13 +175,13 @@ def signin():
     lat = []
     c = client("root", "right horse")
     while any(x.is_alive() for x in th): t0 = time.time(); c.admin.command("ping"); lat.append(time.time() - t0); time.sleep(.01)
-    [x.join() for x in th]; check(n[0] == 4000, f"guesses refused: {n}"); check(max(lat) < .5, f"others waited {max(lat)} s during guessing"); check(server.text().count("sign-in failed") <= time.time() - t + 12, "log flooded")
+    [x.join() for x in th]; check(n[0] == 4000, f"guesses refused: {n}"); check(max(lat) < .5, f"others waited {max(lat)} s during guessing"); check(server.log().count("sign-in failed") <= time.time() - t + 12, "log flooded")
 
 # ---- the wire ----
 
 def wire():
     client().admin.command("createUser", "root", pwd="pw", roles=["root"])
-    c = client("root", "pw"); base = server.rss()
+    c = client("root", "pw"); base = server.memory()
     def dead(s):
         s.settimeout(5)
         try: return s.recv(1) == b""
@@ -203,7 +191,7 @@ def wire():
     socks = []
     for i in range(200):
         s = raw(); s.sendall(struct.pack("<iiii", 48_000_000, 1, 0, 2013)); socks.append(s)
-    check(all(dead(s) for s in socks), "a stranger's 48 MB message is awaited"); check(server.rss() < base + 30, f"memory {base} to {server.rss()} MB")
+    check(all(dead(s) for s in socks), "a stranger's 48 MB message is awaited"); check(server.memory() < base + 30, f"memory {base} to {server.memory()} MB")
     for n in (0, 1, 15, -1, -2**31, 2**31 - 1): s = raw(); s.sendall(struct.pack("<iiii", n, 1, 0, 2013)); check(dead(s), f"length {n}")
     # slow and half messages
     slow = [raw() for _ in range(300)]
@@ -219,7 +207,7 @@ def wire():
     for i in range(20):
         s = raw(); sock_auth(s, "root", "pw", "admin")
         s.sendall(msg({"find": "big", "$db": "t"}) * 50); lazy.append(s)
-    time.sleep(1); m = server.rss(); check(m < base + 20 * 2 * 16 + 200, f"unread replies pile up: {m} MB"); t = time.time(); c.admin.command("ping"); check(time.time() - t < .3, "unread replies hold others up"); [s.close() for s in lazy]
+    time.sleep(1); m = server.memory(); check(m < base + 20 * 2 * 16 + 200, f"unread replies pile up: {m} MB"); t = time.time(); c.admin.command("ping"); check(time.time() - t < .3, "unread replies hold others up"); [s.close() for s in lazy]
     # connections coming and going while commands run: no reply may reach the wrong client
     stop = time.time() + 6; wrong = []
     def churn(k):
@@ -285,7 +273,7 @@ def script(): heavy(scripts)
 def slow():
     """Clients that do not read their replies must not fill the memory, and it is they who have to go."""
     c = client(); c.t.big.insert_many([{"_id": i, "x": "y" * 1_000_000} for i in range(15)])
-    whole, base = msg({"find": "big", "batchSize": 15, "$db": "t"}), server.rss()
+    whole, base = msg({"find": "big", "batchSize": 15, "$db": "t"}), server.memory()
     def lazy(*m):
         s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536); s.settimeout(10); s.connect(("127.0.0.1", port))
         s.sendall(b"".join(m)); return s
@@ -296,7 +284,7 @@ def slow():
             return True
         except TimeoutError: return False
         except OSError: return True
-    said = lambda: server.text().count("the slowest reader")
+    said = lambda: server.log().count("the slowest reader")
     # twelve keep all that is allowed; then five busy clients need up to 75 MB of it
     idle = [lazy(whole) for _ in range(12)]; time.sleep(1); wrong, reads = [], [0]
     def busy():
@@ -308,10 +296,10 @@ def slow():
         except PyMongoError as e: wrong.append(repr(e)[:200])
     th = [threading.Thread(target=busy) for _ in range(5)]; [t.start() for t in th]; [t.join() for t in th]
     check(not wrong and reads[0] == 200, f"clients that read are closed instead of those that don't: {reads[0]} of 200 reads, {wrong[:2]}")
-    check(server.p.poll() is None and 1 <= said() <= 12, f"{said()} connections closed")
+    check(server.alive() and 1 <= said() <= 12, f"{said()} connections closed")
     # a crowd: the memory stays within the limit, and most of them go
     crowd = [lazy(whole) for _ in range(40)]; time.sleep(2)
-    m = server.rss(); check(m < base + 100 + 120, f"unread replies pile up: {base} to {m} MB")
+    m = server.memory(); check(m < base + 100 + 120, f"unread replies pile up: {base} to {m} MB")
     t = time.time(); c.admin.command("ping"); check(time.time() - t < .3, "unread replies hold others up")
     n = said(); check(n >= 30, f"only {n} of 52 were closed")
     # unread replies are not counted as memory of commands
@@ -359,7 +347,7 @@ def heavy(kinds=None):
             k += 1; t = time.time()
             try: c2.can.x.replace_one({"_id": k % 10}, {"v": k}, upsert=True); assert c2.can.x.find_one({"_id": k % 10})["v"] == k
             except Exception as e: check(False, f"canary: {e!r}"); return
-            lat.append((time.time() - t, now[0])); peak[0] = max(peak[0], server.rss()); time.sleep(.003)
+            lat.append((time.time() - t, now[0])); peak[0] = max(peak[0], server.memory()); time.sleep(.003)
     now = [""]; th = threading.Thread(target=canary); th.start()
     for name, f in A.items():
         now[0] = name; t = time.time()
@@ -378,7 +366,7 @@ def heavy(kinds=None):
             except Exception: pass
     ths = [threading.Thread(target=some) for _ in range(24)]; [x.start() for x in ths]; [x.join() for x in ths]
     stop[0] = True; th.join(); w = sorted(lat, reverse=True)
-    print(f"{'script' if kinds else 'heavy'}: {len(A)} kinds; another client did {len(lat)} writes and reads meanwhile, slowest {w[0][0]*1000:.0f} ms ({w[0][1]}), 99% under {w[len(w)//100][0]*1000:.0f} ms; memory at most {peak[0]} MB, {server.rss()} MB after")
+    print(f"{'script' if kinds else 'heavy'}: {len(A)} kinds; another client did {len(lat)} writes and reads meanwhile, slowest {w[0][0]*1000:.0f} ms ({w[0][1]}), 99% under {w[len(w)//100][0]*1000:.0f} ms; memory at most {peak[0]} MB, {server.memory()} MB after")
     check(w[len(w) // 100][0] < .1 and w[0][0] < 3, "others wait too long"); t = time.time(); busy = lambda: [o for o in c.admin.command("currentOp")["inprog"] if "currentOp" not in str(o.get("command"))]
     while (ops := busy()) and time.time() - t < 15: time.sleep(.2)
     check(not ops, f"still running: {[str(o['command'])[:80] for o in ops]}"); check(d.command("validate", "c")["valid"] and d.command("validate", "one")["valid"] and d.command("validate", "p" if kinds else "k")["valid"], "damaged collections")
@@ -433,10 +421,10 @@ if unknown := [w for w in wanted if w not in S]: sys.exit(f"no such section: {un
 for name, (f, flags, limit) in S.items():
     if wanted and name not in wanted: continue
     before = bad, done; t = time.time()
-    server = None if other else Server(*flags, limit=limit)
+    server = None if other else Attacked(*flags, limit=limit)
     try: f()
     except Exception as e:
         import traceback; check(False, f"{name}: {e!r:.200} " + traceback.format_exc()[-400:])
-    if server: server.stop()
+    if server: server.end()
     print(f"{name}: {done - before[1]} checks, {bad - before[0]} failed, {time.time() - t:.0f} s", flush=True)
 sys.exit(bad > 0)

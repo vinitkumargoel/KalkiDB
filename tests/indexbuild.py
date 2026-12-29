@@ -4,16 +4,14 @@ with the documents, and queries through the index give what reading everything g
 moves from one document to another, and must not when two have it.
 usage: indexbuild.py <server binary> <port> [seconds] [seed]
 Also build the server with --features tiny-segments: then keys are packed in small parts, and some documents count as missing from memory."""
-import atexit, datetime, json, random, shutil, subprocess, sys, tempfile, threading, time
+import datetime, json, random, sys, threading, time
 import pymongo
 from bson import Decimal128, Int64, ObjectId
+from common.servers import Server
 
 binary, port = sys.argv[1], int(sys.argv[2])
 secs, seed = float(sys.argv[3]) if len(sys.argv) > 3 else 60, int(sys.argv[4]) if len(sys.argv) > 4 else 1
-root = tempfile.mkdtemp(prefix="indexbuild")
-server = subprocess.Popen([binary, "--port", str(port), "--dbpath", root, "--dashboard", "off"], stdout=open(root + ".log", "w"), stderr=subprocess.STDOUT)
-atexit.register(lambda: (server.kill(), server.wait(), shutil.rmtree(root, ignore_errors=True)))
-c = pymongo.MongoClient("127.0.0.1", port, serverSelectionTimeoutMS=20000, directConnection=True); c.admin.command("ping")
+server = Server(binary, port=port); c = server.client()
 CI = {"locale": "en", "strength": 2}
 T0 = datetime.datetime(2026, 1, 1)
 # (keys, options, queries that the index can answer)
@@ -66,7 +64,7 @@ def doc(r):
 
 def writer(coll, n, stop, moves, faults):
     r = random.Random(seed * 1000 + n)
-    own = pymongo.MongoClient("127.0.0.1", port, directConnection=True).t[coll]
+    own = server.client().t[coll]
     while not stop.is_set():
         k, i = r.random(), r.randrange(1, max(2, last))
         try:
@@ -114,7 +112,7 @@ while time.time() < end or stats["rounds"] < 3:
     for w in ws: w.start()
     def build(i, m):
         keys, opt, _ = KINDS[i]; name = f"i{i}_{m}"
-        try: pymongo.MongoClient("127.0.0.1", port, directConnection=True).t[coll].create_index(keys, name=name, **opt); made.append(name)
+        try: server.client().t[coll].create_index(keys, name=name, **opt); made.append(name)
         except pymongo.errors.OperationFailure as e:
             codes.append(e.code)
             if e.code not in FINE + (27, 85, 86): faults.append(f"{keys}: {e}"[:300])
@@ -143,6 +141,6 @@ while time.time() < end or stats["rounds"] < 3:
         except pymongo.errors.DuplicateKeyError as e:
             if e.details["keyValue"] != {"u": b["u"]}: sys.exit(f"seed {seed}: the wrong value is named: {e}")
             stats["twins"] += 1
-    if server.poll() is not None: sys.exit(f"seed {seed}: the server ended: " + open(root + ".log").read()[-1500:])
+    if not server.alive(): sys.exit(f"seed {seed}: the server ended: " + server.log()[-1500:])
     d.drop()
 print(json.dumps(stats))
