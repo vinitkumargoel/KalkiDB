@@ -12,6 +12,7 @@ rustls.workspace = true
 aws-lc-rs.workspace = true
 aws-lc-sys.workspace = true
 stringprep.workspace = true
+zstd-safe.workspace = true
 psm = { workspace = true, optional = true }
 
 [profile.dev]
@@ -44,5 +45,7 @@ aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"]
 aws-lc-sys = { version = "0.48", default-features = false, features = ["all-bindings"] }
 # how passwords with letters beyond ASCII have to be written before they are hashed (RFC 4013)
 stringprep = "0.1"
+# compression with zstd: the standard library for it, which is faster than what we had of our own
+zstd-safe = { version = "7", default-features = false, features = ["std"] }
 # commands of an application run on stacks of our own, because its threads may have small ones
 psm = "0.1"
