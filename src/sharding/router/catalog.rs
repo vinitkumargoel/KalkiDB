@@ -10,7 +10,7 @@ use crate::types::bson::*;
 use crate::types::show;
 use super::merge::open;
 use super::send::{R, copy, have_db, pass_on, repeat};
-use super::{LONG, to_config};
+use super::LONG;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 impl<'a> R<'a, '_> {
     pub(super) fn ask_config(&mut self, o: &mut Vec<u8>) -> Res<()> {
         let b = self.cx.body;
-        if let Some(l) = cluster::options(self.cx.name) {
+        if let Some(l) = self.cx.command.options.filter(|_| self.cx.command.is_clusters()) {
             if self.cx.db != "admin" && self.cx.name != "checkMetadataConsistency" {
                 return err(UNAUTHORIZED, format!("{} may only be run against the admin database.", self.cx.name));
             }
@@ -42,7 +42,7 @@ impl<'a> R<'a, '_> {
                 Err(e) => return Err(e),
             }
         };
-        if self.cx.srv.auth && to_config(self.cx.name) {
+        if self.cx.srv.auth && !self.cx.command.is_clusters() {
             guard::learn(self.cx.srv)?;
         }
         // the router has seen what it changed

@@ -2,7 +2,8 @@
 //! the shard know of the collection's place.
 use crate::base::err::*;
 use crate::commands::cmd::Cx;
-use crate::commands::{session, state};
+use crate::commands::state;
+use crate::commands::table::WRITES;
 use crate::language::query::M;
 use crate::sharding::mesh;
 use crate::sharding::route::{Key, Route};
@@ -247,7 +248,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
     let srv = cx.srv;
     let m = srv.cluster();
     let me = m.shard.name(srv)?;
-    let writes = session::writes(cx.name) && (cx.name != "aggregate" || state::puts_out(b));
+    let writes = cx.command.has(WRITES) && (cx.name != "aggregate" || state::puts_out(b));
     let primary = srv.db.log.can_write();
     let txn = get(b, b"autocommit").is_some();
     if !primary && (writes || txn) {

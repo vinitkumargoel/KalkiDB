@@ -1,7 +1,8 @@
 //! Finding the shards that a command is for, and sending it there.
 use crate::base::err::*;
 use crate::base::work;
-use crate::commands::cmd::{Cx, Run1};
+use crate::commands::cmd::Cx;
+use crate::commands::table::Handler;
 use crate::sharding::across;
 use crate::sharding::mesh::{self, Choice, Mesh, Want};
 use crate::sharding::route::Route;
@@ -189,7 +190,7 @@ pub fn command(db: &str, body: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
         body(o);
         o.str("$db", db);
     });
-    let never: Run1 = |cx, _| err(COMMAND_NOT_FOUND, format!("{} cannot run here", cx.name));
+    let never: Handler = |cx, _| err(COMMAND_NOT_FOUND, format!("{} cannot run here", cx.name));
     let (kept, rule) = (options(), collation::current());
     collation::set(None);
     let mut sess = crate::sharding::afar::session();

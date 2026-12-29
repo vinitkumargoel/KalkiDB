@@ -1,7 +1,8 @@
 //! Documents that a write gives a shard key of another shard.
 use crate::base::err::*;
 use crate::base::work;
-use crate::commands::cmd::{Cx, Run1};
+use crate::commands::cmd::Cx;
+use crate::commands::table::Handler;
 use crate::sharding::across;
 use crate::sharding::mesh::{self, Mesh};
 use crate::sharding::shard::put_majority;
@@ -103,7 +104,7 @@ pub(super) fn own_txn(cx: &mut Cx, db: &str, name: &str, coll: &str, s: &[u8], s
         o.end(f);
         o.str("$db", db);
     });
-    let never: Run1 = |cx, _| err(COMMAND_NOT_FOUND, format!("{} cannot run here", cx.name));
+    let never: Handler = |cx, _| err(COMMAND_NOT_FOUND, format!("{} cannot run here", cx.name));
     let mut out = vec![];
     let at = out.begin();
     let arg = iter(&b).next().unwrap();

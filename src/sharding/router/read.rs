@@ -1,6 +1,7 @@
 //! find, count, distinct and aggregate.
 use crate::base::err::*;
-use crate::commands::cmd::{self, Cx, Kind, Run1};
+use crate::commands::cmd::{self, Cx, Kind};
+use crate::commands::table::Handler;
 use crate::engine::exec;
 use crate::language::query::M;
 use crate::pipeline::agg::{self, Env, Stage};
@@ -14,7 +15,7 @@ use super::send::{R, repeat};
 use super::session::moment;
 
 impl<'a> R<'a, '_> {
-    pub(super) fn find(&mut self, local: Run1, o: &mut Vec<u8>) -> Res<()> {
+    pub(super) fn find(&mut self, local: Handler, o: &mut Vec<u8>) -> Res<()> {
         let ns = self.cx.ns()?;
         let b = self.cx.body;
         let r = self.route(&ns)?;
@@ -28,7 +29,7 @@ impl<'a> R<'a, '_> {
             let r = self.route(&ns)?;
             self.collate(b, &r)?;
             let (q, proj) = cmd::find_query(self.cx, b)?;
-            cmd::known("find", b)?;
+            cmd::known(self.cx.command, b)?;
             let to: Vec<String> = match r.sharded() {
                 None => vec![r.seat().into()],
                 Some(t) => t.aim(&q.filter).iter().map(|s| s.to_string()).collect(),
@@ -214,7 +215,7 @@ impl<'a> R<'a, '_> {
         let a = crate::sharding::flow::Flow::open(self.cx.srv, at.db, at.coll, e, &list, stages, &options)?;
         cmd::open_cursor(self.cx, Kind::Agg(Box::new(a)), at.ns(), batch, false, false, o)
     }
-    pub(super) fn aggregate(&mut self, local: Run1, o: &mut Vec<u8>) -> Res<()> {
+    pub(super) fn aggregate(&mut self, local: Handler, o: &mut Vec<u8>) -> Res<()> {
         let b = self.cx.body;
         if opt_bool(b, "explain", false) {
             return self.explain(o);
