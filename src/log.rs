@@ -567,17 +567,18 @@ impl Log {
         })
     }
     /// Cuts the file of a segment to `len` bytes, for writing on from there. If a backup has the file too, this one gets its own.
-    fn own_file(&self, slot: usize, file: File, len: u64) -> io::Result<File> {
+    fn own_file(&self, slot: usize, file: File, len: u64, grows: bool) -> io::Result<File> {
         let m = file.metadata()?;
         let packed = self.packs.is_packed(slot);
-        if sys::DIRECT && m.len() == sys::fit(len) {
+        let shared = names(&file)? > 1;
+        if sys::DIRECT && m.len() == sys::fit(len) && !(grows && shared) && !packed {
             let mut rest = vec![0; (m.len() - len) as usize];
             file.read_exact_at(&mut rest, len)?;
             if rest.iter().all(|&b| b == 0) {
                 return Ok(file); // it has been cut before, or never needed to be
             }
         }
-        if names(&file)? < 2 && !packed {
+        if !shared && !packed {
             if m.len() != len || sys::DIRECT {
                 if sys::DIRECT {
                     self.unmap(slot)?;
@@ -597,6 +598,7 @@ impl Log {
             own.set_len(sys::fit(len))?;
         }
         own.sync_all()?;
+        drop(file); // not every system puts a file in the place of one that is open
         if sys::DIRECT {
             self.unmap(slot)?;
         }
@@ -1716,8 +1718,10 @@ mod tests {
         assert_eq!(names(&f).unwrap(), 1);
         std::fs::hard_link(&one, &two).unwrap();
         assert_eq!(names(&f).unwrap(), 2);
+        [&one, &two].iter().for_each(|p| std::fs::remove_file(p).unwrap());
+        assert_eq!(names(&f).unwrap(), 0); // (Wine still counts them)
+        drop(f); // the directory of an open file can't go on every system
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(names(&f).unwrap(), 0);
     }
     /// On a slow disk zeros go behind the records. They must cover none, and leave a full segment as long as its records are.
     #[test]
@@ -1725,8 +1729,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kalkidb-zeros-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let log = Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| {}, |_| {}).unwrap();
-        if log.uncounted.is_some() {
-            return std::fs::remove_dir_all(&dir).unwrap(); // btrfs, where this is of no use
+        if sys::DIRECT || log.uncounted.is_some() {
+            return std::fs::remove_dir_all(&dir).unwrap(); // no records are written to the file, or it is btrfs, where this is of no use
         }
         for i in 0..200 {
             log.took.store(SPINS, Relaxed);
@@ -1788,6 +1792,9 @@ mod tests {
     /// Compressed segments show the same records: at once, after a start, to who reads while blocks come and go, and after a cut.
     #[test]
     fn compressed_segments_read_the_same() {
+        if sys::DIRECT {
+            return; // the server refuses to compress there
+        }
         let dir = std::env::temp_dir().join(format!("kalkidb-packed-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut n = 0;
@@ -2065,7 +2072,12 @@ mod tests {
                 log.sync();
                 assert_eq!(log.tail.lock().unwrap().seq, 2, "one new segment is enough");
             }
-            assert!(std::fs::read(&seg).unwrap() == s, "it changed the older segment");
+            let mut now = std::fs::read(&seg).unwrap();
+            if sys::DIRECT {
+                assert!(now.len() as u64 == sys::fit(s.len() as u64) && now.drain(s.len()..).all(|b| b == 0)); // whole pages, which end in zeros
+                assert_eq!(now.splice(44..48, [0; 4]).collect::<Vec<_>>(), (s.len() as u32).to_le_bytes()); // so it says where it ends
+            }
+            assert!(now == s, "it changed the older segment");
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }
@@ -2100,6 +2112,10 @@ mod tests {
     /// A backup shares files with the log it was made of. Whichever of the two is rolled back, the other must not notice.
     #[test]
     fn a_rollback_leaves_backups_alone() {
+        // in the middle of the first segment, and at its very end, where nothing has to be cut
+        [3, 7].into_iter().for_each(rolled_back_beside_a_backup);
+    }
+    fn rolled_back_beside_a_backup(kept: usize) {
         let root = std::env::temp_dir().join(format!("kalkidb-shared-{}", std::process::id()));
         let (here, there) = (root.join("data"), root.join("backup"));
         [&here, &there].iter().for_each(|d| std::fs::create_dir_all(d).unwrap());
@@ -2124,15 +2140,15 @@ mod tests {
         assert!(copied < SEG && all > 2 * SEG, "{copied} of {all} bytes were copied");
         log.close();
         drop(log);
-        // the first segment has the third record, and both directories have the segment
+        // the first segment has the record, and both directories have the segment
         for (one, other) in [(&here, &there), (&there, &here)] {
             let before = files(other);
-            let (log, n) = open(one, Some(times[2]));
-            assert_eq!(n, 3);
+            let (log, n) = open(one, Some(times[kept - 1]));
+            assert_eq!(n, kept);
             (0..3).for_each(|_| _ = log.put_op(NOTE, 0, 0, &data, b'n' as u32, &[]).unwrap());
             log.close();
             drop(log);
-            assert_eq!(open(one, None).1, 6);
+            assert_eq!(open(one, None).1, kept + 3);
             assert!(files(other) == before, "a rollback in {} changed {}", one.display(), other.display());
             if other == &there {
                 assert_eq!(open(other, None).1, 20);

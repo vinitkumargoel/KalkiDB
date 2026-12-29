@@ -288,7 +288,7 @@ impl Log {
                         eprintln!("recovery: intact records followed it; they were not on disk when the server stopped, or the file was damaged later. Saved as {}", to.display());
                     }
                 }
-                file = log.own_file(slot, file, pos)?;
+                file = log.own_file(slot, file, pos, false)?;
             }
             if let Some(n) = found.get(&(seq + 1)).filter(|n| !n.3.safe && !only) {
                 // The process ended before it had flushed this segment. What is written from now on is confirmed on its own flush, so
@@ -310,6 +310,7 @@ impl Log {
             let (to, pos) = ((off / SEG) as usize, off % SEG);
             // every segment, oldest first; those from here on lose their records
             let mut all: Vec<(usize, u64)> = before.into_iter().chain(last.map(|x| (x.0, x.1))).chain(found.iter().map(|(seq, x)| (x.0, *seq))).collect();
+            found.clear(); // a name that is taken away is only free again when nobody has the file open
             let rest = all.split_off(all.iter().position(|x| x.0 == to).unwrap());
             for &(slot, _) in &rest {
                 let file = File::open(log.path(slot))?;
@@ -338,7 +339,7 @@ impl Log {
                 log.segs[slot].seq.store(0, Relaxed);
                 log.unmap(slot)?;
             }
-            let file = log.own_file(to, File::options().read(true).write(true).open(log.path(to))?, pos)?;
+            let file = log.own_file(to, File::options().read(true).write(true).open(log.path(to))?, pos, true)?;
             log.segs[to].used.store(pos as u32, Relaxed);
             // those of a group that goes as a whole were counted before its end showed that it has to: so once more, what is left
             let (mut p, mut chain, mut entries, mut seen) = (SHDR, 0, 0, 0);
@@ -365,7 +366,7 @@ impl Log {
             log.newest.store(seq * SLOTS as u64 + *slot as u64, Relaxed);
         }
         // new records go behind its last one
-        let last = last.filter(|_| !only).map(|(slot, seq, pos, file)| Ok::<_, io::Error>((slot, seq, pos, log.own_file(slot, file, pos)?))).transpose()?;
+        let last = last.filter(|_| !only).map(|(slot, seq, pos, file)| Ok::<_, io::Error>((slot, seq, pos, log.own_file(slot, file, pos, true)?))).transpose()?;
         // (what lies behind a cut is no longer there)
         let ends: HashMap<u64, u32> = log.segs.iter().map(|s| (s.seq.load(Relaxed), s.used.load(Relaxed))).filter(|s| s.0 != 0).collect();
         let holds = |p: &Point| met.contains(&(p.seq, p.pos, p.chain)) && ends.get(&p.seq).is_some_and(|e| p.pos <= *e);
