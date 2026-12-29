@@ -299,7 +299,9 @@ impl Db {
         let mut o = lazy::Out::new(File::options().write(true).create(true).truncate(true).mode(0o600).open(&new)?);
         o.raw(&[0; HEAD])?;
         let mut b = vec![];
-        for x in [SOURCE.parse::<u64>().unwrap(), rounding()].iter().chain(hash_key(None)) {
+        // It gets this as the time of its last change, so that it tells of one, too. (Whole seconds, which every file system can keep.)
+        let time = crate::exec::now_ms() as u64 / 1000;
+        for x in [SOURCE.parse::<u64>().unwrap(), rounding(), time].iter().chain(hash_key(None)) {
             b.extend_from_slice(&x.to_le_bytes());
         }
         b.extend_from_slice(&hash_bytes(4, &std::fs::read(self.dir.join("catalog")).or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(vec![]) } else { Err(e) })?).to_le_bytes());
@@ -325,9 +327,6 @@ impl Db {
                 }
             }
         }
-        // It gets this as the time of its last change, so that it tells of one, too. (Whole seconds, which every file system can keep.)
-        let time = crate::exec::now_ms() as u64 / 1000;
-        b.extend_from_slice(&time.to_le_bytes());
         let at = o.put(&b)?;
         o.done(&head(START, &at))?;
         File::options().write(true).open(&new)?.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(time))?;
@@ -342,11 +341,13 @@ impl Db {
 /// Opens the data the way leave() left it. None: something has changed since, or there is no such file.
 pub fn fast(dir: &Path) -> Option<Fast> {
     let (f, b) = open(&dir.join("start"), START)?;
-    let (mut b, time) = b.split_last_chunk::<8>()?;
-    if std::fs::metadata(dir.join("start")).ok()?.modified().ok()? != std::time::UNIX_EPOCH + Duration::from_secs(u64::from_le_bytes(*time)) {
+    let mut b = &b[..];
+    // (another program may have put something else behind that)
+    if long(&mut b)? != SOURCE.parse::<u64>().ok()? || long(&mut b)? != rounding() {
         return None;
     }
-    if long(&mut b)? != SOURCE.parse::<u64>().ok()? || long(&mut b)? != rounding() {
+    let time = std::time::UNIX_EPOCH.checked_add(Duration::from_secs(long(&mut b)?));
+    if std::fs::metadata(dir.join("start")).ok()?.modified().ok() != time {
         return None;
     }
     let key = [long(&mut b)?, long(&mut b)?, long(&mut b)?];

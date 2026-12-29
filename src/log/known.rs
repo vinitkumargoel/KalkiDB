@@ -105,8 +105,8 @@ impl Log {
         log.packs.lenient.store(false, Relaxed);
         log.marks = Mutex::new(k.marks);
         log.go_on(last, &taken, k.newest, Some(k.old))?;
-        // nothing has been read yet
-        log.cold.store(super::memory::COLD, Relaxed);
+        // Nothing has been read yet. But the system may still have it from before, and then nobody needs to look first.
+        log.cold.store(if log.lacks_some(now()) == Some(false) { 0 } else { super::memory::COLD }, Relaxed);
         Ok(Some(log))
     }
     /// Reads some more of the segments that were last checked long ago. Returns where there is damage.
