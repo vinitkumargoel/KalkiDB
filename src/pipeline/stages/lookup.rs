@@ -1,9 +1,9 @@
 //! $lookup: adds to each document those that it finds in another collection.
-use crate::base::{err::*, work};
+use crate::base::{err::*, work::{self, Mem}};
 use crate::engine::{exec::values, join::{Asking, Join}};
-use crate::language::{args::{fields, path, variables}, expr::{self, Ex}, meta, query::{Cmp, M, P, Path, among}};
+use crate::language::{args::{fields, path, variables}, expr::{self, Ex}, meta, query::{Cmp, M, P, Path, among}, rewrite::made};
 use crate::types::bson::*;
-use crate::pipeline::{agg::{Agg, nothing}, docs::each_doc, elsewhere::{self, Given}, env::{Deep, Env}, memo::{Memo, fickle}, parse::{At, In, named, nested}, stage::{Stage, far}, stages::{geonear, told}};
+use crate::pipeline::{agg::{Agg, nothing}, docs::{cut, each_doc}, elsewhere::{self, Given}, env::{Deep, Env}, memo::{MEMO, Memo, fickle}, parse::{At, In, named, nested}, stage::{Stage, far}, stages::{geonear::{self, GeoNear}, told}};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
@@ -19,7 +19,7 @@ pub struct Lookup {
     pub memo: Option<Arc<Mutex<Memo>>>,
 }
 /// Bytes up to which what a $lookup finds for one value is kept for others that ask for it.
-pub(in crate::pipeline) const ANSWER: usize = 64 << 10;
+const ANSWER: usize = 64 << 10;
 /// The values of the localField that a $lookup looks for. Nothing there finds what has nothing or null.
 pub(in crate::pipeline) fn local_values(doc: &[u8], local: &Path) -> Vec<V<'static>> {
     let mut v = vec![];
@@ -34,7 +34,7 @@ pub(in crate::pipeline) fn local_values(doc: &[u8], local: &Path) -> Vec<V<'stat
 }
 impl Lookup {
     /// Does it find the same for every document?
-    pub(in crate::pipeline) fn alone(&self) -> bool {
+    fn alone(&self) -> bool {
         self.far.is_none() && self.lets.is_empty() && self.local.is_none()
     }
     /// Has it no more to do than to look for a value of the document in a field of the others?
@@ -42,7 +42,7 @@ impl Lookup {
         self.far.is_none() && self.lets.is_empty() && self.pipe.is_empty()
     }
     /// What it finds by _id.
-    pub(in crate::pipeline) fn direct(&self, j: &mut Join, doc: &[u8], env: &mut Env) -> Res<Option<Vec<u8>>> {
+    fn direct(&self, j: &mut Join, doc: &[u8], env: &mut Env) -> Res<Option<Vec<u8>>> {
         match (&self.local, &self.foreign) {
             (Some(local), Some(f)) if f.s == "_id" && self.plain() => {
                 let elsewhere = env.elsewhere;
@@ -52,14 +52,14 @@ impl Lookup {
         }
     }
     /// What to keep the answer for this document under, if other documents may ask for the same.
-    pub(in crate::pipeline) fn question(&self, j: &mut Join, doc: &[u8], env: &Env) -> Res<Option<Vec<u8>>> {
+    fn question(&self, j: &mut Join, doc: &[u8], env: &Env) -> Res<Option<Vec<u8>>> {
         match &self.local {
             Some(local) if self.plain() && self.foreign.is_some() => j.question(&Asking { dbname: env.dbname, from: &self.from, doc, local }, env.db, env.run),
             _ => Ok(None),
         }
     }
     /// The pipeline that finds the documents for this one, and under which key to keep them once all are there.
-    pub(in crate::pipeline) fn open(&self, j: &mut Join, doc: &[u8], env: &mut Env) -> Res<(Agg, Option<Vec<u8>>)> {
+    fn open(&self, j: &mut Join, doc: &[u8], env: &mut Env) -> Res<(Agg, Option<Vec<u8>>)> {
         work::spend(200)?;
         if let Some(f) = &self.far {
             return self.open_far(f, doc, env);
@@ -112,7 +112,99 @@ impl Lookup {
         }
         Ok((elsewhere::open(env, &self.from, pipe, &vars, 0)?, key))
     }
-    pub(in crate::pipeline) fn keep(&self, key: Vec<u8>, docs: &[u8]) {
+    /// For an $unwind that follows: gives the document once with each that is found.
+    pub(in crate::pipeline) fn each(&self, j: &mut Join, doc: &[u8], buf: &mut Vec<u8>, mem: &mut Mem, env: &mut Option<Env>, mut sink: impl FnMut(&[u8], &mut Option<Env>) -> Res<bool>) -> Res<bool> {
+        let mut any = false;
+        let small = j.cut(|names, o| cut(doc, names, &self.to, o));
+        let (whole, doc) = (doc, small.as_deref().unwrap_or(doc));
+        let mut one = |d: &[u8], env: &mut Option<Env>| {
+            any = true;
+            buf.clear();
+            set_path(doc, &self.to.segs, Some(&El { t: DOC, key: b"", v: d }), buf);
+            made(buf)?;
+            sink(buf, env)
+        };
+        let direct = self.direct(j, whole, env.as_mut().unwrap())?;
+        let question = if direct.is_some() { None } else { self.question(j, whole, env.as_ref().unwrap())? };
+        let holds = |j: &mut Join, env: &mut Option<Env>| env.as_mut().map_or(Ok(false), |e| j.holds(e.db, e.run));
+        if let Some(all) = direct.as_deref().or_else(|| question.as_ref().and_then(|q| j.answer(q))) {
+            work::spend(8)?;
+            for d in iter(all) {
+                if !one(d.v, env)? {
+                    return Ok(false);
+                }
+            }
+        } else if self.alone() && holds(j, env)? {
+            let all = j.take();
+            for d in iter(all.as_deref().unwrap_or(EMPTY)) {
+                if !one(d.v, env)? {
+                    return Ok(false);
+                }
+            }
+            j.give_back(all);
+        } else if !self.look(j, whole, question, mem, env, one)? {
+            return Ok(false);
+        }
+        if any {
+            return Ok(true);
+        }
+        buf.clear();
+        set_path(doc, &self.to.segs, Some(&El { t: ARRAY, key: b"", v: EMPTY }), buf);
+        sink(buf, env)
+    }
+    /// Gives each document that is found while it looks, and keeps them all if they may be of use again: as the answer to the `question`,
+    /// if there is one.
+    fn look(&self, j: &mut Join, doc: &[u8], mut question: Option<Vec<u8>>, mem: &mut Mem, env: &mut Option<Env>, mut one: impl FnMut(&[u8], &mut Option<Env>) -> Res<bool>) -> Res<bool> {
+        let (mut a, key) = self.open(j, doc, env.as_mut().unwrap())?;
+        let mut told = key.map(|k| (k, vec![]));
+        // for a single document nothing more is held than that needs
+        let mut all = (question.is_some() || self.alone() && j.again()).then(|| (EMPTY[..4].to_vec(), 0));
+        let mut size = 0;
+        loop {
+            // what comes after this stage waits for it, but does not lie in it
+            let deep = Deep::enter()?;
+            let Some(d) = j.watch(env.as_mut().unwrap(), |e| e.run, |_, e| a.next(e, 100))? else { break };
+            drop(deep);
+            size += d.len() + 8;
+            if question.is_some() && size > ANSWER {
+                (all, question) = (None, None);
+            }
+            if !Join::fits(size) {
+                all = None;
+                j.never_keep();
+            }
+            if let Some((v, n)) = &mut all {
+                v.raw(DOC, &idx(*n), d);
+                *n += 1;
+            }
+            told = told.filter(|(_, v)| v.len() + d.len() <= MEMO);
+            if let Some((_, v)) = &mut told {
+                v.extend_from_slice(d);
+                mem.set(v.len())?;
+            }
+            if !one(d, env)? {
+                return Ok(false);
+            }
+            a.took();
+        }
+        j.rest(a.joins());
+        if let Some((mut v, _)) = all {
+            v.end(0);
+            match question {
+                Some(q) => {
+                    let e = env.as_ref().unwrap();
+                    j.learn(q, &v, e.db, e.run)?;
+                }
+                None => j.keep(v),
+            }
+        }
+        mem.set(0)?;
+        if let Some((k, v)) = told {
+            self.keep(k, &v);
+        }
+        Ok(true)
+    }
+    fn keep(&self, key: Vec<u8>, docs: &[u8]) {
         if let Some(m) = self.memo.as_ref().filter(|_| !work::varied()) {
             m.lock().unwrap().keep(key, docs);
         }
@@ -188,7 +280,7 @@ pub(in crate::pipeline) fn lookup(e: &El, at: &At) -> Res<Stage> {
     // it is worked out for each document, so an error in a constant part shows only then
     let inner = |p| expr::giving(lets.iter().map(|l| &l.0[..]), || expr::ignored(|| nested(NAME, &p, from, at, In::Lookup)));
     let (mut pipe, asked) = given.map_or(Ok((vec![], 0)), |p| meta::asking(|| inner(p)))?;
-    if local.is_some() && matches!(pipe.first(), Some(Stage::GeoNear(_))) {
+    if local.is_some() && pipe.first().is_some_and(|s| s.step::<GeoNear>().is_some()) {
         return err(40603, geonear::LATE); // the match on foreignField goes before it
     }
     told::place(&mut pipe, asked);

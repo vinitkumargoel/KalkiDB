@@ -2,7 +2,8 @@
 //! $merge.
 use crate::base::hash::ByHash;
 use crate::sharding::afar::elsewhere;
-use crate::pipeline::{agg::Agg, docs::{self, made}, elsewhere::listed, env::Env, parse::{self, At}, stage::{Sink, Stage, Step, bind}};
+use crate::language::rewrite::made;
+use crate::pipeline::{agg::Agg, docs, elsewhere::listed, env::Env, parse::{self, At}, stage::{Sink, Stage, Step, bind}};
 use crate::types::bson::*;
 use crate::commands::check;
 use crate::types::collation;
@@ -343,7 +344,7 @@ pub fn open(cx: &mut Cx, body: &[u8], from: &El, dry: bool) -> Res<Job> {
     stages.extend(shown(&map.0, &reduce.0, finalize.as_ref().map(|f| &f.0[..])));
     let store = |scope: &[u8]| (!inline).then(|| store(&to, &reduce.0, finalize.as_ref().map(|f| &f.0[..]), scope));
     let (last, plain) = (store(&scope), store(EMPTY));
-    run.push(Stage::Step(Box::new(Reduce { map, reduce, finalize, scope, find: Default::default(), groups: vec![], size: 0 })));
+    run.push(Stage::of(Reduce { map, reduce, finalize, scope, find: Default::default(), groups: vec![], size: 0 }));
     if let Some(l) = last {
         let end = parse(std::slice::from_ref(&l)).map_err(|e| if e.code == INVALID_NAMESPACE { e } else { e.inside(INTERNAL) })?;
         run.extend(end.into_iter().filter(|_| !dry));

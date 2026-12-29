@@ -9,7 +9,6 @@ use crate::language::project::Proj;
 use crate::language::query;
 use crate::commands::rights::{self, On};
 use crate::storage::store::{Catalog, Role, User, put_roles};
-use crate::language::update::Update;
 use std::sync::atomic::Ordering::*;
 
 type Name = (String, String);
@@ -939,7 +938,7 @@ fn write_to(cx: &mut Cx, roles: bool, o: &mut Vec<u8>) -> Res<()> {
                 for s in cx.docs("updates")?.0 {
                     let f = cx.filter(get(s, b"q"))?;
                     let Some(u) = get(s, b"u") else { return crate::base::err::missing("update.updates.u") };
-                    let u = Update::parse(&u, get(s, b"arrayFilters"))?;
+                    let u = crate::pipeline::update::read(&u, get(s, b"arrayFilters"))?;
                     let most = if opt_bool(s, "multi", false) { usize::MAX } else { 1 };
                     // there is no building a user or a role out of a query, and saying nothing would look like success
                     if opt_bool(s, "upsert", false) && !all.iter().any(|d| f.matches(d)) {

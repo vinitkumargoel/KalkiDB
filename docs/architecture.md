@@ -42,6 +42,8 @@ What a pipeline needs from above comes to it in three such traits, all in `src/p
 | `elsewhere::Elsewhere` | where a collection is, how to read it, and how to write to it, if it may be on other servers | `sharding/afar.rs` |
 | `feed::Feed` | the documents of a pipeline that does not begin with a collection of this server: change streams, the oplog, the answers of shards | `commands/follow.rs`, `sharding/flow.rs`, `sharding/router.rs` |
 
+A stage is the trait `stage::Step`, in a file of its own under `src/pipeline/stages`. It says what it takes, what it gives, and what the optimizer, the rights and the router have to know of it, so a new stage changes that file and the table of names in `parse.rs`. Only the stages that the optimizer rewrites and that run for every document of most pipelines are kinds of the enum `stage::Stage` (`$match`, `$project`, `$group`, `$sort`, `$limit`, `$skip`, `$count`, `$unwind`, `$replaceRoot`, `$lookup`, `$facet`), which keeps a call through a trait object for each document out of the fast path. What an update with a pipeline shares with the stages is below both, in `language/rewrite.rs`.
+
 `cargo test` reads the source and fails when a module uses a higher layer. The uses that were there when the folders were made stand in
 `src/layers/exceptions.txt`. That list only gets shorter: the test also fails when a line in it is not needed any more.
 

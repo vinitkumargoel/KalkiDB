@@ -1,8 +1,8 @@
-//! $group: how its argument is read.
-use crate::base::err::*;
-use crate::language::{acc_parse::accs, expr, project::{USE, names}};
+//! $group: how its argument is read, and what it gives.
+use crate::base::{err::*, work::{self, Mem}};
+use crate::language::{acc::AccDef, acc_parse::accs, expr, project::{USE, names}, rewrite::made};
 use crate::types::bson::*;
-use crate::pipeline::{groups::Key, stage::Stage};
+use crate::pipeline::{env::Env, groups::{Groups, Key}, stage::{Sink, Stage}};
 
 pub(in crate::pipeline) fn group(e: &El) -> Res<Stage> {
     if e.t != DOC {
@@ -52,4 +52,25 @@ pub(in crate::pipeline) fn check_key(e: &El, k: Key) -> Res<Key> {
         names(name)?;
     }
     Ok(k)
+}
+/// Gives a document for each group.
+pub(in crate::pipeline) fn give(accs: &[AccDef], groups: Groups, buf: &mut Vec<u8>, mem: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<()> {
+    groups.give(accs, mem, env, &mut |list, env| {
+        for mut g in list {
+            buf.clear();
+            let d = buf.begin();
+            buf.raw(g.id.t, b"_id", &g.id.b);
+            for (a, s) in accs.iter().zip(&mut g.st) {
+                let v = a.finish(s)?;
+                buf.raw(v.t, a.name.as_bytes(), &v.b);
+                work::room(buf.len())?;
+            }
+            buf.end(d);
+            made(buf)?;
+            if !sink(buf, env)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })
 }

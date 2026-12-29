@@ -22,6 +22,7 @@ pub mod ops;
 pub mod pattern;
 pub mod project;
 pub mod query;
+pub mod rewrite;
 pub mod schema;
 pub mod sets;
 pub mod slots;

@@ -542,7 +542,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             }
             let Some(u) = get(s, at.u) else { return err(IDL_FAILED_TO_PARSE, format!("BSON field '{}.{}' is missing but a required field", at.name, String::from_utf8_lossy(at.u))) };
             let own: Vec<_> = get(s, at.c).iter().flat_map(|c| c.items()).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect();
-            let mut u = expr::giving(own.iter().map(|n| &n[..]), || Update::parse(&u, get(s, b"arrayFilters")))?;
+            let mut u = expr::giving(own.iter().map(|n| &n[..]), || crate::pipeline::update::read(&u, get(s, b"arrayFilters")))?;
             kind = (matches!(u, Update::Pipe(_)), get(s, b"arrayFilters").is_some());
             if let Update::Replace(_, stamp) = &mut u {
                 *stamp = !opt_bool(cx.body, "bypassEmptyTsReplacement", false);
@@ -825,7 +825,7 @@ pub fn explained(cx: &Cx, name: &str, all: &[Vec<u8>]) -> Res<()> {
     if name == "update" {
         let u = get(s, b"u").unwrap_or(El::MISSING);
         cx.vars(cx.body)?;
-        let u = Update::parse(&u, get(s, b"arrayFilters"))?;
+        let u = crate::pipeline::update::read(&u, get(s, b"arrayFilters"))?;
         if opt_bool(s, "multi", false) && matches!(u, Update::Replace(..)) {
             return err(PARSE, "multi update is not supported for replacement-style update");
         }
@@ -841,7 +841,7 @@ pub fn modification(cx: &Cx, b: &[u8]) -> Res<Option<Update>> {
         Some(u) if u.t == ARRAY && get(b, b"arrayFilters").is_some() => return err(PARSE, "Cannot specify 'arrayFilters' and a pipeline update"),
         Some(u) => {
             let vars = cx.vars(b)?;
-            let mut u = Update::parse(&u, get(b, b"arrayFilters"))?;
+            let mut u = crate::pipeline::update::read(&u, get(b, b"arrayFilters"))?;
             status::note_update(cx.name, matches!(u, Update::Pipe(_)), get(b, b"arrayFilters").is_some());
             if let Update::Replace(_, stamp) = &mut u {
                 *stamp = !opt_bool(b, "bypassEmptyTsReplacement", false);

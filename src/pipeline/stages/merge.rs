@@ -1,9 +1,9 @@
 //! $merge: puts the documents into a collection, each joined with the one there that has the same values in some fields.
-use crate::pipeline::{docs::{self, fits}, elsewhere::{self, Elsewhere}, env::Env, parse::{At, named}, stage::{self, Need, Sink, Stage, Step}, stages::out::check_target, update};
+use crate::pipeline::{docs::{self, fits}, elsewhere::{self, Elsewhere}, env::Env, parse::{At, named}, stage::{Need, Sink, Step}, stages::out::check_target, update};
 use crate::types::{bson::*, collation::{self, Rule}};
 use crate::storage::{admit::{fit, ready}, index::Index, log::Log, oplog, options::Options, store::{Coll, Data, valid_db}};
 use crate::base::{err::*, work::{self, Mem}};
-use crate::language::{args::{choice, fields, path, variables}, expr::{self, Ex}, query::{M, Path}, update::Update};
+use crate::language::{args::{choice, fields, path, variables}, expr::{self, Ex}, query::{M, Path}, rewrite::Rewrite, update::Update};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Acquire;
 
@@ -55,7 +55,7 @@ struct Rules {
 }
 pub struct Merge {
     r: Rules,
-    pipe: Option<Vec<Stage>>,
+    pipe: Option<Vec<Rewrite>>,
     /// Documents to write, each followed by the values of its variables if there are any.
     batch: Vec<u8>,
     n: usize,
@@ -84,8 +84,8 @@ impl Merge {
         }
         if let (Matched::Pipe(raw), None) = (&self.r.matched, &self.pipe) {
             let names = ["new"].into_iter().chain(self.r.lets.iter().map(|l| &l.0[..])).chain(self.r.vars.iter().map(|v| &v.0[..]));
-            let mut p = expr::giving(names, || update::parse_update(&El { t: ARRAY, key: b"", v: raw }))?;
-            stage::bind(&mut p, &self.r.vars);
+            let mut p = expr::giving(names, || update::rewrites(&El { t: ARRAY, key: b"", v: raw }))?;
+            p.iter_mut().for_each(|r| r.bind(&self.r.vars));
             self.pipe = Some(p);
         }
         if let Some(e) = env.writer() {
@@ -433,7 +433,7 @@ impl Rules {
     }
     /// Writes one document. False: there was none to match it, which only matters when that is refused.
     #[allow(clippy::too_many_arguments)]
-    fn put(&self, env: &mut Env, c: &Coll, d: &mut Data, which: Option<usize>, pipe: Option<&[Stage]>, doc: &[u8], vars: Option<&[u8]>) -> Res<bool> {
+    fn put(&self, env: &mut Env, c: &Coll, d: &mut Data, which: Option<usize>, pipe: Option<&[Rewrite]>, doc: &[u8], vars: Option<&[u8]>) -> Res<bool> {
         let log = &env.db.log;
         env.run.stored.get_or_insert(0);
         if let Matched::Pipe(p) = &self.matched {
@@ -476,7 +476,7 @@ impl Rules {
                 let mut p = p.unwrap_or_default().to_vec();
                 let mut all = vec![("new".to_string(), V::new(DOC, doc))];
                 all.extend(self.lets.iter().map(|(n, _)| (n.clone(), vars.and_then(|d| get(d, n.as_bytes())).map_or(V::new(MISSING, b""), |e| V::new(e.t, e.v)))));
-                stage::bind(&mut p, &all);
+                p.iter_mut().for_each(|r| r.bind(&all));
                 Update::Pipe(p)
             }
         };
@@ -541,7 +541,7 @@ fn when_matched(e: &El) -> Res<Matched> {
             "keepExisting" => Matched::Keep,
             _ => Matched::Fail,
         }),
-        ARRAY => match update::parse_update(e) {
+        ARRAY => match update::rewrites(e) {
             Err(x) if matches!(x.code, 40323 | 40324) || x.msg.starts_with("Each element of the 'pipeline'") => Err(x), // no pipeline at all
             _ => Ok(Matched::Pipe(e.v.to_vec())),
         },

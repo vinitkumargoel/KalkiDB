@@ -35,8 +35,6 @@ language::meta -> engine::exec
 language::meta -> storage::index
 language::query -> engine::search
 language::query -> sharding::shard
-language::update -> pipeline::stage
-language::update -> pipeline::update
 language::update -> storage::log
 
 ## storage

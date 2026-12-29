@@ -1,9 +1,9 @@
 //! The $geoNear stage: documents by distance from a point, with the distance written into each. The query engine finds and
 //! orders them, as it does for $near; this stage reads the options and adds the fields.
-use crate::pipeline::stage::Stage;
+use crate::pipeline::{env::Env, stage::{Sink, Stage, Step}};
 use crate::types::bson::*;
-use crate::base::err::*;
-use crate::language::{expr::{self, Ex}, geo::Near, meta, query::{self, M, Path}};
+use crate::base::{err::*, work::Mem};
+use crate::language::{expr::{self, Ex}, geo::Near, meta, query::{self, M, Path}, rewrite::made};
 use crate::storage::{options::Series, store::Data};
 use crate::engine::plan;
 
@@ -20,7 +20,7 @@ pub struct GeoNear {
     spherical: bool,
     /// Does a later stage ask for the distance with `$meta`?
     pub tell: bool,
-    /// What `open` made of it.
+    /// What `look_for` made of it.
     found: Option<Near>,
 }
 /// An expression that needs no document.
@@ -108,7 +108,7 @@ impl GeoNear {
         Ok(g)
     }
     /// Works out what to look for, once variables have their values, and in which field.
-    pub fn open(&mut self, d: Option<&Data>, series: Option<&Series>, ns: &str) -> Res<M> {
+    pub(in crate::pipeline) fn look_for(&mut self, d: Option<&Data>, series: Option<&Series>, ns: &str) -> Res<M> {
         let Some(d) = d else { return err(NS_NOT_FOUND, format!("$geoNear needs a collection to run, but {ns} does not exist")) };
         let mut n = centre(&self.near.run(EMPTY)?, self.spherical)?;
         if let Some(x) = &self.min {
@@ -134,12 +134,8 @@ impl GeoNear {
         self.found = Some(n.clone());
         Ok(M::And(vec![M::Near(Box::new(n)), self.query.clone()]))
     }
-    pub fn bind(&mut self, vars: &[(String, V<'static>)]) {
-        [Some(&mut self.near), self.min.as_mut(), self.max.as_mut()].into_iter().flatten().for_each(|x| x.bind(vars));
-        self.query.bind(vars);
-    }
     /// Runs the later stages with what `$meta` has for a document.
-    pub fn telling<T>(&self, doc: &[u8], f: impl FnOnce() -> T) -> T {
+    fn telling<T>(&self, doc: &[u8], f: impl FnOnce() -> T) -> T {
         if !self.tell {
             return f();
         }
@@ -153,10 +149,10 @@ impl GeoNear {
         };
         meta::also(more, f)
     }
-    /// Copies a document into o with the distance and the place it was measured to.
-    pub fn write(&self, doc: &[u8], o: &mut Vec<u8>) {
+    /// The document with the distance and the place it was measured to.
+    fn written(&self, doc: &[u8]) -> Vec<u8> {
         let hit = self.found.as_ref().and_then(|n| n.closest(doc));
-        let Some((d, shape)) = hit else { return o.extend_from_slice(doc) };
+        let Some((d, shape)) = hit else { return doc.to_vec() };
         let d = V::f64(d * self.times);
         let mut last = doc.to_vec();
         for (p, v) in [(&self.distance, d.el()), (&self.shape, shape)] {
@@ -166,14 +162,28 @@ impl GeoNear {
                 last = o;
             }
         }
-        o.extend_from_slice(&last);
+        last
+    }
+}
+impl Step for GeoNear {
+    fn copy(&self) -> Box<dyn Step> {
+        Box::new(self.clone())
+    }
+    fn bind(&mut self, vars: &[(String, V<'static>)]) {
+        [Some(&mut self.near), self.min.as_mut(), self.max.as_mut()].into_iter().flatten().for_each(|x| x.bind(vars));
+        self.query.bind(vars);
+    }
+    fn each(&mut self, doc: &[u8], _: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<bool> {
+        let o = self.written(doc);
+        made(&o)?;
+        self.telling(doc, || sink(&o, env))
     }
 }
 pub const LATE: &str = "$geoNear was not the first stage in the pipeline after optimization. Is optimization disabled or inhibited?";
 /// $geoNear can only come first.
 pub fn placed(v: &[Stage]) -> Res<()> {
     let first = v.iter().position(|s| !matches!(s, Stage::Match(m) if m.empty()));
-    if v.iter().enumerate().any(|(i, s)| matches!(s, Stage::GeoNear(_)) && Some(i) != first) {
+    if v.iter().enumerate().any(|(i, s)| s.step::<GeoNear>().is_some() && Some(i) != first) {
         return err(40603, LATE);
     }
     Ok(())

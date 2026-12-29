@@ -1,7 +1,7 @@
 //! $bucketAuto: as many groups of about the same size as asked for, by the order of a value.
 use crate::types::{bson::{*, key_str}, round::Rounder, show};
-use crate::language::{acc::AccDef, acc_parse::{fixed, plain_accs}, args::computed, expr::{self, Ctx, Ex}, meta};
-use crate::pipeline::{docs::made, env::Env, stage::{Sink, Step}};
+use crate::language::{acc::AccDef, acc_parse::{fixed, plain_accs}, args::computed, expr::{self, Ctx, Ex}, meta, rewrite::made};
+use crate::pipeline::{env::Env, stage::{Sink, Step}};
 use crate::base::{err::*, heap, work::{self, Mem}};
 
 #[derive(Clone)]

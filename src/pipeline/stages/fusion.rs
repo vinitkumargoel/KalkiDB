@@ -95,7 +95,7 @@ pub fn score(e: &El) -> Res<Stage> {
     let detail = get(e.v, b"scoreDetails").is_some_and(|x| x.truthy()).then(|| text(&of));
     let of = expr::parse(&of)?;
     meta::set_known(meta::SCORE | if detail.is_some() { meta::DETAILS } else { 0 });
-    Ok(Stage::Step(Box::new(Score { of, scale, weight, detail, held: vec![], raw: vec![] })))
+    Ok(Stage::of(Score { of, scale, weight, detail, held: vec![], raw: vec![] }))
 }
 impl Score {
     fn known(&self, raw: f64, scaled: f64) -> Vec<u8> {
@@ -210,7 +210,7 @@ pub fn parse(name: &str, e: &El, at: &At) -> Res<Stage> {
     let detail = get(e.v, b"scoreDetails").is_some_and(|x| x.truthy());
     meta::set_known(meta::SCORE | if detail { meta::DETAILS } else { 0 });
     let custom = custom.map(|e| text(&e.el()));
-    Ok(Stage::Step(Box::new(Fusion { rank, coll: at.coll.unwrap_or("").into(), inputs, scale, combine, custom, detail, fed: Some(vec![]) })))
+    Ok(Stage::of(Fusion { rank, coll: at.coll.unwrap_or("").into(), inputs, scale, combine, custom, detail, fed: Some(vec![]) }))
 }
 fn inputs(name: &str, d: &[u8], at: &At) -> Res<Vec<Input>> {
     let mut all = vec![];

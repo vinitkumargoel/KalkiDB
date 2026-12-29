@@ -2073,7 +2073,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     told::place(&mut stages, told(body));
     let ns = at.ns();
     let mut read = vec![];
-    if stages.iter().any(|s| matches!(s, Stage::Lookup(_) | Stage::Union(..) | Stage::Facet(_) | Stage::Step(_))) && !crate::sharding::router::on() {
+    if stages.iter().any(|s| matches!(s, Stage::Lookup(_) | Stage::Facet(_) | Stage::Step(_))) && !crate::sharding::router::on() {
         parse::rights(&stages, &at, &mut read);
     }
     for (db, c, _) in read.iter().filter(|r| r.2 == "find" && Some(&r.1[..]) != from) {

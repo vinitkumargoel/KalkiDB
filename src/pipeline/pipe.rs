@@ -1,9 +1,9 @@
 //! Pushes documents through the stages, one at a time.
-use crate::base::{chance, err::*, runs::{self, Items, Runs}, work::{self, Mem}};
+use crate::base::{err::*, work::{self, Mem}};
 use crate::engine::join::Join;
-use crate::language::{acc::AccDef, expr::{Ctx, Ex}, meta, project::Proj, query::M};
+use crate::language::{acc::AccDef, expr::{Ctx, Ex}, meta, project::Proj, query::M, rewrite::{self, made}};
 use crate::types::bson::*;
-use crate::pipeline::{agg::{Agg, nothing}, docs::{cut, each_doc, fits, held, made, order_key, under}, env::{Deep, Env}, groups::{Groups, Key}, held::Fast, memo::MEMO, part::{Listed, Part}, reads::few, stage::{Sink, Stage}, stages::lookup::ANSWER, stages::root::not_root, stages::split::split, stages::window::windows};
+use crate::pipeline::{docs::{cut, fits}, env::Env, groups::{Groups, Key}, held::Fast, part::{Listed, Part}, reads::few, stage::{Sink, Stage}, stages::{facet, group, sort::Sorting, unwind::{Few, Unwind}}};
 
 pub(super) enum Work {
     None,
@@ -11,19 +11,11 @@ pub(super) enum Work {
     Groups(Groups),
     /// What a $group or $count in another thread has of the documents.
     Part(Box<Part>, Listed),
-    /// Sort: `top` to keep, 0 for all, and what was sorted before and is on disk now.
-    Sort {
-        v: Items,
-        n: u64,
-        top: usize,
-        runs: Option<Runs>,
-    },
-    Docs(Vec<Vec<u8>>, u64),
+    Sort(Sorting),
     Facet(Vec<Pipe>),
     /// $lookup: what it need not look for again.
     Join(Box<Join>),
-    /// $unwind: the only fields later stages read, and room for a document with just those.
-    Few(Vec<String>, Vec<u8>),
+    Few(Few),
 }
 pub(super) struct Op {
     pub(super) s: Stage,
@@ -75,15 +67,11 @@ impl Pipe {
                 Stage::Limit(n) | Stage::Skip(n) => Work::Left(*n),
                 Stage::Count(_) => Work::Left(0),
                 Stage::Group(..) => Work::Groups(Groups::new()),
-                Stage::Sort(_) => Work::Sort { v: Items::default(), n: 0, top: most(it.as_slice()), runs: None },
-                Stage::Window { .. } | Stage::Sample(_) => Work::Docs(vec![], 0),
+                Stage::Sort(_) => Work::Sort(Sorting::new(most(it.as_slice()))),
                 Stage::Lookup(_) => Work::Join(Box::new(Join::giving(few(it.as_slice())))),
                 Stage::Facet(f) => Work::Facet(f.iter().map(|x| Pipe::new(x.1.clone())).collect()),
-                Stage::Unwind { .. } => match few(it.as_slice()) {
-                    // without the other fields there is less to copy for each item
-                    Some(v) => Work::Few(v, vec![]),
-                    None => Work::None,
-                },
+                // without the other fields there is less to copy for each item
+                Stage::Unwind(_) => few(it.as_slice()).map_or(Work::None, |v| Work::Few(Few::new(v))),
                 _ => Work::None,
             };
             let next = if matches!(s, Stage::Project(_)) { None } else { Fast::new(it.as_slice()) };
@@ -98,7 +86,7 @@ impl Pipe {
             match (&o.s, &mut o.w) {
                 // a single group would have to be read back whole
                 (Stage::Group(Key::Ex(Ex::Const(_)), _), _) => {}
-                (_, Work::Sort { .. } | Work::Groups(_)) => o.mem.share(),
+                (_, Work::Sort(_) | Work::Groups(_)) => o.mem.share(),
                 (_, Work::Facet(p)) => p.iter_mut().for_each(Pipe::may_spill),
                 _ => {}
             }
@@ -167,37 +155,13 @@ pub(super) fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<E
             let hit = if m.has_expr() { m.check(doc)? } else { m.matches(doc) };
             if hit { feed(rest, doc, out, env) } else { Ok(true) }
         }
-        (Stage::Split(skip), _) => {
-            if doc.len() <= MAX_DOC {
-                if *skip > 0 {
-                    return err(CHANGE_STREAM_FATAL_ERROR, "Attempted to resume from a split event fragment, but the event in the resumed stream was not large enough to be split");
-                }
-                return feed(rest, doc, out, env);
-            }
-            for part in split(doc, std::mem::take(skip))? {
-                if !feed(rest, &part, out, env)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
         (Stage::Project(p), _) => {
             buf.clear();
             let new = p.changes(doc, &M::True, buf)?;
             feed(rest, if new { buf } else { doc }, out, env)
         }
-        (Stage::GeoNear(g), _) => {
-            buf.clear();
-            g.write(doc, buf);
-            made(buf)?;
-            g.telling(doc, || feed(rest, buf, out, env))
-        }
         (Stage::Root(e, what), _) => {
-            let v = e.eval(&Ctx::new(doc))?;
-            if v.t != DOC {
-                return not_root(&v, what, e, doc);
-            }
-            made(&v.b)?;
+            let v = rewrite::evaluated(e, what, doc)?;
             meta::anew(|| feed(rest, &v.b, out, env))
         }
         (Stage::Skip(_), Work::Left(left)) => {
@@ -220,177 +184,21 @@ pub(super) fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<E
             Ok(true)
         }
         (Stage::Group(key, accs), Work::Groups(g)) => {
-            let c = Ctx::new(doc);
-            // a constant puts every document in the first group
-            let id = if g.list.is_empty() || !matches!(key, Key::Ex(Ex::Const(_))) { Some(key.of(&c)?) } else { None };
-            mem.grow(g.add(id, accs, &c, doc)?)?;
+            g.take(key, accs, doc, mem)?;
             out.full |= settle(g, mem, env)?;
             Ok(true)
         }
-        (Stage::Group(key, accs), Work::Part(p, all)) => {
-            let c = Ctx::new(doc);
-            let id = if p.begun() && matches!(key, Key::Ex(Ex::Const(_))) { None } else { Some(key.of(&c)?) };
-            p.add(id, accs, all, |k| accs[k].arg.eval(&c))?;
-            Ok(true)
-        }
+        (Stage::Group(key, accs), Work::Part(p, all)) => p.take(key, accs, all, doc),
         (Stage::Count(_), Work::Part(p, _)) => {
             p.count += 1;
             Ok(true)
         }
-        (Stage::Sort(spec), Work::Sort { v, n, top, runs }) => {
-            let mut k = vec![];
-            order_key(doc, spec, &mut k)?;
-            *n += 1;
-            let had = v.size();
-            v.push(&k, *n, doc, meta::keep);
-            mem.grow((v.size() - had) as isize)?;
-            if *top > 0 && v.len() >= top.saturating_mul(2).saturating_add(64) {
-                v.keep(*top);
-                mem.set(v.size())?;
-            }
-            if mem.full(runs::share())
-                && let Some(e) = env
-            {
-                e.run.heavy()?;
-                v.spill(runs, &e.db.log)?;
-                mem.set(0)?;
-            }
-            Ok(true)
-        }
-        (Stage::Unwind { path, index, keep }, w) => {
-            let doc = match w {
-                Work::Few(names, small) => {
-                    small.clear();
-                    cut(doc, names, path, small);
-                    &small[..]
-                }
-                _ => doc,
-            };
-            let v = under(doc, &path.segs);
-            // the document with the item in place of the array, or without the field, or as it was
-            let mut give = |x: Option<Option<&El>>, i: Option<i64>| {
-                let mut one = |d: &[u8]| {
-                    work::spend(d.len() / 64)?;
-                    feed(rest, d, out, env)
-                };
-                buf.clear();
-                match x {
-                    Some(x) => set_path(doc, &path.segs, x, buf),
-                    None if index.is_none() => return one(doc),
-                    None => buf.extend_from_slice(doc),
-                }
-                if let Some(p) = index {
-                    let mut b = Vec::with_capacity(buf.len() + 16);
-                    set_path(buf, &p.segs, Some(&i.map_or(V::null(), V::i64).el()), &mut b);
-                    *buf = b;
-                    made(buf)?;
-                }
-                one(buf)
-            };
-            match v {
-                Some(a) if a.t == ARRAY && !is_empty(a.v) => {
-                    for (i, x) in iter(a.v).enumerate() {
-                        if !give(Some(Some(&x)), Some(i as i64))? {
-                            return Ok(false);
-                        }
-                    }
-                    Ok(true)
-                }
-                Some(a) if a.t == ARRAY && *keep => give(Some(None), None),
-                Some(a) if a.t != ARRAY && !a.is_nullish() || *keep => give(None, None),
-                None if *keep => give(None, None),
-                _ => Ok(true),
-            }
-        }
+        (Stage::Sort(by), Work::Sort(s)) => s.take(by, doc, mem, env),
+        (Stage::Unwind(u), w) => u.each(if let Work::Few(few) = w { Some(few) } else { None }, doc, buf, |d| feed(rest, d, out, env)),
         (Stage::Step(s), _) => s.each(doc, mem, &mut |d, env| feed(rest, d, out, env), env),
-        (Stage::Lookup(l), Work::Join(j)) if matches!(rest.first(), Some(Op { s: Stage::Unwind { path, index: None, .. }, .. }) if *path == l.to) => {
+        (Stage::Lookup(l), Work::Join(j)) if matches!(rest.first(), Some(Op { s: Stage::Unwind(Unwind { path, index: None, .. }), .. }) if *path == l.to) => {
             // one after another, for the array would only be taken apart again
-            let mut any = false;
-            let small = j.cut(|names, o| cut(doc, names, &l.to, o));
-            let (whole, doc) = (doc, small.as_deref().unwrap_or(doc));
-            let mut one = |d: &[u8], env: &mut Option<Env>| {
-                any = true;
-                buf.clear();
-                set_path(doc, &l.to.segs, Some(&El { t: DOC, key: b"", v: d }), buf);
-                made(buf)?;
-                feed(rest, buf, out, env)
-            };
-            let holds = |j: &mut Join, env: &Option<Env>| {
-                let e = env.as_ref().unwrap();
-                j.holds(e.db, e.run)
-            };
-            let direct = l.direct(j, whole, env.as_mut().unwrap())?;
-            let mut question = if direct.is_some() { None } else { l.question(j, whole, env.as_ref().unwrap())? };
-            if let Some(all) = direct.as_deref().or_else(|| question.as_ref().and_then(|q| j.answer(q))) {
-                work::spend(8)?;
-                for d in iter(all) {
-                    if !one(d.v, env)? {
-                        return Ok(false);
-                    }
-                }
-            } else if l.alone() && holds(j, env)? {
-                let all = j.take();
-                for d in iter(all.as_deref().unwrap_or(EMPTY)) {
-                    if !one(d.v, env)? {
-                        return Ok(false);
-                    }
-                }
-                j.give_back(all);
-            } else {
-                let (mut a, key) = l.open(j, whole, env.as_mut().unwrap())?;
-                let mut told = key.map(|k| (k, vec![]));
-                // for a single document nothing more is held than that needs
-                let mut all = (question.is_some() || l.alone() && j.again()).then(|| (EMPTY[..4].to_vec(), 0));
-                let mut size = 0;
-                loop {
-                    // what comes after this stage waits for it, but does not lie in it
-                    let deep = Deep::enter()?;
-                    let Some(d) = j.watch(env.as_mut().unwrap(), |e| e.run, |_, e| a.next(e, 100))? else { break };
-                    drop(deep);
-                    size += d.len() + 8;
-                    if question.is_some() && size > ANSWER {
-                        (all, question) = (None, None);
-                    }
-                    if !Join::fits(size) {
-                        all = None;
-                        j.never_keep();
-                    }
-                    if let Some((v, n)) = &mut all {
-                        v.raw(DOC, &idx(*n), d);
-                        *n += 1;
-                    }
-                    told = told.filter(|(_, v)| v.len() + d.len() <= MEMO);
-                    if let Some((_, v)) = &mut told {
-                        v.extend_from_slice(d);
-                        mem.set(v.len())?;
-                    }
-                    if !one(d, env)? {
-                        return Ok(false);
-                    }
-                    a.took();
-                }
-                j.rest(a.joins());
-                if let Some((mut v, _)) = all {
-                    v.end(0);
-                    match question {
-                        Some(q) => {
-                            let e = env.as_ref().unwrap();
-                            j.learn(q, &v, e.db, e.run)?;
-                        }
-                        None => j.keep(v),
-                    }
-                }
-                mem.set(0)?;
-                if let Some((k, v)) = told {
-                    l.keep(k, &v);
-                }
-            }
-            if any {
-                return Ok(true);
-            }
-            buf.clear();
-            set_path(doc, &l.to.segs, Some(&El { t: ARRAY, key: b"", v: EMPTY }), buf);
-            feed(rest, buf, out, env)
+            l.each(j, doc, buf, mem, env, |d, env| feed(rest, d, out, env))
         }
         (Stage::Lookup(l), Work::Join(j)) => {
             let small = j.cut(|names, o| cut(doc, names, &l.to, o));
@@ -407,25 +215,6 @@ pub(super) fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<E
                 more |= p.feed(doc, env)?;
             }
             Ok(more)
-        }
-        (Stage::Window { .. }, Work::Docs(v, _)) => {
-            mem.grow(doc.len() as isize + 64)?;
-            v.push(held(doc));
-            Ok(true)
-        }
-        (Stage::Sample(k), Work::Docs(v, seen)) => {
-            *seen += 1;
-            if v.len() < *k {
-                mem.grow(doc.len() as isize + 24)?;
-                v.push(held(doc));
-            } else {
-                let i = chance::random_u64() % *seen;
-                if let Some(x) = v.get_mut(i as usize) {
-                    mem.grow(doc.len() as isize - x.len() as isize)?;
-                    *x = held(doc);
-                }
-            }
-            Ok(true)
         }
         _ => feed(rest, doc, out, env),
     }
@@ -521,92 +310,9 @@ impl Op {
                 buf.end(d);
                 sink(buf, env)?;
             }
-            (Stage::Group(_, accs), Work::Groups(g)) => {
-                g.give(accs, &mut self.mem, env, &mut |list, env| {
-                    for mut g in list {
-                        buf.clear();
-                        let d = buf.begin();
-                        buf.raw(g.id.t, b"_id", &g.id.b);
-                        for (a, s) in accs.iter().zip(&mut g.st) {
-                            let v = a.finish(s)?;
-                            buf.raw(v.t, a.name.as_bytes(), &v.b);
-                            work::room(buf.len())?;
-                        }
-                        buf.end(d);
-                        made(buf)?;
-                        if !sink(buf, env)? {
-                            return Ok(false);
-                        }
-                    }
-                    Ok(true)
-                })?;
-            }
-            (Stage::Sort(_), Work::Sort { mut v, top, mut runs, .. }) => {
-                if let Some(e) = env {
-                    e.run.sorts += 1;
-                    if runs.is_some() {
-                        v.spill(&mut runs, &e.db.log)?;
-                        e.run.spills += runs.as_ref().map_or(0, Runs::count);
-                    }
-                }
-                if let Some(r) = runs {
-                    drop(v);
-                    self.mem.set(0)?;
-                    let mut given = 0;
-                    return r.merge(&mut |_, doc| {
-                        given += 1;
-                        Ok(meta::give(doc, |d| sink(d, env))? && given != top)
-                    });
-                }
-                self.mem.settle();
-                v.sort();
-                for x in v.docs().take(if top > 0 { top } else { usize::MAX }) {
-                    if !meta::give(x, |d| sink(d, env))? {
-                        break;
-                    }
-                }
-            }
-            (Stage::Facet(names), Work::Facet(mut p)) => {
-                buf.clear();
-                let d = buf.begin();
-                for ((name, _), p) in names.iter().zip(&mut p) {
-                    p.finish(env)?;
-                    let a = buf.begin_el(ARRAY, name.as_bytes());
-                    each_doc(&p.out.buf, |i, d| buf.raw(DOC, &idx(i), d));
-                    buf.end(a);
-                    p.out = Out::default();
-                    work::room(buf.len())?;
-                }
-                buf.end(d);
-                made(buf)?;
-                sink(buf, env)?;
-            }
-            (Stage::Window { by, sort, out }, Work::Docs(docs, _)) => windows(docs, by, sort, out, sink, env)?,
-            (Stage::Sample(_), Work::Docs(mut v, _)) => {
-                for i in (1..v.len()).rev() {
-                    v.swap(i, (chance::random_u64() % (i as u64 + 1)) as usize);
-                }
-                for x in v {
-                    if !meta::give(&x, |d| sink(d, env))? {
-                        break;
-                    }
-                }
-            }
-            (Stage::Union(from, pipe, far), _) => {
-                let _deep = Deep::enter()?;
-                let e = env.as_mut().unwrap();
-                let mut a = match far {
-                    Some(f) => {
-                        let mut a = f.open(e, from)?;
-                        return a.run(e, &mut |d, e| {
-                            let mut e = Some(e.again());
-                            if f.scored() { meta::also(meta::foreign, || sink(d, &mut e)) } else { sink(d, &mut e) }
-                        });
-                    }
-                    None => Agg::open(e, Some(from), pipe.clone(), None, &mut nothing)?,
-                };
-                a.run(e, &mut |d, e| sink(d, &mut Some(e.again())))?;
-            }
+            (Stage::Group(_, accs), Work::Groups(g)) => group::give(accs, g, buf, &mut self.mem, sink, env)?,
+            (Stage::Sort(_), Work::Sort(s)) => s.give(&mut self.mem, sink, env)?,
+            (Stage::Facet(names), Work::Facet(p)) => facet::give(names, p, buf, sink, env)?,
             _ => {}
         }
         Ok(())

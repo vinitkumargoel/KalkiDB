@@ -1,8 +1,9 @@
 //! The stages of a pipeline, as they are written: what each reads, writes and needs.
 use crate::base::{cluster_part::{self, Part}, err::*, work::Mem};
-use crate::language::{acc::AccDef, expr::{self, Ex, SortSpec}, project::Proj, query::{M, Path}};
+use crate::language::{acc::AccDef, expr::{self, Ex, SortSpec}, project::Proj, query::M};
 use crate::types::bson::*;
-use crate::pipeline::{elsewhere::Given, env::Env, groups::Key, memo::Memo, parse::At, stages::geonear::GeoNear, stages::lookup::Lookup, stages::window_parse::Win};
+use std::any::Any;
+use crate::pipeline::{elsewhere::Given, env::Env, groups::Key, memo::Memo, parse::At, stages::lookup::Lookup, stages::unwind::Unwind};
 
 #[derive(Clone)]
 pub enum Stage {
@@ -13,32 +14,26 @@ pub enum Stage {
     Limit(i64),
     Skip(i64),
     Count(String),
-    Unwind {
-        path: Path,
-        index: Option<Path>,
-        keep: bool,
-    },
+    Unwind(Unwind),
     /// The expression, and what messages call it.
     Root(Ex, &'static str),
     Lookup(Box<Lookup>),
     Facet(Vec<(String, Vec<Stage>)>),
-    Window {
-        by: Ex,
-        sort: SortSpec,
-        out: Vec<Win>,
-    },
-    Sample(usize),
-    GeoNear(Box<GeoNear>),
-    Union(String, Vec<Stage>, Option<Box<Given>>),
-    /// $changeStreamSplitLargeEvent; how many parts of the first event the client has already.
-    Split(u32),
     /// A first stage that makes its own documents from what the command knows: name and argument.
     Source(String, Vec<u8>),
+    /// Any other. What the optimizer has to know of a certain one it asks for with `step`.
     Step(Box<dyn Step>),
 }
 /// A stage with a file of its own.
-pub trait Step: Send + Sync {
+pub trait Step: Any + Send + Sync {
     fn copy(&self) -> Box<dyn Step>;
+    /// The pipeline it holds.
+    fn inner(&self) -> Option<&Vec<Stage>> {
+        None
+    }
+    fn inner_mut(&mut self) -> Option<&mut Vec<Stage>> {
+        None
+    }
     /// Gives variables their values.
     fn bind(&mut self, _vars: &[(String, V<'static>)]) {}
     /// Takes a document. False: no more are wanted.
@@ -100,11 +95,25 @@ pub fn far(p: Option<El>) -> Option<Box<Given>> {
     Some(Box::new(Given { pipe: p.iter().flat_map(|p| p.items()).map(|s| s.v.to_vec()).collect(), vars: vec![], asks: 0 }))
 }
 impl Stage {
+    pub fn of(s: impl Step) -> Stage {
+        Stage::Step(Box::new(s))
+    }
+    /// This stage, if it is one of that kind.
+    pub fn step<T: Step>(&self) -> Option<&T> {
+        let Stage::Step(s) = self else { return None };
+        let s: &dyn Any = &**s;
+        s.downcast_ref()
+    }
+    pub fn step_mut<T: Step>(&mut self) -> Option<&mut T> {
+        let Stage::Step(s) = self else { return None };
+        let s: &mut dyn Any = &mut **s;
+        s.downcast_mut()
+    }
     /// The pipelines it holds.
     pub fn inner(&self) -> Vec<&[Stage]> {
         match self {
             Stage::Lookup(l) => vec![&l.pipe],
-            Stage::Union(_, p, _) => vec![p],
+            Stage::Step(s) => s.inner().into_iter().map(|p| &p[..]).collect(),
             Stage::Facet(f) => f.iter().map(|x| &x.1[..]).collect(),
             _ => vec![],
         }
@@ -112,7 +121,7 @@ impl Stage {
     pub fn inner_mut(&mut self) -> Vec<&mut Vec<Stage>> {
         match self {
             Stage::Lookup(l) => vec![&mut l.pipe],
-            Stage::Union(_, p, _) => vec![p],
+            Stage::Step(s) => s.inner_mut().into_iter().collect(),
             Stage::Facet(f) => f.iter_mut().map(|x| &mut x.1).collect(),
             _ => vec![],
         }
@@ -138,7 +147,6 @@ impl Stage {
                 k.bind(vars);
                 a.iter_mut().for_each(|a| a.bind(vars));
             }
-            Stage::GeoNear(g) => g.bind(vars),
             Stage::Root(e, _) => e.bind(vars),
             Stage::Step(s) => s.bind(vars),
             Stage::Lookup(l) => {
@@ -149,14 +157,6 @@ impl Stage {
                 l.far.iter_mut().for_each(|f| f.vars.extend(left.iter().cloned()));
             }
             Stage::Facet(f) => f.iter_mut().for_each(|x| x.1.iter_mut().for_each(|s| s.bind(vars))),
-            Stage::Union(_, p, far) => {
-                p.iter_mut().for_each(|s| s.bind(vars));
-                far.iter_mut().for_each(|f| f.vars.extend(vars.iter().cloned()));
-            }
-            Stage::Window { by, out, .. } => {
-                by.bind(vars);
-                out.iter_mut().for_each(|w| w.bind(vars));
-            }
             _ => {}
         }
     }
@@ -186,7 +186,7 @@ impl Stage {
     }
     fn needs_db(&self) -> bool {
         match self {
-            Stage::Lookup(_) | Stage::Union(..) => true,
+            Stage::Lookup(_) => true,
             Stage::Step(s) => s.aside(),
             Stage::Facet(f) => f.iter().any(|x| x.1.iter().any(Stage::needs_db)),
             _ => false,
@@ -195,7 +195,7 @@ impl Stage {
     /// Must no lock be held on the collection being read? Either because others are read too, or because one document
     /// can lead to very much work.
     pub(super) fn aside(&self) -> bool {
-        self.needs_db() || matches!(self, Stage::Unwind { .. } | Stage::Facet(_))
+        self.needs_db() || matches!(self, Stage::Unwind(_) | Stage::Facet(_))
     }
 }
 pub type Sink<'s> = dyn FnMut(&[u8], &mut Option<Env>) -> Res<bool> + 's;

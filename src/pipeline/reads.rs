@@ -1,12 +1,12 @@
 //! What a pipeline reads of the documents it is given, and whether their order matters to it.
 use crate::base::err::*;
 use crate::language::{acc::AccDef, expr::Ex, query::M};
-use crate::pipeline::{groups::Key, pipe::most, stage::Stage};
+use crate::pipeline::{groups::Key, pipe::most, stage::Stage, stages::{sample::Sample, unwind::Unwind, window::Window}};
 
 /// Does a $sort take the documents straight from the collection? It may write what it has to disk, with no lock held.
 pub(super) fn sorts(stages: &[Stage]) -> bool {
     // stages that take everything before they give anything give it when no lock is held any more
-    let takes = |s: &Stage| matches!(s, Stage::Sort(_) | Stage::Group(..) | Stage::Count(_) | Stage::Window { .. } | Stage::Sample(_));
+    let takes = |s: &Stage| matches!(s, Stage::Sort(_) | Stage::Group(..) | Stage::Count(_)) || s.step::<Window>().is_some() || s.step::<Sample>().is_some();
     stages.iter().position(takes).is_some_and(|i| matches!(stages[i], Stage::Sort(_)) && !(1..10_000).contains(&most(&stages[i + 1..])))
 }
 /// Fields the pipeline reads from the documents it is given; None when it may need them whole. With `unwind` it looks past
@@ -23,7 +23,7 @@ pub(super) fn deps(v: &[Stage], unwind: bool) -> Option<Vec<String>> {
                 }
             }
             Stage::Sort(s) => o.extend(s.iter().map(|x| x.0.s.clone())),
-            Stage::Unwind { path, .. } if unwind => o.push(path.s.clone()),
+            Stage::Unwind(Unwind { path, .. }) if unwind => o.push(path.s.clone()),
             Stage::Project(p) => return p.deps(&mut o).then_some(o),
             Stage::Group(k, a) => {
                 let ok = k.deps(&mut o);
@@ -60,7 +60,7 @@ pub(super) fn ends_only(key: &Key, accs: &[AccDef]) -> Option<(String, bool)> {
 pub(super) fn any_order(v: &[Stage]) -> bool {
     for s in v {
         match s {
-            Stage::Match(_) | Stage::Project(_) | Stage::Unwind { index: None, .. } => {}
+            Stage::Match(_) | Stage::Project(_) | Stage::Unwind(Unwind { index: None, .. }) => {}
             Stage::Count(_) => return true,
             Stage::Group(_, a) => return a.iter().all(|a| matches!(a.op, crate::language::acc::Op::Sum | crate::language::acc::Op::Avg | crate::language::acc::Op::Min | crate::language::acc::Op::Max)),
             _ => return false,

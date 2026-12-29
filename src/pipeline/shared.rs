@@ -73,7 +73,7 @@ pub(super) fn together(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env, soon: &m
         Stage::Match(m) => !scripts(m),
         Stage::Project(p) => !p.scripts(),
         Stage::Root(e, _) => !e.scripts(),
-        Stage::Unwind { .. } => true,
+        Stage::Unwind(_) => true,
         _ => false,
     };
     let Some(at) = pipe.ops.iter().position(|o| !alone(&o.s)) else { return Ok(None) };

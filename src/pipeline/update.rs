@@ -1,10 +1,28 @@
 //! Pipelines of updates.
 use crate::base::err::*;
-use crate::language::{expr, query::M};
+use crate::language::{expr, rewrite::Rewrite, update::{Update, array_filters}};
 use crate::types::bson::*;
-use crate::pipeline::{parse::{self, At, parse}, stage::Stage, stages::root::root};
+use crate::pipeline::{parse::{self, At, parse}, stage::Stage};
 
-pub fn parse_update(u: &El) -> Res<Vec<Stage>> {
+/// Reads the `u` of an update statement, or a findAndModify's `update`: operators, a new document, or a pipeline.
+pub fn read(u: &El, filters: Option<El>) -> Res<Update> {
+    if u.t != ARRAY {
+        return Update::parse(u, filters);
+    }
+    let filters = array_filters(filters)?;
+    let p = rewrites(u)?;
+    if filters.is_empty() { Ok(Update::Pipe(p)) } else { err(PARSE, "arrayFilters may not be specified for pipeline-style updates") }
+}
+/// Reads the pipeline of an update.
+pub fn rewrites(u: &El) -> Res<Vec<Rewrite>> {
+    let one = |s| match s {
+        Stage::Project(p) => Some(Rewrite::Project(p)),
+        Stage::Root(e, what) => Some(Rewrite::Root(e, what)),
+        _ => None,
+    };
+    Ok(stages(u)?.into_iter().filter_map(one).collect())
+}
+fn stages(u: &El) -> Res<Vec<Stage>> {
     let v = expr::ignored(|| parse(u, &At { db: "any", coll: Some("any") }));
     if v.as_ref().is_err_and(|e| e.code != parse::NEEDS_ATLAS) {
         return v;
@@ -26,22 +44,4 @@ pub fn early(e: &Err) -> bool {
         PARSE | TYPE | 40414 | 73 => about() && !e.msg.contains("{aggregate: 1}") && !e.msg.contains("may only be run against"),
         _ => false,
     }
-}
-/// The document that the stages make, without an _id if they drop it.
-pub fn apply_update(p: &[Stage], old: &[u8]) -> Res<Vec<u8>> {
-    let mut d = old.to_vec();
-    for s in p {
-        let mut o = Vec::with_capacity(d.len() + 64);
-        match s {
-            Stage::Project(p) => p.apply(&d, &M::True, &mut o)?,
-            Stage::Root(e, what) => {
-                let v = e.run(&d)?;
-                root(&v, what, &d)?;
-                o = v.b.into_owned();
-            }
-            _ => continue,
-        }
-        d = o;
-    }
-    Ok(d)
 }

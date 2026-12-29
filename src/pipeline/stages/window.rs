@@ -1,6 +1,6 @@
 //! Running $setWindowFields: functions over the rows around each row of a sorted partition.
-use crate::language::{acc::{AccDef, Op, St}, expr::{Ctx, Ex, SortSpec, add, multiply, subtract}, meta};
-use crate::pipeline::{docs::{made, order_key}, env::Env, stage::Sink, stages::slide::{Pair, Slide, pair}, stages::window_parse::{Bound, Fun, Rows, Win, array_partition}};
+use crate::language::{acc::{AccDef, Op, St}, expr::{Ctx, Ex, SortSpec, add, multiply, subtract}, meta, rewrite::made};
+use crate::pipeline::{docs::{held, order_key}, env::Env, stage::{Sink, Step}, stages::slide::{Pair, Slide, pair}, stages::window_parse::{Bound, Fun, Rows, Win, array_partition}};
 use crate::types::{bson::*, date, dec::Dec, zone::Zone};
 use crate::base::{err::*, heap, work::{self, Mem}};
 use std::cell::Cell;
@@ -9,7 +9,37 @@ use std::cmp::Ordering;
 /// Keys of the partition and of the order in it, and which document.
 type Row = (Vec<u8>, Vec<u8>, usize);
 
-pub fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: &mut Sink, env: &mut Option<Env>) -> Res<()> {
+#[derive(Clone)]
+pub struct Window {
+    pub(in crate::pipeline) by: Ex,
+    pub(in crate::pipeline) sort: SortSpec,
+    pub(in crate::pipeline) out: Vec<Win>,
+    /// All documents, as each may count for any other.
+    docs: Vec<Vec<u8>>,
+}
+impl Window {
+    pub(super) fn new(by: Ex, sort: SortSpec, out: Vec<Win>) -> Window {
+        Window { by, sort, out, docs: vec![] }
+    }
+}
+impl Step for Window {
+    fn copy(&self) -> Box<dyn Step> {
+        Box::new(self.clone())
+    }
+    fn bind(&mut self, vars: &[(String, V<'static>)]) {
+        self.by.bind(vars);
+        self.out.iter_mut().for_each(|w| w.bind(vars));
+    }
+    fn each(&mut self, doc: &[u8], mem: &mut Mem, _: &mut Sink, _: &mut Option<Env>) -> Res<bool> {
+        mem.grow(doc.len() as isize + 64)?;
+        self.docs.push(held(doc));
+        Ok(true)
+    }
+    fn end(&mut self, _: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<()> {
+        windows(std::mem::take(&mut self.docs), &self.by, &self.sort, &self.out, sink, env)
+    }
+}
+fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: &mut Sink, env: &mut Option<Env>) -> Res<()> {
     let mut mem = Mem::default();
     let mut rows: Vec<Row> = Vec::with_capacity(docs.len());
     for (i, d) in docs.iter().enumerate() {

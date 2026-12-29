@@ -5,6 +5,7 @@ use crate::types::bson::*;
 use crate::base::err::*;
 use crate::language::expr::{self, SortSpec};
 use crate::language::query::{self, M, Path, seg_index};
+use crate::language::rewrite::{Rewrite, rewritten};
 use crate::language::sorting;
 use crate::types::bson::MAX_DOC;
 use crate::base::work;
@@ -44,7 +45,8 @@ pub enum Update {
     Ops { items: Vec<Item>, positional: bool, filters: Vec<(String, M)> },
     /// A whole new document. Empty timestamps in it get the time, unless the command says not to.
     Replace(Vec<u8>, bool),
-    Pipe(Vec<crate::pipeline::stage::Stage>),
+    /// A pipeline. `pipeline::update` reads it.
+    Pipe(Vec<Rewrite>),
 }
 
 /// Fields are handled in this order: numbers by size, between the names that sort before and after them.
@@ -136,7 +138,7 @@ fn conflicts(items: &[Item]) -> Res<()> {
     Ok(())
 }
 /// The conditions of arrayFilters, by the name they are about.
-fn array_filters(list: Option<El>) -> Res<Vec<(String, M)>> {
+pub fn array_filters(list: Option<El>) -> Res<Vec<(String, M)>> {
     let mut out: Vec<(String, M)> = vec![];
     for f in list.iter().flat_map(|f| f.items()).filter(|f| f.t == DOC) {
         work::spend(1 + out.len())?;
@@ -203,16 +205,12 @@ impl Update {
     /// Gives a pipeline its variables.
     pub fn bind(&mut self, vars: &[(String, V<'static>)]) {
         if let Update::Pipe(p) = self {
-            crate::pipeline::stage::bind(p, vars);
+            p.iter_mut().for_each(|r| r.bind(vars));
         }
     }
-    /// Reads the `u` of an update statement, or a findAndModify's `update`.
+    /// Reads an update that is no pipeline.
     pub fn parse(u: &El, filters: Option<El>) -> Res<Update> {
         let filters = array_filters(filters)?;
-        if u.t == ARRAY {
-            let p = crate::pipeline::update::parse_update(u)?;
-            return if filters.is_empty() { Ok(Update::Pipe(p)) } else { err(PARSE, "arrayFilters may not be specified for pipeline-style updates") };
-        }
         if u.t != DOC {
             return err(PARSE, "Update argument must be either an object or an array");
         }
@@ -411,7 +409,7 @@ impl Update {
                 replaced(old, u, *stamp)
             }
             Update::Pipe(p) => {
-                let new = crate::pipeline::update::apply_update(p, old)?;
+                let new = rewritten(p, old)?;
                 forced = !is_empty(&new); // also when nothing but the place of its _id was other
                 match get(&new, b"_id").or(get(old, b"_id")) {
                     Some(id) if iter(&new).next().is_none_or(|e| e.key != b"_id") => {

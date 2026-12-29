@@ -1,7 +1,7 @@
 //! Reading $setWindowFields.
 use crate::types::{bson::*, date::Unit, dec::Dec, show::json};
 use crate::language::{acc::{AccDef, Op}, acc_parse::{constant, operator}, args::place, expr::{self, Ex, SortSpec}, query::Path};
-use crate::pipeline::{stage::Stage, stages::slide::Pair};
+use crate::pipeline::{stage::Stage, stages::slide::Pair, stages::window::Window};
 use crate::base::{err::*, work};
 
 /// The rows around the current one that a function sees. None is unbounded.
@@ -111,7 +111,7 @@ pub fn stage(e: &El) -> Res<Stage> {
     if out.iter().any(|w| w.acc.op == Op::Merge && !w.grows()) {
         return err(5461500, "Window function $mergeObjects is not supported with a removable window");
     }
-    Ok(Stage::Window { by, sort, out })
+    Ok(Stage::of(Window::new(by, sort, out)))
 }
 fn partition(e: &El) -> Res<Ex> {
     if constant(e)?.is_some_and(|v| v.t == ARRAY) {

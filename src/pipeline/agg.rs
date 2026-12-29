@@ -3,7 +3,7 @@ use crate::base::{err::*, work};
 use crate::engine::{exec::{Cursor, Query}, join::{self, Join, State}, search::absent};
 use crate::language::{meta, query::M};
 use crate::types::{bson::*, show};
-use crate::pipeline::{columns::{Soon, by_columns}, elsewhere::all_whole, env::Env, feed::{Fed, Feed}, memo::fickle, parse::{At, parse}, pipe::{Op, Out, Pipe, feed}, reads::{any_order, deps, ends_only, held_by_index, sorts}, shared::together, stage::Stage, token::Token};
+use crate::pipeline::{columns::{Soon, by_columns}, elsewhere::all_whole, env::Env, feed::{Fed, Feed}, memo::fickle, parse::{At, parse}, pipe::{Op, Out, Pipe, feed}, reads::{any_order, deps, ends_only, held_by_index, sorts}, shared::together, stage::Stage, stages::{geonear::GeoNear, sample::Sample, split::Split}, token::Token};
 
 /// A pipeline being run.
 pub struct Agg {
@@ -48,8 +48,8 @@ impl Agg {
     pub fn follow(feed: Box<dyn Feed>, mut stages: Vec<Stage>) -> Res<Agg> {
         let token = feed.token();
         let part = token.map_or(0, |t| t.fragment);
-        match stages.last_mut() {
-            Some(Stage::Split(n)) => *n = part,
+        match stages.last_mut().and_then(Stage::step_mut::<Split>) {
+            Some(s) => s.skip = part,
             _ if part > 0 => return err(CHANGE_STREAM_FATAL_ERROR, "To resume from a split event, the $changeStream pipeline must include a $changeStreamSplitLargeEvent stage"),
             _ => {}
         }
@@ -155,10 +155,10 @@ impl Agg {
             }
         }
         q.filter = if f.is_empty() { M::True } else { M::And(f) };
-        if let Some(Stage::GeoNear(g)) = stages.first_mut() {
+        if let Some(g) = stages.first_mut().and_then(Stage::step_mut::<GeoNear>) {
             let d = coll.as_ref().map(|c| c.look()).transpose()?;
             let o = coll.as_ref().map(|c| c.options());
-            q.filter = g.open(d.as_deref(), o.as_ref().and_then(|o| o.series.as_ref()), &format!("{}.{}", env.dbname, from.unwrap_or("")))?;
+            q.filter = g.look_for(d.as_deref(), o.as_ref().and_then(|o| o.series.as_ref()), &format!("{}.{}", env.dbname, from.unwrap_or("")))?;
             if let Some(Stage::Limit(n)) = stages.get(1) {
                 q.limit = *n;
             }
@@ -229,10 +229,10 @@ impl Agg {
             a.pipe.few = few.map(|p| (p, vec![]));
         }
         // a few of many: the stage gets a random part of the collection in place of all of it
-        if let Some(Op { s: Stage::Sample(k), .. }) = a.pipe.ops.first()
+        if let Some(sample) = a.pipe.ops.first().and_then(|o| o.s.step::<Sample>())
             && q.any_order()
             && (q.skip, q.limit, q.asks) == (0, 0, 0)
-            && let Some(cu) = Cursor::some(&c, *k, env.run)?
+            && let Some(cu) = Cursor::some(&c, sample.size, env.run)?
         {
             a.cursor = Some(cu);
             return Ok(a);

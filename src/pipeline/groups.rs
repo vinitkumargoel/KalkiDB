@@ -111,6 +111,14 @@ impl Groups {
         }
         Ok(grew)
     }
+    /// Takes a document that comes to the stage by itself.
+    #[inline(always)]
+    pub(super) fn take(&mut self, key: &Key, accs: &[AccDef], doc: &[u8], mem: &mut Mem) -> Res<()> {
+        let c = Ctx::new(doc);
+        // a constant puts every document in the first group
+        let id = if self.list.is_empty() || !matches!(key, Key::Ex(Ex::Const(_))) { Some(key.of(&c)?) } else { None };
+        mem.grow(self.add(id, accs, &c, doc)?)
+    }
     /// The same with what gives the value for each accumulator.
     #[inline(always)]
     pub fn add_values<'v>(&mut self, id: Option<V>, accs: &[AccDef], value: impl Fn(usize) -> V<'v>) -> Res<isize> {

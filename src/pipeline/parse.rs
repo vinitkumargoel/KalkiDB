@@ -272,7 +272,6 @@ pub fn rights(v: &[Stage], at: &At, out: &mut Vec<Need>) {
     for s in v {
         match s {
             Stage::Lookup(l) => rights(&l.pipe, &At { coll: Some(&l.from), ..*at }, out),
-            Stage::Union(from, p, _) => rights(p, &At { coll: Some(from), ..*at }, out),
             Stage::Facet(f) => f.iter().for_each(|x| rights(&x.1, &At { coll: None, ..*at }, out)),
             Stage::Step(s) => s.needs(at, out),
             _ => {}
@@ -352,7 +351,7 @@ pub(super) fn read(name: &str, e: &El, at: &At, v: &mut Vec<Stage>) -> Res<()> {
         "$facet" => facet(e, at)?,
         "$setWindowFields" => crate::pipeline::stages::window_parse::stage(e)?,
         "$sample" => sample(e)?,
-        "$geoNear" => Stage::GeoNear(Box::new(GeoNear::parse(e)?)),
+        "$geoNear" => Stage::of(GeoNear::parse(e)?),
         "$unionWith" => union(e, at)?,
         "$documents" => {
             let mut d = vec![];
@@ -363,15 +362,15 @@ pub(super) fn read(name: &str, e: &El, at: &At, v: &mut Vec<Stage>) -> Res<()> {
                 e.msg = e.msg.replace("Invalid $project", "Invalid $documents");
                 e
             })?;
-            Stage::Step(Box::new(info::Documents(expr::parse(e)?)))
+            Stage::of(info::Documents(expr::parse(e)?))
         }
-        "$bucketAuto" => Stage::Step(Box::new(bucket_auto::BucketAuto::parse(e)?)),
+        "$bucketAuto" => Stage::of(bucket_auto::BucketAuto::parse(e)?),
         "$densify" => return densify::parse(e, v),
         "$fill" => return densify::fill(e, at, v),
-        "$graphLookup" => Stage::Step(Box::new(graph::Graph::parse(e, at)?)),
-        "$redact" => Stage::Step(Box::new(redact::Redact::parse(e)?)),
-        "$out" => Stage::Step(Box::new(out::Out::parse(e, at)?)),
-        "$merge" => Stage::Step(Box::new(merge::Merge::parse(e, at)?)),
+        "$graphLookup" => Stage::of(graph::Graph::parse(e, at)?),
+        "$redact" => Stage::of(redact::Redact::parse(e)?),
+        "$out" => Stage::of(out::Out::parse(e, at)?),
+        "$merge" => Stage::of(merge::Merge::parse(e, at)?),
         "$score" => fusion::score(e)?,
         "$rankFusion" | "$scoreFusion" => fusion::parse(name, e, at)?,
         _ => info::parse(name, e, at)?,

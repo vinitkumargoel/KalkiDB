@@ -1,8 +1,8 @@
 //! $facet: several pipelines on the same documents.
-use crate::base::err::*;
-use crate::language::{args::shown_field, expr, meta};
+use crate::base::{err::*, work};
+use crate::language::{args::shown_field, expr, meta, rewrite::made};
 use crate::types::bson::*;
-use crate::pipeline::{parse::{At, In, parse_in, plain_name}, stage::Stage, stages::told};
+use crate::pipeline::{docs::each_doc, env::Env, parse::{At, In, parse_in, plain_name}, pipe::Pipe, stage::{Sink, Stage}, stages::told};
 
 pub(in crate::pipeline) fn facet(e: &El, at: &At) -> Res<Stage> {
     if e.t != DOC || is_empty(e.v) {
@@ -27,4 +27,20 @@ pub(in crate::pipeline) fn facet(e: &El, at: &At) -> Res<Stage> {
         Ok((key_str(p.key)?.to_string(), v))
     };
     Ok(Stage::Facet(iter(e.v).map(one).collect::<Res<_>>()?))
+}
+/// Gives the one document with what each pipeline has made.
+pub(in crate::pipeline) fn give(names: &[(String, Vec<Stage>)], pipes: Vec<Pipe>, buf: &mut Vec<u8>, sink: &mut Sink, env: &mut Option<Env>) -> Res<()> {
+    buf.clear();
+    let d = buf.begin();
+    for ((name, _), mut p) in names.iter().zip(pipes) {
+        p.finish(env)?;
+        let a = buf.begin_el(ARRAY, name.as_bytes());
+        each_doc(&p.out.buf, |i, d| buf.raw(DOC, &idx(i), d));
+        buf.end(a);
+        work::room(buf.len())?;
+    }
+    buf.end(d);
+    made(buf)?;
+    sink(buf, env)?;
+    Ok(())
 }
