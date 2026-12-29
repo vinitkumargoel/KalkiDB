@@ -741,7 +741,7 @@ impl Packs {
         self.states[slot * BLOCKS..][..BLOCKS].iter().for_each(|s| s.store(READY, Release));
     }
     /// Makes what the first packed segment needs.
-    fn begin(self: &Arc<Self>) -> io::Result<()> {
+    pub(super) fn begin(self: &Arc<Self>) -> io::Result<()> {
         let mut threads = self.threads.lock().unwrap();
         if self.rooms.get().is_some() {
             return Ok(());

@@ -47,6 +47,8 @@ pub fn settle_space(dir: &Path) {
 impl Log {
     /// Compresses full segments until the server stops.
     pub fn shrink_loop(&self) {
+        // Before the next line, as those who unpack for clients must not be as patient. An error comes again with the first segment.
+        _ = self.packs.begin();
         // Whoever serves a client goes first. The threads that this one starts are as patient.
         // SAFETY: a plain call. 0 is this thread.
         unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
