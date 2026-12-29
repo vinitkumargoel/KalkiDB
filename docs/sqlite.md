@@ -46,9 +46,10 @@ as ids, and keeps each document in SQLite's binary JSON.
 | Insert confirmed on disk | 11,700 | 8,770 | 14,400 | 1.2x |
 | Update | 25,600 | 22,700 | 170,400 | 6.7x |
 | Mixed reads and updates | 31,500 | 28,300 | 218,500 | 6.9x |
-| Bulk load, documents | 756,800 | 40,500 | 799,200 | 1.1x |
+| Bulk load, documents | 756,800 | 40,500 | 926,800 | 1.2x |
 
 SQLite writes one transaction at a time, so more threads make its writes slower. It loaded with one thread for the same reason, and KalkiDB with four.
+KalkiDB's bulk load is for a later commit of the 29th, [`c80b6b1`](https://github.com/vinitkumargoel/kalkidb/commit/c80b6b1508b4d925aef0b1225c71b260e056a369), measured the same way in four rounds.
 KalkiDB answers the full scan and the groups from [columns](columns.md) that it keeps in memory. The first scan of a field reads the documents, at 29 a second with one thread.
 With the option for transactions, KalkiDB's writes were 14 to 23% slower, except those confirmed on disk, and reads by id 11 to 16% (one round on the 26th).
 
