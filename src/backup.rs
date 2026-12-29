@@ -19,6 +19,10 @@ const CANNOT: i32 = 268;
 
 pub fn create(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let to = match get(cx.body, b"backupDir") {
+        None if crate::archive::make_now() => {
+            o.str("backupTo", "a full backup has been asked for: serverStatus().kalkidb.backup tells when it is done");
+            return Ok(());
+        }
         None => return err(40414, "BSON field 'createBackup.backupDir' is missing but a required field"),
         Some(e) if e.t != STR => return err(TYPE, format!("BSON field 'createBackup.backupDir' is the wrong type '{}', expected type 'string'", type_name(e.t))),
         Some(e) => target(&cx.srv.db.dir, Path::new(e.as_str().unwrap_or("")))?,
@@ -49,7 +53,7 @@ fn target(data: &Path, to: &Path) -> Res<PathBuf> {
 }
 impl Db {
     /// Makes a backup, which appears at `to` when it is complete and on disk. Returns its bytes, and how many of them were copied.
-    fn backup(&self, to: &Path) -> Res<(u64, u64)> {
+    pub fn backup(&self, to: &Path) -> Res<(u64, u64)> {
         let mut part = to.as_os_str().to_owned();
         part.push(".partial");
         let part = PathBuf::from(part);

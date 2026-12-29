@@ -84,6 +84,15 @@ const tests = {
     }
   },
 
+  async "the backup"() {
+    const at = mkdtempSync(tmpdir() + "/saved-"), server = await serve("--replSet", "rs0", "--backupTo", at, "--backupEvery", "1"), p = await open(server, { hash: "#server" });
+    await p.waitForSelector("text=run rs.initiate()");
+    same(p.wrong, []);
+    await p.shot("backup");
+    const off = await serve(), q = await open(off, { hash: "#server" });
+    await q.waitForSelector("text=start with --backupTo");
+    same(q.wrong, []);
+  },
   async "the whole way on a server with users"() {
     const server = await serve("--auth"), p = await open(server), say = "a long password";
     const text = s => p.textContent(s), click = s => p.click(s);

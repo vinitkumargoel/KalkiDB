@@ -13,6 +13,7 @@ mod agg;
 mod analyze;
 mod apply;
 mod apps;
+mod archive;
 mod arith;
 mod arrays;
 mod auth;
@@ -175,6 +176,7 @@ mod unread;
 mod update;
 mod upkeep;
 mod users;
+mod vault;
 mod vector;
 mod waits;
 mod web;
@@ -215,7 +217,17 @@ const USAGE: &str = "kalkidb: a small, fast database that speaks MongoDB's proto
                      and end. The damaged one is not changed
   --setParameter <name>=<value>  set a parameter, such as cursorTimeoutMillis; getParameter lists them
 
-Undoing a mistake (docs/backups.md):
+Backups (docs/backups.md):
+  --backupTo <dir>   keep a copy of the data in this directory, on another disk or machine: every change within seconds, and full
+                     backups. It has to be there. All members of a replica set can have the same one
+  --backupKey <file> encrypt it with the secret in this file
+  --backupEvery <n>  seconds between two looks for changes (default: 10)
+  --backupFull <n>   hours between two full backups (default: 24)
+  --backupKeep <n>   days in which any moment can be brought back (default: 7)
+  kalkidb backup list --from <dir>      shows what can be brought back
+  kalkidb backup verify --from <dir>    reads all of it to see that nothing is damaged
+  kalkidb restore --from <dir> --dbpath <new dir> [--before <moment>]
+                     makes a data directory with the newest data, or as it was just before a moment
   kalkidb restore --backup <dir> --changes <dir> --before <moment> --dbpath <new dir>
                      makes a new data directory out of a backup and the changes that a later one holds, up to a moment
 
@@ -344,6 +356,9 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("restore") {
         return restore::command(std::env::args().skip(2));
     }
+    if std::env::args().nth(1).as_deref() == Some("backup") {
+        return archive::command(std::env::args().skip(2));
+    }
     let (mut dir, mut port, mut bind, mut auth) = ("data".to_string(), 27017u16, "127.0.0.1".to_string(), false);
     let root = root_user();
     auth |= root.is_some();
@@ -355,6 +370,8 @@ fn main() {
     let (mut set, mut oplog) = (None, 990u64);
     let mut fixed = None;
     let (mut role, mut config) = (mesh::Part::None, None);
+    let (mut save, mut secret) = (None, None);
+    let mut plan = archive::Plan { to: String::new(), key: None, every: 10, full: 24.0, keep: 7.0 };
     let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get()).max(LOOPS);
     let mut seen = std::collections::HashSet::new();
     let mut args = std::env::args().skip(1);
@@ -385,6 +402,11 @@ fn main() {
             }
             "--auth" => auth = true,
             "--compress" => shrink = true,
+            "--backupTo" => save = Some(val()),
+            "--backupKey" => secret = Some(vault::Key::read(&val()).unwrap_or_else(|e| fail(e))),
+            "--backupEvery" => plan.every = val().parse().ok().filter(|n| (1..=3600).contains(n)).unwrap_or_else(|| fail("--backupEvery needs a number of seconds from 1 to 3600")),
+            "--backupFull" => plan.full = val().parse().ok().filter(|n| (0.001..=8760.0).contains(n)).unwrap_or_else(|| fail("--backupFull needs a number of hours, up to 8760")),
+            "--backupKeep" => plan.keep = val().parse().ok().filter(|n| (0.0..=36_500.0).contains(n)).unwrap_or_else(|| fail("--backupKeep needs a number of days, up to 36500")),
             "--replyMemory" => {
                 let least = unread::LEAST_MB;
                 unread::allow(val().parse::<usize>().ok().filter(|n| (least..1 << 30).contains(n)).unwrap_or_else(|| fail(format!("--replyMemory needs a number of megabytes from {least}"))) << 20)
@@ -438,6 +460,14 @@ fn main() {
     }
     if http.is_none() && proxy.is_some() {
         fail("--httpProxy goes with --http");
+    }
+    if save.is_none()
+        && let Some(k) = ["--backupKey", "--backupEvery", "--backupFull", "--backupKeep"].iter().find(|k| seen.contains(**k))
+    {
+        fail(format!("{k} goes with --backupTo"));
+    }
+    if save.is_some() && role == mesh::Part::Router {
+        fail("--configdb and --backupTo cannot be given together: a router keeps no data");
     }
     let apps = Arc::new(http::Door::new(proxy.as_deref().unwrap_or("")).unwrap_or_else(|e| fail(format!("--httpProxy: {e}"))));
     match role {
@@ -526,6 +556,7 @@ fn main() {
         let at = srv.clone();
         std::thread::Builder::new().name("compress".into()).stack_size(1 << 20).spawn(move || at.db.log.shrink_loop()).unwrap_or_else(|e| bad(e));
     }
+    let saving = save.map(|to| archive::start(&srv, archive::Plan { to, key: secret, ..plan }).unwrap_or_else(|e| bad(e)));
     let msg = format!(
         "kalkidb {}: {docs} documents in {n} collections, ready in {} ms on {bind}:{port} with {threads} threads{}",
         env!("CARGO_PKG_VERSION"),
@@ -560,7 +591,11 @@ fn main() {
             Ok(()) => {}
         }
     }
-    let end = net::serve(srv, &bind, threads, parsed);
+    let end = net::serve(srv.clone(), &bind, threads, parsed);
+    if let Some(s) = saving {
+        srv.repl.iter().for_each(|r| r.commit(&srv)); // the last flush has just been made
+        archive::finish(s);
+    }
     own_dir.iter().for_each(|d| _ = std::fs::remove_dir_all(d));
     if let Err(e) = end {
         if e.raw_os_error() == Some(libc::EAGAIN) {

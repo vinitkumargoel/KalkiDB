@@ -4,22 +4,35 @@
 //! can't go back by itself. It can go forward: this takes a backup from before the mistake and makes the changes after it once
 //! more, up to the moment asked for. They come from the log in a later backup and are made as a secondary makes them (replay.rs).
 //! Neither backup is changed. The result is a new data directory, which appears as a whole or not at all.
+use crate::archive::{Archive, Full, Line, chain};
 use crate::bson::*;
 use crate::err::*;
 use crate::expr::json;
 use crate::log::{Log, NOTE, Rec, SEG, Stamp};
-use crate::pull::{Place, place};
+use crate::member::get_stamp;
+use crate::pull::{Place, get_recs, place};
 use crate::repl::Repl;
 use crate::replay::Applier;
 use crate::store::{Db, RESTORING as STAGE};
+use crate::vault::Key;
 use std::fs::{File, TryLockError};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering::*;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering::*};
 use std::time::{Duration, Instant};
 
-const HELP: &str = "kalkidb restore: makes a new data directory with the data as it was just before a moment, to undo a mistake
+const HELP: &str = "kalkidb restore: makes a new data directory out of a backup, with the newest data or as it was just before a moment
+
+From what a server saves with --backupTo:
+  --from <place>     what --backupTo names
+  --dbpath <dir>     the directory to make
+  --before <moment>  changes from this moment on are left out (default: none are)
+  --line <name>      which history, if the place holds several: kalkidb backup list shows them (default: the newest that fits)
+  --backupKey <file> the secret, if the backup is encrypted
+
+From two backups made with createBackup:
 
   --backup <dir>     a backup from before that moment (createBackup makes them)
   --changes <dir>    a later backup of the same server, or the data directory of a server that has stopped
@@ -83,10 +96,14 @@ fn when(s: &Stamp) -> String {
 }
 
 struct Ask {
-    backup: PathBuf,
-    changes: PathBuf,
-    before: Before,
+    from: From,
+    /// None: everything there is.
+    before: Option<Before>,
     to: PathBuf,
+}
+enum From {
+    Copies { backup: PathBuf, changes: PathBuf },
+    Archive { at: String, line: Option<String>, key: Option<Key> },
 }
 /// What came out of it.
 struct Done {
@@ -96,6 +113,8 @@ struct Done {
     /// The first change that was left out. None: there were no more.
     left: Option<String>,
     set: Option<String>,
+    /// What else there is to know.
+    notes: Vec<String>,
 }
 
 pub fn command(args: impl Iterator<Item = String>) {
@@ -105,23 +124,32 @@ pub fn command(args: impl Iterator<Item = String>) {
         Err(m) => crate::fail(m),
     };
     let done = run(&ask).unwrap_or_else(|e| crate::fail(format!("restore: {}", e.msg)));
-    println!("Restored to {}: the data as it was just before {}.", ask.to.display(), ask.before);
-    println!("  entries of the oplog applied:  {}", done.entries);
-    println!("  the last one:                  {}", when(&done.last));
-    match &done.left {
-        Some(l) => println!("  the first one left out:        {l}"),
-        None => {
-            println!("WARNING: {} holds no change from {} or later. If there were more changes before that moment, they are not here: take a new backup and use that for --changes.", ask.changes.display(), ask.before)
-        }
+    match &ask.before {
+        Some(b) => println!("Restored to {}: the data as it was just before {b}.", ask.to.display()),
+        None => println!("Restored to {}: the newest data in the backup.", ask.to.display()),
+    }
+    if done.last.ts > 0 {
+        println!("  entries of the oplog applied:  {}", done.entries);
+        println!("  the last one:                  {}", when(&done.last));
+    }
+    if let Some(l) = &done.left {
+        println!("  the first one left out:        {l}");
+    }
+    done.notes.iter().for_each(|n| println!("{n}"));
+    if done.last.ts == 0 {
+        return println!("Start a server on it:  kalkidb --dbpath {}", ask.to.display());
     }
     let (to, set) = (ask.to.display(), done.set.unwrap_or("rs0".into()));
+    if ask.before.is_none() {
+        return println!("Start a server on it:  kalkidb --dbpath {to} --replSet {set}\nIt belongs to no replica set yet: run rs.initiate() there, then add empty members.");
+    }
     println!(
         "Look at it with a server of its own:  kalkidb --dbpath {to} --port 27117 --replSet {set}\nIt belongs to no replica set yet: run rs.initiate() there. Do not add it to the old set, whose members would bring the mistake back."
     );
 }
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Ask>, String> {
-    let names = ["--backup", "--changes", "--before", "--dbpath"];
-    let mut got = [const { None::<String> }; 4];
+    let names = ["--backup", "--changes", "--before", "--dbpath", "--from", "--line", "--backupKey"];
+    let mut got = [const { None::<String> }; 7];
     while let Some(a) = args.next() {
         let (k, v) = a.split_once('=').map_or((&a[..], None), |(k, v)| (k, Some(v.to_string())));
         if matches!(k, "--help" | "-h") {
@@ -133,15 +161,26 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Ask>, String> 
             return Err(format!("restore: {k} is given twice"));
         }
     }
-    if let Some(i) = got.iter().position(Option::is_none) {
-        return Err(format!("restore: {} is missing\n\n{HELP}", names[i]));
+    let missing = |of: &[usize]| of.iter().find(|i| got[**i].is_none()).map_or(Ok(()), |i| Err(format!("restore: {} is missing\n\n{HELP}", names[*i])));
+    let archive = got[4].is_some();
+    missing(if archive { &[3] } else { &[0, 1, 2, 3] })?;
+    if let Some(i) = (if archive { 0..2 } else { 5..7 }).find(|i| got[*i].is_some()) {
+        return Err(format!("restore: {} {} --from", names[i], if archive { "can't be used with" } else { "goes with" }));
     }
-    let [backup, changes, before, to] = got.map(Option::unwrap);
-    Ok(Some(Ask { backup: backup.into(), changes: changes.into(), before: Before::parse(&before)?, to: to.into() }))
+    let [backup, changes, before, to, at, line, key] = got;
+    let from = match (at, backup, changes) {
+        (Some(at), ..) => From::Archive { at, line, key: key.map(|k| Key::read(&k)).transpose()? },
+        (_, Some(b), Some(c)) => From::Copies { backup: b.into(), changes: c.into() },
+        _ => unreachable!(),
+    };
+    Ok(Some(Ask { from, before: before.map(|b| Before::parse(&b)).transpose()?, to: to.unwrap().into() }))
 }
 
 fn run(ask: &Ask) -> Res<Done> {
-    let _still = [source(&ask.backup)?, source(&ask.changes)?];
+    let _still = match &ask.from {
+        From::Copies { backup, changes } => vec![source(backup)?, source(changes)?],
+        From::Archive { .. } => vec![],
+    };
     let made = match std::fs::read_dir(&ask.to).map(|mut d| d.next().is_none()) {
         Ok(true) => false,
         Ok(false) if ask.to.join(STAGE).exists() => return err(1, format!("{} is left over from a restore that was cut short: delete it first", ask.to.display())),
@@ -152,7 +191,12 @@ fn run(ask: &Ask) -> Res<Done> {
         }
         Err(e) => return at(&ask.to, e),
     };
-    let r = fill(ask, &ask.to.join(STAGE));
+    let stage = ask.to.join(STAGE);
+    let r = match &ask.from {
+        From::Copies { backup, changes } => fill(backup, changes, ask.before.unwrap(), &stage),
+        From::Archive { at, line, key } => fetch(at, line.as_deref(), key, ask.before, &stage),
+    };
+    let r = r.and_then(|d| settle(&stage, &ask.to).map(|_| d));
     if r.is_err() {
         // it was empty before
         if let Ok(d) = std::fs::read_dir(&ask.to) {
@@ -200,52 +244,100 @@ fn bring(file: &Path, to: &Path) -> io::Result<()> {
     io::copy(&mut File::open(file)?, &mut new)?;
     new.sync_all()
 }
-fn fill(ask: &Ask, stage: &Path) -> Res<Done> {
+/// Moves what has been made to its place.
+fn settle(stage: &Path, to: &Path) -> Res<()> {
+    // the catalog comes last: without it no server takes the rest for a database
+    let ready = |name: &str| name.ends_with(".seg") || matches!(name, "list" | "replset");
+    let files: Vec<PathBuf> = std::fs::read_dir(stage)?.flatten().map(|f| f.path()).filter(|p| p.file_name().is_some_and(|n| ready(&n.to_string_lossy()))).collect();
+    for f in files {
+        std::fs::rename(&f, to.join(f.file_name().unwrap()))?;
+    }
+    File::open(to)?.sync_all()?;
+    std::fs::rename(stage.join("catalog"), to.join("catalog"))?;
+    std::fs::remove_dir_all(stage)?;
+    File::open(to)?.sync_all()?;
+    Ok(())
+}
+fn text(p: &Path) -> Res<&str> {
+    p.to_str().ok_or_else(|| Err { code: 1, msg: "the name of the directory must be valid UTF-8".into(), extra: vec![] })
+}
+fn fill(backup: &Path, changes: &Path, before: Before, stage: &Path) -> Res<Done> {
     std::fs::DirBuilder::new().mode(0o700).create(stage)?;
-    for f in std::fs::read_dir(&ask.backup)? {
+    for f in std::fs::read_dir(backup)? {
         let f = f?.path();
         let name = f.file_name().unwrap().to_string_lossy();
         if name.ends_with(".seg") || matches!(&*name, "list" | "catalog") {
             bring(&f, stage).or_else(|e| at(&f, e))?;
         }
     }
-    let cut = Repl::to_cut(&ask.backup)?;
+    let cut = Repl::to_cut(backup)?;
     if cut.is_some() {
-        return err(1, format!("{} was about to undo changes that its set never confirmed: start and stop a server on it first, or use another backup", ask.backup.display()));
+        return err(1, format!("{} was about to undo changes that its set never confirmed: start and stop a server on it first, or use another backup", backup.display()));
     }
-    let Some(dir) = stage.to_str() else { return err(1, "the name of the directory must be valid UTF-8") };
-    let db = Db::open(dir, true, None).or_else(|e| at(&ask.backup, e))?;
-    let (entries, left) = replay(ask, &db)?;
-    let done = Done { entries, last: db.log.last(), left, set: Repl::known(&ask.backup.to_string_lossy())? };
+    let db = Db::open(text(stage)?, true, None).or_else(|e| at(backup, e))?;
+    let (entries, left) = replay(backup, changes, before, &db)?;
+    let notes = if left.is_some() { vec![] } else { vec![format!("WARNING: {} holds no change from {before} or later. If there were more changes before that moment, they are not here: take a new backup and use that for --changes.", changes.display())] };
+    let done = Done { entries, last: db.log.last(), left, set: Repl::known(&backup.to_string_lossy())?, notes };
     db.log.close();
     drop(db);
-    Repl::alone_from_here(&ask.backup, stage, done.last.term)?;
-    // the catalog comes last: without it no server takes the rest for a database
-    let ready = |name: &str| name.ends_with(".seg") || matches!(name, "list" | "replset");
-    let files: Vec<PathBuf> = std::fs::read_dir(stage)?.flatten().map(|f| f.path()).filter(|p| p.file_name().is_some_and(|n| ready(&n.to_string_lossy()))).collect();
-    for f in files {
-        std::fs::rename(&f, ask.to.join(f.file_name().unwrap()))?;
-    }
-    File::open(&ask.to)?.sync_all()?;
-    std::fs::rename(stage.join("catalog"), ask.to.join("catalog"))?;
-    std::fs::remove_dir_all(stage)?;
-    File::open(&ask.to)?.sync_all()?;
+    Repl::alone_from_here(backup, stage, done.last.term)?;
     Ok(done)
+}
+/// Makes changes once more, up to a moment.
+struct Replay<'a> {
+    db: &'a Db,
+    before: Option<Before>,
+    to: Applier,
+    /// Entries of the oplog that were made.
+    entries: u64,
+    seen: u64,
+    bytes: u64,
+    told: Instant,
+}
+impl<'a> Replay<'a> {
+    fn new(db: &'a Db, before: Option<Before>) -> Replay<'a> {
+        Replay { db, before, to: Applier::default(), entries: 0, seen: db.log.last().ts, bytes: 0, told: Instant::now() }
+    }
+    fn reached(&self, s: &Stamp) -> bool {
+        self.before.is_some_and(|b| b.reached(s))
+    }
+    /// Makes the changes of whole groups.
+    fn run(&mut self, go: &[Rec]) -> Res<()> {
+        let db = self.db;
+        self.to.run(db, go)?;
+        for s in go.iter().filter_map(|r| r.stamp()) {
+            self.entries += (s.ts != self.seen) as u64;
+            self.seen = s.ts;
+        }
+        db.log.push();
+        self.bytes += go.iter().map(|r| r.size).sum::<u64>();
+        if self.bytes >= SEG {
+            // as in a server: what is dead makes room, and what was dropped leaves memory
+            self.bytes = 0;
+            db.log.sync();
+            db.committed.store(db.log.last().ts, Release);
+            db.tidy()?;
+        }
+        if self.told.elapsed() > Duration::from_secs(5) {
+            self.told = Instant::now();
+            eprintln!("restore: at {}, {} entries of the oplog applied", time(wall(&db.log.last())), self.entries);
+        }
+        Ok(())
+    }
 }
 /// Makes the changes that come after the end of the backup, up to the moment asked for. Returns how many entries of the oplog
 /// they are, and what the first one left out is.
-fn replay(ask: &Ask, db: &Db) -> Res<(u64, Option<String>)> {
-    let (old, new) = (ask.backup.display(), ask.changes.display());
+fn replay(backup: &Path, changes: &Path, before: Before, db: &Db) -> Res<(u64, Option<String>)> {
+    let (old, new) = (backup.display(), changes.display());
     let none = |dir| err(1, format!("{dir} has no operation log, which says when each change was made: the server has to run with --replSet, if only as a set of one member"));
     let begin = db.log.last();
     if begin.ts == 0 {
         return none(old);
     }
-    if ask.before.reached(&begin) {
-        return err(1, format!("{old} is too new: its last change is from {}, and changes from {} on are to be left out. Use an older backup", when(&begin), ask.before));
+    if before.reached(&begin) {
+        return err(1, format!("{old} is too new: its last change is from {}, and changes from {before} on are to be left out. Use an older backup", when(&begin)));
     }
-    let Some(dir) = ask.changes.to_str() else { return err(1, "the name of the directory must be valid UTF-8") };
-    let log = Log::look(dir).or_else(|e| at(&ask.changes, e))?;
+    let log = Log::look(text(changes)?).or_else(|e| at(changes, e))?;
     let end = log.last();
     if end.ts == 0 {
         return none(new);
@@ -260,8 +352,7 @@ fn replay(ask: &Ask, db: &Db) -> Res<(u64, Option<String>)> {
         }
         _ => return err(1, format!("{new} does not go on from {old}, which ends at {}: they are of different servers, or that change was undone in a rollback", when(&begin))),
     };
-    let mut to = Applier::default();
-    let (mut entries, mut seen, mut bytes, mut told) = (0, begin.ts, 0, Instant::now());
+    let mut to = Replay::new(db, Some(before));
     loop {
         // whole groups only: one takes effect with its last record
         let (mut recs, mut whole, mut size, mut stop) = (vec![], 0, 0, false);
@@ -273,7 +364,7 @@ fn replay(ask: &Ask, db: &Db) -> Res<(u64, Option<String>)> {
             recs.push(log.rec(off));
             size += r.size;
             if !r.part {
-                stop = ask.before.reached(&s);
+                stop = to.reached(&s);
                 if !stop {
                     whole = recs.len();
                 }
@@ -281,31 +372,161 @@ fn replay(ask: &Ask, db: &Db) -> Res<(u64, Option<String>)> {
             !stop
         });
         let (go, rest) = recs.split_at(whole);
-        to.run(db, go)?;
-        for s in go.iter().filter_map(|r| r.stamp()) {
-            entries += (s.ts != seen) as u64;
-            seen = s.ts;
-        }
+        to.run(go)?;
         if stop {
-            return Ok((entries, Some(describe(db, rest))));
+            return Ok((to.entries, Some(describe(db, rest))));
         }
         if go.is_empty() {
-            return Ok((entries, None)); // what is left is half a group, if anything
-        }
-        db.log.push();
-        bytes += size;
-        if bytes >= SEG {
-            // as in a server: what is dead makes room, and what was dropped leaves memory
-            bytes = 0;
-            db.log.sync();
-            db.committed.store(db.log.last().ts, Release);
-            db.tidy()?;
-        }
-        if told.elapsed() > Duration::from_secs(5) {
-            told = Instant::now();
-            eprintln!("restore: at {}, {entries} entries of the oplog applied", time(wall(&db.log.last())));
+            return Ok((to.entries, None)); // what is left is half a group, if anything
         }
     }
+}
+
+// ---- from an archive ----
+
+/// Files fetched at once.
+const HANDS: usize = 4;
+
+/// Makes the data out of the newest full backup before the moment and the changes after it.
+fn fetch(from: &str, line: Option<&str>, key: &Option<Key>, before: Option<Before>, stage: &Path) -> Res<Done> {
+    let a = Archive::open(from, key.clone())?.ok_or_else(|| Err { code: 1, msg: format!("{from} holds no backup"), extra: vec![] })?;
+    let mut lines = a.lines()?;
+    if let Some(l) = line {
+        lines.retain(|x| x.id == l);
+        if lines.is_empty() {
+            return err(1, format!("{from} has no line {l}: kalkidb backup list shows them"));
+        }
+    }
+    let mut notes = vec![];
+    // the newest line that goes back far enough, and its full backups that do, newest first
+    for l in lines.iter().rev() {
+        let mut fulls = a.fulls(&l.id)?;
+        if let Some(b) = before {
+            // by the time in its name first: that needs no look inside
+            let mut old = vec![];
+            for f in fulls {
+                let after = match b {
+                    // without a log nothing says when its last change was made, but it holds none from after it was made
+                    Before::Time(ms) if f.end.ts == 0 => f.wall >= ms,
+                    Before::Time(_) => b.reached(&f.end) || b.reached(&end_of(&a, &f)?),
+                    Before::Optime(_) => f.end.ts == 0 || b.reached(&f.end),
+                };
+                if after {
+                    break;
+                }
+                old.push(f);
+            }
+            fulls = old;
+        }
+        while let Some(f) = fulls.pop() {
+            match bring_all(&a, &f, stage) {
+                Ok(()) => return go_on(&a, l, &f, before, stage, notes),
+                Err(e) if matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::NotFound) => {
+                    let made = time(f.wall);
+                    if fulls.is_empty() {
+                        return err(1, format!("the full backup of {made} is damaged, and there is no older one: {e}"));
+                    }
+                    let m = format!("WARNING: the full backup of {made} is damaged, so an older one was used, with more changes on top: {e}");
+                    eprintln!("restore: {m}");
+                    notes.push(m);
+                    std::fs::remove_dir_all(stage)?;
+                }
+                Err(e) => return at(Path::new(from), e),
+            }
+        }
+    }
+    match before {
+        Some(b) => err(1, format!("{from} holds no full backup from before {b}: kalkidb backup list shows how far it goes back")),
+        None => err(1, format!("{from} holds no full backup yet")),
+    }
+}
+fn end_of(a: &Archive, f: &Full) -> Res<Stamp> {
+    match a.vault.get_doc(&f.name) {
+        Ok(d) => Ok(get_stamp(&d, "end")),
+        // that comes out when its files are fetched
+        Err(e) if e.kind() == ErrorKind::InvalidData => Ok(f.end),
+        Err(e) => Err(e.into()),
+    }
+}
+/// Fetches the files of a full backup and sees that each is what was saved.
+fn bring_all(a: &Archive, f: &Full, stage: &Path) -> io::Result<()> {
+    std::fs::DirBuilder::new().mode(0o700).create(stage)?;
+    let pieces = a.pieces(&f.name)?;
+    let next = AtomicUsize::new(0);
+    let bad = Mutex::new(None);
+    std::thread::scope(|s| {
+        for _ in 0..HANDS.min(pieces.len()) {
+            s.spawn(|| {
+                while let Some(p) = pieces.get(next.fetch_add(1, Relaxed))
+                    && bad.lock().unwrap().is_none()
+                {
+                    if let Err(e) = a.bring(p, stage) {
+                        *bad.lock().unwrap() = Some(e);
+                    }
+                }
+            });
+        }
+    });
+    bad.into_inner().unwrap().map_or(Ok(()), Err)?;
+    File::open(stage)?.sync_all()
+}
+fn go_on(a: &Archive, l: &Line, f: &Full, before: Option<Before>, stage: &Path, mut notes: Vec<String>) -> Res<Done> {
+    let logged = f.end.ts > 0;
+    let db = Db::open(text(stage)?, logged, None).or_else(|e| at(Path::new(&f.name), e))?;
+    let begin = db.log.last();
+    let (mut entries, mut left) = (0, None);
+    if logged {
+        let parts = a.parts(&l.id)?;
+        let (chain, end) = chain(&parts, begin);
+        let more = parts.iter().find(|p| p.from.ts > end.ts);
+        let mut to = Replay::new(&db, before);
+        'all: for p in chain {
+            let mut b = vec![];
+            let r = a.vault.get(&p.name).and_then(|mut o| o.read_to_end(&mut b));
+            if let Err(e) = r {
+                return err(1, format!("changes are damaged: {e}. What came before them can be restored with --before {}:{}", p.from.ts >> 32, p.from.ts as u32 + 1));
+            }
+            let recs = get_recs(&b)?;
+            // whole groups that are not there yet
+            let (mut i, mut from, mut whole) = (0, 0, 0);
+            while i < recs.len() {
+                let first = i;
+                while recs[i].part && i + 1 < recs.len() {
+                    i += 1;
+                }
+                i += 1;
+                let Some(s) = recs[i - 1].stamp() else { return err(1, format!("{} is damaged", p.name)) };
+                if s.ts <= begin.ts {
+                    (from, whole) = (i, i);
+                } else if to.reached(&s) {
+                    to.run(&recs[from..whole])?;
+                    left = Some(describe(&db, &recs[first..i]));
+                    break 'all;
+                } else {
+                    whole = i;
+                }
+            }
+            to.run(&recs[from..whole])?;
+        }
+        entries = to.entries;
+        if left.is_none() {
+            let last = db.log.last();
+            match (more, before) {
+                (Some(m), Some(b)) => return err(1, format!("changes between {} and {} are missing from the backup, so {b} can't be restored. --before {}:{} brings back everything up to there", when(&last), when(&m.from), last.ts >> 32, last.ts as u32 + 1)),
+                (Some(m), None) => notes.push(format!("WARNING: this is not the newest data. Changes between {} and {} are missing from the backup, and no full backup has been made since", when(&last), when(&m.from))),
+                (None, Some(Before::Time(ms))) if a.told(&l.id) >= ms => {} // nothing happened between the last change and that moment
+                (None, Some(b)) => notes.push(format!("WARNING: the backup holds no change from {b} or later. If there were more changes before that moment, they had not been saved")),
+                (None, None) => {}
+            }
+        }
+    }
+    let done = Done { entries, last: db.log.last(), left, set: Some(l.name.clone()).filter(|n| !n.is_empty()), notes };
+    db.log.close();
+    drop(db);
+    if logged {
+        Repl::alone_from_here(stage, stage, done.last.term)?;
+    }
+    Ok(done)
 }
 /// Was the record with this optime written at the same millisecond here? Servers that were set up at the same time may have the
 /// same optimes.
