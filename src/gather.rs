@@ -41,6 +41,18 @@ pub fn fields(key: &Key, accs: &[AccDef]) -> Option<Vec<String>> {
     o.dedup();
     (ok && !o.is_empty()).then_some(o)
 }
+/// Is it something that columns are nearly sure to be faster for? Others may turn out to have too many different values on the way.
+pub fn easy(key: &Key, accs: &[AccDef]) -> bool {
+    fn plain(e: &Ex) -> bool {
+        match e {
+            Ex::Path(None, _) => true,
+            Ex::Obj(v) => v.iter().all(|x| plain(&x.1)),
+            Ex::Call(c) => grain(c).is_some() || matches!(c.name(), "$add" | "$multiply" | "$subtract" | "$dateDiff") && c.args.iter().all(plain),
+            _ => e.constant().is_some(),
+        }
+    }
+    !matches!(key, Key::Bucket(..)) && plain(key.ex()) && accs.iter().all(|a| plain(&a.arg))
+}
 fn named(e: &Ex) -> Vec<String> {
     let mut o = vec![];
     e.deps(&mut o);

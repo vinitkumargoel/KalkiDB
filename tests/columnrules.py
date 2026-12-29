@@ -19,6 +19,10 @@ def fill(t, n, doc):
 def reads(c, query):
     """The query has to use columns."""
     n = status(c)["columnReads"]; query(); assert status(c)["columnReads"] > n
+def settle(c):
+    """Waits until the thread that makes columns has nothing left to do."""
+    n = -1
+    while n != (n := status(c)["columnBytes"]): time.sleep(0.15)
 def waits(t, query, times=4):
     """Nobody who writes meanwhile waits for long."""
     l, stop = [], threading.Event()
@@ -58,9 +62,9 @@ def strings_that_differ(c, t):
     fill(t, 150000, lambda i: {"_id": i, "name": f"somebody {i}", "b": i % 90})
     q = [{"$group": {"_id": "$name", "n": {"$sum": "$b"}}}, {"$group": {"_id": None, "n": {"$sum": "$n"}, "of": {"$sum": 1}}}]
     before = status(c)["columnBytes"]
-    for _ in range(5): assert list(t.aggregate(q)) == [{"_id": None, "n": sum(i % 90 for i in range(150000)), "of": 150000}] and status(c)["columnBytes"] <= before + 1000, status(c)
+    for _ in range(5): assert list(t.aggregate(q)) == [{"_id": None, "n": sum(i % 90 for i in range(150000)), "of": 150000}]; settle(c); assert status(c)["columnBytes"] <= before + 1000, status(c)
     find = lambda: [d["_id"] for d in t.find({"name": "somebody 77"})]
-    for _ in range(4): assert find() == [77]
+    for _ in range(4): assert find() == [77]; settle(c)
     reads(c, find)  # which still gets one
 
 @rule()
@@ -92,7 +96,7 @@ def an_index_that_covers(c, t):
     q = lambda n: [{"$match": {"a": {"$lt": n}, "b": {"$gte": 3}}}, {"$group": {"_id": None, "n": {"$sum": 1}, "v": {"$sum": "$v"}, "w": {"$max": "$w"}, "l": {"$min": "$w"}}}]
     t.create_index([("a", 1), ("b", 1), ("v", 1), ("w", 1)])
     want = {n: groups(t, *q(n)) for n in (1, 2)}; assert status(c)["columnReads"] == 0
-    for _ in range(3): assert groups(t, *q(2), hint={"$natural": 1}) == want[2]
+    for _ in range(3): assert groups(t, *q(2), hint={"$natural": 1}) == want[2]; settle(c)
     reads(c, lambda: groups(t, *q(2)))
     for k in (1, 2): assert groups(t, *q(k)) == want[k]
     t.insert_one({"_id": -1, "a": 0, "b": 5, "v": 0.5, "w": 10 ** 9}); want = groups(t, *q(2), hint={"$natural": 1})
@@ -111,14 +115,28 @@ def an_index_with_fields_inside_documents(c, t):
 def the_second_query(c, t):
     fill(t, 50000, lambda i: {"_id": i, "a": i % 50, "b": i, "c": i % 9, "d": i, "e": i})
     for q in [lambda: t.count_documents({"a": 1}), lambda: list(t.find().sort("b", 1).limit(3)), lambda: t.distinct("c"), lambda: list(t.aggregate([{"$group": {"_id": None, "n": {"$sum": "$d"}}}])), lambda: list(t.aggregate([{"$match": {"e": 1}}, {"$group": {"_id": None, "n": {"$push": "$$ROOT"}}}]))]:
-        before = status(c)["columnBytes"]; q(); once = status(c)["columnBytes"]; q(); twice = status(c)["columnBytes"]
-        assert once == before < twice, (before, once, twice)
+        before = status(c)["columnBytes"]; q(); once = status(c)["columnBytes"]; q(); settle(c); twice = status(c)["columnBytes"]
+        assert once == before < twice, (before, once, twice); reads(c, q)
+
+@rule()
+def the_second_takes_no_longer(c, t):
+    """Columns are made beside the queries: none of them waits for that, and one that reads all documents goes over to them once they are there."""
+    fill(t, 600000, lambda i: {"_id": i, "at": i, "k": f"k{i % 20}", "a": i % 70001, "b": i % 7, "c": i % 90, "pad": "x" * 200}); t.create_index("at")
+    few = [{"$match": {"at": {"$gte": 580000}, "b": {"$ne": 3}}}, {"$group": {"_id": "$c", "n": {"$sum": "$a"}}}, {"$sort": {"_id": 1}}]
+    all = [{"$group": {"_id": {"k": "$k", "b": "$b"}, "n": {"$sum": 1}, "s": {"$sum": "$a"}, "m": {"$avg": "$c"}}}, {"$sort": {"_id": 1}}]
+    for p in few, all:
+        l, said = [], []
+        for _ in range(60): a = time.time(); said.append(list(t.aggregate(p))); l.append((time.time() - a) * 1000)
+        settle(c); a = time.time(); said.append(list(t.aggregate(p))); last = (time.time() - a) * 1000
+        print(f"  {l[0]:.0f} ms, then {l[1]:.0f}, {l[2]:.0f}, {l[3]:.0f} ms, in the end {last:.0f} ms")
+        assert said.count(said[0]) == 61; reads(c, lambda: list(t.aggregate(p)))
+        assert max(l[1:]) < l[0] * 1.5 + 15 and last < l[0], l
 
 @rule("--columnMemory", "2")
 def columns_in_use_stay(c, t):
     """One that doesn't fit takes no room from another that is in use."""
     fill(t, 260000, lambda i: {"_id": i, "a": i % 50, "b": i})
-    for _ in range(3): t.count_documents({"a": 1})
+    for _ in range(3): t.count_documents({"a": 1}); settle(c)
     held = status(c)["columnBytes"]
     for i in range(4):
         t.count_documents({"b": 1}); assert status(c)["columnBytes"] >= held; reads(c, lambda: t.count_documents({"a": 1}))
@@ -128,8 +146,8 @@ def columns_in_use_stay(c, t):
 def one_that_is_not_finished(c, t):
     """While the column of one field is in the making, others are used all the same, also after writes."""
     fill(t, 800000, lambda i: {"_id": i, "a": i % 50, "b": i, "pad": "x" * 200})
-    for _ in range(3): t.count_documents({"a": 1})
-    for _ in range(2):  # the second one begins to make a column
+    for _ in range(3): t.count_documents({"a": 1}); settle(c)
+    for _ in range(2):  # the second one has a column made
         try: t.count_documents({"b": 1}, maxTimeMS=8); print("  (it was finished too soon to tell)")
         except PyMongoError: pass
     for i in range(5): t.update_one({"_id": i}, {"$set": {"a": 1}}); reads(c, lambda: t.count_documents({"a": 1}))
@@ -159,7 +177,7 @@ def values_nobody_asks_for(c, t):
 def costly_patterns(c, t):
     """They are not tried on all values of a column with writers waiting, but on the documents that need it."""
     fill(t, 60000, lambda i: {"_id": i, "a": i % 5000, "s": "a" * 10 + str(i % 30000)})
-    for _ in range(3): t.count_documents({"a": 1}); t.distinct("s", {"a": 2})
+    for _ in range(3): t.count_documents({"a": 1}); t.distinct("s", {"a": 2}); settle(c)
     q = {"a": 3, "s": {"$regex": r"^(a|aa|a.?)+\\1$"}}
     def ask(): a = time.time(); t.count_documents(q); l.append(time.time() - a)
     l = []; waits(t, ask, 3); print(f"  {l[-1] * 1000:.0f} ms"); assert min(l) < 1, l
@@ -170,7 +188,7 @@ def chance_is_asked_once(c, t):
     for f in [{"a": 3, "$sampleRate": 0.5}, {"a": 3, "$expr": {"$lt": [{"$rand": {}}, 0.5]}}]:
         for _ in range(5): assert len(list(t.find(f).sort("b", 1).limit(300))) == 300
     t.delete_many({}); fill(t, 100000, lambda i: {"_id": i, "a": 1 if i % 10 == 0 else [2], "b": i})
-    for _ in range(3): t.distinct("b", {"a": 1})
+    for _ in range(3): t.distinct("b", {"a": 1}); settle(c)
     l = [n for _ in range(6) for n in t.distinct("b", {"a": 1, "$sampleRate": 0.5})]
     for k in range(4): assert 0.45 < sum(k * 25000 <= n < (k + 1) * 25000 for n in l) / 15000 < 0.55, k
 
@@ -181,7 +199,7 @@ def new_texts_meanwhile(c, t):
     def write():
         while not stop.is_set(): t.update_one({"_id": random.randrange(300000)}, {"$set": {"s": f"new {random.random()}"}}); n.append(1); time.sleep(0.002)
     for q in [lambda: list(t.find().sort("s", -1).limit(10)), lambda: list(t.aggregate([{"$group": {"_id": "$g", "m": {"$max": "$s"}}}]))]:
-        for _ in range(3): q()
+        for _ in range(3): q(); settle(c)
         stop.clear(); w = threading.Thread(target=write); w.start(); l = []
         for _ in range(60): a = time.time(); q(); l.append(time.time() - a)
         stop.set(); w.join(); print(f"  {sorted(l)[30] * 1000:.0f} ms beside {len(n)} new texts"); assert sorted(l)[30] < 0.15, l
@@ -199,10 +217,10 @@ def one_write_before_each_query(c, t):
     """What turns out not to be possible with columns alone still uses the one of the filter."""
     fill(t, 300000, lambda i: {"_id": i, "city": i % 300, "arr": [i, i + 1], "g": i % 9, **({"s": "x" * 900 + str(i % 5000)} if i < 60000 else {})})
     for q in [lambda: list(t.find({"city": 7}).sort("arr", 1).limit(10)), lambda: t.distinct("arr", {"city": 7}), lambda: list(t.aggregate([{"$match": {"city": 7}}, {"$group": {"_id": "$arr"}}]))]:
-        for _ in range(4): q()
+        for _ in range(4): q(); settle(c)
         for i in range(4): t.update_one({"_id": i}, {"$inc": {"city": 1}}); reads(c, q)
     def most(op): return lambda: list(t.aggregate([{"$group": {"_id": "$g", "s": {op: "$s"}}}, {"$project": {"n": {"$strLenCP": {"$toString": {"$type": "$s"}}}}}]))
-    for _ in range(3): most("$max")()
+    for _ in range(3): most("$max")(); settle(c)
     for _ in range(3): most("$push")()
     reads(c, most("$max"))
 
@@ -211,7 +229,7 @@ def one_odd_value(c, t):
     """One double among dates or longs does not make their column useless."""
     fill(t, 50000, lambda i: {"_id": i, "d": datetime.datetime(2020, 1, 1) + datetime.timedelta(minutes=i), "l": Int64(i * 10 ** 9)}); t.insert_one({"_id": -1, "d": 1.5, "l": 1.5})
     for q, n in [({"d": {"$lt": datetime.datetime(2020, 1, 1, 1)}}, 60), ({"l": {"$gte": 49000 * 10 ** 9}}, 1000)]:
-        for _ in range(3): t.count_documents(q)
+        for _ in range(3): t.count_documents(q); settle(c)
         reads(c, lambda: t.count_documents(q)); assert t.count_documents(q) == n
 
 @rule()
@@ -263,14 +281,14 @@ def null_in_an_index(c, t):
 def groups_count_their_memory(c, t):
     fill(t, 200000, lambda i: {"_id": i, "s": "x" * 100 + str(i % 9000)}); memory = lambda: c.admin.command("serverStatus")["mem"]["resident"]
     p = [{"$group": {"_id": None, **{f"f{i}": {"$max": {"$concat": ["$s", "$s", str(i)]}} for i in range(100)}}}]
-    for _ in range(3): t.distinct("s")
+    for _ in range(3): t.distinct("s"); settle(c)
     before = memory(); list(t.aggregate(p)); list(t.aggregate(p)); assert memory() - before < 60, (before, memory())
 
 @rule()
 def large_lists(c, t):
     """What collects much stops at its memory limit, and lets writers in between."""
     fill(t, 200000, lambda i: {"_id": i, "s": "x" * 900 + str(i % 5000)})
-    for _ in range(3): t.distinct("s")
+    for _ in range(3): t.distinct("s"); settle(c)
     pid = c.admin.command("serverStatus")["pid"]; peak = lambda: int(next(l for l in open(f"/proc/{pid}/status") if l.startswith("VmHWM")).split()[1]) >> 10
     before = peak()
     def ask():

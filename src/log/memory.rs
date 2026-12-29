@@ -1,5 +1,7 @@
 //! What of the data files is in memory, and reading ahead what will be needed from them.
 use super::*;
+pub(super) use sys::can_wait;
+use sys::PAGE;
 
 /// For so many seconds after a document was not in memory, all are looked for before they are read.
 pub(super) const COLD: u32 = 30;
@@ -16,7 +18,7 @@ pub(super) const AHEAD: u64 = 8;
 pub(super) const BEHIND: u64 = 250;
 /// How often this process had to wait for the disk where nobody had looked first, for the log or anything else.
 pub(super) fn waited() -> i64 {
-    crate::work::rusage().ru_majflt as i64
+    sys::usage().waited
 }
 /// Milliseconds since the first call, and one more.
 pub(super) fn millis() -> u64 {
@@ -69,8 +71,7 @@ pub(super) fn soon(at: usize, n: usize) {
     if packed::bring_soon(at, n) {
         return;
     }
-    // SAFETY: advice only.
-    (0..n).step_by(STEP).for_each(|i| _ = unsafe { libc::madvise((at + i) as *mut _, STEP.min(n - i), libc::MADV_WILLNEED) });
+    (0..n).step_by(STEP).for_each(|i| sys::advise((at + i) as *mut u8, STEP.min(n - i), sys::Read::Soon));
 }
 /// Reads these parts from the disk, all at once, and waits for them. With no lock held: that is the point of it.
 pub fn fetch(want: &mut Want) {
@@ -79,8 +80,7 @@ pub fn fetch(want: &mut Want) {
     for (at, n) in want.drain(..) {
         packed::bring(at, n);
         if can_wait() {
-            // SAFETY: changes nothing that can be seen, and ends where nothing is mapped or the file does.
-            unsafe { libc::madvise(at as *mut _, n, libc::MADV_POPULATE_READ) };
+            sys::read_in(at, n);
             if one {
                 paced(from.elapsed());
             }
@@ -93,21 +93,13 @@ pub fn fetch(want: &mut Want) {
         }
     }
 }
-/// Can the kernel wait for what is read from the disk? Linux before 5.14 can't.
-pub(super) fn can_wait() -> bool {
-    static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // SAFETY: with no length it only says whether it knows this advice.
-    *CAN.get_or_init(|| unsafe { libc::madvise(std::ptr::null_mut(), 0, libc::MADV_POPULATE_READ) } == 0)
-}
 /// Are these bytes of the map in memory? Also true when there is no telling.
 pub fn in_memory(at: usize, n: usize) -> bool {
-    const PAGE: usize = 4096;
     let (mut a, end) = (at & !(PAGE - 1), at + n);
     let mut v = [0u8; 256];
     while a < end {
         let n = (end - a).div_ceil(PAGE).min(v.len());
-        // SAFETY: v has a byte for each page.
-        if unsafe { libc::mincore(a as *mut _, n * PAGE, v.as_mut_ptr().cast()) } != 0 {
+        if !sys::resident(a, &mut v[..n]) {
             return true;
         }
         if v[..n].iter().any(|p| p & 1 == 0) {
@@ -162,8 +154,7 @@ impl Asked {
         if log.wide.load(Relaxed) {
             // What has been read makes room first, not what others read again and again. And the kernel reads ahead only as far as
             // room is found at once.
-            // SAFETY: advice only.
-            unsafe { libc::madvise(log.addr((piece - 1) * PIECE).cast(), PIECE as usize, libc::MADV_COLD) };
+            sys::cool(log.addr((piece - 1) * PIECE), PIECE as usize);
         }
     }
     /// The same for a scan that can let go of its lock. True: the disk has yet to read it, and `want` says what to wait for.
@@ -211,11 +202,11 @@ impl Log {
             }
         }
         let at = self.addr(off) as usize;
-        let last = (at + RHDR - 1) / 4096;
+        let last = (at + RHDR - 1) / PAGE;
         let (note, now) = (&FOUND[last % FOUND.len()], (last as u64) << 32 | self.second.load(Relaxed) as u64);
         let there = (note.load(Relaxed) == now || in_memory(at, RHDR)) && {
             note.store(now, Relaxed);
-            let (size, seen) = (self.rec(off).size as usize, (last + 1) * 4096 - at);
+            let (size, seen) = (self.rec(off).size as usize, (last + 1) * PAGE - at);
             size <= seen || in_memory(at + seen, size - seen)
         };
         if !there && self.cold.load(Relaxed) != COLD {
@@ -236,11 +227,11 @@ impl Log {
             if n as u64 <= AROUND / 2 && PACE.load(Relaxed) > SLOW && self.around.load(Relaxed) > 0 {
                 self.around.fetch_sub(AROUND as i64, Relaxed);
                 let from = (off & !(AROUND - 1)).min(SEG - AROUND + off / SEG * SEG);
-                let n = (off - from) + (n as u64 + 4095 & !4095);
+                let n = (off - from) + (n as u64).next_multiple_of(PAGE as u64);
                 want.push((self.addr(from) as usize, n.max(AROUND).min(SEG - from % SEG) as usize));
                 return true;
             }
-            want.push((at & !4095, n + at % 4096));
+            want.push((at & !(PAGE - 1), n + at % PAGE));
         }
         !there
     }
@@ -256,7 +247,7 @@ impl Log {
     }
     /// A part of the map that holds the records of a segment from `off` on, for fetch().
     pub fn part(&self, off: u64, len: u64) -> (usize, usize) {
-        (self.addr(off) as usize & !4095, len.min(SEG - off % SEG) as usize + (off % 4096) as usize)
+        (self.addr(off) as usize & !(PAGE - 1), len.min(SEG - off % SEG) as usize + off as usize % PAGE)
     }
     /// Asks the kernel to read the pages from off on, for a scan about to reach them.
     pub fn prefetch(&self, off: u64, len: usize) {

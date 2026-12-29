@@ -14,10 +14,10 @@ use crate::pull::{Place, get_recs, place};
 use crate::repl::Repl;
 use crate::replay::Applier;
 use crate::store::{Db, RESTORING as STAGE};
+use crate::sys::{self, DirBuilderExt, OpenOptionsExt};
 use crate::vault::Key;
 use std::fs::{File, TryLockError};
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering::*};
@@ -237,7 +237,7 @@ fn source(dir: &Path) -> Res<Option<File>> {
 fn bring(file: &Path, to: &Path) -> io::Result<()> {
     let to = to.join(file.file_name().unwrap());
     // a file that is not to be written to could not be opened under the new name either
-    if file.metadata()?.mode() & 0o200 != 0 && std::fs::hard_link(file, &to).is_ok() {
+    if !sys::is_read_only(&file.metadata()?) && std::fs::hard_link(file, &to).is_ok() {
         return Ok(());
     }
     let mut new = File::options().write(true).create_new(true).mode(0o600).open(&to)?;
@@ -252,14 +252,14 @@ fn settle(stage: &Path, to: &Path) -> Res<()> {
     for f in files {
         std::fs::rename(&f, to.join(f.file_name().unwrap()))?;
     }
-    File::open(to)?.sync_all()?;
+    sys::sync_dir(to)?;
     match std::fs::rename(stage.join("catalog"), to.join("catalog")) {
         // of a database that nobody has written to
         Err(e) if e.kind() == ErrorKind::NotFound && !std::fs::read_dir(to)?.flatten().any(|f| f.path().extension().is_some_and(|x| x == "seg")) => {}
         r => r?,
     }
     std::fs::remove_dir_all(stage)?;
-    File::open(to)?.sync_all()?;
+    sys::sync_dir(to)?;
     Ok(())
 }
 fn text(p: &Path) -> Res<&str> {
@@ -473,7 +473,7 @@ fn bring_all(a: &Archive, f: &Full, stage: &Path) -> io::Result<()> {
         }
     });
     bad.into_inner().unwrap().map_or(Ok(()), Err)?;
-    File::open(stage)?.sync_all()
+    sys::sync_dir(stage)
 }
 fn go_on(a: &Arc<Archive>, l: &Line, f: &Full, before: Option<Before>, stage: &Path, mut notes: Vec<String>) -> Res<Done> {
     let logged = f.end.ts > 0;
