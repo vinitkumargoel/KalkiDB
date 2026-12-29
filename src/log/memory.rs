@@ -21,9 +21,14 @@ pub(super) fn waited() -> i64 {
     sys::usage().waited
 }
 /// Milliseconds since the first call, and one more.
-pub(super) fn millis() -> u64 {
+pub fn millis() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+/// How long ago that was. 0 stands for nothing.
+pub fn ago(t: &AtomicU64) -> std::time::Duration {
+    let at = t.load(Relaxed);
+    std::time::Duration::from_millis(if at == 0 { 0 } else { millis().saturating_sub(at) })
 }
 /// How many microseconds the disk takes lately to come up with a document. 0: not known yet.
 pub(super) static PACE: AtomicU32 = AtomicU32::new(0);
@@ -244,6 +249,14 @@ impl Log {
     pub fn lags(&self) -> bool {
         let t = self.flushing.load(Relaxed);
         t != 0 && millis().saturating_sub(t) >= BEHIND && self.synced() < self.written()
+    }
+    /// For how long the disk has been at the same write or flush. A disk that is gone without an error never ends it.
+    pub fn stuck(&self) -> std::time::Duration {
+        ago(&self.flushing).max(ago(&self.pushing)).max(self.blocked())
+    }
+    /// The same for what is done with the end of the log locked, so that nobody gets any further.
+    pub fn blocked(&self) -> std::time::Duration {
+        ago(&self.holding)
     }
     /// A part of the map that holds the records of a segment from `off` on, for fetch().
     pub fn part(&self, off: u64, len: u64) -> (usize, usize) {

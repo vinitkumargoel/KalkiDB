@@ -1024,6 +1024,12 @@ pub fn random(b: &mut [u8]) -> bool {
     // SAFETY: fills b.
     unsafe { BCryptGenRandom(null_mut(), b.as_mut_ptr(), b.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0 }
 }
+/// Would end every connection. Windows has no list of them to go by, so here clients wait until their own time is up, or this process ends.
+pub fn cut_all(_doors: bool) {}
+/// Ends the process without another look at anything.
+pub fn end_now() -> ! {
+    std::process::abort()
+}
 
 #[cfg(test)]
 mod tests {

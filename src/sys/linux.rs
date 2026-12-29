@@ -490,6 +490,28 @@ pub fn errno() -> *mut i32 {
     unsafe { libc::__errno_location() }
 }
 
+/// Ends every connection there is, whoever holds it. A thread that waits for a dead disk can't close its own, and their clients
+/// would wait as long as it does instead of going to another member. Those who connect again get in, unless `doors` are to be shut too.
+pub fn cut_all(doors: bool) {
+    for f in std::fs::read_dir("/proc/self/fd").into_iter().flatten().flatten() {
+        let Some(fd) = f.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
+        // SAFETY: neither call touches our memory beyond `a`. On anything but a socket they fail, and a connection that another
+        // thread closes meanwhile was to end anyway.
+        unsafe {
+            let mut a: libc::sockaddr_storage = std::mem::zeroed();
+            let mut n = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            let of = if doors { libc::getsockname } else { libc::getpeername };
+            if of(fd, (&raw mut a).cast(), &mut n) == 0 && matches!(a.ss_family as i32, libc::AF_INET | libc::AF_INET6) {
+                libc::shutdown(fd, libc::SHUT_RDWR);
+            }
+        }
+    }
+}
+/// Ends the process without another look at anything.
+pub fn end_now() -> ! {
+    // SAFETY: it does not return.
+    unsafe { libc::_exit(1) }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

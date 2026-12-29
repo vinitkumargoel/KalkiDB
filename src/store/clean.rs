@@ -127,12 +127,27 @@ impl Db {
     /// The newest segment that no member needs for its first copy, given the oldest one of the oplog. Nobody may hold on to too
     /// much, or to anything when the disk fills up: it has to start over then.
     pub(super) fn uncopied(&self, oplog: u64) -> u64 {
-        let mut all = self.copying.lock().unwrap();
-        all.retain(|_, c| c.1.elapsed() < SILENT);
-        match all.values().map(|c| c.0).min() {
-            Some(q) if !self.log.tight_for(4 * crate::log::SEG) => q.saturating_sub(1).max(oplog.saturating_sub(FOR_COPIES)),
+        let least = oplog.saturating_sub(FOR_COPIES);
+        let copies = {
+            let mut all = self.copying.lock().unwrap();
+            all.retain(|_, c| c.1.elapsed() < SILENT);
+            all.values().map(|c| c.0.max(least)).min()
+        };
+        // for one that is too far back already nothing need be kept any more
+        let bottom = self.log.bottom().0.max(least);
+        let away = self.away.lock().unwrap().iter().map(|&ts| self.log.seek(ts).0).filter(|&q| q >= bottom).min();
+        match copies.into_iter().chain(away).min() {
+            Some(q) if q <= oplog && !self.log.tight_for(4 * crate::log::SEG) => q.saturating_sub(1).max(least),
             _ => u64::MAX,
         }
+    }
+    /// Where the logs of the other members end, as far as is known. Those that are down or behind will want what follows.
+    pub fn wait_for(&self, ends: Vec<u64>) {
+        *self.away.lock().unwrap() = ends;
+    }
+    /// Have damaged records been found?
+    pub fn is_hurt(&self) -> bool {
+        !self.hurt.lock().unwrap().is_empty()
     }
     /// `stuck`: segments that cannot be emptied for now.
     pub(super) fn victim(&self, stuck: &[usize]) -> Option<usize> {

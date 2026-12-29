@@ -34,10 +34,38 @@ impl Repl {
         });
         if bad.is_empty() { Ok(()) } else { err(74, format!("replSetInitiate quorum check failed because not all proposed set members responded affirmatively: {}", bad.join(", "))) }
     }
+    /// Puts a new configuration in force. A primary notes it in the log.
+    fn change(&self, srv: &Server, st: &mut State, c: Config, me: usize) -> Res<()> {
+        let version = c.version;
+        self.adopt(srv, st, c, Some(me))?;
+        if st.role == Role::Primary {
+            let d = oplog::doc(|o| {
+                o.str("msg", "Reconfig set");
+                o.int("version", version);
+            });
+            srv.db.log.put(NOTE, 0, 0, &oplog::noop(&d))?;
+        }
+        Ok(())
+    }
+    /// Lets a new member's vote count, now that it has the data. One at a time, each once the change before is on a majority.
+    pub(super) fn take_in(&self, srv: &Server, st: &mut State) {
+        let (Some(c), Some(me)) = (&st.kept.config, st.me) else { return };
+        let limit = st.timeout();
+        let ready = |i: usize| c.members[i].fresh && st.others[i].up(limit) && st.others[i].role == Role::Secondary && st.others[i].applied.ts > 0;
+        let Some(i) = (0..c.members.len()).find(|&i| ready(i)).filter(|_| self.spread(st)) else { return };
+        let mut c = c.clone();
+        c.members[i].fresh = false;
+        (c.version, c.term) = (c.version + 1, st.kept.term);
+        let host = c.members[i].host.clone();
+        match self.change(srv, st, c, me) {
+            Ok(()) => eprintln!("replication: {host} has the data now, so its vote counts"),
+            Err(e) => eprintln!("replication: cannot store that the vote of {host} counts: {}", e.msg),
+        }
+    }
     /// Is the configuration in force, and everything written before it, on a majority?
     fn spread(&self, st: &State) -> bool {
         let Some(c) = &st.kept.config else { return true };
-        let n = c.members.iter().zip(&st.others).enumerate().filter(|(i, (m, x))| m.votes > 0 && (Some(*i) == st.me || x.config == (c.version, c.term))).count();
+        let n = c.members.iter().zip(&st.others).enumerate().filter(|(i, (m, x))| m.vote() && (Some(*i) == st.me || x.config == (c.version, c.term))).count();
         n >= c.majority()
     }
     fn wait_for(&self, cx: &Cx, what: impl Fn(&State) -> bool) -> Res<bool> {
@@ -103,7 +131,7 @@ pub fn get_config(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if opt_bool(cx.body, "commitmentStatus", false) && st.role != Role::Primary {
         return err(NOT_PRIMARY, "commitmentStatus is only supported on primary.");
     }
-    o.doc("config", &c.to_doc());
+    o.doc("config", &c.shown());
     if opt_bool(cx.body, "commitmentStatus", false) {
         o.bool("commitmentStatus", true);
     }
@@ -136,6 +164,7 @@ pub fn reconfig(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         c.version = c.version.max(old.version) + 10_000 + (rd32(&random_bytes::<4>()) % 90_000) as i64;
     }
     c.id = c.id.or(old.id);
+    c.welcome(&old, force);
     c.may_follow(&old, force)?;
     let Some(me) = r.find_me(cx.srv, &c) else {
         return err(74, format!("No host described in new configuration with {{version: {}, term: {}}} for replica set {} maps to this node", c.version, c.term, c.name));
@@ -144,15 +173,9 @@ pub fn reconfig(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if st.kept.config.as_ref() != Some(&old) || st.kept.term != term {
         return err(109, "Cannot run replSetReconfig because the node is currently updating its configuration");
     }
-    let version = c.version;
     let able = c.members[me].electable();
-    r.adopt(cx.srv, &mut st, c, Some(me))?;
+    r.change(cx.srv, &mut st, c, me)?;
     if st.role == Role::Primary {
-        let d = oplog::doc(|o| {
-            o.str("msg", "Reconfig set");
-            o.int("version", version);
-        });
-        cx.srv.db.log.put(NOTE, 0, 0, &oplog::noop(&d))?;
         cx.lsn = cx.srv.db.log.written();
         if !able {
             r.step_down(cx.srv, &mut st);
@@ -213,7 +236,7 @@ pub fn status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.int("majorityVoteCount", c.majority() as i64);
     o.int("writeMajorityCount", c.write_majority() as i64);
     o.int("votingMembersCount", c.voters() as i64);
-    o.int("writableVotingMembersCount", c.members.iter().filter(|m| m.votes > 0 && !m.arbiter).count() as i64);
+    o.int("writableVotingMembersCount", c.members.iter().filter(|m| m.vote() && !m.arbiter).count() as i64);
     let d = o.begin_el(DOC, b"optimes");
     put_optime(o, "lastCommittedOpTime", &safe);
     o.date("lastCommittedWallTime", last.wall);
@@ -284,7 +307,7 @@ pub fn status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 /// Asks a member to stand for election at once, so that the set need not wait until it misses its primary.
-fn hand_over(st: MutexGuard<State>, to: Option<usize>) {
+pub(super) fn hand_over(st: MutexGuard<State>, to: Option<usize>) {
     let Some(host) = to.map(|i| st.others[i].host.clone()) else { return };
     drop(st);
     let ask = oplog::doc(|o| {
@@ -302,6 +325,40 @@ impl Repl {
         let level = |x: &Other| if secs == 0 { order(&x.applied) == order(&last) } else { x.applied.term == last.term && (x.applied.ts >> 32) + secs >= last.ts >> 32 };
         let fit = |i: &usize| Some(*i) != st.me && c.members[*i].electable() && st.others[*i].up(st.timeout()) && st.others[*i].role == Role::Secondary && level(&st.others[*i]);
         (0..c.members.len()).filter(fit).max_by(|a, b| c.members[*a].priority.total_cmp(&c.members[*b].priority))
+    }
+    /// The member that is to follow a primary whose disk no longer answers: the one that has got furthest.
+    pub(super) fn successor(&self, srv: &Server, st: &State) -> Option<usize> {
+        let c = st.kept.config.as_ref()?;
+        let term = srv.db.log.last().term;
+        let fit = |i: &usize| Some(*i) != st.me && c.members[*i].electable() && st.others[*i].up(st.timeout()) && st.others[*i].role == Role::Secondary && st.others[*i].applied.term == term;
+        (0..c.members.len()).filter(fit).max_by_key(|&i| (st.others[i].applied.ts, (c.members[i].priority * 1000.0) as i64))
+    }
+    /// Would a majority be well without this member?
+    pub(super) fn spared(&self, st: &State) -> bool {
+        let Some(c) = &st.kept.config else { return false };
+        let well = |i: usize, x: &Other| c.members[i].vote() && !c.members[i].arbiter && x.up(st.timeout()) && matches!(x.role, Role::Primary | Role::Secondary) && !x.damaged;
+        st.others.iter().enumerate().filter(|(i, x)| Some(*i) != st.me && well(*i, x)).count() >= c.majority()
+    }
+    /// Holds the writes back for a moment, if a member is close behind, until it is level. None: it did not get there, and writes go on, or
+    /// this member is no longer primary.
+    pub(super) fn level<'a>(&'a self, srv: &Server, mut st: MutexGuard<'a, State>) -> (MutexGuard<'a, State>, Option<usize>) {
+        if self.follower(srv, &st, 2).is_none() {
+            return (st, None);
+        }
+        let term = st.kept.term;
+        srv.db.log.allow(None);
+        let brief = Instant::now() + Duration::from_millis(500);
+        while st.kept.term == term && st.role == Role::Primary && self.follower(srv, &st, 0).is_none() && Instant::now() < brief {
+            st = self.told.wait_timeout(st, Duration::from_millis(5)).unwrap().0;
+        }
+        if st.role != Role::Primary || st.kept.term != term {
+            return (st, None);
+        }
+        let next = self.follower(srv, &st, 0);
+        if next.is_none() {
+            srv.db.log.allow(Some(term as u32));
+        }
+        (st, next)
     }
     /// A server that is told to stop hands over first, if it can do so soon.
     pub fn leave(&self, srv: &Server) {
@@ -359,21 +416,14 @@ pub fn stepdown(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     let end = Instant::now() + Duration::from_secs(wait as u64);
     let next = loop {
-        // close behind: hold the writes back for a moment, and it will be level
-        if r.follower(cx.srv, &st, 2).is_some() {
-            let term = st.kept.term;
-            cx.srv.db.log.allow(None);
-            let brief = Instant::now() + Duration::from_millis(500);
-            while st.kept.term == term && st.role == Role::Primary && r.follower(cx.srv, &st, 0).is_none() && Instant::now() < brief {
-                st = r.told.wait_timeout(st, Duration::from_millis(5)).unwrap().0;
-            }
-            if st.role != Role::Primary || st.kept.term != term {
-                return err(STEPPED_DOWN, "While waiting for secondaries to catch up before stepping down, this node decided to step down for other reasons");
-            }
-            if let Some(i) = r.follower(cx.srv, &st, 0) {
-                break Some(i);
-            }
-            cx.srv.db.log.allow(Some(term as u32));
+        let term = st.kept.term;
+        let next;
+        (st, next) = r.level(cx.srv, st);
+        if st.role != Role::Primary || st.kept.term != term {
+            return err(STEPPED_DOWN, "While waiting for secondaries to catch up before stepping down, this node decided to step down for other reasons");
+        }
+        if next.is_some() {
+            break next;
         }
         if Instant::now() >= end {
             if force {
@@ -403,7 +453,7 @@ pub fn stepup(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if st.role == Role::Primary {
         return Ok(());
     }
-    if st.role != Role::Secondary || st.maintenance > 0 {
+    if st.role != Role::Secondary || st.resting() {
         return err(125, "Election failed.");
     }
     st.frozen = None;
