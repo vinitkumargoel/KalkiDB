@@ -5,7 +5,7 @@ mod signals;
 use crate::types::show;
 use crate::base::cluster_part;
 use crate::base::cluster_part::Part;
-use crate::backups::{archive, restore};
+use crate::backups::{keeper, restore, tool};
 use crate::base::stop::{on_quit, quit};
 use crate::base::{sys, work};
 use crate::base::report::say;
@@ -33,7 +33,7 @@ pub fn main() {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("restore") => restore::command(args),
-        Some("backup") => archive::command(args),
+        Some("backup") => tool::command(args),
         Some("logs") => diary::export::command(args),
         Some("shell") => shell::command(args),
         Some(name) if cli::is(name) => cli::command(name, args),
@@ -111,7 +111,7 @@ fn serve() {
     make_root(&o, &srv);
     files_in_background(&o, &srv);
     let listeners = net::open(&o.bind, o.port).unwrap_or_else(|e| quit(e));
-    let saving = o.backup.take().map(|plan| archive::start(&srv, plan).unwrap_or_else(|e| bad(&o, e)));
+    let saving = o.backup.take().map(|plan| keeper::start(&srv, plan).unwrap_or_else(|e| bad(&o, e)));
     recent::watch(o.slow_ms);
     open_doors(&o, &srv);
     let ready = || {

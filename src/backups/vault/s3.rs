@@ -5,7 +5,8 @@
 //! container's role is asked for some.
 //!
 //! Every upload carries a SHA-256 of its bytes. The service checks it, and buckets that lock their objects ask for one.
-use super::{Item, Place, read_full};
+use super::seal::read_full;
+use super::{Item, Place};
 use crate::base::base64::base64;
 use crate::base::hash::hex;
 use crate::base::lock::Mutex;
