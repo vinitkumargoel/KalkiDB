@@ -257,6 +257,7 @@ impl Server {
                 if self.quit.load(Acquire) || crate::stopped() {
                     if let Some(t) = expiry {
                         self.expired.store(true, Release);
+                        self.db.maker.stop();
                         t.thread().unpark();
                         _ = t.join();
                     }

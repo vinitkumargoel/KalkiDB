@@ -531,6 +531,7 @@ pub struct Db {
     /// Held while indexes are saved.
     pub saving: Mutex<()>,
     pub log: Arc<Log>,
+    pub maker: crate::cols::Maker,
     /// The catalog's entries as last saved, by hash: collections by id, then users and roles.
     saved: Mutex<Saved>,
     /// What collections were called before, and the optime at which that ended, as far back as the log goes.
@@ -810,6 +811,7 @@ impl Db {
         let db = Db {
             dir: dir.into(),
             tidying: Mutex::default(),
+            maker: Default::default(),
             saving: Mutex::default(),
             log: Arc::new(log),
             saved: Mutex::default(),
