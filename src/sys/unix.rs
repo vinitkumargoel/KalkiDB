@@ -9,6 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 pub use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::Path;
+use std::time::Duration;
 
 pub(super) fn check(r: i32) -> io::Result<()> {
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
@@ -361,4 +362,14 @@ pub fn keep_alive(sock: &TcpStream) {
 pub fn lengthen_queue(l: &std::net::TcpListener) {
     // SAFETY: listening again only changes the length of the queue.
     unsafe { libc::listen(l.as_raw_fd(), 4096) };
+}
+/// How long this thread has had a processor.
+pub fn worked() -> Duration {
+    // SAFETY: a plain call that fills in our own variable.
+    let t = unsafe {
+        let mut t: libc::timespec = std::mem::zeroed();
+        libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t);
+        t
+    };
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
 }

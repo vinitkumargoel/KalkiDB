@@ -935,6 +935,15 @@ pub fn slices_of(_: u64) -> bool {
 // ---- time and chance ----
 
 #[inline]
+/// How long this thread has had a processor. Windows counts it in steps of 16 milliseconds.
+pub fn worked() -> Duration {
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut made, mut ended, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: fills in four numbers.
+    unsafe { GetThreadTimes(GetCurrentThread(), &mut made, &mut ended, &mut kernel, &mut user) };
+    let parts = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
+    Duration::from_nanos((parts(kernel) + parts(user)) * 100)
+}
 pub fn coarse_clock() -> i64 {
     // SAFETY: a plain query.
     unsafe { GetTickCount64() as i64 * 1000 }
