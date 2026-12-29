@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Columns (docs/columns.md) must not change any answer. Two servers get the same writes, one of them without columns, and must give
+the same to the byte for random filters, counts, sorts, $group and distinct, with indexes and without, while the types of the values
+change. Then documents are read beside writers.
+usage: columns.py <server binary> <two free ports> [seconds] [seed]
+Build the server with --features tiny-segments: small collections get columns then, and all limits are low."""
+import datetime, os, random, sys, threading, time
+import pymongo
+from bson import Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex, decode
+from bson.raw_bson import RawBSONDocument
+from pymongo.errors import BulkWriteError, OperationFailure
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from common.servers import Server
+
+exe, port = sys.argv[1], int(sys.argv[2]); seconds = float(sys.argv[3]) if len(sys.argv) > 3 else 30
+seed = int(sys.argv[4]) if len(sys.argv) > 4 else random.randrange(1 << 30)
+R = random.Random(seed)
+servers = [Server(exe, *more, port=port + i) for i, more in enumerate([[], ["--columnMemory", "0"]])]
+client = lambda i: servers[i].client(document_class=RawBSONDocument)
+
+DAY = datetime.datetime(2024, 1, 1)
+INT = lambda: R.randrange(-20, 20)
+BIG = lambda: R.randrange(-10**9, 10**9)
+LONG = lambda: Int64(R.choice([R.randrange(-20, 20), R.randrange(1 << 50), -(1 << 63), (1 << 63) - 1, (1 << 53) + 1]))
+REAL = lambda: R.choice([R.uniform(-20, 20), R.uniform(-20, 20), round(R.uniform(-9, 9), 1), 0.0, -0.0, 3.0])
+WILD = lambda: R.choice([float("nan"), float("inf"), float("-inf"), 1e300, 5e-324, 2.0**53, -1.0])
+FAR = lambda: R.choice([DATE, DATE, lambda: datetime.datetime(R.choice([1, 1960, 1975, 2019, 2026, 2100, 9999]), R.randrange(1, 13), 2, R.randrange(24), R.randrange(60), R.randrange(60))])()
+DATE = lambda: DAY + datetime.timedelta(days=R.randrange(-30, 30), milliseconds=R.choice([0, R.randrange(10**6)]))
+TEXT = lambda: R.choice(["a", "b", "B", "", "abc", "nobody", "x" * R.choice([3, 1500])]) + R.choice(["", str(R.randrange(200))])
+ODD = lambda: R.choice([lambda: None, lambda: [INT(), INT()], lambda: [], lambda: [TEXT(), None], lambda: {"x": INT()}, lambda: True, lambda: Decimal128(str(INT())), lambda: MinKey(), lambda: MaxKey(), lambda: ObjectId(b"%012d" % R.randrange(9)), lambda: Regex("^a"), lambda: b"\1\2", lambda: [{"x": 1}, {"x": 2}]])()
+SPAN = lambda: datetime.datetime(R.randrange(1975, 2030), R.randrange(1, 13), 2, R.randrange(24), R.randrange(60), R.randrange(60))
+KINDS = [INT, BIG, REAL, DATE, FAR, SPAN, TEXT, LONG, lambda: R.choice([INT, REAL])(), lambda: R.choice([INT, LONG])(), lambda: R.choice([REAL, WILD])(), lambda: R.choice([TEXT, INT, DATE, ODD, WILD])(), lambda: R.choice([1, 2, 3]), lambda: R.choice([INT, TEXT, lambda: None, lambda: None, lambda: None, MinKey, MaxKey, lambda: True])()]
+KINDS += [lambda: R.randrange(3000), lambda: Int64(10**12 + R.randrange(400))]  # whole numbers close together
+NAMES = ["a", "b", "c", "d", "o.x", "o.y", "p.q.r"]
+def fresh(): return {**{n: (R.choice(KINDS), R.choice([0, 0, 0, 0.02, 0.3])) for n in NAMES}, "lists": R.choice([0, 0.01, 0.01, 1])}
+def value(kind): return ODD() if R.random() < kind[1] / 2 else kind[0]()
+def doc(i, kinds):
+    d = {"_id": i}
+    for n, k in ((n, kinds[n]) for n in NAMES):
+        if R.random() < k[1] / 2: continue
+        *up, last = n.split("."); at = d
+        for u in up: at = at.setdefault(u, {})
+        at[last] = value(k)
+    if R.random() < kinds["lists"]: d["o"] = [{"x": value(kinds["o.x"])}] if kinds["lists"] == 1 else R.choice([1, None, [{"x": 1}, {"x": "a", "y": 2}], [], "s"])
+    return d
+def leaf(kinds):
+    n = R.choice(NAMES + ["o", "none", "a.0", "p.q"]); k = kinds.get(n, (INT, 0.2)); v = lambda: value(k) if R.random() < 0.9 else R.choice(KINDS)()
+    def plain():
+        x = v()
+        return 1 if isinstance(x, Regex) else x
+    op = R.choice([lambda: v(), lambda: v(), lambda: {R.choice(["$gt", "$lt", "$gte", "$lte", "$eq", "$ne"]): plain()}, lambda: {R.choice(["$gt", "$gte"]): plain(), R.choice(["$lt", "$lte"]): plain()}, lambda: {R.choice(["$in", "$nin"]): [v() for _ in range(R.randrange(5))]},
+                   lambda: {"$exists": R.random() < 0.5}, lambda: None, lambda: {"$type": R.choice(["int", "double", "string", "array", "null", "number", "date"])}, lambda: {"$mod": [R.randrange(1, 5), 0]}, lambda: {"$regex": R.choice(["^a", "1$", "B"]), "$options": R.choice(["", "i"])},
+                   lambda: {"$not": {"$gt": plain()}}, lambda: {"$size": 2}, lambda: {"$elemMatch": {"$gt": 0}}, lambda: {"$all": [plain()]}])()
+    return {n: op}
+def filter(kinds, deep=0):
+    r = R.random()
+    if r < 0.1 and not deep: return {}
+    if r < 0.7 or deep > 1: return leaf(kinds)
+    if r < 0.75: return {"$expr": R.choice([{"$gt": ["$a", "$b"]}, {"$eq": [{"$divide": ["$c", R.choice([0, 1])]}, 1]}])}
+    return {R.choice(["$and", "$or", "$nor", "$and"]): [filter(kinds, deep + 1) for _ in range(R.randrange(1, 4))]}
+F = lambda: "$" + R.choice(NAMES + ["o", "none"])
+def ex():
+    return R.choice([F, F, F, F, lambda: 1, lambda: 2.5, lambda: {R.choice(["$multiply", "$add"]): [F(), F()] + R.choice([[], [2], [1.5]])}, lambda: {"$subtract": [F(), R.choice([F(), 1, 0.5])]}, lambda: {"$multiply": [F(), {"$subtract": [1.0, F()]}]}, lambda: {"$year": F()}, lambda: {"$type": F()},
+                     lambda: {"$cond": [{"$gt": [F(), 0]}, F(), 1]}, lambda: {"$ifNull": [F(), "-"]}, lambda: {"$toLower": F()}, lambda: {"$dateTrunc": {"date": F(), "unit": R.choice(["week", "month", "hour", "minute", "second"]), **R.choice([{}, {"timezone": "America/St_Johns"}, {"binSize": 3}])}},
+                     lambda: {"$dateToString": {"date": F(), "format": R.choice(["%Y-%m", "%H", "%d %M", "%S"]), **R.choice([{}, {"timezone": "+05:30"}])}}, lambda: {R.choice(["$month", "$hour", "$dayOfWeek", "$isoWeek"]): R.choice([F(), {"date": F(), "timezone": "Asia/Kolkata"}])}, lambda: {"x": F(), "y": F()}, lambda: [F(), F()], LAPSE, LAPSE])()
+LAPSE = lambda: {"$dateDiff": {"startDate": F(), "endDate": F(), "unit": R.choice(["millisecond", "second", "minute", "hour", "hour", "day", "week", "month", "none", None]), **R.choice([{}, {}, {}, {"timezone": "America/St_Johns"}])}}
+def acc():
+    return R.choice([lambda: {R.choice(["$sum", "$avg"]): ex()}] * 4 + [lambda: {R.choice(["$min", "$max", "$first", "$last"]): ex()}] * 4 + [lambda: {"$count": {}}, lambda: {R.choice(["$push", "$addToSet"]): ex()}, lambda: {R.choice(["$stdDevPop", "$stdDevSamp"]): ex()},
+                     lambda: {"$top": {"output": F(), "sortBy": {"a": 1}}}, lambda: {R.choice(["$firstN", "$minN"]): {"input": F(), "n": 2}}, lambda: {"$mergeObjects": "$o"}])()
+def bands():
+    """$bucket with bounds of one type, as it asks for, which the values need not have."""
+    most, kind = R.choice([2, 3, 6, 40]), R.choice([INT, INT, REAL, LONG, BIG, DATE, SPAN, TEXT, lambda: R.choice([INT, LONG, REAL, WILD, lambda: Decimal128(str(INT()))])(), lambda: R.randrange(3000)])
+    few = {}
+    for x in (kind() for _ in range(most)): few.setdefault(float(x.to_decimal()) if isinstance(x, Decimal128) else "nan" if x != x else x, x)
+    at = [few[k] for k in sorted((k for k in few if k != "nan"))]
+    if "nan" in few: at.insert(0, few["nan"])  # less than all numbers
+    if len(at) < 2: at = [-20, 0, 5.5, 20]
+    return {"$bucket": {"groupBy": R.choice([F, F, F, ex])(), "boundaries": at, **R.choice([{"default": "other"}, {"default": MinKey()}, {"default": None}, {}]), **R.choice([{}, {"output": {f"n{i}": acc() for i in range(R.randrange(1, 4))}}])}}
+def sort(): return {n: R.choice([1, -1]) for n in R.sample(NAMES + ["_id", "none"], R.choice([1, 1, 1, 2, 3]))}
+def ask(c, q):
+    kind, *a = q
+    try:
+        if kind == "find": f, s, l, k = a; return [bytes(d.raw) for d in c.t.c.find(f, sort=s, limit=l, skip=k, batch_size=R.choice([0, 7]) if not l else 0)]
+        if kind == "count": return c.t.c.count_documents(a[0], **a[1])
+        if kind == "distinct": return repr(decode(c.t.command("distinct", "c", key=a[0], query=a[1], codec_options=c.codec_options).raw)["values"])
+        return [bytes(d.raw) for d in c.t.c.aggregate(a[0], **a[1])]
+    except OperationFailure as e: return (e.code, e.details["errmsg"])
+def index(c, k):
+    try: return c.t.c.create_index([(f, 1) for f in k.split(",")])
+    except OperationFailure as e:  # two arrays in one document
+        if e.code != 171: raise
+def alike(l):
+    def plain(x):
+        if isinstance(x, dict): return {k: plain(v) for k, v in x.items()}
+        if isinstance(x, list): return [plain(v) for v in x]
+        if isinstance(x, Decimal128): x = float(x.to_decimal())
+        return "nan" if x != x else f"{float(x) + 0.0:.9g}" if isinstance(x, (int, float)) and not isinstance(x, bool) else x
+    return sorted(repr(plain(decode(d))) for d in l) if isinstance(l, list) else l
+def by_index(k):
+    """An index may hold all that is asked for, where a missing field is null."""
+    k = k.split(","); E = lambda: "$" + R.choice(k); e = lambda: R.choice([E, lambda: {"$type": E()}, lambda: {"x": E()}, lambda: [E(), E()], lambda: {"$ifNull": [E(), "-"]}, lambda: {"$eq": [E(), None]}])()
+    return ("aggregate", [{"$match": {k[0]: R.choice([{"$gte": INT()}, {"$lt": TEXT()}, {"$gt": DATE()}, {"$gte": MinKey()}, {"$in": [INT(), None, TEXT()]}])}}, {"$group": {"_id": e(), **{f"n{i}": {R.choice(["$sum", "$min", "$max", "$avg"]): e()} for i in range(R.randrange(4))}}}], {})
+def query(kinds):
+    f = filter(kinds)
+    def group():
+        key = R.choice([lambda: None, F, F, F, ex, lambda: {"a": F(), "b": F()}, lambda: {"a": F()}])()
+        g = R.choice([{"$group": {"_id": key, **{f"n{i}": acc() for i in range(R.randrange(5))}}}] * 6 + [{"$count": "n"}, {"$sortByCount": F()}, bands()])
+        return ("aggregate", R.choice([[], [{"$match": f}]]) + [g] + R.choice([[], [], [{"$sort": {"_id": 1}}]]), {})
+    def top(): return ("aggregate", [{"$match": f}, {"$sort": sort()}] + R.choice([[], [{"$limit": R.randrange(1, 9)}]]) + R.choice([[], [{"$project": {"a": 1, "o": 1}}]]), {})
+    return R.choice([lambda: ("find", f, None, R.choice([0, 0, 1, 5]), R.choice([0, 0, 3]))] * 2 + [lambda: ("find", f, sort(), R.choice([0, 1, 3, 10, 40]), R.choice([0, 0, 0, 4]))] * 3 + [lambda: ("count", f, R.choice([{}, {}, {}, {"limit": 5}, {"skip": 3}]))] * 3
+                    + [lambda: ("distinct", R.choice(NAMES + ["o"]), f)] * 2 + [group] * 6 + [top])()
+def write(cs, kinds, n, ids):
+    r = R.random()
+    if r < 0.4: ops = [pymongo.ReplaceOne({"_id": i}, doc(i, kinds), upsert=True) for i in (R.choice(ids) for _ in range(R.choice([1, 3, 30])))]
+    elif r < 0.6: ops = [pymongo.UpdateMany({"a": R.choice([1, {"$gt": 3}, None])}, {"$set": {R.choice(NAMES[:4]): value(kinds[R.choice(NAMES)])}})]
+    elif r < 0.75: ops = [pymongo.DeleteMany({"_id": {"$in": R.sample(ids, min(len(ids), R.choice([1, 5, 60])))}})]
+    elif r < 0.95: new = range(ids[-1] + 1, ids[-1] + 1 + R.choice([1, 20, 300])); ops = [pymongo.InsertOne(doc(i, kinds)) for i in new]; ids += new
+    else: ops = [pymongo.UpdateMany({}, {"$inc": {"z": 1}})]
+    said = []
+    for c in cs:
+        try: said.append(c.t.c.bulk_write(ops, ordered=True).bulk_api_result)
+        except BulkWriteError as e: said.append(e.details["writeErrors"][0]["errmsg"])
+    assert said[0] == said[1], said
+try:
+    cs = [client(0), client(1)]; [c.admin.command("ping") for c in cs]; end = time.time() + seconds; done = failed = beside = 0
+    while time.time() < end:
+        n = R.choice([20, 150, 600, 2500]); kinds = fresh(); ids = list(range(n)); docs = [doc(i, kinds) for i in ids]; ixs = R.choice([[], [], ["a"], ["a", "b"], ["o.x"], ["a,b,c,d"], ["b,a", "c"]])
+        for c in cs: c.t.c.drop(); c.t.c.insert_many(docs); made = [index(c, k) for k in ixs]
+        ixs = [k for k, m in zip(ixs, made) if m]
+        for _ in range(80):
+            if R.random() < 0.3: write(cs, kinds, n, ids)
+            if R.random() < 0.02: n0 = R.choice(NAMES); kinds[n0] = (R.choice(KINDS), 0.1)
+            q = by_index(R.choice(ixs)) if ixs and R.random() < 0.1 else query(kinds); s = R.getstate(); a = ask(cs[0], q); R.setstate(s); b = ask(cs[1], q); done += 1; failed += isinstance(a, tuple)
+            # groups that go to disk come in another order
+            if q[0] == "aggregate" and type(a) == type(b) == list and len(a) > 100: a.sort(); b.sort()
+            # sums follow the columns instead of an index that finds much of a collection, so they come as without the index
+            # (with the same groups all the same, apart from the last digit of a sum, and which of two equal values stands for both)
+            if a != b and ixs and q[0] == "aggregate":
+                assert alike(a) == alike(b), (q, n, ixs, alike(a), alike(b))
+                b = ask(cs[1], (*q[:2], {"hint": {"$natural": 1}})); beside += 1
+                if alike(a) != alike(b): continue  # an index with all the fields gives null where one is missing, a document does not
+            if type(a) == type(b) == list and len(a) > 100: a.sort(); b.sort()
+            if a != b:
+                show = lambda a: a if not isinstance(a, list) else [decode(x) for x in a]
+                raise AssertionError((q, n, ixs, *([len(a), len(b)] + [(x, y) for x, y in zip(show(a), show(b)) if repr(x) != repr(y)][:2] if type(a) == type(b) == list else (str(show(a))[:400], str(show(b))[:400]))))
+    used = cs[0].admin.command("serverStatus")["kalkidb"]["columnReads"]; none = cs[1].admin.command("serverStatus")["kalkidb"]["columnReads"]
+    assert used > done / 4 and none == 0, (used, none, done)
+    # beside writers nothing is read twice, left out or seen half done
+    c = cs[0]; c.t.c.drop(); c.t.c.insert_many([{"_id": i, "k": i % 7, "b": 100, "old": 1, "top": i, "f": i / 7} for i in range(4000)]); stop = threading.Event(); wrong = []
+    def writer(s):
+        r, m = random.Random(s), client(0)
+        while not stop.is_set():
+            i = r.randrange(3900); m.t.c.update_one({"_id": i}, {"$set": {"pad": "x" * r.randrange(300), "f": r.random() * 1000}, "$inc": {"n": 1}}); m.t.c.insert_one({"k": 1, "b": 1, "top": -1}); m.t.c.delete_one({"top": -1})
+    def reader():
+        m = client(0); r = random.Random()
+        while not stop.is_set():
+            got = {d["_id"]: (d["n"], d["b"]) for d in m.t.c.aggregate([{"$match": {"old": 1}}, {"$group": {"_id": "$k", "n": {"$sum": 1}, "b": {"$sum": "$b"}}}])}
+            if got != {k: (len(range(k, 4000, 7)), 100 * len(range(k, 4000, 7))) for k in range(7)}: wrong.append(got)
+            if (x := m.t.c.count_documents({"old": 1, "k": 3})) != len(range(3, 4000, 7)): wrong.append(x)
+            if (x := [d["_id"] for d in m.t.c.find({"old": 1}, sort={"top": -1}, limit=20)]) != list(range(3999, 3979, -1)): wrong.append(x)
+            if (x := sorted(d["_id"] for d in m.t.c.find({"old": 1, "k": 2}, batch_size=50))) != list(range(2, 4000, 7)): wrong.append(x)
+            # what a client has just written it must read
+            i = r.randrange(3900, 3980); v = str(r.random()); m.t.c.update_one({"_id": i}, {"$set": {"mark": v}})
+            if (x := [d["_id"] for d in m.t.c.find({"mark": v})]) != [i] and m.t.c.find_one({"_id": i})["mark"] == v: wrong.append((i, x))
+    all = [threading.Thread(target=f, args=a) for f, a in [(writer, (1,)), (writer, (2,)), (reader, ()), (reader, ()), (reader, ())]]
+    [t.start() for t in all]; time.sleep(min(10, seconds)); stop.set(); [t.join() for t in all]; assert not wrong, wrong[:3]
+    for s in servers: s.finish()
+    print(f"columns: OK, {done} queries, {failed} of them with errors, {used} times columns were read, {beside} times beside an index, seed {seed}")
+except BaseException: print("seed", seed, *(s.log()[-1500:] for s in servers)); raise

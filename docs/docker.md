@@ -160,9 +160,9 @@ There is no published ARM image. The Dockerfile can build one on an ARM machine,
 
 ## Make a new version
 
-1. Try the way there and back with the version before, `python3 tests/upgrade.py <old binary> <new binary>`. The binary is in the image:
+1. Try the way there and back with the version before, `python3 tests/disk/upgrade.py <old binary> <new binary>`. The binary is in the image:
    `docker cp $(docker create <image>):/usr/bin/kalkidb old`.
-2. Keep what the new version writes, for all later ones to be tested with: `python3 tests/upgrade.py --make <new binary> tests/versions/0.1.2.tar.xz`.
+2. Keep what the new version writes, for all later ones to be tested with: `python3 tests/disk/upgrade.py --make <new binary> tests/disk/versions/0.1.2.tar.xz`.
 3. Set `version` in `Cargo.toml`, run `cargo build` so that `Cargo.lock` follows, and merge all that into `main`.
 4. Tag the commit: `git tag v0.1.2 && git push origin v0.1.2`.
 
@@ -170,7 +170,7 @@ Nothing builds or publishes the image by itself, so build and test it on that co
 
 ```bash
 docker build --build-arg KALKIDB_COMMIT=$(git rev-parse --short=10 HEAD) -t kalkidb:test .   # --version names the commit
-python3 tests/image.py kalkidb:test      # needs pip install pymongo; as root, because it gives a file to user 65532
+python3 tests/programs/image.py kalkidb:test      # needs pip install pymongo; as root, because it gives a file to user 65532
 ```
 
 If the test passes, publish it. This needs `docker login ghcr.io` with a token that has `write:packages`:

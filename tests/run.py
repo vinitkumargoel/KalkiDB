@@ -42,10 +42,8 @@ class Check:
 PYTHON = sys.executable
 CARGO_TEST = ["cargo", "test", "--locked", "--workspace"]
 LIBRARY_TEST = ["cargo", "test", "--locked", "-p", "kalkidb-library", "--lib"]   # what only the library has; its other tests are the server's
-SHIMS = [["cc", "-shared", "-fPIC", "-O2", "-w", "-o", f"{WORK}/{f}.so", f"tests/{f}.c", "-ldl"] for f in ("sweep", "fail", "powercut")]
 
 BUILDS = {
-    "shims": Build(SHIMS),
     "tiny": Build([["cargo", "build", "--locked", "--features", "tiny-segments"]], {"debug/kalkidb": "tiny"}),
     "plain": Build([["cargo", "build", "--locked"]], {"debug/kalkidb": "plain"}),
     "library": Build([["cargo", "build", "--locked", "-p", "kalkidb-library"]], {"debug/libkalkidb.so": "libkalkidb.so", "debug/libkalkidb.a": "libkalkidb.a"}),
@@ -56,17 +54,17 @@ BUILDS = {
 }
 
 CHECKS = {
-    "sweep": Check("every system call fails in turn", [[PYTHON, "tests/sweep.py", f"{WORK}/tiny", f"{WORK}/sweep.so", "{port}"]],
-                   ["tiny", "shims"], r"^\w+: (?:OK|\d+ WRONG), \d+ failures", share=.25, linux=True),
+    "sweep": Check("every system call fails in turn", [[PYTHON, "tests/disk/sweep.py", f"{WORK}/tiny", "{port}"]],
+                   ["tiny"], r"^\w+: (?:OK|\d+ WRONG), \d+ failures", share=.25, linux=True),
     "unit": Check("unit tests and the Rust package", [CARGO_TEST, [*LIBRARY_TEST, "parameters_can"]],
                   ["tests"], r"(\d+) passed", share=.5),
     "embed": Check("the library and the Rust engine compile", [["cargo", "check", "--locked", "-p", "kalkidb-library", "-p", "kalkidb-engine"]], ["tests"], share=.5),
     "bugs": Check("bugs that were fixed", [[PYTHON, "tests/bugs/run.py", f"{WORK}/tiny", "-j", str(max(2, CORES * 3 // 4))]], ["tiny"], share=.5),
-    "disk": Check("random failing calls and damaged files", [[PYTHON, "tests/disk.py", f"{WORK}/tiny", "{port}", "fail", "damage"]],
-                  ["tiny", "shims"], r"^(?:fail|damage): .*", share=.25, env={"FAILSO": f"{WORK}/fail.so"}, linux=True),
-    "crash": Check("a minute of kills and power cuts", [[PYTHON, "tests/crash.py", f"{WORK}/tiny", f"{WORK}/powercut.so", "{port}", "60"]],
-                   ["tiny", "shims"], share=.5, linux=True),
-    "kept": Check("data of older versions", [[PYTHON, "tests/upgrade.py", "--kept", f"{WORK}/plain", "{port}"]], ["plain"], share=.25),
+    "disk": Check("random failing calls and damaged files", [[PYTHON, "tests/disk/disk.py", f"{WORK}/tiny", "{port}", "fail", "damage"]],
+                  ["tiny"], r"^(?:fail|damage): .*", share=.25, linux=True),
+    "crash": Check("a minute of kills and power cuts", [[PYTHON, "tests/disk/crash.py", f"{WORK}/tiny", "{port}", "60"]],
+                   ["tiny"], share=.5, linux=True),
+    "kept": Check("data of older versions", [[PYTHON, "tests/disk/upgrade.py", "--kept", f"{WORK}/plain", "{port}"]], ["plain"], share=.25),
     "node": Check("the Node.js package", [["npm", "install", "--no-audit", "--no-fund", "--no-package-lock"], ["npm", "run", "build"], ["npm", "test"]],
                   ["library"], r"^\S* ?((?:pass|fail) \d+)$", share=.5, env={"KALKIDB_LIBRARY": f"{WORK}/libkalkidb.a"}, folder=f"{ROOT}/packages/node", linux=True),
     "python": Check("the Python package", [[PYTHON, "-m", "unittest", "discover", "packages/python/tests"]],
@@ -78,6 +76,10 @@ COMPARED = {
         [PYTHON, "tests/harness/run.py", "--binary", f"{WORK}/base", "--json", f"{WORK}/base.json"],
         [PYTHON, "tests/harness/run.py", "--binary", f"{WORK}/release", "--against", f"{WORK}/base.json"]],
         ["release", "base"], r"^(?:Against the earlier run: .*|OUR SERVER CRASHED.*)", linux=True, minutes=60),
+    "cases": Check("211,000 more answers", [
+        [PYTHON, "tests/answers/run_cases.py", "--binary", f"{WORK}/base", "--json", f"{WORK}/base-cases.json"],
+        [PYTHON, "tests/answers/run_cases.py", "--binary", f"{WORK}/release", "--against", f"{WORK}/base-cases.json"]],
+        ["release", "base"], r"^\d+ cases, .*", linux=True),
     "speed": Check("speed and memory against the base", [[PYTHON, "tests/harness/speed.py", f"{WORK}/base", f"{WORK}/release"]],
                    ["release", "base"], r"^\d+ worse.*", linux=True),
 }
@@ -89,6 +91,22 @@ def kill(p):
         os.killpg(p.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+
+
+def interrupt(programs):
+    """Ctrl-C for all of them, so that they can remove their files, some of which are in memory (/dev/shm)."""
+    for p in programs:
+        try:
+            os.killpg(p.pid, signal.SIGINT)
+        except ProcessLookupError:
+            pass
+    end = time.monotonic() + 15
+    for p in programs:
+        try:
+            p.wait(max(.1, end - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            pass
+        kill(p)
 
 
 def free_ports(n=100):
@@ -119,6 +137,7 @@ def execute(commands, log, folder, env, seconds):
             try:
                 code = p.wait(max(1, end - time.monotonic()))
             except subprocess.TimeoutExpired:
+                interrupt([p])
                 return f"did not end within {seconds // 60} minutes"
             finally:
                 kill(p)
@@ -141,7 +160,8 @@ def build(name):
     if wrong:
         return wrong
     for made, to in b.makes.items():
-        shutil.copy2(f"{ROOT}/target/{made}", f"{WORK}/{to}")
+        shutil.copy2(f"{ROOT}/target/{made}", f"{WORK}/{to}.new")
+        os.replace(f"{WORK}/{to}.new", f"{WORK}/{to}")   # one that still runs can't be written to
     return None
 
 
@@ -250,6 +270,7 @@ def main():
         except ImportError:
             sys.exit("The tests need pymongo: pip install pymongo")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    signal.signal(signal.SIGINT, signal.default_int_handler)   # a shell's background jobs ignore it, and so would all that they start
     for d in (LOGS, FILES):
         shutil.rmtree(d, ignore_errors=True)
         os.makedirs(d)
@@ -279,8 +300,7 @@ def main():
                     print(f"  all of it: {LOGS}/{n}.log, its files: {FILES}/{n}\n  again: python3 tests/run.py --only {n}", flush=True)
         except BaseException:
             shares.end()
-            for p in list(RUNNING):
-                kill(p)
+            interrupt(list(RUNNING))
             raise
     table(chosen, results)
     return int(any(r[0] in ("FAILED", "not run") for r in results.values()))
