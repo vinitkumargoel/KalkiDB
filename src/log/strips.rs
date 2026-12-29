@@ -537,7 +537,7 @@ impl Log {
             }
             // what has left memory is read only while nobody else waits for the disk
             let there = in_memory(self.addr(slot as u64 * SEG + SEG / 4) as usize, 1 << 16) && in_memory(self.addr(slot as u64 * SEG + SEG / 2) as usize, 1 << 16);
-            if !there && self.is_cold() && !TINY {
+            if !there && self.is_cold() && !TINY && !self.packs.keeps(slot) {
                 pause();
                 continue;
             }

@@ -278,6 +278,10 @@ impl Packs {
     pub(super) fn is_packed(&self, slot: usize) -> bool {
         self.on[slot].load(Acquire)
     }
+    /// Is this file one of those that all stay in the system's cache?
+    pub(super) fn keeps(&self, slot: usize) -> bool {
+        self.is_packed(slot) && self.divide()
+    }
     /// Is there any packed file?
     pub(super) fn any(&self) -> bool {
         self.room.get().is_some()
