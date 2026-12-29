@@ -123,7 +123,7 @@ fn named(cx: &Cx) -> Res<(String, Option<Vec<u8>>)> {
                 _ => return err(7746402, format!("QueryShape can not be computed for command: {}", json(&e))),
             };
             let Some(db) = opt_str(e.v, "$db") else { return err(IDL_FAILED_TO_PARSE, format!("BSON field '{request}.$db' is missing but a required field")) };
-            crate::commands::cmd::known(name, e.v)?;
+            crate::commands::cmd::known(crate::commands::table::named(name).expect("one of the three"), e.v)?;
             if db.is_empty() && let Some(c) = get(e.v, name.as_bytes()).filter(|c| c.t == STR) {
                 return err(INVALID_NAMESPACE, format!("Invalid namespace specified: .{}", c.as_str().unwrap_or("")));
             }

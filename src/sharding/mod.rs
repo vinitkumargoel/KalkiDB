@@ -10,3 +10,9 @@ pub mod prepare;
 pub mod route;
 pub mod router;
 pub mod shard;
+
+/// What the start does before anything runs a command.
+#[cfg(test)]
+fn bring_for_tests() {
+    crate::commands::table::bring(&[crate::replication::COMMANDS, crate::backups::COMMANDS, cluster::COMMANDS, shard::COMMANDS, router::COMMANDS]);
+}
