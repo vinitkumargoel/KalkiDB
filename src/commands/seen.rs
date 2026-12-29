@@ -221,7 +221,7 @@ pub fn plan(cx: &Cx) {
         query.str("key", k);
         query.end(d);
     }
-    let x = Choice { query, collation: coll.to_vec(), limit: opt_int(b, "limit", 0), shape, indexes: indexes(&c), at: expr::now(), keys: cx.run.count.keys, docs: cx.run.count.docs, given: cx.nret };
+    let x = Choice { query, collation: coll.to_vec(), limit: opt_int(b, "limit", 0), shape, indexes: indexes(&c), at: expr::now(), keys: cx.run.count.keys, docs: cx.run.count.docs, given: cx.tally.nret };
     let mut all = own().seen.choices.write().unwrap();
     let mine = all.entry(c.id).or_default();
     if mine.known.len() >= CHOICES_KEPT {
@@ -572,7 +572,7 @@ pub fn query(cx: &Cx, micros: i64) {
         }
     }
     let x = all.entry(k).or_insert(Kind { count: 0, last: 0, sums: Default::default(), sorted: 0, first: now, latest: now });
-    for (s, v) in x.sums.iter_mut().zip([micros, cx.nret, cx.run.count.keys as i64, cx.run.count.docs as i64]) {
+    for (s, v) in x.sums.iter_mut().zip([micros, cx.tally.nret, cx.run.count.keys as i64, cx.run.count.docs as i64]) {
         s.add(v, x.count == 0);
     }
     x.count += 1;

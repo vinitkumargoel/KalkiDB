@@ -1,0 +1,224 @@
+//! What a command has to get past before it runs: its options, the session it belongs to, and the version of the data that it reads.
+use crate::base::{clock, waits, work};
+use crate::base::cluster_part::{self, Part};
+use crate::base::err::*;
+use crate::commands::{check, params, seen, server, state, status};
+use crate::commands::cmd::args::{names, not_stable, stable, takes, unknown};
+use crate::commands::cmd::context::{Cx, is_change_stream};
+use crate::commands::rights::On;
+use crate::commands::session::{self, Concern};
+use crate::commands::table::{READS, STABLE, WRITES};
+use crate::language::expr;
+use crate::replication::repl;
+use crate::sharding::{mesh, router};
+use crate::storage::{oplog, txn};
+use crate::storage::mvcc::View;
+use crate::types::bson::*;
+use std::sync::atomic::Ordering::*;
+use std::time::Duration;
+impl<'a> Cx<'a> {
+    /// Takes over the newest cluster time that the client knows of.
+    pub fn hears(&self) -> Res<()> {
+        if let Some(t) = get(self.body, b"$clusterTime").filter(|e| e.t == DOC).and_then(|e| get(e.v, b"clusterTime")).filter(|e| e.t == TS).map(|e| rd64(e.v))
+            && t > if router::on() { mesh::clock() } else { self.srv.db.log.clock() }
+        {
+            // a time far ahead would leave no room for optimes
+            if (t >> 32) as i64 > clock::now_ms() / 1000 + 365 * 86400 {
+                return err(CLUSTER_TIME_FAILS_RATE_LIMITER, format!("New $clusterTime, {}, is too far from this node's wall clock time, {}.", t >> 32, clock::now_ms() / 1000));
+            }
+            if router::on() { mesh::hear(t) } else { self.srv.db.log.advance(t) }
+        }
+        Ok(())
+    }
+    /// What only members of a replica set look at: the session, cluster times, and which version to read.
+    pub(super) fn member(&mut self) -> Res<()> {
+        self.hears()?;
+        let log = &self.srv.db.log;
+        oplog::begin(None);
+        self.held = txn::enter(self)?;
+        if let Some(h) = &self.held {
+            oplog::begin(Some(*h.part()));
+            if h.in_txn() {
+                txn::fits(self)?;
+            }
+        }
+        repl::readable(self)?;
+        let rc = opt_doc(self.body, "readConcern");
+        if self.name == "getMore" {
+            // a cursor goes on as it began
+            return if get(rc, b"afterClusterTime").is_some() && self.held.is_none() { err(INVALID_OPTIONS, "afterClusterTime is not allowed for this command") } else { Ok(()) };
+        }
+        let usual = if state::has_read_default() && self.held.is_none() && self.command.has(READS) && opt_str(rc, "level").is_none() { state::read_default() } else { "" };
+        if self.held.is_none() && (!is_empty(rc) || !usual.is_empty()) {
+            let level = opt_str(rc, "level").unwrap_or(usual);
+            let after = get(rc, b"afterClusterTime").filter(|e| e.t == TS).map_or(0, |e| rd64(e.v));
+            // what one member alone holds counts as a majority's once it is on the disk
+            let shared = self.srv.repl.is_some();
+            if level == "linearizable" && !log.can_write() {
+                return err(NOT_PRIMARY, "cannot satisfy linearizable read concern on non-primary node");
+            }
+            if level == "linearizable" {
+                // a transaction may be there already on another shard, where somebody has seen it
+                self.srv.db.sessions.promises.decided(&self.srv.db, log.last().ts)?;
+            }
+            if shared && level == "majority" && !is_change_stream(self.body) {
+                if after > log.last().ts && log.can_write() {
+                    txn::reach(self.srv, after, "afterClusterTime")?;
+                }
+                return self.common_view(after, false);
+            }
+            if let Some(t) = get(rc, b"afterClusterTime").filter(|e| e.t == TS).map(|e| rd64(e.v))
+            {
+                if t > log.ts.load(Acquire) {
+                    if !log.can_write() {
+                        waits::sleeps(waits::Why::Members);
+                        return self.await_others();
+                    }
+                    txn::reach(self.srv, t, "afterClusterTime")?;
+                }
+                self.srv.db.sessions.promises.decided(&self.srv.db, t)?;
+            }
+            if opt_str(rc, "level") == Some("snapshot") {
+                if !matches!(self.name, "find" | "aggregate" | "distinct") {
+                    return err(INVALID_OPTIONS, format!("{} command does not support read concern snapshot outside of a transaction", self.name));
+                }
+                let (at, _) = txn::snapshot_of(self)?;
+                if shared && at.is_none() {
+                    return self.common_view(after, true);
+                }
+                if let Some(t) = at.filter(|_| shared) {
+                    self.is_common(t)?;
+                }
+                let snap = txn::snapshot(self, at)?;
+                self.keep(&snap);
+                self.run.view = Some(View { snap, txn: None, told: true });
+            }
+        }
+        Ok(())
+    }
+    /// Later commands may ask for the same moment again, also at another member.
+    pub fn keep(&self, snap: &crate::storage::log::Snap) {
+        if self.srv.db.window.keep(snap, &self.srv.db.dir)
+            && let Some(r) = self.srv.repl.as_ref().filter(|r| r.several())
+        {
+            r.beat_now(&mut r.lock());
+        }
+    }
+    /// Waits until a majority of the members has everything up to `t`. A primary that has been cut off may hold older writes that
+    /// are undone later.
+    pub(super) fn is_common(&mut self, t: u64) -> Res<()> {
+        let db = &self.srv.db;
+        if let Some(r) = self.srv.repl.as_ref().filter(|r| !r.several()) {
+            r.commit(self.srv);
+        }
+        if db.committed.load(Acquire) >= t {
+            return Ok(());
+        }
+        db.log.ask_sync(db.log.written());
+        self.await_others()
+    }
+    /// The command starts over when there is news from the other members, until its time is up.
+    pub(super) fn await_others(&mut self) -> Res<()> {
+        Err(self.later(Duration::from_secs(3600)).unwrap_or_else(|| fault(TIMEOUT, "operation exceeded time limit")))
+    }
+    /// Reads what a majority of the members has, once that includes `after`.
+    pub(super) fn common_view(&mut self, mut after: u64, told: bool) -> Res<()> {
+        let db = &self.srv.db;
+        if let Some(r) = &self.srv.repl {
+            if !r.several() {
+                r.commit(self.srv);
+            } else if told {
+                if !db.window.used() {
+                    self.run.heavy()?; // it waits for the others
+                    if db.window.opens(&db.log, &db.dir) {
+                        r.all_remember(self.srv);
+                    }
+                }
+                after = after.max(db.window.start());
+            }
+        }
+        let safe = db.committed.load(Acquire);
+        if safe >= after
+            && safe > 0
+            && let Some(snap) = db.log.snapshot(Some(safe))
+        {
+            db.sessions.promises.decided(db, snap.ts)?;
+            if told {
+                self.keep(&snap);
+            }
+            self.run.view = Some(View { snap, txn: None, told });
+            return Ok(());
+        }
+        db.log.ask_sync(db.log.written());
+        waits::sleeps(waits::Why::Members);
+        self.await_others()
+    }
+    /// Must clients name a version of the API, and has this one not? Other members of a cluster need not.
+    pub(super) fn versioned(&self) -> Res<()> {
+        let own = self.name.starts_with('_') || self.name.starts_with("replSet") || matches!(cluster_part::part(), Part::Shard | Part::Config);
+        if params::NEEDS_API.load(Relaxed) && !own && get(self.body, b"apiVersion").is_none() {
+            return err(498870, "The apiVersion parameter is required, please configure your MongoClient's API version");
+        }
+        Ok(())
+    }
+    /// Refuses options that would change results if they were passed over.
+    pub(super) fn common(&mut self) -> Res<()> {
+        names(self.command, self.body)?;
+        if let Some((k, _)) = self.seqs.iter().find(|s| !takes(self.command, s.0.as_bytes())) {
+            return unknown(self.name, k.as_bytes());
+        }
+        check::once(self.name, self.body)?;
+        expr::set_given(vec![]);
+        let strict = self.command.has(STABLE) && get(self.body, b"apiStrict").is_some_and(|x| x.truthy());
+        work::set_strict(strict);
+        for e in iter(self.body) {
+            if strict {
+                stable(self.name, &e)?;
+            }
+            check::option(self.command, &e, self.body)?;
+            match e.key {
+                b"let" => expr::set_given(e.items().map(|e| String::from_utf8_lossy(e.key).into_owned()).collect()),
+                b"apiVersion" | b"apiStrict" | b"apiDeprecationErrors" if e.t == NULL => {}
+                b"readConcern" => {
+                    session::read_concern(self, &e)?;
+                    self.asks.concern = status::read_level(e.v);
+                }
+                b"lsid" => {
+                    session::check_own(self, &e)?;
+                    if let Some(i) = get(e.v, b"id").filter(|_| e.t == DOC) {
+                        seen::session(self, &i.v[5..]);
+                    }
+                }
+                b"$clusterTime" => session::cluster_time(self.name, &e)?,
+                b"apiVersion" if e.as_str() != Some("1") => return err(API_VERSION_ERROR, "API version must be \"1\""),
+                b"apiStrict" | b"apiDeprecationErrors" if get(self.body, b"apiVersion").is_none() => return err(4886600, "Provided apiStrict and/or apiDeprecationErrors without passing apiVersion"),
+                b"apiStrict" if e.truthy() && (!self.command.has(STABLE) || self.arg.key != self.name.as_bytes()) => return Err(not_stable(self.command, &String::from_utf8_lossy(self.arg.key))),
+                b"txnNumber" | b"autocommit" | b"startTransaction" if e.is_nullish() => {}
+                b"txnNumber" if e.t != I64 => return err(TYPE, format!("BSON field '{}.txnNumber' is the wrong type '{}', expected type 'long'", self.name, type_name(e.t))),
+                b"autocommit" | b"startTransaction" if e.t != BOOL => return err(TYPE, format!("BSON field '{}.{}' is the wrong type '{}', expected type 'bool'", self.name, String::from_utf8_lossy(e.key), type_name(e.t))),
+                b"autocommit" if !self.has("txnNumber") => return err(INVALID_OPTIONS, "'autocommit' field requires a transaction number to also be specified"),
+                b"startTransaction" if !self.has("autocommit") => return err(INVALID_OPTIONS, "'startTransaction' field requires 'autocommit' field to also be specified"),
+                b"txnNumber" | b"autocommit" | b"startTransaction" if !self.srv.db.log.replicated() && !router::on() => return err(ILLEGAL_OPERATION, server::no_set("Transaction numbers are only allowed on a replica set member or mongos")),
+                b"apiVersion" => self.asks.api = true,
+                b"autocommit" => self.asks.txn |= 1,
+                b"startTransaction" => self.asks.txn |= 2,
+                b"bypassDocumentValidation" if e.truthy() && self.name != "bulkWrite" => {
+                    let c = self.arg.as_str().unwrap_or("");
+                    self.need(On::Ns(self.db, c), "bypassDocumentValidation")?;
+                }
+                b"writeConcern" => {
+                    let c = Concern::parse(&e, self.name)?;
+                    if !e.is_nullish() && (!self.command.has(WRITES) || self.name == "setClusterParameter") {
+                        return err(INVALID_OPTIONS, "Command does not support writeConcern");
+                    }
+                    if self.srv.repl.is_none() && !router::on() {
+                        c.alone()?;
+                    }
+                    self.write.concern = Some(c);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}

@@ -88,6 +88,16 @@ struct Results {
     concern: Option<Vec<u8>>,
 }
 impl Results {
+    /// What the reply says of all operations together.
+    fn put_counts(&self, o: &mut Vec<u8>) {
+        o.i32("nErrors", self.failed);
+        for (k, n) in [("nInserted", self.inserted), ("nMatched", self.matched), ("nModified", self.modified), ("nUpserted", self.upserted), ("nDeleted", self.deleted)] {
+            o.i32(k, if self.silent && self.failed > 0 { 0 } else { n as i32 });
+        }
+        if let Some(c) = &self.concern {
+            o.doc("writeConcernError", c);
+        }
+    }
     fn add(&mut self, does: Does, i: usize, n: i64, modified: i64, made: Option<V>, r: Res<()>) -> Res<()> {
         let mut o = Vec::with_capacity(48);
         let d = o.begin();
@@ -225,16 +235,10 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cx.stats.add(status::OPS + [0, 2, 3][does as usize], (i - from) as u64);
         USED.with_borrow_mut(|u| u.take()).inspect(|u| u.count(2 + does as usize, 1, None));
     }
-    (cx.did, cx.nmod) = ([all.inserted + all.upserted, all.matched, all.deleted], all.modified);
+    (cx.tally.did, cx.tally.nmod) = ([all.inserted + all.upserted, all.matched, all.deleted], all.modified);
     let batch = opt_int(opt_doc(cx.body, "cursor"), "batchSize", i64::MAX) as usize;
     cmd::open_cursor(cx, Kind::List(std::mem::take(&mut all.list), 0), "admin.$cmd.bulkWrite".into(), batch, false, true, o)?;
-    o.i32("nErrors", all.failed);
-    for (k, n) in [("nInserted", all.inserted), ("nMatched", all.matched), ("nModified", all.modified), ("nUpserted", all.upserted), ("nDeleted", all.deleted)] {
-        o.i32(k, if all.silent && all.failed > 0 { 0 } else { n as i32 });
-    }
-    if let Some(c) = &all.concern {
-        o.doc("writeConcernError", c);
-    }
+    all.put_counts(o);
     cx.end_write(all.failed > 0, o);
     Ok(())
 }

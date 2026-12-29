@@ -1,17 +1,18 @@
 //! A shard's side of a sharded cluster. Routers say in each command which state of things they went by. A shard compares that
 //! with what it knows, and asks the config servers when the two differ; so nobody reads or writes documents where they no
 //! longer, or not yet, belong. While the config servers change where a collection lives, its shard holds commands back.
+use crate::commands::table::{Command, Handler, Need, row, CONFIG, SHARD, WRITES};
 use crate::base::cluster_part;
 use crate::base::cluster_part::Part;
 use crate::types::bson::*;
-use crate::commands::cmd::{Cx, Need, Server, Spec};
+use crate::commands::cmd::{Cx, Server};
 use crate::base::err::*;
 use crate::commands::follow::Token;
 use crate::sharding::mesh::{self, Set};
 use crate::types::bson::doc;
 use crate::language::query::M;
 use crate::sharding::route::{Key, Route};
-use crate::{types::collation, commands::params, commands::session, commands::state, base::work};
+use crate::{types::collation, commands::params, commands::state, base::work};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::*};
@@ -30,47 +31,26 @@ const SEEN: &str = "config.shardVersions";
 /// How long a command waits for a change of place before it asks whether that is still going on.
 const HELD: Duration = Duration::from_secs(10);
 
-pub fn options(name: &str) -> Option<&'static [&'static str]> {
-    if cluster_part::part() != Part::Shard {
-        return None;
-    }
-    Some(match name {
-        "_beShard" => &["config"],
-        "_block" => &["id", "tell", "reads", "most"],
-        "_unblock" => &["id", "v"],
-        "_take" => &["id", "op", "into", "from", "donors", "uuid", "shards", "_range"],
-        "_taken" => &["upto", "most", "stop", "into"],
-        "_carriedOut" => &["session", "number"],
-        "_records" => &["after", "ranges", "key"],
-        "_commit" => &["session", "shards"],
-        "_prepare" => &["by", "term"],
-        "_decide" => &["at", "term"],
-        "_outcome" => &[],
-        "shardingState" => &[],
-        _ => return None,
-    })
+/// A command that only other servers of the cluster send.
+const fn for_members(name: &'static str, run: Handler, options: &'static [&'static str]) -> Command {
+    row(name, run, Need::Cluster("internal")).options(options).with(WRITES).only_at(SHARD)
 }
-pub fn spec(name: &str) -> Option<Spec> {
-    if cluster_part::part() != Part::Shard {
-        return None;
-    }
-    Some(match name {
-        "_beShard" => Spec(be_shard, Need::Cluster("internal"), false),
-        "_block" => Spec(block, Need::Cluster("internal"), true),
-        "_unblock" => Spec(unblock, Need::Cluster("internal"), false),
-        "_take" => Spec(crate::sharding::moving::take, Need::Cluster("internal"), true),
-        "_taken" => Spec(crate::sharding::moving::taken, Need::Cluster("internal"), true),
-        "_carriedOut" => Spec(carried_out, Need::Cluster("internal"), false),
-        "_pace" => Spec(crate::commands::follow::pace, Need::Cluster("internal"), false),
-        "_records" => Spec(crate::sharding::moving::records, Need::Cluster("internal"), false),
-        "_commit" => Spec(crate::sharding::prepare::commit, Need::Cluster("internal"), true),
-        "_prepare" => Spec(crate::sharding::prepare::prepare, Need::Cluster("internal"), true),
-        "_decide" => Spec(crate::sharding::prepare::decide, Need::Cluster("internal"), true),
-        "_outcome" => Spec(crate::sharding::prepare::outcome, Need::Cluster("internal"), true),
-        "shardingState" => Spec(sharding_state, Need::Cluster("shardingState"), false),
-        _ => return None,
-    })
-}
+/// What a shard has beside the commands of every server.
+pub const COMMANDS: &[Command] = &[
+    for_members("_beShard", be_shard, &["config"]),
+    for_members("_block", block, &["id", "tell", "reads", "most"]).pooled(),
+    for_members("_unblock", unblock, &["id", "v"]),
+    for_members("_take", crate::sharding::moving::take, &["id", "op", "into", "from", "donors", "uuid", "shards", "_range"]).pooled(),
+    for_members("_taken", crate::sharding::moving::taken, &["upto", "most", "stop", "into"]).pooled(),
+    for_members("_carriedOut", carried_out, &["session", "number"]),
+    row("_pace", crate::commands::follow::pace, Need::Cluster("internal")).with(WRITES).only_at(SHARD | CONFIG),
+    for_members("_records", crate::sharding::moving::records, &["after", "ranges", "key"]),
+    for_members("_commit", crate::sharding::prepare::commit, &["session", "shards"]).pooled(),
+    for_members("_prepare", crate::sharding::prepare::prepare, &["by", "term"]).pooled(),
+    for_members("_decide", crate::sharding::prepare::decide, &["at", "term"]).pooled(),
+    for_members("_outcome", crate::sharding::prepare::outcome, &[]).pooled(),
+    row("shardingState", sharding_state, Need::Cluster("shardingState")).options(&[]).only_at(SHARD),
+];
 
 #[derive(Default)]
 pub struct Shard {
@@ -546,7 +526,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
     let srv = cx.srv;
     let m = srv.mesh.as_ref().unwrap();
     let me = m.shard.name(srv)?;
-    let writes = session::writes(cx.name) && (cx.name != "aggregate" || state::puts_out(b));
+    let writes = cx.command.has(WRITES) && (cx.name != "aggregate" || state::puts_out(b));
     let primary = srv.db.log.can_write();
     let txn = get(b, b"autocommit").is_some();
     if !primary && (writes || txn) {
@@ -972,6 +952,7 @@ pub mod tests {
     pub fn worst(name: &str, body: &[u8], before: impl FnOnce(&Server), run: fn(&mut Cx, &mut Vec<u8>) -> Res<()>, lock: impl Fn(&Server)) -> (Duration, Res<()>) {
         let dir = std::env::temp_dir().join(format!("kalkidb-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        crate::sharding::bring_for_tests();
         let srv = Server::new(Db::open(dir.to_str().unwrap(), false, None).unwrap(), None, false, 0, None, 1, Some(mesh::Mesh::new(Part::Shard, None)));
         srv.db.log.allow(Some(0));
         before(&srv);

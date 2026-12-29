@@ -57,6 +57,36 @@ sets it.
 
 An administrator's filters and settings for indexes belong to `commands`. The engine asks for them through the traits in `exec/rules.rs`.
 
+## Commands
+
+What there is to know of a command stands in one row: what runs it, which right it takes, its options, whether it writes, may be sent again or
+belongs in a transaction, what a secondary and a router do with it, and what it counts as. The rows are in lists named `COMMANDS`, each beside the
+functions that run them; `src/commands/table.rs` has the type and says what each word in a row means.
+
+- A command is looked up once, when it comes in. From then on `cx.command` is its row, and `cx.name` its present name, also when the client used an older
+  one. Whoever wants to know something of a command asks its row (`cx.command.has(WRITES)`), and does not match on names.
+- `commands` can't name what is above it, so the folders `replication`, `backups`, `sharding` and `doors` offer their lists, and the start hands them over with
+  `table::bring`. The library does the same.
+- What a member that is not the primary answers is compared with a list taken from MongoDB, by a unit test in `table.rs`.
+
+A new command is a function and a row.
+
+`src/commands/cmd/` takes a command from its message to the reply, and each step has a file:
+
+1. `wire.rs` takes the message apart and frames the reply.
+2. `dispatch.rs` looks the command up, refuses what no command may do, and calls the steps below in turn. A command that would hold up others leaves here
+   for the pool, and starts again there.
+3. `access.rs` checks the rights. `admit.rs` checks the options that all commands share, and picks the version of the data to read: a session's, a
+   majority's or the newest.
+4. The command itself runs: the function in its row.
+5. `reply.rs` adds what is not the command's own answer: the labels of errors, the write concern, the cluster's time. It also says what the reply has to wait
+   for before it may leave.
+6. `count.rs` tells serverStatus, top, the profiler and the list of slow commands.
+
+`Cx` (`context.rs`) is one command on its way through these steps, and `Server` (`instance.rs`) is what it runs on. Their fields are in groups by who changes
+them: `cx.tally` is what the command has read and changed, `cx.write` how its write is getting on, `cx.reply` and `cx.wait` when it may answer; `srv.clients`,
+`srv.ops`, `srv.counters` and `srv.bell` offer methods and keep their locks to themselves.
+
 ## Rules
 
 - **State has an owner:** `Server`, `Db`, the context of a command or that of a query. A library can have several databases open in one process, so what

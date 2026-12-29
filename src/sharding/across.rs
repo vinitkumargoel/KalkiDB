@@ -1,5 +1,6 @@
 //! Transactions as a router sees them. It opens one on each shard with the first statement that goes there, and in the end has
 //! them all committed, or none.
+use crate::commands::table;
 use crate::types::bson::*;
 use crate::commands::cmd::Cx;
 use crate::base::err::*;
@@ -66,7 +67,7 @@ fn aborted<T>(num: i64) -> Res<T> {
 pub fn enter(cx: &mut Cx) -> Res<()> {
     NOW.set(None);
     let Some((key, num, true, start)) = txn::asked(cx)? else { return Ok(()) };
-    let ends = matches!(cx.name, "commitTransaction" | "abortTransaction");
+    let ends = cx.command.ends_txn();
     let all = &cx.srv.mesh.as_ref().unwrap().txns.0;
     let there = all.lock().unwrap().get(&key).cloned();
     let was = there.as_ref().map_or(-1, |t| t.lock().unwrap().num);
@@ -127,7 +128,7 @@ fn names(t: &Txn) -> Vec<String> {
 /// Ends the command's part in it. A statement that failed ends the transaction.
 pub fn leave(cx: &Cx, failed: bool) {
     let Some(t) = NOW.take() else { return };
-    if !failed || matches!(cx.name, "commitTransaction" | "abortTransaction") {
+    if !failed || cx.command.ends_txn() {
         return;
     }
     let (old, num) = {
@@ -163,8 +164,8 @@ fn abort(cx: &Cx, shards: &[String], num: i64) {
 pub fn dress<'a>(shard: &str, body: &'a [u8]) -> (Cow<'a, [u8]>, bool) {
     let Some(t) = now().filter(|_| get(body, b"autocommit").is_some()) else { return (body.into(), false) };
     let mut t = t.lock().unwrap();
-    let name = iter(body).next().map_or(&b""[..], |e| e.key);
-    let writes = matches!(name, b"insert" | b"update" | b"delete" | b"findAndModify" | b"findandmodify" | b"bulkWrite" | b"create" | b"createIndexes");
+    let command = iter(body).next().and_then(|e| table::named(std::str::from_utf8(e.key).ok()?));
+    let writes = command.is_some_and(|c| c.is_retryable() || matches!(c.name, "create" | "createIndexes"));
     let first = match t.shards.iter_mut().find(|s| s.name == shard) {
         Some(s) => {
             s.wrote |= writes;

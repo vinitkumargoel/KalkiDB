@@ -1,10 +1,11 @@
 //! The router of a sharded cluster (--configdb): it keeps no data. Each command goes to the shards that have what it is about,
 //! and their answers become one.
+use crate::commands::table::{AtRouter, Command, Handler, Need, row, ROUTER};
 use crate::base::cluster_part;
 use crate::base::cluster_part::Part;
 use crate::pipeline::agg::{self, Agg, Env, Stage};
 use crate::types::bson::*;
-use crate::commands::cmd::{self, Cx, Kind, Run1};
+use crate::commands::cmd::{self, Cx, Kind};
 use crate::base::err::*;
 use crate::engine::exec::{self, sort_key};
 use crate::language::expr::{self, SortSpec};
@@ -36,70 +37,26 @@ const LONG: Duration = Duration::from_secs(24 * 3600);
 const MOST: usize = 30 << 20;
 const STALE_DB: i32 = 249;
 
-/// Commands that a router answers by itself.
-fn own(name: &str) -> bool {
-    matches!(
-        name,
-        "hello"
-            | "isMaster"
-            | "ismaster"
-            | "ping"
-            | "buildInfo"
-            | "buildinfo"
-            | "getParameter"
-            | "setParameter"
-            | "connectionStatus"
-            | "startSession"
-            | "endSessions"
-            | "refreshSessions"
-            | "killSessions"
-            | "killAllSessions"
-            | "killAllSessionsByPattern"
-            | "whatsmyuri"
-            | "getLog"
-            | "hostInfo"
-            | "getCmdLineOpts"
-            | "listCommands"
-            | "logout"
-            | "saslStart"
-            | "saslContinue"
-            | "authenticate"
-            | "currentOp"
-            | "killOp"
-            | "serverStatus"
-            | "features"
-            | "shutdown"
-            | "logRotate"
-            | "connPoolStats"
-            | "killCursors"
-            | "getMore"
-            | "rotateCertificates"
-            | "dropConnections"
-            | "bulkWrite"
-            | "analyzeShardKey"
-            | "configureQueryAnalyzer"
-    )
-}
 pub fn on() -> bool {
     cluster_part::part() == Part::Router
 }
 /// Runs a command that came to a router.
-pub fn run(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
+pub fn run(cx: &mut Cx, local: Handler, o: &mut Vec<u8>) -> Res<()> {
     if get(cx.body, b"autocommit").is_some() {
         cx.run.heavy()?;
     }
     permit::check(cx)?;
     cx.hears()?;
     across::enter(cx)?;
-    let ends = matches!(cx.name, "commitTransaction" | "abortTransaction");
+    let ends = cx.command.ends_txn();
     let r = if ends { across::end(cx, cx.srv.mesh.as_ref().unwrap(), o) } else { go(cx, local, o) };
     if r.is_ok() && get(cx.body, b"autocommit").is_some() {
         across::put_token(o);
     }
-    across::leave(cx, matches!(&r, Err(e) if !matches!(e.code, OFFLOAD | LATER)) || cx.failed);
+    across::leave(cx, matches!(&r, Err(e) if !matches!(e.code, OFFLOAD | LATER)) || cx.write.failed);
     r
 }
-fn go(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
+fn go(cx: &mut Cx, local: Handler, o: &mut Vec<u8>) -> Res<()> {
     if cx.name == "getMore" || cx.name == "bulkWrite" {
         cx.run.heavy()?;
         if cx.name == "bulkWrite" {
@@ -107,7 +64,7 @@ fn go(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
         }
         return local(cx, o);
     }
-    if own(cx.name) {
+    if cx.command.at_router == AtRouter::Runs {
         return local(cx, o);
     }
     cx.run.heavy()?;
@@ -127,77 +84,76 @@ fn go(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
         }
     }
 }
-fn far_off(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
+fn far_off(cx: &mut Cx, local: Handler, o: &mut Vec<u8>) -> Res<()> {
+    let command = cx.command;
     let mut r = R { m: cx.srv.mesh.as_ref().unwrap(), cx };
-    match r.cx.name {
-        "find" => r.find(local, o),
-        "count" => r.count(o),
-        "distinct" => r.distinct(o),
-        "aggregate" => r.aggregate(local, o),
-        // the shards give the documents, and the scripts run here
-        "mapReduce" | "mapreduce" => local(r.cx, o),
-        "insert" | "update" | "delete" => r.write_command(o),
-        "findAndModify" | "findandmodify" => r.modify(o),
-        "create" => r.create(o),
-        "drop" => r.drop(o),
-        "dropDatabase" => r.drop_database(),
-        "createIndexes" => r.create_indexes(o),
-        "dropIndexes" | "deleteIndexes" => r.drop_indexes(o),
-        "collMod" => r.everywhere(o, false, |_, _, _| Ok(())),
-        "listIndexes" | "dataSize" | "planCacheListFilters" => r.at_seat(o),
-        "validate" => r.validate(o),
-        "collStats" | "collstats" => r.coll_stats(o),
-        "dbStats" | "dbstats" => r.db_stats(o),
-        "listCollections" => r.list_collections(o),
-        "listDatabases" => r.list_databases(o),
-        "convertToCapped" | "cloneCollectionAsCapped" => r.at_seat(o),
-        "renameCollection" => r.rename(),
-        "explain" => r.explain(o),
-        "isdbgrid" => {
-            o.i32("isdbgrid", 1);
-            o.str("hostname", &crate::base::sys::host_name());
-            Ok(())
-        }
-        "flushRouterConfig" => {
-            r.m.routes.write().unwrap().clear();
-            o.bool("flushed", true);
-            Ok(())
-        }
-        "netstat" => Ok(()),
-        "getShardVersion" => r.version(o),
-        "replSetGetStatus" => err(0, "replSetGetStatus is not supported through mongos"),
-        "replSetGetConfig" | "replSetInitiate" | "replSetReconfig" | "replSetStepDown" | "applyOps" | "top" | "profile" | "fsync" | "fsyncUnlock" | "createBackup" | "compact" | "reIndex" => {
-            err(COMMAND_NOT_SUPPORTED, format!("{} is not supported through a router: send it to the shard", r.cx.name))
-        }
-        n if cluster::theirs(n) || to_config(n) => r.ask_config(o),
-        n => err(COMMAND_NOT_FOUND, format!("no such cmd: {n}")),
+    match command.at_router {
+        AtRouter::Runs => local(r.cx, o),
+        AtRouter::AsksShards => at_shards(command.name).expect("a test sees to that")(&mut r, local, o),
+        AtRouter::AsksConfig => r.ask_config(o),
+        AtRouter::Refuses => refuse(command.name),
     }
 }
-/// Commands about users and settings of the cluster, which the config servers keep.
-fn to_config(n: &str) -> bool {
-    matches!(
-        n,
-        "createUser"
-            | "updateUser"
-            | "dropUser"
-            | "dropAllUsersFromDatabase"
-            | "grantRolesToUser"
-            | "revokeRolesFromUser"
-            | "usersInfo"
-            | "createRole"
-            | "updateRole"
-            | "dropRole"
-            | "dropAllRolesFromDatabase"
-            | "grantRolesToRole"
-            | "revokeRolesFromRole"
-            | "grantPrivilegesToRole"
-            | "revokePrivilegesFromRole"
-            | "rolesInfo"
-            | "getDefaultRWConcern"
-            | "setDefaultRWConcern"
-            | "getClusterParameter"
-            | "setClusterParameter"
-    )
+/// How the shards carry out a command, for each that the table of commands leaves to them.
+fn at_shards(name: &str) -> Option<fn(&mut R, Handler, &mut Vec<u8>) -> Res<()>> {
+    Some(match name {
+        "find" => |r, local, o| r.find(local, o),
+        "count" => |r, _, o| r.count(o),
+        "distinct" => |r, _, o| r.distinct(o),
+        "aggregate" => |r, local, o| r.aggregate(local, o),
+        // the shards give the documents, and the scripts run here
+        "mapReduce" => |r, local, o| local(r.cx, o),
+        "insert" | "update" | "delete" => |r, _, o| r.write_command(o),
+        "findAndModify" => |r, _, o| r.modify(o),
+        "create" => |r, _, o| r.create(o),
+        "drop" => |r, _, o| r.drop(o),
+        "dropDatabase" => |r, _, _| r.drop_database(),
+        "createIndexes" => |r, _, o| r.create_indexes(o),
+        "dropIndexes" => |r, _, o| r.drop_indexes(o),
+        "collMod" => |r, _, o| r.everywhere(o, false, |_, _, _| Ok(())),
+        "listIndexes" | "dataSize" | "planCacheListFilters" | "convertToCapped" | "cloneCollectionAsCapped" => |r, _, o| r.at_seat(o),
+        "validate" => |r, _, o| r.validate(o),
+        "collStats" => |r, _, o| r.coll_stats(o),
+        "dbStats" => |r, _, o| r.db_stats(o),
+        "listCollections" => |r, _, o| r.list_collections(o),
+        "listDatabases" => |r, _, o| r.list_databases(o),
+        "renameCollection" => |r, _, _| r.rename(),
+        "explain" => |r, _, o| r.explain(o),
+        _ => return None,
+    })
+}
+/// The answer to a command that a router cannot carry out.
+fn refuse(name: &str) -> Res<()> {
+    match name {
+        "replSetGetStatus" => err(0, "replSetGetStatus is not supported through mongos"),
+        "replSetGetConfig" | "replSetInitiate" | "replSetReconfig" | "replSetStepDown" | "applyOps" | "top" | "profile" | "fsync" | "fsyncUnlock" | "createBackup" | "compact" | "reIndex" => {
+            err(COMMAND_NOT_SUPPORTED, format!("{name} is not supported through a router: send it to the shard"))
+        }
+        _ => err(COMMAND_NOT_FOUND, format!("no such cmd: {name}")),
+    }
+}
+/// The commands that only a router has.
+pub const COMMANDS: &[Command] = &[
+    row("isdbgrid", is_router, Need::None).pooled().options(&[]).only_at(ROUTER).router(AtRouter::Runs),
+    row("netstat", netstat, Need::None).pooled().options(&[]).only_at(ROUTER).router(AtRouter::Runs),
+    row("flushRouterConfig", forget_routes, Need::Cluster("flushRouterConfig")).pooled().options(&[]).only_at(ROUTER).router(AtRouter::Runs),
+    row("getShardVersion", shard_version, Need::Cluster("getShardVersion")).pooled().only_at(ROUTER).router(AtRouter::Runs),
+];
+fn is_router(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    o.i32("isdbgrid", 1);
+    o.str("hostname", &crate::base::sys::host_name());
+    Ok(())
+}
+fn netstat(_: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    Ok(())
+}
+fn forget_routes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    cx.srv.mesh.as_ref().unwrap().routes.write().unwrap().clear();
+    o.bool("flushed", true);
+    Ok(())
+}
+fn shard_version(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    R { m: cx.srv.mesh.as_ref().unwrap(), cx }.version(o)
 }
 
 thread_local! {
@@ -682,7 +638,7 @@ pub fn command(db: &str, body: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
         body(o);
         o.str("$db", db);
     });
-    let never: Run1 = |cx, _| err(COMMAND_NOT_FOUND, format!("{} cannot run here", cx.name));
+    let never: Handler = |cx, _| err(COMMAND_NOT_FOUND, format!("{} cannot run here", cx.name));
     let (kept, rule) = (options(), collation::current());
     collation::set(None);
     let mut sess = crate::sharding::afar::session();
@@ -727,7 +683,7 @@ fn open(m: &Mesh, to: &[(&str, Vec<u8>)], sort: impl Into<By>, skip: i64, limit:
 // ---- reading ----
 
 impl<'a> R<'a, '_> {
-    fn find(&mut self, local: Run1, o: &mut Vec<u8>) -> Res<()> {
+    fn find(&mut self, local: Handler, o: &mut Vec<u8>) -> Res<()> {
         let ns = self.cx.ns()?;
         let b = self.cx.body;
         let r = self.route(&ns)?;
@@ -741,7 +697,7 @@ impl<'a> R<'a, '_> {
             let r = self.route(&ns)?;
             self.collate(b, &r)?;
             let (q, proj) = cmd::find_query(self.cx, b)?;
-            cmd::known("find", b)?;
+            cmd::known(self.cx.command, b)?;
             let to: Vec<String> = match r.sharded() {
                 None => vec![r.seat().into()],
                 Some(t) => t.aim(&q.filter).iter().map(|s| s.to_string()).collect(),
@@ -927,7 +883,7 @@ impl<'a> R<'a, '_> {
         let a = crate::sharding::flow::Flow::open(self.cx.srv, at.db, at.coll, e, &list, stages, &options)?;
         cmd::open_cursor(self.cx, Kind::Agg(Box::new(a)), at.ns(), batch, false, false, o)
     }
-    fn aggregate(&mut self, local: Run1, o: &mut Vec<u8>) -> Res<()> {
+    fn aggregate(&mut self, local: Handler, o: &mut Vec<u8>) -> Res<()> {
         let b = self.cx.body;
         if opt_bool(b, "explain", false) {
             return self.explain(o);
@@ -1001,21 +957,15 @@ fn all_of(cx: &mut Cx, coll: &str, p: Vec<Vec<u8>>, body: &[u8]) -> Res<Vec<Vec<
     Ok(v)
 }
 
-/// Commands that only a router knows.
-pub fn spec(name: &str) -> Option<crate::commands::cmd::Spec> {
-    use crate::commands::cmd::{Need, Spec};
-    fn never(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-        err(COMMAND_NOT_FOUND, format!("no such command: '{}'", cx.name))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::table;
+    #[test]
+    fn shards_have_a_way_for_each_command_left_to_them() {
+        crate::sharding::bring_for_tests();
+        for c in table::all().iter().filter(|c| !c.ends_txn()) {
+            assert_eq!(at_shards(c.name).is_some(), c.at_router == AtRouter::AsksShards, "{}", c.name);
+        }
     }
-    if !on() {
-        return None;
-    }
-    let need = match name {
-        "isdbgrid" | "netstat" => Need::None,
-        "flushRouterConfig" => Need::Cluster("flushRouterConfig"),
-        "getShardVersion" => Need::Cluster("getShardVersion"),
-        n if cluster::theirs(n) => Need::None, // the config servers check
-        _ => return None,
-    };
-    Some(Spec(never, need, true))
 }
