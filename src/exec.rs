@@ -1110,12 +1110,16 @@ impl Cursor {
     pub fn tally(&self, run: &mut Run) -> Res<Option<i64>> {
         const STEP: usize = 1 << 18; // about 0.1 ms, as writers wait meanwhile
         let Cursor { scan, q, left, .. } = self;
-        let [Access::Index { name, ranges, skip: 0, dedup: false, .. }] = &scan.access[..] else { return Ok(None) };
-        if run.view.is_some() || self.done || self.list.is_some() || self.rings.is_some() || scan.leap.is_some() || scan.seen.is_some() || scan.done || scan.branch > 0 || scan.at.n > 0 || scan.at.begun {
+        let [Access::Index { name, ranges, skip: 0, dedup, .. }] = &scan.access[..] else { return Ok(None) };
+        if run.view.is_some() || self.done || self.list.is_some() || self.rings.is_some() || scan.leap.is_some() || scan.done || scan.branch > 0 || scan.at.n > 0 || scan.at.begun {
             return Ok(None);
         }
         let skip = self.skip.max(0) as usize;
         let want = if *left < 0 { usize::MAX } else { skip.saturating_add(*left as usize) };
+        if *dedup {
+            let Some(n) = self.tally_once(name, ranges, want, run)? else { return Ok(None) };
+            return Ok(Some(n.saturating_sub(skip) as i64));
+        }
         let mut n = 0;
         for (lo, hi) in ranges {
             let mut from = Some(lo.clone());
@@ -1136,6 +1140,39 @@ impl Cursor {
         let n = n.min(want);
         run.keys += n as u64;
         Ok(Some(n.saturating_sub(skip) as i64))
+    }
+    /// tally() where arrays may lead to a document by several keys: the record ids in the keys tell which are the same. Stops at `want`.
+    fn tally_once(&self, name: &str, ranges: &[plan::Range], want: usize, run: &mut Run) -> Res<Option<usize>> {
+        const STEP: usize = 1 << 14; // here each key is read
+        // the first `once` are in order, each there once
+        let (mut rids, mut once, mut keys) = (vec![], 0, 0);
+        let settle = |rids: &mut Vec<u32>| {
+            // (not sort_unstable: keys of the same value come in the order of their records, and it makes use of such runs)
+            rids.sort();
+            rids.dedup();
+            rids.len()
+        };
+        for (lo, hi) in ranges {
+            let mut from = Some(lo.clone());
+            while let Some(key) = from.take().filter(|_| once < want) {
+                let d = self.c.look()?;
+                let Some(ix) = d.index(name).filter(|i| !self.gone(run) && i.leads(&self.q.filter, lo, hi)) else { return Ok(None) };
+                let had = rids.len();
+                from = ix.tree.rids(&key, hi, had + STEP.min((want - once).max(1024)), &mut rids);
+                drop(d);
+                let some = rids.len() - had;
+                keys += some as u64;
+                // now and then, so that documents with very many keys don't fill the memory
+                if rids.len() >= want || rids.len() > 2 * once + 16 * STEP {
+                    once = settle(&mut rids);
+                }
+                if from.is_some() {
+                    run.tick(some as i64 / 16)?;
+                }
+            }
+        }
+        run.keys += keys;
+        Ok(Some(settle(&mut rids).min(want)))
     }
     /// Does `$meta` have anything to give for the documents this finds?
     pub fn tells(&self) -> bool {
@@ -1358,9 +1395,16 @@ impl Cursor {
                 }
                 return err(KILLED, format!("collection dropped. UUID {}", crate::options::shown_uuid(&self.c.uuid)));
             }
-            let looked = run.docs + run.keys;
+            let mut looked = run.docs + run.keys;
             let c = self.c.clone();
             let d = c.look()?;
+            if self.skip > 0 && self.list.is_none() && run.view.is_none() && let Some((keys, cost)) = self.scan.pass_over(&d, &self.q.filter, &mut self.skip) {
+                drop(d);
+                run.keys += keys;
+                looked += keys - cost;
+                run.tick((run.docs + run.keys - looked) as i64)?;
+                continue;
+            }
             let Cursor { skip, left, q, quick, scan, list, ver, size, .. } = self;
             let m = quick.as_ref().unwrap_or(&q.filter);
             *size = (d.ids.count, d.bytes as usize);

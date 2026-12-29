@@ -280,8 +280,12 @@ impl Index {
     /// Does each key from lo up to hi stand for one document that matches the filter, so that counting the keys counts those?
     /// Anything that is not certain is a no.
     pub fn tells(&self, m: &M, lo: &[u8], hi: &[u8]) -> bool {
+        !self.multikey && self.leads(m, lo, hi)
+    }
+    /// The same where arrays give documents several keys: does each of those keys stand for a match, though maybe not for another one?
+    pub fn leads(&self, m: &M, lo: &[u8], hi: &[u8]) -> bool {
         self.done()
-            && !self.multikey
+            && (!self.multikey || self.itemwise(m))
             && !self.cut
             && self.def.rule.is_none()
             && collation::current().is_none()
@@ -289,6 +293,13 @@ impl Index {
             && !matches!(m, M::True)
             && !self.def.key.iter().any(|(p, _)| p.numbered())
             && crate::plan::tests(self, m, lo, hi).is_some_and(|t| t.is_empty())
+    }
+    /// Does one key of a document tell whether it matches? Items of an array may meet two conditions between them, and what no item
+    /// may be takes all of them to tell.
+    fn itemwise(&self, m: &M) -> bool {
+        let all = m.conjuncts();
+        let single = |p: &Path| self.def.key.iter().position(|(q, _)| q.s == p.s).is_some_and(|n| self.single(n));
+        self.arrays.len() == self.def.key.len() && all.iter().all(|m| matches!(m, M::Path(..))) && all.iter().filter(|m| !matches!(m, M::Path(p, _) if single(p))).count() < 2
     }
     /// How much of a key its first `n` fields take. None where the key alone does not tell.
     pub fn first_fields(&self, key: &[u8], n: usize) -> Option<usize> {
