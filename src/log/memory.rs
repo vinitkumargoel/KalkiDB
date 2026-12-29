@@ -65,6 +65,9 @@ pub fn ask(want: &mut Want) {
 pub(super) fn soon(at: usize, n: usize) {
     // In small steps: of a longer part it reads only the beginning, as much as the disk takes in one request or its read_ahead_kb.
     const STEP: usize = 512 << 10;
+    if packed::bring_soon(at, n) {
+        return;
+    }
     // SAFETY: advice only.
     (0..n).step_by(STEP).for_each(|i| _ = unsafe { libc::madvise((at + i) as *mut _, STEP.min(n - i), libc::MADV_WILLNEED) });
 }
@@ -73,6 +76,7 @@ pub fn fetch(want: &mut Want) {
     let (from, one) = (Instant::now(), want.len() == 1 && want[0].1 as u64 <= AROUND);
     ask(want);
     for (at, n) in want.drain(..) {
+        packed::bring(at, n);
         if can_wait() {
             // SAFETY: changes nothing that can be seen, and ends where nothing is mapped or the file does.
             unsafe { libc::madvise(at as *mut _, n, libc::MADV_POPULATE_READ) };

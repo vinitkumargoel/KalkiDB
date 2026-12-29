@@ -1,4 +1,5 @@
 //! Opening the data files: what has to be there, what is read back, and what a crash has left unfinished.
+use super::packed::Pack;
 use super::*;
 
 /// The segment files in a directory: slot, path.
@@ -130,7 +131,7 @@ impl Log {
                 continue;
             }
             let file = File::options().read(true).write(!only).open(&path)?;
-            let len = file.metadata()?.len();
+            let mut len = file.metadata()?.len();
             let h = header(&file)?;
             let Some(head) = Head::read(&h) else {
                 if len > SHDR && h.iter().any(|&b| b != 0) {
@@ -141,6 +142,9 @@ impl Log {
                 }
                 continue;
             };
+            if let Some(p) = Pack::of(&file, &h).map_err(|e| io::Error::other(format!("{}: {e}. {RESTORE}", path.display())))? {
+                len = p.len;
+            }
             taken[slot] = true;
             found.insert(head.seq, (slot, file, len, head));
         }
@@ -181,7 +185,7 @@ impl Log {
         let mut met: HashSet<(u64, u32, u64)> = HashSet::new();
         for (i, seq) in seqs.iter().enumerate() {
             let Some((slot, mut file, len, head)) = found.remove(seq) else { break };
-            log.map(slot, &file, 0, SEG)?;
+            log.mount(slot, &file)?;
             // read from one end to the other now, and the first to go when memory is full
             log.advise(slot, libc::MADV_SEQUENTIAL);
             log.segs[slot].seq.store(*seq, Relaxed);
@@ -307,8 +311,7 @@ impl Log {
             let rest = all.split_off(all.iter().position(|x| x.0 == to).unwrap());
             for &(slot, _) in &rest {
                 let file = File::open(log.path(slot))?;
-                log.map(slot, &file, 0, SEG)?;
-                let (mut p, end) = (if slot == to { pos } else { SHDR }, file.metadata()?.len());
+                let (mut p, end) = (if slot == to { pos } else { SHDR }, log.mount(slot, &file)?);
                 while let Some(r) = log.valid(slot, p, end) {
                     p += r.size;
                     gone(&r);
@@ -367,6 +370,10 @@ impl Log {
             if !holds(&p.end) || !p.from.iter().all(holds) {
                 *p = Points::default();
             }
+        }
+        if !only {
+            _ = std::fs::remove_file(log.dir.join(shrink::NEW)); // half of one that was being compressed
+            log.packs.lenient.store(false, Relaxed);
         }
         log.marks = Mutex::new(marks);
         log.segs.iter().enumerate().filter(|(_, s)| s.seq.load(Relaxed) != 0).for_each(|(slot, _)| log.advise(slot, libc::MADV_NORMAL));

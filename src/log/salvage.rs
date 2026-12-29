@@ -1,4 +1,5 @@
 //! Reads a log that open() refuses, and goes on behind what is damaged. The files are never written to.
+use super::packed::Pack;
 use super::*;
 use std::collections::{BTreeSet, HashMap};
 use std::os::unix::fs::FileExt;
@@ -139,10 +140,19 @@ impl Salvage {
                 self.said.push(format!("{}: no data file of ours has such a name; left out", path.display()));
                 continue;
             }
-            let len = std::fs::metadata(&path)?.len().min(SEG);
+            let mut len = std::fs::metadata(&path)?.len().min(SEG);
             let mut h = [0u8; SHDR as usize];
             if len >= SHDR {
                 let _ = File::open(&path)?.read_exact_at(&mut h, 0); // what cannot be read stays 0
+            }
+            if len >= SHDR {
+                match Pack::of(&File::open(&path)?, &h) {
+                    Ok(p) => len = p.map_or(len, |p| p.len),
+                    Err(e) => {
+                        self.said.push(format!("{slot:05}.seg: {e}, so nothing in the file can be read"));
+                        continue;
+                    }
+                }
             }
             let mut seg = Seg { slot, len, seq: None, head: Head::read(&h) };
             seg.seq = seg.head.as_ref().map(|h| h.seq);
@@ -210,6 +220,10 @@ impl Salvage {
     /// Lays the file into its slot. What the disk cannot read is zero there: a map of the file would end the process at it.
     fn load(&mut self, g: &Seg) -> io::Result<()> {
         let file = File::open(self.log.path(g.slot))?;
+        if let Some(p) = header(&file).ok().and_then(|h| Pack::of(&file, &h).transpose()) {
+            p?;
+            return self.log.mount(g.slot, &file).map(|_| ()); // a block that can't be read is all zeros
+        }
         let mut buf = vec![0; 1 << 20];
         let mut fails = vec![];
         for at in (0..g.len).step_by(buf.len()) {
@@ -219,8 +233,9 @@ impl Salvage {
             }
         }
         if fails.is_empty() {
-            return self.log.map(g.slot, &file, 0, SEG);
+            return self.log.mount(g.slot, &file).map(|_| ());
         }
+        self.log.packs.take_off(g.slot);
         self.log.lay(g.slot, 0, SEG)?;
         let mut lost = 0;
         for at in (0..g.len).step_by(4096) {
