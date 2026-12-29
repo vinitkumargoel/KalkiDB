@@ -6,7 +6,7 @@ use crate::fail;
 use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Units of work (a few nanoseconds each) between looks at the clock.
 const SLICE: i64 = 200_000;
@@ -20,6 +20,9 @@ const SAVED: i64 = 3 * QUICK;
 const REFILL: i64 = 100;
 /// After so many commands of one client in a row it has the network thread to itself.
 const OWN: u32 = 4;
+/// So long this thread has had nothing but long lists when they no longer move: they would only make way for each other, and more
+/// threads that write to one collection get less done.
+const LISTS: Duration = Duration::from_millis(100);
 /// The same for a command that keeps other threads of an application from running.
 const BRIEF: i64 = 2_000;
 
@@ -58,6 +61,10 @@ thread_local! {
     static CHANCES: Cell<u64> = const { Cell::new(0) };
     /// The connection whose command this network thread had last, and how many of its commands came one after the other.
     static LAST: Cell<(usize, u32)> = const { Cell::new((usize::MAX, 0)) };
+    /// The last command was a long list. Another kind has come since the one before, and when that was last noticed.
+    static LISTED: Cell<bool> = const { Cell::new(false) };
+    static OTHERS: Cell<bool> = const { Cell::new(true) };
+    static NOTICED: Cell<Option<Instant>> = const { Cell::new(None) };
     /// Counts the commands this thread has started, from a number of the thread's own.
     static SERIAL: Cell<u64> = Cell::new(THREADS.fetch_add(1 << 40, Relaxed));
 }
@@ -187,12 +194,35 @@ pub fn allow(alone: bool) {
 pub fn from(conn: usize) {
     let (last, n) = LAST.get();
     LAST.set((conn, if last == conn { n.saturating_add(1) } else { 0 }));
+    if !LISTED.replace(false) {
+        OTHERS.set(true);
+    }
+}
+/// The same for a thread of an application, which waits for the command alone, unless `quick`: then it has other things to do.
+#[inline]
+pub fn from_app(quick: bool) {
+    LAST.set((0, if quick { 0 } else { OWN }));
+    OTHERS.set(true);
+}
+/// Notes a long list. Have there been only such for a while?
+fn only_lists() -> bool {
+    LISTED.set(true);
+    let now = Instant::now();
+    if OTHERS.replace(false) {
+        NOTICED.set(Some(now));
+    }
+    NOTICED.get().is_some_and(|t| now - t >= LISTS)
 }
 /// A list of `n` changes, which cannot move once it has begun, moves now if it would keep others on this network thread waiting:
-/// from `most` on. One client that writes while the others say nothing would only lose by that, so its lists stay up to `long`.
+/// from `most` on. One client that writes while the others say nothing would only lose by that, and so would several that all send
+/// such lists: theirs stay up to `long`.
 /// They stay too when no pool thread is free: behind many heavy queries they would wait for seconds.
 pub fn listed(n: usize, most: usize, long: usize) -> Res<()> {
-    if MOVABLE.get() && (n > long || n >= most && LAST.get().1 < OWN && !BUSY.load(Relaxed)) { err(OFFLOAD, "") } else { Ok(()) }
+    let moves = MOVABLE.get() && n >= most && {
+        let only = only_lists();
+        n > long || LAST.get().1 < OWN && !only && !BUSY.load(Relaxed)
+    };
+    if moves { err(OFFLOAD, "") } else { Ok(()) }
 }
 /// All threads of the pool have work, and there may be no more of them.
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -829,6 +859,19 @@ mod tests {
         taken(true);
         assert!(!moves(100) && moves(1001));
         taken(false);
+        // several clients that send only such lists, and then one that sends something else
+        std::thread::sleep(LISTS);
+        from(1);
+        assert!(!moves(100) && moves(1001));
+        from(2);
+        assert!(!moves(100));
+        from(3);
+        from(1);
+        assert!(moves(100));
+        from_app(false);
+        assert!(!moves(100));
+        from_app(true);
+        assert!(moves(100));
         MOVABLE.set(false);
         assert!(!moves(100) && !moves(1001));
     }
