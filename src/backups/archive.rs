@@ -22,7 +22,7 @@ use crate::base::report::say;
 use crate::commands::cmd::Server;
 use crate::commands::saving::Saving;
 use crate::replication::member::{get_stamp, order, put_stamp};
-use crate::replication::pull::{self, Place};
+use crate::replication::records::{self, Place};
 use crate::storage::log::{NOTE, Rec, Stamp};
 use crate::storage::oplog;
 use crate::types::bson::*;
@@ -491,7 +491,7 @@ impl Keeper {
                 if !st.role.whole() {
                     return Ok(Some(format!("this member is in state {}", st.role.name())));
                 }
-                Some((c.id.map_or(vec![], |i| i.to_vec()), c.name.clone(), st.role == crate::replication::repl::Role::Primary))
+                Some((c.id.map_or(vec![], |i| i.to_vec()), c.name.clone(), st.role == crate::replication::role::Role::Primary))
             }
         };
         let archive = match at {
@@ -534,7 +534,7 @@ impl Keeper {
             if order(&end) > order(&at.done) {
                 at.done = end;
             }
-            match pull::place(log, &at.done) {
+            match records::place(log, &at.done) {
                 Place::Here(p) => at.next = p,
                 _ if at.done.ts > limit => return Ok(Some("this member lacks what another one has saved already".into())),
                 _ => self.skip(srv, at, limit)?,
@@ -579,7 +579,7 @@ impl Keeper {
                 bad = Some(off);
                 return false;
             }
-            pull::put_rec(&mut out, r);
+            records::put_rec(&mut out, r);
             if !r.part {
                 whole = Some((out.len(), s, (log.info(off).seq.load(Acquire), off % crate::storage::log::SEG + r.size)));
             }
@@ -626,7 +626,7 @@ impl Keeper {
             Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(true),
             r => _ = r?,
         }
-        let recs = pull::get_recs(&b)?;
+        let recs = records::get_recs(&b)?;
         Ok(recs.last().and_then(|r| r.stamp()).is_none_or(|s| crate::backups::restore::same(&srv.db.log, &s)))
     }
     /// Finds the line that holds this server's past, or begins a new one. None: the server lacks something that others have saved.
@@ -658,7 +658,7 @@ impl Keeper {
                     let (done, next) = end_of(srv, limit);
                     return at(done, next);
                 }
-                Some(e) => match pull::place(&srv.db.log, &e) {
+                Some(e) => match records::place(&srv.db.log, &e) {
                     Place::Here(p) if self.same(srv, a, last.as_ref())? => return at(e, p),
                     Place::Gone => {
                         let mut v = At { archive: a.clone(), line: l.id.clone(), done: e, next: (0, 0) };
@@ -783,7 +783,7 @@ impl Keeper {
                     _ => self.nap(Duration::from_millis(200)),
                 }
             }
-            if end.ts > 0 && matches!(pull::place(&srv.db.log, &end), Place::Differs) {
+            if end.ts > 0 && matches!(records::place(&srv.db.log, &end), Place::Differs) {
                 self.ask.store(true, Release);
                 return Ok(false);
             }

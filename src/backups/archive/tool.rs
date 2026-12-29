@@ -233,7 +233,7 @@ fn verify(a: &Arc<Archive>) -> io::Result<usize> {
             match ahead.next().unwrap() {
                 Ok(b) => {
                     bytes += b.len() as u64;
-                    let good = pull::get_recs(&b).is_ok_and(|r| r.last().and_then(|r| r.stamp()).is_some_and(|s| order(&s) == order(&p.to)));
+                    let good = records::get_recs(&b).is_ok_and(|r| r.last().and_then(|r| r.stamp()).is_some_and(|s| order(&s) == order(&p.to)));
                     if !good {
                         say(format!("the changes from {} to {}: they are not what the name says", moment(&p.from), moment(&p.to)));
                     }

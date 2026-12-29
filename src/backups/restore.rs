@@ -10,7 +10,7 @@ use crate::base::cluster_part::IDENTITY;
 use crate::base::err::*;
 use crate::base::sys::{self, DirBuilderExt, OpenOptionsExt};
 use crate::replication::member::get_stamp;
-use crate::replication::pull::{Place, get_recs, place};
+use crate::replication::records::{Place, get_recs, place};
 use crate::replication::repl::Repl;
 use crate::replication::replay::Applier;
 use crate::storage::log::{Log, NOTE, Rec, SEG, Stamp};
