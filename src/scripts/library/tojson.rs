@@ -82,9 +82,10 @@ fn write(js: &mut Js, v: Val, look: &Look, depth: usize, o: &mut Buf) -> R<()> {
     }
     Ok(())
 }
-fn inner(js: &mut Js, id: Id, look: &Look, depth: usize, o: &mut Buf) -> R<()> {
+/// Writes what is not written as a list of its parts: maps, sets, errors, and objects whose class knows how to do it.
+fn special(js: &mut Js, id: Id, look: &Look, depth: usize, o: &mut Buf) -> R<bool> {
     let v = Obj(id);
-    let list: Option<Vec<Val>> = match &js.o(id).kind {
+    match &js.o(id).kind {
         Kind::Map(t) | Kind::Set(t) => {
             let map = matches!(js.o(id).kind, Kind::Map(_));
             let e: Vec<_> = t.list.iter().filter(|e| e.0 != Hole).copied().collect();
@@ -94,38 +95,45 @@ fn inner(js: &mut Js, id: Id, look: &Look, depth: usize, o: &mut Buf) -> R<()> {
             let Obj(a) = a else { unreachable!() };
             inner(js, a, look, depth, o)?;
             o.ascii(b")");
-            return Ok(());
+            return Ok(true);
         }
-        Kind::Array(_) => Some(items(js, id)?),
+        Kind::Array(_) => return Ok(false),
         Kind::Error(_) => {
             let (n, m) = (js.get(v, key::NAME)?, js.get(v, key::MESSAGE)?);
             o.str(&format!("new {}(", js.display(n)?));
             let m = js.to_string(m)?;
             quote(js.flat(m), o);
             o.ascii(b")");
-            return Ok(());
+            return Ok(true);
         }
-        _ => None,
-    };
-    if list.is_none() {
-        // a class may know how to write its objects
-        let c = js.get(v, key::CONSTRUCTOR)?;
-        if let Obj(_) = c {
-            let f = js.get(c, key::TOJSON)?;
-            if js.callable(f) && matches!(f, Obj(f) if matches!(js.o(f).kind, Kind::Func(_))) {
-                let i = js.str(&look.indent)?;
-                let r = js.call(f, c, &[v, i, look.nolint.map_or(Undef, Bool), Num(depth as f64), Bool(look.sort)])?;
-                let s = js.to_string(r)?;
-                o.text(js.flat(s));
-                return Ok(());
-            }
-        }
-        let s = js.get(v, key::TO_STRING)?;
-        if !js.callable(s) {
-            o.ascii(b"[Object]");
-            return Ok(());
+        _ => {}
+    }
+    // a class may know how to write its objects
+    let c = js.get(v, key::CONSTRUCTOR)?;
+    if let Obj(_) = c {
+        let f = js.get(c, key::TOJSON)?;
+        if js.callable(f) && matches!(f, Obj(f) if matches!(js.o(f).kind, Kind::Func(_))) {
+            let i = js.str(&look.indent)?;
+            let r = js.call(f, c, &[v, i, look.nolint.map_or(Undef, Bool), Num(depth as f64), Bool(look.sort)])?;
+            let s = js.to_string(r)?;
+            o.text(js.flat(s));
+            return Ok(true);
         }
     }
+    let s = js.get(v, key::TO_STRING)?;
+    if !js.callable(s) {
+        o.ascii(b"[Object]");
+        return Ok(true);
+    }
+    Ok(false)
+}
+/// Writes an object or an array, whose own `tojson` has no say any more.
+fn inner(js: &mut Js, id: Id, look: &Look, depth: usize, o: &mut Buf) -> R<()> {
+    let v = Obj(id);
+    if special(js, id, look, depth, o)? {
+        return Ok(());
+    }
+    let list = if let Kind::Array(_) = js.o(id).kind { Some(items(js, id)?) } else { None };
     if depth > 100 {
         o.ascii(if list.is_some() { b"[Array]" } else { b"[Object]" });
         return Ok(());

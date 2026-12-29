@@ -1,6 +1,6 @@
 //! Reads patterns, which take values apart, and makes them of expressions that turn out to be one.
-use crate::scripts::parse::lex::T;
-use crate::scripts::parse::tree::{E, Name, Node, PKey, PKind, Pat, Set};
+use crate::scripts::parse::lex::Token;
+use crate::scripts::parse::tree::{Expr, Name, Node, PKey, PKind, Pat, Set};
 use crate::scripts::parse::{Bad, Parser, R, RESERVED};
 
 impl<'a> Parser<'a> {
@@ -41,13 +41,13 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 let at = self.at;
-                let short = matches!(self.t, T::Id(n, _) if !RESERVED.contains(&self.text(n)));
+                let short = matches!(self.t, Token::Id(n, _) if !RESERVED.contains(&self.text(n)));
                 let k = self.prop_key()?;
                 let p = if self.eat(":")? {
                     self.pattern()?
                 } else {
                     let (PKey::Name(n), true) = (&k, short) else { return self.fail("missing : after property id") };
-                    Pat::To(Node { pos: at, e: E::Name(*n) })
+                    Pat::To(Node { pos: at, e: Expr::Name(*n) })
                 };
                 let d = if self.eat("=")? { Some(self.assign(true)?) } else { None };
                 v.push((k, p, d));
@@ -63,7 +63,7 @@ impl<'a> Parser<'a> {
                 return self.fail(format!("'{}' can't be defined or assigned to in strict mode code", self.text(n)));
             }
             self.used(n);
-            Pat::To(Node { pos, e: E::Name(n) })
+            Pat::To(Node { pos, e: Expr::Name(n) })
         };
         self.depth -= 1;
         Ok(p)
@@ -73,27 +73,27 @@ impl<'a> Parser<'a> {
         let bad = |s: &Self| Err(Bad { msg: "invalid destructuring target".into(), pos: s.at });
         let split = |s: &mut Self, x: Node| -> R<(Pat, Option<Node>)> {
             match x.e {
-                E::Set(Set::Plain, a, b) => Ok((s.to_pat(*a)?, Some(*b))),
-                E::SetPat(p, b) => Ok((*p, Some(*b))),
+                Expr::Set(Set::Plain, a, b) => Ok((s.to_pat(*a)?, Some(*b))),
+                Expr::SetPat(p, b) => Ok((*p, Some(*b))),
                 _ => Ok((s.to_pat(x)?, None)),
             }
         };
         Ok(match n.e {
-            E::Name(_) | E::Dot(..) | E::Index(..) => Pat::To(n),
-            E::Paren(x) if matches!(x.e, E::Name(_) | E::Dot(..) | E::Index(..)) => Pat::To(*x),
-            E::Arr(v) => {
+            Expr::Name(_) | Expr::Dot(..) | Expr::Index(..) => Pat::To(n),
+            Expr::Paren(x) if matches!(x.e, Expr::Name(_) | Expr::Dot(..) | Expr::Index(..)) => Pat::To(*x),
+            Expr::Arr(v) => {
                 let (mut out, mut rest) = (vec![], None);
                 let many = v.len();
                 for (i, x) in v.into_iter().enumerate() {
                     match x {
                         None => out.push(None),
-                        Some(Node { e: E::Spread(x), .. }) if i + 1 == many => rest = Some(Box::new(self.to_pat(*x)?)),
+                        Some(Node { e: Expr::Spread(x), .. }) if i + 1 == many => rest = Some(Box::new(self.to_pat(*x)?)),
                         Some(x) => out.push(Some(split(self, x)?)),
                     }
                 }
                 Pat::Arr(out, rest)
             }
-            E::Obj(v) => {
+            Expr::Obj(v) => {
                 let (mut out, mut rest) = (vec![], None);
                 for d in v {
                     let Some(x) = d.val else { return bad(self) };
@@ -115,7 +115,7 @@ impl<'a> Parser<'a> {
 /// Names a pattern declares.
 pub fn bound(p: &Pat, out: &mut Vec<Name>) {
     match p {
-        Pat::To(Node { e: E::Name(n), .. }) => out.push(*n),
+        Pat::To(Node { e: Expr::Name(n), .. }) => out.push(*n),
         Pat::To(_) => {}
         Pat::Arr(v, r) => {
             v.iter().flatten().for_each(|x| bound(&x.0, out));

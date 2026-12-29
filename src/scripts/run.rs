@@ -7,6 +7,7 @@ use crate::scripts::vm::{Js, Loaded};
 
 mod call;
 mod iterate;
+mod objects;
 mod place;
 mod steps;
 

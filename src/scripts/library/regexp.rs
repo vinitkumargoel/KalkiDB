@@ -1,7 +1,7 @@
 //! Regular expressions for scripts.
 use crate::base::work;
 use crate::regexes::Regex;
-use crate::scripts::library::pattern::{Bad, Tr, groups};
+use crate::scripts::library::pattern::{Bad, Translator, groups};
 use crate::scripts::library::{Class, Spec, f, getter, js};
 use crate::scripts::parse::tree::Text;
 use crate::scripts::vm::name::key;
@@ -24,7 +24,7 @@ pub fn regex(body: &str, flags: &str) -> Bad<Regex> {
     }
     let s: Vec<char> = body.chars().collect();
     let total = groups(&s).len();
-    let mut t = Tr { s, i: 0, o: String::new(), groups: 0, unicode: flags.contains(['u', 'v']), flags };
+    let mut t = Translator { s, i: 0, o: String::new(), groups: 0, unicode: flags.contains(['u', 'v']), flags };
     t.run(total)?;
     let own: String = flags.chars().filter(|c| "im".contains(*c)).collect();
     Regex::new(&t.o, &own)

@@ -100,10 +100,10 @@ pub enum Set {
 #[derive(Debug)]
 pub struct Node {
     pub pos: u32,
-    pub e: E,
+    pub e: Expr,
 }
 #[derive(Debug)]
-pub enum E {
+pub enum Expr {
     Num(f64),
     Big(Box<str>),
     Str(Text),
@@ -212,10 +212,10 @@ pub enum Decl {
 #[derive(Debug)]
 pub struct Stmt {
     pub pos: u32,
-    pub s: S,
+    pub s: StmtKind,
 }
 #[derive(Debug)]
-pub enum S {
+pub enum StmtKind {
     Expr(Node),
     Var(Decl, Vec<(Pat, Option<Node>)>),
     Func(Rc<Fun>),

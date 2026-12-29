@@ -3,9 +3,13 @@ use crate::scripts::compile::code::{Code, Def, Op};
 use crate::scripts::compile::{Comp, R, Var};
 use crate::scripts::parse::ARGUMENTS;
 use crate::scripts::parse::pattern::bound;
-use crate::scripts::parse::tree::{Class, E, Fun, Name, Node, PKey, PKind, Pat, PropDef};
+use crate::scripts::parse::tree::{Class, Expr, Fun, Name, Node, PKey, PKind, Pat, PropDef};
 use std::rc::Rc;
 
+/// Whether a function or one inside it mentions a name.
+fn uses(f: &Fun, n: Name) -> bool {
+    f.refs.contains(&n) || f.inner.contains(&n)
+}
 impl<'f> Comp<'f> {
     pub(super) fn closure(&mut self, f: &'f Rc<Fun>, hint: Option<Name>) -> R<()> {
         let i = self.function(f, hint)?;
@@ -13,7 +17,39 @@ impl<'f> Comp<'f> {
         Ok(())
     }
     fn function(&mut self, f: &'f Fun, hint: Option<Name>) -> R<u32> {
-        let length = f.params.iter().take_while(|p| p.1.is_none()).count() as u32;
+        let own = self.code_of(f, hint);
+        self.open(own, Some(&f.inner));
+        self.mark(f.src.0);
+        if f.gener || f.is_async {
+            self.emit(Op::GenStart);
+        }
+        self.declare_params(f)?;
+        self.fill_params(f)?;
+        self.own_name(f)?;
+        for &n in &f.vars {
+            let old = self.f().scopes[0].len();
+            let v = self.declare(n, false, false)?;
+            if v.boxed && self.f().scopes[0].len() > old {
+                self.emit(Op::Box(v.slot));
+            }
+        }
+        self.lexicals(&f.body)?;
+        self.hoist(&f.body)?;
+        for s in &f.body {
+            self.stmt(s)?;
+        }
+        if f.ctor == 2 {
+            self.emit(Op::This);
+            self.emit(Op::Ret);
+        } else {
+            self.emit(Op::RetUndef);
+        }
+        let s = self.fns.pop().unwrap();
+        self.codes.push(s.code);
+        Ok(self.codes.len() as u32 - 1)
+    }
+    /// The start of a function's code: what is known before its instructions.
+    fn code_of(&self, f: &Fun, hint: Option<Name>) -> Code {
         let name = f.name.or(hint);
         // how the function is called in stack traces
         let around = self.fns.last().map_or("", |x| &x.code.path);
@@ -22,11 +58,11 @@ impl<'f> Comp<'f> {
             _ if self.fns.len() < 2 || around.is_empty() => "".into(),
             _ => format!("{around}/<").into(),
         };
-        let own = Code {
+        Code {
             name,
             path,
             params: f.params.len() as u32,
-            length,
+            length: f.params.iter().take_while(|p| p.1.is_none()).count() as u32,
             locals: f.params.len() as u32,
             strict: f.strict,
             arrow: f.arrow,
@@ -36,14 +72,10 @@ impl<'f> Comp<'f> {
             ctor: f.ctor,
             src: f.src,
             ..Default::default()
-        };
-        self.open(own, Some(&f.inner));
-        self.mark(f.src.0);
-        let uses = |n: Name| f.refs.contains(&n) || f.inner.contains(&n);
-        if f.gener || f.is_async {
-            self.emit(Op::GenStart);
         }
-        // parameters
+    }
+    /// Gives the parameters and `arguments` their variables.
+    fn declare_params(&mut self, f: &'f Fun) -> R<()> {
         let mut names = vec![];
         for (i, (p, _)) in f.params.iter().enumerate() {
             let mut own = vec![];
@@ -72,20 +104,24 @@ impl<'f> Comp<'f> {
                 }
             }
         }
-        if !f.arrow && uses(ARGUMENTS) && !names.contains(&ARGUMENTS) {
+        if !f.arrow && uses(f, ARGUMENTS) && !names.contains(&ARGUMENTS) {
             let v = self.declare(ARGUMENTS, false, false)?;
             self.f().code.args = Some(v.slot);
             if v.boxed {
                 self.emit(Op::Box(v.slot));
             }
         }
+        Ok(())
+    }
+    /// Puts defaults where nothing was passed, and takes apart what a pattern stands for.
+    fn fill_params(&mut self, f: &'f Fun) -> R<()> {
         for (i, (p, d)) in f.params.iter().enumerate() {
             let simple = matches!(p, Pat::To(_));
             if simple && d.is_none() {
                 continue;
             }
             match p {
-                Pat::To(Node { e: E::Name(n), .. }) => {
+                Pat::To(Node { e: Expr::Name(n), .. }) => {
                     let d = d.as_ref().unwrap();
                     self.load(*n);
                     let j = self.emit(Op::JmpDef(0));
@@ -108,8 +144,11 @@ impl<'f> Comp<'f> {
             self.emit(Op::Get(slot));
             self.pattern(p, false)?;
         }
-        // the function's own name, when nothing else has it
-        if let Some(n) = f.name.filter(|n| !f.method && !f.decl && !f.arrow && uses(*n) && !f.vars.contains(n)) {
+        Ok(())
+    }
+    /// The function's own name is a variable inside it, when nothing else has that name.
+    fn own_name(&mut self, f: &'f Fun) -> R<()> {
+        if let Some(n) = f.name.filter(|n| !f.method && !f.decl && !f.arrow && uses(f, *n) && !f.vars.contains(n)) {
             if self.local(self.fns.len() - 1, n).is_none() {
                 let v = self.declare(n, false, false)?;
                 if v.boxed {
@@ -120,27 +159,7 @@ impl<'f> Comp<'f> {
                 self.emit(Op::Pop);
             }
         }
-        for &n in &f.vars {
-            let old = self.f().scopes[0].len();
-            let v = self.declare(n, false, false)?;
-            if v.boxed && self.f().scopes[0].len() > old {
-                self.emit(Op::Box(v.slot));
-            }
-        }
-        self.lexicals(&f.body)?;
-        self.hoist(&f.body)?;
-        for s in &f.body {
-            self.stmt(s)?;
-        }
-        if f.ctor == 2 {
-            self.emit(Op::This);
-            self.emit(Op::Ret);
-        } else {
-            self.emit(Op::RetUndef);
-        }
-        let s = self.fns.pop().unwrap();
-        self.codes.push(s.code);
-        Ok(self.codes.len() as u32 - 1)
+        Ok(())
     }
     pub(super) fn class(&mut self, c: &'f Class, hint: Option<Name>) -> R<()> {
         self.f().scopes.push(vec![]);
@@ -167,7 +186,7 @@ impl<'f> Comp<'f> {
             match d.kind {
                 PKind::Method | PKind::Get | PKind::Set => {
                     self.key(&d.key)?;
-                    let Some(Node { e: E::Func(f), .. }) = &d.val else { unreachable!() };
+                    let Some(Node { e: Expr::Func(f), .. }) = &d.val else { unreachable!() };
                     self.closure(f, None)?;
                     self.emit(Op::Member(
                         match d.kind {
@@ -190,7 +209,7 @@ impl<'f> Comp<'f> {
         for d in c.items.iter().filter(|d| d.is_static) {
             match d.kind {
                 PKind::Static => {
-                    let Some(Node { e: E::Func(f), .. }) = &d.val else { unreachable!() };
+                    let Some(Node { e: Expr::Func(f), .. }) = &d.val else { unreachable!() };
                     self.closure(f, None)?;
                     self.emit(Op::Static);
                 }
@@ -205,7 +224,7 @@ impl<'f> Comp<'f> {
     fn field(&mut self, d: &'f PropDef) -> R<()> {
         self.key(&d.key)?;
         match &d.val {
-            Some(Node { e: E::Func(f), .. }) => self.closure(f, None)?,
+            Some(Node { e: Expr::Func(f), .. }) => self.closure(f, None)?,
             _ => {
                 self.emit(Op::Undef);
             }

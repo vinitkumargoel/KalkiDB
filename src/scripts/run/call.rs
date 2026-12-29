@@ -1,5 +1,5 @@
 //! Calls of functions: those of scripts, which get a frame, and those of the library.
-use crate::scripts::compile::code::{Lit, Module};
+use crate::scripts::compile::code::{Code, Lit, Module};
 use crate::scripts::library::{Class, What, array};
 use crate::scripts::run::{Frame, MAX_FRAMES, MAX_NEST, MAX_STACK, code};
 use crate::scripts::vm::name::{ITERATOR, Key, key};
@@ -121,22 +121,8 @@ impl<'a> Js<'a> {
                     }
                     return Ok(false);
                 }
-                Kind::Bound(b) => {
-                    let (f, this) = (b.0, b.1);
-                    let args = b.2.clone();
-                    if target == Obj(id) {
-                        target = f;
-                    }
-                    self.vm.stack[at] = f;
-                    if target == Undef {
-                        self.vm.stack[at + 1] = this;
-                    }
-                    n += args.len();
-                    self.work(n)?;
-                    if self.vm.stack.len() + n > MAX_STACK {
-                        return self.too_deep();
-                    }
-                    self.vm.stack.splice(at + 2..at + 2, args);
+                Kind::Bound(_) => {
+                    (n, target) = self.unbind(id, at, n, target)?;
                     continue;
                 }
                 _ => return self.bad_call(f, if target == Undef { "function" } else { "constructor" }),
@@ -148,20 +134,7 @@ impl<'a> Js<'a> {
                 if c.arrow || c.method && c.ctor == 0 || c.gener || c.is_async {
                     return self.bad_call(f, "constructor");
                 }
-                if matches!(c.ctor, 0 | 1 | 3) {
-                    let p = self.proto_for(target)?;
-                    this = Obj(self.make(Kind::Plain, p)?);
-                    self.vm.stack[at + 1] = this;
-                    if c.ctor > 0 {
-                        self.init_fields(this, id)?;
-                    }
-                } else if c.ctor == 4 {
-                    let args = self.vm.stack[at + 2..].to_vec();
-                    let parent = Obj(self.o(id).proto);
-                    this = self.construct(parent, &args, target)?;
-                    self.vm.stack[at + 1] = this;
-                    self.init_fields(this, id)?;
-                }
+                this = self.made(c, id, at, target)?;
                 if c.ctor > 2 {
                     self.vm.stack.truncate(at);
                     self.vm.stack.push(this);
@@ -202,6 +175,49 @@ impl<'a> Js<'a> {
             self.vm.frames.push(Frame { func: id, module, code: ci, base, bottom: at, pc: 0, this, target, gener: 0 });
             return Ok(true);
         }
+    }
+    /// Puts the function, `this` and the arguments that a bound function holds in its place: how many arguments there are
+    /// then, and the target of `new`.
+    fn unbind(&mut self, id: Id, at: usize, n: usize, target: Val) -> R<(usize, Val)> {
+        let Kind::Bound(b) = &self.o(id).kind else { unreachable!() };
+        let (f, this) = (b.0, b.1);
+        let args = b.2.clone();
+        let mut target = target;
+        if target == Obj(id) {
+            target = f;
+        }
+        self.vm.stack[at] = f;
+        if target == Undef {
+            self.vm.stack[at + 1] = this;
+        }
+        let n = n + args.len();
+        self.work(n)?;
+        if self.vm.stack.len() + n > MAX_STACK {
+            return self.too_deep();
+        }
+        self.vm.stack.splice(at + 2..at + 2, args);
+
+        Ok((n, target))
+    }
+    /// The object that `new` makes, before the body of the constructor runs. A derived class with a body has none yet: it
+    /// comes from super().
+    fn made(&mut self, c: &Code, id: Id, at: usize, target: Val) -> R<Val> {
+        let mut this = self.vm.stack[at + 1];
+        if matches!(c.ctor, 0 | 1 | 3) {
+            let p = self.proto_for(target)?;
+            this = Obj(self.make(Kind::Plain, p)?);
+            self.vm.stack[at + 1] = this;
+            if c.ctor > 0 {
+                self.init_fields(this, id)?;
+            }
+        } else if c.ctor == 4 {
+            let args = self.vm.stack[at + 2..].to_vec();
+            let parent = Obj(self.o(id).proto);
+            this = self.construct(parent, &args, target)?;
+            self.vm.stack[at + 1] = this;
+            self.init_fields(this, id)?;
+        }
+        Ok(this)
     }
     fn native(&mut self, f: Native, at: usize, n: usize, target: Val) -> R<()> {
         let this = if target == Undef { self.vm.stack[at + 1] } else { Hole };

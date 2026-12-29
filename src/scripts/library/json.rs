@@ -49,11 +49,8 @@ struct Writer {
     open: Vec<Id>,
 }
 impl Writer {
-    /// Writes a value. False: it has no place in JSON.
-    fn value(&mut self, js: &mut Js, holder: Val, k: Key, v: Val) -> R<bool> {
-        let mut v = v;
-        js.work(2)?;
-        self.o.check(js)?;
+    /// What is written instead of a value: toJSON, the caller's function and objects around plain values have a say.
+    fn stand_in(&mut self, js: &mut Js, holder: Val, k: Key, mut v: Val) -> R<Val> {
         if matches!(v, Obj(_) | Big(_)) {
             let f = js.get(v, key::TO_JSON)?;
             if js.callable(f) {
@@ -83,6 +80,13 @@ impl Writer {
                 p => p,
             };
         }
+        Ok(v)
+    }
+    /// Writes a value. False: it has no place in JSON.
+    fn value(&mut self, js: &mut Js, holder: Val, k: Key, v: Val) -> R<bool> {
+        js.work(2)?;
+        self.o.check(js)?;
+        let v = self.stand_in(js, holder, k, v)?;
         match v {
             Null => self.o.ascii(b"null"),
             Bool(b) => self.o.str(if b { "true" } else { "false" }),
@@ -93,69 +97,72 @@ impl Writer {
             Num(d) => self.o.str(&if d.is_finite() { number_text::show(d) } else { "null".into() }),
             Big(_) => return js.type_error("BigInt value can't be serialized in JSON"),
             Obj(_) if js.callable(v) => return Ok(false),
-            Obj(o) => {
-                if self.open.contains(&o) {
-                    return js.type_error("cyclic object value");
-                }
-                if self.open.len() > 1000 {
-                    return js.throw(Class::InternalError, "too much recursion");
-                }
-                self.open.push(o);
-                let pad = self.pad.len();
-                self.pad.push_str(&self.gap);
-                // a getter or toJSON may take the object out of what holds it while its parts are read
-                js.vm.temp.push(v);
-                let mark = js.vm.temp.len();
-                let list = js.is_array(v);
-                self.o.ascii(if list { b"[" } else { b"{" });
-                let mut any = false;
-                if list {
-                    let n = js.get(v, key::LENGTH)?;
-                    for i in 0..js.to_int(n)? as u32 {
-                        self.next(any);
-                        any = true;
-                        let k = Key::index(i);
-                        let x = js.get(v, k)?;
-                        if !self.value(js, v, k, x)? {
-                            self.o.ascii(b"null");
-                        }
-                        js.vm.temp.truncate(mark);
-                    }
-                } else {
-                    let keys = match &self.only {
-                        Some(k) => k.clone(),
-                        None => js.keys(o, false, false)?,
-                    };
-                    for k in keys {
-                        let x = js.get(v, k)?;
-                        // what is written has to be taken back when the value turns out to have no form
-                        let (a, w) = (self.o.a.len(), self.o.w.len());
-                        self.next(any);
-                        quote(&js.name_of(k), &mut self.o);
-                        self.o.ascii(if self.gap.is_empty() { b":" } else { b": " });
-                        if self.value(js, v, k, x)? {
-                            any = true;
-                        } else {
-                            if w == 0 && !self.o.w.is_empty() {
-                                self.o.a = std::mem::take(&mut self.o.w).iter().take(a).map(|c| *c as u8).collect();
-                            }
-                            self.o.a.truncate(a);
-                            self.o.w.truncate(w);
-                        }
-                        js.vm.temp.truncate(mark);
-                    }
-                }
-                self.pad.truncate(pad);
-                if any && !self.gap.is_empty() {
-                    self.o.ascii(b"\n");
-                    self.o.str(&self.pad);
-                }
-                self.o.ascii(if list { b"]" } else { b"}" });
-                self.open.pop();
-            }
+            Obj(o) => self.object(js, v, o)?,
             _ => return Ok(false),
         }
         Ok(true)
+    }
+    /// An object or an array with what is in it.
+    fn object(&mut self, js: &mut Js, v: Val, o: Id) -> R<()> {
+        if self.open.contains(&o) {
+            return js.type_error("cyclic object value");
+        }
+        if self.open.len() > 1000 {
+            return js.throw(Class::InternalError, "too much recursion");
+        }
+        self.open.push(o);
+        let pad = self.pad.len();
+        self.pad.push_str(&self.gap);
+        // a getter or toJSON may take the object out of what holds it while its parts are read
+        js.vm.temp.push(v);
+        let mark = js.vm.temp.len();
+        let list = js.is_array(v);
+        self.o.ascii(if list { b"[" } else { b"{" });
+        let mut any = false;
+        if list {
+            let n = js.get(v, key::LENGTH)?;
+            for i in 0..js.to_int(n)? as u32 {
+                self.next(any);
+                any = true;
+                let k = Key::index(i);
+                let x = js.get(v, k)?;
+                if !self.value(js, v, k, x)? {
+                    self.o.ascii(b"null");
+                }
+                js.vm.temp.truncate(mark);
+            }
+        } else {
+            let keys = match &self.only {
+                Some(k) => k.clone(),
+                None => js.keys(o, false, false)?,
+            };
+            for k in keys {
+                let x = js.get(v, k)?;
+                // what is written has to be taken back when the value turns out to have no form
+                let (a, w) = (self.o.a.len(), self.o.w.len());
+                self.next(any);
+                quote(&js.name_of(k), &mut self.o);
+                self.o.ascii(if self.gap.is_empty() { b":" } else { b": " });
+                if self.value(js, v, k, x)? {
+                    any = true;
+                } else {
+                    if w == 0 && !self.o.w.is_empty() {
+                        self.o.a = std::mem::take(&mut self.o.w).iter().take(a).map(|c| *c as u8).collect();
+                    }
+                    self.o.a.truncate(a);
+                    self.o.w.truncate(w);
+                }
+                js.vm.temp.truncate(mark);
+            }
+        }
+        self.pad.truncate(pad);
+        if any && !self.gap.is_empty() {
+            self.o.ascii(b"\n");
+            self.o.str(&self.pad);
+        }
+        self.o.ascii(if list { b"]" } else { b"}" });
+        self.open.pop();
+        Ok(())
     }
     fn next(&mut self, any: bool) {
         if any {
@@ -273,123 +280,128 @@ impl Reader {
             }
         }
     }
-    fn value(&mut self, js: &mut Js, depth: u32) -> R<Val> {
+    fn read(&mut self, js: &mut Js, depth: u32) -> R<Val> {
         js.work(2)?;
         if depth > 1000 {
             return js.throw(Class::InternalError, "too much recursion");
         }
         match self.peek() {
             0 if self.i >= self.s.len() => self.fail(js, "unexpected end of data"),
-            123 => {
-                let o = js.plain()?;
-                self.i += 1;
-                if self.peek() == 125 {
-                    self.i += 1;
-                    return Ok(Obj(o));
-                }
-                let mut first = true;
-                loop {
-                    match self.peek() {
-                        34 => {}
-                        0 if self.i >= self.s.len() => return self.fail(js, if first { "end of data while reading object contents" } else { "end of data when property name was expected" }),
-                        _ => return self.fail(js, if first { "expected property name or '}'" } else { "expected double-quoted property name" }),
-                    }
-                    first = false;
-                    let k = self.string(js)?;
-                    if self.peek() != 58 {
-                        return self.fail(js, if self.i >= self.s.len() { "end of data after property name when ':' was expected" } else { "expected ':' after property name in object" });
-                    }
-                    self.i += 1;
-                    let v = self.value(js, depth + 1)?;
-                    let k = js.key(&k);
-                    js.define(o, k, v, DATA)?;
-                    match self.peek() {
-                        44 => self.i += 1,
-                        125 => {
-                            self.i += 1;
-                            return Ok(Obj(o));
-                        }
-                        _ => return self.fail(js, if self.i >= self.s.len() { "end of data after property value in object" } else { "expected ',' or '}' after property value in object" }),
-                    }
-                }
-            }
-            91 => {
-                let r = js.array(vec![])?;
-                let Obj(o) = r else { unreachable!() };
-                self.i += 1;
-                if self.peek() == 93 {
-                    self.i += 1;
-                    return Ok(r);
-                }
-                loop {
-                    let v = self.value(js, depth + 1)?;
-                    js.append(o, v)?;
-                    match self.peek() {
-                        44 => self.i += 1,
-                        93 => {
-                            self.i += 1;
-                            return Ok(r);
-                        }
-                        _ => return self.fail(js, if self.i >= self.s.len() { "end of data when ',' or ']' was expected" } else { "expected ',' or ']' after array element" }),
-                    }
-                }
-            }
+            123 => self.object(js, depth),
+            91 => self.array(js, depth),
             34 => {
                 let t = self.string(js)?;
                 js.text(t).map(Str)
             }
-            45 | 48..58 => {
-                let from = self.i;
-                let digit = |r: &Reader| r.i < r.s.len() && (48..58).contains(&r.s.at(r.i));
-                if self.s.at(self.i) == 45 {
-                    self.i += 1;
-                    if !digit(self) {
-                        return self.fail(js, "no number after minus sign");
-                    }
-                }
-                let zero = self.s.at(self.i) == 48;
-                self.i += 1;
-                while !zero && digit(self) {
-                    self.i += 1;
-                }
-                if self.i < self.s.len() && self.s.at(self.i) == 46 {
-                    self.i += 1;
-                    if !digit(self) {
-                        return self.fail(js, "missing digits after decimal point");
-                    }
-                    while digit(self) {
-                        self.i += 1;
-                    }
-                }
-                if self.i < self.s.len() && matches!(self.s.at(self.i), 69 | 101) {
-                    self.i += 1;
-                    if self.i < self.s.len() && matches!(self.s.at(self.i), 43 | 45) {
-                        self.i += 1;
-                    }
-                    if !digit(self) {
-                        return self.fail(js, "missing digits after exponent indicator");
-                    }
-                    while digit(self) {
-                        self.i += 1;
-                    }
-                }
-                let t: String = (from..self.i).map(|i| self.s.at(i) as u8 as char).collect();
-                Ok(Num(t.parse().unwrap_or(f64::NAN)))
-            }
-            c @ (116 | 102 | 110) => {
-                let (w, v) = match c {
-                    116 => ("true", Bool(true)),
-                    102 => ("false", Bool(false)),
-                    _ => ("null", Null),
-                };
-                if (0..w.len()).all(|j| self.i + j < self.s.len() && self.s.at(self.i + j) == w.as_bytes()[j] as u16) {
-                    self.i += w.len();
-                    return Ok(v);
-                }
-                self.fail(js, "unexpected keyword")
-            }
+            45 | 48..58 => self.number(js),
+            c @ (116 | 102 | 110) => self.word(js, c),
             _ => self.fail(js, "unexpected character"),
         }
+    }
+    fn object(&mut self, js: &mut Js, depth: u32) -> R<Val> {
+        let o = js.plain()?;
+        self.i += 1;
+        if self.peek() == 125 {
+            self.i += 1;
+            return Ok(Obj(o));
+        }
+        let mut first = true;
+        loop {
+            match self.peek() {
+                34 => {}
+                0 if self.i >= self.s.len() => return self.fail(js, if first { "end of data while reading object contents" } else { "end of data when property name was expected" }),
+                _ => return self.fail(js, if first { "expected property name or '}'" } else { "expected double-quoted property name" }),
+            }
+            first = false;
+            let k = self.string(js)?;
+            if self.peek() != 58 {
+                return self.fail(js, if self.i >= self.s.len() { "end of data after property name when ':' was expected" } else { "expected ':' after property name in object" });
+            }
+            self.i += 1;
+            let v = self.read(js, depth + 1)?;
+            let k = js.key(&k);
+            js.define(o, k, v, DATA)?;
+            match self.peek() {
+                44 => self.i += 1,
+                125 => {
+                    self.i += 1;
+                    return Ok(Obj(o));
+                }
+                _ => return self.fail(js, if self.i >= self.s.len() { "end of data after property value in object" } else { "expected ',' or '}' after property value in object" }),
+            }
+        }
+    }
+    fn array(&mut self, js: &mut Js, depth: u32) -> R<Val> {
+        let r = js.array(vec![])?;
+        let Obj(o) = r else { unreachable!() };
+        self.i += 1;
+        if self.peek() == 93 {
+            self.i += 1;
+            return Ok(r);
+        }
+        loop {
+            let v = self.read(js, depth + 1)?;
+            js.append(o, v)?;
+            match self.peek() {
+                44 => self.i += 1,
+                93 => {
+                    self.i += 1;
+                    return Ok(r);
+                }
+                _ => return self.fail(js, if self.i >= self.s.len() { "end of data when ',' or ']' was expected" } else { "expected ',' or ']' after array element" }),
+            }
+        }
+    }
+    fn number(&mut self, js: &mut Js) -> R<Val> {
+        let from = self.i;
+        let digit = |r: &Reader| r.i < r.s.len() && (48..58).contains(&r.s.at(r.i));
+        if self.s.at(self.i) == 45 {
+            self.i += 1;
+            if !digit(self) {
+                return self.fail(js, "no number after minus sign");
+            }
+        }
+        let zero = self.s.at(self.i) == 48;
+        self.i += 1;
+        while !zero && digit(self) {
+            self.i += 1;
+        }
+        if self.i < self.s.len() && self.s.at(self.i) == 46 {
+            self.i += 1;
+            if !digit(self) {
+                return self.fail(js, "missing digits after decimal point");
+            }
+            while digit(self) {
+                self.i += 1;
+            }
+        }
+        if self.i < self.s.len() && matches!(self.s.at(self.i), 69 | 101) {
+            self.i += 1;
+            if self.i < self.s.len() && matches!(self.s.at(self.i), 43 | 45) {
+                self.i += 1;
+            }
+            if !digit(self) {
+                return self.fail(js, "missing digits after exponent indicator");
+            }
+            while digit(self) {
+                self.i += 1;
+            }
+        }
+        let t: String = (from..self.i).map(|i| self.s.at(i) as u8 as char).collect();
+        Ok(Num(t.parse().unwrap_or(f64::NAN)))
+    }
+    /// true, false or null, by its first letter.
+    fn word(&mut self, js: &mut Js, c: u16) -> R<Val> {
+        let (w, v) = match c {
+            116 => ("true", Bool(true)),
+            102 => ("false", Bool(false)),
+            _ => ("null", Null),
+        };
+        if (0..w.len()).all(|j| self.i + j < self.s.len() && self.s.at(self.i + j) == w.as_bytes()[j] as u16) {
+            self.i += w.len();
+            return Ok(v);
+        }
+        self.fail(js, "unexpected keyword")
     }
 }
 /// Lets a function change every value that was read, from the inside out.
@@ -419,7 +431,7 @@ pub static JSON: &[Spec] = &[
     f("parse", 2, |js, _, a| {
         let s = js.to_string(a.at(js, 0))?;
         let mut r = Reader { s: js.flat(s).clone(), i: 0 };
-        let v = r.value(js, 0)?;
+        let v = r.read(js, 0)?;
         r.peek();
         if r.i < r.s.len() {
             return r.fail(js, "unexpected non-whitespace character after JSON data");

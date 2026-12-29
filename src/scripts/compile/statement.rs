@@ -4,7 +4,7 @@ use crate::scripts::compile::pattern::target_name;
 use crate::scripts::compile::{Comp, Ctl, R};
 use crate::scripts::parse::Bad;
 use crate::scripts::parse::pattern::bound;
-use crate::scripts::parse::tree::{Bin, Decl, Name, Pat, S, Stmt};
+use crate::scripts::parse::tree::{Bin, Decl, Name, Node, Pat, Stmt, StmtKind};
 
 impl<'f> Comp<'f> {
     fn block(&mut self, b: &'f [Stmt]) -> R<()> {
@@ -75,12 +75,12 @@ impl<'f> Comp<'f> {
     }
     pub(super) fn stmt(&mut self, s: &'f Stmt) -> R<()> {
         self.mark(s.pos);
-        if !matches!(s.s, S::Label(..) | S::For(..) | S::Each(..) | S::While(..) | S::Do(..) | S::Switch(..) | S::Block(_)) {
+        if !matches!(s.s, StmtKind::Label(..) | StmtKind::For(..) | StmtKind::Each(..) | StmtKind::While(..) | StmtKind::Do(..) | StmtKind::Switch(..) | StmtKind::Block(_)) {
             self.f().labels.clear();
         }
         match &s.s {
-            S::Empty | S::Func(_) => {}
-            S::Expr(e) => {
+            StmtKind::Empty | StmtKind::Func(_) => {}
+            StmtKind::Expr(e) => {
                 self.f().starts = e.pos;
                 match self.last.filter(|_| self.fns.len() == 1) {
                     Some(t) => {
@@ -90,49 +90,14 @@ impl<'f> Comp<'f> {
                     None => self.effect(e)?,
                 }
             }
-            S::Var(k, v) => {
-                for (p, init) in v {
-                    let named = target_name(p);
-                    match init {
-                        Some(e) => {
-                            self.mark(e.pos);
-                            self.named(e, named)?;
-                            if matches!(p, Pat::Arr(..)) || matches!(p, Pat::Obj(..)) {
-                                self.describe(e);
-                            }
-                        }
-                        None if *k == Decl::Var => continue,
-                        None => {
-                            self.emit(Op::Undef);
-                        }
-                    }
-                    self.pattern(p, *k != Decl::Var)?;
-                }
-            }
-            S::Class(c) => {
+            StmtKind::Var(k, v) => self.var_stmt(*k, v)?,
+            StmtKind::Class(c) => {
                 self.class(c, None)?;
                 self.store(c.name.unwrap_or(0), true);
                 self.emit(Op::Pop);
             }
-            S::Return(v) => {
-                match v {
-                    Some(e) => self.expr(e)?,
-                    None if self.f().code.ctor == 2 => {
-                        self.emit(Op::This);
-                    }
-                    None => {
-                        self.emit(Op::Undef);
-                    }
-                }
-                if self.f().ctl.iter().any(|c| !matches!(c, Ctl::Loop(..))) {
-                    let t = self.slot()?;
-                    self.emit(Op::Put(t));
-                    self.unwind(0);
-                    self.emit(Op::Get(t));
-                }
-                self.emit(Op::Ret);
-            }
-            S::If(c, a, b) => {
+            StmtKind::Return(v) => self.return_stmt(v)?,
+            StmtKind::If(c, a, b) => {
                 self.mark(c.pos);
                 self.expr(c)?;
                 let j = self.emit(Op::JmpF(0));
@@ -146,7 +111,7 @@ impl<'f> Comp<'f> {
                     self.land(j);
                 }
             }
-            S::While(c, b) => {
+            StmtKind::While(c, b) => {
                 self.begin(true);
                 let top = self.here();
                 self.mark(c.pos);
@@ -157,7 +122,7 @@ impl<'f> Comp<'f> {
                 self.land(j);
                 self.end(top);
             }
-            S::Do(b, c) => {
+            StmtKind::Do(b, c) => {
                 self.begin(true);
                 let top = self.here();
                 self.scoped(b)?;
@@ -167,138 +132,19 @@ impl<'f> Comp<'f> {
                 self.emit(Op::JmpT(top));
                 self.end(next);
             }
-            S::For(init, c, u, b) => {
-                let labels = std::mem::take(&mut self.f().labels);
-                self.f().scopes.push(vec![]);
-                let mut each = vec![];
-                if let Some(i) = init {
-                    self.lexicals(std::slice::from_ref(i))?;
-                    each = self.f().scopes.last().unwrap().iter().filter(|v| v.boxed && !v.is_const).map(|v| v.slot).collect();
-                    self.stmt(i)?;
-                }
-                self.f().labels = labels;
-                self.begin(true);
-                // closures made in one round keep that round's variables
-                for &s in &each {
-                    self.emit(Op::CopyCell(s));
-                }
-                let top = self.here();
-                let j = match c {
-                    Some(c) => {
-                        self.mark(c.pos);
-                        self.expr(c)?;
-                        Some(self.emit(Op::JmpF(0)))
-                    }
-                    None => None,
-                };
-                self.scoped(b)?;
-                let next = self.here();
-                for &s in &each {
-                    self.emit(Op::CopyCell(s));
-                }
-                if let Some(u) = u {
-                    self.mark(u.pos);
-                    self.effect(u)?;
-                }
-                self.emit(Op::Jmp(top));
-                if let Some(j) = j {
-                    self.land(j);
-                }
-                self.end(next);
-                self.leave();
-            }
-            S::Each(k, p, e, b, of) => {
-                let labels = std::mem::take(&mut self.f().labels);
-                let t = self.slot()?;
-                self.mark(e.pos);
-                self.expr(e)?;
-                self.describe(e);
-                self.emit(if *of { Op::GetIter(t) } else { Op::ForIn(t) });
-                self.f().ctl.push(Ctl::Iter(t));
-                self.f().labels = labels;
-                self.begin(true);
-                let top = self.here();
-                let done = self.emit(Op::IterNext(t as u16, 0));
-                let from = self.here();
-                self.f().scopes.push(vec![]);
-                let decl = matches!(k, Some(Decl::Let | Decl::Const));
-                if decl {
-                    let mut names = vec![];
-                    bound(p, &mut names);
-                    for n in names {
-                        let v = self.declare(n, true, *k == Some(Decl::Const))?;
-                        self.hole(&v);
-                    }
-                }
-                self.pattern(p, decl)?;
-                self.scoped(b)?;
-                self.leave();
-                self.emit(Op::Jmp(top));
-                if *of {
-                    let to = self.here();
-                    self.emit(Op::IterAbort(t));
-                    self.f().code.tries.push((from, to, to));
-                }
-                self.end(top);
-                self.emit(Op::IterClose(t));
-                self.land(done);
-                self.f().ctl.pop();
-            }
-            S::Break(l) => self.jump_out(*l, false)?,
-            S::Continue(l) => self.jump_out(*l, true)?,
-            S::Throw(e) => {
+            StmtKind::For(init, c, u, b) => self.for_stmt(init, c, u, b)?,
+            StmtKind::Each(k, p, e, b, of) => self.each_stmt(*k, p, e, b, *of)?,
+            StmtKind::Break(l) => self.jump_out(*l, false)?,
+            StmtKind::Continue(l) => self.jump_out(*l, true)?,
+            StmtKind::Throw(e) => {
                 self.expr_at(e, s.pos)?;
                 self.emit(Op::Throw);
             }
-            S::Try(b, c, f) => self.try_stmt(b, c, f)?,
-            S::Switch(v, cases) => {
-                self.expr(v)?;
-                let t = self.slot()?;
-                self.emit(Op::Put(t));
-                self.begin(false);
-                self.f().scopes.push(vec![]);
-                for (_, b) in cases {
-                    self.lexicals(b)?;
-                }
-                for (_, b) in cases {
-                    self.hoist(b)?;
-                }
-                let mut jumps = vec![];
-                for (c, _) in cases {
-                    if let Some(c) = c {
-                        self.emit(Op::Get(t));
-                        self.expr(c)?;
-                        self.emit(Op::Bin(Bin::Seq));
-                        jumps.push(Some(self.emit(Op::JmpT(0))));
-                    } else {
-                        jumps.push(None);
-                    }
-                }
-                let other = self.emit(Op::Jmp(0));
-                let mut has = false;
-                for ((_, b), j) in cases.iter().zip(jumps) {
-                    match j {
-                        Some(j) => self.land(j),
-                        None => {
-                            has = true;
-                            self.land(other);
-                        }
-                    }
-                    for s in b {
-                        self.stmt(s)?;
-                    }
-                    // another case can be entered without passing this one's declarations
-                    self.f().scopes.last_mut().unwrap().iter_mut().filter(|v| v.lexical).for_each(|v| v.ready = false);
-                }
-                if !has {
-                    self.land(other);
-                }
-                self.leave();
-                self.end(0);
-            }
-            S::Label(n, b) => {
+            StmtKind::Try(b, c, f) => self.try_stmt(b, c, f)?,
+            StmtKind::Switch(v, cases) => self.switch_stmt(v, cases)?,
+            StmtKind::Label(n, b) => {
                 self.f().labels.push(*n);
-                if matches!(b.s, S::For(..) | S::Each(..) | S::While(..) | S::Do(..) | S::Label(..)) {
+                if matches!(b.s, StmtKind::For(..) | StmtKind::Each(..) | StmtKind::While(..) | StmtKind::Do(..) | StmtKind::Label(..)) {
                     self.stmt(b)?;
                 } else {
                     self.begin(false);
@@ -306,15 +152,182 @@ impl<'f> Comp<'f> {
                     self.end(0);
                 }
             }
-            S::Block(b) => self.block(b)?,
+            StmtKind::Block(b) => self.block(b)?,
         }
+        Ok(())
+    }
+    fn var_stmt(&mut self, k: Decl, v: &'f [(Pat, Option<Node>)]) -> R<()> {
+        for (p, init) in v {
+            let named = target_name(p);
+            match init {
+                Some(e) => {
+                    self.mark(e.pos);
+                    self.named(e, named)?;
+                    if matches!(p, Pat::Arr(..)) || matches!(p, Pat::Obj(..)) {
+                        self.describe(e);
+                    }
+                }
+                None if k == Decl::Var => continue,
+                None => {
+                    self.emit(Op::Undef);
+                }
+            }
+            self.pattern(p, k != Decl::Var)?;
+        }
+        Ok(())
+    }
+    fn return_stmt(&mut self, v: &'f Option<Node>) -> R<()> {
+        match v {
+            Some(e) => self.expr(e)?,
+            None if self.f().code.ctor == 2 => {
+                self.emit(Op::This);
+            }
+            None => {
+                self.emit(Op::Undef);
+            }
+        }
+        if self.f().ctl.iter().any(|c| !matches!(c, Ctl::Loop(..))) {
+            let t = self.slot()?;
+            self.emit(Op::Put(t));
+            self.unwind(0);
+            self.emit(Op::Get(t));
+        }
+        self.emit(Op::Ret);
+        Ok(())
+    }
+    /// A loop with a start, a condition and what is done after each round.
+    fn for_stmt(&mut self, init: &'f Option<Box<Stmt>>, c: &'f Option<Node>, u: &'f Option<Node>, b: &'f Stmt) -> R<()> {
+        let labels = std::mem::take(&mut self.f().labels);
+        self.f().scopes.push(vec![]);
+        let mut each = vec![];
+        if let Some(i) = init {
+            self.lexicals(std::slice::from_ref(i))?;
+            each = self.f().scopes.last().unwrap().iter().filter(|v| v.boxed && !v.is_const).map(|v| v.slot).collect();
+            self.stmt(i)?;
+        }
+        self.f().labels = labels;
+        self.begin(true);
+        // closures made in one round keep that round's variables
+        for &s in &each {
+            self.emit(Op::CopyCell(s));
+        }
+        let top = self.here();
+        let j = match c {
+            Some(c) => {
+                self.mark(c.pos);
+                self.expr(c)?;
+                Some(self.emit(Op::JmpF(0)))
+            }
+            None => None,
+        };
+        self.scoped(b)?;
+        let next = self.here();
+        for &s in &each {
+            self.emit(Op::CopyCell(s));
+        }
+        if let Some(u) = u {
+            self.mark(u.pos);
+            self.effect(u)?;
+        }
+        self.emit(Op::Jmp(top));
+        if let Some(j) = j {
+            self.land(j);
+        }
+        self.end(next);
+        self.leave();
+        Ok(())
+    }
+    /// A loop over the items (`of`) or the names of something.
+    fn each_stmt(&mut self, k: Option<Decl>, p: &'f Pat, e: &'f Node, b: &'f Stmt, of: bool) -> R<()> {
+        let labels = std::mem::take(&mut self.f().labels);
+        let t = self.slot()?;
+        self.mark(e.pos);
+        self.expr(e)?;
+        self.describe(e);
+        self.emit(if of { Op::GetIter(t) } else { Op::ForIn(t) });
+        self.f().ctl.push(Ctl::Iter(t));
+        self.f().labels = labels;
+        self.begin(true);
+        let top = self.here();
+        let done = self.emit(Op::IterNext(t as u16, 0));
+        let from = self.here();
+        self.f().scopes.push(vec![]);
+        let decl = matches!(k, Some(Decl::Let | Decl::Const));
+        if decl {
+            let mut names = vec![];
+            bound(p, &mut names);
+            for n in names {
+                let v = self.declare(n, true, k == Some(Decl::Const))?;
+                self.hole(&v);
+            }
+        }
+        self.pattern(p, decl)?;
+        self.scoped(b)?;
+        self.leave();
+        self.emit(Op::Jmp(top));
+        if of {
+            let to = self.here();
+            self.emit(Op::IterAbort(t));
+            self.f().code.tries.push((from, to, to));
+        }
+        self.end(top);
+        self.emit(Op::IterClose(t));
+        self.land(done);
+        self.f().ctl.pop();
+        Ok(())
+    }
+    /// All conditions come first, each with a jump to its case; so one case runs on into the next.
+    fn switch_stmt(&mut self, v: &'f Node, cases: &'f [(Option<Node>, Vec<Stmt>)]) -> R<()> {
+        self.expr(v)?;
+        let t = self.slot()?;
+        self.emit(Op::Put(t));
+        self.begin(false);
+        self.f().scopes.push(vec![]);
+        for (_, b) in cases {
+            self.lexicals(b)?;
+        }
+        for (_, b) in cases {
+            self.hoist(b)?;
+        }
+        let mut jumps = vec![];
+        for (c, _) in cases {
+            if let Some(c) = c {
+                self.emit(Op::Get(t));
+                self.expr(c)?;
+                self.emit(Op::Bin(Bin::Seq));
+                jumps.push(Some(self.emit(Op::JmpT(0))));
+            } else {
+                jumps.push(None);
+            }
+        }
+        let other = self.emit(Op::Jmp(0));
+        let mut has = false;
+        for ((_, b), j) in cases.iter().zip(jumps) {
+            match j {
+                Some(j) => self.land(j),
+                None => {
+                    has = true;
+                    self.land(other);
+                }
+            }
+            for s in b {
+                self.stmt(s)?;
+            }
+            // another case can be entered without passing this one's declarations
+            self.f().scopes.last_mut().unwrap().iter_mut().filter(|v| v.lexical).for_each(|v| v.ready = false);
+        }
+        if !has {
+            self.land(other);
+        }
+        self.leave();
+        self.end(0);
         Ok(())
     }
     /// The body of an if or a loop.
     fn scoped(&mut self, s: &'f Stmt) -> R<()> {
         match &s.s {
-            S::Func(_) => self.block(std::slice::from_ref(s)),
-            S::Var(Decl::Let | Decl::Const, _) | S::Class(_) => Err(Bad { msg: "lexical declaration in a single-statement context".into(), pos: s.pos }),
+            StmtKind::Func(_) => self.block(std::slice::from_ref(s)),
+            StmtKind::Var(Decl::Let | Decl::Const, _) | StmtKind::Class(_) => Err(Bad { msg: "lexical declaration in a single-statement context".into(), pos: s.pos }),
             _ => self.stmt(s),
         }
     }

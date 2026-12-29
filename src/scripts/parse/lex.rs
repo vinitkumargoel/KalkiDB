@@ -3,7 +3,7 @@ use crate::scripts::parse::tree::{Name, Text};
 use crate::scripts::parse::{Parser, R};
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) enum T {
+pub(super) enum Token {
     Eof,
     /// Also keywords; true when written without escapes.
     Id(Name, bool),
@@ -72,9 +72,9 @@ impl Parser<'_> {
         }
     }
     /// Reads the next token. A slash is taken for a division; who wants a value there reads it again.
-    pub(super) fn next(&mut self) -> R<T> {
+    pub(super) fn next(&mut self) -> R<Token> {
         self.end = self.i as u32;
-        if !matches!(self.t, T::P(";")) {
+        if !matches!(self.t, Token::P(";")) {
             self.solid = self.i;
         }
         self.nl = false;
@@ -87,11 +87,11 @@ impl Parser<'_> {
         let t = self.token()?;
         Ok(std::mem::replace(&mut self.t, t))
     }
-    pub(super) fn token(&mut self) -> R<T> {
-        let Some(c) = self.ch() else { return Ok(T::Eof) };
+    pub(super) fn token(&mut self) -> R<Token> {
+        let Some(c) = self.ch() else { return Ok(Token::Eof) };
         if id_start(c) || c == '\\' {
             let (n, plain) = self.ident()?;
-            return Ok(T::Id(n, plain));
+            return Ok(Token::Id(n, plain));
         }
         if c == '#' {
             self.i += 1;
@@ -100,14 +100,14 @@ impl Parser<'_> {
             }
             let n = self.ident()?.0;
             let n = format!("\0#{}", self.text(n)); // no other name starts like this
-            return Ok(T::Private(self.name(&n)));
+            return Ok(Token::Private(self.name(&n)));
         }
         if c.is_ascii_digit() || c == '.' && self.s.get(self.i + 1).is_some_and(u8::is_ascii_digit) {
             return self.number();
         }
         if c == '"' || c == '\'' {
             self.i += 1;
-            return self.string(c).map(T::Str);
+            return self.string(c).map(Token::Str);
         }
         if c == '`' {
             self.i += 1;
@@ -117,11 +117,11 @@ impl Parser<'_> {
             // a?.5:1 is no chain
             Some(&"?.") if self.s.get(self.i + 2).is_some_and(u8::is_ascii_digit) => {
                 self.i += 1;
-                Ok(T::P("?"))
+                Ok(Token::P("?"))
             }
             Some(p) => {
                 self.i += p.len();
-                Ok(T::P(p))
+                Ok(Token::P(p))
             }
             None => self.fail(format!("illegal character U+{:04X}", c as u32)),
         }
@@ -172,7 +172,7 @@ impl Parser<'_> {
         self.i += n;
         u32::from_str_radix(h, 16).ok()
     }
-    pub(super) fn number(&mut self) -> R<T> {
+    pub(super) fn number(&mut self) -> R<Token> {
         let from = self.i;
         let base = match self.s.get(self.i + 1) {
             _ if self.s[from] != b'0' => 10,
@@ -196,9 +196,9 @@ impl Parser<'_> {
             }
             if self.ch() == Some('n') {
                 self.i += 1;
-                out = T::Big(self.src[from..self.i - 1].replace('_', "").into());
+                out = Token::Big(self.src[from..self.i - 1].replace('_', "").into());
             } else {
-                out = T::Num(radix(&t, base));
+                out = Token::Num(radix(&t, base));
             }
         } else {
             digits(self, 10);
@@ -207,10 +207,10 @@ impl Parser<'_> {
                 if self.strict() {
                     return self.fail("\"0\"-prefixed octal literals are deprecated; use the \"0o\" prefix instead");
                 }
-                out = T::Num(radix(&self.src[from + 1..self.i], 8));
+                out = Token::Num(radix(&self.src[from + 1..self.i], 8));
             } else if self.ch() == Some('n') {
                 self.i += 1;
-                out = T::Big(self.src[from..self.i - 1].replace('_', "").into());
+                out = Token::Big(self.src[from..self.i - 1].replace('_', "").into());
             } else {
                 if self.ch() == Some('.') {
                     self.i += 1;
@@ -226,7 +226,7 @@ impl Parser<'_> {
                     }
                     digits(self, 10);
                 }
-                out = T::Num(self.src[from..self.i].replace('_', "").parse().unwrap_or(f64::NAN));
+                out = Token::Num(self.src[from..self.i].replace('_', "").parse().unwrap_or(f64::NAN));
             }
         }
         if self.ch().is_some_and(id_part) {
@@ -306,16 +306,16 @@ impl Parser<'_> {
             }
         }
     }
-    pub(super) fn template(&mut self) -> R<T> {
+    pub(super) fn template(&mut self) -> R<Token> {
         let (mut u, mut raw, mut good) = (vec![], String::new(), true);
         loop {
             let Some(c) = self.ch() else { return self.fail("`` literal not terminated before end of script") };
             self.i += c.len_utf8();
             match c {
-                '`' => return Ok(T::Tpl(good.then(|| Text::wide(u)), Text::new(&raw), true)),
+                '`' => return Ok(Token::Tpl(good.then(|| Text::wide(u)), Text::new(&raw), true)),
                 '$' if self.ch() == Some('{') => {
                     self.i += 1;
-                    return Ok(T::Tpl(good.then(|| Text::wide(u)), Text::new(&raw), false));
+                    return Ok(Token::Tpl(good.then(|| Text::wide(u)), Text::new(&raw), false));
                 }
                 '\\' => {
                     let from = self.i - 1;
@@ -336,7 +336,7 @@ impl Parser<'_> {
             }
         }
     }
-    pub(super) fn regex(&mut self) -> R<T> {
+    pub(super) fn regex(&mut self) -> R<Token> {
         self.i += 1;
         let from = self.i;
         let mut set = false;
@@ -361,7 +361,7 @@ impl Parser<'_> {
         while self.ch().is_some_and(id_part) {
             self.i += self.ch().unwrap().len_utf8();
         }
-        Ok(T::Regex(body.into(), self.src[f..self.i].into()))
+        Ok(Token::Regex(body.into(), self.src[f..self.i].into()))
     }
 }
 /// How long the comment is that `s` starts with: 0 when it starts with none, or with one that never ends.

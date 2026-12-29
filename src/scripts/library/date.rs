@@ -140,129 +140,161 @@ fn iso(s: &str) -> Option<f64> {
     }
     (i == b.len()).then(|| clip(time(p) - zone))
 }
+/// A number of a written date, and how many digits it was written with.
+#[derive(Clone, Copy)]
+struct Written {
+    value: f64,
+    digits: usize,
+}
+impl Written {
+    /// As a year: two digits mean one from 1950 to 2049.
+    fn year(self) -> f64 {
+        match self.value {
+            y if self.digits > 2 => y,
+            y if y < 50.0 => 2000.0 + y,
+            y => 1900.0 + y,
+        }
+    }
+}
+/// The parts of a date that isn't in the ISO form, in whatever order they come.
+#[derive(Default)]
+struct Loose {
+    nums: Vec<Written>,
+    /// The month, when it is given by name.
+    month: Option<f64>,
+    /// Hours, minutes, seconds and milliseconds.
+    clock: Option<[f64; 4]>,
+    /// How far the zone is ahead of UTC, in milliseconds.
+    zone: f64,
+    pm: Option<bool>,
+}
+/// The first place from `i` on that holds no digit.
+fn digits(b: &[u8], i: usize) -> usize {
+    i + b[i..].iter().take_while(|c| c.is_ascii_digit()).count()
+}
 fn loose(s: &str) -> Option<f64> {
     let b = s.as_bytes();
-    let (mut nums, mut month, mut t, mut zone, mut pm): (Vec<(f64, usize)>, Option<f64>, Option<[f64; 4]>, f64, Option<bool>) = (vec![], None, None, 0.0, None);
+    let mut d = Loose::default();
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
         if c == b'(' {
-            let mut depth = 0;
-            while i < b.len() {
-                depth += (b[i] == b'(') as i32 - (b[i] == b')') as i32;
-                i += 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-        } else if c.is_ascii_digit() || matches!(c, b'+' | b'-') && t.is_some() && b.get(i + 1).is_some_and(u8::is_ascii_digit) {
-            let sign = !c.is_ascii_digit();
-            let from = i + sign as usize;
-            let mut e = from;
-            while b.get(e).is_some_and(u8::is_ascii_digit) {
-                e += 1;
-            }
-            let n: f64 = s[from..e].parse().ok()?;
-            if sign {
-                // an offset: hours, or hours and minutes
-                let (h, m) = if b.get(e) == Some(&b':') {
-                    let m: f64 = s.get(e + 1..e + 3)?.parse().ok()?;
-                    e += 3;
-                    (n, m)
-                } else if e - from <= 2 {
-                    (n, 0.0)
-                } else {
-                    ((n / 100.0).floor(), n % 100.0)
-                };
-                zone = (h * 60.0 + m) * 60_000.0 * if c == b'-' { -1.0 } else { 1.0 };
-            } else if b.get(e) == Some(&b':') && t.is_none() {
-                let mut v = [n, 0.0, 0.0, 0.0];
-                let mut k = 1;
-                while k < 3 && b.get(e) == Some(&b':') {
-                    let from = e + 1;
-                    e = from;
-                    while b.get(e).is_some_and(u8::is_ascii_digit) {
-                        e += 1;
-                    }
-                    v[k] = s[from..e].parse().ok()?;
-                    k += 1;
-                }
-                if b.get(e) == Some(&b'.') {
-                    let from = e;
-                    e += 1;
-                    while b.get(e).is_some_and(u8::is_ascii_digit) {
-                        e += 1;
-                    }
-                    v[3] = (s[from..e].parse::<f64>().ok()? * 1000.0).floor();
-                }
-                t = Some(v);
-            } else {
-                nums.push((n, e - from));
-            }
-            i = e;
+            i = after_comment(b, i);
+        } else if c.is_ascii_digit() {
+            i = d.number(s, i)?;
+        } else if matches!(c, b'+' | b'-') && d.clock.is_some() && b.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            i = d.offset(s, i)?;
         } else if c.is_ascii_alphabetic() {
-            let mut e = i;
-            while b.get(e).is_some_and(u8::is_ascii_alphabetic) {
-                e += 1;
-            }
-            let w = s[i..e].to_ascii_lowercase();
-            let is = |list: &[&str]| list.iter().position(|x| w.len() >= 3 && w.starts_with(&x.to_ascii_lowercase()));
-            if let Some(m) = is(&MONTHS) {
-                month = Some(m as f64);
-            } else if w == "am" || w == "pm" {
-                pm = Some(w == "pm");
-            } else if is(&DAYS).is_none() && !matches!(&w[..], "gmt" | "utc" | "ut" | "z" | "t") {
-                let zones = ["est", "edt", "cst", "cdt", "mst", "mdt", "pst", "pdt"];
-                zone = [-5.0, -4.0, -6.0, -5.0, -7.0, -6.0, -8.0, -7.0][zones.iter().position(|z| *z == w)?] * 3_600_000.0;
-            }
+            let e = i + b[i..].iter().take_while(|c| c.is_ascii_alphabetic()).count();
+            d.word(&s[i..e].to_ascii_lowercase())?;
             i = e;
         } else {
             i += 1;
         }
     }
-    let n = |i: usize| nums.get(i).copied();
-    let (y, m, d) = match (month, nums.len()) {
-        (Some(m), 1) => (2001.0, m, n(0)?.0),
-        (Some(m), 2) => {
-            // the day is what can be one
-            let (a, b) = (n(0)?, n(1)?);
-            if a.1 > 2 || a.0 > 31.0 { (a.0, m, b.0) } else { (short_year(b), m, a.0) }
-        }
-        (None, 1) if t.is_none() => {
-            let v = n(0)?;
-            match v.0 {
-                1.0..=12.0 => (2001.0, v.0 - 1.0, 1.0),
-                13.0..=31.0 => return None,
-                _ => (short_year(v), 0.0, 1.0),
-            }
-        }
-        (None, 3) => {
-            let (a, b, c) = (n(0)?, n(1)?, n(2)?);
-            if a.1 > 2 { (a.0, b.0 - 1.0, c.0) } else { (short_year(c), a.0 - 1.0, b.0) }
-        }
-        _ => return None,
-    };
-    if !(0.0..12.0).contains(&m) || !(1.0..=31.0).contains(&d) {
-        return None;
-    }
-    let mut t = t.unwrap_or([0.0; 4]);
-    match pm {
-        Some(_) if !(1.0..=12.0).contains(&t[0]) => return None,
-        Some(p) => t[0] = t[0] % 12.0 + if p { 12.0 } else { 0.0 },
-        None => {}
-    }
-    if t[0] > 24.0 || t[1] > 59.0 || t[2] > 59.0 {
-        return None;
-    }
-    Some(clip(time([y, m, d, t[0], t[1], t[2], t[3]]) - zone))
+    d.time()
 }
-fn short_year(y: (f64, usize)) -> f64 {
-    if y.1 > 2 {
-        y.0
-    } else if y.0 < 50.0 {
-        2000.0 + y.0
-    } else {
-        1900.0 + y.0
+/// The end of what stands in brackets, which may hold more of them.
+fn after_comment(b: &[u8], mut i: usize) -> usize {
+    let mut depth = 0;
+    while i < b.len() {
+        depth += (b[i] == b'(') as i32 - (b[i] == b')') as i32;
+        i += 1;
+        if depth == 0 {
+            break;
+        }
+    }
+    i
+}
+impl Loose {
+    /// Reads a number at `i`, or a time of day. All of these give the place after what they read.
+    fn number(&mut self, s: &str, i: usize) -> Option<usize> {
+        let b = s.as_bytes();
+        let mut e = digits(b, i);
+        let n: f64 = s[i..e].parse().ok()?;
+        if b.get(e) != Some(&b':') || self.clock.is_some() {
+            self.nums.push(Written { value: n, digits: e - i });
+            return Some(e);
+        }
+        let mut v = [n, 0.0, 0.0, 0.0];
+        let mut k = 1;
+        while k < 3 && b.get(e) == Some(&b':') {
+            let from = e + 1;
+            e = digits(b, from);
+            v[k] = s[from..e].parse().ok()?;
+            k += 1;
+        }
+        if b.get(e) == Some(&b'.') {
+            let from = e;
+            e = digits(b, from + 1);
+            v[3] = (s[from..e].parse::<f64>().ok()? * 1000.0).floor();
+        }
+        self.clock = Some(v);
+        Some(e)
+    }
+    /// Reads an offset at `i`: a sign, then hours, or hours and minutes.
+    fn offset(&mut self, s: &str, i: usize) -> Option<usize> {
+        let b = s.as_bytes();
+        let from = i + 1;
+        let mut e = digits(b, from);
+        let n: f64 = s[from..e].parse().ok()?;
+        let (h, m) = if b.get(e) == Some(&b':') {
+            let m: f64 = s.get(e + 1..e + 3)?.parse().ok()?;
+            e += 3;
+            (n, m)
+        } else if e - from <= 2 {
+            (n, 0.0)
+        } else {
+            ((n / 100.0).floor(), n % 100.0)
+        };
+        self.zone = (h * 60.0 + m) * 60_000.0 * if b[i] == b'-' { -1.0 } else { 1.0 };
+        Some(e)
+    }
+    /// Takes a word in small letters: a month, a day, which says nothing new, half of the day or a zone.
+    fn word(&mut self, w: &str) -> Option<()> {
+        let is = |list: &[&str]| list.iter().position(|x| w.len() >= 3 && w.starts_with(&x.to_ascii_lowercase()));
+        if let Some(m) = is(&MONTHS) {
+            self.month = Some(m as f64);
+        } else if w == "am" || w == "pm" {
+            self.pm = Some(w == "pm");
+        } else if is(&DAYS).is_none() && !matches!(w, "gmt" | "utc" | "ut" | "z" | "t") {
+            let zones = ["est", "edt", "cst", "cdt", "mst", "mdt", "pst", "pdt"];
+            self.zone = [-5.0, -4.0, -6.0, -5.0, -7.0, -6.0, -8.0, -7.0][zones.iter().position(|z| *z == w)?] * 3_600_000.0;
+        }
+        Some(())
+    }
+    /// The year, the month (from 0) and the day.
+    fn day(&self) -> Option<(f64, f64, f64)> {
+        Some(match (self.month, &self.nums[..]) {
+            (Some(m), [d]) => (2001.0, m, d.value),
+            // the day is what can be one
+            (Some(m), [a, b]) if a.digits > 2 || a.value > 31.0 => (a.value, m, b.value),
+            (Some(m), [a, b]) => (b.year(), m, a.value),
+            (None, [n]) if self.clock.is_none() => match n.value {
+                1.0..=12.0 => (2001.0, n.value - 1.0, 1.0),
+                13.0..=31.0 => return None,
+                _ => (n.year(), 0.0, 1.0),
+            },
+            (None, [a, b, c]) if a.digits > 2 => (a.value, b.value - 1.0, c.value),
+            (None, [a, b, c]) => (c.year(), a.value - 1.0, b.value),
+            _ => return None,
+        })
+    }
+    fn time(self) -> Option<f64> {
+        let (y, m, d) = self.day()?;
+        if !(0.0..12.0).contains(&m) || !(1.0..=31.0).contains(&d) {
+            return None;
+        }
+        let mut t = self.clock.unwrap_or([0.0; 4]);
+        match self.pm {
+            Some(_) if !(1.0..=12.0).contains(&t[0]) => return None,
+            Some(p) => t[0] = t[0] % 12.0 + if p { 12.0 } else { 0.0 },
+            None => {}
+        }
+        if t[0] > 24.0 || t[1] > 59.0 || t[2] > 59.0 {
+            return None;
+        }
+        Some(clip(time([y, m, d, t[0], t[1], t[2], t[3]]) - self.zone))
     }
 }
 fn year_text(y: f64) -> String {

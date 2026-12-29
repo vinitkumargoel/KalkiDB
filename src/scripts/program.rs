@@ -3,7 +3,7 @@ use crate::base::err::*;
 use crate::base::work;
 use crate::scripts::compile::{self, compile};
 use crate::scripts::library::Class;
-use crate::scripts::parse::tree::{E, S};
+use crate::scripts::parse::tree::{Expr, StmtKind};
 use crate::scripts::parse::{Bad, Parser};
 use crate::scripts::vm::value::DATA;
 use crate::scripts::vm::value::Val::{self, *};
@@ -23,9 +23,9 @@ pub fn as_function(src: &str) -> Result<String, Bad> {
     };
     Ok(match body.last() {
         None => return Err(Bad { msg: String::new(), pos: 0 }),
-        Some(s) if matches!(&s.s, S::Expr(e) if matches!(&e.e, E::Func(f) if !f.arrow)) && body.len() == 1 => src.into(),
-        Some(s) if matches!(s.s, S::Expr(_)) => format!("function() {{ {}return {} }}", &src[..s.pos as usize], &src[s.pos as usize..]),
-        Some(s) if matches!(s.s, S::Func(_)) => src.into(),
+        Some(s) if matches!(&s.s, StmtKind::Expr(e) if matches!(&e.e, Expr::Func(f) if !f.arrow)) && body.len() == 1 => src.into(),
+        Some(s) if matches!(s.s, StmtKind::Expr(_)) => format!("function() {{ {}return {} }}", &src[..s.pos as usize], &src[s.pos as usize..]),
+        Some(s) if matches!(s.s, StmtKind::Func(_)) => src.into(),
         _ => format!("function() {{ {src} }}"),
     })
 }
@@ -78,7 +78,7 @@ pub fn eval(js: &mut Js, this: Val, src: &str) -> R<Val> {
     };
     let Some(last) = body.last() else { return Ok(Undef) };
     let at = last.pos as usize;
-    let text = if matches!(last.s, S::Expr(_)) { format!("(function() {{ {}\nreturn (\n{}\n) }})", &text[..at], &text[at..solid]) } else { format!("(function() {{ {text}\n }})") };
+    let text = if matches!(last.s, StmtKind::Expr(_)) { format!("(function() {{ {}\nreturn (\n{}\n) }})", &text[..at], &text[at..solid]) } else { format!("(function() {{ {text}\n }})") };
     let f = value_of(js, &text)?;
     js.call(f, this, &[])
 }

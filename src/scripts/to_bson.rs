@@ -31,46 +31,11 @@ fn to_bson_at(js: &mut Js, v: Val, depth: usize) -> R<V<'static>> {
 fn cannot<T>(code: i32, msg: String) -> R<T> {
     Err(Err { code, msg: format!("{BAD}{msg}', file : 'none', line : 0, column : 0"), extra: vec![] }.into())
 }
+/// Adds a value as an element. `was`: what the field held before the script ran.
 pub fn write(js: &mut Js, name: &[u8], v: Val, was: Option<&El>, depth: usize, o: &mut Vec<u8>) -> R<()> {
     js.work(1)?;
     work::room(o.len())?;
-    let id = match v {
-        Undef | Null | Hole | Cell(_) => {
-            o.raw(NULL, name, &[]);
-            return Ok(());
-        }
-        Bool(b) => {
-            o.raw(BOOL, name, &[b as u8]);
-            return Ok(());
-        }
-        Num(d) => {
-            // a field that held a 32 bit integer keeps its type
-            let whole = d as i32 as f64 == d;
-            if whole && (was.is_some_and(|w| w.t == I32) || js.vm.shell && !(d == 0.0 && d.is_sign_negative()) && was.is_none_or(|w| w.t != DOUBLE)) {
-                o.raw(I32, name, &(d as i32).to_le_bytes());
-            } else {
-                o.raw(DOUBLE, name, &d.to_le_bytes());
-            }
-            return Ok(());
-        }
-        Str(s) => {
-            let s = js.string(s);
-            if s.len() > 16 << 20 {
-                return Err(Err { code: BSON_OBJECT_TOO_LARGE, msg: format!("RCString too large. Size {} exceeds maximum 16777216", s.len()), extra: vec![] }.into());
-            }
-            o.raw(STR, name, &V::str(&s).b);
-            return Ok(());
-        }
-        Big(b) if js.vm.shell && i64::try_from(js.big(b)).is_ok() => {
-            o.raw(I64, name, &(js.big(b) as i64).to_le_bytes());
-            return Ok(());
-        }
-        Sym(_) | Big(_) => {
-            let n = if name.is_empty() && depth == 0 { "__returnValue".into() } else { String::from_utf8_lossy(name) };
-            return cannot(16662, format!("unable to convert JavaScript property to mongo element {n}"));
-        }
-        Obj(id) => id,
-    };
+    let Obj(id) = v else { return simple(js, name, v, was, depth, o) };
     if depth + 1 >= DEEPEST {
         return cannot(17279, format!("Exceeded depth limit of {DEEPEST} when converting js object to BSON. Do you have a cycle?"));
     }
@@ -121,28 +86,67 @@ pub fn write(js: &mut Js, name: &[u8], v: Val, was: Option<&El>, depth: usize, o
             }
             o.end(at);
         }
-        _ if js.o(id).proto == js.vm.protos[Class::Code as usize] && js.o(id).proto != 0 => {
-            let (c, s) = (js.get(v, key::CODE)?, js.get(v, key::SCOPE)?);
-            let c = js.display(c)?;
-            let c = V::str(&c).b;
-            if s == Undef {
-                o.raw(CODE, name, &c);
-            } else {
-                let s = to_bson_at(js, s, depth + 1)?;
-                if !matches!(s.t, DOC | ARRAY) {
-                    return cannot(2, "JavaScript Code scope must be an object".into());
-                }
-                let mut b = ((4 + c.len() + s.b.len()) as u32).to_le_bytes().to_vec();
-                b.extend_from_slice(&c);
-                b.extend_from_slice(&s.b);
-                o.raw(CODEWS, name, &b);
-            }
-        }
+        _ if js.o(id).proto == js.vm.protos[Class::Code as usize] && js.o(id).proto != 0 => code(js, name, v, depth, o)?,
         _ => {
             let at = o.begin_el(DOC, name);
             fields(js, id, None, depth, o)?;
             o.end(at);
         }
+    }
+    Ok(())
+}
+/// Writes a value that is no object.
+fn simple(js: &mut Js, name: &[u8], v: Val, was: Option<&El>, depth: usize, o: &mut Vec<u8>) -> R<()> {
+    match v {
+        Undef | Null | Hole | Cell(_) => {
+            o.raw(NULL, name, &[]);
+        }
+        Bool(b) => {
+            o.raw(BOOL, name, &[b as u8]);
+        }
+        Num(d) => {
+            // a field that held a 32 bit integer keeps its type
+            let whole = d as i32 as f64 == d;
+            if whole && (was.is_some_and(|w| w.t == I32) || js.vm.shell && !(d == 0.0 && d.is_sign_negative()) && was.is_none_or(|w| w.t != DOUBLE)) {
+                o.raw(I32, name, &(d as i32).to_le_bytes());
+            } else {
+                o.raw(DOUBLE, name, &d.to_le_bytes());
+            }
+        }
+        Str(s) => {
+            let s = js.string(s);
+            if s.len() > 16 << 20 {
+                return Err(Err { code: BSON_OBJECT_TOO_LARGE, msg: format!("RCString too large. Size {} exceeds maximum 16777216", s.len()), extra: vec![] }.into());
+            }
+            o.raw(STR, name, &V::str(&s).b);
+        }
+        Big(b) if js.vm.shell && i64::try_from(js.big(b)).is_ok() => {
+            o.raw(I64, name, &(js.big(b) as i64).to_le_bytes());
+        }
+        Sym(_) | Big(_) => {
+            let n = if name.is_empty() && depth == 0 { "__returnValue".into() } else { String::from_utf8_lossy(name) };
+            return cannot(16662, format!("unable to convert JavaScript property to mongo element {n}"));
+        }
+        Obj(_) => unreachable!(),
+    }
+    Ok(())
+}
+/// Writes a `Code` object, with its scope when it has one.
+fn code(js: &mut Js, name: &[u8], v: Val, depth: usize, o: &mut Vec<u8>) -> R<()> {
+    let (c, s) = (js.get(v, key::CODE)?, js.get(v, key::SCOPE)?);
+    let c = js.display(c)?;
+    let c = V::str(&c).b;
+    if s == Undef {
+        o.raw(CODE, name, &c);
+    } else {
+        let s = to_bson_at(js, s, depth + 1)?;
+        if !matches!(s.t, DOC | ARRAY) {
+            return cannot(2, "JavaScript Code scope must be an object".into());
+        }
+        let mut b = ((4 + c.len() + s.b.len()) as u32).to_le_bytes().to_vec();
+        b.extend_from_slice(&c);
+        b.extend_from_slice(&s.b);
+        o.raw(CODEWS, name, &b);
     }
     Ok(())
 }

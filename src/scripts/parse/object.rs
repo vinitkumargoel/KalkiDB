@@ -1,7 +1,7 @@
 //! Reads objects and classes.
 use crate::scripts::number_text;
-use crate::scripts::parse::lex::T;
-use crate::scripts::parse::tree::{Class, E, Fun, Node, PKey, PKind, PropDef, S, Set, Stmt};
+use crate::scripts::parse::lex::Token;
+use crate::scripts::parse::tree::{Class, Expr, Fun, Node, PKey, PKind, PropDef, Set, Stmt, StmtKind};
 use crate::scripts::parse::{CONSTRUCTOR, Ctx, Parser, R, RESERVED};
 use std::rc::Rc;
 
@@ -9,28 +9,28 @@ impl<'a> Parser<'a> {
     /// The name of a property as it is written in objects, classes and patterns.
     pub(super) fn prop_key(&mut self) -> R<PKey> {
         Ok(match self.t.clone() {
-            T::Id(n, _) => {
+            Token::Id(n, _) => {
                 self.next()?;
                 PKey::Name(n)
             }
-            T::Private(n) => {
+            Token::Private(n) => {
                 self.next()?;
                 PKey::Private(n)
             }
-            T::Str(s) => {
+            Token::Str(s) => {
                 let s = s.string();
                 self.next()?;
                 PKey::Name(self.name(&s))
             }
-            T::Num(d) => {
+            Token::Num(d) => {
                 self.next()?;
                 PKey::Name(self.name(&number_text::show(d)))
             }
-            T::Big(d) => {
+            Token::Big(d) => {
                 self.next()?;
                 PKey::Name(self.name(&d))
             }
-            T::P("[") => {
+            Token::P("[") => {
                 self.next()?;
                 let e = self.assign(true)?;
                 if !self.is("]") {
@@ -45,7 +45,7 @@ impl<'a> Parser<'a> {
     /// Words before a name: get, set, async, static and *. Gives (kind, async, generator).
     fn prefix(&mut self) -> R<(PKind, bool, bool)> {
         let (mut k, mut a) = (PKind::Value, false);
-        if let T::Id(n, true) = self.t {
+        if let Token::Id(n, true) = self.t {
             let after = self.ahead(false);
             let name = !after.starts_with(['(', ',', ':', '=', ';', '}']);
             match self.text(n) {
@@ -71,22 +71,22 @@ impl<'a> Parser<'a> {
                 v.push(PropDef { pos, key: PKey::Name(0), kind: PKind::Spread, is_static: false, val: Some(x) });
             } else {
                 let (kind, is_async, gener) = self.prefix()?;
-                let short = matches!(self.t, T::Id(n, _) if !RESERVED.contains(&self.text(n)));
+                let short = matches!(self.t, Token::Id(n, _) if !RESERVED.contains(&self.text(n)));
                 let key = self.prop_key()?;
                 let d = if kind != PKind::Value || is_async || gener || self.is("(") {
                     let name = if let PKey::Name(n) = key { Some(n) } else { None };
                     let f = self.function(Fun { name, method: true, is_async, gener, ..Default::default() }, pos)?;
-                    PropDef { pos, key, kind: if kind == PKind::Value { PKind::Method } else { kind }, is_static: false, val: Some(Node { pos, e: E::Func(f) }) }
+                    PropDef { pos, key, kind: if kind == PKind::Value { PKind::Method } else { kind }, is_static: false, val: Some(Node { pos, e: Expr::Func(f) }) }
                 } else if self.eat(":")? {
                     PropDef { pos, key, kind, is_static: false, val: Some(self.assign(true)?) }
                 } else {
                     let (PKey::Name(n), true) = (&key, short) else { return self.fail("missing : after property id") };
                     let n = *n;
                     self.used(n);
-                    let x = Node { pos, e: E::Name(n) };
+                    let x = Node { pos, e: Expr::Name(n) };
                     if self.eat("=")? {
                         let i = self.assign(true)?;
-                        PropDef { pos, key, kind: PKind::Cover, is_static: false, val: Some(Node { pos, e: E::Set(Set::Plain, Box::new(x), Box::new(i)) }) }
+                        PropDef { pos, key, kind: PKind::Cover, is_static: false, val: Some(Node { pos, e: Expr::Set(Set::Plain, Box::new(x), Box::new(i)) }) }
                     } else {
                         PropDef { pos, key, kind, is_static: false, val: Some(x) }
                     }
@@ -120,7 +120,7 @@ impl<'a> Parser<'a> {
             if self.eat(";")? {
                 continue;
             }
-            if self.t == T::Eof {
+            if self.t == Token::Eof {
                 return self.fail("missing } after class body");
             }
             let pos = self.at;
@@ -147,14 +147,14 @@ impl<'a> Parser<'a> {
                     }
                     continue;
                 }
-                c.items.push(PropDef { pos, key, kind: if kind == PKind::Value { PKind::Method } else { kind }, is_static, val: Some(Node { pos, e: E::Func(f) }) });
+                c.items.push(PropDef { pos, key, kind: if kind == PKind::Value { PKind::Method } else { kind }, is_static, val: Some(Node { pos, e: Expr::Func(f) }) });
             } else {
                 // a field: its value is computed by a function of its own, with the new object as `this`
                 let val = if self.is("=") {
                     self.next()?;
                     Some(self.thunk(|p| {
                         let e = p.assign(true)?;
-                        Ok(vec![Stmt { pos: e.pos, s: S::Return(Some(e)) }])
+                        Ok(vec![Stmt { pos: e.pos, s: StmtKind::Return(Some(e)) }])
                     })?)
                 } else {
                     None
@@ -174,6 +174,6 @@ impl<'a> Parser<'a> {
         self.funs.push(Ctx { seen: self.captured.len(), strict: true, ..Default::default() });
         let body = f(self)?;
         let f = Fun { body, method: true, src: (pos, self.end), ..Default::default() };
-        Ok(Node { pos, e: E::Func(Rc::new(self.close(f))) })
+        Ok(Node { pos, e: Expr::Func(Rc::new(self.close(f))) })
     }
 }

@@ -1,7 +1,7 @@
 //! Reads statements.
-use crate::scripts::parse::lex::{T, id_start};
+use crate::scripts::parse::lex::{Token, id_start};
 use crate::scripts::parse::pattern::bound;
-use crate::scripts::parse::tree::{Decl, Fun, Node, Pat, S, Stmt};
+use crate::scripts::parse::tree::{Decl, Fun, Node, Pat, Stmt, StmtKind};
 use crate::scripts::parse::{Parser, R, RESERVED};
 
 impl<'a> Parser<'a> {
@@ -9,7 +9,7 @@ impl<'a> Parser<'a> {
         self.want("{", "missing { before block")?;
         let mut v = vec![];
         while !self.is("}") {
-            if self.t == T::Eof {
+            if self.t == Token::Eof {
                 return self.fail("missing } in compound statement");
             }
             v.push(self.stmt()?);
@@ -20,7 +20,7 @@ impl<'a> Parser<'a> {
     pub(super) fn stmt(&mut self) -> R<Stmt> {
         self.deeper()?;
         let pos = self.at;
-        let s = self.stmt2()?;
+        let s = self.stmt_kind()?;
         self.depth -= 1;
         Ok(Stmt { pos, s })
     }
@@ -36,14 +36,14 @@ impl<'a> Parser<'a> {
     pub(super) fn is_async_fn(&self) -> bool {
         self.is_word("async") && self.ahead(true).starts_with("function")
     }
-    fn stmt2(&mut self) -> R<S> {
+    fn stmt_kind(&mut self) -> R<StmtKind> {
         if self.is("{") {
-            return Ok(S::Block(self.block()?));
+            return Ok(StmtKind::Block(self.block()?));
         }
         if self.eat(";")? {
-            return Ok(S::Empty);
+            return Ok(StmtKind::Empty);
         }
-        let T::Id(n, true) = self.t else { return self.expr_stmt() };
+        let Token::Id(n, true) = self.t else { return self.expr_stmt() };
         let word = self.names[n as usize].clone();
         match &word[..] {
             "var" | "const" => {
@@ -72,110 +72,30 @@ impl<'a> Parser<'a> {
                 self.next()?;
                 return self.fn_decl(from, true);
             }
-            "class" => return Ok(S::Class(self.class()?)),
+            "class" => return Ok(StmtKind::Class(self.class()?)),
             "if" => {
                 self.next()?;
                 let c = self.cond()?;
                 let a = self.stmt()?;
                 let b = if self.eat_word("else")? { Some(Box::new(self.stmt()?)) } else { None };
-                return Ok(S::If(c, Box::new(a), b));
+                return Ok(StmtKind::If(c, Box::new(a), b));
             }
             "for" => return self.for_stmt(),
             "while" => {
                 self.next()?;
                 let c = self.cond()?;
-                return Ok(S::While(c, Box::new(self.stmt()?)));
+                return Ok(StmtKind::While(c, Box::new(self.stmt()?)));
             }
-            "do" => {
-                self.next()?;
-                let b = self.stmt()?;
-                if !self.eat_word("while")? {
-                    return self.fail("missing while after do-loop body");
-                }
-                let c = self.cond()?;
-                self.eat(";")?;
-                return Ok(S::Do(Box::new(b), c));
-            }
-            "break" | "continue" => {
-                self.next()?;
-                let l = match self.t {
-                    T::Id(l, _) if !self.nl && !RESERVED.contains(&self.text(l)) => {
-                        self.next()?;
-                        Some(l)
-                    }
-                    _ => None,
-                };
-                self.semi()?;
-                return Ok(if &word[..] == "break" { S::Break(l) } else { S::Continue(l) });
-            }
-            "return" => {
-                if self.funs.last().unwrap().program {
-                    return self.fail("return not in function");
-                }
-                self.next()?;
-                let v = if self.is(";") || self.is("}") || self.t == T::Eof || self.nl { None } else { Some(self.expr(true)?) };
-                self.semi()?;
-                return Ok(S::Return(v));
-            }
-            "throw" => {
-                self.next()?;
-                if self.nl {
-                    return self.fail("no line break is allowed between 'throw' and its expression");
-                }
-                let v = self.expr(true)?;
-                self.semi()?;
-                return Ok(S::Throw(v));
-            }
-            "try" => {
-                self.next()?;
-                if !self.is("{") {
-                    return self.fail("missing { before try block");
-                }
-                let b = self.block()?;
-                let mut c = None;
-                if self.eat_word("catch")? {
-                    let mut p = None;
-                    if self.eat("(")? {
-                        p = Some(self.pattern()?);
-                        self.want(")", "missing ) after catch")?;
-                    }
-                    c = Some((p, self.block()?));
-                }
-                let f = if self.eat_word("finally")? { Some(self.block()?) } else { None };
-                if c.is_none() && f.is_none() {
-                    return self.fail("missing catch or finally after try");
-                }
-                return Ok(S::Try(b, c, f));
-            }
-            "switch" => {
-                self.next()?;
-                let v = self.cond()?;
-                self.want("{", "missing { before switch body")?;
-                let (mut cases, mut has) = (vec![], false);
-                while !self.eat("}")? {
-                    let c = if self.eat_word("case")? {
-                        Some(self.expr(true)?)
-                    } else if self.eat_word("default")? {
-                        if std::mem::replace(&mut has, true) {
-                            return self.fail("more than one switch default");
-                        }
-                        None
-                    } else {
-                        return self.fail(format!("unexpected token: {}", self.show()));
-                    };
-                    self.want(":", "missing : after case label")?;
-                    let mut b = vec![];
-                    while !(self.is("}") || self.is_word("case") || self.is_word("default") || self.t == T::Eof) {
-                        b.push(self.stmt()?);
-                    }
-                    cases.push((c, b));
-                }
-                return Ok(S::Switch(v, cases));
-            }
+            "do" => return self.do_stmt(),
+            "break" | "continue" => return self.jump_stmt(&word[..] == "break"),
+            "return" => return self.return_stmt(),
+            "throw" => return self.throw_stmt(),
+            "try" => return self.try_stmt(),
+            "switch" => return self.switch_stmt(),
             "debugger" => {
                 self.next()?;
                 self.semi()?;
-                return Ok(S::Empty);
+                return Ok(StmtKind::Empty);
             }
             "with" => return self.fail(if self.strict() { "strict mode code may not contain 'with' statements" } else { "'with' statements are not supported" }),
             "import" | "export" => return self.fail(format!("{word} declarations may only appear at top level of a module")),
@@ -184,16 +104,103 @@ impl<'a> Parser<'a> {
         if !RESERVED.contains(&&word[..]) && self.ahead(false).starts_with(':') {
             self.next()?;
             self.next()?;
-            return Ok(S::Label(n, Box::new(self.stmt()?)));
+            return Ok(StmtKind::Label(n, Box::new(self.stmt()?)));
         }
         self.expr_stmt()
     }
-    fn expr_stmt(&mut self) -> R<S> {
+    fn do_stmt(&mut self) -> R<StmtKind> {
+        self.next()?;
+        let b = self.stmt()?;
+        if !self.eat_word("while")? {
+            return self.fail("missing while after do-loop body");
+        }
+        let c = self.cond()?;
+        self.eat(";")?;
+        Ok(StmtKind::Do(Box::new(b), c))
+    }
+    /// `break` or `continue`.
+    fn jump_stmt(&mut self, leaves: bool) -> R<StmtKind> {
+        self.next()?;
+        let l = match self.t {
+            Token::Id(l, _) if !self.nl && !RESERVED.contains(&self.text(l)) => {
+                self.next()?;
+                Some(l)
+            }
+            _ => None,
+        };
+        self.semi()?;
+        Ok(if leaves { StmtKind::Break(l) } else { StmtKind::Continue(l) })
+    }
+    fn return_stmt(&mut self) -> R<StmtKind> {
+        if self.funs.last().unwrap().program {
+            return self.fail("return not in function");
+        }
+        self.next()?;
+        let v = if self.is(";") || self.is("}") || self.t == Token::Eof || self.nl { None } else { Some(self.expr(true)?) };
+        self.semi()?;
+        Ok(StmtKind::Return(v))
+    }
+    fn throw_stmt(&mut self) -> R<StmtKind> {
+        self.next()?;
+        if self.nl {
+            return self.fail("no line break is allowed between 'throw' and its expression");
+        }
+        let v = self.expr(true)?;
+        self.semi()?;
+        Ok(StmtKind::Throw(v))
+    }
+    fn try_stmt(&mut self) -> R<StmtKind> {
+        self.next()?;
+        if !self.is("{") {
+            return self.fail("missing { before try block");
+        }
+        let b = self.block()?;
+        let mut c = None;
+        if self.eat_word("catch")? {
+            let mut p = None;
+            if self.eat("(")? {
+                p = Some(self.pattern()?);
+                self.want(")", "missing ) after catch")?;
+            }
+            c = Some((p, self.block()?));
+        }
+        let f = if self.eat_word("finally")? { Some(self.block()?) } else { None };
+        if c.is_none() && f.is_none() {
+            return self.fail("missing catch or finally after try");
+        }
+        Ok(StmtKind::Try(b, c, f))
+    }
+    fn switch_stmt(&mut self) -> R<StmtKind> {
+        self.next()?;
+        let v = self.cond()?;
+        self.want("{", "missing { before switch body")?;
+        let (mut cases, mut has) = (vec![], false);
+        while !self.eat("}")? {
+            let c = if self.eat_word("case")? {
+                Some(self.expr(true)?)
+            } else if self.eat_word("default")? {
+                if std::mem::replace(&mut has, true) {
+                    return self.fail("more than one switch default");
+                }
+                None
+            } else {
+                return self.fail(format!("unexpected token: {}", self.show()));
+            };
+            self.want(":", "missing : after case label")?;
+            let mut b = vec![];
+            while !(self.is("}") || self.is_word("case") || self.is_word("default") || self.t == Token::Eof) {
+                b.push(self.stmt()?);
+            }
+            cases.push((c, b));
+        }
+        Ok(StmtKind::Switch(v, cases))
+    }
+    fn expr_stmt(&mut self) -> R<StmtKind> {
         let e = self.expr(true)?;
         self.semi()?;
-        Ok(S::Expr(e))
+        Ok(StmtKind::Expr(e))
     }
-    fn fn_decl(&mut self, from: u32, is_async: bool) -> R<S> {
+    fn fn_decl(&mut self, from: u32, is_async: bool) -> R<StmtKind> {
         let gener = self.eat("*")?;
         if self.is("(") {
             return self.fail("function statement requires a name");
@@ -204,9 +211,9 @@ impl<'a> Parser<'a> {
         }
         self.used(n);
         let f = self.function(Fun { name: Some(n), decl: true, gener, is_async, ..Default::default() }, from)?;
-        Ok(S::Func(f))
+        Ok(StmtKind::Func(f))
     }
-    fn decls(&mut self, k: Decl, allow_in: bool) -> R<S> {
+    fn decls(&mut self, k: Decl, allow_in: bool) -> R<StmtKind> {
         let mut v = vec![];
         loop {
             let p = self.pattern()?;
@@ -227,11 +234,11 @@ impl<'a> Parser<'a> {
             }
             v.push((p, init));
             if !self.eat(",")? {
-                return Ok(S::Var(k, v));
+                return Ok(StmtKind::Var(k, v));
             }
         }
     }
-    fn for_stmt(&mut self) -> R<S> {
+    fn for_stmt(&mut self) -> R<StmtKind> {
         self.next()?;
         if self.shell {
             self.eat_word("await")?;
@@ -253,14 +260,14 @@ impl<'a> Parser<'a> {
                 self.next()?;
                 self.decls(k, false)?
             } else {
-                S::Expr(self.expr(false)?)
+                StmtKind::Expr(self.expr(false)?)
             };
             let of = self.is_word("of");
             if of || self.is_word("in") {
                 self.next()?;
                 let (k, p) = match s {
-                    S::Var(k, mut v) if v.len() == 1 => (Some(k), v.pop().unwrap().0),
-                    S::Expr(e) => (None, self.to_pat(e)?),
+                    StmtKind::Var(k, mut v) if v.len() == 1 => (Some(k), v.pop().unwrap().0),
+                    StmtKind::Expr(e) => (None, self.to_pat(e)?),
                     _ => return self.fail("invalid for-in/of left-hand side"),
                 };
                 let e = if of { self.assign(true)? } else { self.expr(true)? };
@@ -268,7 +275,7 @@ impl<'a> Parser<'a> {
                     return self.fail("missing ) after for-loop control");
                 }
                 self.next()?;
-                return Ok(S::Each(k, p, e, Box::new(self.stmt()?), of));
+                return Ok(StmtKind::Each(k, p, e, Box::new(self.stmt()?), of));
             }
             init = Some(Box::new(Stmt { pos, s }));
         }
@@ -280,6 +287,6 @@ impl<'a> Parser<'a> {
             return self.fail("missing ) after for-loop control");
         }
         self.next()?;
-        Ok(S::For(init, c, u, Box::new(self.stmt()?)))
+        Ok(StmtKind::For(init, c, u, Box::new(self.stmt()?)))
     }
 }

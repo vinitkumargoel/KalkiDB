@@ -1,9 +1,9 @@
 //! Walks over values, and generators.
-use crate::scripts::library::Class;
+use crate::scripts::library::{Class, iterator};
 use crate::scripts::run::{MAX_FRAMES, MAX_NEST, Mode};
 use crate::scripts::vm::name::{ITERATOR, Key, key};
 use crate::scripts::vm::value::Val::{self, *};
-use crate::scripts::vm::value::{Id, Iter, Kind, Part};
+use crate::scripts::vm::value::{Gen, Id, Iter, Kind, Part};
 use crate::scripts::vm::{Js, R, Stop};
 
 impl<'a> Js<'a> {
@@ -167,9 +167,86 @@ impl<'a> Js<'a> {
         }
         Ok(o)
     }
+    /// A walk over the names that the value on top has.
+    #[inline(never)]
+    pub(super) fn for_in(&mut self) -> R<Val> {
+        let v = self.top(0);
+        let it = self.hold(|s| {
+            let keys = if matches!(v, Undef | Null) { vec![] } else { s.all_keys(v)? };
+            let mut names = Vec::with_capacity(keys.len());
+            for k in keys {
+                names.push(s.key_val(k)?);
+            }
+            let a = s.array(names)?;
+            s.new_iter(a, Part::Values)
+        })?;
+        self.pop();
+        Ok(Obj(it))
+    }
+    /// All that a walk still gives, as an array.
+    #[inline(never)]
+    pub(super) fn iter_rest(&mut self, it: Id) -> R<Val> {
+        self.hold(|s| {
+            let mut o = vec![];
+            while let Some(v) = s.iter_next(it)? {
+                s.vm.temp.push(v);
+                o.push(v);
+                s.grow(size_of::<Val>())?;
+                s.work(2)?;
+            }
+            s.array(o)
+        })
+    }
 
     // ---- generators ----
 
+    fn proto_of_gen(&mut self, func: Id) -> R<Id> {
+        match self.get(Obj(func), key::PROTOTYPE)? {
+            Obj(p) => Ok(p),
+            _ => self.proto(Class::Generator),
+        }
+    }
+    /// Puts the frame on top away as a generator, or starts it as an async function.
+    #[inline(never)]
+    pub(super) fn start_gen(&mut self, func: Id, is_async: bool) -> R<Val> {
+        let mut f = self.vm.frames.pop().unwrap();
+        f.pc = self.vm.pc;
+        let stack = self.vm.stack.split_off(f.bottom);
+        let p = if is_async { 0 } else { self.proto_of_gen(func)? };
+        self.grow(stack.len() * size_of::<Val>() + 64)?;
+        f.base -= f.bottom;
+        let g = self.make(Kind::Gen(Box::new(Gen { frame: Some(f), stack, running: false })), p)?;
+        if let Kind::Gen(x) = &mut self.vm.objs[g as usize].kind
+            && let Some(f) = &mut x.frame
+        {
+            f.gener = g;
+        }
+        if let Some(f) = self.vm.frames.last() {
+            self.vm.pc = f.pc;
+        }
+        let mut v = Obj(g);
+        if is_async {
+            self.vm.objs[g as usize].proto = self.proto(Class::Generator)?;
+            self.push(v);
+            v = self.hold(|s| iterator::run_async(s, v))?;
+            self.pop();
+        }
+        Ok(v)
+    }
+    /// Puts the frame of a generator away until it goes on. What it hands out is on the stack.
+    #[inline(never)]
+    pub(super) fn pause(&mut self) -> R<Val> {
+        let v = self.pop();
+        let mut f = self.vm.frames.pop().unwrap();
+        f.pc = self.vm.pc;
+        let stack = self.vm.stack.split_off(f.bottom);
+        f.base -= f.bottom;
+        self.grow(stack.len() * size_of::<Val>())?;
+        let Kind::Gen(g) = &mut self.vm.objs[f.gener as usize].kind else { unreachable!() };
+        g.frame = Some(f);
+        g.stack = stack;
+        Ok(v)
+    }
     pub fn gen_done(&self, g: Id) -> bool {
         matches!(&self.o(g).kind, Kind::Gen(g) if g.frame.is_none())
     }

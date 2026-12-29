@@ -2,7 +2,7 @@
 //! or, when an inner function uses them, a cell both hold.
 use crate::scripts::compile::code::{Code, Lit, Module, Op};
 use crate::scripts::parse::pattern::bound;
-use crate::scripts::parse::tree::{E, Name, S, Text};
+use crate::scripts::parse::tree::{Expr, Name, StmtKind, Text};
 use crate::scripts::parse::{Bad, Parser};
 use std::collections::{HashMap, HashSet};
 
@@ -59,7 +59,7 @@ pub fn compile(src: &str, hidden: bool) -> R<(Module, bool)> {
     let mut p = Parser::of(src, hidden)?;
     let (e, f) = p.whole()?;
     let (names, find) = (std::mem::take(&mut p.names), std::mem::take(&mut p.find));
-    let is_fn = matches!(&e.e, E::Func(_)) || matches!(&e.e, E::Paren(x) if matches!(x.e, E::Func(_)));
+    let is_fn = matches!(&e.e, Expr::Func(_)) || matches!(&e.e, Expr::Paren(x) if matches!(x.e, Expr::Func(_)));
     let mut c = Comp { src, fns: vec![], codes: vec![Code::default()], lits: vec![], names, find, last: None };
     c.open(Code::default(), Some(&f.inner));
     c.expr(&e)?;
@@ -78,9 +78,9 @@ pub fn compile_program(src: &str, hidden: bool) -> R<(Module, Vec<Box<str>>)> {
     let mut told = f.vars.clone();
     for s in &f.body {
         match &s.s {
-            S::Var(_, v) => v.iter().for_each(|x| bound(&x.0, &mut told)),
-            S::Func(f) => told.extend(f.name),
-            S::Class(c) => told.extend(c.name),
+            StmtKind::Var(_, v) => v.iter().for_each(|x| bound(&x.0, &mut told)),
+            StmtKind::Func(f) => told.extend(f.name),
+            StmtKind::Class(c) => told.extend(c.name),
             _ => {}
         }
     }

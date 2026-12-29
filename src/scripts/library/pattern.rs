@@ -2,7 +2,7 @@
 
 const SPACES: &str = r"\t-\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}";
 const NOT_SPACES: &str = r"\x{0}-\x08\x0E-\x1F!-\x{9F}\x{A1}-\x{167F}\x{1681}-\x{1FFF}\x{200B}-\x{2027}\x{202A}-\x{202E}\x{2030}-\x{205E}\x{2060}-\x{2FFF}\x{3001}-\x{FEFE}\x{FF00}-\x{10FFFF}";
-pub(super) struct Tr<'a> {
+pub(super) struct Translator<'a> {
     pub(super) s: Vec<char>,
     pub(super) i: usize,
     pub(super) o: String,
@@ -11,7 +11,7 @@ pub(super) struct Tr<'a> {
     pub(super) flags: &'a str,
 }
 pub(super) type Bad<T> = Result<T, String>;
-impl Tr<'_> {
+impl Translator<'_> {
     fn has(&self, k: usize, c: char) -> bool {
         self.s.get(self.i + k) == Some(&c)
     }
@@ -165,46 +165,7 @@ impl Tr<'_> {
             self.i += 1;
             let mut item = true;
             match c {
-                '\\' => {
-                    let Some(&e) = self.s.get(self.i) else { return Err("\\ at end of pattern".into()) };
-                    self.i += 1;
-                    match e {
-                        'd' | 'D' | 'w' | 'W' => self.o.push_str(&format!("\\{e}")),
-                        'b' | 'B' => {
-                            self.o.push_str(&format!("\\{e}"));
-                            item = false;
-                        }
-                        's' => self.o.push_str(&format!("[{SPACES}]")),
-                        'S' => self.o.push_str(&format!("[^{SPACES}]")),
-                        'p' | 'P' if self.unicode => self.property(e),
-                        'k' if self.has(0, '<') => {
-                            let name: String = self.s[self.i + 1..].iter().take_while(|c| **c != '>').collect();
-                            self.i += name.chars().count() + 2;
-                            match self.names().iter().position(|n| *n == Some(name.clone())) {
-                                Some(n) => self.back(n + 1),
-                                None => return Err("invalid capture group name in regular expression".into()),
-                            }
-                        }
-                        '1'..='9' => {
-                            let digits: String = std::iter::once(e).chain(self.s[self.i..].iter().copied().take_while(char::is_ascii_digit)).take(4).collect();
-                            let n = (1..=digits.len()).rev().filter_map(|l| digits[..l].parse::<usize>().ok().filter(|n| *n <= total).map(|n| (l, n))).next();
-                            match n {
-                                Some((l, n)) => {
-                                    self.i += l - 1;
-                                    self.back(n);
-                                }
-                                None => {
-                                    let c = self.char(e, false)?;
-                                    self.put(c);
-                                }
-                            }
-                        }
-                        e => {
-                            let c = self.char(e, false)?;
-                            self.put(c);
-                        }
-                    }
-                }
+                '\\' => item = self.escape(total)?,
                 '[' => self.class()?,
                 '.' => self.o.push_str(if self.flags.contains('s') { r"[\x{0}-\x{10FFFF}]" } else { r"[^\n\r\x{2028}\x{2029}]" }),
                 '^' => {
@@ -222,24 +183,7 @@ impl Tr<'_> {
                 '(' => {
                     depth += 1;
                     self.o.push('(');
-                    if self.has(0, '?') {
-                        let t: String = self.s[self.i + 1..].iter().take(2).collect();
-                        let n = match &t[..] {
-                            "<=" | "<!" => 3,
-                            _ if t.starts_with([':', '=', '!']) => 2,
-                            _ if t.starts_with('<') => {
-                                self.groups += 1;
-                                // its number is enough for the engine
-                                self.i += self.s[self.i..].iter().take_while(|c| **c != '>').count() + 1;
-                                continue;
-                            }
-                            _ => return Err("invalid regexp group".into()),
-                        };
-                        self.o.extend(&self.s[self.i..self.i + n]);
-                        self.i += n;
-                    } else {
-                        self.groups += 1;
-                    }
+                    self.group()?;
                     continue;
                 }
                 ')' => {
@@ -252,27 +196,96 @@ impl Tr<'_> {
                 c => self.put(c),
             }
             if item && self.quantifier() {
-                let from = self.i;
-                self.i += 1;
-                if self.s[from] == '{' {
-                    self.i += self.s[self.i..].iter().take_while(|c| **c != '}').count() + 1;
-                }
-                let q: String = self.s[from..self.i].iter().collect();
-                if let Some((a, b)) = q[1..].trim_end_matches('}').split_once(',')
-                    && let (Ok(a), Ok(b)) = (a.parse::<f64>(), b.parse::<f64>())
-                    && a > b
-                {
-                    return Err("numbers out of order in {} quantifier.".into());
-                }
-                // more than the engine can count is as good as no end
-                self.o.push_str(&q);
-                if self.has(0, '?') {
-                    self.i += 1;
-                    self.o.push('?');
-                }
+                self.repeat()?;
             }
         }
         if depth > 0 { Err("unterminated parenthetical".into()) } else { Ok(()) }
+    }
+    /// An escape outside of a class. False: it stands for a place, not for something that can be repeated.
+    fn escape(&mut self, total: usize) -> Bad<bool> {
+        let Some(&e) = self.s.get(self.i) else { return Err("\\ at end of pattern".into()) };
+        self.i += 1;
+        match e {
+            'd' | 'D' | 'w' | 'W' => self.o.push_str(&format!("\\{e}")),
+            'b' | 'B' => {
+                self.o.push_str(&format!("\\{e}"));
+                return Ok(false);
+            }
+            's' => self.o.push_str(&format!("[{SPACES}]")),
+            'S' => self.o.push_str(&format!("[^{SPACES}]")),
+            'p' | 'P' if self.unicode => self.property(e),
+            'k' if self.has(0, '<') => {
+                let name: String = self.s[self.i + 1..].iter().take_while(|c| **c != '>').collect();
+                self.i += name.chars().count() + 2;
+                match self.names().iter().position(|n| *n == Some(name.clone())) {
+                    Some(n) => self.back(n + 1),
+                    None => return Err("invalid capture group name in regular expression".into()),
+                }
+            }
+            '1'..='9' => {
+                let digits: String = std::iter::once(e).chain(self.s[self.i..].iter().copied().take_while(char::is_ascii_digit)).take(4).collect();
+                let n = (1..=digits.len()).rev().filter_map(|l| digits[..l].parse::<usize>().ok().filter(|n| *n <= total).map(|n| (l, n))).next();
+                match n {
+                    Some((l, n)) => {
+                        self.i += l - 1;
+                        self.back(n);
+                    }
+                    None => {
+                        let c = self.char(e, false)?;
+                        self.put(c);
+                    }
+                }
+            }
+            e => {
+                let c = self.char(e, false)?;
+                self.put(c);
+            }
+        }
+        Ok(true)
+    }
+    /// What follows the bracket that opens a group.
+    fn group(&mut self) -> Bad<()> {
+        if self.has(0, '?') {
+            let t: String = self.s[self.i + 1..].iter().take(2).collect();
+            let n = match &t[..] {
+                "<=" | "<!" => 3,
+                _ if t.starts_with([':', '=', '!']) => 2,
+                _ if t.starts_with('<') => {
+                    self.groups += 1;
+                    // its number is enough for the engine
+                    self.i += self.s[self.i..].iter().take_while(|c| **c != '>').count() + 1;
+                    return Ok(());
+                }
+                _ => return Err("invalid regexp group".into()),
+            };
+            self.o.extend(&self.s[self.i..self.i + n]);
+            self.i += n;
+        } else {
+            self.groups += 1;
+        }
+        Ok(())
+    }
+    /// How often what stands before may come.
+    fn repeat(&mut self) -> Bad<()> {
+        let from = self.i;
+        self.i += 1;
+        if self.s[from] == '{' {
+            self.i += self.s[self.i..].iter().take_while(|c| **c != '}').count() + 1;
+        }
+        let q: String = self.s[from..self.i].iter().collect();
+        if let Some((a, b)) = q[1..].trim_end_matches('}').split_once(',')
+            && let (Ok(a), Ok(b)) = (a.parse::<f64>(), b.parse::<f64>())
+            && a > b
+        {
+            return Err("numbers out of order in {} quantifier.".into());
+        }
+        // more than the engine can count is as good as no end
+        self.o.push_str(&q);
+        if self.has(0, '?') {
+            self.i += 1;
+            self.o.push('?');
+        }
+        Ok(())
     }
     fn back(&mut self, n: usize) {
         self.o.push_str(&format!("(?:\\{n})"));

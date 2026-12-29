@@ -2,7 +2,7 @@
 use crate::scripts::compile::code::Op;
 use crate::scripts::compile::{Comp, R, Var};
 use crate::scripts::parse::pattern::bound;
-use crate::scripts::parse::tree::{Decl, Name, S, Stmt};
+use crate::scripts::parse::tree::{Decl, Name, Stmt, StmtKind};
 use crate::scripts::parse::{Bad, OBJ, UNDEFINED};
 
 impl<'f> Comp<'f> {
@@ -153,11 +153,11 @@ impl<'f> Comp<'f> {
             let mut names = vec![];
             let mut is_const = false;
             match &s.s {
-                S::Var(k @ (Decl::Let | Decl::Const), v) => {
+                StmtKind::Var(k @ (Decl::Let | Decl::Const), v) => {
                     is_const = *k == Decl::Const;
                     v.iter().for_each(|x| bound(&x.0, &mut names));
                 }
-                S::Class(c) => names.extend(c.name),
+                StmtKind::Class(c) => names.extend(c.name),
                 _ => continue,
             }
             let at = self.f().at;
@@ -173,7 +173,7 @@ impl<'f> Comp<'f> {
     /// Functions declared in a block are there from its start.
     pub(super) fn hoist(&mut self, body: &'f [Stmt]) -> R<()> {
         for s in body {
-            if let S::Func(f) = &s.s
+            if let StmtKind::Func(f) = &s.s
                 && let Some(n) = f.name
             {
                 if self.f().code.strict {
@@ -189,7 +189,7 @@ impl<'f> Comp<'f> {
     /// The same where functions are global variables, which nobody has to declare.
     pub(super) fn hoist_global(&mut self, body: &'f [Stmt]) -> R<()> {
         for s in body {
-            if let S::Func(f) = &s.s
+            if let StmtKind::Func(f) = &s.s
                 && let Some(n) = f.name
             {
                 self.closure(f, None)?;

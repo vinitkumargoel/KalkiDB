@@ -1,6 +1,6 @@
 //! JavaScript source to a syntax tree. Names are numbers into the program's name table; which variables inner functions
 //! may use is collected on the way, so that the compiler can place variables without another walk.
-use crate::scripts::parse::lex::T;
+use crate::scripts::parse::lex::Token;
 use crate::scripts::parse::tree::{Fun, Name, Node, Stmt};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -32,7 +32,7 @@ pub struct Parser<'a> {
     src: &'a str,
     i: usize,
     /// The token being looked at, where it starts, where the one before ended, and whether a line ended between them.
-    t: T,
+    t: Token,
     at: u32,
     end: u32,
     nl: bool,
@@ -109,7 +109,7 @@ impl<'a> Parser<'a> {
         Parser::of(src, false)
     }
     pub fn of(src: &'a str, hidden: bool) -> R<Parser<'a>> {
-        let mut p = Parser { s: src.as_bytes(), src, i: 0, t: T::Eof, at: 0, end: 0, nl: false, names: vec![], find: HashMap::new(), funs: vec![], captured: vec![], solid: 0, depth: 0, low: 0, hidden, shell: false };
+        let mut p = Parser { s: src.as_bytes(), src, i: 0, t: Token::Eof, at: 0, end: 0, nl: false, names: vec![], find: HashMap::new(), funs: vec![], captured: vec![], solid: 0, depth: 0, low: 0, hidden, shell: false };
         for n in NAMES {
             p.name(n);
         }
@@ -137,10 +137,10 @@ impl<'a> Parser<'a> {
     // ---- helpers ----
 
     fn is(&self, p: &str) -> bool {
-        matches!(&self.t, T::P(q) if *q == p)
+        matches!(&self.t, Token::P(q) if *q == p)
     }
     fn is_word(&self, w: &str) -> bool {
-        matches!(self.t, T::Id(n, true) if self.text(n) == w)
+        matches!(self.t, Token::Id(n, true) if self.text(n) == w)
     }
     /// Passes a punctuator over if it is there.
     fn eat(&mut self, p: &str) -> R<bool> {
@@ -160,23 +160,23 @@ impl<'a> Parser<'a> {
     /// The token as messages name it.
     fn show(&self) -> String {
         match &self.t {
-            T::Eof => "end of script".into(),
-            T::Id(n, _) if RESERVED.contains(&self.text(*n)) => format!("keyword '{}'", self.text(*n)),
-            T::Id(..) => "identifier".into(),
-            T::Private(_) => "private identifier".into(),
-            T::P(p) => format!("'{p}'"),
-            T::Num(_) => "numeric literal".into(),
-            T::Big(_) => "bigint literal".into(),
-            T::Str(_) => "string literal".into(),
-            T::Tpl(..) => "template string".into(),
-            T::Regex(..) => "regular expression literal".into(),
+            Token::Eof => "end of script".into(),
+            Token::Id(n, _) if RESERVED.contains(&self.text(*n)) => format!("keyword '{}'", self.text(*n)),
+            Token::Id(..) => "identifier".into(),
+            Token::Private(_) => "private identifier".into(),
+            Token::P(p) => format!("'{p}'"),
+            Token::Num(_) => "numeric literal".into(),
+            Token::Big(_) => "bigint literal".into(),
+            Token::Str(_) => "string literal".into(),
+            Token::Tpl(..) => "template string".into(),
+            Token::Regex(..) => "regular expression literal".into(),
         }
     }
     fn want(&mut self, p: &str, msg: &str) -> R<()> {
         if self.eat(p)? { Ok(()) } else { self.fail(if msg.is_empty() { format!("unexpected token: {}", self.show()) } else { msg.into() }) }
     }
     fn semi(&mut self) -> R<()> {
-        if self.eat(";")? || self.is("}") || self.t == T::Eof || self.nl { Ok(()) } else { self.fail(format!("unexpected token: {}", self.show())) }
+        if self.eat(";")? || self.is("}") || self.t == Token::Eof || self.nl { Ok(()) } else { self.fail(format!("unexpected token: {}", self.show())) }
     }
     fn deeper(&mut self) -> R<()> {
         self.depth += 1;
@@ -194,7 +194,7 @@ impl<'a> Parser<'a> {
     /// The name being declared here.
     fn binding(&mut self) -> R<Name> {
         match self.t {
-            T::Id(n, _) if !RESERVED.contains(&self.text(n)) => {
+            Token::Id(n, _) if !RESERVED.contains(&self.text(n)) => {
                 self.next()?;
                 Ok(n)
             }
@@ -209,7 +209,7 @@ impl<'a> Parser<'a> {
         self.funs.push(Ctx { seen: self.captured.len(), program: true, ..Default::default() });
         let mut body = vec![];
         self.directives()?;
-        while self.t != T::Eof {
+        while self.t != Token::Eof {
             if self.is("}") {
                 return self.fail("unexpected garbage after script, starting with '}'");
             }
@@ -221,7 +221,7 @@ impl<'a> Parser<'a> {
     pub fn whole(&mut self) -> R<(Node, Fun)> {
         self.funs.push(Ctx { seen: self.captured.len(), ..Default::default() });
         let e = self.expr(true)?;
-        if self.t != T::Eof {
+        if self.t != Token::Eof {
             return self.fail(if self.is(")") { "unexpected token: ')'" } else { "missing ) in parenthetical" });
         }
         Ok((e, self.close(Fun::default())))
@@ -242,11 +242,11 @@ impl<'a> Parser<'a> {
     }
     fn directives(&mut self) -> R<()> {
         let save = (self.i, self.t.clone(), self.at, self.end, self.nl);
-        while let T::Str(_) = &self.t {
+        while let Token::Str(_) = &self.t {
             let raw = &self.src[self.at as usize + 1..self.i - 1];
             let strict = raw == "use strict";
             self.next()?;
-            if !(self.is(";") || self.is("}") || self.t == T::Eof || self.nl) {
+            if !(self.is(";") || self.is("}") || self.t == Token::Eof || self.nl) {
                 break;
             }
             self.eat(";")?;
@@ -267,7 +267,7 @@ impl<'a> Parser<'a> {
         }
         self.next()?;
         while !self.is(")") {
-            if self.t == T::Eof {
+            if self.t == Token::Eof {
                 return self.fail(if f.params.is_empty() { "missing { before function body" } else { "missing formal parameter" });
             }
             if self.eat("...")? {
@@ -299,7 +299,7 @@ impl<'a> Parser<'a> {
         self.directives()?;
         let mut v = vec![];
         while !self.is("}") {
-            if self.t == T::Eof {
+            if self.t == Token::Eof {
                 return self.fail("missing } after function body");
             }
             v.push(self.stmt()?);

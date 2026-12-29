@@ -1,7 +1,7 @@
 //! Expressions in words, for messages that say what went wrong with what.
 use crate::scripts::compile::Comp;
 use crate::scripts::number_text;
-use crate::scripts::parse::tree::{Bin, E, Node, Un};
+use crate::scripts::parse::tree::{Bin, Expr, Node, Text, Un};
 
 /// The most a message spells out of one expression. A function or a string is as long as the script makes it, and nested
 /// calls would keep a copy of it for every level.
@@ -14,6 +14,47 @@ fn clip(o: &mut String, s: &str) {
 
 fn id_like(s: &str) -> bool {
     !s.is_empty() && !s.as_bytes()[0].is_ascii_digit() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+}
+/// A text in quotes, with everything outside of ASCII as escapes.
+fn quoted(t: &Text, o: &mut String) {
+    o.push('"');
+    for c in t.string().encode_utf16() {
+        if o.len() >= SPELLED {
+            break;
+        }
+        match c {
+            32..127 => o.push(c as u8 as char),
+            _ => o.push_str(&format!("\\u{c:04X}")),
+        }
+    }
+    o.push('"');
+}
+/// How an operator between two values is written.
+fn sign(k: Bin) -> &'static str {
+    match k {
+        Bin::Add => "+",
+        Bin::Sub => "-",
+        Bin::Mul => "*",
+        Bin::Div => "/",
+        Bin::Mod => "%",
+        Bin::Exp => "**",
+        Bin::And => "&",
+        Bin::Or => "|",
+        Bin::Xor => "^",
+        Bin::Shl => "<<",
+        Bin::Shr => ">>",
+        Bin::Ushr => ">>>",
+        Bin::Lt => "<",
+        Bin::Le => "<=",
+        Bin::Gt => ">",
+        Bin::Ge => ">=",
+        Bin::Eq => "==",
+        Bin::Ne => "!=",
+        Bin::Seq => "===",
+        Bin::Sne => "!==",
+        Bin::In => "in",
+        Bin::Inst => "instanceof",
+    }
 }
 impl<'f> Comp<'f> {
     /// Says what the next instruction works on.
@@ -30,52 +71,40 @@ impl<'f> Comp<'f> {
             return o.push_str(other);
         }
         match &n.e {
-            E::Name(x) => clip(
+            Expr::Name(x) => clip(
                 o,
                 match &*self.names[*x as usize] {
                     "NaN" | "Infinity" => other,
                     n => n,
                 },
             ),
-            E::This => o.push_str("this"),
-            E::Super => o.push_str("super"),
-            E::Null => o.push_str("null"),
-            E::Bool(b) => o.push_str(if *b { "true" } else { "false" }),
-            E::Num(d) => o.push_str(&if d.fract() == 0.0 { number_text::show(*d) } else { other.into() }),
-            E::Un(Un::Neg, x) if matches!(x.e, E::Num(d) if d.fract() == 0.0) => {
+            Expr::This => o.push_str("this"),
+            Expr::Super => o.push_str("super"),
+            Expr::Null => o.push_str("null"),
+            Expr::Bool(b) => o.push_str(if *b { "true" } else { "false" }),
+            Expr::Num(d) => o.push_str(&if d.fract() == 0.0 { number_text::show(*d) } else { other.into() }),
+            Expr::Un(Un::Neg, x) if matches!(x.e, Expr::Num(d) if d.fract() == 0.0) => {
                 o.push('-');
                 self.desc(x, o, depth + 1);
             }
-            E::Big(_) => o.push_str("[bigint]"),
-            E::Regex(s, f) => clip(o, &format!("/{s}/{f}")),
-            E::Str(t) => {
-                o.push('"');
-                for c in t.string().encode_utf16() {
-                    if o.len() >= SPELLED {
-                        break;
-                    }
-                    match c {
-                        32..127 => o.push(c as u8 as char),
-                        _ => o.push_str(&format!("\\u{c:04X}")),
-                    }
-                }
-                o.push('"');
-            }
-            E::Paren(x) | E::Chain(x) => self.desc(x, o, depth),
-            E::Seq(v) => self.desc(&v[v.len() - 1], o, depth),
-            E::Arr(v) => o.push_str(if v.is_empty() { "[]" } else { "[...]" }),
-            E::Func(f) if depth == 0 => clip(o, self.src.get(f.src.0 as usize..f.src.1 as usize).unwrap_or(other)),
-            E::Obj(v) if v.is_empty() && depth == 0 => o.push_str("({})"),
-            E::Dot(x, k, ..) => {
+            Expr::Big(_) => o.push_str("[bigint]"),
+            Expr::Regex(s, f) => clip(o, &format!("/{s}/{f}")),
+            Expr::Str(t) => quoted(t, o),
+            Expr::Paren(x) | Expr::Chain(x) => self.desc(x, o, depth),
+            Expr::Seq(v) => self.desc(&v[v.len() - 1], o, depth),
+            Expr::Arr(v) => o.push_str(if v.is_empty() { "[]" } else { "[...]" }),
+            Expr::Func(f) if depth == 0 => clip(o, self.src.get(f.src.0 as usize..f.src.1 as usize).unwrap_or(other)),
+            Expr::Obj(v) if v.is_empty() && depth == 0 => o.push_str("({})"),
+            Expr::Dot(x, k, ..) => {
                 self.desc(x, o, depth + 1);
                 o.push('.');
                 clip(o, &self.names[*k as usize]);
             }
-            E::Index(x, k, _) => {
+            Expr::Index(x, k, _) => {
                 self.desc(x, o, depth + 1);
                 match &k.e {
-                    E::Str(t) if id_like(&t.string()) => clip(o, &format!(".{}", t.string())),
-                    E::Str(t) => clip(o, &format!("['{}']", t.string())),
+                    Expr::Str(t) if id_like(&t.string()) => clip(o, &format!(".{}", t.string())),
+                    Expr::Str(t) => clip(o, &format!("['{}']", t.string())),
                     _ => {
                         o.push('[');
                         self.desc(k, o, depth + 1);
@@ -83,16 +112,16 @@ impl<'f> Comp<'f> {
                     }
                 }
             }
-            E::Call(x, a, ..) => {
+            Expr::Call(x, a, ..) => {
                 self.desc(x, o, depth + 1);
                 o.push_str(if a.is_empty() { "()" } else { "(...)" });
             }
-            E::New(x, a) => {
+            Expr::New(x, a) => {
                 o.push_str("(new ");
                 self.desc(x, o, depth + 1);
                 o.push_str(if a.is_empty() { "())" } else { "(...))" });
             }
-            E::Un(k, x) => {
+            Expr::Un(k, x) => {
                 let w = match k {
                     Un::Neg => "-",
                     Un::Plus => "+",
@@ -107,34 +136,10 @@ impl<'f> Comp<'f> {
                 self.desc(x, o, depth + 1);
                 o.push(')');
             }
-            E::Bin(k, a, b) => {
-                let w = match k {
-                    Bin::Add => "+",
-                    Bin::Sub => "-",
-                    Bin::Mul => "*",
-                    Bin::Div => "/",
-                    Bin::Mod => "%",
-                    Bin::Exp => "**",
-                    Bin::And => "&",
-                    Bin::Or => "|",
-                    Bin::Xor => "^",
-                    Bin::Shl => "<<",
-                    Bin::Shr => ">>",
-                    Bin::Ushr => ">>>",
-                    Bin::Lt => "<",
-                    Bin::Le => "<=",
-                    Bin::Gt => ">",
-                    Bin::Ge => ">=",
-                    Bin::Eq => "==",
-                    Bin::Ne => "!=",
-                    Bin::Seq => "===",
-                    Bin::Sne => "!==",
-                    Bin::In => "in",
-                    Bin::Inst => "instanceof",
-                };
+            Expr::Bin(k, a, b) => {
                 o.push('(');
                 self.desc(a, o, depth + 1);
-                o.push_str(&format!(" {w} "));
+                o.push_str(&format!(" {} ", sign(*k)));
                 self.desc(b, o, depth + 1);
                 o.push(')');
             }

@@ -1,7 +1,7 @@
 //! Reads expressions.
 use crate::scripts::parse::arrow::{arrow_after, past};
-use crate::scripts::parse::lex::{T, id_part, id_start};
-use crate::scripts::parse::tree::{Bin, E, Fun, Logic, Name, Node, S, Set, Stmt, Text, Un};
+use crate::scripts::parse::lex::{Token, id_part, id_start};
+use crate::scripts::parse::tree::{Bin, Expr, Fun, Logic, Name, Node, Set, Stmt, StmtKind, Text, Un};
 use crate::scripts::parse::{Bad, Ctx, Parser, R, RESERVED};
 use std::rc::Rc;
 
@@ -19,12 +19,12 @@ impl<'a> Parser<'a> {
             }
             v.push(if self.is("...") { self.spread()? } else { self.assign(allow_in)? });
         }
-        Ok(Node { pos, e: E::Seq(v) })
+        Ok(Node { pos, e: Expr::Seq(v) })
     }
     fn spread(&mut self) -> R<Node> {
         let pos = self.at;
         self.next()?;
-        Ok(Node { pos, e: E::Spread(Box::new(self.assign(true)?)) })
+        Ok(Node { pos, e: Expr::Spread(Box::new(self.assign(true)?)) })
     }
     /// An arrow function whose parameters have been read as `head`, starting at the given places in the text and in the
     /// lists of names used and of names that functions use.
@@ -36,16 +36,16 @@ impl<'a> Parser<'a> {
         let inner = self.captured[mark.1..].iter().copied().collect();
         let list = match head {
             None => vec![],
-            Some(Node { e: E::Seq(v), .. }) => v,
+            Some(Node { e: Expr::Seq(v), .. }) => v,
             Some(x) => vec![x],
         };
         let many = list.len();
         for (i, x) in list.into_iter().enumerate() {
             match x.e {
-                E::Spread(x) if i + 1 == many => f.rest = Some(self.to_pat(*x)?),
-                E::Set(Set::Plain, a, b) => f.params.push((self.to_pat(*a)?, Some(*b))),
-                E::SetPat(p, b) => f.params.push((*p, Some(*b))),
-                E::Paren(_) | E::Dot(..) | E::Index(..) => return self.fail("invalid arrow-function parameters"),
+                Expr::Spread(x) if i + 1 == many => f.rest = Some(self.to_pat(*x)?),
+                Expr::Set(Set::Plain, a, b) => f.params.push((self.to_pat(*a)?, Some(*b))),
+                Expr::SetPat(p, b) => f.params.push((*p, Some(*b))),
+                Expr::Paren(_) | Expr::Dot(..) | Expr::Index(..) => return self.fail("invalid arrow-function parameters"),
                 _ => {
                     let p = self.to_pat(x).map_err(|e| Bad { msg: "invalid arrow-function parameters".into(), ..e })?;
                     f.params.push((p, None));
@@ -63,27 +63,27 @@ impl<'a> Parser<'a> {
             f.body = self.body()?;
         } else {
             let e = self.assign(true)?;
-            f.body = vec![Stmt { pos: e.pos, s: S::Return(Some(e)) }];
+            f.body = vec![Stmt { pos: e.pos, s: StmtKind::Return(Some(e)) }];
         }
         f.src = (from, self.end);
         self.depth -= 1;
-        Ok(Node { pos: from, e: E::Func(Rc::new(self.close(f))) })
+        Ok(Node { pos: from, e: Expr::Func(Rc::new(self.close(f))) })
     }
     pub(super) fn assign(&mut self, allow_in: bool) -> R<Node> {
         self.deeper()?;
-        let e = self.assign2(allow_in)?;
+        let e = self.assignment(allow_in)?;
         self.depth -= 1;
         Ok(e)
     }
-    fn assign2(&mut self, allow_in: bool) -> R<Node> {
+    fn assignment(&mut self, allow_in: bool) -> R<Node> {
         let pos = self.at;
         let mark = (self.funs.last().unwrap().refs.len(), self.captured.len());
         if self.is_word("yield") && self.funs.last().unwrap().gener {
             self.next()?;
             let all = !self.nl && self.eat("*")?;
-            let none = self.nl && !all || matches!(self.t, T::P(")" | "]" | "}" | "," | ";" | ":")) || self.t == T::Eof || self.is_word("in");
+            let none = self.nl && !all || matches!(self.t, Token::P(")" | "]" | "}" | "," | ";" | ":")) || self.t == Token::Eof || self.is_word("in");
             let v = if none { None } else { Some(Box::new(self.assign(allow_in)?)) };
-            return Ok(Node { pos, e: E::Yield(v, all) });
+            return Ok(Node { pos, e: Expr::Yield(v, all) });
         }
         // async x => ... and async (x) => ...
         if self.is_word("async") && !self.is_async_fn() {
@@ -100,7 +100,7 @@ impl<'a> Parser<'a> {
                 let at = self.at;
                 let n = self.binding()?;
                 self.used(n);
-                return self.arrow(Some(Node { pos: at, e: E::Name(n) }), pos, mark, true);
+                return self.arrow(Some(Node { pos: at, e: Expr::Name(n) }), pos, mark, true);
             }
         }
         let after = self.ahead(false);
@@ -116,14 +116,14 @@ impl<'a> Parser<'a> {
         }
         let e = self.cond_expr(allow_in)?;
         if self.is("=>") {
-            let ok = matches!(e.e, E::Name(_) | E::Paren(_));
+            let ok = matches!(e.e, Expr::Name(_) | Expr::Paren(_));
             if !ok {
                 return self.fail("invalid arrow-function parameters");
             }
-            let e = if let E::Paren(x) = e.e { *x } else { e };
+            let e = if let Expr::Paren(x) = e.e { *x } else { e };
             return self.arrow(Some(e), pos, mark, false);
         }
-        let T::P(p) = self.t else { return Ok(e) };
+        let Token::P(p) = self.t else { return Ok(e) };
         let k = match p {
             "=" => Set::Plain,
             "+=" => Set::Bin(Bin::Add),
@@ -143,25 +143,25 @@ impl<'a> Parser<'a> {
             "??=" => Set::Logic(Logic::Nullish),
             _ => return Ok(e),
         };
-        if k == Set::Plain && matches!(e.e, E::Arr(_) | E::Obj(_)) {
+        if k == Set::Plain && matches!(e.e, Expr::Arr(_) | Expr::Obj(_)) {
             let p = self.to_pat(e)?;
             self.next()?;
             let v = self.assign(allow_in)?;
-            return Ok(Node { pos, e: E::SetPat(Box::new(p), Box::new(v)) });
+            return Ok(Node { pos, e: Expr::SetPat(Box::new(p), Box::new(v)) });
         }
         let e = self.target(e, "invalid assignment left-hand side")?;
         self.next()?;
         let v = self.assign(allow_in)?;
-        Ok(Node { pos, e: E::Set(k, Box::new(e), Box::new(v)) })
+        Ok(Node { pos, e: Expr::Set(k, Box::new(e), Box::new(v)) })
     }
     /// Checks that something can be assigned to.
     fn target(&self, mut e: Node, msg: &str) -> R<Node> {
-        while let E::Paren(x) = e.e {
+        while let Expr::Paren(x) = e.e {
             e = *x;
         }
         match &e.e {
-            E::Name(n) if self.strict() && matches!(self.text(*n), "eval" | "arguments") => self.fail(format!("'{}' can't be defined or assigned to in strict mode code", self.text(*n))),
-            E::Name(_) | E::Dot(..) | E::Index(..) => Ok(e),
+            Expr::Name(n) if self.strict() && matches!(self.text(*n), "eval" | "arguments") => self.fail(format!("'{}' can't be defined or assigned to in strict mode code", self.text(*n))),
+            Expr::Name(_) | Expr::Dot(..) | Expr::Index(..) => Ok(e),
             _ => self.fail(msg),
         }
     }
@@ -174,12 +174,12 @@ impl<'a> Parser<'a> {
         let a = self.assign(true)?;
         self.want(":", "missing : in conditional expression")?;
         let b = self.assign(allow_in)?;
-        Ok(Node { pos, e: E::Cond(Box::new([c, a, b])) })
+        Ok(Node { pos, e: Expr::Cond(Box::new([c, a, b])) })
     }
     fn operator(&self, allow_in: bool) -> Option<(u8, Set)> {
         let b = |l, x| Some((l, Set::Bin(x)));
         match &self.t {
-            T::P(p) => match *p {
+            Token::P(p) => match *p {
                 "??" => Some((1, Set::Logic(Logic::Nullish))),
                 "||" => Some((2, Set::Logic(Logic::Or))),
                 "&&" => Some((3, Set::Logic(Logic::And))),
@@ -205,7 +205,7 @@ impl<'a> Parser<'a> {
                 "**" => b(12, Bin::Exp),
                 _ => None,
             },
-            T::Id(n, true) => match self.text(*n) {
+            Token::Id(n, true) => match self.text(*n) {
                 "in" if allow_in => b(8, Bin::In),
                 "instanceof" => b(8, Bin::Inst),
                 _ => None,
@@ -222,23 +222,23 @@ impl<'a> Parser<'a> {
                 break;
             }
             self.wrap()?; // the tree gets one level deeper with each of a row of operators
-            if l == 12 && matches!(a.e, E::Un(..)) {
+            if l == 12 && matches!(a.e, Expr::Un(..)) {
                 return self.fail("unparenthesized unary expression can't appear on the left-hand side of '**'");
             }
             self.next()?;
             self.deeper()?;
             let b = self.binary(if l == 12 { 11 } else { l }, allow_in)?;
             self.depth -= 1;
-            let mixed = |n: &Node| matches!(n.e, E::Logic(Logic::And | Logic::Or, ..));
-            if k == Set::Logic(Logic::Nullish) && (mixed(&a) || mixed(&b)) || matches!(k, Set::Logic(Logic::And | Logic::Or)) && matches!(a.e, E::Logic(Logic::Nullish, ..)) {
+            let mixed = |n: &Node| matches!(n.e, Expr::Logic(Logic::And | Logic::Or, ..));
+            if k == Set::Logic(Logic::Nullish) && (mixed(&a) || mixed(&b)) || matches!(k, Set::Logic(Logic::And | Logic::Or)) && matches!(a.e, Expr::Logic(Logic::Nullish, ..)) {
                 return self.fail("cannot use `??` unparenthesized within `||` and `&&` expressions");
             }
             let (a2, b) = (Box::new(a), Box::new(b));
             a = Node {
                 pos,
                 e: match k {
-                    Set::Bin(k) => E::Bin(k, a2, b),
-                    Set::Logic(k) => E::Logic(k, a2, b),
+                    Set::Bin(k) => Expr::Bin(k, a2, b),
+                    Set::Logic(k) => Expr::Logic(k, a2, b),
                     Set::Plain => unreachable!(),
                 },
             };
@@ -249,11 +249,11 @@ impl<'a> Parser<'a> {
     fn unary(&mut self) -> R<Node> {
         let pos = self.at;
         let k = match &self.t {
-            T::P("-") => Some(Un::Neg),
-            T::P("+") => Some(Un::Plus),
-            T::P("!") => Some(Un::Not),
-            T::P("~") => Some(Un::BitNot),
-            T::Id(n, true) => match self.text(*n) {
+            Token::P("-") => Some(Un::Neg),
+            Token::P("+") => Some(Un::Plus),
+            Token::P("!") => Some(Un::Not),
+            Token::P("~") => Some(Un::BitNot),
+            Token::Id(n, true) => match self.text(*n) {
                 "typeof" => Some(Un::Typeof),
                 "void" => Some(Un::Void),
                 "delete" => Some(Un::Delete),
@@ -266,10 +266,10 @@ impl<'a> Parser<'a> {
             self.next()?;
             let x = self.unary()?;
             self.depth -= 1;
-            if k == Un::Delete && self.strict() && matches!(x.e, E::Name(_)) {
+            if k == Un::Delete && self.strict() && matches!(x.e, Expr::Name(_)) {
                 return self.fail("applying the 'delete' operator to an unqualified name is deprecated");
             }
-            return Ok(Node { pos, e: E::Un(k, Box::new(x)) });
+            return Ok(Node { pos, e: Expr::Un(k, Box::new(x)) });
         }
         if self.is("++") || self.is("--") {
             let inc = self.is("++");
@@ -278,14 +278,14 @@ impl<'a> Parser<'a> {
             let x = self.unary()?;
             self.depth -= 1;
             let x = self.target(x, "invalid increment/decrement operand")?;
-            return Ok(Node { pos, e: E::Step(inc, true, Box::new(x)) });
+            return Ok(Node { pos, e: Expr::Step(inc, true, Box::new(x)) });
         }
         if self.is_word("await") && self.funs.last().unwrap().is_async {
             self.deeper()?;
             self.next()?;
             let x = self.unary()?;
             self.depth -= 1;
-            return Ok(Node { pos, e: E::Await(Box::new(x)) });
+            return Ok(Node { pos, e: Expr::Await(Box::new(x)) });
         }
         if self.shell && self.is_word("await") && self.ahead(true).starts_with(|c| id_start(c) || matches!(c, '(' | '[' | '{' | '\'' | '"' | '`') || c.is_ascii_digit()) {
             let f = self.name("__await");
@@ -294,14 +294,14 @@ impl<'a> Parser<'a> {
             self.next()?;
             let x = self.unary()?;
             self.depth -= 1;
-            return Ok(Node { pos, e: E::Call(Box::new(Node { pos, e: E::Name(f) }), vec![x], false, pos) });
+            return Ok(Node { pos, e: Expr::Call(Box::new(Node { pos, e: Expr::Name(f) }), vec![x], false, pos) });
         }
         let x = self.postfix()?;
         if (self.is("++") || self.is("--")) && !self.nl {
             let inc = self.is("++");
             let x = self.target(x, "invalid increment/decrement operand")?;
             self.next()?;
-            return Ok(Node { pos, e: E::Step(inc, false, Box::new(x)) });
+            return Ok(Node { pos, e: Expr::Step(inc, false, Box::new(x)) });
         }
         Ok(x)
     }
@@ -332,7 +332,7 @@ impl<'a> Parser<'a> {
             if self.is("(") {
                 let at = self.at;
                 let a = self.args()?;
-                e = Node { pos, e: E::Call(Box::new(e), a, opt, at) };
+                e = Node { pos, e: Expr::Call(Box::new(e), a, opt, at) };
             } else if self.is("[") {
                 e = self.index(e, pos, opt)?;
             } else if opt || self.is(".") {
@@ -341,23 +341,23 @@ impl<'a> Parser<'a> {
                 }
                 let at = self.at;
                 let n = self.member()?;
-                e = Node { pos, e: E::Dot(Box::new(e), n, opt, at) };
-            } else if let T::Tpl(..) = &self.t {
+                e = Node { pos, e: Expr::Dot(Box::new(e), n, opt, at) };
+            } else if let Token::Tpl(..) = &self.t {
                 if chain {
                     return self.fail("tagged template cannot be used with optional chain");
                 }
                 let (t, v) = self.tpl_rest()?;
-                e = Node { pos, e: E::Tagged(Box::new(e), t, v) };
+                e = Node { pos, e: Expr::Tagged(Box::new(e), t, v) };
             } else {
                 break;
             }
         }
         self.low = self.low.max(low);
-        Ok(if chain { Node { pos, e: E::Chain(Box::new(e)) } } else { e })
+        Ok(if chain { Node { pos, e: Expr::Chain(Box::new(e)) } } else { e })
     }
     fn member(&mut self) -> R<Name> {
         match self.t {
-            T::Id(n, _) | T::Private(n) => {
+            Token::Id(n, _) | Token::Private(n) => {
                 self.next()?;
                 Ok(n)
             }
@@ -371,7 +371,7 @@ impl<'a> Parser<'a> {
             return self.fail("missing ] in index expression");
         }
         self.next()?;
-        Ok(Node { pos, e: E::Index(Box::new(e), Box::new(k), opt) })
+        Ok(Node { pos, e: Expr::Index(Box::new(e), Box::new(k), opt) })
     }
     fn new_expr(&mut self) -> R<Node> {
         self.deeper()?;
@@ -383,7 +383,7 @@ impl<'a> Parser<'a> {
             }
             self.next()?;
             self.depth -= 1;
-            return Ok(Node { pos, e: E::NewTarget });
+            return Ok(Node { pos, e: Expr::NewTarget });
         }
         let at = self.at;
         let low = std::mem::replace(&mut self.low, self.depth);
@@ -396,7 +396,7 @@ impl<'a> Parser<'a> {
                 self.next()?;
                 let p = self.at;
                 let n = self.member()?;
-                e = Node { pos: at, e: E::Dot(Box::new(e), n, false, p) };
+                e = Node { pos: at, e: Expr::Dot(Box::new(e), n, false, p) };
             } else {
                 break;
             }
@@ -404,13 +404,13 @@ impl<'a> Parser<'a> {
         self.low = self.low.max(low);
         self.depth -= 1;
         let a = if self.is("(") { self.args()? } else { vec![] };
-        Ok(Node { pos, e: E::New(Box::new(e), a) })
+        Ok(Node { pos, e: Expr::New(Box::new(e), a) })
     }
     #[allow(clippy::type_complexity)]
     fn tpl_rest(&mut self) -> R<(Vec<(Option<Text>, Text)>, Vec<Node>)> {
         let (mut t, mut v) = (vec![], vec![]);
         loop {
-            let T::Tpl(c, r, end) = self.t.clone() else { unreachable!() };
+            let Token::Tpl(c, r, end) = self.t.clone() else { unreachable!() };
             t.push((c, r));
             if end {
                 self.next()?;
@@ -429,112 +429,116 @@ impl<'a> Parser<'a> {
     fn primary(&mut self) -> R<Node> {
         let pos = self.at;
         let e = match self.t.clone() {
-            T::Num(d) => {
+            Token::Num(d) => {
                 self.next()?;
-                E::Num(d)
+                Expr::Num(d)
             }
-            T::Big(d) => {
+            Token::Big(d) => {
                 self.next()?;
-                E::Big(d)
+                Expr::Big(d)
             }
-            T::Str(s) => {
+            Token::Str(s) => {
                 self.next()?;
-                E::Str(s)
+                Expr::Str(s)
             }
-            T::Regex(b, f) => {
+            Token::Regex(b, f) => {
                 self.next()?;
-                E::Regex(b, f)
+                Expr::Regex(b, f)
             }
-            T::Tpl(..) => {
+            Token::Tpl(..) => {
                 let (t, v) = self.tpl_rest()?;
-                E::Tpl(t, v)
+                Expr::Tpl(t, v)
             }
-            T::P("(") => {
+            Token::P("(") => {
                 self.next()?;
                 let x = if self.is("...") { self.spread()? } else { self.expr(true)? };
                 if !self.is(")") {
                     return self.fail("missing ) in parenthetical");
                 }
                 self.next()?;
-                E::Paren(Box::new(x))
+                Expr::Paren(Box::new(x))
             }
-            T::P("[") => {
-                self.next()?;
-                let mut v = vec![];
-                while !self.is("]") {
-                    if self.eat(",")? {
-                        v.push(None);
-                        continue;
-                    }
-                    v.push(Some(if self.is("...") { self.spread()? } else { self.assign(true)? }));
-                    if !self.is("]") {
-                        self.want(",", "missing ] after element list")?;
-                    }
-                }
-                self.next()?;
-                E::Arr(v)
-            }
-            T::P("{") => E::Obj(self.object()?),
-            T::P("/" | "/=") => {
+            Token::P("[") => self.array()?,
+            Token::P("{") => Expr::Obj(self.object()?),
+            Token::P("/" | "/=") => {
                 self.i = pos as usize;
                 self.t = self.regex()?;
                 return self.primary();
             }
-            T::Private(n) => {
+            Token::Private(n) => {
                 self.next()?;
                 if !self.is_word("in") {
                     return self.fail("illegal character U+0023");
                 }
-                E::Str(Text::new(self.text(n)))
+                Expr::Str(Text::new(self.text(n)))
             }
-            T::Id(n, plain) => {
-                let word = self.names[n as usize].clone();
-                match &word[..] {
-                    "function" => return self.fn_expr(pos, false),
-                    "async" if plain && self.is_async_fn() => {
-                        self.next()?;
-                        return self.fn_expr(pos, true);
-                    }
-                    "class" => {
-                        let c = self.class()?;
-                        return Ok(Node { pos, e: E::Class(Box::new(c)) });
-                    }
-                    "this" => {
-                        self.next()?;
-                        E::This
-                    }
-                    "super" => {
-                        self.next()?;
-                        if !(self.is("(") || self.is(".") || self.is("[")) {
-                            return self.fail("unexpected token: keyword 'super'");
-                        }
-                        E::Super
-                    }
-                    "null" => {
-                        self.next()?;
-                        E::Null
-                    }
-                    "true" | "false" => {
-                        self.next()?;
-                        E::Bool(&word[..] == "true")
-                    }
-                    w if RESERVED.contains(&w) => return self.fail(format!("expected expression, got {}", self.show())),
-                    _ => {
-                        self.next()?;
-                        self.used(n);
-                        E::Name(n)
-                    }
-                }
-            }
+            Token::Id(n, plain) => return self.word(pos, n, plain),
             _ => return self.fail(format!("expected expression, got {}", self.show())),
+        };
+        Ok(Node { pos, e })
+    }
+    fn array(&mut self) -> R<Expr> {
+        self.next()?;
+        let mut v = vec![];
+        while !self.is("]") {
+            if self.eat(",")? {
+                v.push(None);
+                continue;
+            }
+            v.push(Some(if self.is("...") { self.spread()? } else { self.assign(true)? }));
+            if !self.is("]") {
+                self.want(",", "missing ] after element list")?;
+            }
+        }
+        self.next()?;
+        Ok(Expr::Arr(v))
+    }
+    /// A name, or a word that starts or is an expression. `plain`: it is written without escapes.
+    fn word(&mut self, pos: u32, n: Name, plain: bool) -> R<Node> {
+        let word = self.names[n as usize].clone();
+        let e = match &word[..] {
+            "function" => return self.fn_expr(pos, false),
+            "async" if plain && self.is_async_fn() => {
+                self.next()?;
+                return self.fn_expr(pos, true);
+            }
+            "class" => {
+                let c = self.class()?;
+                return Ok(Node { pos, e: Expr::Class(Box::new(c)) });
+            }
+            "this" => {
+                self.next()?;
+                Expr::This
+            }
+            "super" => {
+                self.next()?;
+                if !(self.is("(") || self.is(".") || self.is("[")) {
+                    return self.fail("unexpected token: keyword 'super'");
+                }
+                Expr::Super
+            }
+            "null" => {
+                self.next()?;
+                Expr::Null
+            }
+            "true" | "false" => {
+                self.next()?;
+                Expr::Bool(&word[..] == "true")
+            }
+            w if RESERVED.contains(&w) => return self.fail(format!("expected expression, got {}", self.show())),
+            _ => {
+                self.next()?;
+                self.used(n);
+                Expr::Name(n)
+            }
         };
         Ok(Node { pos, e })
     }
     fn fn_expr(&mut self, pos: u32, is_async: bool) -> R<Node> {
         self.next()?;
         let gener = self.eat("*")?;
-        let name = if self.is("(") || !matches!(self.t, T::Id(..)) { None } else { Some(self.binding()?) };
+        let name = if self.is("(") || !matches!(self.t, Token::Id(..)) { None } else { Some(self.binding()?) };
         let f = self.function(Fun { name, gener, is_async, ..Default::default() }, pos)?;
-        Ok(Node { pos, e: E::Func(f) })
+        Ok(Node { pos, e: Expr::Func(f) })
     }
 }
