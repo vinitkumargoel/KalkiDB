@@ -158,9 +158,16 @@ There is no ARM image, because none of our tests have run on ARM.
 3. Set `version` in `Cargo.toml`, run `cargo build` so that `Cargo.lock` follows, and merge all that into `main`.
 4. Tag the commit: `git tag v0.1.2 && git push origin v0.1.2`.
 
-GitHub then [builds, tests and publishes](../.github/workflows/image.yml) the image. It publishes nothing if a test fails. To build and test one yourself:
+Nothing builds or publishes the image by itself, so build and test it on that commit:
 
 ```bash
 docker build -t kalkidb:test .
 python3 tests/image.py kalkidb:test      # needs pip install pymongo; as root, because it gives a file to user 65532
+```
+
+If the test passes, publish it. This needs `docker login ghcr.io` with a token that has `write:packages`:
+
+```bash
+docker buildx build --push --provenance=true --sbom=true \
+  -t ghcr.io/vinitkumargoel/kalkidb:0.1.2 -t ghcr.io/vinitkumargoel/kalkidb:0.1 -t ghcr.io/vinitkumargoel/kalkidb:latest .
 ```

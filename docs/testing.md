@@ -84,8 +84,8 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 
 ## Checks on every change
 
-GitHub runs [these](../.github/workflows/checks.yml) for each pull request and each change to `main`: `cargo test --workspace`, `tests/bugs/run.py`, `tests/sweep.py`,
-`tests/disk.py` with `fail` and `damage`, a minute of `tests/crash.py`, `tests/upgrade.py --kept`, and the tests of the Node.js and Python packages against a debug build of the library. Changes to the Docker image are also [built and tested](../.github/workflows/image.yml) with `tests/image.py`. The other tests need MongoDB, hours, root or a machine of their own, so run those that fit your change yourself.
+Nothing runs by itself on GitHub, so run these yourself before you merge a change: `cargo test --workspace`, `tests/bugs/run.py`, `tests/sweep.py`,
+`tests/disk.py` with `fail` and `damage`, a minute of `tests/crash.py`, `tests/upgrade.py --kept`, and the tests of the Node.js and Python packages against a debug build of the library. If you change the Docker image, also build it and test it with `tests/image.py` ([how](docker.md#make-a-new-version)). The other tests need MongoDB, hours, root or a machine of their own, so run those that fit your change.
 
 To run the sweep, which takes about five minutes on four cores:
 
