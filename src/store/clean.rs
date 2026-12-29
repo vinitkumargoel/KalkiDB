@@ -316,7 +316,7 @@ impl Db {
                     // the copy has its small changes in it
                     d.unpatch(&self.log, r.rid, off, false);
                 } else if patch {
-                    let to = self.log.keep_patch(coll, r.rid, r.data)?;
+                    let to = self.log.keep_patch(coll, r.rid, r.patch())?;
                     d.patched.insert(r.rid, to);
                     self.log.dead(off);
                 } else if r.kind == DEL && !oldest && d.ids.off(r.rid).is_none() && !c.drop.load(Acquire) && marked.insert((coll, r.rid)) {

@@ -15,7 +15,7 @@ use crate::ids::Ids;
 use crate::index::*;
 use crate::spec::Kind;
 use crate::lock::{Lock, Reading, Writing};
-use crate::log::{DEL, Edit, LEAST, LOCAL, Log, NOTE, PATCH, PUT, Patched, Place, RESTORE, rec_size, splice};
+use crate::log::{DEL, Edit, LEAST, LOCAL, Log, NOTE, PATCH, PUT, Patched, Place, RESTORE, Rec, Tells, rec_size, splice};
 use crate::mvcc::{Extra, HISTORY_READ, WAIT, id_key_of, kept_before, only_id, unique_key};
 use crate::oplog;
 use crate::rebuild;
@@ -475,8 +475,9 @@ struct Was {
     coll: u32,
     rid: u32,
     until: u64,
-    old: u64,
-    new: u64,
+    /// Each with its patch, if there is one.
+    old: (u64, u64),
+    new: (u64, u64),
 }
 /// What was replaced since the oldest snapshot that is to be readable after a start.
 #[derive(Default)]
@@ -719,22 +720,31 @@ impl Db {
         let mut history = History { from: kept.iter().map(|k| k.1).min().unwrap_or(u64::MAX), ..Default::default() };
         let mut replay = |seen: &mut HashMap<u32, (Ids, u64, Sizes)>, log: &Log, off: u64, r: &crate::log::Rec| {
             let (ids, bytes, sizes) = seen.entry(r.coll).or_default();
+            let mut note = |old, new| {
+                if let Some(s) = r.stamp().filter(|_| history.from != u64::MAX) {
+                    history.add(Was { coll: r.coll, rid: r.rid, until: s.ts, old, new }, r.part);
+                }
+            };
             if r.kind == PATCH {
-                // (its document may be cleaned away already, when a newer version follows)
-                if ids.off(r.rid).is_some() {
+                // (its document may be cleaned away already, when a newer version follows, or may have had the change when it was copied)
+                if let Some(at) = ids.off(r.rid).filter(|_| !r.patch().is_empty()) {
                     log.info(off).live.fetch_add(r.size as u32, Relaxed);
-                    if let Some(old) = patches.entry(r.coll).or_default().insert(r.rid, off) {
+                    let old = patches.entry(r.coll).or_default().insert(r.rid, off);
+                    if let Some(old) = old {
                         log.dead(old);
                     }
-                    ids.recover(r.rid, ids.off(r.rid)); // it has changed
+                    ids.recover(r.rid, Some(at)); // it has changed
+                    note((at, old.unwrap_or(0)), (at, off));
                 }
                 return;
             }
+            let mut patch = 0;
             if !patches.is_empty()
                 && matches!(r.kind, PUT | DEL)
                 && let Some(old) = patches.get_mut(&r.coll).and_then(|p| p.remove(&r.rid))
             {
                 log.dead(old);
+                patch = old;
             }
             let at = match r.kind {
                 PUT => {
@@ -759,9 +769,7 @@ impl Db {
                 *bytes -= len as u64;
                 log.dead_by(old, size);
             }
-            if let Some(s) = r.stamp().filter(|_| history.from != u64::MAX) {
-                history.add(Was { coll: r.coll, rid: r.rid, until: s.ts, old: old.unwrap_or(0), new: at.unwrap_or(0) }, r.part);
-            }
+            note((old.unwrap_or(0), patch), (at.unwrap_or(0), 0));
         };
         let (saved, mut points) = crate::saved::find(Path::new(dir))?;
         // the newest end of a collection or its name
@@ -785,7 +793,14 @@ impl Db {
             },
             |r| lost.add(r),
         )?;
-        for (kind, coll, rid, data) in lost.finish(&stored)? {
+        let there = |coll, rid| seen.get(&coll).and_then(|(ids, ..)| ids.off(rid));
+        for (kind, coll, rid, data) in lost.finish(&stored, &log, &there)? {
+            if kind == PATCH {
+                let off = log.keep_patch(coll, rid, &data).map_err(|e| io::Error::other(e.msg))?;
+                log.info(off).live.fetch_sub(log.rec(off).size as u32, Relaxed);
+                replay(&mut seen, &log, off, &log.rec(off));
+                continue;
+            }
             let p = log.put(kind, coll, rid, &data).map_err(|e| io::Error::other(e.msg))?;
             log.info(p.off).live.fetch_sub(if kind == PUT { log.rec(p.off).size as u32 } else { 0 }, Relaxed); // replay counts it
             log.info(p.off).tomb.fetch_sub(if kind == DEL { log.rec(p.off).size as u32 } else { 0 }, Relaxed);
@@ -806,14 +821,25 @@ impl Db {
             (d.ids, d.bytes, _) = seen.remove(&id).unwrap_or_default();
             d.patched = patches.remove(&id).unwrap_or_default();
             let (mut grown, mut docs) = (0, HashMap::new());
-            for (rid, p) in &d.patched {
-                let Some(more) = log.patch_again(d.ids.off(*rid).unwrap(), *p)? else {
+            for (rid, p) in d.patched.iter().map(|x| (*x.0, *x.1)).collect::<Vec<_>>() {
+                let off = d.ids.off(rid).unwrap();
+                let Some(more) = log.patch_again(off, p)? else {
                     return Err(io::Error::other(format!("a change to a document of {ns} does not fit the document. {RESTORE}")));
                 };
                 if let Some(doc) = more {
-                    grown += doc.len() as i64 - log.rec(d.ids.off(*rid).unwrap()).data.len() as i64;
+                    grown += doc.len() as i64 - log.rec(off).data.len() as i64;
+                    // there may be less memory than on the machine that wrote it
+                    if !log.has_room(doc.len())
+                        && let Ok(to) = log.keep(PUT, id, rid, &doc)
+                    {
+                        d.ids.moved(rid, to);
+                        d.patched.remove(&rid);
+                        log.dead(off);
+                        log.dead(p);
+                        continue;
+                    }
                     log.holds_more(doc.capacity() as i64);
-                    docs.insert(*rid, doc);
+                    docs.insert(rid, doc);
                 }
             }
             (d.bytes, d.grown) = (d.bytes.wrapping_add_signed(grown), docs);
@@ -1265,19 +1291,58 @@ struct Lost {
     dir: PathBuf,
     own: Vec<(u32, u32, u32, Vec<u8>)>,
     files: HashMap<u32, Vec<u8>>,
+    /// Large documents that go, by collection and record. A later patch may belong to one.
+    whole: HashMap<(u32, u32), Vec<u8>>,
+    /// The latest patches that go. Those in the list were followed by a newer version, and belong to documents that stay.
+    patches: HashMap<(u32, u32), Vec<u8>>,
+    older: Vec<((u32, u32), Vec<u8>)>,
 }
 impl Lost {
     fn new(dir: &str) -> Lost {
-        Lost { dir: Path::new(dir).join("rollback"), own: vec![], files: HashMap::new() }
+        Lost { dir: Path::new(dir).join("rollback"), own: vec![], files: HashMap::new(), whole: HashMap::new(), patches: HashMap::new(), older: vec![] }
     }
-    fn add(&mut self, r: &crate::log::Rec) {
+    fn add(&mut self, r: &Rec) {
         if r.coll & LOCAL != 0 && r.kind != NOTE {
-            self.own.push((r.kind, r.coll, r.rid, r.data.to_vec()));
-        } else if r.kind == PUT && r.stamp().is_some() {
-            self.files.entry(r.coll).or_default().extend_from_slice(r.data);
+            return self.own.push((r.kind, r.coll, r.rid, r.data.to_vec()));
+        }
+        let key = (r.coll, r.rid);
+        match r.kind {
+            PUT => {
+                self.over(key);
+                if r.stamp().is_some() {
+                    self.files.entry(r.coll).or_default().extend_from_slice(r.data);
+                }
+                if r.data.len() >= LEAST {
+                    self.whole.insert(key, r.data.to_vec());
+                } else {
+                    self.whole.remove(&key);
+                }
+            }
+            PATCH if !r.tail.is_empty() && !r.patch().is_empty() => _ = self.patches.insert(key, r.patch().to_vec()),
+            DEL => {
+                self.over(key);
+                self.whole.remove(&key);
+            }
+            _ => {}
         }
     }
-    fn finish(self, s: &Stored) -> io::Result<Vec<(u32, u32, u32, Vec<u8>)>> {
+    /// The document that a patch has made goes to the others. Each patch says all that those before it do, so the last one is enough.
+    fn over(&mut self, key: (u32, u32)) {
+        let Some(p) = self.patches.remove(&key) else { return };
+        match self.whole.get(&key).and_then(|w| crate::log::over_any(&p, w)) {
+            Some(d) => self.files.entry(key.0).or_default().extend_from_slice(&d),
+            None => self.older.push((key, p)),
+        }
+    }
+    fn finish(mut self, s: &Stored, log: &Log, off: &dyn Fn(u32, u32) -> Option<u64>) -> io::Result<Vec<(u32, u32, u32, Vec<u8>)>> {
+        for key in self.patches.keys().copied().collect::<Vec<_>>() {
+            self.over(key);
+        }
+        for (key, p) in self.older {
+            if let Some(d) = off(key.0, key.1).and_then(|o| log.patched_by(o, &p)) {
+                self.files.entry(key.0).or_default().extend_from_slice(&d);
+            }
+        }
         for (id, docs) in self.files {
             let uuid = s.colls.get(&id).and_then(|e| Some(crate::hash::hex(get(e, b"uuid")?.v.get(5..21)?)));
             let dir = self.dir.join(uuid.unwrap_or(format!("collection-{id}")));

@@ -10,7 +10,7 @@ use crate::exec::now_ms;
 use crate::store::{Coll, Data, write_whole};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// A transaction has claimed the document or key: wait for its end and try again.
@@ -25,10 +25,16 @@ const STEP: usize = 4096;
 /// What remembering one version of a document takes, besides its claims and keys.
 const PER_VERSION: usize = 120;
 
+/// So many bytes of versions that were put together from patches may stay for others who read them.
+const MADE: usize = 16 << 20;
+
 /// A version that was current until some optime: its place in the log, or 0 when there was no document.
 struct Old {
     until: u64,
     off: u64,
+    /// The patch that belongs to it, if it was not changed in its place, and the document that they make once someone has asked for it.
+    patch: u64,
+    made: OnceLock<Box<[u8]>>,
 }
 #[derive(Default)]
 pub struct Extra {
@@ -44,6 +50,8 @@ pub struct Extra {
     /// Which transaction has claimed what.
     pub claims: HashMap<u32, u64>,
     pub keys: HashMap<Vec<u8>, (u64, bool)>,
+    /// Records with versions that were put together from a patch, and how many bytes these take.
+    made: Mutex<(Vec<u32>, usize)>,
 }
 enum What {
     Version(u32),
@@ -51,9 +59,10 @@ enum What {
     Freed(Vec<u8>, u64),
 }
 impl Extra {
-    /// Remembers what was at rid until ts. `moved`: is there an index that may no longer lead to it? When in doubt, there is.
-    pub fn replaced(&mut self, rid: u32, ts: u64, off: u64, moved: bool) {
-        self.past.entry(rid).or_default().push_back(Old { until: ts, off });
+    /// Remembers what was at rid until ts, by its place and that of its patch. `moved`: is there an index that may no longer lead to it?
+    /// When in doubt, there is.
+    pub fn replaced(&mut self, rid: u32, ts: u64, (off, patch): (u64, u64), moved: bool) {
+        self.past.entry(rid).or_default().push_back(Old { until: ts, off, patch, made: OnceLock::new() });
         if moved {
             let last = self.moved.entry(rid).or_default();
             *last = ts.max(*last);
@@ -81,6 +90,7 @@ impl Extra {
     /// Forgets versions replaced at or before `oldest`, but only some at a time, for everyone else waits. True when nothing
     /// is left.
     pub fn trim(&mut self, oldest: u64) -> bool {
+        self.unmake();
         for _ in 0..STEP {
             let Some((_, what)) = self.order.pop_front_if(|x| x.0 <= oldest) else { break };
             match what {
@@ -114,6 +124,15 @@ impl Extra {
         }
         self.order.is_empty() && self.claims.is_empty() && self.keys.is_empty()
     }
+    /// Lets go of the versions that were put together, if they take much. Whoever needs one again puts it together again.
+    pub fn unmake(&mut self) {
+        let made = self.made.get_mut().unwrap();
+        if made.1 > MADE {
+            for rid in std::mem::take(made).0 {
+                self.past.get_mut(&rid).iter_mut().for_each(|v| v.iter_mut().for_each(|o| _ = o.made.take()));
+            }
+        }
+    }
     /// Would trim() find something to forget?
     pub fn stale(&self, oldest: u64) -> bool {
         self.order.front().is_some_and(|x| x.0 <= oldest)
@@ -126,7 +145,7 @@ impl Extra {
         self.past.get(&rid).and_then(|v| v.back()).is_some_and(|o| o.until > ts)
     }
     pub fn mem(&self) -> usize {
-        self.order.len() * PER_VERSION + (self.claims.len() + self.moved.len()) * 24 + self.keys.keys().map(|k| k.len() + 48).sum::<usize>()
+        self.order.len() * PER_VERSION + (self.claims.len() + self.moved.len()) * 24 + self.keys.keys().map(|k| k.len() + 48).sum::<usize>() + self.made.lock().unwrap().1
     }
 }
 /// How claims name a key of a unique index.
@@ -353,7 +372,16 @@ impl<'a> Seen<'a> {
             return own.as_deref();
         }
         if let Some(old) = self.d.extra.as_ref().and_then(|x| x.past.get(&rid)).and_then(|v| v.iter().find(|o| o.until > self.ts)) {
-            return (old.off != 0).then(|| self.log.rec(old.off).data);
+            return (old.off != 0).then(|| match old.patch {
+                0 => self.log.rec(old.off).data,
+                p => old.made.get_or_init(|| {
+                    let d = self.log.version(old.off, p).into_owned().into_boxed_slice();
+                    let mut made = self.d.extra.as_ref().unwrap().made.lock().unwrap();
+                    made.0.push(rid);
+                    made.1 += d.len();
+                    d
+                }),
+            });
         }
         self.d.doc(self.log, rid)
     }
@@ -586,7 +614,7 @@ mod tests {
         let n = STEP as u64 * 3;
         let mut x = Extra::default();
         for ts in 1..=n {
-            x.replaced(if ts % 8 == 0 { 2 } else { 1 }, ts, ts * 10, false);
+            x.replaced(if ts % 8 == 0 { 2 } else { 1 }, ts, (ts * 10, 0), false);
         }
         // a snapshot at `open` stays, so what was replaced later must stay readable after every step
         let open = n - 100;
@@ -608,7 +636,7 @@ mod tests {
         let mut x = Extra::default();
         // one moves now and then, one early, one never
         for ts in 1..=30 {
-            x.replaced(ts as u32 % 3, ts, ts, ts % 6 == 0 || ts == 4);
+            x.replaced(ts as u32 % 3, ts, (ts, 0), ts % 6 == 0 || ts == 4);
         }
         for open in 0..30 {
             assert!(!x.trim(open));
@@ -622,7 +650,7 @@ mod tests {
         let mut x = Extra::default();
         // the same _id comes and goes, in two records by turns
         for ts in 1..=10 {
-            x.replaced(ts as u32 % 2, ts, ts, true);
+            x.replaced(ts as u32 % 2, ts, (ts, 0), true);
             x.removed(7, ts as u32 % 2, ts);
             x.freed(vec![7], ts);
         }

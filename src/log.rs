@@ -56,7 +56,7 @@ mod salvage;
 mod shrink;
 pub mod splice;
 pub use packed::{held, let_go};
-pub use patch::{LEAST, Patched};
+pub use patch::{LEAST, Patched, Tells, over_any};
 pub use splice::Edit;
 use patch::{PATCHED, Patches};
 use packed::{PACKED, Packs};
@@ -134,6 +134,14 @@ impl<'a> Rec<'a> {
     /// The optional parts of the trailer, in the order of their flags.
     pub fn extras(&self) -> &'a [u8] {
         &self.tail[..self.tail.len().saturating_sub(STAMP)]
+    }
+    /// The document, or {_id: ...} if the record tells only what is new in it.
+    pub fn doc(&self) -> &'a [u8] {
+        if self.kind == PATCH && !self.tail.is_empty() { splice::id_of(self.data) } else { self.data }
+    }
+    /// The patch in a record of that kind. One that is replicated tells more than that. Empty: whoever wrote it down had the change already.
+    pub fn patch(&self) -> &'a [u8] {
+        if self.tail.is_empty() { self.data } else { &self.data[splice::without_patch(self.data).len()..] }
     }
 }
 /// When and by whom a record was written, and what else its trailer holds (see oplog.rs).
@@ -422,6 +430,8 @@ pub struct Log {
     second: AtomicU32,
     /// Records get trailers: this server belongs to a replica set, or is about to.
     repl: AtomicBool,
+    /// All other members know records that tell only what is new in a document.
+    small: AtomicBool,
     /// The newest optime given out, and the newest one that is on disk.
     pub ts: AtomicU64,
     pub safe_ts: AtomicU64,
@@ -605,6 +615,7 @@ impl Log {
             cold: AtomicU32::new(0),
             second: AtomicU32::new(1),
             repl: AtomicBool::new(false),
+            small: AtomicBool::new(false),
             ts: AtomicU64::new(0),
             safe_ts: AtomicU64::new(0),
             snaps: Mutex::default(),
@@ -905,14 +916,19 @@ impl Log {
         }
         Ok(out)
     }
-    fn copy_to(&self, t: &mut Tail, r: &Rec, inside: bool) -> Res<Place> {
-        let Some(stamp) = r.stamp() else { return err(1, "a record from another member has no optime") };
+    /// May a record of another member with this stamp come next?
+    fn follows(&self, t: &Tail, s: &Stamp, inside: bool) -> Res<()> {
         if t.writing.is_some() {
             return err(crate::err::NOT_PRIMARY, "this member writes its own records now");
         }
-        if stamp.ts < t.last.ts || stamp.ts == t.last.ts && !inside {
+        if s.ts < t.last.ts || s.ts == t.last.ts && !inside {
             return err(1, "a record from another member is older than what is here");
         }
+        Ok(())
+    }
+    fn copy_to(&self, t: &mut Tail, r: &Rec, inside: bool) -> Res<Place> {
+        let Some(stamp) = r.stamp() else { return err(1, "a record from another member has no optime") };
+        self.follows(t, &stamp, inside)?;
         let new = New { kind: r.kind | if r.part { PART } else { 0 }, coll: r.coll, rid: r.rid, data: r.data, op: Some((r.extras(), stamp)) };
         let sum = new.sum();
         t.group = inside;
@@ -1004,6 +1020,13 @@ impl Log {
     }
     pub fn replicated(&self) -> bool {
         self.repl.load(Relaxed)
+    }
+    /// May records tell only what is new in a document? Members of older versions would not understand them.
+    pub fn small(&self) -> bool {
+        self.small.load(Relaxed)
+    }
+    pub fn allow_small(&self, yes: bool) {
+        self.small.store(yes, Relaxed);
     }
     /// Lets this member write in a term, or ends that. Once this returns, no write of the old kind is under way.
     pub fn allow(&self, term: Option<u32>) {

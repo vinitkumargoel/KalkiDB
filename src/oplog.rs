@@ -170,6 +170,10 @@ fn about(c: &Coll, name: &str, old: Option<Vec<u8>>, rest: impl FnOnce(&mut Vec<
 pub fn commands() -> Vec<Command> {
     NOW.with_borrow_mut(|n| std::mem::take(&mut n.commands))
 }
+/// Does what will be said of the next change leave open how the whole document is before or after it? Then the record need not have it.
+pub fn brief() -> bool {
+    NOW.with_borrow(|n| n.update && !n.whole && !n.hidden && !n.images && !n.diff.is_empty() && n.before.is_empty() && n.key.is_empty())
+}
 /// Hands the flags and optional parts for a record of this kind to f.
 pub fn noted<T>(kind: u32, f: impl FnOnce(u32, &[u8]) -> T) -> T {
     NOW.with_borrow(|n| {
@@ -479,9 +483,9 @@ pub fn notice(msg: &str) -> Vec<u8> {
 pub fn noop(d: &[u8]) -> Vec<u8> {
     doc(|o| o.doc("n", d))
 }
-/// The document in the record of a retryable write, which may have come from another shard.
+/// The document in the record of a retryable write, or {_id: ...} if it tells only what is new in it. It may have come from another shard.
 pub fn kept<'a>(r: &Rec<'a>) -> &'a [u8] {
-    if r.kind == NOTE { opt_doc(r.data, "d") } else { r.data }
+    if r.kind == NOTE { opt_doc(r.data, "d") } else { r.doc() }
 }
 pub fn indexed(c: &Coll, def: &[u8]) {
     about(c, "createIndexes", None, |o| {

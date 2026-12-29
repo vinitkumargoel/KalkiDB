@@ -545,7 +545,9 @@ pub fn records(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             let p = oplog::parts(s.flags, r.extras());
             let here = if r.kind == crate::log::NOTE { get(r.data, b"u").is_some_and(|u| u.v[5..] == c.uuid) } else { r.coll == c.id };
             let d = oplog::kept(r);
-            if here && ([Some(d).filter(|_| s.flags as u8 != oplog::DELETE), p.key, p.before].into_iter().flatten().any(ours) || p.key.is_none() && s.flags as u8 == oplog::DELETE) {
+            // a record that tells only what is new in a document does not say whose it is, and it does no harm to have too many
+            let unsure = r.kind == crate::log::PATCH;
+            if here && (unsure || [Some(d).filter(|_| s.flags as u8 != oplog::DELETE), p.key, p.before].into_iter().flatten().any(ours) || p.key.is_none() && s.flags as u8 == oplog::DELETE) {
                 let x = o.begin_el(DOC, &idx(n));
                 n += 1;
                 o.bin("s", 0, part);

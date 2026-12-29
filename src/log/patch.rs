@@ -208,13 +208,29 @@ fn merged(sum: u32, len: usize, doc: &[u8], was: Option<&Patch>, edits: &[Edit])
     o
 }
 
+/// The document that a patch makes of what is taken for its base. None: it has another length.
+pub fn over_any(patch: &[u8], base: &[u8]) -> Option<Vec<u8>> {
+    let p = Patch::read(patch)?;
+    p.over(base, p.sum)
+}
+
 /// Where a patch is, and the document that it belongs to.
 #[derive(Clone, Copy)]
 pub enum Patched {
     /// The document has been changed in its place.
-    Here(u64),
+    Here(Place),
     /// Whoever asked has to keep the new document, and then to let go of the earlier patch.
-    Elsewhere(u64),
+    Elsewhere(Place),
+}
+/// Who else is to hear of a change.
+#[derive(Clone, Copy)]
+pub enum Tells<'a, 'b> {
+    /// Nobody: this is no replica set.
+    None,
+    /// The other members, for whom the record gets this trailer: flags and optional parts.
+    Others(u32, &'a [u8]),
+    /// This is the record of another member, which is to be here as it was there.
+    Copy(&'a Rec<'b>),
 }
 
 impl Log {
@@ -225,21 +241,61 @@ impl Log {
         }
         let was = match was {
             None => None,
-            Some(p) => Some(Patch::read(self.rec(p).data)?),
+            Some(p) => Some(Patch::read(self.rec(p).patch())?),
         };
         let new = merged(self.sum(off), self.rec(off).data.len(), now, was.as_ref(), edits);
         // Each patch repeats those before it. A document gets written whole once that costs as much as it saves.
         let (n, one, len) = (new.len() as u64, edits.iter().map(|e| 12 + e.new.len() as u64).sum::<u64>(), now.len() as u64);
         (n * 4 <= len && (was.is_none() || n * n <= 2 * one * len)).then_some(new)
     }
+    /// patch() where others hear of it. Records that have been written stay as they are there, for others read them without any
+    /// lock and snapshots need the older versions: so the new document is always kept elsewhere.
+    #[allow(clippy::too_many_arguments)]
+    fn patch_told(&self, coll: u32, rid: u32, off: u64, was: Option<u64>, now: &[u8], moved: bool, edits: &[Edit], tells: Tells) -> Res<Option<Patched>> {
+        if sys::DIRECT || !moved && (was.is_some() || !self.has_room(now.len())) {
+            return Ok(None);
+        }
+        let Some(new) = self.next_patch(off, was, now, edits) else { return Ok(None) };
+        let place = match tells {
+            Tells::Copy(r) => self.copy_patch(r, &new)?,
+            Tells::Others(flags, extras) => {
+                let id = crate::bson::get(now, b"_id").map(|e| crate::mvcc::only_id(&e)).unwrap_or_default();
+                let data = splice::told(&id, now, edits, &new);
+                let mut new = New { kind: PATCH, coll, rid, data: &data, op: Some((extras, Stamp { flags, ..NEVER })) };
+                let sum = new.sum();
+                let mut t = self.tail.lock().unwrap();
+                new.stamp(t.next(1)?);
+                let p = self.put_patch(&mut t, &new, sum)?;
+                crate::oplog::wrote(p.ts, flags);
+                p
+            }
+            Tells::None => unreachable!(),
+        };
+        Ok(Some(Patched::Elsewhere(place)))
+    }
+    /// copy() for a record that tells only what is new in a document, with a patch that fits what this member has.
+    pub fn copy_patch(&self, r: &Rec, patch: &[u8]) -> Res<Place> {
+        let (data, Some(stamp)) = (splice::with_patch(r.data, patch), r.stamp()) else { return err(1, "a record from another member has no optime") };
+        let new = New { kind: PATCH, coll: r.coll, rid: r.rid, data: &data, op: Some((r.extras(), stamp)) };
+        let sum = new.sum();
+        let mut t = self.tail.lock().unwrap();
+        self.follows(&t, &stamp, false)?;
+        t.group = false;
+        let p = self.put_patch(&mut t, &new, sum)?;
+        t.clock = t.clock.max(stamp.ts);
+        Ok(p)
+    }
     /// Makes edits to the document at `off`, whose latest patch is at `was`, and which is `now` so far: elsewhere than in the log if
     /// `moved`. The edits are in order and apart, and the document's collection is locked. None: nothing was done, and the document has to be
     /// written whole.
     #[allow(clippy::too_many_arguments)]
-    pub fn patch(&self, coll: u32, rid: u32, off: u64, was: Option<u64>, now: &[u8], moved: bool, edits: &[Edit]) -> Res<Option<Patched>> {
+    pub fn patch(&self, coll: u32, rid: u32, off: u64, was: Option<u64>, now: &[u8], moved: bool, edits: &[Edit], tells: Tells) -> Res<Option<Patched>> {
+        if !matches!(tells, Tells::None) {
+            return self.patch_told(coll, rid, off, was, now, moved, edits, tells);
+        }
         let (slot, doc) = ((off / SEG) as usize, off % SEG + RHDR as u64);
         let base = self.rec(off);
-        if sys::DIRECT || !base.tail.is_empty() {
+        if sys::DIRECT || !moved && !base.tail.is_empty() {
             return Ok(None);
         }
         let Some(new) = self.next_patch(off, was, now, edits) else { return Ok(None) };
@@ -248,10 +304,11 @@ impl Log {
             if !moved && !self.has_room(now.len()) {
                 return Ok(None);
             }
-            let at = self.put_patch(&mut self.tail.lock().unwrap(), &New { kind: PATCH, coll, rid, data: &new, op: None })?;
-            return Ok(Some(Patched::Elsewhere(at.off)));
+            let new = New { kind: PATCH, coll, rid, data: &new, op: None };
+            let sum = new.sum();
+            return self.put_patch(&mut self.tail.lock().unwrap(), &new, sum).map(|p| Some(Patched::Elsewhere(p)));
         }
-        let old = was.and_then(|p| Patch::read(self.rec(p).data));
+        let old = was.and_then(|p| Patch::read(self.rec(p).patch()));
         let (pages, had) = (this.pages(doc), old.as_ref().map(|p| p.pages(doc)).unwrap_or_default());
         let more = pages.difference(&had).count() as u64;
         if more > 0 && self.patches.used.load(Relaxed) + more > self.patches.most {
@@ -278,13 +335,14 @@ impl Log {
                 return Ok(None);
             }
         }
-        let at = self.put_patch(&mut t, &New { kind: PATCH, coll, rid, data: &new, op: None });
+        let rec = New { kind: PATCH, coll, rid, data: &new, op: None };
+        let at = self.put_patch(&mut t, &rec, rec.sum());
         drop(t);
         let own = slots.entry(slot).or_default();
         if !there {
             self.patches.some.fetch_add(1, Release);
         }
-        let at = at?.off;
+        let at = at?;
         self.patches.take_pages(own, pages.difference(&had));
         old.iter().for_each(|o| own.take(doc, o));
         own.put(doc, &this);
@@ -295,7 +353,7 @@ impl Log {
         Ok(Some(Patched::Here(at)))
     }
     /// Appends a patch, in a segment that may have some.
-    fn put_patch(&self, t: &mut Tail, new: &New) -> Res<Place> {
+    fn put_patch(&self, t: &mut Tail, new: &New, sum: u32) -> Res<Place> {
         if !t.patched {
             if self.tight() {
                 return Err(sys::disk_full().into());
@@ -303,14 +361,13 @@ impl Log {
             t.patching = true;
             self.roll(t)?;
         }
-        let sum = new.sum();
         t.patching = true; // should it begin another segment
         let at = self.append(t, new, sum, false);
         t.patching = true;
         at
     }
     /// Is there room in memory for one more document of this size that has changed its size?
-    fn has_room(&self, n: usize) -> bool {
+    pub fn has_room(&self, n: usize) -> bool {
         self.patches.held.load(Relaxed) + n as u64 <= self.patches.room
     }
     /// A collection keeps so many bytes more, or less, of documents that have changed their size.
@@ -332,9 +389,9 @@ impl Log {
     /// patch belongs to another one.
     pub fn patch_again(&self, off: u64, patch: u64) -> io::Result<Option<Option<Vec<u8>>>> {
         let (slot, base) = ((off / SEG) as usize, self.rec(off));
-        let this = Patch::read(self.rec(patch).data).filter(|p| (p.sum, p.len as usize) == (self.sum(off), base.data.len()));
+        let this = Patch::read(self.rec(patch).patch()).filter(|p| (p.sum, p.len as usize) == (self.sum(off), base.data.len()));
         let Some(this) = this else { return Ok(None) };
-        if !this.level() {
+        if !this.level() || self.replicated() {
             return Ok(Some(this.over(base.data, this.sum)));
         }
         let (packed, doc) = (self.packs.is_packed(slot), off % SEG + RHDR as u64);
@@ -358,7 +415,7 @@ impl Log {
         self.dead(patch);
         let slot = (off / SEG) as usize;
         let doc = off % SEG + RHDR as u64;
-        let Some(this) = Patch::read(self.rec(patch).data) else { return };
+        let Some(this) = Patch::read(self.rec(patch).patch()) else { return };
         let mut slots = self.patches.slots.lock().unwrap();
         let Some(own) = slots.get_mut(&slot) else { return };
         own.take(doc, &this);
@@ -384,7 +441,17 @@ impl Log {
     }
     /// The document at `off` with its latest patch, for a log that has not been opened for use. None: the patch belongs to another one.
     pub fn patched(&self, off: u64, patch: u64) -> Option<Vec<u8>> {
-        Patch::read(self.rec(patch).data)?.over(self.rec(off).data, self.sum(off))
+        self.patched_by(off, self.rec(patch).patch())
+    }
+    /// The same with the patch itself.
+    pub fn patched_by(&self, off: u64, patch: &[u8]) -> Option<Vec<u8>> {
+        Patch::read(patch)?.over(self.rec(off).data, self.sum(off))
+    }
+    /// A version of a document: what was at `off`, with a patch if that is not 0.
+    pub fn version(&self, off: u64, patch: u64) -> std::borrow::Cow<'_, [u8]> {
+        let new = (patch != 0).then(|| self.patched(off, patch));
+        debug_assert!(!matches!(new, Some(None)));
+        new.flatten().map_or(self.rec(off).data.into(), |d| d.into())
     }
     /// Do changed parts of documents take most of the memory they may have? `down`: do they still take half of it?
     pub fn full_of_patches(&self, down: bool) -> bool {

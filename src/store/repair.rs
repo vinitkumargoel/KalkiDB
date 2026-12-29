@@ -190,7 +190,7 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
         Found::Good(off, r) => {
             let at = match r.kind {
                 PATCH => {
-                    if seen.get(&r.coll).is_some_and(|i| i.off(r.rid).is_some()) {
+                    if !r.patch().is_empty() && seen.get(&r.coll).is_some_and(|i| i.off(r.rid).is_some()) {
                         patches.insert((r.coll, r.rid), off);
                     }
                     return;
