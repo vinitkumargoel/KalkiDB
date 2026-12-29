@@ -7,6 +7,7 @@ use crate::sharding::route::Route;
 use crate::storage::store::Db;
 use crate::types::bson::*;
 use std::collections::HashMap;
+use std::sync::atomic::AtomicI64;
 use std::sync::{Arc, OnceLock, RwLock};
 
 mod answer;
@@ -50,6 +51,8 @@ pub struct Mesh {
     /// What the config servers are changing.
     pub holds: crate::sharding::cluster::Holds,
     pub balancer: crate::sharding::balance::Balancer,
+    /// Which version of the users and roles this router has. 0: none yet.
+    pub rights: AtomicI64,
 }
 impl Mesh {
     /// `config`: where the config servers are.
@@ -57,7 +60,7 @@ impl Mesh {
         be(part);
         let common = Common::new(if part == Part::Router { Clock::Own(Default::default()) } else { Clock::Log(db.clone()) });
         let config = config.map(|at| Set::new("config", at, &common).map(Arc::new)).transpose()?;
-        Ok(Mesh { part, common, config: RwLock::new(config), sets: RwLock::default(), routes: RwLock::default(), shard: Default::default(), txns: Default::default(), holds: Default::default(), balancer: Default::default() })
+        Ok(Mesh { part, common, config: RwLock::new(config), sets: RwLock::default(), routes: RwLock::default(), shard: Default::default(), txns: Default::default(), holds: Default::default(), balancer: Default::default(), rights: Default::default() })
     }
     pub fn clock(&self) -> &Clock {
         &self.common.clock

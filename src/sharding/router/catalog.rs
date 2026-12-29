@@ -1,7 +1,8 @@
 //! Commands about collections, indexes and what is known of them.
 use crate::base::err::*;
 use crate::commands::cmd::{self, Kind};
-use crate::commands::{guard, rights};
+use crate::commands::rights;
+use crate::sharding::permit;
 use crate::language::query::M;
 use crate::sharding::route::{Route, Table};
 use crate::sharding::shard::put_majority;
@@ -29,7 +30,7 @@ impl<'a> R<'a, '_> {
         }
         let body = doc(|o| {
             copy(o, b, &["lsid", "txnNumber", "$readPreference"]);
-            guard::put_user(self.cx, o);
+            permit::put_user(self.cx, o);
             self.m.put_common(o, self.cx.db);
         });
         let set = self.m.config()?;
@@ -43,7 +44,7 @@ impl<'a> R<'a, '_> {
             }
         };
         if self.cx.srv.auth && !self.cx.command.is_clusters() {
-            guard::learn(self.cx.srv)?;
+            permit::learn(self.cx.srv)?;
         }
         // the router has seen what it changed
         if let Some(n) = self.cx.arg.as_str() {

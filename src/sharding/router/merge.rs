@@ -3,7 +3,7 @@ use crate::base::err::*;
 use crate::base::work;
 use crate::commands::follow::Step;
 use crate::commands::cmd::Server;
-use crate::commands::guard;
+use crate::sharding::permit;
 use crate::engine::exec::sort_key;
 use crate::language::expr::SortSpec;
 use crate::language::geo::Near;
@@ -109,7 +109,7 @@ pub fn chores(srv: &Server) {
         m.txns.expire();
         n += 1;
         if n % 10 == 0 {
-            guard::tend(srv);
+            permit::tend(srv);
         }
         for c in m.given_up() {
             work::begin(false, None, vec![]);

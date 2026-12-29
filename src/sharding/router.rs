@@ -4,7 +4,7 @@ use crate::base::cluster_part::{self, Part};
 use crate::base::err::*;
 use crate::commands::cmd::Cx;
 use crate::commands::table::{AtRouter, Command, Handler, Need, ROUTER, row};
-use crate::commands::guard;
+use crate::sharding::permit;
 use crate::sharding::across;
 use crate::types::bson::*;
 use std::time::Duration;
@@ -37,7 +37,7 @@ pub fn run(cx: &mut Cx, local: Handler, o: &mut Vec<u8>) -> Res<()> {
     if get(cx.body, b"autocommit").is_some() {
         cx.run.heavy()?;
     }
-    guard::check(cx)?;
+    permit::check(cx)?;
     cx.hears()?;
     across::enter(cx)?;
     let ends = cx.command.ends_txn();
@@ -133,7 +133,7 @@ pub const COMMANDS: &[Command] = &[
 ];
 fn is_router(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.i32("isdbgrid", 1);
-    o.str("hostname", &crate::commands::admin::host());
+    o.str("hostname", &crate::base::sys::host_name());
     Ok(())
 }
 fn netstat(_: &mut Cx, _: &mut Vec<u8>) -> Res<()> {

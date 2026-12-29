@@ -94,8 +94,6 @@ pipeline::out -> sharding::afar
 pipeline::stage -> commands::status
 
 ## commands
-commands::admin -> network::tls
-commands::admin -> sharding::router
 commands::analyze -> replication::repl
 commands::analyze -> sharding::afar
 commands::analyze -> sharding::cluster
@@ -119,9 +117,7 @@ commands::follow -> sharding::flow
 commands::follow -> sharding::router
 commands::mapreduce -> sharding::afar
 commands::mapreduce -> sharding::router
-commands::params -> network::tls
 commands::session -> sharding::router
-commands::status -> backups::archive
 
 ## network
 network::net -> replication::member
