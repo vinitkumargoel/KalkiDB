@@ -317,11 +317,11 @@ pub struct Keeper {
 }
 static KEEPER: OnceLock<Arc<Keeper>> = OnceLock::new();
 
-/// For serverStatus. None: the server was started without `--backupTo`.
-pub fn shown() -> Option<Vec<u8>> {
-    let k = KEEPER.get()?;
+/// For serverStatus.
+fn shown() -> Vec<u8> {
+    let Some(k) = KEEPER.get() else { return EMPTY.to_vec() };
     let s = k.status.lock().unwrap().clone();
-    Some(doc(|o| {
+    doc(|o| {
         o.str("to", &k.plan.to);
         o.str("state", if s.error.is_some() || s.no_full.is_some() { "failing" } else if s.waits.is_some() { "waiting" } else { "ok" });
         if let Some(m) = s.error.or(s.no_full).or(s.waits) {
@@ -340,7 +340,7 @@ pub fn shown() -> Option<Vec<u8>> {
         o.bool("encrypted", k.plan.key.is_some());
         o.i64("fullBackups", s.fulls as i64);
         o.i64("bytesSaved", s.sent as i64);
-    }))
+    })
 }
 /// Asks for a full backup. False: there is no archive.
 pub fn make_now() -> bool {
@@ -363,6 +363,7 @@ pub fn start(srv: &Arc<Server>, plan: Plan) -> io::Result<Threads> {
     }
     let k = Arc::new(Keeper { plan, status: Mutex::default(), at: Mutex::default(), ask: AtomicBool::new(false), last_full: AtomicI64::new(0), over: AtomicBool::new(false) });
     let _ = KEEPER.set(k.clone());
+    let _ = crate::commands::status::BACKUP.set(shown);
     if let Some(e) = first {
         k.status.lock().unwrap().error = Some(e.clone());
         k.failed(&e, &mut None);

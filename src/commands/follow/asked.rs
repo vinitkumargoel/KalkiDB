@@ -28,119 +28,119 @@ impl Asked {
             return err(6188500, "$changeStream must take a nested object but found a value of another type");
         }
         let s = spec.v;
-        let mut all = false;
-        let (mut full, mut before, mut expanded) = (Full::Default, Full::Default, false);
-        let mut from: Vec<(&str, Token)> = vec![];
-        let (mut system, mut raw, mut same) = (false, false, false);
-        let mut at = 0;
         let given = |k: &str| get(s, k.as_bytes()).is_some_and(|e| !e.is_nullish());
         if given("resumeAfter") && given("startAfter") {
             return err(50865, "Do not specify both 'resumeAfter' and 'startAfter' in a $changeStream stage");
         }
+        let mut a = Asked { all: false, full: Full::Default, same: false, before: Full::Default, expanded: false, system: false, raw: false, from: None, at: 0 };
+        let mut from: Vec<Token> = vec![];
+        let at_shard = !matches!(crate::base::cluster_part::part(), Part::None | Part::Router);
         for e in iter(s) {
             let key = String::from_utf8_lossy(e.key).into_owned();
             let wrong = |want: &str| err::<()>(TYPE, format!("BSON field '$changeStream.{key}' is the wrong type '{}', expected type '{want}'", type_name(e.t)));
             match e.key {
                 b"resumeAfter" | b"startAfter" | b"startAtOperationTime" | b"fullDocument" | b"fullDocumentBeforeChange" | b"version" | b"supportedEvents" if e.is_nullish() => {}
-                b"allChangesForCluster"
-                | b"showExpandedEvents"
-                | b"showMigrationEvents"
-                | b"allowToRunOnConfigDB"
-                | b"allowToRunOnSystemNS"
-                | b"showSystemEvents"
-                | b"showRawUpdateDescription"
-                | b"showCommitTimestamp"
-                | b"ignoreRemovedShards"
-                | b"matchCollectionUUIDForUpdateLookup" => {
-                    if e.t != BOOL {
-                        return err(TYPE, format!("Field '{key}' should be a boolean value, but found: {}", type_name(e.t)));
-                    }
-                    if crate::base::work::strict() && matches!(e.key, b"showExpandedEvents" | b"showSystemEvents" | b"showRawUpdateDescription") {
-                        return err(API_STRICT_ERROR, format!("The '{key}' parameter to $changeStream is not supported in API Version 1"));
-                    }
-                    match e.key {
-                        b"allChangesForCluster" => all = e.truthy(),
-                        b"showExpandedEvents" => expanded = e.truthy(),
-                        b"showSystemEvents" => system = e.truthy(),
-                        b"showRawUpdateDescription" => raw = e.truthy(),
-                        b"matchCollectionUUIDForUpdateLookup" => same = e.truthy(),
-                        b"showMigrationEvents" | b"showCommitTimestamp" | b"ignoreRemovedShards" => {} // there are none to tell of
-                        _ if e.truthy() => return err(COMMAND_NOT_SUPPORTED, format!("the $changeStream option '{key}' is not supported")),
-                        _ => {}
-                    }
-                }
-                b"fullDocument" | b"fullDocumentBeforeChange" => {
-                    let Some(v) = e.as_str() else { return wrong("string").map(|_| unreachable!()) };
-                    let f = match v {
-                        "default" | "off" if (v == "off") == (e.key != b"fullDocument") => Full::Default,
-                        "updateLookup" if e.key == b"fullDocument" => Full::Lookup,
-                        "whenAvailable" => Full::Available,
-                        "required" => Full::Required,
-                        _ => return bad(format!("Enumeration value '{v}' for field '$changeStream.{key}' is not a valid value.")),
-                    };
-                    if e.key == b"fullDocument" { full = f } else { before = f }
-                }
-                b"startAtOperationTime" => {
-                    if e.t != TS {
-                        wrong("timestamp")?;
-                    }
-                    from.push(("startAtOperationTime", Token::before(rd64(e.v))));
-                }
-                b"resumeAfter" | b"startAfter" => {
-                    if e.t != DOC {
-                        wrong("object")?;
-                    }
-                    let token = || iter(e.v).map(|e| format!("{}: {}", String::from_utf8_lossy(e.key), crate::types::show::json(&e))).collect::<Vec<_>>().join(", ");
-                    let Some(d) = get(e.v, b"_data") else { return err(40647, format!("Bad resume token: _data of missing or of wrong type. Expected string, got {{{}}}", token())) };
-                    let Some(d) = d.as_str() else { return err(40647, format!("Bad resume token: _data of missing or of wrong type. Expected string, got {{{}}}", token())) };
-                    if get(e.v, b"_typeBits").is_some_and(|b| b.t != BIN) {
-                        return err(40648, format!("Bad resume token: _typeBits of wrong type {{{}}}", token()));
-                    }
-                    if d.is_empty() {
-                        return err(40649, "invalid empty resume token");
-                    }
-                    if d.len() % 2 != 0 || !d.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        return err(PARSE, "resume token string was not a valid hex string");
-                    }
-                    let t = Token::given(d)?;
-                    if t.end && e.key == b"resumeAfter" {
-                        return err(BAD_TOKEN, "Attempting to resume a change stream using 'resumeAfter' is not allowed from an invalidate notification");
-                    }
-                    from.push((if e.key == b"startAfter" { "startAfter" } else { "resumeAfter" }, t));
-                }
-                b"version" => {
-                    let Some(v) = e.as_str() else { return wrong("string").map(|_| unreachable!()) };
-                    if !matches!(v, "v1" | "v2") {
-                        return bad(format!("Enumeration value '{v}' for field '$changeStream.{key}' is not a valid value."));
-                    }
-                }
-                b"supportedEvents" => {
-                    if e.t != ARRAY {
-                        wrong("array")?;
-                    }
-                }
-                b"_at" if !matches!(crate::base::cluster_part::part(), Part::None | Part::Router) => at = e.as_i64().unwrap_or(0) as u32,
-                b"_from" if !matches!(crate::base::cluster_part::part(), Part::None | Part::Router) => from.extend(e.as_str().and_then(Token::read).map(|t| ("_from", t))),
+                k if SWITCHES.contains(&&key[..]) => a.switch(k, &key, &e)?,
+                b"fullDocument" | b"fullDocumentBeforeChange" => match e.as_str() {
+                    None => wrong("string")?,
+                    Some(v) if e.key == b"fullDocument" => a.full = image(&key, v, true)?,
+                    Some(v) => a.before = image(&key, v, false)?,
+                },
+                b"startAtOperationTime" if e.t != TS => wrong("timestamp")?,
+                b"startAtOperationTime" => from.push(Token::before(rd64(e.v))),
+                b"resumeAfter" | b"startAfter" if e.t != DOC => wrong("object")?,
+                b"resumeAfter" | b"startAfter" => from.push(resume_token(&e)?),
+                b"version" => match e.as_str() {
+                    None => wrong("string")?,
+                    Some("v1" | "v2") => {}
+                    Some(v) => return bad(format!("Enumeration value '{v}' for field '$changeStream.{key}' is not a valid value.")),
+                },
+                b"supportedEvents" if e.t != ARRAY => wrong("array")?,
+                b"supportedEvents" => {}
+                b"_at" if at_shard => a.at = e.as_i64().unwrap_or(0) as u32,
+                b"_from" if at_shard => from.extend(e.as_str().and_then(Token::read)),
                 _ => return err(IDL_UNKNOWN_FIELD, format!("BSON field '$changeStream.{key}' is an unknown field.")),
             }
         }
         if from.len() > 1 {
             return err(40674, "Only one type of resume option is allowed, but multiple were found.");
         }
-        if same && full != Full::Lookup {
+        a.from = from.pop();
+        a.check(dbname, coll)?;
+        Ok(a)
+    }
+    /// Takes one of SWITCHES.
+    fn switch(&mut self, k: &[u8], key: &str, e: &El) -> Res<()> {
+        if e.t != BOOL {
+            return err(TYPE, format!("Field '{key}' should be a boolean value, but found: {}", type_name(e.t)));
+        }
+        if crate::base::work::strict() && matches!(k, b"showExpandedEvents" | b"showSystemEvents" | b"showRawUpdateDescription") {
+            return err(API_STRICT_ERROR, format!("The '{key}' parameter to $changeStream is not supported in API Version 1"));
+        }
+        let on = e.truthy();
+        match k {
+            b"allChangesForCluster" => self.all = on,
+            b"showExpandedEvents" => self.expanded = on,
+            b"showSystemEvents" => self.system = on,
+            b"showRawUpdateDescription" => self.raw = on,
+            b"matchCollectionUUIDForUpdateLookup" => self.same = on,
+            b"showMigrationEvents" | b"showCommitTimestamp" | b"ignoreRemovedShards" => {} // there are none to tell of
+            _ if on => return err(COMMAND_NOT_SUPPORTED, format!("the $changeStream option '{key}' is not supported")),
+            _ => {}
+        }
+        Ok(())
+    }
+    /// Refuses what does not go together, or not with this database and collection.
+    fn check(&self, dbname: &str, coll: Option<&str>) -> Res<()> {
+        if self.same && self.full != Full::Lookup {
             return err(12888201, "matchCollectionUUIDForUpdateLookup may only be specified when fullDocument is 'updateLookup'");
         }
-        if all && (dbname != "admin" || coll.is_some()) {
+        if self.all && (dbname != "admin" || coll.is_some()) {
             return err(INVALID_OPTIONS, format!("A $changeStream with 'allChangesForCluster:true' may only be opened on the 'admin' database, and with no collection name; found {}", coll.map_or_else(|| format!("{dbname}.$cmd.aggregate"), |c| format!("{dbname}.{c}"))));
         }
-        if crate::storage::store::internal_db(dbname) && !all && at == 0 {
+        if crate::storage::store::internal_db(dbname) && !self.all && self.at == 0 {
             return err(INVALID_NAMESPACE, format!("$changeStream may not be opened on the internal {dbname} database"));
         }
         if let Some(c) = coll.filter(|c| c.starts_with("system.")) {
             return err(INVALID_NAMESPACE, format!("$changeStream may not be opened on the internal {dbname}.{c} collection"));
         }
-        Ok(Asked { all, full, same, before, expanded, system, raw, from: from.first().map(|f| f.1), at })
+        Ok(())
     }
+}
+/// The options that are true or false.
+const SWITCHES: [&str; 10] = [
+    "allChangesForCluster", "showExpandedEvents", "showMigrationEvents", "allowToRunOnConfigDB", "allowToRunOnSystemNS", "showSystemEvents", "showRawUpdateDescription", "showCommitTimestamp", "ignoreRemovedShards",
+    "matchCollectionUUIDForUpdateLookup",
+];
+/// Which image of the document events come with: that after the change, or that before it.
+fn image(key: &str, v: &str, after: bool) -> Res<Full> {
+    Ok(match v {
+        "default" if after => Full::Default,
+        "off" if !after => Full::Default,
+        "updateLookup" if after => Full::Lookup,
+        "whenAvailable" => Full::Available,
+        "required" => Full::Required,
+        _ => return bad(format!("Enumeration value '{v}' for field '$changeStream.{key}' is not a valid value.")),
+    })
+}
+/// The token in resumeAfter or startAfter.
+fn resume_token(e: &El) -> Res<Token> {
+    let shown = || iter(e.v).map(|e| format!("{}: {}", String::from_utf8_lossy(e.key), crate::types::show::json(&e))).collect::<Vec<_>>().join(", ");
+    let Some(d) = get(e.v, b"_data").and_then(|d| d.as_str()) else { return err(40647, format!("Bad resume token: _data of missing or of wrong type. Expected string, got {{{}}}", shown())) };
+    if get(e.v, b"_typeBits").is_some_and(|b| b.t != BIN) {
+        return err(40648, format!("Bad resume token: _typeBits of wrong type {{{}}}", shown()));
+    }
+    if d.is_empty() {
+        return err(40649, "invalid empty resume token");
+    }
+    if d.len() % 2 != 0 || !d.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return err(PARSE, "resume token string was not a valid hex string");
+    }
+    let t = Token::given(d)?;
+    if t.end && e.key == b"resumeAfter" {
+        return err(BAD_TOKEN, "Attempting to resume a change stream using 'resumeAfter' is not allowed from an invalidate notification");
+    }
+    Ok(t)
 }
 
 /// Stages that a change stream may be followed by.
