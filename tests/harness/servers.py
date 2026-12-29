@@ -1,7 +1,8 @@
 """Starts the servers that cases run on, ours and MongoDB's, on free ports with empty directories."""
 import itertools, os, resource, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 import mongodb
-from wire import Lost, Refused, Wire
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from common.wire import Lost, Refused, Wire
 
 ADMIN = ("boss", "pw", "admin")
 

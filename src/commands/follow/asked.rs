@@ -1,5 +1,9 @@
 //! What a client says about its change stream, and which pipelines may follow it.
-use super::*;
+use crate::types::bson::*;
+use crate::base::err::*;
+use crate::base::cluster_part::Part;
+use super::{BAD_TOKEN, Full};
+use crate::pipeline::token::Token;
 
 /// What a client says about its change stream.
 pub struct Asked {

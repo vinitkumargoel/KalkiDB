@@ -1,5 +1,10 @@
 //! Builds the events of a change stream: their head, what an update changed, and the splitting of one too large.
-use super::*;
+use crate::types::bson::*;
+use crate::base::err::*;
+use crate::storage::oplog::{self, *};
+use super::Place;
+use super::entry::put_session;
+use crate::pipeline::token::Token;
 
 pub(super) fn no_image<T>(field: &str, what: &str, ns: &str, id: &El) -> Res<T> {
     err(NO_MATCHING_DOCUMENT, format!("Change stream was configured to require a {what} for all update, delete and replace events ({field}), but the {what} was not found for event on {ns} with _id {}", crate::types::show::json(id)))

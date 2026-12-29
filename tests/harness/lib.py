@@ -7,7 +7,7 @@ from bson.raw_bson import RawBSONDocument
 from pymongo.errors import AutoReconnect, NetworkTimeout, PyMongoError
 import mongodb
 from servers import ADMIN
-from wire import Lost, Refused, Wire
+from common.wire import Lost, Refused, Wire
 
 class Ref:
     """A value from the reply of an earlier step: Ref("name.path.0.to.value")."""

@@ -32,7 +32,7 @@ pub fn watch() {
     });
 }
 
-/// Meets with the misfortune that the command crashOnPurpose names, for tests/logs.py. Only debug builds have it.
+/// Meets with the misfortune that the command crashOnPurpose names, for tests/programs/logs.py. Only debug builds have it.
 #[cfg(debug_assertions)]
 pub fn on_purpose(body: &[u8]) {
     #[allow(unconditional_recursion)]

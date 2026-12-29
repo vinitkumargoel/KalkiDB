@@ -1,5 +1,5 @@
 """backup.py N ROUND: mongodump/mongorestore for both, and a copy of the data files: createBackup+cp for KalkiDB, fsyncLock+cp for MongoDB. Everything on one disk, cold cache before each step that reads files."""
-from common import *
+from shared import *
 n,rnd=int(sys.argv[1]),int(sys.argv[2])
 def tool(*a):
     t=time.time(); r=sp.run(["taskset","-c","2,3","chroot",B+"/mroot",*a],capture_output=True,text=True); assert r.returncode==0,r.stderr[-800:]; return time.time()-t
