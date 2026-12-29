@@ -49,6 +49,8 @@ pub struct Other {
     pub source: String,
     pub ping: i64,
     pub message: String,
+    /// It knows records that tell only what is new in a document.
+    pub small: bool,
     /// Not to be copied from before that.
     pub avoid: Option<Instant>,
     /// Since when its machine has refused connections, as one does on which no server runs.
@@ -58,7 +60,7 @@ pub struct Other {
 }
 impl Other {
     pub fn new(id: i64, host: &str) -> Other {
-        Other { id, host: host.into(), heard: None, since: None, answered: 0, called: 0, told: 0, role: Role::Unknown, term: -1, applied: NEVER, durable: NEVER, config: (-2, -1), elected: None, source: String::new(), ping: 0, message: String::new(), avoid: None, refused: None, damaged: false }
+        Other { id, host: host.into(), heard: None, since: None, answered: 0, called: 0, told: 0, role: Role::Unknown, term: -1, applied: NEVER, durable: NEVER, config: (-2, -1), elected: None, source: String::new(), ping: 0, message: String::new(), small: false, avoid: None, refused: None, damaged: false }
     }
     pub fn up(&self, within: Duration) -> bool {
         self.heard.is_some_and(|t| t.elapsed() < within)
@@ -85,6 +87,13 @@ pub fn random_ms(most: i64) -> Duration {
 }
 
 impl State {
+    /// Whether every other member has said that it knows records which tell only what is new in a document. Not in a shard: whoever moves
+    /// its documents wants them whole.
+    pub fn note_small(&self, srv: &Server) {
+        let c = self.kept.config.as_ref();
+        let all = c.filter(|c| c.members.len() == self.others.len()).is_some_and(|c| c.members.iter().zip(&self.others).enumerate().all(|(i, (m, x))| Some(i) == self.me || m.arbiter || x.small));
+        srv.db.log.allow_small(all && self.me.is_some() && crate::base::cluster_part::part() != crate::base::cluster_part::Part::Shard);
+    }
     pub fn timeout(&self) -> Duration {
         Duration::from_millis(self.kept.config.as_ref().map_or(10_000, |c| c.election_timeout) as u64)
     }
@@ -151,6 +160,7 @@ impl Repl {
             o.str("syncSource", s);
         }
         o.bool("data", !log.empty());
+        o.bool("small", true);
         if srv.db.is_hurt() {
             o.bool("damaged", true);
         }
@@ -194,6 +204,7 @@ impl Repl {
         (x.damaged, x.refused) = (opt_bool(d, "damaged", false), None);
         x.source = opt_str(d, "syncSource").unwrap_or("").into();
         x.message.clear();
+        x.small = opt_bool(d, "small", false);
         let (role, theirs) = (x.role, x.term);
         if role == Role::Primary && theirs == term && Some(i) != st.me {
             if st.primary != Some(i) {
@@ -209,6 +220,7 @@ impl Repl {
         if was != role {
             self.news.notify_all();
         }
+        st.note_small(srv);
     }
     /// Starts a thread for each member that has none yet.
     pub fn tend(&self, srv: &Arc<Server>, st: &mut State) {

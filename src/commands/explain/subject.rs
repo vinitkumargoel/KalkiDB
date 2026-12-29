@@ -5,7 +5,7 @@ use super::may;
 use crate::base::err::*;
 use crate::commands::cmd::{self, Cx, find_query, hint, natural, open_agg};
 use crate::commands::{admin, mapreduce, state, table, users};
-use crate::engine::exec::{Cursor, Query, Run, find_any};
+use crate::engine::exec::{Cursor, Limits, Query, Run, find_any};
 use crate::engine::plan::{Access, Plan};
 use crate::engine::{distinct, search};
 use crate::language::geo::Near;
@@ -64,8 +64,8 @@ impl<'a> Subject<'a> {
         if !allowed {
             may(cx, db, coll, name, body)?;
         }
-        cx.run.settings = state::settings_for(name, body, cx.db);
-        cx.run.explains = true;
+        cx.run.settings = state::settings_for(name, body, cx.db).map(|s| s as _);
+        cx.run.planned.explains = true;
         let start = Instant::now();
         let coll = cx.srv.db.any(&ns)?;
         cmd::collate(name, body, coll.as_deref())?;
@@ -277,13 +277,13 @@ impl<'a> Subject<'a> {
         }
         search::absent(&q.filter, self.coll.as_ref(), &self.ns)?;
         let Some(c) = self.coll.clone() else { return Ok(()) };
-        let mut r = Run { deadline: cx.run.deadline, killed: cx.run.killed.clone(), settings: cx.run.settings.clone(), ..Default::default() };
+        let mut r = Run { limits: Limits { deadline: cx.run.limits.deadline, killed: cx.run.limits.killed.clone(), ..Limits::default() }, settings: cx.run.settings.clone(), ..Default::default() };
         if self.quick {
             self.found = c.look()?.ids.count as i64;
         } else {
             self.run_query(cx, &c, &mut r, run)?;
         }
-        (cx.run.docs, cx.run.keys, cx.run.spills, cx.run.plan_detail, cx.run.filtered) = (r.docs, r.keys, r.spills, r.plan_detail, r.filtered);
+        (cx.run.count.docs, cx.run.count.keys, cx.run.count.spills, cx.run.planned.detail, cx.run.planned.filtered) = (r.count.docs, r.count.keys, r.count.spills, r.planned.detail, r.planned.filtered);
         Ok(())
     }
     fn run_query(&mut self, cx: &Cx, c: &Arc<Coll>, r: &mut Run, run: bool) -> Res<()> {
@@ -320,7 +320,7 @@ impl<'a> Subject<'a> {
             r => r?,
         }
         if let (true, "count", Access::Index { covered: true, ranges, .. }) = (run, self.name, &cu.plan.access) {
-            r.keys += ranges.len() as u64; // the key after each range
+            r.count.keys += ranges.len() as u64; // the key after each range
         }
         Ok(())
     }

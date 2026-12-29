@@ -60,7 +60,7 @@ impl Drop for Arm {
         // without the connection, the shard no longer runs what waits there
         (self.asked, self.paced) = (None, None);
         if self.id != 0 {
-            router::let_go(&self.set, &self.host, &self.db, &self.coll, self.id);
+            self.set.let_go(&self.host, &self.db, &self.coll, self.id);
         }
     }
 }
@@ -95,7 +95,7 @@ impl Arm {
             o.i64("getMore", self.id);
             o.str("collection", &self.coll);
             o.i64("maxTimeMS", HOLD);
-            router::put_common(o, &self.db);
+            self.set.put_common(o, &self.db);
         });
         let s = self.set.send(&self.host, &d, &[])?;
         s.watch();
@@ -110,7 +110,7 @@ fn passes(e: &Err) -> bool {
 impl Flow {
     /// `list`: the pipeline after $changeStream.
     pub fn open(srv: &Server, db: &str, coll: Option<&str>, e: &El, list: &[Vec<u8>], rest: Vec<Stage>, options: &[u8]) -> Res<Agg> {
-        let m = srv.mesh.as_ref().unwrap();
+        let m = srv.cluster();
         let a = Asked::read(db, coll, e)?;
         let looks = a.looks();
         // the lookups are the router's, and it goes by name
@@ -121,7 +121,7 @@ impl Flow {
         router::know_shards(m)?;
         let ping = doc(|o| {
             o.i32("ping", 1);
-            router::put_common(o, "admin");
+            m.put_common(o, "admin");
         });
         let shards = m.shards();
         let from = match a.from {
@@ -131,7 +131,7 @@ impl Flow {
                 for r in router::send_all(m, &shards.iter().map(|s| (&s[..], ping.clone())).collect::<Vec<_>>(), false) {
                     r?;
                 }
-                Token::before(mesh::clock() + 1)
+                Token::before(srv.cluster().clock().now() + 1)
             }
         };
         let mut f =
@@ -147,16 +147,16 @@ impl Flow {
     }
     /// The shards as the config servers have them.
     fn list(&self, srv: &Server) -> Res<Vec<Vec<u8>>> {
-        let d = srv.mesh.as_ref().unwrap().config()?.ask(
+        let d = srv.cluster().config()?.ask(
             &doc(|o| {
                 o.str("find", "shards");
-                router::put_common(o, "config");
+                srv.cluster().put_common(o, "config");
             }),
             mesh::PATIENCE,
         )?;
         Ok(mesh::batch(&d).map(<[u8]>::to_vec).collect())
     }
-    fn body(&self, shard: &str, from: Token) -> Vec<u8> {
+    fn body(&self, set: &Set, shard: &str, from: Token) -> Vec<u8> {
         let config = shard == CONFIG;
         doc(|o| {
             match self.coll.as_deref().filter(|_| !config) {
@@ -178,18 +178,18 @@ impl Flow {
             if !config {
                 iter(&self.options).for_each(|e| o.el(&e));
             }
-            router::put_common(o, if config { "config" } else { &self.db });
+            set.put_common(o, if config { "config" } else { &self.db });
         })
     }
     /// Begins at each of these shards, at all of them at once.
     fn open_arms(&self, srv: &Server, to: &[(String, Token)]) -> Res<Vec<Arm>> {
-        let m = srv.mesh.as_ref().unwrap();
+        let m = srv.cluster();
         let end = Instant::now() + mesh::PATIENCE;
         let how = Want::of(&self.options);
         let start = |shard: &str, from: Token| -> Res<(Arc<Set>, Sent)> {
             let set = m.set(shard)?;
             let host = set.choose(if shard == CONFIG { Want::PRIMARY } else { how.clone() }).member(end)?;
-            let s = set.send(&host, &self.body(shard, from), &[])?;
+            let s = set.send(&host, &self.body(&set, shard, from), &[])?;
             Ok((set, s))
         };
         let sent: Vec<_> = to.iter().map(|(s, t)| start(s, *t)).collect();
@@ -303,7 +303,7 @@ impl Flow {
                 doc(|o| {
                     o.raw(TS, b"_pace", &ts.to_le_bytes());
                     o.i32("wait", wait);
-                    router::put_common(o, "admin");
+                    a.set.put_common(o, "admin");
                 })
             };
             // a member that only copies has to hear from the primary
@@ -325,7 +325,7 @@ impl Flow {
         match opt_str(d, "operationType") {
             Some("delete") => self.arms.retain(|a| a.shard != id),
             Some("insert") if !self.arms.iter().any(|a| a.shard == id) => {
-                let m = srv.mesh.as_ref().unwrap();
+                let m = srv.cluster();
                 m.forget("admin");
                 router::know_shards(m)?;
                 if m.shards().contains(&id) {

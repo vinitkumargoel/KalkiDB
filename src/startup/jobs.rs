@@ -17,7 +17,7 @@ pub fn of(srv: &Server) -> Vec<Job> {
             all.push(Job::new("balancer", |srv| balance::run(srv)).stack(2 << 20));
             all.push(Job::new("sharding", |srv| cluster::run(srv)));
         }
-        Some(_) => all.push(Job::new("sharding", |_| router::chores())),
+        Some(_) => all.push(Job::new("sharding", |srv| router::chores(srv))),
     }
     all
 }

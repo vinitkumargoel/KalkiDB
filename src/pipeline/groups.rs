@@ -222,7 +222,7 @@ impl Groups {
             if self.wait.len() > 0 {
                 self.write(e)?;
             }
-            e.run.spills += self.runs.as_ref().map_or(0, Runs::count);
+            e.run.count.spills += self.runs.as_ref().map_or(0, Runs::count);
         }
         mem.settle();
         if !f(std::mem::take(&mut self.list), env)? {

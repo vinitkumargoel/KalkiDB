@@ -83,11 +83,11 @@ fn summary(cx: &Cx) -> String {
         "update" | "delete" => opt_doc(cx.record.command.as_deref().unwrap_or(EMPTY), "q"),
         _ => opt_doc(b, "query"),
     };
-    if cx.name == "count" && is_empty(filter) && cx.run.plan.is_empty() {
+    if cx.name == "count" && is_empty(filter) && cx.run.planned.summary.is_empty() {
         return "RECORD_STORE_FAST_COUNT".into();
     }
-    if cx.run.plan != "IDHACK" {
-        return cx.run.plan.clone();
+    if cx.run.planned.summary != "IDHACK" {
+        return cx.run.planned.summary.clone();
     }
     if iter(filter).any(|e| e.key != b"_id" || e.t == DOC && iter(e.v).next().is_some_and(|x| x.key.starts_with(b"$"))) {
         return "IXSCAN { _id: 1 }".into();
@@ -139,14 +139,14 @@ pub fn profile_part(cx: &mut Cx, s: &[u8], took: Duration, failed: Option<&Err>)
     let told = cx.record.told.unwrap_or_default();
     cx.record.told = Some(told);
     profile(cx, took, 0, failed);
-    cx.record.told = Some([cx.run.keys as i64, cx.run.docs as i64, cx.tally.did[0], cx.tally.did[1], cx.tally.did[2], cx.tally.nmod]);
+    cx.record.told = Some([cx.run.count.keys as i64, cx.run.count.docs as i64, cx.tally.did[0], cx.tally.did[1], cx.tally.did[2], cx.tally.nmod]);
     cx.record.command = None;
 }
 /// Commands that look for documents. Only these have counts of what they looked at.
 const SEEKS: [&str; 9] = ["find", "aggregate", "getMore", "count", "distinct", "findAndModify", "update", "delete", "mapReduce"];
 /// Records a finished command when its database's profiler wants it.
 pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
-    let op = if cx.run.stored.is_some() { "insert" } else { cx.command.kind() };
+    let op = if cx.run.writes.stored.is_some() { "insert" } else { cx.command.kind() };
     note_entry(cx, op, took, len, failed);
 }
 /// Records one operation of a bulkWrite, given as it was sent: `s` is the statement of the command it stands for.
@@ -202,8 +202,8 @@ impl Work {
         let index_keys = crate::base::work::keys();
         let was = cx.record.told.unwrap_or_default();
         Work {
-            keys: cx.run.keys as i64 - was[0],
-            docs: cx.run.docs as i64 - was[1],
+            keys: cx.run.count.keys as i64 - was[0],
+            docs: cx.run.count.docs as i64 - was[1],
             inserted: cx.tally.did[0] - was[2],
             matched: cx.tally.did[1] - was[3],
             deleted: cx.tally.did[2] - was[4],
@@ -217,7 +217,7 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
     let work = Work::of(cx);
     let command = with_comment(cx, shown(cx.command, cx.record.command.as_deref().unwrap_or(cx.body)));
     // what was wrong from the start looked at nothing
-    let seeks = SEEKS.contains(&cx.name) && !(failed.is_some() && cx.run.plan.is_empty() && work.docs == 0);
+    let seeks = SEEKS.contains(&cx.name) && !(failed.is_some() && cx.run.planned.summary.is_empty() && work.docs == 0);
     let mut o = vec![];
     let d = o.begin();
     o.raw(OID, b"_id", &crate::types::bson::new_oid());
@@ -233,7 +233,7 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
     }
     o.int("opid", cx.srv.ops.next());
     put_work(cx, &work, seeks, &mut o);
-    if seeks && !matches!(&cx.run.plan[..], "" | "IDHACK" | "EOF") {
+    if seeks && !matches!(&cx.run.planned.summary[..], "" | "IDHACK" | "EOF") {
         put_hashes(cx, &command, &mut o);
     }
     if !given(cx.name) {
@@ -296,13 +296,13 @@ fn put_work(cx: &Cx, work: &Work, seeks: bool, o: &mut Vec<u8>) {
         o.int("keysExamined", work.keys);
         o.int("docsExamined", work.docs);
     }
-    if cx.run.sorts > 0 {
+    if cx.run.count.sorts > 0 {
         o.bool("hasSortStage", true);
     }
-    if cx.run.spills > 0 {
+    if cx.run.count.spills > 0 {
         o.bool("usedDisk", true);
     }
-    if let Some(n) = cx.run.stored {
+    if let Some(n) = cx.run.writes.stored {
         o.int("ninserted", n);
     }
     // MongoDB runs these as an aggregate on the collection under the view
@@ -329,7 +329,7 @@ fn put_work(cx: &Cx, work: &Work, seeks: bool, o: &mut Vec<u8>) {
         _ => {}
     }
     let new = matches!(cx.name, "insert" | "update") || modifies && !removes;
-    if new && work.inserted + work.modified > 0 || cx.run.stored > Some(0) {
+    if new && work.inserted + work.modified > 0 || cx.run.writes.stored > Some(0) {
         o.int("keysInserted", work.index_keys[0]);
     }
     if new && work.modified > 0 || work.deleted > 0 {

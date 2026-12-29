@@ -180,7 +180,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Ask>, String> 
         }
         if k == "--hosts" {
             let h = v.or_else(|| args.next()).unwrap_or_default();
-            crate::sharding::mesh::Set::new("", &h).map_err(|e| format!("restore: --hosts {}", e.msg))?;
+            crate::sharding::mesh::Set::read(&h).map_err(|e| format!("restore: --hosts {}", e.msg))?;
             hosts.push(h);
             continue;
         }
@@ -661,7 +661,7 @@ fn describe(db: &Db, group: &[Rec]) -> String {
             crate::storage::oplog::HIDDEN => "internal change of",
             _ => "update of",
         };
-        let id = get(r.data, b"_id").map_or(String::new(), |id| format!(" {}", short(&crate::types::bson::doc(|o| o.el(&id)))));
+        let id = get(r.doc(), b"_id").map_or(String::new(), |id| format!(" {}", short(&crate::types::bson::doc(|o| o.el(&id)))));
         format!("{kind} {ns}{id}")
     };
     let (Some(first), Some(last)) = (group.first(), group.last()) else { return String::new() };

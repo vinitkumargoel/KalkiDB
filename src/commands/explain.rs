@@ -100,7 +100,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
     // what it names, which for a view is not what the plan reads
     let named = s.ns.clone();
     s.explore(cx, run)?;
-    let plan = cx.run.plan_detail.clone();
+    let plan = cx.run.planned.detail.clone();
     s.learn(plan.as_ref());
     o.str("explainVersion", "1");
     let show = |o: &mut Vec<u8>| {
@@ -140,7 +140,7 @@ fn put_planner(cx: &Cx, s: &Subject, plan: Option<&Plan>, o: &mut Vec<u8>) {
     }
     // a count that reads no documents is not planned
     if stage != "RECORD_STORE_FAST_COUNT" {
-        o.bool("indexFilterSet", cx.run.filtered);
+        o.bool("indexFilterSet", cx.run.planned.filtered);
         let needs = shape.needs.as_deref().or(shape.proj.as_ref().map(|p| &p.0[..]));
         let (hash, key) = hashes(&query::parse_filter(&s.filter).unwrap_or(M::True), &shape.sort, needs, s.coll.as_deref());
         o.str("queryHash", &hash);
@@ -178,8 +178,8 @@ fn put_stats(cx: &Cx, s: &Subject, plan: Option<&Plan>, o: &mut Vec<u8>) {
     o.int("nReturned", given);
     o.int("executionTimeMillis", took.as_millis() as i64);
     o.int("executionTimeMicros", took.as_micros() as i64);
-    o.int("totalKeysExamined", cx.run.keys as i64);
-    o.int("totalDocsExamined", cx.run.docs as i64);
+    o.int("totalKeysExamined", cx.run.count.keys as i64);
+    o.int("totalDocsExamined", cx.run.count.docs as i64);
     if s.shape.failed.is_some() {
         o.bool("failed", true);
     }

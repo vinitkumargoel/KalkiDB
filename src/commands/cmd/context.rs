@@ -280,7 +280,7 @@ impl<'a> Cx<'a> {
     /// The error that makes a command wait for news, for `most` or maxTimeMS at the longest. None: it has waited long enough.
     pub fn later(&mut self, most: Duration) -> Option<Err> {
         let until = *self.wait.until.get_or_insert_with(|| Instant::now() + most);
-        let until = self.run.deadline.map_or(until, |d| d.min(until));
+        let until = self.run.limits.deadline.map_or(until, |d| d.min(until));
         self.wait.until = Some(until);
         (Instant::now() < until).then(|| Err { code: LATER, msg: String::new(), extra: vec![] })
     }

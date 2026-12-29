@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use super::{PARAMETERS, SETTINGS, in_use, set_use, own};
 use super::system::keep;
+use crate::engine::exec::{self, Settings as _};
 
 // Query settings
 
@@ -18,7 +19,7 @@ pub struct Setting {
     query: Option<Vec<u8>>,
     pub reject: bool,
     /// The indexes allowed for each collection.
-    pub(super) hints: Vec<(String, Arc<Vec<V<'static>>>)>,
+    hints: Vec<(String, exec::Listed)>,
 }
 pub(super) type Settings = BTreeMap<String, Arc<Setting>>;
 
@@ -44,20 +45,25 @@ impl Setting {
         let q = get(d, b"representativeQuery").map(|q| q.v.to_vec());
         Setting::new(opt_str(d, "queryShapeHash")?.into(), setting_fields(opt_doc(d, "settings")).ok()?, q).ok()
     }
-    /// The settings alone, as a document.
-    pub fn doc(&self) -> Vec<u8> {
-        let mut o = vec![];
-        let d = o.begin();
-        self.fields.iter().for_each(|(k, v)| o.raw(v.t, k.as_bytes(), &v.b));
-        o.end(d);
-        o
-    }
     fn write(&self, query: bool, o: &mut Vec<u8>) {
         o.str("queryShapeHash", &self.hash);
         o.doc("settings", &self.doc());
         if let Some(q) = self.query.as_ref().filter(|_| query) {
             o.doc("representativeQuery", q);
         }
+    }
+}
+impl exec::Settings for Setting {
+    fn indexes(&self, ns: &str) -> Option<exec::Listed> {
+        self.hints.iter().find(|h| h.0 == ns).map(|h| h.1.clone())
+    }
+    /// The settings alone, as a document.
+    fn doc(&self) -> Vec<u8> {
+        let mut o = vec![];
+        let d = o.begin();
+        self.fields.iter().for_each(|(k, v)| o.raw(v.t, k.as_bytes(), &v.b));
+        o.end(d);
+        o
     }
 }
 pub(super) fn put_settings(all: Settings) {

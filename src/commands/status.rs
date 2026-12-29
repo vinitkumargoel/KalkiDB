@@ -89,6 +89,7 @@ impl Stats {
         self.0.iter().zip(&s.0).for_each(|(a, b)| _ = a.fetch_add(b.load(Relaxed), Relaxed));
     }
 }
+
 /// The counters of all threads.
 #[derive(Default)]
 pub struct Counters {
@@ -163,7 +164,8 @@ pub fn note_api(app: &str, api: u8) {
     } else if all.len() < 100 {
         all.insert(app.into(), api);
     }
-}/// The versions each program asked for.
+}
+/// The versions each program asked for.
 fn put_apis(o: &mut Vec<u8>) {
     for (app, a) in APIS.lock().unwrap().iter() {
         let said = [(1, "1"), (2, "default")].into_iter().filter(|s| a & s.0 != 0);

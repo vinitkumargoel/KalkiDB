@@ -28,7 +28,6 @@ language::update -> storage::log
 
 ## storage
 storage::cols -> engine::exec
-storage::cols -> engine::gather
 storage::index -> engine::plan
 storage::oplog -> commands::admin
 storage::oplog -> sharding::shard
@@ -43,15 +42,9 @@ storage::txn -> sharding::prepare
 storage::txn -> sharding::shard
 
 ## engine
-engine::exec -> commands::params
-engine::exec -> commands::seen
-engine::exec -> commands::state
-engine::exec -> sharding::shard
 engine::gather -> pipeline::agg
 engine::gather -> pipeline::groups
 engine::join -> pipeline::agg
-engine::plan -> commands::params
-engine::plan -> commands::state
 
 ## pipeline
 pipeline::agg -> commands::cmd
