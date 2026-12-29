@@ -87,11 +87,12 @@ pub fn random_ms(most: i64) -> Duration {
 }
 
 impl State {
-    /// Whether every other member has said that it knows records which tell only what is new in a document.
+    /// Whether every other member has said that it knows records which tell only what is new in a document. Not in a shard: whoever moves
+    /// its documents wants them whole.
     pub fn note_small(&self, srv: &Server) {
         let c = self.kept.config.as_ref();
         let all = c.filter(|c| c.members.len() == self.others.len()).is_some_and(|c| c.members.iter().zip(&self.others).enumerate().all(|(i, (m, x))| Some(i) == self.me || m.arbiter || x.small));
-        srv.db.log.allow_small(all && self.me.is_some());
+        srv.db.log.allow_small(all && self.me.is_some() && crate::sharding::mesh::part() != crate::sharding::mesh::Part::Shard);
     }
     pub fn timeout(&self) -> Duration {
         Duration::from_millis(self.kept.config.as_ref().map_or(10_000, |c| c.election_timeout) as u64)

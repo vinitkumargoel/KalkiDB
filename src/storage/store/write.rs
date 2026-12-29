@@ -311,7 +311,7 @@ impl Data {
         // of a large document only what is new, if that is not much
         let old = self.doc(log, rid).unwrap();
         let few = doc.len() >= LEAST && old.len() >= LEAST && c.capped.is_none();
-        let few = few && if told { log.small() && !c.local() && !crate::sharding::shard::on() && oplog::brief() } else { self.extra.is_none() };
+        let few = few && if told { log.small() && !c.local() && oplog::brief() } else { self.extra.is_none() };
         let edits = if few { splice::between(old, doc, doc.len() / 4).unwrap_or_default() } else { vec![] };
         let put = |k, r, d: &[u8]| log.put(k, c.id, r, d);
         if told && !edits.is_empty() {
