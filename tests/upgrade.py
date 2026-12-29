@@ -110,8 +110,10 @@ def make(s):
 def once(s, n):
     """The answer to a write that is sent again and again as the same one. A driver would put its own session into it."""
     w = Wire(s.port, ("admin", "s3cret"))
-    try: return w.check(w.run(SON([("findAndModify", "images"), ("query", {"_id": 1}), ("update", {"$inc": {"n": 1}}), ("new", True), ("lsid", {"id": LSID}), ("txnNumber", Int64(n)), ("$db", "shop")])))["value"]
+    try: r = w.run(SON([("findAndModify", "images"), ("query", {"_id": 1}), ("update", {"$inc": {"n": 1}}), ("new", True), ("lsid", {"id": LSID}), ("txnNumber", Int64(n)), ("$db", "shop")]))
     finally: w.close()
+    if r.get("ok") != 1: raise RuntimeError(f"a repeated write fails: {r}")
+    return r["value"]
 
 def text(x): return json_util.dumps(x, json_options=json_util.CANONICAL_JSON_OPTIONS)
 def told(x):

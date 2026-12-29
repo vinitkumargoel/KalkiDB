@@ -850,6 +850,7 @@ mod tests {
         // too much is in use, so all give back more
         assert_eq!(part_of(most, 1300 * mb, 1300 * mb, 3), 150 * mb);
         assert_eq!(part_of(most, 1300 * mb, 0, 3), LEAST);
-        assert_eq!(part_of(most, 0, 10, 1000), LEAST);
+        // so many that an equal part is below LEAST, also the lower one of tiny-segments
+        assert_eq!(part_of(most, 0, 10, 10_000), LEAST);
     }
 }
