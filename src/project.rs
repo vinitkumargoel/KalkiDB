@@ -452,12 +452,15 @@ impl Proj {
         let last = |k: &[u8]| !self.last.is_empty() && self.last.iter().any(|l| **l == *k) && std::ptr::eq(n, &self.n);
         let mut left = n.iter().filter(|x| !computed(x)).count();
         let mut met = 0u64;
+        // how many fields it went through, and what the levels below wrote
+        let (mut seen, mut below) = (0, 0);
         let mut fields = iter(doc);
         // with many of them a search through the list for each field of the document would take long
         let table: Option<HashMap<&[u8], (usize, &Child)>> = (n.len() > 32).then(|| n.iter().enumerate().rev().filter(|(_, x)| !computed(x)).map(|(i, x)| (&*x.0, (i, &x.1))).collect());
         while (left > 0 || self.mode != Mode::Include)
             && let Some(e) = fields.next()
         {
+            seen += 1;
             let found = match &table {
                 Some(t) => {
                     work::spend(1)?;
@@ -489,6 +492,7 @@ impl Proj {
                     if !self.sub(s, &e, c, at, len, o)? {
                         o.truncate(len);
                     }
+                    below += o.len() - len;
                 }
                 Child::Slice(a, b) => {
                     if e.t != ARRAY {
@@ -514,10 +518,17 @@ impl Proj {
                 },
             }
         }
+        // Each level pays for what it did itself. What it only stepped over costs nothing, however large it is.
+        let own = (seen + (o.len() - start - below) / 256).min(doc.len() / 256);
+        if !std::ptr::eq(n, &self.n) {
+            work::spend(own)?;
+        }
         // computed fields that were not already there
         for (k, ch) in n {
-            if !matches!(ch, Child::Keep | Child::Drop) {
-                work::spend(4 + doc.len() / 256)?;
+            match ch {
+                Child::Keep | Child::Drop => {}
+                Child::Sub(_) => work::spend(4 + own)?,
+                _ => work::spend(4 + doc.len() / 256)?,
             }
             match ch {
                 Child::Expr(x) if self.mode == Mode::Include || get(doc, k).is_none() || last(k) => {
@@ -544,7 +555,7 @@ impl Proj {
             DOC => self.node(s, e.v, c, at, o)?,
             ARRAY => {
                 let a = o.begin();
-                let mut i = 0;
+                let (mut i, mut seen) = (0, 0);
                 // the first array on a positional path keeps one item
                 let (one, at) = match at {
                     Some(at) if firsts(s) => (Some(at), None),
@@ -553,6 +564,7 @@ impl Proj {
                 let still = slices(s);
                 let uncut = if still { whole(s, self.mode) } else { vec![] };
                 for x in iter(e.v) {
+                    seen += 1;
                     let len = o.len();
                     o.raw(x.t, &idx(i), &[]);
                     if self.sub(if still && x.t == ARRAY { &uncut } else { s }, &x, c, at, len, o)? {
@@ -562,6 +574,7 @@ impl Proj {
                     }
                 }
                 o.end(a);
+                work::spend(seen.min(e.v.len() / 256))?;
                 if let Some(at) = one {
                     // MongoDB counts among the items that the projection has left, not among those of the document
                     let left = o.split_off(a);
@@ -576,7 +589,10 @@ impl Proj {
                 o[tag] = DOC;
                 self.node(s, EMPTY, c, at, o)?;
             }
-            _ if self.mode == Mode::Exclude => o.extend_from_slice(e.v),
+            _ if self.mode == Mode::Exclude => {
+                work::spend(e.v.len() / 256)?;
+                o.extend_from_slice(e.v);
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -796,6 +812,47 @@ fn computes(n: &Node) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// What a projection costs, in units of work.
+    fn cost(rule: (&str, i32), doc: &[u8]) -> i64 {
+        let p = Proj::parse(&crate::oplog::doc(|o| o.i32(rule.0, rule.1)), true).unwrap();
+        work::begin(false, None, vec![]);
+        p.apply(doc, &M::True, &mut vec![]).unwrap();
+        work::done()
+    }
+    #[test]
+    fn a_nested_field_costs_no_more_for_what_stands_beside_it() {
+        let nested = |size: usize| {
+            let level = |below: Option<&[u8]>| {
+                crate::oplog::doc(|o| {
+                    o.str("text", &"x".repeat(size));
+                    o.i32("v", 1);
+                    if let Some(d) = below {
+                        o.doc("next", d);
+                    }
+                })
+            };
+            (0..10).fold(level(None), |d, _| level(Some(&d)))
+        };
+        let path = "next.".repeat(10) + "v";
+        let (small, large) = (cost((&path, 1), &nested(1000)), cost((&path, 1), &nested(1_000_000)));
+        assert!(large < 200 && large <= 2 * small.max(50), "{small} {large}");
+        // what is copied counts, once
+        let all = cost((&path, 0), &nested(1_000_000));
+        assert!((11_000_000 / 256..2 * 11_000_000 / 256).contains(&all), "{all}");
+        let text = cost((&("next.".repeat(10) + "text"), 1), &nested(1_000_000));
+        assert!((1_000_000 / 256..2 * 1_000_000 / 256).contains(&text), "{text}");
+    }
+    #[test]
+    fn what_a_nested_field_is_looked_for_in_counts() {
+        const N: usize = 200_000;
+        let numbers = crate::oplog::doc(|o| (0..N).for_each(|i| o.i32(&i.to_string(), 1)));
+        let items = crate::oplog::doc(|o| (0..N).for_each(|i| o.doc(&i.to_string(), &crate::oplog::doc(|o| o.i32("x", 1)))));
+        let under = |t: u8, v: &[u8]| crate::oplog::doc(|o| o.raw(t, b"a", v));
+        for d in [under(DOC, &numbers), under(ARRAY, &numbers), under(ARRAY, &items)] {
+            let n = cost(("a.y", 1), &d);
+            assert!(n >= d.len() as i64 / 256, "{n} of {}", d.len());
+        }
+    }
     #[test]
     fn a_field_that_is_there_twice_hides_no_other() {
         let of = |names: &[&str]| crate::oplog::doc(|o| names.iter().enumerate().for_each(|(i, n)| o.i32(n, i as i32)));
