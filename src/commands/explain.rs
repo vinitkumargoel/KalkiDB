@@ -1,6 +1,6 @@
 //! explain: how a command would be carried out, in the words MongoDB uses.
 use crate::language::meta;
-use crate::commands::admin::{VERSION, host};
+use crate::commands::admin::VERSION;
 use crate::pipeline::parse;
 use crate::types::bson::*;
 use crate::commands::cmd::{Cx, find_query, hint, natural, open_agg};
@@ -953,7 +953,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
         o.end(d);
     }
     let d = o.begin_el(DOC, b"serverInfo");
-    o.str("host", &host());
+    o.str("host", &crate::base::sys::host_name());
     o.i32("port", cx.srv.port as i32);
     o.str("version", VERSION);
     o.str("gitVersion", crate::commands::server::BUILD);

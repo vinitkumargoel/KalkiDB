@@ -1,7 +1,6 @@
 //! Encrypted connections: the settings, the certificates and the names in clients' certificates. The rustls library does
 //! the protocol and the cryptography.
-use crate::base::err::INVALID_SSL_CONFIGURATION;
-use crate::commands::cmd::Server;
+use crate::commands::params::{OLD_TLS_MODES as OLD_MODES, TLS_MODES as MODES};
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
@@ -15,9 +14,6 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*};
 use std::sync::{Arc, RwLock};
 
-/// How many clients have to encrypt: the values of tlsMode and those of its older name, sslMode.
-pub const MODES: [&str; 4] = ["disabled", "allowTLS", "preferTLS", "requireTLS"];
-pub const OLD_MODES: [&str; 4] = ["disabled", "allowSSL", "preferSSL", "requireSSL"];
 const VERSIONS: [&str; 4] = ["TLS1_0", "TLS1_1", "TLS1_2", "TLS1_3"];
 
 /// What the command line asks for.
@@ -557,12 +553,6 @@ fn quick(full: &ServerConfig, mut first: &[u8]) -> bool {
     let Ok(Ok(Some(a))) = a.read_tls(&mut first).map(|_| a.accept()) else { return false };
     let known = |n: &&NamedGroup| full.crypto_provider().kx_groups.iter().any(|g| g.name() == **n && g.usable_for_version(ProtocolVersion::TLSv1_2));
     a.client_hello().named_groups().and_then(|l| l.iter().find(known)).is_some_and(|g| *g != NamedGroup::secp384r1)
-}
-
-/// rotateCertificates
-pub fn rotate(srv: &Server) -> crate::base::err::Res<()> {
-    let Some(t) = &srv.tls else { return Ok(()) };
-    t.reload().or_else(|e| crate::base::err::err(INVALID_SSL_CONFIGURATION, e))
 }
 
 // ---- names in certificates ----
