@@ -73,6 +73,37 @@ pub fn write_document(d: &[u8], o: &mut Vec<u8>) -> Res<()> {
 pub fn write_exact(d: &[u8], o: &mut Vec<u8>) -> Res<()> {
     write_text(d, true, o)
 }
+/// The same as plain JSON: ids, dates and other values that JSON has no type for become text, and nothing says what they were.
+pub fn write_plain(d: &[u8], o: &mut Vec<u8>) -> Res<()> {
+    fn plain(e: &El, o: &mut Vec<u8>) -> Res<()> {
+        within(o)?;
+        let key = std::str::from_utf8(e.key).unwrap_or("");
+        match e.t {
+            DOC | ARRAY => {
+                let at = o.begin_el(e.t, e.key);
+                for x in iter(e.v) {
+                    plain(&x, o)?;
+                }
+                o.end(at);
+            }
+            OID => o.str(key, &ascii(|o| put_hex(e.v, b"0123456789abcdef", o))),
+            DEC => o.str(key, &dec_string(e.v)),
+            DOUBLE if !e.as_f64().is_finite() => o.str(key, &fmt_f64(e.as_f64())),
+            DATE => match iso(e.millis(), "Z") {
+                Some(s) => o.str(key, &s),
+                None => o.i64(key, e.millis()),
+            },
+            BIN if e.v[4] != UUID || e.v.len() != 21 => o.str(key, &ascii(|o| put_base64(&e.v[5..], false, o))),
+            BIN => o.str(key, &ascii(|o| e.v[5..].try_into().map(|u| put_uuid(u, o)).unwrap_or(()))),
+            _ => return put(e, true, o),
+        }
+        Ok(())
+    }
+    work::begin(false, None, vec![]);
+    let mut v = Vec::with_capacity(d.len() + d.len() / 2);
+    plain(&El { t: DOC, key: b"", v: d }, &mut v)?;
+    write_text(&v[2..], false, o)
+}
 fn write_text(d: &[u8], exact: bool, o: &mut Vec<u8>) -> Res<()> {
     fn text(e: &El, exact: bool, o: &mut Vec<u8>) -> Res<()> {
         let (a, z) = match e.t {

@@ -472,6 +472,23 @@ def replica_set(b):
         once = {"update": "t", "updates": [{"q": {"_id": 1}, "u": {"$inc": {"n": 1}}}], "lsid": {"id": Binary(uuid.uuid4().bytes, 4)}, "txnNumber": Int64(1)}
         same([a.ok(once)["nModified"] for _ in range(3)], [1, 1, 1])
         same(a.ok({"find": "t", "filter": {"_id": 1}})["cursor"]["firstBatch"], [{"_id": 1, "n": 1}])
+        # several commands as one transaction, in one request: all or nothing
+        add = lambda i, n: {"update": "t", "updates": [{"q": {"_id": i}, "u": {"$inc": {"m": n}}, "upsert": True}]}
+        status, r = ask(a, [add("x", 1), add("y", 1), {"find": "t", "filter": {"m": 1}}], transaction=True, writeConcern={"w": "majority"})
+        same((status, r["ok"], len(r["results"]), len(r["results"][2]["cursor"]["firstBatch"])), (200, 1, 3, 2))
+        for bad in ({"insert": "t", "documents": [{"_id": "x"}]}, {"find": "t", "filter": {"$no": 1}}, {"insert": "u", "documents": [{}], "$db": "other"}):
+            status, r = ask(a, [add("x", 1), bad, add("y", 1)], transaction=True)
+            same((r["ok"], r["failed"], "results" in r, status), (0, 1, False, 403 if "$db" in bad else 400))
+        same([d["m"] for d in a.ok({"find": "t", "filter": {"m": {"$exists": True}}})["cursor"]["firstBatch"]], [1, 1])
+        for bad in ({"commitTransaction": 1}, {"abortTransaction": 1}, {**add("x", 1), "autocommit": True}, {**add("x", 1), "txnNumber": Int64(5)}, {"getMore": Int64(1), "collection": "t"}):
+            same(ask(a, [add("x", 1), bad], transaction=True)[0], 400)
+        # those that come into conflict run again, and none is lost or done twice
+        with concurrent.futures.ThreadPoolExecutor(6) as pool:
+            done = list(pool.map(lambda _: ask(a, [add("x", 1), add("y", -1)], transaction=True), range(60)))
+        n = sum(r["ok"] == 1 for _, r in done)
+        assert n >= 50 and all(r["ok"] or "TransientTransactionError" in r["errorLabels"] for _, r in done), n
+        same([a.ok({"find": "t", "filter": {"_id": i}})["cursor"]["firstBatch"][0]["m"] for i in "xy"], [1 + n, 1 - n])
+        same(Wire(s.port, ("boss", PW)).run({"serverStatus": 1, "$db": "admin"})["transactions"]["currentOpen"], 0)
         # waiting for members that aren't there ends with the key's time, and says that the write is done
         w = Program(port, web.ask("keys", {"do": "new", "label": "w", "access": SHOP, "limits": {"seconds": 1}})["key"])
         same(w.ok({"insert": "t", "documents": [{"_id": "v"}], "writeConcern": {"w": 3, "wtimeout": 20000}})["n"], 1)
@@ -482,6 +499,103 @@ def replica_set(b):
         assert 2 < time.time() - start < 6
     finally:
         os.unlink(path)
+
+
+# ---- several commands in one request ----
+
+def ask(p, commands, headers=None, **more):
+    status, _, content = p.send(bson.encode({"commands": commands, "$db": "shop", **more}), {"Content-Type": "application/bson", **(headers or {})}, path="/v1/batch")
+    return status, bson.decode(content)
+
+
+@test
+def batches(b):
+    lab = Lab(b)
+    p, reader = lab.program(), lab.program([{"db": "shop", "level": "read"}])
+    put = lambda i: {"insert": "t", "documents": [{"_id": i}]}
+    status, r = ask(p, [put(1), {"find": "t"}, {"count": "orders"}])
+    same((status, r["ok"], len(r["results"]), r["results"][1]["cursor"]["firstBatch"], r["results"][2]["n"]), (200, 1, 3, [{"_id": 1}], 500))
+    status, _, content = p.send(json.dumps({"commands": [{"count": "t", "$db": "shop"}]}).encode(), path="/v1/batch")
+    same((status, json.loads(content)), (200, {"results": [{"n": 1, "ok": 1}], "ok": 1}))
+    # the first that fails is the last, unless told otherwise
+    same([len(ask(p, [put(2), put(1), put(3)], **m)[1]["results"]) for m in ({}, {"ordered": False})], [2, 3])
+    same(p.ok({"count": "t"})["n"], 3)
+    same([x.get("code") for x in ask(p, [{"find": "t", "filter": {"$no": 1}}, put(9)])[1]["results"]], [2])
+    # each command has the rights of the key, and nothing that has no door gets in between others
+    same([x.get("code") for x in ask(reader, [{"count": "t"}, put(9)])[1]["results"]], [None, 13])
+    same([x.get("code") for x in ask(p, [{"count": "things", "$db": "other"}])[1]["results"]], [13])
+    for bad in ({"createUser": "x", "pwd": "x", "roles": []}, {"dropDatabase": 1}, {"explain": {"insert": "t"}}, {"commands": []}, {}, {"eval": "1"}):
+        same((bad, ask(p, [put(9), bad])[0]), (bad, 403))
+    for bad in ([], [1], [put(9)] * 101, "x", {}):
+        same(ask(p, bad)[0], 400)
+    for more in ({"lsid": 1}, {"transaction": 1}, {"writeConcern": {"w": 1}}, {"ordered": False, "transaction": True}, {"impersonatedUser": "boss"}):
+        same((more, ask(p, [put(9)], **more)[0]), (more, 400))
+    same(p.ok({"count": "t", "query": {"_id": 9}})["n"], 0)
+    same(p.send(b"{}", path="/v1/batch", method="GET")[0], 405)
+    same(Program(p.port, "kalki_api_x").send(b"{}", path="/v1/batch")[0], 401)
+    same(p.send(b"{}", {"Origin": "https://evil.example"}, path="/v1/batch")[0], 403)
+    # without a replica set there are no transactions, and then nothing is done
+    status, r = ask(p, [put(20), put(21)], transaction=True)
+    same((status, r["ok"], r["failed"], p.ok({"count": "t"})["n"]), (400, 0, 0, 3))
+
+
+@test
+def batches_keep_to_the_limits(b):
+    lab = Lab(b)
+    p = lab.program(limits={"minute": 10})
+    same(ask(p, [{"count": "orders"}] * 6)[0], 200)
+    status, r = ask(p, [{"count": "orders"}] * 6)
+    same((status, "10 commands a minute" in r["errmsg"]), (429, True))
+    # the time of the key is for all of them together
+    p = lab.program(limits={"seconds": 1})
+    slow = {"aggregate": "orders", "pipeline": [{"$match": {"n": {"$gte": 0}}}, *[{"$lookup": {"from": "orders", "as": f"x{i}", "pipeline": [{"$match": {"$expr": {"$ne": ["$n", {"$rand": {}}]}}}, {"$count": "n"}]}} for i in range(9)]], "cursor": {}}
+    start = time.time()
+    status, r = ask(p, [slow] * 20, ordered=False)
+    assert status == 200 and time.time() - start < 4 and r["results"][-1]["ok"] == 0, (status, time.time() - start)
+    # and so is the size of the answer
+    p = lab.program()
+    lab.run({"insert": "big", "documents": [{"_id": i, "x": "x" * 5_000_000} for i in range(3)], "$db": "shop"})
+    status, r = ask(p, [{"find": "big"}] * 100)
+    same((status, r["results"][-1]["code"], len(r["results"]) < 5), (200, 10334, True))
+
+
+@test
+def the_atlas_data_api(b):
+    lab = Lab(b)
+    p, reader = lab.program(), lab.program([{"db": "shop", "level": "read"}])
+    def act(name, who=p, accept="application/json", kind="application/json", key="apiKey", path="/app/data-x/endpoint/data/v1/action/", more=None, **body):
+        status, h, content = who.send(json.dumps({"dataSource": "Cluster0", "database": "shop", "collection": "t", **body}).encode(), {"Authorization": None, key: who.key, "Content-Type": kind, "Accept": accept, **(more or {})}, path=path + name)
+        return status, json.loads(content)
+    ok = lambda *a, **k: (lambda r: r[1] if r[0] == 200 else 1 / 0)(act(*a, **k))
+    one = ok("insertOne", document={"n": 1, "at": {"$date": "2024-01-02T03:04:05Z"}, "big": {"$numberLong": "5"}})["insertedId"]
+    assert ObjectId.is_valid(one)
+    same(ok("findOne", filter={"_id": {"$oid": one}}), {"document": {"_id": one, "n": 1, "at": "2024-01-02T03:04:05.000Z", "big": 5}})
+    same(ok("findOne", filter={"n": 1}, accept="application/ejson", kind="application/ejson")["document"]["_id"], {"$oid": one})
+    same(ok("findOne", filter={"n": 77}), {"document": None})
+    same(ok("insertMany", documents=[{"_id": 1, "n": 2}, {"_id": "b", "n": 3}]), {"insertedIds": [1, "b"]})
+    same(ok("find", filter={"n": {"$gt": 1}}, sort={"n": -1}, projection={"_id": 0}, limit=1), {"documents": [{"n": 3}]})
+    same(ok("find", collection="orders", filter={}, skip=490)["documents"][0]["_id"], 490)
+    same(len(ok("find", collection="orders", filter={})["documents"]), 500)
+    same(ok("updateOne", filter={}, update={"$inc": {"n": 10}}), {"matchedCount": 1, "modifiedCount": 1})
+    same(ok("updateMany", filter={}, update={"$set": {"z": 1}}), {"matchedCount": 3, "modifiedCount": 3})
+    same(ok("updateOne", filter={"_id": 9}, update={"$set": {"z": 1}}, upsert=True), {"matchedCount": 0, "modifiedCount": 0, "upsertedId": 9})
+    same(ok("aggregate", pipeline=[{"$group": {"_id": None, "n": {"$sum": 1}}}]), {"documents": [{"_id": None, "n": 4}]})
+    same([ok("deleteOne", filter={"z": 1}), ok("deleteMany", filter={"z": 1})], [{"deletedCount": 1}, {"deletedCount": 3}])
+    same(ok("findOne", key="api-key", path="/endpoint/data/beta/action/", filter={}), {"document": None})
+    # wrong use must change nothing
+    ok("insertOne", document={"_id": 1, "keep": 1})
+    for name, body in [("deleteMany", {}), ("updateMany", {"filter": {}}), ("updateOne", {"filter": {}, "update": {"a": 1}}), ("updateOne", {"filter": {}, "update": {}}), ("deleteMany", {"filter": {}, "limit": 1}), ("deleteMany", {"filter": []}),
+                       ("insertMany", {"documents": [1]}), ("insertMany", {"documents": []}), ("insertOne", {"document": {"_id": 1}}), ("find", {"filter": {"$no": 1}}), ("find", {"filter": {}, "$db": "other"}), ("insertOne", {"document": {}, "collection": ""})]:
+        status, r = act(name, **body)
+        same((name, body, status, sorted(r)), (name, body, 400, ["error", "error_code", "link"]))
+    same(ok("find", filter={}), {"documents": [{"_id": 1, "keep": 1}]})
+    # the rights are those of the key, whichever way it comes
+    same([act("deleteMany", reader, filter={})[0], act("find", database="other", collection="things", filter={})[0], act("find", database="admin", collection="system.users", filter={})[0]], [403] * 3)
+    same([act("aggregate", reader, pipeline=[{"$out": "t"}])[0], act("aggregate", reader, pipeline=[{"$lookup": {"from": {"db": "other", "coll": "things"}, "as": "x", "pipeline": []}}])[0] in (400, 403)], [403, True])
+    same([act("drop", filter={})[0], act("find/", filter={})[0], act("find", kind="text/plain", filter={})[0], act("find", more={"Origin": "https://x.example"}, filter={})[0]], [404, 404, 415, 403])
+    status, r = act("find", Program(p.port, "nonsense"), filter={})
+    same((status, r["error_code"]), (401, "InvalidSession"))
+    same(p.send(b'{"ping": 1, "$db": "admin"}', {"Authorization": None, "apiKey": p.key})[0], 401)   # only at these addresses
 
 
 if __name__ == "__main__":

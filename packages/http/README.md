@@ -22,6 +22,20 @@ const orders = await db.collection("orders").find({ amount: { $gt: 1 } }).limit(
 | `fetch` | used in the place of the global one |
 | `insecure` | lets the key go over `http://` to another machine, where others could read it |
 
+## Several operations in one request
+
+```js
+const client = connect("https://db.example.com", env.KALKIDB_KEY);
+const [order, stock] = await client.batch((c) => [
+  c.db("shop").collection("orders").insertOne({ item: "tea" }),
+  c.db("shop").collection("stock").findOneAndUpdate({ item: "tea" }, { $inc: { left: -1 } }),
+], { transaction: true });
+```
+
+The function starts the operations with the client `c`, and gives them back in a list, without `await`. They run one after another, up to the first that fails, and `batch` throws its error.
+With `transaction`, all of them are done, or none. Then the server has to be a replica set, and an operation may not need several commands, such as a `bulkWrite` that inserts and deletes.
+If the answer gets lost, a transaction that writes is not sent again: `e.uncertain` is true.
+
 ## When something goes wrong
 
 - **`MongoServerError`** comes from the database, with MongoDB's `code`: 11000 for a value that is there already, 13 for something the key may not do.
@@ -31,8 +45,8 @@ const orders = await db.collection("orders").find({ amount: { $gt: 1 } }).limit(
 ## What is different from the driver
 
 - There are no change streams.
-- Each command is a request of its own, and each part of a long result too.
-- Transactions need a replica set, and each step of one is a request: keep them short.
+- Outside of `batch`, each command is a request of its own, and each part of a long result too.
+- Transactions need a replica set, and each step of one is a request. `batch` needs only one for all.
 
 ## Build it
 

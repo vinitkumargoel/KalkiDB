@@ -1,5 +1,5 @@
 //! The door for programs that speak HTTP: POST /v1/command takes one command of MongoDB's, in JSON or BSON, and gives its reply in the
-//! same form. web.rs reads the requests, and apps.rs knows who has which key. Nothing is kept between two requests but how many
+//! same form. /v1/batch takes several, and data_api.rs knows a third way. web.rs reads the requests, and apps.rs knows who has which key. Nothing is kept between two requests but how many
 //! there were: cursors and transactions are found by their ids, as when a driver uses several connections.
 use crate::apps::{self, App};
 use crate::bson::*;
@@ -8,7 +8,7 @@ use crate::err::*;
 use crate::exec::now_ms;
 use crate::oplog::doc;
 use crate::web::{self, Answer, Request};
-use crate::{auth, ejson, server, work};
+use crate::{auth, data_api, ejson, server, work};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
@@ -115,6 +115,18 @@ impl Door {
         })?;
         Ok(Running(self, a.user))
     }
+    /// Counts so many commands more of a request that is running.
+    fn more(&self, a: &App, n: usize) -> Result<(), (String, u64)> {
+        self.with(a.user, |u| {
+            if u.left < n as f64 {
+                let each = MINUTE.as_secs_f64() / a.minute() as f64;
+                return Err((format!("This key may send {} commands a minute, and has fewer than {} left.", a.minute(), n + 1), ((n as f64 - u.left) * each).ceil() as u64));
+            }
+            u.left -= n as f64;
+            u.calls += n as i64;
+            Ok(())
+        })
+    }
     pub fn room(&self) -> Room<'_> {
         Room(self, 0)
     }
@@ -133,7 +145,8 @@ impl Door {
     }
     /// Whose key this is, or the answer for whoever it is.
     pub fn enter(&self, srv: &Server, r: &Request, client: IpAddr, server: IpAddr) -> Result<App, Answer> {
-        let key = r.auth.split_once(' ').filter(|(k, _)| k.eq_ignore_ascii_case("bearer")).map(|(_, k)| k.trim());
+        let own = Some(&r.key[..]).filter(|k| !k.is_empty() && data_api::action(&r.path).is_some());
+        let key = own.or_else(|| r.auth.split_once(' ').filter(|(k, _)| k.eq_ignore_ascii_case("bearer")).map(|(_, k)| k.trim()));
         let no = |why: &str| {
             let mut a = refuse(r, "401 Unauthorized", 18, why);
             a.more.push_str("WWW-Authenticate: Bearer realm=\"KalkiDB\"\r\n");
@@ -166,12 +179,12 @@ impl Door {
 fn wants_bson(r: &Request) -> bool {
     if r.accept.contains(BSON) { true } else { is(r, BSON) && !r.accept.contains(JSON) }
 }
-fn is(r: &Request, kind: &str) -> bool {
+pub fn is(r: &Request, kind: &str) -> bool {
     r.kind.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(kind)
 }
 /// Is the request of a kind that can be read?
 pub fn reads(r: &Request) -> bool {
-    is(r, JSON) || is(r, BSON)
+    is(r, JSON) || if data_api::action(&r.path).is_some() { is(r, data_api::EJSON) } else { is(r, BSON) }
 }
 fn write(r: &Request, code: &'static str, d: Vec<u8>) -> Answer {
     let more = "Cache-Control: no-store\r\n".to_string();
@@ -194,6 +207,9 @@ fn problem(code: i32, why: &str) -> Vec<u8> {
 }
 /// An answer from the door itself, in the form of a command that failed.
 pub fn refuse(r: &Request, status: &'static str, code: i32, why: &str) -> Answer {
+    if data_api::action(&r.path).is_some() {
+        return data_api::refuse(status, code, why);
+    }
     write(r, status, problem(code, why))
 }
 pub fn busy(r: &Request) -> Answer {
@@ -212,11 +228,10 @@ pub fn health(srv: &Server, r: &Request) -> Answer {
         }),
     )
 }
-/// The command as it will run: within the time that the key has.
-fn limited(srv: &Server, a: &App, body: &[u8], name: &str) -> Vec<u8> {
-    let most = a.seconds() * 1000;
+/// The command as it will run: within so many milliseconds.
+fn limited(srv: &Server, most: i64, body: &[u8]) -> Vec<u8> {
     // a cursor goes by the time of the command that opened it
-    let time = (name != "getMore").then(|| match get(body, b"maxTimeMS") {
+    let time = (name_of(body) != "getMore").then(|| match get(body, b"maxTimeMS") {
         Some(e) if !e.is_num() => V { t: e.t, b: e.v.into() },
         Some(e) if e.as_f64() > 0.0 && e.as_f64() <= most as f64 => V { t: e.t, b: e.v.into() },
         _ => V::i64(most),
@@ -230,56 +245,311 @@ fn limited(srv: &Server, a: &App, body: &[u8], name: &str) -> Vec<u8> {
         }
     })
 }
-/// Runs the command that a program whose key is right has sent. `there`: whether it still waits for the answer.
-#[allow(clippy::too_many_arguments)]
-pub fn answer(door: &Door, srv: &Server, a: &App, r: &Request, addr: &str, client: IpAddr, server: IpAddr, body: Vec<u8>, there: &dyn Fn() -> bool) -> Answer {
-    let ticket = match door.begin(a) {
-        Ok(t) => t,
-        Err((why, secs)) => {
-            let mut a = refuse(r, "429 Too Many Requests", 91, &why);
-            a.more.push_str(&format!("Retry-After: {}\r\n", secs.max(1)));
-            return a;
+/// A request of a program whose key is right.
+pub struct Caller<'a> {
+    pub door: &'a Door,
+    pub srv: &'a Server,
+    pub app: &'a App,
+    pub r: &'a Request,
+    /// Where its connection comes from, where the program is, and which address of ours it came to.
+    pub addr: &'a str,
+    pub client: IpAddr,
+    pub server: IpAddr,
+    /// Whether it still waits for the answer.
+    pub there: &'a dyn Fn() -> bool,
+}
+/// Why a command is not carried out: the status, MongoDB's code, and what to tell.
+pub type No = (&'static str, i32, String);
+pub const BAD: &str = "400 Bad Request";
+/// Runs commands one after another, as one connection would, until the time of the key is over.
+pub struct Runner<'a> {
+    c: &'a Caller<'a>,
+    sess: crate::cmd::Session,
+    until: Instant,
+}
+impl<'a> Runner<'a> {
+    pub fn new(c: &'a Caller<'a>) -> Runner<'a> {
+        let sess = web::session(c.srv, &format!("KalkiDB HTTP {}", c.app.label), c.addr, c.client, c.server, Some(&((c.app.name(), "$external".into()), c.app.user)));
+        Runner { c, sess, until: Instant::now() + Duration::from_secs(c.app.seconds() as u64) }
+    }
+    fn left(&self) -> i64 {
+        self.until.saturating_duration_since(Instant::now()).as_millis() as i64
+    }
+    /// The reply to a command that `check` has passed.
+    pub fn run(&mut self, body: &[u8]) -> Result<Vec<u8>, No> {
+        let late = || (BAD, TIMEOUT, "The command took too long, or the server can't read it.".to_string());
+        let left = self.left();
+        if left == 0 {
+            return Err(late());
         }
-    };
-    let body = if is(r, BSON) {
-        match validate_sent(&body) {
-            Ok(d) if d.len() == body.len() => body,
-            _ => return refuse(r, "400 Bad Request", 22, "This is no BSON document."),
-        }
-    } else {
-        match ejson::read_document(&body) {
-            // (JSON can say what BSON can't, such as a name with a NUL in it)
-            Ok(d) if validate_sent(&d).is_ok_and(|v| v.len() == d.len()) => d,
-            Ok(_) => return refuse(r, "400 Bad Request", 22, "This JSON is no valid document."),
-            Err(e) => return refuse(r, "400 Bad Request", 9, &format!("This is no valid JSON: {}", e.msg)),
-        }
-    };
-    let first = iter(&body).next();
-    let name = first.as_ref().map_or("", |e| std::str::from_utf8(e.key).unwrap_or(""));
-    let within = |name: &str| if name == "explain" { first.as_ref().filter(|e| e.t == DOC).and_then(|e| iter(e.v).next()).is_none_or(|e| EXPLAINED.iter().any(|k| k.as_bytes() == e.key)) } else { true };
-    if !COMMANDS.contains(&name) || !within(name) {
+        self.hurry(body, left).ok_or_else(late)
+    }
+    fn hurry(&mut self, body: &[u8], most: i64) -> Option<Vec<u8>> {
+        let (srv, until) = (self.c.srv, self.until.max(Instant::now()) + GRACE);
+        let body = limited(srv, most, body);
+        let stats = srv.thread_stats();
+        let o = web::run_while(srv, &mut self.sess, &stats, &body, &|| (self.c.there)() && !srv.quit.load(Acquire) && Instant::now() < until);
+        srv.retire(&stats);
+        o
+    }
+    /// Ends a transaction that failed, also when nobody waits any more: what it has locked must not stay so.
+    fn abort(&mut self, end: &[u8]) {
+        let stats = self.c.srv.thread_stats();
+        web::run(self.c.srv, &mut self.sess, &stats, end);
+        self.c.srv.retire(&stats);
+    }
+}
+fn name_of(d: &[u8]) -> &str {
+    iter(d).next().map_or("", |e| std::str::from_utf8(e.key).unwrap_or(""))
+}
+/// Is there a door for this command?
+fn check(d: &[u8]) -> Result<(), No> {
+    let name = name_of(d);
+    let within = || iter(d).next().filter(|e| e.t == DOC).and_then(|e| iter(e.v).next()).is_none_or(|e| EXPLAINED.iter().any(|k| k.as_bytes() == e.key));
+    if !COMMANDS.contains(&name) || name == "explain" && !within() {
         let shown: String = name.chars().filter(|c| !c.is_control()).take(60).collect();
-        return refuse(r, "403 Forbidden", 13, &format!("\"{shown}\" is no command that can be used over HTTP. The command has to be the first field. There are: {}.", COMMANDS.join(", ")));
+        return Err(("403 Forbidden", 13, format!("\"{shown}\" is no command that can be used over HTTP. The command has to be the first field. There are: {}.", COMMANDS.join(", "))));
     }
-    if opt_str(&body, "$db").is_none() {
-        return refuse(r, "400 Bad Request", 40571, "Name the database in the field \"$db\".");
+    if opt_str(d, "$db").is_none() {
+        return Err((BAD, 40571, "Name the database in the field \"$db\".".into()));
     }
-    let body = limited(srv, a, &body, name);
-    let until = Instant::now() + Duration::from_secs(a.seconds() as u64) + GRACE;
-    let wanted = || there() && !srv.quit.load(Acquire) && Instant::now() < until;
-    let mut sess = web::session(srv, &format!("KalkiDB HTTP {}", a.label), addr, client, server, Some(&((a.name(), "$external".into()), a.user)));
-    let stats = srv.thread_stats();
-    let o = web::run_while(srv, &mut sess, &stats, &body, &wanted);
-    srv.retire(&stats);
-    drop(ticket);
-    let Some(o) = o else { return refuse(r, "400 Bad Request", TIMEOUT, "The command took too long, or the server can't read it.") };
-    let failed = !get(&o, b"ok").is_some_and(|x| x.truthy());
-    let code = match opt_int(&o, "code", 0) {
-        _ if !failed => "200 OK",
+    Ok(())
+}
+pub fn failed(reply: &[u8]) -> bool {
+    !get(reply, b"ok").is_some_and(|x| x.truthy())
+}
+fn status(reply: &[u8]) -> &'static str {
+    match opt_int(reply, "code", 0) {
+        _ if !failed(reply) => "200 OK",
         13 => "403 Forbidden",
-        _ => "400 Bad Request",
+        _ => BAD,
+    }
+}
+fn too_many(r: &Request, why: &str, secs: u64) -> Answer {
+    let mut a = refuse(r, "429 Too Many Requests", 91, why);
+    a.more.push_str(&format!("Retry-After: {}\r\n", secs.max(1)));
+    a
+}
+fn read_body(r: &Request, body: Vec<u8>) -> Result<Vec<u8>, No> {
+    if is(r, BSON) {
+        return match validate_sent(&body) {
+            Ok(d) if d.len() == body.len() => Ok(body),
+            _ => Err((BAD, 22, "This is no BSON document.".into())),
+        };
+    }
+    match ejson::read_document(&body) {
+        // (JSON can say what BSON can't, such as a name with a NUL in it)
+        Ok(d) if validate_sent(&d).is_ok_and(|v| v.len() == d.len()) => Ok(d),
+        Ok(_) => Err((BAD, 22, "This JSON is no valid document.".into())),
+        Err(e) => Err((BAD, 9, format!("This is no valid JSON: {}", e.msg))),
+    }
+}
+pub fn answer(c: &Caller, body: Vec<u8>) -> Answer {
+    let _ticket = match c.door.begin(c.app) {
+        Ok(t) => t,
+        Err((why, secs)) => return too_many(c.r, &why, secs),
     };
-    write(r, code, o)
+    let done = read_body(c.r, body).and_then(|d| match &c.r.path[..] {
+        "/v1/command" => {
+            check(&d)?;
+            let o = Runner::new(c).run(&d)?;
+            Ok(write(c.r, status(&o), o))
+        }
+        "/v1/batch" => batch(c, &d),
+        _ => data_api::answer(c, &d).map(|(json, o)| data_api::write(json, o)),
+    });
+    done.unwrap_or_else(|(status, code, why)| refuse(c.r, status, code, &why))
+}
+
+// ---- several commands in one request ----
+
+/// How many commands one request can have, and the bytes of all their replies.
+const MOST: usize = 100;
+const MUCH: usize = 32 << 20;
+/// How often a transaction runs again that came into conflict with another one.
+const AGAIN: i64 = 10;
+
+/// {"commands": [..], "$db": the database of those that name none, "transaction": true, "ordered": false}
+/// Each command has its reply in `results`. After one that failed, the others don't run, unless `ordered` is false.
+fn batch(c: &Caller, d: &[u8]) -> Result<Answer, No> {
+    let bad = |why: String| Err((BAD, 9, why));
+    let whole = |e: &El| e.truthy();
+    let mut all = None;
+    let (mut one, mut ordered) = (false, true);
+    for e in iter(d) {
+        match e.key {
+            b"commands" if e.t == ARRAY => all = Some(e),
+            b"$db" if e.t == STR => {}
+            b"transaction" if e.t == BOOL => one = whole(&e),
+            b"ordered" if e.t == BOOL => ordered = whole(&e),
+            b"writeConcern" | b"readConcern" if e.t == DOC => {}
+            k => return bad(format!("\"{}\" is wrong here. There are: commands (a list), $db, transaction, ordered, readConcern and writeConcern.", String::from_utf8_lossy(k))),
+        }
+    }
+    let concern = |k: &str| get(d, k.as_bytes());
+    if !one && (concern("readConcern").is_some() || concern("writeConcern").is_some()) {
+        return bad("readConcern and writeConcern are for a transaction. Otherwise each command has its own.".into());
+    }
+    if one && !ordered {
+        return bad("A transaction is always ordered.".into());
+    }
+    let Some(all) = all else { return bad("\"commands\" has to be a list of commands.".into()) };
+    let mut list = vec![];
+    for (i, e) in iter(all.v).enumerate() {
+        if i == MOST {
+            return bad(format!("A request can have {MOST} commands."));
+        }
+        if e.t != DOC {
+            return bad(format!("Command {i} is no document."));
+        }
+        let own = get(e.v, b"$db").is_some();
+        let x = doc(|o| {
+            iter(e.v).for_each(|f| o.el(&f));
+            if let Some(db) = get(d, b"$db").filter(|_| !own) {
+                o.el(&db);
+            }
+        });
+        check(&x).map_err(|(s, n, why)| (s, n, format!("Command {i}: {why}")))?;
+        if one && (["commitTransaction", "abortTransaction", "endSessions", "getMore", "killCursors"].contains(&name_of(&x)) || ["lsid", "txnNumber", "autocommit", "startTransaction", "readConcern", "writeConcern"].iter().any(|k| get(&x, k.as_bytes()).is_some())) {
+            return bad(format!("Command {i}: the transaction of a request begins and ends by itself, so its commands can't name a session, a cursor or a concern."));
+        }
+        list.push(x);
+    }
+    if list.is_empty() {
+        return bad("\"commands\" is empty.".into());
+    }
+    if let Err((why, secs)) = c.door.more(c.app, list.len() - 1) {
+        return Ok(too_many(c.r, &why, secs));
+    }
+    let mut run = Runner::new(c);
+    if one {
+        return Ok(together(c, &mut run, d, &list));
+    }
+    let (mut results, mut size) = (vec![], 0);
+    for x in &list {
+        let o = run.run(x).unwrap_or_else(|(_, code, why)| problem(code, &why));
+        let bad = failed(&o) || get(&o, b"writeErrors").is_some();
+        size += o.len();
+        // (what it did is done, so this may not look as if it had failed)
+        let o = if size > MUCH { problem(10334, "The command ran, but the replies are too large together. Send fewer commands in one request, or ask for less.") } else { o };
+        results.push(o);
+        if bad && ordered || size > MUCH || !(c.there)() {
+            break;
+        }
+    }
+    Ok(write(c.r, "200 OK", reply(&results, None)))
+}
+fn reply(results: &[Vec<u8>], why: Option<(usize, &[u8])>) -> Vec<u8> {
+    doc(|o| {
+        if let Some((at, e)) = why {
+            iter(e).for_each(|e| o.el(&e));
+            o.int("failed", at as i64);
+            return;
+        }
+        let at = o.begin_el(ARRAY, b"results");
+        results.iter().enumerate().for_each(|(i, r)| o.raw(DOC, &idx(i), r));
+        o.end(at);
+        o.f64("ok", 1.0);
+    })
+}
+/// All commands as one transaction: each is done, or none. It has the replies only if all is done; otherwise the first error, and
+/// which command had it.
+fn together(c: &Caller, run: &mut Runner, d: &[u8], list: &[Vec<u8>]) -> Answer {
+    let id = doc(|o| o.bin("id", 4, &random_bytes::<16>()));
+    let mine = |o: &mut Vec<u8>, n: i64| {
+        o.doc("lsid", &id);
+        o.i64("txnNumber", n);
+        o.bool("autocommit", false);
+    };
+    let end = |name: &str, n: i64| {
+        doc(|o| {
+            o.i32(name, 1);
+            o.str("$db", "admin");
+            mine(o, n);
+            if let Some(w) = get(d, b"writeConcern").filter(|_| name == "commitTransaction") {
+                o.el(&w);
+            }
+        })
+    };
+    let mut n = 0;
+    loop {
+        n += 1;
+        let (mut results, mut size, mut why) = (vec![], 0, None);
+        for (i, x) in list.iter().enumerate() {
+            let x = doc(|o| {
+                // the cursor ends with the transaction, so all has to be in the first batch
+                let find = name_of(x) == "find" && get(x, b"batchSize").is_none();
+                iter(x).for_each(|e| match e.key {
+                    b"cursor" if name_of(x) == "aggregate" && e.t == DOC && get(e.v, b"batchSize").is_none() => {
+                        let at = o.begin_el(DOC, b"cursor");
+                        iter(e.v).for_each(|e| o.el(&e));
+                        o.i32("batchSize", i32::MAX);
+                        o.end(at);
+                    }
+                    _ => o.el(&e),
+                });
+                if find {
+                    o.i32("batchSize", i32::MAX);
+                }
+                mine(o, n);
+                if i == 0 {
+                    o.bool("startTransaction", true);
+                    if let Some(r) = get(d, b"readConcern") {
+                        o.el(&r);
+                    }
+                }
+            });
+            let r = run.run(&x).unwrap_or_else(|(_, code, why)| problem(code, &why));
+            size += r.len();
+            let open = get(&r, b"cursor").and_then(|c| get(c.v, b"id")).is_some_and(|i| i.as_i64().unwrap_or(0) != 0);
+            let first = get(&r, b"writeErrors").and_then(|l| iter(l.v).next()).filter(|e| e.t == DOC);
+            let e = if failed(&r) {
+                Some(r.clone())
+            } else if let Some(e) = first {
+                Some(doc(|o| {
+                    o.f64("ok", 0.0);
+                    iter(e.v).filter(|f| f.key != b"index").for_each(|f| o.el(&f));
+                }))
+            } else if open || size > MUCH {
+                Some(problem(10334, "The replies of a transaction have to fit into one answer. Ask for less."))
+            } else {
+                None
+            };
+            if let Some(e) = e {
+                why = Some((i, e));
+                break;
+            }
+            results.push(r);
+        }
+        let (at, e) = match why {
+            None => match run.run(&end("commitTransaction", n)) {
+                Ok(o) if !failed(&o) => {
+                    let mut all = reply(&results, None);
+                    if let Some(w) = get(&o, b"writeConcernError") {
+                        all.pop();
+                        all.el(&w);
+                        all.push(0);
+                        let len = all.len() as u32;
+                        all[..4].copy_from_slice(&len.to_le_bytes());
+                    }
+                    return write(c.r, "200 OK", all);
+                }
+                Ok(o) => (list.len(), o),
+                // whether it is done nobody knows, so nothing may look as if it weren't
+                Err((_, code, why)) => return write(c.r, "500 Internal Server Error", reply(&[], Some((list.len(), &problem(code, &format!("{why} The transaction may have been done all the same.")))))),
+            },
+            Some(w) => {
+                run.abort(&end("abortTransaction", n));
+                w
+            }
+        };
+        let label = |l: &[u8]| get(&e, b"errorLabels").is_some_and(|x| iter(x.v).any(|x| x.as_str().is_some_and(|s| s.as_bytes() == l)));
+        if label(b"TransientTransactionError") && !label(b"UnknownTransactionCommitResult") && n < AGAIN && run.left() > 0 && (c.there)() {
+            std::thread::sleep(Duration::from_millis((n * n + random_bytes::<1>()[0] as i64 % 8) as u64));
+            continue;
+        }
+        return write(c.r, status(&e), reply(&[], Some((at, &e))));
+    }
 }
 
 #[cfg(test)]

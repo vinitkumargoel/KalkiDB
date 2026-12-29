@@ -87,7 +87,7 @@ const concernOf = (o) => {
 };
 
 /** What there is of a client whichever way its commands go: `run(db, command, options, list, check)`, which a package adds, carries out one.
- * `list`: the name of a list of the command, its documents as BSON, and whether the command can be sent `once` more. */
+ * `list`: the name of a list of the command, its documents as BSON, whether the command can be sent `once` more, and whether `more` follow. */
 class BaseClient extends EventEmitter {
   constructor(options) {
     super();
@@ -239,7 +239,7 @@ class Collection {
         }
         const c = put({ [kind]: this.collectionName, ordered }, options, kind === "insert" ? ["bypassDocumentValidation", "comment"] : kind === "delete" ? ["let", "comment"] : WRITE);
         const name = { insert: "documents", update: "updates", delete: "deletes" }[kind];
-        const r = await this.#run(concerned(c, options, this), options, { name, docs, once: at.slice(from, from + docs.length).every((i) => once(steps[i])) });
+        const r = await this.#run(concerned(c, options, this), options, { name, docs, once: at.slice(from, from + docs.length).every((i) => once(steps[i])), more: from + docs.length < at.length || at !== runs.at(-1).at });
         result.add(kind, r, (i) => at[from + i]);
         for (const e of r.writeErrors ?? []) {
           errors.push(e);

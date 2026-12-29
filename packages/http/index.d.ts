@@ -158,6 +158,12 @@ export class Client {
   startSession(options?: { defaultTransactionOptions?: TransactionOptions }): ClientSession;
   withSession<R>(f: (session: ClientSession) => Promise<R>): Promise<R>;
   withSession<R>(options: { defaultTransactionOptions?: TransactionOptions }, f: (session: ClientSession) => Promise<R>): Promise<R>;
+  /**
+   * Sends several operations in one request. The function starts them with the client it gets, and gives back a list of them without
+   * waiting: `client.batch((c) => [c.db("shop").collection("orders").insertOne({}), ...])`. They run one after another, up to the first that fails.
+   * `transaction`: all is done, or nothing. The server has to be a replica set for that.
+   */
+  batch<T extends readonly unknown[]>(f: (client: Client) => readonly [...T], options?: { transaction?: boolean }): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }>;
   /** Does nothing. It is here for code that closes other clients. */
   close(): Promise<void>;
   [Symbol.asyncDispose](): Promise<void>;

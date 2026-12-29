@@ -6,7 +6,7 @@ import make from "./driver.js";
 class EventEmitter {}
 // a document of 16 MB still fits into what the server takes, 24 MB, but no two of them
 const { BaseClient, ChangeStream, ...driver } = make({ BSON, EventEmitter, randomUUID: () => crypto.randomUUID(), most: 100_000, much: 20_000_000 });
-const { MongoError, MongoAPIError } = driver;
+const { MongoError, MongoAPIError, MongoServerError } = driver;
 const KIND = "application/bson";
 const TIMEOUT = 125_000; // Cloudflare waits no longer
 // answers of whatever stands before the database when it didn't get one from there
@@ -59,6 +59,80 @@ const known = (url, key) => {
 };
 const FORGET = 20 * 60_000; // the server forgets sessions after 30 minutes
 
+const isHarmless = (name, command) => {
+  const last = command.pipeline?.at?.(-1);
+  return HARMLESS.includes(name) || (name === "aggregate" && !(last && ("$out" in last || "$merge" in last)));
+};
+const repeatable = (name, list) => list?.once || name === "findAndModify";
+
+/** What `batch` gives to its function: a client whose commands wait until they can go together. */
+class Batch extends BaseClient {
+  #parent;
+  #how;
+  #waiting = [];
+  constructor(parent, how) {
+    super(parent.options);
+    this.#parent = parent;
+    this.#how = how;
+  }
+  run(db, command, options, list, check = true) {
+    const waiting = this.#waiting;
+    if (options?.session) return Promise.reject(new MongoAPIError("a batch has no sessions: use its option transaction"));
+    if (this.#how.transaction && (!waiting || list?.more)) return Promise.reject(new MongoAPIError("this operation needs more than one command, so it can't be in a transaction of one request"));
+    // whatever an operation still wants after its first command
+    if (!waiting) return this.#parent.run(db, command, options, list, check);
+    return new Promise((yes, no) => waiting.push({ db, command, options, list, check, yes, no }));
+  }
+  drop() {
+    for (const w of this.#waiting) w.no(new MongoAPIError("the batch was not sent"));
+    this.#waiting = undefined;
+  }
+  async send(send, number, giveBack) {
+    const all = this.#waiting;
+    const { transaction = false } = this.#how;
+    this.#waiting = undefined;
+    if (!all.length) return;
+    const own = [];
+    let lost = false;
+    try {
+      const commands = all.map(({ db, command, options, list }) => {
+        if (transaction) delete command.writeConcern; // it has one for all
+        else if (repeatable(Object.keys(command)[0], list)) own.push(number(command));
+        const c = this.encode(db, command, options);
+        return list ? withList(c, list.name, list.docs) : c;
+      });
+      const harmless = all.every(({ command }) => isHarmless(Object.keys(command)[0], command));
+      const numbered = !transaction && all.every(({ command }) => command.txnNumber !== undefined || isHarmless(Object.keys(command)[0], command));
+      const head = BSON.serialize({ transaction, ...(transaction && this.writeConcern ? { writeConcern: this.writeConcern } : {}) });
+      const r = BSON.deserialize(await send("/v1/batch", withList(head, "commands", commands), harmless, numbered), { raw: true, fieldsAsRaw: { results: true } });
+      if (Number(r.ok) !== 1) {
+        const { failed, ...e } = r;
+        const error = this.failed(BSON.deserialize(BSON.serialize(e)));
+        // what others hear is that nothing was done: the one that failed says why
+        all[failed]?.no(error);
+        for (const w of all) w.no(error);
+        return;
+      }
+      all.forEach((w, i) => {
+        try {
+          if (i < r.results.length) w.yes(this.decode(r.results[i], w.options, w.check));
+          else w.no(new MongoAPIError("this command didn't run, because one before it failed"));
+        } catch (e) {
+          w.no(e);
+        }
+      });
+      const w = r.writeConcernError;
+      if (w) throw new MongoServerError(BSON.deserialize(w));
+    } catch (e) {
+      lost = e instanceof NetworkError;
+      for (const w of all) w.no(e);
+      if (!lost) throw e;
+    } finally {
+      if (!lost) for (const s of own) if (s) giveBack(s);
+    }
+  }
+}
+
 class Client extends BaseClient {
   #key;
   #known;
@@ -95,55 +169,88 @@ class Client extends BaseClient {
     }
     return this.#known.once;
   }
-  /** Runs one command. `list`: the name of a list of it, its documents as BSON, and whether it can be sent once more. */
+  /** Gives a write a number by which the server knows it again, and a session, which numbers one write at a time: to be given back. */
+  #number(command) {
+    const { free } = this.#known;
+    let s;
+    do s = free.pop(); while (s && Date.now() - s.used > FORGET);
+    s ??= { id: { id: new BSON.UUID() }, number: 0n };
+    s.used = Date.now();
+    command.lsid = s.id;
+    command.txnNumber = ++s.number;
+    return s;
+  }
+  #giveBack(s) { if (this.#known.free.length < 100) this.#known.free.push(s); }
+  /** Sends a request until it is answered. `harmless`: it can be sent again; `numbered`: it can be if the server knows it again. */
+  async #send(path, sent, harmless, numbered) {
+    for (let left = this.options.retries ?? 2, tries = 0; ; left--, tries++) {
+      let r, error;
+      try {
+        r = await this.#fetch(path, sent);
+      } catch (e) {
+        error = e;
+      }
+      const busy = r?.ours && [429, 503].includes(r.status);
+      if (r?.ours && !busy) return r.bytes;
+      const late = error?.name === "TimeoutError";
+      const lost = r ? NO_ANSWER.includes(r.status) : !late;
+      // (when it is busy, the database says so before it does anything)
+      const may = left > 0 && (busy ? !(r.after > 2) : lost && (harmless || (numbered && (await this.#once()))));
+      if (may) {
+        await wait(busy ? (r.after || 1) * 1000 : 50 * 4 ** tries * (0.5 + Math.random() / 2));
+        continue;
+      }
+      if (busy) return r.bytes;
+      const uncertain = !harmless && (!r || r.status >= 500);
+      const why = late ? "the database took too long to answer" : error ? `the database can't be reached: ${error.message}` : explain(r);
+      throw new NetworkError(uncertain ? `${why}. The write may have been done all the same` : why, { uncertain, ...(r ? { status: r.status } : {}), ...(error ? { cause: error } : {}) });
+    }
+  }
+  /** Runs one command. `list`: the name of a list of it, its documents as BSON, and whether it can be sent `once` more. */
   async run(db, command, options, list, check = true) {
     const name = Object.keys(command)[0];
     const session = options?.session;
-    const last = command.pipeline?.at?.(-1);
-    const harmless = HARMLESS.includes(name) || (name === "aggregate" && !(last && ("$out" in last || "$merge" in last)));
-    // a write has a number by which the server knows it again. One session numbers one write at a time.
-    let numbered;
-    if (!session?.inTransaction() && this.#known.once !== false && (list?.once || name === "findAndModify")) {
-      if (session) command.txnNumber = session.next();
-      else {
-        const { free } = this.#known;
-        do numbered = free.pop(); while (numbered && Date.now() - numbered.used > FORGET);
-        numbered ??= { id: { id: new BSON.UUID() }, number: 0n };
-        numbered.used = Date.now();
-        command.lsid = numbered.id;
-        command.txnNumber = ++numbered.number;
-      }
-    }
     const inside = session?.inTransaction() && !["commitTransaction", "abortTransaction"].includes(name);
+    let own;
+    if (!session?.inTransaction() && this.#known.once !== false && repeatable(name, list)) {
+      if (session) command.txnNumber = session.next();
+      else own = this.#number(command);
+    }
     let sent = this.encode(db, command, options);
     if (list) sent = withList(sent, list.name, list.docs);
     try {
-      for (let left = this.options.retries ?? 2, tries = 0; ; left--, tries++) {
-        let r, error;
-        try {
-          r = await this.#fetch("/v1/command", sent);
-        } catch (e) {
-          error = e;
-        }
-        if (r?.ours && ![429, 503].includes(r.status)) return this.decode(r.bytes, options, check);
-        const late = error?.name === "TimeoutError";
-        // the database itself says these before it does anything
-        const refused = r?.ours;
-        const lost = !r ? !late : NO_ANSWER.includes(r.status);
-        const may = left > 0 && (refused ? !(r.after > 2) : lost && !inside && (harmless || (command.txnNumber !== undefined && (await this.#once()))));
-        if (may) {
-          await wait(refused ? (r.after || 1) * 1000 : 50 * 4 ** tries * (0.5 + Math.random() / 2));
-          continue;
-        }
-        if (refused) return this.decode(r.bytes, options, check);
-        numbered = undefined; // the server may still be at work in this session
-        const uncertain = !harmless && name !== "getMore" && (!r || r.status >= 500);
-        const why = late ? "the database took too long to answer" : error ? `the database can't be reached: ${error.message}` : explain(r);
-        throw new NetworkError(uncertain ? `${why}. The write may have been done all the same` : why, { uncertain, ...(r ? { status: r.status } : {}), ...(error ? { cause: error } : {}), ...(inside || name === "commitTransaction" ? { errorLabels: [name === "commitTransaction" ? "UnknownTransactionCommitResult" : "TransientTransactionError"] } : {}) });
+      return this.decode(await this.#send("/v1/command", sent, !inside && isHarmless(name, command), !inside && command.txnNumber !== undefined), options, check);
+    } catch (e) {
+      if (e instanceof NetworkError) {
+        own = undefined; // the server may still be at work in this session
+        if (name === "getMore" || (inside && isHarmless(name, command))) Object.assign(e, { uncertain: false });
+        if (name === "commitTransaction") e.errorLabels.push("UnknownTransactionCommitResult");
+        else if (inside) e.errorLabels.push("TransientTransactionError");
       }
+      throw e;
     } finally {
-      if (numbered && this.#known.free.length < 100) this.#known.free.push(numbered);
+      if (own) this.#giveBack(own);
     }
+  }
+  /** Sends the commands of several operations in one request. `f` gets a client, and gives back a list of what it started with that. */
+  async batch(f, options = {}) {
+    const b = new Batch(this, options);
+    const all = f(b);
+    if (!Array.isArray(all)) {
+      Promise.resolve(all).catch(() => {});
+      b.drop();
+      throw new MongoAPIError("the function gives back a list of the operations, without waiting for them");
+    }
+    const done = Promise.all(all);
+    let wrong;
+    done.catch((e) => (wrong ??= e));
+    await wait(0); // now each operation has said what it wants
+    if (wrong) {
+      b.drop(); // one can't be done at all, so none is
+      throw wrong;
+    }
+    await b.send((path, sent, ...how) => this.#send(path, sent, ...how), (c) => this.#known.once !== false && this.#number(c), (s) => this.#giveBack(s));
+    return done;
   }
   /** Change streams need a connection that stays. */
   watch() { throw new MongoAPIError("change streams don't work over HTTP yet"); }
@@ -164,6 +271,6 @@ for (const c of [driver.Db, driver.Collection]) c.prototype.watch = Client.proto
 /** A client for the database at this address, such as "https://db.example.com", with a key from the dashboard. */
 export const connect = (url, key, options) => new Client(url, key, options);
 export { Client, NetworkError, BSON };
-export const { Db, Collection, FindCursor, AggregationCursor, ClientSession, BulkWriteResult, MongoServerError, MongoBulkWriteError } = driver;
-export { MongoError, MongoAPIError };
+export const { Db, Collection, FindCursor, AggregationCursor, ClientSession, BulkWriteResult, MongoBulkWriteError } = driver;
+export { MongoError, MongoAPIError, MongoServerError };
 export { Binary, Decimal128, Double, Int32, Long, MaxKey, MinKey, ObjectId, Timestamp, UUID } from "bson";

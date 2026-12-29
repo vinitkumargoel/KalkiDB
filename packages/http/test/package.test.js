@@ -59,7 +59,7 @@ async function proxy(target) {
     const parts = [];
     q.on("data", (d) => parts.push(d)).on("end", async () => {
       const body = Buffer.concat(parts);
-      const does = q.url === "/v1/command" ? (p.commands.push(BSON.deserialize(body)), p.next.shift()) : (p.health++, undefined);
+      const does = q.url === "/v1/command" || q.url === "/v1/batch" ? (p.commands.push(BSON.deserialize(body)), p.next.shift()) : (p.health++, undefined);
       p.headers = q.headers;
       if (does === "502") return a.writeHead(502, { "Content-Type": "text/html", "CF-Ray": "abc" }).end("<h1>Bad gateway</h1>");
       if (does === "302") return a.writeHead(302, { Location: "/login" }).end();
@@ -210,6 +210,62 @@ test("transactions", async () => {
     }), /no/);
   });
   assert.deepEqual((await t.find({ n: { $exists: true } }).sort({ _id: 1 }).toArray()).map((d) => d.n), [2, 3]);
+});
+
+test("several operations in one request", async () => {
+  const client = connect(beforeSet.url, setKey);
+  const s = client.db("shop").collection("batch");
+  await s.insertOne({ _id: 0, n: 0 });
+  const start = () => (beforeSet.commands = []);
+  start();
+  const [made, found, list, n] = await client.batch((c) => {
+    const b = c.db("shop").collection("batch");
+    return [b.insertOne({ n: 1 }), b.findOne({ _id: 0 }), b.find({}, { projection: { _id: 0 } }).sort({ n: 1 }).toArray(), b.countDocuments()];
+  });
+  assert.deepEqual([made.acknowledged, found, list, n, beforeSet.commands.length, beforeSet.commands[0].commands.length], [true, { _id: 0, n: 0 }, [{ n: 0 }, { n: 1 }], 2, 1, 4]);
+  // up to the first that fails
+  const b = await Promise.allSettled([0]).then(() => {
+    let all;
+    return client.batch((c) => (all = [c.db("shop").collection("batch").insertOne({ _id: 0 }), c.db("shop").collection("batch").insertOne({ _id: 5 })])).then(() => assert.fail(), (e) => Promise.allSettled(all).then((r) => [e, r[1].reason]));
+  });
+  assert.ok(b[0] instanceof MongoServerError && b[0].code === 11000 && b[1] instanceof MongoAPIError, b.join());
+  assert.equal(await s.countDocuments({ _id: 5 }), 0);
+  // a lost answer: sent again if each write is known again
+  beforeSet.next = ["lose"];
+  await client.batch((c) => [1, 2, 3].map((i) => c.db("shop").collection("batch").updateOne({ _id: 0 }, { $inc: { n: i } })));
+  assert.equal((await s.findOne({ _id: 0 })).n, 6);
+  beforeSet.next = ["lose"];
+  await assert.rejects(client.batch((c) => [c.db("shop").collection("batch").updateMany({ _id: 0 }, { $inc: { n: 1 } })]), (e) => e instanceof NetworkError && e.uncertain);
+  assert.equal((await s.findOne({ _id: 0 })).n, 7);
+  // more than the first answer holds
+  await s.insertMany(Array.from({ length: 500 }, (_, i) => ({ _id: 1000 + i })));
+  const [long] = await client.batch((c) => [c.db("shop").collection("batch").find({ _id: { $gte: 1000 } }).toArray()]);
+  assert.equal(long.length, 500);
+  assert.deepEqual(await client.batch(() => []), []);
+  await assert.rejects(client.batch(async (c) => { await c.db("shop").collection("batch").insertOne({ _id: "no" }); }), MongoAPIError);
+  assert.equal(await s.countDocuments({ _id: "no" }), 0);
+});
+
+test("several operations as one transaction", async () => {
+  const client = connect(beforeSet.url, setKey);
+  const s = client.db("shop").collection("together");
+  await s.insertMany([{ _id: "a", n: 5 }, { _id: "b", n: 0 }]);
+  const move = (more = () => []) => client.batch((c) => {
+    const t = c.db("shop").collection("together");
+    return [t.updateOne({ _id: "a" }, { $inc: { n: -1 } }), t.updateOne({ _id: "b" }, { $inc: { n: 1 } }), ...more(t)];
+  }, { transaction: true });
+  beforeSet.commands = [];
+  assert.equal((await move((t) => [t.find().toArray(), t.insertOne({ _id: "c" }), t.deleteOne({ _id: "c" })]))[2].length, 2);
+  assert.equal(beforeSet.commands.length, 1); // five commands, one way there and back
+  await assert.rejects(move((t) => [t.insertOne({ _id: "a" })]), (e) => e instanceof MongoServerError && e.code === 11000);
+  await assert.rejects(move((t) => [t.bulkWrite([{ insertOne: { document: {} } }, { deleteOne: { filter: {} } }])]), MongoAPIError);
+  await assert.rejects(move((t) => [t.updateOne({ _id: "a" }, { n: 100 })]), MongoAPIError); // wrong before anything is sent
+  beforeSet.next = ["lose"]; // done, but nobody can tell
+  await assert.rejects(move(), (e) => e instanceof NetworkError && e.uncertain);
+  assert.deepEqual((await s.find().sort({ _id: 1 }).toArray()).map((d) => d.n), [3, 2]);
+  await Promise.all(Array.from({ length: 12 }, () => move()));
+  assert.deepEqual((await s.find().sort({ _id: 1 }).toArray()).map((d) => d.n), [-9, 14]);
+  await assert.rejects(connect(alone.url, key).batch((c) => [c.db("shop").collection("x").insertOne({})], { transaction: true }), MongoServerError);
 });
 
 test("limits: it waits when the server says so, but not for long", async () => {

@@ -9,7 +9,7 @@ use crate::err::*;
 use crate::rights::On;
 use crate::store::User;
 use crate::tls::Secure;
-use crate::{agents, apps, http, mcp, recent, server, status, waits};
+use crate::{agents, apps, data_api, http, mcp, recent, server, status, waits};
 use aws_lc_rs::constant_time;
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write as _};
@@ -199,7 +199,7 @@ pub struct Request {
     post: bool,
     /// A method that only agents' programs use.
     delete: bool,
-    path: String,
+    pub path: String,
     host: String,
     origin: Option<String>,
     site: String,
@@ -223,6 +223,8 @@ pub struct Request {
     pub via: String,
     // what agents send
     pub auth: String,
+    /// The key of a program that was written for the Atlas Data API.
+    pub key: String,
     pub agent: String,
     pub version: Option<String>,
     pub method: Option<String>,
@@ -498,27 +500,27 @@ impl Visit {
             // whoever has a key in a web page has given it to everyone who sees the page
             _ if r.origin.is_some() || !r.site.is_empty() => http::refuse(r, "403 Forbidden", 13, "Web pages can't use the database themselves, because everyone could read their key. Let your own server or Worker ask it."),
             "/v1/health" if !r.post && !r.delete => http::health(&srv, r),
-            "/v1/command" if !r.post => {
+            p if p != "/v1/command" && p != "/v1/batch" && data_api::action(p).is_none() => http::refuse(r, "404 Not Found", 59, "There is only /v1/command, /v1/batch, /v1/health, and what the Atlas Data API had."),
+            _ if !r.post => {
                 let mut a = http::refuse(r, "405 Method Not Allowed", 59, "Send commands with POST.");
                 a.more.push_str("Allow: POST\r\n");
                 a
             }
-            "/v1/command" => match door.enter(&srv, r, client, server) {
+            _ => match door.enter(&srv, r, client, server) {
                 Err(a) => a,
-                Ok(_) if !http::reads(r) => http::refuse(r, "415 Unsupported Media Type", 9, "Send application/json or application/bson."),
+                Ok(_) if !http::reads(r) => http::refuse(r, "415 Unsupported Media Type", 9, if data_api::action(&r.path).is_some() { "Send application/json or application/ejson." } else { "Send application/json or application/bson." }),
                 Ok(a) => {
                     let mut room = door.room();
                     return Ok(match self.body_in(r, &mut room)? {
                         Some(body) => {
                             self.last = r.closes;
-                            http::answer(door, &srv, &a, r, &addr.to_string(), client, server, body, &|| !left(&self.sock))
+                            http::answer(&http::Caller { door, srv: &srv, app: &a, r, addr: &addr.to_string(), client, server, there: &|| !left(&self.sock) }, body)
                         }
                         None if r.len > http::MAX_BODY || r.chunked => http::refuse(r, "413 Content Too Large", 10334, "A request can have 24 MB. Send large amounts in several."),
                         None => http::busy(r),
                     });
                 }
             },
-            _ => http::refuse(r, "404 Not Found", 59, "There is only /v1/command and /v1/health."),
         };
         // whoever still sends when the connection ends may never read why
         if !r.chunked && !(r.waits && r.len > 0) && r.len <= mcp::MAX_WASTE {
@@ -604,6 +606,7 @@ fn read(head: &str) -> Option<Request> {
             "cookie" => r.cookie = v.into(),
             "if-none-match" => r.tag = v.into(),
             "authorization" => r.auth = v.into(),
+            "apikey" | "api-key" => r.key = v.into(),
             "user-agent" => r.agent = v.into(),
             "mcp-protocol-version" => r.version = Some(v.into()),
             "mcp-method" => r.method = Some(v.into()),

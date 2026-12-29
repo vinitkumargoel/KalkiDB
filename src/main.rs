@@ -77,6 +77,7 @@ mod guard;
 mod hash;
 mod heap;
 mod held;
+mod data_api;
 mod http;
 mod hyperbolic;
 mod ids;

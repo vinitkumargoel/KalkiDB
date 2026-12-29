@@ -98,12 +98,43 @@ npx wrangler deploy
 
 - **The key is a secret.** Whoever has it can do what it may do. Never put it into the code or into a page that a browser loads: let the browser ask your Worker, and the Worker
   the database. The server refuses requests from web pages for this reason.
-- **Each command is one request**, and a Worker may send 50 for each of its own on the Free plan and 10,000 on the paid one. So prefer one `insertMany` to many `insertOne`.
+- **Several operations can go in one request**, which saves the way there and back for each. With `transaction: true`, either all of them are done or none, for which the server has
+  to be a [replica set](docker.md#transactions-and-change-streams):
+
+  ```js
+  const client = connect("https://db.example.com", env.KALKIDB_KEY);
+  const [order] = await client.batch((c) => [
+    c.db("shop").collection("orders").insertOne({ item: "tea" }),
+    c.db("shop").collection("stock").updateOne({ item: "tea" }, { $inc: { left: -1 } }),
+  ], { transaction: true });
+  ```
+- **Otherwise each command is one request**, and a Worker may send 50 for each of its own on the Free plan and 10,000 on the paid one. So also prefer one `insertMany` to many `insertOne`.
   A long result takes a request for each part of it.
 - **The way to the database takes most of the time.** `/time` in the example measures it. Cloudflare can run a Worker [near your server](https://developers.cloudflare.com/workers/configuration/placement/),
   which helps when it sends several commands one after another.
 
 [The package's own page](../packages/http/README.md) has the rest.
+
+### Without a public address
+
+With [Workers VPC](https://developers.cloudflare.com/workers-vpc/), your Workers reach the database through the tunnel, and nobody else has an address to try. In December 2026 it was in beta and
+free, so it may change. The tunnel needs no route for it. With the tunnel's id, which its page shows:
+
+```bash
+npx wrangler vpc service create kalkidb --type http --tunnel-id <id> --hostname localhost --http-port 30017
+```
+
+With Compose, the hostname is `kalkidb`. Put the id that this prints into `wrangler.jsonc`:
+
+```jsonc
+"vpc_services": [{ "binding": "DATABASE", "service_id": "<id>", "remote": true }]
+```
+
+Then send the requests through it. The address only has to look like one, and the key is needed as before:
+
+```js
+connect("http://kalkidb", env.KALKIDB_KEY, { fetch: (url, init) => env.DATABASE.fetch(url, init) })
+```
 
 ## Without Cloudflare
 
@@ -139,6 +170,43 @@ The answer has `"ok": 1`, or `"ok": 0` with `errmsg` and `code`. As with MongoDB
 
 `GET /v1/health` needs no key. It says that the server is on, and whether writes that are sent twice are done once.
 
+### Several commands at once
+
+`POST /v1/batch` runs up to 100 commands one after another. `$db` is for those that name none:
+
+```json
+{ "$db": "shop", "transaction": true, "commands": [
+  { "insert": "orders", "documents": [{ "item": "tea" }] },
+  { "update": "stock", "updates": [{ "q": { "item": "tea" }, "u": { "$inc": { "left": -1 } } }] }
+] }
+```
+
+The answer has the reply of each in `results`.
+
+- **Without `transaction`**, the commands stop after the first that failed or has `writeErrors`, whose reply is then the last. With `"ordered": false` the others run too. The status is 200 either way.
+- **With `transaction`**, a command that fails undoes all. The answer is then that error, with the command's place in `failed`, counted from 0. A transaction that comes into conflict with
+  another one runs again by itself, up to ten times. Its commands can't be `count` or `getMore`, as in every transaction, and their results have to fit into one answer.
+- `readConcern` and `writeConcern` beside `commands` are for the transaction.
+- All commands together have the time that the key allows for one, and each counts towards its commands a minute. Their replies can have 32 MB together.
+
+### From the Atlas Data API
+
+MongoDB ended its Atlas Data API on 30 September 2025. Programs that were written for it can go on with KalkiDB: replace `https://data.mongodb-api.com` by your own address, and the
+API key by one of the dashboard's.
+
+```bash
+curl https://db.example.com/app/data-abcde/endpoint/data/v1/action/findOne -H "apiKey: $KEY" -H "Content-Type: application/json" \
+  -d '{"dataSource": "Cluster0", "database": "shop", "collection": "orders", "filter": {"item": "tea"}}'
+```
+
+There are `findOne`, `find`, `insertOne`, `insertMany`, `updateOne`, `updateMany`, `deleteOne`, `deleteMany` and `aggregate`. The name of the app and `dataSource` mean nothing here.
+We made this from MongoDB's published description, because the service itself is gone. What to know:
+
+- Answers are plain JSON, where ids and dates are text. With `Accept: application/ejson` they keep their types.
+- The key can stand in `apiKey` or in `Authorization: Bearer`. Signing in with an e-mail address or a token of another service doesn't work, nor do requests from web pages.
+- `find` gives everything that fits into 16 MB. When there is more, it is an error, never a part.
+- A field that we don't know is an error, and so is `deleteMany` without a `filter`.
+
 ## What a key may do
 
 | It may | Commands |
@@ -157,5 +225,5 @@ Everything else is refused for every key: users, settings, other databases, chan
 
 ## Not yet
 
-Change streams, sharded clusters (`--shardsvr`, `--configsvr`, `--configdb`), several commands in one request, and OAuth. The door has been tested with Cloudflare's Worker runtime on one machine, but
-not yet through a real tunnel.
+Change streams, sharded clusters (`--shardsvr`, `--configsvr`, `--configdb`) and OAuth. The door has been tested with Cloudflare's Worker runtime on one machine, but
+not yet through a real tunnel, nor with Workers VPC.
