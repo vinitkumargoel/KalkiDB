@@ -1350,7 +1350,7 @@ impl Cursor {
             Some(w) if lead.is_none() && along.is_none() => {
                 let mut o = self.again();
                 (o.q.sort, o.q.limit, o.q.skip) = (self.q.sort.clone(), self.q.limit, self.q.skip);
-                Some((w, o, run.docs, run.keys, self.c.look()?.ids.len() as u64 / 2))
+                Some((w, o, run.docs, run.keys, self.c.look()?.ids.len() as u64))
             }
             _ => None,
         };
@@ -1366,15 +1366,16 @@ impl Cursor {
         let keys = std::mem::take(&mut scan.keys); // the order is that of the documents
         let (mut met, mut edge, mut go) = (0, None, true);
         while go && !scan.done {
-            if let Some((w, other, docs, keys, most)) = wish.as_mut().filter(|w| w.0.rings()) {
-                if run.docs - *docs <= *most {
-                    w.wait(run.docs - *docs, *most * 2, run)?;
+            if let Some((w, other, docs, keys, all)) = wish.as_mut().filter(|w| w.0.rings()) {
+                let early = cols::early(run.docs - *docs, *all);
+                if early {
+                    w.wait(run.docs - *docs, *all, run)?;
                     if !w.came(&*c.look()?) {
                         continue;
                     }
                 }
                 let was = (run.docs, run.keys);
-                if run.docs - *docs <= *most {
+                if early {
                     (run.docs, run.keys) = (*docs, *keys);
                     if other.sort_by_columns(db, run, top)? {
                         (self.list, self.ver) = (other.list.take(), other.ver);

@@ -41,7 +41,7 @@ impl Key {
             Key::Ex(e) | Key::Bucket(e, ..) | Key::Field(_, e) => e.deps(out),
         }
     }
-    fn ex(&self) -> &Ex {
+    pub fn ex(&self) -> &Ex {
         match self {
             Key::Ex(e) | Key::Bucket(e, ..) | Key::Field(_, e) => e,
         }
@@ -1507,6 +1507,9 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
         let reads = if scan { Reads::All } else { cu.tally(env.run)?.map_or(Reads::All, |n| Reads::Some(n as usize * each)) };
         env.run.keys = keys;
         if !crate::cols::prepare(&cu.c, env.db, &names, values, reads, env.run)? {
+            if let Some(w) = &mut env.run.wish {
+                w.sure = gather::easy(key, accs);
+            }
             return Ok(());
         }
     }
@@ -1532,7 +1535,7 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
 /// A $group that reads the documents while its columns are still being made.
 struct Soon {
     wish: Option<crate::cols::Wish>,
-    /// Documents and keys that were read before it, and how many documents are to be read at most for it to be worth it to begin again.
+    /// Documents and keys that were read before it, and how many documents there are.
     read: (u64, u64, u64),
     /// It has been done with the columns.
     came: bool,
@@ -1542,7 +1545,7 @@ impl Soon {
     fn new(cu: &Cursor, pipe: &Pipe, run: &mut Run) -> Res<Soon> {
         let wish = run.wish.take().filter(|_| !cu.done && matches!(pipe.ops.first(), Some(Op { w: Work::Groups(_), .. })));
         let n = if wish.is_some() { cu.places(run)? } else { None };
-        Ok(Soon { wish: wish.filter(|_| n.is_some()), read: (run.docs, run.keys, n.unwrap_or(0) as u64 / 2), came: false })
+        Ok(Soon { wish: wish.filter(|_| n.is_some()), read: (run.docs, run.keys, n.unwrap_or(0) as u64), came: false })
     }
     #[inline]
     fn rings(&self) -> bool {
@@ -1550,9 +1553,9 @@ impl Soon {
     }
     /// Tries it with the columns, if they are there now. False: go on as before, nothing has happened.
     fn come(&mut self, cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<bool> {
-        let (docs, keys, most) = self.read;
-        let Some(mut wish) = self.wish.take().filter(|_| !cu.done && env.run.docs - docs <= most) else { return Ok(false) };
-        wish.wait(env.run.docs - docs, most * 2, env.run)?;
+        let (docs, keys, all) = self.read;
+        let Some(mut wish) = self.wish.take().filter(|_| !cu.done && crate::cols::early(env.run.docs - docs, all)) else { return Ok(false) };
+        wish.wait(env.run.docs - docs, all, env.run)?;
         if !wish.came(&*cu.c.look()?) {
             self.wish = Some(wish);
             return Ok(false);

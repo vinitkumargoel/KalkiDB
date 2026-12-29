@@ -62,9 +62,9 @@ def strings_that_differ(c, t):
     fill(t, 150000, lambda i: {"_id": i, "name": f"somebody {i}", "b": i % 90})
     q = [{"$group": {"_id": "$name", "n": {"$sum": "$b"}}}, {"$group": {"_id": None, "n": {"$sum": "$n"}, "of": {"$sum": 1}}}]
     before = status(c)["columnBytes"]
-    for _ in range(5): assert list(t.aggregate(q)) == [{"_id": None, "n": sum(i % 90 for i in range(150000)), "of": 150000}] and status(c)["columnBytes"] <= before + 1000, status(c)
+    for _ in range(5): assert list(t.aggregate(q)) == [{"_id": None, "n": sum(i % 90 for i in range(150000)), "of": 150000}]; settle(c); assert status(c)["columnBytes"] <= before + 1000, status(c)
     find = lambda: [d["_id"] for d in t.find({"name": "somebody 77"})]
-    for _ in range(4): assert find() == [77]
+    for _ in range(4): assert find() == [77]; settle(c)
     reads(c, find)  # which still gets one
 
 @rule()
@@ -96,7 +96,7 @@ def an_index_that_covers(c, t):
     q = lambda n: [{"$match": {"a": {"$lt": n}, "b": {"$gte": 3}}}, {"$group": {"_id": None, "n": {"$sum": 1}, "v": {"$sum": "$v"}, "w": {"$max": "$w"}, "l": {"$min": "$w"}}}]
     t.create_index([("a", 1), ("b", 1), ("v", 1), ("w", 1)])
     want = {n: groups(t, *q(n)) for n in (1, 2)}; assert status(c)["columnReads"] == 0
-    for _ in range(3): assert groups(t, *q(2), hint={"$natural": 1}) == want[2]
+    for _ in range(3): assert groups(t, *q(2), hint={"$natural": 1}) == want[2]; settle(c)
     reads(c, lambda: groups(t, *q(2)))
     for k in (1, 2): assert groups(t, *q(k)) == want[k]
     t.insert_one({"_id": -1, "a": 0, "b": 5, "v": 0.5, "w": 10 ** 9}); want = groups(t, *q(2), hint={"$natural": 1})

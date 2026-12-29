@@ -906,6 +906,10 @@ impl Columns {
         s.rows > 0 && !s.lost(d) && s.behind(d, &names) <= BEHIND && names.iter().all(|p| s.ready(p).is_some()) && names[..values].iter().all(|p| s.field(p).is_some()) && swift(&s, m)
     }
 }
+/// Is it worth it for a query to begin again with columns, after it has read `done` of `all` documents?
+pub fn early(done: u64, all: u64) -> bool {
+    done <= all / 2
+}
 /// What a query waits for that has begun to read the documents, because the columns for it are still being made. Once they are there
 /// it may be faster to begin again with them.
 pub struct Wish {
@@ -916,29 +920,29 @@ pub struct Wish {
     /// How long this thread had worked when it began, and whether it has thought about waiting.
     began: Duration,
     thought: bool,
+    /// Columns are sure to do for the query, so that it may wait for them.
+    pub sure: bool,
 }
 impl Wish {
     fn new(d: &Data, names: &[&str], values: usize) -> Wish {
         let news = d.cols.news.clone();
-        Wish { seen: news.turns.load(Acquire), news, names: names.iter().map(|n| n.to_string()).collect(), values, began: worked(), thought: false }
+        Wish { seen: news.turns.load(Acquire), news, names: names.iter().map(|n| n.to_string()).collect(), values, began: worked(), thought: false, sure: true }
     }
     /// Is there something new since the last look?
     #[inline]
     pub fn rings(&self) -> bool {
         self.news.turns.load(Relaxed) != self.seen || !self.thought && self.news.left.load(Relaxed) != 0
     }
-    /// Where the query and the thread that makes the columns are in each other's way, the query waits if it would take much longer by
-    /// itself. It has read `done` documents of `all`. No lock may be held.
+    /// Where the query and the thread that makes the columns are in each other's way, the query waits if it would take half as long again
+    /// by itself. It has read `done` documents of `all`. No lock may be held.
     pub fn wait(&mut self, done: u64, all: u64, run: &mut Run) -> Res<()> {
-        /// So many times as long.
-        const MUCH: u64 = 4;
         let left = self.news.left.load(Relaxed);
         if self.thought || left == 0 || self.news.turns.load(Acquire) != self.seen {
             return Ok(());
         }
         self.thought = true;
         let mine = (worked() - self.began).as_nanos() as u64 / done.max(1) * all.saturating_sub(done);
-        if mine / MUCH < left {
+        if !self.sure || mine / 3 * 2 < left {
             return Ok(());
         }
         self.news.wanted.fetch_add(1, Relaxed);
@@ -963,7 +967,7 @@ impl Wish {
         s.rows > 0 && !s.lost(d) && s.behind(d, &names) <= STEP && names.iter().enumerate().all(has)
     }
 }
-/// The columns that queries of a database have asked for. A thread of its own makes them, so that no query takes longer for it.
+/// The columns that queries of a database have asked for. A thread of its own makes them, so that queries need not wait for that.
 #[derive(Default)]
 pub struct Maker {
     jobs: Mutex<Jobs>,
