@@ -59,6 +59,12 @@ pub unsafe fn map_to_write(_: *mut u8, _: usize, _: &File, _: u64) -> io::Result
 pub fn flush_map(_: *const u8, _: usize) -> io::Result<()> {
     Ok(())
 }
+/// Takes a file away. Its name is free at once.
+pub fn remove(p: &Path) -> io::Result<()> {
+    std::fs::remove_file(p)
+}
+/// What a crash in [remove] has left. Nothing here.
+pub fn remove_rest(_: &Path) {}
 /// Gives a file, which has been flushed, the name of another one in its place. [sync_dir] has that reach the disk.
 pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::rename(from, to)
