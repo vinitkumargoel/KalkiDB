@@ -126,7 +126,10 @@ fn start(args: Vec<String>) -> i32 {
     if ask.prompt && tty {
         script::catch_signals();
     }
-    let colors = ask.colors && tty && std::env::var_os("NO_COLOR").is_none() && std::env::var("TERM").is_ok_and(|t| t != "dumb");
+    let colors = ask.colors && tty && std::env::var_os("NO_COLOR").is_none() && (cfg!(windows) || std::env::var("TERM").is_ok_and(|t| t != "dumb"));
+    if tty {
+        crate::sys::terminal::colors();
+    }
     let mut e = Engine::new(c, colors);
     let todo = std::mem::take(&mut ask.todo);
     e.json = ask.json;
@@ -159,7 +162,7 @@ fn start(args: Vec<String>) -> i32 {
     if !ask.prompt {
         return 0;
     }
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).filter(|h| h.is_dir());
+    let home = std::env::home_dir().filter(|h| h.is_dir());
     if let Some(rc) = home.as_ref().map(|h| h.join(RC)).filter(|p| ask.rc && tty && p.exists()) {
         let name = rc.display().to_string();
         match std::fs::read_to_string(&rc) {

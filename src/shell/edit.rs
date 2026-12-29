@@ -1,15 +1,12 @@
 //! The line where commands are typed: moving about in it, earlier lines, looking for one of them, and names completed with Tab.
+use crate::sys::terminal::{self, Keys};
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 /// Lines remembered from one session to the next.
 const KEPT: usize = 1000;
 /// Names listed at once
 const LISTED: usize = 200;
-/// How the terminal was before a line was typed.
-static BEFORE: Mutex<Option<libc::termios>> = Mutex::new(None);
 
 pub enum Typed {
     Line(String),
@@ -45,35 +42,13 @@ pub struct Editor {
 }
 /// Gives the terminal back as it was, also when the program ends in the middle of a line.
 pub fn restore() {
-    if let Some(t) = BEFORE.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        // SAFETY: the settings are those that tcgetattr gave.
-        unsafe { libc::tcsetattr(0, libc::TCSADRAIN, &t) };
+    if terminal::restore() {
         let _ = std::io::stdout().write_all(b"\x1b[?2004l").and_then(|_| std::io::stdout().flush());
     }
 }
-/// Has keys come one by one. `echo`: Ctrl-C and line ends stay as they are, only what is typed isn't shown.
-fn settings(change: impl FnOnce(&mut libc::termios)) -> bool {
-    // SAFETY: tcgetattr fills the structure in, and its content is used only if it says so.
-    unsafe {
-        let mut t: libc::termios = std::mem::zeroed();
-        if libc::tcgetattr(0, &mut t) != 0 {
-            return false;
-        }
-        BEFORE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(t);
-        change(&mut t);
-        libc::tcsetattr(0, libc::TCSADRAIN, &t) == 0
-    }
-}
-fn raw() -> bool {
-    settings(|t| {
-        t.c_iflag &= !(libc::BRKINT | libc::ICRNL | libc::INPCK | libc::ISTRIP | libc::IXON);
-        t.c_lflag &= !(libc::ECHO | libc::ICANON | libc::IEXTEN | libc::ISIG);
-        (t.c_cc[libc::VMIN], t.c_cc[libc::VTIME]) = (1, 0);
-    })
-}
 /// Reads a line that isn't shown, for passwords.
 pub fn secret() -> std::io::Result<String> {
-    settings(|t| t.c_lflag &= !libc::ECHO);
+    terminal::keys(Keys::Hidden);
     let mut s = String::new();
     let r = std::io::stdin().read_line(&mut s);
     restore();
@@ -82,11 +57,7 @@ pub fn secret() -> std::io::Result<String> {
     Ok(s.trim_end_matches(['\r', '\n']).into())
 }
 fn columns() -> usize {
-    // SAFETY: the kernel fills the structure in.
-    let n = unsafe {
-        let mut w: libc::winsize = std::mem::zeroed();
-        if libc::ioctl(1, libc::TIOCGWINSZ, &mut w) == 0 { w.ws_col as usize } else { 0 }
-    };
+    let n = terminal::columns();
     if n < 10 { 80 } else { n }
 }
 /// Columns that a character takes on a terminal.
@@ -363,12 +334,15 @@ impl Editor {
         self.lines.push(l.into());
         if let Some(f) = self.file.as_ref().filter(|_| !secret_line(l)) {
             // nobody else may read what was typed
-            let _ = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(f).and_then(|mut f| f.write_all(format!("{l}\n").as_bytes()));
+            let mut how = std::fs::OpenOptions::new();
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
+            let _ = how.create(true).append(true).open(f).and_then(|mut f| f.write_all(format!("{l}\n").as_bytes()));
         }
     }
     /// Has a line typed. The terminal is as before when this ends.
     pub fn read(&mut self, prompt: &str, names: Names) -> Typed {
-        if !raw() {
+        if !terminal::keys(Keys::Each) {
             return Typed::End;
         }
         say("\x1b[?2004h");

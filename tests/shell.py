@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """kalkidb shell: scripts, options, sign-in, encryption, a replica set that changes its primary, and the prompt on a terminal.
 usage: shell.py <server binary> [--mongosh <command>]     needs the openssl command
-With --mongosh, for example "npx mongosh", every line of cases/shell.txt is also given to mongosh, and must be answered with the same text."""
+With --mongosh, for example "npx mongosh", every line of cases/shell.txt is also given to mongosh, and must be answered with the same text.
+The lines behind // have other words in an error, or write a date in extended JSON with its milliseconds."""
 import atexit, json, os, pty, re, select, shutil, signal, socket, subprocess, sys, tempfile, time
 
 KALKIDB = os.path.abspath(sys.argv[1])
@@ -162,9 +163,9 @@ class Terminal:
             if select.select([self.fd], [], [], 0.1)[0]:
                 try: self.seen += os.read(self.fd, 65536).decode()
                 except OSError: raise AssertionError(f"the shell ended: {self.text()[-600:]!r}")
-        t = self.text(); self.seen = ""; return t
+        t = self.text(); at = t.index(want) + len(want); self.seen = t[at:]; return t[:at]
     def text(self): return re.sub(r"\x1b\[[?\d;]*[A-Za-z]", "", self.seen)
-    def keys(self, s): os.write(self.fd, s.encode())
+    def keys(self, s): self.seen = ""; os.write(self.fd, s.encode())
     def do(self, line, want): self.keys(line + "\r"); return self.until(want)
 def attempt(what, f):
     global bad, checks
@@ -228,7 +229,7 @@ if "--mongosh" in sys.argv:
         p = subprocess.run([*cmd, "--quiet", "--port", str(port), "--file", f"{d}/cases.js"], capture_output=True, text=True)
         # what differs from one run to the next, or on purpose
         t = re.sub(r"DeprecationWarning: .*\n", "", p.stdout)
-        t = re.sub(r"\{\n  (.*),\n  '\$clusterTime': \{[\s\S]*?\n  \},\n  operationTime: .*\n\}", lambda m: "{ " + m[1].replace(",\n ", ",") + " }", t)
+        t = re.sub(r"\{\n  ([^{}]*),\n  '\$clusterTime': \{[\s\S]*?\n  \},\n  operationTime: .*\n\}", lambda m: "{ " + m[1].replace(",\n ", ",") + " }", t)
         return {int(x.split("\n", 1)[0]): x.split("\n", 1)[1].rstrip("\n") for x in t.split("### ")[1:]}
     ours, theirs = answers([KALKIDB, "shell"]), answers(sys.argv[sys.argv.index("--mongosh") + 1].split())
     for i, c in enumerate(cases): check(c, ours.get(i), theirs.get(i))

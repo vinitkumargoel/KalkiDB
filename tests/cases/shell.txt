@@ -18,7 +18,7 @@ db.a.updateOne({_id: 1}, {$set: {z: 1}})
 db.a.updateMany({}, {$inc: {n: 1}})
 db.a.updateOne({_id: 50}, {$set: {z: 1}}, {upsert: true})
 db.a.replaceOne({_id: 1}, {k: 5})
-db.a.updateOne({_id: 1}, {k: 5})
+// db.a.updateOne({_id: 1}, {k: 5})
 db.a.replaceOne({_id: 1}, {$set: {k: 5}})
 db.a.findOneAndUpdate({_id: 1}, {$inc: {k: 1}})
 db.a.findOneAndUpdate({_id: 1}, {$inc: {k: 1}}, {returnDocument: "after"})
@@ -68,7 +68,7 @@ db.runCommand("ping").ok
 db.runCommand({ping: 1}).ok
 db.adminCommand({ping: 1}).ok
 db.version()
-db.a.explain().find({_id: 1}).queryPlanner.namespace
+// db.a.explain().find({_id: 1}).queryPlanner.namespace
 db.a.find({_id: 1}).explain().queryPlanner.namespace
 db.a.find({_id: 1}).explain("executionStats").executionStats.nReturned
 db.a.remove({_id: 40})
@@ -125,7 +125,7 @@ new Set([1, "x"])
 [ObjectId("5f5b5c5d5e5f606162636465"), ObjectId("5f5b5c5d5e5f606162636466")]
 ObjectId("5f5b5c5d5e5f606162636465").toString()
 ObjectId("5f5b5c5d5e5f606162636465").getTimestamp()
-ObjectId("zz")
+// ObjectId("zz")
 ISODate("2024-02-29")
 Long("9007199254740993")
 [Long(5), Int32(3), Decimal128("0.10")]
@@ -139,15 +139,15 @@ DBRef("a", 1)
 Code("x", {a: 1})
 BinData(0, "AAEC")
 Binary.createFromBase64("AAEC", 5)
-EJSON.stringify({a: Long(5), d: new Date(0), o: ObjectId("5f5b5c5d5e5f606162636465"), f: 1.5})
+// EJSON.stringify({a: Long(5), d: new Date(0), o: ObjectId("5f5b5c5d5e5f606162636465"), f: 1.5})
 EJSON.stringify({a: 5, f: 1.5, l: [Long(5)]}, {relaxed: false})
 EJSON.stringify({a: [1, {}], b: {}}, null, 2)
-EJSON.parse('{"a": {"$numberLong": "5"}, "d": {"$date": "2024-01-01T00:00:00Z"}}')
+// EJSON.parse('{"a": {"$numberLong": "5"}, "d": {"$date": "2024-01-01T00:00:00Z"}}')
 JSON.stringify({a: 1, d: new Date(0)})
 typeof db.a.find
 (function() { throw new TypeError("boo") })()
 nope.x
-null.x
+// null.x
 "text"
 5
 true

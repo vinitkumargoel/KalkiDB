@@ -30,18 +30,10 @@ static ENDED: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 fn ended() -> &'static Arc<AtomicBool> {
     ENDED.get_or_init(Arc::default)
 }
-extern "C" fn on_signal(_: libc::c_int) {
-    if let Some(e) = ENDED.get() {
-        e.store(true, Relaxed);
-    }
-}
 /// Ctrl-C from now on ends what is running, and not the shell.
 pub fn catch_signals() {
     ended();
-    // SAFETY: the handler only stores into an atomic variable that exists by now.
-    unsafe {
-        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
-    }
+    crate::sys::terminal::on_interrupt(|| _ = ENDED.get().inspect(|e| e.store(true, Relaxed)));
 }
 fn go_on() -> bool {
     !ended().load(Relaxed)
