@@ -34,8 +34,23 @@ fn doc(i: u64) -> String {
         r#"{{"_id": {{"$oid": "{}"}}, "username": "user{i}", "email": "user{i}@example.com", "age": {}, "group": {}, "balance": {}.25, "created": {{"$date": {}}},
         "active": {}, "address": {{"city": "city{}", "zip": "560001"}}, "tags": ["{}", "{}"], "items": [{{"sku": {}, "count": {}}}, {{"sku": {}, "count": 2}}],
         "place": [{}.5, {}.5], "title": "{} {} {}", "bio": "{bio}"}}"#,
-        id(i), 18 + r(1) % 60, r(2) % 200, r(3) % 100_000, 1_700_000_000_000 + i * 60_000, i % 2 == 0, r(4) % 500, word(5), word(6), r(7) % 99, r(8) % 9, r(9) % 99,
-        r(10) % 90, r(11) % 60, word(12), word(13), word(14)
+        id(i),
+        18 + r(1) % 60,
+        r(2) % 200,
+        r(3) % 100_000,
+        1_700_000_000_000 + i * 60_000,
+        i % 2 == 0,
+        r(4) % 500,
+        word(5),
+        word(6),
+        r(7) % 99,
+        r(8) % 9,
+        r(9) % 99,
+        r(10) % 90,
+        r(11) % 60,
+        word(12),
+        word(13),
+        word(14)
     )
 }
 
@@ -249,10 +264,7 @@ fn work(port: u16) {
             });
         }
     });
-    c.run(
-        r#""createIndexes": "docs", "indexes": [{"key": {"group": 1, "created": -1}, "name": "group"}, {"key": {"title": "text"}, "name": "title"}, {"key": {"place": "2dsphere"}, "name": "place"}]"#,
-        None,
-    );
+    c.run(r#""createIndexes": "docs", "indexes": [{"key": {"group": 1, "created": -1}, "name": "group"}, {"key": {"title": "text"}, "name": "title"}, {"key": {"place": "2dsphere"}, "name": "place"}]"#, None);
     for _ in 0..5 {
         RARE.iter().for_each(|x| c.run(x, None));
     }
