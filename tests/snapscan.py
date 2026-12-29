@@ -10,6 +10,7 @@ import random
 import sys
 import time
 
+from bson import Decimal128, Int64
 from pymongo import MongoClient
 from pymongo.errors import OperationFailure
 
@@ -330,6 +331,34 @@ def index_made_later():
                 c.update_many({"_id": {"$gt": 5}}, {"$inc": {"z": 1}})
 
 
+def types_forgotten():
+    """Keys do not tell 2 from 2.0. What an index notes of its numbers' types starts anew when the collection is emptied, and one
+    made later never knew of those before: a snapshot's documents must still show their own numbers."""
+    db.drop_collection("types")
+    c, index = db.types, [("a", 1), ("w.x", 1)]
+    olds = [2, 2.0, 2.5, -0.0, Int64(2), Int64(2**53 + 1), Decimal128("2.50")]
+    for old in olds:
+        for new in 5, 5.0, Int64(5), "five":
+            for later, options in (False, {}), (True, {}), (False, {"sparse": True}):
+                c.drop()
+                c.insert_many([{"_id": i, "a": old, "w": {"x": old}} for i in range(3)])
+                if not later:
+                    c.create_index(index, **options)
+                with client.start_session(snapshot=True) as s:
+                    c.find_one({}, session=s)
+                    if later:
+                        c.update_many({}, {"$set": {"a": new, "w.x": new}})
+                        c.create_index(index)
+                    else:
+                        c.delete_many({})
+                        c.insert_one({"a": new, "w": {"x": new}})
+                    q, only = {"a": {"$gte": -1}}, {"_id": 0, "a": 1, "w.x": 1}
+                    what = f"{old!r} beside {new!r}, by an index made {'later' if later else 'before'} {options or ''}"
+                    same(what, list(map(repr, c.find(q, only, session=s).hint(index))), [repr({"a": old, "w": {"x": old}})] * 3)
+                    by = [{"$match": q}, {"$group": {"_id": "$a", "most": {"$max": "$w.x"}}}]
+                    same(f"groups of {what}", list(map(repr, c.aggregate(by, session=s, hint=dict(index)))), [repr({"_id": old, "most": old})])
+
+
 def reads_little():
     """Changes by others that leave the keys alone must not be gone through for each find by an index."""
     looked = lambda: client.admin.command("serverStatus")["metrics"]["queryExecutor"]["scannedObjects"]
@@ -352,6 +381,7 @@ def reads_little():
 end, rounds = time.time() + seconds, 0
 try:
     index_made_later()
+    types_forgotten()
     reads_little()
     while time.time() < end:
         beside_indexes()

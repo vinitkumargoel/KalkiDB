@@ -12,7 +12,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/compare.py` | sends the same random commands to KalkiDB and MongoDB and compares the answers |
 | `cargo test` | index tree, regular expressions, password hashes, roles, JavaScript |
 | `tests/cases/js.py` | 887 cases of server-side JavaScript that are run on KalkiDB and MongoDB and compared |
-| `tests/crash.py` | kills the server or cuts its power (`powercut.c`) and checks every confirmed write, and every index that a client was told of |
+| `tests/crash.py` | kills the server or cuts its power (`powercut.c`), also on a disk that is slow to flush, and checks every confirmed write, and every index that a client was told of |
 | `tests/saved.py` | indexes saved on disk, also damaged, old and swapped files and those in backups made under load, must say what indexes built from the documents say |
 | `tests/embedded/library.c` | the library: opening and closing at any time, forks, two processes on one directory, threads with little room |
 | `tests/embedded/failing.c` | the library on a disk that fails: every command gets an answer, other databases go on, and what was confirmed is there after opening again |
@@ -32,7 +32,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/image.py` | the Docker image as [docker.md](docker.md) says to run it: sign-in, health, stops, kills, TLS, backups |
 | `tests/waits.py` | makes commands wait for each reason there is, and checks that the server names it |
 | `tests/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory, a cold start with more data than memory |
-| `tests/shrink.py` | compressed data files (`--compress`) on a small btrfs disk: every document comes back as it was, also after kills, and a full disk refuses writes and takes them again after deletes |
+| `tests/shrink.py` | compressed data files (`--compress`) on a small disk: every document comes back as it was, also after kills, and a full disk refuses writes and takes them again after deletes |
 | `tests/catalog.py` | collections are made, changed, renamed and dropped, and roles given and taken, on a slow disk (`fail.c`): once a client has its answer all others must see the change, transactions must see all of it or nothing, and nobody else may wait for the disk |
 | `tests/repair.py` | damages databases in many ways: each repair must open, hold nothing that was never written, and tell what is missing or old |
 | `tests/upgrade.py` | another version opens the same data, and then the first one again: documents, indexes, users, the oplog, resume tokens and repeated writes, also after kills, with old backups, and with three members that change one by one. `--kept` does it with the data in `tests/versions/`, which each version has left |
@@ -43,6 +43,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/sample.py` | `$sample` must give each document as often as any other (a chi-square test), none twice and as many as asked for: after deletes, in capped collections, time series, views and transactions, and beside writers |
 | `tests/geoscan.py` | geo indexes must find what a scan finds, and `$near` the order that distances give |
 | `tests/legscan.py` | a few values of an index's first fields, sorted by the next one, with a limit: only the first documents of each value are read, and the answer must be a full sort's, also among equals, in batches, in transactions, beside writers and while the index is dropped and made again |
+| `tests/restsort.py` | a sort without a limit begins along the index that gives its order and finds the rest by another one: every document once and in the same order as along the first index alone, also among equals, backwards, in batches, beside writers and when that index is dropped |
 | `tests/indexscan.py` | random filters on arrays in arrays: an index must find what a scan finds |
 | `tests/textbest.py` | the best results of a `$text` search, of which only those that can be among them are read, must be the first of all its results, and come once each beside writers |
 | `tests/sameindex.py` | an index is dropped and made again under the same name, by another field, while others read: they get every document or an error |

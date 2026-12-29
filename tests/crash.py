@@ -3,12 +3,13 @@ answered writes must survive), or the power goes (powercut.c: everything flushed
 what survives must be a prefix of what each client did). An index that two clients ask for at once must survive as soon as one of
 them has its answer. Saved indexes (*.idx) come through a power cut whole, torn, old or not at all.
 Now and then it is stopped in the ordinary way. Every third server has a disk as slow as a hard disk, for which the log is written in another way.
-usage: crash.py <server binary> <powercut.so> <port> [seconds] [seed]
+usage: crash.py <server binary> <powercut.so> <port> [seconds] [seed]      (env ARGS: more options for the server, such as --compress)
 Build the server with --features tiny-segments, so segments fill up, get cleaned and are reused within seconds."""
 import os, random, shutil, signal, subprocess, sys, tempfile, threading, time
 import pymongo
 from pymongo.write_concern import WriteConcern
 
+more = os.environ.get("ARGS", "").split()  # such as --compress
 binary, shim, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
 secs, seed = float(sys.argv[4]) if len(sys.argv) > 4 else 60, int(sys.argv[5]) if len(sys.argv) > 5 else 1
 R = random.Random(seed)
@@ -24,7 +25,7 @@ def start():
     if os.path.exists(data): shutil.copytree(data, shadow)
     else: os.mkdir(shadow)
     starts[0] += 1; slow = {"SLOWFLUSH": "4000"} if starts[0] % 3 == 0 else {}
-    p = subprocess.Popen([binary, "--port", str(port), "--dbpath", data], stdout=open(root + "/log", "a"), stderr=subprocess.STDOUT, env={**os.environ, "LD_PRELOAD": shim, "SHADOW": shadow, **slow})
+    p = subprocess.Popen([binary, "--port", str(port), "--dbpath", data, *more], stdout=open(root + "/log", "a"), stderr=subprocess.STDOUT, env={**os.environ, "LD_PRELOAD": shim, "SHADOW": shadow, **slow})
     c = pymongo.MongoClient("127.0.0.1", port, serverSelectionTimeoutMS=20000, retryWrites=False, directConnection=True)
     try:
         c.admin.command("ping")
@@ -142,6 +143,9 @@ while time.time() - begin < secs:
             if not os.path.exists(b) and R.random() < .5: continue
             live = open(a, "rb").read(); old = open(b, "rb").read() if os.path.exists(b) else b""
             if old[:64] != live[:64] and old[8:16] != live[8:16] and old: continue  # the slot was reused meanwhile
+            if live[26:27] == b"\1":  # compressed: flushed as a whole before it took the old file's name, so the disk has either of them
+                if R.random() < .5 or not old: open(b, "wb").write(live)
+                continue
             chance = R.choice([0, .5, .95])
             out = bytearray(len(live))
             for q in range(0, len(live), 4096):

@@ -1082,19 +1082,28 @@ pub(super) fn like_key<'a>(d: &Data, access: &[Access], nulls: bool, doc: &'a [u
         Access::Index { name, covered: true, .. } if nulls => d.idx.iter().find(|i| i.def.name == *name && matches!(i.def.kind, crate::spec::Kind::Plain)),
         _ => None,
     });
+    // not from_key(): the index may have forgotten or never known of what type or value an old version's numbers were
     let mut o = vec![];
+    if let Some(ix) = ix
+        && !ix.def.sparse
+        && ix.def.partial.is_none()
+        && from_fields(ix, doc, &mut o)
+    {
+        return o.into();
+    }
+    o.clear();
     if let Some(ix) = ix
         && let Ok(k) = ix.keys(doc)
         && let [key] = &k.v[..]
         && !k.multikey
-        && from_key(ix, key, &mut || doc, &mut o)
+        && from_doc(ix, key, doc, &mut o)
     {
         return o.into();
     }
     doc.into()
 }
 /// The document that a key makes up, where missing fields are null and paths are put back into documents. Its fields are in
-/// the order of the index, as in MongoDB.
+/// the order of the index, as in MongoDB. The key has to be one that the index holds.
 fn from_key<'a>(ix: &Index, key: &[u8], doc: &mut dyn FnMut() -> &'a [u8], o: &mut Vec<u8>) -> bool {
     let s = o.begin();
     let (mut at, mut nested) = (0, false);
@@ -1104,18 +1113,47 @@ fn from_key<'a>(ix: &Index, key: &[u8], doc: &mut dyn FnMut() -> &'a [u8], o: &m
             Some(used) => at += used,
             None => {
                 // not all values can be had from keys
-                let Some(v) = ix.def.values_of(doc(), key) else { return false };
-                o.truncate(s + 4);
-                for (e, (path, _)) in iter(&v).zip(&ix.def.key) {
-                    if e.t == MISSING { o.raw(NULL, path.s.as_bytes(), &[]) } else { o.raw(e.t, path.s.as_bytes(), e.v) }
-                }
-                nested |= ix.def.key.iter().any(|(p, _)| p.segs.len() > 1);
-                break;
+                o.truncate(s);
+                return from_doc(ix, key, doc(), o);
             }
         }
     }
     o.end(s);
     if nested {
+        nest(s, o);
+    }
+    true
+}
+/// The same with the values of the document's fields, without its key. False if there are arrays on the way.
+fn from_fields(ix: &Index, doc: &[u8], o: &mut Vec<u8>) -> bool {
+    let s = o.begin();
+    let mut nested = false;
+    for (path, _) in &ix.def.key {
+        nested |= path.segs.len() > 1;
+        let mut e = El { t: DOC, key: b"", v: doc };
+        for name in path.segs.iter() {
+            e = if e.t == DOC { get(e.v, name).unwrap_or(El::MISSING) } else { El::MISSING };
+            if e.t == ARRAY {
+                return false;
+            }
+        }
+        if e.t == MISSING { o.raw(NULL, path.s.as_bytes(), &[]) } else { o.raw(e.t, path.s.as_bytes(), e.v) }
+    }
+    o.end(s);
+    if nested {
+        nest(s, o);
+    }
+    true
+}
+/// The same with the values of the document that has this key.
+fn from_doc(ix: &Index, key: &[u8], doc: &[u8], o: &mut Vec<u8>) -> bool {
+    let Some(v) = ix.def.values_of(doc, key) else { return false };
+    let s = o.begin();
+    for (e, (path, _)) in iter(&v).zip(&ix.def.key) {
+        if e.t == MISSING { o.raw(NULL, path.s.as_bytes(), &[]) } else { o.raw(e.t, path.s.as_bytes(), e.v) }
+    }
+    o.end(s);
+    if ix.def.key.iter().any(|(p, _)| p.segs.len() > 1) {
         nest(s, o);
     }
     true

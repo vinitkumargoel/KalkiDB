@@ -11,7 +11,8 @@ There is nothing to set up. Columns are made when they pay off, follow every wri
 
 - `find` and `count` with a filter that no index serves, `updateMany` and `deleteMany` with one, and `$match` at the start of a pipeline
 - `$group`, `$count` and `$sortByCount` at the start of a pipeline or after such a `$match`, also when an index finds the documents and its keys alone decide which match.
-  Sums, averages, counts, minima and maxima read the columns instead of an index that finds more than about a thirtieth of the collection, unless there is a `hint`
+  Sums, averages, counts, minima and maxima read the columns instead of an index that finds more than about a thirtieth of the collection, unless there is a `hint`.
+  Where the columns are there already and the index would be read key by key, as one that covers the query is, a 128th is enough
 - a sort with a `limit`, by one field, or by one and then another
 - `distinct`
 
@@ -21,8 +22,11 @@ There is nothing to set up. Columns are made when they pay off, follow every wri
 
 - The collection has at least 4,096 documents and is not capped. Transactions and queries with a collation read the documents.
 - Queries have read about twice as many documents for the field as the collection has: the second full scan makes the column. That query takes longer
-  than the others, about as long as a scan without one. A further batch of a cursor never makes one. Queries that an index answers count for the few documents they read.
+  than the others: about as long as one to four scans without columns, the more fields the longer. A further batch of a cursor never makes one. Queries that an index answers count for the few documents they read,
+  and sums that are taken out of the keys of an index for eight times as many documents as keys, which take about as long.
 - Where more than half of the documents have an array there, the column is dropped and not tried again for 15 minutes.
+- A field with more than 60,000 different strings or ids gets one for filters only. A `$group`, sort or `distinct` by it gives up making it as soon as that shows, and
+  reads the documents for the next 15 minutes without another try.
 - Names with numbers in them (`items.0.price`) get none, and a value inside an array (`items.price`) is looked up in the documents each time.
 
 A write only notes which document it changed. The next query looks at those again before it uses the column, so it finds everything that was written before it.
@@ -45,7 +49,7 @@ While a query reads columns, writers to that collection wait for a few thousandt
 
 Threads can share the reading of the documents, so columns are left aside where they would not be faster:
 
-- `$group` with more groups than a sixteenth of the documents, or more than about 131,000, and with an expression that is not simple arithmetic on doubles and gets that many different
+- `$group` with more groups than a sixteenth of the documents, or more than about 131,000, and with an expression that is neither simple arithmetic on doubles nor the sum or average of a `$dateDiff` in days or less, without a time zone, and gets that many different
   values. Also when the results of its expressions take more than 16 MB, or it collects much with `$push`. KalkiDB may only notice on the way. It then
   begins again with the documents, and does so from the start the next time.
 - Groups, counts, sorts and `distinct` with `$sampleRate`, `$rand` or `$where` in the filter, as each document has to be asked exactly once.

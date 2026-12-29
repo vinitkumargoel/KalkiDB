@@ -1,6 +1,6 @@
-"""--compress on a small btrfs disk: every document must come back as it was written while files are compressed, cleaned and the server is
+"""--compress on a small disk: every document must come back as it was written while files are compressed, cleaned and the server is
 killed; text must take less space, and pictures no more; and a full disk must refuse writes, lose nothing and take writes again after deletes.
-usage: shrink.py <server binary> <port> [seconds] [seed]      needs root, btrfs-progs and pymongo
+usage: shrink.py <server binary> <port> [seconds] [seed]      needs root and pymongo
 Build the server with --features tiny-segments, so that files fill up, get compressed and are cleaned within seconds."""
 import os, random, shutil, signal, subprocess, sys, tempfile, threading, time
 import pymongo
@@ -24,7 +24,7 @@ def end(p, c, how): c.close(); p.send_signal(how); code = p.wait(60); assert cod
 def disk(name, mb):
     f, d = f"{root}/{name}.img", f"{root}/{name}"; os.mkdir(d)
     with open(f, "wb") as x: x.truncate(mb << 20)
-    subprocess.run(["mkfs.btrfs", "-q", f], check=True); subprocess.run(["mount", "-o", "loop,noatime", f, d], check=True); return d
+    subprocess.run(["mkfs.ext4", "-q", f], check=True); subprocess.run(["mount", "-o", "loop,noatime", f, d], check=True); return d
 def used(d): os.sync(); s = os.statvfs(d); return (s.f_blocks - s.f_bfree) * s.f_frsize
 def shrunk(c): return c.admin.command("serverStatus")["kalkidb"]["segmentsCompressed"]
 def value(r, kind): return " ".join(r.choices(WORDS, k=r.randrange(20, 900))) if kind == "text" else r.randbytes(r.randrange(2000, 40000))
@@ -76,13 +76,14 @@ def full(args):
         got = {x["_id"] for x in c.db.c.find({}, {"_id": 1})}; assert got == set().union(*have), (len(got), sum(map(len, have)))
         assert c.db.c.delete_many({}).deleted_count == len(got) > 1000; until = time.time() + 60
         while True:
-            try: c.db.c.insert_one({"_id": 1, "v": b"x" * 900000}); c.db.c.delete_one({"_id": 1}); break
-            except OperationFailure as e: assert e.code == 14031 and time.time() < until, e; time.sleep(.2)
+            # and all of the space has to come back, else the next turn would begin on a disk that is still full
+            try: c.db.c.insert_one({"_id": 1, "v": b"x" * 900000}); c.db.c.delete_one({"_id": 1}); assert time.time() < until
+            except OperationFailure as e: assert e.code == 14031 and time.time() < until, e
+            if shutil.disk_usage(d).free > 150 << 20: break
+            time.sleep(.2)
     end(p, c, signal.SIGTERM); subprocess.run(["umount", d], check=True); print(f"full disk {' '.join(args)}: OK, {len(got)} documents fitted")
 
 try:
-    if subprocess.run(["stat", "-f", "-c", "%T", root], capture_output=True, text=True).stdout.strip() != "btrfs":
-        p, c = start(root + "/no", "--compress", ok=False); assert p.wait(10) == 1 and "needs --dbpath on a btrfs" in open(log).read()
     n, part = same("text"); assert n > 5 and part < .6, (n, part)
     n, part = same("pictures"); assert n == 0 and part < 1.3, (n, part)
     full(()); full(("--compress",))

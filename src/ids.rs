@@ -35,6 +35,8 @@ struct Chunk {
     /// Offset - base + 1 for each place, 0 for an unused one; `width` bytes each. Places past the end are unused too.
     at: Box<[u8]>,
     width: u8,
+    /// How many places are in use.
+    used: u16,
 }
 impl Chunk {
     #[inline(always)]
@@ -49,9 +51,14 @@ impl Chunk {
         self.at.len().saturating_sub(PAD) / (self.width as usize).max(1)
     }
     fn set(&mut self, i: usize, to: Option<u64>) {
+        let had = self.get(i).is_some();
         let Some(x) = to else {
-            if i < self.room() {
+            if had {
                 store(&mut self.at, i * self.width as usize, self.width as usize, 0);
+                self.used -= 1;
+                if self.used == 0 {
+                    *self = Chunk::default();
+                }
             }
             return;
         };
@@ -59,6 +66,7 @@ impl Chunk {
             self.widen(i, x);
         }
         store(&mut self.at, i * self.width as usize, self.width as usize, x - self.base + 1);
+        self.used += !had as u16;
     }
     /// Lays the chunk out anew, so that it can hold x at place i.
     #[cold]
@@ -76,7 +84,7 @@ impl Chunk {
         for (j, y) in all.into_iter().enumerate().filter_map(|(j, y)| Some((j, y?))) {
             store(&mut at, j * width, width, y - base + 1);
         }
-        *self = Chunk { base, at, width: width as u8 };
+        *self = Chunk { base, at, width: width as u8, used: self.used };
     }
 }
 /// A list of offsets / 8, where some may be missing.
@@ -140,6 +148,29 @@ impl Places {
         self.skip = self.skip + more * CHUNK - n;
         self.len += n;
     }
+    /// Calls f with the unused places from i on, and then with those before it, until there were `most`. Returns where to go on.
+    fn unused(&self, mut i: usize, mut most: usize, mut f: impl FnMut(usize)) -> usize {
+        let mut left = self.len;
+        while left > 0 && most > 0 {
+            i = if i < self.len { i } else { 0 };
+            let (c, at) = (&self.chunks[(i + self.skip) / CHUNK], (i + self.skip) % CHUNK);
+            let mut n = (CHUNK - at).min(self.len - i).min(left);
+            if (c.used as usize) < CHUNK {
+                for k in 0..n {
+                    if c.get(at + k).is_none() {
+                        f(i + k);
+                        most -= 1;
+                        if most == 0 {
+                            n = k + 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            (i, left) = (i + n, left - n);
+        }
+        i
+    }
     fn soon(&self, i: usize) {
         let i = i + self.skip;
         if let Some(c) = self.chunks.get(i / CHUNK) {
@@ -170,10 +201,14 @@ struct Pool {
     slabs: Vec<Vec<u8>>,
     free: Vec<u32>,
     made: u32,
+    /// While pages move out of the last slabs, so that those can go: the first block of these slabs, and which blocks from there
+    /// on are free. 0 at other times.
+    upto: u32,
+    high: Vec<u32>,
 }
 impl Pool {
     fn take(&mut self) -> u32 {
-        if let Some(b) = self.free.pop() {
+        if let Some(b) = self.free.pop().or_else(|| self.high.pop()) {
             return b;
         }
         let (slab, n) = (self.made as usize / SLAB, self.made as usize % SLAB);
@@ -189,6 +224,36 @@ impl Pool {
         self.made += 1;
         self.made - 1
     }
+    fn give(&mut self, b: u32) {
+        if self.upto != 0 && b >= self.upto { &mut self.high } else { &mut self.free }.push(b);
+    }
+    /// Are so many blocks free that it is worth moving the others together?
+    #[inline]
+    fn loose(&self) -> bool {
+        self.upto == 0 && self.free.len() > self.made as usize / 4 + 2 * SLAB
+    }
+    /// Begins to empty the last slabs. The others have room for all that is in use, and a little more.
+    #[cold]
+    fn begin(&mut self) {
+        let used = self.made as usize - self.free.len();
+        self.upto = (used + used / 16 + 1).next_multiple_of(SLAB) as u32;
+        let all = std::mem::take(&mut self.free);
+        (self.high, self.free) = all.into_iter().partition(|b| *b >= self.upto);
+    }
+    /// Every page has been through Page::settle(): lets the last slabs go, unless new entries had to go there.
+    #[cold]
+    fn end(&mut self) {
+        let mut high = std::mem::take(&mut self.high);
+        if high.len() == (self.made - self.upto) as usize {
+            self.slabs.truncate(self.upto as usize / SLAB);
+            self.slabs.shrink_to_fit();
+            self.made = self.upto;
+        } else {
+            self.free.append(&mut high);
+        }
+        self.free.shrink_to_fit();
+        self.upto = 0;
+    }
     /// A block, and what may be read behind it.
     #[inline(always)]
     fn block(&self, b: u32) -> &[u8] {
@@ -201,7 +266,7 @@ impl Pool {
         &mut self.slabs[b as usize / SLAB][at..at + BLOCK]
     }
     fn mem(&self) -> usize {
-        self.slabs.iter().map(|s| s.capacity() + size_of::<Vec<u8>>()).sum::<usize>() + self.free.capacity() * 4
+        self.slabs.iter().map(|s| s.capacity() + size_of::<Vec<u8>>()).sum::<usize>() + (self.free.capacity() + self.high.capacity()) * 4
     }
 }
 /// The entries of all _ids whose hash begins with the same `depth` bits. An entry is the rest of those BITS, followed by the
@@ -236,6 +301,23 @@ impl Page {
         match self.first.get(b) {
             Some(&x) => x,
             None => self.rest.as_ref().unwrap()[b - self.first.len()],
+        }
+    }
+    /// Moves what is in the blocks that Pool::begin() wants empty to others.
+    fn settle(&mut self, pool: &mut Pool) {
+        for k in 0..(self.n as usize).div_ceil(self.per()) {
+            let b = self.block(k);
+            if b >= pool.upto {
+                let Some(to) = pool.free.pop() else { return };
+                let mut buf = [0; BLOCK];
+                buf.copy_from_slice(&pool.block(b)[..BLOCK]);
+                pool.block_mut(to).copy_from_slice(&buf);
+                pool.high.push(b);
+                match self.first.get_mut(k) {
+                    Some(x) => *x = to,
+                    None => self.rest.as_mut().unwrap()[k - self.first.len()] = to,
+                }
+            }
         }
     }
     /// Gets another block for entry n, if that begins one.
@@ -325,7 +407,7 @@ impl Page {
         for k in 0..n.div_ceil(per) {
             let b = self.block(k);
             buf.copy_from_slice(pool.block(b));
-            pool.free.push(b);
+            pool.give(b);
             for i in 0..per.min(n - k * per) {
                 let (page, x) = to(load(&buf, i * w, w));
                 pages[page].push(pool, x);
@@ -383,7 +465,7 @@ impl Page {
         }
         self.n -= 1;
         if (n - 1) % per == 0 {
-            pool.free.push(self.rest.as_mut().and_then(|r| r.pop()).unwrap_or(self.first[((n - 1) / per).min(7)]));
+            pool.give(self.rest.as_mut().and_then(|r| r.pop()).unwrap_or(self.first[((n - 1) / per).min(7)]));
         }
     }
 }
@@ -450,21 +532,24 @@ pub struct Ids {
     skip: usize,
     /// The collection is capped.
     pub up: bool,
-    /// Places given up and the second that happened, the oldest first.
+    /// Places given up and the second that happened, the oldest first. No more than KNOWN: there may be others, which look() finds
+    /// when these have been used. None of a capped collection.
     free: VecDeque<(u32, u32)>,
+    /// Where look() goes on.
+    next: usize,
     /// The second of the newest removal.
     last: u32,
     /// How many places there were when the collection was last empty.
     low: usize,
     /// Every record id that the log may tell of is below this.
     most: usize,
-    /// Another member chose the record ids, so `free` has yet to be worked out.
-    loose: bool,
     /// The page for each beginning of a hash, `depth` bits long. Pages that go by fewer bits are listed several times.
     dir: Vec<u32>,
     depth: u32,
     pages: Vec<Page>,
     pool: Pool,
+    /// The next page to go through Page::settle().
+    at: usize,
     pub count: usize,
     /// Documents added and removed since `share` was brought up to date.
     steps: usize,
@@ -473,6 +558,8 @@ pub struct Ids {
     /// Tells the columns made of these documents what has changed.
     pub marks: Marks,
 }
+/// Most places to remember that were given up. After a mass delete a list of all would be larger than what is left.
+const KNOWN: usize = 1 << 16;
 /// The part of a hash that is kept.
 #[inline(always)]
 fn kept(hash: u64) -> u64 {
@@ -587,17 +674,24 @@ impl Ids {
     /// `at`: a transaction over several shards commits at this time, which may be before the newest changes here. An id given up
     /// since then would stand for two documents at the times between, so it doesn't get one of those.
     pub fn next_rid(&mut self, at: Option<u64>) -> Option<u32> {
-        if self.loose && !self.up {
-            self.loose = false;
-            self.free = (0..self.len()).filter(|&p| self.loc.get(p).is_none()).map(|p| (p as u32, self.last)).collect();
-        }
         let second = at.map_or(u32::MAX, |t| (t >> 32) as u32);
-        match self.free.front() {
-            Some(&(r, gone)) if self.free.len() > 1024 + self.count / 4 && gone < second => return Some(r),
-            _ => {}
+        if !self.up && self.len().saturating_sub(self.count) > 1024 + self.count / 4 {
+            if self.free.is_empty() {
+                self.look();
+            }
+            match self.free.front() {
+                Some(&(r, gone)) if gone < second => return Some(r),
+                _ => {}
+            }
         }
         let next = if self.last < second { self.len() } else { self.len().max(self.low) };
         (next < LIMIT as usize - 1).then(|| self.at(next as i64))
+    }
+    /// Finds places that are unused though `free` doesn't have them. They may have been given up as late as the newest.
+    #[cold]
+    fn look(&mut self) {
+        let (free, last) = (&mut self.free, self.last);
+        self.next = self.loc.unused(self.next, KNOWN, |p| free.push_back((p as u32, last)));
     }
     /// How many more documents there is certainly room for.
     pub fn room(&self) -> usize {
@@ -655,8 +749,8 @@ impl Ids {
             self.free.pop_front();
             p
         } else {
-            self.loose = true;
-            self.free = VecDeque::new();
+            // another member chose it: it may be one of these
+            self.free.clear();
             self.widen(rid)
         };
         self.loc.set(p, Some(off >> 3));
@@ -676,7 +770,21 @@ impl Ids {
         }
         let p = &mut self.pages[at];
         p.add(&mut self.pool, h & ((1 << p.bits().0) - 1), rid);
+        if self.pool.upto != 0 {
+            self.pack();
+        }
         self.tally();
+    }
+    /// Moves one page out of the slabs that are to go. A step at a time, because nobody can read meanwhile.
+    fn pack(&mut self) {
+        if let Some(p) = self.pages.get_mut(self.at) {
+            p.settle(&mut self.pool);
+            self.at += 1;
+        } else {
+            self.pool.end();
+            self.at = 0;
+            self.share.now(self.mem());
+        }
     }
     /// Adding up what the table holds takes a while, so that is done once it can have changed by a few percent.
     #[inline]
@@ -722,6 +830,12 @@ impl Ids {
         let at = self.page(h);
         let p = &mut self.pages[at];
         p.remove(&mut self.pool, h & ((1 << p.bits().0) - 1), rid);
+        if self.pool.loose() {
+            self.pool.begin();
+        }
+        if self.pool.upto != 0 {
+            self.pack();
+        }
         self.loc.set(self.place(rid), None);
         self.marks.touch(rid);
         self.count -= 1;
@@ -732,7 +846,7 @@ impl Ids {
             *self = if self.up { Ids { base: self.at(self.len() as i64), up: true, most, ..Ids::default() } } else { Ids { last: self.last, low: self.low.max(self.len()), most, ..Ids::default() } };
         } else if self.up {
             self.trim(1024);
-        } else if !self.loose {
+        } else if self.free.len() < KNOWN {
             self.free.push_back((rid, self.last));
         }
     }
@@ -787,13 +901,9 @@ impl Ids {
             if let Some(o) = order.get(i + 8).and_then(|&r| self.off(r)) {
                 log.soon(o);
             }
-            match self.off(rid) {
-                Some(off) => {
-                    asked.ask(log, off);
-                    t.relink(log, rid, off)
-                }
-                None if self.up => {}
-                None => t.free.push_back((rid, 0)),
+            if let Some(off) = self.off(rid) {
+                asked.ask(log, off);
+                t.relink(log, rid, off)
             }
         }
         t
@@ -801,7 +911,7 @@ impl Ids {
     /// Recovery: takes over what table() made.
     pub fn join(&mut self, t: Ids) {
         debug_assert_eq!(self.count, t.count);
-        (self.free, self.dir, self.depth, self.pages, self.pool, self.count) = (t.free, t.dir, t.depth, t.pages, t.pool, t.count);
+        (self.dir, self.depth, self.pages, self.pool, self.at, self.count) = (t.dir, t.depth, t.pages, t.pool, t.at, t.count);
         self.steps = 0;
         self.share.now(self.mem());
     }
@@ -812,7 +922,8 @@ impl Ids {
     /// hashes were saved, in the order of listing(), and end().
     pub fn begin(&mut self, n: usize) {
         let mut depth = 0;
-        while n >> depth > FULL * 2 / 3 && depth < DEEPEST {
+        // (nearly as full as they get by themselves: the last block of a page is half empty)
+        while n >> depth > FULL * 5 / 6 && depth < DEEPEST {
             depth += 1;
         }
         let most = if self.base as usize + self.len() > LIMIT as usize { LIMIT } else { self.base + self.len() as u32 };
@@ -833,9 +944,6 @@ impl Ids {
     }
     /// `missing`: the documents that entry() was not called for.
     pub fn end(&mut self, log: &Log, missing: &[u32]) {
-        if !self.up {
-            self.free = (0..self.len()).filter(|&p| self.loc.get(p).is_none()).map(|p| (p as u32, 0)).collect();
-        }
         let mut asked = crate::log::Asked::default();
         for &rid in missing {
             if let Some(off) = self.off(rid) {
@@ -977,7 +1085,7 @@ mod tests {
         }
         assert_eq!(d.next_rid(Some(sec(15))), Some(8000));
         // nor when the collection was empty in between, or another member had chosen the ids
-        d.loose = true;
+        d.free.clear();
         assert_eq!(d.next_rid(Some(sec(20))), Some(8000));
         let all: Vec<(u32, u64)> = (4000..6000).map(|n| (n as u32, mix(n))).chain((0..2000).map(|n| (6000 + n as u32, mix(9000 + n)))).collect();
         all.into_iter().for_each(|(rid, hash)| d.remove(rid, hash, sec(30)));
@@ -1067,7 +1175,7 @@ mod tests {
                 assert_eq!(d.pages.iter().map(|p| p.n as usize).sum::<usize>(), m.len());
                 let sorted = |p: &Page| (0..p.n as usize).map(|i| p.entry(&d.pool, i)).is_sorted();
                 assert!(d.pages.iter().all(sorted));
-                assert_eq!(d.pages.iter().map(|p| (p.n as usize).div_ceil(p.per())).sum::<usize>() + d.pool.free.len(), d.pool.made as usize);
+                assert_eq!(d.pages.iter().map(|p| (p.n as usize).div_ceil(p.per())).sum::<usize>() + d.pool.free.len() + d.pool.high.len(), d.pool.made as usize);
             }
         }
     }
@@ -1088,6 +1196,41 @@ mod tests {
             let rid = d.next_rid(None).unwrap();
             d.add(rid, mix(n), n * 8 + 8);
             assert_eq!(listed(&d, mix(n)), [rid]);
+        }
+    }
+    /// After a mass delete the table is a good deal smaller, and all the places given up are used again before new ones.
+    #[test]
+    fn small_again() {
+        for left in [5, 50] {
+            let (mut d, n) = (Ids::default(), 600_000);
+            for i in 0..n {
+                let rid = d.next_rid(None).unwrap();
+                d.add(rid, mix(i), i * 320);
+            }
+            let full = d.mem();
+            // in no order, and with some new ones in between
+            let mut gone: Vec<u64> = (0..n).filter(|i| i % left != 0).collect();
+            gone.sort_unstable_by_key(|i| mix(*i));
+            let mut new = vec![];
+            for (k, &i) in gone.iter().enumerate() {
+                d.remove(i as u32, mix(i), 0);
+                if k % 100 == 0 {
+                    let rid = d.next_rid(None).unwrap();
+                    d.add(rid, mix(n + i), i * 320);
+                    new.push((rid, mix(n + i)));
+                }
+            }
+            assert!(d.mem() < full * 4 / 5, "{} of {full}", d.mem());
+            assert!((0..n).step_by(left as usize).all(|i| d.off(i as u32) == Some(i * 320) && listed(&d, mix(i)).contains(&(i as u32))));
+            assert!(new.iter().all(|(rid, h)| listed(&d, *h).contains(rid)));
+            let places = d.len();
+            while d.len() - d.count > 1024 + d.count / 4 {
+                let rid = d.next_rid(None).unwrap();
+                assert!(d.off(rid).is_none());
+                d.add(rid, mix(2 * n + rid as u64), 8);
+            }
+            assert_eq!(d.len(), places);
+            assert_eq!(d.count, d.there());
         }
     }
     /// What this file is for.

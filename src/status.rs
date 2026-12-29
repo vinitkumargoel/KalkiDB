@@ -476,6 +476,9 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     put("kalkidb/liveBytes", live as i64);
     put("kalkidb/segmentsCleaned", srv.db.cleaned.load(Relaxed) as i64);
     put("kalkidb/segmentsCompressed", srv.db.log.shrunk.load(Relaxed) as i64);
+    let [before, now] = srv.db.log.packed();
+    put("kalkidb/bytesBeforeCompression", before as i64);
+    put("kalkidb/bytesCompressed", now as i64);
     put("kalkidb/flushes", srv.db.log.fsyncs.load(Relaxed) as i64);
     put("kalkidb/columnBytes", crate::cols::used() as i64);
     put("kalkidb/columnReads", crate::cols::READS.load(Relaxed) as i64);
