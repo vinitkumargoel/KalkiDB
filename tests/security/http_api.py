@@ -702,16 +702,21 @@ def answers_that_nobody_reads(b):
 def cursors_of_a_key(b):
     lab = Lab(b)
     p = lab.program()
+    open_ = lambda: lab.run({"serverStatus": 1, "$db": "admin"})["metrics"]["cursor"]["open"]["total"]
     ids = [p.ok({"find": "orders", "batchSize": 1})["cursor"]["id"] for _ in range(100)]
     next_ = lambda i: p.bson({"getMore": i, "collection": "orders", "batchSize": 1})[0]
     same(next_(ids[0]), 200)
-    # one more ends the one that was used least recently, and what leaves none open ends none
+    # as long as all are in use, one more has to come again, and what leaves none open may run
+    same(p.bson({"find": "orders", "batchSize": 1})[0], 429)
+    same((open_(), next_(ids[1])), (100, 200))
+    time.sleep(10.1)
+    same([next_(i) for i in (ids[1], ids[0])], [200] * 2)
+    # later it ends the one that was used least recently
     p.ok({"find": "orders", "batchSize": 1, "singleBatch": True})
     p.ok({"find": "orders", "limit": 1})
     for _ in range(10):
         p.ok({"find": "orders", "batchSize": 1})
-    same([next_(i) == 200 for i in ids[:13]], [True] + [False] * 10 + [True] * 2)
-    open_ = lambda: lab.run({"serverStatus": 1, "$db": "admin"})["metrics"]["cursor"]["open"]["total"]
+    same([next_(i) == 200 for i in ids[:14]], [True] * 2 + [False] * 10 + [True] * 2)
     same(open_(), 100)
     lab.program().ok({"find": "orders", "batchSize": 1})   # of another key
     lab.manage("stop", id=p.id)
@@ -721,21 +726,22 @@ def cursors_of_a_key(b):
     same(lab.run({"serverStatus": 1, "$db": "admin"})["metrics"]["cursor"]["open"]["noTimeout"], 0)
     p.ok({"killCursors": "orders", "cursors": ids[:50]})
     p.ok({"getMore": ids[60], "collection": "orders"})
-    for _ in range(51):
-        p.ok({"find": "orders", "batchSize": 1})
+    same([p.bson({"find": "orders", "batchSize": 1})[0] for _ in range(52)], [200] * 51 + [429])
     same((next_(ids[50]), open_()), (200, 101))
     lab.manage("delete", id=p.id)
     same(open_(), 1)
     # the commands stay in memory with them
     big, p = {"find": "orders", "filter": {"x": {"$ne": "x" * 10_000_000}}, "batchSize": 1}, lab.program()
-    same([p.bson(big)[0] for _ in range(16)], [200] * 16)
+    assert {p.bson(big)[0] for _ in range(16)} == {200, 429}
     assert open_() < 15, open_()
     # and so does what was sorted for them, also when that happens later
     p, rss = lab.program(), lambda: int(open(f"/proc/{lab.s.proc.pid}/statm").read().split()[1]) * 4 // 1024
     pipe = [{"$limit": 90}, {"$project": {"n": {"$rand": {}}, "x": {"$reduce": {"input": {"$range": [0, 19]}, "initialValue": "a", "in": {"$concat": ["$$value", "$$value"]}}}}}, {"$sort": {"n": 1}}]
     before = rss()
     for i in range(16):
-        r = p.ok({"aggregate": "orders", "pipeline": pipe, "cursor": {"batchSize": i % 2}})
+        status, r = p.bson({"aggregate": "orders", "pipeline": pipe, "cursor": {"batchSize": i % 2}})
+        if status == 429:
+            continue
         same(p.bson({"getMore": r["cursor"]["id"], "collection": "orders", "batchSize": 1})[0], 200)
     assert rss() - before < 400, f"{rss() - before} MB"
 

@@ -218,7 +218,7 @@ $orders = json_decode(curl_exec($c), true)["cursor"]["firstBatch"];
 | 400, 413, 415 | it is wrong, too large (24 MB), or neither JSON nor BSON |
 | 401 | there is no such key, or it ended or was stopped |
 | 403 | the key may not do this, or the request comes from a web page |
-| 429 | the key has used up its limit. `Retry-After` says when to try again |
+| 429 | the key has used up its limit, or all the cursors it may have are in use. `Retry-After` says when to try again |
 | 503 | the server is busy. Nothing was done; try again |
 
 `GET /v1/health` needs no key. It says that the server is on, and whether writes that are sent twice are done once.
@@ -272,7 +272,7 @@ Everything else is refused for every key: deleting a database, users, settings, 
 
 - **Limits:** a command may take 30 seconds, and a key may send 6,000 commands a minute and 32 at a time, unless you say otherwise. The page changes these at any time.
   As many as may run, but no more than 32, wait up to 5 seconds for a place. Commands of an open transaction, and its commit, need not wait.
-  A key can have 100 open cursors, and what was sorted or grouped for them may take a 64th of the memory (from 32 to 128 MB): one more ends the one that was used least recently. Stopping or deleting the key ends them all.
+  A key can have 100 open cursors, and what was sorted or grouped for them may take a 64th of the memory (from 32 to 128 MB). One more ends the one that was used least recently, if that was 10 seconds ago, and otherwise gets 429. Stopping or deleting the key ends them all.
 - **End:** a key can end on a day. **Stop** closes it at once and can be undone, and a **new key** in its place ends the old one.
 - **Addresses:** a key can be limited to some addresses. Behind a tunnel or web server, all requests come from that one, so name it with `--httpProxy 127.0.0.1`: then the server
   believes its header `X-Forwarded-For`, and nobody else's. Workers share Cloudflare's addresses with everyone's Workers, so for them this limit keeps few out.

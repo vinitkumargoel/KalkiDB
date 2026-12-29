@@ -27,8 +27,9 @@ const GRACE: Duration = Duration::from_secs(2);
 const QUEUE: Duration = Duration::from_secs(5);
 const MOST_WAIT: i64 = 32;
 const SHORT: usize = 64 << 10;
-/// Open cursors of a key.
+/// Open cursors of a key. One that nobody has used for so long ends when there are too many.
 const CURSORS: usize = 100;
+const LEFT: Duration = Duration::from_secs(10);
 /// The bytes that those of a key hold together, and those of all keys: their commands, and what was sorted or grouped for them.
 fn cursor_bytes() -> (usize, usize) {
     let all = work::machine() as usize;
@@ -67,6 +68,12 @@ const COMMANDS: &[&str] = &[
 /// What explain may be asked about.
 const EXPLAINED: &[&str] = &["find", "aggregate", "count", "distinct", "update", "delete", "findAndModify"];
 
+/// A cursor: the bytes that it holds, when it was last used, and how many commands want more of it just now.
+struct Open {
+    bytes: usize,
+    used: Instant,
+    busy: u32,
+}
 struct Use {
     /// Commands that are left for now. It fills up again as time goes by.
     left: f64,
@@ -79,8 +86,8 @@ struct Use {
     /// Requests that may wait for a place, and those that only show what they want.
     waiting: i64,
     looking: i64,
-    /// Its open cursors, with the bytes that they hold, and when they were last used.
-    open: HashMap<i64, (usize, Instant)>,
+    /// Its open cursors.
+    open: HashMap<i64, Open>,
 }
 impl Use {
     fn new() -> Use {
@@ -220,27 +227,30 @@ impl Door {
         })
     }
     /// Keeps an open cursor in mind, which holds so many bytes more than before, and says which ones have to end for it: those of this
-    /// key that were used least recently.
-    fn opened(&self, srv: &Server, a: &App, id: i64, more: isize) -> Vec<i64> {
+    /// key that were used least recently. `may`: it can be this one itself, if the others are all in use.
+    fn opened(&self, srv: &Server, a: &App, id: i64, more: isize, may: bool) -> Vec<i64> {
         let mut uses = lock(&self.uses);
         let (one, all) = cursor_bytes();
-        let held = |u: &Use| u.open.values().map(|c| c.0).sum::<usize>();
+        let held = |u: &Use| u.open.values().map(|c| c.bytes).sum::<usize>();
+        let c = uses.entry(a.user).or_insert_with(Use::new).open.entry(id).or_insert(Open { bytes: 0, used: Instant::now(), busy: 0 });
+        (c.bytes, c.used) = (c.bytes.saturating_add_signed(more), Instant::now());
+        if uses.values().map(held).sum::<usize>() > all || uses.get(&a.user).is_some_and(|u| u.open.len() > CURSORS || held(u) > one) {
+            // some ended without a word (one that is in use is not in the list)
+            let all = srv.cursors.lock().unwrap_or_else(|e| e.into_inner());
+            uses.values_mut().for_each(|u| u.open.retain(|id, c| c.busy > 0 || all.contains_key(id)));
+        }
         let others = uses.iter().filter(|u| *u.0 != a.user).map(|u| held(u.1)).sum::<usize>();
         let u = uses.entry(a.user).or_insert_with(Use::new);
-        let c = u.open.entry(id).or_insert((0, Instant::now()));
-        *c = (c.0.saturating_add_signed(more), Instant::now());
         let over = |u: &Use| u.open.len() > CURSORS || u.open.len() > 1 && (held(u) > one || held(u) + others > all);
-        if over(u) {
-            // some ended without a word (one that is not in the list may be in use just now)
-            let used = Duration::from_secs(a.seconds() as u64) + 2 * GRACE;
-            let all = srv.cursors.lock().unwrap_or_else(|e| e.into_inner());
-            u.open.retain(|id, c| all.contains_key(id) || c.1.elapsed() < used);
-        }
         let mut end = vec![];
         while over(u) {
-            let Some(old) = u.open.iter().filter(|c| *c.0 != id).min_by_key(|c| c.1.1).map(|c| *c.0) else { break };
+            let Some((old, used)) = u.open.iter().filter(|c| *c.0 != id).min_by_key(|c| (c.1.busy > 0, c.1.used)).map(|c| (*c.0, c.1.busy > 0 || c.1.used.elapsed() < LEFT)) else { break };
+            let old = if may && used { id } else { old };
             u.open.remove(&old);
             end.push(old);
+            if old == id {
+                break;
+            }
         }
         end
     }
@@ -431,16 +441,21 @@ impl<'a> Runner<'a> {
         let (door, a, name) = (self.c.door, self.c.app, name_of(body));
         let old = (name == "getMore").then(|| opt_int(body, "getMore", 0));
         if let Some(old) = old {
-            door.with(a.user, |u| u.open.get_mut(&old).into_iter().for_each(|c| c.1 = Instant::now()));
+            door.with(a.user, |u| u.open.get_mut(&old).into_iter().for_each(|c| (c.used, c.busy) = (Instant::now(), c.busy + 1)));
         }
         let was = work::mine();
         let o = self.hurry(body, left);
         let more = work::mine() - was + if old.is_none() { body.len() as isize } else { 0 };
         let id = o.as_ref().and_then(|o| get(get(o, b"cursor")?.v, b"id")?.as_i64()).filter(|i| *i != 0);
-        match (old, id) {
-            (Some(old), None) => _ = door.with(a.user, |u| u.open.remove(&old)),
-            (_, Some(id)) => {
-                let end = door.opened(self.c.srv, a, id, more);
+        if let Some(old) = old {
+            door.with(a.user, |u| u.open.get_mut(&old).into_iter().for_each(|c| c.busy = c.busy.saturating_sub(1)));
+        }
+        match id {
+            // (once it has ended, `opened` finds out when it matters)
+            Some(id) => {
+                // (what wrote something can't be refused any more)
+                let end = door.opened(self.c.srv, a, id, more, old.is_none() && name != "bulkWrite");
+                let refused = end.contains(&id);
                 if !end.is_empty() {
                     let end = doc(|o| {
                         o.str("killCursors", "$cmd.aggregate"); // (which collection it names makes no difference)
@@ -448,6 +463,9 @@ impl<'a> Runner<'a> {
                         o.str("$db", opt_str(body, "$db").unwrap_or("admin"));
                     });
                     self.finish(&end);
+                }
+                if refused {
+                    return Err((LIMIT, 91, format!("This key has as many open cursors as it may, {CURSORS}, or they hold too much, and all are in use. Try again, or close some with killCursors.")));
                 }
             }
             _ => {}
@@ -594,6 +612,7 @@ pub fn answer(c: &Caller, place: &mut Running, body: Vec<u8>, room: &mut Room) -
     });
     let a = done.unwrap_or_else(|(status, code, why)| match status {
         BUSY => busy(c.r),
+        LIMIT => too_many(c.r, &why, 1),
         _ => refuse(c.r, status, code, &why),
     });
     if !room.more(a.body.len()) && a.body.len() > SMALL {
