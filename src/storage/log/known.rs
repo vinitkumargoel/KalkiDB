@@ -46,7 +46,7 @@ impl Log {
         put(all.len() as u64);
         for (slot, s) in all {
             let [len, time] = sign(&std::fs::metadata(self.path(slot))?);
-            let kind = self.packs.is_packed(slot) as u64 | (s.sums.load(Relaxed) as u64) << 8;
+            let kind = (self.packs.is_packed(slot) && !self.copies.lock().unwrap().contains(&slot)) as u64 | (s.sums.load(Relaxed) as u64) << 8;
             let two = |a: &AtomicU32, b: &AtomicU32| a.load(Relaxed) as u64 | (b.load(Relaxed) as u64) << 32;
             [slot as u64, s.seq.load(Relaxed), len, time, two(&s.used, &s.live), two(&s.tomb, &s.entries), s.chain.load(Relaxed), kind, s.checked.load(Relaxed)].into_iter().for_each(&mut put);
         }

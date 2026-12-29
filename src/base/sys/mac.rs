@@ -279,6 +279,10 @@ pub fn nameless(_: &Path) -> io::Result<File> {
 }
 /// There is no such advice here: the system makes room by itself.
 pub fn drop_cache(_: &File, _from: u64, _n: u64) {}
+/// Only asked for on Linux so far.
+pub fn time_to_read(_: &Path, _at: u64) -> io::Result<std::time::Duration> {
+    Err(io::ErrorKind::Unsupported.into())
+}
 /// Has the disk begin to read a part of a file into the system's cache.
 pub fn read_soon(f: &File, from: u64, n: u64) {
     let r = libc::radvisory { ra_offset: from as i64, ra_count: n.min(i32::MAX as u64) as i32 };

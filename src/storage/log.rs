@@ -48,6 +48,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicI64, AtomicU64, A
 use std::sync::{Arc, Condvar, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
+mod copies;
 mod known;
 mod memory;
 mod packed;
@@ -418,6 +419,8 @@ pub struct Log {
     stripped: std::sync::Once,
     /// Full segments are being compressed.
     packing: AtomicBool,
+    /// The slots whose segments have a compressed copy. See copies.rs.
+    copies: Mutex<HashSet<usize>>,
     /// How far the file "list" says the log had got: sequence number, position.
     listed: Mutex<(u64, u64)>,
     /// How far it can say so by now. See owe().
@@ -638,6 +641,7 @@ impl Log {
             strips: Mutex::default(),
             stripped: std::sync::Once::new(),
             packing: AtomicBool::new(false),
+            copies: Mutex::default(),
             listed: Mutex::new((0, 0)),
             owed: Mutex::new(None),
             has_list: AtomicBool::new(false),
@@ -1814,6 +1818,7 @@ impl Log {
         self.segs[slot].entries.store(0, Relaxed);
         self.unmap(slot)?;
         self.drop_strip(slot);
+        self.drop_copy(slot);
         self.tail.lock().unwrap().free.push(slot as u32);
         Ok(())
     }

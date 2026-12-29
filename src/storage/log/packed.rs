@@ -66,6 +66,8 @@ pub(super) struct Pack {
     pub(super) size: u64,
     /// The disk took long for a block.
     slow: AtomicBool,
+    /// It is a copy (copies.rs) of the segment in this file, which has what can't be read here.
+    beside: Option<PathBuf>,
 }
 /// The dictionary of a packed file, which is only read when a block is wanted.
 struct Shared {
@@ -130,7 +132,12 @@ impl Pack {
             (next - n as u64, n, rd64(&e[4..]))
         });
         let at = at.collect();
-        Ok(Some(Pack { file: file.try_clone()?, at, span: BLOCKS / blocks, dict, len, size: next, slow: AtomicBool::new(FAR.load(Relaxed)) }))
+        Ok(Some(Pack { file: file.try_clone()?, at, span: BLOCKS / blocks, dict, len, size: next, slow: AtomicBool::new(FAR.load(Relaxed)), beside: None }))
+    }
+    pub(super) fn beside(self, plain: PathBuf) -> Pack {
+        FAR.store(true, Relaxed);
+        self.slow.store(true, Relaxed);
+        Pack { beside: Some(plain), ..self }
     }
     /// Unpacks a block for one reader, at least the record that the byte `enough` belongs to, with an end that may be anywhere behind that.
     /// `wait`: also when the disk has to be read. False: it would have to.
@@ -161,6 +168,14 @@ impl Pack {
     }
     /// Unpacks a block. What lies behind the end of the segment is zero.
     fn read(&self, block: usize, sum: shred::Sum, out: &mut Vec<u8>) -> io::Result<()> {
+        let r = self.read_here(block, sum, out);
+        let (Err(_), Some(plain)) = (&r, &self.beside) else { return r };
+        out.clear();
+        out.resize(BLOCK as usize, 0);
+        let at = block as u64 * BLOCK;
+        File::open(plain)?.read_exact_at(&mut out[..self.len.saturating_sub(at).min(BLOCK) as usize], at)
+    }
+    fn read_here(&self, block: usize, sum: shred::Sum, out: &mut Vec<u8>) -> io::Result<()> {
         out.clear();
         let (at, n, seal) = self.at[block / self.span];
         let (first, size) = ((block / self.span * self.span) as u64 * BLOCK, self.span as u64 * BLOCK);
@@ -1151,7 +1166,7 @@ fn dictionary(from: &File, len: u64, starts: &dyn Fn(u64) -> usize, sum: shred::
 }
 
 /// Writes the packed form of a full segment's file into another one, and flushes it. None: it would hardly be smaller, or `stop` says so.
-pub(super) fn write(from: &File, to: &File, stop: impl Fn() -> bool, threads: usize, mut now: impl FnMut() -> usize, last: &Mutex<Last>) -> io::Result<Option<Pack>> {
+pub(super) fn write(from: &File, to: &File, stop: impl Fn() -> bool, threads: usize, mut now: impl FnMut() -> usize, last: &Mutex<Last>, flush: bool) -> io::Result<Option<Pack>> {
     let len = from.metadata()?.len();
     let mut h = header(from)?;
     let sum = sum_by(h[25]);
@@ -1209,7 +1224,9 @@ pub(super) fn write(from: &File, to: &File, stop: impl Fn() -> bool, threads: us
     h[32..40].copy_from_slice(&seal.to_le_bytes());
     to.write_all_at(&index, SHDR)?;
     to.write_all_at(&h, 0)?;
-    to.sync_all()?;
+    if flush {
+        to.sync_all()?;
+    }
     Pack::of(to, &h)
 }
 
