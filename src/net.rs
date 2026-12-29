@@ -1189,10 +1189,11 @@ fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
 }
 
 /// Serves until a shutdown is asked for. `bind` names one or more addresses. `threads` event loops share the connections.
-pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> io::Result<()> {
+/// Opens the port at all addresses. Clients can connect from now on, and are answered once the server runs.
+pub fn open(bind: &str, port: u16) -> io::Result<Vec<TcpListener>> {
     let mut listeners = vec![];
     for a in bind.split(',').map(str::trim).filter(|a| !a.is_empty()) {
-        for addr in (a, srv.port).to_socket_addrs()? {
+        for addr in (a, port).to_socket_addrs().map_err(|e| io::Error::new(e.kind(), format!("{a}: {e}")))? {
             // "localhost" may name an address this machine does not have
             match listen(addr) {
                 Ok(l) => listeners.push(l),
@@ -1204,6 +1205,10 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> i
     if listeners.is_empty() {
         return Err(io::Error::other("no address to listen on"));
     }
+    Ok(listeners)
+}
+/// Runs the server until it is asked to stop. `ready` is called once it answers.
+pub fn serve(srv: Arc<Server>, listeners: Vec<TcpListener>, threads: usize, parsed: Vec<u8>, ready: impl FnOnce()) -> io::Result<()> {
     let open = listeners.iter().any(|l| l.local_addr().is_ok_and(|a| !a.ip().is_loopback()));
     if open && !srv.auth {
         crate::server::say('W', "CONTROL", "anyone who can reach this address can read and change everything. Start with --auth, or listen on 127.0.0.1.");
@@ -1295,6 +1300,7 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> i
         let listeners = listeners.clone();
         hands.push(std::thread::Builder::new().name(format!("loop{i}")).stack_size(STACK).spawn(move || l.run(listeners))?);
     }
+    ready();
     let mut r = Ok(());
     for h in hands {
         let x = h.join().unwrap_or_else(|_| Err(io::Error::other("an event loop failed")));

@@ -187,7 +187,7 @@ pub(super) fn bring_soon(at: usize, n: usize) -> bool {
     ours
 }
 impl Packs {
-    pub(super) fn new(base: usize, patches: Arc<super::Patches>) -> Arc<Packs> {
+    pub(super) fn new(base: usize, slots: usize, patches: Arc<super::Patches>) -> Arc<Packs> {
         let most = ((crate::work::machine() / 2 / BLOCK) as usize).max(16);
         let zeros = |n: usize| -> Box<[AtomicU8]> {
             // SAFETY: zero is a valid value, and memory that nobody touches costs nothing.
@@ -195,9 +195,9 @@ impl Packs {
         };
         Arc::new(Packs {
             base,
-            states: zeros(SLOTS * BLOCKS),
-            on: (0..SLOTS).map(|_| AtomicBool::new(false)).collect(),
-            files: (0..SLOTS).map(|_| RwLock::new(None)).collect(),
+            states: zeros(slots * BLOCKS),
+            on: (0..slots).map(|_| AtomicBool::new(false)).collect(),
+            files: (0..slots).map(|_| RwLock::new(None)).collect(),
             room: OnceLock::new(),
             hand: Mutex::default(),
             patches,
@@ -253,7 +253,7 @@ impl Packs {
     }
     /// The packed blocks in a part of the map.
     fn blocks(&self, at: usize, n: usize) -> impl Iterator<Item = usize> + '_ {
-        let from = at.checked_sub(self.base).filter(|f| *f < SLOTS * SEG as usize && n > 0);
+        let from = at.checked_sub(self.base).filter(|f| *f < self.on.len() * SEG as usize && n > 0);
         let all = from.map_or(0..0, |f| f / BLOCK as usize..((f + n - 1) / BLOCK as usize + 1).min(self.states.len()));
         all.filter(|b| self.on[b / BLOCKS].load(Acquire))
     }
@@ -261,7 +261,7 @@ impl Packs {
         self.on[slot].load(Acquire)
     }
     pub(super) fn sizes(&self) -> [u64; 2] {
-        let all = (0..SLOTS).filter(|s| self.is_packed(*s)).filter_map(|s| self.files[s].read().unwrap().as_ref().map(|p| [p.0.len, p.0.size]));
+        let all = (0..self.on.len()).filter(|s| self.is_packed(*s)).filter_map(|s| self.files[s].read().unwrap().as_ref().map(|p| [p.0.len, p.0.size]));
         all.fold([0, 0], |a, b| [a[0] + b[0], a[1] + b[1]])
     }
     fn addr(&self, block: usize) -> *mut libc::c_void {
@@ -318,7 +318,7 @@ impl Packs {
         if times % 8192 == 0 {
             // counted while others change it, so it goes wrong bit by bit
             let there = |b: &usize| self.states[*b].load(Relaxed) < AWAY;
-            let all = (0..SLOTS).filter(|s| self.is_packed(*s)).flat_map(|s| s * BLOCKS..(s + 1) * BLOCKS);
+            let all = (0..self.on.len()).filter(|s| self.is_packed(*s)).flat_map(|s| s * BLOCKS..(s + 1) * BLOCKS);
             self.runs.store(all.filter(|b| there(b) && (*b == 0 || !there(&(b - 1)))).count() as i64, Relaxed);
         }
         if times % 128 == 0 && crate::work::free() < crate::work::machine() / 8 {
@@ -529,7 +529,7 @@ impl Packs {
             return Ok(());
         }
         let (room, [from, to]) = (sys::memory_file(c"kalkidb-unpacked")?, sys::pipe()?);
-        room.set_len(SLOTS as u64 * SEG)?;
+        room.set_len(self.on.len() as u64 * SEG)?;
         _ = self.room.set(room);
         signal::watch(self, to);
         ALL.lock().unwrap().push(Arc::downgrade(self));
@@ -623,6 +623,7 @@ mod signal {
     /// Never freed, only used again, because the handler may look at them at any time.
     struct Watched {
         base: AtomicUsize, // 0: none
+        size: AtomicUsize,
         states: AtomicPtr<AtomicU8>,
         on: AtomicPtr<AtomicBool>,
         pipe: AtomicI32,
@@ -645,7 +646,7 @@ mod signal {
         ONCE.call_once(install);
         let _one = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
         let w = each().find(|w| w.base.load(Relaxed) == 0).unwrap_or_else(|| {
-            let new = Watched { base: AtomicUsize::new(0), states: AtomicPtr::new(null_mut()), on: AtomicPtr::new(null_mut()), pipe: AtomicI32::new(-1), next: FIRST.load(Relaxed) };
+            let new = Watched { base: AtomicUsize::new(0), size: AtomicUsize::new(0), states: AtomicPtr::new(null_mut()), on: AtomicPtr::new(null_mut()), pipe: AtomicI32::new(-1), next: FIRST.load(Relaxed) };
             let w = Box::leak(Box::new(new));
             FIRST.store(w, Release);
             w
@@ -653,6 +654,7 @@ mod signal {
         w.states.store(p.states.as_ptr().cast_mut(), Relaxed);
         w.on.store(p.on.as_ptr().cast_mut(), Relaxed);
         w.pipe.store(std::os::fd::IntoRawFd::into_raw_fd(pipe), Relaxed);
+        w.size.store(p.on.len() * SEG as usize, Relaxed);
         w.base.store(p.base, Release);
     }
     /// Ends the thread at the other end of the pipe, too.
@@ -687,7 +689,7 @@ mod signal {
             let at = if (*info).si_code > 0 { (*info).si_addr() as usize } else { 0 };
             for w in each() {
                 let base = w.base.load(Acquire);
-                if base == 0 || at < base || at - base >= SLOTS * SEG as usize {
+                if base == 0 || at < base || at - base >= w.size.load(Relaxed) {
                     continue;
                 }
                 let b = (at - base) / BLOCK as usize;

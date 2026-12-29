@@ -194,8 +194,14 @@ mod work;
 mod zone;
 
 use std::sync::Arc;
+// (an application that has the database inside it chooses for itself)
+#[cfg(all(target_env = "musl", not(feature = "embed")))]
+#[global_allocator]
+static MEMORY: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 
+/// The program and what it was built from: a commit, or without one a number for the source, which is the same for the same source.
+const NAME: &str = concat!("kalkidb ", env!("CARGO_PKG_VERSION"), " (", env!("KALKIDB_BUILD"), ")");
 const USAGE: &str = "kalkidb: a small, fast database that speaks MongoDB's protocol
 
   kalkidb shell [<address>]     type commands to a server, as in mongosh (docs/shell.md); kalkidb shell --help says more
@@ -487,7 +493,7 @@ fn main() {
             "--oplogSize" => oplog = val().parse().ok().filter(|n| *n > 0).unwrap_or_else(|| fail("--oplogSize needs a number of megabytes")),
             "--setParameter" => params::startup(&val()).unwrap_or_else(|e| fail(e)),
             "--help" | "-h" => return println!("{USAGE}"),
-            "--version" => return println!("kalkidb {} (MongoDB {} protocol)", env!("CARGO_PKG_VERSION"), admin::VERSION),
+            "--version" => return println!("{NAME}, MongoDB {} protocol", admin::VERSION),
             _ => tls.set(&k, &mut val).unwrap_or_else(|| Err(format!("unknown option {k}\n\n{USAGE}"))).unwrap_or_else(|e| fail(e)),
         }
     }
@@ -593,14 +599,11 @@ fn main() {
         let at = srv.clone();
         std::thread::Builder::new().name("compress".into()).stack_size(1 << 20).spawn(move || at.db.log.shrink_loop()).unwrap_or_else(|e| bad(e));
     }
+    if role != mesh::Part::Router && srv.db.log.narrow() {
+        server::say('I', "STORAGE", &format!("this system gives a program less address space than others, so the data files can grow to {} GB here, not to 512", srv.db.log.most() >> 30));
+    }
+    let open = net::open(&bind, port).unwrap_or_else(|e| fail(e));
     let saving = save.map(|to| archive::start(&srv, archive::Plan { to, key: secret, ..plan }).unwrap_or_else(|e| bad(e)));
-    let msg = format!(
-        "kalkidb {}: {docs} documents in {n} collections, ready in {} ms on {bind}:{port} with {threads} threads{}",
-        env!("CARGO_PKG_VERSION"),
-        start.elapsed().as_millis(),
-        if auth { "" } else { ", no sign-in required" }
-    );
-    server::say('I', "CONTROL", &msg);
     recent::watch();
     let mut doors = web::Doors::default();
     if let Some(at) = door {
@@ -628,7 +631,15 @@ fn main() {
             Ok(()) => {}
         }
     }
-    let end = net::serve(srv.clone(), &bind, threads, parsed);
+    let ready = || {
+        let msg = format!(
+            "{NAME}: {docs} documents in {n} collections, ready in {} ms on {bind}:{port} with {threads} threads{}",
+            start.elapsed().as_millis(),
+            if auth { "" } else { ", no sign-in required" }
+        );
+        server::say('I', "CONTROL", &msg);
+    };
+    let end = net::serve(srv.clone(), open, threads, parsed, ready);
     if let Some(s) = saving {
         srv.repl.iter().for_each(|r| r.commit(&srv)); // the last flush has just been made
         archive::finish(s);
@@ -640,4 +651,5 @@ fn main() {
         }
         fail(format!("{bind}:{port}: {e}"));
     }
+    server::say('I', "CONTROL", "stopped cleanly");
 }
