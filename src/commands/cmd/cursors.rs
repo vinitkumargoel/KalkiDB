@@ -4,13 +4,14 @@ use crate::base::cluster_part;
 use crate::base::clock;
 use crate::base::chance;
 use super::*;
+use crate::pipeline::feed::Feed;
 /// Writes the first batch and keeps the cursor when there may be more.
 pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bool, light: bool, o: &mut Vec<u8>) -> Res<()> {
     let keep = opt_bool(cx.body, "noCursorTimeout", false);
     let tails = match &kind {
         Kind::Agg(a) => a.tails(),
         Kind::Find(c, _) => c.follows(),
-        Kind::Far(m, ..) => m.tails(),
+        Kind::Far(m, ..) => m.waits(),
         _ => false,
     };
     let mut cur = Box::new(Cur {
@@ -188,7 +189,7 @@ impl Cur {
             }
             Kind::Agg(a) => {
                 let cmd = if cx.name == "getMore" { "getMore" } else { "aggregate" };
-                let mut env = Env::new(cx.srv, &mut cx.run, &self.db);
+                let mut env = cx.srv.env(&mut cx.run, &self.db);
                 a.tells = tells;
                 let more = loop {
                     if i >= n {

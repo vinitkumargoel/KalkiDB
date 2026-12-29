@@ -156,19 +156,6 @@ pub fn signed_in(mech: &str, early: bool, ok: Option<bool>) {
     };
 }
 
-/// The stages of pipelines, counted by use.
-pub const STAGES: &[&str] = &[
-    "$addFields", "$bucket", "$bucketAuto", "$changeStream", "$changeStreamSplitLargeEvent", "$collStats", "$count", "$currentOp", "$densify", "$documents", "$facet", "$fill", "$geoNear", "$graphLookup", "$group", "$indexStats", "$limit", "$listCachedAndActiveUsers",
-    "$listCatalog", "$listClusterCatalog", "$listLocalSessions", "$listSampledQueries", "$listSearchIndexes", "$listSessions", "$lookup", "$match", "$merge", "$out", "$planCacheStats", "$project", "$querySettings", "$queryStats", "$redact", "$replaceRoot", "$replaceWith",
-    "$sample", "$search", "$searchMeta", "$set", "$setWindowFields", "$shardedDataDistribution", "$skip", "$sort", "$sortByCount", "$unionWith", "$unset", "$unwind", "$vectorSearch",
-];
-static USED: [AtomicU64; STAGES.len()] = [const { AtomicU64::new(0) }; STAGES.len()];
-pub fn stage(name: &str) {
-    if let Ok(i) = STAGES.binary_search(&name) {
-        USED[i].fetch_add(1, Relaxed);
-    }
-}
-
 /// The sections of the reply: names with the kind of value (i 32 bits, f a fraction, b, s, t a timestamp, x left to the code, o left out
 /// without a value, else 64 bits), and { } around documents. A section after ? is only there when it is asked for. What is not filled in is 0: it cannot happen here, such as elections.
 const SHAPE: &str = include_str!("status.txt");
@@ -499,7 +486,7 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let mut x = vec![];
     let d = x.begin();
-    STAGES.iter().zip(&USED).for_each(|(s, n)| x.i64(s, n.load(Relaxed) as i64));
+    crate::pipeline::used::counts().for_each(|(s, n)| x.i64(s, n as i64));
     x.end(d);
     v.insert("metrics/aggStageCounters", V::new(DOC, &x));
     let mut x = vec![];

@@ -2,13 +2,12 @@
 //! and their answers become one.
 use crate::base::cluster_part;
 use crate::base::cluster_part::Part;
-use crate::pipeline::{agg::Agg, docs, env::Env, memo, parse::{self, At}, stage::{self, Stage}};
+use crate::pipeline::{agg::Agg, docs, env::Env, feed::{Fed, Feed}, memo, parse::{self, At}, stage::{self, Stage}};
 use crate::types::bson::*;
 use crate::commands::cmd::{self, Cx, Kind, Run1};
 use crate::base::err::*;
 use crate::engine::exec::{self, sort_key};
 use crate::language::expr::{self, SortSpec};
-use crate::commands::follow::{Step, Tap};
 use crate::sharding::mesh::{self, Choice, Mesh, Set, Want};
 use crate::types::bson::doc;
 use crate::language::geo::Near;
@@ -475,12 +474,13 @@ impl Merge {
         }
         Ok(())
     }
-    /// Are its documents followed by what is known of them?
-    pub fn tagged(&self) -> bool {
+}
+/// For a pipeline that goes on here.
+impl Feed for Merge {
+    fn tagged(&self) -> bool {
         self.sort.asks != 0
     }
-    /// For a pipeline that goes on here.
-    pub fn fill(&mut self, out: &mut Vec<u8>) -> Res<Step> {
+    fn fill(&mut self, _: &mut Env, out: &mut Vec<u8>) -> Res<Fed> {
         let mut n = 0;
         let tagged = self.tagged();
         let more = self.each(100_000, None, &mut |d| {
@@ -492,14 +492,14 @@ impl Merge {
             Ok(n < 256 && out.len() < 1 << 20)
         })?;
         Ok(if !more {
-            Step::End
+            Fed::End
         } else if n == 0 {
-            Step::Dry
+            Fed::Dry
         } else {
-            Step::More
+            Fed::More
         })
     }
-    pub fn tails(&self) -> bool {
+    fn waits(&self) -> bool {
         self.tail
     }
 }
@@ -664,9 +664,9 @@ fn start_at(c: Choice, shard: &str, body: &[u8], seqs: &[(&str, &[u8])]) -> Res<
 pub fn shard_key(ns: &str) -> Res<Option<Vec<u8>>> {
     Ok(route(mesh::srv().unwrap().mesh.as_ref().unwrap(), ns)?.sharded().map(|t| t.key.doc.clone()))
 }
-/// The collation of a sharded collection. None: it is not sharded.
-pub fn rule_of(ns: &str) -> Res<Option<collation::Rule>> {
-    Ok(route(mesh::srv().unwrap().mesh.as_ref().unwrap(), ns)?.sharded().map(|t| t.rule))
+/// The shard key and the collation of a sharded collection. None: it is not sharded.
+pub fn sharded(ns: &str) -> Res<Option<(Vec<u8>, collation::Rule)>> {
+    Ok(route(mesh::srv().unwrap().mesh.as_ref().unwrap(), ns)?.sharded().map(|t| (t.key.doc.clone(), t.rule)))
 }
 /// Runs a command at one of the shards that have a collection, for what need not be exact.
 pub fn at_first(ns: &str, body: &[u8]) -> Res<Vec<u8>> {
@@ -977,7 +977,7 @@ impl<'a> R<'a, '_> {
         if let Some(Stage::Step(s)) = stages.last_mut()
             && s.stores()
         {
-            s.open(&mut Env::new(self.cx.srv, &mut self.cx.run, self.cx.db))?;
+            s.open(&mut self.cx.srv.env(&mut self.cx.run, self.cx.db))?;
         }
         let a = far(self.cx.srv, self.cx.db, coll, list, &rest, &vars, 0)?;
         cmd::open_cursor(self.cx, Kind::Agg(Box::new(a)), ns, batch, false, false, o)
@@ -994,7 +994,7 @@ fn all_of(cx: &mut Cx, coll: &str, p: Vec<Vec<u8>>, body: &[u8]) -> Res<Vec<Vec<
     });
     let mut a = far(cx.srv, cx.db, coll, p, &rest, &[], 0)?;
     let mut o = vec![];
-    a.all(&mut Env::new(cx.srv, &mut cx.run, cx.db), &mut o)?;
+    a.all(&mut cx.srv.env(&mut cx.run, cx.db), &mut o)?;
     let mut v = vec![];
     docs::each_doc(&o, |_, d| v.push(d.to_vec()));
     Ok(v)

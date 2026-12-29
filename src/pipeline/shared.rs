@@ -1,7 +1,7 @@
 //! Several threads read a large collection for one pipeline.
 use crate::base::{crew::{self, Crew, Slice}, err::*, work};
 use crate::engine::exec::{Cursor, Run};
-use crate::language::expr::{self};
+use crate::language::expr;
 use crate::storage::{cols::Reads, store::Db};
 use crate::types::bson::*;
 use crate::pipeline::{columns::Soon, docs::docs, env::Env, groups::Groups, part::{Listed, Part}, pipe::{Op, Pipe, Work, settle}, reads::scripts, stage::Stage};

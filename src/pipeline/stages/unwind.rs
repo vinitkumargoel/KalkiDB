@@ -1,7 +1,7 @@
 //! $unwind: a document for each item of an array.
 use crate::base::err::*;
 use crate::types::bson::*;
-use crate::language::args::{path};
+use crate::language::args::path;
 use crate::pipeline::stage::Stage;
 
 pub(in crate::pipeline) fn unwind(e: &El) -> Res<Stage> {

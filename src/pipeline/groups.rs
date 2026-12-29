@@ -3,15 +3,10 @@
 //! behind the group. When memory is full again, half of the rest follows. In the end everything on disk is read in the
 //! order of the hashes, so that each group goes on where it stopped, with its documents in the order they came in, and
 //! only one has to be in memory at a time.
-use crate::base::hash::ByHash;
-use crate::language::acc::{AccDef, St};
+use crate::base::{err::*, hash::ByHash, pack::{self, Unpack}, runs::{self, Items, Runs}, work::{self, Mem}};
+use crate::language::{acc::{AccDef, St}, expr::{Ctx, Ex}};
 use crate::pipeline::env::Env;
 use crate::types::bson::*;
-use crate::base::err::*;
-use crate::language::expr::{Ctx, Ex};
-use crate::base::pack::{self, Unpack};
-use crate::base::runs::{self, Items, Runs};
-use crate::base::work::{self, Mem};
 use std::collections::hash_map::Entry;
 
 #[derive(Clone)]

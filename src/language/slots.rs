@@ -2,7 +2,7 @@
 //! a $group or a simple $lookup among them. The answers differ a little: see `acc` for the accumulators. Expressions
 //! give the same there, but their errors have other codes.
 use crate::language::acc_parse::fixed;
-use crate::pipeline::stage::Stage;
+use crate::language::acc::AccDef;
 use crate::types::bson::*;
 use crate::base::err::*;
 use std::cell::Cell;
@@ -86,9 +86,9 @@ fn span(p: &El) -> usize {
 fn reaches(p: &El) -> bool {
     p.items().position(|s| s.items().next().is_some_and(|e| GROUPS.contains(&e.key))).is_some_and(|i| i < span(p))
 }
-/// Marks the accumulators of a parsed pipeline that the newer engine runs, and checks their constants as it does.
-pub fn mark(p: &El, v: &mut [Stage]) -> Res<()> {
-    let Some(Stage::Group(_, accs)) = v.iter_mut().find(|s| matches!(s, Stage::Group(..))) else { return Ok(()) };
+
+/// Marks the accumulators of the first $group in a pipeline when the newer engine runs, and checks their constants as it does.
+pub fn mark(p: &El, accs: &mut [AccDef]) -> Res<()> {
     if !reaches(p) {
         return Ok(());
     }

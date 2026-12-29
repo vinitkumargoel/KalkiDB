@@ -1,8 +1,8 @@
 //! The mapReduce command: a pipeline of $match, $sort and $limit, then a stage that runs the scripts, then perhaps $out or
 //! $merge.
 use crate::base::hash::ByHash;
-use crate::sharding::afar::listed;
-use crate::pipeline::{agg::Agg, docs::{self, made}, env::Env, parse::{self, At}, stage::{Sink, Stage, Step, bind}};
+use crate::sharding::afar::elsewhere;
+use crate::pipeline::{agg::Agg, docs::{self, made}, elsewhere::listed, env::Env, parse::{self, At}, stage::{Sink, Stage, Step, bind}};
 use crate::types::bson::*;
 use crate::commands::check;
 use crate::types::collation;
@@ -302,7 +302,7 @@ pub fn open(cx: &mut Cx, body: &[u8], from: &El, dry: bool) -> Res<Job> {
     };
     let ns = format!("{}.{coll}", cx.db);
     let c = find_any(&cx.srv.db, &cx.run, &ns)?;
-    let far = if router::on() { listed(cx.db, coll)? } else { None };
+    let far = elsewhere().filter(|e| e.reads()).map(|e| listed(&**e, cx.db, coll)).transpose()?.flatten();
     if c.as_ref().is_some_and(|c| c.is_view()) || far.as_ref().is_some_and(|d| opt_str(d, "type") == Some("view")) {
         return err(COMMAND_NOT_SUPPORTED_ON_VIEW, "mapReduce on a view is not supported");
     }
@@ -350,7 +350,7 @@ pub fn open(cx: &mut Cx, body: &[u8], from: &El, dry: bool) -> Res<Job> {
         stages.extend(plain);
     }
     bind(&mut run, &[]);
-    let mut env = Env::new(cx.srv, &mut cx.run, cx.db);
+    let mut env = cx.srv.env(&mut cx.run, cx.db);
     let agg = if router::on() {
         stages.truncate(before);
         router::other(cx.db, coll, std::mem::take(&mut stages), &[], 0)?.then(run.split_off(own), &mut env)?
@@ -387,7 +387,8 @@ fn allowed(cx: &mut Cx, to: &Target, out: &El) -> Res<()> {
         cx.need(On::Ns(to.db, to.coll), act)?;
     }
     let ns = format!("{}.{}", to.db, to.coll);
-    let far = router::on() && listed(to.db, to.coll)?.is_some_and(|d| opt_str(&d, "type") == Some("view"));
+    let far = elsewhere().filter(|e| e.reads()).map(|e| listed(&**e, to.db, to.coll)).transpose()?.flatten();
+    let far = far.is_some_and(|d| opt_str(&d, "type") == Some("view"));
     if far || find_any(&cx.srv.db, &cx.run, &ns)?.is_some_and(|c| c.is_view()) {
         return err(COMMAND_NOT_SUPPORTED_ON_VIEW, format!("Namespace {ns} is a view, not a collection"));
     }
@@ -442,7 +443,7 @@ pub fn run(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (body, arg) = (cx.body, cx.arg);
     let mut job = open(cx, body, &arg, false)?;
     let mut all = vec![];
-    let mut env = Env::new(cx.srv, &mut cx.run, cx.db);
+    let mut env = cx.srv.env(&mut cx.run, cx.db);
     job.agg.all(&mut env, &mut all).map_err(|e| e.during("MapReduce", &ns))?;
     if !job.inline {
         o.raw(job.result.t, b"result", &job.result.b);

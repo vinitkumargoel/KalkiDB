@@ -1,8 +1,8 @@
 //! The stages of a pipeline, as they are written: what each reads, writes and needs.
-use crate::base::{err::*, work::Mem};
+use crate::base::{cluster_part::{self, Part}, err::*, work::Mem};
 use crate::language::{acc::AccDef, expr::{self, Ex, SortSpec}, project::Proj, query::{M, Path}};
 use crate::types::bson::*;
-use crate::pipeline::{env::Env, groups::Key, memo::Memo, parse::At, stages::geonear::GeoNear, stages::lookup::Lookup, stages::window_parse::Win};
+use crate::pipeline::{elsewhere::Given, env::Env, groups::Key, memo::Memo, parse::At, stages::geonear::GeoNear, stages::lookup::Lookup, stages::window_parse::Win};
 
 #[derive(Clone)]
 pub enum Stage {
@@ -29,7 +29,7 @@ pub enum Stage {
     },
     Sample(usize),
     GeoNear(Box<GeoNear>),
-    Union(String, Vec<Stage>, Far),
+    Union(String, Vec<Stage>, Option<Box<Given>>),
     /// $changeStreamSplitLargeEvent; how many parts of the first event the client has already.
     Split(u32),
     /// A first stage that makes its own documents from what the command knows: name and argument.
@@ -92,13 +92,12 @@ impl Clone for Box<dyn Step> {
         self.copy()
     }
 }
-/// At a router: a pipeline as it was given, for the shards, the values of variables around it, and what `$meta` asks for behind it.
-pub type Far = Option<Box<(Vec<Vec<u8>>, Vec<(String, V<'static>)>, u8)>>;
-pub fn far(p: Option<El>) -> Far {
-    if !crate::sharding::router::on() || p.as_ref().and_then(|p| p.items().next()).is_some_and(|s| get(s.v, b"$documents").is_some()) {
+/// At a router: the pipeline inside a stage, for the servers that have the collection.
+pub fn far(p: Option<El>) -> Option<Box<Given>> {
+    if cluster_part::part() != Part::Router || p.as_ref().and_then(|p| p.items().next()).is_some_and(|s| get(s.v, b"$documents").is_some()) {
         return None;
     }
-    Some(Box::new((p.iter().flat_map(|p| p.items()).map(|s| s.v.to_vec()).collect(), vec![], 0)))
+    Some(Box::new(Given { pipe: p.iter().flat_map(|p| p.items()).map(|s| s.v.to_vec()).collect(), vars: vec![], asks: 0 }))
 }
 impl Stage {
     /// The pipelines it holds.
@@ -147,12 +146,12 @@ impl Stage {
                 // names the inner stage defines itself hide the outer ones
                 let left: Vec<_> = vars.iter().filter(|v| !l.lets.iter().any(|x| x.0 == v.0)).cloned().collect();
                 l.pipe.iter_mut().for_each(|s| s.bind(&left));
-                l.far.iter_mut().for_each(|f| f.1.extend(left.iter().cloned()));
+                l.far.iter_mut().for_each(|f| f.vars.extend(left.iter().cloned()));
             }
             Stage::Facet(f) => f.iter_mut().for_each(|x| x.1.iter_mut().for_each(|s| s.bind(vars))),
             Stage::Union(_, p, far) => {
                 p.iter_mut().for_each(|s| s.bind(vars));
-                far.iter_mut().for_each(|f| f.1.extend(vars.iter().cloned()));
+                far.iter_mut().for_each(|f| f.vars.extend(vars.iter().cloned()));
             }
             Stage::Window { by, out, .. } => {
                 by.bind(vars);

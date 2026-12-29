@@ -1,6 +1,6 @@
 //! $group: how its argument is read.
 use crate::base::err::*;
-use crate::language::{acc_parse::accs, expr::{self}, project::{USE, names}};
+use crate::language::{acc_parse::accs, expr, project::{USE, names}};
 use crate::types::bson::*;
 use crate::pipeline::{groups::Key, stage::Stage};
 

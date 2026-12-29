@@ -110,7 +110,7 @@ impl Soon {
             return Ok(false);
         }
         let was = (std::mem::replace(g, Groups::new()), std::mem::take(mem), env.run.docs, env.run.keys);
-        if env.run.on_disk && !crate::sharding::router::on() {
+        if env.run.on_disk && env.reader().is_none() {
             pipe.may_spill();
         }
         let mut other = self.start.take().unwrap_or_else(|| cu.again());

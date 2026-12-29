@@ -1,7 +1,6 @@
 //! What a $lookup keeps from one document to the next, so that it need not read the other collection again for each: the
 //! places of the values it looks for, or the whole result when that is always the same. It gives what reading again would
 //! give: as soon as a collection has changed, nothing kept from before counts.
-use crate::pipeline::env::Env;
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::engine::exec::{Cursor, Query, Run, find_any};
@@ -132,26 +131,27 @@ fn hashes(p: &Path, doc: &[u8], f: &mut dyn FnMut(u64)) {
     });
 }
 impl Join {
-    /// Runs a part of the inner pipeline, and learns what it reads.
-    pub fn watch<T>(&mut self, env: &mut Env, f: impl FnOnce(&mut Join, &mut Env) -> Res<T>) -> Res<T> {
-        let (had, docs, varied) = (self.reads.len(), env.run.docs, work::chances());
+    /// Runs a part of the inner pipeline, and learns what it reads. `run` finds the state of the query in what the part works with.
+    pub fn watch<E, T>(&mut self, e: &mut E, run: impl Fn(&mut E) -> &mut Run, part: impl FnOnce(&mut Join, &mut E) -> Res<T>) -> Res<T> {
+        let (had, docs, varied) = (self.reads.len(), run(e).docs, work::chances());
         // without a result to keep, only a $lookup around this one may want to know
-        let outer = self.notes.then(|| env.run.reads.replace(std::mem::take(&mut self.reads)));
-        let r = f(self, env);
+        let outer = self.notes.then(|| run(e).reads.replace(std::mem::take(&mut self.reads)));
+        let r = part(self, e);
+        let run = run(e);
         if let Some(outer) = outer {
-            self.reads = std::mem::replace(&mut env.run.reads, outer).unwrap_or_default();
-            if let Some(o) = &mut env.run.reads {
+            self.reads = std::mem::replace(&mut run.reads, outer).unwrap_or_default();
+            if let Some(o) = &mut run.reads {
                 self.reads.get(had..).unwrap_or_default().iter().for_each(|x| note(o, x.clone()));
             }
         }
         self.varies |= work::chances() != varied;
         if self.scans {
-            self.looked += env.run.docs - docs;
+            self.looked += run.docs - docs;
         }
         r
     }
     /// Is there a result that still holds? Asked only when it is the same for all documents.
-    pub fn holds(&mut self, env: &Env) -> Res<bool> {
+    pub fn holds(&mut self, db: &Db, run: &Run) -> Res<bool> {
         self.notes = true;
         if self.kept.is_none() {
             self.reads.clear();
@@ -159,7 +159,7 @@ impl Join {
             return Ok(false);
         }
         for (ns, was) in &self.reads {
-            let now = find_any(env.db, env.run, ns)?.map(|c| State::of(&c, env.run)).transpose()?;
+            let now = find_any(db, run, ns)?.map(|c| State::of(&c, run)).transpose()?;
             if !same(was, &now) {
                 self.forget()?;
                 return Ok(false);

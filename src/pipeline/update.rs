@@ -1,6 +1,6 @@
 //! Pipelines of updates.
 use crate::base::err::*;
-use crate::language::{expr::{self}, query::M};
+use crate::language::{expr, query::M};
 use crate::types::bson::*;
 use crate::pipeline::{parse::{self, At, parse}, stage::Stage, stages::root::root};
 

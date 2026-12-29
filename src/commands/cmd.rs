@@ -15,7 +15,7 @@ use crate::base::chance;
 use crate::base::fail;
 use crate::base::lock::Mutex;
 use crate::commands::admin;
-use crate::pipeline::{agg::Agg, env::Env, parse::{self, At}, stage::{self, Stage}};
+use crate::pipeline::{agg::Agg, env::Env, parse::{self, At}, stage::{self, Stage}, stages::told};
 use crate::commands::analyze;
 use crate::commands::apply;
 use crate::commands::auth::{self, Scram};
@@ -31,7 +31,7 @@ use crate::sharding::mesh::{self, Mesh};
 use crate::commands::explain;
 use crate::commands::failpoint::{self, Failure, Halt};
 use crate::language::expr;
-use crate::commands::follow::{self, Stream, Tap};
+use crate::commands::follow::{self, Stream};
 use crate::commands::guard;
 use crate::scripts::js;
 use crate::base::hash::{crc32c, hex};
@@ -163,6 +163,10 @@ pub struct Server {
     pub mesh: Option<Mesh>,
 }
 impl Server {
+    /// Where a pipeline runs.
+    pub fn env<'a>(&'a self, run: &'a mut Run, db: &'a str) -> Env<'a> {
+        Env::new(self, &self.db, crate::sharding::afar::elsewhere(), run, db)
+    }
     /// This server's name and port, as replies give them.
     pub fn host(&self) -> String {
         format!("{}:{}", admin::host(), self.port)
@@ -1618,7 +1622,7 @@ impl<'a> Cx<'a> {
                 b"autocommit" | b"startTransaction" if e.t != BOOL => return err(TYPE, format!("BSON field '{}.{}' is the wrong type '{}', expected type 'bool'", self.name, String::from_utf8_lossy(e.key), type_name(e.t))),
                 b"autocommit" if !self.has("txnNumber") => return err(INVALID_OPTIONS, "'autocommit' field requires a transaction number to also be specified"),
                 b"startTransaction" if !self.has("autocommit") => return err(INVALID_OPTIONS, "'startTransaction' field requires 'autocommit' field to also be specified"),
-                b"txnNumber" | b"autocommit" | b"startTransaction" if !self.srv.db.log.replicated() && !router::on() => return err(ILLEGAL_OPERATION, server::no_set("Transaction numbers are only allowed on a replica set member or mongos")),
+                b"txnNumber" | b"autocommit" | b"startTransaction" if !self.srv.db.log.replicated() && !router::on() => return err(ILLEGAL_OPERATION, crate::base::report::no_set("Transaction numbers are only allowed on a replica set member or mongos")),
                 b"apiVersion" => self.asks.api = true,
                 b"autocommit" => self.asks.txn |= 1,
                 b"startTransaction" => self.asks.txn |= 2,
@@ -1974,7 +1978,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     open_cursor(cx, Kind::Find(Box::new(cu), proj), ns, batch as usize, single, light, o)
 }
 fn end_txn(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    let Some(h) = &mut cx.held else { return err(ILLEGAL_OPERATION, server::no_set("Transaction numbers are only allowed on a replica set member or mongos")) };
+    let Some(h) = &mut cx.held else { return err(ILLEGAL_OPERATION, crate::base::report::no_set("Transaction numbers are only allowed on a replica set member or mongos")) };
     if cx.name == "abortTransaction" { txn::rollback(h) } else { txn::commit(h).map(|_| ()) }
 }
 /// The collections a pipeline on `from` reads, and the right that takes for each.
@@ -2066,7 +2070,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         vars?;
     }
     let mut stages = read?;
-    meta::place(&mut stages, told(body));
+    told::place(&mut stages, told(body));
     let ns = at.ns();
     let mut read = vec![];
     if stages.iter().any(|s| matches!(s, Stage::Lookup(_) | Stage::Union(..) | Stage::Facet(_) | Stage::Step(_))) && !crate::sharding::router::on() {
@@ -2109,23 +2113,24 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         if let Some(l) = opt_str(opt_doc(body, "readConcern"), "level").filter(|l| *l != "majority") {
             return err(INVALID_OPTIONS, format!("Command aggregate does not support {{ readConcern: {{ level: \"{l}\", provenance: \"clientSupplied\" }} }} :: caused by :: Aggregation stage $changeStream cannot run with a readConcern other than 'majority'. Current readConcern: {l}"));
         }
-        let s = Stream::open(&srv.db, cx.db, from, &get(e, b"").unwrap())?;
+        let news = srv.news.clone();
+        let s = Stream::open(&srv.db, Arc::new(move |db: &Db, scope: &str, seen| news.past(db, scope, seen)), cx.db, from, &get(e, b"").unwrap())?;
         follow::check_stages(&p)?;
         stages.remove(0);
-        return Ok((Agg::follow(Tap::Stream(Box::new(s.filtered(stages.first()))), stages)?, ns));
+        return Ok((Agg::follow(Box::new(s.filtered(stages.first())), stages)?, ns));
     }
     if cx.db == "local" && from == Some("oplog.rs") && srv.db.log.replicated() && !stages.first().is_some_and(Stage::source) {
         let first = p.items().next().and_then(|s| get(s.v, b"$match")).filter(|m| m.t == DOC).map_or(EMPTY, |m| m.v);
         let hint = opt_doc(body, "hint");
         let t = follow::Oplog::open(&srv.db, first, opt_int(hint, "$natural", 1) < 0, opt_bool(body, "tailable", false))?;
-        return Ok((Agg::follow(Tap::Oplog(t), stages)?, ns));
+        return Ok((Agg::follow(Box::new(t), stages)?, ns));
     }
     shard::reads(cx.db, &p)?;
     let ours = shard::narrow(M::True);
     if made.is_none() && !matches!(ours, M::True) && !stages.first().is_some_and(Stage::source) {
         stages.insert(0, Stage::Match(ours));
     }
-    let mut env = Env::new(srv, &mut cx.run, cx.db);
+    let mut env = srv.env(&mut cx.run, cx.db);
     let a = Agg::open(&mut env, from, stages, hint(body)?, &mut |_, _| Ok(made.take().unwrap_or_default())).map_err(|e| e.sorting("aggregate", &ns))?;
     Ok((a, ns))
 }
@@ -2178,7 +2183,7 @@ pub fn list(d: &[u8]) -> Docs<'_> {
 /// Gives f the documents of a view that match, until it says stop.
 fn through(cx: &mut Cx, m: M, f: &mut dyn FnMut(&[u8]) -> Res<bool>) -> Res<()> {
     cx.run.heavy()?;
-    let mut env = Env::new(cx.srv, &mut cx.run, cx.db);
+    let mut env = cx.srv.env(&mut cx.run, cx.db);
     let mut a = Agg::open(&mut env, cx.arg.as_str(), vec![Stage::Match(m)], hint(cx.body)?, &mut |_, _| Ok(vec![]))?;
     while let Some(d) = a.next(&mut env, 100)? {
         if !f(d)? {

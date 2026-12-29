@@ -1,17 +1,9 @@
 //! $out: puts the documents into a new collection, which then takes the place of the one named.
-use crate::storage::store::TEMP;
-use crate::sharding::afar;
-use crate::pipeline::{docs::{docs, fits}, env::Env, parse::{At, named}, stage::{Need, Sink, Step}};
+use crate::storage::{admit::{fit, ready}, index::Def, oplog, options::{Options, Series}, store::{Coll, Db, TEMP, internal_db, valid_db}};
+use crate::pipeline::{docs::{docs, fits}, elsewhere, env::Env, parse::{At, named}, stage::{Need, Sink, Step}};
 use crate::types::bson::*;
-use crate::commands::cmd::ready;
-use crate::base::err::*;
-use crate::storage::index::Def;
-use crate::storage::oplog;
-use crate::storage::options::{Options, Series};
-use crate::base::own::own;
+use crate::base::{err::*, own::own, work::{self, Mem}};
 use crate::language::args::{choice, fields};
-use crate::storage::store::{Coll, Db, internal_db, valid_db};
-use crate::base::work::{self, Mem};
 use std::sync::Arc;
 
 const NAME: &str = "$out";
@@ -26,7 +18,7 @@ pub struct Out {
     series: Option<Vec<u8>>,
     temp: Option<Temp>,
     /// The same at a router.
-    far: Option<crate::sharding::afar::Temp>,
+    far: Option<elsewhere::Temp>,
     waiting: Vec<u8>,
     n: usize,
 }
@@ -117,11 +109,11 @@ impl Out {
         if work::movable() {
             return err(OFFLOAD, ""); // it will wait for the disk
         }
-        if afar::on() {
-            self.far = Some(crate::sharding::afar::Temp::new(&self.db, &self.coll, self.series.as_deref(), TEMP)?);
+        if let Some(e) = env.writer() {
+            self.far = Some(elsewhere::Temp::new(e, &self.db, &self.coll, self.series.as_deref(), TEMP)?);
             return Ok(());
         }
-        let db = &env.srv.db;
+        let db = env.db;
         env.run.free(&self.ns())?;
         let old = db.coll(&self.ns())?;
         if old.as_ref().is_some_and(|c| c.capped.is_some()) {
@@ -171,7 +163,7 @@ impl Out {
             let mut buf = vec![];
             for doc in docs(&self.waiting) {
                 let doc = ready(doc, true, &mut buf)?;
-                d.insert(&t.db.log, &t.c, &crate::commands::cmd::fit(&t.c, doc, None, env.run.unchecked)?)?;
+                d.insert(&t.db.log, &t.c, &fit(&t.c, doc, None, env.run.unchecked)?)?;
             }
         }
         env.run.changes += self.n as u64;

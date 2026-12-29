@@ -1,12 +1,12 @@
 //! A change stream over all shards: a cursor at each of them, merged in the order of the events. An event is given out when no
 //! other shard can still have an earlier one. A shard where nothing happens is asked to make its log move on. The config servers'
 //! list of shards is one more such stream, so that a new shard is watched before anything can happen there.
-use crate::pipeline::{agg::Agg, stage::Stage};
+use crate::pipeline::{agg::Agg, env::Env, feed::{Fed, Feed}, stage::Stage};
 use crate::types::bson::*;
 use crate::commands::cmd::Server;
 use crate::types::collation;
 use crate::base::err::*;
-use crate::commands::follow::{self, Asked, Step, Tap, Token};
+use crate::commands::follow::{self, Asked, Token};
 use crate::sharding::mesh::{self, Sent, Set, Want};
 use crate::types::bson::doc;
 use crate::sharding::router;
@@ -143,7 +143,7 @@ impl Flow {
             to.push((opt_str(&d, "_id").unwrap_or("").into(), from.max(Token::before(since))));
         }
         f.arms = f.open_arms(srv, &to)?;
-        Agg::follow(Tap::Flow(Box::new(f)), if looks { rest } else { vec![] })
+        Agg::follow(Box::new(f), if looks { rest } else { vec![] })
     }
     /// The shards as the config servers have them.
     fn list(&self, srv: &Server) -> Res<Vec<Vec<u8>>> {
@@ -262,39 +262,6 @@ impl Flow {
         // where it is only a promise, earlier ones may still come from there
         self.arms[i].head().map(|_| i)
     }
-    pub fn fill(&mut self, srv: &Server, out: &mut Vec<u8>) -> Res<Step> {
-        if self.ended {
-            return Ok(Step::End);
-        }
-        self.receive(srv)?;
-        let (mut size, mut updates, mut last) = (0, 0, !self.held.is_empty());
-        while let Some(i) = self.first().filter(|_| !last) {
-            let a = &mut self.arms[i];
-            let d = a.head().unwrap().to_vec();
-            if a.shard == CONFIG {
-                if !self.held.is_empty() {
-                    break; // first what happened before
-                }
-                a.pos += d.len();
-                self.token = Token::of(&d).unwrap();
-                self.shards_changed(srv, &d)?;
-                continue;
-            }
-            a.pos += d.len();
-            size += d.len();
-            updates += self.lacks(&d) as usize;
-            last = opt_str(&d, "operationType") == Some("invalidate") || updates >= self.wide || size > BYTES || self.held.len() + 1 >= AHEAD;
-            self.held.push(d);
-        }
-        if !self.held.is_empty() {
-            return self.give(out);
-        }
-        if let Some(t) = self.arms.iter().map(Arm::next).min() {
-            self.token = self.token.max(t);
-        }
-        self.pace()?;
-        Ok(Step::Dry)
-    }
     /// Has the shards that hold an event back write something, so that they are past it.
     fn pace(&mut self) -> Res<()> {
         let Some(ts) = self.arms.iter().filter(|a| a.head().is_some()).map(Arm::next).min().map(|t| t.ts) else { return Ok(()) };
@@ -343,7 +310,7 @@ impl Flow {
         self.looks && opt_str(d, "operationType") == Some("update")
     }
     /// Gives out what is held, or about 1 MB of it, and the updates with their documents as they are now.
-    fn give(&mut self, out: &mut Vec<u8>) -> Res<Step> {
+    fn give(&mut self, out: &mut Vec<u8>) -> Res<Fed> {
         let mut held = std::mem::take(&mut self.held);
         // updates of the same collection, with the same fields in their keys, find theirs by one question
         let mut groups: Vec<Vec<usize>> = vec![];
@@ -398,14 +365,56 @@ impl Flow {
         }
         if self.ended {
             self.arms.clear();
-            return Ok(Step::End);
+            return Ok(Fed::End);
         }
         held.drain(..given);
         self.held = held;
-        Ok(Step::More)
+        Ok(Fed::More)
     }
-    pub fn token(&self) -> Token {
-        self.token
+}
+impl Feed for Flow {
+    fn fill(&mut self, _: &mut Env, out: &mut Vec<u8>) -> Res<Fed> {
+        let srv = mesh::srv().unwrap();
+        if self.ended {
+            return Ok(Fed::End);
+        }
+        self.receive(srv)?;
+        let (mut size, mut updates, mut last) = (0, 0, !self.held.is_empty());
+        while let Some(i) = self.first().filter(|_| !last) {
+            let a = &mut self.arms[i];
+            let d = a.head().unwrap().to_vec();
+            if a.shard == CONFIG {
+                if !self.held.is_empty() {
+                    break; // first what happened before
+                }
+                a.pos += d.len();
+                self.token = Token::of(&d).unwrap();
+                self.shards_changed(srv, &d)?;
+                continue;
+            }
+            a.pos += d.len();
+            size += d.len();
+            updates += self.lacks(&d) as usize;
+            last = opt_str(&d, "operationType") == Some("invalidate") || updates >= self.wide || size > BYTES || self.held.len() + 1 >= AHEAD;
+            self.held.push(d);
+        }
+        if !self.held.is_empty() {
+            return self.give(out);
+        }
+        if let Some(t) = self.arms.iter().map(Arm::next).min() {
+            self.token = self.token.max(t);
+        }
+        self.pace()?;
+        Ok(Fed::Dry)
+    }
+    fn waits(&self) -> bool {
+        true
+    }
+    fn token(&self) -> Option<Token> {
+        Some(self.token)
+    }
+    fn ended(&self) -> bool {
+        self.ended
     }
 }
 /// The fields of an event's documentKey.
@@ -449,7 +458,7 @@ fn look_up(d: &[u8], out: &mut Vec<u8>) -> Res<()> {
     let (ns, key) = (opt_doc(d, "ns"), opt_doc(d, "documentKey"));
     let (db, coll) = (opt_str(ns, "db").unwrap_or(""), opt_str(ns, "coll").unwrap_or(""));
     // each shard may have a document that the collection's collation takes for this one
-    let alike = router::rule_of(&format!("{db}.{coll}"))?.flatten().is_some();
+    let alike = router::sharded(&format!("{db}.{coll}"))?.is_some_and(|s| s.1.is_some());
     let r = router::command(db, |o| {
         o.str("find", coll);
         o.doc("filter", key);

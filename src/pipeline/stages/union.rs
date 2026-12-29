@@ -1,9 +1,8 @@
 //! $unionWith: the documents of another collection behind those of this one.
 use crate::base::err::*;
-use crate::language::{meta, slots};
+use crate::language::{args::fields, meta};
 use crate::types::bson::*;
-use crate::language::args::{fields};
-use crate::pipeline::{parse::{At, In, named, nested}, stage::{Stage, far}};
+use crate::pipeline::{parse::{At, In, mark, named, nested}, stage::{Stage, far}, stages::told};
 
 pub(in crate::pipeline) fn union(e: &El, at: &At) -> Res<Stage> {
     const NAME: &str = "$unionWith";
@@ -24,8 +23,8 @@ pub(in crate::pipeline) fn union(e: &El, at: &At) -> Res<Stage> {
     let from = from.map(|s| named(NAME, s, at)).transpose()?;
     let (mut stages, asked) = pipe.map_or(Ok((vec![], 0)), |p| meta::asking(|| nested(NAME, &p, from, at, In::Union)))?;
     if let Some(p) = &pipe {
-        slots::mark(p, &mut stages)?;
+        mark(p, &mut stages)?;
     }
-    meta::place(&mut stages, asked);
+    told::place(&mut stages, asked);
     Ok(Stage::Union(from.unwrap_or("").into(), stages, far(pipe)))
 }

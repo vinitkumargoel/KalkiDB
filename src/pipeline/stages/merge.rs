@@ -1,19 +1,9 @@
 //! $merge: puts the documents into a collection, each joined with the one there that has the same values in some fields.
-use crate::pipeline::{docs::{self, fits}, env::Env, parse::{At, named}, stage::{self, Need, Sink, Stage, Step}, stages::out::check_target, update};
-use crate::types::bson::*;
-use crate::commands::cmd::ready;
-use crate::types::collation::{self, Rule};
-use crate::base::err::*;
-use crate::language::expr::{self, Ex};
-use crate::storage::index::Index;
-use crate::storage::log::Log;
-use crate::storage::options::Options;
-use crate::language::query::{M, Path};
-use crate::language::args::{choice, fields, path, variables};
-use crate::storage::oplog;
-use crate::storage::store::{Coll, Data, valid_db};
-use crate::language::update::Update;
-use crate::base::work::{self, Mem};
+use crate::pipeline::{docs::{self, fits}, elsewhere::{self, Elsewhere}, env::Env, parse::{At, named}, stage::{self, Need, Sink, Stage, Step}, stages::out::check_target, update};
+use crate::types::{bson::*, collation::{self, Rule}};
+use crate::storage::{admit::{fit, ready}, index::Index, log::Log, oplog, options::Options, store::{Coll, Data, valid_db}};
+use crate::base::{err::*, work::{self, Mem}};
+use crate::language::{args::{choice, fields, path, variables}, expr::{self, Ex}, query::{M, Path}, update::Update};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Acquire;
 
@@ -98,8 +88,8 @@ impl Merge {
             stage::bind(&mut p, &self.r.vars);
             self.pipe = Some(p);
         }
-        if crate::sharding::afar::on() {
-            return self.write_far();
+        if let Some(e) = env.writer() {
+            return self.write_far(&**e);
         }
         env.run.free(&self.r.ns())?;
         let (mut first, mut alone) = (None, false);
@@ -153,7 +143,7 @@ impl Merge {
 }
 impl Merge {
     /// The same at a router, as commands to the shards.
-    fn write_far(&mut self) -> Res<()> {
+    fn write_far(&mut self, at: &dyn Elsewhere) -> Res<()> {
         let r = &self.r;
         let rule = collation::current();
         if !r.rules.is_empty() && !r.rules.iter().any(|x| collation::same(*x, rule)) {
@@ -193,12 +183,12 @@ impl Merge {
             let n = all.len() as i64;
             let fails = matches!(r.matched, Matched::Fail);
             let again = lone.then(|| all[0].clone());
-            let (mut did, mut e) = crate::sharding::afar::write(&r.db, &r.coll, fails, all)?;
+            let (mut did, mut e) = elsewhere::write(at, &r.db, &r.coll, fails, all)?;
             while let Some(s) = again.as_ref().filter(|_| did == 0 && e.is_none()) {
                 // it is added as it is, and not as the pipeline would make it
-                (did, e) = crate::sharding::afar::write(&r.db, &r.coll, true, vec![V::new(DOC, &one)])?;
+                (did, e) = elsewhere::write(at, &r.db, &r.coll, true, vec![V::new(DOC, &one)])?;
                 if e.as_ref().is_some_and(|e| e.code == DUP) {
-                    let (n, x) = crate::sharding::afar::write(&r.db, &r.coll, false, vec![s.clone()])?;
+                    let (n, x) = elsewhere::write(at, &r.db, &r.coll, false, vec![s.clone()])?;
                     if n > 0 || x.is_some() {
                         (did, e) = (n, x);
                     }
@@ -224,17 +214,18 @@ fn uses(e: &El, var: &str) -> bool {
 }
 impl Rules {
     /// Looks at the target through the router: what names its documents, and whether an index keeps the fields unique.
-    fn look_far(&mut self) -> Res<()> {
+    fn look_far(&mut self, at: &dyn Elsewhere) -> Res<()> {
         if self.seen {
             return Ok(());
         }
         self.seen = true;
-        let key = crate::sharding::afar::shard_key(&self.ns())?;
+        let sharded = at.sharded(&self.ns())?;
+        let key = sharded.as_ref().map(|s| &s.0);
         let has = |k: &[u8]| self.on.iter().any(|p| p.s.as_bytes() == k);
         self.lone = self.on.iter().any(|p| p.s.starts_with("_id.")) || key.as_ref().is_some_and(|k| iter(k).any(|e| e.key.starts_with(b"_id.") || self.named && !has(e.key)));
         if !self.named {
-            if let Some(k) = &key {
-                self.rules = crate::sharding::router::rule_of(&self.ns())?.into_iter().collect();
+            if let Some((k, rule)) = &sharded {
+                self.rules = vec![*rule];
                 self.on = iter(k).map(|e| path(std::str::from_utf8(e.key).unwrap_or(""))).collect::<Res<_>>()?;
                 if !self.on.iter().any(|p| p.s == "_id") {
                     self.on.push(Path::new("_id"));
@@ -247,7 +238,7 @@ impl Rules {
             self.nulls = self.nulls.or(Some(true));
             return Ok(());
         }
-        let all = crate::sharding::afar::indexes(&self.db, &self.coll)?.unwrap_or_default();
+        let all = elsewhere::indexes(at, &self.db, &self.coll)?.unwrap_or_default();
         let fits = |d: &&Vec<u8>| {
             let k = opt_doc(d, "key");
             opt_bool(d, "unique", false) && get(d, b"partialFilterExpression").is_none() && iter(k).count() == self.on.len() && self.on.iter().all(|p| get(k, p.s.as_bytes()).is_some_and(|e| e.is_num()))
@@ -454,7 +445,7 @@ impl Rules {
         // written as an insert that may find a document, so that neither validationLevel "moderate" nor what is there
         // already excuses the new one
         let whole = self.missed == Missed::Insert && matches!(self.matched, Matched::Replace | Matched::Merge | Matched::Keep);
-        let fit = |d: &[u8]| if whole { crate::commands::cmd::fit(c, d, None, env.run.unchecked).map(drop).map_err(|e| self.failed(e)) } else { Ok(()) };
+        let fits_in = |d: &[u8]| if whole { fit(c, d, None, env.run.unchecked).map(drop).map_err(|e| self.failed(e)) } else { Ok(()) };
         let Some(rid) = self.find(env, d, which, doc)? else {
             if self.missed != Missed::Insert {
                 return Ok(false);
@@ -472,7 +463,7 @@ impl Rules {
                 let mut buf = vec![];
                 return store(c, d, log, None, ready(doc, true, &mut buf)?, env.run.unchecked).map_err(|e| self.failed(e));
             }
-            (Matched::Keep, _) => return fit(doc).map(|()| true),
+            (Matched::Keep, _) => return fits_in(doc).map(|()| true),
             (Matched::Replace, _) => Update::Replace(doc.to_vec(), true),
             (Matched::Merge, _) => {
                 let mut o = Vec::with_capacity(doc.len() + 16);
@@ -491,7 +482,7 @@ impl Rules {
         };
         let Some(old) = d.doc(log, rid) else { return Ok(false) };
         let (new, _) = u.apply(old, &M::True, false).map_err(|e| self.failed(e))?;
-        fit(&new)?;
+        fits_in(&new)?;
         if new != old {
             if log.replicated() {
                 oplog::by(Some(&u));
@@ -517,7 +508,7 @@ impl Rules {
 }
 /// Stores a document the way its collection wants it, in place of an old one or as a new one.
 fn store(c: &Coll, d: &mut Data, log: &Log, old: Option<(u32, &[u8])>, doc: &[u8], unchecked: bool) -> Res<bool> {
-    let new = crate::commands::cmd::fit(c, doc, old.map(|o| o.1), unchecked)?;
+    let new = fit(c, doc, old.map(|o| o.1), unchecked)?;
     match old {
         Some((rid, _)) => d.replace(log, c, rid, &new)?,
         None => _ = d.insert(log, c, &new)?,
@@ -566,8 +557,8 @@ impl Step for Merge {
         self.r.vars.extend(vars.iter().filter(|v| v.0 != "new" && !self.r.lets.iter().any(|l| l.0 == v.0)).cloned());
     }
     fn open(&mut self, env: &mut Env) -> Res<()> {
-        if crate::sharding::afar::on() {
-            return self.r.look_far();
+        if let Some(e) = env.writer() {
+            return self.r.look_far(&**e);
         }
         let c = env.db.coll(&self.r.ns())?;
         let none = Data::default();
@@ -580,8 +571,10 @@ impl Step for Merge {
     }
     fn each(&mut self, doc: &[u8], mem: &mut Mem, _: &mut Sink, env: &mut Option<Env>) -> Res<bool> {
         let Some(env) = env else { return Ok(true) };
-        if crate::sharding::afar::on() {
-            self.r.look_far()?;
+        if !self.r.seen
+            && let Some(e) = env.writer()
+        {
+            self.r.look_far(&**e)?;
         }
         self.r.check(doc)?;
         fits(doc)?;

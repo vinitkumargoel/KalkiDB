@@ -3,14 +3,13 @@ use crate::base::{err::*, work};
 use crate::engine::{exec::{Cursor, Query}, join::{self, Join, State}, search::absent};
 use crate::language::{meta, query::M};
 use crate::types::{bson::*, show};
-use crate::commands::follow::{Tap, Token};
-use crate::pipeline::{columns::{Soon, by_columns}, env::Env, memo::fickle, parse::{At, parse}, pipe::{Op, Out, Pipe, feed}, reads::{any_order, deps, ends_only, held_by_index, sorts}, shared::together, stage::Stage};
+use crate::pipeline::{columns::{Soon, by_columns}, elsewhere::all_whole, env::Env, feed::{Fed, Feed}, memo::fickle, parse::{At, parse}, pipe::{Op, Out, Pipe, feed}, reads::{any_order, deps, ends_only, held_by_index, sorts}, shared::together, stage::Stage, token::Token};
 
 /// A pipeline being run.
 pub struct Agg {
     pub cursor: Option<Cursor>,
-    /// Where the documents come from when that is the log.
-    tap: Option<Tap>,
+    /// Where the documents come from when that is no collection here.
+    feed: Option<Box<dyn Feed>>,
     /// The log had no more to give for now.
     pub dry: bool,
     /// The point in the change stream that the client has reached.
@@ -45,16 +44,16 @@ pub(super) const STEP: usize = 1 << 20;
 /// What a waiting cursor may keep of the memory for its results without a look at how much of it is in use.
 pub(super) const KEPT: usize = 64 << 10;
 impl Agg {
-    /// Runs stages over what comes out of the log.
-    pub fn follow(tap: Tap, mut stages: Vec<Stage>) -> Res<Agg> {
-        let token = tap.token();
+    /// Runs stages over what comes from there.
+    pub fn follow(feed: Box<dyn Feed>, mut stages: Vec<Stage>) -> Res<Agg> {
+        let token = feed.token();
         let part = token.map_or(0, |t| t.fragment);
         match stages.last_mut() {
             Some(Stage::Split(n)) => *n = part,
             _ if part > 0 => return err(CHANGE_STREAM_FATAL_ERROR, "To resume from a split event, the $changeStream pipeline must include a $changeStreamSplitLargeEvent stage"),
             _ => {}
         }
-        Ok(Agg { cursor: None, token, next: None, tap: Some(tap), dry: false, input: vec![], aside: false, pipe: Pipe::new(stages), covered: false, counted: None, moved: false, pos: 0, given: 0, done: false, lead: false, tells: false })
+        Ok(Agg { cursor: None, token, next: None, feed: Some(feed), dry: false, input: vec![], aside: false, pipe: Pipe::new(stages), covered: false, counted: None, moved: false, pos: 0, given: 0, done: false, lead: false, tells: false })
     }
     /// Runs more stages after its own.
     pub fn then(mut self, more: Vec<Stage>, env: &mut Env) -> Res<Agg> {
@@ -68,29 +67,25 @@ impl Agg {
     }
     /// Does it go on for ever? With the lookups of a change stream, a batch takes longer.
     pub fn tails(&self) -> bool {
-        self.tap.as_ref().is_some_and(Tap::waits)
+        self.feed.as_ref().is_some_and(|f| f.waits())
     }
     pub fn token(&self) -> Option<Token> {
         self.token
     }
     pub fn invalidated(&self) -> bool {
-        match &self.tap {
-            Some(Tap::Stream(s)) => s.ended,
-            Some(Tap::Flow(f)) => f.ended,
-            _ => false,
-        }
+        self.feed.as_ref().is_some_and(|f| f.ended())
     }
     /// The place where something has to happen before there is more, if it is a change stream.
     pub fn watches(&self) -> Option<(&str, u64)> {
-        if let Some(Tap::Stream(s)) = &self.tap { s.watches() } else { None }
+        self.feed.as_ref()?.watches()
     }
     /// Is an empty batch news for the router that waits for it?
     pub fn tells(&mut self, sent: bool) -> bool {
-        if let Some(Tap::Stream(s)) = &mut self.tap { s.tells(sent) } else { false }
+        self.feed.as_mut().is_some_and(|f| f.tells(sent))
     }
     /// `from`: the collection's name, or None for a pipeline on the whole database.
     pub fn open(env: &mut Env, from: Option<&str>, mut stages: Vec<Stage>, hint: Option<Vec<u8>>, source: &mut Source) -> Res<Agg> {
-        let mut a = Agg { cursor: None, tap: None, dry: false, token: None, next: None, input: vec![], pipe: Pipe::default(), aside: stages.iter().any(Stage::aside), covered: false, counted: None, moved: false, pos: 0, given: 0, done: false, lead: false, tells: false };
+        let mut a = Agg { cursor: None, feed: None, dry: false, token: None, next: None, input: vec![], pipe: Pipe::default(), aside: stages.iter().any(Stage::aside), covered: false, counted: None, moved: false, pos: 0, given: 0, done: false, lead: false, tells: false };
         let known = env.join.take();
         if let Some(Stage::Step(s)) = stages.last_mut() {
             s.open(env)?;
@@ -109,7 +104,7 @@ impl Agg {
         }
         let find = |env: &mut Env, n: &str| {
             let ns = format!("{}.{n}", env.dbname);
-            crate::sharding::shard::all_here(&ns)?;
+            env.elsewhere.map_or(Ok(()), |e| e.whole(&ns))?;
             let c = crate::engine::exec::find_any(env.db, env.run, &ns)?;
             if env.run.reads.is_some() {
                 let was = c.as_ref().map(|c| State::of(c, env.run)).transpose()?;
@@ -139,7 +134,7 @@ impl Agg {
             if fickle(p.v) {
                 work::vary();
             }
-            crate::sharding::shard::reads(env.dbname, &p)?;
+            all_whole(env, &p)?;
             let mut all = parse(&p, &At { db: env.dbname, coll: Some(&v.on) })?;
             all.append(&mut stages);
             stages = all;
@@ -257,18 +252,18 @@ impl Agg {
     }
     /// Runs stages on these documents.
     pub fn over(input: Vec<u8>, stages: Vec<Stage>) -> Agg {
-        Agg { cursor: None, tap: None, dry: false, token: None, next: None, input, pipe: Pipe::new(stages), aside: true, covered: false, counted: None, moved: false, pos: 0, given: 0, done: false, lead: false, tells: false }
+        Agg { cursor: None, feed: None, dry: false, token: None, next: None, input, pipe: Pipe::new(stages), aside: true, covered: false, counted: None, moved: false, pos: 0, given: 0, done: false, lead: false, tells: false }
     }
     /// Reads input until at least `want` more documents are ready or all is read.
     fn fill(&mut self, env: &mut Env, want: usize) -> Res<()> {
-        let Agg { cursor, tap, pipe, aside, input, .. } = self;
-        if env.run.on_disk && !crate::sharding::router::on() {
+        let Agg { cursor, feed: source, pipe, aside, input, .. } = self;
+        if env.run.on_disk && env.reader().is_none() {
             pipe.may_spill();
         }
         let target = pipe.out.n.saturating_add(want);
         // a batch is 16 MB at most, so there is no point in holding much more. What a batch leaves stays with the cursor, and
         // streams wait for long, so theirs is filled in small steps.
-        let most = if tap.is_some() { STEP } else { MAX_DOC };
+        let most = if source.is_some() { STEP } else { MAX_DOC };
         let more = move |o: &Out| o.n < target && (want == ALL || o.buf.len() < most);
         let mut end = true;
         if !input.is_empty() {
@@ -283,12 +278,12 @@ impl Agg {
                 o += n;
             }
         }
-        if let Some(tap) = tap {
+        if let Some(source) = source {
             end = pipe.closed;
             while !end && more(&pipe.out) {
                 let mut part = vec![];
-                let step = tap.fill(env, &mut part)?;
-                let tagged = matches!(tap, Tap::Far(m) if m.tagged());
+                let step = source.fill(env, &mut part)?;
+                let tagged = source.tagged();
                 let mut o = 0;
                 let mut e = Some(env.again());
                 while o < part.len() && !pipe.closed {
@@ -302,9 +297,9 @@ impl Agg {
                     o += n;
                 }
                 match step {
-                    crate::commands::follow::Step::More => end = pipe.closed,
-                    crate::commands::follow::Step::End => end = true,
-                    crate::commands::follow::Step::Dry => {
+                    Fed::More => end = pipe.closed,
+                    Fed::End => end = true,
+                    Fed::Dry => {
                         self.dry = true;
                         break;
                     }
@@ -407,7 +402,7 @@ impl Agg {
         while self.pos >= self.pipe.out.buf.len() {
             if self.done || self.dry {
                 // the end of the oplog may be the last event's own time, which stands before the event
-                self.token = self.tap.as_ref().and_then(Tap::token).max(self.token.take());
+                self.token = self.feed.as_ref().and_then(|f| f.token()).max(self.token.take());
                 return Ok(None);
             }
             self.pipe.out.buf.clear();

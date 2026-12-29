@@ -1,16 +1,8 @@
 //! Stages that tell about the server and its collections, $documents, and what is said about stages that are not for here.
-use crate::types::show;
-use crate::commands::admin;
-use crate::pipeline::{docs::{made, shown}, env::Env, parse::{At, NEEDS_ATLAS}, stage::{Need, Sink, Stage, Step}};
-use crate::types::bson::*;
-use crate::base::err::*;
-use crate::base::clock::now_ms;
-use crate::language::expr::Ex;
-use crate::types::bson::key_str;
-use crate::language::args::{choice, fields, shown_field};
-use crate::storage::store::{Coll, USES, Way};
-use crate::base::work::Mem;
-use std::sync::Arc;
+use crate::types::{bson::{*, key_str}, show};
+use crate::base::{cluster_part::{self, Part}, err::*, own::own, report, work::Mem};
+use crate::pipeline::{docs::{docs, made, shown}, env::Env, parse::{At, NEEDS_ATLAS}, stage::{Need, Sink, Stage, Step}};
+use crate::language::{args::{choice, fields, shown_field}, expr::Ex};
 use std::sync::atomic::Ordering::*;
 
 const NOT_HERE: &str = "requires additional configuration. Please connect to Atlas or an AtlasCLI local deployment to enable.";
@@ -25,20 +17,20 @@ pub fn parse(name: &str, e: &El, at: &At) -> Res<Stage> {
             let a = want.begin();
             iter(e.v).filter(|x| !x.is_nullish()).for_each(|x| want.el(&x));
             want.end(a);
-            return Ok(of_coll(What::Coll(want)));
+            return Ok(of_coll(Ask::Coll(want)));
         }
         "$indexStats" if e.t != DOC || !is_empty(e.v) => return err(28803, "The $indexStats stage specification must be an empty object"),
-        "$indexStats" => return Ok(of_coll(What::Indexes)),
+        "$indexStats" => return Ok(of_coll(Ask::Indexes)),
         "$planCacheStats" => {
             plan_cache(e)?;
-            return Ok(of_coll(What::Plans));
+            return Ok(of_coll(Ask::Plans));
         }
         "$listCatalog" => {
             if e.t != DOC || !is_empty(e.v) {
                 return err(6200600, "The $listCatalog stage specification must be an empty object");
             }
             if at.coll.is_some() {
-                return Ok(of_coll(What::Catalog));
+                return Ok(of_coll(Ask::Catalog));
             }
             admin_only("Collectionless $listCatalog", at)?;
         }
@@ -69,7 +61,7 @@ pub fn parse(name: &str, e: &El, at: &At) -> Res<Stage> {
             }
         }
         "$changeStream" if e.t != DOC => return err(6188500, format!("$changeStream must take a nested object but found: {}", shown_field(e))),
-        "$changeStream" if !crate::replication::repl::in_a_set() && !crate::sharding::router::on() => return err(40573, crate::commands::server::no_set("The $changeStream stage is only supported on replica sets or mongos")),
+        "$changeStream" if !own().in_a_set.load(Relaxed) && cluster_part::part() != Part::Router => return err(40573, report::no_set("The $changeStream stage is only supported on replica sets or mongos")),
         "$changeStream" => {}
         "$changeStreamSplitLargeEvent" if e.t != DOC || !is_empty(e.v) => return err(7182800, "$changeStreamSplitLargeEvent spec should be an empty object"),
         "$changeStreamSplitLargeEvent" => return Ok(Stage::Split(0)),
@@ -245,7 +237,7 @@ impl Step for Given {
         Ok(true)
     }
     fn end(&mut self, _: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<()> {
-        for d in crate::commands::cmd::list(&std::mem::take(&mut self.0)) {
+        for d in docs(&std::mem::take(&mut self.0)) {
             if !sink(d, env)? {
                 break;
             }
@@ -294,7 +286,8 @@ impl Step for Documents {
 
 /// Stages about one collection.
 #[derive(Clone)]
-enum What {
+pub enum Ask {
+    /// The argument of $collStats.
     Coll(Vec<u8>),
     Indexes,
     Plans,
@@ -302,31 +295,12 @@ enum What {
 }
 #[derive(Clone)]
 struct OfColl {
-    what: What,
+    ask: Ask,
     /// The collection, once the stage knows where it runs.
     ns: String,
 }
-fn of_coll(what: What) -> Stage {
-    Stage::Step(Box::new(OfColl { what, ns: String::new() }))
-}
-impl OfColl {
-    /// The collection. Of a view only what needs no documents can be told, and the indexes of what it shows.
-    fn coll(&self, e: &Env) -> Res<Option<Arc<Coll>>> {
-        let c = e.db.any(&self.ns)?;
-        match &self.what {
-            _ if !c.as_ref().is_some_and(|c| c.is_view()) => Ok(c),
-            What::Coll(want) if ["storageStats", "count", "queryExecStats"].iter().all(|k| get(want, k.as_bytes()).is_none()) => Ok(c),
-            What::Plans => Ok(c),
-            What::Indexes => {
-                let mut c = c;
-                while let Some(v) = c.as_ref().and_then(|c| c.options().view.clone()) {
-                    c = e.db.any(&format!("{}.{}", e.dbname, v.on))?;
-                }
-                Ok(c)
-            }
-            _ => e.db.coll(&self.ns),
-        }
-    }
+fn of_coll(ask: Ask) -> Stage {
+    Stage::Step(Box::new(OfColl { ask, ns: String::new() }))
 }
 impl Step for OfColl {
     fn copy(&self) -> Box<dyn Step> {
@@ -339,11 +313,11 @@ impl Step for OfColl {
         self.ns = ns.into();
     }
     fn needs(&self, at: &At, out: &mut Vec<Need>) {
-        let act = match self.what {
-            What::Coll(_) => "collStats",
-            What::Indexes => "indexStats",
-            What::Plans => "planCacheRead",
-            What::Catalog => "listCollections",
+        let act = match self.ask {
+            Ask::Coll(_) => "collStats",
+            Ask::Indexes => "indexStats",
+            Ask::Plans => "planCacheRead",
+            Ask::Catalog => "listCollections",
         };
         out.push((at.db.into(), at.coll.unwrap_or("").into(), act));
     }
@@ -351,132 +325,8 @@ impl Step for OfColl {
         Ok(true)
     }
     fn end(&mut self, _: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<()> {
-        let Some(e) = env.as_mut() else { return Ok(()) };
-        let (c, host) = (self.coll(e)?, e.srv.host());
-        let mut o = vec![];
-        match (&self.what, c) {
-            (What::Coll(want), None) if self.ns == "local.oplog.rs" && e.db.log.replicated() => log_stats(e.db, &host, want, &mut o),
-            (What::Coll(want), c) => stats(e.db, &self.ns, &host, want, c, &mut o)?,
-            (What::Indexes, Some(c)) => {
-                let start = now_ms() - e.db.started.elapsed().as_millis() as i64;
-                indexes(&c, &host, start, &mut o);
-            }
-            (What::Catalog, Some(c)) => admin::catalog_doc(&c, &mut o),
-            (What::Plans, None) => return err(50933, format!("collection '{}' does not exist", self.ns)),
-            _ => {} // plans of a collection that is there were listed before
-        }
+        let Some(e) = env else { return Ok(()) };
+        let o = e.host.tell(e.db, &self.ns, &self.ask)?;
         Given(o).end(&mut Mem::default(), sink, env)
-    }
-}
-fn log_stats(db: &crate::storage::store::Db, host: &str, want: &[u8], o: &mut Vec<u8>) {
-    let d = o.begin();
-    o.str("ns", "local.oplog.rs");
-    o.str("host", host);
-    o.date("localTime", now_ms());
-    if get(want, b"storageStats").is_some() {
-        let x = o.begin_el(DOC, b"storageStats");
-        admin::log_stats(db, admin::scale(opt_doc(want, "storageStats")), o);
-        o.end(x);
-    }
-    if get(want, b"count").is_some() {
-        o.int("count", db.log.entries());
-    }
-    o.end(d);
-}
-fn stats(db: &crate::storage::store::Db, ns: &str, host: &str, want: &[u8], c: Option<Arc<Coll>>, o: &mut Vec<u8>) -> Res<()> {
-    let has = |k: &str| get(want, k.as_bytes()).is_some_and(|e| e.t == DOC);
-    let listed = ns.ends_with(".system.views") && admin::view_stats(db, ns, 1, &mut vec![])?.is_some();
-    if let Some(k) = ["storageStats", "count", "queryExecStats"].iter().find(|k| c.is_none() && !listed && has(k)) {
-        return err(NS_NOT_FOUND, format!("Unable to retrieve {k} in $collStats stage :: caused by :: Collection [{ns}] not found."));
-    }
-    if has("operationStats") {
-        return err(PARSE, "BSON field '$collStats.operationStats' is an unknown field.");
-    }
-    let d = o.begin();
-    o.str("ns", ns);
-    o.str("host", host);
-    o.date("localTime", now_ms());
-    if has("latencyStats") {
-        let used = c.as_ref().map_or([0; 2 * USES.len() + 1], |c| c.used());
-        let x = o.begin_el(DOC, b"latencyStats");
-        // the kinds of crate::storage::store::USES
-        for (k, kinds, way) in [("commands", &[7, 8, 9][..], Way::Other), ("reads", &[0, 1, 5], Way::Reads), ("writes", &[2, 3, 4, 6], Way::Writes), ("transactions", &[], Way::Other)] {
-            let sum = |i: usize| kinds.iter().map(|k| used[2 * k + i]).sum::<u64>() as i64;
-            let y = o.begin_el(DOC, k.as_bytes());
-            if opt_bool(opt_doc(want, "latencyStats"), "histograms", false) {
-                let took = c.as_ref().filter(|_| !kinds.is_empty()).map(|c| c.took(way)).unwrap_or_default();
-                let z = o.begin_el(ARRAY, b"histogram");
-                for (i, (micros, n)) in took.into_iter().enumerate() {
-                    let e = o.begin_el(DOC, &idx(i));
-                    o.i64("micros", micros as i64);
-                    o.i64("count", n as i64);
-                    o.end(e);
-                }
-                o.end(z);
-            }
-            o.i64("latency", sum(1));
-            o.i64("ops", sum(0));
-            o.i64("queryableEncryptionLatencyMicros", 0);
-            o.end(y);
-        }
-        o.end(x);
-    }
-    if listed {
-        let mut all = vec![];
-        let a = all.begin();
-        let n = admin::view_stats(db, ns, opt_int(opt_doc(want, "storageStats"), "scale", 1), &mut all)?;
-        all.end(a);
-        if has("storageStats") {
-            o.doc("storageStats", &all);
-        }
-        if has("count") {
-            o.int("count", n.unwrap_or(0));
-        }
-    }
-    if let Some(c) = &c {
-        if has("storageStats") {
-            let mut all = vec![];
-            let a = all.begin();
-            admin::stats_of(c, admin::scale(opt_doc(want, "storageStats")), &mut all);
-            all.end(a);
-            let x = o.begin_el(DOC, b"storageStats");
-            iter(&all).filter(|e| e.key != b"ns").for_each(|e| o.el(&e));
-            o.end(x);
-        }
-        if has("count") {
-            o.int("count", c.look()?.ids.count as i64);
-        }
-        if has("queryExecStats") {
-            let x = o.begin_el(DOC, b"queryExecStats");
-            let y = o.begin_el(DOC, b"collectionScans");
-            let n = c.used()[2 * USES.len()] as i64;
-            o.i64("total", n);
-            o.i64("nonTailable", n);
-            o.end(y);
-            o.end(x);
-        }
-    }
-    o.end(d);
-    Ok(())
-}
-fn indexes(c: &Coll, host: &str, start: i64, o: &mut Vec<u8>) {
-    let d = c.read();
-    let mut one = |name: &str, key: &[u8], ops: u64, since: i64, spec: &[u8]| {
-        let x = o.begin();
-        o.str("name", name);
-        o.doc("key", key);
-        o.str("host", host);
-        let a = o.begin_el(DOC, b"accesses");
-        o.i64("ops", ops as i64);
-        o.date("since", since);
-        o.end(a);
-        o.doc("spec", spec);
-        o.end(x);
-    };
-    if !c.series {
-        one("_id_", &crate::storage::store::id_key(), d.by_id.as_ref().map_or(0, |i| i.uses.load(Relaxed)), start, &admin::id_spec(c.rule));
-    }
-    for i in d.ready() {
-        one(&i.def.name, &i.def.key_doc, i.uses.load(Relaxed), i.since, &i.def.to_doc());
     }
 }

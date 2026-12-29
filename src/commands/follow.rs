@@ -1,6 +1,6 @@
 //! Reading the log as others follow it: the entries of `local.oplog.rs`, and the events of change streams. Neither is
 //! stored. Both are made from the log's records when someone asks, so a server nobody follows does no work for them.
-use crate::pipeline::{env::Env, stage::Stage};
+use crate::pipeline::{env::Env, feed::{Fed, Feed}, stage::Stage};
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::storage::log::{Log, NOTE, Rec};
@@ -14,12 +14,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 mod entry;
 pub use entry::*;
-mod token;
-pub use token::*;
+pub use crate::pipeline::token::Token;
 mod asked;
 pub use asked::*;
 mod describe;
-pub use describe::*;
+use describe::*;
 use describe::describe; // not the one of the oplog
 
 const BAD_TOKEN: i32 = 260;
@@ -191,6 +190,8 @@ enum Full {
     Available,
     Required,
 }
+/// How far the log is known to have nothing about a place, for who has seen it up to an optime: where to go on, and what is seen then.
+pub type Past = Arc<dyn Fn(&Db, &str, u64) -> Option<((u64, u64), u64)> + Send + Sync>;
 pub struct Stream {
     r: Reader,
     db: Option<String>,
@@ -214,14 +215,15 @@ pub struct Stream {
     /// The optime of the last record looked at, and how many events there have been at it.
     count: (u64, u32),
     /// Up to here everything has been given or passed over.
-    pub token: Token,
-    pub ended: bool,
+    token: Token,
+    ended: bool,
     at: u32,
     /// How far the router knows that this shard is.
     told: u64,
     /// What it is about, as `news` has it, and up to where the log has been read.
     scope: String,
     seen: u64,
+    past: Past,
 }
 /// A document to be added to an event, as it is now.
 struct Look {
@@ -242,7 +244,7 @@ fn place(ns: &str) -> Place<'_> {
     Place { db, coll: Some(coll).filter(|c| !c.is_empty()) }
 }
 impl Stream {
-    pub fn open(db: &Db, dbname: &str, coll: Option<&str>, spec: &El) -> Res<Stream> {
+    pub fn open(db: &Db, past: Past, dbname: &str, coll: Option<&str>, spec: &El) -> Res<Stream> {
         let Asked { all, full, same, before, expanded, system, raw, from, at } = Asked::read(dbname, coll, spec)?;
         if !db.log.replicated() {
             return err(40573, "The $changeStream stage is only supported on replica sets");
@@ -257,84 +259,7 @@ impl Stream {
         let r = Reader::after(db, start.ts.saturating_sub(1))?;
         let db = if all { None } else { Some(dbname.into()) };
         let scope = if all { String::new() } else { coll.map_or(dbname.into(), |c| format!("{dbname}.{c}")) };
-        Ok(Stream { r, db, coll: coll.map(Into::into), full, same, before, expanded, system, raw, filter: None, from: start, sought: start.event && !start.end && start.at == at, todo: VecDeque::new(), count: (0, 0), token: start, ended: false, at, told: start.ts, scope, seen: 0 })
-    }
-    /// What it waits for once it has given everything. None: any news, as a router may want to know how far this shard is.
-    pub fn watches(&self) -> Option<(&str, u64)> {
-        (self.at == 0 && !self.ended && self.todo.is_empty() && self.seen > 0).then_some((&self.scope[..], self.seen))
-    }
-    /// Must a router hear that this shard is past the time it asked about, though there is no event?
-    pub fn tells(&mut self, sent: bool) -> bool {
-        let yes = self.at > 0 && self.told <= WANTED.load(SeqCst) && self.token.ts > self.told;
-        if yes || sent {
-            self.told = self.token.ts;
-        }
-        yes
-    }
-    fn fill(&mut self, env: &mut Env, out: &mut Vec<u8>) -> Res<Step> {
-        if self.ended {
-            return Ok(Step::End);
-        }
-        let upto = env.db.committed.load(Acquire);
-        if self.todo.is_empty() {
-            // what is known to be about other places need not be read again for each stream
-            if self.seen > 0
-                && !self.sought
-                && let Some((at, seen)) = env.srv.news.past(env.db, &self.scope, self.seen)
-            {
-                self.r.skip(at, seen);
-                self.seen = seen;
-            }
-            let todo = &mut self.todo;
-            self.r.read(env.db, upto, &mut |log, group| {
-                // all of a transaction happens at the moment of its last record
-                let last = log.rec(group[group.len() - 1].off).stamp().unwrap();
-                let txn = last.flags & TXN != 0;
-                // a transaction's commands go between its writes
-                let mut late: VecDeque<(i64, u32)> = VecDeque::new();
-                for (n, a) in group.iter().enumerate() {
-                    let r = log.rec(a.off);
-                    if txn && r.kind == NOTE {
-                        late.extend(get(r.data, b"cmds").iter().flat_map(|c| c.items()).enumerate().map(|(i, c)| (opt_int(c.v, "at", 0), i as u32)));
-                        continue;
-                    }
-                    while let Some((_, i)) = late.pop_front_if(|x| x.0 < n as i64) {
-                        todo.push_back((group[0], last.ts, last.wall, i));
-                    }
-                    todo.push_back((*a, if txn { last.ts } else { r.stamp().unwrap().ts }, last.wall, ALL));
-                }
-                late.into_iter().for_each(|(_, i)| todo.push_back((group[0], last.ts, last.wall, i)));
-                todo.len() < AHEAD
-            })?;
-        }
-        if self.todo.is_empty() {
-            self.seen = self.seen.max(upto);
-            if upto >= self.token.ts && upto >= self.count.0 && !(self.token.event && upto == self.token.ts) {
-                // nothing up to there concerns this stream
-                self.token = self.token.max(Token::before(upto + 1));
-            }
-            return Ok(Step::Dry);
-        }
-        let start = out.len();
-        let mut looks: Vec<Look> = vec![];
-        {
-            let log = &env.db.log;
-            let _still = log.reading.read().unwrap();
-            for _ in 0..AHEAD {
-                if out.len() - start > AHEAD_BYTES || self.ended {
-                    break;
-                }
-                let Some((a, ts, wall, which)) = self.todo.pop_front() else { break };
-                if log.info(a.off).seq.load(Acquire) != a.seq {
-                    return overtaken();
-                }
-                self.record(env.db, &log.rec(a.off), (ts, wall, which), out, &mut looks)?;
-            }
-        }
-        if !looks.is_empty() {
-            self.look_up(env, out, looks)?;
-        }
-        Ok(if self.ended { Step::End } else { Step::More })
+        Ok(Stream { r, db, coll: coll.map(Into::into), full, same, before, expanded, system, raw, filter: None, from: start, sought: start.event && !start.end && start.at == at, todo: VecDeque::new(), count: (0, 0), token: start, ended: false, at, told: start.ts, scope, seen: 0, past })
     }
     /// Drops the event begun at `d` when the filter behind the stream doesn't let it through anyway.
     fn passed_over(&self, out: &mut Vec<u8>, d: usize) -> bool {
@@ -566,5 +491,93 @@ impl Stream {
         }
         out.extend_from_slice(&docs[at..]);
         Ok(())
+    }
+}
+impl Feed for Stream {
+    fn fill(&mut self, env: &mut Env, out: &mut Vec<u8>) -> Res<Fed> {
+        if self.ended {
+            return Ok(Fed::End);
+        }
+        let upto = env.db.committed.load(Acquire);
+        if self.todo.is_empty() {
+            // what is known to be about other places need not be read again for each stream
+            if self.seen > 0
+                && !self.sought
+                && let Some((at, seen)) = (self.past)(env.db, &self.scope, self.seen)
+            {
+                self.r.skip(at, seen);
+                self.seen = seen;
+            }
+            let todo = &mut self.todo;
+            self.r.read(env.db, upto, &mut |log, group| {
+                // all of a transaction happens at the moment of its last record
+                let last = log.rec(group[group.len() - 1].off).stamp().unwrap();
+                let txn = last.flags & TXN != 0;
+                // a transaction's commands go between its writes
+                let mut late: VecDeque<(i64, u32)> = VecDeque::new();
+                for (n, a) in group.iter().enumerate() {
+                    let r = log.rec(a.off);
+                    if txn && r.kind == NOTE {
+                        late.extend(get(r.data, b"cmds").iter().flat_map(|c| c.items()).enumerate().map(|(i, c)| (opt_int(c.v, "at", 0), i as u32)));
+                        continue;
+                    }
+                    while let Some((_, i)) = late.pop_front_if(|x| x.0 < n as i64) {
+                        todo.push_back((group[0], last.ts, last.wall, i));
+                    }
+                    todo.push_back((*a, if txn { last.ts } else { r.stamp().unwrap().ts }, last.wall, ALL));
+                }
+                late.into_iter().for_each(|(_, i)| todo.push_back((group[0], last.ts, last.wall, i)));
+                todo.len() < AHEAD
+            })?;
+        }
+        if self.todo.is_empty() {
+            self.seen = self.seen.max(upto);
+            if upto >= self.token.ts && upto >= self.count.0 && !(self.token.event && upto == self.token.ts) {
+                // nothing up to there concerns this stream
+                self.token = self.token.max(Token::before(upto + 1));
+            }
+            return Ok(Fed::Dry);
+        }
+        let start = out.len();
+        let mut looks: Vec<Look> = vec![];
+        {
+            let log = &env.db.log;
+            let _still = log.reading.read().unwrap();
+            for _ in 0..AHEAD {
+                if out.len() - start > AHEAD_BYTES || self.ended {
+                    break;
+                }
+                let Some((a, ts, wall, which)) = self.todo.pop_front() else { break };
+                if log.info(a.off).seq.load(Acquire) != a.seq {
+                    return overtaken();
+                }
+                self.record(env.db, &log.rec(a.off), (ts, wall, which), out, &mut looks)?;
+            }
+        }
+        if !looks.is_empty() {
+            self.look_up(env, out, looks)?;
+        }
+        Ok(if self.ended { Fed::End } else { Fed::More })
+    }
+    fn waits(&self) -> bool {
+        true
+    }
+    fn token(&self) -> Option<Token> {
+        Some(self.token)
+    }
+    fn ended(&self) -> bool {
+        self.ended
+    }
+    /// What it waits for once it has given everything. None: any news, as a router may want to know how far this shard is.
+    fn watches(&self) -> Option<(&str, u64)> {
+        (self.at == 0 && !self.ended && self.todo.is_empty() && self.seen > 0).then_some((&self.scope[..], self.seen))
+    }
+    /// Must a router hear that this shard is past the time it asked about, though there is no event?
+    fn tells(&mut self, sent: bool) -> bool {
+        let yes = self.at > 0 && self.told <= WANTED.load(SeqCst) && self.token.ts > self.told;
+        if yes || sent {
+            self.told = self.token.ts;
+        }
+        yes
     }
 }

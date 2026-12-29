@@ -1,11 +1,8 @@
 //! What a helper makes of some documents for a $group: their keys, and what the accumulators are to get. The stage then takes
 //! that in as if it had read the documents itself, one after the other, down to the last digit of a sum.
 use crate::language::acc::{AccDef, Op, St};
-use crate::base::hash::ByHash;
-use crate::types::bson::*;
-use crate::base::err::*;
-use crate::types::sum::Few;
-use crate::base::work::Mem;
+use crate::base::{err::*, hash::ByHash, work::Mem};
+use crate::types::{bson::*, sum::Few};
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};

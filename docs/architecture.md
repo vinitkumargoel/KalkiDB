@@ -34,6 +34,14 @@ In this order:
 3. Let the lower module define a small trait or a hook, which the higher one sets at the start. A call through `dyn` and an allocation are fine once for
    each command, but not for each document or key.
 
+What a pipeline needs from above comes to it in three such traits, all in `src/pipeline`:
+
+| Trait | Answers | Set by |
+| --- | --- | --- |
+| `env::Host` | what only the server knows: statistics, indexes in use, plans that are kept | `commands/about.rs` |
+| `elsewhere::Elsewhere` | where a collection is, how to read it, and how to write to it, if it may be on other servers | `sharding/afar.rs` |
+| `feed::Feed` | the documents of a pipeline that does not begin with a collection of this server: change streams, the oplog, the answers of shards | `commands/follow.rs`, `sharding/flow.rs`, `sharding/router.rs` |
+
 `cargo test` reads the source and fails when a module uses a higher layer. The uses that were there when the folders were made stand in
 `src/layers/exceptions.txt`. That list only gets shorter: the test also fails when a line in it is not needed any more.
 

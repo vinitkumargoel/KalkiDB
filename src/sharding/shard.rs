@@ -1,6 +1,7 @@
 //! A shard's side of a sharded cluster. Routers say in each command which state of things they went by. A shard compares that
 //! with what it knows, and asks the config servers when the two differ; so nobody reads or writes documents where they no
 //! longer, or not yet, belong. While the config servers change where a collection lives, its shard holds commands back.
+pub use crate::pipeline::elsewhere::{no_write_error, stmt_error};
 use crate::base::cluster_part;
 use crate::base::cluster_part::Part;
 use crate::types::bson::*;
@@ -274,33 +275,13 @@ pub fn all_here(ns: &str) -> Res<()> {
     let r = m.shard.known(srv, ns)?;
     if r.table.is_none() && r.home.as_ref().is_none_or(|h| h.primary == me) { Ok(()) } else { err(COMMAND_ON_SHARDED_VIEW_NOT_SUPPORTED_ON_MONGOD, format!("{ns} is not all on this shard")) }
 }
-/// Collections an aggregation reads besides its own.
-pub fn others(p: &El, out: &mut Vec<String>) {
-    for s in p.items() {
-        for e in s.items() {
-            match e.key {
-                b"$lookup" | b"$unionWith" | b"$graphLookup" => {
-                    let n = opt_str(if e.t == DOC { e.v } else { EMPTY }, if e.key == b"$unionWith" { "coll" } else { "from" });
-                    out.extend(n.or(e.as_str()).map(str::to_string));
-                    if e.t == DOC
-                        && let Some(p) = get(e.v, b"pipeline")
-                    {
-                        others(&p, out);
-                    }
-                }
-                b"$facet" if e.t == DOC => iter(e.v).for_each(|p| others(&p, out)),
-                _ => {}
-            }
-        }
-    }
-}
 /// The same for all that a pipeline reads.
 pub fn reads(db: &str, p: &El) -> Res<()> {
     if !ON.get() {
         return Ok(());
     }
     let mut all = vec![];
-    others(p, &mut all);
+    crate::pipeline::elsewhere::others(p, &mut all);
     all.iter().filter(|n| !n.is_empty()).try_for_each(|n| all_here(&format!("{db}.{n}")))
 }
 /// Tells the router by which collation an aggregation goes that names none: a router does not know that of a view, or of a
@@ -941,22 +922,6 @@ pub fn delete_range(own: &Arc<Set>, ns: &str, key: &Key, min: &[u8], max: &[u8])
         Duration::from_secs(3600),
     )
     .and_then(no_write_error)
-}
-/// An element of writeErrors as an error, with all it says.
-pub fn stmt_error(e: &El) -> Err {
-    let mut extra = vec![];
-    iter(e.v).filter(|x| !matches!(x.key, b"index" | b"code" | b"errmsg")).for_each(|x| extra.el(&x));
-    Err { code: opt_int(e.v, "code", 8) as i32, msg: opt_str(e.v, "errmsg").unwrap_or("").into(), extra }
-}
-/// The first error of a write's statements, as an error.
-pub fn no_write_error(d: Vec<u8>) -> Res<()> {
-    if let Some(e) = get(&d, b"writeErrors").and_then(|a| a.items().next()) {
-        return err(opt_int(e.v, "code", 8) as i32, opt_str(e.v, "errmsg").unwrap_or("a write failed"));
-    }
-    if let Some(e) = get(&d, b"writeConcernError") {
-        return err(opt_int(e.v, "code", 64) as i32, opt_str(e.v, "errmsg").unwrap_or("a write did not reach a majority"));
-    }
-    Ok(())
 }
 /// The optime before which everything has come, going by an answer of a change stream that has no events. Without news the
 /// stream goes on giving the token of its last event, and nothing else that happened at that time is still to come.

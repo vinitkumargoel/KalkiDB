@@ -1,17 +1,10 @@
 //! $graphLookup: follows links from document to document and collects all it reaches.
-use crate::types::show;
-use crate::pipeline::{agg::Agg, docs::{self, made}, env::{Deep, Env}, memo::Memo, parse::{At, named}, stage::{Need, Sink, Stage, Step}};
-use crate::types::bson::*;
-use crate::base::err::*;
-use crate::engine::exec::{Cursor, Query, find_any, values};
-use crate::language::expr::{self, Ex};
-use crate::engine::join::State;
-use crate::storage::mvcc::Seen;
-use crate::engine::plan::Access;
-use crate::language::query::{self, M, Path};
-use crate::language::args::path;
-use crate::storage::store::Coll;
-use crate::base::work::{self, Mem};
+use crate::types::{bson::*, show};
+use crate::pipeline::{agg::Agg, docs::{self, made}, elsewhere, env::{Deep, Env}, memo::Memo, parse::{At, named}, stage::{Need, Sink, Stage, Step}};
+use crate::base::{err::*, work::{self, Mem}};
+use crate::engine::{exec::{Cursor, Query, find_any, values}, join::State, plan::Access};
+use crate::language::{args::path, expr::{self, Ex}, query::{self, M, Path}};
+use crate::storage::{mvcc::Seen, store::Coll};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -253,7 +246,7 @@ impl Graph {
         {
             return Ok(d);
         }
-        let found = crate::sharding::afar::linked(env, &self.from, &self.to.s, links)?;
+        let found = elsewhere::linked(env, &self.from, &self.to.s, links)?;
         // (only the answer tells whether a view may give another one next time)
         if !work::varied() {
             self.memo.lock().unwrap().keep(k, &found);
@@ -264,7 +257,7 @@ impl Graph {
     fn walk(&mut self, doc: &[u8], env: &mut Env) -> Res<Vec<u8>> {
         let mut w = Walk::default();
         let whole = w.found.begin();
-        if crate::sharding::router::on() {
+        if env.reader().is_some() {
             self.from_afar(doc, &mut w, env)?;
         } else if let Some(c) = find_any(env.db, env.run, &format!("{}.{}", env.dbname, self.from))? {
             if c.is_view() {

@@ -15,6 +15,8 @@ pub mod redact;
 pub mod root;
 pub mod sample;
 pub mod slide;
+pub mod split;
+pub mod told;
 pub mod union;
 pub mod unwind;
 pub mod window;

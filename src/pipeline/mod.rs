@@ -1,8 +1,10 @@
-//! Aggregation: pipelines are read, put into a better order, and run. Each stage has a file in `stages`.
+//! Aggregation: pipelines are read (`parse`), put into a better order (`optimize`), and run (`agg`, `pipe`). Each stage has a file in `stages`.
 pub mod agg;
 pub mod columns;
 pub mod docs;
+pub mod elsewhere;
 pub mod env;
+pub mod feed;
 pub mod gather;
 pub mod groups;
 pub mod held;
@@ -15,5 +17,7 @@ pub mod reads;
 pub mod shared;
 pub mod stage;
 pub mod stages;
+pub mod token;
 pub mod update;
+pub mod used;
 pub mod whole;

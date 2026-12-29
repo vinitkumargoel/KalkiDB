@@ -154,11 +154,7 @@ pub fn failure(d: &[u8]) -> Option<Err> {
 pub fn good(d: Vec<u8>) -> Res<Vec<u8>> {
     failure(&d).map_or(Ok(d), Err)
 }
-/// The documents of a cursor's answer.
-pub fn batch(answer: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let c = opt_doc(answer, "cursor");
-    get(c, b"nextBatch").or_else(|| get(c, b"firstBatch")).into_iter().flat_map(|a| a.items()).map(|e| e.v)
-}
+pub use crate::pipeline::elsewhere::batch;
 /// What a server's listCollections says of one collection.
 pub fn listing(at: &Arc<Set>, ns: &str, most: Duration) -> Res<Option<Vec<u8>>> {
     let (db, coll) = ns.split_once('.').unwrap_or((ns, ""));

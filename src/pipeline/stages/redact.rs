@@ -1,9 +1,8 @@
 //! $redact: an expression decides for a document, and for those inside it, whether to keep them, drop them or look further.
 use crate::pipeline::{docs::shown, env::Env, stage::{Sink, Step}};
 use crate::types::bson::*;
-use crate::base::err::*;
+use crate::base::{err::*, work::{self, Mem}};
 use crate::language::expr::{self, Ex};
-use crate::base::work::{self, Mem};
 
 #[derive(Clone)]
 pub struct Redact(Ex);

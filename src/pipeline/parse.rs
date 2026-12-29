@@ -1,9 +1,8 @@
 //! Reads pipelines: what each stage takes, and where it may stand.
 use crate::base::{err::*, work};
-use crate::language::{acc::AccDef, expr::{self}, meta, project::Proj, query::{self, Path}, slots};
+use crate::language::{acc::AccDef, args::{fields, shown_field, sort_spec}, expr, meta, project::Proj, query::{self, Path}, slots};
 use crate::types::bson::*;
-use crate::pipeline::{env, groups::Key, optimize::optimize, stage::{Need, Stage}, stages::{bucket_auto, densify, fusion, graph, info, merge, out, redact}, stages::bucket::bucket, stages::facet::facet, stages::geonear::{self, GeoNear}, stages::group::group, stages::limit::{amount, count_name}, stages::lookup::lookup, stages::sample::sample, stages::union::union, stages::unwind::unwind};
-use crate::language::args::{fields, shown_field, sort_spec};
+use crate::pipeline::{env, groups::Key, optimize::optimize, stage::{Need, Stage}, stages::{bucket_auto, densify, fusion, graph, info, merge, out, redact, told}, stages::bucket::bucket, stages::facet::facet, stages::geonear::{self, GeoNear}, stages::group::group, stages::limit::{amount, count_name}, stages::lookup::lookup, stages::sample::sample, stages::union::union, stages::unwind::unwind, used};
 
 /// Where a pipeline runs: its database, and its collection unless it runs on the database as a whole.
 #[derive(Clone, Copy)]
@@ -88,10 +87,15 @@ pub fn parse_rest(p: &El, at: &At) -> Res<Vec<Stage>> {
     if count(&v) > MAX_DEPTH {
         return err(7749501, format!("Pipelines within pipelines may be no longer than {MAX_DEPTH} stages together."));
     }
-    slots::mark(p, &mut v)?;
+    mark(p, &mut v)?;
     optimize(&mut v);
-    meta::place(&mut v, asked);
+    told::place(&mut v, asked);
     Ok(v)
+}
+/// Tells the first $group whether MongoDB's newer engine would run it.
+pub(super) fn mark(p: &El, v: &mut [Stage]) -> Res<()> {
+    let first = v.iter_mut().find_map(|s| if let Stage::Group(_, accs) = s { Some(accs) } else { None });
+    first.map_or(Ok(()), |accs| slots::mark(p, accs))
 }
 /// How far down pipelines go within one another; those of a $facet count as its own.
 pub(super) fn deep(v: &[Stage]) -> usize {
@@ -164,7 +168,7 @@ pub(super) fn read_all<'a>(list: &[El<'a>], at: &At, at_stage: &dyn Fn(usize)) -
         if work::strict() {
             stable(name, e)?;
         }
-        crate::commands::status::stage(name);
+        used::note(name);
         all.push(name);
         if name == "$match" {
             meta::knowing(0, || read(name, e, at, &mut v))?;

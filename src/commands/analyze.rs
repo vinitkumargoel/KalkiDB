@@ -1,5 +1,5 @@
 //! analyzeShardKey: how good would a shard key be? What it says of queries is empty, because this server takes no samples of them.
-use crate::pipeline::{docs, env::Env};
+use crate::pipeline::{docs, elsewhere};
 use crate::types::bson::*;
 use crate::commands::cmd::{self, Cx};
 use crate::base::err::*;
@@ -28,7 +28,7 @@ fn ask(cx: &mut Cx, db: &str, coll: &str, stages: Vec<Vec<u8>>, order: bool) -> 
     cx.within(db, "aggregate", iter(&body).next().unwrap(), &body, |x| {
         let (mut a, _) = cmd::open_agg(x, &body)?;
         let mut all = vec![];
-        a.all(&mut Env::new(srv, &mut x.run, db), &mut all)?;
+        a.all(&mut srv.env(&mut x.run, db), &mut all)?;
         Ok(docs::docs(&all).map(<[u8]>::to_vec).collect())
     })
 }
@@ -81,8 +81,8 @@ pub fn run(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(INVALID_OPTIONS, "Cannot skip analyzing all metrics");
     }
     let sharded = router::on() && router::shard_key(ns)?.is_some();
-    let indexes = if router::on() {
-        afar::indexes(db, coll)?
+    let indexes = if let Some(e) = afar::elsewhere().filter(|e| e.reads()) {
+        elsewhere::indexes(&**e, db, coll)?
     } else {
         match cx.srv.db.any(ns)? {
             Some(c) if c.is_view() => return err(COMMAND_NOT_SUPPORTED_ON_VIEW, "The namespace corresponds to a view"),

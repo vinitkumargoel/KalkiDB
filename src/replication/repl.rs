@@ -396,6 +396,7 @@ impl Repl {
     }
     /// For a database inside an application: makes it the primary of a set in which it is alone, which needs no thread that
     /// looks after it. A server that is started with the same name and MongoDB's port can go on with the data.
+    #[cfg(feature = "embed")]
     pub fn alone(&self, srv: &Server) -> Res<()> {
         {
             let mut st = self.lock();

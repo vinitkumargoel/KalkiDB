@@ -5,7 +5,7 @@ use super::*;
 pub fn rows(srv: &crate::commands::cmd::Server, ns: &str, stages: Vec<crate::pipeline::stage::Stage>) -> Res<Vec<Vec<u8>>> {
     let (dbname, coll) = ns.split_once('.').unwrap_or((ns, ""));
     let (mut run, mut o, mut v) = (Run::default(), vec![], vec![]);
-    let mut env = crate::pipeline::env::Env::new(srv, &mut run, dbname);
+    let mut env = srv.env(&mut run, dbname);
     crate::pipeline::agg::Agg::open(&mut env, Some(coll), stages, None, &mut |_, _| Ok(vec![]))?.all(&mut env, &mut o)?;
     crate::pipeline::docs::each_doc(&o, |_, d| v.push(d.to_vec()));
     Ok(v)

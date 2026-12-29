@@ -3,13 +3,9 @@
 use crate::pipeline::stage::Stage;
 use crate::types::bson::*;
 use crate::base::err::*;
-use crate::language::expr::{self, Ex};
-use crate::language::geo::Near;
-use crate::language::meta;
-use crate::storage::options::Series;
+use crate::language::{expr::{self, Ex}, geo::Near, meta, query::{self, M, Path}};
+use crate::storage::{options::Series, store::Data};
 use crate::engine::plan;
-use crate::language::query::{self, M, Path};
-use crate::storage::store::Data;
 
 #[derive(Clone)]
 pub struct GeoNear {

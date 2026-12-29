@@ -1,11 +1,10 @@
 //! $lookup: adds to each document those that it finds in another collection.
 use crate::base::{err::*, work};
 use crate::engine::{exec::values, join::Join};
-use crate::language::{expr::{self, Ex}, meta, query::{Cmp, M, P, Path, among}};
+use crate::language::{args::{fields, path, variables}, expr::{self, Ex}, meta, query::{Cmp, M, P, Path, among}};
 use crate::types::bson::*;
-use crate::pipeline::{agg::{Agg, nothing}, docs::each_doc, env::{Deep, Env}, memo::{Memo, fickle}, parse::{At, In, named, nested}, stage::{Far, Stage, far}, stages::geonear};
+use crate::pipeline::{agg::{Agg, nothing}, docs::each_doc, elsewhere::{self, Given}, env::{Deep, Env}, memo::{Memo, fickle}, parse::{At, In, named, nested}, stage::{Stage, far}, stages::{geonear, told}};
 use std::sync::{Arc, Mutex};
-use crate::language::args::{fields, path, variables};
 
 #[derive(Clone)]
 pub struct Lookup {
@@ -15,7 +14,7 @@ pub struct Lookup {
     pub lets: Vec<(String, Ex)>,
     pub pipe: Vec<Stage>,
     pub to: Path,
-    pub far: Far,
+    pub far: Option<Box<Given>>,
     /// At a router, unless the pipeline may answer the same question in another way. Copies of the stage share it.
     pub memo: Option<Arc<Mutex<Memo>>>,
 }
@@ -54,14 +53,14 @@ impl Lookup {
             let at = pipe.first().is_some_and(Stage::source) as usize;
             pipe.insert(at, Stage::Match(M::Path(f.clone(), p)));
         }
-        let mut a = j.watch(env, |j, e| Agg::open(&mut Env { join: Some(j), ..e.again() }, Some(&self.from), pipe, None, &mut nothing))?;
+        let mut a = j.watch(env, |e| e.run, |j, e| Agg::open(&mut Env { join: Some(j), ..e.again() }, Some(&self.from), pipe, None, &mut nothing))?;
         let mut known = j.wake();
         a.pipe.joins(&mut |j| known.next().into_iter().for_each(|k| *j = k));
         Ok((a, None))
     }
     /// The same at a router, which has the shards look.
-    fn open_far(&self, f: &(Vec<Vec<u8>>, Vec<(String, V<'static>)>, u8), doc: &[u8], env: &mut Env) -> Res<(Agg, Option<Vec<u8>>)> {
-        let mut vars = f.1.clone();
+    fn open_far(&self, f: &Given, doc: &[u8], env: &mut Env) -> Res<(Agg, Option<Vec<u8>>)> {
+        let mut vars = f.vars.clone();
         for (n, e) in &self.lets {
             vars.push((n.clone(), e.run(doc)?));
         }
@@ -77,7 +76,7 @@ impl Lookup {
             }
             key = Some(k);
         }
-        let mut pipe = f.0.clone();
+        let mut pipe = f.pipe.clone();
         if let Some(f) = self.foreign.as_ref().filter(|_| !v.is_empty()) {
             let eq = |x: &V| crate::types::bson::doc(|o| o.doc(&f.s, &crate::types::bson::doc(|o| o.raw(x.t, b"$eq", &x.b))));
             let m = match &v[..] {
@@ -88,7 +87,7 @@ impl Lookup {
             };
             pipe.insert(0, crate::types::bson::doc(|o| o.doc("$match", &m)));
         }
-        Ok((crate::sharding::router::other(env.dbname, &self.from, pipe, &vars, 0)?, key))
+        Ok((elsewhere::open(env, &self.from, pipe, &vars, 0)?, key))
     }
     pub(in crate::pipeline) fn keep(&self, key: Vec<u8>, docs: &[u8]) {
         if let Some(m) = self.memo.as_ref().filter(|_| !work::varied()) {
@@ -97,12 +96,12 @@ impl Lookup {
     }
     pub(in crate::pipeline) fn find<'j>(&self, j: &'j mut Join, doc: &[u8], env: &mut Env) -> Res<V<'j>> {
         let _deep = Deep::enter()?;
-        if self.alone() && j.holds(env)? {
+        if self.alone() && j.holds(env.db, env.run)? {
             return Ok(V { t: ARRAY, b: Bytes::Borrowed(j.kept()) });
         }
         let (mut a, key) = self.open(j, doc, env)?;
         let mut o = vec![];
-        j.watch(env, |_, e| a.all(e, &mut o))?;
+        j.watch(env, |e| e.run, |_, e| a.all(e, &mut o))?;
         j.rest(a.joins());
         if let Some(k) = key {
             self.keep(k, &o);
@@ -157,7 +156,7 @@ pub(in crate::pipeline) fn lookup(e: &El, at: &At) -> Res<Stage> {
     if local.is_some() && matches!(pipe.first(), Some(Stage::GeoNear(_))) {
         return err(40603, geonear::LATE); // the match on foreignField goes before it
     }
-    meta::place(&mut pipe, asked);
+    told::place(&mut pipe, asked);
     let far = far(given);
     let memo = far.as_ref().filter(|_| !given.is_some_and(|p| fickle(p.v))).map(|_| Default::default());
     Ok(Stage::Lookup(Box::new(Lookup { from: from.unwrap_or("").into(), local, foreign, lets, pipe, to, far, memo })))

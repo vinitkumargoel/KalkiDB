@@ -1,7 +1,7 @@
 //! explain: how a command would be carried out, in the words MongoDB uses.
 use crate::language::meta;
 use crate::commands::admin::{VERSION, host};
-use crate::pipeline::{env::Env, parse};
+use crate::pipeline::parse;
 use crate::types::bson::*;
 use crate::commands::cmd::{Cx, find_query, hint, natural, open_agg};
 use crate::base::err::*;
@@ -759,7 +759,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
                 rest.drain(i..i + n);
             }
             if run && parse::stores(b).is_none() {
-                let mut env = Env::new(cx.srv, &mut cx.run, cx.db);
+                let mut env = cx.srv.env(&mut cx.run, cx.db);
                 loop {
                     match a.next(&mut env, 1000) {
                         Ok(None) => break,

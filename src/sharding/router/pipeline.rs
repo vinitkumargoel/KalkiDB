@@ -267,7 +267,7 @@ pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &
         let ns = format!("{db}.{coll}");
         let raw = V::array(p.iter().map(|s| V::new(DOC, s)));
         let mut names = vec![];
-        crate::sharding::shard::others(&raw.el(), &mut names);
+        crate::pipeline::elsewhere::others(&raw.el(), &mut names);
         let others: Vec<String> = names.iter().map(|n| format!("{db}.{n}")).collect();
         let mut all: Vec<&str> = others.iter().map(|s| &s[..]).collect();
         all.push(&ns);
@@ -355,7 +355,7 @@ pub(super) fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &
         }
         if all {
             let g = open(m, &[(&to[0], body(p))], By { asks: asks & !HERE, ..By::default() }, 0, 0, false)?;
-            return Ok(Agg::follow(Tap::Far(Box::new(g)), vec![])?.leading(true));
+            return Ok(Agg::follow(Box::new(g), vec![])?.leading(true));
         }
     }
     let cut = || -> Res<Split> {
@@ -393,7 +393,7 @@ pub(super) fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &
     }
     // MongoDB has a shard do the last half of these, which orders the fields of the answer in another way
     let lead = p.iter().any(|s| matches!(stage_of(s).0, "$out" | "$merge" | "$unionWith"));
-    Ok(Agg::follow(Tap::Far(Box::new(g)), here)?.leading(lead))
+    Ok(Agg::follow(Box::new(g), here)?.leading(lead))
 }
 /// The options of an aggregate, with variables as constants.
 pub(super) fn copy_rest(o: &mut Vec<u8>, rest: &[u8], vars: &[(String, V<'static>)]) {

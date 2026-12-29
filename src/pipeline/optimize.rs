@@ -1,12 +1,8 @@
 //! Moves and drops stages before a pipeline runs, so that less has to be done. What MongoDB leaves out makes no errors
 //! either, so this also decides whether some mistakes in the data are noticed.
 use crate::pipeline::{groups::Key, stage::Stage, stages::lookup::Lookup};
-use crate::types::bson::*;
-use crate::types::collation;
-use crate::language::expr::{Ex, SortSpec};
-use crate::language::logic::Rel;
-use crate::language::project::Proj;
-use crate::language::query::{M, P, Path};
+use crate::types::{bson::*, collation};
+use crate::language::{expr::{Ex, SortSpec}, logic::Rel, project::Proj, query::{M, P, Path, meet}};
 
 pub fn optimize(v: &mut Vec<Stage>) {
     for s in v.iter_mut() {
@@ -364,11 +360,6 @@ fn there(m: &M) -> Option<M> {
 }
 fn head(path: &str) -> &str {
     path.split('.').next().unwrap_or_default()
-}
-/// Is one path the other or below it?
-pub fn meet(a: &str, b: &str) -> bool {
-    let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
-    long.strip_prefix(short).is_some_and(|r| r.is_empty() || r.starts_with('.'))
 }
 /// Adds the paths a filter reads. False: it may read others too.
 fn reads(m: &M, out: &mut Vec<String>) -> bool {

@@ -1,15 +1,10 @@
 //! $score, which gives each document a score, and $rankFusion and $scoreFusion, which merge the results of several pipelines
 //! into one order. The scores are not part of the documents: see meta.rs.
-use crate::types::show;
-use crate::pipeline::{agg::Agg, docs::docs, env::Env, parse::{self, At, In, plain_name}, stage::{self, Need, Sink, Stage, Step}};
-use crate::types::bson::*;
-use crate::base::err::*;
+use crate::types::{bson::*, show};
+use crate::pipeline::{agg::Agg, docs::docs, elsewhere::{self, Given}, env::Env, parse::{self, At, In, plain_name}, stage::{self, Need, Sink, Stage, Step}};
+use crate::base::{err::*, work::{self, Mem}};
 use crate::engine::exec::sort_key;
-use crate::language::ops::{self, Call};
-use crate::language::expr::{self, Ctx, Ex, SortSpec};
-use crate::language::meta;
-use crate::language::args::{choice, fields};
-use crate::base::work::{self, Mem};
+use crate::language::{args::{choice, fields}, expr::{self, Ctx, Ex, SortSpec}, meta, ops::{self, Call}};
 use std::collections::{HashMap, HashSet};
 
 /// How scores are brought into one range before they are weighed.
@@ -152,7 +147,7 @@ struct Input {
     pipe: Vec<Stage>,
     /// What the documents are ranked by; those alike share a rank.
     sort: Option<SortSpec>,
-    far: stage::Far,
+    far: Option<Box<Given>>,
 }
 #[derive(Clone)]
 struct Fusion {
@@ -388,8 +383,8 @@ impl Fusion {
         let mut a = match self.fed.take() {
             Some(d) => Agg::over(d, p.pipe.clone()),
             None if p.far.is_some() => {
-                let (list, vars, _) = &**p.far.as_ref().unwrap();
-                crate::sharding::router::other(env.dbname, &self.coll, list.clone(), vars, if self.rank { 0 } else { meta::SCORE | meta::DETAILS | meta::TEXT })?
+                let far = p.far.as_ref().unwrap();
+                elsewhere::open(env, &self.coll, far.pipe.clone(), &far.vars, if self.rank { 0 } else { meta::SCORE | meta::DETAILS | meta::TEXT })?
             }
             None if env.db.any(&format!("{}.{}", env.dbname, self.coll))?.is_some_and(|c| c.series) => return err(10557301, "$rankFusion and $scoreFusion are unsupported on timeseries collections"),
             None => Agg::open(env, Some(&self.coll), p.pipe.clone(), None, &mut |_, _| Ok(vec![]))?,
@@ -489,7 +484,7 @@ impl Step for Fusion {
     fn bind(&mut self, vars: &[(String, V<'static>)]) {
         for i in &mut self.inputs {
             stage::bind(&mut i.pipe, vars);
-            i.far.iter_mut().for_each(|f| f.1.extend(vars.iter().cloned()));
+            i.far.iter_mut().for_each(|f| f.vars.extend(vars.iter().cloned()));
         }
         // the pipelines' own names hide others
         let left: Vec<_> = vars.iter().filter(|v| !self.inputs.iter().any(|i| i.name == v.0)).cloned().collect();

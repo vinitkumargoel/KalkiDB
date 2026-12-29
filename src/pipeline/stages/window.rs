@@ -1,15 +1,8 @@
 //! Running $setWindowFields: functions over the rows around each row of a sorted partition.
-use crate::language::acc::{AccDef, Op, St};
+use crate::language::{acc::{AccDef, Op, St}, expr::{Ctx, Ex, SortSpec, add, multiply, subtract}, meta};
 use crate::pipeline::{docs::{made, order_key}, env::Env, stage::Sink, stages::slide::{Pair, Slide, pair}, stages::window_parse::{Bound, Fun, Rows, Win, array_partition}};
-use crate::types::bson::*;
-use crate::language::meta;
-use crate::types::date;
-use crate::types::dec::Dec;
-use crate::base::err::*;
-use crate::language::expr::{Ctx, Ex, SortSpec, add, multiply, subtract};
-use crate::base::heap;
-use crate::base::work::{self, Mem};
-use crate::types::zone::Zone;
+use crate::types::{bson::*, date, dec::Dec, zone::Zone};
+use crate::base::{err::*, heap, work::{self, Mem}};
 use std::cell::Cell;
 use std::cmp::Ordering;
 

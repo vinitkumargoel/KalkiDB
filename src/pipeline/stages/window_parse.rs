@@ -1,16 +1,8 @@
 //! Reading $setWindowFields.
-use crate::types::show::json;
-use crate::language::acc::{AccDef, Op};
-use crate::language::acc_parse::{constant, operator};
+use crate::types::{bson::*, date::Unit, dec::Dec, show::json};
+use crate::language::{acc::{AccDef, Op}, acc_parse::{constant, operator}, args::place, expr::{self, Ex, SortSpec}, query::Path};
 use crate::pipeline::{stage::Stage, stages::slide::Pair};
-use crate::language::args::place;
-use crate::types::bson::*;
-use crate::types::date::Unit;
-use crate::types::dec::Dec;
-use crate::base::err::*;
-use crate::language::expr::{self, Ex, SortSpec};
-use crate::language::query::Path;
-use crate::base::work;
+use crate::base::{err::*, work};
 
 /// The rows around the current one that a function sees. None is unbounded.
 #[derive(Clone, Copy, PartialEq)]

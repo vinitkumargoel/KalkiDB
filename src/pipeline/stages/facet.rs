@@ -1,9 +1,8 @@
 //! $facet: several pipelines on the same documents.
 use crate::base::err::*;
-use crate::language::{expr::{self}, meta};
+use crate::language::{args::shown_field, expr, meta};
 use crate::types::bson::*;
-use crate::language::args::{shown_field};
-use crate::pipeline::{parse::{At, In, parse_in, plain_name}, stage::Stage};
+use crate::pipeline::{parse::{At, In, parse_in, plain_name}, stage::Stage, stages::told};
 
 pub(in crate::pipeline) fn facet(e: &El, at: &At) -> Res<Stage> {
     if e.t != DOC || is_empty(e.v) {
@@ -23,7 +22,7 @@ pub(in crate::pipeline) fn facet(e: &El, at: &At) -> Res<Stage> {
         let of = At { db: at.db, coll: at.coll.or(Some("")) };
         let read = || meta::knowing(meta::known() & !meta::FRESH, || parse_in(&p, &of, In::Facet));
         let (mut v, asked) = expr::folding("Failed to optimize pipeline", || meta::asking(read))?;
-        meta::place(&mut v, asked & meta::SORT);
+        told::place(&mut v, asked & meta::SORT);
         meta::ask(asked & !meta::SORT);
         Ok((key_str(p.key)?.to_string(), v))
     };

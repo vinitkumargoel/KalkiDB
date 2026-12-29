@@ -3,7 +3,7 @@ use crate::base::{chance, err::*, runs::{self, Items, Runs}, work::{self, Mem}};
 use crate::engine::join::Join;
 use crate::language::{acc::AccDef, expr::{Ctx, Ex}, meta, project::Proj, query::M};
 use crate::types::bson::*;
-use crate::pipeline::{agg::{Agg, nothing}, docs::{each_doc, fits, held, made, order_key, under}, env::{Deep, Env}, groups::{Groups, Key}, held::Fast, memo::MEMO, part::{Listed, Part}, reads::deps, stage::{Sink, Stage}, stages::root::not_root, stages::window::windows};
+use crate::pipeline::{agg::{Agg, nothing}, docs::{each_doc, fits, held, made, order_key, under}, env::{Deep, Env}, groups::{Groups, Key}, held::Fast, memo::MEMO, part::{Listed, Part}, reads::deps, stage::{Sink, Stage}, stages::root::not_root, stages::split::split, stages::window::windows};
 
 pub(super) enum Work {
     None,
@@ -174,7 +174,7 @@ pub(super) fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<E
                 }
                 return feed(rest, doc, out, env);
             }
-            for part in crate::commands::follow::split(doc, std::mem::take(skip))? {
+            for part in split(doc, std::mem::take(skip))? {
                 if !feed(rest, &part, out, env)? {
                     return Ok(false);
                 }
@@ -315,7 +315,11 @@ pub(super) fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<E
                 made(buf)?;
                 feed(rest, buf, out, env)
             };
-            if l.alone() && j.holds(env.as_ref().unwrap())? {
+            let holds = |j: &mut Join, env: &Option<Env>| {
+                let e = env.as_ref().unwrap();
+                j.holds(e.db, e.run)
+            };
+            if l.alone() && holds(j, env)? {
                 let all = j.take();
                 for d in iter(all.as_deref().unwrap_or(EMPTY)) {
                     if !one(d.v, env)? {
@@ -332,7 +336,7 @@ pub(super) fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<E
                 loop {
                     // what comes after this stage waits for it, but does not lie in it
                     let deep = Deep::enter()?;
-                    let Some(d) = j.watch(env.as_mut().unwrap(), |_, e| a.next(e, 100))? else { break };
+                    let Some(d) = j.watch(env.as_mut().unwrap(), |e| e.run, |_, e| a.next(e, 100))? else { break };
                     drop(deep);
                     size += d.len() + 8;
                     if !Join::fits(size) {
@@ -573,10 +577,10 @@ impl Op {
                 let e = env.as_mut().unwrap();
                 let mut a = match far {
                     Some(f) => {
-                        let mut a = crate::sharding::router::other(e.dbname, from, f.0.clone(), &f.1, f.2)?;
+                        let mut a = f.open(e, from)?;
                         return a.run(e, &mut |d, e| {
                             let mut e = Some(e.again());
-                            if f.2 & (meta::GEO | meta::TEXT) != 0 { meta::also(meta::foreign, || sink(d, &mut e)) } else { sink(d, &mut e) }
+                            if f.scored() { meta::also(meta::foreign, || sink(d, &mut e)) } else { sink(d, &mut e) }
                         });
                     }
                     None => Agg::open(e, Some(from), pipe.clone(), None, &mut nothing)?,
