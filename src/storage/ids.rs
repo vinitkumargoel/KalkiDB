@@ -1093,6 +1093,10 @@ impl Ids {
     pub fn fill(&self) -> std::io::Result<()> {
         self.loc.chunks.fill().and_then(|_| self.pages.fill()).and_then(|_| self.pool.slabs.fill())
     }
+    /// What may still be in the file.
+    pub fn tables(&self) -> [&dyn lazy::Fetch; 3] {
+        [&self.pages, &self.pool.slabs, &self.loc.chunks]
+    }
     /// See Table::same().
     pub fn same(&self, from: &std::sync::Arc<Pages>) -> [u64; 2] {
         let all = [self.loc.chunks.same(from), self.pages.same(from), self.pool.slabs.same(from)];

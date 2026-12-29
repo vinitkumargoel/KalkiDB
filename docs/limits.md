@@ -19,7 +19,8 @@ What to know before you move an application over. [compatibility.md](compatibili
   larger than memory, collections from 100 documents on have such a file.
 - **After a normal stop, a start takes milliseconds** however much data there is. The server leaves its indexes the way they lie in memory, and a file `start` that says
   what the data files looked like. The next start reads the parts of the indexes that somebody asks for. So the first requests wait for the disk a little more often
-  than later ones, and memory grows as the indexes are used.
+  than later ones, and memory grows as the indexes are used. On a disk that is slow to find things, such as a hard disk, the server reads all of the
+  indexes in the background right after the start, which takes seconds. Until then writes and reads there wait longer.
 - **After a crash, a start reads and checks all data**, so it takes longer as the data grows: 0.6 seconds for 3 million documents (0.9 GB, in the system's cache)
   with three extra indexes. It is the same when a data file is not the one it was, as in a copy that did not keep the times of the files (`cp -a` and `rsync -a` do), and on
   a backup. It takes 4.5 seconds when it has to build the indexes. That is so on the first start of another version of KalkiDB, after

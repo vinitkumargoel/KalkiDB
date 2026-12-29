@@ -4,7 +4,9 @@
 //! as quickly with a hundred million documents as with a thousand, and what nobody asks for takes no memory. A piece is checked when it
 //! is read. From then on it is memory like any other: nothing is ever given back to the file.
 //!
-//! Reading one takes a look at a disk, and whoever comes for the same piece meanwhile waits for it.
+//! Reading one takes a look at a disk, and whoever comes for the same piece meanwhile waits for it. An SSD takes a tenth of a
+//! millisecond for that, a disk with an arm a hundred times as long, and writes that go all over a table would crawl for minutes. So on
+//! such a disk everything is read right after the start, in the order of the file: see Db::bring_in().
 use crate::types::bson::{hash_bytes, rd32, rd64};
 use crate::base::fail;
 use crate::base::lock::Mutex;
@@ -13,7 +15,20 @@ use std::fs::File;
 use crate::base::sys::{self, FileExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering::*};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering::*};
+use std::time::Instant;
+
+/// How many pieces came from a file, and for how many of them the disk took long.
+static READS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+/// So many microseconds are long. (The tests take every disk for a slow one.)
+const LONG: u128 = if cfg!(feature = "tiny-segments") { 0 } else { 2000 };
+/// Does it take a disk with an arm to bring pieces? One that is only busy for a moment is none.
+pub fn far() -> bool {
+    let [all, long] = [&READS[0], &READS[1]].map(|n| n.load(Relaxed));
+    long >= 2 && long > all / 4
+}
+/// So much is read at a time, before others may have the disk's arm.
+pub const LOT: u64 = 8 << 20;
 
 /// A file with pieces, for as long as a table still needs one.
 pub struct Pages {
@@ -61,10 +76,34 @@ impl Pages {
     pub fn new(file: File, path: &Path) -> Arc<Pages> {
         Arc::new(Pages { file, path: path.into() })
     }
+    /// Reads what is no piece, and notes how long the disk takes.
+    pub fn head(&self, b: &mut [u8], at: u64) -> std::io::Result<()> {
+        let start = Instant::now();
+        self.file.read_exact_at(b, at)?;
+        READS[0].fetch_add(1, Relaxed);
+        if start.elapsed().as_micros() > LONG {
+            READS[1].fetch_add(1, Relaxed);
+        }
+        Ok(())
+    }
     pub fn read(&self, p: &Piece) -> std::io::Result<Vec<u8>> {
         let mut b = vec![0; p.len as usize];
-        self.file.read_exact_at(&mut b, p.at)?;
+        self.head(&mut b, p.at)?;
         if hash_bytes(p.at, &b) != p.sum { Err(std::io::Error::other("it is damaged")) } else { Ok(b) }
+    }
+    /// Has the system read these pieces into its cache, those that lie side by side in one go. Faults are told when a piece is used.
+    pub fn fetch(&self, all: &[Piece]) {
+        let mut b = vec![0; 1 << 20];
+        let runs = || all.chunk_by(|a, b| a.at + a.len as u64 == b.at).map(|r| (r[0].at, r[r.len() - 1].at + r[r.len() - 1].len as u64));
+        let steps = |(from, to): (u64, u64)| (from..to).step_by(1 << 20).map(move |at| (at, (to - at).min(1 << 20)));
+        runs().flat_map(steps).for_each(|(at, n)| sys::read_soon(&self.file, at, n));
+        for (at, n) in runs().flat_map(steps) {
+            _ = self.file.read_exact_at(&mut b[..n as usize], at);
+        }
+    }
+    /// The system need not keep these any longer.
+    pub fn leave(&self, all: &[Piece]) {
+        all.chunk_by(|a, b| a.at + a.len as u64 == b.at).for_each(|r| sys::drop_cache(&self.file, r[0].at, r.iter().map(|p| p.len as u64).sum()));
     }
     /// Is this still the file of that name, and has nobody else a link to it? Its length, then.
     pub fn own(&self) -> Option<u64> {
@@ -103,6 +142,35 @@ struct Rest {
     states: Box<[AtomicU8]>,
     /// Who reads a piece holds one of these.
     busy: [Mutex<()>; 16],
+}
+/// A table of any kind, for whoever brings all of it.
+pub trait Fetch {
+    /// The pieces from the `from`th on that are not here, up to a LOT of them, and where to go on. None: that was the end.
+    fn away(&self, from: usize) -> Option<(Arc<Pages>, Vec<Piece>, usize)>;
+    /// Brings those of these pieces that are not here. A damaged one stays where it is: it stops the server only if somebody needs it.
+    fn bring_in(&self, which: std::ops::Range<usize>);
+}
+impl<T: Item> Fetch for Table<T> {
+    fn away(&self, from: usize) -> Option<(Arc<Pages>, Vec<Piece>, usize)> {
+        let r = self.rest.as_ref().filter(|r| from < r.pieces.len())?;
+        let (mut all, mut n, mut k) = (vec![], 0, from);
+        while k < r.pieces.len() && n < LOT {
+            if r.states[k].load(Acquire) == AWAY {
+                all.push(r.pieces[k]);
+                n += r.pieces[k].len as u64;
+            }
+            k += 1;
+        }
+        Some((r.from.clone(), all, k))
+    }
+    fn bring_in(&self, which: std::ops::Range<usize>) {
+        let Some(r) = &self.rest else { return };
+        for k in which.start..which.end.min(r.pieces.len()) {
+            if r.states[k].load(Acquire) == AWAY {
+                _ = self.bring(r, k);
+            }
+        }
+    }
 }
 /// A list whose items may still be in a file.
 pub struct Table<T> {
@@ -292,8 +360,8 @@ impl<T: Item> Table<T> {
             ks.iter().map(one).collect()
         };
         let mut all = Vec::with_capacity(count);
-        for first in (0..count).step_by(LOT) {
-            let lot: Vec<To> = (first..count.min(first + LOT)).map(&how).collect();
+        for first in (0..count).step_by(AT_ONCE) {
+            let lot: Vec<To> = (first..count.min(first + AT_ONCE)).map(&how).collect();
             let change: Vec<usize> = lot.iter().enumerate().filter(|(_, h)| matches!(h, To::Pack)).map(|(i, _)| first + i).collect();
             let mut packed = on_all_cores(&change, &pack).into_iter();
             for h in lot {
@@ -311,7 +379,7 @@ impl<T: Item> Table<T> {
     }
 }
 /// So many pieces are packed at a time, as they take memory until they are written.
-const LOT: usize = 512;
+const AT_ONCE: usize = 512;
 /// What `f` makes of the parts of a list, in their order. Nobody else needs the cores while the server stops.
 fn on_all_cores<T: Send>(all: &[usize], f: impl Fn(&[usize]) -> Vec<T> + Sync) -> Vec<T> {
     let threads = if all.len() < 16 { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).min(all.len() / 8) };
@@ -436,6 +504,12 @@ mod tests {
                 want.push(Box::new(x));
             }
             let old = saved(&t, Some(&f));
+            let u: Table<Box<u32>> = Table::open(&old.0, old.1.clone(), 8, want.len()).unwrap();
+            let (file, some, to) = u.away(1).unwrap_or_else(|| (old.0.clone(), vec![], 1));
+            file.fetch(&some);
+            u.bring_in(1..to);
+            assert!(u.away(1).is_none_or(|a| a.1.is_empty()) && u.peek(0).is_none());
+            assert!((8..want.len()).all(|i| u.peek(i) == Some(&want[i])));
             let mut u: Table<Box<u32>> = Table::open(&old.0, old.1, 8, want.len()).unwrap();
             assert_eq!(u.all(), &want);
             let (f, all) = saved(&t, None);
