@@ -19,10 +19,12 @@
 //!
 //! Where the system has no such pages ([sys::OWN_PAGES]), and in a replica set, that is what happens to all of them.
 //!
-//! Segments that may hold patches have the feature PATCHED. Programs that don't know it would show the documents as they were.
+//! Segments that may hold patches have the features PATCHED and RESIZED. Programs that don't know the first would show the documents as
+//! they were. Those that know only that one were never released. They take a patch that changes the size, or one of a replica set, for damage.
 use super::*;
 
 pub(super) const PATCHED: u32 = 2;
+pub(super) const RESIZED: u32 = 4;
 /// Smaller documents are written whole. A page of memory for each would be more than they take on the disk.
 pub const LEAST: usize = if cfg!(feature = "tiny-segments") { 256 } else { 4096 };
 const HEAD: usize = 12;

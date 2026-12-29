@@ -60,7 +60,7 @@ pub mod splice;
 pub use packed::{held, let_go};
 pub use patch::{LEAST, Patched, Tells, over_any};
 pub use splice::Edit;
-use patch::{PATCHED, Patches};
+use patch::{PATCHED, Patches, RESIZED};
 use packed::{PACKED, Packs};
 pub use memory::{Asked, ago, ask, fetch, in_memory, millis, miss, missed, paced};
 use memory::*;
@@ -93,7 +93,7 @@ const FORMAT: u8 = 2;
 /// The features this program knows, one bit each: what only some segments have, and who doesn't know it can't read them. A segment
 /// has a feature's bit from its beginning, and only if it may use it: once the last of them is cleaned away, older programs can read
 /// the data again.
-const FEATURES: u32 = PACKED | PATCHED;
+const FEATURES: u32 = PACKED | PATCHED | RESIZED;
 /// The window grows and shrinks by this much.
 const CHUNK: u64 = if SEG / 128 > sys::PAGE as u64 { SEG / 128 } else { sys::PAGE as u64 };
 /// Disk space new documents do not get, so that deleting and cleaning up still work on a full disk.
@@ -1278,7 +1278,7 @@ impl Log {
         h[16..24].copy_from_slice(&t.pos.to_le_bytes());
         h[24] = t.group as u8;
         h[25] = FORMAT;
-        h[26..30].copy_from_slice(&if t.patching { PATCHED } else { 0 }.to_le_bytes());
+        h[26..30].copy_from_slice(&if t.patching { PATCHED | RESIZED } else { 0 }.to_le_bytes());
         h[30] = self.has_list.load(Relaxed) as u8;
         h[48..56].copy_from_slice(&t.last.ts.to_le_bytes());
         h[56..60].copy_from_slice(&t.last.term.to_le_bytes());

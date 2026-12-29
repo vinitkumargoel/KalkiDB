@@ -17,7 +17,7 @@ R = random.Random(seed)
 root = tempfile.mkdtemp(prefix="small")
 data, shadow = root + "/data", root + "/shadow"
 stats = dict(rounds=0, ops=0, stops=0, kills=0, power=0, repairs=0, patched=0, built=0, fast=0)
-THREADS, KEYS = 4, int(os.environ.get("KEYS", 40))
+THREADS, KEYS, APART = 4, int(os.environ.get("KEYS", 40)), 1_000_000
 running = []
 ends = os.environ.get("ENDS", "none stop stop kill power power").split()
 atexit.register(lambda: [p.kill() for p in running])
@@ -38,7 +38,7 @@ def writer(t, c, model, hist, r, stop):
     """hist: (key, document or None, flushed) in order. The last may be unanswered."""
     try:
         while not stop.is_set():
-            i = t * 1000 + min(r.randrange(KEYS), r.randrange(KEYS)); j = r.random() < .1; cur = model.get(i)
+            i = t * APART + min(r.randrange(KEYS), r.randrange(KEYS)); j = r.random() < .1; cur = model.get(i)
             coll = c.t.get_collection("c", write_concern=WriteConcern(w=1, j=j)); k = r.random()
             if cur is None or k < .04:
                 d = fresh(r, i); hist.append([i, d, False]); coll.replace_one({"_id": i}, d, upsert=True)
@@ -105,7 +105,7 @@ while time.time() < end:
     for t in range(THREADS):
         # what is there must be the state after some number of changes, not before the last one that has to be there
         state, h = dict(before[t]), hists[t]; least = max((n + 1 for n, x in enumerate(h) if x[2]), default=0) if how == "power" else len(h) - (how == "kill")
-        mine = {k: v for k, v in found.items() if k // 1000 == t}; ok = False
+        mine = {k: v for k, v in found.items() if k // APART == t}; ok = False
         wrong = {k for k in {*state, *mine} if state.get(k) != mine.get(k)}
         for n in range(len(h) + 1):
             if n:
