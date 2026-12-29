@@ -219,15 +219,16 @@ const USAGE: &str = "kalkidb: a small, fast database that speaks MongoDB's proto
   --setParameter <name>=<value>  set a parameter, such as cursorTimeoutMillis; getParameter lists them
 
 Backups (docs/backups.md):
-  --backupTo <dir>   keep a copy of the data in this directory, on another disk or machine: every change within seconds, and full
-                     backups. It has to be there. All members of a replica set can have the same one
+  --backupTo <place> keep a copy of the data in another place: every change within seconds, and full backups. A directory on
+                     another disk or machine, which has to be there, or s3://bucket/prefix, with the keys in the environment
+                     (docs/backups.md). All members of a replica set can have the same one
   --backupKey <file> encrypt it with the secret in this file
   --backupEvery <n>  seconds between two looks for changes (default: 10)
   --backupFull <n>   hours between two full backups (default: 24)
   --backupKeep <n>   days in which any moment can be brought back (default: 7)
-  kalkidb backup list --from <dir>      shows what can be brought back
-  kalkidb backup verify --from <dir>    reads all of it to see that nothing is damaged
-  kalkidb restore --from <dir> --dbpath <new dir> [--before <moment>]
+  kalkidb backup list --from <place>    shows what can be brought back
+  kalkidb backup verify --from <place>  reads all of it to see that nothing is damaged
+  kalkidb restore --from <place> --dbpath <new dir> [--before <moment>]
                      makes a data directory with the newest data, or as it was just before a moment
   kalkidb restore --backup <dir> --changes <dir> --before <moment> --dbpath <new dir>
                      makes a new data directory out of a backup and the changes that a later one holds, up to a moment

@@ -1,5 +1,7 @@
 # KalkiDB and MongoDB as a collection grows
 
+> **Fixed after these measurements:** the slowest reads on 2 cores no longer wait 4 ms, and memory after a restart is lower. [Before and after](after-the-fixes.md)
+
 Medians (min to max) of 3 rounds on 29 December 2026. Each server had 2 cores and 4 GB. "About the same" means that the ranges overlap or the medians are within 5%.
 
 **In short:** KalkiDB does more work in a second at every size, except for bulk load at the largest, which is a tie. MongoDB takes less disk and starts faster. With 100 million documents, 29 GB of data on 4 GB of memory:

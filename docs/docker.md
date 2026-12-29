@@ -108,7 +108,7 @@ rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "kalkidb:27017" }] })
   * * * * * docker ps -q -f name=^kalkidb$ -f health=unhealthy | xargs -r docker restart -t 10
   ```
 - **Log:** `docker logs kalkidb`.
-- **Back up all the time:** mount a directory of another disk or machine, which user 65532 may write to, and add `--backupTo /backup` to the command. [How it works and how to restore](backups.md#saving-all-the-time)
+- **Back up all the time:** mount a directory of another disk or machine, which user 65532 may write to, and add `--backupTo /backup` to the command. Or name [a bucket](backups.md#to-s3). [How it works and how to restore](backups.md#saving-all-the-time)
 - **Back up by hand** while it runs. The name has to begin with `backup`:
 
   ```bash

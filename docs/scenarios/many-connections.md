@@ -1,5 +1,7 @@
 # Many connections: KalkiDB against MongoDB
 
+> **Fixed after these measurements:** KalkiDB's slowest reads and updates on 2 cores no longer wait 4 ms, and thousands of connections are served faster. [Before and after](after-the-fixes.md)
+
 Median (min to max) of 3 rounds that took turns on 29 December 2026. 
 
 **In short:** From 1 to 7,500 busy connections, KalkiDB answers 2.2 to 11 times as many requests as MongoDB. An idle connection costs it about 2 KB, and MongoDB about 123 KB.

@@ -17,9 +17,9 @@ use crate::store::{Db, RESTORING as STAGE};
 use crate::sys::{self, DirBuilderExt, OpenOptionsExt};
 use crate::vault::Key;
 use std::fs::{File, TryLockError};
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 use std::time::{Duration, Instant};
 
@@ -253,7 +253,11 @@ fn settle(stage: &Path, to: &Path) -> Res<()> {
         std::fs::rename(&f, to.join(f.file_name().unwrap()))?;
     }
     sys::sync_dir(to)?;
-    std::fs::rename(stage.join("catalog"), to.join("catalog"))?;
+    match std::fs::rename(stage.join("catalog"), to.join("catalog")) {
+        // of a database that nobody has written to
+        Err(e) if e.kind() == ErrorKind::NotFound && !std::fs::read_dir(to)?.flatten().any(|f| f.path().extension().is_some_and(|x| x == "seg")) => {}
+        r => r?,
+    }
     std::fs::remove_dir_all(stage)?;
     sys::sync_dir(to)?;
     Ok(())
@@ -390,6 +394,7 @@ const HANDS: usize = 4;
 /// Makes the data out of the newest full backup before the moment and the changes after it.
 fn fetch(from: &str, line: Option<&str>, key: &Option<Key>, before: Option<Before>, stage: &Path) -> Res<Done> {
     let a = Archive::open(from, key.clone())?.ok_or_else(|| Err { code: 1, msg: format!("{from} holds no backup"), extra: vec![] })?;
+    let a = Arc::new(a);
     let mut lines = a.lines()?;
     if let Some(l) = line {
         lines.retain(|x| x.id == l);
@@ -470,7 +475,7 @@ fn bring_all(a: &Archive, f: &Full, stage: &Path) -> io::Result<()> {
     bad.into_inner().unwrap().map_or(Ok(()), Err)?;
     sys::sync_dir(stage)
 }
-fn go_on(a: &Archive, l: &Line, f: &Full, before: Option<Before>, stage: &Path, mut notes: Vec<String>) -> Res<Done> {
+fn go_on(a: &Arc<Archive>, l: &Line, f: &Full, before: Option<Before>, stage: &Path, mut notes: Vec<String>) -> Res<Done> {
     let logged = f.end.ts > 0;
     let db = Db::open(text(stage)?, logged, None).or_else(|e| at(Path::new(&f.name), e))?;
     let begin = db.log.last();
@@ -480,12 +485,16 @@ fn go_on(a: &Archive, l: &Line, f: &Full, before: Option<Before>, stage: &Path, 
         let (chain, end) = chain(&parts, begin);
         let more = parts.iter().find(|p| p.from.ts > end.ts);
         let mut to = Replay::new(&db, before);
+        let mut ahead = a.ahead(chain.iter().map(|p| p.name.clone()).collect());
         'all: for p in chain {
-            let mut b = vec![];
-            let r = a.vault.get(&p.name).and_then(|mut o| o.read_to_end(&mut b));
-            if let Err(e) = r {
-                return err(1, format!("changes are damaged: {e}. What came before them can be restored with --before {}:{}", p.from.ts >> 32, p.from.ts as u32 + 1));
-            }
+            let r = ahead.next().unwrap();
+            let b = match r {
+                Ok(b) => b,
+                Err(e) if matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::NotFound) => {
+                    return err(1, format!("changes are damaged: {e}. What came before them can be restored with --before {}:{}", p.from.ts >> 32, p.from.ts as u32 + 1));
+                }
+                Err(e) => return at(Path::new(&p.name), e),
+            };
             let recs = get_recs(&b)?;
             // whole groups that are not there yet
             let (mut i, mut from, mut whole) = (0, 0, 0);

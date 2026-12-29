@@ -92,8 +92,8 @@ Rounds of the same server differ by up to a third, those of the web application 
 
 - **Reports wait for short commands.** While four clients read all the time, a report over 500,000 documents takes 0.024 s instead of 0.006, once the fields that it
   reads are in [columns](columns.md). MongoDB's took 0.16 s, and the reads beside it fell from 23,900 to 956 a second. Here they went from 39,600 to 36,000.
-- **One slow query when a column doesn't fit:** a query that groups 8 million different values tries to make a [column](columns.md) once, and takes 5 to 6 times as long as the ones
-  before and after it ([issue 153](https://github.com/vinitkumargoel/kalkidb/issues/153)). `--columnMemory 0` avoids it.
+- **When a column doesn't fit:** a query that groups 8 million different values tried to make a [column](columns.md) once, and that one took 5 to 6 times as long as the others. Since commit
+  `9625c25` it doesn't: four in a row took 8.3 to 9.1 s on 29 December, on another machine than the table's ([issue 153](https://github.com/vinitkumargoel/kalkidb/issues/153)).
 - **Too many indexes:** with about 8.5 million documents, the fifth index besides `_id` was refused with code 146. Reads and writes went on. New documents are refused too once they
   would take the indexes past the limit. MongoDB built all seven that we asked for, and then took about 1,400 inserts a second.
 - **The kill** ended the program and not the machine. A power cut can cost either of them the last 100 ms of writes, or more if the disk can't keep up.
