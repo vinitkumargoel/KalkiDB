@@ -19,6 +19,8 @@ use crate::storage::txn;
 use crate::storage::mvcc::View;
 use crate::types::bson::*;
 use crate::types::collation::{self, Rule};
+use crate::storage::store::Coll;
+use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
 use std::time::{Duration, Instant};
 const BATCH_BYTES: usize = 16 << 20;
@@ -398,64 +400,105 @@ pub(super) fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         n => n as usize,
     };
     let turn = cx.srv.news.turn.load(SeqCst);
-    let (mut cur, bulky) = {
-        let mut all = cx.srv.cursors.lock().unwrap();
-        let Some(c) = all.get(&id) else { return err(CURSOR_NOT_FOUND, format!("cursor id {id} not found")) };
-        if cx.srv.auth && c.owner != cx.sess.users {
-            return err(UNAUTHORIZED, format!("cursor id {id} was not created by the authenticated user"));
-        }
-        if c.ns != format!("{}.{}", cx.db, opt_str(cx.body, "collection").unwrap_or("")) {
-            return err(UNAUTHORIZED, format!("Requested getMore on namespace '{}.{}', but cursor belongs to a different namespace {}", cx.db, opt_str(cx.body, "collection").unwrap_or(""), c.ns));
-        }
-        if cx.srv.auth && !c.needs.iter().all(|(db, n, act)| cx.may(&On::Ns(db, n), act)) {
-            return err(UNAUTHORIZED, format!("not authorized for getMore with cursor id {id}"));
-        }
-        let mine = get(opt_doc(cx.body, "lsid"), b"id").map(|i| i.v);
-        if c.session.as_deref() != mine {
-            let show = |s: &[u8]| hex(&s[5.min(s.len())..]);
-            return match (&c.session, mine) {
-                (None, Some(m)) => err(50736, format!("Cannot run getMore on cursor {id}, which was not created in a session, in session {}", show(m))),
-                (Some(s), None) => err(50737, format!("Cannot run getMore on cursor {id}, which was created in session {}, without an lsid", show(s))),
-                (s, m) => err(50738, format!("Cannot run getMore on cursor {id}, which was created in session {}, in session {}", show(s.as_deref().unwrap_or(&[])), show(m.unwrap_or(&[])))),
-            };
-        }
-        let mine = txn_number(cx.body);
-        if c.txn != mine {
-            return match (c.txn, mine) {
-                (None, m) => err(50739, format!("Cannot run getMore on cursor {id}, which was not created in a transaction, in transaction {}", m.unwrap_or(-1))),
-                (Some(t), None) => err(50740, format!("Cannot run getMore on cursor {id}, which was created in transaction {t}, without a txnNumber")),
-                (Some(t), Some(m)) => err(50741, format!("Cannot run getMore on cursor {id}, which was created in transaction {t}, in transaction {m}")),
-            };
-        }
-        let api = cx.api();
-        if c.api != api {
-            return err(API_MISMATCH_ERROR, format!("API parameter mismatch: getMore used params {}, the cursor-creating command used {}", txn::braced(&api), txn::braced(&c.api)));
-        }
-        if !c.waits && get(cx.body, b"maxTimeMS").is_some_and(|e| e.t != NULL) {
-            return bad("cannot set maxTimeMS on getMore command for a non-awaitData cursor");
-        }
-        let long = c.long(batch);
-        if long {
-            cx.run.heavy()?; // before the cursor moves: a batch cannot start over
-        } else if !cx.run.pooled() && matches!(c.kind, Kind::Find(..)) {
-            // later it would have to wait for the collection however long that takes
-            let ns = c.ns.clone();
-            if let Some(c) = cx.srv.db.any(&ns)? {
-                drop(c.look()?);
-            }
-        }
-        let bulky = long && c.light;
-        (all.remove(&id).unwrap(), bulky)
+    let mut cur = take(cx, id, batch)?;
+    // for a cursor that waits for more, the time limit is how long
+    let wait = get(cx.body, b"maxTimeMS").and_then(|e| e.as_i64()).filter(|n| *n > 0).map(|n| Duration::from_millis(n as u64));
+    resume(cx, id, &mut cur)?;
+    // before it looks, so that nothing is missed that comes meanwhile
+    let stands = match &cur.kind {
+        Kind::Find(c, _) if cur.waits && cur.view.is_none() => c.stands(),
+        _ => None,
     };
+    if router::on() {
+        router::resume(&cur.options, cx.body);
+    }
+    let c = o.begin_el(DOC, b"cursor");
+    let a = o.begin_el(ARRAY, b"nextBatch");
+    let more = cur.fill(cx, batch, wait.map(|w| w.as_millis() as i64), o)?;
+    o.end(a);
+    if let Kind::Agg(a) = &cur.kind {
+        if let Some(t) = a.token() {
+            t.put("postBatchResumeToken", o);
+        }
+        if a.invalidated() && !more {
+            o.bool("invalidated", true);
+        }
+    }
+    o.i64("id", if more { id } else { 0 });
+    o.str("ns", &cur.ns);
+    if let Some(t) = cur.at {
+        o.raw(TS, b"atClusterTime", &t.to_le_bytes());
+    }
+    o.end(c);
+    varies(o);
+    if more { put_back(cx, id, cur, wait, turn, stands) } else { Ok(()) }
+}
+/// Takes a cursor out of the list, for the command that reads on with it.
+fn take(cx: &mut Cx, id: i64, batch: usize) -> Res<Box<Cur>> {
+    let mut all = cx.srv.cursors.lock().unwrap();
+    let Some(c) = all.get(&id) else { return err(CURSOR_NOT_FOUND, format!("cursor id {id} not found")) };
+    is_for(cx, id, c)?;
+    let long = c.long(batch);
+    if long {
+        cx.run.heavy()?; // before the cursor moves: a batch cannot start over
+    } else if !cx.run.pooled() && matches!(c.kind, Kind::Find(..)) {
+        // later it would have to wait for the collection however long that takes
+        let ns = c.ns.clone();
+        if let Some(c) = cx.srv.db.any(&ns)? {
+            drop(c.look()?);
+        }
+    }
+    let bulky = long && c.light;
+    let cur = all.remove(&id).unwrap();
+    drop(all);
     // an application's own threads are as many as it wants
     if bulky && !cfg!(feature = "embed") {
         work::bulky()?;
     }
+    Ok(cur)
+}
+/// Does this getMore come from the user, session, transaction and collection that the cursor belongs to?
+fn is_for(cx: &Cx, id: i64, c: &Cur) -> Res<()> {
+    if cx.srv.auth && c.owner != cx.sess.users {
+        return err(UNAUTHORIZED, format!("cursor id {id} was not created by the authenticated user"));
+    }
+    if c.ns != format!("{}.{}", cx.db, opt_str(cx.body, "collection").unwrap_or("")) {
+        return err(UNAUTHORIZED, format!("Requested getMore on namespace '{}.{}', but cursor belongs to a different namespace {}", cx.db, opt_str(cx.body, "collection").unwrap_or(""), c.ns));
+    }
+    if cx.srv.auth && !c.needs.iter().all(|(db, n, act)| cx.may(&On::Ns(db, n), act)) {
+        return err(UNAUTHORIZED, format!("not authorized for getMore with cursor id {id}"));
+    }
+    let mine = get(opt_doc(cx.body, "lsid"), b"id").map(|i| i.v);
+    if c.session.as_deref() != mine {
+        let show = |s: &[u8]| hex(&s[5.min(s.len())..]);
+        return match (&c.session, mine) {
+            (None, Some(m)) => err(50736, format!("Cannot run getMore on cursor {id}, which was not created in a session, in session {}", show(m))),
+            (Some(s), None) => err(50737, format!("Cannot run getMore on cursor {id}, which was created in session {}, without an lsid", show(s))),
+            (s, m) => err(50738, format!("Cannot run getMore on cursor {id}, which was created in session {}, in session {}", show(s.as_deref().unwrap_or(&[])), show(m.unwrap_or(&[])))),
+        };
+    }
+    let mine = txn_number(cx.body);
+    if c.txn != mine {
+        return match (c.txn, mine) {
+            (None, m) => err(50739, format!("Cannot run getMore on cursor {id}, which was not created in a transaction, in transaction {}", m.unwrap_or(-1))),
+            (Some(t), None) => err(50740, format!("Cannot run getMore on cursor {id}, which was created in transaction {t}, without a txnNumber")),
+            (Some(t), Some(m)) => err(50741, format!("Cannot run getMore on cursor {id}, which was created in transaction {t}, in transaction {m}")),
+        };
+    }
+    let api = cx.api();
+    if c.api != api {
+        return err(API_MISMATCH_ERROR, format!("API parameter mismatch: getMore used params {}, the cursor-creating command used {}", txn::braced(&api), txn::braced(&c.api)));
+    }
+    if !c.waits && get(cx.body, b"maxTimeMS").is_some_and(|e| e.t != NULL) {
+        return bad("cannot set maxTimeMS on getMore command for a non-awaitData cursor");
+    }
+    Ok(())
+}
+/// Sets the clocks, limits and versions that the command had when it opened the cursor.
+fn resume(cx: &mut Cx, id: i64, cur: &mut Cur) -> Res<()> {
     if cx.srv.db.profiling.load(Relaxed) {
         cx.record.cursor = (id, Some(cur.command.clone()).filter(|c| !c.is_empty()));
     }
-    // for a cursor that waits for more, the time limit is how long
-    let wait = get(cx.body, b"maxTimeMS").and_then(|e| e.as_i64()).filter(|n| *n > 0).map(|n| Duration::from_millis(n as u64));
     if cur.waits {
         // with other members that rings those who wait, this command too, and happens after each flush anyway
         cx.srv.repl.iter().filter(|r| !r.several()).for_each(|r| r.commit(cx.srv));
@@ -486,61 +529,36 @@ pub(super) fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cx.run.view = cur.view.clone();
     }
     collation::set(cur.rule);
-    // before it looks, so that nothing is missed that comes meanwhile
-    let stands = match &cur.kind {
-        Kind::Find(c, _) if cur.waits && cur.view.is_none() => c.stands(),
-        _ => None,
+    Ok(())
+}
+/// Keeps the cursor for the next batch. An empty one of a cursor that waits for more makes the command wait.
+fn put_back(cx: &mut Cx, id: i64, mut cur: Box<Cur>, wait: Option<Duration>, turn: u64, stands: Option<(Arc<Coll>, u64)>) -> Res<()> {
+    cur.used = Instant::now();
+    cur.left = cur.left.and(cx.run.deadline).map(|d| d.saturating_duration_since(cur.used));
+    let tells = if let Kind::Agg(a) = &mut cur.kind { a.tells(cx.tally.nret > 0) } else { false };
+    // (the shard of a router's tailable cursor has waited this long already)
+    let waits = cx.tally.nret == 0 && cur.waits && !tells && !matches!(cur.kind, Kind::Far(..));
+    if waits {
+        // it is in use until the command looks again, however soon others are taken for forgotten
+        cur.used = news::look(cx.wait.until.unwrap_or(cur.used + wait.unwrap_or(Duration::from_secs(1))));
+    }
+    let place = match &cur.kind {
+        Kind::Agg(a) => a.watches().map(|(s, seen)| Place::Scope(s.into(), seen)),
+        _ => stands.map(|(c, ver)| Place::Tail(c, ver)),
     };
-    if router::on() {
-        router::resume(&cur.options, cx.body);
+    cx.wait.news = place.filter(|_| waits).map(|p| cx.srv.news.watch(p, turn));
+    {
+        let mut all = cx.srv.cursors.lock().unwrap();
+        // whoever ended it meanwhile did not find it there
+        if cx.run.killed.as_ref().is_some_and(|k| k.load(SeqCst)) {
+            return err(INTERRUPTED, "operation was interrupted");
+        }
+        cur.rest();
+        all.insert(id, cur);
     }
-    let c = o.begin_el(DOC, b"cursor");
-    let a = o.begin_el(ARRAY, b"nextBatch");
-    let more = cur.fill(cx, batch, wait.map(|w| w.as_millis() as i64), o)?;
-    o.end(a);
-    if let Kind::Agg(a) = &cur.kind {
-        if let Some(t) = a.token() {
-            t.put("postBatchResumeToken", o);
-        }
-        if a.invalidated() && !more {
-            o.bool("invalidated", true);
-        }
-    }
-    o.i64("id", if more { id } else { 0 });
-    o.str("ns", &cur.ns);
-    if let Some(t) = cur.at {
-        o.raw(TS, b"atClusterTime", &t.to_le_bytes());
-    }
-    o.end(c);
-    varies(o);
-    if more {
-        cur.used = Instant::now();
-        cur.left = cur.left.and(cx.run.deadline).map(|d| d.saturating_duration_since(cur.used));
-        let tells = if let Kind::Agg(a) = &mut cur.kind { a.tells(cx.tally.nret > 0) } else { false };
-        // (the shard of a router's tailable cursor has waited this long already)
-        let waits = cx.tally.nret == 0 && cur.waits && !tells && !matches!(cur.kind, Kind::Far(..));
-        if waits {
-            // it is in use until the command looks again, however soon others are taken for forgotten
-            cur.used = news::look(cx.wait.until.unwrap_or(cur.used + wait.unwrap_or(Duration::from_secs(1))));
-        }
-        let place = match &cur.kind {
-            Kind::Agg(a) => a.watches().map(|(s, seen)| Place::Scope(s.into(), seen)),
-            _ => stands.map(|(c, ver)| Place::Tail(c, ver)),
-        };
-        cx.wait.news = place.filter(|_| waits).map(|p| cx.srv.news.watch(p, turn));
-        {
-            let mut all = cx.srv.cursors.lock().unwrap();
-            // whoever ended it meanwhile did not find it there
-            if cx.run.killed.as_ref().is_some_and(|k| k.load(SeqCst)) {
-                return err(INTERRUPTED, "operation was interrupted");
-            }
-            cur.rest();
-            all.insert(id, cur);
-        }
-        cx.tally.open = true;
-        if waits && let Some(wait) = cx.later(wait.unwrap_or(Duration::from_secs(1))) {
-            return Err(wait);
-        }
+    cx.tally.open = true;
+    if waits && let Some(wait) = cx.later(wait.unwrap_or(Duration::from_secs(1))) {
+        return Err(wait);
     }
     Ok(())
 }

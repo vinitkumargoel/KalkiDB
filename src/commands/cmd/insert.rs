@@ -9,8 +9,9 @@ use crate::engine::exec::{self, Target, find_any};
 use crate::language::expr;
 use crate::storage::oplog;
 use crate::storage::log::PUT;
-use crate::storage::store::Made;
+use crate::storage::store::{Coll, Made};
 use crate::types::bson::*;
+use std::sync::Arc;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::iter::Peekable;
@@ -123,6 +124,70 @@ pub fn ready<'d>(d: &'d [u8], stamp: bool, buf: &'d mut Vec<u8>) -> Res<&'d [u8]
         }
     }
 }
+/// The collection to insert into, made if there is none. None: every document has been reported, and there is nothing left to do.
+fn place_for<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<Item = (usize, &'d [u8])>>, stamp: bool, ordered: bool, report: &mut impl FnMut(usize, Res<()>) -> Res<()>) -> Res<Option<Arc<Coll>>> {
+    let db = &cx.srv.db;
+    if let Some(c) = find_any(db, &cx.run, ns)? {
+        return Ok(Some(c));
+    }
+    let mut buf = vec![];
+    // documents that nothing could store don't make a collection
+    while let Some(&(i, doc)) = docs.peek() {
+        let Err(e) = ready(doc, stamp, &mut buf).and_then(crate::storage::store::Data::acceptable) else { break };
+        docs.next();
+        report(i, Err(e))?;
+        if ordered || docs.peek().is_none() {
+            return Ok(None);
+        }
+    }
+    let c = match cx.coll_or_new(ns) {
+        Err(e) if e.code == DATABASE_DIFFER_CASE => {
+            for (i, _) in docs.by_ref().take(if ordered { 1 } else { usize::MAX }) {
+                report(i, Err(e.clone()))?;
+            }
+            return Ok(None);
+        }
+        c => c?,
+    };
+    find_any(db, &cx.run, ns)?; // counts for top
+    Ok(Some(c))
+}
+/// Reads the old documents whose _id may be that of a new one, before others would have to wait for that too.
+fn warm(cx: &mut Cx, c: &Coll, left: &VecDeque<(usize, &[u8])>) -> Res<()> {
+    for _ in 0..exec::TRIES {
+        let d = c.look()?;
+        let mut lacks = false;
+        for id in left.iter().take(64).filter_map(|x| get(x.1, b"_id")) {
+            lacks |= d.lacks_id(&cx.srv.db.log, &id, &mut cx.run.cold);
+        }
+        drop(d);
+        if !lacks {
+            break;
+        }
+        cx.run.tick(0)?;
+    }
+    Ok(())
+}
+/// Documents that go into the log as one entry, with what that says of each. An error: they are stored one by one, which then tells
+/// what is wrong with which.
+fn made_ready<'d>(cx: &mut Cx, c: &Coll, left: &VecDeque<(usize, &'d [u8])>, stamp: bool, unchecked: bool) -> Res<Vec<Made<'d>>> {
+    let mut all = Vec::with_capacity(left.len());
+    let mut buf = vec![];
+    for &(i, doc) in left {
+        let x = ready(doc, stamp, &mut buf)?;
+        let own = !std::ptr::eq(x, doc);
+        let doc = match fit(c, x, None, unchecked)? {
+            Cow::Borrowed(_) if !own => Cow::Borrowed(doc),
+            x => Cow::Owned(x.into_owned()),
+        };
+        if cx.held.is_some() {
+            cx.done(i);
+        }
+        oplog::describe(c, None, Some(&doc), false);
+        all.push(oplog::noted(PUT, |flags, extras| Made { doc, flags, extras: extras.to_vec() }));
+    }
+    Ok(all)
+}
 /// How many documents, or how many bytes of them, may be inserted at the same moment. As in MongoDB.
 const TOGETHER: usize = 500;
 const TOGETHER_BYTES: usize = 256 << 10;
@@ -132,31 +197,7 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
     let stamp = !opt_bool(cx.body, "bypassEmptyTsReplacement", false);
     let mut buf = vec![];
     let unchecked = opt_bool(cx.body, "bypassDocumentValidation", false);
-    let mut c = match find_any(db, &cx.run, ns)? {
-        Some(c) => c,
-        None => {
-            // documents that nothing could store don't make a collection
-            while let Some(&(i, doc)) = docs.peek() {
-                let Err(e) = ready(doc, stamp, &mut buf).and_then(crate::storage::store::Data::acceptable) else { break };
-                docs.next();
-                report(i, Err(e))?;
-                if ordered || docs.peek().is_none() {
-                    return Ok(());
-                }
-            }
-            let c = match cx.coll_or_new(ns) {
-                Err(e) if e.code == DATABASE_DIFFER_CASE => {
-                    for (i, _) in docs.by_ref().take(if ordered { 1 } else { usize::MAX }) {
-                        report(i, Err(e.clone()))?;
-                    }
-                    return Ok(());
-                }
-                c => c?,
-            };
-            find_any(db, &cx.run, ns)?; // counts for top
-            c
-        }
-    };
+    let Some(mut c) = place_for(cx, ns, docs, stamp, ordered, report)? else { return Ok(()) };
     let stamp = stamp && !c.series;
     let view = cx.run.view.clone();
     // taken from docs, and to be stored one by one
@@ -188,19 +229,7 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
             fresh = group;
         }
         if cold {
-            // an _id may look like that of an old document, which is read before others would have to wait for that too
-            for _ in 0..exec::TRIES {
-                let d = c.look()?;
-                let mut lacks = false;
-                for id in left.iter().take(64).filter_map(|x| get(x.1, b"_id")) {
-                    lacks |= d.lacks_id(&db.log, &id, &mut cx.run.cold);
-                }
-                drop(d);
-                if !lacks {
-                    break;
-                }
-                cx.run.tick(0)?;
-            }
+            warm(cx, &c, &left)?;
         }
         // (those that go in together are not needed one by one)
         if !(fresh && left.len() > 1)
@@ -218,22 +247,8 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
         let mut wait = false;
         if std::mem::take(&mut fresh) {
             if left.len() > 1 {
-                let mut all: Vec<Made> = Vec::with_capacity(left.len());
-                let fine = left.iter().try_for_each(|&(i, doc)| {
-                    let x = ready(doc, stamp, &mut buf)?;
-                    let own = !std::ptr::eq(x, doc);
-                    let doc = match fit(&c, x, None, unchecked)? {
-                        Cow::Borrowed(_) if !own => Cow::Borrowed(doc),
-                        x => Cow::Owned(x.into_owned()),
-                    };
-                    if cx.held.is_some() {
-                        cx.done(i);
-                    }
-                    oplog::describe(&c, None, Some(&doc), false);
-                    all.push(oplog::noted(PUT, |flags, extras| Made { doc, flags, extras: extras.to_vec() }));
-                    Ok::<_, Err>(())
-                });
-                if fine.is_ok()
+                let all = made_ready(cx, &c, &left, stamp, unchecked);
+                if let Ok(all) = all
                     && let Some(ts) = d.insert_together(&db.log, &c, &all)
                 {
                     drop(d);

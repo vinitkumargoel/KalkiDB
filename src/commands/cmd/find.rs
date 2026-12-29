@@ -15,7 +15,9 @@ use crate::pipeline::agg::{self, Agg, Env};
 use crate::sharding::shard;
 use crate::types::show;
 use crate::types::bson::*;
+use crate::storage::store::Coll;
 use std::collections::HashMap;
+use std::sync::Arc;
 /// Checks what the types of find's options do not say.
 fn find_options(b: &[u8]) -> Res<()> {
     if get(b, b"writeConcern").is_some_and(|e| e.t == DOC) {
@@ -140,65 +142,13 @@ pub(super) fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         query::unordered(cx.filter(get(b, b"filter").filter(|f| !f.is_nullish()))?)?;
     }
     if series || coll.as_ref().is_some_and(|c| c.is_view()) || oplog || coll.is_none() && users::system(cx, cx.arg.as_str().unwrap())?.is_some() {
-        for k in ["min", "max", "returnKey", "showRecordId"] {
-            if get(b, k.as_bytes()).is_some_and(|e| if e.t == DOC { !is_empty(e.v) } else { e.truthy() }) {
-                return err(INVALID_PIPELINE_OPERATOR, format!("Option {k} not supported in aggregation."));
-            }
-        }
-        if opt_bool(b, "tailable", false) && !oplog {
-            return err(INVALID_PIPELINE_OPERATOR, "Tailable cursors are not supported in aggregation.");
-        }
+        only_simple(b, oplog)?;
     }
     if !series && (coll.as_ref().is_some_and(|c| c.is_view()) || oplog || coll.is_none() && users::system(cx, cx.arg.as_str().unwrap())?.is_some()) {
-        let p = users::stages(b)?;
-        let mut all = vec![];
-        let d = all.begin();
-        all.str("aggregate", cx.arg.as_str().unwrap());
-        all.raw(ARRAY, b"pipeline", &p.b);
-        for k in ["collation", "hint", "let", "tailable"] {
-            if let Some(e) = get(b, k.as_bytes()) {
-                all.el(&e);
-            }
-        }
-        if let Some(s) = get(b, b"sort").filter(|s| s.t == DOC && get(s.v, b"$natural").is_some()) {
-            all.doc("hint", s.v);
-        }
-        all.end(d);
-        let (a, ns) = open_agg(cx, &all)?;
-        return open_cursor(cx, Kind::Agg(Box::new(a)), ns, opt_int(b, "batchSize", 101).max(0) as usize, opt_bool(b, "singleBatch", false), false, o);
+        return find_in_view(cx, o);
     }
     if let Some(id) = plain_id(b).filter(|_| !opt_doc(b, "projection").windows(5).any(|w| w == b"$meta")).filter(|_| cx.run.view.is_none() && !shard::narrowed() && !coll.as_ref().is_some_and(|c| c.series)) {
-        let proj = match get(b, b"projection") {
-            Some(p) if p.t == DOC && !is_empty(p.v) => Some(expr::folding("", || Proj::parse(p.v, true))?),
-            _ => None,
-        };
-        let c = o.begin_el(DOC, b"cursor");
-        let a = o.begin_el(ARRAY, b"firstBatch");
-        cx.run.plan.push_str("IDHACK");
-        if let Some(coll) = coll {
-            let mut d = coll.look()?;
-            let mut tries = 0;
-            while tries < exec::TRIES && d.lacks_id(&srv.db.log, &id, &mut cx.run.cold) {
-                drop(d);
-                cx.run.tick(0)?;
-                d = coll.look()?;
-                tries += 1;
-            }
-            if let Some(rid) = d.find_id(&srv.db.log, &id) {
-                cx.run.keys = 1;
-                o.raw(DOC, b"0", &[]);
-                let doc = d.doc(&srv.db.log, rid).unwrap();
-                crate::base::spare::room(o, doc.len() + 64);
-                exec::emit(doc, &proj, &M::True, o).map_err(|e| e.during("find", &ns))?;
-                cx.run.docs = 1;
-                cx.tally.nret = 1;
-            }
-        }
-        o.end(a);
-        o.i64("id", 0);
-        o.str("ns", &ns);
-        o.end(c);
-        return Ok(());
+        return find_by_id(cx, &id, coll, &ns, o);
     }
     let (mut q, proj) = find_query(cx, b)?;
     q.asks |= told(b);
@@ -211,18 +161,7 @@ pub(super) fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(INVALID_PIPELINE_OPERATOR, "Tailable cursors are not supported in aggregation.");
     }
     if tail {
-        if single {
-            return bad("cannot use tailable option with the 'singleBatch' option");
-        }
-        if !q.sort.is_empty() && (q.sort[0].0.s != "$natural" || q.sort[0].1) {
-            return bad("cannot use tailable option with a sort other than {$natural: 1}");
-        }
-        if q.filter.has_text() {
-            return bad("text and tailable cursor not allowed in same query");
-        }
-        if q.filter.near().is_some() {
-            return bad("Tailable cursors and geo $near cannot be used together");
-        }
+        can_follow(&q, single)?;
         q.hint = Some(doc(|o| o.doc("", &doc(|o| o.i32("$natural", 1)))));
     }
     let batch = opt_int(b, "batchSize", 101);
@@ -240,6 +179,89 @@ pub(super) fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cu.follow()?;
     }
     open_cursor(cx, Kind::Find(Box::new(cu), proj), ns, batch as usize, single, light, o)
+}
+/// Refuses what no aggregation can do, for a find that becomes one.
+fn only_simple(b: &[u8], oplog: bool) -> Res<()> {
+    for k in ["min", "max", "returnKey", "showRecordId"] {
+        if get(b, k.as_bytes()).is_some_and(|e| if e.t == DOC { !is_empty(e.v) } else { e.truthy() }) {
+            return err(INVALID_PIPELINE_OPERATOR, format!("Option {k} not supported in aggregation."));
+        }
+    }
+    if opt_bool(b, "tailable", false) && !oplog {
+        return err(INVALID_PIPELINE_OPERATOR, "Tailable cursors are not supported in aggregation.");
+    }
+    Ok(())
+}
+/// Finds in a view or a system collection, which is an aggregation of what those read.
+fn find_in_view(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let b = cx.body;
+    let p = users::stages(b)?;
+    let mut all = vec![];
+    let d = all.begin();
+    all.str("aggregate", cx.arg.as_str().unwrap());
+    all.raw(ARRAY, b"pipeline", &p.b);
+    for k in ["collation", "hint", "let", "tailable"] {
+        if let Some(e) = get(b, k.as_bytes()) {
+            all.el(&e);
+        }
+    }
+    if let Some(s) = get(b, b"sort").filter(|s| s.t == DOC && get(s.v, b"$natural").is_some()) {
+        all.doc("hint", s.v);
+    }
+    all.end(d);
+    let (a, ns) = open_agg(cx, &all)?;
+    open_cursor(cx, Kind::Agg(Box::new(a)), ns, opt_int(b, "batchSize", 101).max(0) as usize, opt_bool(b, "singleBatch", false), false, o)
+}
+/// The short way to one document.
+fn find_by_id(cx: &mut Cx, id: &El, coll: Option<Arc<Coll>>, ns: &str, o: &mut Vec<u8>) -> Res<()> {
+    let log = &cx.srv.db.log;
+    let proj = match get(cx.body, b"projection") {
+        Some(p) if p.t == DOC && !is_empty(p.v) => Some(expr::folding("", || Proj::parse(p.v, true))?),
+        _ => None,
+    };
+    let c = o.begin_el(DOC, b"cursor");
+    let a = o.begin_el(ARRAY, b"firstBatch");
+    cx.run.plan.push_str("IDHACK");
+    if let Some(coll) = coll {
+        let mut d = coll.look()?;
+        let mut tries = 0;
+        while tries < exec::TRIES && d.lacks_id(log, id, &mut cx.run.cold) {
+            drop(d);
+            cx.run.tick(0)?;
+            d = coll.look()?;
+            tries += 1;
+        }
+        if let Some(rid) = d.find_id(log, id) {
+            cx.run.keys = 1;
+            o.raw(DOC, b"0", &[]);
+            let doc = d.doc(log, rid).unwrap();
+            crate::base::spare::room(o, doc.len() + 64);
+            exec::emit(doc, &proj, &M::True, o).map_err(|e| e.during("find", ns))?;
+            cx.run.docs = 1;
+            cx.tally.nret = 1;
+        }
+    }
+    o.end(a);
+    o.i64("id", 0);
+    o.str("ns", ns);
+    o.end(c);
+    Ok(())
+}
+/// Can a tailable cursor wait for more of this?
+fn can_follow(q: &Query, single: bool) -> Res<()> {
+    if single {
+        return bad("cannot use tailable option with the 'singleBatch' option");
+    }
+    if !q.sort.is_empty() && (q.sort[0].0.s != "$natural" || q.sort[0].1) {
+        return bad("cannot use tailable option with a sort other than {$natural: 1}");
+    }
+    if q.filter.has_text() {
+        return bad("text and tailable cursor not allowed in same query");
+    }
+    if q.filter.near().is_some() {
+        return bad("Tailable cursors and geo $near cannot be used together");
+    }
+    Ok(())
 }
 /// Gives f the documents of a view that match, until it says stop.
 pub(super) fn through(cx: &mut Cx, m: M, f: &mut dyn FnMut(&[u8]) -> Res<bool>) -> Res<()> {

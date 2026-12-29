@@ -31,18 +31,7 @@ pub(super) fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let u = modification(cx, b)?;
     let (remove, new, up) = (u.is_none(), opt_bool(b, "new", false), opt_bool(b, "upsert", false));
     may_modify(cx)?;
-    let read = || match get(b, b"fields") {
-        Some(p) if p.t == DOC && !is_empty(p.v) => expr::folding("", || Proj::parse(p.v, true)).map(Some),
-        _ => Ok(None),
-    };
-    // unlike find, it leaves out a text score that there is none of
-    let (proj, asked) = meta::knowing(meta::TEXT | meta::SCORE | meta::SORT | meta::GEO, || meta::asking(read))?;
-    if asked & meta::SORT != 0 {
-        return bad("Cannot use a $meta sortKey projection in findAndModify commands.");
-    }
-    if new && proj.as_ref().is_some_and(|p| p.first) {
-        return bad("cannot use a positional projection and return the new document");
-    }
+    let (proj, asked) = shows(b, new)?;
     if up {
         no_expr(get(b, b"query"))?;
     }
@@ -127,26 +116,47 @@ pub(super) fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             }
             cx.tally.did[0] = 1;
         }
-        let l = o.begin_el(DOC, b"lastErrorObject");
-        o.i32("n", made.is_some() as i32);
-        if !remove {
-            o.bool("updatedExisting", false);
-        }
-        if let Some(d) = &made {
-            let id = get(d, b"_id").unwrap();
-            o.raw(id.t, b"upserted", id.v);
-        }
-        o.end(l);
-        match &made {
-            Some(d) if new => {
-                o.raw(DOC, b"value", &[]);
-                exec::emit(d, &proj, &M::True, o)?;
-            }
-            _ => o.raw(NULL, b"value", &[]),
-        }
+        put_not_found(made.as_deref(), remove, new.then_some(&proj), o)?;
         cx.did(0);
         return Ok(());
     }
+}
+/// What the answer shows of the document, and what that asks `$meta` for.
+fn shows(b: &[u8], new: bool) -> Res<(Option<Proj>, u8)> {
+    let read = || match get(b, b"fields") {
+        Some(p) if p.t == DOC && !is_empty(p.v) => expr::folding("", || Proj::parse(p.v, true)).map(Some),
+        _ => Ok(None),
+    };
+    // unlike find, it leaves out a text score that there is none of
+    let (proj, asked) = meta::knowing(meta::TEXT | meta::SCORE | meta::SORT | meta::GEO, || meta::asking(read))?;
+    if asked & meta::SORT != 0 {
+        return bad("Cannot use a $meta sortKey projection in findAndModify commands.");
+    }
+    if new && proj.as_ref().is_some_and(|p| p.first) {
+        return bad("cannot use a positional projection and return the new document");
+    }
+    Ok((proj, asked))
+}
+/// The answer when no document matched. `made`: the one that was inserted instead, `proj`: how to show it, if that is asked for.
+fn put_not_found(made: Option<&[u8]>, remove: bool, proj: Option<&Option<Proj>>, o: &mut Vec<u8>) -> Res<()> {
+    let l = o.begin_el(DOC, b"lastErrorObject");
+    o.i32("n", made.is_some() as i32);
+    if !remove {
+        o.bool("updatedExisting", false);
+    }
+    if let Some(d) = made {
+        let id = get(d, b"_id").unwrap();
+        o.raw(id.t, b"upserted", id.v);
+    }
+    o.end(l);
+    match made.zip(proj) {
+        Some((d, proj)) => {
+            o.raw(DOC, b"value", &[]);
+            exec::emit(d, proj, &M::True, o)?;
+        }
+        None => o.raw(NULL, b"value", &[]),
+    }
+    Ok(())
 }
 /// Answers a findAndModify that has been carried out before.
 fn modified_before(cx: &mut Cx, was: txn::Done, may_insert: bool, new: bool, o: &mut Vec<u8>) -> Res<()> {

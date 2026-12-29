@@ -273,109 +273,11 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             return Ok(Wrote { n: 1, modified: 1, made: None });
         }
     }
+    // is it a pipeline, and has it arrayFilters?
     let mut kind = (false, false);
     let r = loop {
         let before = cx.run.changes;
-        let mut one = || -> Res<Wrote> {
-            let coll = find_coll(&cx.srv.db, &cx.run, ns)?;
-            collate(at.name, s, coll.as_deref())?;
-            let by = ("update", opt_bool(cx.body, "bypassDocumentValidation", false));
-            let mut vars = cx.vars(cx.body)?;
-            let constants = get(s, at.c).filter(|c| c.t != NULL);
-            if constants.is_some() && get(s, at.u).is_some_and(|u| u.t != ARRAY) {
-                return err(51198, "Constant values may only be specified for pipeline updates");
-            }
-            let mut filter = match constants {
-                None => cx.filter(get(s, at.q))?,
-                Some(c) => {
-                    // they win over the command's variables of the same name
-                    let own = c.items().map(|e| Ok((key_str(e.key)?.to_string(), V::new(e.t, e.v)))).collect::<Res<Vec<_>>>()?;
-                    vars.retain(|v| own.iter().all(|o| o.0 != v.0));
-                    vars.extend(own);
-                    expr::set_known(&vars);
-                    cx.filter_with(get(s, at.q), Some(&vars))?
-                }
-            };
-            if !vars.is_empty() {
-                filter.bind(&vars);
-            }
-            let Some(u) = get(s, at.u) else { return err(IDL_FAILED_TO_PARSE, format!("BSON field '{}.{}' is missing but a required field", at.name, String::from_utf8_lossy(at.u))) };
-            let own: Vec<_> = get(s, at.c).iter().flat_map(|c| c.items()).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect();
-            let mut u = expr::giving(own.iter().map(|n| &n[..]), || Update::parse(&u, get(s, b"arrayFilters")))?;
-            kind = (matches!(u, Update::Pipe(_)), get(s, b"arrayFilters").is_some());
-            if let Update::Replace(_, stamp) = &mut u {
-                *stamp = !opt_bool(cx.body, "bypassEmptyTsReplacement", false);
-            }
-            u.bind(&vars);
-            let many = opt_bool(s, "multi", false);
-            shard::many(many);
-            let up = opt_bool(s, "upsert", false);
-            let supplied = supplied(cx, s, at.c)?;
-            if let Some(c) = coll.filter(|c| c.series) {
-                series(&c, "update", &filter, get(s, at.u).as_ref(), many, up)?;
-            }
-            if many && matches!(u, Update::Replace(..)) {
-                return err(PARSE, "multi update is not supported for replacement-style update");
-            }
-            if up {
-                no_expr(get(s, at.q))?;
-            }
-            let (sort, asks) = meta::knowing(meta::of_filter(&filter), || meta::asking(|| sort(s, "sort")))?;
-            natural(&sort, s)?;
-            let q = Query { filter, hint: hint(s)?, sort, asks, ..Default::default() };
-            if many && !q.sort.is_empty() {
-                return err(PARSE, "Cannot specify sort with multi=true");
-            }
-            if cx.srv.db.log.replicated() {
-                oplog::by(Some(&u));
-            }
-            loop {
-                let (mut hits, mut modified) = (0, 0);
-                let coll = find_coll(&cx.srv.db, &cx.run, ns)?;
-                absent(&q.filter, coll.as_ref(), ns)?;
-                if let Some(c) = coll {
-                    let db = &cx.srv.db;
-                    if many {
-                        let q2 = Query { filter: q.filter.clone(), hint: q.hint.clone(), ..Default::default() };
-                        let mut changed = 0;
-                        // these may take long for each document
-                        let few = if matches!(u, Update::Pipe(_)) || get(s, at.u).is_some_and(|u| u.v.len() > 4096) { 1 } else { exec::FEW };
-                        exec::change_many(db, &c, q2, &mut cx.run, few, &mut |d, rid, old| {
-                            if let Some(did) = d.tweak(rid, old, &u).map_err(|e| refused(e, by.0))? {
-                                changed += did as i64;
-                                hits += 1;
-                                return Ok(());
-                            }
-                            let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
-                            changed += (put(d, rid, old, &new, (wrote, u.replaces(old)), by)? | wrote) as i64;
-                            hits += 1;
-                            Ok(())
-                        })
-                        .map_err(|e| refused(e, by.0))?;
-                        modified = changed;
-                    } else if let Some(x) = exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| {
-                        if let Some(did) = d.tweak(rid, old, &u).map_err(|e| refused(e, by.0))? {
-                            return Ok(did);
-                        }
-                        let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
-                        Ok(put(d, rid, old, &new, (wrote, u.replaces(old)), by)? | wrote)
-                    })
-                    .map_err(|e| refused(e, by.0))?
-                    {
-                        hits = 1;
-                        modified = x as i64;
-                    }
-                }
-                if hits > 0 || !up {
-                    return Ok(Wrote { n: hits, modified, made: None });
-                }
-                if let Some(new) = upsert(cx, ns, supplied.as_ref().unwrap_or(&u), &q)? {
-                    let id = get(&new, b"_id").unwrap();
-                    return Ok(Wrote { n: 1, modified: 0, made: Some(V::new(id.t, id.v)) });
-                }
-            }
-        };
-        match one() {
+        match Change::read(cx, ns, s, at, &mut kind).and_then(|c| c.carry_out(cx, ns)) {
             Err(e) if e.code == MOVED && cx.run.changes == before => {} // look the collection up again
             Err(e) if e.code == MOVED => break err(QUERY_PLAN_KILLED, "query plan killed :: collection dropped"),
             r => break r,
@@ -386,6 +288,125 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
     }
     cx.did(i);
     r
+}
+/// A statement of an update, ready to be carried out.
+struct Change {
+    q: Query,
+    u: Update,
+    /// The document that an upsert is to insert, where the client's driver has made it.
+    supplied: Option<Update>,
+    many: bool,
+    upsert: bool,
+    /// May the update of a single document take long?
+    slow: bool,
+    unchecked: bool,
+}
+impl Change {
+    /// `kind` is told what is known of it even if it is refused later on.
+    fn read(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, kind: &mut (bool, bool)) -> Res<Change> {
+        let coll = find_coll(&cx.srv.db, &cx.run, ns)?;
+        collate(at.name, s, coll.as_deref())?;
+        let mut vars = cx.vars(cx.body)?;
+        let constants = get(s, at.c).filter(|c| c.t != NULL);
+        if constants.is_some() && get(s, at.u).is_some_and(|u| u.t != ARRAY) {
+            return err(51198, "Constant values may only be specified for pipeline updates");
+        }
+        let mut filter = match constants {
+            None => cx.filter(get(s, at.q))?,
+            Some(c) => {
+                // they win over the command's variables of the same name
+                let own = c.items().map(|e| Ok((key_str(e.key)?.to_string(), V::new(e.t, e.v)))).collect::<Res<Vec<_>>>()?;
+                vars.retain(|v| own.iter().all(|o| o.0 != v.0));
+                vars.extend(own);
+                expr::set_known(&vars);
+                cx.filter_with(get(s, at.q), Some(&vars))?
+            }
+        };
+        if !vars.is_empty() {
+            filter.bind(&vars);
+        }
+        let Some(u) = get(s, at.u) else { return err(IDL_FAILED_TO_PARSE, format!("BSON field '{}.{}' is missing but a required field", at.name, String::from_utf8_lossy(at.u))) };
+        let own: Vec<_> = get(s, at.c).iter().flat_map(|c| c.items()).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect();
+        let mut u = expr::giving(own.iter().map(|n| &n[..]), || Update::parse(&u, get(s, b"arrayFilters")))?;
+        *kind = (matches!(u, Update::Pipe(_)), get(s, b"arrayFilters").is_some());
+        if let Update::Replace(_, stamp) = &mut u {
+            *stamp = !opt_bool(cx.body, "bypassEmptyTsReplacement", false);
+        }
+        u.bind(&vars);
+        let many = opt_bool(s, "multi", false);
+        shard::many(many);
+        let up = opt_bool(s, "upsert", false);
+        let supplied = supplied(cx, s, at.c)?;
+        if let Some(c) = coll.filter(|c| c.series) {
+            series(&c, "update", &filter, get(s, at.u).as_ref(), many, up)?;
+        }
+        if many && matches!(u, Update::Replace(..)) {
+            return err(PARSE, "multi update is not supported for replacement-style update");
+        }
+        if up {
+            no_expr(get(s, at.q))?;
+        }
+        let (sort, asks) = meta::knowing(meta::of_filter(&filter), || meta::asking(|| sort(s, "sort")))?;
+        natural(&sort, s)?;
+        let q = Query { filter, hint: hint(s)?, sort, asks, ..Default::default() };
+        if many && !q.sort.is_empty() {
+            return err(PARSE, "Cannot specify sort with multi=true");
+        }
+        if cx.srv.db.log.replicated() {
+            oplog::by(Some(&u));
+        }
+        let slow = kind.0 || get(s, at.u).is_some_and(|u| u.v.len() > 4096);
+        Ok(Change { q, u, supplied, many, upsert: up, slow, unchecked: opt_bool(cx.body, "bypassDocumentValidation", false) })
+    }
+    fn carry_out(&self, cx: &mut Cx, ns: &str) -> Res<Wrote> {
+        let (q, u) = (&self.q, &self.u);
+        let by = ("update", self.unchecked);
+        loop {
+            let (mut hits, mut modified) = (0, 0);
+            let coll = find_coll(&cx.srv.db, &cx.run, ns)?;
+            absent(&q.filter, coll.as_ref(), ns)?;
+            if let Some(c) = coll {
+                let db = &cx.srv.db;
+                if self.many {
+                    let q2 = Query { filter: q.filter.clone(), hint: q.hint.clone(), ..Default::default() };
+                    let mut changed = 0;
+                    // these may take long for each document
+                    let few = if self.slow { 1 } else { exec::FEW };
+                    exec::change_many(db, &c, q2, &mut cx.run, few, &mut |d, rid, old| {
+                        if let Some(did) = d.tweak(rid, old, u).map_err(|e| refused(e, by.0))? {
+                            changed += did as i64;
+                            hits += 1;
+                            return Ok(());
+                        }
+                        let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
+                        changed += (put(d, rid, old, &new, (wrote, u.replaces(old)), by)? | wrote) as i64;
+                        hits += 1;
+                        Ok(())
+                    })
+                    .map_err(|e| refused(e, by.0))?;
+                    modified = changed;
+                } else if let Some(x) = exec::change_one(db, &c, q, &mut cx.run, &mut |d, rid, old| {
+                    if let Some(did) = d.tweak(rid, old, u).map_err(|e| refused(e, by.0))? {
+                        return Ok(did);
+                    }
+                    let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
+                    Ok(put(d, rid, old, &new, (wrote, u.replaces(old)), by)? | wrote)
+                })
+                .map_err(|e| refused(e, by.0))?
+                {
+                    hits = 1;
+                    modified = x as i64;
+                }
+            }
+            if hits > 0 || !self.upsert {
+                return Ok(Wrote { n: hits, modified, made: None });
+            }
+            if let Some(new) = upsert(cx, ns, self.supplied.as_ref().unwrap_or(u), q)? {
+                let id = get(&new, b"_id").unwrap();
+                return Ok(Wrote { n: 1, modified: 0, made: Some(V::new(id.t, id.v)) });
+            }
+        }
+    }
 }
 /// Has it got nowhere yet, and will run again on a thread of the pool? Then nothing of it may be counted or listed here.
 pub fn starts_over<T>(r: &Res<T>) -> bool {
