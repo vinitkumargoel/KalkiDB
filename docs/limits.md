@@ -113,4 +113,4 @@ What a 4-core machine with 16 GB does when far more is asked of it than it can d
   tries the first for about as long as the second would take, and then changes over; `explain` tries it too. `$planCacheStats` lists the queries that several indexes could
   serve, with the plan each gets now. `$queryStats` counts a sample of one query in a hundred, up to the first batch of each.
 - **Won't be added:** FIPS mode, version 1 certificates, `tlsCertificateSelector`, and the parts of `serverStatus` that describe
-  MongoDB's own storage engine and locks. The log goes to standard error, so there is no log rotation.
+  MongoDB's own storage engine and locks. What is logged is [not the same](logs.md).

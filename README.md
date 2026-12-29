@@ -168,6 +168,7 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 - [AI agents over MCP](docs/mcp.md): Claude Code, Codex and Cursor, what they may see, and changes that wait for your approval
 - [Over HTTP](docs/http.md): Cloudflare Workers, a domain through a Cloudflare Tunnel, and keys for programs
 - [Why was it slow?](docs/slow.md): slow operations, what they waited for, and the server's own work
+- [The log](docs/logs.md): errors, crashes and slow queries, and how to send those of a time frame to someone
 - [Compatibility](docs/compatibility.md): what works, feature by feature
 - [Storing more on a small disk](docs/compression.md): what compression saves, and what to do with pictures
 - [Benchmarks](docs/benchmarks.md): every number, and how to repeat them

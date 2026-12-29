@@ -51,6 +51,7 @@ mod dec;
 mod dec_math;
 mod crew;
 mod densify;
+mod diary;
 mod digest;
 mod distinct;
 mod each;
@@ -199,6 +200,7 @@ use std::sync::atomic::{AtomicBool, Ordering::*};
 const USAGE: &str = "kalkidb: a small, fast database that speaks MongoDB's protocol
 
   kalkidb shell [<address>]     type commands to a server, as in mongosh (docs/shell.md); kalkidb shell --help says more
+  kalkidb logs                  put the log of a time frame into one file, to send it to someone (docs/logs.md)
   kalkidb help                  the operations on a running server, such as find and insert, for AI agents and scripts (docs/cli.md)
 
 The server:
@@ -226,6 +228,10 @@ The server:
   --networkMessageCompressors <names>  how messages may be compressed for clients that ask for it (default: snappy,zstd,zlib), or disabled
   --repairTo <dir>   save what can be read of a damaged database in --dbpath to this new directory, say what could not be saved,
                      and end. The damaged one is not changed
+  --logDir <dir>     where the log files go (default: logs in --dbpath; a router has none without this), or off. They hold errors, crashes and
+                     slow operations, but no values of documents (docs/logs.md)
+  --logSize <n>      megabytes that they may take together before the oldest are deleted (default: 200, less on a small disk)
+  --slowms <n>       milliseconds from which on an operation is noted as slow (default: 100)
   --setParameter <name>=<value>  set a parameter, such as cursorTimeoutMillis; getParameter lists them
 
 Backups (docs/backups.md):
@@ -306,6 +312,13 @@ pub fn stopped() -> bool {
     STOP.load(Relaxed)
 }
 fn fail(m: impl std::fmt::Display) -> ! {
+    let m = m.to_string();
+    if diary::on() {
+        diary::gave_up(&m);
+    } else {
+        diary::tool(std::env::args().nth(1).as_deref().filter(|a| !a.starts_with('-')).unwrap_or("server"), &m);
+    }
+    diary::never();
     eprintln!("kalkidb: {m}");
     std::process::exit(1)
 }
@@ -405,6 +418,9 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("backup") {
         return archive::command(std::env::args().skip(2));
     }
+    if std::env::args().nth(1).as_deref() == Some("logs") {
+        return diary::export::command(std::env::args().skip(2));
+    }
     #[cfg(not(feature = "embed"))]
     if std::env::args().nth(1).as_deref() == Some("shell") {
         return shell::command(std::env::args().skip(2));
@@ -425,6 +441,7 @@ fn main() {
     let mut fixed = None;
     let (mut role, mut config) = (mesh::Part::None, None);
     let (mut save, mut secret) = (None, None);
+    let (mut logs, mut most, mut slow) = (None, None, 100);
     let mut plan = archive::Plan { to: String::new(), key: None, every: 10, full: 24.0, keep: 7.0 };
     let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get()).max(LOOPS);
     let mut seen = std::collections::HashSet::new();
@@ -465,6 +482,9 @@ fn main() {
                 let least = unread::LEAST_MB;
                 unread::allow(val().parse::<usize>().ok().filter(|n| (least..1 << 30).contains(n)).unwrap_or_else(|| fail(format!("--replyMemory needs a number of megabytes from {least}"))) << 20)
             }
+            "--logDir" => logs = Some(val()),
+            "--logSize" => most = Some(val().parse::<u64>().ok().filter(|n| (10..1 << 20).contains(n)).unwrap_or_else(|| fail("--logSize needs a number of megabytes from 10"))),
+            "--slowms" => slow = val().parse::<i64>().ok().filter(|n| (0..=3_600_000).contains(n)).unwrap_or_else(|| fail("--slowms needs a number of milliseconds up to 3600000")),
             "--dashboard" => dash = Some(val()),
             "--mcp" => door = Some(val()),
             "--http" => http = Some(val()),
@@ -538,12 +558,26 @@ fn main() {
         own_dir = Some(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
     }
+    if logs.as_deref() != Some("off") && (logs.is_some() || role != mesh::Part::Router) {
+        diary::expect();
+    }
     sys::set_up_memory();
     let files = handlers();
     mesh::be(role);
     let parsed = parsed(&dir, port, &bind, auth, &tls);
     server::say('I', "CONTROL", &format!("starting: process {}, data in {dir}, {threads} threads, {} MB of memory", std::process::id(), work::machine() >> 20));
     server::say('I', "CONTROL", &format!("options: {}", expr::json(&bson::El { t: bson::DOC, key: b"", v: &parsed })));
+    let there = std::fs::read_dir(&dir).map(|d| d.flatten().any(|f| f.file_name() == "catalog" || f.path().extension().is_some_and(|x| x == "seg")));
+    if diary::on() {
+        let to = logs.map_or_else(|| std::path::Path::new(&dir).join(diary::DIR), Into::into);
+        match diary::start(&to, most, &parsed) {
+            Ok(mb) => server::say('I', "CONTROL", &format!("log files: {}, up to {mb} MB. kalkidb logs --help says how to send a time frame of them", to.display())),
+            Err(e) => {
+                diary::never();
+                server::say('W', "CONTROL", &format!("there will be no log files: {}: {e}", to.display()));
+            }
+        }
+    }
     let tls = tls::Tls::new(tls).unwrap_or_else(|e| fail(e));
     let start = std::time::Instant::now();
     let bad = |e: std::io::Error| -> ! { fail(format!("{dir}: {e}")) };
@@ -551,7 +585,6 @@ fn main() {
         Some((r, cut)) => (Some(Arc::new(r)), cut),
         None => (None, None),
     };
-    let there = std::fs::read_dir(&dir).map(|d| d.flatten().any(|f| f.file_name() == "catalog" || f.path().extension().is_some_and(|x| x == "seg")));
     let what = match there {
         Ok(true) => None,
         Ok(false) => Some("holds no data"),
@@ -562,6 +595,7 @@ fn main() {
         server::say('W', "STORAGE", &format!("{dir} {what}: starting without any. If there should be some, look for the folder or the disk it is on"));
     }
     let db = store::Db::open(&dir, repl.is_some(), cut).unwrap_or_else(|e| bad(e));
+    diary::opened();
     if cut.is_some() {
         repl.as_ref().unwrap().was_cut().unwrap_or_else(|e| bad(e));
     }
@@ -601,7 +635,7 @@ fn main() {
         if auth { "" } else { ", no sign-in required" }
     );
     server::say('I', "CONTROL", &msg);
-    recent::watch();
+    recent::watch(slow);
     let mut doors = web::Doors::default();
     if let Some(at) = door {
         let all = web::listen(&at, auth).and_then(|l| {
@@ -632,6 +666,9 @@ fn main() {
     if let Some(s) = saving {
         srv.repl.iter().for_each(|r| r.commit(&srv)); // the last flush has just been made
         archive::finish(s);
+    }
+    if end.is_ok() {
+        diary::stop("stopped");
     }
     own_dir.iter().for_each(|d| _ = std::fs::remove_dir_all(d));
     if let Err(e) = end {

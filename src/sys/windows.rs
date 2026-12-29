@@ -125,6 +125,14 @@ pub fn private(p: &Path) -> io::Result<File> {
 pub fn private_to_write(p: &Path) -> io::Result<File> {
     File::options().write(true).create(true).truncate(true).open(p)
 }
+/// Makes a file unless there is one of that name. What is written goes to its end.
+pub fn private_to_add(p: &Path) -> io::Result<File> {
+    File::options().append(true).create_new(true).open(p)
+}
+/// The same for one that may be there.
+pub fn private_to_append(p: &Path) -> io::Result<File> {
+    File::options().append(true).create(true).open(p)
+}
 pub fn private_dirs(p: &Path) -> io::Result<()> {
     std::fs::create_dir_all(p)
 }
@@ -688,6 +696,53 @@ pub fn on_bad_page(f: fn(usize)) {
     _ = PAGES.set(f);
     // SAFETY: the thread was at a read of the map, so it holds nothing that the handler needs.
     unsafe { AddVectoredExceptionHandler(1, Some(met)) };
+}
+
+// ---- crashing ----
+
+/// A file as the system knows it, for when nothing else can be relied on.
+pub fn raw(f: &File) -> isize {
+    f.as_raw_handle() as isize
+}
+pub fn write_raw(to: isize, b: &[u8]) {
+    let mut n = 0;
+    // SAFETY: a plain system call.
+    unsafe { fs::WriteFile(to as HANDLE, b.as_ptr(), b.len() as u32, &mut n, null_mut()) };
+}
+/// Milliseconds since 1970
+pub fn wall_ms() -> i64 {
+    std::time::SystemTime::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_millis() as i64)
+}
+/// How far the program is from where it was built to be, so that what is left of an address is the place that its symbols have.
+pub fn program_base() -> usize {
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> usize;
+    }
+    // SAFETY: asks for the program itself.
+    unsafe { GetModuleHandleW(null()) }.wrapping_sub(0x1_4000_0000)
+}
+static CRASHES: std::sync::OnceLock<fn(u32, usize, usize)> = std::sync::OnceLock::new();
+/// Calls f with the code, the address and the place in the program when an exception is about to end the process.
+pub fn on_crash(f: fn(u32, usize, usize)) {
+    use windows_sys::Win32::System::Diagnostics::Debug::*;
+    unsafe extern "system" fn met(p: *const EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: the system hands over a valid record.
+        let r = unsafe { &*(*p).ExceptionRecord };
+        let addr = if r.NumberParameters > 1 { r.ExceptionInformation[1] } else { 0 };
+        CRASHES.get().inspect(|f| f(r.ExceptionCode as u32, addr, r.ExceptionAddress as usize));
+        EXCEPTION_CONTINUE_SEARCH
+    }
+    _ = CRASHES.set(f);
+    // SAFETY: the process is lost when this runs, and it takes no lock.
+    unsafe { SetUnhandledExceptionFilter(Some(met)) };
+}
+/// The places in the program that led here. Says how many there are.
+pub fn stack(to: &mut [usize]) -> usize {
+    unsafe extern "system" {
+        fn RtlCaptureStackBackTrace(skip: u32, n: u32, to: *mut usize, hash: *mut u32) -> u16;
+    }
+    // SAFETY: there is room for n.
+    unsafe { RtlCaptureStackBackTrace(0, to.len() as u32, to.as_mut_ptr(), null_mut()) as usize }
 }
 
 // ---- searching memory ----

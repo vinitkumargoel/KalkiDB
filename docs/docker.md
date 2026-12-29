@@ -109,7 +109,8 @@ rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "kalkidb:27017" }] })
   * * * * * docker ps -q -f name=^kalkidb$ -f health=unhealthy | xargs -r docker restart -t 10
   ```
 - **Look into it:** `docker exec -it kalkidb kalkidb shell -u admin` opens [a prompt](shell.md) and asks for the password. Versions up to 0.1.1 have no shell yet.
-- **Log:** `docker logs kalkidb`.
+- **Log:** `docker logs kalkidb`. Errors, crashes and slow queries are in files beside the data: `docker exec kalkidb kalkidb logs --dbpath /data --last 2h --out - > kalkidb.log` puts
+  [those of a time frame](logs.md) into one, to send to someone. Versions up to 0.1.1 have none.
 - **Back up all the time:** mount a directory of another disk or machine, which user 65532 may write to, and add `--backupTo /backup` to the command. Or name [a bucket](backups.md#to-s3). [How it works and how to restore](backups.md#saving-all-the-time)
 - **Back up by hand** while it runs. The name has to begin with `backup`:
 

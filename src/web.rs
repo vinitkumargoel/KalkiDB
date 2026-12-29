@@ -9,7 +9,7 @@ use crate::err::*;
 use crate::rights::On;
 use crate::store::User;
 use crate::tls::Secure;
-use crate::{agents, apps, data_api, http, mcp, recent, server, status, waits};
+use crate::{agents, apps, data_api, diary, http, mcp, recent, server, status, waits};
 use aws_lc_rs::constant_time;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, ErrorKind, Read, Write as _};
@@ -988,6 +988,14 @@ impl Ask<'_> {
                     }
                 })
             }
+            "/api/logs" => {
+                let r = Cx::own(srv, &mut self.session(), &srv.retired, body, "admin", |cx| {
+                    cx.refresh()?;
+                    cx.need(On::Cluster, "getLog")?;
+                    logs(cx.body)
+                });
+                r.map_or_else(|e| refuse(if e.code == UNAUTHORIZED { "403 Forbidden" } else { "400 Bad Request" }, &e.msg), |o| answer("text/plain; charset=utf-8", o))
+            }
             "/api/limit" => own("setParameter", recent::set_limit),
             "/api/signout" => {
                 if let Some(t) = self.web.token(&r.cookie) {
@@ -1034,6 +1042,23 @@ impl Ask<'_> {
         all.push(l);
         a
     }
+}
+/// The log files' lines between two moments, as `kalkidb logs` puts them together.
+fn logs(ask: &[u8]) -> Res<Vec<u8>> {
+    /// It is made in memory.
+    const MOST: u64 = 32 << 20;
+    let Some(dir) = diary::place() else { return bad("This server keeps no log files: --logDir says where they go.") };
+    let at = |k: &str| get(ask, k.as_bytes()).filter(|e| e.t == DATE).map(|e| e.millis());
+    let (Some(from), Some(to)) = (at("from"), at("to")) else { return bad("The time frame has to have a beginning and an end.") };
+    if from >= to {
+        return bad("The time frame ends before it begins.");
+    }
+    diary::flush();
+    let mut o = vec![];
+    if diary::export::copy(&dir, from, to, MOST, &mut o)?.cut {
+        return bad(format!("The log of this time is larger than {} MB. Choose a shorter time, or run kalkidb logs on the server's machine.", MOST >> 20));
+    }
+    Ok(o)
 }
 const DASHBOARD: &str = "KalkiDB dashboard";
 /// A session as if this user had signed in, for a program of this name.

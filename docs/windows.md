@@ -43,6 +43,7 @@ On 29 December 2026, under Wine 9.0:
 |---|---|
 | Start, write, read, update, delete, index, aggregation, dashboard, backup, stop, restart | worked |
 | Killed 59 times while six clients wrote | none of 164,212 confirmed writes was lost |
+| [Log files](logs.md): errors, a panic, a bad memory access, giving up, `kalkidb logs` | worked. When a thread's stack was at its end, only the thread's end was noted, and an `abort` shows as a run that was killed |
 | Unit tests | 208 of 209 pass. The last one asks how many names a deleted file has, where Wine gives another answer |
 
 **Not tried:** a real Windows, [the shell](shell.md), a power cut, a replica set, a sharded cluster, TLS, data larger than memory, a bad disk, and how fast it is.

@@ -20,7 +20,7 @@ A read that a large delete held up looks like this, shortened:
 The rest of `millis` is time in which the operation itself ran. `by` is the command, or the work of the server, that held it up for most of that time;
 `reads` if those did. The [profiler](https://www.mongodb.com/docs/manual/reference/database-profiler/) writes the same field.
 
-`db.setProfilingLevel(0, { slowms: 20 })` changes the limit until the next start, for all databases, as in MongoDB. Like MongoDB's list of running
+`db.setProfilingLevel(0, { slowms: 20 })` changes the limit until the next start, for all databases, as in MongoDB. `--slowms 20` sets it from the start. Like MongoDB's list of running
 operations, the list shows the values that others looked for, so with `--auth` it takes the right `inprog`, which `clusterMonitor` has.
 
 ## What there is to wait for
@@ -51,4 +51,4 @@ Some of it happens in the middle of a command, such as an index build.
 - The clock is read only when something has to wait. Tries at a busy lock of a few microseconds are not counted.
 - Waits of the server's own threads are not counted, nor those of a router for its shards.
 - Writes that `fsync` holds back, and replies that wait for the disk or other members, are not in `currentOp` meanwhile.
-- Everything is in memory and starts anew with the server. In a program that uses the library there is no list, but the totals are there.
+- These lists are in memory and start anew with the server. [The log files](logs.md) keep slow operations, without the values that others looked for. In a program that uses the library there is no list, but the totals are there.

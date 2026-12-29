@@ -283,6 +283,7 @@ pub fn start_over(srv: &Server, why: &str) -> ! {
     }
     eprintln!("replication: starting over: {why}");
     srv.db.log.sync();
+    crate::diary::stop("starting over");
     let mut args = std::env::args_os();
     let name = args.next().unwrap_or_default();
     let e = crate::sys::again(crate::sys::program(), name, args);

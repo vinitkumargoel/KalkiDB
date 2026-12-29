@@ -346,6 +346,12 @@ fn proc_kb(file: &str, key: &str) -> i64 {
 pub fn resident_kb() -> i64 {
     proc_kb("/proc/self/status", "VmRSS:")
 }
+/// Where the program begins in memory, which differs from start to start. 0: not known.
+pub fn program_base() -> usize {
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let name = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    maps.lines().find(|l| l.ends_with(&name)).and_then(|l| usize::from_str_radix(l.split('-').next()?, 16).ok()).unwrap_or(0)
+}
 pub fn own_kb() -> i64 {
     proc_kb("/proc/self/status", "RssAnon:")
 }

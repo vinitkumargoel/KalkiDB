@@ -86,13 +86,22 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
         o.extend_from_slice(&[8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
     }
     let at = o.begin();
-    let r = guarded(srv, o, |o| match &parsed {
-        Ok((body, seqs)) => command(srv, sess, stats, body, seqs, pooled, op == 2013, until, o),
+    if let Ok((body, _)) = &parsed {
+        crate::diary::before(body);
+    }
+    let bug = |sess: &Session| crate::diary::broke(sess, parsed.as_ref().ok().map(|p| &p.0[..]));
+    let r = guarded(srv, sess, &bug, o, |sess, o| match &parsed {
+        Ok((body, seqs)) => {
+            #[cfg(debug_assertions)]
+            crate::diary::crash::on_purpose(body);
+            command(srv, sess, stats, body, seqs, pooled, op == 2013, until, o)
+        }
         Err(f) => {
             write_error(f, o);
             Ran::Done(0)
         }
     });
+    crate::diary::after(sess, parsed.as_ref().ok().map(|p| (&p.0[..], &p.1[..])), matches!(r, Ran::Moves | Ran::Waits(..)));
     let mut owes = None;
     let lsn = match r {
         Ran::Done(lsn) => lsn,
@@ -138,9 +147,10 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
 }
 /// A bug in one command must not take the others down: it fails alone, unless it was changing data, when the collection's
 /// lock refuses to go on (see Coll::write).
-fn guarded(srv: &Server, o: &mut Vec<u8>, f: impl FnOnce(&mut Vec<u8>) -> Ran) -> Ran {
+fn guarded(srv: &Server, sess: &mut Session, bug: &dyn Fn(&Session), o: &mut Vec<u8>, f: impl FnOnce(&mut Session, &mut Vec<u8>) -> Ran) -> Ran {
     let mark = o.len();
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(o))).unwrap_or_else(|_| {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(sess, o))).unwrap_or_else(|_| {
+        bug(sess);
         if !fail::failed() && !srv.db.log.sound() {
             fail::mark(format_args!("a command failed while it changed shared data; stopping, a restart recovers"));
         }
@@ -174,7 +184,7 @@ pub fn sent<'a>(body: &'a [u8], list: Option<(&str, &[u8])>) -> Res<&'a str> {
 #[allow(clippy::too_many_arguments)]
 pub fn direct(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], list: Option<(&str, &[u8])>, pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Outcome {
     let at = o.begin();
-    let r = guarded(srv, o, |o| command(srv, sess, stats, body, list.as_slice(), pooled, true, until, o));
+    let r = guarded(srv, sess, &|_| {}, o, |sess, o| command(srv, sess, stats, body, list.as_slice(), pooled, true, until, o));
     let r = match r {
         Ran::Done(lsn) => Outcome::Done(lsn),
         Ran::Owes(lsn, w) => Outcome::Owes(lsn, w),
