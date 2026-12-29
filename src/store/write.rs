@@ -52,7 +52,7 @@ impl Data {
         }
     }
     /// Has a transaction other than `me` claimed the record?
-    pub(super) fn claimed(&self, rid: u32, me: u64) -> Res<()> {
+    pub fn claimed(&self, rid: u32, me: u64) -> Res<()> {
         match &self.extra {
             Some(x) if x.claims.get(&rid).is_some_and(|t| *t != me) => err(WAIT, ""),
             _ => Ok(()),
@@ -279,21 +279,23 @@ impl Data {
         splice::apply(d, edits);
         log.holds_more(d.capacity() as i64 - had as i64);
     }
-    /// Changes a few bytes of a document in place. `paths`: the fields that they belong to. False: that is not possible here, nothing
+    /// Changes a few bytes of a document in place. In a replica set the change has been described. `paths`: the fields that they belong to. False: that is not possible here, nothing
     /// was done, and the document has to be written whole.
     pub fn tweak(&mut self, log: &Log, c: &Coll, rid: u32, edits: &[Edit], paths: &[&[Box<[u8]>]]) -> Res<bool> {
-        // whoever follows the log wants whole documents, and snapshots want the old one
-        if log.replicated() || self.extra.is_some() || c.capped.is_some() {
+        let told = log.replicated();
+        if c.capped.is_some() || !told && self.extra.is_some() {
             return Ok(false);
         }
+        let (flags, extras) = if told { oplog::noted(PUT, |f, e| (f, e.to_vec())) } else { (0, vec![]) };
+        let tells = if told { Tells::Others(flags, &extras) } else { Tells::None };
         if !self.trees(rid).all(|i| i.def.apart(paths)) {
             let mut new = self.doc(log, rid).unwrap().to_vec();
             splice::apply(&mut new, edits);
-            return self.replace_how(log, c, rid, &new, 0, edits, Tells::None, |k, r, d| log.put(k, c.id, r, d)).map(|_| true);
+            return self.replace_how(log, c, rid, &new, 0, edits, tells, |k, r, d| log.put(k, c.id, r, d)).map(|_| true);
         }
         work::check()?;
         work::change()?;
-        self.patch_apart(log, c, rid, edits, Tells::None)
+        self.patch_apart(log, c, rid, edits, tells)
     }
     /// Swaps a document for its new version (same _id).
     pub fn replace(&mut self, log: &Log, c: &Coll, rid: u32, doc: &[u8]) -> Res<()> {

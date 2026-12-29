@@ -149,6 +149,26 @@ pub fn describe(c: &Coll, old: Option<&[u8]>, new: Option<&[u8]>, images: bool) 
         }
     });
 }
+/// describe() for a few fields of a large document, without a look at the rest of it. False: something else is to be said, too.
+pub fn describe_few(c: &Coll, old: &[u8], u: &Update) -> bool {
+    if NOW.with_borrow(|n| n.replacement || n.hidden || n.marks & MODIFY != 0) || c.images() || crate::shard::on() {
+        return false;
+    }
+    let touched = u.touched();
+    let was = doc(|o| iter(old).filter(|e| e.key == b"_id" || touched.iter().any(|t| *t.0[0] == *e.key)).for_each(|e| o.el(&e)));
+    let Ok((new, _)) = u.apply(&was, &crate::query::M::True, false) else { return false };
+    if cfg!(feature = "tiny-segments") {
+        // for tests: a look at all of it says the same
+        let whole = u.apply(old, &crate::query::M::True, false).ok().map(|n| n.0);
+        describe(c, Some(old), whole.as_deref(), false);
+        let all = NOW.with_borrow(|n| n.diff.clone());
+        describe(c, Some(&was), Some(&new), false);
+        NOW.with_borrow(|n| assert_eq!(n.diff, all, "{:?}", crate::expr::json(&El { t: DOC, key: b"", v: &was })));
+        return brief();
+    }
+    describe(c, Some(&was), Some(&new), false);
+    brief()
+}
 fn command(db: &str, cmd: Vec<u8>, uuid: Option<[u8; 16]>, old: Option<Vec<u8>>) {
     NOW.with_borrow_mut(|n| n.commands.push(Command { db: db.into(), cmd, uuid, old, at: n.at }));
 }
