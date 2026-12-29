@@ -56,6 +56,7 @@ mod recover;
 mod salvage;
 mod shrink;
 mod strips;
+mod window;
 pub use known::sign;
 pub use packed::{alone, held, let_go};
 pub use patch::{Edit, LEAST};
@@ -96,6 +97,8 @@ const FORMAT: u8 = 2;
 const FEATURES: u32 = PACKED | SHARED | PATCHED;
 /// The window grows and shrinks by this much.
 const CHUNK: u64 = if SEG / 128 > sys::PAGE as u64 { SEG / 128 } else { sys::PAGE as u64 };
+/// So much in a second or less, and a segment gets all of its room.
+const RUSH: u64 = 2 << 20;
 /// Disk space new documents do not get, so that deleting and cleaning up still work on a full disk.
 const SPARE: u64 = 2 * SEG;
 /// A network thread waits so long at most for another one that hands writes to the files.
@@ -223,6 +226,10 @@ struct Tail {
     seq: u64,
     pos: u64,
     alloc: u64,
+    /// When it last got more room, and how much had been written by then.
+    extended: (Instant, u64),
+    /// It got all there is, because much came at once.
+    rushed: bool,
     file: Arc<File>,
     free: Vec<u32>,
     next_slot: usize,
@@ -391,6 +398,8 @@ pub struct Log {
     /// Those segments whose files are compressed.
     packs: Arc<Packs>,
     patches: Arc<Patches>,
+    /// The memory in front of the newest segment's file.
+    window: window::Window,
     tail: Apart<Mutex<Tail>>,
     pub segs: Box<[SegInfo]>,
     /// The sequence number of the newest segment, times SLOTS, and its slot.
@@ -440,6 +449,8 @@ pub struct Log {
     pushing: AtomicU64,
     /// The same for getting room in them, with the lock on the end of the log held.
     holding: AtomicU64,
+    /// How much had been written at the last tidy().
+    calm: AtomicU64,
     /// When `written` gets here, the files need more room.
     room: AtomicU64,
     /// How long the last one took, in microseconds.
@@ -626,7 +637,8 @@ impl Log {
             slots,
             packs: Packs::new(base as usize, slots, patches.clone()),
             patches,
-            tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(sys::no_file()?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], filled: 0, sealed: vec![], dir_dirty: false, last: NEVER, since: 0, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0, old: false, patched: false, patching: false })),
+            window: Default::default(),
+            tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, extended: (Instant::now(), 0), rushed: false, file: Arc::new(sys::no_file()?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], filled: 0, sealed: vec![], dir_dirty: false, last: NEVER, since: 0, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0, old: false, patched: false, patching: false })),
             segs,
             newest: AtomicU64::new(0),
             written: Apart(AtomicU64::new(0)),
@@ -652,6 +664,7 @@ impl Log {
             pushing: AtomicU64::new(0),
             holding: AtomicU64::new(0),
             room: AtomicU64::new(0),
+            calm: AtomicU64::new(0),
             took: AtomicU64::new(0),
             cold: AtomicU32::new(0),
             second: AtomicU32::new(1),
@@ -758,10 +771,29 @@ impl Log {
     fn advise(&self, slot: usize, how: sys::Read) {
         sys::advise(self.addr(slot as u64 * SEG), SEG as usize, how);
     }
-    /// Lays window memory over from..to of a slot that nobody reads yet.
+    /// Gives back memory and disk space that writing has not needed for a while. Called once a second.
+    pub fn tidy(&self) {
+        self.window.tidy();
+        let now = self.written();
+        if self.calm.swap(now, Relaxed) != now || self.stands() || !self.all_pushed() || fail::over() {
+            return;
+        }
+        let Ok(mut t) = self.tail.try_lock() else { return };
+        let want = Self::enough(t.pos, 0);
+        if t.rushed && self.written() == now && want < t.alloc {
+            t.rushed = false;
+            // no harm if it fails: the next start does it
+            if self.while_held(|| t.file.set_len(want)).is_ok() {
+                t.alloc = want;
+                t.filled = t.filled.min(want);
+                self.room.store(now + want - t.pos, Relaxed);
+            }
+        }
+    }
+    /// Lays window memory over from..to of a slot that nobody reads yet. There may be anything in it.
     fn lay(&self, slot: usize, from: u64, to: u64) -> io::Result<()> {
         // SAFETY: a part of our own reservation.
-        unsafe { sys::lay_memory(self.addr(slot as u64 * SEG + from), (to - from) as usize) }
+        unsafe { self.window.lay(self.addr(slot as u64 * SEG + from), (to - from) as usize) }
     }
     /// Shows from..to of a file, which is that long, where the slot shows nothing yet, for writing.
     fn map_to_write(&self, slot: usize, file: &File, from: u64, to: u64) -> io::Result<()> {
@@ -1053,6 +1085,9 @@ impl Log {
         // SAFETY: [off, off+size) is in the window, past everything published, and we hold the tail lock.
         unsafe {
             let p = self.addr(off);
+            if n % 8 != 0 {
+                p.add(size as usize - 8).cast::<u64>().write_unaligned(0); // what is behind the data
+            }
             let mut at = p.add(RHDR);
             std::ptr::copy_nonoverlapping(new.data.as_ptr(), at, new.data.len());
             if let Some(s) = stamp {
@@ -1243,9 +1278,18 @@ impl Log {
     pub fn sound(&self) -> bool {
         !self.tail.is_poisoned() && !self.push_lock.is_poisoned() && !self.sync_lock.is_poisoned()
     }
+    /// How long the file of a segment gets for a record of `size` bytes at `pos`.
+    fn enough(pos: u64, size: u64) -> u64 {
+        (pos + size.max(pos.clamp(256 << 10, 8 << 20))).next_multiple_of(sys::GRAIN).min(SEG)
+    }
     fn extend(&self, t: &mut Tail, size: u64) -> io::Result<()> {
-        let want = (t.pos + size.max(t.pos.clamp(256 << 10, 8 << 20))).next_multiple_of(sys::GRAIN);
-        let want = want.min(SEG);
+        let mut want = Self::enough(t.pos, size);
+        // While data is being flushed this can take long, and all who write wait. When much comes at once, it is done once a segment.
+        let (since, before) = std::mem::replace(&mut t.extended, (Instant::now(), self.written()));
+        if t.extended.1 - before >= RUSH && since.elapsed() < Duration::from_secs(1) && !sys::DIRECT && !self.tight_for(SEG) {
+            t.rushed = want < SEG;
+            want = SEG;
+        }
         self.while_held(|| sys::reserve_room(&t.file, t.alloc, want))?;
         if sys::DIRECT {
             self.map_to_write(t.slot, &t.file, t.alloc, want)?;
@@ -1335,6 +1379,7 @@ impl Log {
         i.seq.store(t.seq + 1, Release);
         self.newest.store((t.seq + 1) * SLOTS as u64 + slot as u64, Release);
         (t.slot, t.seq, t.pos, t.alloc, t.file, t.dir_dirty) = (slot, t.seq + 1, SHDR, alloc, file, true);
+        t.rushed = false;
         (t.window, t.pushed, t.filled, t.old) = (window, SHDR, 0, false);
         t.patched = std::mem::take(&mut t.patching);
         self.measure();
@@ -1417,8 +1462,11 @@ impl Log {
             for p in parts.iter().filter(|_| !sys::DIRECT) {
                 p.file.write_all_at(self.bytes(p.slot, p.from, p.to), p.from)?;
                 let (a, b) = (p.from / CHUNK * CHUNK, if p.last { SEG } else { p.to / CHUNK * CHUNK });
-                if a < b && !self.map_patched(p.slot, &p.file, a, b)? {
-                    self.map(p.slot, &p.file, a, b)?;
+                if a < b {
+                    if !self.map_patched(p.slot, &p.file, a, b)? {
+                        self.map(p.slot, &p.file, a, b)?;
+                    }
+                    self.window.covered(self.addr(p.slot as u64 * SEG + a), (b - a) as usize);
                 }
                 if p.last {
                     self.segs[p.slot].shown.store(true, Release);
@@ -1822,7 +1870,9 @@ impl Log {
         self.packs.take_off(slot);
         self.patches.drop_slot(slot);
         // SAFETY: a part of our own reservation that nobody reads any more.
-        unsafe { sys::clear(self.addr(slot as u64 * SEG), SEG as usize) }
+        unsafe { sys::clear(self.addr(slot as u64 * SEG), SEG as usize)? };
+        self.window.covered(self.addr(slot as u64 * SEG), SEG as usize);
+        Ok(())
     }
     /// Copies the records from `at` on into `f`, in the order they were written, until it says stop or the log ends. `at` is a
     /// segment's sequence number and a position in it, and is moved on. Hold `reading` meanwhile. False: the place is gone.
@@ -2171,6 +2221,62 @@ mod tests {
         drop(log);
         std::fs::File::options().write(true).open(path).unwrap().set_len(used - 8).unwrap();
         assert_eq!(open(None).entries(), 3);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Much at once gets room for a whole segment, and what is left goes back when it is over.
+    #[test]
+    #[cfg(not(feature = "tiny-segments"))]
+    fn a_rush_gives_its_room_back() {
+        if sys::DIRECT {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kalkidb-rush-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = |n: &std::cell::Cell<usize>| Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| n.set(n.get() + 1), |_| {}).unwrap();
+        let mut data = vec![7; 100_001];
+        data[..4].copy_from_slice(&100_001u32.to_le_bytes());
+        let log = open(&Default::default());
+        let write = |n| (0..n).for_each(|_| _ = log.put(NOTE, 0, 0, &data).unwrap());
+        write(100);
+        log.push();
+        let size = || std::fs::metadata(log.path(log.active_slot())).unwrap().len();
+        assert_eq!(size(), SEG);
+        log.tidy();
+        assert_eq!(size(), SEG); // it may go on
+        log.tidy();
+        assert!((10_000_000..20_000_000).contains(&size()), "{}", size());
+        write(1000); // into the next segment
+        log.sync();
+        drop(log);
+        let n = std::cell::Cell::new(0);
+        drop(open(&n));
+        assert_eq!(n.get(), 1100);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What a write that was cut short leaves behind may look like the heads of long records. No checksum is worked out for those.
+    #[test]
+    #[cfg(not(feature = "tiny-segments"))]
+    fn half_a_document_is_passed_over_quickly() {
+        let dir = std::env::temp_dir().join(format!("kalkidb-torn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = |n: &std::cell::Cell<usize>| Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| n.set(n.get() + 1), |_| {}).unwrap();
+        let log = open(&Default::default());
+        (0..3).for_each(|_| _ = log.put(NOTE, 0, 0, &[5, 0, 0, 0, 0]).unwrap());
+        log.sync();
+        let (slot, used) = (log.active_slot(), log.segs[log.active_slot()].used.load(Relaxed) as u64);
+        let path = log.path(slot);
+        drop(log);
+        let f = std::fs::File::options().write(true).open(path).unwrap();
+        f.set_len(SEG).unwrap();
+        let heads: Vec<u8> = (0..500_000).flat_map(|i| (PUT << 28 | 30_000_000 + i).to_le_bytes()).collect();
+        f.write_all_at(&heads, used).unwrap();
+        drop(f);
+        let (n, t) = (std::cell::Cell::new(0), Instant::now());
+        drop(open(&n));
+        assert_eq!(n.get(), 3);
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
