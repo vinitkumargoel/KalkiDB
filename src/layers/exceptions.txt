@@ -57,11 +57,6 @@ storage::txn -> sharding::shard
 ## engine
 
 ## commands
-commands::analyze -> replication::repl
-commands::analyze -> sharding::afar
-commands::analyze -> sharding::cluster
-commands::analyze -> sharding::mesh
-commands::analyze -> sharding::router
 commands::bulk -> sharding::router
 commands::cmd -> network::net
 commands::cmd -> network::news

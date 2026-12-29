@@ -15,7 +15,7 @@ use crate::doors::{self, agents, dashboard, http, web_server};
 use crate::network::{net, tls::Tls, unread};
 use crate::pipeline::stages::out;
 use crate::replication::{self, repl::Repl};
-use crate::sharding::{cluster, mesh, router, shard};
+use crate::sharding::{analyze, cluster, mesh, router, shard};
 use crate::storage::{cols, log, store, store::Db};
 use crate::terminal::{cli, shell};
 use crate::types::bson::{DOC, El};
@@ -79,7 +79,7 @@ fn serve() {
         repair(&o.dir, to)
     }
     apply(&o);
-    table::bring(&[replication::COMMANDS, backups::COMMANDS, cluster::COMMANDS, shard::COMMANDS, router::COMMANDS, doors::COMMANDS]);
+    table::bring(&[replication::COMMANDS, backups::COMMANDS, analyze::COMMANDS, cluster::COMMANDS, shard::COMMANDS, router::COMMANDS, doors::COMMANDS]);
     if o.part == Part::Router {
         let _ = std::fs::remove_dir_all(&o.dir);
     }
