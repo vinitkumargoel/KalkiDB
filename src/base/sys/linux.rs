@@ -14,8 +14,6 @@ use std::time::Duration;
 pub const PAGE: usize = 4096;
 /// Can data files be compressed?
 pub const COMPRESSES: bool = true;
-/// Can the log have only the changed bytes of a document, see log/patch.rs?
-pub const PATCHES: bool = true;
 /// Is a block of a file written where it was before? (Not on btrfs, see on_btrfs().)
 pub const IN_PLACE: bool = true;
 /// Usage counts the most memory in units of so many parts of a kilobyte.
@@ -282,13 +280,20 @@ pub unsafe fn lay_memory(at: *mut u8, n: usize) -> io::Result<()> {
     let r = unsafe { libc::mmap(at.cast(), n, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_POPULATE, -1, 0) };
     if r == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
-/// [super::map_file], but it may be written to: a page that is becomes our own copy, and the file stays as it is.
+/// Lays a part of a file that is only in memory over a part of a reservation, for reading and writing, with all pages at once.
 /// # Safety
-/// As in [super::map_file].
+/// Nobody reads there yet.
+pub unsafe fn map_to_write_now(at: *mut u8, n: usize, f: &File, from: u64) -> io::Result<()> {
+    // SAFETY: the caller sees to it.
+    let r = unsafe { libc::mmap(at.cast(), n, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_FIXED | libc::MAP_POPULATE, f.as_raw_fd(), from as i64) };
+    if r == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+/// Shows a part of a file at a place where one is shown already, and it may be written to: a page that is becomes our own copy, and the file stays as it is.
+/// # Safety
+/// Whoever reads there meanwhile must find the same bytes in the file.
 pub unsafe fn map_own(at: *mut u8, n: usize, file: &File, from: u64) -> io::Result<()> {
     // SAFETY: the caller sees to it.
-    let r = unsafe { libc::mmap(at.cast(), n, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_FIXED | libc::MAP_NORESERVE, file.as_raw_fd(), from as i64) };
-    if r == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(()) }
+    super::unix::mapped(unsafe { libc::mmap(at.cast(), n, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_FIXED | libc::MAP_NORESERVE, file.as_raw_fd(), from as i64) }).map(|_| ())
 }
 /// [map_own], with something written into it before it is laid over `at`, all in one step: `write` gets where it is until then.
 /// # Safety

@@ -807,7 +807,7 @@ impl Store {
             if let Some(o) = c.list.len().checked_sub(8).and_then(|k| ids.off(c.list[k])) {
                 log.soon(o);
             }
-            let doc = off.map(|o| log.rec(o).data);
+            let doc = off.map(|o| d.at(log, rid, o));
             for col in self.cols.iter_mut() {
                 if i < col.rows { _ = col.put(i, doc) } else { col.forget(i) }
             }
@@ -848,7 +848,7 @@ impl Store {
                 }
                 let i = from + j;
                 // those that all columns have already need not be read
-                let doc = (o != 0 && flat.iter().chain(&deep).any(|c| !c.had(i))).then(|| log.rec(o).data);
+                let doc = (o != 0 && flat.iter().chain(&deep).any(|c| !c.had(i))).then(|| d.at(log, ids.at(i as i64), o));
                 if let Some(d) = doc
                     && flat.iter().any(|c| !c.had(i))
                 {

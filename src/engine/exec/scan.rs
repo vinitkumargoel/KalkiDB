@@ -623,7 +623,7 @@ impl Scan {
                             }
                             left -= per;
                             run.docs += 1;
-                            let doc = log.rec(off).data;
+                            let doc = d.at(log, at.rid, off);
                             if just.is_some_and(|j| j.test(doc) == Some(false)) {
                                 continue;
                             }
@@ -679,7 +679,7 @@ impl Scan {
                             log.soon(o);
                         }
                         run.docs += 1;
-                        if !give(rid, log.rec(off).data, run, &mut self.seen, None)? {
+                        if !give(rid, d.at(log, rid, off), run, &mut self.seen, None)? {
                             return Ok(false);
                         }
                     }
@@ -778,7 +778,7 @@ impl Scan {
                             i += 1;
                             run.keys += 1;
                             run.docs += 1;
-                            let doc = log.rec(off).data;
+                            let doc = d.at(log, rid, off);
                             let hit = if exact { just.check(doc)? } else { just.matches(doc) };
                             work::check()?;
                             let go = !hit || self.seen.as_mut().is_some_and(|s| !s.insert(rid)) || f(rid, doc, run)?;
