@@ -1,0 +1,523 @@
+//! The rounds of an event loop: what has arrived is read, and commands run or leave for the pool.
+use crate::base::sys::{self, BROKEN, ENDS, Event, Events, IN, OUT, Sock, read_spare};
+use crate::base::threads::Vital;
+use crate::base::waits;
+use crate::base::work;
+use crate::commands::cmd::{Outcome, Session, handle};
+use crate::commands::owed;
+use crate::storage::log;
+use crate::types::bson::rd32;
+use super::conn::{Conn, Line, Sleep, queue_held, would_block};
+use super::pool::{Back, Job, Packs};
+use super::replies::{sync_alone, written_up_to};
+use super::{ACCEPTS, BACKLOG, FEW, GLANCE, LISTENER, Loop, Reading, TURN, WAKE, accept};
+use std::io::{self, ErrorKind, Read};
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::*;
+use std::time::{Duration, Instant};
+
+const LINGER: Duration = Duration::from_micros(50);
+/// What handling a connection's input led to.
+pub(super) enum Next {
+    Go,
+    Close,
+    /// The message leaves for the pool with its session.
+    Move(Box<Session>),
+}
+impl Loop {
+    pub(super) fn run(&mut self, listeners: Arc<Vec<TcpListener>>) -> io::Result<()> {
+        let _vital = Vital("network");
+        let busy = crate::storage::gate::join();
+        let mut evs = vec![Event::NONE; 256];
+        sys::punctual();
+        let me = self.me.clone();
+        loop {
+            let ready = match self.linger(&mut evs) {
+                0 => match if self.ready.is_empty() && !self.reads.is_empty() { me.ep.glance(&mut evs, GLANCE) } else { me.ep.wait(&mut evs, if self.ready.is_empty() { self.patience() } else { 0 }) } {
+                    Ok(r) => r,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                },
+                n => &evs[..n],
+            };
+            if self.srv.quit.load(Acquire) {
+                return Ok(());
+            }
+            let ready = match ready.len() {
+                n if self.baton.take(self.at, || self.pending()) => match me.ep.wait(&mut evs, 0) {
+                    Ok(r) => r,
+                    Err(_) => &evs[..n],
+                },
+                _ => ready,
+            };
+            busy.fetch_add(1, SeqCst);
+            let mut greeted = Duration::ZERO;
+            for ev in ready {
+                let (token, bits) = (ev.token(), ev.bits());
+                match token {
+                    WAKE => self.woken(),
+                    LISTENER.. => {
+                        // the listener stays ready while still more are waiting
+                        let l = &listeners[(token - LISTENER) as usize];
+                        _ = (0..ACCEPTS).all(|_| accept(l, &self.all, &self.srv));
+                    }
+                    fd if self.srv.tls.is_some() && self.conns.get(fd as usize).is_some_and(|c| c.as_ref().is_some_and(|c| c.greets())) => {
+                        // after an outage hundreds come back at once: those who are in come first, and the rest is ready again next time
+                        if greeted < TURN {
+                            let since = Instant::now();
+                            self.event(fd as usize, bits);
+                            greeted += since.elapsed();
+                        }
+                    }
+                    fd => self.event(fd as usize, bits),
+                }
+                if self.out.len() > BACKLOG {
+                    self.flush();
+                }
+            }
+            if !self.reads.is_empty() {
+                self.arrived();
+            }
+            for fd in std::mem::take(&mut self.ready) {
+                let Some(c) = &mut self.conns[fd] else { continue };
+                if !std::mem::take(&mut c.turned) {
+                    continue;
+                }
+                // one that is busy goes on when its reply has gone
+                if !c.busy() && c.wait == 0 && let Next::Close = self.again(fd) {
+                    self.close(fd);
+                }
+                if self.out.len() > BACKLOG {
+                    self.flush();
+                }
+            }
+            if !self.asleep.is_empty() || !self.owed.is_empty() {
+                self.flush(); // whoever wrote need not wait for those who hear of it
+                let all = me.rung.swap(false, SeqCst);
+                self.news += all as u64;
+                self.settle(all);
+                if all || self.next <= Instant::now() {
+                    self.look_again(all, false);
+                }
+                if self.asleep.is_empty() && self.owed.is_empty() && self.away == 0 {
+                    me.asleep.store(false, SeqCst);
+                }
+            }
+            if !self.calm.is_empty() {
+                let turn = self.srv.turn.load(SeqCst);
+                if turn != self.turn || self.first <= Instant::now() {
+                    let all = std::mem::replace(&mut self.turn, turn) != turn;
+                    self.look_again(all, true);
+                }
+            }
+            self.flush();
+            self.rounds = self.rounds.wrapping_add(1);
+            if self.guard.is_some() {
+                self.guard();
+            } else if self.rounds % 64 == 0 {
+                self.balance(None);
+            }
+            me.parked.store(!self.parked.is_empty(), SeqCst);
+            if !self.parked.is_empty() {
+                self.unpark(); // the flush may have finished before the flag was up
+            }
+            busy.fetch_add(1, SeqCst);
+            self.baton.give(self.at);
+        }
+    }
+    /// Few clients that wait for each answer send the next message at once. Seeing it without having slept saves much of
+    /// its time, but costs that of a processor: it is only done while it helps.
+    fn linger(&mut self, evs: &mut [Event]) -> usize {
+        if self.guard.is_some() || !self.ready.is_empty() || !self.reads.is_empty() || self.me.conns.load(Relaxed) > FEW || self.rounds == 0 || self.vain >= 3 && self.rounds % 64 != 0 || !self.baton.alone(self.at) {
+            return 0;
+        }
+        let t = Instant::now();
+        while t.elapsed() < LINGER {
+            if let Ok(r) = self.me.ep.wait(evs, 0)
+                && !r.is_empty()
+            {
+                self.vain = 0;
+                return r.len();
+            }
+        }
+        self.vain += 1;
+        0
+    }
+    /// Another loop that has something to do.
+    fn pending(&self) -> Option<usize> {
+        let n = self.all.len();
+        Events::first_ready((1..n).map(|i| &self.all[(self.at + i) % n].ep)).map(|i| (self.at + 1 + i) % n)
+    }
+    pub(super) fn event(&mut self, fd: usize, ev: i32) {
+        // closed earlier in the same round
+        let Some(Some(c)) = self.conns.get_mut(fd) else { return };
+        // an encrypted goodbye comes before the end of the stream, so that left() does not see the end: this does
+        if ev & (BROKEN) != 0 || ev & ENDS != 0 && (c.sess.is_none() || c.sleeps.is_some()) {
+            return self.close(fd);
+        }
+        // this event may be older than a reply that has begun to wait for the socket in the same round: it has to go on waiting
+        let out = if c.wait == 0 && c.owes.is_none() && (!c.out.is_empty() || c.unsent()) { OUT } else { 0 };
+        if ev & ENDS != 0 && c.busy() {
+            return self.events(fd, out);
+        }
+        if ev & OUT != 0 {
+            if c.wait > 0 || c.owes.is_some() {
+                // a later reply has begun to wait for the disk or for members: unpark() or settle() sends it with the rest
+                c.muted = true;
+                return self.events(fd, 0);
+            }
+            return self.drain(fd);
+        }
+        if c.turned {
+            return; // first what it has sent before
+        }
+        if c.busy() {
+            let runs = c.sess.is_none() || c.sleeps.is_some();
+            if runs && c.left() {
+                return self.close(fd);
+            }
+            // it sends on without waiting for replies: read that later
+            c.muted = true;
+            let ev = if runs && (c.sleeps.is_some() || !matches!(c.line, Line::Plain)) { ENDS } else { 0 };
+            return self.events(fd, ev | out);
+        }
+        if let Next::Close = self.read(fd) {
+            self.close(fd);
+        }
+    }
+    pub(super) fn read(&mut self, fd: usize) -> Next {
+        let c = self.conns[fd].as_mut().unwrap();
+        if !matches!(c.line, Line::Plain) {
+            let mut input = std::mem::take(&mut c.input);
+            let r = c.take(&self.srv, &mut self.rbuf, &mut input);
+            c.input = input;
+            return match r {
+                Ok(true) if c.unsent() => {
+                    // the handshake waits for the socket
+                    c.muted = true;
+                    self.events(fd, OUT);
+                    Next::Go
+                }
+                Ok(true) => self.again(fd),
+                Err(e) if would_block(&e) => Next::Go,
+                _ => Next::Close,
+            };
+        }
+        if c.input.is_empty() {
+            // common case: parse straight from the shared buffer
+            let mut buf = std::mem::take(&mut self.rbuf);
+            let r = c.sock.read(&mut buf);
+            let next = match r {
+                Ok(0) => Next::Close,
+                Ok(n) => {
+                    let (used, next) = self.consume(fd, &buf[..n], false);
+                    match &mut self.conns[fd] {
+                        Some(c) if used < n => {
+                            if n - used >= 4 {
+                                let len = rd32(&buf[used..]) as usize;
+                                if len <= c.most(&self.srv) {
+                                    c.used = crate::base::spare::fit(&mut c.input, len);
+                                }
+                            }
+                            c.input.extend_from_slice(&buf[used..n]);
+                            if c.counted() { next } else { Next::Close }
+                        }
+                        _ => next,
+                    }
+                }
+                Err(e) if would_block(&e) => Next::Go,
+                Err(_) => Next::Close,
+            };
+            self.rbuf = buf;
+            return next;
+        }
+        let mut want = 65536;
+        if c.input.len() >= 4 {
+            let len = rd32(&c.input) as usize;
+            if !(16..=c.most(&self.srv)).contains(&len) {
+                return Next::Close;
+            }
+            want = want.max(len.saturating_sub(c.input.len()));
+        }
+        match read_spare(&c.sock, &mut c.input, want) {
+            Ok(0) => return Next::Close,
+            Ok(_) => {}
+            Err(e) => return if would_block(&e) { Next::Go } else { Next::Close },
+        }
+        self.again(fd)
+    }
+    /// Handles whole messages in p until one leaves for the pool. Returns the bytes used.
+    /// `whole`: p is one message and nothing else, and if it leaves, its caller gives it to the job (Next::Move).
+    fn consume(&mut self, fd: usize, p: &[u8], whole: bool) -> (usize, Next) {
+        let mut used = 0;
+        let mut next = Next::Go;
+        let start = self.out.len();
+        let mut wait = 0;
+        let (mut owes, mut sleeps) = (None, None);
+        _ = work::has_written();
+        let alone = self.me.conns.load(Relaxed) <= 1;
+        let mut c = self.conns[fd].as_mut().unwrap();
+        let (mut n, mut began, mut wrote) = (0, None, false);
+        while p.len() - used >= 16 {
+            let len = rd32(&p[used..]) as usize;
+            if !(16..=c.most(&self.srv)).contains(&len) {
+                return (used, Next::Close);
+            }
+            let Some(m) = p.get(used..used + len) else { break };
+            if self.out.len() - start > BACKLOG {
+                break; // the rest waits in c.input until these replies are gone
+            }
+            // a client that sends many commands in one go must not keep the others waiting
+            n += 1;
+            if n % 8 == 2 && !alone && began.get_or_insert_with(Instant::now).elapsed() > TURN {
+                c.turned = true;
+                self.ready.push(fd);
+                break;
+            }
+            used += len;
+            let mut sess = c.sess.take().unwrap();
+            let mut mark = self.out.len();
+            work::allow(alone);
+            work::from(fd);
+            log::missed();
+            let risky = self.guarded() && self.srv.db.log.short_of_room(m.len());
+            let apart = risky && !crate::commands::cmd::only_reads(crate::commands::cmd::name_of(m));
+            // the replies before it are lent too then
+            let mut out = if apart { vec![] } else { std::mem::take(&mut self.out) };
+            let before = if apart { mark } else { 0 };
+            let lent = risky && self.lend();
+            let mut r = handle(&self.srv, &mut sess, &self.stats, m, false, None, &mut out);
+            work::paid(matches!(r, Outcome::Offload));
+            let mut more = None;
+            while let (Outcome::Done(_), Some(m)) = (&r, sess.next.take()) {
+                mark = before + out.len();
+                r = handle(&self.srv, &mut sess, &self.stats, &m, false, None, &mut out);
+                more = Some(m);
+            }
+            self.take_back(lent);
+            if apart {
+                self.out.append(&mut out);
+            } else {
+                self.out = out;
+            }
+            c = self.conns[fd].as_mut().unwrap();
+            let m = more.as_deref().unwrap_or(m);
+            match r {
+                Outcome::Done(lsn) => {
+                    c.sess = Some(sess);
+                    wait = wait.max(lsn);
+                }
+                Outcome::Owes(lsn, w) => {
+                    c.sess = Some(sess);
+                    wait = wait.max(lsn);
+                    owes = Some(w);
+                    break;
+                }
+                Outcome::Offload => {
+                    let missed = log::missed();
+                    if whole && more.is_none() && missed.is_none() {
+                        next = Next::Move(sess);
+                        break;
+                    }
+                    let job = Job::new(&self.me, fd, sess, m.to_vec(), None);
+                    match missed {
+                        Some(at) => self.reads.push(Reading { job, at, since: Instant::now(), times: 1 }),
+                        None => self.pool.give(&self.srv, job),
+                    }
+                    break;
+                }
+                Outcome::Packs(lsn, kind) => {
+                    wrote = work::has_written();
+                    self.pool.give(&self.srv, Job::packs(&self.me, fd, sess, self.out.split_off(mark), Packs { kind, lsn, wrote, tail: owed::tail() }));
+                    break;
+                }
+                Outcome::Later(until, news) => {
+                    c.sess = Some(sess);
+                    sleeps = Some(Sleep::new(&self.srv, m.to_vec(), until, news));
+                    break;
+                }
+                Outcome::Close => {
+                    c.sess = Some(sess);
+                    return (used, Next::Close);
+                }
+            }
+        }
+        if self.out.len() > start {
+            wrote |= work::has_written();
+            wait = written_up_to(&self.srv.db.log, wrote, wait);
+            if wait > self.srv.db.log.synced() && self.srv.repl.is_none() && self.me.conns.load(Relaxed) <= FEW && self.parked.is_empty() {
+                sync_alone(&self.srv.db.log, &mut self.slow);
+            }
+            let late = wait > self.srv.db.log.synced();
+            if late || owes.is_some() {
+                // one that has had its turn may have replies from before in this round
+                queue_held(&mut self.sends, &self.out[..start], c, fd);
+                let by = c.out.len() as isize - start as isize;
+                c.out.extend_from_slice(&self.out[start..]);
+                self.out.truncate(start);
+                if late {
+                    c.wait = wait;
+                    c.park(owed::tail());
+                    self.parked.push(fd);
+                    self.srv.db.log.ask_sync(wait);
+                }
+                if let Some(w) = owes {
+                    self.owe(fd, w, by);
+                }
+            } else {
+                self.sends.push((fd, start, self.out.len(), wrote));
+            }
+        }
+        if let Some(s) = sleeps {
+            let seen = s.calm().then_some(self.turn); // if it is another by now, that shows this round
+            self.sleep(fd, s, seen);
+        }
+        (used, next)
+    }
+    /// Handles input that was already read.
+    pub(super) fn again(&mut self, fd: usize) -> Next {
+        let c = self.conns[fd].as_mut().unwrap();
+        let input = std::mem::take(&mut c.input);
+        if input.len() >= 16
+            && rd32(&input) as usize == input.len()
+            && c.sess.is_some()
+            && rd32(&input[12..]) == 2013
+            && crate::commands::cmd::large(&input)
+        {
+            // goes as it is: with little memory there is no room for a copy of it
+            let sess = c.sess.take().unwrap();
+            work::allow(self.me.conns.load(Relaxed) <= 1);
+            self.pool.give(&self.srv, Job::new(&self.me, fd, sess, input, None));
+            self.conns[fd].as_mut().unwrap().counted();
+            return Next::Go;
+        }
+        let whole = input.len() >= 4 && rd32(&input) as usize == input.len();
+        let (used, next) = self.consume(fd, &input, whole);
+        let c = self.conns[fd].as_mut().unwrap();
+        if used < input.len() {
+            c.input = input;
+            c.input.drain(..used);
+        } else if let Next::Move(sess) = next {
+            self.pool.give(&self.srv, Job::new(&self.me, fd, sess, input, None));
+            return if self.conns[fd].as_mut().unwrap().counted() { Next::Go } else { Next::Close };
+        } else {
+            crate::base::spare::put(input);
+        }
+        if c.counted() { next } else { Next::Close }
+    }
+    pub(super) fn close(&mut self, fd: usize) {
+        let Some(c) = &mut self.conns[fd] else { return };
+        if c.sess.is_none() {
+            // its command is still running: the descriptor must stay ours until that is over
+            c.dead = true;
+            c.gone.store(true, Relaxed);
+            (c.out, c.sent) = (Vec::new(), 0);
+            c.held.done();
+            self.me.ep.remove(fd as Sock);
+            return;
+        }
+        if let Line::Tls(s) = &mut c.line {
+            s.bye(&c.sock);
+        }
+        self.srv.clients.lock().unwrap().remove(&c.sess.as_ref().unwrap().id);
+        self.conns[fd] = None;
+        self.parked.retain(|p| *p != fd);
+        self.asleep.retain(|p| *p != fd);
+        let n = self.owed.len();
+        self.owed.retain(|p| *p != fd);
+        self.srv.asleep.fetch_sub(n - self.owed.len(), SeqCst);
+        self.calm.retain(|p| *p != fd);
+        self.srv.conns.fetch_sub(1, Relaxed);
+        self.me.conns.fetch_sub(1, Relaxed);
+    }
+    pub(super) fn events(&mut self, fd: usize, ev: i32) {
+        if self.me.ep.change(fd as Sock, ev, fd as u64).is_err() {
+            self.close(fd);
+        }
+    }
+    /// Takes in finished pool commands and lets go replies whose data is now on disk.
+    fn woken(&mut self) {
+        self.me.ep.hear();
+        let moved = std::mem::take(&mut *self.me.moved.lock().unwrap());
+        self.join(moved);
+        // one by one: should the disk hold up this loop at one of them, a spare loop takes the rest
+        let n = self.me.inbox.lock().unwrap().len();
+        for _ in 0..n {
+            let Some(b) = self.me.inbox.lock().unwrap().pop_front() else { break };
+            self.land(b);
+        }
+        self.unpark();
+    }
+    /// Takes in one finished command.
+    pub(super) fn land(&mut self, b: Back) {
+            let c = self.conns[b.fd].as_mut().unwrap();
+            c.has(b.sess);
+            c.bulky = b.bulky;
+            let was = c.sleeps.take();
+            self.away -= was.is_some() as usize;
+            let held = was.as_ref().and_then(|w| w.held);
+            if let Some(mut s) = b.sleeps.filter(|_| !b.close && !c.dead) {
+                s.held = held.or(s.held);
+                self.sleep(b.fd, s, was.map(|w| w.seen));
+                return;
+            }
+            waits::released(&held);
+            if b.close || c.dead {
+                self.close(b.fd);
+                return;
+            }
+            queue_held(&mut self.sends, &self.out, c, b.fd);
+            let by = c.out.len() as isize;
+            c.reply(b.out);
+            c.wrote |= b.wrote;
+            if c.wait == 0 && b.lsn > self.srv.db.log.synced() {
+                self.parked.push(b.fd);
+                c.park(b.tail);
+                self.srv.db.log.ask_sync(b.lsn);
+            }
+            c.wait = c.wait.max(if b.lsn > self.srv.db.log.synced() { b.lsn } else { 0 });
+            let go = c.wait == 0;
+            if let Some(w) = b.owes {
+                self.owe(b.fd, w, by);
+            } else if go {
+                self.drain(b.fd);
+            }
+    }
+    /// Connections that are this loop's from now on.
+    pub(super) fn join(&mut self, new: Vec<(usize, Box<Conn>)>) {
+        for (fd, c) in new {
+            if self.conns.len() <= fd {
+                self.conns.resize_with(fd + 1, || None);
+            }
+            self.conns[fd] = Some(c);
+            if self.me.ep.add(fd as Sock, IN, fd as u64).is_err() {
+                self.close(fd);
+            }
+        }
+    }
+    /// Hands quiet connections to the loop with the fewest. New ones go there anyway, but when many clients leave and
+    /// others come at the same moment, the counts they are placed by are out of date. `parts`: a spare loop hands over one of so many
+    /// parts of what it has.
+    pub(super) fn balance(&mut self, parts: Option<usize>) {
+        let to = self.all.iter().filter(|w| !w.spare && !w.stuck.load(Relaxed)).min_by_key(|w| w.conns.load(Relaxed));
+        let Some(to) = to.cloned() else { return };
+        let mine = self.me.conns.load(Relaxed);
+        let mut n = parts.map_or_else(|| mine.saturating_sub(to.conns.load(Relaxed)) / 2, |p| mine.div_ceil(p));
+        if n == 0 {
+            return;
+        }
+        for fd in 0..self.conns.len() {
+            let Some(c) = self.conns[fd].take_if(|c| c.quiet()) else { continue };
+            self.me.ep.remove(fd as Sock);
+            self.me.conns.fetch_sub(1, Relaxed);
+            to.conns.fetch_add(1, Relaxed);
+            to.moved.lock().unwrap().push((fd, c));
+            n -= 1;
+            if n == 0 {
+                break;
+            }
+        }
+        to.ring();
+    }
+}
