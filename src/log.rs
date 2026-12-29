@@ -80,6 +80,10 @@ const CHUNK: u64 = SEG / 128;
 const SPARE: u64 = 2 * SEG;
 /// A network thread waits so long at most for another one that hands writes to the files.
 const STANDS: Duration = Duration::from_millis(20);
+/// A flush that takes so long, in microseconds, is worth sparing: a hard disk has to turn for each.
+const SPINS: u64 = 2000;
+/// So much of the newest segment gets its zeros at a time, see zeros().
+const FILL: u64 = 1 << 20;
 pub const PUT: u32 = 1;
 pub const DEL: u32 = 2;
 /// Not about one document: a change to the catalog or a notice to other members.
@@ -202,6 +206,8 @@ struct Tail {
     pushed: u64,
     /// Ends of sealed segments that push() has yet to write.
     left: Vec<Part>,
+    /// Up to here the active segment's file has been written once, with zeros behind the records. Its room may reach further.
+    filled: u64,
     /// Sealed segments not yet on disk, and the file that follows each.
     sealed: Vec<(Arc<File>, Arc<File>)>,
     dir_dirty: bool,
@@ -317,6 +323,16 @@ struct Part {
     last: bool,
 }
 
+/// What the sync thread is asked for.
+#[derive(Default)]
+struct Asks {
+    /// How far the log is to get on disk.
+    upto: u64,
+    /// How many have asked since the last flush that it made began, and for how many it waits.
+    n: u32,
+    enough: u32,
+}
+
 /// Keeps what every write changes off the cache lines of what every command reads.
 #[repr(align(128))]
 struct Apart<T>(T);
@@ -368,12 +384,14 @@ pub struct Log {
     pub alone: AtomicBool,
     /// A file handle that is given up when a program has used up all of its own.
     spare: Mutex<Option<File>>,
-    want: Mutex<u64>,
+    want: Mutex<Asks>,
     wake: Condvar,
     pub stop: AtomicBool,
     pub fsyncs: AtomicU64,
     /// When the flush that is running began, by millis(). 0: none is.
     flushing: AtomicU64,
+    /// How long the last one took, in microseconds.
+    took: AtomicU64,
     /// Seconds for which documents may still be missing from memory.
     cold: AtomicU32,
     /// Counts them.
@@ -530,7 +548,7 @@ impl Log {
             dir,
             base: base.cast(),
             packs: Packs::new(base as usize),
-            tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(File::open("/dev/null")?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], sealed: vec![], dir_dirty: false, last: NEVER, since: 0, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0, old: false })),
+            tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(File::open("/dev/null")?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], filled: 0, sealed: vec![], dir_dirty: false, last: NEVER, since: 0, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0, old: false })),
             segs,
             newest: AtomicU64::new(0),
             written: Apart(AtomicU64::new(0)),
@@ -544,11 +562,12 @@ impl Log {
             gone: AtomicBool::new(false),
             alone: AtomicBool::new(true),
             spare: Mutex::new(File::open("/dev/null").ok()),
-            want: Mutex::new(0),
+            want: Mutex::default(),
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
             fsyncs: AtomicU64::new(0),
             flushing: AtomicU64::new(0),
+            took: AtomicU64::new(0),
             cold: AtomicU32::new(0),
             second: AtomicU32::new(1),
             repl: AtomicBool::new(false),
@@ -1147,7 +1166,7 @@ impl Log {
         i.seq.store(t.seq + 1, Release);
         self.newest.store((t.seq + 1) * SLOTS as u64 + slot as u64, Release);
         (t.slot, t.seq, t.pos, t.alloc, t.file, t.dir_dirty) = (slot, t.seq + 1, SHDR, SHDR, file, true);
-        (t.window, t.pushed, t.old) = (CHUNK, SHDR, false);
+        (t.window, t.pushed, t.filled, t.old) = (CHUNK, SHDR, 0, false);
         self.measure();
         Ok(())
     }
@@ -1271,7 +1290,14 @@ impl Log {
             if !t.left.is_empty() && self.pushed.load(Acquire) < self.written() {
                 continue; // a segment filled up since the push
             }
-            break (std::mem::take(&mut t.sealed), t.file.clone(), std::mem::take(&mut t.dir_dirty), self.pushed.load(Acquire), t.pushed_ts, (t.seq, t.pushed))
+            let upto = self.pushed.load(Acquire);
+            let zeros = self.zeros(&t, upto);
+            let all = (std::mem::take(&mut t.sealed), t.file.clone(), std::mem::take(&mut t.dir_dirty), upto, t.pushed_ts, (t.seq, t.pushed));
+            drop(t);
+            if let Some((from, to)) = zeros {
+                self.fill(&all.1, from, to);
+            }
+            break all;
         };
         if fail::over() {
             return at;
@@ -1286,6 +1312,7 @@ impl Log {
         let _work = crate::waits::work(crate::waits::Work::Flush);
         let mark = !sealed.is_empty() || stopping;
         self.flushing.store(millis(), Relaxed);
+        let start = Instant::now();
         let run = || -> io::Result<()> {
             for (f, next) in sealed {
                 f.sync_all()?;
@@ -1307,6 +1334,7 @@ impl Log {
         };
         let r = run();
         self.flushing.store(0, Relaxed);
+        self.took.store(start.elapsed().as_micros() as u64, Relaxed);
         // a folder that is deleted under a running server takes writes until the next start, which finds nothing
         if names(&active).is_ok_and(|n| n == 0) {
             self.deleted();
@@ -1323,6 +1351,42 @@ impl Log {
         drop(self.want.lock().unwrap());
         self.wake.notify_one();
         at
+    }
+    /// Which part of the newest segment should get zeros with the flush that is about to begin.
+    ///
+    /// Its room is reserved, but the first write to a block of it changes what the file system has noted about the file. So the
+    /// flush has to write that down too, somewhere else on the disk, and wait for it: a hard disk turns three or four times instead
+    /// of once. When zeros have been written there before, many at a time, only the records themselves are left to write.
+    /// Whoever reads the file finds zeros there either way. This is only for a slow disk, and for flushes so small that the zeros last for some.
+    fn zeros(&self, t: &Tail, upto: u64) -> Option<(u64, u64)> {
+        let new = upto.saturating_sub(self.synced());
+        // (btrfs writes everything to a new place)
+        if self.took.load(Relaxed) < SPINS || new == 0 || new > FILL / 8 || self.uncounted.is_some() || self.stop.load(Relaxed) || fail::over() || t.filled > t.pushed + new + 4096 {
+            return None;
+        }
+        // no byte of a block that has records
+        let from = t.filled.max(t.pushed.next_multiple_of(4096));
+        let to = t.alloc.min(from + FILL);
+        (from < to).then_some((from, to))
+    }
+    /// Writes them. Hold push_lock: nothing behind the last push gets into the file meanwhile.
+    fn fill(&self, file: &Arc<File>, from: u64, to: u64) {
+        static ZEROS: [u8; 64 << 10] = [0; 64 << 10];
+        let mut at = from;
+        while at < to {
+            // No harm if it fails: they only save time, and if the disk has a fault, the flush tells.
+            match std::os::unix::fs::FileExt::write_at(&**file, &ZEROS[..ZEROS.len().min((to - at) as usize)], at) {
+                Ok(n) if n > 0 => at += n as u64,
+                _ => break,
+            }
+        }
+        let mut t = self.tail.lock().unwrap();
+        if Arc::ptr_eq(&t.file, file) {
+            t.filled = at;
+        } else if let Some(p) = t.left.iter().find(|p| p.last && Arc::ptr_eq(&p.file, file)) {
+            // The segment was full meanwhile and had been cut to its length. (If that fails, the next start does it.)
+            _ = file.set_len(p.to);
+        }
     }
     /// The files are no longer there. Where other members have the data, one of them takes over once this server has ended. The only
     /// one that has it stays, without taking any more writes, so that everything can be read out of it.
@@ -1414,14 +1478,30 @@ impl Log {
     /// Asks the sync thread to flush up to `upto` soon.
     pub fn ask_sync(&self, upto: u64) {
         let mut w = self.want.lock().unwrap();
-        if *w < upto {
-            *w = upto;
+        w.n = w.n.saturating_add(1);
+        if w.upto < upto || w.n == w.enough {
+            w.upto = w.upto.max(upto);
             self.wake.notify_one();
         }
+    }
+    /// Lets those that were just told of a flush write again before the next one begins. Else that takes only the ones who came
+    /// too late for the last, and the clients split into two halves that wait for each other's flushes. `before` have asked for the
+    /// last one; returns how many have for this one. It is over once as many are there as wrote lately, or after an eighth of a flush, which is little beside a whole one.
+    fn gather(&self, before: u32) -> u32 {
+        let took = self.took.load(Relaxed);
+        let mut w = self.want.lock().unwrap();
+        if took >= SPINS && before > 0 && !self.stop.load(Relaxed) {
+            w.enough = before.saturating_add(w.n);
+            let most = Duration::from_micros((took / 8).min(2000));
+            w = self.wake.wait_timeout_while(w, most, |w| w.n < w.enough && !self.stop.load(Relaxed)).unwrap().0;
+        }
+        w.enough = 0;
+        std::mem::take(&mut w.n)
     }
     /// Flushes when asked, and every 100 ms anyway. `done` runs after each flush, also after one that another thread made.
     pub fn sync_loop(&self, done: impl Fn()) {
         let (mut second, mut had) = (Instant::now(), waited());
+        let mut asked = 0;
         let mut told = 0; // a flush before the loop began has to be told too
         while !self.stop.load(Relaxed) {
             if fail::failed() {
@@ -1433,8 +1513,9 @@ impl Log {
                 continue;
             }
             let g = self.want.lock().unwrap();
-            drop(self.wake.wait_timeout_while(g, Duration::from_millis(100), |w| *w <= self.synced() && self.synced() == told).unwrap());
+            drop(self.wake.wait_timeout_while(g, Duration::from_millis(100), |w| w.upto <= self.synced() && self.synced() == told).unwrap());
             if self.synced() < self.written() {
+                asked = self.gather(asked);
                 self.sync();
             }
             let now = waited();
@@ -1628,6 +1709,40 @@ mod tests {
         assert_eq!(names(&f).unwrap(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(names(&f).unwrap(), 0);
+    }
+    /// On a slow disk zeros go behind the records. They must cover none, and leave a full segment as long as its records are.
+    #[test]
+    fn zeros_stay_behind_the_records() {
+        let dir = std::env::temp_dir().join(format!("kalkidb-zeros-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| {}, |_| {}).unwrap();
+        if log.uncounted.is_some() {
+            return std::fs::remove_dir_all(&dir).unwrap(); // btrfs, where this is of no use
+        }
+        for i in 0..200 {
+            log.took.store(SPINS, Relaxed);
+            log.put(PUT, 1, i, &[7; 700]).unwrap();
+            log.sync();
+        }
+        let filled = |log: &Log| log.tail.lock().unwrap().filled;
+        assert!(filled(&log) > 200 * 700);
+        // the segment fills up between the choice of a place and the writing
+        log.put(PUT, 1, 200, &[7; 700]).unwrap();
+        log.push();
+        let (file, slot, end, room) = { let t = log.tail.lock().unwrap(); (t.file.clone(), t.slot, t.pos, t.alloc) };
+        let one = log.push_lock.lock().unwrap();
+        log.turn().unwrap();
+        log.fill(&file, end.next_multiple_of(4096), room);
+        assert_eq!((std::fs::metadata(log.path(slot)).unwrap().len(), filled(&log)), (end, 0));
+        drop(one);
+        log.put(PUT, 1, 201, &[7; 700]).unwrap();
+        log.close();
+        drop(log);
+        let mut found = vec![];
+        let log = Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, r| found.push((r.rid, r.data == [7; 700])), |_| {}).unwrap();
+        drop(log);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, (0..202).map(|i| (i, true)).collect::<Vec<_>>());
     }
     /// Only what is missing from memory of the log itself counts, not that the process had to wait for something.
     #[test]
