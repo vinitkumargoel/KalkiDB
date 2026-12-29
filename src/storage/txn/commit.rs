@@ -1,5 +1,20 @@
 //! What a transaction claimed and wrote: finding its collections, and making its changes real at commit.
-use super::*;
+use super::{LOCK_WAIT, SessionPart, TXN};
+use crate::base::err::*;
+use crate::base::{fail, work};
+use crate::storage::log::{NOTE, rec_size};
+use crate::storage::mvcc::{Change, Changes};
+use crate::storage::oplog;
+use crate::storage::store::{Changing, Coll, Db};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::*;
+use std::time::{Duration, Instant};
+
+/// As good as forever, for a wait.
+const LIFE: Duration = Duration::from_secs(3600);
+/// Size at which a transaction's oplog entry ends and another begins.
+const ENTRY: usize = 15 << 20;
 
 impl Changes {
     /// Finds a collection for the transaction, which keeps it from being dropped until the end.
@@ -45,6 +60,11 @@ impl Changes {
         b.insert(c.id, (self.ops.lock().unwrap().len(), n));
         Ok(c)
     }
+    /// The collections it has changed.
+    pub fn changed(&self) -> Vec<Arc<Coll>> {
+        let over = self.over.lock().unwrap();
+        self.used.lock().unwrap().values().filter(|c| over.contains_key(&c.id)).cloned().collect()
+    }
     /// Lets go of everything the transaction has claimed.
     pub fn settle(&self, db: &Db) {
         let used = std::mem::take(&mut *self.used.lock().unwrap());
@@ -67,8 +87,7 @@ impl Changes {
         used.values().for_each(|c| _ = c.users.fetch_sub(1, AcqRel));
         self.ops.lock().unwrap().clear();
         *self.held.lock().unwrap() = Default::default();
-        *db.settled.lock().unwrap() += 1;
-        db.ended.notify_all();
+        db.one_ended();
     }
     /// Makes the changes real, all at one optime. Nothing has changed when it fails.
     /// `at`: the time all shards agreed on. This transaction has promised that nothing here would be in the way.

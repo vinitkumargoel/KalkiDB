@@ -60,7 +60,7 @@ pub struct Route {
 #[derive(Clone)]
 pub struct Key {
     pub doc: Vec<u8>,
-    pub fields: Vec<(Path, bool)>,
+    pub fields: Arc<[(Path, bool)]>,
 }
 /// The number MongoDB puts in place of a value in a hashed index or shard key.
 pub fn hash_of(e: &El) -> i64 {
@@ -104,7 +104,7 @@ impl Key {
     /// The key's values in a document.
     pub fn values<'a>(&self, d: &'a [u8]) -> Res<Vec<El<'a>>> {
         let mut out = vec![];
-        for (p, _) in &self.fields {
+        for (p, _) in self.fields.iter() {
             let mut e = El { t: DOC, key: b"", v: d };
             for s in &p.segs {
                 e = if e.t == DOC { get(e.v, s).unwrap_or(El::MISSING) } else { El::MISSING };
@@ -151,18 +151,7 @@ impl Key {
     }
     /// The fields of the key, as far as the document has them, and its _id.
     pub fn names(&self, d: &[u8]) -> Vec<u8> {
-        doc(|o| {
-            for (p, _) in &self.fields {
-                let mut at = El { t: DOC, key: b"", v: d };
-                let there = p.s.split('.').all(|k| at.t == DOC && get(at.v, k.as_bytes()).map(|e| at = e).is_some());
-                if there {
-                    o.raw(at.t, p.s.as_bytes(), at.v);
-                }
-            }
-            if let Some(id) = get(d, b"_id").filter(|_| !self.fields.iter().any(|(p, _)| *p.s == *"_id")) {
-                o.el(&id);
-            }
-        })
+        crate::storage::oplog::document_key(&self.fields, d)
     }
     /// The bound below or above everything.
     pub fn end(&self, max: bool) -> Vec<u8> {

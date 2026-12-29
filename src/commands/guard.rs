@@ -4,7 +4,7 @@ use crate::commands::auth;
 use crate::types::bson::*;
 use crate::commands::cmd::{self, Cx, Server};
 use crate::base::err::*;
-use crate::storage::store::{Role, User};
+use crate::storage::people::{Role, User};
 use crate::types::bson::doc;
 use crate::pipeline::stage::{self, At};
 use crate::{commands::admin, commands::explain, commands::rights, sharding::router, commands::upkeep, commands::users};

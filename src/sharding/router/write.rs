@@ -210,7 +210,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize, each: 
             _ => Ok(r),
         });
         let r = match r {
-            Err(e) if each && !cmd::ends_all(&e) => {
+            Err(e) if each && !ends_all(&e) => {
                 out.errors.extend(todo.iter().take(if ordered { 1 } else { usize::MAX }).map(|t| (from + t.0, e.clone())));
                 break;
             }
@@ -300,7 +300,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize, each: 
                 }
                 // a transaction is over when a shard is gone, whichever statement met it: the client has to be told so
                 Err(e) if mesh::lost(e.code) && (across::on() || !each && sent_nothing(&lots, &out)) => return Err(labelled(e, retry)),
-                Err(e) if mesh::lost(e.code) || each && !cmd::ends_all(&e) => {
+                Err(e) if mesh::lost(e.code) || each && !ends_all(&e) => {
                     for &k in ks {
                         out.errors.push((from + todo[k].0, e.clone()));
                         gone.push(k);
@@ -343,7 +343,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize, each: 
                 Ok(()) => gone.push(k),
                 Err(e) if again(e.code) && Instant::now() < end => stale = true,
                 Err(e) if retry && (mesh::lost(e.code) || mesh::deposed(e.code)) && Instant::now() < end => stale = true,
-                Err(e) if cmd::ends_all(&e) || !each && (mesh::lost(e.code) || across::on() && across::transient(e.code)) => return Err(labelled(e, retry)),
+                Err(e) if ends_all(&e) || !each && (mesh::lost(e.code) || across::on() && across::transient(e.code)) => return Err(labelled(e, retry)),
                 Err(e) => {
                     out.errors.push((from + i, e));
                     gone.push(k);
@@ -363,7 +363,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize, each: 
                     gone.clear();
                     done.clear();
                 }
-                Err(e) if cmd::ends_all(&e) || mesh::lost(e.code) || across::on() && across::transient(e.code) => return Err(labelled(e, retry)),
+                Err(e) if ends_all(&e) || mesh::lost(e.code) || across::on() && across::transient(e.code) => return Err(labelled(e, retry)),
                 Err(e) => out.errors.push((at, e)),
             }
         }

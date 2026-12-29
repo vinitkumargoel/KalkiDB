@@ -79,6 +79,7 @@ pub struct Shard {
     pub takes: Mutex<HashMap<String, Arc<crate::sharding::moving::Take>>>,
     /// Held while ranges are cleaned, or a new one begins to come in.
     pub cleaning: Arc<Mutex<()>>,
+    pub verdicts: crate::sharding::prepare::Verdicts,
 }
 /// What a shard knows of a namespace, and who is at work in it.
 #[derive(Default)]
@@ -192,7 +193,11 @@ thread_local! {
 }
 /// Forgets the last command's place.
 pub fn leave() -> Vec<Pass> {
-    if ON.replace(false) { NOW.take().passes } else { vec![] }
+    if !ON.replace(false) {
+        return vec![];
+    }
+    crate::storage::oplog::sharded(None);
+    NOW.take().passes
 }
 /// Narrows a filter to the documents that are this shard's.
 pub fn narrow(m: M) -> M {
@@ -244,16 +249,6 @@ pub fn stays(ns: &str, old: &[u8], new: &[u8]) -> Res<()> {
             return Err(moves(old, new));
         }
         Ok(())
-    })
-}
-/// What names a document in a sharded collection: the fields of the shard key and _id.
-pub fn document_key(ns: &str, d: &[u8]) -> Option<Vec<u8>> {
-    if !ON.get() {
-        return None;
-    }
-    NOW.with_borrow(|n| {
-        let t = n.route.as_ref().filter(|_| n.ns == ns)?.sharded()?;
-        Some(t.key.names(d))
     })
 }
 fn moves(old: &[u8], new: &[u8]) -> Err {
@@ -406,7 +401,7 @@ impl Shard {
         if since > srv.db.log.last().ts && srv.db.log.can_write() {
             // a transaction that begins now reads at a time when the chunks are here
             srv.db.log.advance(since);
-            crate::storage::txn::reach(srv, since, "since")?;
+            crate::storage::txn::reach(&srv.db.log, since, "since")?;
         }
         let mut s = slot.st.lock().unwrap();
         // a change of place that began or ended meanwhile makes this old
@@ -553,11 +548,14 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
         return err(NOT_PRIMARY, "not primary");
     }
     let session = match (get(b, b"lsid").filter(|s| s.t == DOC), get(b, b"txnNumber").and_then(|n| n.as_i64())) {
-        (Some(s), Some(n)) if txn => Some((crate::storage::txn::key(cx, s.v)?, n)),
+        (Some(s), Some(n)) if txn => Some((crate::storage::txn::key(&cx.sess.users, s.v)?, n)),
         _ => None,
     };
     // whoever wants to change its place waits for the transaction, so this must not wait for that
-    let there = |ns: &str| session.as_ref().is_some_and(|(k, n)| srv.db.sessions.passed(k, *n, &m.shard.slot(ns)));
+    let there = |ns: &str| session.as_ref().is_some_and(|(k, n)| {
+        let slot = m.shard.slot(ns);
+        srv.db.sessions.keeps(k, *n, |x| x.downcast_ref::<Pass>().is_some_and(|p| p.of(&slot)))
+    });
     let mut passes = vec![];
     for n in [cx.db, &ns].into_iter().skip(dv.is_none() as usize) {
         if !there(n) {
@@ -604,8 +602,9 @@ pub fn entered(cx: &mut Cx) -> Res<()> {
     if !ON.get() {
         return Ok(());
     }
+    crate::storage::oplog::sharded(NOW.with_borrow(|n| Some((n.ns.clone(), n.route.as_ref()?.sharded()?.key.fields.clone()))));
     if let Some(h) = cx.held.as_mut().filter(|h| h.in_txn()) {
-        h.keep(NOW.with_borrow_mut(|n| std::mem::take(&mut n.passes)));
+        h.keep(NOW.with_borrow_mut(|n| std::mem::take(&mut n.passes)).into_iter().map(|p| Box::new(p) as _));
     }
     let Some(v) = &cx.run.view else { return Ok(()) };
     NOW.with_borrow_mut(|n| {
@@ -737,12 +736,12 @@ pub fn moved_on(cx: &Cx, stmt: i32) -> Res<Option<Vec<u8>>> {
         return Ok(None);
     }
     let (Some(s), Some(n)) = (get(cx.body, b"lsid").filter(|s| s.t == DOC), get(cx.body, b"txnNumber").and_then(|n| n.as_i64())) else { return Ok(None) };
-    state::one(&cx.srv.db, MOVED_ON, &moved_key(&crate::storage::txn::key(cx, s.v)?, n, stmt))
+    state::one(&cx.srv.db, MOVED_ON, &moved_key(&crate::storage::txn::key(&cx.sess.users, s.v)?, n, stmt))
 }
 /// Notes, in the transaction that removes a document here, which statement that was for.
 pub fn note_moved(cx: &mut Cx) -> Res<()> {
     let Some(m) = get(cx.body, b"_moved").filter(|m| m.t == DOC) else { return Ok(()) };
-    let key = moved_key(&crate::storage::txn::key(cx, opt_doc(m.v, "lsid"))?, opt_int(m.v, "txnNumber", 0), opt_int(m.v, "stmt", 0) as i32);
+    let key = moved_key(&crate::storage::txn::key(&cx.sess.users, opt_doc(m.v, "lsid"))?, opt_int(m.v, "txnNumber", 0), opt_int(m.v, "stmt", 0) as i32);
     let d = doc(|o| {
         o.str("_id", &key);
         o.raw(DATE, b"at", &crate::base::clock::now_ms().to_le_bytes());
@@ -763,7 +762,7 @@ pub fn note_moved(cx: &mut Cx) -> Res<()> {
 fn carried_out(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let yes = match (get(cx.body, b"session").filter(|s| s.t == DOC), cx.arg.as_i64()) {
         (Some(s), Some(n)) => {
-            let (k, num) = (crate::storage::txn::key(cx, s.v)?, opt_int(cx.body, "number", 0));
+            let (k, num) = (crate::storage::txn::key(&cx.sess.users, s.v)?, opt_int(cx.body, "number", 0));
             cx.srv.db.sessions.has(&k, num, n as i32) || state::one(&cx.srv.db, MOVED_ON, &moved_key(&k, num, n as i32))?.is_some()
         }
         _ => false,

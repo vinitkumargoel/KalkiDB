@@ -48,7 +48,7 @@ fn names<'a>(cx: &Cx<'a>) -> Res<Vec<&'a str>> {
                 b"ns" => return err(TYPE, format!("BSON field 'bulkWrite.nsInfo.ns' is the wrong type '{}', expected type 'string'", type_name(e.t))),
                 b"collectionUUID" if e.is_nullish() => {}
                 b"collectionUUID" if e.t != BIN => return err(TYPE, format!("BSON field 'bulkWrite.nsInfo.collectionUUID' is the wrong type '{}', expected type 'binData'", type_name(e.t))),
-                b"collectionUUID" => crate::commands::session::check_uuid(&e, "bulkWrite.nsInfo.collectionUUID")?,
+                b"collectionUUID" => uuid_checked(&e, "bulkWrite.nsInfo.collectionUUID")?,
                 b"encryptionInformation" | b"shardVersion" | b"databaseVersion" => return err(NOT_IMPLEMENTED, format!("bulkWrite.nsInfo.{} is not supported", String::from_utf8_lossy(e.key))),
                 k => return crate::base::err::unknown_field(&format!("bulkWrite.nsInfo.{}", String::from_utf8_lossy(k))),
             }
@@ -116,7 +116,7 @@ impl Results {
         }
         let failed = r.is_err();
         if let Err(e) = r {
-            if cmd::ends_all(&e) {
+            if ends_all(&e) {
                 return Err(e);
             }
             if e.code == DUP {
@@ -342,7 +342,7 @@ fn insert(cx: &mut Cx, ns: &str, from: usize, ops: &[Op], ordered: bool, all: &m
         };
         match r {
             Ok(()) => {}
-            Err(e) if cmd::ends_all(&e) => return Err(e),
+            Err(e) if ends_all(&e) => return Err(e),
             Err(e) if e.code == MOVED => {} // the collection was dropped in between: look it up again
             Err(e) => {
                 let i = docs.next().map_or(from, |x| x.0);

@@ -8,7 +8,8 @@ use crate::commands::params;
 use crate::language::project::Proj;
 use crate::language::query;
 use crate::commands::rights::{self, On};
-use crate::storage::store::{Catalog, Role, User, put_roles};
+use crate::storage::people::{self, Role, User};
+use crate::storage::store::{Catalog, put_roles};
 use crate::language::update::Update;
 use std::sync::atomic::Ordering::*;
 
@@ -136,7 +137,7 @@ fn known(cat: &Catalog, list: &[Name]) -> Res<()> {
 }
 fn limits(cx: &mut Cx) -> Res<Option<Vec<u8>>> {
     let Some(e) = get(cx.body, b"authenticationRestrictions").filter(|e| e.t != NULL) else { return Ok(None) };
-    let l = auth::limits(cx.name, &e)?;
+    let l = people::limits(cx.name, &e)?;
     if cx.name == "createUser" {
         auth::ranges_valid(&l)?;
     }
@@ -191,7 +192,7 @@ fn create_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     let Some(r) = field(cx, "roles", ARRAY)? else { return missing(cx, "roles") };
     let roles = if first { role_names(&r, cx.db)? } else { roles_of(cx, "grantRole")?.unwrap_or_default() };
-    let limits = if first { get(cx.body, b"authenticationRestrictions").filter(|e| e.t != NULL).map(|e| auth::limits(cx.name, &e).and_then(|l| auth::ranges_valid(&l).map(|_| l))).transpose()? } else { limits(cx)? };
+    let limits = if first { get(cx.body, b"authenticationRestrictions").filter(|e| e.t != NULL).map(|e| people::limits(cx.name, &e).and_then(|l| auth::ranges_valid(&l).map(|_| l))).transpose()? } else { limits(cx)? };
     if cx.db == "local" {
         return bad("Cannot create users in the local database");
     }

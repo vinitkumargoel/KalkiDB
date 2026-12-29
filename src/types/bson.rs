@@ -1,5 +1,5 @@
 //! BSON reading, writing, ordering and the byte-comparable key encoding used by indexes and sorts.
-use crate::base::err::{Res, bad};
+use crate::base::err::{INVALID_UUID, Res, TYPE, bad, err};
 use crate::types::collation;
 use crate::types::dec::Dec;
 use std::cmp::Ordering;
@@ -1080,6 +1080,28 @@ pub fn binary(sub: u8, b: &[u8]) -> Vec<u8> {
     o.push(sub);
     o.extend_from_slice(b);
     o
+}
+pub fn subtype(t: u8) -> &'static str {
+    match t {
+        0 => "general",
+        1 => "function",
+        2 => "byte(deprecated)",
+        3 => "UUID(deprecated)",
+        5 => "MD5",
+        6 => "encrypt",
+        7 => "column",
+        8 => "sensitive",
+        9 => "vector",
+        128.. => "Custom",
+        _ => "invalid",
+    }
+}
+/// Checks binary data that has to be a UUID.
+pub fn uuid_checked(e: &El, at: &str) -> Res<()> {
+    if e.v[4] != 4 {
+        return err(TYPE, format!("BSON field '{at}' is the wrong binData type '{}', expected type 'UUID'", subtype(e.v[4])));
+    }
+    if e.v.len() != 21 { err(INVALID_UUID, "uuid must be a 16-byte binary field with UUID (4) subtype") } else { Ok(()) }
 }
 /// The 16 bytes of a UUID as stored. No look at type or subtype.
 pub fn uuid_in(e: &El) -> Option<[u8; 16]> {

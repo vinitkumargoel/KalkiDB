@@ -10,7 +10,7 @@ use crate::base::clock::now_ms;
 use crate::doors::http::Door;
 use crate::types::bson::doc;
 use crate::commands::rights::On;
-use crate::storage::store::{Catalog, User};
+use crate::storage::{people::User, store::Catalog};
 use crate::{commands::auth};
 use aws_lc_rs::{constant_time, digest};
 use std::collections::BTreeSet;

@@ -7,7 +7,9 @@ use crate::base::err::*;
 use crate::base::hash;
 use crate::commands::params;
 use crate::commands::rights;
-use crate::storage::store::{Catalog, User};
+use crate::storage::people::User;
+pub use crate::storage::people::passwords::{Cred, Mech};
+use crate::storage::store::Catalog;
 use aws_lc_rs::{constant_time, digest, hmac, pbkdf2};
 use std::net::IpAddr;
 use std::num::NonZeroU32;
@@ -134,38 +136,15 @@ pub fn is_member(id: &[u8; 16]) -> bool {
     *id == MEMBER_ID
 }
 
-/// The two ways to prove a password, which differ in the hash function.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Mech {
-    Sha1,
-    Sha256,
-}
 pub const X509: &str = "MONGODB-X509";
 /// Every way to sign in, in the order they are listed.
 pub const WAYS: [&str; 3] = [X509, "SCRAM-SHA-1", "SCRAM-SHA-256"];
 impl Mech {
-    pub const ALL: [Mech; 2] = [Mech::Sha1, Mech::Sha256];
-    pub fn name(self) -> &'static str {
-        match self {
-            Mech::Sha1 => "SCRAM-SHA-1",
-            Mech::Sha256 => "SCRAM-SHA-256",
-        }
-    }
-    pub fn of(name: &str) -> Option<Mech> {
-        Mech::ALL.into_iter().find(|m| m.name() == name)
-    }
     pub fn rounds(self) -> u32 {
         crate::commands::params::int(match self {
             Mech::Sha1 => "scramIterationCount",
             Mech::Sha256 => "scramSHA256IterationCount",
         }) as u32
-    }
-    /// Length of a hash.
-    fn len(self) -> usize {
-        match self {
-            Mech::Sha1 => 20,
-            Mech::Sha256 => 32,
-        }
     }
     fn hmac(self, key: &[u8], p: &[u8]) -> Vec<u8> {
         let a = match self {
@@ -217,32 +196,6 @@ fn prepare(pw: &str) -> Res<String> {
         Err(_) => bad("U_STRINGPREP_PROHIBITED_ERROR"),
     }
 }
-/// What the server keeps to check a password: neither the password nor enough to sign in with.
-#[derive(Clone, Default, PartialEq)]
-pub struct Cred {
-    pub rounds: u32,
-    pub salt: Vec<u8>,
-    pub stored: Vec<u8>,
-    pub server: Vec<u8>,
-}
-impl Cred {
-    pub fn to_doc(&self) -> Vec<u8> {
-        let mut o = vec![];
-        let d = o.begin();
-        o.i32("iterationCount", self.rounds as i32);
-        o.str("salt", &base64(&self.salt));
-        o.str("storedKey", &base64(&self.stored));
-        o.str("serverKey", &base64(&self.server));
-        o.end(d);
-        o
-    }
-    pub fn parse(d: &[u8], m: Mech) -> Option<Cred> {
-        let bin = |k| unbase64(opt_str(d, k)?);
-        let c = Cred { rounds: opt_int(d, "iterationCount", 0).try_into().ok()?, salt: bin("salt")?, stored: bin("storedKey")?, server: bin("serverKey")? };
-        (c.rounds > 0 && !c.salt.is_empty() && c.stored.len() == m.len() && c.server.len() == m.len()).then_some(c)
-    }
-}
-
 fn made_up(cat: &Catalog, db: &str, user: &str, mech: Mech) -> Cred {
     let fake = Mech::Sha256.hmac(&cat.secret(), format!("{}.{db}.{user}", mech.name()).as_bytes());
     Cred { rounds: mech.rounds(), salt: fake[..mech.len() - 4].to_vec(), stored: vec![0; mech.len()], server: vec![0; mech.len()] }
@@ -406,37 +359,6 @@ pub fn within(ip: IpAddr, s: &str) -> bool {
         IpAddr::V6(a) => u128::from(a),
     };
     range(s).is_ok_and(|(net, len)| net.is_ipv4() == ip.is_ipv4() && (len == 0 || (bits(ip) ^ bits(net)) >> (128 - len) == 0))
-}
-/// Checks an 'authenticationRestrictions' and returns what to keep: the array, or nothing when it is empty.
-pub fn limits(cmd: &str, e: &El) -> Res<Vec<u8>> {
-    let field = format!("BSON field '{cmd}.authenticationRestrictions");
-    let wrong = |at: String, t: u8, want: &str| err(TYPE, format!("{field}{at}' is the wrong type '{}', expected type '{want}'", type_name(t)));
-    if e.t != ARRAY {
-        return wrong(String::new(), e.t, "array");
-    }
-    for (i, r) in iter(e.v).enumerate() {
-        if r.t != DOC {
-            return wrong(format!(".{i}"), r.t, "object");
-        }
-        if is_empty(r.v) {
-            return err(COLLECTION_IS_EMPTY, "At least one of 'clientSource' or 'serverAddress' must be set");
-        }
-        for f in iter(r.v) {
-            let key = String::from_utf8_lossy(f.key);
-            if !matches!(f.key, b"clientSource" | b"serverAddress") {
-                return err(IDL_UNKNOWN_FIELD, format!("{field}.{key}' is an unknown field."));
-            }
-            if f.t != ARRAY {
-                return wrong(format!(".{key}"), f.t, "array");
-            }
-            for (j, x) in iter(f.v).enumerate() {
-                if x.t != STR {
-                    return wrong(format!(".{key}.{j}"), x.t, "string");
-                }
-            }
-        }
-    }
-    Ok(if is_empty(e.v) { vec![] } else { e.v.to_vec() })
 }
 /// Checks the addresses in what `limits` returned.
 pub fn ranges_valid(list: &[u8]) -> Res<()> {

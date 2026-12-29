@@ -7,13 +7,13 @@ use crate::base::events::note;
 use crate::base::events::Event;
 use crate::base::fail;
 use crate::base::lock::Mutex;
-use crate::commands::auth::{self, Cred, Mech};
 use crate::types::bson::*;
 use crate::types::collation::{self, Rule};
 use crate::base::err::*;
 use crate::storage::gate;
 use crate::storage::ids::Ids;
 use crate::storage::index::*;
+use crate::storage::people::{Role, User};
 use crate::storage::spec::Kind;
 use crate::base::lock::{Lock, Reading, Writing};
 use crate::storage::log::{DEL, Edit, Hashed, LOCAL, Log, NOTE, PATCH, PUT, Place, RESTORE, rec_size};
@@ -35,13 +35,11 @@ mod build;
 mod catalog;
 mod clean;
 pub mod repair;
-mod users;
 mod write;
 use build::chooses;
 use catalog::*;
 use clean::Hurt;
 pub use catalog::Named;
-pub use users::{Role, User, uuid};
 
 /// How long a network thread waits for a lock before the command moves to the pool.
 const PATIENCE: Duration = Duration::from_millis(2);
@@ -374,7 +372,7 @@ impl Coll {
     pub fn from_entry(e: &[u8]) -> Res<(Coll, Vec<Def>)> {
         let Some(ns) = opt_str(e, "ns") else { return bad("a collection has no name") };
         let uuid = get(e, b"uuid").and_then(|u| uuid_in(&u)).unwrap_or([0; 16]);
-        let mut options = crate::language::expr::from_store(|| Options::parse(opt_doc(e, "options"), ns))?;
+        let mut options = crate::language::expr::from_store(|| Options::stored(opt_doc(e, "options"), ns))?;
         if let Some(s) = get(e, b"size") {
             options.capped = Some((s.as_i64().unwrap_or(0), opt_int(e, "max", 0))); // as catalogs had it at first
         }
@@ -574,7 +572,7 @@ pub struct Db {
     /// What collections were called before, and the optime at which that ended, as far back as the log goes.
     past: Mutex<Past>,
     /// Counts the ends of transactions, for writes that wait for one.
-    pub settled: Mutex<u64>,
+    settled: Mutex<u64>,
     pub ended: Condvar,
     pub sessions: crate::storage::txn::Sessions,
     /// Everything up to this optime is on a majority of the members: no rollback goes back further.
@@ -686,6 +684,10 @@ fn check_ns(ns: &str) -> Result<(), String> {
         _ => Err(format!("Invalid collection name: {name}")),
     }
 }
+/// A UUID as the value of a binary field.
+pub fn uuid(id: &[u8; 16]) -> Vec<u8> {
+    binary(4, id)
+}
 pub fn put_roles(o: &mut Vec<u8>, key: &str, roles: &[(String, String)]) {
     let a = o.begin_el(ARRAY, key.as_bytes());
     for (i, (r, d)) in roles.iter().enumerate() {
@@ -702,7 +704,7 @@ pub fn put_list(o: &mut Vec<u8>, key: &str, entries: impl Iterator<Item = Vec<u8
     entries.enumerate().for_each(|(i, e)| o.raw(DOC, &idx(i), &e));
     o.end(a);
 }
-fn read_roles(d: &[u8]) -> Vec<(String, String)> {
+pub fn read_roles(d: &[u8]) -> Vec<(String, String)> {
     get(d, b"roles").iter().flat_map(|r| r.items()).filter_map(|r| Some((opt_str(r.v, "role")?.into(), opt_str(r.v, "db")?.into()))).collect()
 }
 
@@ -1154,6 +1156,11 @@ impl Db {
             return err(SNAPSHOT_UNAVAILABLE, format!("Unable to read from a snapshot due to pending collection catalog changes to collection '{ns}'; please retry the operation."));
         }
         Ok(None)
+    }
+    /// Wakes those who wait for some transaction to end.
+    pub fn one_ended(&self) {
+        *self.settled.lock().unwrap() += 1;
+        self.ended.notify_all();
     }
     /// Waits a moment for some transaction to end. On a network thread the command moves to the pool instead.
     pub fn wait(&self) -> Res<()> {

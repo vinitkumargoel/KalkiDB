@@ -1095,19 +1095,24 @@ fn compact(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 
 // ---- collections and indexes ----
 
+/// Checks what the stages of a view on this namespace say.
+fn view_stages(stages: &El, ns: &str) -> Res<()> {
+    let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
+    crate::pipeline::stage::parse(stages, &crate::pipeline::stage::At { db, coll: Some(name) }).map(|_| ())
+}
 fn create(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     users::may_create(cx, cx.arg.as_str().unwrap_or(""))?;
     let ns = cx.ns()?;
     let b = cx.body;
     options::fresh(b, &ns)?;
-    let new = match Options::parse(b, &ns) {
+    let new = match Options::parse(b, &ns, view_stages) {
         // a collection that is there comes before what is wrong with the validator
         Err(e) if get(b, b"validator").is_some_and(|v| v.t == DOC) => {
             let mut rest = vec![];
             let d = rest.begin();
             iter(b).filter(|e| e.key != b"validator").for_each(|e| rest.el(&e));
             rest.end(d);
-            let Some(c) = find_any(&cx.srv.db, &cx.run, &ns)?.filter(|c| !c.is_view() && cx.run.view.is_none() && Options::parse(&rest, &ns).is_ok()) else { return Err(e) };
+            let Some(c) = find_any(&cx.srv.db, &cx.run, &ns)?.filter(|c| !c.is_view() && cx.run.view.is_none() && Options::parse(&rest, &ns, view_stages).is_ok()) else { return Err(e) };
             let have = json(&El { t: DOC, key: b"", v: &c.options().to_doc() });
             return err(NAMESPACE_EXISTS, format!("namespace '{ns}' already exists, but with different options: {have}, requested: {{ validator: {} }}", json(&get(b, b"validator").unwrap())));
         }
@@ -1972,7 +1977,7 @@ fn changed(cx: &mut Cx, ns: &str, c: &Coll) -> Res<Options> {
                 return err(INVALID_NAMESPACE, format!("Cannot modify view '{ns}' to point to an internal system.buckets collection"));
             }
         }
-        v.pipeline = opt("pipeline").map_or(Ok(EMPTY.to_vec()), |e| options::pipeline(C, &e, &ns))?;
+        v.pipeline = opt("pipeline").map_or(Ok(EMPTY.to_vec()), |e| options::pipeline(C, &e, &ns, view_stages))?;
         check_view(cx, &ns, v, c.rule)?;
     }
     Ok(new)

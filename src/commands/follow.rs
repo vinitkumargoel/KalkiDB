@@ -177,7 +177,7 @@ fn pass(srv: &crate::commands::cmd::Server, ts: u64) -> Res<()> {
     if let Some(t) = l.map(|l| EACH.saturating_sub(l.elapsed())).filter(|t| !t.is_zero()) {
         std::thread::sleep(t);
     }
-    crate::storage::txn::reach(srv, ts, "_pace")?;
+    crate::storage::txn::reach(&srv.db.log, ts, "_pace")?;
     if ts == srv.db.log.last().ts {
         srv.db.log.put(NOTE, 0, 0, &oplog::notice("noop write for change streams over several shards"))?;
     }

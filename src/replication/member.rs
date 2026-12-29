@@ -601,7 +601,7 @@ impl Owed {
         } else {
             out.pop();
             self.concern.put_error(e, out);
-            if self.retry && crate::storage::txn::retriable(e.code) {
+            if self.retry && crate::commands::transactions::retriable(e.code) {
                 out.raw(ARRAY, b"errorLabels", &V::array([V::str("RetryableWriteError")]).b);
             }
         }

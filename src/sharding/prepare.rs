@@ -17,10 +17,11 @@ use crate::storage::oplog::{self, SessionPart, part_number, session_part};
 use crate::sharding::shard::put_majority;
 use crate::commands::state;
 use crate::storage::store::{Coll, Db};
-use crate::storage::txn::{self, Key, Kind, Open};
+use crate::storage::txn::{self, Key, Kind, Open, Promise, put_by};
+use crate::commands::transactions;
 use crate::base::work;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::Ordering::*;
 use std::sync::{Arc, Condvar};
 use std::time::{Duration, Instant};
 
@@ -33,59 +34,16 @@ const PIECE: usize = 12 << 20;
 const QUIET: Duration = Duration::from_secs(2);
 const LONG: Duration = Duration::from_secs(20);
 
-struct Promise {
-    /// No earlier than this will the transaction commit.
-    from: u64,
-    /// The shard in charge, and the term of its primary.
-    by: String,
-    term: i64,
-}
 enum Run {
     Going,
     /// The answer was no, and will stay that.
     Refused(Instant),
 }
+/// The transactions that this shard is in charge of: which are being decided, and which it has refused.
 #[derive(Default)]
-pub struct Promises {
-    open: Mutex<HashMap<SessionPart, Promise>>,
-    n: AtomicUsize,
-    /// When this member became primary. Before that it saw transactions at other times than their shards agreed on.
-    since: AtomicU64,
+pub struct Verdicts {
     runs: Mutex<HashMap<SessionPart, Run>>,
     ended: Condvar,
-    /// Held while records of another member are applied.
-    pub copying: Mutex<()>,
-}
-impl Promises {
-    /// Waits until it is known what came of everything promised for a time up to this one.
-    pub fn decided(&self, db: &Db, upto: u64) -> Res<()> {
-        while self.n.load(Acquire) > 0 && self.open.lock().unwrap().values().any(|p| p.from <= upto) {
-            db.wait()?;
-        }
-        Ok(())
-    }
-    pub fn none(&self) -> bool {
-        self.n.load(Acquire) == 0
-    }
-    /// Refuses to read at times of which this member does not know enough.
-    pub fn known(&self, at: Option<u64>) -> Res<()> {
-        if at.is_some_and(|t| t < self.since.load(Acquire)) { err(SNAPSHOT_UNAVAILABLE, "Unable to read from a snapshot: this member was not primary at that time") } else { Ok(()) }
-    }
-    pub fn reigns(&self, ts: u64) {
-        self.since.store(ts, Release);
-        // what this member once refused, another may have allowed since
-        self.runs.lock().unwrap().retain(|_, r| matches!(r, Run::Going));
-    }
-    fn put(&self, part: &SessionPart, p: Promise) {
-        let mut o = self.open.lock().unwrap();
-        o.insert(*part, p);
-        self.n.store(o.len(), Release);
-    }
-    fn drop(&self, part: &SessionPart) {
-        let mut o = self.open.lock().unwrap();
-        o.remove(part);
-        self.n.store(o.len(), Release);
-    }
 }
 fn gone<T>(part: &SessionPart) -> Res<T> {
     err(NO_SUCH_TRANSACTION, format!("Transaction with {{ txnNumber: {} }} has been aborted.", part_number(part)))
@@ -103,15 +61,6 @@ fn part_of(cx: &Cx) -> Res<SessionPart> {
 fn put_part(o: &mut Vec<u8>, name: &str, part: &SessionPart) {
     o.bin(name, 0, part);
 }
-fn ring(db: &Db) {
-    *db.settled.lock().unwrap() += 1;
-    db.ended.notify_all();
-}
-fn changed(c: &Changes) -> Vec<Arc<Coll>> {
-    let over = c.over.lock().unwrap();
-    c.used.lock().unwrap().values().filter(|x| over.contains_key(&x.id)).cloned().collect()
-}
-
 // ---- the shard that promises ----
 
 /// Has the open transaction of a session promise to commit. Gives the earliest time it can do that; 0: it has nothing to do.
@@ -142,10 +91,8 @@ pub fn prepare(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 s.kind = k;
                 match s.kind {
                     Kind::Prepared(_) => {
-                        let mut all = db.sessions.promises.open.lock().unwrap();
-                        let Some(p) = all.get_mut(&part) else { return gone(&part) };
-                        p.term = p.term.max(term);
-                        o.raw(TS, b"at", &p.from.to_le_bytes());
+                        let Some(from) = db.sessions.promises.again(&part, term) else { return gone(&part) };
+                        o.raw(TS, b"at", &from.to_le_bytes());
                         return Ok(());
                     }
                     // told before, by a run that nobody saw the end of; or it only read
@@ -168,7 +115,7 @@ pub fn prepare(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         Ok(p) if doomed => {
             forget(db, &part);
-            let_go(db, &part, &open);
+            txn::let_go(db, &part, &open);
             s.kind = Kind::Aborted;
             _ = p;
             gone(&part)
@@ -185,7 +132,7 @@ pub fn prepare(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     };
     s.done();
     drop(s);
-    ring(db);
+    db.one_ended();
     o.raw(TS, b"at", &r?.to_le_bytes());
     Ok(())
 }
@@ -199,7 +146,7 @@ fn promise(db: &Arc<Db>, part: &SessionPart, open: &Open, by: String, term: i64)
         db.sessions.committed.fetch_add(1, Relaxed);
         return Ok(0);
     }
-    let colls = changed(c);
+    let colls = c.changed();
     let mut held: Vec<&Arc<Coll>> = vec![];
     let r = (|| {
         for x in &colls {
@@ -210,15 +157,7 @@ fn promise(db: &Arc<Db>, part: &SessionPart, open: &Open, by: String, term: i64)
             x.promised.fetch_add(1, AcqRel);
             held.push(x);
         }
-        let p = &db.sessions.promises;
-        let from = {
-            // whoever opened a snapshot before this has an earlier time, and whoever does it from now on sees this
-            let mut all = p.open.lock().unwrap();
-            let from = db.log.ahead();
-            all.insert(*part, Promise { from, by: by.clone(), term });
-            p.n.store(all.len(), Release);
-            from
-        };
+        let from = db.sessions.promises.make(&db.log, part, &by, term);
         let all = written(c, &colls);
         let n = all.len().div_ceil(PIECE).max(1);
         for (i, b) in all.chunks(PIECE).enumerate() {
@@ -273,13 +212,6 @@ fn forget(db: &Db, part: &SessionPart) {
         }
     }
 }
-/// Gives back what a transaction that had promised kept others from.
-fn let_go(db: &Db, part: &SessionPart, o: &Open) {
-    let c = o.view.txn.as_ref().unwrap();
-    changed(c).iter().for_each(|x| _ = x.promised.fetch_sub(1, AcqRel));
-    c.settle(db);
-    db.sessions.promises.drop(part);
-}
 /// Carries out what was decided: `at` is when the transaction commits, None: never.
 pub fn decide(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let part = part_of(cx)?;
@@ -305,7 +237,7 @@ fn carry_out(srv: &Server, part: &SessionPart, at: Option<u64>, term: i64) -> Re
         match std::mem::take(&mut s.kind) {
             Kind::Prepared(x) => {
                 // a primary that has been replaced may still try to take back what the new one goes on with
-                if at.is_none() && db.sessions.promises.open.lock().unwrap().get(part).is_some_and(|p| p.term > term) {
+                if at.is_none() && db.sessions.promises.term(part).is_some_and(|t| t > term) {
                     s.kind = Kind::Prepared(x);
                     return err(NO_SUCH_TRANSACTION, "a newer primary is in charge of this transaction");
                 }
@@ -328,15 +260,15 @@ fn carry_out(srv: &Server, part: &SessionPart, at: Option<u64>, term: i64) -> Re
         Some(t) => {
             db.log.advance(t);
             let c = open.view.txn.as_ref().unwrap();
-            let colls = changed(c);
-            txn::reach(srv, t, "commit").and_then(|_| c.commit(db, open.view.snap.ts, part, Some(t))).inspect(|_| {
+            let colls = c.changed();
+            txn::reach(&db.log, t, "commit").and_then(|_| c.commit(db, open.view.snap.ts, part, Some(t))).inspect(|_| {
                 colls.iter().for_each(|x| _ = x.promised.fetch_sub(1, AcqRel));
                 db.sessions.promises.drop(part);
                 db.sessions.committed.fetch_add(1, Relaxed);
             })
         }
         None => {
-            let_go(db, part, &open);
+            txn::let_go(db, part, &open);
             db.sessions.aborted.fetch_add(1, Relaxed);
             Ok(0)
         }
@@ -354,29 +286,21 @@ fn carry_out(srv: &Server, part: &SessionPart, at: Option<u64>, term: i64) -> Re
             Err(e)
         }
         Err(e) => {
-            let_go(db, part, &open);
+            txn::let_go(db, part, &open);
             s.kind = Kind::None;
             Err(e)
         }
     };
     s.done();
     drop(s);
-    ring(db);
+    db.one_ended();
     r
-}
-/// This member is not primary any more: the promises stay in the data, but what they keep others from is for the primary to say.
-pub fn put_by(db: &Db) {
-    for (k, s) in db.sessions.pick(|s| matches!(s.kind, Kind::Prepared(_))) {
-        let mut s = s.lock().unwrap();
-        if let Kind::Prepared(o) = std::mem::take(&mut s.kind) {
-            let_go(db, &session_part(&k, s.num), &o);
-        }
-    }
-    ring(db);
 }
 /// Takes up the promises of the primary before this one. Nobody can write yet.
 pub fn reopen(srv: &Server) -> Res<()> {
     let db = &srv.db;
+    // what this member once refused, another may have allowed since
+    srv.mesh.as_ref().unwrap().shard.verdicts.runs.lock().unwrap().retain(|_, r| matches!(r, Run::Going));
     if db.coll(PROMISED)?.is_none() {
         return Ok(());
     }
@@ -399,7 +323,7 @@ pub fn reopen(srv: &Server) -> Res<()> {
         let changes: Vec<u8> = docs.iter().filter_map(|d| get(d, b"changes")).flat_map(|e| e.v[5..].to_vec()).collect();
         let open = again(srv, snap, &changes)?;
         let p = Promise { from: get(&docs[0], b"from").map_or(0, |e| rd64(e.v)), by: opt_str(&docs[0], "by").unwrap_or("").into(), term: 0 };
-        db.sessions.promises.put(&part, p);
+        db.sessions.promises.take_up(&part, p);
         (s.num, s.kind) = (part_number(&part), Kind::Prepared(Box::new(open)));
         s.done();
     }
@@ -439,10 +363,10 @@ fn again(srv: &Server, snap: Snap, ops: &[u8]) -> Res<Open> {
             op.extras = get(d, b"extras").map_or(vec![], |e| e.v[5..].to_vec());
         }
     }
-    changed(&c).iter().for_each(|x| _ = x.promised.fetch_add(1, AcqRel));
+    c.changed().iter().for_each(|x| _ = x.promised.fetch_add(1, AcqRel));
     let shard = &srv.mesh.as_ref().unwrap().shard;
-    let passes = names.iter().flat_map(|n| [shard.hold(n), shard.hold(n.split('.').next().unwrap())]).collect();
-    Ok(Open { view: View { snap, txn: Some(Arc::new(c)), told: false }, started: Instant::now(), level: String::new(), api: String::new(), passes })
+    let keeps = names.iter().flat_map(|n| [shard.hold(n), shard.hold(n.split('.').next().unwrap())]).map(|p| Box::new(p) as _).collect();
+    Ok(Open { view: View { snap, txn: Some(Arc::new(c)), told: false }, started: Instant::now(), level: String::new(), api: String::new(), keeps })
 }
 
 // ---- the shard in charge ----
@@ -452,7 +376,7 @@ fn again(srv: &Server, snap: Snap, ops: &[u8]) -> Res<Open> {
 pub fn commit(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let srv = cx.srv;
     let Some(lsid) = get(cx.body, b"session").filter(|s| s.t == DOC) else { return bad("_commit needs a session") };
-    let part = session_part(&txn::key(cx, lsid.v)?, cx.arg.as_i64().unwrap_or(0));
+    let part = session_part(&txn::key(&cx.sess.users, lsid.v)?, cx.arg.as_i64().unwrap_or(0));
     let shards: Vec<String> = get(cx.body, b"shards").iter().flat_map(|a| a.items()).filter_map(|e| e.as_str().map(str::to_string)).collect();
     let Some(run) = begin(srv, &part, shards.is_empty())? else { return Ok(()) };
     let (at, shards) = match &run.note {
@@ -477,7 +401,7 @@ struct Charge<'a> {
 }
 impl Drop for Charge<'_> {
     fn drop(&mut self) {
-        let p = &self.srv.db.sessions.promises;
+        let p = &self.srv.mesh.as_ref().unwrap().shard.verdicts;
         let mut r = p.runs.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(r.get(&self.part), Some(Run::Going)) {
             r.remove(&self.part);
@@ -489,7 +413,7 @@ impl Drop for Charge<'_> {
 /// None: it is committed on all shards already. `refuse`: if nothing has been decided, the answer is no from now on.
 fn begin<'a>(srv: &'a Server, part: &SessionPart, refuse: bool) -> Res<Option<Charge<'a>>> {
     let db = &srv.db;
-    let p = &db.sessions.promises;
+    let Some(p) = srv.mesh.as_ref().map(|m| &m.shard.verdicts) else { return gone(part) };
     let mut runs = p.runs.lock().unwrap();
     loop {
         if !db.log.can_write() {
@@ -601,10 +525,10 @@ fn vote(srv: &Server, run: &Charge, shards: &[String]) -> Res<u64> {
     }
     if let Some(e) = no {
         // whoever asks from now on hears that it is not committed
-        db.sessions.promises.runs.lock().unwrap().insert(*part, Run::Refused(Instant::now()));
+        srv.mesh.as_ref().unwrap().shard.verdicts.runs.lock().unwrap().insert(*part, Run::Refused(Instant::now()));
         sure(srv)?;
         send(srv, shards, Duration::from_secs(5), &ask("_decide"));
-        return if txn::transient(e.code) { Err(e) } else { err(NO_SUCH_TRANSACTION, format!("Transaction was aborted :: caused by :: {}", e.msg)) };
+        return if transactions::transient(e.code) { Err(e) } else { err(NO_SUCH_TRANSACTION, format!("Transaction was aborted :: caused by :: {}", e.msg)) };
     }
     if at == 0 {
         return Ok(0); // nobody had anything to change
@@ -644,7 +568,7 @@ pub fn outcome(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if !cx.srv.db.log.can_write() {
         return err(NOT_PRIMARY, "not primary");
     }
-    if matches!(cx.srv.db.sessions.promises.runs.lock().unwrap().get(&part), Some(Run::Going)) {
+    if cx.srv.mesh.as_ref().is_some_and(|m| matches!(m.shard.verdicts.runs.lock().unwrap().get(&part), Some(Run::Going))) {
         return Ok(()); // it will hear
     }
     match begin(cx.srv, &part, true) {
@@ -674,7 +598,7 @@ pub fn tend(srv: &Server) -> Res<()> {
     if some(DECIDED)? {
         for d in state::rows(srv, DECIDED, vec![])? {
             let Some(part) = get(&d, b"txn").and_then(|e| e.v.get(5..)).and_then(|v| v.try_into().ok()) else { continue };
-            if db.sessions.promises.runs.lock().unwrap().contains_key(&part) {
+            if srv.mesh.as_ref().unwrap().shard.verdicts.runs.lock().unwrap().contains_key(&part) {
                 continue;
             }
             if let Some(run) = begin(srv, &part, false)?
@@ -692,7 +616,7 @@ pub fn tend(srv: &Server) -> Res<()> {
         }
         let part = session_part(&k, s.num);
         // until the answer is here, or lost for good, this shard promises nothing again
-        let Some((by, term)) = db.sessions.promises.open.lock().unwrap().get(&part).map(|p| (p.by.clone(), p.term)) else { continue };
+        let Some((by, term)) = db.sessions.promises.by(&part) else { continue };
         let kind = std::mem::take(&mut s.kind);
         s.busy = true;
         drop(s);
@@ -706,7 +630,7 @@ pub fn tend(srv: &Server) -> Res<()> {
         s.kind = kind;
         s.done();
         drop(s);
-        ring(db);
+        db.one_ended();
         if !db.log.can_write() {
             put_by(db);
             return Ok(());

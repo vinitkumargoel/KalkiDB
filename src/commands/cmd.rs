@@ -57,6 +57,7 @@ use crate::commands::state;
 use crate::commands::status::{self, Stats};
 use crate::storage::store::{Catalog, Coll, Db, Made, USED, USES};
 use crate::network::tls::Tls;
+use crate::commands::transactions;
 use crate::storage::txn::{self, Held};
 use crate::language::update::Update;
 use crate::commands::upkeep;
@@ -81,7 +82,7 @@ use args::{takes, unknown, names, STABLE, stable};
 pub use cursors::open_cursor;
 use cursors::{get_more, kill_cursors};
 #[allow(unused_imports)] // some are for the embed build, or for other files alone
-pub use writes::{ends_all, ready, may_write, fit, insert_all, Wrote, Names, update_one, starts_over, supplied, delete_one, statement, explained, modification};
+pub use writes::{ready, may_write, fit, insert_all, Wrote, Names, update_one, starts_over, supplied, delete_one, statement, explained, modification};
 use writes::{WriteErrors, fits, insert, not_stable, update, delete, find_and_modify};
 
 const BATCH_BYTES: usize = 16 << 20;
@@ -772,7 +773,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         // a document that belongs on another shard now has not been changed here, and of a view that is not all here nothing has
         // been read: the router goes on from there
         let why = r.as_ref().err().map(|e| e.code).or(cx.failed.then_some(1)).filter(|c| !matches!(*c, WOULD_CHANGE_OWNING_SHARD | COMMAND_ON_SHARDED_VIEW_NOT_SUPPORTED_ON_MONGOD));
-        txn::leave(h, name, why, moved);
+        h.leave(name, why, moved);
     }
     let mut unmet = false;
     let failed = match r {
@@ -794,8 +795,8 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
             });
             let mut e = in_script(e, name, &cx.ns.take().unwrap_or_else(|| arg.as_str().map_or_else(|| format!("{db}.$cmd.{name}"), |c| format!("{db}.{c}"))));
             let label = match txn {
-                Some(true) if if op_ends(name) { (txn::transient(e.code) && !txn::retriable(e.code)) && (e.code != NO_SUCH_TRANSACTION || short.is_none()) } else { txn::transient(e.code) || part == Part::Router && crate::sharding::across::transient(e.code) } => "TransientTransactionError",
-                Some(t) if txn::retriable(e.code) && (!t || op_ends(name)) => "RetryableWriteError",
+                Some(true) if if op_ends(name) { (transactions::transient(e.code) && !transactions::retriable(e.code)) && (e.code != NO_SUCH_TRANSACTION || short.is_none()) } else { transactions::transient(e.code) || part == Part::Router && crate::sharding::across::transient(e.code) } => "TransientTransactionError",
+                Some(t) if transactions::retriable(e.code) && (!t || op_ends(name)) => "RetryableWriteError",
                 _ => "",
             };
             let mut labels = vec![];
@@ -806,10 +807,10 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
                 }
             } else if matches!(e.code, CHANGE_STREAM_FATAL_ERROR | CHANGE_STREAM_HISTORY_LOST | SHARD_REMOVED_ERROR) {
                 labels.push("NonResumableChangeStreamError");
-            } else if (txn::retriable(e.code) || matches!(e.code, STALE_CONFIG | STALE_EPOCH | RETRY_CHANGE_STREAM | FAILED_TO_SATISFY_READ_PREFERENCE | QUERY_PLAN_KILLED)) && cx.streams() {
+            } else if (transactions::retriable(e.code) || matches!(e.code, STALE_CONFIG | STALE_EPOCH | RETRY_CHANGE_STREAM | FAILED_TO_SATISFY_READ_PREFERENCE | QUERY_PLAN_KILLED)) && cx.streams() {
                 labels.push("ResumableChangeStreamError");
             }
-            if txn::overloaded(e.code) {
+            if transactions::overloaded(e.code) {
                 labels.push("SystemOverloadedError");
             }
             if let Some(l) = &cx.fault.labels {
@@ -850,7 +851,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
                     if l.len() > EMPTY.len() {
                         o.raw(ARRAY, b"errorLabels", l);
                     }
-                } else if (txn == Some(false) || op_ends(name)) && txn::retriable(opt_int(&w, "code", 0) as i32) {
+                } else if (txn == Some(false) || op_ends(name)) && transactions::retriable(opt_int(&w, "code", 0) as i32) {
                     o.raw(ARRAY, b"errorLabels", &V::array([V::str("RetryableWriteError")]).b);
                 }
             }
@@ -1294,11 +1295,11 @@ impl<'a> Cx<'a> {
         self.hears()?;
         let log = &self.srv.db.log;
         oplog::begin(None);
-        self.held = txn::enter(self)?;
+        self.held = transactions::enter(self)?;
         if let Some(h) = &self.held {
             oplog::begin(Some(*h.part()));
             if h.in_txn() {
-                txn::fits(self)?;
+                transactions::fits(self)?;
             }
         }
         repl::readable(self)?;
@@ -1322,7 +1323,7 @@ impl<'a> Cx<'a> {
             }
             if shared && level == "majority" && !is_change_stream(self.body) {
                 if after > log.last().ts && log.can_write() {
-                    txn::reach(self.srv, after, "afterClusterTime")?;
+                    txn::reach(log, after, "afterClusterTime")?;
                 }
                 return self.common_view(after, false);
             }
@@ -1333,7 +1334,7 @@ impl<'a> Cx<'a> {
                         waits::sleeps(waits::Why::Members);
                         return self.await_others();
                     }
-                    txn::reach(self.srv, t, "afterClusterTime")?;
+                    txn::reach(log, t, "afterClusterTime")?;
                 }
                 self.srv.db.sessions.promises.decided(&self.srv.db, t)?;
             }
@@ -1341,14 +1342,14 @@ impl<'a> Cx<'a> {
                 if !matches!(self.name, "find" | "aggregate" | "distinct") {
                     return err(INVALID_OPTIONS, format!("{} command does not support read concern snapshot outside of a transaction", self.name));
                 }
-                let (at, _) = txn::snapshot_of(self)?;
+                let (at, _) = transactions::snapshot_of(self)?;
                 if shared && at.is_none() {
                     return self.common_view(after, true);
                 }
                 if let Some(t) = at.filter(|_| shared) {
                     self.is_common(t)?;
                 }
-                let snap = txn::snapshot(self, at)?;
+                let snap = txn::snapshot(&self.srv.db, at)?;
                 self.keep(&snap);
                 self.run.view = Some(View { snap, txn: None, told: true });
             }
@@ -1976,7 +1977,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 fn end_txn(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let Some(h) = &mut cx.held else { return err(ILLEGAL_OPERATION, server::no_set("Transaction numbers are only allowed on a replica set member or mongos")) };
-    if cx.name == "abortTransaction" { txn::rollback(h) } else { txn::commit(h).map(|_| ()) }
+    if cx.name == "abortTransaction" { h.rollback() } else { h.commit().map(|_| ()) }
 }
 /// The collections a pipeline on `from` reads, and the right that takes for each.
 pub fn reads(db: &str, from: &str, p: &El) -> Res<Vec<agg::Need>> {

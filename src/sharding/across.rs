@@ -8,7 +8,8 @@ use crate::sharding::mesh::{self, Mesh};
 use crate::types::bson::doc;
 use crate::sharding::router::{self, again};
 use crate::sharding::shard::put_majority;
-use crate::storage::txn::{self, Key};
+use crate::commands::transactions;
+use crate::storage::txn::Key;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -65,7 +66,7 @@ fn aborted<T>(num: i64) -> Res<T> {
 /// Finds the transaction a command belongs to, or begins it.
 pub fn enter(cx: &mut Cx) -> Res<()> {
     NOW.set(None);
-    let Some((key, num, true, start)) = txn::asked(cx)? else { return Ok(()) };
+    let Some((key, num, true, start)) = transactions::asked(cx)? else { return Ok(()) };
     let ends = matches!(cx.name, "commitTransaction" | "abortTransaction");
     let all = &cx.srv.mesh.as_ref().unwrap().txns.0;
     let there = all.lock().unwrap().get(&key).cloned();
@@ -100,7 +101,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
         let t = Arc::new(Mutex::new(Txn { num, state: State::Open, shards: vec![], concern, began: now, used: Instant::now() }));
         all.lock().unwrap().insert(key, t.clone());
         NOW.set(Some(t));
-        return txn::fits(cx);
+        return transactions::fits(cx);
     }
     let Some(t) = there.filter(|_| num == was) else {
         if cx.name == "commitTransaction" {
@@ -119,7 +120,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
         _ => {}
     }
     NOW.set(Some(t));
-    if ends { Ok(()) } else { txn::fits(cx) }
+    if ends { Ok(()) } else { transactions::fits(cx) }
 }
 fn names(t: &Txn) -> Vec<String> {
     t.shards.iter().map(|s| s.name.clone()).collect()
@@ -294,5 +295,5 @@ fn ask(cx: &Cx, m: &Mesh, at: &str, num: i64, shards: &[String]) -> Res<()> {
 }
 /// Does the transaction have to be run again as a whole after this?
 pub fn transient(code: i32) -> bool {
-    again(code) || txn::transient(code) || mesh::lost(code) || code == FAILED_TO_SATISFY_READ_PREFERENCE
+    again(code) || transactions::transient(code) || mesh::lost(code) || code == FAILED_TO_SATISFY_READ_PREFERENCE
 }

@@ -8,7 +8,7 @@ use crate::types::bson::*;
 use crate::commands::cmd::{Cx, MAX_STRANGER, Outcome, Server, Session, Who, handle};
 use crate::base::err::*;
 use crate::commands::rights::On;
-use crate::storage::store::User;
+use crate::storage::people::User;
 use crate::network::tls::Secure;
 use crate::{doors::agents, doors::apps, doors::data_api, commands::diary, doors::http, doors::mcp, commands::recent, commands::status, base::waits};
 use aws_lc_rs::constant_time;

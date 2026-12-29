@@ -58,6 +58,10 @@ pub fn missing<T>(at: &str) -> Res<T> {
 pub fn unknown_field<T>(at: &str) -> Res<T> {
     err(40415, format!("BSON field '{at}' is an unknown field."))
 }
+/// Does this error end a whole command, and not just one of its statements?
+pub fn ends_all(e: &Err) -> bool {
+    matches!(e.code, OFFLOAD | TIMEOUT | INTERRUPTED | WRITE_CONFLICT | NOT_PRIMARY | LOCK_TIMEOUT | SNAPSHOT_UNAVAILABLE)
+}
 /// The codeName of a reply: codes without a name are called by their number.
 pub fn code_text(code: i32) -> std::borrow::Cow<'static, str> {
     match code_name(code) {

@@ -20,5 +20,6 @@ pub mod session;
 pub mod shape;
 pub mod state;
 pub mod status;
+pub mod transactions;
 pub mod upkeep;
 pub mod users;

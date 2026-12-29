@@ -61,7 +61,7 @@ pub fn check_own(cx: &Cx, e: &El) -> Res<()> {
         match x.key {
             b"id" | b"txnUUID" | b"uid" if x.t != BIN => return wrong(&field(&key), &x, "binData"),
             b"id" | b"txnUUID" => {
-                check_uuid(&x, &field(&key))?;
+                uuid_checked(&x, &field(&key))?;
                 *(if x.key == b"id" { &mut id } else { &mut inner }) = true;
             }
             b"uid" => check_uid(&x, &field(&key))?,
@@ -77,21 +77,6 @@ pub fn check_own(cx: &Cx, e: &El) -> Res<()> {
         return err(INVALID_OPTIONS, "Internal sessions are not supported outside of transactions");
     }
     Ok(())
-}
-fn subtype(t: u8) -> &'static str {
-    match t {
-        0 => "general",
-        1 => "function",
-        2 => "byte(deprecated)",
-        3 => "UUID(deprecated)",
-        5 => "MD5",
-        6 => "encrypt",
-        7 => "column",
-        8 => "sensitive",
-        9 => "vector",
-        128.. => "Custom",
-        _ => "invalid",
-    }
 }
 /// Checks a required name.
 fn named_by(d: &El, k: &str, at: &str) -> Res<()> {
@@ -111,14 +96,6 @@ fn check_uid(e: &El, at: &str) -> Res<()> {
     }
     if e.v.len() != 37 { err(UNSUPPORTED_FORMAT, format!("Unsupported SHA256Block hash length: {}", e.v.len() - 5)) } else { Ok(()) }
 }
-/// Checks binary data that has to be a UUID.
-pub fn check_uuid(e: &El, at: &str) -> Res<()> {
-    if e.v[4] != 4 {
-        return err(TYPE, format!("BSON field '{at}' is the wrong binData type '{}', expected type 'UUID'", subtype(e.v[4])));
-    }
-    if e.v.len() != 21 { err(INVALID_UUID, "uuid must be a 16-byte binary field with UUID (4) subtype") } else { Ok(()) }
-}
-
 /// Checks the cluster time a client passes along. 
 pub fn cluster_time(name: &str, e: &El) -> Res<()> {
     if e.is_nullish() {
@@ -158,7 +135,7 @@ pub fn check_id(e: &El, at: &str) -> Res<()> {
     if id.t != BIN {
         return err(TYPE, format!("BSON field '{at}.id' is the wrong type '{}', expected type 'binData'", type_name(id.t)));
     }
-    check_uuid(&id, &format!("{at}.id"))
+    uuid_checked(&id, &format!("{at}.id"))
 }
 
 // ---- write concerns ----
@@ -422,7 +399,7 @@ pub fn end(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let mut keys = vec![];
     for s in &all {
         check_id(s, of)?;
-        keys.push(txn::key(cx, s.v)?);
+        keys.push(txn::key(&cx.sess.users, s.v)?);
     }
     let me = cx.sess.users.clone();
     if all.is_empty() {

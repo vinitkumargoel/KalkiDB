@@ -259,7 +259,7 @@ pub fn option(cmd: &str, e: &El, body: &[u8]) -> Res<()> {
         b"help" | b"mayBypassWriteBlocking" | b"coordinator" | b"expectPrefix" | b"apiStrict" | b"apiDeprecationErrors" => is(&at(), e, BOOL),
         b"apiVersion" => is(&at(), e, STR),
         b"stmtId" => is(&at(), e, I32),
-        b"collectionUUID" if takes_uuid(cmd) => is(&at(), e, BIN).and_then(|_| crate::commands::session::check_uuid(e, &at())),
+        b"collectionUUID" if takes_uuid(cmd) => is(&at(), e, BIN).and_then(|_| uuid_checked(e, &at())),
         b"term" if cmd == "getMore" => is(&at(), e, I64),
         b"lastKnownCommittedOpTime" if cmd == "getMore" && e.t != DOC => err(10065, "invalid parameter: expected an object (lastKnownCommittedOpTime)"),
         b"clientOperationKey" => is(&at(), e, BIN),

@@ -4,10 +4,6 @@ use crate::types::bson::doc;
 use crate::base::events;
 use crate::base::cluster_part;
 use super::*;
-/// Does this error end a whole command, and not just one of its statements?
-pub fn ends_all(e: &Err) -> bool {
-    matches!(e.code, OFFLOAD | TIMEOUT | INTERRUPTED | WRITE_CONFLICT | NOT_PRIMARY | LOCK_TIMEOUT | SNAPSHOT_UNAVAILABLE)
-}
 /// Past this much in the writeErrors of one reply, further entries come without their details (errInfo): one for each document
 /// of a batch makes a reply that the client can't take.
 const DETAILS: usize = 16 << 20;

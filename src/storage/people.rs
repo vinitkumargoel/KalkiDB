@@ -1,5 +1,11 @@
 //! Users and roles: what is kept of each, and how it is read and written.
-use super::*;
+use crate::base::err::*;
+use crate::storage::store::{put_roles, read_roles};
+use crate::types::bson::*;
+use passwords::{Cred, Mech};
+
+pub mod passwords;
+pub mod privileges;
 
 #[derive(Clone)]
 pub struct User {
@@ -68,7 +74,7 @@ impl User {
         let cred = |m: Mech| get(c, m.name().as_bytes()).map_or(Some(None), |x| Cred::parse(x.v, m).map(Some));
         let (db, name) = (opt_str(d, "db")?.to_string(), opt_str(d, "user").filter(|n| !n.is_empty())?.to_string());
         let id = get(d, b"userId").filter(|u| u.t == BIN).and_then(|u| uuid_in(&u));
-        let limits = get(d, b"authenticationRestrictions").map_or(Some(vec![]), |l| auth::limits("createUser", &l).ok())?;
+        let limits = get(d, b"authenticationRestrictions").map_or(Some(vec![]), |l| limits("createUser", &l).ok())?;
         let late = iter(d).position(|e| e.key == b"authenticationRestrictions") > iter(d).position(|e| e.key == b"roles");
         let u = User {
             late,
@@ -112,17 +118,44 @@ impl Role {
     }
     pub fn parse(d: &[u8]) -> Option<Role> {
         let privileges = get(d, b"privileges").iter().flat_map(|p| p.items()).map(|p| p.v.to_vec()).collect::<Vec<_>>();
-        let limits = get(d, b"authenticationRestrictions").map_or(Some(vec![]), |l| auth::limits("createRole", &l).ok())?;
+        let limits = get(d, b"authenticationRestrictions").map_or(Some(vec![]), |l| limits("createRole", &l).ok())?;
         let r = Role { db: opt_str(d, "db")?.into(), name: opt_str(d, "role").filter(|n| !n.is_empty())?.into(), roles: read_roles(d), privileges, limits };
-        r.privileges.iter().all(|p| crate::commands::rights::parse("", p).is_ok()).then_some(r)
+        r.privileges.iter().all(|p| privileges::parse("", p).is_ok()).then_some(r)
     }
 }
-/// A UUID as the value of a binary field.
-pub fn uuid(id: &[u8; 16]) -> Vec<u8> {
-    binary(4, id)
+/// Checks an 'authenticationRestrictions' and returns what to keep: the array, or nothing when it is empty.
+pub fn limits(cmd: &str, e: &El) -> Res<Vec<u8>> {
+    let field = format!("BSON field '{cmd}.authenticationRestrictions");
+    let wrong = |at: String, t: u8, want: &str| err(TYPE, format!("{field}{at}' is the wrong type '{}', expected type '{want}'", type_name(t)));
+    if e.t != ARRAY {
+        return wrong(String::new(), e.t, "array");
+    }
+    for (i, r) in iter(e.v).enumerate() {
+        if r.t != DOC {
+            return wrong(format!(".{i}"), r.t, "object");
+        }
+        if is_empty(r.v) {
+            return err(COLLECTION_IS_EMPTY, "At least one of 'clientSource' or 'serverAddress' must be set");
+        }
+        for f in iter(r.v) {
+            let key = String::from_utf8_lossy(f.key);
+            if !matches!(f.key, b"clientSource" | b"serverAddress") {
+                return err(IDL_UNKNOWN_FIELD, format!("{field}.{key}' is an unknown field."));
+            }
+            if f.t != ARRAY {
+                return wrong(format!(".{key}"), f.t, "array");
+            }
+            for (j, x) in iter(f.v).enumerate() {
+                if x.t != STR {
+                    return wrong(format!(".{key}.{j}"), x.t, "string");
+                }
+            }
+        }
+    }
+    Ok(if is_empty(e.v) { vec![] } else { e.v.to_vec() })
 }
 /// A user as catalogs kept them before there were several ways to sign in.
-pub(super) fn old_user(d: &[u8]) -> Option<User> {
+fn old_user(d: &[u8]) -> Option<User> {
     let bin = |k: &[u8]| Some(get(d, k)?.v.get(5..)?.to_vec());
     let (db, name) = (opt_str(d, "db")?.to_string(), opt_str(d, "user")?.to_string());
     let c = Cred { rounds: opt_int(d, "iter", 0) as u32, salt: bin(b"salt")?, stored: bin(b"stored")?, server: bin(b"server")? };
