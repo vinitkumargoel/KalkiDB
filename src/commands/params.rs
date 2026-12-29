@@ -3,7 +3,8 @@ use crate::commands::auth::{Mech, X509};
 use crate::types::bson::*;
 use crate::commands::cmd::{Cx, generic};
 use crate::base::err::*;
-use crate::{engine::plan, storage::mvcc, network::tls, storage::txn};
+use crate::engine::plan;
+use crate::storage::{mvcc, txn};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::{LazyLock, RwLock};
@@ -11,6 +12,9 @@ use std::sync::{LazyLock, RwLock};
 /// The parameters in order: a name; its kind (i 32 bits, l 64 bits, d a fraction, b true or false, s text); letters for what
 /// holds of it (s and r: can be set at startup and at runtime, e: has an effect here); its value; and its bound.
 const TABLE: &str = include_str!("params.txt");
+/// How many clients have to encrypt: the values of tlsMode and those of its older name, sslMode.
+pub const TLS_MODES: [&str; 4] = ["disabled", "allowTLS", "preferTLS", "requireTLS"];
+pub const OLD_TLS_MODES: [&str; 4] = ["disabled", "allowSSL", "preferSSL", "requireSSL"];
 
 struct Param {
     name: &'static str,
@@ -27,7 +31,7 @@ static ALL: LazyLock<Vec<Param>> = LazyLock::new(|| {
     };
     TABLE.lines().map(part).collect()
 });
-/// Values that were changed.
+/// Values that were changed. They are those of the process, as in MongoDB: the databases of a library share them.
 static SET: RwLock<BTreeMap<&str, V>> = RwLock::new(BTreeMap::new());
 /// requireApiVersion, which each command looks at.
 pub static NEEDS_API: AtomicBool = AtomicBool::new(false);
@@ -259,12 +263,12 @@ fn value(cx: &Cx, p: &Param) -> V<'static> {
             V::new(DOC, &o)
         }
         "logComponentVerbosity" => levels(),
-        "tlsMode" => V::str(tls::MODES[mode(cx)]),
-        "sslMode" => V::str(tls::OLD_MODES[mode(cx)]),
+        "tlsMode" => V::str(TLS_MODES[mode(cx)]),
+        "sslMode" => V::str(OLD_TLS_MODES[mode(cx)]),
         _ => p.get(),
     }
 }
-/// The place of the TLS mode in tls::MODES.
+/// The place of the TLS mode in TLS_MODES.
 fn mode(cx: &Cx) -> usize {
     cx.srv.tls.as_ref().map_or(0, |t| t.mode())
 }
@@ -273,7 +277,7 @@ fn plain_text(e: &El) -> String {
 }
 /// While the server runs, the TLS mode can only become one step stricter.
 fn next_mode(cx: &Cx, name: &str, e: &El) -> Res<V<'static>> {
-    let (names, to) = (if name == "tlsMode" { tls::MODES } else { tls::OLD_MODES }, plain_text(e));
+    let (names, to) = (if name == "tlsMode" { TLS_MODES } else { OLD_TLS_MODES }, plain_text(e));
     let Some(i) = names.iter().position(|m| *m == to) else {
         return bad(format!("Invalid {name} setting '{to}', expected one of: '{}', '{}', '{}', or '{}'", names[0], names[1], names[2], names[3]));
     };
@@ -377,7 +381,7 @@ pub fn set_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     for (p, v) in new {
         if matches!(p.name, "tlsMode" | "sslMode") {
             was.push((p.name, value(cx, p)));
-            let names = if p.name == "tlsMode" { tls::MODES } else { tls::OLD_MODES };
+            let names = if p.name == "tlsMode" { TLS_MODES } else { OLD_TLS_MODES };
             if let Some(t) = &cx.srv.tls {
                 t.set_mode(names.iter().position(|m| v.el().as_str() == Some(m)).unwrap_or(0));
             }
