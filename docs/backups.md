@@ -8,7 +8,7 @@ seconds of data, and any moment of the last 7 days can be brought back.
 | Runs | by itself, all the time | when you call it | when you call it |
 | What you can lose | about 10 seconds | everything since the last one | everything since the last one |
 | What you get | any moment of the last days | a copy of the data directory at one moment | the documents and index definitions, for KalkiDB or MongoDB |
-| Where it goes | another disk or machine, encrypted if you like | the same disk first, then anywhere | anywhere |
+| Where it goes | another disk or machine, or S3, encrypted if you like | the same disk first, then anywhere | anywhere |
 | Restoring | `kalkidb restore --from` | start a server on it | `mongorestore` into a running server |
 
 ## Saving all the time
@@ -19,7 +19,7 @@ kalkidb --dbpath /data --replSet rs0 --backupTo /mnt/backup/shop --backupKey /et
 ```
 
 `/mnt/backup/shop` is an empty directory on another disk or, better, another machine: anything that can be mounted. It must exist, so that a disk that
-isn't mounted is noticed. The server then sends every change there every 10 seconds, and makes a full backup every day.
+isn't mounted is noticed. It can also be [a bucket](#to-s3): `--backupTo s3://my-bucket/shop`. The server then sends every change there every 10 seconds, and makes a full backup every day.
 
 | Option | |
 | --- | --- |
@@ -35,6 +35,27 @@ isn't mounted is noticed. The server then sends every change there every 10 seco
   written meanwhile, a new full backup is made, and the moments before it are missing.
 - **An older state of the data never spoils the backup.** When you start a server on restored data with the same `--backupTo`, it begins a new line there. The old one stays until you delete its folder in `lines/`.
 - **Make a full backup now,** before something risky: `db.adminCommand({ createBackup: 1 })`.
+
+### To S3
+
+```bash
+export AWS_REGION=eu-central-1 AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=…
+kalkidb --dbpath /data --replSet rs0 --backupTo s3://my-bucket/shop --backupKey /etc/kalkidb/backup.key
+```
+
+The bucket must exist. What follows its name is a folder of your choice in it. Everything else on this page works with `s3://` as it does with a directory, `list`, `verify` and `restore` too.
+
+| Variable | |
+| --- | --- |
+| `AWS_REGION` | the region of the bucket. Needed for Amazon |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | who it is. Without them the server asks for the role of its EC2 machine, ECS task or EKS pod (Pod Identity), which is safer: there is no secret to lose |
+| `AWS_ENDPOINT_URL_S3` | the address of another service that speaks S3, such as `https://minio.example.com:9000`. Tested with versitygw, not with others |
+
+- **Rights it needs:** `s3:ListBucket` on the bucket, and `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload` on `my-bucket/shop/*`.
+- **Against attackers and mistakes, turn on versioning** and let the server have no right to `s3:DeleteObjectVersion`. What it deletes can then still be brought back, by someone with another key.
+  Let a lifecycle rule remove old versions some days after `--backupKeep`. Object Lock in compliance mode is stricter still: nobody can remove a version before its time.
+- **A lifecycle rule must not delete current objects:** a new full backup goes on using files of older ones. Let one end uploads that were cut short (`AbortIncompleteMultipartUpload`).
+- **It does not read** `~/.aws`, tokens of an EKS service account (IRSA) or the settings of a proxy.
 
 ### Is it working?
 
@@ -58,7 +79,7 @@ And restore it now and then: that is the only full proof.
 
 ### The machine is lost
 
-On a new one, with the place mounted:
+On a new one, with the place mounted, or the variables for S3 set:
 
 ```bash
 kalkidb restore --from /mnt/backup/shop --backupKey backup.key --dbpath /data
@@ -99,9 +120,9 @@ The difference is no larger than between two runs of the same kind. With 1.8 mil
 
 ### What it does not do yet
 
-- **S3 and the like** have to be mounted, or the directory copied there (`aws s3 sync`, `rclone`). Its files are never changed, only added and deleted, except for `writer`.
+- **Google Cloud Storage and Azure** have no support of their own. Mount them, or copy the directory there (`rclone`). Its files are never changed, only added and deleted, except for `writer`.
 - **Shards** each save and restore for themselves. There is no moment common to all.
-- **Whoever can write to the place can delete the backup.** Against attackers, let the other machine take snapshots of it, or copies that this one can't reach.
+- **Whoever can write to the place can delete the backup.** Against attackers, let the other machine take snapshots of it, or copies that this one can't reach. In S3, [versioning](#to-s3) does it.
 
 ## A copy of the data directory
 
