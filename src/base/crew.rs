@@ -106,7 +106,7 @@ pub fn beside<T: Send>(helpers: usize, f: &(dyn Fn(&mut Pace) -> T + Sync), own:
                 f(&mut Pace::helper())
             };
             // without it the others do its part
-            crate::base::sys::quiet(|| Builder::new().name("helper".into()).stack_size(STACK).spawn_scoped(s, work)).ok()
+            crate::base::work::room_for_thread().then(|| crate::base::sys::quiet(|| Builder::new().name("helper".into()).stack_size(STACK).spawn_scoped(s, work)).ok()).flatten()
         };
         let all: Vec<_> = (0..helpers).filter_map(help).collect();
         let mut done = vec![own()];
@@ -175,7 +175,7 @@ impl<P> Drop for Close<'_, '_, P> {
 }
 /// Starts a helper. False: there is none to be had.
 fn start<'s, 'e>(s: &'s Scope<'s, 'e>, f: impl FnOnce() + Send + 's) -> bool {
-    crate::base::sys::quiet(|| Builder::new().name("helper".into()).stack_size(STACK).spawn_scoped(s, f)).is_ok()
+    crate::base::work::room_for_thread() && crate::base::sys::quiet(|| Builder::new().name("helper".into()).stack_size(STACK).spawn_scoped(s, f)).is_ok()
 }
 /// Has slices 0, 1, 2 and so on prepared, by `own` here and by what `helper` makes in each helper's thread, and gives them to
 /// `take` in order: None for an odd one. When `take` says false, that was the last one. Gives the number of the first slice

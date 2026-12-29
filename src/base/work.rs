@@ -673,6 +673,11 @@ fn look_at_limit() {
         TIGHT.fetch_min(INDEXED.load(Relaxed) as u64, Relaxed);
     }
 }
+/// Is there room below that limit for the stack of one more thread that others can do without? Some stays for the indexes beside
+/// what they leave free: else clients that write at once would take it all with their stacks.
+pub fn room_for_thread() -> bool {
+    crate::base::sys::data_room().is_none_or(|n| n >= machine() / 8 + (machine() / 8).min(32 << 20))
+}
 /// Sets how much memory indexes may take before documents that need more are refused. 0: any amount.
 pub fn limit_indexes(bytes: u64) {
     MOST_INDEXED.store(if bytes == 0 { u64::MAX } else { bytes }, Relaxed);
