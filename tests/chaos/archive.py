@@ -7,6 +7,9 @@ import subprocess
 import threading
 import time
 
+from pymongo import ReadPreference
+from pymongo.errors import PyMongoError
+
 from cluster import ROOT, Server, free_port
 from restore import Work, differs, middle, moment, stamp, state
 from tests import admin, test
@@ -233,7 +236,8 @@ def a_backup_in_trouble(cx):
     until(lambda: s.raw({"hello": 1})["isWritablePrimary"])
     s.client().app.c.insert_one({"_id": "only in the second line"})
     if not until(lambda: tool(cx, "backup", "list", "--from", at, key=key)[1].count("Any moment") == 2 and "none" not in tool(cx, "backup", "list", "--from", at, key=key)[1]):
-        bad.append(f"no second line: {tool(cx, 'backup', 'list', '--from', at, key=key)[1]} {status(s)}")
+        bad.append(f"no second line: {tool(cx, 'backup', 'list', '--from', at, key=key)[1]} {status(s)} {s.tail(3000)}")
+        return bad
     bad += settled(s)
     said = tool(cx, "backup", "list", "--from", at, key=key)[1]
     lines = [x.split()[1].rstrip(",") for x in said.split("\n") if x.startswith("Line ")]
@@ -444,3 +448,46 @@ def a_backup_in_a_bucket(cx):
         return bad
     finally:
         gate.kill()
+
+
+@test("Replication")
+def indexes_made_at_the_same_time(cx):
+    """Several clients make unique indexes at once, each on a collection of its own. Every member has all of them, and so has what a backup brings back."""
+    at = place(cx)
+    rs = cx.set(3, net=False, args=["--backupTo", at, "--backupEvery", "1"])
+    until(lambda: any(status(s).get("lastFullBackup") for s in rs.servers))
+    end, made = time.time() + cx.seconds / 3, []
+
+    def make(k):
+        c, i = rs.client(), 0
+        while time.time() < end:
+            x = c.app[f"c{k}_{i}"]
+            x.insert_one({"u": 1})
+            x.create_index("u", unique=True)
+            if i % 7 == 0:
+                try:  # two at once, of which one cannot be: the other goes with it
+                    x.insert_many([{"v": 1}, {"v": 1, "u": 2}])
+                    c.app.command({"createIndexes": x.name, "indexes": [{"key": {"w": 1}, "name": "w_1"}, {"key": {"v": 1}, "name": "v_1", "unique": True}]})
+                    made.append((x.name, "v_1"))
+                except PyMongoError:
+                    pass
+            made.append((x.name, {"_id_", "u_1"}))
+            i += 1
+    threads = [threading.Thread(target=make, args=(k,)) for k in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    def lacks(who):
+        def look(c):
+            wrong = [n for n, want in made if set(c.app.get_collection(n, read_preference=ReadPreference.SECONDARY_PREFERRED).index_information()) != want]
+            return [f"{who}: {len(wrong)} of {len(made)} collections have not the indexes they must have, like {wrong[0]}"] if wrong else []
+        return look
+    rs.wait_healthy()
+    bad = [b for s in rs.servers for b in lacks("primary" if s is rs.primary() else "secondary")(s.client())]
+    ts = rs.primary().raw({"serverStatus": 1})["localTime"]
+    if not until(lambda: any(status(s)["state"] == "ok" and status(s)["savedUpTo"] > ts for s in rs.servers)):
+        bad.append(f"the backup does not get along: {[status(s) for s in rs.servers]}")
+    cx.note.append(f"{len(made)} indexes")
+    return bad + back(cx, at, lacks("restored"), name=rs.name)
