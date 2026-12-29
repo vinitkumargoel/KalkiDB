@@ -21,7 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from agents import main
 from dashboard import PW, Bench, Web, same, servers
-from wire import Wire
+from common.wire import Wire
 
 TESTS = []
 SHOP = [{"db": "shop", "level": "write"}]

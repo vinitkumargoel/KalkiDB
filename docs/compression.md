@@ -20,7 +20,7 @@ The size of all data files in MB, without indexes and MongoDB's journal, after t
 | Text in nested documents, 10 KB | 259.5 | 78.4 | 158.8 | 106.1 |
 | Text, 1 MB | 257.4 | 70.5 | 157.2 | 71.1 |
 
-`tests/shrink.py` checks that every document comes back as it was.
+`tests/disk/shrink.py` checks that every document comes back as it was.
 
 ## How it works
 

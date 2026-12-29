@@ -10,7 +10,7 @@ import argparse, json, os, signal, statistics, subprocess, sys, tempfile, time
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path[:0] = [HERE]; sys.dont_write_bytecode = True
 import mongodb, queries
 from servers import Lab
-from wire import Lost, Wire
+from common.wire import Lost, Wire
 
 P = argparse.ArgumentParser(usage=__doc__.replace("%", "%%"))
 P.add_argument("before"); P.add_argument("after")

@@ -22,8 +22,8 @@ import bson
 from bson import Int64, ObjectId
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "../harness"))
-import wire
+sys.path[:0] = [os.path.dirname(HERE), os.path.join(HERE, "../harness")]
+from common import wire
 P = argparse.ArgumentParser()
 P.add_argument("--binary", default=os.path.join(HERE, "../../target/release/kalkidb"))
 P.add_argument("--ours", type=int)
