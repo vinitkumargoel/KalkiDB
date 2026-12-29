@@ -28,6 +28,8 @@ pub fn is_disk_full(e: &io::Error) -> bool {
 pub fn no_space(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT))
 }
+/// The number of the error for a machine that is there, but has no server at that port.
+pub const REFUSED: i32 = libc::ECONNREFUSED;
 pub fn too_large() -> io::Error {
     io::Error::from_raw_os_error(libc::EFBIG)
 }
