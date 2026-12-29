@@ -9,6 +9,7 @@ pub mod date_grammar;
 pub mod date_text;
 pub mod dec;
 pub mod dec_math;
+pub mod edits;
 pub mod ejson;
 pub mod find;
 pub mod hyperbolic;

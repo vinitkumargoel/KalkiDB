@@ -49,10 +49,21 @@ impl<'a> Target<'a> {
     /// Carries out an update by changing the document in place, if it can be done that way. Says whether something changed.
     /// None: nothing was done.
     pub fn tweak(&mut self, rid: u32, old: &[u8], u: &crate::language::update::Update) -> Res<Option<bool>> {
-        if old.len() < crate::storage::log::LEAST || self.view.is_some() || self.c.choosy.load(Acquire) || self.db.log.replicated() || crate::sharding::shard::on() {
+        if old.len() < crate::storage::log::LEAST || self.view.is_some() || self.c.choosy.load(Acquire) || crate::sharding::shard::on() {
+            return Ok(None);
+        }
+        let told = self.db.log.replicated();
+        if told && (!self.db.log.small() || self.c.local()) {
             return Ok(None);
         }
         let Some((edits, paths, forced)) = u.edits(old) else { return Ok(None) };
+        if told {
+            self.open()?;
+            self.d.claimed(rid, 0)?;
+            if edits.is_empty() || !crate::storage::oplog::describe_few(self.c, old, u) {
+                return Ok(None);
+            }
+        }
         if edits.is_empty() {
             return Ok(Some(forced));
         }

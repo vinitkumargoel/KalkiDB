@@ -2,7 +2,7 @@
 //! Only one thread does this, and nobody else writes to replicated collections meanwhile.
 use crate::types::bson::*;
 use crate::base::err::*;
-use crate::storage::log::{DEL, NOTE, PUT, Place, Rec};
+use crate::storage::log::{DEL, NOTE, PATCH, PUT, Place, Rec, splice::Steps};
 use crate::storage::options::Options;
 use crate::storage::store::{Catalog, Changing, Coll, Data, Db, Role, User};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -41,6 +41,15 @@ fn change(db: &Db, c: &Coll, d: &mut Changing, r: &Rec, p: Place) {
         d.yield_to(r.rid, r.data);
         sure(go(d));
     }
+}
+/// change() for a record that tells only what is new in a document, and which this member may write down in its own way.
+fn follow(db: &Db, c: &Coll, d: &mut Data, r: &Rec) -> Res<()> {
+    let steps = Steps::read(r.data).filter(|s| d.doc(&db.log, r.rid).is_some_and(|doc| s.fit(doc)));
+    let Some(steps) = steps else {
+        let id = crate::types::show::json(&get(r.doc(), b"_id").unwrap_or(El::MISSING));
+        return err(INTERNAL_ERROR, format!("a change to the document of {} with _id {id} does not fit the document that is here. This member's data differs from the others': empty its folder, and it copies the data again", c.ns));
+    };
+    d.follow(&db.log, c, r, &steps.edits)
 }
 /// The catalog's part of a note.
 struct Delta {
@@ -121,6 +130,14 @@ impl Applier {
         let c = self.coll(db, id);
         let mut d = c.as_ref().map(|c| c.write());
         for r in recs {
+            if r.kind == PATCH {
+                match (&c, &mut d) {
+                    (Some(c), Some(d)) => follow(db, c, d, r)?,
+                    _ => db.log.dead(db.log.copy_patch(r, &[])?.off),
+                }
+                db.sessions.saw(&r.stamp().unwrap(), r.extras());
+                continue;
+            }
             let p = db.log.copy(r)?;
             match (&c, &mut d) {
                 (Some(c), Some(d)) => change(db, c, d, r, p),
@@ -133,6 +150,9 @@ impl Applier {
         Ok(())
     }
     fn group(&mut self, db: &Db, g: &[Rec]) -> Res<()> {
+        if g.iter().any(|r| r.kind == PATCH) {
+            return err(INTERNAL_ERROR, "a record from another member is not known to this version");
+        }
         let mut delta = None;
         for r in g.iter().filter(|r| r.kind == NOTE) {
             if let Some(d) = Delta::parse(r.data)? {

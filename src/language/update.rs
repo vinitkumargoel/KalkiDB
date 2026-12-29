@@ -12,8 +12,9 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 
 mod edit;
+mod small;
 mod values;
-use edit::{Cx, Way, edit};
+use edit::{Cx, edit};
 
 #[derive(Clone)]
 enum Op {
@@ -192,8 +193,6 @@ pub enum Adds {
     /// $push without $sort, and its $position
     Push(Option<i64>),
 }
-/// New bytes for a place in a document, in the place of as many old ones.
-pub type Edit = (u32, Vec<u8>);
 impl Update {
     /// The paths it writes to, as written: with $ and $[] in them.
     pub fn touched(&self) -> Vec<Touched> {
@@ -451,46 +450,6 @@ impl Update {
             return err(IMMUTABLE_FIELD, format!("After applying the update, the (immutable) field '_id' was found to have been altered to {}", shown(&id)));
         }
         Ok(())
-    }
-    /// For an update that only gives fields new values of the same type and size: the bytes to put in the place of others, in order,
-    /// the paths of all fields it is about, and whether it counts as a change even if there are none. None: it does more than that, or may fail.
-    #[allow(clippy::type_complexity)]
-    pub fn edits(&self, old: &[u8]) -> Option<(Vec<Edit>, Vec<&[Box<[u8]>]>, bool)> {
-        let Update::Ops { items, positional: false, filters } = self else { return None };
-        if items.len() > 16 || !filters.is_empty() {
-            return None;
-        }
-        let cx = Cx { root: old, filters, insert: false, forced: Cell::new(false) };
-        let (mut edits, mut paths) = (vec![], vec![]);
-        for i in items.iter().filter(|i| !i.insert_only) {
-            if !matches!(i.op, Op::Set(_) | Op::Inc(_) | Op::Mul(_) | Op::Min(_) | Op::Max(_) | Op::Date(_) | Op::Bit(_)) || &*i.segs[0] == b"_id" || i.segs.iter().any(|s| s.is_empty() || s[0] == b'$') {
-                return None;
-            }
-            let (mut d, mut array) = (old, false);
-            for (n, s) in i.segs.iter().enumerate() {
-                // (a field may be there twice, and then both change)
-                let mut there = iter(d).filter(|e| e.key == &**s);
-                let (Some(e), None) = (there.next(), if array { None } else { there.next() }) else { return None };
-                if n + 1 < i.segs.len() {
-                    if !matches!(e.t, DOC | ARRAY) {
-                        return None;
-                    }
-                    (d, array) = (e.v, e.t == ARRAY);
-                    continue;
-                }
-                let new = i.op.apply(&cx, Some(e), &Way { up: None, key: s }).ok()??;
-                if new.t != e.t || new.b.len() != e.v.len() || matches!(e.t, DOC | ARRAY) {
-                    return None;
-                }
-                if new.b[..] != *e.v {
-                    edits.push(((e.v.as_ptr() as usize - old.as_ptr() as usize) as u32, new.b.to_vec()));
-                }
-            }
-            paths.push(&i.segs[..]);
-        }
-        edits.sort_unstable();
-        // "a.0" and "a.00" may be one place, but only the first is looked up here
-        edits.windows(2).all(|w| w[0].0 + w[0].1.len() as u32 <= w[1].0).then_some((edits, paths, cx.forced.get()))
     }
     /// Refuses a new document with more than one _id.
     fn one_id(&self) -> Res<()> {

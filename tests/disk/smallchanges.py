@@ -2,14 +2,15 @@
 deletes and index builds against a model, while segments fill up and get cleaned. After each round every document is read by _id, by a
 scan and by each index. Between rounds the server is stopped, killed or loses its power (powercut.c), and what it finds must be
 right; now and then the data also goes through --repairTo, or a backup made beside the writers.
-usage: smallchanges.py <server binary> <port> [seconds] [seed]      (env ARGS: more options for the server; KEYS: documents of each writer, 40.
+usage: smallchanges.py <server binary> <port> [seconds] [seed]      (env ARGS: more options for the server; ENDS=stop: only normal stops; KEYS: documents of each writer, 40.
 With thousands an index is made while the writers go on)
 Build the server with --features tiny-segments: documents of 256 bytes count as large then, and segments are cleaned within seconds."""
 import os, random, shutil, signal, subprocess, sys, threading, time
-import bson, pymongo
+import pymongo
 from pymongo.write_concern import WriteConcern
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from common import servers
+from common.smalldocs import change, fresh
 from common.shims import shim
 
 more = os.environ.get("ARGS", "").split()
@@ -19,7 +20,8 @@ R = random.Random(seed)
 root = servers.home()
 data, shadow = root + "/data", root + "/shadow"
 stats = dict(rounds=0, ops=0, stops=0, kills=0, power=0, repairs=0, patched=0, built=0, fast=0)
-THREADS, KEYS = 4, int(os.environ.get("KEYS", 40))
+THREADS, KEYS, APART = 4, int(os.environ.get("KEYS", 40)), 1_000_000
+ends = os.environ.get("ENDS", "none stop stop kill power power").split()
 
 def start(where=data):
     if where == data:
@@ -29,46 +31,19 @@ def start(where=data):
     s = servers.Server(binary, *more, port=port, dir=where, env={"LD_PRELOAD": shim("powercut"), "SHADOW": shadow} if where == data else {})
     return s, s.client()
 
-def fresh(r, i):
-    size = r.choice([10, 300, 3000, 5000, 20000, 90000])
-    return {"_id": i, "n": r.randrange(1000), "f": r.random(), "s": "x" * 8, "k": r.randrange(5), "big": r.choice("abc") * size, "in": {"n": 0, "l": [{"n": j, "t": "abc"} for j in range(5)], "d": bson.Int64(5)}, "more": r.randbytes(size // 2), "end": 0}
-
-def change(r, d):
-    """An update and what it makes of the document."""
-    d = {**d, "in": {**d["in"], "l": [dict(x) for x in d["in"]["l"]]}}; u = {}
-    for _ in range(r.choice([1, 1, 1, 2, 4])):
-        w = r.randrange(9); j = r.randrange(5)
-        if w == 0: u.setdefault("$inc", {})["n"] = 1
-        elif w == 1: u.setdefault("$inc", {})["end"] = 3
-        elif w == 2: u.setdefault("$set", {})["s"] = "".join(r.choice("abcdef") for _ in range(8))
-        elif w == 3: u.setdefault("$inc", {})[f"in.l.{j}.n"] = 2
-        elif w == 4: u.setdefault("$max", {})["in.d"] = bson.Int64(r.randrange(100))
-        elif w == 5: u.setdefault("$set", {})["f"] = r.random()
-        elif w == 6: u.setdefault("$set", {})["k"] = r.randrange(5)  # has an index
-        elif w == 7: u.setdefault("$set", {})[f"in.l.{j}.t"] = r.choice(["abc", "def", "longer"])
-        else: u.setdefault("$bit", {})["in.n"] = {"xor": r.randrange(8)}
-    for op, fields in u.items():
-        for p, v in fields.items():
-            at, *_ = [d]; ks = p.split(".")
-            for k in ks[:-1]: at = at[int(k)] if isinstance(at, list) else at[k]
-            k = ks[-1]
-            if op == "$inc": at[k] = at[k] + v
-            elif op == "$set": at[k] = v
-            elif op == "$max": at[k] = max(at[k], v)
-            else: at[k] = at[k] ^ v["xor"]
-    return u, d
-
 def writer(t, c, model, hist, r, stop):
     """hist: (key, document or None, flushed) in order. The last may be unanswered."""
     try:
         while not stop.is_set():
-            i = t * 100000 + min(r.randrange(KEYS), r.randrange(KEYS)); j = r.random() < .1; cur = model.get(i)
+            i = t * APART + min(r.randrange(KEYS), r.randrange(KEYS)); j = r.random() < .1; cur = model.get(i)
             coll = c.t.get_collection("c", write_concern=WriteConcern(w=1, j=j)); k = r.random()
             if cur is None or k < .04:
                 d = fresh(r, i); hist.append([i, d, False]); coll.replace_one({"_id": i}, d, upsert=True)
             elif k < .06: hist.append([i, None, False]); coll.delete_one({"_id": i}); d = None
             else:
-                u, d = change(r, cur); hist.append([i, d, False]); 
+                u, d = change(r, cur)
+                while d is None: u, d = change(r, cur)
+                hist.append([i, d, False]); 
                 if r.random() < .15:
                     after = r.random() < .5; got = coll.find_one_and_update({"_id": i}, u, return_document=after)
                     if got != (d if after else cur): return errors.append(f"{i} {u}: findAndModify gave another document")
@@ -109,10 +84,11 @@ while time.time() < end:
     ts = [threading.Thread(target=writer, args=(t, c, models[t], hists[t], random.Random(R.random()), stop)) for t in range(THREADS)]
     c.t.c.create_index("k"); c.t.c.create_index("in.l.n")  # a kill may have come between drop and build
     if R.random() < .5: ts.append(threading.Thread(target=builder, args=(c, random.Random(R.random()), stop)))
-    [t.start() for t in ts]; time.sleep(R.uniform(.3, 3)); how = R.choice(["none", "stop", "stop", "kill", "power", "power"])
+    [t.start() for t in ts]; time.sleep(R.uniform(.3, 3)); how = R.choice(ends)
     if how in ("none", "stop"): stop.set(); [t.join() for t in ts]
     if errors: servers.fail(f"seed {seed}: {errors[:3]}")
     if how == "none": same(c, {k: v for m in models for k, v in m.items()}, "while it runs"); continue
+    k = c.t.command("serverStatus")["kalkidb"]; stats["resized"] = max(stats.get("resized", 0), k["resizedBytes"])
     stats["patched"] += c.t.command("serverStatus").get("kalkidb", {}).get("changedPages", 0) if how == "stop" else 0; stats["packed"] = max(stats.get("packed", 0), c.t.command("serverStatus")["kalkidb"]["segmentsCompressed"])
     down.set(); p.signal(signal.SIGTERM if how == "stop" else signal.SIGKILL); stop.set(); [t.join() for t in ts]; c.close()
     stats[{"stop": "stops", "kill": "kills", "power": "power"}[how]] += 1
@@ -127,7 +103,7 @@ while time.time() < end:
     for t in range(THREADS):
         # what is there must be the state after some number of changes, not before the last one that has to be there
         state, h = dict(before[t]), hists[t]; least = max((n + 1 for n, x in enumerate(h) if x[2]), default=0) if how == "power" else len(h) - (how == "kill")
-        mine = {k: v for k, v in found.items() if k // 100000 == t}; ok = False
+        mine = {k: v for k, v in found.items() if k // APART == t}; ok = False
         wrong = {k for k in {*state, *mine} if state.get(k) != mine.get(k)}
         for n in range(len(h) + 1):
             if n:

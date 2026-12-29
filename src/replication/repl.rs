@@ -718,6 +718,7 @@ impl Repl {
                 (st.me, st.role, st.primary) = (None, Role::Removed, None);
             }
         }
+        st.note_small(srv);
         if self.several() {
             self.base.lock().unwrap().get_or_insert_with(|| srv.db.log.snapshot(None).unwrap());
         } else {
@@ -750,6 +751,7 @@ impl Repl {
         if self.several() {
             self.base.lock().unwrap().get_or_insert_with(|| srv.db.log.snapshot(None).unwrap());
         }
+        st.note_small(srv);
         st.hear_primary(); // if there is one, it has some time to say so
         eprintln!("replication: this is {}, state {}", st.others[me.unwrap()].host, st.role.name());
         self.beat_now(st);
