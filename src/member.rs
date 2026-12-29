@@ -19,6 +19,12 @@ const NEVER: Stamp = Stamp { ts: 0, wall: 0, term: 0, flags: 0 };
 /// How long a vote may take at most, and how long to listen for more once enough have come.
 const VOTING: Duration = Duration::from_secs(5);
 const MORE: Duration = Duration::from_millis(30);
+/// A member whose disk has been at the same write for so long does not vote: it could not tell before the vote is over.
+const UNHEARD: Duration = Duration::from_secs(2);
+
+/// How long a primary's machine has to refuse connections until the others take the server there for ended. One that is started again at once
+/// is there before that.
+const REFUSED: Duration = Duration::from_millis(500);
 
 /// What is known of another member.
 #[derive(Clone)]
@@ -45,10 +51,14 @@ pub struct Other {
     pub message: String,
     /// Not to be copied from before that.
     pub avoid: Option<Instant>,
+    /// Since when its machine has refused connections, as one does on which no server runs.
+    pub refused: Option<Instant>,
+    /// Its data files are damaged.
+    pub damaged: bool,
 }
 impl Other {
     pub fn new(id: i64, host: &str) -> Other {
-        Other { id, host: host.into(), heard: None, since: None, answered: 0, called: 0, told: 0, role: Role::Unknown, term: -1, applied: NEVER, durable: NEVER, config: (-2, -1), elected: None, source: String::new(), ping: 0, message: String::new(), avoid: None }
+        Other { id, host: host.into(), heard: None, since: None, answered: 0, called: 0, told: 0, role: Role::Unknown, term: -1, applied: NEVER, durable: NEVER, config: (-2, -1), elected: None, source: String::new(), ping: 0, message: String::new(), avoid: None, refused: None, damaged: false }
     }
     pub fn up(&self, within: Duration) -> bool {
         self.heard.is_some_and(|t| t.elapsed() < within)
@@ -80,7 +90,7 @@ impl State {
     }
     /// The primary has given a sign of life.
     pub fn hear_primary(&mut self) {
-        self.heard = Instant::now();
+        (self.heard, self.fled) = (Instant::now(), false);
         self.patience = self.timeout() + random_ms(self.timeout().as_millis() as i64 * 15 / 100);
     }
     /// Is the primary this member knows of still there?
@@ -101,9 +111,13 @@ impl State {
     pub fn whole(&self) -> bool {
         self.role.whole()
     }
-    /// The state that others are told: a secondary in maintenance calls itself recovering.
+    /// Is this member not to be used for now?
+    pub fn resting(&self) -> bool {
+        self.maintenance > 0 || self.stuck.is_some()
+    }
+    /// The state that others are told: a secondary in maintenance, or whose disk does not answer, calls itself recovering.
     pub fn shown_role(&self) -> Role {
-        if self.maintenance > 0 && self.role == Role::Secondary { Role::Recovering } else { self.role }
+        if self.resting() && self.role == Role::Secondary { Role::Recovering } else { self.role }
     }
 }
 
@@ -137,6 +151,9 @@ impl Repl {
             o.str("syncSource", s);
         }
         o.bool("data", !log.empty());
+        if srv.db.is_hurt() {
+            o.bool("damaged", true);
+        }
         if srv.db.window.used() {
             o.bool("snapshots", true);
         }
@@ -174,6 +191,7 @@ impl Repl {
         x.config = (opt_int(d, "v", -2), opt_int(d, "configTerm", -1));
         (x.applied, x.durable) = (get_stamp(d, "applied"), get_stamp(d, "durable"));
         x.elected = get(d, b"electionTime").filter(|e| e.t == TS).map(|e| (rd64(e.v), get(d, b"electionDate").filter(|e| e.t == DATE).map_or(0, |e| rd64(e.v) as i64)));
+        (x.damaged, x.refused) = (opt_bool(d, "damaged", false), None);
         x.source = opt_str(d, "syncSource").unwrap_or("").into();
         x.message.clear();
         let (role, theirs) = (x.role, x.term);
@@ -214,7 +232,7 @@ impl Repl {
             let Some(i) = st.others.iter().position(|x| x.id == who.0 && x.host == who.1).filter(|i| st.me.is_some_and(|me| me != *i)) else { break };
             let c = st.kept.config.as_ref().unwrap();
             let most = Duration::from_millis(c.heartbeat_timeout.min(c.election_timeout) as u64);
-            let pause = Duration::from_millis(c.heartbeat.min(c.election_timeout / 2).max(1) as u64);
+            let mut pause = Duration::from_millis(c.heartbeat.min(c.election_timeout / 2).max(1) as u64);
             let theirs = st.others[i].config;
             let body = oplog::doc(|o| {
                 o.str("replSetHeartbeat", &self.name);
@@ -250,6 +268,20 @@ impl Repl {
                     }
                 }
                 Err(e) => {
+                    if let Some(i) = i.filter(|_| fresh) {
+                        // No server is there: that needs no patience, as silence does, which may be the network's.
+                        let now = Instant::now();
+                        let since = crate::peer::refused(&e).then(|| st.others[i].refused.unwrap_or(now));
+                        st.others[i].refused = since;
+                        if let Some(t) = since.filter(|_| st.primary == Some(i)) {
+                            pause = pause.min(REFUSED / 5);
+                            if now - t >= REFUSED {
+                                eprintln!("replication: no server runs at {} any more, which was primary", who.1);
+                                (st.primary, st.fled, st.heard, st.patience) = (None, true, now, random_ms(150));
+                                self.changed(srv);
+                            }
+                        }
+                    }
                     if let Some(i) = i {
                         st.others[i].message = e.msg;
                         if !st.others[i].up(most) && st.others[i].role != Role::Down {
@@ -306,6 +338,9 @@ impl Repl {
                 o.i64("term", term);
                 o.i64("candidateId", c.members[me].id);
                 o.f64("priority", c.members[me].priority);
+                if dry && st.fled {
+                    o.bool("primaryEnded", true);
+                }
                 o.i64("configVersion", c.version);
                 o.i64("configTerm", c.term);
                 put_stamp(o, "lastApplied", &srv.db.log.last());
@@ -316,7 +351,7 @@ impl Repl {
             let mut open = vec![];
             // those without a vote are asked too: one of them may have writes the others lack
             for (i, m) in c.members.iter().enumerate().filter(|(i, _)| *i != me) {
-                let (tx, host, body, counts) = (tx.clone(), m.host.clone(), body.clone(), m.votes > 0);
+                let (tx, host, body, counts) = (tx.clone(), m.host.clone(), body.clone(), m.vote());
                 let t = std::thread::Builder::new().name("vote".into()).stack_size(256 << 10).spawn(move || {
                     let r = Peer::dial(&host, most).and_then(|mut p| p.call(&body, most));
                     _ = tx.send((i, counts, r));
@@ -325,7 +360,7 @@ impl Repl {
                     open.push(i);
                 }
             }
-            (open, rx, c.majority(), (c.members[me].votes > 0) as usize, most)
+            (open, rx, c.majority(), (c.members[me].vote()) as usize, most)
         };
         let last = Instant::now() + most;
         let (mut enough, mut best) = (None, None::<(usize, Stamp)>);
@@ -364,7 +399,7 @@ impl Repl {
     /// Stands for election. True: this member is primary now, though it may have to catch up before it takes writes.
     pub fn stand(&self, srv: &Server, dry: bool, why: &str) -> bool {
         let need = |st: &State| st.kept.config.as_ref().map_or(usize::MAX, |c| c.majority());
-        let fit = |st: &State| st.role == Role::Secondary && st.maintenance == 0 && st.me.is_some_and(|me| st.kept.config.as_ref().unwrap().members[me].electable());
+        let fit = |st: &State| st.role == Role::Secondary && !st.resting() && st.me.is_some_and(|me| st.kept.config.as_ref().unwrap().members[me].electable());
         let term = self.lock().kept.term;
         if dry && self.ask(srv, term, true).0 < need(&self.lock()) {
             return false;
@@ -419,7 +454,7 @@ impl Repl {
     pub fn advance(&self, srv: &Server, st: &State) {
         let Some(c) = st.kept.config.as_ref().filter(|_| st.role == Role::Primary && srv.db.log.can_write()) else { return };
         let at = self.reached(srv, st, c.journal);
-        let mut v: Vec<u64> = c.members.iter().zip(at).filter(|(m, _)| m.votes > 0 && !m.arbiter).map(|x| x.1).collect();
+        let mut v: Vec<u64> = c.members.iter().zip(at).filter(|(m, _)| m.vote() && !m.arbiter).map(|x| x.1).collect();
         v.sort_unstable_by(|a, b| b.cmp(a));
         if let Some(&ts) = v.get(c.write_majority() - 1) {
             self.committed(srv, ts);
@@ -627,11 +662,21 @@ pub fn request_votes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if !dry && term == st.kept.term && st.kept.vote.is_some_and(|v| v != who) {
             break 'no format!("already voted for another candidate ({}) this term ({term})", st.kept.vote.unwrap());
         }
+        if cx.srv.db.log.stuck() > UNHEARD {
+            break 'no "this member's disk does not answer, so it cannot note its vote".into();
+        }
+        // the candidate has given up on the primary early; one that others can reach stays
+        if opt_bool(b, "primaryEnded", false) && st.primary_up() && st.primary.is_none_or(|p| c.members[p].id != who && st.others[p].refused.is_none()) {
+            break 'no "this member can still reach the primary".into();
+        }
         if c.members[me].arbiter && st.primary.is_some_and(|p| st.primary_up() && c.members[p].id != who && c.members[p].priority >= get(b, b"priority").map_or(0.0, |p| p.as_f64())) {
             break 'no "can see a healthy primary of equal or greater priority".into();
         }
         String::new()
     };
+    if opt_bool(b, "primaryEnded", false) {
+        r.beat_now(&mut st); // to see for itself, before it is asked again
+    }
     if !dry {
         st.see_term(r, cx.srv, term);
         if no.is_empty() {

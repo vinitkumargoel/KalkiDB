@@ -43,6 +43,10 @@ impl Line {
         }
     }
 }
+/// Does this error say that the machine is there, but no server at that port?
+pub fn refused(e: &Err) -> bool {
+    e.code == UNREACHABLE && e.msg == std::io::Error::from_raw_os_error(libc::ECONNREFUSED).to_string()
+}
 fn lost<T>(e: std::io::Error) -> Res<T> {
     err(UNREACHABLE, e.to_string())
 }
@@ -62,6 +66,8 @@ impl Peer {
                     crate::auth::join(&mut |b| p.call(b, most))?;
                     return Ok(p);
                 }
+                // one address may refuse because the server listens on another, so any other error says more
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused && last.is_some() => {}
                 Err(e) => last = Some(e),
             }
         }

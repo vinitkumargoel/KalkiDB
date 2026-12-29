@@ -173,6 +173,7 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 - [Repairing damaged data](docs/repair.md): what `--repairTo` saves, and what its report means
 - [Inside your application](docs/embedded.md): Python, Node.js, Rust and C, without a server
 - [KalkiDB or SQLite?](docs/sqlite.md): numbers, features, and which to take when
+- [Keeping going when a server fails](docs/high-availability.md): replica sets, what each failure does, and what is left for you
 - [Backups](docs/backups.md): copying the data while it is in use, restoring it, and undoing a mistake
 - [After a disaster](docs/recovery.md): damaged files, lost members, lost passwords and a wrong clock
 - [Images and websites](docs/images-and-websites.md): keeping files, or a whole site, in the database

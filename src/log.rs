@@ -63,6 +63,11 @@ const SLOTS: usize = 8192; // 512 GB
 const SHDR: u64 = 64;
 const RHDR: usize = 16;
 pub const RESTORE: &str = "Restore a backup, or save what can be read with --repairTo <new directory>";
+/// Did the files not open because some are damaged or missing? Then other members may help. Everything else, such as a full disk, another
+/// server in the same directory or a newer format, is no fault of the data.
+pub fn is_damage(e: &io::Error) -> bool {
+    e.to_string().contains(RESTORE)
+}
 /// It begins with letters of the name that KalkiDB had first, because that is how all existing data files begin.
 const MAGIC: &[u8; 8] = b"SPDBSEG2";
 /// Up to format 1.
@@ -391,6 +396,8 @@ pub struct Log {
     pub fsyncs: AtomicU64,
     /// When the flush that is running began, by millis(). 0: none is.
     flushing: AtomicU64,
+    /// The same for handing writes to the files.
+    pushing: AtomicU64,
     /// How long the last one took, in microseconds.
     took: AtomicU64,
     /// Seconds for which documents may still be missing from memory.
@@ -568,6 +575,7 @@ impl Log {
             stop: AtomicBool::new(false),
             fsyncs: AtomicU64::new(0),
             flushing: AtomicU64::new(0),
+            pushing: AtomicU64::new(0),
             took: AtomicU64::new(0),
             cold: AtomicU32::new(0),
             second: AtomicU32::new(1),
@@ -1071,6 +1079,10 @@ impl Log {
     pub fn tight(&self) -> bool {
         self.tight_for(0)
     }
+    /// Is there room for as much again as the data files take?
+    pub fn fits_twice(&self) -> bool {
+        !self.tight_for(self.usage(&[]).0)
+    }
     /// The same once `more` bytes have been written.
     pub fn tight_for(&self, more: u64) -> bool {
         use std::os::unix::ffi::OsStrExt;
@@ -1249,7 +1261,10 @@ impl Log {
             }
             Ok(())
         };
-        if let Err(e) = run() {
+        self.pushing.store(millis(), Relaxed);
+        let r = run();
+        self.pushing.store(0, Relaxed);
+        if let Err(e) = r {
             return fail::leave(format_args!("writing the data files failed: {e}"));
         }
         self.pushed.store(upto, Release);

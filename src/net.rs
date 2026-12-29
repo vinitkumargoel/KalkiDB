@@ -1240,6 +1240,22 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) -> bool {
     w.ring();
     true
 }
+/// Ends every connection there is, whoever holds it. A thread that waits for a dead disk can't close its own, and their clients
+/// would wait as long as it does instead of going to another member. Those who connect again get in.
+pub fn cut_all() {
+    for f in std::fs::read_dir("/proc/self/fd").into_iter().flatten().flatten() {
+        let Some(fd) = f.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
+        // SAFETY: neither call touches our memory beyond `a`. On anything but a connection they fail, and one that another thread
+        // closes meanwhile was to end anyway.
+        unsafe {
+            let mut a: libc::sockaddr_storage = std::mem::zeroed();
+            let mut n = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            if libc::getpeername(fd, (&raw mut a).cast(), &mut n) == 0 && matches!(a.ss_family as i32, libc::AF_INET | libc::AF_INET6) {
+                libc::shutdown(fd, libc::SHUT_RDWR);
+            }
+        }
+    }
+}
 /// A listening socket with a longer queue than the standard library asks for.
 fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
     let l = TcpListener::bind(addr)?;

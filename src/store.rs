@@ -54,7 +54,7 @@ const REST: Duration = Duration::from_secs(60);
 const TURN: Duration = Duration::from_millis(100);
 /// How long one such step may keep a collection locked, about.
 const STEP: Duration = Duration::from_millis(2);
-/// How much more of the log than the oplog is kept for members that make their first copy.
+/// How much more of the log than the oplog is kept for members that make their first copy, are down or are behind.
 const FOR_COPIES: u64 = if cfg!(feature = "tiny-segments") { 64 } else { 128 };
 /// How long such a member may be silent before it is given up. It reads all its data when it has the copy, and then goes on.
 const SILENT: Duration = Duration::from_secs(600);
@@ -79,6 +79,8 @@ pub struct Coll {
     data: Lock<Data>,
     /// The finished indexes as the catalog stores them.
     defs: Mutex<Vec<Vec<u8>>>,
+    /// Those among them that this member still builds, while it goes on with the log.
+    late: Mutex<Vec<Vec<u8>>>,
     /// The hash of the entry that the catalog's file on disk has. 0: not known.
     filed: AtomicU64,
     pub drop: AtomicBool,
@@ -252,6 +254,7 @@ impl Coll {
             choosy,
             data: Lock::new(Why::Collection, data),
             defs: Mutex::default(),
+            late: Mutex::default(),
             filed: AtomicU64::new(0),
             drop: AtomicBool::new(false),
             users: AtomicU32::new(0),
@@ -376,7 +379,37 @@ impl Coll {
     }
     /// Keeps what the catalog will say about the indexes up to date. Call after changing them, with the data locked.
     pub fn note(&self, d: &Data) {
-        *self.defs.lock().unwrap() = d.ready().map(|i| i.def.to_doc()).collect();
+        let mut all: Vec<Vec<u8>> = d.ready().map(|i| i.def.to_doc()).collect();
+        // The log has these already: a catalog without them would have a restart forget them.
+        let late = self.late.lock().unwrap();
+        all.extend(late.iter().filter(|l| !d.ready().any(|i| Some(&i.def.name[..]) == opt_str(l, "name"))).cloned());
+        *self.defs.lock().unwrap() = all;
+    }
+    /// Indexes that this member is about to build beside its other work. Until they are there nothing else changes the catalog's entry.
+    /// Call with the data locked, before note().
+    pub fn set_late(&self, defs: &[Vec<u8>]) {
+        self.late.lock().unwrap().extend_from_slice(defs);
+    }
+    pub fn has_late(&self) -> bool {
+        !self.late.lock().unwrap().is_empty()
+    }
+    /// Builds them, one after another.
+    pub fn build_late(&self, log: &Log) {
+        while let Some(def) = { let l = self.late.lock().unwrap(); l.first().cloned() } {
+            let tick = &mut || if crate::stopped() { err(INTERRUPTED, "the server stops") } else { Ok(()) };
+            match crate::index::Def::parse(&def).and_then(|x| self.build_index(log, x, |a, b| Ok(a.name == b.name), tick)) {
+                Err(e) if !self.drop.load(Acquire) && !crate::stopped() => {
+                    eprintln!("replication: index {} of {} could not be built yet: {}", opt_str(&def, "name").unwrap_or(""), self.ns, e.msg);
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                Err(_) => return,
+                Ok(_) => {
+                    let d = self.write();
+                    self.late.lock().unwrap().remove(0);
+                    self.note(&d);
+                }
+            }
+        }
     }
     /// Not replicated: it belongs to this server.
     pub fn local(&self) -> bool {
@@ -571,6 +604,8 @@ pub struct Db {
     /// Members that are making their first copy from this one, by their ids: the segment that each will read on from, and when
     /// it last asked.
     copying: Mutex<HashMap<i64, (u64, Instant)>>,
+    /// The optimes at which the logs of other members end.
+    away: Mutex<Vec<u64>>,
     /// Databases whose last collection was dropped, on members of a replica set.
     pub emptied: Mutex<HashSet<String>>,
     /// Keeps others out of the directory. The last field: it goes when everything else has.
@@ -836,6 +871,7 @@ impl Db {
             behind: AtomicBool::new(false),
             hurt: Mutex::default(),
             copying: Mutex::default(),
+            away: Mutex::default(),
             emptied: Mutex::default(),
             lock,
         };
@@ -1002,10 +1038,17 @@ impl Db {
     }
     /// Locks a collection for a change to the catalog, once no open transaction uses it.
     pub fn take<'c>(&self, c: &'c Coll) -> Res<Changing<'c>> {
+        self.take_if(c, |c| !c.has_late())
+    }
+    /// The same for changes of documents only, which an index can be built beside.
+    pub fn take_docs<'c>(&self, c: &'c Coll) -> Res<Changing<'c>> {
+        self.take_if(c, |_| true)
+    }
+    fn take_if<'c>(&self, c: &'c Coll, fit: impl Fn(&Coll) -> bool) -> Res<Changing<'c>> {
         let mut waits = None;
         loop {
             let d = c.write();
-            if c.users.load(Acquire) == 0 {
+            if c.users.load(Acquire) == 0 && fit(c) {
                 return Ok(d);
             }
             drop(d);

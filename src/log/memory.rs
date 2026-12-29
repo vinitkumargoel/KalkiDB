@@ -254,6 +254,11 @@ impl Log {
         let t = self.flushing.load(Relaxed);
         t != 0 && millis().saturating_sub(t) >= BEHIND && self.synced() < self.written()
     }
+    /// For how long the disk has been at the same write or flush. A disk that is gone without an error never ends it.
+    pub fn stuck(&self) -> std::time::Duration {
+        let since = |t: &std::sync::atomic::AtomicU64| Some(t.load(Relaxed)).filter(|t| *t != 0).map_or(0, |t| millis().saturating_sub(t));
+        std::time::Duration::from_millis(since(&self.flushing).max(since(&self.pushing)))
+    }
     /// A part of the map that holds the records of a segment from `off` on, for fetch().
     pub fn part(&self, off: u64, len: u64) -> (usize, usize) {
         (self.addr(off) as usize & !4095, len.min(SEG - off % SEG) as usize + (off % 4096) as usize)
