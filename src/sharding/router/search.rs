@@ -169,7 +169,7 @@ pub(super) fn one_of(cx: &Cx, m: &Mesh, ns: &str, act: Act, s: &[u8], i: usize, 
 /// The document that an upsert makes, of the one that came along if there is one.
 pub(super) fn made_of(cx: &Cx, s: &[u8], new: Option<&Update>) -> Res<Vec<u8>> {
     let own: Vec<_> = get(s, b"c").iter().flat_map(|c| c.items()).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect();
-    let mut u = expr::giving(own.iter().map(|n| &n[..]), || Update::parse(&get(s, b"u").or_else(|| get(s, b"update")).unwrap_or(El::MISSING), get(s, b"arrayFilters")))?;
+    let mut u = expr::giving(own.iter().map(|n| &n[..]), || crate::pipeline::update::read(&get(s, b"u").or_else(|| get(s, b"update")).unwrap_or(El::MISSING), get(s, b"arrayFilters")))?;
     let mut vars = cx.vars(cx.body)?;
     for e in get(s, b"c").iter().flat_map(|c| c.items()) {
         vars.push((crate::types::bson::key_str(e.key)?.to_string(), V::new(e.t, e.v)));

@@ -3,7 +3,7 @@ use crate::types::bson::*;
 use crate::base::err::*;
 use crate::base::cluster_part::Part;
 use super::{BAD_TOKEN, Full};
-use super::token::Token;
+use crate::pipeline::token::Token;
 
 /// What a client says about its change stream.
 pub struct Asked {

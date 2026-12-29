@@ -9,7 +9,7 @@ use crate::commands::cmd::{Cx, Server};
 use crate::commands::table::{AtRouter, CONFIG, Command, Handler, Need, WRITES, row};
 use crate::commands::state;
 use crate::language::query;
-use crate::pipeline::agg;
+use crate::pipeline::stage::Stage;
 use crate::sharding::balance;
 use crate::sharding::mesh::{self, Mesh, Set};
 use crate::sharding::moving;
@@ -339,7 +339,7 @@ impl Edit {
     }
 }
 fn rows(srv: &Server, coll: &str, filter: &[u8]) -> Res<Vec<Vec<u8>>> {
-    state::rows(srv, &format!("config.{coll}"), vec![agg::Stage::Match(query::parse(filter)?)])
+    state::rows(srv, &format!("config.{coll}"), vec![Stage::Match(query::parse(filter)?)])
 }
 
 /// A change of a namespace that is going on.

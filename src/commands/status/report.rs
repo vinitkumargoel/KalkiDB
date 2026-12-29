@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering::*;
 use super::{
-    BYTES_IN, BYTES_OUT, CHANGERS, CURSORS, DOCS, DOCS_SEEN, EACH, FAILED, IN_TXN, KEYS_SEEN, LEVEL, LEVELS, LIVES, OPS, READS, REQUESTS, SCANS, SORTS, STAGES, TIME, TIMEOUTS, USED, WRITES, count, put_apis, ran,
+    BYTES_IN, BYTES_OUT, CHANGERS, CURSORS, DOCS, DOCS_SEEN, EACH, FAILED, IN_TXN, KEYS_SEEN, LEVEL, LEVELS, LIVES, OPS, READS, REQUESTS, SCANS, SORTS, TIME, TIMEOUTS, WRITES, count, put_apis, ran,
 };
 
 /// The sections of the reply: names with the kind of value (i 32 bits, f a fraction, b, s, t a timestamp, x left to the code, o left out
@@ -151,7 +151,7 @@ fn put_events(v: &mut Values) {
         v.count(k, events::seen(e));
     }
     v.count("indexBuilds/phases/commit", events::seen(Event::Build).saturating_sub(events::seen(Event::BuildFailed)));
-    v.put("metrics/aggStageCounters", document(|o| STAGES.iter().zip(&USED).for_each(|(s, n)| o.i64(s, n.load(Relaxed) as i64))));
+    v.put("metrics/aggStageCounters", document(|o| crate::pipeline::used::counts().for_each(|(s, n)| o.i64(s, n as i64))));
     v.put("kalkidb/waits", document(waiting::put_totals));
     v.put("kalkidb/internalWork", document(waiting::put_work));
 }

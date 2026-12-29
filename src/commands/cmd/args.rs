@@ -4,7 +4,7 @@ use crate::commands::check;
 use crate::commands::cmd::find::field_path;
 use crate::commands::table::Command;
 use crate::language::{expr, meta, query};
-use crate::pipeline::stage;
+use crate::language::args::once;
 use crate::storage::store::Coll;
 use crate::types::show;
 use crate::types::bson::*;
@@ -133,7 +133,7 @@ pub fn sort(d: &[u8], key: &str) -> Res<expr::SortSpec> {
             let mut v = vec![];
             for e in iter(s.v) {
                 v.push(one(&e)?);
-                stage::once(&v)?;
+                once(&v)?;
             }
             Ok(v)
         }

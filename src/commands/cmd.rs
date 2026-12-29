@@ -19,7 +19,7 @@ mod wire;
 mod writes;
 
 use crate::base::err::*;
-use crate::commands::{bulk, explain, server};
+use crate::commands::{bulk, explain};
 use crate::commands::table::{AtRouter, Command, ENDS_TXN, ENDS_WITH_CLIENT, IN_TXN, NO_DISK, Need, OnSecondary, Op, QUIET, RAW, READS, RETRYABLE, STABLE, Sort, URGENT, UUID, UUID_FIRST, WRITES, row};
 use crate::storage::txn;
 pub use aggregate::{exact_out, may_modify, may_run, may_upsert, open_agg, reads};
@@ -27,15 +27,16 @@ pub use args::{by_id, collate, collation, generic, hint, known, natural, sort};
 pub use connection::Session;
 pub use statements::{LIST, LONG_LIST};
 pub use wire::MAX_STRANGER;
-pub use context::{Cx, MAX_WRITES, list, shown};
+pub use context::{Cx, MAX_WRITES, shown};
 pub use cursors::{Kind, open_cursor};
 pub use dispatch::Outcome;
-pub use insert::{insert_all, ready};
+pub use insert::insert_all;
+pub use crate::storage::admit::{fit, ready};
 pub use find::{find_query, projection};
 pub use instance::{OpInfo, Server, Who};
 pub use reply::write_error;
 pub use wire::{EXHAUST, MORE_TO_COME, handle, large, name_of, only_reads, pack};
-pub use writes::{Names, delete_one, ends_all, explained, fit, may_write, modification, starts_over, statement, supplied, update_one};
+pub use writes::{Names, delete_one, ends_all, explained, may_write, modification, starts_over, statement, supplied, update_one};
 #[cfg(feature = "embed")]
 pub use wire::{direct, sent};
 use aggregate::aggregate;
@@ -144,6 +145,6 @@ pub const COMMANDS: &[Command] = &[
         .usage(8),
 ];
 fn end_txn(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    let Some(h) = &mut cx.held else { return err(ILLEGAL_OPERATION, server::no_set("Transaction numbers are only allowed on a replica set member or mongos")) };
+    let Some(h) = &mut cx.held else { return err(ILLEGAL_OPERATION, crate::base::report::no_set("Transaction numbers are only allowed on a replica set member or mongos")) };
     if cx.name == "abortTransaction" { txn::rollback(h) } else { txn::commit(h).map(|_| ()) }
 }

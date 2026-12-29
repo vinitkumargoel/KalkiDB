@@ -191,7 +191,7 @@ fn best(field: &str, name: &str, op: Op, a: &El) -> Res<AccDef> {
 fn order(e: &El) -> Res<SortSpec> {
     match e.t {
         DOC | ARRAY if is_empty(e.v) => err(9657900, "Value for 'sortBy' must be a non-empty object"),
-        DOC | ARRAY => crate::pipeline::stage::sort_spec(&El { t: DOC, ..*e }),
+        DOC | ARRAY => crate::language::args::sort_spec(&El { t: DOC, ..*e }),
         _ => err(10065, "invalid parameter: expected an object (sortBy)"),
     }
 }

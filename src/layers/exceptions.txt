@@ -13,17 +13,10 @@ regexes::regex -> language::string
 
 ## language
 language::acc -> engine::exec
-language::acc_parse -> pipeline::stage
-language::js_use -> pipeline::stage
 language::meta -> engine::exec
-language::meta -> pipeline::agg
-language::meta -> pipeline::stage
 language::meta -> storage::index
-language::project -> pipeline::optimize
 language::query -> engine::search
 language::query -> sharding::shard
-language::slots -> pipeline::agg
-language::update -> pipeline::agg
 language::update -> storage::log
 
 ## storage
@@ -33,7 +26,7 @@ storage::oplog -> commands::admin
 storage::oplog -> sharding::shard
 storage::options -> commands::cmd
 storage::options -> commands::session
-storage::options -> pipeline::stage
+storage::options -> pipeline::parse
 storage::options -> replication::repl
 storage::store -> commands::auth
 storage::store -> commands::rights
@@ -42,29 +35,6 @@ storage::txn -> sharding::prepare
 storage::txn -> sharding::shard
 
 ## engine
-engine::gather -> pipeline::agg
-engine::gather -> pipeline::groups
-engine::join -> pipeline::agg
-
-## pipeline
-pipeline::agg -> commands::cmd
-pipeline::agg -> commands::follow
-pipeline::agg -> sharding::router
-pipeline::agg -> sharding::shard
-pipeline::fusion -> sharding::router
-pipeline::graph -> sharding::afar
-pipeline::graph -> sharding::router
-pipeline::info -> commands::admin
-pipeline::info -> commands::cmd
-pipeline::info -> commands::server
-pipeline::info -> replication::repl
-pipeline::info -> sharding::router
-pipeline::merge -> commands::cmd
-pipeline::merge -> sharding::afar
-pipeline::merge -> sharding::router
-pipeline::out -> commands::cmd
-pipeline::out -> sharding::afar
-pipeline::stage -> commands::status
 
 ## commands
 commands::analyze -> replication::repl
@@ -73,7 +43,6 @@ commands::analyze -> sharding::cluster
 commands::analyze -> sharding::mesh
 commands::analyze -> sharding::router
 commands::bulk -> sharding::router
-commands::cmd -> doors::changes
 commands::cmd -> network::news
 commands::cmd -> network::tls
 commands::cmd -> network::unread
@@ -84,8 +53,6 @@ commands::cmd -> sharding::afar
 commands::cmd -> sharding::mesh
 commands::cmd -> sharding::router
 commands::cmd -> sharding::shard
-commands::follow -> sharding::flow
-commands::follow -> sharding::router
 commands::mapreduce -> sharding::afar
 commands::mapreduce -> sharding::router
 commands::session -> sharding::router
