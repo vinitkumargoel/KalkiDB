@@ -1,6 +1,7 @@
 //! Opening the data in a directory: from what a server left that stopped in good order, or by reading the log.
 use super::catalog::{Past, Stored, ended, past_of};
 use super::repair;
+use super::names::TEMP;
 use super::uses::new_counter;
 use super::{Catalog, Coll, Db};
 use crate::base::err::*;
@@ -10,10 +11,11 @@ use crate::base::waits::Why;
 use crate::base::work;
 use crate::storage::ids::Ids;
 use crate::storage::index::Def;
-use crate::storage::log::{DEL, LOCAL, Log, NOTE, PATCH, PUT, RESTORE};
+use crate::storage::log::{DEL, LOCAL, Log, NOTE, PATCH, PUT, RESTORE, Rec};
 use crate::storage::mvcc::{HISTORY_READ, kept_before};
 use crate::storage::people::{Role, User};
 use crate::storage::rebuild;
+use crate::storage::txn::Sessions;
 use crate::types::bson::*;
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -38,7 +40,7 @@ impl Fast {
         let mut cat = Catalog { next: stored.next, next_local: stored.next_local, ..Default::default() };
         for e in stored.colls.values() {
             let (c, defs) = Coll::from_entry(e).ok()?;
-            if !repl && c.name().starts_with(crate::storage::store::TEMP) {
+            if !repl && c.name().starts_with(TEMP) {
                 return None; // it has to go
             }
             let left = self.colls.remove(&c.id)?;
@@ -117,7 +119,7 @@ impl Lost {
     fn new(dir: &str) -> Lost {
         Lost { dir: Path::new(dir).join("rollback"), own: vec![], files: HashMap::new() }
     }
-    fn add(&mut self, r: &crate::storage::log::Rec) {
+    fn add(&mut self, r: &Rec) {
         if r.coll & LOCAL != 0 && r.kind != NOTE {
             self.own.push((r.kind, r.coll, r.rid, r.data.to_vec()));
         } else if r.kind == PUT && r.stamp().is_some() {
@@ -206,190 +208,252 @@ pub(super) fn lock_dir(dir: &str) -> io::Result<std::fs::File> {
     f.try_lock().map_err(|_| io::Error::other("another server or application is using this directory"))?;
     Ok(f)
 }
+/// The error for a catalog that can't be right.
+fn odd(m: &str) -> io::Error {
+    io::Error::other(format!("catalog: {m}"))
+}
+/// The newest catalog, or after a cut the newest from before it. `old`: see older_catalogs().
+fn newest(dir: &Path, cut: Option<u64>, old: &[(u64, PathBuf)]) -> io::Result<Stored> {
+    let mut from = dir.join("catalog");
+    if let Some(c) = cut
+        && Stored::read(&from).is_ok_and(|s| s.ts > c)
+    {
+        from = old.iter().rev().find(|x| x.0 <= c).map(|x| x.1.clone()).ok_or_else(|| odd("no catalog from before the cut is left"))?;
+    }
+    match Stored::read(&from) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if std::fs::read_dir(dir)?.flatten().any(|f| f.path().extension().is_some_and(|x| x == "seg")) {
+                return Err(odd(&format!("the catalog file is missing but data files exist. {RESTORE}")));
+            }
+            Ok(Stored { next: 1, next_local: LOCAL | 1, ..Default::default() })
+        }
+        r => r,
+    }
+}
+
+/// What the log says of the documents of one collection, as far as it was read.
+#[derive(Default)]
+struct Found {
+    ids: Ids,
+    /// Size of all documents.
+    bytes: u64,
+    sizes: Sizes,
+    /// See Parts::patched.
+    patched: HashMap<u32, u64>,
+}
+/// The documents of all collections, while the log is read.
+struct Replay {
+    colls: HashMap<u32, Found>,
+    room: SizePages,
+    history: History,
+    /// A small change was read already.
+    patches: bool,
+}
+impl Replay {
+    fn record(&mut self, log: &Log, off: u64, r: &Rec) {
+        let f = self.colls.entry(r.coll).or_default();
+        if r.kind == PATCH {
+            // (its document may be cleaned away already, when a newer version follows)
+            if f.ids.off(r.rid).is_some() {
+                log.info(off).live.fetch_add(r.size as u32, Relaxed);
+                self.patches = true;
+                if let Some(old) = f.patched.insert(r.rid, off) {
+                    log.dead(old);
+                }
+                f.ids.recover(r.rid, f.ids.off(r.rid)); // it has changed
+            }
+            return;
+        }
+        if self.patches
+            && matches!(r.kind, PUT | DEL)
+            && let Some(old) = f.patched.remove(&r.rid)
+        {
+            log.dead(old);
+        }
+        let at = match r.kind {
+            PUT => {
+                f.bytes += r.data.len() as u64;
+                f.ids.note(r.rid, &get(r.data, b"_id").unwrap_or(El::MISSING));
+                log.info(off).live.fetch_add(r.size as u32, Relaxed);
+                Some(off)
+            }
+            DEL => {
+                log.info(off).tomb.fetch_add(r.size as u32, Relaxed);
+                None
+            }
+            _ => return,
+        };
+        let old = f.ids.recover(r.rid, at);
+        let had = f.sizes.set(&mut self.room, r.rid, at.map(|_| (r.data.len(), r.size)));
+        if let Some(old) = old {
+            let (len, size) = had.unwrap_or_else(|| {
+                let r = log.rec(old);
+                (r.data.len(), r.size)
+            });
+            f.bytes -= len as u64;
+            log.dead_by(old, size);
+        }
+        if let Some(s) = r.stamp().filter(|_| self.history.from != u64::MAX) {
+            self.history.add(Was { coll: r.coll, rid: r.rid, until: s.ts, old: old.unwrap_or(0), new: at.unwrap_or(0) }, r.part);
+        }
+    }
+    /// Puts a record at the end that a rollback took out of the log.
+    fn again(&mut self, log: &Log, kind: u32, coll: u32, rid: u32, data: &[u8]) -> io::Result<()> {
+        let off = log.put(kind, coll, rid, data).map_err(|e| io::Error::other(e.msg))?.off;
+        // record() counts it, as put() has
+        log.info(off).live.fetch_sub(if kind == PUT { log.rec(off).size as u32 } else { 0 }, Relaxed);
+        log.info(off).tomb.fetch_sub(if kind == DEL { log.rec(off).size as u32 } else { 0 }, Relaxed);
+        self.record(log, off, &log.rec(off));
+        Ok(())
+    }
+    /// The collections of a catalog with their documents, and the indexes they are to have.
+    fn fill(&mut self, stored: &Stored, repl: bool, log: &Log) -> io::Result<(Catalog, Vec<(Arc<Coll>, Vec<Def>)>)> {
+        let mut cat = Catalog { next: stored.next, next_local: stored.next_local, ..Default::default() };
+        let mut defs = vec![];
+        for e in stored.colls.values() {
+            let (c, v) = Coll::from_entry(e).map_err(|e| odd(&e.msg))?;
+            if !repl && c.name().starts_with(TEMP) {
+                continue; // the server stopped while an $out was filling it (in a set, the primary may still be at it, or drops it)
+            }
+            let f = self.colls.remove(&c.id).unwrap_or_default();
+            let mut d = c.write();
+            (d.0.ids, d.0.bytes, d.0.patched) = (f.ids, f.bytes, f.patched);
+            if !d.patch_again(log)? {
+                return Err(io::Error::other(format!("a change to a document of {} does not fit the document. {RESTORE}", c.ns)));
+            }
+            drop(d);
+            let c = Arc::new(c);
+            defs.push((c.clone(), v));
+            cat.colls.insert(c.ns.clone(), c);
+        }
+        Ok((cat, defs))
+    }
+    /// What is left after that belongs to dropped collections.
+    fn finish(mut self, log: &Log) -> History {
+        for mut f in std::mem::take(&mut self.colls).into_values() {
+            for (rid, off) in f.ids.all().filter_map(|r| Some((r, f.ids.off(r)?))) {
+                match f.sizes.set(&mut self.room, rid, None) {
+                    Some((_, size)) => log.dead_by(off, size),
+                    None => log.dead(off),
+                }
+            }
+            f.patched.values().for_each(|&p| log.dead(p));
+        }
+        self.history
+    }
+}
+/// Reads the whole log: the documents and indexes of all collections, and former names. The catalog, sessions and snapshots to go on
+/// with are brought up to date.
+fn read_log(dir: &str, repl: bool, cut: Option<u64>, stored: &mut Stored, sessions: &Sessions, kept: &mut Vec<(i64, u64)>) -> io::Result<(Log, Catalog, Past)> {
+    crate::storage::log::readable(Path::new(dir))?;
+    let base = stored.ts;
+    let from = kept.iter().map(|k| k.1).min().unwrap_or(u64::MAX);
+    let mut replay = Replay { colls: HashMap::new(), room: SizePages::default(), history: History { from, ..Default::default() }, patches: false };
+    let (mut lost, mut past) = (Lost::new(dir), Past::new());
+    let (saved, mut points) = crate::storage::saved::find(Path::new(dir))?;
+    // the newest end of a collection or its name
+    let mut gone = 0;
+    let log = Log::open(
+        dir,
+        cut,
+        &mut points,
+        |log, off, r| match r.stamp().inspect(|s| sessions.saw(s, r.extras())) {
+            Some(s) if r.kind == NOTE => {
+                if ended(&mut past, r.data, s.ts) {
+                    gone = s.ts;
+                }
+                if s.ts > base {
+                    stored.apply(r.data);
+                    stored.ts = s.ts;
+                }
+            }
+            None if r.kind == NOTE => sessions.take_in(r.data),
+            _ => replay.record(log, off, r),
+        },
+        |r| lost.add(r),
+    )?;
+    for (kind, coll, rid, data) in lost.finish(stored)? {
+        replay.again(&log, kind, coll, rid, &data)?;
+    }
+    if repl {
+        log.replicate();
+    }
+    let (cat, defs) = replay.fill(stored, repl, &log)?;
+    let mut history = replay.finish(&log);
+    // Snapshots from before collections were dropped or renamed would need those. From before a cut they are gone with it.
+    history.from = history.from.max(gone);
+    kept.retain(|k| k.1 >= history.from && k.1 <= log.last().ts);
+    let history = Mutex::new(if kept.is_empty() { HashMap::new() } else { history.finish() });
+    let saved = saved.into_iter().zip(points).map(|(f, p)| (f.id(), (f, p))).collect();
+    rebuild::all(&log, defs, saved, |c, d| {
+        let was = history.lock().unwrap().remove(&c.id);
+        d.recall(&log, was.unwrap_or_default());
+    })
+    .map_err(|e| io::Error::other(format!("rebuilding indexes: {}", e.msg)))?;
+    Ok((log, cat, past))
+}
+
 impl Db {
     /// Opens the data in a directory. `repl`: as a member of a replica set. `cut`: first undoes everything newer than that optime.
     pub fn open(dir: &str, repl: bool, cut: Option<u64>) -> io::Result<Arc<Db>> {
         crate::base::sys::private_dirs(dir.as_ref())?;
         let lock = lock_dir(dir)?;
+        let at = Path::new(dir);
         // Nothing has changed since the server stopped? Then the files need not be read.
-        let mut fast = if cut.is_none() && !fail::again() { crate::storage::saved::fast(Path::new(dir)) } else { None };
+        let mut fast = if cut.is_none() && !fail::again() { crate::storage::saved::fast(at) } else { None };
         if fast.is_none() {
-            crate::storage::log::readable(Path::new(dir))?; // before anything else is read
+            crate::storage::log::readable(at)?; // before anything else is read
         }
         // both put the catalog there last of all
         let half = [(RESTORING, "restore"), (repair::STAGE, "repair")];
-        if let Some((_, what)) = half.iter().find(|h| Path::new(dir).join(h.0).exists() && !Path::new(dir).join("catalog").exists()) {
+        if let Some((_, what)) = half.iter().find(|h| at.join(h.0).exists() && !at.join("catalog").exists()) {
             return Err(io::Error::other(format!("a {what} into this directory was cut short, and its data is not complete. Delete the directory and run the {what} again")));
         }
         if fail::again() {
-            crate::storage::log::settle(Path::new(dir))?;
+            crate::storage::log::settle(at)?;
         }
-        let bad = |m: &str| io::Error::other(format!("catalog: {m}"));
-        let file = Path::new(dir).join("catalog");
-        // after a cut, the newest catalog from before it
         let old = older_catalogs(dir)?;
-        let mut from = file.clone();
-        if let Some(c) = cut
-            && Stored::read(&file).is_ok_and(|s| s.ts > c)
-        {
-            from = old.iter().rev().find(|x| x.0 <= c).map(|x| x.1.clone()).ok_or_else(|| bad("no catalog from before the cut is left"))?;
-        }
-        let mut stored = match Stored::read(&from) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if std::fs::read_dir(dir)?.flatten().any(|f| f.path().extension().is_some_and(|x| x == "seg")) {
-                    return Err(bad(&format!("the catalog file is missing but data files exist. {RESTORE}")));
-                }
-                Stored { next: 1, next_local: LOCAL | 1, ..Default::default() }
-            }
-            r => r?,
-        };
+        let mut stored = newest(at, cut, &old)?;
         let base = stored.ts;
-        let sessions = crate::storage::txn::Sessions::default();
-        let mut kept = kept_before(Path::new(dir));
-        if !repl {
-            kept.clear();
-        }
+        let sessions = Sessions::default();
+        let mut kept = if repl { kept_before(at) } else { vec![] };
         if !kept.is_empty() {
             fast = None; // they need what was replaced since
         }
-        let known = fast.and_then(|f| f.fill(&stored, repl, Path::new(dir)));
-        let (log, mut cat, past) = if let Some((log, cat, done, past)) = known {
-            sessions.take_in(&done);
-            work::trim(); // what was read to get here
-            if repl {
-                log.replicate();
+        let (log, mut cat, past) = match fast.and_then(|f| f.fill(&stored, repl, at)) {
+            Some((log, cat, done, past)) => {
+                sessions.take_in(&done);
+                work::trim(); // what was read to get here
+                if repl {
+                    log.replicate();
+                }
+                (log, cat, past)
             }
-            (log, cat, past)
-        } else {
-            crate::storage::log::readable(Path::new(dir))?;
-            // with the size of the documents
-            let mut seen: HashMap<u32, (Ids, u64, Sizes)> = HashMap::new();
-            let mut patches: HashMap<u32, HashMap<u32, u64>> = HashMap::new();
-            let mut room = SizePages::default();
-            let mut lost = Lost::new(dir);
-            let mut past = Past::new();
-            let mut history = History { from: kept.iter().map(|k| k.1).min().unwrap_or(u64::MAX), ..Default::default() };
-            let mut replay = |seen: &mut HashMap<u32, (Ids, u64, Sizes)>, log: &Log, off: u64, r: &crate::storage::log::Rec| {
-                let (ids, bytes, sizes) = seen.entry(r.coll).or_default();
-                if r.kind == PATCH {
-                    // (its document may be cleaned away already, when a newer version follows)
-                    if ids.off(r.rid).is_some() {
-                        log.info(off).live.fetch_add(r.size as u32, Relaxed);
-                        if let Some(old) = patches.entry(r.coll).or_default().insert(r.rid, off) {
-                            log.dead(old);
-                        }
-                        ids.recover(r.rid, ids.off(r.rid)); // it has changed
-                    }
-                    return;
-                }
-                if !patches.is_empty()
-                    && matches!(r.kind, PUT | DEL)
-                    && let Some(old) = patches.get_mut(&r.coll).and_then(|p| p.remove(&r.rid))
-                {
-                    log.dead(old);
-                }
-                let at = match r.kind {
-                    PUT => {
-                        *bytes += r.data.len() as u64;
-                        ids.note(r.rid, &get(r.data, b"_id").unwrap_or(El::MISSING));
-                        log.info(off).live.fetch_add(r.size as u32, Relaxed);
-                        Some(off)
-                    }
-                    DEL => {
-                        log.info(off).tomb.fetch_add(r.size as u32, Relaxed);
-                        None
-                    }
-                    _ => return,
-                };
-                let old = ids.recover(r.rid, at);
-                let had = sizes.set(&mut room, r.rid, at.map(|_| (r.data.len(), r.size)));
-                if let Some(old) = old {
-                    let (len, size) = had.unwrap_or_else(|| {
-                        let r = log.rec(old);
-                        (r.data.len(), r.size)
-                    });
-                    *bytes -= len as u64;
-                    log.dead_by(old, size);
-                }
-                if let Some(s) = r.stamp().filter(|_| history.from != u64::MAX) {
-                    history.add(Was { coll: r.coll, rid: r.rid, until: s.ts, old: old.unwrap_or(0), new: at.unwrap_or(0) }, r.part);
-                }
-            };
-            let (saved, mut points) = crate::storage::saved::find(Path::new(dir))?;
-            // the newest end of a collection or its name
-            let mut gone = 0;
-            let log = Log::open(
-                dir,
-                cut,
-                &mut points,
-                |log, off, r| match r.stamp().inspect(|s| sessions.saw(s, r.extras())) {
-                    Some(s) if r.kind == NOTE => {
-                        if ended(&mut past, r.data, s.ts) {
-                            gone = s.ts;
-                        }
-                        if s.ts > base {
-                            stored.apply(r.data);
-                            stored.ts = s.ts;
-                        }
-                    }
-                    None if r.kind == NOTE => sessions.take_in(r.data),
-                    _ => replay(&mut seen, log, off, r),
-                },
-                |r| lost.add(r),
-            )?;
-            for (kind, coll, rid, data) in lost.finish(&stored)? {
-                let p = log.put(kind, coll, rid, &data).map_err(|e| io::Error::other(e.msg))?;
-                log.info(p.off).live.fetch_sub(if kind == PUT { log.rec(p.off).size as u32 } else { 0 }, Relaxed); // replay counts it
-                log.info(p.off).tomb.fetch_sub(if kind == DEL { log.rec(p.off).size as u32 } else { 0 }, Relaxed);
-                replay(&mut seen, &log, p.off, &log.rec(p.off));
-            }
-            if repl {
-                log.replicate();
-            }
-            let mut cat = Catalog { next: stored.next, next_local: stored.next_local, ..Default::default() };
-            let mut defs: Vec<(Arc<Coll>, Vec<Def>)> = vec![];
-            for e in stored.colls.values() {
-                let (c, v) = Coll::from_entry(e).map_err(|e| bad(&e.msg))?;
-                if !repl && c.name().starts_with(crate::storage::store::TEMP) {
-                    continue; // the server stopped while an $out was filling it (in a set, the primary may still be at it, or drops it)
-                }
-                let (id, ns, c) = (c.id, c.ns.clone(), Arc::new(c));
-                let mut d = c.write();
-                (d.0.ids, d.0.bytes, _) = seen.remove(&id).unwrap_or_default();
-                d.0.patched = patches.remove(&id).unwrap_or_default();
-                if !d.patch_again(&log)? {
-                    return Err(io::Error::other(format!("a change to a document of {ns} does not fit the document. {RESTORE}")));
-                }
-                drop(d);
-                defs.push((c.clone(), v));
-                cat.colls.insert(ns, c);
-            }
-            // what is left belongs to dropped collections
-            for (d, _, mut sizes) in seen.into_values() {
-                for (rid, off) in d.all().filter_map(|r| Some((r, d.off(r)?))) {
-                    match sizes.set(&mut room, rid, None) {
-                        Some((_, size)) => log.dead_by(off, size),
-                        None => log.dead(off),
-                    }
-                }
-            }
-            patches.values().flat_map(|p| p.values()).for_each(|&p| log.dead(p));
-            drop(room);
-            // Snapshots from before collections were dropped or renamed would need those. From before a cut they are gone with it.
-            history.from = history.from.max(gone);
-            kept.retain(|k| k.1 >= history.from && k.1 <= log.last().ts);
-            let history = Mutex::new(if kept.is_empty() { HashMap::new() } else { history.finish() });
-            let saved = saved.into_iter().zip(points).map(|(f, p)| (f.id(), (f, p))).collect();
-            rebuild::all(&log, defs, saved, |c, d| {
-                let was = history.lock().unwrap().remove(&c.id);
-                d.recall(&log, was.unwrap_or_default());
-            })
-            .map_err(|e| io::Error::other(format!("rebuilding indexes: {}", e.msg)))?;
-            (log, cat, past)
+            None => read_log(dir, repl, cut, &mut stored, &sessions, &mut kept)?,
         };
-        cat.users = stored.users.iter().map(|u| User::from_entry(u)).collect::<Res<_>>().map_err(|e| bad(&e.msg))?;
-        cat.roles = stored.roles.iter().map(|r| Role::from_entry(r)).collect::<Res<_>>().map_err(|e| bad(&e.msg))?;
-        let db = Db {
+        cat.users = stored.users.iter().map(|u| User::from_entry(u)).collect::<Res<_>>().map_err(|e| odd(&e.msg))?;
+        cat.roles = stored.roles.iter().map(|r| Role::from_entry(r)).collect::<Res<_>>().map_err(|e| odd(&e.msg))?;
+        let db = Db::of(dir, lock, log, cat, past, sessions, stored.ts);
+        if kept.is_empty() && let Err(e) = std::fs::remove_file(db.dir.join("snapshots")) && e.kind() != io::ErrorKind::NotFound {
+            return Err(e); // it would name snapshots nobody looks after from here on
+        }
+        db.window.go_on(kept.into_iter().map(|(at, ts)| (at, db.log.snapshot_again(ts))));
+        db.changed(&db.cat.read(None).unwrap(), true);
+        // (a new set writes to the log before there is a first collection)
+        if stored.ts > base || cut.is_some() || repl && !at.join("catalog").exists() {
+            // the log was ahead of the file, or is no longer
+            db.log.sync();
+            db.store(&db.cat.read(None).unwrap(), stored.ts).map_err(|e| io::Error::other(e.msg))?;
+            if let Some(c) = cut {
+                old.iter().filter(|x| x.0 > c).try_for_each(|x| std::fs::remove_file(&x.1))?;
+            }
+        }
+        db.show(&db.cat.read(None).unwrap());
+        Ok(Arc::new(db))
+    }
+    /// A database with what was read from its directory. `ts`: the catalog's file has everything up to there.
+    fn of(dir: &str, lock: std::fs::File, log: Log, cat: Catalog, past: Past, sessions: Sessions, ts: u64) -> Db {
+        Db {
             dir: dir.into(),
             tidying: Mutex::default(),
             maker: Default::default(),
@@ -414,30 +478,14 @@ impl Db {
             moved: Mutex::default(),
             started: std::time::Instant::now(),
             cleaned: AtomicU64::new(0),
-            filed: AtomicU64::new(stored.ts),
+            filed: AtomicU64::new(ts),
             behind: AtomicBool::new(false),
             hurt: Mutex::default(),
             copying: Mutex::default(),
             away: Mutex::default(),
             emptied: Mutex::default(),
             _lock: lock,
-        };
-        if kept.is_empty() && let Err(e) = std::fs::remove_file(db.dir.join("snapshots")) && e.kind() != io::ErrorKind::NotFound {
-            return Err(e); // it would name snapshots nobody looks after from here on
         }
-        db.window.go_on(kept.into_iter().map(|(at, ts)| (at, db.log.snapshot_again(ts))));
-        db.changed(&db.cat.read(None).unwrap(), true);
-        // (a new set writes to the log before there is a first collection)
-        if stored.ts > base || cut.is_some() || repl && !file.exists() {
-            // the log was ahead of the file, or is no longer
-            db.log.sync();
-            db.store(&db.cat.read(None).unwrap(), stored.ts).map_err(|e| io::Error::other(e.msg))?;
-            if let Some(c) = cut {
-                old.iter().filter(|x| x.0 > c).try_for_each(|x| std::fs::remove_file(&x.1))?;
-            }
-        }
-        db.show(&db.cat.read(None).unwrap());
-        Ok(Arc::new(db))
     }
     /// The server stops: can the next start take everything for what it is now?
     pub fn settled_down(&self) -> bool {
