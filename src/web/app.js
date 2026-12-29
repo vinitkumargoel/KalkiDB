@@ -344,7 +344,7 @@ const V = {
       + `<div class="two"><section><h2>This server</h2>${facts([["Address", esc(address())], D.opts && ["Data folder", esc(D.opts.parsed.storage?.dbPath || "")], D.disk && ["Disk", `${D.used != null ? `${size(D.used)} used by the database, ` : ""}${size(D.disk.fsTotalSize - D.disk.fsUsedSize)} free of ${size(D.disk.fsTotalSize)}`], D.host && ["Machine", `${many(D.host.system.numCores, "core")}, ${size(Number(D.host.system.memLimitMB) * 1048576)} of memory, ${esc(D.host.os.name)} ${esc(D.host.os.version)}`],
         ["Sign-in", ME.auth ? state("ok", "Required") : state("warn", "Off: start with --auth to require it")], ["Encryption", ME.tls ? state("ok", D.tls?.SSLServerCertificateExpirationDate ? `On, certificate valid until ${D.tls.SSLServerCertificateExpirationDate.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}` : "On") : '<span class="help">Off</span>'], D.maySave && ["Backup", savedFact()]])}${D.host ? "" : `<p class="help">Your user may see no more than this.</p>`}</section>
 <section><h2>Back up and restore</h2><p class="help">Run these on any machine that has MongoDB's tools.${ME.auth ? " They ask for the password." : ""}</p>${copy(`mongodump --uri "${uri()}" --gzip --archive=backup.gz`)}${copy(`mongorestore --uri "${uri()}" --gzip --archive=backup.gz`)}</section></div>
-${D.log ? `<section><div class="head"><h2>Log</h2><label class="search"><input id="logq" placeholder="Search the log" aria-label="Search the log" value="${esc(S.log)}"></label></div><div id="log">${logRows()}</div></section>` : ""}`,
+${D.log ? `<section><div class="head"><h2>Log</h2><div class="row"><label class="search"><input id="logq" placeholder="Search the log" aria-label="Search the log" value="${esc(S.log)}"></label>${btn("logs", "Download")}</div></div><div id="log">${logRows()}</div></section>` : ""}`,
   },
 };
 const address = () => D.hello?.me || `${location.hostname}:${ME.port}`;
@@ -726,6 +726,16 @@ const ACT = {
 ${!s.key ? /^COLLSCAN/.test(plan) ? '<p class="help">There is no index that would surely make this faster.</p>' : "" : s.made ? state("ok", "An index for this is there now.") : building(s.ns, s.key) ? state("info", "The index is being built") : `<section><h3>This index would help</h3><pre>${esc(show(s.key))}</pre><p class="help">Then it finds its documents directly instead of reading all of ${esc(s.ns)}. The index costs memory and a little time on every write.</p><div>${btn("suggest", "Create index", "main", a)}</div></section>`}`, tr);
   },
   suggest: a => { const s = D.slow[a]; addIndex(s.ns, s.key); draw() },
+  logs: () => {
+    const now = Date.now(), at = ms => { const d = new Date(ms); return new Date(ms - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16) };
+    ask("Download the log of a time frame", `<p>Errors, crashes and slow queries, in one file to send to whoever helps you.</p><div class="fields"><label>From<input type="datetime-local" name="from" value="${at(now - 3600000)}" required></label><label>To<input type="datetime-local" name="to" value="${at(now + 60000)}" required></label></div><p class="help">In this computer's time. The file has names of collections, fields, users and programs, and addresses of clients, but no values of documents or queries.</p>`, "Download", async f => {
+      const from = new Date(f.get("from")), r = await fetch("/api/logs", { method: "POST", headers: { "Content-Type": "application/bson" }, body: encode({ from, to: new Date(f.get("to")) }) });
+      if (!r.ok) throw Error(await r.text());
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(await r.blob()); a.download = `kalkidb-logs-${from.toISOString().slice(0, 19).replaceAll(":", "-")}Z.log`; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    });
+  },
   threshold: () => ask("Which operations are slow?", `<label>Slower than, in ms<input name="ms" inputmode="numeric" value="${D.limit}" autocomplete="off"></label><p class="help">Holds until the server restarts. A lower limit fills the list faster.</p>`, "Save", async f => { if (!/^\d{1,7}$/.test(f.get("ms"))) throw Error("Give a whole number of milliseconds."); await own("limit", { ms: +f.get("ms") }); await again(); say("Limit saved.") }),
 
   adduser: () => ask("Add user", `<label>Username<input name="user" autocomplete="off" required></label><label>Password<input name="pwd" type="password" autocomplete="new-password" minlength="12" required><span class="help">At least 12 characters.</span></label><label>May do<select name="role"><option value="read">Read</option><option value="readWrite" selected>Read and write</option><option value="dbOwner">Read, write, and manage collections and users</option><option value="clusterMonitor">See what the server does</option><option value="root">Everything, in every database</option></select></label><label>In database<input name="db" list="dbs" value="${esc(D.dbs.find(d => !HIDDEN.has(d)) || "")}" autocomplete="off"><datalist id="dbs">${D.dbs.map(d => `<option>${esc(d)}</option>`).join("")}</datalist></label>`, "Add user", async f => {

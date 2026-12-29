@@ -108,7 +108,7 @@ def damage():
     c.db.c.create_index("k"); c.db.c.insert_many(docs.values()); c.db.d.insert_one({"a": 1}); stop(p, c, signal.SIGTERM)
     seen = {"refused": 0, "dropped the end": 0, "unharmed": 0}
     for r in range(N):
-        data = root + "/dam"; shutil.copytree(base, data); files = sorted(f for f in os.listdir(data) if os.path.getsize(f"{data}/{f}")); f = f"{data}/{R.choice(files)}"
+        data = root + "/dam"; shutil.copytree(base, data); files = sorted(f for f in os.listdir(data) if os.path.isfile(f"{data}/{f}") and os.path.getsize(f"{data}/{f}")); f = f"{data}/{R.choice(files)}"
         size = os.path.getsize(f); kind = R.choice(["flip", "flip", "zero", "noise", "cut", "gone", "swap", "copy"]); at = R.choice([R.randrange(size), R.randrange(min(size, 80))])
         with open(f, "r+b") as h:
             b = h.read(); h.seek(at)
@@ -186,7 +186,7 @@ def cold():
             c.db[name].bulk_write(ops, ordered=False)
         if turn == 1: c.db.gone.drop()
         time.sleep(1.5); size = live(); stop(p, c, R.choice([signal.SIGKILL, signal.SIGTERM]))
-        for f in os.listdir(data):
+        for f in (f for f in os.listdir(data) if os.path.isfile(f"{data}/{f}")):
             fd = os.open(f"{data}/{f}", os.O_RDONLY); os.fsync(fd); os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED); os.close(fd)
         p, c, why = begin(); assert p, why; most = max(most, faults()); assert live() == size, (turn, live(), size)
         a = c.db.a; w = have["a"]; n = faults(); a.create_index([("k", 1), ("u", 1)], name="ku")

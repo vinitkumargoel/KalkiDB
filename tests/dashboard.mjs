@@ -93,6 +93,16 @@ const tests = {
     await q.waitForSelector("text=start with --backupTo");
     same(q.wrong, []);
   },
+  async "the log of a time frame"() {
+    const server = await serve(), p = await open(server, { hash: "#server" });
+    await p.click("[data-act=logs]");
+    await p.waitForSelector("dialog [name=from]");
+    await p.shot("logs");
+    const [file] = await Promise.all([p.waitForEvent("download"), p.click("dialog button:has-text('Download')")]);
+    const lines = readFileSync(await file.path(), "utf8").trim().split("\n").map(JSON.parse);
+    same([/^kalkidb-logs-.*Z\.log$/.test(file.suggestedFilename()), lines.some(l => l.id === 70001), lines.some(l => /ready in/.test(l.msg))], [true, true, true]);
+    await ended(p);
+  },
   async "the whole way on a server with users"() {
     const server = await serve("--auth"), p = await open(server), say = "a long password";
     const text = s => p.textContent(s), click = s => p.click(s);
