@@ -59,7 +59,7 @@ After a clean stop, 10 million compressed documents open in 0.7 seconds, about a
 
 ## Without the option: copies on hard disks
 
-A hard disk needs about a hundredth of a second to find a document that is not in memory. Compressed, several times as many documents fit there. So on such a disk, once the data takes more than half of the memory, the server
+A hard disk needs about a hundredth of a second to find a document that is not in memory. Compressed, several times as many documents fit there. So on such a disk, once the documents no longer fit in memory, the server
 puts a small compressed copy of each full data file (64 MB) beside it, `<number>.pak`, and reads from that. This is for Linux, and happens by itself.
 
 - **The data files stay as they are.** Whatever is written goes there alone, and older versions can open them as before. A copy holds nothing that they don't: where one is damaged, missing or out of date, the data file is read.

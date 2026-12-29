@@ -35,7 +35,7 @@ impl Log {
             _ = std::fs::remove_file(self.copy_path(slot));
         }
     }
-    /// Deletes all copies, for a server that doesn't use them. None is in use yet.
+    /// Deletes all copies, for a server that doesn't use them. None is in use.
     pub(super) fn drop_copies(&self) {
         for e in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             if e.path().extension().is_some_and(|x| x == "pak") {
@@ -78,13 +78,20 @@ impl Log {
         if !cfg!(target_os = "linux") {
             return;
         }
-        let quick = || TINY || self.is_wide();
         let pause = || std::thread::sleep(PAUSE);
-        while !quick() {
+        let none = HashSet::new();
+        // None of what follows is of use to anyone else, and even a thread that waits is something.
+        let first = loop {
             if self.stop.load(Relaxed) || self.gone() {
                 return;
             }
+            if (TINY || self.outgrown()) && let Some(first) = self.next_to_shrink(&none) {
+                break first.0;
+            }
             pause();
+        };
+        if !TINY && !self.is_far(first) {
+            return self.drop_copies(); // made when the data lay on another disk
         }
         // Before the next line, as those who unpack for clients must not be as patient.
         if self.packs.begin().is_err() {
@@ -93,21 +100,18 @@ impl Log {
         sys::patient(19);
         self.find_copies();
         let (mut done, mut last, mut quiet) = (HashSet::new(), self.written(), 0);
-        let (mut far, mut lacked) = (None, super::memory::LACKED.load(Relaxed));
+        let mut lacked = super::memory::LACKED.load(Relaxed);
         while !self.stop.load(Relaxed) && !fail::failed() && !self.gone() {
             let wrote = self.written() - last;
             last += wrote;
             quiet = if wrote < MUCH { quiet + 1 } else { 0 };
             let room = || sys::disk(&self.dir).is_none_or(|d| d.2 > FREE.0.max(d.0 / FREE.1));
             let next = self.next_to_shrink(&done).filter(|_| TINY || quiet > 1 && room());
-            self.packing.store(next.is_some() && far == Some(true), Relaxed);
+            self.packing.store(next.is_some(), Relaxed);
             let Some((slot, seq, _)) = next else {
                 pause();
                 continue;
             };
-            if !*far.get_or_insert_with(|| TINY || self.is_far(slot)) {
-                return;
-            }
             if super::memory::is_urgent() {
                 std::thread::sleep(Duration::from_millis(1));
                 continue;
@@ -129,6 +133,11 @@ impl Log {
                 }
             }
         }
+    }
+    /// Is there no longer room in memory for all documents beside what the server needs? Until then they are read faster from there.
+    fn outgrown(&self) -> bool {
+        let all = crate::base::work::machine();
+        self.usage(&[]).0 + sys::own_memory() > all / 16 * 15
     }
     /// Does it take an arm's time to read something from all over this file?
     fn is_far(&self, slot: usize) -> bool {
