@@ -1,6 +1,16 @@
 //! Reads a log that open() refuses, and goes on behind what is damaged. The files are never written to.
 use super::packed::Pack;
-use super::*;
+use crate::base::err::Res;
+use crate::base::sys::FileExt;
+use crate::types::bson::{rd32, rd64};
+use std::io;
+use std::fs::File;
+use std::path::PathBuf;
+use super::{DEL, Log, OP, PUT, RHDR, SEG, SHDR, SLOTS, STAMP};
+use super::list::{read_list, slot_of};
+use super::record::{Rec, fold, fold_1, rec_size};
+use super::recover::{Head, header};
+use std::sync::atomic::Ordering::*;
 use std::collections::{BTreeSet, HashMap};
 
 /// What a walk through a damaged log comes across, in the order it was written.

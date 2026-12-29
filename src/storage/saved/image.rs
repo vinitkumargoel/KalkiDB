@@ -9,7 +9,17 @@
 //!
 //! Both kinds of files begin alike: a magic, a Piece that says where to read on, and a hash of these. A file with tables is written
 //! anew, or gets the pieces that have changed added behind it and then another beginning, so a crash in between leaves what was there.
-use super::*;
+use crate::types::bson::*;
+use crate::storage::index::{Def, Index};
+use crate::storage::log::{Log, Point, Points};
+use crate::storage::store::{Coll, Data, Db};
+use std::collections::HashMap;
+use std::fs::File;
+use std::io;
+use std::path::Path;
+use super::{Found, Kept, PLACE, SOURCE, flags, path, place, put_place, quick, shape, shapes};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use crate::storage::ids::Ids;
 use crate::storage::btree::Tree;
 use crate::storage::lazy::{self, Pages, Piece, long, num};

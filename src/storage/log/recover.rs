@@ -1,6 +1,25 @@
 //! Opening the data files: what has to be there, what is read back, and what a crash has left unfinished.
+use super::RESTORE;
+use super::packed;
 use super::packed::Pack;
-use super::*;
+use crate::base::sys;
+use crate::base::lock::Mutex;
+use crate::base::sys::{FileExt, private};
+use crate::types::bson::{hash_bytes, rd32, rd64};
+use std::io;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+use super::{CHUNK, FEATURES, FORMAT, Log, MAGIC, MAGIC_1, MARK, SEG, SHDR, SLOTS, shrink};
+use super::history::{Point, Points};
+use super::list::{read_list, slot_of};
+use super::memory::{COLD, PIECE};
+use super::patch::PATCHED;
+use super::record::{NEVER, Rec, Stamp, chained, sum_before};
+use std::sync::atomic::Ordering::*;
 
 /// The segment files in a directory: slot, path.
 pub(super) fn segments(dir: &Path) -> io::Result<Vec<(usize, PathBuf)>> {
@@ -190,7 +209,7 @@ impl Recovery {
             return Err(log.beyond(&log.path(f.slot)));
         }
         #[cfg(feature = "embed")]
-        fail::watch(log.base, SEG as usize * log.slots);
+        crate::base::fail::watch(log.base, SEG as usize * log.slots);
         let list = read_list(&log.dir)?;
         if list.is_none() && found.values().any(|f| f.head.listed) {
             return Err(io::Error::other(format!("the file \"list\" is missing, which says what data files there have to be: some of those may be missing too. {RESTORE}")));

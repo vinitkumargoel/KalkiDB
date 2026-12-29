@@ -5,7 +5,15 @@
 //!
 //! What this start leaves out is made up for later: chores() has the segments looked through that nobody has checked for long.
 use super::recover::segments;
-use super::*;
+use crate::base::lock::Mutex;
+use crate::base::sys::names;
+use std::io;
+use std::fs::File;
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering::*};
+use super::{Log, SEG, SHDR, SLOTS, SegInfo, shrink};
+use super::memory::in_memory;
+use super::record::Stamp;
 use crate::storage::lazy::{long, num};
 
 /// Length and time of the last change.
@@ -97,7 +105,7 @@ impl Log {
             return Ok(None);
         }
         #[cfg(feature = "embed")]
-        fail::watch(log.base, SEG as usize * log.slots);
+        crate::base::fail::watch(log.base, SEG as usize * log.slots);
         log.has_list.store(k.list.is_some(), Relaxed);
         *log.listed.get_mut().unwrap() = k.listed;
         if let Some((slot, seq, ..)) = &last {

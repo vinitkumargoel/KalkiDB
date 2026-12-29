@@ -9,7 +9,19 @@
 //! File: MAGIC, u64 sequence number, u64 length and u64 chain of the segment, the key of hashes, u32 sizes of the directory, u64 hash of
 //! all before, u64 hash of the directory, the directory (compressed), and the streams. For each collection with enough records it
 //! has their ids and places, and for each field a stream with a type for each record, and values or numbers of values.
-use super::*;
+use crate::base::{fail, sys};
+use crate::base::sys::{FileExt, private};
+use crate::types::bson::{hash_bytes, rd32, rd64};
+use std::io;
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use super::{Log, PUT, SEG, SLOTS, SegInfo};
+use super::memory::{PIECE, fetch, in_memory};
+use std::sync::atomic::Ordering::*;
 use super::patch::LEAST as LEAST_PATCHED;
 use crate::types::bson::{ARRAY, BOOL, DATE, DOC, DOUBLE, El, I32, I64, MISSING, NULL, hash_key, hash_secret, iter};
 use crate::base::compress::{ZSTD, compress, expand};

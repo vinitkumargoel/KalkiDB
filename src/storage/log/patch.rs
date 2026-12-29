@@ -18,7 +18,19 @@
 //! Where [sys::PATCHES] is false (Windows, macOS), all documents are written whole, and data with patches is refused.
 //!
 //! Segments that may hold patches have the feature PATCHED. Programs that don't know it would show the documents as they were.
-use super::*;
+use crate::base::sys;
+use crate::base::err::Res;
+use crate::base::lock::Mutex;
+use crate::base::sys::FileExt;
+use crate::types::bson::rd32;
+use std::io;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::File;
+use std::sync::MutexGuard;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+use super::{CHUNK, FORMAT, Log, OP, PATCH, RHDR, SEG};
+use super::append::New;
+use super::record::{checksum, fold};
 
 pub(super) const PATCHED: u32 = 2;
 /// Smaller documents are written whole. A page of memory for each would be more than they take on the disk.
