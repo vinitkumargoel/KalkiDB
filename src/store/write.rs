@@ -66,10 +66,14 @@ impl Data {
     }
     /// Stores a new document, which must have an _id. WAIT: a transaction is in the way.
     pub fn insert(&mut self, log: &Log, c: &Coll, doc: &[u8]) -> Res<u32> {
+        self.insert_hashed(log, c, doc, None)
+    }
+    /// insert() of a document whose hash is known.
+    pub fn insert_hashed(&mut self, log: &Log, c: &Coll, doc: &[u8], hashed: Hashed) -> Res<u32> {
         if log.replicated() {
             oplog::describe(c, None, Some(doc), false);
         }
-        self.insert_by(log, c, doc, 0, None, |k, r, d| log.put(k, c.id, r, d))
+        self.insert_by(log, c, doc, 0, None, |k, r, d| log.put_hashed(k, c.id, r, d, hashed))
     }
     /// insert() on behalf of transaction `me` (0: none), with its own way into the log. `at`: the record id another member chose.
     pub fn insert_by(&mut self, log: &Log, c: &Coll, doc: &[u8], me: u64, at: Option<u32>, mut put: impl FnMut(u32, u32, &[u8]) -> Res<Place>) -> Res<u32> {

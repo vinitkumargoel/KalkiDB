@@ -1064,9 +1064,6 @@ pub fn punctual() {
     // SAFETY: a plain call.
     unsafe { windows_sys::Win32::Media::timeBeginPeriod(1) };
 }
-pub fn slices_of(_: u64) -> bool {
-    false
-}
 
 // ---- time and chance ----
 

@@ -132,6 +132,27 @@ impl Ahead {
         self.covers(i) && self.bits[(i - self.from) / 64] >> ((i - self.from) % 64) & 1 == 1
     }
 }
+/// Smaller documents gain nothing by it: the processor begins the next hash by itself while it ends one.
+const HASH_AHEAD: usize = 2 << 10;
+/// The hashes of the next few documents, as they came. They take the time of one or two.
+fn hash_ahead<'d>(db: &crate::store::Db, d: &mut crate::store::Data, docs: impl Iterator<Item = (usize, &'d [u8])>) -> VecDeque<(&'d [u8], (u32, u64))> {
+    let mut size = 0;
+    let next: Vec<&[u8]> = docs
+        .map(|x| x.1)
+        .take(16)
+        .enumerate()
+        .take_while(|(n, doc)| {
+            let go = *n < 4 || size < AHEAD;
+            size += doc.len();
+            go
+        })
+        .map(|x| x.1)
+        .collect();
+    match d.ids.next_rids().filter(|_| next.len() > 1) {
+        Some(rid) => next.iter().copied().zip(db.log.hash_ahead(&next, rid)).collect(),
+        None => VecDeque::new(),
+    }
+}
 /// The document as it is stored: with an _id, first, and with the time in place of empty timestamps.
 pub fn ready<'d>(d: &'d [u8], stamp: bool, buf: &'d mut Vec<u8>) -> Res<&'d [u8]> {
     match is_ready(d, stamp)? {
@@ -355,6 +376,8 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
             }
         }
         let mut size = 0;
+        // the hashes of the next documents
+        let mut hashes = VecDeque::new();
         for _ in 0..64 {
             if size > UNWRITTEN as usize {
                 break;
@@ -366,7 +389,15 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
                 continue;
             }
             size += doc.len();
-            let r = if ahead.ready(i) { Ok(doc) } else { ready(doc, stamp, &mut buf) }.and_then(|x| fit(&c, x, None, unchecked)).and_then(|x| Target::new(&mut d, db, &c, view.as_ref()).insert(&x));
+            if doc.len() >= HASH_AHEAD && hashes.is_empty() && view.is_none() && !group {
+                hashes = hash_ahead(db, &mut d, left.iter().copied().chain(docs.clone()));
+            }
+            let hashed = hashes.pop_front();
+            let r = if ahead.ready(i) { Ok(doc) } else { ready(doc, stamp, &mut buf) }.and_then(|x| fit(&c, x, None, unchecked)).and_then(|x| {
+                // of these very bytes, and not of a document before them that was left out
+                let hashed = hashed.filter(|h| std::ptr::eq(&*x, h.0)).map(|h| h.1);
+                Target::new(&mut d, db, &c, view.as_ref()).insert_hashed(&x, hashed)
+            });
             match r {
                 Ok(_) => {
                     report(i, Ok(()))?;

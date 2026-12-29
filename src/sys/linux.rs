@@ -160,27 +160,6 @@ pub fn punctual() {
     // SAFETY: a plain call.
     unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1) };
 }
-fn attributes() -> Option<libc::sched_attr> {
-    const SIZE: u32 = size_of::<libc::sched_attr>() as u32;
-    // SAFETY: plain numbers, for which zero is a value.
-    let mut a: libc::sched_attr = unsafe { std::mem::zeroed() };
-    // SAFETY: the kernel writes no more than SIZE bytes into a. 0 is the calling thread.
-    (unsafe { libc::syscall(libc::SYS_sched_getattr, 0, &raw mut a, SIZE, 0) } == 0).then_some(a)
-}
-/// Gives the calling thread slices of so many nanoseconds, if the kernel can and nobody has chosen another way to schedule it.
-/// Before Linux 6.12 it can't.
-pub fn slices_of(ns: u64) -> bool {
-    let Some(mut a) = attributes().filter(|a| a.sched_policy == libc::SCHED_OTHER as u32) else { return false };
-    a.sched_runtime = ns;
-    if a.sched_nice >= 0 {
-        // threads that it starts for long commands get ordinary slices. They would lose a nice value below 0, too
-        a.sched_flags |= libc::SCHED_FLAG_RESET_ON_FORK as u64;
-    }
-    // SAFETY: a lives until the call returns, and says how long it is.
-    let set = unsafe { libc::syscall(libc::SYS_sched_setattr, 0, &raw const a, 0) } == 0;
-    // an older kernel takes the call and forgets the slice
-    set && attributes().is_some_and(|a| a.sched_runtime == ns)
-}
 
 // ---- files ----
 
@@ -566,24 +545,4 @@ pub fn cut_all(doors: bool) {
 pub fn end_now() -> ! {
     // SAFETY: it does not return.
     unsafe { libc::_exit(1) }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    const SLICE: u64 = 100_000;
-
-    #[test]
-    fn only_who_asks_has_short_slices() {
-        std::thread::spawn(|| {
-            assert!(attributes().is_none_or(|a| a.sched_runtime != SLICE));
-            if slices_of(SLICE) {
-                let nice = attributes().unwrap().sched_nice;
-                let of_its_own = std::thread::spawn(|| attributes().unwrap()).join().unwrap();
-                assert!(nice < 0 || of_its_own.sched_runtime != SLICE);
-                assert_eq!(of_its_own.sched_nice, nice);
-            }
-        })
-        .join()
-        .unwrap();
-    }
 }

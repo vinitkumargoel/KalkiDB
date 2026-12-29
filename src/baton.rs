@@ -4,12 +4,9 @@
 //! There are still several loops, because one may be held up by a disk that stands still. Whoever has waited for [PATIENCE] takes
 //! the place of the one at work, so that this one holds up nobody else.
 //!
-//! With two processors and four loops this made things slower: waking a thread on the other one takes longer than most rounds.
-//! There each loop offers its processor to the kernel after a round instead ([Way]), which wakes nobody.
-use std::cell::Cell;
+//! With more processors than one there is a loop at work for each, and the others are spare ([crate::net]).
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
@@ -18,85 +15,6 @@ const PATIENCE: Duration = Duration::from_millis(5);
 const ALONE: usize = 16;
 /// After so many it looks whether that is so.
 const LOOK: usize = 4;
-/// What a loop that gives way works for at a time, in nanoseconds. The least that Linux takes.
-const SLICE: u64 = 100_000;
-/// A yield that takes longer than this, and than a round of each loop, gave the processor to another program.
-const LONG: Duration = Duration::from_millis(1);
-/// It counts as much as so many short ones the other way: a few long ones happen without another program, too.
-const COUNTS: u32 = 4;
-/// For so long no loop yields once one of them has had too many long ones.
-const REST: Duration = Duration::from_secs(1);
-/// How a loop makes room for the others after each round, with fewer processors than loops, but more than one.
-///
-/// Linux may put a thread that yields behind all others by a whole slice: late updates of 6.6, 6.8, 6.12 and 6.18 do. Beside
-/// another busy program that is 3 ms for each round, and little would get done, so the slice has to be short. Before Linux 6.12 it
-/// can't be. There the loops watch how long their yields take, and leave them for a while if they are long. All of them do so
-/// together: one that goes on without yielding would make those of the others long.
-pub enum Way {
-    /// Goes on, as nobody else needs the processor.
-    Keep,
-    Yield,
-    Watch(Watch),
-}
-pub struct Watch {
-    loops: u64,
-    /// Rises with long yields and falls with short ones.
-    score: Cell<u32>,
-    /// Until when nobody yields, for all loops: in microseconds since [START].
-    rest: &'static AtomicU64,
-}
-static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-fn now() -> u64 {
-    START.elapsed().as_micros() as u64
-}
-impl Watch {
-    fn new(loops: usize, rest: &'static AtomicU64) -> Watch {
-        Watch { loops: loops as u64, score: Cell::new(0), rest }
-    }
-    /// After a round that `began` then.
-    fn give(&self, began: u64, give: impl FnOnce()) {
-        let from = now();
-        if from < self.rest.load(Relaxed) {
-            return;
-        }
-        give();
-        let to = now();
-        let score = self.score.get();
-        self.score.set(if to - from <= (LONG.as_micros() as u64).max((from - began) * self.loops) {
-            score.saturating_sub(1)
-        } else if score < 2 * COUNTS {
-            score + COUNTS
-        } else {
-            self.rest.store(to + REST.as_micros() as u64, Relaxed);
-            0
-        });
-    }
-}
-impl Way {
-    /// For the calling loop, one of `loops`.
-    pub fn of(loops: usize) -> Way {
-        static REST_UNTIL: AtomicU64 = AtomicU64::new(0);
-        if !(2..loops).contains(&std::thread::available_parallelism().map_or(loops, |n| n.get())) {
-            Way::Keep
-        } else if crate::sys::slices_of(SLICE) {
-            Way::Yield
-        } else {
-            Way::Watch(Watch::new(loops, &REST_UNTIL))
-        }
-    }
-    /// Before a round, for [Way::give] after it.
-    pub fn begin(&self) -> u64 {
-        if let Way::Watch(_) = self { now() } else { 0 }
-    }
-    /// After a round. Costs next to nothing when no other loop waits for this processor.
-    pub fn give(&self, began: u64) {
-        match self {
-            Way::Keep => {}
-            Way::Yield => std::thread::yield_now(),
-            Way::Watch(w) => w.give(began, std::thread::yield_now),
-        }
-    }
-}
 #[derive(Default)]
 struct Line {
     at_work: Option<usize>,
@@ -206,32 +124,6 @@ mod tests {
     fn nobody_waits_with_more_processors() {
         let b = Baton::among(4, 2);
         assert!((0..4).all(|me| b.alone(me) && !b.take(me, || None)));
-    }
-    #[test]
-    fn all_stop_yielding_after_several_long_ones() {
-        static UNTIL: AtomicU64 = AtomicU64::new(0);
-        let (a, b) = (Watch::new(4, &UNTIL), Watch::new(4, &UNTIL));
-        let long = || std::thread::sleep(LONG * 50);
-        a.give(now(), long);
-        a.give(now(), long);
-        assert_eq!((a.score.get(), UNTIL.load(Relaxed)), (2 * COUNTS, 0));
-        a.give(now(), long);
-        assert!(UNTIL.load(Relaxed) > 0 && a.score.get() == 0);
-        UNTIL.store(u64::MAX, Relaxed); // however slow this machine is
-        b.give(now(), || panic!("too early"));
-        UNTIL.store(now(), Relaxed);
-        let mut again = false;
-        b.give(now(), || again = true);
-        assert!(again);
-    }
-    #[test]
-    fn a_long_yield_after_long_rounds_is_no_reason_to_stop() {
-        static UNTIL: AtomicU64 = AtomicU64::new(0);
-        let w = Watch::new(4, &UNTIL);
-        let began = now();
-        std::thread::sleep(LONG * 20);
-        (0..5).for_each(|_| w.give(began, || std::thread::sleep(LONG * 2)));
-        assert_eq!((w.score.get(), UNTIL.load(Relaxed)), (0, 0));
     }
     #[test]
     fn one_that_was_asleep_comes_first() {
