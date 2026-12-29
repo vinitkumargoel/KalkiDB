@@ -12,7 +12,11 @@ use std::time::Duration;
 
 /// What the system maps and reads at a time.
 pub const PAGE: usize = 4096;
-/// Usage counts the most memory in units of so many kilobytes.
+/// Can data files be compressed?
+pub const COMPRESSES: bool = true;
+/// Is a block of a file written where it was before? (Not on btrfs, see on_btrfs().)
+pub const IN_PLACE: bool = true;
+/// Usage counts the most memory in units of so many parts of a kilobyte.
 pub(super) const MAXRSS: i64 = 1;
 pub(super) const KEEPIDLE: i32 = libc::TCP_KEEPIDLE;
 
@@ -271,6 +275,20 @@ pub fn noted(f: &File, name: &CStr) -> Option<[u8; 8]> {
 pub fn note(f: &File, name: &CStr, b: [u8; 8]) -> io::Result<()> {
     // SAFETY: reads b.
     check(unsafe { libc::fsetxattr(f.as_raw_fd(), name.as_ptr(), b.as_ptr().cast(), b.len(), 0) })
+}
+
+/// Lets this process have as many files open as it may, and returns how many.
+pub fn raise_files() -> u64 {
+    // SAFETY: plain settings, with a record of ours.
+    unsafe {
+        let mut r: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) != 0 {
+            return 1024;
+        }
+        r.rlim_cur = r.rlim_max;
+        libc::setrlimit(libc::RLIMIT_NOFILE, &r);
+        r.rlim_max
+    }
 }
 
 // ---- memory and maps ----

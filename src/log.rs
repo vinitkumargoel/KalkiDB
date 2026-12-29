@@ -88,7 +88,7 @@ const FORMAT: u8 = 2;
 /// the data again.
 const FEATURES: u32 = PACKED;
 /// The window grows and shrinks by this much.
-const CHUNK: u64 = SEG / 128;
+const CHUNK: u64 = if SEG / 128 > sys::PAGE as u64 { SEG / 128 } else { sys::PAGE as u64 };
 /// Disk space new documents do not get, so that deleting and cleaning up still work on a full disk.
 const SPARE: u64 = 2 * SEG;
 /// A network thread waits so long at most for another one that hands writes to the files.
@@ -1455,8 +1455,8 @@ impl Log {
     /// Whoever reads the file finds zeros there either way. This is only for a slow disk, and for flushes so small that the zeros last for some.
     fn zeros(&self, t: &Tail, upto: u64) -> Option<(u64, u64)> {
         let new = upto.saturating_sub(self.synced());
-        // (btrfs writes everything to a new place)
-        if sys::DIRECT || self.took.load(Relaxed) < SPINS || new == 0 || new > FILL / 8 || self.uncounted.is_some() || self.stop.load(Relaxed) || fail::over() || t.filled > t.pushed + new + 4096 {
+        // (btrfs and APFS write everything to a new place)
+        if sys::DIRECT || !sys::IN_PLACE || self.took.load(Relaxed) < SPINS || new == 0 || new > FILL / 8 || self.uncounted.is_some() || self.stop.load(Relaxed) || fail::over() || t.filled > t.pushed + new + 4096 {
             return None;
         }
         // no byte of a block that has records
@@ -1902,8 +1902,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kalkidb-zeros-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let log = Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| {}, |_| {}).unwrap();
-        if sys::DIRECT || log.uncounted.is_some() {
-            return std::fs::remove_dir_all(&dir).unwrap(); // no records are written to the file, or it is btrfs, where this is of no use
+        if sys::DIRECT || !sys::IN_PLACE || log.uncounted.is_some() {
+            return std::fs::remove_dir_all(&dir).unwrap(); // no records are written to the file, or it is btrfs or APFS, where this is of no use
         }
         for i in 0..200 {
             log.took.store(SPINS, Relaxed);
@@ -1965,7 +1965,7 @@ mod tests {
     /// Compressed segments show the same records: at once, after a start, to who reads while blocks come and go, and after a cut.
     #[test]
     fn compressed_segments_read_the_same() {
-        if sys::DIRECT {
+        if !sys::COMPRESSES {
             return; // the server refuses to compress there
         }
         let dir = std::env::temp_dir().join(format!("kalkidb-packed-{}", std::process::id()));
