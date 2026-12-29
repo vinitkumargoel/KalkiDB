@@ -67,6 +67,20 @@ A new command is a function and a row.
 them: `cx.tally` is what the command has read and changed, `cx.write` how its write is getting on, `cx.reply` and `cx.wait` when it may answer; `srv.clients`,
 `srv.ops`, `srv.counters` and `srv.bell` offer methods and keep their locks to themselves.
 
+## Inside `sharding`
+
+`Server.mesh` is what a member of a cluster knows and does; `srv.cluster()` gives it to code that runs nowhere else. It owns the connections to the
+other sets, the newest cluster time, the routes, the transactions, and the state of the balancer. A function that needs the server is given it.
+
+| File | What it does |
+| --- | --- |
+| `mesh` | speaks to the sets of the cluster: which member, how long, what an answer means, the cluster time |
+| `route` | shard keys and where the chunks are |
+| `router` | a router's side: finding the shards (`send`), several cursors as one (`merge`), reads, writes, collections, rights (`permit`), transactions (`across`) |
+| `shard` | a shard's side: whether a command may run here (`place`), waiting while a place changes (`hold`), cleaning up what has moved (`clean`) |
+| `cluster` | the config servers' side: shards, databases, collections, chunks, zones and moves, one change at a time; `balance` decides what moves |
+| `moving`, `prepare` | a shard takes documents from another; a transaction on several shards ends the same way on all |
+
 ## Rules
 
 - **State has an owner:** `Server`, `Db`, the context of a command or that of a query. A library can have several databases open in one process, so what
