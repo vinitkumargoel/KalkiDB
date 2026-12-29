@@ -240,7 +240,7 @@ pub fn heartbeat(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let r = repl(cx)?;
     let name = cx.arg.as_str().unwrap_or("");
     if name != r.name {
-        return err(FAIL_POINT_ENABLED, format!("replica set names do not match, ours: {}; remote node's: {name}", r.name));
+        return err(INCONSISTENT_REPLICA_SET_NAMES, format!("Our set name of {} does not match name {name} reported by remote node", r.name));
     }
     let mut st = r.lock();
     r.learn(cx.srv, &mut st, cx.body);
