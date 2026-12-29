@@ -67,6 +67,9 @@ pub(super) fn ended(past: &mut Past, note: &[u8], ts: u64) -> bool {
     }
     any
 }
+fn all_of(e: &[Vec<u8>]) -> u64 {
+    e.iter().fold(e.len() as u64, |h, x| hash_bytes(h, x))
+}
 impl Db {
     /// Lets everyone find what a finished change to the catalog has left. The caller has it locked.
     pub(super) fn show(&self, cat: &Catalog) {
@@ -96,7 +99,7 @@ impl Db {
             return None;
         }
         let mut last = self.saved.lock().unwrap();
-        let hash = |e: &[Vec<u8>]| e.iter().fold(e.len() as u64, |h, x| hash_bytes(h, x));
+        let hash = all_of;
         let mut o = vec![];
         let d = o.begin();
         o.i64("next", cat.next as i64);
@@ -169,7 +172,7 @@ impl Db {
                 notes.iter().enumerate().for_each(|(i, n)| _ = g.put(NOTE, 0, 0, n, i as u32, oplog::COMMAND as u32, &[], i + 1 == notes.len()));
                 g.last
             };
-            self.noted(cat, &notes[notes.len() - 1], ts);
+            self.noted(&notes[notes.len() - 1], ts);
         }
         match self.store(cat, ts) {
             Err(e) if said_so => {
@@ -194,10 +197,26 @@ impl Db {
     pub fn note(&self, cat: &Catalog) -> Option<Vec<u8>> {
         self.note_of(cat, oplog::commands())
     }
-    /// The log has the change now.
-    pub(super) fn noted(&self, cat: &Catalog, note: &[u8], ts: u64) {
+    /// The log has the change now. What it says is taken from the note and not from the catalog: another command may have built an
+    /// index meanwhile, for which nothing is locked but its collection. If that counted as told, no note would ever tell of it.
+    pub(super) fn noted(&self, note: &[u8], ts: u64) {
         ended(&mut self.past.lock().unwrap(), note, ts);
-        self.changed(cat, true);
+        let mut last = self.saved.lock().unwrap();
+        for e in get(note, b"colls").iter().flat_map(|a| a.items()) {
+            let (id, ns) = (opt_int(e.v, "id", 0) as u32, opt_str(e.v, "ns").unwrap_or(""));
+            let n = last.colls.get(&id).map(|x| &x.1).filter(|n| n.ns == ns).cloned();
+            let n = n.unwrap_or_else(|| {
+                let series = Coll::from_entry(e.v).is_ok_and(|c| c.0.series);
+                Arc::new(Named { ns: ns.into(), uuid: get(e.v, b"uuid").and_then(|u| uuid_in(&u)).unwrap_or([0; 16]), series })
+            });
+            last.colls.insert(id, (hash_bytes(1, e.v), n));
+        }
+        for id in get(note, b"drop").iter().flat_map(|a| a.items()) {
+            last.colls.remove(&(id.as_i64().unwrap_or(0) as u32));
+        }
+        let list = |k: &[u8]| get(note, k).map(|a| all_of(&a.items().map(|x| x.v.to_vec()).collect::<Vec<_>>()));
+        last.users = list(b"users").unwrap_or(last.users);
+        last.roles = list(b"roles").unwrap_or(last.roles);
     }
     /// What a collection was called at an optime, and whether it still is. None: it has been gone for too long.
     pub fn named(&self, id: u32, ts: u64) -> Option<(Arc<Named>, bool)> {
@@ -238,7 +257,7 @@ impl Db {
     }
     /// Writes the catalog's file after the log has the change.
     pub fn checkpoint(&self, cat: &Catalog, note: &[u8], ts: u64) {
-        self.noted(cat, note, ts);
+        self.noted(note, ts);
         if let Err(e) = self.store(cat, ts) {
             // a restart takes it from the log, where the cleaner leaves it until the file is written
             self.behind.store(true, Release);
