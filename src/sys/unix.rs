@@ -66,6 +66,15 @@ pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
 pub fn settled(_: &Path) -> io::Result<()> {
     Ok(())
 }
+/// Do two directories lie on one disk?
+pub fn same_disk(a: &Path, b: &Path) -> bool {
+    matches!((a.metadata(), b.metadata()), (Ok(a), Ok(b)) if a.dev() == b.dev())
+}
+/// Which file this is, and when it was last written to.
+pub fn identity(f: &File) -> io::Result<[u64; 4]> {
+    let m = f.metadata()?;
+    Ok([m.dev(), m.ino(), m.mtime() as u64, m.mtime_nsec() as u64])
+}
 /// May only the owner read this?
 pub fn is_private(m: &std::fs::Metadata) -> bool {
     m.mode() & 0o077 == 0

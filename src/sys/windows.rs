@@ -182,6 +182,16 @@ fn info(f: &File) -> io::Result<fs::BY_HANDLE_FILE_INFORMATION> {
         check(fs::GetFileInformationByHandle(f.as_raw_handle(), &mut i)).map(|_| i)
     }
 }
+/// Do two directories lie on one disk?
+pub fn same_disk(a: &Path, b: &Path) -> bool {
+    let volume = |p: &Path| info(&File::options().read(true).custom_flags(fs::FILE_FLAG_BACKUP_SEMANTICS).open(p)?).map(|i| i.dwVolumeSerialNumber);
+    matches!((volume(a), volume(b)), (Ok(a), Ok(b)) if a == b)
+}
+/// Which file this is, and when it was last written to.
+pub fn identity(f: &File) -> io::Result<[u64; 4]> {
+    let (i, two) = (info(f)?, |high: u32, low: u32| (high as u64) << 32 | low as u64);
+    Ok([i.dwVolumeSerialNumber as u64, two(i.nFileIndexHigh, i.nFileIndexLow), two(i.ftLastWriteTime.dwHighDateTime, i.ftLastWriteTime.dwLowDateTime), 0])
+}
 /// How many names a file has.
 pub fn names(f: &File) -> io::Result<u64> {
     info(f).map(|i| i.nNumberOfLinks as u64)

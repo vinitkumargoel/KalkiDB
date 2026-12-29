@@ -507,6 +507,10 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     ways.iter().for_each(|(k, n)| _ = v.insert(k, V::i64(*n as i64)));
     v.insert("mem/supported", V::bool(true));
+    let backup = crate::archive::shown();
+    if let Some(b) = &backup {
+        v.insert("kalkidb/backup", V::new(DOC, b));
+    }
     v.insert("network/compression", V::new(DOC, &packed));
     if wants("network") {
         let mut x = vec![];
