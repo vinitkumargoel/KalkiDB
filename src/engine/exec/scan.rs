@@ -1,66 +1,36 @@
 //! The walk through a collection or its indexes that a cursor reads by, and the documents that keys alone can make up.
-use super::*;
+mod columns;
+mod covered;
+mod place;
+mod skip;
+mod snapshot;
 
-/// Where a plan has got to.
-#[derive(Default)]
-pub(super) struct At {
-    pub(super) n: usize,     // range, id or branch
-    pub(super) key: Vec<u8>, // last key read in it
-    pub(super) rid: u32,     // record of a scan: the next one in a snapshot, else the last one
-    pub(super) begun: bool,
-    pub(super) span: Option<plan::Range>, // the keys being read, where an index is read in hops
-    pub(super) again: bool,  // the key is one before the next one, which is still to be read
-    pub(super) born: u64,    // the index read so far: another of the same name has other keys
-}
-impl At {
-    /// The key is that of this record, which was not given yet: makes it the one before.
-    fn before(&mut self, rid: u32, back: bool) {
-        let n = self.key.len() - 4;
-        self.key[n..].copy_from_slice(&if back { rid + 1 } else { rid - 1 }.to_be_bytes());
-        (self.begun, self.again) = (true, true);
-    }
-}
-/// Where to go on in a range of an index: at its beginning, or once it has `begun` behind the last key. `again`: as in At.
-fn place(d: &Data, ix: &Index, (lo, hi): (&[u8], &[u8]), back: bool, begun: bool, key: &mut Vec<u8>, again: &mut bool) -> Pos {
-    let t = &ix.tree;
-    if !std::mem::take(again) && begun && !d.loose && d.by_id.as_deref().is_some_and(|i| std::ptr::eq(i, ix)) {
-        // The document may have been deleted and stored again since the last batch, under another record id.
-        // Nobody wants to see it twice.
-        let n = key.len() - 4;
-        key[n..].fill(if back { 0 } else { 255 });
-    }
-    match (begun, back) {
-        (false, false) => t.seek(lo),
-        (false, true) => t.seek_back(hi),
-        (true, false) => {
-            key.push(0); // just past the last key
-            t.seek(key)
-        }
-        (true, true) => t.seek_back(key),
-    }
-}
-/// Reading a snapshot: records given so far, and at the end those whose newest version is not the one to see.
-#[derive(Default)]
-struct Past {
-    given: Vec<u64>,
-    rest: Option<std::vec::IntoIter<u32>>,
-    /// Those of them that a walk through indexes has come by.
-    met: HashSet<u32>,
-    /// Seen::span() when a scan began, as record ids: it looks at every changed record, and places move in a capped collection.
-    span: (u32, u32),
-}
-impl Past {
-    fn give(&mut self, rid: u32) {
-        let i = rid as usize / 64;
-        if i >= self.given.len() {
-            self.given.resize(i + 1, 0);
-        }
-        self.given[i] |= 1 << (rid % 64);
-    }
-    fn gave(&self, rid: u32) -> bool {
-        self.given.get(rid as usize / 64).is_some_and(|w| w >> (rid % 64) & 1 != 0)
-    }
-}
+use crate::base::err::*;
+use crate::base::work;
+use crate::engine::exec::document::only_id;
+use crate::engine::exec::query::Query;
+use crate::engine::exec::run::Run;
+use crate::engine::plan::{self, Access};
+use crate::engine::search::Hits;
+use crate::language::query::M;
+use crate::storage::btree::Pos;
+use crate::storage::cols::{self, Pick};
+use crate::storage::index::{Index, NO_RID};
+use crate::storage::log::{Asked, Log};
+use crate::storage::mvcc::Seen;
+use crate::storage::spec::Kind;
+use crate::storage::store::Data;
+use crate::types::bson::*;
+use columns::ByColumns;
+use covered::{Entry, Parts, from_key};
+use place::place;
+use skip::Pass;
+use snapshot::Past;
+use std::collections::HashSet;
+pub(super) use covered::like_key;
+pub(super) use place::At;
+pub(super) use skip::Leap;
+
 pub struct Scan {
     /// What reading a snapshot needs. Few cursors do.
     past: Option<Box<Past>>,
@@ -102,113 +72,12 @@ pub struct Scan {
     /// What a scan that has columns needs.
     pub(super) cols: Option<Box<ByColumns>>,
 }
-/// A scan that asks columns which documents can't match.
-#[derive(Default)]
-pub(super) struct ByColumns {
-    /// The fields whose columns tell. None: they are of no more use.
-    pub(super) picks: Option<Vec<String>>,
-    pub(super) picked: Picked,
-    /// Where the scan was before these.
-    before: At,
-}
-impl ByColumns {
-    fn helps(&self) -> bool {
-        self.picks.is_some() || self.picked.at < self.picked.list.len()
-    }
-}
 /// So often a document is asked for before it is read from the disk with the collection locked, should it leave memory again at once.
 pub const TRIES: u8 = 3;
 /// The most documents to ask for at once.
 pub const MANY: usize = 64;
 pub(super) const CHUNK: i64 = 512;
-/// For whoever wants only the first document of each group in an index, or the first and the last: those between are passed
-/// over. Meeting some of them all the same does no harm.
-pub(super) struct Leap {
-    /// How many of the index's fields tell the groups apart.
-    pub(super) fields: usize,
-    pub(super) last: bool,
-    /// Groups that were long enough for it, and those that weren't.
-    pub(super) won: u32,
-    pub(super) lost: u32,
-}
-impl Leap {
-    /// So many keys of a group are gone through one by one, which is faster than looking for its end.
-    const FEW: usize = 8;
-    /// The part of a key that all of its group have. None: it can't be told.
-    fn group(&self, i: &Index, key: &[u8]) -> Option<usize> {
-        let mut at = 0;
-        for (_, desc) in &i.def.key[..self.fields] {
-            at += encoded_len(&key[at..], *desc)?;
-        }
-        Some(at)
-    }
-    /// With few long groups it only costs time.
-    fn pays(&self) -> bool {
-        self.lost < 64 + self.won
-    }
-}
-
-/// For keys that can't match by what a plan's `seek` says: whether they are looked for, to be passed over. As most often there are none,
-/// that begins only after some documents in a row that did not match.
-struct Pass {
-    on: bool,
-    missed: u32,
-    /// So many it takes: more each time that it was in vain.
-    after: u32,
-}
-impl Default for Pass {
-    fn default() -> Pass {
-        Pass { on: false, missed: 0, after: Pass::FEW }
-    }
-}
-impl Pass {
-    const FEW: u32 = 16;
-    /// Notes whether a document matched.
-    #[inline]
-    fn met(&mut self, hit: bool) {
-        self.missed = if hit { 0 } else { self.missed + 1 };
-        self.on |= self.missed >= self.after;
-    }
-    /// Most keys can match, though the documents may not.
-    fn stop(&mut self) {
-        *self = Pass { on: false, missed: 0, after: (self.after * 2).min(1024) };
-    }
-}
-/// Records that the columns say may match, up to where the scan has got.
-#[derive(Default)]
-pub(super) struct Picked {
-    /// Each with the number of documents up to it.
-    pub(super) list: Vec<(u32, u32)>,
-    /// How many of them were looked at, and how many documents have been passed until then.
-    at: usize,
-    passed: u32,
-    /// All documents in this part.
-    docs: u32,
-    /// How often the next part is twice as long: whoever wants few documents should not have to wait for a long one.
-    more: u8,
-    /// What is known of the filter.
-    pub(super) told: cols::Told,
-}
-impl Picked {
-    pub(super) fn pass(&mut self, docs: u32, run: &mut Run) {
-        run.docs += (docs - self.passed) as u64;
-        self.passed = docs;
-    }
-}
 impl Scan {
-    /// Forgets which records the columns have named, before the client is waited for: that may take long, and there may be many such cursors.
-    pub(super) fn settle(&mut self) {
-        let Some(c) = &mut self.cols else { return };
-        if c.picked.at < c.picked.list.len() {
-            self.at = match c.picked.at.checked_sub(1) {
-                Some(n) => At { begun: true, rid: c.picked.list[n].0, ..At::default() },
-                None => std::mem::take(&mut c.before),
-            };
-        }
-        // what is known of the filter stays
-        let told = std::mem::take(&mut c.picked.told);
-        c.picked = Picked { told, ..Picked::default() };
-    }
     pub(super) fn new(a: Access, q: &Query) -> Scan {
         let seen = match &a {
             Access::Or(_) | Access::Index { dedup: true, .. } => Some(HashSet::new()),
@@ -273,168 +142,6 @@ impl Scan {
         // else that was the end of the range
         at.n += !at.begun as usize;
         Some((n as u64, cost as u64))
-    }
-    /// Looks at up to CHUNK entries under one lock, passing each match on until f says stop.
-    pub(super) fn step(&mut self, c: &Coll, d: &Data, log: &Log, m: &M, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
-        let Some(v) = run.view.clone() else { return self.walk(d, log, m, None, run, f) };
-        let over = v.txn.as_ref().and_then(|t| t.over(c.id));
-        let seen = Seen { d, log, ts: v.snap.ts, over: over.as_deref() };
-        if let [Access::Ids(_) | Access::Scan { .. } | Access::Records(_)] = &self.access[..] {
-            return self.walk_seen(&seen, m, run, f);
-        }
-        let at = self.past.get_or_insert_default();
-        if at.rest.is_none() {
-            let by_index = self.access.iter().all(|a| matches!(a, Access::Index { .. }));
-            let mut past = std::mem::take(&mut **at);
-            let mut met = std::mem::take(&mut past.met);
-            let aside = (by_index && seen.any()).then_some((&seen, &mut met));
-            let r = self.walk(d, log, m, aside, run, &mut |rid, doc, run| {
-                // looked at below, as it was
-                if seen.differs(rid) {
-                    return Ok(true);
-                }
-                past.give(rid);
-                f(rid, doc, run)
-            });
-            let at = self.past.insert(Box::new(Past { met, ..past }));
-            if !r? {
-                return Ok(false);
-            }
-            if !std::mem::take(&mut self.done) {
-                return Ok(true);
-            }
-            // where the walk goes by the keys of each version, it has missed only those whose keys are others now
-            let known = |a: &Access| if let Access::Index { name, .. } = a { d.index(name).filter(|i| i.from <= seen.ts) } else { None };
-            let met = std::mem::take(&mut at.met);
-            at.rest = Some(if let Some(by) = self.access.iter().map(known).collect::<Option<Vec<_>>>() {
-                let v = seen.others_than(met);
-                debug_assert!(by.iter().all(|i| seen.missed(i, &v).is_none()), "a snapshot would lack a document, which has other keys by now");
-                v
-            } else {
-                seen.others()
-            }.into_iter());
-        }
-        for _ in 0..CHUNK {
-            let past = self.past.as_mut().unwrap();
-            let Some(rid) = past.rest.as_mut().unwrap().next() else {
-                self.done = true;
-                return Ok(true);
-            };
-            if past.gave(rid) {
-                continue;
-            }
-            if let Some(doc) = seen.doc(rid) {
-                run.docs += 1;
-                if m.check(doc)? && (!self.named || self.leads(d, rid, doc)) {
-                    run.score = self.access.iter().find_map(|a| if let Access::Text(s) = a { s.find.score(doc) } else { None });
-                    if let Some(h) = &mut self.hits {
-                        h.note(rid, run.score);
-                    }
-                    let doc = like_key(d, &self.access, self.nulls, doc);
-                    if !f(rid, &doc, run)? {
-                        return Ok(false);
-                    }
-                }
-                work::check()?;
-            }
-        }
-        Ok(true)
-    }
-    /// Would the index lead to this version of a document? Not if a sparse or partial one leaves it out, or its keys are not between
-    /// min and max.
-    fn leads(&self, d: &Data, rid: u32, doc: &[u8]) -> bool {
-        self.access.iter().any(|a| {
-            let Access::Index { name, ranges, .. } = a else { return true };
-            let Some(i) = d.index(name) else { return true };
-            let Ok(mut k) = i.keys(doc) else { return true };
-            // what the filter says of the keys has been checked, and an array may meet it with several of them
-            !k.v.is_empty() && !self.bounded || k.v.iter_mut().any(|k| {
-                k.extend_from_slice(&rid.to_be_bytes());
-                ranges.iter().any(|(lo, hi)| lo <= k && *k < *hi)
-            })
-        })
-    }
-    /// step() for documents by _id and whole collections, where each record's version can be picked on the way.
-    fn walk_seen(&mut self, seen: &Seen, m: &M, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
-        let at = &mut self.at;
-        let ids = &seen.d.ids;
-        if !at.begun && matches!(self.access[0], Access::Scan { .. }) {
-            let (start, end) = seen.span();
-            // what this view sees was all there or remembered by now, so later steps need not look again
-            self.past.get_or_insert_default().span = (ids.at(start), ids.at(end));
-        }
-        let span = self.past.as_ref().map_or((0, 0), |p| p.span);
-        let (start, end) = (ids.from_start(span.0), ids.from_start(span.1));
-        // the transaction's own new documents come after all others
-        const NEW: u32 = crate::storage::mvcc::FIRST_NEW;
-        let own = |from: u32, to: u32| seen.over.into_iter().flat_map(move |o| o.docs.range(from.max(NEW)..to.max(NEW))).map(|(r, _)| *r);
-        for _ in 0..CHUNK {
-            let rid = match &self.access[0] {
-                Access::Ids(v) => {
-                    let Some(id) = v.get(at.n) else {
-                        self.done = true;
-                        return Ok(true);
-                    };
-                    if self.tries < TRIES && seen.d.lacks_id(seen.log, &id.el(), &mut run.cold) {
-                        self.tries += 1;
-                        return Ok(true);
-                    }
-                    self.tries = 0;
-                    at.n += 1;
-                    run.keys += 1;
-                    seen.find(&id.el())
-                }
-                Access::Records(v) => {
-                    let Some(rid) = v.get(at.n) else {
-                        self.done = true;
-                        return Ok(true);
-                    };
-                    if Scan::lacks(&mut self.ahead, &mut self.tries, seen.d, seen.log, v[at.n..].iter().copied(), run) {
-                        return Ok(true);
-                    }
-                    at.n += 1;
-                    Some(*rid)
-                }
-                Access::Scan { back } => {
-                    if !at.begun {
-                        (at.begun, at.rid) = (true, if *back { u32::MAX } else { span.0 });
-                    }
-                    // rid is where to go on: the next one, or going back one past it
-                    let place = ids.from_start(at.rid);
-                    let next = if *back {
-                        own(NEW, at.rid).next_back().or_else(|| (place.min(end) > start).then(|| ids.at(place.min(end) - 1)))
-                    } else if place < end {
-                        Some(ids.at(place.max(start)))
-                    } else {
-                        own(at.rid, u32::MAX).next()
-                    };
-                    let Some(rid) = next else {
-                        self.done = true;
-                        return Ok(true);
-                    };
-                    if ids.off(rid).is_some_and(|off| self.asked.lacks(seen.log, off, &mut run.cold)) {
-                        return Ok(true);
-                    }
-                    at.rid = if *back {
-                        rid
-                    } else if rid >= NEW || ids.from_start(rid) + 1 == end {
-                        // after the last of the others come its own
-                        (rid + 1).max(NEW)
-                    } else {
-                        ids.at(ids.from_start(rid) + 1)
-                    };
-                    Some(rid)
-                }
-                _ => unreachable!(),
-            };
-            let Some((rid, doc)) = rid.and_then(|r| Some((r, seen.doc(r)?))) else { continue };
-            run.docs += 1;
-            if m.check(doc)? && !f(rid, doc, run)? {
-                return Ok(false);
-            }
-            work::check()?;
-        }
-        Ok(true)
     }
     /// Records that `aside` sees in another version are not looked at when an index leads to them, only noted there.
     pub(super) fn walk(&mut self, d: &Data, log: &Log, m: &M, mut aside: Option<(&Seen, &mut HashSet<u32>)>, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
@@ -988,212 +695,4 @@ impl Scan {
         }
         Ok(true)
     }
-}
-
-/// What a query that an index covers needs of the index's keys, so that the rest of them need not be read.
-struct Parts {
-    /// For each field, up to the last that matters: is it in the documents, and what the filter asks of it.
-    fields: Vec<(bool, Vec<Vec<plan::Range>>)>,
-    /// These are all that the filter asks.
-    tested: bool,
-    nested: bool,
-}
-#[derive(PartialEq)]
-enum Entry {
-    /// The filter leaves it out.
-    Out,
-    In,
-    /// It has to be read as a whole.
-    Unknown,
-}
-impl Parts {
-    /// For the keys from lo up to hi. `read` are the fields that are read besides the filter's.
-    pub(super) fn new(ix: &Index, m: &M, read: &[String], lo: &[u8], hi: &[u8]) -> Option<Parts> {
-        if ix.multikey || ix.cut || ix.def.rule.is_some() || collation::current().is_some() || !matches!(ix.def.kind, crate::storage::spec::Kind::Plain) {
-            return None;
-        }
-        let mut need = read.to_vec();
-        let tests = plan::tests(ix, m, lo, hi);
-        if tests.is_none() && !plan::filter_fields(m, &mut need) {
-            return None;
-        }
-        // the first of the fields inside another decides where that one stands
-        let top = |p: &str| p.split('.').next().unwrap_or("").to_string();
-        let mut fields: Vec<_> = ix.def.key.iter().map(|(p, _)| (need.iter().any(|n| top(n) == top(&p.s)), vec![])).collect();
-        let tested = tests.is_some();
-        for (n, r) in tests.into_iter().flatten() {
-            fields[n].1.push(r);
-        }
-        let last = fields.iter().rposition(|(shown, t)| *shown || !t.is_empty()).map_or(0, |n| n + 1);
-        fields.truncate(last);
-        let nested = fields.iter().zip(&ix.def.key).any(|(f, (p, _))| f.0 && p.segs.len() > 1);
-        Some(Parts { fields, tested, nested })
-    }
-    /// Makes the document of a key, with null for missing fields.
-    #[inline]
-    fn read<'a>(&self, ix: &Index, key: &[u8], doc: &mut dyn FnMut() -> &'a [u8], o: &mut Vec<u8>) -> Entry {
-        o.clear();
-        let s = o.begin();
-        let (mut at, mut whole) = (0, true);
-        for (n, ((shown, tests), (path, desc))) in self.fields.iter().zip(&ix.def.key).enumerate() {
-            let rest = &key[at..];
-            if !tests.iter().all(|t| t.iter().any(|(lo, hi)| rest >= &lo[..] && rest < &hi[..])) {
-                return Entry::Out;
-            }
-            let used = match shown.then(|| value(ix, n, rest, *desc, path.s.as_bytes(), o)).flatten() {
-                Some(used) => Some(used),
-                None if *shown && ix.readable(n, true).is_some() => return Entry::Unknown,
-                None => {
-                    whole &= !shown;
-                    encoded_len(rest, *desc)
-                }
-            };
-            let Some(used) = used else { return Entry::Unknown };
-            at += used;
-        }
-        if !whole {
-            // numbers of several types look alike in keys
-            let d = doc();
-            o.truncate(s + 4);
-            for (_, (path, _)) in self.fields.iter().zip(&ix.def.key).filter(|x| x.0.0) {
-                let mut e = El { t: DOC, key: b"", v: d };
-                for name in path.segs.iter() {
-                    e = if e.t == DOC { get(e.v, name).unwrap_or(El::MISSING) } else { El::MISSING };
-                    if e.t == ARRAY {
-                        return Entry::Unknown;
-                    }
-                }
-                if e.t == MISSING { o.raw(NULL, path.s.as_bytes(), &[]) } else { o.raw(e.t, path.s.as_bytes(), e.v) }
-            }
-        }
-        o.end(s);
-        if self.nested {
-            nest(s, o);
-        }
-        Entry::In
-    }
-}
-/// Puts the values of a document whose names are paths where those lead.
-fn nest(s: usize, o: &mut Vec<u8>) {
-    let flat = o.split_off(s);
-    let paths: Vec<(Vec<&[u8]>, El)> = iter(&flat).map(|e| (e.key.split(|b| *b == b'.').collect(), e)).collect();
-    gather(&paths, 0, o);
-}
-/// What a covered query shows of a document that it had to read in an older version: the same as of the others.
-pub(super) fn like_key<'a>(d: &Data, access: &[Access], nulls: bool, doc: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
-    let ix = access.iter().find_map(|a| match a {
-        Access::Index { name, covered: true, .. } if nulls => d.idx.iter().find(|i| i.def.name == *name && matches!(i.def.kind, crate::storage::spec::Kind::Plain)),
-        _ => None,
-    });
-    // not from_key(): the index may have forgotten or never known of what type or value an old version's numbers were
-    let mut o = vec![];
-    if let Some(ix) = ix
-        && !ix.def.sparse
-        && ix.def.partial.is_none()
-        && from_fields(ix, doc, &mut o)
-    {
-        return o.into();
-    }
-    o.clear();
-    if let Some(ix) = ix
-        && let Ok(k) = ix.keys(doc)
-        && let [key] = &k.v[..]
-        && !k.multikey
-        && from_doc(ix, key, doc, &mut o)
-    {
-        return o.into();
-    }
-    doc.into()
-}
-/// Appends the value of field `n`, whose part of a key `rest` begins with, and says how long that part is. None: the key can't tell it.
-#[inline]
-fn value(ix: &Index, n: usize, rest: &[u8], desc: bool, name: &[u8], o: &mut Vec<u8>) -> Option<usize> {
-    if let Some((num, _)) = ix.readable(n, true) {
-        return decode(rest, desc, num, name, o);
-    }
-    if !ix.mixed(n) {
-        return None;
-    }
-    // of several types of numbers only one has fractions
-    let from = o.len();
-    let used = decode(rest, desc, DOUBLE, name, o)?;
-    if o[from] == DOUBLE && f64::from_le_bytes(o[o.len() - 8..].try_into().unwrap()).fract() == 0.0 {
-        o.truncate(from);
-        return None;
-    }
-    Some(used)
-}
-/// The document that a key makes up, where missing fields are null and paths are put back into documents. Its fields are in
-/// the order of the index, as in MongoDB. The key has to be one that the index holds.
-fn from_key<'a>(ix: &Index, key: &[u8], doc: &mut dyn FnMut() -> &'a [u8], o: &mut Vec<u8>) -> bool {
-    let s = o.begin();
-    let (mut at, mut nested) = (0, false);
-    for (n, (path, desc)) in ix.def.key.iter().enumerate() {
-        nested |= path.segs.len() > 1;
-        match value(ix, n, &key[at..], *desc, path.s.as_bytes(), o) {
-            Some(used) => at += used,
-            None => {
-                // not all values can be had from keys
-                o.truncate(s);
-                return from_doc(ix, key, doc(), o);
-            }
-        }
-    }
-    o.end(s);
-    if nested {
-        nest(s, o);
-    }
-    true
-}
-/// The same with the values of the document's fields, without its key. False if there are arrays on the way.
-fn from_fields(ix: &Index, doc: &[u8], o: &mut Vec<u8>) -> bool {
-    let s = o.begin();
-    let mut nested = false;
-    for (path, _) in &ix.def.key {
-        nested |= path.segs.len() > 1;
-        let mut e = El { t: DOC, key: b"", v: doc };
-        for name in path.segs.iter() {
-            e = if e.t == DOC { get(e.v, name).unwrap_or(El::MISSING) } else { El::MISSING };
-            if e.t == ARRAY {
-                return false;
-            }
-        }
-        if e.t == MISSING { o.raw(NULL, path.s.as_bytes(), &[]) } else { o.raw(e.t, path.s.as_bytes(), e.v) }
-    }
-    o.end(s);
-    if nested {
-        nest(s, o);
-    }
-    true
-}
-/// The same with the values of the document that has this key.
-fn from_doc(ix: &Index, key: &[u8], doc: &[u8], o: &mut Vec<u8>) -> bool {
-    let Some(v) = ix.def.values_of(doc, key) else { return false };
-    let s = o.begin();
-    for (e, (path, _)) in iter(&v).zip(&ix.def.key) {
-        if e.t == MISSING { o.raw(NULL, path.s.as_bytes(), &[]) } else { o.raw(e.t, path.s.as_bytes(), e.v) }
-    }
-    o.end(s);
-    if ix.def.key.iter().any(|(p, _)| p.segs.len() > 1) {
-        nest(s, o);
-    }
-    true
-}
-/// A document of the values at these paths, of which the first `depth` names are the same.
-fn gather(paths: &[(Vec<&[u8]>, El)], depth: usize, o: &mut Vec<u8>) {
-    let d = o.begin();
-    for (n, (p, e)) in paths.iter().enumerate() {
-        if paths[..n].iter().any(|(q, _)| q[depth] == p[depth]) {
-            continue;
-        }
-        if p.len() == depth + 1 {
-            o.raw(e.t, p[depth], e.v);
-        } else {
-            let sub: Vec<_> = paths[n..].iter().filter(|(q, _)| q[depth] == p[depth] && q.len() > depth + 1).cloned().collect();
-            let mut inner = vec![];
-            gather(&sub, depth + 1, &mut inner);
-            o.raw(DOC, p[depth], &inner);
-        }
-    }
-    o.end(d);
 }

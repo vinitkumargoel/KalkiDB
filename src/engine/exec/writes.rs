@@ -1,5 +1,27 @@
 //! The writing side of a query: finding what a command is to change, and changing it under the collection's lock.
-use super::*;
+use crate::base::err::*;
+use crate::base::work;
+use crate::commands::state;
+use crate::engine::exec::cursor::Cursor;
+use crate::engine::exec::find::{check_live, matches, single_id};
+use crate::engine::exec::planning::{aim, plan_again, used};
+use crate::engine::exec::query::Query;
+use crate::engine::exec::run::Run;
+use crate::engine::exec::scan::{Scan, TRIES};
+use crate::engine::plan::{self, Access, Choice, Plan, Want};
+use crate::engine::search;
+use crate::language::meta;
+use crate::language::query::M;
+use crate::storage::index::NO_RID;
+use crate::storage::mvcc::{Overlay, Seen, View};
+use crate::storage::spec::Kind;
+use crate::storage::store::{Coll, Data, Db, Step};
+use crate::types::bson::*;
+use crate::types::collation;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::*;
+
 
 /// A collection's data on its way to be changed: for good, or as part of a transaction.
 pub struct Target<'a> {
