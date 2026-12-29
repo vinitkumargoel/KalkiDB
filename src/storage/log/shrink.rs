@@ -15,16 +15,36 @@ const PAUSE: Duration = Duration::from_secs(1);
 /// With so many full segments that are not packed (4 GB), it takes all threads even while clients write.
 const BEHIND: usize = 64;
 
+/// When nobody has written for so long, the newest segment ends early, so that it can be packed too: a small database would else
+/// never get smaller. Not one that is nearly empty, and only while there are few that ended early, as each takes a slot of SLOTS.
+const IDLE: Duration = if cfg!(feature = "tiny-segments") { Duration::from_secs(2) } else { Duration::from_secs(10) };
+const LEAST: u64 = SEG / 16;
+const EARLY: usize = 32;
+
 impl Log {
     /// Compresses full segments until the server stops.
     pub fn shrink_loop(&self) {
+        // Before the next line, as those who unpack for clients must not be as patient. An error comes again with the first segment.
+        _ = self.packs.begin();
         // Whoever serves a client goes first. The threads that this one starts are as patient.
         sys::patient(19);
         let (mut done, mut told) = (HashSet::new(), false);
+        let busy = crate::storage::gate::counter();
+        let mut quiet = (self.written(), Instant::now());
         while !self.stop.load(Relaxed) && !fail::failed() && !self.gone() {
             let next = self.next_to_shrink(&done);
             self.packing.store(next.is_some(), Relaxed);
             let Some((slot, seq, waiting)) = next else {
+                let n = self.written();
+                if n != quiet.0 {
+                    quiet = (n, Instant::now());
+                } else if quiet.1.elapsed() >= IDLE && self.may_end_early() {
+                    // Whoever shuts the gate to copy the files waits for this. An error is one for whoever writes next to tell of.
+                    crate::storage::gate::swift(&busy, || _ = (!crate::storage::gate::shut()).then(|| self.turn()));
+                    // only what is on disk is packed, and nobody else will ask for that now
+                    self.sync();
+                    quiet.1 = Instant::now();
+                }
                 std::thread::sleep(PAUSE);
                 continue;
             };
@@ -52,6 +72,12 @@ impl Log {
         if !self.stop.load(Relaxed) {
             std::thread::sleep(time);
         }
+    }
+    fn may_end_early(&self) -> bool {
+        let newest = self.active_slot();
+        let used = |s: &SegInfo| s.used.load(Relaxed) as u64;
+        let few = |i: usize, s: &SegInfo| i != newest && s.seq.load(Acquire) != 0 && used(s) < SEG / 2;
+        used(&self.segs[newest]) >= LEAST && self.segs.iter().enumerate().filter(|(i, s)| few(*i, s)).count() < EARLY
     }
     /// The oldest segment that is full, on disk and not about to be cleaned away, and how many there are.
     fn next_to_shrink(&self, done: &HashSet<u64>) -> Option<(usize, u64, usize)> {
@@ -93,7 +119,7 @@ impl Log {
                 }
                 if !behind && since.is_some_and(|t: Instant| t.elapsed() < PAUSE) { 1 } else { threads }
             };
-            let done = private(&new).and_then(|to| packed::write(&file, &to, stop, threads, now));
+            let done = private(&new).and_then(|to| packed::write(&file, &to, stop, threads, now, &self.packs.last));
             let mut failed = None;
             match done {
                 Ok(Some(pack)) => {

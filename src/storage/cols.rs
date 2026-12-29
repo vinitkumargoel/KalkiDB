@@ -2215,6 +2215,13 @@ impl<'a> Field<'a> {
     pub fn wholes(&self) -> Option<(&'a [u64], bool)> {
         if let Body::Num(n) = &self.0.body { (matches!(n.t, I32 | I64) && n.tags.is_none()).then_some((&n.vals[..], n.t == I64)) } else { None }
     }
+    /// The least and the greatest of its whole numbers, when all rows have one of the same type.
+    pub fn range(&self) -> Option<(i64, i64)> {
+        self.wholes()?;
+        let Body::Num(n) = &self.0.body else { return None };
+        let (lo, hi) = n.zones.iter().fold((i64::MAX, i64::MIN), |a, z| (a.0.min(z.0 as i64), a.1.max(z.1 as i64)));
+        (lo <= hi).then_some((lo, hi))
+    }
     /// Dates, when all rows have one, with the least and the greatest.
     pub fn dates(&self) -> Option<(&'a [u64], i64, i64)> {
         let Body::Num(n) = &self.0.body else { return None };

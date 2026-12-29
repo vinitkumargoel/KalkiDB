@@ -364,6 +364,15 @@ pub fn read_in(at: usize, n: usize) {
         }
     });
 }
+pub fn read_now(_: &File, _: &mut [u8], _: u64) -> bool {
+    false
+}
+pub fn can_mark(_: &File) -> bool {
+    false
+}
+pub unsafe fn set_mark(_: *mut u8, _: usize, _: bool) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
 /// Others need the memory of this part of a map more. (This advice loses nothing here, other than on Linux.)
 pub fn cool(at: *mut u8, n: usize) {
     // SAFETY: advice only.
