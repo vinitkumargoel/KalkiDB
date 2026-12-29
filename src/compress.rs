@@ -106,6 +106,13 @@ pub fn expand(kind: u8, data: &[u8], size: usize, out: &mut Vec<u8>) -> bool {
     };
     done.is_some() && w.finish()
 }
+/// What data stands for that was packed with zlib, if that is no more than `most` bytes.
+pub fn unzlib(data: &[u8], most: usize) -> Option<Vec<u8>> {
+    let mut out = vec![];
+    let mut w = Win::new(&mut out, most)?;
+    INFLATE.with_borrow_mut(|t| inflate(t.get_or_insert_with(Default::default), data, &mut w))?;
+    Some(w.done().to_vec())
+}
 
 #[inline(always)]
 fn ld32(d: &[u8], i: usize) -> u32 {

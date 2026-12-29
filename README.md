@@ -22,7 +22,10 @@ KalkiDB is one program, written in Rust, that speaks the MongoDB 9.0 protocol. P
 
 **With Docker**, there is a ready-made image of 14 MB: `ghcr.io/vinitkumargoel/kalkidb`. [docker.md](docs/docker.md) says how to run it in production.
 
-**Without**, you need Linux, [Rust](https://rustup.rs) and a C compiler. The build takes a few minutes.
+**As a download**, there is a tar file with an installer that makes it a service, for all common Linux systems, 64-bit ARM and Alpine. None is published
+yet: `tools/package.sh all` makes them, with nothing but Docker. [What it installs, and where it runs](installer/README.md)
+
+**From source**, you need Linux, [Rust](https://rustup.rs) and a C compiler. The build takes a few minutes.
 (A build for [Windows](docs/windows.md) exists, but has only been tried under Wine.)
 
 ```bash
@@ -32,7 +35,7 @@ cargo build --release
 ./target/release/kalkidb --dbpath ./data
 ```
 
-The Docker image holds a [tuned build](docs/docker.md#what-is-in-it-and-why), about a tenth faster for writes: `tools/tuned.sh` makes the same one.
+The Docker image and the downloads hold a [tuned build](docs/docker.md#what-is-in-it-and-why), about a tenth faster for writes: `tools/tuned.sh` makes the same one.
 
 It now listens on `localhost:27017`, like MongoDB. If MongoDB is already running there, add `--port 27018` and use that port below.
 Open its [shell](docs/shell.md), or connect with the tools you have, such as `mongosh`:
@@ -162,6 +165,7 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 ## Learn more
 
 - [Docker](docs/docker.md): running the image, updates, backups, and making a new version
+- [Without Docker](installer/README.md): installing the download as a service, ARM, Alpine and WSL
 - [The dashboard](docs/dashboard.md): signing in, opening it to other machines, what it costs
 - [The shell](docs/shell.md): a prompt for the commands of `mongosh`, and scripts in JavaScript
 - [From the command line](docs/cli.md): every operation as one command with JSON in and out, for AI agents and scripts

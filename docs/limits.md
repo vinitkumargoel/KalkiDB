@@ -62,7 +62,8 @@ What to know before you move an application over. [compatibility.md](compatibili
   what that means for large files.
 - **A text index lives in memory too**, and can take more than the text itself: 1.4 times as much in one test.
 - **Data files are compressed only with `--compress`**, and once they are full. [compression.md](compression.md) says how much it saves and what it costs.
-- At most 512 GB of data files.
+- At most 512 GB of data files. Where the system gives a program less address space, it is less, and the log says how much at the start: 256 GB with the kernel of
+  64-bit Raspberry Pi OS on a Pi 3 or 4.
 - **Going back to an older version** works while the format of the data files is the same. Data files say which format and features they
   need, and a version that doesn't know them refuses to start, says so, and leaves the data as it is.
   Versions from before December 27, 2026 open older data only until a newer version has written to it. They then say that a file is not one of theirs.

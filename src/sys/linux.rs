@@ -186,7 +186,8 @@ pub fn names(f: &File) -> io::Result<u64> {
     // SAFETY: a plain C struct filled in by the call, which gets an empty name for the file itself.
     unsafe {
         let mut s: libc::statx = std::mem::zeroed();
-        if libc::statx(f.as_raw_fd(), c"".as_ptr(), libc::AT_EMPTY_PATH, libc::STATX_NLINK, &mut s) == 0 && s.stx_mask & libc::STATX_NLINK != 0 {
+        // (not by its name, which the C library has since glibc 2.28 only)
+        if libc::syscall(libc::SYS_statx, f.as_raw_fd(), c"".as_ptr(), libc::AT_EMPTY_PATH, libc::STATX_NLINK, &raw mut s) == 0 && s.stx_mask & libc::STATX_NLINK != 0 {
             return Ok(s.stx_nlink as u64);
         }
     }
@@ -301,8 +302,25 @@ pub unsafe fn let_go(at: *mut u8, n: usize) {
     // SAFETY: the caller sees to it.
     unsafe { libc::madvise(at.cast(), n, libc::MADV_DONTNEED) };
 }
+/// How the server on Alpine wants its memory handled. It has to be known before the first memory is handed out, and so before main(). Without this, a
+/// server had four times as much memory after big queries.
+#[cfg(all(target_env = "musl", not(feature = "embed")))]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static BEFORE_MAIN: extern "C" fn() = {
+    extern "C" fn set() {
+        // mi_option_arena_eager_commit and mi_option_purge_delay of mimalloc 3: take memory only when it is needed, and give what is
+        // no longer used back after so many milliseconds
+        for (option, value) in [(4, 0), (15, 50)] {
+            // SAFETY: a plain setting.
+            unsafe { libmimalloc_sys::mi_option_set(option, value) };
+        }
+    }
+    set
+};
 /// How a server wants its memory handled.
 pub fn set_up_memory() {
+    #[cfg(target_env = "gnu")]
     // SAFETY: plain settings.
     unsafe {
         // few arenas: idle memory in each would add up
@@ -313,8 +331,16 @@ pub fn set_up_memory() {
 }
 /// Gives memory that is no longer used back to the system.
 pub fn trim_memory() {
+    #[cfg(target_env = "gnu")]
     // SAFETY: a plain call.
-    unsafe { libc::malloc_trim(0) };
+    unsafe {
+        libc::malloc_trim(0)
+    };
+    #[cfg(all(target_env = "musl", not(feature = "embed")))]
+    // SAFETY: a plain call.
+    unsafe {
+        libmimalloc_sys::mi_collect(true)
+    };
 }
 /// Memory of its own that this process has, in bytes: without the pages of files, which the system takes back when it needs them.
 pub fn own_memory() -> u64 {
@@ -402,10 +428,13 @@ pub fn host() -> Host {
     let release = read("/etc/os-release");
     let about = |k: &str| release.lines().find_map(|l| l.strip_prefix(k)).map(|v| v.trim_matches('"').to_string());
     // SAFETY: both are fixed texts, or absent. The C library keeps the number for as long as the program runs.
+    #[cfg(target_env = "gnu")]
     let (libc, rseq) = unsafe {
         let rseq = libc::dlsym(libc::RTLD_DEFAULT, c"__rseq_size".as_ptr()) as *const u32;
         (CStr::from_ptr(libc::gnu_get_libc_version()).to_string_lossy().into_owned(), !rseq.is_null() && *rseq > 0)
     };
+    #[cfg(not(target_env = "gnu"))]
+    let (libc, rseq) = ("musl".to_string(), false);
     Host {
         kind: "Linux",
         name: about("NAME=").unwrap_or("Linux".into()),
