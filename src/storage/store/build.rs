@@ -1,8 +1,20 @@
 //! Building indexes, over all there is at once or a few records per lock.
-use super::*;
+use super::ident::{dup, id_def};
+use super::{Coll, Data, SMALL, Step};
 use crate::base::crew::{Makers, Pace, beside};
-use crate::storage::index::Gather;
+use crate::base::err::*;
+use crate::base::events::{Event, note};
+use crate::base::lock::Mutex;
+use crate::base::waits;
+use crate::base::work;
+use crate::storage::index::{Gather, Def, Index, Keys, NO_RID};
+use crate::storage::log::Log;
 use crate::storage::sorted::{self, Gathered, Plan, Run};
+use crate::types::bson::*;
+use crate::types::collation;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::*;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 
 /// Documents that a thread takes at a time.
 const CHUNK: u32 = 1024;

@@ -1,10 +1,26 @@
 //! `--repairTo`: saves what can be read of a damaged database to a new directory, and says what could not be saved.
 //!
 //! The damaged directory is only read. The catalog is written last, so a copy that was not finished does not open.
-use crate::types::bson::doc;
-use super::*;
+use super::catalog::{Stored, put_list};
+use super::files::{write_doc, write_whole};
+use super::names::{check_ns, valid_db};
+use super::open::{lock_dir, older_catalogs};
+use super::{Coll, Data, Db};
+use crate::base::err::*;
+use crate::base::lock::Reading;
+use crate::storage::ids::Ids;
+use crate::storage::index::Def;
 use crate::storage::log::{Bad, Found, Salvage};
+use crate::storage::log::{DEL, LOCAL, Log, NOTE, PATCH, PUT};
+use crate::storage::mvcc::only_id;
+use crate::types::bson::*;
+use crate::types::bson::doc;
+use crate::types::collation;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io;
 use std::path::Component;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The report's file in the new directory.
 pub const REPORT: &str = "repair.txt";

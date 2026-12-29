@@ -6,8 +6,8 @@ use crate::storage::index::{Def, Index};
 use crate::storage::log::Log;
 use crate::storage::oplog;
 use crate::types::bson::opt_str;
-use std::sync::atomic::Ordering::{Relaxed, Release};
 use std::sync::Arc;
+use std::sync::atomic::Ordering::{Relaxed, Release};
 
 /// What can be changed of an index without building it again. None: it stays.
 #[derive(Default)]

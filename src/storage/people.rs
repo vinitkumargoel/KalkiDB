@@ -1,6 +1,5 @@
 //! Users and roles: what is kept of each, and how it is read and written.
 use crate::base::err::*;
-use crate::storage::store::{put_roles, read_roles};
 use crate::types::bson::*;
 use passwords::{Cred, Mech};
 
@@ -179,4 +178,17 @@ impl Role {
     pub fn from_entry(e: &[u8]) -> Res<Role> {
         Role::parse(e).map_or_else(|| err(INTERNAL_ERROR, "a role is damaged"), Ok)
     }
+}
+pub fn put_roles(o: &mut Vec<u8>, key: &str, roles: &[(String, String)]) {
+    let a = o.begin_el(ARRAY, key.as_bytes());
+    for (i, (r, d)) in roles.iter().enumerate() {
+        let x = o.begin_el(DOC, &idx(i));
+        o.str("role", r);
+        o.str("db", d);
+        o.end(x);
+    }
+    o.end(a);
+}
+fn read_roles(d: &[u8]) -> Vec<(String, String)> {
+    get(d, b"roles").iter().flat_map(|r| r.items()).filter_map(|r| Some((opt_str(r.v, "role")?.into(), opt_str(r.v, "db")?.into()))).collect()
 }

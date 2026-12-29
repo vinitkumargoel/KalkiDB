@@ -1,5 +1,18 @@
 //! Changing the documents of a collection: what has to hold, and keeping the indexes right.
-use super::*;
+use super::build::chooses;
+use super::ident::id_def;
+use super::open::Was;
+use super::{Coll, Data, Made};
+use crate::base::err::*;
+use crate::base::work;
+use crate::storage::index::{Index, Keys};
+use crate::storage::log::{DEL, Edit, Hashed, Log, PUT, Place, rec_size};
+use crate::storage::mvcc::{Extra, id_key_of, only_id, unique_key};
+use crate::storage::oplog;
+use crate::storage::spec::Kind;
+use crate::types::bson::*;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::*;
 
 impl Data {
     /// After a start: remembers again what was replaced while snapshots that are still wanted were open.

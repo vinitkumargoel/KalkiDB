@@ -9,7 +9,8 @@ use crate::language::project::Proj;
 use crate::language::query;
 use crate::commands::rights::{self, On};
 use crate::storage::people::{self, Role, User};
-use crate::storage::store::{Catalog, put_roles};
+use crate::storage::people::put_roles;
+use crate::storage::store::Catalog;
 use crate::language::update::Update;
 use std::sync::atomic::Ordering::*;
 

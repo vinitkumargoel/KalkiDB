@@ -1,5 +1,16 @@
 //! Space: the cleaner that rewrites the emptiest segments, and what it remembers of damage.
-use super::*;
+use super::open::older_catalogs;
+use super::{Coll, Db, FOR_COPIES, MARKERS, REST, SILENT, VAIN};
+use crate::base::err::*;
+use crate::base::fail;
+use crate::base::waits;
+use crate::storage::gate;
+use crate::storage::log::{DEL, Log, PATCH, PUT};
+use crate::types::bson::*;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::Ordering::*;
+use std::time::{Duration, Instant};
 
 impl Db {
     // ---- space ----
