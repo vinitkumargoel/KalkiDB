@@ -545,6 +545,10 @@ thread_local! {
     static SETTLED: std::cell::Cell<(u64, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 impl Ex {
+    /// Does it give the same each time, and need no more than the document?
+    pub fn steady(&self) -> bool {
+        !matches!(self, Ex::Js(_) | Ex::Meta(_)) && !matches!(self, Ex::Call(c) if !c.op.pure) && self.parts().into_iter().all(Ex::steady)
+    }
     pub fn constant(&self) -> Option<El<'_>> {
         if let Ex::Const(v) = self { Some(v.el()) } else { None }
     }

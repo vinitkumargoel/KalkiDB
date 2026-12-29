@@ -86,7 +86,7 @@ pub fn run(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     } else {
         match cx.srv.db.any(ns)? {
             Some(c) if c.is_view() => return err(COMMAND_NOT_SUPPORTED_ON_VIEW, "The namespace corresponds to a view"),
-            c => c.map(|c| std::iter::once(crate::commands::admin::id_spec(c.rule)).chain(c.read_defs()).collect()),
+            c => c.map(|c| std::iter::once(crate::storage::store::id_spec(c.rule)).chain(c.read_defs()).collect()),
         }
     };
     let Some(indexes) = indexes else { return err(NS_NOT_FOUND, "The namespace does not exist") };

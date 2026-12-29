@@ -474,7 +474,7 @@ fn indexes(c: &Coll, host: &str, start: i64, o: &mut Vec<u8>) {
         o.end(x);
     };
     if !c.series {
-        one("_id_", &crate::storage::store::id_key(), d.by_id.as_ref().map_or(0, |i| i.uses.load(Relaxed)), start, &admin::id_spec(c.rule));
+        one("_id_", &crate::storage::store::id_key(), d.by_id.as_ref().map_or(0, |i| i.uses.load(Relaxed)), start, &crate::storage::store::id_spec(c.rule));
     }
     for i in d.ready() {
         one(&i.def.name, &i.def.key_doc, i.uses.load(Relaxed), i.since, &i.def.to_doc());

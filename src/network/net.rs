@@ -39,8 +39,6 @@ const MAX_WAITERS: usize = 4096;
 const AT_ONE: usize = 32;
 /// Threads beyond these for commands such as currentOp, by which someone finds and ends what keeps the others busy.
 const MAX_EXTRA: usize = 4;
-/// How much a pool thread gives way to the others, as nice(1) counts it.
-pub const NICE: i32 = 5;
 /// New connections taken in one round.
 const ACCEPTS: usize = 64;
 
@@ -285,12 +283,6 @@ impl Worker {
 fn written_up_to(log: &crate::storage::log::Log, wrote: bool, lsn: u64) -> u64 {
     if wrote && log.lags() { lsn.max(log.written()) } else { lsn }
 }
-/// Gives memory that big queries used back to the system.
-pub fn trim() {
-    let _work = waits::work(waits::Work::Trim);
-    sys::trim_memory();
-}
-
 fn would_block(e: &io::Error) -> bool {
     matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
 }

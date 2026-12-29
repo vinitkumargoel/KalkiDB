@@ -12,6 +12,7 @@ use crate::engine::plan::{self, Access, Plan, Shown};
 use crate::language::query::{self, M};
 use crate::commands::rights::On;
 use crate::commands::state;
+use crate::storage::index::bounds::Range;
 use crate::storage::store::{Coll, id_key};
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -165,7 +166,7 @@ impl Tree<'_> {
         };
         self.stage("FETCH", filter, (n, docs), &mut more, Some(input))
     }
-    fn shown(&self, name: &str, key: &[u8], skip: usize, ranges: &[plan::Range], filter: &Part) -> Option<Shown> {
+    fn shown(&self, name: &str, key: &[u8], skip: usize, ranges: &[Range], filter: &Part) -> Option<Shown> {
         let d = self.c.read();
         let i = d.index(name)?;
         Some(plan::shown(i, &query::parse_filter(&filter.plain().doc()).unwrap_or(M::True).with_expr_hints(), key, skip, ranges))

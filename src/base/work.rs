@@ -2,7 +2,7 @@
 //! move off a network thread, run out of time, be killed, or end when its client has left. Memory has a limit per stage
 //! and one for all commands together.
 use crate::base::err::*;
-use crate::base::fail;
+use crate::base::{fail, sys, waits};
 use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
@@ -123,6 +123,11 @@ pub fn vary() {
 }
 type Ends = (Option<Instant>, Vec<Arc<AtomicBool>>);
 
+/// Gives memory that big queries used back to the system.
+pub fn trim() {
+    let _work = waits::work(waits::Work::Trim);
+    sys::trim_memory();
+}
 /// Starts the account of a command. Any of the flags ends it early.
 pub fn begin(movable: bool, deadline: Option<Instant>, flags: Vec<Arc<AtomicBool>>) {
     KEYED.set([0; 2]);
@@ -547,7 +552,7 @@ fn own() -> u64 {
 pub fn fits(n: usize) -> Res<()> {
     let full = || own() + n as u64 > machine() / 16 * 15;
     if full() {
-        crate::network::net::trim();
+        trim();
         crate::storage::log::let_go();
         if full() {
             return err(MEMORY, FULL);
@@ -585,7 +590,7 @@ fn measure() {
     let least = machine() / 8;
     let scarce = || own() + least > machine();
     if scarce() {
-        crate::network::net::trim();
+        trim();
         crate::storage::log::let_go();
     }
     SCARCE.store(scarce(), Relaxed);
@@ -706,7 +711,7 @@ pub fn shrunk() {
     let peak = PEAK.fetch_max(n, Relaxed).max(n);
     if BEFORE.swap(n, Relaxed).saturating_sub(n) <= peak / 256 && peak - n > (4 << 20).max(peak / 8) {
         PEAK.store(n, Relaxed);
-        crate::network::net::trim();
+        trim();
     }
 }
 /// The part of INDEXED that one index or table has reported.

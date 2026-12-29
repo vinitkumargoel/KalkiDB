@@ -7,6 +7,7 @@ use crate::base::hash::Md5;
 use crate::types::bson::doc;
 use crate::engine::plan;
 use crate::language::query::{M, Path};
+use crate::storage::index::bounds;
 use std::sync::Arc;
 
 
@@ -168,11 +169,11 @@ impl Key {
         doc(|o| self.fields.iter().for_each(|(p, _)| o.raw(if max { MAXKEY } else { MINKEY }, p.s.as_bytes(), b"")))
     }
     /// The parts of its order a filter can match in. None: all of it.
-    pub fn ranges(&self, m: &M) -> Option<Vec<plan::Range>> {
+    pub fn ranges(&self, m: &M) -> Option<Vec<bounds::Range>> {
         let same = collation::same(None, collation::current());
         let mut pre: Vec<Vec<u8>> = vec![vec![]];
         for (n, (p, hashed)) in self.fields.iter().enumerate() {
-            let points = plan::values_of(m, &p.s).filter(|v| v.iter().all(|v| v.t != ARRAY && (same || !plan::worded(v))));
+            let points = plan::values_of(m, &p.s).filter(|v| v.iter().all(|v| v.t != ARRAY && (same || !bounds::worded(v))));
             if let Some(v) = points
                 && v.len() * pre.len() <= 1000
             {
@@ -192,10 +193,10 @@ impl Key {
             return match r {
                 Some(r) if r.len() * pre.len() <= 1000 => Some(pre.iter().flat_map(|b| r.iter().map(|(lo, hi)| ([&b[..], lo].concat(), [&b[..], hi].concat()))).collect()),
                 _ if n == 0 => None,
-                _ => Some(pre.into_iter().map(|b| (b.clone(), plan::after(&b))).collect()),
+                _ => Some(pre.into_iter().map(|b| (b.clone(), bounds::after(&b))).collect()),
             };
         }
-        Some(pre.into_iter().map(|b| (b.clone(), plan::after(&b))).collect())
+        Some(pre.into_iter().map(|b| (b.clone(), bounds::after(&b))).collect())
     }
 }
 impl Table {
@@ -236,7 +237,7 @@ impl Table {
     /// others does not.
     pub fn pinned(&self, m: &M) -> bool {
         let same = collation::current().is_none();
-        self.key.fields.iter().all(|(p, _)| plan::values_of(m, &p.s).is_some_and(|v| v.len() == 1 && (same || !plan::worded(&v[0]))))
+        self.key.fields.iter().all(|(p, _)| plan::values_of(m, &p.s).is_some_and(|v| v.len() == 1 && (same || !bounds::worded(&v[0]))))
     }
 }
 impl Route {

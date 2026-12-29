@@ -802,7 +802,7 @@ impl Db {
         let known = fast.and_then(|f| f.fill(&stored, repl, Path::new(dir)));
         let (log, mut cat, past) = if let Some((log, cat, done, past)) = known {
             sessions.take_in(&done);
-            crate::network::net::trim(); // what was read to get here
+            work::trim(); // what was read to get here
             if repl {
                 log.replicate();
             }
@@ -1523,6 +1523,19 @@ pub fn id_key() -> Vec<u8> {
     let mut o = Vec::new();
     let d = o.begin();
     o.i32("_id", 1);
+    o.end(d);
+    o
+}
+/// The index on _id, as listIndexes shows it.
+pub fn id_spec(rule: Rule) -> Vec<u8> {
+    let mut o = Vec::new();
+    let d = o.begin();
+    o.i32("v", 2);
+    o.doc("key", &id_key());
+    o.str("name", "_id_");
+    if let Some(c) = rule {
+        o.doc("collation", &c.to_doc());
+    }
     o.end(d);
     o
 }

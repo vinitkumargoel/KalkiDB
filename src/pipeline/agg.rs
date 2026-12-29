@@ -1395,11 +1395,11 @@ fn together(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env, soon: &mut Soon) ->
     let (deadline, flags) = (env.run.deadline, env.run.killed.iter().chain(&env.run.gone).cloned().collect::<Vec<_>>());
     // that this command reads the collection is noted once, not by each helper
     cu.aid(env.db, env.run, Reads::All)?;
-    let columned = env.run.columned;
+    let columns = env.run.columns.shared();
     let reader = || {
         let mut pipe = Pipe { few: few.clone(), ..Pipe::new(stages.clone()) };
         pipe.ops[at].w = Work::Part(Box::default(), all.clone());
-        Reader { db, cu: cursor.again(), pipe, run: Run { deadline, killed: Some(stop.clone()), columned, ..Run::default() }, aside, spare: &spare }
+        Reader { db, cu: cursor.again(), pipe, run: Run { deadline, killed: Some(stop.clone()), columns: columns.shared(), ..Run::default() }, aside, spare: &spare }
     };
     let (own, rule, now, cluster) = (crate::base::own::own(), crate::types::collation::current(), expr::now(), expr::cluster_time());
     let helper = || {
@@ -1497,7 +1497,7 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
         let reads = if scan { Reads::All } else { cu.tally(env.run)?.map_or(Reads::All, |n| Reads::Some(n as usize * each)) };
         env.run.keys = keys;
         if !crate::storage::cols::prepare(&cu.c, env.db, &names, values, reads, env.run)? {
-            if let Some(w) = &mut env.run.wish {
+            if let Some(w) = &mut env.run.columns.wish {
                 w.sure = gather::easy(key, accs);
             }
             return Ok(());
@@ -1535,7 +1535,7 @@ struct Soon {
 impl Soon {
     /// Call when by_columns() could do nothing.
     fn new(cu: &Cursor, pipe: &Pipe, run: &mut Run) -> Res<Soon> {
-        let wish = run.wish.take().filter(|_| !cu.done && matches!(pipe.ops.first(), Some(Op { w: Work::Groups(_), .. })));
+        let wish = run.columns.wish.take().filter(|_| !cu.done && matches!(pipe.ops.first(), Some(Op { w: Work::Groups(_), .. })));
         let (docs, keys) = (run.docs, run.keys);
         let (mut n, mut start) = (if wish.is_some() { cu.places(run)?.map(|n| n as u64) } else { None }, None);
         // by_columns() has seen to it that the order does not matter
@@ -1570,7 +1570,7 @@ impl Soon {
         let mut other = self.start.take().unwrap_or_else(|| cu.again());
         (env.run.docs, env.run.keys) = (docs, keys);
         by_columns(&mut other, pipe, env)?;
-        env.run.wish = None;
+        env.run.columns.wish = None;
         if other.done {
             (cu.done, self.came) = (true, true);
             return Ok(true);

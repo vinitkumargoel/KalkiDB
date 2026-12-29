@@ -410,7 +410,7 @@ pub fn created(c: &Coll) {
         }
         x.put(o);
         if x.view.is_none() && x.clustered.is_none() && x.series.is_none() {
-            o.doc("idIndex", &crate::commands::admin::id_spec(c.rule));
+            o.doc("idIndex", &crate::storage::store::id_spec(c.rule));
         }
     });
 }

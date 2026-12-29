@@ -324,7 +324,7 @@ impl Server {
                 drop(all);
                 events::note(Event::CursorTimeout, gone as u64);
                 if gone > 1000 {
-                    crate::network::net::trim();
+                    crate::base::work::trim();
                 }
             }
         }

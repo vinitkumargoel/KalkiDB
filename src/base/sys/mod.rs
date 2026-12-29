@@ -18,6 +18,8 @@ pub use mac::*;
 mod windows;
 #[cfg(windows)]
 pub use windows::*;
+/// How much a thread of the pool, or one that works beside it, gives way to the others, see patient(), as nice(1) counts it.
+pub const NICE: i32 = 5;
 /// The terminal of `kalkidb shell`
 #[cfg(not(feature = "embed"))]
 pub mod terminal;

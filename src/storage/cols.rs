@@ -7,11 +7,10 @@
 //! the field, say), the document is asked.
 use crate::types::bson::*;
 use crate::base::err::*;
-use crate::engine::exec::Run;
-use crate::storage::log::{Asked, Log};
+use crate::storage::log::{self, Asked, Log};
 use crate::language::query::{Cmp, M, P, Path};
 use crate::storage::store::{Coll, Data, Db};
-use crate::base::work;
+use crate::base::{waits, work};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -930,6 +929,75 @@ impl Columns {
 pub fn early(done: u64, all: u64) -> bool {
     done <= all / 2
 }
+/// What a command has asked of columns so far.
+#[derive(Default)]
+pub struct Asking {
+    /// The collection whose documents have been counted for its columns, see `prepare`.
+    counted: Option<u32>,
+    /// Columns that `prepare` has left to be made.
+    pub wish: Option<Wish>,
+    /// It was this command that had the columns made.
+    gave: bool,
+}
+impl Asking {
+    /// For another thread that reads a part of the same documents: they are not to count again.
+    pub fn shared(&self) -> Asking {
+        Asking { counted: self.counted, ..Asking::default() }
+    }
+}
+/// Whoever wants columns, as far as it matters here: a command, or the thread that makes them.
+pub trait Caller {
+    /// Has it looked at more than it may, or is it to end? Waits for what is not in memory.
+    fn tick(&mut self, looked: i64) -> Res<()>;
+    /// Moves work that is too long for a network thread to one of the pool.
+    fn heavy(&mut self) -> Res<()>;
+    /// Is there no other thread for it?
+    fn stays(&self) -> bool;
+    /// Does it read a snapshot, of which columns know nothing?
+    fn reads_old(&self) -> bool;
+    /// How many documents it has read.
+    fn docs(&self) -> u64;
+    /// Takes note of what was not in memory, for tick().
+    fn cold(&mut self) -> &mut log::Want;
+    fn asking(&self) -> &Asking;
+    fn asking_mut(&mut self) -> &mut Asking;
+}
+/// The thread that makes columns. No command waits for it, and only the end of the server stops it.
+struct Alone<'a> {
+    over: &'a AtomicBool,
+    cold: log::Want,
+    asking: Asking,
+}
+impl Caller for Alone<'_> {
+    fn tick(&mut self, _: i64) -> Res<()> {
+        if !self.cold.is_empty() {
+            let _wait = waits::wait(waits::Why::Read, 0, false);
+            log::fetch(&mut self.cold);
+        }
+        if self.over.load(Relaxed) { err(INTERRUPTED, "operation was interrupted") } else { Ok(()) }
+    }
+    fn heavy(&mut self) -> Res<()> {
+        self.tick(0)
+    }
+    fn stays(&self) -> bool {
+        true
+    }
+    fn reads_old(&self) -> bool {
+        false
+    }
+    fn docs(&self) -> u64 {
+        0
+    }
+    fn cold(&mut self) -> &mut log::Want {
+        &mut self.cold
+    }
+    fn asking(&self) -> &Asking {
+        &self.asking
+    }
+    fn asking_mut(&mut self) -> &mut Asking {
+        &mut self.asking
+    }
+}
 /// A query reads for so long before it tells from that how long it would take: the first documents are no measure.
 const SOME: Duration = Duration::from_millis(8);
 /// What a query waits for that has begun to read the documents, because the columns for it are still being made. Once they are there
@@ -951,12 +1019,12 @@ pub struct Wish {
     pub sure: bool,
 }
 impl Wish {
-    fn new(d: &Data, names: &[&str], values: usize, last: Option<Wish>, run: &Run) -> Wish {
+    fn new(d: &Data, names: &[&str], values: usize, last: Option<Wish>, by: &impl Caller) -> Wish {
         let news = d.cols.news.clone();
         if let Some(w) = last.filter(|w| Arc::ptr_eq(&w.news, &news) && w.names == names && w.values == values && w.seen == news.turns.load(Acquire)) {
             return w;
         }
-        Wish { from: run.docs, again: !run.gave, seen: news.turns.load(Acquire), news, names: names.iter().map(|n| n.to_string()).collect(), values, began: crate::base::sys::worked(), since: Instant::now(), thought: false, sure: true }
+        Wish { from: by.docs(), again: !by.asking().gave, seen: news.turns.load(Acquire), news, names: names.iter().map(|n| n.to_string()).collect(), values, began: crate::base::sys::worked(), since: Instant::now(), thought: false, sure: true }
     }
     /// Is there something new since the last look?
     #[inline]
@@ -965,7 +1033,7 @@ impl Wish {
     }
     /// Where the query and the thread that makes the columns are in each other's way, the query waits if it would take half as long again
     /// by itself. If it is not the first to want them, it may also lose a quarter, once, for those that follow. It has read `done` documents of `all`. No lock may be held.
-    pub fn wait(&mut self, done: u64, all: u64, run: &mut Run) -> Res<()> {
+    pub fn wait(&mut self, done: u64, all: u64, by: &mut impl Caller) -> Res<()> {
         let left = self.news.left.load(Relaxed);
         if self.thought || left == 0 || self.since.elapsed() < SOME || self.news.turns.load(Acquire) != self.seen {
             return Ok(());
@@ -981,7 +1049,7 @@ impl Wish {
         let mut r = Ok(());
         while r.is_ok() && self.news.turns.load(Acquire) == self.seen && Instant::now() < end {
             std::thread::sleep(Duration::from_micros(500));
-            r = run.tick(0);
+            r = by.tick(0);
         }
         self.news.wanted.fetch_sub(1, Relaxed);
         r
@@ -1031,7 +1099,7 @@ impl Maker {
     pub fn run(db: &Db, over: &Arc<AtomicBool>) {
         let me = &db.maker;
         // it comes after those that answer clients, like the pool's
-        crate::base::sys::patient(crate::network::net::NICE);
+        crate::base::sys::patient(crate::base::sys::NICE);
         me.jobs.lock().unwrap().open = true;
         loop {
             let (c, names, values) = {
@@ -1043,9 +1111,9 @@ impl Maker {
                 j.list.pop_front().unwrap()
             };
             work::begin(false, None, vec![over.clone()]);
-            let mut run = Run { gone: Some(over.clone()), ..Run::default() };
+            let mut me = Alone { over, cold: vec![], asking: Asking::default() };
             let names: Vec<&str> = names.iter().map(|n| &n[..]).collect();
-            let done = make(&c, &db.log, &names, values, true, &mut run);
+            let done = make(&c, &db.log, &names, values, true, &mut me);
             let Ok(d) = c.look() else { continue };
             if let Some(mut s) = d.cols.write() {
                 s.cols.iter_mut().filter(|c| names.contains(&&*c.path.s)).for_each(|c| c.wished = false);
@@ -1095,7 +1163,7 @@ pub fn parted(m: &M) -> bool {
 pub fn fickle(m: &M) -> bool {
     m.any(&|m| match m {
         M::Sample(_) | M::Where(_) => true,
-        M::Expr(e) => !crate::engine::gather::steady(e),
+        M::Expr(e) => !e.steady(),
         _ => false,
     })
 }
@@ -1140,11 +1208,11 @@ pub enum Reads {
 /// Sees to it that the columns for these fields are there and nearly up to date, if they are worth it. False: do without.
 /// `values`: so many of them, which come first, have to give the value of each row, and without all columns there is no point. 0: they
 /// are only for a filter, to which each is of use. No lock may be held. What takes long is left to another thread: the query does without
-/// then, and `run.wish` says what to look out for.
-pub fn prepare(c: &Arc<Coll>, db: &Db, paths: &[String], values: usize, reads: Reads, run: &mut Run) -> Res<bool> {
+/// then, and `Asking::wish` says what to look out for.
+pub fn prepare(c: &Arc<Coll>, db: &Db, paths: &[String], values: usize, reads: Reads, by: &mut impl Caller) -> Res<bool> {
     let must = values > 0;
-    let last = run.wish.take();
-    if paths.is_empty() || run.view.is_some() || c.capped.is_some() || crate::types::collation::current().is_some() || held().1 == 0 || must && !paths.iter().all(|p| plain(p)) {
+    let last = by.asking_mut().wish.take();
+    if paths.is_empty() || by.reads_old() || c.capped.is_some() || crate::types::collation::current().is_some() || held().1 == 0 || must && !paths.iter().all(|p| plain(p)) {
         return Ok(false);
     }
     let names: Vec<&str> = paths.iter().map(|p| &p[..]).filter(|p| plain(p)).collect();
@@ -1154,7 +1222,7 @@ pub fn prepare(c: &Arc<Coll>, db: &Db, paths: &[String], values: usize, reads: R
             return Ok(false);
         }
         // a scan of all that is too long for this thread is not counted before it has moved to another
-        let far = matches!(reads, Reads::All) && d.ids.len() > QUICK && !run.stays();
+        let far = matches!(reads, Reads::All) && d.ids.len() > QUICK && !by.stays();
         let Some(s) = d.cols.read() else { return Ok(false) };
         if names[..values].iter().any(|p| s.col(p).map_or_else(|| s.dull.get(*p).is_some_and(|t| *t > seconds()), |i| matches!(s.cols[i].body, Body::Hash(_)))) {
             return Ok(false);
@@ -1166,7 +1234,7 @@ pub fn prepare(c: &Arc<Coll>, db: &Db, paths: &[String], values: usize, reads: R
         drop(s);
         if far {
             drop(d);
-            run.heavy()?;
+            by.heavy()?;
             return Ok(false);
         }
         let Some(mut s) = d.cols.write() else { return Ok(false) };
@@ -1174,7 +1242,7 @@ pub fn prepare(c: &Arc<Coll>, db: &Db, paths: &[String], values: usize, reads: R
             s.clear();
         }
         if s.cols.iter().any(|c| c.wished && names.contains(&&*c.path.s)) {
-            run.wish = Some(Wish::new(&d, &names, values, last, run));
+            by.asking_mut().wish = Some(Wish::new(&d, &names, values, last, by));
             return Ok(false);
         }
         let now = seconds();
@@ -1189,9 +1257,9 @@ pub fn prepare(c: &Arc<Coll>, db: &Db, paths: &[String], values: usize, reads: R
             Reads::All => (n, true),
         };
         // a command may ask more than once, but reads the documents once: that must not look like several that want a column
-        let again = run.columned == Some(c.id);
+        let again = by.asking().counted == Some(c.id);
         if !matches!(reads, Reads::More { .. }) {
-            run.columned = Some(c.id);
+            by.asking_mut().counted = Some(c.id);
         }
         let need = n * 3 * names.iter().filter(|p| s.col(p).is_none()).count();
         for p in &names {
@@ -1207,10 +1275,10 @@ pub fn prepare(c: &Arc<Coll>, db: &Db, paths: &[String], values: usize, reads: R
         }
         // what takes long is for the thread that makes columns, or begins again in another thread before anything is settled here
         let here = !db.maker.takes();
-        if need > 0 && all && n > 4 * STEP && here && !run.stays() {
+        if need > 0 && all && n > 4 * STEP && here && !by.stays() {
             drop(s);
             drop(d);
-            run.heavy()?;
+            by.heavy()?;
             return Ok(false);
         }
         if need > 0 && all {
@@ -1241,23 +1309,23 @@ pub fn prepare(c: &Arc<Coll>, db: &Db, paths: &[String], values: usize, reads: R
             if !here {
                 db.maker.give(c, &names, values);
                 s.cols.iter_mut().filter(|c| names.contains(&&*c.path.s)).for_each(|c| c.wished = true);
-                run.gave = true;
-                run.wish = Some(Wish::new(&d, &names, values, None, run));
+                by.asking_mut().gave = true;
+                by.asking_mut().wish = Some(Wish::new(&d, &names, values, None, by));
                 return Ok(false);
             }
-            if !run.stays() {
+            if !by.stays() {
                 drop(s);
                 drop(d);
-                run.heavy()?;
+                by.heavy()?;
                 return Ok(false);
             }
         }
     }
-    make(c, &db.log, &names, values, false, run)
+    make(c, &db.log, &names, values, false, by)
 }
 /// Has the columns for these fields look at all documents that are new to them. False: they are of no use, or others are at it.
-fn make(c: &Coll, log: &Log, names: &[&str], values: usize, waits_its_turn: bool, run: &mut Run) -> Res<bool> {
-    let (mut waits, away, mut asked, mut pace) = (0, !run.stays(), Asked::default(), Pace::new());
+fn make(c: &Coll, log: &Log, names: &[&str], values: usize, waits_its_turn: bool, by: &mut impl Caller) -> Res<bool> {
+    let (mut waits, away, mut asked, mut pace) = (0, !by.stays(), Asked::default(), Pace::new());
     loop {
         let d = c.look()?;
         if d.ids.up || c.drop.load(Acquire) {
@@ -1280,19 +1348,19 @@ fn make(c: &Coll, log: &Log, names: &[&str], values: usize, waits_its_turn: bool
         }
         // A wait for the disk is for when no lock is held. It reads on meanwhile, as for a scan.
         let mut lacks = false;
-        (from..d.ids.len()).take(STEP).filter_map(|r| d.ids.off(r as u32)).for_each(|o| lacks |= asked.lacks(log, o, &mut run.cold));
+        (from..d.ids.len()).take(STEP).filter_map(|r| d.ids.off(r as u32)).for_each(|o| lacks |= asked.lacks(log, o, by.cold()));
         if waits < 3 && lacks {
             drop(making);
             drop(d);
             waits += 1;
-            run.tick(1)?;
+            by.tick(1)?;
             pace.waited();
             continue;
         }
         if n > 4 * STEP && away {
             drop(making);
             drop(d);
-            run.heavy()?;
+            by.heavy()?;
             continue;
         }
         {
@@ -1332,7 +1400,7 @@ fn make(c: &Coll, log: &Log, names: &[&str], values: usize, waits_its_turn: bool
             pace.step(&news, from + STEP, all);
         }
         news.give_way();
-        run.tick(STEP as i64 / 16)?;
+        by.tick(STEP as i64 / 16)?;
         work::spend(STEP * 8)?;
     }
 }
@@ -2191,14 +2259,13 @@ mod tests {
         all.push(V { t: DOC, b: EMPTY.to_vec().into() });
         all.push(V { t: BIN, b: vec![1, 0, 0, 0, 0, 9].into() });
         let sort = |v: &V, down: bool| {
-            let (mut o, mut k) = (vec![], vec![]);
+            let mut o = vec![];
             let d = o.begin();
             if v.t != MISSING {
                 o.raw(v.t, "a".as_bytes(), &v.b);
             }
             o.end(d);
-            crate::engine::exec::sort_key(&o, &[(Path::new("a"), down)], &mut k).unwrap();
-            k
+            crate::storage::index::sort_keys(&o, &[(Path::new("a"), down)]).unwrap().into_iter().min()
         };
         for odd in [V::null(), V { t: MINKEY, b: vec![].into() }, V { t: UNDEF, b: vec![].into() }, V::array(vec![V::i32(1)])] {
             let mut d = Dict::new();

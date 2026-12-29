@@ -146,7 +146,7 @@ fn re_index(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 /// The indexes of a collection. Clustered and time series ones have none on _id.
 fn specs(c: &Coll, d: &Data) -> Vec<Vec<u8>> {
-    let own = (d.clustered.is_none() && !d.loose).then(|| crate::commands::admin::id_spec(c.rule));
+    let own = (d.clustered.is_none() && !d.loose).then(|| crate::storage::store::id_spec(c.rule));
     own.into_iter().chain(d.ready().map(|i| i.def.to_doc())).collect()
 }
 /// Builds the indexes of a collection again from its documents.

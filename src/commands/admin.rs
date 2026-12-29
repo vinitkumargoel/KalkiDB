@@ -20,7 +20,7 @@ use crate::commands::seen;
 use crate::base::report::say;
 use crate::commands::state;
 use crate::commands::status;
-use crate::storage::store::{Coll, Data, Db, Profile, id_key, is_id_key, put_roles};
+use crate::storage::store::{Coll, Data, Db, Profile, id_key, id_spec, is_id_key, put_roles};
 use crate::commands::users;
 use crate::base::waits;
 use crate::{replication::member, replication::pull, replication::repl, commands::session, storage::txn};
@@ -717,18 +717,6 @@ fn list_collections(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let batch = opt_int(opt_doc(cx.body, "cursor"), "batchSize", i64::MAX) as usize;
     open_cursor(cx, Kind::List(v, 0), format!("{}.$cmd.listCollections", cx.db), batch, false, true, o)
-}
-pub fn id_spec(rule: collation::Rule) -> Vec<u8> {
-    let mut o = Vec::new();
-    let d = o.begin();
-    o.i32("v", 2);
-    o.doc("key", &id_key());
-    o.str("name", "_id_");
-    if let Some(c) = rule {
-        o.doc("collation", &c.to_doc());
-    }
-    o.end(d);
-    o
 }
 fn need_coll(cx: &Cx, what: &str) -> Res<Arc<Coll>> {
     let ns = cx.ns()?;

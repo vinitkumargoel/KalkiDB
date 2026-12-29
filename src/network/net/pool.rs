@@ -299,7 +299,7 @@ impl Pool {
     fn run(self: &Arc<Pool>, srv: &Arc<Server>) {
         let _vital = Vital("pool");
         // The network threads answer everyone else meanwhile, so they come first when there are too few processors.
-        crate::base::sys::patient(NICE);
+        crate::base::sys::patient(crate::base::sys::NICE);
         crate::base::turns::play();
         let stats = srv.thread_stats();
         self.queue.lock().unwrap().starting = false;
@@ -315,7 +315,7 @@ impl Pool {
                     if crate::base::work::was_big() {
                         g.idle -= 1;
                         drop(g);
-                        trim();
+                        crate::base::work::trim();
                         g = self.queue.lock().unwrap();
                         g.idle += 1;
                     }
@@ -351,7 +351,7 @@ impl Pool {
             }
         }
         srv.retire(&stats);
-        trim();
+        crate::base::work::trim();
     }
     fn work(srv: &Arc<Server>, stats: &Stats, job: Job) {
         let Job { worker, fd, mut sess, mut msg, until, packs, since, ends: _, at: _, _held, moving } = job;

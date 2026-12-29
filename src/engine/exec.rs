@@ -136,16 +136,11 @@ pub struct Run {
     pub trying: bool,
     /// An explain asks: the plan it shows is the one that the hint leads to.
     pub explains: bool,
-    /// The collection whose documents have been counted for its columns, see `cols::prepare`.
-    pub columned: Option<u32>,
-    /// Columns that `cols::prepare` has left to be made.
-    pub wish: Option<cols::Wish>,
-    /// It was this command that had the columns made.
-    pub gave: bool,
+    pub columns: cols::Asking,
 }
 impl Default for Run {
     fn default() -> Run {
-        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, stored: None, spills: 0, on_disk: true, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None, reads: None, cold: vec![], trying: false, explains: false, columned: None, wish: None, gave: false }
+        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, stored: None, spills: 0, on_disk: true, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None, reads: None, cold: vec![], trying: false, explains: false, columns: cols::Asking::default() }
     }
 }
 impl Run {
@@ -201,6 +196,32 @@ impl Run {
             self.plan = p.access.summary();
         }
         self.plan_detail = Some(p.clone());
+    }
+}
+impl cols::Caller for Run {
+    fn tick(&mut self, looked: i64) -> Res<()> {
+        self.tick(looked)
+    }
+    fn heavy(&mut self) -> Res<()> {
+        self.heavy()
+    }
+    fn stays(&self) -> bool {
+        self.stays()
+    }
+    fn reads_old(&self) -> bool {
+        self.view.is_some()
+    }
+    fn docs(&self) -> u64 {
+        self.docs
+    }
+    fn cold(&mut self) -> &mut log::Want {
+        &mut self.cold
+    }
+    fn asking(&self) -> &cols::Asking {
+        &self.columns
+    }
+    fn asking_mut(&mut self) -> &mut cols::Asking {
+        &mut self.columns
     }
 }
 
@@ -1377,7 +1398,7 @@ impl Cursor {
             Ok::<_, Err>(())
         };
         // columns that are still being made may tell sooner than the documents do
-        let mut wish = match run.wish.take() {
+        let mut wish = match run.columns.wish.take() {
             Some(w) if lead.is_none() && along.is_none() => {
                 let mut o = self.again();
                 (o.q.sort, o.q.limit, o.q.skip) = (self.q.sort.clone(), self.q.limit, self.q.skip);
@@ -1539,11 +1560,11 @@ impl Cursor {
                 self.next = self.seen + self.seen / 8;
                 self.aid(db, run, Reads::More { docs, make: !self.resumed })?;
                 // where there is no processor to spare, it may be quicker to let the columns be finished first
-                if run.pooled() && run.changes == 0 && let Some(mut w) = run.wish.take_if(|w| w.from < run.docs) {
+                if run.pooled() && run.changes == 0 && let Some(mut w) = run.columns.wish.take_if(|w| w.from < run.docs) {
                     let n = self.c.look()?.ids.len() as u64;
                     let done = run.docs - w.from;
                     w.wait(done, n.saturating_sub(self.seen) + done, run)?;
-                    run.wish = Some(w);
+                    run.columns.wish = Some(w);
                     self.aid(db, run, Reads::More { docs: 0, make: !self.resumed })?;
                 }
             }

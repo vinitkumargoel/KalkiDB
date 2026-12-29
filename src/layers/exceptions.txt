@@ -45,11 +45,6 @@ language::update -> pipeline::agg
 language::update -> storage::log
 
 ## storage
-storage::cols -> engine::exec
-storage::cols -> engine::gather
-storage::cols -> network::net
-storage::index -> engine::plan
-storage::oplog -> commands::admin
 storage::oplog -> sharding::shard
 storage::options -> commands::cmd
 storage::options -> commands::session
@@ -57,7 +52,6 @@ storage::options -> pipeline::stage
 storage::options -> replication::repl
 storage::store -> commands::auth
 storage::store -> commands::rights
-storage::store -> network::net
 storage::txn -> commands::cmd
 storage::txn -> sharding::prepare
 storage::txn -> sharding::shard

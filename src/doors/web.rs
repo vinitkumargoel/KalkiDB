@@ -339,7 +339,7 @@ impl Web {
             }
             drop(v);
             if big || crate::base::work::was_big() {
-                crate::network::net::trim();
+                crate::base::work::trim();
             }
         });
     }

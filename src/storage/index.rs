@@ -3,7 +3,8 @@ use crate::types::bson::*;
 use crate::storage::btree::Tree;
 use crate::types::collation::{self, Rule};
 use crate::base::err::*;
-use crate::engine::plan::{Range, Seek, Test, after};
+pub mod bounds;
+use bounds::{Range, Seek, Test, after};
 use crate::language::query::{Cmp, M, P, Path, seg_index};
 use crate::storage::sorted::Run;
 use crate::storage::spec::{self, Kind};
@@ -333,7 +334,7 @@ impl Index {
             && matches!(self.def.kind, Kind::Plain)
             && !matches!(m, M::True)
             && !self.def.key.iter().any(|(p, _)| p.numbered())
-            && crate::engine::plan::tests(self, m, lo, hi).is_some_and(|t| t.is_empty())
+            && bounds::tests(self, m, lo, hi).is_some_and(|t| t.is_empty())
     }
     /// Does one key of a document tell whether it matches? Items of an array may meet two conditions between them, and what no item
     /// may be takes all of them to tell.
