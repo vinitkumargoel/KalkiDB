@@ -7,6 +7,8 @@
 //! - `health::watch`: ends the server if its disk hangs.
 //!
 //! Commands of clients and of other members come in on the server's own threads: `commands`, `status`, `serve`.
+use crate::commands::table::{Command, Need, OnSecondary, QUIET, URGENT, WRITES, row};
+
 mod again;
 mod commands;
 pub mod config;
@@ -28,6 +30,30 @@ pub mod replay;
 mod report;
 pub mod role;
 mod rollback;
-mod serve;
+pub mod serve;
 mod state;
 mod status;
+
+/// The commands of this folder.
+pub const COMMANDS: &[Command] = &[
+    row("replSetGetStatus", status::status, Need::Cluster("replSetGetStatus")).with(URGENT),
+    row("replSetInitiate", membership::initiate, Need::Cluster("replSetConfigure")).pooled(),
+    row("replSetReconfig", membership::reconfig, Need::Cluster("replSetConfigure")).pooled(),
+    row("replSetGetConfig", membership::get_config, Need::Cluster("replSetGetConfig")),
+    row("replSetStepDown", handover::stepdown, Need::Cluster("replSetStateChange")).pooled(),
+    row("replSetStepUp", handover::stepup, Need::Cluster("replSetStateChange")).pooled(),
+    row("replSetFreeze", commands::freeze, Need::Cluster("replSetStateChange")),
+    row("replSetMaintenance", commands::maintenance, Need::Cluster("replSetStateChange")),
+    row("replSetSyncFrom", commands::sync_from, Need::Cluster("replSetStateChange")),
+    row("replSetAbortPrimaryCatchUp", commands::abort_catch_up, Need::Cluster("replSetStateChange")),
+    row("replSetResizeOplog", commands::resize_oplog, Need::Cluster("replSetResizeOplog")),
+    row("replSetGetRBID", commands::rollback_id, Need::Cluster("internal")),
+    row("replSetHeartbeat", heartbeat::heartbeat, Need::Cluster("internal")).with(QUIET),
+    row("replSetRequestVotes", election::request_votes, Need::Cluster("internal")),
+    row("replSetUpdatePosition", progress::update_position, Need::Cluster("internal")).with(QUIET),
+    row("_pullRecords", serve::pull, Need::Cluster("internal")).with(QUIET),
+    row("_commonRecord", serve::common, Need::Cluster("internal")).pooled(),
+    row("_copyData", serve::copy, Need::Cluster("internal")).pooled().with(QUIET),
+    row("appendOplogNote", commands::note, Need::Cluster("appendOplogNote")).pooled().with(WRITES).secondary(OnSecondary::Refuses),
+    row("_isSelf", commands::is_self, Need::None),
+];

@@ -293,7 +293,7 @@ pub fn reconfig(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let able = c.members[me].electable();
     r.change(cx.srv, &mut st, c, me)?;
     if st.role == Role::Primary {
-        cx.lsn = cx.srv.db.log.written();
+        cx.reply.lsn = cx.srv.db.log.written();
         if !able {
             r.step_down(cx.srv, &mut st);
         }

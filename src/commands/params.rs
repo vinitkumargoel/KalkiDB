@@ -3,6 +3,7 @@ use crate::commands::auth::{Mech, X509};
 use crate::types::bson::*;
 use crate::commands::cmd::{Cx, generic};
 use crate::base::err::*;
+use crate::engine::plan;
 use crate::storage::{mvcc, txn};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering::*};
@@ -32,9 +33,7 @@ static ALL: LazyLock<Vec<Param>> = LazyLock::new(|| {
 });
 /// Values that were changed. They are those of the process, as in MongoDB: the databases of a library share them.
 static SET: RwLock<BTreeMap<&str, V>> = RwLock::new(BTreeMap::new());
-/// notablescan, which planning a query looks at.
-pub static NO_SCAN: AtomicBool = AtomicBool::new(false);
-/// requireApiVersion, likewise.
+/// requireApiVersion, which each command looks at.
 pub static NEEDS_API: AtomicBool = AtomicBool::new(false);
 
 /// For a new process that a fork has made: see embed::renew().
@@ -119,7 +118,7 @@ impl Param {
     fn put(&self, v: V<'static>) -> V<'static> {
         let was = self.get();
         if self.name == "notablescan" {
-            NO_SCAN.store(v.el().truthy(), Relaxed);
+            plan::NO_SCAN.store(v.el().truthy(), Relaxed);
         }
         if self.name == "requireApiVersion" {
             NEEDS_API.store(v.el().truthy(), Relaxed);

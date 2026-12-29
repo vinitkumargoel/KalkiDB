@@ -69,7 +69,7 @@ pub fn note(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         );
     }
     log.put(NOTE, 0, 0, &oplog::noop(data))?;
-    cx.lsn = log.written();
+    cx.reply.lsn = log.written();
     Ok(())
 }
 pub fn freeze(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {

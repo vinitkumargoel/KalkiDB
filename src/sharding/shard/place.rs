@@ -1,0 +1,338 @@
+//! What the running command of a shard may see and has to keep to: which documents are this shard's, by what the router and
+//! the shard know of the collection's place.
+use crate::base::err::*;
+use crate::commands::cmd::Cx;
+use crate::commands::state;
+use crate::commands::table::WRITES;
+use crate::language::query::M;
+use crate::sharding::mesh;
+use crate::sharding::route::{Key, Route};
+use crate::types::bson::*;
+use crate::types::collation;
+use super::{Ends, Pass, SEEN, Slot};
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
+use std::sync::atomic::Ordering::*;
+
+/// Documents in this shard's own chunks, or in one range.
+#[derive(Clone)]
+pub enum Piece {
+    /// Those that the route gives to this shard. As long as the count is still the same there are no others.
+    Own(Arc<Route>, String, Option<(Arc<Slot>, u64)>),
+    /// In one of these ranges; of a donor's documents only its own.
+    Ranges(Key, Vec<(Vec<u8>, Vec<u8>)>, Option<Box<Piece>>),
+}
+impl std::fmt::Debug for Piece {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("part of a sharded collection")
+    }
+}
+impl PartialEq for Piece {
+    fn eq(&self, _: &Piece) -> bool {
+        false
+    }
+}
+impl Piece {
+    /// Does every document here belong to it, as nothing came here from another shard?
+    pub fn all(&self) -> bool {
+        matches!(self, Piece::Own(_, _, Some((s, n))) if s.came.load(Acquire) == *n)
+    }
+    pub fn matches(&self, d: &[u8]) -> bool {
+        match self {
+            _ if self.all() => true,
+            Piece::Own(r, me, _) => r.table.as_ref().is_none_or(|t| t.key.of(d).is_ok_and(|k| *t.at(&k).shard == **me)),
+            Piece::Ranges(k, r, own) => k.of(d).is_ok_and(|k| r.iter().any(|(lo, hi)| k >= *lo && k < *hi)) && own.as_ref().is_none_or(|o| o.matches(d)),
+        }
+    }
+}
+/// What the running command may see and has to keep to.
+#[derive(Default)]
+struct Now {
+    ns: String,
+    /// Its place among the shards, where the collection has a shard key.
+    route: Option<Arc<Route>>,
+    me: String,
+    /// It may be sent again, or is part of a transaction.
+    again: bool,
+    /// It came through a router, which knows nothing of the collections that views stand for.
+    routed: bool,
+    only: Option<Piece>,
+    counts: bool,
+    passes: Vec<Pass>,
+}
+thread_local! {
+    /// Does it belong to a transaction that has something open on a shard already?
+    static OPEN: Cell<bool> = const { Cell::new(false) };
+    static NOW: RefCell<Now> = RefCell::default();
+    static ON: Cell<bool> = const { Cell::new(false) };
+    /// Does the running statement change all documents that match?
+    static MANY: Cell<bool> = const { Cell::new(false) };
+}
+/// Does the command belong to a transaction that has something open on a shard already?
+pub(super) fn open_elsewhere() -> bool {
+    OPEN.get()
+}
+/// Forgets the last command's place.
+pub fn leave() -> Vec<Pass> {
+    if ON.replace(false) { NOW.take().passes } else { vec![] }
+}
+/// Narrows a filter to the documents that are this shard's.
+pub fn narrow(m: M) -> M {
+    if !ON.get() {
+        return m;
+    }
+    NOW.with_borrow(|n| match &n.only {
+        // counted without a look at the documents, so none can come in meanwhile
+        Some(Piece::Own(_, _, Some(_))) if n.counts && matches!(m, M::True) => m,
+        Some(p) => M::And(m.conjuncts().iter().cloned().chain([M::Part(p.clone())]).collect()),
+        _ => m,
+    })
+}
+/// Must every query go through its filter?
+pub fn narrowed() -> bool {
+    ON.get() && NOW.with_borrow(|n| !matches!(n.only, None | Some(Piece::Own(_, _, Some(_)))))
+}
+pub fn many(on: bool) {
+    MANY.set(on);
+}
+/// Does this server belong to a sharded cluster, and the command come from a router?
+pub fn on() -> bool {
+    ON.get()
+}
+/// Refuses a new version of a document that belongs to another shard.
+pub fn stays(ns: &str, old: &[u8], new: &[u8]) -> Res<()> {
+    if !ON.get() {
+        return Ok(());
+    }
+    NOW.with_borrow(|n| {
+        let Some(t) = n.route.as_ref().filter(|_| n.ns == ns).and_then(|r| r.sharded()) else { return Ok(()) };
+        let k = match t.key.of(new) {
+            Err(e) if e.code == SHARD_KEY_NOT_FOUND => {
+                let p = t.key.fields.iter().find(|(p, _)| crate::types::bson::get_path(new, p.s.as_bytes()).is_none_or(|e| e.t == ARRAY)).map_or("", |(p, _)| &p.s);
+                return err(NOT_SINGLE_VALUE_FIELD, format!("After applying the update to the document, the field '{p}' was found to be an array or array descendant."));
+            }
+            k => k?,
+        };
+        if t.key.of(old).is_ok_and(|o| o == k) {
+            return Ok(());
+        }
+        if MANY.get() {
+            return err(INVALID_OPTIONS, "Multi-update operations are not allowed when updating the shard key field.");
+        }
+        if n.routed && !n.again {
+            return err(ILLEGAL_OPERATION, "Must run update to shard key field in a multi-statement transaction or with retryWrites: true.");
+        }
+        if *t.at(&k).shard != *n.me {
+            return Err(moves(old, new));
+        }
+        Ok(())
+    })
+}
+/// What names a document in a sharded collection: the fields of the shard key and _id.
+pub fn document_key(ns: &str, d: &[u8]) -> Option<Vec<u8>> {
+    if !ON.get() {
+        return None;
+    }
+    NOW.with_borrow(|n| {
+        let t = n.route.as_ref().filter(|_| n.ns == ns)?.sharded()?;
+        Some(t.key.names(d))
+    })
+}
+fn moves(old: &[u8], new: &[u8]) -> Err {
+    let mut extra = vec![];
+    extra.doc("preImage", old);
+    extra.doc("postImage", new);
+    Err { code: WOULD_CHANGE_OWNING_SHARD, msg: "Document shard key value updates that cause the doc to move shards must be sent with write batch of size 1".into(), extra }
+}
+/// The command came through a router: are these collections, which views and lookups name, all here? If not, the router has to
+/// put the pieces together.
+pub fn all_here(ns: &str) -> Res<()> {
+    if !ON.get() || !NOW.with_borrow(|n| n.routed && n.ns != ns) {
+        return Ok(());
+    }
+    let srv = mesh::srv().unwrap();
+    let m = srv.cluster();
+    let me = m.shard.name(srv)?;
+    let r = m.shard.known(srv, ns)?;
+    if r.table.is_none() && r.home.as_ref().is_none_or(|h| h.primary == me) { Ok(()) } else { err(COMMAND_ON_SHARDED_VIEW_NOT_SUPPORTED_ON_MONGOD, format!("{ns} is not all on this shard")) }
+}
+/// Collections an aggregation reads besides its own.
+pub fn others(p: &El, out: &mut Vec<String>) {
+    for s in p.items() {
+        for e in s.items() {
+            match e.key {
+                b"$lookup" | b"$unionWith" | b"$graphLookup" => {
+                    let n = opt_str(if e.t == DOC { e.v } else { EMPTY }, if e.key == b"$unionWith" { "coll" } else { "from" });
+                    out.extend(n.or(e.as_str()).map(str::to_string));
+                    if e.t == DOC
+                        && let Some(p) = get(e.v, b"pipeline")
+                    {
+                        others(&p, out);
+                    }
+                }
+                b"$facet" if e.t == DOC => iter(e.v).for_each(|p| others(&p, out)),
+                _ => {}
+            }
+        }
+    }
+}
+/// The same for all that a pipeline reads.
+pub fn reads(db: &str, p: &El) -> Res<()> {
+    if !ON.get() {
+        return Ok(());
+    }
+    let mut all = vec![];
+    others(p, &mut all);
+    all.iter().filter(|n| !n.is_empty()).try_for_each(|n| all_here(&format!("{db}.{n}")))
+}
+/// Tells the router by which collation an aggregation goes that names none: a router does not know that of a view, or of a
+/// collection without a shard key.
+pub fn tell_rule(cx: &Cx, o: &mut Vec<u8>) {
+    if cx.name == "aggregate"
+        && ON.get()
+        && let Some(r) = collation::current()
+        && matches!(crate::commands::cmd::collation(cx.name, cx.body), Ok(None))
+        && NOW.with_borrow(|n| n.routed)
+    {
+        o.doc("_rule", &r.to_doc());
+    }
+}
+/// Tells the router what the view stands for that it asked for.
+pub fn explained(cx: &Cx, mut e: Err) -> Err {
+    if e.code == COMMAND_ON_SHARDED_VIEW_NOT_SUPPORTED_ON_MONGOD
+        && let Some(n) = cx.arg.as_str()
+        && let Ok(Some(c)) = cx.srv.db.any(&format!("{}.{n}", cx.db))
+        && let Some(v) = c.options().view.clone()
+    {
+        let d = doc(|o| {
+            o.str("ns", &format!("{}.{}", cx.db, v.on));
+            o.raw(ARRAY, b"pipeline", &v.pipeline);
+            o.doc("collation", &collation::spelled(c.rule));
+        });
+        e.extra.doc("resolvedView", &d);
+    }
+    e
+}
+
+/// Checks that a command's router knows where things are, before the command runs.
+pub fn enter(cx: &mut Cx) -> Res<()> {
+    let b = cx.body;
+    let ns = match cx.arg.as_str() {
+        Some(c) => format!("{}.{c}", cx.db),
+        // what is explained names it
+        None => match cx.arg.items().next().and_then(|e| e.as_str()).filter(|_| cx.name == "explain") {
+            Some(c) => format!("{}.{c}", cx.db),
+            None => cx.db.to_string(),
+        },
+    };
+    if let Some(r) = get(b, b"_range").filter(|e| e.t == DOC) {
+        let k = Key::parse(opt_doc(r.v, "key"));
+        let all = get(r.v, b"ranges").iter().flat_map(|a| a.items()).map(|x| (k.bound(opt_doc(x.v, "min")), k.bound(opt_doc(x.v, "max")))).collect();
+        let m = &cx.srv.cluster().shard;
+        let own = if opt_bool(r.v, "own", false) && m.mixed(cx.srv, &ns)? {
+            // what came here last may not have been noticed yet, so what is known will not do
+            Some(Box::new(Piece::Own(Arc::new(m.ask(cx.srv, &ns, None, Ends::Nothing)?.0), m.name(cx.srv)?, None)))
+        } else {
+            None
+        };
+        ON.set(true);
+        NOW.set(Now { ns: ns.clone(), only: Some(Piece::Ranges(k, all, own)), ..Default::default() });
+    }
+    // an earlier command on this thread may have gone elsewhere before it made its collection
+    crate::storage::store::NEXT_UUID.set(get(b, b"_uuid").filter(|e| e.t == BIN && e.v.len() == 21).and_then(|u| u.v[5..].try_into().ok()));
+    OPEN.set(opt_bool(b, "_open", false));
+    let (sv, dv) = (get(b, b"shardVersion").filter(|e| e.t == DOC), get(b, b"databaseVersion").filter(|e| e.t == DOC));
+    if sv.is_none() && dv.is_none() {
+        return Ok(());
+    }
+    let srv = cx.srv;
+    let m = srv.cluster();
+    let me = m.shard.name(srv)?;
+    let writes = cx.command.has(WRITES) && (cx.name != "aggregate" || state::puts_out(b));
+    let primary = srv.db.log.can_write();
+    let txn = get(b, b"autocommit").is_some();
+    if !primary && (writes || txn) {
+        return err(NOT_PRIMARY, "not primary");
+    }
+    let session = match (get(b, b"lsid").filter(|s| s.t == DOC), get(b, b"txnNumber").and_then(|n| n.as_i64())) {
+        (Some(s), Some(n)) if txn => Some((crate::storage::txn::key(cx, s.v)?, n)),
+        _ => None,
+    };
+    // whoever wants to change its place waits for the transaction, so this must not wait for that
+    let there = |ns: &str| session.as_ref().is_some_and(|(k, n)| srv.db.sessions.passed(k, *n, &m.shard.slot(ns)));
+    let mut passes = vec![];
+    for n in [cx.db, &ns].into_iter().skip(dv.is_none() as usize) {
+        if !there(n) {
+            passes.extend(m.shard.pass(srv, n, writes)?);
+        }
+    }
+    let least = if primary { 0 } else { state::one(&srv.db, SEEN, if dv.is_some() { cx.db } else { &ns })?.map_or(0, |d| opt_int(&d, "v", 0)) };
+    // looked at first: when a mark goes, what was known of the chunks goes before that
+    let slot = m.shard.slot(&ns);
+    let came = slot.came.load(Acquire);
+    let mixed = m.shard.mixed(srv, &ns)?;
+    let mut asked = false;
+    let route = loop {
+        let r = m.shard.known(srv, &ns)?;
+        let fits = match (&sv, &dv, &r.table) {
+            (Some(v), _, Some(t)) => get(v.v, b"e").is_some_and(|e| e.v == t.epoch) && opt_int(v.v, "v", -1) == t.version as i64 && (primary || t.version as i64 >= least),
+            (None, Some(v), None) => r.home.as_ref().is_some_and(|h| h.primary == me && get(v.v, b"uuid").is_some_and(|u| u.v == h.uuid) && opt_int(v.v, "lastMod", -1) == h.ver && (primary || h.ver >= least)),
+            _ => false,
+        };
+        if fits {
+            break r;
+        }
+        if asked {
+            let mut extra = vec![];
+            extra.str("ns", &ns);
+            return Err(Err { code: STALE_CONFIG, msg: format!("the routing information for {ns} is out of date"), extra });
+        }
+        m.shard.stale(&ns);
+        asked = true;
+    };
+    ON.set(true);
+    let only = match route.sharded() {
+        Some(_) if mixed || m.shard.mixed(srv, &ns)? => Some(Piece::Own(route.clone(), me.clone(), None)),
+        Some(_) => Some(Piece::Own(route.clone(), me.clone(), Some((slot, came)))),
+        None => None,
+    };
+    MANY.set(false);
+    NOW.set(Now { ns, route: Some(route), me, routed: true, again: get(b, b"txnNumber").is_some(), only, counts: cx.name == "count", passes });
+    Ok(())
+}
+/// The second half of that, once it is known which moment the command reads.
+pub fn entered(cx: &mut Cx) -> Res<()> {
+    crate::storage::oplog::hidden(opt_bool(cx.body, "_quiet", false));
+    if !ON.get() {
+        return Ok(());
+    }
+    if let Some(h) = cx.held.as_mut().filter(|h| h.in_txn()) {
+        h.keep(NOW.with_borrow_mut(|n| std::mem::take(&mut n.passes)));
+    }
+    let Some(v) = &cx.run.view else { return Ok(()) };
+    NOW.with_borrow_mut(|n| {
+        if let Some(Piece::Own(_, _, x)) = &mut n.only
+            && x.as_ref().is_some_and(|(s, _)| v.snap.ts <= s.cleaned.load(Acquire))
+        {
+            *x = None;
+        }
+    });
+    let given = get(opt_doc(cx.body, "readConcern"), b"atClusterTime").is_some();
+    if let Some((r, me)) = NOW.with_borrow(|n| n.route.clone().filter(|r| given && cx.held.is_none() && r.sharded().is_some_and(|t| t.newer(v.snap.ts))).map(|r| (r, n.me.clone()))) {
+        // what has moved since then is still read where it was
+        let r = Arc::new(r.at_time(v.snap.ts)?);
+        NOW.with_borrow_mut(|n| (n.only, n.route) = (Some(Piece::Own(r.clone(), me, None)), Some(r)));
+        return Ok(());
+    }
+    let came = NOW.with_borrow(|n| n.route.as_ref().map_or(0, |r| r.since(&n.me)));
+    let began = get(cx.body, b"_began").filter(|t| t.t == TS).map_or(u64::MAX, |t| rd64(t.v));
+    if came > began {
+        let show = |t: u64| format!("Timestamp({}, {})", t >> 32, t as u32);
+        let ns = NOW.with_borrow(|n| n.ns.clone());
+        return err(MIGRATION_CONFLICT, format!("Collection {ns} has undergone a catalog change operation at time {} and no longer satisfies the requirements for the current transaction which requires {}. Transaction will be aborted.", show(came), show(began)));
+    }
+    if came > v.snap.ts && (cx.held.is_some() || given) {
+        return err(SNAPSHOT_UNAVAILABLE, "Unable to read from a snapshot due to pending collection catalog changes: some of the data came to this shard after that time");
+    }
+    Ok(())
+}

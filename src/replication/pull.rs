@@ -1,5 +1,4 @@
 //! How a member gets the records it lacks from another: it picks one to copy from, asks it again and again, and makes the changes.
-pub use super::serve::{common, copy, only_news, pull};
 use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::commands::cmd::Server;

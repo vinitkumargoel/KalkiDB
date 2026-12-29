@@ -46,6 +46,70 @@ In this order:
 `cargo test` reads the source and fails when a module uses a higher layer. The uses that were there when the folders were made stand in
 `src/layers/exceptions.txt`. That list only gets shorter: the test also fails when a line in it is not needed any more.
 
+## How a query is read
+
+`engine/plan` decides how to reach the documents, and `engine/exec` reads them.
+
+| Step | Where |
+| --- | --- |
+| What the filter says of each field | `plan/conditions.rs`, `plan/bounds.rs` |
+| The ways in which one index can serve, with the ranges of its keys to read | `plan/candidate.rs`; `plan/wild.rs`, `plan/geo.rs` and `plan/hop.rs` for the special ones |
+| Which of them costs least | `plan/choose.rs` goes through the steps; `plan/size.rs` counts keys, `plan/compare.rs` compares, `plan/either.rs` tries an `$or` by its branches |
+| An open query, which holds no lock between batches | `exec/cursor.rs`; what a sort has left to it is its `Order` |
+| Reading on from where the last batch ended | `exec/scan.rs`, with a function for each `Access`: `scan/index.rs`, `scan/collection.rs`, `scan/columns.rs`, `scan/snapshot.rs` |
+| Sorting | `exec/sort.rs` finds a way that spares reading, `exec/sorter.rs` keeps the keys |
+| Finding what to change, and changing it under the write lock | `exec/writes.rs` |
+
+`Run` in `exec/run.rs` goes along with a command from start to end. Each of its parts has one owner: `limits` is set where the command begins, `count` by
+whoever reads, `writes` by whoever writes, `planned` by the planner, and `columns` by `storage/cols.rs`. A new field goes into the part of whoever
+sets it.
+
+An administrator's filters and settings for indexes belong to `commands`. The engine asks for them through the traits in `exec/rules.rs`.
+
+## Commands
+
+What there is to know of a command stands in one row: what runs it, which right it takes, its options, whether it writes, may be sent again or
+belongs in a transaction, what a secondary and a router do with it, and what it counts as. The rows are in lists named `COMMANDS`, each beside the
+functions that run them; `src/commands/table.rs` has the type and says what each word in a row means.
+
+- A command is looked up once, when it comes in. From then on `cx.command` is its row, and `cx.name` its present name, also when the client used an older
+  one. Whoever wants to know something of a command asks its row (`cx.command.has(WRITES)`), and does not match on names.
+- `commands` can't name what is above it, so the folders `replication`, `backups`, `sharding` and `doors` offer their lists, and the start hands them over with
+  `table::bring`. The library does the same.
+- What a member that is not the primary answers is compared with a list taken from MongoDB, by a unit test in `table.rs`.
+
+A new command is a function and a row.
+
+`src/commands/cmd/` takes a command from its message to the reply, and each step has a file:
+
+1. `wire.rs` takes the message apart and frames the reply.
+2. `dispatch.rs` looks the command up, refuses what no command may do, and calls the steps below in turn. A command that would hold up others leaves here
+   for the pool, and starts again there.
+3. `access.rs` checks the rights. `admit.rs` checks the options that all commands share, and picks the version of the data to read: a session's, a
+   majority's or the newest.
+4. The command itself runs: the function in its row.
+5. `reply.rs` adds what is not the command's own answer: the labels of errors, the write concern, the cluster's time. It also says what the reply has to wait
+   for before it may leave.
+6. `count.rs` tells serverStatus, top, the profiler and the list of slow commands.
+
+`Cx` (`context.rs`) is one command on its way through these steps, and `Server` (`instance.rs`) is what it runs on. Their fields are in groups by who changes
+them: `cx.tally` is what the command has read and changed, `cx.write` how its write is getting on, `cx.reply` and `cx.wait` when it may answer; `srv.clients`,
+`srv.ops`, `srv.counters` and `srv.bell` offer methods and keep their locks to themselves.
+
+## Inside `sharding`
+
+`Server.mesh` is what a member of a cluster knows and does; `srv.cluster()` gives it to code that runs nowhere else. It owns the connections to the
+other sets, the newest cluster time, the routes, the transactions, and the state of the balancer. A function that needs the server is given it.
+
+| File | What it does |
+| --- | --- |
+| `mesh` | speaks to the sets of the cluster: which member, how long, what an answer means, the cluster time |
+| `route` | shard keys and where the chunks are |
+| `router` | a router's side: finding the shards (`send`), several cursors as one (`merge`), reads, writes, collections, rights (`permit`), transactions (`across`) |
+| `shard` | a shard's side: whether a command may run here (`place`), waiting while a place changes (`hold`), cleaning up what has moved (`clean`) |
+| `cluster` | the config servers' side: shards, databases, collections, chunks, zones and moves, one change at a time; `balance` decides what moves |
+| `moving`, `prepare` | a shard takes documents from another; a transaction on several shards ends the same way on all |
+
 ## Rules
 
 - **State has an owner:** `Server`, `Db`, the context of a command or that of a query. A library can have several databases open in one process, so what

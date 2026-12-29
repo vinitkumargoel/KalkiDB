@@ -4,6 +4,7 @@ use crate::base::err::*;
 use crate::base::lock::Mutex;
 use crate::base::own::own;
 use crate::commands::cmd::{Cx, Server};
+use crate::commands::table::OnSecondary;
 use crate::replication::again::make_way;
 use crate::replication::config::Config;
 use crate::replication::kept::{Copying, Kept};
@@ -21,10 +22,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Condvar, MutexGuard, OnceLock};
 
 // What the table of commands names (commands/admin.rs).
-pub use super::commands::{abort_catch_up, freeze, is_self, maintenance, note, resize_oplog, rollback_id, sync_from};
-pub use super::handover::{stepdown, stepup};
-pub use super::membership::{get_config, initiate, reconfig};
-pub use super::status::status;
 
 pub struct Repl {
     pub name: String,
@@ -197,79 +194,14 @@ impl Repl {
     }
 }
 
-enum Access {
-    Any,
-    Read,
-    Write,
-}
-fn access(name: &str) -> Access {
-    match name {
-        "insert"
-        | "update"
-        | "delete"
-        | "findAndModify"
-        | "findandmodify"
-        | "bulkWrite"
-        | "create"
-        | "drop"
-        | "dropDatabase"
-        | "createIndexes"
-        | "dropIndexes"
-        | "deleteIndexes"
-        | "collMod"
-        | "renameCollection"
-        | "convertToCapped"
-        | "cloneCollectionAsCapped"
-        | "applyOps"
-        | "commitTransaction"
-        | "abortTransaction"
-        | "setDefaultRWConcern"
-        | "setFeatureCompatibilityVersion"
-        | "createUser"
-        | "updateUser"
-        | "dropUser"
-        | "dropAllUsersFromDatabase"
-        | "grantRolesToUser"
-        | "revokeRolesFromUser"
-        | "createRole"
-        | "updateRole"
-        | "dropRole"
-        | "dropAllRolesFromDatabase"
-        | "grantPrivilegesToRole"
-        | "revokePrivilegesFromRole"
-        | "grantRolesToRole"
-        | "revokeRolesFromRole" => Access::Write,
-        "find"
-        | "aggregate"
-        | "count"
-        | "distinct"
-        | "mapReduce"
-        | "listCollections"
-        | "listIndexes"
-        | "listDatabases"
-        | "collStats"
-        | "collstats"
-        | "dbStats"
-        | "dbstats"
-        | "dataSize"
-        | "explain"
-        | "usersInfo"
-        | "rolesInfo"
-        | "validate"
-        | "dbHash"
-        | "dbhash"
-        | "planCacheListFilters" => Access::Read,
-        _ => Access::Any,
-    }
-}
 /// May this command run on this member, in the state it is in?
 pub fn readable(cx: &Cx) -> Res<()> {
     let Some(r) = &cx.srv.repl else { return Ok(()) };
-    let a = access(cx.name);
-    if matches!(a, Access::Any) || cx.db == "local" || cx.srv.db.log.can_write() {
+    let a = cx.command.on_secondary;
+    if a == OnSecondary::Runs || cx.db == "local" || cx.srv.db.log.can_write() {
         return Ok(());
     }
-    if matches!(a, Access::Write) {
+    if a == OnSecondary::Refuses {
         return err(NOT_PRIMARY, "not primary");
     }
     let mode = opt_str(opt_doc(cx.body, "$readPreference"), "mode");

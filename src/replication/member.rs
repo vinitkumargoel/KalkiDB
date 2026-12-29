@@ -1,8 +1,5 @@
 //! What the members of a replica set tell each other: that they are alive, how far each has got, and whom they vote for.
 //! Elections are those of Raft, with MongoDB's additions: dry runs, priorities, and a new primary that catches up first.
-pub use super::election::request_votes;
-pub use super::heartbeat::heartbeat;
-pub use super::progress::update_position;
 use crate::base::err::*;
 use crate::commands::session::Concern;
 use crate::replication::role::Role;

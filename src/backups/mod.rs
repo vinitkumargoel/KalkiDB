@@ -5,8 +5,10 @@
 //!   written by one member of a replica set at a time (`writer`). `archive` says what is there, and `vault` how it is written.
 //!
 //! `kalkidb backup` looks at an archive (`tool`, `common`). `kalkidb restore` makes a data directory out of either (`restore`).
+use crate::commands::table::{ADMIN, Command, Need, row};
+
 mod archive;
-pub mod backup;
+mod backup;
 mod changes;
 mod cluster;
 #[cfg(not(feature = "embed"))]
@@ -24,3 +26,6 @@ mod snapshot;
 pub mod tool;
 pub mod vault;
 mod writer;
+
+/// The commands of this folder.
+pub const COMMANDS: &[Command] = &[row("createBackup", backup::create, Need::Cluster("fsync")).pooled().options(&["backupDir"]).with(ADMIN)];
