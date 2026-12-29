@@ -101,6 +101,10 @@ fn flag(k: &str, v: &str) -> Result<bool, String> {
         _ => Err(format!("{k} in the address has to be true or false")),
     }
 }
+/// A part of an address with its %25 and the like read.
+fn unescaped(s: &str, what: &str) -> Result<String, String> {
+    plain(s).ok_or(format!("the {what} in the address is not escaped properly: a % is written as %25"))
+}
 impl Options {
     /// Takes the options about the connection out of `args` and leaves the others there, in their order. An address that starts with
     /// mongodb:// is one of them wherever it stands; other forms have to be handed to `address`.
@@ -178,21 +182,7 @@ impl Options {
             return Err("addresses with mongodb+srv:// can't be used yet: they need a look into the DNS. Use mongodb:// with the names of the servers".into());
         }
         let Some(rest) = a.strip_prefix("mongodb://") else {
-            let (host, db) = match a.split_once('/') {
-                Some((h, d)) => (h, d),
-                None if a.contains([':', '.']) => (a, ""),
-                None => ("", a),
-            };
-            if !host.is_empty() {
-                if self.placed {
-                    return Err("two addresses are given".into());
-                }
-                (self.hosts, self.placed) = (vec![host.into()], true);
-            }
-            if !db.is_empty() {
-                self.db = Some(db.into());
-            }
-            return Ok(());
+            return self.short_address(a);
         };
         if self.placed {
             return Err("two addresses are given".into());
@@ -201,11 +191,10 @@ impl Options {
         // a password that is not escaped can hold an @
         let (who, rest) = rest.rsplit_once('@').map_or((None, rest), |(w, r)| (Some(w), r));
         let (hosts, db) = rest.split_once('/').unwrap_or((rest, ""));
-        let text = |s: &str, what: &str| plain(s).ok_or(format!("the {what} in the address is not escaped properly: a % is written as %25"));
         if let Some(w) = who {
             let (u, p) = w.split_once(':').map_or((w, None), |(u, p)| (u, Some(p)));
-            self.user = Some(text(u, "user name")?).filter(|u| !u.is_empty());
-            self.password = p.map(|p| text(p, "password")).transpose()?.filter(|p| !p.is_empty());
+            self.user = Some(unescaped(u, "user name")?).filter(|u| !u.is_empty());
+            self.password = p.map(|p| unescaped(p, "password")).transpose()?.filter(|p| !p.is_empty());
         }
         if hosts.is_empty() || hosts.split(',').any(str::is_empty) {
             return Err("the address names no host".into());
@@ -214,11 +203,38 @@ impl Options {
             return Err("sockets in the file system can't be used: give a host and a port".into());
         }
         (self.hosts, self.placed) = (hosts.split(',').map(String::from).collect(), true);
-        self.db = Some(text(db, "database")?).filter(|d| !d.is_empty());
+        self.db = Some(unescaped(db, "database")?).filter(|d| !d.is_empty());
+        self.address_options(opts)?;
+        if self.source.is_none() {
+            // as MongoDB's drivers read it
+            self.source = self.db.clone();
+        }
+        Ok(())
+    }
+    /// An address without mongodb://.
+    fn short_address(&mut self, a: &str) -> Result<(), String> {
+        let (host, db) = match a.split_once('/') {
+            Some((h, d)) => (h, d),
+            None if a.contains([':', '.']) => (a, ""),
+            None => ("", a),
+        };
+        if !host.is_empty() {
+            if self.placed {
+                return Err("two addresses are given".into());
+            }
+            (self.hosts, self.placed) = (vec![host.into()], true);
+        }
+        if !db.is_empty() {
+            self.db = Some(db.into());
+        }
+        Ok(())
+    }
+    /// What follows the ? of an address.
+    fn address_options(&mut self, opts: &str) -> Result<(), String> {
         let mut concern: Vec<(String, V<'static>)> = vec![];
         for kv in opts.split('&').filter(|x| !x.is_empty()) {
             let (k, v) = kv.split_once('=').ok_or(format!("{kv} in the address has no value"))?;
-            let v = text(v, k)?;
+            let v = unescaped(v, k)?;
             let ms = || v.parse().ok().filter(|n| *n > 0).map(Duration::from_millis).ok_or(format!("{k} in the address has to be a number"));
             // upper and lower case are the same here
             match &k.to_ascii_lowercase()[..] {
@@ -266,10 +282,6 @@ impl Options {
                 | "timeoutms" => {}
                 _ => return Err(format!("{k} in the address is not an option that is known")),
             }
-        }
-        if self.source.is_none() {
-            // as MongoDB's drivers read it
-            self.source = self.db.clone();
         }
         if !concern.is_empty() {
             self.concern = Some(doc(|o| concern.iter().for_each(|(k, v)| o.raw(v.t, k.as_bytes(), &v.b))));

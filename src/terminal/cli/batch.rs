@@ -32,85 +32,14 @@ pub(super) fn batch(a: &Asked, w: &mut Wire) -> Done<Option<Fail>> {
     let whole = a.has("--transaction");
     let lsid = whole.then(|| doc(|o| o.bin("id", 4, &new_uuid())));
     let mut tries = 0;
-    let (done, at, bad) = loop {
+    let (done, bad) = loop {
         tries += 1;
-        let (mut done, mut bad) = (vec![], None);
-        let begun = |o: &mut Vec<u8>, first: bool| {
-            if let Some(s) = &lsid {
-                o.doc("lsid", s);
-                o.i64("txnNumber", tries as i64);
-                o.bool("autocommit", false);
-                if first {
-                    o.bool("startTransaction", true);
-                }
-            }
-        };
-        let mut at = 0;
-        for (i, (db, body)) in all.iter().enumerate() {
-            at = i;
-            let r = w.call(
-                db,
-                &doc(|o| {
-                    iter(body).for_each(|e| o.el(&e));
-                    begun(o, i == 0);
-                }),
-            );
-            match r {
-                Ok(d) => {
-                    let f = wrong(&d);
-                    done.push(d);
-                    if f.is_some() {
-                        // later errors don't hide the first
-                        bad = bad.or(f);
-                        if whole || !a.has("--unordered") {
-                            break;
-                        }
-                    }
-                }
-                Err(f) => {
-                    done.push(if f.reply.is_empty() {
-                        doc(|o| {
-                            o.i32("ok", 0);
-                            o.str("errmsg", &f.msg)
-                        })
-                    } else {
-                        f.reply.clone()
-                    });
-                    let lost = f.exit != REFUSED;
-                    bad = bad.or(Some(f));
-                    if lost || whole || !a.has("--unordered") {
-                        break;
-                    }
-                }
-            }
-        }
-        if whole && !all.is_empty() {
-            let end = |name: &str| {
-                doc(|o| {
-                    o.i32(name, 1);
-                    begun(o, false);
-                })
-            };
-            match bad {
-                Some(_) => drop(w.call("admin", &end("abortTransaction"))),
-                None => {
-                    // a commit may be sent again: it happens once
-                    let mut r = w.call("admin", &end("commitTransaction"));
-                    if r.as_ref().is_err_and(|f| f.labelled("UnknownTransactionCommitResult")) {
-                        r = w.call("admin", &end("commitTransaction"));
-                    }
-                    bad = match r {
-                        Ok(d) => wrong(&d),
-                        Err(f) => Some(f),
-                    };
-                }
-            }
-        }
+        let (done, bad) = one_try(w, &all, &Mode { txn: lsid.as_deref().map(|s| (s, tries)), unordered: a.has("--unordered") });
         if whole && tries < TRIES && bad.as_ref().is_some_and(|f| f.labelled("TransientTransactionError")) {
             std::thread::sleep(Duration::from_millis(20 << tries));
             continue;
         }
-        break (done, at, bad);
+        break (done, bad);
     };
     show(&doc(|o| {
         o.i32("ok", bad.is_none() as i32);
@@ -118,11 +47,95 @@ pub(super) fn batch(a: &Asked, w: &mut Wire) -> Done<Option<Fail>> {
             o.bool("committed", bad.is_none());
         }
         if bad.is_some() {
-            o.int("stoppedAt", at as i64);
+            o.int("stoppedAt", done.len().saturating_sub(1) as i64);
         }
         list(o, "results", done.into_iter());
     }))?;
     Ok(bad)
+}
+/// How the commands of a batch are sent.
+struct Mode<'a> {
+    /// The session and the number of the transaction that holds them all.
+    txn: Option<(&'a [u8], usize)>,
+    /// Later commands are sent although one failed.
+    unordered: bool,
+}
+impl Mode<'_> {
+    /// Adds what makes a command part of the transaction.
+    fn mark(&self, o: &mut Vec<u8>, first: bool) {
+        let Some((session, number)) = self.txn else { return };
+        o.doc("lsid", session);
+        o.i64("txnNumber", number as i64);
+        o.bool("autocommit", false);
+        if first {
+            o.bool("startTransaction", true);
+        }
+    }
+}
+/// Sends the commands once: the replies up to where it stopped, and the first thing that went wrong.
+fn one_try(w: &mut Wire, all: &[(String, Vec<u8>)], mode: &Mode) -> (Vec<Vec<u8>>, Option<Fail>) {
+    let (mut done, mut bad) = (vec![], None);
+    let go_on = mode.unordered && mode.txn.is_none();
+    for (i, (db, body)) in all.iter().enumerate() {
+        let r = w.call(
+            db,
+            &doc(|o| {
+                iter(body).for_each(|e| o.el(&e));
+                mode.mark(o, i == 0);
+            }),
+        );
+        let (reply, failed, lost) = match r {
+            Ok(d) => {
+                let f = wrong(&d);
+                (d, f, false)
+            }
+            Err(f) if f.reply.is_empty() => {
+                let reply = doc(|o| {
+                    o.i32("ok", 0);
+                    o.str("errmsg", &f.msg)
+                });
+                let lost = f.exit != REFUSED;
+                (reply, Some(f), lost)
+            }
+            Err(f) => {
+                let lost = f.exit != REFUSED;
+                (f.reply.clone(), Some(f), lost)
+            }
+        };
+        done.push(reply);
+        let stop = lost || failed.is_some() && !go_on;
+        // later errors don't hide the first
+        bad = bad.or(failed);
+        if stop {
+            break;
+        }
+    }
+    if mode.txn.is_some() && !all.is_empty() {
+        bad = end(w, mode, bad);
+    }
+    (done, bad)
+}
+/// Commits the transaction, or gives it up when something went wrong.
+fn end(w: &mut Wire, mode: &Mode, bad: Option<Fail>) -> Option<Fail> {
+    let command = |name: &str| {
+        doc(|o| {
+            o.i32(name, 1);
+            mode.mark(o, false);
+        })
+    };
+    if bad.is_some() {
+        drop(w.call("admin", &command("abortTransaction")));
+        return bad;
+    }
+    // a commit may be sent again: it happens once
+    let mut r = w.call("admin", &command("commitTransaction"));
+    if r.as_ref().is_err_and(|f| f.labelled("UnknownTransactionCommitResult")) {
+        r = w.call("admin", &command("commitTransaction"));
+    }
+    match r {
+        Ok(d) => wrong(&d),
+        Err(f) => Some(f),
+    }
 }
 impl Fail {
     fn labelled(&self, label: &str) -> bool {
