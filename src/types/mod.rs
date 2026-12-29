@@ -1,5 +1,7 @@
 pub mod bson;
+pub mod build;
 pub mod collation;
+pub mod convert;
 pub mod convert_bin;
 pub mod date;
 pub mod date_format;
@@ -7,6 +9,8 @@ pub mod date_grammar;
 pub mod date_text;
 pub mod dec;
 pub mod dec_math;
+pub mod ejson;
+pub mod find;
 pub mod hyperbolic;
 pub mod json_text;
 pub mod num;

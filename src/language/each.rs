@@ -1,6 +1,6 @@
 //! Operators that evaluate an expression for each item of an array: $map, $filter and $reduce; and those that put the
 //! items in order: $sortArray, $top, $topN, $bottom and $bottomN.
-use crate::language::acc::show;
+use crate::types::show::computed;
 use crate::language::arrays::small;
 use crate::types::bson::*;
 use crate::base::err::*;
@@ -96,8 +96,8 @@ fn filter<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
         let l = l.eval(c)?;
         max = match small(&l.el()) {
             _ if l.is_nullish() => max,
-            None => return err(327391, format!("$filter: limit must be represented as a 32-bit integral value: {}", show(&l.el()))),
-            Some(n) if n <= 0 => return err(327392, format!("$filter: limit must be greater than 0: {}", show(&l.el()))),
+            None => return err(327391, format!("$filter: limit must be represented as a 32-bit integral value: {}", computed(&l.el()))),
+            Some(n) if n <= 0 => return err(327392, format!("$filter: limit must be greater than 0: {}", computed(&l.el()))),
             Some(n) => n as usize,
         };
     }
@@ -141,7 +141,7 @@ fn reduce<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
         return Ok(V::null());
     }
     if v.t != ARRAY {
-        return err(40080, format!("$reduce requires that 'input' be an array, found: {}", show(&v.el())));
+        return err(40080, format!("$reduce requires that 'input' be an array, found: {}", computed(&v.el())));
     }
     let mut acc = f.args[1].eval(c)?.owned();
     let places = Places::default();

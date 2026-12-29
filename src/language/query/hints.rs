@@ -180,7 +180,7 @@ mod tests {
     #[test]
     fn an_expression_gives_few_and_sure_conditions() {
         let of = |s: &str| {
-            let d = crate::language::ejson::read_document(s.as_bytes()).unwrap();
+            let d = crate::types::ejson::read_document(s.as_bytes()).unwrap();
             hinted(&expr::parse(&El { t: DOC, key: b"", v: &d }).unwrap()).1
         };
         let p = |f: &str, v: &str| format!(r#"{{"$and":[{{"$eq":["${f}",{{"$literal":{v}}}]}},{{"$ne":["${f}","$$REMOVE"]}}]}}"#);

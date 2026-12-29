@@ -2,7 +2,7 @@
 use super::{ask_password, edit, put_text, show};
 use crate::types::bson::*;
 use crate::terminal::client::{Client, Options};
-use crate::language::ejson;
+use crate::types::ejson;
 use crate::base::err::*;
 use crate::scripts::js::{self, BAD, to_bson};
 use crate::scripts::js_lib::{self, Class, Spec, f};

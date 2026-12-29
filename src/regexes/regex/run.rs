@@ -666,7 +666,7 @@ impl Regex {
                 }
             }
             if let Some(l) = &self.lead {
-                let n = string::find(&b[i..], l.as_bytes()).unwrap_or(b.len() - i);
+                let n = find(&b[i..], l.as_bytes()).unwrap_or(b.len() - i);
                 m.steps += 1 + n / 64;
                 i += n;
                 if i == b.len() {

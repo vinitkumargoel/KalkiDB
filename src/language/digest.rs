@@ -1,5 +1,5 @@
 //! Operators that hash: $hash and $hexHash, and $toHashedIndexKey, the hash that MongoDB's hashed indexes hold.
-use crate::language::acc::show;
+use crate::types::show::computed;
 use crate::types::bson::*;
 use crate::types::dec::{Dec, Round};
 use crate::base::err::*;
@@ -36,11 +36,11 @@ fn hash<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<Option<([u8; 32], usize)>> {
     let data = match v.t {
         STR => e.str_bytes(),
         BIN => &e.v[5..],
-        t => return err(10754000, format!("$hash requires that 'input' be a valid UTF-8 string or binData, found: {} with value {}", type_name(t), show(&e))),
+        t => return err(10754000, format!("$hash requires that 'input' be a valid UTF-8 string or binData, found: {} with value {}", type_name(t), computed(&e))),
     };
     let how = f.args[1].eval(c)?;
     if how.t != STR {
-        return err(10754001, format!("$hash requires that 'algorithm' be a string, found: {} with value {}", type_name(how.t), show(&how.el())));
+        return err(10754001, format!("$hash requires that 'algorithm' be a string, found: {} with value {}", type_name(how.t), computed(&how.el())));
     }
     work::spend(data.len() / 4)?;
     let mut o = [0; 32];

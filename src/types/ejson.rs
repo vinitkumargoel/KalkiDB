@@ -1,63 +1,16 @@
-//! $serializeEJSON and $deserializeEJSON: values as extended JSON, where {$oid: ".."} stands for an ObjectId, and back.
+//! Values as extended JSON, where {$oid: ".."} stands for an ObjectId, and back.
 use crate::base::base64::read_base64;
 use crate::base::base64::put_base64;
-use crate::language::acc::show;
 use crate::types::bson::*;
-use crate::language::convert::{failed, read_dec, read_f64};
+use crate::types::convert::{failed, read_dec, read_f64};
 use crate::types::convert_bin::{UUID, put_hex, put_uuid, read_uuid, unhex};
 use crate::types::date::{DAY, days};
 use crate::types::date_format::iso;
 use crate::types::dec::Dec;
 use crate::base::err::*;
-use crate::language::expr::{Ctx, Ex};
-use crate::language::ops::{Call, Op, Wrong, fault, named};
 use crate::types::show::{dec_string, fmt_f64};
 use crate::base::work;
 
-pub const OPS: &[Op] = &[
-    // these are never worked out in advance
-    Op::lazy("$serializeEJSON", |o, e| read(o, e, &["input", "|", "relaxed", "onError"]), serialize),
-    Op::lazy("$deserializeEJSON", |o, e| read(o, e, &["input", "|", "onError"]), deserialize),
-];
-fn read(op: &'static Op, e: &El, names: &[&'static str]) -> Res<Ex> {
-    Ok(Ex::Call(Box::new(named(op, e, names, wrong)?)))
-}
-pub fn wrong(op: &'static str, w: Wrong) -> Err {
-    fault(
-        PARSE,
-        match w {
-            Wrong::Shape(e) => format!("{op} expects an object of named arguments but found: {}", type_name(e.t)),
-            Wrong::Unknown(k) => format!("{op} found an unknown argument: {k}"),
-            Wrong::Missing(k) => format!("Missing '{k}' parameter to {op}"),
-        },
-    )
-}
-fn serialize<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
-    let v = f.args[0].eval(c)?;
-    let relaxed = if f.has(1) { f.args[1].eval(c)? } else { V::bool(true) };
-    if relaxed.t != BOOL {
-        return bad(format!("Unexpected value for relaxed: {}", show(&relaxed.el())));
-    }
-    finish(f, c, 2, v, |e, o| put(e, relaxed.el().truthy(), o))
-}
-fn deserialize<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
-    finish(f, c, 1, f.args[0].eval(c)?, take)
-}
-/// What `change` writes for the value, or the argument at `on_error` if it has no other form.
-fn finish<'a>(f: &'a Call, c: &Ctx<'a>, on_error: usize, v: V<'a>, change: impl FnOnce(&El, &mut Vec<u8>) -> Res<()>) -> Res<V<'a>> {
-    if v.is_nullish() {
-        return Ok(V::null());
-    }
-    let mut o = Vec::with_capacity(v.b.len() + 64);
-    match change(&v.el(), &mut o) {
-        Err(e) if e.code == CONVERSION_FAILURE && f.has(on_error) => return f.args[on_error].eval(c),
-        r => r?,
-    }
-    // its type and an empty name stand before the value
-    let t = o[0];
-    o.drain(..2);
-    Ok(V::own(t, o))
-}
 /// A document from its text, for applications that have no BSON at hand.
 pub fn read_document(text: &[u8]) -> Res<Vec<u8>> {
     work::begin(false, None, vec![]);
@@ -70,26 +23,22 @@ pub fn read_document(text: &[u8]) -> Res<Vec<u8>> {
 /// The same for what a program sent over HTTP. It is less strict where languages write things in ways that MongoDB doesn't take, and refuses what
 /// becomes too large before it is.
 pub fn read_sent(text: &[u8]) -> Res<Vec<u8>> {
-    struct Strict;
-    impl Drop for Strict {
-        fn drop(&mut self) {
-            LOOSE.set(false);
-        }
-    }
     work::begin(false, None, vec![]);
     if text.contains(&0) {
         return failed("a NUL is no part of JSON");
     }
     let plain = crate::types::json_text::read_most(text, DOC, crate::types::bson::MAX_MSG)?;
-    let _strict = Strict;
-    LOOSE.set(true);
     let mut o = Vec::with_capacity(plain.b.len());
-    take(&plain.el(), &mut o)?;
+    read_value(&plain.el(), Rules::Loose, &mut o)?;
     o.drain(..2);
     Ok(o)
 }
-thread_local! {
-    static LOOSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+/// How closely the text has to keep to what MongoDB takes.
+#[derive(Clone, Copy, PartialEq)]
+enum Rules {
+    Strict,
+    /// Also takes what languages write in other ways, see `read_sent`.
+    Loose,
 }
 /// A document as relaxed extended JSON.
 pub fn write_document(d: &[u8], o: &mut Vec<u8>) -> Res<()> {
@@ -162,13 +111,13 @@ fn write_text(d: &[u8], exact: bool, o: &mut Vec<u8>) -> Res<()> {
             // 5.0 is no 5
             DOUBLE if exact => {
                 let at = o.len();
-                crate::language::convert::put_text(e, o)?;
+                crate::types::convert::put_text(e, o)?;
                 if o[at..].iter().all(|c| c.is_ascii_digit() || *c == b'-') {
                     o.extend_from_slice(b".0");
                 }
                 return Ok(());
             }
-            _ => return crate::language::convert::put_text(e, o),
+            _ => return crate::types::convert::put_text(e, o),
         };
         o.push(a);
         for (i, x) in iter(e.v).enumerate() {
@@ -209,7 +158,7 @@ fn within(o: &[u8]) -> Res<()> {
 const LAST_TEXT: i64 = 32_535_215_999_000;
 
 /// Writes a value with its name.
-fn put(e: &El, relaxed: bool, o: &mut Vec<u8>) -> Res<()> {
+pub fn put(e: &El, relaxed: bool, o: &mut Vec<u8>) -> Res<()> {
     within(o)?;
     let one = |name: &str, text: &str, o: &mut Vec<u8>| {
         let at = o.begin_el(DOC, e.key);
@@ -325,39 +274,42 @@ const NAMES: &[&str] = &[
 ];
 /// Writes the value that extended JSON stands for, with its name.
 pub fn take(e: &El, o: &mut Vec<u8>) -> Res<()> {
+    read_value(e, Rules::Strict, o)
+}
+fn read_value(e: &El, rules: Rules, o: &mut Vec<u8>) -> Res<()> {
     within(o)?;
     match e.t {
         NULL | BOOL | I32 | I64 | DOUBLE | STR => o.el(e),
-        ARRAY => list(e, o)?,
+        ARRAY => list(e, rules, o)?,
         DOC => match iter(e.v).next() {
             Some(first) if first.key.starts_with(b"$") => {
                 let (v, name, max) = match (first.key, iter(e.v).nth(1)) {
-                    (b"$code", Some(scope)) if scope.key == b"$scope" => (Some(code_with_scope(&first, &scope)?), "$code", 2),
-                    (b"$scope", Some(code)) if code.key == b"$code" => (Some(code_with_scope(&code, &first)?), "$code", 2),
+                    (b"$code", Some(scope)) if scope.key == b"$scope" => (Some(code_with_scope(&first, &scope, rules)?), "$code", 2),
+                    (b"$scope", Some(code)) if code.key == b"$code" => (Some(code_with_scope(&code, &first, rules)?), "$code", 2),
                     (b"$code", None) => (Some(V::new(CODE, must("$code", &first, STR)?.v)), "$code", 1),
-                    _ => (single(&first)?, std::str::from_utf8(first.key).unwrap_or(""), 1),
+                    _ => (single(&first, rules)?, std::str::from_utf8(first.key).unwrap_or(""), 1),
                 };
-                let Some(v) = v else { return list(e, o) };
+                let Some(v) = v else { return list(e, rules, o) };
                 if iter(e.v).nth(max).is_some() {
                     return failed(format!("{name} object contains additional fields"));
                 }
                 o.raw(v.t, e.key, &v.b);
             }
-            _ => list(e, o)?,
+            _ => list(e, rules, o)?,
         },
         t => return failed(format!("Extended JSON cannot contain BSON-only types: {} is not available in JSON", type_name(t))),
     }
     Ok(())
 }
-fn list(e: &El, o: &mut Vec<u8>) -> Res<()> {
+fn list(e: &El, rules: Rules, o: &mut Vec<u8>) -> Res<()> {
     let at = o.begin_el(e.t, e.key);
     // a reference to another document: {$ref, $id, $db}
-    let link = LOOSE.get() && iter(e.v).next().is_some_and(|x| x.key == b"$ref");
+    let link = rules == Rules::Loose && iter(e.v).next().is_some_and(|x| x.key == b"$ref");
     for x in iter(e.v) {
         if e.t == DOC && !(link && matches!(x.key, b"$ref" | b"$id")) && x.key.starts_with(b"$") && NAMES.iter().any(|n| n.as_bytes() == x.key) {
             return failed(format!("{} must be the first field in the object", String::from_utf8_lossy(x.key)));
         }
-        take(&x, o)?;
+        read_value(&x, rules, o)?;
     }
     o.end(at);
     Ok(())
@@ -384,10 +336,10 @@ fn pair<'a>(name: &str, e: &El<'a>, fields: [&str; 2], ok: fn(u8) -> bool, types
 fn no_more(name: &str, e: &El, fields: [&str; 2]) -> Res<()> {
     if iter(e.v).nth(2).is_none() { Ok(()) } else { failed(format!("{name} object contains additional fields, expected {} and {} only", fields[0], fields[1])) }
 }
-fn code_with_scope(code: &El, scope: &El) -> Res<V<'static>> {
+fn code_with_scope(code: &El, scope: &El, rules: Rules) -> Res<V<'static>> {
     let code = must("$code", code, STR)?;
     let mut s = Vec::new();
-    take(scope, &mut s)?;
+    read_value(scope, rules, &mut s)?;
     if s[0] != DOC {
         return failed("$scope value must be of type object");
     }
@@ -399,7 +351,7 @@ fn code_with_scope(code: &El, scope: &El) -> Res<V<'static>> {
     Ok(V::own(CODEWS, o))
 }
 /// The value that an object with this field as its first stands for, if it is one of those.
-fn single(e: &El) -> Res<Option<V<'static>>> {
+fn single(e: &El, rules: Rules) -> Res<Option<V<'static>>> {
     let name = std::str::from_utf8(e.key).unwrap_or("");
     let text = || must_text(name, e);
     let need = |what: &str| failed(format!("{name} {what}"));
@@ -461,17 +413,17 @@ fn single(e: &El) -> Res<Option<V<'static>>> {
             V::own(DBPTR, o)
         }
         "$date" => match e.t {
-            STR if LOOSE.get() => match loose_date(e.str_bytes()) {
+            STR if rules == Rules::Loose => match loose_date(e.str_bytes()) {
                 Some(ms) => V::date(ms),
                 None => return need("must be a valid ISO-8601 string"),
             },
-            I32 | I64 | DOUBLE if LOOSE.get() && e.as_f64().fract() == 0.0 && (e.t != DOUBLE || e.as_f64().abs() < 9.2e18) => V::date(e.as_i64().unwrap_or(0)),
+            I32 | I64 | DOUBLE if rules == Rules::Loose && e.as_f64().fract() == 0.0 && (e.t != DOUBLE || e.as_f64().abs() < 9.2e18) => V::date(e.as_i64().unwrap_or(0)),
             STR => match date(e.str_bytes()) {
                 Some(ms) => V::date(ms),
                 None => return need("must be a valid ISO-8601 string"),
             },
             DOC => match iter(e.v).next().filter(|x| x.key == b"$numberLong" && x.t == STR && iter(e.v).nth(1).is_none()) {
-                Some(x) => V { t: DATE, b: single(&x)?.unwrap_or(V::i64(0)).b },
+                Some(x) => V { t: DATE, b: single(&x, rules)?.unwrap_or(V::i64(0)).b },
                 None => return need("must be a 64-bit signed integer as a string"),
             },
             _ => return need("value must be of type object or string"),

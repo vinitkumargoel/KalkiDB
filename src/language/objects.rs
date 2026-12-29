@@ -1,5 +1,5 @@
 //! Operators on documents: $mergeObjects, $arrayToObject, $objectToArray, $getField, $setField and $unsetField.
-use crate::language::acc::show;
+use crate::types::show::computed;
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::language::expr::{Ctx, Ex, parse};
@@ -58,7 +58,7 @@ fn merge<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
         if x.t == DOC || x.is_nullish() {
             return Ok(());
         }
-        err(40400, format!("$mergeObjects requires object inputs, but input {} is of type {}", show(x), type_name(x.t)))
+        err(40400, format!("$mergeObjects requires object inputs, but input {} is of type {}", computed(x), type_name(x.t)))
     }
     let one = f.args.len() == 1;
     let mut all = Vec::with_capacity(f.args.len());
@@ -129,7 +129,7 @@ fn entry<'x>(x: &El<'x>) -> Res<(&'x [u8], El<'x>)> {
         return err(40392, format!("$arrayToObject requires an object keys of 'k' and 'v'. Found incorrect number of keys:{n}"));
     }
     let Some((k, v)) = get(x.v, b"k").zip(get(x.v, b"v")) else {
-        return err(40393, format!("$arrayToObject requires an object with keys 'k' and 'v'. Missing either or both keys from: {}", show(x)));
+        return err(40393, format!("$arrayToObject requires an object with keys 'k' and 'v'. Missing either or both keys from: {}", computed(x)));
     };
     if k.t != STR {
         return err(40394, format!("$arrayToObject requires an object with keys 'k' and 'v', where the value of 'k' must be of type string. Found type: {}", type_name(k.t)));

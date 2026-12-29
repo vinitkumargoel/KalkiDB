@@ -1,8 +1,10 @@
 //! Operators on text. MongoDB counts bytes in all of them, valid UTF-8 or not, except where a name says code points.
+use crate::types::find::find;
+use crate::types::show::computed;
 use crate::types::show::to_string;
 use crate::types::show::general;
 use crate::base::clock::civil;
-use crate::language::acc::{in_range, show};
+use crate::language::acc::in_range;
 use crate::language::arrays::small;
 use crate::types::bson::*;
 use crate::types::date::Local;
@@ -62,35 +64,6 @@ pub fn add(o: &mut Vec<u8>, s: &[u8], from: usize, to: usize) {
         }
         _ => o.extend_from_slice(&s[from..to]),
     }
-}
-/// Where `s` is first found in `t`. Looks for the byte of `s` that is likely the rarest, which skips most of the text at
-/// once; where that one turns out to be common, the system's search does the rest without ever becoming slow.
-pub fn find(t: &[u8], s: &[u8]) -> Option<usize> {
-    let common = |b: u8| match b {
-        b' ' | b'a' | b'e' | b'i' | b'n' | b'o' | b'r' | b's' | b't' => 3,
-        b'j' | b'k' | b'q' | b'v' | b'w' | b'x' | b'y' | b'z' | b'A'..=b'Z' => 0,
-        b'a'..=b'z' | b'0'..=b'9' | 128.. => 2,
-        _ => 1,
-    };
-    let at = match s.len() {
-        0 => return Some(0),
-        1 => return memchr(s[0], t),
-        n => (0..n.min(16)).min_by_key(|&i| common(s[i]))?,
-    };
-    let (mut i, mut wrong) = (at, 0);
-    while let Some(n) = memchr(s[at], t.get(i..)?) {
-        let begin = i + n - at;
-        if t[begin..].starts_with(s) {
-            return Some(begin);
-        }
-        i += n + 1;
-        wrong += 1;
-        if wrong * 32 > i {
-            let rest = &t[begin + 1..];
-            return crate::base::sys::find_bytes(rest, s).map(|i| begin + 1 + i);
-        }
-    }
-    None
 }
 #[inline]
 fn inner(b: u8) -> bool {
@@ -304,7 +277,7 @@ fn char_range(from: &El, len: &El) -> Res<(usize, usize)> {
         if !e.is_num() {
             return err(code, format!("$substrCP: {what} must be a numeric type (is BSON type {})", type_name(e.t)));
         }
-        small(e).map_or_else(|| err(code + 1, format!("$substrCP: {what} cannot be represented as a 32-bit integral value: {}", show(e))), Ok)
+        small(e).map_or_else(|| err(code + 1, format!("$substrCP: {what} cannot be represented as a 32-bit integral value: {}", computed(e))), Ok)
     };
     let from = whole(from, "starting index", 34450)?;
     let len = whole(len, "length", 34452)?;
@@ -346,7 +319,7 @@ fn place<'a>(f: &'a Call, i: usize, c: &Ctx<'a>, what: &str) -> Res<usize> {
     let (v, op) = (f.args[i].eval(c)?, f.name());
     let e = v.el();
     // the missing space is MongoDB's
-    let Some(n) = small(&e) else { return err(40096, format!("{op}requires an integral {what} index, found a value of type: {}, with value: {}", type_name(e.t), show(&e))) };
+    let Some(n) = small(&e) else { return err(40096, format!("{op}requires an integral {what} index, found a value of type: {}, with value: {}", type_name(e.t), computed(&e))) };
     usize::try_from(n).or_else(|_| err(40097, format!("{op} requires a nonnegative {what} index, found: {n}")))
 }
 fn index_bytes<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
@@ -431,7 +404,7 @@ fn read_trim(op: &'static Op, e: &El) -> Res<Ex> {
     Ok(c.fold())
 }
 fn trim<'a>(f: &'a Call, c: &Ctx<'a>, o: &mut Vec<u8>, left: bool, right: bool) -> Res<bool> {
-    let wrong = |code: i32, what: &str, v: &V| err(code, format!("{} requires {what} to be a string, got {} (of type {}) instead.", f.name(), show(&v.el()), type_name(v.t)));
+    let wrong = |code: i32, what: &str, v: &V| err(code, format!("{} requires {what} to be a string, got {} (of type {}) instead.", f.name(), computed(&v.el()), type_name(v.t)));
     let v = f.args[0].eval(c)?;
     if v.is_nullish() {
         return Ok(false);

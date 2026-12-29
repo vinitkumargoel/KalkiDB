@@ -1,7 +1,7 @@
 //! Sums and deviations with the digits MongoDB gives: doubles are added up with what each addition loses kept aside.
 use crate::types::bson::*;
 use crate::types::dec::{Dec, Round};
-use crate::language::expr::multiply;
+use crate::types::num::multiply;
 use crate::base::pack::{self, Unpack};
 
 const TWO32: i64 = 1 << 32;

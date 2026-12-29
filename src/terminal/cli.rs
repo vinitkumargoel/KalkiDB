@@ -1,7 +1,7 @@
 //! `kalkidb find`, `kalkidb insert` and the others: one operation on a running server from the command line, for AI agents and scripts.
 //! What goes in and comes out is JSON, errors too, and each kind of failure ends with a number of its own. docs/cli.md says how to use them.
 use crate::types::bson::*;
-use crate::language::ejson;
+use crate::types::ejson;
 use crate::base::err::{Err, code_text};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write as _};

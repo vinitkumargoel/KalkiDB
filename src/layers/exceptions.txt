@@ -19,16 +19,6 @@ base::work -> network::net
 base::work -> storage::cols
 base::work -> storage::log
 
-## types
-types::convert_bin -> language::acc
-types::convert_bin -> language::convert
-types::convert_bin -> language::ops
-types::json_text -> language::convert
-types::sum -> language::expr
-
-## regexes
-regexes::regex -> language::string
-
 ## language
 language::acc -> engine::exec
 language::acc_parse -> pipeline::stage

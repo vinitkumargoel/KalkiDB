@@ -1,6 +1,6 @@
 //! JSON as text: written for $toString, and read for $toObject and $toArray.
 use crate::types::bson::*;
-use crate::language::convert::{failed, put_text};
+use crate::types::convert::{failed, put_text};
 use crate::base::err::*;
 use crate::types::show::put_int;
 use crate::base::work;

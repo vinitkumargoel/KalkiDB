@@ -2,7 +2,7 @@
 //! machine whose stack is on the heap. It works on UTF-8 characters, \w and its kin know ASCII only unless the pattern
 //! begins with (*UCP), and a limit on steps stops patterns that would run away.
 use crate::types::bson::memchr;
-use crate::language::string;
+use crate::types::find::find;
 use crate::types::unicode::{self as uni, Points};
 use crate::base::work;
 use std::cell::RefCell;
@@ -386,7 +386,7 @@ impl Regex {
         o.clear();
         let b = s.as_bytes();
         if let Some(l) = &self.literal {
-            let hit = b.get(from..).and_then(|t| string::find(t, l.as_bytes()));
+            let hit = b.get(from..).and_then(|t| find(t, l.as_bytes()));
             work::more(1 + hit.unwrap_or(b.len().saturating_sub(from)) / 32);
             o.extend(hit.map(|i| Some((from + i, from + i + l.len()))));
             return hit.is_some();
@@ -403,7 +403,7 @@ impl Regex {
         if let Some(l) = &self.literal {
             work::more(s.len() / 32);
             // the library's search compares many bytes at once from the start, which wins in short text
-            return if s.len() < 256 { s.contains(&l[..]) } else { string::find(s.as_bytes(), l.as_bytes()).is_some() };
+            return if s.len() < 256 { s.contains(&l[..]) } else { find(s.as_bytes(), l.as_bytes()).is_some() };
         }
         if self.only_prefix {
             return s.starts_with(self.prefix.as_deref().unwrap_or(""));

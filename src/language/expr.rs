@@ -1,11 +1,12 @@
 //! Aggregation expressions: reading and evaluating them. What the operators do is in the files that `ops` lists.
+use crate::types::build::{EMPTY_ARRAY, array, end_text};
 use crate::types::show::json;
 use crate::language::project::USE;
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::language::logic::Rel;
 pub use crate::types::num::{add, multiply, subtract};
-use crate::language::ops::{self, Call, List, Run, array};
+use crate::language::ops::{self, Call, List, Run};
 use crate::types::bson::key_str;
 
 use crate::base::work;
@@ -379,7 +380,7 @@ fn variable(s: &str) -> Res<Ex> {
         "CLUSTER_TIME" if segs.is_empty() && (STORED.get() == Stored::Read || STORED.get() == Stored::Given && CLUSTER.get() > 0) => Ex::ClusterTime,
         "CLUSTER_TIME" if CLUSTER.get() > 0 || STORED.get() == Stored::Read => Ex::Const(resolve_v(V::new(TS, &CLUSTER.get().to_le_bytes()), &segs)),
         "CLUSTER_TIME" => return err(10071200, "system variable $$CLUSTER_TIME is not available in standalone mode"),
-        "USER_ROLES" => Ex::Const(resolve_v(ROLES.with_borrow(|r| r.as_ref().map_or(ops::EMPTY_ARRAY, |r| V::clone(r))), &segs)),
+        "USER_ROLES" => Ex::Const(resolve_v(ROLES.with_borrow(|r| r.as_ref().map_or(EMPTY_ARRAY, |r| V::clone(r))), &segs)),
         "JS_SCOPE" | "IS_MR" => Ex::Meta(if name == "IS_MR" { "$$IS_MR" } else { "$$JS_SCOPE" }),
         "SEARCH_META" => return err(6347902, "Can't access $$SEARCH_META without a $search stage earlier in the pipeline"),
         "DESCEND" | "PRUNE" | "KEEP" if apart => Ex::Const(resolve_v(V::str(&name.to_lowercase()), &segs)),
@@ -702,7 +703,7 @@ impl Ex {
             let head = o.len();
             let at = o.begin_el(STR, key);
             if f.write(w, c, o)? {
-                ops::end_text(at, o);
+                end_text(at, o);
                 return work::room(o.len());
             }
             o.truncate(head);
