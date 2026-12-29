@@ -1,6 +1,6 @@
 //! The replSet commands, and the hand-over of a primary that steps down or stops.
-use crate::types::bson::doc;
 use super::*;
+use crate::types::bson::doc;
 
 // ---- commands ----
 
@@ -23,7 +23,8 @@ impl Repl {
         });
         let mut bad = vec![];
         std::thread::scope(|s| {
-            let all: Vec<_> = c.members.iter().enumerate().filter(|(i, _)| *i != me).map(|(_, m)| (m, s.spawn(|| Peer::dial(&m.host, Duration::from_secs(10)).and_then(|mut p| p.call(&ask, Duration::from_secs(10)))))).collect();
+            let all: Vec<_> =
+                c.members.iter().enumerate().filter(|(i, _)| *i != me).map(|(_, m)| (m, s.spawn(|| Peer::dial(&m.host, Duration::from_secs(10)).and_then(|mut p| p.call(&ask, Duration::from_secs(10)))))).collect();
             for (m, t) in all {
                 match t.join().unwrap() {
                     Ok(d) if opt_int(&d, "v", -2) != -2 => bad.push(format!("{} failed with {} is already initialized", m.host, m.host)),
@@ -114,7 +115,10 @@ pub fn initiate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return err(INVALID_REPLICA_SET_CONFIG, format!("No host described in new configuration with {{version: {}, term: {}}} for replica set {} maps to this node", c.version, c.term, c.name));
     };
     if !c.members[me].electable() {
-        return err(INVALID_REPLICA_SET_CONFIG, format!("This node, {}, with _id MemberId({}) is not electable under the new configuration with {{version: {}, term: {}}} for replica set {}", c.members[me].host, c.members[me].id, c.version, c.term, c.name));
+        return err(
+            INVALID_REPLICA_SET_CONFIG,
+            format!("This node, {}, with _id MemberId({}) is not electable under the new configuration with {{version: {}, term: {}}} for replica set {}", c.members[me].host, c.members[me].id, c.version, c.term, c.name),
+        );
     }
     r.quorum(&c, me)?;
     let mut st = r.lock();
@@ -208,7 +212,10 @@ pub fn note(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return err(NO_REPLICATION_ENABLED, "Must have replication set up to run \"appendOplogNote\"");
     }
     if let Some(m) = most.filter(|m| log.last().ts >= *m) {
-        return err(STALE_CLUSTER_TIME, format!("Requested maxClusterTime {{ ts: Timestamp({}, {}) }} is less or equal to the last primary OpTime: {{ ts: Timestamp({}, {}) }}", m >> 32, m as u32, log.last().ts >> 32, log.last().ts as u32));
+        return err(
+            STALE_CLUSTER_TIME,
+            format!("Requested maxClusterTime {{ ts: Timestamp({}, {}) }} is less or equal to the last primary OpTime: {{ ts: Timestamp({}, {}) }}", m >> 32, m as u32, log.last().ts >> 32, log.last().ts as u32),
+        );
     }
     log.put(NOTE, 0, 0, &oplog::noop(data))?;
     cx.lsn = log.written();
@@ -254,7 +261,13 @@ pub fn status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     for (i, (m, x)) in c.members.iter().zip(&st.others).enumerate() {
         let own = i == me;
         // an arbiter's place is unknown, and so is that of a member that does not answer
-        let (state, up) = if own { (role, true) } else if x.up(st.timeout()) { (x.role, true) } else { (Role::Down, false) };
+        let (state, up) = if own {
+            (role, true)
+        } else if x.up(st.timeout()) {
+            (x.role, true)
+        } else {
+            (Role::Down, false)
+        };
         let (applied, durable) = if own { (last, disk) } else { (x.applied, x.durable) };
         let d = o.begin_el(DOC, &idx(i));
         o.int("_id", m.id);
@@ -402,7 +415,13 @@ pub fn stepdown(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let wait = match get(cx.body, b"secondaryCatchUpPeriodSecs").and_then(|e| e.as_i64()) {
         Some(n) if n < 0 => return bad("secondaryCatchUpPeriodSecs period must be a positive or absent"),
         Some(n) => n,
-        None => if force { 0 } else { 10 },
+        None => {
+            if force {
+                0
+            } else {
+                10
+            }
+        }
     };
     if secs < wait {
         return bad("stepdown period must be longer than secondaryCatchUpPeriodSecs");

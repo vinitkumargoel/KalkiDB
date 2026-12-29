@@ -4,12 +4,12 @@
 //! full segments, a copy of the newest one and the catalog of that moment. It is what a power cut at that moment would have
 //! left, and opens like any other data directory. Links take no space until the server cleans a segment that a backup has.
 //! The saved indexes come along, so that the first start on the backup need not build them. See indexes().
-use crate::types::bson::*;
-use crate::commands::cmd::Cx;
 use crate::base::err::*;
+use crate::base::sys::{self, DirBuilderExt};
+use crate::commands::cmd::Cx;
 use crate::replication::repl::Repl;
 use crate::storage::store::{Db, older_catalogs};
-use crate::base::sys::{self, DirBuilderExt};
+use crate::types::bson::*;
 use std::fs::hard_link;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};

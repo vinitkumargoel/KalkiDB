@@ -1,10 +1,10 @@
 //! What a member does with the records it gets from another: it writes them into its own log and changes its data the same way.
 //! Only one thread does this, and nobody else writes to replicated collections meanwhile.
-use crate::types::bson::*;
 use crate::base::err::*;
 use crate::storage::log::{DEL, NOTE, PUT, Place, Rec};
 use crate::storage::options::Options;
 use crate::storage::store::{Catalog, Changing, Coll, Data, Db, Role, User};
+use crate::types::bson::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;

@@ -1,20 +1,20 @@
 //! Replica sets: who the members are, which state this one is in, and the commands about it.
-use crate::base::lock::Mutex;
-use crate::types::bson::*;
-use crate::commands::cmd::{Cx, Server};
-use crate::replication::config::Config;
-use crate::base::err::*;
 use crate::base::clock::now_ms;
-use crate::storage::log::{NOTE, Snap, Stamp};
-use crate::replication::member::{Other, order, random_ms};
-use crate::storage::oplog;
+use crate::base::err::*;
+use crate::base::lock::Mutex;
 use crate::base::own::own;
-use crate::network::peer::Peer;
+use crate::commands::cmd::{Cx, Server};
 use crate::commands::session::{Concern, W};
+use crate::network::peer::Peer;
+use crate::replication::config::Config;
+use crate::replication::member::{Other, order, random_ms};
+use crate::storage::log::{NOTE, Snap, Stamp};
+use crate::storage::oplog;
 use crate::storage::store::Db;
+use crate::types::bson::*;
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, MutexGuard};
 use std::time::{Duration, Instant};
@@ -99,7 +99,18 @@ impl Kept {
             Some(c) => Some(Config::parse(c.v).map_err(|e| io::Error::other(format!("replset: {}", e.msg)))?),
             None => None,
         };
-        Ok(Kept { config, term: opt_int(d, "term", 0), vote: get(d, b"vote").and_then(|v| v.as_i64()), rollbacks: opt_int(d, "rollbacks", 1), cut: get(d, b"cut").and_then(|v| v.as_i64()).map(|c| c as u64), size: get(d, b"size").and_then(|v| v.as_i64()), hours: get(d, b"hours").map(|v| v.as_f64()), copying: opt_int(d, "copying", 0), copied: get(d, b"copied").and_then(|v| v.as_i64()).map(|c| c as u64), led: opt_bool(d, "led", false) })
+        Ok(Kept {
+            config,
+            term: opt_int(d, "term", 0),
+            vote: get(d, b"vote").and_then(|v| v.as_i64()),
+            rollbacks: opt_int(d, "rollbacks", 1),
+            cut: get(d, b"cut").and_then(|v| v.as_i64()).map(|c| c as u64),
+            size: get(d, b"size").and_then(|v| v.as_i64()),
+            hours: get(d, b"hours").map(|v| v.as_f64()),
+            copying: opt_int(d, "copying", 0),
+            copied: get(d, b"copied").and_then(|v| v.as_i64()).map(|c| c as u64),
+            led: opt_bool(d, "led", false),
+        })
     }
     /// Sets how much of the oplog the database keeps.
     fn limit(&self, db: &Db) {
@@ -959,12 +970,61 @@ enum Access {
 }
 fn access(name: &str) -> Access {
     match name {
-        "insert" | "update" | "delete" | "findAndModify" | "findandmodify" | "bulkWrite" | "create" | "drop" | "dropDatabase" | "createIndexes" | "dropIndexes" | "deleteIndexes" | "collMod" | "renameCollection"
-        | "convertToCapped" | "cloneCollectionAsCapped" | "applyOps" | "commitTransaction" | "abortTransaction" | "setDefaultRWConcern" | "setFeatureCompatibilityVersion" | "createUser" | "updateUser" | "dropUser"
-        | "dropAllUsersFromDatabase" | "grantRolesToUser" | "revokeRolesFromUser" | "createRole" | "updateRole" | "dropRole" | "dropAllRolesFromDatabase" | "grantPrivilegesToRole" | "revokePrivilegesFromRole"
-        | "grantRolesToRole" | "revokeRolesFromRole" => Access::Write,
-        "find" | "aggregate" | "count" | "distinct" | "mapReduce" | "listCollections" | "listIndexes" | "listDatabases" | "collStats" | "collstats" | "dbStats" | "dbstats" | "dataSize" | "explain" | "usersInfo" | "rolesInfo"
-        | "validate" | "dbHash" | "dbhash" | "planCacheListFilters" => Access::Read,
+        "insert"
+        | "update"
+        | "delete"
+        | "findAndModify"
+        | "findandmodify"
+        | "bulkWrite"
+        | "create"
+        | "drop"
+        | "dropDatabase"
+        | "createIndexes"
+        | "dropIndexes"
+        | "deleteIndexes"
+        | "collMod"
+        | "renameCollection"
+        | "convertToCapped"
+        | "cloneCollectionAsCapped"
+        | "applyOps"
+        | "commitTransaction"
+        | "abortTransaction"
+        | "setDefaultRWConcern"
+        | "setFeatureCompatibilityVersion"
+        | "createUser"
+        | "updateUser"
+        | "dropUser"
+        | "dropAllUsersFromDatabase"
+        | "grantRolesToUser"
+        | "revokeRolesFromUser"
+        | "createRole"
+        | "updateRole"
+        | "dropRole"
+        | "dropAllRolesFromDatabase"
+        | "grantPrivilegesToRole"
+        | "revokePrivilegesFromRole"
+        | "grantRolesToRole"
+        | "revokeRolesFromRole" => Access::Write,
+        "find"
+        | "aggregate"
+        | "count"
+        | "distinct"
+        | "mapReduce"
+        | "listCollections"
+        | "listIndexes"
+        | "listDatabases"
+        | "collStats"
+        | "collstats"
+        | "dbStats"
+        | "dbstats"
+        | "dataSize"
+        | "explain"
+        | "usersInfo"
+        | "rolesInfo"
+        | "validate"
+        | "dbHash"
+        | "dbhash"
+        | "planCacheListFilters" => Access::Read,
         _ => Access::Any,
     }
 }

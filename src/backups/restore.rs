@@ -5,22 +5,22 @@
 //! more, up to the moment asked for. They come from the log in a later backup and are made as a secondary makes them (replay.rs).
 //! Neither backup is changed. The result is a new data directory, which appears as a whole or not at all.
 use crate::backups::archive::{Archive, Full, Line, chain};
-use crate::types::bson::*;
+use crate::backups::vault::Key;
 use crate::base::err::*;
-use crate::types::show::json;
-use crate::storage::log::{Log, NOTE, Rec, SEG, Stamp};
+use crate::base::sys::{self, DirBuilderExt, OpenOptionsExt};
 use crate::replication::member::get_stamp;
 use crate::replication::pull::{Place, get_recs, place};
 use crate::replication::repl::Repl;
 use crate::replication::replay::Applier;
+use crate::storage::log::{Log, NOTE, Rec, SEG, Stamp};
 use crate::storage::store::{Db, RESTORING as STAGE};
-use crate::base::sys::{self, DirBuilderExt, OpenOptionsExt};
-use crate::backups::vault::Key;
+use crate::types::bson::*;
+use crate::types::show::json;
 use std::fs::{File, TryLockError};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering::*};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const HELP: &str = "kalkidb restore: makes a new data directory out of a backup, with the newest data or as it was just before a moment
@@ -317,7 +317,11 @@ fn fill(backup: &Path, changes: &Path, ask: &Ask, stage: &Path) -> Res<Done> {
     }
     let db = Db::open(text(stage)?, true, None).or_else(|e| at(backup, e))?;
     let (entries, left) = replay(backup, changes, before, &db)?;
-    let mut notes = if left.is_some() { vec![] } else { vec![format!("WARNING: {} holds no change from {before} or later. If there were more changes before that moment, they are not here: take a new backup and use that for --changes.", changes.display())] };
+    let mut notes = if left.is_some() {
+        vec![]
+    } else {
+        vec![format!("WARNING: {} holds no change from {before} or later. If there were more changes before that moment, they are not here: take a new backup and use that for --changes.", changes.display())]
+    };
     let last = db.log.last();
     let (part, about) = resettle(&db, &ask.hosts)?;
     notes.extend(about);
@@ -392,7 +396,10 @@ fn replay(backup: &Path, changes: &Path, before: Before, db: &Db) -> Res<(u64, O
     let mut next = match place(&log, &begin) {
         Place::Here(p) if same(&log, &begin) => p,
         Place::Gone => {
-            return err(INTERNAL_ERROR, format!("there is a gap: {old} ends at {}, and the operation log in {new} begins after that. Use backups that are closer together, or keep a longer log with --oplogSize", when(&begin)));
+            return err(
+                INTERNAL_ERROR,
+                format!("there is a gap: {old} ends at {}, and the operation log in {new} begins after that. Use backups that are closer together, or keep a longer log with --oplogSize", when(&begin)),
+            );
         }
         _ => return err(INTERNAL_ERROR, format!("{new} does not go on from {old}, which ends at {}: they are of different servers, or that change was undone in a rollback", when(&begin))),
     };
@@ -570,7 +577,18 @@ fn go_on(a: &Arc<Archive>, l: &Line, f: &Full, ask: &Ask, stage: &Path, mut note
         if left.is_none() {
             let last = db.log.last();
             match (more, before) {
-                (Some(m), Some(b)) => return err(INTERNAL_ERROR, format!("changes between {} and {} are missing from the backup, so {b} can't be restored. --before {}:{} brings back everything up to there", when(&last), when(&m.from), last.ts >> 32, last.ts as u32 + 1)),
+                (Some(m), Some(b)) => {
+                    return err(
+                        INTERNAL_ERROR,
+                        format!(
+                            "changes between {} and {} are missing from the backup, so {b} can't be restored. --before {}:{} brings back everything up to there",
+                            when(&last),
+                            when(&m.from),
+                            last.ts >> 32,
+                            last.ts as u32 + 1
+                        ),
+                    );
+                }
                 (Some(m), None) => notes.push(format!("WARNING: this is not the newest data. Changes between {} and {} are missing from the backup, and no full backup has been made since", when(&last), when(&m.from))),
                 (None, Some(Before::Time(ms))) if a.told(&l.id) >= ms => {} // nothing happened between the last change and that moment
                 (None, Some(Before::Optime(ts))) if end.ts + 1 >= ts => {}

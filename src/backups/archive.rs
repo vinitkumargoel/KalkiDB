@@ -13,18 +13,18 @@
 //! Only what a majority has and what is on this disk goes there, so nothing in it is ever undone. That also makes it all the same
 //! which member writes, and does no harm when two do for a while: they write the same.
 //! A full backup counts only once the changes have passed its end, for the same reason.
-use crate::base::cluster_part;
-use crate::types::bson::*;
-use crate::commands::cmd::Server;
-use crate::base::err::*;
-use crate::base::clock::now_ms;
-use crate::base::lock::Mutex;
-use crate::storage::log::{NOTE, Rec, Stamp};
-use crate::replication::member::{get_stamp, order, put_stamp};
-use crate::storage::oplog;
-use crate::replication::pull::{self, Place};
-use crate::base::report::say;
 use crate::backups::vault::{self, Key, Vault};
+use crate::base::clock::now_ms;
+use crate::base::cluster_part;
+use crate::base::err::*;
+use crate::base::lock::Mutex;
+use crate::base::report::say;
+use crate::commands::cmd::Server;
+use crate::replication::member::{get_stamp, order, put_stamp};
+use crate::replication::pull::{self, Place};
+use crate::storage::log::{NOTE, Rec, Stamp};
+use crate::storage::oplog;
+use crate::types::bson::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Read};
@@ -165,7 +165,9 @@ impl Archive {
         match (opt_bool(d, "encrypted", false), vault.key.is_some()) {
             (true, false) => return Err(wrong(format!("the backup in {at} is encrypted: --backupKey names the file with its secret"))),
             (false, true) => return Err(wrong(format!("the backup in {at} is not encrypted. To encrypt, begin in another place"))),
-            (true, true) => _ = vault.get_doc("key").map_err(|e| if e.kind() == io::ErrorKind::InvalidData { wrong(format!("the secret in --backupKey is not the one that the backup in {at} was made with")) } else { e })?,
+            (true, true) => {
+                _ = vault.get_doc("key").map_err(|e| if e.kind() == io::ErrorKind::InvalidData { wrong(format!("the secret in --backupKey is not the one that the backup in {at} was made with")) } else { e })?
+            }
             _ => {}
         }
         Ok(Some(Archive { id: opt_str(d, "id").unwrap_or("").into(), vault }))
@@ -195,7 +197,13 @@ impl Archive {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 r => r?,
             };
-            v.push(Line { set: get(&d, b"set").and_then(|e| e.v.get(5..)).unwrap_or(&[]).to_vec(), name: opt_str(&d, "name").unwrap_or("").into(), part: opt_str(&d, "part").unwrap_or("").into(), began: get(&d, b"began").map(|e| rd64(e.v) as i64).unwrap_or(0), id });
+            v.push(Line {
+                set: get(&d, b"set").and_then(|e| e.v.get(5..)).unwrap_or(&[]).to_vec(),
+                name: opt_str(&d, "name").unwrap_or("").into(),
+                part: opt_str(&d, "part").unwrap_or("").into(),
+                began: get(&d, b"began").map(|e| rd64(e.v) as i64).unwrap_or(0),
+                id,
+            });
         }
         v.sort_by(|a, b| (a.began, &a.id).cmp(&(b.began, &b.id)));
         Ok(v)
@@ -213,7 +221,11 @@ impl Archive {
     pub fn pieces(&self, full: &str) -> io::Result<Vec<Piece>> {
         let d = self.vault.get_doc(full)?;
         let list = get(&d, b"files");
-        Ok(list.iter().flat_map(|l| l.items()).map(|x| Piece { file: opt_str(x.v, "file").unwrap_or("").into(), name: opt_str(x.v, "name").unwrap_or("").into(), bytes: opt_int(x.v, "bytes", 0) as u64, look: opt_int(x.v, "look", 0) as u64 }).collect())
+        Ok(list
+            .iter()
+            .flat_map(|l| l.items())
+            .map(|x| Piece { file: opt_str(x.v, "file").unwrap_or("").into(), name: opt_str(x.v, "name").unwrap_or("").into(), bytes: opt_int(x.v, "bytes", 0) as u64, look: opt_int(x.v, "look", 0) as u64 })
+            .collect())
     }
     /// The bytes of many objects, one after the other. Some are fetched at once, as each may have a long way.
     pub fn ahead(self: &Arc<Archive>, names: Vec<String>) -> Ahead {
@@ -323,7 +335,16 @@ pub fn shown() -> Option<Vec<u8>> {
     let s = k.status.lock().unwrap().clone();
     Some(doc(|o| {
         o.str("to", &k.plan.to);
-        o.str("state", if s.error.is_some() || s.no_full.is_some() { "failing" } else if s.waits.is_some() { "waiting" } else { "ok" });
+        o.str(
+            "state",
+            if s.error.is_some() || s.no_full.is_some() {
+                "failing"
+            } else if s.waits.is_some() {
+                "waiting"
+            } else {
+                "ok"
+            },
+        );
         if let Some(m) = s.error.or(s.no_full).or(s.waits) {
             o.str("message", &m);
         }
@@ -441,7 +462,9 @@ impl Keeper {
         let (id, to) = was.split_once('\n').unwrap_or(("", ""));
         let a = match Archive::open(&self.plan.to, self.plan.key.clone())? {
             Some(a) => a,
-            None if to == self.plan.to => return Err(wrong(format!("{} is empty, but this server has saved to it before. See whether its disk is mounted. If the backup is to begin anew there, delete the file {}", self.plan.to, known.display()))),
+            None if to == self.plan.to => {
+                return Err(wrong(format!("{} is empty, but this server has saved to it before. See whether its disk is mounted. If the backup is to begin anew there, delete the file {}", self.plan.to, known.display())));
+            }
             None => Archive::begin(&self.plan.to, self.plan.key.clone())?,
         };
         if (id, to) != (&a.id, &self.plan.to) {
@@ -573,7 +596,15 @@ impl Keeper {
     fn skip(&self, srv: &Server, at: &mut At, limit: u64) -> Res<()> {
         let was = at.done;
         (at.done, at.next) = end_of(srv, limit);
-        say('W', "BACKUP", &format!("the log of changes no longer goes back to {}, where the backup in {} ended. No moment between then and the next full backup can be restored. A larger --oplogSize gives more time", when(&was), self.plan.to));
+        say(
+            'W',
+            "BACKUP",
+            &format!(
+                "the log of changes no longer goes back to {}, where the backup in {} ended. No moment between then and the next full backup can be restored. A larger --oplogSize gives more time",
+                when(&was),
+                self.plan.to
+            ),
+        );
         self.ask.store(true, Release);
         Ok(())
     }
@@ -628,7 +659,11 @@ impl Keeper {
                     }
                     // a secondary may only be late
                     Place::Differs if e.ts > srv.db.log.last().ts && srv.repl.as_ref().is_some_and(|r| r.several()) && !primary => return Ok(None),
-                    _ => say('W', "BACKUP", &format!("this database does not have all that the backup in {} holds of it: an older state must have come back. The backup keeps that, and begins a new line for what comes now", self.plan.to)),
+                    _ => say(
+                        'W',
+                        "BACKUP",
+                        &format!("this database does not have all that the backup in {} holds of it: an older state must have come back. The backup keeps that, and begins a new line for what comes now", self.plan.to),
+                    ),
                 },
             }
         }

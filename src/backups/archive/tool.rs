@@ -143,12 +143,32 @@ fn common(all: Vec<Of>, before: Option<u64>) -> io::Result<()> {
             return Err(wrong(format!("{} does not have all changes up to {}, only those before {} ({})", o.at, ts(t), ts(to), at(to))));
         }
         picked.push(i);
-        say.push(format!("  {}  replica set {}, {}", o.at, l.name, match &l.part[..] { "config" => "the config servers", "shard" => "a shard", _ => "not in a cluster when its backup began" }));
-        say.push(format!("    kalkidb restore --from {}{}{} --before {} --dbpath <new directory>", o.at, if lines.len() > 1 { format!(" --line {}", l.id) } else { String::new() }, o.key.as_ref().map_or(String::new(), |k| format!(" --backupKey {k}")), ts(t)));
+        say.push(format!(
+            "  {}  replica set {}, {}",
+            o.at,
+            l.name,
+            match &l.part[..] {
+                "config" => "the config servers",
+                "shard" => "a shard",
+                _ => "not in a cluster when its backup began",
+            }
+        ));
+        say.push(format!(
+            "    kalkidb restore --from {}{}{} --before {} --dbpath <new directory>",
+            o.at,
+            if lines.len() > 1 { format!(" --line {}", l.id) } else { String::new() },
+            o.key.as_ref().map_or(String::new(), |k| format!(" --backupKey {k}")),
+            ts(t)
+        ));
     }
     if picked.contains(&0) && picked.iter().any(|i| *i > 0) {
         let i = picked.iter().position(|i| *i > 0).unwrap();
-        return Err(wrong(format!("{} has begun a new line after {}, and others had not: they would be of different histories. Use a moment after {}", all[i].at, ts(t), ts(sets.iter().map(|s| s[0].1[0].0.ts + 1).max().unwrap()))));
+        return Err(wrong(format!(
+            "{} has begun a new line after {}, and others had not: they would be of different histories. Use a moment after {}",
+            all[i].at,
+            ts(t),
+            ts(sets.iter().map(|s| s[0].1[0].0.ts + 1).max().unwrap())
+        )));
     }
     println!("Restore each of them to it:");
     say.iter().for_each(|l| println!("{l}"));
@@ -228,13 +248,16 @@ fn verify(a: &Arc<Archive>) -> io::Result<usize> {
     }
     let n = needed.len();
     for (name, (p, of)) in needed {
-        let mut o = Counted { from: match a.vault.get(&object_of(&name)) {
-            Err(e) if passes(&e) => {
-                say(format!("{}, which the full backups of {} need: {e}", p.file, of.join(", ")));
-                continue;
-            }
-            r => r?,
-        }, n: 0 };
+        let mut o = Counted {
+            from: match a.vault.get(&object_of(&name)) {
+                Err(e) if passes(&e) => {
+                    say(format!("{}, which the full backups of {} need: {e}", p.file, of.join(", ")));
+                    continue;
+                }
+                r => r?,
+            },
+            n: 0,
+        };
         match a.vault.name_of(&mut o) {
             Ok(x) if x == name && o.n == p.bytes => {}
             Ok(_) => say(format!("{}, which the full backups of {} need, is not what was saved", p.file, of.join(", "))),
@@ -243,7 +266,12 @@ fn verify(a: &Arc<Archive>) -> io::Result<usize> {
         }
         bytes += o.n;
     }
-    println!("Read {} of data in {:.1} s: {nfulls} full backups in {n} files, and {nparts} files with changes. {}", size(bytes), start.elapsed().as_secs_f64(), if bad == 0 { "All is as it was written.".into() } else { format!("{bad} of them are damaged.") });
+    println!(
+        "Read {} of data in {:.1} s: {nfulls} full backups in {n} files, and {nparts} files with changes. {}",
+        size(bytes),
+        start.elapsed().as_secs_f64(),
+        if bad == 0 { "All is as it was written.".into() } else { format!("{bad} of them are damaged.") }
+    );
     Ok(bad)
 }
 /// Is it about this one object, so that the others can still be looked at?

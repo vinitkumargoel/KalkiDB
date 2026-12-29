@@ -1,14 +1,14 @@
 //! What the members of a replica set tell each other: that they are alive, how far each has got, and whom they vote for.
 //! Elections are those of Raft, with MongoDB's additions: dry runs, priorities, and a new primary that catches up first.
-use crate::types::bson::*;
-use crate::commands::cmd::{Cx, Server};
-use crate::replication::config::Config;
-use crate::base::err::*;
 use crate::base::clock::now_ms;
-use crate::storage::log::Stamp;
-use crate::network::peer::Peer;
-use crate::replication::repl::{repl, Repl, Role, State};
+use crate::base::err::*;
+use crate::commands::cmd::{Cx, Server};
 use crate::commands::session::{Concern, W};
+use crate::network::peer::Peer;
+use crate::replication::config::Config;
+use crate::replication::repl::{Repl, Role, State, repl};
+use crate::storage::log::Stamp;
+use crate::types::bson::*;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering::*;
 use std::sync::{Arc, mpsc};
@@ -57,7 +57,27 @@ pub struct Other {
 }
 impl Other {
     pub fn new(id: i64, host: &str) -> Other {
-        Other { id, host: host.into(), heard: None, since: None, answered: 0, called: 0, told: 0, role: Role::Unknown, term: -1, applied: NEVER, durable: NEVER, config: (-2, -1), elected: None, source: String::new(), ping: 0, message: String::new(), avoid: None, refused: None, damaged: false }
+        Other {
+            id,
+            host: host.into(),
+            heard: None,
+            since: None,
+            answered: 0,
+            called: 0,
+            told: 0,
+            role: Role::Unknown,
+            term: -1,
+            applied: NEVER,
+            durable: NEVER,
+            config: (-2, -1),
+            elected: None,
+            source: String::new(),
+            ping: 0,
+            message: String::new(),
+            avoid: None,
+            refused: None,
+            damaged: false,
+        }
     }
     pub fn up(&self, within: Duration) -> bool {
         self.heard.is_some_and(|t| t.elapsed() < within)
@@ -446,7 +466,15 @@ impl Repl {
     fn reached(&self, srv: &Server, st: &State, disk: bool) -> Vec<u64> {
         let (Some((first, _)), term) = (st.elected, st.kept.term as u32) else { return vec![0; st.others.len()] };
         let own = if disk { srv.db.log.durable() } else { srv.db.log.last() };
-        let at = |i: usize, x: &Other| if Some(i) == st.me { own } else if disk { x.durable } else { x.applied };
+        let at = |i: usize, x: &Other| {
+            if Some(i) == st.me {
+                own
+            } else if disk {
+                x.durable
+            } else {
+                x.applied
+            }
+        };
         st.others.iter().enumerate().map(|(i, x)| at(i, x)).map(|s| if s.term == term && s.ts >= first { s.ts } else { 0 }).collect()
     }
     /// Moves the commit point on when a majority has got further.

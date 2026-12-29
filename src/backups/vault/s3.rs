@@ -282,7 +282,8 @@ fn signed(k: &Keys, region: &str, host: &str, method: &str, path: &str, query: &
     let day = at[..10].replace('-', "");
     let time = format!("{day}T{}Z", at[11..19].replace(':', ""));
     let hash = hex(&sha(body));
-    let mut h: Vec<(String, String)> = [("host", host.to_string()), ("x-amz-content-sha256", hash.clone()), ("x-amz-date", time.clone())].into_iter().chain(more.iter().cloned()).map(|(k, v)| (k.to_string(), v)).collect();
+    let mut h: Vec<(String, String)> =
+        [("host", host.to_string()), ("x-amz-content-sha256", hash.clone()), ("x-amz-date", time.clone())].into_iter().chain(more.iter().cloned()).map(|(k, v)| (k.to_string(), v)).collect();
     if !k.token.is_empty() {
         h.push(("x-amz-security-token".into(), k.token.clone()));
     }
