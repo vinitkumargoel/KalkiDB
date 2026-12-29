@@ -110,10 +110,6 @@ impl Counters {
         all.retain(|x| !Arc::ptr_eq(x, s));
         self.ended.absorb(s);
     }
-    /// For what counts for no thread.
-    pub fn ended(&self) -> &Stats {
-        &self.ended
-    }
     pub fn threads(&self) -> usize {
         self.running.lock().unwrap().len()
     }

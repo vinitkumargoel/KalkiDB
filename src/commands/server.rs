@@ -43,10 +43,24 @@ pub const BUILD: &str = concat!("kalkidb-", env!("CARGO_PKG_VERSION"));
 /// What MongoDB says about its commands: a name, letters for what holds of it, and the help text.
 const TABLE: &str = include_str!("commands.txt");
 
+/// Read once, as `traits` is asked for each command while the server starts.
+static SAID: LazyLock<Said> = LazyLock::new(|| {
+    let words = |l: &'static str| {
+        let mut w = l.split(' ');
+        (w.next().unwrap_or(""), w.next().unwrap_or(""))
+    };
+    let (names, traits) = TABLE.lines().map(words).unzip();
+    Said { names, traits }
+});
+/// The first two words of each line of TABLE.
+struct Said {
+    names: Vec<&'static str>,
+    traits: Vec<&'static str>,
+}
+
 /// The names of all commands of MongoDB, in order.
 pub fn names() -> &'static [&'static str] {
-    static NAMES: LazyLock<Vec<&str>> = LazyLock::new(|| TABLE.lines().filter_map(|l| l.split(' ').next()).collect());
-    &NAMES
+    &SAID.names
 }
 /// Where a command stands among those names.
 pub fn place(name: &str) -> Option<usize> {
@@ -66,7 +80,7 @@ pub fn hot(name: &str) -> Option<usize> {
 }
 /// The letters for what MongoDB says of the command that stands there.
 pub fn traits(place: usize) -> &'static str {
-    TABLE.lines().nth(place).and_then(|l| l.split(' ').nth(1)).unwrap_or("")
+    SAID.traits.get(place).copied().unwrap_or("")
 }
 /// The commands about Atlas Search, which only Atlas has.
 fn search_indexes(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
