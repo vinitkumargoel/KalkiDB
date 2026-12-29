@@ -1,5 +1,6 @@
 //! The database inside another program: opened like a file, with commands that run on the threads which give them. There is no
 //! network and no message around a command, only the command document and the reply document of MongoDB's protocol.
+use crate::commands::table;
 use crate::base::report;
 use crate::base::fork::renew;
 use crate::types::bson::*;
@@ -337,6 +338,7 @@ impl Engine {
         r?
     }
     fn begin(path: PathBuf, options: Options, own: &'static Own) -> io::Result<Engine> {
+        table::bring(&[crate::replication::COMMANDS, crate::backups::COMMANDS, crate::doors::COMMANDS]);
         let dir = path.to_str().ok_or_else(|| io::Error::other("the directory's name is not UTF-8"))?;
         let known = Repl::known(dir)?;
         let set = known.or(options.transactions.then(|| SET.to_string()));

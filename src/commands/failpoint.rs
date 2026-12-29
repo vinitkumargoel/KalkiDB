@@ -1,22 +1,18 @@
 //! Fail points: errors and delays on demand, for tests of drivers and applications. The command that sets them exists
 //! only on a server started with --setParameter enableTestCommands=true.
+use crate::commands::table::{Command, Need, row, FOR_TESTS};
 use crate::types::bson::*;
-use crate::commands::cmd::{Cx, Need, Spec};
+use crate::commands::cmd::Cx;
 use crate::base::err::*;
 use crate::base::chance::random_u64;
-use crate::commands::params;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering::*};
 use std::time::Duration;
 
-pub fn spec(name: &str) -> Option<Spec> {
-    let run = match name {
-        "configureFailPoint" => configure,
-        "testVersion2" => version_2,
-        _ => return None,
-    };
-    params::on("enableTestCommands").then_some(Spec(run, Need::None, true))
-}
+pub const COMMANDS: &[Command] = &[
+    row("configureFailPoint", configure, Need::None).pooled().with(FOR_TESTS),
+    row("testVersion2", version_2, Need::None).pooled().with(FOR_TESTS),
+];
 /// Does nothing, and is not in version 1 of the API: drivers test with it what a strict client is told.
 fn version_2(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     iter(cx.body).filter(|e| matches!(e.key, b"apiVersion" | b"apiStrict")).for_each(|e| o.el(&e));
@@ -38,7 +34,7 @@ struct Point {
     /// How often it was met since the server started.
     met: i64,
 }
-const COMMANDS: usize = 0;
+const FAIL_COMMAND: usize = 0;
 const WRITES: usize = 1;
 const CURSORS: usize = 2;
 const fn point(name: &'static str) -> Mutex<Point> {
@@ -155,7 +151,7 @@ pub struct Failure {
     pub close: bool,
 }
 fn names(d: &[u8], key: &str, name: &str) -> bool {
-    let same = |s: &str| s == name || s.eq_ignore_ascii_case(name) && matches!(name, "isMaster" | "ismaster" | "findAndModify" | "findandmodify" | "buildInfo" | "buildinfo" | "mapReduce" | "mapreduce");
+    let same = |s: &str| s == name || s.eq_ignore_ascii_case(name) && matches!(name, "isMaster" | "findAndModify" | "buildInfo" | "mapReduce");
     get(d, key.as_bytes()).is_some_and(|a| a.t == ARRAY && iter(a.v).any(|e| e.as_str().is_some_and(same)))
 }
 /// failCommand: the errors, delays and lost connections asked for commands like this one.
@@ -166,7 +162,7 @@ pub fn command(cx: &mut Cx) -> Res<()> {
     let ns = cx.arg.as_str().map_or_else(|| format!("{}.$cmd", cx.db), |c| format!("{}.{c}", cx.db));
     let (name, who) = (cx.name, cx.sess.who.clone());
     // a client says who it is with the very command
-    let says = get_path(cx.body, b"client.application.name").and_then(|n| n.as_str()).filter(|_| matches!(name, "hello" | "isMaster" | "ismaster"));
+    let says = get_path(cx.body, b"client.application.name").and_then(|n| n.as_str()).filter(|_| matches!(name, "hello" | "isMaster"));
     let does = |d: &[u8]| ["closeConnection", "blockConnection"].iter().any(|k| opt_bool(d, k, false)) || ["errorCode", "writeConcernError"].iter().any(|k| get(d, k.as_bytes()).is_some());
     let fits = |d: &[u8]| {
         name != "configureFailPoint"
@@ -176,7 +172,7 @@ pub fn command(cx: &mut Cx) -> Res<()> {
             && get(d, b"threadName").is_none()
             && if opt_bool(d, "failAllCommands", false) { !names(d, "failCommandsExcept", name) } else { names(d, "failCommands", name) }
     };
-    let Some(d) = meet(COMMANDS, fits) else { return Ok(()) };
+    let Some(d) = meet(FAIL_COMMAND, fits) else { return Ok(()) };
     cx.fault.hit = true;
     if let Some(l) = get(&d, b"errorLabels").filter(|l| l.t == ARRAY) {
         cx.fault.labels = Some(l.v.to_vec());
@@ -233,7 +229,7 @@ pub fn write(name: &str, body: &[u8], seqs: &[(&str, &[u8])], done: impl Fn(usiz
         "insert" => "documents",
         "update" => "updates",
         "delete" => "deletes",
-        "findAndModify" | "findandmodify" => "",
+        "findAndModify" => "",
         _ => return Halt::No,
     };
     let n = if list.is_empty() { 1 } else { seqs.iter().find(|s| s.0 == list).map_or_else(|| get(body, list.as_bytes()).map_or(0, |a| iter(a.v).count()), |s| each(s.1).count()) };

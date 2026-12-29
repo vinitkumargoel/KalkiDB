@@ -1,7 +1,8 @@
 //! Users and roles: the commands that make, change and list them, and the system collections they show up in.
+use crate::commands::table::{AtRouter, Command, Handler, Need, OnSecondary, row, SECRET, WRITES};
 use crate::commands::auth::{self, Mech};
 use crate::types::bson::*;
-use crate::commands::cmd::{Cx, Need, Spec};
+use crate::commands::cmd::Cx;
 use crate::base::err::*;
 use crate::language::expr;
 use crate::commands::params;
@@ -14,41 +15,38 @@ use std::sync::atomic::Ordering::*;
 
 type Name = (String, String);
 
-pub fn spec(name: &str) -> Option<Spec> {
-    use Need::*;
-    Some(match name {
-        "createUser" => Spec(create_user, None, true),
-        "updateUser" => Spec(update_user, Signed, true),
-        "dropUser" => Spec(drop_user, Db("dropUser"), true),
-        "dropAllUsersFromDatabase" => Spec(drop_users, Db("dropUser"), true),
-        "grantRolesToUser" | "revokeRolesFromUser" => Spec(user_roles, Signed, true),
-        "usersInfo" => Spec(users_info, Signed, true),
-        "createRole" => Spec(create_role, Db("createRole"), true),
-        "updateRole" => Spec(update_role, Signed, true),
-        "dropRole" => Spec(drop_role, Db("dropRole"), true),
-        "dropAllRolesFromDatabase" => Spec(drop_roles, Db("dropRole"), true),
-        "grantPrivilegesToRole" | "revokePrivilegesFromRole" | "grantRolesToRole" | "revokeRolesFromRole" => Spec(role_parts, Signed, true),
-        "rolesInfo" => Spec(roles_info, Signed, true),
-        "invalidateUserCache" => Spec(invalidate, Cluster("invalidateUserCache"), false),
-        "_mergeAuthzCollections" => Spec(merge, Signed, true),
-        _ => return Option::None,
-    })
+/// A command that changes users or roles, which the config servers of a cluster keep.
+const fn change(name: &'static str, run: Handler, need: Need, options: &'static [&'static str]) -> Command {
+    row(name, run, need).pooled().options(options).with(WRITES).secondary(OnSecondary::Refuses).router(AtRouter::AsksConfig)
 }
-/// The options of these commands, for the check of unknown ones.
-pub fn options(name: &str) -> Option<&'static [&'static str]> {
-    Some(match name {
-        "createUser" | "updateUser" => &["pwd", "customData", "roles", "digestPassword", "mechanisms", "authenticationRestrictions"],
-        "grantRolesToUser" | "revokeRolesFromUser" | "grantRolesToRole" | "revokeRolesFromRole" => &["roles"],
-        "usersInfo" => &["filter", "showCredentials", "showCustomData", "showPrivileges", "showAuthenticationRestrictions"],
-        "createRole" | "updateRole" => &["privileges", "roles", "authenticationRestrictions"],
-        "grantPrivilegesToRole" | "revokePrivilegesFromRole" => &["privileges"],
-        "rolesInfo" => &["showPrivileges", "showBuiltinRoles", "showAuthenticationRestrictions"],
-        "_mergeAuthzCollections" => &["tempUsersCollection", "tempRolesCollection", "db", "drop"],
-        "dropUser" | "dropRole" | "dropAllUsersFromDatabase" | "dropAllRolesFromDatabase" | "invalidateUserCache" => &[],
-        _ => return None,
-    })
-}
-
+pub const COMMANDS: &[Command] = &[
+    change("createUser", create_user, Need::None, &["pwd", "customData", "roles", "digestPassword", "mechanisms", "authenticationRestrictions"]).with(SECRET),
+    change("updateUser", update_user, Need::Signed, &["pwd", "customData", "roles", "digestPassword", "mechanisms", "authenticationRestrictions"]).with(SECRET),
+    change("dropUser", drop_user, Need::Db("dropUser"), &[]),
+    change("dropAllUsersFromDatabase", drop_users, Need::Db("dropUser"), &[]),
+    change("grantRolesToUser", user_roles, Need::Signed, &["roles"]),
+    change("revokeRolesFromUser", user_roles, Need::Signed, &["roles"]),
+    row("usersInfo", users_info, Need::Signed)
+        .pooled()
+        .options(&["filter", "showCredentials", "showCustomData", "showPrivileges", "showAuthenticationRestrictions"])
+        .secondary(OnSecondary::IfAsked)
+        .router(AtRouter::AsksConfig),
+    change("createRole", create_role, Need::Db("createRole"), &["privileges", "roles", "authenticationRestrictions"]),
+    change("updateRole", update_role, Need::Signed, &["privileges", "roles", "authenticationRestrictions"]),
+    change("dropRole", drop_role, Need::Db("dropRole"), &[]),
+    change("dropAllRolesFromDatabase", drop_roles, Need::Db("dropRole"), &[]),
+    change("grantPrivilegesToRole", role_parts, Need::Signed, &["privileges"]),
+    change("revokePrivilegesFromRole", role_parts, Need::Signed, &["privileges"]),
+    change("grantRolesToRole", role_parts, Need::Signed, &["roles"]),
+    change("revokeRolesFromRole", role_parts, Need::Signed, &["roles"]),
+    row("rolesInfo", roles_info, Need::Signed)
+        .pooled()
+        .options(&["showPrivileges", "showBuiltinRoles", "showAuthenticationRestrictions"])
+        .secondary(OnSecondary::IfAsked)
+        .router(AtRouter::AsksConfig),
+    row("invalidateUserCache", invalidate, Need::Cluster("invalidateUserCache")).options(&[]),
+    row("_mergeAuthzCollections", merge, Need::Signed).pooled().options(&["tempUsersCollection", "tempRolesCollection", "db", "drop"]).with(WRITES),
+];
 // ---- what a command says ----
 
 fn wrong<T>(cx: &Cx, field: &str, t: u8, want: &str) -> Res<T> {

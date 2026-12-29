@@ -78,8 +78,8 @@ impl Stats {
     pub fn get(&self, what: usize) -> u64 {
         self.0[what].load(Relaxed)
     }
-    pub fn command(&self, name: &str, failed: bool) {
-        let Some(i) = server::hot(name) else { return };
+    pub fn command(&self, place: Option<usize>, failed: bool) {
+        let Some(i) = place else { return };
         self.add(EACH + 2 * i, 1);
         if failed {
             self.add(EACH + 2 * i + 1, 1);
@@ -504,7 +504,7 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     v.insert("metrics/aggStageCounters", V::new(DOC, &x));
     let mut x = vec![];
     let d = x.begin();
-    for (i, name) in server::names().iter().enumerate().filter(|(_, n)| crate::commands::cmd::spec(n).is_some()) {
+    for (i, name) in server::names().iter().enumerate().filter(|(_, n)| crate::commands::table::find(n).is_some()) {
         let c = x.begin_el(DOC, name.as_bytes());
         let updates = CHANGERS.iter().position(|c| *c == &name[..]).map(|k| [0, 1].map(|j| events::seen_kind(Event::Updates, 2 * k + j) as i64));
         if let Some([_, filters]) = updates {
@@ -553,7 +553,7 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 const WORKING: [&str; 6] = ["opWorkingTime/commands/latency", "opWorkingTime/commands/ops", "opWorkingTime/reads/latency", "opWorkingTime/reads/ops", "opWorkingTime/writes/latency", "opWorkingTime/writes/ops"];
 pub const READS: &[&str] = &["find", "getMore", "aggregate", "count", "distinct"];
-pub const WRITES: &[&str] = &["insert", "update", "delete", "findAndModify", "findandmodify", "bulkWrite"];
+pub const WRITES: &[&str] = &["insert", "update", "delete", "findAndModify", "bulkWrite"];
 
 /// The connections to other servers, of which there are none.
 pub fn conn_pool_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {

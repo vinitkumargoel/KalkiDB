@@ -1,4 +1,5 @@
 //! The profiler: the profile command, and the entries that system.profile and the slow query log are made of.
+use crate::commands::table::{UNPROFILED};
 use crate::types::bson::doc;
 use super::*;
 
@@ -68,7 +69,7 @@ fn summary(cx: &Cx) -> String {
     let filter = match cx.name {
         "find" => opt_doc(b, "filter"),
         "aggregate" => get(b, b"pipeline").and_then(|p| p.items().next()).and_then(|s| get(s.v, b"$match")).map_or(EMPTY, |m| m.v),
-        "update" | "delete" => opt_doc(cx.command.as_deref().unwrap_or(EMPTY), "q"),
+        "update" | "delete" => opt_doc(cx.record.command.as_deref().unwrap_or(EMPTY), "q"),
         _ => opt_doc(b, "query"),
     };
     if cx.name == "count" && is_empty(filter) && cx.run.plan.is_empty() {
@@ -81,10 +82,10 @@ fn summary(cx: &Cx) -> String {
         return "IXSCAN { _id: 1 }".into();
     }
     let does = match cx.name {
-        "update" | "delete" | "findAndModify" | "findandmodify" if cx.did[0] > cx.told.map_or(0, |t| t[2]) => return "IDHACK".into(),
+        "update" | "delete" | "findAndModify" if cx.did[0] > cx.record.told.map_or(0, |t| t[2]) => return "IDHACK".into(),
         "delete" => ",EXPRESS_DELETE",
-        "findAndModify" | "findandmodify" if opt_bool(b, "remove", false) => ",EXPRESS_DELETE",
-        "update" | "findAndModify" | "findandmodify" => ",EXPRESS_UPDATE",
+        "findAndModify" if opt_bool(b, "remove", false) => ",EXPRESS_DELETE",
+        "update" | "findAndModify" => ",EXPRESS_UPDATE",
         _ => "",
     };
     format!("EXPRESS_IXSCAN {{ _id: 1 }}{does}")
@@ -123,20 +124,18 @@ fn explained<'a>(cx: &Cx<'a>) -> Option<&'a str> {
 }
 /// Records one statement of an update or delete command, which has an entry of its own.
 pub fn profile_part(cx: &mut Cx, s: &[u8], took: Duration, failed: Option<&Err>) {
-    cx.command = Some(stated(cx, s));
-    let told = cx.told.unwrap_or_default();
-    cx.told = Some(told);
+    cx.record.command = Some(stated(cx, s));
+    let told = cx.record.told.unwrap_or_default();
+    cx.record.told = Some(told);
     profile(cx, took, 0, failed);
-    cx.told = Some([cx.run.keys as i64, cx.run.docs as i64, cx.did[0], cx.did[1], cx.did[2], cx.nmod]);
-    cx.command = None;
+    cx.record.told = Some([cx.run.keys as i64, cx.run.docs as i64, cx.did[0], cx.did[1], cx.did[2], cx.nmod]);
+    cx.record.command = None;
 }
 /// Commands that look for documents. Only these have counts of what they looked at.
-const SEEKS: [&str; 11] = ["find", "aggregate", "getMore", "count", "distinct", "findAndModify", "findandmodify", "update", "delete", "mapReduce", "mapreduce"];
-/// Commands that MongoDB's profiler passes over, as they use no database.
-const PASSED: [&str; 14] = ["profile", "ping", "listCollections", "listDatabases", "hello", "isMaster", "ismaster", "buildInfo", "buildinfo", "serverStatus", "endSessions", "killOp", "currentOp", "whatsmyuri"];
+const SEEKS: [&str; 9] = ["find", "aggregate", "getMore", "count", "distinct", "findAndModify", "update", "delete", "mapReduce"];
 /// Records a finished command when its database's profiler wants it.
 pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
-    let op = if cx.run.stored.is_some() { "insert" } else { op_kind(cx.name) };
+    let op = if cx.run.stored.is_some() { "insert" } else { cx.command.kind() };
     note_entry(cx, op, took, len, failed);
 }
 /// Records one operation of a bulkWrite, given as it was sent: `s` is the statement of the command it stands for.
@@ -144,8 +143,8 @@ pub fn profile_bulk(cx: &mut Cx, ns: &str, name: &str, op: &[u8], s: &[u8], took
     let (db, coll) = ns.split_once('.').unwrap_or((ns, ""));
     let coll = V::str(coll);
     let _ = cx.within(db, name, coll.el(), s, |x| {
-        (x.did, x.nmod, x.told) = (did, nmod, Some([seen[0] as i64, seen[1] as i64, 0, 0, 0, 0]));
-        x.command = Some(op.to_vec());
+        (x.did, x.nmod, x.record.told) = (did, nmod, Some([seen[0] as i64, seen[1] as i64, 0, 0, 0, 0]));
+        x.record.command = Some(op.to_vec());
         note_entry(x, "bulkWrite", took, 0, failed);
         Ok(())
     });
@@ -153,7 +152,7 @@ pub fn profile_bulk(cx: &mut Cx, ns: &str, name: &str, op: &[u8], s: &[u8], took
 fn note_entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>) {
     let part = matches!(cx.name, "update" | "delete");
     // of a change stream it tells the batches alone
-    if PASSED.contains(&cx.name) || part && cx.command.is_none() || cx.name == "aggregate" && cx.streams() {
+    if cx.command.has(UNPROFILED) || part && cx.record.command.is_none() || cx.name == "aggregate" && cx.streams() {
         return;
     }
     let Some(p) = cx.srv.db.profiles.read().unwrap().get(cx.db).cloned() else { return };
@@ -174,12 +173,12 @@ fn note_entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<
 }
 /// What the profiler says of a finished command.
 pub fn record(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) -> Vec<u8> {
-    entry(cx, op_kind(cx.name), took, len, failed, false)
+    entry(cx, cx.command.kind(), took, len, failed, false)
 }
 /// `part`: it may be one statement of several, which tells of its own waits only.
 fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>, part: bool) -> Vec<u8> {
     let keyed = crate::base::work::keys();
-    let was = cx.told.unwrap_or_default();
+    let was = cx.record.told.unwrap_or_default();
     let (keys, docs, nmod) = (cx.run.keys as i64 - was[0], cx.run.docs as i64 - was[1], cx.nmod - was[5]);
     let did = [cx.did[0] - was[2], cx.did[1] - was[3], cx.did[2] - was[4]];
     let ms = took.as_millis() as i64;
@@ -193,11 +192,11 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
         (None, "aggregate") => format!("{}.$cmd.aggregate", cx.db),
         _ => format!("{}.$cmd", cx.db),
     };
-    o.str("ns", &cx.ns.clone().unwrap_or_else(about));
+    o.str("ns", &cx.record.ns.clone().unwrap_or_else(about));
     o.bool("isFromPriorityPortConnection", false);
-    let c = cx.command.as_deref().unwrap_or(cx.body);
-    let mut c = shown(cx.name, c);
-    let origin = cx.cursor.1.as_deref();
+    let c = cx.record.command.as_deref().unwrap_or(cx.body);
+    let mut c = shown(cx.command, c);
+    let origin = cx.record.cursor.1.as_deref();
     // getMore goes by the comment of its cursor, explain by that of the command it explains
     let from = if explained(cx).is_some() { Some(cx.arg.v) } else { origin };
     if let Some(e) = from.and_then(|x| get(x, b"comment")).filter(|_| get(&c, b"comment").is_none()) {
@@ -210,8 +209,8 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
     if let Some(x) = origin {
         o.doc("originatingCommand", x);
     }
-    if cx.cursor.0 != 0 {
-        o.i64("cursorid", cx.cursor.0);
+    if cx.record.cursor.0 != 0 {
+        o.i64("cursorid", cx.record.cursor.0);
     }
     o.int("opid", cx.srv.next_op.load(Relaxed));
     // what was wrong from the start looked at nothing
@@ -241,7 +240,7 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
     if given {
         o.i32("numYield", 0);
     }
-    let modifies = matches!(cx.name, "findAndModify" | "findandmodify");
+    let modifies = matches!(cx.name, "findAndModify");
     let removes = modifies && opt_bool(cx.body, "remove", false);
     match cx.name {
         "insert" => o.int("ninserted", did[0]),
@@ -260,7 +259,7 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
     if new && nmod > 0 || did[2] > 0 {
         o.int("keysDeleted", keyed[1]);
     }
-    if seeks && given && !matches!(cx.name, "mapReduce" | "mapreduce") {
+    if seeks && given && !matches!(cx.name, "mapReduce") {
         o.int("nreturned", cx.nret);
     }
     if seeks && !matches!(&cx.run.plan[..], "" | "IDHACK" | "EOF") {
@@ -289,7 +288,7 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
         o.str("queryShapeHash", &seen::shape_hash(cx));
     }
     o.str("planRanker", "none");
-    if seeks && matches!(cx.name, "find" | "getMore" | "aggregate" | "distinct" | "mapReduce" | "mapreduce") {
+    if seeks && matches!(cx.name, "find" | "getMore" | "aggregate" | "distinct" | "mapReduce") {
         o.str("queryFramework", "classic");
     }
     if len > 0 {

@@ -1,4 +1,5 @@
 //! What a command may say about sessions, read concerns and write concerns, and the commands that end sessions.
+use crate::commands::table::{READS};
 use crate::types::show;
 use crate::types::bson::*;
 use crate::commands::cmd::Cx;
@@ -24,25 +25,6 @@ fn provenance(of: &str, e: &El) -> Res<()> {
         Some(p) => bad(format!("Enumeration value '{p}' for field '{of}.provenance' is not a valid value.")),
         None => wrong(&format!("{of}.provenance"), e, "string"),
     }
-}
-
-/// Commands that write, and so take a write concern.
-pub fn writes(name: &str) -> bool {
-    if crate::base::cluster_part::part() != crate::base::cluster_part::Part::None && (name.starts_with('_') || crate::sharding::cluster::theirs(name)) {
-        // the other members get their records with these: if one waited until they had them, none would come
-        return !matches!(name, "_pullRecords" | "_commonRecord" | "_copyData" | "_isSelf");
-    }
-    matches!(
-        name,
-        "insert" | "update" | "delete" | "findAndModify" | "findandmodify" | "bulkWrite" | "aggregate" | "applyOps" | "appendOplogNote"
-            | "create" | "createIndexes" | "drop" | "dropDatabase" | "dropIndexes" | "deleteIndexes" | "collMod" | "renameCollection"
-            | "cloneCollectionAsCapped" | "convertToCapped" | "createSearchIndexes" | "updateSearchIndex" | "analyze"
-            | "createUser" | "updateUser" | "dropUser" | "dropAllUsersFromDatabase" | "grantRolesToUser" | "revokeRolesFromUser"
-            | "createRole" | "updateRole" | "dropRole" | "dropAllRolesFromDatabase" | "grantRolesToRole" | "revokeRolesFromRole"
-            | "grantPrivilegesToRole" | "revokePrivilegesFromRole" | "_mergeAuthzCollections" | "commitTransaction" | "abortTransaction"
-            | "setDefaultRWConcern" | "setFeatureCompatibilityVersion" | "setClusterParameter" | "setUserWriteBlockMode"
-            | "setQuerySettings" | "removeQuerySettings" | "configureQueryAnalyzer" | "setIndexCommitQuorum" | "cleanupOrphaned"
-    )
 }
 
 /// Checks the session a command belongs to.
@@ -232,9 +214,6 @@ impl Concern {
         if fsync && c.j {
             return err(PARSE, "fsync and j options cannot be used together");
         }
-        if !writes(cmd) || cmd == "setClusterParameter" {
-            return err(INVALID_OPTIONS, "Command does not support writeConcern");
-        }
         c.j |= fsync;
         Ok(c)
     }
@@ -287,10 +266,6 @@ impl Concern {
 
 // ---- read concerns ----
 
-/// Commands that read, and so take a read concern other than "local".
-pub fn reads(name: &str) -> bool {
-    matches!(name, "find" | "count" | "distinct" | "aggregate" | "explain" | "getMore" | "dbHash")
-}
 /// Checks a readConcern as far as that needs nothing but the command.
 pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
     if e.is_nullish() {
@@ -348,8 +323,8 @@ pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
         }
         shown
     };
-    if !free && name != "setDefaultRWConcern" && (level != "local" && !(name == "mapReduce" && level == "available") && !reads(name) || snapshot && name == "count") {
-        let what = if reads(name) { "read concern snapshot not supported" } else { "read concern not supported" };
+    if !free && name != "setDefaultRWConcern" && (level != "local" && !(name == "mapReduce" && level == "available") && !cx.command.has(READS) || snapshot && name == "count") {
+        let what = if cx.command.has(READS) { "read concern snapshot not supported" } else { "read concern not supported" };
         return err(INVALID_OPTIONS, format!("Command {name} does not support {{ readConcern: {} }} :: caused by :: {what}", shown()));
     }
     if level != "local"

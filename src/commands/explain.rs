@@ -1,4 +1,5 @@
 //! explain: how a command would be carried out, in the words MongoDB uses.
+use crate::commands::table;
 use crate::language::meta;
 use crate::commands::admin::{VERSION, host};
 use crate::pipeline::agg::Env;
@@ -509,31 +510,29 @@ pub fn explain(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         },
     };
     let b = cx.arg.v;
-    let name = iter(b).next().map_or(b"" as &[u8], |e| e.key);
-    if !matches!(name, b"find" | b"count" | b"distinct" | b"aggregate" | b"update" | b"delete" | b"findAndModify" | b"findandmodify" | b"mapReduce" | b"mapreduce" | b"bulkWrite") {
-        let name = String::from_utf8_lossy(name);
-        if crate::commands::cmd::options(&name).is_none() {
-            return err(COMMAND_NOT_FOUND, format!("Explain failed due to unknown command: {name}"));
-        }
+    let name = iter(b).next().map_or("".into(), |e| String::from_utf8_lossy(e.key));
+    let Some(command) = table::find(&name) else { return err(COMMAND_NOT_FOUND, format!("Explain failed due to unknown command: {name}")) };
+    let name = command.name;
+    if !matches!(name, "find" | "count" | "distinct" | "aggregate" | "update" | "delete" | "findAndModify" | "mapReduce" | "bulkWrite") {
         return err(ILLEGAL_OPERATION, format!("Cannot explain cmd: {name}"));
     }
     if let Some(e) = get(b, b"$db") {
-        if name != b"bulkWrite" && e.as_str() != Some(cx.db) {
+        if name != "bulkWrite" && e.as_str() != Some(cx.db) {
             return err(INVALID_NAMESPACE, format!("Mismatched $db in explain command. Expected {} but got {}", cx.db, e.as_str().unwrap_or("")));
         }
-        return err(IDL_DUPLICATE_FIELD, format!("BSON field '{}.$db' is a duplicate field", String::from_utf8_lossy(name)));
+        return err(IDL_DUPLICATE_FIELD, format!("BSON field '{}.$db' is a duplicate field", name));
     }
-    if get(b, b"writeConcern").is_some() && name == b"aggregate" {
+    if get(b, b"writeConcern").is_some() && name == "aggregate" {
         return err(PARSE, "Aggregation explain does not support the 'writeConcern' option");
     }
-    if get(b, b"explain").is_some() && name == b"aggregate" {
+    if get(b, b"explain").is_some() && name == "aggregate" {
         return err(PARSE, "The 'explain' option is illegal when an explain verbosity is also provided");
     }
-    if iter(b).next().is_some_and(|e| e.key == b"bulkWrite") {
+    if name == "bulkWrite" {
         if cx.db != "admin" {
             return err(UNAUTHORIZED, "bulkWrite may only be run against the admin database.");
         }
-        crate::commands::cmd::known("bulkWrite", b)?;
+        crate::commands::cmd::known(command, b)?;
         let (db, one) = crate::commands::bulk::to_explain(b)?;
         return explain_in(cx, &db, &one, b, run, false, o);
     }
@@ -579,8 +578,8 @@ pub fn may(cx: &mut Cx, db: &str, coll: &str, name: &str, b: &[u8]) -> Res<()> {
     let acts: &[&str] = match name {
         "update" => &["update"],
         "delete" => &["remove"],
-        "findAndModify" | "findandmodify" if opt_bool(b, "remove", false) => &["find", "remove"],
-        "findAndModify" | "findandmodify" => &["find", "update"],
+        "findAndModify" if opt_bool(b, "remove", false) => &["find", "remove"],
+        "findAndModify" => &["find", "update"],
         _ => &["find"],
     };
     for a in acts {
@@ -591,8 +590,9 @@ pub fn may(cx: &mut Cx, db: &str, coll: &str, name: &str, b: &[u8]) -> Res<()> {
 /// The same in any database. `command`: what the client asked to have explained.
 fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowed: bool, o: &mut Vec<u8>) -> Res<()> {
     let Some(first) = iter(b).next() else { return err(COMMAND_NOT_FOUND, "Explain failed due to unknown command: ") };
-    let name = key_str(first.key)?;
-    crate::commands::cmd::known(name, b)?;
+    let Some(known) = table::named(key_str(first.key)?) else { return err(COMMAND_NOT_FOUND, format!("Explain failed due to unknown command: {}", key_str(first.key)?)) };
+    let name = known.name;
+    crate::commands::cmd::known(known, b)?;
     let coll = match first.as_str() {
         Some("") => return err(INVALID_NAMESPACE, format!("Invalid namespace specified: {db}")),
         Some(c) => c,
@@ -660,7 +660,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
                 (q.skip, q.limit) = (opt_int(b, "skip", 0), opt_int(b, "limit", 0).abs());
             }
         }
-        "findAndModify" | "findandmodify" => {
+        "findAndModify" => {
             q.filter = cx.filter(get(b, b"query").filter(|q| !q.is_nullish()))?;
             crate::commands::cmd::modification(cx, b)?;
             if c.is_none() && crate::commands::admin::colls(&cx.srv.db, db)?.is_empty() {
@@ -700,8 +700,8 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
                 _ => "DELETE",
             };
         }
-        "aggregate" | "mapReduce" | "mapreduce" => {
-            let reduces = matches!(name, "mapReduce" | "mapreduce");
+        "aggregate" | "mapReduce" => {
+            let reduces = matches!(name, "mapReduce");
             let (mut a, mut stages) = if !reduces {
                 (open_agg(cx, &body)?.0, get(&body, b"pipeline").iter().flat_map(|p| p.items()).map(|s| s.v.to_vec()).collect::<Vec<_>>())
             } else {
@@ -779,7 +779,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
         _ => return err(COMMAND_NOT_FOUND, format!("Explain failed due to unknown command: {name}")),
     }
     let quick = counted.is_some() || s.name == "COUNT" && matches!(q.filter, M::True) && q.hint.is_none();
-    if !matches!(name, "aggregate" | "mapReduce" | "mapreduce") && !view {
+    if !matches!(name, "aggregate" | "mapReduce") && !view {
         s.filter = Part::read(&filter);
         (s.sort, s.keys, s.bounded) = (q.sort.clone(), q.keys, q.bounds.is_some());
         s.hinted |= q.hint.is_some();

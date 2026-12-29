@@ -555,8 +555,10 @@ pub struct Wrote {
     /// The _id of the document an upsert made.
     pub made: Option<V<'static>>,
 }
-pub(super) fn not_stable(name: &str) -> Err {
-    let msg = format!("Provided apiStrict:true, but the command {name} is not in API Version 1. Information on supported commands and migrations in API Version 1 can be found at https://dochub.mongodb.org/core/manual-versioned-api.");
+/// Refuses a command that is not in the stable API, or by a name (`given`) that is not.
+pub(super) fn not_stable(command: &Command, given: &str) -> Err {
+    let name = command.name;
+    let msg = if given != name && !matches!(name, "isMaster" | "mapReduce") { format!("Command invocation with name '{given}' is not allowed in 'apiStrict' mode, use '{name}' instead") } else { format!("Provided apiStrict:true, but the command {name} is not in API Version 1. Information on supported commands and migrations in API Version 1 can be found at https://dochub.mongodb.org/core/manual-versioned-api.") };
     Err { code: API_STRICT_ERROR, msg, extra: vec![] }
 }
 /// What a command calls the parts of an update or delete.

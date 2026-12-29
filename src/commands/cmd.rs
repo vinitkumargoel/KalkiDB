@@ -4,6 +4,7 @@ mod cursors;
 mod wire;
 mod writes;
 
+use crate::commands::table::{self, AtRouter, Command, Need, OnSecondary, Op, Sort, row, ADMIN, ENDS_TXN, ENDS_WITH_CLIENT, IN_TXN, NO_DISK, QUIET, RAW, READS, RETRYABLE, SECRET, STABLE, URGENT, UUID, UUID_FIRST, WRITES};
 use crate::types::show;
 use crate::base::report;
 use crate::base::events;
@@ -16,13 +17,10 @@ use crate::base::fail;
 use crate::base::lock::Mutex;
 use crate::commands::admin;
 use crate::pipeline::agg::{self, Agg, Env, Stage};
-use crate::commands::analyze;
-use crate::commands::apply;
 use crate::commands::auth::{self, Scram};
 use crate::types::bson::*;
 use crate::commands::bulk;
 use crate::commands::check;
-use crate::sharding::cluster;
 use crate::base::compress;
 use crate::types::collation::{self, Rule};
 use crate::base::err::*;
@@ -59,7 +57,6 @@ use crate::storage::store::{Catalog, Coll, Db, Made, USED, USES};
 use crate::network::tls::Tls;
 use crate::storage::txn::{self, Held};
 use crate::language::update::Update;
-use crate::commands::upkeep;
 use crate::commands::users;
 use crate::base::waits;
 use crate::base::work;
@@ -76,8 +73,8 @@ pub use wire::{handle, LARGE, large, name_of, only_reads, pack, MORE_TO_COME, EX
 #[cfg(feature = "embed")]
 pub use wire::{sent, direct};
 use wire::LONG;
-pub use args::{by_id, generic, options, known, collation, collate, hint, natural, sort};
-use args::{takes, unknown, names, STABLE, stable};
+pub use args::{by_id, generic, known, collation, collate, hint, natural, sort};
+use args::{takes, unknown, names, stable};
 pub use cursors::open_cursor;
 use cursors::{get_more, kill_cursors};
 #[allow(unused_imports)] // some are for the embed build, or for other files alone
@@ -435,6 +432,9 @@ pub struct Cx<'a> {
     pub body: &'a [u8],
     pub seqs: &'a [(&'a str, &'a [u8])],
     pub db: &'a str,
+    /// Its row in the table of commands.
+    pub command: &'static Command,
+    /// Its name there, whichever of its names the client used.
     pub name: &'a str,
     pub arg: El<'a>,
     pub run: Run,
@@ -445,17 +445,12 @@ pub struct Cx<'a> {
     pub nmod: i64,
     /// Is a cursor left open?
     pub open: bool,
-    /// For the profiler: the cursor's id, and the command that opened it.
-    pub cursor: (i64, Option<Vec<u8>>),
-    /// For the profiler: what it has told of the statements so far, as keys, documents, and the counts of did and nmod.
-    pub told: Option<[i64; 6]>,
+    /// What the profiler is told, where that differs from the message.
+    pub record: Record,
     /// The primary did its writes, and waited for the others.
     afar: bool,
     /// Statements of a write command, or documents to insert.
     pub parts: u64,
-    /// The profiler's view, when it differs from the message.
-    pub ns: Option<String>,
-    pub command: Option<Vec<u8>>,
     pub lsn: u64,
     /// The reply is complete, with its "ok".
     ok: bool,
@@ -482,6 +477,16 @@ pub struct Cx<'a> {
     streaming: bool,
     /// What it waits for, when that is known.
     news: Option<Watch>,
+}
+/// What the profiler, the list of slow commands and errors say of a command besides what its message does.
+#[derive(Default)]
+pub struct Record {
+    pub ns: Option<String>,
+    pub command: Option<Vec<u8>>,
+    /// The cursor's id, and the command that opened it.
+    pub cursor: (i64, Option<Vec<u8>>),
+    /// What has been told of the statements so far, as keys, documents, and the counts of did and nmod.
+    pub told: Option<[i64; 6]>,
 }
 #[derive(Default)]
 struct Asks {
@@ -527,42 +532,104 @@ impl<'a> Iterator for Docs<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
-pub enum Need {
-    None,
-    Signed,
-    Ns(&'static str),
-    Db(&'static str),
-    Cluster(&'static str),
-    /// On what the first field names in full: a collection, or a database as a whole.
-    Of(&'static str),
-}
-pub type Run1 = fn(&mut Cx, &mut Vec<u8>) -> Res<()>;
-/// A command: what runs it, what it takes to be allowed, and whether it always leaves the network thread.
-pub struct Spec(pub Run1, pub Need, pub bool);
-
-pub fn spec(name: &str) -> Option<Spec> {
-    use Need::*;
-    Some(match name {
-        "find" => Spec(find, Ns("find"), false),
-        "analyzeShardKey" => Spec(analyze::run, Of("analyzeShardKey"), true),
-        "configureQueryAnalyzer" => Spec(analyze::configure, Of("configureQueryAnalyzer"), true),
-        "insert" => Spec(insert, Ns("insert"), false),
-        "update" => Spec(update, Ns("update"), false),
-        "delete" => Spec(delete, Ns("remove"), false),
-        "getMore" => Spec(get_more, Signed, false),
-        "bulkWrite" => Spec(bulk::bulk_write, Signed, false),
-        "aggregate" => Spec(aggregate, Signed, false),
-        "mapReduce" | "mapreduce" => Spec(crate::commands::mapreduce::run, Signed, true),
-        "findAndModify" | "findandmodify" => Spec(find_and_modify, Ns("find"), false),
-        "count" => Spec(count, Ns("find"), false),
-        "distinct" => Spec(distinct, Ns("find"), false),
-        "killCursors" => Spec(kill_cursors, Signed, false),
-        "commitTransaction" | "abortTransaction" => Spec(end_txn, Signed, false),
-        "explain" => Spec(explain::explain, Signed, true),
-        _ => return cluster::spec(name).or_else(|| shard::spec(name)).or_else(|| router::spec(name)).or_else(|| users::spec(name)).or_else(|| server::spec(name)).or_else(|| failpoint::spec(name)).or_else(|| upkeep::spec(name)).or_else(|| state::spec(name)).or_else(|| apply::spec(name)).or_else(|| admin::spec(name)),
-    })
-}
+/// Reading and writing documents. The other lists are in the modules that administer.
+pub const COMMANDS: &[Command] = &[
+    row("find", find, Need::Ns("find"))
+        .options(&[
+            "filter", "limit", "singleBatch", "batchSize", "projection", "sort", "skip", "hint", "collation", "let", "max", "min", "returnKey",
+            "showRecordId", "tailable", "awaitData", "noCursorTimeout", "allowPartialResults", "allowDiskUse", "oplogReplay",
+            "includeQueryStatsMetrics", "collectionUUID",
+        ])
+        .with(READS | IN_TXN | QUIET | NO_DISK | ENDS_WITH_CLIENT | UUID | UUID_FIRST | RAW | STABLE)
+        .secondary(OnSecondary::IfAsked)
+        .router(AtRouter::AsksShards)
+        .counts(Op::Find, Sort::Read, Some(0)),
+    row("insert", insert, Need::Ns("insert"))
+        .options(&["documents", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "collectionUUID"])
+        .with(WRITES | RETRYABLE | IN_TXN | UUID | RAW | STABLE)
+        .secondary(OnSecondary::Refuses)
+        .router(AtRouter::AsksShards)
+        .counts(Op::Insert, Sort::Write, Some(2)),
+    row("update", update, Need::Ns("update"))
+        .options(&["updates", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "let", "collectionUUID"])
+        .with(WRITES | RETRYABLE | IN_TXN | UUID | RAW | STABLE)
+        .secondary(OnSecondary::Refuses)
+        .router(AtRouter::AsksShards)
+        .counts(Op::Update, Sort::Write, Some(3)),
+    row("delete", delete, Need::Ns("remove"))
+        .options(&["deletes", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "let", "collectionUUID"])
+        .with(WRITES | RETRYABLE | IN_TXN | UUID | RAW | STABLE)
+        .secondary(OnSecondary::Refuses)
+        .router(AtRouter::AsksShards)
+        .counts(Op::Delete, Sort::Write, Some(4)),
+    row("getMore", get_more, Need::Signed)
+        .options(&["collection", "batchSize", "includeQueryStatsMetrics", "term", "lastKnownCommittedOpTime"])
+        .with(READS | IN_TXN | QUIET | NO_DISK | ENDS_WITH_CLIENT | RAW | STABLE)
+        .router(AtRouter::Runs)
+        .counts(Op::GetMore, Sort::Read, Some(1)),
+    row("bulkWrite", bulk::bulk_write, Need::Signed)
+        .options(&["ops", "nsInfo", "ordered", "errorsOnly", "cursor", "let", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds"])
+        .with(WRITES | RETRYABLE | IN_TXN | RAW | STABLE)
+        .secondary(OnSecondary::Refuses)
+        .router(AtRouter::Runs)
+        .counts(Op::Other, Sort::Write, None),
+    row("aggregate", aggregate, Need::Signed)
+        .options(&[
+            "pipeline", "includeQueryStatsMetrics", "cursor", "allowDiskUse", "hint", "collation", "let", "explain", "bypassDocumentValidation",
+            "collectionUUID",
+        ])
+        .with(WRITES | READS | IN_TXN | QUIET | NO_DISK | ENDS_WITH_CLIENT | UUID | UUID_FIRST | RAW | STABLE)
+        .secondary(OnSecondary::IfAsked)
+        .router(AtRouter::AsksShards)
+        .counts(Op::Aggregate, Sort::Read, Some(5)),
+    row("mapReduce", crate::commands::mapreduce::run, Need::Signed)
+        .alias(&["mapreduce"])
+        .pooled()
+        .options(&["map", "reduce", "out", "query", "sort", "collation", "limit", "finalize", "scope", "jsMode", "verbose", "bypassDocumentValidation"])
+        .secondary(OnSecondary::IfAsked)
+        .router(AtRouter::AsksShards)
+        .usage(8),
+    row("findAndModify", find_and_modify, Need::Ns("find"))
+        .alias(&["findandmodify"])
+        .options(&[
+            "query", "update", "remove", "sort", "new", "fields", "upsert", "arrayFilters", "hint", "collation", "let",
+            "bypassDocumentValidation", "bypassEmptyTsReplacement",
+        ])
+        .with(WRITES | RETRYABLE | IN_TXN | RAW | STABLE)
+        .secondary(OnSecondary::Refuses)
+        .router(AtRouter::AsksShards)
+        .counts(Op::Other, Sort::Write, Some(6)),
+    row("count", count, Need::Ns("find"))
+        .options(&["query", "includeQueryStatsMetrics", "limit", "skip", "hint", "collation", "fields"])
+        .with(READS | QUIET | NO_DISK | ENDS_WITH_CLIENT | RAW | STABLE)
+        .secondary(OnSecondary::IfAsked)
+        .router(AtRouter::AsksShards)
+        .counts(Op::Other, Sort::Read, Some(5)),
+    row("distinct", distinct, Need::Ns("find"))
+        .options(&["key", "includeQueryStatsMetrics", "query", "collation", "hint"])
+        .with(READS | IN_TXN | QUIET | NO_DISK | ENDS_WITH_CLIENT | RAW)
+        .secondary(OnSecondary::IfAsked)
+        .router(AtRouter::AsksShards)
+        .counts(Op::Other, Sort::Read, Some(5)),
+    row("killCursors", kill_cursors, Need::Signed).options(&["cursors"]).with(IN_TXN | QUIET | RAW | STABLE).router(AtRouter::Runs).usage(7),
+    row("commitTransaction", end_txn, Need::Signed)
+        .options(&["txnRetryCounter", "recoveryToken"])
+        .with(WRITES | IN_TXN | ENDS_TXN | URGENT | STABLE)
+        .secondary(OnSecondary::Refuses)
+        .router(AtRouter::AsksShards),
+    row("abortTransaction", end_txn, Need::Signed)
+        .options(&["txnRetryCounter", "recoveryToken"])
+        .with(WRITES | IN_TXN | ENDS_TXN | URGENT | STABLE)
+        .secondary(OnSecondary::Refuses)
+        .router(AtRouter::AsksShards),
+    row("explain", explain::explain, Need::Signed)
+        .pooled()
+        .options(&["verbosity"])
+        .with(READS | ENDS_WITH_CLIENT | RAW | STABLE)
+        .secondary(OnSecondary::IfAsked)
+        .router(AtRouter::AsksShards)
+        .usage(8),
+];
 
 pub fn write_error(e: &Err, o: &mut Vec<u8>) {
     crate::commands::diary::met(e, 0);
@@ -581,11 +648,11 @@ fn in_script(e: Err, name: &str, ns: &str) -> Err {
     if !crate::scripts::js::has_failed() || e.msg.contains("xecutor error during ") {
         return e;
     }
-    match name.to_ascii_lowercase().as_str() {
-        "getmore" => Err { msg: format!("Executor error during getMore :: caused by :: {}", e.msg), ..e },
+    match name {
+        "getMore" => Err { msg: format!("Executor error during getMore :: caused by :: {}", e.msg), ..e },
         "find" => e.during("find", ns),
         "update" | "delete" => e.writing(name),
-        "findandmodify" => e.writing("findAndModify"),
+        "findAndModify" => e.writing(name),
         _ => Err { msg: format!("Executor error during {name} command on namespace: {ns} :: caused by :: {}", e.msg), ..e },
     }
 }
@@ -658,7 +725,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if strict && named.is_none() {
         return fail(&Err { code: IDL_FAILED_TO_PARSE, msg: format!("BSON field '{name}.$db' is missing but a required field"), extra: vec![] }, o);
     }
-    if let Some(Err(e)) = named.map(|e| check::option(name, &e, body)) {
+    if let Some(Err(e)) = named.map(|e| check::db_name(name, &e)) {
         return fail(&e, o);
     }
     let db = named.and_then(|e| e.as_str()).unwrap_or("admin");
@@ -666,38 +733,36 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if !crate::storage::store::valid_db(db) {
         return fail(&Err { code: INVALID_NAMESPACE, msg: format!("Invalid database name: '{}'", &db[..(0..=db.len().min(80)).rev().find(|&i| db.is_char_boundary(i)).unwrap()]), extra: vec![] }, o);
     }
-    let Some(sp) = spec(name) else {
+    let Some(command) = table::find(name) else {
         events::note(Event::UnknownCommand, 1);
         return fail(&Err { code: COMMAND_NOT_FOUND, msg: format!("no such command: '{name}'"), extra: vec![] }, o);
     };
+    let (alias, name) = (name, command.name);
     // a command that a fail point meets may have to sleep, and batches that follow each other would hold up other clients
     let test = failpoint::any();
     work::urgent(match name {
-        "currentOp" | "killOp" | "serverStatus" | "replSetGetStatus" | "killSessions" | "killAllSessions" | "killAllSessionsByPattern" | "shutdown" => true,
-        // others may wait for what the transaction holds, on every thread there is
-        "commitTransaction" | "abortTransaction" => true,
         "aggregate" => db == "admin" && get(body, b"pipeline").and_then(|p| iter(p.v).next()).is_some_and(|s| s.t == DOC && get(s.v, b"$currentOp").is_some()),
         "getMore" => db == "admin" && opt_str(body, "collection") == Some("$cmd.aggregate"), // the rest of its list
-        _ => false,
+        _ => command.has(URGENT),
     });
     // while the disk holds up a network thread, whatever changes something would hold up the others too
-    let stuck = crate::base::work::STUCK.load(Relaxed) && !only_reads(name.as_bytes());
-    if (sp.2 || test || stuck || sess.exhaust && name == "getMore") && !pooled {
+    let stuck = crate::base::work::STUCK.load(Relaxed) && !command.has(NO_DISK);
+    if (command.pooled || test || stuck || sess.exhaust && name == "getMore") && !pooled {
         return Ran::Moves;
     }
     let (some, mut halt) = (std::cell::OnceCell::new(), Halt::No);
-    if db != "admin" && !matches!(name, "find" | "insert" | "update" | "delete" | "getMore" | "aggregate") && server::admin_only(name) {
-        if opt_bool(body, "apiStrict", false) && opt_str(body, "apiVersion") == Some("1") && !STABLE.contains(&name) {
-            return fail(&not_stable(name), o);
+    if db != "admin" && command.has(ADMIN) {
+        if opt_bool(body, "apiStrict", false) && opt_str(body, "apiVersion") == Some("1") && !command.has(STABLE) {
+            return fail(&not_stable(command, alias), o);
         }
-        if txn::barred(name, body) {
+        if barred(command, body) {
             return fail(&Err { code: OPERATION_NOT_SUPPORTED_IN_TRANSACTION, msg: format!("Cannot run '{name}' in a multi-document transaction."), extra: vec![] }, o);
         }
         return fail(&Err { code: UNAUTHORIZED, msg: format!("{name} may only be run against the admin database."), extra: vec![] }, o);
     }
     let mut cx = Cx::new(srv, sess, stats, body, seqs, db, name, arg, Run::default(), until);
     let profiling = srv.db.profiling.load(Relaxed);
-    cx.run.unchecked = matches!(name, "aggregate" | "mapReduce" | "mapreduce") && opt_bool(body, "bypassDocumentValidation", false);
+    cx.run.unchecked = matches!(name, "aggregate" | "mapReduce") && opt_bool(body, "bypassDocumentValidation", false);
     // one of 16 short commands is timed for all of them
     let weight = if pooled { 1 } else { 16 * (stats.get(status::REQUESTS) % 16 == 0) as u64 };
     let before = waits::begin(name);
@@ -711,9 +776,8 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         let whole = if matches!(name, "aggregate" | "currentOp") { "$cmd.aggregate" } else { "$cmd" };
         let coll = if name == "getMore" { opt_str(body, "collection") } else { arg.as_str().filter(|_| name != "drop") };
         let ns = format!("{db}.{}", coll.unwrap_or(whole));
-        let command = shown(name, body);
-        cx.run.gone = matches!(name, "find" | "getMore" | "aggregate" | "count" | "distinct" | "explain" | "validate").then(|| cx.sess.gone.clone());
-        let i = OpInfo { id, conn: cx.sess.id, who: cx.sess.who.clone(), users: cx.sess.users.clone(), start: Instant::now().checked_sub(before).unwrap_or_else(Instant::now), kind: op_kind(name), ns, command, killed, waits: waits::show(), cursor: Mutex::default() };
+        cx.run.gone = command.has(ENDS_WITH_CLIENT).then(|| cx.sess.gone.clone());
+        let i = OpInfo { id, conn: cx.sess.id, who: cx.sess.who.clone(), users: cx.sess.users.clone(), start: Instant::now().checked_sub(before).unwrap_or_else(Instant::now), kind: command.kind(), ns, command: shown(command, body), killed, waits: waits::show(), cursor: Mutex::default() };
         srv.ops.lock().unwrap().insert(id, Arc::new(i));
         Some(Listed(srv, id))
     } else {
@@ -731,8 +795,8 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     let several = replicated && srv.repl.as_ref().is_some_and(|r| r.several());
     let wrote = if replicated { srv.db.log.written() } else { 0 };
     let gone = srv.db.log.gone();
-    let right = |cx: &mut Cx| if matches!(name, "find" | "aggregate" | "createIndexes" | "dropIndexes" | "collMod" | "drop") && arg.t == STR { cx.ns().and_then(|ns| cx.meant("collectionUUID", &ns)) } else { Ok(()) };
-    let r = cx.versioned().and_then(|_| cx.allowed(sp.1)).and_then(|_| if test && until.is_none() { failpoint::command(&mut cx) } else { Ok(()) }).and_then(|_| cx.common()).and_then(|_| if part == Part::Shard { shard::enter(&mut cx) } else { Ok(()) }).and_then(|_| if replicated { cx.member().map_err(|e| cx.unsigned(e)) } else { Ok(()) }).and_then(|_| state::start(&mut cx)).and_then(|_| right(&mut cx)).and_then(|_| {
+    let right = |cx: &mut Cx| if command.has(UUID_FIRST) && arg.t == STR { cx.ns().and_then(|ns| cx.meant("collectionUUID", &ns)) } else { Ok(()) };
+    let r = cx.versioned().and_then(|_| cx.allowed(command.need())).and_then(|_| if test && until.is_none() { failpoint::command(&mut cx) } else { Ok(()) }).and_then(|_| cx.common()).and_then(|_| if part == Part::Shard { shard::enter(&mut cx) } else { Ok(()) }).and_then(|_| if replicated { cx.member().map_err(|e| cx.unsigned(e)) } else { Ok(()) }).and_then(|_| state::start(&mut cx)).and_then(|_| right(&mut cx)).and_then(|_| {
         if test {
             halt = failpoint::write(name, body, seqs, |i| cx.held.as_ref().is_some_and(|h| h.done(cx.stmt(i)).is_some()));
             match halt {
@@ -744,12 +808,12 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         }
         match part {
             Part::None | Part::Config => {}
-            Part::Router => return router::run(&mut cx, sp.0, o),
+            Part::Router => return router::run(&mut cx, command.run, o),
             Part::Shard => shard::entered(&mut cx)?,
         }
         loop {
             // a collection that was dropped or renamed in between is looked up again
-            match sp.0(&mut cx, o) {
+            match (command.run)(&mut cx, o) {
                 Err(e) if e.code == MOVED => o.truncate(mark),
                 r => return r,
             }
@@ -779,7 +843,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         Err(e) if e.code == OFFLOAD => return Ran::Moves,
         Err(e) if e.code == LATER => {
             waits::over();
-            return Ran::Waits(cx.until.unwrap(), if matches!(name, "hello" | "isMaster" | "ismaster") { News::Set } else { cx.news.take().map_or(News::Any, News::Of) });
+            return Ran::Waits(cx.until.unwrap(), if matches!(name, "hello" | "isMaster") { News::Set } else { cx.news.take().map_or(News::Any, News::Of) });
         }
         Err(e) => {
             // a command that got as far as running waits for its concern even so
@@ -792,10 +856,10 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
                 c.put_error(&w, &mut o);
                 o
             });
-            let mut e = in_script(e, name, &cx.ns.take().unwrap_or_else(|| arg.as_str().map_or_else(|| format!("{db}.$cmd.{name}"), |c| format!("{db}.{c}"))));
+            let mut e = in_script(e, name, &cx.record.ns.take().unwrap_or_else(|| arg.as_str().map_or_else(|| format!("{db}.$cmd.{name}"), |c| format!("{db}.{c}"))));
             let label = match txn {
-                Some(true) if if op_ends(name) { (txn::transient(e.code) && !txn::retriable(e.code)) && (e.code != NO_SUCH_TRANSACTION || short.is_none()) } else { txn::transient(e.code) || part == Part::Router && crate::sharding::across::transient(e.code) } => "TransientTransactionError",
-                Some(t) if txn::retriable(e.code) && (!t || op_ends(name)) => "RetryableWriteError",
+                Some(true) if if command.ends_txn() { (txn::transient(e.code) && !txn::retriable(e.code)) && (e.code != NO_SUCH_TRANSACTION || short.is_none()) } else { txn::transient(e.code) || part == Part::Router && crate::sharding::across::transient(e.code) } => "TransientTransactionError",
+                Some(t) if txn::retriable(e.code) && (!t || command.ends_txn()) => "RetryableWriteError",
                 _ => "",
             };
             let mut labels = vec![];
@@ -840,7 +904,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
                 unmet = true;
                 c.put_error(&e, o);
             }
-            if let Some(w) = cx.fault.concern.take().filter(|_| session::writes(name) && (name != "aggregate" || agg_writes(body))) {
+            if let Some(w) = cx.fault.concern.take().filter(|_| command.has(WRITES) && (name != "aggregate" || agg_writes(body))) {
                 o.doc("writeConcernError", &w);
                 if !cx.ok {
                     o.f64("ok", 1.0);
@@ -850,7 +914,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
                     if l.len() > EMPTY.len() {
                         o.raw(ARRAY, b"errorLabels", l);
                     }
-                } else if (txn == Some(false) || op_ends(name)) && txn::retriable(opt_int(&w, "code", 0) as i32) {
+                } else if (txn == Some(false) || command.ends_txn()) && txn::retriable(opt_int(&w, "code", 0) as i32) {
                     o.raw(ARRAY, b"errorLabels", &V::array([V::str("RetryableWriteError")]).b);
                 }
             }
@@ -860,30 +924,18 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
             None
         }
     };
-    // which counter, and whether it is a command, a read or a write
-    let (k, sort) = match name {
-        "insert" => (0, 2),
-        "find" => (1, 1),
-        "update" => (2, 2),
-        "delete" => (3, 2),
-        "getMore" => (4, 1),
-        "aggregate" => (6, 1),
-        "count" | "distinct" => (5, 1),
-        "findAndModify" | "findandmodify" | "bulkWrite" => (5, 2),
-        _ => (5, 0),
-    };
     if name != "bulkWrite" {
-        stats.add(status::OPS + k, cx.parts.max(1));
+        stats.add(status::OPS + command.op as usize, cx.parts.max(1));
     }
     // what isn't well formed was never the command it names
     match &failed {
         Some(e) if matches!(e.code, TYPE | 40413..=IDL_UNKNOWN_FIELD) => stats.add(status::FAILED, 1),
-        _ => stats.command(name, failed.is_some()),
+        _ => stats.command(command.place, failed.is_some()),
     }
     if cx.run.new.is_some() && failed.is_none() {
         seen::plan(&cx);
     }
-    if sort == 1 || matches!(name, "count" | "distinct") {
+    if command.sort == Sort::Read {
         let sampled = if pooled { chance::random_u64() % seen::ONE_IN == 0 } else { weight > 0 && stats.get(status::REQUESTS) % (seen::ONE_IN / 16 * 16) == 0 };
         if let Some(t) = start.filter(|_| sampled && failed.is_none()) {
             seen::query(&cx, t.elapsed().as_micros() as i64);
@@ -893,7 +945,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         stats.add(status::SCANS, cx.run.scans);
         stats.add(status::SORTS, cx.run.sorts);
     }
-    if sort == 1 && k != 4 {
+    if command.sort == Sort::Read && command.op != Op::GetMore {
         // only the first statement of a transaction says how all of it reads
         let level = cx.asks.concern.filter(|_| cx.asks.txn != 1).unwrap_or(0);
         stats.add(status::LEVEL + level + if cx.asks.txn > 0 { status::IN_TXN } else { 0 }, 1);
@@ -914,29 +966,21 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         Some(e) if e.code == INTERRUPTED && cx.sess.gone.load(Relaxed) => events::note(Event::Left, 1),
         _ => {}
     }
-    if sort > 0 {
+    if command.sort != Sort::Command {
         for (i, n) in cx.did.into_iter().enumerate().filter(|x| x.1 > 0) {
             stats.add(status::DOCS + i, n as u64);
         }
-        if sort == 1 || k == 5 {
+        if command.sort == Sort::Read || command.op == Op::Other {
             stats.add(status::DOCS + 3, cx.nret as u64);
         }
         stats.add(status::KEYS_SEEN, cx.run.keys);
         stats.add(status::DOCS_SEEN, cx.run.docs);
     }
     if let Some(t) = start.filter(|_| weight > 0) {
-        stats.add(status::TIME + sort, t.elapsed().as_micros() as u64 * weight);
+        stats.add(status::TIME + command.sort as usize, t.elapsed().as_micros() as u64 * weight);
     }
-    // for top; k numbers the kinds as USES does for the first five
-    let kind = match name {
-        "bulkWrite" => None, // counts each of its operations
-        "create" | "collMod" | "compact" | "killCursors" => Some(7),
-        "listIndexes" | "collStats" | "explain" | "planCacheClear" => Some(8),
-        "createIndexes" | "dropIndexes" | "deleteIndexes" | "reIndex" => Some(9),
-        "mapReduce" | "mapreduce" => Some(8),
-        _ => (sort > 0).then(|| [2, 0, 3, 4, 1, 5 + (sort == 2) as usize, 5][k]),
-    };
-    if let Some(kind) = kind {
+    // for top
+    if let Some(kind) = command.usage {
         if kind == 7
             && failed.is_none()
             && let Ok(ns) = cx.ns()
@@ -945,7 +989,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         }
         let each = match kind {
             3 | 4 => cx.parts.max(1),
-            _ if name.starts_with("map") => 2, // MongoDB counts the aggregate that it runs too
+            _ if name == "mapReduce" => 2, // MongoDB counts the aggregate that it runs too
             _ => 1,
         };
         USED.with_borrow(|u| {
@@ -970,9 +1014,9 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if !several && (exact || cx.concern.as_ref().is_some_and(|c| c.j || c.majority())) {
         cx.lsn = srv.db.log.written();
     }
-    if matches!(name, "insert" | "update" | "delete" | "findAndModify" | "findandmodify" | "bulkWrite" | "commitTransaction" | "abortTransaction") || name == "aggregate" && agg_writes(body) {
+    if command.is_retryable() || command.ends_txn() || name == "aggregate" && agg_writes(body) {
         srv.wrote();
-    } else if op_writes(name) {
+    } else if !command.has(QUIET) {
         srv.ring();
     }
     if cx.fault.close || matches!(halt, Halt::After(_)) {
@@ -982,8 +1026,8 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if several {
         let r = srv.repl.as_ref().unwrap();
         let now = srv.db.log.written();
-        let ends = op_ends(name);
-        let waits = if exact { true } else { (cx.concern.is_some() || now != wrote && session::writes(name)) && (ends || txn != Some(true)) || name == "commitTransaction" };
+        let ends = command.ends_txn();
+        let waits = if exact { true } else { (cx.concern.is_some() || now != wrote && command.has(WRITES)) && (ends || txn != Some(true)) || name == "commitTransaction" };
         if waits && !cx.afar && failed.is_none() && !unmet {
             let mut concern = if exact { None } else { cx.concern.take() }.unwrap_or_else(|| r.usual());
             if exact {
@@ -1011,7 +1055,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
             srv.db.log.ask_sync(now);
             srv.repl.iter().for_each(|r| r.commit(srv));
         }
-        if !several && (txn != Some(true) && now != wrote && cx.concern.is_none() && op_writes(name) || name == "commitTransaction" && cx.concern.is_none()) {
+        if !several && (txn != Some(true) && now != wrote && cx.concern.is_none() && !command.has(QUIET) || name == "commitTransaction" && cx.concern.is_none()) {
             cx.lsn = now;
         }
         let ts = srv.db.log.ts.load(Acquire);
@@ -1034,7 +1078,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     }
     if (cx.lsn > 0 || owes.is_some()) && crate::commands::recent::watched() {
         // the reply is held back until the write is safe, by a thread that no longer has the command
-        let ns = cx.ns.take().unwrap_or_else(|| arg.as_str().map_or_else(|| format!("{db}.$cmd"), |c| format!("{db}.{c}")));
+        let ns = cx.record.ns.take().unwrap_or_else(|| arg.as_str().map_or_else(|| format!("{db}.$cmd"), |c| format!("{db}.{c}")));
         let tail = waits::Tail { name: name.into(), ns, who: cx.sess.who.clone() };
         match &mut owes {
             Some(w) => w.tail = Some(tail),
@@ -1054,12 +1098,9 @@ fn agg_writes(body: &[u8]) -> bool {
 fn is_change_stream(body: &[u8]) -> bool {
     get(body, b"pipeline").is_some_and(|p| p.t == ARRAY && iter(p.v).next().is_some_and(|s| s.t == DOC && get(s.v, b"$changeStream").is_some()))
 }
-fn op_ends(name: &str) -> bool {
-    matches!(name, "commitTransaction" | "abortTransaction")
-}
-/// Commands that change data others see.
-fn op_writes(name: &str) -> bool {
-    !matches!(name, "find" | "aggregate" | "getMore" | "count" | "distinct" | "hello" | "isMaster" | "ping" | "killCursors" | "replSetHeartbeat" | "replSetUpdatePosition" | "_pullRecords" | "_copyData")
+/// Is this a statement of a transaction, with a command that none can hold?
+fn barred(command: &Command, body: &[u8]) -> bool {
+    get(body, b"autocommit").is_some_and(|a| a.t == BOOL && !a.truthy()) && get(body, b"txnNumber").is_some_and(|n| n.t == I64) && !command.runs_in_txn()
 }
 /// Takes a command off the list of running ones, however it ends.
 struct Listed<'a>(&'a Server, i64);
@@ -1069,19 +1110,9 @@ impl Drop for Listed<'_> {
         waits::hide();
     }
 }
-pub fn op_kind(name: &str) -> &'static str {
-    match name {
-        "find" => "query",
-        "insert" => "insert",
-        "update" => "update",
-        "delete" => "remove",
-        "getMore" => "getmore",
-        _ => "command",
-    }
-}
 /// A command as others may see it: large parts cut, secrets left out.
-pub fn shown(name: &str, body: &[u8]) -> Vec<u8> {
-    let secret = matches!(name, "createUser" | "updateUser" | "saslStart" | "saslContinue" | "hello" | "isMaster" | "ismaster");
+pub fn shown(command: &Command, body: &[u8]) -> Vec<u8> {
+    let secret = command.has(SECRET);
     let named = cluster_part::part() == Part::Config && get(body, b"$as").is_some();
     if body.len() < 10_000 && !secret && !named {
         return body.to_vec();
@@ -1111,7 +1142,9 @@ impl<'a> Cx<'a> {
     /// A command that is about to run: it has found, changed and asked for nothing yet.
     #[allow(clippy::too_many_arguments)]
     fn new(srv: &'a Server, sess: &'a mut Session, stats: &'a Stats, body: &'a [u8], seqs: &'a [(&'a str, &'a [u8])], db: &'a str, name: &'a str, arg: El<'a>, run: Run, until: Option<Instant>) -> Cx<'a> {
-        Cx { srv, sess, body, seqs, db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], stmts: Default::default(), until, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false, news: None }
+        let command = table::named(name);
+        let name = command.map_or(name, |c| c.name);
+        Cx { srv, sess, body, seqs, db, command: command.unwrap_or(&table::NONE), name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, afar: false, parts: 0, record: Record::default(), lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], stmts: Default::default(), until, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false, news: None }
     }
     /// Runs a command that this one consists of, for the same user and with the same limits.
     pub fn within<T>(&mut self, db: &str, name: &str, arg: El, body: &[u8], f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
@@ -1141,7 +1174,7 @@ impl<'a> Cx<'a> {
             Some(c) if c.starts_with('.') => err(INVALID_NAMESPACE, format!("Collection names cannot start with '.': {c}")),
             Some(c) if c.contains('$') => match self.name {
                 "find" | "distinct" => err(INVALID_NAMESPACE, format!("Invalid collection name specified '{}.{c}'", self.db)),
-                "update" | "delete" | "findAndModify" | "findandmodify" => err(INVALID_NAMESPACE, format!("Invalid collection name: {c}")),
+                "update" | "delete" | "findAndModify" => err(INVALID_NAMESPACE, format!("Invalid collection name: {c}")),
                 _ => Ok(format!("{}.{c}", self.db)),
             },
             Some(c) if matches!(self.name, "update" | "delete") && self.db.len() + c.len() >= 255 => err(INVALID_NAMESPACE, format!("Fully qualified namespace is too long. Namespace: {}.{c} Max: 255", self.db)),
@@ -1230,7 +1263,7 @@ impl<'a> Cx<'a> {
         if self.sess.users.is_empty() {
             return err(UNAUTHORIZED, format!("Command {} requires authentication", self.name));
         }
-        err(UNAUTHORIZED, format!("not authorized on {} to execute command {}", self.db, show::json(&El { t: DOC, key: b"", v: &shown(self.name, self.body) })))
+        err(UNAUTHORIZED, format!("not authorized on {} to execute command {}", self.db, show::json(&El { t: DOC, key: b"", v: &shown(self.command, self.body) })))
     }
     /// Who has no right to it learns that first, and not whether this member would do it.
     fn unsigned(&mut self, e: Err) -> Err {
@@ -1307,7 +1340,7 @@ impl<'a> Cx<'a> {
             // a cursor goes on as it began
             return if get(rc, b"afterClusterTime").is_some() && self.held.is_none() { err(INVALID_OPTIONS, "afterClusterTime is not allowed for this command") } else { Ok(()) };
         }
-        let usual = if state::has_read_default() && self.held.is_none() && session::reads(self.name) && opt_str(rc, "level").is_none() { state::read_default() } else { "" };
+        let usual = if state::has_read_default() && self.held.is_none() && self.command.has(READS) && opt_str(rc, "level").is_none() { state::read_default() } else { "" };
         if self.held.is_none() && (!is_empty(rc) || !usual.is_empty()) {
             let level = opt_str(rc, "level").unwrap_or(usual);
             let after = get(rc, b"afterClusterTime").filter(|e| e.t == TS).map_or(0, |e| rd64(e.v));
@@ -1584,19 +1617,19 @@ impl<'a> Cx<'a> {
     }
     /// Refuses options that would change results if they were passed over.
     fn common(&mut self) -> Res<()> {
-        names(self.name, self.body)?;
-        if let Some((k, _)) = self.seqs.iter().find(|s| !takes(self.name, s.0.as_bytes())) {
+        names(self.command, self.body)?;
+        if let Some((k, _)) = self.seqs.iter().find(|s| !takes(self.command, s.0.as_bytes())) {
             return unknown(self.name, k.as_bytes());
         }
         check::once(self.name, self.body)?;
         expr::set_given(vec![]);
-        let strict = STABLE.contains(&self.name) && get(self.body, b"apiStrict").is_some_and(|x| x.truthy());
+        let strict = self.command.has(STABLE) && get(self.body, b"apiStrict").is_some_and(|x| x.truthy());
         work::set_strict(strict);
         for e in iter(self.body) {
             if strict {
                 stable(self.name, &e)?;
             }
-            check::option(self.name, &e, self.body)?;
+            check::option(self.command, &e, self.body)?;
             match e.key {
                 b"let" => expr::set_given(e.items().map(|e| String::from_utf8_lossy(e.key).into_owned()).collect()),
                 b"apiVersion" | b"apiStrict" | b"apiDeprecationErrors" if e.t == NULL => {}
@@ -1613,7 +1646,7 @@ impl<'a> Cx<'a> {
                 b"$clusterTime" => session::cluster_time(self.name, &e)?,
                 b"apiVersion" if e.as_str() != Some("1") => return err(API_VERSION_ERROR, "API version must be \"1\""),
                 b"apiStrict" | b"apiDeprecationErrors" if get(self.body, b"apiVersion").is_none() => return err(4886600, "Provided apiStrict and/or apiDeprecationErrors without passing apiVersion"),
-                b"apiStrict" if e.truthy() && !STABLE.contains(&self.name) => return Err(not_stable(self.name)),
+                b"apiStrict" if e.truthy() && (!self.command.has(STABLE) || self.arg.key != self.name.as_bytes()) => return Err(not_stable(self.command, &String::from_utf8_lossy(self.arg.key))),
                 b"txnNumber" | b"autocommit" | b"startTransaction" if e.is_nullish() => {}
                 b"txnNumber" if e.t != I64 => return err(TYPE, format!("BSON field '{}.txnNumber' is the wrong type '{}', expected type 'long'", self.name, type_name(e.t))),
                 b"autocommit" | b"startTransaction" if e.t != BOOL => return err(TYPE, format!("BSON field '{}.{}' is the wrong type '{}', expected type 'bool'", self.name, String::from_utf8_lossy(e.key), type_name(e.t))),
@@ -1629,6 +1662,9 @@ impl<'a> Cx<'a> {
                 }
                 b"writeConcern" => {
                     let c = Concern::parse(&e, self.name)?;
+                    if !e.is_nullish() && (!self.command.has(WRITES) || self.name == "setClusterParameter") {
+                        return err(INVALID_OPTIONS, "Command does not support writeConcern");
+                    }
                     if self.srv.repl.is_none() && !router::on() {
                         c.alone()?;
                     }

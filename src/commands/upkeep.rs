@@ -1,7 +1,8 @@
 //! Commands that look after collections: checking, measuring, converting and rebuilding them.
+use crate::commands::table::{AtRouter, Command, Need, OnSecondary, row, RAW, READS, WRITES};
 use crate::types::bson::*;
 use crate::types::collation;
-use crate::commands::cmd::{Cx, Need, Spec};
+use crate::commands::cmd::Cx;
 use crate::base::err::*;
 use crate::engine::exec::check_live;
 use crate::base::hash::{Md5, hex};
@@ -11,31 +12,23 @@ use crate::commands::rights::On;
 use crate::storage::store::{Coll, Data, valid_ns};
 use std::sync::Arc;
 
-pub fn spec(name: &str) -> Option<Spec> {
-    use Need::*;
-    Some(match name {
-        "dataSize" | "datasize" => Spec(data_size, Signed, true),
-        "reIndex" => Spec(re_index, Ns("reIndex"), true),
-        "convertToCapped" => Spec(convert, Ns("convertToCapped"), true),
-        "cloneCollectionAsCapped" => Spec(clone, Ns("find"), true),
-        "dbHash" | "dbhash" => Spec(db_hash, Db("dbHash"), true),
-        "filemd5" => Spec(file_md5, Signed, true),
-        "validateDBMetadata" => Spec(metadata, Signed, true),
-        "dbCheck" => Spec(db_check, Signed, true),
-        "autoCompact" => Spec(auto_compact, Cluster("compact"), false),
-        _ => return Option::None,
-    })
-}
-/// The options of these commands, for the check of unknown ones. The others take any.
-pub fn options(name: &str) -> Option<&'static [&'static str]> {
-    Some(match name {
-        "dataSize" | "datasize" => &["keyPattern", "min", "max", "estimate", "maxSize", "maxObjects"],
-        "validateDBMetadata" => &["apiParameters", "db", "collection"],
-        "autoCompact" => &["freeSpaceTargetMB", "runOnce"],
-        _ => return None,
-    })
-}
-
+pub const COMMANDS: &[Command] = &[
+    row("dataSize", data_size, Need::Signed)
+        .alias(&["datasize"])
+        .pooled()
+        .options(&["keyPattern", "min", "max", "estimate", "maxSize", "maxObjects"])
+        .with(RAW)
+        .secondary(OnSecondary::IfAsked)
+        .router(AtRouter::AsksShards),
+    row("reIndex", re_index, Need::Ns("reIndex")).pooled().usage(9),
+    row("convertToCapped", convert, Need::Ns("convertToCapped")).pooled().with(WRITES).secondary(OnSecondary::Refuses).router(AtRouter::AsksShards),
+    row("cloneCollectionAsCapped", clone, Need::Ns("find")).pooled().with(WRITES).secondary(OnSecondary::Refuses).router(AtRouter::AsksShards),
+    row("dbHash", db_hash, Need::Db("dbHash")).alias(&["dbhash"]).pooled().with(READS).secondary(OnSecondary::IfAsked),
+    row("filemd5", file_md5, Need::Signed).pooled(),
+    row("validateDBMetadata", metadata, Need::Signed).pooled().options(&["apiParameters", "db", "collection"]),
+    row("dbCheck", db_check, Need::Signed).pooled(),
+    row("autoCompact", auto_compact, Need::Cluster("compact")).options(&["freeSpaceTargetMB", "runOnce"]),
+];
 // ---- size of a range ----
 
 fn data_size(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {

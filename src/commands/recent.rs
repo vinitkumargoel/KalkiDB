@@ -175,7 +175,7 @@ pub fn slow_since(about: i64, start: Option<Instant>, before: Duration) -> Optio
 /// Keeps a slow operation that has just ended.
 pub fn keep(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
     // members ask each other for news with commands that wait for it
-    if cx.name.starts_with('_') || cx.name.starts_with("replSet") || matches!(cx.name, "hello" | "isMaster" | "ismaster" | "shutdown") {
+    if cx.name.starts_with('_') || cx.name.starts_with("replSet") || matches!(cx.name, "hello" | "isMaster" | "shutdown") {
         return;
     }
     // updates and deletes bring a list of statements, of which the first has to do

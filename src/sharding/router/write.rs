@@ -1,4 +1,5 @@
 //! Writes, each statement sent to the shards whose documents it is about.
+use crate::commands::table::{Handler};
 use super::*;
 
 // ---- writing ----
@@ -537,7 +538,7 @@ pub(super) fn own_txn(cx: &mut Cx, db: &str, name: &str, coll: &str, s: &[u8], s
         o.end(f);
         o.str("$db", db);
     });
-    let never: Run1 = |cx, _| err(COMMAND_NOT_FOUND, format!("{} cannot run here", cx.name));
+    let never: Handler = |cx, _| err(COMMAND_NOT_FOUND, format!("{} cannot run here", cx.name));
     HOMED.set(false);
     let mut out = vec![];
     let at = out.begin();

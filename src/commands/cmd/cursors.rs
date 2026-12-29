@@ -66,8 +66,8 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         }
         cur.plan = cx.run.plan.clone();
         // the profiler may be turned on while the cursor is open
-        cur.command = shown(cx.name, cx.body);
-        cx.cursor.0 = id;
+        cur.command = shown(cx.command, cx.body);
+        cx.record.cursor.0 = id;
         cur.batches = 1;
         cur.left = cx.run.deadline.filter(|_| !cur.waits).map(|d| d.saturating_duration_since(Instant::now()));
         cur.rest();
@@ -381,7 +381,7 @@ pub(super) fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         work::bulky()?;
     }
     if cx.srv.db.profiling.load(Relaxed) {
-        cx.cursor = (id, Some(cur.command.clone()).filter(|c| !c.is_empty()));
+        cx.record.cursor = (id, Some(cur.command.clone()).filter(|c| !c.is_empty()));
     }
     // for a cursor that waits for more, the time limit is how long
     let wait = get(cx.body, b"maxTimeMS").and_then(|e| e.as_i64()).filter(|n| *n > 0).map(|n| Duration::from_millis(n as u64));
@@ -403,7 +403,7 @@ pub(super) fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.run.budget = i64::MAX;
     expr::set_now(cur.now);
     cx.srv.db.any(&cur.ns)?; // counts for top
-    cx.ns = Some(cur.ns.clone());
+    cx.record.ns = Some(cur.ns.clone());
     cx.run.plan = cur.plan.clone();
     if cx.run.pooled()
         && let Some(i) = cx.srv.ops.lock().unwrap().values().find(|i| i.conn == cx.sess.id)

@@ -1,11 +1,12 @@
 //! What an administrator sets for the whole server: index filters, query settings, cluster parameters, the usual read and
 //! write concern and the block on writes.
 //! All but the index filters are kept in the config database.
+use crate::commands::table::{AtRouter, Command, Need, OnSecondary, row, RAW, WRITES};
 use crate::types::show::json;
 use crate::base::clock::now_ms;
 use crate::base::lock::Mutex;
 use crate::types::bson::*;
-use crate::commands::cmd::{Cx, Need, Spec, sort};
+use crate::commands::cmd::{Cx, sort};
 use crate::types::collation;
 use crate::base::err::*;
 use crate::engine::exec::{self, Query, Run};
@@ -32,35 +33,24 @@ pub use concerns::*;
 pub use settings::*;
 use parameters::*;
 
-pub fn spec(name: &str) -> Option<Spec> {
-    use Need::*;
-    Some(match name {
-        "planCacheClear" => Spec(clear_plans, Ns("planCacheWrite"), false),
-        "planCacheSetFilter" => Spec(set_filter, Ns("planCacheIndexFilter"), false),
-        "planCacheListFilters" => Spec(list_filters, Ns("planCacheIndexFilter"), false),
-        "planCacheClearFilters" => Spec(clear_filters, Ns("planCacheIndexFilter"), false),
-        "setQuerySettings" => Spec(set_settings, Cluster("querySettings"), true),
-        "removeQuerySettings" => Spec(remove_settings, Cluster("querySettings"), true),
-        "getClusterParameter" => Spec(get_parameter, Cluster("getClusterParameter"), false),
-        "setClusterParameter" => Spec(set_parameter, Cluster("setClusterParameter"), true),
-        "setUserWriteBlockMode" => Spec(block_writes, Cluster("setUserWriteBlockMode"), true),
-        "getDefaultRWConcern" => Spec(get_concerns, Cluster("getDefaultRWConcern"), false),
-        "setDefaultRWConcern" => Spec(set_concerns, Cluster("setDefaultRWConcern"), true),
-        _ => return Option::None,
-    })
-}
-pub fn options(name: &str) -> Option<&'static [&'static str]> {
-    Some(match name {
-        "planCacheClear" => &["query", "sort", "projection", "collation"],
-        "setQuerySettings" => &["settings"],
-        "removeQuerySettings" => &[],
-        "setUserWriteBlockMode" => &["global", "reason"],
-        "getDefaultRWConcern" => &["inMemory"],
-        "setDefaultRWConcern" => &["defaultReadConcern", "defaultWriteConcern"],
-        _ => return None,
-    })
-}
-
+pub const COMMANDS: &[Command] = &[
+    row("planCacheClear", clear_plans, Need::Ns("planCacheWrite")).options(&["query", "sort", "projection", "collation"]).with(RAW).usage(8),
+    row("planCacheSetFilter", set_filter, Need::Ns("planCacheIndexFilter")),
+    row("planCacheListFilters", list_filters, Need::Ns("planCacheIndexFilter")).secondary(OnSecondary::IfAsked).router(AtRouter::AsksShards),
+    row("planCacheClearFilters", clear_filters, Need::Ns("planCacheIndexFilter")),
+    row("setQuerySettings", set_settings, Need::Cluster("querySettings")).pooled().options(&["settings"]).with(WRITES),
+    row("removeQuerySettings", remove_settings, Need::Cluster("querySettings")).pooled().options(&[]).with(WRITES),
+    row("getClusterParameter", get_parameter, Need::Cluster("getClusterParameter")).router(AtRouter::AsksConfig),
+    row("setClusterParameter", set_parameter, Need::Cluster("setClusterParameter")).pooled().with(WRITES).router(AtRouter::AsksConfig),
+    row("setUserWriteBlockMode", block_writes, Need::Cluster("setUserWriteBlockMode")).pooled().options(&["global", "reason"]).with(WRITES),
+    row("getDefaultRWConcern", get_concerns, Need::Cluster("getDefaultRWConcern")).options(&["inMemory"]).router(AtRouter::AsksConfig),
+    row("setDefaultRWConcern", set_concerns, Need::Cluster("setDefaultRWConcern"))
+        .pooled()
+        .options(&["defaultReadConcern", "defaultWriteConcern"])
+        .with(WRITES)
+        .secondary(OnSecondary::Refuses)
+        .router(AtRouter::AsksConfig),
+];
 /// These settings, for one database.
 #[derive(Default)]
 pub struct Own {
@@ -106,12 +96,12 @@ pub fn start(cx: &mut Cx) -> Res<()> {
     if !in_use(!(FILTERS | READ)) {
         return Ok(());
     }
-    if in_use(HELD | WRITE) && session::writes(cx.name) && (cx.name != "aggregate" || puts_out(cx.body)) {
+    if in_use(HELD | WRITE) && cx.command.has(WRITES) && (cx.name != "aggregate" || puts_out(cx.body)) {
         if in_use(HELD) {
             waits::sleeps(waits::Why::Fsync);
             return Err(cx.later(Duration::from_secs(1 << 30)).unwrap_or(Err { code: TIMEOUT, msg: "operation exceeded time limit".into(), extra: vec![] }));
         }
-        let inside = get(cx.body, b"autocommit").is_some() && !matches!(cx.name, "commitTransaction" | "abortTransaction");
+        let inside = get(cx.body, b"autocommit").is_some() && !cx.command.ends_txn();
         if !inside && cx.concern.as_ref().is_none_or(|c| c.from == IMPLICIT) {
             let usual = own().state.concerns.read().unwrap().write.clone();
             cx.concern = match (usual, cx.concern.take()) {
@@ -202,7 +192,7 @@ fn structure(cx: &Cx) -> Res<()> {
                 cx.docs("indexes")?.0.any(|s| opt_str(s, "name").is_some_and(|n| n != "_id_" && !d.ready().any(|i| i.def.name == n)))
             }
         },
-        "drop" | "dropIndexes" | "deleteIndexes" | "collMod" | "convertToCapped" | "reIndex" => db.coll(&ns)?.is_some(),
+        "drop" | "dropIndexes" | "collMod" | "convertToCapped" | "reIndex" => db.coll(&ns)?.is_some(),
         "cloneCollectionAsCapped" => true,
         "renameCollection" => {
             ns = name.into();

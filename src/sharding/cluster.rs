@@ -2,11 +2,11 @@
 //! change to that. Their primary alone makes changes, one at a time for each namespace, in the same steps: it notes the change,
 //! tells the shards that have the data, has the data copied while writes go on, has writes and then reads held back, and
 //! commits. Who takes over after a failure undoes a change that was not committed simply by asking (see `routing`).
-use crate::base::cluster_part;
-use crate::base::cluster_part::Part;
+use crate::commands::table::{AtRouter, Command, Handler, Need, row, CONFIG, WRITES};
 use crate::pipeline::agg;
 use crate::types::bson::*;
-use crate::commands::cmd::{Cx, Need, Server, Spec};
+use crate::commands::cmd::{Cx, Server};
+use crate::sharding::balance;
 use crate::base::err::*;
 use crate::types::show::json;
 use crate::base::hash::hex;
@@ -38,77 +38,51 @@ pub use collections::{check_key, listed_uuid, prefixes, serves};
 const LONG: Duration = Duration::from_secs(3600);
 const SHORT: Duration = Duration::from_secs(20);
 
-pub fn spec(name: &str) -> Option<Spec> {
-    use Need::*;
-    if cluster_part::part() != Part::Config {
-        return Option::None;
-    }
-    Some(match name {
-        "_users" => Spec(crate::commands::guard::users_of, Cluster("internal"), false),
-        "_pace" => Spec(crate::commands::follow::pace, Cluster("internal"), false),
-        "_routing" => Spec(routing, Cluster("internal"), false),
-        "_createDatabase" => Spec(create_database, Cluster("internal"), true),
-        "_drop" => Spec(drop_collection, Cluster("internal"), true),
-        "_dropDatabase" => Spec(drop_database, Cluster("internal"), true),
-        "_rename" => Spec(rename, Cluster("internal"), true),
-        "addShard" => Spec(add_shard, Cluster("addShard"), true),
-        "removeShard" => Spec(remove_shard, Cluster("removeShard"), true),
-        "listShards" => Spec(list_shards, Cluster("listShards"), true),
-        "getShardMap" => Spec(shard_map, Cluster("getShardMap"), true),
-        "enableSharding" => Spec(enable_sharding, Of("enableSharding"), true),
-        "shardCollection" => Spec(shard_collection, Of("enableSharding"), true),
-        "refineCollectionShardKey" => Spec(refine, Of("refineCollectionShardKey"), true),
-        "split" => Spec(split, Of("splitChunk"), true),
-        "mergeChunks" => Spec(merge, Of("splitChunk"), true),
-        "moveChunk" | "moveRange" => Spec(move_chunk, Of("moveChunk"), true),
-        "movePrimary" => Spec(move_primary, Of("moveChunk"), true),
-        "reshardCollection" => Spec(reshard, Of("reshardCollection"), true),
-        "unshardCollection" => Spec(unshard, Of("unshardCollection"), true),
-        "moveCollection" => Spec(move_collection, Of("moveCollection"), true),
-        "addShardToZone" => Spec(add_zone, Cluster("enableSharding"), true),
-        "removeShardFromZone" => Spec(remove_zone, Cluster("enableSharding"), true),
-        "updateZoneKeyRange" => Spec(zone_range, Cluster("enableSharding"), true),
-        "balancerStart" | "balancerStop" => Spec(crate::sharding::balance::switch, Cluster("enableSharding"), true),
-        "configureCollectionBalancing" => Spec(crate::sharding::balance::configure, Of("enableSharding"), true),
-        "checkMetadataConsistency" => Spec(check, Cluster("checkMetadataConsistency"), true),
-        "clearJumboFlag" => Spec(crate::sharding::balance::clear_flag, Of("clearJumboFlag"), true),
-        "mergeAllChunksOnShard" => Spec(crate::sharding::balance::merge_all, Of("splitChunk"), true),
-        "balancerStatus" => Spec(crate::sharding::balance::status, Cluster("enableSharding"), true),
-        "balancerCollectionStatus" => Spec(crate::sharding::balance::compliant, Of("enableSharding"), true),
-        _ => return Option::None,
-    })
+/// A command about the cluster, which routers hand on to the config servers. All take a write
+/// concern, as most of them change what those servers keep.
+const fn of_cluster(name: &'static str, run: Handler, need: Need, options: &'static [&'static str]) -> Command {
+    row(name, run, need).pooled().options(options).with(WRITES).only_at(CONFIG).router(AtRouter::AsksConfig)
 }
-/// What the commands take besides their first field. The router checks the same.
-pub fn options(name: &str) -> Option<&'static [&'static str]> {
-    Some(match name {
-        "addShard" => &["name", "maxSize"],
-        "removeShard" | "listShards" | "getShardMap" | "balancerCollectionStatus" | "balancerStatus" | "flushRouterConfig" | "isdbgrid" | "netstat" => &[],
-        "enableSharding" => &["primaryShard"],
-        "shardCollection" => &["key", "unique", "numInitialChunks", "presplitHashedZones", "collation", "timeseries", "implicitlyCreateIndex", "enforceUniquenessCheck", "dataShard", "unsplittable"],
-        "refineCollectionShardKey" => &["key", "enforceUniquenessCheck"],
-        "split" => &["find", "bounds", "middle"],
-        "mergeChunks" => &["bounds"],
-        "moveChunk" => &["find", "bounds", "to", "forceJumbo", "secondaryThrottle", "_secondaryThrottle", "waitForDelete", "_waitForDelete", "maxChunkSizeBytes"],
-        "moveRange" => &["min", "max", "toShard", "forceJumbo", "secondaryThrottle", "waitForDelete"],
-        "movePrimary" => &["to"],
-        "reshardCollection" => {
-            &["key", "unique", "numInitialChunks", "zones", "collation", "forceRedistribution", "presetReshardedChunks", "reshardingUUID", "shardDistribution", "relaxed", "demoMode", "implicitlyCreateIndex"]
-        }
-        "unshardCollection" | "moveCollection" => &["toShard"],
-        "addShardToZone" | "removeShardFromZone" => &["zone"],
-        "configureCollectionBalancing" => &["chunkSize", "defragmentCollection", "enableAutoMerger", "enableBalancing"],
-        "checkMetadataConsistency" => &["cursor", "checkIndexes"],
-        "clearJumboFlag" => &["find", "bounds", "middle"],
-        "mergeAllChunksOnShard" => &["shard", "maxNumberOfChunksToMerge", "maxTimeProcessingChunksMS"],
-        "updateZoneKeyRange" => &["min", "max", "zone"],
-        "balancerStart" | "balancerStop" => &["maxTimeMS"],
-        _ => return None,
-    })
+/// One that only other servers of the cluster send.
+const fn for_members(name: &'static str, run: Handler) -> Command {
+    row(name, run, Need::Cluster("internal")).with(WRITES).only_at(CONFIG)
 }
-/// Commands about the cluster that a router hands on to the config servers.
-pub fn theirs(name: &str) -> bool {
-    options(name).is_some() && !matches!(name, "flushRouterConfig" | "isdbgrid" | "netstat")
-}
+/// What config servers have beside the commands of every server.
+/// What config servers have beside the commands of every server.
+pub const COMMANDS: &[Command] = &[
+    for_members("_users", crate::commands::guard::users_of),
+    for_members("_routing", routing),
+    for_members("_createDatabase", create_database).pooled(),
+    for_members("_drop", drop_collection).pooled(),
+    for_members("_dropDatabase", drop_database).pooled(),
+    for_members("_rename", rename).pooled(),
+    of_cluster("addShard", add_shard, Need::Cluster("addShard"), &["name", "maxSize"]),
+    of_cluster("removeShard", remove_shard, Need::Cluster("removeShard"), &[]),
+    of_cluster("listShards", list_shards, Need::Cluster("listShards"), &[]),
+    of_cluster("getShardMap", shard_map, Need::Cluster("getShardMap"), &[]),
+    of_cluster("enableSharding", enable_sharding, Need::Of("enableSharding"), &["primaryShard"]),
+    of_cluster("shardCollection", shard_collection, Need::Of("enableSharding"), &["key", "unique", "numInitialChunks", "presplitHashedZones", "collation", "timeseries", "implicitlyCreateIndex", "enforceUniquenessCheck", "dataShard", "unsplittable"]),
+    of_cluster("refineCollectionShardKey", refine, Need::Of("refineCollectionShardKey"), &["key", "enforceUniquenessCheck"]),
+    of_cluster("split", split, Need::Of("splitChunk"), &["find", "bounds", "middle"]),
+    of_cluster("mergeChunks", merge, Need::Of("splitChunk"), &["bounds"]),
+    of_cluster("moveChunk", move_chunk, Need::Of("moveChunk"), &["find", "bounds", "to", "forceJumbo", "secondaryThrottle", "_secondaryThrottle", "waitForDelete", "_waitForDelete", "maxChunkSizeBytes"]),
+    of_cluster("moveRange", move_chunk, Need::Of("moveChunk"), &["min", "max", "toShard", "forceJumbo", "secondaryThrottle", "waitForDelete"]),
+    of_cluster("movePrimary", move_primary, Need::Of("moveChunk"), &["to"]),
+    of_cluster("reshardCollection", reshard, Need::Of("reshardCollection"), &["key", "unique", "numInitialChunks", "zones", "collation", "forceRedistribution", "presetReshardedChunks", "reshardingUUID", "shardDistribution", "relaxed", "demoMode", "implicitlyCreateIndex"]),
+    of_cluster("unshardCollection", unshard, Need::Of("unshardCollection"), &["toShard"]),
+    of_cluster("moveCollection", move_collection, Need::Of("moveCollection"), &["toShard"]),
+    of_cluster("addShardToZone", add_zone, Need::Cluster("enableSharding"), &["zone"]),
+    of_cluster("removeShardFromZone", remove_zone, Need::Cluster("enableSharding"), &["zone"]),
+    of_cluster("updateZoneKeyRange", zone_range, Need::Cluster("enableSharding"), &["min", "max", "zone"]),
+    of_cluster("balancerStart", balance::switch, Need::Cluster("enableSharding"), &["maxTimeMS"]),
+    of_cluster("balancerStop", balance::switch, Need::Cluster("enableSharding"), &["maxTimeMS"]),
+    of_cluster("configureCollectionBalancing", balance::configure, Need::Of("enableSharding"), &["chunkSize", "defragmentCollection", "enableAutoMerger", "enableBalancing"]),
+    of_cluster("checkMetadataConsistency", check, Need::Cluster("checkMetadataConsistency"), &["cursor", "checkIndexes"]),
+    of_cluster("clearJumboFlag", balance::clear_flag, Need::Of("clearJumboFlag"), &["find", "bounds", "middle"]),
+    of_cluster("mergeAllChunksOnShard", balance::merge_all, Need::Of("splitChunk"), &["shard", "maxNumberOfChunksToMerge", "maxTimeProcessingChunksMS"]),
+    of_cluster("balancerStatus", balance::status, Need::Cluster("enableSharding"), &[]),
+    of_cluster("balancerCollectionStatus", balance::compliant, Need::Of("enableSharding"), &[]),
+];
 
 // ---- one change at a time ----
 

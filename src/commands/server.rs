@@ -1,58 +1,43 @@
 //! Commands about the server itself rather than its data.
+use crate::commands::table::{self, AtRouter, Command, Need, OnSecondary, row, NO_SESSION, UNPROFILED, URGENT, WRITES};
 use crate::base::report;
 use crate::base::report::say;
 use crate::commands::admin::VERSION;
 use crate::types::bson::*;
-use crate::commands::cmd::{self, Cx, Need, Spec};
+use crate::commands::cmd::Cx;
 use crate::base::err::*;
 use crate::base::clock::now_ms;
-use crate::storage::store::{READS, USES, WRITES};
+use crate::storage::store::{self, USES};
 use crate::base::sys;
 use crate::{commands::params, commands::status};
 use std::sync::atomic::Ordering::*;
 use std::sync::{LazyLock, Mutex, OnceLock};
 
-pub fn spec(name: &str) -> Option<Spec> {
-    use Need::*;
-    Some(match name {
-        "listCommands" => Spec(list_commands, None, false),
-        "buildInfo" | "buildinfo" => Spec(build_info, Signed, false),
-        "features" => Spec(features, Signed, false),
-        "hostInfo" => Spec(host_info, Cluster("hostInfo"), false),
-        "getCmdLineOpts" => Spec(cmd_line, Cluster("getCmdLineOpts"), false),
-        "serverStatus" => Spec(status::server_status, Cluster("serverStatus"), true),
-        "connPoolStats" => Spec(status::conn_pool_stats, Cluster("connPoolStats"), false),
-        "dropConnections" => Spec(drop_connections, Cluster("dropConnections"), false),
-        "top" => Spec(top, Cluster("top"), false),
-        "lockInfo" => Spec(lock_info, Cluster("serverStatus"), false),
-        "getLog" => Spec(get_log, Cluster("getLog"), false),
-        "logRotate" => Spec(log_rotate, Cluster("logRotate"), false),
-        "getParameter" => Spec(params::get_parameter, Cluster("getParameter"), false),
-        "setParameter" => Spec(params::set_parameter, Cluster("setParameter"), false),
-        "setFeatureCompatibilityVersion" => Spec(set_version, Cluster("setFeatureCompatibilityVersion"), false),
-        "shutdown" => Spec(shutdown, Cluster("shutdown"), true),
-        "createSearchIndexes" => Spec(search_indexes, Ns("createSearchIndexes"), false),
-        "updateSearchIndex" => Spec(search_indexes, Ns("updateSearchIndex"), false),
-        "dropSearchIndex" => Spec(search_indexes, Ns("dropSearchIndex"), false),
-        "listSearchIndexes" => Spec(search_indexes, Ns("listSearchIndexes"), false),
-        _ => return Option::None,
-    })
-}
-/// The options of these commands, for the check of unknown ones.
-pub fn options(name: &str) -> Option<&'static [&'static str]> {
-    Some(match name {
-        "buildInfo" | "buildinfo" | "hostInfo" | "getCmdLineOpts" | "lockInfo" | "getLog" | "logRotate" => &[],
-        "features" => &["oidReset"],
-        "dropConnections" => &["hostAndPort"],
-        "setFeatureCompatibilityVersion" => &["confirm", "fromConfigServer", "dryRun", "downgradeOnDiskChanges", "phase", "timestamp"],
-        "shutdown" => &["force", "timeoutSecs"],
-        "createSearchIndexes" => &["indexes"],
-        "updateSearchIndex" => &["id", "name", "definition"],
-        "dropSearchIndex" | "listSearchIndexes" => &["id", "name"],
-        _ => return None,
-    })
-}
-
+pub const COMMANDS: &[Command] = &[
+    row("listCommands", list_commands, Need::None).with(NO_SESSION).router(AtRouter::Runs),
+    row("buildInfo", build_info, Need::Signed).alias(&["buildinfo"]).options(&[]).with(UNPROFILED).router(AtRouter::Runs),
+    row("features", features, Need::Signed).options(&["oidReset"]).router(AtRouter::Runs),
+    row("hostInfo", host_info, Need::Cluster("hostInfo")).options(&[]).router(AtRouter::Runs),
+    row("getCmdLineOpts", cmd_line, Need::Cluster("getCmdLineOpts")).options(&[]).router(AtRouter::Runs),
+    row("serverStatus", status::server_status, Need::Cluster("serverStatus")).pooled().with(URGENT | UNPROFILED).router(AtRouter::Runs),
+    row("connPoolStats", status::conn_pool_stats, Need::Cluster("connPoolStats")).router(AtRouter::Runs),
+    row("dropConnections", drop_connections, Need::Cluster("dropConnections")).options(&["hostAndPort"]).router(AtRouter::Runs),
+    row("top", top, Need::Cluster("top")),
+    row("lockInfo", lock_info, Need::Cluster("serverStatus")).options(&[]),
+    row("getLog", get_log, Need::Cluster("getLog")).options(&[]).router(AtRouter::Runs),
+    row("logRotate", log_rotate, Need::Cluster("logRotate")).options(&[]).router(AtRouter::Runs),
+    row("getParameter", params::get_parameter, Need::Cluster("getParameter")).router(AtRouter::Runs),
+    row("setParameter", params::set_parameter, Need::Cluster("setParameter")).router(AtRouter::Runs),
+    row("setFeatureCompatibilityVersion", set_version, Need::Cluster("setFeatureCompatibilityVersion"))
+        .options(&["confirm", "fromConfigServer", "dryRun", "downgradeOnDiskChanges", "phase", "timestamp"])
+        .with(WRITES)
+        .secondary(OnSecondary::Refuses),
+    row("shutdown", shutdown, Need::Cluster("shutdown")).pooled().options(&["force", "timeoutSecs"]).with(URGENT).router(AtRouter::Runs),
+    row("createSearchIndexes", search_indexes, Need::Ns("createSearchIndexes")).options(&["indexes"]).with(WRITES),
+    row("updateSearchIndex", search_indexes, Need::Ns("updateSearchIndex")).options(&["id", "name", "definition"]).with(WRITES),
+    row("dropSearchIndex", search_indexes, Need::Ns("dropSearchIndex")).options(&["id", "name"]),
+    row("listSearchIndexes", search_indexes, Need::Ns("listSearchIndexes")).options(&["id", "name"]),
+];
 /// What stands where MongoDB has the commit it was built from.
 pub const BUILD: &str = concat!("kalkidb-", env!("CARGO_PKG_VERSION"));
 /// What MongoDB says about its commands: a name, letters for what holds of it, and the help text.
@@ -79,10 +64,9 @@ pub fn hot(name: &str) -> Option<usize> {
         _ => place(name),
     }
 }
-/// Is this a command for the admin database alone?
-pub fn admin_only(name: &str) -> bool {
-    static NAMES: LazyLock<Vec<bool>> = LazyLock::new(|| TABLE.lines().map(|l| l.split_once(' ').is_some_and(|(_, r)| r.starts_with('a'))).collect());
-    matches!(name, "createBackup" | "manageApiKeys") || place(name).is_some_and(|i| NAMES[i])
+/// Does MongoDB run the command that stands there on the admin database alone?
+pub fn admin_only(place: usize) -> bool {
+    TABLE.lines().nth(place).and_then(|l| l.split_once(' ')).is_some_and(|(_, traits)| traits.starts_with('a'))
 }
 /// The commands about Atlas Search, which only Atlas has.
 fn search_indexes(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
@@ -109,7 +93,7 @@ fn list_commands(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     for l in TABLE.lines() {
         let mut w = l.splitn(3, ' ');
         let (name, traits, help) = (w.next().unwrap_or(""), w.next().unwrap_or(""), w.next().unwrap_or(""));
-        if cmd::spec(name).is_none() {
+        if table::find(name).is_none() {
             continue;
         }
         let is = |c: char| traits.contains(c);
@@ -364,7 +348,7 @@ fn top(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     for (ns, n) in all {
         let kinds = |pick: &[usize]| [0, 1].map(|i| pick.iter().map(|k| n[2 * k + i]).sum::<u64>());
         let c = o.begin_el(DOC, ns.as_bytes());
-        for (name, pick) in [("total", &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9][..]), ("readLock", &READS), ("writeLock", &WRITES), (USES[0], &[0]), (USES[1], &[1]), (USES[2], &[2]), (USES[3], &[3]), (USES[4], &[4]), (USES[5], &[5, 6, 7, 8, 9])] {
+        for (name, pick) in [("total", &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9][..]), ("readLock", &store::READS), ("writeLock", &store::WRITES), (USES[0], &[0]), (USES[1], &[1]), (USES[2], &[2]), (USES[3], &[3]), (USES[4], &[4]), (USES[5], &[5, 6, 7, 8, 9])] {
             let [count, time] = kinds(pick);
             let x = o.begin_el(DOC, name.as_bytes());
             o.int("time", time as i64);

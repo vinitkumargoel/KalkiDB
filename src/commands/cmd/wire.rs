@@ -22,7 +22,7 @@ pub fn name_of(m: &[u8]) -> &[u8] {
 }
 /// Common commands that write nothing, or only as an exception.
 pub fn only_reads(name: &[u8]) -> bool {
-    matches!(name, b"find" | b"getMore" | b"aggregate" | b"count" | b"distinct" | b"hello" | b"isMaster" | b"ismaster" | b"ping" | b"endSessions")
+    std::str::from_utf8(name).ok().and_then(table::named).is_some_and(|c| c.has(NO_DISK))
 }
 /// Batches of documents that are only copied are left to the pool from here on. Less than this takes no longer than the way there
 /// and back.
