@@ -10,11 +10,12 @@ impl Data {
         let mut x = Box::<Extra>::default();
         for w in was {
             x.replaced(w.rid, w.until, w.old, true);
-            if w.old == 0 {
+            if w.old.0 == 0 {
                 continue;
             }
-            let old = log.rec(w.old).data;
-            let new = (w.new != 0).then(|| log.rec(w.new).data);
+            let old = &*log.version(w.old.0, w.old.1);
+            let new = (w.new.0 != 0).then(|| log.version(w.new.0, w.new.1));
+            let new = new.as_deref();
             for i in self.idx.iter().filter(|i| i.def.unique) {
                 let now = new.and_then(|d| i.keys(d).ok()).unwrap_or_default();
                 let lost = i.keys(old).unwrap_or_default().v.into_iter().filter(|k| !now.v.contains(k));
@@ -51,7 +52,7 @@ impl Data {
         }
     }
     /// Has a transaction other than `me` claimed the record?
-    pub(super) fn claimed(&self, rid: u32, me: u64) -> Res<()> {
+    pub fn claimed(&self, rid: u32, me: u64) -> Res<()> {
         match &self.extra {
             Some(x) if x.claims.get(&rid).is_some_and(|t| *t != me) => err(WAIT, ""),
             _ => Ok(()),
@@ -144,7 +145,7 @@ impl Data {
         self.bytes += doc.len() as u64;
         self.ver += 1;
         if p.keep {
-            self.remember(log, |x| x.replaced(rid, p.ts, 0, false));
+            self.remember(log, |x| x.replaced(rid, p.ts, (0, 0), false));
         }
     }
     /// Forgets an ordered _id index that is still being built, before the data moves to another Coll: nobody would fill it
@@ -201,56 +202,132 @@ impl Data {
         }
         Ok(())
     }
-    /// The version of a document at `off` has been replaced. `keep`: a snapshot may still read it.
-    fn unpatch(&mut self, log: &Log, rid: u32, off: u64, keep: bool) {
+    /// The version of a document at `off` has been replaced or copied. `keep`: a snapshot may still read it.
+    pub(super) fn unpatch(&mut self, log: &Log, rid: u32, off: u64, keep: bool) {
         if self.patched.is_empty() {
             return;
         }
-        match self.patched.remove(&rid) {
-            Some(p) if keep => log.dead(p),
-            Some(p) => log.unpatch(off, p),
-            None => {}
+        let Some(p) = self.patched.remove(&rid) else { return };
+        if let Some(d) = self.grown.remove(&rid) {
+            log.holds_more(-(d.capacity() as i64));
+            log.dead(p);
+        } else if keep {
+            log.dead(p);
+        } else {
+            log.unpatch(off, p);
         }
     }
-    /// Changes a few bytes of a document in place. `paths`: the fields that they belong to. False: that is not possible here, nothing
+    /// Where a version of a document is that is about to be replaced: its record, and its patch if it was not changed in its place.
+    fn place(&self, rid: u32, off: u64) -> (u64, u64) {
+        (off, if self.grown.contains_key(&rid) { self.patched[&rid] } else { 0 })
+    }
+    /// Makes edits to a document of which the log gets only these. None: that is not possible, and nothing was done.
+    fn patch(&mut self, log: &Log, c: &Coll, rid: u32, edits: &[Edit], tells: Tells) -> Res<Option<Place>> {
+        let off = self.ids.off(rid).unwrap();
+        let (now, was) = (self.at(log, rid, off), self.patched.get(&rid).copied());
+        let moved = self.grown.contains_key(&rid);
+        let Some(p) = log.patch(c.id, rid, off, was, now, moved, edits, tells)? else { return Ok(None) };
+        let p = match p {
+            Patched::Here(p) => {
+                self.patched.insert(rid, p.off);
+                p
+            }
+            Patched::Elsewhere(p) => {
+                self.patched.insert(rid, p.off);
+                self.keep_grown(log, rid, now, edits);
+                // (not before the document has been copied from where it was)
+                match was {
+                    Some(was) if moved => log.dead(was),
+                    Some(was) => log.unpatch(off, was),
+                    None => {}
+                }
+                p
+            }
+        };
+        self.ids.changed(rid, off);
+        Ok(Some(Place { off, ..p }))
+    }
+    /// patch() for edits that no index has to hear of.
+    fn patch_apart(&mut self, log: &Log, c: &Coll, rid: u32, edits: &[Edit], tells: Tells) -> Res<bool> {
+        let old = self.place(rid, self.ids.off(rid).unwrap());
+        let Some(p) = self.patch(log, c, rid, edits, tells)? else { return Ok(false) };
+        self.bytes = self.bytes.wrapping_add_signed(edits.iter().map(Edit::grows).sum());
+        self.ver += 1;
+        if p.keep {
+            self.remember(log, |x| x.replaced(rid, p.ts, old, false));
+        }
+        Ok(true)
+    }
+    /// Carries out a change that another member has made to a document by these edits.
+    pub fn follow(&mut self, log: &Log, c: &Coll, r: &Rec, edits: &[Edit]) -> Res<()> {
+        if self.idx.is_empty() && self.patch_apart(log, c, r.rid, edits, Tells::Copy(r))? {
+            return Ok(());
+        }
+        let mut doc = self.doc(log, r.rid).unwrap().to_vec();
+        splice::apply(&mut doc, edits);
+        let go = |d: &mut Data| d.replace_how(log, c, r.rid, &doc, 0, edits, Tells::Copy(r), |k, _, d| log.copy(&Rec { kind: k, data: d, ..*r }));
+        go(self).or_else(|_| {
+            self.yield_to(r.rid, &doc);
+            go(self)
+        })
+    }
+    /// Keeps a document with these edits made in memory of its own.
+    fn keep_grown(&mut self, log: &Log, rid: u32, now: &[u8], edits: &[Edit]) {
+        let d = self.grown.entry(rid).or_default();
+        let had = d.capacity();
+        if d.is_empty() {
+            let more: usize = edits.iter().map(|e| e.new.len()).sum();
+            *d = Vec::with_capacity(now.len() + now.len() / 16 + more);
+            d.extend_from_slice(now);
+        }
+        splice::apply(d, edits);
+        log.holds_more(d.capacity() as i64 - had as i64);
+    }
+    /// Changes a few bytes of a document in place. In a replica set the change has been described. `paths`: the fields that they belong to. False: that is not possible here, nothing
     /// was done, and the document has to be written whole.
     pub fn tweak(&mut self, log: &Log, c: &Coll, rid: u32, edits: &[Edit], paths: &[&[Box<[u8]>]]) -> Res<bool> {
-        // whoever follows the log wants whole documents, and snapshots want the old one
-        if log.replicated() || self.extra.is_some() || c.capped.is_some() {
+        let told = log.replicated();
+        if c.capped.is_some() || !told && self.extra.is_some() {
             return Ok(false);
         }
+        let (flags, extras) = if told { oplog::noted(PUT, |f, e| (f, e.to_vec())) } else { (0, vec![]) };
+        let tells = if told { Tells::Others(flags, &extras) } else { Tells::None };
         if !self.trees(rid).all(|i| i.def.apart(paths)) {
             let mut new = self.doc(log, rid).unwrap().to_vec();
-            edits.iter().for_each(|(at, b)| new[*at as usize..][..b.len()].copy_from_slice(b));
-            return self.replace_how(log, c, rid, &new, 0, edits, |k, r, d| log.put(k, c.id, r, d)).map(|_| true);
+            splice::apply(&mut new, edits);
+            return self.replace_how(log, c, rid, &new, 0, edits, tells, |k, r, d| log.put(k, c.id, r, d)).map(|_| true);
         }
-        let off = self.ids.off(rid).unwrap();
         work::check()?;
         work::change()?;
-        let Some(p) = log.patch(c.id, rid, off, self.patched.get(&rid).copied(), edits)? else { return Ok(false) };
-        if let Some(old) = self.patched.insert(rid, p) {
-            log.dead(old);
-        }
-        self.ids.changed(rid, off);
-        self.ver += 1;
-        Ok(true)
+        self.patch_apart(log, c, rid, edits, tells)
     }
     /// Swaps a document for its new version (same _id).
     pub fn replace(&mut self, log: &Log, c: &Coll, rid: u32, doc: &[u8]) -> Res<()> {
         self.claimed(rid, 0)?;
-        if log.replicated() {
+        let told = log.replicated();
+        if told {
             oplog::describe(c, self.doc(log, rid), Some(doc), c.images());
         }
-        self.replace_by(log, c, rid, doc, 0, |k, r, d| log.put(k, c.id, r, d))
+        // of a large document only what is new, if that is not much
+        let old = self.doc(log, rid).unwrap();
+        let few = doc.len() >= LEAST && old.len() >= LEAST && c.capped.is_none();
+        let few = few && if told { log.small() && !c.local() && oplog::brief() } else { self.extra.is_none() };
+        let edits = if few { splice::between(old, doc, doc.len() / 4).unwrap_or_default() } else { vec![] };
+        let put = |k, r, d: &[u8]| log.put(k, c.id, r, d);
+        if told && !edits.is_empty() {
+            let (flags, extras) = oplog::noted(PUT, |f, e| (f, e.to_vec()));
+            return self.replace_how(log, c, rid, doc, 0, &edits, Tells::Others(flags, &extras), put);
+        }
+        self.replace_how(log, c, rid, doc, 0, &edits, Tells::None, put)
     }
     pub fn replace_by(&mut self, log: &Log, c: &Coll, rid: u32, doc: &[u8], me: u64, put: impl FnMut(u32, u32, &[u8]) -> Res<Place>) -> Res<()> {
-        self.replace_how(log, c, rid, doc, me, &[], put)
+        self.replace_how(log, c, rid, doc, me, &[], Tells::None, put)
     }
     /// The same. If `edits` say all that is new in it, the log gets only those where that is possible.
     #[allow(clippy::too_many_arguments)]
-    fn replace_how(&mut self, log: &Log, c: &Coll, rid: u32, doc: &[u8], me: u64, edits: &[Edit], mut put: impl FnMut(u32, u32, &[u8]) -> Res<Place>) -> Res<()> {
+    fn replace_how(&mut self, log: &Log, c: &Coll, rid: u32, doc: &[u8], me: u64, edits: &[Edit], tells: Tells, mut put: impl FnMut(u32, u32, &[u8]) -> Res<Place>) -> Res<()> {
         let old_off = self.ids.off(rid).unwrap();
-        let old = log.rec(old_off).data;
+        let old = self.at(log, rid, old_off);
         let mut change = vec![];
         if doc.len() > 1 << 20 && !self.idx.is_empty() && me == 0 && chooses(log) {
             work::fits(doc.len() * 4)?;
@@ -295,8 +372,10 @@ impl Data {
         Self::storable(doc)?;
         work::change()?;
         let had = old.len();
-        let patch = if edits.is_empty() { None } else { log.patch(c.id, rid, old_off, self.patched.get(&rid).copied(), edits)? };
-        let p = if patch.is_some() { Place { off: old_off, ts: 0, keep: false } } else { put(PUT, rid, doc)? };
+        let place = self.place(rid, old_off);
+        let small = if edits.is_empty() { None } else { self.patch(log, c, rid, edits, tells)? };
+        let patched = small.is_some();
+        let p = if let Some(p) = small { p } else { put(PUT, rid, doc)? };
         self.busy = true;
         self.ids.changed(rid, p.off);
         let moves = !change.is_empty();
@@ -321,17 +400,13 @@ impl Data {
         self.busy = false;
         self.bytes = self.bytes + doc.len() as u64 - had as u64;
         self.ver += 1;
-        if let Some(at) = patch {
-            if let Some(was) = self.patched.insert(rid, at) {
-                log.dead(was);
-            }
-            return Ok(());
+        if !patched {
+            log.dead(old_off);
+            self.unpatch(log, rid, old_off, p.keep);
         }
-        log.dead(old_off);
-        self.unpatch(log, rid, old_off, p.keep);
         if p.keep {
             self.remember(log, |x| {
-                x.replaced(rid, p.ts, old_off, moves);
+                x.replaced(rid, p.ts, place, moves);
                 freed.into_iter().for_each(|k| x.freed(k, p.ts));
             });
         }
@@ -386,7 +461,7 @@ impl Data {
     /// Takes a document out of the collection, now that the log says so.
     pub(super) fn leave(&mut self, log: &Log, rid: u32, keys: Vec<Keys>, p: Place) {
         let off = self.ids.off(rid).unwrap();
-        let old = log.rec(off).data;
+        let old = self.at(log, rid, off);
         self.busy = true;
         let mut freed = vec![];
         work::keyed(0, 1); // of _id
@@ -415,11 +490,12 @@ impl Data {
             }
         }
         self.ver += 1;
+        let place = self.place(rid, off);
         log.dead(off);
         self.unpatch(log, rid, off, p.keep);
         if p.keep {
             self.remember(log, |x| {
-                x.replaced(rid, p.ts, off, true);
+                x.replaced(rid, p.ts, place, true);
                 x.removed(hash, rid, p.ts);
                 freed.into_iter().chain([id_key]).for_each(|k| x.freed(k, p.ts));
             });

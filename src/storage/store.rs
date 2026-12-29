@@ -16,7 +16,7 @@ use crate::storage::ids::Ids;
 use crate::storage::index::*;
 use crate::storage::spec::Kind;
 use crate::base::lock::{Lock, Reading, Writing};
-use crate::storage::log::{DEL, Edit, Hashed, LOCAL, Log, NOTE, PATCH, PUT, Place, RESTORE, rec_size};
+use crate::storage::log::{DEL, Edit, Hashed, LEAST, LOCAL, Log, NOTE, PATCH, PUT, Patched, Place, RESTORE, Rec, Tells, rec_size, splice};
 use crate::storage::mvcc::{Extra, HISTORY_READ, id_key_of, kept_before, only_id, unique_key};
 use crate::storage::oplog;
 use crate::storage::rebuild;
@@ -158,6 +158,8 @@ pub struct Data {
     pub ids: Ids,
     /// Records with small changes since they were last written whole, and where the log has these. See log/patch.rs.
     pub patched: HashMap<u32, u64>,
+    /// Those of them that have changed their size, or that may not change in the log: the documents as they are now.
+    grown: HashMap<u32, Vec<u8>>,
     pub idx: Vec<Index>,
     /// Size of all documents.
     pub bytes: u64,
@@ -508,8 +510,9 @@ struct Was {
     coll: u32,
     rid: u32,
     until: u64,
-    old: u64,
-    new: u64,
+    /// Each with its patch, if there is one.
+    old: (u64, u64),
+    new: (u64, u64),
 }
 /// What was replaced since the oldest snapshot that is to be readable after a start.
 #[derive(Default)]
@@ -604,6 +607,8 @@ pub struct Db {
     /// The optime the catalog's file has everything up to, and whether the log has newer changes that could not be written there.
     filed: AtomicU64,
     behind: AtomicBool,
+    /// Nothing is left that bring_in() would have to bring.
+    brought: AtomicBool,
     /// Segments with damaged records, which the cleaner leaves where they are.
     hurt: Mutex<Vec<Hurt>>,
     /// Members that are making their first copy from this one, by their ids: the segment that each will read on from, and when
@@ -717,6 +722,9 @@ pub struct Fast {
 impl Fast {
     /// The log, the collections with all that is known of them, the writes of sessions, and former names. None: something does not fit.
     fn fill(mut self, stored: &Stored, repl: bool, dir: &Path) -> Option<(Log, Catalog, Vec<u8>, Past)> {
+        if repl {
+            self.log.replicate(); // which decides where changed documents are kept
+        }
         let mut cat = Catalog { next: stored.next, next_local: stored.next_local, ..Default::default() };
         for e in stored.colls.values() {
             let (c, defs) = Coll::from_entry(e).ok()?;
@@ -724,12 +732,13 @@ impl Fast {
                 return None; // it has to go
             }
             let left = self.colls.remove(&c.id)?;
-            let d = left.load(&c, &defs, &self.log, dir, &self.from)?;
-            if !d.patch_again(&self.log).ok()? {
-                return None;
+            let mut d = left.load(&c, &defs, &self.log, dir, &self.from)?;
+            if !d.patched.values().all(|p| self.log.is_patch(*p)) {
+                return None; // reading everything tells what is wrong
             }
+            d.patch_again(&self.log, None).ok()??; // (its size is known already)
             let mut to = c.write();
-            (to.ids, to.patched, to.idx, to.bytes, to.by_id, to.kept) = (d.ids, d.patched, d.idx, d.bytes, d.by_id, d.kept);
+            (to.ids, to.patched, to.grown, to.idx, to.bytes, to.by_id, to.kept) = (d.ids, d.patched, d.grown, d.idx, d.bytes, d.by_id, d.kept);
             c.note(&to);
             drop(to);
             cat.colls.insert(c.ns.clone(), Arc::new(c));
@@ -748,11 +757,46 @@ impl Db {
         let some = gone.iter().map(|c| c.read().ids.count).sum::<usize>() < 100_000;
         if some {
             for c in std::mem::take(&mut *gone) {
-                let d = std::mem::take(&mut *c.write());
-                d.ids.all().filter_map(|r| d.ids.off(r)).chain(d.patched.values().copied()).for_each(|off| self.log.dead(off));
+                self.account_for(std::mem::take(&mut *c.write()));
             }
         }
         some
+    }
+    /// After a start that has left the lookup tables in their files: reads them, if the disk is one that takes long to bring a piece.
+    /// Commands go on meanwhile. `ends`: the server wants to stop.
+    pub fn bring_in(&self, ends: impl Fn() -> bool) {
+        if self.brought.load(Relaxed) || !crate::storage::lazy::far() {
+            return;
+        }
+        let all: Vec<Arc<Coll>> = self.catalog().iter().flat_map(|c| c.colls.values().cloned()).collect();
+        for c in all {
+            let (mut t, mut from) = (0, 0);
+            loop {
+                if ends() {
+                    return;
+                }
+                let next = {
+                    let d = c.read();
+                    let Some(table) = d.tables().nth(t) else { break };
+                    table.away(from)
+                };
+                let Some((file, pieces, to)) = next else {
+                    (t, from) = (t + 1, 0);
+                    continue;
+                };
+                // No lock is held while the disk is at it, nor for long after that.
+                if !pieces.is_empty() {
+                    file.fetch(&pieces);
+                    for k in (from..to).step_by(16) {
+                        // (should there be other tables by now, then this reads something else that will be needed)
+                        c.read().tables().nth(t).inspect(|x| x.bring_in(k..to.min(k + 16)));
+                    }
+                    file.leave(&pieces);
+                }
+                from = to;
+            }
+        }
+        self.brought.store(true, Relaxed);
     }
     /// Opens the data in a directory. `repl`: as a member of a replica set. `cut`: first undoes everything newer than that optime.
     pub fn open(dir: &str, repl: bool, cut: Option<u64>) -> io::Result<Arc<Db>> {
@@ -803,9 +847,6 @@ impl Db {
         let (log, mut cat, past) = if let Some((log, cat, done, past)) = known {
             sessions.take_in(&done);
             crate::network::net::trim(); // what was read to get here
-            if repl {
-                log.replicate();
-            }
             (log, cat, past)
         } else {
             crate::storage::log::readable(Path::new(dir))?;
@@ -818,22 +859,31 @@ impl Db {
             let mut history = History { from: kept.iter().map(|k| k.1).min().unwrap_or(u64::MAX), ..Default::default() };
             let mut replay = |seen: &mut HashMap<u32, (Ids, u64, Sizes)>, log: &Log, off: u64, r: &crate::storage::log::Rec| {
                 let (ids, bytes, sizes) = seen.entry(r.coll).or_default();
+                let mut note = |old, new| {
+                    if let Some(s) = r.stamp().filter(|_| history.from != u64::MAX) {
+                        history.add(Was { coll: r.coll, rid: r.rid, until: s.ts, old, new }, r.part);
+                    }
+                };
                 if r.kind == PATCH {
-                    // (its document may be cleaned away already, when a newer version follows)
-                    if ids.off(r.rid).is_some() {
+                    // (its document may be cleaned away already, when a newer version follows, or may have had the change when it was copied)
+                    if let Some(at) = ids.off(r.rid).filter(|_| !r.patch().is_empty()) {
                         log.info(off).live.fetch_add(r.size as u32, Relaxed);
-                        if let Some(old) = patches.entry(r.coll).or_default().insert(r.rid, off) {
+                        let old = patches.entry(r.coll).or_default().insert(r.rid, off);
+                        if let Some(old) = old {
                             log.dead(old);
                         }
-                        ids.recover(r.rid, ids.off(r.rid)); // it has changed
+                        ids.recover(r.rid, Some(at)); // it has changed
+                        note((at, old.unwrap_or(0)), (at, off));
                     }
                     return;
                 }
+                let mut patch = 0;
                 if !patches.is_empty()
                     && matches!(r.kind, PUT | DEL)
                     && let Some(old) = patches.get_mut(&r.coll).and_then(|p| p.remove(&r.rid))
                 {
                     log.dead(old);
+                    patch = old;
                 }
                 let at = match r.kind {
                     PUT => {
@@ -858,9 +908,7 @@ impl Db {
                     *bytes -= len as u64;
                     log.dead_by(old, size);
                 }
-                if let Some(s) = r.stamp().filter(|_| history.from != u64::MAX) {
-                    history.add(Was { coll: r.coll, rid: r.rid, until: s.ts, old: old.unwrap_or(0), new: at.unwrap_or(0) }, r.part);
-                }
+                note((old.unwrap_or(0), patch), (at.unwrap_or(0), 0));
             };
             let (saved, mut points) = crate::storage::saved::find(Path::new(dir))?;
             // the newest end of a collection or its name
@@ -884,7 +932,14 @@ impl Db {
                 },
                 |r| lost.add(r),
             )?;
-            for (kind, coll, rid, data) in lost.finish(&stored)? {
+            let there = |coll, rid| seen.get(&coll).and_then(|(ids, ..)| ids.off(rid));
+            for (kind, coll, rid, data) in lost.finish(&stored, &log, &there)? {
+                if kind == PATCH {
+                    let off = log.keep_patch(coll, rid, &data).map_err(|e| io::Error::other(e.msg))?;
+                    log.info(off).live.fetch_sub(log.rec(off).size as u32, Relaxed);
+                    replay(&mut seen, &log, off, &log.rec(off));
+                    continue;
+                }
                 let p = log.put(kind, coll, rid, &data).map_err(|e| io::Error::other(e.msg))?;
                 log.info(p.off).live.fetch_sub(if kind == PUT { log.rec(p.off).size as u32 } else { 0 }, Relaxed); // replay counts it
                 log.info(p.off).tomb.fetch_sub(if kind == DEL { log.rec(p.off).size as u32 } else { 0 }, Relaxed);
@@ -904,9 +959,10 @@ impl Db {
                 let mut d = c.write();
                 (d.ids, d.bytes, _) = seen.remove(&id).unwrap_or_default();
                 d.patched = patches.remove(&id).unwrap_or_default();
-                if !d.patch_again(&log)? {
+                let Some(grown) = d.patch_again(&log, Some(id))? else {
                     return Err(io::Error::other(format!("a change to a document of {ns} does not fit the document. {RESTORE}")));
-                }
+                };
+                d.bytes = d.bytes.wrapping_add_signed(grown);
                 drop(d);
                 defs.push((c.clone(), v));
                 cat.colls.insert(ns, c);
@@ -965,6 +1021,7 @@ impl Db {
             cleaned: AtomicU64::new(0),
             filed: AtomicU64::new(stored.ts),
             behind: AtomicBool::new(false),
+            brought: AtomicBool::new(false),
             hurt: Mutex::default(),
             copying: Mutex::default(),
             away: Mutex::default(),
@@ -1365,19 +1422,58 @@ struct Lost {
     dir: PathBuf,
     own: Vec<(u32, u32, u32, Vec<u8>)>,
     files: HashMap<u32, Vec<u8>>,
+    /// Large documents that go, by collection and record. A later patch may belong to one.
+    whole: HashMap<(u32, u32), Vec<u8>>,
+    /// The latest patches that go. Those in the list were followed by a newer version, and belong to documents that stay.
+    patches: HashMap<(u32, u32), Vec<u8>>,
+    older: Vec<((u32, u32), Vec<u8>)>,
 }
 impl Lost {
     fn new(dir: &str) -> Lost {
-        Lost { dir: Path::new(dir).join("rollback"), own: vec![], files: HashMap::new() }
+        Lost { dir: Path::new(dir).join("rollback"), own: vec![], files: HashMap::new(), whole: HashMap::new(), patches: HashMap::new(), older: vec![] }
     }
-    fn add(&mut self, r: &crate::storage::log::Rec) {
+    fn add(&mut self, r: &Rec) {
         if r.coll & LOCAL != 0 && r.kind != NOTE {
-            self.own.push((r.kind, r.coll, r.rid, r.data.to_vec()));
-        } else if r.kind == PUT && r.stamp().is_some() {
-            self.files.entry(r.coll).or_default().extend_from_slice(r.data);
+            return self.own.push((r.kind, r.coll, r.rid, r.data.to_vec()));
+        }
+        let key = (r.coll, r.rid);
+        match r.kind {
+            PUT => {
+                self.over(key);
+                if r.stamp().is_some() {
+                    self.files.entry(r.coll).or_default().extend_from_slice(r.data);
+                }
+                if r.data.len() >= LEAST {
+                    self.whole.insert(key, r.data.to_vec());
+                } else {
+                    self.whole.remove(&key);
+                }
+            }
+            PATCH if !r.tail.is_empty() && !r.patch().is_empty() => _ = self.patches.insert(key, r.patch().to_vec()),
+            DEL => {
+                self.over(key);
+                self.whole.remove(&key);
+            }
+            _ => {}
         }
     }
-    fn finish(self, s: &Stored) -> io::Result<Vec<(u32, u32, u32, Vec<u8>)>> {
+    /// The document that a patch has made goes to the others. Each patch says all that those before it do, so the last one is enough.
+    fn over(&mut self, key: (u32, u32)) {
+        let Some(p) = self.patches.remove(&key) else { return };
+        match self.whole.get(&key).and_then(|w| crate::storage::log::over_any(&p, w)) {
+            Some(d) => self.files.entry(key.0).or_default().extend_from_slice(&d),
+            None => self.older.push((key, p)),
+        }
+    }
+    fn finish(mut self, s: &Stored, log: &Log, off: &dyn Fn(u32, u32) -> Option<u64>) -> io::Result<Vec<(u32, u32, u32, Vec<u8>)>> {
+        for key in self.patches.keys().copied().collect::<Vec<_>>() {
+            self.over(key);
+        }
+        for (key, p) in self.older {
+            if let Some(d) = off(key.0, key.1).and_then(|o| log.patched_by(o, &p)) {
+                self.files.entry(key.0).or_default().extend_from_slice(&d);
+            }
+        }
         for (id, docs) in self.files {
             let uuid = s.colls.get(&id).and_then(|e| Some(crate::base::hash::hex(get(e, b"uuid")?.v.get(5..21)?)));
             let dir = self.dir.join(uuid.unwrap_or(format!("collection-{id}")));
@@ -1547,6 +1643,10 @@ impl Data {
     fn trees(&mut self, rid: u32) -> impl Iterator<Item = &mut Index> {
         self.idx.iter_mut().chain(self.by_id.iter_mut().map(|b| &mut **b)).filter(move |i| rid < i.upto)
     }
+    /// All that may still lie in files.
+    fn tables(&self) -> impl Iterator<Item = &dyn crate::storage::lazy::Fetch> {
+        self.ids.tables().into_iter().chain(self.idx.iter().chain(self.by_id.as_deref()).map(|i| i.tree.table()))
+    }
     /// The index of this name, _id_ too, whether it is finished or not.
     pub fn index(&self, name: &str) -> Option<&Index> {
         self.idx.iter().chain(self.by_id.as_deref()).find(|i| i.def.name == name)
@@ -1573,22 +1673,49 @@ impl Data {
         }
         full
     }
-    /// After a start: brings the documents up to their latest small changes. False: one belongs to another document.
-    fn patch_again(&self, log: &Log) -> io::Result<bool> {
-        for (rid, p) in &self.patched {
-            let Some(off) = self.ids.off(*rid) else { return Ok(false) };
-            if !log.patch_again(off, *p)? {
-                return Ok(false);
+    /// After a start: brings the documents up to their latest small changes. Returns how much longer that makes them. None: one belongs
+    /// to another document, or there is too little memory. `whole`: then they are written whole instead, for the collection with this number.
+    fn patch_again(&mut self, log: &Log, whole: Option<u32>) -> io::Result<Option<i64>> {
+        let mut more = 0;
+        for (rid, p) in self.patched.iter().map(|x| (*x.0, *x.1)).collect::<Vec<_>>() {
+            let Some(off) = self.ids.off(rid) else { return Ok(None) };
+            let Some(new) = log.patch_again(off, p)? else { return Ok(None) };
+            let Some(doc) = new else { continue };
+            more += doc.len() as i64 - log.rec(off).data.len() as i64;
+            // there may be less memory than on the machine that wrote it
+            if !log.has_room(doc.len()) {
+                let Some(id) = whole else { return Ok(None) };
+                if let Ok(to) = log.keep(PUT, id, rid, &doc) {
+                    self.ids.moved(rid, to);
+                    self.patched.remove(&rid);
+                    log.dead(off);
+                    log.dead(p);
+                    continue;
+                }
             }
+            log.holds_more(doc.capacity() as i64);
+            self.grown.insert(rid, doc);
         }
-        Ok(true)
+        Ok(Some(more))
     }
     /// Where the newest version of a record was written. Another version is at another place.
     pub fn version(&self, rid: u32) -> Option<u64> {
         if self.patched.is_empty() { self.ids.off(rid) } else { self.patched.get(&rid).copied().or_else(|| self.ids.off(rid)) }
     }
     pub fn doc<'a>(&self, log: &'a Log, rid: u32) -> Option<&'a [u8]> {
-        self.ids.off(rid).map(|o| log.rec(o).data)
+        self.ids.off(rid).map(|o| self.at(log, rid, o))
+    }
+    /// The same for whoever knows already where it was written.
+    #[inline]
+    pub fn at<'a>(&self, log: &'a Log, rid: u32, off: u64) -> &'a [u8] {
+        if self.grown.is_empty() {
+            return log.rec(off).data;
+        }
+        match self.grown.get(&rid) {
+            // SAFETY: as in Log::rec(), whoever reads a document holds the lock of its collection, and is done with it when it changes it.
+            Some(d) => unsafe { std::slice::from_raw_parts(d.as_ptr(), d.len()) },
+            None => log.rec(off).data,
+        }
     }
     /// The usual size of a document here.
     pub fn usual(&self) -> usize {

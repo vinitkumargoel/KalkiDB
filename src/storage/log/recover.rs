@@ -428,7 +428,7 @@ impl Log {
             }
             // the window starts at the chunk the next record goes to, with what the file has of it
             let from = pos / CHUNK * CHUNK;
-            let patched = rd32(self.bytes(slot, 26, 30)) & PATCHED != 0;
+            let patched = rd32(self.bytes(slot, 26, 30)) & RESIZED != 0;
             let have = self.bytes(slot, from, pos).to_vec();
             if from < SEG {
                 self.lay(slot, from, SEG.min(from + CHUNK))?; // else it is full, and there is nothing to lay

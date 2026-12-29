@@ -57,9 +57,11 @@ mod salvage;
 mod shrink;
 mod strips;
 pub use known::sign;
+pub mod splice;
 pub use packed::{alone, held, let_go};
-pub use patch::{Edit, LEAST};
-use patch::{PATCHED, Patches};
+pub use patch::{LEAST, Patched, Tells, over_any};
+pub use splice::Edit;
+use patch::{PATCHED, Patches, RESIZED};
 use packed::{PACKED, Packs, SHARED};
 pub use memory::{Asked, ago, ask, fetch, in_memory, millis, miss, missed, paced};
 use memory::*;
@@ -93,7 +95,7 @@ const FORMAT: u8 = 2;
 /// The features this program knows, one bit each: what only some segments have, and who doesn't know it can't read them. A segment
 /// has a feature's bit from its beginning, and only if it may use it: once the last of them is cleaned away, older programs can read
 /// the data again.
-const FEATURES: u32 = PACKED | SHARED | PATCHED;
+const FEATURES: u32 = PACKED | PATCHED | SHARED | RESIZED;
 /// The window grows and shrinks by this much.
 const CHUNK: u64 = if SEG / 128 > sys::PAGE as u64 { SEG / 128 } else { sys::PAGE as u64 };
 /// Disk space new documents do not get, so that deleting and cleaning up still work on a full disk.
@@ -141,6 +143,14 @@ impl<'a> Rec<'a> {
     /// The optional parts of the trailer, in the order of their flags.
     pub fn extras(&self) -> &'a [u8] {
         &self.tail[..self.tail.len().saturating_sub(STAMP)]
+    }
+    /// The document, or {_id: ...} if the record tells only what is new in it.
+    pub fn doc(&self) -> &'a [u8] {
+        if self.kind == PATCH && !self.tail.is_empty() { splice::id_of(self.data) } else { self.data }
+    }
+    /// The patch in a record of that kind. One that is replicated tells more than that. Empty: whoever wrote it down had the change already.
+    pub fn patch(&self) -> &'a [u8] {
+        if self.tail.is_empty() { self.data } else { &self.data[splice::without_patch(self.data).len()..] }
     }
 }
 /// When and by whom a record was written, and what else its trailer holds (see oplog.rs).
@@ -450,6 +460,8 @@ pub struct Log {
     second: AtomicU32,
     /// Records get trailers: this server belongs to a replica set, or is about to.
     repl: AtomicBool,
+    /// All other members know records that tell only what is new in a document.
+    small: AtomicBool,
     /// The newest optime given out, and the newest one that is on disk.
     pub ts: AtomicU64,
     pub safe_ts: AtomicU64,
@@ -656,6 +668,7 @@ impl Log {
             cold: AtomicU32::new(0),
             second: AtomicU32::new(1),
             repl: AtomicBool::new(false),
+            small: AtomicBool::new(false),
             ts: AtomicU64::new(0),
             safe_ts: AtomicU64::new(0),
             snaps: Mutex::default(),
@@ -1006,14 +1019,19 @@ impl Log {
         }
         Ok(out)
     }
-    fn copy_to(&self, t: &mut Tail, r: &Rec, inside: bool) -> Res<Place> {
-        let Some(stamp) = r.stamp() else { return err(INTERNAL_ERROR, "a record from another member has no optime") };
+    /// May a record of another member with this stamp come next?
+    fn follows(&self, t: &Tail, s: &Stamp, inside: bool) -> Res<()> {
         if t.writing.is_some() {
             return err(crate::base::err::NOT_PRIMARY, "this member writes its own records now");
         }
-        if stamp.ts < t.last.ts || stamp.ts == t.last.ts && !inside {
+        if s.ts < t.last.ts || s.ts == t.last.ts && !inside {
             return err(INTERNAL_ERROR, "a record from another member is older than what is here");
         }
+        Ok(())
+    }
+    fn copy_to(&self, t: &mut Tail, r: &Rec, inside: bool) -> Res<Place> {
+        let Some(stamp) = r.stamp() else { return err(INTERNAL_ERROR, "a record from another member has no optime") };
+        self.follows(t, &stamp, inside)?;
         let new = New { hashed: None, kind: r.kind | if r.part { PART } else { 0 }, coll: r.coll, rid: r.rid, data: r.data, op: Some((r.extras(), stamp)) };
         let sum = new.sum();
         t.group = inside;
@@ -1106,6 +1124,13 @@ impl Log {
     }
     pub fn replicated(&self) -> bool {
         self.repl.load(Relaxed)
+    }
+    /// May records tell only what is new in a document? Members of older versions would not understand them.
+    pub fn small(&self) -> bool {
+        self.small.load(Relaxed)
+    }
+    pub fn allow_small(&self, yes: bool) {
+        self.small.store(yes, Relaxed);
     }
     /// Lets this member write in a term, or ends that. Once this returns, no write of the old kind is under way.
     pub fn allow(&self, term: Option<u32>) {
@@ -1289,7 +1314,7 @@ impl Log {
         h[16..24].copy_from_slice(&t.pos.to_le_bytes());
         h[24] = t.group as u8;
         h[25] = FORMAT;
-        h[26..30].copy_from_slice(&if t.patching { PATCHED } else { 0 }.to_le_bytes());
+        h[26..30].copy_from_slice(&if t.patching { PATCHED | RESIZED } else { 0 }.to_le_bytes());
         h[30] = self.has_list.load(Relaxed) as u8;
         h[48..56].copy_from_slice(&t.last.ts.to_le_bytes());
         h[56..60].copy_from_slice(&t.last.term.to_le_bytes());
