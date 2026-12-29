@@ -22,7 +22,8 @@ There is nothing to set up. Columns are made when they pay off, follow every wri
 
 - The collection has at least 4,096 documents and is not capped. Transactions and queries with a collation read the documents.
 - Queries have read about twice as many documents for the field as the collection has: the second full scan makes the column. That query takes longer
-  than the others: about as long as one to four scans without columns, the more fields the longer. A further batch of a cursor never makes one. Queries that an index answers count for the few documents they read.
+  than the others: about as long as one to four scans without columns, the more fields the longer. A further batch of a cursor never makes one. Queries that an index answers count for the few documents they read,
+  and sums that are taken out of the keys of an index for eight times as many documents as keys, which take about as long.
 - Where more than half of the documents have an array there, the column is dropped and not tried again for 15 minutes.
 - A field with more than 60,000 different strings or ids gets one for filters only. A `$group`, sort or `distinct` by it gives up making it as soon as that shows, and
   reads the documents for the next 15 minutes without another try.

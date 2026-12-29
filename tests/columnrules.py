@@ -8,7 +8,7 @@ import pymongo
 from bson import Int64, MinKey
 from pymongo.errors import PyMongoError
 
-exe, port, only = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
+exe, port, only = sys.argv[1], int(sys.argv[2]), sys.argv[3:]; R = random.Random(1)
 rules = []
 def rule(*options):
     def add(f): rules.append((f.__name__, options, f)); return f
@@ -97,6 +97,15 @@ def an_index_that_covers(c, t):
     for k in (1, 2): assert groups(t, *q(k)) == want[k]
     t.insert_one({"_id": -1, "a": 0, "b": 5, "v": 0.5, "w": 10 ** 9}); want = groups(t, *q(2), hint={"$natural": 1})
     assert groups(t, *q(2)) == want and "1000000000" in want[0]
+
+@rule()
+def an_index_with_fields_inside_documents(c, t):
+    """Sums of these pay for columns after a few runs, and say the same then, also where the whole document around a field is missing."""
+    fill(t, 200000, lambda i: {"_id": i, "a": i % 20, "k": i % 3, **R.choice([{}, {"o": 5}, {"o": {}}, {"o": {"x": None}}, {"o": {"x": i % 700 / 4}}, {"o": {"x": i % 700 / 4}}])})
+    t.create_index([("a", 1), ("k", 1), ("o.x", 1)]); m = {"$match": {"a": {"$in": [1, 2]}}}
+    for q in [[m, {"$group": {"_id": "$k", "n": {"$sum": 1}, "s": {"$sum": "$o.x"}, "m": {"$avg": "$o.x"}, "l": {"$min": "$o.x"}}}], [m, {"$group": {"_id": "$o.x", "n": {"$sum": 1}}}], [m, {"$group": {"_id": "$k", "l": {"$max": {"$ifNull": ["$o.x", "none"]}}, "t": {"$min": {"$type": "$o.x"}}}}]]:
+        said = [groups(t, *q) for _ in range(12)]; assert said.count(said[0]) == 12, said[0][:3]
+        if "s" in q[1]["$group"]: reads(c, lambda: groups(t, *q))
 
 @rule()
 def the_second_query(c, t):

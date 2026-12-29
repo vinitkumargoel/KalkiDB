@@ -1476,8 +1476,13 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
     // where an index is left aside, documents come in another order: not for $first or $push
     let any_order = accs.iter().all(|a| matches!(a.op, crate::acc::Op::Sum | crate::acc::Op::Avg | crate::acc::Op::Min | crate::acc::Op::Max));
     let scan = cu.places(env.run)?.is_some();
-    // (a field in a document that is missing in it as a whole would need more care)
-    let deep = cu.fills() && names.iter().any(|n| n.contains('.'));
+    // A field in a document that is missing in it as a whole would need more care, but to add up or compare such fields as they are does
+    // not: null and nothing count alike there.
+    let dotted = |deps: &dyn Fn(&mut Vec<String>) -> bool| {
+        let mut o = vec![];
+        !deps(&mut o) || o.iter().any(|n| n.contains('.'))
+    };
+    let deep = cu.fills() && (dotted(&|o| key.deps(o)) || accs.iter().any(|a| !matches!(a.arg, crate::expr::Ex::Path(None, _)) && dotted(&|o| a.deps(o))));
     let whole = scan || any_order && !deep && cu.broad(env.run, &names)?;
     let (Key::Ex(by) | Key::Bucket(by, ..) | Key::Field(_, by)) = &*key;
     let kind = std::mem::discriminant(&*key);
@@ -1489,8 +1494,11 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
     if whole {
         let values = names.len();
         crate::cols::fields(&cu.q.filter, &mut names);
-        // an index reads fewer documents
-        let reads = if scan { Reads::All } else { cu.tally(env.run)?.map_or(Reads::All, |n| Reads::Some(n as usize)) };
+        // An index reads fewer documents. But to take what is asked for out of its keys, one by one, takes about as long as to scan
+        // so many documents for each: a few of these reports pay for the columns.
+        const KEY: usize = 8;
+        let each = if scan || cu.records(&*cu.c.look()?, env.run, &mut Some((0, vec![])), 0, &mut vec![]) { 1 } else { KEY };
+        let reads = if scan { Reads::All } else { cu.tally(env.run)?.map_or(Reads::All, |n| Reads::Some(n as usize * each)) };
         env.run.keys = keys;
         if !crate::cols::prepare(&cu.c, &env.db.log, &names, values, reads, env.run)? {
             return Ok(());

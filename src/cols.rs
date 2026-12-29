@@ -678,20 +678,21 @@ impl Store {
             // fields of the document itself are found together, and the others one by one
             let (mut flat, mut deep): (Vec<&mut Column>, Vec<&mut Column>) = (vec![], vec![]);
             for c in self.cols.iter_mut().filter(|c| wanted(c) && c.rows == from) {
-                if c.path.segs.len() == 1 && flat.len() < AT_ONCE { flat.push(c) } else { deep.push(c) }
+                if c.path.segs.len() == 1 && flat.len() < Names::MOST { flat.push(c) } else { deep.push(c) }
             }
             let names: Vec<Box<[u8]>> = flat.iter().map(|c| c.path.segs[0].clone()).collect();
-            let names: Vec<&[u8]> = names.iter().map(|n| &n[..]).collect();
-            let mut found = vec![El::MISSING; names.len()];
+            let names = Names::new(names.iter().map(|n| &n[..]));
+            let mut found = vec![El::MISSING; flat.len()];
             flat.iter_mut().chain(&mut deep).for_each(|c| c.room(from + k));
             for (j, &o) in offs[..k].iter().enumerate() {
                 if let Some(&o) = offs[..k].get(j + 8).filter(|o| **o != 0) {
                     log.near(o, 4);
                 }
                 let doc = (o != 0).then(|| log.rec(o).data);
-                if let Some(d) = doc {
-                    found.fill(El::MISSING);
-                    get_all(d, &names, &mut found);
+                if let Some(d) = doc
+                    && !flat.is_empty()
+                {
+                    names.get(d, &mut found);
                 }
                 for (c, e) in flat.iter_mut().zip(&found) {
                     c.take(from + j, doc.map(|_| Got::Here(*e)));
@@ -1836,6 +1837,29 @@ mod tests {
 
     fn some<T>(f: impl Fn(u64) -> T) -> [T; 64] {
         std::array::from_fn(|_| f((random() * 1e15) as u64))
+    }
+    /// Fields found together are those found one by one, whatever the names are like and where they stand.
+    #[test]
+    fn fields_are_found_together() {
+        let names = ["a", "b", "ab", "", "eightlet", "eightletters", "eightlett", "ü", "long name of a field"];
+        for _ in 0..3000 {
+            let mut o = vec![];
+            let d = o.begin();
+            for _ in 0..(random() * 8.0) as usize {
+                let v = [V::i32(5), V::null(), V::str("text"), V::array(vec![V::i32(1)])][(random() * 4.0) as usize].clone();
+                o.raw(v.t, names[(random() * 9.0) as usize].as_bytes(), &v.b);
+            }
+            o.end(d);
+            let want: Vec<&[u8]> = names.iter().filter(|_| random() < 0.4).map(|n| n.as_bytes()).collect();
+            let mut out = vec![El::MISSING; want.len()];
+            if !want.is_empty() {
+                Names::new(want.iter().copied()).get(&o, &mut out);
+            }
+            for (n, e) in want.iter().zip(&out) {
+                let one = get(&o, n).unwrap_or(El::MISSING);
+                assert_eq!((one.t, one.v.as_ptr_range()), (e.t, if e.t == MISSING { one.v.as_ptr_range() } else { e.v.as_ptr_range() }));
+            }
+        }
     }
     #[test]
     fn rows_are_found_64_at_a_time() {
