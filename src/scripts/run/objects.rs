@@ -128,7 +128,6 @@ impl<'a> Js<'a> {
         let Kind::Func(c) = &self.o(func).kind else { return 0 };
         self.o(c.home).proto
     }
-    #[inline(never)]
     pub(super) fn get_above(&mut self, func: Id, k: Key) -> R<Val> {
         let this = self.vm.frames.last().unwrap().this;
         let mut o = self.above(func);

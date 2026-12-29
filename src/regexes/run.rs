@@ -1,7 +1,7 @@
 //! The machine: it runs the instructions over a text, with a stack of its own.
 use crate::base::work;
 use crate::regexes::parse::VERTICAL;
-use crate::regexes::program::{Inst, One};
+use crate::regexes::program::{Inst, One, Star};
 use crate::regexes::tree::{At, How, Nl, Verb};
 use crate::regexes::{Regex, Tries};
 use crate::types::bson::memchr;
@@ -271,7 +271,7 @@ impl Machine<'_> {
                 Saved::Go(pc, i) => return Some((pc, i as usize)),
                 Saved::Run(pc, min, end) => {
                     let mut end = end as usize;
-                    let next = if let Inst::Star { next, .. } = &self.re.prog[pc as usize] { *next } else { None };
+                    let next = if let Inst::Star(s) = &self.re.prog[pc as usize] { s.next } else { None };
                     let was = end;
                     let found = loop {
                         if end <= min as usize {
@@ -292,7 +292,7 @@ impl Machine<'_> {
                     return Some((pc + 1, end));
                 }
                 Saved::More(pc, end, n) => {
-                    let Inst::Star { one, max, next, .. } = self.re.prog[pc as usize] else { continue };
+                    let Inst::Star(Star { one, max, next, .. }) = self.re.prog[pc as usize] else { continue };
                     let (mut end, mut n) = (end as usize, n);
                     let was = end;
                     let found = loop {
@@ -388,9 +388,9 @@ impl Machine<'_> {
                     Some(j) => i = j,
                     None => ok = false,
                 },
-                Inst::Star { .. } => {
+                Inst::Star(star) => {
                     let from = i;
-                    (i, ok) = self.star(pc - 1, i);
+                    (i, ok) = self.star(star, pc - 1, i);
                     self.steps += (i - from) / 16;
                 }
                 Inst::Is(a) => ok = self.is(*a, i),
@@ -545,14 +545,13 @@ impl Machine<'_> {
             }
         }
     }
-    /// Runs a repeated character at i. Gives where it stopped, and whether there were enough and what follows can be there.
+    /// Runs a repeated character at i, the instruction `at`. Gives where it stopped, and whether there were enough and what follows can be there.
     /// The ways to repeat are apart because one loop for all of them took 3 to 7 % longer.
     #[inline]
-    fn star(&mut self, at: u32, from: usize) -> (usize, bool) {
-        let Inst::Star { one, min, max, how, next } = &self.re.prog[at as usize] else { unreachable!() };
-        let (one, min, max, mut i) = (*one, *min, *max, from);
+    fn star(&mut self, star: &Star, at: u32, from: usize) -> (usize, bool) {
+        let (Star { one, min, max, how, next }, mut i) = (*star, from);
         let mut n = 0;
-        if *how == How::Lazy {
+        if how == How::Lazy {
             while n < min {
                 let Some(j) = self.one(one, i) else { return (i, false) };
                 i = j;
@@ -582,7 +581,7 @@ impl Machine<'_> {
                     return (i, false);
                 }
             }
-            if *how == How::Greedy && i > least {
+            if how == How::Greedy && i > least {
                 self.stack.push(Saved::Run(at, least as u32, i as u32));
             }
         }

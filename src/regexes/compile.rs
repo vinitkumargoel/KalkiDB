@@ -1,7 +1,7 @@
 //! From the tree to the machine's instructions, and what the tree says about where a match can be.
 use crate::regexes::Tries;
 use crate::regexes::parse::{NO_GROUP, NOT_FIXED, Parser, R, e};
-use crate::regexes::program::{Inst, One};
+use crate::regexes::program::{Inst, One, Star};
 use crate::regexes::run::NONE;
 use crate::regexes::tree::{At, How, If, Look, Nl, Node, Ref, Verb, plain};
 use crate::types::unicode::{self as uni, Points};
@@ -93,11 +93,11 @@ fn link(prog: &mut [Inst], begins: &[u32], p: &Parser) -> Vec<(u32, u32)> {
         };
         match &mut prog[i] {
             Inst::Call(g, to) => *to = if *g == 0 { 0 } else { begins[*g as usize] },
-            Inst::Star { one, how, next: n, .. } => {
-                *n = next;
+            Inst::Star(s) => {
+                s.next = next;
                 // what follows is nothing that the run takes, so there is no use in giving any of it back
-                if *how == How::Greedy && p.nl == Nl::Lf && next.is_some_and(|b| !takes(*one, b, &p.sets)) {
-                    *how = How::Possessive;
+                if s.how == How::Greedy && p.nl == Nl::Lf && next.is_some_and(|b| !takes(s.one, b, &p.sets)) {
+                    s.how = How::Possessive;
                 }
             }
             Inst::Alts(a) => {
@@ -419,7 +419,7 @@ impl<'a> Compiler<'a> {
     }
     fn rep(&mut self, n: &'a Node, min: u32, max: u32, how: How) -> R<()> {
         if let Some(one) = self.one(n) {
-            self.put(Inst::Star { one, min, max, how, next: None });
+            self.put(Inst::Star(Star { one, min, max, how, next: None }));
             return Ok(());
         }
         if how == How::Possessive {

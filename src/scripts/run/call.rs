@@ -178,6 +178,7 @@ impl<'a> Js<'a> {
     }
     /// Puts the function, `this` and the arguments that a bound function holds in its place: how many arguments there are
     /// then, and the target of `new`.
+    #[inline(always)] // every call comes by here, and as a call of its own this took 2 % of a script with many
     fn unbind(&mut self, id: Id, at: usize, n: usize, target: Val) -> R<(usize, Val)> {
         let Kind::Bound(b) = &self.o(id).kind else { unreachable!() };
         let (f, this) = (b.0, b.1);
@@ -201,6 +202,7 @@ impl<'a> Js<'a> {
     }
     /// The object that `new` makes, before the body of the constructor runs. A derived class with a body has none yet: it
     /// comes from super().
+    #[inline(always)] // as `unbind`
     fn made(&mut self, c: &Code, id: Id, at: usize, target: Val) -> R<Val> {
         let mut this = self.vm.stack[at + 1];
         if matches!(c.ctor, 0 | 1 | 3) {

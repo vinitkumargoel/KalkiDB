@@ -2,6 +2,16 @@
 use crate::regexes::tree::{At, How, Verb};
 use crate::types::unicode::{self as uni, Points};
 
+/// One character again and again.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Star {
+    pub(super) one: One,
+    pub(super) min: u32,
+    pub(super) max: u32,
+    pub(super) how: How,
+    /// The byte that has to follow, when there is only one that can.
+    pub(super) next: Option<u8>,
+}
 /// Instructions of the machine. A u32 names an instruction, a set or a register.
 #[derive(Debug, Clone)]
 pub(super) enum Inst {
@@ -9,13 +19,7 @@ pub(super) enum Inst {
     Two(u8, u8),
     Lit(Box<[u8]>),
     One(One),
-    Star {
-        one: One,
-        min: u32,
-        max: u32,
-        how: How,
-        next: Option<u8>,
-    },
+    Star(Star),
     Is(At),
     Newline,
     Cluster,
