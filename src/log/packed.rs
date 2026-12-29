@@ -18,7 +18,7 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicI32, AtomicPtr};
 use std::sync::{Mutex, Once, OnceLock, Weak};
-use std::thread::JoinHandle;
+use std::thread::{JoinHandle, Thread};
 
 /// In a header: the file is packed. Programs that don't know it refuse the data.
 pub(super) const PACKED: u32 = 1;
@@ -128,6 +128,9 @@ pub(super) struct Packs {
     pub(super) lenient: AtomicBool,
     queue: Mutex<VecDeque<u32>>,
     bell: Condvar,
+    /// The thread that lets go of blocks, and how many it is to leave. usize::MAX: it has nothing to do.
+    maid: OnceLock<Thread>,
+    leave: AtomicUsize,
     closed: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
     process: u32,
@@ -169,7 +172,6 @@ pub(super) fn fit(want: &mut Vec<(usize, usize)>) {
 pub(super) fn bring_soon(at: usize, n: usize) -> bool {
     let mut ours = false;
     each(|p| {
-        let mut any = false;
         for b in p.blocks(at, n) {
             ours = true;
             if p.states[b].load(Relaxed) == AWAY {
@@ -178,11 +180,9 @@ pub(super) fn bring_soon(at: usize, n: usize) -> bool {
                     break; // it is only advice, and these would push out what others need now
                 }
                 q.push_back(b as u32);
-                any = true;
+                drop(q);
+                p.bell.notify_one();
             }
-        }
-        if any {
-            p.bell.notify_all();
         }
     });
     ours
@@ -214,6 +214,8 @@ impl Packs {
             lenient: AtomicBool::new(true),
             queue: Mutex::default(),
             bell: Condvar::new(),
+            maid: OnceLock::new(),
+            leave: AtomicUsize::new(usize::MAX),
             closed: AtomicBool::new(false),
             threads: Mutex::default(),
             process: std::process::id(),
@@ -305,10 +307,14 @@ impl Packs {
         let now = self.held.fetch_add(1, Relaxed) + 1;
         self.hand.lock().unwrap().push_back(b as u32);
         let runs = self.runs.fetch_add(self.joins(b), Relaxed);
-        if now > self.most {
-            self.trim(self.most - self.most / 16);
+        if now > self.most - self.most / 32 {
+            self.leave(self.most - self.most / 16);
         } else if runs > self.most_runs {
-            self.trim(now - now / 16);
+            self.leave(now - now / 16);
+        }
+        if now > self.most {
+            // the thread is too slow for all who read, so they help it
+            self.trim_some(self.hand.lock().unwrap(), self.most, 8);
         }
         // Others need memory too, and unlike the pages of a file these blocks don't make room by themselves.
         static TIMES: AtomicU32 = AtomicU32::new(0);
@@ -320,7 +326,7 @@ impl Packs {
             self.runs.store(all.filter(|b| there(b) && (*b == 0 || !there(&(b - 1)))).count() as i64, Relaxed);
         }
         if times % 128 == 0 && crate::work::free() < crate::work::machine() / 8 {
-            self.trim(now / 2);
+            self.leave(now / 2);
         }
     }
     /// How many more stretches there are with this block than without it.
@@ -338,7 +344,7 @@ impl Packs {
                 return Ok(());
             }
             if let Ok(hand) = self.hand.try_lock() {
-                self.trim_with(hand, self.held.load(Relaxed) / 2);
+                self.trim_some(hand, self.held.load(Relaxed) / 2, usize::MAX);
             }
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -356,41 +362,70 @@ impl Packs {
         unsafe { &*self.own }.fail.unread(b as u64 * BLOCK);
         _ = self.show(b, &vec![0; BLOCK as usize]);
     }
-    /// Lets go of blocks until there are only so many.
-    fn trim(&self, most: usize) {
-        self.trim_with(self.hand.lock().unwrap(), most);
+    /// Has the thread let go of blocks until there are only so many.
+    fn leave(&self, most: usize) {
+        if self.leave.fetch_min(most, AcqRel) == usize::MAX
+            && let Some(t) = self.maid.get()
+        {
+            t.unpark();
+        }
     }
-    fn trim_with(&self, mut hand: std::sync::MutexGuard<VecDeque<u32>>, most: usize) {
-        for _ in 0..2 * hand.len() {
-            if self.held.load(Relaxed) <= most {
+    /// Lets go of blocks until there are only so many. In small lots, as others wait for the hand.
+    fn trim(&self, most: usize) {
+        let mut looks = 2 * self.hand.lock().unwrap().len();
+        while looks > 0 && self.held.load(Relaxed) > most {
+            let n = self.trim_some(self.hand.lock().unwrap(), most, 16);
+            if n == 0 {
                 break;
             }
+            looks = looks.saturating_sub(n);
+        }
+    }
+    /// The same for at most `lot` blocks. Returns how many it has looked at.
+    fn trim_some(&self, mut hand: std::sync::MutexGuard<VecDeque<u32>>, most: usize, lot: usize) -> usize {
+        let (mut gone, mut n) = (vec![], 0);
+        let (most_gone, looks) = (self.held.load(Relaxed).saturating_sub(most).min(lot), 2 * hand.len());
+        while gone.len() < most_gone && n < looks {
             let Some(b) = hand.pop_front() else { break };
+            n += 1;
             let s = &self.states[b as usize];
             if !self.is_packed(b as usize / BLOCKS) || s.load(Relaxed) >= AWAY {
                 continue; // an old entry, or someone else is letting go of it
             }
             if s.compare_exchange(IDLE, BUSY, AcqRel, Relaxed).is_ok() {
-                self.hide(b as usize);
-                s.store(AWAY, Release);
+                self.leaves(b as usize);
+                gone.push(b as usize);
             } else {
                 _ = s.compare_exchange(READY, IDLE, AcqRel, Relaxed);
                 hand.push_back(b);
             }
         }
+        // They are BUSY, which take_off() waits for. So the calls, which take long, need not hold up who wants the hand.
+        drop(hand);
+        // A scan has unpacked one after the other. Those take one call together.
+        gone.sort_unstable();
+        for part in gone.chunk_by(|a, b| a + 1 == *b) {
+            self.hide(part[0], part.len());
+            part.iter().for_each(|b| self.states[*b].store(AWAY, Release));
+        }
+        n
     }
-    /// Takes the memory of a BUSY block away.
-    fn hide(&self, b: usize) {
+    /// Counts a block that has just become BUSY and will be gone.
+    fn leaves(&self, b: usize) {
+        self.runs.fetch_sub(self.joins(b), Relaxed);
+        self.held.fetch_sub(1, Relaxed);
+        HELD.fetch_sub(BLOCK as usize, Relaxed);
+    }
+    /// Takes the memory of BUSY blocks away.
+    fn hide(&self, b: usize, n: usize) {
+        let len = n * BLOCK as usize;
         // SAFETY: a part of our reservation. Who reads there waits in the handler.
-        let shut = unsafe { libc::mprotect(self.addr(b), BLOCK as usize, libc::PROT_NONE) };
+        let shut = unsafe { libc::mprotect(self.addr(b), len, libc::PROT_NONE) };
         if shut == 0 {
             // SAFETY: a plain call on our own file.
-            unsafe { libc::fallocate(self.room.get().unwrap().as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, b as i64 * BLOCK as i64, BLOCK as i64) };
+            unsafe { libc::fallocate(self.room.get().unwrap().as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, b as i64 * BLOCK as i64, len as i64) };
         }
         // Else there is no mapping to spare for the parts before and behind it. It stays readable then, with the right content.
-        self.runs.fetch_sub(self.joins(b), Relaxed);
-        HELD.fetch_sub(BLOCK as usize, Relaxed);
-        self.held.fetch_sub(1, Relaxed);
     }
     /// Lets go of the unpacked blocks in a part of a slot. False: it is not packed.
     pub(super) fn forget(&self, slot: usize, from: u64, len: u64) -> bool {
@@ -401,7 +436,8 @@ impl Packs {
         for i in from / BLOCK..(from + len).div_ceil(BLOCK).min(BLOCKS as u64) {
             let b = slot * BLOCKS + i as usize;
             if [READY, IDLE].iter().any(|s| self.states[b].compare_exchange(*s, BUSY, AcqRel, Relaxed).is_ok()) {
-                self.hide(b);
+                self.leaves(b);
+                self.hide(b, 1);
                 self.states[b].store(AWAY, Release);
             }
         }
@@ -442,7 +478,8 @@ impl Packs {
                 let s = self.states[b].load(Acquire);
                 if s != BUSY && self.states[b].compare_exchange(s, BUSY, AcqRel, Relaxed).is_ok() {
                     if s != AWAY {
-                        self.hide(b);
+                        self.leaves(b);
+                        self.hide(b, 1);
                     }
                     break;
                 }
@@ -486,6 +523,18 @@ impl Packs {
             }
         };
         threads.push(std::thread::Builder::new().name("unpack".into()).stack_size(1 << 20).spawn(run)?);
+        let me = self.clone();
+        let run = move || {
+            while !me.closed.load(Acquire) {
+                match me.leave.swap(usize::MAX, AcqRel) {
+                    usize::MAX => std::thread::park(),
+                    n => me.trim(n),
+                }
+            }
+        };
+        let maid = std::thread::Builder::new().name("unpack".into()).stack_size(1 << 20).spawn(run)?;
+        _ = self.maid.set(maid.thread().clone());
+        threads.push(maid);
         for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()).min(8) {
             let me = self.clone();
             let run = move || {
@@ -522,6 +571,7 @@ impl Packs {
             self.closed.store(true, SeqCst);
         }
         self.bell.notify_all();
+        self.maid.get().inspect(|t| t.unpark());
         signal::unwatch(self.base);
         let all = std::mem::take(&mut *self.threads.lock().unwrap());
         all.into_iter().for_each(|t| _ = t.join());
@@ -639,7 +689,7 @@ mod signal {
 }
 
 /// Writes the packed form of a full segment's file into another one, and flushes it. None: it would hardly be smaller, or `stop` says so.
-pub(super) fn write(from: &File, to: &File, stop: impl Fn() -> bool, threads: usize) -> io::Result<Option<Pack>> {
+pub(super) fn write(from: &File, to: &File, stop: impl Fn() -> bool, threads: usize, mut now: impl FnMut() -> usize) -> io::Result<Option<Pack>> {
     let len = from.metadata()?.len();
     let mut h = header(from)?;
     let sum = sum_by(h[25]);
@@ -650,10 +700,12 @@ pub(super) fn write(from: &File, to: &File, stop: impl Fn() -> bool, threads: us
     let mut at = START;
     let mut next = SHDR; // where the next record begins
     let mut b = vec![];
-    for start in (0..len).step_by(threads * EACH * BLOCK as usize) {
+    let mut start = 0;
+    while start < len {
         if stop() {
             return Ok(None);
         }
+        let threads = now().clamp(1, threads);
         b.resize((len - start).min((threads * EACH) as u64 * BLOCK) as usize, 0);
         from.read_exact_at(&mut b, start)?;
         let leads = (0..b.len()).step_by(BLOCK as usize).map(|i| {
@@ -681,6 +733,7 @@ pub(super) fn write(from: &File, to: &File, stop: impl Fn() -> bool, threads: us
         if at > START + (start + b.len() as u64) / 10 * 9 && start + b.len() as u64 >= len.min(2 << 20) {
             return Ok(None);
         }
+        start += b.len() as u64;
     }
     index.resize(BLOCKS * 12, 0);
     index.extend_from_slice(&(len as u32).to_le_bytes());

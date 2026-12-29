@@ -51,7 +51,9 @@ two runs each on 29 December 2026:
 | Reading all collections, whose documents lie mixed in the files | 622 MB/s | 233 MB/s |
 | Start | 1.0 s | 1.5 s |
 
-With enough memory for all of it, importing the same data took place at 289 MB/s without and 198 MB/s with compression, which goes on meanwhile. Reads by `_id` were 3,616 and 3,402 a second then (one run each).
+With enough memory for all of it, importing the same data took place at 240 MB/s without and 226 MB/s with compression (mean of four runs). Reads by `_id` were 3,616 and 3,402 a second then (one run each).
+
+While clients write, one thread compresses. When they pause, or when 64 full files (4 GB) wait, all processors but one do.
 
 A real disk is slower than this one and there is less to read from it, which makes up for some of that.
 

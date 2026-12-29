@@ -1693,7 +1693,7 @@ mod tests {
         };
         let before = log.rec(all[7].off); // someone reads it all along
         for slot in 0..2 {
-            assert!(log.shrink(slot, slot as u64 + 1).unwrap() && log.packs.is_packed(slot));
+            assert!(log.shrink(slot, slot as u64 + 1, false).unwrap() && log.packs.is_packed(slot));
         }
         let [was, now] = log.packed();
         assert!(was > 2 * SEG - (2 << 20) && now < was / 4, "{was} became {now}");
