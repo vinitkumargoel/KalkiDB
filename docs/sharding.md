@@ -97,6 +97,8 @@ and evens out sizes. `balancerStart`, `balancerStop`, the active window and the 
 
 `tests/chaos/run.py --only pieces,shards,after-their-piece,repeats-whose` checks these while shards, config servers and routers are killed and lose power.
 
+`--only cluster-comes-back` restores such a cluster from [its backups](backups.md#a-sharded-cluster) to moments in the middle of all this.
+
 ## Not the same as MongoDB
 
 - A cluster cannot mix `mongod` or `mongos` with kalkidb.
