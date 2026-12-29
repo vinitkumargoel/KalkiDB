@@ -775,16 +775,6 @@ impl News {
         }
     }
 }
-/// How long this thread has had a processor.
-fn worked() -> Duration {
-    // SAFETY: a plain call that fills in our own variable.
-    let t = unsafe {
-        let mut t: libc::timespec = std::mem::zeroed();
-        libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t);
-        t
-    };
-    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
-}
 /// Sees to it that the thread that makes columns takes little from the queries where there is no processor to spare.
 struct Pace {
     /// How long it had worked after the first step, which takes longer, and the rows it had looked at.
@@ -795,19 +785,19 @@ struct Pace {
 }
 impl Pace {
     fn new() -> Pace {
-        let now = worked();
+        let now = crate::sys::worked();
         Pace { first: None, rested: now, looked: now, at: Instant::now() }
     }
     /// What went by since the last step was a wait for something else.
     fn waited(&mut self) {
-        (self.looked, self.at) = (worked(), Instant::now());
+        (self.looked, self.at) = (crate::sys::worked(), Instant::now());
     }
     /// After each step, with no lock held. `done` rows of `all` have been looked at.
     fn step(&mut self, news: &News, done: usize, all: usize) {
         const LOOK: Duration = Duration::from_millis(1);
         /// It rests so many times as long as it has worked.
         const REST: u32 = 7;
-        let now = worked();
+        let now = crate::sys::worked();
         let (first, from) = *self.first.get_or_insert((now, done));
         let ran = now - self.looked;
         if ran < LOOK {
@@ -926,7 +916,7 @@ pub struct Wish {
 impl Wish {
     fn new(d: &Data, names: &[&str], values: usize) -> Wish {
         let news = d.cols.news.clone();
-        Wish { seen: news.turns.load(Acquire), news, names: names.iter().map(|n| n.to_string()).collect(), values, began: worked(), thought: false, sure: true }
+        Wish { seen: news.turns.load(Acquire), news, names: names.iter().map(|n| n.to_string()).collect(), values, began: crate::sys::worked(), thought: false, sure: true }
     }
     /// Is there something new since the last look?
     #[inline]
@@ -941,7 +931,7 @@ impl Wish {
             return Ok(());
         }
         self.thought = true;
-        let mine = (worked() - self.began).as_nanos() as u64 / done.max(1) * all.saturating_sub(done);
+        let mine = (crate::sys::worked() - self.began).as_nanos() as u64 / done.max(1) * all.saturating_sub(done);
         if !self.sure || mine / 3 * 2 < left {
             return Ok(());
         }
@@ -999,11 +989,8 @@ impl Maker {
     /// Makes columns until stop() is called and `over` raised.
     pub fn run(db: &Db, over: &Arc<AtomicBool>) {
         let me = &db.maker;
-        // SAFETY: a plain call; 0 is this thread. It comes after those that answer clients, like the pool's.
-        #[cfg(target_os = "linux")]
-        unsafe {
-            libc::setpriority(libc::PRIO_PROCESS, 0, crate::net::NICE)
-        };
+        // it comes after those that answer clients, like the pool's
+        crate::sys::patient(crate::net::NICE);
         me.jobs.lock().unwrap().open = true;
         loop {
             let (c, names, values) = {

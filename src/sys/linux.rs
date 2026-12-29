@@ -1,0 +1,473 @@
+//! Linux.
+use super::unix::{Sock, c_path, check, page_size};
+use std::ffi::{CStr, c_void};
+use std::fs::File;
+use std::io;
+use std::net::{TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+use std::sync::atomic::AtomicU32;
+use std::time::Duration;
+
+/// What the system maps and reads at a time.
+pub const PAGE: usize = 4096;
+/// Usage counts the most memory in units of so many kilobytes.
+pub(super) const MAXRSS: i64 = 1;
+pub(super) const KEEPIDLE: i32 = libc::TCP_KEEPIDLE;
+
+// ---- many sockets at once ----
+
+/// What to wait for, and what has happened. IN and OUT come again for as long as they are true.
+pub const IN: i32 = libc::EPOLLIN;
+pub const OUT: i32 = libc::EPOLLOUT;
+/// The other side sends no more. Said only where it was asked for.
+pub const ENDS: i32 = libc::EPOLLRDHUP;
+/// The connection is broken. Said without being asked for.
+pub const BROKEN: i32 = libc::EPOLLHUP | libc::EPOLLERR;
+
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct Event(libc::epoll_event);
+impl Event {
+    pub const NONE: Event = Event(libc::epoll_event { events: 0, u64: 0 });
+    /// The number that the socket was given.
+    #[inline]
+    pub fn token(&self) -> u64 {
+        self.0.u64
+    }
+    #[inline]
+    pub fn bits(&self) -> i32 {
+        self.0.events as i32
+    }
+}
+/// Waits for many sockets at once, and for a bell that other threads ring.
+pub struct Events {
+    ep: OwnedFd,
+    bell: OwnedFd,
+}
+static ONE: u64 = 1;
+impl Events {
+    /// `bell`: the number that an event has when it was rung.
+    pub fn new(bell: u64) -> io::Result<Events> {
+        // SAFETY: plain system calls; the new descriptors are owned here.
+        let (bell_fd, ep) = unsafe {
+            let bell = libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK);
+            check(bell)?;
+            let bell = OwnedFd::from_raw_fd(bell);
+            let ep = libc::epoll_create1(libc::EPOLL_CLOEXEC);
+            check(ep)?;
+            (bell, OwnedFd::from_raw_fd(ep))
+        };
+        let e = Events { ep, bell: bell_fd };
+        e.ctl(libc::EPOLL_CTL_ADD, e.bell.as_raw_fd(), IN, bell)?;
+        Ok(e)
+    }
+    fn ctl(&self, op: i32, fd: Sock, events: i32, token: u64) -> io::Result<()> {
+        let mut e = libc::epoll_event { events: events as u32, u64: token };
+        // SAFETY: e outlives the call.
+        check(unsafe { libc::epoll_ctl(self.ep.as_raw_fd(), op, fd, &mut e) })
+    }
+    pub fn add(&self, s: Sock, events: i32, token: u64) -> io::Result<()> {
+        self.ctl(libc::EPOLL_CTL_ADD, s, events, token)
+    }
+    pub fn change(&self, s: Sock, events: i32, token: u64) -> io::Result<()> {
+        self.ctl(libc::EPOLL_CTL_MOD, s, events, token)
+    }
+    pub fn remove(&self, s: Sock) {
+        _ = self.ctl(libc::EPOLL_CTL_DEL, s, 0, 0);
+    }
+    /// A socket at which several of these wait for new connections. Not all of them need to wake for each.
+    pub fn listen(&self, l: &TcpListener, token: u64) -> io::Result<()> {
+        self.ctl(libc::EPOLL_CTL_ADD, l.as_raw_fd(), IN | libc::EPOLLEXCLUSIVE, token)
+    }
+    /// Tells of the next thing that comes in here, or its end, and then no more until it is asked again.
+    pub fn once(&self, s: Sock, token: u64) {
+        // a connection used before is known already
+        let what = IN | ENDS | libc::EPOLLONESHOT;
+        if self.ctl(libc::EPOLL_CTL_MOD, s, what, token).is_err() {
+            _ = self.ctl(libc::EPOLL_CTL_ADD, s, what, token);
+        }
+    }
+    /// `most`: milliseconds, or -1 for as long as it takes.
+    #[inline]
+    pub fn wait<'a>(&self, evs: &'a mut [Event], most: i32) -> io::Result<&'a [Event]> {
+        // SAFETY: the kernel fills at most evs.len() entries. An Event is one of its records.
+        let n = unsafe { libc::epoll_wait(self.ep.as_raw_fd(), evs.as_mut_ptr().cast(), evs.len() as i32, most) };
+        if n < 0 { Err(io::Error::last_os_error()) } else { Ok(&evs[..n as usize]) }
+    }
+    /// The same for a time shorter than a millisecond, if the kernel can do that.
+    pub fn glance<'a>(&self, evs: &'a mut [Event], most: Duration) -> io::Result<&'a [Event]> {
+        let t = libc::timespec { tv_sec: 0, tv_nsec: most.subsec_nanos() as _ };
+        // SAFETY: the kernel fills at most evs.len() entries, and t outlives the call. No signal mask is given.
+        let n = unsafe { libc::syscall(libc::SYS_epoll_pwait2, self.ep.as_raw_fd(), evs.as_mut_ptr(), evs.len(), &raw const t, std::ptr::null::<u8>(), 8usize) };
+        if n < 0 { self.wait(evs, 1) } else { Ok(&evs[..n as usize]) }
+    }
+    /// Wakes who waits here, now or the next time.
+    #[inline]
+    pub fn ring(&self) {
+        // SAFETY: writes 8 bytes to our own eventfd.
+        unsafe { libc::write(self.bell.as_raw_fd(), (&raw const ONE).cast(), 8) };
+    }
+    /// The bell has been heard, and is silent until it is rung again.
+    #[inline]
+    pub fn hear(&self) {
+        let mut n = 0u64;
+        // SAFETY: reads 8 bytes from our own eventfd.
+        unsafe { libc::read(self.bell.as_raw_fd(), (&raw mut n).cast(), 8) };
+    }
+    /// The first of these for which something has happened. Takes nothing away from who waits there.
+    pub fn first_ready<'a>(all: impl Iterator<Item = &'a Events>) -> Option<usize> {
+        let mut fds: Vec<_> = all.map(|e| libc::pollfd { fd: e.ep.as_raw_fd(), events: libc::POLLIN, revents: 0 }).collect();
+        // SAFETY: a plain system call that does not wait, on descriptors that live as long as the loops.
+        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 0) };
+        fds.iter().position(|f| f.revents != 0)
+    }
+}
+/// Has the other side closed? Looks without taking any input, and without waiting. Only the end of the stream counts.
+pub fn ended(sock: &TcpStream) -> bool {
+    let mut p = libc::pollfd { fd: sock.as_raw_fd(), events: libc::POLLRDHUP, revents: 0 };
+    // SAFETY: one entry, which lives through the call
+    unsafe { libc::poll(&mut p, 1, 0) > 0 }
+}
+
+// ---- threads ----
+
+/// Sleeps until `word` is no longer `seen`, or a wake-up, or the time is over. It may also end for no reason.
+#[inline]
+pub fn sleep_on(word: &AtomicU32, seen: u32, most: Option<Duration>) {
+    let t = most.map(|d| libc::timespec { tv_sec: d.as_secs() as _, tv_nsec: d.subsec_nanos() as _ });
+    // SAFETY: word and t outlive the call.
+    unsafe { libc::syscall(libc::SYS_futex, word.as_ptr(), libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG, seen, t.as_ref().map_or(std::ptr::null(), |t| t as *const _)) };
+}
+/// Wakes `n` of those that sleep on the word.
+#[inline]
+pub fn wake_on(word: &AtomicU32, n: i32) {
+    // SAFETY: a plain call on a word of our own.
+    unsafe { libc::syscall(libc::SYS_futex, word.as_ptr(), libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG, n) };
+}
+/// Lets the threads of others go before the calling one, and those it starts: 0 is as usual, 19 the most patient.
+pub fn patient(nice: i32) {
+    // SAFETY: a plain call. 0 is this thread.
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) };
+}
+/// Short waits of the calling thread end on time, instead of 50 microseconds late.
+pub fn punctual() {
+    // SAFETY: a plain call.
+    unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1) };
+}
+fn attributes() -> Option<libc::sched_attr> {
+    const SIZE: u32 = size_of::<libc::sched_attr>() as u32;
+    // SAFETY: plain numbers, for which zero is a value.
+    let mut a: libc::sched_attr = unsafe { std::mem::zeroed() };
+    // SAFETY: the kernel writes no more than SIZE bytes into a. 0 is the calling thread.
+    (unsafe { libc::syscall(libc::SYS_sched_getattr, 0, &raw mut a, SIZE, 0) } == 0).then_some(a)
+}
+/// Gives the calling thread slices of so many nanoseconds, if the kernel can and nobody has chosen another way to schedule it.
+/// Before Linux 6.12 it can't.
+pub fn slices_of(ns: u64) -> bool {
+    let Some(mut a) = attributes().filter(|a| a.sched_policy == libc::SCHED_OTHER as u32) else { return false };
+    a.sched_runtime = ns;
+    if a.sched_nice >= 0 {
+        // threads that it starts for long commands get ordinary slices. They would lose a nice value below 0, too
+        a.sched_flags |= libc::SCHED_FLAG_RESET_ON_FORK as u64;
+    }
+    // SAFETY: a lives until the call returns, and says how long it is.
+    let set = unsafe { libc::syscall(libc::SYS_sched_setattr, 0, &raw const a, 0) } == 0;
+    // an older kernel takes the call and forgets the slice
+    set && attributes().is_some_and(|a| a.sched_runtime == ns)
+}
+
+// ---- files ----
+
+/// How many names a file has. Nothing else is asked for: once somebody has seen a file's times, Linux since 6.13 gives the next write
+/// a new one to the nanosecond, and then each flush has to put the inode on disk besides the data, which takes twice as long.
+pub fn names(f: &File) -> io::Result<u64> {
+    // SAFETY: a plain C struct filled in by the call, which gets an empty name for the file itself.
+    unsafe {
+        let mut s: libc::statx = std::mem::zeroed();
+        if libc::statx(f.as_raw_fd(), c"".as_ptr(), libc::AT_EMPTY_PATH, libc::STATX_NLINK, &mut s) == 0 && s.stx_mask & libc::STATX_NLINK != 0 {
+            return Ok(s.stx_nlink as u64);
+        }
+    }
+    // a kernel or a sandbox that doesn't know the call
+    f.metadata().map(|m| m.nlink())
+}
+/// Makes a file longer, from..to, and has the disk keep the room for it. Where it can't keep any the file only gets longer.
+pub fn reserve_room(f: &File, from: u64, to: u64) -> io::Result<()> {
+    // SAFETY: plain system call on our file.
+    match check(unsafe { libc::fallocate(f.as_raw_fd(), 0, from as i64, (to - from) as i64) }) {
+        Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => f.set_len(to),
+        r => r,
+    }
+}
+/// Gives the room of a part of a file back. It reads as zeros then.
+pub fn punch(f: &File, from: u64, n: u64) {
+    // SAFETY: a plain call on our own file.
+    unsafe { libc::fallocate(f.as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, from as i64, n as i64) };
+}
+/// A file that is only in memory.
+pub fn memory_file(name: &CStr) -> io::Result<File> {
+    // SAFETY: a plain system call; the new descriptor is owned here.
+    unsafe {
+        let fd = libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC);
+        check(fd)?;
+        Ok(File::from_raw_fd(fd))
+    }
+}
+/// The ends of a new pipe: for reading and for writing.
+pub fn pipe() -> io::Result<[OwnedFd; 2]> {
+    let mut p = [0; 2];
+    // SAFETY: a plain system call; the new descriptors are owned here.
+    unsafe {
+        check(libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC))?;
+        Ok(p.map(|f| OwnedFd::from_raw_fd(f)))
+    }
+}
+/// A file without a name, which is gone when it is closed. Not every file system has them.
+pub fn nameless(dir: &Path) -> io::Result<File> {
+    File::options().read(true).write(true).mode(0o600).custom_flags(libc::O_TMPFILE).open(dir)
+}
+/// Lets go of what of a part of a file the system keeps in memory. A length of 0 is all from there on.
+pub fn drop_cache(f: &File, from: u64, n: u64) {
+    // SAFETY: advice only.
+    unsafe { libc::posix_fadvise(f.as_raw_fd(), from as i64, n as i64, libc::POSIX_FADV_DONTNEED) };
+}
+/// Is this directory on btrfs?
+pub fn on_btrfs(dir: &Path) -> bool {
+    let Ok(p) = c_path(dir) else { return false };
+    // SAFETY: a plain C struct filled in by the call.
+    unsafe {
+        let mut s: libc::statfs = std::mem::zeroed();
+        libc::statfs(p.as_ptr(), &mut s) == 0 && s.f_type as u64 & 0xFFFF_FFFF == 0x9123_683E
+    }
+}
+/// Has btrfs count what was written: until then it gives space for free that is not.
+pub fn settle_space(dir: &Path) {
+    const COMMIT: u32 = 0x94 << 8 | 8;
+    if let Ok(d) = File::open(dir) {
+        // SAFETY: takes no argument.
+        unsafe { libc::ioctl(d.as_raw_fd(), COMMIT as _) };
+    }
+}
+/// A note of 8 bytes that is kept with a file, under a name that begins with "user.".
+pub fn noted(f: &File, name: &CStr) -> Option<[u8; 8]> {
+    let mut b = [0u8; 8];
+    // SAFETY: b has room for as much as is asked for.
+    let n = unsafe { libc::fgetxattr(f.as_raw_fd(), name.as_ptr(), b.as_mut_ptr().cast(), b.len()) };
+    (n == 8).then_some(b)
+}
+pub fn note(f: &File, name: &CStr, b: [u8; 8]) -> io::Result<()> {
+    // SAFETY: reads b.
+    check(unsafe { libc::fsetxattr(f.as_raw_fd(), name.as_ptr(), b.as_ptr().cast(), b.len(), 0) })
+}
+
+// ---- memory and maps ----
+
+/// Lays new memory over a part of a reservation. All of it is there at once, so that using it for the first time costs nothing.
+/// # Safety
+/// Nobody reads there yet.
+pub unsafe fn lay_memory(at: *mut u8, n: usize) -> io::Result<()> {
+    // SAFETY: the caller sees to it.
+    let r = unsafe { libc::mmap(at.cast(), n, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_POPULATE, -1, 0) };
+    if r == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+/// Address space for a stack of which nothing can be used yet.
+pub fn reserve_stack(n: usize) -> io::Result<*mut u8> {
+    // SAFETY: a new mapping, where the system finds room.
+    let p = unsafe { libc::mmap(std::ptr::null_mut(), n, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_STACK, -1, 0) };
+    if p == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(p.cast()) }
+}
+/// Can the kernel wait for what is read from the disk? Linux before 5.14 can't.
+pub fn can_wait() -> bool {
+    static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // SAFETY: with no length it only says whether it knows this advice.
+    *CAN.get_or_init(|| unsafe { libc::madvise(std::ptr::null_mut(), 0, libc::MADV_POPULATE_READ) } == 0)
+}
+/// Has a part of a map read from the disk and waits for it, if [can_wait]. Ends where nothing is mapped or the file does.
+pub fn read_in(at: usize, n: usize) {
+    // SAFETY: changes nothing that can be seen.
+    unsafe { libc::madvise(at as *mut c_void, n, libc::MADV_POPULATE_READ) };
+}
+/// Others need the memory of this part of a map more.
+pub fn cool(at: *mut u8, n: usize) {
+    // SAFETY: advice only.
+    unsafe { libc::madvise(at.cast(), n, libc::MADV_COLD) };
+}
+/// Takes a part of a file's map out of the memory of this process. It comes back when it is read.
+/// # Safety
+/// The map is of a file that nobody writes to through it.
+pub unsafe fn let_go(at: *mut u8, n: usize) {
+    // SAFETY: the caller sees to it.
+    unsafe { libc::madvise(at.cast(), n, libc::MADV_DONTNEED) };
+}
+/// How a server wants its memory handled.
+pub fn set_up_memory() {
+    // SAFETY: plain settings.
+    unsafe {
+        // few arenas: idle memory in each would add up
+        libc::mallopt(libc::M_ARENA_MAX, 4);
+        // each time one grows, every thread that needs a new page waits
+        libc::mallopt(libc::M_TOP_PAD, 1 << 20);
+    }
+}
+/// Gives memory that is no longer used back to the system.
+pub fn trim_memory() {
+    // SAFETY: a plain call.
+    unsafe { libc::malloc_trim(0) };
+}
+/// Memory of its own that this process has, in bytes: without the pages of files, which the system takes back when it needs them.
+pub fn own_memory() -> u64 {
+    let pages = std::fs::read_to_string("/proc/self/statm").ok().and_then(|s| {
+        let mut v = s.split(' ').skip(1).map_while(|x| x.parse::<u64>().ok());
+        Some(v.next()?.saturating_sub(v.next()?))
+    });
+    pages.unwrap_or(0) * page_size()
+}
+/// Memory that the system can hand out now, in bytes. None: it doesn't say.
+pub fn free_memory() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = s.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.split_whitespace().next()?.parse::<u64>().ok())?;
+    Some(kb << 10)
+}
+/// So many mappings a process may have.
+pub fn mappings() -> usize {
+    std::fs::read_to_string("/proc/sys/vm/max_map_count").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(65530)
+}
+
+// ---- figures about the process and the machine ----
+
+/// A number, in most cases of kilobytes, from a file with lines such as "MemTotal: 1 kB".
+fn proc_kb(file: &str, key: &str) -> i64 {
+    let t = std::fs::read_to_string(file).unwrap_or_default();
+    t.lines().find_map(|l| l.strip_prefix(key)?.split_whitespace().next()?.parse().ok()).unwrap_or(0)
+}
+/// Kilobytes of this process: in memory, of those its own, those of files, and its address space.
+pub fn resident_kb() -> i64 {
+    proc_kb("/proc/self/status", "VmRSS:")
+}
+pub fn own_kb() -> i64 {
+    proc_kb("/proc/self/status", "RssAnon:")
+}
+pub fn file_kb() -> i64 {
+    proc_kb("/proc/self/status", "RssFile:")
+}
+pub fn address_kb() -> i64 {
+    proc_kb("/proc/self/status", "VmSize:")
+}
+pub fn threads() -> i64 {
+    proc_kb("/proc/self/status", "Threads:")
+}
+/// Kilobytes of the machine.
+pub fn machine_kb() -> i64 {
+    proc_kb("/proc/meminfo", "MemTotal:")
+}
+pub fn host_name() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname").map_or("localhost".into(), |s| s.trim().into())
+}
+/// The program that this process runs, also when its file has been replaced.
+pub fn program() -> std::path::PathBuf {
+    std::env::current_exe().ok().filter(|p| p.exists()).unwrap_or("/proc/self/exe".into())
+}
+/// What hostInfo says of the machine.
+pub struct Host {
+    /// The kind of system, its name and version.
+    pub kind: &'static str,
+    pub name: String,
+    pub version: String,
+    /// The kernel, in full and only its version.
+    pub about: String,
+    pub kernel: String,
+    pub libc: String,
+    pub cpu: String,
+    pub mhz: String,
+    pub features: String,
+    pub sockets: i64,
+    pub cores: i64,
+    /// Parts of the memory that are nearer to some processors than to others.
+    pub nodes: usize,
+    pub rseq: bool,
+}
+pub fn host() -> Host {
+    let read = |f: &str| std::fs::read_to_string(f).unwrap_or_default().trim().to_string();
+    let cpus = read("/proc/cpuinfo");
+    let of = |k: &str| cpus.lines().filter_map(|l| l.split_once(':')).find(|(n, _)| n.trim() == k).map_or("", |x| x.1.trim()).to_string();
+    let different = |k: &str| {
+        let mut v: Vec<&str> = cpus.lines().filter_map(|l| l.split_once(':')).filter(|(n, _)| n.trim() == k).map(|x| x.1).collect();
+        v.sort_unstable();
+        v.dedup();
+        v.len().max(1) as i64
+    };
+    let sockets = different("physical id");
+    let release = read("/etc/os-release");
+    let about = |k: &str| release.lines().find_map(|l| l.strip_prefix(k)).map(|v| v.trim_matches('"').to_string());
+    // SAFETY: both are fixed texts, or absent. The C library keeps the number for as long as the program runs.
+    let (libc, rseq) = unsafe {
+        let rseq = libc::dlsym(libc::RTLD_DEFAULT, c"__rseq_size".as_ptr()) as *const u32;
+        (CStr::from_ptr(libc::gnu_get_libc_version()).to_string_lossy().into_owned(), !rseq.is_null() && *rseq > 0)
+    };
+    Host {
+        kind: "Linux",
+        name: about("NAME=").unwrap_or("Linux".into()),
+        version: about("VERSION_ID=").unwrap_or(read("/proc/sys/kernel/osrelease")),
+        about: read("/proc/version"),
+        kernel: read("/proc/sys/kernel/osrelease"),
+        libc,
+        cpu: of("model name"),
+        mhz: of("cpu MHz"),
+        features: of("flags"),
+        sockets,
+        cores: sockets * of("cpu cores").parse().unwrap_or(super::cores() / sockets),
+        nodes: std::fs::read_dir("/sys/devices/system/node").map_or(1, |d| d.flatten().filter(|e| e.file_name().to_string_lossy().strip_prefix("node").is_some_and(|n| n.parse::<u32>().is_ok())).count().max(1)),
+        rseq,
+    }
+}
+
+// ---- time and chance ----
+
+/// Microseconds of a clock that costs next to nothing to read and moves every few milliseconds only.
+#[inline]
+pub fn coarse_clock() -> i64 {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: fills in t.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, &mut t) };
+    t.tv_sec as i64 * 1_000_000 + t.tv_nsec as i64 / 1000
+}
+/// How far that clock moves at a time.
+pub fn coarse_step() -> i64 {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: fills in t.
+    unsafe { libc::clock_getres(libc::CLOCK_MONOTONIC_COARSE, &mut t) };
+    t.tv_nsec as i64 / 1000
+}
+/// Fills b with bytes that nobody can guess, from the kernel. False: there are none. At most 256 at a time.
+pub fn random(b: &mut [u8]) -> bool {
+    // SAFETY: fills b.
+    unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), 0) == b.len() as isize }
+}
+/// Where the C library keeps the number of the last error of this thread, for signal handlers that must not change it.
+pub fn errno() -> *mut i32 {
+    // SAFETY: a plain query.
+    unsafe { libc::__errno_location() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const SLICE: u64 = 100_000;
+
+    #[test]
+    fn only_who_asks_has_short_slices() {
+        std::thread::spawn(|| {
+            assert!(attributes().is_none_or(|a| a.sched_runtime != SLICE));
+            if slices_of(SLICE) {
+                let nice = attributes().unwrap().sched_nice;
+                let of_its_own = std::thread::spawn(|| attributes().unwrap()).join().unwrap();
+                assert!(nice < 0 || of_its_own.sched_runtime != SLICE);
+                assert_eq!(of_its_own.sched_nice, nice);
+            }
+        })
+        .join()
+        .unwrap();
+    }
+}

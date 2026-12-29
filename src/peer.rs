@@ -3,9 +3,9 @@ use crate::bson::*;
 use crate::cmd::{EXHAUST, MORE_TO_COME};
 use crate::config::host_port;
 use crate::err::*;
+use crate::sys;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
 pub const UNREACHABLE: i32 = 6;
@@ -133,8 +133,8 @@ impl Peer {
         }
         Ok(d)
     }
-    pub fn fd(&self) -> i32 {
-        self.line.sock().as_raw_fd()
+    pub fn fd(&self) -> sys::Sock {
+        sys::sock(self.line.sock())
     }
     /// Is an idle connection still open, with nothing in it?
     pub fn quiet(&mut self) -> bool {

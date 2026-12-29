@@ -8,6 +8,7 @@ use crate::news::{self, Waits};
 use crate::own::{self, Own};
 use crate::repl::Repl;
 use crate::status::Stats;
+use crate::sys;
 use crate::store::{self, Db};
 use crate::{ejson, fail, gate, out, server, state, waits, work};
 use std::cell::{Cell, UnsafeCell};
@@ -186,7 +187,7 @@ impl Database {
             unsafe { libc::pthread_atfork(Some(forking), Some(parent), Some(child)) };
         });
         let dir = dir.as_ref();
-        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(dir)?;
+        sys::private_dirs(dir.as_ref())?;
         let path = dir.canonicalize()?;
         let all = || OPEN.lock().unwrap_or_else(|e| e.into_inner());
         let mut open = all();
@@ -391,7 +392,7 @@ impl Engine {
     /// A thread of the database's own. The application's signals are none of its business.
     fn thread(&self, name: &'static str, stack: usize, f: impl FnOnce(&Server) + Send + 'static) -> io::Result<JoinHandle<()>> {
         let (srv, own) = (Arc::clone(&self.srv), self.own);
-        crate::crew::quiet(|| {
+        crate::sys::quiet(|| {
             std::thread::Builder::new().name(name.into()).stack_size(stack).spawn(move || {
                 own::enter(own);
                 // when the database fails, the thread just ends
@@ -598,12 +599,9 @@ impl Stack {
     fn new() -> io::Result<Stack> {
         // SAFETY: a new mapping, of which only the upper part is made accessible.
         unsafe {
-            let p = libc::mmap(std::ptr::null_mut(), GUARD + STACK, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_STACK, -1, 0);
-            if p == libc::MAP_FAILED {
-                return Err(io::Error::last_os_error());
-            }
-            let s = Stack(p.cast());
-            if libc::mprotect(p.add(GUARD), STACK, libc::PROT_READ | libc::PROT_WRITE) != 0 {
+            let p = sys::reserve_stack(GUARD + STACK)?;
+            let s = Stack(p);
+            if libc::mprotect(p.add(GUARD).cast(), STACK, libc::PROT_READ | libc::PROT_WRITE) != 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(s)
@@ -618,7 +616,7 @@ impl Stack {
 impl Drop for Stack {
     fn drop(&mut self) {
         // SAFETY: the mapping made in new().
-        unsafe { libc::munmap(self.0.cast(), GUARD + STACK) };
+        unsafe { sys::unmap(self.0, GUARD + STACK) };
     }
 }
 /// The last lines of the log go to `f` from now on: warnings, and what was found when a database was opened after a crash.

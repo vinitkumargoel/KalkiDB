@@ -5,6 +5,7 @@ use crate::cmd::{self, Cx, Need, Spec};
 use crate::err::*;
 use crate::exec::now_ms;
 use crate::store::{READS, USES, WRITES};
+use crate::sys;
 use crate::{params, status};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
@@ -293,55 +294,37 @@ fn features(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.i32("oidMachine", m.unwrap_or(old));
     Ok(())
 }
-/// A number, in most cases of kilobytes, from a file with lines such as "MemTotal: 1 kB".
-pub fn proc_kb(file: &str, key: &str) -> i64 {
-    let t = std::fs::read_to_string(file).unwrap_or_default();
-    t.lines().find_map(|l| l.strip_prefix(key)?.split_whitespace().next()?.parse().ok()).unwrap_or(0)
-}
 fn host_info(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let read = |f: &str| std::fs::read_to_string(f).unwrap_or_default().trim().to_string();
-    let cpus = read("/proc/cpuinfo");
-    let of = |k: &str| cpus.lines().filter_map(|l| l.split_once(':')).find(|(n, _)| n.trim() == k).map_or("", |x| x.1.trim()).to_string();
-    let different = |k: &str| {
-        let mut v: Vec<&str> = cpus.lines().filter_map(|l| l.split_once(':')).filter(|(n, _)| n.trim() == k).map(|x| x.1).collect();
-        v.sort_unstable();
-        v.dedup();
-        v.len().max(1) as i64
-    };
-    // SAFETY: plain queries.
-    let (cores, page, pages) = unsafe { (libc::sysconf(libc::_SC_NPROCESSORS_ONLN), libc::sysconf(libc::_SC_PAGESIZE), libc::sysconf(libc::_SC_PHYS_PAGES)) };
-    let sockets = different("physical id");
-    let nodes = std::fs::read_dir("/sys/devices/system/node").map_or(1, |d| d.flatten().filter(|e| e.file_name().to_string_lossy().strip_prefix("node").is_some_and(|n| n.parse::<u32>().is_ok())).count().max(1));
+    let h = sys::host();
+    let page = sys::page_size() as i64;
+    let pages = sys::pages();
     let d = o.begin_el(DOC, b"system");
     o.date("currentTime", now_ms());
     o.str("hostname", &cx.srv.host());
     o.i32("cpuAddrSize", 64);
     o.i64("memSizeMB", (pages * page) >> 20);
     o.i64("memLimitMB", (crate::work::machine() >> 20) as i64);
-    o.i32("numCores", cores as i32);
+    o.i32("numCores", sys::cores() as i32);
     o.i32("numCoresAvailableToProcess", std::thread::available_parallelism().map_or(1, |n| n.get()) as i32);
-    o.int("numPhysicalCores", sockets * of("cpu cores").parse().unwrap_or(cores / sockets));
-    o.int("numCpuSockets", sockets);
+    o.int("numPhysicalCores", h.cores);
+    o.int("numCpuSockets", h.sockets);
     o.str("cpuArch", std::env::consts::ARCH);
-    o.bool("numaEnabled", nodes > 1);
-    o.int("numNumaNodes", nodes as i64);
+    o.bool("numaEnabled", h.nodes > 1);
+    o.int("numNumaNodes", h.nodes as i64);
     o.end(d);
-    let release = read("/etc/os-release");
-    let about = |k: &str| release.lines().find_map(|l| l.strip_prefix(k)).map(|v| v.trim_matches('"').to_string());
     let d = o.begin_el(DOC, b"os");
-    o.str("type", "Linux");
-    o.str("name", &about("NAME=").unwrap_or("Linux".into()));
-    o.str("version", &about("VERSION_ID=").unwrap_or(read("/proc/sys/kernel/osrelease")));
+    o.str("type", h.kind);
+    o.str("name", &h.name);
+    o.str("version", &h.version);
     o.end(d);
     let d = o.begin_el(DOC, b"extra");
-    o.str("versionString", &read("/proc/version"));
-    // SAFETY: both are fixed texts, or absent.
-    let (libc, rseq) = unsafe { (std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()), libc::dlsym(libc::RTLD_DEFAULT, c"__rseq_size".as_ptr()) as *const u32) };
-    o.str("libcVersion", &libc.to_string_lossy());
-    o.str("kernelVersion", &read("/proc/sys/kernel/osrelease"));
-    o.str("cpuString", &of("model name"));
-    o.str("cpuFrequencyMHz", &of("cpu MHz"));
-    o.str("cpuFeatures", &of("flags"));
+    o.str("versionString", &h.about);
+    o.str("libcVersion", &h.libc);
+    o.str("kernelVersion", &h.kernel);
+    o.str("cpuString", &h.cpu);
+    o.str("cpuFrequencyMHz", &h.mhz);
+    o.str("cpuFeatures", &h.features);
     o.i64("pageSize", page);
     o.int("numPages", pages);
     o.int("maxOpenFiles", proc_limit());
@@ -351,8 +334,7 @@ fn host_info(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.str("thp_defrag", &set("defrag"));
     o.str("thp_max_ptes_none", &read("/sys/kernel/mm/transparent_hugepage/khugepaged/max_ptes_none"));
     o.str("overcommit_memory", &read("/proc/sys/vm/overcommit_memory"));
-    // SAFETY: the C library keeps this number for as long as the program runs.
-    o.bool("glibc_rseq_present", !rseq.is_null() && unsafe { *rseq } > 0);
+    o.bool("glibc_rseq_present", h.rseq);
     o.bool("glibc_pthread_rseq_disabled", std::env::var("GLIBC_TUNABLES").is_ok_and(|t| t.contains("glibc.pthread.rseq=0")));
     let a = o.begin_el(ARRAY, b"mountInfo");
     for (i, l) in read("/proc/self/mountinfo").lines().enumerate() {
@@ -375,12 +357,7 @@ fn host_info(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 fn proc_limit() -> i64 {
-    // SAFETY: a plain query into a zeroed record.
-    unsafe {
-        let mut r: libc::rlimit = std::mem::zeroed();
-        libc::getrlimit(libc::RLIMIT_NOFILE, &mut r);
-        r.rlim_cur.min(i64::MAX as u64) as i64
-    }
+    sys::most_files().min(i64::MAX as u64) as i64
 }
 /// The command line as a document, as getCmdLineOpts shows it. Set once the server is ready.
 pub static PARSED: OnceLock<Vec<u8>> = OnceLock::new();
