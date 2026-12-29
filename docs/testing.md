@@ -77,6 +77,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/columnspeed.py` | 951 combinations of filter and query must not take longer with columns than without, alone and beside writers. For a release build, on a machine that does nothing else |
 | `tests/shares.py` | many large sorts and groups at once with little memory must all get their answers, also when the indexes have taken what they may |
 | `tests/shell.py` | the [shell](shell.md): scripts, options, signing in, TLS, a set that changes its primary, and the prompt on a terminal. With `--mongosh "npx mongosh"`, 147 commands must also show what the real `mongosh` shows |
+| `tests/logs.py` | the [log files](logs.md), with a debug build: each kind of error, crash and slow query is in them, no value of a document or query is, an exported time frame has its lines and no others, and full, broken or missing files never stop the server |
 | `tests/cli.py` | each operation of the [command line](cli.md) against a server: what it prints, the numbers it ends with, `--readOnly`, limits, transactions, changes and signing in |
 | `tests/oplogdiff.py` | random updates must be told in the oplog as MongoDB tells them |
 | `tests/nextpage.py` | the next page of a sorted list, `{$or: [{a: {$gt: x}}, {a: x, _id: {$gt: y}}]}` with random branches, indexes and values of every type: the answer must be a scan's, also in transactions and beside writers, and a page far from the start must read no more than the first |

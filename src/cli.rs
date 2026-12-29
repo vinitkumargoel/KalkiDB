@@ -117,6 +117,10 @@ pub fn command(name: &str, args: impl Iterator<Item = String>) -> ! {
         Ok(None) => 0,
         Ok(Some(f)) | Err(f) => {
             f.show();
+            // the server has noted its own
+            if matches!(f.exit, UNREACHABLE | SIGN_IN) || f.exit == REFUSED && f.reply.is_empty() {
+                crate::diary::tool(name, &f.msg);
+            }
             f.exit
         }
     };

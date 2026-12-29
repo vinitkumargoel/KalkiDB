@@ -267,6 +267,7 @@ impl Concern {
     }
     /// Adds the error that waiting for this concern ended with.
     pub fn put_error(&self, e: &Err, o: &mut Vec<u8>) {
+        crate::diary::met(e, 1);
         let d = o.begin_el(DOC, b"writeConcernError");
         o.i32("code", e.code);
         o.str("codeName", code_name(e.code));

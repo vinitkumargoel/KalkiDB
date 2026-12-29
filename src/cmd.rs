@@ -271,6 +271,7 @@ impl Server {
             crate::unread::tidy();
             crate::spare::tidy();
             crate::recent::tick(self);
+            crate::diary::tick(self);
             work::relief();
             work::shrunk();
             if let Ok(all) = self.db.catalog().map(|c| c.colls.values().cloned().collect::<Vec<_>>()) {
@@ -552,6 +553,7 @@ pub fn spec(name: &str) -> Option<Spec> {
 }
 
 pub fn write_error(e: &Err, o: &mut Vec<u8>) {
+    crate::diary::met(e, 0);
     o.f64("ok", 0.0);
     o.str("errmsg", &e.msg);
     if e.code == 0 {
