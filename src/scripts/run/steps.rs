@@ -26,9 +26,13 @@ impl<'a> Js<'a> {
     /// Replaces the n values on top by one.
     #[inline]
     pub(super) fn give(&mut self, n: usize, v: Val) {
+        if n == 0 {
+            return self.vm.stack.push(v);
+        }
+        // written in place: no look whether the stack has room
         let l = self.vm.stack.len() - n;
-        self.vm.stack.truncate(l);
-        self.vm.stack.push(v);
+        self.vm.stack[l] = v;
+        self.vm.stack.truncate(l + 1);
     }
     pub(super) fn cell_at(&mut self, at: usize) -> R<usize> {
         match self.vm.stack[at] {
@@ -433,6 +437,10 @@ impl<'a> Js<'a> {
                     }
                     Op::Inc | Op::Dec => {
                         let by = if let Op::Inc = op { 1 } else { -1 };
+                        if let Some(Num(d)) = self.vm.stack.last_mut() {
+                            *d += by as f64;
+                            continue;
+                        }
                         let v = match self.numeric()? {
                             Big(b) => {
                                 let b = self.big(b);
@@ -444,8 +452,10 @@ impl<'a> Js<'a> {
                         self.give(1, v);
                     }
                     Op::ToNumeric => {
-                        let v = self.numeric()?;
-                        self.give(1, v);
+                        if !matches!(self.top(0), Num(_)) {
+                            let v = self.numeric()?;
+                            self.give(1, v);
+                        }
                     }
                     Op::ToStr => {
                         let v = self.top(0);

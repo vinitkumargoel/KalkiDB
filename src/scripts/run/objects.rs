@@ -94,6 +94,7 @@ impl<'a> Js<'a> {
         Ok(())
     }
     /// A name and its value in an object that is written out.
+    #[inline(always)]
     pub(super) fn init_prop(&mut self, k: Key) -> R<()> {
         let (Obj(o), v) = (self.top(1), self.top(0)) else { unreachable!() };
         if k == key::PROTO {
@@ -128,6 +129,7 @@ impl<'a> Js<'a> {
         let Kind::Func(c) = &self.o(func).kind else { return 0 };
         self.o(c.home).proto
     }
+    #[inline(never)]
     pub(super) fn get_above(&mut self, func: Id, k: Key) -> R<Val> {
         let this = self.vm.frames.last().unwrap().this;
         let mut o = self.above(func);
