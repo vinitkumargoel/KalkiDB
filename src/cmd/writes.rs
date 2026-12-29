@@ -647,6 +647,11 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                         // these may take long for each document
                         let few = if matches!(u, Update::Pipe(_)) || get(s, at.u).is_some_and(|u| u.v.len() > 4096) { 1 } else { exec::FEW };
                         exec::change_many(db, &c, q2, &mut cx.run, few, &mut |d, rid, old| {
+                            if let Some(did) = d.tweak(rid, old, &u).map_err(|e| refused(e, by.0))? {
+                                changed += did as i64;
+                                hits += 1;
+                                return Ok(());
+                            }
                             let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
                             changed += (put(d, rid, old, &new, (wrote, u.replaces(old)), by)? | wrote) as i64;
                             hits += 1;
@@ -655,6 +660,9 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                         .map_err(|e| refused(e, by.0))?;
                         modified = changed;
                     } else if let Some(x) = exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| {
+                        if let Some(did) = d.tweak(rid, old, &u).map_err(|e| refused(e, by.0))? {
+                            return Ok(did);
+                        }
                         let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
                         Ok(put(d, rid, old, &new, (wrote, u.replaces(old)), by)? | wrote)
                     })
@@ -984,6 +992,23 @@ pub(super) fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     exec::emit(old, &proj, &q.filter, o)?;
                     return d.remove(rid, old);
                 };
+                // changed in place, if that can be done. What the answer shows of the old document has to be copied first, and what may
+                // refuse the command has to come before the change.
+                if !new || proj.is_none() {
+                    let at = o.len();
+                    if !new {
+                        o.raw(DOC, b"value", &[]);
+                        exec::emit(old, &proj, &q.filter, o)?;
+                    }
+                    if let Some(did) = d.tweak(rid, old, u).map_err(|e| refused(e, by.0))? {
+                        changed.set(did);
+                        if new {
+                            o.raw(DOC, b"value", d.d.doc(&db.log, rid).unwrap());
+                        }
+                        return Ok(());
+                    }
+                    o.truncate(at);
+                }
                 let (doc, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
                 changed.set(doc != old);
                 o.raw(DOC, b"value", &[]);
