@@ -1,5 +1,20 @@
 //! The threads that run what would keep an event loop too long, and the queue of commands that wait for one of them.
-use super::*;
+use crate::base::cluster_part::Part;
+use crate::base::threads::{STACK, Vital};
+use crate::base::waits;
+use crate::base::work::{self, Bulky, Mem};
+use crate::commands::cmd::{Outcome, Server, Session, handle, pack};
+use crate::commands::owed::{self, Owed, Tail};
+use crate::commands::status::Stats;
+use crate::types::bson::rd32;
+use super::conn::Sleep;
+use super::replies::written_up_to;
+use super::{AT_ONE, MAX_EXTRA, MAX_POOL, MAX_WAITERS, Worker};
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
 /// A finished pool command on its way back to its connection.
 pub(super) struct Back {
     pub(super) fd: usize,
@@ -21,7 +36,7 @@ pub(super) struct Packs {
     pub(super) wrote: bool,
     pub(super) tail: Option<Tail>,
 }
-pub(super) struct Job {
+pub(super) struct Task {
     pub(super) worker: Arc<Worker>,
     pub(super) fd: usize,
     pub(super) sess: Box<Session>,
@@ -39,16 +54,16 @@ pub(super) struct Job {
     pub(super) _held: Mem,
     pub(super) moving: waits::Moving,
 }
-impl Job {
-    pub(super) fn new(worker: &Arc<Worker>, fd: usize, sess: Box<Session>, msg: Vec<u8>, until: Option<Instant>) -> Job {
+impl Task {
+    pub(super) fn new(worker: &Arc<Worker>, fd: usize, sess: Box<Session>, msg: Vec<u8>, until: Option<Instant>) -> Task {
         let mut held = Mem::default();
         held.input(msg.len());
         let since = Instant::now();
         let ends = limit_of(&msg).and_then(|l| since.checked_add(l));
-        Job { worker: worker.clone(), fd, sess, msg, until, packs: None, since, ends, at: crate::base::work::held_up_at(), _held: held, moving: waits::leave() }
+        Task { worker: worker.clone(), fd, sess, msg, until, packs: None, since, ends, at: work::held_up_at(), _held: held, moving: waits::leave() }
     }
-    pub(super) fn packs(worker: &Arc<Worker>, fd: usize, sess: Box<Session>, reply: Vec<u8>, p: Packs) -> Job {
-        Job { packs: Some(p), at: 0, ends: None, ..Job::new(worker, fd, sess, reply, None) }
+    pub(super) fn packs(worker: &Arc<Worker>, fd: usize, sess: Box<Session>, reply: Vec<u8>, p: Packs) -> Task {
+        Task { packs: Some(p), at: 0, ends: None, ..Task::new(worker, fd, sess, reply, None) }
     }
     /// Closes the connection instead of running its command.
     fn refuse(self) {
@@ -65,12 +80,12 @@ fn limit_of(msg: &[u8]) -> Option<Duration> {
     (!more).then(|| Duration::from_millis(n as u64))
 }
 #[derive(Default)]
-pub(super) struct Queue {
-    jobs: VecDeque<Job>,
+struct Queue {
+    jobs: VecDeque<Task>,
     idle: usize,
     threads: usize,
     /// Commands that show or end others, while all threads are taken.
-    urgent: VecDeque<Job>,
+    urgent: VecDeque<Task>,
     /// Threads for these alone.
     extra: usize,
     /// A new thread is on its way. When it has its first command it starts the next one, if that is needed: with many busy
@@ -79,15 +94,15 @@ pub(super) struct Queue {
     /// How many commands threads have, or will get next, that wait for the same collection; and those beyond AT_ONE.
     /// They would only wait there too, and nobody could do anything else.
     at: HashMap<u32, usize>,
-    later: VecDeque<Job>,
+    later: VecDeque<Task>,
     /// A thread waits to tell those whose time is over before they get a thread.
     watched: bool,
 }
 impl Queue {
     /// Takes out the first command whose time is over. Otherwise says when that will be so for the next one.
-    fn over(&mut self) -> Result<Job, Option<Instant>> {
+    fn over(&mut self) -> Result<Task, Option<Instant>> {
         let now = Instant::now();
-        let late = |j: &Job| j.ends.is_some_and(|e| e <= now);
+        let late = |j: &Task| j.ends.is_some_and(|e| e <= now);
         if let Some(i) = self.later.iter().position(late) {
             let mut j = self.later.remove(i).unwrap();
             j.at = 0;
@@ -100,8 +115,8 @@ impl Queue {
     }
     /// Takes in a command. False: it has to wait for others at the same collection. `released`: others that waited for that
     /// are to run now too, so one thread is not enough to wake.
-    fn add(&mut self, j: Job, first: bool, released: &mut bool) -> bool {
-        if crate::base::work::claims() {
+    fn add(&mut self, j: Task, first: bool, released: &mut bool) -> bool {
+        if work::claims() {
             *released = !self.later.is_empty();
             // they may wait for a transaction, whose next command may be among those
             for j in std::mem::take(&mut self.later) {
@@ -119,7 +134,7 @@ impl Queue {
         true
     }
     /// One at that collection is done. Returns the next for the same thread.
-    fn next(&mut self, at: u32) -> Option<Job> {
+    fn next(&mut self, at: u32) -> Option<Task> {
         if at == 0 {
             return None;
         }
@@ -138,34 +153,18 @@ impl Queue {
     fn short(&self) -> bool {
         !self.starting && self.jobs.len() > self.idle && self.threads < Pool::most()
     }
-    pub(super) fn starts(&mut self) {
+    fn starts(&mut self) {
         self.starting = true;
         self.threads += 1;
     }
     /// Lets the network threads know whether a command that comes now would have to wait for a thread.
     fn tell(&self) {
-        crate::base::work::taken(self.jobs.len() >= self.idle && self.threads >= Pool::most());
-    }
-}
-thread_local! {
-    /// The collection for which the running command has one of the places (AT_ONE).
-    static PLACE: Cell<u32> = const { Cell::new(0) };
-}
-/// Lets go of a place at a collection.
-pub(super) static LEAVE: OnceLock<Box<dyn Fn(u32) + Send + Sync>> = OnceLock::new();
-/// The running command got into its collection and has worked for a while, so its place goes to the next one: slow reports would keep
-/// those who want to write waiting for as long as they run.
-pub fn settled() {
-    let at = PLACE.replace(0);
-    if at != 0
-        && let Some(f) = LEAVE.get()
-    {
-        f(at);
+        work::taken(self.jobs.len() >= self.idle && self.threads >= Pool::most());
     }
 }
 #[derive(Default)]
 pub(super) struct Pool {
-    pub(super) queue: Mutex<Queue>,
+    queue: Mutex<Queue>,
     more: Condvar,
     /// For the thread that watches the time of those who wait.
     news: Condvar,
@@ -173,10 +172,10 @@ pub(super) struct Pool {
 impl Pool {
     /// How many threads there may be.
     fn most() -> usize {
-        if crate::base::cluster_part::part() == Part::None && !crate::base::work::claims() { MAX_POOL } else { MAX_WAITERS }
+        if crate::base::cluster_part::part() == Part::None && !work::claims() { MAX_POOL } else { MAX_WAITERS }
     }
-    pub(super) fn give(self: &Arc<Pool>, srv: &Arc<Server>, j: Job) {
-        let urgent = crate::base::work::is_urgent();
+    pub(super) fn give(self: &Arc<Pool>, srv: &Arc<Server>, j: Task) {
+        let urgent = work::is_urgent();
         let mut g = self.queue.lock().unwrap();
         let extra = urgent && g.idle == 0 && g.threads >= Pool::most();
         if extra {
@@ -214,8 +213,8 @@ impl Pool {
         drop(g);
         self.start(srv, false);
     }
-    /// See `settled`.
-    pub(super) fn leave(self: &Arc<Pool>, srv: &Arc<Server>, at: u32) {
+    /// Gives a command's place at a collection to the next one, see `work::on_settled`.
+    fn leave(self: &Arc<Pool>, srv: &Arc<Server>, at: u32) {
         let mut g = self.queue.lock().unwrap();
         let Some(j) = g.next(at) else { return };
         g.jobs.push_front(j);
@@ -227,7 +226,16 @@ impl Pool {
             self.more.notify_one();
         }
     }
-    pub(super) fn hire(self: &Arc<Pool>, srv: &Arc<Server>, extra: bool) -> io::Result<()> {
+    /// With its first thread on the way.
+    pub(super) fn open(srv: &Arc<Server>) -> io::Result<Arc<Pool>> {
+        let pool = Arc::new(Pool::default());
+        pool.queue.lock().unwrap().starts();
+        pool.hire(srv, false)?;
+        let (p, srv) = (pool.clone(), srv.clone());
+        work::on_settled(move |at| p.leave(&srv, at));
+        Ok(pool)
+    }
+    fn hire(self: &Arc<Pool>, srv: &Arc<Server>, extra: bool) -> io::Result<()> {
         let (p, s) = (self.clone(), srv.clone());
         std::thread::Builder::new().name("pool".into()).stack_size(STACK).spawn(move || if extra { p.run_urgent(&s) } else { p.run(&s) }).map(|_| ())
     }
@@ -254,7 +262,7 @@ impl Pool {
         drop(g);
         if !left.is_empty() {
             crate::base::report::say('E', "NETWORK", &format!("closing {} connections: no thread can be started for their commands: {e}", left.len()));
-            left.into_iter().for_each(Job::refuse);
+            left.into_iter().for_each(Task::refuse);
         }
     }
     /// Answers those whose time ends while they wait for a thread.
@@ -299,7 +307,7 @@ impl Pool {
     fn run(self: &Arc<Pool>, srv: &Arc<Server>) {
         let _vital = Vital("pool");
         // The network threads answer everyone else meanwhile, so they come first when there are too few processors.
-        crate::base::sys::patient(NICE);
+        crate::base::sys::patient(crate::base::sys::NICE);
         crate::base::turns::play();
         let stats = srv.thread_stats();
         self.queue.lock().unwrap().starting = false;
@@ -312,10 +320,10 @@ impl Pool {
                 let wait = |g, s| self.more.wait_timeout_while(g, Duration::from_secs(s), |g: &mut Queue| g.jobs.is_empty()).unwrap().0;
                 let mut g = wait(g, 1);
                 if g.jobs.is_empty() {
-                    if crate::base::work::was_big() {
+                    if work::was_big() {
                         g.idle -= 1;
                         drop(g);
-                        trim();
+                        work::trim();
                         g = self.queue.lock().unwrap();
                         g.idle += 1;
                     }
@@ -344,26 +352,26 @@ impl Pool {
             }
             let mut next = Some(job);
             while let Some(job) = next {
-                PLACE.set(job.at);
+                work::takes_place(job.at);
                 Pool::work(srv, &stats, job);
-                let at = PLACE.replace(0);
+                let at = work::leaves_place();
                 next = if at == 0 { None } else { self.queue.lock().unwrap().next(at) };
             }
         }
         srv.retire(&stats);
-        trim();
+        work::trim();
     }
-    fn work(srv: &Arc<Server>, stats: &Stats, job: Job) {
-        let Job { worker, fd, mut sess, mut msg, until, packs, since, ends: _, at: _, _held, moving } = job;
+    fn work(srv: &Arc<Server>, stats: &Stats, job: Task) {
+        let Task { worker, fd, mut sess, mut msg, until, packs, since, ends: _, at: _, _held, moving } = job;
         let mut out = vec![];
         moving.arrive();
-        crate::base::work::since(Some(since));
-        _ = crate::base::work::has_written();
+        work::since(Some(since));
+        _ = work::has_written();
         let r = if let Some(p) = packs {
             waits::over();
-            p.tail.into_iter().for_each(waits::set_tail);
+            p.tail.into_iter().for_each(owed::set_tail);
             if p.wrote {
-                crate::base::work::wrote();
+                work::wrote();
             }
             pack(p.kind, 0, &mut msg);
             std::mem::swap(&mut msg, &mut out);
@@ -372,7 +380,7 @@ impl Pool {
         } else {
             handle(srv, &mut sess, stats, &msg, true, until, &mut out)
         };
-        crate::base::work::since(None);
+        work::since(None);
         worker.inbox.lock().unwrap().push_back(Back::of(srv, fd, sess, msg, r, out));
         worker.ring();
     }
@@ -396,8 +404,8 @@ impl Back {
                 close = true
             }
         }
-        let wrote = crate::base::work::has_written();
+        let wrote = work::has_written();
         lsn = written_up_to(&srv.db.log, wrote, lsn);
-        Back { fd, sess, out, lsn, close, wrote, sleeps, owes, bulky: crate::base::work::handed(), tail: waits::tail() }
+        Back { fd, sess, out, lsn, close, wrote, sleeps, owes, bulky: work::handed(), tail: owed::tail() }
     }
 }

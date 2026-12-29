@@ -1,5 +1,5 @@
 //! What a reply says beyond the command's own answer: errors and their labels, the write concern, and the cluster's times.
-use crate::base::{waits, work};
+use crate::base::work;
 use crate::base::cluster_part::Part;
 use crate::base::err::*;
 use crate::commands::{check, params};
@@ -8,7 +8,7 @@ use crate::commands::cmd::dispatch::{End, Numbered, Ran, Turn};
 use crate::commands::cmd::instance::Server;
 use crate::commands::session::W;
 use crate::commands::table::{QUIET, WRITES};
-use crate::replication::member::Owed;
+use crate::commands::owed::{self, Owed};
 use crate::storage::{oplog, txn};
 use crate::types::bson::*;
 use std::sync::atomic::Ordering::*;
@@ -178,10 +178,10 @@ pub(super) fn finish(turn: &Turn, cx: &mut Cx, mut owes: Option<Box<Owed>>, o: &
     if (cx.reply.lsn > 0 || owes.is_some()) && crate::commands::recent::watched() {
         // the reply is held back until the write is safe, by a thread that no longer has the command
         let ns = cx.record.ns.take().unwrap_or_else(|| cx.arg.as_str().map_or_else(|| format!("{}.$cmd", cx.db), |c| format!("{}.{c}", cx.db)));
-        let tail = waits::Tail { name: cx.name.into(), ns, who: cx.sess.who.clone() };
+        let tail = owed::Tail { name: cx.name.into(), ns, who: cx.sess.who.clone() };
         match &mut owes {
             Some(w) => w.tail = Some(tail),
-            None => waits::set_tail(tail),
+            None => owed::set_tail(tail),
         }
     }
     match owes {

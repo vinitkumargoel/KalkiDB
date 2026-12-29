@@ -10,6 +10,7 @@ pub mod dec_math;
 pub mod hyperbolic;
 pub mod json_text;
 pub mod num;
+pub mod pack;
 pub mod percentile;
 pub mod quad;
 pub mod quad_fn;

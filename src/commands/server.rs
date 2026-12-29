@@ -52,18 +52,6 @@ pub fn names() -> &'static [&'static str] {
 pub fn place(name: &str) -> Option<usize> {
     names().binary_search(&name).ok()
 }
-/// The same, without a search for the most frequent ones.
-pub fn hot(name: &str) -> Option<usize> {
-    static HOT: LazyLock<[Option<usize>; 5]> = LazyLock::new(|| ["find", "insert", "update", "delete", "getMore"].map(place));
-    match name {
-        "find" => HOT[0],
-        "insert" => HOT[1],
-        "update" => HOT[2],
-        "delete" => HOT[3],
-        "getMore" => HOT[4],
-        _ => place(name),
-    }
-}
 /// The letters for what MongoDB says of the command that stands there.
 pub fn traits(place: usize) -> &'static str {
     TABLE.lines().nth(place).and_then(|l| l.split(' ').nth(1)).unwrap_or("")

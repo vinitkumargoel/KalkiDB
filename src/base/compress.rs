@@ -1,6 +1,5 @@
 //! Snappy, zlib and zstd for compressed messages (OP_COMPRESSED), each message on its own. zstd is done by the standard library.
 //! `expand` reads what strangers send: every length and distance is checked, and what snappy and zlib write goes through `Win`.
-use crate::types::bson::{DOC, Write};
 use std::cell::RefCell;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
@@ -40,22 +39,18 @@ pub fn count(kind: u8, packed: bool, before: usize, after: usize) {
     a.fetch_add(before as u64, Relaxed);
     b.fetch_add(after as u64, Relaxed);
 }
-/// The counters, for serverStatus; and how much larger the messages were than what went over the network, in and out.
-pub fn stats(o: &mut Vec<u8>) -> [i64; 2] {
-    let mut saved = [0, 0];
-    for kind in [SNAPPY, ZSTD, ZLIB].into_iter().filter(|k| takes(*k)) {
-        let k = o.begin_el(DOC, NAMES[kind as usize].as_bytes());
-        for (i, name) in [(1, "compressor"), (0, "decompressor")] {
-            let [a, b] = [0, 1].map(|j| BYTES[kind as usize][i][j].load(Relaxed) as i64);
-            let d = o.begin_el(DOC, name.as_bytes());
-            o.i64("bytesIn", a);
-            o.i64("bytesOut", b);
-            o.end(d);
-            saved[i] += if i == 0 { b - a } else { a - b };
-        }
-        o.end(k);
-    }
-    saved
+/// What one compressor has done with messages: bytes before and after, for those that came and those that were sent.
+pub struct Done {
+    pub name: &'static str,
+    pub unpacked: [i64; 2],
+    pub packed: [i64; 2],
+}
+/// The counters of all compressors in use.
+pub fn stats() -> impl Iterator<Item = Done> {
+    [SNAPPY, ZSTD, ZLIB].into_iter().filter(|k| takes(*k)).map(|kind| {
+        let [unpacked, packed] = [0, 1].map(|i| [0, 1].map(|j| BYTES[kind as usize][i][j].load(Relaxed) as i64));
+        Done { name: NAMES[kind as usize], unpacked, packed }
+    })
 }
 
 /// Tables for compressing. The vectors stay empty until a client turns compression on.

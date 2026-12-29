@@ -14,6 +14,7 @@
 use super::*;
 use crate::base::own::{Own, own};
 use crate::storage::shred;
+use crate::base::work;
 use crate::storage::squeeze::{self, Dict, Writer};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -363,14 +364,9 @@ pub(super) struct Packs {
 unsafe impl Send for Packs {}
 unsafe impl Sync for Packs {}
 
-/// Bytes of all unpacked blocks.
-static HELD: AtomicUsize = AtomicUsize::new(0);
 /// All logs with packed segments.
 static ALL: Mutex<Vec<Weak<Packs>>> = Mutex::new(vec![]);
 static ANY: AtomicBool = AtomicBool::new(false);
-pub fn held() -> u64 {
-    HELD.load(Relaxed) as u64
-}
 fn each(mut f: impl FnMut(&Arc<Packs>)) {
     if ANY.load(Relaxed) {
         let all: Vec<Arc<Packs>> = ALL.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
@@ -378,7 +374,7 @@ fn each(mut f: impl FnMut(&Arc<Packs>)) {
     }
 }
 /// Memory runs out: most unpacked blocks go.
-pub fn let_go() {
+fn let_go() {
     each(|p| p.trim(p.held.load(Relaxed) / 4));
 }
 /// Unpacks what is in this part of the map, if it is packed.
@@ -408,7 +404,7 @@ const CHUNK_BLOCKS: usize = if (2 << 20) / (BLOCK as usize) < BLOCKS { (2 << 20)
 
 impl Packs {
     pub(super) fn new(base: usize, slots: usize, patches: Arc<super::Patches>) -> Arc<Packs> {
-        let most = ((crate::base::work::machine() / 2 / BLOCK) as usize).max(16);
+        let most = ((work::machine() / 2 / BLOCK) as usize).max(16);
         let half = if cfg!(feature = "tiny-segments") { 12 } else { most };
         let zeros = |n: usize| -> Box<[AtomicU8]> {
             // SAFETY: zero is a valid value, and memory that nobody touches costs nothing.
@@ -534,7 +530,7 @@ impl Packs {
             self.lost(b, e);
         }
         self.states[b].store(READY, Release);
-        HELD.fetch_add(BLOCK as usize, Relaxed);
+        work::unpacked(BLOCK as isize);
         let now = self.held.fetch_add(1, Relaxed) + 1;
         self.hand.lock().unwrap().push_back(b as u32);
         let runs = self.runs.fetch_add(self.joins(b), Relaxed);
@@ -560,7 +556,7 @@ impl Packs {
         if times % 1024 == 0 {
             self.divide();
         }
-        if times % 128 == 0 && crate::base::work::free() < crate::base::work::machine() / 8 {
+        if times % 128 == 0 && work::free() < crate::base::work::machine() / 8 {
             self.leave(now / 2);
         }
     }
@@ -569,7 +565,7 @@ impl Packs {
     /// disk with an arm a hundred times as long. With such a disk they do so too if only a part of them fits: a cached byte of them
     /// stands for several of what is unpacked.
     fn divide(&self) -> (u64, bool) {
-        let (all, files) = (crate::base::work::machine(), self.sizes()[1]);
+        let (all, files) = (work::machine(), self.sizes()[1]);
         if cfg!(feature = "tiny-segments") {
             return (files, true);
         }
@@ -773,7 +769,7 @@ impl Packs {
     fn leaves(&self, b: usize) {
         self.runs.fetch_sub(self.joins(b), Relaxed);
         self.held.fetch_sub(1, Relaxed);
-        HELD.fetch_sub(BLOCK as usize, Relaxed);
+        work::unpacked(-(BLOCK as isize));
     }
     /// Takes the memory of BUSY blocks away.
     fn hide(&self, b: usize, n: usize) {
@@ -864,6 +860,7 @@ impl Packs {
         signal::watch(self, to);
         ALL.lock().unwrap().push(Arc::downgrade(self));
         ANY.store(true, SeqCst);
+        work::on_shortage(let_go);
         // for those who got the signal
         let me = self.clone();
         let mut from = File::from(from);
@@ -953,7 +950,7 @@ impl Packs {
         signal::unwatch(self.base);
         let all = std::mem::take(&mut *self.threads.lock().unwrap());
         all.into_iter().for_each(|t| _ = t.join());
-        HELD.fetch_sub(self.held.swap(0, Relaxed) * BLOCK as usize, Relaxed);
+        work::unpacked(-((self.held.swap(0, Relaxed) * BLOCK as usize) as isize));
     }
 }
 
@@ -967,11 +964,10 @@ mod signal {
 #[cfg(unix)]
 mod signal {
     use super::*;
+    use crate::base::sys::{fault, fault::Fault};
     use std::os::fd::OwnedFd;
     use std::sync::Once;
     use std::sync::atomic::{AtomicI32, AtomicPtr};
-    use std::cell::UnsafeCell;
-    use std::mem::MaybeUninit;
     use std::ptr::null_mut;
 
     /// Never freed, only used again, because the handler may look at them at any time.
@@ -985,10 +981,7 @@ mod signal {
     }
     static FIRST: AtomicPtr<Watched> = AtomicPtr::new(null_mut());
     static CHANGING: Mutex<()> = Mutex::new(());
-    struct Before(UnsafeCell<MaybeUninit<libc::sigaction>>);
-    // SAFETY: written once, before the handler that reads it is there.
-    unsafe impl Sync for Before {}
-    static BEFORE: Before = Before(UnsafeCell::new(MaybeUninit::uninit()));
+    static FAULT: Fault = Fault::new(libc::SIGSEGV);
 
     fn each() -> impl Iterator<Item = &'static Watched> {
         let mut p = FIRST.load(Acquire).cast_const();
@@ -997,7 +990,7 @@ mod signal {
     }
     pub fn watch(p: &Packs, pipe: OwnedFd) {
         static ONCE: Once = Once::new();
-        ONCE.call_once(install);
+        ONCE.call_once(|| FAULT.handle(met, true));
         let _one = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
         let w = each().find(|w| w.base.load(Relaxed) == 0).unwrap_or_else(|| {
             let new = Watched { base: AtomicUsize::new(0), size: AtomicUsize::new(0), states: AtomicPtr::new(null_mut()), on: AtomicPtr::new(null_mut()), pipe: AtomicI32::new(-1), next: FIRST.load(Relaxed) };
@@ -1024,23 +1017,10 @@ mod signal {
             }
         }
     }
-    fn install() {
-        // SAFETY: plain calls. The old handler is read before the new one is in place.
-        unsafe {
-            if libc::sigaction(libc::SIGSEGV, std::ptr::null(), (*BEFORE.0.get()).as_mut_ptr()) != 0 {
-                return;
-            }
-            let mut a: libc::sigaction = std::mem::zeroed();
-            a.sa_sigaction = met as extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void) as usize;
-            a.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_NODEFER;
-            libc::sigaction(libc::SIGSEGV, &a, null_mut());
-        }
-    }
-    extern "C" fn met(sig: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
+    extern "C" fn met(_: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
         // SAFETY: the kernel's arguments. Nothing here but system calls and atomics, so any thread can be interrupted anywhere.
         unsafe {
-            // (a positive code: the kernel says so, and not another process)
-            let at = if (*info).si_code > 0 { (*info).si_addr() as usize } else { 0 };
+            let at = fault::address(info);
             for w in each() {
                 let base = w.base.load(Acquire);
                 if base == 0 || at < base || at - base >= w.size.load(Relaxed) {
@@ -1060,20 +1040,7 @@ mod signal {
                 *sys::errno() = errno;
                 return;
             }
-            // not ours: who was there before, or the end that the signal has without anyone
-            let before = &*(*BEFORE.0.get()).as_ptr();
-            match before.sa_sigaction {
-                libc::SIG_DFL | libc::SIG_IGN => {
-                    let mut a: libc::sigaction = std::mem::zeroed();
-                    a.sa_sigaction = libc::SIG_DFL;
-                    libc::sigaction(sig, &a, null_mut());
-                    if at == 0 {
-                        libc::raise(sig); // an access would be tried again by itself
-                    }
-                }
-                f if before.sa_flags & libc::SA_SIGINFO != 0 => std::mem::transmute::<usize, extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void)>(f)(sig, info, context),
-                f => std::mem::transmute::<usize, extern "C" fn(i32)>(f)(sig),
-            }
+            FAULT.pass(at, info, context); // not ours
         }
     }
 }

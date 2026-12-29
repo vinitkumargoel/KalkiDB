@@ -1,6 +1,6 @@
 //! Puts what a sort finds in order, in memory or on disk.
 use crate::base::err::*;
-use crate::base::runs::{Runs, SORT_MEM, share};
+use crate::storage::runs::{Runs, SORT_MEM, share};
 use crate::base::work::Mem;
 use crate::engine::exec::run::Run;
 use crate::storage::log::Log;

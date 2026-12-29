@@ -5,7 +5,7 @@ use crate::commands::cmd::{Cx, Server};
 use crate::commands::diary;
 use crate::base::err::*;
 use crate::base::sys;
-use crate::base::waits;
+use crate::commands::waiting;
 use crate::commands::status::{self, BYTES_IN, OPS, TIME};
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -242,7 +242,7 @@ pub fn put_slow(o: &mut Vec<u8>) {
 /// The same for the dashboard, with what there was to wait for and what the server did by itself.
 pub fn slow(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     put_slow(o);
-    for (k, put) in [("waits", waits::put_totals as fn(&mut Vec<u8>)), ("work", waits::put_work)] {
+    for (k, put) in [("waits", waiting::put_totals as fn(&mut Vec<u8>)), ("work", waiting::put_work)] {
         let d = o.begin_el(DOC, k.as_bytes());
         put(o);
         o.end(d);
