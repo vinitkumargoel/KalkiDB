@@ -12,6 +12,7 @@ import sys
 import time
 
 from bson import Binary, Code, Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex, Timestamp
+from bson.codec_options import CodecOptions
 from pymongo import MongoClient
 from pymongo.errors import OperationFailure
 
@@ -30,7 +31,6 @@ def plain(v):
     if isinstance(v, (list, tuple)): return [plain(x) for x in v]
     if isinstance(v, dict): return {k: plain(x) for k, x in v.items()}
     if isinstance(v, Decimal128): v = v.to_decimal()
-    if isinstance(v, str): return v.lower().replace("\0", "")  # the same to some collations
     if isinstance(v, bool) or not isinstance(v, (int, float, decimal.Decimal)): return repr(v)
     return "nan" if v != v else decimal.Decimal(v)
 
@@ -72,7 +72,7 @@ def filter_():
     return f
 
 
-db = MongoClient("127.0.0.1", port, directConnection=True, unicode_decode_error_handler="replace")[f"notscan{seed}"]
+db = MongoClient("127.0.0.1", port, directConnection=True).get_database(f"notscan{seed}", codec_options=CodecOptions(unicode_decode_error_handler="surrogateescape"))   # sort keys under a collation are no valid text
 end, tried, used, wrong, refused = time.time() + seconds, 0, 0, 0, 0
 while time.time() < end:
     db.drop_collection("c")

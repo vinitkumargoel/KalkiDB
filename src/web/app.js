@@ -320,12 +320,13 @@ const V = {
     show: () => { put("conns", connTable()); put("ops", opsTable()) },
   },
   users: {
-    load: async () => { const [r] = await Promise.all([look("admin", { usersInfo: { forAllDBs: true } }), !D.dbs.length || D.stale ? may(loadNames()) : null]); D.users = r.users.filter(u => !(u.db === "$external" && u.user.startsWith("agent."))) },
+    load: async () => { const [r] = await Promise.all([look("admin", { usersInfo: { forAllDBs: true } }), !D.dbs.length || D.stale ? may(loadNames()) : null]); D.users = r.users.filter(u => !(u.db === "$external" && /^(agent|app)\./.test(u.user))) },
     html: () => head("Users", "The same users sign in here, in mongosh and in your programs.", btn("adduser", "Add user", "main"))
       + (ME.auth ? "" : alert("<b>This server doesn't ask for a sign-in,</b> so users make no difference yet. Create one who may do everything, then start the server with --auth.", "warn"))
       + table(["User", "Database", "May do", ""], (D.users || []).map((u, i) => { const me = u.user === ME.user && u.db === ME.db; return `<tr><td><b>${esc(u.user)}</b>${me ? ' <span class="help">you</span>' : ""}</td><td>${esc(u.db)}</td><td>${u.roles.map(r => esc(r.role === "root" ? "Everything (root)" : `${r.role} on ${r.db}`)).join(", ") || '<span class="help">Nothing</span>'}</td><td class="n">${btn("password", "Change password", "small", i)} ${me ? "" : btn("deluser", "Delete", "small danger", i)}</td></tr>` }), "There are no users yet."),
   },
   agents: { load: loadAgents, html: agents, tick: n => n % 5 || !ME.auth ? [] : [pollDone(), pollWrites()], show: () => { put("waits", waitList()); put("writes", writeTable()); put("nwaits", waitCount()); put("agents", agentTable()); put("done", doneTable(D.done)) } },
+  "api-keys": { load: loadKeys, html: apiKeys, tick: n => n % 5 || !ME.auth ? [] : [loadKeys()], show: () => put("keys", keyTable()) },
   replication: { load: loadReplication, html: replication },
   server: {
     load: async () => {
@@ -435,8 +436,9 @@ async function pollWrites() {
 }
 /** The same for the other pages, which only show how many wait. Who may not see agents doesn't hear of it. */
 const pollWaiting = async () => { const r = ME.auth ? await may(askAgents("writes", { state: "waiting", most: 1000 })) : null; D.waits4me = r?.writes || [] };
-/** Where agents connect to. A server that listens everywhere is reached by the name that this page has. */
-const agentsUrl = () => { const at = ME.agentsAt || "::1", host = /^(127\.|::1$)/.test(at) ? "localhost" : /^(0\.0\.0\.0|::)$/.test(at) ? location.hostname : at.includes(":") ? `[${at}]` : at; return `http${ME.tls ? "s" : ""}://${host}:${ME.agentsPort || ME.port + 2000}/mcp` };
+/** Where agents or programs connect to. A server that listens everywhere is reached by the name that this page has. */
+const urlOf = (at = "::1", port, path) => { const host = /^(127\.|::1$)/.test(at) ? "localhost" : /^(0\.0\.0\.0|::)$/.test(at) ? location.hostname : at.includes(":") ? `[${at}]` : at; return `http${ME.tls ? "s" : ""}://${host}:${port}${path}` };
+const agentsUrl = () => urlOf(ME.agentsAt, ME.agentsPort || ME.port + 2000, "/mcp");
 const placeText = a => (a.coll == null ? `All of ${a.db}` : `${a.db}.${a.coll}`) + (a.hide.length ? ` without ${a.hide.join(", ")}` : "");
 const agentState = a => a.stopped ? state("warn", "Stopped") : a.expires && a.expires <= Date.now() ? state("warn", "Expired") : ME.agentsPort ? state("ok", "Active") : '<span class="help">Can\'t connect</span>';
 const ACTS = [["insert", "Add documents"], ["update", "Change documents"], ["delete", "Delete documents"], ["create", "Create collections and indexes"], ["drop", "Drop collections and indexes"]];
@@ -546,6 +548,48 @@ ${part("Cursor and others", "Add this to .cursor/mcp.json, or where the program 
   $(".end [data-act=cancel]", dlg).remove();
 }
 
+// ---- API keys ----
+const askKeys = (what, more = {}) => own("keys", { do: what, ...more });
+async function loadKeys() { if (ME.auth) D.keys = (await askKeys("list")).keys }
+const KEY_MAY = { read: "Read", write: "Read and write", manage: "Read, write, and manage collections" };
+const KEY_LIMITS = [["seconds", "Seconds for a command", 30], ["minute", "Commands in a minute", 6000], ["once", "Commands at a time", 32]];
+const keyPlace = a => a.coll == null ? `All of ${a.db}` : `${a.db}.${a.coll}`;
+const keyState = k => k.stopped ? state("warn", "Stopped") : k.expires && k.expires <= Date.now() ? state("warn", "Expired") : ME.httpPort ? state("ok", "Active") : '<span class="help">Can\'t connect</span>';
+const keyTable = () => table(["Key", "May", "Collections", ">Commands", "Last used", "Ends", "State"], (D.keys || []).map((k, i) => `<tr data-act="apikey" data-arg="${i}" tabindex="0"><td><b>${esc(k.label)}</b></td><td>${[...new Set(k.access.map(a => KEY_MAY[a.level]))].join("; ")}</td><td class="cut" title="${esc(k.access.map(keyPlace).join("\n"))}">${esc(k.access.length > 2 ? many(k.access.length, "entry") : k.access.map(keyPlace).join("; "))}</td><td class="n">${num(k.calls)}</td><td>${k.last ? since(k.last) : "Not since the start"}</td><td>${k.expires ? day(k.expires) : "Never"}</td><td>${keyState(k)}</td></tr>`), "There are no keys yet.");
+function apiKeys() {
+  const top = "With a key, a program uses this database over HTTP, for example a Cloudflare Worker. It may do only what you allow here.";
+  if (!ME.auth) return head("API keys", top) + alert("<b>This server doesn't ask for a sign-in,</b> so it can't take keys. Start it with --auth and --http.", "warn") + copy(`kalkidb --auth --http ${ME.port + 3000} …`);
+  return head("API keys", top, btn("newkey", "New key", "main"))
+    + (ME.httpPort ? "" : alert("<b>No program can connect yet.</b> Restart the server with one more option. Programs on this machine then connect to the port that it names.", "warn") + copy(`--http ${ME.port + 3000}`))
+    + `<div id="keys">${keyTable()}</div>`;
+}
+const keyRow = (a = {}) => {
+  const now = a.db ? `${a.db}.${a.coll ?? ""}` : "", known = D.dbs.filter(d => !HIDDEN.has(d)).flatMap(d => [`${d}.`, ...(D.colls[d] || []).filter(c => !c.name.startsWith("system.")).map(c => `${d}.${c.name}`)]);
+  return `<div class="place keyplace"><label>Database or collection<select name="place"><option value="">Choose</option>${(now && !known.includes(now) ? [now, ...known] : known).map(p => `<option value="${esc(p)}" ${p === now ? "selected" : ""}>${p.endsWith(".") ? `All of ${esc(p.slice(0, -1))}` : esc(p)}</option>`).join("")}</select></label><label>May<select name="level">${Object.entries(KEY_MAY).map(([k, t]) => `<option value="${k}" ${a.level === k ? "selected" : ""}>${t}</option>`).join("")}</select></label>${btn("dropplace", "Remove", "small")}</div>`;
+};
+const keyForm = k => `<label>Name<input name="label" value="${esc(k.label || "")}" maxlength="80" placeholder="Worker of the shop" autocomplete="off" required></label>
+<div class="places"><h3>May use</h3>${(k.access || [{}]).map(keyRow).join("")}<div>${btn("addkeyplace", "Add another", "small")}</div></div>
+<label>Or a database that isn't there yet<input name="newdb" autocomplete="off" spellcheck="false" placeholder="shop"><span class="help">The key may do in it what is chosen in the first line above.</span></label>
+<label>Key ends on<input type="date" name="expires" value="${k.expires ? k.expires.toISOString().slice(0, 10) : ""}"><span class="help">Leave it empty for a key that never ends.</span></label>
+<details><summary>Limits</summary><div class="fields">${KEY_LIMITS.map(([n, t, d]) => `<label>${t}<input name="${n}" inputmode="numeric" value="${k.limits ? num(k.limits[n]).replaceAll(",", "") : d}" autocomplete="off" required></label>`).join("")}<label>Only from these addresses<input name="from" value="${esc((k.from || []).join(", "))}" placeholder="10.1.2.0/24, 192.168.1.7" autocomplete="off"><span class="help">Leave it empty for any address. Behind a tunnel or another web server, this needs --httpProxy.</span></label></div></details>`;
+function keyFrom(f) {
+  const levels = f.getAll("level"), access = f.getAll("place").map((p, i) => { const [db, coll] = refs(p); return { db, ...coll && { coll }, level: levels[i] } }).filter(a => a.db), limits = {};
+  if (f.get("newdb").trim()) access.push({ db: f.get("newdb").trim(), level: levels[0] || "read" });
+  if (!access.length) throw Error("Choose a database or a collection.");
+  for (const [k, t] of KEY_LIMITS) { if (!/^\d{1,7}$/.test(f.get(k).trim())) throw Error(`${t}: give a whole number.`); limits[k] = +f.get(k) }
+  const o = { label: f.get("label"), access, limits, from: words(f.get("from")) };
+  if (f.get("expires")) { o.expires = new Date(f.get("expires") + "T23:59:59Z"); if (o.expires <= Date.now()) throw Error("The key has to end on a later day.") }
+  return o;
+}
+/** The only time that the key can be seen, with a first command to try. */
+function showApiKey(title, key, access) {
+  const { db, coll = "test" } = access[0], url = urlOf(ME.httpAt, ME.httpPort || ME.port + 3000, "/v1/command");
+  ask(title, `${alert("<b>Copy the key now.</b> The server keeps no copy that anyone could read.", "warn")}${copy(key)}
+<section><h3>Try it</h3><p class="help">Run this in a terminal on the server's machine:</p>${copy(`curl ${url} -H "Authorization: Bearer ${key}" -H "Content-Type: application/json" -d '${JSON.stringify({ find: coll, limit: 1, $db: db }).replaceAll("'", "'\\''")}'`)}</section>
+<section><h3>In a Cloudflare Worker</h3><p class="help">Keep the key as a secret, never in the code:</p>${copy("npx wrangler secret put KALKIDB_KEY")}</section>`, "I have the key", () => {});
+  $(".end [data-act=cancel]", dlg).remove();
+}
+
 // ---- the door ----
 const here = () => /^(localhost|127\..*|\[::1\])$/.test(location.hostname);
 const door = () => { const first = ME.first; return `<div class="door"><div class="brand"><img src="logo.svg" alt="KalkiDB"></div><div><form data-form="${first ? "first" : "signin"}"><div><h1>${first ? "Create the first user" : "Sign in"}</h1><p class="help">${first ? "This database has no users yet. The first one may do everything, here and in mongosh." : esc(location.host)}</p></div>
@@ -553,7 +597,7 @@ ${location.protocol === "http:" && !here() ? alert("<b>This connection isn't enc
 <label>Username<input name="user" autocomplete="username" ${first ? 'value="admin"' : ""} required autofocus></label><label>Password<input name="pwd" type="password" autocomplete="${first ? "new-password" : "current-password"}" ${first ? 'minlength="12"' : ""} required>${first ? '<span class="help">At least 12 characters.</span>' : ""}</label><p class="err" role="alert" hidden></p><button class="main">${first ? "Create user and sign in" : "Sign in"}</button><p class="help">${first ? "Only a browser on the server's own machine sees this page." : "Use the name and password of any database user. You see what that user may see."}</p></form></div></div>` };
 
 // ---- drawing ----
-const NAV = { overview: "Overview", collections: "Collections", "slow-queries": "Slow queries", connections: "Connections", users: "Users", agents: "Agents", replication: "Replication", server: "Server" };
+const NAV = { overview: "Overview", collections: "Collections", "slow-queries": "Slow queries", connections: "Connections", users: "Users", agents: "Agents", "api-keys": "API keys", replication: "Replication", server: "Server" };
 const waitCount = () => D.waits4me?.length ? num(D.waits4me.length) : "";
 const inside = () => ME.auth === false || !!ME.user;
 const where = () => V[location.hash.slice(1)] ? location.hash.slice(1) : "overview";
@@ -693,6 +737,20 @@ ${!s.key ? /^COLLSCAN/.test(plan) ? '<p class="help">There is no index that woul
     await formNames();
     ask("New agent", agentForm({ expires: new Date(Date.now() + 90 * 86400000) }), "Create agent", async f => { const r = await askAgents("new", agentFrom(f)); await again(); showKey("The new agent's key", r.key) });
   },
+  newkey: async () => {
+    await formNames();
+    ask("New API key", keyForm({}), "Create key", async f => { const o = keyFrom(f), r = await askKeys("new", o); await again(); showApiKey("The new key", r.key, o.access) });
+  },
+  apikey: (i, tr) => {
+    const k = D.keys[i];
+    openSide(esc(k.label), `<div class="row">${btn("editkey", "Change", "main", i)}${btn("stopkey", k.stopped ? "Start again" : "Stop", "", i)}${btn("renewkey", "New key", "", i)}${btn("delkey", "Delete", "danger", i)}</div>
+${facts([["State", keyState(k)], ...k.access.map((a, n) => [n ? "" : "May use", `${esc(keyPlace(a))}<br><span class="help">${KEY_MAY[a.level]}</span>`]), ["Limits", `${many(k.limits.seconds, "second")} for a command; ${many(k.limits.minute, "command")} a minute, ${num(k.limits.once)} at a time`], k.from.length && ["Addresses", esc(k.from.join(", "))], ["Commands", `${num(k.calls)} since the server started`], ["Ends", k.expires ? day(k.expires) : "Never"], ["Made", `${day(k.created)} by ${esc(k.owner)}`]])}`, tr);
+  },
+  editkey: async i => { const k = D.keys[i]; await formNames(); ask(`Change ${esc(k.label)}`, keyForm(k), "Save", async f => { await askKeys("change", { id: k.id, ...keyFrom(f) }); await again(); say("Saved. It holds from the next command.") }) },
+  stopkey: async i => { const k = D.keys[i]; await askKeys("stop", { id: k.id, stopped: !k.stopped }); await again(); say(k.stopped ? "The key works again." : "Stopped. The next command is refused.") },
+  renewkey: i => { const k = D.keys[i]; ask("Make a new key?", `<p>The key that ${esc(k.label)} has now stops working at once. What it may do stays as it is.</p>`, "Make a new key", async () => { const r = await askKeys("key", { id: k.id }); await again(); showApiKey("The new key", r.key, k.access) }) },
+  delkey: i => { const k = D.keys[i]; sure(`Delete key ${esc(k.label)}?`, "Programs that use it are refused at once.", k.label, "Delete key", async () => { await askKeys("delete", { id: k.id }); await again(); say("Key deleted.") }) },
+  addkeyplace: (a, b) => b.parentNode.insertAdjacentHTML("beforebegin", keyRow()),
   agent: async (i, tr) => {
     const a = D.agents[i], [{ log }, { writes }] = await Promise.all([askAgents("log", { id: a.id, recent: true }), askAgents("writes", { agent: a.id, most: 50 })]);
     openSide(esc(a.label), `<div class="row">${btn("editagent", "Change", "main", i)}${btn("stopagent", a.stopped ? "Start again" : "Stop", "", i)}${btn("rekey", "New key", "", i)}${btn("delagent", "Delete", "danger", i)}</div>

@@ -568,7 +568,7 @@ def members_of_a_replica_set(b):
     os.unlink(path)
 
 
-def main(TESTS=TESTS, name="agents"):
+def main(TESTS=TESTS, name="agents", feature="AI agents"):
     p = argparse.ArgumentParser()
     p.add_argument("--binary", default=os.path.join(HERE, "../../target/release/kalkidb"))
     p.add_argument("--show", action="store_true", help="also show what went wrong on stderr")
@@ -586,7 +586,7 @@ def main(TESTS=TESTS, name="agents"):
         with concurrent.futures.ThreadPoolExecutor(3) as pool:
             for f, (detail, error) in zip(tests, pool.map(run, tests)):
                 failed += error is not None
-                print(json.dumps({"id": f"{name} / {f.__name__.replace('_', ' ')}", "area": "Users and security", "feature": "AI agents", "status": "fail" if error else "pass", "detail": detail}), flush=True)
+                print(json.dumps({"id": f"{name} / {f.__name__.replace('_', ' ')}", "area": "Users and security", "feature": feature, "status": "fail" if error else "pass", "detail": detail}), flush=True)
                 if args.show and error:
                     print(error, file=sys.stderr)
         for s in b.lab.procs:
