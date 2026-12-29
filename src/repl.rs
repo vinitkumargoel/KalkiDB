@@ -571,8 +571,8 @@ impl Repl {
             let Some(next) = self.successor(srv, &st).filter(|_| reigns) else { return Ok(st) };
             say(format!("handing over to {}, as this server's disk does not answer", st.others[next].host));
             self.step_down(srv, &mut st);
+            crate::net::cut_all(); // before the request to the next one, which would be cut too
             hand_over(st, Some(next));
-            crate::net::cut_all();
             return Err(Duration::ZERO);
         }
         if !crate::params::on("resyncAutomatically") {

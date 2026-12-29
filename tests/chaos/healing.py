@@ -88,7 +88,7 @@ def disk_stands_still(cx, pause):
         sh("fsfreeze", "-u", p.disk.path)
     rs.wait_healthy()
     bad += w.end(rs) + load.same_everywhere(rs)
-    if took > 13 or w.gap > 16:
+    if took > 12 or w.gap > 13:
         bad.append(f"the next primary took {took:.1f} s, and writes stood still for {w.gap:.1f} s")
     cx.note.append(f"another primary after {took:.1f} s, longest time without a confirmed write {w.gap:.1f} s")
     return bad
@@ -166,8 +166,14 @@ def away(cx, mb):
 
 
 def tiny(cx):
-    if not cx.real and "debug" in cx.binary:
-        return True
+    if not cx.real:
+        s = Server(cx.binary, [], name="size")
+        s.start()
+        s.client().app.a.insert_one({})
+        size = max(os.path.getsize(f) for f in glob.glob(f"{s.dir}/*.seg"))
+        s.kill()
+        if size < 1 << 22:
+            return True
     cx.note.append("only for a build with tiny-segments: others keep 8 GB of log for a member that is away")
     return False
 

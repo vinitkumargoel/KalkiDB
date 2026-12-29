@@ -687,7 +687,8 @@ pub fn request_votes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.i64("term", st.kept.term);
     o.bool("voteGranted", no.is_empty());
     o.str("reason", &no);
-    if st.whole() {
+    // (whoever wins need not wait for what a dead disk holds)
+    if st.whole() && cx.srv.db.log.stuck() <= UNHEARD {
         put_stamp(o, "applied", &mine);
     }
     Ok(())

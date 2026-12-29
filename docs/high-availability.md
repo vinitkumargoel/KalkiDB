@@ -23,12 +23,12 @@ Times are for three members at the default settings.
 | **The server is stopped** or updated | hands over first; writes pause for less than 0.1 s | |
 | **The process crashes,** the machine still answers | the others notice that nobody listens there and elect a new primary, in about a second | |
 | **The machine or its network is gone** | the others wait for 10 seconds, as the silence may be short, then elect. `settings.electionTimeoutMillis` changes that | replace the machine |
-| **The disk stops answering,** without an error | after 10 seconds without a finished write the primary hands over and cuts its connections, so that clients move on. It shows as `RECOVERING` until the disk answers again | look at the disk |
+| **The disk stops answering,** without an error | after 10 to 11 seconds without a finished write the primary hands over and cuts its connections, so that clients move on. Until the disk answers it is `RECOVERING` | look at the disk |
 | **The disk gives errors** | the server ends, and the others go on as after a crash | replace the disk |
 | **Half of the network is cut off** | the side with the majority goes on. A primary on the other side steps down; what it had not confirmed is undone and saved under `rollback/` | |
 | **A member was away for hours** | the others keep the log it needs, up to 8 GB more than `--oplogSize` and only while their disks have room. It catches up | |
 | **It was away for longer than that** | it copies everything again by itself | |
-| **A data file is damaged** | the member copies everything from the others and moves its own files to `before-first-copy-<time>` in its folder. A primary hands over first | delete that folder once you need not look into it |
+| **A data file is damaged** | the member copies everything again and moves its old files to `before-first-copy-<time>` in its folder. A primary hands over first | delete that folder when you don't need it |
 | **The network breaks during a first copy** | the copy goes on where it was, if the connection is back within the time it had taken so far (15 seconds to 9 minutes). Otherwise it begins again | |
 | **A new member never comes up** | it counts only once it has the data, so it can't cost the set its majority | |
 | **Most members are lost** | the rest answer reads, but take no writes: they can't know what the others confirmed | [recovery.md](recovery.md#lost-members) |
