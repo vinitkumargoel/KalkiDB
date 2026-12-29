@@ -142,6 +142,9 @@ Fixed since 0.1.0: the server could freeze for good after a collection was renam
 - **Health check:** a program of our own ([docker/health.rs](../docker/health.rs)), since there is no shell or client to do it. It sends the first step of a sign-in, for which the
   server has to look into its data. With `--tlsMode requireTLS` it only sees whether the server still takes connections.
 - **Fixed base images:** the Dockerfile names them by digest, so that a build can be repeated. Dependabot proposes newer ones each month.
+- **Tuned for common work:** the build runs the server under a load of reads, queries, inserts and updates ([tools/train.rs](../tools/train.rs)) and has the compiler
+  lay the program out for what it counted. `tools/tuned.sh` makes the same program without Docker, as `target/tuned/kalkidb`. It takes about three times as long as `cargo build --release`.
+  Inserts, updates and indexed queries came out 11 to 14% faster, reads by `_id` 4%.
 - **Published images** carry a list of their parts (SBOM) and say which commit they were built from:
   `docker buildx imagetools inspect ghcr.io/vinitkumargoel/kalkidb:0.1.1 --format '{{json .Provenance}}'`.
 
