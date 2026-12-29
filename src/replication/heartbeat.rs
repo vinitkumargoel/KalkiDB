@@ -48,6 +48,7 @@ impl Repl {
             o.str("syncSource", s);
         }
         o.bool("data", !log.empty());
+        o.bool("small", true);
         if srv.db.is_hurt() {
             o.bool("damaged", true);
         }
@@ -91,6 +92,7 @@ impl Repl {
         (x.damaged, x.refused) = (opt_bool(d, "damaged", false), None);
         x.source = opt_str(d, "syncSource").unwrap_or("").into();
         x.message.clear();
+        x.small = opt_bool(d, "small", false);
         let (role, theirs) = (x.role, x.term);
         if role == Role::Primary && theirs == term && Some(i) != st.me {
             if st.primary != Some(i) {
@@ -106,6 +108,7 @@ impl Repl {
         if was != role {
             self.news.notify_all();
         }
+        st.note_small(srv);
     }
     /// Starts a thread for each member that has none yet.
     pub fn tend(&self, srv: &Arc<Server>, st: &mut State) {

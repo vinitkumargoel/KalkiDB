@@ -3,6 +3,7 @@ use crate::base::err::*;
 use crate::commands::cmd::Server;
 use crate::network::peer::Peer;
 use crate::replication::again::start_over;
+use crate::replication::copied::Copied;
 use crate::replication::kept::Copying;
 use crate::replication::member::{get_stamp, order};
 use crate::replication::pull::{Ask, BATCH, Source};
@@ -36,7 +37,7 @@ impl Repl {
         eprintln!("replication: copying everything from {}", src.host);
         let began = Instant::now();
         let process = process_of(peer)?;
-        let mut copy = FirstCopy { repl: self, srv, src, peer, process, began, after: NOTHING, arrived: Arrived::default(), documents: 0 };
+        let mut copy = FirstCopy { repl: self, srv, src, peer, process, began, after: NOTHING, arrived: Arrived::default(), copied: Copied::default(), documents: 0 };
         let first = copy.documents_of(0, 0)?;
         let begin = get_stamp(&first, "at");
         let catalog = opt_doc(&first, "catalog");
@@ -66,6 +67,7 @@ struct FirstCopy<'a> {
     /// The log is here up to this record.
     after: Stamp,
     arrived: Arrived,
+    copied: Copied,
     /// How many have been copied.
     documents: u64,
 }
@@ -94,7 +96,8 @@ impl FirstCopy<'_> {
                 // nothing notices: a version that sent its requests ahead lost data in this way.
                 let d = self.with_patience(|c| c.documents_of(id, from))?;
                 for r in get_recs(recs_of(&d)?)? {
-                    db.log.keep(PUT, r.coll, r.rid, r.data)?;
+                    let off = db.log.keep(PUT, r.coll, r.rid, r.data)?;
+                    self.copied.document(&db.log, &r, off, Some(opt_int(&d, "asof", i64::MAX) as u64));
                     self.documents += 1;
                 }
                 upto = get_stamp(&d, "last");
@@ -126,13 +129,15 @@ impl FirstCopy<'_> {
                 None => {}
             }
             let more = recs_of(&d)?;
+            let copied = &mut self.copied;
             let last = self.arrived.take(more, |recs| {
                 for group in recs.split_inclusive(|r| !r.part) {
-                    log.copy_all(group)?;
+                    copied.records(log, group)?;
                 }
                 Ok(recs.last().and_then(|r| r.stamp()))
             })?;
             self.after = last.unwrap_or(self.after);
+            self.copied.reached(self.after.ts);
             if order(&self.after) >= order(upto) {
                 return Ok(());
             }

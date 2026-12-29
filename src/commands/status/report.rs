@@ -245,6 +245,7 @@ fn put_storage(srv: &Server, v: &mut Values) {
         ("kalkidb/liveBytes", live),
         ("kalkidb/segmentsCleaned", srv.db.cleaned.load(Relaxed)),
         ("kalkidb/changedPages", log.patched_pages()),
+        ("kalkidb/resizedBytes", log.grown_bytes()),
         ("kalkidb/segmentsCompressed", log.shrunk.load(Relaxed)),
         ("kalkidb/bytesBeforeCompression", before),
         ("kalkidb/bytesCompressed", now),

@@ -148,7 +148,7 @@ pub fn disk(dir: &Path) -> Option<(u64, u64, u64)> {
 
 // ---- memory and maps ----
 
-fn mapped(p: *mut libc::c_void) -> io::Result<*mut u8> {
+pub(super) fn mapped(p: *mut libc::c_void) -> io::Result<*mut u8> {
     if p == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(p.cast()) }
 }
 /// Address space that nothing can be read from yet. It takes no memory.

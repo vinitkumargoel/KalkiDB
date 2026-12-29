@@ -1,5 +1,6 @@
 //! What a member knows at the moment, all of it behind one lock: who the others are, which state it is in, whom it follows.
 //! What belongs to one task has a type of its own: `Kept` is also on disk, `Election` says when to stand, `Copies` whom to copy from.
+use crate::base::cluster_part;
 use crate::commands::cmd::Server;
 use crate::replication::config::{Config, Member};
 use crate::replication::election::Election;
@@ -58,6 +59,13 @@ impl State {
     /// What a member knows that has just started.
     pub(super) fn new(kept: Kept) -> State {
         State { kept, me: None, role: Role::Startup, primary: None, others: vec![], offer: None, election: Election::new(), copies: Copies::default(), health: Health::default(), beats: Beats::default(), tell: 0 }
+    }
+    /// Whether every other member has said that it knows records which tell only what is new in a document. Not in a shard: whoever moves
+    /// its documents wants them whole.
+    pub(super) fn note_small(&self, srv: &Server) {
+        let c = self.kept.config.as_ref();
+        let all = c.filter(|c| c.members.len() == self.others.len()).is_some_and(|_| self.rest().all(|(_, m, x)| m.arbiter || x.small));
+        srv.db.log.allow_small(all && self.me.is_some() && cluster_part::part() != cluster_part::Part::Shard);
     }
     /// The other members: the place of each, what the configuration says of it, and what is known of it.
     pub(super) fn rest(&self) -> impl Iterator<Item = (usize, &Member, &Other)> {

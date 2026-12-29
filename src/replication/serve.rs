@@ -174,9 +174,10 @@ pub fn copy(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     };
     let c = db.catalog()?.colls.values().find(|c| c.id as i64 == id).cloned();
     let mut out = vec![];
-    let mut next = -1;
+    let (mut next, mut asof) = (-1, 0);
     if let Some(c) = c {
         let d = c.look()?;
+        asof = db.log.last().ts; // nothing changes the collection while it is locked
         let from = opt_int(cx.body, "from", -1);
         let start = if from < 0 { 0 } else { (d.ids.from_start(from as u32) + 1).max(0) as usize };
         for p in start..d.ids.len() {
@@ -196,6 +197,7 @@ pub fn copy(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     put_recs(o, &out);
     o.i64("next", next);
+    o.i64("asof", asof as i64);
     put_stamp(o, "last", &db.log.last());
     Ok(())
 }

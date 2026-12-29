@@ -35,6 +35,8 @@ pub struct Other {
     pub source: String,
     pub ping: i64,
     pub message: String,
+    /// It knows records that tell only what is new in a document.
+    pub small: bool,
     /// Not to be copied from before that.
     pub avoid: Option<Instant>,
     /// Since when its machine has refused connections, as one does on which no server runs.
@@ -61,6 +63,7 @@ impl Other {
             source: String::new(),
             ping: 0,
             message: String::new(),
+            small: false,
             avoid: None,
             refused: None,
             damaged: false,

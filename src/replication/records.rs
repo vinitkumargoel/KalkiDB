@@ -1,18 +1,22 @@
 //! Records of the log on their way from one member to another, or to an archive, and where a member's log goes on behind one of them.
 use crate::base::err::*;
 use crate::replication::member::order;
-use crate::storage::log::{Log, Rec, Stamp};
+use crate::storage::log::{Log, PATCH, Rec, Stamp, splice};
 use crate::types::bson::*;
 use std::sync::atomic::Ordering::*;
 
 /// Behind records on their way: kind (and whether more of its group follow), collection, record id, sizes of document and trailer.
 const HEAD: usize = 20;
+/// Set in the size of a document if there is only what is new in it. Older versions take that for damage, and not for something else.
+const SMALL: u32 = 1 << 31;
 
 pub fn put_rec(o: &mut Vec<u8>, r: &Rec) {
-    for n in [r.kind | (r.part as u32) << 8, r.coll, r.rid, r.data.len() as u32, r.tail.len() as u32] {
+    let small = r.kind == PATCH;
+    let data = if small { splice::without_patch(r.data) } else { r.data };
+    for n in [r.kind | (r.part as u32) << 8, r.coll, r.rid, data.len() as u32 | if small { SMALL } else { 0 }, r.tail.len() as u32] {
         o.extend_from_slice(&n.to_le_bytes());
     }
-    o.extend_from_slice(r.data);
+    o.extend_from_slice(data);
     o.extend_from_slice(r.tail);
 }
 pub fn get_recs(mut b: &[u8]) -> Res<Vec<Rec<'_>>> {
@@ -20,7 +24,7 @@ pub fn get_recs(mut b: &[u8]) -> Res<Vec<Rec<'_>>> {
     while !b.is_empty() {
         let cut = || Err { code: INTERNAL_ERROR, msg: "records from another member are damaged".into(), extra: vec![] };
         let h = b.get(..HEAD).ok_or_else(cut)?;
-        let (k, n, t) = (rd32(h), rd32(&h[12..]) as usize, rd32(&h[16..]) as usize);
+        let (k, n, t) = (rd32(h), (rd32(&h[12..]) & !SMALL) as usize, rd32(&h[16..]) as usize);
         let data = b.get(HEAD..HEAD + n).ok_or_else(cut)?;
         let tail = b.get(HEAD + n..HEAD + n + t).ok_or_else(cut)?;
         v.push(Rec { kind: k & 3, coll: rd32(&h[4..]), rid: rd32(&h[8..]), data, tail, part: k >> 8 != 0, size: crate::storage::log::rec_size(n + if t > 0 { t + 4 } else { 0 }) });
