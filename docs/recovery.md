@@ -6,7 +6,7 @@ Times are for a million documents (1 GB, two more indexes) on 4 cores.
 
 | | How | Time |
 | --- | --- | --- |
-| **All the time, on another disk or machine** | [`--backupTo`](backups.md#saving-all-the-time), and back with `kalkidb restore --from` to any moment of the last days | by itself, 2 s and the time to copy |
+| **All the time, on another disk or machine, or in S3** | [`--backupTo`](backups.md#saving-all-the-time), and back with `kalkidb restore --from` to any moment of the last days | by itself, 2 s and the time to copy |
 | **One server or a set, with the tools** | `mongodump --oplog --gzip --archive=file`, and back with `mongorestore --gzip --archive=file --oplogReplay` | 5 s, 13 s |
 | **While it is in use, all at one moment** | [`createBackup`](backups.md). Start a server on a copy of it | milliseconds, 1 s and the time to copy |
 

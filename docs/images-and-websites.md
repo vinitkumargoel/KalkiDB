@@ -58,7 +58,7 @@ db.pages.find({ $text: { $search: "garden bridge" } }, { title: 1, score: { $met
 | | |
 | --- | --- |
 | One document | 16 MB, as in MongoDB. Larger ones are refused with an error, and nothing is stored |
-| All data files | 512 GB |
+| All data files | 512 GB ([less on a Raspberry Pi 3 or 4](limits.md#data-and-memory)) |
 | Free disk space | The files can be up to half as large again as the data, as space of deleted and changed documents is only taken back when it pays |
 | Large replies at once | Those that clients have not yet read may take a sixth of the memory: about twenty images of 8 MB on a server with 1 GB. Past that the slowest readers lose their connection, and the log says so. `--replyMemory <megabytes>` sets another limit. GridFS sends small pieces, so it is far from it |
 

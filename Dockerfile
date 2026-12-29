@@ -5,9 +5,13 @@
 FROM rust:1.100-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e AS build
 WORKDIR /build
 COPY . .
+# what --version says: docs/docker.md gives it
+ARG KALKIDB_COMMIT
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/build/target <<'RUN'
 set -eu
-mkdir -p out/usr/bin out/usr/lib/x86_64-linux-gnu out/usr/share/doc/kalkidb out/data
+# x86_64-linux-gnu or aarch64-linux-gnu
+lib=usr/lib/$(uname -m)-linux-gnu
+mkdir -p out/usr/bin out/$lib out/usr/share/doc/kalkidb out/data
 # tuned for what applications do most, which takes two builds. What the training counts differs a little each time, and so does the program
 rustup component add llvm-tools
 tools/tuned.sh
@@ -15,8 +19,9 @@ tools/tuned.sh
 strip --strip-debug -o out/usr/bin/kalkidb target/tuned/kalkidb
 rustc --edition 2024 -O -C panic=abort -C strip=symbols -o out/usr/bin/kalkidb-health docker/health.rs
 # the one library that the server needs and the image below doesn't have
-cp -L /usr/lib/x86_64-linux-gnu/libgcc_s.so.1 out/usr/lib/x86_64-linux-gnu/
-cp LICENSE src/*LICENSE.txt out/usr/share/doc/kalkidb/
+cp -L /$lib/libgcc_s.so.1 out/$lib/
+cp LICENSE src/*LICENSE.txt src/web/inter-LICENSE.txt out/usr/share/doc/kalkidb/
+cp src/stem/LICENSE out/usr/share/doc/kalkidb/stem-LICENSE.txt
 RUN
 
 # Debian 13 with nothing but glibc, time zones and certificate authorities

@@ -6,6 +6,7 @@ use crate::err::*;
 use crate::exec::now_ms;
 use crate::rights::On;
 use crate::server;
+use crate::sys;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::*};
@@ -252,8 +253,7 @@ fn section(shape: &str, vals: &HashMap<&str, V>, o: &mut Vec<u8>) {
     }
 }
 fn use_of_machine(v: &mut HashMap<&str, V<'static>>) {
-    let r = crate::work::rusage();
-    let us = |t: libc::timeval| t.tv_sec * 1_000_000 + t.tv_usec;
+    let r = sys::usage();
     v.insert("extra_info/note", V::str("fields vary by platform"));
     // how long something had to wait for the machine, as the kernel counts it
     for (file, some, full) in [
@@ -267,17 +267,17 @@ fn use_of_machine(v: &mut HashMap<&str, V<'static>>) {
         }
     }
     for (k, n) in [
-        ("extra_info/user_time_us", us(r.ru_utime)),
-        ("extra_info/system_time_us", us(r.ru_stime)),
-        ("extra_info/maximum_resident_set_kb", r.ru_maxrss),
-        ("extra_info/input_blocks", r.ru_inblock),
-        ("extra_info/output_blocks", r.ru_oublock),
-        ("extra_info/page_reclaims", r.ru_minflt),
-        ("extra_info/page_faults", r.ru_majflt),
-        ("extra_info/voluntary_context_switches", r.ru_nvcsw),
-        ("extra_info/involuntary_context_switches", r.ru_nivcsw),
-        ("extra_info/threads", server::proc_kb("/proc/self/status", "Threads:")),
-        ("wiredTiger/cache/pages_read_into_cache", r.ru_majflt),
+        ("extra_info/user_time_us", r.user),
+        ("extra_info/system_time_us", r.system),
+        ("extra_info/maximum_resident_set_kb", r.most),
+        ("extra_info/input_blocks", r.read),
+        ("extra_info/output_blocks", r.written),
+        ("extra_info/page_reclaims", r.found),
+        ("extra_info/page_faults", r.waited),
+        ("extra_info/voluntary_context_switches", r.gave),
+        ("extra_info/involuntary_context_switches", r.lost),
+        ("extra_info/threads", sys::threads()),
+        ("wiredTiger/cache/pages_read_into_cache", r.waited),
     ] {
         v.insert(k, V::i64(n));
     }
@@ -451,13 +451,13 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     put("transportSecurity/1.2", tls(0));
     put("transportSecurity/1.3", tls(1));
     put("security/authentication/saslSupportedMechsReceived", event(Event::MechsAsked) as i64);
-    let resident = server::proc_kb("/proc/self/status", "VmRSS:") >> 10;
+    let resident = sys::resident_kb() >> 10;
     put("mem/bits", 64);
     put("mem/resident", resident);
-    put("mem/virtual", server::proc_kb("/proc/self/status", "VmSize:") >> 10);
+    put("mem/virtual", sys::address_kb() >> 10);
     // the memory this server holds, under the names monitoring tools look for
-    put("wiredTiger/cache/bytes_currently_in_the_cache", server::proc_kb("/proc/self/status", "RssAnon:") << 10);
-    put("wiredTiger/cache/maximum_bytes_configured", server::proc_kb("/proc/meminfo", "MemTotal:") << 10);
+    put("wiredTiger/cache/bytes_currently_in_the_cache", sys::own_kb() << 10);
+    put("wiredTiger/cache/maximum_bytes_configured", sys::machine_kb() << 10);
     put("wiredTiger/cache/tracked_dirty_bytes_in_the_cache", srv.db.log.written().saturating_sub(srv.db.log.synced()) as i64);
     let open = srv.cursors.lock().unwrap().values().map(|c| c.keep as i64).collect::<Vec<_>>();
     put("metrics/cursor/open/total", open.len() as i64);

@@ -15,6 +15,21 @@ stringprep.workspace = true
 zstd-safe.workspace = true
 psm = { workspace = true, optional = true }
 
+# Memory for the server on Alpine, whose own C library is slow at handing it out to several threads. The versions are fixed because
+# src/sys/linux.rs sets options by number
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "=0.1.52", default-features = false }
+libmimalloc-sys = { version = "=0.1.49", default-features = false, features = ["extended"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Wdk_System_SystemServices", "Win32_Foundation", "Win32_Media", "Win32_Networking_WinSock", "Win32_Security_Cryptography", "Win32_Storage_FileSystem",
+    "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_Kernel", "Win32_System_Memory", "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation", "Win32_System_Threading",
+] }
+# epoll for Windows, made of a completion port: the event loops are written for readiness. The patch lets another thread wake one
+wepoll-ffi = { version = "0.1.2", features = ["null-overlapped-wakeups-patch"] }
+
 [profile.dev]
 opt-level = 1
 

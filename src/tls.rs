@@ -183,6 +183,45 @@ pub fn dial(host: &str, sock: TcpStream) -> Result<Result<Line, TcpStream>, Stri
     let name = ServerName::try_from(host.to_string()).map_err(|e| format!("{host}: {e}"))?;
     Ok(Ok(StreamOwned::new(ClientConnection::new(c, name).map_err(|e| e.to_string())?, sock)))
 }
+/// What a program that connects to a server asks for.
+#[derive(Default, Clone, Debug)]
+pub struct Asks {
+    /// Who may sign the server's certificate; without it, whom this machine trusts
+    pub ca: String,
+    /// PEM file with the certificate and the private key to show, and what the key is locked with
+    pub cert: String,
+    pub password: String,
+    /// The certificate need not hold, or may be for another host name.
+    pub invalid: bool,
+    pub hosts: bool,
+}
+/// How a program encrypts its connection to a server.
+pub fn client(o: &Asks) -> Result<Arc<ClientConfig>, String> {
+    let provider: Arc<CryptoProvider> = Arc::new(aws_lc_rs::default_provider());
+    let mut roots = RootCertStore::empty();
+    if o.ca.is_empty() {
+        roots.add_parsable_certificates(certs(&system_ca().map_err(|_| "this system has no list of authorities: --tlsCAFile is needed")?)?);
+    } else {
+        for c in certs(&o.ca)? {
+            roots.add(c).map_err(|e| format!("{}: {e}", o.ca))?;
+        }
+    }
+    let check = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone()).build().map_err(|e| e.to_string())?;
+    let check: Arc<dyn ServerCertVerifier> = if o.invalid || o.hosts { Arc::new(Trusting(check, o.invalid)) } else { check };
+    let b = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .map_err(|e| e.to_string())?
+        .dangerous()
+        .with_custom_certificate_verifier(check);
+    if o.cert.is_empty() {
+        return Ok(Arc::new(b.with_no_client_auth()));
+    }
+    b.with_client_auth_cert(certs(&o.cert)?, key(&o.cert, &o.password)?).map(Arc::new).map_err(|e| format!("{}: {e}", o.cert))
+}
+pub fn line(c: Arc<ClientConfig>, host: &str, sock: TcpStream) -> Result<Line, String> {
+    let name = ServerName::try_from(host.to_string()).map_err(|e| format!("{host}: {e}"))?;
+    Ok(StreamOwned::new(ClientConnection::new(c, name).map_err(|e| e.to_string())?, sock))
+}
 
 fn certs(path: &str) -> Result<Vec<CertificateDer<'static>>, String> {
     let v = CertificateDer::pem_file_iter(path).and_then(|i| i.collect::<Result<Vec<_>, _>>()).map_err(|e| format!("{path}: {e}"))?;
@@ -236,6 +275,17 @@ fn system_ca() -> Result<String, String> {
     let given = std::env::var("SSL_CERT_FILE").ok();
     let places = ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem"];
     given.into_iter().chain(places.map(String::from)).find(|p| std::path::Path::new(p).exists()).ok_or("tlsUseSystemCA: this system has no list of authorities".into())
+}
+/// For connections to services of others, whose certificates come from authorities that this machine trusts.
+pub fn outside() -> Result<Arc<ClientConfig>, String> {
+    static ONE: std::sync::OnceLock<Result<Arc<ClientConfig>, String>> = std::sync::OnceLock::new();
+    ONE.get_or_init(|| {
+        let mut roots = RootCertStore::empty();
+        roots.add_parsable_certificates(certs(&system_ca().map_err(|_| "this system has no list of authorities that it trusts: SSL_CERT_FILE can name one")?)?);
+        let c = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider())).with_safe_default_protocol_versions().map_err(|e| e.to_string())?;
+        Ok(Arc::new(c.with_root_certificates(roots).with_no_client_auth()))
+    })
+    .clone()
 }
 fn load(o: &Options) -> Result<Loaded, String> {
     let provider: Arc<CryptoProvider> = Arc::new(aws_lc_rs::default_provider());

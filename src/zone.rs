@@ -1,4 +1,5 @@
-//! Time zones, from the system's zoneinfo files.
+//! Time zones, from the system's zoneinfo files, which its updates keep new. Small systems and containers have none, and some lack the
+//! older names: for these the program carries zones of its own (tools/zones.py).
 use crate::date::{civil, days};
 use crate::err::*;
 use std::cell::RefCell;
@@ -145,6 +146,20 @@ impl Table {
         }
     }
 }
+/// The zoneinfo file that the program itself has for a name.
+fn carried(name: &str) -> Option<Vec<u8>> {
+    static ALL: &[u8] = include_bytes!("zones.bin");
+    let number = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap()) as usize;
+    let (n, rest) = ALL.split_at(4);
+    let (list, rest) = rest.split_at(number(n));
+    let (size, packed) = rest.split_at(4);
+    let line = std::str::from_utf8(list).ok()?.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))?;
+    let (at, len) = line.split_once(' ')?;
+    let (at, len) = (at.parse::<usize>().ok()?, len.parse::<usize>().ok()?);
+    let mut all = vec![];
+    // seldom enough: load() keeps what it has read
+    crate::compress::expand(crate::compress::ZLIB, packed, number(size), &mut all).then(|| all[at..at + len].to_vec())
+}
 /// Files that are there but name no place, or count leap seconds.
 const NO_ZONES: [&str; 4] = ["posix/", "right/", "posixrules", "localtime"];
 /// Names that stand for another zone. Some systems have older data of their own for them, which MongoDB has not.
@@ -212,7 +227,7 @@ impl Zone {
             return Some(*z);
         }
         let file = LINKS.iter().find(|l| l.0 == name).map_or(name, |l| l.1);
-        let t = Table::read(&std::fs::read(format!("/usr/share/zoneinfo/{file}")).ok()?)?;
+        let t = std::fs::read(format!("/usr/share/zoneinfo/{file}")).ok().and_then(|f| Table::read(&f)).or_else(|| Table::read(&carried(file)?))?;
         let z = match t.rule {
             None if t.changes.is_empty() => Zone::Fixed(t.first),
             Some(Rule { std, dst, .. }) if t.changes.is_empty() && std == dst => Zone::Fixed(std),
@@ -270,5 +285,21 @@ impl Zone {
         let t = local.saturating_sub(c.offset);
         let skipped = c.at != i64::MIN && t >= c.at + guess.offset - c.offset && t < c.at;
         if skipped { local.saturating_sub(guess.offset) } else { t }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn carries_zones_of_its_own() {
+        let at = |name: &str, t: i64| Table::read(&carried(name).unwrap()).unwrap().last(t).offset;
+        assert_eq!(at("Asia/Kolkata", 1_700_000_000), 19_800);
+        assert_eq!((at("Europe/Berlin", 1_700_000_000), at("Europe/Berlin", 1_690_000_000)), (3600, 7200));
+        assert_eq!((at("US/Eastern", 1_700_000_000), at("America/New_York", 4_000_000_000)), (-18_000, -14_400));
+        assert!(carried("Asia/Kolkat").is_none() && carried("Asia").is_none() && carried("").is_none());
+        // the zones that others stand for are all there
+        assert!(LINKS.iter().all(|l| Table::read(&carried(l.1).unwrap()).is_some()));
     }
 }

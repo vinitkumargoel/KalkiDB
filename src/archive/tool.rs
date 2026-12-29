@@ -43,7 +43,7 @@ pub fn command(mut args: impl Iterator<Item = String>) {
     }
     let from = from.unwrap_or_else(|| crate::fail(format!("backup: --from is missing\n\n{HELP}")));
     let a = match Archive::open(&from, key) {
-        Ok(Some(a)) => a,
+        Ok(Some(a)) => Arc::new(a),
         Ok(None) => crate::fail(format!("{from} holds no backup")),
         Err(e) => crate::fail(e),
     };
@@ -101,7 +101,7 @@ fn list(a: &Archive) -> io::Result<()> {
     Ok(())
 }
 /// Returns how much is wrong.
-fn verify(a: &Archive) -> io::Result<usize> {
+fn verify(a: &Arc<Archive>) -> io::Result<usize> {
     let (start, mut bad, mut bytes) = (Instant::now(), 0, 0);
     let mut say = |m: String| {
         bad += 1;
@@ -120,12 +120,12 @@ fn verify(a: &Archive) -> io::Result<usize> {
                 Err(e) => return Err(e),
             }
         }
+        let mut ahead = a.ahead(parts.iter().map(|p| p.name.clone()).collect());
         for p in &parts {
             nparts += 1;
-            let mut b = vec![];
-            match a.vault.get(&p.name).and_then(|mut o| o.read_to_end(&mut b)) {
-                Ok(n) => {
-                    bytes += n as u64;
+            match ahead.next().unwrap() {
+                Ok(b) => {
+                    bytes += b.len() as u64;
                     let good = pull::get_recs(&b).is_ok_and(|r| r.last().and_then(|r| r.stamp()).is_some_and(|s| order(&s) == order(&p.to)));
                     if !good {
                         say(format!("the changes from {} to {}: they are not what the name says", moment(&p.from), moment(&p.to)));

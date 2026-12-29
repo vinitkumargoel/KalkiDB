@@ -2,7 +2,7 @@
 //! that then takes the place of the old one. So a crash costs nothing, and backups keep the file they have. See packed.rs.
 use super::*;
 use crate::server::say;
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 
 /// The file that is being written.
 pub(super) const NEW: &str = "packed.new";
@@ -21,37 +21,13 @@ const IDLE: Duration = if cfg!(feature = "tiny-segments") { Duration::from_secs(
 const LEAST: u64 = SEG / 16;
 const EARLY: usize = 32;
 
-const COMMIT: u32 = 0x94 << 8 | 8;
-
-/// Is this directory on btrfs?
-pub fn on_btrfs(dir: &Path) -> bool {
-    let Ok(p) = c_path(dir) else { return false };
-    // SAFETY: a plain C struct filled in by the call.
-    unsafe {
-        let mut s: libc::statfs = std::mem::zeroed();
-        libc::statfs(p.as_ptr(), &mut s) == 0 && s.f_type as u64 & 0xFFFF_FFFF == 0x9123_683E
-    }
-}
-fn c_path(p: &Path) -> io::Result<CString> {
-    use std::os::unix::ffi::OsStrExt;
-    Ok(CString::new(p.as_os_str().as_bytes())?)
-}
-/// Has btrfs count what was written: until then it gives space for free that is not.
-pub fn settle_space(dir: &Path) {
-    if let Ok(d) = File::open(dir) {
-        // SAFETY: takes no argument.
-        unsafe { libc::ioctl(d.as_raw_fd(), COMMIT as _) };
-    }
-}
-
 impl Log {
     /// Compresses full segments until the server stops.
     pub fn shrink_loop(&self) {
         // Before the next line, as those who unpack for clients must not be as patient. An error comes again with the first segment.
         _ = self.packs.begin();
         // Whoever serves a client goes first. The threads that this one starts are as patient.
-        // SAFETY: a plain call. 0 is this thread.
-        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
+        sys::patient(19);
         let (mut done, mut told) = (HashSet::new(), false);
         let busy = crate::gate::counter();
         let mut quiet = (self.written(), Instant::now());
@@ -74,7 +50,7 @@ impl Log {
                 Ok(true) => _ = done.insert(seq),
                 Ok(false) => {}
                 // there is little left: it goes on when some is free
-                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) => (0..10).for_each(|_| self.nap(PAUSE)),
+                Err(e) if sys::no_space(&e) => (0..10).for_each(|_| self.nap(PAUSE)),
                 // the cleaner was faster
                 Err(e) if e.kind() == io::ErrorKind::NotFound => std::thread::sleep(PAUSE),
                 Err(e) => {
@@ -120,7 +96,7 @@ impl Log {
         for i in 0..LOOKS {
             let at = len / LOOKS * i;
             let mut b = vec![0; LOOK.min((len - at) as usize)];
-            std::os::unix::fs::FileExt::read_exact_at(&file, &mut b, at)?;
+            file.read_exact_at(&mut b, at)?;
             out.clear();
             crate::compress::compress(crate::compress::ZSTD, &b, &mut out);
             size += out.len();
@@ -171,13 +147,8 @@ impl Log {
     }
 }
 fn noted(file: &File) -> Option<u64> {
-    let mut b = [0u8; 8];
-    // SAFETY: b has room for as much as is asked for.
-    let n = unsafe { libc::fgetxattr(file.as_raw_fd(), DONE.as_ptr(), b.as_mut_ptr().cast(), b.len()) };
-    (n == 8).then_some(u64::from_le_bytes(b))
+    sys::noted(file, DONE).map(u64::from_le_bytes)
 }
 fn note(file: &File, seq: u64) -> io::Result<()> {
-    let b = seq.to_le_bytes();
-    // SAFETY: reads b.
-    check(unsafe { libc::fsetxattr(file.as_raw_fd(), DONE.as_ptr(), b.as_ptr().cast(), b.len(), 0) })
+    sys::note(file, DONE, seq.to_le_bytes())
 }

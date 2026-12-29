@@ -531,6 +531,7 @@ pub struct Db {
     /// Held while indexes are saved.
     pub saving: Mutex<()>,
     pub log: Arc<Log>,
+    pub maker: crate::cols::Maker,
     /// The catalog's entries as last saved, by hash: collections by id, then users and roles.
     saved: Mutex<Saved>,
     /// What collections were called before, and the optime at which that ended, as far back as the log goes.
@@ -595,15 +596,16 @@ thread_local! {
 /// the old one in memory would lose what is written from then on, if the disk has the new one.
 pub fn write_whole(file: &Path, parts: &[&[u8]]) -> io::Result<()> {
     let tmp = file.with_extension("new");
-    let mut f = std::os::unix::fs::OpenOptionsExt::mode(std::fs::File::options().write(true).create(true).truncate(true), 0o600).open(&tmp)?;
+    let mut f = crate::sys::private_to_write(&tmp)?;
     for p in parts {
         io::Write::write_all(&mut f, p)?;
     }
     f.sync_all()?;
-    let dir = std::fs::File::open(file.parent().unwrap())?;
+    drop(f);
+    let dir = crate::sys::dir_to_sync(file.parent().unwrap())?;
     fail::check()?;
     std::fs::rename(&tmp, file)?;
-    if let Err(e) = dir.sync_all() {
+    if let Err(e) = crate::sys::settled(file).and_then(|_| dir.sync_all()) {
         fail::leave(format_args!("flushing {} to disk failed after it was replaced: {e}", file.display()));
         return Err(fail::error().into());
     }
@@ -668,7 +670,7 @@ fn read_roles(d: &[u8]) -> Vec<(String, String)> {
 impl Db {
     /// Opens the data in a directory. `repl`: as a member of a replica set. `cut`: first undoes everything newer than that optime.
     pub fn open(dir: &str, repl: bool, cut: Option<u64>) -> io::Result<Arc<Db>> {
-        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(dir)?;
+        crate::sys::private_dirs(dir.as_ref())?;
         let lock = lock_dir(dir)?;
         crate::log::readable(Path::new(dir))?;
         // both put the catalog there last of all
@@ -809,6 +811,7 @@ impl Db {
         let db = Db {
             dir: dir.into(),
             tidying: Mutex::default(),
+            maker: Default::default(),
             saving: Mutex::default(),
             log: Arc::new(log),
             saved: Mutex::default(),
@@ -940,17 +943,7 @@ impl Db {
     }
     /// Bytes used and in all on the disk the data is on.
     pub fn disk_space(&self) -> (u64, u64) {
-        let Ok(p) = std::ffi::CString::new(self.dir.as_os_str().as_encoded_bytes()) else { return (0, 0) };
-        // SAFETY: plain C struct filled in by the call.
-        let s = unsafe {
-            let mut s: libc::statvfs = std::mem::zeroed();
-            if libc::statvfs(p.as_ptr(), &mut s) != 0 {
-                return (0, 0);
-            }
-            s
-        };
-        let b = s.f_frsize as u64;
-        ((s.f_blocks - s.f_bfree) as u64 * b, s.f_blocks as u64 * b)
+        crate::sys::disk(self.dir.as_ref()).map_or((0, 0), |(all, free, _)| (all - free, all))
     }
     pub fn create(&self, ns: &str, options: Options) -> Res<Arc<Coll>> {
         check_ns(ns).or_else(|e| err(73, e))?;

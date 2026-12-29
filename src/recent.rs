@@ -3,7 +3,7 @@ use crate::admin;
 use crate::bson::*;
 use crate::cmd::{Cx, Server};
 use crate::err::*;
-use crate::server::proc_kb;
+use crate::sys;
 use crate::waits;
 use crate::status::{self, BYTES_IN, OPS, TIME};
 use std::collections::VecDeque;
@@ -20,8 +20,8 @@ const SUMS: usize = 14;
 pub type Values = [f64; N];
 fn values(srv: &Server) -> Values {
     let n = |what| status::count(srv, what) as f64;
-    let r = crate::work::rusage();
-    let cpu = (r.ru_utime.tv_sec + r.ru_stime.tv_sec) as f64 * 1e6 + (r.ru_utime.tv_usec + r.ru_stime.tv_usec) as f64;
+    let r = sys::usage();
+    let cpu = (r.user + r.system) as f64;
     let mut v = [0.0; N];
     (0..7).for_each(|i| v[i] = n(OPS + i));
     v[7..].copy_from_slice(&[
@@ -33,7 +33,7 @@ fn values(srv: &Server) -> Values {
         n(BYTES_IN + 1),
         cpu,
         srv.conns.load(Relaxed) as f64,
-        proc_kb("/proc/self/status", "RssAnon:") as f64,
+        sys::own_kb() as f64,
     ]);
     v
 }
@@ -45,7 +45,7 @@ pub fn now(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.i64("most", srv.max_conns);
     o.i64("made", srv.conns_made.load(Relaxed));
     o.i64("refused", srv.refused.load(Relaxed));
-    o.i64("file", proc_kb("/proc/self/status", "RssFile:"));
+    o.i64("file", sys::file_kb());
     o.i32("cores", std::thread::available_parallelism().map_or(1, |n| n.get()) as i32);
     Ok(())
 }
@@ -135,9 +135,7 @@ static SLOW: Mutex<VecDeque<Box<[u8]>>> = Mutex::new(VecDeque::new());
 
 /// Lists slow operations from now on.
 pub fn watch() {
-    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe { libc::clock_getres(libc::CLOCK_MONOTONIC_COARSE, &mut t) };
-    STEP.store(t.tv_nsec as i64 / 1000, Relaxed);
+    STEP.store(sys::coarse_step(), Relaxed);
     limit(100);
 }
 /// From how many milliseconds on an operation is slow.
@@ -156,9 +154,7 @@ pub fn is_slow(took: Duration) -> bool {
 /// Microseconds of a clock that costs next to nothing to read and moves every few milliseconds only.
 #[inline]
 pub fn clock() -> i64 {
-    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, &mut t) };
-    t.tv_sec as i64 * 1_000_000 + t.tv_nsec as i64 / 1000
+    sys::coarse_clock()
 }
 /// How far that clock moves at a time.
 static STEP: AtomicI64 = AtomicI64::new(0);

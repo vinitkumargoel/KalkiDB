@@ -1,8 +1,8 @@
 //! Replies that clients have not read yet. They have an allowance of their own, apart from what commands use. When all of them
 //! together pass it, the connections of the slowest readers are closed until the rest fits, whichever reply was the last straw.
+use crate::sys::{self, Sock};
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpStream};
-use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -20,7 +20,7 @@ static ALL: Mutex<Option<All>> = Mutex::new(None);
 #[derive(Default)]
 struct All {
     /// By descriptor. An entry goes before its socket is closed, so the descriptor is still that connection's.
-    kept: HashMap<RawFd, Kept>,
+    kept: HashMap<Sock, Kept>,
     bytes: usize,
 }
 struct Kept {
@@ -55,13 +55,13 @@ fn weight(bytes: usize, kept: Duration) -> u128 {
     bytes as u128 * kept.min(PATIENCE).as_micros()
 }
 impl All {
-    fn remove(&mut self, fd: RawFd) -> Option<Kept> {
+    fn remove(&mut self, fd: Sock) -> Option<Kept> {
         let k = self.kept.remove(&fd)?;
         self.bytes -= k.bytes;
         Some(k)
     }
     /// Takes out the slowest readers until the rest fits. The last one may stay: a single reply is never too much.
-    fn shrink(&mut self, limit: usize, now: Instant) -> Vec<(RawFd, Kept)> {
+    fn shrink(&mut self, limit: usize, now: Instant) -> Vec<(Sock, Kept)> {
         let mut gone = vec![];
         while self.bytes > limit && self.kept.len() > 1 {
             let slowest = self.kept.iter().max_by_key(|(_, k)| (weight(k.bytes, now.saturating_duration_since(k.since)), k.bytes));
@@ -74,7 +74,7 @@ impl All {
 
 /// What one connection keeps. It has to go before the connection's socket does.
 #[derive(Default)]
-pub struct Unread(Option<RawFd>, usize);
+pub struct Unread(Option<Sock>, usize);
 impl Unread {
     /// The client did not take all of its replies, for which this much memory is in use. May close connections, this one too:
     /// their event loops are told by the sockets.
@@ -82,7 +82,7 @@ impl Unread {
         if bytes == self.1 {
             return;
         }
-        let (fd, now) = (sock.as_raw_fd(), Instant::now());
+        let (fd, now) = (sys::sock(sock), Instant::now());
         (self.0, self.1) = (Some(fd), bytes);
         let most = limit();
         let mut g = all();
@@ -93,8 +93,7 @@ impl Unread {
         a.bytes += bytes;
         let gone = a.shrink(most, now);
         for (fd, _) in &gone {
-            // SAFETY: a plain call. The descriptor is open, because its entry was there and the lock is still held.
-            unsafe { libc::shutdown(*fd, libc::SHUT_RDWR) };
+            sys::shut(*fd); // the descriptor is open, because its entry was there and the lock is still held
         }
         drop(g);
         for (_, k) in gone {
@@ -131,7 +130,7 @@ mod tests {
         let now = start + Duration::from_secs(1000);
         let mut a = All::default();
         for (i, (mb, ms)) in list.iter().enumerate() {
-            a.kept.insert(i as RawFd, Kept { bytes: mb << 20, since: now - Duration::from_millis(*ms), from: None });
+            a.kept.insert(i as Sock, Kept { bytes: mb << 20, since: now - Duration::from_millis(*ms), from: None });
             a.bytes += mb << 20;
         }
         let gone = a.shrink(limit << 20, now).into_iter().map(|(fd, _)| fd as usize).collect();

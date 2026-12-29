@@ -299,8 +299,7 @@ impl Pool {
     fn run(self: &Arc<Pool>, srv: &Arc<Server>) {
         let _vital = Vital("pool");
         // The network threads answer everyone else meanwhile, so they come first when there are too few processors.
-        // SAFETY: a plain call; 0 is this thread.
-        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, NICE) };
+        crate::sys::patient(NICE);
         crate::turns::play();
         let stats = srv.thread_stats();
         self.queue.lock().unwrap().starting = false;

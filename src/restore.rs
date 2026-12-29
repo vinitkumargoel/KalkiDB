@@ -14,12 +14,12 @@ use crate::pull::{Place, get_recs, place};
 use crate::repl::Repl;
 use crate::replay::Applier;
 use crate::store::{Db, RESTORING as STAGE};
+use crate::sys::{self, DirBuilderExt, OpenOptionsExt};
 use crate::vault::Key;
 use std::fs::{File, TryLockError};
-use std::io::{self, ErrorKind, Read};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 use std::time::{Duration, Instant};
 
@@ -237,7 +237,7 @@ fn source(dir: &Path) -> Res<Option<File>> {
 fn bring(file: &Path, to: &Path) -> io::Result<()> {
     let to = to.join(file.file_name().unwrap());
     // a file that is not to be written to could not be opened under the new name either
-    if file.metadata()?.mode() & 0o200 != 0 && std::fs::hard_link(file, &to).is_ok() {
+    if !sys::is_read_only(&file.metadata()?) && std::fs::hard_link(file, &to).is_ok() {
         return Ok(());
     }
     let mut new = File::options().write(true).create_new(true).mode(0o600).open(&to)?;
@@ -252,10 +252,14 @@ fn settle(stage: &Path, to: &Path) -> Res<()> {
     for f in files {
         std::fs::rename(&f, to.join(f.file_name().unwrap()))?;
     }
-    File::open(to)?.sync_all()?;
-    std::fs::rename(stage.join("catalog"), to.join("catalog"))?;
+    sys::sync_dir(to)?;
+    match std::fs::rename(stage.join("catalog"), to.join("catalog")) {
+        // of a database that nobody has written to
+        Err(e) if e.kind() == ErrorKind::NotFound && !std::fs::read_dir(to)?.flatten().any(|f| f.path().extension().is_some_and(|x| x == "seg")) => {}
+        r => r?,
+    }
     std::fs::remove_dir_all(stage)?;
-    File::open(to)?.sync_all()?;
+    sys::sync_dir(to)?;
     Ok(())
 }
 fn text(p: &Path) -> Res<&str> {
@@ -390,6 +394,7 @@ const HANDS: usize = 4;
 /// Makes the data out of the newest full backup before the moment and the changes after it.
 fn fetch(from: &str, line: Option<&str>, key: &Option<Key>, before: Option<Before>, stage: &Path) -> Res<Done> {
     let a = Archive::open(from, key.clone())?.ok_or_else(|| Err { code: 1, msg: format!("{from} holds no backup"), extra: vec![] })?;
+    let a = Arc::new(a);
     let mut lines = a.lines()?;
     if let Some(l) = line {
         lines.retain(|x| x.id == l);
@@ -468,9 +473,9 @@ fn bring_all(a: &Archive, f: &Full, stage: &Path) -> io::Result<()> {
         }
     });
     bad.into_inner().unwrap().map_or(Ok(()), Err)?;
-    File::open(stage)?.sync_all()
+    sys::sync_dir(stage)
 }
-fn go_on(a: &Archive, l: &Line, f: &Full, before: Option<Before>, stage: &Path, mut notes: Vec<String>) -> Res<Done> {
+fn go_on(a: &Arc<Archive>, l: &Line, f: &Full, before: Option<Before>, stage: &Path, mut notes: Vec<String>) -> Res<Done> {
     let logged = f.end.ts > 0;
     let db = Db::open(text(stage)?, logged, None).or_else(|e| at(Path::new(&f.name), e))?;
     let begin = db.log.last();
@@ -480,12 +485,16 @@ fn go_on(a: &Archive, l: &Line, f: &Full, before: Option<Before>, stage: &Path, 
         let (chain, end) = chain(&parts, begin);
         let more = parts.iter().find(|p| p.from.ts > end.ts);
         let mut to = Replay::new(&db, before);
+        let mut ahead = a.ahead(chain.iter().map(|p| p.name.clone()).collect());
         'all: for p in chain {
-            let mut b = vec![];
-            let r = a.vault.get(&p.name).and_then(|mut o| o.read_to_end(&mut b));
-            if let Err(e) = r {
-                return err(1, format!("changes are damaged: {e}. What came before them can be restored with --before {}:{}", p.from.ts >> 32, p.from.ts as u32 + 1));
-            }
+            let r = ahead.next().unwrap();
+            let b = match r {
+                Ok(b) => b,
+                Err(e) if matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::NotFound) => {
+                    return err(1, format!("changes are damaged: {e}. What came before them can be restored with --before {}:{}", p.from.ts >> 32, p.from.ts as u32 + 1));
+                }
+                Err(e) => return at(Path::new(&p.name), e),
+            };
             let recs = get_recs(&b)?;
             // whole groups that are not there yet
             let (mut i, mut from, mut whole) = (0, 0, 0);
