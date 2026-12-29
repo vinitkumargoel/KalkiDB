@@ -55,6 +55,16 @@ With enough memory for all of it, importing the same data took place at 240 MB/s
 
 A real disk is slower than this one and there is less to read from it, which makes up for some of that.
 
+**On a hard disk compression makes large data much faster to read.** When all compressed files fit in memory, the server reads them in at the start and keeps them there, and hardly needs the disk
+after that. It leaves less memory to documents that are unpacked then. With 1.25 GB of data in 4 million documents, 2 cores, 512 MB of memory and a simulated disk of 7,200 rpm, measured on
+29 December 2026 from 16 clients (compressed: the mean of the last two runs; not compressed: of two runs):
+
+| | not compressed | compressed |
+| --- | ---: | ---: |
+| 20 documents by an index | 44/s | 453/s |
+
+At the first start of a new version the first seconds are slower, because the indexes are built again.
+
 ## Pictures
 
 JPEG, PNG and WebP are compressed already, so nothing that loses nothing makes them much smaller. Three things do help, in your application, before

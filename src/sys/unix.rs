@@ -275,6 +275,18 @@ pub fn cores() -> i64 {
     // SAFETY: a plain query.
     unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) as i64 }
 }
+/// How often this thread had to make room for another. Always 0 where the system doesn't tell for a single thread.
+pub fn pushed() -> i64 {
+    #[cfg(not(target_os = "linux"))]
+    return 0;
+    // SAFETY: a plain call that fills in what it is given.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let mut u: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_THREAD, &mut u);
+        u.ru_nivcsw as i64
+    }
+}
 /// Threads that `f` starts leave the signals to others, as an application this runs in expects. Not those that a thread brings
 /// upon itself: the one for a file that can't be read ends the process where it is blocked, whatever handles it.
 pub fn quiet<T>(f: impl FnOnce() -> T) -> T {

@@ -162,6 +162,7 @@ mod show;
 mod shred;
 mod slide;
 mod slots;
+mod sorted;
 mod sorting;
 mod spare;
 mod spec;
@@ -376,7 +377,6 @@ fn repair(from: &str, to: &str) -> ! {
 /// Has the signals end the server in good order, and says how many files it may have open.
 #[cfg(unix)]
 fn handlers() -> u64 {
-    let mut files = 1024;
     // SAFETY: simple process settings; the handlers do only what they may.
     unsafe {
         for s in [libc::SIGTERM, libc::SIGINT] {
@@ -387,14 +387,8 @@ fn handlers() -> u64 {
         a.sa_sigaction = on_bad_page as *const () as libc::sighandler_t;
         a.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
         libc::sigaction(libc::SIGBUS, &a, std::ptr::null_mut());
-        let mut r: libc::rlimit = std::mem::zeroed();
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) == 0 {
-            r.rlim_cur = r.rlim_max;
-            libc::setrlimit(libc::RLIMIT_NOFILE, &r);
-            files = r.rlim_max;
-        }
     }
-    files
+    sys::raise_files()
 }
 #[cfg(windows)]
 fn handlers() -> u64 {
@@ -540,6 +534,7 @@ fn main() {
         mesh::Part::Shard | mesh::Part::Config if set.is_none() => fail("--shardsvr and --configsvr need --replSet"),
         mesh::Part::Router if set.is_some() => fail("--configdb and --replSet cannot be given together: a router keeps no data"),
         mesh::Part::Router if shrink => fail("--configdb and --compress cannot be given together: a router keeps no data"),
+        _ if shrink && !sys::COMPRESSES => fail("--compress is not available on this system yet"),
         mesh::Part::Router if seen.contains("--dbpath") => fail("--configdb and --dbpath cannot be given together: a router keeps no data"),
         _ => {}
     }
@@ -573,7 +568,14 @@ fn main() {
     if let Some(what) = what.filter(|_| role != mesh::Part::Router) {
         server::say('W', "STORAGE", &format!("{dir} {what}: starting without any. If there should be some, look for the folder or the disk it is on"));
     }
-    let db = store::Db::open(&dir, repl.is_some(), cut).unwrap_or_else(|e| bad(e));
+    let db = store::Db::open(&dir, repl.is_some(), cut).unwrap_or_else(|e| match &repl {
+        Some(r) if log::is_damage(&e) && params::on("resyncAutomatically") && r.several() => {
+            server::say('E', "STORAGE", &format!("{dir}: {e}"));
+            let why = r.rescue(std::path::Path::new(&dir));
+            fail(format!("{dir}: {e}. This member could not get the data from the others either: {why}"))
+        }
+        _ => bad(e),
+    });
     if cut.is_some() {
         repl.as_ref().unwrap().was_cut().unwrap_or_else(|e| bad(e));
     }
@@ -597,9 +599,6 @@ fn main() {
         }
         web::make_root(&srv, &name, &pw).unwrap_or_else(|e| fail(format!("KALKIDB_ROOT_USERNAME: {}", e.msg)));
         server::say('I', "ACCESS", &format!("made the first user, {name}"));
-    }
-    if shrink && cfg!(windows) {
-        fail("--compress doesn't work on Windows yet");
     }
     if shrink {
         let at = srv.clone();
