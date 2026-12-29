@@ -44,7 +44,7 @@ impl Scan {
                 }
                 w.left -= w.per;
                 w.run.count.docs += 1;
-                let doc = log.rec(off).data;
+                let doc = d.at(log, at.rid, off);
                 if just.is_some_and(|j| j.test(doc) == Some(false)) {
                     continue;
                 }
@@ -99,7 +99,7 @@ impl Scan {
                 log.soon(o);
             }
             w.run.count.docs += 1;
-            if !w.give(rid, log.rec(off).data, &mut self.seen)? {
+            if !w.give(rid, d.at(log, rid, off), &mut self.seen)? {
                 return Ok(Break(false));
             }
         }

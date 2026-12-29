@@ -139,6 +139,7 @@ impl Server {
         let mut full: Option<Instant> = None;
         let mut more = false;
         loop {
+            self.db.bring_in(|| self.quit.load(Acquire) || crate::base::stop::stopped() || fail::failed());
             for _ in 0..if more { 1 } else { 5 } {
                 std::thread::park_timeout(Duration::from_millis(if more { 0 } else { 200 })); // whoever sets `quit` may wake it
                 if fail::failed() {
@@ -160,6 +161,7 @@ impl Server {
             }
             crate::network::unread::tidy();
             crate::base::spare::tidy();
+            self.db.log.tidy();
             crate::commands::recent::tick(self);
             crate::commands::diary::tick(self);
             work::relief();

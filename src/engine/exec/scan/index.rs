@@ -171,7 +171,7 @@ impl Reading<'_> {
             i += 1;
             w.run.count.keys += 1;
             w.run.count.docs += 1;
-            let doc = log.rec(off).data;
+            let doc = d.at(log, rid, off);
             let hit = if w.exact { just.check(doc)? } else { just.matches(doc) };
             work::check()?;
             let go = !hit || self.seen.as_mut().is_some_and(|s| !s.insert(rid)) || (w.f)(rid, doc, w.run)?;
