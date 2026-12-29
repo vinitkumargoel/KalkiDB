@@ -25,6 +25,31 @@ fn common(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
+/// Many short keys in one piece of memory. While a tree is built, one beside each node would leave a hole there afterwards.
+#[derive(Default)]
+struct Keys {
+    data: Vec<u8>,
+    ends: Vec<usize>,
+}
+impl Keys {
+    /// Adds a key that ends in the number of a node.
+    fn push(&mut self, sep: &[u8], id: u32) {
+        self.data.extend_from_slice(sep);
+        self.data.extend_from_slice(&id.to_be_bytes());
+        self.ends.push(self.data.len());
+    }
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+    fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+    fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        let mut from = 0;
+        self.ends.iter().map(move |&e| &self.data[std::mem::replace(&mut from, e)..e])
+    }
+}
+
 impl Node {
     fn n(&self) -> usize {
         self.ends.len()
@@ -610,7 +635,7 @@ impl Tree {
         let mut t = Tree::default();
         let mut batch: Vec<&[u8]> = Vec::new();
         let mut size = 0;
-        let mut level: Vec<Vec<u8>> = Vec::new(); // separator + child of each finished node
+        let mut level = Keys::default(); // separator + child of each finished node
         let mut last: Option<&[u8]> = None;
         t.nodes.clear();
         for k in keys {
@@ -636,7 +661,7 @@ impl Tree {
         t
     }
     /// The next node of a level, from the keys in `batch`. `level` gets what the level above has to say of it.
-    fn close<'a>(&mut self, batch: &mut Vec<&'a [u8]>, level: &mut Vec<Vec<u8>>, last: &mut Option<&'a [u8]>, leaf: bool) {
+    fn close<'a>(&mut self, batch: &mut Vec<&'a [u8]>, level: &mut Keys, last: &mut Option<&'a [u8]>, leaf: bool) {
         let mut n = Node { leaf, prev: NONE, next: NONE, ..Default::default() };
         n.fill(batch.iter().copied());
         self.append(n, level, *last, batch[0]);
@@ -644,30 +669,29 @@ impl Tree {
         batch.clear();
     }
     /// Puts a node behind the others of its level. `last`: the key before its first one, which is `b`, if there is one.
-    fn append(&mut self, mut n: Node, level: &mut Vec<Vec<u8>>, last: Option<&[u8]>, b: &[u8]) {
+    fn append(&mut self, mut n: Node, level: &mut Keys, last: Option<&[u8]>, b: &[u8]) {
         let id = self.nodes.len() as u32;
         if !level.is_empty() {
             n.prev = id - 1;
             self.nodes[id as usize - 1].next = id;
         }
-        let mut sep = match last.filter(|_| !level.is_empty()) {
-            None => vec![],
-            Some(a) if n.leaf => b[..(common(a, b) + 1).min(b.len())].to_vec(),
-            Some(_) => b[..b.len() - 4].to_vec(),
+        let sep = match last.filter(|_| !level.is_empty()) {
+            None => &[],
+            Some(a) if n.leaf => &b[..(common(a, b) + 1).min(b.len())],
+            Some(_) => &b[..b.len() - 4],
         };
         self.held += n.mem();
         self.nodes.push(n);
-        sep.extend_from_slice(&id.to_be_bytes());
-        level.push(sep);
+        level.push(sep, id);
     }
     /// Builds the levels above the leaves.
-    fn crown(&mut self, mut level: Vec<Vec<u8>>) {
+    fn crown(&mut self, mut level: Keys) {
         while level.len() > 1 {
             let below = std::mem::take(&mut level);
             let mut batch: Vec<&[u8]> = Vec::new();
             let mut last: Option<&[u8]> = None;
             let mut size = 0;
-            for k in &below {
+            for k in below.iter() {
                 if batch.len() >= 2 && size + k.len() + 2 > MAX_BYTES * 9 / 10 {
                     self.close(&mut batch, &mut level, &mut last, false);
                     size = 0;
@@ -713,12 +737,12 @@ impl Tree {
 /// Makes a tree of what leaves() copied.
 pub struct Loader {
     t: Tree,
-    level: Vec<Vec<u8>>,
+    level: Keys,
     last: Vec<u8>,
 }
 impl Loader {
     pub fn new() -> Loader {
-        Loader { t: Tree { nodes: vec![], ..Tree::default() }, level: vec![], last: vec![] }
+        Loader { t: Tree { nodes: vec![], ..Tree::default() }, level: Keys::default(), last: vec![] }
     }
     /// Takes in the leaves in `b`. `good` says which record ids to keep; the keys of others go into `bad`, for removing them from the
     /// finished tree. None: this is not what leaves() makes.
