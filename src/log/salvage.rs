@@ -139,6 +139,9 @@ impl Salvage {
                 self.said.push(format!("{}: no data file of ours has such a name; left out", path.display()));
                 continue;
             }
+            if slot >= self.log.slots {
+                return Err(self.log.beyond(&path));
+            }
             let mut len = std::fs::metadata(&path)?.len().min(SEG);
             let mut h = [0u8; SHDR as usize];
             if len >= SHDR {
