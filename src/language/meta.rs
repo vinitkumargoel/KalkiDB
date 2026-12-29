@@ -85,7 +85,7 @@ pub fn parse(e: &El) -> Res<Ex> {
         "stream" => return err(9692105, "Unsupported $meta field: stream"),
         "sortKey" if known() & SORT == 0 && known() & (FIND | FRESH) != 0 => {
             let place = if known() & FIND != 0 { "" } else { "Failed to determine whether query system can provide a DISTINCT_SCAN grouping :: caused by :: " };
-            return err(2, format!("{place}{UNSORTED}"));
+            return err(BAD_VALUE, format!("{place}{UNSORTED}"));
         }
         "sortKey" if known() & SORT == 0 => return Ok(Ex::Const(V::own(ARRAY, EMPTY.to_vec()))),
         "sortKey" => ask(SORT),

@@ -245,10 +245,6 @@ pub fn patient(nice: i32) {
 }
 /// Linux ends short waits late unless it is told not to.
 pub fn punctual() {}
-/// Only Linux has slices that a thread can choose.
-pub fn slices_of(_ns: u64) -> bool {
-    false
-}
 
 // ---- files ----
 
@@ -346,6 +342,7 @@ pub unsafe fn map_own_with(_: *mut u8, _: usize, _: &File, _: u64, _: impl FnOnc
 }
 pub unsafe fn disown(_: *mut u8, _: usize) {}
 /// Address space for a stack of which nothing can be used yet.
+#[cfg(feature = "embed")]
 pub fn reserve_stack(n: usize) -> io::Result<*mut u8> {
     super::reserve(n)
 }

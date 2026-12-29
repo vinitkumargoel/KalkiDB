@@ -6,7 +6,7 @@ use crate::base::err::*;
 use crate::language::expr;
 use crate::commands::params;
 use crate::language::project::Proj;
-use crate::language::query::{self, key_str};
+use crate::language::query;
 use crate::commands::rights::{self, On};
 use crate::storage::store::{Catalog, Role, User, put_roles};
 use crate::language::update::Update;
@@ -67,7 +67,7 @@ fn named(cx: &Cx) -> Res<String> {
     match cx.arg.as_str() {
         Some("") if cx.name == "createRole" => bad("Role name must be non-empty"),
         Some("") if cx.name == "createUser" => bad("User document needs 'user' field to be non-empty"),
-        Some(n) if n.contains('\0') => err(73, "namespaces cannot have embedded null characters"),
+        Some(n) if n.contains('\0') => err(INVALID_NAMESPACE, "namespaces cannot have embedded null characters"),
         Some(n) => Ok(n.into()),
         None if cx.arg.t == NULL => missing(cx, cx.name),
         None => wrong(cx, cx.name, cx.arg.t, "string"),
@@ -102,10 +102,10 @@ fn role_names(e: &El, db: &str) -> Res<Vec<Name>> {
             _ => return bad("Role name must be either a document or string"),
         };
         if x.1.contains('.') {
-            return err(73, format!("'.' is an invalid character in a db name: {}", x.1));
+            return err(INVALID_NAMESPACE, format!("'.' is an invalid character in a db name: {}", x.1));
         }
         if x.1.len() > 63 {
-            return err(73, format!("db name must be at most 63 characters, found: {}", x.1.len()));
+            return err(INVALID_NAMESPACE, format!("db name must be at most 63 characters, found: {}", x.1.len()));
         }
         if !v.contains(&x) {
             v.push(x);
@@ -118,7 +118,7 @@ fn roles_of(cx: &mut Cx, act: &str) -> Res<Option<Vec<Name>>> {
     let Some(r) = field(cx, "roles", ARRAY)? else { return Ok(None) };
     let list = role_names(&r, cx.db)?;
     if cx.name.starts_with("grantRolesTo") && list.iter().any(|r| r.1.contains('\0')) {
-        return err(73, "namespace cannot have embedded null characters");
+        return err(INVALID_NAMESPACE, "namespace cannot have embedded null characters");
     }
     may_give(cx, &list, act)?;
     Ok(Some(list))
@@ -130,7 +130,7 @@ fn may_give(cx: &mut Cx, list: &[Name], act: &str) -> Res<()> {
 }
 fn known(cat: &Catalog, list: &[Name]) -> Res<()> {
     match list.iter().find(|r| !rights::role_exists(cat, r)) {
-        Some(r) => err(31, format!("Could not find role: {}@{}", r.0, r.1)),
+        Some(r) => err(ROLE_NOT_FOUND, format!("Could not find role: {}@{}", r.0, r.1)),
         None => Ok(()),
     }
 }
@@ -215,7 +215,7 @@ fn create_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     })
 }
 fn no_user<T>(name: &str, db: &str) -> Res<T> {
-    err(11, format!("User {name}@{db} not found"))
+    err(USER_NOT_FOUND, format!("User {name}@{db} not found"))
 }
 /// Checks the rights for updateUser. Gives the new roles.
 fn may_update(cx: &mut Cx, name: &str) -> Res<Option<Vec<Name>>> {
@@ -305,7 +305,7 @@ fn update_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 fn drop_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let name = named(cx)?;
     accounts(cx, |cat| {
-        let Some(i) = cat.users.iter().position(|u| u.db == cx.db && u.name == name) else { return err(11, format!("User '{name}@{}' not found", cx.db)) };
+        let Some(i) = cat.users.iter().position(|u| u.db == cx.db && u.name == name) else { return err(USER_NOT_FOUND, format!("User '{name}@{}' not found", cx.db)) };
         cat.users.remove(i);
         Ok(())
     })
@@ -330,7 +330,7 @@ fn user_roles(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     accounts(cx, |cat| {
         if !cat.users.iter().any(|u| u.db == cx.db && u.name == name) {
-            return err(11, format!("Could not find user \"{name}\" for db \"{}\"", cx.db));
+            return err(USER_NOT_FOUND, format!("Could not find user \"{name}\" for db \"{}\"", cx.db));
         }
         known(cat, &list)?;
         let u = cat.users.iter_mut().find(|u| u.db == cx.db && u.name == name).unwrap();
@@ -439,7 +439,7 @@ fn users_info(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let who = Who::of(cx)?;
     may_see(cx, &who, secrets || limits)?;
     if whole && (matches!(who, Who::All(_)) || get(cx.body, b"filter").is_some()) {
-        return err(20, "Privilege or restriction details require exact-match usersInfo queries");
+        return err(ILLEGAL_OPERATION, "Privilege or restriction details require exact-match usersInfo queries");
     }
     let filter = cx.filter(field(cx, "filter", DOC)?)?;
     let cat = cx.srv.db.catalog()?;
@@ -598,7 +598,7 @@ fn priv_docs(cx: &mut Cx, act: &str) -> Res<Option<Vec<Vec<u8>>>> {
         let p = rights::parse(cx.name, x.v)?;
         let db = reach(&p);
         if act == "grantRole" && cx.db != "admin" && (db.as_deref() != Some(cx.db) || matches!(p.on, rights::Target::Buckets(..))) {
-            return err(49, format!("Roles on the '{}' database cannot be granted privileges that target other databases or the cluster", cx.db));
+            return err(INVALID_ROLE_MODIFICATION, format!("Roles on the '{}' database cannot be granted privileges that target other databases or the cluster", cx.db));
         }
         cx.need(On::Db(db.as_deref().unwrap_or("admin")), act)?;
         rights::join(&mut v, p);
@@ -609,17 +609,17 @@ fn priv_docs(cx: &mut Cx, act: &str) -> Res<Option<Vec<Vec<u8>>>> {
 fn sub_roles(cx: &mut Cx, act: &str) -> Res<Option<Vec<Name>>> {
     let list = roles_of(cx, act)?;
     if act == "grantRole" && cx.db != "admin" && list.iter().flatten().any(|r| r.1 != cx.db) {
-        return err(49, format!("Roles on the '{}' database cannot be granted roles from other databases", cx.db));
+        return err(INVALID_ROLE_MODIFICATION, format!("Roles on the '{}' database cannot be granted roles from other databases", cx.db));
     }
     Ok(list)
 }
 /// A role must not end up inside itself.
 fn no_loop(cat: &Catalog, me: &Name, add: &[Name]) -> Res<()> {
     if add.contains(me) {
-        return err(49, format!("Cannot grant role {}@{} to itself.", me.0, me.1));
+        return err(INVALID_ROLE_MODIFICATION, format!("Cannot grant role {}@{} to itself.", me.0, me.1));
     }
     if rights::closure(cat, add).contains(me) {
-        return err(49, format!("Granting roles to {}@{} would introduce a cycle in the role graph", me.0, me.1));
+        return err(INVALID_ROLE_MODIFICATION, format!("Granting roles to {}@{} would introduce a cycle in the role graph", me.0, me.1));
     }
     Ok(())
 }
@@ -649,7 +649,7 @@ fn create_role(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 fn mine<'c>(cat: &'c mut Catalog, me: &Name) -> Res<&'c mut Role> {
     match cat.roles.iter_mut().find(|r| r.name == me.0 && r.db == me.1) {
         Some(r) => Ok(r),
-        None => err(31, format!("Role {}@{} not found", me.0, me.1)),
+        None => err(ROLE_NOT_FOUND, format!("Role {}@{} not found", me.0, me.1)),
     }
 }
 fn no_builtin(me: &Name) -> Res<()> {
@@ -865,7 +865,7 @@ fn merge(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if users.is_none() && roles.is_none() {
         return bad("Must provide at least one of \"tempUsersCollection\" and \"tempRolescollection\"");
     }
-    let odd = |what: &str, d: &[u8]| Err { code: 2, msg: format!("this is not a {what}: {}", opt_str(d, "_id").unwrap_or("?")), extra: vec![] };
+    let odd = |what: &str, d: &[u8]| Err { code: BAD_VALUE, msg: format!("this is not a {what}: {}", opt_str(d, "_id").unwrap_or("?")), extra: vec![] };
     let users = users.map(|v| v.iter().map(|d| User::parse(d).ok_or_else(|| odd("user", d))).collect::<Res<Vec<_>>>()).transpose()?;
     let roles = roles.map(|v| v.iter().map(|d| Role::parse(d).ok_or_else(|| odd("role", d))).collect::<Res<Vec<_>>>()).transpose()?;
     // nobody can hand out more this way than with createUser and createRole

@@ -1,11 +1,12 @@
 //! Operators that take arrays apart and put them together.
+use crate::types::show::general;
 use crate::language::acc::{self, show};
 use crate::language::acc_parse::few;
 use crate::types::bson::*;
 use crate::base::err::*;
-use crate::language::expr::{Ctx, Ex, Item, failed, general, parse};
+use crate::language::expr::{Ctx, Ex, Item, failed, parse};
 use crate::language::ops::{Call, List, Op, joined, list};
-use crate::language::query::key_str;
+use crate::types::bson::key_str;
 use crate::language::sets::Index;
 use crate::base::work;
 
@@ -218,7 +219,7 @@ fn range<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
     const MAX: usize = 100 << 20;
     let size = if f.slots { n * 9 + 33 } else { n * 16 + 40 };
     if size > MAX {
-        return err(146, format!("$range would use too much memory ({size} bytes) and cannot spill to disk. Memory limit: {MAX} bytes"));
+        return err(EXCEEDED_MEMORY_LIMIT, format!("$range would use too much memory ({size} bytes) and cannot spill to disk. Memory limit: {MAX} bytes"));
     }
     work::spend(n)?;
     let mut o = List::new(n * 8);

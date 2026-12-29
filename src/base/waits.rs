@@ -1,7 +1,7 @@
 //! What commands waited for, who held them up, and how long the server's own work takes. The clock is read only once
 //! something has to wait or such work begins, so a command that never waits costs next to nothing here.
 use crate::types::bson::*;
-use crate::engine::exec::now_ms;
+use crate::base::clock::now_ms;
 use crate::commands::server;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering::*};
@@ -362,7 +362,7 @@ static DID: [Mutex<Did>; WORKS.len()] = [const { Mutex::new(NEVER) }; WORKS.len(
 #[cfg(feature = "embed")]
 pub fn forked() {
     for d in &DID {
-        crate::embedded::embed::renew(d, NEVER);
+        crate::base::fork::renew(d, NEVER);
         d.lock().unwrap_or_else(|e| e.into_inner()).running = 0;
     }
 }

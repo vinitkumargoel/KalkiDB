@@ -1,22 +1,25 @@
 //! Commands around the data: collections, indexes, users and roles, statistics, the profiler and explain.
+use crate::base::events;
+use crate::base::events::Event;
+use crate::base::clock::now_ms;
 use crate::commands::auth::{self, Scram, X509};
 use crate::types::bson::*;
 use crate::commands::check;
 use crate::commands::cmd::{Cx, Kind, Need, OpInfo, Spec, Who, op_kind, open_cursor, shown};
 use crate::base::err::*;
-use crate::engine::exec::{find_any, check_live, now_ms};
+use crate::engine::exec::{find_any, check_live};
 use crate::storage::gate;
 use crate::{types::collation, base::compress};
-use crate::language::expr::json;
+use crate::types::show::json;
 use crate::storage::index::Def;
 use crate::storage::oplog;
 use crate::storage::options::{self, Check, Options, View, invalid};
 use crate::language::query;
 use crate::commands::rights::{self, On};
 use crate::commands::seen;
-use crate::commands::server::say;
+use crate::base::report::say;
 use crate::commands::state;
-use crate::commands::status::{self, Event};
+use crate::commands::status;
 use crate::storage::store::{Coll, Data, Db, Profile, id_key, is_id_key, put_roles};
 use crate::commands::users;
 use crate::base::waits;
@@ -129,7 +132,7 @@ fn greet(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let old = cx.name != "hello";
     let client = get(cx.body, b"client");
     if client.is_some() && cx.sess.met && !cx.waited() {
-        return err(186, "The client metadata document may only be sent in the first hello");
+        return err(CLIENT_METADATA_CANNOT_BE_MUTATED, "The client metadata document may only be sent in the first hello");
     }
     check::hello(cx.name, cx.body)?;
     // first: having to wait for it starts the command over
@@ -184,8 +187,8 @@ fn greet(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             o.end(d);
         }
     }
-    o.i32("maxBsonObjectSize", crate::storage::store::MAX_DOC as i32);
-    o.i32("maxMessageSizeBytes", crate::commands::cmd::MAX_MSG as i32);
+    o.i32("maxBsonObjectSize", crate::types::bson::MAX_DOC as i32);
+    o.i32("maxMessageSizeBytes", crate::types::bson::MAX_MSG as i32);
     o.i32("maxWriteBatchSize", crate::commands::cmd::MAX_WRITES as i32);
     o.date("localTime", now_ms());
     o.i32("logicalSessionTimeoutMinutes", SESSION_MINUTES);
@@ -194,7 +197,7 @@ fn greet(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.i32("maxWireVersion", 29);
     o.bool("readOnly", false);
     if let Some(u) = get(cx.body, b"saslSupportedMechs") {
-        status::note(Event::MechsAsked, 1);
+        events::note(Event::MechsAsked, 1);
         let name = match u.t {
             STR => u.as_str().unwrap_or("").to_string(),
             DOC if opt_str(u.v, "user").is_none() => return bad("UserName must contain a field named: user"),
@@ -279,7 +282,7 @@ fn sasl_start(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 fn sasl_continue(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let cat = cx.srv.db.catalog()?; // first: having to wait for it starts the command over
-    let Some(mut s) = cx.sess.scram.take() else { return err(17, "No SASL session state found") };
+    let Some(mut s) = cx.sess.scram.take() else { return err(PROTOCOL_ERROR, "No SASL session state found") };
     if s.who().1 != cx.db {
         return auth::auth_failed(); // it belongs to another database
     }
@@ -363,7 +366,7 @@ fn fsync(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     state::hold(true);
     cx.srv.db.log.sync();
     if n == 1 {
-        crate::commands::server::say('I', "COMMAND", "fsync: locked against writes");
+        crate::base::report::say('I', "COMMAND", "fsync: locked against writes");
     }
     o.str("info", "now locked against writes, use db.fsyncUnlock() to unlock");
     o.i64("lockCount", n as i64);
@@ -371,10 +374,10 @@ fn fsync(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 fn fsync_unlock(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let Some(n) = gate::open() else { return err(20, "fsyncUnlock called when not locked") };
+    let Some(n) = gate::open() else { return err(ILLEGAL_OPERATION, "fsyncUnlock called when not locked") };
     if n == 0 {
         state::hold(false);
-        crate::commands::server::say('I', "COMMAND", "fsync: unlocked");
+        crate::base::report::say('I', "COMMAND", "fsync: unlocked");
         cx.srv.ring();
     }
     o.str("info", "fsyncUnlock completed");
@@ -648,7 +651,7 @@ fn list_collections(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if let Some(n) = get(opt_doc(cx.body, "filter"), b"name") {
         let null = |e: &El| e.as_str().is_some_and(|s| s.contains('\0'));
         if null(&n) || n.t == DOC && iter(n.v).any(|e| e.key == b"$eq" && null(&e) || e.key == b"$in" && e.items().any(|x| null(&x))) {
-            return err(73, "namespaces cannot have embedded null characters");
+            return err(INVALID_NAMESPACE, "namespaces cannot have embedded null characters");
         }
     }
     let all = match named(&filter) {
@@ -735,7 +738,7 @@ fn list_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let batch = opt_int(opt_doc(cx.body, "cursor"), "batchSize", i64::MAX) as usize;
     let wrap = opt_bool(cx.body, "includeIndexBuildInfo", false);
     if wrap && opt_bool(cx.body, "includeBuildUUIDs", false) {
-        return err(72, "The includeBuildUUIDs flag and includeBuildIndexInfo flag cannot both be set to true");
+        return err(INVALID_OPTIONS, "The includeBuildUUIDs flag and includeBuildIndexInfo flag cannot both be set to true");
     }
     if let Some(name) = cx.arg.as_str().filter(|n| cx.db == "admin" && users::SYSTEM.contains(n)) {
         let mut v = vec![id_spec(None)];
@@ -1080,9 +1083,9 @@ fn set_quorum(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return err(NS_NOT_FOUND, format!("Collection '{ns}' was not found."));
     }
     if names.is_empty() {
-        return err(27, format!("Cannot set a new commit quorum on an index build in collection '{ns}' without providing any indexes."));
+        return err(INDEX_NOT_FOUND, format!("Cannot set a new commit quorum on an index build in collection '{ns}' without providing any indexes."));
     }
-    err(27, format!("Cannot find an index build on collection '{ns}' with the provided index names"))
+    err(INDEX_NOT_FOUND, format!("Cannot find an index build on collection '{ns}' with the provided index names"))
 }
 fn compact(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[("force", "b"), ("dryRun", "b"), ("freeSpaceTargetMB", "n")])?;
@@ -1118,7 +1121,7 @@ fn create(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             rest.end(d);
             let Some(c) = find_any(&cx.srv.db, &cx.run, &ns)?.filter(|c| !c.is_view() && cx.run.view.is_none() && Options::parse(&rest, &ns).is_ok()) else { return Err(e) };
             let have = json(&El { t: DOC, key: b"", v: &c.options().to_doc() });
-            return err(48, format!("namespace '{ns}' already exists, but with different options: {have}, requested: {{ validator: {} }}", json(&get(b, b"validator").unwrap())));
+            return err(NAMESPACE_EXISTS, format!("namespace '{ns}' already exists, but with different options: {have}, requested: {{ validator: {} }}", json(&get(b, b"validator").unwrap())));
         }
         r => r?,
     };
@@ -1128,18 +1131,18 @@ fn create(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let db = &cx.srv.db;
     if let Some(v) = &new.view {
         if v.on.starts_with("system.buckets.") {
-            return err(73, format!("Cannot create view '{ns}' on an internal system.buckets collection"));
+            return err(INVALID_NAMESPACE, format!("Cannot create view '{ns}' on an internal system.buckets collection"));
         }
         check_view(cx, &ns, v, new.rule)?;
     }
     let txn = cx.run.view.as_ref().and_then(|v| v.txn.clone());
     if let Some(c) = find_any(db, &cx.run, &ns)? {
         if txn.is_some() {
-            return err(48, format!("Collection {ns} already exists."));
+            return err(NAMESPACE_EXISTS, format!("Collection {ns} already exists."));
         }
         let have = c.options();
         let shown = |o: &Options| json(&El { t: DOC, key: b"", v: &o.to_doc() });
-        let exists = |how: String| err(48, format!("namespace '{ns}' already exists, but {how}"));
+        let exists = |how: String| err(NAMESPACE_EXISTS, format!("namespace '{ns}' already exists, but {how}"));
         return match (&have.view, &new.view) {
             (Some(_), None) => exists("is a view".into()),
             (None, Some(_)) => exists(format!("is a collection{}", if have.series.is_some() { " rather than a view" } else { "" })),
@@ -1155,7 +1158,7 @@ fn create(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     if let Some(t) = txn {
         if new.view.is_some() || new.series.is_some() {
-            return err(263, format!("Cannot create a {} in a multi-document transaction.", if new.view.is_some() { "view" } else { "time-series collection" }));
+            return err(OPERATION_NOT_SUPPORTED_IN_TRANSACTION, format!("Cannot create a {} in a multi-document transaction.", if new.view.is_some() { "view" } else { "time-series collection" }));
         }
         return t.make(db, &ns, new).map(|_| ());
     }
@@ -1191,17 +1194,17 @@ fn check_view(cx: &Cx, ns: &str, v: &View, rule: collation::Rule) -> Res<()> {
         for n in &on {
             let next = format!("{}.{n}", cx.db);
             if next != ns && cx.srv.db.any(&next)?.is_some_and(|c| c.is_view() && !collation::same(c.rule, rule)) {
-                return err(167, format!("View {ns} has conflicting collation with view {next}"));
+                return err(OPTION_NOT_SUPPORTED_ON_VIEW, format!("View {ns} has conflicting collation with view {next}"));
             }
         }
         for n in on {
             let next = format!("{}.{n}", cx.db);
             path.push(next.clone());
             if next == ns {
-                return err(5, format!("View cycle detected: {}", path.join(" => ")));
+                return err(GRAPH_CONTAINS_CYCLE, format!("View cycle detected: {}", path.join(" => ")));
             }
             if path.len() > most {
-                return err(165, "View depth limit exceeded; maximum depth is 20");
+                return err(VIEW_DEPTH_LIMIT_EXCEEDED, "View depth limit exceeded; maximum depth is 20");
             }
             if !seen.contains(&next)
                 && let Some(c) = cx.srv.db.any(&next)?.filter(|c| c.is_view())
@@ -1220,7 +1223,7 @@ fn check_view(cx: &Cx, ns: &str, v: &View, rule: collation::Rule) -> Res<()> {
     while above < 21 {
         let next: Vec<&(String, collation::Rule, Vec<String>)> = all.iter().filter(|r| r.0 != ns && r.2.iter().any(|on| level.contains(on))).collect();
         if let Some(r) = next.iter().find(|r| !collation::same(r.1, rule)) {
-            return err(167, format!("View {ns} has a collation that does not match the collation of view {}", r.0));
+            return err(OPTION_NOT_SUPPORTED_ON_VIEW, format!("View {ns} has a collation that does not match the collation of view {}", r.0));
         }
         if next.is_empty() {
             break;
@@ -1236,10 +1239,10 @@ fn drop_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(5255000, "can't drop live oplog while replicating");
     }
     if users::SYSTEM.contains(&cx.arg.as_str().unwrap()) && (cx.db == "admin" || cx.srv.db.coll(&ns)?.is_some()) {
-        return err(20, format!("cannot drop system collection {ns}"));
+        return err(ILLEGAL_OPERATION, format!("cannot drop system collection {ns}"));
     }
     if cx.arg.as_str() == Some("system.profile") && cx.srv.db.profiles.read().unwrap().get(cx.db).is_some_and(|p| p.level > 0) {
-        return err(20, "turn off profiling before dropping system.profile collection");
+        return err(ILLEGAL_OPERATION, "turn off profiling before dropping system.profile collection");
     }
     if let Some(n) = cx.srv.db.drop_coll(&ns)? {
         let own = cx.arg.as_str() == Some("system.profile"); // MongoDB gives this one no index
@@ -1256,7 +1259,7 @@ fn drop_database(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return err(5255100, "Have to pass 1 as 'drop' parameter");
     }
     if cx.db == "admin" {
-        return err(20, "Dropping the 'admin' database is prohibited.");
+        return err(ILLEGAL_OPERATION, "Dropping the 'admin' database is prohibited.");
     }
     cx.srv.db.drop_db(cx.db)?;
     cx.srv.db.profiles.write().unwrap().remove(cx.db);
@@ -1269,7 +1272,7 @@ fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return err(TYPE, format!("BSON field 'renameCollection.dropTarget' is the wrong type '{}', expected types '[bool, binData]'", type_name(e.t)));
     }
     if over.is_some_and(|e| e.t == BIN && (e.v[4] != 4 || e.v.len() != 21)) {
-        return err(207, "uuid must be a 16-byte binary field with UUID (4) subtype");
+        return err(INVALID_UUID, "uuid must be a 16-byte binary field with UUID (4) subtype");
     }
     let (from, to) = (cx.arg.as_str().unwrap_or(""), opt_str(cx.body, "to").unwrap_or(""));
     renamable(from, to)?;
@@ -1287,31 +1290,31 @@ fn renamable(from: &str, to: &str) -> Res<()> {
     for (what, n) in [("source", from), ("target", to)] {
         let (db, name) = n.split_once('.').unwrap_or((n, ""));
         if n.contains('\0') {
-            return err(73, "namespaces cannot have embedded null characters");
+            return err(INVALID_NAMESPACE, "namespaces cannot have embedded null characters");
         }
         if db.len() > 63 {
-            return err(73, format!("db name must be at most 63 characters, found: {}", db.len()));
+            return err(INVALID_NAMESPACE, format!("db name must be at most 63 characters, found: {}", db.len()));
         }
         if name.starts_with('.') {
-            return err(73, format!("Collection names cannot start with '.': {name}"));
+            return err(INVALID_NAMESPACE, format!("Collection names cannot start with '.': {name}"));
         }
         if !crate::storage::store::valid_db(db) || name.is_empty() {
-            return err(73, format!("Invalid {what} namespace: {}", if name.is_empty() { db } else { n }));
+            return err(INVALID_NAMESPACE, format!("Invalid {what} namespace: {}", if name.is_empty() { db } else { n }));
         }
     }
     let name = |n: &str| n.split_once('.').map_or(String::new(), |x| x.1.to_string());
     for own in ["system.js", "system.users"] {
         if name(from) == own || name(to) == own {
-            return err(20, format!("renaming {own} collection or renaming to {own} is not allowed"));
+            return err(ILLEGAL_OPERATION, format!("renaming {own} collection or renaming to {own} is not allowed"));
         }
     }
     let log = |n: &str| n.strip_prefix("local.oplog.").is_some_and(|r| !r.is_empty());
     if log(from) != log(to) {
-        return err(20, "If either the source or target of a rename is an oplog name, both must be");
+        return err(ILLEGAL_OPERATION, "If either the source or target of a rename is an oplog name, both must be");
     }
     for (what, n) in [("source", from), ("target", to)] {
         if matches!(&name(n)[..], "system.profile" | "system.views") {
-            return err(20, format!("error with {what} namespace: cannot write to {n}"));
+            return err(ILLEGAL_OPERATION, format!("error with {what} namespace: cannot write to {n}"));
         }
     }
     Ok(())
@@ -1356,7 +1359,7 @@ fn series_index(d: &Def, t: &options::Series, collated: bool) -> Res<()> {
         return invalid("Sparse indexes are not supported on time-series measurements");
     }
     if d.partial.is_some() && collated {
-        return err(85, "On a time-series collection, partialFilterExpression and collation arguments are incompatible");
+        return err(INDEX_OPTIONS_CONFLICT, "On a time-series collection, partialFilterExpression and collation arguments are incompatible");
     }
     let mut f = vec![];
     let on_meta = d.partial.as_ref().is_some_and(|(_, m)| crate::engine::plan::filter_fields(m, &mut f) && f.iter().all(|f| t.is_meta(f)));
@@ -1370,7 +1373,7 @@ fn series_index(d: &Def, t: &options::Series, collated: bool) -> Res<()> {
         if !t.is_meta(&String::from_utf8_lossy(e.key)) {
             let k = json(&El { t: DOC, key: b"", v: &d.key_doc });
             return err(
-                67,
+                CANNOT_CREATE_INDEX,
                 format!(
                     "BadValue: Invalid index spec for time-series collection: {k}. Indexes on {}: {}",
                     if e.key == t.time.as_bytes() { "the time field must be ascending or descending (numbers only)" } else { "measurement fields must be ascending or descending (numbers only), or '2dsphere'" },
@@ -1418,20 +1421,20 @@ fn compare(have: &Def, new: &Def) -> Res<bool> {
     if have.name == new.name {
         if !same {
             return err(
-                86,
+                INDEX_KEY_SPECS_CONFLICT,
                 format!("An existing index has the same name as the requested index. When index names are not specified, they are auto generated and can cause conflicts. Please refer to our documentation. {}", both()),
             );
         }
         if !opts {
-            return err(85, format!("An equivalent index already exists with the same name but different options. {}", both()));
+            return err(INDEX_OPTIONS_CONFLICT, format!("An equivalent index already exists with the same name but different options. {}", both()));
         }
         return Ok(true);
     }
     if same {
-        return err(85, if opts { format!("Index already exists with a different name: {}", have.name) } else { format!("An equivalent index already exists with a different name and options. {}", both()) });
+        return err(INDEX_OPTIONS_CONFLICT, if opts { format!("Index already exists with a different name: {}", have.name) } else { format!("An equivalent index already exists with a different name and options. {}", both()) });
     }
     if matches!((&have.kind, &new.kind), (crate::storage::spec::Kind::Text(_), crate::storage::spec::Kind::Text(_))) {
-        return err(67, format!("only one text index per collection allowed, found existing text index \"{}\"", have.name));
+        return err(CANNOT_CREATE_INDEX, format!("only one text index per collection allowed, found existing text index \"{}\"", have.name));
     }
     Ok(false)
 }
@@ -1458,12 +1461,12 @@ fn clashes(log: &crate::storage::log::Log, d: &Data, index: &str) -> Res<()> {
     let what = if size > MOST { "Too many conflicting documents were detected. Please resolve them and rerun collMod." } else { "Please resolve conflicting documents before running collMod again." };
     let mut extra = vec![];
     extra.raw(ARRAY, b"violations", &V::array(all).b);
-    Err(Err { code: 359, msg: format!("Cannot convert the index to unique. {what}"), extra })
+    Err(Err { code: CANNOT_CONVERT_INDEX_TO_UNIQUE, msg: format!("Cannot convert the index to unique. {what}"), extra })
 }
 /// Looks at the parts of a new index's specification that need no reading of its key.
 fn well_formed(s: &[u8], lax: bool) -> Res<()> {
     if let Some(e) = iter(s).find(|e| !lax && !INDEX_OPTIONS.contains(&&String::from_utf8_lossy(e.key)[..])) {
-        return err(197, format!("The field '{}' is not valid for an index specification. Specification: {}", String::from_utf8_lossy(e.key), json(&El { t: DOC, key: b"", v: s })));
+        return err(INVALID_INDEX_SPECIFICATION_OPTION, format!("The field '{}' is not valid for an index specification. Specification: {}", String::from_utf8_lossy(e.key), json(&El { t: DOC, key: b"", v: s })));
     }
     for e in iter(s) {
         match e.key {
@@ -1480,7 +1483,7 @@ fn well_formed(s: &[u8], lax: bool) -> Res<()> {
     there("key")?;
     if let Err(e) = there("name") {
         // what is wrong with the key comes first
-        return Def::parse(s).map_or_else(|k| Err(if k.code == 67 && !k.msg.ends_with("must all be adjacent") { k } else { e.clone() }), |_| Err(e.clone()));
+        return Def::parse(s).map_or_else(|k| Err(if k.code == CANNOT_CREATE_INDEX && !k.msg.ends_with("must all be adjacent") { k } else { e.clone() }), |_| Err(e.clone()));
     }
     if get(s, b"collation").is_some_and(|c| c.t == DOC && is_empty(c.v)) {
         return bad("The field 'collation' cannot be an empty object.");
@@ -1503,7 +1506,7 @@ fn unbuilt(c: Option<&Arc<Coll>>, e: Err) -> Err {
 fn late(c: Option<&Arc<Coll>>, s: &[u8]) -> Res<()> {
     let clash = |n: &Def| c.map_or(Ok(()), |c| c.read().ready().try_for_each(|i| compare(&i.def, n).map(|_| ())));
     let e = match Def::parse(s) {
-        Err(e) if e.code == 67 && e.msg.contains("TTL index 'expireAfterSeconds'") => {
+        Err(e) if e.code == CANNOT_CREATE_INDEX && e.msg.contains("TTL index 'expireAfterSeconds'") => {
             // it is compared as if it were the longest time
             let mut o = vec![];
             let d = o.begin();
@@ -1525,7 +1528,7 @@ fn late(c: Option<&Arc<Coll>>, s: &[u8]) -> Res<()> {
 /// Which of the new indexes must be built? Refuses those that clash with one there is, or with each other.
 fn fresh<'d>(c: Option<&Arc<Coll>>, new: &'d [Def]) -> Res<Vec<&'d Def>> {
     let text = |d: &Def| matches!(d.kind, crate::storage::spec::Kind::Text(_));
-    let one = |have: &Def, n: &Def| if text(have) && text(n) { err(67, format!("only one text index per collection allowed, found existing text index \"{}\"", have.name)) } else { Ok(()) };
+    let one = |have: &Def, n: &Def| if text(have) && text(n) { err(CANNOT_CREATE_INDEX, format!("only one text index per collection allowed, found existing text index \"{}\"", have.name)) } else { Ok(()) };
     let mut fresh: Vec<&Def> = vec![];
     for n in new.iter().filter(|n| c.is_some_and(|c| c.series) || !is_id_key(&n.key_doc)) {
         if let Some(c) = c {
@@ -1538,8 +1541,8 @@ fn fresh<'d>(c: Option<&Arc<Coll>>, new: &'d [Def]) -> Res<Vec<&'d Def>> {
         for f in &fresh {
             let same = match compare(f, n) {
                 Ok(false) => one(f, n),
-                Ok(true) if c.is_some_and(|c| c.read().bytes > 0) => err(96, "Cannot build two identical indexes. Try again without duplicate indexes."),
-                Ok(true) => err(68, format!("Identical index already exists: {}", f.name)),
+                Ok(true) if c.is_some_and(|c| c.read().bytes > 0) => err(OPERATION_FAILED, "Cannot build two identical indexes. Try again without duplicate indexes."),
+                Ok(true) => err(INDEX_ALREADY_EXISTS, format!("Identical index already exists: {}", f.name)),
                 Err(e) => Err(e),
             };
             same.map_err(|e| unbuilt(c, e))?;
@@ -1554,13 +1557,13 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let ns = cx.ns()?;
     if cx.arg.as_str() == Some("system.profile") {
-        return err(73, format!("cannot write to {ns}"));
+        return err(INVALID_NAMESPACE, format!("cannot write to {ns}"));
     }
     if cx.arg.as_str().unwrap().starts_with("system.") && !crate::storage::store::valid_ns(&ns) {
-        return err(73, format!("Invalid system namespace: {ns}"));
+        return err(INVALID_NAMESPACE, format!("Invalid system namespace: {ns}"));
     }
     let db = &cx.srv.db;
-    let given: Vec<&[u8]> = cx.docs("indexes").or_else(|e| if e.code == 16 { bad("Must specify at least one index to create") } else { Err(e) })?.0.collect();
+    let given: Vec<&[u8]> = cx.docs("indexes").or_else(|e| if e.code == INVALID_LENGTH { bad("Must specify at least one index to create") } else { Err(e) })?.0.collect();
     let lax = opt_bool(cx.body, "ignoreUnknownIndexOptions", false);
     let have = db.coll(&ns)?;
     if have.is_none() && opt_bool(cx.body, "_there", false) {
@@ -1587,14 +1590,14 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         crate::storage::spec::in_spec(s, well_formed(s, lax))?;
         if old(s) && get(s, b"collation").is_some() {
             let shown = json(&El { t: DOC, key: b"", v: s });
-            return crate::storage::spec::in_spec(s, err(67, format!("Invalid index specification {shown}; cannot create an index with the 'collation' option and v=1")));
+            return crate::storage::spec::in_spec(s, err(CANNOT_CREATE_INDEX, format!("Invalid index specification {shown}; cannot create an index with the 'collation' option and v=1")));
         }
         late(have.as_ref(), s)?;
         let d = match Def::parse(s) {
-            Err(e) if e.code == 2 && e.msg.starts_with("Field 'locale'") => {
+            Err(e) if e.code == BAD_VALUE && e.msg.starts_with("Field 'locale'") => {
                 return bad(format!("failed to add collation information to index spec for index creation: {} :: caused by :: {}", crate::storage::spec::with_version(s), e.msg));
             }
-            Err(e) if matches!(e.code, 14 | 67 | 2) && !e.msg.starts_with("TTL indexes are single-field") => return crate::storage::spec::in_spec(s, Err(e)),
+            Err(e) if matches!(e.code, TYPE | CANNOT_CREATE_INDEX | BAD_VALUE) && !e.msg.starts_with("TTL indexes are single-field") => return crate::storage::spec::in_spec(s, Err(e)),
             d => d?,
         };
         if let Some(e) = get(s, b"storageEngine").filter(|e| e.t == DOC) {
@@ -1603,7 +1606,7 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if let Some(t) = have.as_ref().and_then(|c| c.options().series.clone()) {
             series_index(&d, &t, get(given, b"collation").is_some())?;
             if matches!(&d.kind, crate::storage::spec::Kind::Geo(g) if matches!(**g, crate::storage::geokeys::Geo::Sphere(_))) && d.rule.is_some() && d.key.iter().any(|(p, _)| !t.is_meta(&p.s)) {
-                return crate::storage::spec::in_spec(s, err(67, "Index type '2dsphere_bucket' does not support collation"));
+                return crate::storage::spec::in_spec(s, err(CANNOT_CREATE_INDEX, "Index type '2dsphere_bucket' does not support collation"));
             }
         }
         crate::storage::spec::check(s, &d)?;
@@ -1642,7 +1645,7 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         && !specs.iter().all(known)
         && (!t.made.lock().unwrap().contains_key(&ns) || t.over(c.id).is_some_and(|o| !o.docs.is_empty()))
     {
-        return err(263, format!("Cannot create new indexes on {} collection {ns} in a multi-document transaction.", if t.made.lock().unwrap().contains_key(&ns) { "non-empty" } else { "existing" }));
+        return err(OPERATION_NOT_SUPPORTED_IN_TRANSACTION, format!("Cannot create new indexes on {} collection {ns} in a multi-document transaction.", if t.made.lock().unwrap().contains_key(&ns) { "non-empty" } else { "existing" }));
     }
     // when all are there already there is nothing to wait for
     if txn.is_none() && !specs.iter().all(known) {
@@ -1660,15 +1663,15 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 continue;
             }
             if new.name == "_id_" {
-                return err(86, "The index name '_id_' is reserved for the _id index");
+                return err(INDEX_KEY_SPECS_CONFLICT, "The index name '_id_' is reserved for the _id index");
             }
             // stored later with the catalog, so it must survive being written and read
             if too_deep(&new.to_doc()) {
-                return err(15, "the index specification is nested too deeply");
+                return err(OVERFLOW, "the index specification is nested too deeply");
             }
             let name = new.name.clone();
             if c.read().ready().count() + own >= 64 && !c.read().ready().map(|i| compare(&i.def, &new)).collect::<Res<Vec<bool>>>()?.contains(&true) {
-                return err(67, format!("add index fails, too many indexes for {ns} key:{}", json(&El { t: DOC, key: b"", v: &new.key_doc })));
+                return err(CANNOT_CREATE_INDEX, format!("add index fails, too many indexes for {ns} key:{}", json(&El { t: DOC, key: b"", v: &new.key_doc })));
             }
             if c.build_index(&db.log, new, compare, &mut || cx.run.tick(0))? {
                 mine.push(name);
@@ -1751,12 +1754,12 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     return err(5979800, "It is illegal to drop the clusteredIndex");
                 }
                 if e.as_str() == Some("_id_") || !c.series && e.t == DOC && e.same(&El { t: DOC, key: b"", v: &id_key() }) {
-                    return err(72, "cannot drop _id index");
+                    return err(INVALID_OPTIONS, "cannot drop _id index");
                 }
                 let same: Vec<&Def> = d.ready().map(|i| &i.def).filter(|i| if e.t == DOC { e.same(&El { t: DOC, key: b"", v: &i.key_doc }) } else { e.as_str() == Some(&i.name) }).collect();
                 if same.len() > 1 {
                     let list: Vec<String> = same.iter().take(2).map(|i| json(&El { t: DOC, key: b"", v: &i.to_doc() })).collect();
-                    return err(181, format!("{} indexes found for key: {}, identify by name instead. Conflicting indexes: {}", same.len(), json(&e), list.join(", ")));
+                    return err(AMBIGUOUS_INDEX_KEY_PATTERN, format!("{} indexes found for key: {}, identify by name instead. Conflicting indexes: {}", same.len(), json(&e), list.join(", ")));
                 }
                 gone.extend(same.iter().map(|i| i.name.clone()));
             }
@@ -1797,7 +1800,7 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 /// What a collection's options were, as the oplog has it.
 fn old_options(c: &Coll) -> Vec<u8> {
-    oplog::doc(|o| {
+    doc(|o| {
         let d = o.begin_el(DOC, b"collectionOptions_old");
         oplog::uuid(o, "uuid", &c.uuid);
         c.options().put(o);
@@ -1825,12 +1828,12 @@ fn limits(cx: &Cx, c: &Coll) -> Res<Option<Limits>> {
     if c.series {
         return Ok(None); // MongoDB takes it and does nothing with it
     }
-    let Some((s, m)) = c.capped else { return err(72, "Collection must be capped.") };
+    let Some((s, m)) = c.capped else { return err(INVALID_OPTIONS, "Collection must be capped.") };
     Ok(Some(Limits { size, max, new: (size.unwrap_or(s), max.map_or(m, |m| if m <= 0 { i32::MAX as i64 } else { m })) }))
 }
 fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if cx.srv.auth && get(cx.body, b"viewOn").is_some() != get(cx.body, b"pipeline").is_some() {
-        return err(72, "Must specify both 'viewOn' and 'pipeline' when modifying a view and auth is enabled");
+        return err(INVALID_OPTIONS, "Must specify both 'viewOn' and 'pipeline' when modifying a view and auth is enabled");
     }
     users::may_show(cx, cx.arg.as_str().unwrap_or(""))?;
     let (ns, b) = (cx.ns()?, cx.body);
@@ -1840,7 +1843,7 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     if ns == "local.oplog.rs" && c.is_none() && cx.srv.db.log.replicated() {
         if ["cappedSize", "cappedMax"].iter().any(|k| get(b, k.as_bytes()).is_some_and(|e| e.is_num())) {
-            return err(72, "Cannot resize the oplog using this command. Use the 'replSetResizeOplog' command instead.");
+            return err(INVALID_OPTIONS, "Cannot resize the oplog using this command. Use the 'replSetResizeOplog' command instead.");
         }
         return Ok(()); // its options are not kept
     }
@@ -1866,14 +1869,14 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if dry {
         let index = opt_doc(b, "index");
         if is_empty(index) {
-            return err(72, "dry run mode requires an valid index modification.");
+            return err(INVALID_OPTIONS, "dry run mode requires an valid index modification.");
         }
         if !opt_bool(index, "unique", false) {
-            return err(72, "dry run mode requires an index modification with unique: true.");
+            return err(INVALID_OPTIONS, "dry run mode requires an index modification with unique: true.");
         }
         let one = |d: &[u8], known: &[&[u8]]| iter(d).skip(1).all(|e| known.contains(&e.key) || crate::commands::cmd::generic(e.key) || e.t == NULL);
         if !one(b, &[b"index", b"dryRun"]) || iter(index).any(|e| !matches!(e.key, b"name" | b"keyPattern" | b"unique") && e.t != NULL) {
-            return err(72, "unique: true cannot be combined with any other modification in dry run mode.");
+            return err(INVALID_OPTIONS, "unique: true cannot be combined with any other modification in dry run mode.");
         }
     }
     const OPTIONS: [&str; 8] = ["validator", "validationLevel", "validationAction", "changeStreamPreAndPostImages", "timeseries", "expireAfterSeconds", "viewOn", "pipeline"];
@@ -1978,7 +1981,7 @@ fn changed(cx: &mut Cx, ns: &str, c: &Coll) -> Res<Options> {
         if let Some(e) = opt("viewOn") {
             v.on = options::view_on(C, &e)?;
             if v.on.starts_with("system.buckets.") {
-                return err(73, format!("Cannot modify view '{ns}' to point to an internal system.buckets collection"));
+                return err(INVALID_NAMESPACE, format!("Cannot modify view '{ns}' to point to an internal system.buckets collection"));
             }
         }
         v.pipeline = opt("pipeline").map_or(Ok(EMPTY.to_vec()), |e| options::pipeline(C, &e, &ns))?;
@@ -2005,55 +2008,55 @@ fn index_change(cx: &mut Cx, c: &Coll, i: &El) -> Res<Option<(String, Vec<u8>)>>
     check_live(c)?;
     let part = |k: &str| get(i.v, k.as_bytes()).filter(|e| e.t != NULL);
     if c.series && part("expireAfterSeconds").is_some() {
-        return err(72, "TTL indexes are not supported for time-series collections. Please refer to the documentation and use the top-level 'expireAfterSeconds' option instead");
+        return err(INVALID_OPTIONS, "TTL indexes are not supported for time-series collections. Please refer to the documentation and use the top-level 'expireAfterSeconds' option instead");
     }
     let by = match (part("name"), part("keyPattern")) {
         (Some(n), None) => n,
         (None, Some(k)) => k,
-        (Some(_), _) => return err(72, "Cannot specify both key pattern and name."),
-        _ => return err(72, "Must specify either index name or key pattern."),
+        (Some(_), _) => return err(INVALID_OPTIONS, "Cannot specify both key pattern and name."),
+        _ => return err(INVALID_OPTIONS, "Must specify either index name or key pattern."),
     };
     let changes = ["expireAfterSeconds", "hidden", "unique", "prepareUnique", "forceNonUnique"];
     if !changes.iter().any(|k| part(k).is_some()) {
-        return err(72, "no expireAfterSeconds, hidden, unique, or prepareUnique field");
+        return err(INVALID_OPTIONS, "no expireAfterSeconds, hidden, unique, or prepareUnique field");
     }
     if by.as_str() == Some("_id_") || !c.series && by.t == DOC && is_id_key(by.v) {
         if c.options().clustered.is_some() {
             if part("hidden").is_some() {
                 return err(6011800, "The 'hidden' option is not supported for a clusteredIndex");
             }
-            return err(27, format!("cannot find index {} for ns {}", if by.t == DOC { json(&by) } else { "_id_".into() }, c.ns));
+            return err(INDEX_NOT_FOUND, format!("cannot find index {} for ns {}", if by.t == DOC { json(&by) } else { "_id_".into() }, c.ns));
         }
         if part("expireAfterSeconds").is_some() {
-            return err(72, "the _id field does not support TTL indexes");
+            return err(INVALID_OPTIONS, "the _id field does not support TTL indexes");
         }
         return if part("hidden").is_some() { bad("can't hide _id index") } else { Ok(None) };
     }
     let alike: Vec<String> = d.idx.iter().filter(|x| by.t == DOC && x.def.keyed(by.v)).map(|x| json(&El { t: DOC, key: b"", v: &x.def.to_doc() })).collect();
     if alike.len() > 1 {
-        return err(181, format!("index keyPattern {} matches {} indexes, must use index name. Conflicting indexes:{}", json(&by), alike.len(), alike.join(", ")));
+        return err(AMBIGUOUS_INDEX_KEY_PATTERN, format!("index keyPattern {} matches {} indexes, must use index name. Conflicting indexes:{}", json(&by), alike.len(), alike.join(", ")));
     }
     let Some(n) = find_index(&d, &by) else {
-        return err(27, format!("cannot find index {} for ns {}", if by.t == DOC { json(&by) } else { by.as_str().unwrap_or("").into() }, c.ns));
+        return err(INDEX_NOT_FOUND, format!("cannot find index {} for ns {}", if by.t == DOC { json(&by) } else { by.as_str().unwrap_or("").into() }, c.ns));
     };
     let ix = d.idx.iter().find(|i| i.def.name == n).unwrap();
     // everything that can be refused comes before the first change
     if c.series && part("prepareUnique").is_some() {
-        return err(72, "cannot set 'prepareUnique' for indexes of a time-series collection.");
+        return err(INVALID_OPTIONS, "cannot set 'prepareUnique' for indexes of a time-series collection.");
     }
     if let (crate::storage::spec::Kind::Wild(_), Some(k)) = (&ix.def.kind, ["unique", "expireAfterSeconds"].iter().find(|k| part(k).is_some())) {
-        return err(67, format!("Index type 'wildcard' does not support the '{k}' option"));
+        return err(CANNOT_CREATE_INDEX, format!("Index type 'wildcard' does not support the '{k}' option"));
     }
     let ttl = part("expireAfterSeconds").map(|t| t.whole());
     if ttl.is_some_and(|t| t < 0) {
-        return err(72, "TTL index 'expireAfterSeconds' option cannot be less than 0");
+        return err(INVALID_OPTIONS, "TTL index 'expireAfterSeconds' option cannot be less than 0");
     }
     if part("prepareUnique").is_some_and(|p| p.truthy() && !ix.def.prepare) && ["expireAfterSeconds", "hidden", "unique"].iter().any(|k| part(k).is_some()) && !part("unique").is_some_and(|u| u.truthy()) {
-        return err(72, "prepareUnique cannot be combined with any other modification.");
+        return err(INVALID_OPTIONS, "prepareUnique cannot be combined with any other modification.");
     }
     if part("forceNonUnique").is_some() {
         if part("unique").is_some() {
-            return err(72, "collMod does not support 'unique' and 'forceNonUnique' options at the same time");
+            return err(INVALID_OPTIONS, "collMod does not support 'unique' and 'forceNonUnique' options at the same time");
         }
         if !part("forceNonUnique").unwrap().truthy() {
             return bad("'forceNonUnique: false' is not supported");
@@ -2064,16 +2067,16 @@ fn index_change(cx: &mut Cx, c: &Coll, i: &El) -> Res<Option<(String, Vec<u8>)>>
             return bad("Cannot make index non-unique");
         }
         if !ix.def.unique && !ix.def.prepare {
-            return err(72, "Cannot make index unique with 'prepareUnique=false'. Run collMod to set it first.");
+            return err(INVALID_OPTIONS, "Cannot make index unique with 'prepareUnique=false'. Run collMod to set it first.");
         }
         if !ix.def.unique {
             clashes(&cx.srv.db.log, &d, &n)?;
         }
     }
     if ttl.is_some() && ix.def.key.len() > 1 {
-        return err(72, "TTL indexes are single-field indexes, compound indexes do not support TTL");
+        return err(INVALID_OPTIONS, "TTL indexes are single-field indexes, compound indexes do not support TTL");
     }
-    let did = oplog::doc(|o| {
+    let did = doc(|o| {
         if let Some(t) = ttl {
             ix.def.ttl.inspect(|old| o.i64("expireAfterSeconds_old", *old));
             o.i64("expireAfterSeconds_new", t.min(i32::MAX as i64));
@@ -2102,7 +2105,7 @@ fn change_index(cx: &Cx, c: &Coll, name: &str, did: &[u8]) -> Res<()> {
     let was;
     {
         check_live(c)?;
-        let Some(ix) = d.idx.iter_mut().find(|i| i.def.name == name) else { return err(27, format!("cannot find index {name} for ns {}", c.ns)) };
+        let Some(ix) = d.idx.iter_mut().find(|i| i.def.name == name) else { return err(INDEX_NOT_FOUND, format!("cannot find index {name} for ns {}", c.ns)) };
         was = (ix.def.ttl, ix.def.hidden, ix.def.prepare, ix.def.unique);
         for e in iter(did) {
             match e.key {

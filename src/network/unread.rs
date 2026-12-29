@@ -100,7 +100,7 @@ impl Unread {
             CLOSED.store(true, Relaxed);
             let from = k.from.map_or("a client that has left".into(), |a| a.to_string());
             let (mb, secs) = (k.bytes as f64 / 1048576.0, now.saturating_duration_since(k.since).as_secs_f64());
-            crate::commands::server::say('W', "NETWORK", &format!("closed the connection from {from}, the slowest reader: {mb:.1} MB of replies waited for it for {secs:.1} s, and those of all clients passed {} MB (--replyMemory)", most >> 20));
+            crate::base::report::say('W', "NETWORK", &format!("closed the connection from {from}, the slowest reader: {mb:.1} MB of replies waited for it for {secs:.1} s, and those of all clients passed {} MB (--replyMemory)", most >> 20));
         }
     }
     /// All has been sent, or never will be.

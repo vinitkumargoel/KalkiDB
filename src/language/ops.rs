@@ -2,7 +2,7 @@
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::language::expr::{Ctx, Ex, parse};
-use crate::language::query::key_str;
+use crate::types::bson::key_str;
 use crate::language::slots;
 use crate::base::work;
 use std::any::Any;

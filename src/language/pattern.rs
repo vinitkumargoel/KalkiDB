@@ -360,7 +360,7 @@ fn read_secret(op: &'static Op, e: &El, what: &'static str) -> Res<Ex> {
     }
     let mut args = [None, None];
     for x in e.items() {
-        let k = crate::language::query::key_str(x.key)?;
+        let k = crate::types::bson::key_str(x.key)?;
         if k == "input" {
             if x.t != STR {
                 return err(TYPE, format!("BSON field '{name}.input' is the wrong type '{}', expected type 'string'", type_name(x.t)));
@@ -369,10 +369,10 @@ fn read_secret(op: &'static Op, e: &El, what: &'static str) -> Res<Ex> {
         } else if k == what {
             args[1] = Some(x);
         } else {
-            return err(40415, format!("BSON field '{name}.{k}' is an unknown field."));
+            return err(IDL_UNKNOWN_FIELD, format!("BSON field '{name}.{k}' is an unknown field."));
         }
     }
-    let need = |i: usize, k: &str| args[i].map_or_else(|| err(40414, format!("BSON field '{name}.{k}' is missing but a required field")), Ok);
+    let need = |i: usize, k: &str| args[i].map_or_else(|| err(IDL_FAILED_TO_PARSE, format!("BSON field '{name}.{k}' is missing but a required field")), Ok);
     let (input, value) = (need(0, "input")?, need(1, what)?);
     let field = input.as_str().unwrap_or("").trim_start_matches('$');
     let input = expr::parse(&input)?;

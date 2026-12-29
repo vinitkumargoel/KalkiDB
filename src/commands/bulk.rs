@@ -1,12 +1,13 @@
 //! bulkWrite: inserts, updates and deletes over several collections in one command.
+use crate::base::events;
+use crate::base::events::Event;
 use crate::types::bson::*;
 use crate::commands::cmd::{self, Cx, Kind, Names};
 use crate::base::err::*;
-use crate::engine::exec::MOVED;
 use crate::commands::rights::On;
 use crate::sharding::router;
 use crate::commands::shape;
-use crate::commands::status::{self, Event};
+use crate::commands::status;
 use crate::storage::store::{USED, valid_db};
 use crate::language::update::Update;
 use crate::base::work;
@@ -48,7 +49,7 @@ fn names<'a>(cx: &Cx<'a>) -> Res<Vec<&'a str>> {
                 b"collectionUUID" if e.is_nullish() => {}
                 b"collectionUUID" if e.t != BIN => return err(TYPE, format!("BSON field 'bulkWrite.nsInfo.collectionUUID' is the wrong type '{}', expected type 'binData'", type_name(e.t))),
                 b"collectionUUID" => crate::commands::session::check_uuid(&e, "bulkWrite.nsInfo.collectionUUID")?,
-                b"encryptionInformation" | b"shardVersion" | b"databaseVersion" => return err(238, format!("bulkWrite.nsInfo.{} is not supported", String::from_utf8_lossy(e.key))),
+                b"encryptionInformation" | b"shardVersion" | b"databaseVersion" => return err(NOT_IMPLEMENTED, format!("bulkWrite.nsInfo.{} is not supported", String::from_utf8_lossy(e.key))),
                 k => return crate::base::err::unknown_field(&format!("bulkWrite.nsInfo.{}", String::from_utf8_lossy(k))),
             }
         }
@@ -60,13 +61,13 @@ fn names<'a>(cx: &Cx<'a>) -> Res<Vec<&'a str>> {
 fn check_name(ns: &str) -> Res<()> {
     let (db, coll) = ns.split_once('.').unwrap_or((ns, ""));
     if coll.is_empty() || !valid_db(db) || coll.contains('\0') {
-        return err(73, format!("Invalid namespace specified for bulkWrite: '{}'", ns.strip_suffix('.').unwrap_or(ns)));
+        return err(INVALID_NAMESPACE, format!("Invalid namespace specified for bulkWrite: '{}'", ns.strip_suffix('.').unwrap_or(ns)));
     }
     if coll.contains('$') || coll.starts_with('.') {
-        return err(73, format!("Invalid collection name: {coll}"));
+        return err(INVALID_NAMESPACE, format!("Invalid collection name: {coll}"));
     }
     if db == "admin" && coll.starts_with("system.") {
-        return err(73, format!("Invalid system namespace: {ns}"));
+        return err(INVALID_NAMESPACE, format!("Invalid system namespace: {ns}"));
     }
     Ok(())
 }
@@ -119,7 +120,7 @@ impl Results {
                 return Err(e);
             }
             if e.code == DUP {
-                status::note(Event::Duplicate, 1);
+                events::note(Event::Duplicate, 1);
             }
             self.failed += 1;
         }
@@ -140,11 +141,11 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let names = names(cx)?;
     if let Some(i) = ops.iter().position(|x| x.1 >= names.len()) {
         let s = cx.docs("ops")?.0.nth(i).unwrap();
-        return bad(format!("BulkWrite ops entry {} has an invalid nsInfo index.", crate::language::expr::json(&El { t: DOC, key: b"", v: s })));
+        return bad(format!("BulkWrite ops entry {} has an invalid nsInfo index.", crate::types::show::json(&El { t: DOC, key: b"", v: s })));
     }
     names.iter().try_for_each(|n| check_name(n))?;
     if names.contains(&"local.oplog.rs") && cx.srv.db.log.replicated() {
-        return err(73, "cannot write to local.oplog.rs");
+        return err(INVALID_NAMESPACE, "cannot write to local.oplog.rs");
     }
     cx.check_stmts(many)?;
     rights(cx, &ops, &names)?;
@@ -263,7 +264,7 @@ fn route(cx: &mut Cx, ns: &str, ops: &[Op], from: usize, all: &mut Results) -> R
         if cx.ordered() {
             done = i + 1 - from;
         }
-        if each && e.code == 72 {
+        if each && e.code == INVALID_OPTIONS {
             all.alone = true;
             route(cx, ns, &ops[i - from..][..1], i, all)?;
         } else {
@@ -301,7 +302,7 @@ fn spread(cx: &mut Cx, ns: &str, from: usize, ops: &[Op], ordered: bool, all: &m
 }
 /// An update or delete as the profiler shows it: MongoDB writes it anew, with what was not said.
 fn told(s: &[u8]) -> Vec<u8> {
-    crate::storage::oplog::doc(|o| {
+    crate::types::bson::doc(|o| {
         let some = |o: &mut Vec<u8>, names: &[&str]| names.iter().filter_map(|n| get(s, n.as_bytes())).for_each(|e| o.el(&e));
         some(o, &["update", "delete", "filter"]);
         o.bool("multi", opt_bool(s, "multi", false));
@@ -380,13 +381,13 @@ fn rights(cx: &mut Cx, ops: &[Op], names: &[&str]) -> Res<()> {
 pub fn to_explain(b: &[u8]) -> Res<(String, Vec<u8>)> {
     let list = |k: &str| get(b, k.as_bytes()).filter(|e| e.t == ARRAY).map(|e| iter(e.v).filter(|x| x.t == DOC).map(|x| x.v).collect::<Vec<_>>()).unwrap_or_default();
     let ops = list("ops");
-    let [one] = ops[..] else { return err(16, "explained bulkWrite ops must be of size 1") };
+    let [one] = ops[..] else { return err(INVALID_LENGTH, "explained bulkWrite ops must be of size 1") };
     let Op(does, at, s) = read(one)?;
     let Some(ns) = list("nsInfo").get(at).and_then(|s| opt_str(s, "ns")) else { return bad("BulkWrite ops entry has an invalid nsInfo index.") };
     check_name(ns)?;
     let (db, coll) = ns.split_once('.').unwrap();
     let (name, list) = match does {
-        Does::Insert => return err(20, "Cannot explain insert cmd for bulkWrite"),
+        Does::Insert => return err(ILLEGAL_OPERATION, "Cannot explain insert cmd for bulkWrite"),
         Does::Update => ("update", "updates"),
         Does::Delete => ("delete", "deletes"),
     };

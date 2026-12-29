@@ -1,7 +1,7 @@
 //! distinct answered by an index: of all the keys that begin with the same value only the first is looked at.
 use crate::types::bson::*;
 use crate::base::err::*;
-use crate::engine::exec::{KILLED, Run};
+use crate::engine::exec::Run;
 use crate::storage::index::Index;
 use crate::engine::plan::{self, Access, Plan, Range};
 use crate::language::query::M;
@@ -104,7 +104,7 @@ impl Leap {
         Ok(())
     }
     fn some(&self, db: &Db, d: &Data, m: &M, run: &mut Run, (r, at): (&mut usize, &mut Vec<u8>), f: &mut dyn FnMut(&El) -> Res<bool>) -> Res<bool> {
-        let Some(i) = d.ready().find(|i| i.born == self.born) else { return err(KILLED, format!("query plan killed :: index '{}' dropped", self.name)) };
+        let Some(i) = d.ready().find(|i| i.born == self.born) else { return err(QUERY_PLAN_KILLED, format!("query plan killed :: index '{}' dropped", self.name)) };
         let t = &i.tree;
         let (mut key, mut next, mut val) = (vec![], vec![], vec![]);
         let mut p = t.seek(at);
@@ -132,7 +132,7 @@ impl Leap {
                 })
             };
             let met = self.exact || m.matches(fetch());
-            let same = if met { Some(self.read(i, &key[..rid], &mut val, &mut fetch).map_or_else(|| err(KILLED, "query plan killed :: a key that its document does not have"), Ok)?) } else { None };
+            let same = if met { Some(self.read(i, &key[..rid], &mut val, &mut fetch).map_or_else(|| err(QUERY_PLAN_KILLED, "query plan killed :: a key that its document does not have"), Ok)?) } else { None };
             run.docs += docs;
             if same.is_some() {
                 let e = El { t: val[0], key: b"", v: &val[2..] };

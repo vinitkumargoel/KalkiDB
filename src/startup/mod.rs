@@ -2,17 +2,19 @@
 mod options;
 mod signals;
 
+use crate::types::show;
+use crate::base::cluster_part;
+use crate::base::cluster_part::Part;
 use crate::backups::{archive, restore};
 use crate::base::stop::{on_quit, quit};
 use crate::base::{sys, work};
-use crate::commands::server::say;
+use crate::base::report::say;
 use crate::commands::{cmd::Server, diary, params, recent, state};
 use crate::doors::{changes, http, mcp, web};
-use crate::language::expr;
 use crate::network::{net, tls::Tls, unread};
 use crate::pipeline::out;
 use crate::replication::repl::Repl;
-use crate::sharding::mesh::{self, Part};
+use crate::sharding::mesh;
 use crate::storage::{cols, log, store, store::Db};
 use crate::terminal::{cli, shell};
 use crate::types::bson::{DOC, El};
@@ -84,10 +86,10 @@ fn serve() {
     }
     sys::set_up_memory();
     let files = signals::handlers();
-    mesh::be(o.part);
+    cluster_part::be(o.part);
     let shown = o.shown();
     say('I', "CONTROL", &format!("starting: process {}, data in {}, {} threads, {} MB of memory", std::process::id(), o.dir, o.threads, work::machine() >> 20));
-    say('I', "CONTROL", &format!("options: {}", expr::json(&El { t: DOC, key: b"", v: &shown })));
+    say('I', "CONTROL", &format!("options: {}", show::json(&El { t: DOC, key: b"", v: &shown })));
     let there = holds_data(&o.dir);
     start_logs(&o, &shown);
     let tls = Tls::new(std::mem::take(&mut o.tls)).unwrap_or_else(|e| quit(e));

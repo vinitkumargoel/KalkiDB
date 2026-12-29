@@ -1,35 +1,23 @@
 //! The servers of a sharded cluster as each of them sees the others: replica sets, which member of one is primary, and
 //! connections that are kept for the next command.
+use crate::base::cluster_part::part;
+use crate::base::cluster_part::be;
+use crate::base::cluster_part::Part;
 use crate::types::bson::*;
 use crate::commands::cmd::Server;
 use crate::base::err::*;
-use crate::storage::oplog::doc;
-use crate::network::peer::{Peer, UNREACHABLE};
+use crate::types::bson::doc;
+use crate::network::peer::Peer;
 use crate::sharding::route::Route;
 use crate::base::sys::{self, Event, Events};
 use crate::base::work;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{Read, Write as _};
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
-/// What this process is in its cluster.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Part {
-    None,
-    Router,
-    Shard,
-    Config,
-}
-static PART: AtomicU8 = AtomicU8::new(0);
-pub fn part() -> Part {
-    [Part::None, Part::Router, Part::Shard, Part::Config][PART.load(Relaxed) as usize]
-}
-pub fn be(p: Part) {
-    PART.store(p as u8, Relaxed);
-}
 
 static SRV: OnceLock<Arc<Server>> = OnceLock::new();
 /// This server, for those who are not given it. Only a server of a sharded cluster is known here.
@@ -144,11 +132,11 @@ struct Ill {
 }
 /// Did the connection fail, so that nobody knows what became of the command?
 pub fn lost(code: i32) -> bool {
-    matches!(code, UNREACHABLE | 7 | 89 | 9001)
+    matches!(code, HOST_UNREACHABLE | HOST_NOT_FOUND | NETWORK_TIMEOUT | SOCKET_EXCEPTION)
 }
 /// Is it that the member asked is not, or no longer, primary?
 pub fn deposed(code: i32) -> bool {
-    matches!(code, NOT_PRIMARY | 13435 | 13436 | 11602 | 189 | 91 | 11600)
+    matches!(code, NOT_PRIMARY | NOT_PRIMARY_NO_SECONDARY_OK | NOT_READY | INTERRUPTED_DUE_TO_REPL_STATE_CHANGE | STEPPED_DOWN | SHUTDOWN_IN_PROGRESS | INTERRUPTED_AT_SHUTDOWN)
 }
 /// An answer that says it failed, as an error with all it says.
 pub fn failure(d: &[u8]) -> Option<Err> {
@@ -426,7 +414,7 @@ impl Set {
         let mut seen = vec![];
         let mut todo = self.hosts();
         let mut asked: Vec<String> = vec![];
-        let mut last = Err { code: 133, msg: String::new(), extra: vec![] };
+        let mut last = Err { code: FAILED_TO_SATISFY_READ_PREFERENCE, msg: String::new(), extra: vec![] };
         while let Some(h) = (!todo.is_empty()).then(|| todo.remove(0)) {
             if asked.contains(&h) {
                 continue;
@@ -435,7 +423,7 @@ impl Set {
             match self.hello(&h, most) {
                 Ok(d) => {
                     if opt_str(&d, "setName").is_some_and(|n| n != self.name) {
-                        last = Err { code: 133, msg: format!("{h} belongs to the replica set {}", opt_str(&d, "setName").unwrap()), extra: vec![] };
+                        last = Err { code: FAILED_TO_SATISFY_READ_PREFERENCE, msg: format!("{h} belongs to the replica set {}", opt_str(&d, "setName").unwrap()), extra: vec![] };
                         continue;
                     }
                     let members = members(&d);
@@ -460,8 +448,8 @@ impl Set {
         if seen.is_empty() { Err(last) } else { Ok(seen) }
     }
     fn nobody<T>(&self, how: Prefer, tags: &[u8]) -> Res<T> {
-        let tags = if tags.is_empty() { String::new() } else { format!(", tags: {}", crate::language::expr::json(&V::new(ARRAY, tags).el())) };
-        err(133, format!("Could not find host matching read preference {{ mode: \"{}\"{tags} }} for set {}", how.name(), self.name))
+        let tags = if tags.is_empty() { String::new() } else { format!(", tags: {}", crate::types::show::json(&V::new(ARRAY, tags).el())) };
+        err(FAILED_TO_SATISFY_READ_PREFERENCE, format!("Could not find host matching read preference {{ mode: \"{}\"{tags} }} for set {}", how.name(), self.name))
     }
     pub fn primary(&self, until: Instant) -> Res<String> {
         loop {
@@ -750,7 +738,7 @@ impl Mesh {
         Mesh { part, config: RwLock::new(config.map(Arc::new)), sets: RwLock::default(), routes: RwLock::default(), shard: Default::default(), txns: Default::default() }
     }
     pub fn config(&self) -> Res<Arc<Set>> {
-        self.config.read().unwrap().clone().map_or_else(|| err(94, "this server has not been added to a sharded cluster yet"), Ok)
+        self.config.read().unwrap().clone().map_or_else(|| err(NOT_YET_INITIALIZED, "this server has not been added to a sharded cluster yet"), Ok)
     }
     pub fn set_config(&self, at: &str) -> Res<()> {
         let mut c = self.config.write().unwrap();
@@ -787,7 +775,7 @@ impl Mesh {
         if id == "config" {
             return self.config();
         }
-        self.sets.read().unwrap().get(id).cloned().map_or_else(|| err(70, format!("Shard {id} not found")), Ok)
+        self.sets.read().unwrap().get(id).cloned().map_or_else(|| err(SHARD_NOT_FOUND, format!("Shard {id} not found")), Ok)
     }
     pub fn forget(&self, ns: &str) {
         self.routes.write().unwrap().remove(ns);

@@ -125,7 +125,7 @@ pub struct Spec {
     pub wildcard: bool,
 }
 fn refuse<T>(msg: impl Into<String>) -> Res<T> {
-    err(67, msg)
+    err(CANNOT_CREATE_INDEX, msg)
 }
 /// Whole part of a number, held to the range of an int.
 fn int(e: &El) -> i32 {
@@ -727,7 +727,7 @@ impl Query {
             Some(x) if x.t != t => err(TYPE, format!("\"{name}\" had the wrong type. Expected {}, found {}", type_name(t), type_name(x.t))),
             x => Ok(x),
         };
-        let Some(search) = field("$search", STR)? else { return err(4, "Missing expected field \"$search\"") };
+        let Some(search) = field("$search", STR)? else { return err(NO_SUCH_KEY, "Missing expected field \"$search\"") };
         let language = field("$language", STR)?;
         let case = field("$caseSensitive", BOOL)?;
         let accents = field("$diacriticSensitive", BOOL)?;

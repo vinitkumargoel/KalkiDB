@@ -1,14 +1,15 @@
 //! The door for programs that speak HTTP: POST /v1/command takes one command of MongoDB's, in JSON or BSON, and gives its reply in the
 //! same form. /v1/batch takes several, and data_api.rs knows a third way. web.rs reads the requests, and apps.rs knows who has which key. Nothing is kept between two requests but how many
 //! there were: cursors and transactions are found by their ids, as when a driver uses several connections.
+use crate::base::report;
 use crate::doors::apps::{self, App};
 use crate::types::bson::*;
 use crate::commands::cmd::{Server, write_error};
 use crate::base::err::*;
-use crate::engine::exec::now_ms;
-use crate::storage::oplog::doc;
+use crate::base::clock::now_ms;
+use crate::types::bson::doc;
 use crate::doors::web::{self, Answer, Request};
-use crate::{commands::auth, doors::data_api, language::ejson, commands::server, base::work};
+use crate::{commands::auth, doors::data_api, language::ejson, base::work};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering::*};
@@ -304,7 +305,7 @@ impl Door {
             let mut s = lock(&self.strange);
             s.1 += 1;
             if due(&mut s.0) {
-                server::say('W', "ACCESS", &format!("http: {} with a key that nobody has, the last one from {client}", if s.1 == 1 { "a request".into() } else { format!("{} requests", s.1) }));
+                report::say('W', "ACCESS", &format!("http: {} with a key that nobody has, the last one from {client}", if s.1 == 1 { "a request".into() } else { format!("{} requests", s.1) }));
                 s.1 = 0;
             }
             return Err(no("This is no key of this database."));
@@ -312,7 +313,7 @@ impl Door {
         let Some((why, renew)) = apps::turned_away(&cat, &a, client, server) else { return Ok(a) };
         drop(cat);
         if self.with(a.user, |u| due(&mut u.told)) {
-            server::say('W', "ACCESS", &format!("http: refused {} ({}) from {client}: {why}", a.name(), a.label));
+            report::say('W', "ACCESS", &format!("http: refused {} ({}) from {client}: {why}", a.name(), a.label));
         }
         Err(if renew { no(why) } else { refuse(r, "403 Forbidden", 13, why) })
     }

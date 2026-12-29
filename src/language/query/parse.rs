@@ -1,4 +1,6 @@
 //! Reading filter documents, as commands give them, into the tree that is matched.
+use crate::types::show;
+use crate::types::bson::key_str;
 use super::*;
 
 thread_local! {
@@ -320,7 +322,7 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
                             Some(-1) => ts.push(MINKEY),
                             Some(n @ (1..=19 | 127)) => ts.push(n as u8),
                             Some(0) => return bad("Invalid numerical type code: 0. Instead use {$exists:false}."),
-                            _ => return bad(format!("Invalid numerical type code: {}", expr::general(i.as_f64(), 6))),
+                            _ => return bad(format!("Invalid numerical type code: {}", show::general(i.as_f64(), 6))),
                         },
                     }
                 }
@@ -436,7 +438,7 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
                 let other = if ops.next().is_some_and(|f| f.key == x.key) { ops.next() } else { Some(x) };
                 let p = P::Geo(Box::new(geo::query(&x, k != "$geoIntersects")?), k != "$geoIntersects");
                 if let Some(o) = other {
-                    return bad(format!("can't parse extra field: {}: {}", key_str(o.key)?, expr::json(&o)));
+                    return bad(format!("can't parse extra field: {}: {}", key_str(o.key)?, show::json(&o)));
                 }
                 p
             }
@@ -458,7 +460,7 @@ pub(super) fn dec_whole(e: &El) -> Option<i64> {
 }
 /// A whole number that fits 64 bits, or why it is not one.
 pub fn whole(e: &El) -> Result<i64, String> {
-    let shown = || format!("{}: {}", String::from_utf8_lossy(e.key), expr::json(e));
+    let shown = || format!("{}: {}", String::from_utf8_lossy(e.key), show::json(e));
     let d = e.as_f64();
     match e.t {
         I32 | I64 => Ok(e.as_i64().unwrap_or(0)),
@@ -474,12 +476,12 @@ pub fn whole(e: &El) -> Result<i64, String> {
 pub(super) fn count(e: &El) -> Result<i64, String> {
     let n = whole(e)?;
     if i32::try_from(n).is_err() {
-        return Err(format!("Cannot represent {}: {} in an int", String::from_utf8_lossy(e.key), expr::json(e)));
+        return Err(format!("Cannot represent {}: {} in an int", String::from_utf8_lossy(e.key), show::json(e)));
     }
     natural(e, n)
 }
 pub(super) fn natural(e: &El, n: i64) -> Result<i64, String> {
-    if n < 0 { Err(format!("Expected a non-negative number in: {}: {}", String::from_utf8_lossy(e.key), expr::json(e))) } else { Ok(n) }
+    if n < 0 { Err(format!("Expected a non-negative number in: {}: {}", String::from_utf8_lossy(e.key), show::json(e))) } else { Ok(n) }
 }
 pub(super) fn truncated(e: &El) -> Result<i64, &'static str> {
     if e.is_int() {
@@ -509,7 +511,7 @@ pub fn elem_shown(x: &El) -> Res<M> {
         return bad(NO_WHERE);
     }
     if iter(x.v).any(|f| f.key == b"$jsonSchema") {
-        return err(224, "$jsonSchema is not allowed in this context");
+        return err(QUERY_FEATURE_NOT_ALLOWED, "$jsonSchema is not allowed in this context");
     }
     unordered(elem(x)?)
 }
@@ -533,7 +535,7 @@ pub fn item(e: &El) -> Res<(M, bool)> {
 pub fn plain(f: &El) -> Res<()> {
     for e in iter(f.v) {
         match e.key {
-            b"$expr" | b"$jsonSchema" => return err(224, format!("{} is not allowed in this context", key_str(e.key)?)),
+            b"$expr" | b"$jsonSchema" => return err(QUERY_FEATURE_NOT_ALLOWED, format!("{} is not allowed in this context", key_str(e.key)?)),
             b"$where" | b"$text" => return bad(format!("{} is not allowed in this context", key_str(e.key)?)),
             b"$and" | b"$or" | b"$nor" | b"$_internalSchemaXor" => iter(e.v).try_for_each(|x| plain(&x))?,
             _ => {}

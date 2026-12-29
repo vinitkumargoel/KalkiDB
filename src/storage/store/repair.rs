@@ -1,6 +1,7 @@
 //! `--repairTo`: saves what can be read of a damaged database to a new directory, and says what could not be saved.
 //!
 //! The damaged directory is only read. The catalog is written last, so a copy that was not finished does not open.
+use crate::types::bson::doc;
 use super::*;
 use crate::storage::log::{Bad, Found, Salvage};
 use std::path::Component;
@@ -36,7 +37,7 @@ fn id_of(doc: &[u8]) -> Option<Vec<u8>> {
     get(doc, b"_id").map(|e| only_id(&e)).filter(|d| validate(d).is_ok())
 }
 fn text(id: &[u8]) -> String {
-    let s = get(id, b"_id").map_or(String::new(), |e| crate::language::expr::json(&e));
+    let s = get(id, b"_id").map_or(String::new(), |e| crate::types::show::json(&e));
     if s.len() > 200 { s.chars().take(200).collect::<String>() + "..." } else { s }
 }
 /// What became of the document that a damaged record was about.
@@ -111,7 +112,7 @@ fn collections(s: &Stored, seen: &HashMap<u32, Ids>, lost: &mut Vec<String>) -> 
     let sound = |ns: &str| check_ns(ns).is_ok() || ns.split_once('.').is_some_and(|(db, c)| valid_db(db) && c.starts_with("system."));
     for (&id, e) in &s.colls {
         let ns = opt_str(e, "ns").filter(|n| sound(n)).map_or_else(|| made_up(id), String::from);
-        if ns.split_once('.').is_some_and(|x| x.1.starts_with(crate::pipeline::out::TEMP)) {
+        if ns.split_once('.').is_some_and(|x| x.1.starts_with(crate::storage::store::TEMP)) {
             continue; // the server stopped while an $out was filling it
         }
         let ns = name(&ns);
@@ -150,7 +151,7 @@ fn resolved(p: &Path) -> std::io::Result<PathBuf> {
 /// Saves what can be read in `from` to the new directory `to`.
 pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> {
     let (from, to) = (Path::new(from), Path::new(to));
-    let no = |m: String| Err(fault(1, m));
+    let no = |m: String| Err(fault(INTERNAL_ERROR, m));
     if !from.is_dir() {
         return no(format!("{}: there is no such directory", from.display()));
     }
@@ -210,7 +211,7 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
             patches.remove(&(r.coll, r.rid));
             seen.entry(r.coll).or_default().recover(r.rid, at);
         }
-        Found::Undone(_) => undone += 1,
+        Found::Undone => undone += 1,
         Found::Bad(b) => holes.push(Hole::new(&b)),
     })?;
     lost.extend(old.said.iter().cloned());
@@ -385,7 +386,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kalkidb-repair-{}", std::process::id()));
         let (from, to) = (dir.join("from"), dir.join("to"));
         let doc = |id: i32, n: i32| {
-            oplog::doc(|o| {
+            doc(|o| {
                 o.i32("_id", id);
                 o.i32("n", n);
             })

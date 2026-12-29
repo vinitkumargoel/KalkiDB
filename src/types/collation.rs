@@ -359,7 +359,7 @@ fn shown(doc: &[u8]) -> String {
             let v = match e.as_str() {
                 Some(s) if s.len() >= 160 => format!("\"{}...\"", &s[..(0..=150).rev().find(|&i| s.is_char_boundary(i)).unwrap()]),
                 Some(s) => format!("\"{s}\""),
-                None => crate::language::expr::json(&e),
+                None => crate::types::show::json(&e),
             };
             format!("{}: {v}", String::from_utf8_lossy(e.key))
         })
@@ -411,7 +411,7 @@ static ALL: Mutex<Vec<&'static Collation>> = Mutex::new(vec![]);
 /// See embed::renew.
 #[cfg(feature = "embed")]
 pub fn forked() {
-    crate::embedded::embed::renew(&ALL, vec![]);
+    crate::base::fork::renew(&ALL, vec![]);
 }
 /// The collation a BSON document describes. Each one is kept for good, as there are only so many, so that comparing two is
 /// comparing addresses.
@@ -431,7 +431,7 @@ pub fn in_options(doc: &[u8]) -> Res<Rule> {
 }
 /// A collation as a command names it, also the simple one.
 pub fn spelled(r: Rule) -> Vec<u8> {
-    r.map_or_else(|| crate::storage::oplog::doc(|o| o.str("locale", "simple")), |r| r.to_doc())
+    r.map_or_else(|| crate::types::bson::doc(|o| o.str("locale", "simple")), |r| r.to_doc())
 }
 
 /// What a new collection's collation is: what is not given is as in English, not as the language has it.
@@ -468,10 +468,10 @@ impl Collation {
             let known: [&[u8]; 10] = [b"locale", b"caseLevel", b"caseFirst", b"strength", b"numericOrdering", b"alternate", b"maxVariable", b"normalization", b"backwards", b"version"];
             let key = String::from_utf8_lossy(e.key);
             if !known.contains(&e.key) {
-                return err(40415, format!("BSON field 'collation.{key}' is an unknown field."));
+                return err(IDL_UNKNOWN_FIELD, format!("BSON field 'collation.{key}' is an unknown field."));
             }
             if seen.contains(&e.key) {
-                return err(40413, format!("BSON field 'collation.{key}' is a duplicate field"));
+                return err(IDL_DUPLICATE_FIELD, format!("BSON field 'collation.{key}' is a duplicate field"));
             }
             seen.push(e.key);
             if e.key == b"backwards" {
@@ -527,7 +527,7 @@ impl Collation {
             }
         }
         let Some(locale) = locale else {
-            return err(40414, "BSON field 'collation.locale' is missing but a required field");
+            return err(IDL_FAILED_TO_PARSE, "BSON field 'collation.locale' is missing but a required field");
         };
         if locale == "simple" {
             return Ok(None);
@@ -545,10 +545,10 @@ impl Collation {
                 return bad(format!("Field 'locale' is invalid in: {}{hint}", shown(doc)));
             }
             Found::Malformed => return bad(format!("Field 'locale' is not valid in: {}", shown(doc))),
-            Found::Failed(why) => return err(96, format!("Failed to create collator: {why}. Collation spec: {}", shown(doc))),
+            Found::Failed(why) => return err(OPERATION_FAILED, format!("Failed to create collator: {why}. Collation spec: {}", shown(doc))),
         };
         if let Some(v) = version.filter(|v| *v != VERSION) {
-            return err(161, format!("Requested collation version {v} but the only available collator version was {VERSION}. Requested collation spec: {}", shown(doc)));
+            return err(INCOMPATIBLE_COLLATION_VERSION, format!("Requested collation version {v} but the only available collator version was {VERSION}. Requested collation spec: {}", shown(doc)));
         }
         // what is not given is as the locale has it
         let at = RECORDS + half(REC_INDEX + 2 * record) as usize;

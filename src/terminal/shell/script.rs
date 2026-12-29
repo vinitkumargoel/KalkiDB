@@ -8,7 +8,6 @@ use crate::scripts::js::{self, BAD, to_bson};
 use crate::scripts::js_lib::{self, Class, Spec, f};
 use crate::scripts::js_parse::Parser;
 use crate::scripts::js_vm::{Val::*, *};
-use crate::network::peer::UNREACHABLE;
 use crate::base::work;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering::*};
@@ -179,7 +178,7 @@ fn index(js: &mut Js, a: &Args) -> R<usize> {
 fn with<T>(n: usize, f: impl FnOnce(&mut Client) -> Res<T>) -> Res<T> {
     LINKS.with_borrow_mut(|l| match l.get_mut(n) {
         Some(Some(c)) => f(c),
-        _ => err(UNREACHABLE, "this connection has been closed"),
+        _ => err(HOST_UNREACHABLE, "this connection has been closed"),
     })
 }
 /// Throws what went wrong with a server, unless it was Ctrl-C.
@@ -187,10 +186,10 @@ fn failed<T>(js: &mut Js, e: Err) -> R<T> {
     if !go_on() {
         return Err(Err { code: INTERRUPTED, ..e }.into());
     }
-    let class = if e.code == UNREACHABLE { "MongoNetworkError" } else { "MongoServerError" };
+    let class = if e.code == HOST_UNREACHABLE { "MongoNetworkError" } else { "MongoServerError" };
     let (k, g) = (js.key_from(class), js.vm.global);
     let c = js.get(Obj(g), k)?;
-    let m = if e.code == UNREACHABLE {
+    let m = if e.code == HOST_UNREACHABLE {
         js.str(&e.msg)?
     } else {
         let d: Arc<[u8]> = doc(|o| {

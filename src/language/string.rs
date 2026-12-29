@@ -1,13 +1,16 @@
 //! Operators on text. MongoDB counts bytes in all of them, valid UTF-8 or not, except where a name says code points.
+use crate::types::show::to_string;
+use crate::types::show::general;
+use crate::base::clock::civil;
 use crate::language::acc::{in_range, show};
 use crate::language::arrays::small;
 use crate::types::bson::*;
-use crate::types::date::{Local, civil};
+use crate::types::date::Local;
 use crate::types::date_format::{Format, WRITE, put_iso};
 use crate::types::zone::Zone;
 use crate::types::dec::Round;
 use crate::base::err::*;
-use crate::language::expr::{Ctx, Ex, general, to_string};
+use crate::language::expr::{Ctx, Ex};
 use crate::language::ops::{self, Call, MANY, Op, Read, Run, Wrong, fault, list, named};
 use crate::base::work;
 use std::borrow::Cow;

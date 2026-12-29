@@ -1,10 +1,9 @@
 //! The configuration of a replica set: read, checked as MongoDB does, and written back with every default filled in.
+use crate::base::cluster_part::part;
+use crate::base::cluster_part::Part;
 use crate::types::bson::*;
 use crate::base::err::*;
-use crate::sharding::mesh::{Part, part};
 
-pub const INVALID: i32 = 93;
-pub const INCOMPATIBLE: i32 = 103;
 const MAX_MEMBERS: usize = 50;
 const MAX_VOTERS: usize = 7;
 
@@ -45,13 +44,13 @@ pub struct Config {
 }
 
 fn no<T>(m: impl Into<String>) -> Res<T> {
-    err(INVALID, m)
+    err(INVALID_REPLICA_SET_CONFIG, m)
 }
 fn number(e: &El, name: &str, least: i64, most: i64) -> Res<i64> {
     if !e.is_num() {
         return no(format!("Expected a number, got value of type {} for field {name}", type_name(e.t)));
     }
-    let shown = || crate::language::expr::json(e);
+    let shown = || crate::types::show::json(e);
     let n = e.as_f64();
     if n < least as f64 {
         return no(if least == 1 && name != "protocolVersion" { format!("BSON field '{name}' value must be > 0, actual value '{}'", shown()) } else { format!("BSON field '{name}' value must be >= {least}, actual value '{}'", shown()) });
@@ -132,7 +131,7 @@ impl Member {
                 b"tags" => {
                     for t in iter(object(&e, "MemberConfig.tags")?) {
                         let k = String::from_utf8_lossy(t.key).into_owned();
-                        let Some(v) = t.as_str() else { return Err(Err { code: INVALID, msg: format!("tags.{k} field has non-string value of type {}", type_name(t.t)), extra: b"plain".to_vec() }) };
+                        let Some(v) = t.as_str() else { return Err(Err { code: INVALID_REPLICA_SET_CONFIG, msg: format!("tags.{k} field has non-string value of type {}", type_name(t.t)), extra: b"plain".to_vec() }) };
                         m.tags.push((k, v.into()));
                     }
                 }
@@ -230,7 +229,7 @@ impl Config {
                         }
                         c.members.push(Member::parse(m.v).map_err(|mut x| {
                             if x.extra.is_empty() {
-                                x.msg = format!("member: {} :: caused by :: {}", crate::language::expr::json(&m), x.msg);
+                                x.msg = format!("member: {} :: caused by :: {}", crate::types::show::json(&m), x.msg);
                             }
                             x.extra.clear();
                             x
@@ -416,7 +415,7 @@ impl Config {
     }
     /// Checks a change made with replSetReconfig.
     pub fn may_follow(&self, old: &Config, force: bool) -> Res<()> {
-        let no = |m: String| err(INCOMPATIBLE, m);
+        let no = |m: String| err(NEW_REPLICA_SET_CONFIGURATION_INCOMPATIBLE, m);
         if self.id.is_some() && old.id.is_some() && self.id != old.id {
             let h = |c: &Config| crate::base::hash::hex(&c.id.unwrap());
             return no(format!("New and old configurations differ in replica set ID; old was {}, and new is {}", h(old), h(self)));

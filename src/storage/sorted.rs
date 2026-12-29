@@ -427,6 +427,7 @@ pub struct Gathered {
     held: Share,
 }
 impl Gathered {
+    #[cfg(test)]
     pub fn new(plan: Arc<Plan>) -> Gathered {
         Gathered { run: Run::new(plan), ..Default::default() }
     }

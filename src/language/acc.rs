@@ -2,8 +2,9 @@
 //!
 //! MongoDB has two engines for them, which agree except for the order among equal values, which of several equal numbers
 //! $min and $max give, the last digit of a few averages, and the text of errors. `AccDef::slots` tells which one it uses.
+use crate::types::show;
 use crate::language::acc_parse::{fixed, ranks};
-use crate::pipeline::agg::ByHash;
+use crate::base::hash::ByHash;
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::engine::exec::sort_key;
@@ -600,12 +601,12 @@ impl AccDef {
     #[cold]
     fn full<T>(&self, held: usize) -> Res<T> {
         let what = match self.op {
-            _ if !self.slots => return err(146, format!("{} needs too much memory. Needs: {held} bytes. Local memory limit: {MAX_HELD} bytes.", crate::language::acc_parse::name(self.op))),
+            _ if !self.slots => return err(EXCEEDED_MEMORY_LIMIT, format!("{} needs too much memory. Needs: {held} bytes. Local memory limit: {MAX_HELD} bytes.", crate::language::acc_parse::name(self.op))),
             Op::Push | Op::Concat | Op::SetUnion => "Used too much memory for a single array.",
             Op::AddToSet => "Used too much memory for a single set.",
             _ => "Accumulator used too much memory and spilling to disk cannot reduce memory consumption any further.",
         };
-        err(146, format!("{what} Memory limit: {MAX_HELD} bytes"))
+        err(EXCEEDED_MEMORY_LIMIT, format!("{what} Memory limit: {MAX_HELD} bytes"))
     }
     /// Are the values with the lowest keys the ones to keep?
     fn up(&self) -> bool {
@@ -715,11 +716,11 @@ pub fn show(e: &El) -> String {
         DOC => list(true, "{", "}"),
         ARRAY => list(false, "[", "]"),
         STR => format!("\"{}\"", String::from_utf8_lossy(e.str_bytes())),
-        DOUBLE => expr::general(e.as_f64(), 6),
-        DATE | OID => expr::to_string(e).unwrap_or("illegal date".into()),
+        DOUBLE => show::general(e.as_f64(), 6),
+        DATE | OID => show::to_string(e).unwrap_or("illegal date".into()),
         BIN => format!("BinData({}, \"{}\")", e.v[4], e.v[5..].iter().map(|b| format!("{b:02X}")).collect::<String>()),
         CODE => format!("Code(\"{}\")", String::from_utf8_lossy(e.str_bytes())),
-        _ => expr::json(e),
+        _ => show::json(e),
     }
 }
 
@@ -736,7 +737,7 @@ mod tests {
         };
         for names in [3, 40, 400] {
             // some documents have a name twice, which clients can send
-            let mut doc = |n: u64| crate::storage::oplog::doc(|o| (0..n).for_each(|_| o.str(&format!("f{}", next(names)), &"x".repeat(next(30) as usize))));
+            let mut doc = |n: u64| crate::types::bson::doc(|o| (0..n).for_each(|_| o.str(&format!("f{}", next(names)), &"x".repeat(next(30) as usize))));
             let mut whole = doc(names / 2);
             let mut apart = Fields::of(&whole);
             for i in 0..300 {

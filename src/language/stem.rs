@@ -43,6 +43,7 @@ const ATLIMIT: u8 = 32;
 const TOLIMIT: u8 = 33;
 const NUM: u8 = 34;
 const FIND: u8 = 35;
+#[cfg(test)]
 const ACT: u8 = 36;
 
 /// The languages with rules, in the order of rules.bin.

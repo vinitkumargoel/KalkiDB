@@ -1,4 +1,5 @@
 //! $graphLookup: follows links from document to document and collects all it reaches.
+use crate::types::show;
 use crate::pipeline::agg::{Agg, Deep, Env, Memo, Need, Sink, Stage, Step, made, set_path};
 use crate::types::bson::*;
 use crate::base::err::*;
@@ -7,7 +8,7 @@ use crate::language::expr::{self, Ex};
 use crate::engine::join::State;
 use crate::storage::mvcc::Seen;
 use crate::engine::plan::Access;
-use crate::language::query::{self, M, Path, key_str};
+use crate::language::query::{self, M, Path};
 use crate::pipeline::stage::{At, named, path};
 use crate::storage::store::Coll;
 use crate::base::work::{self, Mem};
@@ -80,7 +81,7 @@ impl Graph {
             }
         }
         let Some(from) = from else {
-            return err(PARSE, format!("missing 'from' option to {NAME} stage specification: {}", expr::json(e)));
+            return err(PARSE, format!("missing 'from' option to {NAME} stage specification: {}", show::json(e)));
         };
         let Some(s) = from.as_str() else { return err(PARSE, format!("{NAME} 'from' field must be a string, but found {}", type_name(from.t))) };
         let from = named(NAME, s, at)?.to_string();
@@ -246,7 +247,7 @@ impl Graph {
     }
     /// The documents that the shards find for some links.
     fn linked(&self, links: &[V<'static>], env: &mut Env) -> Res<Vec<u8>> {
-        let k = crate::storage::oplog::doc(|o| links.iter().for_each(|x| o.raw(x.t, b"", &x.b)));
+        let k = crate::types::bson::doc(|o| links.iter().for_each(|x| o.raw(x.t, b"", &x.b)));
         if !work::varied()
             && let Some(d) = self.memo.lock().unwrap().get(&k)?
         {
@@ -319,7 +320,7 @@ fn levels(x: &El) -> Res<i64> {
     if !x.is_num() {
         return err(12109307, format!("{NAME} 'maxDepth' must be numeric, but found type: {}", type_name(x.t)));
     }
-    let shown = expr::json(x);
+    let shown = show::json(x);
     match query::whole(x) {
         Ok(n) if n < 0 => err(12109308, format!("{NAME} 'maxDepth' must be nonnegative, but found: {shown}")),
         Ok(n) => Ok(n),

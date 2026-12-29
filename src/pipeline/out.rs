@@ -1,4 +1,5 @@
 //! $out: puts the documents into a new collection, which then takes the place of the one named.
+use crate::storage::store::TEMP;
 use crate::sharding::afar;
 use crate::pipeline::agg::{Env, Need, Sink, Step, docs, fits};
 use crate::types::bson::*;
@@ -9,13 +10,11 @@ use crate::storage::oplog;
 use crate::storage::options::{Options, Series};
 use crate::base::own::own;
 use crate::pipeline::stage::{At, choice, fields, named};
-use crate::storage::store::{Coll, Db, MAX_DOC, internal_db, valid_db};
+use crate::storage::store::{Coll, Db, internal_db, valid_db};
 use crate::base::work::{self, Mem};
 use std::sync::Arc;
 
 const NAME: &str = "$out";
-/// What the names of the collections being filled begin with, after the database.
-pub const TEMP: &str = "tmp.agg_out.";
 /// Documents and bytes written each time the collection is locked.
 const MANY: usize = 64;
 const MUCH: usize = 1 << 20;
@@ -104,7 +103,7 @@ impl Out {
         };
         let coll = coll.unwrap_or("");
         if coll.is_empty() || !valid_db(db) {
-            return err(73, format!("Invalid {NAME} target namespace, {db}{}{coll}", if coll.is_empty() { "" } else { "." }));
+            return err(INVALID_NAMESPACE, format!("Invalid {NAME} target namespace, {db}{}{coll}", if coll.is_empty() { "" } else { "." }));
         }
         named(NAME, coll, at)?;
         check_target("Can't $out", (17385, 31321), db, coll)?;
@@ -195,7 +194,7 @@ impl Step for Out {
         }
         fits(doc)?;
         if doc.len() > MAX_DOC {
-            return err(10334, format!("Size {} exceeds maximum {MAX_DOC}", doc.len()));
+            return err(BSON_OBJECT_TOO_LARGE, format!("Size {} exceeds maximum {MAX_DOC}", doc.len()));
         }
         self.waiting.extend_from_slice(doc);
         self.n += 1;

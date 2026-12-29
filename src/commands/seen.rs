@@ -1,4 +1,5 @@
 //! What this server remembers of its clients: their sessions, the queries that several indexes could serve, and a sample of all queries.
+use crate::types::show;
 use crate::base::lock::Mutex;
 use crate::base::own::own;
 use crate::types::bson::*;
@@ -32,6 +33,7 @@ pub struct Own {
 }
 impl Own {
     /// The database is closed.
+    #[cfg(feature = "embed")]
     pub fn clear(&self) {
         *self.sessions.lock().unwrap() = Sessions::default();
         self.choices.write().unwrap().clear();
@@ -452,7 +454,7 @@ pub fn without_constants(e: &El) -> String {
     let d = o.begin();
     expression(e, &mut o);
     o.end(d);
-    expr::json(&El { t: DOC, key: b"", v: &o })
+    show::json(&El { t: DOC, key: b"", v: &o })
 }
 /// What tells this query's kind from others.
 fn kind_of(cx: &Cx) -> Vec<u8> {
@@ -580,7 +582,7 @@ pub fn query(cx: &Cx, micros: i64) {
 /// The names in a shape in a form that only the holder of the key can check.
 fn hidden(k: &aws_lc_rs::hmac::Key, d: &[u8], top: bool, o: &mut Vec<u8>) {
     let name = |s: &str| {
-        let one = |s: &str| if s.is_empty() || s.starts_with('$') { s.to_string() } else { crate::commands::auth::base64(aws_lc_rs::hmac::sign(k, s.as_bytes()).as_ref()) };
+        let one = |s: &str| if s.is_empty() || s.starts_with('$') { s.to_string() } else { crate::base::base64::base64(aws_lc_rs::hmac::sign(k, s.as_bytes()).as_ref()) };
         s.split('.').map(one).collect::<Vec<_>>().join(".")
     };
     for e in iter(d) {
@@ -620,7 +622,7 @@ pub fn list_queries(how: &[u8]) -> Vec<u8> {
             }
         }
         o.end(k);
-        o.str("keyHash", &crate::commands::auth::base64(&hash::sha256(key)));
+        o.str("keyHash", &crate::base::base64::base64(&hash::sha256(key)));
         o.str("queryShapeHash", &hash_shape(shape));
         let m = o.begin_el(DOC, b"metrics");
         o.i64("lastExecutionMicros", x.last);

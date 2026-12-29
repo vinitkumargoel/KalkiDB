@@ -1,9 +1,10 @@
 //! The addresses of MongoDB's Atlas Data API, which ended in September 2025, so that programs written for it only need another address
 //! and key: POST .../endpoint/data/v1/action/findOne and eight more. Each becomes one command. http.rs knows the rest.
+use crate::base::err::{PARSE, UNAUTHORIZED};
 use crate::types::bson::*;
 use crate::language::ejson;
 use crate::doors::http::{self, BAD, Caller, No, Runner};
-use crate::storage::oplog::doc;
+use crate::types::bson::doc;
 use crate::doors::web::Answer;
 
 pub const EJSON: &str = "application/ejson";
@@ -28,7 +29,7 @@ pub fn write(json: bool, d: Vec<u8>) -> Answer {
 pub fn refuse(status: &'static str, code: i32, why: &str) -> Answer {
     let name = match status {
         s if s.starts_with("401") => "InvalidSession".into(),
-        _ if code == 9 => "InvalidParameter".into(),
+        _ if code == PARSE => "InvalidParameter".into(),
         _ => crate::base::err::code_text(code).to_string(),
     };
     let d = doc(|o| {
@@ -110,7 +111,7 @@ pub fn answer(c: &Caller, run: &mut Runner, d: &[u8]) -> Result<(bool, Vec<u8>),
                 let list = o.begin_el(ARRAY, b"documents");
                 let all: Vec<El> = get(d, b"document").into_iter().chain(get(d, b"documents").into_iter().flat_map(|l| iter(l.v))).collect();
                 for (i, x) in all.iter().enumerate() {
-                    let id = (x.t == DOC).then(|| get(x.v, b"_id").map_or_else(|| V::new(OID, &crate::language::update::new_oid()), |e| V::new(e.t, e.v))).unwrap_or(V::null()).owned();
+                    let id = (x.t == DOC).then(|| get(x.v, b"_id").map_or_else(|| V::new(OID, &crate::types::bson::new_oid()), |e| V::new(e.t, e.v))).unwrap_or(V::null()).owned();
                     if x.t != DOC || get(x.v, b"_id").is_some() {
                         o.raw(x.t, &idx(i), x.v);
                     } else {
@@ -145,7 +146,7 @@ pub fn answer(c: &Caller, run: &mut Runner, d: &[u8]) -> Result<(bool, Vec<u8>),
     if http::failed(&r) || first.is_some() {
         let e = first.map_or(&r[..], |e| e.v);
         let code = opt_int(e, "code", 0) as i32;
-        return Err((if code == 13 { "403 Forbidden" } else { BAD }, if code == 9 { 2 } else { code }, opt_str(e, "errmsg").unwrap_or("The action failed.").into()));
+        return Err((if code == UNAUTHORIZED { "403 Forbidden" } else { BAD }, if code == PARSE { 2 } else { code }, opt_str(e, "errmsg").unwrap_or("The action failed.").into()));
     }
     let cursor = get(&r, b"cursor");
     if let Some(id) = cursor.as_ref().and_then(|c| get(c.v, b"id")).filter(|i| i.as_i64().unwrap_or(0) != 0) {
