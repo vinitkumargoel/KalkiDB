@@ -1,4 +1,4 @@
-//! The fields of a full segment's documents in a small file of their own, so that columns (cols.rs) can be made without reading the
+//! The fields of a full segment's documents in a small file of their own, so that columns (cols/) can be made without reading the
 //! documents. That only matters when these don't fit in memory, and only then the files are made.
 //!
 //! There is one for a segment: "<slot>.fld". Records in a full segment never change, so neither does this file. What may change is
