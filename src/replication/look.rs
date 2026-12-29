@@ -31,7 +31,7 @@ impl Repl {
             }
             if self.sweep.swap(false, AcqRel) {
                 let srv = srv.clone();
-                _ = std::thread::Builder::new().name("sweep".into()).spawn(move || crate::pipeline::out::sweep(&srv.db));
+                _ = std::thread::Builder::new().name("sweep".into()).spawn(move || crate::pipeline::stages::out::sweep(&srv.db));
             }
             let wait = self.look(srv);
             let st = self.lock();

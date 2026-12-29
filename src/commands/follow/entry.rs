@@ -1,14 +1,13 @@
 //! The oplog as entries that can be read and queried, made from the records of the log.
 use crate::types::bson::doc;
-use crate::pipeline::agg::Env;
+use crate::pipeline::{env::Env, feed::{Fed, Feed}};
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::storage::log::{Log, NOTE, Rec};
 use crate::storage::oplog::{self, *};
 use crate::storage::store::{Db, Named};
 use std::collections::VecDeque;
-use super::{AHEAD, AHEAD_BYTES, At, Names, Reader, Stream};
-use super::token::Token;
+use super::{AHEAD, AHEAD_BYTES, At, Names, Reader};
 
 // ---- the oplog ----
 
@@ -156,54 +155,12 @@ fn entries(db: &Db, names: &mut Names, log: &Log, group: &[At], out: &mut Vec<Ve
     }
 }
 
-/// Where a pipeline gets its documents from the log.
-pub enum Tap {
-    Oplog(Oplog),
-    Stream(Box<Stream>),
-    /// Other servers.
-    Far(Box<crate::sharding::router::Merge>),
-    /// The change streams of all shards.
-    Flow(Box<crate::sharding::flow::Flow>),
-}
-pub enum Step {
-    /// There may be more at once.
-    More,
-    /// Nothing now, but something may follow.
-    Dry,
-    End,
-}
-impl Tap {
-    /// Adds some documents, one after the other.
-    pub fn fill(&mut self, env: &mut Env, out: &mut Vec<u8>) -> Res<Step> {
-        match self {
-            Tap::Oplog(x) => x.fill(env, out),
-            Tap::Stream(x) => x.fill(env, out),
-            Tap::Far(m) => m.fill(out),
-            Tap::Flow(f) => f.fill(env.srv, out),
-        }
-    }
-    pub fn token(&self) -> Option<Token> {
-        match self {
-            Tap::Stream(x) => Some(x.token),
-            Tap::Flow(f) => Some(f.token()),
-            _ => None,
-        }
-    }
-    pub fn waits(&self) -> bool {
-        match self {
-            Tap::Oplog(x) => x.tail,
-            Tap::Stream(_) | Tap::Flow(_) => true,
-            Tap::Far(m) => m.tails(),
-        }
-    }
-}
-
 /// A walk through the oplog.
 pub struct Oplog {
     r: Reader,
     upto: u64,
     /// New entries are to follow for ever.
-    pub tail: bool,
+    tail: bool,
     /// Newest first: the ranges of optimes still to come, last first.
     back: Option<Vec<(u64, u64)>>,
 }
@@ -257,21 +214,26 @@ impl Oplog {
         });
         Ok(Oplog { r, upto, tail, back })
     }
-    fn fill(&mut self, env: &mut Env, out: &mut Vec<u8>) -> Res<Step> {
+}
+impl Feed for Oplog {
+    fn fill(&mut self, env: &mut Env, out: &mut Vec<u8>) -> Res<Fed> {
         if let Some(v) = &mut self.back {
-            let Some((from, to)) = v.pop() else { return Ok(Step::End) };
+            let Some((from, to)) = v.pop() else { return Ok(Fed::End) };
             let mut r = if from <= env.db.log.floor().1 { Reader::oldest(env.db) } else { Reader::after(env.db, from)? };
             let docs = r.some(env.db, to, usize::MAX)?;
             docs.iter().rev().for_each(|d| out.extend_from_slice(d));
-            return Ok(if v.is_empty() { Step::End } else { Step::More });
+            return Ok(if v.is_empty() { Fed::End } else { Fed::More });
         }
         let docs = self.r.some(env.db, self.upto, AHEAD)?;
         docs.iter().for_each(|d| out.extend_from_slice(d));
         Ok(match docs.is_empty() {
-            false => Step::More,
-            true if self.tail => Step::Dry,
-            true => Step::End,
+            false => Fed::More,
+            true if self.tail => Fed::Dry,
+            true => Fed::End,
         })
+    }
+    fn waits(&self) -> bool {
+        self.tail
     }
 }
 impl Reader {

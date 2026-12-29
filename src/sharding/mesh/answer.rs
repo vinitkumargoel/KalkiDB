@@ -1,6 +1,7 @@
 //! What another server's answer says.
 pub use crate::network::peer::good;
 use crate::base::err::*;
+use crate::pipeline::elsewhere::batch;
 use crate::types::bson::*;
 use super::set::Set;
 use std::sync::Arc;
@@ -13,11 +14,6 @@ pub fn lost(code: i32) -> bool {
 /// Is it that the member asked is not, or no longer, primary?
 pub fn deposed(code: i32) -> bool {
     matches!(code, NOT_PRIMARY | NOT_PRIMARY_NO_SECONDARY_OK | NOT_READY | INTERRUPTED_DUE_TO_REPL_STATE_CHANGE | STEPPED_DOWN | SHUTDOWN_IN_PROGRESS | INTERRUPTED_AT_SHUTDOWN)
-}
-/// The documents of a cursor's answer.
-pub fn batch(answer: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let c = opt_doc(answer, "cursor");
-    get(c, b"nextBatch").or_else(|| get(c, b"firstBatch")).into_iter().flat_map(|a| a.items()).map(|e| e.v)
 }
 /// What a server's listCollections says of one collection.
 pub fn listing(at: &Arc<Set>, ns: &str, most: Duration) -> Res<Option<Vec<u8>>> {
@@ -34,22 +30,6 @@ pub fn listing(at: &Arc<Set>, ns: &str, most: Duration) -> Res<Option<Vec<u8>>> 
     Ok(one)
 }
 
-/// An element of writeErrors as an error, with all it says.
-pub fn stmt_error(e: &El) -> Err {
-    let mut extra = vec![];
-    iter(e.v).filter(|x| !matches!(x.key, b"index" | b"code" | b"errmsg")).for_each(|x| extra.el(&x));
-    Err { code: opt_int(e.v, "code", 8) as i32, msg: opt_str(e.v, "errmsg").unwrap_or("").into(), extra }
-}
-/// The first error of a write's statements, as an error.
-pub fn no_write_error(d: Vec<u8>) -> Res<()> {
-    if let Some(e) = get(&d, b"writeErrors").and_then(|a| a.items().next()) {
-        return err(opt_int(e.v, "code", 8) as i32, opt_str(e.v, "errmsg").unwrap_or("a write failed"));
-    }
-    if let Some(e) = get(&d, b"writeConcernError") {
-        return err(opt_int(e.v, "code", 64) as i32, opt_str(e.v, "errmsg").unwrap_or("a write did not reach a majority"));
-    }
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests {

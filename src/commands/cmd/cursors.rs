@@ -14,7 +14,7 @@ use crate::language::{expr, meta};
 use crate::language::project::Proj;
 use crate::language::query::M;
 use crate::network::news::{self, Place};
-use crate::pipeline::agg::{self, Agg, Env};
+use crate::pipeline::{agg::Agg, feed::Feed, stage};
 use crate::storage::txn;
 use crate::storage::mvcc::View;
 use crate::types::bson::*;
@@ -38,7 +38,7 @@ pub struct Cur {
     pub(super) db: String,
     pub owner: Vec<(String, String)>,
     /// The collections it reads and the right that takes, which every further batch needs again.
-    pub(super) needs: Vec<agg::Need>,
+    pub(super) needs: Vec<stage::Need>,
     /// The id of the session it was opened in.
     pub session: Option<Vec<u8>>,
     pub used: Instant,
@@ -83,7 +83,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
     let tails = match &kind {
         Kind::Agg(a) => a.tails(),
         Kind::Find(c, _) => c.follows(),
-        Kind::Far(m, ..) => m.tails(),
+        Kind::Far(m, ..) => m.waits(),
         _ => false,
     };
     let mut cur = Box::new(Cur {
@@ -261,7 +261,7 @@ impl Cur {
             }
             Kind::Agg(a) => {
                 let cmd = if cx.name == "getMore" { "getMore" } else { "aggregate" };
-                let mut env = Env::new(cx.srv, &mut cx.run, &self.db);
+                let mut env = cx.srv.env(&mut cx.run, &self.db);
                 a.tells = tells;
                 let more = loop {
                     if i >= n {

@@ -1,6 +1,6 @@
 //! analyzeShardKey: how good would a shard key be? What it says of queries is empty, because this server takes no samples of them.
 use crate::commands::table::{AtRouter, Command, Need, OnSecondary, row, WRITES};
-use crate::pipeline::agg::Env;
+use crate::pipeline::{docs, elsewhere};
 use crate::types::bson::*;
 use crate::commands::cmd::{self, Cx};
 use crate::base::err::*;
@@ -42,8 +42,8 @@ fn ask(cx: &mut Cx, db: &str, coll: &str, stages: Vec<Vec<u8>>, order: bool) -> 
     cx.within(db, "aggregate", iter(&body).next().unwrap(), &body, |x| {
         let (mut a, _) = cmd::open_agg(x, &body)?;
         let mut all = vec![];
-        a.all(&mut Env::new(srv, &mut x.run, db), &mut all)?;
-        Ok(crate::pipeline::agg::docs(&all).map(<[u8]>::to_vec).collect())
+        a.all(&mut srv.env(&mut x.run, db), &mut all)?;
+        Ok(docs::docs(&all).map(<[u8]>::to_vec).collect())
     })
 }
 fn stage(name: &str, f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
@@ -141,8 +141,8 @@ fn is_hashed(e: &El) -> bool {
 }
 /// The specifications of all indexes of the collection. None: it is not there.
 fn indexes_of(cx: &Cx, r: &Request) -> Res<Option<Vec<Vec<u8>>>> {
-    if router::on() {
-        return afar::indexes(r.db, r.coll);
+    if let Some(e) = afar::elsewhere().filter(|e| e.reads()) {
+        return elsewhere::indexes(&**e, r.db, r.coll);
     }
     match cx.srv.db.any(r.ns)? {
         Some(c) if c.is_view() => err(COMMAND_NOT_SUPPORTED_ON_VIEW, "The namespace corresponds to a view"),

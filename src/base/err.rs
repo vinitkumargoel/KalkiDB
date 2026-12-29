@@ -106,7 +106,6 @@ pub const INVALID_LENGTH: i32 = 16;
 pub const PROTOCOL_ERROR: i32 = 17;
 pub const AUTHENTICATION_FAILED: i32 = 18;
 pub const ILLEGAL_OPERATION: i32 = 20;
-#[cfg(feature = "embed")]
 pub const INVALID_BSON: i32 = 22;
 pub const ALREADY_INITIALIZED: i32 = 23;
 pub const LOCK_TIMEOUT: i32 = 24;

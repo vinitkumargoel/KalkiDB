@@ -421,7 +421,7 @@ pub fn pipeline(cmd: &str, e: &El, ns: &str) -> Res<Vec<u8>> {
     let e = &kept.el();
     writes(ns, e)?;
     let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
-    crate::pipeline::stage::parse(e, &crate::pipeline::stage::At { db, coll: Some(name) }).map_err(|e| if matches!(e.code, 40323 | 40324) { e } else { e.inside(&format!("Invalid pipeline for view {ns}")) })?;
+    crate::pipeline::parse::parse(e, &crate::pipeline::parse::At { db, coll: Some(name) }).map_err(|e| if matches!(e.code, 40323 | 40324) { e } else { e.inside(&format!("Invalid pipeline for view {ns}")) })?;
     Ok(e.v.to_vec())
 }
 /// Checks the options of a storage engine, here or as defaults for indexes. MongoDB hands them to WiredTiger.

@@ -86,7 +86,7 @@ fn search_indexes(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         "updateSearchIndex" if get(cx.body, b"definition").is_none() => return missing("definition"),
         _ => {}
     }
-    err(crate::pipeline::stage::NEEDS_ATLAS, crate::pipeline::info::no_search_indexes())
+    err(crate::pipeline::parse::NEEDS_ATLAS, crate::pipeline::stages::info::no_search_indexes())
 }
 fn list_commands(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let d = o.begin_el(DOC, b"commands");
@@ -117,10 +117,6 @@ fn list_commands(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 
 // ---- the log ----
 
-/// Why something cannot be had without a replica set: in MongoDB's words, or for an application.
-pub fn no_set(theirs: &'static str) -> &'static str {
-    if report::is_inside() { "transactions, retryable writes and change streams need a database that is opened with the option for transactions" } else { theirs }
-}
 fn get_log(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[("getLog", "s!")])?;
     let name = cx.arg.as_str().unwrap_or("");
