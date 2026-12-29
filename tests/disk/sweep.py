@@ -271,7 +271,9 @@ try:
             hit, wrong, did, log = attempt(name, ONLY); bad += bool(wrong)
             print(f"{name}: {wrong or ('OK, the server ' + did if hit else 'that call was never made')}\n{log}")
     else:
-        with cf.ThreadPoolExecutor(JOBS) as pool: bad = sum(sweep(name, pool) for name in chosen)
+        with cf.ThreadPoolExecutor(JOBS) as pool:
+            try: bad = sum(sweep(name, pool) for name in chosen)
+            except BaseException: pool.shutdown(wait=False, cancel_futures=True); raise   # else Ctrl-C would wait for all that are left
 finally:
     servers.end()
     shutil.rmtree(root, ignore_errors=True)

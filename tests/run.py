@@ -93,6 +93,22 @@ def kill(p):
         pass
 
 
+def interrupt(programs):
+    """Ctrl-C for all of them, so that they can remove their files, some of which are in memory (/dev/shm)."""
+    for p in programs:
+        try:
+            os.killpg(p.pid, signal.SIGINT)
+        except ProcessLookupError:
+            pass
+    end = time.monotonic() + 15
+    for p in programs:
+        try:
+            p.wait(max(.1, end - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            pass
+        kill(p)
+
+
 def free_ports(n=100):
     """The first of n ports in a row that nobody uses. Below those that systems give to clients."""
     while True:
@@ -121,6 +137,7 @@ def execute(commands, log, folder, env, seconds):
             try:
                 code = p.wait(max(1, end - time.monotonic()))
             except subprocess.TimeoutExpired:
+                interrupt([p])
                 return f"did not end within {seconds // 60} minutes"
             finally:
                 kill(p)
@@ -143,7 +160,8 @@ def build(name):
     if wrong:
         return wrong
     for made, to in b.makes.items():
-        shutil.copy2(f"{ROOT}/target/{made}", f"{WORK}/{to}")
+        shutil.copy2(f"{ROOT}/target/{made}", f"{WORK}/{to}.new")
+        os.replace(f"{WORK}/{to}.new", f"{WORK}/{to}")   # one that still runs can't be written to
     return None
 
 
@@ -252,6 +270,7 @@ def main():
         except ImportError:
             sys.exit("The tests need pymongo: pip install pymongo")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    signal.signal(signal.SIGINT, signal.default_int_handler)   # a shell's background jobs ignore it, and so would all that they start
     for d in (LOGS, FILES):
         shutil.rmtree(d, ignore_errors=True)
         os.makedirs(d)
@@ -281,8 +300,7 @@ def main():
                     print(f"  all of it: {LOGS}/{n}.log, its files: {FILES}/{n}\n  again: python3 tests/run.py --only {n}", flush=True)
         except BaseException:
             shares.end()
-            for p in list(RUNNING):
-                kill(p)
+            interrupt(list(RUNNING))
             raise
     table(chosen, results)
     return int(any(r[0] in ("FAILED", "not run") for r in results.values()))
