@@ -31,6 +31,8 @@ cargo build --release
 ./target/release/kalkidb --dbpath ./data
 ```
 
+The Docker image holds a [tuned build](docs/docker.md#what-is-in-it-and-why), about a tenth faster for writes: `tools/tuned.sh` makes the same one.
+
 It now listens on `localhost:27017`, like MongoDB. If MongoDB is already running there, add `--port 27018` and use that port below.
 Connect with the tools you have:
 

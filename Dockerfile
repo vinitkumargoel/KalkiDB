@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # The server in a small image, without a shell or a package manager. docs/docker.md says how to run it and why it is made this way.
-# The digests fix the exact images, so that a build next month gives the same; .github/dependabot.yml proposes newer ones.
+# The digests fix the exact images, so that a build next month is made with the same; .github/dependabot.yml proposes newer ones.
 
 FROM rust:1.100-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e AS build
 WORKDIR /build
@@ -8,9 +8,11 @@ COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/build/target <<'RUN'
 set -eu
 mkdir -p out/usr/bin out/usr/lib/x86_64-linux-gnu out/usr/share/doc/kalkidb out/data
-cargo build --release --locked
+# tuned for what applications do most, which takes two builds. What the training counts differs a little each time, and so does the program
+rustup component add llvm-tools
+tools/tuned.sh
 # the names of functions stay, for the traces of a crash
-strip --strip-debug -o out/usr/bin/kalkidb target/release/kalkidb
+strip --strip-debug -o out/usr/bin/kalkidb target/tuned/kalkidb
 rustc --edition 2024 -O -C panic=abort -C strip=symbols -o out/usr/bin/kalkidb-health docker/health.rs
 # the one library that the server needs and the image below doesn't have
 cp -L /usr/lib/x86_64-linux-gnu/libgcc_s.so.1 out/usr/lib/x86_64-linux-gnu/

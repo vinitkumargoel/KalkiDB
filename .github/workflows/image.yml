@@ -5,7 +5,7 @@ on:
   push:
     tags: ['v*.*.*']
   pull_request:
-    paths: [Dockerfile, .dockerignore, docker/**, tests/image.py, .github/workflows/image.yml, Cargo.toml, Cargo.lock, build.rs]
+    paths: [Dockerfile, .dockerignore, docker/**, tests/image.py, tools/train.rs, tools/tuned.sh, .github/workflows/image.yml, Cargo.toml, Cargo.lock, build.rs]
 permissions:
   contents: read
 concurrency:
@@ -14,7 +14,7 @@ concurrency:
 jobs:
   image:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     permissions:
       contents: read
       packages: write # pull requests don't use it

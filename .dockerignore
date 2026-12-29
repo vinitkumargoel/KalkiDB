@@ -8,4 +8,6 @@
 !library
 !packages/rust
 !docker/health.rs
+!tools/train.rs
+!tools/tuned.sh
 **/target
