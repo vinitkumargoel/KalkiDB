@@ -37,6 +37,26 @@ In this order:
 `cargo test` reads the source and fails when a module uses a higher layer. The uses that were there when the folders were made stand in
 `src/layers/exceptions.txt`. That list only gets shorter: the test also fails when a line in it is not needed any more.
 
+## How a query is read
+
+`engine/plan` decides how to reach the documents, and `engine/exec` reads them.
+
+| Step | Where |
+| --- | --- |
+| What the filter says of each field | `plan/conditions.rs`, `plan/bounds.rs` |
+| The ways in which one index can serve, with the ranges of its keys to read | `plan/candidate.rs`; `plan/wild.rs`, `plan/geo.rs` and `plan/hop.rs` for the special ones |
+| Which of them costs least | `plan/choose.rs` goes through the steps; `plan/size.rs` counts keys, `plan/compare.rs` compares, `plan/either.rs` tries an `$or` by its branches |
+| An open query, which holds no lock between batches | `exec/cursor.rs`; what a sort has left to it is its `Order` |
+| Reading on from where the last batch ended | `exec/scan.rs`, with a function for each `Access`: `scan/index.rs`, `scan/collection.rs`, `scan/columns.rs`, `scan/snapshot.rs` |
+| Sorting | `exec/sort.rs` finds a way that spares reading, `exec/sorter.rs` keeps the keys |
+| Finding what to change, and changing it under the write lock | `exec/writes.rs` |
+
+`Run` in `exec/run.rs` goes along with a command from start to end. Each of its parts has one owner: `limits` is set where the command begins, `count` by
+whoever reads, `writes` by whoever writes, `planned` by the planner, and `columns` by `storage/cols.rs`. A new field goes into the part of whoever
+sets it.
+
+An administrator's filters and settings for indexes belong to `commands`. The engine asks for them through the traits in `exec/rules.rs`.
+
 ## Rules
 
 - **State has an owner:** `Server`, `Db`, the context of a command or that of a query. A library can have several databases open in one process, so what
