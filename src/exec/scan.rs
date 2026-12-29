@@ -20,6 +20,25 @@ impl At {
         (self.begun, self.again) = (true, true);
     }
 }
+/// Where to go on in a range of an index: at its beginning, or once it has `begun` behind the last key. `again`: as in At.
+fn place(d: &Data, ix: &Index, (lo, hi): (&[u8], &[u8]), back: bool, begun: bool, key: &mut Vec<u8>, again: &mut bool) -> Pos {
+    let t = &ix.tree;
+    if !std::mem::take(again) && begun && !d.loose && d.by_id.as_deref().is_some_and(|i| std::ptr::eq(i, ix)) {
+        // The document may have been deleted and stored again since the last batch, under another record id.
+        // Nobody wants to see it twice.
+        let n = key.len() - 4;
+        key[n..].fill(if back { 0 } else { 255 });
+    }
+    match (begun, back) {
+        (false, false) => t.seek(lo),
+        (false, true) => t.seek_back(hi),
+        (true, false) => {
+            key.push(0); // just past the last key
+            t.seek(key)
+        }
+        (true, true) => t.seek_back(key),
+    }
+}
 /// Reading a snapshot: records given so far, and at the end those whose newest version is not the one to see.
 #[derive(Default)]
 struct Past {
@@ -215,6 +234,45 @@ impl Scan {
             ([Access::Text(s)], Some(h)) if run.view.is_none() && h.current(d) => &s.rest,
             _ => m,
         }
+    }
+    /// Goes past documents that are to be skipped by the keys of an index alone, where each key there is that of a match. Gives how
+    /// many keys it has passed and as how many looks at a document that counts. None: the next one has to be looked at.
+    pub(super) fn pass_over(&mut self, d: &Data, m: &M, skip: &mut i64) -> Option<(u64, u64)> {
+        const STEP: i64 = 1 << 18; // about 0.1 ms, as writers wait meanwhile
+        let ([Access::Index { name, ranges, skip: 0, back, .. }], at) = (&self.access[..], &mut self.at) else { return None };
+        if self.leap.is_some() || self.branch > 0 || at.again {
+            return None;
+        }
+        let ix = d.index(name).filter(|i| i.done() && (at.born == 0 || at.born == i.born) && matches!(i.def.kind, Kind::Plain))?;
+        let (lo, hi) = if *back { ranges.get(ranges.len().checked_sub(at.n + 1)?) } else { ranges.get(at.n) }?;
+        let known = matches!(m, M::True) || if self.seen.is_some() { ix.leads(m, lo, hi) } else { ix.tells(m, lo, hi) };
+        if !known {
+            return None;
+        }
+        let t = &ix.tree;
+        at.born = ix.born;
+        let (mut n, mut last, mut cost) = (0, Pos::END, 0);
+        if lo < hi {
+            let mut p = place(d, ix, (lo, hi), *back, at.begun, &mut at.key, &mut at.again);
+            let end = if *back { t.seek_back(lo) } else { t.seek(hi) };
+            if let Some(seen) = &mut self.seen {
+                // a document that was met before doesn't count again
+                while p != end && p != Pos::END && *skip > 0 && n < STEP as usize / 32 {
+                    *skip -= seen.insert(t.rid_at(p)) as i64;
+                    (n, last) = (n + 1, p);
+                    p = if *back { t.prev(p) } else { t.next(p) };
+                }
+                cost = n / 8;
+            } else {
+                (n, last) = t.pass(p, end, *back, STEP.min(*skip) as usize);
+                *skip -= n as i64;
+                cost = n / 64;
+            }
+        }
+        at.begun = n > 0 && t.read(last, &mut at.key);
+        // else that was the end of the range
+        at.n += !at.begun as usize;
+        Some((n as u64, cost as u64))
     }
     /// Looks at up to CHUNK entries under one lock, passing each match on until f says stop.
     pub(super) fn step(&mut self, c: &Coll, d: &Data, log: &Log, m: &M, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
@@ -648,21 +706,7 @@ impl Scan {
                         continue;
                     };
                     let t = &ix.tree;
-                    if !std::mem::take(&mut at.again) && at.begun && !d.loose && d.by_id.as_deref().is_some_and(|i| std::ptr::eq(i, ix)) {
-                        // The document may have been deleted and stored again since the last batch, under another record id.
-                        // Nobody wants to see it twice.
-                        let n = at.key.len() - 4;
-                        at.key[n..].fill(if *back { 0 } else { 255 });
-                    }
-                    let mut p = match (at.begun, *back) {
-                        (false, false) => t.seek(lo),
-                        (false, true) => t.seek_back(hi),
-                        (true, false) => {
-                            at.key.push(0); // just past the last key
-                            t.seek(&at.key)
-                        }
-                        (true, true) => t.seek_back(&at.key),
-                    };
+                    let mut p = place(d, ix, (lo, hi), *back, at.begun, &mut at.key, &mut at.again);
                     at.begun = true;
                     let step = |p| if *back { t.prev(p) } else { t.next(p) };
                     // the last of a group is known without looking only where the filter leaves none out

@@ -430,7 +430,14 @@ impl Tree<'_> {
             x = self.plain("SORT", &mut more, x);
         }
         if s.skip > 0 && s.name != "COUNT" {
-            x = self.plain("SKIP", &mut |o| o.int("skipAmount", s.skip), x);
+            // where the keys of an index tell which documents these are, only those after them are read
+            let by_keys = p.sorted && matches!(p.access, Access::Index { skip: 0, .. }) && get(&x, b"stage").is_some_and(|s| s.as_str() == Some("FETCH")) && get(&x, b"filter").is_none();
+            let scan = get(&x, b"inputStage").filter(|i| by_keys && get(i.v, b"stage").is_some_and(|s| s.as_str() == Some("IXSCAN"))).map(|i| i.v.to_vec());
+            let skip = |x| self.plain("SKIP", &mut |o| o.int("skipAmount", s.skip), x);
+            x = match scan {
+                Some(scan) => self.fetch(&NONE, skip(scan)),
+                None => skip(x),
+            };
         }
         if s.keys {
             x = self.plain("RETURN_KEY", &mut |_| {}, x);

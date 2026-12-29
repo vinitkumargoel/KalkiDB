@@ -138,6 +138,20 @@ impl Node {
     fn all(&self) -> Vec<Vec<u8>> {
         (0..self.n()).map(|i| self.full(i)).collect()
     }
+    /// The bytes() of a node with the entries of both, neither of which is empty. In an inner node the first of `r` has `sep` as its
+    /// separator then.
+    fn joined(l: &Node, r: &Node, sep: &[u8]) -> usize {
+        let whole = |n: &Node| n.data.len() + n.n() * n.prefix.len();
+        let (first, mut last, mut len) = (l.full(0), r.full(r.n() - 1), whole(l) + whole(r));
+        if !l.leaf {
+            len = len + sep.len() + 4 - r.prefix.len() - r.tail(0).len();
+            if r.n() == 1 {
+                last = [sep, &[0; 4]].concat();
+            }
+        }
+        let n = l.n() + r.n();
+        len + 2 * n - n * common(&first[..first.len() - 4], &last[..last.len() - 4])
+    }
 }
 
 pub struct Tree {
@@ -349,17 +363,17 @@ impl Tree {
                 let (l, r) = (pn.child(li), pn.child(li + 1));
                 // an inner node's first separator may be empty: give it the one its parent holds
                 let sep = pn.full(li + 1);
-                let mut keys = self.nodes[l as usize].all();
-                let mut rk = self.nodes[r as usize].all();
-                if !self.nodes[l as usize].leaf {
+                let (ln, rn) = (&self.nodes[l as usize], &self.nodes[r as usize]);
+                // (a small node beside a full one comes here with each delete, so its keys are not copied to find that out)
+                if Node::joined(ln, rn, &sep[..sep.len() - 4]) > MAX_BYTES * 3 / 4 {
+                    return true;
+                }
+                let (mut keys, mut rk) = (ln.all(), rn.all());
+                if !ln.leaf {
                     let c = rk[0][rk[0].len() - 4..].to_vec();
                     rk[0] = [&sep[..sep.len() - 4], &c[..]].concat();
                 }
                 keys.append(&mut rk);
-                let p0 = common(&keys[0][..keys[0].len() - 4], &keys[keys.len() - 1][..keys[keys.len() - 1].len() - 4]);
-                if keys.iter().map(|k| k.len() - p0 + 2).sum::<usize>() > MAX_BYTES * 3 / 4 {
-                    return true;
-                }
                 self.edit(l, |n| n.fill(keys.iter().map(|k| &k[..])));
                 self.drop_child(p, li + 1);
                 self.unlink(r);
@@ -473,6 +487,24 @@ impl Tree {
             p = self.settle(Pos { node: p.node, i: last });
         }
         None
+    }
+    /// Goes past up to `most` entries, from p on and not to `end` or past it, by whole leaves. Gives how many these were, and the last.
+    pub fn pass(&self, mut p: Pos, end: Pos, back: bool, most: usize) -> (usize, Pos) {
+        let (mut n, mut last) = (0, p);
+        while p.node != NONE && p != end && n < most {
+            // what is left of this leaf, or of what comes before the end in it
+            let here = match (back, p.node == end.node) {
+                (false, true) => end.i - p.i,
+                (false, false) => self.nodes[p.node as usize].n() - p.i,
+                (true, true) => p.i - end.i,
+                (true, false) => p.i + 1,
+            };
+            let some = here.min(most - n);
+            n += some;
+            last = Pos { node: p.node, i: if back { p.i + 1 - some } else { p.i + some - 1 } };
+            p = if back { self.prev(last) } else { self.next(last) };
+        }
+        (n, last)
     }
     /// Roughly how many entries there are from lo up to hi, from the nodes on the way down to both.
     pub fn guess(&self, lo: &[u8], hi: &[u8]) -> usize {
@@ -764,6 +796,37 @@ mod tests {
             }
         }
     }
+    /// The size that take() goes by is that of the node it makes.
+    #[test]
+    fn knows_the_size_of_joined_nodes() {
+        for mode in 0..5 {
+            let (mut t, mut r) = (Tree::default(), 3 + mode as u64);
+            let mut had = BTreeSet::new();
+            for _ in 0..20_000 {
+                let k = key(&mut r, mode);
+                if had.insert(k.clone()) {
+                    t.insert(&k);
+                }
+            }
+            for p in t.nodes.iter().filter(|n| !n.leaf) {
+                for i in 1..p.n() {
+                    let (l, r, sep) = (&t.nodes[p.child(i - 1) as usize], &t.nodes[p.child(i) as usize], p.full(i));
+                    let sep = &sep[..sep.len() - 4];
+                    let mut keys = r.all();
+                    if !l.leaf {
+                        keys[0] = [sep, &r.child(0).to_be_bytes()].concat();
+                    }
+                    let keys = [l.all(), keys].concat();
+                    // (a node of more than 64 KB can't be made)
+                    if Node::joined(l, r, sep) < 60_000 {
+                        let mut n = Node::default();
+                        n.fill(keys.iter().map(|k| &k[..]));
+                        assert_eq!(Node::joined(l, r, sep), n.bytes());
+                    }
+                }
+            }
+        }
+    }
     fn same(t: &Tree, m: &BTreeSet<Vec<u8>>) {
         assert_eq!(t.len, m.len());
         assert_eq!(t.held, t.nodes.iter().map(Node::mem).sum::<usize>(), "memory is counted wrong");
@@ -874,6 +937,20 @@ mod tests {
                         (on, n) = (next, n + some);
                     }
                     assert_eq!((n, t.count_on(&k, &to, usize::MAX)), (want, (want, None)));
+                    // the same number of keys is passed as going one by one does, both ways
+                    if k < to {
+                        for most in [1, 7, 300, usize::MAX] {
+                            for back in [false, true] {
+                                let (from, end) = if back { (t.seek_back(&to), t.seek_back(&k)) } else { (t.seek(&k), t.seek(&to)) };
+                                let (mut p, mut one) = (from, (0, from));
+                                while p != end && one.0 < most {
+                                    one = (one.0 + 1, p);
+                                    p = if back { t.prev(p) } else { t.next(p) };
+                                }
+                                assert!(t.pass(from, end, back, most) == one, "passed another number");
+                            }
+                        }
+                    }
                 }
             }
             same(&t, &m);
