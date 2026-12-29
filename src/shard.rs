@@ -18,7 +18,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 /// What the shard keeps for itself: its name and where the config servers are.
-const OWN: &str = "config.shardIdentity";
+pub const OWN: &str = "config.shardIdentity";
 /// Ranges whose documents are not, or not yet, this shard's.
 pub const RANGES: &str = "config.rangeDeletions";
 /// Statements of retryable writes that gave a document a shard key of another shard, with the document before and after:
@@ -212,11 +212,11 @@ pub fn narrowed() -> bool {
 pub fn many(on: bool) {
     MANY.set(on);
 }
-/// Refuses a new version of a document that belongs to another shard.
 /// Does this server belong to a sharded cluster, and the command come from a router?
 pub fn on() -> bool {
     ON.get()
 }
+/// Refuses a new version of a document that belongs to another shard.
 pub fn stays(ns: &str, old: &[u8], new: &[u8]) -> Res<()> {
     if !ON.get() {
         return Ok(());

@@ -15,7 +15,7 @@
 //!
 //! In a packed segment (see packed.rs) the changes go over a block whenever it is unpacked, and over those that are unpacked already.
 //!
-//! Where the newest segment is written through its map ([sys::DIRECT], Windows), all documents are written whole.
+//! Where [sys::PATCHES] is false (Windows, macOS), all documents are written whole, and data with patches is refused.
 //!
 //! Segments that may hold patches have the feature PATCHED. Programs that don't know it would show the documents as they were.
 use super::*;
@@ -23,7 +23,6 @@ use super::*;
 pub(super) const PATCHED: u32 = 2;
 /// Smaller documents are written whole. A page of memory for each would be more than they take on the disk.
 pub const LEAST: usize = if cfg!(feature = "tiny-segments") { 256 } else { 4096 };
-const PAGE: u64 = 4096;
 const HEAD: usize = 12;
 /// Ranges with no more than this between them become one.
 const NEAR: u32 = 12;
@@ -55,10 +54,14 @@ pub(super) struct Patches {
     /// How many pages there are, and may be.
     used: AtomicU64,
     most: u64,
+    /// Bytes in a page: 4 KB, or up to 64 KB on some ARM machines. What goes back to showing the file goes by whole pages of the system.
+    page: u64,
 }
 impl Patches {
     pub(super) fn new() -> Patches {
-        Patches { slots: Mutex::default(), some: AtomicUsize::new(0), used: AtomicU64::new(0), most: if cfg!(feature = "tiny-segments") { 100 } else { (crate::work::machine() / 32 / PAGE).max(1024) } }
+        let page = sys::page_size();
+        let most = if cfg!(feature = "tiny-segments") { 100 } else { (crate::work::machine() / 32 / page).max(1024) };
+        Patches { slots: Mutex::default(), some: AtomicUsize::new(0), used: AtomicU64::new(0), most, page }
     }
     /// Are there patched documents in the slot, or have there been?
     pub(super) fn has(&self, slot: usize) -> bool {
@@ -129,8 +132,8 @@ impl<'a> Patch<'a> {
         Some(d)
     }
     /// The pages of the slot that it changes, given where the document begins there.
-    fn pages(&self, doc: u64) -> BTreeSet<u32> {
-        self.ranges.iter().filter(|r| !r.1.is_empty()).flat_map(|(at, b)| ((doc + *at as u64) / PAGE) as u32..=((doc + *at as u64 + b.len() as u64 - 1) / PAGE) as u32).collect()
+    fn pages(&self, doc: u64, page: u64) -> BTreeSet<u32> {
+        self.ranges.iter().filter(|r| !r.1.is_empty()).flat_map(|(at, b)| ((doc + *at as u64) / page) as u32..=((doc + *at as u64 + b.len() as u64 - 1) / page) as u32).collect()
     }
 }
 /// The payload that says all of the earlier one and the edits, which are in order and apart. `doc`: the document so far.
@@ -167,7 +170,7 @@ impl Log {
     pub fn patch(&self, coll: u32, rid: u32, off: u64, was: Option<u64>, edits: &[Edit]) -> Res<Option<u64>> {
         let (slot, doc) = ((off / SEG) as usize, off % SEG + RHDR as u64);
         let base = self.rec(off);
-        if sys::DIRECT || base.data.len() < LEAST || self.format(slot) < FORMAT || !base.tail.is_empty() {
+        if !sys::PATCHES || base.data.len() < LEAST || self.format(slot) < FORMAT || !base.tail.is_empty() {
             return Ok(None);
         }
         let old = match was {
@@ -184,7 +187,7 @@ impl Log {
             return Ok(None);
         }
         let this = Patch::read(&new).unwrap();
-        let (now, had) = (this.pages(doc), old.as_ref().map(|p| p.pages(doc)).unwrap_or_default());
+        let (now, had) = (this.pages(doc, self.patches.page), old.as_ref().map(|p| p.pages(doc, self.patches.page)).unwrap_or_default());
         let more = now.difference(&had).count() as u64;
         if more > 0 && self.patches.used.load(Relaxed) + more > self.patches.most {
             return Ok(None);
@@ -261,6 +264,9 @@ impl Log {
         let (slot, base) = ((off / SEG) as usize, self.rec(off));
         let this = Patch::read(self.rec(patch).data).filter(|p| (p.sum, p.len as usize) == (self.sum(off), base.data.len()));
         let Some(this) = this else { return Ok(false) };
+        if !sys::PATCHES {
+            return Err(io::Error::other("this database has small changes in large documents, which were made on Linux and can't be read on this system yet. On Linux, --repairTo <new directory> writes a copy without them"));
+        }
         let (packed, doc) = (self.packs.is_packed(slot), off % SEG + RHDR as u64);
         let mut slots = self.patches.slots.lock().unwrap();
         if !slots.contains_key(&slot) {
@@ -272,7 +278,7 @@ impl Log {
             self.patches.some.fetch_add(1, Release);
         }
         let own = slots.entry(slot).or_default();
-        for p in this.pages(doc) {
+        for p in this.pages(doc, self.patches.page) {
             let n = own.pages.entry(p).or_default();
             *n += 1;
             if *n == 1 {
@@ -297,9 +303,10 @@ impl Log {
         let mut slots = self.patches.slots.lock().unwrap();
         let Some(own) = slots.get_mut(&slot) else { return };
         own.take(doc, &this);
+        let page = self.patches.page;
         // (what push() is yet to map from the file is still memory that has nothing behind it)
         let shown = self.segs[slot].shown.load(Acquire) && !self.packs.is_packed(slot);
-        for p in this.pages(doc) {
+        for p in this.pages(doc, self.patches.page) {
             let Some(n) = own.pages.get_mut(&p) else { continue };
             *n -= 1;
             if *n == 0 {
@@ -308,7 +315,7 @@ impl Log {
                 if shown {
                     // SAFETY: a page of a private mapping of a file, which comes back as the file has it. No other document that
                     // is in use has changes there.
-                    unsafe { sys::disown(self.addr(slot as u64 * SEG + p as u64 * PAGE), PAGE as usize) };
+                    unsafe { sys::disown(self.addr(slot as u64 * SEG + p as u64 * page), page as usize) };
                 }
             }
         }
@@ -348,7 +355,8 @@ impl Log {
         }
         let slots = self.patches.slots.lock().unwrap();
         let Some(own) = slots.get(&slot) else { return Ok(false) };
-        let mine: Vec<u64> = own.pages.keys().map(|p| *p as u64 * PAGE).filter(|p| (from..to).contains(p)).collect();
+        let page = self.patches.page;
+        let mine: Vec<u64> = own.pages.keys().map(|p| *p as u64 * page).filter(|p| (from..to).contains(p)).collect();
         if mine.is_empty() {
             return self.own_pages(slot, file, from, to).map(|_| true);
         }
@@ -357,7 +365,7 @@ impl Log {
         let write = |new: *mut u8| {
             for p in mine {
                 // SAFETY: both are pages of maps of ours, and `slots` is locked, so nobody writes to them.
-                unsafe { std::ptr::copy_nonoverlapping(self.addr(slot as u64 * SEG + p), new.add((p - from) as usize), PAGE as usize) };
+                unsafe { std::ptr::copy_nonoverlapping(self.addr(slot as u64 * SEG + p), new.add((p - from) as usize), page as usize) };
             }
         };
         // SAFETY: a part of our reservation, which shows the same bytes then.

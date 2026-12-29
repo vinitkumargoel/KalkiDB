@@ -439,18 +439,35 @@ struct Column {
     used: AtomicU64,
 }
 impl Column {
-    fn room(&mut self, n: usize) {
+    /// Has places for `n` rows. When it has to grow, then for all `all` at once: for a moment both the old and the new list are there.
+    fn room(&mut self, n: usize, all: usize) {
+        fn grow<T: Clone>(v: &mut Vec<T>, n: usize, all: usize, none: T) {
+            if v.capacity() < n {
+                let more = if v.is_empty() { all } else { all.max(n + n / 8) };
+                v.reserve_exact(more.next_multiple_of(WORD) - v.len());
+            }
+            v.resize(n, none);
+        }
         let n = n.next_multiple_of(WORD);
         match &mut self.body {
-            Body::Dict(d) if d.codes.len() < n => d.codes.resize(n, ABSENT),
+            Body::Dict(d) if d.codes.len() < n => grow(&mut d.codes, n, all, ABSENT),
             Body::Num(x) if x.vals.len() < n => {
-                x.vals.resize(n, 0);
+                grow(&mut x.vals, n, all, 0);
                 if let Some(t) = &mut x.tags {
-                    t.resize(n, PLAIN);
+                    grow(t, n, all, PLAIN);
                 }
             }
-            Body::Hash(h) if h.len() < n => h.resize(n, NO_ROW),
+            Body::Hash(h) if h.len() < n => grow(h, n, all, NO_ROW),
             _ => {}
+        }
+    }
+    /// The most bytes that it may have to ask for at once to have `all` rows, also if its values turn out to be numbers.
+    fn wants(&self, all: usize) -> usize {
+        let more = |have: usize, each: usize| if have < all { (all + all / 8 + WORD) * each } else { 0 };
+        match &self.body {
+            Body::Dict(d) => more(d.codes.capacity(), 2) + (all + WORD) * 9,
+            Body::Num(x) => more(x.vals.capacity(), 9),
+            Body::Hash(h) => more(h.capacity(), 4),
         }
     }
     fn is_odd(&self, i: usize) -> bool {
@@ -533,7 +550,8 @@ impl Column {
                 t => t,
             };
             let mut x = Num::new(t);
-            x.vals = vec![0; d.codes.len()];
+            x.vals = Vec::with_capacity(d.codes.capacity());
+            x.vals.resize(d.codes.len(), 0);
             for i in 0..n {
                 match d.codes[i] {
                     ABSENT => {}
@@ -630,6 +648,17 @@ impl Store {
             self.clear();
         }
         let ids = &d.ids;
+        // A server that may have no more memory ends when it asks for some, but it can do without columns. What else goes on needs a part.
+        let wants = self.cols.iter().filter(|c| paths.contains(&&*c.path.s) || c.rows > 0).map(|c| c.wants(ids.len())).sum::<usize>();
+        if wants > 0 && Vec::<u8>::new().try_reserve_exact(wants.saturating_add((work::machine() / 8).clamp(16 << 20, 1 << 30) as usize)).is_err() {
+            FULL.store(seconds(), Relaxed);
+            for c in self.cols.drain(..) {
+                self.heat.entry(c.path.s).or_default().1 = seconds() + 60;
+            }
+            self.clear();
+            self.tally();
+            return false;
+        }
         let mut c = ids.marks.changed.lock().unwrap();
         while let Some(rid) = c.list.pop() {
             c.bits[rid as usize / 64] &= !(1 << (rid % 64));
@@ -685,7 +714,7 @@ impl Store {
             let names: Vec<Box<[u8]>> = flat.iter().map(|c| c.path.segs[0].clone()).collect();
             let names = Names::new(names.iter().map(|n| &n[..]));
             let mut found = vec![El::MISSING; flat.len()];
-            flat.iter_mut().chain(&mut deep).for_each(|c| c.room(from + k));
+            flat.iter_mut().chain(&mut deep).for_each(|c| c.room(from + k, n));
             for (j, &o) in offs[..k].iter().enumerate() {
                 if let Some(&o) = offs[..k].get(j + 8).filter(|o| **o != 0) {
                     log.near(o, 4);
@@ -794,7 +823,8 @@ impl Pace {
     }
     /// After each step, with no lock held. `done` rows of `all` have been looked at.
     fn step(&mut self, news: &News, done: usize, all: usize) {
-        const LOOK: Duration = Duration::from_millis(1);
+        /// Work in smaller bits takes far longer, as the processor's caches are cold after each rest.
+        const LOOK: Duration = Duration::from_millis(4);
         /// It rests so many times as long as it has worked.
         const REST: u32 = 7;
         let now = crate::sys::worked();
@@ -810,7 +840,7 @@ impl Pace {
             }
             let end = Instant::now() + ((now - self.rested) * REST).min(Duration::from_millis(35));
             while news.wanted.load(Relaxed) == 0 && Instant::now() < end {
-                std::thread::sleep(LOOK);
+                std::thread::sleep(Duration::from_millis(1));
             }
             self.rested = now;
         }
@@ -900,6 +930,8 @@ impl Columns {
 pub fn early(done: u64, all: u64) -> bool {
     done <= all / 2
 }
+/// A query reads for so long before it tells from that how long it would take: the first documents are no measure.
+const SOME: Duration = Duration::from_millis(8);
 /// What a query waits for that has begun to read the documents, because the columns for it are still being made. Once they are there
 /// it may be faster to begin again with them.
 pub struct Wish {
@@ -909,30 +941,39 @@ pub struct Wish {
     values: usize,
     /// How long this thread had worked when it began, and whether it has thought about waiting.
     began: Duration,
+    since: Instant,
     thought: bool,
+    /// How many documents the command had read by then.
+    pub from: u64,
+    /// The columns were already being made for an earlier query, so more of the kind are likely to come.
+    again: bool,
     /// Columns are sure to do for the query, so that it may wait for them.
     pub sure: bool,
 }
 impl Wish {
-    fn new(d: &Data, names: &[&str], values: usize) -> Wish {
+    fn new(d: &Data, names: &[&str], values: usize, last: Option<Wish>, run: &Run) -> Wish {
         let news = d.cols.news.clone();
-        Wish { seen: news.turns.load(Acquire), news, names: names.iter().map(|n| n.to_string()).collect(), values, began: crate::sys::worked(), thought: false, sure: true }
+        if let Some(w) = last.filter(|w| Arc::ptr_eq(&w.news, &news) && w.names == names && w.values == values && w.seen == news.turns.load(Acquire)) {
+            return w;
+        }
+        Wish { from: run.docs, again: !run.gave, seen: news.turns.load(Acquire), news, names: names.iter().map(|n| n.to_string()).collect(), values, began: crate::sys::worked(), since: Instant::now(), thought: false, sure: true }
     }
     /// Is there something new since the last look?
     #[inline]
     pub fn rings(&self) -> bool {
-        self.news.turns.load(Relaxed) != self.seen || !self.thought && self.news.left.load(Relaxed) != 0
+        self.news.turns.load(Relaxed) != self.seen || !self.thought && self.news.left.load(Relaxed) != 0 && self.since.elapsed() >= SOME
     }
     /// Where the query and the thread that makes the columns are in each other's way, the query waits if it would take half as long again
-    /// by itself. It has read `done` documents of `all`. No lock may be held.
+    /// by itself. If it is not the first to want them, it may also lose a quarter, once, for those that follow. It has read `done` documents of `all`. No lock may be held.
     pub fn wait(&mut self, done: u64, all: u64, run: &mut Run) -> Res<()> {
         let left = self.news.left.load(Relaxed);
-        if self.thought || left == 0 || self.news.turns.load(Acquire) != self.seen {
+        if self.thought || left == 0 || self.since.elapsed() < SOME || self.news.turns.load(Acquire) != self.seen {
             return Ok(());
         }
         self.thought = true;
         let mine = (crate::sys::worked() - self.began).as_nanos() as u64 / done.max(1) * all.saturating_sub(done);
-        if !self.sure || mine / 3 * 2 < left {
+        let most = if self.again { mine / 4 * 5 } else { mine / 3 * 2 };
+        if !self.sure || most < left {
             return Ok(());
         }
         self.news.wanted.fetch_add(1, Relaxed);
@@ -1102,7 +1143,7 @@ pub enum Reads {
 /// then, and `run.wish` says what to look out for.
 pub fn prepare(c: &Arc<Coll>, db: &Db, paths: &[String], values: usize, reads: Reads, run: &mut Run) -> Res<bool> {
     let must = values > 0;
-    run.wish = None;
+    let last = run.wish.take();
     if paths.is_empty() || run.view.is_some() || c.capped.is_some() || crate::collation::current().is_some() || held().1 == 0 || must && !paths.iter().all(|p| plain(p)) {
         return Ok(false);
     }
@@ -1133,7 +1174,7 @@ pub fn prepare(c: &Arc<Coll>, db: &Db, paths: &[String], values: usize, reads: R
             s.clear();
         }
         if s.cols.iter().any(|c| c.wished && names.contains(&&*c.path.s)) {
-            run.wish = Some(Wish::new(&d, &names, values));
+            run.wish = Some(Wish::new(&d, &names, values, last, run));
             return Ok(false);
         }
         let now = seconds();
@@ -1200,7 +1241,8 @@ pub fn prepare(c: &Arc<Coll>, db: &Db, paths: &[String], values: usize, reads: R
             if !here {
                 db.maker.give(c, &names, values);
                 s.cols.iter_mut().filter(|c| names.contains(&&*c.path.s)).for_each(|c| c.wished = true);
-                run.wish = Some(Wish::new(&d, &names, values));
+                run.gave = true;
+                run.wish = Some(Wish::new(&d, &names, values, None, run));
                 return Ok(false);
             }
             if !run.stays() {
@@ -2199,7 +2241,7 @@ mod tests {
                     o
                 });
                 let row = if i < n { i } else { (random() * n as f64) as usize };
-                c.room(row + 1);
+                c.room(row + 1, row + 1);
                 c.put(row, doc.as_deref());
                 if i < n {
                     c.rows += 1;

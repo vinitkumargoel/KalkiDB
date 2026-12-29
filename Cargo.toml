@@ -23,8 +23,8 @@ libmimalloc-sys = { version = "=0.1.49", default-features = false, features = ["
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
-    "Wdk_System_SystemServices", "Win32_Foundation", "Win32_Media", "Win32_Networking_WinSock", "Win32_Security_Cryptography", "Win32_Storage_FileSystem",
-    "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_Kernel", "Win32_System_Memory", "Win32_System_ProcessStatus",
+    "Wdk_System_SystemServices", "Win32_Foundation", "Win32_Security", "Win32_Media", "Win32_Networking_WinSock", "Win32_Security_Cryptography", "Win32_Storage_FileSystem",
+    "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Kernel", "Win32_System_Memory", "Win32_System_ProcessStatus",
     "Win32_System_SystemInformation", "Win32_System_Threading",
 ] }
 # epoll for Windows, made of a completion port: the event loops are written for readiness. The patch lets another thread wake one

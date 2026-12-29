@@ -10,7 +10,7 @@ What to know before you move an application over. [compatibility.md](compatibili
   move all the time too. Neither loses data: try again when there is less to do.
 - **Replica sets** work (`--replSet`, with `--keyFile` when users sign in), but a MongoDB server cannot be a member of one.
   [replication.md](replication.md) lists where they differ. After a failover, a snapshot session may be refused as too old,
-  which MongoDB would go on with.
+  which MongoDB would go on with. [What each failure does](high-availability.md)
 
 ## Data and memory
 
@@ -30,6 +30,8 @@ What to know before you move an application over. [compatibility.md](compatibili
   server is stopped and leave them out of copies of a backup. The first start then builds the indexes. They hold values of your documents, so keep them as private as the data.
 - All cores build the indexes, also those of a single collection. That needs memory for a moment beside what the indexes keep: opening 3 million
   documents with 3 extra indexes that were not saved took up to 390 MB instead of 209 MB on 4 cores. When too little is left, large indexes are built one after the other.
+- `createIndexes` uses all cores that have nothing else to do and holds keys in memory to sort them: at most a sixteenth of the memory that is free, and never more than
+  192 MB, beside the index itself. With 1 million documents that was 28 MB for a number and 116 MB for an array of strings. Collections that are capped are read by one core.
 - **New documents are refused when indexes fill the memory**, with code 146, instead of the system ending the server, which could then not start
   again. The limit is three quarters of the machine's or container's memory and leaves at least 128 MB of it, or half of a machine with less than 256 MB. `--memoryLimit <megabytes>` sets
   another, and 0 turns it off. Reads, deletes and updates that need no more index memory go on. The log warns from 90% on. Only indexes and the
@@ -37,7 +39,7 @@ What to know before you move an application over. [compatibility.md](compatibili
 - **Small changes in large documents** are written without the rest of the document, from 4 KB on. That is so for `$inc`, `$set`, `$mul`, `$min`, `$max`,
   `$bit` and `$currentDate` when every new value has the type and size of the old one: numbers, dates, booleans, ids and strings of the same length. Other
   changes, such as `$push` and longer strings, write the whole document, and so do all changes in a replica set, in transactions, in capped collections and
-  where a validator looks at the document.
+  where a validator looks at the document, and everything on Windows and macOS.
 - Each document changed that way takes 4 KB of memory or a little more, up to a 32nd of the machine's in all. When that is used up, documents are written
   whole, and in the background those that were changed the longest ago. `db.serverStatus().kalkidb.changedPages` tells how many pages of 4 KB there are.
 - **Older versions can't open the data** once such a change was made. They say so and change nothing. `--repairTo` of this version writes a copy without such changes, which they can open.

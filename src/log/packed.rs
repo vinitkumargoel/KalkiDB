@@ -33,6 +33,14 @@ const AWAY: u8 = 2;
 /// Someone is bringing it or taking it away.
 const BUSY: u8 = 3;
 
+/// So many microseconds for a block are long: only a disk with an arm needs them, or one far away. (The tests take every disk for one.)
+const SLOW: u64 = if cfg!(feature = "tiny-segments") { 1 } else { 1000 };
+/// At the start the disk took so long to find a file.
+pub(super) static FAR: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn is_slow(start: Instant) -> bool {
+    start.elapsed().as_micros() as u64 > SLOW
+}
 /// A packed file.
 pub(super) struct Pack {
     file: File,
@@ -42,6 +50,8 @@ pub(super) struct Pack {
     pub(super) len: u64,
     /// And now.
     pub(super) size: u64,
+    /// The disk took long for a block.
+    slow: AtomicBool,
 }
 fn damaged(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what)
@@ -69,7 +79,7 @@ impl Pack {
             (next - n as u64, n, rd64(&e[4..]))
         });
         let at = at.collect();
-        Ok(Some(Pack { file: file.try_clone()?, at, len, size: next }))
+        Ok(Some(Pack { file: file.try_clone()?, at, len, size: next, slow: AtomicBool::new(FAR.load(Relaxed)) }))
     }
     /// Unpacks a block. What lies behind the end of the segment is zero.
     fn read(&self, block: usize, sum: shred::Sum, out: &mut Vec<u8>) -> io::Result<()> {
@@ -78,7 +88,11 @@ impl Pack {
         let want = self.len.saturating_sub(block as u64 * BLOCK).min(BLOCK) as usize;
         if want > 0 {
             let mut z = vec![0; n];
+            let start = Instant::now();
             self.file.read_exact_at(&mut z, at)?;
+            if is_slow(start) {
+                self.slow.store(true, Relaxed);
+            }
             if shred::seal(&z) != seal || shred::unpack(&z, sum, out).is_none() || out.len() != want {
                 return Err(damaged("a compressed block is damaged"));
             }
@@ -119,7 +133,9 @@ pub(super) struct Packs {
     /// What is new in documents since the segments were written.
     patches: Arc<super::Patches>,
     held: AtomicUsize,
-    most: usize,
+    /// How many there may be: `half` as a rule.
+    most: AtomicUsize,
+    half: usize,
     /// Stretches of unpacked blocks next to each other, about, and how many there may be: each takes up to two mappings.
     runs: AtomicI64,
     most_runs: i64,
@@ -130,6 +146,8 @@ pub(super) struct Packs {
     /// The thread that lets go of blocks, and how many it is to leave. usize::MAX: it has nothing to do.
     maid: OnceLock<Thread>,
     leave: AtomicUsize,
+    /// The thread that reads all compressed files. See warm().
+    reader: OnceLock<Thread>,
     closed: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
     process: u32,
@@ -189,6 +207,7 @@ pub(super) fn bring_soon(at: usize, n: usize) -> bool {
 impl Packs {
     pub(super) fn new(base: usize, slots: usize, patches: Arc<super::Patches>) -> Arc<Packs> {
         let most = ((crate::work::machine() / 2 / BLOCK) as usize).max(16);
+        let half = if cfg!(feature = "tiny-segments") { 12 } else { most };
         let zeros = |n: usize| -> Box<[AtomicU8]> {
             // SAFETY: zero is a valid value, and memory that nobody touches costs nothing.
             unsafe { Box::<[AtomicU8]>::new_zeroed_slice(n).assume_init() }
@@ -203,13 +222,15 @@ impl Packs {
             patches,
             held: AtomicUsize::new(0),
             // the tests' data would all fit, and nothing would ever go
-            most: if cfg!(feature = "tiny-segments") { 12 } else { most },
+            most: AtomicUsize::new(half),
+            half,
             runs: AtomicI64::new(0),
             most_runs: (sys::mappings().saturating_sub(16 << 10) / 2).max(16) as i64,
             lenient: AtomicBool::new(true),
             queue: Mutex::default(),
             bell: Condvar::new(),
             maid: OnceLock::new(),
+            reader: OnceLock::new(),
             leave: AtomicUsize::new(usize::MAX),
             closed: AtomicBool::new(false),
             threads: Mutex::default(),
@@ -239,7 +260,7 @@ impl Packs {
     }
     /// So many blocks one reader may ask for at a time.
     fn share(&self) -> usize {
-        self.most / 8 + 1
+        self.most.load(Relaxed) / 8 + 1
     }
     /// See above. The first part always stays.
     pub(super) fn fit(&self, want: &mut Vec<(usize, usize)>, share: usize) {
@@ -292,6 +313,7 @@ impl Packs {
                 out.clear();
                 out.resize(BLOCK as usize, 0);
             }
+            self.look_at(&pack);
             self.patches.over(b / BLOCKS, b as u64 % BLOCKS as u64 * BLOCK, out);
             self.show(b, out)
         });
@@ -303,14 +325,15 @@ impl Packs {
         let now = self.held.fetch_add(1, Relaxed) + 1;
         self.hand.lock().unwrap().push_back(b as u32);
         let runs = self.runs.fetch_add(self.joins(b), Relaxed);
-        if now > self.most - self.most / 32 {
-            self.leave(self.most - self.most / 16);
+        let most = self.most.load(Relaxed);
+        if now > most - most / 32 {
+            self.leave(most - most / 16);
         } else if runs > self.most_runs {
             self.leave(now - now / 16);
         }
-        if now > self.most {
+        if now > most {
             // the thread is too slow for all who read, so they help it
-            self.trim_some(self.hand.lock().unwrap(), self.most, 8);
+            self.trim_some(self.hand.lock().unwrap(), most, 8);
         }
         // Others need memory too, and unlike the pages of a file these blocks don't make room by themselves.
         static TIMES: AtomicU32 = AtomicU32::new(0);
@@ -321,8 +344,54 @@ impl Packs {
             let all = (0..self.on.len()).filter(|s| self.is_packed(*s)).flat_map(|s| s * BLOCKS..(s + 1) * BLOCKS);
             self.runs.store(all.filter(|b| there(b) && (*b == 0 || !there(&(b - 1)))).count() as i64, Relaxed);
         }
+        if times % 1024 == 0 {
+            self.divide();
+        }
         if times % 128 == 0 && crate::work::free() < crate::work::machine() / 8 {
             self.leave(now / 2);
+        }
+    }
+    /// Divides the memory between unpacked blocks and the compressed files in the system's cache. If all files fit there, they come
+    /// first: to unpack a block again takes a tenth of a millisecond, and to read it from a disk with an arm a hundred times as long.
+    fn divide(&self) -> bool {
+        if cfg!(feature = "tiny-segments") {
+            return true;
+        }
+        let (all, files) = (crate::work::machine(), self.sizes()[1]);
+        let rest = all.saturating_sub(sys::own_memory() + all / 8);
+        let fits = files + all / 16 <= rest;
+        let most = if fits { ((rest - files) / BLOCK) as usize } else { self.half };
+        self.most.store(most.clamp(16, self.half), Relaxed);
+        fits
+    }
+    /// Reads them all if the disk is slow to bring one.
+    fn look_at(&self, pack: &Pack) {
+        if pack.slow.load(Relaxed) && pack.slow.swap(false, Relaxed) {
+            self.reader.get().inspect(|t| t.unpark());
+        }
+    }
+    /// Has the compressed files read into the system's cache, if there is room for all of them. One after the other that takes a disk
+    /// with an arm seconds, and block by block, as queries ask for them, minutes.
+    fn warm(&self) {
+        if !self.divide() {
+            return;
+        }
+        // In between the arm goes to where queries need it. So it gets much at a time, but not more than they can wait for.
+        const LOT: u64 = 8 << 20;
+        let mut b = vec![0; 1 << 20];
+        for slot in (0..SLOTS).filter(|s| self.is_packed(*s)) {
+            let Some((pack, _)) = self.files[slot].read().unwrap().clone() else { continue };
+            let mut at = 0;
+            // (a fault is told when somebody needs the block)
+            while !self.closed.load(Relaxed)
+                && at < pack.size
+            {
+                if at % LOT == 0 {
+                    (0..LOT).step_by(b.len()).for_each(|i| sys::read_soon(&pack.file, at + i, b.len() as u64));
+                }
+                let Ok(n @ 1..) = pack.file.read_at(&mut b, at) else { break };
+                at += n as u64;
+            }
         }
     }
     /// How many more stretches there are with this block than without it.
@@ -481,10 +550,12 @@ impl Packs {
         self.begin()?;
         self.take_off(slot);
         let _hand = self.hand.lock().unwrap();
-        *self.files[slot].write().unwrap() = Some((Arc::new(pack), sum_by(format)));
+        let pack = Arc::new(pack);
+        *self.files[slot].write().unwrap() = Some((pack.clone(), sum_by(format)));
         let room = self.room.get().unwrap();
         // Who reads on without having asked again gets the signal from here on, and waits until the blocks are said to be away.
         self.on[slot].store(true, SeqCst);
+        self.look_at(&pack);
         // SAFETY: replaces a part of our own reservation in one step.
         let r = unsafe {
             let at = slot * SEG as usize;
@@ -559,6 +630,32 @@ impl Packs {
         let maid = std::thread::Builder::new().name("unpack".into()).stack_size(1 << 20).spawn(run)?;
         _ = self.maid.set(maid.thread().clone());
         threads.push(maid);
+        let me = self.clone();
+        let run = move || {
+            sys::patient(19);
+            // Files that have to be read again and again have no room after all. While there are ever more, at a start, it is soon.
+            let (mut pause, mut had) = (Duration::from_secs(10), 0);
+            loop {
+                std::thread::park();
+                let now = me.sizes()[1];
+                me.warm();
+                let rest = if now > had { Duration::from_millis(500) } else { pause };
+                if now == had {
+                    pause = (2 * pause).min(Duration::from_secs(600));
+                }
+                had = now;
+                let end = Instant::now() + rest;
+                while Instant::now() < end && !me.closed.load(Acquire) {
+                    std::thread::park_timeout(end.saturating_duration_since(Instant::now()));
+                }
+                if me.closed.load(Acquire) {
+                    return;
+                }
+            }
+        };
+        let reader = std::thread::Builder::new().name("unpack".into()).stack_size(1 << 20).spawn(run)?;
+        _ = self.reader.set(reader.thread().clone());
+        threads.push(reader);
         for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()).min(8) {
             let me = self.clone();
             let run = move || {
@@ -595,7 +692,7 @@ impl Packs {
             self.closed.store(true, SeqCst);
         }
         self.bell.notify_all();
-        self.maid.get().inspect(|t| t.unpark());
+        self.maid.get().into_iter().chain(self.reader.get()).for_each(|t| t.unpark());
         signal::unwatch(self.base);
         let all = std::mem::take(&mut *self.threads.lock().unwrap());
         all.into_iter().for_each(|t| _ = t.join());

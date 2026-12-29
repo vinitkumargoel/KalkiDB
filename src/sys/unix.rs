@@ -59,6 +59,12 @@ pub unsafe fn map_to_write(_: *mut u8, _: usize, _: &File, _: u64) -> io::Result
 pub fn flush_map(_: *const u8, _: usize) -> io::Result<()> {
     Ok(())
 }
+/// Takes a file away. Its name is free at once.
+pub fn remove(p: &Path) -> io::Result<()> {
+    std::fs::remove_file(p)
+}
+/// What a crash in [remove] has left. Nothing here.
+pub fn remove_rest(_: &Path) {}
 /// Gives a file, which has been flushed, the name of another one in its place. [sync_dir] has that reach the disk.
 pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::rename(from, to)
@@ -155,13 +161,6 @@ pub unsafe fn clear(at: *mut u8, n: usize) -> io::Result<()> {
 pub unsafe fn map_file(at: *mut u8, n: usize, file: &File, from: u64) -> io::Result<()> {
     // SAFETY: the caller sees to it.
     mapped(unsafe { libc::mmap(at.cast(), n, libc::PROT_READ, libc::MAP_SHARED | libc::MAP_FIXED | libc::MAP_NORESERVE, file.as_raw_fd(), from as i64) }).map(|_| ())
-}
-/// The same, but it may be written to: a page that is becomes our own copy, and the file stays as it is.
-/// # Safety
-/// As in [map_file].
-pub unsafe fn map_own(at: *mut u8, n: usize, file: &File, from: u64) -> io::Result<()> {
-    // SAFETY: the caller sees to it.
-    mapped(unsafe { libc::mmap(at.cast(), n, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_FIXED | libc::MAP_NORESERVE, file.as_raw_fd(), from as i64) }).map(|_| ())
 }
 /// The same for a file whose parts are only shown later, with [show]. Until then nothing can be read there.
 /// # Safety
@@ -275,6 +274,18 @@ pub fn most_files() -> u64 {
 pub fn cores() -> i64 {
     // SAFETY: a plain query.
     unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) as i64 }
+}
+/// How often this thread had to make room for another. Always 0 where the system doesn't tell for a single thread.
+pub fn pushed() -> i64 {
+    #[cfg(not(target_os = "linux"))]
+    return 0;
+    // SAFETY: a plain call that fills in what it is given.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let mut u: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_THREAD, &mut u);
+        u.ru_nivcsw as i64
+    }
 }
 /// Threads that `f` starts leave the signals to others, as an application this runs in expects. Not those that a thread brings
 /// upon itself: the one for a file that can't be read ends the process where it is blocked, whatever handles it.

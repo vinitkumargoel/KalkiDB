@@ -7,6 +7,7 @@ use crate::geokeys::{self, Geo};
 use crate::index::{too_large, Def, Keys, MAX_KEY, SEEN_OTHER, cut_key};
 use crate::project::Proj;
 use crate::query::{self, M, P, Path, key_str};
+use crate::sorted::Run;
 use crate::text;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -493,24 +494,11 @@ pub fn text_score(k: &[u8]) -> f64 {
 impl Text {
     pub fn keys(&self, def: &Def, doc: &[u8], k: &mut Keys) -> Res<()> {
         k.seen.iter_mut().for_each(|s| *s = SEEN_OTHER);
-        let value = |(p, _): &(Path, bool)| match plain(doc, p) {
-            Some(e) => Ok(e),
-            None => err(201, format!("Field '{}' of text index contains an array in document: {}", p.s, shown(doc))),
-        };
-        let before = def.key[..self.before].iter().map(value).collect::<Res<Vec<_>>>()?;
-        let after = &def.key[self.before + 2..];
-        let mut tail = vec![];
-        for f in after {
-            encode_dir(&value(f)?, f.1, &mut tail);
-        }
-        let pre = text_prefix(def, before.into_iter());
+        let (pre, tail) = self.around(def, doc)?;
         let mut size = 0;
         let mut add = |term: &str, score: f64| {
             let mut key = Vec::with_capacity(pre.len() + term.len() + 9 + tail.len());
-            key.extend_from_slice(&pre);
-            text_term(&mut key, term);
-            key.extend_from_slice(&(!score.to_bits()).to_be_bytes());
-            key.extend_from_slice(&tail);
+            text_key(&mut key, &pre, term, score, &tail);
             if key.len() > MAX_KEY {
                 cut_key(&mut key);
                 k.cut = true;
@@ -526,6 +514,42 @@ impl Text {
         k.multikey = k.v.len() > 1;
         Ok(())
     }
+    /// What stands before the terms in the keys of a document, and behind their scores.
+    fn around(&self, def: &Def, doc: &[u8]) -> Res<(Vec<u8>, Vec<u8>)> {
+        let value = |(p, _): &(Path, bool)| match plain(doc, p) {
+            Some(e) => Ok(e),
+            None => err(201, format!("Field '{}' of text index contains an array in document: {}", p.s, shown(doc))),
+        };
+        let before = def.key[..self.before].iter().map(value).collect::<Res<Vec<_>>>()?;
+        let mut tail = vec![];
+        for f in &def.key[self.before + 2..] {
+            encode_dir(&value(f)?, f.1, &mut tail);
+        }
+        Ok((text_prefix(def, before.into_iter()), tail))
+    }
+    /// For the documents of a whole collection.
+    pub fn reader(&self) -> text::Reader {
+        text::Reader::large(&self.spec)
+    }
+    /// keys() for many documents, with a reader of its own.
+    pub fn gather(&self, def: &Def, doc: &[u8], reader: &mut text::Reader, told: &mut Keys, run: &mut Run) -> Res<()> {
+        told.seen.iter_mut().for_each(|s| *s = SEEN_OTHER);
+        let (pre, tail) = self.around(def, doc)?;
+        let mut r = Ok(());
+        reader.each(&self.spec, doc, |term, score| {
+            if r.is_ok() {
+                r = run.add(&def.name, |o| text_key(o, &pre, term, score, &tail)).map(|cut| told.cut |= cut);
+            }
+        })?;
+        told.multikey |= run.some() > 1;
+        r
+    }
+}
+fn text_key(o: &mut Vec<u8>, pre: &[u8], term: &str, score: f64, tail: &[u8]) {
+    o.extend_from_slice(pre);
+    text_term(o, term);
+    o.extend_from_slice(&(!score.to_bits()).to_be_bytes());
+    o.extend_from_slice(tail);
 }
 impl Text {
     /// The parts of a document's key, by the names of the fields.
@@ -579,6 +603,23 @@ impl Wild {
         o.end(at);
         Some(o)
     }
+    /// keys() for many documents: goes through one that has no array. False: it has, or it lacks all fields.
+    pub fn gather(&self, def: &Def, doc: &[u8], told: &mut Keys, run: &mut Run) -> Res<bool> {
+        if self.proj.is_some() || def.key.len() > 1 {
+            return Ok(false);
+        }
+        told.seen.iter_mut().for_each(|s| *s = SEEN_OTHER);
+        let mut e = El { t: DOC, key: b"", v: doc };
+        for s in &self.base {
+            if e.t != DOC {
+                return Ok(false);
+            }
+            let Some(x) = get(e.v, s) else { return Ok(true) };
+            e = x;
+        }
+        let mut path = self.base.join(&b'.');
+        if path.is_empty() || e.t == DOC && !is_empty(e.v) { flat_doc(def, e.v, &mut path, told, run) } else if e.t == ARRAY { Ok(false) } else { flat_leaf(def, &e, &path, told, run) }
+    }
     fn find(&self, def: &Def, doc: &[u8], k: &mut Keys, want: Option<&[u8]>) -> Res<Option<Vec<u8>>> {
         k.seen.iter_mut().for_each(|s| *s = SEEN_OTHER);
         let (mut pre, mut post, mut any) = (vec![], vec![], false);
@@ -602,6 +643,35 @@ impl Wild {
         }
         Ok(w.want.map(|w| w.1).filter(|w| !w.is_empty()))
     }
+}
+/// Adds the key of one value in a wildcard index with no other field.
+fn flat_leaf(def: &Def, e: &El, path: &[u8], told: &mut Keys, run: &mut Run) -> Res<bool> {
+    let cut = run.add(&def.name, |o| {
+        wild_path(Some(path), o);
+        encode_dir(e, def.key[0].1, o);
+    })?;
+    told.cut |= cut;
+    Ok(true)
+}
+/// The same for all values in a document. False: there is an array.
+fn flat_doc(def: &Def, d: &[u8], path: &mut Vec<u8>, told: &mut Keys, run: &mut Run) -> Res<bool> {
+    for e in iter(d).filter(|e| !e.key.contains(&b'.')) {
+        let n = path.len();
+        if n > 0 {
+            path.push(b'.');
+        }
+        path.extend_from_slice(e.key);
+        let went = match e.t {
+            ARRAY => false,
+            DOC if !is_empty(e.v) => flat_doc(def, e.v, path, told, run)?,
+            _ => flat_leaf(def, &e, path, told, run)?,
+        };
+        path.truncate(n);
+        if !went {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 /// Collects the values at the ends of all paths.
 struct Leaves<'a> {

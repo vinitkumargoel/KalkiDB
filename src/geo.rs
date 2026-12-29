@@ -989,13 +989,35 @@ fn face_ij(p: &P3) -> (usize, [i64; 2]) {
 /// Order of a cell's quarters along the curve, for each way the curve can run, and how it runs in each quarter.
 const QUARTER: [[u8; 4]; 4] = [[0, 1, 3, 2], [0, 2, 3, 1], [3, 2, 0, 1], [3, 1, 0, 2]];
 const RUNS: [u8; 4] = [1, 0, 0, 3];
+/// Five steps along the curve at once: for each way it can run and the five bits of i and of j, the ten bits of the number, and how the
+/// curve runs then in the two above them.
+static STEPS: [[u16; 1024]; 4] = {
+    let mut t = [[0; 1024]; 4];
+    let mut at = 0;
+    while at < 4 * 1024 {
+        let (mut id, mut run, mut b) = (0, at / 1024, 5);
+        while b > 0 {
+            b -= 1;
+            let q = ((at >> (5 + b) & 1) << 1 | (at >> b & 1)) as u8;
+            let mut k = 0;
+            while QUARTER[run][k] != q {
+                k += 1;
+            }
+            id = id << 2 | k;
+            run ^= RUNS[k] as usize;
+        }
+        t[at / 1024][at % 1024] = (run << 10 | id) as u16;
+        at += 1;
+    }
+    t
+};
 fn cell_id(f: usize, [i, j]: [i64; 2]) -> u64 {
     let (mut id, mut run) = (f as u64, f & 1);
-    for b in (0..LEVELS).rev() {
-        let q = ((i >> b & 1) << 1 | (j >> b & 1)) as u8;
-        let k = QUARTER[run].iter().position(|&x| x == q).unwrap();
-        id = id << 2 | k as u64;
-        run ^= RUNS[k] as usize;
+    for b in (0..LEVELS / 5).rev() {
+        let five = |x: i64| (x >> (5 * b) & 31) as usize;
+        let k = STEPS[run][five(i) << 5 | five(j)];
+        id = id << 10 | (k & 1023) as u64;
+        run = (k >> 10) as usize;
     }
     id << 1 | 1
 }
@@ -1971,7 +1993,16 @@ impl Grid {
         p.iter().all(|x| (self.min..=self.max).contains(x)).then(|| p.map(|x| (((x - self.min) / (self.max - self.min) * n) as u64).min((1 << self.bits) - 1)))
     }
     fn number(&self, ij: [u64; 2], level: u32) -> u64 {
-        (0..level).rev().fold(0, |v, b| v << 2 | (ij[0] >> b & 1) << 1 | ij[1] >> b & 1) << (2 * (self.bits - level))
+        // puts a zero before each of the lowest 32 bits
+        let apart = |x: u64| {
+            let x = (x | x << 16) & 0x0000_FFFF_0000_FFFF;
+            let x = (x | x << 8) & 0x00FF_00FF_00FF_00FF;
+            let x = (x | x << 4) & 0x0F0F_0F0F_0F0F_0F0F;
+            let x = (x | x << 2) & 0x3333_3333_3333_3333;
+            (x | x << 1) & 0x5555_5555_5555_5555
+        };
+        let low = |x: u64| apart(x & ((1 << level) - 1));
+        (low(ij[0]) << 1 | low(ij[1])) << (2 * (self.bits - level))
     }
     /// The number of a point's cell, or None outside the square.
     pub fn cell(&self, p: P2) -> Option<u64> {
@@ -2071,6 +2102,32 @@ fn degrees(c: &Round) -> Vec<(P2, P2)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The numbers of cells as they are defined, bit by bit. They are in files, so they must never change.
+    #[test]
+    fn numbers_of_cells() {
+        let mut r = 1u64;
+        let mut next = || {
+            r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            r >> 20
+        };
+        for n in 0..20_000 {
+            let (f, i, j) = (n % 6, next() as i64 % SIDE, next() as i64 % SIDE);
+            let (mut id, mut run) = (f as u64, f & 1);
+            for b in (0..LEVELS).rev() {
+                let q = ((i >> b & 1) << 1 | (j >> b & 1)) as u8;
+                let k = QUARTER[run].iter().position(|&x| x == q).unwrap();
+                id = id << 2 | k as u64;
+                run ^= RUNS[k] as usize;
+            }
+            assert_eq!(cell_id(f, [i, j]), id << 1 | 1);
+            let g = Grid { bits: 1 + n as u32 % 32, ..Default::default() };
+            for level in [1, g.bits.div_ceil(2), g.bits] {
+                let ij = [next() % (1 << level), next() % (1 << level)];
+                let want = (0..level).rev().fold(0, |v, b| v << 2 | (ij[0] >> b & 1) << 1 | ij[1] >> b & 1) << (2 * (g.bits - level));
+                assert_eq!(g.number(ij, level), want);
+            }
+        }
+    }
     struct Rand(u64);
     impl Rand {
         fn unit(&mut self) -> f64 {

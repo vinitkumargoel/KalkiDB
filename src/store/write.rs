@@ -304,14 +304,14 @@ impl Data {
             let full = |k: &Vec<u8>| [&k[..], &rid.to_be_bytes()].concat();
             for k in a.v.iter().filter(|k| b.v.binary_search(k).is_err()) {
                 work::keyed(0, 1);
-                i.tree.remove(&full(k));
+                i.cut_out(&full(k));
                 if p.keep && i.def.unique {
                     freed.push(unique_key(&i.def.name, k));
                 }
             }
             for k in b.v.iter().filter(|k| a.v.binary_search(k).is_err()) {
                 work::keyed(1, 0);
-                i.tree.insert(&full(k));
+                i.add(&full(k));
             }
         }
         self.busy = false;
@@ -393,7 +393,7 @@ impl Data {
                     freed.push(unique_key(&i.def.name, &k));
                 }
                 k.extend_from_slice(&rid.to_be_bytes());
-                i.tree.remove(&k);
+                i.cut_out(&k);
             }
         }
         self.bytes -= old.len() as u64;
@@ -404,7 +404,7 @@ impl Data {
         self.busy = false;
         if self.ids.count == 0 {
             // an empty index can forget what it once held
-            for i in self.trees(0) {
+            for i in self.trees(0).filter(|i| i.late.is_none()) {
                 let def = std::mem::replace(&mut i.def, id_def());
                 let (uses, since, upto, born, from) = (i.uses.load(Relaxed), i.since, i.upto, i.born, i.from);
                 *i = Index { uses: AtomicU64::new(uses), since, upto, born, from, ..Index::new(def) };

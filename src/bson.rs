@@ -355,6 +355,9 @@ impl<'k> Names<'k> {
     pub fn new(names: impl Iterator<Item = &'k [u8]>) -> Names<'k> {
         Names(names.map(|k| (k.iter().take(8).rev().fold(0, |w, &b| w << 8 | b as u64), k)).collect())
     }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
     /// The first fields with these names, found in one walk, which goes as in `get`: `out` has a place for each.
     pub fn get<'a>(&self, doc: &'a [u8], out: &mut [El<'a>]) {
         if let [(_, one)] = self.0[..] {
@@ -709,8 +712,23 @@ fn enc_bytes(p: &[u8], o: &mut Vec<u8>) {
         o.extend_from_slice(&[0, 0xFF]);
         rest = &rest[i + 1..];
     }
-    o.extend_from_slice(rest);
-    o.extend_from_slice(&[0, 0]);
+    // the text and two zeros. Most are short, and a call to copy one would take longer than the copying.
+    let n = rest.len();
+    let mut b = [0; 18];
+    if let (Some(x), Some(y), true) = (rest.first_chunk::<8>(), rest.last_chunk::<8>(), n <= 16) {
+        b[..8].copy_from_slice(x);
+        b[n - 8..n].copy_from_slice(y);
+    } else if let (Some(x), Some(y), true) = (rest.first_chunk::<4>(), rest.last_chunk::<4>(), n <= 16) {
+        b[..4].copy_from_slice(x);
+        b[n - 4..n].copy_from_slice(y);
+    } else {
+        o.extend_from_slice(rest);
+        o.extend_from_slice(&[0, 0]);
+        return;
+    }
+    let at = o.len();
+    o.extend_from_slice(&b);
+    o.truncate(at + n + 2);
 }
 const TWO53: f64 = 9007199254740992.0;
 fn enc_f64(d: f64, o: &mut Vec<u8>) {
