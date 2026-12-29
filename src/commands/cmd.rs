@@ -166,7 +166,7 @@ pub struct Server {
 impl Server {
     /// This server's name and port, as replies give them.
     pub fn host(&self) -> String {
-        format!("{}:{}", admin::host(), self.port)
+        format!("{}:{}", crate::base::sys::host_name(), self.port)
     }
     pub fn new(db: Arc<Db>, repl: Option<Arc<Repl>>, auth: bool, port: u16, tls: Option<Tls>, max_conns: i64, mesh: Option<Mesh>) -> Server {
         let settled = AtomicBool::new(db.catalog().is_ok_and(|c| !c.users.is_empty()));
