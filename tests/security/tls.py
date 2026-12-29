@@ -135,7 +135,7 @@ class Server:
 
 def sign_in(k, user, password, db="admin"):
     """Signs a connection in with a password."""
-    import wire
+    from common import wire
     wire.sign_in(lambda cmd: k.ask(cmd["$db"], {a: b for a, b in cmd.items() if a != "$db"}), user, password, db)
 
 

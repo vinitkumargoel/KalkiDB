@@ -198,7 +198,7 @@ impl Log {
     pub fn there(&self, off: u64) -> bool {
         !self.is_cold() || self.look_for(off)
     }
-    pub(super) fn look_for(&self, off: u64) -> bool {
+    pub fn look_for(&self, off: u64) -> bool {
         #[cfg(feature = "tiny-segments")]
         {
             // The tests' data is always in memory. So that they try what happens when it is not, some of it is said to be missing.

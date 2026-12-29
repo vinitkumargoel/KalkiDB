@@ -1,5 +1,6 @@
 //! Resume tokens of change streams: where a stream is, as a client hands it back.
-use super::*;
+use crate::types::bson::*;
+use crate::base::err::*;
 
 /// Marks a point between two events. The bytes, and so their hexadecimal form, sort in the order of the events.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Debug)]
