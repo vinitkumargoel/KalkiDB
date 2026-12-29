@@ -8,6 +8,7 @@ use crate::news::{self, Waits};
 use crate::own::{self, Own};
 use crate::repl::Repl;
 use crate::status::Stats;
+use crate::sys;
 use crate::store::{self, Db};
 use crate::{ejson, fail, gate, out, server, state, waits, work};
 use std::cell::{Cell, UnsafeCell};
@@ -74,6 +75,7 @@ struct Engine {
     sync: Option<JoinHandle<()>>,
     chores: Option<JoinHandle<()>>,
     expiry: Option<JoinHandle<()>>,
+    maker: Option<JoinHandle<()>>,
     path: PathBuf,
     forks: usize,
 }
@@ -185,7 +187,7 @@ impl Database {
             unsafe { libc::pthread_atfork(Some(forking), Some(parent), Some(child)) };
         });
         let dir = dir.as_ref();
-        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(dir)?;
+        sys::private_dirs(dir.as_ref())?;
         let path = dir.canonicalize()?;
         let all = || OPEN.lock().unwrap_or_else(|e| e.into_inner());
         let mut open = all();
@@ -380,16 +382,17 @@ impl Engine {
             Some(r) => r.alone(&srv)?,
             None => out::sweep(&srv.db),
         }
-        let mut e = Engine { srv: ManuallyDrop::new(srv), own, seats: (0..SEATS).map(|_| Mutex::default()).collect(), news, flushing: Mutex::default(), sync: None, chores: None, expiry: None, path: path.clone(), forks: FORKS.load(Relaxed) };
+        let mut e = Engine { srv: ManuallyDrop::new(srv), own, seats: (0..SEATS).map(|_| Mutex::default()).collect(), news, flushing: Mutex::default(), sync: None, chores: None, expiry: None, maker: None, path: path.clone(), forks: FORKS.load(Relaxed) };
         e.sync = Some(e.thread("kalkidb-sync", 256 << 10, |srv| srv.db.log.sync_loop(|| srv.repl.iter().for_each(|r| r.commit(srv))))?);
         e.chores = Some(e.thread("kalkidb-tidy", STACK, |srv| srv.chores(None, || {}))?);
         e.expiry = Some(e.thread("kalkidb-ttl", crate::expire::STACK, |srv| crate::expire::run(&srv.db, &srv.expired))?);
+        e.maker = Some(e.thread("kalkidb-columns", STACK, |srv| crate::cols::Maker::run(&srv.db, &srv.expired))?);
         Ok(e)
     }
     /// A thread of the database's own. The application's signals are none of its business.
     fn thread(&self, name: &'static str, stack: usize, f: impl FnOnce(&Server) + Send + 'static) -> io::Result<JoinHandle<()>> {
         let (srv, own) = (Arc::clone(&self.srv), self.own);
-        crate::crew::quiet(|| {
+        crate::sys::quiet(|| {
             std::thread::Builder::new().name(name.into()).stack_size(stack).spawn(move || {
                 own::enter(own);
                 // when the database fails, the thread just ends
@@ -535,6 +538,10 @@ impl Drop for Engine {
         own::enter(self.own);
         let log = &self.srv.db.log;
         self.srv.expired.store(true, SeqCst);
+        self.srv.db.maker.stop();
+        if let Some(t) = self.maker.take() {
+            _ = t.join();
+        }
         if let Some(t) = self.expiry.take() {
             t.thread().unpark();
             _ = t.join();
@@ -592,12 +599,9 @@ impl Stack {
     fn new() -> io::Result<Stack> {
         // SAFETY: a new mapping, of which only the upper part is made accessible.
         unsafe {
-            let p = libc::mmap(std::ptr::null_mut(), GUARD + STACK, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_STACK, -1, 0);
-            if p == libc::MAP_FAILED {
-                return Err(io::Error::last_os_error());
-            }
-            let s = Stack(p.cast());
-            if libc::mprotect(p.add(GUARD), STACK, libc::PROT_READ | libc::PROT_WRITE) != 0 {
+            let p = sys::reserve_stack(GUARD + STACK)?;
+            let s = Stack(p);
+            if libc::mprotect(p.add(GUARD).cast(), STACK, libc::PROT_READ | libc::PROT_WRITE) != 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(s)
@@ -612,7 +616,7 @@ impl Stack {
 impl Drop for Stack {
     fn drop(&mut self) {
         // SAFETY: the mapping made in new().
-        unsafe { libc::munmap(self.0.cast(), GUARD + STACK) };
+        unsafe { sys::unmap(self.0, GUARD + STACK) };
     }
 }
 /// The last lines of the log go to `f` from now on: warnings, and what was found when a database was opened after a crash.

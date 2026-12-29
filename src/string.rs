@@ -84,9 +84,7 @@ pub fn find(t: &[u8], s: &[u8]) -> Option<usize> {
         wrong += 1;
         if wrong * 32 > i {
             let rest = &t[begin + 1..];
-            // SAFETY: the pointers and lengths describe rest and s.
-            let r = unsafe { libc::memmem(rest.as_ptr().cast(), rest.len(), s.as_ptr().cast(), s.len()) };
-            return (!r.is_null()).then(|| r as usize - t.as_ptr() as usize);
+            return crate::sys::find_bytes(rest, s).map(|i| begin + 1 + i);
         }
     }
     None

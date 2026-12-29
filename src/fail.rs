@@ -234,10 +234,10 @@ mod bus {
                 let f = &(*w.own.load(Relaxed)).fail;
                 _ = f.unread.compare_exchange(0, (at - base) as u64 + 1, SeqCst, Relaxed);
                 f.failed.store(true, SeqCst);
-                let errno = *libc::__errno_location();
+                let errno = *crate::sys::errno();
                 let page = PAGE.load(Relaxed);
                 let p = libc::mmap((at / page * page) as *mut _, page, libc::PROT_READ, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED, -1, 0);
-                *libc::__errno_location() = errno;
+                *crate::sys::errno() = errno;
                 if p != libc::MAP_FAILED {
                     return;
                 }

@@ -14,12 +14,12 @@ use crate::pull::{Place, get_recs, place};
 use crate::repl::Repl;
 use crate::replay::Applier;
 use crate::store::{Db, RESTORING as STAGE};
+use crate::sys::{self, DirBuilderExt, OpenOptionsExt};
 use crate::vault::Key;
 use std::fs::{File, TryLockError};
-use std::io::{self, ErrorKind, Read};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,11 @@ From what a server saves with --backupTo:
   --before <moment>  changes from this moment on are left out (default: none are)
   --line <name>      which history, if the place holds several: kalkidb backup list shows them (default: the newest that fits)
   --backupKey <file> the secret, if the backup is encrypted
+
+For each replica set of a sharded cluster, once, with the moment that kalkidb backup common gives:
+
+  --hosts <set>/<host>,<host>   where a replica set of the cluster is from now on, if that has changed. Give it for each such
+                     set, the config servers included, and the same ones in every restore
 
 From two backups made with createBackup:
 
@@ -44,6 +49,13 @@ The server must have run with --replSet, if only as a set of one member. Neither
 /// Bytes of records made ready at once.
 const BATCH: u64 = 4 << 20;
 
+/// The moment that means the same on all servers of a cluster: an optime.
+pub fn cluster_moment(s: &str) -> Result<u64, String> {
+    Before::parse(s).map(|b| match b {
+        Before::Optime(t) => t,
+        Before::Time(ms) => ((ms / 1000) as u64) << 32,
+    })
+}
 /// The first moment that is left out.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Before {
@@ -97,6 +109,8 @@ fn when(s: &Stamp) -> String {
 
 struct Ask {
     from: From,
+    /// Where the sets of the cluster are now, as set/host,host.
+    hosts: Vec<String>,
     /// None: everything there is.
     before: Option<Before>,
     to: PathBuf,
@@ -113,6 +127,8 @@ struct Done {
     /// The first change that was left out. None: there were no more.
     left: Option<String>,
     set: Option<String>,
+    /// What it is in a sharded cluster: shard or config.
+    part: Option<&'static str>,
     /// What else there is to know.
     notes: Vec<String>,
 }
@@ -140,6 +156,12 @@ pub fn command(args: impl Iterator<Item = String>) {
         return println!("Start a server on it:  kalkidb --dbpath {}", ask.to.display());
     }
     let (to, set) = (ask.to.display(), done.set.unwrap_or("rs0".into()));
+    if let Some(p) = done.part {
+        let own = if p == "config" { ", configsvr: true" } else { "" };
+        return println!(
+            "Start a server on it:  kalkidb --{p}svr --dbpath {to} --replSet {set}\nIt belongs to no replica set yet: run rs.initiate({{_id: '{set}'{own}, members: [{{_id: 0, host: '<host>:<port>'}}]}}) there, then add empty members.\nWhen all sets of the cluster run, start the routers."
+        );
+    }
     if ask.before.is_none() {
         return println!("Start a server on it:  kalkidb --dbpath {to} --replSet {set}\nIt belongs to no replica set yet: run rs.initiate() there, then add empty members.");
     }
@@ -150,10 +172,17 @@ pub fn command(args: impl Iterator<Item = String>) {
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Ask>, String> {
     let names = ["--backup", "--changes", "--before", "--dbpath", "--from", "--line", "--backupKey"];
     let mut got = [const { None::<String> }; 7];
+    let mut hosts = vec![];
     while let Some(a) = args.next() {
         let (k, v) = a.split_once('=').map_or((&a[..], None), |(k, v)| (k, Some(v.to_string())));
         if matches!(k, "--help" | "-h") {
             return Ok(None);
+        }
+        if k == "--hosts" {
+            let h = v.or_else(|| args.next()).unwrap_or_default();
+            crate::mesh::Set::new("", &h).map_err(|e| format!("restore: --hosts {}", e.msg))?;
+            hosts.push(h);
+            continue;
         }
         let Some(i) = names.iter().position(|n| *n == k) else { return Err(format!("restore: unknown option {k}\n\n{HELP}")) };
         let v = v.or_else(|| args.next()).filter(|v| !v.is_empty()).ok_or(format!("restore: {k} needs a value"))?;
@@ -173,7 +202,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Ask>, String> 
         (_, Some(b), Some(c)) => From::Copies { backup: b.into(), changes: c.into() },
         _ => unreachable!(),
     };
-    Ok(Some(Ask { from, before: before.map(|b| Before::parse(&b)).transpose()?, to: to.unwrap().into() }))
+    Ok(Some(Ask { from, hosts, before: before.map(|b| Before::parse(&b)).transpose()?, to: to.unwrap().into() }))
 }
 
 fn run(ask: &Ask) -> Res<Done> {
@@ -193,8 +222,8 @@ fn run(ask: &Ask) -> Res<Done> {
     };
     let stage = ask.to.join(STAGE);
     let r = match &ask.from {
-        From::Copies { backup, changes } => fill(backup, changes, ask.before.unwrap(), &stage),
-        From::Archive { at, line, key } => fetch(at, line.as_deref(), key, ask.before, &stage),
+        From::Copies { backup, changes } => fill(backup, changes, ask, &stage),
+        From::Archive { at, line, key } => fetch(at, line.as_deref(), key, ask, &stage),
     };
     let r = r.and_then(|d| settle(&stage, &ask.to).map(|_| d));
     if r.is_err() {
@@ -211,6 +240,12 @@ fn run(ask: &Ask) -> Res<Done> {
 fn at<T>(p: &Path, e: io::Error) -> Res<T> {
     err(1, format!("{}: {e}", p.display()))
 }
+/// The configuration of a config server is only valid for one, so this takes the part that the data was made in.
+fn play(dir: &Path) {
+    let d = std::fs::read(dir.join("replset")).unwrap_or_default();
+    let keeps = crate::store::sealed(&d).is_some_and(|d| opt_bool(opt_doc(d, "config"), "configsvr", false));
+    crate::mesh::be(if keeps { crate::mesh::Part::Config } else { crate::mesh::Part::None });
+}
 /// Makes sure that a directory holds a database which nobody changes, now or while the file returned is open.
 fn source(dir: &Path) -> Res<Option<File>> {
     if !dir.join("catalog").exists() {
@@ -219,6 +254,7 @@ fn source(dir: &Path) -> Res<Option<File>> {
     if dir.extension().is_some_and(|x| x == "partial") {
         return err(1, format!("{} is a backup that was cut short", dir.display()));
     }
+    play(dir);
     if Repl::half(dir)? {
         return err(1, format!("{} holds only a part of the data: the server was still copying it from another member", dir.display()));
     }
@@ -237,7 +273,7 @@ fn source(dir: &Path) -> Res<Option<File>> {
 fn bring(file: &Path, to: &Path) -> io::Result<()> {
     let to = to.join(file.file_name().unwrap());
     // a file that is not to be written to could not be opened under the new name either
-    if file.metadata()?.mode() & 0o200 != 0 && std::fs::hard_link(file, &to).is_ok() {
+    if !sys::is_read_only(&file.metadata()?) && std::fs::hard_link(file, &to).is_ok() {
         return Ok(());
     }
     let mut new = File::options().write(true).create_new(true).mode(0o600).open(&to)?;
@@ -252,16 +288,21 @@ fn settle(stage: &Path, to: &Path) -> Res<()> {
     for f in files {
         std::fs::rename(&f, to.join(f.file_name().unwrap()))?;
     }
-    File::open(to)?.sync_all()?;
-    std::fs::rename(stage.join("catalog"), to.join("catalog"))?;
+    sys::sync_dir(to)?;
+    match std::fs::rename(stage.join("catalog"), to.join("catalog")) {
+        // of a database that nobody has written to
+        Err(e) if e.kind() == ErrorKind::NotFound && !std::fs::read_dir(to)?.flatten().any(|f| f.path().extension().is_some_and(|x| x == "seg")) => {}
+        r => r?,
+    }
     std::fs::remove_dir_all(stage)?;
-    File::open(to)?.sync_all()?;
+    sys::sync_dir(to)?;
     Ok(())
 }
 fn text(p: &Path) -> Res<&str> {
     p.to_str().ok_or_else(|| Err { code: 1, msg: "the name of the directory must be valid UTF-8".into(), extra: vec![] })
 }
-fn fill(backup: &Path, changes: &Path, before: Before, stage: &Path) -> Res<Done> {
+fn fill(backup: &Path, changes: &Path, ask: &Ask, stage: &Path) -> Res<Done> {
+    let before = ask.before.unwrap();
     std::fs::DirBuilder::new().mode(0o700).create(stage)?;
     for f in std::fs::read_dir(backup)? {
         let f = f?.path();
@@ -276,8 +317,11 @@ fn fill(backup: &Path, changes: &Path, before: Before, stage: &Path) -> Res<Done
     }
     let db = Db::open(text(stage)?, true, None).or_else(|e| at(backup, e))?;
     let (entries, left) = replay(backup, changes, before, &db)?;
-    let notes = if left.is_some() { vec![] } else { vec![format!("WARNING: {} holds no change from {before} or later. If there were more changes before that moment, they are not here: take a new backup and use that for --changes.", changes.display())] };
-    let done = Done { entries, last: db.log.last(), left, set: Repl::known(&backup.to_string_lossy())?, notes };
+    let mut notes = if left.is_some() { vec![] } else { vec![format!("WARNING: {} holds no change from {before} or later. If there were more changes before that moment, they are not here: take a new backup and use that for --changes.", changes.display())] };
+    let last = db.log.last();
+    let (part, about) = resettle(&db, &ask.hosts)?;
+    notes.extend(about);
+    let done = Done { entries, last, left, part, set: Repl::known(&backup.to_string_lossy())?, notes };
     db.log.close();
     drop(db);
     Repl::alone_from_here(backup, stage, done.last.term)?;
@@ -388,8 +432,10 @@ fn replay(backup: &Path, changes: &Path, before: Before, db: &Db) -> Res<(u64, O
 const HANDS: usize = 4;
 
 /// Makes the data out of the newest full backup before the moment and the changes after it.
-fn fetch(from: &str, line: Option<&str>, key: &Option<Key>, before: Option<Before>, stage: &Path) -> Res<Done> {
+fn fetch(from: &str, line: Option<&str>, key: &Option<Key>, ask: &Ask, stage: &Path) -> Res<Done> {
+    let before = ask.before;
     let a = Archive::open(from, key.clone())?.ok_or_else(|| Err { code: 1, msg: format!("{from} holds no backup"), extra: vec![] })?;
+    let a = Arc::new(a);
     let mut lines = a.lines()?;
     if let Some(l) = line {
         lines.retain(|x| x.id == l);
@@ -398,6 +444,12 @@ fn fetch(from: &str, line: Option<&str>, key: &Option<Key>, before: Option<Befor
         }
     }
     let mut notes = vec![];
+    if let Some(Before::Time(ms)) = before
+        && lines.iter().any(|l| !l.part.is_empty())
+    {
+        // each server has a clock of its own, but the optimes of a cluster go along with each other
+        return err(1, format!("this is a part of a sharded cluster, and a time is not the same moment on all its servers. --before {}:0 is, or what kalkidb backup common says", ms / 1000));
+    }
     // the newest line that goes back far enough, and its full backups that do, newest first
     for l in lines.iter().rev() {
         let mut fulls = a.fulls(&l.id)?;
@@ -420,7 +472,7 @@ fn fetch(from: &str, line: Option<&str>, key: &Option<Key>, before: Option<Befor
         }
         while let Some(f) = fulls.pop() {
             match bring_all(&a, &f, stage) {
-                Ok(()) => return go_on(&a, l, &f, before, stage, notes),
+                Ok(()) => return go_on(&a, l, &f, ask, stage, notes),
                 Err(e) if matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::NotFound) => {
                     let made = time(f.wall);
                     if fulls.is_empty() {
@@ -468,10 +520,12 @@ fn bring_all(a: &Archive, f: &Full, stage: &Path) -> io::Result<()> {
         }
     });
     bad.into_inner().unwrap().map_or(Ok(()), Err)?;
-    File::open(stage)?.sync_all()
+    sys::sync_dir(stage)
 }
-fn go_on(a: &Archive, l: &Line, f: &Full, before: Option<Before>, stage: &Path, mut notes: Vec<String>) -> Res<Done> {
+fn go_on(a: &Arc<Archive>, l: &Line, f: &Full, ask: &Ask, stage: &Path, mut notes: Vec<String>) -> Res<Done> {
+    let before = ask.before;
     let logged = f.end.ts > 0;
+    play(stage);
     let db = Db::open(text(stage)?, logged, None).or_else(|e| at(Path::new(&f.name), e))?;
     let begin = db.log.last();
     let (mut entries, mut left) = (0, None);
@@ -480,12 +534,16 @@ fn go_on(a: &Archive, l: &Line, f: &Full, before: Option<Before>, stage: &Path, 
         let (chain, end) = chain(&parts, begin);
         let more = parts.iter().find(|p| p.from.ts > end.ts);
         let mut to = Replay::new(&db, before);
+        let mut ahead = a.ahead(chain.iter().map(|p| p.name.clone()).collect());
         'all: for p in chain {
-            let mut b = vec![];
-            let r = a.vault.get(&p.name).and_then(|mut o| o.read_to_end(&mut b));
-            if let Err(e) = r {
-                return err(1, format!("changes are damaged: {e}. What came before them can be restored with --before {}:{}", p.from.ts >> 32, p.from.ts as u32 + 1));
-            }
+            let r = ahead.next().unwrap();
+            let b = match r {
+                Ok(b) => b,
+                Err(e) if matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::NotFound) => {
+                    return err(1, format!("changes are damaged: {e}. What came before them can be restored with --before {}:{}", p.from.ts >> 32, p.from.ts as u32 + 1));
+                }
+                Err(e) => return at(Path::new(&p.name), e),
+            };
             let recs = get_recs(&b)?;
             // whole groups that are not there yet
             let (mut i, mut from, mut whole) = (0, 0, 0);
@@ -515,12 +573,19 @@ fn go_on(a: &Archive, l: &Line, f: &Full, before: Option<Before>, stage: &Path, 
                 (Some(m), Some(b)) => return err(1, format!("changes between {} and {} are missing from the backup, so {b} can't be restored. --before {}:{} brings back everything up to there", when(&last), when(&m.from), last.ts >> 32, last.ts as u32 + 1)),
                 (Some(m), None) => notes.push(format!("WARNING: this is not the newest data. Changes between {} and {} are missing from the backup, and no full backup has been made since", when(&last), when(&m.from))),
                 (None, Some(Before::Time(ms))) if a.told(&l.id) >= ms => {} // nothing happened between the last change and that moment
+                (None, Some(Before::Optime(ts))) if end.ts + 1 >= ts => {}
                 (None, Some(b)) => notes.push(format!("WARNING: the backup holds no change from {b} or later. If there were more changes before that moment, they had not been saved")),
                 (None, None) => {}
             }
         }
     }
-    let done = Done { entries, last: db.log.last(), left, set: Some(l.name.clone()).filter(|n| !n.is_empty()), notes };
+    let last = db.log.last();
+    let (part, about) = resettle(&db, &ask.hosts)?;
+    notes.extend(about);
+    if part.is_some() && before.is_none() {
+        notes.push("WARNING: this is the newest data of this replica set alone. Restore all sets of the cluster to one moment, which kalkidb backup common gives".into());
+    }
+    let done = Done { entries, last, left, part, set: Some(l.name.clone()).filter(|n| !n.is_empty()), notes };
     db.log.close();
     drop(db);
     if logged {
@@ -528,9 +593,45 @@ fn go_on(a: &Archive, l: &Line, f: &Full, before: Option<Before>, stage: &Path, 
     }
     Ok(done)
 }
+/// Tells the data of a cluster's replica set where the others are now. Gives which part of the cluster this is and
+/// what there is to know about it.
+fn resettle(db: &Db, hosts: &[String]) -> Res<(Option<&'static str>, Vec<String>)> {
+    const SHARDS: &str = "config.shards";
+    let now = |at: &str| hosts.iter().find(|h| h.split('/').next() == at.split('/').next()).filter(|h| *h != at);
+    let mut notes = vec![];
+    let put = |ns: &str, d: &[u8], key: &str| -> Res<String> {
+        let at = opt_str(d, key).unwrap_or("");
+        let Some(new) = now(at) else { return Ok(at.into()) };
+        let d = crate::oplog::doc(|o| iter(d).for_each(|e| if e.key == key.as_bytes() { o.str(key, new) } else { o.el(&e) }));
+        // as its primary would: nobody else has this data
+        db.log.allow(Some(db.log.last().term));
+        let r = crate::state::keep(db, ns, opt_str(&d, "_id").unwrap_or(""), Some(&d));
+        db.log.allow(None);
+        r.map(|_| new.clone())
+    };
+    let own = crate::state::one(db, crate::shard::OWN, "shardIdentity")?;
+    if let Some(d) = &own {
+        let at = put(crate::shard::OWN, d, "config")?;
+        notes.push(format!("This is the shard {}. It will look for the config servers at {at}.", opt_str(d, "shardName").unwrap_or("")));
+    }
+    let mut shards = vec![];
+    if let Some(c) = db.coll(SHARDS)? {
+        let d = c.look()?;
+        shards = d.ids.all().filter_map(|r| d.doc(&db.log, r)).map(<[u8]>::to_vec).collect();
+    }
+    for d in &shards {
+        let at = put(SHARDS, d, "host")?;
+        notes.push(format!("These config servers will look for the shard {} at {at}.", opt_str(d, "_id").unwrap_or("")));
+    }
+    if notes.is_empty() {
+        return if hosts.is_empty() { Ok((None, notes)) } else { err(1, "--hosts is for a sharded cluster, and this data is of none") };
+    }
+    notes.push("If one of them has moved, restore with --hosts.".into());
+    Ok((Some(if own.is_some() { "shard" } else { "config" }), notes))
+}
 /// Was the record with this optime written at the same millisecond here? Servers that were set up at the same time may have the
 /// same optimes.
-fn same(log: &Log, s: &Stamp) -> bool {
+pub fn same(log: &Log, s: &Stamp) -> bool {
     let mut yes = true;
     let mut at = log.seek(s.ts.saturating_sub(1));
     log.walk(&mut at, &mut |_, r| {

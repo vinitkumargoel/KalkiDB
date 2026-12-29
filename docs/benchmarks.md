@@ -9,7 +9,7 @@ DocumentDB is the open source one, in its official Docker image: PostgreSQL 17 w
 
 | Work | MongoDB | DocumentDB | KalkiDB | against MongoDB | against DocumentDB |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Bulk load, documents/s | 339,200 | 180,800 | 1,076,000 | 3.2x | 6.0x |
+| Bulk load, documents/s | 339,200 | 180,800 | 1,179,000 | 3.5x | 6.5x |
 | Read by id, 64 connections, /s | 37,000 | 13,600 | 238,700 | 6.5x | 18x |
 | Read by id, 1 connection, /s | 16,800 | 4,710 | 36,900 | 2.2x | 7.8x |
 | Indexed query, /s | 16,200 | 6,930 | 135,300 | 8.4x | 20x |
@@ -33,7 +33,9 @@ DocumentDB is the open source one, in its official Docker image: PostgreSQL 17 w
 
 - **Full scan and group by** are answered from [columns](columns.md), numbers kept in memory. The first query or two for a field
   still read the documents, about 55 scans a second.
-- **Against commit `d0a6768` of the 26th** no row is slower, and mixed work is 12% faster. An earlier build of the 29th was slower at bulk loads, updates and mixed work;
+- **The bulk load** is for commit [`c80b6b1`](https://github.com/vinitkumargoel/kalkidb/commit/c80b6b1508b4d925aef0b1225c71b260e056a369), a later one of the 29th that loads faster. It was measured the same way, in five rounds.
+- **Against commit `d0a6768` of the 26th** no row is slower, and mixed work is 12% faster. That is with these settings: a plain build with its default threads and 8 connections
+  was 11% slower at bulk loads and 28% at inserts ([195](https://github.com/vinitkumargoel/kalkidb/issues/195)). An earlier build of the 29th was slower at bulk loads, updates and mixed work;
   that is fixed ([149](https://github.com/vinitkumargoel/kalkidb/issues/149), [155](https://github.com/vinitkumargoel/kalkidb/issues/155), [before and after](scenarios/after-the-fixes.md)).
 - **Settings:** DocumentDB puts every write on disk before it answers unless told otherwise. That was switched off
   (`synchronous_commit`) except for `j: true`, so that all three promise the same. KalkiDB ran with `--threads 2`, one event loop for each core, where

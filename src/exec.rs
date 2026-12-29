@@ -137,10 +137,14 @@ pub struct Run {
     pub explains: bool,
     /// The collection whose documents have been counted for its columns, see `cols::prepare`.
     pub columned: Option<u32>,
+    /// Columns that `cols::prepare` has left to be made.
+    pub wish: Option<cols::Wish>,
+    /// It was this command that had the columns made.
+    pub gave: bool,
 }
 impl Default for Run {
     fn default() -> Run {
-        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, stored: None, spills: 0, on_disk: true, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None, reads: None, cold: vec![], trying: false, explains: false, columned: None }
+        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, stored: None, spills: 0, on_disk: true, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None, reads: None, cold: vec![], trying: false, explains: false, columned: None, wish: None, gave: false }
     }
 }
 impl Run {
@@ -996,7 +1000,7 @@ impl Cursor {
         if matches!(reads, Reads::All) && !run.pooled() && self.c.look()?.ids.len() > cols::QUICK {
             run.heavy()?;
         }
-        if cols::prepare(&self.c, &db.log, &names, 0, reads, run)? {
+        if cols::prepare(&self.c, db, &names, 0, reads, run)? {
             self.scan.cols.get_or_insert_default().picks = Some(names);
         }
         Ok(())
@@ -1013,7 +1017,7 @@ impl Cursor {
         }
         let mut names = vec![];
         cols::fields(&self.q.filter, &mut names);
-        if !cols::prepare(&self.c, &db.log, &names, 0, Reads::All, run)? {
+        if !cols::prepare(&self.c, db, &names, 0, Reads::All, run)? {
             return Ok(None);
         }
         let (mut n, looked) = (0, run.docs);
@@ -1092,7 +1096,7 @@ impl Cursor {
     pub fn different(&self, db: &Db, run: &mut Run, path: &str, f: &mut dyn FnMut(&El) -> Res<bool>) -> Res<bool> {
         let mut names = vec![path.to_string()];
         cols::fields(&self.q.filter, &mut names);
-        if cols::parted(&self.q.filter) || cols::fickle(&self.q.filter) || self.places(run)?.is_none() || !cols::prepare(&self.c, &db.log, &names, 1, Reads::All, run)? {
+        if cols::parted(&self.q.filter) || cols::fickle(&self.q.filter) || self.places(run)?.is_none() || !cols::prepare(&self.c, db, &names, 1, Reads::All, run)? {
             return Ok(false);
         }
         let looked = run.docs;
@@ -1118,7 +1122,7 @@ impl Cursor {
         }
         let mut names = vec![first.s.clone()];
         cols::fields(&self.q.filter, &mut names);
-        if !cols::prepare(&self.c, &db.log, &names, 1, Reads::All, run)? {
+        if !cols::prepare(&self.c, db, &names, 1, Reads::All, run)? {
             return Ok(None);
         }
         // a few more, as some may be written before they are read
@@ -1306,20 +1310,26 @@ impl Cursor {
             return Ok(());
         }
         let top = if self.q.limit > 0 { self.q.limit.saturating_add(self.q.skip) as usize } else { usize::MAX };
+        if lead.is_none() && top < 100_000 && self.sort_by_columns(db, run, top)? {
+            return Ok(());
+        }
+        self.sort_all(db, run, lead, None)
+    }
+    /// The same where columns tell which documents come first. False: they can't.
+    fn sort_by_columns(&mut self, db: &Db, run: &mut Run, top: usize) -> Res<bool> {
         for _ in 0..3 {
-            let some = if lead.is_none() && top < 100_000 { self.narrow(db, run, top)? } else { None };
-            let Some(some) = some else { break };
+            let Some(some) = self.narrow(db, run, top)? else { break };
             let all = std::mem::replace(&mut self.scan.access, vec![Access::Records(some.list.iter().map(|x| x.0).collect())]);
             self.sort_all(db, run, None, None)?;
             let Scan { access, at, branch, done, seen, .. } = &mut self.scan;
             (*access, *at, *branch, *seen) = (all, At::default(), 0, None);
             if some.holds(&*self.c.look()?, top) {
-                return Ok(());
+                return Ok(true);
             }
             (*done, self.list) = (false, None);
             run.sorts -= 1;
         }
-        self.sort_all(db, run, lead, None)
+        Ok(false)
     }
     /// `along`: the order is that of the keys in this index, backwards or not, and only those that come after this one count.
     fn sort_all(&mut self, db: &Db, run: &mut Run, lead: Option<usize>, along: Option<(&str, bool, &[u8])>) -> Res<()> {
@@ -1337,6 +1347,15 @@ impl Cursor {
             *v = vec![];
             Ok::<_, Err>(())
         };
+        // columns that are still being made may tell sooner than the documents do
+        let mut wish = match run.wish.take() {
+            Some(w) if lead.is_none() && along.is_none() => {
+                let mut o = self.again();
+                (o.q.sort, o.q.limit, o.q.skip) = (self.q.sort.clone(), self.q.limit, self.q.skip);
+                Some((w, o, run.docs, run.keys, self.c.look()?.ids.len() as u64))
+            }
+            _ => None,
+        };
         self.aid(db, run, Reads::All)?;
         self.next = u64::MAX;
         let Cursor { scan, q, quick, c, ver, .. } = self;
@@ -1349,6 +1368,26 @@ impl Cursor {
         let keys = std::mem::take(&mut scan.keys); // the order is that of the documents
         let (mut met, mut edge, mut go) = (0, None, true);
         while go && !scan.done {
+            if let Some((w, other, docs, keys, all)) = wish.as_mut().filter(|w| w.0.rings()) {
+                let early = cols::early(run.docs - *docs, *all);
+                if early {
+                    w.wait(run.docs - *docs, *all, run)?;
+                    if !w.came(&*c.look()?) {
+                        continue;
+                    }
+                }
+                let was = (run.docs, run.keys);
+                if early {
+                    (run.docs, run.keys) = (*docs, *keys);
+                    if other.sort_by_columns(db, run, top)? {
+                        (self.list, self.ver) = (other.list.take(), other.ver);
+                        scan.done = true;
+                        return Ok(());
+                    }
+                    (run.docs, run.keys) = was;
+                }
+                wish = None;
+            }
             let d = c.look()?;
             same &= ver.replace(d.ver).is_none_or(|v| v == d.ver);
             let looked = run.docs + run.keys;
@@ -1470,6 +1509,14 @@ impl Cursor {
                 let docs = (self.seen - std::mem::replace(&mut self.told, self.seen)) as usize;
                 self.next = self.seen + self.seen / 8;
                 self.aid(db, run, Reads::More { docs, make: !self.resumed })?;
+                // where there is no processor to spare, it may be quicker to let the columns be finished first
+                if run.pooled() && run.changes == 0 && let Some(mut w) = run.wish.take_if(|w| w.from < run.docs) {
+                    let n = self.c.look()?.ids.len() as u64;
+                    let done = run.docs - w.from;
+                    w.wait(done, n.saturating_sub(self.seen) + done, run)?;
+                    run.wish = Some(w);
+                    self.aid(db, run, Reads::More { docs: 0, make: !self.resumed })?;
+                }
             }
             if self.gone(run) {
                 if let Some(now) = db.catalog()?.colls.values().find(|c| c.uuid == self.c.uuid && c.ns != self.c.ns && c.db_name() == self.c.db_name()) {

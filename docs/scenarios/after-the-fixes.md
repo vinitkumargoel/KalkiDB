@@ -107,8 +107,8 @@ The retest of the deletes ran for 2 minutes before them instead of 22, so part o
 
 ## The server's main table
 
-Against the build of the morning, on [the same machine](../benchmarks.md#how-kalkidbs-figures-were-brought-up-to-date): bulk loads were 26% below the build of 26 December and are now 6% above it, updates were 28% below and are level,
+Against the build of the morning, on [the same machine](../benchmarks.md#how-kalkidbs-figures-were-brought-up-to-date): bulk loads were 26% below the build of 26 December and are now 16% above it, updates were 28% below and are level,
 mixed work was 18% below and is 12% above, inserts confirmed on disk were 4% below and are 7% above ([149](https://github.com/vinitkumargoel/kalkidb/issues/149), [155](https://github.com/vinitkumargoel/kalkidb/issues/155)).
-In the [library](../sqlite.md), inserts confirmed on disk were 28 to 32% below and are now level within 6%. Its bulk load was still 9% below; a later change speeds it up ([151](https://github.com/vinitkumargoel/kalkidb/issues/151)) and is not in these numbers.
+In the [library](../sqlite.md), inserts confirmed on disk were 28 to 32% below and are now level within 6%. Its bulk load was still 9% below, and a later change put it 5% above ([151](https://github.com/vinitkumargoel/kalkidb/issues/151)). Both bulk loads here are with that change, commit [`c80b6b1`](https://github.com/vinitkumargoel/kalkidb/commit/c80b6b1508b4d925aef0b1225c71b260e056a369); the hard disk's above is without it.
 
 [All scenarios](../scenarios.md) · [the numbers for programs](../benchmarks.json) · [the scripts](../../tests/bench/scenarios/)

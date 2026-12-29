@@ -81,9 +81,7 @@ pub fn memchr(b: u8, p: &[u8]) -> Option<usize> {
     if rest.len() < 8 {
         return rest.iter().position(|&x| x == b).map(|i| at + i);
     }
-    // SAFETY: the pointer and length describe rest.
-    let r = unsafe { libc::memchr(rest.as_ptr().cast(), b as i32, rest.len()) };
-    (!r.is_null()).then(|| r as usize - p.as_ptr() as usize)
+    crate::sys::find_byte(rest, b).map(|i| at + i)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -994,9 +992,7 @@ pub fn hash_secret(seed: u64, p: &[u8]) -> u64 {
 /// Bytes nobody can guess, from the kernel.
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
-    // SAFETY: fills our own buffer.
-    let n = unsafe { libc::getrandom(b.as_mut_ptr().cast(), N, 0) };
-    assert_eq!(n as usize, N, "no random numbers from the system");
+    assert!(crate::sys::random(&mut b), "no random numbers from the system");
     b
 }
 /// Marks 16 random bytes as a UUID of version 4.
