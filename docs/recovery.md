@@ -25,8 +25,9 @@ A member with `secondaryDelaySecs` and priority 0 still has what the others drop
 
 ## Damaged files
 
-Every record has a checksum. The server checks them all at a start, `validate` does so while it runs, and so do the cleaner and the copy to a new member, so that
-damage does not spread. When it finds some, the log or the answer of `validate` names the file.
+Every record has a checksum. After a crash, and when a file is not the one it was, the server checks them all before it serves anybody. After a normal stop it
+starts at once and checks in the background what nobody has checked for a week, 16 MB of it each second at most. `validate` checks while it runs, and so do the cleaner
+and the copy to a new member, so that damage does not spread. When it finds some, the log or the answer of `validate` names the file.
 
 **In a replica set** the damaged member copies everything from the others by itself ([when](high-availability.md#copying-again-by-itself)). If it could not, stop it, empty its folder and start it.
 

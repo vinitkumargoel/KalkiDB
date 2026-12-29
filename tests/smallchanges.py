@@ -15,7 +15,7 @@ secs, seed = float(sys.argv[4]) if len(sys.argv) > 4 else 50, int(sys.argv[5]) i
 R = random.Random(seed)
 root = tempfile.mkdtemp(prefix="small")
 data, shadow = root + "/data", root + "/shadow"
-stats = dict(rounds=0, ops=0, stops=0, kills=0, power=0, repairs=0, patched=0, built=0)
+stats = dict(rounds=0, ops=0, stops=0, kills=0, power=0, repairs=0, patched=0, built=0, fast=0)
 THREADS, KEYS = 4, int(os.environ.get("KEYS", 40))
 
 def start(where=data):
@@ -109,13 +109,14 @@ while time.time() < end:
     ts = [threading.Thread(target=writer, args=(t, c, models[t], hists[t], random.Random(R.random()), stop)) for t in range(THREADS)]
     c.t.c.create_index("k"); c.t.c.create_index("in.l.n")  # a kill may have come between drop and build
     if R.random() < .5: ts.append(threading.Thread(target=builder, args=(c, random.Random(R.random()), stop)))
-    [t.start() for t in ts]; time.sleep(R.uniform(.3, 3)); how = R.choice(["none", "stop", "kill", "power", "power"])
+    [t.start() for t in ts]; time.sleep(R.uniform(.3, 3)); how = R.choice(["none", "stop", "stop", "kill", "power", "power"])
     if how in ("none", "stop"): stop.set(); [t.join() for t in ts]
     if errors: sys.exit(f"seed {seed}: {errors[:3]}; {root}")
     if how == "none": same(c, {k: v for m in models for k, v in m.items()}, "while it runs"); continue
     stats["patched"] += c.t.command("serverStatus").get("kalkidb", {}).get("changedPages", 0) if how == "stop" else 0; stats["packed"] = max(stats.get("packed", 0), c.t.command("serverStatus")["kalkidb"]["segmentsCompressed"])
     down.set(); p.send_signal(signal.SIGTERM if how == "stop" else signal.SIGKILL); p.wait(); stop.set(); [t.join() for t in ts]; c.close()
     stats[{"stop": "stops", "kill": "kills", "power": "power"}[how]] += 1
+    if how == "stop": stats["fast"] += os.path.exists(data + "/start")  # the next start doesn't read the log
     if how == "power": shutil.rmtree(data); shutil.copytree(shadow, data)
     if how != "power" and R.random() < .4:
         shutil.rmtree(root + "/fixed", ignore_errors=True)
@@ -137,5 +138,7 @@ while time.time() < end:
         if not ok: sys.exit(f"seed {seed}: after {how}: thread {t} finds no state it had (least {least} of {len(h)}); {root}")
         models[t] = state
     same(c, {k: v for m in models for k, v in m.items()}, "after " + how)
+    said = [l for l in open(root + "/log", errors="replace") if "is damaged" in l or "panicked" in l]
+    if said: sys.exit(f"seed {seed}, after {how}: the server says {said[0]}; {root}")
 p.terminate(); p.wait(); shutil.rmtree(root)
 print("OK", stats)

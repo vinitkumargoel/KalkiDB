@@ -48,12 +48,14 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicI64, AtomicU64, A
 use std::sync::{Arc, Condvar, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
+mod known;
 mod memory;
 mod packed;
 mod patch;
 mod recover;
 mod salvage;
 mod shrink;
+pub use known::sign;
 pub use packed::{held, let_go};
 pub use patch::{Edit, LEAST};
 use patch::{PATCHED, Patches};
@@ -184,6 +186,8 @@ pub struct SegInfo {
     sums: AtomicU8,
     /// A hash over the checksums of its records, in order. See Points.
     chain: AtomicU64,
+    /// When all of it was last checked, in seconds.
+    checked: AtomicU64,
 }
 /// For whoever copies something from memory: how far the log went when that began and when it ended. A document whose newest record
 /// lies before `from` did not change after that. But the copy may say something newer of it, if a later record is gone: after
@@ -441,6 +445,8 @@ pub struct Log {
     marks: Mutex<Vec<(u64, u64)>>,
     /// Emptied segments that may be needed still: by snapshots up to this optime, and by a rollback until it is committed.
     emptied: Mutex<Vec<(usize, u64)>>,
+    /// The segment that check_some() is at: its slot, its number, and how far it got.
+    checking: Mutex<Option<(usize, u64, u64)>>,
     /// Held while the log is read without a collection's lock, so that no segment goes away.
     pub reading: RwLock<()>,
 }
@@ -634,6 +640,7 @@ impl Log {
             oldest: AtomicU64::new(u64::MAX),
             marks: Mutex::default(),
             emptied: Mutex::default(),
+            checking: Mutex::default(),
             reading: RwLock::new(()),
         })
     }
@@ -715,6 +722,11 @@ impl Log {
     fn forget(&self, slot: usize, file: &File, from: u64, len: u64) {
         if self.packs.forget(slot, from, len) {
             return sys::drop_cache(file, 0, 0);
+        }
+        // pages with small changes are our own, and would not come back with them
+        let patches = self.patches.lock();
+        if patches.contains_key(&slot) {
+            return;
         }
         // SAFETY: the map is of a file that nobody writes to through it, so its pages come back when they are read again.
         unsafe { sys::let_go(self.addr(slot as u64 * SEG + from), len as usize) };
@@ -1255,6 +1267,7 @@ impl Log {
         i.tomb.store(0, Relaxed);
         i.chain.store(0, Relaxed);
         i.shown.store(false, Relaxed);
+        self.checked(slot);
         i.seq.store(t.seq + 1, Release);
         self.newest.store((t.seq + 1) * SLOTS as u64 + slot as u64, Release);
         (t.slot, t.seq, t.pos, t.alloc, t.file, t.dir_dirty) = (slot, t.seq + 1, SHDR, alloc, file, true);

@@ -328,6 +328,7 @@ impl Db {
                 } else if patch {
                     let to = self.log.keep_patch(coll, r.rid, r.data)?;
                     d.patched.insert(r.rid, to);
+                    d.moved += 1; // what is saved of the collection has the old place
                     self.log.dead(off);
                 } else if r.kind == DEL && !oldest && d.ids.off(r.rid).is_none() && !c.drop.load(Acquire) && marked.insert((coll, r.rid)) {
                     self.log.keep(DEL, coll, r.rid, &[])?;

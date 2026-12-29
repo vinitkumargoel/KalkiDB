@@ -81,8 +81,8 @@ With 64 connections it is 238,700 reads and 202,100 inserts, and 82,200 inserts 
 | From opening to the first answer, 1M documents | 2 ms | 2 ms | 211 ms |
 | Library | 1.1 MB | | 14 MB |
 
-KalkiDB keeps its indexes in memory and reads all data whenever it opens, so its memory and its time to open grow with the data. It saves its indexes, so
-opening takes about the same time with one more index.
+KalkiDB keeps the indexes it uses in memory, so its memory grows with the data. These numbers are from before it opened a database without reading it: that
+now takes milliseconds too, unless the program had crashed.
 By the end of a round it held several times as many documents, because it inserted more in the same time.
 
 ## Features

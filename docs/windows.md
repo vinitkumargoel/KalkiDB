@@ -30,6 +30,7 @@ Ctrl+C ends it in good order, and so does the command `shutdown`.
 - With `--replSet` there are two processes. The first only waits for the second, which is the server, and starts it again when it has to start over. If the first ends, so does the second.
 - Who may read the data and the key file is up to the rights of their folders. On Linux the server makes its files private and refuses a
   key file that others can read; here it does neither. Choose a folder that only its user may open.
+- Every start reads and checks all data, as it does on Linux after a crash only ([more](limits.md)).
 - Data files are up to 64 kB longer than their contents, and a full one keeps its 64 MB until the next start.
 
 ## When a write is on the disk
