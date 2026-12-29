@@ -1,5 +1,7 @@
 # KalkiDB and MongoDB on server hard disks (simulated)
 
+> **Fixed after these measurements:** writes confirmed on disk from many clients are 6 to 8 times as many, and the second search takes a third of the time. [Before and after](after-the-fixes.md)
+
 **Every number here is simulated.** No physical hard disk was used. Both databases ran for real, on a simulated 7,200 rpm drive (8 TB) and a simulated 15,000 rpm drive (900 GB).
 Measured on 29 December 2026: KalkiDB main at 21a66c9 (tuned build), MongoDB 9.0.9, Xeon at 2.3 GHz. Medians of three rounds in turns, with minimum and maximum in brackets. No errors.
 

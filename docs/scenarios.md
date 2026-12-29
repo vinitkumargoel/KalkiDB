@@ -7,8 +7,8 @@ Twelve comparisons beyond [the main table](benchmarks.md). Both databases ran on
 Each comparison had a virtual machine of its own (Intel Xeon at 2.3 GHz, 4 cores, 15 GB) and settings that its page explains. So compare within a table, not between them.
 Everything fits in memory unless a page says otherwise. Each table shows KalkiDB's weak points beside its strong ones.
 
-The numbers don't include later changes. Some of the weak points were fixed the same day: the slowest reads on 2 cores (issue 156, with Linux 6.12 or later), confirmed inserts (149), nested fields of large documents (157),
-the first start from a backup (158), and deletes, counts over arrays and paging with `skip` (159 to 161).
+**After the fixes:** many of the weak points found here were fixed the same day. Rows marked † were measured again with commit [`9625c25`](https://github.com/vinitkumargoel/kalkidb/commit/9625c251a9f8814ce6251fd2513884fb8dc54c73), which has all of these fixes: both databases on one machine, but mostly in one quick round instead of three.
+[Before and after](scenarios/after-the-fixes.md) has them side by side. The pages of the single comparisons still have the full first measurement.
 
 ## [Server hard disks (simulated)](scenarios/hard-disks.md)
 
@@ -16,21 +16,21 @@ A simulated 7,200 rpm server drive. No physical disk was used, so every number h
 
 | | MongoDB | KalkiDB | |
 | --- | ---: | ---: | ---: |
-| Inserts, 64 clients, 1 million documents, /s | 27,919 | 111,645 | 4.0x |
-| Updates, 64 clients, 1 million, /s | 11,268 | 113,583 | 10x |
-| Inserts confirmed on disk, 64 clients, 1 million, /s | 843 | 881 | 1.0x |
-| Updates confirmed on disk, 16 clients, 1 million, /s | 501 | 307 | **0.61x** |
-| Reads by id, 1 client, 16 million, /s | 99.6 | 225 | 2.3x |
-| Reads by id, 64 clients, 16 million, /s | 494 | 899 | 1.8x |
-| Indexed query, 16 clients, 16 million, /s | 51.0 | 46.0 | **0.90x** |
-| Bulk load of 16 million documents, /s | 444,654 | 352,252 | **0.79x** |
-| First search of all 16 million | 24.2 s | 23.1 s | 1.0x |
-| Second search, which makes the column | 17.7 s | 76.9 s | **0.23x** |
-| Third search and later ones | 18.9 s | 0.014 s | 1350x |
-| Open 16 million documents | 1.96 s | 28.5 s | **0.07x** |
-| Disk, 16 million documents | 2,945 MB | 5,128 MB | **0.57x** |
+| Inserts, 64 clients, 1 million documents, /s † | 32,965 | 146,649 | 4.4x |
+| Updates, 64 clients, 1 million, /s † | 13,882 | 126,432 | 9.1x |
+| Inserts confirmed on disk, 64 clients, 1 million, /s † | 811 | 6,640 | 8.2x |
+| Updates confirmed on disk, 16 clients, 1 million, /s † | 438 | 1,833 | 4.2x |
+| Reads by id, 1 client, 16 million, /s † | 116 | 219 | 1.9x |
+| Reads by id, 64 clients, 16 million, /s † | 560 | 784 | 1.4x |
+| Indexed query, 16 clients, 16 million, /s † | 50.1 | 40.8 | **0.81x** |
+| Bulk load of 16 million documents, /s † | 434,664 | 396,766 | **0.91x** |
+| First search of all 16 million † | 24.8 s | 23.2 s | 1.1x |
+| Second search, which makes the column † | 18.3 s | 23.6 s | **0.78x** |
+| Third search and later ones † | 18.5 s | 0.012 s | 1,542x |
+| Open 16 million documents † | 1.94 s | 29.1 s | **0.07x** |
+| Disk, 16 million documents † | 2,937 MB | 5,128 MB | **0.57x** |
 
-KalkiDB is well ahead where memory does the work. The disk sets the pace of confirmed writes, so those are mostly even. The page also has a 15,000 rpm drive, where most leads on large data are smaller, and a script for a real disk.
+KalkiDB is well ahead where memory does the work, and many clients share one turn of the disk for confirmed writes. It takes long to open large data. The page also has a 15,000 rpm drive, measured before the fixes, and a script for a real disk.
 
 ## [Many connections](scenarios/many-connections.md)
 
@@ -38,15 +38,15 @@ From 1 to 7,500 connections on 2 cores, busy and idle.
 
 | | MongoDB | KalkiDB | |
 | --- | ---: | ---: | ---: |
-| Reads, 256 connections, /s | 39,100 | 266,394 | 6.8x |
-| Reads, 7,500 connections, /s | 26,280 | 183,824 | 7.0x |
-| Updates, 7,500 connections, /s | 15,035 | 103,914 | 6.9x |
-| Inserts, 7,500 connections, /s | 18,481 | 121,752 | 6.6x |
-| Slowest 1% of reads take at least, 7,500 connections | 336 ms | 75.5 ms | 4.5x |
-| Slowest 1% of reads take at least, 64 connections | 1.75 ms | 4.26 ms | **0.41x** |
-| Slowest 1% of reads take at least, 16 connections | 0.41 ms | 4.06 ms | **0.10x** |
+| Reads, 256 connections, /s † | 45,923 | 288,191 | 6.3x |
+| Reads, 7,500 connections, /s † | 28,565 | 212,163 | 7.4x |
+| Updates, 7,500 connections, /s † | 18,834 | 155,220 | 8.2x |
+| Inserts, 7,500 connections, /s † | 21,521 | 195,063 | 9.1x |
+| Slowest 1% of reads take at least, 7,500 connections † | 466 ms | 48.8 ms | 9.5x |
+| Slowest 1% of reads take at least, 64 connections † | 1.79 ms | 0.373 ms | 4.8x |
+| Slowest 1% of reads take at least, 16 connections † | 0.414 ms | 0.152 ms | 2.7x |
 
-An idle connection costs KalkiDB about 2 KB and MongoDB about 123 KB. With the default of 4 event loops on 2 cores, KalkiDB's slowest reads take longer than MongoDB's ([issue 156](https://github.com/vinitkumargoel/kalkidb/issues/156)).
+An idle connection costs KalkiDB about 2 KB and MongoDB about 123 KB. KalkiDB's slowest reads took 4 ms with 16 and 64 connections before a fix ([156](https://github.com/vinitkumargoel/kalkidb/issues/156)).
 
 ## [Response times at a fixed rate](scenarios/latency.md)
 
@@ -85,13 +85,13 @@ Inserts of one document at each level of safety.
 | | MongoDB | KalkiDB | |
 | --- | ---: | ---: | ---: |
 | In memory first (`w: 1`), 64 clients, /s | 47,395 | 295,230 | 6.2x |
-| On disk (`j: true`), 256 clients, /s | 38,143 | 169,300 | 4.4x |
-| On disk (`j: true`), 64 clients, /s | 38,382 | 114,062 | 3.0x |
-| On disk (`j: true`), 8 clients, /s | 25,166 | 26,021 | 1.0x |
-| On disk (`j: true`), 1 client, /s | 6,284 | 6,532 | 1.0x |
+| On disk (`j: true`), 256 clients, /s † | 33,714 | 146,173 | 4.3x |
+| On disk (`j: true`), 64 clients, /s † | 33,868 | 95,671 | 2.8x |
+| On disk (`j: true`), 8 clients, /s † | 21,758 | 27,540 | 1.3x |
+| On disk (`j: true`), 1 client, /s † | 5,328 | 8,647 | 1.6x |
 | On disk, 64 clients, 1 ms added to each sync, /s | 21,222 | 23,284 | 1.1x |
 
-This disk confirms a write in about 0.1 ms, and nothing tells it to empty its own cache. With 1 ms more, a simulation, the lead with 64 clients falls from 3.0x to 1.1x. Neither lost a write confirmed on disk in a simulated power cut.
+This disk confirms a write in about 0.1 ms, and nothing tells it to empty its own cache. With 1 ms more, a simulation, the lead with 64 clients fell to 1.1x, before the fixes. Neither lost a write confirmed on disk in a simulated power cut.
 
 ## [Transactions](scenarios/transactions.md)
 
@@ -114,17 +114,17 @@ KalkiDB's totals in a snapshot become 8 times slower beside writers, MongoDB's 2
 
 | | MongoDB | KalkiDB | |
 | --- | ---: | ---: | ---: |
-| All 24 reports in a row, first time | 10.0 s | 5.0 s | 2.0x |
-| All 24 reports in a row, fourth time | 9.7 s | 3.3 s | 2.9x |
-| 20 largest orders, from the third run on | 246 ms | 0.9 ms | 273x |
-| Orders and revenue by status, first run | 519 ms | 164 ms | 3.2x |
-| Orders and revenue by status, from the third run on | 214 ms | 8.19 ms | 26x |
-| Revenue by category with joins, from the third run on | 990 ms | 204 ms | 4.9x |
-| Top 10 customers, with names, from the third run on | 613 ms | 633 ms | 1.0x |
-| Revenue by day, second run | 48.6 ms | 115 ms | **0.42x** |
-| Key figures with indexes made for the reports | 25.3 ms | 69.9 ms | **0.36x** |
+| All 24 reports in a row, first time † | 10.7 s | 4.72 s | 2.3x |
+| All 24 reports in a row, fourth time † | 9.91 s | 2.94 s | 3.4x |
+| 20 largest orders, from the third run on † | 263 ms | 0.949 ms | 277x |
+| Orders and revenue by status, first run † | 549 ms | 161 ms | 3.4x |
+| Orders and revenue by status, from the third run on † | 217 ms | 7.89 ms | 28x |
+| Revenue by category with joins, from the third run on † | 1,007 ms | 187 ms | 5.4x |
+| Top 10 customers, with names, from the third run on † | 708 ms | 667 ms | 1.1x |
+| Revenue by day, second run † | 51.9 ms | 98.5 ms | **0.53x** |
+| Key figures with indexes made for the reports † | 25.5 ms | 1.98 ms | 13x |
 
-The leads of 26x to 275x begin with the third run, once fields are in [columns](columns.md). On the second run, which copies them, 3 of the 24 reports are slower than MongoDB. [Issue 163](https://github.com/vinitkumargoel/kalkidb/issues/163) is about the last row.
+The largest leads begin with the third run, once fields are in [columns](columns.md). The second run copies them, and is slower than MongoDB's in a few reports.
 
 ## [Every kind of index](scenarios/indexes-sorts.md)
 
@@ -139,10 +139,10 @@ The leads of 26x to 275x begin with the third run, once fields are in [columns](
 | Inserts with 8 indexes, /s | 7,773 | 25,992 | 3.3x |
 | Build an index on one field | 0.92 s | 1.17 s | **0.79x** |
 | Build a unique index | 0.78 s | 1.19 s | **0.66x** |
-| Skip 10,000, take 20, /s | 718 | 655 | **0.91x** |
-| Count documents with any of 3 tags, /s | 1,541 | 296 | **0.19x** |
+| Skip 10,000, take 20, /s † | 728 | 160,676 | 221x |
+| Count documents with any of 3 tags, /s † | 1,693 | 21,634 | 13x |
 
-KalkiDB is faster in 45 of 48 kinds of query with 64 connections, typically 3.6x, and all 28,023 compared answers agree. Counting several array values ([issue 160](https://github.com/vinitkumargoel/kalkidb/issues/160)) and paging with `skip` ([issue 161](https://github.com/vinitkumargoel/kalkidb/issues/161)) are slower.
+In the first measurement KalkiDB was faster in 45 of 48 kinds of query with 64 connections, typically 3.6x, and all 28,023 compared answers agreed. The three it lost, a count over arrays and paging with `skip`, are fixed.
 
 ## [Small and large documents](scenarios/document-sizes.md)
 
@@ -174,7 +174,7 @@ How long until the first answer, what a kill costs, and what a backup does to th
 | First answer after a clean stop, 5 million documents | 0.335 s | 0.94 s | **0.36x** |
 | First answer after a clean stop, 20 million documents | 0.465 s | 3.9 s | **0.12x** |
 | mongorestore of 5 million documents | 64.8 s | 48.2 s | 1.3x |
-| First answer on restored files, 5 million documents | 2.04 s | 5.42 s | **0.38x** |
+| First answer on restored files, 5 million documents † | 1.71 s | 2.38 s | **0.72x** |
 | Reads during mongodump, /s | 46,902 | 232,445 | 5.0x |
 
 With default settings a single MongoDB server lost the last writes in each of 3 kills (439 of 442,900) and KalkiDB none. With `j: true` neither lost any. A power cut can cost either of them the last 100 ms without `j: true`.
@@ -191,9 +191,9 @@ With default settings a single MongoDB server lost the last writes in each of 3 
 | 8,000 operations a second: the longest | 406 ms | 106 ms | 3.8x |
 | Disk after deleting 80% of the documents | 1,842 MB | 246 MB | 7.5x |
 | The same, after `compact` | 546 MB | 246 MB | 2.2x |
-| Own memory after the deletes | 1,421 MB | 86 MB | 17x |
+| Own memory after the deletes † | 1,144 MB | 56.0 MB | 20x |
 
-Neither slows down over time. KalkiDB stalled for up to 146 ms at the steady load, for a reason not yet known, and it keeps memory after mass deletes ([issue 165](https://github.com/vinitkumargoel/kalkidb/issues/165)).
+Neither slows down over time. KalkiDB stalled for up to 146 ms at the steady load, for a reason not yet known. The memory after the deletes was measured again in a shorter run, 2 minutes instead of 22.
 
 ## [As the data grows](scenarios/growth.md)
 
@@ -201,14 +201,14 @@ Neither slows down over time. KalkiDB stalled for up to 146 ms at the steady loa
 
 | | MongoDB | KalkiDB | |
 | --- | ---: | ---: | ---: |
-| Reads by id, 1 million documents, 64 connections, /s | 45,851 | 234,837 | 5.1x |
-| Reads by id, 10 million, /s | 22,059 | 188,916 | 8.6x |
+| Reads by id, 1 million documents, 64 connections, /s † | 52,404 | 316,932 | 6.0x |
+| Reads by id, 10 million, /s † | 27,831 | 282,640 | 10x |
 | Reads by id, 100 million, /s | 11,426 | 53,756 | 4.7x |
 | Newest 20 of a group, 100 million, 16 connections, /s | 20,989 | 74,460 | 3.5x |
 | Inserts, 100 million, 64 connections, /s | 31,409 | 69,878 | 2.2x |
 | Updates, 100 million, 64 connections, /s | 4,709 | 31,970 | 6.8x |
 | Bulk load to 100 million, documents, /s | 478,214 | 480,624 | 1.0x |
-| Slowest 1% of reads take at least, 1 million | 1.93 ms | 4.2 ms | **0.46x** |
+| Slowest 1% of reads take at least, 1 million † | 2.48 ms | 0.307 ms | 8.1x |
 | Own memory, 100 million | 1,869 MB | 2,099 MB | **0.89x** |
 | Disk, 100 million | 17,232 MB | 32,567 MB | **0.53x** |
 | Start, 100 million | 0.79 s | 33.1 s | **0.02x** |

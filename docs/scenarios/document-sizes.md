@@ -1,5 +1,7 @@
 # Small and large documents: KalkiDB and MongoDB 9.0.9
 
+> **Fixed after these measurements:** one field deep inside large nested documents is read at the speed of small ones, and the slowest reads on 2 cores no longer wait 4 ms. [Before and after](after-the-fixes.md)
+
 Median (min to max) of 3 rounds that took turns on 29 December 2026. No request failed. The factor is above 1 where KalkiDB is better and below 1 where MongoDB is.
 
 ## In short

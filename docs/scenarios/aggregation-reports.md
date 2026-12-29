@@ -1,5 +1,7 @@
 # Reports and dashboards: KalkiDB and MongoDB 9.0.9
 
+> **Fixed after these measurements:** delivery time by country, key figures and the sorted export with report indexes. [Before and after](after-the-fixes.md)
+
 24 aggregation reports over a made-up web shop: 1 million orders, 100,000 customers, 5,000 products. Milliseconds, median (min to max) of 3 rounds in turns, 29 December 2026. The last column of each group is how many times as fast KalkiDB is; below 1 it is slower.
 
 - **Same answers:** 240 of 240 compared results are identical, down to the last digit and the order of the fields, also after 190,000 writes.
