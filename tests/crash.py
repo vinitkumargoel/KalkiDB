@@ -143,7 +143,7 @@ while time.time() - begin < secs:
             if not os.path.exists(b) and R.random() < .5: continue
             live = open(a, "rb").read(); old = open(b, "rb").read() if os.path.exists(b) else b""
             if old[:64] != live[:64] and old[8:16] != live[8:16] and old: continue  # the slot was reused meanwhile
-            if live[26] & 1:  # compressed: flushed as a whole before it took the old file's name, so the disk has either of them
+            if len(live) > 26 and live[26] & 1:  # compressed: flushed as a whole before it took the old file's name, so the disk has either of them
                 if R.random() < .5 or not old: open(b, "wb").write(live)
                 continue
             chance = R.choice([0, .5, .95])
