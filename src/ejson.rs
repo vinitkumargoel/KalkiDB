@@ -93,7 +93,8 @@ thread_local! {
 pub fn write_document(d: &[u8], o: &mut Vec<u8>) -> Res<()> {
     write_text(d, false, o)
 }
-/// The same, but whole numbers that JavaScript would round, as the ids of cursors, are written as {"$numberLong": ".."}.
+/// The same for the reply of a command or of a batch: whole numbers that JavaScript would round, as the ids of cursors, are written as
+/// {"$numberLong": ".."}, and 5.0 stays 5.0. Only "ok" of the replies themselves is 1 or 0, which languages with types can read as a whole number.
 pub fn write_exact(d: &[u8], o: &mut Vec<u8>) -> Res<()> {
     write_text(d, true, o)
 }
@@ -129,7 +130,8 @@ pub fn write_plain(d: &[u8], o: &mut Vec<u8>) -> Res<()> {
     write_text(&v[2..], false, o)
 }
 fn write_text(d: &[u8], exact: bool, o: &mut Vec<u8>) -> Res<()> {
-    fn text(e: &El, exact: bool, o: &mut Vec<u8>) -> Res<()> {
+    // `at` is 0 for the reply, 1 for the list of a batch, 2 for a reply in it, and 3 for all else
+    fn text(e: &El, exact: bool, at: u8, o: &mut Vec<u8>) -> Res<()> {
         let (a, z) = match e.t {
             DOC => (b'{', b'}'),
             ARRAY => (b'[', b']'),
@@ -165,7 +167,16 @@ fn write_text(d: &[u8], exact: bool, o: &mut Vec<u8>) -> Res<()> {
                 crate::json_text::quote(x.key, o);
                 o.push(b':');
             }
-            text(&x, exact, o)?;
+            let inner = match (at, x.key) {
+                (0 | 2, b"ok") if exact && x.t == DOUBLE => {
+                    o.push(b'0' + x.truthy() as u8);
+                    continue;
+                }
+                (0, b"results") if x.t == ARRAY => 1,
+                (1, _) => 2,
+                _ => 3,
+            };
+            text(&x, exact, inner, o)?;
         }
         o.push(z);
         Ok(())
@@ -173,7 +184,7 @@ fn write_text(d: &[u8], exact: bool, o: &mut Vec<u8>) -> Res<()> {
     work::begin(false, None, vec![]);
     let mut v = Vec::with_capacity(d.len() + d.len() / 2);
     put(&El { t: DOC, key: b"", v: d }, true, &mut v)?;
-    text(&El { t: DOC, key: b"", v: &v[2..] }, exact, o)
+    text(&El { t: DOC, key: b"", v: &v[2..] }, exact, 0, o)
 }
 fn within(o: &[u8]) -> Res<()> {
     work::spend(1)?;
@@ -442,7 +453,7 @@ fn single(e: &El) -> Res<Option<V<'static>>> {
                 Some(ms) => V::date(ms),
                 None => return need("must be a valid ISO-8601 string"),
             },
-            I32 | I64 | DOUBLE if LOOSE.get() && e.as_f64().fract() == 0.0 => V::date(e.as_i64().unwrap_or(0)),
+            I32 | I64 | DOUBLE if LOOSE.get() && e.as_f64().fract() == 0.0 && (e.t != DOUBLE || e.as_f64().abs() < 9.2e18) => V::date(e.as_i64().unwrap_or(0)),
             STR => match date(e.str_bytes()) {
                 Some(ms) => V::date(ms),
                 None => return need("must be a valid ISO-8601 string"),

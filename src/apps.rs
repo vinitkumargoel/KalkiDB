@@ -12,7 +12,10 @@ use crate::rights::On;
 use crate::store::{Catalog, User};
 use crate::{auth, server};
 use aws_lc_rs::{constant_time, digest};
+use std::collections::BTreeSet;
 use std::net::IpAddr;
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 /// The names of their users and roles begin with this.
 const NAME: &str = "app.";
@@ -186,9 +189,9 @@ fn app(cat: &Catalog, id: &str) -> Res<App> {
 /// Why someone whose key is right can't come in, and whether a new key would help.
 pub fn turned_away(cat: &Catalog, a: &App, client: IpAddr, server: IpAddr) -> Option<(&'static str, bool)> {
     if a.stopped {
-        Some(("This key has been stopped in the dashboard.", false))
+        Some(("This key has been stopped.", false))
     } else if a.expires.is_some_and(|t| t <= now_ms()) {
-        Some(("This key has expired. The dashboard makes a new one.", true))
+        Some(("This key has expired.", true))
     } else if !cat.users.iter().any(|u| u.id == a.user && auth::admits(cat, u, client, server)) {
         Some(("This key may not be used from this address.", false))
     } else {
@@ -230,6 +233,46 @@ fn settings(a: &mut App, d: &[u8]) -> Res<()> {
     }
     Ok(())
 }
+/// The addresses that a key may be used from.
+fn put_from(u: &User, o: &mut Vec<u8>) {
+    let from = iter(&u.limits).filter_map(|r| get(r.v, b"clientSource")).flat_map(|c| c.items().filter_map(|s| s.as_str().map(V::str)).collect::<Vec<_>>());
+    o.raw(ARRAY, b"from", &V::array(from).b);
+}
+/// What a change says, and for the rest what the key has.
+fn completed(a: &App, cat: &Catalog, body: &[u8]) -> Vec<u8> {
+    let old = doc(|o| {
+        o.str("label", &a.label);
+        a.put_settings(o);
+        cat.users.iter().filter(|u| u.id == a.user).for_each(|u| put_from(u, o));
+    });
+    let limits = [opt_doc(body, "limits"), opt_doc(&old, "limits")];
+    doc(|o| {
+        ["label", "access", "expires", "from"].iter().filter_map(|k| get(body, k.as_bytes()).or(get(&old, k.as_bytes()))).for_each(|e| o.el(&e));
+        o.doc("limits", &doc(|o| LIMITS.iter().filter_map(|l| limits.iter().find_map(|d| get(d, l.0.as_bytes()))).for_each(|e| o.el(&e))));
+    })
+}
+/// Keys that are being changed. Each change reads the key and writes all of it, so two at once could undo each other: a key that was
+/// stopped would be open again.
+static CHANGING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+static CHANGED: Condvar = Condvar::new();
+struct Changing(String);
+impl Changing {
+    fn begin(id: &str) -> Res<Changing> {
+        let all = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut all, late) = CHANGED.wait_timeout_while(all, Duration::from_secs(10), |a| a.contains(id)).unwrap_or_else(|e| e.into_inner());
+        if late.timed_out() {
+            return bad("Another change of this key is still under way. Try again.");
+        }
+        all.insert(id.into());
+        Ok(Changing(id.into()))
+    }
+}
+impl Drop for Changing {
+    fn drop(&mut self) {
+        CHANGING.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        CHANGED.notify_all();
+    }
+}
 /// What the page "API keys" asks for. `body.do` says what. Whoever may see users sees them, and whoever may change users may change these.
 pub fn manage(srv: &Server, sess: &mut Session, door: Option<&Door>, by: &str, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
     if !srv.auth {
@@ -242,6 +285,7 @@ pub fn manage(srv: &Server, sess: &mut Session, door: Option<&Door>, by: &str, b
     });
     srv.retire(&stats);
     may?;
+    let _alone = opt_str(body, "id").map(Changing::begin).transpose()?;
     let old = || app(&*srv.db.catalog()?, opt_str(body, "id").unwrap_or(""));
     let told = |a: &App, what: &str| server::say('I', "ACCESS", &format!("API key {} ({}) {what} by {by}", a.id, a.label));
     match opt_str(body, "do").unwrap_or("") {
@@ -253,8 +297,7 @@ pub fn manage(srv: &Server, sess: &mut Session, door: Option<&Door>, by: &str, b
                     o.str("label", &a.label);
                     o.str("owner", &a.owner);
                     a.put_settings(o);
-                    let from = iter(&u.limits).filter_map(|r| get(r.v, b"clientSource")).flat_map(|c| c.items().filter_map(|s| s.as_str().map(V::str)).collect::<Vec<_>>());
-                    o.raw(ARRAY, b"from", &V::array(from).b);
+                    put_from(u, o);
                     let (calls, last) = door.map_or((0, None), |d| d.used(a.user));
                     o.i64("calls", calls);
                     if let Some(t) = last {
@@ -277,8 +320,9 @@ pub fn manage(srv: &Server, sess: &mut Session, door: Option<&Door>, by: &str, b
         }
         "change" => {
             let mut a = old()?;
-            settings(&mut a, body)?;
-            a.save(srv, sess, false, Some(&sources(body)))?;
+            let body = if opt_bool(body, "keep", false) { completed(&a, &*srv.db.catalog()?, body) } else { body.into() };
+            settings(&mut a, &body)?;
+            a.save(srv, sess, false, Some(&sources(&body)))?;
             told(&a, "changed");
         }
         "key" => {
@@ -335,7 +379,7 @@ pub fn command(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             b"limits" => made && e.t == DOC && iter(e.v).all(|x| x.is_num() && LIMITS.iter().any(|l| l.0.as_bytes() == x.key)),
             b"from" => made && e.t == ARRAY && iter(e.v).all(|x| x.t == STR),
             b"lsid" | b"txnNumber" | b"writeConcern" | b"readConcern" | b"comment" | b"maxTimeMS" | b"apiVersion" | b"apiStrict" | b"apiDeprecationErrors" => true,
-            k => k.starts_with(b"$"),
+            k => matches!(k, b"$db" | b"$clusterTime" | b"$readPreference" | b"$client"),
         };
         if !fits {
             return bad(format!(
@@ -355,28 +399,14 @@ pub fn command(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         std::thread::scope(|s| s.spawn(|| manage(srv, &mut sess, door, &by, body, &mut o)).join()).unwrap_or_else(|_| bad("The command failed."))?;
         Ok(o)
     };
-    // what a change doesn't name stays as it is
-    let old = if what == "change" {
-        let list = run(&doc(|o| ["manageApiKeys", "do"].iter().for_each(|k| o.str(k, "list"))))?;
-        let d = doc(|o| o.extend(list));
-        let id = opt_str(given, "id").unwrap_or("");
-        get(&d, b"keys").and_then(|l| iter(l.v).find(|k| opt_str(k.v, "id") == Some(id)).map(|k| k.v.to_vec())).unwrap_or_else(|| EMPTY.into())
-    } else {
-        EMPTY.into()
-    };
     let body = doc(|o| {
         o.str("manageApiKeys", what); // for what is said when it is refused
         o.str("do", does);
+        o.bool("keep", true);
         if *does == "stop" {
             o.bool("stopped", what == "stop");
         }
-        for k in ["id", "label", "access", "expires", "from"] {
-            if let Some(e) = get(given, k.as_bytes()).or(get(&old, k.as_bytes())) {
-                o.el(&e);
-            }
-        }
-        let limits = [opt_doc(given, "limits"), opt_doc(&old, "limits")];
-        o.doc("limits", &doc(|o| LIMITS.iter().filter_map(|l| limits.iter().find_map(|d| get(d, l.0.as_bytes()))).for_each(|e| o.el(&e))));
+        ["id", "label", "access", "expires", "limits", "from"].iter().filter_map(|k| get(given, k.as_bytes())).for_each(|e| o.el(&e));
     });
     o.extend(run(&body)?);
     Ok(())

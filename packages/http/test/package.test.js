@@ -303,6 +303,15 @@ test("many slow commands at once, and more requests than the server takes", asyn
   await c.insertMany(Array.from({ length: 40 }, (_, _id) => ({ _id })));
   const slow = () => c.aggregate([{ $match: { $expr: { $function: { body: "function() { const t = Date.now(); while (Date.now() - t < 5); return true }", args: [], lang: "js" } } } }]).toArray();
   assert.ok((await Promise.all(Array.from({ length: 80 }, slow))).every((r) => r.length === 40));
+  // a signal also ends the wait for a server that is busy
+  const tight = connect(alone.url, await alone.key("write", { limits: { once: 1 } })).db("shop").collection("orders");
+  const long = Array.from({ length: 3 }, () => tight.aggregate([{ $limit: 1 }, { $match: { $expr: { $function: { body: "function() { const t = Date.now(); while (Date.now() - t < 1500); return true }", args: [], lang: "js" } } } }]).toArray());
+  await new Promise((yes) => setTimeout(yes, 200));
+  const start = Date.now();
+  await assert.rejects(tight.insertOne({ _id: "never" }, { signal: AbortSignal.timeout(100) }), { name: "TimeoutError" });
+  assert.ok(Date.now() - start < 1000);
+  await Promise.all(long);
+  assert.equal(await c.findOne({ _id: "never" }), null);
   // several clients, none of which waits for the others
   const all = await Promise.allSettled(Array.from({ length: 400 }, (_, i) => connect(alone.url, key).db("shop").collection("orders").insertOne({ _id: 1000 + i })));
   const failed = all.filter((r) => r.reason);

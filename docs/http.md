@@ -22,7 +22,7 @@ It is meant for any program that can send a web request, in any language: [examp
    ```
 
    This listens on the same machine only, which is all that a tunnel needs. For other machines, write `--http 0.0.0.0:30017`, and use a certificate: with
-   `--tlsMode requireTLS --tlsCertificateKeyFile server.pem`, this port takes `https` as well as the database's own.
+   `--tlsMode requireTLS --tlsCertificateKeyFile server.pem --tlsCAFile ca.pem --tlsAllowConnectionsWithoutCertificates`, this port takes `https` as well as the database's own.
 2. Open the dashboard's page **API keys** and press **New key**. Choose which collections it may use, and whether it may read, write, or also create and drop collections and indexes.
 3. Copy the key, which the page shows once, and try it:
 
@@ -209,6 +209,7 @@ $orders = json_decode(curl_exec($c), true)["cursor"]["firstBatch"];
 - **The order of fields** in JSON doesn't matter for the command itself, so languages that sort them are fine. It does in a `sort` by several fields and in the key of an index: there, use
   something that keeps the order, such as a struct in Go. In BSON the command has to be the first field.
 - **Numbers:** `5` is stored as an integer and `5.0` as a double. A small `long` comes back as `5` and would be stored as an `int` when you send it back; `{"$numberLong": "5"}` keeps it one.
+  Languages with types should read a stored double as a float: 5.0 comes back as `5.0`.
 - **Dates** may have any number of digits of a second. One without a time zone is taken as UTC.
 
 | Status | Meaning |
@@ -217,7 +218,7 @@ $orders = json_decode(curl_exec($c), true)["cursor"]["firstBatch"];
 | 400, 413, 415 | it is wrong, too large (24 MB), or neither JSON nor BSON |
 | 401 | there is no such key, or it ended or was stopped |
 | 403 | the key may not do this, or the request comes from a web page |
-| 429 | the key has used up its limit, or has too many open cursors. `Retry-After` says when to try again |
+| 429 | the key has used up its limit. `Retry-After` says when to try again |
 | 503 | the server is busy. Nothing was done; try again |
 
 `GET /v1/health` needs no key. It says that the server is on, and whether writes that are sent twice are done once.
@@ -270,7 +271,8 @@ We made this from MongoDB's published description, because the service itself is
 Everything else is refused for every key: deleting a database, users, settings, other databases, change streams. A role in the database limits each key as well.
 
 - **Limits:** a command may take 30 seconds, and a key may send 6,000 commands a minute and 32 at a time, unless you say otherwise. The page changes these at any time.
-  As many as may run, but no more than 32, wait up to 5 seconds for a place. A key can have 100 open cursors, and stopping or deleting it ends them.
+  As many as may run, but no more than 32, wait up to 5 seconds for a place. Commands of an open transaction, and its commit, need not wait.
+  A key can have 100 open cursors, and what was sorted or grouped for them may take a 64th of the memory (from 32 to 128 MB): one more ends the one that was used least recently. Stopping or deleting the key ends them all.
 - **End:** a key can end on a day. **Stop** closes it at once and can be undone, and a **new key** in its place ends the old one.
 - **Addresses:** a key can be limited to some addresses. Behind a tunnel or web server, all requests come from that one, so name it with `--httpProxy 127.0.0.1`: then the server
   believes its header `X-Forwarded-For`, and nobody else's. Workers share Cloudflare's addresses with everyone's Workers, so for them this limit keeps few out.

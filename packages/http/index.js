@@ -10,6 +10,7 @@ const { MongoError, MongoAPIError, MongoServerError } = driver;
 const KIND = "application/bson";
 const LARGEST = 24 * 1024 * 1024; // of a request, for the server
 const MOST = 100; // commands in one
+const PATIENCE = 8; // how often it is sent again to a server that has no place for it
 const TIMEOUT = 125_000; // Cloudflare waits no longer
 // answers of whatever stands before the database when it didn't get one from there
 const NO_ANSWER = [502, 503, 520, 521, 522, 523, 530];
@@ -21,7 +22,11 @@ class NetworkError extends MongoError {
   get name() { return "NetworkError"; }
 }
 
-const wait = (ms) => new Promise((yes) => setTimeout(yes, ms));
+const wait = (ms, signal) => new Promise((yes, no) => {
+  const stop = () => { clearTimeout(timer); no(signal.reason); };
+  const timer = setTimeout(() => { signal?.removeEventListener("abort", stop); yes(); }, ms);
+  signal?.addEventListener("abort", stop, { once: true });
+});
 const utf8 = new TextEncoder();
 /** The command with one more field, a list of documents that are BSON already. */
 const withList = (command, name, docs) => {
@@ -140,8 +145,6 @@ class Batch extends BaseClient {
 class Client extends BaseClient {
   #key;
   #known;
-  #running = 0;
-  #queue = [];
   constructor(url, key, options = {}) {
     super(options);
     let u;
@@ -188,21 +191,11 @@ class Client extends BaseClient {
   }
   #giveBack(s) { if (this.#known.free.length < 100) this.#known.free.push(s); }
   /** Sends a request until it is answered. `harmless`: it can be sent again; `numbered`: it can be if the server knows it again. */
-  async #send(path, sent, ...how) {
+  async #send(path, sent, harmless, numbered, signal) {
     if (sent.length > LARGEST) throw new MongoAPIError(`a request can have 24 MB, and this one has ${Math.ceil(sent.length / 2 ** 20)}: send it in parts`);
-    // more at a time than the key may have would only be turned away
-    if (this.#running >= (this.options.atOnce ?? 32)) await new Promise((yes) => this.#queue.push(yes));
-    else this.#running++;
-    try {
-      return await this.#try(path, sent, ...how);
-    } finally {
-      const next = this.#queue.shift();
-      if (next) next(); // it takes over the place
-      else this.#running--;
-    }
-  }
-  async #try(path, sent, harmless, numbered, signal) {
-    for (let left = this.options.retries ?? 2, tries = 0; ; left--, tries++) {
+    const { retries = 2 } = this.options;
+    // (requests don't wait for each other here: a Worker may not let one go on with another's)
+    for (let tries = 0, full = 0; ;) {
       let r, error;
       signal?.throwIfAborted();
       try {
@@ -216,9 +209,13 @@ class Client extends BaseClient {
       const late = error?.name === "TimeoutError";
       const lost = r ? NO_ANSWER.includes(r.status) : !late;
       // (when it is busy, the database says so before it does anything)
-      const may = left > 0 && (busy ? !(r.after > 2) : lost && (harmless || (numbered && (await this.#once()))));
-      if (may) {
-        await wait(busy ? (r.after || 1) * 1000 : 50 * 4 ** tries * (0.5 + Math.random() / 2));
+      if (busy && retries > 0 && full < PATIENCE && !(r.after > 2)) {
+        // at random, or all would come back together
+        await wait(Math.min(4000, 500 * 2 ** full++) * (0.25 + Math.random()), signal);
+        continue;
+      }
+      if (!busy && lost && tries < retries && (harmless || (numbered && (await this.#once())))) {
+        await wait(50 * 4 ** tries++ * (0.5 + Math.random() / 2), signal);
         continue;
       }
       if (r?.full) throw new MongoServerError({ ok: 0, code: 91, errmsg: "The server has too many requests at a time. Nothing was done." });

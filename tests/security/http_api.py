@@ -468,6 +468,27 @@ def replica_set(b):
         same(a.ok({"count": "t"})["n"], 1)
         a.ok({"commitTransaction": 1, **t}, "admin")
         same(a.ok({"count": "t"})["n"], 3)
+        # a commit doesn't wait behind the commands that wait for it
+        own = {"lsid": {"id": Binary(uuid.uuid4().bytes, 4)}, "txnNumber": Int64(1), "autocommit": False}
+        few = Program(port, web.ask("keys", {"do": "new", "label": "x", "access": SHOP, "limits": {"once": 4, "seconds": 20}})["key"])
+        few.ok({"insert": "w", "documents": [{"_id": 1, "n": 0}]})
+        up = {"update": "w", "updates": [{"q": {"_id": 1}, "u": {"$inc": {"n": 1}}}]}
+        few.ok({**up, **own, "startTransaction": True})
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            all_ = [pool.submit(few.bson, up) for _ in range(8)]
+            time.sleep(1)
+            start = time.time()
+            same(few.json({"ping": 1})[0], 429)
+            same(few.json({"find": "w", "autocommit": False})[0], 400)
+            few.ok({"find": "w", **own})
+            few.ok({"commitTransaction": 1, **own}, "admin")
+            assert time.time() - start < 1
+            same([f.result()[0] for f in all_], [200] * 8)
+        same(few.ok({"find": "w"})["cursor"]["firstBatch"], [{"_id": 1, "n": 9}])
+        # nor does it let anything else in
+        own["lsid"] = {"id": Binary(uuid.uuid4().bytes, 4)}
+        for c in ({"ping": 1}, {"explain": {"find": "w"}}, {"find": "w"}, {"count": "w"}, {"aggregate": "w", "pipeline": [], "cursor": {}}, {"getMore": Int64(5), "collection": "w"}, {"insert": "w", "documents": [{}]}, {"distinct": "w", "key": "n"}, {"bulkWrite": 1, "ops": [{"insert": 0, "document": {}}], "nsInfo": [{"ns": "shop.w"}]}):
+            same((c, few.bson({**c, **own}, "admin" if "bulkWrite" in c else "shop")[1]["ok"]), (c, 0))
         # a write that is sent twice is done once
         once = {"update": "t", "updates": [{"q": {"_id": 1}, "u": {"$inc": {"n": 1}}}], "lsid": {"id": Binary(uuid.uuid4().bytes, 4)}, "txnNumber": Int64(1)}
         same([a.ok(once)["nModified"] for _ in range(3)], [1, 1, 1])
@@ -549,12 +570,23 @@ def keys_from_a_script(b):
     same([(boss(w, id=q.id)["ok"], q.code({"ping": 1})[0]) for w in ("stop", "start", "delete")], [(1, 403), (1, 200), (1, 401)])
     # a slip must not give more than was meant
     for bad in ({"access": [{"db": "shop", "collection": "orders", "level": "read"}]}, {"access": [{"db": "shop", "coll": 5, "level": "read"}]}, {"access": [{"db": "shop", "coll": None, "level": "read"}]}, {"access": []}, {"access": {"db": "shop", "level": "read"}}, {"access": [{"db": "admin", "level": "read"}]},
-                {"access": [{"db": "shop"}]}, {"expire": end}, {"expires": "2030-01-01"}, {"expires": end - datetime.timedelta(days=9)}, {"from": "10.0.0.1"}, {"from": [5]}, {"from": ["nonsense"]}, {"limits": {"second": 1}}, {"limits": {"once": "1"}}, {"limits": {"once": 0}}, {"label": ""}, {"id": "x"}):
+                {"access": [{"db": "shop"}]}, {"expire": end}, {"$expires": end}, {"$from": ["10.0.0.0/8"]}, {"expires": "2030-01-01"}, {"expires": end - datetime.timedelta(days=9)}, {"from": "10.0.0.1"}, {"from": [5]}, {"from": ["nonsense"]}, {"limits": {"second": 1}}, {"limits": {"once": "1"}}, {"limits": {"once": 0}}, {"label": ""}, {"id": "x"}):
         r = boss("create", **{"label": "script", "access": SHOP, **bad})
         same((bad, r["ok"], "key" in r), (bad, 0, False))
     for what, more in (("nothing", {}), ("", {}), (1, {}), ("change", {}), ("delete", {"id": "nobody"}), ("list", {"id": p.id}), ("stop", {"id": p.id, "label": "x"})):
         same((what, boss(what, **more)["ok"]), (what, 0))
     same(len(boss("list")["keys"]), 1)
+    # a key that is stopped stays so, whatever else happens to it at the time
+    second = Wire(lab.s.port, ("boss", PW))
+    for i in range(40):
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            other = pool.submit(second.run, {"manageApiKeys": "renew" if i % 2 else "change", "id": p.id, "$db": "admin"})
+            same(boss("stop", id=p.id)["ok"], 1)
+            r = other.result()
+            same(r["ok"], 1)
+            p.key = r.get("key", p.key)
+        same((i, p.code({"ping": 1})[0]), (i, 403))
+        same(boss("start", id=p.id)["ok"], 1)
     # only for those who may manage users, on the database admin
     for role, who in (("readWriteAnyDatabase", "writer"), ("dbOwner", "owner"), ("clusterAdmin", "cluster")):
         lab.run({"createUser": who, "pwd": PW, "roles": [{"role": role, "db": "shop" if role == "dbOwner" else "admin"}], "$db": "admin"})
@@ -566,6 +598,20 @@ def keys_from_a_script(b):
     same(p.code({"manageApiKeys": "list"}, "admin"), (403, 13))
     same(p.ok({"count": "t"})["n"], 1)
     assert p.key.split("_")[-1] not in lab.s.log(5000)
+
+
+@test
+def ok_is_a_whole_number(b):
+    lab = Lab(b)
+    p = lab.program()
+    p.ok({"insert": "o", "documents": [{"_id": 1, "ok": 1.0, "results": [{"ok": 2.0}]}]})
+    raw = lambda body, path="/v1/command": p.send(json.dumps(body).encode(), path=path)[2].decode()
+    find = {"find": "o", "$db": "shop"}
+    one, all_ = raw(find), raw({"commands": [find, {**find, "filter": {"$no": 1}}]}, "/v1/batch")
+    for t in (one, all_):
+        x = t.replace(" ", "")
+        assert '"ok":1.0,"results":[{"ok":2.0}]' in x and x.endswith('"ok":1}') and x.count('"ok":1.0') == 1, t
+    assert '"ok":0' in all_.replace(" ", "") and '"ok":0.0' not in all_.replace(" ", ""), all_
 
 
 @test
@@ -606,13 +652,27 @@ def nobody_is_shut_out(b):
         other.ok({"ping": 1})
     for s in held + slow:
         s.close()
-    # and whoever comes when all places are taken is told so
-    full = hold(b"POST /v1/command HTTP/1.1\r\nHost: x\r\n", 256)
-    time.sleep(.3)
+    # strangers who never end what they begin make room for whoever comes
+    full = hold(b"POST /v1/command HTTP/1.1\r\nHost: x\r\n", 512)
+    # (as long as all are new, the next one is told to come again)
+    status, h, content = other.send(b'{"ping": 1, "$db": "shop"}')
+    if status != 200:
+        same((status, h["Retry-After"], json.loads(content)["code"]), (503, "1", 91))
+    time.sleep(1.2)
+    for i in range(60):
+        same((i, other.json({"ping": 1})[0]), (i, 200))
+    for s in full:
+        s.close()
+    # and when keys hold all places, whoever has one more is told so
+    many = [lab.program(limits={"once": 128}) for _ in range(2)]
+    full = [s for k in many for s in hold(head(k.key, 100) + b"x", 128)]
+    time.sleep(1)
     status, h, content = other.send(b'{"ping": 1, "$db": "shop"}')
     same((status, h["Retry-After"], json.loads(content)["code"]), (503, "1", 91))
     for s in full:
         s.close()
+    time.sleep(.5)
+    other.ok({"ping": 1})
 
 
 @test
@@ -640,7 +700,15 @@ def answers_that_nobody_reads(b):
 def cursors_of_a_key(b):
     lab = Lab(b)
     p = lab.program()
-    same([p.bson({"find": "orders", "batchSize": 1})[0] for _ in range(110)], [200] * 100 + [429] * 10)
+    ids = [p.ok({"find": "orders", "batchSize": 1})["cursor"]["id"] for _ in range(100)]
+    next_ = lambda i: p.bson({"getMore": i, "collection": "orders", "batchSize": 1})[0]
+    same(next_(ids[0]), 200)
+    # one more ends the one that was used least recently, and what leaves none open ends none
+    p.ok({"find": "orders", "batchSize": 1, "singleBatch": True})
+    p.ok({"find": "orders", "limit": 1})
+    for _ in range(10):
+        p.ok({"find": "orders", "batchSize": 1})
+    same([next_(i) == 200 for i in ids[:13]], [True] + [False] * 10 + [True] * 2)
     open_ = lambda: lab.run({"serverStatus": 1, "$db": "admin"})["metrics"]["cursor"]["open"]["total"]
     same(open_(), 100)
     lab.program().ok({"find": "orders", "batchSize": 1})   # of another key
@@ -651,12 +719,23 @@ def cursors_of_a_key(b):
     same(lab.run({"serverStatus": 1, "$db": "admin"})["metrics"]["cursor"]["open"]["noTimeout"], 0)
     p.ok({"killCursors": "orders", "cursors": ids[:50]})
     p.ok({"getMore": ids[60], "collection": "orders"})
-    same([p.bson({"find": "orders", "batchSize": 1})[0] for _ in range(52)], [200] * 51 + [429])
+    for _ in range(51):
+        p.ok({"find": "orders", "batchSize": 1})
+    same((next_(ids[50]), open_()), (200, 101))
     lab.manage("delete", id=p.id)
     same(open_(), 1)
     # the commands stay in memory with them
     big, p = {"find": "orders", "filter": {"x": {"$ne": "x" * 10_000_000}}, "batchSize": 1}, lab.program()
-    same([p.bson(big)[0] for _ in range(5)], [200] * 3 + [429] * 2)
+    same([p.bson(big)[0] for _ in range(16)], [200] * 16)
+    assert open_() < 15, open_()
+    # and so does what was sorted for them, also when that happens later
+    p, rss = lab.program(), lambda: int(open(f"/proc/{lab.s.proc.pid}/statm").read().split()[1]) * 4 // 1024
+    pipe = [{"$limit": 90}, {"$project": {"n": {"$rand": {}}, "x": {"$reduce": {"input": {"$range": [0, 19]}, "initialValue": "a", "in": {"$concat": ["$$value", "$$value"]}}}}}, {"$sort": {"n": 1}}]
+    before = rss()
+    for i in range(16):
+        r = p.ok({"aggregate": "orders", "pipeline": pipe, "cursor": {"batchSize": i % 2}})
+        same(p.bson({"getMore": r["cursor"]["id"], "collection": "orders", "batchSize": 1})[0], 200)
+    assert rss() - before < 400, f"{rss() - before} MB"
 
 
 @test

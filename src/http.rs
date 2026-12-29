@@ -22,12 +22,18 @@ const JSON: &str = "application/json";
 const MINUTE: Duration = Duration::from_secs(60);
 /// How much longer than its command a request may take, for what a time limit doesn't end: waiting for other members.
 const GRACE: Duration = Duration::from_secs(2);
-/// How long a request waits when its key has as many running as it may, and how many of a key can.
+/// How long a request waits when its key has as many running as it may, and how many of a key can. As many more may show what they want, if
+/// they are short: the commit that the others wait for has to get in.
 const QUEUE: Duration = Duration::from_secs(5);
 const MOST_WAIT: i64 = 32;
-/// Open cursors of a key, and the bytes of the commands that opened them, which they hold.
+const SHORT: usize = 64 << 10;
+/// Open cursors of a key.
 const CURSORS: usize = 100;
-const CURSOR_BYTES: usize = 32 << 20;
+/// The bytes that those of a key hold together, and those of all keys: their commands, and what was sorted or grouped for them.
+fn cursor_bytes() -> (usize, usize) {
+    let all = work::machine() as usize;
+    ((all / 64).clamp(32 << 20, 128 << 20), (all / 8).max(64 << 20))
+}
 /// Answers up to this size are always sent.
 const SMALL: usize = 64 << 10;
 /// What there is a door for. The rest manages the server or its users, or needs a connection that stays.
@@ -70,15 +76,15 @@ struct Use {
     last: Option<i64>,
     /// When the log was last told that it was turned away.
     told: Option<Instant>,
-    /// Requests that wait for a place.
+    /// Requests that may wait for a place, and those that only show what they want.
     waiting: i64,
-    /// Its open cursors, with the bytes of the commands that opened them, and how many are being opened, and their bytes.
-    open: HashMap<i64, usize>,
-    opening: (usize, usize),
+    looking: i64,
+    /// Its open cursors, with the bytes that they hold, and when they were last used.
+    open: HashMap<i64, (usize, Instant)>,
 }
 impl Use {
     fn new() -> Use {
-        Use { left: f64::MAX, at: Instant::now(), running: 0, calls: 0, last: None, told: None, waiting: 0, open: HashMap::new(), opening: (0, 0) }
+        Use { left: f64::MAX, at: Instant::now(), running: 0, calls: 0, last: None, told: None, waiting: 0, looking: 0, open: HashMap::new() }
     }
 }
 pub struct Door {
@@ -104,13 +110,59 @@ fn due(told: &mut Option<Instant>) -> bool {
     }
     yes
 }
-/// The place of a command among those that its key may have at a time.
-pub struct Running(Arc<Door>, [u8; 16]);
+#[derive(Clone, Copy, PartialEq)]
+enum Spot {
+    Runs,
+    Waits,
+    Looks,
+}
+impl Use {
+    fn count(&mut self, s: Spot) -> &mut i64 {
+        match s {
+            Spot::Runs => &mut self.running,
+            Spot::Waits => &mut self.waiting,
+            Spot::Looks => &mut self.looking,
+        }
+    }
+}
+/// The place of a request among those that its key may have at a time.
+pub struct Running(Arc<Door>, [u8; 16], Spot);
 impl Drop for Running {
     fn drop(&mut self) {
-        self.0.with(self.1, |u| u.running -= 1);
+        self.0.with(self.1, |u| *u.count(self.2) -= 1);
         self.0.free.notify_all();
     }
+}
+impl Running {
+    /// Waits until the command may run, and says whether it had to. `inside`: it belongs to a transaction that is open. Commands that run may
+    /// wait for what this one holds, so it waits for none of them.
+    fn settle(&mut self, a: &App, inside: bool, there: &dyn Fn() -> bool) -> Result<bool, (String, u64)> {
+        if self.2 == Spot::Runs || inside {
+            return Ok(false);
+        }
+        let most = if self.2 == Spot::Waits { QUEUE.min(Duration::from_secs(a.seconds() as u64) + GRACE) } else { Duration::ZERO };
+        let until = Instant::now() + most;
+        let mut all = lock(&self.0.uses);
+        loop {
+            let u = all.entry(self.1).or_insert_with(Use::new);
+            if u.running < a.once() {
+                *u.count(self.2) -= 1;
+                u.running += 1;
+                self.2 = Spot::Runs;
+                return Ok(true);
+            }
+            if Instant::now() >= until || !there() {
+                // it didn't run
+                u.left += 1.0;
+                u.calls -= 1;
+                return Err(full(a));
+            }
+            all = self.0.free.wait_timeout(all, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+}
+fn full(a: &App) -> (String, u64) {
+    (format!("This key can have {} commands running at a time.", a.once()), 1)
 }
 /// Room for the bytes of a request and its answer, until that is sent.
 pub struct Room(Arc<Door>, usize);
@@ -143,58 +195,54 @@ impl Door {
     pub fn used(&self, id: [u8; 16]) -> (i64, Option<i64>) {
         lock(&self.uses).get(&id).map_or((0, None), |u| (u.calls, u.last))
     }
-    /// Counts one more command, once there is a place for it. Why there can't be one now, and the seconds to wait, if so.
-    pub fn begin(self: &Arc<Door>, a: &App, there: &dyn Fn() -> bool) -> Result<Running, (String, u64)> {
-        let until = Instant::now() + QUEUE.min(Duration::from_secs(a.seconds() as u64));
-        let mut all = lock(&self.uses);
-        let mut waits = false;
-        loop {
-            let u = all.entry(a.user).or_insert_with(Use::new);
-            u.waiting -= waits as i64;
+    /// Counts one more command, if there is a place for it or one to wait at. Why there is none, and the seconds to wait, if so.
+    /// `size`: the bytes of its body, if it has said so.
+    pub fn begin(self: &Arc<Door>, a: &App, size: Option<usize>) -> Result<Running, (String, u64)> {
+        self.with(a.user, |u| {
             let each = MINUTE.as_secs_f64() / a.minute() as f64;
             u.left = (u.left + u.at.elapsed().as_secs_f64() / each).min(a.minute() as f64);
             u.at = Instant::now();
             if u.left < 1.0 {
                 return Err((format!("This key has used up its {} commands a minute.", a.minute()), ((1.0 - u.left) * each).ceil() as u64));
             }
-            if u.running < a.once() {
-                u.left -= 1.0;
-                u.running += 1;
-                u.calls += 1;
-                u.last = Some(now_ms());
-                return Ok(Running(self.clone(), a.user));
-            }
-            if u.waiting >= a.once().min(MOST_WAIT) || Instant::now() >= until || !there() {
-                return Err((format!("This key can have {} commands running at a time.", a.once()), 1));
-            }
-            u.waiting += 1;
-            waits = true;
-            all = self.free.wait_timeout(all, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
-        }
-    }
-    /// May this key have one more open cursor, whose command has so many bytes? If so, they count until `opened`.
-    fn may_open(&self, srv: &Server, a: &App, n: usize) -> bool {
-        self.with(a.user, |u| {
-            let fits = |u: &Use| u.open.len() + u.opening.0 < CURSORS && (u.open.is_empty() && u.opening.0 == 0 || u.open.values().sum::<usize>() + u.opening.1 + n <= CURSOR_BYTES);
-            if !fits(u) {
-                // those that ended without a word
-                let all = srv.cursors.lock().unwrap_or_else(|e| e.into_inner());
-                u.open.retain(|id, _| all.contains_key(id));
-            }
-            let yes = fits(u);
-            if yes {
-                u.opening = (u.opening.0 + 1, u.opening.1 + n);
-            }
-            yes
+            let most = a.once().min(MOST_WAIT);
+            let spot = match () {
+                _ if u.running < a.once() => Spot::Runs,
+                _ if u.waiting < most => Spot::Waits,
+                _ if u.looking < most && size.is_some_and(|n| n <= SHORT) => Spot::Looks,
+                _ => return Err(full(a)),
+            };
+            u.left -= 1.0;
+            u.calls += 1;
+            u.last = Some(now_ms());
+            *u.count(spot) += 1;
+            Ok(Running(self.clone(), a.user, spot))
         })
     }
-    fn opened(&self, a: &App, n: usize, id: Option<i64>) {
-        self.with(a.user, |u| {
-            u.opening = (u.opening.0 - 1, u.opening.1 - n);
-            if let Some(id) = id {
-                u.open.insert(id, n);
-            }
-        });
+    /// Keeps an open cursor in mind, which holds so many bytes more than before, and says which ones have to end for it: those of this
+    /// key that were used least recently.
+    fn opened(&self, srv: &Server, a: &App, id: i64, more: isize) -> Vec<i64> {
+        let mut uses = lock(&self.uses);
+        let (one, all) = cursor_bytes();
+        let held = |u: &Use| u.open.values().map(|c| c.0).sum::<usize>();
+        let others = uses.iter().filter(|u| *u.0 != a.user).map(|u| held(u.1)).sum::<usize>();
+        let u = uses.entry(a.user).or_insert_with(Use::new);
+        let c = u.open.entry(id).or_insert((0, Instant::now()));
+        *c = (c.0.saturating_add_signed(more), Instant::now());
+        let over = |u: &Use| u.open.len() > CURSORS || u.open.len() > 1 && (held(u) > one || held(u) + others > all);
+        if over(u) {
+            // some ended without a word (one that is not in the list may be in use just now)
+            let used = Duration::from_secs(a.seconds() as u64) + 2 * GRACE;
+            let all = srv.cursors.lock().unwrap_or_else(|e| e.into_inner());
+            u.open.retain(|id, c| all.contains_key(id) || c.1.elapsed() < used);
+        }
+        let mut end = vec![];
+        while over(u) {
+            let Some(old) = u.open.iter().filter(|c| *c.0 != id).min_by_key(|c| c.1.1).map(|c| *c.0) else { break };
+            u.open.remove(&old);
+            end.push(old);
+        }
+        end
     }
     /// Counts so many commands more of a request that is running.
     fn more(&self, a: &App, n: usize) -> Result<(), (String, u64)> {
@@ -214,10 +262,9 @@ impl Door {
     /// Where a request really comes from: the last address in the list `via` that no trusted server has. Anyone can write the ones before it.
     /// 0.0.0.0 if a trusted server wrote something that is no address: then nobody knows.
     pub fn sender(&self, via: &str, from: IpAddr) -> IpAddr {
-        let trusted = |ip: IpAddr| self.proxies.iter().any(|p| auth::within(ip, p));
         let mut at = from;
         for hop in via.split(',').rev().filter(|_| !via.trim().is_empty()) {
-            if !trusted(at) {
+            if !self.trusts(at) {
                 break;
             }
             let hop = hop.trim();
@@ -226,6 +273,10 @@ impl Door {
             at = ip.map_or(Ipv4Addr::UNSPECIFIED.into(), |ip| ip.to_canonical());
         }
         at
+    }
+    /// Is this one of the servers that pass on the requests of others?
+    pub fn trusts(&self, ip: IpAddr) -> bool {
+        self.proxies.iter().any(|p| auth::within(ip, p))
     }
     /// Whose key this is, or the answer for whoever it is.
     pub fn enter(&self, srv: &Server, r: &Request, client: IpAddr, server: IpAddr) -> Result<App, Answer> {
@@ -378,21 +429,28 @@ impl<'a> Runner<'a> {
             return Err(late());
         }
         let (door, a, name) = (self.c.door, self.c.app, name_of(body));
-        let opens = matches!(name, "find" | "aggregate" | "listCollections" | "listIndexes" | "bulkWrite");
-        if opens && !door.may_open(self.c.srv, a, body.len()) {
-            return Err((
-                LIMIT,
-                91,
-                format!("This key has too many open cursors: {CURSORS}, or the commands that opened them have {} MB together. Read them to their end, or close them with killCursors.", CURSOR_BYTES >> 20),
-            ));
+        let old = (name == "getMore").then(|| opt_int(body, "getMore", 0));
+        if let Some(old) = old {
+            door.with(a.user, |u| u.open.get_mut(&old).into_iter().for_each(|c| c.1 = Instant::now()));
         }
+        let was = work::mine();
         let o = self.hurry(body, left);
+        let more = work::mine() - was + if old.is_none() { body.len() as isize } else { 0 };
         let id = o.as_ref().and_then(|o| get(get(o, b"cursor")?.v, b"id")?.as_i64()).filter(|i| *i != 0);
-        if opens {
-            door.opened(a, body.len(), id);
-        } else if name == "getMore" && id.is_none() {
-            let old = opt_int(body, "getMore", 0);
-            door.with(a.user, |u| u.open.remove(&old));
+        match (old, id) {
+            (Some(old), None) => _ = door.with(a.user, |u| u.open.remove(&old)),
+            (_, Some(id)) => {
+                let end = door.opened(self.c.srv, a, id, more);
+                if !end.is_empty() {
+                    let end = doc(|o| {
+                        o.str("killCursors", "$cmd.aggregate"); // (which collection it names makes no difference)
+                        o.raw(ARRAY, b"cursors", &V::array(end.into_iter().map(V::i64)).b);
+                        o.str("$db", opt_str(body, "$db").unwrap_or("admin"));
+                    });
+                    self.finish(&end);
+                }
+            }
+            _ => {}
         }
         o.ok_or_else(late)
     }
@@ -404,8 +462,8 @@ impl<'a> Runner<'a> {
         srv.retire(&stats);
         o
     }
-    /// Ends a transaction that failed, also when nobody waits any more: what it has locked must not stay so.
-    fn abort(&mut self, end: &[u8]) {
+    /// Runs what has to be done also when nobody waits any more: a transaction that failed must not keep its locks.
+    fn finish(&mut self, end: &[u8]) {
         let stats = self.c.srv.thread_stats();
         web::run(self.c.srv, &mut self.sess, &stats, end);
         self.c.srv.retire(&stats);
@@ -442,7 +500,7 @@ fn check(srv: &Server, d: &[u8]) -> Result<(), No> {
     let within = || iter(d).next().filter(|e| e.t == DOC).and_then(|e| iter(e.v).next()).is_none_or(|e| EXPLAINED.iter().any(|k| k.as_bytes() == e.key));
     if !COMMANDS.contains(&name) || name == "explain" && !within() {
         let shown: String = name.chars().filter(|c| !c.is_control()).take(60).collect();
-        return Err(("403 Forbidden", 13, format!("\"{shown}\" is no command that can be used over HTTP. The command has to be the first field. There are: {}.", COMMANDS.join(", "))));
+        return Err(("403 Forbidden", 13, format!("\"{shown}\" is no command that can be used over HTTP. In BSON, the command has to be the first field. There are: {}.", COMMANDS.join(", "))));
     }
     if opt_str(d, "$db").is_none() {
         return Err((BAD, 40571, "Name the database in the field \"$db\".".into()));
@@ -510,12 +568,23 @@ fn read_body(r: &Request, body: Vec<u8>, room: &mut Room) -> Result<Vec<u8>, No>
         Err(e) => Err((BAD, 9, format!("This is no valid JSON: {}", e.msg))),
     }
 }
-pub fn answer(c: &Caller, body: Vec<u8>, room: &mut Room) -> Answer {
+/// Commands that a transaction can have, and what ends it.
+const INSIDE: &[&str] = &["find", "getMore", "aggregate", "count", "distinct", "insert", "update", "delete", "findAndModify", "bulkWrite", "commitTransaction", "abortTransaction"];
+
+pub fn answer(c: &Caller, place: &mut Running, body: Vec<u8>, room: &mut Room) -> Answer {
     // (the time of the key begins before the body is taken apart)
     let mut run = Runner::new(c);
-    let done = read_body(c.r, body, room).and_then(|d| match &c.r.path[..] {
+    let single = c.r.path == "/v1/command";
+    let sent = read_body(c.r, body, room).and_then(|d| if single && !is(c.r, BSON) { in_order(&d, COMMANDS) } else { Ok(d) });
+    let inside = |d: &Vec<u8>| single && INSIDE.contains(&name_of(d)) && get(d, b"autocommit").is_some_and(|e| e.t == BOOL && !e.truthy()) && get(d, b"startTransaction").is_none();
+    match place.settle(c.app, sent.as_ref().is_ok_and(inside), c.there) {
+        // (waiting takes nothing from it)
+        Ok(waited) if waited => run.until = Instant::now() + Duration::from_secs(c.app.seconds() as u64),
+        Ok(_) => {}
+        Err((why, secs)) => return too_many(c.r, &why, secs),
+    }
+    let done = sent.and_then(|d| match &c.r.path[..] {
         "/v1/command" => {
-            let d = if is(c.r, BSON) { d } else { in_order(&d, COMMANDS)? };
             check(c.srv, &d)?;
             let o = run.run(&d)?;
             Ok(write(c.r, status(&o), o))
@@ -525,7 +594,6 @@ pub fn answer(c: &Caller, body: Vec<u8>, room: &mut Room) -> Answer {
     });
     let a = done.unwrap_or_else(|(status, code, why)| match status {
         BUSY => busy(c.r),
-        LIMIT => too_many(c.r, &why, 1),
         _ => refuse(c.r, status, code, &why),
     });
     if !room.more(a.body.len()) && a.body.len() > SMALL {
@@ -697,7 +765,7 @@ fn together(c: &Caller, run: &mut Runner, d: &[u8], list: &[Vec<u8>]) -> Answer 
         }
         let (at, e) = match why {
             None if run.left() == 0 => {
-                run.abort(&end("abortTransaction", n));
+                run.finish(&end("abortTransaction", n));
                 (list.len(), problem(TIMEOUT, "The time of the key was over before the transaction could end. Nothing was done."))
             }
             None => match run.run(&end("commitTransaction", n)) {
@@ -714,14 +782,14 @@ fn together(c: &Caller, run: &mut Runner, d: &[u8], list: &[Vec<u8>]) -> Answer 
                 }
                 Ok(o) => {
                     // (if it is done all the same, this changes nothing)
-                    run.abort(&end("abortTransaction", n));
+                    run.finish(&end("abortTransaction", n));
                     (list.len(), o)
                 }
                 // whether it is done nobody knows, so nothing may look as if it weren't
                 Err((_, code, why)) => return write(c.r, "500 Internal Server Error", reply(&[], Some((list.len(), &problem(code, &format!("{why} The transaction may have been done all the same.")))))),
             },
             Some(w) => {
-                run.abort(&end("abortTransaction", n));
+                run.finish(&end("abortTransaction", n));
                 w
             }
         };

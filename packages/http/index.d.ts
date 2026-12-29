@@ -136,10 +136,8 @@ export interface ClientOptions extends FormatOptions {
   headers?: Record<string, string>;
   /** Used in the place of the global `fetch`: a binding of Workers VPC, as `(url, init) => env.DB.fetch(url, init)`. */
   fetch?: (url: string, init: RequestInit) => Promise<Response>;
-  /** How often a command is sent once more after the connection failed or the server was busy. 2 unless you say otherwise. */
+  /** How often a command is sent once more after the connection failed. 2 unless you say otherwise. A server that is busy is asked up to 8 times more, unless this is 0. */
   retries?: number;
-  /** How many requests this client has on their way at a time, the others wait. 32 unless you say otherwise, as for a key. */
-  atOnce?: number;
   /** How long one request may take, in milliseconds. 125,000 unless you say otherwise. */
   timeoutMS?: number;
   /** Lets the key go over `http://` to another machine, readable for everyone on the way. */

@@ -11,11 +11,11 @@ use crate::store::User;
 use crate::tls::Secure;
 use crate::{agents, apps, data_api, http, mcp, recent, server, status, waits};
 use aws_lc_rs::constant_time;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, ErrorKind, Read, Write as _};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -40,8 +40,9 @@ const ALWAYS: &str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r
 const MOST: usize = 32;
 const MOST_AGENTS: usize = 128;
 const MOST_APPS: usize = 256;
-/// For a request to arrive: its head, then the rest.
+/// For a request to arrive: its head, then the rest. Programs type nothing, and so they have less.
 const HEAD_TIME: Duration = Duration::from_secs(10);
+const HEAD_TIME_APPS: Duration = Duration::from_secs(5);
 const BODY_TIME: Duration = Duration::from_secs(60);
 /// For a body that nobody reads.
 const WASTE_TIME: Duration = Duration::from_secs(1);
@@ -51,6 +52,11 @@ const MAX_HEAD: usize = 16 << 10;
 /// Programs hear this when there are too many requests. Nothing of theirs was read.
 const TOO_MANY: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 1\r\nX-KalkiDB: busy\r\nContent-Type: application/json\r\nContent-Length: 104\r\n\r\n\
     {\"ok\":0.0,\"errmsg\":\"The server has too many requests at a time. Nothing was done; try again.\",\"code\":91}";
+/// Connections to the door for programs that have not shown a key yet: how many there may be, and from one address, unless it passes on
+/// those of others. When there are more, the oldest ends, once it had time enough to say something.
+const MOST_NEW: usize = 512;
+const MOST_NEW_EACH: usize = 128;
+const ENOUGH: Duration = Duration::from_secs(1);
 /// So many of them can be told so at a time.
 static TOLD: AtomicUsize = AtomicUsize::new(0);
 /// Connections that wait for another request, all together, and how long each does. They are not among those of MOST, and one that
@@ -88,6 +94,9 @@ struct Web {
     wrong: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     busy: AtomicUsize,
     idle: AtomicUsize,
+    /// Those of MOST_NEW, with their address and since when they are here, by numbers that only grow.
+    news: Mutex<BTreeMap<u64, (Arc<TcpStream>, IpAddr, Instant)>>,
+    next: AtomicU64,
     kind: Kind,
 }
 /// Where agents and programs come in, for the dashboard to show.
@@ -141,7 +150,7 @@ pub fn listen(at: &str, auth: bool) -> io::Result<Vec<TcpListener>> {
 pub fn start(srv: &Arc<Server>, all: Vec<TcpListener>, kind: Kind) -> io::Result<()> {
     recent::start(srv);
     let port = all[0].local_addr()?.port();
-    let web = Arc::new(Web { srv: srv.clone(), port, logins: Mutex::default(), wrong: Mutex::default(), busy: AtomicUsize::new(0), idle: AtomicUsize::new(0), kind });
+    let web = Arc::new(Web { srv: srv.clone(), port, logins: Mutex::default(), wrong: Mutex::default(), busy: AtomicUsize::new(0), idle: AtomicUsize::new(0), news: Mutex::default(), next: AtomicU64::new(0), kind });
     let what = match web.kind {
         Kind::Pages(_) => "dashboard",
         Kind::Agents(_) => "mcp",
@@ -184,8 +193,11 @@ enum Line {
 /// A connection. It has one request at a time, and each is checked as if it were the first.
 struct Visit {
     web: Arc<Web>,
-    sock: TcpStream,
+    sock: Arc<TcpStream>,
     from: IpAddr,
+    /// It has a place among those of MOST, or this number among those of MOST_NEW.
+    placed: bool,
+    number: Option<u64>,
     line: Line,
     input: Vec<u8>,
     /// Nothing has been read yet.
@@ -206,7 +218,10 @@ impl Drop for Visit {
         if let Line::Tls(s) = &mut self.line {
             s.bye(&self.sock);
         }
-        if self.idle { &self.web.idle } else { &self.web.busy }.fetch_sub(1, SeqCst);
+        self.leave();
+        if self.idle {
+            self.web.idle.fetch_sub(1, SeqCst);
+        }
     }
 }
 #[derive(Default)]
@@ -275,9 +290,32 @@ impl Web {
         }
         ok
     }
+    /// A place among those who have not shown a key yet. None: there is none, and nobody had one for long.
+    fn knock(&self, door: &http::Door, sock: &Arc<TcpStream>, from: IpAddr) -> Option<u64> {
+        if self.srv.quit.load(Acquire) {
+            return None;
+        }
+        let mut all = lock(&self.news);
+        let each = all.len() >= MOST_NEW_EACH && !from.is_loopback() && !door.trusts(from) && all.values().filter(|n| n.1 == from).count() >= MOST_NEW_EACH;
+        if each || all.len() >= MOST_NEW {
+            let old = all.iter().find(|n| !each || n.1.1 == from).filter(|n| n.1.2.elapsed() >= ENOUGH).map(|n| *n.0)?;
+            // (its own thread sees that and goes)
+            let _ = all.remove(&old)?.0.shutdown(std::net::Shutdown::Both);
+        }
+        let n = self.next.fetch_add(1, SeqCst);
+        all.insert(n, (sock.clone(), from, Instant::now()));
+        Some(n)
+    }
+    /// Whether another request may come in: the place it has, and its number.
+    fn take(&self, sock: &Arc<TcpStream>, from: IpAddr) -> Option<(bool, Option<u64>)> {
+        match &self.kind {
+            Kind::Apps(door) => self.knock(door, sock, from).map(|n| (false, Some(n))),
+            _ => self.admit(from).then_some((true, None)),
+        }
+    }
     fn meet(self: &Arc<Web>, sock: TcpStream, from: SocketAddr) {
-        let from = from.ip().to_canonical();
-        if !self.admit(from) {
+        let (from, sock) = (from.ip().to_canonical(), Arc::new(sock));
+        let Some((placed, number)) = self.take(&sock, from) else {
             if matches!(self.kind, Kind::Apps(_)) && self.srv.tls.is_none() && !self.srv.quit.load(Acquire) {
                 if TOLD.fetch_add(1, SeqCst) < MOST_APPS && std::thread::Builder::new().stack_size(64 << 10).spawn(move || turn_away(&sock)).is_ok() {
                     return;
@@ -285,8 +323,8 @@ impl Web {
                 TOLD.fetch_sub(1, SeqCst);
             }
             return;
-        }
-        let v = Visit { web: self.clone(), sock, from, line: Line::Plain, input: vec![], new: true, bare: false, ends: None, held: None, last: true, idle: false };
+        };
+        let v = Visit { web: self.clone(), sock, from, placed, number, line: Line::Plain, input: vec![], new: true, bare: false, ends: None, held: None, last: true, idle: false };
         // when there is no thread to be had, the visit is dropped and the browser tries again
         let _ = std::thread::Builder::new().name("dashboard".into()).stack_size(STACK).spawn(move || {
             let (mut v, mut big) = (v, false);
@@ -326,6 +364,24 @@ fn late() -> io::Error {
     ErrorKind::TimedOut.into()
 }
 impl Visit {
+    /// Gives back its place.
+    fn leave(&mut self) {
+        if std::mem::take(&mut self.placed) {
+            self.web.busy.fetch_sub(1, SeqCst);
+        }
+        if let Some(n) = self.number.take() {
+            lock(&self.web.news).remove(&n);
+        }
+    }
+    /// It has shown a key, and gets one of the places that strangers can't take. False: there is none.
+    fn known(&mut self) -> io::Result<bool> {
+        if !self.web.admit(self.from) {
+            return Ok(false);
+        }
+        self.placed = true;
+        let here = self.number.take().is_some_and(|n| lock(&self.web.news).remove(&n).is_some());
+        if here { Ok(true) } else { Err(late()) } // it has just been ended
+    }
     /// Reads until there are more bytes than before.
     fn more(&mut self, until: Instant) -> io::Result<()> {
         let was = self.input.len();
@@ -333,7 +389,7 @@ impl Visit {
         while self.input.len() == was {
             let left = until.checked_duration_since(Instant::now()).filter(|d| d.as_millis() > 0).ok_or_else(late)?;
             self.sock.set_read_timeout(Some(left))?;
-            let n = match self.sock.read(&mut buf) {
+            let n = match (&*self.sock).read(&mut buf) {
                 Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
                 Ok(n) => n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -352,7 +408,9 @@ impl Visit {
     }
     /// Waits for another request. False: the connection ends here.
     fn rest(&mut self) -> bool {
-        let came = self.idle && self.sock.set_read_timeout(Some(self.web.kind.most().2)).is_ok() && matches!(self.sock.peek(&mut [0]), Ok(1)) && self.web.admit(self.from);
+        let came = self.idle && self.sock.set_read_timeout(Some(self.web.kind.most().2)).is_ok() && matches!(self.sock.peek(&mut [0]), Ok(1));
+        let place = if came { self.web.take(&self.sock, self.from) } else { None };
+        let came = place.is_some();
         if !came && self.idle && matches!(self.web.kind, Kind::Apps(_)) && matches!(self.line, Line::Plain) && self.sock.set_nonblocking(true).is_ok() {
             let asks = matches!(self.sock.peek(&mut [0]), Ok(1));
             if self.sock.set_nonblocking(false).is_ok() && asks {
@@ -360,19 +418,24 @@ impl Visit {
                 turn_away(&self.sock);
             }
         }
-        if came {
+        if let Some(p) = place {
+            (self.placed, self.number) = p;
             self.web.idle.fetch_sub(1, SeqCst);
             self.idle = false;
         }
         came
     }
     fn send(&mut self, a: Answer) -> io::Result<()> {
-        let web = &self.web;
+        let web = self.web.clone();
         let (_, most, time) = web.kind.most();
         let good = matches!(web.kind, Kind::Apps(_)) || matches!(a.code, "200 OK" | "202 Accepted" | "304 Not Modified");
         if !self.last && good && a.body.len() <= LARGE && self.quiet() && !web.srv.quit.load(Acquire) {
             self.idle = web.idle.fetch_add(1, SeqCst) < most;
-            if self.idle { &web.busy } else { &web.idle }.fetch_sub(1, SeqCst);
+            if self.idle {
+                self.leave();
+            } else {
+                web.idle.fetch_sub(1, SeqCst);
+            }
         }
         let stays = if self.idle { format!("keep-alive\r\nKeep-Alive: timeout={}", time.as_secs() - 1) } else { "close".into() };
         let mut o = format!("HTTP/1.1 {}\r\nConnection: {stays}\r\n{ALWAYS}Content-Type: {}\r\nContent-Length: {}\r\n{}\r\n", a.code, a.kind, a.body.len(), a.more).into_bytes();
@@ -393,7 +456,7 @@ impl Visit {
             self.sock.set_write_timeout(Some(left))?;
             let part = &o[at..o.len().min(at + SLOWEST)];
             let n = match &mut self.line {
-                Line::Plain => match self.sock.write(part) {
+                Line::Plain => match (&*self.sock).write(part) {
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     n => n?,
                 },
@@ -410,7 +473,8 @@ impl Visit {
     fn serve(&mut self) -> io::Result<Option<Answer>> {
         let web = self.web.clone();
         let srv = &web.srv;
-        let until = Instant::now() + HEAD_TIME;
+        let time = if matches!(web.kind, Kind::Apps(_)) { HEAD_TIME_APPS } else { HEAD_TIME };
+        let until = Instant::now() + time;
         self.last = true;
         let new = std::mem::take(&mut self.new);
         if new {
@@ -419,7 +483,7 @@ impl Visit {
             self.ends = Some((self.sock.peer_addr()?, self.sock.local_addr()?.ip().to_canonical()));
         }
         if let Some(t) = srv.tls.as_ref().filter(|_| new) {
-            self.sock.set_read_timeout(Some(HEAD_TIME))?;
+            self.sock.set_read_timeout(Some(time))?;
             let mut first = [0; 4 << 10];
             let n = self.sock.peek(&mut first)?;
             if first[..n].starts_with(&[0x16]) {
@@ -576,6 +640,8 @@ impl Visit {
         let srv = self.web.srv.clone();
         let (addr, server) = self.ends.ok_or_else(late)?;
         let client = door.sender(&r.via, self.from);
+        // only who has shown a key may stay for another request
+        let mut stays = false;
         let no = match &r.path[..] {
             // whoever has a key in a web page has given it to everyone who sees the page
             _ if r.origin.is_some() || !r.site.is_empty() => {
@@ -590,17 +656,21 @@ impl Visit {
             }
             _ => match door.enter(&srv, r, client, server) {
                 Err(a) => a,
+                Ok(_) if !self.known()? => http::busy(r),
                 Ok(_) if !http::reads(r) => {
                     http::refuse(r, "415 Unsupported Media Type", 9, if data_api::action(&r.path).is_some() { "Send application/json or application/ejson." } else { "Send application/json or application/bson." })
                 }
-                Ok(a) => match door.begin(&a, &|| !left(&self.sock)) {
-                    Err((why, secs)) => http::too_many(r, &why, secs),
-                    Ok(place) => {
+                Ok(a) => match door.begin(&a, (!r.chunked).then_some(r.len)) {
+                    Err((why, secs)) => {
+                        stays = true;
+                        http::too_many(r, &why, secs)
+                    }
+                    Ok(mut place) => {
                         let mut room = door.room();
                         let a = Ok(match self.body_in(r, &mut room)? {
                             Some(body) => {
                                 self.last = r.closes;
-                                http::answer(&http::Caller { door, srv: &srv, app: &a, r, addr: &addr.to_string(), client, server, there: &|| !left(&self.sock) }, body, &mut room)
+                                http::answer(&http::Caller { door, srv: &srv, app: &a, r, addr: &addr.to_string(), client, server, there: &|| !left(&self.sock) }, &mut place, body, &mut room)
                             }
                             None if r.len > http::MAX_BODY || r.chunked => http::refuse(r, "413 Content Too Large", 10334, "A request can have 24 MB. Send large amounts in several."),
                             None => http::busy(r),
@@ -615,7 +685,7 @@ impl Visit {
         if !r.chunked && !(r.waits && r.len > 0) && r.len <= mcp::MAX_WASTE {
             // (whoever is too slow gets the answer all the same, and then the end)
             if self.body(r.len, WASTE_TIME).is_ok() {
-                self.last = r.closes;
+                self.last = r.closes || !stays;
             }
         }
         Ok(no)

@@ -14,13 +14,12 @@ const orders = await db.collection("orders").find({ amount: { $gt: 1 } }).limit(
 
 It isn't on npm yet: `npm install && npm pack` in this directory makes `kalkidb-http-0.1.0.tgz`, which `npm install <path>` puts into any project.
 
-`connect` opens nothing, so call it in each request. There is nothing to close.
+`connect` opens nothing, so you can call it in each request or keep one client for all. There is nothing to close.
 
 | Option | |
 | --- | --- |
 | `headers` | sent with each request, such as those of Cloudflare Access |
-| `retries` | how often a command is sent once more, 2 unless you say otherwise |
-| `atOnce` | how many requests are on their way at a time, 32 unless you say otherwise. The others wait |
+| `retries` | how often a command is sent once more after the connection failed, 2 unless you say otherwise. A server that is busy is asked up to 8 times more, unless this is 0 |
 | `timeoutMS` | how long one request may take, 125,000 unless you say otherwise |
 | `fetch` | used in the place of the global one |
 | `insecure` | lets the key go over `http://` to another machine, where others could read it |
