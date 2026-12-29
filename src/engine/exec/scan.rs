@@ -1,6 +1,8 @@
 //! The walk through a collection or its indexes that a cursor reads by, and the documents that keys alone can make up.
+mod collection;
 mod columns;
 mod covered;
+mod index;
 mod place;
 mod skip;
 mod snapshot;
@@ -10,23 +12,22 @@ use crate::base::work;
 use crate::engine::exec::document::only_id;
 use crate::engine::exec::query::Query;
 use crate::engine::exec::run::Run;
-use crate::engine::plan::{self, Access};
+use crate::engine::plan::Access;
 use crate::engine::search::Hits;
 use crate::language::query::M;
 use crate::storage::btree::Pos;
-use crate::storage::cols::{self, Pick};
-use crate::storage::index::{Index, NO_RID};
+use crate::storage::index::Index;
 use crate::storage::log::{Asked, Log};
 use crate::storage::mvcc::Seen;
 use crate::storage::spec::Kind;
 use crate::storage::store::Data;
 use crate::types::bson::*;
 use columns::ByColumns;
-use covered::{Entry, Parts, from_key};
 use place::place;
 use skip::Pass;
 use snapshot::Past;
 use std::collections::HashSet;
+use std::ops::ControlFlow::{self, Break, Continue};
 pub(super) use covered::like_key;
 pub(super) use place::At;
 pub(super) use skip::Leap;
@@ -143,556 +144,164 @@ impl Scan {
         at.n += !at.begun as usize;
         Some((n as u64, cost as u64))
     }
+    /// The branch being read has no more.
+    fn next_branch(&mut self) {
+        self.branch += 1;
+        self.at = At::default();
+    }
     /// Records that `aside` sees in another version are not looked at when an index leads to them, only noted there.
-    pub(super) fn walk(&mut self, d: &Data, log: &Log, m: &M, mut aside: Option<(&Seen, &mut HashSet<u32>)>, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
-        let exact = m.has_expr(); // expressions can fail, and then the query does
-        // costly filters and stages look at fewer documents per lock
-        let mut left = self.most;
-        let (nulls, keys, by_id) = (self.nulls, self.keys, self.by_id);
-        let per = 1 + m.weight() as i64 / 64;
-        let (from, mut paid) = (work::done(), 0);
-        let mut buf = Vec::new();
-        let mut fake = Vec::new();
-        while left > 0 {
+    pub(super) fn walk(&mut self, d: &Data, log: &Log, m: &M, aside: Option<(&Seen, &mut HashSet<u32>)>, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
+        let mut w = Walk { d, log, m, exact: m.has_expr(), keys: self.keys, by_id: self.by_id, left: self.most, per: 1 + m.weight() as i64 / 64, from: work::done(), paid: 0, aside, run, f };
+        let (mut buf, mut made) = (vec![], vec![]);
+        while w.left > 0 {
             let Some(a) = self.access.get(self.branch) else {
                 self.done = true;
                 return Ok(true);
             };
-            if let Access::Text(s) = a {
-                let hits = self.hits.get_or_insert_default();
-                let (seen, sorts) = (&mut self.seen, self.sorts || self.access.len() > 1);
-                let best = if self.access.len() == 1 && run.view.is_none() { self.best } else { 0 };
-                let go = hits.step(s, d, log, sorts, best, run, &mut |rid, doc, run| if seen.as_mut().is_some_and(|s| !s.insert(rid)) { Ok(true) } else { f(rid, if keys { EMPTY } else { doc }, run) })?;
-                run.score = None;
-                self.branch += hits.done as usize;
-                return Ok(go);
-            }
-            let at = &mut self.at;
-            let tested = std::cell::Cell::new(false); // by its key
-            let given = std::cell::Cell::new(false);
-            let mut give = |rid: u32, doc: &[u8], run: &mut Run, seen: &mut Option<HashSet<u32>>, by: Option<(&Index, &[u8])>| -> Res<bool> {
-                let hit = tested.get() || if exact { m.check(doc)? } else { m.matches(doc) };
-                work::check()?;
-                if !hit || seen.as_mut().is_some_and(|s| !s.insert(rid)) {
-                    return Ok(true);
-                }
-                given.set(true);
-                if keys {
-                    return f(rid, &by.map_or_else(|| if by_id { only_id(doc) } else { EMPTY.to_vec() }, |(i, k)| i.def.values_of(doc, k).unwrap_or(EMPTY.to_vec())), run);
-                }
-                f(rid, doc, run)
+            w.weigh();
+            let go = match a {
+                Access::Text(_) => self.walk_text(&mut w)?,
+                Access::Ids(_) => self.walk_ids(&mut w)?,
+                Access::Records(_) => self.walk_records(&mut w)?,
+                Access::Scan { .. } if d.ids.up || self.tail => self.walk_capped(&mut w)?,
+                Access::Scan { .. } if self.cols.as_ref().is_some_and(|c| c.helps()) => self.walk_columns(&mut w)?,
+                Access::Scan { .. } => self.walk_all(&mut w)?,
+                Access::Index { .. } => self.walk_index(&mut w, &mut buf, &mut made)?,
+                Access::Or(_) => unreachable!(),
             };
-            let units = (work::done() - from) / 4000;
-            left -= units - paid;
-            paid = units;
-            match a {
-                Access::Ids(v) => {
-                    let Some(id) = v.get(at.n) else {
-                        self.branch += 1;
-                        *at = At::default();
-                        continue;
-                    };
-                    let e = id.el();
-                    if self.tries < TRIES && d.lacks_id(log, &e, &mut run.limits.cold) {
-                        for id in v[at.n + 1..].iter().take(self.ahead) {
-                            d.lacks_id(log, &id.el(), &mut run.limits.cold);
-                        }
-                        (self.ahead, self.tries) = ((self.ahead * 2).min(MANY), self.tries + 1);
-                        return Ok(true);
-                    }
-                    self.tries = 0;
-                    at.n += 1;
-                    left -= per;
-                    run.count.keys += 1;
-                    if let Some(rid) = d.find_id(log, &e) {
-                        run.count.docs += 1;
-                        let doc = d.doc(log, rid).unwrap();
-                        if keys {
-                            if m.matches(doc) && !f(rid, &only_id(doc), run)? {
-                                return Ok(false);
-                            }
-                        } else if !give(rid, doc, run, &mut self.seen, None)? {
-                            return Ok(false);
-                        }
-                    }
-                }
-                Access::Records(v) => {
-                    let Some(rid) = v.get(at.n) else {
-                        self.branch += 1;
-                        *at = At::default();
-                        continue;
-                    };
-                    if Scan::lacks(&mut self.ahead, &mut self.tries, d, log, v[at.n..].iter().copied(), run) {
-                        return Ok(true);
-                    }
-                    at.n += 1;
-                    left -= per;
-                    if let Some(o) = v.get(at.n + 8).and_then(|r| d.ids.off(*r)) {
-                        log.soon(o);
-                    }
-                    if let Some(doc) = d.doc(log, *rid) {
-                        run.count.docs += 1;
-                        if !give(*rid, doc, run, &mut self.seen, None)? {
-                            return Ok(false);
-                        }
-                    }
-                }
-                Access::Scan { back } if !d.ids.up && !self.tail && self.cols.as_ref().is_some_and(|c| c.helps()) => {
-                    // at.rid is the last record of the part that was looked at in the columns
-                    let by = &mut **self.cols.as_mut().unwrap();
-                    let p = &mut by.picked;
-                    if let Some(&(rid, docs)) = p.list.get(p.at) {
-                        if Scan::lacks(&mut self.ahead, &mut self.tries, d, log, p.list[p.at..].iter().map(|x| x.0), run) {
-                            return Ok(true);
-                        }
-                        p.at += 1;
-                        left -= per;
-                        if let Some(o) = p.list.get(p.at + 8).and_then(|r| d.ids.off(r.0)) {
-                            log.soon(o);
-                        }
-                        p.pass(docs, run);
-                        if let Some(doc) = d.doc(log, rid) && !give(rid, doc, run, &mut self.seen, None)? {
-                            return Ok(false);
-                        }
-                        continue;
-                    }
-                    // those after the last that may match
-                    p.pass(p.docs, run);
-                    let (ids, end) = (&d.ids, d.ids.len().min(self.end));
-                    let rest = match (at.begun, *back) {
-                        (false, true) => 0..end,
-                        (true, true) => 0..ids.place(at.rid).min(end),
-                        (false, false) => 0..end,
-                        (true, false) => (ids.place(at.rid) + 1).min(end)..end,
-                    };
-                    if rest.is_empty() {
-                        self.branch += 1;
-                        *at = At::default();
-                        continue;
-                    }
-                    let most = (cols::REGION / 64 << p.more).min(cols::REGION);
-                    p.more = (p.more + 1).min(6);
-                    let part = if *back { rest.end.saturating_sub(most).max(rest.start)..rest.end } else { rest.start..rest.end.min(rest.start + most) };
-                    let names: Vec<&str> = by.picks.iter().flatten().map(|p| &p[..]).collect();
-                    let view = d.cols.view(d, log, &names);
-                    let Some(pick) = view.as_ref().map(|s| Pick::new(s, d, log, m, &mut p.told)).transpose()?.flatten().filter(|p| p.rows() >= part.end) else {
-                        if view.is_some() && p.told.more {
-                            return Ok(true);
-                        }
-                        by.picks = None;
-                        continue;
-                    };
-                    p.list.clear();
-                    (p.at, p.passed, p.docs) = (0, 0, 0);
-                    p.docs = pick.maybe(part.start, part.end, &mut p.list)?;
-                    if *back {
-                        p.list.reverse();
-                        p.list.iter_mut().for_each(|x| x.1 = p.docs - x.1 + 1);
-                    }
-                    by.before = std::mem::take(at);
-                    (at.begun, at.rid) = (true, ids.at(if *back { part.start } else { part.end - 1 } as i64));
-                    left -= CHUNK / 4;
-                }
-                Access::Scan { back } if !d.ids.up && !self.tail => {
-                    // at.rid is the record looked at last
-                    const AHEAD: usize = 8;
-                    let (ids, end) = (&d.ids, d.ids.len().min(self.end) as i64);
-                    let step = if *back { -1 } else { 1 };
-                    let mut place = if at.begun { ids.place(at.rid) as i64 + step } else if *back { end - 1 } else { 0 };
-                    let just = m.just();
-                    let mut offs = [0; 64 + AHEAD];
-                    loop {
-                        let rest = if *back { place + 1 } else { end - place }.max(0) as usize;
-                        if rest == 0 {
-                            self.branch += 1;
-                            *at = At::default();
-                            break;
-                        }
-                        let known = rest.min(offs.len());
-                        let mut rid = ids.at(place);
-                        ids.offs(place as usize, *back, &mut offs[..known]);
-                        for i in 0..rest.min(64) {
-                            if left <= 0 {
-                                return Ok(true);
-                            }
-                            let off = offs[i];
-                            if i + AHEAD < known && offs[i + AHEAD] != 0 {
-                                log.near(offs[i + AHEAD], 4);
-                            }
-                            if off != 0 && self.asked.lacks(log, off, &mut run.limits.cold) {
-                                return Ok(true);
-                            }
-                            (at.begun, at.rid) = (true, rid);
-                            rid = rid.wrapping_add_signed(step as i32);
-                            if off == 0 {
-                                left -= (i % 16 == 0) as i64;
-                                continue;
-                            }
-                            left -= per;
-                            run.count.docs += 1;
-                            let doc = log.rec(off).data;
-                            if just.is_some_and(|j| j.test(doc) == Some(false)) {
-                                continue;
-                            }
-                            if !give(at.rid, doc, run, &mut self.seen, None)? {
-                                return Ok(false);
-                            }
-                            let units = (work::done() - from) / 4000;
-                            left -= units - paid;
-                            paid = units;
-                        }
-                        place += step * rest.min(64) as i64;
-                    }
-                }
-                Access::Scan { back } => {
-                    // at.rid is the record looked at last
-                    let ids = &d.ids;
-                    if at.begun && ids.up && ids.off(at.rid).is_none() {
-                        return err(CAPPED_POSITION_LOST, format!("CollectionScan died due to position in capped collection being deleted. Last seen record id: RecordId({})", at.rid as i64 + 1));
-                    }
-                    let (mut place, end) = (if at.begun { ids.place(at.rid) as i64 } else if *back { ids.len() as i64 } else { -1 }, ids.len() as i64);
-                    loop {
-                        place += if *back { -1 } else { 1 };
-                        if place < 0 || place >= end {
-                            if self.tail {
-                                self.dry = true;
-                                return Ok(true);
-                            }
-                            self.branch += 1;
-                            *at = At::default();
-                            break;
-                        }
-                        if left <= 0 {
-                            return Ok(true);
-                        }
-                        let rid = ids.at(place);
-                        let off = ids.off(rid);
-                        if off.is_some_and(|off| self.asked.lacks(log, off, &mut run.limits.cold)) {
-                            return Ok(true);
-                        }
-                        if !ids.up || off.is_some() {
-                            (at.begun, at.rid) = (true, rid);
-                        }
-                        let Some(off) = off else {
-                            // In a capped collection the position is always a document's. A pause amid what was removed would
-                            // begin there again, for ever if this took long enough.
-                            left -= (!ids.up && rid % 16 == 0) as i64;
-                            continue;
-                        };
-                        let units = (work::done() - from) / 4000;
-                        left -= per + units - paid;
-                        paid = units;
-                        if let Some(o) = ids.off(if *back { rid.wrapping_sub(8) } else { rid.saturating_add(8) }) {
-                            log.soon(o);
-                        }
-                        run.count.docs += 1;
-                        if !give(rid, log.rec(off).data, run, &mut self.seen, None)? {
-                            return Ok(false);
-                        }
-                    }
-                }
-                Access::Index { name, ranges, skip, back, covered, on_key, seek, .. } => {
-                    let ix = d.index(name).filter(|i| i.done() && (at.born == 0 || at.born == i.born));
-                    let Some(ix) = ix else {
-                        return err(QUERY_PLAN_KILLED, format!("query plan killed :: index '{name}' dropped"));
-                    };
-                    at.born = ix.born;
-                    if *skip > 0 && !at.begun {
-                        at.span = ix.hop(*skip, ranges, at.span.as_ref(), *back);
-                        if at.span.as_ref().is_some_and(|(lo, hi)| lo >= hi) {
-                            run.count.keys += 1;
-                            left -= 1;
-                            continue;
-                        }
-                    }
-                    let Some((lo, hi)) = (if *skip > 0 {
-                        at.span.as_ref()
-                    } else if *back { ranges.len().checked_sub(at.n + 1).map(|i| &ranges[i]) } else { ranges.get(at.n) }) else {
-                        self.branch += 1;
-                        *at = At::default();
-                        continue;
-                    };
-                    let t = &ix.tree;
-                    let mut p = place(d, ix, (lo, hi), *back, at.begun, &mut at.key, &mut at.again);
-                    at.begun = true;
-                    let step = |p| if *back { t.prev(p) } else { t.next(p) };
-                    // the last of a group is known without looking only where the filter leaves none out
-                    let mut leap = self.leap.as_mut().filter(|l| l.pays() && !ix.multikey && !ix.cut && (!l.last || matches!(m, M::True) || ix.implies(m, lo, hi)));
-                    let mut then = None;
-                    // not when arrays or cut keys have come since that the plan did not know of
-                    let seek = seek.as_ref().filter(|s| leap.is_none() && !ix.cut && s.iter().flatten().all(|t| ix.single(t.0)));
-                    let pass = &mut self.pass;
-                    pass.on &= seek.is_some();
-                    if !*covered && on_key.is_none() && !keys && leap.is_none() && !pass.on {
-                        // only the documents count: the keys in between need not be read
-                        let empty = lo >= hi;
-                        let stop = if *back { t.seek_back(lo) } else { t.seek(hi) };
-                        let just = if ix.implies(m, lo, hi) { &M::True } else { m };
-                        const AHEAD: usize = 16;
-                        const HALF: usize = AHEAD / 2;
-                        // documents lie all over memory: entries that come soon are asked for at one end of this ring, and
-                        // their documents halfway through it
-                        let (mut ring, mut next, mut n) = ([(p, NO_RID, 0); AHEAD], p, 0);
-                        let mut end = usize::MAX;
-                        let mut i = 0;
-                        loop {
-                            while n < i + AHEAD && end == usize::MAX {
-                                if next == stop || next == Pos::END || empty {
-                                    end = n;
-                                    break;
-                                }
-                                let rid = t.rid_at(next);
-                                d.ids.soon(rid);
-                                ring[n % AHEAD] = (next, rid, 0);
-                                next = step(next);
-                                n += 1;
-                                if n > HALF {
-                                    let r = &mut ring[(n - 1 - HALF) % AHEAD];
-                                    r.2 = d.ids.off(r.1).unwrap();
-                                    log.soon(r.2);
-                                }
-                            }
-                            if i == end {
-                                at.n += 1;
-                                at.begun = false;
-                                left -= 1;
-                                break;
-                            }
-                            let (here, rid, off) = ring[i % AHEAD];
-                            if let Some((seen, met)) = &mut aside
-                                && seen.differs(rid)
-                            {
-                                met.insert(rid);
-                                i += 1;
-                                run.count.keys += 1;
-                                left -= per;
-                                if left <= 0 {
-                                    t.read(here, &mut at.key);
-                                    return Ok(true);
-                                }
-                                continue;
-                            }
-                            let off = if off == 0 { d.ids.off(rid).unwrap() } else { off };
-                            if rid > 0 && self.tries < TRIES && !log.there(off) {
-                                let next = std::iter::successors(Some(here), |p| Some(step(*p)).filter(|p| *p != stop && *p != Pos::END));
-                                if Scan::lacks(&mut self.ahead, &mut self.tries, d, log, next.map(|p| t.rid_at(p)), run) {
-                                    t.read(here, &mut at.key);
-                                    at.before(rid, *back);
-                                    return Ok(true);
-                                }
-                            }
-                            self.tries = 0;
-                            i += 1;
-                            run.count.keys += 1;
-                            run.count.docs += 1;
-                            let doc = log.rec(off).data;
-                            let hit = if exact { just.check(doc)? } else { just.matches(doc) };
-                            work::check()?;
-                            let go = !hit || self.seen.as_mut().is_some_and(|s| !s.insert(rid)) || f(rid, doc, run)?;
-                            let units = (work::done() - from) / 4000;
-                            left -= per + units - paid;
-                            paid = units;
-                            if !go || left <= 0 {
-                                t.read(here, &mut at.key);
-                                return Ok(go);
-                            }
-                            if seek.is_some() {
-                                pass.met(hit);
-                                if pass.on {
-                                    t.read(here, &mut at.key);
-                                    break;
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    // documents lie all over memory: have the next few on their way while looking at this one
-                    const AHEAD: usize = 16;
-                    let (mut ahead, mut coming, mut turn) = (p, [NO_RID; AHEAD], 0);
-                    let mut look = |n: usize, from: Option<Pos>| {
-                        ahead = from.unwrap_or(ahead);
-                        for _ in 0..n {
-                            let rid = t.rid(ahead).unwrap_or(NO_RID);
-                            d.ids.soon(rid);
-                            coming[turn % AHEAD] = rid;
-                            turn += 1;
-                            if let Some(off) = d.ids.off(coming[(turn + AHEAD / 2) % AHEAD]) {
-                                log.soon(off);
-                            }
-                            if rid != NO_RID {
-                                ahead = step(ahead);
-                            }
-                        }
-                    };
-                    let near = !*covered && leap.is_none();
-                    if near && !pass.on {
-                        look(AHEAD - 1, None);
-                    }
-                    // Keys that can't match: where the next one that can may be, how many of them came before that place, and how
-                    // many in a row. Only after a few is it looked for, which takes about as long as reading those. `passed`: how many
-                    // more keys could match than could not.
-                    const FEW: usize = 8;
-                    let (mut to, mut before, mut row, mut passed) = (vec![], 0, FEW, 0);
-                    let parts = self.fields.as_ref().filter(|_| *covered).and_then(|f| Parts::new(ix, m, f, lo, hi));
-                    loop {
-                        if near && (!pass.on || row < FEW) {
-                            look(1, None);
-                        }
-                        if !t.read(p, &mut buf) || (if *back { buf < *lo } else { buf >= *hi }) {
-                            at.n += 1;
-                            at.begun = false;
-                            left -= 1;
-                            break;
-                        }
-                        let rid = u32::from_be_bytes(buf[buf.len() - 4..].try_into().unwrap());
-                        run.count.keys += 1;
-                        let units = (work::done() - from) / 4000;
-                        left -= per + units - paid;
-                        paid = units;
-                        if let Some(ways) = seek.filter(|_| pass.on) {
-                            let short = before > 0 && if *back { buf >= to } else { buf < to };
-                            if short || !ix.can(ways, &buf[..buf.len() - 4], *back, &mut to) {
-                                (before, row, passed) = (if short { before + 1 } else { 1 }, row + 1, u32::saturating_sub(passed, 1));
-                                work::check()?;
-                                if left <= 0 {
-                                    std::mem::swap(&mut at.key, &mut buf);
-                                    return Ok(true);
-                                }
-                                p = match before >= FEW {
-                                    true if *back && to <= buf => t.seek_back(&to),
-                                    true if !*back && to > buf => t.seek(&to),
-                                    _ => step(p),
-                                };
-                                if before >= FEW {
-                                    (before, passed, pass.after) = (0, 0, Pass::FEW);
-                                }
-                                continue;
-                            }
-                            if near && row >= FEW {
-                                look(AHEAD, Some(p));
-                            }
-                            (before, row, passed) = (0, 0, passed + 1);
-                        }
-                        // a key that cannot match was the key in the snapshot too, or the record is among those that got other keys
-                        if let Some((seen, met)) = &mut aside
-                            && seen.differs(rid)
-                        {
-                            met.insert(rid);
-                            if left <= 0 {
-                                std::mem::swap(&mut at.key, &mut buf);
-                                return Ok(true);
-                            }
-                            p = step(p);
-                            continue;
-                        }
-                        let (mut go, mut untold) = (true, false);
-                        let read = parts.as_ref().map_or(Entry::Unknown, |p| p.read(ix, &buf[..buf.len() - 4], &mut || d.doc(log, rid).unwrap(), &mut fake));
-                        if read == Entry::Out {
-                            work::check()?;
-                        } else if read == Entry::In {
-                            tested.set(parts.as_ref().is_some_and(|p| p.tested));
-                            go = give(rid, &fake, run, &mut self.seen, None)?;
-                            tested.set(false);
-                        } else if *covered && nulls && matches!(ix.def.kind, crate::storage::spec::Kind::Plain) {
-                            fake.clear();
-                            // MongoDB can take all of it from the key, so this does not count as looking at the document
-                            let made = from_key(ix, &buf[..buf.len() - 4], &mut || d.doc(log, rid).unwrap(), &mut fake);
-                            go = give(rid, if made { &fake } else { d.doc(log, rid).unwrap() }, run, &mut self.seen, None)?;
-                        } else if *covered || on_key.is_some() {
-                            fake.clear();
-                            let s = fake.begin();
-                            let (mut o, mut told) = (0, true);
-                            for (n, (path, desc)) in ix.def.key.iter().enumerate() {
-                                let from = fake.len();
-                                let Some((used, missing)) = ix.readable(n, nulls).and_then(|(num, missing)| Some((decode(&buf[o..], *desc, num, path.s.as_bytes(), &mut fake)?, missing))) else {
-                                    // a value keys cannot give back arrived after planning: the document has it
-                                    told = false;
-                                    break;
-                                };
-                                o += used;
-                                if missing && !nulls && fake[from] == NULL {
-                                    fake.truncate(from);
-                                }
-                            }
-                            fake.end(s);
-                            untold = !told;
-                            if *covered && untold {
-                                fake.clear();
-                                fake.extend_from_slice(d.doc(log, rid).unwrap());
-                            }
-                            if *covered {
-                                go = give(rid, &fake, run, &mut self.seen, None)?;
-                            }
-                        }
-                        if !*covered && on_key.as_ref().is_none_or(|m| untold || m.matches(&fake)) {
-                            if rid > 0 && self.tries < TRIES && !log.there(d.ids.off(rid).unwrap()) && {
-                                // of those that follow, the keys may rule out some, and some are passed over
-                                let mut key = vec![];
-                                let can = |p: &Pos| seek.is_none_or(|w| t.read(*p, &mut key) && ix.can(w, &key[..key.len() - 4], *back, &mut to));
-                                let next = std::iter::successors(Some(p), |p| Some(step(*p)).filter(|p| *p != Pos::END && on_key.is_none() && near)).skip(1).take(if seek.is_some() { 4 * MANY } else { usize::MAX }).filter(can).map_while(|p| t.rid(p));
-                                Scan::lacks(&mut self.ahead, &mut self.tries, d, log, [rid].into_iter().chain(next), run)
-                            } {
-                                run.count.keys -= 1;
-                                std::mem::swap(&mut at.key, &mut buf);
-                                at.before(rid, *back);
-                                return Ok(true);
-                            }
-                            self.tries = 0;
-                            run.count.docs += 1;
-                            go = give(rid, d.doc(log, rid).unwrap(), run, &mut self.seen, Some((ix, &buf[..buf.len() - 4])))?;
-                        }
-                        if !go || left <= 0 {
-                            std::mem::swap(&mut at.key, &mut buf);
-                            return Ok(go);
-                        }
-                        let (here, met) = (p, given.replace(false));
-                        if let Some(next) = then.take() {
-                            p = next; // that was the last of a group
-                            continue;
-                        }
-                        if pass.on && passed >= Pass::FEW {
-                            pass.stop();
-                            if near && on_key.is_none() && !keys {
-                                std::mem::swap(&mut at.key, &mut buf);
-                                break;
-                            }
-                        } else if !pass.on && seek.is_some() {
-                            pass.met(met);
-                            passed = 0;
-                        }
-                        p = step(p);
-                        let Some(l) = leap.as_mut().filter(|_| met) else { continue };
-                        let Some(n) = l.group(ix, &buf[..buf.len() - 4]) else { continue };
-                        let (mut end, mut few) = (here, 0);
-                        while few < Leap::FEW && t.read(p, &mut fake) && fake.starts_with(&buf[..n]) && if *back { fake >= *lo } else { fake < *hi } {
-                            (end, p, few) = (p, step(p), few + 1);
-                        }
-                        run.count.keys += few as u64;
-                        left -= few as i64;
-                        if few < Leap::FEW {
-                            l.lost += 1;
-                        } else {
-                            l.won += 1;
-                            if *back {
-                                let edge = lo.as_slice().max(&buf[..n]);
-                                (end, p) = (t.seek(edge), t.seek_back(edge));
-                            } else {
-                                let edge = plan::after(&buf[..n]).min(hi.clone());
-                                (end, p) = (t.seek_back(&edge), t.seek(&edge));
-                            }
-                        }
-                        if l.last && end != here {
-                            then = Some(std::mem::replace(&mut p, end));
-                        } else if !l.pays() {
-                            // on from here in the way that is faster for all
-                            t.read(end, &mut at.key);
-                            break;
-                        }
-                    }
-                }
-                Access::Text(_) | Access::Or(_) => unreachable!(),
+            if let Break(more) = go {
+                return Ok(more);
             }
         }
         Ok(true)
+    }
+    fn walk_text(&mut self, w: &mut Walk) -> Res<Go> {
+        let Some(Access::Text(s)) = self.access.get(self.branch) else { return Ok(Continue(())) };
+        let hits = self.hits.get_or_insert_default();
+        let (seen, keys, f) = (&mut self.seen, w.keys, &mut *w.f);
+        let sorts = self.sorts || self.access.len() > 1;
+        let best = if self.access.len() == 1 && w.run.view.is_none() { self.best } else { 0 };
+        let go = hits.step(s, w.d, w.log, sorts, best, w.run, &mut |rid, doc, run| if seen.as_mut().is_some_and(|s| !s.insert(rid)) { Ok(true) } else { f(rid, if keys { EMPTY } else { doc }, run) })?;
+        w.run.score = None;
+        self.branch += hits.done as usize;
+        Ok(Break(go))
+    }
+    /// Looks at the document of the next _id.
+    fn walk_ids(&mut self, w: &mut Walk) -> Res<Go> {
+        let Some(Access::Ids(v)) = self.access.get(self.branch) else { return Ok(Continue(())) };
+        let Some(id) = v.get(self.at.n) else {
+            self.next_branch();
+            return Ok(Continue(()));
+        };
+        let (d, log, e) = (w.d, w.log, id.el());
+        if self.tries < TRIES && d.lacks_id(log, &e, &mut w.run.limits.cold) {
+            for id in v[self.at.n + 1..].iter().take(self.ahead) {
+                d.lacks_id(log, &id.el(), &mut w.run.limits.cold);
+            }
+            (self.ahead, self.tries) = ((self.ahead * 2).min(MANY), self.tries + 1);
+            return Ok(Break(true));
+        }
+        self.tries = 0;
+        self.at.n += 1;
+        w.left -= w.per;
+        w.run.count.keys += 1;
+        let Some(rid) = d.find_id(log, &e) else { return Ok(Continue(())) };
+        w.run.count.docs += 1;
+        let doc = d.doc(log, rid).unwrap();
+        let go = if w.keys { !w.m.matches(doc) || (w.f)(rid, &only_id(doc), w.run)? } else { w.give(rid, doc, &mut self.seen)? };
+        Ok(if go { Continue(()) } else { Break(false) })
+    }
+    /// Looks at the next of the records that a plan names.
+    fn walk_records(&mut self, w: &mut Walk) -> Res<Go> {
+        let Some(Access::Records(v)) = self.access.get(self.branch) else { return Ok(Continue(())) };
+        let Some(rid) = v.get(self.at.n) else {
+            self.next_branch();
+            return Ok(Continue(()));
+        };
+        let (d, log) = (w.d, w.log);
+        if Scan::lacks(&mut self.ahead, &mut self.tries, d, log, v[self.at.n..].iter().copied(), w.run) {
+            return Ok(Break(true));
+        }
+        self.at.n += 1;
+        w.left -= w.per;
+        if let Some(o) = v.get(self.at.n + 8).and_then(|r| d.ids.off(*r)) {
+            log.soon(o);
+        }
+        let Some(doc) = d.doc(log, *rid) else { return Ok(Continue(())) };
+        w.run.count.docs += 1;
+        Ok(if w.give(*rid, doc, &mut self.seen)? { Continue(()) } else { Break(false) })
+    }
+}
+/// What comes after a part of a walk: more of it, or the end for now, with what walk() is to say.
+type Go = ControlFlow<bool>;
+/// What a walk needs all along, under one lock.
+struct Walk<'a> {
+    d: &'a Data,
+    log: &'a Log,
+    m: &'a M,
+    /// The filter has expressions. These can fail, and then the query does.
+    exact: bool,
+    keys: bool,
+    by_id: bool,
+    /// So many entries may still be looked at. Costly filters and stages look at fewer documents per lock.
+    left: i64,
+    /// What each document counts for that.
+    per: i64,
+    /// The work that had been done when it began, and how much of what came since has been taken off `left`.
+    from: i64,
+    paid: i64,
+    /// See Scan::walk().
+    aside: Option<(&'a Seen<'a>, &'a mut HashSet<u32>)>,
+    run: &'a mut Run,
+    f: &'a mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>,
+}
+impl Walk<'_> {
+    /// Takes the work done since the last time off what is left.
+    #[inline(always)]
+    fn weigh(&mut self) {
+        let units = (work::done() - self.from) / 4000;
+        self.left -= units - self.paid;
+        self.paid = units;
+    }
+    /// The same after a document or key was looked at.
+    #[inline(always)]
+    fn looked(&mut self) {
+        self.left -= self.per;
+        self.weigh();
+    }
+    /// Is the newest version of this record not the one to see? Then it is noted.
+    #[inline(always)]
+    fn aside(&mut self, rid: u32) -> bool {
+        match &mut self.aside {
+            Some((seen, met)) if seen.differs(rid) => {
+                met.insert(rid);
+                true
+            }
+            _ => false,
+        }
+    }
+    /// Passes a document on if it matches, which it is known to if it was `tested`, and was not given before. None: it was not passed on.
+    /// Else whether to go on. `by`: the index that led to it, and the key.
+    #[inline(always)]
+    fn offer(&mut self, rid: u32, doc: &[u8], seen: &mut Option<HashSet<u32>>, tested: bool, by: Option<(&Index, &[u8])>) -> Res<Option<bool>> {
+        let hit = tested || if self.exact { self.m.check(doc)? } else { self.m.matches(doc) };
+        work::check()?;
+        if !hit || seen.as_mut().is_some_and(|s| !s.insert(rid)) {
+            return Ok(None);
+        }
+        if !self.keys {
+            return (self.f)(rid, doc, self.run).map(Some);
+        }
+        let key = match by {
+            Some((i, k)) => i.def.values_of(doc, k).unwrap_or(EMPTY.to_vec()),
+            None if self.by_id => only_id(doc),
+            None => EMPTY.to_vec(),
+        };
+        (self.f)(rid, &key, self.run).map(Some)
+    }
+    /// The same for a document that no index led to. True: go on.
+    #[inline(always)]
+    fn give(&mut self, rid: u32, doc: &[u8], seen: &mut Option<HashSet<u32>>) -> Res<bool> {
+        Ok(self.offer(rid, doc, seen, false, None)?.unwrap_or(true))
     }
 }
