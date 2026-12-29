@@ -652,11 +652,11 @@ pub static SEEDED: AtomicU64 = AtomicU64::new(0);
 fn kept(c: &Coll, d: &Data, log: &Log, names: &[&str]) -> bool {
     let (all, with, of) = log.strips();
     // of a small collection as much would be read for each of them as for a large one
-    if !TINY && (with < of / 4 * 3 || d.bytes < of / 16) {
+    if !TINY && (with < of / 2 || d.bytes < of / 16) {
         return false;
     }
     let rows: usize = all.iter().filter(|s| names.iter().all(|n| s.knows(c.id, n))).map(|s| s.rows(c.id)).sum();
-    rows >= if TINY { 1 } else { d.ids.count / 4 * 3 }
+    rows >= if TINY { 1 } else { d.ids.count / 2 }
 }
 /// Has new columns begin with what these files say.
 fn seed(c: &Coll, log: &Log, names: &[&str], run: &mut Run) -> Res<()> {

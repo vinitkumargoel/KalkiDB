@@ -281,9 +281,6 @@ pub fn nameless(_: &Path) -> io::Result<File> {
 }
 /// There is no such advice here: the system makes room by itself.
 pub fn drop_cache(_: &File, _from: u64, _n: u64) {}
-/// Nor these two: whoever reads or flushes later waits for all of it.
-pub fn read_soon(_: &File, _from: u64, _n: u64) {}
-pub fn begin_writing(_: &File, _from: u64, _n: u64) {}
 pub fn on_btrfs(_: &Path) -> bool {
     false
 }

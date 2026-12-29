@@ -522,16 +522,15 @@ impl Log {
         sys::patient(19);
         self.find_strips();
         let pause = || std::thread::sleep(Duration::from_millis(if TINY { 20 } else { 500 }));
-        let (mut vain, mut had) = (HashSet::new(), 0);
+        let mut vain = HashSet::new();
         while !self.stop.load(Relaxed) && !fail::failed() && !self.gone() {
             let next = if self.is_wide() || TINY { self.next_strip(&vain) } else { None };
             let Some((slot, seq)) = next else {
                 pause();
                 continue;
             };
-            // Compressing takes the cores while much is written, and to read what is compressed is soon done afterwards.
-            let written = self.written();
-            if written - std::mem::replace(&mut had, written) > SEG / 8 && self.packs.any() && !TINY {
+            // compressing helps more, and needs the same cores
+            if self.packing.load(Relaxed) && !TINY {
                 pause();
                 continue;
             }

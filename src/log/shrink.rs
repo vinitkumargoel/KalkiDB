@@ -22,7 +22,9 @@ impl Log {
         sys::patient(19);
         let (mut done, mut told) = (HashSet::new(), false);
         while !self.stop.load(Relaxed) && !fail::failed() && !self.gone() {
-            let Some((slot, seq, waiting)) = self.next_to_shrink(&done) else {
+            let next = self.next_to_shrink(&done);
+            self.packing.store(next.is_some(), Relaxed);
+            let Some((slot, seq, waiting)) = next else {
                 std::thread::sleep(PAUSE);
                 continue;
             };

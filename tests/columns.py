@@ -73,7 +73,7 @@ def ask(c, q):
     try:
         if kind == "find": f, s, l, k = a; return [bytes(d.raw) for d in c.t.c.find(f, sort=s, limit=l, skip=k, batch_size=R.choice([0, 7]) if not l else 0)]
         if kind == "count": return c.t.c.count_documents(a[0], **a[1])
-        if kind == "distinct": return repr(decode(c.t.command("distinct", "c", key=a[0], query=a[1], codec_options=c.codec_options).raw)["values"])
+        if kind == "distinct": return repr(decode(c.t.command("distinct", "c", key=a[0], query=a[1], **(a[2] if len(a) > 2 else {}), codec_options=c.codec_options).raw)["values"])
         return [bytes(d.raw) for d in c.t.c.aggregate(a[0], **a[1])]
     except OperationFailure as e: return (e.code, e.details["errmsg"])
 def index(c, k):
@@ -140,6 +140,11 @@ try:
             q = by_index(R.choice(ixs)) if ixs and R.random() < 0.1 else query(kinds); s = R.getstate(); a = ask(cs[0], q); R.setstate(s); b = ask(cs[1], q); done += 1; failed += isinstance(a, tuple)
             # groups that go to disk come in another order
             if q[0] == "aggregate" and type(a) == type(b) == list and len(a) > 100: a.sort(); b.sort()
+            # which index will do also depends on long values it once had, and a restart forgets these. An index has null for a missing
+            # field and undefined for an empty array, so after restarts both have to read the documents
+            if files and ixs and a != b and q[0] in ("aggregate", "distinct"):
+                hint = {"hint": {"$natural": 1}}; R.setstate(s); plain = (*q[:2], hint) if q[0] == "aggregate" else (*q, hint); a, b = ask(cs[0], plain), ask(cs[1], plain); beside += 1
+                if type(a) == type(b) == list and len(a) > 100: a.sort(); b.sort()
             # sums follow the columns instead of an index that finds much of a collection, so they come as without the index
             # (with the same groups all the same, apart from the last digit of a sum, and which of two equal values stands for both)
             if a != b and ixs and q[0] == "aggregate":
@@ -147,8 +152,6 @@ try:
                 b = ask(cs[1], (*q[:2], {"hint": {"$natural": 1}})); beside += 1
                 if alike(a) != alike(b): continue  # an index with all the fields gives null where one is missing, a document does not
             if type(a) == type(b) == list and len(a) > 100: a.sort(); b.sort()
-            # an index is read for this only while it never had a long value, which a restart forgets, and it has undefined for an empty array
-            if files and ixs and q[0] == "distinct" and a != b and isinstance(a, str) and isinstance(b, str): a, b = a.replace("None, ", ""), b.replace("None, ", "")
             if a != b:
                 show = lambda a: a if not isinstance(a, list) else [decode(x) for x in a]
                 raise AssertionError((q, n, ixs, *([len(a), len(b)] + [(x, y) for x, y in zip(show(a), show(b)) if repr(x) != repr(y)][:2] if type(a) == type(b) == list else (str(show(a))[:400], str(show(b))[:400]))))

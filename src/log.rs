@@ -394,6 +394,8 @@ pub struct Log {
     /// The files with the fields of single segments, by slot. They are looked for once.
     strips: Mutex<HashMap<usize, Arc<Strip>>>,
     stripped: std::sync::Once,
+    /// Full segments are being compressed.
+    packing: AtomicBool,
     /// How far the file "list" says the log had got: sequence number, position.
     listed: Mutex<(u64, u64)>,
     /// How far it can say so by now. See owe().
@@ -604,6 +606,7 @@ impl Log {
             sync_lock: Mutex::new(()),
             strips: Mutex::default(),
             stripped: std::sync::Once::new(),
+            packing: AtomicBool::new(false),
             listed: Mutex::new((0, 0)),
             owed: Mutex::new(None),
             has_list: AtomicBool::new(false),
