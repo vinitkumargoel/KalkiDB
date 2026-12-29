@@ -67,6 +67,7 @@ quiet b sr false
 replBatchLimitBytes i sr 104857600 >=16777216
 replBatchLimitOperations i sr 5000 >=1
 requireApiVersion b srt false
+resyncAutomatically b sre true
 rollbackTimeLimitSecs i sr 86400 >0
 saslauthdPath s s -
 scramIterationCount i sre 10000 >=5000

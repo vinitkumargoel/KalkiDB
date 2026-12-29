@@ -227,6 +227,8 @@ pub fn nameless(dir: &Path) -> io::Result<File> {
     File::options().read(true).write(true).create(true).truncate(true).custom_flags(fs::FILE_FLAG_DELETE_ON_CLOSE).attributes(fs::FILE_ATTRIBUTE_TEMPORARY).open(path)
 }
 pub fn drop_cache(_: &File, _: u64, _: u64) {}
+pub fn read_soon(_: &File, _: u64, _: u64) {}
+pub fn begin_writing(_: &File, _: u64, _: u64) {}
 pub fn on_btrfs(_: &Path) -> bool {
     false
 }
@@ -1025,6 +1027,12 @@ pub fn random(b: &mut [u8]) -> bool {
     use windows_sys::Win32::Security::Cryptography::*;
     // SAFETY: fills b.
     unsafe { BCryptGenRandom(null_mut(), b.as_mut_ptr(), b.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0 }
+}
+/// Would end every connection. Windows has no list of them to go by, so here clients wait until their own time is up, or this process ends.
+pub fn cut_all(_doors: bool) {}
+/// Ends the process without another look at anything.
+pub fn end_now() -> ! {
+    std::process::abort()
 }
 
 #[cfg(test)]

@@ -238,6 +238,16 @@ pub fn drop_cache(f: &File, from: u64, n: u64) {
     // SAFETY: advice only.
     unsafe { libc::posix_fadvise(f.as_raw_fd(), from as i64, n as i64, libc::POSIX_FADV_DONTNEED) };
 }
+/// Has the disk begin to read a part of a file, up to 1 MB, into the system's cache.
+pub fn read_soon(f: &File, from: u64, n: u64) {
+    // SAFETY: advice only.
+    unsafe { libc::posix_fadvise(f.as_raw_fd(), from as i64, n as i64, libc::POSIX_FADV_WILLNEED) };
+}
+/// Has the disk begin to write a part of a file, without waiting for it. Only a flush makes sure that it is there, and tells if it failed.
+pub fn begin_writing(f: &File, from: u64, n: u64) {
+    // SAFETY: a plain call on our own file.
+    unsafe { libc::sync_file_range(f.as_raw_fd(), from as i64, n as i64, libc::SYNC_FILE_RANGE_WRITE) };
+}
 /// Is this directory on btrfs?
 pub fn on_btrfs(dir: &Path) -> bool {
     let Ok(p) = c_path(dir) else { return false };
@@ -498,6 +508,28 @@ pub fn errno() -> *mut i32 {
     unsafe { libc::__errno_location() }
 }
 
+/// Ends every connection there is, whoever holds it. A thread that waits for a dead disk can't close its own, and their clients
+/// would wait as long as it does instead of going to another member. Those who connect again get in, unless `doors` are to be shut too.
+pub fn cut_all(doors: bool) {
+    for f in std::fs::read_dir("/proc/self/fd").into_iter().flatten().flatten() {
+        let Some(fd) = f.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
+        // SAFETY: neither call touches our memory beyond `a`. On anything but a socket they fail, and a connection that another
+        // thread closes meanwhile was to end anyway.
+        unsafe {
+            let mut a: libc::sockaddr_storage = std::mem::zeroed();
+            let mut n = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            let of = if doors { libc::getsockname } else { libc::getpeername };
+            if of(fd, (&raw mut a).cast(), &mut n) == 0 && matches!(a.ss_family as i32, libc::AF_INET | libc::AF_INET6) {
+                libc::shutdown(fd, libc::SHUT_RDWR);
+            }
+        }
+    }
+}
+/// Ends the process without another look at anything.
+pub fn end_now() -> ! {
+    // SAFETY: it does not return.
+    unsafe { libc::_exit(1) }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -567,7 +567,14 @@ fn main() {
     if let Some(what) = what.filter(|_| role != mesh::Part::Router) {
         server::say('W', "STORAGE", &format!("{dir} {what}: starting without any. If there should be some, look for the folder or the disk it is on"));
     }
-    let db = store::Db::open(&dir, repl.is_some(), cut).unwrap_or_else(|e| bad(e));
+    let db = store::Db::open(&dir, repl.is_some(), cut).unwrap_or_else(|e| match &repl {
+        Some(r) if log::is_damage(&e) && params::on("resyncAutomatically") && r.several() => {
+            server::say('E', "STORAGE", &format!("{dir}: {e}"));
+            let why = r.rescue(std::path::Path::new(&dir));
+            fail(format!("{dir}: {e}. This member could not get the data from the others either: {why}"))
+        }
+        _ => bad(e),
+    });
     if cut.is_some() {
         repl.as_ref().unwrap().was_cut().unwrap_or_else(|e| bad(e));
     }
