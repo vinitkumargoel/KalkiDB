@@ -281,6 +281,14 @@ pub fn nameless(_: &Path) -> io::Result<File> {
 }
 /// There is no such advice here: the system makes room by itself.
 pub fn drop_cache(_: &File, _from: u64, _n: u64) {}
+/// Has the disk begin to read a part of a file into the system's cache.
+pub fn read_soon(f: &File, from: u64, n: u64) {
+    let r = libc::radvisory { ra_offset: from as i64, ra_count: n.min(i32::MAX as u64) as i32 };
+    // SAFETY: advice only, with a record of ours.
+    unsafe { libc::fcntl(f.as_raw_fd(), libc::F_RDADVISE, &r) };
+}
+/// Linux can have the disk begin to write. Here only a flush does that, and it waits.
+pub fn begin_writing(_: &File, _from: u64, _n: u64) {}
 pub fn on_btrfs(_: &Path) -> bool {
     false
 }
@@ -528,6 +536,37 @@ pub fn random(b: &mut [u8]) -> bool {
 pub fn errno() -> *mut i32 {
     // SAFETY: a plain query.
     unsafe { libc::__error() }
+}
+/// Ends every connection there is, whoever holds it. A thread that waits for a dead disk can't close its own, and their clients
+/// would wait as long as it does instead of going to another member. Those who connect again get in, unless `doors` are to be shut too.
+pub fn cut_all(doors: bool) {
+    let nothing = super::no_file().ok();
+    for f in std::fs::read_dir("/dev/fd").into_iter().flatten().flatten() {
+        let Some(fd) = f.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
+        // SAFETY: the calls touch no memory of ours beyond `a` and `listens`. On anything but a socket they fail, and a connection that
+        // another thread closes meanwhile was to end anyway. Sockets that listen are never closed.
+        unsafe {
+            let mut a: libc::sockaddr_storage = std::mem::zeroed();
+            let mut n = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            if libc::getsockname(fd, (&raw mut a).cast(), &mut n) != 0 || !matches!(a.ss_family as i32, libc::AF_INET | libc::AF_INET6) {
+                continue;
+            }
+            let (mut listens, mut n) = (0i32, 4);
+            if libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_ACCEPTCONN, (&raw mut listens).cast(), &mut n) == 0 && listens != 0 {
+                // shutdown() refuses these here. So something else takes the place of the socket, which closes it and keeps the number
+                if doors && let Some(f) = &nothing {
+                    libc::dup2(f.as_raw_fd(), fd);
+                }
+            } else {
+                libc::shutdown(fd, libc::SHUT_RDWR);
+            }
+        }
+    }
+}
+/// Ends the process without another look at anything.
+pub fn end_now() -> ! {
+    // SAFETY: it does not return.
+    unsafe { libc::_exit(1) }
 }
 
 #[cfg(test)]

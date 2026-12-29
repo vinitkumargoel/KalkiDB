@@ -3,7 +3,8 @@
 server from starting or made it very slow.
 usage: faults.py <server binary> <free port> [section]...      sections: damage catalog power page memory plan copy
 Build the server with --features tiny-segments, "catalog" needs fail.so (see fail.c) here or in FAILSO, and
-"power" powercut.so (see powercut.c) here or in POWERSO. Uses 2 ports."""
+"power" powercut.so (see powercut.c) here or in POWERSO. Uses 2 ports. MB=<megabytes>: what the server may have in "memory".
+A few sizes from 246 on once ended it, others did not."""
 import glob, os, random, resource, shutil, signal, struct, subprocess, sys, tempfile, threading, time
 import pymongo
 from pymongo.errors import OperationFailure, PyMongoError
@@ -122,7 +123,7 @@ def page():
 
 def memory():
     """With little memory, documents are refused before it runs out, and the server starts again with what it has."""
-    r = random.Random(2); mb = 256; doc = lambda i: {"_id": i, **{k: "%030x" % r.getrandbits(120) for k in "abc"}}
+    r = random.Random(2); mb = int(os.environ.get("MB", 256)); doc = lambda i: {"_id": i, **{k: "%030x" % r.getrandbits(120) for k in "abc"}}
     s = Server("memory", "--threads", "2", mb=mb); k = s.c.t.c; [k.create_index(x, unique=x == "a") for x in "abc"]; n = 0; code = None
     try:
         while n < 1_500_000: k.insert_many([doc(i) for i in range(n, n + 5000)], ordered=False); n += 5000
