@@ -1,6 +1,17 @@
 //! The profiler: the profile command, and the entries that system.profile and the slow query log are made of.
-use crate::types::bson::doc;
-use super::*;
+use crate::types::bson::*;
+use crate::base::clock::now_ms;
+use crate::commands::cmd::{Cx, op_kind, shown};
+use crate::base::err::*;
+use crate::storage::options::Options;
+use crate::language::query;
+use crate::commands::rights::On;
+use crate::commands::seen;
+use crate::storage::store::Profile;
+use crate::commands::waiting;
+use super::signin::put_users;
+use std::sync::atomic::Ordering::*;
+use std::time::Duration;
 
 pub(super) fn set_profile(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[("profile", "n!"), ("slowms", "n"), ("sampleRate", "n")])?;

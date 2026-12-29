@@ -48,7 +48,7 @@ On 29 December 2026, under Wine 9.0:
 | Killed 90 times while clients wrote, 70 of them with very small data files | none of 188,389 confirmed writes was lost |
 | A replica set of three, whose primary was killed again and again | writes went on after about 11 seconds, and no write that a majority had was lost |
 | [`--backupTo`](backups.md) a directory, encrypted or not: list, verify, restore to the newest and to an earlier moment | worked |
-| Columns, and indexes saved for a faster start: `tests/columns.py` and `tests/saved.py` | right answers |
+| Columns, and indexes saved for a faster start: `tests/answers/columns.py` and `tests/disk/saved.py` | right answers |
 | [Log files](logs.md): errors, a panic, a bad memory access, giving up, `kalkidb logs` | worked. When a thread's stack was at its end, only the thread's end was noted, and an `abort` shows as a run that was killed |
 | Unit tests | 228 of 229 pass. The last one asks how many names a deleted file has, where Wine gives another answer |
 

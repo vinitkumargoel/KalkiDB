@@ -1,5 +1,15 @@
 //! Index filters, and the shapes of queries that they and query settings go by.
-use super::*;
+use crate::types::bson::*;
+use crate::commands::cmd::{Cx, sort};
+use crate::types::collation;
+use crate::base::err::*;
+use crate::engine::exec::{Query, Run};
+use crate::language::expr::Ex;
+use crate::language::query::{M, P};
+use crate::storage::store::Coll;
+use std::fmt::Write as _;
+use std::sync::Arc;
+use super::{FILTERS, in_use, set_use, own};
 
 // Shapes
 
