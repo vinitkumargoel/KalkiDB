@@ -458,6 +458,10 @@ impl Index {
     pub fn simple(&self, i: usize) -> bool {
         self.seen[i].load(std::sync::atomic::Ordering::Relaxed) & SEEN_OTHER == 0
     }
+    /// Has field i only numbers whose keys tell all but their type, and there are several types? One with a fraction is a double even so.
+    pub fn mixed(&self, i: usize) -> bool {
+        self.simple(i) && self.readable(i, true).is_none()
+    }
     /// How to turn field i's part of a key back into a value, or None when that cannot be done: the type of its numbers,
     /// and whether an empty key stands for a missing field (else for null).
     /// With `nulls` a missing field may be given as null.
