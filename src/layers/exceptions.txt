@@ -43,7 +43,6 @@ language::update -> storage::log
 
 ## storage
 storage::cols -> engine::exec
-storage::cols -> engine::gather
 storage::cols -> network::net
 storage::index -> engine::plan
 storage::oplog -> commands::admin
@@ -60,15 +59,9 @@ storage::txn -> sharding::prepare
 storage::txn -> sharding::shard
 
 ## engine
-engine::exec -> commands::params
-engine::exec -> commands::seen
-engine::exec -> commands::state
-engine::exec -> sharding::shard
 engine::gather -> pipeline::agg
 engine::gather -> pipeline::groups
 engine::join -> pipeline::agg
-engine::plan -> commands::params
-engine::plan -> commands::state
 
 ## pipeline
 pipeline::agg -> commands::cmd
@@ -91,13 +84,6 @@ pipeline::out -> sharding::afar
 pipeline::stage -> commands::status
 
 ## commands
-commands::admin -> backups::backup
-commands::admin -> doors::apps
-commands::admin -> network::tls
-commands::admin -> replication::member
-commands::admin -> replication::pull
-commands::admin -> replication::repl
-commands::admin -> sharding::router
 commands::analyze -> replication::repl
 commands::analyze -> sharding::afar
 commands::analyze -> sharding::cluster
@@ -114,19 +100,14 @@ commands::cmd -> replication::pull
 commands::cmd -> replication::repl
 commands::cmd -> sharding::across
 commands::cmd -> sharding::afar
-commands::cmd -> sharding::cluster
 commands::cmd -> sharding::mesh
 commands::cmd -> sharding::router
 commands::cmd -> sharding::shard
 commands::follow -> sharding::flow
 commands::follow -> sharding::router
-commands::guard -> sharding::router
 commands::mapreduce -> sharding::afar
 commands::mapreduce -> sharding::router
-commands::params -> network::tls
-commands::session -> sharding::cluster
 commands::session -> sharding::router
-commands::status -> backups::archive
 
 ## network
 network::net -> replication::member

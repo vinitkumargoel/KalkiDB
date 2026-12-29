@@ -280,6 +280,14 @@ pub unsafe fn lay_memory(at: *mut u8, n: usize) -> io::Result<()> {
     let r = unsafe { libc::mmap(at.cast(), n, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_POPULATE, -1, 0) };
     if r == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
+/// Lays a part of a file that is only in memory over a part of a reservation, for reading and writing, with all pages at once.
+/// # Safety
+/// Nobody reads there yet.
+pub unsafe fn map_to_write_now(at: *mut u8, n: usize, f: &File, from: u64) -> io::Result<()> {
+    // SAFETY: the caller sees to it.
+    let r = unsafe { libc::mmap(at.cast(), n, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_FIXED | libc::MAP_POPULATE, f.as_raw_fd(), from as i64) };
+    if r == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
 /// Shows a part of a file at a place where one is shown already, and it may be written to: a page that is becomes our own copy, and the file stays as it is.
 /// # Safety
 /// Whoever reads there meanwhile must find the same bytes in the file.

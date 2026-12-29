@@ -531,6 +531,12 @@ pub fn mappings() -> usize {
 pub fn memory_file(_: &CStr) -> io::Result<File> {
     Err(io::Error::other("compressed data files can't be opened on Windows yet"))
 }
+/// Memory from [memory_file] is not to be had here, so this is not either.
+/// # Safety
+/// It does nothing.
+pub unsafe fn map_to_write_now(_: *mut u8, _: usize, _: &File, _: u64) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
 pub fn pipe() -> io::Result<[File; 2]> {
     Err(io::ErrorKind::Unsupported.into())
 }

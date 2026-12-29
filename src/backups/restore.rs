@@ -180,7 +180,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Ask>, String> 
         }
         if k == "--hosts" {
             let h = v.or_else(|| args.next()).unwrap_or_default();
-            crate::sharding::mesh::Set::new("", &h).map_err(|e| format!("restore: --hosts {}", e.msg))?;
+            crate::sharding::mesh::Set::read(&h).map_err(|e| format!("restore: --hosts {}", e.msg))?;
             hosts.push(h);
             continue;
         }

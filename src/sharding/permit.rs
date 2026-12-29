@@ -1,0 +1,112 @@
+//! Rights at a router. The shards take its commands as those of a member and ask no further, so everything is checked here,
+//! with the users and roles that the config servers keep. Commands for the config servers themselves name the user instead.
+use crate::types::bson::*;
+use crate::commands::cmd::{self, Cx, Server};
+use crate::base::err::*;
+use crate::storage::store::{Role, User};
+use crate::pipeline::stage::{self, At};
+use crate::commands::{admin, explain, upkeep, users};
+use std::hash::Hasher;
+use std::sync::atomic::Ordering::*;
+use std::time::Duration;
+
+/// For a router: the users and roles, unless it has them.
+pub fn users_of(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let cat = cx.srv.db.catalog()?;
+    let users = V::array(cat.users.iter().map(|u| V::own(DOC, u.to_doc())));
+    let roles = V::array(cat.roles.iter().map(|r| V::own(DOC, r.to_doc())));
+    let mut h = std::hash::DefaultHasher::new();
+    h.write(&users.b);
+    h.write(&roles.b);
+    let ver = h.finish() as i64 | 1;
+    o.i64("ver", ver);
+    if Some(ver) != cx.arg.as_i64() {
+        o.raw(ARRAY, b"users", &users.b);
+        o.raw(ARRAY, b"roles", &roles.b);
+    }
+    Ok(())
+}
+/// Brings the router's users and roles up to date.
+pub fn learn(srv: &Server) -> Res<()> {
+    let ask = doc(|o| {
+        o.i64("_users", srv.cluster().rights.load(Acquire));
+        srv.cluster().put_common(o, "admin");
+    });
+    let d = srv.cluster().config()?.ask(&ask, Duration::from_secs(5))?;
+    let (Some(u), Some(r)) = (get(&d, b"users"), get(&d, b"roles")) else { return Ok(()) };
+    let odd = || Err { code: UNKNOWN_ERROR, msg: "the config servers have users or roles that this router does not understand".into(), extra: vec![] };
+    let users: Vec<User> = u.items().map(|d| User::parse(d.v)).collect::<Option<_>>().ok_or_else(odd)?;
+    let roles: Vec<Role> = r.items().map(|d| Role::parse(d.v)).collect::<Option<_>>().ok_or_else(odd)?;
+    let mut cat = srv.db.change_catalog();
+    srv.settled.store(!users.is_empty(), Release);
+    (cat.users, cat.roles) = (users, roles);
+    srv.db.version.fetch_add(1, Release);
+    srv.cluster().rights.store(opt_int(&d, "ver", 0), Release);
+    Ok(())
+}
+/// Says to the config servers who asks for a command.
+pub fn put_user(cx: &Cx, o: &mut Vec<u8>) {
+    if !cx.srv.auth {
+        return;
+    }
+    let d = o.begin_el(DOC, b"$as");
+    let all = cx.sess.users.iter().map(|(u, db)| {
+        V::own(
+            DOC,
+            doc(|o| {
+                o.str("user", u);
+                o.str("db", db);
+            }),
+        )
+    });
+    o.raw(ARRAY, b"users", &V::array(all).b);
+    o.bool("local", cx.sess.local);
+    o.end(d);
+}
+/// Checks what the command's own code would check at a server that has the data.
+pub fn check(cx: &mut Cx) -> Res<()> {
+    let b = cx.body;
+    match cx.name {
+        "saslStart" | "authenticate" => {
+            cx.run.heavy()?;
+            // when they cannot be reached, those known have to do
+            let _ = learn(cx.srv);
+        }
+        "hello" | "isMaster" if get(b, b"speculativeAuthenticate").is_some() => {
+            cx.run.heavy()?;
+            let _ = learn(cx.srv);
+        }
+        _ if !cx.srv.auth => {}
+        "aggregate" => {
+            let at = At { db: cx.db, coll: cx.arg.as_str() };
+            let stages = stage::parse(&get(b, b"pipeline").unwrap_or(El::MISSING), &at)?;
+            cmd::may_run(cx, &stages, &at)?;
+        }
+        "explain" => {
+            if let Some(e) = get(b, b"explain").filter(|e| e.t == DOC) {
+                let c = iter(e.v).next().unwrap_or(El::MISSING);
+                let (name, coll) = (String::from_utf8_lossy(c.key).into_owned(), c.as_str().unwrap_or(""));
+                explain::may(cx, cx.db, coll, &name, e.v)?;
+                if name == "aggregate" {
+                    let at = At { db: cx.db, coll: Some(coll) };
+                    let stages = stage::parse(&get(e.v, b"pipeline").unwrap_or(El::MISSING), &at)?;
+                    cmd::may_run(cx, &stages, &at)?;
+                }
+            }
+        }
+        "renameCollection" => admin::may_rename(cx)?,
+        "create" => users::may_create(cx, cx.arg.as_str().unwrap_or(""))?,
+        "collMod" => users::may_show(cx, cx.arg.as_str().unwrap_or(""))?,
+        "cloneCollectionAsCapped" => upkeep::may_clone(cx)?,
+        "update" => cmd::may_upsert(cx)?,
+        "findAndModify" => cmd::may_modify(cx)?,
+        _ => {}
+    }
+    Ok(())
+}
+/// Every so often, for as long as the router runs.
+pub fn tend(srv: &Server) {
+    if srv.auth {
+        let _ = learn(srv);
+    }
+}

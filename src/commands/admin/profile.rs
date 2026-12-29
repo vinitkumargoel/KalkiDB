@@ -1,7 +1,8 @@
 //! The profiler: the profile command, and the entries that system.profile and the slow query log are made of.
 use crate::types::bson::*;
 use crate::base::clock::now_ms;
-use crate::commands::cmd::{Cx, op_kind, shown};
+use crate::commands::cmd::{Cx, shown};
+use crate::commands::table::UNPROFILED;
 use crate::base::err::*;
 use crate::storage::options::Options;
 use crate::language::query;
@@ -79,23 +80,23 @@ fn summary(cx: &Cx) -> String {
     let filter = match cx.name {
         "find" => opt_doc(b, "filter"),
         "aggregate" => get(b, b"pipeline").and_then(|p| p.items().next()).and_then(|s| get(s.v, b"$match")).map_or(EMPTY, |m| m.v),
-        "update" | "delete" => opt_doc(cx.command.as_deref().unwrap_or(EMPTY), "q"),
+        "update" | "delete" => opt_doc(cx.record.command.as_deref().unwrap_or(EMPTY), "q"),
         _ => opt_doc(b, "query"),
     };
-    if cx.name == "count" && is_empty(filter) && cx.run.plan.is_empty() {
+    if cx.name == "count" && is_empty(filter) && cx.run.planned.summary.is_empty() {
         return "RECORD_STORE_FAST_COUNT".into();
     }
-    if cx.run.plan != "IDHACK" {
-        return cx.run.plan.clone();
+    if cx.run.planned.summary != "IDHACK" {
+        return cx.run.planned.summary.clone();
     }
     if iter(filter).any(|e| e.key != b"_id" || e.t == DOC && iter(e.v).next().is_some_and(|x| x.key.starts_with(b"$"))) {
         return "IXSCAN { _id: 1 }".into();
     }
     let does = match cx.name {
-        "update" | "delete" | "findAndModify" | "findandmodify" if cx.did[0] > cx.told.map_or(0, |t| t[2]) => return "IDHACK".into(),
+        "update" | "delete" | "findAndModify" if cx.tally.did[0] > cx.record.told.map_or(0, |t| t[2]) => return "IDHACK".into(),
         "delete" => ",EXPRESS_DELETE",
-        "findAndModify" | "findandmodify" if opt_bool(b, "remove", false) => ",EXPRESS_DELETE",
-        "update" | "findAndModify" | "findandmodify" => ",EXPRESS_UPDATE",
+        "findAndModify" if opt_bool(b, "remove", false) => ",EXPRESS_DELETE",
+        "update" | "findAndModify" => ",EXPRESS_UPDATE",
         _ => "",
     };
     format!("EXPRESS_IXSCAN {{ _id: 1 }}{does}")
@@ -134,20 +135,18 @@ fn explained<'a>(cx: &Cx<'a>) -> Option<&'a str> {
 }
 /// Records one statement of an update or delete command, which has an entry of its own.
 pub fn profile_part(cx: &mut Cx, s: &[u8], took: Duration, failed: Option<&Err>) {
-    cx.command = Some(stated(cx, s));
-    let told = cx.told.unwrap_or_default();
-    cx.told = Some(told);
+    cx.record.command = Some(stated(cx, s));
+    let told = cx.record.told.unwrap_or_default();
+    cx.record.told = Some(told);
     profile(cx, took, 0, failed);
-    cx.told = Some([cx.run.keys as i64, cx.run.docs as i64, cx.did[0], cx.did[1], cx.did[2], cx.nmod]);
-    cx.command = None;
+    cx.record.told = Some([cx.run.count.keys as i64, cx.run.count.docs as i64, cx.tally.did[0], cx.tally.did[1], cx.tally.did[2], cx.tally.nmod]);
+    cx.record.command = None;
 }
 /// Commands that look for documents. Only these have counts of what they looked at.
-const SEEKS: [&str; 11] = ["find", "aggregate", "getMore", "count", "distinct", "findAndModify", "findandmodify", "update", "delete", "mapReduce", "mapreduce"];
-/// Commands that MongoDB's profiler passes over, as they use no database.
-const PASSED: [&str; 14] = ["profile", "ping", "listCollections", "listDatabases", "hello", "isMaster", "ismaster", "buildInfo", "buildinfo", "serverStatus", "endSessions", "killOp", "currentOp", "whatsmyuri"];
+const SEEKS: [&str; 9] = ["find", "aggregate", "getMore", "count", "distinct", "findAndModify", "update", "delete", "mapReduce"];
 /// Records a finished command when its database's profiler wants it.
 pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
-    let op = if cx.run.stored.is_some() { "insert" } else { op_kind(cx.name) };
+    let op = if cx.run.writes.stored.is_some() { "insert" } else { cx.command.kind() };
     note_entry(cx, op, took, len, failed);
 }
 /// Records one operation of a bulkWrite, given as it was sent: `s` is the statement of the command it stands for.
@@ -155,8 +154,8 @@ pub fn profile_bulk(cx: &mut Cx, ns: &str, name: &str, op: &[u8], s: &[u8], took
     let (db, coll) = ns.split_once('.').unwrap_or((ns, ""));
     let coll = V::str(coll);
     let _ = cx.within(db, name, coll.el(), s, |x| {
-        (x.did, x.nmod, x.told) = (did, nmod, Some([seen[0] as i64, seen[1] as i64, 0, 0, 0, 0]));
-        x.command = Some(op.to_vec());
+        (x.tally.did, x.tally.nmod, x.record.told) = (did, nmod, Some([seen[0] as i64, seen[1] as i64, 0, 0, 0, 0]));
+        x.record.command = Some(op.to_vec());
         note_entry(x, "bulkWrite", took, 0, failed);
         Ok(())
     });
@@ -164,7 +163,7 @@ pub fn profile_bulk(cx: &mut Cx, ns: &str, name: &str, op: &[u8], s: &[u8], took
 fn note_entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>) {
     let part = matches!(cx.name, "update" | "delete");
     // of a change stream it tells the batches alone
-    if PASSED.contains(&cx.name) || part && cx.command.is_none() || cx.name == "aggregate" && cx.streams() {
+    if cx.command.has(UNPROFILED) || part && cx.record.command.is_none() || cx.name == "aggregate" && cx.streams() {
         return;
     }
     let Some(p) = cx.srv.db.profiles.read().unwrap().get(cx.db).cloned() else { return };
@@ -185,129 +184,73 @@ fn note_entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<
 }
 /// What the profiler says of a finished command.
 pub fn record(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) -> Vec<u8> {
-    entry(cx, op_kind(cx.name), took, len, failed, false)
+    entry(cx, cx.command.kind(), took, len, failed, false)
+}
+/// What a command looked at and changed since the last entry about it.
+struct Work {
+    keys: i64,
+    docs: i64,
+    inserted: i64,
+    matched: i64,
+    deleted: i64,
+    modified: i64,
+    /// Keys that indexes got and lost.
+    index_keys: [i64; 2],
+}
+impl Work {
+    fn of(cx: &Cx) -> Work {
+        let index_keys = crate::base::work::keys();
+        let was = cx.record.told.unwrap_or_default();
+        Work {
+            keys: cx.run.count.keys as i64 - was[0],
+            docs: cx.run.count.docs as i64 - was[1],
+            inserted: cx.tally.did[0] - was[2],
+            matched: cx.tally.did[1] - was[3],
+            deleted: cx.tally.did[2] - was[4],
+            modified: cx.tally.nmod - was[5],
+            index_keys,
+        }
+    }
 }
 /// `part`: it may be one statement of several, which tells of its own waits only.
 fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>, part: bool) -> Vec<u8> {
-    let keyed = crate::base::work::keys();
-    let was = cx.told.unwrap_or_default();
-    let (keys, docs, nmod) = (cx.run.keys as i64 - was[0], cx.run.docs as i64 - was[1], cx.nmod - was[5]);
-    let did = [cx.did[0] - was[2], cx.did[1] - was[3], cx.did[2] - was[4]];
-    let ms = took.as_millis() as i64;
+    let work = Work::of(cx);
+    let command = with_comment(cx, shown(cx.command, cx.record.command.as_deref().unwrap_or(cx.body)));
+    // what was wrong from the start looked at nothing
+    let seeks = SEEKS.contains(&cx.name) && !(failed.is_some() && cx.run.planned.summary.is_empty() && work.docs == 0);
     let mut o = vec![];
     let d = o.begin();
     o.raw(OID, b"_id", &crate::types::bson::new_oid());
     o.str("op", op);
-    let about = || match (cx.arg.as_str().or(explained(cx)), cx.name) {
-        (Some(c), _) => format!("{}.{c}", cx.db),
-        (None, "dbStats") => cx.db.to_string(),
-        (None, "aggregate") => format!("{}.$cmd.aggregate", cx.db),
-        _ => format!("{}.$cmd", cx.db),
-    };
-    o.str("ns", &cx.ns.clone().unwrap_or_else(about));
+    o.str("ns", &cx.record.ns.clone().unwrap_or_else(|| about(cx)));
     o.bool("isFromPriorityPortConnection", false);
-    let c = cx.command.as_deref().unwrap_or(cx.body);
-    let mut c = shown(cx.name, c);
-    let origin = cx.cursor.1.as_deref();
-    // getMore goes by the comment of its cursor, explain by that of the command it explains
-    let from = if explained(cx).is_some() { Some(cx.arg.v) } else { origin };
-    if let Some(e) = from.and_then(|x| get(x, b"comment")).filter(|_| get(&c, b"comment").is_none()) {
-        c = doc(|o| {
-            iter(&c).for_each(|x| o.el(&x));
-            o.el(&e);
-        });
-    }
-    o.doc("command", &c);
-    if let Some(x) = origin {
+    o.doc("command", &command);
+    if let Some(x) = cx.record.cursor.1.as_deref() {
         o.doc("originatingCommand", x);
     }
-    if cx.cursor.0 != 0 {
-        o.i64("cursorid", cx.cursor.0);
+    if cx.record.cursor.0 != 0 {
+        o.i64("cursorid", cx.record.cursor.0);
     }
-    o.int("opid", cx.srv.next_op.load(Relaxed));
-    // what was wrong from the start looked at nothing
-    let seeks = SEEKS.contains(&cx.name) && !(failed.is_some() && cx.run.plan.is_empty() && docs == 0);
-    if seeks {
-        o.int("keysExamined", keys);
-        o.int("docsExamined", docs);
+    o.int("opid", cx.srv.ops.next());
+    put_work(cx, &work, seeks, &mut o);
+    if seeks && !matches!(&cx.run.planned.summary[..], "" | "IDHACK" | "EOF") {
+        put_hashes(cx, &command, &mut o);
     }
-    if cx.run.sorts > 0 {
-        o.bool("hasSortStage", true);
-    }
-    if cx.run.spills > 0 {
-        o.bool("usedDisk", true);
-    }
-    if let Some(n) = cx.run.stored {
-        o.int("ninserted", n);
-    }
-    // MongoDB runs these as an aggregate on the collection under the view
-    let viewed = matches!(cx.name, "find" | "count" | "distinct") && cx.ns().ok().and_then(|ns| cx.srv.db.any(&ns).ok().flatten()).is_some_and(|c| c.is_view());
-    if seeks && matches!(cx.name, "find" | "getMore") && !viewed {
-        o.i32("nBatches", 1);
-    }
-    if seeks && (viewed || matches!(cx.name, "find" | "getMore" | "aggregate")) && !cx.open {
-        o.bool("cursorExhausted", true);
-    }
-    let given = !matches!(cx.name, "insert" | "delete" | "update");
-    if given {
-        o.i32("numYield", 0);
-    }
-    let modifies = matches!(cx.name, "findAndModify" | "findandmodify");
-    let removes = modifies && opt_bool(cx.body, "remove", false);
-    match cx.name {
-        "insert" => o.int("ninserted", did[0]),
-        _ if cx.name == "delete" || removes => o.int("ndeleted", did[2]),
-        _ if cx.name == "update" || modifies => {
-            o.int("nMatched", did[1]);
-            o.int("nModified", nmod);
-            o.i32("nUpserted", did[0] as i32);
-        }
-        _ => {}
-    }
-    let new = matches!(cx.name, "insert" | "update") || modifies && !removes;
-    if new && did[0] + nmod > 0 || cx.run.stored > Some(0) {
-        o.int("keysInserted", keyed[0]);
-    }
-    if new && nmod > 0 || did[2] > 0 {
-        o.int("keysDeleted", keyed[1]);
-    }
-    if seeks && given && !matches!(cx.name, "mapReduce" | "mapreduce") {
-        o.int("nreturned", cx.nret);
-    }
-    if seeks && !matches!(&cx.run.plan[..], "" | "IDHACK" | "EOF") {
-        // getMore goes by the command that opened its cursor
-        let body = origin.unwrap_or(cx.body);
-        let name = if origin.is_some() { iter(body).next().map_or("", |e| std::str::from_utf8(e.key).unwrap_or("")) } else { cx.name };
-        let filter = match name {
-            "find" => opt_doc(body, "filter"),
-            "aggregate" => get(body, b"pipeline").and_then(|p| p.items().next()).and_then(|s| get(s.v, b"$match")).filter(|m| m.t == DOC).map_or(EMPTY, |m| m.v),
-            "update" | "delete" => opt_doc(&c, "q"),
-            _ => opt_doc(body, "query"),
-        };
-        let sort = get(body, b"sort").filter(|e| e.t == DOC).and_then(|e| crate::language::expr::parse_sort(&e).ok()).unwrap_or_default();
-        let coll = iter(body).next().and_then(|e| e.as_str().map(str::to_string)).and_then(|n| cx.srv.db.coll(&format!("{}.{n}", cx.db)).ok().flatten());
-        if let Ok(m) = query::parse_filter(filter) {
-            let (shape, key) = crate::commands::explain::hashes(&m, &sort, None, coll.as_deref());
-            o.str("planCacheShapeHash", &shape);
-            o.str("queryHash", &shape);
-            o.str("planCacheKey", &key);
-        }
-    }
-    if !given {
+    if !given(cx.name) {
         o.i32("numYield", 0);
     }
     if matches!(cx.name, "find" | "aggregate" | "count" | "distinct") {
         o.str("queryShapeHash", &seen::shape_hash(cx));
     }
     o.str("planRanker", "none");
-    if seeks && matches!(cx.name, "find" | "getMore" | "aggregate" | "distinct" | "mapReduce" | "mapreduce") {
+    if seeks && matches!(cx.name, "find" | "getMore" | "aggregate" | "distinct" | "mapReduce") {
         o.str("queryFramework", "classic");
     }
     if len > 0 {
         o.int("responseLength", len as i64);
         o.str("protocol", "op_msg");
     }
-    o.int("millis", ms);
+    o.int("millis", took.as_millis() as i64);
     o.int("micros", took.as_micros() as i64);
     waits::put(&mut o, part);
     let plan = summary(cx);
@@ -321,12 +264,108 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
         o.i32("errCode", e.code);
     }
     o.date("ts", now_ms());
-    o.str("client", cx.sess.who.addr.rsplit_once(':').map_or("", |x| x.0));
-    if !cx.sess.who.app().is_empty() {
-        o.str("appName", cx.sess.who.app());
-    }
-    put_users(&mut o, "allUsers", &cx.sess.users);
-    o.str("user", &cx.sess.users.first().map_or(String::new(), |u| format!("{}@{}", u.0, u.1)));
+    put_client(cx, &mut o);
     o.end(d);
     o
+}
+/// The commands that change documents tell of no yields and results between the numbers of their work.
+fn given(name: &str) -> bool {
+    !matches!(name, "insert" | "delete" | "update")
+}
+/// What a command is about that has noted no collection.
+fn about(cx: &Cx) -> String {
+    match (cx.arg.as_str().or(explained(cx)), cx.name) {
+        (Some(c), _) => format!("{}.{c}", cx.db),
+        (None, "dbStats") => cx.db.to_string(),
+        (None, "aggregate") => format!("{}.$cmd.aggregate", cx.db),
+        _ => format!("{}.$cmd", cx.db),
+    }
+}
+/// getMore goes by the comment of its cursor, explain by that of the command it explains.
+fn with_comment(cx: &Cx, command: Vec<u8>) -> Vec<u8> {
+    let from = if explained(cx).is_some() { Some(cx.arg.v) } else { cx.record.cursor.1.as_deref() };
+    let Some(e) = from.and_then(|x| get(x, b"comment")).filter(|_| get(&command, b"comment").is_none()) else { return command };
+    doc(|o| {
+        iter(&command).for_each(|x| o.el(&x));
+        o.el(&e);
+    })
+}
+/// How much was looked at, sorted, returned and changed.
+fn put_work(cx: &Cx, work: &Work, seeks: bool, o: &mut Vec<u8>) {
+    if seeks {
+        o.int("keysExamined", work.keys);
+        o.int("docsExamined", work.docs);
+    }
+    if cx.run.count.sorts > 0 {
+        o.bool("hasSortStage", true);
+    }
+    if cx.run.count.spills > 0 {
+        o.bool("usedDisk", true);
+    }
+    if let Some(n) = cx.run.writes.stored {
+        o.int("ninserted", n);
+    }
+    // MongoDB runs these as an aggregate on the collection under the view
+    let viewed = matches!(cx.name, "find" | "count" | "distinct") && cx.ns().ok().and_then(|ns| cx.srv.db.any(&ns).ok().flatten()).is_some_and(|c| c.is_view());
+    if seeks && matches!(cx.name, "find" | "getMore") && !viewed {
+        o.i32("nBatches", 1);
+    }
+    if seeks && (viewed || matches!(cx.name, "find" | "getMore" | "aggregate")) && !cx.tally.open {
+        o.bool("cursorExhausted", true);
+    }
+    if given(cx.name) {
+        o.i32("numYield", 0);
+    }
+    let modifies = matches!(cx.name, "findAndModify");
+    let removes = modifies && opt_bool(cx.body, "remove", false);
+    match cx.name {
+        "insert" => o.int("ninserted", work.inserted),
+        _ if cx.name == "delete" || removes => o.int("ndeleted", work.deleted),
+        _ if cx.name == "update" || modifies => {
+            o.int("nMatched", work.matched);
+            o.int("nModified", work.modified);
+            o.i32("nUpserted", work.inserted as i32);
+        }
+        _ => {}
+    }
+    let new = matches!(cx.name, "insert" | "update") || modifies && !removes;
+    if new && work.inserted + work.modified > 0 || cx.run.writes.stored > Some(0) {
+        o.int("keysInserted", work.index_keys[0]);
+    }
+    if new && work.modified > 0 || work.deleted > 0 {
+        o.int("keysDeleted", work.index_keys[1]);
+    }
+    if seeks && given(cx.name) && !matches!(cx.name, "mapReduce") {
+        o.int("nreturned", cx.tally.nret);
+    }
+}
+/// The hashes that stand for the shape of the query and for its plans. `command`: as the entry shows it.
+fn put_hashes(cx: &Cx, command: &[u8], o: &mut Vec<u8>) {
+    // getMore goes by the command that opened its cursor
+    let origin = cx.record.cursor.1.as_deref();
+    let body = origin.unwrap_or(cx.body);
+    let name = if origin.is_some() { iter(body).next().map_or("", |e| std::str::from_utf8(e.key).unwrap_or("")) } else { cx.name };
+    let filter = match name {
+        "find" => opt_doc(body, "filter"),
+        "aggregate" => get(body, b"pipeline").and_then(|p| p.items().next()).and_then(|s| get(s.v, b"$match")).filter(|m| m.t == DOC).map_or(EMPTY, |m| m.v),
+        "update" | "delete" => opt_doc(command, "q"),
+        _ => opt_doc(body, "query"),
+    };
+    let sort = get(body, b"sort").filter(|e| e.t == DOC).and_then(|e| crate::language::expr::parse_sort(&e).ok()).unwrap_or_default();
+    let coll = iter(body).next().and_then(|e| e.as_str().map(str::to_string)).and_then(|n| cx.srv.db.coll(&format!("{}.{n}", cx.db)).ok().flatten());
+    if let Ok(m) = query::parse_filter(filter) {
+        let (shape, key) = crate::commands::explain::hashes(&m, &sort, None, coll.as_deref());
+        o.str("planCacheShapeHash", &shape);
+        o.str("queryHash", &shape);
+        o.str("planCacheKey", &key);
+    }
+}
+fn put_client(cx: &Cx, o: &mut Vec<u8>) {
+    let (who, users) = (&cx.sess.who, &cx.sess.users);
+    o.str("client", who.addr.rsplit_once(':').map_or("", |x| x.0));
+    if !who.app().is_empty() {
+        o.str("appName", who.app());
+    }
+    put_users(o, "allUsers", users);
+    o.str("user", &users.first().map_or(String::new(), |u| format!("{}@{}", u.0, u.1)));
 }

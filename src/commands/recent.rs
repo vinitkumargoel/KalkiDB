@@ -9,7 +9,7 @@ use crate::base::waits;
 use crate::commands::status::{self, BYTES_IN, OPS, TIME};
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicI64, Ordering::*};
 use std::time::{Duration, Instant};
 
 // ---- the counters ----
@@ -33,7 +33,7 @@ pub fn values(srv: &Server) -> Values {
         n(BYTES_IN),
         n(BYTES_IN + 1),
         cpu,
-        srv.conns.load(Relaxed) as f64,
+        srv.clients.now() as f64,
         sys::own_kb() as f64,
     ]);
     v
@@ -43,9 +43,9 @@ pub fn now(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let srv = cx.srv;
     o.raw(BIN, b"v", &binary(values(srv).iter().flat_map(|x| x.to_le_bytes())));
     o.i64("up", srv.db.started.elapsed().as_millis() as i64);
-    o.i64("most", srv.max_conns);
-    o.i64("made", srv.conns_made.load(Relaxed));
-    o.i64("refused", srv.refused.load(Relaxed));
+    o.i64("most", srv.clients.most);
+    o.i64("made", srv.clients.came());
+    o.i64("refused", srv.clients.refused());
     o.i64("file", sys::file_kb());
     o.i32("cores", std::thread::available_parallelism().map_or(1, |n| n.get()) as i32);
     Ok(())
@@ -63,7 +63,10 @@ const STEPS: [(u64, usize); 2] = [(5, 720), (60, 1440)];
 struct Past {
     last: (Instant, Values),
     kept: [VecDeque<[f32; N]>; 2],
+    /// How many short steps there were.
+    steps: u64,
 }
+/// Only the server with a dashboard keeps these, and a process has one of those at most.
 static PAST: Mutex<Option<Past>> = Mutex::new(None);
 /// See embed::renew.
 #[cfg(feature = "embed")]
@@ -78,7 +81,7 @@ pub fn start(srv: &Server) {
         return;
     }
     let kept = STEPS.map(|s| VecDeque::with_capacity(s.1));
-    *p = Some(Past { last: (Instant::now(), values(srv)), kept });
+    *p = Some(Past { last: (Instant::now(), values(srv)), kept, steps: 0 });
 }
 /// Called every second or so: notes the counters when it is time.
 pub fn tick(srv: &Server) {
@@ -100,7 +103,8 @@ pub fn tick(srv: &Server) {
     };
     add(&mut p.kept[0], STEPS[0].1, point);
     // every twelfth point ends a minute
-    if COUNT.fetch_add(1, Relaxed) % 12 == 11 {
+    p.steps += 1;
+    if p.steps % 12 == 0 {
         let mut mean = [0.0; N];
         let short = &p.kept[0];
         short.iter().skip(short.len() - 12.min(short.len())).for_each(|x| (0..N).for_each(|i| mean[i] += x[i] / 12.0));
@@ -116,7 +120,6 @@ pub fn lately(secs: u64) -> Option<(u64, Values)> {
     all.iter().rev().take(n).for_each(|x| (0..N).for_each(|i| mean[i] += x[i] as f64 / n as f64));
     (n > 0).then_some((n as u64 * STEPS[0].0, mean))
 }
-static COUNT: AtomicU64 = AtomicU64::new(0);
 /// The points of an hour, or of a day with {day: true}: 32-bit fractions, N for each point, the newest last.
 pub fn past(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let i = opt_bool(cx.body, "day", false) as usize;
@@ -129,7 +132,7 @@ pub fn past(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 
 // ---- slow operations ----
 
-/// Microseconds from which on an operation is slow. -1: nobody wants to know.
+/// Microseconds from which on an operation is slow. -1: nobody wants to know. It holds for all databases of the process, as in MongoDB.
 static LIMIT: AtomicI64 = AtomicI64::new(-1);
 const KEPT: usize = 200;
 static SLOW: Mutex<VecDeque<Box<[u8]>>> = Mutex::new(VecDeque::new());
@@ -175,7 +178,7 @@ pub fn slow_since(about: i64, start: Option<Instant>, before: Duration) -> Optio
 /// Keeps a slow operation that has just ended.
 pub fn keep(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
     // members ask each other for news with commands that wait for it
-    if cx.name.starts_with('_') || cx.name.starts_with("replSet") || matches!(cx.name, "hello" | "isMaster" | "ismaster" | "shutdown") {
+    if cx.name.starts_with('_') || cx.name.starts_with("replSet") || matches!(cx.name, "hello" | "isMaster" | "shutdown") {
         return;
     }
     // updates and deletes bring a list of statements, of which the first has to do
