@@ -1,5 +1,7 @@
 # Writes at each durability level: KalkiDB and MongoDB
 
+> **Fixed after these measurements:** one client's confirmed inserts are faster. [Before and after](after-the-fixes.md)
+
 29 December 2026. Medians, with the slowest and fastest round in brackets. 3 rounds, or 8 for the three `j: true` rows with 1 document and 1 or 8 clients (updates: 1 client).
 
 - **KalkiDB is ahead** at every level, except in the rows below: 1.46 to 7.8 times MongoDB's rate.

@@ -1,26 +1,26 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 172" width="900" height="172" role="img" aria-label="Reads by id per second: KalkiDB 223,300, MongoDB 37,000, DocumentDB 13,600; Inserts per second: KalkiDB 199,900, MongoDB 32,500, DocumentDB 13,700; Own memory, 1M documents: KalkiDB 13 MB, MongoDB 702 MB, DocumentDB 182 MB" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 172" width="900" height="172" role="img" aria-label="Reads by id per second: KalkiDB 238,700, MongoDB 37,000, DocumentDB 13,600; Inserts per second: KalkiDB 202,100, MongoDB 32,500, DocumentDB 13,700; Own memory, 1M documents: KalkiDB 12 MB, MongoDB 702 MB, DocumentDB 182 MB" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13">
 <text x="86" y="79" text-anchor="end" fill="#191919" font-weight="600">KalkiDB</text>
 <text x="86" y="113" text-anchor="end" fill="#191919">MongoDB</text>
 <text x="86" y="147" text-anchor="end" fill="#191919">DocumentDB</text>
 <text x="96" y="22" font-size="14" font-weight="600" fill="#191919">Reads by id per second</text><text x="96" y="41" font-size="12" fill="#666666">higher is better</text>
 <path fill="#257de0" d="M96 65h161.0a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-161.0z"/>
-<text x="268.0" y="79" fill="#191919" font-weight="600">223,300</text>
-<path fill="#b8b8b8" d="M96 99h23.3a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-23.3z"/>
-<text x="130.3" y="113" fill="#191919">37,000</text>
-<path fill="#b8b8b8" d="M96 133h6.0a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-6.0z"/>
-<text x="113.0" y="147" fill="#191919">13,600</text>
+<text x="268.0" y="79" fill="#191919" font-weight="600">238,700</text>
+<path fill="#b8b8b8" d="M96 99h21.6a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-21.6z"/>
+<text x="128.6" y="113" fill="#191919">37,000</text>
+<path fill="#b8b8b8" d="M96 133h5.4a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-5.4z"/>
+<text x="112.4" y="147" fill="#191919">13,600</text>
 <path stroke="#d9d9d9" d="M95.5 57V159"/>
 <text x="364" y="22" font-size="14" font-weight="600" fill="#191919">Inserts per second</text><text x="364" y="41" font-size="12" fill="#666666">higher is better</text>
 <path fill="#257de0" d="M364 65h161.0a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-161.0z"/>
-<text x="536.0" y="79" fill="#191919" font-weight="600">199,900</text>
-<path fill="#b8b8b8" d="M364 99h22.8a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-22.8z"/>
-<text x="397.8" y="113" fill="#191919">32,500</text>
-<path fill="#b8b8b8" d="M364 133h7.3a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-7.3z"/>
-<text x="382.3" y="147" fill="#191919">13,700</text>
+<text x="536.0" y="79" fill="#191919" font-weight="600">202,100</text>
+<path fill="#b8b8b8" d="M364 99h22.5a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-22.5z"/>
+<text x="397.5" y="113" fill="#191919">32,500</text>
+<path fill="#b8b8b8" d="M364 133h7.2a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-7.2z"/>
+<text x="382.2" y="147" fill="#191919">13,700</text>
 <path stroke="#d9d9d9" d="M363.5 57V159"/>
 <text x="632" y="22" font-size="14" font-weight="600" fill="#191919">Own memory, 1M documents</text><text x="632" y="41" font-size="12" fill="#666666">lower is better</text>
-<path fill="#257de0" d="M632 65h1.5a1.5 1.5 0 0 1 1.5 1.5v14.9a1.5 1.5 0 0 1 -1.5 1.5h-1.5z"/>
-<text x="642.1" y="79" fill="#191919" font-weight="600">13 MB</text>
+<path fill="#257de0" d="M632 65h1.4a1.4 1.4 0 0 1 1.4 1.4v15.2a1.4 1.4 0 0 1 -1.4 1.4h-1.4z"/>
+<text x="641.8" y="79" fill="#191919" font-weight="600">12 MB</text>
 <path fill="#b8b8b8" d="M632 99h161.0a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-161.0z"/>
 <text x="804.0" y="113" fill="#191919">702 MB</text>
 <path fill="#b8b8b8" d="M632 133h38.8a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-38.8z"/>

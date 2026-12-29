@@ -5,7 +5,7 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 
 | Screen | What it shows and does |
 | --- | --- |
-| Overview | operations, response times, memory and connections, live or for the last hour or day |
+| Overview | operations, response times, memory and connections, live or for the last hour or day; a warning when the backup falls behind |
 | Collections | documents to find, add, change and delete; pipelines; indexes; sizes. Deleting a collection needs its name typed |
 | Slow queries | the last 200 operations over 100 ms, or another limit, with how to make them faster and [what they waited for](slow.md) |
 | Connections | which programs are connected, and what runs now, with a way to stop it |
@@ -13,7 +13,7 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 | Agents | AI agents: what each may see and change, its key, its limits, what waits for your approval, and [what it did and changed](mcp.md) |
 | API keys | programs that [use the database over HTTP](http.md): what each may do, its limits, and when it was last used |
 | Replication | the members of a replica set and how far behind they are |
-| Server | settings, disk, certificate, the log, and the commands for a backup |
+| Server | settings, disk, certificate, the log, whether [the backup](backups.md) gets everything, and the commands for one |
 
 ## Signing in
 

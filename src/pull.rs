@@ -27,14 +27,14 @@ const FAR: i64 = if cfg!(feature = "tiny-segments") { 0 } else { 1 };
 /// Behind records on their way: kind (and whether more of its group follow), collection, record id, sizes of document and trailer.
 const HEAD: usize = 20;
 
-fn put_rec(o: &mut Vec<u8>, r: &Rec) {
+pub fn put_rec(o: &mut Vec<u8>, r: &Rec) {
     for n in [r.kind | (r.part as u32) << 8, r.coll, r.rid, r.data.len() as u32, r.tail.len() as u32] {
         o.extend_from_slice(&n.to_le_bytes());
     }
     o.extend_from_slice(r.data);
     o.extend_from_slice(r.tail);
 }
-fn get_recs(mut b: &[u8]) -> Res<Vec<Rec<'_>>> {
+pub fn get_recs(mut b: &[u8]) -> Res<Vec<Rec<'_>>> {
     let mut v = vec![];
     while !b.is_empty() {
         let cut = || Err { code: 1, msg: "records from another member are damaged".into(), extra: vec![] };

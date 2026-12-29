@@ -94,7 +94,7 @@ What a 4-core machine with 16 GB does when far more is asked of it than it can d
 
 ## Features
 
-- **The dashboard** shows one server. It has no alerts, no restore button and no view across a cluster, and forgets its history when the server
+- **The dashboard** shows one server. It sends no alerts, no restore button and no view across a cluster, and forgets its history when the server
   restarts. [dashboard.md](dashboard.md) says what it keeps.
 - **HTTP** has no change streams, and can't be used with sharded clusters. [http.md](http.md#not-yet) has the rest.
 - **AI agents** need a key in a header (no OAuth yet), and can't use sharded clusters. [mcp.md](mcp.md) has the rest.

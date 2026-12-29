@@ -6,6 +6,7 @@ Times are for a million documents (1 GB, two more indexes) on 4 cores.
 
 | | How | Time |
 | --- | --- | --- |
+| **All the time, on another disk or machine, or in S3** | [`--backupTo`](backups.md#saving-all-the-time), and back with `kalkidb restore --from` to any moment of the last days | by itself, 2 s and the time to copy |
 | **One server or a set, with the tools** | `mongodump --oplog --gzip --archive=file`, and back with `mongorestore --gzip --archive=file --oplogReplay` | 5 s, 13 s |
 | **While it is in use, all at one moment** | [`createBackup`](backups.md). Start a server on a copy of it | milliseconds, 1 s and the time to copy |
 
@@ -17,7 +18,7 @@ Times are for a million documents (1 GB, two more indexes) on 4 cores.
 
 ## Undoing a mistake
 
-Something was dropped, deleted or overwritten, and there is a backup from before. `kalkidb restore` brings the data back as it was just before the
+Something was dropped, deleted or overwritten, and the server runs with `--backupTo` or there is a backup from before. `kalkidb restore` brings the data back as it was just before the
 mistake: [the steps](backups.md#undoing-a-mistake). It needs `--replSet`.
 
 A member with `secondaryDelaySecs` and priority 0 still has what the others dropped a moment ago, without any of this.
@@ -34,6 +35,10 @@ damage does not spread. When it finds some, the log or the answer of `validate` 
 **With neither,** [`--repairTo`](repair.md) saves what can still be read to a new folder and says what was lost. It does not change the damaged one.
 
 **The files were deleted, but the server still runs:** do not stop it. It goes on answering reads and refuses writes with code 39, unless it is a member of a larger set: then it ends, and copies the data from the others at its next start. `mongodump` still gets everything out.
+
+## The whole machine or set is lost
+
+With `--backupTo`, [restore on a new machine](backups.md#the-machine-is-lost): all but the last seconds comes back. Without it, start a server on the last copy you have.
 
 ## Lost members
 
