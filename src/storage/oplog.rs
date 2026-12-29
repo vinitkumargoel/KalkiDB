@@ -175,7 +175,7 @@ pub fn describe(c: &Coll, old: Option<&[u8]>, new: Option<&[u8]>, images: bool) 
 }
 /// describe() for a few fields of a large document, without a look at the rest of it. False: something else is to be said, too.
 pub fn describe_few(c: &Coll, old: &[u8], u: &Update) -> bool {
-    if NOW.with_borrow(|n| n.replacement || n.hidden || n.marks & MODIFY != 0) || c.images() || crate::sharding::shard::on() {
+    if NOW.with_borrow(|n| n.replacement || n.hidden || n.sharded.is_some() || n.marks & MODIFY != 0) || c.images() {
         return false;
     }
     let touched = u.touched();
