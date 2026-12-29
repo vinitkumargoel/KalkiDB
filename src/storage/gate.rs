@@ -42,8 +42,7 @@ pub fn counter() -> Arc<AtomicU64> {
     n
 }
 /// Runs a command that is not in the pool as a network thread does. It must not wait here either: the program that is to
-/// open the gate may wait for this thread, and so may a transaction that begins.
-#[cfg(feature = "embed")]
+/// open the gate may wait for this thread, and so may a transaction that begins. The thread that compresses files does the same.
 pub fn swift<T>(busy: &AtomicU64, f: impl FnOnce() -> T) -> T {
     busy.fetch_add(1, SeqCst);
     let r = free(f);

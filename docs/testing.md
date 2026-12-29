@@ -47,6 +47,7 @@ What queries answer: against MongoDB, against a simple model, or the same query 
 | `tests/answers/filterorder.py` | filters whose conditions stand in any order must find what the conditions find one by one |
 | `tests/answers/pipeorder.py` | random pipelines must answer the same when their stages may not change places |
 | `tests/answers/joins.py` | the same as `tests/answers/lookup.py`, and inner pipelines that find the same for every document, in views, transactions and snapshots, and always with the newest writes. `tests/answers/joinstate.py` changes everything that such a pipeline reads between the batches |
+| `tests/answers/joinrepeat.py` | a `$lookup` keeps what it finds for values that many documents ask for, and reads by `_id` without a plan: random ones must give what the usual way does while the other collection is written to, dropped, renamed, a view, capped or has a collation, each batch of a cursor must show the newest state, and no report may show a document older than when it began |
 | `tests/answers/lookup.py` | random joins must find with their temporary table what going through the collection finds, also beside writes |
 | `tests/answers/joinpage.py` | "the newest orders with their customers": a `$sort` and `$limit` behind joins must give the same rows, in the same order and with the same errors, whether or not they go first |
 | `tests/answers/spill.py` | sorts too large for memory must answer what Python's sort does, groups too large for it what they answer without the disk, and leave nothing on disk |
