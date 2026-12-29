@@ -45,5 +45,5 @@ On 29 December 2026, under Wine 9.0:
 | Killed 59 times while six clients wrote | none of 164,212 confirmed writes was lost |
 | Unit tests | 208 of 209 pass. The last one asks how many names a deleted file has, where Wine gives another answer |
 
-**Not tried:** a real Windows, a power cut, a replica set, a sharded cluster, TLS, data larger than memory, a bad disk, and how fast it is.
+**Not tried:** a real Windows, [the shell](shell.md), a power cut, a replica set, a sharded cluster, TLS, data larger than memory, a bad disk, and how fast it is.
 The comparison with MongoDB in [testing.md](testing.md) only ran on Linux.

@@ -38,10 +38,10 @@ cargo build --release
 The Docker image and the downloads hold a [tuned build](docs/docker.md#what-is-in-it-and-why), about a tenth faster for writes: `tools/tuned.sh` makes the same one.
 
 It now listens on `localhost:27017`, like MongoDB. If MongoDB is already running there, add `--port 27018` and use that port below.
-Connect with the tools you have:
+Open its [shell](docs/shell.md), or connect with the tools you have, such as `mongosh`:
 
 ```bash
-mongosh mongodb://localhost:27017
+kalkidb shell      # ./target/release/kalkidb shell after a build
 ```
 
 ```js
@@ -95,7 +95,7 @@ mongodump --uri mongodb://localhost:27017 --db shop --archive |
 | Open the dashboard elsewhere, or not at all | `--dashboard 0.0.0.0:28017`, together with `--auth`, or `--dashboard off` |
 | Let AI agents use the data, with approval for changes, and look at slow queries | `--mcp 29017`, together with `--auth`, then [make a key](docs/mcp.md) in the dashboard |
 | Let Cloudflare Workers and other programs use the data over HTTP | `--http 30017`, together with `--auth`, then [make a key](docs/http.md) in the dashboard |
-| Use transactions and change streams | `--replSet rs0`, then run `rs.initiate()` once in `mongosh` |
+| Use transactions and change streams | `--replSet rs0`, then run `rs.initiate()` once in `kalkidb shell` |
 | Encrypt connections | `--tlsMode requireTLS --tlsCertificateKeyFile <file> --tlsCAFile <file>`, and `--tlsAllowConnectionsWithoutCertificates` if clients have none |
 
 `kalkidb --help` lists them all.
@@ -143,7 +143,7 @@ SQLite also runs on phones, Windows and Macs, and has two decades of use behind 
 | **Transactions and change streams** | both, on a replica set (one member is enough) | |
 | **Replica sets** | elections, failover, rollback, read and write concerns | a set can't include MongoDB servers |
 | **Security** | users, roles, passwords, certificates, TLS | no FIPS mode |
-| **Tools** | `mongosh`, `mongodump`, `mongorestore`, `mongoexport`, `mongoimport`, GridFS | |
+| **Tools** | a [shell](docs/shell.md) of its own, `mongosh`, `mongodump`, `mongorestore`, `mongoexport`, `mongoimport`, GridFS | |
 | **Sharding** | shards, config servers, routers, chunk moves, resharding, zones | new, so try it on a copy first; a cluster can't include MongoDB servers |
 
 Of the 561 features we test, 538 give MongoDB's answer in every case and 23 differ in part. None is missing.
@@ -167,7 +167,9 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 - [Docker](docs/docker.md): running the image, updates, backups, and making a new version
 - [Without Docker](installer/README.md): installing the download as a service, ARM, Alpine and WSL
 - [The dashboard](docs/dashboard.md): signing in, opening it to other machines, what it costs
-- [AI agents](docs/mcp.md): Claude Code, Codex and Cursor, what they may see, and changes that wait for your approval
+- [The shell](docs/shell.md): a prompt for the commands of `mongosh`, and scripts in JavaScript
+- [From the command line](docs/cli.md): every operation as one command with JSON in and out, for AI agents and scripts
+- [AI agents over MCP](docs/mcp.md): Claude Code, Codex and Cursor, what they may see, and changes that wait for your approval
 - [Over HTTP](docs/http.md): Cloudflare Workers, a domain through a Cloudflare Tunnel, and keys for programs
 - [Why was it slow?](docs/slow.md): slow operations, what they waited for, and the server's own work
 - [Compatibility](docs/compatibility.md): what works, feature by feature

@@ -67,6 +67,14 @@ impl Peer {
         }
         lost(last.unwrap_or(std::io::Error::other("no address for that name")))
     }
+    /// The connection of a program to a server, which has nothing to do with the members of a set.
+    pub fn over(sock: TcpStream, tls: Option<(std::sync::Arc<rustls::ClientConfig>, &str)>) -> Res<Peer> {
+        let line = match tls {
+            Some((c, host)) => Line::Tls(Box::new(crate::tls::line(c, host, sock).or_else(|e| err(UNREACHABLE, e))?)),
+            None => Line::Plain(sock),
+        };
+        Ok(Peer { line, more: false })
+    }
     /// Sends a command and waits for its answer. After an error other than the command's own, the connection is of no more use.
     pub fn call(&mut self, body: &[u8], most: Duration) -> Res<Vec<u8>> {
         self.call_while(body, most, &|| true)

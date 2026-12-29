@@ -1,7 +1,7 @@
 # Why was it slow?
 
 KalkiDB keeps the last 200 operations that took 100 ms or longer, and says what each had to wait for. The
-[dashboard](dashboard.md) shows all of this under "Slow queries". From `mongosh`:
+[dashboard](dashboard.md) shows all of this under "Slow queries". From `kalkidb shell` or `mongosh`:
 
 ```js
 db.adminCommand({ serverStatus: 1, slowOperations: 1 }).slowOperations   // the newest first
