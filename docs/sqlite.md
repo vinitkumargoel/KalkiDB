@@ -5,13 +5,13 @@ documents. KalkiDB is also a server, for data that several programs share. [How 
 
 | Your situation | Better fit |
 | --- | --- |
-| An app on a phone, Windows or a Mac, or a very small device | **SQLite**: 1 MB, any system. KalkiDB needs Linux and 13 MB. |
-| A program that starts often, looks something up and ends | **SQLite**: opens a million documents in 2 ms, KalkiDB in 389 ms |
-| Least memory | **SQLite**: 2.5 MB with a million documents, KalkiDB 11 MB |
+| An app on a phone, Windows or a Mac, or a very small device | **SQLite**: 1 MB, any system. KalkiDB needs Linux and 14 MB. |
+| A program that starts often, looks something up and ends | **SQLite**: opens a million documents in 2 ms, KalkiDB in 211 ms |
+| Least memory | **SQLite**: 2.5 MB with a million documents, KalkiDB 12 MB |
 | Tables that refer to each other, reports in SQL | **SQLite** |
 | Data that has to be safe in production today | **SQLite**: used everywhere for two decades. KalkiDB is a beta. |
-| Mostly reads by id from Python or Node.js | **SQLite**: 1.7 to 3.2 times faster there. From C with one thread the two are about equal. |
-| Many writes, or several threads that write | **KalkiDB**: 4 to 7 times as fast from C, 1.5 to 2.5 times from Python and Node.js. One thread that waits for the disk on each write: SQLite is slightly faster |
+| Mostly reads by id from Python or Node.js | **SQLite**: 2 to 3.5 times faster there. From C with one thread the two are about equal. |
+| Many writes, or several threads that write | **KalkiDB**: 4 to 6 times as fast from C, 1.4 to 2.5 times from Python and Node.js. One thread that waits for the disk on each write: SQLite is 1.8 times as fast |
 | Documents of varying shape, or code that uses a MongoDB driver | **KalkiDB** |
 | Several programs or machines that share the data | **KalkiDB** as a server |
 | Users with rights, a standby that takes over | **KalkiDB** as a server |
@@ -19,36 +19,39 @@ documents. KalkiDB is also a server, for data that several programs share. [How 
 ## Speed inside a program
 
 Three rounds on 26 December 2026 on one 4-core Linux machine (Xeon at 2.1 GHz) with 1 million documents of about 290 bytes, called from C; medians per second.
-KalkiDB is at commit [`d0a6768`](https://github.com/vinitkumargoel/kalkidb/commit/d0a6768a39c9e8a72192f69d4fb7fddb9493ab50).
+KalkiDB's figures are for commit [`21a66c9`](https://github.com/vinitkumargoel/kalkidb/commit/21a66c9fc08d4d220f8f19954437dfbd611e5a12), brought to that machine on 29 December: the library as it was on
+the 26th and the new one took turns for five rounds on another, faster machine, and each figure is the published one times new / old. So they are estimates, as in [benchmarks.md](benchmarks.md#how-kalkidbs-figures-were-brought-up-to-date).
 
 "SQLite" is a table with a column for each field and whole numbers as ids, which suits it best. "JSON" has the 12 random bytes that KalkiDB had
 as ids, and keeps each document in SQLite's binary JSON.
 
 | One thread | SQLite | SQLite, JSON | KalkiDB | against SQLite |
 | --- | ---: | ---: | ---: | ---: |
-| Read by id | 412,500 | 244,100 | 388,000 | 0.9x |
-| Indexed query, 20 results | 68,400 | 57,200 | 102,500 | 1.5x |
-| Group about 1,000 documents | 969 | 739 | 4,140 | 4.3x |
-| Full scan of 1M documents | 19 | 8.9 | 30 | 1.6x |
-| Insert | 66,000 | 26,200 | 282,900 | 4.3x |
-| Insert confirmed on disk | 12,900 | 8,870 | 10,700 | 0.8x |
-| Update | 39,300 | 36,300 | 197,500 | 5.0x |
-| Mixed reads and updates | 68,500 | 60,100 | 226,300 | 3.3x |
+| Read by id | 412,500 | 244,100 | 386,600 | 0.9x |
+| Indexed query, 20 results | 68,400 | 57,200 | 90,300 | 1.3x |
+| Group about 1,000 documents | 969 | 739 | 13,000 | 13x |
+| Full scan of 1M documents | 19 | 8.9 | 3,260 | 172x |
+| Insert | 66,000 | 26,200 | 282,400 | 4.3x |
+| Insert confirmed on disk | 12,900 | 8,870 | 7,260 | 0.6x |
+| Update | 39,300 | 36,300 | 187,700 | 4.8x |
+| Mixed reads and updates | 68,500 | 60,100 | 197,500 | 2.9x |
 
 | Four threads | SQLite | SQLite, JSON | KalkiDB | against SQLite |
 | --- | ---: | ---: | ---: | ---: |
-| Read by id | 812,900 | 720,300 | 1,136,000 | 1.4x |
-| Indexed query, 20 results | 282,600 | 228,500 | 359,800 | 1.3x |
-| Group about 1,000 documents | 4,320 | 2,930 | 16,900 | 3.9x |
-| Full scan of 1M documents | 80 | 35 | 114 | 1.4x |
-| Insert | 50,000 | 18,600 | 303,600 | 6.1x |
-| Insert confirmed on disk | 11,700 | 8,770 | 14,300 | 1.2x |
-| Update | 25,600 | 22,700 | 171,900 | 6.7x |
-| Mixed reads and updates | 31,500 | 28,300 | 219,400 | 7.0x |
-| Bulk load, documents | 756,800 | 40,500 | 883,100 | 1.2x |
+| Read by id | 812,900 | 720,300 | 1,200,000 | 1.5x |
+| Indexed query, 20 results | 282,600 | 228,500 | 241,000 | 0.9x |
+| Group about 1,000 documents | 4,320 | 2,930 | 47,600 | 11x |
+| Full scan of 1M documents | 80 | 35 | 14,200 | 178x |
+| Insert | 50,000 | 18,600 | 284,900 | 5.7x |
+| Insert confirmed on disk | 11,700 | 8,770 | 10,300 | 0.9x |
+| Update | 25,600 | 22,700 | 150,200 | 5.9x |
+| Mixed reads and updates | 31,500 | 28,300 | 227,600 | 7.2x |
+| Bulk load, documents | 756,800 | 40,500 | 675,500 | 0.9x |
 
 SQLite writes one transaction at a time, so more threads make its writes slower. It loaded with one thread for the same reason, and KalkiDB with four.
-With the option for transactions, KalkiDB's writes are 14 to 23% slower, except those confirmed on disk, and reads by id 11 to 16% (one round).
+KalkiDB answers the full scan and the groups from [columns](columns.md) that it keeps in memory. The first scan of a field reads the documents, at 29 a second with one thread.
+Alone and into an empty directory, the bulk load is only 4% slower than on the 26th, which would make it 1.1x.
+With the option for transactions, KalkiDB's writes were 14 to 23% slower, except those confirmed on disk, and reads by id 11 to 16% (one round on the 26th).
 
 ### From other languages
 
@@ -56,30 +59,30 @@ One thread and 50,000 documents. Both sides make a document or row of 10 values 
 
 | Per second | Python: sqlite3 | KalkiDB | Node.js: better-sqlite3 | KalkiDB | Rust: rusqlite | KalkiDB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Read by id | 216,400 | 124,600 | 399,600 | 124,400 | 483,700 | 244,400 |
-| Indexed query, 20 results | 23,900 | 26,000 | 43,000 | 18,100 | 47,000 | 41,900 |
-| Insert | 38,600 | 92,800 | 41,500 | 104,600 | 39,300 | 190,600 |
-| Update | 48,700 | 75,000 | 52,700 | 112,000 | 51,400 | 166,300 |
+| Read by id | 216,400 | 110,800 | 399,600 | 115,500 | 483,700 | 226,100 |
+| Indexed query, 20 results | 23,900 | 24,400 | 43,000 | 16,800 | 47,000 | 39,200 |
+| Insert | 38,600 | 85,500 | 41,500 | 101,800 | 39,300 | 181,900 |
+| Update | 48,700 | 68,700 | 52,700 | 110,100 | 51,400 | 154,500 |
 
 Here most of the time of a read goes into turning BSON into objects of the language, which KalkiDB leaves to MongoDB's own packages.
 
 ### As a server
 
-A request to the server takes about 26 microseconds to go there and back, so one client at a time gets 35,400 reads and 31,100 inserts a second.
-With 64 connections it is 224,500 reads and 196,600 inserts, and 77,000 inserts confirmed on disk: the server puts the writes of many clients on disk together.
+A request to the server takes about 26 microseconds to go there and back, so one client at a time gets 36,000 reads and 31,800 inserts a second.
+With 64 connections it is 223,300 reads and 199,900 inserts, and 73,600 inserts confirmed on disk: the server puts the writes of many clients on disk together.
 
 ### Footprint
 
 | | SQLite | SQLite, JSON | KalkiDB |
 | --- | ---: | ---: | ---: |
-| Own memory, 1M documents loaded | 2.5 MB | 2.6 MB | 11 MB |
-| Most own memory in a round | 6.8 MB | 6.8 MB | 29 MB |
-| Disk, 1M documents loaded | 165 MB | 289 MB | 304 MB |
-| From opening to the first answer, 1M documents | 2 ms | 2 ms | 389 ms |
-| Library | 1.1 MB | | 13 MB |
+| Own memory, 1M documents loaded | 2.5 MB | 2.6 MB | 12 MB |
+| Most own memory in a round | 6.8 MB | 6.8 MB | 40 MB |
+| Disk, 1M documents loaded | 165 MB | 289 MB | 312 MB |
+| From opening to the first answer, 1M documents | 2 ms | 2 ms | 211 ms |
+| Library | 1.1 MB | | 14 MB |
 
-KalkiDB keeps its indexes in memory and reads all data whenever it opens, so its memory and its time to open grow with the data. (It rebuilt the
-indexes at each opening when this was measured. Now it saves them, so opening again is faster than this.)
+KalkiDB keeps its indexes in memory and reads all data whenever it opens, so its memory and its time to open grow with the data. It saves its indexes, so
+opening takes about the same time with one more index.
 By the end of a round it held several times as many documents, because it inserted more in the same time.
 
 ## Features
@@ -114,8 +117,8 @@ By the end of a round it held several times as many documents, because it insert
   `synchronous = normal` and KalkiDB's default. There a power cut costs KalkiDB up to the last 100 ms, and SQLite whatever came after
   its last checkpoint. Neither loses anything when only the program crashes.
 - SQLite's files were mapped into memory (`mmap_size`), which made its reads about a quarter faster. The rest are its defaults.
-- The other languages: `tests/bench/languages/`, medians of 3 rounds, with Python 3.13, Node.js 22, better-sqlite3 12 and rusqlite 0.37. Later
-  changes to the packages aren't in the table.
-- The server's figures are those of [benchmarks.md](benchmarks.md), measured on the same machine an hour before.
+- The other languages: `tests/bench/languages/`, medians of 3 rounds, with Python 3.13, Node.js 22, better-sqlite3 12 and rusqlite 0.37. KalkiDB's figures
+  were brought up to date with five rounds.
+- The server's figures are those of [benchmarks.md](benchmarks.md).
 
 The first lines of `tests/bench/sqlite.c`, `load.c` and `run.py` say how to repeat it.

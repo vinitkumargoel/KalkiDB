@@ -2,7 +2,7 @@
 
 A query without a fitting index has to look at every document: to count those of one city, to add up a month's sales, to find the ten
 highest prices. KalkiDB keeps the fields that such queries ask for side by side in memory, one column for each field. A query then reads a few megabytes
-of numbers instead of all documents. With a million documents that takes about 1 to 18 ms, where MongoDB needs 280 to 830 ms
+of numbers instead of all documents. With a million documents that takes about 1 to 22 ms, where MongoDB needs 280 to 830 ms
 ([benchmarks](benchmarks.md)).
 
 There is nothing to set up. Columns are made when they pay off, follow every write, and never change an answer.

@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Draws the charts at the top of the README from the medians in docs/benchmarks.md. Change the numbers in both places.
+"""Draws the charts at the top of the README from docs/benchmarks.json, which has the numbers of docs/benchmarks.md.
 usage: python3 tools/readme_chart.py     writes docs/images/benchmark-light.svg and benchmark-dark.svg"""
-import os
+import json, os
 
 NAMES = ("KalkiDB", "MongoDB", "DocumentDB")
-PANELS = [("Reads by id per second", "higher is better", (224_500, 37_000, 13_600), "{:,}"),
-          ("Inserts per second", "higher is better", (196_600, 32_500, 13_700), "{:,}"),
-          ("Own memory, 1M documents", "lower is better", (10, 702, 182), "{} MB")]
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../docs/benchmarks.json")) as f:
+    ROWS = {r["id"]: r for s in json.load(f)["sections"] for r in s["rows"]}
+def values(row): return tuple(ROWS[row]["values"][n.lower()] for n in NAMES)
+PANELS = [("Reads by id per second", "higher is better", values("server.read-by-id-64-connections"), "{:,}"),
+          ("Inserts per second", "higher is better", values("server.insert"), "{:,}"),
+          ("Own memory, 1M documents", "lower is better", values("footprint.own-memory-1m-documents-loaded"), "{} MB")]
 THEMES = {"light": dict(ink="#191919", soft="#666666", ours="#257de0", other="#b8b8b8", line="#d9d9d9"),
           "dark": dict(ink="#efefef", soft="#9c9c9c", ours="#338ced", other="#5c5c5c", line="#3a3a3a")}
 WIDTH, HEIGHT, LEFT, PANEL, STEP, BAR, LONGEST = 900, 172, 96, 268, 34, 18, 165

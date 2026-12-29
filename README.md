@@ -9,9 +9,9 @@
 
 KalkiDB is one program, written in Rust, that speaks the MongoDB 9.0 protocol. Point your application at it and keep your code.
 
-- **Fast:** about 6 times MongoDB's speed for reads, inserts and updates under load. Without a fitting index, counts and searches over a whole
-  collection are 120 to 311 times as fast, and groups and totals 18 to 74 times ([measurements](docs/benchmarks.md#queries-about-a-whole-collection)).
-- **Light:** 10 MB of its own memory with a million documents loaded, where MongoDB uses 702 MB.
+- **Fast:** about 6 times MongoDB's speed for reads and inserts under load, and 4 times for updates. Without a fitting index, counts and searches over a whole
+  collection are 134 to 312 times as fast, and groups and totals 18 to 61 times ([measurements](docs/benchmarks.md#queries-about-a-whole-collection)).
+- **Light:** 13 MB of its own memory with a million documents loaded, where MongoDB uses 702 MB.
 - **Compatible:** MongoDB's drivers, `mongosh`, `mongodump` and `mongorestore` work with it, and
   14,369 of 14,423 test cases give the same answer as a real MongoDB.
 
@@ -99,7 +99,7 @@ mongodump --uri mongodb://localhost:27017 --db shop --archive |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/benchmark-dark.svg">
-  <img alt="Reads by id per second: KalkiDB 224,500, MongoDB 37,000, DocumentDB 13,600. Inserts per second: 196,600, 32,500 and 13,700. Own memory with 1 million documents: 10, 702 and 182 MB." src="docs/images/benchmark-light.svg">
+  <img alt="Reads by id per second: KalkiDB 223,300, MongoDB 37,000, DocumentDB 13,600. Inserts per second: 199,900, 32,500 and 13,700. Own memory with 1 million documents: 13, 702 and 182 MB." src="docs/images/benchmark-light.svg">
 </picture>
 
 MongoDB 9.0.9 and the open source DocumentDB 1.3.0, each with 2 cores of the same machine, 1 million documents and 64 connections.
@@ -109,7 +109,8 @@ MongoDB 9.0.9 and the open source DocumentDB 1.3.0, each with 2 cores of the sam
 - **Own memory leaves out the file cache.** KalkiDB lets the operating system cache the data files. That counts as the
   program's memory in some tools, but the system takes it back when another program needs it.
 
-Measured on 26 December 2026 with commit [`d0a6768`](https://github.com/vinitkumargoel/kalkidb/commit/d0a6768a39c9e8a72192f69d4fb7fddb9493ab50). [All results and how they were measured](docs/benchmarks.md)
+MongoDB and DocumentDB were measured on 26 December 2026. KalkiDB's figures are for the tuned build of commit [`21a66c9`](https://github.com/vinitkumargoel/kalkidb/commit/21a66c9fc08d4d220f8f19954437dfbd611e5a12), brought to the same machine by calculation from
+measurements on 29 December. [All results and how they were measured](docs/benchmarks.md)
 
 ### Or SQLite?
 
@@ -118,11 +119,11 @@ As a library, KalkiDB does the same job as SQLite. On one machine with 1 million
 | Compared with SQLite 3.54.1 | KalkiDB is |
 | --- | --- |
 | Inserts and updates, one thread | **4 to 5 times as fast** |
-| Inserts and updates, four threads | **6 to 7 times as fast** |
-| Reads by id | 0.9 times as fast with one thread, 1.4 times with four |
-| Reads by id from Python or Node.js | 30 to 60% as fast |
-| Own memory | 11 MB, where SQLite uses 2.5 MB |
-| Opening the data | 389 ms, where SQLite takes 2 ms |
+| Inserts and updates, four threads | **6 times as fast** |
+| Reads by id | 0.9 times as fast with one thread, 1.5 times with four |
+| Reads by id from Python or Node.js | 30 to 50% as fast |
+| Own memory | 12 MB, where SQLite uses 2.5 MB |
+| Opening the data | 211 ms, where SQLite takes 2 ms |
 
 SQLite also runs on phones, Windows and Macs, and has two decades of use behind it. [The full comparison](docs/sqlite.md)
 
