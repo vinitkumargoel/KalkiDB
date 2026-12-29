@@ -9,7 +9,6 @@ use crate::commands::cmd::instance::Server;
 use crate::commands::session::W;
 use crate::commands::table::{QUIET, WRITES};
 use crate::replication::member::Owed;
-use crate::sharding::mesh;
 use crate::storage::{oplog, txn};
 use crate::types::bson::*;
 use std::sync::atomic::Ordering::*;
@@ -171,7 +170,7 @@ pub(super) fn finish(turn: &Turn, cx: &mut Cx, mut owes: Option<Box<Owed>>, o: &
         put_times(cx.srv, o);
     }
     if turn.part == Part::Router {
-        mesh::put_times(o);
+        cx.srv.cluster().clock().put_times(o);
     }
     if turn.gone {
         cx.reply.lsn = 0; // it cannot have written anything, and the reply says so

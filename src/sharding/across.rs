@@ -1,8 +1,8 @@
 //! Transactions as a router sees them. It opens one on each shard with the first statement that goes there, and in the end has
 //! them all committed, or none.
-use crate::commands::table;
 use crate::types::bson::*;
 use crate::commands::cmd::Cx;
+use crate::commands::table;
 use crate::base::err::*;
 use crate::base::hash::hex;
 use crate::sharding::mesh::{self, Mesh};
@@ -40,12 +40,18 @@ pub struct Txn {
     /// The cluster time when it began here.
     began: u64,
     used: Instant,
+    /// Has it taken a document from one shard and given it to another?
+    homed: bool,
 }
 #[derive(Default)]
 pub struct Txns(Mutex<HashMap<Key, Arc<Mutex<Txn>>>>);
 impl Txns {
     pub fn expire(&self) {
         self.0.lock().unwrap().retain(|_, t| Arc::strong_count(t) > 1 || t.lock().unwrap().used.elapsed() < IDLE);
+    }
+    /// Has this session's transaction given a document to another shard?
+    pub fn homed(&self, session: &Key) -> bool {
+        self.0.lock().unwrap().get(session).is_some_and(|t| t.lock().unwrap().homed)
     }
 }
 thread_local! {
@@ -68,7 +74,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
     NOW.set(None);
     let Some((key, num, true, start)) = txn::asked(cx)? else { return Ok(()) };
     let ends = cx.command.ends_txn();
-    let all = &cx.srv.mesh.as_ref().unwrap().txns.0;
+    let all = &cx.srv.cluster().txns.0;
     let there = all.lock().unwrap().get(&key).cloned();
     let was = there.as_ref().map_or(-1, |t| t.lock().unwrap().num);
     if num < was {
@@ -90,7 +96,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
         }
         let rc = opt_doc(cx.body, "readConcern");
         let whole = opt_str(rc, "level") == Some("snapshot") && get(rc, b"atClusterTime").is_none();
-        let now = mesh::now()?;
+        let now = cx.srv.cluster().time()?;
         let concern = doc(|o| {
             iter(rc).filter(|x| !(whole && x.key == b"afterClusterTime")).for_each(|x| o.el(&x));
             if whole {
@@ -98,7 +104,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
                 o.raw(TS, b"atClusterTime", &now.to_le_bytes());
             }
         });
-        let t = Arc::new(Mutex::new(Txn { num, state: State::Open, shards: vec![], concern, began: now, used: Instant::now() }));
+        let t = Arc::new(Mutex::new(Txn { num, state: State::Open, shards: vec![], concern, began: now, used: Instant::now(), homed: false }));
         all.lock().unwrap().insert(key, t.clone());
         NOW.set(Some(t));
         return txn::fits(cx);
@@ -153,9 +159,9 @@ fn abort(cx: &Cx, shards: &[String], num: i64) {
     let b = doc(|o| {
         o.i32("abortTransaction", 1);
         put_session(cx, o, num);
-        router::put_common(o, "admin");
+        cx.srv.cluster().put_common(o, "admin");
     });
-    let m = cx.srv.mesh.as_ref().unwrap();
+    let m = cx.srv.cluster();
     let to: Vec<(&str, Vec<u8>)> = shards.iter().map(|s| (&s[..], b.clone())).collect();
     crate::base::work::aside(Duration::from_secs(5), || router::send_all(m, &to, false));
 }
@@ -203,6 +209,12 @@ pub fn undo(shard: &str, code: i32) {
 /// Is this a statement of a transaction that has something open on a shard already?
 pub fn begun() -> bool {
     now().is_some_and(|t| !t.lock().unwrap().shards.is_empty())
+}
+/// The running statement has given a document to another shard.
+pub fn note_homed() {
+    if let Some(t) = now() {
+        t.lock().unwrap().homed = true;
+    }
 }
 /// Where to ask later what became of it: empty when it has only read.
 pub fn put_token(o: &mut Vec<u8>) {
@@ -262,7 +274,7 @@ fn commit(cx: &Cx, m: &Mesh, num: i64, readers: &[String], writers: &[String], o
                 o.el(&e);
             }
         }
-        router::put_common(o, "admin");
+        cx.srv.cluster().put_common(o, "admin");
     });
     // those that only read can fail without harm
     let to: Vec<(&str, Vec<u8>)> = readers.iter().map(|s| (&s[..], b.clone())).collect();
@@ -289,7 +301,7 @@ fn ask(cx: &Cx, m: &Mesh, at: &str, num: i64, shards: &[String]) -> Res<()> {
         o.raw(ARRAY, b"shards", &V::array(shards.iter().map(|s| V::str(s))).b);
         mesh::put_left(o);
         put_majority(o);
-        router::put_common(o, "admin");
+        cx.srv.cluster().put_common(o, "admin");
     });
     m.set(at)?.ask(&b, crate::base::work::left().unwrap_or(LONG).min(Duration::from_secs(60))).map(|_| ())
 }

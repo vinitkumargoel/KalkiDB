@@ -152,7 +152,7 @@ impl Temp {
             o.raw(ARRAY, b"documents", &all.b);
             put_concern(o);
         })
-        .and_then(crate::sharding::shard::no_write_error)
+        .and_then(mesh::no_write_error)
     }
     /// Lets it take the place of the other one.
     pub fn done(mut self, coll: &str) -> Res<()> {
@@ -179,9 +179,9 @@ pub fn write(db: &str, coll: &str, insert: bool, all: Vec<V>) -> Res<(i64, Optio
         put_concern(o);
     })?;
     if let Some(e) = get(&d, b"writeErrors").and_then(|a| a.items().next()) {
-        return Ok((opt_int(&d, "n", 0), Some(crate::sharding::shard::stmt_error(&e))));
+        return Ok((opt_int(&d, "n", 0), Some(mesh::stmt_error(&e))));
     }
-    crate::sharding::shard::no_write_error(d.clone())?;
+    mesh::no_write_error(d.clone())?;
     Ok((opt_int(&d, "n", 0), None))
 }
 /// Every document of a collection whose field has one of these values.

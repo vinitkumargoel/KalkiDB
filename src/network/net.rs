@@ -1486,7 +1486,7 @@ pub fn serve(srv: Arc<Server>, listeners: Vec<TcpListener>, threads: usize, pars
                 std::thread::Builder::new().name("balancer".into()).spawn(move || crate::sharding::balance::run(&s)).expect("no thread");
                 crate::sharding::cluster::run(&srv)
             }
-            _ => crate::sharding::router::chores(),
+            _ => crate::sharding::router::chores(&srv),
         })?;
     }
     {
