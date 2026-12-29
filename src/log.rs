@@ -81,7 +81,7 @@ const FORMAT: u8 = 2;
 /// the data again.
 const FEATURES: u32 = PACKED;
 /// The window grows and shrinks by this much.
-const CHUNK: u64 = SEG / 128;
+const CHUNK: u64 = if SEG / 128 > sys::PAGE as u64 { SEG / 128 } else { sys::PAGE as u64 };
 /// Disk space new documents do not get, so that deleting and cleaning up still work on a full disk.
 const SPARE: u64 = 2 * SEG;
 /// A network thread waits so long at most for another one that hands writes to the files.
@@ -1365,8 +1365,8 @@ impl Log {
     /// Whoever reads the file finds zeros there either way. This is only for a slow disk, and for flushes so small that the zeros last for some.
     fn zeros(&self, t: &Tail, upto: u64) -> Option<(u64, u64)> {
         let new = upto.saturating_sub(self.synced());
-        // (btrfs writes everything to a new place)
-        if sys::DIRECT || self.took.load(Relaxed) < SPINS || new == 0 || new > FILL / 8 || self.uncounted.is_some() || self.stop.load(Relaxed) || fail::over() || t.filled > t.pushed + new + 4096 {
+        // (btrfs and APFS write everything to a new place)
+        if sys::DIRECT || !sys::IN_PLACE || self.took.load(Relaxed) < SPINS || new == 0 || new > FILL / 8 || self.uncounted.is_some() || self.stop.load(Relaxed) || fail::over() || t.filled > t.pushed + new + 4096 {
             return None;
         }
         // no byte of a block that has records
