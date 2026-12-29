@@ -6,6 +6,7 @@ mod review;
 mod trail;
 
 pub use review::manage;
+#[cfg(not(feature = "embed"))]
 pub use trail::keep_days;
 
 use super::tools::{Call, guard, index_name, quoted_data, short, words};
