@@ -3,7 +3,7 @@ use crate::types::show;
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::language::expr::{self, Ctx, Ex};
-use crate::pipeline::optimize::meet;
+use crate::language::query::meet;
 use crate::language::query::{self, M};
 use crate::base::work;
 use std::collections::HashMap;

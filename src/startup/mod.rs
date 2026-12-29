@@ -13,7 +13,7 @@ use crate::base::report::say;
 use crate::commands::{cmd::Server, diary, params, recent, state};
 use crate::doors::{self, agents, dashboard, http, web_server};
 use crate::network::{net, tls::Tls, unread};
-use crate::pipeline::out;
+use crate::pipeline::stages::out;
 use crate::replication::{self, repl::Repl};
 use crate::sharding::{cluster, mesh, router, shard};
 use crate::storage::{cols, log, store, store::Db};

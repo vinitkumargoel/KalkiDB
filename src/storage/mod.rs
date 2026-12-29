@@ -1,3 +1,4 @@
+pub mod admit;
 pub mod btree;
 pub mod cols;
 pub mod gate;

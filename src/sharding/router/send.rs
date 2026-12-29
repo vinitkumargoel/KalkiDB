@@ -173,9 +173,9 @@ fn start_at(c: Choice, shard: &str, body: &[u8], seqs: &[(&str, &[u8])]) -> Res<
 pub fn shard_key(ns: &str) -> Res<Option<Vec<u8>>> {
     Ok(route(mesh::srv().unwrap().cluster(), ns)?.sharded().map(|t| t.key.doc.clone()))
 }
-/// The collation of a sharded collection. None: it is not sharded.
-pub fn rule_of(ns: &str) -> Res<Option<collation::Rule>> {
-    Ok(route(mesh::srv().unwrap().cluster(), ns)?.sharded().map(|t| t.rule))
+/// The shard key and the collation of a sharded collection. None: it is not sharded.
+pub fn sharded(ns: &str) -> Res<Option<(Vec<u8>, collation::Rule)>> {
+    Ok(route(mesh::srv().unwrap().cluster(), ns)?.sharded().map(|t| (t.key.doc.clone(), t.rule)))
 }
 /// Runs a command at one of the shards that have a collection, for what need not be exact.
 pub fn at_first(ns: &str, body: &[u8]) -> Res<Vec<u8>> {

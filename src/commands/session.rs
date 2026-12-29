@@ -328,12 +328,12 @@ pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
         return err(INVALID_OPTIONS, format!("Command {name} does not support {{ readConcern: {} }} :: caused by :: {what}", shown()));
     }
     if level != "local"
-        && let Some(s) = crate::pipeline::stage::local_only(cx.body).filter(|_| name == "aggregate")
+        && let Some(s) = crate::pipeline::parse::local_only(cx.body).filter(|_| name == "aggregate")
     {
         return err(INVALID_OPTIONS, format!("Command {name} does not support {{ readConcern: {} }} :: caused by :: Aggregation stage {s} cannot run with a readConcern other than 'local'. Current readConcern: {level}", shown()));
     }
     if level == "linearizable"
-        && let Some(s) = crate::pipeline::stage::stores(cx.body).filter(|_| name == "aggregate")
+        && let Some(s) = crate::pipeline::parse::stores(cx.body).filter(|_| name == "aggregate")
     {
         return err(INVALID_OPTIONS, format!("Command {name} does not support {{ readConcern: {} }} :: caused by :: {s} cannot be used with a 'linearizable' read concern level", shown()));
     }

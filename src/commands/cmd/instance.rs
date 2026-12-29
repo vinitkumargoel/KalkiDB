@@ -5,11 +5,12 @@ use crate::base::lock::Mutex;
 use crate::commands::{params, state};
 use crate::commands::cmd::cursors::Cur;
 use crate::commands::status::{Counters, Stats};
-use crate::engine::exec;
+use crate::engine::exec::{self, Run};
 use crate::network::news::Book;
 use crate::network::tls::Tls;
+use crate::pipeline::env::Env;
 use crate::replication::repl::Repl;
-use crate::sharding::mesh::Mesh;
+use crate::sharding::{afar, mesh::Mesh};
 use crate::storage::store::Db;
 use crate::types::bson::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -73,6 +74,10 @@ pub struct Server {
     pub mesh: Option<Mesh>,
 }
 impl Server {
+    /// Where a pipeline runs.
+    pub fn env<'a>(&'a self, run: &'a mut Run, db: &'a str) -> Env<'a> {
+        Env::new(self, &self.db, afar::elsewhere(), run, db)
+    }
     /// This server's name and port, as replies give them.
     pub fn host(&self) -> String {
         format!("{}:{}", crate::base::sys::host_name(), self.port)

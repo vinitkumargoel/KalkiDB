@@ -1,10 +1,7 @@
 //! Functions over a window whose start moves: values are taken in at one end and out at the other.
-use crate::language::acc::{AccDef, Op};
-use crate::types::bson::*;
-use crate::types::dec::Dec;
+use crate::language::{acc::{AccDef, Op}, expr::{add, multiply, subtract}};
+use crate::types::{bson::*, dec::Dec, sum::{Moving, Sum}};
 use crate::base::err::*;
-use crate::language::expr::{add, multiply, subtract};
-use crate::types::sum::{Moving, Sum};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
 

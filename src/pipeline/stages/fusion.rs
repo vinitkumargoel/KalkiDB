@@ -1,15 +1,10 @@
 //! $score, which gives each document a score, and $rankFusion and $scoreFusion, which merge the results of several pipelines
 //! into one order. The scores are not part of the documents: see meta.rs.
-use crate::types::show;
-use crate::pipeline::agg::{Agg, Env, Need, Sink, Stage, Step, docs};
-use crate::types::bson::*;
-use crate::base::err::*;
+use crate::types::{bson::*, show};
+use crate::pipeline::{agg::Agg, docs::docs, elsewhere::{self, Given}, env::Env, parse::{self, At, In, plain_name}, stage::{self, Need, Sink, Stage, Step}};
+use crate::base::{err::*, work::{self, Mem}};
 use crate::engine::exec::sort_key;
-use crate::language::ops::{self, Call};
-use crate::language::expr::{self, Ctx, Ex, SortSpec};
-use crate::language::meta;
-use crate::pipeline::stage::{self, At, In, choice, fields, plain_name};
-use crate::base::work::{self, Mem};
+use crate::language::{args::{choice, fields}, expr::{self, Ctx, Ex, SortSpec}, meta, ops::{self, Call}};
 use std::collections::{HashMap, HashSet};
 
 /// How scores are brought into one range before they are weighed.
@@ -100,7 +95,7 @@ pub fn score(e: &El) -> Res<Stage> {
     let detail = get(e.v, b"scoreDetails").is_some_and(|x| x.truthy()).then(|| text(&of));
     let of = expr::parse(&of)?;
     meta::set_known(meta::SCORE | if detail.is_some() { meta::DETAILS } else { 0 });
-    Ok(Stage::Step(Box::new(Score { of, scale, weight, detail, held: vec![], raw: vec![] })))
+    Ok(Stage::of(Score { of, scale, weight, detail, held: vec![], raw: vec![] }))
 }
 impl Score {
     fn known(&self, raw: f64, scaled: f64) -> Vec<u8> {
@@ -152,7 +147,7 @@ struct Input {
     pipe: Vec<Stage>,
     /// What the documents are ranked by; those alike share a rank.
     sort: Option<SortSpec>,
-    far: crate::pipeline::agg::Far,
+    far: Option<Box<Given>>,
 }
 #[derive(Clone)]
 struct Fusion {
@@ -183,7 +178,7 @@ struct Found {
 
 pub fn parse(name: &str, e: &El, at: &At) -> Res<Stage> {
     if e.t != DOC {
-        return err(PARSE, format!("{name} must take a nested object but found: {}", stage::shown_field(e)));
+        return err(PARSE, format!("{name} must take a nested object but found: {}", crate::language::args::shown_field(e)));
     }
     let rank = name == "$rankFusion";
     let sub = |d: &[u8], k: &str| get(d, k.as_bytes()).filter(|x| x.t == DOC).map_or(EMPTY.to_vec(), |x| x.v.to_vec());
@@ -215,18 +210,18 @@ pub fn parse(name: &str, e: &El, at: &At) -> Res<Stage> {
     let detail = get(e.v, b"scoreDetails").is_some_and(|x| x.truthy());
     meta::set_known(meta::SCORE | if detail { meta::DETAILS } else { 0 });
     let custom = custom.map(|e| text(&e.el()));
-    Ok(Stage::Step(Box::new(Fusion { rank, coll: at.coll.unwrap_or("").into(), inputs, scale, combine, custom, detail, fed: Some(vec![]) })))
+    Ok(Stage::of(Fusion { rank, coll: at.coll.unwrap_or("").into(), inputs, scale, combine, custom, detail, fed: Some(vec![]) }))
 }
 fn inputs(name: &str, d: &[u8], at: &At) -> Res<Vec<Input>> {
     let mut all = vec![];
     for p in iter(d) {
         let own = key_text(&p)?;
         plain_name(name, own)?;
-        crate::pipeline::stage::short(&p, 7749501)?;
+        parse::short(&p, 7749501)?;
         let mut pipe = pipeline(&p, at).map_err(|e| if e.code == TYPE { e.inside("Error parsing $rankFusion/$scoreFusion.input.pipelines") } else { e })?;
         let sort = pipe.iter().rev().find_map(|s| if let Stage::Sort(s) = s { Some(s.clone()) } else { None });
         crate::pipeline::optimize::optimize(&mut pipe);
-        all.push(Input { name: own.into(), weight: 1.0, pipe, sort, far: crate::pipeline::agg::far(Some(p)) });
+        all.push(Input { name: own.into(), weight: 1.0, pipe, sort, far: stage::far(Some(p)) });
     }
     if all.is_empty() {
         return bad("A hybrid scoring stage should be run with at least one pipeline.");
@@ -250,7 +245,7 @@ fn pipeline(p: &El, at: &At) -> Res<Vec<Stage>> {
             _ => {}
         }
     }
-    meta::knowing(0, || stage::parse_in(p, at, In::Fusion))
+    meta::knowing(0, || parse::parse_in(p, at, In::Fusion))
 }
 fn key_text<'a>(e: &El<'a>) -> Res<&'a str> {
     crate::types::bson::key_str(e.key)
@@ -388,8 +383,8 @@ impl Fusion {
         let mut a = match self.fed.take() {
             Some(d) => Agg::over(d, p.pipe.clone()),
             None if p.far.is_some() => {
-                let (list, vars, _) = &**p.far.as_ref().unwrap();
-                crate::sharding::router::other(env.dbname, &self.coll, list.clone(), vars, if self.rank { 0 } else { meta::SCORE | meta::DETAILS | meta::TEXT })?
+                let far = p.far.as_ref().unwrap();
+                elsewhere::open(env, &self.coll, far.pipe.clone(), &far.vars, if self.rank { 0 } else { meta::SCORE | meta::DETAILS | meta::TEXT })?
             }
             None if env.db.any(&format!("{}.{}", env.dbname, self.coll))?.is_some_and(|c| c.series) => return err(10557301, "$rankFusion and $scoreFusion are unsupported on timeseries collections"),
             None => Agg::open(env, Some(&self.coll), p.pipe.clone(), None, &mut |_, _| Ok(vec![]))?,
@@ -488,8 +483,8 @@ impl Step for Fusion {
     }
     fn bind(&mut self, vars: &[(String, V<'static>)]) {
         for i in &mut self.inputs {
-            crate::pipeline::agg::bind(&mut i.pipe, vars);
-            i.far.iter_mut().for_each(|f| f.1.extend(vars.iter().cloned()));
+            stage::bind(&mut i.pipe, vars);
+            i.far.iter_mut().for_each(|f| f.vars.extend(vars.iter().cloned()));
         }
         // the pipelines' own names hide others
         let left: Vec<_> = vars.iter().filter(|v| !self.inputs.iter().any(|i| i.name == v.0)).cloned().collect();
@@ -505,7 +500,7 @@ impl Step for Fusion {
         true
     }
     fn needs(&self, at: &At, out: &mut Vec<Need>) {
-        self.inputs.iter().for_each(|i| stage::rights(&i.pipe, &At { coll: Some(&self.coll), ..*at }, out));
+        self.inputs.iter().for_each(|i| parse::rights(&i.pipe, &At { coll: Some(&self.coll), ..*at }, out));
     }
     fn each(&mut self, doc: &[u8], mem: &mut Mem, _: &mut Sink, _: &mut Option<Env>) -> Res<bool> {
         mem.grow(doc.len() as isize)?;

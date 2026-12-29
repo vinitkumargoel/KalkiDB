@@ -4,8 +4,9 @@ use crate::commands::cmd::{self, Cx, Kind};
 use crate::commands::table::Handler;
 use crate::engine::exec;
 use crate::language::query::M;
-use crate::pipeline::agg::{self, Env, Stage};
-use crate::pipeline::stage::{self, At};
+use crate::pipeline::docs;
+use crate::pipeline::parse::{self, At};
+use crate::pipeline::stage::{self, Stage};
 use crate::sharding::route::Route;
 use crate::types::bson::*;
 use crate::types::collation;
@@ -197,9 +198,9 @@ impl<'a> R<'a, '_> {
         let at = At { db: self.cx.db, coll: self.cx.arg.as_str() };
         // it does not take on the collation of its collection
         collation::set(cmd::collation(self.cx.name, b)?.flatten());
-        let mut stages = stage::parse(p, &at)?;
+        let mut stages = parse::parse(p, &at)?;
         let vars = self.cx.vars(b)?;
-        agg::bind(&mut stages, &vars);
+        stage::bind(&mut stages, &vars);
         if let Some(l) = opt_str(opt_doc(b, "readConcern"), "level").filter(|l| *l != "majority") {
             return err(
                 INVALID_OPTIONS,
@@ -232,7 +233,7 @@ impl<'a> R<'a, '_> {
         let ns = self.cx.ns()?;
         // what is wrong with it is said here, of the names of the stages first
         let vars = self.cx.vars(b);
-        let read = stage::parse(&p, &At { db: self.cx.db, coll: Some(coll) });
+        let read = parse::parse(&p, &At { db: self.cx.db, coll: Some(coll) });
         let vars = if matches!(&read, Err(e) if matches!(e.code, 40323 | 40324)) { vec![] } else { vars? };
         let mut stages = read?;
         collation::set(cmd::collation(self.cx.name, b)?.flatten());
@@ -266,7 +267,7 @@ impl<'a> R<'a, '_> {
         if let Some(Stage::Step(s)) = stages.last_mut()
             && s.stores()
         {
-            s.open(&mut Env::new(self.cx.srv, &mut self.cx.run, self.cx.db))?;
+            s.open(&mut self.cx.srv.env(&mut self.cx.run, self.cx.db))?;
         }
         let a = far(self.cx.srv, self.cx.db, coll, list, &rest, &vars, 0)?;
         cmd::open_cursor(self.cx, Kind::Agg(Box::new(a)), ns, batch, false, false, o)
@@ -283,8 +284,8 @@ fn all_of(cx: &mut Cx, coll: &str, p: Vec<Vec<u8>>, body: &[u8]) -> Res<Vec<Vec<
     });
     let mut a = far(cx.srv, cx.db, coll, p, &rest, &[], 0)?;
     let mut o = vec![];
-    a.all(&mut Env::new(cx.srv, &mut cx.run, cx.db), &mut o)?;
+    a.all(&mut cx.srv.env(&mut cx.run, cx.db), &mut o)?;
     let mut v = vec![];
-    agg::each_doc(&o, |_, d| v.push(d.to_vec()));
+    docs::each_doc(&o, |_, d| v.push(d.to_vec()));
     Ok(v)
 }
