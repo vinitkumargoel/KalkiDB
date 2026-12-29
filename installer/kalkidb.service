@@ -1,0 +1,27 @@
+# Made by KalkiDB's install.sh, which puts a new one here with each update. Settings go into /etc/kalkidb/kalkidb.conf;
+# to change this file's own lines, use `systemctl edit kalkidb`, which updates leave alone.
+[Unit]
+Description=KalkiDB
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=kalkidb
+Group=kalkidb
+Environment=KALKIDB_DATA=/var/lib/kalkidb
+EnvironmentFile=-/etc/kalkidb/kalkidb.conf
+ExecStart=/usr/local/bin/kalkidb --dbpath ${KALKIDB_DATA} $KALKIDB_OPTIONS
+Restart=on-failure
+RestartSec=2
+# a stop writes the indexes to the disk, and a start reads all data
+TimeoutStopSec=120
+TimeoutStartSec=infinity
+LimitNOFILE=64000
+TasksMax=infinity
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

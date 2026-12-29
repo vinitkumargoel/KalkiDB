@@ -240,6 +240,8 @@ struct Comp<'f> {
     lits: Vec<Lit>,
     names: Vec<Box<str>>,
     find: HashMap<Box<str>, Name>,
+    /// Where a program keeps the value of its last statement.
+    last: Option<u32>,
 }
 type R<X> = Result<X, Bad>;
 
@@ -249,13 +251,44 @@ pub fn compile(src: &str, hidden: bool) -> R<(Module, bool)> {
     let (e, f) = p.whole()?;
     let (names, find) = (std::mem::take(&mut p.names), std::mem::take(&mut p.find));
     let is_fn = matches!(&e.e, E::Func(_)) || matches!(&e.e, E::Paren(x) if matches!(x.e, E::Func(_)));
-    let mut c = Comp { src, fns: vec![], codes: vec![Code::default()], lits: vec![], names, find };
+    let mut c = Comp { src, fns: vec![], codes: vec![Code::default()], lits: vec![], names, find, last: None };
     c.open(Code::default(), Some(&f.inner));
     c.expr(&e)?;
     c.emit(Op::Ret);
     let s = c.fns.pop().unwrap();
     c.codes[0] = s.code;
     Ok((Module { src: src.into(), names: c.names, lits: c.lits, codes: c.codes, hidden }, is_fn))
+}
+/// Compiles a program whose declarations are global variables, and gives their names. What it returns is the value of the last
+/// statement that has one.
+pub fn compile_program(src: &str, hidden: bool) -> R<(Module, Vec<Box<str>>)> {
+    let mut p = Parser::of(src, hidden)?;
+    p.shell = true;
+    let f = p.program()?;
+    let (names, find) = (std::mem::take(&mut p.names), std::mem::take(&mut p.find));
+    let mut told = f.vars.clone();
+    for s in &f.body {
+        match &s.s {
+            S::Var(_, v) => v.iter().for_each(|x| bound(&x.0, &mut told)),
+            S::Func(f) => told.extend(f.name),
+            S::Class(c) => told.extend(c.name),
+            _ => {}
+        }
+    }
+    let mut c = Comp { src, fns: vec![], codes: vec![Code::default()], lits: vec![], names, find, last: None };
+    c.open(Code { strict: f.strict, ..Default::default() }, Some(&f.inner));
+    let last = c.slot()?;
+    c.last = Some(last);
+    c.hoist_global(&f.body)?;
+    for s in &f.body {
+        c.stmt(s)?;
+    }
+    c.emit(Op::Get(last));
+    c.emit(Op::Ret);
+    let s = c.fns.pop().unwrap();
+    c.codes[0] = s.code;
+    let told = told.into_iter().map(|n| c.names[n as usize].clone()).collect();
+    Ok((Module { src: src.into(), names: c.names, lits: c.lits, codes: c.codes, hidden }, told))
 }
 /// The most a message spells out of one expression. A function or a string is as long as the script makes it, and nested
 /// calls would keep a copy of it for every level.
@@ -631,6 +664,10 @@ impl<'f> Comp<'f> {
                 }
             }
         }
+        self.hoist_global(body)
+    }
+    /// The same where functions are global variables, which nobody has to declare.
+    fn hoist_global(&mut self, body: &'f [Stmt]) -> R<()> {
         for s in body {
             if let S::Func(f) = &s.s
                 && let Some(n) = f.name
@@ -1060,7 +1097,13 @@ impl<'f> Comp<'f> {
             S::Empty | S::Func(_) => {}
             S::Expr(e) => {
                 self.f().starts = e.pos;
-                self.effect(e)?
+                match self.last.filter(|_| self.fns.len() == 1) {
+                    Some(t) => {
+                        self.expr(e)?;
+                        self.emit(Op::Put(t));
+                    }
+                    None => self.effect(e)?,
+                }
             }
             S::Var(k, v) => {
                 for (p, init) in v {

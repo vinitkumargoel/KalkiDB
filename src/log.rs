@@ -65,6 +65,8 @@ pub use salvage::{Bad, Found, Salvage};
 pub const SEG: u64 = if cfg!(feature = "tiny-segments") { 1 << 20 } else { 64 << 20 };
 
 const SLOTS: usize = 8192; // 512 GB
+/// With less address space than this for them (16 GB) there is no point in starting.
+const FEWEST: usize = SLOTS / 32;
 const SHDR: u64 = 64;
 const RHDR: usize = 16;
 pub const RESTORE: &str = "Restore a backup, or save what can be read with --repairTo <new directory>";
@@ -356,6 +358,8 @@ impl<T> std::ops::DerefMut for Apart<T> {
 pub struct Log {
     dir: PathBuf,
     base: *mut u8,
+    /// There is address space for so many segments: [SLOTS], or fewer where the system gives less.
+    slots: usize,
     /// Those segments whose files are compressed.
     packs: Arc<Packs>,
     tail: Apart<Mutex<Tail>>,
@@ -426,7 +430,7 @@ impl Drop for Log {
         fail::unwatch(self.base);
         self.packs.close();
         // SAFETY: the mapping that open() made. What was read from it was borrowed from this log.
-        unsafe { sys::unmap(self.base, SEG as usize * SLOTS) };
+        unsafe { sys::unmap(self.base, SEG as usize * self.slots) };
     }
 }
 
@@ -524,16 +528,43 @@ fn write_list_to(dir: &Path, end: (u64, u64), seqs: impl Iterator<Item = u64>) -
 }
 /// Where the newest log's files are mapped, for place_of().
 static MAPPED: AtomicUsize = AtomicUsize::new(0);
+static MAPPED_SLOTS: AtomicUsize = AtomicUsize::new(0);
 /// The slot and the position in its file that an address belongs to. Fit for a signal handler: it takes no lock and no memory.
 pub fn place_of(addr: usize) -> Option<(usize, usize)> {
     let at = addr.checked_sub(Some(MAPPED.load(Relaxed)).filter(|&b| b != 0)?)?;
-    (at < SEG as usize * SLOTS).then_some((at / SEG as usize, at % SEG as usize))
+    (at < SEG as usize * MAPPED_SLOTS.load(Relaxed)).then_some((at / SEG as usize, at % SEG as usize))
+}
+
+/// Address space for `most` slots, or for half as many as often as it takes: some kernels, as the one of 64-bit Raspberry Pi OS for
+/// a Pi 3 or 4, give a process 512 GB in all.
+fn reserve(most: usize) -> io::Result<(*mut u8, usize)> {
+    let mut slots = most;
+    loop {
+        match sys::reserve(SEG as usize * slots) {
+            Ok(base) => return Ok((base, slots)),
+            Err(_) if slots / 2 >= FEWEST => slots /= 2,
+            Err(e) => return Err(io::Error::new(e.kind(), format!("the system gives this process less than {} GB of address space, which is needed to map the data files (it takes no memory). ulimit -v may limit it: {e}", (SEG as usize * slots) >> 30))),
+        }
+    }
 }
 
 impl Log {
+    /// The most bytes of data files that there is address space for.
+    pub fn most(&self) -> u64 {
+        self.slots as u64 * SEG
+    }
+    /// Is there address space for less than on other systems?
+    pub fn narrow(&self) -> bool {
+        self.slots < SLOTS
+    }
+    /// A file of a slot that lies beyond the address space.
+    fn beyond(&self, path: &Path) -> io::Error {
+        io::Error::other(format!("{} can't be opened here: this system gives the program address space for {} GB of data files only, and this data was written where there is more", path.display(), self.most() >> 30))
+    }
     /// A log without any files yet. Reserves address space only.
     fn blank(dir: PathBuf) -> io::Result<Log> {
-        let base = sys::reserve(SEG as usize * SLOTS)?;
+        let (base, slots) = reserve(SLOTS)?;
+        MAPPED_SLOTS.store(slots, Relaxed);
         MAPPED.store(base as usize, Relaxed);
         let segs = (0..SLOTS).map(|_| SegInfo::default()).collect();
         Ok(Log {
@@ -544,7 +575,8 @@ impl Log {
             around: AtomicI64::new(crate::work::machine() as i64 / 2),
             dir,
             base,
-            packs: Packs::new(base as usize),
+            slots,
+            packs: Packs::new(base as usize, slots),
             tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(sys::no_file()?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], filled: 0, sealed: vec![], dir_dirty: false, last: NEVER, since: 0, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0, old: false })),
             segs,
             newest: AtomicU64::new(0),
@@ -625,7 +657,7 @@ impl Log {
         self.dir.join(format!("{slot:05}.seg"))
     }
     fn addr(&self, off: u64) -> *mut u8 {
-        // SAFETY: offsets are below SLOTS * SEG, the size of the reservation.
+        // SAFETY: offsets are below slots * SEG, the size of the reservation.
         unsafe { self.base.add(off as usize) }
     }
     /// Lays the file over from..to of its slot. Readers there see the same bytes before and after.
@@ -1118,8 +1150,8 @@ impl Log {
     fn roll(&self, t: &mut Tail) -> io::Result<()> {
         let slot = match t.free.last() {
             Some(&s) => s as usize,
-            None if t.next_slot < SLOTS => t.next_slot,
-            None => return Err(io::Error::other("the database is full (512 GB)")),
+            None if t.next_slot < self.slots => t.next_slot,
+            None => return Err(io::Error::other(format!("the database is full ({} GB)", self.most() >> 30))),
         };
         if !self.has_list.load(Relaxed) && t.seq == 0 {
             match self.write_list(None) {

@@ -95,7 +95,18 @@ pub fn join(ask: &mut dyn FnMut(&[u8]) -> Res<Vec<u8>>) -> Res<()> {
 }
 fn join_with(k: &Key, ask: &mut dyn FnMut(&[u8]) -> Res<Vec<u8>>) -> Res<()> {
     let m = Mech::Sha256;
-    let mut send = |name: &str, msg: &str| -> Res<String> {
+    let salted = |salt: &[u8], rounds| if salt == k.cred.salt && rounds == KEY_ROUNDS { k.salted.clone() } else { m.stretch(k.text.as_bytes(), salt, rounds) };
+    prove(m, MEMBER, &salted, ask)
+}
+/// Signs in to a server as one of its users, who is of the database `db`.
+pub fn sign_in(m: Mech, user: &str, db: &str, pw: &str, ask: &mut dyn FnMut(&[u8]) -> Res<Vec<u8>>) -> Res<()> {
+    let secret = m.secret(user, pw, false)?;
+    prove(m, (user, db), &|salt, rounds| m.stretch(secret.as_bytes(), salt, rounds), ask)
+}
+/// Proves to the other side that a secret is known, and has it prove the same. `salted` stretches the secret.
+fn prove(m: Mech, (user, db): (&str, &str), salted: &dyn Fn(&[u8], u32) -> Vec<u8>, ask: &mut dyn FnMut(&[u8]) -> Res<Vec<u8>>) -> Res<()> {
+    let mut id = 1;
+    let mut send = |name: &str, msg: &str| -> Res<(String, bool)> {
         let d = ask(&crate::oplog::doc(|o| {
             o.i32(name, 1);
             if name == "saslStart" {
@@ -104,33 +115,38 @@ fn join_with(k: &Key, ask: &mut dyn FnMut(&[u8]) -> Res<Vec<u8>>) -> Res<()> {
                 o.bool("skipEmptyExchange", true);
                 o.end(x);
             } else {
-                o.i32("conversationId", 1);
+                o.i32("conversationId", id);
             }
             o.raw(BIN, b"payload", &payload(msg.as_bytes()));
-            o.str("$db", MEMBER.1);
+            o.str("$db", db);
         }))?;
-        text(&d)
+        id = opt_int(&d, "conversationId", 1) as i32;
+        Ok((text(&d)?, opt_bool(&d, "done", false)))
     };
-    let bare = format!("n={},r={}", MEMBER.0, base64(&random_bytes::<24>()));
-    let first = send("saslStart", &format!("n,,{bare}"))?;
+    let bare = format!("n={},r={}", user.replace('=', "=3D").replace(',', "=2C"), base64(&random_bytes::<24>()));
+    let (first, _) = send("saslStart", &format!("n,,{bare}"))?;
     let part = |k: &str| first.split(',').find_map(|p| p.strip_prefix(k)).unwrap_or("");
     let nonce = part("r=");
-    if !nonce.starts_with(&bare[bare.find("r=").unwrap() + 2..]) {
+    if !nonce.starts_with(&bare[bare.rfind("r=").unwrap() + 2..]) {
         return auth_failed();
     }
     let (Some(salt), Some(rounds)) = (unbase64(part("s=")), part("i=").parse().ok().filter(|n| (1..=1_000_000).contains(n))) else { return auth_failed() };
-    let salted = if salt == k.cred.salt && rounds == KEY_ROUNDS { k.salted.clone() } else { m.stretch(k.text.as_bytes(), &salt, rounds) };
+    let salted = salted(&salt, rounds);
     let client = m.hmac(&salted, b"Client Key");
     let rest = format!("c=biws,r={nonce}");
     let all = format!("{bare},{first},{rest}");
     let proof: Vec<u8> = client.iter().zip(m.hmac(&m.hash(&client), all.as_bytes())).map(|(a, b)| a ^ b).collect();
-    let last = send("saslContinue", &format!("{rest},p={}", base64(&proof)))?;
-    // the other side has to know the key as well
+    let (last, done) = send("saslContinue", &format!("{rest},p={}", base64(&proof)))?;
+    // the other side has to know the secret as well
     let want = m.hmac(&m.hmac(&salted, b"Server Key"), all.as_bytes());
     match last.strip_prefix("v=").and_then(unbase64) {
-        Some(v) if constant_time::verify_slices_are_equal(&v, &want).is_ok() => Ok(()),
-        _ => auth_failed(),
+        Some(v) if constant_time::verify_slices_are_equal(&v, &want).is_ok() => {}
+        _ => return auth_failed(),
     }
+    if !done {
+        send("saslContinue", "")?;
+    }
+    Ok(())
 }
 /// Is this the id of the members' user?
 pub fn is_member(id: &[u8; 16]) -> bool {
