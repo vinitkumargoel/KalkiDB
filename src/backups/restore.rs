@@ -137,9 +137,9 @@ pub fn command(args: impl Iterator<Item = String>) {
     let ask = match parse(args) {
         Ok(Some(a)) => a,
         Ok(None) => return println!("{HELP}"),
-        Err(m) => crate::quit(m),
+        Err(m) => crate::base::stop::quit(m),
     };
-    let done = run(&ask).unwrap_or_else(|e| crate::quit(format!("restore: {}", e.msg)));
+    let done = run(&ask).unwrap_or_else(|e| crate::base::stop::quit(format!("restore: {}", e.msg)));
     match &ask.before {
         Some(b) => println!("Restored to {}: the data as it was just before {b}.", ask.to.display()),
         None => println!("Restored to {}: the newest data in the backup.", ask.to.display()),

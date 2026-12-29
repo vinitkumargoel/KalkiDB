@@ -10,7 +10,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | Test | What it does |
 | --- | --- |
 | `tests/compare.py` | sends the same random commands to KalkiDB and MongoDB and compares the answers |
-| `cargo test` | index tree, regular expressions, password hashes, roles, JavaScript |
+| `cargo test` | index tree, regular expressions, password hashes, roles, JavaScript, and that no module uses a [higher layer](architecture.md) |
 | `tests/cases/js.py` | 887 cases of server-side JavaScript that are run on KalkiDB and MongoDB and compared |
 | `tests/crash.py` | kills the server or cuts its power (`powercut.c`), also on a disk that is slow to flush, and checks every confirmed write, and every index that a client was told of |
 | `tests/saved.py` | what a start takes from disk (`*.idx`, `start`) must say what indexes built from the documents say, also with damaged, old and swapped files, a disk that returns other bytes, and backups made under load |

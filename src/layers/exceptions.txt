@@ -1,0 +1,202 @@
+# Uses that go up, against the order of the layers (docs/architecture.md), one section for each folder.
+# This list may only get shorter: take out the lines of what you have turned around, and add none.
+
+## base
+base::compress -> types::bson
+base::crew -> network::net
+base::err -> engine::exec
+base::fail -> commands::server
+base::fail -> embedded::embed
+base::fail -> storage::log
+base::own -> commands::seen
+base::own -> commands::state
+base::own -> storage::gate
+base::pack -> types::bson
+base::runs -> storage::log
+base::waits -> commands::cmd
+base::waits -> commands::diary
+base::waits -> commands::recent
+base::waits -> commands::server
+base::waits -> embedded::embed
+base::waits -> engine::exec
+base::waits -> types::bson
+base::work -> network::net
+base::work -> storage::cols
+base::work -> storage::log
+
+## types
+types::collation -> embedded::embed
+types::collation -> language::expr
+types::collation -> storage::oplog
+types::convert_bin -> language::acc
+types::convert_bin -> language::convert
+types::convert_bin -> language::ops
+types::dec -> language::expr
+types::dec_math -> language::expr
+types::json_text -> language::convert
+types::sum -> language::expr
+types::zone -> embedded::embed
+
+## regexes
+regexes::regex -> language::string
+
+## scripts
+scripts::js -> engine::exec
+scripts::js -> language::expr
+scripts::js_types -> commands::auth
+scripts::js_types -> engine::exec
+scripts::js_types -> language::expr
+scripts::js_types -> language::update
+
+## language
+language::acc -> engine::exec
+language::acc -> pipeline::agg
+language::acc -> storage::oplog
+language::acc_parse -> pipeline::stage
+language::convert_ops -> engine::exec
+language::ejson -> commands::cmd
+language::geo -> storage::oplog
+language::js_use -> pipeline::stage
+language::meta -> engine::exec
+language::meta -> pipeline::agg
+language::meta -> pipeline::stage
+language::meta -> storage::index
+language::project -> pipeline::optimize
+language::project -> storage::oplog
+language::query -> engine::search
+language::query -> sharding::shard
+language::sets -> pipeline::agg
+language::slots -> pipeline::agg
+language::update -> engine::exec
+language::update -> pipeline::agg
+language::update -> storage::store
+
+## storage
+storage::cols -> engine::exec
+storage::cols -> engine::gather
+storage::cols -> network::net
+storage::cols -> pipeline::agg
+storage::index -> engine::plan
+storage::log -> commands::server
+storage::log -> engine::exec
+storage::mvcc -> engine::exec
+storage::oplog -> commands::admin
+storage::oplog -> pipeline::out
+storage::oplog -> sharding::shard
+storage::options -> commands::cmd
+storage::options -> commands::server
+storage::options -> commands::session
+storage::options -> engine::exec
+storage::options -> pipeline::stage
+storage::options -> replication::repl
+storage::saved -> engine::exec
+storage::store -> commands::auth
+storage::store -> commands::rights
+storage::store -> commands::server
+storage::store -> commands::status
+storage::store -> engine::exec
+storage::store -> network::net
+storage::store -> pipeline::out
+storage::store -> sharding::mesh
+storage::txn -> commands::auth
+storage::txn -> commands::cmd
+storage::txn -> commands::status
+storage::txn -> sharding::mesh
+storage::txn -> sharding::prepare
+storage::txn -> sharding::shard
+
+## engine
+engine::exec -> commands::params
+engine::exec -> commands::seen
+engine::exec -> commands::state
+engine::gather -> pipeline::agg
+engine::gather -> pipeline::groups
+engine::join -> pipeline::agg
+engine::plan -> commands::params
+engine::plan -> commands::state
+
+## pipeline
+pipeline::agg -> commands::cmd
+pipeline::agg -> commands::follow
+pipeline::agg -> sharding::router
+pipeline::agg -> sharding::shard
+pipeline::fusion -> sharding::router
+pipeline::graph -> sharding::afar
+pipeline::graph -> sharding::router
+pipeline::info -> commands::admin
+pipeline::info -> commands::cmd
+pipeline::info -> commands::server
+pipeline::info -> replication::repl
+pipeline::info -> sharding::router
+pipeline::merge -> commands::cmd
+pipeline::merge -> sharding::afar
+pipeline::merge -> sharding::router
+pipeline::out -> commands::cmd
+pipeline::out -> sharding::afar
+pipeline::stage -> commands::status
+
+## commands
+commands::admin -> backups::backup
+commands::admin -> doors::apps
+commands::admin -> network::tls
+commands::admin -> replication::member
+commands::admin -> replication::pull
+commands::admin -> replication::repl
+commands::admin -> sharding::router
+commands::analyze -> replication::repl
+commands::analyze -> sharding::afar
+commands::analyze -> sharding::cluster
+commands::analyze -> sharding::mesh
+commands::analyze -> sharding::router
+commands::bulk -> sharding::router
+commands::check -> sharding::mesh
+commands::cmd -> doors::changes
+commands::cmd -> network::net
+commands::cmd -> network::news
+commands::cmd -> network::tls
+commands::cmd -> network::unread
+commands::cmd -> replication::member
+commands::cmd -> replication::pull
+commands::cmd -> replication::repl
+commands::cmd -> sharding::across
+commands::cmd -> sharding::afar
+commands::cmd -> sharding::cluster
+commands::cmd -> sharding::mesh
+commands::cmd -> sharding::router
+commands::cmd -> sharding::shard
+commands::failpoint -> embedded::embed
+commands::follow -> sharding::flow
+commands::follow -> sharding::mesh
+commands::follow -> sharding::router
+commands::guard -> sharding::router
+commands::mapreduce -> sharding::afar
+commands::mapreduce -> sharding::router
+commands::params -> embedded::embed
+commands::params -> network::tls
+commands::recent -> embedded::embed
+commands::server -> embedded::embed
+commands::session -> sharding::cluster
+commands::session -> sharding::mesh
+commands::session -> sharding::router
+commands::status -> backups::archive
+commands::status -> embedded::embed
+
+## network
+network::net -> replication::member
+network::net -> sharding::balance
+network::net -> sharding::cluster
+network::net -> sharding::mesh
+network::net -> sharding::router
+network::net -> sharding::shard
+network::peer -> replication::config
+
+## replication
+replication::config -> sharding::mesh
+replication::member -> sharding::mesh
+replication::repl -> sharding::mesh
+replication::repl -> sharding::prepare
+
+## backups
+backups::archive -> sharding::mesh
+backups::restore -> sharding::mesh
+backups::restore -> sharding::shard

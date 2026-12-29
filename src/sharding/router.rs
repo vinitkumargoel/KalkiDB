@@ -343,7 +343,7 @@ pub fn let_go(set: &Arc<Set>, host: &str, db: &str, coll: &str, id: i64) {
 /// What a router does by itself, for as long as it runs: it ends cursors that were given up.
 pub fn chores() {
     let mut n = 0u64;
-    while !crate::stopped() {
+    while !crate::base::stop::stopped() {
         std::thread::sleep(Duration::from_millis(100));
         if let Some(m) = mesh::srv().and_then(|s| s.mesh.as_ref()) {
             m.txns.expire();

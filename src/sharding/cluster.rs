@@ -706,7 +706,7 @@ fn shard_doc(boss: &Boss, id: &str) -> Res<Vec<u8>> {
 
 /// What the primary does by itself, for as long as the server runs: it carries out decisions that a failure interrupted.
 pub fn run(srv: &Arc<Server>) {
-    while !crate::stopped() {
+    while !crate::base::stop::stopped() {
         std::thread::sleep(Duration::from_millis(300));
         if !srv.db.log.can_write() {
             continue;

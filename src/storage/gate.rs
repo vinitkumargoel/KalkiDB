@@ -75,7 +75,7 @@ pub fn wait(command: bool) -> Res<()> {
     let mut n = own().gate.count.lock().unwrap();
     let _wait = waits::wait(waits::Why::Fsync, 0, false);
     let mut r = Ok(());
-    while r.is_ok() && shut() && !crate::stopped() && !fail::failed() {
+    while r.is_ok() && shut() && !crate::base::stop::stopped() && !fail::failed() {
         drop(own().gate.opened.wait_timeout(n, STEP).unwrap());
         if command {
             r = work::look();

@@ -213,7 +213,7 @@ fn round(srv: &Arc<Server>) -> Res<bool> {
     }
     let mut did = false;
     for d in boss.rows("collections", EMPTY)? {
-        if !srv.db.log.can_write() || crate::stopped() || !open(srv)? {
+        if !srv.db.log.can_write() || crate::base::stop::stopped() || !open(srv)? {
             break;
         }
         let ns = opt_str(&d, "_id").unwrap_or("");
@@ -230,9 +230,9 @@ fn round(srv: &Arc<Server>) -> Res<bool> {
 /// For as long as the server runs.
 pub fn run(srv: &Arc<Server>) {
     let mut wait = SOON;
-    while !crate::stopped() {
+    while !crate::base::stop::stopped() {
         let until = std::time::Instant::now() + wait;
-        while std::time::Instant::now() < until && !crate::stopped() {
+        while std::time::Instant::now() < until && !crate::base::stop::stopped() {
             std::thread::sleep(Duration::from_millis(200));
         }
         wait = SOON;

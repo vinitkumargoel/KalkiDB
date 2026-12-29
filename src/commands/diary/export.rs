@@ -154,7 +154,7 @@ fn read_moment(k: &str, s: &str) -> Result<i64, String> {
     crate::types::date_text::read(s.as_bytes(), None, &crate::types::zone::Zone::Utc).map_err(|_| wrong())
 }
 pub fn command(args: impl Iterator<Item = String>) {
-    run(args).unwrap_or_else(|e| crate::quit(e))
+    run(args).unwrap_or_else(|e| crate::base::stop::quit(e))
 }
 fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let (mut dir, mut last, mut from, mut to, mut out, mut read) = (None, None, None, None, None, None);

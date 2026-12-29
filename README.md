@@ -188,6 +188,7 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 - [After a disaster](docs/recovery.md): damaged files, lost members, lost passwords and a wrong clock
 - [Images and websites](docs/images-and-websites.md): keeping files, or a whole site, in the database
 - [Limits](docs/limits.md): what differs from MongoDB
+- [How the source is laid out](docs/architecture.md): the layers and the rules for changing them
 - [Testing](docs/testing.md): how we try to break it, and how to run the tests
 - How it works inside: [transactions and replication](docs/replication.md), [sharding](docs/sharding.md)
 

@@ -160,7 +160,7 @@ impl Take {
         s.done || s.failed.is_some()
     }
     fn stopped(&self) -> Res<()> {
-        if self.st.lock().unwrap().stop || crate::stopped() { err(INTERRUPTED, "the move was called off") } else { Ok(()) }
+        if self.st.lock().unwrap().stop || crate::base::stop::stopped() { err(INTERRUPTED, "the move was called off") } else { Ok(()) }
     }
     fn split(&self) -> (&str, &str) {
         self.ns.split_once('.').unwrap_or((&self.ns, ""))

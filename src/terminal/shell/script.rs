@@ -356,7 +356,7 @@ impl Engine {
             js.global_call("__start", &[db, Num(n as f64)])
         });
         if let Err(e) = r {
-            crate::quit(format!("shell: {e}"));
+            crate::base::stop::quit(format!("shell: {e}"));
         }
         e
     }

@@ -38,32 +38,32 @@ pub fn command(mut args: impl Iterator<Item = String>) {
     let (mut from, mut keys, mut before) = (vec![], vec![], None);
     while let Some(a) = args.next() {
         let (k, v) = a.split_once('=').map_or((&a[..], None), |(k, v)| (k, Some(v.to_string())));
-        let mut val = || v.clone().or_else(|| args.next()).unwrap_or_else(|| crate::quit(format!("backup: {k} needs a value")));
+        let mut val = || v.clone().or_else(|| args.next()).unwrap_or_else(|| crate::base::stop::quit(format!("backup: {k} needs a value")));
         match k {
             "--from" => from.push(val()),
-            "--before" if what == "common" => before = Some(crate::backups::restore::cluster_moment(&val()).unwrap_or_else(|e| crate::quit(e))),
+            "--before" if what == "common" => before = Some(crate::backups::restore::cluster_moment(&val()).unwrap_or_else(|e| crate::base::stop::quit(e))),
             "--backupKey" => {
                 let file = val();
-                keys.push((Key::read(&file).unwrap_or_else(|e| crate::quit(e)), file));
+                keys.push((Key::read(&file).unwrap_or_else(|e| crate::base::stop::quit(e)), file));
             }
             "--help" | "-h" => return println!("{HELP}"),
-            _ => crate::quit(format!("backup: unknown option {k}\n\n{HELP}")),
+            _ => crate::base::stop::quit(format!("backup: unknown option {k}\n\n{HELP}")),
         }
     }
     if from.is_empty() {
-        crate::quit(format!("backup: --from is missing\n\n{HELP}"));
+        crate::base::stop::quit(format!("backup: --from is missing\n\n{HELP}"));
     }
     if what != "common" && (from.len() > 1 || keys.len() > 1) || keys.len() > 1 && keys.len() != from.len() {
-        crate::quit(format!("backup: {}", if what == "common" { "give one --backupKey for all, or one for each --from in the same order" } else { "give one place at a time" }));
+        crate::base::stop::quit(format!("backup: {}", if what == "common" { "give one --backupKey for all, or one for each --from in the same order" } else { "give one place at a time" }));
     }
     let open = |i: usize| match Archive::open(&from[i], keys.get(i).or(keys.first()).map(|k| k.0.clone())) {
         Ok(Some(a)) => Arc::new(a),
-        Ok(None) => crate::quit(format!("{} holds no backup", from[i])),
-        Err(e) => crate::quit(e),
+        Ok(None) => crate::base::stop::quit(format!("{} holds no backup", from[i])),
+        Err(e) => crate::base::stop::quit(e),
     };
     if what == "common" {
         let all = (0..from.len()).map(|i| Of { at: from[i].clone(), key: keys.get(i).or(keys.first()).map(|k| k.1.clone()), archive: open(i) }).collect();
-        return common(all, before).unwrap_or_else(|e| crate::quit(e));
+        return common(all, before).unwrap_or_else(|e| crate::base::stop::quit(e));
     }
     let (a, from) = (open(0), &from[0]);
     let r = match &what[..] {
@@ -73,9 +73,9 @@ pub fn command(mut args: impl Iterator<Item = String>) {
                 std::process::exit(2)
             }
         }),
-        _ => crate::quit(format!("backup: {what} is none of list, verify and common\n\n{HELP}")),
+        _ => crate::base::stop::quit(format!("backup: {what} is none of list, verify and common\n\n{HELP}")),
     };
-    r.unwrap_or_else(|e| crate::quit(format!("{from}: {e}")));
+    r.unwrap_or_else(|e| crate::base::stop::quit(format!("{from}: {e}")));
 }
 /// The stretches of time in which any moment can be brought back: from the end of a full backup to where the changes after it end.
 fn spans(fulls: &[Full], parts: &[Part]) -> Vec<(Stamp, Stamp)> {

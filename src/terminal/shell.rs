@@ -5,7 +5,6 @@ mod script;
 mod show;
 
 use crate::terminal::client::{Client, Options, USAGE as CONNECTION};
-use crate::base::fail;
 use edit::{Editor, Typed};
 use script::{Engine, Form, Out};
 use std::io::{IsTerminal, Write};
@@ -72,7 +71,7 @@ pub fn command(args: impl Iterator<Item = String>) {
             edit::restore();
             std::process::exit(101)
         }
-        Err(e) => crate::quit(e),
+        Err(e) => crate::base::stop::quit(e),
     }
 }
 /// What an option of --eval and --file is followed by stays with it when the options of the connection are taken out.
@@ -113,16 +112,16 @@ fn read(args: Vec<String>) -> Result<(Options, Asked), String> {
     Ok((o, ask))
 }
 fn start(args: Vec<String>) -> i32 {
-    let (mut o, mut ask) = read(args).unwrap_or_else(|e| crate::quit(format!("shell: {e}")));
+    let (mut o, mut ask) = read(args).unwrap_or_else(|e| crate::base::stop::quit(format!("shell: {e}")));
     if o.needs_password() {
         let user = o.user.clone().unwrap_or_default();
-        o.password = Some(ask_password(&format!("Password for {user}")).unwrap_or_else(|e| crate::quit(format!("shell: {e}"))));
+        o.password = Some(ask_password(&format!("Password for {user}")).unwrap_or_else(|e| crate::base::stop::quit(format!("shell: {e}"))));
     }
     let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     ask.prompt |= ask.todo.is_empty();
     let talks = ask.prompt && tty && !ask.quiet;
     let shown = o.shown();
-    let c = Client::connect(o).unwrap_or_else(|e| crate::quit(format!("shell: {}", if e.code == 18 { format!("the sign-in failed: {}", e.msg) } else { e.msg })));
+    let c = Client::connect(o).unwrap_or_else(|e| crate::base::stop::quit(format!("shell: {}", if e.code == 18 { format!("the sign-in failed: {}", e.msg) } else { e.msg })));
     if ask.prompt && tty {
         script::catch_signals();
     }

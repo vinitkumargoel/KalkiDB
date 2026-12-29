@@ -682,7 +682,7 @@ impl Repl {
                     Err(e) => format!("its files could not be moved aside: {}", e.msg),
                 };
             }
-            if Instant::now() > end || crate::stopped() {
+            if Instant::now() > end || crate::base::stop::stopped() {
                 return "no primary was found to copy the data from".into();
             }
             std::thread::sleep(Duration::from_millis(500));

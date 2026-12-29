@@ -254,7 +254,7 @@ impl Server {
                 if fail::failed() {
                     return stop();
                 }
-                if self.quit.load(Acquire) || crate::stopped() {
+                if self.quit.load(Acquire) || crate::base::stop::stopped() {
                     if let Some(t) = expiry {
                         self.expired.store(true, Release);
                         self.db.maker.stop();

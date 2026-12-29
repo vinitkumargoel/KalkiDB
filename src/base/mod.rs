@@ -10,6 +10,7 @@ pub mod own;
 pub mod pack;
 pub mod runs;
 pub mod spare;
+pub mod stop;
 pub mod sys;
 pub mod turns;
 pub mod waits;

@@ -192,7 +192,7 @@ pub fn put_left(o: &mut Vec<u8>) {
     }
 }
 fn going() -> bool {
-    work::look().is_ok() && !crate::stopped()
+    work::look().is_ok() && !crate::base::stop::stopped()
 }
 
 /// A command that is on its way to a member.
@@ -211,7 +211,7 @@ fn pump() -> Option<&'static Events> {
         let all = p.clone();
         std::thread::spawn(move || {
             let mut evs = [Event::NONE; 64];
-            while !crate::stopped() {
+            while !crate::base::stop::stopped() {
                 if all.wait(&mut evs, 1000).is_ok_and(|e| !e.is_empty()) {
                     srv().iter().for_each(|s| s.ring());
                 }
@@ -473,7 +473,7 @@ impl Set {
                 continue;
             }
             work::look()?;
-            if Instant::now() >= until || crate::stopped() {
+            if Instant::now() >= until || crate::base::stop::stopped() {
                 return self.nobody(Prefer::Primary, &[]);
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -508,7 +508,7 @@ impl Set {
         loop {
             let r = self.primary(end).and_then(|h| self.send(&h, body, &[])).and_then(|s| s.answer(end.saturating_duration_since(Instant::now()).max(Duration::from_millis(10)))).and_then(good);
             match r {
-                Err(e) if (lost(e.code) || deposed(e.code)) && Instant::now() < end && !crate::stopped() => {
+                Err(e) if (lost(e.code) || deposed(e.code)) && Instant::now() < end && !crate::base::stop::stopped() => {
                     work::look()?;
                     std::thread::sleep(Duration::from_millis(30));
                 }
@@ -724,7 +724,7 @@ impl Choice {
                 }
             }
             work::look()?;
-            if Instant::now() >= until || crate::stopped() {
+            if Instant::now() >= until || crate::base::stop::stopped() {
                 return self.set.nobody(self.want.how, &self.want.tags);
             }
             std::thread::sleep(Duration::from_millis(50));

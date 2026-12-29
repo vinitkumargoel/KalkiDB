@@ -57,7 +57,7 @@ fn command(db: &str, body: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
         if p.line.is_none() {
             p.line = Some(Peer::dial(&p.host, most.min(Duration::from_secs(10)))?);
         }
-        p.line.as_mut().unwrap().call_while(&b, most, &|| !crate::stopped())
+        p.line.as_mut().unwrap().call_while(&b, most, &|| !crate::base::stop::stopped())
     })
 }
 pub fn shard_key(ns: &str) -> Res<Option<Vec<u8>>> {

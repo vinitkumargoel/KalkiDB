@@ -784,7 +784,7 @@ fn sharding_state(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 pub fn run(srv: &Arc<Server>) {
     let mut since: HashMap<String, Instant> = HashMap::new();
     let mut old = Instant::now();
-    while !crate::stopped() {
+    while !crate::base::stop::stopped() {
         srv.db.window.go_along(&srv.db.log);
         std::thread::sleep(Duration::from_millis(500));
         if !srv.db.log.can_write() {

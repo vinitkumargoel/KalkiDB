@@ -906,7 +906,7 @@ impl Writer {
         Ok(self.me)
     }
     fn sign(&mut self, srv: &Server, at: &At, upto: i64) -> Res<()> {
-        if self.signed.is_none_or(|t| t.elapsed() >= SIGN) || crate::stopped() {
+        if self.signed.is_none_or(|t| t.elapsed() >= SIGN) || crate::base::stop::stopped() {
             self.write(srv, at, upto)?;
         }
         Ok(())

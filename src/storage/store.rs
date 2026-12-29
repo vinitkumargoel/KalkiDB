@@ -395,9 +395,9 @@ impl Coll {
     /// Builds them, one after another.
     pub fn build_late(&self, log: &Log) {
         while let Some(def) = { let l = self.late.lock().unwrap(); l.first().cloned() } {
-            let tick = &mut || if crate::stopped() { err(INTERRUPTED, "the server stops") } else { Ok(()) };
+            let tick = &mut || if crate::base::stop::stopped() { err(INTERRUPTED, "the server stops") } else { Ok(()) };
             match crate::storage::index::Def::parse(&def).and_then(|x| self.build_index(log, x, |a, b| Ok(a.name == b.name), tick)) {
-                Err(e) if !self.drop.load(Acquire) && !crate::stopped() => {
+                Err(e) if !self.drop.load(Acquire) && !crate::base::stop::stopped() => {
                     eprintln!("replication: index {} of {} could not be built yet: {}", opt_str(&def, "name").unwrap_or(""), self.ns, e.msg);
                     std::thread::sleep(Duration::from_secs(1));
                 }
