@@ -345,7 +345,7 @@ impl Engine {
             None => (None, None),
         };
         let db = Db::open(dir, repl.is_some(), cut)?;
-        db.oplog.store(OPLOG << 20, Release);
+        db.keep_oplog(OPLOG << 20);
         if let Some(r) = &repl {
             if cut.is_some() {
                 r.was_cut()?;

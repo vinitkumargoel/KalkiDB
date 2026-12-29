@@ -221,7 +221,7 @@ pub fn status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (Some(c), Some(me)) = (&st.kept.config, st.me) else { return none() };
     let role = st.shown_role();
     let (last, disk) = (db.log.last(), db.log.durable());
-    let safe = Stamp { ts: db.committed.load(Acquire), ..last };
+    let safe = Stamp { ts: db.committed(), ..last };
     let id_of = |host: &str| c.members.iter().find(|m| m.host == host).map_or(-1, |m| m.id as i32);
     let source = st.source.clone().unwrap_or_default();
     o.str("set", &c.name);

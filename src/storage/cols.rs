@@ -1328,7 +1328,7 @@ fn make(c: &Coll, log: &Log, names: &[&str], values: usize, waits_its_turn: bool
     let (mut waits, away, mut asked, mut pace) = (0, !by.stays(), Asked::default(), Pace::new());
     loop {
         let d = c.look()?;
-        if d.ids.up || c.drop.load(Acquire) {
+        if d.ids.up || c.is_dropped() {
             return Ok(false);
         }
         // whoever is at it holds this only for a moment, but a query has better things to do

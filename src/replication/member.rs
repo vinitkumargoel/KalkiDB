@@ -461,17 +461,17 @@ impl Repl {
     }
     /// Everything up to ts is on a majority. Call `wrote` once no lock is held.
     pub fn committed(&self, srv: &Server, ts: u64) {
-        if srv.db.committed.fetch_max(ts, SeqCst) < ts {
+        if srv.db.commit_to(ts) {
             // what a majority has stays readable while newer writes come in
             let mut base = self.base.lock().unwrap();
-            if let Some(s) = srv.db.log.snapshot(Some(srv.db.committed.load(Acquire))) {
+            if let Some(s) = srv.db.log.snapshot(Some(srv.db.committed())) {
                 *base = Some(s);
             }
         }
     }
     /// Has a write got as far as its concern asks? None: not yet.
     pub fn settled(&self, srv: &Server, w: &Owed) -> Option<Res<()>> {
-        if w.concern.majority() && srv.db.committed.load(Acquire) >= w.ts {
+        if w.concern.majority() && srv.db.committed() >= w.ts {
             return Some(Ok(()));
         }
         let st = self.lock();

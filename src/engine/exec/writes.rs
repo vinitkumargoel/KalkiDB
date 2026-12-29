@@ -20,7 +20,7 @@ impl<'a> Target<'a> {
         if self.view.is_some() && self.c.series {
             return err(OPERATION_NOT_SUPPORTED_IN_TRANSACTION, format!("Cannot write to a time-series collection in a multi-document transaction: {}", self.c.ns));
         }
-        if self.view.is_some_and(|v| self.c.drop.load(Acquire) || self.c.altered.load(Acquire) > v.snap.ts) {
+        if self.view.is_some_and(|v| self.c.is_dropped() || self.c.altered() > v.snap.ts) {
             return err(crate::base::err::WRITE_CONFLICT, format!("Caused by :: Unable to write to collection '{}' due to catalog changes; please retry the operation :: Please retry your operation or multi-document transaction.", self.c.ns));
         }
         Ok(())
@@ -49,7 +49,7 @@ impl<'a> Target<'a> {
     /// Carries out an update by changing the document in place, if it can be done that way. Says whether something changed.
     /// None: nothing was done.
     pub fn tweak(&mut self, rid: u32, old: &[u8], u: &crate::language::update::Update) -> Res<Option<bool>> {
-        if old.len() < crate::storage::log::LEAST || self.view.is_some() || self.c.choosy.load(Acquire) || self.db.log.replicated() || crate::sharding::shard::on() {
+        if old.len() < crate::storage::log::LEAST || self.view.is_some() || self.c.is_choosy() || self.db.log.replicated() || crate::sharding::shard::on() {
             return Ok(None);
         }
         let Some((edits, paths, forced)) = u.edits(old) else { return Ok(None) };

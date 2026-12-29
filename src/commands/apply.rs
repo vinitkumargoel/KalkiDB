@@ -220,7 +220,7 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
     let log = &cx.srv.db.log;
     let unchecked = opt_bool(cx.body, "bypassDocumentValidation", false);
     let mut d = c.change()?;
-    if c.drop.load(std::sync::atomic::Ordering::Acquire) {
+    if c.is_dropped() {
         return err(MOVED, "");
     }
     let rid = d.find_id(log, &id);

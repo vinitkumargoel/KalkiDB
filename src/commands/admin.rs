@@ -20,7 +20,7 @@ use crate::commands::seen;
 use crate::base::report::say;
 use crate::commands::state;
 use crate::commands::status;
-use crate::storage::store::{Coll, Data, Db, Profile, id_key, id_spec, is_id_key, put_roles};
+use crate::storage::store::{Altered, Coll, Data, Db, id_key, id_spec, is_id_key, put_roles};
 use crate::commands::users;
 use crate::base::waits;
 use crate::{replication::member, replication::pull, replication::repl, commands::session, storage::txn};
@@ -36,7 +36,7 @@ pub const FCV_MAJOR: i32 = 9;
 /// How long clients are told a session lasts without use. txn.rs and across.rs end idle transactions by their own `IDLE`.
 const SESSION_MINUTES: i32 = 30;
 
-mod profile;
+pub(super) mod profile;
 pub use profile::{profile, profile_bulk, profile_part, record};
 use profile::set_profile;
 
@@ -456,7 +456,7 @@ pub fn log_stats(db: &Db, scale: i64, o: &mut Vec<u8>) {
     o.i32("freeStorageSize", 0);
     o.bool("capped", true);
     o.i32("max", 0);
-    o.int("maxSize", db.oplog.load(Relaxed) as i64 / scale);
+    o.int("maxSize", db.oplog_size() as i64 / scale);
     o.i32("nindexes", 0);
     o.doc("indexDetails", EMPTY);
     o.raw(ARRAY, b"indexBuilds", EMPTY);
@@ -695,7 +695,7 @@ fn list_collections(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             x.str("type", "collection");
             if !name_only {
                 let log = n == "oplog.rs";
-                let kept = Options { capped: log.then(|| (cx.srv.db.oplog.load(Relaxed) as i64, 0)), ..Default::default() };
+                let kept = Options { capped: log.then(|| (cx.srv.db.oplog_size() as i64, 0)), ..Default::default() };
                 let d = x.begin_el(DOC, b"options");
                 kept.put(&mut x);
                 if log {
@@ -1234,7 +1234,7 @@ fn drop_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if users::SYSTEM.contains(&cx.arg.as_str().unwrap()) && (cx.db == "admin" || cx.srv.db.coll(&ns)?.is_some()) {
         return err(ILLEGAL_OPERATION, format!("cannot drop system collection {ns}"));
     }
-    if cx.arg.as_str() == Some("system.profile") && cx.srv.db.profiles.read().unwrap().get(cx.db).is_some_and(|p| p.level > 0) {
+    if cx.arg.as_str() == Some("system.profile") && cx.srv.profiles.of(cx.db).is_some_and(|p| p.records()) {
         return err(ILLEGAL_OPERATION, "turn off profiling before dropping system.profile collection");
     }
     if let Some(n) = cx.srv.db.drop_coll(&ns)? {
@@ -1255,7 +1255,7 @@ fn drop_database(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return err(ILLEGAL_OPERATION, "Dropping the 'admin' database is prohibited.");
     }
     cx.srv.db.drop_db(cx.db)?;
-    cx.srv.db.profiles.write().unwrap().remove(cx.db);
+    cx.srv.profiles.forget(cx.db);
     Ok(())
 }
 fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
@@ -1679,10 +1679,7 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     };
     if let Err(e) = build() {
         // all of them or none
-        let mut d = c.write();
-        d.idx.retain(|i| !mine.contains(&i.def.name));
-        c.note(&d);
-        drop(d);
+        c.take_back(&mine);
         if txn.is_none() && !mine.is_empty() && !db.has_filed(&c) {
             // another command has told everyone of them meanwhile
             db.save(&db.change_catalog())?;
@@ -1691,7 +1688,7 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let after = c.read().ready().count() + own;
     if txn.is_none() && after != before {
-        c.altered.store(db.log.last().ts, Release);
+        c.set_altered(db.log.last().ts);
     }
     o.int("numIndexesBefore", before as i64);
     o.int("numIndexesAfter", after as i64);
@@ -1728,7 +1725,7 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let c = need_coll(cx, "ns not found ")?;
     drop(cx.srv.db.take(&c)?); // open transactions that wrote here end first
     // clustered and time series collections have no index on _id
-    let (was, before) = ({ let d = c.read(); d.ready().count() + (d.clustered.is_none() && !d.loose) as usize }, c.read_defs());
+    let was = { let d = c.read(); d.ready().count() + (d.clustered.is_none() && !d.loose) as usize };
     // in a list, "*" means all of them when it comes first, and nothing elsewhere
     let all = which.as_str() == Some("*") || which.t == ARRAY && iter(which.v).next().is_some_and(|e| e.as_str() == Some("*"));
     let mut d = cx.srv.db.take(&c)?;
@@ -1758,33 +1755,8 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             }
         }
     }
-    // with their places, as they come back when the catalog can't be written
-    let (mut out, mut i) = (vec![], 0);
-    while i < d.idx.len() {
-        if d.idx[i].done() && gone.contains(&d.idx[i].def.name) {
-            out.push((i, d.idx.remove(i)));
-        } else {
-            i += 1;
-        }
-    }
-    c.note(&d);
-    let after = c.read_defs();
-    before.iter().filter(|d| !after.contains(d)).for_each(|d| oplog::unindexed(&c, d));
-    if before.len() == after.len() {
-        o.int("nIndexesWas", was as i64);
-        if all {
-            o.str("msg", "non-_id indexes dropped for collection");
-        }
-        return Ok(());
-    }
-    let cat = cx.srv.db.change_catalog();
-    if let Err(e) = cx.srv.db.save(&cat) {
-        out.into_iter().rev().for_each(|(i, x)| d.idx.insert(i, x));
-        c.note(&d);
-        return Err(e);
-    }
+    cx.srv.db.drop_indexes(&c, &mut d, &gone)?;
     drop(d);
-    c.altered.store(cx.srv.db.log.last().ts, Release);
     o.int("nIndexesWas", was as i64);
     if all {
         o.str("msg", "non-_id indexes dropped for collection");
@@ -1916,7 +1888,7 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             *o = new;
             Ok(())
         })?;
-        c.altered.store(cx.srv.db.log.last().ts, Release);
+        c.set_altered(cx.srv.db.log.last().ts);
     }
     if let Some(l) = &limits {
         cx.srv.db.limit(&c, l.new, true)?;
@@ -2095,35 +2067,17 @@ fn index_change(cx: &mut Cx, c: &Coll, i: &El) -> Res<Option<(String, Vec<u8>)>>
 }
 fn change_index(cx: &Cx, c: &Coll, name: &str, did: &[u8]) -> Res<()> {
     let mut d = cx.srv.db.take(c)?;
-    let was;
-    {
-        check_live(c)?;
-        let Some(ix) = d.idx.iter_mut().find(|i| i.def.name == name) else { return err(INDEX_NOT_FOUND, format!("cannot find index {name} for ns {}", c.ns)) };
-        was = (ix.def.ttl, ix.def.hidden, ix.def.prepare, ix.def.unique);
-        for e in iter(did) {
-            match e.key {
-                b"expireAfterSeconds_new" => ix.def.ttl = Some(e.whole()),
-                b"hidden_new" => {
-                    ix.def.hidden = e.truthy();
-                    // what is told of its use begins anew
-                    ix.uses.store(0, Relaxed);
-                    ix.since = now_ms();
-                }
-                b"prepareUnique_new" => ix.def.prepare = e.truthy(),
-                b"unique_new" => (ix.def.unique, ix.def.prepare) = (true, false),
-                b"forceNonUnique_new" => ix.def.unique = false,
-                _ => {}
-            }
-        }
-        c.note(&d);
+    check_live(c)?;
+    let truth = |k: &str| get(did, k.as_bytes()).map(|e| e.truthy());
+    let mut to = Altered { ttl: get(did, b"expireAfterSeconds_new").map(|e| e.whole()), hidden: truth("hidden_new"), prepare: truth("prepareUnique_new"), unique: None };
+    if truth("unique_new").is_some() {
+        (to.unique, to.prepare) = (Some(true), Some(false));
     }
-    let cat = cx.srv.db.change_catalog();
-    if let Err(e) = cx.srv.db.save(&cat) {
-        d.idx.iter_mut().filter(|i| i.def.name == name).for_each(|i| (i.def.ttl, i.def.hidden, i.def.prepare, i.def.unique) = was);
-        c.note(&d);
-        return Err(e);
+    if truth("forceNonUnique_new").is_some() {
+        to.unique = Some(false);
     }
-    drop(d);
-    c.altered.store(cx.srv.db.log.last().ts, Release);
+    if !cx.srv.db.alter_index(c, &mut d, name, &to)? {
+        return err(INDEX_NOT_FOUND, format!("cannot find index {name} for ns {}", c.ns));
+    }
     Ok(())
 }

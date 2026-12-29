@@ -5,7 +5,7 @@ use crate::commands::cmd::{Cx, Need, Spec};
 use crate::base::err::*;
 use crate::engine::exec::check_live;
 use crate::base::hash::{Md5, hex};
-use crate::storage::index::{Def, Index};
+use crate::storage::index::Index;
 use crate::storage::options::{Action, Check, Level, Options};
 use crate::commands::rights::On;
 use crate::storage::store::{Coll, Data, valid_ns};
@@ -157,10 +157,7 @@ fn rebuild(cx: &mut Cx, c: &Coll) -> Res<()> {
     if let Some(i) = d.idx.iter().find(|i| !i.done()) {
         return err(BACKGROUND_OPERATION_IN_PROGRESS_FOR_DATABASE, format!("cannot perform operation: an index build is currently running: {}", i.def.name));
     }
-    let new = d.idx.iter().map(|i| d.build(log, Def::parse(&i.def.to_doc())?, &c.ns, &mut || cx.run.tick(0))).collect::<Res<Vec<_>>>()?;
-    d.idx = new;
-    d.by_id = None;
-    c.altered.store(log.last().ts, std::sync::atomic::Ordering::Release);
+    c.rebuild(log, &mut d, &mut || cx.run.tick(0))?;
     drop(d);
     // what is saved may have the fault that made someone ask for this
     cx.srv.db.unsave(c);

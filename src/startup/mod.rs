@@ -191,7 +191,7 @@ fn open(o: &Options, there: io::Result<bool>) -> (Arc<Db>, Option<Arc<Repl>>) {
     if cut.is_some() {
         repl.as_ref().unwrap().was_cut().unwrap_or_else(|e| bad(o, e));
     }
-    db.oplog.store(o.oplog_mb << 20, Release);
+    db.keep_oplog(o.oplog_mb << 20);
     repl.iter().for_each(|r| r.limit(&db));
     state::load(&db).unwrap_or_else(|e| bad(o, e.msg));
     if repl.is_none() {

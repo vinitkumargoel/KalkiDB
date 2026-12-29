@@ -112,7 +112,7 @@ impl Db {
     pub(super) fn shown(&self, ns: &str, version: u64) -> Option<Arc<Coll>> {
         let s = self.shown.lock().unwrap();
         let i = s.colls.binary_search_by(|c| c.ns.as_str().cmp(ns)).ok().filter(|_| s.version == version)?;
-        Some(s.colls[i].clone()).filter(|c| !c.drop.load(Acquire))
+        Some(s.colls[i].clone()).filter(|c| !c.is_dropped())
     }
     /// What differs between a catalog and the last one asked about, as Stored::apply takes it. None: nothing other members care for.
     pub(super) fn changed(&self, cat: &Catalog, all: bool) -> Option<Vec<u8>> {

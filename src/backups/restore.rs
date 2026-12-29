@@ -359,7 +359,7 @@ impl<'a> Replay<'a> {
             // as in a server: what is dead makes room, and what was dropped leaves memory
             self.bytes = 0;
             db.log.sync();
-            db.committed.store(db.log.last().ts, Release);
+            db.commit_to(db.log.last().ts);
             db.tidy()?;
         }
         if self.told.elapsed() > Duration::from_secs(5) {

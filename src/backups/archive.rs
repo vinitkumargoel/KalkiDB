@@ -477,7 +477,7 @@ impl Keeper {
         }
         // what is not on this disk yet may be gone after a power cut, and what no majority has after a failover
         let newest = log.last().ts;
-        let limit = if set.is_some() { log.durable().ts.min(srv.db.committed.load(Acquire)) } else { 0 };
+        let limit = if set.is_some() { log.durable().ts.min(srv.db.committed()) } else { 0 };
         if at.is_none() {
             let (id, name, primary) = set.clone().unwrap_or_default();
             let Some(line) = self.line(srv, &archive, &id, &name, limit, primary)? else { return Ok(Some("this member lacks what another one has saved already".into())) };

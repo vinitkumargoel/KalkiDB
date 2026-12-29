@@ -42,10 +42,8 @@ pub fn learn(srv: &Server) -> Res<()> {
     let odd = || Err { code: UNKNOWN_ERROR, msg: "the config servers have users or roles that this router does not understand".into(), extra: vec![] };
     let users: Vec<User> = u.items().map(|d| User::parse(d.v)).collect::<Option<_>>().ok_or_else(odd)?;
     let roles: Vec<Role> = r.items().map(|d| Role::parse(d.v)).collect::<Option<_>>().ok_or_else(odd)?;
-    let mut cat = srv.db.change_catalog();
     srv.settled.store(!users.is_empty(), Release);
-    (cat.users, cat.roles) = (users, roles);
-    srv.db.version.fetch_add(1, Release);
+    srv.db.set_people(users, roles);
     HAVE.store(opt_int(&d, "ver", 0), Release);
     Ok(())
 }

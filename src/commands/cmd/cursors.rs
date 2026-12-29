@@ -380,7 +380,7 @@ pub(super) fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if bulky && !cfg!(feature = "embed") {
         work::bulky()?;
     }
-    if cx.srv.db.profiling.load(Relaxed) {
+    if cx.srv.profiles.any() {
         cx.cursor = (id, Some(cur.command.clone()).filter(|c| !c.is_empty()));
     }
     // for a cursor that waits for more, the time limit is how long

@@ -3,12 +3,10 @@
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::storage::log::{DEL, NOTE, PUT, Place, Rec};
-use crate::storage::options::Options;
 use crate::storage::people::{Role, User};
-use crate::storage::store::{Catalog, Changing, Coll, Data, Db};
+use crate::storage::store::{Catalog, Changing, Coll, Db};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::Ordering::*;
 
 /// Records of one collection that are applied before others get a turn at its lock.
 const RUN: usize = 256;
@@ -74,22 +72,10 @@ impl Delta {
 fn name_of(def: &[u8]) -> &str {
     opt_str(def, "name").unwrap_or("")
 }
-/// Gives a collection the indexes that the entry lists, but builds none.
-fn set_defs(c: &Coll, d: &mut Data, defs: &[Vec<u8>]) -> Res<()> {
-    d.idx.retain(|i| defs.iter().any(|x| name_of(x) == i.def.name));
-    for i in &mut d.idx {
-        let new = defs.iter().find(|x| name_of(x) == i.def.name).unwrap();
-        if i.def.to_doc() != **new {
-            i.def = crate::storage::index::Def::parse(new)?; // collMod changes only what does not touch the keys
-        }
-    }
-    c.note(d);
-    Ok(())
-}
 
 impl Applier {
     fn coll(&mut self, db: &Db, id: u32) -> Option<Arc<Coll>> {
-        let v = db.version.load(Acquire);
+        let v = db.version();
         if v != self.version {
             self.colls = db.catalog().ok()?.colls.values().map(|c| (c.id, c.clone())).collect();
             self.version = v;
@@ -179,13 +165,13 @@ impl Applier {
         for (r, p) in g.iter().zip(&places) {
             if r.kind != NOTE {
                 match now.get(&r.coll) {
-                    Some(c) if !c.drop.load(Acquire) => {
+                    Some(c) if !c.is_dropped() => {
                         // a collection that is new or has a new name has a lock of its own
                         let same = old.iter().any(|o| Arc::ptr_eq(o, c));
                         if !same && !fresh.contains_key(&r.coll) {
                             // SAFETY: `now` keeps the collection until after `fresh` is dropped, and is not changed any more.
                             let c: &Coll = unsafe { &*Arc::as_ptr(c) };
-                            fresh.insert(r.coll, c.write());
+                            fresh.insert(r.coll, c.write_new());
                         }
                         change(db, c, if same { &mut data } else { &mut fresh }.get_mut(&r.coll).unwrap(), r, *p);
                     }
@@ -217,39 +203,9 @@ impl Applier {
             }
         }
         for (id, (new, defs)) in std::mem::take(&mut delta.colls) {
-            let Some(c) = now.get(&id).cloned() else {
-                let mut d = new.write();
-                for x in &defs {
-                    d.idx.push(crate::storage::index::Index::new(crate::storage::index::Def::parse(x)?));
-                }
-                new.note(&d);
-                drop(d);
-                new.born.store(ts, Release);
-                let new = Arc::new(new);
-                cat.colls.insert(new.ns.clone(), new.clone());
-                now.insert(id, new);
-                continue;
-            };
-            let d = data.get_mut(&id).unwrap();
-            set_defs(&c, d, &defs)?;
-            let options: Arc<Options> = new.options();
-            if new.ns == c.ns && new.capped == c.capped {
-                c.choosy.store(options.choosy(), Release);
-                c.set_options(options);
-                continue;
-            }
-            // a query here may be building its _id order; the other indexes the applier builds itself, one after another
-            d.drop_half_by_id();
-            let to = Arc::new(Coll::new(id, &new.ns, c.uuid, options, std::mem::take(&mut **d)));
-            to.born.store(if new.ns == c.ns { c.born.load(Acquire) } else { ts }, Release);
-            to.altered.store(c.altered.load(Acquire), Release);
-            if cat.colls.get(&c.ns).is_some_and(|x| Arc::ptr_eq(x, &c)) {
-                cat.colls.remove(&c.ns);
-            }
-            cat.colls.insert(new.ns.clone(), to.clone());
-            c.drop.store(true, Release);
-            db.moved.lock().unwrap().push((c.ns.clone(), ts));
-            now.insert(id, to);
+            let c = now.get(&id).cloned();
+            let here = c.as_ref().map(|c| (c, &mut **data.get_mut(&id).unwrap()));
+            now.insert(id, db.follow(cat, here, new, &defs, ts)?);
         }
         if let Some(u) = delta.users.take() {
             cat.users = u;

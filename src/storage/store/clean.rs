@@ -27,7 +27,7 @@ impl Db {
             let oldest = self.log.oldest();
             self.moved.lock().unwrap().retain(|m| m.1 > oldest);
             let mut d = self.dropped.lock().unwrap();
-            let (gone, keep) = std::mem::take(&mut *d).into_iter().partition(|c| c.gone.load(Acquire) <= oldest);
+            let (gone, keep) = std::mem::take(&mut *d).into_iter().partition(|c| c.gone() <= oldest);
             *d = keep;
             gone
         };
@@ -123,7 +123,7 @@ impl Db {
             }
             let c = &all[n];
             let mut d = c.write();
-            if c.drop.load(Acquire) || d.patched.get(&rid) != Some(&p) {
+            if c.is_dropped() || d.patched.get(&rid) != Some(&p) {
                 continue;
             }
             let off = d.ids.off(rid).unwrap();
@@ -131,9 +131,9 @@ impl Db {
                 continue; // the copy would pass for intact
             }
             let to = self.log.keep(PUT, c.id, rid, self.log.rec(off).data)?;
-            d.ids.moved(rid, to);
-            d.moved += 1;
-            d.patched.remove(&rid);
+            d.0.ids.moved(rid, to);
+            d.0.moved += 1;
+            d.0.patched.remove(&rid);
             self.log.dead(off);
             self.log.unpatch(off, p);
             drop(d);
@@ -293,7 +293,7 @@ impl Db {
             let mut d = c.write();
             // Renamed or capped anew since the list was made: its data is with another Coll now, and to this one everything looks
             // dead. A later round takes it. The lock goes first, as a rename holds it while it waits for the catalog.
-            if c.drop.load(Acquire) {
+            if c.is_dropped() {
                 drop(d);
                 if self.cat.read(None).unwrap().colls.values().any(|x| x.id == coll) {
                     return Ok(false);
@@ -318,19 +318,19 @@ impl Db {
                     bad.get_or_insert(off);
                 } else if live {
                     let to = self.log.keep(PUT, coll, r.rid, r.data)?;
-                    d.ids.moved(r.rid, to);
-                    d.moved += 1;
+                    d.0.ids.moved(r.rid, to);
+                    d.0.moved += 1;
                     self.log.dead(off);
                     // the copy has its small changes in it
-                    if let Some(p) = d.patched.remove(&r.rid) {
+                    if let Some(p) = d.0.patched.remove(&r.rid) {
                         self.log.unpatch(off, p);
                     }
                 } else if patch {
                     let to = self.log.keep_patch(coll, r.rid, r.data)?;
-                    d.patched.insert(r.rid, to);
-                    d.moved += 1; // what is saved of the collection has the old place
+                    d.0.patched.insert(r.rid, to);
+                    d.0.moved += 1; // what is saved of the collection has the old place
                     self.log.dead(off);
-                } else if r.kind == DEL && !oldest && d.ids.off(r.rid).is_none() && !c.drop.load(Acquire) && marked.insert((coll, r.rid)) {
+                } else if r.kind == DEL && !oldest && d.ids.off(r.rid).is_none() && !c.is_dropped() && marked.insert((coll, r.rid)) {
                     self.log.keep(DEL, coll, r.rid, &[])?;
                 }
                 off += r.size;

@@ -269,7 +269,7 @@ impl Join {
         let Some(c) = find_any(env.db, env.run, ns)?.filter(|c| !c.is_view() && !c.series) else { return Ok(None) };
         let d = c.look()?;
         // (its document may still have to come from the disk, which is not waited for with a lock held)
-        if d.rule.is_some() || d.loose || c.drop.load(std::sync::atomic::Ordering::Acquire) || d.lacks_id(&env.db.log, &id, &mut env.run.cold) {
+        if d.rule.is_some() || d.loose || c.is_dropped() || d.lacks_id(&env.db.log, &id, &mut env.run.cold) {
             return Ok(None);
         }
         let mut o = EMPTY[..4].to_vec();

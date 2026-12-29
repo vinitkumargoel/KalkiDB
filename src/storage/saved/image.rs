@@ -98,7 +98,7 @@ impl Tables {
     /// What a collection with these indexes has. None: these are not the ones that were saved.
     fn into_data(mut self, c: &Coll, defs: &[Def]) -> Option<Data> {
         let mut d = Data::default();
-        d.bytes = self.bytes;
+        d.0.bytes = self.bytes;
         let by_id = if self.ordered { self.idx.pop() } else { None };
         if self.idx.len() != defs.len() {
             return None;
@@ -107,13 +107,13 @@ impl Tables {
             if shape(&def.to_doc()) != shape(&was) {
                 return None;
             }
-            d.idx.push(super::known(Index { tree, ..Index::new(Def::parse(&was).ok()?) }, &flags).ok()?);
-            d.idx.last_mut()?.def = Def::parse(&def.to_doc()).ok()?;
+            d.0.idx.push(super::known(Index { tree, ..Index::new(Def::parse(&was).ok()?) }, &flags).ok()?);
+            d.0.idx.last_mut()?.def = Def::parse(&def.to_doc()).ok()?;
         }
         if let Some((_, flags, tree)) = by_id {
-            d.by_id = Some(Box::new(super::known(Index { tree, ..Index::new(id_def_of(c)) }, &flags).ok()?));
+            d.0.by_id = Some(Box::new(super::known(Index { tree, ..Index::new(id_def_of(c)) }, &flags).ok()?));
         }
-        (d.ids, d.patched) = (self.ids, self.patched);
+        (d.0.ids, d.0.patched) = (self.ids, self.patched);
         Some(d)
     }
     /// How many bytes the file of the tables has of them, and how many are still right.
@@ -414,7 +414,7 @@ impl Left {
         let defs = shapes(defs.iter().map(|d| d.to_doc()).collect::<Vec<_>>().iter().map(|x| &x[..]));
         // (a segment that has gone since makes it older than it is, and it is written again some time)
         let seq = points.iter().rev().map(|p| p.seq).find(|s| log.holds(*s)).unwrap_or(0);
-        *d.kept.get_mut().unwrap() = Kept { mark: Some(d.changes()), seq, defs, at: None, pages: Some(f), tables: Some(self.at) };
+        *d.0.kept.get_mut().unwrap() = Kept { mark: Some(d.changes()), seq, defs, at: None, pages: Some(f), tables: Some(self.at) };
         Some(d)
     }
 }

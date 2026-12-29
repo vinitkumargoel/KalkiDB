@@ -151,10 +151,10 @@ fn promise(db: &Arc<Db>, part: &SessionPart, open: &Open, by: String, term: i64)
     let r = (|| {
         for x in &colls {
             let d = x.change()?;
-            if x.drop.load(Acquire) || x.altered.load(Acquire) > open.view.snap.ts || d.idx.iter().any(|i| !i.done()) {
+            if x.is_dropped() || x.altered() > open.view.snap.ts || d.idx.iter().any(|i| !i.done()) {
                 return err(WRITE_CONFLICT, format!("Caused by :: the indexes of {} have changed :: Please retry your operation or multi-document transaction.", x.ns));
             }
-            x.promised.fetch_add(1, AcqRel);
+            x.promise();
             held.push(x);
         }
         let from = db.sessions.promises.make(&db.log, part, &by, term);
@@ -174,7 +174,7 @@ fn promise(db: &Arc<Db>, part: &SessionPart, open: &Open, by: String, term: i64)
         Ok(from)
     })();
     if r.is_err() {
-        held.iter().for_each(|x| _ = x.promised.fetch_sub(1, AcqRel));
+        held.iter().for_each(|x| x.unpromise());
         db.sessions.promises.drop(part);
         forget(db, part);
     }
@@ -262,7 +262,7 @@ fn carry_out(srv: &Server, part: &SessionPart, at: Option<u64>, term: i64) -> Re
             let c = open.view.txn.as_ref().unwrap();
             let colls = c.changed();
             txn::reach(&db.log, t, "commit").and_then(|_| c.commit(db, open.view.snap.ts, part, Some(t))).inspect(|_| {
-                colls.iter().for_each(|x| _ = x.promised.fetch_sub(1, AcqRel));
+                colls.iter().for_each(|x| x.unpromise());
                 db.sessions.promises.drop(part);
                 db.sessions.committed.fetch_add(1, Relaxed);
             })
@@ -363,7 +363,7 @@ fn again(srv: &Server, snap: Snap, ops: &[u8]) -> Res<Open> {
             op.extras = get(d, b"extras").map_or(vec![], |e| e.v[5..].to_vec());
         }
     }
-    c.changed().iter().for_each(|x| _ = x.promised.fetch_add(1, AcqRel));
+    c.changed().iter().for_each(|x| x.promise());
     let shard = &srv.mesh.as_ref().unwrap().shard;
     let keeps = names.iter().flat_map(|n| [shard.hold(n), shard.hold(n.split('.').next().unwrap())]).map(|p| Box::new(p) as _).collect();
     Ok(Open { view: View { snap, txn: Some(Arc::new(c)), told: false }, started: Instant::now(), level: String::new(), api: String::new(), keeps })
@@ -468,7 +468,7 @@ fn common(srv: &Server, ts: u64, term: i64) -> Res<()> {
         if !srv.db.log.can_write() || srv.repl.as_ref().is_some_and(|r| r.term() != term) {
             return err(NOT_PRIMARY, "not primary any more");
         }
-        if srv.db.committed.load(Acquire) >= ts {
+        if srv.db.committed() >= ts {
             return Ok(());
         }
         work::look()?;

@@ -103,8 +103,8 @@ impl Kept {
     }
     /// Sets how much of the oplog the database keeps.
     fn limit(&self, db: &Db) {
-        self.size.iter().for_each(|&n| db.oplog.store((n as u64) << 20, Release));
-        self.hours.iter().for_each(|&h| db.hours.store((h * 3600.0) as u64, Release));
+        self.size.iter().for_each(|&n| db.keep_oplog((n as u64) << 20));
+        self.hours.iter().for_each(|&h| db.keep_seconds((h * 3600.0) as u64));
     }
     fn write(&self, path: &Path) -> io::Result<()> {
         let d = doc(|o| {
@@ -819,7 +819,7 @@ impl Repl {
             return;
         }
         let safe = srv.db.log.safe_ts.load(Acquire);
-        if srv.db.committed.fetch_max(safe, SeqCst) < safe {
+        if srv.db.commit_to(safe) {
             srv.wrote();
         }
     }
@@ -940,7 +940,7 @@ impl Repl {
         if writable {
             o.raw(OID, b"electionId", &election_id(st.kept.term));
         }
-        let (last, safe) = (srv.db.log.last(), srv.db.committed.load(Acquire));
+        let (last, safe) = (srv.db.log.last(), srv.db.committed());
         let d = o.begin_el(DOC, b"lastWrite");
         put_optime(o, "opTime", &last);
         o.date("lastWriteDate", seconds(last.ts));

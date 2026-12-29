@@ -51,7 +51,7 @@ pub struct Names {
 impl Names {
     /// A collection as it was called at an optime.
     pub fn name(&mut self, db: &Db, id: u32, ts: u64) -> Option<Arc<Named>> {
-        let v = db.version.load(Acquire);
+        let v = db.version();
         if self.version != v {
             self.of.clear();
             self.version = v;
@@ -157,7 +157,7 @@ pub fn pace(cx: &mut crate::commands::cmd::Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     let wait = opt_int(cx.body, "wait", 0);
     if wait > 0
-        && cx.srv.db.committed.load(Acquire) <= ts
+        && cx.srv.db.committed() <= ts
         && let Some(e) = cx.later(Duration::from_millis(wait as u64))
     {
         return Err(e);
@@ -275,7 +275,7 @@ impl Stream {
         if self.ended {
             return Ok(Step::End);
         }
-        let upto = env.db.committed.load(Acquire);
+        let upto = env.db.committed();
         if self.todo.is_empty() {
             // what is known to be about other places need not be read again for each stream
             if self.seen > 0

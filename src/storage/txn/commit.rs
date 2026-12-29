@@ -25,14 +25,14 @@ impl Changes {
         let mut patience = None;
         loop {
             let Some(c) = db.coll_at(ns, ts)? else { return Ok(None) };
-            if c.drop.load(Acquire) {
+            if c.is_dropped() {
                 return Ok(Some(c)); // as it was
             }
             if self.used.lock().unwrap().contains_key(&c.id) {
                 return Ok(Some(c));
             }
             let _still = c.look()?;
-            if c.drop.load(Acquire) {
+            if c.is_dropped() {
                 continue;
             }
             if c.wanted.load(Acquire) > 0 {
@@ -46,7 +46,7 @@ impl Changes {
                 db.wait()?;
                 continue;
             }
-            c.users.fetch_add(1, AcqRel);
+            c.pin();
             self.used.lock().unwrap().insert(c.id, c.clone());
             return Ok(Some(c.clone()));
         }
@@ -77,14 +77,14 @@ impl Changes {
         self.free(db, &used);
     }
     fn unclaim(&self, d: &mut Changing, db: &Db) {
-        if let Some(x) = &mut d.extra {
+        if let Some(x) = &mut d.0.extra {
             x.claims.retain(|_, t| *t != self.id);
             x.keys.retain(|_, t| t.0 != self.id);
             d.trim(&db.log);
         }
     }
     fn free(&self, db: &Db, used: &HashMap<u32, Arc<Coll>>) {
-        used.values().for_each(|c| _ = c.users.fetch_sub(1, AcqRel));
+        used.values().for_each(|c| _ = c.unpin());
         self.ops.lock().unwrap().clear();
         *self.held.lock().unwrap() = Default::default();
         db.one_ended();
@@ -109,10 +109,10 @@ impl Changes {
         let mut data: Vec<(u32, Changing)> = vec![];
         for c in &colls {
             data.push((c.id, c.change()?));
-            if c.drop.load(Acquire) {
+            if c.is_dropped() {
                 return err(WRITE_CONFLICT, format!("collection {} was dropped", c.ns));
             }
-            if at.is_none() && c.altered.load(Acquire) > ts && !self.made.lock().unwrap().contains_key(&c.ns) {
+            if at.is_none() && c.altered() > ts && !self.made.lock().unwrap().contains_key(&c.ns) {
                 return err(WRITE_CONFLICT, format!("Caused by :: the indexes of {} have changed :: Please retry your operation or multi-document transaction.", c.ns));
             }
         }
@@ -123,7 +123,7 @@ impl Changes {
             if let Change::Insert(doc) | Change::Replace(doc) = &op.kind {
                 let d = &mut data[place[&op.coll]].1;
                 let bad = |i: &crate::storage::index::Index| !i.done() && i.keys(doc).map_or(true, |k| i.def.unique && k.v.iter().any(|k| i.holders(k).iter().any(|r| *r != op.rid)));
-                d.idx.retain(|i| !bad(i)); // the build notices and fails
+                d.0.idx.retain(|i| !bad(i)); // the build notices and fails
             }
         }
         work::check()?; // here nothing is to be taken back yet
@@ -187,7 +187,7 @@ impl Changes {
             };
             match &op.kind {
                 Change::Insert(doc) => {
-                    let place = at.and_then(|_| d.ids.next_rid(at));
+                    let place = at.and_then(|_| d.0.ids.next_rid(at));
                     let r = sure(d.insert_by(&db.log, c, doc, self.id, place, &mut put));
                     real.insert((op.coll, op.rid), r);
                 }
@@ -197,7 +197,7 @@ impl Changes {
         }
         drop(g);
         if let Some(c) = cat {
-            made.iter().for_each(|m| m.born.store(ts, Release));
+            made.iter().for_each(|m| m.set_born(ts));
             db.checkpoint(&c, &note, ts);
         }
         drop(ops);

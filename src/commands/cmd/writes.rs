@@ -148,7 +148,7 @@ fn hash_ahead<'d>(db: &crate::storage::store::Db, d: &mut crate::storage::store:
         })
         .map(|x| x.1)
         .collect();
-    match d.ids.next_rids().filter(|_| next.len() > 1) {
+    match d.next_rids().filter(|_| next.len() > 1) {
         Some(rid) => next.iter().copied().zip(db.log.hash_ahead(&next, rid)).collect(),
         None => VecDeque::new(),
     }
@@ -194,7 +194,7 @@ pub fn may_write(cx: &Cx, db: &str, name: &str) -> Res<()> {
 }
 /// The document as this collection keeps it, after its validator has seen it. `old` is what it replaces.
 pub fn fit<'d>(c: &Coll, doc: &'d [u8], old: Option<&[u8]>, unchecked: bool) -> Res<Cow<'d, [u8]>> {
-    if !c.choosy.load(Acquire) {
+    if !c.is_choosy() {
         return Ok(Cow::Borrowed(doc));
     }
     let o = c.options();
@@ -338,7 +338,7 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
             ahead = Ahead::look(left.iter().copied().chain(docs.clone()), stamp);
         }
         let mut d = c.change()?;
-        if c.drop.load(Acquire) && view.is_none() {
+        if c.is_dropped() && view.is_none() {
             drop(d);
             c = cx.coll_or_new(ns)?;
             continue;
@@ -475,7 +475,7 @@ pub(super) fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 /// `wrote`: it counts as a change even when the document is the same. The oplog and change streams then tell it.
 /// `whole`: it was given as a whole, and then a validator sees it even when it is the same.
 fn put(d: &mut Target, rid: u32, old: &[u8], new: &[u8], (wrote, whole): (bool, bool), by: (&str, bool)) -> Res<bool> {
-    let seen = || d.c.choosy.load(Acquire) && d.c.options().validates();
+    let seen = || d.c.is_choosy() && d.c.options().validates();
     if new == old && !(wrote && d.db.log.replicated()) && !((whole || wrote) && seen()) {
         return Ok(false);
     }
@@ -731,7 +731,7 @@ pub(super) fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             }
         }
         cx.parts += 1;
-        let start = cx.srv.db.profiling.load(Relaxed).then(Instant::now);
+        let start = cx.srv.profiles.any().then(Instant::now);
         let r = cx.meant("collectionUUID", &ns).and_then(|_| update_one(cx, &ns, s, &AT, i));
         if let Some(start) = start.filter(|_| !starts_over(&r)) {
             let new = r.as_ref().map_or((0, 0, 0), |w| (w.made.is_some() as i64, w.n, w.modified));
@@ -830,7 +830,7 @@ pub(super) fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut all = cx.many("deletes")?.enumerate().peekable();
     while let Some((i, s)) = all.next() {
         cx.parts += 1;
-        let start = cx.srv.db.profiling.load(Relaxed).then(Instant::now);
+        let start = cx.srv.profiles.any().then(Instant::now);
         let many = opt_int(s, "limit", 0) != 1; // MongoDB takes what isn't a number for 0
         if i == 0 && all.peek().is_none() && !many {
             work::lone();

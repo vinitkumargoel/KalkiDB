@@ -1018,7 +1018,7 @@ impl Cursor {
     }
     fn gone(&self, run: &Run) -> bool {
         // a snapshot from before the drop goes on
-        self.c.drop.load(Acquire) && run.view.as_ref().is_none_or(|v| v.snap.ts >= self.c.gone.load(Acquire))
+        self.c.is_dropped() && run.view.as_ref().is_none_or(|v| v.snap.ts >= self.c.gone())
     }
     /// Asks for nothing but the first document for each value of a field, or the first and the last, of those that follow one
     /// another in the index. It may give more. Only where it leaves out no error, and no document in place of another.
@@ -1754,11 +1754,11 @@ pub fn matches(m: &M, doc: &[u8]) -> Res<bool> {
 }
 /// Refuses a collection that was dropped or renamed after it was looked up. Call with its lock held.
 pub fn check_live(c: &Coll) -> Res<()> {
-    if c.drop.load(Acquire) { err(MOVED, "the collection was dropped") } else { Ok(()) }
+    if c.is_dropped() { err(MOVED, "the collection was dropped") } else { Ok(()) }
 }
 /// After a plan has lost its index a write makes another one, unless the collection itself is gone.
 fn plan_again(c: &Coll, run: &Run, e: Err) -> Res<()> {
-    match c.drop.load(Acquire) {
+    match c.is_dropped() {
         true if run.view.is_none() => check_live(c),
         true => Err(e),
         false => Ok(()),

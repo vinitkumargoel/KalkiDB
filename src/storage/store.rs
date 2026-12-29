@@ -34,12 +34,14 @@ use std::time::{Duration, Instant};
 mod build;
 mod catalog;
 mod clean;
+mod indexes;
 pub mod repair;
 mod write;
 use build::chooses;
 use catalog::*;
 use clean::Hurt;
 pub use catalog::Named;
+pub use indexes::Altered;
 
 /// How long a network thread waits for a lock before the command moves to the pool.
 const PATIENCE: Duration = Duration::from_millis(2);
@@ -75,7 +77,7 @@ pub struct Coll {
     pub series: bool,
     view: bool,
     /// Is there more to a write here than storing the document: a validator, or measurements to arrange?
-    pub choosy: AtomicBool,
+    pub(in crate::storage) choosy: AtomicBool,
     data: Lock<Data>,
     /// The finished indexes as the catalog stores them.
     defs: Mutex<Vec<Vec<u8>>>,
@@ -83,21 +85,21 @@ pub struct Coll {
     late: Mutex<Vec<Vec<u8>>>,
     /// The hash of the entry that the catalog's file on disk has. 0: not known.
     filed: AtomicU64,
-    pub drop: AtomicBool,
+    pub(in crate::storage) drop: AtomicBool,
     /// What each thread did here, by the thread's number.
     uses: Mutex<Vec<(u64, Arc<Uses>)>>,
     /// Open transactions that have used it. It cannot be dropped, renamed or given indexes meanwhile.
-    pub users: AtomicU32,
+    pub(in crate::storage) users: AtomicU32,
     /// Optime at which it was made; a snapshot from before does not know it.
-    pub born: AtomicU64,
+    pub(in crate::storage) born: AtomicU64,
     /// Optime of the last change to its indexes or options: older transactions must not write to it.
-    pub altered: AtomicU64,
+    pub(in crate::storage) altered: AtomicU64,
     /// Optime at which it was dropped; snapshots from before still read it.
-    pub gone: AtomicU64,
+    pub(in crate::storage) gone: AtomicU64,
     /// How many wait to drop or rename it.
-    pub wanted: AtomicUsize,
+    pub(in crate::storage) wanted: AtomicUsize,
     /// Transactions with changes to it that have promised to commit. It gets no index until then: they could not keep to that.
-    pub promised: AtomicU32,
+    pub(in crate::storage) promised: AtomicU32,
 }
 /// What a command does with a collection's documents.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -151,11 +153,22 @@ pub const USES: [&str; 10] = ["queries", "getmore", "insert", "update", "remove"
 /// Those of a kind of lock, as top and the latencies of $collStats see them.
 pub const READS: [usize; 4] = [0, 1, 5, 8];
 pub const WRITES: [usize; 5] = [2, 3, 4, 6, 9];
+/// The documents of a collection and what is made from them. Everybody may read the parts, but only storage changes them, as
+/// records, indexes and the log have to change together: the others have insert(), replace() and remove().
 #[derive(Default)]
-pub struct Data {
+pub struct Data(pub(in crate::storage) Parts);
+impl std::ops::Deref for Data {
+    type Target = Parts;
+    #[inline]
+    fn deref(&self) -> &Parts {
+        &self.0
+    }
+}
+#[derive(Default)]
+pub struct Parts {
     pub ids: Ids,
     /// Records with small changes since they were last written whole, and where the log has these. See log/patch.rs.
-    pub patched: HashMap<u32, u64>,
+    pub(in crate::storage) patched: HashMap<u32, u64>,
     pub idx: Vec<Index>,
     /// Size of all documents.
     pub bytes: u64,
@@ -172,34 +185,36 @@ pub struct Data {
     /// Counts documents that the cleaner has moved.
     moved: u64,
     /// What is saved on disk of the indexes.
-    pub kept: Mutex<crate::storage::saved::Kept>,
+    pub(in crate::storage) kept: Mutex<crate::storage::saved::Kept>,
     /// What open snapshots and transactions need to know. None on a server that has none.
-    pub extra: Option<Box<Extra>>,
+    pub(in crate::storage) extra: Option<Box<Extra>>,
     /// Values of fields that queries go through again and again.
     pub cols: crate::storage::cols::Columns,
     /// Set while records and indexes disagree.
     busy: bool,
 }
 /// The data of a collection, for changing it.
-pub struct Changing<'a>(Writing<'a, Data>);
+pub struct Changing<'a> {
+    lock: Writing<'a, Data>,
+}
 impl std::ops::Deref for Changing<'_> {
     type Target = Data;
     #[inline]
     fn deref(&self) -> &Data {
-        &self.0
+        &self.lock
     }
 }
 impl std::ops::DerefMut for Changing<'_> {
     #[inline]
     fn deref_mut(&mut self) -> &mut Data {
-        &mut self.0
+        &mut self.lock
     }
 }
 impl Drop for Changing<'_> {
     #[inline]
     fn drop(&mut self) {
         // The log on disk is sound, so a restart puts right what is in memory.
-        if self.0.busy && std::thread::panicking() {
+        if self.lock.busy && std::thread::panicking() {
             fail::mark(format_args!("a change to a collection failed halfway; stopping, a restart recovers"));
         }
     }
@@ -243,7 +258,7 @@ impl Step {
 impl Coll {
     pub fn new(id: u32, ns: &str, uuid: [u8; 16], options: Arc<Options>, data: Data) -> Coll {
         let choosy = AtomicBool::new(options.choosy());
-        let data = Data { rule: options.rule, loose: options.series.is_some(), clustered: options.clustered.clone(), ..data };
+        let data = Data(Parts { rule: options.rule, loose: options.series.is_some(), clustered: options.clustered.clone(), ..data.0 });
         let c = Coll {
             id,
             ns: ns.into(),
@@ -313,11 +328,15 @@ impl Coll {
         loop {
             let d = self.data.write(None).unwrap();
             if gate::pass(false) {
-                return Changing(d);
+                return Changing { lock: d };
             }
             drop(d);
             let _ = gate::wait(false);
         }
+    }
+    /// The same for a collection that no other thread can know of yet, which may be locked after the catalog.
+    pub fn write_new(&self) -> Changing<'_> {
+        Changing { lock: self.data.first() }
     }
     /// Refuses a document, or keys, for which there is no memory. A capped collection makes room by itself, and what the server
     /// notes for its own work is little.
@@ -347,7 +366,7 @@ impl Coll {
         loop {
             let d = or_move(self.id, |t| self.data.write(t))?;
             if gate::pass(true) {
-                return Ok(Changing(d));
+                return Ok(Changing { lock: d });
             }
             drop(d);
             gate::wait(true)?;
@@ -400,7 +419,7 @@ impl Coll {
         while let Some(def) = { let l = self.late.lock().unwrap(); l.first().cloned() } {
             let tick = &mut || if crate::base::stop::stopped() { err(INTERRUPTED, "the server stops") } else { Ok(()) };
             match crate::storage::index::Def::parse(&def).and_then(|x| self.build_index(log, x, |a, b| Ok(a.name == b.name), tick)) {
-                Err(e) if !self.drop.load(Acquire) && !crate::base::stop::stopped() => {
+                Err(e) if !self.is_dropped() && !crate::base::stop::stopped() => {
                     eprintln!("replication: index {} of {} could not be built yet: {}", opt_str(&def, "name").unwrap_or(""), self.ns, e.msg);
                     std::thread::sleep(Duration::from_secs(1));
                 }
@@ -412,6 +431,55 @@ impl Coll {
                 }
             }
         }
+    }
+    /// Is there more to a write here than storing the document: a validator, or measurements to arrange?
+    #[inline]
+    pub fn is_choosy(&self) -> bool {
+        self.choosy.load(Relaxed)
+    }
+    /// Has it been dropped? What still holds it may read the documents that were there.
+    #[inline]
+    pub fn is_dropped(&self) -> bool {
+        self.drop.load(Acquire)
+    }
+    /// Optime at which it was dropped; snapshots from before still read it.
+    pub fn gone(&self) -> u64 {
+        self.gone.load(Acquire)
+    }
+    /// Optime at which it was made; a snapshot from before does not know it.
+    pub fn born(&self) -> u64 {
+        self.born.load(Acquire)
+    }
+    pub(in crate::storage) fn set_born(&self, ts: u64) {
+        self.born.store(ts, Release);
+    }
+    /// Optime of the last change to its indexes or options: older transactions must not write to it.
+    pub fn altered(&self) -> u64 {
+        self.altered.load(Acquire)
+    }
+    pub fn set_altered(&self, ts: u64) {
+        self.altered.store(ts, Release);
+    }
+    /// A transaction uses it from now on, until unpin(). It cannot be dropped, renamed or given indexes meanwhile.
+    pub(in crate::storage) fn pin(&self) {
+        self.users.fetch_add(1, AcqRel);
+    }
+    pub(in crate::storage) fn unpin(&self) {
+        self.users.fetch_sub(1, AcqRel);
+    }
+    pub(in crate::storage) fn pins(&self) -> u32 {
+        self.users.load(Acquire)
+    }
+    /// A transaction with changes to it has promised to commit. It gets no index until unpromise(): the transaction could not
+    /// keep to that.
+    pub fn promise(&self) {
+        self.promised.fetch_add(1, AcqRel);
+    }
+    pub fn unpromise(&self) {
+        self.promised.fetch_sub(1, AcqRel);
+    }
+    pub(in crate::storage) fn has_promised(&self) -> bool {
+        self.promised.load(Acquire) > 0
     }
     /// Not replicated: it belongs to this server.
     pub fn local(&self) -> bool {
@@ -492,14 +560,6 @@ impl Drop for Editing<'_> {
         self.db.show(&self.cat); // and then the lock goes
     }
 }
-/// Profiler settings of one database.
-#[derive(Clone)]
-pub struct Profile {
-    pub level: i32,
-    pub slow_ms: i64,
-    pub sample: f64,
-    pub filter: Option<(Vec<u8>, crate::language::query::M)>,
-}
 
 /// A version that the log says was replaced: what was at the record until then, and what came. 0: nothing.
 struct Was {
@@ -562,9 +622,9 @@ impl Drop for Waits<'_> {
 pub struct Db {
     pub dir: PathBuf,
     /// Held while tidy() is at work.
-    pub(crate) tidying: Mutex<()>,
+    pub(in crate::storage) tidying: Mutex<()>,
     /// Held while indexes are saved.
-    pub saving: Mutex<()>,
+    pub(in crate::storage) saving: Mutex<()>,
     pub log: Arc<Log>,
     pub maker: crate::storage::cols::Maker,
     /// The catalog's entries as last saved, by hash: collections by id, then users and roles.
@@ -573,19 +633,19 @@ pub struct Db {
     past: Mutex<Past>,
     /// Counts the ends of transactions, for writes that wait for one.
     settled: Mutex<u64>,
-    pub ended: Condvar,
+    pub(in crate::storage) ended: Condvar,
     pub sessions: crate::storage::txn::Sessions,
     /// Everything up to this optime is on a majority of the members: no rollback goes back further.
-    pub committed: AtomicU64,
+    pub(in crate::storage) committed: AtomicU64,
     /// Bytes of log to keep as the oplog.
-    pub oplog: AtomicU64,
+    pub(in crate::storage) oplog: AtomicU64,
     /// Changes newer than this many seconds are kept too, however many there are.
-    pub hours: AtomicU64,
+    pub(in crate::storage) hours: AtomicU64,
     cat: Lock<Catalog>,
     /// Changes whenever the catalog does; lets threads keep their own collection lookups.
-    pub version: AtomicU64,
+    pub(in crate::storage) version: AtomicU64,
     /// The version that brought the last change to users or roles: a connection knows its rights until then.
-    pub people: AtomicU64,
+    pub(in crate::storage) people: AtomicU64,
     shown: Mutex<Shown>,
     pub window: crate::storage::mvcc::Window,
     dropped: Mutex<Vec<Arc<Coll>>>,
@@ -594,11 +654,9 @@ pub struct Db {
     /// Cleaning went on and on and gained nothing: until when to leave it.
     rest: Mutex<Option<Instant>>,
     /// Names that collections had, and until when, as long as a snapshot may ask for them.
-    pub moved: Mutex<Vec<(String, u64)>>,
-    pub profiles: RwLock<HashMap<String, Profile>>,
-    pub profiling: AtomicBool,
+    pub(in crate::storage) moved: Mutex<Vec<(String, u64)>>,
     pub started: std::time::Instant,
-    pub cleaned: AtomicU64,
+    pub(in crate::storage) cleaned: AtomicU64,
     /// The optime the catalog's file has everything up to, and whether the log has newer changes that could not be written there.
     filed: AtomicU64,
     behind: AtomicBool,
@@ -610,9 +668,9 @@ pub struct Db {
     /// The optimes at which the logs of other members end.
     away: Mutex<Vec<u64>>,
     /// Databases whose last collection was dropped, on members of a replica set.
-    pub emptied: Mutex<HashSet<String>>,
+    pub(in crate::storage) emptied: Mutex<HashSet<String>>,
     /// Keeps others out of the directory. The last field: it goes when everything else has.
-    pub lock: std::fs::File,
+    _lock: std::fs::File,
 }
 
 static COUNTERS: AtomicU64 = AtomicU64::new(0);
@@ -730,8 +788,8 @@ impl Fast {
             if !d.patch_again(&self.log).ok()? {
                 return None;
             }
-            let mut to = c.write();
-            (to.ids, to.patched, to.idx, to.bytes, to.by_id, to.kept) = (d.ids, d.patched, d.idx, d.bytes, d.by_id, d.kept);
+            let (d, mut to) = (d.0, c.write());
+            (to.0.ids, to.0.patched, to.0.idx, to.0.bytes, to.0.by_id, to.0.kept) = (d.ids, d.patched, d.idx, d.bytes, d.by_id, d.kept);
             c.note(&to);
             drop(to);
             cat.colls.insert(c.ns.clone(), Arc::new(c));
@@ -904,8 +962,8 @@ impl Db {
                 }
                 let (id, ns, c) = (c.id, c.ns.clone(), Arc::new(c));
                 let mut d = c.write();
-                (d.ids, d.bytes, _) = seen.remove(&id).unwrap_or_default();
-                d.patched = patches.remove(&id).unwrap_or_default();
+                (d.0.ids, d.0.bytes, _) = seen.remove(&id).unwrap_or_default();
+                d.0.patched = patches.remove(&id).unwrap_or_default();
                 if !d.patch_again(&log)? {
                     return Err(io::Error::other(format!("a change to a document of {ns} does not fit the document. {RESTORE}")));
                 }
@@ -961,8 +1019,6 @@ impl Db {
             stuck: Mutex::default(),
             rest: Mutex::default(),
             moved: Mutex::default(),
-            profiles: RwLock::default(),
-            profiling: AtomicBool::new(false),
             started: std::time::Instant::now(),
             cleaned: AtomicU64::new(0),
             filed: AtomicU64::new(stored.ts),
@@ -971,7 +1027,7 @@ impl Db {
             copying: Mutex::default(),
             away: Mutex::default(),
             emptied: Mutex::default(),
-            lock,
+            _lock: lock,
         };
         if kept.is_empty() && let Err(e) = std::fs::remove_file(db.dir.join("snapshots")) && e.kind() != io::ErrorKind::NotFound {
             return Err(e); // it would name snapshots nobody looks after from here on
@@ -989,6 +1045,47 @@ impl Db {
         }
         db.show(&db.cat.read(None).unwrap());
         Ok(Arc::new(db))
+    }
+    /// Everything up to this optime is on a majority of the members: no rollback goes back further.
+    pub fn committed(&self) -> u64 {
+        self.committed.load(SeqCst)
+    }
+    /// A majority has everything up to this optime. Says whether that is news.
+    pub fn commit_to(&self, ts: u64) -> bool {
+        self.committed.fetch_max(ts, SeqCst) < ts
+    }
+    /// Bytes of log that are kept as the oplog.
+    pub fn oplog_size(&self) -> u64 {
+        self.oplog.load(Acquire)
+    }
+    pub fn keep_oplog(&self, bytes: u64) {
+        self.oplog.store(bytes, Release);
+    }
+    /// Has the users and roles that the config servers have, on a router. They are not stored.
+    pub fn set_people(&self, users: Vec<User>, roles: Vec<Role>) {
+        let mut cat = self.change_catalog();
+        (cat.users, cat.roles) = (users, roles);
+        self.version.fetch_add(1, Release);
+    }
+    /// Keeps changes newer than this too, however many there are.
+    pub fn keep_seconds(&self, n: u64) {
+        self.hours.store(n, Release);
+    }
+    /// Changes whenever the catalog does.
+    pub fn version(&self) -> u64 {
+        self.version.load(Acquire)
+    }
+    /// The version that brought the last change to users or roles.
+    pub fn people_version(&self) -> u64 {
+        self.people.load(Acquire)
+    }
+    /// Segments cleaned since the start.
+    pub fn cleaned(&self) -> u64 {
+        self.cleaned.load(Relaxed)
+    }
+    /// A collection had this name until then; a snapshot from before may ask for it.
+    pub fn was_called(&self, ns: &str, until: u64) {
+        self.moved.lock().unwrap().push((ns.into(), until));
     }
     /// The catalog, for commands.
     pub fn catalog(&self) -> Res<Reading<'_, Catalog>> {
@@ -1068,7 +1165,8 @@ impl Db {
     }
     /// Gives back the memory of a database that is being closed. Threads that used it may remember its collections for long.
     pub fn clear(&self) {
-        for c in self.catalog().iter().flat_map(|c| c.colls.values()) {
+        let all: Vec<Arc<Coll>> = self.catalog().iter().flat_map(|c| c.colls.values()).cloned().collect();
+        for c in all {
             *c.write() = Data::default();
         }
     }
@@ -1105,7 +1203,7 @@ impl Db {
             }
             return Err(e);
         }
-        c.born.store(self.log.last().ts, Release);
+        c.set_born(self.log.last().ts);
         Ok(c)
     }
     /// A new collection that is not in the catalog yet.
@@ -1136,7 +1234,7 @@ impl Db {
         let mut waits = None;
         loop {
             let d = c.write();
-            if c.users.load(Acquire) == 0 && fit(c) {
+            if c.pins() == 0 && fit(c) {
                 return Ok(d);
             }
             drop(d);
@@ -1146,10 +1244,10 @@ impl Db {
     }
     /// The collection that had this name at an optime. One dropped since then is still there, marked as dropped.
     pub fn coll_at(&self, ns: &str, ts: u64) -> Res<Option<Arc<Coll>>> {
-        if let Some(c) = self.any(ns)?.filter(|c| c.born.load(Acquire) <= ts) {
+        if let Some(c) = self.any(ns)?.filter(|c| c.born() <= ts) {
             return Ok(Some(c));
         }
-        if let Some(c) = self.dropped.lock().unwrap().iter().find(|c| c.ns == ns && c.born.load(Acquire) <= ts && c.gone.load(Acquire) > ts) {
+        if let Some(c) = self.dropped.lock().unwrap().iter().find(|c| c.ns == ns && c.born() <= ts && c.gone() > ts) {
             return Ok(Some(c.clone()));
         }
         if self.moved.lock().unwrap().iter().any(|m| m.0 == ns && m.1 > ts) {
@@ -1176,7 +1274,7 @@ impl Db {
     /// Gives a collection or view other options.
     pub fn alter(&self, c: &Coll, change: impl FnOnce(&mut Options) -> Res<()>) -> Res<()> {
         let cat = self.change_catalog();
-        if c.drop.load(Acquire) {
+        if c.is_dropped() {
             return err(crate::base::err::MOVED, "");
         }
         let old = c.options();
@@ -1198,7 +1296,7 @@ impl Db {
             let Some(c) = self.catalog()?.colls.get(ns).cloned() else { return Ok(None) };
             let d = self.take(&c)?;
             let mut cat = self.change_catalog();
-            if c.drop.load(Acquire) {
+            if c.is_dropped() {
                 continue; // renamed or dropped meanwhile
             }
             cat.colls.remove(ns);
@@ -1285,11 +1383,11 @@ impl Db {
                 },
                 None => None,
             };
-            if old.as_ref().is_some_and(|o| o.users.load(Acquire) > 0) {
+            if old.as_ref().is_some_and(|o| o.pins() > 0) {
                 drop(lock);
                 drop(d);
                 self.wait()?;
-            } else if !c.drop.load(Acquire) {
+            } else if !c.is_dropped() {
                 match self.move_to(&c, &mut d, to, c.options(), replace, old.as_deref().zip(lock.as_deref().map(|d| d.ids.count as i64))) {
                     Err(e) if e.code == crate::base::err::MOVED => {} // the target is another one by now
                     r => return r,
@@ -1300,12 +1398,12 @@ impl Db {
     /// Gives a collection new limits. Without `indexes` it loses all but the one on _id.
     pub fn limit(&self, c: &Coll, capped: (i64, i64), indexes: bool) -> Res<()> {
         let mut d = self.take(c)?;
-        let idx = if indexes { vec![] } else { std::mem::take(&mut d.idx) };
+        let idx = if indexes { vec![] } else { std::mem::take(&mut d.0.idx) };
         let mut options = (*c.options()).clone();
         options.capped = Some(capped);
         let r = self.move_to(c, &mut d, &c.ns, Arc::new(options), true, Some((c, 0)));
         if r.is_err() && !indexes {
-            d.idx = idx;
+            d.0.idx = idx;
         }
         r
     }
@@ -1313,7 +1411,7 @@ impl Db {
     /// caller, and how many documents it has. If that is another one by then, MOVED.
     fn move_to(&self, c: &Coll, d: &mut Data, to: &str, options: Arc<Options>, replace: bool, there: Option<(&Coll, i64)>) -> Res<()> {
         let mut cat = self.change_catalog();
-        if c.drop.load(Acquire) || cat.colls.get(to).map(Arc::as_ptr) != there.map(|t| std::ptr::from_ref(t.0)) {
+        if c.is_dropped() || cat.colls.get(to).map(Arc::as_ptr) != there.map(|t| std::ptr::from_ref(t.0)) {
             return err(crate::base::err::MOVED, "");
         }
         if cat.colls.contains_key(to) && !replace {
@@ -1321,7 +1419,7 @@ impl Db {
         }
         d.drop_half_by_id();
         // Their builders find them gone from the old Coll and give up; the new one would hold them half built for good.
-        d.idx.retain(Index::done);
+        d.0.idx.retain(Index::done);
         let here = cat.colls.remove(&c.ns);
         let old = cat.colls.remove(to);
         let new = Arc::new(Coll::new(c.id, to, c.uuid, options, std::mem::take(d)));
@@ -1333,12 +1431,12 @@ impl Db {
             cat.colls.remove(to);
             cat.colls.extend(old.map(|o| (to.to_string(), o)));
             cat.colls.extend(here.map(|h| (c.ns.clone(), h)));
-            std::mem::swap(d, &mut new.write());
+            std::mem::swap(d, &mut new.write_new());
             return Err(e);
         }
         // under a new name it is there from now on: who reads at an earlier time must not find it
-        new.born.store(if c.ns == to { c.born.load(Acquire) } else { self.log.last().ts }, Release);
-        new.altered.store(c.altered.load(Acquire), Release);
+        new.set_born(if c.ns == to { c.born() } else { self.log.last().ts });
+        new.set_altered(c.altered());
         c.drop.store(true, Release);
         if self.log.replicated() {
             self.moved.lock().unwrap().push((c.ns.clone(), self.log.last().ts));
@@ -1565,7 +1663,7 @@ impl Data {
     }
     /// The indexes that hold (or should hold) this record.
     fn trees(&mut self, rid: u32) -> impl Iterator<Item = &mut Index> {
-        self.idx.iter_mut().chain(self.by_id.iter_mut().map(|b| &mut **b)).filter(move |i| rid < i.upto)
+        self.0.idx.iter_mut().chain(self.0.by_id.iter_mut().map(|b| &mut **b)).filter(move |i| rid < i.upto)
     }
     /// The index of this name, _id_ too, whether it is finished or not.
     pub fn index(&self, name: &str) -> Option<&Index> {
@@ -1650,7 +1748,7 @@ impl Data {
     /// Drops the indexes that cannot take this document. Another member wrote it after it had dropped them, and only the record
     /// that says so is still to come.
     pub fn yield_to(&mut self, rid: u32, doc: &[u8]) {
-        self.idx.retain(|i| i.keys(doc).is_ok_and(|k| Self::check_unique(i, &k, rid, "", EMPTY).is_ok()));
+        self.0.idx.retain(|i| i.keys(doc).is_ok_and(|k| Self::check_unique(i, &k, rid, "", EMPTY).is_ok()));
     }
     /// Refuses keys another document already has in a unique index.
     fn check_unique(i: &Index, k: &Keys, me: u32, ns: &str, doc: &[u8]) -> Res<()> {
@@ -1754,8 +1852,8 @@ mod tests {
         let mut d = Data::default();
         assert!(d.index("_id_").is_none());
         let def = Def { name: "a_1".into(), ..d.id_def() };
-        d.idx.push(Index { upto: 0, ..Index::new(def) });
-        d.by_id = Some(Box::new(Index::new(d.id_def())));
+        d.0.idx.push(Index { upto: 0, ..Index::new(def) });
+        d.0.by_id = Some(Box::new(Index::new(d.id_def())));
         assert!(d.index("a_1").is_some_and(|i| !i.done()));
         assert_eq!(d.index("_id_").unwrap().def.name, "_id_");
         assert!(d.index("b_1").is_none());

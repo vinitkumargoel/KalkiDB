@@ -166,7 +166,7 @@ pub fn pull(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
     }
     drop(_still);
-    let safe = srv.db.committed.load(Acquire);
+    let safe = srv.db.committed();
     let most = Duration::from_millis(opt_int(b, "wait", 0).max(0) as u64);
     if verdict.is_empty() {
         r.marks.lock().unwrap().insert(who, next);
@@ -389,7 +389,7 @@ impl Repl {
             o.i64("term", term);
             put_stamp(o, "after", after);
             o.i64("skip", skip as i64);
-            o.i64("known", srv.db.committed.load(Acquire) as i64);
+            o.i64("known", srv.db.committed() as i64);
             o.i64("wait", wait.as_millis() as i64);
             o.str("$db", "admin");
         });
@@ -501,7 +501,7 @@ impl Repl {
             self.committed(srv, (opt_int(&d, "safe", 0) as u64).min(db.log.last().ts));
             srv.wrote();
             let mut st = self.lock();
-            if st.kept.copied.is_some_and(|c| c <= db.committed.load(Acquire)) {
+            if st.kept.copied.is_some_and(|c| c <= db.committed()) {
                 self.update(&mut st, |k| k.copied = None)?;
             }
         }
@@ -594,7 +594,7 @@ impl Repl {
     /// The newest record that both have, if there is one.
     fn find_common(&self, srv: &Server, p: &mut Peer) -> Res<Option<u64>> {
         let log = &srv.db.log;
-        let safe = srv.db.committed.load(Acquire);
+        let safe = srv.db.committed();
         let mut own: Vec<(u64, u32)> = vec![];
         {
             let _still = log.reading.read().unwrap();

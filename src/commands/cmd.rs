@@ -15,6 +15,7 @@ use crate::base::chance;
 use crate::base::fail;
 use crate::base::lock::Mutex;
 use crate::commands::admin;
+use crate::commands::admin::profile::Profiles;
 use crate::pipeline::agg::{self, Agg, Env, Stage};
 use crate::commands::analyze;
 use crate::commands::apply;
@@ -159,6 +160,8 @@ pub struct Server {
     /// Most clients at a time, and how many were turned away.
     pub max_conns: i64,
     pub refused: AtomicI64,
+    /// What the profiler records.
+    pub profiles: Profiles,
     /// What autoCompact asked for: megabytes to win and whether once only.
     pub compacting: Mutex<Option<(i64, bool)>>,
     /// The sharded cluster it belongs to.
@@ -195,6 +198,7 @@ impl Server {
             expired: Arc::default(),
             max_conns,
             refused: AtomicI64::new(0),
+            profiles: Profiles::default(),
             compacting: Mutex::default(),
             mesh,
         }
@@ -697,7 +701,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         return fail(&Err { code: UNAUTHORIZED, msg: format!("{name} may only be run against the admin database."), extra: vec![] }, o);
     }
     let mut cx = Cx::new(srv, sess, stats, body, seqs, db, name, arg, Run::default(), until);
-    let profiling = srv.db.profiling.load(Relaxed);
+    let profiling = srv.profiles.any();
     cx.run.unchecked = matches!(name, "aggregate" | "mapReduce" | "mapreduce") && opt_bool(body, "bypassDocumentValidation", false);
     // one of 16 short commands is timed for all of them
     let weight = if pooled { 1 } else { 16 * (stats.get(status::REQUESTS) % 16 == 0) as u64 };
@@ -1181,7 +1185,7 @@ impl<'a> Cx<'a> {
     }
     /// Works the signed-in users' rights out again after any change to users or roles.
     pub fn refresh(&mut self) -> Res<()> {
-        let v = self.srv.db.people.load(Acquire);
+        let v = self.srv.db.people_version();
         if self.sess.ver != v {
             if self.sess.ids.iter().any(auth::is_member) {
                 (self.sess.privs, self.sess.ver) = (rights::all(), v);
@@ -1371,7 +1375,7 @@ impl<'a> Cx<'a> {
         if let Some(r) = self.srv.repl.as_ref().filter(|r| !r.several()) {
             r.commit(self.srv);
         }
-        if db.committed.load(Acquire) >= t {
+        if db.committed() >= t {
             return Ok(());
         }
         db.log.ask_sync(db.log.written());
@@ -1397,7 +1401,7 @@ impl<'a> Cx<'a> {
                 after = after.max(db.window.start());
             }
         }
-        let safe = db.committed.load(Acquire);
+        let safe = db.committed();
         if safe >= after
             && safe > 0
             && let Some(snap) = db.log.snapshot(Some(safe))

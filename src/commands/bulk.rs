@@ -11,7 +11,6 @@ use crate::commands::status;
 use crate::storage::store::{USED, valid_db};
 use crate::language::update::Update;
 use crate::base::work;
-use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
 const AT: Names = Names { name: "bulkWrite.ops", q: b"filter", u: b"updateMods", c: b"constants" };
@@ -157,7 +156,7 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ordered = cx.ordered();
     let mut all = Results { list: vec![], errors_only: opt_bool(cx.body, "errorsOnly", false), silent: cx.silent(), alone: false, failed: 0, inserted: 0, matched: 0, modified: 0, upserted: 0, deleted: 0, concern: None };
     let mut i = 0;
-    let profiled = cx.srv.db.profiling.load(Relaxed) && !router::on();
+    let profiled = cx.srv.profiles.any() && !router::on();
     while i < many && !(ordered && all.failed > 0) {
         let Op(does, at, s) = ops[i];
         let ns = names[at];

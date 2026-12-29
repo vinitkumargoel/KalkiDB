@@ -223,11 +223,11 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
     let mut doubles = vec![];
     for (id, (c, defs)) in &mut colls {
         let mut d = c.write();
-        d.ids = seen.remove(id).unwrap_or_default();
+        d.0.ids = seen.remove(id).unwrap_or_default();
         let rule = d.rule;
-        d.ids.settle(c.capped.is_some());
+        d.0.ids.settle(c.capped.is_some());
         let table = collation::under(rule, || d.ids.table(&old.log));
-        d.ids.join(table);
+        d.0.ids.join(table);
         if !d.loose {
             // an old version that came back, because what replaced it or its removal is lost, may be in the way of a newer one
             for rid in d.ids.all() {
@@ -237,7 +237,7 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
                     let gone = if old.age(off) < old.age(d.ids.off(other).unwrap()) { rid } else { other };
                     let hash = d.by_rule(|| id.hash());
                     doubles.push(d.ids.off(gone).unwrap());
-                    d.ids.remove(gone, hash, 0);
+                    d.0.ids.remove(gone, hash, 0);
                 }
             }
         }
@@ -368,7 +368,8 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
     let n = colls.len();
     drop(colls);
     let db = Db::open(to.to_str().unwrap_or_default(), false, None)?;
-    let got: usize = db.catalog()?.colls.values().map(|c| c.read().ids.count).sum();
+    let all: Vec<Arc<Coll>> = db.catalog()?.colls.values().cloned().collect();
+    let got: usize = all.iter().map(|c| c.read().ids.count).sum();
     if got != docs {
         return no(format!("the copy opens, but has {got} documents instead of {docs}"));
     }

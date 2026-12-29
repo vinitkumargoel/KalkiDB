@@ -81,7 +81,7 @@ impl Promises {
 /// Gives back what a transaction that had promised kept others from.
 pub fn let_go(db: &Db, part: &SessionPart, o: &Open) {
     let c = o.view.txn.as_ref().unwrap();
-    c.changed().iter().for_each(|x| _ = x.promised.fetch_sub(1, AcqRel));
+    c.changed().iter().for_each(|x| x.unpromise());
     c.settle(db);
     db.sessions.promises.drop(part);
 }

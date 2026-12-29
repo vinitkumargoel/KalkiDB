@@ -27,14 +27,14 @@ impl Data {
                 x.freed(key, w.until);
             }
         }
-        self.extra = Some(x);
+        self.0.extra = Some(x);
     }
     /// Forgets some of the versions no snapshot needs any more. True when there are more of them.
     pub fn trim(&mut self, log: &Log) -> bool {
-        let Some(x) = &mut self.extra else { return false };
+        let Some(x) = &mut self.0.extra else { return false };
         let oldest = log.oldest();
         if x.trim(oldest) {
-            self.extra = None;
+            self.0.extra = None;
             return false;
         }
         x.stale(oldest)
@@ -42,9 +42,9 @@ impl Data {
     /// Remembers what a record held until now, for the snapshots that are open.
     #[cold]
     pub(super) fn remember(&mut self, log: &Log, f: impl FnOnce(&mut Extra)) {
-        let x = self.extra.get_or_insert_default();
+        let x = self.0.extra.get_or_insert_default();
         // what came before an index was complete has not been compared with its keys
-        self.idx.iter_mut().chain(self.by_id.as_deref_mut()).filter(|i| i.done() && i.from == u64::MAX).for_each(|i| i.from = x.last());
+        self.0.idx.iter_mut().chain(self.0.by_id.as_deref_mut()).filter(|i| i.done() && i.from == u64::MAX).for_each(|i| i.from = x.last());
         f(x);
         if x.long() {
             self.trim(log);
@@ -63,6 +63,10 @@ impl Data {
             Some(x) if !x.keys.is_empty() && x.keys.get(&k()).is_some_and(|t| t.0 != me && (t.1 || !added)) => err(WAIT, ""),
             _ => Ok(()),
         }
+    }
+    /// See [Ids::next_rids].
+    pub fn next_rids(&mut self) -> Option<impl Fn(usize) -> u32 + use<>> {
+        self.0.ids.next_rids()
     }
     /// Stores a new document, which must have an _id. WAIT: a transaction is in the way.
     pub fn insert(&mut self, log: &Log, c: &Coll, doc: &[u8]) -> Res<u32> {
@@ -107,10 +111,10 @@ impl Data {
                 work::fits(doc.len() * 4)?; // it may be one array, and each element a key
             }
         }
-        self.ids.up = c.capped.is_some();
-        let Some(rid) = at.or_else(|| self.ids.next_rid(None)) else { return err(INTERNAL_ERROR, "the collection has reached 4 billion documents") };
+        self.0.ids.up = c.capped.is_some();
+        let Some(rid) = at.or_else(|| self.0.ids.next_rid(None)) else { return err(INTERNAL_ERROR, "the collection has reached 4 billion documents") };
         let mut keys = Vec::with_capacity(self.idx.len() + 1);
-        let extra = std::mem::take(&mut self.extra);
+        let extra = std::mem::take(&mut self.0.extra);
         let r: Res<()> = self.trees(rid).try_for_each(|i| {
             let k = i.keys(doc)?;
             let claimed = |added| if i.def.unique && extra.is_some() { k.v.iter().try_for_each(|k| Self::key_claimed(&extra, me, added, || unique_key(&i.def.name, k))) } else { Ok(()) };
@@ -120,7 +124,7 @@ impl Data {
             keys.push(k);
             Ok(())
         });
-        self.extra = extra;
+        self.0.extra = extra;
         r?;
         if at.is_none() && me == 0 {
             c.room_for(keys.iter())?;
@@ -132,17 +136,17 @@ impl Data {
     }
     /// Makes a document in the log part of the collection.
     pub(super) fn enter(&mut self, log: &Log, rid: u32, hash: u64, keys: Vec<Keys>, doc: &[u8], p: Place) {
-        self.busy = true;
-        self.ids.note(rid, &get(doc, b"_id").unwrap());
-        self.ids.add(rid, hash, p.off);
+        self.0.busy = true;
+        self.0.ids.note(rid, &get(doc, b"_id").unwrap());
+        self.0.ids.add(rid, hash, p.off);
         work::keyed(1, 0); // of _id
         for (i, k) in self.trees(rid).zip(keys) {
             work::keyed(k.v.len(), 0);
             i.put(k, rid);
         }
-        self.busy = false;
-        self.bytes += doc.len() as u64;
-        self.ver += 1;
+        self.0.busy = false;
+        self.0.bytes += doc.len() as u64;
+        self.0.ver += 1;
         if p.keep {
             self.remember(log, |x| x.replaced(rid, p.ts, 0, false));
         }
@@ -151,7 +155,7 @@ impl Data {
     /// there, and who wants _id order would wait for it for ever.
     pub fn drop_half_by_id(&mut self) {
         if self.by_id.as_ref().is_some_and(|i| !i.done()) {
-            self.by_id = None;
+            self.0.by_id = None;
         }
     }
     /// Stores several documents at the same moment and says when that was. None: something is in the way of one of them, or
@@ -182,7 +186,7 @@ impl Data {
         }
         let mut g = log.group(size, 1).ok()?;
         for (n, (m, (hash, keys))) in docs.iter().zip(found).enumerate() {
-            let rid = self.ids.next_rid(None).unwrap(); // there is room, see above
+            let rid = self.0.ids.next_rid(None).unwrap(); // there is room, see above
             let p = g.put(PUT, c.id, rid, &m.doc, 0, m.flags, &m.extras, n + 1 == docs.len());
             self.enter(log, rid, hash, keys, &m.doc, p);
         }
@@ -192,7 +196,7 @@ impl Data {
     pub fn evict(&mut self, log: &Log, c: &Coll) -> Res<()> {
         if let Some((size, max)) = c.capped {
             while self.ids.count > 1 && (self.bytes as i64 > size || max > 0 && self.ids.count as i64 > max) {
-                let oldest = self.ids.oldest().unwrap();
+                let oldest = self.0.ids.oldest().unwrap();
                 oplog::hidden(true);
                 let r = self.remove(log, c, oldest);
                 oplog::hidden(false);
@@ -206,7 +210,7 @@ impl Data {
         if self.patched.is_empty() {
             return;
         }
-        match self.patched.remove(&rid) {
+        match self.0.patched.remove(&rid) {
             Some(p) if keep => log.dead(p),
             Some(p) => log.unpatch(off, p),
             None => {}
@@ -228,11 +232,11 @@ impl Data {
         work::check()?;
         work::change()?;
         let Some(p) = log.patch(c.id, rid, off, self.patched.get(&rid).copied(), edits)? else { return Ok(false) };
-        if let Some(old) = self.patched.insert(rid, p) {
+        if let Some(old) = self.0.patched.insert(rid, p) {
             log.dead(old);
         }
-        self.ids.changed(rid, off);
-        self.ver += 1;
+        self.0.ids.changed(rid, off);
+        self.0.ver += 1;
         Ok(true)
     }
     /// Swaps a document for its new version (same _id).
@@ -255,7 +259,7 @@ impl Data {
         if doc.len() > 1 << 20 && !self.idx.is_empty() && me == 0 && chooses(log) {
             work::fits(doc.len() * 4)?;
         }
-        let extra = std::mem::take(&mut self.extra);
+        let extra = std::mem::take(&mut self.0.extra);
         let r: Res<()> = self.trees(rid).enumerate().try_for_each(|(n, i)| {
             // untouched fields mean untouched keys
             if i.def.partial.is_none()
@@ -281,7 +285,7 @@ impl Data {
             change.push((n, a, b));
             Ok(())
         });
-        self.extra = extra;
+        self.0.extra = extra;
         r?;
         if me == 0 && work::crowded() && chooses(log) {
             let size = |k: &Keys| k.v.iter().map(|k| k.len() + 6).sum::<usize>();
@@ -297,8 +301,8 @@ impl Data {
         let had = old.len();
         let patch = if edits.is_empty() { None } else { log.patch(c.id, rid, old_off, self.patched.get(&rid).copied(), edits)? };
         let p = if patch.is_some() { Place { off: old_off, ts: 0, keep: false } } else { put(PUT, rid, doc)? };
-        self.busy = true;
-        self.ids.changed(rid, p.off);
+        self.0.busy = true;
+        self.0.ids.changed(rid, p.off);
         let moves = !change.is_empty();
         let mut change = change.into_iter().peekable();
         let mut freed = vec![];
@@ -318,11 +322,11 @@ impl Data {
                 i.add(&full(k));
             }
         }
-        self.busy = false;
-        self.bytes = self.bytes + doc.len() as u64 - had as u64;
-        self.ver += 1;
+        self.0.busy = false;
+        self.0.bytes = self.bytes + doc.len() as u64 - had as u64;
+        self.0.ver += 1;
         if let Some(at) = patch {
-            if let Some(was) = self.patched.insert(rid, at) {
+            if let Some(was) = self.0.patched.insert(rid, at) {
                 log.dead(was);
             }
             return Ok(());
@@ -387,7 +391,7 @@ impl Data {
     pub(super) fn leave(&mut self, log: &Log, rid: u32, keys: Vec<Keys>, p: Place) {
         let off = self.ids.off(rid).unwrap();
         let old = log.rec(off).data;
-        self.busy = true;
+        self.0.busy = true;
         let mut freed = vec![];
         work::keyed(0, 1); // of _id
         for (i, k) in self.trees(rid).zip(keys) {
@@ -400,12 +404,12 @@ impl Data {
                 i.cut_out(&k);
             }
         }
-        self.bytes -= old.len() as u64;
+        self.0.bytes -= old.len() as u64;
         let id = get(old, b"_id").unwrap_or(El::MISSING);
         let hash = self.by_rule(|| id.hash());
-        self.ids.remove(rid, hash, p.ts);
+        self.0.ids.remove(rid, hash, p.ts);
         let id_key = if p.keep { self.by_rule(|| id_key_of(&id)) } else { vec![] };
-        self.busy = false;
+        self.0.busy = false;
         if self.ids.count == 0 {
             // an empty index can forget what it once held
             for i in self.trees(0).filter(|i| i.late.is_none()) {
@@ -414,7 +418,7 @@ impl Data {
                 *i = Index { uses: AtomicU64::new(uses), since, upto, born, from, ..Index::new(def) };
             }
         }
-        self.ver += 1;
+        self.0.ver += 1;
         log.dead(off);
         self.unpatch(log, rid, off, p.keep);
         if p.keep {

@@ -432,7 +432,7 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (used, live) = srv.db.log.usage(&[]);
     put("kalkidb/logBytes", used as i64);
     put("kalkidb/liveBytes", live as i64);
-    put("kalkidb/segmentsCleaned", srv.db.cleaned.load(Relaxed) as i64);
+    put("kalkidb/segmentsCleaned", srv.db.cleaned() as i64);
     put("kalkidb/changedPages", srv.db.log.patched_pages() as i64);
     put("kalkidb/segmentsCompressed", srv.db.log.shrunk.load(Relaxed) as i64);
     let [before, now] = srv.db.log.packed();

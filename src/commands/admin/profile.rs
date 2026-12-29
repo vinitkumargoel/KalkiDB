@@ -1,6 +1,54 @@
 //! The profiler: the profile command, and the entries that system.profile and the slow query log are made of.
 use crate::types::bson::doc;
 use super::*;
+use std::collections::HashMap;
+use std::sync::RwLock;
+use std::sync::atomic::AtomicBool;
+
+/// Profiler settings of one database.
+#[derive(Clone)]
+pub struct Profile {
+    level: i32,
+    slow_ms: i64,
+    sample: f64,
+    filter: Option<(Vec<u8>, query::M)>,
+}
+impl Profile {
+    pub fn records(&self) -> bool {
+        self.level > 0
+    }
+}
+/// Those of all databases that have any.
+#[derive(Default)]
+pub struct Profiles {
+    by_db: RwLock<HashMap<String, Profile>>,
+    /// Does any of them record? Every command asks.
+    on: AtomicBool,
+}
+impl Profiles {
+    #[inline]
+    pub fn any(&self) -> bool {
+        self.on.load(Relaxed)
+    }
+    pub fn of(&self, db: &str) -> Option<Profile> {
+        self.by_db.read().unwrap().get(db).cloned()
+    }
+    /// Changes the settings of a database, from `fresh` if it has none, and returns those from before.
+    fn change(&self, db: &str, fresh: Profile, how: impl FnOnce(&mut Profile)) -> Profile {
+        let mut all = self.by_db.write().unwrap();
+        let p = all.entry(db.into()).or_insert(fresh);
+        let was = p.clone();
+        how(p);
+        self.on.store(all.values().any(Profile::records), Relaxed);
+        was
+    }
+    /// The database is gone, and its settings with it.
+    pub fn forget(&self, db: &str) {
+        let mut all = self.by_db.write().unwrap();
+        all.remove(db);
+        self.on.store(all.values().any(Profile::records), Relaxed);
+    }
+}
 
 pub(super) fn set_profile(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[("profile", "n!"), ("slowms", "n"), ("sampleRate", "n")])?;
@@ -30,25 +78,22 @@ pub(super) fn set_profile(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if (1..=2).contains(&level) && cx.srv.db.coll(&ns)?.is_none() {
             cx.srv.db.create(&ns, Options { capped: Some((1 << 20, 0)), ..Default::default() })?;
         }
-        let mut all = cx.srv.db.profiles.write().unwrap();
-        let p = all.entry(cx.db.into()).or_insert(fresh);
-        was = p.clone();
-        p.filter = filter.unwrap_or(p.filter.take());
-        p.slow_ms = opt_int(cx.body, "slowms", p.slow_ms);
-        if slow {
-            crate::commands::recent::limit(p.slow_ms.clamp(0, 3_600_000)); // as in MongoDB, this one is for all databases
-        }
-        p.sample = sample.unwrap_or(p.sample);
-        if (0..=2).contains(&level) {
-            p.level = level as i32;
-        }
-        let on = all.values().any(|p| p.level > 0);
-        cx.srv.db.profiling.store(on, Relaxed);
+        was = cx.srv.profiles.change(cx.db, fresh, |p| {
+            p.filter = filter.unwrap_or(p.filter.take());
+            p.slow_ms = opt_int(cx.body, "slowms", p.slow_ms);
+            if slow {
+                crate::commands::recent::limit(p.slow_ms.clamp(0, 3_600_000)); // as in MongoDB, this one is for all databases
+            }
+            p.sample = sample.unwrap_or(p.sample);
+            if (0..=2).contains(&level) {
+                p.level = level as i32;
+            }
+        });
     } else {
         if !cx.may(&On::Db(cx.db), "enableProfiler") {
             cx.need(On::Ns(cx.db, "system.profile"), "find")?;
         }
-        was = cx.srv.db.profiles.read().unwrap().get(cx.db).cloned().unwrap_or(fresh);
+        was = cx.srv.profiles.of(cx.db).unwrap_or(fresh);
     }
     o.i32("was", was.level);
     o.int("slowms", was.slow_ms);
@@ -156,7 +201,7 @@ fn note_entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<
     if PASSED.contains(&cx.name) || part && cx.command.is_none() || cx.name == "aggregate" && cx.streams() {
         return;
     }
-    let Some(p) = cx.srv.db.profiles.read().unwrap().get(cx.db).cloned() else { return };
+    let Some(p) = cx.srv.profiles.of(cx.db) else { return };
     let ms = took.as_millis() as i64;
     if p.level == 0 || cx.arg.as_str() == Some("system.profile") || p.level == 1 && p.filter.is_none() && (ms < p.slow_ms || p.sample < 1.0 && crate::base::chance::random() >= p.sample) {
         return;

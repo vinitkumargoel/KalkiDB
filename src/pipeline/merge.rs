@@ -16,7 +16,7 @@ use crate::storage::store::{Coll, Data, valid_db};
 use crate::language::update::Update;
 use crate::base::work::{self, Mem};
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Acquire;
+
 
 const NAME: &str = "$merge";
 /// Most bytes and documents read before they are written, and documents written each time the collection is locked.
@@ -113,7 +113,7 @@ impl Merge {
                 break;
             };
             let mut d = c.change()?;
-            if c.drop.load(Acquire) {
+            if c.is_dropped() {
                 continue; // it was dropped meanwhile, which is as if it never was
             }
             let which = self.r.index(Some(&c), &d)?;
