@@ -8,10 +8,10 @@
 //! the random bytes, so the number of a chunk can be its nonce. The object's name and the first word of the chunk are proven too: an
 //! object can't be cut short, or take the place of another one. Without a key the proof is a part of a SHA-256 over the same.
 //! It finds damage, but nobody who means harm.
+use crate::sys::{self, DirBuilderExt, OpenOptionsExt};
 use aws_lc_rs::{aead, digest, hkdf, hmac};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 mod s3;
@@ -114,7 +114,7 @@ impl Place for Folder {
             let mut d = dir;
             while d != self.root {
                 d = d.parent().unwrap();
-                File::open(d)?.sync_all()?;
+                sys::sync_dir(d)?;
             }
         }
         let part = dir.join(format!(".{last}.{}.part", crate::hash::hex(&crate::bson::random_bytes::<6>())));
@@ -123,8 +123,8 @@ impl Place for Folder {
             io::copy(from, &mut f)?;
             f.sync_all()?;
             there()?;
-            std::fs::rename(&part, &to)?;
-            File::open(dir)?.sync_all()
+            sys::replace(&part, &to)?;
+            sys::sync_dir(dir)
         })();
         if r.is_err() {
             let _ = std::fs::remove_file(&part);

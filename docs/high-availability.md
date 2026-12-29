@@ -23,7 +23,7 @@ Times are for three members at the default settings.
 | **The server is stopped** or updated | hands over first; writes pause for less than 0.1 s | |
 | **The process crashes,** the machine still answers | the others notice that nobody listens there and elect a new primary, in about a second | |
 | **The machine or its network is gone** | the others wait for 10 seconds, as the silence may be short, then elect. `settings.electionTimeoutMillis` changes that | replace the machine |
-| **The disk stops answering,** without an error | after 10 to 11 seconds without a finished write the primary hands over and cuts its connections, so that clients move on. Until the disk answers it is `RECOVERING` | look at the disk |
+| **The disk stops answering,** without an error | after 10 to 13 seconds without a finished write the primary hands over and cuts its connections, so that clients move on. Until the disk answers it is `RECOVERING`. If the write hangs where nothing goes on without it, the server ends itself instead | look at the disk |
 | **The disk gives errors** | the server ends, and the others go on as after a crash | replace the disk |
 | **Half of the network is cut off** | the side with the majority goes on. A primary on the other side steps down; what it had not confirmed is undone and saved under `rollback/` | |
 | **A member was away for hours** | the others keep the log it needs, up to 8 GB more than `--oplogSize` and only while their disks have room. It catches up | |

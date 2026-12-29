@@ -2,15 +2,16 @@
 //! same keys, and nothing short of all the source decides that: the data files compiled into it too, such as src/collation.bin.
 use std::path::{Path, PathBuf};
 
-/// `not`: the dashboard's pages, which no key depends on. With them, each change to a page would have every index built again.
-fn files(dir: &Path, not: &Path, all: &mut Vec<PathBuf>) {
+/// `not`: the dashboard's pages and the command line's side, which no key depends on. With them, each change to a page would have
+/// every index built again.
+fn files(dir: &Path, not: &[PathBuf], all: &mut Vec<PathBuf>) {
     for e in std::fs::read_dir(dir).unwrap() {
         let p = e.unwrap().path();
         if p.is_dir() {
-            if p != not {
+            if !not.contains(&p) {
                 files(&p, not, all);
             }
-        } else {
+        } else if !not.contains(&p) {
             all.push(p);
         }
     }
@@ -21,7 +22,7 @@ fn main() {
     let src = here.ancestors().map(|d| d.join("src")).find(|s| s.join("store.rs").exists()).expect("the source of the database");
     println!("cargo:rerun-if-changed={}", src.display());
     let mut all = vec![];
-    files(&src, &src.join("web"), &mut all);
+    files(&src, &["web", "shell", "shell.rs", "cli", "cli.rs", "client.rs", "sys/terminal.rs"].map(|f| src.join(f)), &mut all);
     all.sort();
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let mut add = |b: &[u8]| {

@@ -17,7 +17,7 @@ pub(super) fn segments(dir: &Path) -> io::Result<Vec<(usize, PathBuf)>> {
 pub(super) fn header(file: &File) -> io::Result<[u8; SHDR as usize]> {
     let mut h = [0; SHDR as usize];
     if file.metadata()?.len() >= SHDR {
-        std::os::unix::fs::FileExt::read_exact_at(file, &mut h, 0)?;
+        file.read_exact_at(&mut h, 0)?;
     }
     Ok(h)
 }
@@ -56,7 +56,6 @@ pub fn readable(dir: &Path) -> io::Result<()> {
 /// to readers, but no later flush would try again, and what is confirmed after it would be lost together with it. So everything
 /// behind the place up to which the log was certainly on disk is written once more.
 pub fn settle(dir: &std::path::Path) -> io::Result<()> {
-    use std::os::unix::fs::FileExt;
     let sure = read_list(dir)?.map_or(0, |l| l.0.0);
     let mut b = vec![0; 1 << 20];
     for e in std::fs::read_dir(dir)? {
@@ -81,7 +80,7 @@ pub fn settle(dir: &std::path::Path) -> io::Result<()> {
         }
         file.sync_all()?;
     }
-    File::open(dir)?.sync_all()
+    sys::sync_dir(dir)
 }
 
 /// What a segment's header says.
@@ -94,6 +93,8 @@ pub(super) struct Head {
     pub(super) inside: bool,
     /// The file "list" was there before it.
     pub(super) listed: bool,
+    /// Where its records end, where the file is longer than that. 0: it isn't.
+    pub(super) end: u64,
     /// The newest optime before it, in case all records that have one are cleaned away.
     pub(super) start: Stamp,
 }
@@ -105,7 +106,7 @@ impl Head {
         }
         let known = sum_before(h) == rd32(&h[60..]);
         let start = if known { Stamp { ts: rd64(&h[48..]), term: rd32(&h[56..]), ..NEVER } } else { NEVER };
-        Some(Head { seq: rd64(&h[8..]), want: rd64(&h[16..]), safe: h[40] == 1, inside: h[24] == 1, listed: h[30] == 1, start })
+        Some(Head { seq: rd64(&h[8..]), want: rd64(&h[16..]), safe: h[40] == 1, inside: h[24] == 1, listed: h[30] == 1, end: rd32(&h[44..]) as u64, start })
     }
 }
 impl Log {
@@ -187,7 +188,7 @@ impl Log {
             let Some((slot, mut file, len, head)) = found.remove(seq) else { break };
             log.mount(slot, &file)?;
             // read from one end to the other now, and the first to go when memory is full
-            log.advise(slot, libc::MADV_SEQUENTIAL);
+            log.advise(slot, sys::Read::InOrder);
             log.segs[slot].seq.store(*seq, Relaxed);
             if !head.inside {
                 // of a group that goes on in here the end may be missing, and then it never happened
@@ -257,7 +258,8 @@ impl Log {
             let is_last = i + 1 == seqs.len();
             if !is_last {
                 let next = found.get(&(seq + 1));
-                let (want, safe) = next.map_or((len, true), |n| (n.3.want, n.3.safe));
+                let own = if head.end != 0 { head.end } else { len };
+                let (want, safe) = next.map_or((own, true), |n| (n.3.want, n.3.safe));
                 if pos != want {
                     if safe {
                         return Err(io::Error::other(format!("segment {slot:05}.seg is damaged at byte {pos} of {want}. {RESTORE}")));
@@ -286,13 +288,13 @@ impl Log {
                         eprintln!("recovery: intact records followed it; they were not on disk when the server stopped, or the file was damaged later. Saved as {}", to.display());
                     }
                 }
-                file = log.own_file(slot, file, pos)?;
+                file = log.own_file(slot, file, pos, false)?;
             }
             if let Some(n) = found.get(&(seq + 1)).filter(|n| !n.3.safe && !only) {
                 // The process ended before it had flushed this segment. What is written from now on is confirmed on its own flush, so
                 // a power cut must not take this one, and with it all that follows.
                 file.sync_all()?;
-                std::os::unix::fs::FileExt::write_all_at(&File::options().write(true).open(log.path(n.0))?, &[1], 40)?;
+                File::options().write(true).open(log.path(n.0))?.write_all_at(&[1], 40)?;
             }
             before.extend(last.take().map(|x: (usize, u64, u64, File)| (x.0, x.1)));
             last = Some((slot, *seq, pos, file));
@@ -308,6 +310,7 @@ impl Log {
             let (to, pos) = ((off / SEG) as usize, off % SEG);
             // every segment, oldest first; those from here on lose their records
             let mut all: Vec<(usize, u64)> = before.into_iter().chain(last.map(|x| (x.0, x.1))).chain(found.iter().map(|(seq, x)| (x.0, *seq))).collect();
+            found.clear(); // a name that is taken away is only free again when nobody has the file open
             let rest = all.split_off(all.iter().position(|x| x.0 == to).unwrap());
             for &(slot, _) in &rest {
                 let file = File::open(log.path(slot))?;
@@ -324,8 +327,11 @@ impl Log {
             }
             // newest first: a crash in here leaves a log that merely ends later
             for &(slot, _) in rest[1..].iter().rev() {
+                if sys::DIRECT {
+                    log.unmap(slot)?;
+                }
                 std::fs::remove_file(log.path(slot))?;
-                File::open(&log.dir)?.sync_all()?;
+                sys::sync_dir(&log.dir)?;
                 taken[slot] = false;
                 for a in [&log.segs[slot].used, &log.segs[slot].live, &log.segs[slot].tomb, &log.segs[slot].entries] {
                     a.store(0, Relaxed);
@@ -333,7 +339,7 @@ impl Log {
                 log.segs[slot].seq.store(0, Relaxed);
                 log.unmap(slot)?;
             }
-            let file = log.own_file(to, File::options().read(true).write(true).open(log.path(to))?, pos)?;
+            let file = log.own_file(to, File::options().read(true).write(true).open(log.path(to))?, pos, true)?;
             log.segs[to].used.store(pos as u32, Relaxed);
             // those of a group that goes as a whole were counted before its end showed that it has to: so once more, what is left
             let (mut p, mut chain, mut entries, mut seen) = (SHDR, 0, 0, 0);
@@ -360,7 +366,7 @@ impl Log {
             log.newest.store(seq * SLOTS as u64 + *slot as u64, Relaxed);
         }
         // new records go behind its last one
-        let last = last.filter(|_| !only).map(|(slot, seq, pos, file)| Ok::<_, io::Error>((slot, seq, pos, log.own_file(slot, file, pos)?))).transpose()?;
+        let last = last.filter(|_| !only).map(|(slot, seq, pos, file)| Ok::<_, io::Error>((slot, seq, pos, log.own_file(slot, file, pos, true)?))).transpose()?;
         // (what lies behind a cut is no longer there)
         let ends: HashMap<u64, u32> = log.segs.iter().map(|s| (s.seq.load(Relaxed), s.used.load(Relaxed))).filter(|s| s.0 != 0).collect();
         let holds = |p: &Point| met.contains(&(p.seq, p.pos, p.chain)) && ends.get(&p.seq).is_some_and(|e| p.pos <= *e);
@@ -376,7 +382,7 @@ impl Log {
             log.packs.lenient.store(false, Relaxed);
         }
         log.marks = Mutex::new(marks);
-        log.segs.iter().enumerate().filter(|(_, s)| s.seq.load(Relaxed) != 0).for_each(|(slot, _)| log.advise(slot, libc::MADV_NORMAL));
+        log.segs.iter().enumerate().filter(|(_, s)| s.seq.load(Relaxed) != 0).for_each(|(slot, _)| log.advise(slot, sys::Read::Usual));
         log.measure();
         log.cold.store(if log.wide.load(Relaxed) { COLD } else { 0 }, Relaxed);
         for a in [&log.ts, &log.safe_ts] {
@@ -389,10 +395,23 @@ impl Log {
         if let Some((slot, seq, pos, file)) = last {
             (t.slot, t.seq, t.pos, t.alloc, t.file) = (slot, seq, pos, pos, Arc::new(file));
             t.file.sync_all()?;
-            File::open(&log.dir)?.sync_all()?;
+            sys::sync_dir(&log.dir)?;
+            let old = log.format(slot) < FORMAT;
+            if sys::DIRECT {
+                let room = SEG.min((pos + 1).next_multiple_of(sys::GRAIN));
+                log.unmap(slot)?;
+                let t = log.tail.get_mut().unwrap();
+                sys::reserve_room(&t.file, pos, room)?;
+                // it is not full after all, if it once was
+                t.file.write_all_at(&[0; 4], 44)?;
+                (t.alloc, t.window, t.pushed, t.old) = (room, SEG, pos, old);
+                let file = t.file.clone();
+                log.map_to_write(slot, &file, 0, room)?;
+                return Ok(log);
+            }
             // the window starts at the chunk the next record goes to, with what the file has of it
             let from = pos / CHUNK * CHUNK;
-            let (have, old) = (log.bytes(slot, from, pos).to_vec(), log.format(slot) < FORMAT);
+            let have = log.bytes(slot, from, pos).to_vec();
             if from < SEG {
                 log.lay(slot, from, SEG.min(from + CHUNK))?; // else it is full, and there is nothing to lay
             }

@@ -282,9 +282,9 @@ pub fn random_u64() -> u64 {
     work::chance();
     let mut x = RND.get();
     if x == 0 {
-        // SAFETY: fills our own 8 bytes.
-        unsafe { libc::getrandom((&raw mut x).cast(), 8, 0) };
-        x |= 1;
+        let mut b = [0; 8];
+        crate::sys::random(&mut b);
+        x = u64::from_ne_bytes(b) | 1;
     }
     x ^= x << 13;
     x ^= x >> 7;

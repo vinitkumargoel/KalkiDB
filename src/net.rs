@@ -9,6 +9,7 @@ use crate::member::Owed;
 use crate::mesh::Part;
 use crate::news::{News, Waits, look};
 use crate::status::Stats;
+use crate::sys::{self, BROKEN, ENDS, Event, Events, IN, OUT, Sock, read_spare};
 use crate::tls::Secure;
 use crate::unread::Unread;
 use crate::waits::{self, Tail, Why};
@@ -17,7 +18,6 @@ use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -39,7 +39,7 @@ const AT_ONE: usize = 32;
 /// Threads beyond these for commands such as currentOp, by which someone finds and ends what keeps the others busy.
 const MAX_EXTRA: usize = 4;
 /// How much a pool thread gives way to the others, as nice(1) counts it.
-const NICE: i32 = 5;
+pub const NICE: i32 = 5;
 /// New connections taken in one round.
 const ACCEPTS: usize = 64;
 
@@ -177,9 +177,7 @@ impl Conn {
     }
     /// Will the socket say at once that it takes more?
     fn roomy(&self) -> bool {
-        let mut p = libc::pollfd { fd: self.sock.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
-        // SAFETY: a plain call on our own descriptor, and p outlives it.
-        unsafe { libc::poll(&mut p, 1, 0) > 0 }
+        sys::takes_more(&self.sock)
     }
     /// Is the next thing it sends a part of its greeting?
     fn greets(&self) -> bool {
@@ -215,33 +213,6 @@ impl Drop for Vital {
 const BACKLOG: usize = 4 << 20;
 /// Bytes of a long reply to send before others have their turn.
 const PIECE: usize = 1 << 20;
-struct Epoll(OwnedFd);
-impl Epoll {
-    fn new() -> io::Result<Epoll> {
-        // SAFETY: plain system calls; the new descriptor is owned here.
-        let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-        if fd < 0 { Err(io::Error::last_os_error()) } else { Ok(Epoll(unsafe { OwnedFd::from_raw_fd(fd) })) }
-    }
-    fn ctl(&self, op: i32, fd: RawFd, events: i32, token: u64) -> io::Result<()> {
-        let mut e = libc::epoll_event { events: events as u32, u64: token };
-        // SAFETY: e outlives the call.
-        let r = unsafe { libc::epoll_ctl(self.0.as_raw_fd(), op, fd, &mut e) };
-        if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
-    }
-    /// `most`: milliseconds, or -1 for as long as it takes.
-    fn wait<'a>(&self, evs: &'a mut [libc::epoll_event], most: i32) -> io::Result<&'a [libc::epoll_event]> {
-        // SAFETY: the kernel fills at most evs.len() entries.
-        let n = unsafe { libc::epoll_wait(self.0.as_raw_fd(), evs.as_mut_ptr(), evs.len() as i32, most) };
-        if n < 0 { Err(io::Error::last_os_error()) } else { Ok(&evs[..n as usize]) }
-    }
-    /// The same for a time shorter than a millisecond, if the kernel can do that.
-    fn glance<'a>(&self, evs: &'a mut [libc::epoll_event], most: Duration) -> io::Result<&'a [libc::epoll_event]> {
-        let t = libc::timespec { tv_sec: 0, tv_nsec: most.subsec_nanos() as _ };
-        // SAFETY: the kernel fills at most evs.len() entries, and t outlives the call. No signal mask is given.
-        let n = unsafe { libc::syscall(libc::SYS_epoll_pwait2, self.0.as_raw_fd(), evs.as_mut_ptr(), evs.len(), &raw const t, std::ptr::null::<u8>(), 8usize) };
-        if n < 0 { self.wait(evs, 1) } else { Ok(&evs[..n as usize]) }
-    }
-}
 /// A command that waits on its network thread for a document from a fast disk.
 struct Reading {
     job: Job,
@@ -258,8 +229,7 @@ const READS: u32 = 3;
 const GLANCE: Duration = Duration::from_micros(25);
 /// What other threads see of an event loop.
 struct Worker {
-    ep: Epoll,
-    wake: OwnedFd,
+    ep: Events,
     inbox: Mutex<Vec<Back>>,
     /// New connections, and those another loop hands over to even out the load.
     moved: Mutex<Vec<(usize, Box<Conn>)>>,
@@ -274,11 +244,9 @@ struct Worker {
 }
 impl Worker {
     fn ring(&self) {
-        // SAFETY: writes 8 bytes to our own eventfd.
-        unsafe { libc::write(self.wake.as_raw_fd(), (&raw const ONE).cast(), 8) };
+        self.ep.ring();
     }
 }
-static ONE: u64 = 1;
 
 /// What the reply of a command that has just run waits for: while the disk is slow, a write waits for all that has been written.
 fn written_up_to(log: &crate::log::Log, wrote: bool, lsn: u64) -> u64 {
@@ -287,25 +255,11 @@ fn written_up_to(log: &crate::log::Log, wrote: bool, lsn: u64) -> u64 {
 /// Gives memory that big queries used back to the system.
 pub fn trim() {
     let _work = waits::work(waits::Work::Trim);
-    // SAFETY: a plain call.
-    unsafe { libc::malloc_trim(0) };
+    sys::trim_memory();
 }
 
 fn would_block(e: &io::Error) -> bool {
     matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
-}
-/// One read(2) of up to want bytes appended to a vector's spare capacity.
-fn read_spare(sock: &TcpStream, v: &mut Vec<u8>, want: usize) -> io::Result<usize> {
-    v.reserve(want);
-    // SAFETY: the spare capacity holds want bytes and only the bytes read are marked initialised.
-    unsafe {
-        let n = libc::read(sock.as_raw_fd(), v.as_mut_ptr().add(v.len()).cast(), want);
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        v.set_len(v.len() + n as usize);
-        Ok(n as usize)
-    }
 }
 
 /// Connections a loop may have to look out for messages instead of sleeping, and for how long it does.
@@ -389,7 +343,7 @@ impl Loop {
             c.gone.store(true, Relaxed);
             (c.out, c.sent) = (Vec::new(), 0);
             c.held.done();
-            let _ = self.me.ep.ctl(libc::EPOLL_CTL_DEL, fd as RawFd, 0, 0);
+            self.me.ep.remove(fd as Sock);
             return;
         }
         if let Line::Tls(s) = &mut c.line {
@@ -407,7 +361,7 @@ impl Loop {
         self.me.conns.fetch_sub(1, Relaxed);
     }
     fn events(&mut self, fd: usize, ev: i32) {
-        if self.me.ep.ctl(libc::EPOLL_CTL_MOD, fd as RawFd, ev, fd as u64).is_err() {
+        if self.me.ep.change(fd as Sock, ev, fd as u64).is_err() {
             self.close(fd);
         }
     }
@@ -572,7 +526,7 @@ impl Loop {
     }
     /// Few clients that wait for each answer send the next message at once. Seeing it without having slept saves much of
     /// its time, but costs that of a processor: it is only done while it helps.
-    fn linger(&mut self, evs: &mut [libc::epoll_event]) -> usize {
+    fn linger(&mut self, evs: &mut [Event]) -> usize {
         if !self.ready.is_empty() || !self.reads.is_empty() || self.me.conns.load(Relaxed) > FEW || self.rounds == 0 || self.vain >= 3 && self.rounds % 64 != 0 || !self.baton.alone(self.at) {
             return 0;
         }
@@ -591,10 +545,7 @@ impl Loop {
     /// Another loop that has something to do.
     fn pending(&self) -> Option<usize> {
         let n = self.all.len();
-        let mut fds: Vec<_> = (1..n).map(|i| libc::pollfd { fd: self.all[(self.at + i) % n].ep.0.as_raw_fd(), events: libc::POLLIN, revents: 0 }).collect();
-        // SAFETY: a plain system call that does not wait, on descriptors that live as long as the loops.
-        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 0) };
-        fds.iter().position(|f| f.revents != 0).map(|i| (self.at + 1 + i) % n)
+        Events::first_ready((1..n).map(|i| &self.all[(self.at + i) % n].ep)).map(|i| (self.at + 1 + i) % n)
     }
     fn read(&mut self, fd: usize) -> Next {
         let c = self.conns[fd].as_mut().unwrap();
@@ -606,7 +557,7 @@ impl Loop {
                 Ok(true) if c.unsent() => {
                     // the handshake waits for the socket
                     c.muted = true;
-                    self.events(fd, libc::EPOLLOUT);
+                    self.events(fd, OUT);
                     Next::Go
                 }
                 Ok(true) => self.again(fd),
@@ -727,7 +678,7 @@ impl Loop {
                             c.bulky = None; // others need not wait for a slow client
                             c.held.keep(&c.sock, c.out.capacity());
                         }
-                        return self.events(fd, libc::EPOLLOUT);
+                        return self.events(fd, OUT);
                     }
                     Err(_) => return self.close(fd),
                 }
@@ -738,7 +689,7 @@ impl Loop {
             c.held.done();
             if c.muted {
                 c.muted = false;
-                self.events(fd, libc::EPOLLIN);
+                self.events(fd, IN);
             }
             let Some(c) = &self.conns[fd] else { return };
             if c.turned || c.input.len() < 16 || c.sess.is_none() || c.sleeps.is_some() || c.input.len() < rd32(&c.input) as usize {
@@ -765,15 +716,15 @@ impl Loop {
         // closed earlier in the same round
         let Some(Some(c)) = self.conns.get_mut(fd) else { return };
         // an encrypted goodbye comes before the end of the stream, so that left() does not see the end: this does
-        if ev & (libc::EPOLLHUP | libc::EPOLLERR) != 0 || ev & libc::EPOLLRDHUP != 0 && (c.sess.is_none() || c.sleeps.is_some()) {
+        if ev & (BROKEN) != 0 || ev & ENDS != 0 && (c.sess.is_none() || c.sleeps.is_some()) {
             return self.close(fd);
         }
         // this event may be older than a reply that has begun to wait for the socket in the same round: it has to go on waiting
-        let out = if c.wait == 0 && c.owes.is_none() && (!c.out.is_empty() || c.unsent()) { libc::EPOLLOUT } else { 0 };
-        if ev & libc::EPOLLRDHUP != 0 && c.busy() {
+        let out = if c.wait == 0 && c.owes.is_none() && (!c.out.is_empty() || c.unsent()) { OUT } else { 0 };
+        if ev & ENDS != 0 && c.busy() {
             return self.events(fd, out);
         }
-        if ev & libc::EPOLLOUT != 0 {
+        if ev & OUT != 0 {
             if c.wait > 0 || c.owes.is_some() {
                 // a later reply has begun to wait for the disk or for members: unpark() or settle() sends it with the rest
                 c.muted = true;
@@ -791,7 +742,7 @@ impl Loop {
             }
             // it sends on without waiting for replies: read that later
             c.muted = true;
-            let ev = if runs && (c.sleeps.is_some() || !matches!(c.line, Line::Plain)) { libc::EPOLLRDHUP } else { 0 };
+            let ev = if runs && (c.sleeps.is_some() || !matches!(c.line, Line::Plain)) { ENDS } else { 0 };
             return self.events(fd, ev | out);
         }
         if let Next::Close = self.read(fd) {
@@ -800,16 +751,14 @@ impl Loop {
     }
     /// Takes in finished pool commands and lets go replies whose data is now on disk.
     fn woken(&mut self) {
-        let mut n = 0u64;
-        // SAFETY: reads 8 bytes from our own eventfd.
-        unsafe { libc::read(self.me.wake.as_raw_fd(), (&raw mut n).cast(), 8) };
+        self.me.ep.hear();
         let moved = std::mem::take(&mut *self.me.moved.lock().unwrap());
         for (fd, c) in moved {
             if self.conns.len() <= fd {
                 self.conns.resize_with(fd + 1, || None);
             }
             self.conns[fd] = Some(c);
-            if self.me.ep.ctl(libc::EPOLL_CTL_ADD, fd as RawFd, libc::EPOLLIN, fd as u64).is_err() {
+            if self.me.ep.add(fd as Sock, IN, fd as u64).is_err() {
                 self.close(fd);
             }
         }
@@ -1013,7 +962,7 @@ impl Loop {
         }
         for fd in 0..self.conns.len() {
             let Some(c) = self.conns[fd].take_if(|c| c.quiet()) else { continue };
-            let _ = self.me.ep.ctl(libc::EPOLL_CTL_DEL, fd as RawFd, 0, 0);
+            self.me.ep.remove(fd as Sock);
             self.me.conns.fetch_sub(1, Relaxed);
             to.conns.fetch_add(1, Relaxed);
             to.moved.lock().unwrap().push((fd, c));
@@ -1083,7 +1032,7 @@ impl Loop {
                     c.muted = true;
                     // many clients that do not read must not fill the memory
                     c.held.keep(&c.sock, c.out.capacity());
-                    self.events(fd, libc::EPOLLOUT);
+                    self.events(fd, OUT);
                 } else if b - a > BACKLOG {
                     self.drain(fd); // messages held back for this reply can go on
                 }
@@ -1097,9 +1046,8 @@ impl Loop {
     fn run(&mut self, listeners: Arc<Vec<TcpListener>>) -> io::Result<()> {
         let _vital = Vital("network");
         let busy = crate::gate::join();
-        let mut evs = vec![libc::epoll_event { events: 0, u64: 0 }; 256];
-        // SAFETY: a plain call. Its short waits end on time, instead of 50 microseconds late.
-        unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1) };
+        let mut evs = vec![Event::NONE; 256];
+        sys::punctual();
         let me = self.me.clone();
         let way = crate::baton::Way::of(self.all.len());
         loop {
@@ -1125,7 +1073,7 @@ impl Loop {
             busy.fetch_add(1, SeqCst);
             let mut greeted = Duration::ZERO;
             for ev in ready {
-                let (token, bits) = (ev.u64, ev.events as i32);
+                let (token, bits) = (ev.token(), ev.bits());
                 match token {
                     WAKE => self.woken(),
                     LISTENER.. => {
@@ -1197,10 +1145,6 @@ impl Loop {
         }
     }
 }
-fn set(sock: &TcpStream, level: i32, name: i32, v: i32) {
-    // SAFETY: v outlives the call. Failing is harmless: these only help to notice clients that vanished.
-    unsafe { libc::setsockopt(sock.as_raw_fd(), level, name, (&raw const v).cast(), 4) };
-}
 /// Takes one new connection. False: there is none, or it failed.
 fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) -> bool {
     let (sock, addr) = match l.accept() {
@@ -1219,10 +1163,7 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) -> bool {
         srv.refused.fetch_add(1, Relaxed);
         return true; // closes it: descriptors have to be left for the data files
     }
-    set(&sock, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
-    set(&sock, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 120);
-    set(&sock, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 15);
-    set(&sock, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 5);
+    sys::keep_alive(&sock);
     let id = srv.conns_made.fetch_add(1, Relaxed) + 1;
     let gone = Arc::new(AtomicBool::new(false));
     let server = sock.local_addr().map_or(addr.ip(), |a| a.ip()).to_canonical();
@@ -1235,32 +1176,15 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) -> bool {
     let stands = srv.db.log.stands();
     let w = all.iter().min_by_key(|w| (stands && w.pushes.load(Relaxed), w.conns.load(Relaxed))).unwrap();
     w.conns.fetch_add(1, Relaxed);
-    w.moved.lock().unwrap().push((c.sock.as_raw_fd() as usize, Box::new(c)));
+    w.moved.lock().unwrap().push((sys::sock(&c.sock) as usize, Box::new(c)));
     w.ring();
     true
-}
-/// Ends every connection there is, whoever holds it. A thread that waits for a dead disk can't close its own, and their clients
-/// would wait as long as it does instead of going to another member. Those who connect again get in.
-pub fn cut_all() {
-    for f in std::fs::read_dir("/proc/self/fd").into_iter().flatten().flatten() {
-        let Some(fd) = f.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
-        // SAFETY: neither call touches our memory beyond `a`. On anything but a connection they fail, and one that another thread
-        // closes meanwhile was to end anyway.
-        unsafe {
-            let mut a: libc::sockaddr_storage = std::mem::zeroed();
-            let mut n = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-            if libc::getpeername(fd, (&raw mut a).cast(), &mut n) == 0 && matches!(a.ss_family as i32, libc::AF_INET | libc::AF_INET6) {
-                libc::shutdown(fd, libc::SHUT_RDWR);
-            }
-        }
-    }
 }
 /// A listening socket with a longer queue than the standard library asks for.
 fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
     let l = TcpListener::bind(addr)?;
     l.set_nonblocking(true)?;
-    // SAFETY: listening again only changes the length of the queue.
-    unsafe { libc::listen(l.as_raw_fd(), 4096) };
+    sys::lengthen_queue(&l);
     Ok(l)
 }
 
@@ -1287,21 +1211,12 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> i
     _ = crate::server::PARSED.set(parsed);
     let mut all = vec![];
     for _ in 0..threads {
-        // SAFETY: a new descriptor, owned here.
-        let wake = unsafe {
-            let fd = libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK);
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            OwnedFd::from_raw_fd(fd)
-        };
-        let ep = Epoll::new()?;
-        ep.ctl(libc::EPOLL_CTL_ADD, wake.as_raw_fd(), libc::EPOLLIN, WAKE)?;
-        all.push(Arc::new(Worker { ep, wake, inbox: Mutex::default(), moved: Mutex::default(), parked: AtomicBool::new(false), asleep: AtomicBool::new(false), rung: AtomicBool::new(false), conns: AtomicUsize::new(0), pushes: AtomicBool::new(false) }));
+        let ep = Events::new(WAKE)?;
+        all.push(Arc::new(Worker { ep, inbox: Mutex::default(), moved: Mutex::default(), parked: AtomicBool::new(false), asleep: AtomicBool::new(false), rung: AtomicBool::new(false), conns: AtomicUsize::new(0), pushes: AtomicBool::new(false) }));
     }
     // any loop takes new connections, so that one that is held up does not lock everyone out
     for (i, l) in listeners.iter().enumerate() {
-        all.iter().try_for_each(|w| w.ep.ctl(libc::EPOLL_CTL_ADD, l.as_raw_fd(), libc::EPOLLIN | libc::EPOLLEXCLUSIVE, LISTENER + i as u64))?;
+        all.iter().try_for_each(|w| w.ep.listen(l, LISTENER + i as u64))?;
     }
     let listeners = Arc::new(listeners);
     let pool = Arc::new(Pool::default());
@@ -1361,6 +1276,11 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> i
         let expiry = std::thread::Builder::new().name("expiry".into()).stack_size(crate::expire::STACK).spawn(move || {
             let _vital = Vital("expiry");
             crate::expire::run(&s.db, &s.expired)
+        })?;
+        let s = srv.clone();
+        std::thread::Builder::new().name("columns".into()).stack_size(STACK).spawn(move || {
+            let _vital = Vital("columns");
+            crate::cols::Maker::run(&s.db, &s.expired)
         })?;
         let (all, srv) = (all.clone(), srv.clone());
         std::thread::Builder::new().name("chores".into()).stack_size(STACK).spawn(move || {

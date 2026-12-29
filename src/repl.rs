@@ -192,6 +192,12 @@ pub struct Repl {
     pub moves: AtomicU64,
     /// There are other members.
     several: AtomicBool,
+    /// They could go on without this one, as far as is known.
+    spare: AtomicBool,
+    /// The election timeout in milliseconds.
+    limit: AtomicU64,
+    /// Since when what is kept is being written, by log::millis(). 0: it is not.
+    keeping: AtomicU64,
     /// Transactions are to be ended, now that this member is no longer primary.
     purge: AtomicBool,
     /// It became primary, and may have to clear away what others left.
@@ -282,6 +288,9 @@ impl Repl {
             told: Condvar::new(),
             moves: AtomicU64::new(0),
             several: AtomicBool::new(several),
+            spare: AtomicBool::new(false),
+            limit: AtomicU64::new(0),
+            keeping: AtomicU64::new(0),
             purge: AtomicBool::new(false),
             sweep: AtomicBool::new(false),
             base: Mutex::default(),
@@ -325,7 +334,25 @@ impl Repl {
         Ok(())
     }
     pub fn keep(&self, k: &Kept) -> Res<()> {
-        k.write(&self.path).map_err(|e| e.into())
+        self.keeping.store(crate::log::millis(), Relaxed);
+        let r = k.write(&self.path);
+        self.keeping.store(0, Relaxed);
+        r.map_err(|e| e.into())
+    }
+    /// Ends the server if its disk hangs while a lock is held that everything here needs, as then it can neither hand over nor answer
+    /// anybody. The others see at once that it has ended. Takes no lock itself.
+    fn watch(&self, srv: &Server) {
+        const LEAST: Duration = Duration::from_secs(10);
+        while !srv.quit.load(Acquire) {
+            std::thread::sleep(Duration::from_millis(250));
+            let slow = srv.db.log.blocked().max(crate::log::ago(&self.keeping));
+            if slow >= LEAST.max(Duration::from_millis(self.limit.load(Relaxed))) && self.spare.load(Relaxed) {
+                say(format!("the disk has not finished a write for {} seconds, and nothing goes on without it. This server ends, so that another one takes over", slow.as_secs()));
+                std::thread::sleep(Duration::from_millis(100));
+                crate::sys::cut_all(true); // the process stays until the disk answers, and so would its connections
+                crate::sys::end_now();
+            }
+        }
     }
     /// Are there other members?
     pub fn several(&self) -> bool {
@@ -408,7 +435,7 @@ impl Repl {
     /// Runs for as long as the server does: finds this member in the configuration, and holds elections.
     pub fn run(&self, srv: &Arc<Server>) {
         self.commit(srv);
-        for (name, f) in [("copy", Repl::follow as fn(&Repl, &Arc<Server>)), ("report", |r, s| r.report(s))] {
+        for (name, f) in [("copy", Repl::follow as fn(&Repl, &Arc<Server>)), ("report", |r, s| r.report(s)), ("watch", |r, s| r.watch(s))] {
             let srv = srv.clone();
             let t = std::thread::Builder::new().name(name.into()).stack_size(8 << 20).spawn(move || {
                 let _vital = crate::net::Vital("replication");
@@ -470,6 +497,8 @@ impl Repl {
         let now = Instant::now();
         let limit = st.timeout();
         srv.db.wait_for(c.members.iter().zip(&st.others).enumerate().filter(|(i, (m, x))| *i != me && !m.arbiter && x.applied.ts > 0).map(|(_, (_, x))| x.applied.ts).collect());
+        self.limit.store(limit.as_millis() as u64, Relaxed);
+        self.spare.store(c.members.iter().zip(&st.others).enumerate().filter(|(i, (m, x))| *i != me && m.vote() && x.up(limit)).count() >= c.majority(), Relaxed);
         self.see_disk(srv, &mut st, limit);
         st = match self.recover(srv, st) {
             Ok(st) => st,
@@ -571,7 +600,7 @@ impl Repl {
             let Some(next) = self.successor(srv, &st).filter(|_| reigns) else { return Ok(st) };
             say(format!("handing over to {}, as this server's disk does not answer", st.others[next].host));
             self.step_down(srv, &mut st);
-            crate::net::cut_all(); // before the request to the next one, which would be cut too
+            crate::sys::cut_all(false); // before the request to the next one, which would be cut too
             hand_over(st, Some(next));
             return Err(Duration::ZERO);
         }

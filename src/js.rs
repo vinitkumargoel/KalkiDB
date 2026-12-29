@@ -207,11 +207,7 @@ impl<'d> Js<'d> {
         Ok(v)
     }
     fn whole_call(&mut self, f: &Inner, this: Option<&El<'d>>, args: &[El<'d>], more: &'d [V]) -> R<Val> {
-        if self.vm.global == 0 {
-            let p = self.proto(Class::Object)?;
-            self.vm.global = self.lazy_obj(Kind::Plain, p, js_lib::GLOBALS)?;
-            self.vm.objs[self.vm.global as usize].flags &= !FIXED;
-        }
+        js_lib::globals(self)?;
         for e in iter(if self.vm.scoped || f.scope.is_empty() { EMPTY } else { &f.scope }).filter(|e| e.key != b"emit") {
             self.vm.rooted = true;
             let k = self.key_from(&String::from_utf8_lossy(e.key));
@@ -280,13 +276,7 @@ impl<'d> Js<'d> {
         }
         self.vm.temp.truncate(mark);
         self.vm.temp.push(r);
-        // what promises have left to do
-        while let Some([f, a]) = self.vm.jobs.pop_front() {
-            match self.call(f, Undef, &[a]) {
-                Err(e @ Stop::Fatal(_)) => return Err(e),
-                _ => self.safe_point()?,
-            }
-        }
+        settle(self)?;
         Ok(r)
     }
     /// The error of a command whose script threw something and did not catch it.
@@ -330,7 +320,7 @@ impl<'d> Js<'d> {
         Err(e)
     }
     /// Frees what the call has made.
-    fn finish(&mut self) {
+    pub fn finish(&mut self) {
         let vm = &mut *self.vm;
         vm.stack.clear();
         vm.frames.clear();
@@ -411,12 +401,44 @@ pub fn eval(js: &mut Js, this: Val, src: &str) -> R<Val> {
     js.call(f, this, &[])
 }
 
+/// Runs a program in the global scope, as a line typed into the shell is: what it declares stays. Its value is that of the last
+/// statement that has one.
+pub fn program(js: &mut Js, src: &str, hidden: bool) -> R<Val> {
+    let (m, names) = match crate::js_comp::compile_program(src, hidden) {
+        Ok(m) => m,
+        Err(b) => return mistake(js, b),
+    };
+    for n in names {
+        let (k, g) = (js.key_from(&n), js.vm.global);
+        if !js.has(g, k)? {
+            js.define(g, k, Undef, DATA)?;
+        }
+    }
+    let m = js.load_module(&Arc::new(m))?;
+    js.vm.rooted = true;
+    js.evaluate(m)
+}
+/// What promises have left to do.
+pub fn settle(js: &mut Js) -> R<()> {
+    while let Some([f, a]) = js.vm.jobs.pop_front() {
+        match js.call(f, Undef, &[a]) {
+            Err(e @ Stop::Fatal(_)) => return Err(e),
+            _ => js.safe_point()?,
+        }
+    }
+    Ok(())
+}
+/// Is a program that can't be read only not finished yet? `at` is where the reader gave up.
+pub fn unfinished(src: &str, b: &Bad) -> bool {
+    (b.pos as usize) >= src.trim_end().len() && b.msg != "unterminated regular expression literal" || b.msg.starts_with("unterminated comment") || b.msg.starts_with("`` literal")
+}
+
 // ---- values to BSON ----
 
 /// Deepest nesting of what a script returns.
 const DEEPEST: usize = 150;
 /// Prefix of errors in values themselves; `run` puts the function in front.
-const BAD: &str = "e-runtime message : '";
+pub const BAD: &str = "e-runtime message : '";
 
 pub fn to_bson(js: &mut Js, v: Val) -> R<V<'static>> {
     to_bson_at(js, v, 0)
@@ -450,7 +472,8 @@ fn write(js: &mut Js, name: &[u8], v: Val, was: Option<&El>, depth: usize, o: &m
         }
         Num(d) => {
             // a field that held a 32 bit integer keeps its type
-            if was.is_some_and(|w| w.t == I32) && d as i32 as f64 == d {
+            let whole = d as i32 as f64 == d;
+            if whole && (was.is_some_and(|w| w.t == I32) || js.vm.shell && !(d == 0.0 && d.is_sign_negative()) && was.is_none_or(|w| w.t != DOUBLE)) {
                 o.raw(I32, name, &(d as i32).to_le_bytes());
             } else {
                 o.raw(DOUBLE, name, &d.to_le_bytes());
@@ -463,6 +486,10 @@ fn write(js: &mut Js, name: &[u8], v: Val, was: Option<&El>, depth: usize, o: &m
                 return Err(Err { code: 10334, msg: format!("RCString too large. Size {} exceeds maximum 16777216", s.len()), extra: vec![] }.into());
             }
             o.raw(STR, name, &V::str(&s).b);
+            return Ok(());
+        }
+        Big(b) if js.vm.shell && i64::try_from(js.big(b)).is_ok() => {
+            o.raw(I64, name, &(js.big(b) as i64).to_le_bytes());
             return Ok(());
         }
         Sym(_) | Big(_) => {
@@ -561,6 +588,7 @@ fn fields(js: &mut Js, id: Id, was: Option<&[u8]>, depth: usize, o: &mut Vec<u8>
 /// Copies a stored value the way it would have come back from the script.
 fn copy(js: &mut Js, e: &El, listed: bool, o: &mut Vec<u8>) -> R<()> {
     match e.t {
+        _ if js.vm.shell => o.el(e),
         I32 if listed => o.raw(DOUBLE, e.key, &e.as_f64().to_le_bytes()),
         UNDEF => o.raw(NULL, e.key, &[]),
         SYMBOL => o.raw(STR, e.key, e.v),

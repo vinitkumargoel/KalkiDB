@@ -75,7 +75,8 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
   the election timeout. A member that can still reach the primary refuses its vote in the dry run, so a firewall between two members deposes nobody.
 - **A disk that hangs** gives no error. The log notes since when it has been at the same write or flush. After the election timeout a primary hands over to
   the member that has got furthest and ends all connections. Nothing that takes the lock on the set's state writes to such a disk: a vote is refused, a
-  newer configuration waits.
+  newer configuration waits. If the disk hangs while the log gets more room or the set's state is saved, those locks are taken already. Then the thread "watch", which takes
+  none, ends the process after 10 seconds or the election timeout, whichever is longer, provided that the others can go on. It closes the port first: the process itself stays until the disk answers.
 - **A member that is of no use** copies everything again ([when](high-availability.md#copying-again-by-itself)). It says in its heartbeats whether its files are damaged, so that nobody relies on it.
 - **A first copy outlives its connection:** both sides are known by a number that each process draws, and as long as the source is the same process, every question can be asked again.
 - **New members with a vote** are marked `newlyAdded` in the configuration, which `replSetGetConfig` leaves out. The primary takes the mark away, one member at a time, once it sees that they have the data.

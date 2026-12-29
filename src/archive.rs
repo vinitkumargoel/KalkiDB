@@ -27,7 +27,6 @@ use crate::vault::{self, Key, Vault};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::*};
 use std::sync::{Arc, OnceLock};
@@ -352,9 +351,7 @@ pub fn start(srv: &Arc<Server>, plan: Plan) -> io::Result<Threads> {
         // the database is needed even while the place is not there
         Err(e) => Some(e.to_string()),
     };
-    if let (Ok(a), Ok(b)) = (std::fs::metadata(&plan.to), srv.db.dir.metadata())
-        && a.dev() == b.dev()
-    {
+    if crate::sys::same_disk(Path::new(&plan.to), &srv.db.dir) {
         say('W', "BACKUP", &format!("{} is on the same disk as the data: if that disk is lost, so is the backup", plan.to));
     }
     if srv.repl.is_none() {
@@ -371,8 +368,7 @@ pub fn start(srv: &Arc<Server>, plan: Plan) -> io::Result<Threads> {
         let (k, srv) = (k.clone(), srv.clone());
         v.push(std::thread::Builder::new().name(name.into()).stack_size(2 << 20).spawn(move || {
             // whoever serves a client goes first
-            // SAFETY: a plain call. 0 is this thread.
-            unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
+            crate::sys::patient(10);
             run(&k, &srv)
         })?);
     }
@@ -790,8 +786,9 @@ impl Read for Watched<'_> {
 }
 /// Writes a small file of our own beside the data.
 fn note(file: &Path, b: &[u8]) -> io::Result<()> {
-    std::fs::write(file, b)?;
-    File::open(file)?.sync_all()
+    let mut f = File::create(file)?;
+    io::Write::write_all(&mut f, b)?;
+    f.sync_all()
 }
 const STAMP0: Stamp = Stamp { ts: 0, wall: 0, term: 0, flags: 0 };
 fn when(s: &Stamp) -> String {
@@ -807,7 +804,8 @@ fn look(p: &Path) -> io::Result<(u64, u64)> {
     let m = f.metadata()?;
     let mut b = vec![];
     f.by_ref().take(64).read_to_end(&mut b)?;
-    for n in [m.dev(), m.ino(), m.len(), m.mtime() as u64, m.mtime_nsec() as u64] {
+    let [disk, id, sec, nsec] = crate::sys::identity(&f)?;
+    for n in [disk, id, m.len(), sec, nsec] {
         b.extend_from_slice(&n.to_le_bytes());
     }
     Ok((hash_bytes(11, &b), m.len()))

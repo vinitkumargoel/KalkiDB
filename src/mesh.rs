@@ -6,11 +6,11 @@ use crate::err::*;
 use crate::oplog::doc;
 use crate::peer::{Peer, UNREACHABLE};
 use crate::route::Route;
+use crate::sys::{self, Event, Events};
 use crate::work;
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::io::{PipeReader, PipeWriter, Read, Write as _};
-use std::os::fd::AsRawFd;
+use std::io::{Read, Write as _};
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 use std::time::{Duration, Instant};
@@ -204,33 +204,28 @@ pub struct Sent {
     pub first: bool,
 }
 /// Wakes the commands that wait for news when an answer comes in.
-fn pump() -> i32 {
-    static POLL: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-    *POLL.get_or_init(|| {
-        // SAFETY: a new descriptor that nobody else has, and that stays open.
-        let p = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+fn pump() -> Option<&'static Events> {
+    static POLL: OnceLock<Option<Arc<Events>>> = OnceLock::new();
+    let start = || {
+        let p = Arc::new(Events::new(1).ok()?);
+        let all = p.clone();
         std::thread::spawn(move || {
-            let mut evs = [libc::epoll_event { events: 0, u64: 0 }; 64];
+            let mut evs = [Event::NONE; 64];
             while !crate::stopped() {
-                // SAFETY: `evs` has room for as many events as the call is told.
-                if unsafe { libc::epoll_wait(p, evs.as_mut_ptr(), evs.len() as i32, 1000) } > 0 {
+                if all.wait(&mut evs, 1000).is_ok_and(|e| !e.is_empty()) {
                     srv().iter().for_each(|s| s.ring());
                 }
             }
         });
-        p
-    })
+        Some(p)
+    };
+    POLL.get_or_init(start).as_deref()
 }
 impl Sent {
     /// When the answer comes, commands that wait for news run again.
     pub fn watch(&self) {
-        let Some(fd) = self.peer.as_ref().map(|p| p.fd()) else { return };
-        let mut e = libc::epoll_event { events: (libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLONESHOT) as u32, u64: 0 };
-        // SAFETY: both descriptors are open, and `e` lives through the calls. A connection used before is known already.
-        unsafe {
-            if libc::epoll_ctl(pump(), libc::EPOLL_CTL_MOD, fd, &mut e) != 0 {
-                libc::epoll_ctl(pump(), libc::EPOLL_CTL_ADD, fd, &mut e);
-            }
+        if let (Some(p), Some(e)) = (&self.peer, pump()) {
+            e.once(p.fd(), 0);
         }
     }
     /// Has something come in?
@@ -536,7 +531,7 @@ fn hello() -> Vec<u8> {
 /// The time that is left at least, so that what has come in already is read.
 const LEAST: Duration = Duration::from_millis(10);
 /// Where threads put answers, and a pipe that wakes who waits for them.
-type News = (mpsc::Sender<(String, Res<Vec<u8>>)>, PipeWriter);
+type News = (mpsc::Sender<(String, Res<Vec<u8>>)>, sys::Horn);
 /// A member that was asked how it is.
 struct Open {
     host: String,
@@ -563,7 +558,7 @@ pub struct Choice {
     asked: Vec<String>,
     /// Who may be read from.
     seen: Vec<Seen>,
-    news: Option<(mpsc::Receiver<(String, Res<Vec<u8>>)>, PipeReader, News)>,
+    news: Option<(mpsc::Receiver<(String, Res<Vec<u8>>)>, sys::Ear, News)>,
 }
 impl Choice {
     /// The primary, for those who want it before all others.
@@ -585,7 +580,7 @@ impl Choice {
     }
     fn news(&mut self) -> Option<News> {
         if self.news.is_none() {
-            let ((tx, rx), (r, w)) = (mpsc::channel(), std::io::pipe().ok()?);
+            let ((tx, rx), (r, w)) = (mpsc::channel(), sys::horn().ok()?);
             self.news = Some((rx, r, (tx, w)));
         }
         let (tx, w) = &self.news.as_ref()?.2;
@@ -658,14 +653,12 @@ impl Choice {
                 let ill = self.set.ill.lock().unwrap();
                 self.open.retain(|o| !o.sent || ill.get(&o.host).is_none_or(|x| x.failed.is_none()));
             }
-            let fds = self.open.iter().map(|o| o.line.as_ref().map_or(-1, |p| p.fd())).chain(self.news.as_ref().map(|n| n.1.as_raw_fd()));
-            let mut fds: Vec<libc::pollfd> = fds.map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
+            let fds = self.open.iter().map(|o| o.line.as_ref().map(|p| p.fd())).chain(self.news.as_ref().map(|n| Some(sys::sock(&n.1))));
             let most = if self.open.iter().any(|o| !o.sent) { 5 } else { 50 };
             let left = until.saturating_duration_since(now).as_micros().div_ceil(1000).min(most) as i32;
-            // SAFETY: `fds` lives through the call, which is told its length. A negative descriptor is passed over.
-            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, left) };
-            let rung = fds.get(self.open.len()).is_some_and(|f| f.revents != 0);
-            for i in (0..self.open.len()).rev().filter(|i| fds[*i].revents != 0) {
+            let ready = sys::wait_for(fds, left);
+            let rung = ready.get(self.open.len()).is_some_and(|r| *r);
+            for i in (0..self.open.len()).rev().filter(|i| ready[*i]) {
                 let o = self.open.swap_remove(i);
                 let r = self.set.hear(&o.host, o.line.unwrap(), self.end);
                 self.set.answered(&o.host, r.is_ok());

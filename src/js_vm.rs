@@ -466,6 +466,12 @@ pub struct Vm {
     pub joining: Vec<Id>,
     pub random: u64,
     pub jobs: std::collections::VecDeque<[Val; 2]>,
+    /// Scripts are the user's own, in `kalkidb shell`: they may run for as long as they like, and whole numbers become 32 bit ones.
+    pub shell: bool,
+    /// Most bytes they may hold.
+    pub most: usize,
+    /// Objects that have properties of any name, and the function that makes them: db.birds in the shell.
+    pub open: (Vec<Id>, Val),
 }
 /// A Vm at work on some documents.
 pub struct Js<'a> {
@@ -490,7 +496,7 @@ impl std::ops::DerefMut for Js<'_> {
 
 impl Vm {
     pub fn new() -> Vm {
-        let mut vm = Vm { gc_at: FIRST_GC, protos: vec![0; Class::COUNT], ctors: vec![0; Class::COUNT], ..Default::default() };
+        let mut vm = Vm { gc_at: FIRST_GC, most: MAX_HEAP, protos: vec![0; Class::COUNT], ctors: vec![0; Class::COUNT], ..Default::default() };
         // number 0 means "none"
         vm.objs.push(Obj { proto: 0, flags: KEEP | FIXED, kind: Kind::Plain, props: vec![], find: None });
         vm.symbols = SYMBOLS.iter().map(|s| Text::new(&format!("Symbol.{s}"))).collect();
@@ -503,7 +509,7 @@ impl Vm {
     pub fn grow(&mut self, n: usize) -> R<()> {
         self.bytes += n;
         // garbage of one instruction or library call can pass the limit for a moment
-        if self.bytes > 2 * MAX_HEAP { Err(self.full()) } else { Ok(()) }
+        if self.bytes > 2 * self.most { Err(self.full()) } else { Ok(()) }
     }
     /// Counts memory that stays for as long as the Vm. `work` and `safe_point` see when it is too much.
     pub fn hold_bytes(&mut self, n: usize) {
@@ -512,7 +518,7 @@ impl Vm {
     }
     /// May so much more be taken at once?
     pub fn fits(&self, n: usize) -> R<()> {
-        if self.bytes.saturating_add(n) > 2 * MAX_HEAP { Err(self.full()) } else { Ok(()) }
+        if self.bytes.saturating_add(n) > 2 * self.most { Err(self.full()) } else { Ok(()) }
     }
     pub fn full(&self) -> Stop {
         Err { code: 139, msg: "e-runtime message : 'uncaught exception: out of memory', file : 'none', line : 0, column : 1".into(), extra: vec![] }.into()
@@ -584,7 +590,7 @@ impl Vm {
         self.cell_marks.resize(self.cells.len(), false);
         let mut todo: Vec<Val> = self.stack.clone();
         todo.extend_from_slice(&self.temp);
-        todo.extend([self.ended, self.doc]);
+        todo.extend([self.ended, self.doc, self.open.1]);
         todo.extend(self.made.values());
         for f in &self.frames {
             todo.extend([f.this, f.target, Obj(f.func), Obj(f.gener)]);
@@ -838,7 +844,7 @@ impl<'a> Js<'a> {
         if x + y > MAX_STR {
             return self.throw(Class::InternalError, "allocation size overflow");
         }
-        if x + y > MAX_HEAP {
+        if x + y > self.vm.most {
             return Err(self.full()); // it could never be put together
         }
         if x + y > 32 {
@@ -963,6 +969,9 @@ impl<'a> Js<'a> {
     pub fn tick(&mut self) -> R<()> {
         let n = std::mem::take(&mut self.vm.ticks);
         work::spend(n as usize)?;
+        if self.vm.shell {
+            return Ok(());
+        }
         if self.vm.began.get_or_insert_with(Instant::now).elapsed() > LONGEST {
             return Err(Err { code: INTERRUPTED, msg: "a script ran for more than 60 seconds".into(), extra: vec![] }.into());
         }
@@ -975,7 +984,7 @@ impl<'a> Js<'a> {
         if self.vm.bytes > self.vm.gc_at {
             self.vm.collect(None);
             self.vm.ticks += (self.vm.objs.len() + self.vm.strs.len()) as u32 / 2;
-            if self.vm.bytes > MAX_HEAP {
+            if self.vm.bytes > self.vm.most {
                 return Err(self.vm.full());
             }
         }
@@ -1128,6 +1137,19 @@ impl<'a> Js<'a> {
                 let s = String::from_utf8_lossy(&e.v[..i]).into_owned();
                 let f = String::from_utf8_lossy(&e.v[i + 1..e.v.len() - 1]).into_owned();
                 crate::js_text::new_regex(self, &s, &f)?
+            }
+            CODE | CODEWS if self.vm.shell => {
+                let p = self.proto(Class::Code)?;
+                let o = self.make(Kind::Plain, p)?;
+                let (code, scope) = if e.t == CODE { (e.v, None) } else { scope(e.v).map_or((e.v, None), |s| (s.0, Some(s.1))) };
+                let c = self.str(&String::from_utf8_lossy(&code[4..code.len() - 1]))?;
+                self.define(o, key::CODE, c, DATA)?;
+                if let Some(d) = scope {
+                    let own: Arc<[u8]> = d.into();
+                    let v = self.bson(Src::Own(own), 0, d.len() as u32)?;
+                    self.define(o, key::SCOPE, v, DATA)?;
+                }
+                Obj(o)
             }
             CODE | CODEWS => {
                 // a scope is dropped, as the shell does
@@ -1373,6 +1395,19 @@ impl<'a> Js<'a> {
             if steps & 63 == 0 {
                 self.work(64)?;
             }
+        }
+        if self.vm.open.0.is_empty() { Ok(Undef) } else { self.any_prop(v, k) }
+    }
+    /// A property that is nowhere, of an object that may have one of any name.
+    #[cold]
+    fn any_prop(&mut self, v: Val, k: Key) -> R<Val> {
+        let mut o = if let Obj(o) = v { o } else { 0 };
+        while o != 0 && !k.is_symbol() {
+            if self.vm.open.0.contains(&o) {
+                let name = self.key_val(k)?;
+                return self.call(self.vm.open.1, Undef, &[v, name]);
+            }
+            o = self.o(o).proto;
         }
         Ok(Undef)
     }

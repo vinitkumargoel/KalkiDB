@@ -99,25 +99,9 @@ impl<P> Drop for Close<'_, '_, P> {
         self.0.bell.notify_all();
     }
 }
-/// Threads that `f` starts leave the signals to others, as an application this runs in expects. Not those that a thread brings
-/// upon itself: the one for a file that can't be read ends the process where it is blocked, whatever handles it.
-pub fn quiet<T>(f: impl FnOnce() -> T) -> T {
-    // SAFETY: plain calls with sets of our own; the caller's set is put back.
-    unsafe {
-        let (mut most, mut was): (libc::sigset_t, libc::sigset_t) = (std::mem::zeroed(), std::mem::zeroed());
-        libc::sigfillset(&mut most);
-        for s in [libc::SIGBUS, libc::SIGSEGV, libc::SIGILL, libc::SIGFPE] {
-            libc::sigdelset(&mut most, s);
-        }
-        libc::pthread_sigmask(libc::SIG_SETMASK, &most, &mut was);
-        let r = f();
-        libc::pthread_sigmask(libc::SIG_SETMASK, &was, std::ptr::null_mut());
-        r
-    }
-}
 /// Starts a helper. False: there is none to be had.
 fn start<'s, 'e>(s: &'s Scope<'s, 'e>, f: impl FnOnce() + Send + 's) -> bool {
-    quiet(|| Builder::new().name("helper".into()).stack_size(STACK).spawn_scoped(s, f)).is_ok()
+    crate::sys::quiet(|| Builder::new().name("helper".into()).stack_size(STACK).spawn_scoped(s, f)).is_ok()
 }
 /// Has slices 0, 1, 2 and so on prepared, by `own` here and by what `helper` makes in each helper's thread, and gives them to
 /// `take` in order: None for an odd one. When `take` says false, that was the last one. Gives the number of the first slice

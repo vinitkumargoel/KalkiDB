@@ -81,14 +81,23 @@ def disk_stands_still(cx, pause):
         q = rs.primary(among=[s for s in rs.servers if s is not p])
         took = time.time() - t
         time.sleep(4)
-        bad = [] if p.raw({"hello": 1}).get("secondary") is False else ["the member without a disk still offers itself for reads"]
-        state = q.client().admin.command("replSetGetStatus")["members"]
-        bad += [] if [m["stateStr"] for m in state if m["name"] == p.address] == ["RECOVERING"] else [f"it shows as {state}"]
+        try:
+            bad = [] if p.raw({"hello": 1}).get("secondary") is False else ["the member without a disk still offers itself for reads"]
+            state = q.client().admin.command("replSetGetStatus")["members"]
+            bad += [] if [m["stateStr"] for m in state if m["name"] == p.address] == ["RECOVERING"] else [f"it shows as {state}"]
+        except Lost as e:  # the disk got stuck where nothing goes on without it, so the server ended
+            bad = [] if said(p, "This server ends", 1) else [f"the member without a disk is gone, and did not say why: {e}"]
+            cx.note.append("the server ended")
     finally:
         sh("fsfreeze", "-u", p.disk.path)
+    try:
+        p.process.wait(3)
+        p.start()
+    except subprocess.TimeoutExpired:
+        pass
     rs.wait_healthy()
     bad += w.end(rs) + load.same_everywhere(rs)
-    if took > 12 or w.gap > 13:
+    if took > 13.5 or w.gap > 13.5:
         bad.append(f"the next primary took {took:.1f} s, and writes stood still for {w.gap:.1f} s")
     cx.note.append(f"another primary after {took:.1f} s, longest time without a confirmed write {w.gap:.1f} s")
     return bad
