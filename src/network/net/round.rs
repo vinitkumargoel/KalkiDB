@@ -3,12 +3,12 @@ use crate::base::sys::{self, BROKEN, ENDS, Event, Events, IN, OUT, Sock, read_sp
 use crate::base::threads::Vital;
 use crate::base::waits;
 use crate::base::work;
-use crate::commands::cmd::{Outcome, Session, handle};
-use crate::commands::owed;
+use crate::commands::cmd::{self, Outcome, Session, handle};
+use crate::commands::owed::{self, Owed};
 use crate::storage::log;
 use crate::types::bson::rd32;
 use super::conn::{Conn, Line, Sleep, queue_held, would_block};
-use super::pool::{Back, Job, Packs};
+use super::pool::{Back, Task, Packs};
 use super::replies::{sync_alone, written_up_to};
 use super::{ACCEPTS, BACKLOG, FEW, GLANCE, LISTENER, Loop, Reading, TURN, WAKE, accept};
 use std::io::{self, ErrorKind, Read};
@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
 use std::time::{Duration, Instant};
 
+/// How long a loop with FEW connections looks out for the next message.
 const LINGER: Duration = Duration::from_micros(50);
 /// What handling a connection's input led to.
 pub(super) enum Next {
@@ -52,65 +53,12 @@ impl Loop {
                 _ => ready,
             };
             busy.fetch_add(1, SeqCst);
-            let mut greeted = Duration::ZERO;
-            for ev in ready {
-                let (token, bits) = (ev.token(), ev.bits());
-                match token {
-                    WAKE => self.woken(),
-                    LISTENER.. => {
-                        // the listener stays ready while still more are waiting
-                        let l = &listeners[(token - LISTENER) as usize];
-                        _ = (0..ACCEPTS).all(|_| accept(l, &self.all, &self.srv));
-                    }
-                    fd if self.srv.tls.is_some() && self.conns.get(fd as usize).is_some_and(|c| c.as_ref().is_some_and(|c| c.greets())) => {
-                        // after an outage hundreds come back at once: those who are in come first, and the rest is ready again next time
-                        if greeted < TURN {
-                            let since = Instant::now();
-                            self.event(fd as usize, bits);
-                            greeted += since.elapsed();
-                        }
-                    }
-                    fd => self.event(fd as usize, bits),
-                }
-                if self.out.len() > BACKLOG {
-                    self.flush();
-                }
-            }
+            self.take_in(ready, &listeners);
             if !self.reads.is_empty() {
                 self.arrived();
             }
-            for fd in std::mem::take(&mut self.ready) {
-                let Some(c) = &mut self.conns[fd] else { continue };
-                if !std::mem::take(&mut c.turned) {
-                    continue;
-                }
-                // one that is busy goes on when its reply has gone
-                if !c.busy() && c.wait == 0 && let Next::Close = self.again(fd) {
-                    self.close(fd);
-                }
-                if self.out.len() > BACKLOG {
-                    self.flush();
-                }
-            }
-            if !self.asleep.is_empty() || !self.owed.is_empty() {
-                self.flush(); // whoever wrote need not wait for those who hear of it
-                let all = me.rung.swap(false, SeqCst);
-                self.news += all as u64;
-                self.settle(all);
-                if all || self.next <= Instant::now() {
-                    self.look_again(all, false);
-                }
-                if self.asleep.is_empty() && self.owed.is_empty() && self.away == 0 {
-                    me.asleep.store(false, SeqCst);
-                }
-            }
-            if !self.calm.is_empty() {
-                let turn = self.srv.turn.load(SeqCst);
-                if turn != self.turn || self.first <= Instant::now() {
-                    let all = std::mem::replace(&mut self.turn, turn) != turn;
-                    self.look_again(all, true);
-                }
-            }
+            self.go_on();
+            self.hear();
             self.flush();
             self.rounds = self.rounds.wrapping_add(1);
             if self.guard.is_some() {
@@ -124,6 +72,71 @@ impl Loop {
             }
             busy.fetch_add(1, SeqCst);
             self.baton.give(self.at);
+        }
+    }
+    /// Handles what the system says has happened.
+    fn take_in(&mut self, ready: &[Event], listeners: &[TcpListener]) {
+        let mut greeted = Duration::ZERO;
+        for ev in ready {
+            let (token, bits) = (ev.token(), ev.bits());
+            match token {
+                WAKE => self.woken(),
+                LISTENER.. => {
+                    // the listener stays ready while still more are waiting
+                    let l = &listeners[(token - LISTENER) as usize];
+                    _ = (0..ACCEPTS).all(|_| accept(l, &self.all, &self.srv));
+                }
+                fd if self.srv.tls.is_some() && self.conns.get(fd as usize).is_some_and(|c| c.as_ref().is_some_and(|c| c.greets())) => {
+                    // after an outage hundreds come back at once: those who are in come first, and the rest is ready again next time
+                    if greeted < TURN {
+                        let since = Instant::now();
+                        self.event(fd as usize, bits);
+                        greeted += since.elapsed();
+                    }
+                }
+                fd => self.event(fd as usize, bits),
+            }
+            if self.out.len() > BACKLOG {
+                self.flush();
+            }
+        }
+    }
+    /// Goes on with the clients that have had their turn and sent more than fits into one.
+    fn go_on(&mut self) {
+        for fd in std::mem::take(&mut self.ready) {
+            let Some(c) = &mut self.conns[fd] else { continue };
+            if !std::mem::take(&mut c.turned) {
+                continue;
+            }
+            // one that is busy goes on when its reply has gone
+            if !c.busy() && c.wait == 0 && let Next::Close = self.again(fd) {
+                self.close(fd);
+            }
+            if self.out.len() > BACKLOG {
+                self.flush();
+            }
+        }
+    }
+    /// Takes in the news, and has those look again who wait for some or whose time is up.
+    fn hear(&mut self) {
+        if !self.asleep.is_empty() || !self.owed.is_empty() {
+            self.flush(); // whoever wrote need not wait for those who hear of it
+            let all = self.me.rung.swap(false, SeqCst);
+            self.news += all as u64;
+            self.settle(all);
+            if all || self.next <= Instant::now() {
+                self.look_again(all, false);
+            }
+            if self.asleep.is_empty() && self.owed.is_empty() && self.away == 0 {
+                self.me.asleep.store(false, SeqCst);
+            }
+        }
+        if !self.calm.is_empty() {
+            let turn = self.srv.turn.load(SeqCst);
+            if turn != self.turn || self.first <= Instant::now() {
+                let all = std::mem::replace(&mut self.turn, turn) != turn;
+                self.look_again(all, true);
+            }
         }
     }
     /// Few clients that wait for each answer send the next message at once. Seeing it without having slept saves much of
@@ -277,30 +290,7 @@ impl Loop {
             }
             used += len;
             let mut sess = c.sess.take().unwrap();
-            let mut mark = self.out.len();
-            work::allow(alone);
-            work::from(fd);
-            log::missed();
-            let risky = self.guarded() && self.srv.db.log.short_of_room(m.len());
-            let apart = risky && !crate::commands::cmd::only_reads(crate::commands::cmd::name_of(m));
-            // the replies before it are lent too then
-            let mut out = if apart { vec![] } else { std::mem::take(&mut self.out) };
-            let before = if apart { mark } else { 0 };
-            let lent = risky && self.lend();
-            let mut r = handle(&self.srv, &mut sess, &self.stats, m, false, None, &mut out);
-            work::paid(matches!(r, Outcome::Offload));
-            let mut more = None;
-            while let (Outcome::Done(_), Some(m)) = (&r, sess.next.take()) {
-                mark = before + out.len();
-                r = handle(&self.srv, &mut sess, &self.stats, &m, false, None, &mut out);
-                more = Some(m);
-            }
-            self.take_back(lent);
-            if apart {
-                self.out.append(&mut out);
-            } else {
-                self.out = out;
-            }
+            let (r, mark, more) = self.obey(fd, &mut sess, m, alone);
             c = self.conns[fd].as_mut().unwrap();
             let m = more.as_deref().unwrap_or(m);
             match r {
@@ -320,7 +310,7 @@ impl Loop {
                         next = Next::Move(sess);
                         break;
                     }
-                    let job = Job::new(&self.me, fd, sess, m.to_vec(), None);
+                    let job = Task::new(&self.me, fd, sess, m.to_vec(), None);
                     match missed {
                         Some(at) => self.reads.push(Reading { job, at, since: Instant::now(), times: 1 }),
                         None => self.pool.give(&self.srv, job),
@@ -329,7 +319,7 @@ impl Loop {
                 }
                 Outcome::Packs(lsn, kind) => {
                     wrote = work::has_written();
-                    self.pool.give(&self.srv, Job::packs(&self.me, fd, sess, self.out.split_off(mark), Packs { kind, lsn, wrote, tail: owed::tail() }));
+                    self.pool.give(&self.srv, Task::packs(&self.me, fd, sess, self.out.split_off(mark), Packs { kind, lsn, wrote, tail: owed::tail() }));
                     break;
                 }
                 Outcome::Later(until, news) => {
@@ -345,35 +335,69 @@ impl Loop {
         }
         if self.out.len() > start {
             wrote |= work::has_written();
-            wait = written_up_to(&self.srv.db.log, wrote, wait);
-            if wait > self.srv.db.log.synced() && self.srv.repl.is_none() && self.me.conns.load(Relaxed) <= FEW && self.parked.is_empty() {
-                sync_alone(&self.srv.db.log, &mut self.slow);
-            }
-            let late = wait > self.srv.db.log.synced();
-            if late || owes.is_some() {
-                // one that has had its turn may have replies from before in this round
-                queue_held(&mut self.sends, &self.out[..start], c, fd);
-                let by = c.out.len() as isize - start as isize;
-                c.out.extend_from_slice(&self.out[start..]);
-                self.out.truncate(start);
-                if late {
-                    c.wait = wait;
-                    c.park(owed::tail());
-                    self.parked.push(fd);
-                    self.srv.db.log.ask_sync(wait);
-                }
-                if let Some(w) = owes {
-                    self.owe(fd, w, by);
-                }
-            } else {
-                self.sends.push((fd, start, self.out.len(), wrote));
-            }
+            self.answer(fd, start, wait, wrote, owes);
         }
         if let Some(s) = sleeps {
             let seen = s.calm().then_some(self.turn); // if it is another by now, that shows this round
             self.sleep(fd, s, seen);
         }
         (used, next)
+    }
+    /// Runs one message, and what the session has to go on with after it. Gives what came of the last one, where in `out` its reply
+    /// begins, and that message if it was not the first.
+    fn obey(&mut self, fd: usize, sess: &mut Session, m: &[u8], alone: bool) -> (Outcome, usize, Option<Vec<u8>>) {
+        let mut mark = self.out.len();
+        work::allow(alone);
+        work::from(fd);
+        log::missed();
+        let risky = self.guarded() && self.srv.db.log.short_of_room(m.len());
+        let apart = risky && !cmd::only_reads(cmd::name_of(m));
+        // the replies before it are lent too then
+        let mut out = if apart { vec![] } else { std::mem::take(&mut self.out) };
+        let before = if apart { mark } else { 0 };
+        let lent = risky && self.lend();
+        let mut r = handle(&self.srv, sess, &self.stats, m, false, None, &mut out);
+        work::paid(matches!(r, Outcome::Offload));
+        let mut more = None;
+        while let (Outcome::Done(_), Some(m)) = (&r, sess.next.take()) {
+            mark = before + out.len();
+            r = handle(&self.srv, sess, &self.stats, &m, false, None, &mut out);
+            more = Some(m);
+        }
+        self.take_back(lent);
+        if apart {
+            self.out.append(&mut out);
+        } else {
+            self.out = out;
+        }
+        (r, mark, more)
+    }
+    /// Has the replies in `out` from `start` on sent at the end of the round, or keeps them with their connection if they have to wait: for
+    /// the disk to have the log up to `wait`, or for other members.
+    fn answer(&mut self, fd: usize, start: usize, wait: u64, wrote: bool, owes: Option<Box<Owed>>) {
+        let c = self.conns[fd].as_mut().unwrap();
+        let wait = written_up_to(&self.srv.db.log, wrote, wait);
+        if wait > self.srv.db.log.synced() && self.srv.repl.is_none() && self.me.conns.load(Relaxed) <= FEW && self.parked.is_empty() {
+            sync_alone(&self.srv.db.log, &mut self.slow);
+        }
+        let late = wait > self.srv.db.log.synced();
+        if !late && owes.is_none() {
+            return self.sends.push((fd, start, self.out.len(), wrote));
+        }
+        // one that has had its turn may have replies from before in this round
+        queue_held(&mut self.sends, &self.out[..start], c, fd);
+        let by = c.out.len() as isize - start as isize;
+        c.out.extend_from_slice(&self.out[start..]);
+        self.out.truncate(start);
+        if late {
+            c.wait = wait;
+            c.park(owed::tail());
+            self.parked.push(fd);
+            self.srv.db.log.ask_sync(wait);
+        }
+        if let Some(w) = owes {
+            self.owe(fd, w, by);
+        }
     }
     /// Handles input that was already read.
     pub(super) fn again(&mut self, fd: usize) -> Next {
@@ -383,12 +407,12 @@ impl Loop {
             && rd32(&input) as usize == input.len()
             && c.sess.is_some()
             && rd32(&input[12..]) == 2013
-            && crate::commands::cmd::large(&input)
+            && cmd::large(&input)
         {
             // goes as it is: with little memory there is no room for a copy of it
             let sess = c.sess.take().unwrap();
             work::allow(self.me.conns.load(Relaxed) <= 1);
-            self.pool.give(&self.srv, Job::new(&self.me, fd, sess, input, None));
+            self.pool.give(&self.srv, Task::new(&self.me, fd, sess, input, None));
             self.conns[fd].as_mut().unwrap().counted();
             return Next::Go;
         }
@@ -399,7 +423,7 @@ impl Loop {
             c.input = input;
             c.input.drain(..used);
         } else if let Next::Move(sess) = next {
-            self.pool.give(&self.srv, Job::new(&self.me, fd, sess, input, None));
+            self.pool.give(&self.srv, Task::new(&self.me, fd, sess, input, None));
             return if self.conns[fd].as_mut().unwrap().counted() { Next::Go } else { Next::Close };
         } else {
             crate::base::spare::put(input);
@@ -451,38 +475,38 @@ impl Loop {
     }
     /// Takes in one finished command.
     pub(super) fn land(&mut self, b: Back) {
-            let c = self.conns[b.fd].as_mut().unwrap();
-            c.has(b.sess);
-            c.bulky = b.bulky;
-            let was = c.sleeps.take();
-            self.away -= was.is_some() as usize;
-            let held = was.as_ref().and_then(|w| w.held);
-            if let Some(mut s) = b.sleeps.filter(|_| !b.close && !c.dead) {
-                s.held = held.or(s.held);
-                self.sleep(b.fd, s, was.map(|w| w.seen));
-                return;
-            }
-            waits::released(&held);
-            if b.close || c.dead {
-                self.close(b.fd);
-                return;
-            }
-            queue_held(&mut self.sends, &self.out, c, b.fd);
-            let by = c.out.len() as isize;
-            c.reply(b.out);
-            c.wrote |= b.wrote;
-            if c.wait == 0 && b.lsn > self.srv.db.log.synced() {
-                self.parked.push(b.fd);
-                c.park(b.tail);
-                self.srv.db.log.ask_sync(b.lsn);
-            }
-            c.wait = c.wait.max(if b.lsn > self.srv.db.log.synced() { b.lsn } else { 0 });
-            let go = c.wait == 0;
-            if let Some(w) = b.owes {
-                self.owe(b.fd, w, by);
-            } else if go {
-                self.drain(b.fd);
-            }
+        let c = self.conns[b.fd].as_mut().unwrap();
+        c.has(b.sess);
+        c.bulky = b.bulky;
+        let was = c.sleeps.take();
+        self.away -= was.is_some() as usize;
+        let held = was.as_ref().and_then(|w| w.held);
+        if let Some(mut s) = b.sleeps.filter(|_| !b.close && !c.dead) {
+            s.held = held.or(s.held);
+            self.sleep(b.fd, s, was.map(|w| w.seen));
+            return;
+        }
+        waits::released(&held);
+        if b.close || c.dead {
+            self.close(b.fd);
+            return;
+        }
+        queue_held(&mut self.sends, &self.out, c, b.fd);
+        let by = c.out.len() as isize;
+        c.reply(b.out);
+        c.wrote |= b.wrote;
+        if c.wait == 0 && b.lsn > self.srv.db.log.synced() {
+            self.parked.push(b.fd);
+            c.park(b.tail);
+            self.srv.db.log.ask_sync(b.lsn);
+        }
+        c.wait = c.wait.max(if b.lsn > self.srv.db.log.synced() { b.lsn } else { 0 });
+        let go = c.wait == 0;
+        if let Some(w) = b.owes {
+            self.owe(b.fd, w, by);
+        } else if go {
+            self.drain(b.fd);
+        }
     }
     /// Connections that are this loop's from now on.
     pub(super) fn join(&mut self, new: Vec<(usize, Box<Conn>)>) {

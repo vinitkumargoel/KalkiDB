@@ -2,7 +2,8 @@
 use crate::base::sys::Sock;
 use crate::base::work;
 use super::conn::{Conn, queue_held};
-use super::{Lent, Loop, TICK};
+use super::pool::Back;
+use super::{Lent, Loop, Reading, TICK, Worker};
 use std::sync::atomic::Ordering::*;
 use std::time::Instant;
 
@@ -48,73 +49,13 @@ impl Loop {
             return;
         }
         g.last = Instant::now();
-        let (mut wrote, mut taken, mut back) = (false, vec![], vec![]);
-        let mut replies = vec![];
+        let (mut wrote, mut got) = (false, Taken::default());
         for (w, seen) in self.all.iter().zip(&mut g.seen).filter(|(w, _)| !w.spare) {
             let n = w.pushes.load(SeqCst);
-            if std::mem::replace(seen, n) != n {
-                wrote = true;
-            } else if n % 2 == 1 {
-                wrote = true;
-                let before = taken.len();
-                let mut l = w.lent.lock().unwrap();
-                if w.pushes.load(SeqCst) != n {
-                    continue; // it has come back just now
-                }
-                w.stuck.store(true, Relaxed); // until it takes back what is left here
-                work::STUCK.store(true, Relaxed);
-                let Lent { conns, sends, out, reads } = &mut *l;
-                for (fd, c) in conns.iter_mut().enumerate() {
-                    if let Some(c) = c.take_if(|c| c.quiet() && !sends.iter().any(|s| s.0 == fd)) {
-                        w.ep.remove(fd as Sock);
-                        taken.push((fd, c));
-                    }
-                }
-                // those with replies to commands that wrote nothing
-                for fd in sends.iter().map(|s| s.0).collect::<Vec<_>>() {
-                    // while a command runs that only reads, `out` is with that
-                    if sends.iter().any(|s| s.0 == fd && (s.3 || s.2 > out.len())) {
-                        continue;
-                    }
-                    let free = |c: &mut Box<Conn>| c.sess.is_some() && c.sleeps.is_none() && c.owes.is_none() && c.wait == 0 && !c.turned && !c.dead;
-                    let Some(mut c) = conns.get_mut(fd).and_then(|c| c.take_if(free)) else { continue };
-                    queue_held(sends, out, &mut c, fd);
-                    w.ep.remove(fd as Sock);
-                    taken.push((fd, c));
-                    replies.push(fd);
-                }
-                // and those whose command has come to its end on a pool thread, or waits for a read
-                let mut take = |fd: usize| {
-                    let free = |c: &mut Box<Conn>| c.sleeps.is_none() && c.owes.is_none() && c.wait == 0 && !c.dead;
-                    let c = if sends.iter().any(|s| s.0 == fd) { None } else { conns.get_mut(fd).and_then(|c| c.take_if(free)) };
-                    c.map(|c| {
-                        w.ep.remove(fd as Sock);
-                        taken.push((fd, c));
-                    })
-                };
-                let mut inbox = w.inbox.lock().unwrap();
-                for b in std::mem::take(&mut *inbox) {
-                    match take(b.fd) {
-                        Some(()) => back.push(b),
-                        None => inbox.push_back(b),
-                    }
-                }
-                drop(inbox);
-                for mut r in std::mem::take(reads) {
-                    match take(r.job.fd) {
-                        Some(()) => {
-                            r.job.worker = self.me.clone();
-                            self.reads.push(r);
-                        }
-                        None => reads.push(r),
-                    }
-                }
-                let new = std::mem::take(&mut *w.moved.lock().unwrap());
-                taken.extend(new);
-                let n = taken.len() - before;
-                let had = w.conns.fetch_sub(n, Relaxed);
-                debug_assert!(had >= n, "{had} connections, of which {n} left");
-                drop(l);
+            let same = std::mem::replace(seen, n) == n;
+            wrote |= !same || n % 2 == 1;
+            if same && n % 2 == 1 {
+                got.from(w, n);
             }
         }
         g.calm = if wrote { 0 } else { g.calm + 1 };
@@ -125,13 +66,87 @@ impl Loop {
                 self.watched.store(true, SeqCst);
             }
         }
-        self.me.conns.fetch_add(taken.len(), Relaxed);
-        self.join(taken);
+        let Taken { conns, back, reads, replies } = got;
+        self.me.conns.fetch_add(conns.len(), Relaxed);
+        self.reads.extend(reads.into_iter().map(|mut r| {
+            r.job.worker = self.me.clone();
+            r
+        }));
+        self.join(conns);
         replies.into_iter().for_each(|fd| self.drain(fd));
         back.into_iter().for_each(|b| self.land(b));
         if self.me.conns.load(Relaxed) > 0 && !self.all.iter().any(|w| w.stuck.load(Relaxed)) {
             // evenly to all of them
             (1..=self.all.iter().filter(|w| !w.spare).count()).rev().for_each(|parts| self.balance(Some(parts)));
         }
+    }
+}
+/// What a spare loop has taken over from others.
+#[derive(Default)]
+struct Taken {
+    conns: Vec<(usize, Box<Conn>)>,
+    /// Commands of these that have come to their end on a pool thread, or wait for a read.
+    back: Vec<Back>,
+    reads: Vec<Reading>,
+    /// Those of them that have a reply to send.
+    replies: Vec<usize>,
+}
+impl Taken {
+    /// Takes what can go on without the loop `w`, which has stood still since its `pushes` were `n`.
+    fn from(&mut self, w: &Worker, n: u64) {
+        let before = self.conns.len();
+        let mut l = w.lent.lock().unwrap();
+        if w.pushes.load(SeqCst) != n {
+            return; // it has come back just now
+        }
+        w.stuck.store(true, Relaxed); // until it takes back what is left here
+        work::STUCK.store(true, Relaxed);
+        let Lent { conns, sends, out, reads } = &mut *l;
+        for (fd, c) in conns.iter_mut().enumerate() {
+            if let Some(c) = c.take_if(|c| c.quiet() && !sends.iter().any(|s| s.0 == fd)) {
+                w.ep.remove(fd as Sock);
+                self.conns.push((fd, c));
+            }
+        }
+        // those with replies to commands that wrote nothing
+        for fd in sends.iter().map(|s| s.0).collect::<Vec<_>>() {
+            // while a command runs that only reads, `out` is with that
+            if sends.iter().any(|s| s.0 == fd && (s.3 || s.2 > out.len())) {
+                continue;
+            }
+            let free = |c: &mut Box<Conn>| c.sess.is_some() && c.sleeps.is_none() && c.owes.is_none() && c.wait == 0 && !c.turned && !c.dead;
+            let Some(mut c) = conns.get_mut(fd).and_then(|c| c.take_if(free)) else { continue };
+            queue_held(sends, out, &mut c, fd);
+            w.ep.remove(fd as Sock);
+            self.conns.push((fd, c));
+            self.replies.push(fd);
+        }
+        // and those whose command has come to its end on a pool thread, or waits for a read
+        let mut take = |fd: usize| {
+            let free = |c: &mut Box<Conn>| c.sleeps.is_none() && c.owes.is_none() && c.wait == 0 && !c.dead;
+            let c = if sends.iter().any(|s| s.0 == fd) { None } else { conns.get_mut(fd).and_then(|c| c.take_if(free)) };
+            c.map(|c| {
+                w.ep.remove(fd as Sock);
+                self.conns.push((fd, c));
+            })
+        };
+        let mut inbox = w.inbox.lock().unwrap();
+        for b in std::mem::take(&mut *inbox) {
+            match take(b.fd) {
+                Some(()) => self.back.push(b),
+                None => inbox.push_back(b),
+            }
+        }
+        drop(inbox);
+        for r in std::mem::take(reads) {
+            match take(r.job.fd) {
+                Some(()) => self.reads.push(r),
+                None => reads.push(r),
+            }
+        }
+        self.conns.append(&mut w.moved.lock().unwrap());
+        let n = self.conns.len() - before;
+        let had = w.conns.fetch_sub(n, Relaxed);
+        debug_assert!(had >= n, "{had} connections, of which {n} left");
     }
 }

@@ -110,10 +110,6 @@ commands::session -> sharding::router
 commands::status -> backups::archive
 
 ## network
-network::net -> sharding::balance
-network::net -> sharding::cluster
-network::net -> sharding::router
-network::net -> sharding::shard
 network::peer -> replication::config
 
 ## replication

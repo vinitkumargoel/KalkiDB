@@ -1,5 +1,6 @@
 //! Connections: one event loop per core, a pool for long commands, and replies held until the log is on disk.
 mod conn;
+mod jobs;
 mod late;
 mod pool;
 mod replies;
@@ -7,20 +8,21 @@ mod round;
 mod spare;
 
 use crate::base::baton::Baton;
-use crate::base::cluster_part::Part;
 use crate::base::sys::{self, Events};
-use crate::base::threads::{STACK, Vital};
-use crate::base::work::{self, Mem};
+use crate::base::threads::STACK;
+use crate::base::work::Mem;
 use crate::commands::cmd::{Server, Session, Who};
 use crate::commands::status::Stats;
 use crate::network::unread::Unread;
 use conn::{Conn, Line, would_block};
-use pool::{Back, Job, Pool};
+pub use jobs::Job;
+use pool::{Back, Pool, Task};
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const RBUF: usize = 256 * 1024;
@@ -42,7 +44,7 @@ const ACCEPTS: usize = 64;
 const BACKLOG: usize = 4 << 20;
 /// A command that waits on its network thread for a document from a fast disk.
 struct Reading {
-    job: Job,
+    job: Task,
     /// Where that will be in memory.
     at: (usize, usize),
     /// Since when it waits, and how often it has had to.
@@ -99,7 +101,7 @@ impl Worker {
     }
 }
 
-/// Connections a loop may have to look out for messages instead of sleeping, and for how long it does.
+/// Connections a loop may have to look out for messages instead of sleeping.
 const FEW: usize = 4;
 /// How long the commands of one client may take in a row.
 const TURN: Duration = Duration::from_millis(1);
@@ -190,8 +192,7 @@ fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
     Ok(l)
 }
 
-/// Serves until a shutdown is asked for. `bind` names one or more addresses. `threads` event loops share the connections.
-/// Opens the port at all addresses. Clients can connect from now on, and are answered once the server runs.
+/// Opens the port at all addresses: `bind` names one or more. Clients can connect from now on, and are answered once the server runs.
 pub fn open(bind: &str, port: u16) -> io::Result<Vec<TcpListener>> {
     let mut listeners = vec![];
     for a in bind.split(',').map(str::trim).filter(|a| !a.is_empty()) {
@@ -209,105 +210,28 @@ pub fn open(bind: &str, port: u16) -> io::Result<Vec<TcpListener>> {
     }
     Ok(listeners)
 }
-/// Runs the server until it is asked to stop. `ready` is called once it answers.
-pub fn serve(srv: Arc<Server>, listeners: Vec<TcpListener>, threads: usize, parsed: Vec<u8>, ready: impl FnOnce()) -> io::Result<()> {
+/// Runs the server until it is asked to stop. `threads` event loops share the connections, and `jobs` go on beside them. `ready` is
+/// called once it answers.
+pub fn serve(srv: Arc<Server>, listeners: Vec<TcpListener>, threads: usize, parsed: Vec<u8>, jobs: Vec<Job>, ready: impl FnOnce()) -> io::Result<()> {
     let open = listeners.iter().any(|l| l.local_addr().is_ok_and(|a| !a.ip().is_loopback()));
     if open && !srv.auth {
         crate::base::report::say('W', "CONTROL", "anyone who can reach this address can read and change everything. Start with --auth, or listen on 127.0.0.1.");
     }
     _ = crate::commands::server::PARSED.set(parsed);
     crate::base::report::started();
-    let mut all = vec![];
-    // A single processor has loops that take turns (Baton). With more, each has one at work, as others would only get in its way. The
-    // rest is spare: one that the disk holds up leaves its clients to them.
-    let cores = std::thread::available_parallelism().map_or(threads, |n| n.get());
-    let work = if cores == 1 { threads } else { threads.min(cores) };
-    for i in 0..threads {
-        let ep = Events::new(WAKE)?;
-        all.push(Arc::new(Worker { ep, inbox: Mutex::default(), moved: Mutex::default(), parked: AtomicBool::new(false), asleep: AtomicBool::new(false), rung: AtomicBool::new(false), conns: AtomicUsize::new(0), pushes: AtomicU64::new(0), lent: Mutex::default(), stuck: AtomicBool::new(false), spare: i >= work }));
-    }
+    let all = workers(threads)?;
     // any loop takes new connections, so that one that is held up does not lock everyone out
     for (i, l) in listeners.iter().enumerate() {
         all.iter().try_for_each(|w| w.ep.listen(l, LISTENER + i as u64))?;
     }
-    let listeners = Arc::new(listeners);
-    let pool = Arc::new(Pool::default());
-    pool.queue.lock().unwrap().starts();
-    pool.hire(&srv, false)?;
-    {
-        let (pool, srv) = (pool.clone(), srv.clone());
-        work::on_settled(move |at| pool.leave(&srv, at));
-    }
+    let pool = Pool::open(&srv)?;
     {
         let all = all.clone();
-        let _ = srv.bell.set(Box::new(move |every| {
-            for w in all.iter().filter(|w| every || w.asleep.load(SeqCst)) {
-                // one wake-up does for all the news until it is taken
-                if !w.rung.swap(true, SeqCst) || every {
-                    w.ring();
-                }
-            }
-        }));
+        let _ = srv.bell.set(Box::new(move |every| ring(&all, every)));
     }
-    if srv.repl.is_some() {
-        let srv = srv.clone();
-        std::thread::Builder::new().name("replication".into()).stack_size(STACK).spawn(move || {
-            let _vital = Vital("replication");
-            srv.repl.as_ref().unwrap().run(&srv)
-        })?;
-    }
-    if let Some(m) = &srv.mesh {
-        let (srv, part) = (srv.clone(), m.part);
-        std::thread::Builder::new().name("sharding".into()).stack_size(STACK).spawn(move || match part {
-            Part::Shard => crate::sharding::shard::run(&srv),
-            Part::Config => {
-                let s = srv.clone();
-                std::thread::Builder::new().name("balancer".into()).spawn(move || crate::sharding::balance::run(&s)).expect("no thread");
-                crate::sharding::cluster::run(&srv)
-            }
-            _ => crate::sharding::router::chores(),
-        })?;
-    }
-    {
-        let (all, srv) = (all.clone(), srv.clone());
-        std::thread::Builder::new().name("sync".into()).stack_size(256 << 10).spawn(move || {
-            let _vital = Vital("sync");
-            srv.db.log.sync_loop(|| {
-                all.iter().filter(|w| w.parked.load(SeqCst)).for_each(|w| w.ring());
-                if let Some(r) = &srv.repl {
-                    r.commit(&srv);
-                }
-                if srv.db.log.gone() {
-                    srv.ring();
-                }
-            });
-        })?;
-    }
-    {
-        let s = srv.clone();
-        let expiry = std::thread::Builder::new().name("expiry".into()).stack_size(crate::network::expire::STACK).spawn(move || {
-            let _vital = Vital("expiry");
-            crate::network::expire::run(&s.db, &s.expired)
-        })?;
-        let s = srv.clone();
-        std::thread::Builder::new().name("columns".into()).stack_size(STACK).spawn(move || {
-            let _vital = Vital("columns");
-            crate::storage::cols::Maker::run(&s.db, &s.expired)
-        })?;
-        let (all, srv) = (all.clone(), srv.clone());
-        std::thread::Builder::new().name("chores".into()).stack_size(STACK).spawn(move || {
-            let _vital = Vital("chores");
-            srv.chores(Some(expiry), || all.iter().for_each(|w| w.ring()))
-        })?;
-    }
-    let baton = Arc::new(Baton::new(threads));
-    let watched = Arc::new(AtomicBool::new(false));
-    let mut hands = vec![];
-    for (i, me) in all.iter().enumerate() {
-        let mut l = Loop { me: me.clone(), at: i, baton: baton.clone(), srv: srv.clone(), pool: pool.clone(), stats: srv.thread_stats(), conns: vec![], rbuf: vec![0; RBUF], out: vec![], sends: vec![], parked: vec![], reads: vec![], asleep: vec![], next: Instant::now(), away: 0, news: 0, calm: vec![], turn: 0, first: Instant::now(), owed: vec![], ready: vec![], all: all.clone(), rounds: 0, vain: 0, slow: None, guard: me.spare.then(|| Guard { last: Instant::now(), seen: vec![0; threads], calm: 0 }), watched: watched.clone(), sending: false };
-        let listeners = listeners.clone();
-        hands.push(std::thread::Builder::new().name(format!("loop{i}")).stack_size(STACK).spawn(move || l.run(listeners))?);
-    }
+    jobs.into_iter().try_for_each(|j| j.start(&srv).map(|_| ()))?;
+    jobs::start_own(&srv, &all)?;
+    let hands = loops(&srv, &all, &pool, listeners)?;
     ready();
     let mut r = Ok(());
     for h in hands {
@@ -320,4 +244,36 @@ pub fn serve(srv: Arc<Server>, listeners: Vec<TcpListener>, threads: usize, pars
     srv.db.log.close();
     srv.db.save_indexes(true);
     r
+}
+/// What the other threads are to see of each loop.
+fn workers(threads: usize) -> io::Result<Vec<Arc<Worker>>> {
+    // A single processor has loops that take turns (Baton). With more, each has one at work, as others would only get in its way. The
+    // rest is spare: one that the disk holds up leaves its clients to them.
+    let cores = std::thread::available_parallelism().map_or(threads, |n| n.get());
+    let work = if cores == 1 { threads } else { threads.min(cores) };
+    let one = |i| {
+        let ep = Events::new(WAKE)?;
+        Ok(Arc::new(Worker { ep, inbox: Mutex::default(), moved: Mutex::default(), parked: AtomicBool::new(false), asleep: AtomicBool::new(false), rung: AtomicBool::new(false), conns: AtomicUsize::new(0), pushes: AtomicU64::new(0), lent: Mutex::default(), stuck: AtomicBool::new(false), spare: i >= work }))
+    };
+    (0..threads).map(one).collect()
+}
+/// There is news: wakes the loops that have commands waiting for some, or every one.
+fn ring(all: &[Arc<Worker>], every: bool) {
+    for w in all.iter().filter(|w| every || w.asleep.load(SeqCst)) {
+        // one wake-up does for all the news until it is taken
+        if !w.rung.swap(true, SeqCst) || every {
+            w.ring();
+        }
+    }
+}
+/// Starts the thread of each loop.
+fn loops(srv: &Arc<Server>, all: &[Arc<Worker>], pool: &Arc<Pool>, listeners: Vec<TcpListener>) -> io::Result<Vec<JoinHandle<io::Result<()>>>> {
+    let (listeners, baton, watched) = (Arc::new(listeners), Arc::new(Baton::new(all.len())), Arc::new(AtomicBool::new(false)));
+    let start = |(at, me): (usize, &Arc<Worker>)| {
+        let guard = me.spare.then(|| Guard { last: Instant::now(), seen: vec![0; all.len()], calm: 0 });
+        let mut l = Loop { me: me.clone(), at, baton: baton.clone(), srv: srv.clone(), pool: pool.clone(), stats: srv.thread_stats(), conns: vec![], rbuf: vec![0; RBUF], out: vec![], sends: vec![], parked: vec![], reads: vec![], asleep: vec![], next: Instant::now(), away: 0, news: 0, calm: vec![], turn: 0, first: Instant::now(), owed: vec![], ready: vec![], all: all.to_vec(), rounds: 0, vain: 0, slow: None, guard, watched: watched.clone(), sending: false };
+        let listeners = listeners.clone();
+        std::thread::Builder::new().name(format!("loop{at}")).stack_size(STACK).spawn(move || l.run(listeners))
+    };
+    all.iter().enumerate().map(start).collect()
 }

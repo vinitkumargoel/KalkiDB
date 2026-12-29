@@ -7,7 +7,7 @@ use crate::commands::owed::{self, Owed};
 use crate::network::news::News;
 use crate::storage::log;
 use super::conn::{Sleep, queue_held};
-use super::pool::{Back, Job, Packs};
+use super::pool::{Back, Task, Packs};
 use super::replies::written_up_to;
 use super::{Loop, Reading, TICK};
 use std::sync::atomic::Ordering::*;
@@ -92,7 +92,7 @@ impl Loop {
             let r = handle(&self.srv, &mut w.job.sess, &self.stats, &w.job.msg, false, w.job.until, &mut out);
             work::since(None);
             work::paid(matches!(r, Outcome::Offload));
-            let Job { fd, sess, msg, .. } = match r {
+            let Task { fd, sess, msg, .. } = match r {
                 Outcome::Offload => {
                     w.job.moving = waits::leave();
                     w.job.at = work::held_up_at();
@@ -105,7 +105,7 @@ impl Loop {
                 _ => w.job,
             };
             match r {
-                Outcome::Packs(lsn, kind) => self.pool.give(&self.srv, Job::packs(&self.me, fd, sess, out, Packs { kind, lsn, wrote: work::has_written(), tail: owed::tail() })),
+                Outcome::Packs(lsn, kind) => self.pool.give(&self.srv, Task::packs(&self.me, fd, sess, out, Packs { kind, lsn, wrote: work::has_written(), tail: owed::tail() })),
                 r => self.land(Back::of(&self.srv, fd, sess, msg, r, out)),
             }
         }
@@ -160,10 +160,10 @@ impl Loop {
                     s.seen = if s.calm() { self.turn } else { self.news };
                     c.sleeps = Some(s);
                     self.away += 1;
-                    self.pool.give(&self.srv, Job::new(&self.me, fd, sess, m, Some(until)));
+                    self.pool.give(&self.srv, Task::new(&self.me, fd, sess, m, Some(until)));
                     continue;
                 }
-                Outcome::Packs(lsn, kind) => self.pool.give(&self.srv, Job::packs(&self.me, fd, sess, out, Packs { kind, lsn, wrote, tail: owed::tail() })),
+                Outcome::Packs(lsn, kind) => self.pool.give(&self.srv, Task::packs(&self.me, fd, sess, out, Packs { kind, lsn, wrote, tail: owed::tail() })),
                 Outcome::Close => {
                     c.sess = Some(sess);
                     self.close(fd);
@@ -171,31 +171,11 @@ impl Loop {
                 }
                 Outcome::Owes(lsn, w) => {
                     c.sess = Some(sess);
-                    queue_held(&mut self.sends, &self.out, c, fd);
-                    let by = c.out.len() as isize;
-                    c.reply(out);
-                    c.wrote |= wrote;
-                    let lsn = written_up_to(&self.srv.db.log, wrote, lsn);
-                    if lsn > self.srv.db.log.synced() {
-                        c.wait = lsn;
-                        c.park(owed::tail());
-                        self.parked.push(fd);
-                        self.srv.db.log.ask_sync(lsn);
-                    }
-                    self.owe(fd, w, by);
+                    self.told(fd, out, wrote, lsn, Some(w));
                 }
                 Outcome::Done(lsn) => {
                     c.has(sess);
-                    queue_held(&mut self.sends, &self.out, c, fd);
-                    c.reply(out);
-                    c.wrote |= wrote;
-                    let lsn = written_up_to(&self.srv.db.log, wrote, lsn);
-                    if lsn > self.srv.db.log.synced() {
-                        c.wait = lsn;
-                        c.park(owed::tail());
-                        self.parked.push(fd);
-                        self.srv.db.log.ask_sync(lsn);
-                    }
+                    self.told(fd, out, wrote, lsn, None);
                 }
             }
             if let Some(c) = &self.conns[fd]
@@ -204,6 +184,24 @@ impl Loop {
             {
                 self.drain(fd);
             }
+        }
+    }
+    /// Adds the reply of a command that has got through, and says what it waits for next.
+    fn told(&mut self, fd: usize, out: Vec<u8>, wrote: bool, lsn: u64, owes: Option<Box<Owed>>) {
+        let c = self.conns[fd].as_mut().unwrap();
+        queue_held(&mut self.sends, &self.out, c, fd);
+        let by = c.out.len() as isize;
+        c.reply(out);
+        c.wrote |= wrote;
+        let lsn = written_up_to(&self.srv.db.log, wrote, lsn);
+        if lsn > self.srv.db.log.synced() {
+            c.wait = lsn;
+            c.park(owed::tail());
+            self.parked.push(fd);
+            self.srv.db.log.ask_sync(lsn);
+        }
+        if let Some(w) = owes {
+            self.owe(fd, w, by);
         }
     }
     /// Milliseconds until the first waiting command's time is up, or a spare loop has to look at the others.
