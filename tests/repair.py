@@ -23,7 +23,7 @@ def repair(src, dst, **env):
     r = subprocess.run([exe, "--dbpath", src, "--repairTo", dst], capture_output=True, text=True, env={**os.environ, **env}, timeout=60)
     assert "panicked" not in r.stderr + r.stdout, r.stderr
     return r.returncode, r.stdout + r.stderr, open(dst + "/repair.txt").read() if os.path.exists(dst + "/repair.txt") else ""
-def prints(d): return {f: hashlib.sha256(open(f"{d}/{f}", "rb").read()).digest() for f in os.listdir(d)}
+def prints(d): return {f: hashlib.sha256(open(f"{d}/{f}", "rb").read()).digest() for f in os.listdir(d) if os.path.isfile(f"{d}/{f}")}
 def segs(d): return sorted(f for f in os.listdir(d) if f.endswith(".seg"))
 
 def make(name, at, repl):

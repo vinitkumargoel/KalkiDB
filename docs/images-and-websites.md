@@ -66,11 +66,11 @@ A full disk refuses new files, while reads and deletes go on. In our test upload
 
 ## Restarts
 
-A start reads and checks all data, and nobody is served meanwhile. On a hard disk that is about 14 seconds for each GB with large files in it, and an
+After a normal stop, a start takes well under a second. After a crash it reads and checks all data, and nobody is served meanwhile. On a hard disk that is about 14 seconds for each GB with large files in it, and an
 SSD is several times faster. The indexes are saved, so they need not be built from the images again. They do have to be built after an update of KalkiDB, and the
 first start then takes two to three times as long, so do that at a quiet time.
 
-If a minute is too long for your site, use a [replica set](replication.md): with three members, the others serve while one restarts.
+If a minute after a crash is too long for your site, use a [replica set](replication.md): with three members, the others serve while one restarts.
 
 ## What a small server does
 

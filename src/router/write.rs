@@ -105,6 +105,9 @@ impl<'a> R<'a, '_> {
             o.end(a);
         }
         self.cx.failed |= !r.errors.is_empty();
+        if let Some((_, e)) = r.errors.first() {
+            crate::diary::met(e, r.errors.len());
+        }
         if !r.errors.is_empty() && !quiet {
             let a = o.begin_el(ARRAY, b"writeErrors");
             for (i, (at, e)) in r.errors.iter().enumerate() {

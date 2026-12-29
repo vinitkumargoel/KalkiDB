@@ -419,6 +419,14 @@ fn task() -> libc::proc_taskinfo {
 pub fn resident_kb() -> i64 {
     (task().pti_resident_size >> 10) as i64
 }
+/// How far the program is from where it was built to be, so that what is left of an address is the place that its symbols have.
+pub fn program_base() -> usize {
+    unsafe extern "C" {
+        fn _dyld_get_image_vmaddr_slide(image: u32) -> isize;
+    }
+    // SAFETY: asks about the first image, which is the program.
+    unsafe { _dyld_get_image_vmaddr_slide(0) as usize }
+}
 pub fn own_kb() -> i64 {
     (own_memory() >> 10) as i64
 }

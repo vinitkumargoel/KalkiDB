@@ -13,10 +13,10 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `cargo test` | index tree, regular expressions, password hashes, roles, JavaScript |
 | `tests/cases/js.py` | 887 cases of server-side JavaScript that are run on KalkiDB and MongoDB and compared |
 | `tests/crash.py` | kills the server or cuts its power (`powercut.c`), also on a disk that is slow to flush, and checks every confirmed write, and every index that a client was told of |
-| `tests/smallchanges.py` | small changes in large documents, beside replacements, deletes and cleaning: every document must be right by `_id`, in a scan and by indexes, also after stops, kills, power cuts and repairs, and with `--compress` |
+| `tests/smallchanges.py` | small changes in large documents, beside replacements, deletes and cleaning: every document must be right by `_id`, in a scan and by indexes, also after stops, kills, power cuts and repairs, with `--compress`, and with `ENDS=stop` after normal stops only |
 | `tests/smallset.py` | the same changes in a replica set whose members are killed, frozen, emptied and elected: all members, a change stream and snapshots must show the right documents, also after changes that never reached a majority are undone |
 | `tests/mixedset.py` | a member of an older version, which doesn't know records of small changes, in a set of newer ones |
-| `tests/saved.py` | indexes saved on disk, also damaged, old and swapped files and those in backups made under load, must say what indexes built from the documents say |
+| `tests/saved.py` | what a start takes from disk (`*.idx`, `start`) must say what indexes built from the documents say, also with damaged, old and swapped files, a disk that returns other bytes, and backups made under load |
 | `tests/embedded/library.c` | the library: opening and closing at any time, forks, two processes on one directory, threads with little room |
 | `tests/embedded/failing.c` | the library on a disk that fails: every command gets an answer, other databases go on, and what was confirmed is there after opening again |
 | `tests/embedded/bridge.c` | lets the library answer in the place of the server, so that most tests here can run against it: give them `target/bridge` as the server |
@@ -80,6 +80,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/columnspeed.py` | 951 combinations of filter and query must not take longer with columns than without, alone and beside writers. For a release build, on a machine that does nothing else |
 | `tests/shares.py` | many large sorts and groups at once with little memory must all get their answers, also when the indexes have taken what they may |
 | `tests/shell.py` | the [shell](shell.md): scripts, options, signing in, TLS, a set that changes its primary, and the prompt on a terminal. With `--mongosh "npx mongosh"`, 147 commands must also show what the real `mongosh` shows |
+| `tests/logs.py` | the [log files](logs.md), with a debug build: each kind of error, crash and slow query is in them, no value of a document or query is, an exported time frame has its lines and no others, and full, broken or missing files never stop the server |
 | `tests/cli.py` | each operation of the [command line](cli.md) against a server: what it prints, the numbers it ends with, `--readOnly`, limits, transactions, changes and signing in |
 | `tests/oplogdiff.py` | random updates must be told in the oplog as MongoDB tells them |
 | `tests/nextpage.py` | the next page of a sorted list, `{$or: [{a: {$gt: x}}, {a: x, _id: {$gt: y}}]}` with random branches, indexes and values of every type: the answer must be a scan's, also in transactions and beside writers, and a page far from the start must read no more than the first |

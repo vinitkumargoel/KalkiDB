@@ -19,6 +19,23 @@ impl Db {
     pub fn mend(&self) -> Res<()> {
         if self.hurt.lock().unwrap().is_empty() { Ok(()) } else { self.tidy() }
     }
+    /// What a dropped collection had is no longer of use.
+    pub(super) fn account_for(&self, d: Data) {
+        let mut asked = crate::log::Asked::default();
+        for off in d.ids.all().filter_map(|r| d.ids.off(r)) {
+            asked.ask(&self.log, off);
+            self.log.dead(off);
+        }
+        for (rid, p) in &d.patched {
+            match d.grown.get(rid) {
+                Some(x) => {
+                    self.log.holds_more(-(x.capacity() as i64));
+                    self.log.dead(*p);
+                }
+                None => _ = d.ids.off(*rid).map(|off| self.log.unpatch(off, *p)),
+            }
+        }
+    }
     pub(super) fn tidy_up(&self, most: Duration) -> Res<bool> {
         if self.log.gone() {
             return Ok(false);
@@ -33,21 +50,7 @@ impl Db {
         };
         let accounted = !gone.is_empty();
         for c in gone {
-            let d = std::mem::take(&mut *c.write());
-            let mut asked = crate::log::Asked::default();
-            for off in d.ids.all().filter_map(|r| d.ids.off(r)) {
-                asked.ask(&self.log, off);
-                self.log.dead(off);
-            }
-            for (rid, p) in &d.patched {
-                match d.grown.get(rid) {
-                    Some(x) => {
-                        self.log.holds_more(-(x.capacity() as i64));
-                        self.log.dead(*p);
-                    }
-                    None => _ = d.ids.off(*rid).map(|off| self.log.unpatch(off, *p)),
-                }
-            }
+            self.account_for(std::mem::take(&mut *c.write()));
             self.unsave(&c);
         }
         if self.behind.load(Acquire) {

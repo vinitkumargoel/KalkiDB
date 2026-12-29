@@ -29,6 +29,7 @@ Ctrl+C ends it in good order, and so does the command `shutdown`.
 - With `--replSet` there are two processes. The first only waits for the second, which is the server, and starts it again when it has to start over. If the first ends, so does the second.
 - Who may read the data and the key file is up to the rights of their folders. On Linux the server makes its files private and refuses a
   key file that others can read; here it does neither. Choose a folder that only its user may open.
+- Every start reads and checks all data, as it does on Linux after a crash only ([more](limits.md)).
 - Data files are up to 64 kB longer than their contents, and a full one keeps its 64 MB until the next start.
 
 ## When a write is on the disk
@@ -47,6 +48,7 @@ On 29 December 2026, under Wine 9.0:
 | A replica set of three, whose primary was killed again and again | writes went on after about 11 seconds, and no write that a majority had was lost |
 | [`--backupTo`](backups.md) a directory, encrypted or not: list, verify, restore to the newest and to an earlier moment | worked |
 | Columns, and indexes saved for a faster start: `tests/columns.py` and `tests/saved.py` | right answers |
+| [Log files](logs.md): errors, a panic, a bad memory access, giving up, `kalkidb logs` | worked. When a thread's stack was at its end, only the thread's end was noted, and an `abort` shows as a run that was killed |
 | Unit tests | 228 of 229 pass. The last one asks how many names a deleted file has, where Wine gives another answer |
 
 **Not tried:** a real Windows, a power cut, a sharded cluster, TLS, backup to S3, `kalkidb shell`, data larger than memory, a bad disk, and how fast it is.

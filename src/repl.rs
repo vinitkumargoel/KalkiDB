@@ -348,6 +348,7 @@ impl Repl {
             let slow = srv.db.log.blocked().max(crate::log::ago(&self.keeping));
             if slow >= LEAST.max(Duration::from_millis(self.limit.load(Relaxed))) && self.spare.load(Relaxed) {
                 say(format!("the disk has not finished a write for {} seconds, and nothing goes on without it. This server ends, so that another one takes over", slow.as_secs()));
+                crate::diary::line('F', "CONTROL", crate::diary::id::FATAL, "The disk does not answer", crate::bson::EMPTY); // (not flushed: it may be the same disk)
                 std::thread::sleep(Duration::from_millis(100));
                 crate::sys::cut_all(true); // the process stays until the disk answers, and so would its connections
                 crate::sys::end_now();

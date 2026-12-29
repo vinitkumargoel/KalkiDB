@@ -2,7 +2,8 @@
 deletes and index builds against a model, while segments fill up and get cleaned. After each round every document is read by _id, by a
 scan and by each index. Between rounds the server is stopped, killed or loses its power (powercut.c), and what it finds must be
 right; now and then the data also goes through --repairTo, or a backup made beside the writers.
-usage: smallchanges.py <server binary> <powercut.so> <port> [seconds] [seed]      (env ARGS: more options for the server)
+usage: smallchanges.py <server binary> <powercut.so> <port> [seconds] [seed]      (env ARGS: more options for the server;
+ENDS=stop: only stops in good order, after which the next start takes over what the last one left)
 Build the server with --features tiny-segments: documents of 256 bytes count as large then, and segments are cleaned within seconds."""
 import atexit, os, random, shutil, signal, subprocess, sys, tempfile, threading, time
 import bson, pymongo
@@ -18,6 +19,7 @@ data, shadow = root + "/data", root + "/shadow"
 stats = dict(rounds=0, ops=0, stops=0, kills=0, power=0, repairs=0, patched=0)
 THREADS, KEYS = 4, 40
 running = []
+ends = os.environ.get("ENDS", "none stop kill power power").split()
 atexit.register(lambda: [p.kill() for p in running])
 
 def start(where=data):
@@ -75,7 +77,7 @@ c.t.c.create_index("k"); c.t.c.create_index("in.l.n")
 while time.time() < end:
     stats["rounds"] += 1; hists = [[] for _ in range(THREADS)]; before = [dict(m) for m in models]; stop = threading.Event(); down.clear()
     ts = [threading.Thread(target=writer, args=(t, c, models[t], hists[t], random.Random(R.random()), stop)) for t in range(THREADS)]
-    [t.start() for t in ts]; time.sleep(R.uniform(.3, 3)); how = R.choice(["none", "stop", "kill", "power", "power"])
+    [t.start() for t in ts]; time.sleep(R.uniform(.3, 3)); how = R.choice(ends)
     if how in ("none", "stop"): stop.set(); [t.join() for t in ts]
     if errors: sys.exit(f"seed {seed}: {errors[:3]}; {root}")
     if how == "none": same(c, {k: v for m in models for k, v in m.items()}, "while it runs"); continue

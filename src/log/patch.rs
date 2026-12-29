@@ -386,6 +386,12 @@ impl Log {
         }
         self.append(&mut t, &new, sum, true).map(|p| p.off)
     }
+    /// Is there an undamaged patch at this place?
+    pub fn is_patch(&self, off: u64) -> bool {
+        let (slot, pos) = ((off / SEG) as usize, off % SEG);
+        let Some(s) = self.segs.get(slot).filter(|s| s.seq.load(Acquire) != 0) else { return false };
+        self.valid(slot, pos, s.used.load(Acquire) as u64).is_some_and(|r| r.kind == PATCH)
+    }
     /// After a start: brings a document up to its latest patch, or returns the document if it is not in its place any more. None: the
     /// patch belongs to another one.
     pub fn patch_again(&self, off: u64, patch: u64) -> io::Result<Option<Option<Vec<u8>>>> {

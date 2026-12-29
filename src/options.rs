@@ -849,7 +849,8 @@ impl Options {
         }
         let action = self.action.unwrap_or(Action::Error);
         if action != Action::Error {
-            eprintln!("{ns}: a document would fail validation: _id {}", get(doc, b"_id").map_or(String::new(), |i| crate::expr::json(&i)));
+            let id = get(doc, b"_id").map_or(String::new(), |i| crate::expr::json(&i));
+            crate::server::tell_apart(&format!("{ns}: a document would fail validation"), &format!(": _id {id}"));
         }
         if action == Action::Warn {
             return Ok(());

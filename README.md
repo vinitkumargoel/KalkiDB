@@ -154,7 +154,7 @@ Of the 561 features we test, 538 give MongoDB's answer in every case and 23 diff
 A single server passes all our tests that kill it, cut its power, fill its disk and attack it. What it doesn't have yet is months of real use, so keep [a backup with `--backupTo`](docs/backups.md) and check these:
 
 - **Sharding is the newest part.** Its known faults are fixed and it passes our tests, but use a single server or a replica set where you can.
-- **Indexes must fit in memory.** A start also reads and checks all data, so big collections start more slowly.
+- **Indexes must fit in memory.** After a crash, a start also reads and checks all data, so big collections then start more slowly. After a normal stop it takes milliseconds.
 - **Some big queries must fit in memory too.** Big sorts and `$group` stages go to disk. Every other stage may use 512 MB; past that the query fails, even with `allowDiskUse`.
 - **A power cut can lose the last 100 ms of writes**, as with MongoDB's defaults. Write with `j: true` for what must not be lost.
 
@@ -172,6 +172,7 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 - [AI agents over MCP](docs/mcp.md): Claude Code, Codex and Cursor, what they may see, and changes that wait for your approval
 - [Over HTTP](docs/http.md): Cloudflare Workers, a domain through a Cloudflare Tunnel, and keys for programs
 - [Why was it slow?](docs/slow.md): slow operations, what they waited for, and the server's own work
+- [The log](docs/logs.md): errors, crashes and slow queries, and how to send those of a time frame to someone
 - [Compatibility](docs/compatibility.md): what works, feature by feature
 - [Storing more on a small disk](docs/compression.md): what compression saves, and what to do with pictures
 - [Benchmarks](docs/benchmarks.md): every number, and how to repeat them
