@@ -7,6 +7,7 @@ use crate::types::bson::*;
 use crate::types::collation;
 use crate::storage::cols::Marks;
 use crate::storage::lazy::{self, Item, Out, Pages, Table};
+use crate::storage::tight::Kind;
 use crate::storage::log::{Log, prefetch};
 use std::collections::VecDeque;
 
@@ -89,6 +90,7 @@ impl Chunk {
     }
 }
 impl Item for Chunk {
+    const KIND: Kind = Kind::Places;
     fn write(&self, o: &mut Vec<u8>) {
         o.extend_from_slice(&self.base.to_le_bytes());
         o.extend_from_slice(&(self.at.len() as u32).to_le_bytes());
@@ -217,6 +219,7 @@ const SLAB: usize = 256;
 #[derive(Default)]
 struct Slab(Vec<u8>);
 impl Item for Slab {
+    const KIND: Kind = Kind::Sorted { skip: 4, block: BLOCK, width: 0 };
     fn write(&self, o: &mut Vec<u8>) {
         o.extend_from_slice(&(self.0.len() as u32).to_le_bytes());
         o.extend_from_slice(&self.0);
@@ -318,6 +321,7 @@ struct Page {
     width: u8,
 }
 impl Item for Page {
+    const KIND: Kind = Kind::Other;
     fn write(&self, o: &mut Vec<u8>) {
         let n = (self.n as usize).div_ceil(self.per());
         o.extend_from_slice(&self.n.to_le_bytes());

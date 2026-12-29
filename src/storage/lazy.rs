@@ -10,6 +10,7 @@
 use crate::types::bson::{hash_bytes, rd32, rd64};
 use crate::base::fail;
 use crate::base::lock::Mutex;
+use crate::storage::tight::{self, Kind};
 use std::fs::File;
 use crate::base::sys::{self, FileExt};
 use std::path::{Path, PathBuf};
@@ -39,18 +40,21 @@ pub struct Pages {
 pub struct Piece {
     pub at: u64,
     pub len: u32,
+    /// And unpacked (tight.rs), about.
+    pub size: u32,
     pub sum: u64,
 }
 /// Bytes that a Piece takes in a file.
-const PIECE: usize = 20;
+pub const PIECE: usize = 24;
 impl Piece {
     pub fn put(&self, o: &mut Vec<u8>) {
         o.extend_from_slice(&self.at.to_le_bytes());
         o.extend_from_slice(&self.len.to_le_bytes());
+        o.extend_from_slice(&self.size.to_le_bytes());
         o.extend_from_slice(&self.sum.to_le_bytes());
     }
     pub fn get(b: &[u8]) -> Piece {
-        Piece { at: rd64(b), len: rd32(&b[8..]), sum: rd64(&b[12..]) }
+        Piece { at: rd64(b), len: rd32(&b[8..]), size: rd32(&b[12..]), sum: rd64(&b[16..]) }
     }
 }
 pub fn put_list(all: &[Piece], o: &mut Vec<u8>) {
@@ -116,6 +120,8 @@ impl Pages {
 
 /// What tables are made of.
 pub trait Item: Sized {
+    /// How several of them get smaller.
+    const KIND: Kind;
     fn write(&self, o: &mut Vec<u8>);
     /// None: this is not what write() makes.
     fn read(b: &mut &[u8]) -> Option<Self>;
@@ -266,13 +272,15 @@ impl<T: Item> Table<T> {
         if r.states[k].load(Acquire) != AWAY {
             return Ok(());
         }
-        let b = r.from.read(&r.pieces[k])?;
+        let bad = || std::io::Error::other("it does not say what it must");
+        let mut b = Vec::with_capacity((r.pieces[k].size as usize).min(1 << 24));
+        tight::unpack(&r.from.read(&r.pieces[k])?, &mut b).ok_or_else(bad)?;
         let first = k << r.per;
         let n = (1 << r.per).min(r.n - first);
         // all of them before any gets its place: the file may hold something else
         let mut b = &b[..];
         let all: Option<Vec<T>> = (0..n).map(|_| T::read(&mut b)).collect();
-        let all = all.filter(|_| b.is_empty()).ok_or_else(|| std::io::Error::other("it does not say what it must"))?;
+        let all = all.filter(|_| b.is_empty()).ok_or_else(bad)?;
         for (j, x) in all.into_iter().enumerate() {
             // SAFETY: inside the list. Nobody looks at these before the state says that they are there, and only who holds the lock
             // writes them, once.
@@ -314,35 +322,79 @@ impl<T: Item> Table<T> {
     }
     /// Memory of the list itself, and about what its items will hold that are still in the file.
     pub fn mem(&self) -> usize {
-        let away = self.rest.as_ref().map_or(0, |r| r.pieces.iter().zip(&r.states).filter(|(_, s)| s.load(Relaxed) == AWAY).map(|(p, _)| p.len as usize).sum());
+        let away = self.rest.as_ref().map_or(0, |r| r.pieces.iter().zip(&r.states).filter(|(_, s)| s.load(Relaxed) == AWAY).map(|(p, _)| p.size as usize).sum());
         self.v.capacity() * size_of::<T>() + away
     }
     /// Writes all items in pieces of `per`. What nobody has changed stays where it is if this is the same file, and else what nobody
     /// has looked at goes from one file to the other as it is.
-    pub fn save(&self, per: usize, o: &mut Out) -> std::io::Result<Vec<Piece>> {
-        let mut all = Vec::with_capacity(self.v.len().div_ceil(per));
-        for k in 0..self.v.len().div_ceil(per) {
-            let to = ((k + 1) * per).min(self.v.len());
-            if let Some(r) = self.rest.as_ref().filter(|r| 1 << r.per == per && to == ((k + 1) * per).min(r.n)) {
-                let s = r.states[k].load(Acquire);
-                if s != OTHER && o.adds.as_ref().is_some_and(|f| Arc::ptr_eq(f, &r.from)) {
-                    all.push(r.pieces[k]);
-                    continue;
-                }
-                if s == AWAY {
-                    let b = r.from.read(&r.pieces[k])?;
-                    all.push(o.put(&b)?);
-                    continue;
-                }
+    pub fn save(&self, per: usize, o: &mut Out) -> std::io::Result<Vec<Piece>>
+    where
+        T: Sync,
+    {
+        enum To<'a> {
+            Stay(Piece),
+            Copy(&'a Pages, Piece),
+            Pack,
+        }
+        let count = self.v.len().div_ceil(per);
+        let end = |k: usize| ((k + 1) * per).min(self.v.len());
+        let adds = o.adds.clone();
+        let how = |k: usize| {
+            let Some(r) = self.rest.as_ref().filter(|r| 1 << r.per == per && end(k) == ((k + 1) * per).min(r.n)) else { return To::Pack };
+            match r.states[k].load(Acquire) {
+                OTHER => To::Pack,
+                _ if adds.as_ref().is_some_and(|f| Arc::ptr_eq(f, &r.from)) => To::Stay(r.pieces[k]),
+                AWAY => To::Copy(&r.from, r.pieces[k]),
+                _ => To::Pack,
             }
-            o.b.clear();
-            let mut b = std::mem::take(&mut o.b);
-            (k * per..to).for_each(|i| self.at(i).write(&mut b));
-            all.push(o.put(&b)?);
-            o.b = b;
+        };
+        let pack = |ks: &[usize]| -> Vec<(Vec<u8>, u32)> {
+            let mut b = vec![];
+            let one = |k: &usize| {
+                b.clear();
+                (k * per..end(*k)).for_each(|i| self.at(i).write(&mut b));
+                let mut z = vec![];
+                tight::pack(T::KIND, &b, &mut z);
+                (z, b.len() as u32)
+            };
+            ks.iter().map(one).collect()
+        };
+        let mut all = Vec::with_capacity(count);
+        for first in (0..count).step_by(AT_ONCE) {
+            let lot: Vec<To> = (first..count.min(first + AT_ONCE)).map(&how).collect();
+            let change: Vec<usize> = lot.iter().enumerate().filter(|(_, h)| matches!(h, To::Pack)).map(|(i, _)| first + i).collect();
+            let mut packed = on_all_cores(&change, &pack).into_iter();
+            for h in lot {
+                all.push(match h {
+                    To::Stay(p) => p,
+                    To::Copy(from, p) => Piece { size: p.size, ..o.put(&from.read(&p)?)? },
+                    To::Pack => {
+                        let (z, size) = packed.next().unwrap();
+                        Piece { size, ..o.put(&z)? }
+                    }
+                });
+            }
         }
         Ok(all)
     }
+}
+/// So many pieces are packed at a time, as they take memory until they are written.
+const AT_ONCE: usize = 512;
+/// What `f` makes of the parts of a list, in their order. Nobody else needs the cores while the server stops.
+fn on_all_cores<T: Send>(all: &[usize], f: impl Fn(&[usize]) -> Vec<T> + Sync) -> Vec<T> {
+    let threads = if all.len() < 16 { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).min(all.len() / 8) };
+    let mut parts = all.chunks(all.len().div_ceil(threads).max(1));
+    let Some(mine) = parts.next() else { return vec![] };
+    std::thread::scope(|s| {
+        let f = &f;
+        let others: Vec<_> = parts.map(|p| (p, std::thread::Builder::new().spawn_scoped(s, move || f(p)))).collect();
+        let mut o = f(mine);
+        for (p, t) in others {
+            // (without a thread it only takes longer)
+            o.extend(t.map_or_else(|_| f(p), |t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))));
+        }
+        o
+    })
 }
 
 /// A file that is being written, piece by piece.
@@ -353,11 +405,10 @@ pub struct Out {
     adds: Option<Arc<Pages>>,
     /// What has yet to go to the file.
     wait: Vec<u8>,
-    b: Vec<u8>,
 }
 impl Out {
     pub fn new(file: File) -> Out {
-        Out { file, at: 0, adds: None, wait: vec![], b: vec![] }
+        Out { file, at: 0, adds: None, wait: vec![] }
     }
     /// Writes on behind what this file has.
     pub fn behind(file: File, from: &Arc<Pages>) -> std::io::Result<Out> {
@@ -373,7 +424,7 @@ impl Out {
         if self.wait.len() >= 1 << 20 { self.push() } else { Ok(()) }
     }
     pub fn put(&mut self, b: &[u8]) -> std::io::Result<Piece> {
-        let p = Piece { at: self.at, len: b.len() as u32, sum: hash_bytes(self.at, b) };
+        let p = Piece { at: self.at, len: b.len() as u32, size: b.len() as u32, sum: hash_bytes(self.at, b) };
         self.raw(b)?;
         Ok(p)
     }
@@ -416,6 +467,7 @@ pub fn try_out(old: Option<&Arc<Pages>>, save: impl FnOnce(&mut Out)) -> Arc<Pag
 mod tests {
     use super::*;
     impl Item for Box<u32> {
+        const KIND: Kind = Kind::Other;
         fn write(&self, o: &mut Vec<u8>) {
             o.extend_from_slice(&u32::to_le_bytes(**self));
         }
@@ -429,7 +481,7 @@ mod tests {
             let from = o.at();
             all = t.save(8, o).unwrap();
             // most of a long one has not been changed
-            assert!(old.is_none() || t.len() < 100 || o.at() - from < 200);
+            assert!(old.is_none() || t.len() < 100 || o.at() - from < 220);
         });
         (f, all)
     }

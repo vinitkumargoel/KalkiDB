@@ -31,8 +31,6 @@ pub type Sock = usize;
 pub const DIRECT: bool = true;
 /// Can data files be compressed?
 pub const COMPRESSES: bool = false;
-/// Can the log have only the changed bytes of a document, see log/patch.rs? The log writes into the maps of its files here.
-pub const PATCHES: bool = false;
 /// Is a block of a file written where it was before?
 pub const IN_PLACE: bool = true;
 /// Files grow in steps of this size, because maps begin at multiples of it only.
@@ -537,6 +535,12 @@ pub fn mappings() -> usize {
 pub fn memory_file(_: &CStr) -> io::Result<File> {
     Err(io::Error::other("compressed data files can't be opened on Windows yet"))
 }
+/// Memory from [memory_file] is not to be had here, so this is not either.
+/// # Safety
+/// It does nothing.
+pub unsafe fn map_to_write_now(_: *mut u8, _: usize, _: &File, _: u64) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
 pub fn pipe() -> io::Result<[File; 2]> {
     Err(io::ErrorKind::Unsupported.into())
 }
@@ -558,15 +562,6 @@ pub fn can_mark(_: &File) -> bool {
 pub unsafe fn set_mark(_: *mut u8, _: usize, _: bool) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
-
-// For small changes in large documents, see PATCHES. Never called.
-pub unsafe fn map_own(_: *mut u8, _: usize, _: &File, _: u64) -> io::Result<()> {
-    Err(io::ErrorKind::Unsupported.into())
-}
-pub unsafe fn map_own_with(_: *mut u8, _: usize, _: &File, _: u64, _: impl FnOnce(*mut u8)) -> io::Result<()> {
-    Err(io::ErrorKind::Unsupported.into())
-}
-pub unsafe fn disown(_: *mut u8, _: usize) {}
 
 // ---- the process and the machine ----
 

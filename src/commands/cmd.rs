@@ -280,6 +280,7 @@ impl Server {
             }
             crate::network::unread::tidy();
             crate::base::spare::tidy();
+            self.db.log.tidy();
             crate::commands::recent::tick(self);
             crate::commands::diary::tick(self);
             work::relief();
