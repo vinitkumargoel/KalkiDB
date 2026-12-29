@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 /// States that scripts of one command run in. They keep global variables from one document to the next.
 type Pool = Mutex<(u64, Vec<Box<Vm>>)>;
+// The expressions of one command are compiled and run by one thread, in places that don't know of each other.
 thread_local! {
     /// Functions of one command share their global variables, so the newest pool is remembered with its command.
     static NEWEST: RefCell<(u64, Weak<Pool>)> = const { RefCell::new((0, Weak::new())) };

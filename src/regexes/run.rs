@@ -662,6 +662,7 @@ pub(super) const LAZY: u32 = 1 << 30;
 impl Regex {
     /// The end of the first match; its groups go to `o`.
     pub(super) fn run(&self, b: &[u8], from: usize, mut o: Option<&mut Vec<Option<(usize, usize)>>>) -> Option<usize> {
+        // each thread keeps its stack and registers from one text to the next, as a filter runs over many short ones
         type Kept = (Vec<Saved>, Vec<u32>);
         thread_local!(static KEPT: std::cell::Cell<Kept> = const { std::cell::Cell::new((vec![], vec![])) });
         if self.need.is_some_and(|n| b.get(from..).is_none_or(|t| memchr(n, t).is_none())) {

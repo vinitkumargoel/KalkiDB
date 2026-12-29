@@ -1,4 +1,5 @@
 //! Operations on collections and indexes.
+use crate::base::err::NS_NOT_FOUND;
 use crate::terminal::cli::output::{all, json, list, show, target};
 use crate::terminal::cli::wire::Wire;
 use crate::terminal::cli::write::wrong;
@@ -26,7 +27,7 @@ pub(super) fn simple(a: &Asked, w: &mut Wire, name: &str) -> Done<Option<Fail>> 
         }),
     )?;
     if there.is_empty() {
-        return Err(Fail { exit: REFUSED, code: 26, name: "NamespaceNotFound".into(), msg: format!("there is no collection {db}.{coll}"), reply: vec![] });
+        return Err(Fail { exit: REFUSED, code: NS_NOT_FOUND, name: "NamespaceNotFound".into(), msg: format!("there is no collection {db}.{coll}"), reply: vec![] });
     }
     plain(w, &db, &doc(|o| o.str(name, &coll)))
 }

@@ -7,8 +7,8 @@ lowest first. **A module uses its own folder and those above it in this table, n
 | --- | --- |
 | `base` | system calls, locks, waiting, the time and memory a command may take, errors, hashing, compression |
 | `types` | BSON, the order of languages, decimals, dates, numbers, and how values look as text |
-| `regexes` | the engine for regular expressions |
-| `scripts` | the engine for JavaScript |
+| `regexes` | the engine for regular expressions: a pattern is read (`parse`), turned into instructions (`compile`) and run over a text (`run`) |
+| `scripts` | the engine for JavaScript: source is read (`parse`), turned into instructions (`compile`) and run (`run`); `vm` holds the values, `library` what scripts can use |
 | `language` | what MongoDB's language means for one document: expressions, filters, updates, projections, accumulators |
 | `storage` | the log, collections, indexes, [columns](columns.md), snapshots, transactions |
 | `engine` | plans, scans, cursors, joins |

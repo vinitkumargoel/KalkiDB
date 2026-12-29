@@ -22,14 +22,16 @@ const LIB: &str = include_str!("lib.js");
 /// Most of a command's documents that are sent at once, and most bytes of them.
 const PART: usize = 100_000;
 const PART_BYTES: usize = 16 << 20;
+// Scripts call plain functions, which get nothing but their arguments. The shell is one thread and has one session.
 thread_local! {
     /// The connections that scripts have made; the first is the shell's own.
     static LINKS: RefCell<Vec<Option<Client>>> = const { RefCell::new(vec![]) };
+    /// Whether what scripts print may have colors.
     static COLORS: Cell<bool> = const { Cell::new(false) };
     /// Scripts being loaded, one by another
     static LOADING: Cell<u32> = const { Cell::new(0) };
 }
-/// Set by Ctrl-C.
+/// Set by Ctrl-C, whose handler gets no argument.
 static ENDED: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 fn ended() -> &'static Arc<AtomicBool> {
     ENDED.get_or_init(Arc::default)

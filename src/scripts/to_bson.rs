@@ -141,7 +141,7 @@ fn code(js: &mut Js, name: &[u8], v: Val, depth: usize, o: &mut Vec<u8>) -> R<()
     } else {
         let s = to_bson_at(js, s, depth + 1)?;
         if !matches!(s.t, DOC | ARRAY) {
-            return cannot(2, "JavaScript Code scope must be an object".into());
+            return cannot(BAD_VALUE, "JavaScript Code scope must be an object".into());
         }
         let mut b = ((4 + c.len() + s.b.len()) as u32).to_le_bytes().to_vec();
         b.extend_from_slice(&c);
