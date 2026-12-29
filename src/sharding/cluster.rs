@@ -44,7 +44,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         return Option::None;
     }
     Some(match name {
-        "_users" => Spec(crate::commands::guard::users_of, Cluster("internal"), false),
+        "_users" => Spec(super::permit::users_of, Cluster("internal"), false),
         "_pace" => Spec(crate::commands::follow::pace, Cluster("internal"), false),
         "_routing" => Spec(routing, Cluster("internal"), false),
         "_createDatabase" => Spec(create_database, Cluster("internal"), true),

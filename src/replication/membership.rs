@@ -207,7 +207,7 @@ pub fn initiate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         }
         c
     } else {
-        let host = crate::commands::admin::host();
+        let host = crate::base::sys::host_name();
         Config::parse(&doc(|o| {
             o.str("_id", &r.name);
             let m = doc(|o| {
