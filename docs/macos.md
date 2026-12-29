@@ -37,7 +37,7 @@ or does wrong, such as the calls that came with macOS 14.4 and its event queue (
 | | |
 |---|---|
 | Start, write, read, update, delete, index, aggregation, validate, stop, restart | worked |
-| Killed 531 times while clients wrote (`tests/crash.py` without power cuts) | no confirmed write was lost |
+| Killed 531 times while clients wrote (`tests/disk/crash.py` without power cuts) | no confirmed write was lost |
 | Unit tests | 233 of 235 pass. The other two read source files, which were not where they look there |
 | `tests/bugs`, with replica sets and sharded clusters | 67 of 70 pass, 1 was skipped. One of the other two needs a library for Linux, and one follows links that lead elsewhere in Darling |
 

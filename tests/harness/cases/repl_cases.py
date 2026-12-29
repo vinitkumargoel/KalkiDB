@@ -8,7 +8,7 @@ import pymongo
 from bson import Binary, Int64, Timestamp
 from pymongo.errors import NotPrimaryError, OperationFailure
 from lib import Ref
-from wire import Wire
+from common.wire import Wire
 
 CASES = []
 LARGE, OTHER = "Large features and tools", "Other commands"
