@@ -244,6 +244,7 @@ def sweep(name, pool):
     for call, n in sorted(calls.items()):
         for which in range(n): ask(call, which)
     kinds = collections.Counter()   # of what went wrong: the log is shown for the first of each
+    tries = 5
     while waiting:
         for f in cf.wait(waiting, return_when=cf.FIRST_COMPLETED).done:
             call, which, e, many = waiting.pop(f); hit, wrong, did, log = f.result()
@@ -253,6 +254,8 @@ def sweep(name, pool):
             if hit: done[call] += 1; results[did] += 1
             # the order of background work varies, so some runs make a call or two more than the first did
             if hit and many == 1 and which >= calls[call] - 1: calls[call] = which + 2; ask(call, which + 1)
+        # nor does background work get as far in each run: what never came up gets a few more tries
+        if not waiting and tries and (missed := [c for c in calls if not done[c]]): tries -= 1; [ask(c, 0) for c in missed]
     if missed := [c for c in calls if not done[c]]: kinds[f"these calls never failed: {', '.join(missed)}"] += 1
     bad = kinds.total()
     for wrong, n in kinds.most_common(): print(f"{name}: {n} times: {wrong}")
