@@ -1,7 +1,6 @@
 //! A shard's side of a sharded cluster. Routers say in each command which state of things they went by. A shard compares that
 //! with what it knows, and asks the config servers when the two differ; so nobody reads or writes documents where they no
 //! longer, or not yet, belong. While the config servers change where a collection lives, its shard holds commands back.
-use crate::base::cluster_part::Part;
 use crate::base::err::*;
 use crate::base::work;
 use crate::commands::cmd::Server;
@@ -322,7 +321,7 @@ pub mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         crate::sharding::bring_for_tests();
         let db = Db::open(dir.to_str().unwrap(), false, None).unwrap();
-        let mesh = mesh::Mesh::new(Part::Shard, None, &db).unwrap();
+        let mesh = mesh::Mesh::new(crate::base::cluster_part::Part::Shard, None, &db).unwrap();
         let srv = Server::new(db, None, false, 0, None, 1, Some(mesh));
         srv.db.log.allow(Some(0));
         before(&srv);
