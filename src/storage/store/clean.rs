@@ -1,6 +1,6 @@
 //! Space: the cleaner that rewrites the emptiest segments, and what it remembers of damage.
 use super::open::older_catalogs;
-use super::{Coll, Db, FOR_COPIES, MARKERS, REST, SILENT, VAIN};
+use super::{Coll, Data, Db, FOR_COPIES, MARKERS, REST, SILENT, VAIN};
 use crate::base::err::*;
 use crate::base::fail;
 use crate::base::waits;
@@ -12,6 +12,18 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
 use std::time::{Duration, Instant};
 
+/// How far the cleaner is in a segment.
+struct Round {
+    /// The next record, and where the last one ends.
+    off: u64,
+    end: u64,
+    /// No other segment is older, so there is nothing that a deletion in this one would have to keep deleted.
+    oldest: bool,
+    /// The first damaged record.
+    bad: Option<u64>,
+    /// Records, by collection, whose deletion was copied: one is enough.
+    marked: HashSet<(u32, u32)>,
+}
 impl Db {
     // ---- space ----
 
@@ -264,10 +276,7 @@ impl Db {
         let by_id: HashMap<u32, Arc<Coll>> = self.cat.read(None).unwrap().colls.values().map(|c| (c.id, c.clone())).collect();
         let my_seq = self.log.segs[slot].seq.load(Relaxed);
         let oldest = self.is_oldest(my_seq);
-        let end = self.log.end(slot);
-        let mut off = Log::first(slot);
-        let mut bad = None;
-        let mut marked = HashSet::new();
+        let mut round = Round { off: Log::first(slot), end: self.log.end(slot), oldest, bad: None, marked: HashSet::new() };
         // With hundreds of clients somebody always waits. When the files fill up faster than this goes on, they have to wait a little.
         let (used, live) = self.log.usage(&[]);
         let calm = used < live * 2 + 4 * crate::storage::log::SEG;
@@ -276,28 +285,28 @@ impl Db {
         }
         // where no document is in use any more, only the deletions are looked at, and nobody's lock is needed for the rest
         let dead = self.log.segs[slot].live.load(Acquire) == 0;
-        let mut ready = off;
-        'all: while off < end {
+        let mut ready = round.off;
+        while round.off < round.end {
             // from the disk while nothing is locked, a megabyte at a time
-            while ready < end && ready < off + (256 << 10) {
-                crate::storage::log::fetch(&mut vec![self.log.part(ready, (1 << 20).min(end - ready))]);
+            while ready < round.end && ready < round.off + (256 << 10) {
+                crate::storage::log::fetch(&mut vec![self.log.part(ready, (1 << 20).min(round.end - ready))]);
                 ready += 1 << 20;
             }
-            let Some(r) = self.log.step(off) else {
-                bad.get_or_insert(off);
+            let Some(r) = self.log.step(round.off) else {
+                round.bad.get_or_insert(round.off);
                 break;
             };
             if dead && matches!(r.kind, PUT | PATCH) && r.data.len() >= 5 {
-                off += r.size;
+                round.off += r.size;
                 continue;
             }
             let coll = r.coll;
             let Some(c) = by_id.get(&coll) else {
                 // of a dropped collection, unless that number is what is damaged
-                if !self.log.intact(off) {
-                    bad.get_or_insert(off);
+                if !self.log.intact(round.off) {
+                    round.bad.get_or_insert(round.off);
                 }
-                off += r.size;
+                round.off += r.size;
                 continue;
             };
             // a run of records of one collection per lock
@@ -311,46 +320,16 @@ impl Db {
                 }
                 d = c.write();
             }
-            for _ in 0..64 {
-                if off >= end {
-                    break;
-                }
-                let Some(r) = self.log.step(off) else {
-                    bad.get_or_insert(off);
-                    break 'all;
-                };
-                if r.coll != coll {
-                    break;
-                }
-                let live = r.kind == PUT && d.ids.off(r.rid) == Some(off);
-                let patch = r.kind == PATCH && d.patched.get(&r.rid) == Some(&off);
-                // a document that has been replaced may be damaged; what looks like one must not be a deletion, which has none
-                if (live || patch || !matches!(r.kind, PUT | PATCH) || r.data.len() < 5) && !self.log.intact(off) {
-                    bad.get_or_insert(off);
-                } else if live {
-                    let to = self.log.keep(PUT, coll, r.rid, r.data)?;
-                    d.0.ids.moved(r.rid, to);
-                    d.0.moved += 1;
-                    self.log.dead(off);
-                    // the copy has its small changes in it
-                    if let Some(p) = d.0.patched.remove(&r.rid) {
-                        self.log.unpatch(off, p);
-                    }
-                } else if patch {
-                    let to = self.log.keep_patch(coll, r.rid, r.data)?;
-                    d.0.patched.insert(r.rid, to);
-                    d.0.moved += 1; // what is saved of the collection has the old place
-                    self.log.dead(off);
-                } else if r.kind == DEL && !oldest && d.ids.off(r.rid).is_none() && !c.is_dropped() && marked.insert((coll, r.rid)) {
-                    self.log.keep(DEL, coll, r.rid, &[])?;
-                }
-                off += r.size;
-            }
+            let whole = self.move_run(c, &mut d, &mut round)?;
             drop(d);
+            if !whole {
+                break;
+            }
             if calm {
                 c.give_way();
             }
         }
+        let mut bad = round.bad;
         let live = self.log.segs[slot].live.load(Acquire);
         // a damaged number makes a document look unused
         if bad.is_none() && live != 0 {
@@ -366,6 +345,52 @@ impl Db {
         if live != 0 && !self.log.replicated() {
             return Ok(false); // something was renamed or dropped meanwhile; a later round takes it
         }
+        self.empty(slot, my_seq)?;
+        Ok(true)
+    }
+    /// Copies what is in use of the next records, as long as they are of this collection and not too many for one lock. Says if the
+    /// segment goes on after them, as far as anyone can read.
+    fn move_run(&self, c: &Coll, d: &mut Data, round: &mut Round) -> Res<bool> {
+        for _ in 0..64 {
+            if round.off >= round.end {
+                break;
+            }
+            let Some(r) = self.log.step(round.off) else {
+                round.bad.get_or_insert(round.off);
+                return Ok(false);
+            };
+            if r.coll != c.id {
+                break;
+            }
+            let off = round.off;
+            let live = r.kind == PUT && d.ids.off(r.rid) == Some(off);
+            let patch = r.kind == PATCH && d.patched.get(&r.rid) == Some(&off);
+            // a document that has been replaced may be damaged; what looks like one must not be a deletion, which has none
+            if (live || patch || !matches!(r.kind, PUT | PATCH) || r.data.len() < 5) && !self.log.intact(off) {
+                round.bad.get_or_insert(off);
+            } else if live {
+                let to = self.log.keep(PUT, c.id, r.rid, r.data)?;
+                d.0.ids.moved(r.rid, to);
+                d.0.moved += 1;
+                self.log.dead(off);
+                // the copy has its small changes in it
+                if let Some(p) = d.0.patched.remove(&r.rid) {
+                    self.log.unpatch(off, p);
+                }
+            } else if patch {
+                let to = self.log.keep_patch(c.id, r.rid, r.data)?;
+                d.0.patched.insert(r.rid, to);
+                d.0.moved += 1; // what is saved of the collection has the old place
+                self.log.dead(off);
+            } else if r.kind == DEL && !round.oldest && d.ids.off(r.rid).is_none() && !c.is_dropped() && round.marked.insert((c.id, r.rid)) {
+                self.log.keep(DEL, c.id, r.rid, &[])?;
+            }
+            round.off += r.size;
+        }
+        Ok(true)
+    }
+    /// Lets go of a segment that nothing in use is in any more.
+    fn empty(&self, slot: usize, seq: u64) -> Res<()> {
         self.log.sync();
         fail::check()?;
         if self.log.replicated() {
@@ -376,9 +401,9 @@ impl Db {
         } else {
             self.log.release(slot)?;
         }
-        self.hurt.lock().unwrap().retain(|h| h.seq != my_seq);
+        self.hurt.lock().unwrap().retain(|h| h.seq != seq);
         self.cleaned.fetch_add(1, Relaxed);
-        Ok(true)
+        Ok(())
     }
     pub(super) fn is_oldest(&self, seq: u64) -> bool {
         self.log.segs.iter().all(|s| s.seq.load(Relaxed) == 0 || s.seq.load(Relaxed) >= seq)

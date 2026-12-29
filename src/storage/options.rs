@@ -639,7 +639,6 @@ impl Options {
     pub fn choosy(&self) -> bool {
         self.check.is_some() || self.series.is_some() || self.images
     }
-    /// Reads the options of a create command, or what the catalog kept of them.
     /// Those of a collection that is there already, whose view had its stages checked when it was made.
     pub fn stored(b: &[u8], ns: &str) -> Res<Options> {
         Options::parse(b, ns, |_, _| Ok(()))
@@ -733,25 +732,30 @@ impl Options {
         if pipe.is_some() {
             return invalid("'pipeline' requires 'viewOn' to also be specified");
         }
-        if o.series.is_some() {
+        o.agree(ns)?;
+        Ok(o)
+    }
+    /// Refuses options that do not go together.
+    fn agree(&self, ns: &str) -> Res<()> {
+        if self.series.is_some() {
             let clash = [
-                ("capped", o.capped.is_some()),
-                ("viewOn", o.view.is_some()),
-                ("validator", o.check.is_some()),
-                ("validationLevel", o.level.is_some()),
-                ("validationAction", o.action.is_some()),
-                ("clusteredIndex", o.clustered.is_some()),
-                ("changeStreamPreAndPostImages", o.images),
+                ("capped", self.capped.is_some()),
+                ("viewOn", self.view.is_some()),
+                ("validator", self.check.is_some()),
+                ("validationLevel", self.level.is_some()),
+                ("validationAction", self.action.is_some()),
+                ("clusteredIndex", self.clustered.is_some()),
+                ("changeStreamPreAndPostImages", self.images),
             ];
             if let Some((k, _)) = clash.iter().find(|x| x.1) {
                 return invalid(format!("{ns}: 'timeseries' is not allowed with '{k}'"));
             }
         }
-        o.veiled()?;
-        if o.expire.is_some() && o.series.is_none() && o.clustered.is_none() {
+        self.veiled()?;
+        if self.expire.is_some() && self.series.is_none() && self.clustered.is_none() {
             return invalid("'expireAfterSeconds' is only supported on time-series collections or when the 'clusteredIndex' option is specified");
         }
-        Ok(o)
+        Ok(())
     }
     /// A validator that asks for encrypted values has to be a strict one: what it let through would be stored unencrypted.
     pub fn veiled(&self) -> Res<()> {
