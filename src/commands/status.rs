@@ -5,7 +5,7 @@ use crate::types::bson::*;
 use crate::commands::cmd::Server;
 use crate::commands::server;
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering::*};
 
 mod report;
@@ -76,8 +76,8 @@ impl Stats {
     pub fn get(&self, what: usize) -> u64 {
         self.0[what].load(Relaxed)
     }
-    pub fn command(&self, name: &str, failed: bool) {
-        let Some(i) = server::hot(name) else { return };
+    pub fn command(&self, place: Option<usize>, failed: bool) {
+        let Some(i) = place else { return };
         self.add(EACH + 2 * i, 1);
         if failed {
             self.add(EACH + 2 * i + 1, 1);
@@ -87,6 +87,39 @@ impl Stats {
     /// Takes over the counters of a thread that ends.
     pub fn absorb(&self, s: &Stats) {
         self.0.iter().zip(&s.0).for_each(|(a, b)| _ = a.fetch_add(b.load(Relaxed), Relaxed));
+    }
+}
+/// The counters of all threads.
+#[derive(Default)]
+pub struct Counters {
+    running: crate::base::lock::Mutex<Vec<Arc<Stats>>>,
+    /// Those of the threads that have ended.
+    ended: Stats,
+}
+impl Counters {
+    /// New ones, for one thread.
+    pub fn enlist(&self) -> Arc<Stats> {
+        let s = Arc::new(Stats::default());
+        self.running.lock().unwrap().push(s.clone());
+        s
+    }
+    /// Keeps the counters of a thread that ends.
+    pub fn retire(&self, s: &Arc<Stats>) {
+        let mut all = self.running.lock().unwrap();
+        all.retain(|x| !Arc::ptr_eq(x, s));
+        self.ended.absorb(s);
+    }
+    /// For what counts for no thread.
+    pub fn ended(&self) -> &Stats {
+        &self.ended
+    }
+    pub fn threads(&self) -> usize {
+        self.running.lock().unwrap().len()
+    }
+    /// One counter, of all threads together.
+    pub fn total(&self, what: usize) -> u64 {
+        let all = self.running.lock().unwrap(); // first: a thread that ends now moves its counts under this lock
+        self.ended.get(what) + all.iter().map(|s| s.get(what)).sum::<u64>()
     }
 }
 
@@ -151,12 +184,11 @@ pub fn signed_in(mech: &str, early: bool, ok: Option<bool>) {
 
 /// One counter, of all threads together.
 pub fn count(srv: &Server, what: usize) -> u64 {
-    let all = srv.stats.lock().unwrap(); // first: a thread that ends now moves its counts to `retired` under this lock
-    srv.retired.0[what].load(Relaxed) + all.iter().map(|s| s.0[what].load(Relaxed)).sum::<u64>()
+    srv.counters.total(what)
 }
 /// How often these commands ran.
 pub fn ran(srv: &Server, names: &[&str]) -> u64 {
     names.iter().filter_map(|c| server::place(c)).map(|i| count(srv, EACH + 2 * i)).sum()
 }
 pub const READS: &[&str] = &["find", "getMore", "aggregate", "count", "distinct"];
-pub const WRITES: &[&str] = &["insert", "update", "delete", "findAndModify", "findandmodify", "bulkWrite"];
+pub const WRITES: &[&str] = &["insert", "update", "delete", "findAndModify", "bulkWrite"];

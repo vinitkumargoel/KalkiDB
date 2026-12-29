@@ -1,10 +1,24 @@
 //! analyzeShardKey: how good would a shard key be? What it says of queries is empty, because this server takes no samples of them.
+use crate::commands::table::{AtRouter, Command, Need, OnSecondary, row, WRITES};
 use crate::pipeline::{docs, elsewhere};
 use crate::types::bson::*;
 use crate::commands::cmd::{self, Cx};
 use crate::base::err::*;
 use crate::types::bson::doc;
 use crate::{sharding::afar, replication::repl, sharding::router};
+
+pub const COMMANDS: &[Command] = &[
+    row("analyzeShardKey", run, Need::Of("analyzeShardKey"))
+        .pooled()
+        .options(&["key", "keyCharacteristics", "readWriteDistribution", "sampleRate", "sampleSize"])
+        .router(AtRouter::Runs),
+    row("configureQueryAnalyzer", configure, Need::Of("configureQueryAnalyzer"))
+        .pooled()
+        .options(&["mode", "samplesPerSecond"])
+        .with(WRITES)
+        .secondary(OnSecondary::Refuses)
+        .router(AtRouter::Runs),
+];
 
 /// So many documents tell whether the key grows with time.
 const LOOKED_AT: i32 = 10_000;
