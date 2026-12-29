@@ -1,5 +1,13 @@
 //! Query settings: what an administrator has set for a shape of query.
-use super::*;
+use crate::types::show::json;
+use crate::types::bson::*;
+use crate::commands::cmd::Cx;
+use crate::base::err::*;
+use crate::base::own::own;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use super::{PARAMETERS, SETTINGS, in_use, set_use};
+use super::system::keep;
 
 // Query settings
 

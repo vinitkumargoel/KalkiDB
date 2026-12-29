@@ -1,5 +1,5 @@
 """imports.py ROUND: 1M documents into an empty server: batches of 500 over 8 connections (tests/bench/load.c), and mongoimport from a JSON file."""
-from common import *
+from shared import *
 rnd=int(sys.argv[1]); n=1000000; J=D+"/docs.json"
 def tool(*a):
     t=time.time(); r=sp.run(["taskset","-c","2,3","chroot",B+"/mroot",*a],capture_output=True,text=True); assert r.returncode==0,r.stderr[-800:]; return time.time()-t

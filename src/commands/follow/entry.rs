@@ -1,6 +1,14 @@
 //! The oplog as entries that can be read and queried, made from the records of the log.
 use crate::types::bson::doc;
-use super::*;
+use crate::pipeline::agg::Env;
+use crate::types::bson::*;
+use crate::base::err::*;
+use crate::storage::log::{Log, NOTE, Rec};
+use crate::storage::oplog::{self, *};
+use crate::storage::store::{Db, Named};
+use std::collections::VecDeque;
+use super::{AHEAD, AHEAD_BYTES, At, Names, Reader, Stream};
+use super::token::Token;
 
 // ---- the oplog ----
 
