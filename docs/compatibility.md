@@ -70,6 +70,9 @@ These were found by running MongoDB's and DocumentDB's test suites ([how](testin
 - **Documents over 16 MB:** the limits between two stages of a pipeline are a little different, as is the limit of `distinct` on a view.
 - **A field that a document has twice:** a projection such as `{a: 1, g: 1}` stops in MongoDB after two fields, so a second `a` hides `g`. Here `g`
   is kept.
+- **The sort key under a collation:** `{$meta: "sortKey"}` gives the same keys as MongoDB, which often are not valid UTF-8, so a driver may have to
+  be told to accept them. When the sort of a pipeline goes along an index with that collation, MongoDB encodes its keys twice. Here they are the
+  same with and without an index.
 - **Numbers:** a decimal `NaN` may come back without its minus sign.
 - **Not there:** `splitVector`, `$listCachedAndActiveUsers`, `local.startup_log`, tables of MongoDB's internals such as `$_internal...` stages, and
   the commands for Queryable Encryption's upkeep (`compactStructuredEncryptionData`).
