@@ -5,7 +5,7 @@ use crate::base::events::Event;
 use crate::base::clock::now_ms;
 use crate::types::bson::*;
 use crate::base::err::*;
-use crate::engine::exec::{self, Query, Run, Target, check_live};
+use crate::engine::exec::{self, Limits, Query, Run, Target, check_live};
 use crate::storage::index::Def;
 use crate::language::query::{Cmp, M, P, Path};
 use crate::base::report::say;
@@ -75,13 +75,13 @@ impl Job {
         let (start, first) = (Instant::now(), self.at);
         let c = &self.c;
         work::begin(false, None, vec![over.clone()]);
-        let mut run = Run { gone: Some(over.clone()), ..Run::default() };
+        let mut run = Run { limits: Limits { gone: Some(over.clone()), ..Limits::default() }, ..Run::default() };
         let found = match &mut self.found {
             Some(f) => f,
             None => {
                 let f = exec::list(db, c, &Query { filter: self.filter.clone(), ..Default::default() }, &mut run);
-                events::note(Event::TtlKeysSeen, run.keys);
-                events::note(Event::TtlDocsSeen, run.docs);
+                events::note(Event::TtlKeysSeen, run.count.keys);
+                events::note(Event::TtlDocsSeen, run.count.docs);
                 self.found.insert(f?)
             }
         };

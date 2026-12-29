@@ -141,7 +141,7 @@ impl Out {
         let live = Live(name.clone());
         own().filling.lock().unwrap().push(name);
         let c = db.create(&live.0, options)?;
-        env.run.changes += 1;
+        env.run.writes.changes += 1;
         self.temp = Some(Temp { db: db.clone(), c: c.clone(), _live: live });
         if let Some(d) = first {
             c.build_index(&db.log, Def::parse(&d)?, |_, _| Ok(false), &mut || Ok(()))?;
@@ -171,12 +171,12 @@ impl Out {
             let mut buf = vec![];
             for doc in docs(&self.waiting) {
                 let doc = ready(doc, true, &mut buf)?;
-                d.insert(&t.db.log, &t.c, &crate::commands::cmd::fit(&t.c, doc, None, env.run.unchecked)?)?;
+                d.insert(&t.db.log, &t.c, &crate::commands::cmd::fit(&t.c, doc, None, env.run.writes.unchecked)?)?;
             }
         }
-        env.run.changes += self.n as u64;
+        env.run.writes.changes += self.n as u64;
         if self.n > 0 {
-            *env.run.stored.get_or_insert(0) += self.n as i64;
+            *env.run.writes.stored.get_or_insert(0) += self.n as i64;
         }
         self.waiting.clear();
         self.n = 0;

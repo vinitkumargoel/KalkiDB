@@ -489,20 +489,6 @@ impl Held {
     }
 }
 
-/// Commands that may be retried, and those that may run in a transaction.
-fn retryable(name: &str) -> bool {
-    matches!(name, "insert" | "update" | "delete" | "findAndModify" | "findandmodify" | "bulkWrite")
-}
-/// Commands that have nothing to do with sessions.
-const NO_SESSION: [&str; 6] = ["connectionStatus", "echo", "hello", "isMaster", "listCommands", "ping"];
-/// Is this a statement of a transaction, with a command that none can hold?
-pub fn barred(name: &str, body: &[u8]) -> bool {
-    get(body, b"autocommit").is_some_and(|a| a.t == BOOL && !a.truthy()) && get(body, b"txnNumber").is_some_and(|n| n.t == I64) && !in_txn(name)
-}
-fn in_txn(name: &str) -> bool {
-    retryable(name) || matches!(name, "find" | "aggregate" | "distinct" | "getMore" | "killCursors" | "create" | "createIndexes" | "commitTransaction" | "abortTransaction")
-}
-
 /// What a command says of its session: that and the user, the number, whether it is a transaction's, and whether that begins.
 pub fn asked(cx: &Cx) -> Res<Option<(Key, i64, bool, bool)>> {
     let b = cx.body;
@@ -512,7 +498,7 @@ pub fn asked(cx: &Cx) -> Res<Option<(Key, i64, bool, bool)>> {
     if !start && given("startTransaction").is_some() {
         return err(INVALID_OPTIONS, "Specifying startTransaction=false is not allowed.");
     }
-    let ends = matches!(cx.name, "commitTransaction" | "abortTransaction");
+    let ends = cx.command.ends_txn();
     let Some(num) = num else {
         if auto.is_some() {
             return err(INVALID_OPTIONS, "'autocommit' field requires a transaction number to also be specified");
@@ -539,8 +525,8 @@ pub fn asked(cx: &Cx) -> Res<Option<(Key, i64, bool, bool)>> {
     }
     if txn {
         allowed(cx, start)?;
-    } else if !retryable(cx.name) {
-        return if !NO_SESSION.contains(&cx.name) { err(NOT_A_RETRYABLE_WRITE_COMMAND, format!("txnNumber may only be provided for multi-document transactions and retryable write commands. autocommit:false was not provided, and {} is not a retryable write command.", cx.name)) } else { err(50889, "It is illegal to provide a txnNumber for this command") };
+    } else if !cx.command.is_retryable() {
+        return if cx.command.uses_session() { err(NOT_A_RETRYABLE_WRITE_COMMAND, format!("txnNumber may only be provided for multi-document transactions and retryable write commands. autocommit:false was not provided, and {} is not a retryable write command.", cx.name)) } else { err(50889, "It is illegal to provide a txnNumber for this command") };
     }
     Ok(Some((key(cx, lsid.v)?, num, txn, start)))
 }
@@ -575,7 +561,7 @@ pub fn fits(cx: &Cx) -> Res<()> {
         match cx.name {
             "create" if n == "system.js" => return err(OPERATION_NOT_SUPPORTED_IN_TRANSACTION, format!("Cannot create system collection {ns} within a transaction.")),
             "createIndexes" => return err(OPERATION_NOT_SUPPORTED_IN_TRANSACTION, format!("Cannot write to system collection {ns} within a transaction.")),
-            "insert" | "update" | "delete" | "findAndModify" | "findandmodify" => return err(50791, format!("Cannot write to system collection {ns} within a transaction.")),
+            "insert" | "update" | "delete" | "findAndModify" => return err(50791, format!("Cannot write to system collection {ns} within a transaction.")),
             _ => {}
         }
     }
@@ -604,14 +590,14 @@ pub fn braced(api: &str) -> String {
 fn allowed(cx: &Cx, start: bool) -> Res<()> {
     let b = cx.body;
     let no = |m: String| err(OPERATION_NOT_SUPPORTED_IN_TRANSACTION, m);
-    if matches!(cx.name, "ping" | "hello" | "isMaster" | "ismaster") {
+    if matches!(cx.name, "ping" | "hello" | "isMaster") {
         return no("This command is not supported in transactions".into());
     }
-    if !in_txn(cx.name) {
+    if !cx.command.runs_in_txn() {
         let more = if cx.name == "count" { " Please see http://dochub.mongodb.org/core/transaction-count for a recommended alternative." } else { "" };
         return no(format!("Cannot run '{}' in a multi-document transaction.{more}", cx.name));
     }
-    let ends = matches!(cx.name, "commitTransaction" | "abortTransaction");
+    let ends = cx.command.ends_txn();
     if ends && cx.db != "admin" {
         return err(UNAUTHORIZED, format!("{} may only be run against the admin database.", cx.name));
     }

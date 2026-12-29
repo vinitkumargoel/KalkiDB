@@ -183,7 +183,7 @@ impl Graph {
                     && self.holds(doc, &v)
                     && self.only.check(doc)?
                 {
-                    env.run.docs += 1;
+                    env.run.count.docs += 1;
                     self.reach(w, rid, doc, level)?;
                 }
             }

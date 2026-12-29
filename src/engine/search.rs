@@ -161,7 +161,7 @@ impl Hits {
                 self.done = true;
                 break;
             };
-            if self.tries < TRIES && d.lacks(log, self.list[self.at..].iter().take(MANY).map(|x| x.0), &mut run.cold) {
+            if self.tries < TRIES && d.lacks(log, self.list[self.at..].iter().take(MANY).map(|x| x.0), &mut run.limits.cold) {
                 self.tries += 1;
                 break; // they are read from the disk with nothing locked
             }
@@ -171,7 +171,7 @@ impl Hits {
                 log.soon(off);
             }
             if ahead {
-                run.keys += 1;
+                run.count.keys += 1;
                 if !self.first(rid) {
                     continue;
                 }
@@ -180,7 +180,7 @@ impl Hits {
                 continue;
             }
             let Some(doc) = d.doc(log, rid) else { continue };
-            run.docs += 1;
+            run.count.docs += 1;
             if !(if exact { s.rest.check(doc)? } else { s.rest.matches(doc) }) {
                 continue;
             }
@@ -285,7 +285,7 @@ impl Hits {
                 }
                 let rid = buf.last_chunk().map_or(NO_RID, |b| u32::from_be_bytes(*b));
                 self.list.push((rid, text_score(&buf[lo.len()..])));
-                run.keys += 1;
+                run.count.keys += 1;
                 left -= 1;
                 if left == 0 {
                     std::mem::swap(&mut self.key, &mut buf);

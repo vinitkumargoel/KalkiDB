@@ -1,5 +1,19 @@
 //! An aggregation over several shards: what they do, and what is left to do here.
-use super::*;
+use crate::base::err::*;
+use crate::base::work;
+use crate::commands::cmd;
+use crate::commands::follow::Tap;
+use crate::language::expr::SortSpec;
+use crate::language::meta;
+use crate::language::query::{M, Path};
+use crate::pipeline::agg::{self, Agg, Stage};
+use crate::pipeline::stage::{self, At};
+use crate::sharding::mesh::{self, Mesh};
+use crate::types::bson::*;
+use crate::types::collation;
+use super::merge::{By, HERE, open, put_asks};
+use super::send::{placed, repeat, rule_at};
+use super::session::{options, options_of};
 
 // ---- pipelines ----
 
@@ -255,7 +269,7 @@ pub(super) fn halves(name: &str, arg: &El) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
 /// A pipeline on a collection of the cluster, or on a view. `rest`: the command's other fields; `vars`: variables that the
 /// stages may use.
 pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &[u8], vars: &[(String, V<'static>)], asks: u8) -> Res<Agg> {
-    let m = srv.mesh.as_ref().unwrap();
+    let m = srv.cluster();
     let safe = options_of("autocommit").is_none();
     let named = coll.to_string();
     let mut rest = std::borrow::Cow::Borrowed(rest);
@@ -314,9 +328,7 @@ pub(super) fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &
     }
     let lets = |o: &mut Vec<u8>| {
         copy_rest(o, rest, vars);
-        for e in OPTIONS.with_borrow(|v| elements(v).filter(|e| e.key != b"writeConcern").map(|e| (e.t, e.key.to_vec(), e.v.to_vec())).collect::<Vec<_>>()) {
-            o.raw(e.0, &e.1, &e.2);
-        }
+        elements(&options()).filter(|e| e.key != b"writeConcern").for_each(|e| o.el(&e));
         mesh::put_left(o);
     };
     let asks = asks | wants(db, coll, p)?;
@@ -328,7 +340,7 @@ pub(super) fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &
             put_asks(o, asks);
             lets(o);
             r.stamp(o);
-            put_common(o, db);
+            m.put_common(o, db);
         })
     };
     let to: Vec<String> = match r.sharded() {

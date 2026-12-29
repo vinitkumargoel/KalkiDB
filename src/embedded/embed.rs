@@ -1,5 +1,6 @@
 //! The database inside another program: opened like a file, with commands that run on the threads which give them. There is no
 //! network and no message around a command, only the command document and the reply document of MongoDB's protocol.
+use crate::commands::table;
 use crate::base::report;
 use crate::base::fork::renew;
 use crate::types::bson::*;
@@ -337,6 +338,7 @@ impl Engine {
         r?
     }
     fn begin(path: PathBuf, options: Options, own: &'static Own) -> io::Result<Engine> {
+        table::bring(&[crate::replication::COMMANDS, crate::backups::COMMANDS, crate::doors::COMMANDS]);
         let dir = path.to_str().ok_or_else(|| io::Error::other("the directory's name is not UTF-8"))?;
         let known = Repl::known(dir)?;
         let set = known.or(options.transactions.then(|| SET.to_string()));
@@ -358,7 +360,7 @@ impl Engine {
         let news: Arc<News> = Arc::default();
         {
             let news = news.clone();
-            _ = srv.bell.set(Box::new(move |_| news.ring()));
+            srv.bell.set(move |_| news.ring());
         }
         {
             let news = Arc::downgrade(&news);
@@ -441,8 +443,7 @@ impl Engine {
         let mut s = Seat::new(&self.srv)?;
         let r = f(&mut s);
         self.srv.retire(&s.stats);
-        self.srv.clients.lock().unwrap().remove(&s.sess.id);
-        self.srv.conns.fetch_sub(1, Relaxed);
+        self.srv.clients.leave(s.sess.id);
         r
     }
     fn go(&self, seat: &mut Seat, body: &[u8], list: Option<(&str, &[u8])>, quick: bool, reply: &mut Vec<u8>) -> Res<Ran> {
@@ -566,10 +567,9 @@ impl Drop for Engine {
 }
 impl Seat {
     fn new(srv: &Server) -> Res<Seat> {
-        let id = srv.conns_made.fetch_add(1, Relaxed) + 1;
         let who = Arc::new(Who { addr: "inside the application".into(), about: Default::default() });
-        srv.clients.lock().unwrap().insert(id, who.clone());
-        srv.conns.fetch_add(1, Relaxed);
+        srv.clients.arrives();
+        let id = srv.clients.enter(&who);
         // the application is on this machine, and may make the first user
         let sess = Session { id, ..Session::new(who, true, false) };
         Ok(Seat { sess, stats: srv.thread_stats(), counter: store::new_counter(), busy: gate::counter(), stack: Stack::new()? })

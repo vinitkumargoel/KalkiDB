@@ -1,6 +1,7 @@
 //! Replica sets: who the members are, which state this one is in, and the commands about it.
 use crate::base::lock::Mutex;
 use crate::types::bson::*;
+use crate::commands::table::OnSecondary;
 use crate::commands::cmd::{Cx, Server};
 use crate::replication::config::Config;
 use crate::base::err::*;
@@ -954,30 +955,14 @@ impl Repl {
 
 // ---- what a command may do here ----
 
-enum Access {
-    Any,
-    Read,
-    Write,
-}
-fn access(name: &str) -> Access {
-    match name {
-        "insert" | "update" | "delete" | "findAndModify" | "findandmodify" | "bulkWrite" | "create" | "drop" | "dropDatabase" | "createIndexes" | "dropIndexes" | "deleteIndexes" | "collMod" | "renameCollection"
-        | "convertToCapped" | "cloneCollectionAsCapped" | "applyOps" | "commitTransaction" | "abortTransaction" | "setDefaultRWConcern" | "setFeatureCompatibilityVersion" | "createUser" | "updateUser" | "dropUser"
-        | "dropAllUsersFromDatabase" | "grantRolesToUser" | "revokeRolesFromUser" | "createRole" | "updateRole" | "dropRole" | "dropAllRolesFromDatabase" | "grantPrivilegesToRole" | "revokePrivilegesFromRole"
-        | "grantRolesToRole" | "revokeRolesFromRole" => Access::Write,
-        "find" | "aggregate" | "count" | "distinct" | "mapReduce" | "listCollections" | "listIndexes" | "listDatabases" | "collStats" | "collstats" | "dbStats" | "dbstats" | "dataSize" | "explain" | "usersInfo" | "rolesInfo"
-        | "validate" | "dbHash" | "dbhash" | "planCacheListFilters" => Access::Read,
-        _ => Access::Any,
-    }
-}
 /// May this command run on this member, in the state it is in?
 pub fn readable(cx: &Cx) -> Res<()> {
     let Some(r) = &cx.srv.repl else { return Ok(()) };
-    let a = access(cx.name);
-    if matches!(a, Access::Any) || cx.db == "local" || cx.srv.db.log.can_write() {
+    let a = cx.command.on_secondary;
+    if a == OnSecondary::Runs || cx.db == "local" || cx.srv.db.log.can_write() {
         return Ok(());
     }
-    if matches!(a, Access::Write) {
+    if a == OnSecondary::Refuses {
         return err(NOT_PRIMARY, "not primary");
     }
     let mode = opt_str(opt_doc(cx.body, "$readPreference"), "mode");
