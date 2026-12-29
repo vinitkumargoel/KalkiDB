@@ -200,6 +200,10 @@ impl Sessions {
         }
         oplog::doc(|d| d.bin("sessions", 0, &o))
     }
+    /// Is there a transaction that has promised to commit?
+    pub fn promised(&self) -> bool {
+        !self.promises.none() || self.parts.iter().flat_map(all).any(|(_, s)| matches!(s.lock().unwrap().kind, Kind::Prepared(_)))
+    }
     /// Reads back what export() wrote.
     pub fn take_in(&self, d: &[u8]) {
         for r in get(d, b"sessions").and_then(|s| s.v.get(5..)).unwrap_or(&[]).chunks_exact(ROW) {
