@@ -139,10 +139,12 @@ pub struct Run {
     pub columned: Option<u32>,
     /// Columns that `cols::prepare` has left to be made.
     pub wish: Option<cols::Wish>,
+    /// It was this command that had the columns made.
+    pub gave: bool,
 }
 impl Default for Run {
     fn default() -> Run {
-        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, stored: None, spills: 0, on_disk: true, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None, reads: None, cold: vec![], trying: false, explains: false, columned: None, wish: None }
+        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, stored: None, spills: 0, on_disk: true, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None, reads: None, cold: vec![], trying: false, explains: false, columned: None, wish: None, gave: false }
     }
 }
 impl Run {
@@ -1507,6 +1509,14 @@ impl Cursor {
                 let docs = (self.seen - std::mem::replace(&mut self.told, self.seen)) as usize;
                 self.next = self.seen + self.seen / 8;
                 self.aid(db, run, Reads::More { docs, make: !self.resumed })?;
+                // where there is no processor to spare, it may be quicker to let the columns be finished first
+                if run.pooled() && run.changes == 0 && let Some(mut w) = run.wish.take_if(|w| w.from < run.docs) {
+                    let n = self.c.look()?.ids.len() as u64;
+                    let done = run.docs - w.from;
+                    w.wait(done, n.saturating_sub(self.seen) + done, run)?;
+                    run.wish = Some(w);
+                    self.aid(db, run, Reads::More { docs: 0, make: !self.resumed })?;
+                }
             }
             if self.gone(run) {
                 if let Some(now) = db.catalog()?.colls.values().find(|c| c.uuid == self.c.uuid && c.ns != self.c.ns && c.db_name() == self.c.db_name()) {
