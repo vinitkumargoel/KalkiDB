@@ -6,6 +6,8 @@ use crate::commands::rights::On;
 use crate::commands::seen;
 use crate::commands::state;
 use crate::commands::users;
+use crate::storage::store::Coll;
+use std::sync::Arc;
 use crate::{replication::member, replication::pull, replication::repl, commands::session};
 
 /// The MongoDB release whose behaviour clients may expect.
@@ -131,9 +133,9 @@ pub fn source(cx: &mut Cx, name: &str, e: &El) -> Res<Vec<u8>> {
         "$queryStats" => o = seen::list_queries(e.v),
         "$listClusterCatalog" => cluster_catalog(cx, e.v, &mut o)?,
         "$listCatalog" => {
-            for c in cx.srv.db.catalog()?.colls.values() {
-                catalog_doc(c, &mut o);
-            }
+            // not with the catalog in hand: a rename holds its collection while it waits for the catalog
+            let all: Vec<Arc<Coll>> = cx.srv.db.catalog()?.colls.values().cloned().collect();
+            all.iter().for_each(|c| catalog_doc(c, &mut o));
         }
         _ => {}
     }
