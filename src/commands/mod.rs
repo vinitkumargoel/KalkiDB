@@ -1,3 +1,4 @@
+pub mod about;
 pub mod admin;
 pub mod analyze;
 pub mod apply;
@@ -21,5 +22,6 @@ pub mod shape;
 pub mod state;
 pub mod status;
 pub mod table;
+pub mod trail;
 pub mod upkeep;
 pub mod users;

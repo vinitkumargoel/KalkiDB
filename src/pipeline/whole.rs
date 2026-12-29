@@ -1,12 +1,9 @@
 //! Works out expressions on whole numbers, dates and booleans without making values of them. This does for most of what
 //! reports compute in front of a $group. Whatever turns out to be of another type, or too large, is left to `expr`.
-use crate::language::acc::AccDef;
-use crate::pipeline::agg::Key;
+use crate::language::{acc::AccDef, expr::Ex, logic::Rel};
+use crate::pipeline::groups::Key;
 use crate::types::bson::*;
-use crate::base::err::*;
-use crate::language::expr::Ex;
-use crate::language::logic::Rel;
-use crate::base::work;
+use crate::base::{err::*, work};
 use std::cmp::Ordering;
 
 /// Fields and values that are looked at or computed for a document. Pipelines with more go the usual way.

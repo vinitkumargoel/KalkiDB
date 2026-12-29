@@ -5,6 +5,7 @@ use crate::commands::cmd::Cx;
 use crate::commands::state;
 use crate::commands::table::WRITES;
 use crate::language::query::{self, M};
+use crate::pipeline::elsewhere::others;
 use crate::sharding::mesh;
 use crate::sharding::route::{Key, Route};
 use crate::types::bson::*;
@@ -150,26 +151,6 @@ pub fn all_here(ns: &str) -> Res<()> {
     let me = m.shard.name(srv)?;
     let r = m.shard.known(srv, ns)?;
     if r.table.is_none() && r.home.as_ref().is_none_or(|h| h.primary == me) { Ok(()) } else { err(COMMAND_ON_SHARDED_VIEW_NOT_SUPPORTED_ON_MONGOD, format!("{ns} is not all on this shard")) }
-}
-/// Collections an aggregation reads besides its own.
-pub fn others(p: &El, out: &mut Vec<String>) {
-    for s in p.items() {
-        for e in s.items() {
-            match e.key {
-                b"$lookup" | b"$unionWith" | b"$graphLookup" => {
-                    let n = opt_str(if e.t == DOC { e.v } else { EMPTY }, if e.key == b"$unionWith" { "coll" } else { "from" });
-                    out.extend(n.or(e.as_str()).map(str::to_string));
-                    if e.t == DOC
-                        && let Some(p) = get(e.v, b"pipeline")
-                    {
-                        others(&p, out);
-                    }
-                }
-                b"$facet" if e.t == DOC => iter(e.v).for_each(|p| others(&p, out)),
-                _ => {}
-            }
-        }
-    }
 }
 /// The same for all that a pipeline reads.
 pub fn reads(db: &str, p: &El) -> Res<()> {

@@ -1,5 +1,6 @@
 pub mod acc;
 pub mod acc_parse;
+pub mod args;
 pub mod arith;
 pub mod arrays;
 pub mod calculus;
@@ -22,6 +23,7 @@ pub mod ops;
 pub mod pattern;
 pub mod project;
 pub mod query;
+pub mod rewrite;
 pub mod schema;
 pub mod sets;
 pub mod slots;

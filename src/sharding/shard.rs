@@ -23,7 +23,7 @@ mod place;
 pub use clean::{delete_range, own_set, put_range, run};
 pub use moved::{moved_on, note_moved};
 use place::open_elsewhere;
-pub use place::{all_here, document_key, enter, entered, explained, leave, many, narrow, narrowed, on, others, reads, stays, tell_rule};
+pub use place::{all_here, document_key, enter, entered, explained, leave, many, narrow, narrowed, on, reads, stays, tell_rule};
 
 use hold::{be_shard, block, sharding_state, unblock};
 use moved::carried_out;

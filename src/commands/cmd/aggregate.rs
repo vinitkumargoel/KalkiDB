@@ -5,22 +5,23 @@ use crate::commands::cmd::args::{collate, collation, hint};
 use crate::commands::cmd::context::{Cx, agg_writes, is_change_stream};
 use crate::commands::cmd::cursors::{Kind, open_cursor};
 use crate::commands::cmd::find::told;
-use crate::commands::follow::{self, Stream, Tap};
+use crate::commands::follow::{self, Stream};
 use crate::commands::rights::On;
 use crate::engine::exec::find_any;
-use crate::language::meta;
 use crate::language::query::M;
-use crate::pipeline::agg::{self, Agg, Env, Stage};
-use crate::pipeline::stage::{self, At};
+use crate::language::args::fields;
+use crate::pipeline::{agg::Agg, parse::{self, At}, stage::{Need, Stage}, stages::told as asked};
 use crate::sharding::shard;
-use crate::storage::store::Coll;
+use crate::storage::store::{Coll, Db};
 use crate::types::collation;
 use crate::types::bson::*;
+use std::sync::Arc;
+
 /// The collections a pipeline on `from` reads, and the right that takes for each.
-pub fn reads(db: &str, from: &str, p: &El) -> Res<Vec<agg::Need>> {
+pub fn reads(db: &str, from: &str, p: &El) -> Res<Vec<Need>> {
     let mut v = vec![];
     let at = At { db, coll: Some(from) };
-    stage::rights(&stage::parse(p, &at)?, &at, &mut v);
+    parse::rights(&parse::parse(p, &at)?, &at, &mut v);
     Ok(v)
 }
 /// {"": {}}: a stage's argument when there is none.
@@ -60,11 +61,12 @@ pub fn may_run(cx: &mut Cx, stages: &[Stage], at: &At) -> Res<()> {
         Some(Stage::Source(n, _)) if let Some(a) = [("$collStats", "collStats"), ("$indexStats", "indexStats"), ("$planCacheStats", "planCacheRead")].iter().find(|x| x.0 == n) => cx.needs.push((at.db.into(), at.coll.unwrap_or("").into(), a.1)),
         _ => {}
     }
-    stage::rights(stages, at, &mut cx.needs);
+    parse::rights(stages, at, &mut cx.needs);
     cx.needs.clone().iter().try_for_each(|(db, c, act)| cx.need(On::Ns(db, c), act))
 }
-/// Refuses a view that is on too many others, or reads such a one, before anything runs.
-fn deep(cx: &Cx, db: &str, name: &str, seen: &mut Vec<String>) -> Res<()> {
+/// Refuses a view that is on too many others, or reads such a one, before anything runs. The one that the
+/// pipeline itself is on, `from`, needs no name in the message.
+fn deep(cx: &Cx, from: Option<&str>, db: &str, name: &str, seen: &mut Vec<String>) -> Res<()> {
     let ns = format!("{db}.{name}");
     if seen.contains(&ns) {
         return Ok(());
@@ -74,10 +76,11 @@ fn deep(cx: &Cx, db: &str, name: &str, seen: &mut Vec<String>) -> Res<()> {
     while let Some(v) = find_any(&cx.srv.db, &cx.run, &on)?.and_then(|c| c.options().view.clone()) {
         depth += 1;
         if depth >= 20 {
-            return err(VIEW_DEPTH_LIMIT_EXCEEDED, format!("Failed to resolve view '{ns} :: caused by :: View depth too deep or view cycle detected; maximum depth is 20"));
+            let which = if db == cx.db && Some(name) == from { String::new() } else { format!("Failed to resolve view '{ns} :: caused by :: ") };
+            return err(VIEW_DEPTH_LIMIT_EXCEEDED, format!("{which}View depth too deep or view cycle detected; maximum depth is 20"));
         }
         for (db, c, _) in reads(db, &v.on, &El { t: ARRAY, key: b"", v: &v.pipeline })?.iter().filter(|r| r.2 == "find") {
-            deep(cx, db, c, seen)?;
+            deep(cx, from, db, c, seen)?;
         }
         on = format!("{db}.{}", v.on);
     }
@@ -100,16 +103,16 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     let at = At { db: cx.db, coll: from };
     // MongoDB looks at the names of the stages first
     let vars = cx.vars(body);
-    let read = stage::parse(&p, &at);
+    let read = parse::parse(&p, &at);
     if !matches!(&read, Err(e) if matches!(e.code, 40323 | 40324)) {
         vars?;
     }
     let mut stages = read?;
-    meta::place(&mut stages, told(body));
+    asked::place(&mut stages, told(body));
     let ns = at.ns();
     let mut read = vec![];
-    if stages.iter().any(|s| matches!(s, Stage::Lookup(_) | Stage::Union(..) | Stage::Facet(_) | Stage::Step(_))) && !crate::sharding::router::on() {
-        stage::rights(&stages, &at, &mut read);
+    if stages.iter().any(|s| matches!(s, Stage::Lookup(_) | Stage::Facet(_) | Stage::Step(_))) && !crate::sharding::router::on() {
+        parse::rights(&stages, &at, &mut read);
     }
     for (db, c, _) in read.iter().filter(|r| r.2 == "find" && Some(&r.1[..]) != from) {
         let ns = format!("{db}.{c}");
@@ -117,11 +120,11 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
             return err(OPTION_NOT_SUPPORTED_ON_VIEW, format!("Cannot override a view's default collation{ns}"));
         }
     }
-    read.iter().filter(|r| r.2 == "find").try_for_each(|r| deep(cx, &r.0, &r.1, &mut vec![]))?;
+    read.iter().filter(|r| r.2 == "find").try_for_each(|r| deep(cx, from, &r.0, &r.1, &mut vec![]))?;
     if srv.auth {
         may_run(cx, &stages, &at)?;
     }
-    if let Some(agg::Stage::Source(n, _)) = stages.first()
+    if let Some(Stage::Source(n, _)) = stages.first()
         && n == "$changeStream"
         && let Some(n) = from.filter(|n| n.starts_with("system."))
     {
@@ -139,7 +142,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         made = Some(seen::list_plans(cx, c)?);
         stages[0] = Stage::Source("$planCacheStats".into(), empty_element());
     }
-    if let Some(agg::Stage::Source(n, e)) = stages.first()
+    if let Some(Stage::Source(n, e)) = stages.first()
         && n == "$changeStream"
     {
         if coll.as_deref().is_some_and(Coll::is_view) {
@@ -148,23 +151,24 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         if let Some(l) = opt_str(opt_doc(body, "readConcern"), "level").filter(|l| *l != "majority") {
             return err(INVALID_OPTIONS, format!("Command aggregate does not support {{ readConcern: {{ level: \"{l}\", provenance: \"clientSupplied\" }} }} :: caused by :: Aggregation stage $changeStream cannot run with a readConcern other than 'majority'. Current readConcern: {l}"));
         }
-        let s = Stream::open(&srv.db, cx.db, from, &get(e, b"").unwrap())?;
+        let news = srv.news.clone();
+        let s = Stream::open(&srv.db, Arc::new(move |db: &Db, scope: &str, seen| news.past(db, scope, seen)), cx.db, from, &get(e, b"").unwrap())?;
         follow::check_stages(&p)?;
         stages.remove(0);
-        return Ok((Agg::follow(Tap::Stream(Box::new(s.filtered(stages.first()))), stages)?, ns));
+        return Ok((Agg::follow(Box::new(s.filtered(stages.first())), stages)?, ns));
     }
     if cx.db == "local" && from == Some("oplog.rs") && srv.db.log.replicated() && !stages.first().is_some_and(Stage::source) {
         let first = p.items().next().and_then(|s| get(s.v, b"$match")).filter(|m| m.t == DOC).map_or(EMPTY, |m| m.v);
         let hint = opt_doc(body, "hint");
         let t = follow::Oplog::open(&srv.db, first, opt_int(hint, "$natural", 1) < 0, opt_bool(body, "tailable", false))?;
-        return Ok((Agg::follow(Tap::Oplog(t), stages)?, ns));
+        return Ok((Agg::follow(Box::new(t), stages)?, ns));
     }
     shard::reads(cx.db, &p)?;
     let ours = shard::narrow(M::True);
     if made.is_none() && !matches!(ours, M::True) && !stages.first().is_some_and(Stage::source) {
-        stages.insert(0, agg::Stage::Match(ours));
+        stages.insert(0, Stage::Match(ours));
     }
-    let mut env = Env::new(srv, &mut cx.run, cx.db);
+    let mut env = srv.env(&mut cx.run, cx.db);
     let a = Agg::open(&mut env, from, stages, hint(body)?, &mut |_, _| Ok(made.take().unwrap_or_default())).map_err(|e| e.sorting("aggregate", &ns))?;
     Ok((a, ns))
 }
@@ -192,12 +196,12 @@ pub(super) fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         _ if !cx.arg.is_num() => return err(INVALID_NAMESPACE, format!("Collection name has invalid type {}", type_name(cx.arg.t))),
         _ => return bad("Invalid command format: the 'aggregate' field must specify a collection name or 1"),
     }
-    stage::listed(&get(cx.body, b"pipeline").unwrap_or(El::MISSING))?;
+    parse::listed(&get(cx.body, b"pipeline").unwrap_or(El::MISSING))?;
     let Some(c) = get(cx.body, b"cursor") else { return err(PARSE, "The 'cursor' option is required, except for aggregate with the explain argument") };
     if c.t != DOC {
         return err(TYPE, "cursor field must be missing or an object");
     }
-    stage::fields("cursor", c.v, &[("batchSize", "nint, double, decimal, long")])?;
+    fields("cursor", c.v, &[("batchSize", "nint, double, decimal, long")])?;
     exact_out(cx.body)?;
     let batch = opt_int(c.v, "batchSize", 101);
     if batch < 0 {

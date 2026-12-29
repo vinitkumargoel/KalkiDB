@@ -152,3 +152,7 @@ pub fn warnings() -> (u64, Vec<String>) {
     let said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     (said.warnings.len() as u64, said.warnings.clone())
 }
+/// Why something cannot be had without a replica set: in MongoDB's words, or for an application.
+pub fn no_set(theirs: &'static str) -> &'static str {
+    if is_inside() { "transactions, retryable writes and change streams need a database that is opened with the option for transactions" } else { theirs }
+}

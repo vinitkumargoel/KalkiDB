@@ -1,11 +1,9 @@
 //! What a helper makes of some documents for a $group: their keys, and what the accumulators are to get. The stage then takes
 //! that in as if it had read the documents itself, one after the other, down to the last digit of a sum.
-use crate::language::acc::{AccDef, Op, St};
-use crate::base::hash::ByHash;
-use crate::types::bson::*;
-use crate::base::err::*;
-use crate::types::sum::Few;
-use crate::base::work::Mem;
+use crate::language::{acc::{AccDef, Op, St}, expr::{Ctx, Ex}};
+use crate::pipeline::groups::Key;
+use crate::base::{err::*, hash::ByHash, work::Mem};
+use crate::types::{bson::*, sum::Few};
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -129,6 +127,14 @@ impl Part {
         let v = self.keep(&id)?;
         self.ids.push((v, next));
         Ok(new as usize)
+    }
+    /// Takes a document that comes to the stage by itself.
+    #[inline(always)]
+    pub(super) fn take(&mut self, key: &Key, accs: &[AccDef], all: &Listed, doc: &[u8]) -> Res<bool> {
+        let c = Ctx::new(doc);
+        let id = if self.begun() && matches!(key, Key::Ex(Ex::Const(_))) { None } else { Some(key.of(&c)?) };
+        self.add(id, accs, all, |k| accs[k].arg.eval(&c))?;
+        Ok(true)
     }
     /// Takes in a document: its key, or None when all have the same one and it is there already, and what each accumulator
     /// reads. After an error the part is of no use.

@@ -1,10 +1,10 @@
 //! Update documents: operators, replacements and pipelines.
 use crate::types::show;
-use crate::pipeline::agg;
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::language::expr::{self, SortSpec};
 use crate::language::query::{self, M, Path, seg_index};
+use crate::language::rewrite::{Rewrite, rewritten};
 use crate::language::sorting;
 use crate::types::bson::MAX_DOC;
 use crate::base::work;
@@ -49,7 +49,8 @@ pub enum Update {
     Ops { items: Vec<Item>, positional: bool, filters: Vec<(String, M)> },
     /// A whole new document. Empty timestamps in it get the time, unless the command says not to.
     Replace(Vec<u8>, bool),
-    Pipe(Vec<agg::Stage>),
+    /// A pipeline. `pipeline::update` reads it.
+    Pipe(Vec<Rewrite>),
 }
 
 /// Fields are handled in this order: numbers by size, between the names that sort before and after them.
@@ -141,7 +142,7 @@ fn conflicts(items: &[Item]) -> Res<()> {
     Ok(())
 }
 /// The conditions of arrayFilters, by the name they are about.
-fn array_filters(list: Option<El>) -> Res<Vec<(String, M)>> {
+pub fn array_filters(list: Option<El>) -> Res<Vec<(String, M)>> {
     let mut out: Vec<(String, M)> = vec![];
     for f in list.iter().flat_map(|f| f.items()).filter(|f| f.t == DOC) {
         work::spend(1 + out.len())?;
@@ -208,16 +209,12 @@ impl Update {
     /// Gives a pipeline its variables.
     pub fn bind(&mut self, vars: &[(String, V<'static>)]) {
         if let Update::Pipe(p) = self {
-            agg::bind(p, vars);
+            p.iter_mut().for_each(|r| r.bind(vars));
         }
     }
-    /// Reads the `u` of an update statement, or a findAndModify's `update`.
+    /// Reads an update that is no pipeline.
     pub fn parse(u: &El, filters: Option<El>) -> Res<Update> {
         let filters = array_filters(filters)?;
-        if u.t == ARRAY {
-            let p = agg::parse_update(u)?;
-            return if filters.is_empty() { Ok(Update::Pipe(p)) } else { err(PARSE, "arrayFilters may not be specified for pipeline-style updates") };
-        }
         if u.t != DOC {
             return err(PARSE, "Update argument must be either an object or an array");
         }
@@ -413,7 +410,7 @@ impl Update {
                 // MongoDB compares before it puts _id in its place
                 (replaced(old, u, *stamp), iter(u).next().is_some_and(|e| e.key != b"_id"))
             }
-            Update::Pipe(p) => id_first(agg::apply_update(p, old)?, old),
+            Update::Pipe(p) => id_first(rewritten(p, old)?, old),
             Update::Ops { items, positional: false, filters } => operated(items, filters, old, insert)?,
             Update::Ops { items, positional: true, filters } => operated(&placed(items, if insert { None } else { filter.position(old) })?, filters, old, insert)?,
         };

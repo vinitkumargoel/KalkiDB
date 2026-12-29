@@ -25,6 +25,17 @@ lowest first. **A module uses its own folder and those above it in this table, n
 
 `src/main.rs` names the folders in this order and does nothing else. It is also the root of the library.
 
+## The doors
+
+`web_server` reads requests, writes answers, and counts connections. It knows nothing of what is asked: each door is a `Service` with
+`Rules` (how many requests and connections, how long they may take) and one function that answers. The three doors are `dashboard`, `http` and `agents`. They share
+
+- `run`: carries out a command for a user, to its end, and gives the reply;
+- `keys`: a key is a user of `$external` with a role, an end, addresses and limits. `http/apps.rs` and `agents/agent.rs` add what their kind may do;
+- `limits`: calls in a minute, and how often the log hears of who is turned away.
+
+The trail of what agents change is written in `agents/changes`. That nobody else may write there is a rule of `commands` (`commands/trail.rs`).
+
 ## When something lower needs something higher
 
 In this order:
@@ -33,6 +44,16 @@ In this order:
 2. Pass the value or a function in.
 3. Let the lower module define a small trait or a hook, which the higher one sets at the start. A call through `dyn` and an allocation are fine once for
    each command, but not for each document or key.
+
+What a pipeline needs from above comes to it in three such traits, all in `src/pipeline`:
+
+| Trait | Answers | Set by |
+| --- | --- | --- |
+| `env::Host` | what only the server knows: statistics, indexes in use, plans that are kept | `commands/about.rs` |
+| `elsewhere::Elsewhere` | where a collection is, how to read it, and how to write to it, if it may be on other servers | `sharding/afar.rs` |
+| `feed::Feed` | the documents of a pipeline that does not begin with a collection of this server: change streams, the oplog, the answers of shards | `commands/follow.rs`, `sharding/flow.rs`, `sharding/router.rs` |
+
+A stage is the trait `stage::Step`, in a file of its own under `src/pipeline/stages`. It says what it takes, what it gives, and what the optimizer, the rights and the router have to know of it, so a new stage changes that file and the table of names in `parse.rs`. Only the stages that the optimizer rewrites and that run for every document of most pipelines are kinds of the enum `stage::Stage` (`$match`, `$project`, `$group`, `$sort`, `$limit`, `$skip`, `$count`, `$unwind`, `$replaceRoot`, `$lookup`, `$facet`), which keeps a call through a trait object for each document out of the fast path. What an update with a pipeline shares with the stages is below both, in `language/rewrite.rs`.
 
 `cargo test` reads the source and fails when a module uses a higher layer. The uses that were there when the folders were made stand in
 `src/layers/exceptions.txt`. That list only gets shorter: the test also fails when a line in it is not needed any more.

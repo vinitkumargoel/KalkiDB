@@ -12,7 +12,7 @@ use crate::language::sort_key;
 use crate::language::{expr, meta};
 use crate::language::project::{Proj, USE};
 use crate::language::query::{self, M};
-use crate::pipeline::agg::{self, Agg, Env};
+use crate::pipeline::{agg::Agg, stage::Stage};
 use crate::sharding::shard;
 use crate::types::show;
 use crate::types::bson::*;
@@ -267,8 +267,8 @@ fn can_follow(q: &Query, single: bool) -> Res<()> {
 /// Gives f the documents of a view that match, until it says stop.
 pub(super) fn through(cx: &mut Cx, m: M, f: &mut dyn FnMut(&[u8]) -> Res<bool>) -> Res<()> {
     cx.run.heavy()?;
-    let mut env = Env::new(cx.srv, &mut cx.run, cx.db);
-    let mut a = Agg::open(&mut env, cx.arg.as_str(), vec![agg::Stage::Match(m)], hint(cx.body)?, &mut |_, _| Ok(vec![]))?;
+    let mut env = cx.srv.env(&mut cx.run, cx.db);
+    let mut a = Agg::open(&mut env, cx.arg.as_str(), vec![Stage::Match(m)], hint(cx.body)?, &mut |_, _| Ok(vec![]))?;
     while let Some(d) = a.next(&mut env, 100)? {
         if !f(d)? {
             break;
