@@ -72,8 +72,9 @@ def new_member_copies_under_load(cx):
 
 @test("Replication")
 def copy_too_old_for_the_log(cx):
-    """A member returns after its place in the log was overwritten. It must not serve wrong data; emptied, it copies everything."""
-    rs, bad = cx.set(3, args=["--oplogSize", "16"]), []
+    """A member returns after its place in the log was overwritten. It must not serve wrong data; emptied, it copies everything.
+    The others keep up to 8 GB for it, but only while their disks have room: small ones make it soon."""
+    rs, bad = cx.set(3, disk_mb=2500, args=["--oplogSize", "16"]), []
     c = rs.client(w=1)
     c.app.c.insert_one({"_id": 0})
     rs.wait_healthy()
@@ -90,7 +91,7 @@ def copy_too_old_for_the_log(cx):
         i += 100
         time.sleep(0.1)
     if log.find_one(sort=[("$natural", 1)])["ts"] <= mark:
-        return [f"the log keeps growing past its size: still starts at {first} after {i * 0.1:.0f} MB"]
+        return [f"the log is kept for the member although the disk is small: still starts at {first} after {i * 0.1:.0f} MB"]
     # the stream from before is gone too, and says so
     try:
         with c.watch(start_at_operation_time=mark, max_await_time_ms=100) as s:
