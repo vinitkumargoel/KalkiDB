@@ -1,5 +1,5 @@
 """Indexes saved on disk must say what indexes built from the documents say. Random collections and indexes of every kind are
-changed, the server is stopped or killed, the saved files (*.idx) are left alone, damaged, cut, swapped or replaced by older ones,
+changed, the server is stopped or killed, the saved files (*.idx, start) are left alone, damaged, cut, swapped or replaced by older ones,
 and now and then all data goes back to an earlier copy that keeps the newer files. After each start every index is read from end to
 end, and must list the same documents in the same order as in a copy of the data that has no saved files. The same goes for backups,
 which take the saved files along, also while documents and indexes change and the files are replaced.
@@ -123,9 +123,13 @@ def state(c):
 
 def saved(d=data): return {f: os.stat(f"{d}/{f}").st_ino for f in os.listdir(d) if f.endswith(".idx")}
 
+def forget(d):
+    for f in [*saved(d), "start"]:
+        if os.path.exists(f"{d}/{f}"): os.remove(f"{d}/{f}")
+
 def spoil():
     """Does something to the saved files that must not matter."""
-    names = list(saved())
+    names = [*saved(), *(["start"] if os.path.exists(f"{data}/start") else [])]
     k = R.random()
     if k < .5 or not names: return
     stats["spoiled"] += 1
@@ -168,6 +172,35 @@ def lost_changes():
     for x in (data, old): shutil.rmtree(x)
     os.mkdir(data)
 
+def bad_disk():
+    """A disk that returns other bytes than it was given, which neither length nor time of a file tells. Either nobody notices, as the
+    bytes are not needed, or the server says so and stops, and the next start builds the indexes from the documents."""
+    s, c = start(data, port); running.append(s)
+    b = c.t.rot; b.create_index("a"); b.insert_many([{"_id": i, "a": -i} for i in range(20000)])
+    c.close(); s.send_signal(signal.SIGTERM); s.wait(); running.remove(s)
+    shutil.copytree(data, old)
+    stopped = 0
+    for n in range(12):
+        shutil.rmtree(data); shutil.copytree(old, data)
+        f = f"{data}/{[*saved(), 'start'][n % (len(saved()) + 1)]}"
+        t, x = os.stat(f), bytearray(open(f, "rb").read())
+        x[R.randrange(len(x))] ^= 4
+        open(f, "r+b").write(x); os.utime(f, ns=(t.st_atime_ns, t.st_mtime_ns))
+        for again in range(2):
+            s, c = start(data, port); running.append(s)
+            try:
+                ok = [x["_id"] for x in c.t.rot.find(hint="a_1")] == list(range(19999, -1, -1)) and all(c.t.rot.find_one({"_id": i}) for i in range(0, 20000, 100))
+                if not ok: fail("a damaged file changes what a query finds")
+                c.close(); s.kill(); s.wait(); running.remove(s)
+                break
+            except pymongo.errors.AutoReconnect:
+                if again: fail("does not get over a damaged file")
+                c.close(); s.wait(); running.remove(s); stopped += 1
+                if "start the server again" not in open(f"{data}.log").read(): fail("stops without a word about the damaged file")
+    if not stopped: fail("damage was never noticed")
+    for x in (data, old): shutil.rmtree(x)
+    os.mkdir(data)
+
 def same(c, c2):
     r = R.getstate(); a = state(c); R.setstate(r); b = state(c2)
     for x in a.keys() | b.keys():
@@ -177,7 +210,7 @@ def look_at_backup():
     """Starts a server on a backup, and another one on a copy of it without the saved files."""
     shutil.rmtree(plain, ignore_errors=True); shutil.copytree(back, plain)
     was = saved(back)
-    for f in was: os.remove(f"{plain}/{f}")
+    forget(plain)
     two = [start(back, port), start(plain, port + 1)]; running.extend(s for s, _ in two)
     now = saved(back)
     stats["backups"] += 1; stats["backups_used"] += sum(now.get(f) == i for f, i in was.items())
@@ -220,6 +253,7 @@ def backups_under_load():
     shutil.rmtree(data); os.mkdir(data)
 
 lost_changes()
+bad_disk()
 backups_under_load()
 begin = time.time()
 while time.time() - begin < secs:
@@ -233,7 +267,7 @@ while time.time() - begin < secs:
             if R.random() < .7: open(f"{data}/{f}", "wb").write(b)
     spoil()
     shutil.rmtree(plain, ignore_errors=True); shutil.copytree(data, plain)
-    for f in saved(): os.remove(f"{plain}/{f}")
+    forget(plain)
     was = saved()
     s, c = start(data, port); running = [s]
     now = saved()

@@ -64,6 +64,9 @@ impl Promises {
         }
         Ok(())
     }
+    pub fn none(&self) -> bool {
+        self.n.load(Acquire) == 0
+    }
     /// Refuses to read at times of which this member does not know enough.
     pub fn known(&self, at: Option<u64>) -> Res<()> {
         if at.is_some_and(|t| t < self.since.load(Acquire)) { err(246, "Unable to read from a snapshot: this member was not primary at that time") } else { Ok(()) }

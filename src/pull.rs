@@ -289,6 +289,7 @@ pub fn start_over(srv: &Server, why: &str) -> ! {
 /// The same for a process that has not opened its data.
 pub fn again(why: &str) -> ! {
     eprintln!("replication: starting over: {why}");
+    crate::diary::stop("starting over");
     let mut args = std::env::args_os();
     let name = args.next().unwrap_or_default();
     let e = crate::sys::again(crate::sys::program(), name, args);
@@ -784,7 +785,7 @@ pub fn make_way(dir: &std::path::Path, copying: i64) -> std::io::Result<()> {
     for f in std::fs::read_dir(dir)?.flatten() {
         let name = f.file_name();
         let name = name.to_string_lossy();
-        if name.ends_with(".idx") {
+        if name.ends_with(".idx") || name == "start" {
             std::fs::remove_file(f.path())?; // of no use without the rest
             continue;
         }

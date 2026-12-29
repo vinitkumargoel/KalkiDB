@@ -17,16 +17,21 @@ What to know before you move an application over. [compatibility.md](compatibili
 - **Indexes live in memory**, so memory grows with the data: a million documents with one extra index take 23 MB. They are also saved in the data
   folder, in a file `<number>.idx` for each collection of 10,000 documents or 64 MB or more, so that a start need not build them again. When the data is
   larger than memory, collections from 100 documents on have such a file.
-- **A start still reads and checks all data**, so it takes longer as the data grows: 0.6 seconds for 3 million documents (0.9 GB, in the system's cache)
-  with three extra indexes. It takes 4.5 seconds when it has to build them. That is so on the first start of another version of KalkiDB, after
+- **After a normal stop, a start takes milliseconds** however much data there is. The server leaves its indexes the way they lie in memory, and a file `start` that says
+  what the data files looked like. The next start reads the parts of the indexes that somebody asks for. So the first requests wait for the disk a little more often
+  than later ones, and memory grows as the indexes are used.
+- **After a crash, a start reads and checks all data**, so it takes longer as the data grows: 0.6 seconds for 3 million documents (0.9 GB, in the system's cache)
+  with three extra indexes. It is the same when a data file is not the one it was, as in a copy that did not keep the times of the files (`cp -a` and `rsync -a` do), and on
+  a backup. It takes 4.5 seconds when it has to build the indexes. That is so on the first start of another version of KalkiDB, after
   most documents of a collection changed shortly before a crash, after a power cut or a rollback took the newest changes, and when a file is missing
-  or damaged. Geo indexes are always built.
-- **On a hard disk** a start takes as long as reading all data does, about 10 seconds for each GB. When the indexes have to be built and the data is
+  or damaged. Geo indexes are always built then.
+- **On a hard disk** a start after a crash takes as long as reading all data does, about 10 seconds for each GB. When the indexes have to be built and the data is
   larger than memory, it reads the data more than once and takes about three times as long.
 - **Documents that are not in memory** cost a hard disk about 10 ms each, so it finds a hundred or a few hundred of them in a second. Others need not wait
   meanwhile: reads of what is in memory and inserts go on. Inserts stay fast when `_id`s grow with time, as `ObjectId`s, counters and version 7
-  UUIDs do. With random ones about one insert in 100 has to look at an old document, once there are ten million. The first range query or sort on `_id` after a start reads the whole collection once.
-- The `.idx` files take about 40 bytes for each of those documents. They hold nothing that the data files don't, so you can delete them while the
+  UUIDs do. With random ones about one insert in 100 has to look at an old document, once there are ten million. The first range query or sort on `_id` reads the whole collection once, and again after a crash.
+- The `.idx` files take about 20 to 40 bytes for each of those documents, and up to half as much again after changes. They are written while the server stops, so give it
+  the time: about a second for 20 million documents on an SSD. If it is killed meanwhile, nothing is lost, and the next start is as after a crash. They and `start` hold nothing that the data files don't, so you can delete them while the
   server is stopped and leave them out of copies of a backup. The first start then builds the indexes. They hold values of your documents, so keep them as private as the data.
 - All cores build the indexes, also those of a single collection. That needs memory for a moment beside what the indexes keep: opening 3 million
   documents with 3 extra indexes that were not saved took up to 390 MB instead of 209 MB on 4 cores. When too little is left, large indexes are built one after the other.
@@ -74,7 +79,8 @@ What to know before you move an application over. [compatibility.md](compatibili
   so that a power cut takes a second or two at most and not all that has piled up. A program that uses the library has to use `j: true` for that.
 
 - **When memory is nearly full**, big queries that cannot go to disk are refused: once the whole server has taken seven eighths of what the machine or the container has.
-- **A damaged file** is noticed at a start, by `validate`, by the cleaner and by the copy to a new member, not by each read. [recovery.md](recovery.md) says what to do.
+- **A damaged file** is noticed by a start after a crash, by a check in the background, by `validate`, by the cleaner and by the copy to a new member, not by each read. [recovery.md](recovery.md) says what to do.
+  Damage in an `.idx` file is noticed when that part is needed. The server then stops and says so, and its next start builds the indexes from the documents.
 - **What stays open costs disk.** A transaction or a snapshot keeps every version that has been written since it began; the space is free a few seconds after it
   ends. `noCursorTimeout` cursors end with their session, 30 minutes after the client last used it.
   Each read by an index in it also looks at every document that others have deleted since, or given other keys in any index.
@@ -116,4 +122,4 @@ What a 4-core machine with 16 GB does when far more is asked of it than it can d
   tries the first for about as long as the second would take, and then changes over; `explain` tries it too. `$planCacheStats` lists the queries that several indexes could
   serve, with the plan each gets now. `$queryStats` counts a sample of one query in a hundred, up to the first batch of each.
 - **Won't be added:** FIPS mode, version 1 certificates, `tlsCertificateSelector`, and the parts of `serverStatus` that describe
-  MongoDB's own storage engine and locks. The log goes to standard error, so there is no log rotation.
+  MongoDB's own storage engine and locks. What is logged is [not the same](logs.md).

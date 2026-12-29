@@ -104,6 +104,14 @@ pub fn private(p: &Path) -> io::Result<File> {
 pub fn private_to_write(p: &Path) -> io::Result<File> {
     File::options().write(true).create(true).truncate(true).mode(0o600).open(p)
 }
+/// Makes a file only this user can read, unless there is one of that name. What is written goes to its end.
+pub fn private_to_add(p: &Path) -> io::Result<File> {
+    File::options().append(true).create_new(true).mode(0o600).open(p)
+}
+/// The same for one that may be there.
+pub fn private_to_append(p: &Path) -> io::Result<File> {
+    File::options().append(true).create(true).mode(0o600).open(p)
+}
 /// Makes a directory only this user can look into, and those above it.
 pub fn private_dirs(p: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(p)
@@ -235,6 +243,24 @@ pub fn page_size() -> u64 {
 }
 
 // ---- the process ----
+
+/// A file as the system knows it, for the handlers of signals.
+pub fn raw(f: &File) -> isize {
+    f.as_raw_fd() as isize
+}
+pub fn write_raw(to: isize, b: &[u8]) {
+    // SAFETY: a plain system call, which a handler may make.
+    unsafe { libc::write(to as i32, b.as_ptr().cast(), b.len()) };
+}
+/// Milliseconds since 1970. A handler may ask for it.
+pub fn wall_ms() -> i64 {
+    // SAFETY: fills in t.
+    unsafe {
+        let mut t: libc::timespec = std::mem::zeroed();
+        libc::clock_gettime(libc::CLOCK_REALTIME, &mut t);
+        t.tv_sec as i64 * 1000 + t.tv_nsec as i64 / 1_000_000
+    }
+}
 
 /// What this process has used of the machine so far. Times in microseconds.
 pub struct Usage {
