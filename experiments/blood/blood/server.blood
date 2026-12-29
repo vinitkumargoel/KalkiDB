@@ -1,0 +1,123 @@
+/// A small server around the components, the same as rust/src/server.rs: one thread and epoll. A request is its length, a letter and
+/// a body: 'i' and a document to insert, which goes into two indexes; 'g' and a number, to read a document by _id; 'm' and an
+/// email, to find one by the second index. The answer is its length and the document, or nothing.
+namespace kb
+
+struct Db {
+    docs: Vec<u8> = []
+    at: Vec<u64> = []
+    ids: Tree
+    mails: Tree
+    key: Vec<u8> = []
+}
+fn Db.id_key(mut db: Db, id: u64) {
+    db.key.clear()
+    db.key.push(0x20)
+    db.key.push_u64_be(id)
+}
+fn Db.mail_key(mut db: Db, mail: [u8]) {
+    db.key.clear()
+    db.key.push(0x30)
+    db.key.push_bytes(mail)
+    db.key.push_u16_le(0)
+}
+fn Db.insert(mut db: Db, doc: [u8]) -> bool {
+    let .Some(id) = get(doc, b"_id") else { return false }
+    let .Some(mail) = get(doc, b"email") else { return false }
+    if id.t != I64 || mail.t != STR { return false }
+    let rid = db.at.len().to_u32()
+    db.at.push(db.docs.len())
+    db.docs.push_bytes(doc)
+    db.id_key(std.bytes.load_u64_le(doc, id.at))
+    db.key.push_u32_be(rid)
+    db.ids.insert(db.key)
+    db.mail_key(doc[mail.at + 4..mail.at + mail.len - 1])
+    db.key.push_u32_be(rid)
+    db.mails.insert(db.key)
+    true
+}
+/// The document of the first entry of the tree that begins with the key.
+fn Db.find(db: Db, t: Tree) -> [u8] from { db } {
+    let p = t.seek(db.key)
+    if p.node == NONE { return db.docs[0..0] }
+    let n = t.nodes[p.node.to_u64()]
+    let k = db.key.len()
+    let plen = n.prefix.len()
+    let tail = n.tail(p.i)
+    if plen + tail.len() != k + 4 { return db.docs[0..0] }
+    let m = std.num.min(plen, k)
+    if !std.bytes.eq(n.prefix[0..m], db.key[0..m]) || !std.bytes.eq(tail[0..k - m], db.key[m..]) { return db.docs[0..0] }
+    let from = db.at[t.rid_at(p).to_u64()]
+    db.docs[from..from + std.bytes.load_u32_le(db.docs, from).to_u64()]
+}
+
+fn reply(doc: [u8], mut tx: std.bytes.Bytes) {
+    tx.push_u32_le(doc.len().to_u32())
+    tx.push_bytes(doc)
+}
+/// Answers all whole requests in rx.
+fn answer(mut db: Db, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) {
+    let at: u64 = 0
+    while rx.len() - at >= 5 {
+        let len = std.bytes.load_u32_le(rx, at).to_u64()
+        if rx.len() - at - 4 < len || len == 0 { break }
+        let op = rx.view_of()[at + 4]
+        let body = rx.view_of()[at + 5..at + 4 + len]
+        if op == 'i' {
+            let ok = db.insert(body)
+            tx.push_u32_le(if ok { 1 } else { 0 })
+            if ok { tx.push_byte(1) }
+        } else {
+            if op == 'g' { db.id_key(std.bytes.load_u64_le(body, 0)) } else { db.mail_key(body) }
+            // two calls: `db.find(if .. { db.ids } else { db.mails })` compiles too, and copies the whole index for each request
+            if op == 'g' { reply(db.find(db.ids), mut tx) } else { reply(db.find(db.mails), mut tx) }
+        }
+        at += 4 + len
+    }
+    rx.consume(at)
+}
+
+/// Sockets wait: they are read only when something is there, and a client that sends one request at a time takes its answer.
+fn serve(port: u16) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let db = Db { ids: Tree.new(), mails: Tree.new() }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.unspecified(port), std.sys.ListenOptions { backlog: 1024 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let poll = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let fds = Vec.new_linear<Option<std.os.Fd>>()
+    defer fds.drain_with { move fd => if move fd is .Some(f) { std.sys.Net.close_quiet(move f) } }
+    let rxs: Vec<std.bytes.Bytes> = []
+    let tx = std.bytes.Bytes.with_capacity(65536)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(512)
+    while true {
+        let _ = std.sys.Poll.wait(mut poll, mut events, .None)?
+        for e in events {
+            if e.token.raw == 0 {
+                let fd = std.sys.Net.accept(listener)?
+                let slot = rxs.len()
+                let ok = try std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: slot + 1 }, std.sys.Interest.of(.Readable))
+                fds.push_linear(.Some(move fd))
+                rxs.push(std.bytes.Bytes.new())
+                if ok is .Err(_) { return }
+                continue
+            }
+            let slot = e.token.raw - 1
+            let open = false
+            if fds[slot] is .Some(fd) {
+                let n = std.sys.Net.recv_upto(fd, mut rxs[slot], 65536) catch { _ => 0 }
+                if n > 0 {
+                    tx.clear()
+                    answer(mut db, mut rxs[slot], mut tx)
+                    open = (try std.sys.Net.send(fd, tx)) is .Ok(_)
+                } else {
+                    let _ = try std.sys.Poll.deregister_fd(mut poll, fd.borrow())
+                }
+            }
+            if !open {
+                let old = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .None)
+                if move old is .Some(f) { std.sys.Net.close_quiet(move f) }
+                rxs[slot] = std.bytes.Bytes.new()
+            }
+        }
+    }
+}

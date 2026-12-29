@@ -1,0 +1,490 @@
+/// KalkiDB's in-memory B+tree (src/btree.rs), ported function by function: insert, remove, seek both ways, count, read.
+/// Every key ends in a 4-byte payload: the record id in a leaf, the child node in an inner node. A node stores the prefix
+/// its keys share once, then the key tails back to back.
+namespace kb
+
+const MAX_BYTES: u64 = 3072
+const MIN_BYTES: u64 = 700
+const NONE: u32 = 0xFFFF_FFFF
+
+struct Node {
+    leaf: bool = false
+    prev: u32 = 0
+    next: u32 = 0
+    prefix: Vec<u8> = []
+    ends: Vec<u16> = []
+    data: Vec<u8> = []
+}
+
+/// Makes room for `more` bytes with an eighth to spare, as the Rust does: std's own growth would double.
+fn room(mut v: Vec<u8>, more: u64) {
+    if v.cap() - v.len() < more {
+        let w = Vec.with_capacity<u8>(v.len() + more + (v.len() + more) / 8)
+        w.push_bytes(v.view_of())
+        v = move w
+    }
+}
+fn room16(mut v: Vec<u16>, more: u64) {
+    if v.cap() - v.len() < more {
+        let w = Vec.with_capacity<u16>(v.len() + more + (v.len() + more) / 8)
+        w.append_copy(v)
+        v = move w
+    }
+}
+fn concat(a: [u8], b: [u8]) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(a.len() + b.len())
+    v.push_bytes(a)
+    v.push_bytes(b)
+    v
+}
+@inline
+fn be32(d: [u8], at: u64) -> u32 { std.bytes.load_u32_be(d, at) }
+
+@inline
+fn Node.n(n: Node) -> u64 { n.ends.len() }
+@inline
+fn Node.start(n: Node, i: u64) -> u64 { if i == 0 { 0 } else { n.ends[i - 1].to_u64() } }
+@inline
+fn Node.tail(n: Node, i: u64) -> [u8] { n.data[n.start(i)..n.ends[i].to_u64()] }
+@inline
+fn Node.child(n: Node, i: u64) -> u32 { be32(n.data, n.ends[i].to_u64() - 4) }
+fn Node.bytes(n: Node) -> u64 { n.data.len() + 2 * n.n() }
+fn Node.mem(n: Node) -> u64 { n.data.cap() + 2 * n.ends.cap() + n.prefix.cap() }
+
+/// Is a < b? In a function of its own the search below branches on the answer, and the processor reads ahead for its guess. Inlined, it
+/// became a conditional move that waits for each comparison: 1.4 instead of 2.5 million searches a second in an index larger than L2.
+@inline(never)
+fn below(a: [u8], b: [u8]) -> bool { std.bytes.cmp(a, b) is .Less }
+
+/// First entry not below key. Inner entries are compared without their payload.
+fn Node.lower(n: Node, key: [u8]) -> u64 {
+    let p = n.prefix.len()
+    let m = std.num.min(key.len(), p)
+    match std.bytes.cmp(key[0..m], n.prefix[0..m]) {
+        .Less => { return 0 }
+        .Greater => { return n.n() }
+        .Equal => { if key.len() < p { return 0 } }
+    }
+    let k = key[p..]
+    let cut: u64 = if n.leaf { 0 } else { 4 }
+    let lo: u64 = 0
+    let hi = n.n()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let from = n.start(mid)
+        let to = n.ends[mid].to_u64() - cut
+        if below(n.data[from..to], k) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+fn Node.full(n: Node, i: u64) -> Vec<u8> { concat(n.prefix, n.tail(i)) }
+
+/// Shortens the shared prefix to `to` bytes.
+fn Node.shrink_prefix(mut n: Node, to: u64) {
+    let moved = n.prefix[to..].to_vec()
+    let data = Vec.with_capacity<u8>(n.data.len() + (moved.len() + 8) * (n.n() + 1))
+    let ends = Vec.with_capacity<u16>(n.n() + 4)
+    for i in 0..n.n() {
+        data.push_bytes(moved)
+        data.push_bytes(n.tail(i))
+        ends.push(data.len().to_u16())
+    }
+    n.prefix.truncate(to)
+    n.data = move data
+    n.ends = move ends
+}
+fn Node.insert(mut n: Node, i: u64, key: [u8]) {
+    let body = key.len() - 4
+    if n.n() == 0 {
+        // leave the payload out of the prefix
+        n.prefix = key[0..body].to_vec()
+    }
+    let c = std.bytes.common_prefix_len(n.prefix, key[0..body])
+    if c < n.prefix.len() { n.shrink_prefix(c) }
+    let k = key[n.prefix.len()..]
+    let at = n.start(i)
+    let old = n.data.len()
+    let more = k.len()
+    room(mut n.data, more)
+    n.data.resize_u8(old + more, 0)
+    n.data.copy_within(at + more, at, old - at)
+    n.data.copy_from_slice(at, k, 0, more)
+    room16(mut n.ends, 1)
+    n.ends.insert_copy(i, at.to_u16()) catch { NotFound {} => {} }
+    let by = more.to_u16()
+    let ends = n.ends.items.slice_mut(i, n.ends.len())
+    for e in mut ends { e += by }
+    assert n.data.len() <= 65535
+}
+fn Node.remove(mut n: Node, i: u64) {
+    let a = n.start(i)
+    let b = n.ends[i].to_u64()
+    let len = n.data.len()
+    n.data.copy_within(a, b, len - b)
+    n.data.truncate(len - (b - a))
+    let _ = n.ends.remove_copy(i) catch { NotFound {} => 0 }
+    let by = (b - a).to_u16()
+    let ends = n.ends.items.slice_mut(i, n.ends.len())
+    for e in mut ends { e -= by }
+    // what many deletes leave behind is of use to others
+    if n.data.cap() > 256 && n.data.len() < n.data.cap() / 4 * 3 {
+        let data = Vec.with_capacity<u8>(n.data.len() + n.data.len() / 8)
+        data.push_bytes(n.data)
+        n.data = move data
+        let ends = Vec.with_capacity<u16>(n.ends.len() + n.ends.len() / 8)
+        ends.append_copy(n.ends)
+        n.ends = move ends
+    }
+}
+/// Rebuilds from the full keys in keys[from..to] with the longest shared prefix.
+fn Node.fill(mut n: Node, keys: Vec<Vec<u8>>, from: u64, to: u64) {
+    let first = keys[from]
+    let last = keys[to - 1]
+    let p = std.bytes.common_prefix_len(first[0..first.len() - 4], last[0..last.len() - 4])
+    n.prefix = first[0..p].to_vec()
+    let len: u64 = 0
+    for j in from..to { len += keys[j].len() - p }
+    let data = Vec.with_capacity<u8>(len)
+    let ends = Vec.with_capacity<u16>(to - from)
+    for j in from..to {
+        data.push_bytes(keys[j][p..])
+        ends.push(data.len().to_u16())
+    }
+    n.data = move data
+    n.ends = move ends
+    assert n.data.len() <= 65535
+}
+fn Node.all(n: Node) -> Vec<Vec<u8>> {
+    let v = Vec.with_capacity<Vec<u8>>(n.n() + 1)
+    for i in 0..n.n() { v.push(n.full(i)) }
+    v
+}
+
+pub struct Tree {
+    nodes: Vec<Node>
+    free: Vec<u32> = []
+    root: u32 = 0
+    pub len: u64 = 0
+    pub bytes: u64 = 0
+    held: u64 = 0
+}
+
+/// A place in the tree, valid while the tree is unchanged.
+@derive(Copy, Eq)
+pub struct Pos { node: u32, i: u64 }
+
+@derive(Copy)
+struct Step { node: u32, i: u64 }
+
+pub fn Tree.new() -> Tree {
+    let nodes: Vec<Node> = []
+    nodes.push(Node { leaf: true, prev: NONE, next: NONE })
+    Tree { nodes }
+}
+fn Tree.alloc(mut t: Tree, move n: Node) -> u32 {
+    t.held += n.mem()
+    let i = t.free.pop() catch { NotFound {} => {
+        t.nodes.push(move n)
+        return (t.nodes.len() - 1).to_u32()
+    } }
+    t.nodes[i.to_u64()] = move n
+    i
+}
+/// Child entry to follow for key: the last whose separator is at or below it.
+fn descend(n: Node, key: [u8]) -> u64 {
+    let i = n.lower(key)
+    // equal separators belong to the right side
+    if i < n.n() {
+        let p = n.prefix.len()
+        let t = n.tail(i)
+        if key.len() >= p && std.bytes.eq(key[0..p], n.prefix) && std.bytes.eq(key[p..], t[0..t.len() - 4]) { return i }
+    }
+    if i == 0 { 0 } else { i - 1 }
+}
+/// The path of (node, child entry) from the root down to the leaf for key.
+fn Tree.path(t: Tree, key: [u8]) -> (Vec<Step>, u32) {
+    let up: Vec<Step> = []
+    let at = t.root
+    while true {
+        let n = t.nodes[at.to_u64()]
+        if n.leaf { break }
+        let i = descend(n, key)
+        up.push(Step { node: at, i })
+        at = n.child(i)
+    }
+    (up, at)
+}
+/// Changes in what a node holds are counted by the caller.
+fn Tree.recount(mut t: Tree, at: u32, was: u64) { t.held = t.held + t.nodes[at.to_u64()].mem() - was }
+
+/// Adds a key (which must be new).
+pub fn Tree.insert(mut t: Tree, new_key: [u8]) {
+    let (up, leaf) = t.path(new_key)
+    t.len += 1
+    t.bytes += new_key.len()
+    let at = leaf
+    let key = new_key.to_vec()
+    while true {
+        let ai = at.to_u64()
+        let leafy = t.nodes[ai].leaf
+        let klen = key.len()
+        let i = if leafy { t.nodes[ai].lower(key) } else { t.nodes[ai].lower(key[0..klen - 4]) }
+        // The first child also holds what lies below its separator. When that part splits off, give the child a
+        // separator below the new one.
+        let low: Vec<u8> = []
+        if !leafy && i == 0 {
+            low = concat(key[0..klen - 5], t.nodes[ai].tail(0)[t.nodes[ai].tail(0).len() - 4..])
+            i = 1
+        }
+        let n = t.nodes[ai]
+        let count = n.n()
+        let need = klen + 2
+        let fits = n.bytes() + need <= MAX_BYTES || count < 3
+        // a key that would undo a long shared prefix may overflow the node: split first
+        let c = std.bytes.common_prefix_len(n.prefix, key[0..klen - 4])
+        let blown = n.bytes() + need + low.len() + (n.prefix.len() - c) * count
+        let next = n.next
+        if (fits && blown <= 2 * MAX_BYTES) || (count < 3 && blown < 60_000) || count == 0 {
+            let was = t.nodes[ai].mem()
+            if low.len() > 0 {
+                t.nodes[ai].remove(0)
+                t.nodes[ai].insert(0, low)
+            }
+            t.nodes[ai].insert(i, key)
+            t.recount(at, was)
+            return
+        }
+        // Split. Keys arriving in order leave full nodes behind.
+        let append = i == count && next == NONE
+        let keys = t.nodes[ai].all()
+        let lowered = low.len() > 0
+        if lowered { keys[0] = move low }
+        keys.insert(i, move key) catch { NotFound {} => {} }
+        let total_keys = keys.len()
+        let cut = if append {
+            total_keys - 1
+        } else if blown > 2 * MAX_BYTES && (i == 0 || lowered) {
+            i + 1
+        } else if blown > 2 * MAX_BYTES && i + 1 == total_keys {
+            i
+        } else {
+            let total: u64 = 0
+            for k in keys { total += k.len() }
+            let acc: u64 = 0
+            let j: u64 = 0
+            while j < total_keys {
+                acc += keys[j].len()
+                if acc * 2 >= total { break }
+                j += 1
+            }
+            std.num.clamp(j, 1u64, total_keys - 1)
+        }
+        let was = t.nodes[ai].mem()
+        t.nodes[ai].fill(keys, 0, cut)
+        t.recount(at, was)
+        let right = Node { leaf: leafy, prev: at, next }
+        right.fill(keys, cut, total_keys)
+        let r = t.alloc(move right)
+        t.nodes[ai].next = r
+        if next != NONE { t.nodes[next.to_u64()].prev = r }
+        // Shortest separator: above the left's last key, at or below the right's first.
+        let b = keys[cut]
+        let upto = if leafy { std.num.min(std.bytes.common_prefix_len(keys[cut - 1], b) + 1, b.len()) } else { b.len() - 4 }
+        let sep = Vec.with_capacity<u8>(upto + 4)
+        sep.push_bytes(b[0..upto])
+        sep.push_u32_be(r)
+        if up.len() > 0 {
+            at = up[up.len() - 1].node
+            up.truncate(up.len() - 1)
+            key = move sep
+        } else {
+            let root = Node { leaf: false, prev: NONE, next: NONE }
+            let first = Vec.with_capacity<u8>(4) // empty separator: below everything
+            first.push_u32_be(at)
+            let two: Vec<Vec<u8>> = []
+            two.push(move first)
+            two.push(move sep)
+            root.fill(two, 0, 2)
+            t.root = t.alloc(move root)
+            return
+        }
+    }
+}
+fn Tree.unlink(mut t: Tree, id: u32) {
+    let p = t.nodes[id.to_u64()].prev
+    let x = t.nodes[id.to_u64()].next
+    if p != NONE { t.nodes[p.to_u64()].next = x }
+    if x != NONE { t.nodes[x.to_u64()].prev = p }
+    let was = t.nodes[id.to_u64()].mem()
+    t.nodes[id.to_u64()] = Node {}
+    t.recount(id, was)
+    t.free.push(id)
+}
+pub fn Tree.remove(mut t: Tree, key: [u8]) -> bool {
+    let (up, leaf) = t.path(key)
+    let i = t.nodes[leaf.to_u64()].lower(key)
+    {
+        let n = t.nodes[leaf.to_u64()]
+        let p = n.prefix.len()
+        if i >= n.n() || key.len() < p || !std.bytes.eq(key[0..p], n.prefix) || !std.bytes.eq(key[p..], n.tail(i)) { return false }
+    }
+    let was = t.nodes[leaf.to_u64()].mem()
+    t.nodes[leaf.to_u64()].remove(i)
+    t.recount(leaf, was)
+    t.len -= 1
+    t.bytes -= key.len()
+    let at = leaf
+    while up.len() > 0 {
+        let step = up[up.len() - 1]
+        up.truncate(up.len() - 1)
+        let p = step.node
+        let pi = step.i
+        if t.nodes[at.to_u64()].bytes() >= MIN_BYTES { return true }
+        if t.nodes[at.to_u64()].n() == 0 {
+            t.drop_child(p, pi)
+            t.unlink(at)
+        } else {
+            // merge with a neighbour under the same parent when both fit in one node
+            let li = if pi > 0 { pi - 1 } else { pi }
+            if li + 1 >= t.nodes[p.to_u64()].n() { return true }
+            let l = t.nodes[p.to_u64()].child(li)
+            let r = t.nodes[p.to_u64()].child(li + 1)
+            // an inner node's first separator may be empty: give it the one its parent holds
+            let sep = t.nodes[p.to_u64()].full(li + 1)
+            let keys = t.nodes[l.to_u64()].all()
+            let rk = t.nodes[r.to_u64()].all()
+            if !t.nodes[l.to_u64()].leaf {
+                let first = concat(sep[0..sep.len() - 4], rk[0][rk[0].len() - 4..])
+                rk[0] = move first
+            }
+            keys.append_move(move rk)
+            let a = keys[0]
+            let b = keys[keys.len() - 1]
+            let p0 = std.bytes.common_prefix_len(a[0..a.len() - 4], b[0..b.len() - 4])
+            let sum: u64 = 0
+            for k in keys { sum += k.len() - p0 + 2 }
+            if sum > MAX_BYTES * 3 / 4 { return true }
+            let was = t.nodes[l.to_u64()].mem()
+            t.nodes[l.to_u64()].fill(keys, 0, keys.len())
+            t.recount(l, was)
+            t.drop_child(p, li + 1)
+            t.unlink(r)
+        }
+        at = p
+    }
+    // the root: collapse a single-child inner node, reset an empty one
+    while !t.nodes[t.root.to_u64()].leaf {
+        let root = t.root
+        let n = t.nodes[root.to_u64()].n()
+        if n > 1 { break }
+        let was = t.nodes[root.to_u64()].mem()
+        if n == 0 {
+            t.nodes[root.to_u64()] = Node { leaf: true, prev: NONE, next: NONE }
+        } else {
+            t.root = t.nodes[root.to_u64()].child(0)
+            t.nodes[root.to_u64()] = Node {}
+            t.free.push(root)
+        }
+        t.recount(root, was)
+    }
+    true
+}
+/// Removes child entry i of node p, keeping the first separator below everything the node covers.
+fn Tree.drop_child(mut t: Tree, p: u32, i: u64) {
+    let pi = p.to_u64()
+    let was = t.nodes[pi].mem()
+    if i == 0 && t.nodes[pi].n() > 1 {
+        let keys = t.nodes[pi].all()
+        let first = concat(keys[0][0..keys[0].len() - 4], keys[1][keys[1].len() - 4..])
+        keys[0] = move first
+        let _ = keys.try_remove(1)
+        t.nodes[pi].fill(keys, 0, keys.len())
+    } else {
+        t.nodes[pi].remove(i)
+    }
+    t.recount(p, was)
+}
+
+fn Tree.leaf_for(t: Tree, key: [u8]) -> u32 {
+    let at = t.root
+    while true {
+        let n = t.nodes[at.to_u64()]
+        if n.leaf { break }
+        at = n.child(descend(n, key))
+    }
+    at
+}
+/// First entry at or above key.
+pub fn Tree.seek(t: Tree, key: [u8]) -> Pos {
+    let at = t.leaf_for(key)
+    t.settle(Pos { node: at, i: t.nodes[at.to_u64()].lower(key) })
+}
+/// Last entry below key.
+pub fn Tree.seek_back(t: Tree, key: [u8]) -> Pos {
+    let at = t.leaf_for(key)
+    t.prev(Pos { node: at, i: t.nodes[at.to_u64()].lower(key) })
+}
+@inline
+fn Tree.settle(t: Tree, from: Pos) -> Pos {
+    let p = from
+    while p.i >= t.nodes[p.node.to_u64()].n() {
+        let next = t.nodes[p.node.to_u64()].next
+        if next == NONE { return Pos { node: NONE, i: 0 } }
+        p = Pos { node: next, i: 0 }
+    }
+    p
+}
+@inline
+pub fn Tree.next(t: Tree, p: Pos) -> Pos { t.settle(Pos { node: p.node, i: p.i + 1 }) }
+pub fn Tree.prev(t: Tree, from: Pos) -> Pos {
+    let p = from
+    while p.i == 0 {
+        let prev = t.nodes[p.node.to_u64()].prev
+        if prev == NONE { return Pos { node: NONE, i: 0 } }
+        p = Pos { node: prev, i: t.nodes[prev.to_u64()].n() }
+    }
+    Pos { node: p.node, i: p.i - 1 }
+}
+/// Copies the key at p into out. False at the end.
+@inline
+pub fn Tree.read(t: Tree, p: Pos, mut out: Vec<u8>) -> bool {
+    if p.node == NONE { return false }
+    let n = t.nodes[p.node.to_u64()]
+    out.clear()
+    out.push_bytes(n.prefix)
+    out.push_bytes(n.tail(p.i))
+    true
+}
+/// The record id at the end of the key at p, which is not the end of the tree.
+@inline
+pub fn Tree.rid_at(t: Tree, p: Pos) -> u32 {
+    let n = t.nodes[p.node.to_u64()]
+    let tail = n.tail(p.i)
+    if tail.len() >= 4 { return be32(tail, tail.len() - 4) }
+    let k = n.full(p.i)
+    be32(k, k.len() - 4)
+}
+/// Entries from lo up to hi. Stops once there are `most`.
+pub fn Tree.count(t: Tree, lo: [u8], hi: [u8], most: u64) -> u64 {
+    if !(std.bytes.cmp(lo, hi) is .Less) { return 0 }
+    let a = t.seek(lo)
+    // most often both ends are in one leaf
+    if a.node != NONE {
+        let l = t.nodes[a.node.to_u64()]
+        let end = l.lower(hi)
+        if end < l.n() { return std.num.min(end.saturating_sub(a.i), most) }
+    }
+    let b = t.seek(hi)
+    let at = a.node
+    let from = a.i
+    let n: u64 = 0
+    while at != NONE && at != b.node && n < most {
+        n += t.nodes[at.to_u64()].n() - from
+        at = t.nodes[at.to_u64()].next
+        from = 0
+    }
+    if at != NONE && at == b.node { n += b.i - from }
+    std.num.min(n, most)
+}
+/// Memory held, roughly.
+pub fn Tree.mem(t: Tree) -> u64 { t.held + t.nodes.cap() * 88 }

@@ -1,0 +1,220 @@
+/// Snappy as in src/compress.rs: the same matches, so the same bytes. The Rust copies through raw pointers; this has no
+/// unsafe code, so every load and store below is checked unless the compiler proves it in range.
+namespace kb
+
+const SLACK: u64 = 32
+
+/// Marks where 5-byte strings were last seen. Positions keep growing from message to message, so old marks read as
+/// "never seen" and the table needs no clearing.
+pub struct Pack { seen: Vec<u32>, base: u32 = 1 }
+pub fn Pack.new() -> Pack { Pack { seen: Vec.filled<u32>(1 << 14, 0) } }
+
+@inline(always)
+@overflow(wrap)
+fn hash5(v: u64, shift: u64) -> u64 { ((v << 24) * 0x9E37_79B1_85EB_CA87) >> shift }
+
+/// How many bytes from a and b on are the same, with b < end.
+@inline(always)
+@overflow(wrap)
+fn same(d: [u8], a: u64, b: u64, end: u64) -> u64 {
+    let n: u64 = 0
+    while b + n + 8 <= end {
+        let x = std.bytes.load_u64_le(d, a + n) ^ std.bytes.load_u64_le(d, b + n)
+        if x != 0 { return n + x.trailing_zeros() / 8 }
+        n += 8
+    }
+    while b + n < end && d[a + n] == d[b + n] { n += 1 }
+    n
+}
+/// Appends d[at..at + n]. Copying a fixed 16 bytes is cheaper than a call for a few.
+@inline(always)
+@overflow(wrap)
+fn put(mut out: [u8], o: u64, d: [u8], at: u64, n: u64) -> u64 {
+    if n <= 16 && at + 16 <= d.len() && o + 16 <= out.len() {
+        std.simd.u8x16.store(std.simd.u8x16.load(d, at), mut out, o)
+    } else {
+        let _ = std.slice.copy_bytes(mut out[o..o + n], d[at..at + n])
+    }
+    o + n
+}
+@inline(always)
+@overflow(wrap)
+fn put_lit(mut out: [u8], start: u64, d: [u8], at: u64, n: u64) -> u64 {
+    if n == 0 { return start }
+    let o = start
+    let v = n - 1
+    if v < 60 {
+        out[o] = (v << 2).to_u8()
+        o += 1
+    } else {
+        let k: u64 = if v < 256 { 0 } else if v < 65536 { 1 } else if v < 16777216 { 2 } else { 3 }
+        out[o] = ((60 + k) << 2).to_u8()
+        for j in 0..k + 1 { out[o + 1 + j] = (v >> (8 * j)).to_u8() }
+        o += k + 2
+    }
+    put(mut out, o, d, at, n)
+}
+
+/// The most bytes that compressing n can give.
+pub fn most_packed(n: u64) -> u64 { 32 + n + n / 6 }
+
+/// Compresses d to the start of out, which has room for most_packed() bytes and SLACK. Says how many there are.
+@overflow(wrap)
+pub fn pack(mut s: Pack, d: [u8], mut out: [u8]) -> u64 {
+    let len = d.len()
+    let o: u64 = 0
+    let n = len
+    while n >= 128 {
+        out[o] = n.to_u8() | 128
+        o += 1
+        n >>= 7
+    }
+    out[o] = n.to_u8()
+    o += 1
+    let log = 63 - std.num.max(len, 1u64).leading_zeros()
+    let bits = std.num.clamp(log + 1, 8u64, 14u64)
+    if s.base.to_u64() + len > 0xFFFF_FFFF {
+        for x in mut s.seen { x = 0 }
+        s.base = 1
+    }
+    let base = s.base
+    s.base = base + len.to_u32()
+    let shift = 64 - bits
+    let seen = s.seen.items.slice_mut(0, 1u64 << bits)
+    let i: u64 = 0
+    let lit: u64 = 0
+    while i + 9 <= len {
+        let v = std.bytes.load_u64_le(d, i)
+        let h = hash5(v, shift)
+        let c = (seen[h] - base).to_u64()
+        seen[h] = base + i.to_u32()
+        if !(c < i && i - c <= 65535 && std.bytes.load_u32_le(d, c) == v.to_u32()) {
+            // look less closely the longer nothing is found
+            i += 1 + ((i - lit) >> 6)
+            continue
+        }
+        let ml: u64 = 4
+        while i > lit && c > 0 && d[i - 1] == d[c - 1] {
+            i -= 1
+            c -= 1
+            ml += 1
+        }
+        ml += same(d, c + ml, i + ml, len)
+        let off = i - c
+        o = put_lit(mut out, o, d, lit, i - lit)
+        let start = i
+        i += ml
+        lit = i
+        while ml > 0 {
+            if ml >= 4 && ml < 12 && off < 2048 {
+                out[o] = ((off >> 8 << 5) | ((ml - 4) << 2) | 1).to_u8()
+                out[o + 1] = off.to_u8()
+                o += 2
+                break
+            }
+            // leave at least 4 for the last piece, which may then take the short form
+            let k: u64 = if ml > 64 && ml < 68 { 60 } else { std.num.min(ml, 64u64) }
+            out[o] = (((k - 1) << 2) | 2).to_u8()
+            out[o + 1] = off.to_u8()
+            out[o + 2] = (off >> 8).to_u8()
+            o += 3
+            ml -= k
+        }
+        if i + 9 <= len {
+            seen[hash5(std.bytes.load_u64_le(d, start + 2), shift)] = base + (start + 2).to_u32()
+            seen[hash5(std.bytes.load_u64_le(d, i - 2), shift)] = base + (i - 2).to_u32()
+        }
+    }
+    put_lit(mut out, o, d, lit, len - lit)
+}
+
+/// Copies len bytes that start dist back. They may overlap what is being written; out has SLACK behind them.
+@inline(always)
+@overflow(wrap)
+fn copy_back(mut out: [u8], n: u64, dist: u64, len: u64) {
+    let k: u64 = 0
+    if dist >= 16 {
+        while k < len {
+            std.simd.u8x16.store(std.simd.u8x16.load(out, n + k - dist), mut out, n + k)
+            k += 16
+        }
+    } else if dist == 1 {
+        let b = std.simd.u8x16.splat(out[n - 1])
+        while k < len {
+            std.simd.u8x16.store(b, mut out, n + k)
+            k += 16
+        }
+    } else {
+        // repeat the pattern bytewise until whole words can be copied from a multiple of dist
+        let far = dist * ((7 + dist) / dist)
+        let head = std.num.min(len, far - dist)
+        while k < head {
+            out[n + k] = out[n + k - dist]
+            k += 1
+        }
+        while k < len {
+            std.bytes.store_u64_le_slice(mut out, n + k, std.bytes.load_u64_le(out, n + k - far))
+            k += 8
+        }
+    }
+}
+/// Expands d to the size bytes it stands for, at the start of out, which has SLACK more. False when it is not that.
+@overflow(wrap)
+pub fn unpack(d: [u8], size: u64, mut out: [u8]) -> bool {
+    if size > d.len() * 22 || out.len() < size + SLACK { return false }
+    let len = d.len()
+    let said: u64 = 0
+    let i: u64 = 0
+    while true {
+        if i >= len || i == 5 { return false }
+        let b = d[i]
+        said |= (b & 127).to_u64() << (7 * i)
+        i += 1
+        if b < 128 { break }
+    }
+    if said != size { return false }
+    let n: u64 = 0
+    while i < len {
+        let tag = d[i].to_u64()
+        let v: u64 = 0
+        if i + 5 <= len {
+            v = std.bytes.load_u32_le(d, i + 1).to_u64()
+        } else {
+            for j in 0..len - i - 1 { v |= d[i + 1 + j].to_u64() << (8 * j) }
+        }
+        i += 1
+        let kind = tag & 3
+        if kind == 0 {
+            let l = tag >> 2
+            if l >= 60 {
+                let k = l - 59
+                l = v & (0xFFFF_FFFFu64 >> (32 - 8 * k))
+                i += k
+            }
+            l += 1
+            if i > len || l > len - i || l > size - n { return false }
+            if l <= 16 && len - i >= 16 {
+                std.simd.u8x16.store(std.simd.u8x16.load(d, i), mut out, n)
+            } else {
+                let _ = std.slice.copy_bytes(mut out[n..n + l], d[i..i + l])
+            }
+            i += l
+            n += l
+            continue
+        }
+        let off: u64 = v
+        let l: u64 = 1 + (tag >> 2)
+        if kind == 1 {
+            off = ((tag >> 5) << 8) | (v & 255)
+            l = 4 + ((tag >> 2) & 7)
+            i += 1
+        } else if kind == 2 {
+            off = v & 0xFFFF
+            i += 2
+        } else { i += 4 }
+        if i > len || off == 0 || off > n || l > size - n { return false }
+        copy_back(mut out, n, off, l)
+        n += l
+    }
+    n == size
+}

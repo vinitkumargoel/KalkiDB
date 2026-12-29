@@ -1,0 +1,113 @@
+/// Finding a field in a BSON document: src/bson.rs get(), val_size() and own_size().
+namespace kb
+
+const DOUBLE: u8 = 0x01
+const STR: u8 = 0x02
+const DOC: u8 = 0x03
+const ARRAY: u8 = 0x04
+const BIN: u8 = 0x05
+const I32: u8 = 0x10
+const I64: u8 = 0x12
+
+/// Where a field's value is: its type, and v[at..at + len] of the document.
+@derive(Copy)
+pub struct El { pub t: u8, pub at: u64, pub len: u64 }
+
+@inline(always)
+fn rd32(d: [u8], at: u64) -> u64 { std.bytes.load_u32_le(d, at).to_u64() }
+
+/// Size of a value of type t at d[at..], or None when it does not fit.
+@inline(always)
+fn val_size(t: u8, d: [u8], at: u64) -> Option<u64> {
+    let left = d.len() - at
+    let n: u64 = match t {
+        0x01 | 0x09 | 0x11 | 0x12 => 8
+        0x10 => 4
+        0x07 => 12
+        0x08 => 1
+        0x02 if left >= 5 => {
+            let s = rd32(d, at)
+            if s < 1 || s > left - 4 || d[at + 4 + s - 1] != 0 { return .None }
+            4 + s
+        }
+        0x03 | 0x04 if left >= 5 && rd32(d, at) >= 5 => rd32(d, at)
+        _ => {
+            let .Some(n) = own_size(t, d, at) else { return .None }
+            n
+        }
+    }
+    if n <= left { .Some(n) } else { .None }
+}
+@inline(never)
+fn own_size(t: u8, d: [u8], at: u64) -> Option<u64> {
+    let left = d.len() - at
+    match t {
+        0x06 | 0x0A | 0xFF | 0x7F => .Some(0)
+        0x13 => .Some(16)
+        0x02 | 0x0D | 0x0E | 0x0C => {
+            if left < 5 { return .None }
+            let s = rd32(d, at)
+            if s < 1 || s > left - 4 || d[at + 4 + s - 1] != 0 { return .None }
+            .Some(4 + s + (if t == 0x0C { 12 } else { 0u64 }))
+        }
+        0x03 | 0x04 | 0x0F => {
+            if left < 5 || rd32(d, at) < 5 { return .None }
+            .Some(rd32(d, at))
+        }
+        0x05 => if left < 5 { .None } else { .Some(5 + rd32(d, at)) }
+        0x0B => {
+            let a = std.bytes.find_byte(d, at, d.len(), 0)
+            if a == d.len() { return .None }
+            let b = std.bytes.find_byte(d, a + 1, d.len(), 0)
+            if b == d.len() { return .None }
+            .Some(b + 1 - at)
+        }
+        _ => .None
+    }
+}
+
+/// The first field with this name. Most of the time of a scan goes by in here, so it looks at eight bytes of a name at once.
+pub fn get(doc: [u8], key: [u8]) -> Option<El> {
+    if doc.len() < 5 { return .None }
+    let size = rd32(doc, 0)
+    if size < 5 || size - 1 > doc.len() { return .None }
+    let d = doc[0..size - 1]
+    let klen = key.len()
+    // the name with the zero byte behind it, or its first eight bytes
+    let want: u64 = 0
+    let mask: u64 = std.u64.MAX
+    if klen >= 8 {
+        want = std.bytes.load_u64_le(key, 0)
+    } else {
+        for j in 0..klen { want |= key[j].to_u64() << (8 * j) }
+        mask = std.u64.MAX >> (56 - 8 * klen)
+    }
+    let i: u64 = 4
+    while i + 9 <= d.len() {
+        let w = std.bytes.load_u64_le(d, i + 1)
+        // byte by byte, so that the processor guesses the way through names of the usual lengths
+        let name: u64 = 0
+        while name < 8 && (w >> (8 * name)) & 0xFF != 0 { name += 1 }
+        if name == 8 {
+            let end = std.bytes.find_byte(d, i + 9, d.len(), 0)
+            if end == d.len() { return .None }
+            name = end - (i + 1)
+        }
+        if i + name + 2 > d.len() { return .None }
+        let at = i + name + 2
+        let .Some(n) = val_size(d[i], d, at) else { return .None }
+        if w & mask == want && name == klen && (name <= 8 || std.bytes.eq(d[i + 1..i + 1 + name], key)) {
+            return .Some(El { t: d[i], at, len: n })
+        }
+        i = at + n
+    }
+    // one of the last few
+    while i < d.len() {
+        let end = std.bytes.find_byte(d, i + 1, d.len(), 0)
+        if end == d.len() { return .None }
+        let .Some(n) = val_size(d[i], d, end + 1) else { return .None }
+        if std.bytes.eq(d[i + 1..end], key) { return .Some(El { t: d[i], at: end + 1, len: n }) }
+        i = end + 1 + n
+    }
+    .None
+}

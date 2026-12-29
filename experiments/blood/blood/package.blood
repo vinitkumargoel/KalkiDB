@@ -1,0 +1,6 @@
+Package {
+    name: "kb"
+    version: "0.1.0"
+    entry: "kb.main"
+    deps: [Dep { name: "snappy", source: .Blood }]
+}

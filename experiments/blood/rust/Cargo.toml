@@ -1,0 +1,17 @@
+[package]
+name = "kr"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[features]
+words = []
+
+[dependencies]
+libc = "0.2"
+
+# as in KalkiDB
+[profile.release]
+codegen-units = 1
+lto = "fat"

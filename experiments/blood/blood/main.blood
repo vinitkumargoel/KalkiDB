@@ -1,0 +1,308 @@
+/// The same measurements as rust/src/main.rs, in the same order and with the same data. Each line that is printed has a checksum
+/// of the answers, which must be equal in both.
+namespace kb
+
+@overflow(wrap)
+fn mix(x: u64) -> u64 {
+    let z = x * 0x9E37_79B9_7F4A_7C15 + 0x9E37_79B9_7F4A_7C15
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+@overflow(wrap)
+fn fold(h: u64, x: u64) -> u64 { (h ^ x) * 0x9E37_79B9_7F4A_7C15 + (h >> 29) }
+@overflow(wrap)
+fn fold_bytes(h0: u64, d: [u8]) -> u64 {
+    let h = fold(h0, d.len())
+    let i: u64 = 0
+    while i + 8 <= d.len() {
+        h = fold(h, std.bytes.load_u64_le(d, i))
+        i += 8
+    }
+    while i < d.len() {
+        h = fold(h, d[i].to_u64())
+        i += 1
+    }
+    h
+}
+/// Key number i: a number as the index stores it, or a text of 14 letters.
+fn key_of(text: bool, i: u64, x: u64, mut k: Vec<u8>) {
+    k.clear()
+    if text {
+        k.push_bytes(b"0user")
+        let n = x % 10_000_000_000
+        let digits: [u8; 10] = [0; 10]
+        for j in 0..10u64 {
+            digits[9 - j] = 48 + (n % 10).to_u8()
+            n /= 10
+        }
+        k.push_bytes(digits)
+        k.push_u16_le(0)
+    } else {
+        k.push(0x20)
+        k.push_u64_be(x)
+    }
+    k.push_u32_be(i.to_u32())
+}
+
+fn rss() -> u64 needs { std.sys.Fs } {
+    let s = std.sys.Fs.read_text("/proc/self/status") catch { _ => { return 0 } }
+    for line in s.lines() {
+        if line.starts_with("VmRSS:") {
+            let n: u64 = 0
+            for b in std.bytes.of_str(line) { if b >= 48 && b <= 57 { n = n * 10 + (b - 48).to_u64() } }
+            return n
+        }
+    }
+    0
+}
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") catch { _ => {} } }
+fn row(name: str, ops: u64, ns: u64, sum: u64) needs { std.sys.Stdio } { say("rate $name $ops $ns $sum") }
+fn spread(name: str, mut took: Vec<u32>) needs { std.sys.Stdio } {
+    took.sort()
+    let n = took.len()
+    say("spread $name ${took[n / 2]} ${took[n * 99 / 100]} ${took[n * 999 / 1000]} ${took[n - 1]}")
+}
+
+fn index(text: bool, n: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    let name = if text { "text" } else { "num" }
+    let t = Tree.new()
+    let k = Vec.with_capacity<u8>(64)
+    let out = Vec.with_capacity<u8>(64)
+    let took: Vec<u32> = Vec.filled<u32>(n / 2, 1)
+    let before = rss()
+    let at = std.perf.now_ns()
+    for i in 0..n / 2 {
+        key_of(text, i, mix(i), mut k)
+        t.insert(k)
+    }
+    row("insert.$name", n / 2, std.perf.now_ns() - at, t.len)
+    for i in n / 2..n {
+        key_of(text, i, mix(i), mut k)
+        let a = std.perf.now_ns()
+        t.insert(k)
+        took[i - n / 2] = (std.perf.now_ns() - a).to_u32()
+    }
+    spread("insert.$name", mut took)
+    say("mem $name ${t.mem()} ${rss() - before} ${t.bytes}")
+
+    let sum: u64 = 0
+    at = std.perf.now_ns()
+    for i in 0..n {
+        let j = mix(i + 77) % n
+        key_of(text, j, mix(j), mut k)
+        let p = t.seek(k)
+        sum = fold(sum, t.rid_at(p).to_u64())
+    }
+    row("seek.$name", n, std.perf.now_ns() - at, sum)
+    for i in 0..n / 2 {
+        let j = mix(i + 99) % n
+        key_of(text, j, mix(j), mut k)
+        let a = std.perf.now_ns()
+        let p = t.seek(k)
+        sum = fold(sum, t.rid_at(p).to_u64())
+        took[i] = (std.perf.now_ns() - a).to_u32()
+    }
+    spread("seek.$name", mut took)
+
+    sum = 0
+    at = std.perf.now_ns()
+    for i in 0..n / 50 {
+        key_of(text, 0, mix(i + 5_000_000_000), mut k)
+        let p = t.seek(k)
+        let left: u64 = 100
+        while left > 0 && t.read(p, mut out) {
+            sum = fold(sum, out[out.len() - 1].to_u64())
+            p = t.next(p)
+            left -= 1
+        }
+    }
+    row("range100.$name", n / 50, std.perf.now_ns() - at, sum)
+
+    sum = 0
+    at = std.perf.now_ns()
+    let p = t.seek([])
+    while t.read(p, mut out) {
+        sum = fold(sum, out[out.len() - 1].to_u64())
+        p = t.next(p)
+    }
+    row("scan.$name", n, std.perf.now_ns() - at, sum)
+    p = t.seek_back(b"\xFF\xFF")
+    while t.read(p, mut out) {
+        sum = fold_bytes(sum, out)
+        p = t.prev(p)
+    }
+    say("check back.$name $sum")
+
+    sum = 0
+    at = std.perf.now_ns()
+    for i in 0..n / 2 {
+        key_of(text, i * 2, mix(i * 2), mut k)
+        if t.remove(k) { sum += 1 }
+    }
+    row("remove.$name", n / 2, std.perf.now_ns() - at, sum)
+    sum = 0
+    p = t.seek([])
+    while t.read(p, mut out) {
+        sum = fold_bytes(sum, out)
+        p = t.next(p)
+    }
+    say("check left.$name $sum ${t.len} ${t.mem()}")
+
+    // in order, as the ids that clients make
+    let u = Tree.new()
+    at = std.perf.now_ns()
+    for i in 0..n {
+        key_of(text, i, i * 3, mut k)
+        u.insert(k)
+    }
+    row("append.$name", n, std.perf.now_ns() - at, u.mem())
+}
+
+fn fields(d: [u8], rounds: u64) needs { std.sys.Stdio } {
+    let at: Vec<u64> = []
+    let i: u64 = 0
+    while i < d.len() {
+        at.push(i)
+        i += std.bytes.load_u32_le(d, i).to_u64()
+    }
+    let n = at.len()
+    let names: [str; 4] = ["_id", "city", "score", "nothing"]
+    for name in names {
+        let key = std.bytes.of_str(name)
+        let sum: u64 = 0
+        let a = std.perf.now_ns()
+        for _ in 0..rounds {
+            for from in at {
+                let doc = d[from..from + std.bytes.load_u32_le(d, from).to_u64()]
+                if get(doc, key) is .Some(e) { sum = fold(sum, e.len + doc[e.at].to_u64()) }
+            }
+        }
+        row("field.$name", n * rounds, std.perf.now_ns() - a, sum)
+    }
+}
+
+fn squeeze(name: str, d: [u8], rounds: u64) needs { std.sys.Stdio } {
+    let BLOCK: u64 = 32768
+    let s = Pack.new()
+    let out: Vec<u8> = Vec.filled<u8>(most_packed(BLOCK) + 64, 0)
+    let back: Vec<u8> = Vec.filled<u8>(BLOCK + SLACK, 0)
+    let theirs = snappy.CompressScratch.new()
+    let packed: Vec<Vec<u8>> = []
+    let sum: u64 = 0
+    let bytes: u64 = 0
+    let blocks = d.len() / BLOCK
+    for b in 0..blocks {
+        let len = pack(mut s, d[b * BLOCK..(b + 1) * BLOCK], mut out)
+        packed.push(out[0..len].to_vec())
+        sum = fold_bytes(sum, out[0..len])
+        bytes += len
+    }
+    say("check pack.$name $sum $bytes")
+    let total: u64 = 0
+    let a = std.perf.now_ns()
+    for _ in 0..rounds {
+        for b in 0..blocks { total += pack(mut s, d[b * BLOCK..(b + 1) * BLOCK], mut out) }
+    }
+    row("pack.$name", blocks * BLOCK * rounds, std.perf.now_ns() - a, total)
+    let good: u64 = 0
+    a = std.perf.now_ns()
+    for _ in 0..rounds {
+        for p in packed { if unpack(p, BLOCK, mut back) { good += 1 + back[7].to_u64() } }
+    }
+    row("unpack.$name", blocks * BLOCK * rounds, std.perf.now_ns() - a, good)
+    for b in 0..blocks {
+        assert unpack(packed[b], BLOCK, mut back)
+        assert std.bytes.eq(back[0..BLOCK], d[b * BLOCK..(b + 1) * BLOCK])
+    }
+    // Blood's own package for the same format, which its authors have tuned
+    total = 0
+    a = std.perf.now_ns()
+    for _ in 0..rounds {
+        for b in 0..blocks {
+            total += snappy.compress_slice(d[b * BLOCK..(b + 1) * BLOCK], mut out, mut theirs) catch { _ => 0 }
+        }
+    }
+    say("extra pack-package.$name ${blocks * BLOCK * rounds} ${std.perf.now_ns() - a} ${total / rounds}")
+    total = 0
+    a = std.perf.now_ns()
+    for _ in 0..rounds {
+        for p in packed { total += snappy.decompress_slice(p, mut back[0..BLOCK]) catch { _ => 0 } }
+    }
+    assert total == blocks * BLOCK * rounds
+    say("extra unpack-package.$name $total ${std.perf.now_ns() - a} 0")
+}
+
+/// Random work with the kinds of keys that src/btree.rs is tested with: short, long, with long prefixes that differ early.
+@overflow(wrap)
+fn fuzz(steps: u64) needs { std.sys.Stdio } {
+    for mode in 0..5u64 {
+        let t = Tree.new()
+        let k: Vec<u8> = []
+        let out: Vec<u8> = []
+        let r = 9 + mode
+        let sum: u64 = 0
+        for step in 0..steps {
+            r = r * 6364136223846793005 + 1442695040888963407
+            let x = (r >> 33) & 0xFFFF_FFFF
+            k.clear()
+            if mode == 0 { k.push_bytes(std.bytes.of_str("user${10_000_000 + x % 5000}")) }
+            else if mode == 1 { k.push_u32_be(x.to_u32()) }
+            else if mode == 2 { for _ in 0..x % 700 { k.push('a') } }
+            else if mode == 3 {
+                for _ in 0..(x % 3) * 40 { k.push('p') }
+                k.push_bytes(std.bytes.of_str("${x % 900}"))
+            } else {
+                k.push((x % 9).to_u8() + 1)
+                for _ in 0..1000u64 { k.push('x') }
+                k.push_u32_be((x / 9 % 3000).to_u32())
+            }
+            k.push_u16_le(0)
+            k.push_u32_be((x % 7).to_u32())
+            let there = t.read(t.seek(k), mut out) && std.bytes.eq(out, k)
+            sum = fold(sum, if there { 1 } else { 0 })
+            // grow, then shrink to nothing
+            let grow: u64 = if step < steps / 2 { 7 } else { 2 }
+            if (r >> 20) % 10 < grow {
+                if !there { t.insert(k) }
+            } else {
+                assert t.remove(k) == there
+                if step > steps / 2 && t.read(t.seek(k), mut out) {
+                    k.clear()
+                    k.push_bytes(out)
+                    assert t.remove(k)
+                }
+            }
+            if t.read(t.seek_back(k), mut out) { sum = fold_bytes(sum, out) }
+            sum = fold(sum, t.count(b"\x01", k, 1000))
+            if step % 1000 == 0 {
+                let p = t.seek([])
+                while t.read(p, mut out) {
+                    sum = fold_bytes(sum, out)
+                    p = t.next(p)
+                }
+            }
+        }
+        say("check fuzz$mode $sum ${t.len} ${t.bytes}")
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        match args[0] {
+            "index" => index(args[1] == "text", std.num.parse_u64(args[2])?)
+            "fuzz" => fuzz(std.num.parse_u64(args[1])?)
+            "fields" => {
+                let d = std.sys.Fs.read(args[1])?
+                fields(d, std.num.parse_u64(args[2])?)
+            }
+            "squeeze" => {
+                let d = std.sys.Fs.read(args[1])?
+                squeeze(args[2], d, std.num.parse_u64(args[3])?)
+            }
+            "serve" => serve(std.num.parse_u64(args[1])?.to_u16())?
+            _ => say("what?")
+        }
+    }
+}
