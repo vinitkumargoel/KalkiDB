@@ -393,6 +393,7 @@ impl Log {
             // the window starts at the chunk the next record goes to, with what the file has of it
             let from = pos / CHUNK * CHUNK;
             let (have, old) = (log.bytes(slot, from, pos).to_vec(), log.format(slot) < FORMAT);
+            let patched = rd32(log.bytes(slot, 26, 30)) & PATCHED != 0;
             if from < SEG {
                 log.lay(slot, from, SEG.min(from + CHUNK))?; // else it is full, and there is nothing to lay
             }
@@ -400,6 +401,8 @@ impl Log {
             unsafe { std::ptr::copy_nonoverlapping(have.as_ptr(), log.addr(slot as u64 * SEG + from), have.len()) };
             let t = log.tail.get_mut().unwrap();
             (t.window, t.pushed, t.old) = (SEG.min(from + CHUNK), pos, old);
+            t.patched = patched;
+            log.segs.iter().enumerate().filter(|(i, s)| *i != slot && s.seq.load(Relaxed) != 0).for_each(|(_, s)| s.shown.store(true, Relaxed));
         }
         Ok(log)
     }

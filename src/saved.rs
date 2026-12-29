@@ -305,7 +305,7 @@ impl Found {
         let mut changed = vec![];
         for (p, rid) in d.ids.all().enumerate() {
             match d.ids.off(rid) {
-                Some(off) if known.has(off) => {
+                Some(off) if known.has(off) && d.patched.get(&rid).is_none_or(|p| known.has(*p)) => {
                     good.bits[p / 64] |= 1 << (p % 64);
                     good.n += 1;
                 }

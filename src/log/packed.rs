@@ -119,6 +119,8 @@ pub(super) struct Packs {
     room: OnceLock<File>,
     /// Blocks that are unpacked, in the order in which the hand comes by. Whoever changes what a slot is holds this.
     hand: Mutex<VecDeque<u32>>,
+    /// What is new in documents since the segments were written.
+    patches: Arc<super::Patches>,
     held: AtomicUsize,
     most: usize,
     /// Stretches of unpacked blocks next to each other, about, and how many there may be: each takes up to two mappings.
@@ -193,7 +195,7 @@ fn mappings() -> usize {
 }
 
 impl Packs {
-    pub(super) fn new(base: usize) -> Arc<Packs> {
+    pub(super) fn new(base: usize, patches: Arc<super::Patches>) -> Arc<Packs> {
         let most = ((crate::work::machine() / 2 / BLOCK) as usize).max(16);
         let zeros = |n: usize| -> Box<[AtomicU8]> {
             // SAFETY: zero is a valid value, and memory that nobody touches costs nothing.
@@ -206,6 +208,7 @@ impl Packs {
             files: (0..SLOTS).map(|_| RwLock::new(None)).collect(),
             room: OnceLock::new(),
             hand: Mutex::default(),
+            patches,
             held: AtomicUsize::new(0),
             // the tests' data would all fit, and nothing would ever go
             most: if cfg!(feature = "tiny-segments") { 12 } else { most },
@@ -297,6 +300,7 @@ impl Packs {
                 out.clear();
                 out.resize(BLOCK as usize, 0);
             }
+            self.patches.over(b / BLOCKS, b as u64 % BLOCKS as u64 * BLOCK, out);
             self.show(b, out)
         });
         if let Err(e) = r {
@@ -349,6 +353,44 @@ impl Packs {
             std::thread::sleep(Duration::from_millis(1));
         }
         open()
+    }
+    /// New bytes for places in a slot, which over() in patch.rs gives already: puts them into the blocks that are unpacked.
+    pub(super) fn again<'a>(&self, slot: usize, new: impl Iterator<Item = (u64, &'a [u8])>) {
+        for (at, all) in new {
+            let (mut at, mut rest) = (slot as u64 * SEG + at, all);
+            while !rest.is_empty() {
+                let (b, n) = ((at / BLOCK) as usize, rest.len().min((BLOCK - at % BLOCK) as usize));
+                let (part, more) = rest.split_at(n);
+                let mut tries = 0;
+                loop {
+                    let s = self.states[b].load(Acquire);
+                    if s == AWAY {
+                        break;
+                    }
+                    if s != BUSY && self.states[b].compare_exchange(s, BUSY, AcqRel, Relaxed).is_ok() {
+                        let r = self.room.get().unwrap().write_all_at(part, at);
+                        self.states[b].store(READY, Release);
+                        if let Err(e) = r {
+                            self.lost(b, e);
+                        }
+                        break;
+                    }
+                    Self::wait(&mut tries);
+                }
+                (at, rest) = (at + n as u64, more);
+            }
+        }
+    }
+    /// A part of a slot as it was packed, without any changes since. None: it can't be read.
+    pub(super) fn as_packed(&self, slot: usize, from: u64, n: usize) -> Option<Vec<u8>> {
+        let (pack, sum) = self.files[slot].read().unwrap().clone()?;
+        let (mut all, mut b) = (vec![], vec![]);
+        let first = from / BLOCK;
+        for i in first..(from + n as u64).div_ceil(BLOCK) {
+            pack.read(i as usize, sum, &mut b).ok()?;
+            all.extend_from_slice(&b);
+        }
+        all.get((from - first * BLOCK) as usize..)?.get(..n).map(<[u8]>::to_vec)
     }
     /// A block that was there when the server started can't be read.
     #[cold]

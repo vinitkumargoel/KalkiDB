@@ -87,7 +87,7 @@ impl Narrow {
         let mut from = 0;
         self.ends.iter().all(|(to, all)| {
             let part = &self.list[std::mem::replace(&mut from, *to)..*to];
-            *all || part.iter().filter(|(rid, off)| d.ids.off(*rid) == Some(*off)).take(top).count() == top
+            *all || part.iter().filter(|(rid, off)| d.version(*rid) == Some(*off)).take(top).count() == top
         })
     }
 }

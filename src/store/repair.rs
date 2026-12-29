@@ -185,9 +185,16 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
     let mut seen: HashMap<u32, Ids> = HashMap::new();
     let mut holes: Vec<Hole> = vec![];
     let mut undone = 0;
+    let mut patches: HashMap<(u32, u32), u64> = HashMap::new();
     let old = Salvage::read(from.to_str().unwrap_or_default(), |_, f| match f {
         Found::Good(off, r) => {
             let at = match r.kind {
+                PATCH => {
+                    if seen.get(&r.coll).is_some_and(|i| i.off(r.rid).is_some()) {
+                        patches.insert((r.coll, r.rid), off);
+                    }
+                    return;
+                }
                 // what an older version's cleaner copied has a good checksum, whatever had become of it
                 PUT | NOTE if validate(r.data).is_err() => return holes.push(Hole::new(&Bad { off, size: r.size, rec: Some(r), late: false })),
                 PUT => Some(off),
@@ -200,6 +207,7 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
                     return;
                 }
             };
+            patches.remove(&(r.coll, r.rid));
             seen.entry(r.coll).or_default().recover(r.rid, at);
         }
         Found::Undone(_) => undone += 1,
@@ -316,7 +324,11 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
     let ready: HashMap<u32, (u32, Reading<Data>)> = colls.iter().map(|(id, (c, _))| (*id, (c.id, c.read()))).collect();
     old.again(|off, r| {
         let Some((id, _)) = ready.get(&r.coll).filter(|(_, d)| r.kind == PUT && d.ids.off(r.rid) == Some(off)) else { return Ok(()) };
-        log.put(PUT, *id, r.rid, r.data)?;
+        let whole = patches.get(&(r.coll, r.rid)).map(|&p| old.log.patched(off, p));
+        if let Some(None) = whole {
+            lost.push(format!("{:05}.seg, byte {}: the last small changes to a document could not be read. It was saved without them", off / crate::log::SEG, off % crate::log::SEG));
+        }
+        log.put(PUT, *id, r.rid, whole.flatten().as_deref().unwrap_or(r.data))?;
         docs += 1;
         let w = log.written();
         if w - synced > crate::log::SEG {

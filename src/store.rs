@@ -15,7 +15,7 @@ use crate::ids::Ids;
 use crate::index::*;
 use crate::spec::Kind;
 use crate::lock::{Lock, Reading, Writing};
-use crate::log::{DEL, LOCAL, Log, NOTE, PUT, Place, RESTORE, rec_size};
+use crate::log::{DEL, Edit, LOCAL, Log, NOTE, PATCH, PUT, Place, RESTORE, rec_size};
 use crate::mvcc::{Extra, HISTORY_READ, WAIT, id_key_of, kept_before, only_id, unique_key};
 use crate::oplog;
 use crate::rebuild;
@@ -152,6 +152,8 @@ pub const WRITES: [usize; 5] = [2, 3, 4, 6, 9];
 #[derive(Default)]
 pub struct Data {
     pub ids: Ids,
+    /// Records with small changes since they were last written whole, and where the log has these. See log/patch.rs.
+    pub patched: HashMap<u32, u64>,
     pub idx: Vec<Index>,
     /// Size of all documents.
     pub bytes: u64,
@@ -701,6 +703,7 @@ impl Db {
         let base = stored.ts;
         // with the size of the documents
         let mut seen: HashMap<u32, (Ids, u64, Sizes)> = HashMap::new();
+        let mut patches: HashMap<u32, HashMap<u32, u64>> = HashMap::new();
         let mut room = SizePages::default();
         let mut lost = Lost::new(dir);
         let sessions = crate::txn::Sessions::default();
@@ -712,6 +715,23 @@ impl Db {
         let mut history = History { from: kept.iter().map(|k| k.1).min().unwrap_or(u64::MAX), ..Default::default() };
         let mut replay = |seen: &mut HashMap<u32, (Ids, u64, Sizes)>, log: &Log, off: u64, r: &crate::log::Rec| {
             let (ids, bytes, sizes) = seen.entry(r.coll).or_default();
+            if r.kind == PATCH {
+                // (its document may be cleaned away already, when a newer version follows)
+                if ids.off(r.rid).is_some() {
+                    log.info(off).live.fetch_add(r.size as u32, Relaxed);
+                    if let Some(old) = patches.entry(r.coll).or_default().insert(r.rid, off) {
+                        log.dead(old);
+                    }
+                    ids.recover(r.rid, ids.off(r.rid)); // it has changed
+                }
+                return;
+            }
+            if !patches.is_empty()
+                && matches!(r.kind, PUT | DEL)
+                && let Some(old) = patches.get_mut(&r.coll).and_then(|p| p.remove(&r.rid))
+            {
+                log.dead(old);
+            }
             let at = match r.kind {
                 PUT => {
                     *bytes += r.data.len() as u64;
@@ -780,6 +800,12 @@ impl Db {
             let (id, ns, c) = (c.id, c.ns.clone(), Arc::new(c));
             let mut d = c.write();
             (d.ids, d.bytes, _) = seen.remove(&id).unwrap_or_default();
+            d.patched = patches.remove(&id).unwrap_or_default();
+            for (rid, p) in &d.patched {
+                if !log.patch_again(d.ids.off(*rid).unwrap(), *p)? {
+                    return Err(io::Error::other(format!("a change to a document of {ns} does not fit the document. {RESTORE}")));
+                }
+            }
             drop(d);
             defs.push((c.clone(), v));
             cat.colls.insert(ns, c);
@@ -795,6 +821,7 @@ impl Db {
                 }
             }
         }
+        patches.values().flat_map(|p| p.values()).for_each(|&p| log.dead(p));
         drop(room);
         // Snapshots from before collections were dropped or renamed would need those. From before a cut they are gone with it.
         history.from = history.from.max(gone);
@@ -1440,6 +1467,10 @@ impl Data {
             i.uses.fetch_add(1, Relaxed);
         }
         full
+    }
+    /// Where the newest version of a record was written. Another version is at another place.
+    pub fn version(&self, rid: u32) -> Option<u64> {
+        if self.patched.is_empty() { self.ids.off(rid) } else { self.patched.get(&rid).copied().or_else(|| self.ids.off(rid)) }
     }
     pub fn doc<'a>(&self, log: &'a Log, rid: u32) -> Option<&'a [u8]> {
         self.ids.off(rid).map(|o| log.rec(o).data)
