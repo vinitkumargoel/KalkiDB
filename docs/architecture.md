@@ -47,13 +47,25 @@ In this order:
 - **What a caller has to give comes as a value or a trait:** columns ask their `Caller` for time and memory, transactions keep what others hang on to them in
   `keeps`, and options take the function that checks the stages of a view.
 
+| What | Where |
+| --- | --- |
+| The database: opening it, its catalog, making and changing collections, and winning space back | `store.rs`: `open`, `catalog`, `change`, `clean`, and `repair` for one that is damaged |
+| One collection and its documents | `store/coll.rs` has the locks, `store/data.rs` is how the documents are read, `store/write.rs` how they are changed |
+| Building and changing indexes | `store/build.rs`, `store/indexes.rs` |
+| The log on its way out, from a command to the disk | `log/append.rs`, `log/flush.rs`, `log/pack.rs` for a segment that is full |
+| The log on its way in, when a server starts | `log/known.rs` if it was stopped in good order, else `log/recover.rs`; `log/salvage.rs` reads what is damaged |
+| Reading a record at its place | `log/map.rs`, `log/memory.rs` for what is not in memory, `log/packed.rs` and `log/signal.rs` for segments that are compressed |
+| Where a document is, and what an index holds | `ids.rs`; `index.rs` with `spec.rs` for the kinds and `btree.rs` for the keys |
+| What is made of the documents to spare work later | `cols.rs` for columns, `saved.rs` for indexes on disk |
+| Older versions, sessions and transactions | `mvcc.rs`, `txn.rs`; `oplog.rs` for what other members are told |
+
 ## How a query is read
 
 `engine/plan` decides how to reach the documents, and `engine/exec` reads them.
 
 | Step | Where |
 | --- | --- |
-| What the filter says of each field | `plan/conditions.rs`, `plan/bounds.rs` |
+| What the filter says of each field | `plan/conditions.rs`, and `storage/index/bounds.rs` for the ranges of keys |
 | The ways in which one index can serve, with the ranges of its keys to read | `plan/candidate.rs`; `plan/wild.rs`, `plan/geo.rs` and `plan/hop.rs` for the special ones |
 | Which of them costs least | `plan/choose.rs` goes through the steps; `plan/size.rs` counts keys, `plan/compare.rs` compares, `plan/either.rs` tries an `$or` by its branches |
 | An open query, which holds no lock between batches | `exec/cursor.rs`; what a sort has left to it is its `Order` |
