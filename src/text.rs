@@ -291,6 +291,9 @@ impl<'a, F: FnMut(Field<'a>) -> Res<bool>> Walk<'_, F> {
             if base > 0 {
                 self.path.push('.');
             }
+            if base == 0 && !self.spec.wildcard && e.key.is_ascii() && !self.spec.weights.iter().any(|w| w.0.as_bytes().starts_with(e.key)) {
+                continue; // nothing in it can be wanted
+            }
             self.path.push_str(&String::from_utf8_lossy(e.key));
             let go = self.value(&e, lang, false);
             self.path.truncate(base);
@@ -590,8 +593,9 @@ struct Tally {
     freq: f64,
     next: f64,
 }
-/// Bytes of words and terms a Reader remembers from one document to the next.
+/// Bytes of words and terms a Reader remembers from one document to the next, and one that reads a whole collection.
 const REMEMBER: usize = 1 << 16;
+const REMEMBER_MORE: usize = 1 << 21;
 /// Reads documents for a text index. One for many documents is several times as fast as one for each, as it remembers
 /// the terms of the words it has seen; it may grow to some 300 KB.
 pub struct Reader {
@@ -605,20 +609,25 @@ pub struct Reader {
     here: Vec<u32>,
     all: Vec<u32>,
     low: String,
+    most: usize,
 }
 impl Reader {
     pub fn new(spec: &Spec) -> Reader {
         let maker = Maker::new(spec.version, spec.language, false, false);
-        Reader { maker, words: Names::default(), term_of: vec![], terms: Names::default(), tally: vec![], here: vec![], all: vec![], low: String::new() }
+        Reader { maker, words: Names::default(), term_of: vec![], terms: Names::default(), tally: vec![], here: vec![], all: vec![], low: String::new(), most: REMEMBER }
+    }
+    /// The same for a whole collection.
+    pub fn large(spec: &Spec) -> Reader {
+        Reader { most: REMEMBER_MORE, ..Reader::new(spec) }
     }
     /// Calls f with each term of a document and its score, each term once. The spec is the one of `new`. A document in a
     /// language nobody knows is an error.
     pub fn each(&mut self, spec: &Spec, doc: &[u8], mut f: impl FnMut(&str, f64)) -> Res<()> {
-        if self.words.text.len() + self.terms.text.len() > REMEMBER {
-            *self = Reader::new(spec);
+        if self.words.text.len() + self.terms.text.len() > self.most {
+            *self = Reader { most: self.most, ..Reader::new(spec) };
         }
         if let Err(e) = walk(spec, doc, |x| self.add(&x).map(|_| true)) {
-            *self = Reader::new(spec);
+            *self = Reader { most: self.most, ..Reader::new(spec) };
             return Err(e);
         }
         for t in self.all.drain(..) {

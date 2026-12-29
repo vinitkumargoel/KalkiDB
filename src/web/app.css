@@ -39,7 +39,7 @@ main{padding:28px 32px 48px;max-width:1320px;width:100%;display:grid;grid-templa
 .head p{color:var(--muted);margin-top:4px}
 section{display:grid;gap:12px;align-content:start}
 .row{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center}
-.ok,.warn,.info,.bad{display:inline-flex;gap:6px;align-items:center;font-weight:500;vertical-align:bottom;white-space:nowrap}dd>.warn{white-space:normal}.ok{color:var(--ok)}.warn{color:var(--warn)}.info{color:var(--info)}.bad{color:var(--error)}
+.ok,.warn,.info,.bad{display:inline-flex;gap:6px;align-items:center;font-weight:500;vertical-align:bottom;white-space:nowrap}.ok{color:var(--ok)}.warn{color:var(--warn)}.info{color:var(--info)}.bad{color:var(--error)}
 svg.i{width:15px;height:15px;flex:none;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
 .say{color:var(--ink);font-weight:400;white-space:normal;display:flex;gap:10px;align-items:start;padding:12px 14px;border-radius:4px;background:color-mix(in srgb,var(--warn) 10%,var(--page))}.say svg{margin-top:3px;color:var(--warn)}
 .say.info{background:var(--panel)}.say.bad{background:color-mix(in srgb,var(--error) 10%,var(--page))}.say.bad svg{color:var(--error)}
@@ -75,7 +75,7 @@ td .bar{display:block;width:0;height:6px;background:var(--ink);border-radius:0 3
 .tabs button:hover{background:none;color:var(--ink)}.tabs button[aria-selected=true]{color:var(--ink);border-color:var(--accent)}.tabs :focus-visible{outline-offset:-2px}
 .find{display:grid;grid-template-columns:minmax(0,1fr) 200px auto;gap:12px;align-items:end}
 .fields{display:grid;gap:14px}
-dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:8px 24px;margin:0}dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:8px 24px;margin:0}dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}dd>[class]{white-space:normal}dd svg{flex:none}
 pre{margin:0;background:var(--panel);border-radius:4px;padding:12px 14px;overflow-x:auto;line-height:1.6}
 .search{width:220px}.nowrap{white-space:nowrap}form .help{font-weight:400}label>.help{display:block;margin-top:4px}
 .copy{display:flex;gap:8px;align-items:center;background:var(--panel);border-radius:4px;padding:6px 6px 6px 14px}.copy code{flex:1;overflow-x:auto;white-space:pre}

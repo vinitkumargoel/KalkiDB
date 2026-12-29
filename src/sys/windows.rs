@@ -29,6 +29,10 @@ use windows_sys::Win32::System::Threading::*;
 pub type Sock = usize;
 /// The log writes into the maps of its files. See log.rs.
 pub const DIRECT: bool = true;
+/// Can data files be compressed?
+pub const COMPRESSES: bool = false;
+/// Is a block of a file written where it was before?
+pub const IN_PLACE: bool = true;
 /// Files grow in steps of this size, because maps begin at multiples of it only.
 pub const GRAIN: u64 = 64 << 10;
 /// The length to give a file that has so many bytes, with zeros at the end: one that maps well.
@@ -169,6 +173,21 @@ fn can<T>(r: io::Result<T>) -> io::Result<Option<T>> {
         r => r.map(Some),
     }
 }
+const GONE: &str = "removed-";
+/// Takes a file away. Its name is free at once, also when somebody else has the file open or mapped, such as a server on a backup that
+/// shares it. The old name could stay until they are done then, and a new file there would be written over what they read. So the file gets another
+/// name first.
+pub fn remove(p: &Path) -> io::Result<()> {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let aside = p.with_file_name(format!("{GONE}{}-{}", std::process::id(), N.fetch_add(1, Relaxed)));
+    std::fs::rename(p, &aside)?;
+    std::fs::remove_file(&aside).inspect_err(|_| _ = std::fs::rename(&aside, p))
+}
+/// What a crash in [remove] has left.
+pub fn remove_rest(dir: &Path) {
+    let Ok(all) = std::fs::read_dir(dir) else { return };
+    all.flatten().filter(|f| f.file_name().to_string_lossy().starts_with(GONE)).for_each(|f| _ = std::fs::remove_file(f.path()));
+}
 /// Gives a file, which has been flushed, the name of another one in its place. When this returns, the new name is on disk, too.
 pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::rename(from, to)?;
@@ -216,6 +235,8 @@ pub fn nameless(dir: &Path) -> io::Result<File> {
     File::options().read(true).write(true).create(true).truncate(true).custom_flags(fs::FILE_FLAG_DELETE_ON_CLOSE).attributes(fs::FILE_ATTRIBUTE_TEMPORARY).open(path)
 }
 pub fn drop_cache(_: &File, _: u64, _: u64) {}
+pub fn read_soon(_: &File, _: u64, _: u64) {}
+pub fn begin_writing(_: &File, _: u64, _: u64) {}
 pub fn on_btrfs(_: &Path) -> bool {
     false
 }
@@ -568,6 +589,10 @@ pub fn cores() -> i64 {
     // SAFETY: a plain query.
     unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) as i64 }
 }
+/// How often this thread had to make room for another: the system doesn't tell.
+pub fn pushed() -> i64 {
+    0
+}
 pub fn quiet<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
@@ -611,12 +636,59 @@ pub fn host_name() -> String {
 pub fn program() -> PathBuf {
     std::env::current_exe().unwrap_or("kalkidb.exe".into())
 }
-/// Runs this program again with the same arguments, in the place of this process as far as that can be: another one takes over, and
-/// this one hands on how it ends.
-pub fn again(program: PathBuf, _: std::ffi::OsString, args: std::env::ArgsOs) -> io::Error {
-    match std::process::Command::new(program).args(args).status() {
-        Ok(s) => std::process::exit(s.code().unwrap_or(1)),
-        Err(e) => e,
+/// What a server says with its exit code when it wants to be started over.
+const OVER: i32 = 0x4B44_4F56;
+const KEPT: &str = "KALKIDB_KEPT";
+/// Starts this program over with the same arguments: ends this process, and [keep] starts the next one.
+pub fn again(_: PathBuf, _: std::ffi::OsString, _: std::env::ArgsOs) -> io::Error {
+    if std::env::var_os(KEPT).is_none() {
+        return io::Error::other("nothing is there to start it again");
+    }
+    std::process::exit(OVER)
+}
+/// No process can take the place of another one here. A new one beside the old would find the directory, the port and the data files taken, and if
+/// the old one just ended, whoever started it would take that for the end of the server. So a server that may have to start over
+/// runs in a second process, and the first one does nothing but wait for it and hand on how it ends. If the first one is killed, the second goes too.
+/// Returns in the second.
+pub fn keep() {
+    use windows_sys::Win32::System::{Console::*, JobObjects::*};
+    unsafe extern "system" fn met(what: u32) -> i32 {
+        if what != CTRL_C_EVENT && what != CTRL_BREAK_EVENT {
+            std::thread::sleep(Duration::from_secs(60)); // the server has been told too, and needs its time
+        }
+        1
+    }
+    if std::env::var_os(KEPT).is_some() {
+        return;
+    }
+    let bad = |e: io::Error| -> ! {
+        eprintln!("kalkidb: can't start the process of the server: {e}");
+        std::process::exit(1)
+    };
+    // SAFETY: plain calls. The job is never closed, so it ends with this process, and whatever is in it does then.
+    let job = unsafe {
+        let job = CreateJobObjectW(null(), null());
+        let mut l: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        l.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if job.is_null() || SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const l).cast(), size_of_val(&l) as u32) == 0 {
+            bad(io::Error::last_os_error());
+        }
+        SetConsoleCtrlHandler(Some(met), 1);
+        job
+    };
+    loop {
+        let mut c = std::process::Command::new(program()).args(std::env::args_os().skip(1)).env(KEPT, "1").spawn().unwrap_or_else(|e| bad(e));
+        // SAFETY: both handles are open.
+        if unsafe { AssignProcessToJobObject(job, c.as_raw_handle()) } == 0 {
+            let e = io::Error::last_os_error();
+            _ = c.kill();
+            bad(e);
+        }
+        match c.wait() {
+            Ok(s) if s.code() == Some(OVER) => {}
+            Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+            Err(e) => bad(e),
+        }
     }
 }
 pub struct Host {
@@ -1010,6 +1082,12 @@ pub fn random(b: &mut [u8]) -> bool {
     use windows_sys::Win32::Security::Cryptography::*;
     // SAFETY: fills b.
     unsafe { BCryptGenRandom(null_mut(), b.as_mut_ptr(), b.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0 }
+}
+/// Would end every connection. Windows has no list of them to go by, so here clients wait until their own time is up, or this process ends.
+pub fn cut_all(_doors: bool) {}
+/// Ends the process without another look at anything.
+pub fn end_now() -> ! {
+    std::process::abort()
 }
 
 #[cfg(test)]

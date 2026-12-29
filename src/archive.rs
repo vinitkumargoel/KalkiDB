@@ -18,9 +18,10 @@ use crate::cmd::Server;
 use crate::err::*;
 use crate::exec::now_ms;
 use crate::lock::Mutex;
-use crate::log::{Rec, Stamp};
+use crate::log::{NOTE, Rec, Stamp};
+use crate::mesh;
 use crate::member::{get_stamp, order, put_stamp};
-use crate::oplog::doc;
+use crate::oplog::{self, doc};
 use crate::pull::{self, Place};
 use crate::server::say;
 use crate::vault::{self, Key, Vault};
@@ -119,6 +120,8 @@ pub struct Line {
     pub set: Vec<u8>,
     pub name: String,
     pub began: i64,
+    /// What it is in a sharded cluster: "shard" or "config". Empty: it is not in one.
+    pub part: String,
 }
 /// A file of a full backup.
 pub struct Piece {
@@ -191,7 +194,7 @@ impl Archive {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 r => r?,
             };
-            v.push(Line { set: get(&d, b"set").and_then(|e| e.v.get(5..)).unwrap_or(&[]).to_vec(), name: opt_str(&d, "name").unwrap_or("").into(), began: get(&d, b"began").map(|e| rd64(e.v) as i64).unwrap_or(0), id });
+            v.push(Line { set: get(&d, b"set").and_then(|e| e.v.get(5..)).unwrap_or(&[]).to_vec(), name: opt_str(&d, "name").unwrap_or("").into(), part: opt_str(&d, "part").unwrap_or("").into(), began: get(&d, b"began").map(|e| rd64(e.v) as i64).unwrap_or(0), id });
         }
         v.sort_by(|a, b| (a.began, &a.id).cmp(&(b.began, &b.id)));
         Ok(v)
@@ -464,7 +467,15 @@ impl Keeper {
             None => self.archive(srv)?,
         };
         let now = now_ms();
+        // (whether this member saves or another one: the secondaries can't)
+        if mesh::part() != mesh::Part::None && log.can_write() && now - log.last().wall >= self.plan.every as i64 * 1000 {
+            // The sets of a cluster are restored to one and the same moment. Of one where nothing changes only a record tells
+            // that there is nothing more before it. (Should this one be deposed just now, the next primary does it.)
+            let _ = log.put(NOTE, 0, 0, &oplog::notice("noop write so that the backup knows the time"));
+            log.ask_sync(log.written());
+        }
         // what is not on this disk yet may be gone after a power cut, and what no majority has after a failover
+        let newest = log.last().ts;
         let limit = if set.is_some() { log.durable().ts.min(srv.db.committed.load(Acquire)) } else { 0 };
         if at.is_none() {
             let (id, name, primary) = set.clone().unwrap_or_default();
@@ -507,11 +518,17 @@ impl Keeper {
             }
         }
         *self.at.lock().unwrap() = Some((archive.clone(), at.line.clone(), at.done));
-        // without a log only full backups save anything
-        let upto = if set.is_some() { now } else { self.last_full.load(Acquire) };
+        let full = self.last_full.load(Acquire);
+        let upto = match () {
+            // without a log only full backups save anything, and without a full backup changes are of no use
+            _ if set.is_none() || full == 0 => full,
+            _ if at.done.ts >= newest => now,
+            // the rest is not on the disk yet, or no majority has it
+            _ => ((at.done.ts >> 32) as i64 * 1000).max(self.status.lock().unwrap().upto),
+        };
         writer.sign(srv, at, upto)?;
         self.status.lock().unwrap().upto = upto;
-        Ok(None)
+        Ok((full == 0).then(|| "the first full backup is not done yet, and nothing can be restored without one".into()))
     }
     /// The records after what is saved, and where they end.
     #[allow(clippy::type_complexity)]
@@ -559,6 +576,19 @@ impl Keeper {
         self.ask.store(true, Release);
         Ok(())
     }
+    /// Is the last record that is saved the one that the log has with this optime? An older state of the data that comes back
+    /// and is written to within the same second takes the same optimes again. The time in the record is more exact.
+    fn same(&self, srv: &Server, a: &Archive, last: Option<&Part>) -> Res<bool> {
+        let Some(p) = last else { return Ok(true) };
+        let mut b = vec![];
+        match a.vault.get(&p.name).and_then(|mut r| r.read_to_end(&mut b)) {
+            // a damaged one says nothing, and is told of by verify
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(true),
+            r => _ = r?,
+        }
+        let recs = pull::get_recs(&b)?;
+        Ok(recs.last().and_then(|r| r.stamp()).is_none_or(|s| crate::restore::same(&srv.db.log, &s)))
+    }
     /// Finds the line that holds this server's past, or begins a new one. None: the server lacks something that others have saved.
     fn line(&self, srv: &Server, a: &Arc<Archive>, set: &[u8], name: &str, limit: u64, primary: bool) -> Res<Option<At>> {
         // a server without a set has nothing but its directory to know itself by
@@ -580,7 +610,8 @@ impl Keeper {
             if set.is_empty() {
                 return Ok(Some(At { archive: a.clone(), line: l.id.clone(), done: STAMP0, next: (0, 0) }));
             }
-            let end = a.parts(&l.id)?.last().map(|p| p.to).or(a.fulls(&l.id)?.last().map(|f| f.end));
+            let last = a.parts(&l.id)?.pop();
+            let end = last.as_ref().map(|p| p.to).or(a.fulls(&l.id)?.last().map(|f| f.end));
             let at = |done, next| Ok(Some(At { archive: a.clone(), line: l.id.clone(), done, next }));
             match end {
                 None => {
@@ -588,7 +619,7 @@ impl Keeper {
                     return at(done, next);
                 }
                 Some(e) => match pull::place(&srv.db.log, &e) {
-                    Place::Here(p) => return at(e, p),
+                    Place::Here(p) if self.same(srv, a, last.as_ref())? => return at(e, p),
                     Place::Gone => {
                         let mut v = At { archive: a.clone(), line: l.id.clone(), done: e, next: (0, 0) };
                         self.skip(srv, &mut v, limit)?;
@@ -596,7 +627,7 @@ impl Keeper {
                     }
                     // a secondary may only be late
                     Place::Differs if e.ts > srv.db.log.last().ts && srv.repl.as_ref().is_some_and(|r| r.several()) && !primary => return Ok(None),
-                    Place::Differs => say('W', "BACKUP", &format!("this database does not have all that the backup in {} holds of it: an older state must have come back. The backup keeps that, and begins a new line for what comes now", self.plan.to)),
+                    _ => say('W', "BACKUP", &format!("this database does not have all that the backup in {} holds of it: an older state must have come back. The backup keeps that, and begins a new line for what comes now", self.plan.to)),
                 },
             }
         }
@@ -606,6 +637,11 @@ impl Keeper {
             o.str("name", name);
             o.str("host", &srv.host());
             o.date("began", now_ms());
+            match mesh::part() {
+                mesh::Part::Config => o.str("part", "config"),
+                mesh::Part::Shard => o.str("part", "shard"),
+                _ => {}
+            }
         });
         a.vault.put_doc(&format!("lines/{id}/about"), &d)?;
         let (done, next) = if set.is_empty() { (STAMP0, (0, 0)) } else { end_of(srv, limit) };

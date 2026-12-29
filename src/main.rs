@@ -163,6 +163,7 @@ mod show;
 mod shred;
 mod slide;
 mod slots;
+mod sorted;
 mod sorting;
 mod spare;
 mod spec;
@@ -195,8 +196,14 @@ mod work;
 mod zone;
 
 use std::sync::Arc;
+// (an application that has the database inside it chooses for itself)
+#[cfg(all(target_env = "musl", not(feature = "embed")))]
+#[global_allocator]
+static MEMORY: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 
+/// The program and what it was built from: a commit, or without one a number for the source, which is the same for the same source.
+const NAME: &str = concat!("kalkidb ", env!("CARGO_PKG_VERSION"), " (", env!("KALKIDB_BUILD"), ")");
 const USAGE: &str = "kalkidb: a small, fast database that speaks MongoDB's protocol
 
   kalkidb shell [<address>]     type commands to a server, as in mongosh (docs/shell.md); kalkidb shell --help says more
@@ -382,7 +389,6 @@ fn repair(from: &str, to: &str) -> ! {
 /// Has the signals end the server in good order, and says how many files it may have open.
 #[cfg(unix)]
 fn handlers() -> u64 {
-    let mut files = 1024;
     // SAFETY: simple process settings; the handlers do only what they may.
     unsafe {
         for s in [libc::SIGTERM, libc::SIGINT] {
@@ -393,14 +399,8 @@ fn handlers() -> u64 {
         a.sa_sigaction = on_bad_page as *const () as libc::sighandler_t;
         a.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
         libc::sigaction(libc::SIGBUS, &a, std::ptr::null_mut());
-        let mut r: libc::rlimit = std::mem::zeroed();
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) == 0 {
-            r.rlim_cur = r.rlim_max;
-            libc::setrlimit(libc::RLIMIT_NOFILE, &r);
-            files = r.rlim_max;
-        }
     }
-    files
+    sys::raise_files()
 }
 #[cfg(windows)]
 fn handlers() -> u64 {
@@ -428,6 +428,11 @@ fn main() {
     #[cfg(not(feature = "embed"))]
     if let Some(name) = std::env::args().nth(1).filter(|a| cli::is(a)) {
         cli::command(&name, std::env::args().skip(2))
+    }
+    // only a member of a set starts over, see pull::start_over
+    #[cfg(windows)]
+    if std::env::args().any(|a| a.split('=').next() == Some("--replSet")) {
+        sys::keep();
     }
     let (mut dir, mut port, mut bind, mut auth) = ("data".to_string(), 27017u16, "127.0.0.1".to_string(), false);
     let root = root_user();
@@ -507,7 +512,7 @@ fn main() {
             "--oplogSize" => oplog = val().parse().ok().filter(|n| *n > 0).unwrap_or_else(|| fail("--oplogSize needs a number of megabytes")),
             "--setParameter" => params::startup(&val()).unwrap_or_else(|e| fail(e)),
             "--help" | "-h" => return println!("{USAGE}"),
-            "--version" => return println!("kalkidb {} (MongoDB {} protocol)", env!("CARGO_PKG_VERSION"), admin::VERSION),
+            "--version" => return println!("{NAME}, MongoDB {} protocol", admin::VERSION),
             _ => tls.set(&k, &mut val).unwrap_or_else(|| Err(format!("unknown option {k}\n\n{USAGE}"))).unwrap_or_else(|e| fail(e)),
         }
     }
@@ -548,6 +553,7 @@ fn main() {
         mesh::Part::Shard | mesh::Part::Config if set.is_none() => fail("--shardsvr and --configsvr need --replSet"),
         mesh::Part::Router if set.is_some() => fail("--configdb and --replSet cannot be given together: a router keeps no data"),
         mesh::Part::Router if shrink => fail("--configdb and --compress cannot be given together: a router keeps no data"),
+        _ if shrink && !sys::COMPRESSES => fail("--compress is not available on this system yet"),
         mesh::Part::Router if seen.contains("--dbpath") => fail("--configdb and --dbpath cannot be given together: a router keeps no data"),
         _ => {}
     }
@@ -594,7 +600,14 @@ fn main() {
     if let Some(what) = what.filter(|_| role != mesh::Part::Router) {
         server::say('W', "STORAGE", &format!("{dir} {what}: starting without any. If there should be some, look for the folder or the disk it is on"));
     }
-    let db = store::Db::open(&dir, repl.is_some(), cut).unwrap_or_else(|e| bad(e));
+    let db = store::Db::open(&dir, repl.is_some(), cut).unwrap_or_else(|e| match &repl {
+        Some(r) if log::is_damage(&e) && params::on("resyncAutomatically") && r.several() => {
+            server::say('E', "STORAGE", &format!("{dir}: {e}"));
+            let why = r.rescue(std::path::Path::new(&dir));
+            fail(format!("{dir}: {e}. This member could not get the data from the others either: {why}"))
+        }
+        _ => bad(e),
+    });
     diary::opened();
     if cut.is_some() {
         repl.as_ref().unwrap().was_cut().unwrap_or_else(|e| bad(e));
@@ -620,21 +633,15 @@ fn main() {
         web::make_root(&srv, &name, &pw).unwrap_or_else(|e| fail(format!("KALKIDB_ROOT_USERNAME: {}", e.msg)));
         server::say('I', "ACCESS", &format!("made the first user, {name}"));
     }
-    if shrink && cfg!(windows) {
-        fail("--compress doesn't work on Windows yet");
-    }
     if shrink {
         let at = srv.clone();
         std::thread::Builder::new().name("compress".into()).stack_size(1 << 20).spawn(move || at.db.log.shrink_loop()).unwrap_or_else(|e| bad(e));
     }
+    if role != mesh::Part::Router && srv.db.log.narrow() {
+        server::say('I', "STORAGE", &format!("this system gives a program less address space than others, so the data files can grow to {} GB here, not to 512", srv.db.log.most() >> 30));
+    }
+    let open = net::open(&bind, port).unwrap_or_else(|e| fail(e));
     let saving = save.map(|to| archive::start(&srv, archive::Plan { to, key: secret, ..plan }).unwrap_or_else(|e| bad(e)));
-    let msg = format!(
-        "kalkidb {}: {docs} documents in {n} collections, ready in {} ms on {bind}:{port} with {threads} threads{}",
-        env!("CARGO_PKG_VERSION"),
-        start.elapsed().as_millis(),
-        if auth { "" } else { ", no sign-in required" }
-    );
-    server::say('I', "CONTROL", &msg);
     recent::watch(slow);
     let mut doors = web::Doors::default();
     if let Some(at) = door {
@@ -662,7 +669,15 @@ fn main() {
             Ok(()) => {}
         }
     }
-    let end = net::serve(srv.clone(), &bind, threads, parsed);
+    let ready = || {
+        let msg = format!(
+            "{NAME}: {docs} documents in {n} collections, ready in {} ms on {bind}:{port} with {threads} threads{}",
+            start.elapsed().as_millis(),
+            if auth { "" } else { ", no sign-in required" }
+        );
+        server::say('I', "CONTROL", &msg);
+    };
+    let end = net::serve(srv.clone(), open, threads, parsed, ready);
     if let Some(s) = saving {
         srv.repl.iter().for_each(|r| r.commit(&srv)); // the last flush has just been made
         archive::finish(s);
@@ -677,4 +692,5 @@ fn main() {
         }
         fail(format!("{bind}:{port}: {e}"));
     }
+    server::say('I', "CONTROL", "stopped cleanly");
 }

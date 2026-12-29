@@ -8,7 +8,7 @@ use crate::exec::now_ms;
 use crate::log::{Log, NOTE, PUT, Rec, Stamp};
 use crate::member::{get_stamp, order, put_stamp};
 use crate::oplog;
-use crate::peer::Peer;
+use crate::peer::{Peer, UNREACHABLE};
 use crate::repl::{repl, Repl, Role, State};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 const BATCH: usize = 4 << 20;
 /// How long a first copy goes on before it gets the log as well, if it has not got so many bytes before.
 const LOG_EVERY: Duration = Duration::from_secs(1);
+/// How long a first copy waits for a source that does not answer, at least and at most. The source keeps the log for it a little longer.
+const PATIENT: (Duration, Duration) = (Duration::from_secs(15), Duration::from_secs(540));
 /// Records at the end of the log that are compared at once to find the last common one.
 const COMPARE: usize = 100_000;
 /// Milliseconds to another member from which on questions to it stay open, see `ask_for`. Test builds do it with all.
@@ -281,13 +283,28 @@ pub fn start_over(srv: &Server, why: &str) -> ! {
     if crate::server::is_inside() {
         crate::fail::stop(format_args!("replication has to start over: {why}")); // the process is not ours
     }
-    eprintln!("replication: starting over: {why}");
     srv.db.log.sync();
+    again(why)
+}
+/// The same for a process that has not opened its data.
+pub fn again(why: &str) -> ! {
+    eprintln!("replication: starting over: {why}");
     crate::diary::stop("starting over");
     let mut args = std::env::args_os();
     let name = args.next().unwrap_or_default();
     let e = crate::sys::again(crate::sys::program(), name, args);
     crate::fail::stop(format_args!("cannot start over: {e}"))
+}
+/// Which process answers there? It is another one after a restart.
+fn process_of(p: &mut Peer) -> Res<[u8; 12]> {
+    let d = p.call(
+        &oplog::doc(|o| {
+            o.i32("_isSelf", 1);
+            o.str("$db", "admin");
+        }),
+        Duration::from_secs(5),
+    )?;
+    get(&d, b"id").and_then(|e| e.v.try_into().ok()).map_or_else(|| err(1, "it does not say which process it is"), Ok)
 }
 struct Source {
     id: i64,
@@ -299,7 +316,7 @@ impl Repl {
     fn source(&self, srv: &Server, st: &mut State) -> Option<Source> {
         let (c, me) = (st.kept.config.as_ref()?, st.me?);
         let catching = st.role == Role::Primary && st.catching.is_some();
-        if c.members[me].arbiter || !(catching || matches!(st.role, Role::Secondary | Role::Startup2 | Role::Recovering)) {
+        if c.members[me].arbiter || st.stuck.is_some() || !(catching || matches!(st.role, Role::Secondary | Role::Startup2 | Role::Recovering)) {
             return None;
         }
         let (mine, limit, now) = (order(&srv.db.log.last()), st.timeout(), Instant::now());
@@ -346,6 +363,9 @@ impl Repl {
                     said = msg;
                 }
                 let mut st = self.lock();
+                if e.code == UNREACHABLE && self.moves.load(Acquire) == src.moves {
+                    self.beat_now(&mut st); // if it has ended, the heartbeats find out at once
+                }
                 if self.moves.load(Acquire) == src.moves
                     && let Some(x) = st.others.iter_mut().find(|x| x.host == src.host)
                 {
@@ -407,6 +427,7 @@ impl Repl {
             std::thread::sleep(Duration::from_millis(1));
         }
         let mut to = Applier::default();
+        to.beside = Some(db.clone());
         // records of a group whose end has yet to come
         let mut pending: Vec<u8> = vec![];
         let mut skip = 0;
@@ -416,7 +437,7 @@ impl Repl {
             let d = self.ask_for(srv, Some(src.moves), src.id, p, &after, skip, wait)?;
             match opt_str(&d, "verdict") {
                 None => {}
-                Some("differs") => return self.go_back(srv, p),
+                Some("differs") => return self.go_back(srv, src, p),
                 Some("behind") => {
                     // the primary always knows better, whatever it has
                     let last = get_stamp(&d, "last");
@@ -427,17 +448,14 @@ impl Repl {
                     continue;
                 }
                 Some("gone") => {
-                    let mut st = self.lock();
-                    if st.role == Role::Secondary {
-                        st.role = Role::Recovering;
-                        self.changed(srv);
-                    }
-                    return err(1, "its log does not go back as far as this member's end: it has to start again with an empty directory, or a member with a longer log has to come back");
+                    self.no_way(srv, &src.host, false);
+                    return err(1, "its log does not go back as far as this member's end");
                 }
                 Some(_) => continue,
             }
             {
                 let mut st = self.lock();
+                (st.gone, st.apart) = (vec![], false);
                 if st.role == Role::Recovering {
                     st.role = Role::Secondary;
                     self.changed(srv);
@@ -521,7 +539,7 @@ impl Repl {
 
     /// The newest records here were never on a majority, and another primary has gone on without them. Finds the last common
     /// one and starts over from there.
-    fn go_back(&self, srv: &Arc<Server>, p: &mut Peer) -> Res<()> {
+    fn go_back(&self, srv: &Arc<Server>, src: &Source, p: &mut Peer) -> Res<()> {
         let db = &srv.db;
         {
             let mut st = self.lock();
@@ -553,9 +571,26 @@ impl Repl {
             r => {
                 st.role = Role::Recovering;
                 self.changed(srv);
-                r.and_then(|_| err(1, "there is no common record left in the logs, so this member cannot go back; it has to start again with an empty directory"))
+                drop(st);
+                r?;
+                self.no_way(srv, &src.host, true);
+                err(1, "there is no common record left in the logs, so this member cannot go back")
             }
         }
+    }
+    /// The log of this member's source can't bring it up to date. `apart`: because this one has records that the other lacks. Once that is so with
+    /// all others, recover() has everything copied again.
+    fn no_way(&self, srv: &Server, host: &str, apart: bool) {
+        let mut st = self.lock();
+        if st.role == Role::Secondary {
+            st.role = Role::Recovering;
+            self.changed(srv);
+        }
+        if !st.gone.iter().any(|h| h == host) {
+            st.gone.push(host.into());
+        }
+        st.apart |= apart;
+        self.news.notify_all();
     }
     /// The newest record that both have, if there is one.
     fn find_common(&self, srv: &Server, p: &mut Peer) -> Res<Option<u64>> {
@@ -623,18 +658,51 @@ impl Repl {
             p.call_while(&b, Duration::from_secs(60), &|| !srv.quit.load(Acquire))
         };
         eprintln!("replication: copying everything from {}", src.host);
+        let began = Instant::now();
+        let source = process_of(p)?;
+        // A broken connection is no reason to begin again: the source keeps what this member needs next, for as long as it runs.
+        let back = |p: &mut Peer, e: Err| -> Res<()> {
+            if e.code != UNREACHABLE || srv.quit.load(Acquire) {
+                return Err(e);
+            }
+            let since = Instant::now();
+            eprintln!("replication: the first copy waits for {}: {}", src.host, e.msg);
+            // no longer than the copy has taken so far, as another member may be there to begin again with
+            let most = began.elapsed().clamp(PATIENT.0, PATIENT.1);
+            while since.elapsed() < most && !srv.quit.load(Acquire) {
+                std::thread::sleep(Duration::from_millis(200));
+                let Ok(mut new) = Peer::dial(&src.host, Duration::from_secs(5)) else { continue };
+                match process_of(&mut new) {
+                    Ok(id) if id == source => {
+                        *p = new;
+                        eprintln!("replication: the first copy goes on after {} s", since.elapsed().as_secs());
+                        return Ok(());
+                    }
+                    Ok(_) => return err(1, "it has started again meanwhile"), // and may have undone changes
+                    Err(_) => {}
+                }
+            }
+            Err(e)
+        };
         let d = ask(p, 0, 0)?;
         let begin = get_stamp(&d, "at");
         let cat = opt_doc(&d, "catalog");
         db.log.begin_after(begin)?;
         db.import(cat, begin.ts)?;
-        db.log.keep(NOTE, 0, 0, opt_doc(&d, "sessions"))?;
+        for part in crate::txn::in_parts(opt_doc(&d, "sessions")) {
+            db.log.keep(NOTE, 0, 0, &part)?;
+        }
         let (mut upto, mut after, mut skip) = (begin, begin, 0);
         let mut half: Vec<u8> = vec![];
         // the log goes along, so that the other's does not move on too far
         let mut drain = |p: &mut Peer, upto: &Stamp| -> Res<()> {
             loop {
-                let d = self.ask_for(srv, None, src.id, p, &after, skip, Duration::ZERO)?;
+                let d = loop {
+                    match self.ask_for(srv, None, src.id, p, &after, skip, Duration::ZERO) {
+                        Ok(d) => break d,
+                        Err(e) => back(p, e)?,
+                    }
+                };
                 match opt_str(&d, "verdict") {
                     Some("again") => continue,
                     Some(v) => return err(1, format!("the log moved on meanwhile ({v})")),
@@ -675,7 +743,12 @@ impl Repl {
                     // Never ask for this ahead, while records of the log are on their way or not yet written. Of a document's records
                     // the last one in the files wins, so a copy from before a change, written behind it, undoes the change, and
                     // nothing notices: a version that sent its requests ahead lost data in this way.
-                    let d = ask(p, id, from)?;
+                    let d = loop {
+                        match ask(p, id, from) {
+                            Ok(d) => break d,
+                            Err(e) => back(p, e)?,
+                        }
+                    };
                     for r in get_recs(recs_of(&d)?)? {
                         db.log.keep(PUT, r.coll, r.rid, r.data)?;
                         n += 1;

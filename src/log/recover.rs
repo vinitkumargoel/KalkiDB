@@ -34,10 +34,14 @@ pub fn readable(dir: &Path) -> io::Result<()> {
         r => r?,
     };
     for (_, path) in all {
+        let start = Instant::now();
         let h = match File::open(&path) {
             Err(e) if !there(&e) => continue,
             f => header(&f?),
         };
+        if packed::is_slow(start) {
+            packed::FAR.store(true, Relaxed);
+        }
         let Some(h) = h.ok().filter(|h| intact(h)) else { continue };
         let (format, unknown) = (h[25], rd32(&h[26..]) & !FEATURES);
         let what = match () {
@@ -150,8 +154,11 @@ impl Log {
             found.insert(head.seq, (slot, file, len, head));
         }
         let mut log = Log::blank(dir)?;
+        if let Some(f) = found.values().find(|f| f.0 >= log.slots) {
+            return Err(log.beyond(&log.path(f.0)));
+        }
         #[cfg(feature = "embed")]
-        fail::watch(log.base, SEG as usize * SLOTS);
+        fail::watch(log.base, SEG as usize * log.slots);
         let list = read_list(&log.dir)?;
         if list.is_none() && found.values().any(|f| f.3.listed) {
             return Err(io::Error::other(format!("the file \"list\" is missing, which says what data files there have to be: some of those may be missing too. {RESTORE}")));
@@ -269,7 +276,7 @@ impl Log {
                     eprintln!("recovery: dropping writes that had not reached the disk after segment {slot:05} byte {pos}");
                     for (_, (s, ..)) in std::mem::take(&mut found) {
                         if !only {
-                            std::fs::remove_file(log.path(s))?;
+                            sys::remove(&log.path(s))?;
                         }
                         taken[s] = false;
                     }
@@ -330,7 +337,7 @@ impl Log {
                 if sys::DIRECT {
                     log.unmap(slot)?;
                 }
-                std::fs::remove_file(log.path(slot))?;
+                sys::remove(&log.path(slot))?;
                 sys::sync_dir(&log.dir)?;
                 taken[slot] = false;
                 for a in [&log.segs[slot].used, &log.segs[slot].live, &log.segs[slot].tomb, &log.segs[slot].entries] {
@@ -379,6 +386,7 @@ impl Log {
         }
         if !only {
             _ = std::fs::remove_file(log.dir.join(shrink::NEW)); // half of one that was being compressed
+            sys::remove_rest(&log.dir);
             log.packs.lenient.store(false, Relaxed);
         }
         log.marks = Mutex::new(marks);

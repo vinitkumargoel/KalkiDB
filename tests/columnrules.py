@@ -121,16 +121,18 @@ def the_second_query(c, t):
 @rule()
 def the_second_takes_no_longer(c, t):
     """Columns are made beside the queries: none of them waits for that, and one that reads all documents goes over to them once they are there."""
-    fill(t, 600000, lambda i: {"_id": i, "at": i, "k": f"k{i % 20}", "a": i % 70001, "b": i % 7, "c": i % 90, "pad": "x" * 200}); t.create_index("at")
+    fill(t, 600000, lambda i: {"_id": i, "at": i, "k": f"k{i % 20}", "a": i % 70001, "b": i % 7, "c": i % 90, "d": i % 1000, "pad": "x" * 200}); t.create_index("at")
     few = [{"$match": {"at": {"$gte": 580000}, "b": {"$ne": 3}}}, {"$group": {"_id": "$c", "n": {"$sum": "$a"}}}, {"$sort": {"_id": 1}}]
     all = [{"$group": {"_id": {"k": "$k", "b": "$b"}, "n": {"$sum": 1}, "s": {"$sum": "$a"}, "m": {"$avg": "$c"}}}, {"$sort": {"_id": 1}}]
-    for p in few, all:
+    whole = [{"$group": {"_id": {"c": "$c", "b": "$b"}, "n": {"$sum": 1}, "s": {"$sum": "$d"}}}, {"$sort": {"_id": 1}}]; t.create_index([("c", 1), ("b", 1), ("d", 1)])
+    for p in few, all, whole: # the last one takes all from the keys of an index
         l, said = [], []
         for _ in range(60): a = time.time(); said.append(list(t.aggregate(p))); l.append((time.time() - a) * 1000)
         settle(c); a = time.time(); said.append(list(t.aggregate(p))); last = (time.time() - a) * 1000
         print(f"  {l[0]:.0f} ms, then {l[1]:.0f}, {l[2]:.0f}, {l[3]:.0f} ms, in the end {last:.0f} ms")
         assert said.count(said[0]) == 61; reads(c, lambda: list(t.aggregate(p)))
         assert max(l[1:]) < l[0] * 1.5 + 15 and last < l[0], l
+        assert p is not whole or l[1] < l[0] * 0.8, l
 
 @rule("--columnMemory", "2")
 def columns_in_use_stay(c, t):

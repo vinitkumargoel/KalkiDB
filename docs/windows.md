@@ -26,6 +26,7 @@ Ctrl+C ends it in good order, and so does the command `shutdown`.
 - `--compress` doesn't work yet, and a directory with compressed data files is refused.
 - The [libraries](embedded.md) for use inside an application were not ported.
 - It doesn't run as a Windows service by itself.
+- With `--replSet` there are two processes. The first only waits for the second, which is the server, and starts it again when it has to start over. If the first ends, so does the second.
 - Who may read the data and the key file is up to the rights of their folders. On Linux the server makes its files private and refuses a
   key file that others can read; here it does neither. Choose a folder that only its user may open.
 - Data files are up to 64 kB longer than their contents, and a full one keeps its 64 MB until the next start.
@@ -41,10 +42,13 @@ On 29 December 2026, under Wine 9.0:
 
 | | |
 |---|---|
-| Start, write, read, update, delete, index, aggregation, dashboard, backup, stop, restart | worked |
-| Killed 59 times while six clients wrote | none of 164,212 confirmed writes was lost |
+| Start, write, read, update, delete, index, aggregation, dashboard, backup, stop, Ctrl+C, restart | worked |
+| Killed 90 times while clients wrote, 70 of them with very small data files | none of 188,389 confirmed writes was lost |
+| A replica set of three, whose primary was killed again and again | writes went on after about 11 seconds, and no write that a majority had was lost |
+| [`--backupTo`](backups.md) a directory, encrypted or not: list, verify, restore to the newest and to an earlier moment | worked |
+| Columns, and indexes saved for a faster start: `tests/columns.py` and `tests/saved.py` | right answers |
 | [Log files](logs.md): errors, a panic, a bad memory access, giving up, `kalkidb logs` | worked. When a thread's stack was at its end, only the thread's end was noted, and an `abort` shows as a run that was killed |
-| Unit tests | 208 of 209 pass. The last one asks how many names a deleted file has, where Wine gives another answer |
+| Unit tests | 228 of 229 pass. The last one asks how many names a deleted file has, where Wine gives another answer |
 
-**Not tried:** a real Windows, [the shell](shell.md), a power cut, a replica set, a sharded cluster, TLS, data larger than memory, a bad disk, and how fast it is.
+**Not tried:** a real Windows, a power cut, a sharded cluster, TLS, backup to S3, `kalkidb shell`, data larger than memory, a bad disk, and how fast it is.
 The comparison with MongoDB in [testing.md](testing.md) only ran on Linux.

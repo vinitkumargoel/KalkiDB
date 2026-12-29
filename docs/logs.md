@@ -95,4 +95,4 @@ updates and `ping` differed by -2% to +3%, which is less than from one run to th
 
 - A database [inside an application](embedded.md) has no files: its errors go to the application, and so does its log.
 - Connections that come and go are counted each minute and not listed.
-- On Windows it was only tried [under Wine](windows.md#what-was-tried).
+- On Windows it was only tried [under Wine](windows.md#what-was-tried), and on macOS it was compiled but never ran.
