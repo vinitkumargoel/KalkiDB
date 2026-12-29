@@ -28,6 +28,8 @@ mod calculus;
 mod changes;
 mod check;
 #[cfg(not(feature = "embed"))]
+mod cli;
+#[cfg(not(feature = "embed"))]
 mod client;
 mod cluster;
 mod cmd;
@@ -192,6 +194,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 
 const USAGE: &str = "kalkidb: a small, fast database that speaks MongoDB's protocol
+
+  kalkidb help       lists the operations on a running server, such as find and insert, for AI agents and scripts (docs/cli.md).
+                     All that follows is about starting a server
 
   --dbpath <dir>     where the data is kept (default: ./data)
   --port <n>         port to listen on (default: 27017)
@@ -360,6 +365,10 @@ fn main() {
     }
     if std::env::args().nth(1).as_deref() == Some("backup") {
         return archive::command(std::env::args().skip(2));
+    }
+    #[cfg(not(feature = "embed"))]
+    if let Some(name) = std::env::args().nth(1).filter(|a| cli::is(a)) {
+        cli::command(&name, std::env::args().skip(2))
     }
     let (mut dir, mut port, mut bind, mut auth) = ("data".to_string(), 27017u16, "127.0.0.1".to_string(), false);
     let root = root_user();
