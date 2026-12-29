@@ -1,7 +1,16 @@
 //! What a command may say: which options each has, and how those that many share are read (collation, hint, sort, the stable API).
+use crate::commands::table::Command;
 use crate::types::show;
-use crate::types::bson::key_str;
-use super::*;
+use crate::types::bson::*;
+use crate::commands::check;
+use crate::types::collation::{self, Rule};
+use crate::base::err::*;
+use crate::language::expr;
+use crate::language::meta;
+use crate::language::query;
+use crate::pipeline::stage;
+use crate::storage::store::Coll;
+use crate::commands::cmd::find::field_path;
 /// Does this filter name one document's _id?
 pub fn by_id(filter: &[u8]) -> bool {
     iter(filter).any(|e| e.key == b"_id" && !query::is_ops(&e) && e.t != REGEX)
@@ -134,4 +143,10 @@ pub fn sort(d: &[u8], key: &str) -> Res<expr::SortSpec> {
         Some(s) if s.t == NULL => Ok(vec![]),
         Some(s) => err(TYPE, format!("BSON field 'sort' is the wrong type '{}', expected type 'object'", type_name(s.t))),
     }
+}
+/// Refuses a command that is not in the stable API, or by a name (`given`) that is not.
+pub(super) fn not_stable(command: &Command, given: &str) -> Err {
+    let name = command.name;
+    let msg = if given != name && !matches!(name, "isMaster" | "mapReduce") { format!("Command invocation with name '{given}' is not allowed in 'apiStrict' mode, use '{name}' instead") } else { format!("Provided apiStrict:true, but the command {name} is not in API Version 1. Information on supported commands and migrations in API Version 1 can be found at https://dochub.mongodb.org/core/manual-versioned-api.") };
+    Err { code: API_STRICT_ERROR, msg, extra: vec![] }
 }

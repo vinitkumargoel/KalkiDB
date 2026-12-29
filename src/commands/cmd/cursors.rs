@@ -1,9 +1,85 @@
 //! Cursors: keeping one, its further batches (getMore), and ending it (killCursors).
-use crate::types::bson::doc;
 use crate::base::cluster_part;
+use crate::base::cluster_part::Part;
 use crate::base::clock;
 use crate::base::chance;
-use super::*;
+use crate::pipeline::agg::{self, Agg, Env};
+use crate::types::bson::*;
+use crate::types::collation::{self, Rule};
+use crate::base::err::*;
+use crate::engine::exec::{self, Cursor};
+use crate::commands::failpoint;
+use crate::language::expr;
+use crate::base::hash::hex;
+use crate::language::meta;
+use crate::network::news::{self, Place};
+use crate::storage::mvcc::View;
+use crate::language::project::Proj;
+use crate::language::query::M;
+use crate::commands::rights::On;
+use crate::{sharding::router, sharding::shard};
+use crate::commands::status;
+use crate::storage::txn;
+use crate::base::work;
+use std::sync::atomic::Ordering::*;
+use std::time::{Duration, Instant};
+use crate::commands::cmd::dispatch::BUDGET;
+use crate::commands::cmd::context::{Cx, shown};
+use crate::commands::cmd::wire::LONG;
+const BATCH_BYTES: usize = 16 << 20;
+pub enum Kind {
+    /// Cursors of other servers, and a projection still to be done, with the filter if it needs that.
+    Far(Box<router::Merge>, Option<Proj>, M),
+    Find(Box<Cursor>, Option<Proj>),
+    Agg(Box<Agg>),
+    List(Vec<Vec<u8>>, usize),
+}
+/// An open cursor between batches.
+pub struct Cur {
+    pub kind: Kind,
+    pub ns: String,
+    pub(super) db: String,
+    pub owner: Vec<(String, String)>,
+    /// The collections it reads and the right that takes, which every further batch needs again.
+    pub(super) needs: Vec<agg::Need>,
+    /// The id of the session it was opened in.
+    pub session: Option<Vec<u8>>,
+    pub used: Instant,
+    pub(super) born: Instant,
+    /// Batches so far. 0: it was never kept.
+    pub(super) batches: u32,
+    /// What is left of the time that its command allowed for all batches together.
+    pub(super) left: Option<Duration>,
+    /// How many documents it gave.
+    pub(super) given: i64,
+    pub keep: bool,
+    pub(super) light: bool,
+    /// Bytes that each document of the last batch took.
+    pub(super) each: usize,
+    /// $$NOW, which stays the same for all batches.
+    pub(super) now: i64,
+    /// It goes on when all has been given; and a getMore waits for more.
+    pub(super) tails: bool,
+    pub waits: bool,
+    pub(super) plan: String,
+    pub(super) command: Vec<u8>,
+    /// The snapshot it reads, unless that is its transaction's.
+    pub(super) view: Option<View>,
+    /// The time of that, or the one that all shards read at.
+    pub(super) at: Option<u64>,
+    /// Its documents tell a router what `$meta` asks for.
+    pub(super) tells: bool,
+    /// The transaction it was opened in.
+    pub(super) txn: Option<i64>,
+    /// The API parameters it was opened with.
+    pub(super) api: String,
+    /// The collation it compares with.
+    pub(super) rule: Rule,
+    /// What a router tells the shards of how to read and write for it.
+    pub(super) options: Vec<u8>,
+    /// A document that didn't fit into the last batch.
+    pub(super) held: Vec<u8>,
+}
 /// Writes the first batch and keeps the cursor when there may be more.
 pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bool, light: bool, o: &mut Vec<u8>) -> Res<()> {
     let keep = opt_bool(cx.body, "noCursorTimeout", false);
