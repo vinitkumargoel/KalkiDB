@@ -321,6 +321,8 @@ pub fn movable() -> bool {
     MOVABLE.get()
 }
 /// For commands that ask other servers or sleep: the network threads must not wait for that.
+// not inline: a loop that may come by here would find out where MOVABLE is each time round
+#[inline(never)]
 pub fn pool() -> Res<()> {
     if movable() { err(OFFLOAD, "") } else { Ok(()) }
 }

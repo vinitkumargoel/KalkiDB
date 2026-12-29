@@ -7,8 +7,8 @@ import os
 import pathlib
 import sys
 import threading
-import time
 from ctypes import POINTER, byref, c_char_p, c_int, c_size_t, c_void_p, string_at
+from time import perf_counter_ns as _clock
 
 TRANSACTIONS = 1
 LATER, UNFLUSHED = 2, 3
@@ -64,6 +64,13 @@ _HEAR = ctypes.CFUNCTYPE(None, c_void_p, c_char_p)
 _log = _function("kalkidb_log", None, _HEAR, c_void_p)
 
 
+class Spare(threading.local):
+    """Replies that no command of this thread uses just now, whose memory the next ones use again."""
+
+    def __init__(self):
+        self.replies = []
+
+
 class Handle:
     """An open database. Commands and replies are BSON."""
 
@@ -73,27 +80,37 @@ class Handle:
         if _open(os.fsencode(path), flags, byref(db), why, len(why)):
             raise OSError(why.value.decode(errors="replace"))
         self._db = db.value
-        # each thread has a reply of its own, whose memory it uses again and again
-        self._local = threading.local()
+        self._spare = Spare()
 
     def call(self, command: bytes, name: bytes | None = None, items: bytes | None = None) -> bytes:
         # taken for as long as the command runs: a signal handler may interrupt it and give commands of its own on this thread
-        reply, self._local.reply = getattr(self._local, "reply", None) or Reply(), None
-        ref = byref(reply)
-        size, did = len(items) if items else 0, LATER
+        spare = self._spare.replies
+        if spare:
+            both = reply, ref = spare.pop()
+        else:
+            reply = Reply()
+            both = reply, ref = reply, byref(reply)
+        length = len(command)
         # a find, or a write with a single statement
-        if _brief and time.perf_counter_ns() & TURNS and len(command) + size < LARGE and (items[:4] == size.to_bytes(4, "little") if items else command[4:10] == b"\x02find\0"):
-            did = _brief(self._db, command, len(command), name, items, size, BRIEF, ref)
+        if items:
+            size = len(items)
+            brief = size + length < LARGE and items.startswith(size.to_bytes(4, "little"))
+        else:
+            size, brief = 0, length < LARGE and command.startswith(b"\x02find\0", 4)
+        did = _brief(self._db, command, length, name, items, size, BRIEF, ref) if brief and _brief and _clock() & TURNS else LATER
         if did == LATER:
-            did = _call(self._db, command, len(command), name, items, size, 0, ref)
-        if did == UNFLUSHED:
+            did = _call(self._db, command, length, name, items, size, 0, ref)
+        if not did:
+            pass
+        elif did == UNFLUSHED:
             if _flush(self._db):
                 # what the reply promises is not true; the next one says why
                 _call(self._db, PING, len(PING), None, None, 0, 0, ref)
-        elif did:
+        else:
             raise RuntimeError("the library failed; this is a bug in KalkiDB")
         answer = string_at(reply.data, reply.length)
-        self._local.reply = reply
+        if not spare:
+            spare.append(both)
         return answer
 
     def flush(self) -> None:
