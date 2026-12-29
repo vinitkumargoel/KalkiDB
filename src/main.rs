@@ -27,6 +27,10 @@ mod bulk;
 mod calculus;
 mod changes;
 mod check;
+#[cfg(not(feature = "embed"))]
+mod cli;
+#[cfg(not(feature = "embed"))]
+mod client;
 mod cluster;
 mod cmd;
 mod collation;
@@ -151,6 +155,8 @@ mod server;
 mod session;
 mod sets;
 mod shape;
+#[cfg(not(feature = "embed"))]
+mod shell;
 mod shard;
 mod show;
 mod shred;
@@ -192,6 +198,10 @@ use std::sync::atomic::{AtomicBool, Ordering::*};
 
 const USAGE: &str = "kalkidb: a small, fast database that speaks MongoDB's protocol
 
+  kalkidb shell [<address>]     type commands to a server, as in mongosh (docs/shell.md); kalkidb shell --help says more
+  kalkidb help                  the operations on a running server, such as find and insert, for AI agents and scripts (docs/cli.md)
+
+The server:
   --dbpath <dir>     where the data is kept (default: ./data)
   --port <n>         port to listen on (default: 27017)
   --bind_ip <addr>   addresses to listen on, separated by commas (default: 127.0.0.1; 0.0.0.0 for every one)
@@ -394,6 +404,14 @@ fn main() {
     }
     if std::env::args().nth(1).as_deref() == Some("backup") {
         return archive::command(std::env::args().skip(2));
+    }
+    #[cfg(not(feature = "embed"))]
+    if std::env::args().nth(1).as_deref() == Some("shell") {
+        return shell::command(std::env::args().skip(2));
+    }
+    #[cfg(not(feature = "embed"))]
+    if let Some(name) = std::env::args().nth(1).filter(|a| cli::is(a)) {
+        cli::command(&name, std::env::args().skip(2))
     }
     let (mut dir, mut port, mut bind, mut auth) = ("data".to_string(), 27017u16, "127.0.0.1".to_string(), false);
     let root = root_user();
