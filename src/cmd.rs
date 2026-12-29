@@ -493,6 +493,7 @@ pub enum Outcome {
     Close,
 }
 
+#[derive(Clone)]
 pub enum Docs<'a> {
     Seq(&'a [u8]),
     Array(Iter<'a>),
