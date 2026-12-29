@@ -7,9 +7,9 @@ use crate::commands::rights::On;
 use crate::commands::seen;
 use crate::commands::state;
 use crate::commands::users;
-use crate::commands::session;
 use crate::storage::store::Coll;
 use std::sync::Arc;
+use crate::commands::session;
 
 /// The MongoDB release whose behaviour clients may expect.
 pub const VERSION: &str = "9.0.9";
