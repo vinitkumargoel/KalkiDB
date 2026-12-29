@@ -49,4 +49,6 @@ In this order:
 - **What is shared:** the clock, random numbers, what the server says (`report`), counted events, base64 and the kind of server in a cluster are in `base`; ids and
   the largest sizes of documents are in `types/bson.rs`. A `static` with a lock that databases share is renewed after a fork: write a `forked()` with
   `base/fork.rs` and add it to the list in `embedded/embed.rs`.
+- **What stands around an expression,** such as `$$NOW`, the roles of the user or the variables of an outer operator, is in `language/context.rs`. Its
+  values change only while a function given to it runs.
 - **Speed and behaviour are measured,** with the tests that [testing.md](testing.md) names.

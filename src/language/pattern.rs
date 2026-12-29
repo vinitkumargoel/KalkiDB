@@ -76,7 +76,7 @@ fn not_text(s: &[u8], e: &std::str::Utf8Error) -> String {
     };
     format!("UTF-8 error: {why}")
 }
-/// The last few patterns that came from documents, so that equal ones are read once.
+/// The last few patterns that came from documents, so that equal ones are read once. Each thread has its own, as a `Regex` here is not shared.
 fn compiled(op: &str, pat: &[u8], flags: &[u8]) -> Res<Rc<Regex>> {
     type Kept = (Vec<u8>, Vec<u8>, Rc<Regex>);
     thread_local!(static LAST: std::cell::RefCell<Vec<Kept>> = const { std::cell::RefCell::new(vec![]) });

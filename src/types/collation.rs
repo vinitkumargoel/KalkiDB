@@ -267,6 +267,7 @@ impl Reorder {
 /// A collation in force; None compares strings by their bytes.
 pub type Rule = Option<&'static Collation>;
 thread_local! {
+    /// Comparing values is `Ord`, and that takes no further argument. `set` begins a command and `under` is the only other one that changes it.
     static NOW: Cell<Rule> = const { Cell::new(None) };
 }
 /// The collation comparisons on this thread follow. A command sets it when it starts.
@@ -298,6 +299,7 @@ pub fn same(a: Rule, b: Rule) -> bool {
         _ => false,
     }
 }
+/// Every collation in use, each one once and for as long as the process runs, so that comparing two of them compares addresses.
 static ALL: Mutex<Vec<&'static Collation>> = Mutex::new(vec![]);
 /// See embed::renew.
 #[cfg(feature = "embed")]

@@ -646,6 +646,7 @@ impl Regex {
     /// The end of the first match; its groups go to `o`.
     pub(super) fn run(&self, b: &[u8], from: usize, mut o: Option<&mut Vec<Option<(usize, usize)>>>) -> Option<usize> {
         type Kept = (Vec<B>, Vec<u32>);
+        // for each thread, so that a search allocates nothing
         thread_local!(static KEPT: std::cell::Cell<Kept> = const { std::cell::Cell::new((vec![], vec![])) });
         if self.need.is_some_and(|n| b.get(from..).is_none_or(|t| memchr(n, t).is_none())) {
             work::more(1 + b.len() / 32);
