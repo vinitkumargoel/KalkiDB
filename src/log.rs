@@ -48,12 +48,17 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicI64, AtomicU64, A
 use std::sync::{Arc, Condvar, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
+mod known;
 mod memory;
 mod packed;
+mod patch;
 mod recover;
 mod salvage;
 mod shrink;
+pub use known::sign;
 pub use packed::{held, let_go};
+pub use patch::{Edit, LEAST};
+use patch::{PATCHED, Patches};
 use packed::{PACKED, Packs};
 pub use memory::{Asked, ago, ask, fetch, in_memory, millis, miss, missed, paced};
 use memory::*;
@@ -86,7 +91,7 @@ const FORMAT: u8 = 2;
 /// The features this program knows, one bit each: what only some segments have, and who doesn't know it can't read them. A segment
 /// has a feature's bit from its beginning, and only if it may use it: once the last of them is cleaned away, older programs can read
 /// the data again.
-const FEATURES: u32 = PACKED;
+const FEATURES: u32 = PACKED | PATCHED;
 /// The window grows and shrinks by this much.
 const CHUNK: u64 = if SEG / 128 > sys::PAGE as u64 { SEG / 128 } else { sys::PAGE as u64 };
 /// Disk space new documents do not get, so that deleting and cleaning up still work on a full disk.
@@ -97,6 +102,8 @@ const STANDS: Duration = Duration::from_millis(20);
 const SPINS: u64 = 2000;
 /// So much of the newest segment gets its zeros at a time, see zeros().
 const FILL: u64 = 1 << 20;
+/// A small change to a document, see patch.rs.
+pub const PATCH: u32 = 0;
 pub const PUT: u32 = 1;
 pub const DEL: u32 = 2;
 /// Not about one document: a change to the catalog or a notice to other members.
@@ -171,12 +178,16 @@ pub struct SegInfo {
     pub live: AtomicU32,
     /// Bytes of delete markers, which only the oldest segment can drop.
     pub tomb: AtomicU32,
+    /// It is full, and all of it is shown from its file.
+    shown: AtomicBool,
     /// How many entries of the oplog begin here.
     pub entries: AtomicU32,
     /// Which checksum the records have, when a repair had to find out by trying: 1 is fold_1(), 2 is fold(). Else 0, and the header says.
     sums: AtomicU8,
     /// A hash over the checksums of its records, in order. See Points.
     chain: AtomicU64,
+    /// When all of it was last checked, in seconds.
+    checked: AtomicU64,
 }
 /// For whoever copies something from memory: how far the log went when that began and when it ended. A document whose newest record
 /// lies before `from` did not change after that. But the copy may say something newer of it, if a later record is gone: after
@@ -240,6 +251,10 @@ struct Tail {
     unmarked: u64,
     /// The active segment is of an older format, so the next record begins a new one.
     old: bool,
+    /// It may hold patches.
+    patched: bool,
+    /// There were some since it began, or one is about to come: the next one may hold them, too.
+    patching: bool,
 }
 
 impl Tail {
@@ -259,7 +274,10 @@ struct New<'a> {
     rid: u32,
     data: &'a [u8],
     op: Option<(&'a [u8], Stamp)>,
+    hashed: Hashed,
 }
+/// The hash of a record's data, if someone has worked it out already, and the record id for which: see [Log::hash_ahead].
+pub type Hashed = Option<(u32, u64)>;
 impl New<'_> {
     fn head(&self) -> u32 {
         let n = self.data.len() + self.op.map_or(0, |(e, _)| e.len() + STAMP);
@@ -267,7 +285,10 @@ impl New<'_> {
     }
     /// The checksum of everything but the stamp, worked out before the log is locked.
     fn sum(&self) -> u32 {
-        checksum(fold, self.head(), self.coll, self.rid, self.data) ^ self.op.map_or(0, |(e, _)| sum_extras(fold, e))
+        let h = self.hashed.filter(|h| h.0 == self.rid).map(|h| h.1);
+        debug_assert!(h.is_none_or(|h| h == hash_bytes(seed(self.head(), self.rid), self.data)));
+        let h = h.unwrap_or_else(|| hash_bytes(seed(self.head(), self.rid), self.data));
+        checksum_of(fold, h, self.coll) ^ self.op.map_or(0, |(e, _)| sum_extras(fold, e))
     }
     fn stamp(&mut self, s: Stamp) {
         if let Some((_, own)) = &mut self.op {
@@ -287,7 +308,7 @@ pub struct Group<'a> {
 impl Group<'_> {
     /// Adds a record to the oplog entry with this number. The last record is the one that makes the group count.
     pub fn put(&mut self, kind: u32, coll: u32, rid: u32, data: &[u8], entry: u32, flags: u32, extras: &[u8], last: bool) -> Place {
-        let mut new = New { kind: kind | if last { 0 } else { PART }, coll, rid, data, op: Some((extras, Stamp { flags, ..self.first })) };
+        let mut new = New { hashed: None, kind: kind | if last { 0 } else { PART }, coll, rid, data, op: Some((extras, Stamp { flags, ..self.first })) };
         let sum = new.sum();
         new.stamp(Stamp { ts: self.first.ts + entry as u64, ..self.first });
         self.t.group = self.open;
@@ -367,6 +388,7 @@ pub struct Log {
     slots: usize,
     /// Those segments whose files are compressed.
     packs: Arc<Packs>,
+    patches: Arc<Patches>,
     tail: Apart<Mutex<Tail>>,
     pub segs: Box<[SegInfo]>,
     /// The sequence number of the newest segment, times SLOTS, and its slot.
@@ -411,6 +433,8 @@ pub struct Log {
     pushing: AtomicU64,
     /// The same for getting room in them, with the lock on the end of the log held.
     holding: AtomicU64,
+    /// When `written` gets here, the files need more room.
+    room: AtomicU64,
     /// How long the last one took, in microseconds.
     took: AtomicU64,
     /// Seconds for which documents may still be missing from memory.
@@ -429,6 +453,8 @@ pub struct Log {
     marks: Mutex<Vec<(u64, u64)>>,
     /// Emptied segments that may be needed still: by snapshots up to this optime, and by a rollback until it is committed.
     emptied: Mutex<Vec<(usize, u64)>>,
+    /// The segment that check_some() is at: its slot, its number, and how far it got.
+    checking: Mutex<Option<(usize, u64, u64)>>,
     /// Held while the log is read without a collection's lock, so that no segment goes away.
     pub reading: RwLock<()>,
 }
@@ -453,7 +479,13 @@ pub fn rec_size(n: usize) -> u64 {
 }
 type Fold = fn(u64) -> u32;
 fn checksum(fold: Fold, a: u32, coll: u32, rid: u32, data: &[u8]) -> u32 {
-    fold(hash_bytes((a as u64) << 32 | rid as u64, data) ^ (coll as u64).wrapping_mul(K))
+    checksum_of(fold, hash_bytes(seed(a, rid), data), coll)
+}
+fn seed(head: u32, rid: u32) -> u64 {
+    (head as u64) << 32 | rid as u64
+}
+fn checksum_of(fold: Fold, h: u64, coll: u32) -> u32 {
+    fold(h ^ (coll as u64).wrapping_mul(K))
 }
 const K: u64 = 0x9E3779B97F4A7C15;
 /// Makes 32 bits of a hash, each of which depends on all of its bits.
@@ -578,6 +610,7 @@ impl Log {
         MAPPED_SLOTS.store(slots, Relaxed);
         MAPPED.store(base as usize, Relaxed);
         let segs = (0..SLOTS).map(|_| SegInfo::default()).collect();
+        let patches = Arc::new(Patches::new());
         Ok(Log {
             roomy: crate::work::machine() / 2,
             wide: AtomicBool::new(false),
@@ -587,8 +620,9 @@ impl Log {
             dir,
             base,
             slots,
-            packs: Packs::new(base as usize, slots),
-            tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(sys::no_file()?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], filled: 0, sealed: vec![], dir_dirty: false, last: NEVER, since: 0, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0, old: false })),
+            packs: Packs::new(base as usize, slots, patches.clone()),
+            patches,
+            tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(sys::no_file()?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], filled: 0, sealed: vec![], dir_dirty: false, last: NEVER, since: 0, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0, old: false, patched: false, patching: false })),
             segs,
             newest: AtomicU64::new(0),
             written: Apart(AtomicU64::new(0)),
@@ -610,6 +644,7 @@ impl Log {
             flushing: AtomicU64::new(0),
             pushing: AtomicU64::new(0),
             holding: AtomicU64::new(0),
+            room: AtomicU64::new(0),
             took: AtomicU64::new(0),
             cold: AtomicU32::new(0),
             second: AtomicU32::new(1),
@@ -620,6 +655,7 @@ impl Log {
             oldest: AtomicU64::new(u64::MAX),
             marks: Mutex::default(),
             emptied: Mutex::default(),
+            checking: Mutex::default(),
             reading: RwLock::new(()),
         })
     }
@@ -702,6 +738,11 @@ impl Log {
         if self.packs.forget(slot, from, len) {
             return sys::drop_cache(file, 0, 0);
         }
+        // pages with small changes are our own, and would not come back with them
+        let patches = self.patches.lock();
+        if patches.contains_key(&slot) {
+            return;
+        }
         // SAFETY: the map is of a file that nobody writes to through it, so its pages come back when they are read again.
         unsafe { sys::let_go(self.addr(slot as u64 * SEG + from), len as usize) };
         sys::drop_cache(file, from, len);
@@ -773,7 +814,7 @@ impl Log {
     /// Is the record at off as it was written? For whoever makes a copy, which gets a checksum of its own.
     pub fn intact(&self, off: u64) -> bool {
         let slot = (off / SEG) as usize;
-        self.valid(slot, off % SEG, self.segs[slot].used.load(Acquire) as u64).is_some()
+        self.valid(slot, off % SEG, self.segs[slot].used.load(Acquire) as u64).is_some() || self.patches.has(slot) && self.valid_in_file(slot, off % SEG)
     }
     /// rec() for walking through a segment that may be damaged. None: there is no telling where the next record begins.
     pub fn step(&self, off: u64) -> Option<Rec<'_>> {
@@ -856,15 +897,27 @@ impl Log {
     /// Appends a record. It is visible to every thread at once and on disk after the next sync. On a member of a replica set
     /// it gets a trailer with what oplog::note() said about the write.
     pub fn put(&self, kind: u32, coll: u32, rid: u32, data: &[u8]) -> Res<Place> {
+        self.put_hashed(kind, coll, rid, data, None)
+    }
+    /// Hashes documents that are about to be written one by one, for put_hashed(): together that takes much less time.
+    /// `rid`: the record id that each will probably get.
+    pub fn hash_ahead(&self, docs: &[&[u8]], rid: impl Fn(usize) -> u32) -> Vec<(u32, u64)> {
+        if self.replicated() {
+            return vec![]; // their records say more than this
+        }
+        let all: Vec<_> = docs.iter().enumerate().map(|(n, data)| (seed(New { kind: PUT, coll: 0, rid: rid(n), data, op: None, hashed: None }.head(), rid(n)), *data)).collect();
+        crate::bson::hash_all(&all).into_iter().enumerate().map(|(n, h)| (rid(n), h)).collect()
+    }
+    pub fn put_hashed(&self, kind: u32, coll: u32, rid: u32, data: &[u8], hashed: Hashed) -> Res<Place> {
         if self.repl.load(Relaxed) && coll & LOCAL == 0 {
             return crate::oplog::noted(kind, |flags, extras| self.put_op(kind, coll, rid, data, flags, extras));
         }
-        let new = New { kind, coll, rid, data, op: None };
+        let new = New { kind, coll, rid, data, op: None, hashed: hashed.filter(|_| kind == PUT) };
         let sum = new.sum();
         self.append(&mut self.tail.lock().unwrap(), &new, sum, kind == DEL)
     }
     fn put_op(&self, kind: u32, coll: u32, rid: u32, data: &[u8], flags: u32, extras: &[u8]) -> Res<Place> {
-        let mut new = New { kind, coll, rid, data, op: Some((extras, Stamp { ts: 0, wall: 0, term: 0, flags })) };
+        let mut new = New { hashed: None, kind, coll, rid, data, op: Some((extras, Stamp { ts: 0, wall: 0, term: 0, flags })) };
         let sum = new.sum();
         let mut t = self.tail.lock().unwrap();
         let s = t.next(1)?;
@@ -879,7 +932,7 @@ impl Log {
     }
     /// put() for the cleaner, which frees more than it writes and may use the spare space. Copies are not in the oplog.
     pub fn keep(&self, kind: u32, coll: u32, rid: u32, data: &[u8]) -> Res<u64> {
-        let new = New { kind, coll, rid, data, op: None };
+        let new = New { kind, coll, rid, data, op: None, hashed: None };
         let sum = new.sum();
         self.append(&mut self.tail.lock().unwrap(), &new, sum, true).map(|p| p.off)
     }
@@ -925,7 +978,7 @@ impl Log {
         if stamp.ts < t.last.ts || stamp.ts == t.last.ts && !inside {
             return err(1, "a record from another member is older than what is here");
         }
-        let new = New { kind: r.kind | if r.part { PART } else { 0 }, coll: r.coll, rid: r.rid, data: r.data, op: Some((r.extras(), stamp)) };
+        let new = New { hashed: None, kind: r.kind | if r.part { PART } else { 0 }, coll: r.coll, rid: r.rid, data: r.data, op: Some((r.extras(), stamp)) };
         let sum = new.sum();
         t.group = inside;
         let p = self.append(t, &new, sum, inside)?;
@@ -952,6 +1005,7 @@ impl Log {
         }
         if t.pos + size > t.alloc {
             self.extend(t, size)?;
+            self.room.store(self.written() + t.alloc - t.pos, Relaxed);
         }
         if t.pos + size > t.window {
             let end = (t.pos + size).div_ceil(CHUNK) * CHUNK;
@@ -985,7 +1039,7 @@ impl Log {
         // whoever reads the log without its lock may go up to here
         s.used.store(t.pos as u32, Release);
         match new.kind & 3 {
-            PUT => _ = s.live.fetch_add(size as u32, Relaxed),
+            PUT | PATCH => _ = s.live.fetch_add(size as u32, Relaxed),
             DEL => _ = s.tomb.fetch_add(size as u32, Relaxed),
             _ => {}
         }
@@ -1199,6 +1253,7 @@ impl Log {
         h[16..24].copy_from_slice(&t.pos.to_le_bytes());
         h[24] = t.group as u8;
         h[25] = FORMAT;
+        h[26..30].copy_from_slice(&if t.patching { PATCHED } else { 0 }.to_le_bytes());
         h[30] = self.has_list.load(Relaxed) as u8;
         h[48..56].copy_from_slice(&t.last.ts.to_le_bytes());
         h[56..60].copy_from_slice(&t.last.term.to_le_bytes());
@@ -1239,10 +1294,13 @@ impl Log {
         i.live.store(0, Relaxed);
         i.tomb.store(0, Relaxed);
         i.chain.store(0, Relaxed);
+        i.shown.store(false, Relaxed);
+        self.checked(slot);
         i.seq.store(t.seq + 1, Release);
         self.newest.store((t.seq + 1) * SLOTS as u64 + slot as u64, Release);
         (t.slot, t.seq, t.pos, t.alloc, t.file, t.dir_dirty) = (slot, t.seq + 1, SHDR, alloc, file, true);
         (t.window, t.pushed, t.filled, t.old) = (window, SHDR, 0, false);
+        t.patched = std::mem::take(&mut t.patching);
         self.measure();
         Ok(())
     }
@@ -1264,6 +1322,10 @@ impl Log {
         if self.written().saturating_sub(self.pushed.load(Acquire)) > bytes {
             self.push();
         }
+    }
+    /// Whoever writes so much may have to get room in the files first, or to wait for someone who does.
+    pub fn short_of_room(&self, bytes: usize) -> bool {
+        self.written.load(Relaxed) + 2 * bytes as u64 + (512 << 10) > self.room.load(Relaxed) || self.holding.load(Relaxed) != 0
     }
     pub fn all_pushed(&self) -> bool {
         self.pushed.load(Acquire) >= self.written()
@@ -1319,8 +1381,11 @@ impl Log {
             for p in parts.iter().filter(|_| !sys::DIRECT) {
                 p.file.write_all_at(self.bytes(p.slot, p.from, p.to), p.from)?;
                 let (a, b) = (p.from / CHUNK * CHUNK, if p.last { SEG } else { p.to / CHUNK * CHUNK });
-                if a < b {
+                if a < b && !self.map_patched(p.slot, &p.file, a, b)? {
                     self.map(p.slot, &p.file, a, b)?;
+                }
+                if p.last {
+                    self.segs[p.slot].shown.store(true, Release);
                 }
             }
             Ok(())
@@ -1718,6 +1783,7 @@ impl Log {
     /// Puts plain reserved address space back in place of a segment's file.
     fn unmap(&self, slot: usize) -> io::Result<()> {
         self.packs.take_off(slot);
+        self.patches.drop_slot(slot);
         // SAFETY: a part of our own reservation that nobody reads any more.
         unsafe { sys::clear(self.addr(slot as u64 * SEG), SEG as usize) }
     }

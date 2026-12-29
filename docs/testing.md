@@ -13,7 +13,8 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `cargo test` | index tree, regular expressions, password hashes, roles, JavaScript |
 | `tests/cases/js.py` | 887 cases of server-side JavaScript that are run on KalkiDB and MongoDB and compared |
 | `tests/crash.py` | kills the server or cuts its power (`powercut.c`), also on a disk that is slow to flush, and checks every confirmed write, and every index that a client was told of |
-| `tests/saved.py` | indexes saved on disk, also damaged, old and swapped files and those in backups made under load, must say what indexes built from the documents say |
+| `tests/smallchanges.py` | small changes in large documents, beside replacements, deletes and cleaning: every document must be right by `_id`, in a scan and by indexes, also after stops, kills, power cuts and repairs, and with `--compress` |
+| `tests/saved.py` | what a start takes from disk (`*.idx`, `start`) must say what indexes built from the documents say, also with damaged, old and swapped files, a disk that returns other bytes, and backups made under load |
 | `tests/embedded/library.c` | the library: opening and closing at any time, forks, two processes on one directory, threads with little room |
 | `tests/embedded/failing.c` | the library on a disk that fails: every command gets an answer, other databases go on, and what was confirmed is there after opening again |
 | `tests/embedded/bridge.c` | lets the library answer in the place of the server, so that most tests here can run against it: give them `target/bridge` as the server |
@@ -32,6 +33,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/image.py` | the Docker image as [docker.md](docker.md) says to run it: sign-in, health, stops, kills, TLS, backups |
 | `installer/check.py` | the downloads on other Linux systems, in Docker: installing, the basics, a kill, an update and removing |
 | `tests/waits.py` | makes commands wait for each reason there is, and checks that the server names it |
+| `tests/stall.py` | the disk stands still for a while (`stall.c`): clients that read must go on, and every confirmed write must be there |
 | `tests/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory, a cold start with more data than memory |
 | `tests/shrink.py` | compressed data files (`--compress`) on a small disk: every document comes back as it was, also after kills, and a full disk refuses writes and takes them again after deletes |
 | `tests/catalog.py` | collections are made, changed, renamed and dropped, and roles given and taken, on a slow disk (`fail.c`): once a client has its answer all others must see the change, transactions must see all of it or nothing, and nobody else may wait for the disk |
@@ -77,6 +79,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/columnspeed.py` | 951 combinations of filter and query must not take longer with columns than without, alone and beside writers. For a release build, on a machine that does nothing else |
 | `tests/shares.py` | many large sorts and groups at once with little memory must all get their answers, also when the indexes have taken what they may |
 | `tests/shell.py` | the [shell](shell.md): scripts, options, signing in, TLS, a set that changes its primary, and the prompt on a terminal. With `--mongosh "npx mongosh"`, 147 commands must also show what the real `mongosh` shows |
+| `tests/logs.py` | the [log files](logs.md), with a debug build: each kind of error, crash and slow query is in them, no value of a document or query is, an exported time frame has its lines and no others, and full, broken or missing files never stop the server |
 | `tests/cli.py` | each operation of the [command line](cli.md) against a server: what it prints, the numbers it ends with, `--readOnly`, limits, transactions, changes and signing in |
 | `tests/oplogdiff.py` | random updates must be told in the oplog as MongoDB tells them |
 | `tests/nextpage.py` | the next page of a sorted list, `{$or: [{a: {$gt: x}}, {a: x, _id: {$gt: y}}]}` with random branches, indexes and values of every type: the answer must be a scan's, also in transactions and beside writers, and a page far from the start must read no more than the first |

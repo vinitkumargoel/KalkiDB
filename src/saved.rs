@@ -27,6 +27,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
 use std::time::{Duration, Instant};
 
+mod image;
+pub use image::{Left, fast};
+
 const MAGIC: &[u8; 8] = b"KALKIDX1";
 /// All the source this program is made of: another one may make other keys. See build.rs.
 const SOURCE: &str = env!("KALKIDB_SOURCE");
@@ -64,6 +67,10 @@ pub struct Kept {
     defs: u64,
     /// When it was last written, or that failed.
     at: Option<Instant>,
+    /// It has tables (saved/image.rs), some of which may not have been read yet.
+    pages: Option<Arc<crate::lazy::Pages>>,
+    /// Where they are, if they say just what is in memory as long as nothing changes.
+    tables: Option<crate::lazy::Piece>,
 }
 fn path(dir: &Path, id: u32) -> PathBuf {
     dir.join(format!("{id:08x}.idx"))
@@ -191,7 +198,7 @@ fn write(c: &Coll, log: &Log, to: &Path, busy: bool) -> io::Result<Option<Kept>>
     if busy {
         o.file.sync_data()?;
     }
-    Ok(Some(Kept { mark: Some(mark), seq: end.seq, defs, at: Some(Instant::now()) }))
+    Ok(Some(Kept { mark: Some(mark), seq: end.seq, defs, at: Some(Instant::now()), pages: None, tables: None }))
 }
 /// What an index knows about its keys besides them. It only ever learns more, so this is true of all keys copied before.
 fn flags(i: &Index) -> Vec<u8> {
@@ -239,16 +246,40 @@ pub struct Found {
     /// Where to read on.
     at: u64,
     sum: u64,
+    /// It has tables instead of frames.
+    tables: bool,
+}
+/// Reads one or the other.
+enum Source {
+    Frames(In),
+    Tables(image::Frames),
+}
+impl Source {
+    fn next(&mut self) -> Option<u8> {
+        match self {
+            Source::Frames(f) => f.next(),
+            Source::Tables(f) => f.next(),
+        }
+    }
+    fn b(&self) -> &[u8] {
+        match self {
+            Source::Frames(f) => &f.b,
+            Source::Tables(f) => &f.b,
+        }
+    }
 }
 fn head(path: &Path) -> Option<(Found, Points)> {
     let mut f = In { file: File::open(path).ok()?, sum: 0, b: vec![] };
     let mut m = [0; 8];
     f.file.read_exact(&mut m).ok()?;
+    if m == *image::TABLES {
+        return image::found(path).filter(|f| path == self::path(path.parent().unwrap_or(path), f.0.id));
+    }
     if m != *MAGIC || f.next()? != b'H' || f.b.len() < 53 || rd64(&f.b[1..]) != SOURCE.parse().ok()? {
         return None;
     }
     let from = f.b[53..].chunks_exact(PLACE).map(place).collect();
-    let found = Found { path: path.into(), id: rd32(&f.b[9..]), uuid: f.b[13..29].try_into().ok()?, key: std::array::from_fn(|i| rd64(&f.b[29 + 8 * i..])), at: f.file.stream_position().ok()?, sum: f.sum };
+    let found = Found { path: path.into(), id: rd32(&f.b[9..]), uuid: f.b[13..29].try_into().ok()?, key: std::array::from_fn(|i| rd64(&f.b[29 + 8 * i..])), at: f.file.stream_position().ok()?, sum: f.sum, tables: false };
     // (reading it all will tell whether this is really the last frame)
     let mut last = [0; END];
     f.file.seek(io::SeekFrom::End(-(END as i64))).ok()?;
@@ -305,7 +336,7 @@ impl Found {
         let mut changed = vec![];
         for (p, rid) in d.ids.all().enumerate() {
             match d.ids.off(rid) {
-                Some(off) if known.has(off) => {
+                Some(off) if known.has(off) && d.patched.get(&rid).is_none_or(|p| known.has(*p)) => {
                     good.bits[p / 64] |= 1 << (p % 64);
                     good.n += 1;
                 }
@@ -330,14 +361,19 @@ impl Found {
             }
         };
         let have = if all.len() == defs.iter().filter(|d| steady(d)).count() { shapes(defs.iter().map(|d| d.to_doc()).collect::<Vec<_>>().iter().map(|x| &x[..])) } else { 0 };
-        *d.kept.get_mut().unwrap() = Kept { mark: Some(d.changes().wrapping_sub(lacks as u64)), seq: points.end.seq, defs: have, at: None };
+        *d.kept.get_mut().unwrap() = Kept { mark: Some(d.changes().wrapping_sub(lacks as u64)), seq: points.end.seq, defs: have, at: None, pages: None, tables: None };
         Some(all)
     }
     /// Returns the indexes, and how many documents the file knew nothing of, or too much.
     fn read(&self, d: &mut Data, log: &Log, defs: &[Def], good: &Good, changed: &[u32], end: Point) -> Result<(HashMap<usize, Index>, usize), &'static str> {
         const DAMAGED: &str = "it is damaged";
-        let mut f = In { file: File::open(&self.path).map_err(|_| DAMAGED)?, sum: self.sum, b: vec![] };
-        f.file.seek(io::SeekFrom::Start(self.at)).map_err(|_| DAMAGED)?;
+        let mut f = if self.tables {
+            Source::Tables(image::Frames::open(&self.path).ok_or(DAMAGED)?)
+        } else {
+            let mut f = In { file: File::open(&self.path).map_err(|_| DAMAGED)?, sum: self.sum, b: vec![] };
+            f.file.seek(io::SeekFrom::Start(self.at)).map_err(|_| DAMAGED)?;
+            Source::Frames(f)
+        };
         let shapes: Vec<Vec<u8>> = defs.iter().map(|d| if steady(d) { shape(&d.to_doc()) } else { vec![] }).collect();
         let (mut last, mut kept, mut stale) = (0, 0, 0);
         let same = self.key == *hash_key(None);
@@ -347,7 +383,7 @@ impl Found {
         loop {
             match f.next().ok_or(DAMAGED)? {
                 b'P' => {
-                    for e in f.b[1..].chunks_exact(8) {
+                    for e in f.b()[1..].chunks_exact(8) {
                         let (h, rid) = (rd32(e), rd32(&e[4..]));
                         if h < last || h >> 30 != 0 {
                             return Err("its list of _ids is out of order");
@@ -364,23 +400,23 @@ impl Found {
                     }
                 }
                 b'D' => {
-                    let s = shape(validate(&f.b[1..]).map_err(|_| DAMAGED)?);
+                    let s = shape(validate(&f.b()[1..]).map_err(|_| DAMAGED)?);
                     now = shapes.iter().position(|x| *x == s).map(|i| (i, Loader::new(), vec![]));
                 }
                 b'L' => {
                     if let Some((_, l, bad)) = &mut now {
-                        l.add(&f.b[1..], |rid| good.has(d.ids.place(rid)), bad).ok_or("an index is out of order")?;
+                        l.add(&f.b()[1..], |rid| good.has(d.ids.place(rid)), bad).ok_or("an index is out of order")?;
                     }
                 }
                 b'F' => {
                     if let Some((i, l, bad)) = now.take()
-                        && let Some(x) = finish(d, log, &defs[i], l, bad, good.n + changed.len(), validate(&f.b[1..]).map_err(|_| DAMAGED)?, changed)?
+                        && let Some(x) = finish(d, log, &defs[i], l, bad, good.n + changed.len(), validate(&f.b()[1..]).map_err(|_| DAMAGED)?, changed)?
                     {
                         all.insert(i, x);
                     }
                 }
                 b'X' => now = None,
-                b'E' if f.b.len() == 1 + PLACE && place(&f.b[1..]) == end => break,
+                b'E' if f.b().len() == 1 + PLACE && place(&f.b()[1..]) == end => break,
                 _ => return Err(DAMAGED),
             }
         }
@@ -391,14 +427,9 @@ impl Found {
         Ok((all, changed.len().max(stale)))
     }
 }
-/// Completes a loaded index. None: it has to be built, as most of it has changed.
-fn finish(d: &Data, log: &Log, def: &Def, l: Loader, bad: Vec<Vec<u8>>, docs: usize, flags: &[u8], changed: &[u32]) -> Result<Option<Index>, &'static str> {
-    const ODD: &str = "an index does not say what it must";
-    let mut i = Index::new(Def::parse(&def.to_doc()).map_err(|_| ODD)?);
-    i.tree = l.done();
-    if bad.len() > i.tree.len / 2 {
-        return Ok(None);
-    }
+const ODD: &str = "an index does not say what it must";
+/// An index that knows what flags() has written.
+fn known(mut i: Index, flags: &[u8]) -> Result<Index, &'static str> {
     i.multikey = opt_bool(flags, "multikey", false);
     i.cut = opt_bool(flags, "cut", false);
     let list = |k: &[u8]| get(flags, k).map(|e| e.items().map(|x| V::of(x)).collect::<Vec<_>>());
@@ -410,6 +441,16 @@ fn finish(d: &Data, log: &Log, def: &Def, l: Loader, bad: Vec<Vec<u8>>, docs: us
     }
     i.seen.iter_mut().zip(seen).for_each(|(a, b)| *a.get_mut() = b as u8);
     i.paths = list(b"paths").ok_or(ODD)?.iter().filter_map(|x| x.el().as_str().map(Box::from)).collect();
+    Ok(i)
+}
+/// Completes a loaded index. None: it has to be built, as most of it has changed.
+fn finish(d: &Data, log: &Log, def: &Def, l: Loader, bad: Vec<Vec<u8>>, docs: usize, flags: &[u8], changed: &[u32]) -> Result<Option<Index>, &'static str> {
+    let mut i = Index::new(Def::parse(&def.to_doc()).map_err(|_| ODD)?);
+    i.tree = l.done();
+    if bad.len() > i.tree.len / 2 {
+        return Ok(None);
+    }
+    i = known(i, flags)?;
     for k in &bad {
         if !i.tree.remove(k) {
             return Err("an index lacks a key");
@@ -458,11 +499,15 @@ fn tested(d: &Data, log: &Log, all: &HashMap<usize, Index>) -> bool {
 
 impl Db {
     /// Saves the indexes of collections that have changed a good deal since that was last done. `closing`: the server stops, and all
-    /// writes are on disk already. Then a small difference is enough, and nothing has to wait.
+    /// writes are on disk already. Then everything is saved as it is, for a start that need not read the data.
     pub fn save_indexes(&self, closing: bool) {
         let _one = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         if crate::gate::shut() {
             return; // someone copies the files
+        }
+        // (where the newest segment is written through a map, the time of its last change says little)
+        if closing && !crate::sys::DIRECT {
+            return self.leave();
         }
         let all: Vec<Arc<Coll>> = self.catalog().iter().flat_map(|c| c.colls.values().cloned()).collect();
         let full = self.log.tight();

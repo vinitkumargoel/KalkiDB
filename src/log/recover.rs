@@ -262,6 +262,7 @@ impl Log {
                 break;
             }
             log.segs[slot].used.store(pos as u32, Relaxed);
+            log.checked(slot);
             let is_last = i + 1 == seqs.len();
             if !is_last {
                 let next = found.get(&(seq + 1));
@@ -391,43 +392,54 @@ impl Log {
         }
         log.marks = Mutex::new(marks);
         log.segs.iter().enumerate().filter(|(_, s)| s.seq.load(Relaxed) != 0).for_each(|(slot, _)| log.advise(slot, sys::Read::Usual));
-        log.measure();
-        log.cold.store(if log.wide.load(Relaxed) { COLD } else { 0 }, Relaxed);
-        for a in [&log.ts, &log.safe_ts] {
+        log.go_on(last, &taken, newest, None)?;
+        Ok(log)
+    }
+    /// Gets everything ready for new records, which go behind the last segment. `old`: everything is on disk, and whether that segment
+    /// is of an older format.
+    pub(super) fn go_on(&mut self, last: Option<(usize, u64, u64, File)>, taken: &[bool], newest: Stamp, old: Option<bool>) -> io::Result<()> {
+        self.measure();
+        self.cold.store(if self.wide.load(Relaxed) { COLD } else { 0 }, Relaxed);
+        for a in [&self.ts, &self.safe_ts] {
             a.store(newest.ts, Relaxed);
         }
-        let t = log.tail.get_mut().unwrap();
+        let t = self.tail.get_mut().unwrap();
         (t.last, t.since, t.clock, t.pushed_ts) = (newest, newest.ts, newest.ts, newest.ts);
         t.next_slot = taken.iter().rposition(|&x| x).map_or(0, |i| i + 1);
         t.free = (0..t.next_slot).filter(|&i| !taken[i]).map(|i| i as u32).collect();
         if let Some((slot, seq, pos, file)) = last {
             (t.slot, t.seq, t.pos, t.alloc, t.file) = (slot, seq, pos, pos, Arc::new(file));
-            t.file.sync_all()?;
-            sys::sync_dir(&log.dir)?;
-            let old = log.format(slot) < FORMAT;
+            if old.is_none() {
+                t.file.sync_all()?;
+                sys::sync_dir(&self.dir)?;
+            }
+            let old = old.unwrap_or_else(|| self.format(slot) < FORMAT);
             if sys::DIRECT {
                 let room = SEG.min((pos + 1).next_multiple_of(sys::GRAIN));
-                log.unmap(slot)?;
-                let t = log.tail.get_mut().unwrap();
+                self.unmap(slot)?;
+                let t = self.tail.get_mut().unwrap();
                 sys::reserve_room(&t.file, pos, room)?;
                 // it is not full after all, if it once was
                 t.file.write_all_at(&[0; 4], 44)?;
                 (t.alloc, t.window, t.pushed, t.old) = (room, SEG, pos, old);
                 let file = t.file.clone();
-                log.map_to_write(slot, &file, 0, room)?;
-                return Ok(log);
+                self.map_to_write(slot, &file, 0, room)?;
+                return Ok(());
             }
             // the window starts at the chunk the next record goes to, with what the file has of it
             let from = pos / CHUNK * CHUNK;
-            let have = log.bytes(slot, from, pos).to_vec();
+            let patched = rd32(self.bytes(slot, 26, 30)) & PATCHED != 0;
+            let have = self.bytes(slot, from, pos).to_vec();
             if from < SEG {
-                log.lay(slot, from, SEG.min(from + CHUNK))?; // else it is full, and there is nothing to lay
+                self.lay(slot, from, SEG.min(from + CHUNK))?; // else it is full, and there is nothing to lay
             }
             // SAFETY: just laid there, and nobody else has the log yet.
-            unsafe { std::ptr::copy_nonoverlapping(have.as_ptr(), log.addr(slot as u64 * SEG + from), have.len()) };
-            let t = log.tail.get_mut().unwrap();
+            unsafe { std::ptr::copy_nonoverlapping(have.as_ptr(), self.addr(slot as u64 * SEG + from), have.len()) };
+            let t = self.tail.get_mut().unwrap();
             (t.window, t.pushed, t.old) = (SEG.min(from + CHUNK), pos, old);
+            t.patched = patched;
+            self.segs.iter().enumerate().filter(|(i, s)| *i != slot && s.seq.load(Relaxed) != 0).for_each(|(_, s)| s.shown.store(true, Relaxed));
         }
-        Ok(log)
+        Ok(())
     }
 }

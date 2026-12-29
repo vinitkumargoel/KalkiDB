@@ -340,6 +340,7 @@ pub fn waited(why: Why, since: Instant, t: Option<&Tail>, tell: bool) {
         o.date("ts", now_ms());
         o.str("client", t.who.addr.rsplit_once(':').map_or("", |x| x.0));
         o.end(d);
+        crate::diary::slow(&o, None, 0);
         crate::recent::add(o.into());
     }
 }

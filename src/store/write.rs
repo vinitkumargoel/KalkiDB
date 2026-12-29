@@ -66,10 +66,14 @@ impl Data {
     }
     /// Stores a new document, which must have an _id. WAIT: a transaction is in the way.
     pub fn insert(&mut self, log: &Log, c: &Coll, doc: &[u8]) -> Res<u32> {
+        self.insert_hashed(log, c, doc, None)
+    }
+    /// insert() of a document whose hash is known.
+    pub fn insert_hashed(&mut self, log: &Log, c: &Coll, doc: &[u8], hashed: Hashed) -> Res<u32> {
         if log.replicated() {
             oplog::describe(c, None, Some(doc), false);
         }
-        self.insert_by(log, c, doc, 0, None, |k, r, d| log.put(k, c.id, r, d))
+        self.insert_by(log, c, doc, 0, None, |k, r, d| log.put_hashed(k, c.id, r, d, hashed))
     }
     /// insert() on behalf of transaction `me` (0: none), with its own way into the log. `at`: the record id another member chose.
     pub fn insert_by(&mut self, log: &Log, c: &Coll, doc: &[u8], me: u64, at: Option<u32>, mut put: impl FnMut(u32, u32, &[u8]) -> Res<Place>) -> Res<u32> {
@@ -197,6 +201,40 @@ impl Data {
         }
         Ok(())
     }
+    /// The version of a document at `off` has been replaced. `keep`: a snapshot may still read it.
+    fn unpatch(&mut self, log: &Log, rid: u32, off: u64, keep: bool) {
+        if self.patched.is_empty() {
+            return;
+        }
+        match self.patched.remove(&rid) {
+            Some(p) if keep => log.dead(p),
+            Some(p) => log.unpatch(off, p),
+            None => {}
+        }
+    }
+    /// Changes a few bytes of a document in place. `paths`: the fields that they belong to. False: that is not possible here, nothing
+    /// was done, and the document has to be written whole.
+    pub fn tweak(&mut self, log: &Log, c: &Coll, rid: u32, edits: &[Edit], paths: &[&[Box<[u8]>]]) -> Res<bool> {
+        // whoever follows the log wants whole documents, and snapshots want the old one
+        if log.replicated() || self.extra.is_some() || c.capped.is_some() {
+            return Ok(false);
+        }
+        if !self.trees(rid).all(|i| i.def.apart(paths)) {
+            let mut new = self.doc(log, rid).unwrap().to_vec();
+            edits.iter().for_each(|(at, b)| new[*at as usize..][..b.len()].copy_from_slice(b));
+            return self.replace_how(log, c, rid, &new, 0, edits, |k, r, d| log.put(k, c.id, r, d)).map(|_| true);
+        }
+        let off = self.ids.off(rid).unwrap();
+        work::check()?;
+        work::change()?;
+        let Some(p) = log.patch(c.id, rid, off, self.patched.get(&rid).copied(), edits)? else { return Ok(false) };
+        if let Some(old) = self.patched.insert(rid, p) {
+            log.dead(old);
+        }
+        self.ids.changed(rid, off);
+        self.ver += 1;
+        Ok(true)
+    }
     /// Swaps a document for its new version (same _id).
     pub fn replace(&mut self, log: &Log, c: &Coll, rid: u32, doc: &[u8]) -> Res<()> {
         self.claimed(rid, 0)?;
@@ -205,7 +243,12 @@ impl Data {
         }
         self.replace_by(log, c, rid, doc, 0, |k, r, d| log.put(k, c.id, r, d))
     }
-    pub fn replace_by(&mut self, log: &Log, c: &Coll, rid: u32, doc: &[u8], me: u64, mut put: impl FnMut(u32, u32, &[u8]) -> Res<Place>) -> Res<()> {
+    pub fn replace_by(&mut self, log: &Log, c: &Coll, rid: u32, doc: &[u8], me: u64, put: impl FnMut(u32, u32, &[u8]) -> Res<Place>) -> Res<()> {
+        self.replace_how(log, c, rid, doc, me, &[], put)
+    }
+    /// The same. If `edits` say all that is new in it, the log gets only those where that is possible.
+    #[allow(clippy::too_many_arguments)]
+    fn replace_how(&mut self, log: &Log, c: &Coll, rid: u32, doc: &[u8], me: u64, edits: &[Edit], mut put: impl FnMut(u32, u32, &[u8]) -> Res<Place>) -> Res<()> {
         let old_off = self.ids.off(rid).unwrap();
         let old = log.rec(old_off).data;
         let mut change = vec![];
@@ -251,7 +294,9 @@ impl Data {
         }
         Self::storable(doc)?;
         work::change()?;
-        let p = put(PUT, rid, doc)?;
+        let had = old.len();
+        let patch = if edits.is_empty() { None } else { log.patch(c.id, rid, old_off, self.patched.get(&rid).copied(), edits)? };
+        let p = if patch.is_some() { Place { off: old_off, ts: 0, keep: false } } else { put(PUT, rid, doc)? };
         self.busy = true;
         self.ids.changed(rid, p.off);
         let moves = !change.is_empty();
@@ -274,9 +319,16 @@ impl Data {
             }
         }
         self.busy = false;
-        self.bytes = self.bytes + doc.len() as u64 - old.len() as u64;
+        self.bytes = self.bytes + doc.len() as u64 - had as u64;
         self.ver += 1;
+        if let Some(at) = patch {
+            if let Some(was) = self.patched.insert(rid, at) {
+                log.dead(was);
+            }
+            return Ok(());
+        }
         log.dead(old_off);
+        self.unpatch(log, rid, old_off, p.keep);
         if p.keep {
             self.remember(log, |x| {
                 x.replaced(rid, p.ts, old_off, moves);
@@ -364,6 +416,7 @@ impl Data {
         }
         self.ver += 1;
         log.dead(off);
+        self.unpatch(log, rid, off, p.keep);
         if p.keep {
             self.remember(log, |x| {
                 x.replaced(rid, p.ts, off, true);

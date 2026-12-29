@@ -34,12 +34,18 @@ impl WriteErrors {
         }
         self.buf.end(d);
         self.n += 1;
+        if self.n == 1 && e.code != shard::MOVES {
+            crate::diary::met(&e, 1);
+        }
         self.moves += (e.code == shard::MOVES) as usize;
         Ok(())
     }
     pub(super) fn finish(self, cx: &mut Cx, o: &mut Vec<u8>) {
         // the router takes a document to its new shard, which does not end a transaction
         cx.failed |= self.n > self.moves;
+        if self.n > 1 {
+            crate::diary::count(self.n - self.moves);
+        }
         if self.n > 0 && !cx.silent() {
             let a = o.begin_el(ARRAY, b"writeErrors");
             o.extend_from_slice(&self.buf);
@@ -124,6 +130,27 @@ impl Ahead {
     /// Is the document at this place ready, as far as is known?
     fn ready(&self, i: usize) -> bool {
         self.covers(i) && self.bits[(i - self.from) / 64] >> ((i - self.from) % 64) & 1 == 1
+    }
+}
+/// Smaller documents gain nothing by it: the processor begins the next hash by itself while it ends one.
+const HASH_AHEAD: usize = 2 << 10;
+/// The hashes of the next few documents, as they came. They take the time of one or two.
+fn hash_ahead<'d>(db: &crate::store::Db, d: &mut crate::store::Data, docs: impl Iterator<Item = (usize, &'d [u8])>) -> VecDeque<(&'d [u8], (u32, u64))> {
+    let mut size = 0;
+    let next: Vec<&[u8]> = docs
+        .map(|x| x.1)
+        .take(16)
+        .enumerate()
+        .take_while(|(n, doc)| {
+            let go = *n < 4 || size < AHEAD;
+            size += doc.len();
+            go
+        })
+        .map(|x| x.1)
+        .collect();
+    match d.ids.next_rids().filter(|_| next.len() > 1) {
+        Some(rid) => next.iter().copied().zip(db.log.hash_ahead(&next, rid)).collect(),
+        None => VecDeque::new(),
     }
 }
 /// The document as it is stored: with an _id, first, and with the time in place of empty timestamps.
@@ -349,6 +376,8 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
             }
         }
         let mut size = 0;
+        // the hashes of the next documents
+        let mut hashes = VecDeque::new();
         for _ in 0..64 {
             if size > UNWRITTEN as usize {
                 break;
@@ -360,7 +389,15 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
                 continue;
             }
             size += doc.len();
-            let r = if ahead.ready(i) { Ok(doc) } else { ready(doc, stamp, &mut buf) }.and_then(|x| fit(&c, x, None, unchecked)).and_then(|x| Target::new(&mut d, db, &c, view.as_ref()).insert(&x));
+            if doc.len() >= HASH_AHEAD && hashes.is_empty() && view.is_none() && !group {
+                hashes = hash_ahead(db, &mut d, left.iter().copied().chain(docs.clone()));
+            }
+            let hashed = hashes.pop_front();
+            let r = if ahead.ready(i) { Ok(doc) } else { ready(doc, stamp, &mut buf) }.and_then(|x| fit(&c, x, None, unchecked)).and_then(|x| {
+                // of these very bytes, and not of a document before them that was left out
+                let hashed = hashed.filter(|h| std::ptr::eq(&*x, h.0)).map(|h| h.1);
+                Target::new(&mut d, db, &c, view.as_ref()).insert_hashed(&x, hashed)
+            });
             match r {
                 Ok(_) => {
                     report(i, Ok(()))?;
@@ -610,6 +647,11 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                         // these may take long for each document
                         let few = if matches!(u, Update::Pipe(_)) || get(s, at.u).is_some_and(|u| u.v.len() > 4096) { 1 } else { exec::FEW };
                         exec::change_many(db, &c, q2, &mut cx.run, few, &mut |d, rid, old| {
+                            if let Some(did) = d.tweak(rid, old, &u).map_err(|e| refused(e, by.0))? {
+                                changed += did as i64;
+                                hits += 1;
+                                return Ok(());
+                            }
                             let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
                             changed += (put(d, rid, old, &new, (wrote, u.replaces(old)), by)? | wrote) as i64;
                             hits += 1;
@@ -618,6 +660,9 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                         .map_err(|e| refused(e, by.0))?;
                         modified = changed;
                     } else if let Some(x) = exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| {
+                        if let Some(did) = d.tweak(rid, old, &u).map_err(|e| refused(e, by.0))? {
+                            return Ok(did);
+                        }
                         let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
                         Ok(put(d, rid, old, &new, (wrote, u.replaces(old)), by)? | wrote)
                     })
@@ -947,6 +992,23 @@ pub(super) fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     exec::emit(old, &proj, &q.filter, o)?;
                     return d.remove(rid, old);
                 };
+                // changed in place, if that can be done. What the answer shows of the old document has to be copied first, and what may
+                // refuse the command has to come before the change.
+                if !new || proj.is_none() {
+                    let at = o.len();
+                    if !new {
+                        o.raw(DOC, b"value", &[]);
+                        exec::emit(old, &proj, &q.filter, o)?;
+                    }
+                    if let Some(did) = d.tweak(rid, old, u).map_err(|e| refused(e, by.0))? {
+                        changed.set(did);
+                        if new {
+                            o.raw(DOC, b"value", d.d.doc(&db.log, rid).unwrap());
+                        }
+                        return Ok(());
+                    }
+                    o.truncate(at);
+                }
                 let (doc, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
                 changed.set(doc != old);
                 o.raw(DOC, b"value", &[]);

@@ -14,6 +14,8 @@ use std::time::Duration;
 pub const PAGE: usize = 4096;
 /// Can data files be compressed?
 pub const COMPRESSES: bool = true;
+/// Can the log have only the changed bytes of a document, see log/patch.rs?
+pub const PATCHES: bool = true;
 /// Is a block of a file written where it was before? (Not on btrfs, see on_btrfs().)
 pub const IN_PLACE: bool = true;
 /// Usage counts the most memory in units of so many parts of a kilobyte.
@@ -160,27 +162,6 @@ pub fn punctual() {
     // SAFETY: a plain call.
     unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1) };
 }
-fn attributes() -> Option<libc::sched_attr> {
-    const SIZE: u32 = size_of::<libc::sched_attr>() as u32;
-    // SAFETY: plain numbers, for which zero is a value.
-    let mut a: libc::sched_attr = unsafe { std::mem::zeroed() };
-    // SAFETY: the kernel writes no more than SIZE bytes into a. 0 is the calling thread.
-    (unsafe { libc::syscall(libc::SYS_sched_getattr, 0, &raw mut a, SIZE, 0) } == 0).then_some(a)
-}
-/// Gives the calling thread slices of so many nanoseconds, if the kernel can and nobody has chosen another way to schedule it.
-/// Before Linux 6.12 it can't.
-pub fn slices_of(ns: u64) -> bool {
-    let Some(mut a) = attributes().filter(|a| a.sched_policy == libc::SCHED_OTHER as u32) else { return false };
-    a.sched_runtime = ns;
-    if a.sched_nice >= 0 {
-        // threads that it starts for long commands get ordinary slices. They would lose a nice value below 0, too
-        a.sched_flags |= libc::SCHED_FLAG_RESET_ON_FORK as u64;
-    }
-    // SAFETY: a lives until the call returns, and says how long it is.
-    let set = unsafe { libc::syscall(libc::SYS_sched_setattr, 0, &raw const a, 0) } == 0;
-    // an older kernel takes the call and forgets the slice
-    set && attributes().is_some_and(|a| a.sched_runtime == ns)
-}
 
 // ---- files ----
 
@@ -301,6 +282,40 @@ pub unsafe fn lay_memory(at: *mut u8, n: usize) -> io::Result<()> {
     let r = unsafe { libc::mmap(at.cast(), n, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_POPULATE, -1, 0) };
     if r == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
+/// [super::map_file], but it may be written to: a page that is becomes our own copy, and the file stays as it is.
+/// # Safety
+/// As in [super::map_file].
+pub unsafe fn map_own(at: *mut u8, n: usize, file: &File, from: u64) -> io::Result<()> {
+    // SAFETY: the caller sees to it.
+    let r = unsafe { libc::mmap(at.cast(), n, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_FIXED | libc::MAP_NORESERVE, file.as_raw_fd(), from as i64) };
+    if r == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+/// [map_own], with something written into it before it is laid over `at`, all in one step: `write` gets where it is until then.
+/// # Safety
+/// Whoever reads there meanwhile must find the same bytes in the file with what `write` puts over it.
+pub unsafe fn map_own_with(at: *mut u8, n: usize, file: &File, from: u64, write: impl FnOnce(*mut u8)) -> io::Result<()> {
+    // SAFETY: a new mapping where the system finds room, which then moves. The caller sees to the rest.
+    unsafe {
+        let new = libc::mmap(std::ptr::null_mut(), n, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_NORESERVE, file.as_raw_fd(), from as i64);
+        if new == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        write(new.cast());
+        if libc::mremap(new, n, n, libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED, at.cast::<libc::c_void>()) == libc::MAP_FAILED {
+            let e = io::Error::last_os_error();
+            libc::munmap(new, n);
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+/// Pages of [map_own] show the file again, without what was written to them.
+/// # Safety
+/// Nobody needs that any more.
+pub unsafe fn disown(at: *mut u8, n: usize) {
+    // SAFETY: the caller sees to it.
+    unsafe { libc::madvise(at.cast(), n, libc::MADV_DONTNEED) };
+}
 /// Address space for a stack of which nothing can be used yet.
 pub fn reserve_stack(n: usize) -> io::Result<*mut u8> {
     // SAFETY: a new mapping, where the system finds room.
@@ -399,6 +414,12 @@ fn proc_kb(file: &str, key: &str) -> i64 {
 /// Kilobytes of this process: in memory, of those its own, those of files, and its address space.
 pub fn resident_kb() -> i64 {
     proc_kb("/proc/self/status", "VmRSS:")
+}
+/// Where the program begins in memory, which differs from start to start. 0: not known.
+pub fn program_base() -> usize {
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let name = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    maps.lines().find(|l| l.ends_with(&name)).and_then(|l| usize::from_str_radix(l.split('-').next()?, 16).ok()).unwrap_or(0)
 }
 pub fn own_kb() -> i64 {
     proc_kb("/proc/self/status", "RssAnon:")
@@ -529,24 +550,4 @@ pub fn cut_all(doors: bool) {
 pub fn end_now() -> ! {
     // SAFETY: it does not return.
     unsafe { libc::_exit(1) }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    const SLICE: u64 = 100_000;
-
-    #[test]
-    fn only_who_asks_has_short_slices() {
-        std::thread::spawn(|| {
-            assert!(attributes().is_none_or(|a| a.sched_runtime != SLICE));
-            if slices_of(SLICE) {
-                let nice = attributes().unwrap().sched_nice;
-                let of_its_own = std::thread::spawn(|| attributes().unwrap()).join().unwrap();
-                assert!(nice < 0 || of_its_own.sched_runtime != SLICE);
-                assert_eq!(of_its_own.sched_nice, nice);
-            }
-        })
-        .join()
-        .unwrap();
-    }
 }

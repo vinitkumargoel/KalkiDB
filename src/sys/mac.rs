@@ -19,6 +19,8 @@ use std::time::Duration;
 pub const PAGE: usize = if cfg!(target_arch = "aarch64") { 16384 } else { 4096 };
 /// Can data files be compressed? The unpacked blocks would need another way to come and go here.
 pub const COMPRESSES: bool = false;
+/// Can the log have only the changed bytes of a document, see log/patch.rs? A page of a map would need another way to become our own and to go back.
+pub const PATCHES: bool = false;
 /// Is a block of a file written where it was before? APFS writes everything to a new place.
 pub const IN_PLACE: bool = false;
 /// Usage counts the most memory in units of so many parts of a kilobyte.
@@ -335,6 +337,14 @@ pub unsafe fn lay_memory(at: *mut u8, n: usize) -> io::Result<()> {
     let r = unsafe { libc::mmap(at.cast(), n, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED, -1, 0) };
     if r == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
+// For small changes in large documents, see PATCHES. Never called.
+pub unsafe fn map_own(_: *mut u8, _: usize, _: &File, _: u64) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+pub unsafe fn map_own_with(_: *mut u8, _: usize, _: &File, _: u64, _: impl FnOnce(*mut u8)) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+pub unsafe fn disown(_: *mut u8, _: usize) {}
 /// Address space for a stack of which nothing can be used yet.
 pub fn reserve_stack(n: usize) -> io::Result<*mut u8> {
     super::reserve(n)
@@ -418,6 +428,14 @@ fn task() -> libc::proc_taskinfo {
 /// Kilobytes of this process: in memory, of those its own, those of files, and its address space.
 pub fn resident_kb() -> i64 {
     (task().pti_resident_size >> 10) as i64
+}
+/// How far the program is from where it was built to be, so that what is left of an address is the place that its symbols have.
+pub fn program_base() -> usize {
+    unsafe extern "C" {
+        fn _dyld_get_image_vmaddr_slide(image: u32) -> isize;
+    }
+    // SAFETY: asks about the first image, which is the program.
+    unsafe { _dyld_get_image_vmaddr_slide(0) as usize }
 }
 pub fn own_kb() -> i64 {
     (own_memory() >> 10) as i64

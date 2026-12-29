@@ -26,12 +26,16 @@ impl<'a> Target<'a> {
         Ok(())
     }
     pub fn insert(&mut self, doc: &[u8]) -> Res<u32> {
+        self.insert_hashed(doc, None)
+    }
+    /// `hashed`: see [crate::log::Log::hash_ahead].
+    pub fn insert_hashed(&mut self, doc: &[u8], hashed: crate::log::Hashed) -> Res<u32> {
         self.open()?;
         if self.view.is_some() {
             work::grow()?; // nothing can be refused any more when it commits
         }
         match self.view {
-            None => self.d.insert(&self.db.log, self.c, doc),
+            None => self.d.insert_hashed(&self.db.log, self.c, doc, hashed),
             Some(v) => v.txn.as_ref().unwrap().insert(self.d, &self.db.log, self.c, v.snap.ts, doc),
         }
     }
@@ -41,6 +45,18 @@ impl<'a> Target<'a> {
             None => self.d.replace(&self.db.log, self.c, rid, doc),
             Some(v) => v.txn.as_ref().unwrap().replace(self.d, &self.db.log, self.c, v.snap.ts, rid, old, doc),
         }
+    }
+    /// Carries out an update by changing the document in place, if it can be done that way. Says whether something changed.
+    /// None: nothing was done.
+    pub fn tweak(&mut self, rid: u32, old: &[u8], u: &crate::update::Update) -> Res<Option<bool>> {
+        if old.len() < crate::log::LEAST || self.view.is_some() || self.c.choosy.load(Acquire) || self.db.log.replicated() || crate::shard::on() {
+            return Ok(None);
+        }
+        let Some((edits, paths, forced)) = u.edits(old) else { return Ok(None) };
+        if edits.is_empty() {
+            return Ok(Some(forced));
+        }
+        Ok(self.d.tweak(&self.db.log, self.c, rid, &edits, &paths)?.then_some(true))
     }
     pub fn remove(&mut self, rid: u32, old: &[u8]) -> Res<()> {
         self.open()?;

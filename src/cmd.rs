@@ -64,7 +64,7 @@ use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 #[allow(unused_imports)] // some are for the embed build, or for other files alone
-pub use wire::{handle, LARGE, large, pack, sent, direct, MORE_TO_COME, EXHAUST};
+pub use wire::{handle, LARGE, large, name_of, only_reads, pack, sent, direct, MORE_TO_COME, EXHAUST};
 use wire::LONG;
 pub use args::{by_id, generic, options, known, collation, collate, hint, natural, sort};
 use args::{takes, unknown, names, STABLE, stable};
@@ -271,6 +271,7 @@ impl Server {
             crate::unread::tidy();
             crate::spare::tidy();
             crate::recent::tick(self);
+            crate::diary::tick(self);
             work::relief();
             work::shrunk();
             if let Ok(all) = self.db.catalog().map(|c| c.colls.values().cloned().collect::<Vec<_>>()) {
@@ -294,6 +295,9 @@ impl Server {
                 }
             }
             self.db.save_indexes(false);
+            if !more && let Some(off) = self.db.log.check_some() {
+                self.db.found_hurt(off);
+            }
             if self.repl.is_some() {
                 self.db.sessions.expire(&self.db);
             }
@@ -552,6 +556,7 @@ pub fn spec(name: &str) -> Option<Spec> {
 }
 
 pub fn write_error(e: &Err, o: &mut Vec<u8>) {
+    crate::diary::met(e, 0);
     o.f64("ok", 0.0);
     o.str("errmsg", &e.msg);
     if e.code == 0 {
@@ -666,7 +671,9 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         "getMore" => db == "admin" && opt_str(body, "collection") == Some("$cmd.aggregate"), // the rest of its list
         _ => false,
     });
-    if (sp.2 || test || sess.exhaust && name == "getMore") && !pooled {
+    // while the disk holds up a network thread, whatever changes something would hold up the others too
+    let stuck = crate::work::STUCK.load(Relaxed) && !only_reads(name.as_bytes());
+    if (sp.2 || test || stuck || sess.exhaust && name == "getMore") && !pooled {
         return Ran::Moves;
     }
     let (some, mut halt) = (std::cell::OnceCell::new(), Halt::No);
