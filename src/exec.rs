@@ -897,6 +897,34 @@ impl Cursor {
         let q = Query { filter: self.q.filter.clone(), ..Query::default() };
         Cursor { quick: self.quick.clone(), scan: Scan::new(Access::Scan { back: false }, &q), rids: false, skip: 0, left: -1, c: self.c.clone(), q, plan: self.plan.clone(), rings: None, list: None, more: false, rest: None, ver: None, done: false, size: (usize::MAX, usize::MAX), seen: 0, told: 0, next: cols::LEAST as u64 / 4, resumed: false, lot: None }
     }
+    /// How many keys lie where it is going to read, when it goes by one index.
+    pub fn span(&self, run: &mut Run) -> Res<Option<u64>> {
+        const STEP: usize = 1 << 18; // as in tally()
+        let [Access::Index { name, ranges, .. }] = &self.scan.access[..] else { return Ok(None) };
+        let mut n = 0;
+        for (lo, hi) in ranges {
+            let mut from = Some(lo.clone());
+            while let Some(key) = from.take() {
+                let d = self.c.look()?;
+                let Some(ix) = d.index(name).filter(|_| !self.gone(run)) else { return Ok(None) };
+                let (some, next) = ix.tree.count_on(&key, hi, STEP);
+                drop(d);
+                n += some as u64;
+                if next.is_some() {
+                    run.tick(some as i64 / 64)?;
+                }
+                from = next;
+            }
+        }
+        Ok(Some(n))
+    }
+    /// Another one like this one, which has read nothing yet. For one that broad() is true for, or that places() counts.
+    pub fn anew(&self) -> Cursor {
+        let mut c = self.again();
+        c.q.nulls = self.q.nulls;
+        c.scan = Scan::new(self.scan.access[0].clone(), &c.q);
+        c
+    }
     /// Has it read these places next, and then end. False: the collection ends before them.
     pub fn only(&mut self, from: usize, to: usize) -> Res<bool> {
         if from >= self.c.look()?.ids.len() {
