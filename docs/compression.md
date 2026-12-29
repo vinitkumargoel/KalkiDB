@@ -20,7 +20,7 @@ The size of full data files before compression, divided by the size after it. Me
 | Users, with 80 random letters each | 3.1 |
 | Texts of 100 to 900 words | 2.7 |
 
-`tests/shrink.py` checks that every document comes back as it was.
+`tests/disk/shrink.py` checks that every document comes back as it was.
 
 ## How it works
 

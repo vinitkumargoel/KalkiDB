@@ -21,7 +21,7 @@ import bson.raw_bson
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from dashboard import PW, ROOT, Bench, Web, same, servers
-from wire import Wire
+from common.wire import Wire
 
 MODERN = "2026-07-28"
 OLD = ["2025-11-25", "2025-06-18", "2025-03-26"]

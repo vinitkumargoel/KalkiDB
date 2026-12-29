@@ -15,7 +15,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "../harness"))
 import servers
-from wire import Lost, Refused, Wire
+from common.wire import Lost, Refused, Wire
 
 ROOT = {"createUser": "boss", "pwd": "pw", "roles": ["root"], "$db": "admin"}
 SECOND = {**ROOT, "createUser": "second"}
