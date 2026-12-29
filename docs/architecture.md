@@ -49,5 +49,5 @@ In this order:
 - **Errors** have MongoDB's name for their code, from `src/base/err.rs`. Plain numbers are for codes that MongoDB gives no name either.
 - **What is shared:** the clock, random numbers, what the server says (`report`), counted events, base64, the size of stacks and the kind of server in a cluster are in `base`; ids and
   the largest sizes of documents are in `types/bson.rs`. A `static` with a lock that databases share is renewed after a fork: write a `forked()` with
-  `base/fork.rs` and add it to the list in `embedded/embed.rs`.
+  `base/fork.rs` and add it to the list in `embedded/fork.rs`.
 - **Speed and behaviour are measured,** with the tests that [testing.md](testing.md) names.

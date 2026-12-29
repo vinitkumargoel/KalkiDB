@@ -1,7 +1,9 @@
 //! What the operating system does for the database: its calls stand here and nowhere else, except for the handlers of signals, which
-//! stay beside what they guard (fail.rs, log/packed.rs, main.rs), and fork (embed.rs).
+//! stay beside what they guard (fail.rs, log/packed.rs, startup/signals.rs, diary/crash.rs). fault.rs has what the first two share.
 //!
 //! There is a file for each system, with the same functions. unix.rs has those that Linux and macOS share.
+#[cfg(unix)]
+pub mod fault;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]

@@ -190,6 +190,14 @@ pub unsafe fn hide(at: *mut u8, n: usize) -> io::Result<()> {
     // SAFETY: the caller sees to it.
     check(unsafe { libc::mprotect(at.cast(), n, libc::PROT_NONE) })
 }
+/// Lets a part of what reserve_stack() gave be used.
+/// # Safety
+/// It is a part of that.
+#[cfg(feature = "embed")]
+pub unsafe fn use_stack(at: *mut u8, n: usize) -> io::Result<()> {
+    // SAFETY: the caller sees to it.
+    check(unsafe { libc::mprotect(at.cast(), n, libc::PROT_READ | libc::PROT_WRITE) })
+}
 /// Gives address space back.
 /// # Safety
 /// It came from [reserve], and nobody uses it any more.

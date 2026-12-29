@@ -1,7 +1,7 @@
 //! The database inside another program: opened like a file, with commands that run on the threads which give them. There is no
 //! network and no message around a command, only the command document and the reply document of MongoDB's protocol.
 use crate::base::report;
-use crate::base::fork::renew;
+use crate::embedded::fork;
 use crate::types::bson::*;
 use crate::commands::cmd::{self, Outcome, Server, Session, Who};
 use crate::base::err::*;
@@ -13,13 +13,13 @@ use crate::commands::status::Stats;
 use crate::base::sys;
 use crate::storage::store::{self, Db};
 use crate::{language::ejson, base::fail, storage::gate, pipeline::out, commands::seen, commands::state, base::waits, base::work};
-use std::cell::{Cell, UnsafeCell};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, RwLock, RwLockReadGuard, TryLockError, Weak};
+use std::sync::{Arc, Condvar, Mutex, Once, RwLock, RwLockReadGuard, TryLockError, Weak};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -67,7 +67,7 @@ pub struct Database {
     forks: usize,
 }
 /// What all handles for one directory share.
-struct Engine {
+pub(super) struct Engine {
     srv: ManuallyDrop<Arc<Server>>,
     own: &'static Own,
     seats: Box<[Mutex<Option<Box<Seat>>>]>,
@@ -113,49 +113,13 @@ impl News {
 }
 
 /// The databases that are open, by directory. One that is being opened or closed is here too, but cannot be had.
-static OPEN: Mutex<Open> = Mutex::new(None);
-type Open = Option<HashMap<PathBuf, Weak<Engine>>>;
+pub(super) static OPEN: Mutex<Open> = Mutex::new(None);
+pub(super) type Open = Option<HashMap<PathBuf, Weak<Engine>>>;
 static CHANGED: Condvar = Condvar::new();
 /// Directories whose database has failed in this process and has not been opened since.
-static FAILED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+pub(super) static FAILED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
 fn failures<T>(f: impl FnOnce(&mut HashSet<PathBuf>) -> T) -> T {
     f(FAILED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
-}
-/// Counts the forks that lead to this process. Threads and locks do not survive one, so what was open before cannot be used.
-static FORKS: AtomicUsize = AtomicUsize::new(0);
-/// Kept over a fork, so that no other thread is at the list meanwhile, whose lock would then stay closed in the new process.
-struct Held(UnsafeCell<Option<MutexGuard<'static, Open>>>);
-// SAFETY: only the handlers below use it, all on the thread that forks and while it has the lock.
-unsafe impl Sync for Held {}
-static HELD: Held = Held(UnsafeCell::new(None));
-extern "C" fn forking() {
-    let g = OPEN.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: see Held.
-    unsafe { *HELD.0.get() = Some(g) };
-}
-extern "C" fn parent() {
-    // SAFETY: see Held. It is taken out before the lock opens.
-    drop(unsafe { (*HELD.0.get()).take() });
-}
-extern "C" fn child() {
-    FORKS.fetch_add(1, SeqCst);
-    // SAFETY: see Held.
-    if let Some(mut g) = unsafe { (*HELD.0.get()).take() } {
-        *g = None; // these are open in the other process
-    }
-    renew(&FAILED, None);
-    crate::types::collation::forked();
-    crate::base::crew::forked();
-    crate::base::fail::forked();
-    crate::base::report::forked();
-    crate::commands::failpoint::forked();
-    crate::commands::params::forked();
-    crate::commands::recent::forked();
-    crate::commands::server::forked();
-    crate::commands::status::forked();
-    crate::base::waits::forked();
-    crate::base::work::forked();
-    crate::types::zone::forked();
 }
 thread_local! {
     /// Where this thread looks for a seat first.
@@ -168,8 +132,7 @@ impl Database {
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
             report::inside();
-            // SAFETY: the handlers do nothing but what they say.
-            unsafe { libc::pthread_atfork(Some(forking), Some(parent), Some(child)) };
+            fork::watch();
         });
         let dir = dir.as_ref();
         sys::private_dirs(dir.as_ref())?;
@@ -261,7 +224,7 @@ impl Database {
     }
     /// OFFLOAD: someone closes it and waits for a long command to end, and `pace` does not allow that.
     fn engine(&self, pace: Pace) -> Res<RwLockReadGuard<'_, Option<Arc<Engine>>>> {
-        if self.forks != FORKS.load(Relaxed) {
+        if self.forks != fork::count() {
             return err(CLOSED_CODE, "the database was opened before this process was forked; open it again here");
         }
         let e = match self.engine.try_read() {
@@ -275,7 +238,7 @@ impl Database {
     /// Ends the use of this handle. Commands that only read or wait are interrupted, writes come to their end. The last handle
     /// for a directory puts everything on disk and lets the directory go.
     pub fn close(&self) {
-        if self.forks != FORKS.load(Relaxed) {
+        if self.forks != fork::count() {
             return;
         }
         self.gone.store(true, SeqCst);
@@ -291,7 +254,7 @@ impl Database {
 impl Drop for Database {
     fn drop(&mut self) {
         self.close();
-        if self.forks != FORKS.load(Relaxed) {
+        if self.forks != fork::count() {
             // its threads are in the other process, and so is the right to write
             std::mem::forget(self.engine.get_mut().unwrap_or_else(|e| e.into_inner()).take());
         }
@@ -367,7 +330,7 @@ impl Engine {
             Some(r) => r.alone(&srv)?,
             None => out::sweep(&srv.db),
         }
-        let mut e = Engine { srv: ManuallyDrop::new(srv), own, seats: (0..SEATS).map(|_| Mutex::default()).collect(), news, flushing: Mutex::default(), sync: None, chores: None, expiry: None, maker: None, path: path.clone(), forks: FORKS.load(Relaxed) };
+        let mut e = Engine { srv: ManuallyDrop::new(srv), own, seats: (0..SEATS).map(|_| Mutex::default()).collect(), news, flushing: Mutex::default(), sync: None, chores: None, expiry: None, maker: None, path: path.clone(), forks: fork::count() };
         e.sync = Some(e.thread("kalkidb-sync", 256 << 10, |srv| srv.db.log.sync_loop(|| srv.repl.iter().for_each(|r| r.commit(srv))))?);
         e.chores = Some(e.thread("kalkidb-tidy", STACK, |srv| srv.chores(None, || {}))?);
         e.expiry = Some(e.thread("kalkidb-ttl", crate::network::expire::STACK, |srv| crate::network::expire::run(&srv.db, &srv.expired))?);
@@ -584,11 +547,8 @@ impl Stack {
     fn new() -> io::Result<Stack> {
         // SAFETY: a new mapping, of which only the upper part is made accessible.
         unsafe {
-            let p = sys::reserve_stack(GUARD + STACK)?;
-            let s = Stack(p);
-            if libc::mprotect(p.add(GUARD).cast(), STACK, libc::PROT_READ | libc::PROT_WRITE) != 0 {
-                return Err(io::Error::last_os_error());
-            }
+            let s = Stack(sys::reserve_stack(GUARD + STACK)?);
+            sys::use_stack(s.0.add(GUARD), STACK)?;
             Ok(s)
         }
     }
