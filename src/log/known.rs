@@ -73,6 +73,9 @@ impl Log {
             files.push(f);
         }
         let mut log = Log::blank(dir.into())?;
+        if there.last().is_some_and(|s| *s >= log.slots) {
+            return Ok(None); // less address space than last time: the usual way says so
+        }
         let mut last = None;
         let mut taken = vec![false; SLOTS];
         for (s, f) in k.segs.iter().zip(files) {
@@ -94,7 +97,7 @@ impl Log {
             return Ok(None);
         }
         #[cfg(feature = "embed")]
-        fail::watch(log.base, SEG as usize * SLOTS);
+        fail::watch(log.base, SEG as usize * log.slots);
         log.has_list.store(k.list.is_some(), Relaxed);
         *log.listed.get_mut().unwrap() = k.listed;
         if let Some((slot, seq, ..)) = &last {

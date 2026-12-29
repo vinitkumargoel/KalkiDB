@@ -340,6 +340,9 @@ impl Db {
 }
 /// Opens the data the way leave() left it. None: something has changed since, or there is no such file.
 pub fn fast(dir: &Path) -> Option<Fast> {
+    if sys::DIRECT {
+        return None; // it may have been written on another system, before the directory came here
+    }
     let (f, b) = open(&dir.join("start"), START)?;
     let mut b = &b[..];
     // (another program may have put something else behind that)
