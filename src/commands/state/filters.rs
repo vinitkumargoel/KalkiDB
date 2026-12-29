@@ -1,5 +1,16 @@
 //! Index filters, and the shapes of queries that they and query settings go by.
-use super::*;
+use crate::engine::exec::{self, Query};
+use crate::types::bson::*;
+use crate::commands::cmd::{Cx, sort};
+use crate::types::collation;
+use crate::base::err::*;
+use crate::language::expr::Ex;
+use crate::language::query::{M, P};
+use crate::base::own::own;
+use crate::storage::store::Coll;
+use std::fmt::Write as _;
+use std::sync::Arc;
+use super::{FILTERS, in_use, set_use};
 
 // Shapes
 
@@ -137,7 +148,7 @@ impl exec::Rules for OfServer {
         crate::commands::seen::is_new(c, q)
     }
     fn blocked(&self, ns: &str) -> bool {
-        blocked(ns)
+        super::blocked(ns)
     }
 }
 /// The collection a plan cache command names.

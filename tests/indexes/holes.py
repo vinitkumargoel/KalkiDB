@@ -4,8 +4,10 @@ middle), fills the hole again in rising, falling or random order, and compares t
 must be in it. Keys come in several lengths, because long keys make deep trees out of few documents.
 usage: holes.py <server binary> [--seconds 60] [--seed N] [--keys 6000]
 Prints one JSON object per shape of key and exits with 1 if anything was wrong."""
-import argparse, bisect, concurrent.futures, json, random, shutil, signal, socket, subprocess, sys, tempfile, time
+import argparse, bisect, concurrent.futures, json, os, random, sys, time
 import pymongo
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from common.servers import Server
 
 P = argparse.ArgumentParser(usage=__doc__)
 P.add_argument("binary"); P.add_argument("--seconds", type=float, default=60); P.add_argument("--seed", type=int, default=random.randrange(1 << 30)); P.add_argument("--keys", type=int, default=6000)
@@ -25,7 +27,7 @@ SHAPES = {   # name -> (feature, index, the document for a number, the filter fo
 
 def run(shape):
     feature, key, make, within = SHAPES[shape]; R = random.Random(f"{args.seed}/{shape}"); name = shape.replace(" ", "_")
-    t = pymongo.MongoClient("127.0.0.1", port, directConnection=True, retryWrites=False).holes[name]
+    t = server.client().holes[name]
     t.create_index(list(key.items()), name="i", **({"unique": True} if shape == "unique" else {}))
     down = -1 in key.values(); have, rounds, history = [], 0, []     # the numbers that are in, sorted
     def insert(ns, order):
@@ -69,14 +71,11 @@ def run(shape):
     except pymongo.errors.PyMongoError as e: return shape, feature, f"{e!r}"[:500], rounds
     return shape, feature, None, rounds
 
-with socket.socket() as s: s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
-root = tempfile.mkdtemp(prefix="holes"); log = open(root + "/log", "w")
-server = subprocess.Popen([args.binary, "--port", str(port), "--dbpath", root + "/data"], stdout=log, stderr=log)
-pymongo.MongoClient("127.0.0.1", port, directConnection=True, serverSelectionTimeoutMS=60_000).admin.command("ping")
+server = Server(args.binary)
 end = time.time() + args.seconds; failed = False
 with concurrent.futures.ThreadPoolExecutor(len(SHAPES)) as pool:
     for shape, feature, wrong, rounds in pool.map(run, SHAPES):
         failed |= bool(wrong)
         print(json.dumps({"id": f"holes-{shape.replace(' ', '-')}", "area": "Index types and options", "feature": feature, "status": "fail" if wrong else "pass", "detail": f"{wrong or 'nothing wrong'} (seed {args.seed}, {rounds} rounds)"}), flush=True)
-server.send_signal(signal.SIGTERM); server.wait(); shutil.rmtree(root)
+server.finish()
 sys.exit(failed)

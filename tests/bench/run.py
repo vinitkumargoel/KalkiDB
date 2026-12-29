@@ -17,8 +17,8 @@ import pymongo
 out, rnd, name, where = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
 here = os.path.dirname(os.path.abspath(__file__)); load = os.environ.get("LOAD", here + "/load"); NDOCS, port = 1_000_000, 27700
 only = os.environ.get("ONLY", "").split(",") if os.environ.get("ONLY") else None
-sys.path.insert(0, here + "/../harness")
-from wire import Wire
+sys.path.insert(0, os.path.dirname(here))
+from common.wire import Wire
 
 class Program:
     """A server that is one process of this machine."""

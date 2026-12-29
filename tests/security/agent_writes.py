@@ -16,7 +16,7 @@ import time
 import agents
 from agents import DATA, PW, SECRET, Agent, Lab, servers
 from dashboard import Web, same
-from wire import Wire
+from common.wire import Wire
 
 ACTS = ["insert", "update", "delete", "create", "drop"]
 TOOLS = {"insert": ["insert_documents"], "update": ["update_documents"], "delete": ["delete_documents"], "create": ["create_collection", "create_index"], "drop": ["drop"]}

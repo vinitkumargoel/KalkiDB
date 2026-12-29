@@ -1,6 +1,6 @@
 """loss.py ROUND MODE: exact check. 128 connections each insert 1, 2, 3... and set their own counter, beside 64 connections of load; kill; then every confirmed write is looked for.
 MODE default (no write concern sent), w1 (j: false) or j (j: true)."""
-from common import *
+from shared import *
 import threading, random, multiprocessing as mp
 rnd,mode=int(sys.argv[1]),sys.argv[2]; W,C=4,32
 wc={"default":{},"w1":{"writeConcern":{"w":1,"j":False}},"j":{"writeConcern":{"w":1,"j":True}}}[mode]
