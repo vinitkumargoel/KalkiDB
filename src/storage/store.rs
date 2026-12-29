@@ -607,6 +607,8 @@ pub struct Db {
     /// The optime the catalog's file has everything up to, and whether the log has newer changes that could not be written there.
     filed: AtomicU64,
     behind: AtomicBool,
+    /// Nothing is left that bring_in() would have to bring.
+    brought: AtomicBool,
     /// Segments with damaged records, which the cleaner leaves where they are.
     hurt: Mutex<Vec<Hurt>>,
     /// Members that are making their first copy from this one, by their ids: the segment that each will read on from, and when
@@ -759,6 +761,42 @@ impl Db {
             }
         }
         some
+    }
+    /// After a start that has left the lookup tables in their files: reads them, if the disk is one that takes long to bring a piece.
+    /// Commands go on meanwhile. `ends`: the server wants to stop.
+    pub fn bring_in(&self, ends: impl Fn() -> bool) {
+        if self.brought.load(Relaxed) || !crate::storage::lazy::far() {
+            return;
+        }
+        let all: Vec<Arc<Coll>> = self.catalog().iter().flat_map(|c| c.colls.values().cloned()).collect();
+        for c in all {
+            let (mut t, mut from) = (0, 0);
+            loop {
+                if ends() {
+                    return;
+                }
+                let next = {
+                    let d = c.read();
+                    let Some(table) = d.tables().nth(t) else { break };
+                    table.away(from)
+                };
+                let Some((file, pieces, to)) = next else {
+                    (t, from) = (t + 1, 0);
+                    continue;
+                };
+                // No lock is held while the disk is at it, nor for long after that.
+                if !pieces.is_empty() {
+                    file.fetch(&pieces);
+                    for k in (from..to).step_by(16) {
+                        // (should there be other tables by now, then this reads something else that will be needed)
+                        c.read().tables().nth(t).inspect(|x| x.bring_in(k..to.min(k + 16)));
+                    }
+                    file.leave(&pieces);
+                }
+                from = to;
+            }
+        }
+        self.brought.store(true, Relaxed);
     }
     /// Opens the data in a directory. `repl`: as a member of a replica set. `cut`: first undoes everything newer than that optime.
     pub fn open(dir: &str, repl: bool, cut: Option<u64>) -> io::Result<Arc<Db>> {
@@ -983,6 +1021,7 @@ impl Db {
             cleaned: AtomicU64::new(0),
             filed: AtomicU64::new(stored.ts),
             behind: AtomicBool::new(false),
+            brought: AtomicBool::new(false),
             hurt: Mutex::default(),
             copying: Mutex::default(),
             away: Mutex::default(),
@@ -1603,6 +1642,10 @@ impl Data {
     /// The indexes that hold (or should hold) this record.
     fn trees(&mut self, rid: u32) -> impl Iterator<Item = &mut Index> {
         self.idx.iter_mut().chain(self.by_id.iter_mut().map(|b| &mut **b)).filter(move |i| rid < i.upto)
+    }
+    /// All that may still lie in files.
+    fn tables(&self) -> impl Iterator<Item = &dyn crate::storage::lazy::Fetch> {
+        self.ids.tables().into_iter().chain(self.idx.iter().chain(self.by_id.as_deref()).map(|i| i.tree.table()))
     }
     /// The index of this name, _id_ too, whether it is finished or not.
     pub fn index(&self, name: &str) -> Option<&Index> {
