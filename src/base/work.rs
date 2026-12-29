@@ -224,6 +224,8 @@ pub fn listed(n: usize, most: usize, long: usize) -> Res<()> {
     };
     if moves { err(OFFLOAD, "") } else { Ok(()) }
 }
+/// The disk holds up a network thread.
+pub static STUCK: AtomicBool = AtomicBool::new(false);
 /// All threads of the pool have work, and there may be no more of them.
 static BUSY: AtomicBool = AtomicBool::new(false);
 pub fn taken(yes: bool) {

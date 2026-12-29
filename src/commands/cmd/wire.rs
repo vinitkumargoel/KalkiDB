@@ -13,6 +13,15 @@ const LARGE_INSERT: usize = 4 << 20;
 pub fn large(m: &[u8]) -> bool {
     m.len() > LARGE && (m.len() > LARGE_INSERT || !m.get(20..32).is_some_and(|h| h[0] == 0 && &h[6..] == b"insert"))
 }
+/// The name of the command in a message, if it is where drivers put it.
+pub fn name_of(m: &[u8]) -> &[u8] {
+    let name = m.get(26..).unwrap_or_default();
+    &name[..name.iter().take(16).position(|&b| b == 0).unwrap_or(0)]
+}
+/// Common commands that write nothing, or only as an exception.
+pub fn only_reads(name: &[u8]) -> bool {
+    matches!(name, b"find" | b"getMore" | b"aggregate" | b"count" | b"distinct" | b"hello" | b"isMaster" | b"ismaster" | b"ping" | b"endSessions")
+}
 /// Batches of documents that are only copied are left to the pool from here on. Less than this takes no longer than the way there
 /// and back.
 pub(super) const LONG: usize = 1 << 20;

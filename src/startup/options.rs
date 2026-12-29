@@ -22,7 +22,8 @@ The server:
   --dbpath <dir>     where the data is kept (default: ./data)
   --port <n>         port to listen on (default: 27017)
   --bind_ip <addr>   addresses to listen on, separated by commas (default: 127.0.0.1; 0.0.0.0 for every one)
-  --threads <n>      event loops (default: one per core, but at least 4)
+  --threads <n>      event loops (default: one per core, but at least 4). With 2 cores or more, no more than one
+                     per core is at work, and the others step in when the disk holds one up
   --maxConns <n>     most clients at a time (default: 80% of the open files allowed, up to 65536)
   --memoryLimit <n>  megabytes that indexes may take before new documents are refused, 0 for any amount (default: three
                      quarters of the machine's or container's memory, less if that is small)
@@ -96,7 +97,7 @@ Environment:
 
 
 /// So many event loops there are on the smallest machine: one that waits for a disk that stands still leaves the others to go on.
-/// On a single core they take turns, and on two or three they give way to each other ([crate::base::baton]).
+/// On a single core they take turns ([crate::base::baton]). On two or three only as many are at work, and the others are spare ([crate::network::net]).
 const LOOPS: usize = 4;
 /// The most megabytes that an option for memory takes.
 const MOST_MB: u64 = 1 << 40;

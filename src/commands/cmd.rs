@@ -64,7 +64,7 @@ use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 #[allow(unused_imports)] // some are for the embed build, or for other files alone
-pub use wire::{handle, LARGE, large, pack, sent, direct, MORE_TO_COME, EXHAUST};
+pub use wire::{handle, LARGE, large, name_of, only_reads, pack, sent, direct, MORE_TO_COME, EXHAUST};
 use wire::LONG;
 pub use args::{by_id, generic, options, known, collation, collate, hint, natural, sort};
 use args::{takes, unknown, names, STABLE, stable};
@@ -671,7 +671,9 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         "getMore" => db == "admin" && opt_str(body, "collection") == Some("$cmd.aggregate"), // the rest of its list
         _ => false,
     });
-    if (sp.2 || test || sess.exhaust && name == "getMore") && !pooled {
+    // while the disk holds up a network thread, whatever changes something would hold up the others too
+    let stuck = crate::base::work::STUCK.load(Relaxed) && !only_reads(name.as_bytes());
+    if (sp.2 || test || stuck || sess.exhaust && name == "getMore") && !pooled {
         return Ran::Moves;
     }
     let (some, mut halt) = (std::cell::OnceCell::new(), Halt::No);
