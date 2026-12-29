@@ -127,8 +127,9 @@ impl Cur {
         let start = o.len();
         let tells = self.tells;
         // With little memory replies are smaller, as many clients may be slow to take theirs. The next batch has the rest, if there is one.
-        let last = cx.name == "find" && opt_bool(cx.body, "singleBatch", false);
-        let most = if last { BATCH_BYTES } else { BATCH_BYTES.min((work::machine() / 32).max(1 << 20) as usize) };
+        let most = BATCH_BYTES.min((work::machine() / 32).max(1 << 20) as usize);
+        let last = || cx.name == "find" && opt_bool(cx.body, "singleBatch", false);
+        let most = if most < BATCH_BYTES && last() { BATCH_BYTES } else { most };
         let full = |o: &[u8], doc: usize| o.len() - start + doc + head > most;
         let mut i = 0;
         if n == 0 {
