@@ -1,7 +1,7 @@
 //! Several threads read a large collection for one pipeline.
 use crate::base::{crew::{self, Crew, Slice}, err::*, work};
 use crate::engine::exec::{Cursor, Run};
-use crate::language::expr;
+use crate::language::{acc::{self, AccDef}, expr};
 use crate::storage::{cols::Reads, store::Db};
 use crate::types::bson::*;
 use crate::pipeline::{columns::Soon, docs::docs, env::Env, groups::Groups, part::{Listed, Part}, pipe::{Op, Pipe, Work, settle}, reads::scripts, stage::Stage};
@@ -65,10 +65,8 @@ pub(super) fn pour(db: &Db, cu: &mut Cursor, run: &mut Run, pipe: &mut Pipe, asi
     }
     Ok(())
 }
-/// Reads a large collection with several threads, if all that is asked of the documents ends in a $group or $count. Others
-/// work out what each document has for it, and the stage itself takes that in here, in the order of the collection. What the
-/// cursor still has afterwards is for this thread alone, which keeps its place among the busy meanwhile.
-pub(super) fn together(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env, soon: &mut Soon) -> Res<Option<Crew>> {
+/// Which stage is the $group or $count that others can help with, and its accumulators.
+fn shareable(pipe: &Pipe) -> Option<(usize, Vec<AccDef>)> {
     let alone = |s: &Stage| match s {
         Stage::Match(m) => !scripts(m),
         Stage::Project(p) => !p.scripts(),
@@ -76,13 +74,31 @@ pub(super) fn together(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env, soon: &m
         Stage::Unwind(_) => true,
         _ => false,
     };
-    let Some(at) = pipe.ops.iter().position(|o| !alone(&o.s)) else { return Ok(None) };
-    let accs = match &pipe.ops[at].s {
-        Stage::Count(_) => vec![],
+    let at = pipe.ops.iter().position(|o| !alone(&o.s))?;
+    match &pipe.ops[at].s {
+        Stage::Count(_) => Some((at, vec![])),
         // the variables of scripts live on from one document to the next, and some accumulators want whole documents
-        Stage::Group(k, a) if !k.ex().scripts() && a.iter().all(|a| a.op != crate::language::acc::Op::Js && a.sort.is_empty() && !a.arg.scripts()) => a.clone(),
-        _ => return Ok(None),
-    };
+        Stage::Group(k, a) if !k.ex().scripts() && a.iter().all(|a| a.op != acc::Op::Js && a.sort.is_empty() && !a.arg.scripts()) => Some((at, a.clone())),
+        _ => None,
+    }
+}
+/// Has the stage itself take in what a helper made of a slice.
+fn receive(op: &mut Op, p: &Part, accs: &[AccDef], all: &Listed) -> Res<()> {
+    match &mut op.w {
+        Work::Groups(g) => {
+            let place = |g: &mut Groups, id: V| g.place(Some(id), accs);
+            op.mem.grow(p.give(accs, all, g, place, |g, i| &mut g.list[i].st)?)?;
+        }
+        Work::Left(k) => *k += p.count,
+        _ => {}
+    }
+    Ok(())
+}
+/// Reads a large collection with several threads, if all that is asked of the documents ends in a $group or $count. Others
+/// work out what each document has for it, and the stage itself takes that in here, in the order of the collection. What the
+/// cursor still has afterwards is for this thread alone, which keeps its place among the busy meanwhile.
+pub(super) fn together(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env, soon: &mut Soon) -> Res<Option<Crew>> {
+    let Some((at, accs)) = shareable(pipe) else { return Ok(None) };
     let places = cu.places(env.run)?.filter(|n| *n >= SHARED && !scripts(&cu.q.filter));
     let Some(places) = places else { return Ok(None) };
     if cfg!(feature = "tiny-segments") {
@@ -129,14 +145,7 @@ pub(super) fn together(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env, soon: &m
         match p.filter(|p| p.current(&all)) {
             Some(mut p) => {
                 env.run.docs += p.docs;
-                match &mut op.w {
-                    Work::Groups(g) => {
-                        let place = |g: &mut Groups, id: V| g.place(Some(id), &accs);
-                        op.mem.grow(p.give(&accs, &all, g, place, |g, i| &mut g.list[i].st)?)?;
-                    }
-                    Work::Left(k) => *k += p.count,
-                    _ => {}
-                }
+                receive(op, &p, &accs, &all)?;
                 p.clear(None);
                 spare.lock().unwrap().push(p);
             }

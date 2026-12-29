@@ -2,7 +2,9 @@
 use crate::base::{err::*, work};
 use crate::engine::{exec::{Cursor, Query}, join::{self, Join, State}, search::absent};
 use crate::language::{meta, query::M};
+use crate::storage::store::Coll;
 use crate::types::{bson::*, show};
+use std::sync::Arc;
 use crate::pipeline::{columns::{Soon, by_columns}, elsewhere::all_whole, env::Env, feed::{Fed, Feed}, memo::fickle, parse::{At, parse}, pipe::{Op, Out, Pipe, feed}, reads::{any_order, deps, ends_only, held_by_index, sorts}, shared::together, stage::Stage, stages::{geonear::GeoNear, sample::Sample, split::Split}, token::Token};
 
 /// A pipeline being run.
@@ -44,6 +46,10 @@ pub(super) const STEP: usize = 1 << 20;
 /// What a waiting cursor may keep of the memory for its results without a look at how much of it is in use.
 pub(super) const KEPT: usize = 64 << 10;
 impl Agg {
+    /// These stages, with nothing to read.
+    fn new(stages: Vec<Stage>) -> Agg {
+        Agg { cursor: None, feed: None, dry: false, token: None, next: None, input: vec![], pipe: Pipe::new(stages), aside: false, covered: false, counted: None, moved: false, pos: 0, given: 0, done: false, lead: false, tells: false }
+    }
     /// Runs stages over what comes from there.
     pub fn follow(feed: Box<dyn Feed>, mut stages: Vec<Stage>) -> Res<Agg> {
         let token = feed.token();
@@ -53,7 +59,7 @@ impl Agg {
             _ if part > 0 => return err(CHANGE_STREAM_FATAL_ERROR, "To resume from a split event, the $changeStream pipeline must include a $changeStreamSplitLargeEvent stage"),
             _ => {}
         }
-        Ok(Agg { cursor: None, token, next: None, feed: Some(feed), dry: false, input: vec![], aside: false, pipe: Pipe::new(stages), covered: false, counted: None, moved: false, pos: 0, given: 0, done: false, lead: false, tells: false })
+        Ok(Agg { token, feed: Some(feed), ..Agg::new(stages) })
     }
     /// Runs more stages after its own.
     pub fn then(mut self, more: Vec<Stage>, env: &mut Env) -> Res<Agg> {
@@ -85,76 +91,18 @@ impl Agg {
     }
     /// `from`: the collection's name, or None for a pipeline on the whole database.
     pub fn open(env: &mut Env, from: Option<&str>, mut stages: Vec<Stage>, hint: Option<Vec<u8>>, source: &mut Source) -> Res<Agg> {
-        let mut a = Agg { cursor: None, feed: None, dry: false, token: None, next: None, input: vec![], pipe: Pipe::default(), aside: stages.iter().any(Stage::aside), covered: false, counted: None, moved: false, pos: 0, given: 0, done: false, lead: false, tells: false };
         let known = env.join.take();
         if let Some(Stage::Step(s)) = stages.last_mut() {
             s.open(env)?;
         }
         if stages.first().is_some_and(Stage::source) {
-            work::chance();
-            if let Some(Stage::Source(n, e)) = stages.first() {
-                a.input = source(n, &get(e, b"").unwrap_or(El::MISSING))?;
-                stages.remove(0);
-            }
-            if let Some(Stage::Step(s)) = stages.first_mut() {
-                s.place(&format!("{}.{}", env.dbname, from.unwrap_or("$cmd.aggregate")));
-            }
-            a.pipe = Pipe::new(stages);
-            return Ok(a);
+            return Agg::sourced(env, from, stages, source);
         }
-        let find = |env: &mut Env, n: &str| {
-            let ns = format!("{}.{n}", env.dbname);
-            env.elsewhere.map_or(Ok(()), |e| e.whole(&ns))?;
-            let c = crate::engine::exec::find_any(env.db, env.run, &ns)?;
-            if env.run.reads.is_some() {
-                let was = c.as_ref().map(|c| State::of(c, env.run)).transpose()?;
-                env.run.reads.iter_mut().for_each(|r| join::note(r, (ns.clone(), was.clone())));
-            }
-            Ok::<_, Err>(c)
-        };
-        let mut coll = from.map(|n| find(env, n)).transpose()?.flatten();
         let mut asks = asked(&mut stages);
-        if let (Some(Stage::Match(m)), Some(n)) = (stages.first(), from) {
-            if m.has_text() && coll.as_ref().is_some_and(|c| c.is_view()) {
-                return err(17313, "$match with $text is only allowed as the first pipeline stage");
-            }
-            absent(m, coll.as_ref().filter(|c| !c.is_view()), &format!("{}.{n}", env.dbname))?;
-            if m.has_text() && coll.as_ref().is_some_and(|c| c.series) {
-                return err(12093200, "$text is unsupported for timeseries collections");
-            }
-        }
-        let mut depth = 0;
-        while let Some(v) = coll.as_ref().filter(|c| c.is_view()).and_then(|c| c.options().view.clone()) {
-            // what the view shows, then what is asked of it
-            depth += 1;
-            if depth >= 20 {
-                return err(VIEW_DEPTH_LIMIT_EXCEEDED, "View depth too deep or view cycle detected; maximum depth is 20");
-            }
-            let p = El { t: ARRAY, key: b"", v: &v.pipeline };
-            if fickle(p.v) {
-                work::vary();
-            }
-            all_whole(env, &p)?;
-            let mut all = parse(&p, &At { db: env.dbname, coll: Some(&v.on) })?;
-            all.append(&mut stages);
-            stages = all;
-            crate::pipeline::optimize::optimize(&mut stages);
-            a.aside = stages.iter().any(Stage::aside);
-            coll = find(env, &v.on)?;
-        }
-        // What the query engine can do itself: filter, order, skip and limit.
+        let coll = stored(env, from, &mut stages)?;
+        let mut aside = stages.iter().any(Stage::aside);
         asks |= asked(&mut stages);
-        let mut q = Query { hint, asks, ..Default::default() };
-        let mut f = vec![];
-        while let Some(Stage::Match(_)) = stages.first() {
-            let Stage::Match(m) = stages.remove(0) else { unreachable!() };
-            match m {
-                M::And(v) => f.extend(v),
-                M::True => {}
-                m => f.push(m),
-            }
-        }
-        q.filter = if f.is_empty() { M::True } else { M::And(f) };
+        let mut q = Query { hint, asks, filter: filter(&mut stages), ..Default::default() };
         if let Some(g) = stages.first_mut().and_then(Stage::step_mut::<GeoNear>) {
             let d = coll.as_ref().map(|c| c.look()).transpose()?;
             let o = coll.as_ref().map(|c| c.options());
@@ -167,215 +115,117 @@ impl Agg {
             if from.is_none() {
                 return err(INVALID_NAMESPACE, "{aggregate: 1} is not valid for this pipeline; a collection name is needed");
             }
-            a.pipe = Pipe::new(stages);
-            return Ok(a);
+            return Ok(Agg { aside, ..Agg::new(stages) });
         };
         // counting everything needs no documents
         if stages.first().is_some_and(Stage::counts)
             && let Some(n) = crate::engine::exec::whole(env.db, &c, &q, env.run)?
         {
-            a.counted = Some(n);
-            a.input = if n > 0 { stages[0].count(n) } else { vec![] };
+            let input = if n > 0 { stages[0].count(n) } else { vec![] };
             stages.remove(0);
-            a.pipe = Pipe::new(stages);
-            return Ok(a);
+            return Ok(Agg { counted: Some(n), input, aside, ..Agg::new(stages) });
         }
-        // With the order first, only the documents that it wants are projected, and an index may give them. An index that could
-        // stand in for the documents shows null for missing fields, so what it is asked for must not change then.
-        if matches!(q.filter, M::True) && q.hint.is_none() || !held_by_index(&c, deps(&stages, false).or_else(|| crate::pipeline::optimize::wanted(&stages)))? {
-            a.moved = crate::pipeline::optimize::order_first(&mut stages);
-        }
-        if let Some(Stage::Sort(s)) = stages.first() {
-            q.sort = s.clone();
-            stages.remove(0);
-        }
-        loop {
-            match stages.first() {
-                Some(Stage::Skip(n)) if q.limit == 0 => q.skip = q.skip.saturating_add(*n),
-                Some(Stage::Limit(n)) => q.limit = if q.limit == 0 { *n } else { q.limit.min(*n) },
-                _ => break,
-            }
-            stages.remove(0);
-        }
-        // Equalities on computed constants inside $expr can use an index too.
-        q.filter = q.filter.with_expr_hints();
-        // Only where an index gives the order: without one a $sort would hold all documents, and behind the joins just the few that
-        // the $limit wants. The same if it comes to that anyway, so there must be a disk for them.
-        if env.run.on_disk
-            && q.sort.is_empty()
-            && (q.skip, q.limit) == (0, 0)
-            && let Some((at, by)) = crate::pipeline::optimize::order_after_joins(&stages)
-            && crate::engine::exec::in_order(&c, &q, by, env.run)?
-        {
-            q.sort = by.clone();
-            stages.remove(at);
-        }
-        q.fields = deps(&stages, false).or_else(|| crate::pipeline::optimize::wanted(&stages));
-        if a.moved {
-            q.fields = None;
-        } else if q.any_order() {
-            // MongoDB reads the documents then: an index may only be read in their place where nobody can see it
-            q.fields = q.fields.filter(|_| any_order(&stages));
-        } else {
-            // what an index alone answers has null for missing fields, as in MongoDB
-            q.nulls = true;
-        }
-        a.aside |= sorts(&stages);
+        let moved = order(env, &c, &mut stages, &mut q)?;
+        reads(&stages, &mut q, moved);
+        aside |= sorts(&stages);
         // what `$meta` knows belongs to the document as it was read
         let few = if q.asks == 0 { crate::pipeline::optimize::few(&stages) } else { None };
-        a.pipe = Pipe::new(stages);
+        let mut a = Agg { aside, moved, ..Agg::new(stages) };
         // some need no copies
         if a.pipe.ops.iter().find(|o| !matches!(o.s, Stage::Match(_) | Stage::Limit(_) | Stage::Skip(_))).is_some_and(|o| o.fast.is_none()) {
             a.pipe.few = few.map(|p| (p, vec![]));
         }
+        a.read(env, c, q, known)?;
+        Ok(a)
+    }
+    /// Opens a pipeline whose first stage makes its own documents.
+    fn sourced(env: &Env, from: Option<&str>, mut stages: Vec<Stage>, source: &mut Source) -> Res<Agg> {
+        work::chance();
+        let aside = stages.iter().any(Stage::aside);
+        let mut input = vec![];
+        if let Some(Stage::Source(n, e)) = stages.first() {
+            input = source(n, &get(e, b"").unwrap_or(El::MISSING))?;
+            stages.remove(0);
+        }
+        if let Some(Stage::Step(s)) = stages.first_mut() {
+            s.place(&format!("{}.{}", env.dbname, from.unwrap_or("$cmd.aggregate")));
+        }
+        Ok(Agg { input, aside, ..Agg::new(stages) })
+    }
+    /// Opens the cursor that gives the stages their documents.
+    fn read(&mut self, env: &mut Env, c: Arc<Coll>, q: Query, known: Option<&mut Join>) -> Res<()> {
         // a few of many: the stage gets a random part of the collection in place of all of it
-        if let Some(sample) = a.pipe.ops.first().and_then(|o| o.s.step::<Sample>())
+        if let Some(sample) = self.pipe.ops.first().and_then(|o| o.s.step::<Sample>())
             && q.any_order()
             && (q.skip, q.limit, q.asks) == (0, 0, 0)
             && let Some(cu) = Cursor::some(&c, sample.size, env.run)?
         {
-            a.cursor = Some(cu);
-            return Ok(a);
+            self.cursor = Some(cu);
+            return Ok(());
         }
         let mut cu = Cursor::joined(env.db, c, q, env.run, known)?;
-        if let Some(Op { s: Stage::Group(key, accs), .. }) = a.pipe.ops.first()
+        if let Some(Op { s: Stage::Group(key, accs), .. }) = self.pipe.ops.first()
             && let Some((path, last)) = ends_only(key, accs)
         {
             cu.leap(&path, last, env.run)?;
         }
-        a.covered = matches!(cu.plan.access, crate::engine::plan::Access::Index { covered: true, .. });
-        a.cursor = Some(cu);
-        Ok(a)
+        self.covered = matches!(cu.plan.access, crate::engine::plan::Access::Index { covered: true, .. });
+        self.cursor = Some(cu);
+        Ok(())
     }
     pub fn leading(self, lead: bool) -> Agg {
         Agg { lead, ..self }
     }
     /// Runs stages on these documents.
     pub fn over(input: Vec<u8>, stages: Vec<Stage>) -> Agg {
-        Agg { cursor: None, feed: None, dry: false, token: None, next: None, input, pipe: Pipe::new(stages), aside: true, covered: false, counted: None, moved: false, pos: 0, given: 0, done: false, lead: false, tells: false }
+        Agg { input, aside: true, ..Agg::new(stages) }
     }
     /// Reads input until at least `want` more documents are ready or all is read.
     fn fill(&mut self, env: &mut Env, want: usize) -> Res<()> {
-        let Agg { cursor, feed: source, pipe, aside, input, .. } = self;
         if env.run.on_disk && env.reader().is_none() {
-            pipe.may_spill();
+            self.pipe.may_spill();
         }
-        let target = pipe.out.n.saturating_add(want);
         // a batch is 16 MB at most, so there is no point in holding much more. What a batch leaves stays with the cursor, and
         // streams wait for long, so theirs is filled in small steps.
-        let most = if source.is_some() { STEP } else { MAX_DOC };
-        let more = move |o: &Out| o.n < target && (want == ALL || o.buf.len() < most);
+        let most = if self.feed.is_some() { STEP } else { MAX_DOC };
+        let goal = Goal { docs: self.pipe.out.n.saturating_add(want), bytes: if want == ALL { usize::MAX } else { most } };
         let mut end = true;
-        if !input.is_empty() {
-            let docs = std::mem::take(input);
-            let mut o = 0;
-            let mut e = Some(env.again());
-            while o < docs.len() {
-                let n = rd32(&docs[o..]) as usize;
-                if !pipe.feed(&docs[o..o + n], &mut e)? {
-                    break;
-                }
-                o += n;
-            }
+        if !self.input.is_empty() {
+            let docs = std::mem::take(&mut self.input);
+            push(&mut self.pipe, &docs, false, env)?;
         }
-        if let Some(source) = source {
-            end = pipe.closed;
-            while !end && more(&pipe.out) {
-                let mut part = vec![];
-                let step = source.fill(env, &mut part)?;
-                let tagged = source.tagged();
-                let mut o = 0;
-                let mut e = Some(env.again());
-                while o < part.len() && !pipe.closed {
-                    let mut n = rd32(&part[o..]) as usize;
-                    if tagged {
-                        n += rd32(&part[o + n..]) as usize;
-                        meta::give(&part[o..o + n], |d| pipe.feed(d, &mut e))?;
-                    } else {
-                        pipe.feed(&part[o..o + n], &mut e)?;
-                    }
-                    o += n;
-                }
-                match step {
-                    Fed::More => end = pipe.closed,
-                    Fed::End => end = true,
-                    Fed::Dry => {
-                        self.dry = true;
-                        break;
-                    }
-                }
-            }
+        if self.feed.is_some() {
+            end = self.fill_from_feed(env, &goal)?;
         }
-        if let Some(cu) = cursor {
-            if !pipe.closed
-                && pipe.ops.first().is_some_and(|o| o.s.counts())
-                && let Some(n) = match cu.tally(env.run)? {
-                    Some(n) => Some(n),
-                    None => cu.reckon(env.db, env.run)?,
-                }
-            {
-                cu.done = true;
-                if n > 0 {
-                    // what the first stage would make of them goes to the next
-                    let doc = pipe.ops[0].s.count(n);
-                    pipe.closed = !feed(&mut pipe.ops[1..], &doc, &mut pipe.out, &mut Some(env.again()))?;
-                }
-            }
-            if !cu.done && !pipe.closed {
-                by_columns(cu, pipe, env)?;
-            }
-            let mut soon = Soon::new(cu, pipe, env.run)?;
-            let _place = if cu.done || pipe.closed { None } else { together(cu, pipe, env, &mut soon)? };
-            if !*aside {
-                loop {
-                    cu.each(env.db, env.run, &mut |_, d| Ok(pipe.feed(d, &mut None)? && more(&pipe.out) && !pipe.out.full && !soon.rings()))?;
-                    if !soon.rings() || soon.come(cu, pipe, env)? {
-                        break;
-                    }
-                }
-                *aside = pipe.out.full;
-            }
-            if *aside {
-                // other collections are read with no lock held on this one
-                while !cu.done && !pipe.closed && more(&pipe.out) {
-                    if soon.rings() && soon.come(cu, pipe, env)? {
-                        break;
-                    }
-                    let mut part = vec![];
-                    let mut n = 0;
-                    let told = cu.tells();
-                    cu.each(env.db, env.run, &mut |_, d| {
-                        part.extend_from_slice(d);
-                        if told {
-                            meta::keep_apart(&mut part);
-                        }
-                        n += 1;
-                        Ok(n < 256 && part.len() < 1 << 20)
-                    })?;
-                    let mut o = 0;
-                    while o < part.len() {
-                        let mut n = rd32(&part[o..]) as usize;
-                        if told {
-                            n += rd32(&part[o + n..]) as usize;
-                        }
-                        let mut e = Some(env.again());
-                        let one = &part[o..o + n];
-                        if !(if told { meta::give(one, |d| pipe.feed(d, &mut e)) } else { pipe.feed(one, &mut e) })? {
-                            break;
-                        }
-                        o += n;
-                    }
-                }
-            }
-            end = cu.done || pipe.closed;
+        if let Some(cu) = &mut self.cursor {
+            end = fill_from_collection(cu, &mut self.pipe, &mut self.aside, env, &goal)?;
         }
         if end {
             let mut e = Some(env.again());
-            pipe.finish(&mut e)?;
+            self.pipe.finish(&mut e)?;
             self.done = true;
             self.cursor = None;
         }
         Ok(())
+    }
+    /// True at the end.
+    fn fill_from_feed(&mut self, env: &mut Env, goal: &Goal) -> Res<bool> {
+        let Agg { feed: Some(source), pipe, dry, .. } = self else { return Ok(true) };
+        let mut end = pipe.closed;
+        while !end && goal.wants(&pipe.out) {
+            let mut part = vec![];
+            let step = source.fill(env, &mut part)?;
+            push(pipe, &part, source.tagged(), env)?;
+            match step {
+                Fed::More => end = pipe.closed,
+                Fed::End => end = true,
+                Fed::Dry => {
+                    *dry = true;
+                    break;
+                }
+            }
+        }
+        Ok(end)
     }
     pub(super) fn joins(&mut self) -> Vec<Box<Join>> {
         let mut all = vec![];
@@ -488,4 +338,184 @@ pub(super) fn asked(stages: &mut Vec<Stage>) -> u8 {
         asks == 0
     });
     all
+}
+/// How much is to be ready.
+struct Goal {
+    docs: usize,
+    bytes: usize,
+}
+impl Goal {
+    fn wants(&self, o: &Out) -> bool {
+        o.n < self.docs && o.buf.len() < self.bytes
+    }
+}
+/// Pushes documents that follow one another into the stages, until those want no more. `tagged`: each is followed by what `$meta` knows of it.
+fn push(pipe: &mut Pipe, docs: &[u8], tagged: bool, env: &mut Env) -> Res<()> {
+    let mut e = Some(env.again());
+    let mut rest = docs;
+    while !rest.is_empty() && !pipe.closed {
+        let mut n = rd32(rest) as usize;
+        if tagged {
+            n += rd32(&rest[n..]) as usize;
+        }
+        let (one, more) = rest.split_at(n);
+        if tagged { meta::give(one, |d| pipe.feed(d, &mut e))? } else { pipe.feed(one, &mut e)? };
+        rest = more;
+    }
+    Ok(())
+}
+/// Reads the cursor's collection for the stages. True at the end.
+fn fill_from_collection(cu: &mut Cursor, pipe: &mut Pipe, aside: &mut bool, env: &mut Env, goal: &Goal) -> Res<bool> {
+    if !pipe.closed
+        && pipe.ops.first().is_some_and(|o| o.s.counts())
+        && let Some(n) = match cu.tally(env.run)? {
+            Some(n) => Some(n),
+            None => cu.reckon(env.db, env.run)?,
+        }
+    {
+        cu.done = true;
+        if n > 0 {
+            // what the first stage would make of them goes to the next
+            let doc = pipe.ops[0].s.count(n);
+            pipe.closed = !feed(&mut pipe.ops[1..], &doc, &mut pipe.out, &mut Some(env.again()))?;
+        }
+    }
+    if !cu.done && !pipe.closed {
+        by_columns(cu, pipe, env)?;
+    }
+    let mut soon = Soon::new(cu, pipe, env.run)?;
+    let _place = if cu.done || pipe.closed { None } else { together(cu, pipe, env, &mut soon)? };
+    if !*aside {
+        loop {
+            cu.each(env.db, env.run, &mut |_, d| Ok(pipe.feed(d, &mut None)? && goal.wants(&pipe.out) && !pipe.out.full && !soon.rings()))?;
+            if !soon.rings() || soon.come(cu, pipe, env)? {
+                break;
+            }
+        }
+        *aside = pipe.out.full;
+    }
+    if *aside {
+        // other collections are read with no lock held on this one
+        while !cu.done && !pipe.closed && goal.wants(&pipe.out) {
+            if soon.rings() && soon.come(cu, pipe, env)? {
+                break;
+            }
+            let mut part = vec![];
+            let mut n = 0;
+            let told = cu.tells();
+            cu.each(env.db, env.run, &mut |_, d| {
+                part.extend_from_slice(d);
+                if told {
+                    meta::keep_apart(&mut part);
+                }
+                n += 1;
+                Ok(n < 256 && part.len() < 1 << 20)
+            })?;
+            push(pipe, &part, told, env)?;
+        }
+    }
+    Ok(cu.done || pipe.closed)
+}
+/// The collection of this name, which is noted for a $lookup that may ask again.
+fn find(env: &mut Env, name: &str) -> Res<Option<Arc<Coll>>> {
+    let ns = format!("{}.{name}", env.dbname);
+    env.elsewhere.map_or(Ok(()), |e| e.whole(&ns))?;
+    let c = crate::engine::exec::find_any(env.db, env.run, &ns)?;
+    if env.run.reads.is_some() {
+        let was = c.as_ref().map(|c| State::of(c, env.run)).transpose()?;
+        env.run.reads.iter_mut().for_each(|r| join::note(r, (ns.clone(), was.clone())));
+    }
+    Ok(c)
+}
+/// The collection that has the documents. The stages of the views on the way to it go in front of the others.
+fn stored(env: &mut Env, from: Option<&str>, stages: &mut Vec<Stage>) -> Res<Option<Arc<Coll>>> {
+    let Some(from) = from else { return Ok(None) };
+    let mut coll = find(env, from)?;
+    if let Some(Stage::Match(m)) = stages.first() {
+        if m.has_text() && coll.as_ref().is_some_and(|c| c.is_view()) {
+            return err(17313, "$match with $text is only allowed as the first pipeline stage");
+        }
+        absent(m, coll.as_ref().filter(|c| !c.is_view()), &format!("{}.{from}", env.dbname))?;
+        if m.has_text() && coll.as_ref().is_some_and(|c| c.series) {
+            return err(12093200, "$text is unsupported for timeseries collections");
+        }
+    }
+    let mut depth = 0;
+    while let Some(v) = coll.as_ref().filter(|c| c.is_view()).and_then(|c| c.options().view.clone()) {
+        // what the view shows, then what is asked of it
+        depth += 1;
+        if depth >= 20 {
+            return err(VIEW_DEPTH_LIMIT_EXCEEDED, "View depth too deep or view cycle detected; maximum depth is 20");
+        }
+        let p = El { t: ARRAY, key: b"", v: &v.pipeline };
+        if fickle(p.v) {
+            work::vary();
+        }
+        all_whole(env, &p)?;
+        let mut all = parse(&p, &At { db: env.dbname, coll: Some(&v.on) })?;
+        all.append(stages);
+        *stages = all;
+        crate::pipeline::optimize::optimize(stages);
+        coll = find(env, &v.on)?;
+    }
+    Ok(coll)
+}
+/// Takes out the filters that come first, as one.
+fn filter(stages: &mut Vec<Stage>) -> M {
+    let mut f = vec![];
+    while let Some(Stage::Match(m)) = stages.first_mut() {
+        match std::mem::replace(m, M::True) {
+            M::And(v) => f.extend(v),
+            M::True => {}
+            m => f.push(m),
+        }
+        stages.remove(0);
+    }
+    if f.is_empty() { M::True } else { M::And(f) }
+}
+/// Takes out what the query engine can do itself: order, skip and limit. True if the order went in front of other stages for that.
+fn order(env: &mut Env, c: &Arc<Coll>, stages: &mut Vec<Stage>, q: &mut Query) -> Res<bool> {
+    // With the order first, only the documents that it wants are projected, and an index may give them. An index that could
+    // stand in for the documents shows null for missing fields, so what it is asked for must not change then.
+    let moves = matches!(q.filter, M::True) && q.hint.is_none() || !held_by_index(c, deps(stages, false).or_else(|| crate::pipeline::optimize::wanted(stages)))?;
+    let moved = moves && crate::pipeline::optimize::order_first(stages);
+    if let Some(Stage::Sort(s)) = stages.first() {
+        q.sort = s.clone();
+        stages.remove(0);
+    }
+    loop {
+        match stages.first() {
+            Some(Stage::Skip(n)) if q.limit == 0 => q.skip = q.skip.saturating_add(*n),
+            Some(Stage::Limit(n)) => q.limit = if q.limit == 0 { *n } else { q.limit.min(*n) },
+            _ => break,
+        }
+        stages.remove(0);
+    }
+    // Equalities on computed constants inside $expr can use an index too.
+    q.filter = std::mem::replace(&mut q.filter, M::True).with_expr_hints();
+    // Only where an index gives the order: without one a $sort would hold all documents, and behind the joins just the few that
+    // the $limit wants. The same if it comes to that anyway, so there must be a disk for them.
+    if env.run.on_disk
+        && q.sort.is_empty()
+        && (q.skip, q.limit) == (0, 0)
+        && let Some((at, by)) = crate::pipeline::optimize::order_after_joins(stages)
+        && crate::engine::exec::in_order(c, q, by, env.run)?
+    {
+        q.sort = by.clone();
+        stages.remove(at);
+    }
+    Ok(moved)
+}
+/// Tells the query which fields these stages read, if an index may stand in for the documents.
+fn reads(stages: &[Stage], q: &mut Query, moved: bool) {
+    q.fields = deps(stages, false).or_else(|| crate::pipeline::optimize::wanted(stages));
+    if moved {
+        q.fields = None;
+    } else if q.any_order() {
+        // MongoDB reads the documents then: an index may only be read in their place where nobody can see it
+        q.fields = q.fields.take().filter(|_| any_order(stages));
+    } else {
+        // what an index alone answers has null for missing fields, as in MongoDB
+        q.nulls = true;
+    }
 }
