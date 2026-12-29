@@ -6,7 +6,7 @@ use crate::base::own::own;
 use crate::commands::cmd::{Cx, Server};
 use crate::replication::again::make_way;
 use crate::replication::config::Config;
-use crate::replication::kept::Kept;
+use crate::replication::kept::{Copying, Kept};
 use crate::replication::role::Role;
 use crate::replication::serve::Mark;
 use crate::replication::state::State;
@@ -19,7 +19,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::*;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Condvar, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
 
 // What the table of commands names (commands/admin.rs).
 pub use super::commands::{abort_catch_up, freeze, is_self, maintenance, note, resize_oplog, rollback_id, sync_from};
@@ -29,15 +28,15 @@ pub use super::status::status;
 
 pub struct Repl {
     pub name: String,
-    pub(super) path: PathBuf,
+    path: PathBuf,
     /// Tells this process from others, and from itself before a restart.
     pub process: [u8; 12],
-    pub(super) st: Mutex<State>,
-    pub news: Condvar,
-    pub beats: Condvar,
-    pub told: Condvar,
+    st: Mutex<State>,
+    pub(super) news: Condvar,
+    pub(super) beats: Condvar,
+    pub(super) told: Condvar,
     /// Changes when the member to copy from may be another one.
-    pub moves: AtomicU64,
+    pub(super) moves: AtomicU64,
     /// There are other members.
     pub(super) several: AtomicBool,
     /// They could go on without this one, as far as is known.
@@ -51,13 +50,21 @@ pub struct Repl {
     /// It became primary, and may have to clear away what others left.
     pub(super) sweep: AtomicBool,
     /// Keeps readable what a majority has.
-    pub base: Mutex<Option<Snap>>,
+    pub(super) base: Mutex<Option<Snap>>,
     /// Where members that copy from this one will go on.
-    pub marks: Mutex<HashMap<i64, Mark>>,
+    pub(super) marks: Mutex<HashMap<i64, Mark>>,
     /// Counts the changes of what hello shows.
     pub counter: AtomicU64,
     /// Takes up what the primary before this one has promised to other shards. Only the start of a shard sets it, see `take_up_with`.
     pub(super) reopen: OnceLock<fn(&Server) -> Res<()>>,
+}
+
+/// A replica set and the state of this member of it.
+pub struct Standing {
+    /// The id of the set, and its name.
+    pub id: Vec<u8>,
+    pub name: String,
+    pub role: Role,
 }
 
 impl Repl {
@@ -71,43 +78,17 @@ impl Repl {
         if let Some(c) = kept.config.as_ref().filter(|c| c.name != name) {
             return Err(io::Error::other(format!("this data belongs to the replica set '{}', not '{name}'", c.name)));
         }
-        if kept.copying != 0 {
+        if kept.copying != Copying::No {
             make_way(Path::new(dir), kept.copying)?;
         }
         let cut = kept.cut;
         // from the start: what is on this disk alone says nothing about a majority
         let several = kept.config.as_ref().is_some_and(|c| c.members.len() > 1);
-        let st = State {
-            kept,
-            me: None,
-            role: Role::Startup,
-            primary: None,
-            elected: None,
-            frozen: None,
-            maintenance: 0,
-            stuck: None,
-            gone: vec![],
-            apart: false,
-            fled: false,
-            others: vec![],
-            heard: Instant::now(),
-            patience: Duration::from_secs(10),
-            starter: false,
-            offer: None,
-            source: None,
-            asked: None,
-            beats: vec![],
-            beat: 0,
-            tell: 0,
-            catching: None,
-            told: false,
-            takeover: None,
-        };
         let r = Repl {
             name: name.into(),
             path,
             process: random_bytes(),
-            st: Mutex::new(st),
+            st: Mutex::new(State::new(kept)),
             news: Condvar::new(),
             beats: Condvar::new(),
             told: Condvar::new(),
@@ -143,18 +124,29 @@ impl Repl {
     pub fn config(&self) -> Option<Config> {
         self.lock().kept.config.clone()
     }
-    pub fn lock(&self) -> MutexGuard<'_, State> {
+    /// The address of this member in the configuration.
+    pub fn own_host(&self) -> Option<String> {
+        let st = self.lock();
+        Some(st.kept.config.as_ref()?.members.get(st.me?)?.host.clone())
+    }
+    /// What this member is, for those who copy what it has to elsewhere. None: its set has not been started.
+    pub fn standing(&self) -> Option<Standing> {
+        let st = self.lock();
+        let c = st.kept.config.as_ref()?;
+        Some(Standing { id: c.id.map_or(vec![], |i| i.to_vec()), name: c.name.clone(), role: st.role })
+    }
+    pub(super) fn lock(&self) -> MutexGuard<'_, State> {
         self.st.lock().unwrap()
     }
     /// Something hello shows has changed.
-    pub fn changed(&self, srv: &Server) {
+    pub(super) fn changed(&self, srv: &Server) {
         self.counter.fetch_add(1, AcqRel);
         self.news.notify_all();
         srv.turned();
     }
     /// Changes what is kept: on disk first, then in memory. When it cannot be written nothing changes.
-    pub fn update(&self, st: &mut State, change: impl FnOnce(&mut Kept)) -> Res<()> {
-        if st.stuck.is_some() {
+    pub(super) fn update(&self, st: &mut State, change: impl FnOnce(&mut Kept)) -> Res<()> {
+        if st.health.stuck.is_some() {
             return err(NOT_READY, "this member's disk does not answer"); // whoever asks for the state would wait as well
         }
         let mut next = st.kept.clone();
@@ -163,7 +155,7 @@ impl Repl {
         st.kept = next;
         Ok(())
     }
-    pub fn keep(&self, k: &Kept) -> Res<()> {
+    pub(super) fn keep(&self, k: &Kept) -> Res<()> {
         self.keeping.store(crate::storage::log::millis(), Relaxed);
         let r = k.write(&self.path);
         self.keeping.store(0, Relaxed);
@@ -175,13 +167,13 @@ impl Repl {
     }
     /// Is what is in a directory half of a first copy from another member?
     pub fn half(dir: &Path) -> io::Result<bool> {
-        Ok(Kept::read(&dir.join("replset"))?.copying != 0)
+        Ok(Kept::read(&dir.join("replset"))?.copying != Copying::No)
     }
     /// Writes what data that leaves its set takes along: the size of its oplog, and the term, as later records must not have an
     /// earlier one. It knows no other members, so replSetInitiate can make it the first member of a new set.
     pub fn alone_from_here(from: &Path, to: &Path, term: u32) -> io::Result<()> {
         let k = Kept::read(&from.join("replset"))?;
-        Kept { config: None, term: k.term.max(term as i64), vote: None, cut: None, copying: 0, copied: None, led: false, ..k }.write(&to.join("replset"))
+        Kept { config: None, term: k.term.max(term as i64), vote: None, cut: None, copying: Copying::No, copied: None, led: false, ..k }.write(&to.join("replset"))
     }
     /// The optime behind which everything has to go when the data in a directory is opened.
     pub fn to_cut(dir: &Path) -> io::Result<Option<u64>> {

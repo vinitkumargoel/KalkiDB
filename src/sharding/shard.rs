@@ -904,10 +904,7 @@ fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> R
 }
 /// This very server, for commands it sends itself.
 pub fn own_set(srv: &Server) -> Res<Arc<Set>> {
-    let host = srv.repl.as_ref().and_then(|r| {
-        let st = r.lock();
-        st.kept.config.as_ref().zip(st.me).map(|(c, i)| c.members[i].host.clone())
-    });
+    let host = srv.repl.as_ref().and_then(|r| r.own_host());
     let host = host.unwrap_or_else(|| format!("127.0.0.1:{}", srv.port));
     Ok(Arc::new(Set::new(mesh::OWN, &format!("{}/{host}", srv.repl.as_ref().map_or("none", |r| &r.name)))?))
 }

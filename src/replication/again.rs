@@ -1,6 +1,7 @@
 //! Starting over: some things a member can only do before its data is opened, so its process begins again.
 use crate::base::clock::now_ms;
 use crate::commands::cmd::Server;
+use crate::replication::kept::Copying;
 
 /// Starts this process over: what is on disk is all that counts. The clients connect again.
 pub fn start_over(srv: &Server, why: &str) -> ! {
@@ -20,7 +21,7 @@ pub fn again(why: &str) -> ! {
     crate::base::fail::stop(format_args!("cannot start over: {e}"))
 }
 /// Before the data is opened: moves away what the first copy is to replace.
-pub fn make_way(dir: &std::path::Path, copying: i64) -> std::io::Result<()> {
+pub fn make_way(dir: &std::path::Path, copying: Copying) -> std::io::Result<()> {
     let to = dir.join(format!("before-first-copy-{}", now_ms()));
     let mut moved = false;
     for f in std::fs::read_dir(dir)?.flatten() {
@@ -33,7 +34,7 @@ pub fn make_way(dir: &std::path::Path, copying: i64) -> std::io::Result<()> {
         if !(name.ends_with(".seg") || name == "list" || name == "snapshots" || name.starts_with("catalog")) {
             continue;
         }
-        if copying == 2 {
+        if copying == Copying::Half {
             std::fs::remove_file(f.path())?; // half a copy
             continue;
         }

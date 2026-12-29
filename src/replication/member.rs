@@ -5,7 +5,6 @@ pub use super::heartbeat::heartbeat;
 pub use super::progress::update_position;
 use crate::base::err::*;
 use crate::commands::session::Concern;
-use crate::replication::repl::Repl;
 use crate::replication::role::Role;
 use crate::storage::log::Stamp;
 use crate::types::bson::*;

@@ -6,7 +6,7 @@ use crate::types::bson::*;
 use std::sync::atomic::Ordering::*;
 
 /// Behind records on their way: kind (and whether more of its group follow), collection, record id, sizes of document and trailer.
-pub(super) const HEAD: usize = 20;
+const HEAD: usize = 20;
 
 pub fn put_rec(o: &mut Vec<u8>, r: &Rec) {
     for n in [r.kind | (r.part as u32) << 8, r.coll, r.rid, r.data.len() as u32, r.tail.len() as u32] {
@@ -76,5 +76,51 @@ pub fn place(log: &Log, after: &Stamp) -> Place {
         Some(p) => Place::Here(p),
         None if !there => Place::Gone,
         None => Place::Differs,
+    }
+}
+/// Records on their way in, of which the last group may still lack its end.
+#[derive(Default)]
+pub(super) struct Arrived {
+    bytes: Vec<u8>,
+    /// Records at the end whose group is not whole. The next request leaves them out.
+    pub(super) skip: usize,
+}
+impl Arrived {
+    /// Takes in more of them, and hands over all that make up whole groups. After an error the source is asked anew.
+    pub(super) fn take<T>(&mut self, more: &[u8], whole: impl FnOnce(&[Rec]) -> Res<T>) -> Res<T> {
+        self.bytes.extend_from_slice(more);
+        let recs = get_recs(&self.bytes)?;
+        let n = recs.iter().rposition(|r| !r.part).map_or(0, |i| i + 1);
+        self.skip = recs.len() - n;
+        let done = whole(&recs[..n])?;
+        let bytes = recs[..n].iter().map(|r| HEAD + r.data.len() + r.tail.len()).sum::<usize>();
+        drop(recs);
+        self.bytes.drain(..bytes);
+        if self.bytes.is_empty() {
+            self.bytes = vec![]; // a large transaction leaves no large buffer
+        }
+        Ok(done)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn groups_are_handed_over_whole() {
+        let sent = |rids: &[(u32, bool)]| {
+            let mut b = vec![];
+            rids.iter().for_each(|&(rid, part)| put_rec(&mut b, &Rec { kind: 1, coll: 5, rid, data: b"data", tail: b"tail", part, size: 0 }));
+            b
+        };
+        let rids = |r: &[Rec]| Ok(r.iter().map(|r| r.rid).collect::<Vec<_>>());
+        let mut a = Arrived::default();
+        assert_eq!(a.take(&sent(&[(1, false), (2, true)]), rids).unwrap(), [1]);
+        assert_eq!(a.skip, 1);
+        assert_eq!(a.take(&sent(&[(3, true)]), rids).unwrap(), []);
+        assert_eq!(a.skip, 2);
+        assert_eq!(a.take(&sent(&[(4, false), (5, false)]), rids).unwrap(), [2, 3, 4, 5]);
+        assert_eq!((a.skip, a.bytes.len()), (0, 0));
+        assert!(a.take(&sent(&[(6, false)])[..10], rids).is_err());
     }
 }

@@ -6,6 +6,17 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::Ordering::*;
 
+/// What the next start does with the data that is here, before a member copies everything from another. The numbers are in the file.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub enum Copying {
+    /// It is the member's own.
+    #[default]
+    No = 0,
+    /// The copy has yet to begin: what is here is moved aside.
+    Aside = 1,
+    /// It is half a copy, and is deleted.
+    Half = 2,
+}
 /// What must survive a restart. On disk before anyone is told.
 #[derive(Default, Clone)]
 pub struct Kept {
@@ -17,8 +28,8 @@ pub struct Kept {
     pub(super) rollbacks: i64,
     /// Everything newer than this optime has to go at the next start.
     pub cut: Option<u64>,
-    /// The first copy has yet to begin (1), or is not finished (2): the data here is to go.
-    pub copying: i64,
+    /// The data here is to go before the next start, as the first copy takes its place.
+    pub copying: Copying,
     /// Where the first copy ended, until a majority has everything up to there. The documents were copied as they were at
     /// some time before that, so this member can't go back to an earlier place.
     pub copied: Option<u64>,
@@ -47,10 +58,14 @@ impl Kept {
             cut: get(d, b"cut").and_then(|v| v.as_i64()).map(|c| c as u64),
             size: get(d, b"size").and_then(|v| v.as_i64()),
             hours: get(d, b"hours").map(|v| v.as_f64()),
-            copying: opt_int(d, "copying", 0),
+            copying: [Copying::No, Copying::Half].into_iter().find(|c| *c as i64 == opt_int(d, "copying", 0)).unwrap_or(Copying::Aside),
             copied: get(d, b"copied").and_then(|v| v.as_i64()).map(|c| c as u64),
             led: opt_bool(d, "led", false),
         })
+    }
+    /// Has the next start begin with a new copy of everything. What is here is moved aside if somebody may miss it.
+    pub(super) fn copy_again(&mut self, keep: bool) {
+        (self.copying, self.copied, self.cut) = (if keep { Copying::Aside } else { Copying::Half }, None, None);
     }
     /// Sets how much of the oplog the database keeps.
     pub(super) fn limit(&self, db: &Db) {
@@ -70,8 +85,8 @@ impl Kept {
             if let Some(c) = self.cut {
                 o.i64("cut", c as i64);
             }
-            if self.copying != 0 {
-                o.i64("copying", self.copying);
+            if self.copying != Copying::No {
+                o.i64("copying", self.copying as i64);
             }
             if let Some(c) = self.copied {
                 o.i64("copied", c as i64);

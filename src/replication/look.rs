@@ -1,11 +1,17 @@
 //! What a member does by itself: it looks at how things are, again and again, and does what is due.
 use crate::commands::cmd::Server;
-use crate::replication::member::{order, random_ms};
+use crate::replication::config::Config;
+use crate::replication::member::order;
 use crate::replication::repl::Repl;
 use crate::replication::role::Role;
-use std::sync::Arc;
+use crate::replication::state::State;
 use std::sync::atomic::Ordering::*;
+use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
+
+/// How long nothing else is due, unless there is news.
+const NOW: Duration = Duration::ZERO;
+const SECOND: Duration = Duration::from_secs(1);
 
 impl Repl {
     /// Runs for as long as the server does: finds this member in the configuration, and holds elections.
@@ -33,119 +39,129 @@ impl Repl {
         }
     }
     /// Does whatever is to be done now. Returns how long there will be nothing else, unless there is news.
-    pub(super) fn look(&self, srv: &Arc<Server>) -> Duration {
+    fn look(&self, srv: &Arc<Server>) -> Duration {
         let mut st = self.lock();
         // (it goes to the disk while others wait for the state)
-        let well = st.stuck.is_none();
+        let well = st.health.stuck.is_none();
         if let Some(c) = st.offer.take_if(|_| well) {
-            if st.kept.config.as_ref().is_some_and(|old| !c.newer(old)) {
-                return Duration::ZERO;
-            }
-            drop(st);
-            let me = self.find_me(srv, &c);
-            st = self.lock();
-            if st.kept.config.as_ref().is_none_or(|old| c.newer(old))
-                && let Err(e) = self.adopt(srv, &mut st, c, me)
-            {
-                eprintln!("replication: cannot store the new configuration: {}", e.msg);
-            }
-            return Duration::ZERO;
+            self.take_offer(srv, st, c);
+            return NOW;
         }
-        let Some(c) = st.kept.config.clone() else { return Duration::from_secs(1) };
-        let Some(me) = st.me else {
-            if st.role == Role::Removed {
-                return Duration::from_secs(1);
-            }
-            drop(st);
-            let me = self.find_me(srv, &c);
-            st = self.lock();
-            if st.kept.config.as_ref() != Some(&c) || st.me.is_some() {
-                return Duration::ZERO;
-            }
-            if me.is_none() {
-                eprintln!("replication: none of the members in the configuration is this server; trying again");
-                return Duration::from_secs(5);
-            }
-            self.join(srv, &mut st, me);
-            return Duration::ZERO;
-        };
+        let Some(c) = st.kept.config.clone() else { return SECOND };
+        let Some(me) = st.me else { return self.find_place(srv, st, c) };
         self.tend(srv, &mut st);
-        let now = Instant::now();
         let limit = st.timeout();
-        srv.db.wait_for(c.members.iter().zip(&st.others).enumerate().filter(|(i, (m, x))| *i != me && !m.arbiter && x.applied.ts > 0).map(|(_, (_, x))| x.applied.ts).collect());
+        srv.db.wait_for(st.rest().filter(|(_, m, x)| !m.arbiter && x.applied.ts > 0).map(|(.., x)| x.applied.ts).collect());
         self.limit.store(limit.as_millis() as u64, Relaxed);
-        self.spare.store(c.members.iter().zip(&st.others).enumerate().filter(|(i, (m, x))| *i != me && m.vote() && x.up(limit)).count() >= c.majority(), Relaxed);
+        let there = st.rest().filter(|(_, m, x)| m.vote() && x.up(limit)).count();
+        self.spare.store(there >= c.majority(), Relaxed);
         self.see_disk(srv, &mut st, limit);
-        st = match self.recover(srv, st) {
+        let mut st = match self.recover(srv, st) {
             Ok(st) => st,
             Err(wait) => return wait,
         };
         if st.role == Role::Primary {
-            let there = c.members.iter().enumerate().filter(|(i, m)| m.vote() && (*i == me || st.others[*i].up(limit))).count();
-            if there < c.majority() {
-                eprintln!("replication: cannot see a majority of the members");
-                self.step_down(srv, &mut st);
-                return Duration::ZERO;
-            }
-            if let Some(x) = &st.catching {
-                if order(&srv.db.log.last()) >= order(&x.to) || x.until.is_some_and(|t| t <= now) || !st.others[x.from].up(limit) {
-                    self.reign(srv, &mut st);
-                }
-                return Duration::from_millis(20);
-            }
-            self.take_in(srv, &mut st);
-            return limit / 10;
+            return self.look_as_primary(srv, &mut st, &c, me);
         }
         if st.role != Role::Secondary || st.resting() || !c.members[me].electable() {
-            return Duration::from_secs(1);
+            return SECOND;
         }
-        if let Some(t) = st.frozen {
-            if t > now {
-                return (t - now).min(Duration::from_secs(1));
-            }
-            st.frozen = None;
+        if let Some(t) = st.election.still_frozen() {
+            return t.min(SECOND);
         }
-        if st.primary_up() {
-            let than = c.members[st.primary.unwrap()].priority;
-            if c.members[me].priority <= than {
-                st.takeover = None;
-                return Duration::from_millis(100).max(limit / 20);
-            }
-            // the further down in the order, the longer it waits
-            let above = c.members.iter().filter(|m| m.priority > c.members[me].priority).count() as u32;
-            let at = *st.takeover.get_or_insert_with(|| now + limit * (above + 1) + random_ms(limit.as_millis() as i64 / 10));
-            let first = order(&st.others[st.primary.unwrap()].applied);
-            let mine = srv.db.log.last();
-            if at <= now && first.0 == mine.term && (first.1 >> 32).saturating_sub(mine.ts >> 32) <= 2 {
-                st.takeover = None;
-                drop(st);
-                self.stand(srv, true, "this member has a higher priority");
-            }
-            return Duration::from_millis(100);
+        if st.primary_up() { self.look_past_primary(srv, st, &c, me) } else { self.look_for_primary(srv, st, &c) }
+    }
+    /// Another member has a newer configuration.
+    fn take_offer(&self, srv: &Server, st: MutexGuard<State>, c: Config) {
+        if st.kept.config.as_ref().is_some_and(|old| !c.newer(old)) {
+            return;
         }
-        st.takeover = None;
-        let fled = st.fled;
+        drop(st);
+        let me = self.find_me(srv, &c);
+        let mut st = self.lock();
+        if st.kept.config.as_ref().is_none_or(|old| c.newer(old))
+            && let Err(e) = self.adopt(srv, &mut st, c, me)
+        {
+            eprintln!("replication: cannot store the new configuration: {}", e.msg);
+        }
+    }
+    /// Looks for this member in the configuration that it has.
+    fn find_place(&self, srv: &Server, st: MutexGuard<State>, c: Config) -> Duration {
+        if st.role == Role::Removed {
+            return SECOND;
+        }
+        drop(st);
+        let me = self.find_me(srv, &c);
+        let mut st = self.lock();
+        if st.kept.config.as_ref() != Some(&c) || st.me.is_some() {
+            return NOW;
+        }
+        if me.is_none() {
+            eprintln!("replication: none of the members in the configuration is this server; trying again");
+            return Duration::from_secs(5);
+        }
+        self.join(srv, &mut st, me);
+        NOW
+    }
+    /// A primary steps down when it does not see a majority, and takes writes once it has caught up.
+    fn look_as_primary(&self, srv: &Server, st: &mut State, c: &Config, me: usize) -> Duration {
+        let limit = st.timeout();
+        let there = c.members[me].vote() as usize + st.rest().filter(|(_, m, x)| m.vote() && x.up(limit)).count();
+        if there < c.majority() {
+            eprintln!("replication: cannot see a majority of the members");
+            self.step_down(srv, st);
+            return NOW;
+        }
+        if let Some(x) = &st.election.catching {
+            if order(&srv.db.log.last()) >= order(&x.to) || x.until.is_some_and(|t| t <= Instant::now()) || !st.others[x.from].up(limit) {
+                self.reign(srv, st);
+            }
+            return Duration::from_millis(20);
+        }
+        self.take_in(srv, st);
+        limit / 10
+    }
+    /// There is a primary: this member takes over if it has a higher priority and is close behind.
+    fn look_past_primary(&self, srv: &Server, mut st: MutexGuard<State>, c: &Config, me: usize) -> Duration {
+        let (limit, first) = (st.timeout(), st.primary.unwrap());
+        let own = c.members[me].priority;
+        if own <= c.members[first].priority {
+            st.election.takeover = None;
+            return Duration::from_millis(100).max(limit / 20);
+        }
+        let above = c.members.iter().filter(|m| m.priority > own).count() as u32;
+        let due = st.election.takeover_due(limit, above);
+        let (theirs, mine) = (st.others[first].applied, srv.db.log.last());
+        if due && theirs.term == mine.term && (theirs.ts >> 32).saturating_sub(mine.ts >> 32) <= 2 {
+            st.election.takeover = None;
+            drop(st);
+            self.stand(srv, true, "this member has a higher priority");
+        }
+        Duration::from_millis(100)
+    }
+    /// There is no primary: this member stands for election once it has waited long enough.
+    fn look_for_primary(&self, srv: &Server, mut st: MutexGuard<State>, c: &Config) -> Duration {
+        st.election.takeover = None;
+        let (now, limit, alone) = (Instant::now(), st.timeout(), c.voters() == 1);
         // Whoever started the set becomes its first primary, as people expect: they go on there with creating a user. The others
         // give it time.
-        let patience = if st.kept.term == 0 && st.starter || c.voters() == 1 { Duration::ZERO } else { st.patience };
-        let due = st.heard + patience;
+        let first = st.kept.term == 0 && st.election.starter;
+        let due = st.election.heard + if first || alone { Duration::ZERO } else { st.election.patience };
         if due > now {
-            return (due - now).min(Duration::from_secs(1));
+            return (due - now).min(SECOND);
         }
-        st.heard = now;
-        let hurry = st.kept.term == 0 && st.starter;
+        st.election.heard = now;
+        let fled = st.election.fled;
         drop(st);
         if self.stand(srv, true, "there is no primary") {
-            return Duration::ZERO;
+            return NOW;
         }
-        st = self.lock();
-        if st.heard == now {
-            // Neither a primary nor a vote for somebody else came in between. If others are there, the random part begins when the
-            // round is over and is long beside it: else the next round of two candidates would end like this one.
-            let took = if st.others.iter().any(|x| x.heard > Some(now)) { now.elapsed() } else { Duration::ZERO };
-            let random = (limit.min(Duration::from_millis(1500)) / 3).max((took * 2).min(limit / 2));
-            st.patience = if fled { Duration::from_millis(100) + random_ms(200) } else { (limit / 4).min(Duration::from_secs(1)).max(took) + random_ms(random.as_millis() as i64) };
+        let mut st = self.lock();
+        if st.election.heard == now {
+            // neither a primary nor a vote for somebody else came in between
+            let answered = st.others.iter().any(|x| x.heard > Some(now));
+            st.election.lost(limit, if answered { now.elapsed() } else { Duration::ZERO }, fled);
         }
-        if c.voters() == 1 { Duration::from_secs(1) } else { st.patience.min(Duration::from_millis(if hurry { 50 } else { 200 })) }
+        if alone { SECOND } else { st.election.patience.min(Duration::from_millis(if first { 50 } else { 200 })) }
     }
 }

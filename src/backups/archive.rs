@@ -23,6 +23,7 @@ use crate::commands::cmd::Server;
 use crate::commands::saving::Saving;
 use crate::replication::member::{get_stamp, order, put_stamp};
 use crate::replication::records::{self, Place};
+use crate::replication::role::Role;
 use crate::storage::log::{NOTE, Rec, Stamp};
 use crate::storage::oplog;
 use crate::types::bson::*;
@@ -485,14 +486,11 @@ impl Keeper {
         let log = &srv.db.log;
         let set = match &srv.repl {
             None => None,
-            Some(r) => {
-                let st = r.lock();
-                let Some(c) = &st.kept.config else { return Ok(Some("the replica set has not been started: run rs.initiate()".into())) };
-                if !st.role.whole() {
-                    return Ok(Some(format!("this member is in state {}", st.role.name())));
-                }
-                Some((c.id.map_or(vec![], |i| i.to_vec()), c.name.clone(), st.role == crate::replication::role::Role::Primary))
-            }
+            Some(r) => match r.standing() {
+                None => return Ok(Some("the replica set has not been started: run rs.initiate()".into())),
+                Some(s) if !s.role.whole() => return Ok(Some(format!("this member is in state {}", s.role.name()))),
+                Some(s) => Some((s.id, s.name, s.role == Role::Primary)),
+            },
         };
         let archive = match at {
             Some(a) => a.archive.clone(),

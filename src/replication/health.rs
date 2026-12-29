@@ -3,6 +3,7 @@ use crate::commands::cmd::Server;
 use crate::network::peer::Peer;
 use crate::replication::again::{again, make_way, start_over};
 use crate::replication::handover::hand_over;
+use crate::replication::kept::Copying;
 use crate::replication::member::{Other, order};
 use crate::replication::repl::Repl;
 use crate::replication::role::Role;
@@ -33,16 +34,16 @@ impl Repl {
     /// Notes whether the disk answers. A member whose disk does not is no good for reads or as primary, though it still talks to others.
     pub(super) fn see_disk(&self, srv: &Server, st: &mut State, limit: Duration) {
         let (now, slow) = (Instant::now(), srv.db.log.stuck());
-        match st.stuck {
+        match st.health.stuck {
             None if slow >= limit => {
-                st.stuck = Some(now);
+                st.health.stuck = Some(now);
                 say(format!("the disk has not finished a write for {} seconds", slow.as_secs()));
                 self.beat_now(st);
                 self.changed(srv);
             }
-            Some(_) if slow >= Duration::from_secs(1) => st.stuck = Some(now),
+            Some(_) if slow >= Duration::from_secs(1) => st.health.stuck = Some(now),
             Some(t) if now - t > limit => {
-                st.stuck = None;
+                st.health.stuck = None;
                 say("the disk answers again".into());
                 self.beat_now(st);
                 self.changed(srv);
@@ -52,30 +53,16 @@ impl Repl {
     }
     /// What this member does about its own faults, when the others can do without it: it hands over, or gets its data anew. Err: how long to
     /// wait until the next look.
-    pub(super) fn recover<'a>(&'a self, srv: &Arc<Server>, mut st: MutexGuard<'a, State>) -> Result<MutexGuard<'a, State>, Duration> {
-        let reigns = st.role == Role::Primary && st.catching.is_none();
-        if st.stuck.is_some() {
-            let Some(next) = self.successor(srv, &st).filter(|_| reigns) else { return Ok(st) };
-            say(format!("handing over to {}, as this server's disk does not answer", st.others[next].host));
-            self.step_down(srv, &mut st);
-            crate::base::sys::cut_all(false); // before the request to the next one, which would be cut too
-            hand_over(st, Some(next));
-            return Err(Duration::ZERO);
+    pub(super) fn recover<'a>(&'a self, srv: &Arc<Server>, st: MutexGuard<'a, State>) -> Result<MutexGuard<'a, State>, Duration> {
+        let reigns = st.role == Role::Primary && st.election.catching.is_none();
+        if st.health.stuck.is_some() {
+            return if reigns { self.hand_over_stuck(srv, st) } else { Ok(st) };
         }
         if !crate::commands::params::on("resyncAutomatically") {
             return Ok(st);
         }
         let hurt = srv.db.is_hurt();
-        if hurt && reigns && self.spared(&st) {
-            let next;
-            (st, next) = self.level(srv, st);
-            if next.is_some() {
-                say("handing over, as this server's data files are damaged".into());
-                self.step_down(srv, &mut st);
-                hand_over(st, next);
-                return Err(Duration::ZERO);
-            }
-        }
+        let mut st = if hurt && reigns && self.spared(&st) { self.hand_over_hurt(srv, st)? } else { st };
         // only from a set that is alive, and has everything that was ever confirmed
         let good = st.primary.is_some_and(|p| Some(p) != st.me && st.primary_up() && !st.others[p].damaged);
         if !good || st.role == Role::Primary {
@@ -83,32 +70,44 @@ impl Repl {
         }
         if hurt && st.role == Role::Secondary && self.spared(&st) {
             self.anew(srv, &mut st, true, "its data files are damaged");
-        } else if st.role == Role::Recovering && !st.gone.is_empty() {
-            let (c, limit, mine) = (st.kept.config.as_ref().unwrap(), st.timeout(), order(&srv.db.log.last()));
-            // somebody else's log may go back further
-            let hope = |(i, x): (usize, &Other)| {
-                let use_it = Some(i) == st.primary || c.chaining && x.up(limit) && x.role == Role::Secondary && order(&x.applied) > mine;
-                Some(i) != st.me && !c.members[i].arbiter && use_it && !st.gone.contains(&x.host)
-            };
-            if !st.others.iter().enumerate().any(hope) {
-                let keep = st.apart;
-                self.anew(srv, &mut st, keep, "it was away for longer than the others' logs go back");
-            }
+        } else if st.role == Role::Recovering && !st.copies.gone.is_empty() && !hope(&st, order(&srv.db.log.last())) {
+            let keep = st.copies.apart;
+            self.anew(srv, &mut st, keep, "it was away for longer than the others' logs go back");
         }
         Ok(st)
     }
+    /// The disk of this primary does not answer.
+    fn hand_over_stuck<'a>(&'a self, srv: &Server, mut st: MutexGuard<'a, State>) -> Result<MutexGuard<'a, State>, Duration> {
+        let Some(next) = self.successor(srv, &st) else { return Ok(st) };
+        say(format!("handing over to {}, as this server's disk does not answer", st.others[next].host));
+        self.step_down(srv, &mut st);
+        crate::base::sys::cut_all(false); // before the request to the next one, which would be cut too
+        hand_over(st, Some(next));
+        Err(Duration::ZERO)
+    }
+    /// The data files of this primary are damaged.
+    fn hand_over_hurt<'a>(&'a self, srv: &Server, st: MutexGuard<'a, State>) -> Result<MutexGuard<'a, State>, Duration> {
+        let (mut st, next) = self.level(srv, st);
+        if next.is_none() {
+            return Ok(st);
+        }
+        say("handing over, as this server's data files are damaged".into());
+        self.step_down(srv, &mut st);
+        hand_over(st, next);
+        Err(Duration::ZERO)
+    }
     /// Copies everything from the others again. What is here is moved aside if it is damaged, or if somebody may miss some of it: `keep`, or
     /// this member has been primary, and has writes that no other member got. Returns only if that is not possible.
-    pub(super) fn anew(&self, srv: &Server, st: &mut State, keep: bool, why: &str) {
+    fn anew(&self, srv: &Server, st: &mut State, keep: bool, why: &str) {
         let keep = keep || st.kept.led;
         if keep && !srv.db.log.fits_twice() {
-            if !st.told {
+            if !st.health.no_room_told {
                 say(format!("{why}, so this server has to copy everything from the others. It would keep its old files, but the disk has no room for both: empty its folder and start it again"));
-                st.told = true;
+                st.health.no_room_told = true;
             }
             return;
         }
-        match self.update(st, |k| (k.copying, k.copied, k.cut) = (if keep { 1 } else { 2 }, None, None)) {
+        match self.update(st, |k| k.copy_again(keep)) {
             Ok(()) => start_over(srv, &format!("{why}, so this server copies everything from the others")),
             Err(e) => eprintln!("replication: {why}, but this server cannot start over: {}", e.msg),
         }
@@ -133,8 +132,8 @@ impl Repl {
         loop {
             if let Some(m) = c.members.iter().find(|m| leads(&m.host)) {
                 let mut st = self.lock();
-                let r = self.update(&mut st, |k| (k.copying, k.copied, k.cut) = (1, None, None));
-                return match r.and_then(|_| Ok(make_way(dir, 1)?)) {
+                let r = self.update(&mut st, |k| k.copy_again(true));
+                return match r.and_then(|_| Ok(make_way(dir, Copying::Aside)?)) {
                     Ok(()) => again(&format!("{} is primary, so this server copies the data from the set", m.host)),
                     Err(e) => format!("its files could not be moved aside: {}", e.msg),
                 };
@@ -146,13 +145,20 @@ impl Repl {
         }
     }
     /// Would a majority be well without this member?
-    pub(super) fn spared(&self, st: &State) -> bool {
+    fn spared(&self, st: &State) -> bool {
         let Some(c) = &st.kept.config else { return false };
-        let well = |i: usize, x: &Other| c.members[i].vote() && !c.members[i].arbiter && x.up(st.timeout()) && matches!(x.role, Role::Primary | Role::Secondary) && !x.damaged;
-        st.others.iter().enumerate().filter(|(i, x)| Some(*i) != st.me && well(*i, x)).count() >= c.majority()
+        let limit = st.timeout();
+        let well = |x: &Other| x.up(limit) && matches!(x.role, Role::Primary | Role::Secondary) && !x.damaged;
+        st.rest().filter(|(_, m, x)| m.vote() && !m.arbiter && well(x)).count() >= c.majority()
     }
 }
+/// Is there a member left whose log may go back to where this one is, which ends at `mine`?
+fn hope(st: &State, mine: (u32, u64)) -> bool {
+    let (chaining, limit) = (st.kept.config.as_ref().is_some_and(|c| c.chaining), st.timeout());
+    let used = |i: usize, x: &Other| Some(i) == st.primary || chaining && x.up(limit) && x.role == Role::Secondary && order(&x.applied) > mine;
+    st.rest().any(|(i, m, x)| !m.arbiter && used(i, x) && !st.copies.gone.contains(&x.host))
+}
 /// Tells the operator. On a thread of its own: the log may be on the disk that does not answer.
-pub(super) fn say(msg: String) {
+fn say(msg: String) {
     std::thread::spawn(move || crate::base::report::say('W', "REPL", &msg));
 }

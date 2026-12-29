@@ -1,75 +1,87 @@
 //! What a member knows at the moment, all of it behind one lock: who the others are, which state it is in, whom it follows.
+//! What belongs to one task has a type of its own: `Kept` is also on disk, `Election` says when to stand, `Copies` whom to copy from.
 use crate::commands::cmd::Server;
-use crate::replication::config::Config;
+use crate::replication::config::{Config, Member};
+use crate::replication::election::Election;
 use crate::replication::kept::Kept;
-use crate::replication::member::{Other, random_ms};
+use crate::replication::member::Other;
 use crate::replication::repl::Repl;
 use crate::replication::role::Role;
-use crate::storage::log::Stamp;
 use std::time::{Duration, Instant};
 
 pub struct State {
-    pub kept: Kept,
+    pub(super) kept: Kept,
     /// This member's place in the configuration.
-    pub me: Option<usize>,
-    pub role: Role,
+    pub(super) me: Option<usize>,
+    pub(super) role: Role,
     /// Place of the member known to be primary.
-    pub primary: Option<usize>,
-    /// When this member became primary: the optime and the time.
-    pub elected: Option<(u64, i64)>,
-    /// Does not stand for election before that.
-    pub frozen: Option<Instant>,
-    pub maintenance: i32,
-    /// When the disk last did not answer for longer than the set does without a primary. None: it is well, and has been for a while.
-    pub stuck: Option<Instant>,
-    /// Members whose log no longer goes back to where this one is, and whether this one has records that no other has.
-    pub gone: Vec<String>,
-    pub apart: bool,
-    /// The primary's machine answers, but no server does there: it has ended, and nobody need wait for a sign of life.
-    pub fled: bool,
+    pub(super) primary: Option<usize>,
     /// What is known of the members, by their places. This one has an entry too, which says nothing.
-    pub others: Vec<Other>,
-    /// The last sign of life from a primary, and how long this member does without one before it stands for election.
-    pub heard: Instant,
-    pub patience: Duration,
-    /// The set was started here, by this very process.
-    pub starter: bool,
+    pub(super) others: Vec<Other>,
     /// A newer configuration, from another member.
-    pub offer: Option<Config>,
-    /// Host of the member it copies from, and of the one that replSetSyncFrom has named.
-    pub source: Option<String>,
-    pub asked: Option<String>,
-    /// Members that have a thread for heartbeats. `beat` changes when all are to go out at once, `tell` when there is progress to report.
-    pub beats: Vec<(i64, String)>,
-    pub beat: u64,
-    pub tell: u64,
-    /// This member is primary, but fetches what another one still has before it takes writes.
-    pub catching: Option<Catching>,
-    /// It has said that there is no room to copy everything.
-    pub(super) told: bool,
-    /// When it may take over from a primary of lower priority.
-    pub(super) takeover: Option<Instant>,
+    pub(super) offer: Option<Config>,
+    pub(super) election: Election,
+    pub(super) copies: Copies,
+    pub(super) health: Health,
+    pub(super) beats: Beats,
+    /// Changes when there is progress to report to the member this one copies from.
+    pub(super) tell: u64,
 }
-pub struct Catching {
-    pub from: usize,
-    pub to: Stamp,
-    pub until: Option<Instant>,
+/// Whom this member copies from.
+#[derive(Default)]
+pub(super) struct Copies {
+    /// Host of the member it copies from, and of the one that replSetSyncFrom has named.
+    pub(super) source: Option<String>,
+    pub(super) asked: Option<String>,
+    /// Members whose log no longer goes back to where this one is, and whether this one has records that no other has.
+    pub(super) gone: Vec<String>,
+    pub(super) apart: bool,
+}
+/// What keeps this member from its work.
+#[derive(Default)]
+pub(super) struct Health {
+    /// How often replSetMaintenance has sent it to rest.
+    pub(super) maintenance: i32,
+    /// When the disk last did not answer for longer than the set does without a primary. None: it is well, and has been for a while.
+    pub(super) stuck: Option<Instant>,
+    /// It has said that there is no room to copy everything.
+    pub(super) no_room_told: bool,
+}
+#[derive(Default)]
+pub(super) struct Beats {
+    /// Members that have a thread for heartbeats.
+    pub(super) threads: Vec<(i64, String)>,
+    /// Changes when all heartbeats are to go out at once.
+    pub(super) round: u64,
 }
 impl State {
-    pub fn timeout(&self) -> Duration {
+    /// What a member knows that has just started.
+    pub(super) fn new(kept: Kept) -> State {
+        State { kept, me: None, role: Role::Startup, primary: None, others: vec![], offer: None, election: Election::new(), copies: Copies::default(), health: Health::default(), beats: Beats::default(), tell: 0 }
+    }
+    /// The other members: the place of each, what the configuration says of it, and what is known of it.
+    pub(super) fn rest(&self) -> impl Iterator<Item = (usize, &Member, &Other)> {
+        let members = self.kept.config.iter().flat_map(|c| &c.members);
+        members.zip(&self.others).enumerate().map(|(i, (m, x))| (i, m, x)).filter(|(i, ..)| Some(*i) != self.me)
+    }
+    /// Those of them that could be primary now.
+    pub(super) fn heirs(&self) -> impl Iterator<Item = (usize, &Member, &Other)> {
+        let limit = self.timeout();
+        self.rest().filter(move |(_, m, x)| m.electable() && x.up(limit) && x.role == Role::Secondary)
+    }
+    pub(super) fn timeout(&self) -> Duration {
         Duration::from_millis(self.kept.config.as_ref().map_or(10_000, |c| c.election_timeout) as u64)
     }
     /// The primary has given a sign of life.
-    pub fn hear_primary(&mut self) {
-        (self.heard, self.fled) = (Instant::now(), false);
-        self.patience = self.timeout() + random_ms(self.timeout().as_millis() as i64 * 15 / 100);
+    pub(super) fn hear_primary(&mut self) {
+        self.election.hear(self.timeout());
     }
     /// Is the primary this member knows of still there?
-    pub fn primary_up(&self) -> bool {
-        self.role == Role::Primary || self.primary.is_some() && self.heard.elapsed() < self.timeout()
+    pub(super) fn primary_up(&self) -> bool {
+        self.role == Role::Primary || self.primary.is_some() && self.election.heard.elapsed() < self.timeout()
     }
     /// Another member is in a later term.
-    pub fn see_term(&mut self, r: &Repl, srv: &Server, term: i64) {
+    pub(super) fn see_term(&mut self, r: &Repl, srv: &Server, term: i64) {
         if term > self.kept.term {
             (self.kept.term, self.kept.vote) = (term, None);
             if self.role == Role::Primary {
@@ -78,16 +90,12 @@ impl State {
             self.primary = None;
         }
     }
-    /// Does this member have the whole of the set's data, up to some point?
-    pub fn whole(&self) -> bool {
-        self.role.whole()
-    }
     /// Is this member not to be used for now?
-    pub fn resting(&self) -> bool {
-        self.maintenance > 0 || self.stuck.is_some()
+    pub(super) fn resting(&self) -> bool {
+        self.health.maintenance > 0 || self.health.stuck.is_some()
     }
     /// The state that others are told: a secondary in maintenance, or whose disk does not answer, calls itself recovering.
-    pub fn shown_role(&self) -> Role {
+    pub(super) fn shown_role(&self) -> Role {
         if self.resting() && self.role == Role::Secondary { Role::Recovering } else { self.role }
     }
 }

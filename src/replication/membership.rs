@@ -4,6 +4,7 @@ use crate::commands::cmd::{Cx, Server};
 use crate::network::peer::Peer;
 use crate::replication::commands::{none, repl};
 use crate::replication::config::Config;
+use crate::replication::kept::Copying;
 use crate::replication::member::Other;
 use crate::replication::repl::Repl;
 use crate::replication::role::Role;
@@ -42,7 +43,7 @@ impl Repl {
         st.kept = next;
         let c = st.kept.config.as_ref().unwrap();
         st.primary = c.members.iter().position(|m| Some(&m.host) == primary.as_ref());
-        if let Some(x) = &mut st.catching {
+        if let Some(x) = &mut st.election.catching {
             x.until = Some(Instant::now()); // the places have changed
             x.from = 0;
         }
@@ -80,7 +81,7 @@ impl Repl {
         st.me = me;
         st.role = if c.members[me.unwrap()].arbiter {
             Role::Arbiter
-        } else if srv.db.log.last().ts == 0 || st.kept.copying != 0 {
+        } else if srv.db.log.last().ts == 0 || st.kept.copying != Copying::No {
             Role::Startup2
         } else {
             Role::Secondary
@@ -106,7 +107,7 @@ impl Repl {
         log.allow(None);
         p?;
         log.sync(); // a member with a configuration but without a log would wait for a copy of the others' data
-        st.starter = true;
+        st.election.starter = true;
         self.adopt(srv, st, c, Some(me))
     }
     /// For a database inside an application: makes it the primary of a set in which it is alone, which needs no thread that
@@ -138,7 +139,7 @@ impl Repl {
         Ok(())
     }
     /// Are all the members of a first configuration there, and without one of their own?
-    pub(super) fn quorum(&self, c: &Config, me: usize) -> Res<()> {
+    fn quorum(&self, c: &Config, me: usize) -> Res<()> {
         let ask = doc(|o| {
             o.str("replSetHeartbeat", &self.name);
             o.bool("checkEmpty", true);
@@ -160,7 +161,7 @@ impl Repl {
         if bad.is_empty() { Ok(()) } else { err(NODE_NOT_FOUND, format!("replSetInitiate quorum check failed because not all proposed set members responded affirmatively: {}", bad.join(", "))) }
     }
     /// Puts a new configuration in force. A primary notes it in the log.
-    pub(super) fn change(&self, srv: &Server, st: &mut State, c: Config, me: usize) -> Res<()> {
+    fn change(&self, srv: &Server, st: &mut State, c: Config, me: usize) -> Res<()> {
         let version = c.version;
         self.adopt(srv, st, c, Some(me))?;
         if st.role == Role::Primary {
@@ -188,7 +189,7 @@ impl Repl {
         }
     }
     /// Is the configuration in force, and everything written before it, on a majority?
-    pub(super) fn spread(&self, st: &State) -> bool {
+    fn spread(&self, st: &State) -> bool {
         let Some(c) = &st.kept.config else { return true };
         let n = c.members.iter().zip(&st.others).enumerate().filter(|(i, (m, x))| m.vote() && (Some(*i) == st.me || x.config == (c.version, c.term))).count();
         n >= c.majority()

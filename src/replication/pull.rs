@@ -1,12 +1,11 @@
-//! How a member gets the records it lacks from another: the thread that asks for them, the commands that hand them out, going back
-//! to the last common record after a failover, and the copy of everything a new member begins with.
+//! How a member gets the records it lacks from another: it picks one to copy from, asks it again and again, and makes the changes.
 pub use super::serve::{common, copy, only_news, pull};
 use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::commands::cmd::Server;
 use crate::network::peer::Peer;
 use crate::replication::member::{get_stamp, order, put_stamp};
-use crate::replication::records::{HEAD, get_recs, recs_of};
+use crate::replication::records::{Arrived, recs_of};
 use crate::replication::repl::Repl;
 use crate::replication::replay::Applier;
 use crate::replication::role::Role;
@@ -22,17 +21,32 @@ pub(super) const BATCH: usize = 4 << 20;
 /// Milliseconds to another member from which on questions to it stay open, see `ask_for`. Test builds do it with all.
 const FAR: i64 = if cfg!(feature = "tiny-segments") { 0 } else { 1 };
 
+/// The member to copy from.
 pub(super) struct Source {
+    /// The id of the member that copies, which is this one.
     pub(super) id: i64,
     pub(super) host: String,
+    /// What `Repl::moves` was when it was picked. Once that changes another may be better.
     pub(super) moves: u64,
+}
+/// A request for records.
+pub(super) struct Ask {
+    /// The member that asks.
+    pub(super) me: i64,
+    /// It has all records up to this one, and so many of the next group.
+    pub(super) after: Stamp,
+    pub(super) skip: usize,
+    /// How long the other may wait for new ones.
+    pub(super) wait: Duration,
+    /// It is given up when `Repl::moves` is no longer this.
+    pub(super) moves: Option<u64>,
 }
 impl Repl {
     /// Picks the member to copy from. None: there is nobody, or no need.
     fn source(&self, srv: &Server, st: &mut State) -> Option<Source> {
         let (c, me) = (st.kept.config.as_ref()?, st.me?);
-        let catching = st.role == Role::Primary && st.catching.is_some();
-        if c.members[me].arbiter || st.stuck.is_some() || !(catching || matches!(st.role, Role::Secondary | Role::Startup2 | Role::Recovering)) {
+        let catching = st.role == Role::Primary && st.election.catching.is_some();
+        if c.members[me].arbiter || st.health.stuck.is_some() || !(catching || matches!(st.role, Role::Secondary | Role::Startup2 | Role::Recovering)) {
             return None;
         }
         let (mine, limit, now) = (order(&srv.db.log.last()), st.timeout(), Instant::now());
@@ -50,24 +64,24 @@ impl Repl {
         };
         let far = |strict: bool| (0..c.members.len()).filter(|&i| good(i, strict)).max_by_key(|&i| (order(&st.others[i].applied), -st.others[i].ping));
         let i = if catching {
-            Some(st.catching.as_ref().unwrap().from).filter(|&i| good(i, false)).or_else(|| far(false))
+            Some(st.election.catching.as_ref().unwrap().from).filter(|&i| good(i, false)).or_else(|| far(false))
         } else {
-            let asked = st.asked.as_ref().and_then(|h| c.members.iter().position(|m| m.host == *h)).filter(|&i| good(i, false));
+            let asked = st.copies.asked.as_ref().and_then(|h| c.members.iter().position(|m| m.host == *h)).filter(|&i| good(i, false));
             let first = st.primary.filter(|&p| p != me && good(p, false));
             asked.or(first).or_else(|| if c.chaining || st.primary.is_none() { far(true).or_else(|| far(false)) } else { None })
         }?;
         Some(Source { id: c.members[me].id, host: c.members[i].host.clone(), moves: self.moves.load(Acquire) })
     }
     /// Copies from others for as long as the server runs.
-    pub fn follow(&self, srv: &Arc<Server>) {
+    pub(super) fn follow(&self, srv: &Arc<Server>) {
         let mut said = String::new();
         while !srv.quit.load(Acquire) {
             let src = {
                 let mut st = self.lock();
                 let s = self.source(srv, &mut st);
                 let host = s.as_ref().map(|s| s.host.clone());
-                if st.source != host {
-                    st.source = host;
+                if st.copies.source != host {
+                    st.copies.source = host;
                     self.tell(&mut st);
                 }
                 let Some(s) = s else {
@@ -98,28 +112,27 @@ impl Repl {
             }
         }
     }
-    /// Asks for the records after a place. While it waits it looks whether it should stop: `moves` has changed since.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn ask_for(&self, srv: &Server, moves: Option<u64>, me: i64, p: &mut Peer, after: &Stamp, skip: usize, wait: Duration) -> Res<Vec<u8>> {
+    /// Asks for records, and learns from the answer who is primary.
+    pub(super) fn ask_for(&self, srv: &Server, p: &mut Peer, ask: &Ask) -> Res<Vec<u8>> {
         let (term, limit, far) = {
             let st = self.lock();
-            let from = st.source.as_ref().and_then(|h| st.others.iter().find(|x| x.host == *h));
+            let from = st.copies.source.as_ref().and_then(|h| st.others.iter().find(|x| x.host == *h));
             (st.kept.term, st.timeout(), from.is_some_and(|x| x.ping >= FAR))
         };
         let body = doc(|o| {
             o.i32("_pullRecords", 1);
-            o.i64("id", me);
+            o.i64("id", ask.me);
             o.i64("term", term);
-            put_stamp(o, "after", after);
-            o.i64("skip", skip as i64);
+            put_stamp(o, "after", &ask.after);
+            o.i64("skip", ask.skip as i64);
             o.i64("known", srv.db.committed.load(Acquire) as i64);
-            o.i64("wait", wait.as_millis() as i64);
+            o.i64("wait", ask.wait.as_millis() as i64);
             o.str("$db", "admin");
         });
         // A source a millisecond or more away goes on waiting for records after a mere word of the commit point: what it was asked
         // still holds, as no record has come since. Nearby that saves nothing, and more writes go together without it.
-        let go = || moves.is_none_or(|m| self.moves.load(Acquire) == m) && !srv.quit.load(Acquire);
-        let d = if p.more || far && !wait.is_zero() { p.call_more(&body, wait + limit, &go) } else { p.call_while(&body, wait + limit, &go) }?;
+        let go = || ask.moves.is_none_or(|m| self.moves.load(Acquire) == m) && !srv.quit.load(Acquire);
+        let d = if p.more || far && !ask.wait.is_zero() { p.call_more(&body, ask.wait + limit, &go) } else { p.call_while(&body, ask.wait + limit, &go) }?;
         let mut st = self.lock();
         st.see_term(self, srv, opt_int(&d, "term", -1));
         // a member that sees the primary is as good as the primary
@@ -135,6 +148,11 @@ impl Repl {
         }
         Ok(d)
     }
+    /// Is a source still the one to copy from?
+    fn stays_with(&self, srv: &Server, src: &Source) -> bool {
+        self.moves.load(Acquire) == src.moves && !srv.quit.load(Acquire)
+    }
+    /// Copies from one member until there is a reason to look for another.
     fn stream(&self, srv: &Arc<Server>, src: &Source, p: &mut Peer) -> Res<()> {
         let db = &srv.db;
         if db.log.last().ts == 0 || self.lock().role == Role::Startup2 {
@@ -142,7 +160,7 @@ impl Repl {
         }
         // what a former primary has open ends now, or its claims would be in the way
         while db.sessions.open() {
-            if self.moves.load(Acquire) != src.moves || srv.quit.load(Acquire) {
+            if !self.stays_with(srv, src) {
                 return Ok(()); // not to go on: records applied now would run into those claims
             }
             db.sessions.kill(db, None);
@@ -150,13 +168,11 @@ impl Repl {
         }
         let mut to = Applier::default();
         to.beside = Some(db.clone());
-        // records of a group whose end has yet to come
-        let mut pending: Vec<u8> = vec![];
-        let mut skip = 0;
-        while self.moves.load(Acquire) == src.moves && !srv.quit.load(Acquire) {
+        let mut arrived = Arrived::default();
+        while self.stays_with(srv, src) {
             let after = db.log.last();
             let wait = Duration::from_millis((self.lock().timeout().as_millis() as u64 / 2).min(2000));
-            let d = self.ask_for(srv, Some(src.moves), src.id, p, &after, skip, wait)?;
+            let d = self.ask_for(srv, p, &Ask { me: src.id, after, skip: arrived.skip, wait, moves: Some(src.moves) })?;
             match opt_str(&d, "verdict") {
                 None => {}
                 Some("differs") => return self.go_back(srv, src, p),
@@ -175,51 +191,11 @@ impl Repl {
                 }
                 Some(_) => continue,
             }
-            {
-                let mut st = self.lock();
-                (st.gone, st.apart) = (vec![], false);
-                if st.role == Role::Recovering {
-                    st.role = Role::Secondary;
-                    self.changed(srv);
-                }
+            self.on_the_way(srv);
+            if !arrived.take(recs_of(&d)?, |recs| self.apply(srv, src, &mut to, recs))? {
+                return Ok(());
             }
-            let more = recs_of(&d)?;
-            pending.extend_from_slice(more);
-            let recs = get_recs(&pending)?;
-            let mut whole = recs.iter().rposition(|r| !r.part).map_or(0, |i| i + 1);
-            skip = recs.len() - whole;
-            let bytes = recs[..whole].iter().map(|r| HEAD + r.data.len() + r.tail.len()).sum::<usize>();
-            let mut done = 0;
-            while done < whole {
-                let n = self.due(&recs[done..whole]);
-                if n == 0 {
-                    // a member that is to stay behind
-                    if self.moves.load(Acquire) != src.moves || srv.quit.load(Acquire) {
-                        return Ok(());
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                    continue;
-                }
-                {
-                    let _here = db.sessions.promises.copying.lock().unwrap();
-                    to.run(db, &recs[done..done + n])?;
-                }
-                done += n;
-                self.applied(srv);
-            }
-            if std::mem::take(&mut to.settings) {
-                crate::commands::state::load(db)?;
-            }
-            // (once there is a user, nobody gets in without one any more)
-            if srv.auth && !srv.settled.load(Relaxed) && !db.catalog()?.users.is_empty() {
-                srv.settled.store(true, Relaxed);
-            }
-            whole = bytes;
-            drop(recs);
-            pending.drain(..whole);
-            if pending.is_empty() {
-                pending = vec![]; // a large transaction leaves no large buffer
-            }
+            self.see_settings(srv, &mut to)?;
             // up to its own end this member now has the same records as the other
             self.committed(srv, (opt_int(&d, "safe", 0) as u64).min(db.log.last().ts));
             srv.wrote();
@@ -227,6 +203,47 @@ impl Repl {
             if st.kept.copied.is_some_and(|c| c <= db.committed.load(Acquire)) {
                 self.update(&mut st, |k| k.copied = None)?;
             }
+        }
+        Ok(())
+    }
+    /// The log of this member's source goes on where its own ends.
+    fn on_the_way(&self, srv: &Server) {
+        let mut st = self.lock();
+        (st.copies.gone, st.copies.apart) = (vec![], false);
+        if st.role == Role::Recovering {
+            st.role = Role::Secondary;
+            self.changed(srv);
+        }
+    }
+    /// Makes the changes of whole groups, each once its time has come. False: this member is to copy from another one now, or to stop.
+    fn apply(&self, srv: &Server, src: &Source, to: &mut Applier, mut recs: &[Rec]) -> Res<bool> {
+        while !recs.is_empty() {
+            let (now, later) = recs.split_at(self.due(recs));
+            if now.is_empty() {
+                // a member that is to stay behind
+                if !self.stays_with(srv, src) {
+                    return Ok(false);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            {
+                let _here = srv.db.sessions.promises.copying.lock().unwrap();
+                to.run(&srv.db, now)?;
+            }
+            recs = later;
+            self.applied(srv);
+        }
+        Ok(true)
+    }
+    /// Takes up settings and users that came with the last changes.
+    fn see_settings(&self, srv: &Server, to: &mut Applier) -> Res<()> {
+        if std::mem::take(&mut to.settings) {
+            crate::commands::state::load(&srv.db)?;
+        }
+        // (once there is a user, nobody gets in without one any more)
+        if srv.auth && !srv.settled.load(Relaxed) && !srv.db.catalog()?.users.is_empty() {
+            srv.settled.store(true, Relaxed);
         }
         Ok(())
     }
@@ -250,7 +267,7 @@ impl Repl {
         log.ask_sync(log.written());
         let mut st = self.lock();
         self.tell(&mut st);
-        if st.catching.is_some() {
+        if st.election.catching.is_some() {
             self.news.notify_all();
         }
         drop(st);
@@ -265,10 +282,10 @@ impl Repl {
             st.role = Role::Recovering;
             self.changed(srv);
         }
-        if !st.gone.iter().any(|h| h == host) {
-            st.gone.push(host.into());
+        if !st.copies.gone.iter().any(|h| h == host) {
+            st.copies.gone.push(host.into());
         }
-        st.apart |= apart;
+        st.copies.apart |= apart;
         self.news.notify_all();
     }
 }

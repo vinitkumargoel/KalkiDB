@@ -1,10 +1,11 @@
 //! The member that hands out its records, and everything it has, to others.
 use crate::base::err::*;
-use crate::commands::cmd::Cx;
+use crate::commands::cmd::{Cx, Server};
 use crate::replication::commands::repl;
 use crate::replication::member::{get_stamp, order, put_stamp};
 use crate::replication::pull::BATCH;
 use crate::replication::records::{Place, place, put_rec, put_recs};
+use crate::replication::repl::Repl;
 use crate::replication::role::Role;
 use crate::storage::log::{PUT, Rec, Stamp};
 use crate::types::bson::*;
@@ -18,12 +19,70 @@ pub struct Mark {
     skip: usize,
     at: (u64, u64),
 }
+/// What another member gets of the log at once.
+struct Portion {
+    recs: Vec<u8>,
+    /// Where it goes on.
+    next: Mark,
+    /// Why there are none for it from here. None: there are, or will be.
+    verdict: Option<&'static str>,
+}
+/// The records behind this optime and so many more, for the member with this id.
+fn portion(srv: &Server, r: &Repl, who: i64, after: &Stamp, skip: usize) -> Res<Portion> {
+    let log = &srv.db.log;
+    let still = log.reading.read().unwrap();
+    let mut out = Portion { recs: vec![], next: Mark { after: order(after), skip, at: (0, 0) }, verdict: None };
+    let mark = r.marks.lock().unwrap().get(&who).copied().filter(|m| m.after == order(after) && m.skip == skip);
+    if order(&log.last()) < order(after) {
+        return Ok(Portion { verdict: Some("behind"), ..out });
+    }
+    let (mut at, mut pass) = match mark {
+        Some(m) => (m.at, 0),
+        None => match place(log, after) {
+            Place::Here(p) => (p, skip),
+            Place::Gone => return Ok(Portion { verdict: Some("gone"), ..out }),
+            Place::Differs => return Ok(Portion { verdict: Some("differs"), ..out }),
+        },
+    };
+    let mut broken = None;
+    let there = log.walk(&mut at, &mut |off, r| {
+        let Some(s) = r.stamp() else { return true }; // copies the cleaner has made
+        if pass > 0 {
+            pass -= 1;
+            return true;
+        }
+        if out.recs.len() >= BATCH {
+            return false;
+        }
+        if !log.intact(off) {
+            broken = Some(off);
+            return false;
+        }
+        put_rec(&mut out.recs, r);
+        if r.part {
+            out.next.skip += 1;
+        } else {
+            (out.next.after, out.next.skip) = (order(&s), 0);
+        }
+        true
+    });
+    out.next.at = at;
+    if let Some(off) = broken.filter(|_| out.recs.is_empty()) {
+        drop(still);
+        return err(DAMAGED, srv.db.told(off));
+    }
+    if !there {
+        r.marks.lock().unwrap().remove(&who);
+        out.verdict = Some("again");
+    }
+    Ok(out)
+}
 /// Hands out the records after an optime, and waits for new ones if there are none.
 pub fn pull(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let r = repl(cx)?;
     let (srv, b) = (cx.srv, cx.body);
     let log = &srv.db.log;
-    let (who, after, skip, known) = (opt_int(b, "id", -1), get_stamp(b, "after"), opt_int(b, "skip", 0) as usize, opt_int(b, "known", 0) as u64);
+    let (who, known) = (opt_int(b, "id", -1), opt_int(b, "known", 0) as u64);
     {
         let mut st = r.lock();
         st.see_term(r, srv, opt_int(b, "term", -1));
@@ -31,64 +90,14 @@ pub fn pull(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             return err(NOT_READY, format!("this member has nothing to copy: it is in state {}", st.role.name()));
         }
     }
-    let _still = log.reading.read().unwrap();
-    let mark = r.marks.lock().unwrap().get(&who).copied().filter(|m| m.after == order(&after) && m.skip == skip);
-    let mut out = vec![];
-    let mut broken = None;
-    let mut verdict = "";
-    let mut next = Mark { after: order(&after), skip, at: (0, 0) };
-    if order(&log.last()) < order(&after) {
-        verdict = "behind";
-    } else {
-        let (at, mut pass) = match mark {
-            Some(m) => (Some(m.at), 0),
-            None => match place(log, &after) {
-                Place::Here(p) => (Some(p), skip),
-                Place::Gone => (verdict = "gone", (None, 0)).1,
-                Place::Differs => (verdict = "differs", (None, 0)).1,
-            },
-        };
-        if let Some(mut at) = at {
-            let there = log.walk(&mut at, &mut |off, r| {
-                let Some(s) = r.stamp() else { return true }; // copies the cleaner has made
-                if pass > 0 {
-                    pass -= 1;
-                    return true;
-                }
-                if out.len() >= BATCH {
-                    return false;
-                }
-                if !log.intact(off) {
-                    broken = Some(off);
-                    return false;
-                }
-                put_rec(&mut out, r);
-                if r.part {
-                    next.skip += 1
-                } else {
-                    (next.after, next.skip) = (order(&s), 0)
-                }
-                true
-            });
-            next.at = at;
-            if let Some(off) = broken.filter(|_| out.is_empty()) {
-                drop(_still);
-                return err(DAMAGED, srv.db.told(off));
-            }
-            if !there {
-                r.marks.lock().unwrap().remove(&who);
-                verdict = "again";
-            }
-        }
-    }
-    drop(_still);
+    let Portion { recs, next, verdict } = portion(srv, r, who, &get_stamp(b, "after"), opt_int(b, "skip", 0) as usize)?;
     let safe = srv.db.committed.load(Acquire);
     let most = Duration::from_millis(opt_int(b, "wait", 0).max(0) as u64);
-    if verdict.is_empty() {
+    if verdict.is_none() {
         r.marks.lock().unwrap().insert(who, next);
         // (only who has finished its copy waits for more)
-        srv.db.copies_on(who, next.at.0, out.is_empty() && !most.is_zero());
-        if out.is_empty()
+        srv.db.copies_on(who, next.at.0, recs.is_empty() && !most.is_zero());
+        if recs.is_empty()
             && safe <= known
             && !most.is_zero()
             && let Some(e) = cx.later(most)
@@ -97,10 +106,10 @@ pub fn pull(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
     }
     let st = r.lock();
-    if !verdict.is_empty() {
-        o.str("verdict", verdict);
+    if let Some(v) = verdict {
+        o.str("verdict", v);
     }
-    put_recs(o, &out);
+    put_recs(o, &recs);
     o.i64("safe", safe as i64);
     put_stamp(o, "last", &log.last());
     o.i64("term", st.kept.term);
@@ -148,7 +157,7 @@ pub fn common(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 pub fn copy(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let r = repl(cx)?;
     let db = &cx.srv.db;
-    if !r.lock().whole() || db.log.last().ts == 0 {
+    if !r.lock().role.whole() || db.log.last().ts == 0 {
         return err(NOT_READY, "this member has nothing to copy");
     }
     let Some(id) = cx.arg.as_i64().filter(|n| *n > 0) else {

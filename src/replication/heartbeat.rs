@@ -2,10 +2,10 @@
 use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::commands::cmd::{Cx, Server};
-use crate::network::peer::Peer;
+use crate::network::peer::{Peer, refused};
 use crate::replication::commands::repl;
 use crate::replication::config::Config;
-use crate::replication::member::{get_stamp, put_stamp, random_ms};
+use crate::replication::member::{get_stamp, put_stamp};
 use crate::replication::repl::Repl;
 use crate::replication::role::Role;
 use crate::replication::state::State;
@@ -16,12 +16,12 @@ use std::time::{Duration, Instant};
 
 /// How long a primary's machine has to refuse connections until the others take the server there for ended. One that is started again at once
 /// is there before that.
-pub(super) const REFUSED: Duration = Duration::from_millis(500);
+const REFUSED: Duration = Duration::from_millis(500);
 
 impl Repl {
     /// What this member says of itself in a heartbeat, or in the answer to one. The other's config is (version, term): if it is
     /// older, the newer one comes along.
-    pub(super) fn describe(&self, srv: &Server, st: &State, theirs: Option<(i64, i64)>, o: &mut Vec<u8>) {
+    fn describe(&self, srv: &Server, st: &State, theirs: Option<(i64, i64)>, o: &mut Vec<u8>) {
         let log = &srv.db.log;
         let c = st.kept.config.as_ref();
         o.str("set", &self.name);
@@ -33,18 +33,18 @@ impl Repl {
             o.i64("fromId", c.members[me].id);
             o.str("from", &c.members[me].host);
         }
-        if st.whole() {
+        if st.role.whole() {
             put_stamp(o, "applied", &log.last());
             put_stamp(o, "durable", &log.durable());
         }
         if let Some(p) = st.primary.filter(|_| st.primary_up()) {
             o.i64("primaryId", c.unwrap().members[p].id);
         }
-        if let Some((ts, at)) = st.elected {
+        if let Some((ts, at)) = st.election.won {
             o.raw(TS, b"electionTime", &ts.to_le_bytes());
             o.date("electionDate", at);
         }
-        if let Some(s) = &st.source {
+        if let Some(s) = &st.copies.source {
             o.str("syncSource", s);
         }
         o.bool("data", !log.empty());
@@ -61,7 +61,7 @@ impl Repl {
         }
     }
     /// Takes in what another member has said of itself.
-    pub(super) fn learn(&self, srv: &Server, st: &mut State, d: &[u8]) {
+    fn learn(&self, srv: &Server, st: &mut State, d: &[u8]) {
         st.see_term(self, srv, opt_int(d, "term", -1));
         if let Some(c) = get(d, b"config")
             && let Ok(c) = Config::parse(c.v)
@@ -111,17 +111,17 @@ impl Repl {
     pub fn tend(&self, srv: &Arc<Server>, st: &mut State) {
         for (i, x) in st.others.iter().enumerate() {
             let who = (x.id, x.host.clone());
-            if Some(i) == st.me || st.me.is_none() || st.beats.contains(&who) {
+            if Some(i) == st.me || st.me.is_none() || st.beats.threads.contains(&who) {
                 continue;
             }
-            st.beats.push(who.clone());
+            st.beats.threads.push(who.clone());
             let srv = srv.clone();
             let t = std::thread::Builder::new().name("heartbeat".into()).stack_size(256 << 10).spawn(move || srv.repl.as_ref().unwrap().beat(&srv, &who));
             t.expect("a thread for heartbeats");
         }
     }
     /// Tells one other member how things are, again and again.
-    pub(super) fn beat(&self, srv: &Server, who: &(i64, String)) {
+    fn beat(&self, srv: &Server, who: &(i64, String)) {
         let mut conn: Option<Peer> = None;
         let mut hurry = false;
         let mut st = self.lock();
@@ -136,7 +136,7 @@ impl Repl {
                 self.describe(srv, &st, st.others[i].heard.map(|_| theirs), o);
                 o.str("$db", "admin");
             });
-            let seen = st.beat;
+            let seen = st.beats.round;
             drop(st);
             let start = Instant::now();
             let fresh = conn.is_none();
@@ -147,62 +147,79 @@ impl Repl {
                 Ok((p, d)) => {
                     conn = Some(p);
                     if let Some(i) = i {
-                        (st.others[i].answered, st.others[i].told) = (now_ms(), seen);
-                        let ms = start.elapsed().as_millis() as i64;
-                        st.others[i].ping = if st.others[i].ping == 0 { ms } else { (st.others[i].ping * 4 + ms) / 5 };
-                        let (v, t) = (opt_int(&d, "v", -2), opt_int(&d, "configTerm", -1));
-                        (st.others[i].heard, st.others[i].config) = (Some(Instant::now()), (v, t));
-                        if v == -2 {
-                            st.others[i].role = Role::Startup;
-                        }
-                        self.learn(srv, &mut st, &d);
+                        st.others[i].told = seen;
                         // one that has an older config gets the newer one right away
-                        let old = st.kept.config.as_ref().is_some_and(|c| v == -2 || c.newer_than(v, t));
-                        hurry = old && !hurry;
+                        hurry = self.answered(srv, &mut st, i, &d, start.elapsed()) && !hurry;
                         if hurry {
                             continue;
                         }
                     }
                 }
                 Err(e) => {
-                    if let Some(i) = i.filter(|_| fresh) {
-                        // No server is there: that needs no patience, as silence does, which may be the network's.
-                        let now = Instant::now();
-                        let since = crate::network::peer::refused(&e).then(|| st.others[i].refused.unwrap_or(now));
-                        st.others[i].refused = since;
-                        if let Some(t) = since.filter(|_| st.primary == Some(i)) {
-                            pause = pause.min(REFUSED / 5);
-                            if now - t >= REFUSED {
-                                eprintln!("replication: no server runs at {} any more, which was primary", who.1);
-                                (st.primary, st.fled, st.heard, st.patience) = (None, true, now, random_ms(150));
-                                self.changed(srv);
-                            }
-                        }
-                    }
                     if let Some(i) = i {
-                        st.others[i].message = e.msg;
-                        if !st.others[i].up(most) && st.others[i].role != Role::Down {
-                            (st.others[i].role, st.others[i].heard, st.others[i].since) = (Role::Down, None, None);
-                            if st.primary == Some(i) {
-                                st.primary = None;
-                                self.changed(srv);
-                            }
-                        }
+                        let ended = self.no_answer(srv, &mut st, i, e, fresh, most);
+                        pause = if ended { pause.min(REFUSED / 5) } else { pause };
                     }
                     if !fresh {
                         continue; // the old connection may just have been closed
                     }
                 }
             }
-            if st.beat == seen {
-                st = self.beats.wait_timeout_while(st, pause, |s| s.beat == seen).unwrap().0;
+            if st.beats.round == seen {
+                st = self.beats.wait_timeout_while(st, pause, |s| s.beats.round == seen).unwrap().0;
             }
         }
-        st.beats.retain(|b| b != who);
+        st.beats.threads.retain(|b| b != who);
+    }
+    /// Takes in the answer to a heartbeat, which came after so long. Is the other's configuration an older one?
+    fn answered(&self, srv: &Server, st: &mut State, i: usize, d: &[u8], took: Duration) -> bool {
+        let (v, t) = (opt_int(d, "v", -2), opt_int(d, "configTerm", -1));
+        let x = &mut st.others[i];
+        let ms = took.as_millis() as i64;
+        x.ping = if x.ping == 0 { ms } else { (x.ping * 4 + ms) / 5 };
+        (x.answered, x.heard, x.config) = (now_ms(), Some(Instant::now()), (v, t));
+        if v == -2 {
+            x.role = Role::Startup;
+        }
+        self.learn(srv, st, d);
+        st.kept.config.as_ref().is_some_and(|c| v == -2 || c.newer_than(v, t))
+    }
+    /// A heartbeat had no answer: `fresh`, on a new connection. Returns whether it was to the primary, on whose machine no server runs.
+    fn no_answer(&self, srv: &Server, st: &mut State, i: usize, e: Err, fresh: bool, most: Duration) -> bool {
+        let primary = st.primary == Some(i);
+        let mut ended = false;
+        if fresh {
+            // No server is there: that needs no patience, as silence does, which may be the network's.
+            let since = refused(&e).then(|| st.others[i].refused.unwrap_or(Instant::now()));
+            st.others[i].refused = since;
+            if let Some(t) = since.filter(|_| primary) {
+                ended = true;
+                if t.elapsed() >= REFUSED {
+                    eprintln!("replication: no server runs at {} any more, which was primary", st.others[i].host);
+                    st.primary = None;
+                    st.election.primary_ended();
+                    self.changed(srv);
+                }
+            }
+        }
+        let x = &mut st.others[i];
+        x.message = e.msg;
+        if !x.up(most) && x.role != Role::Down {
+            (x.role, x.heard, x.since) = (Role::Down, None, None);
+            if st.primary == Some(i) {
+                st.primary = None;
+                self.changed(srv);
+            }
+        }
+        ended
+    }
+    /// The same for whoever does not hold the state.
+    pub fn beat_soon(&self) {
+        self.beat_now(&mut self.lock());
     }
     /// Has every heartbeat go out now.
-    pub fn beat_now(&self, st: &mut State) {
-        st.beat += 1;
+    pub(super) fn beat_now(&self, st: &mut State) {
+        st.beats.round += 1;
         self.beats.notify_all();
     }
     /// The first snapshot read in a while: every member that is up hears of it before the time is chosen, and remembers
@@ -210,8 +227,8 @@ impl Repl {
     pub fn all_remember(&self, srv: &Server) {
         let mut st = self.lock();
         self.beat_now(&mut st);
-        let (beat, end) = (st.beat, Instant::now() + Duration::from_millis(500));
-        let waits = |st: &State| st.others.iter().enumerate().any(|(i, x)| Some(i) != st.me && x.told < beat && x.role.whole());
+        let (beat, end) = (st.beats.round, Instant::now() + Duration::from_millis(500));
+        let waits = |st: &State| st.rest().any(|(.., x)| x.told < beat && x.role.whole());
         while waits(&st) && Instant::now() < end && !srv.quit.load(Acquire) {
             st = self.news.wait_timeout(st, Duration::from_millis(1)).unwrap().0;
         }

@@ -242,11 +242,9 @@ impl Config {
         }
         for (name, need) in &c.modes {
             for (tag, n) in need {
-                let mut have: Vec<&str> = c.members.iter().flat_map(|m| m.tags.iter().filter(|t| t.0 == *tag).map(|t| &t.1[..])).collect();
-                have.sort();
-                have.dedup();
-                if have.len() < *n as usize {
-                    return no(format!("Tag set {name} cannot be satisfied: {n} values of the tag '{tag}' are needed, but the members have {}", have.len()));
+                let have = c.tag_values(tag, |_| true);
+                if have < *n as usize {
+                    return no(format!("Tag set {name} cannot be satisfied: {n} values of the tag '{tag}' are needed, but the members have {have}"));
                 }
             }
         }
@@ -394,6 +392,14 @@ impl Config {
         o.end(s);
         o.end(d);
         o
+    }
+    /// How many values a tag has among the members at the places that `which` picks.
+    pub(super) fn tag_values(&self, tag: &str, which: impl Fn(usize) -> bool) -> usize {
+        let picked = self.members.iter().enumerate().filter(|(i, _)| which(*i)).flat_map(|(_, m)| &m.tags);
+        let mut v: Vec<&str> = picked.filter(|t| t.0 == tag).map(|t| &t.1[..]).collect();
+        v.sort_unstable();
+        v.dedup();
+        v.len()
     }
     pub fn voters(&self) -> usize {
         self.members.iter().filter(|m| m.vote()).count()

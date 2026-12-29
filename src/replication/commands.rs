@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering::*;
 use std::time::{Duration, Instant};
 
 pub const NONE: &str = "not running with --replSet";
-pub(super) const NOT_SECONDARY: i32 = 95;
+const NOT_SECONDARY: i32 = 95;
 
 impl Repl {
     pub(super) fn wait_for(&self, cx: &Cx, what: impl Fn(&State) -> bool) -> Res<bool> {
@@ -91,7 +91,7 @@ pub fn freeze(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     } else if secs == 1 {
         o.str("warning", "you really want to freeze for only 1 second?");
     }
-    st.frozen = until;
+    st.election.frozen = until;
     r.news.notify_all();
     Ok(())
 }
@@ -103,9 +103,9 @@ pub fn maintenance(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     match (cx.arg.truthy(), st.role) {
         (_, Role::Primary) => return err(NOT_SECONDARY, "primaries can't modify maintenance mode"),
-        (true, _) => st.maintenance += 1,
-        (false, _) if st.maintenance == 0 => return err(OPERATION_FAILED, "already out of maintenance mode"),
-        (false, _) => st.maintenance -= 1,
+        (true, _) => st.health.maintenance += 1,
+        (false, _) if st.health.maintenance == 0 => return err(OPERATION_FAILED, "already out of maintenance mode"),
+        (false, _) => st.health.maintenance -= 1,
     }
     r.changed(cx.srv);
     Ok(())
@@ -132,10 +132,10 @@ pub fn sync_from(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             if (st.others[i].applied.ts >> 32) + 10 < cx.srv.db.log.last().ts >> 32 {
                 o.str("warning", &format!("requested member \"{host}\" is more than 10 seconds behind us"));
             }
-            if let Some(s) = &st.source {
+            if let Some(s) = &st.copies.source {
                 o.str("prevSyncTarget", s);
             }
-            st.asked = Some(host);
+            st.copies.asked = Some(host);
             r.moves.fetch_add(1, AcqRel);
             r.news.notify_all();
             Ok(())
@@ -148,7 +148,7 @@ pub fn abort_catch_up(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if st.kept.config.is_none() {
         return none();
     }
-    if st.catching.is_none() {
+    if st.election.catching.is_none() {
         return err(ILLEGAL_OPERATION, "The node is not in catch-up mode.");
     }
     r.reign(cx.srv, &mut st);

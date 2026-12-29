@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering::*;
 use std::time::Duration;
 
 /// Records at the end of the log that are compared at once to find the last common one.
-pub(super) const COMPARE: usize = 100_000;
+const COMPARE: usize = 100_000;
 
 impl Repl {
     /// The newest records here were never on a majority, and another primary has gone on without them. Finds the last common
@@ -36,7 +36,7 @@ impl Repl {
                 if st.role != Role::Rollback {
                     return Ok(());
                 }
-                self.update(&mut st, |k| (k.copying, k.copied) = (if k.led { 1 } else { 2 }, None))?;
+                self.update(&mut st, |k| k.copy_again(k.led))?;
                 start_over(srv, "the first copy has changes that never reached a majority; making way for another copy")
             }
             Ok(Some(cut)) => {
@@ -58,7 +58,7 @@ impl Repl {
         }
     }
     /// The newest record that both have, if there is one.
-    pub(super) fn find_common(&self, srv: &Server, p: &mut Peer) -> Res<Option<u64>> {
+    fn find_common(&self, srv: &Server, p: &mut Peer) -> Res<Option<u64>> {
         let log = &srv.db.log;
         let safe = srv.db.committed.load(Acquire);
         let mut own: Vec<(u64, u32)> = vec![];

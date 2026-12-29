@@ -3,9 +3,10 @@ use crate::base::err::*;
 use crate::commands::cmd::Server;
 use crate::network::peer::Peer;
 use crate::replication::again::start_over;
+use crate::replication::kept::Copying;
 use crate::replication::member::{get_stamp, order};
-use crate::replication::pull::{BATCH, Source};
-use crate::replication::records::{HEAD, get_recs, recs_of};
+use crate::replication::pull::{Ask, BATCH, Source};
+use crate::replication::records::{Arrived, get_recs, recs_of};
 use crate::replication::repl::Repl;
 use crate::storage::log::{NOTE, PUT, Stamp};
 use crate::types::bson::*;
@@ -14,158 +15,165 @@ use std::sync::atomic::Ordering::*;
 use std::time::{Duration, Instant};
 
 /// How long a first copy goes on before it gets the log as well, if it has not got so many bytes before.
-pub(super) const LOG_EVERY: Duration = Duration::from_secs(1);
+const LOG_EVERY: Duration = Duration::from_secs(1);
 /// How long a first copy waits for a source that does not answer, at least and at most. The source keeps the log for it a little longer.
-pub(super) const PATIENT: (Duration, Duration) = (Duration::from_secs(15), Duration::from_secs(540));
+const PATIENT: (Duration, Duration) = (Duration::from_secs(15), Duration::from_secs(540));
 
 impl Repl {
     /// Copies everything: the documents as they are met, and the log from where that began. Whatever changed in between, the
-    /// newest record of each document wins when the files are read, which is what happens in the end.
-    pub(super) fn first_copy(&self, srv: &Arc<Server>, src: &Source, p: &mut Peer) -> Res<()> {
+    /// newest record of each document wins when the files are read, which is what happens in the end. Comes back only with an error, as
+    /// long as nothing has been written; else the process starts over.
+    pub(super) fn first_copy(&self, srv: &Arc<Server>, src: &Source, peer: &mut Peer) -> Res<()> {
         let db = &srv.db;
-        let set = |n: i64| -> Res<()> {
-            let mut st = self.lock();
-            self.update(&mut st, |k| k.copying = n)?;
-            Ok(())
-        };
+        let set = |c: Copying| self.update(&mut self.lock(), |k| k.copying = c);
         if !db.log.empty() || !db.catalog()?.colls.is_empty() {
             // data from before this server was a member, or half a copy
-            set(if self.lock().kept.copying == 2 { 2 } else { 1 })?;
+            let half = self.lock().kept.copying == Copying::Half;
+            set(if half { Copying::Half } else { Copying::Aside })?;
             start_over(srv, "making way for a copy of the set's data");
         }
-        set(2)?;
-        let ask = |p: &mut Peer, id: i64, from: i64| {
-            let b = doc(|o| {
-                o.i64("_copyData", id);
-                o.i64("from", from);
-                o.i64("id", src.id);
-                o.str("$db", "admin");
-            });
-            p.call_while(&b, Duration::from_secs(60), &|| !srv.quit.load(Acquire))
-        };
+        set(Copying::Half)?;
         eprintln!("replication: copying everything from {}", src.host);
         let began = Instant::now();
-        let source = process_of(p)?;
-        // A broken connection is no reason to begin again: the source keeps what this member needs next, for as long as it runs.
-        let back = |p: &mut Peer, e: Err| -> Res<()> {
-            if e.code != HOST_UNREACHABLE || srv.quit.load(Acquire) {
-                return Err(e);
-            }
-            let since = Instant::now();
-            eprintln!("replication: the first copy waits for {}: {}", src.host, e.msg);
-            // no longer than the copy has taken so far, as another member may be there to begin again with
-            let most = began.elapsed().clamp(PATIENT.0, PATIENT.1);
-            while since.elapsed() < most && !srv.quit.load(Acquire) {
-                std::thread::sleep(Duration::from_millis(200));
-                let Ok(mut new) = Peer::dial(&src.host, Duration::from_secs(5)) else { continue };
-                match process_of(&mut new) {
-                    Ok(id) if id == source => {
-                        *p = new;
-                        eprintln!("replication: the first copy goes on after {} s", since.elapsed().as_secs());
-                        return Ok(());
-                    }
-                    Ok(_) => return err(INTERNAL_ERROR, "it has started again meanwhile"), // and may have undone changes
-                    Err(_) => {}
-                }
-            }
-            Err(e)
-        };
-        let d = ask(p, 0, 0)?;
-        let begin = get_stamp(&d, "at");
-        let cat = opt_doc(&d, "catalog");
+        let process = process_of(peer)?;
+        let mut copy = FirstCopy { repl: self, srv, src, peer, process, began, after: NOTHING, arrived: Arrived::default(), documents: 0 };
+        let first = copy.documents_of(0, 0)?;
+        let begin = get_stamp(&first, "at");
+        let catalog = opt_doc(&first, "catalog");
         db.log.begin_after(begin)?;
-        db.import(cat, begin.ts)?;
-        for part in crate::storage::txn::in_parts(opt_doc(&d, "sessions")) {
+        db.import(catalog, begin.ts)?;
+        for part in crate::storage::txn::in_parts(opt_doc(&first, "sessions")) {
             db.log.keep(NOTE, 0, 0, &part)?;
         }
-        let (mut upto, mut after, mut skip) = (begin, begin, 0);
-        let mut half: Vec<u8> = vec![];
-        // the log goes along, so that the other's does not move on too far
-        let mut drain = |p: &mut Peer, upto: &Stamp| -> Res<()> {
-            loop {
-                let d = loop {
-                    match self.ask_for(srv, None, src.id, p, &after, skip, Duration::ZERO) {
-                        Ok(d) => break d,
-                        Err(e) => back(p, e)?,
-                    }
-                };
-                match opt_str(&d, "verdict") {
-                    Some("again") => continue,
-                    Some(v) => return err(INTERNAL_ERROR, format!("the log moved on meanwhile ({v})")),
-                    None => {}
-                }
-                let b = recs_of(&d)?;
-                half.extend_from_slice(b);
-                let recs = get_recs(&half)?;
-                let whole = recs.iter().rposition(|r| !r.part).map_or(0, |i| i + 1);
-                let mut i = 0;
-                while i < whole {
-                    let n = recs[i..].iter().position(|r| !r.part).unwrap() + 1;
-                    db.log.copy_all(&recs[i..i + n])?;
-                    i += n;
-                }
-                if whole > 0 {
-                    after = recs[whole - 1].stamp().unwrap();
-                }
-                skip = recs.len() - whole;
-                let bytes = recs[..whole].iter().map(|r| HEAD + r.data.len() + r.tail.len()).sum::<usize>();
-                drop(recs);
-                half.drain(..bytes);
-                if order(&after) >= order(upto) {
-                    return Ok(());
-                }
-                if b.is_empty() {
-                    std::thread::sleep(Duration::from_millis(5)); // the end of a transaction is being written
-                }
-            }
-        };
-        let mut n = 0;
+        copy.after = begin;
+        let end = copy.everything(catalog, begin).unwrap_or_else(|e| start_over(srv, &format!("the first copy from {} failed: {}", src.host, e.msg)));
+        db.log.sync();
+        self.update(&mut self.lock(), |k| (k.copying, k.copied, k.led) = (Copying::No, Some(end.ts), false))?;
+        start_over(srv, &format!("copied {} documents", copy.documents))
+    }
+}
+const NOTHING: Stamp = Stamp { ts: 0, wall: 0, term: 0, flags: 0 };
+
+/// A first copy that is going on.
+struct FirstCopy<'a> {
+    repl: &'a Repl,
+    srv: &'a Server,
+    src: &'a Source,
+    peer: &'a mut Peer,
+    /// The process that it began with. Another one there may have undone changes.
+    process: [u8; 12],
+    began: Instant,
+    /// The log is here up to this record.
+    after: Stamp,
+    arrived: Arrived,
+    /// How many have been copied.
+    documents: u64,
+}
+impl FirstCopy<'_> {
+    /// Asks for the documents of a collection behind a record id, or with 0 for what comes before all collections.
+    fn documents_of(&mut self, coll: i64, from: i64) -> Res<Vec<u8>> {
+        let b = doc(|o| {
+            o.i64("_copyData", coll);
+            o.i64("from", from);
+            o.i64("id", self.src.id);
+            o.str("$db", "admin");
+        });
+        self.peer.call_while(&b, Duration::from_secs(60), &|| !self.srv.quit.load(Acquire))
+    }
+    /// Copies the documents of all collections, and the log up to the end of that. Returns that end.
+    fn everything(&mut self, catalog: &[u8], begin: Stamp) -> Res<Stamp> {
+        let db = &self.srv.db;
+        let mut upto = begin;
         // the log comes now and then, as after each of many small collections it would take as long as they do
         let (mut drained, mut fresh) = (Instant::now(), 0);
-        let r = (|| {
-            for e in get(cat, b"colls").iter().flat_map(|a| a.items()) {
-                let (id, mut from) = (opt_int(e.v, "id", 0), -1);
-                loop {
-                    // Never ask for this ahead, while records of the log are on their way or not yet written. Of a document's records
-                    // the last one in the files wins, so a copy from before a change, written behind it, undoes the change, and
-                    // nothing notices: a version that sent its requests ahead lost data in this way.
-                    let d = loop {
-                        match ask(p, id, from) {
-                            Ok(d) => break d,
-                            Err(e) => back(p, e)?,
-                        }
-                    };
-                    for r in get_recs(recs_of(&d)?)? {
-                        db.log.keep(PUT, r.coll, r.rid, r.data)?;
-                        n += 1;
-                    }
-                    upto = get_stamp(&d, "last");
-                    fresh += d.len();
-                    if fresh >= BATCH || drained.elapsed() >= LOG_EVERY {
-                        drain(p, &upto)?;
-                        (drained, fresh) = (Instant::now(), 0);
-                    }
-                    from = opt_int(&d, "next", -1);
-                    if from < 0 {
-                        break;
-                    }
+        for e in get(catalog, b"colls").iter().flat_map(|a| a.items()) {
+            let (id, mut from) = (opt_int(e.v, "id", 0), -1);
+            loop {
+                // Never ask for this ahead, while records of the log are on their way or not yet written. Of a document's records
+                // the last one in the files wins, so a copy from before a change, written behind it, undoes the change, and
+                // nothing notices: a version that sent its requests ahead lost data in this way.
+                let d = self.with_patience(|c| c.documents_of(id, from))?;
+                for r in get_recs(recs_of(&d)?)? {
+                    db.log.keep(PUT, r.coll, r.rid, r.data)?;
+                    self.documents += 1;
+                }
+                upto = get_stamp(&d, "last");
+                fresh += d.len();
+                if fresh >= BATCH || drained.elapsed() >= LOG_EVERY {
+                    self.log_up_to(&upto)?;
+                    (drained, fresh) = (Instant::now(), 0);
+                }
+                from = opt_int(&d, "next", -1);
+                if from < 0 {
+                    break;
                 }
             }
-            drain(p, &upto)
-        })();
-        if let Err(e) = r {
-            start_over(srv, &format!("the first copy from {} failed: {}", src.host, e.msg));
         }
-        db.log.sync();
-        {
-            let mut st = self.lock();
-            self.update(&mut st, |k| (k.copying, k.copied, k.led) = (0, Some(upto.ts), false))?;
+        self.log_up_to(&upto)?;
+        Ok(upto)
+    }
+    /// Gets the log up to a record. It goes along with the documents, so that the other's does not move on too far.
+    fn log_up_to(&mut self, upto: &Stamp) -> Res<()> {
+        let log = &self.srv.db.log;
+        loop {
+            let d = self.with_patience(|c| {
+                let ask = Ask { me: c.src.id, after: c.after, skip: c.arrived.skip, wait: Duration::ZERO, moves: None };
+                c.repl.ask_for(c.srv, c.peer, &ask)
+            })?;
+            match opt_str(&d, "verdict") {
+                Some("again") => continue,
+                Some(v) => return err(INTERNAL_ERROR, format!("the log moved on meanwhile ({v})")),
+                None => {}
+            }
+            let more = recs_of(&d)?;
+            let last = self.arrived.take(more, |recs| {
+                for group in recs.split_inclusive(|r| !r.part) {
+                    log.copy_all(group)?;
+                }
+                Ok(recs.last().and_then(|r| r.stamp()))
+            })?;
+            self.after = last.unwrap_or(self.after);
+            if order(&self.after) >= order(upto) {
+                return Ok(());
+            }
+            if more.is_empty() {
+                std::thread::sleep(Duration::from_millis(5)); // the end of a transaction is being written
+            }
         }
-        start_over(srv, &format!("copied {n} documents"))
+    }
+    /// Asks until there is an answer. A broken connection is no reason to begin again: the source keeps what this member needs next, for as
+    /// long as it runs.
+    fn with_patience(&mut self, ask: impl Fn(&mut Self) -> Res<Vec<u8>>) -> Res<Vec<u8>> {
+        loop {
+            match ask(self) {
+                Err(e) if e.code == HOST_UNREACHABLE && !self.srv.quit.load(Acquire) => self.connect_again(e)?,
+                r => return r,
+            }
+        }
+    }
+    fn connect_again(&mut self, e: Err) -> Res<()> {
+        let since = Instant::now();
+        eprintln!("replication: the first copy waits for {}: {}", self.src.host, e.msg);
+        // no longer than the copy has taken so far, as another member may be there to begin again with
+        let most = self.began.elapsed().clamp(PATIENT.0, PATIENT.1);
+        while since.elapsed() < most && !self.srv.quit.load(Acquire) {
+            std::thread::sleep(Duration::from_millis(200));
+            let Ok(mut new) = Peer::dial(&self.src.host, Duration::from_secs(5)) else { continue };
+            match process_of(&mut new) {
+                Ok(id) if id == self.process => {
+                    *self.peer = new;
+                    eprintln!("replication: the first copy goes on after {} s", since.elapsed().as_secs());
+                    return Ok(());
+                }
+                Ok(_) => return err(INTERNAL_ERROR, "it has started again meanwhile"), // and may have undone changes
+                Err(_) => {}
+            }
+        }
+        Err(e)
     }
 }
 /// Which process answers there? It is another one after a restart.
-pub(super) fn process_of(p: &mut Peer) -> Res<[u8; 12]> {
+fn process_of(p: &mut Peer) -> Res<[u8; 12]> {
     let d = p.call(
         &doc(|o| {
             o.i32("_isSelf", 1);
