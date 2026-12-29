@@ -33,7 +33,7 @@ pub fn values(srv: &Server) -> Values {
         n(BYTES_IN),
         n(BYTES_IN + 1),
         cpu,
-        srv.conns.load(Relaxed) as f64,
+        srv.clients.now() as f64,
         sys::own_kb() as f64,
     ]);
     v
@@ -43,9 +43,9 @@ pub fn now(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let srv = cx.srv;
     o.raw(BIN, b"v", &binary(values(srv).iter().flat_map(|x| x.to_le_bytes())));
     o.i64("up", srv.db.started.elapsed().as_millis() as i64);
-    o.i64("most", srv.max_conns);
-    o.i64("made", srv.conns_made.load(Relaxed));
-    o.i64("refused", srv.refused.load(Relaxed));
+    o.i64("most", srv.clients.most);
+    o.i64("made", srv.clients.came());
+    o.i64("refused", srv.clients.refused());
     o.i64("file", sys::file_kb());
     o.i32("cores", std::thread::available_parallelism().map_or(1, |n| n.get()) as i32);
     Ok(())
@@ -178,7 +178,7 @@ pub fn slow_since(about: i64, start: Option<Instant>, before: Duration) -> Optio
 /// Keeps a slow operation that has just ended.
 pub fn keep(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
     // members ask each other for news with commands that wait for it
-    if cx.name.starts_with('_') || cx.name.starts_with("replSet") || matches!(cx.name, "hello" | "isMaster" | "ismaster" | "shutdown") {
+    if cx.name.starts_with('_') || cx.name.starts_with("replSet") || matches!(cx.name, "hello" | "isMaster" | "shutdown") {
         return;
     }
     // updates and deletes bring a list of statements, of which the first has to do

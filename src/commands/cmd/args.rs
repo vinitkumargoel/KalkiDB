@@ -1,7 +1,14 @@
 //! What a command may say: which options each has, and how those that many share are read (collation, hint, sort, the stable API).
+use crate::base::err::*;
+use crate::commands::check;
+use crate::commands::cmd::find::field_path;
+use crate::commands::table::Command;
+use crate::language::{expr, meta, query};
+use crate::pipeline::stage;
+use crate::storage::store::Coll;
 use crate::types::show;
-use crate::types::bson::key_str;
-use super::*;
+use crate::types::bson::*;
+use crate::types::collation::{self, Rule};
 /// Does this filter name one document's _id?
 pub fn by_id(filter: &[u8]) -> bool {
     iter(filter).any(|e| e.key == b"_id" && !query::is_ops(&e) && e.t != REGEX)
@@ -13,74 +20,8 @@ pub fn generic(k: &[u8]) -> bool {
         b"$db" | b"lsid" | b"$clusterTime" | b"$readPreference" | b"readConcern" | b"writeConcern" | b"maxTimeMS" | b"comment" | b"apiVersion" | b"apiStrict" | b"apiDeprecationErrors" | b"txnNumber" | b"autocommit" | b"startTransaction"
     ) || matches!(k, b"stmtId" | b"$configTime" | b"$topologyTime" | b"$queryOptions" | b"$audit" | b"$client" | b"help" | b"clientOperationKey" | b"mayBypassWriteBlocking" | b"maxTimeMSOpOnly" | b"rawData") || check::internal(k)
 }
-/// The options of a command, for those whose options MongoDB checks. None: it takes whatever it is given.
-pub fn options(name: &str) -> Option<&'static [&'static str]> {
-    Some(match name {
-        "find" => &["filter", "limit", "singleBatch", "batchSize", "projection", "sort", "skip", "hint", "collation", "let", "max", "min", "returnKey", "showRecordId", "tailable", "awaitData", "noCursorTimeout", "allowPartialResults", "allowDiskUse", "oplogReplay", "includeQueryStatsMetrics", "collectionUUID"],
-        "insert" => &["documents", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "collectionUUID"],
-        "update" => &["updates", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "let", "collectionUUID"],
-        "delete" => &["deletes", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "let", "collectionUUID"],
-        "aggregate" => &["pipeline", "includeQueryStatsMetrics", "cursor", "allowDiskUse", "hint", "collation", "let", "explain", "bypassDocumentValidation", "collectionUUID"],
-        "findAndModify" | "findandmodify" => &["query", "update", "remove", "sort", "new", "fields", "upsert", "arrayFilters", "hint", "collation", "let", "bypassDocumentValidation", "bypassEmptyTsReplacement"],
-        "count" => &["query", "includeQueryStatsMetrics", "limit", "skip", "hint", "collation", "fields"],
-        "mapReduce" | "mapreduce" => &["map", "reduce", "out", "query", "sort", "collation", "limit", "finalize", "scope", "jsMode", "verbose", "bypassDocumentValidation"],
-        "distinct" => &["key", "includeQueryStatsMetrics", "query", "collation", "hint"],
-        "getMore" => &["collection", "batchSize", "includeQueryStatsMetrics", "term", "lastKnownCommittedOpTime"],
-        "bulkWrite" => &["ops", "nsInfo", "ordered", "errorsOnly", "cursor", "let", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds"],
-        "killCursors" => &["cursors"],
-        "commitTransaction" | "abortTransaction" => &["txnRetryCounter", "recoveryToken"],
-        "explain" => &["verbosity"],
-        "create" => &[
-            "capped",
-            "size",
-            "max",
-            "validator",
-            "validationLevel",
-            "validationAction",
-            "indexOptionDefaults",
-            "viewOn",
-            "pipeline",
-            "collation",
-            "timeseries",
-            "clusteredIndex",
-            "expireAfterSeconds",
-            "changeStreamPreAndPostImages",
-            "storageEngine",
-            "idIndex",
-            "encryptedFields",
-            "temp",
-            "flags",
-        ],
-        "setIndexCommitQuorum" => &["indexNames", "commitQuorum"],
-        "createIndexes" => &["indexes", "commitQuorum", "ignoreUnknownIndexOptions", "collectionUUID"],
-        "dropIndexes" | "deleteIndexes" => &["index", "collectionUUID"],
-        "collMod" => &["index", "validator", "validationLevel", "validationAction", "viewOn", "pipeline", "timeseries", "expireAfterSeconds", "changeStreamPreAndPostImages", "cappedSize", "cappedMax", "dryRun", "collectionUUID"],
-        "renameCollection" => &["to", "dropTarget", "stayTemp", "collectionUUID"],
-        "drop" => &["collectionUUID"],
-        "listCollections" => &["filter", "nameOnly", "authorizedCollections", "cursor"],
-        "listIndexes" => &["cursor", "includeBuildUUIDs", "includeIndexBuildInfo"],
-        "listDatabases" => &["filter", "nameOnly", "authorizedDatabases"],
-        "compact" => &["force", "freeSpaceTargetMB", "dryRun"],
-        "collStats" => &["scale"],
-        "dbStats" => &["scale", "freeStorage"],
-        "profile" => &["slowms", "sampleRate", "filter"],
-        "analyzeShardKey" => &["key", "keyCharacteristics", "readWriteDistribution", "sampleRate", "sampleSize"],
-        "configureQueryAnalyzer" => &["mode", "samplesPerSecond"],
-        "saslStart" => &["mechanism", "payload", "options", "autoAuthorize"],
-        "saslContinue" => &["conversationId", "payload"],
-        "authenticate" => &["mechanism", "user"],
-        "logout" => &[],
-        "rotateCertificates" => &["message"],
-        "connectionStatus" => &["showPrivileges"],
-        "fsync" => &["lock", "fsyncLockAcquisitionTimeoutMillis", "forBackup"],
-        "createBackup" => &["backupDir"],
-        "fsyncUnlock" => return None, // it takes anything
-        "ping" | "dropDatabase" | "endSessions" | "refreshSessions" | "buildInfo" | "buildinfo" | "hostInfo" => &[],
-        _ => return cluster::options(name).or_else(|| shard::options(name)).or_else(|| users::options(name)).or_else(|| server::options(name)).or_else(|| upkeep::options(name)).or_else(|| state::options(name)),
-    })
-}
-pub(super) fn takes(name: &str, k: &[u8]) -> bool {
-    generic(k) || options(name).is_none_or(|o| o.iter().any(|x| x.as_bytes() == k))
+pub(super) fn takes(command: &Command, k: &[u8]) -> bool {
+    generic(k) || command.options.is_none_or(|o| o.iter().any(|x| x.as_bytes() == k))
 }
 pub(super) fn unknown<T>(name: &str, k: &[u8]) -> Res<T> {
     if k == b"jsonSchema" {
@@ -89,15 +30,15 @@ pub(super) fn unknown<T>(name: &str, k: &[u8]) -> Res<T> {
     err(IDL_UNKNOWN_FIELD, format!("BSON field '{name}.{}' is an unknown field.", String::from_utf8_lossy(k)))
 }
 /// A misspelled option must not be passed over: a find whose filter is ignored finds everything.
-pub fn known(name: &str, body: &[u8]) -> Res<()> {
-    names(name, body)?;
-    iter(body).skip(1).try_for_each(|e| check::option(name, &e, body))
+pub fn known(command: &Command, body: &[u8]) -> Res<()> {
+    names(command, body)?;
+    iter(body).skip(1).try_for_each(|e| check::option(command, &e, body))
 }
 /// The same, but looks only at the names.
-pub(super) fn names(name: &str, body: &[u8]) -> Res<()> {
-    let Some(o) = options(name) else { return Ok(()) };
+pub(super) fn names(command: &Command, body: &[u8]) -> Res<()> {
+    let Some(o) = command.options else { return Ok(()) };
     match iter(body).skip(1).find(|e| !generic(e.key) && !o.iter().any(|x| x.as_bytes() == e.key)) {
-        Some(e) => unknown(name, e.key),
+        Some(e) => unknown(command.name, e.key),
         None => Ok(()),
     }
 }
@@ -119,11 +60,6 @@ pub fn collate(name: &str, d: &[u8], c: Option<&Coll>) -> Res<()> {
     });
     Ok(())
 }
-/// The commands of MongoDB's stable API that exist here.
-pub(super) const STABLE: &[&str] = &[
-    "abortTransaction", "aggregate", "bulkWrite", "collMod", "commitTransaction", "count", "create", "createIndexes", "delete", "drop", "dropDatabase", "dropIndexes", "endSessions", "explain", "find", "findAndModify", "getMore", "hello", "insert",
-    "killCursors", "listCollections", "listDatabases", "listIndexes", "ping", "refreshSessions", "renameCollection", "saslContinue", "saslStart", "update",
-];
 /// Refuses fields of a command that are not in the stable API.
 pub(super) fn stable(name: &str, e: &El) -> Res<()> {
     let k = key_str(e.key)?;
@@ -205,4 +141,10 @@ pub fn sort(d: &[u8], key: &str) -> Res<expr::SortSpec> {
         Some(s) if s.t == NULL => Ok(vec![]),
         Some(s) => err(TYPE, format!("BSON field 'sort' is the wrong type '{}', expected type 'object'", type_name(s.t))),
     }
+}
+/// Refuses a command that is not in the stable API, or by a name (`given`) that is not.
+pub(super) fn not_stable(command: &Command, given: &str) -> Err {
+    let name = command.name;
+    let msg = if given != name && !matches!(name, "isMaster" | "mapReduce") { format!("Command invocation with name '{given}' is not allowed in 'apiStrict' mode, use '{name}' instead") } else { format!("Provided apiStrict:true, but the command {name} is not in API Version 1. Information on supported commands and migrations in API Version 1 can be found at https://dochub.mongodb.org/core/manual-versioned-api.") };
+    Err { code: API_STRICT_ERROR, msg, extra: vec![] }
 }
