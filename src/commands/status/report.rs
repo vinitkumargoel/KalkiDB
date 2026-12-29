@@ -255,6 +255,7 @@ fn put_storage(srv: &Server, v: &mut Values) {
         ("kalkidb/flushes", log.fsyncs.load(Relaxed)),
         ("kalkidb/columnBytes", cols::used() as u64),
         ("kalkidb/columnReads", cols::READS.load(Relaxed)),
+        ("kalkidb/columnRowsFromFiles", cols::SEEDED.load(Relaxed)),
     ] {
         v.count(k, n);
     }
