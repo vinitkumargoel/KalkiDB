@@ -555,7 +555,7 @@ impl Drop for Engine {
         }
         // the files are free once the last part of the server is gone, which is this one
         let path = std::mem::take(&mut self.path);
-        let lock = self.srv.db.lock.try_clone();
+        let lock = self.srv.db.lock_again();
         // SAFETY: nothing uses it after this.
         unsafe { ManuallyDrop::drop(&mut self.srv) };
         // a process forked meanwhile has the open file too, and would keep others from the directory

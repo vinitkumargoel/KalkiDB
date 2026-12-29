@@ -42,6 +42,8 @@ pub use ident::{duplicate, id_def_of, id_key, id_spec, is_id_key};
 pub use indexes::Altered;
 pub use names::{TEMP, internal_db, plain_system, valid_db, valid_ns};
 pub use open::{Fast, RESTORING, older_catalogs};
+#[cfg(feature = "embed")]
+pub use uses::{ME, new_counter};
 pub use uses::{READS, USED, USES, Uses, WRITES, Way};
 
 /// Bytes of markers for deleted documents that are not worth a look at how many of them are needed.
@@ -107,7 +109,8 @@ pub struct Db {
     /// Databases whose last collection was dropped, on members of a replica set.
     pub(in crate::storage) emptied: Mutex<HashSet<String>>,
     /// Keeps others out of the directory. The last field: it goes when everything else has.
-    _lock: std::fs::File,
+    #[cfg_attr(not(feature = "embed"), allow(dead_code))]
+    lock: std::fs::File,
 }
 
 /// A UUID as the value of a binary field.
@@ -154,6 +157,11 @@ impl Db {
     /// The catalog, for commands.
     pub fn catalog(&self) -> Res<Reading<'_, Catalog>> {
         or_move(u32::MAX, |t| self.cat.read(t))
+    }
+    /// The lock on the directory once more, which holds until both are gone.
+    #[cfg(feature = "embed")]
+    pub fn lock_again(&self) -> std::io::Result<std::fs::File> {
+        self.lock.try_clone()
     }
     /// All collections and views, for whoever looks into them: none may be locked by a thread that has the catalog locked. Waits as
     /// long as it takes.

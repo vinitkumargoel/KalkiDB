@@ -484,7 +484,7 @@ impl Db {
             copying: Mutex::default(),
             away: Mutex::default(),
             emptied: Mutex::default(),
-            _lock: lock,
+            lock,
         }
     }
     /// The server stops: can the next start take everything for what it is now?
