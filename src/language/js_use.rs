@@ -62,7 +62,7 @@ fn source(e: &El) -> Option<String> {
     matches!(e.t, STR | CODE).then(|| String::from_utf8_lossy(e.str_bytes()).into_owned())
 }
 fn constant(e: &El) -> Res<V<'static>> {
-    match crate::pipeline::stage::constant(e)? {
+    match crate::language::args::constant(e)? {
         Some(v) => Ok(v),
         None => err(0, ""),
     }

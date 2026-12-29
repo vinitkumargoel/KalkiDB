@@ -1,15 +1,9 @@
 //! $densify: adds the documents that are missing in a regular series of numbers or times. And $fill, which gives values to
 //! fields that have none; it is made of other stages.
-use crate::pipeline::agg::{Env, Sink, Stage, Step, made, set_path, under};
-use crate::types::bson::*;
-use crate::types::date::{self, Unit};
-use crate::base::err::*;
-use crate::language::expr;
-use crate::pipeline::optimize::meet;
-use crate::language::query::Path;
-use crate::pipeline::stage::{At, computed, fields, path, sort_spec, texts, written};
-use crate::base::work::Mem;
-use crate::types::zone::Zone;
+use crate::pipeline::{docs::under, env::Env, parse::{At, written}, stage::{Sink, Stage, Step}};
+use crate::types::{bson::*, date::{self, Unit}, zone::Zone};
+use crate::base::{err::*, work::Mem};
+use crate::language::{args::{computed, fields, path, sort_spec, texts}, expr, query::{Path, meet}, rewrite::made};
 use std::collections::HashMap;
 
 /// Most documents one stage may add.
@@ -71,7 +65,7 @@ pub fn parse(e: &El, v: &mut Vec<Stage>) -> Res<()> {
     let first = if matches!(bounds, Bounds::Full) { &[] } else { &by[..] };
     v.push(Stage::Sort(first.iter().chain([&field]).map(|p| (p.clone(), false)).collect()));
     let step = V::of(step).owned();
-    v.push(Stage::Step(Box::new(Densify { field, by, step, unit: unit.map(Unit::parse).transpose()?, bounds, parts: vec![], find: HashMap::new(), ends: None, added: 0 })));
+    v.push(Stage::of(Densify { field, by, step, unit: unit.map(Unit::parse).transpose()?, bounds, parts: vec![], find: HashMap::new(), ends: None, added: 0 }));
     Ok(())
 }
 fn bounds(step: &El, unit: Option<&str>, b: &El, whole: bool) -> Res<Bounds> {

@@ -1,12 +1,8 @@
 //! Moves and drops stages before a pipeline runs, so that less has to be done. What MongoDB leaves out makes no errors
 //! either, so this also decides whether some mistakes in the data are noticed.
-use crate::pipeline::agg::{Key, Lookup, Stage};
-use crate::types::bson::*;
-use crate::types::collation;
-use crate::language::expr::{Ex, SortSpec};
-use crate::language::logic::Rel;
-use crate::language::project::Proj;
-use crate::language::query::{M, P, Path};
+use crate::pipeline::{groups::Key, stage::Stage, stages::{lookup::Lookup, union::Union, unwind::Unwind, window::Window}};
+use crate::types::{bson::*, collation};
+use crate::language::{expr::{Ex, SortSpec}, logic::Rel, project::Proj, query::{M, P, Path, meet}};
 
 pub fn optimize(v: &mut Vec<Stage>) {
     for s in v.iter_mut() {
@@ -18,7 +14,7 @@ pub fn optimize(v: &mut Vec<Stage>) {
     // documents are put in order before arrays make more of them
     for i in 1..v.len() {
         let mut i = i;
-        while let [rest @ .., Stage::Unwind { path, index, .. }, Stage::Sort(by)] = &v[..=i]
+        while let [rest @ .., Stage::Unwind(Unwind { path, index, .. }), Stage::Sort(by)] = &v[..=i]
             && !matches!(rest, [.., Stage::Lookup(l)] if l.to == *path) // those two are one stage in MongoDB, see order_after_joins
             && passes_unwind(by, path, index)
         {
@@ -53,8 +49,7 @@ pub fn optimize(v: &mut Vec<Stage>) {
         let sorts = match &v[i] {
             Stage::Sort(_) => true,
             // for MongoDB, a computed partition is one more stage in between
-            Stage::Window { by, sort, .. } => matches!(by, Ex::Path(None, _)) || !sort.is_empty() && matches!(by, Ex::Const(_)),
-            _ => false,
+            s => s.step().is_some_and(|w: &Window| matches!(w.by, Ex::Path(None, _)) || !w.sort.is_empty() && matches!(w.by, Ex::Const(_))),
         };
         if sorts && matches!(v[i - 1], Stage::Sort(_)) {
             v.remove(i - 1);
@@ -81,11 +76,11 @@ pub fn order_after_joins(v: &[Stage]) -> Option<(usize, &SortSpec)> {
     let (mut i, mut joined) = (at, false);
     while i > 0 {
         i -= match &v[..i] {
-            [.., Stage::Lookup(l), Stage::Unwind { path, index, .. }] if l.to == *path && passes_unwind(by, path, index) && passes_lookup(by, l) => {
+            [.., Stage::Lookup(l), Stage::Unwind(Unwind { path, index, .. })] if l.to == *path && passes_unwind(by, path, index) && passes_lookup(by, l) => {
                 joined = true;
                 2
             }
-            [.., Stage::Unwind { path, index, .. }] if passes_unwind(by, path, index) => 1,
+            [.., Stage::Unwind(Unwind { path, index, .. })] if passes_unwind(by, path, index) => 1,
             [.., Stage::Lookup(l)] if passes_lookup(by, l) => 1,
             _ => return None,
         };
@@ -185,12 +180,12 @@ fn forward(v: &mut Vec<Stage>, i: usize) -> bool {
         return false;
     }
     let m = all(go);
-    if let Stage::Union(_, p, far) = &mut v[i - 1] {
+    if let Some(Union { pipe, far, .. }) = v[i - 1].step_mut() {
         if far.is_some() {
             return false; // that part goes to the shards as it was given
         }
-        p.push(Stage::Match(m.clone()));
-        optimize(p);
+        pipe.push(Stage::Match(m.clone()));
+        optimize(pipe);
     }
     v[i] = Stage::Match(all(stay));
     v.insert(i - 1, Stage::Match(m));
@@ -202,7 +197,7 @@ fn forward(v: &mut Vec<Stage>, i: usize) -> bool {
 }
 /// A filter on documents that a $lookup and an $unwind have just added goes into the pipeline of the $lookup.
 fn joins(v: &mut Vec<Stage>, i: usize) -> bool {
-    let [.., Stage::Lookup(l), Stage::Unwind { path, index: None, keep: false }, Stage::Match(m)] = &mut v[..=i] else { return false };
+    let [.., Stage::Lookup(l), Stage::Unwind(Unwind { path, index: None, keep: false }), Stage::Match(m)] = &mut v[..=i] else { return false };
     // what other shards add goes to them as it was given
     if *path != l.to || matches!(m, M::True) || l.far.is_some() {
         return false;
@@ -249,11 +244,11 @@ fn before(m: &M, s: &Stage) -> Option<M> {
     // what is written below a field may replace an array or a value there, and with it all of its other fields
     let free = |written: &str| !paths.iter().any(|p| head(p) == head(written));
     let passes = match s {
-        Stage::Sort(_) | Stage::Union(..) => true,
+        Stage::Sort(_) => true,
         Stage::Project(p) => return m.renamed(&|x| p.origin(x)),
-        Stage::Unwind { path, index, .. } => !paths.iter().any(|p| meet(p, &path.s)) && index.as_ref().is_none_or(|p| free(&p.s)),
+        Stage::Unwind(Unwind { path, index, .. }) => !paths.iter().any(|p| meet(p, &path.s)) && index.as_ref().is_none_or(|p| free(&p.s)),
         Stage::Lookup(l) => free(&l.to.s),
-        Stage::Step(s) => s.writes().is_some_and(free),
+        Stage::Step(p) => s.step::<Union>().is_some() || p.writes().is_some_and(free),
         Stage::Group(k, _) if by_value(m, !matches!(k, Key::Ex(Ex::Obj(_)))) => return m.renamed(&|x| key_path(k, x)),
         Stage::Root(e, _) if !m.has_expr() => {
             // documents without such a field have to come through, for they are an error
@@ -365,11 +360,6 @@ fn there(m: &M) -> Option<M> {
 fn head(path: &str) -> &str {
     path.split('.').next().unwrap_or_default()
 }
-/// Is one path the other or below it?
-pub fn meet(a: &str, b: &str) -> bool {
-    let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
-    long.strip_prefix(short).is_some_and(|r| r.is_empty() || r.starts_with('.'))
-}
 /// Adds the paths a filter reads. False: it may read others too.
 fn reads(m: &M, out: &mut Vec<String>) -> bool {
     match m {
@@ -427,7 +417,7 @@ fn fields_read(v: &[Stage], joins: bool, most: usize) -> Option<Vec<String>> {
                 r.extend(s.iter().map(|x| x.0.s.clone()));
                 !r.iter().any(|p| p.starts_with('\0'))
             }
-            Stage::Unwind { path, index, .. } => {
+            Stage::Unwind(Unwind { path, index, .. }) => {
                 r.push(path.s.clone());
                 new.extend(index.iter().map(|p| p.s.clone()));
                 true
@@ -442,7 +432,7 @@ fn fields_read(v: &[Stage], joins: bool, most: usize) -> Option<Vec<String>> {
                 last = p.includes();
                 p.computed(&mut new) && if last { p.deps(&mut r) } else { p.reads(&mut r) }
             }
-            Stage::Window { by, sort, out } => {
+            s if let Some(Window { by, sort, out, .. }) = s.step() => {
                 r.extend(sort.iter().map(|x| x.0.s.clone()));
                 new.extend(out.iter().map(|w| w.to.s.clone()));
                 by.deps(&mut r) && out.iter().all(|w| w.acc.deps(&mut r) && w.key.deps(&mut r))
@@ -514,7 +504,7 @@ fn narrow(v: &mut Vec<Stage>) {
                 p.move_last(&want);
                 return;
             }
-            Stage::Window { .. } => {
+            s if s.step::<Window>().is_some() => {
                 v.insert(i, Stage::Project(Proj::only(&want)));
                 return;
             }

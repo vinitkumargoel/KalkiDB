@@ -8,7 +8,7 @@ use crate::commands::cmd::context::{Cx, shown};
 use crate::commands::rights::{self, On};
 use crate::commands::table::Need;
 use crate::language::expr;
-use crate::pipeline::stage::{self, At};
+use crate::pipeline::parse::{self, At};
 use crate::types::show;
 use crate::types::bson::*;
 use std::sync::Arc;
@@ -77,7 +77,7 @@ impl<'a> Cx<'a> {
                 "aggregate" => {
                     let at = At { db: self.db, coll: self.arg.as_str() };
                     let p = get(self.body, b"pipeline").unwrap_or(El::MISSING);
-                    stage::parse(&p, &at).and_then(|s| may_run(self, &s, &at))
+                    parse::parse(&p, &at).and_then(|s| may_run(self, &s, &at))
                 }
                 _ => users::may(self),
             };

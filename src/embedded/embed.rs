@@ -13,7 +13,7 @@ use crate::replication::repl::Repl;
 use crate::commands::status::Stats;
 use crate::base::sys;
 use crate::storage::store::{self, Db};
-use crate::{language::ejson, base::fail, storage::gate, pipeline::out, commands::seen, commands::state, base::waits, base::work};
+use crate::{language::ejson, base::fail, storage::gate, pipeline::stages::out, commands::seen, commands::state, base::waits, base::work};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io;

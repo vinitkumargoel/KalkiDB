@@ -1,17 +1,8 @@
 //! $bucketAuto: as many groups of about the same size as asked for, by the order of a value.
-use crate::types::show;
-use crate::language::acc::AccDef;
-use crate::language::acc_parse::{fixed, plain_accs};
-use crate::pipeline::agg::{Env, Sink, Step, made};
-use crate::types::bson::*;
-use crate::base::err::*;
-use crate::language::meta;
-use crate::language::expr::{self, Ctx, Ex};
-use crate::base::heap;
-use crate::types::bson::key_str;
-use crate::types::round::Rounder;
-use crate::pipeline::stage::computed;
-use crate::base::work::{self, Mem};
+use crate::types::{bson::{*, key_str}, round::Rounder, show};
+use crate::language::{acc::AccDef, acc_parse::{fixed, plain_accs}, args::computed, expr::{self, Ctx, Ex}, meta, rewrite::made};
+use crate::pipeline::{env::Env, stage::{Sink, Step}};
+use crate::base::{err::*, heap, work::{self, Mem}};
 
 #[derive(Clone)]
 pub struct BucketAuto {

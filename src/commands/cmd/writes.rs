@@ -7,19 +7,18 @@ use crate::commands::{admin, check, status, users};
 use crate::commands::cmd::aggregate::may_upsert;
 use crate::commands::cmd::args::{collate, hint, natural, sort};
 use crate::commands::cmd::context::{Cx, MAX_WRITES};
-use crate::commands::cmd::insert::check_id;
+use crate::storage::admit::{check_id, fit};
 use crate::engine::exec::{self, Query, Target, check_live, find_coll};
 use crate::engine::search::absent;
 use crate::language::{expr, meta};
 use crate::language::query::{self, M};
 use crate::language::update::Update;
-use crate::pipeline::agg;
+use crate::pipeline::update::{self, early};
 use crate::sharding::shard;
 use crate::storage::oplog;
 use crate::storage::options::invalid;
 use crate::storage::store::Coll;
 use crate::types::bson::*;
-use std::borrow::Cow;
 use std::sync::atomic::Ordering::*;
 use std::time::Instant;
 /// Does this error end a whole command, and not just one of its statements?
@@ -85,15 +84,6 @@ fn without_details(extra: &[u8], o: &mut Vec<u8>) {
         o.extend_from_slice(e.v);
     });
 }
-/// The first name in this value that starts with a dollar.
-pub(super) fn dollar(e: &El) -> Option<String> {
-    e.items().find_map(|x| {
-        if e.t == DOC && x.key.starts_with(b"$") {
-            return Some(String::from_utf8_lossy(x.key).into());
-        }
-        if matches!(x.t, DOC | ARRAY) { dollar(&x) } else { None }
-    })
-}
 pub(super) fn writable(cx: &Cx) -> Res<()> {
     may_write(cx, cx.db, cx.arg.as_str().unwrap())
 }
@@ -109,21 +99,6 @@ pub fn may_write(cx: &Cx, db: &str, name: &str) -> Res<()> {
         _ if name.starts_with("system.") && !crate::storage::store::plain_system(db, name) && !filling => err(INVALID_NAMESPACE, format!("Invalid system namespace: {db}.{name}")),
         _ => Ok(()),
     }
-}
-/// The document as this collection keeps it, after its validator has seen it. `old` is what it replaces.
-pub fn fit<'d>(c: &Coll, doc: &'d [u8], old: Option<&[u8]>, unchecked: bool) -> Res<Cow<'d, [u8]>> {
-    if !c.choosy.load(Acquire) {
-        return Ok(Cow::Borrowed(doc));
-    }
-    let o = c.options();
-    let doc = match &o.series {
-        Some(s) => Cow::Owned(s.arrange(doc, old.is_none())?),
-        None => Cow::Borrowed(doc),
-    };
-    if !unchecked {
-        o.admit(&doc, old, &c.ns)?;
-    }
-    Ok(doc)
 }
 /// Refuses a `$text` without a collection, and `$where` on time series, and there `$near` too where nothing is ordered.
 pub(super) fn fits(m: &M, c: Option<&Coll>, ns: &str, ordered: bool) -> Res<()> {
@@ -331,7 +306,7 @@ impl Change {
         }
         let Some(u) = get(s, at.u) else { return err(IDL_FAILED_TO_PARSE, format!("BSON field '{}.{}' is missing but a required field", at.name, String::from_utf8_lossy(at.u))) };
         let own: Vec<_> = get(s, at.c).iter().flat_map(|c| c.items()).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect();
-        let mut u = expr::giving(own.iter().map(|n| &n[..]), || Update::parse(&u, get(s, b"arrayFilters")))?;
+        let mut u = expr::giving(own.iter().map(|n| &n[..]), || update::read(&u, get(s, b"arrayFilters")))?;
         *kind = (matches!(u, Update::Pipe(_)), get(s, b"arrayFilters").is_some());
         if let Update::Replace(_, stamp) = &mut u {
             *stamp = !opt_bool(cx.body, "bypassEmptyTsReplacement", false);
@@ -470,7 +445,7 @@ pub(super) fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 }
             }
             // MongoDB ends the whole command at such a pipeline, and keeps what came before
-            Err(e) if get(s, b"u").is_some_and(|u| u.t == ARRAY) && agg::early(&e) => return Err(e),
+            Err(e) if get(s, b"u").is_some_and(|u| u.t == ARRAY) && early(&e) => return Err(e),
             Err(e) => {
                 errs.add(i, e)?;
                 if ordered {
@@ -609,7 +584,7 @@ pub fn explained(cx: &Cx, name: &str, all: &[Vec<u8>]) -> Res<()> {
     if name == "update" {
         let u = get(s, b"u").unwrap_or(El::MISSING);
         cx.vars(cx.body)?;
-        let u = Update::parse(&u, get(s, b"arrayFilters"))?;
+        let u = update::read(&u, get(s, b"arrayFilters"))?;
         if opt_bool(s, "multi", false) && matches!(u, Update::Replace(..)) {
             return err(PARSE, "multi update is not supported for replacement-style update");
         }
@@ -625,7 +600,7 @@ pub fn modification(cx: &Cx, b: &[u8]) -> Res<Option<Update>> {
         Some(u) if u.t == ARRAY && get(b, b"arrayFilters").is_some() => return err(PARSE, "Cannot specify 'arrayFilters' and a pipeline update"),
         Some(u) => {
             let vars = cx.vars(b)?;
-            let mut u = Update::parse(&u, get(b, b"arrayFilters"))?;
+            let mut u = update::read(&u, get(b, b"arrayFilters"))?;
             status::note_update(cx.name, matches!(u, Update::Pipe(_)), get(b, b"arrayFilters").is_some());
             if let Update::Replace(_, stamp) = &mut u {
                 *stamp = !opt_bool(b, "bypassEmptyTsReplacement", false);

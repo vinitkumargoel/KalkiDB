@@ -1,19 +1,19 @@
 //! Resume tokens of change streams: where a stream is, as a client hands it back.
-use crate::types::bson::*;
 use crate::base::err::*;
+use crate::types::bson::*;
 
 /// Marks a point between two events. The bytes, and so their hexadecimal form, sort in the order of the events.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Debug)]
 pub struct Token {
     pub ts: u64,
     /// Over several shards: which of them it comes from. Events of the same optime go by this.
-    pub(super) at: u32,
+    pub at: u32,
     /// Not an event, but the promise that all from before this optime have been given.
-    pub(super) event: bool,
+    pub event: bool,
     /// The number of the event among those with the same optime.
-    pub(super) n: u32,
+    pub n: u32,
     /// The stream's own end, behind the event that caused it.
-    pub(super) end: bool,
+    pub end: bool,
     /// The part of an event that was split.
     pub fragment: u32,
 }
@@ -38,7 +38,7 @@ impl Token {
         Token::parse(s).filter(|t| t.hex() == s)
     }
     /// A token from a client. Like MongoDB it overlooks what comes behind the last part, even when its end is not there.
-    pub(super) fn given(s: &str) -> Res<Token> {
+    pub fn given(s: &str) -> Res<Token> {
         let s = s.to_ascii_uppercase();
         if !s.starts_with("82") {
             return err(50811, format!("KeyString format error: Unknown type: {}", u8::from_str_radix(&s[..2], 16).unwrap_or(0)));

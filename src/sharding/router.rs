@@ -22,7 +22,7 @@ mod write;
 pub use merge::Merge;
 #[cfg(not(feature = "embed"))]
 pub use merge::chores;
-pub use send::{again, at_first, command, know_shards, pass_on, rule_of, send_all, shard_key};
+pub use send::{again, at_first, command, know_shards, pass_on, send_all, shard_key, sharded};
 pub use session::{moment, options, options_of, resume};
 pub use pipeline::other;
 pub use write::{Act, write};

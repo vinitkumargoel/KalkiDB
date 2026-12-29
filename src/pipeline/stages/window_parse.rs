@@ -1,16 +1,8 @@
 //! Reading $setWindowFields.
-use crate::types::show::json;
-use crate::language::acc::{AccDef, Op};
-use crate::language::acc_parse::{constant, operator};
-use crate::pipeline::agg::{Stage, place};
-use crate::types::bson::*;
-use crate::types::date::Unit;
-use crate::types::dec::Dec;
-use crate::base::err::*;
-use crate::language::expr::{self, Ex, SortSpec};
-use crate::language::query::Path;
-use crate::pipeline::slide::Pair;
-use crate::base::work;
+use crate::types::{bson::*, date::Unit, dec::Dec, show::json};
+use crate::language::{acc::{AccDef, Op}, acc_parse::{constant, operator}, args::place, expr::{self, Ex, SortSpec}, query::Path};
+use crate::pipeline::{stage::Stage, stages::slide::Pair, stages::window::Window};
+use crate::base::{err::*, work};
 
 /// The rows around the current one that a function sees. None is unbounded.
 #[derive(Clone, Copy, PartialEq)]
@@ -99,12 +91,12 @@ pub fn stage(e: &El) -> Res<Stage> {
     }
     let (mut by, mut sort, mut out) = (Ex::Const(V::null()), vec![], None);
     for x in iter(e.v) {
-        crate::pipeline::stage::single("$setWindowFields", e.v, &x)?;
+        crate::language::args::single("$setWindowFields", e.v, &x)?;
         match key_str(x.key)? {
             "partitionBy" => by = partition(&x)?,
             "sortBy" | "output" if x.t == NULL => {}
             k @ ("sortBy" | "output") if x.t != DOC => return wrong(&format!("$setWindowFields.{k}"), &x, "object"),
-            "sortBy" => sort = crate::pipeline::stage::sort_spec(&x)?,
+            "sortBy" => sort = crate::language::args::sort_spec(&x)?,
             "output" => out = Some(x),
             k => return err(IDL_UNKNOWN_FIELD, format!("BSON field '$setWindowFields.{k}' is an unknown field.")),
         }
@@ -119,7 +111,7 @@ pub fn stage(e: &El) -> Res<Stage> {
     if out.iter().any(|w| w.acc.op == Op::Merge && !w.grows()) {
         return err(5461500, "Window function $mergeObjects is not supported with a removable window");
     }
-    Ok(Stage::Window { by, sort, out })
+    Ok(Stage::of(Window::new(by, sort, out)))
 }
 fn partition(e: &El) -> Res<Ex> {
     if constant(e)?.is_some_and(|v| v.t == ARRAY) {
@@ -332,7 +324,7 @@ impl<'a> Spec<'a> {
         }
         let (mut input, mut min, mut max) = (None, None, None);
         for x in iter(self.f.v) {
-            crate::pipeline::stage::single(at, self.f.v, &x)?;
+            crate::language::args::single(at, self.f.v, &x)?;
             match key_str(x.key)? {
                 "input" => input = Some(expr::parse(&x)?),
                 "min" => min = Some(limit(&x)?),

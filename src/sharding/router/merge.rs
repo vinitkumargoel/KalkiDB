@@ -1,14 +1,15 @@
 //! The cursors of several shards as one.
 use crate::base::err::*;
 use crate::base::work;
-use crate::commands::follow::Step;
 use crate::commands::cmd::Server;
-use crate::sharding::permit;
 use crate::engine::exec::sort_key;
 use crate::language::expr::SortSpec;
 use crate::language::geo::Near;
 use crate::language::meta;
+use crate::pipeline::env::Env;
+use crate::pipeline::feed::{Fed, Feed};
 use crate::sharding::mesh::{self, Mesh, Set};
+use crate::sharding::permit;
 use crate::types::bson::*;
 use crate::types::collation;
 use super::send::start_all;
@@ -236,12 +237,13 @@ impl Merge {
         }
         Ok(())
     }
-    /// Are its documents followed by what is known of them?
-    pub fn tagged(&self) -> bool {
+}
+/// For a pipeline that goes on here.
+impl Feed for Merge {
+    fn tagged(&self) -> bool {
         self.sort.asks != 0
     }
-    /// For a pipeline that goes on here.
-    pub fn fill(&mut self, out: &mut Vec<u8>) -> Res<Step> {
+    fn fill(&mut self, _: &mut Env, out: &mut Vec<u8>) -> Res<Fed> {
         let mut n = 0;
         let tagged = self.tagged();
         let more = self.each(100_000, None, &mut |d| {
@@ -253,14 +255,14 @@ impl Merge {
             Ok(n < 256 && out.len() < 1 << 20)
         })?;
         Ok(if !more {
-            Step::End
+            Fed::End
         } else if n == 0 {
-            Step::Dry
+            Fed::Dry
         } else {
-            Step::More
+            Fed::More
         })
     }
-    pub fn tails(&self) -> bool {
+    fn waits(&self) -> bool {
         self.tail
     }
 }

@@ -1,8 +1,9 @@
 //! The mapReduce command: a pipeline of $match, $sort and $limit, then a stage that runs the scripts, then perhaps $out or
 //! $merge.
 use crate::base::hash::ByHash;
-use crate::sharding::afar::listed;
-use crate::pipeline::agg::{Agg, Env, Sink, Stage, Step, bind, made};
+use crate::sharding::afar::elsewhere;
+use crate::language::rewrite::made;
+use crate::pipeline::{agg::Agg, docs, elsewhere::listed, env::Env, parse::{self, At}, stage::{Sink, Stage, Step, bind}};
 use crate::types::bson::*;
 use crate::commands::check;
 use crate::types::collation;
@@ -12,7 +13,6 @@ use crate::engine::exec::find_any;
 use crate::scripts::function::Func;
 use crate::commands::rights::On;
 use crate::sharding::router;
-use crate::pipeline::stage::{self, At};
 use crate::base::work::Mem;
 
 /// Once the values take this much, each key's are reduced to one.
@@ -299,11 +299,11 @@ pub fn open(cx: &mut Cx, body: &[u8], from: &El, dry: bool) -> Res<Job> {
     let Some(coll) = from.as_str() else { return err(INVALID_NAMESPACE, format!("Collection name has invalid type {}", type_name(from.t))) };
     match coll {
         "" => return err(INVALID_NAMESPACE, format!("Invalid namespace specified: {}", cx.db)),
-        _ => stage::named("mapReduce", coll, &At { db: cx.db, coll: None })?,
+        _ => parse::named("mapReduce", coll, &At { db: cx.db, coll: None })?,
     };
     let ns = format!("{}.{coll}", cx.db);
     let c = find_any(&cx.srv.db, &cx.run, &ns)?;
-    let far = if router::on() { listed(cx.db, coll)? } else { None };
+    let far = elsewhere().filter(|e| e.reads()).map(|e| listed(&**e, cx.db, coll)).transpose()?.flatten();
     if c.as_ref().is_some_and(|c| c.is_view()) || far.as_ref().is_some_and(|d| opt_str(d, "type") == Some("view")) {
         return err(COMMAND_NOT_SUPPORTED_ON_VIEW, "mapReduce on a view is not supported");
     }
@@ -337,21 +337,21 @@ pub fn open(cx: &mut Cx, body: &[u8], from: &El, dry: bool) -> Res<Job> {
     stages.extend(given("query").filter(|e| !is_empty(e.v)).map(|e| doc("$match", &e)));
     stages.extend(given("sort").filter(|e| !is_empty(e.v)).map(|e| doc("$sort", &e)));
     stages.extend(limit.map(|n| doc("$limit", &V::i64(n).el())));
-    let parse = |v: &[Vec<u8>]| stage::parse(&V::array(v.iter().map(|s| V::new(DOC, s))).el(), &at);
+    let parse = |v: &[Vec<u8>]| parse::parse(&V::array(v.iter().map(|s| V::new(DOC, s))).el(), &at);
     let before = stages.len();
     let mut run = parse(&stages).map_err(|e| e.inside(INTERNAL))?;
     let own = run.len();
     stages.extend(shown(&map.0, &reduce.0, finalize.as_ref().map(|f| &f.0[..])));
     let store = |scope: &[u8]| (!inline).then(|| store(&to, &reduce.0, finalize.as_ref().map(|f| &f.0[..]), scope));
     let (last, plain) = (store(&scope), store(EMPTY));
-    run.push(Stage::Step(Box::new(Reduce { map, reduce, finalize, scope, find: Default::default(), groups: vec![], size: 0 })));
+    run.push(Stage::of(Reduce { map, reduce, finalize, scope, find: Default::default(), groups: vec![], size: 0 }));
     if let Some(l) = last {
         let end = parse(std::slice::from_ref(&l)).map_err(|e| if e.code == INVALID_NAMESPACE { e } else { e.inside(INTERNAL) })?;
         run.extend(end.into_iter().filter(|_| !dry));
         stages.extend(plain);
     }
     bind(&mut run, &[]);
-    let mut env = Env::new(cx.srv, &mut cx.run, cx.db);
+    let mut env = cx.srv.env(&mut cx.run, cx.db);
     let agg = if router::on() {
         stages.truncate(before);
         router::other(cx.db, coll, std::mem::take(&mut stages), &[], 0)?.then(run.split_off(own), &mut env)?
@@ -388,7 +388,8 @@ fn allowed(cx: &mut Cx, to: &Target, out: &El) -> Res<()> {
         cx.need(On::Ns(to.db, to.coll), act)?;
     }
     let ns = format!("{}.{}", to.db, to.coll);
-    let far = router::on() && listed(to.db, to.coll)?.is_some_and(|d| opt_str(&d, "type") == Some("view"));
+    let far = elsewhere().filter(|e| e.reads()).map(|e| listed(&**e, to.db, to.coll)).transpose()?.flatten();
+    let far = far.is_some_and(|d| opt_str(&d, "type") == Some("view"));
     if far || find_any(&cx.srv.db, &cx.run, &ns)?.is_some_and(|c| c.is_view()) {
         return err(COMMAND_NOT_SUPPORTED_ON_VIEW, format!("Namespace {ns} is a view, not a collection"));
     }
@@ -443,14 +444,14 @@ pub fn run(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (body, arg) = (cx.body, cx.arg);
     let mut job = open(cx, body, &arg, false)?;
     let mut all = vec![];
-    let mut env = Env::new(cx.srv, &mut cx.run, cx.db);
+    let mut env = cx.srv.env(&mut cx.run, cx.db);
     job.agg.all(&mut env, &mut all).map_err(|e| e.during("MapReduce", &ns))?;
     if !job.inline {
         o.raw(job.result.t, b"result", &job.result.b);
         return Ok(());
     }
     let a = o.begin_el(ARRAY, b"results");
-    for (i, d) in crate::pipeline::agg::docs(&all).enumerate() {
+    for (i, d) in docs::docs(&all).enumerate() {
         o.raw(DOC, &idx(i), d);
         if o.len() > crate::types::bson::MAX_DOC {
             return err(BSON_OBJECT_TOO_LARGE, "BSONObj size: the results of an inline mapReduce exceed the maximum of 16793600 bytes. Use another output option.");
