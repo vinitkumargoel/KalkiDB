@@ -1,4 +1,4 @@
-"""The libraries that make the disk fail: fail.c, powercut.c and sweep.c, to be put before the system's own with LD_PRELOAD. Linux only."""
+"""The libraries that make the disk fail or stand still: fail.c, powercut.c, stall.c and sweep.c, to be put before the system's own with LD_PRELOAD. Linux only."""
 import os, subprocess, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))

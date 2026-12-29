@@ -1,5 +1,4 @@
 // Preloaded into the server by stall.py: its writes to files and its flushes stand still for as long as the file that STALL names exists.
-// Build: cc -shared -fPIC -O2 -o stall.so stall.c -ldl
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdlib.h>

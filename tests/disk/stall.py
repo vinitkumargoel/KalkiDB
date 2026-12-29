@@ -2,15 +2,17 @@
 """The disk stands still for 2 seconds, again and again, while some clients write and others only read. With two cores or more every reader must
 go on, new clients too, and every confirmed write must be there. Large replies and pipelined commands are among the reads.
 usage: stall.py <server binary> <free port> [clients that read] [rounds]    Needs a C compiler and Linux."""
-import os, shutil, signal, subprocess, sys, tempfile, threading, time
-import bson, pymongo, socket, struct
+import os, socket, struct, sys, threading, time
+import bson
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from common.servers import Server, home
+from common.shims import shim
 
 exe, port = sys.argv[1], int(sys.argv[2]); readers = int(sys.argv[3]) if len(sys.argv) > 3 else 12; rounds = int(sys.argv[4]) if len(sys.argv) > 4 else 3
-here, data = os.path.dirname(os.path.abspath(__file__)), tempfile.mkdtemp(prefix="stall"); so, flag = data + "/stall.so", data + "/now"
-subprocess.run(["cc", "-shared", "-fPIC", "-O2", "-o", so, here + "/../common/stall.c", "-ldl"], check=True); os.mkdir(data + "/db")
+flag = home() + "/now"
 cores = sorted(os.sched_getaffinity(0)); two = cores[:2]
-p = subprocess.Popen([exe, "--port", str(port), "--dbpath", data + "/db", "--dashboard", "off"], env={**os.environ, "LD_PRELOAD": so, "STALL": flag}, preexec_fn=lambda: os.sched_setaffinity(0, two), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-def client(): return pymongo.MongoClient("127.0.0.1", port, directConnection=True, maxPoolSize=1, serverSelectionTimeoutMS=15000)
+s = Server(exe, port=port, env={"LD_PRELOAD": shim("stall"), "STALL": flag}, wrap=("taskset", "-c", ",".join(map(str, two))))
+def client(): return s.client(maxPoolSize=1)
 def message(cmd, n): b = bson.encode({**cmd, "$db": "t"}); return struct.pack("<iiiiIB", len(b) + 21, n, 0, 2013, 0, 0) + b
 def answer(s):
     b = b""
@@ -54,9 +56,8 @@ try:
         late = sum(w > 1 for w in worst); assert not errors and new < 1 and (len(two) < 2 or late <= 1), (errors, new, worst, got)
     go = False; [t.join() for t in ts]; assert not errors, errors
     there = {d["_id"] for d in c.t.w.find({}, {"_id": 1})}; assert there == {f"{k}-{i}" for k, n in enumerate(wrote) for i in range(n)}, "confirmed writes are missing"
-    p.send_signal(signal.SIGKILL); p.wait(); p = subprocess.Popen([exe, "--port", str(port), "--dbpath", data + "/db", "--dashboard", "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    s.kill(); s.env = {}; assert s.start(), s.last_words()
     assert client().t.w.count_documents({}) == sum(wrote); print(f"{sum(reads):,} reads and {sum(wrote):,} writes, all as they should be")
 finally:
     go = False
     if os.path.exists(flag): os.remove(flag)
-    p.kill(); p.wait(); shutil.rmtree(data, ignore_errors=True)
