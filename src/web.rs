@@ -235,6 +235,8 @@ pub struct Request {
     pub kind: String,
     /// The kinds of answer that the sender takes.
     pub accept: String,
+    /// The client can unpack what is packed with zlib, which HTTP calls deflate.
+    pub unpacks: bool,
     cookie: String,
     tag: String,
     len: usize,
@@ -761,6 +763,7 @@ fn read(head: &str) -> Option<Request> {
             "transfer-encoding" => return None,
             "expect" => r.waits = v.eq_ignore_ascii_case("100-continue"),
             "accept" => r.accept = v.to_ascii_lowercase(),
+            "accept-encoding" => r.unpacks |= unpacks(v),
             "origin" => r.origin = Some(v.into()),
             "sec-fetch-site" => r.site = v.into(),
             "content-type" => r.kind = v.into(),
@@ -803,11 +806,33 @@ fn here(host: &str) -> bool {
         }
     }
 }
+/// Does an Accept-Encoding header allow deflate? Without one, as curl asks, a page is sent as it is.
+fn unpacks(v: &str) -> bool {
+    let allows = |name: &str| {
+        v.split(',').find_map(|e| {
+            let mut p = e.split(';').map(str::trim);
+            let is = p.next()?.eq_ignore_ascii_case(name);
+            let q = p.find_map(|p| p.strip_prefix("q=").or(p.strip_prefix("Q="))).map_or(1.0, |q| q.trim().parse::<f32>().unwrap_or(0.0));
+            is.then_some(q > 0.0)
+        })
+    };
+    allows("deflate").or_else(|| allows("*")).unwrap_or(false)
+}
 fn file(r: &Request) -> Answer {
     let Some((path, kind, body)) = FILES.iter().find(|f| f.0 == r.path) else { return refuse("404 Not Found", "There is no such page.") };
-    let tag = format!("\"{:x}\"", hash_bytes(0, body));
-    let more = format!("Cache-Control: no-cache\r\nETag: {tag}\r\n{}", if path.ends_with("woff2") { "" } else { "Content-Encoding: deflate\r\n" });
-    if r.tag == tag { Answer { code: "304 Not Modified", kind, more, body: vec![] } } else { Answer { code: "200 OK", kind, more, body: body.to_vec() } }
+    let packed = !path.ends_with("woff2");
+    let plain = packed && !r.unpacks;
+    let tag = format!("\"{:x}{}\"", hash_bytes(0, body), if plain { "-plain" } else { "" });
+    let how = match (packed, plain) {
+        (false, _) => "",
+        (_, false) => "Content-Encoding: deflate\r\nVary: Accept-Encoding\r\n",
+        (_, true) => "Vary: Accept-Encoding\r\n",
+    };
+    let more = format!("Cache-Control: no-cache\r\nETag: {tag}\r\n{how}");
+    if r.tag == tag {
+        return Answer { code: "304 Not Modified", kind, more, body: vec![] };
+    }
+    Answer { code: "200 OK", kind, more, body: if plain { crate::compress::unzlib(body, 4 << 20).expect("our own pages can be unpacked") } else { body.to_vec() } }
 }
 
 // ---- who is there ----

@@ -155,7 +155,7 @@ Fixed since 0.1.0: the server could freeze for good after a collection was renam
 - **Published images** carry a list of their parts (SBOM) and say which commit they were built from:
   `docker buildx imagetools inspect ghcr.io/vinitkumargoel/kalkidb:0.1.1 --format '{{json .Provenance}}'`.
 
-There is no ARM image, because none of our tests have run on ARM.
+There is no published ARM image. The Dockerfile can build one on an ARM machine, which we have not tried on a real one.
 
 ## Make a new version
 
@@ -168,13 +168,21 @@ There is no ARM image, because none of our tests have run on ARM.
 Nothing builds or publishes the image by itself, so build and test it on that commit:
 
 ```bash
-docker build -t kalkidb:test .
+docker build --build-arg KALKIDB_COMMIT=$(git rev-parse --short=10 HEAD) -t kalkidb:test .   # --version names the commit
 python3 tests/image.py kalkidb:test      # needs pip install pymongo; as root, because it gives a file to user 65532
 ```
 
 If the test passes, publish it. This needs `docker login ghcr.io` with a token that has `write:packages`:
 
 ```bash
-docker buildx build --push --provenance=true --sbom=true \
+docker buildx build --push --provenance=true --sbom=true --build-arg KALKIDB_COMMIT=$(git rev-parse --short=10 HEAD) \
   -t ghcr.io/vinitkumargoel/kalkidb:0.1.2 -t ghcr.io/vinitkumargoel/kalkidb:0.1 -t ghcr.io/vinitkumargoel/kalkidb:latest .
+```
+
+The downloads for use without Docker come from the same commit. This takes an x86-64 machine, about half an hour, and `pip install pymongo` for the checks:
+
+```bash
+tools/package.sh all                                               # into target/packages, with their checksums
+python3 installer/check.py target/packages/kalkidb-0.1.2-linux-x86_64.tar.gz          # on 16 Linux systems, 6 to 10 seconds each
+python3 installer/check.py target/packages/kalkidb-0.1.2-linux-x86_64-alpine.tar.gz
 ```

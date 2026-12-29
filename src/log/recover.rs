@@ -150,8 +150,11 @@ impl Log {
             found.insert(head.seq, (slot, file, len, head));
         }
         let mut log = Log::blank(dir)?;
+        if let Some(f) = found.values().find(|f| f.0 >= log.slots) {
+            return Err(log.beyond(&log.path(f.0)));
+        }
         #[cfg(feature = "embed")]
-        fail::watch(log.base, SEG as usize * SLOTS);
+        fail::watch(log.base, SEG as usize * log.slots);
         let list = read_list(&log.dir)?;
         if list.is_none() && found.values().any(|f| f.3.listed) {
             return Err(io::Error::other(format!("the file \"list\" is missing, which says what data files there have to be: some of those may be missing too. {RESTORE}")));
