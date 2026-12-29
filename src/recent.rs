@@ -2,6 +2,7 @@
 use crate::admin;
 use crate::bson::*;
 use crate::cmd::{Cx, Server};
+use crate::diary;
 use crate::err::*;
 use crate::sys;
 use crate::waits;
@@ -16,9 +17,9 @@ use std::time::{Duration, Instant};
 /// insert, query, update, delete, getmore, command, aggregate; microseconds and number of reads, then of writes; bytes in
 /// and out; microseconds of processor time. After these, what is no sum: connections, and kilobytes of own memory.
 const N: usize = 16;
-const SUMS: usize = 14;
+pub const SUMS: usize = 14;
 pub type Values = [f64; N];
-fn values(srv: &Server) -> Values {
+pub fn values(srv: &Server) -> Values {
     let n = |what| status::count(srv, what) as f64;
     let r = sys::usage();
     let cpu = (r.user + r.system) as f64;
@@ -134,9 +135,9 @@ const KEPT: usize = 200;
 static SLOW: Mutex<VecDeque<Box<[u8]>>> = Mutex::new(VecDeque::new());
 
 /// Lists slow operations from now on.
-pub fn watch() {
+pub fn watch(ms: i64) {
     STEP.store(sys::coarse_step(), Relaxed);
-    limit(100);
+    limit(ms);
 }
 /// From how many milliseconds on an operation is slow.
 pub fn limit(ms: i64) {
@@ -168,7 +169,7 @@ pub fn slow_since(about: i64, start: Option<Instant>, before: Duration) -> Optio
     if limit < 0 || took + STEP.load(Relaxed) < limit {
         return None;
     }
-    let took = start.map_or(took - STEP.load(Relaxed), |t| t.elapsed().as_micros() as i64 + before);
+    let took = start.map_or((took - STEP.load(Relaxed)).max(0), |t| t.elapsed().as_micros() as i64 + before);
     (took >= limit).then(|| Duration::from_micros(took as u64))
 }
 /// Keeps a slow operation that has just ended.
@@ -184,7 +185,9 @@ pub fn keep(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
         _ => None,
     };
     let first = first.and_then(|mut d| Some(opt_doc(d.0.next()?, "q").to_vec()));
-    add(brief(&admin::record(cx, took, len, failed), first.as_deref()));
+    let d = admin::record(cx, took, len, failed);
+    diary::kept(cx, &d);
+    add(brief(&d, first.as_deref()));
 }
 pub fn add(d: Box<[u8]>) {
     let mut all = SLOW.lock().unwrap();

@@ -191,6 +191,17 @@ pub fn unheard<T>(f: impl FnOnce() -> T) -> Option<T> {
 }
 /// Writes a line where the operator sees it.
 pub fn tell(line: std::fmt::Arguments) {
+    if crate::diary::on() {
+        crate::diary::tell(&line.to_string());
+    }
+    show(line);
+}
+/// The same for a line whose end holds data, which the log files go without.
+pub fn tell_apart(line: &str, data: &str) {
+    crate::diary::tell(line);
+    show(format_args!("{line}{data}"));
+}
+fn show(line: std::fmt::Arguments) {
     if !INSIDE.load(Relaxed) {
         return std::eprintln!("{line}");
     }
@@ -203,7 +214,8 @@ pub fn tell(line: std::fmt::Arguments) {
 }
 /// Writes to the log: the severity (I, W, E), the part of the server that speaks, and what it has to say.
 pub fn say(severity: char, part: &str, msg: &str) {
-    eprintln!("{}{msg}", if severity == 'W' { "WARNING: " } else { "" });
+    crate::diary::say(severity, part, msg);
+    show(format_args!("{}{msg}", if severity == 'W' { "WARNING: " } else { "" }));
     let mut text = String::new();
     for c in msg.chars() {
         match c {
@@ -243,13 +255,20 @@ fn get_log(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.raw(ARRAY, b"log", &V::array(lines.into_iter().map(|l| V::str(l))).b);
     Ok(())
 }
-/// The log goes to standard error, so there is no file to start anew.
+/// Begins a new log file. What goes to standard error has none.
 fn log_rotate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     match cx.arg.as_str() {
-        Some("server") => Ok(()),
+        Some("server") => rotated(),
         Some(_) => err(4, "Log rotation failed due to one or more errors"),
-        None if cx.arg.is_num() || cx.arg.t == BOOL => Ok(()),
+        None if cx.arg.is_num() || cx.arg.t == BOOL => rotated(),
         None => err(TYPE, format!("BSON field 'logRotate.logRotate' is the wrong type '{}', expected types '[bool, string]'", type_name(cx.arg.t))),
+    }
+}
+
+fn rotated() -> Res<()> {
+    match crate::diary::rotate() {
+        Some(Err(e)) => err(42, format!("the log files can't be written: {e}")),
+        _ => Ok(()),
     }
 }
 

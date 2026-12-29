@@ -1,6 +1,6 @@
 # Repairing damaged data
 
-A server checks its data files at every start. If something in them is damaged, it says which file and does not start, because going on
+A server checks its data files at a start after a crash, and in the background. If something in them is damaged, it says which file and does not start again, because going on
 could lose more. In this order:
 
 1. **Another member of the replica set has the data:** start the damaged one with an empty directory and let it copy.

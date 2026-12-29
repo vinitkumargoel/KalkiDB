@@ -446,18 +446,35 @@ struct Column {
     used: AtomicU64,
 }
 impl Column {
-    fn room(&mut self, n: usize) {
+    /// Has places for `n` rows. When it has to grow, then for all `all` at once: for a moment both the old and the new list are there.
+    fn room(&mut self, n: usize, all: usize) {
+        fn grow<T: Clone>(v: &mut Vec<T>, n: usize, all: usize, none: T) {
+            if v.capacity() < n {
+                let more = if v.is_empty() { all } else { all.max(n + n / 8) };
+                v.reserve_exact(more.next_multiple_of(WORD) - v.len());
+            }
+            v.resize(n, none);
+        }
         let n = n.next_multiple_of(WORD);
         match &mut self.body {
-            Body::Dict(d) if d.codes.len() < n => d.codes.resize(n, ABSENT),
+            Body::Dict(d) if d.codes.len() < n => grow(&mut d.codes, n, all, ABSENT),
             Body::Num(x) if x.vals.len() < n => {
-                x.vals.resize(n, 0);
+                grow(&mut x.vals, n, all, 0);
                 if let Some(t) = &mut x.tags {
-                    t.resize(n, PLAIN);
+                    grow(t, n, all, PLAIN);
                 }
             }
-            Body::Hash(h) if h.len() < n => h.resize(n, NO_ROW),
+            Body::Hash(h) if h.len() < n => grow(h, n, all, NO_ROW),
             _ => {}
+        }
+    }
+    /// The most bytes that it may have to ask for at once to have `all` rows, also if its values turn out to be numbers.
+    fn wants(&self, all: usize) -> usize {
+        let more = |have: usize, each: usize| if have < all { (all + all / 8 + WORD) * each } else { 0 };
+        match &self.body {
+            Body::Dict(d) => more(d.codes.capacity(), 2) + (all + WORD) * 9,
+            Body::Num(x) => more(x.vals.capacity(), 9),
+            Body::Hash(h) => more(h.capacity(), 4),
         }
     }
     fn is_odd(&self, i: usize) -> bool {
@@ -588,7 +605,8 @@ impl Column {
                 t => t,
             };
             let mut x = Num::new(t);
-            x.vals = vec![0; d.codes.len()];
+            x.vals = Vec::with_capacity(d.codes.capacity());
+            x.vals.resize(d.codes.len(), 0);
             for i in 0..n {
                 match d.codes[i] {
                     ABSENT => {}
@@ -673,7 +691,7 @@ fn seed(c: &Coll, log: &Log, names: &[&str], run: &mut Run) -> Res<()> {
         let n = s.rows;
         let mut new: Vec<String> = vec![];
         for col in s.cols.iter_mut().filter(|c| names.contains(&&*c.path.s) && c.rows == 0 && !c.made) {
-            col.room(n);
+            col.room(n, n);
             col.got = Some(vec![0; n.div_ceil(64)]);
             new.push(col.path.s.clone());
         }
@@ -767,6 +785,17 @@ impl Store {
             self.clear();
         }
         let ids = &d.ids;
+        // A server that may have no more memory ends when it asks for some, but it can do without columns. What else goes on needs a part.
+        let wants = self.cols.iter().filter(|c| paths.contains(&&*c.path.s) || c.rows > 0).map(|c| c.wants(ids.len())).sum::<usize>();
+        if wants > 0 && Vec::<u8>::new().try_reserve_exact(wants.saturating_add((work::machine() / 8).clamp(16 << 20, 1 << 30) as usize)).is_err() {
+            FULL.store(seconds(), Relaxed);
+            for c in self.cols.drain(..) {
+                self.heat.entry(c.path.s).or_default().1 = seconds() + 60;
+            }
+            self.clear();
+            self.tally();
+            return false;
+        }
         let mut c = ids.marks.changed.lock().unwrap();
         while let Some(rid) = c.list.pop() {
             c.bits[rid as usize / 64] &= !(1 << (rid % 64));
@@ -812,7 +841,7 @@ impl Store {
             let names = Names::new(names.iter().map(|n| &n[..]));
             let mut found = vec![El::MISSING; flat.len()];
             let seeded = flat.iter().chain(&deep).any(|c| c.got.is_some());
-            flat.iter_mut().chain(&mut deep).for_each(|c| c.room(from + k));
+            flat.iter_mut().chain(&mut deep).for_each(|c| c.room(from + k, n));
             for (j, &o) in offs[..k].iter().enumerate() {
                 if let Some(&o) = offs[..k].get(j + 8).filter(|o| **o != 0 && !seeded) {
                     log.near(o, 4);
@@ -2369,7 +2398,7 @@ mod tests {
                     o
                 });
                 let row = if i < n { i } else { (random() * n as f64) as usize };
-                c.room(row + 1);
+                c.room(row + 1, row + 1);
                 c.put(row, doc.as_deref());
                 if i < n {
                     c.rows += 1;

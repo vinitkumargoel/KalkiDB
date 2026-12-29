@@ -34,12 +34,18 @@ impl WriteErrors {
         }
         self.buf.end(d);
         self.n += 1;
+        if self.n == 1 && e.code != shard::MOVES {
+            crate::diary::met(&e, 1);
+        }
         self.moves += (e.code == shard::MOVES) as usize;
         Ok(())
     }
     pub(super) fn finish(self, cx: &mut Cx, o: &mut Vec<u8>) {
         // the router takes a document to its new shard, which does not end a transaction
         cx.failed |= self.n > self.moves;
+        if self.n > 1 {
+            crate::diary::count(self.n - self.moves);
+        }
         if self.n > 0 && !cx.silent() {
             let a = o.begin_el(ARRAY, b"writeErrors");
             o.extend_from_slice(&self.buf);
