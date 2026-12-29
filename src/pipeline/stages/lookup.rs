@@ -1,0 +1,164 @@
+//! $lookup: adds to each document those that it finds in another collection.
+use crate::base::{err::*, work};
+use crate::engine::{exec::values, join::Join};
+use crate::language::{expr::{self, Ex}, meta, query::{Cmp, M, P, Path, among}};
+use crate::types::bson::*;
+use crate::pipeline::{agg::{Agg, nothing}, docs::each_doc, env::{Deep, Env}, memo::{Memo, fickle}, parse::{At, In, named, nested}, stage::{Far, Stage, far}, stages::geonear};
+use std::sync::{Arc, Mutex};
+use crate::language::args::{fields, path, variables};
+
+#[derive(Clone)]
+pub struct Lookup {
+    pub from: String,
+    pub local: Option<Path>,
+    pub foreign: Option<Path>,
+    pub lets: Vec<(String, Ex)>,
+    pub pipe: Vec<Stage>,
+    pub to: Path,
+    pub far: Far,
+    /// At a router, unless the pipeline may answer the same question in another way. Copies of the stage share it.
+    pub memo: Option<Arc<Mutex<Memo>>>,
+}
+/// The values of the localField that a $lookup looks for. Nothing there finds what has nothing or null.
+pub(in crate::pipeline) fn local_values(doc: &[u8], local: &Path) -> Vec<V<'static>> {
+    let mut v = vec![];
+    values(&El { t: DOC, key: b"", v: doc }, &local.segs, &mut |x| match x.t {
+        MISSING | UNDEF => {}
+        _ => v.push(V::new(x.t, x.v)),
+    });
+    if v.is_empty() {
+        v.push(V::null());
+    }
+    v
+}
+impl Lookup {
+    /// Does it find the same for every document?
+    pub(in crate::pipeline) fn alone(&self) -> bool {
+        self.far.is_none() && self.lets.is_empty() && self.local.is_none()
+    }
+    /// The pipeline that finds the documents for this one, and under which key to keep them once all are there.
+    pub(in crate::pipeline) fn open(&self, j: &mut Join, doc: &[u8], env: &mut Env) -> Res<(Agg, Option<Vec<u8>>)> {
+        work::spend(200)?;
+        if let Some(f) = &self.far {
+            return self.open_far(f, doc, env);
+        }
+        let mut pipe = self.pipe.clone();
+        if !self.lets.is_empty() {
+            let vars = self.lets.iter().map(|(n, e)| Ok((n.clone(), e.run(doc)?))).collect::<Res<Vec<_>>>()?;
+            pipe.iter_mut().for_each(|s| s.bind(&vars));
+        }
+        if let (Some(l), Some(f)) = (&self.local, &self.foreign) {
+            let mut v = local_values(doc, l);
+            let p = if v.len() == 1 && v[0].t != REGEX { P::Cmp(Cmp::Eq, v.pop().unwrap()) } else { among(v, vec![]) };
+            // documents of the pipeline's own are there only after its first stage
+            let at = pipe.first().is_some_and(Stage::source) as usize;
+            pipe.insert(at, Stage::Match(M::Path(f.clone(), p)));
+        }
+        let mut a = j.watch(env, |j, e| Agg::open(&mut Env { join: Some(j), ..e.again() }, Some(&self.from), pipe, None, &mut nothing))?;
+        let mut known = j.wake();
+        a.pipe.joins(&mut |j| known.next().into_iter().for_each(|k| *j = k));
+        Ok((a, None))
+    }
+    /// The same at a router, which has the shards look.
+    fn open_far(&self, f: &(Vec<Vec<u8>>, Vec<(String, V<'static>)>, u8), doc: &[u8], env: &mut Env) -> Res<(Agg, Option<Vec<u8>>)> {
+        let mut vars = f.1.clone();
+        for (n, e) in &self.lets {
+            vars.push((n.clone(), e.run(doc)?));
+        }
+        let v = self.local.as_ref().map_or_else(Vec::new, |l| local_values(doc, l));
+        let mut key = None;
+        if let Some(m) = self.memo.as_ref().filter(|_| !work::varied()) {
+            let k = crate::types::bson::doc(|o| {
+                vars.iter().for_each(|(n, x)| o.raw(x.t, n.as_bytes(), &x.b));
+                v.iter().for_each(|x| o.raw(x.t, b"", &x.b));
+            });
+            if let Some(d) = m.lock().unwrap().get(&k)? {
+                return Ok((Agg::over(d, vec![]), None));
+            }
+            key = Some(k);
+        }
+        let mut pipe = f.0.clone();
+        if let Some(f) = self.foreign.as_ref().filter(|_| !v.is_empty()) {
+            let eq = |x: &V| crate::types::bson::doc(|o| o.doc(&f.s, &crate::types::bson::doc(|o| o.raw(x.t, b"$eq", &x.b))));
+            let m = match &v[..] {
+                [x] => eq(x),
+                // a regular expression among them stands for itself
+                v if v.iter().any(|x| x.t == REGEX) => crate::types::bson::doc(|o| o.raw(ARRAY, b"$or", &V::array(v.iter().map(|x| V::own(DOC, eq(x)))).b)),
+                v => crate::types::bson::doc(|o| o.doc(&f.s, &crate::types::bson::doc(|o| o.raw(ARRAY, b"$in", &V::array(v.iter().map(|x| V::new(x.t, &x.b))).b)))),
+            };
+            pipe.insert(0, crate::types::bson::doc(|o| o.doc("$match", &m)));
+        }
+        Ok((crate::sharding::router::other(env.dbname, &self.from, pipe, &vars, 0)?, key))
+    }
+    pub(in crate::pipeline) fn keep(&self, key: Vec<u8>, docs: &[u8]) {
+        if let Some(m) = self.memo.as_ref().filter(|_| !work::varied()) {
+            m.lock().unwrap().keep(key, docs);
+        }
+    }
+    pub(in crate::pipeline) fn find<'j>(&self, j: &'j mut Join, doc: &[u8], env: &mut Env) -> Res<V<'j>> {
+        let _deep = Deep::enter()?;
+        if self.alone() && j.holds(env)? {
+            return Ok(V { t: ARRAY, b: Bytes::Borrowed(j.kept()) });
+        }
+        let (mut a, key) = self.open(j, doc, env)?;
+        let mut o = vec![];
+        j.watch(env, |_, e| a.all(e, &mut o))?;
+        j.rest(a.joins());
+        if let Some(k) = key {
+            self.keep(k, &o);
+        }
+        let mut arr = Vec::with_capacity(o.len() + 16);
+        let d = arr.begin();
+        each_doc(&o, |i, x| arr.raw(DOC, &idx(i), x));
+        arr.end(d);
+        work::room(arr.len())?;
+        if self.alone() && j.may_keep() && Join::fits(arr.capacity()) {
+            return Ok(V { t: ARRAY, b: j.keep_or_give(arr) });
+        }
+        Ok(V::own(ARRAY, arr))
+    }
+}
+pub(in crate::pipeline) fn lookup(e: &El, at: &At) -> Res<Stage> {
+    const NAME: &str = "$lookup";
+    if e.t != DOC {
+        return err(PARSE, format!("the {NAME} stage specification must be an object, but found {}", type_name(e.t)));
+    }
+    let d = e.v;
+    fields(NAME, d, &[("from", "t"), ("as", "s!"), ("localField", "s"), ("foreignField", "s"), ("let", "o"), ("pipeline", "t")])?;
+    let from = match get(d, b"from") {
+        None => None,
+        Some(f) if f.t == DOC => {
+            fields("from", f.v, &[("db", "s"), ("coll", "s")])?;
+            let part = |k| opt_str(f.v, k).unwrap_or("");
+            return err(PARSE, format!("{NAME} with syntax {{from: {{db:<>, coll:<>}},..}} is not supported for db: {} and coll: {}", part("db"), part("coll")));
+        }
+        Some(f) => match f.as_str() {
+            Some(s) => Some(named(NAME, s, at)?),
+            None => return err(PARSE, format!("{NAME} 'from' field must be a string or an object, but found {}", type_name(f.t))),
+        },
+    };
+    let to = path(opt_str(d, "as").unwrap_or(""))?;
+    let part = |k| opt_str(d, k).filter(|s| !s.is_empty()).map(path).transpose();
+    let (local, foreign) = (part("localField")?, part("foreignField")?);
+    let given = get(d, b"pipeline");
+    if from.is_none() && given.is_none() {
+        return err(PARSE, "must specify 'pipeline' when 'from' is empty");
+    }
+    match &given {
+        None if local.is_none() || foreign.is_none() => return err(PARSE, "$lookup requires either 'pipeline' or both 'localField' and 'foreignField' to be specified"),
+        None if get(d, b"let").is_some() => return err(PARSE, "$lookup with a 'let' argument must also specify 'pipeline'"),
+        Some(_) if local.is_some() != foreign.is_some() => return err(PARSE, "$lookup requires both or neither of 'localField' and 'foreignField' to be specified"),
+        _ => {}
+    }
+    let lets = expr::ignored(|| variables(get(d, b"let")))?;
+    // it is worked out for each document, so an error in a constant part shows only then
+    let inner = |p| expr::giving(lets.iter().map(|l| &l.0[..]), || expr::ignored(|| nested(NAME, &p, from, at, In::Lookup)));
+    let (mut pipe, asked) = given.map_or(Ok((vec![], 0)), |p| meta::asking(|| inner(p)))?;
+    if local.is_some() && matches!(pipe.first(), Some(Stage::GeoNear(_))) {
+        return err(40603, geonear::LATE); // the match on foreignField goes before it
+    }
+    meta::place(&mut pipe, asked);
+    let far = far(given);
+    let memo = far.as_ref().filter(|_| !given.is_some_and(|p| fickle(p.v))).map(|_| Default::default());
+    Ok(Stage::Lookup(Box::new(Lookup { from: from.unwrap_or("").into(), local, foreign, lets, pipe, to, far, memo })))
+}

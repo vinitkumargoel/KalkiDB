@@ -1,7 +1,7 @@
 //! A change stream over all shards: a cursor at each of them, merged in the order of the events. An event is given out when no
 //! other shard can still have an earlier one. A shard where nothing happens is asked to make its log move on. The config servers'
 //! list of shards is one more such stream, so that a new shard is watched before anything can happen there.
-use crate::pipeline::agg::{Agg, Stage};
+use crate::pipeline::{agg::Agg, stage::Stage};
 use crate::types::bson::*;
 use crate::commands::cmd::Server;
 use crate::types::collation;

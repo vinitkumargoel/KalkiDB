@@ -1,5 +1,5 @@
 //! What stages know about a document that is not in it, which `$meta` gives: scores.
-use crate::pipeline::agg::{Env, Sink, Stage, Step};
+use crate::pipeline::{env::Env, stage::{Sink, Stage, Step}};
 use crate::types::bson::*;
 use crate::types::collation;
 use crate::base::err::*;
@@ -118,7 +118,7 @@ pub fn sort_path(m: &El) -> Res<Path> {
         Some("geoNearDistance") => missing("$geoNear distance"),
         // no document has such a number, so they are all the same
         Some("randVal") => by("\0randVal"),
-        _ => err(31138, format!("Illegal $meta sort: {}", crate::pipeline::stage::shown_field(m))),
+        _ => err(31138, format!("Illegal $meta sort: {}", crate::language::args::shown_field(m))),
     }
 }
 

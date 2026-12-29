@@ -102,7 +102,7 @@ fn search_indexes(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         "updateSearchIndex" if get(cx.body, b"definition").is_none() => return missing("definition"),
         _ => {}
     }
-    err(crate::pipeline::stage::NEEDS_ATLAS, crate::pipeline::info::no_search_indexes())
+    err(crate::pipeline::parse::NEEDS_ATLAS, crate::pipeline::stages::info::no_search_indexes())
 }
 fn list_commands(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let d = o.begin_el(DOC, b"commands");

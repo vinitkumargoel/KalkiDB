@@ -2,7 +2,7 @@
 //! and their answers become one.
 use crate::base::cluster_part;
 use crate::base::cluster_part::Part;
-use crate::pipeline::agg::{self, Agg, Env, Stage};
+use crate::pipeline::{agg::Agg, docs, env::Env, memo, parse::{self, At}, stage::{self, Stage}};
 use crate::types::bson::*;
 use crate::commands::cmd::{self, Cx, Kind, Run1};
 use crate::base::err::*;
@@ -16,7 +16,6 @@ use crate::language::query::{M, Path};
 use crate::sharding::route::{Key, Route, Table};
 use crate::sharding::shard;
 use crate::sharding::shard::{put_majority, shards_in};
-use crate::pipeline::stage::{self, At};
 use crate::language::update::Update;
 use crate::{sharding::across, sharding::cluster, types::collation, commands::guard, language::meta, commands::rights, base::work};
 use std::cell::RefCell;
@@ -909,9 +908,9 @@ impl<'a> R<'a, '_> {
         let at = At { db: self.cx.db, coll: self.cx.arg.as_str() };
         // it does not take on the collation of its collection
         collation::set(cmd::collation(self.cx.name, b)?.flatten());
-        let mut stages = stage::parse(p, &at)?;
+        let mut stages = parse::parse(p, &at)?;
         let vars = self.cx.vars(b)?;
-        agg::bind(&mut stages, &vars);
+        stage::bind(&mut stages, &vars);
         if let Some(l) = opt_str(opt_doc(b, "readConcern"), "level").filter(|l| *l != "majority") {
             return err(
                 INVALID_OPTIONS,
@@ -944,7 +943,7 @@ impl<'a> R<'a, '_> {
         let ns = self.cx.ns()?;
         // what is wrong with it is said here, of the names of the stages first
         let vars = self.cx.vars(b);
-        let read = stage::parse(&p, &At { db: self.cx.db, coll: Some(coll) });
+        let read = parse::parse(&p, &At { db: self.cx.db, coll: Some(coll) });
         let vars = if matches!(&read, Err(e) if matches!(e.code, 40323 | 40324)) { vec![] } else { vars? };
         let mut stages = read?;
         collation::set(cmd::collation(self.cx.name, b)?.flatten());
@@ -997,7 +996,7 @@ fn all_of(cx: &mut Cx, coll: &str, p: Vec<Vec<u8>>, body: &[u8]) -> Res<Vec<Vec<
     let mut o = vec![];
     a.all(&mut Env::new(cx.srv, &mut cx.run, cx.db), &mut o)?;
     let mut v = vec![];
-    agg::each_doc(&o, |_, d| v.push(d.to_vec()));
+    docs::each_doc(&o, |_, d| v.push(d.to_vec()));
     Ok(v)
 }
 

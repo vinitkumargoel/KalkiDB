@@ -2,7 +2,7 @@
 //! $merge.
 use crate::base::hash::ByHash;
 use crate::sharding::afar::listed;
-use crate::pipeline::agg::{Agg, Env, Sink, Stage, Step, bind, made};
+use crate::pipeline::{agg::Agg, docs::{self, made}, env::Env, parse::{self, At}, stage::{Sink, Stage, Step, bind}};
 use crate::types::bson::*;
 use crate::commands::check;
 use crate::types::collation;
@@ -12,7 +12,6 @@ use crate::engine::exec::find_any;
 use crate::scripts::js::Func;
 use crate::commands::rights::On;
 use crate::sharding::router;
-use crate::pipeline::stage::{self, At};
 use crate::base::work::Mem;
 
 /// Once the values take this much, each key's are reduced to one.
@@ -299,7 +298,7 @@ pub fn open(cx: &mut Cx, body: &[u8], from: &El, dry: bool) -> Res<Job> {
     let Some(coll) = from.as_str() else { return err(INVALID_NAMESPACE, format!("Collection name has invalid type {}", type_name(from.t))) };
     match coll {
         "" => return err(INVALID_NAMESPACE, format!("Invalid namespace specified: {}", cx.db)),
-        _ => stage::named("mapReduce", coll, &At { db: cx.db, coll: None })?,
+        _ => parse::named("mapReduce", coll, &At { db: cx.db, coll: None })?,
     };
     let ns = format!("{}.{coll}", cx.db);
     let c = find_any(&cx.srv.db, &cx.run, &ns)?;
@@ -337,7 +336,7 @@ pub fn open(cx: &mut Cx, body: &[u8], from: &El, dry: bool) -> Res<Job> {
     stages.extend(given("query").filter(|e| !is_empty(e.v)).map(|e| doc("$match", &e)));
     stages.extend(given("sort").filter(|e| !is_empty(e.v)).map(|e| doc("$sort", &e)));
     stages.extend(limit.map(|n| doc("$limit", &V::i64(n).el())));
-    let parse = |v: &[Vec<u8>]| stage::parse(&V::array(v.iter().map(|s| V::new(DOC, s))).el(), &at);
+    let parse = |v: &[Vec<u8>]| parse::parse(&V::array(v.iter().map(|s| V::new(DOC, s))).el(), &at);
     let before = stages.len();
     let mut run = parse(&stages).map_err(|e| e.inside(INTERNAL))?;
     let own = run.len();
@@ -450,7 +449,7 @@ pub fn run(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return Ok(());
     }
     let a = o.begin_el(ARRAY, b"results");
-    for (i, d) in crate::pipeline::agg::docs(&all).enumerate() {
+    for (i, d) in docs::docs(&all).enumerate() {
         o.raw(DOC, &idx(i), d);
         if o.len() > crate::types::bson::MAX_DOC {
             return err(BSON_OBJECT_TOO_LARGE, "BSONObj size: the results of an inline mapReduce exceed the maximum of 16793600 bytes. Use another output option.");

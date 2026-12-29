@@ -5,15 +5,66 @@
 //! only one has to be in memory at a time.
 use crate::base::hash::ByHash;
 use crate::language::acc::{AccDef, St};
-use crate::pipeline::agg::Env;
+use crate::pipeline::env::Env;
 use crate::types::bson::*;
 use crate::base::err::*;
-use crate::language::expr::Ctx;
+use crate::language::expr::{Ctx, Ex};
 use crate::base::pack::{self, Unpack};
 use crate::base::runs::{self, Items, Runs};
 use crate::base::work::{self, Mem};
 use std::collections::hash_map::Entry;
 
+#[derive(Clone)]
+pub enum Key {
+    Ex(Ex),
+    /// A document of one field, which is null when its value is missing. With more fields it is left out.
+    Field(Box<[u8]>, Ex),
+    Bucket(Ex, Vec<V<'static>>, Option<V<'static>>),
+}
+impl Key {
+    pub fn deps(&self, out: &mut Vec<String>) -> bool {
+        match self {
+            Key::Ex(e) | Key::Bucket(e, ..) | Key::Field(_, e) => e.deps(out),
+        }
+    }
+    pub fn ex(&self) -> &Ex {
+        match self {
+            Key::Ex(e) | Key::Bucket(e, ..) | Key::Field(_, e) => e,
+        }
+    }
+    pub fn ex_mut(&mut self) -> &mut Ex {
+        match self {
+            Key::Ex(e) | Key::Bucket(e, ..) | Key::Field(_, e) => e,
+        }
+    }
+    pub(super) fn bind(&mut self, vars: &[(String, V<'static>)]) {
+        self.ex_mut().bind(vars);
+    }
+    #[inline(always)]
+    pub fn of<'a>(&'a self, c: &Ctx<'a>) -> Res<V<'a>> {
+        let v = match self {
+            Key::Ex(e) => e.eval(c)?,
+            Key::Field(k, e) => {
+                let v = e.eval(c)?;
+                let mut o = Vec::with_capacity(v.b.len() + k.len() + 8);
+                let d = o.begin();
+                o.raw(if v.t == MISSING { NULL } else { v.t }, k, &v.b);
+                o.end(d);
+                V::own(DOC, o)
+            }
+            Key::Bucket(e, bounds, default) => {
+                let v = e.eval(c)?;
+                let k = bounds.partition_point(|b| b.el().cmp(&v.el()).is_le());
+                match default {
+                    _ if v.t != MISSING && k > 0 && k < bounds.len() => bounds[k - 1].clone(),
+                    Some(d) => d.clone(),
+                    None => return err(7158303, "$switch could not find a matching branch for an input, and no default was specified."),
+                }
+            }
+        };
+        Ok(if v.t == MISSING { V::null() } else { v })
+    }
+}
 pub struct Group {
     pub id: V<'static>,
     /// The next one with the same hash.

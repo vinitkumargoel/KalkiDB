@@ -3,12 +3,11 @@
 //! in the order of the documents, so the result is, to the last digit and in the same order, what these give one by one.
 use crate::base::hash::Hash64;
 use crate::language::acc::{AccDef, Op, St};
-use crate::pipeline::agg::{Key, set_path};
+use crate::pipeline::groups::{self, Groups, Key};
 use crate::types::bson::*;
 use crate::storage::cols::{Field, Moments, Order, Store};
 use crate::base::err::*;
 use crate::language::expr::{Ctx, Ex};
-use crate::pipeline::groups::Groups;
 use crate::types::sum::{Few, Sum};
 use crate::base::work;
 use crate::base::work::Mem;
@@ -859,7 +858,7 @@ pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Wa
                     });
                 }
                 Beside::No => {
-                    let mut take = |g: u32, st: &mut Vec<crate::pipeline::groups::Group>, v: V| -> Res<()> {
+                    let mut take = |g: u32, st: &mut Vec<groups::Group>, v: V| -> Res<()> {
                         grew += a.take(&mut st[g as usize].st[k], || Ok(v), EMPTY)?;
                         Ok(())
                     };

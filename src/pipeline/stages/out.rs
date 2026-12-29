@@ -1,7 +1,7 @@
 //! $out: puts the documents into a new collection, which then takes the place of the one named.
 use crate::storage::store::TEMP;
 use crate::sharding::afar;
-use crate::pipeline::agg::{Env, Need, Sink, Step, docs, fits};
+use crate::pipeline::{docs::{docs, fits}, env::Env, parse::{At, named}, stage::{Need, Sink, Step}};
 use crate::types::bson::*;
 use crate::commands::cmd::ready;
 use crate::base::err::*;
@@ -9,7 +9,7 @@ use crate::storage::index::Def;
 use crate::storage::oplog;
 use crate::storage::options::{Options, Series};
 use crate::base::own::own;
-use crate::pipeline::stage::{At, choice, fields, named};
+use crate::language::args::{choice, fields};
 use crate::storage::store::{Coll, Db, internal_db, valid_db};
 use crate::base::work::{self, Mem};
 use std::sync::Arc;

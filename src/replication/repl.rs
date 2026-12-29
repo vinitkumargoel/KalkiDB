@@ -419,7 +419,7 @@ impl Repl {
         if !self.stand(srv, true, "it is alone") {
             return err(NOT_PRIMARY, format!("the configuration of the replica set '{}' does not let its only member be primary", self.name));
         }
-        crate::pipeline::out::sweep(&srv.db);
+        crate::pipeline::stages::out::sweep(&srv.db);
         Ok(())
     }
     /// Begins a set that has never been one.
@@ -450,7 +450,7 @@ impl Repl {
             }
             if self.sweep.swap(false, AcqRel) {
                 let srv = srv.clone();
-                _ = std::thread::Builder::new().name("sweep".into()).spawn(move || crate::pipeline::out::sweep(&srv.db));
+                _ = std::thread::Builder::new().name("sweep".into()).spawn(move || crate::pipeline::stages::out::sweep(&srv.db));
             }
             let wait = self.look(srv);
             let st = self.lock();

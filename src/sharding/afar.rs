@@ -1,6 +1,6 @@
 //! What a router does with the collections that $out, $merge and $graphLookup name: it has the shards read and write them,
 //! with the commands that a client would send it. A secondary has the primary do the writing in the same way.
-use crate::pipeline::agg::Env;
+use crate::pipeline::env::Env;
 use crate::types::bson::*;
 use crate::commands::cmd::{Cx, Session};
 use crate::base::err::*;

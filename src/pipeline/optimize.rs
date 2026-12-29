@@ -1,6 +1,6 @@
 //! Moves and drops stages before a pipeline runs, so that less has to be done. What MongoDB leaves out makes no errors
 //! either, so this also decides whether some mistakes in the data are noticed.
-use crate::pipeline::agg::{Key, Lookup, Stage};
+use crate::pipeline::{groups::Key, stage::Stage, stages::lookup::Lookup};
 use crate::types::bson::*;
 use crate::types::collation;
 use crate::language::expr::{Ex, SortSpec};

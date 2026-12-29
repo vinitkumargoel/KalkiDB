@@ -1,6 +1,6 @@
 //! The $geoNear stage: documents by distance from a point, with the distance written into each. The query engine finds and
 //! orders them, as it does for $near; this stage reads the options and adds the fields.
-use crate::pipeline::agg::{Stage, set_path};
+use crate::pipeline::stage::Stage;
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::language::expr::{self, Ex};

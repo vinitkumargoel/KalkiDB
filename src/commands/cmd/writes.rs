@@ -755,7 +755,7 @@ pub(super) fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 }
             }
             // MongoDB ends the whole command at such a pipeline, and keeps what came before
-            Err(e) if get(s, b"u").is_some_and(|u| u.t == ARRAY) && agg::early(&e) => return Err(e),
+            Err(e) if get(s, b"u").is_some_and(|u| u.t == ARRAY) && crate::pipeline::update::early(&e) => return Err(e),
             Err(e) => {
                 errs.add(i, e)?;
                 if ordered {

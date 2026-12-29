@@ -4,7 +4,6 @@
 //! commits. Who takes over after a failure undoes a change that was not committed simply by asking (see `routing`).
 use crate::base::cluster_part;
 use crate::base::cluster_part::Part;
-use crate::pipeline::agg;
 use crate::types::bson::*;
 use crate::commands::cmd::{Cx, Need, Server, Spec};
 use crate::base::err::*;
@@ -366,7 +365,7 @@ impl Edit {
     }
 }
 fn rows(srv: &Server, coll: &str, filter: &[u8]) -> Res<Vec<Vec<u8>>> {
-    state::rows(srv, &format!("config.{coll}"), vec![agg::Stage::Match(query::parse(filter)?)])
+    state::rows(srv, &format!("config.{coll}"), vec![crate::pipeline::stage::Stage::Match(query::parse(filter)?)])
 }
 
 /// A change of a namespace that is going on.

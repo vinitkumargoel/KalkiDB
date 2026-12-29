@@ -8,7 +8,7 @@ pub(super) fn stage_of(s: &[u8]) -> (&str, El<'_>) {
 }
 pub(super) fn parsed(db: &str, coll: &str, all: &[Vec<u8>]) -> Res<Vec<Stage>> {
     // the whole was checked before it was cut, so a part may ask for anything
-    meta::knowing(!0, || stage::parse_rest(&V::array(all.iter().map(|s| V::new(DOC, s))).el(), &At { db, coll: Some(coll) }))
+    meta::knowing(!0, || parse::parse_rest(&V::array(all.iter().map(|s| V::new(DOC, s))).el(), &At { db, coll: Some(coll) }))
 }
 /// What these stages ask for with `$meta`.
 pub(super) fn wants(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<u8> {
@@ -16,7 +16,7 @@ pub(super) fn wants(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<u8> {
         return Ok(0);
     }
     let p = V::array(p.iter().map(|s| V::new(DOC, s)));
-    meta::asking(|| meta::knowing(!0, || stage::parse_in(&p.el(), &At { db, coll: Some(coll) }, stage::In::Top))).map(|x| x.1)
+    meta::asking(|| meta::knowing(!0, || parse::parse_in(&p.el(), &At { db, coll: Some(coll) }, parse::In::Top))).map(|x| x.1)
 }
 /// Stages that look at one document at a time and read nothing else.
 pub(super) fn alone(name: &str) -> bool {
@@ -289,7 +289,7 @@ pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &
                             rest = doc(|o| iter(&rest).filter(|e| e.key != c.key).chain([c]).for_each(|e| o.el(&e))).into();
                         }
                         let mut all: Vec<Vec<u8>> = get(v.v, b"pipeline").iter().flat_map(|a| a.items()).map(|e| e.v.to_vec()).collect();
-                        if all.iter().any(|s| agg::fickle(s)) {
+                        if all.iter().any(|s| memo::fickle(s)) {
                             work::vary();
                         }
                         all.append(&mut p);
@@ -309,7 +309,7 @@ pub(super) fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &
     collation::set(named.unwrap_or(r.rule()));
     if r.home.is_none() {
         let mut s = parsed(db, coll, p)?;
-        agg::bind(&mut s, vars);
+        stage::bind(&mut s, vars);
         return Ok(Agg::over(vec![], s));
     }
     let lets = |o: &mut Vec<u8>| {
@@ -360,7 +360,7 @@ pub(super) fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &
     }
     let cut = || -> Res<Split> {
         let (there, sort, mut here) = if stage_of(p.first().map_or(EMPTY, |s| s)).0.ends_with("Stats") { (p[..1].to_vec(), vec![], parsed(db, coll, &p[1..])?) } else { split(db, coll, p)? };
-        agg::bind(&mut here, vars);
+        stage::bind(&mut here, vars);
         Ok((there, sort, here))
     };
     let (mut there, sort, mut here) = cut()?;

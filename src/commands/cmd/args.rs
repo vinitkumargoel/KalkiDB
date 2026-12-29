@@ -197,7 +197,7 @@ pub fn sort(d: &[u8], key: &str) -> Res<expr::SortSpec> {
             let mut v = vec![];
             for e in iter(s.v) {
                 v.push(one(&e)?);
-                stage::once(&v)?;
+                crate::language::args::once(&v)?;
             }
             Ok(v)
         }

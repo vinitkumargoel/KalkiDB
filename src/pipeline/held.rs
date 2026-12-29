@@ -1,12 +1,11 @@
 //! Groups documents without making those that the stages in front of a $group would give. One look through a document finds
 //! every field that is read, and what $set, $project and $unset compute stays in memory, to be read as often as needed.
 use crate::language::acc::{self, AccDef};
-use crate::pipeline::agg::{Key, Stage};
+use crate::pipeline::{groups::Key, stage::Stage, whole::{Given, Whole}};
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::language::expr::{Ctx, Ex, Held};
 use crate::language::project::{Proj, Top};
-use crate::pipeline::whole::{Given, Whole};
 use crate::base::work;
 
 /// Fields that are held at a time. Pipelines that need more go the usual way.

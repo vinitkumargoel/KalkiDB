@@ -1,6 +1,6 @@
 //! $graphLookup: follows links from document to document and collects all it reaches.
 use crate::types::show;
-use crate::pipeline::agg::{Agg, Deep, Env, Memo, Need, Sink, Stage, Step, made, set_path};
+use crate::pipeline::{agg::Agg, docs::{self, made}, env::{Deep, Env}, memo::Memo, parse::{At, named}, stage::{Need, Sink, Stage, Step}};
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::engine::exec::{Cursor, Query, find_any, values};
@@ -9,7 +9,7 @@ use crate::engine::join::State;
 use crate::storage::mvcc::Seen;
 use crate::engine::plan::Access;
 use crate::language::query::{self, M, Path};
-use crate::pipeline::stage::{At, named, path};
+use crate::language::args::path;
 use crate::storage::store::Coll;
 use crate::base::work::{self, Mem};
 use std::collections::{HashMap, HashSet};
@@ -235,7 +235,7 @@ impl Graph {
             let links = std::mem::take(&mut w.next);
             let null = links.iter().any(|v| v.t == NULL);
             let found = self.linked(&links, env)?;
-            for d in crate::pipeline::agg::docs(&found) {
+            for d in docs::docs(&found) {
                 if self.only.check(d)? && (!null || links.iter().any(|v| self.holds(d, &v.el()))) {
                     let id = w.number(d);
                     self.reach(w, id, d, level)?;

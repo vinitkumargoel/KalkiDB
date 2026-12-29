@@ -1,7 +1,7 @@
 //! What a $lookup keeps from one document to the next, so that it need not read the other collection again for each: the
 //! places of the values it looks for, or the whole result when that is always the same. It gives what reading again would
 //! give: as soon as a collection has changed, nothing kept from before counts.
-use crate::pipeline::agg::Env;
+use crate::pipeline::env::Env;
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::engine::exec::{Cursor, Query, Run, find_any};

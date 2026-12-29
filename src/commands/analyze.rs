@@ -1,5 +1,5 @@
 //! analyzeShardKey: how good would a shard key be? What it says of queries is empty, because this server takes no samples of them.
-use crate::pipeline::agg::Env;
+use crate::pipeline::{docs, env::Env};
 use crate::types::bson::*;
 use crate::commands::cmd::{self, Cx};
 use crate::base::err::*;
@@ -29,7 +29,7 @@ fn ask(cx: &mut Cx, db: &str, coll: &str, stages: Vec<Vec<u8>>, order: bool) -> 
         let (mut a, _) = cmd::open_agg(x, &body)?;
         let mut all = vec![];
         a.all(&mut Env::new(srv, &mut x.run, db), &mut all)?;
-        Ok(crate::pipeline::agg::docs(&all).map(<[u8]>::to_vec).collect())
+        Ok(docs::docs(&all).map(<[u8]>::to_vec).collect())
     })
 }
 fn stage(name: &str, f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {

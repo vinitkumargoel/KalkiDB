@@ -2,7 +2,7 @@
 //! a $group or a simple $lookup among them. The answers differ a little: see `acc` for the accumulators. Expressions
 //! give the same there, but their errors have other codes.
 use crate::language::acc_parse::fixed;
-use crate::pipeline::agg::Stage;
+use crate::pipeline::stage::Stage;
 use crate::types::bson::*;
 use crate::base::err::*;
 use std::cell::Cell;

@@ -1,6 +1,6 @@
 //! Reading the log as others follow it: the entries of `local.oplog.rs`, and the events of change streams. Neither is
 //! stored. Both are made from the log's records when someone asks, so a server nobody follows does no work for them.
-use crate::pipeline::agg::{Env, Stage};
+use crate::pipeline::{env::Env, stage::Stage};
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::storage::log::{Log, NOTE, Rec};

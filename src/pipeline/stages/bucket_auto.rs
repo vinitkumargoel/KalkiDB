@@ -2,7 +2,7 @@
 use crate::types::show;
 use crate::language::acc::AccDef;
 use crate::language::acc_parse::{fixed, plain_accs};
-use crate::pipeline::agg::{Env, Sink, Step, made};
+use crate::pipeline::{docs::made, env::Env, stage::{Sink, Step}};
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::language::meta;
@@ -10,7 +10,7 @@ use crate::language::expr::{self, Ctx, Ex};
 use crate::base::heap;
 use crate::types::bson::key_str;
 use crate::types::round::Rounder;
-use crate::pipeline::stage::computed;
+use crate::language::args::computed;
 use crate::base::work::{self, Mem};
 
 #[derive(Clone)]

@@ -1,7 +1,6 @@
 //! Update documents: operators, replacements and pipelines.
 use crate::types::show;
 use std::collections::HashMap;
-use crate::pipeline::agg;
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::language::expr::{self, SortSpec};
@@ -45,7 +44,7 @@ pub enum Update {
     Ops { items: Vec<Item>, positional: bool, filters: Vec<(String, M)> },
     /// A whole new document. Empty timestamps in it get the time, unless the command says not to.
     Replace(Vec<u8>, bool),
-    Pipe(Vec<agg::Stage>),
+    Pipe(Vec<crate::pipeline::stage::Stage>),
 }
 
 /// Fields are handled in this order: numbers by size, between the names that sort before and after them.
@@ -204,14 +203,14 @@ impl Update {
     /// Gives a pipeline its variables.
     pub fn bind(&mut self, vars: &[(String, V<'static>)]) {
         if let Update::Pipe(p) = self {
-            agg::bind(p, vars);
+            crate::pipeline::stage::bind(p, vars);
         }
     }
     /// Reads the `u` of an update statement, or a findAndModify's `update`.
     pub fn parse(u: &El, filters: Option<El>) -> Res<Update> {
         let filters = array_filters(filters)?;
         if u.t == ARRAY {
-            let p = agg::parse_update(u)?;
+            let p = crate::pipeline::update::parse_update(u)?;
             return if filters.is_empty() { Ok(Update::Pipe(p)) } else { err(PARSE, "arrayFilters may not be specified for pipeline-style updates") };
         }
         if u.t != DOC {
@@ -412,7 +411,7 @@ impl Update {
                 replaced(old, u, *stamp)
             }
             Update::Pipe(p) => {
-                let new = agg::apply_update(p, old)?;
+                let new = crate::pipeline::update::apply_update(p, old)?;
                 forced = !is_empty(&new); // also when nothing but the place of its _id was other
                 match get(&new, b"_id").or(get(old, b"_id")) {
                     Some(id) if iter(&new).next().is_none_or(|e| e.key != b"_id") => {

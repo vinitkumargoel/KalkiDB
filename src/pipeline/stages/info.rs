@@ -1,13 +1,13 @@
 //! Stages that tell about the server and its collections, $documents, and what is said about stages that are not for here.
 use crate::types::show;
 use crate::commands::admin;
-use crate::pipeline::agg::{Env, Need, Sink, Stage, Step, made, shown};
+use crate::pipeline::{docs::{made, shown}, env::Env, parse::{At, NEEDS_ATLAS}, stage::{Need, Sink, Stage, Step}};
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::base::clock::now_ms;
 use crate::language::expr::Ex;
 use crate::types::bson::key_str;
-use crate::pipeline::stage::{At, NEEDS_ATLAS, choice, fields, shown_field};
+use crate::language::args::{choice, fields, shown_field};
 use crate::storage::store::{Coll, USES, Way};
 use crate::base::work::Mem;
 use std::sync::Arc;

@@ -15,7 +15,7 @@ use crate::base::chance;
 use crate::base::fail;
 use crate::base::lock::Mutex;
 use crate::commands::admin;
-use crate::pipeline::agg::{self, Agg, Env, Stage};
+use crate::pipeline::{agg::Agg, env::Env, parse::{self, At}, stage::{self, Stage}};
 use crate::commands::analyze;
 use crate::commands::apply;
 use crate::commands::auth::{self, Scram};
@@ -52,7 +52,6 @@ use crate::engine::search::absent;
 use crate::commands::seen;
 use crate::commands::server;
 use crate::commands::session::{self, Concern, W};
-use crate::pipeline::stage::{self, At};
 use crate::commands::state;
 use crate::commands::status::{self, Stats};
 use crate::storage::store::{Catalog, Coll, Db, Made, USED, USES};
@@ -388,7 +387,7 @@ pub struct Cur {
     db: String,
     pub owner: Vec<(String, String)>,
     /// The collections it reads and the right that takes, which every further batch needs again.
-    needs: Vec<agg::Need>,
+    needs: Vec<stage::Need>,
     /// The id of the session it was opened in.
     pub session: Option<Vec<u8>>,
     pub used: Instant,
@@ -473,7 +472,7 @@ pub struct Cx<'a> {
     /// The command may wait for news until then; None: this is its first run.
     pub until: Option<Instant>,
     /// What an aggregation reads, for its cursor.
-    needs: Vec<agg::Need>,
+    needs: Vec<stage::Need>,
     /// What serverStatus counts of its options.
     asks: Asks,
     /// What a fail point does to it.
@@ -1241,7 +1240,7 @@ impl<'a> Cx<'a> {
                 "aggregate" => {
                     let at = At { db: self.db, coll: self.arg.as_str() };
                     let p = get(self.body, b"pipeline").unwrap_or(El::MISSING);
-                    stage::parse(&p, &at).and_then(|s| may_run(self, &s, &at))
+                    parse::parse(&p, &at).and_then(|s| may_run(self, &s, &at))
                 }
                 _ => users::may(self),
             };
@@ -1979,10 +1978,10 @@ fn end_txn(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if cx.name == "abortTransaction" { txn::rollback(h) } else { txn::commit(h).map(|_| ()) }
 }
 /// The collections a pipeline on `from` reads, and the right that takes for each.
-pub fn reads(db: &str, from: &str, p: &El) -> Res<Vec<agg::Need>> {
+pub fn reads(db: &str, from: &str, p: &El) -> Res<Vec<stage::Need>> {
     let mut v = vec![];
     let at = At { db, coll: Some(from) };
-    stage::rights(&stage::parse(p, &at)?, &at, &mut v);
+    parse::rights(&parse::parse(p, &at)?, &at, &mut v);
     Ok(v)
 }
 /// {"": {}}: a stage's argument when there is none.
@@ -2022,7 +2021,7 @@ pub fn may_run(cx: &mut Cx, stages: &[Stage], at: &At) -> Res<()> {
         Some(Stage::Source(n, _)) if let Some(a) = [("$collStats", "collStats"), ("$indexStats", "indexStats"), ("$planCacheStats", "planCacheRead")].iter().find(|x| x.0 == n) => cx.needs.push((at.db.into(), at.coll.unwrap_or("").into(), a.1)),
         _ => {}
     }
-    stage::rights(stages, at, &mut cx.needs);
+    parse::rights(stages, at, &mut cx.needs);
     cx.needs.clone().iter().try_for_each(|(db, c, act)| cx.need(On::Ns(db, c), act))
 }
 /// Refuses a view that is on too many others, or reads such a one, before anything runs.
@@ -2062,7 +2061,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     let at = At { db: cx.db, coll: from };
     // MongoDB looks at the names of the stages first
     let vars = cx.vars(body);
-    let read = stage::parse(&p, &at);
+    let read = parse::parse(&p, &at);
     if !matches!(&read, Err(e) if matches!(e.code, 40323 | 40324)) {
         vars?;
     }
@@ -2071,7 +2070,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     let ns = at.ns();
     let mut read = vec![];
     if stages.iter().any(|s| matches!(s, Stage::Lookup(_) | Stage::Union(..) | Stage::Facet(_) | Stage::Step(_))) && !crate::sharding::router::on() {
-        stage::rights(&stages, &at, &mut read);
+        parse::rights(&stages, &at, &mut read);
     }
     for (db, c, _) in read.iter().filter(|r| r.2 == "find" && Some(&r.1[..]) != from) {
         let ns = format!("{db}.{c}");
@@ -2083,7 +2082,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     if srv.auth {
         may_run(cx, &stages, &at)?;
     }
-    if let Some(agg::Stage::Source(n, _)) = stages.first()
+    if let Some(Stage::Source(n, _)) = stages.first()
         && n == "$changeStream"
         && let Some(n) = from.filter(|n| n.starts_with("system."))
     {
@@ -2101,7 +2100,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         made = Some(seen::list_plans(cx, c)?);
         stages[0] = Stage::Source("$planCacheStats".into(), empty_element());
     }
-    if let Some(agg::Stage::Source(n, e)) = stages.first()
+    if let Some(Stage::Source(n, e)) = stages.first()
         && n == "$changeStream"
     {
         if coll.as_deref().is_some_and(Coll::is_view) {
@@ -2124,7 +2123,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     shard::reads(cx.db, &p)?;
     let ours = shard::narrow(M::True);
     if made.is_none() && !matches!(ours, M::True) && !stages.first().is_some_and(Stage::source) {
-        stages.insert(0, agg::Stage::Match(ours));
+        stages.insert(0, Stage::Match(ours));
     }
     let mut env = Env::new(srv, &mut cx.run, cx.db);
     let a = Agg::open(&mut env, from, stages, hint(body)?, &mut |_, _| Ok(made.take().unwrap_or_default())).map_err(|e| e.sorting("aggregate", &ns))?;
@@ -2154,12 +2153,12 @@ fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         _ if !cx.arg.is_num() => return err(INVALID_NAMESPACE, format!("Collection name has invalid type {}", type_name(cx.arg.t))),
         _ => return bad("Invalid command format: the 'aggregate' field must specify a collection name or 1"),
     }
-    stage::listed(&get(cx.body, b"pipeline").unwrap_or(El::MISSING))?;
+    parse::listed(&get(cx.body, b"pipeline").unwrap_or(El::MISSING))?;
     let Some(c) = get(cx.body, b"cursor") else { return err(PARSE, "The 'cursor' option is required, except for aggregate with the explain argument") };
     if c.t != DOC {
         return err(TYPE, "cursor field must be missing or an object");
     }
-    stage::fields("cursor", c.v, &[("batchSize", "nint, double, decimal, long")])?;
+    crate::language::args::fields("cursor", c.v, &[("batchSize", "nint, double, decimal, long")])?;
     exact_out(cx.body)?;
     let batch = opt_int(c.v, "batchSize", 101);
     if batch < 0 {
@@ -2180,7 +2179,7 @@ pub fn list(d: &[u8]) -> Docs<'_> {
 fn through(cx: &mut Cx, m: M, f: &mut dyn FnMut(&[u8]) -> Res<bool>) -> Res<()> {
     cx.run.heavy()?;
     let mut env = Env::new(cx.srv, &mut cx.run, cx.db);
-    let mut a = Agg::open(&mut env, cx.arg.as_str(), vec![agg::Stage::Match(m)], hint(cx.body)?, &mut |_, _| Ok(vec![]))?;
+    let mut a = Agg::open(&mut env, cx.arg.as_str(), vec![Stage::Match(m)], hint(cx.body)?, &mut |_, _| Ok(vec![]))?;
     while let Some(d) = a.next(&mut env, 100)? {
         if !f(d)? {
             break;

@@ -1,5 +1,5 @@
 //! $merge: puts the documents into a collection, each joined with the one there that has the same values in some fields.
-use crate::pipeline::agg::{self, Env, Need, Sink, Stage, Step, fits};
+use crate::pipeline::{docs::{self, fits}, env::Env, parse::{At, named}, stage::{self, Need, Sink, Stage, Step}, stages::out::check_target, update};
 use crate::types::bson::*;
 use crate::commands::cmd::ready;
 use crate::types::collation::{self, Rule};
@@ -8,9 +8,8 @@ use crate::language::expr::{self, Ex};
 use crate::storage::index::Index;
 use crate::storage::log::Log;
 use crate::storage::options::Options;
-use crate::pipeline::out::check_target;
 use crate::language::query::{M, Path};
-use crate::pipeline::stage::{At, choice, fields, named, path, variables};
+use crate::language::args::{choice, fields, path, variables};
 use crate::storage::oplog;
 use crate::storage::store::{Coll, Data, valid_db};
 use crate::language::update::Update;
@@ -95,8 +94,8 @@ impl Merge {
         }
         if let (Matched::Pipe(raw), None) = (&self.r.matched, &self.pipe) {
             let names = ["new"].into_iter().chain(self.r.lets.iter().map(|l| &l.0[..])).chain(self.r.vars.iter().map(|v| &v.0[..]));
-            let mut p = expr::giving(names, || agg::parse_update(&El { t: ARRAY, key: b"", v: raw }))?;
-            agg::bind(&mut p, &self.r.vars);
+            let mut p = expr::giving(names, || update::parse_update(&El { t: ARRAY, key: b"", v: raw }))?;
+            stage::bind(&mut p, &self.r.vars);
             self.pipe = Some(p);
         }
         if crate::sharding::afar::on() {
@@ -104,7 +103,7 @@ impl Merge {
         }
         env.run.free(&self.r.ns())?;
         let (mut first, mut alone) = (None, false);
-        let mut docs = agg::docs(&self.batch).peekable();
+        let mut docs = docs::docs(&self.batch).peekable();
         let mut again = None; // a transaction was in its way
         while again.is_some() || docs.peek().is_some() {
             self.r.any_fit(env, &self.batch)?;
@@ -160,7 +159,7 @@ impl Merge {
         if !r.rules.is_empty() && !r.rules.iter().any(|x| collation::same(*x, rule)) {
             return if r.named { err(51183, "Cannot find index to verify that join fields will be unique") } else { err(11749300, "$merge aggregation pipeline collation does not match destination collection collation") };
         }
-        let mut docs = agg::docs(&self.batch).peekable();
+        let mut docs = docs::docs(&self.batch).peekable();
         let (mut first, mut alone) = (None, false);
         let up = r.missed == Missed::Insert;
         while docs.peek().is_some() {
@@ -263,7 +262,7 @@ impl Rules {
         crate::types::bson::doc(|o| {
             let q = o.begin_el(DOC, b"q");
             for p in &self.on {
-                let e = agg::under(d, &p.segs).unwrap_or(El::MISSING);
+                let e = docs::under(d, &p.segs).unwrap_or(El::MISSING);
                 let x = o.begin_el(DOC, p.s.as_bytes());
                 o.raw(if matches!(e.t, MISSING | UNDEF) { NULL } else { e.t }, b"$eq", e.v);
                 o.end(x);
@@ -379,7 +378,7 @@ impl Rules {
             return Ok(());
         }
         let (mut first, mut buf) = (Ok(()), vec![]);
-        for doc in agg::docs(batch).step_by(if self.lets.is_empty() { 1 } else { 2 }) {
+        for doc in docs::docs(batch).step_by(if self.lets.is_empty() { 1 } else { 2 }) {
             buf.clear();
             match ready(doc, true, &mut buf) {
                 Ok(_) => return Ok(()),
@@ -486,7 +485,7 @@ impl Rules {
                 let mut p = p.unwrap_or_default().to_vec();
                 let mut all = vec![("new".to_string(), V::new(DOC, doc))];
                 all.extend(self.lets.iter().map(|(n, _)| (n.clone(), vars.and_then(|d| get(d, n.as_bytes())).map_or(V::new(MISSING, b""), |e| V::new(e.t, e.v)))));
-                agg::bind(&mut p, &all);
+                stage::bind(&mut p, &all);
                 Update::Pipe(p)
             }
         };
@@ -551,7 +550,7 @@ fn when_matched(e: &El) -> Res<Matched> {
             "keepExisting" => Matched::Keep,
             _ => Matched::Fail,
         }),
-        ARRAY => match agg::parse_update(e) {
+        ARRAY => match update::parse_update(e) {
             Err(x) if matches!(x.code, 40323 | 40324) || x.msg.starts_with("Each element of the 'pipeline'") => Err(x), // no pipeline at all
             _ => Ok(Matched::Pipe(e.v.to_vec())),
         },

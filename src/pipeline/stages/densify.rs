@@ -1,13 +1,12 @@
 //! $densify: adds the documents that are missing in a regular series of numbers or times. And $fill, which gives values to
 //! fields that have none; it is made of other stages.
-use crate::pipeline::agg::{Env, Sink, Stage, Step, made, set_path, under};
+use crate::pipeline::{docs::{made, under}, env::Env, optimize::meet, parse::{At, written}, stage::{Sink, Stage, Step}};
 use crate::types::bson::*;
 use crate::types::date::{self, Unit};
 use crate::base::err::*;
 use crate::language::expr;
-use crate::pipeline::optimize::meet;
 use crate::language::query::Path;
-use crate::pipeline::stage::{At, computed, fields, path, sort_spec, texts, written};
+use crate::language::args::{computed, fields, path, sort_spec, texts};
 use crate::base::work::Mem;
 use crate::types::zone::Zone;
 use std::collections::HashMap;
