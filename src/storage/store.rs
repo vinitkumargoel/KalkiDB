@@ -155,13 +155,18 @@ impl Db {
     pub fn catalog(&self) -> Res<Reading<'_, Catalog>> {
         or_move(u32::MAX, |t| self.cat.read(t))
     }
+    /// All collections and views, for whoever looks into them: none may be locked by a thread that has the catalog locked. Waits as
+    /// long as it takes.
+    pub fn colls(&self) -> Vec<Arc<Coll>> {
+        self.cat.read(None).unwrap().colls.values().cloned().collect()
+    }
     /// Waits until nothing changes the data or the files any more, once the gate is shut.
     pub fn still(&self, look: &mut dyn FnMut() -> Res<()>) -> Res<()> {
         let step = Some(Duration::from_millis(100));
         while self.cat.write(step).is_none() {
             look()?;
         }
-        let all: Vec<Arc<Coll>> = self.cat.read(None).unwrap().colls.values().cloned().collect();
+        let all = self.colls();
         for c in all {
             while c.data.write(step).is_none() {
                 look()?;
@@ -219,8 +224,7 @@ impl Db {
     }
     /// Gives back the memory of a database that is being closed. Threads that used it may remember its collections for long.
     pub fn clear(&self) {
-        let all: Vec<Arc<Coll>> = self.catalog().iter().flat_map(|c| c.colls.values()).cloned().collect();
-        for c in all {
+        for c in self.colls() {
             *c.write() = Data::default();
         }
     }

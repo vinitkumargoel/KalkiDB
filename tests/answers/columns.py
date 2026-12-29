@@ -2,9 +2,10 @@
 """Columns (docs/columns.md) must not change any answer. Two servers get the same writes, one of them without columns, and must give
 the same to the byte for random filters, counts, sorts, $group and distinct, with indexes and without, while the types of the values
 change. Then documents are read beside writers.
-usage: columns.py <server binary> <two free ports> [seconds] [seed]
+usage: columns.py <server binary> <two free ports> [seconds] [seed]      env FILES=1: larger documents fill segments, whose fields
+get files of their own, and the first server is stopped or killed now and then and finds these files whole, damaged or gone
 Build the server with --features tiny-segments: small collections get columns then, and all limits are low."""
-import datetime, os, random, sys, threading, time
+import datetime, glob, os, random, shutil, signal, sys, threading, time
 import pymongo
 from bson import Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex, decode
 from bson.raw_bson import RawBSONDocument
@@ -14,8 +15,8 @@ from common.servers import Server
 
 exe, port = sys.argv[1], int(sys.argv[2]); seconds = float(sys.argv[3]) if len(sys.argv) > 3 else 30
 seed = int(sys.argv[4]) if len(sys.argv) > 4 else random.randrange(1 << 30)
-R = random.Random(seed)
-servers = [Server(exe, *more, port=port + i) for i, more in enumerate([[], ["--columnMemory", "0"]])]
+R = random.Random(seed); files = "FILES" in os.environ; from_files = harmed = 0
+servers = [Server(exe, *os.environ.get("ARGS", "").split(), *more, port=port + i) for i, more in enumerate([[], ["--columnMemory", "0"]])]
 client = lambda i: servers[i].client(document_class=RawBSONDocument)
 
 DAY = datetime.datetime(2024, 1, 1)
@@ -82,7 +83,7 @@ def ask(c, q):
     try:
         if kind == "find": f, s, l, k = a; return [bytes(d.raw) for d in c.t.c.find(f, sort=s, limit=l, skip=k, batch_size=R.choice([0, 7]) if not l else 0)]
         if kind == "count": return c.t.c.count_documents(a[0], **a[1])
-        if kind == "distinct": return repr(decode(c.t.command("distinct", "c", key=a[0], query=a[1], codec_options=c.codec_options).raw)["values"])
+        if kind == "distinct": return repr(decode(c.t.command("distinct", "c", key=a[0], query=a[1], **(a[2] if len(a) > 2 else {}), codec_options=c.codec_options).raw)["values"])
         return [bytes(d.raw) for d in c.t.c.aggregate(a[0], **a[1])]
     except OperationFailure as e: return (e.code, e.details["errmsg"])
 def index(c, k):
@@ -121,18 +122,39 @@ def write(cs, kinds, n, ids):
         try: said.append(c.t.c.bulk_write(ops, ordered=True).bulk_api_result)
         except BulkWriteError as e: said.append(e.details["writeErrors"][0]["errmsg"])
     assert said[0] == said[1], said
+def again(cs):
+    """Stops or kills the first server, harms some of the files with fields, and starts it again."""
+    global from_files, harmed
+    from_files += cs[0].admin.command("serverStatus")["kalkidb"]["columnRowsFromFiles"]
+    cs[0].close(); servers[0].signal(R.choice([signal.SIGTERM, signal.SIGKILL]))
+    for f in glob.glob(f"{servers[0].dir}/*.fld"):
+        r, size = R.random(), os.path.getsize(f)
+        if r < 0.1:
+            with open(f, "r+b") as o:
+                o.seek(R.randrange(size)); b = o.read(1); o.seek(-1, 1); o.write(bytes([b[0] ^ 1 << R.randrange(8)]))
+        elif r < 0.13: os.truncate(f, R.randrange(size))
+        elif r < 0.16: os.remove(f)
+        elif r < 0.19: shutil.copy(R.choice(glob.glob(f"{servers[0].dir}/*.fld")), f + "x"); os.replace(f + "x", f)
+        harmed += r < 0.19
+    assert servers[0].start(), servers[0].last_words(); cs[0] = client(0); cs[0].admin.command("ping")
 try:
     cs = [client(0), client(1)]; [c.admin.command("ping") for c in cs]; end = time.time() + seconds; done = failed = beside = 0
     while time.time() < end:
-        n = R.choice([20, 150, 600, 2500]); kinds = fresh(); ids = list(range(n)); docs = [doc(i, kinds) for i in ids]; ixs = R.choice([[], [], ["a"], ["a", "b"], ["o.x"], ["a,b,c,d"], ["b,a", "c"]])
+        n = R.choice([20, 150, 600, 2500]); kinds = fresh(); ids = list(range(n)); docs = [doc(i, kinds) for i in ids]; pad = {"pad": "x" * R.choice([1000, 4000])} if files and n > 100 else {}; docs = [{**d, **pad} for d in docs]; ixs = R.choice([[], [], ["a"], ["a", "b"], ["o.x"], ["a,b,c,d"], ["b,a", "c"]])
         for c in cs: c.t.c.drop(); c.t.c.insert_many(docs); made = [index(c, k) for k in ixs]
         ixs = [k for k, m in zip(ixs, made) if m]
         for _ in range(80):
             if R.random() < 0.3: write(cs, kinds, n, ids)
+            if files and R.random() < 0.05: again(cs)
             if R.random() < 0.02: n0 = R.choice(NAMES); kinds[n0] = (R.choice(KINDS), 0.1)
             q = by_index(R.choice(ixs)) if ixs and R.random() < 0.1 else query(kinds); s = R.getstate(); a = ask(cs[0], q); R.setstate(s); b = ask(cs[1], q); done += 1; failed += isinstance(a, tuple)
             # groups that go to disk come in another order
             if q[0] == "aggregate" and type(a) == type(b) == list and len(a) > 100: a.sort(); b.sort()
+            # which index will do also depends on long values it once had, and a restart forgets these. An index has null for a missing
+            # field and undefined for an empty array, so after restarts both have to read the documents
+            if files and ixs and a != b and q[0] in ("aggregate", "distinct"):
+                hint = {"hint": {"$natural": 1}}; R.setstate(s); plain = (*q[:2], hint) if q[0] == "aggregate" else (*q, hint); a, b = ask(cs[0], plain), ask(cs[1], plain); beside += 1
+                if type(a) == type(b) == list and len(a) > 100: a.sort(); b.sort()
             # sums follow the columns instead of an index that finds much of a collection, so they come as without the index
             # (with the same groups all the same, apart from the last digit of a sum, and which of two equal values stands for both)
             if a != b and ixs and q[0] == "aggregate":
@@ -143,8 +165,9 @@ try:
             if a != b:
                 show = lambda a: a if not isinstance(a, list) else [decode(x) for x in a]
                 raise AssertionError((q, n, ixs, *([len(a), len(b)] + [(x, y) for x, y in zip(show(a), show(b)) if repr(x) != repr(y)][:2] if type(a) == type(b) == list else (str(show(a))[:400], str(show(b))[:400]))))
+    if files: again(cs); assert from_files > done and harmed, (from_files, harmed)
     used = cs[0].admin.command("serverStatus")["kalkidb"]["columnReads"]; none = cs[1].admin.command("serverStatus")["kalkidb"]["columnReads"]
-    assert used > done / 4 and none == 0, (used, none, done)
+    assert (used > done / 4 or files) and none == 0, (used, none, done)
     # beside writers nothing is read twice, left out or seen half done
     c = cs[0]; c.t.c.drop(); c.t.c.insert_many([{"_id": i, "k": i % 7, "b": 100, "old": 1, "top": i, "f": i / 7} for i in range(4000)]); stop = threading.Event(); wrong = []
     def writer(s):

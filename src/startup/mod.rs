@@ -101,10 +101,8 @@ fn serve() {
     if o.part != Part::None {
         mesh::meet(&srv);
     }
-    let (colls, docs) = {
-        let c = srv.db.catalog().unwrap();
-        (c.colls.len(), c.colls.values().map(|c| c.read().ids.count).sum::<usize>())
-    };
+    let all = srv.db.colls();
+    let (colls, docs) = (all.len(), all.iter().map(|c| c.read().ids.count).sum::<usize>());
     make_root(&o, &srv);
     files_in_background(&o, &srv);
     let listeners = net::open(&o.bind, o.port).unwrap_or_else(|e| quit(e));

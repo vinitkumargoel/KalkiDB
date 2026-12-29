@@ -32,7 +32,9 @@ impl Log {
         let busy = crate::storage::gate::counter();
         let mut quiet = (self.written(), Instant::now());
         while !self.stop.load(Relaxed) && !fail::failed() && !self.gone() {
-            let Some((slot, seq, waiting)) = self.next_to_shrink(&done) else {
+            let next = self.next_to_shrink(&done);
+            self.packing.store(next.is_some(), Relaxed);
+            let Some((slot, seq, waiting)) = next else {
                 let n = self.written();
                 if n != quiet.0 {
                     quiet = (n, Instant::now());

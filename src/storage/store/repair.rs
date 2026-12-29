@@ -424,8 +424,7 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
     let n = colls.len();
     drop(colls);
     let db = Db::open(to.to_str().unwrap_or_default(), false, None)?;
-    let all: Vec<Arc<Coll>> = db.catalog()?.colls.values().cloned().collect();
-    let got: usize = all.iter().map(|c| c.read().ids.count).sum();
+    let got: usize = db.colls().iter().map(|c| c.read().ids.count).sum();
     if got != docs {
         return no(format!("the copy opens, but has {got} documents instead of {docs}"));
     }

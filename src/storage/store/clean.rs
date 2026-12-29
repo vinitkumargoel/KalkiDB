@@ -76,7 +76,7 @@ impl Db {
                 v.retain(|n| n.0 > floor);
                 !v.is_empty()
             });
-            let all: Vec<Arc<Coll>> = self.cat.read(None).unwrap().colls.values().cloned().collect();
+            let all = self.colls();
             let mut held = 0;
             for c in all {
                 if c.read().extra.is_some() {
@@ -132,7 +132,7 @@ impl Db {
             return Ok(());
         }
         let now = self.log.segs[self.log.active_slot()].seq.load(Relaxed);
-        let all: Vec<Arc<Coll>> = self.cat.read(None).unwrap().colls.values().cloned().collect();
+        let all = self.colls();
         let mut old: Vec<(u64, u64, usize, u32)> = vec![];
         for (n, c) in all.iter().enumerate() {
             let seq = |p: u64| self.log.info(p).seq.load(Relaxed);
@@ -236,7 +236,7 @@ impl Db {
         let markers: u64 = self.log.segs.iter().filter(|s| s.seq.load(Relaxed) != 0).map(|s| s.tomb.load(Relaxed) as u64).sum();
         let needed = if markers > MARKERS {
             // (without the catalog: whoever renames a collection has that locked and waits for the catalog)
-            let all: Vec<Arc<Coll>> = self.cat.read(None).unwrap().colls.values().cloned().collect();
+            let all = self.colls();
             all.iter().map(|c| c.read().ids.spare() as u64 * crate::storage::log::MARKER).sum()
         } else {
             u64::MAX

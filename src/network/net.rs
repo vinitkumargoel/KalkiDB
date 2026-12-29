@@ -1511,6 +1511,8 @@ pub fn serve(srv: Arc<Server>, listeners: Vec<TcpListener>, threads: usize, pars
             let _vital = Vital("columns");
             crate::storage::cols::Maker::run(&s.db, &s.expired)
         })?;
+        let s = srv.clone();
+        std::thread::Builder::new().name("fields".into()).stack_size(STACK).spawn(move || s.db.log.strip_loop())?;
         let (all, srv) = (all.clone(), srv.clone());
         std::thread::Builder::new().name("chores".into()).stack_size(STACK).spawn(move || {
             let _vital = Vital("chores");
