@@ -1,8 +1,9 @@
-//! Makes changes once more, up to a moment.
+//! The part of a restore that is the same wherever the changes come from: to make them once more, up to a moment, and to say what
+//! the first one left out does.
 use crate::backups::moment::{Before, time, wall, when};
 use crate::base::err::*;
 use crate::replication::replay::Applier;
-use crate::storage::log::{Log, NOTE, Rec, SEG, Stamp};
+use crate::storage::log::{NOTE, Rec, SEG, Stamp};
 use crate::storage::store::Db;
 use crate::types::bson::*;
 use crate::types::show::json;
@@ -11,14 +12,14 @@ use std::time::{Duration, Instant};
 
 /// Makes changes once more, up to a moment.
 pub(super) struct Replay<'a> {
-    pub(super) db: &'a Db,
-    pub(super) before: Option<Before>,
-    pub(super) to: Applier,
+    db: &'a Db,
+    before: Option<Before>,
+    to: Applier,
     /// Entries of the oplog that were made.
     pub(super) entries: u64,
-    pub(super) seen: u64,
-    pub(super) bytes: u64,
-    pub(super) told: Instant,
+    seen: u64,
+    bytes: u64,
+    told: Instant,
 }
 impl<'a> Replay<'a> {
     pub(super) fn new(db: &'a Db, before: Option<Before>) -> Replay<'a> {
@@ -51,20 +52,6 @@ impl<'a> Replay<'a> {
         Ok(())
     }
 }
-/// Was the record with this optime written at the same millisecond here? Servers that were set up at the same time may have the
-/// same optimes.
-pub fn same(log: &Log, s: &Stamp) -> bool {
-    let mut yes = true;
-    let mut at = log.seek(s.ts.saturating_sub(1));
-    log.walk(&mut at, &mut |_, r| {
-        let Some(x) = r.stamp() else { return true };
-        if x.ts == s.ts {
-            yes &= s.wall == 0 || x.wall == s.wall;
-        }
-        x.ts <= s.ts
-    });
-    yes
-}
 /// Says in a few words what a group of records does, so that one can see whether it is the mistake.
 pub(super) fn describe(db: &Db, group: &[Rec]) -> String {
     let what = |r: &Rec| {
@@ -90,7 +77,7 @@ pub(super) fn describe(db: &Db, group: &[Rec]) -> String {
     let more = if group.len() > 1 { format!(", and {} more in one step", group.len() - 1) } else { String::new() };
     format!("{}: {}{more}", when(&last.stamp().unwrap()), what(first))
 }
-pub(super) fn short(d: &[u8]) -> String {
+fn short(d: &[u8]) -> String {
     let s = json(&El { t: DOC, key: b"", v: d });
     if s.chars().count() > 200 { s.chars().take(200).chain("...".chars()).collect() } else { s }
 }

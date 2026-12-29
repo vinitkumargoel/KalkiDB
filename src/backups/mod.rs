@@ -1,4 +1,11 @@
-pub mod archive;
+//! Backups. There are two commands that make them, and both begin with the same copy of the database (`snapshot`):
+//!
+//! - `createBackup` leaves it in a directory (`backup`).
+//! - `--backupTo` keeps an archive elsewhere up to date (`keeper`): full backups (`full`), and the changes between them (`changes`),
+//!   written by one member of a replica set at a time (`writer`). `archive` says what is there, and `vault` how it is written.
+//!
+//! `kalkidb backup` looks at an archive (`tool`, `common`). `kalkidb restore` makes a data directory out of either (`restore`).
+mod archive;
 pub mod backup;
 mod changes;
 mod cluster;

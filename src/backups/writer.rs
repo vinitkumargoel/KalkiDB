@@ -1,35 +1,40 @@
 //! Which of several members saves the changes.
+use crate::backups::archive::writer_of;
 use crate::backups::changes::At;
 use crate::base::err::*;
 use crate::base::report::say;
 use crate::commands::cmd::Server;
 use crate::replication::member::put_stamp;
 use crate::types::bson::*;
-use std::io::{self};
+use std::io;
 use std::time::{Duration, Instant};
 
 /// Tests can't wait so long.
-pub(super) const QUICK: bool = cfg!(feature = "tiny-segments");
+const QUICK: bool = cfg!(feature = "tiny-segments");
 /// How often the writer says that it is there, and how long another member waits without a word from it before it takes over.
-pub(super) const SIGN: Duration = Duration::from_secs(if QUICK { 1 } else { 20 });
-pub(super) const SILENT: Duration = Duration::from_secs(if QUICK { 4 } else { 90 });
+const SIGN: Duration = Duration::from_secs(if QUICK { 1 } else { 20 });
+const SILENT: Duration = Duration::from_secs(if QUICK { 4 } else { 90 });
 /// Which of several members writes. All can be started with the same option.
 #[derive(Default)]
 pub(super) struct Writer {
     /// The other one that does, and what it last wrote, since when.
-    pub(super) host: String,
-    pub(super) seen: Vec<u8>,
-    pub(super) since: Option<Instant>,
-    pub(super) signed: Option<Instant>,
-    pub(super) me: bool,
+    host: String,
+    seen: Vec<u8>,
+    since: Option<Instant>,
+    signed: Option<Instant>,
+    me: bool,
 }
 impl Writer {
-    pub(super) fn mine(&mut self, srv: &Server, at: &At, primary: bool) -> Res<bool> {
+    /// The one that saves the changes, if it is not this member.
+    pub(super) fn other(&self) -> &str {
+        &self.host
+    }
+    /// Is it this member's turn? It takes over from one that has been silent for too long.
+    pub(super) fn is_me(&mut self, srv: &Server, at: &At, primary: bool) -> Res<bool> {
         if self.signed.is_some_and(|t| t.elapsed() < SIGN) {
             return Ok(self.me);
         }
-        let name = format!("lines/{}/writer", at.line);
-        let d = match at.archive.vault.get_doc(&name) {
+        let d = match at.archive.vault.get_doc(&writer_of(&at.line)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
             r => r?,
         };
@@ -50,20 +55,21 @@ impl Writer {
         }
         Ok(self.me)
     }
+    /// Says now and then that this member is there, and up to when everything is saved.
     pub(super) fn sign(&mut self, srv: &Server, at: &At, upto: i64) -> Res<()> {
         if self.signed.is_none_or(|t| t.elapsed() >= SIGN) || crate::base::stop::stopped() {
             self.write(srv, at, upto)?;
         }
         Ok(())
     }
-    pub(super) fn write(&mut self, srv: &Server, at: &At, upto: i64) -> Res<()> {
+    fn write(&mut self, srv: &Server, at: &At, upto: i64) -> Res<()> {
         let upto = if upto == 0 { at.archive.told(&at.line) } else { upto };
         let d = doc(|o| {
             o.str("host", &srv.host());
             o.date("upto", upto);
             put_stamp(o, "end", &at.done);
         });
-        at.archive.vault.put_doc(&format!("lines/{}/writer", at.line), &d)?;
+        at.archive.vault.put_doc(&writer_of(&at.line), &d)?;
         self.signed = Some(Instant::now());
         Ok(())
     }

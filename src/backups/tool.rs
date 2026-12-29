@@ -1,9 +1,11 @@
 //! `kalkidb backup`: what is in an archive, and whether all of it is still what was written.
-use crate::backups::archive::{Archive, Piece, object_of};
-use crate::backups::common::{Of, common, spans};
+use crate::backups::archive::{Archive, Line, Piece, object_of, spans};
+use crate::backups::common::{Place, common};
+use crate::backups::moment::{cluster_moment, second_of};
 use crate::backups::vault::Key;
+use crate::base::stop::quit;
 use crate::replication::member::order;
-use crate::replication::records::{self};
+use crate::replication::records;
 use crate::storage::log::Stamp;
 use crate::types::bson::*;
 use std::collections::HashMap;
@@ -11,7 +13,7 @@ use std::io::{self, Read};
 use std::sync::Arc;
 use std::time::Instant;
 
-pub(super) const HELP: &str = "kalkidb backup: looks at what a server saves with --backupTo
+const HELP: &str = "kalkidb backup: looks at what a server saves with --backupTo
 
   kalkidb backup list --from <place>     the full backups, and which moments can be brought back
   kalkidb backup verify --from <place>   reads everything to see that nothing is damaged or missing. Ends with 0 if all is
@@ -28,10 +30,10 @@ kalkidb restore --help says how to bring it back.";
 pub(super) fn time(ms: i64) -> String {
     crate::types::date_format::iso(ms / 1000 * 1000, "").map_or(String::new(), |s| format!("{} {} UTC", &s[..10], &s[11..19]))
 }
-pub(super) fn moment(s: &Stamp) -> String {
-    time((s.ts >> 32) as i64 * 1000)
+fn moment(s: &Stamp) -> String {
+    time(second_of(s))
 }
-pub(super) fn size(n: u64) -> String {
+fn size(n: u64) -> String {
     match n {
         0..10_000 => format!("{n} bytes"),
         0..10_000_000 => format!("{} KB", n / 1000),
@@ -48,32 +50,32 @@ pub fn command(mut args: impl Iterator<Item = String>) {
     let (mut from, mut keys, mut before) = (vec![], vec![], None);
     while let Some(a) = args.next() {
         let (k, v) = a.split_once('=').map_or((&a[..], None), |(k, v)| (k, Some(v.to_string())));
-        let mut val = || v.clone().or_else(|| args.next()).unwrap_or_else(|| crate::base::stop::quit(format!("backup: {k} needs a value")));
+        let mut val = || v.clone().or_else(|| args.next()).unwrap_or_else(|| quit(format!("backup: {k} needs a value")));
         match k {
             "--from" => from.push(val()),
-            "--before" if what == "common" => before = Some(crate::backups::moment::cluster_moment(&val()).unwrap_or_else(|e| crate::base::stop::quit(e))),
+            "--before" if what == "common" => before = Some(cluster_moment(&val()).unwrap_or_else(|e| quit(e))),
             "--backupKey" => {
                 let file = val();
-                keys.push((Key::read(&file).unwrap_or_else(|e| crate::base::stop::quit(e)), file));
+                keys.push((Key::read(&file).unwrap_or_else(|e| quit(e)), file));
             }
             "--help" | "-h" => return println!("{HELP}"),
-            _ => crate::base::stop::quit(format!("backup: unknown option {k}\n\n{HELP}")),
+            _ => quit(format!("backup: unknown option {k}\n\n{HELP}")),
         }
     }
     if from.is_empty() {
-        crate::base::stop::quit(format!("backup: --from is missing\n\n{HELP}"));
+        quit(format!("backup: --from is missing\n\n{HELP}"));
     }
     if what != "common" && (from.len() > 1 || keys.len() > 1) || keys.len() > 1 && keys.len() != from.len() {
-        crate::base::stop::quit(format!("backup: {}", if what == "common" { "give one --backupKey for all, or one for each --from in the same order" } else { "give one place at a time" }));
+        quit(format!("backup: {}", if what == "common" { "give one --backupKey for all, or one for each --from in the same order" } else { "give one place at a time" }));
     }
     let open = |i: usize| match Archive::open(&from[i], keys.get(i).or(keys.first()).map(|k| k.0.clone())) {
         Ok(Some(a)) => Arc::new(a),
-        Ok(None) => crate::base::stop::quit(format!("{} holds no backup", from[i])),
-        Err(e) => crate::base::stop::quit(e),
+        Ok(None) => quit(format!("{} holds no backup", from[i])),
+        Err(e) => quit(e),
     };
     if what == "common" {
-        let all = (0..from.len()).map(|i| Of { at: from[i].clone(), key: keys.get(i).or(keys.first()).map(|k| k.1.clone()), archive: open(i) }).collect();
-        return common(all, before).unwrap_or_else(|e| crate::base::stop::quit(e));
+        let all = (0..from.len()).map(|i| Place { at: from[i].clone(), key: keys.get(i).or(keys.first()).map(|k| k.1.clone()), archive: open(i) }).collect();
+        return common(all, before).unwrap_or_else(|e| quit(e));
     }
     let (a, from) = (open(0), &from[0]);
     let r = match &what[..] {
@@ -83,11 +85,11 @@ pub fn command(mut args: impl Iterator<Item = String>) {
                 std::process::exit(2)
             }
         }),
-        _ => crate::base::stop::quit(format!("backup: {what} is none of list, verify and common\n\n{HELP}")),
+        _ => quit(format!("backup: {what} is none of list, verify and common\n\n{HELP}")),
     };
-    r.unwrap_or_else(|e| crate::base::stop::quit(format!("{from}: {e}")));
+    r.unwrap_or_else(|e| quit(format!("{from}: {e}")));
 }
-pub(super) fn list(a: &Archive) -> io::Result<()> {
+fn list(a: &Archive) -> io::Result<()> {
     let lines = a.lines()?;
     if lines.is_empty() {
         println!("Nothing has been saved yet.");
@@ -98,10 +100,10 @@ pub(super) fn list(a: &Archive) -> io::Result<()> {
         let name = if l.name.is_empty() { "a server without a replica set".into() } else { format!("replica set {}", l.name) };
         println!("{}Line {}, {name}, since {}{}", if i > 0 { "\n" } else { "" }, l.id, time(l.began), if lines.len() > 1 && i + 1 == lines.len() { " (the newest)" } else { "" });
         println!("  Any moment can be brought back:");
-        for (n, (from, to)) in spans.iter().enumerate() {
+        for (n, s) in spans.iter().enumerate() {
             // nothing has changed since the last change that was saved
-            let to = if n + 1 == spans.len() && parts.last().is_none_or(|p| p.to.ts <= to.ts) { time(told.max((to.ts >> 32) as i64 * 1000)) } else { moment(to) };
-            println!("    from {} to {to}", moment(from));
+            let to = if n + 1 == spans.len() && parts.last().is_none_or(|p| p.to.ts <= s.to.ts) { time(told.max(second_of(&s.to))) } else { moment(&s.to) };
+            println!("    from {} to {to}", moment(&s.from));
         }
         if spans.is_empty() {
             println!("    none{}", if fulls.is_empty() { ": there is no full backup yet" } else { ", only the full backups: the server runs without --replSet" });
@@ -117,78 +119,97 @@ pub(super) fn list(a: &Archive) -> io::Result<()> {
     println!("\nData files in all: {} in {} files. Those that several full backups share are there once.", size(files.iter().map(|f| f.bytes).sum()), files.len());
     Ok(())
 }
+/// Reads everything there is, and says what is not as it was written.
+struct Check<'a> {
+    archive: &'a Arc<Archive>,
+    /// How much is wrong.
+    bad: usize,
+    bytes: u64,
+    fulls: usize,
+    parts: usize,
+    /// Each file once, by its name, and the full backups that need it.
+    needed: HashMap<String, (Piece, Vec<String>)>,
+}
 /// Returns how much is wrong.
-pub(super) fn verify(a: &Arc<Archive>) -> io::Result<usize> {
-    let (start, mut bad, mut bytes) = (Instant::now(), 0, 0);
-    let mut say = |m: String| {
-        bad += 1;
-        println!("DAMAGED: {m}");
-    };
-    // each file once, and which backups need it
-    let mut needed: HashMap<String, (Piece, Vec<String>)> = HashMap::new();
-    let (mut nfulls, mut nparts) = (0, 0);
+fn verify(a: &Arc<Archive>) -> io::Result<usize> {
+    let start = Instant::now();
+    let mut c = Check { archive: a, bad: 0, bytes: 0, fulls: 0, parts: 0, needed: HashMap::new() };
     for l in a.lines()? {
+        c.line(&l)?;
+    }
+    c.files()?;
+    println!(
+        "Read {} of data in {:.1} s: {} full backups in {} files, and {} files with changes. {}",
+        size(c.bytes),
+        start.elapsed().as_secs_f64(),
+        c.fulls,
+        c.needed.len(),
+        c.parts,
+        if c.bad == 0 { "All is as it was written.".into() } else { format!("{} of them are damaged.", c.bad) }
+    );
+    Ok(c.bad)
+}
+impl Check<'_> {
+    /// Notes what is wrong, if it is about one object, so that the others can still be looked at.
+    fn note<T>(&mut self, what: impl FnOnce() -> String, r: io::Result<T>) -> io::Result<Option<T>> {
+        match r {
+            Ok(x) => Ok(Some(x)),
+            Err(e) if matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::NotFound) => {
+                self.wrong(format!("{}: {e}", what()));
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    fn wrong(&mut self, m: String) {
+        self.bad += 1;
+        println!("DAMAGED: {m}");
+    }
+    /// The changes of a line, and the lists of its full backups.
+    fn line(&mut self, l: &Line) -> io::Result<()> {
+        let a = self.archive;
         let (fulls, parts) = (a.fulls(&l.id)?, a.parts(&l.id)?);
         for f in &fulls {
-            nfulls += 1;
-            match a.pieces(&f.name) {
-                Ok(p) => p.into_iter().for_each(|p| needed.entry(p.name.clone()).or_insert((p, vec![])).1.push(time(f.wall))),
-                Err(e) if passes(&e) => say(format!("the full backup of {}: {e}", time(f.wall))),
-                Err(e) => return Err(e),
+            self.fulls += 1;
+            let pieces = self.note(|| format!("the full backup of {}", time(f.wall)), a.pieces(&f.name))?;
+            for p in pieces.unwrap_or_default() {
+                self.needed.entry(p.name.clone()).or_insert((p, vec![])).1.push(time(f.wall));
             }
         }
-        let mut ahead = a.ahead(parts.iter().map(|p| p.name.clone()).collect());
-        for p in &parts {
-            nparts += 1;
-            match ahead.next().unwrap() {
-                Ok(b) => {
-                    bytes += b.len() as u64;
-                    let good = records::get_recs(&b).is_ok_and(|r| r.last().and_then(|r| r.stamp()).is_some_and(|s| order(&s) == order(&p.to)));
-                    if !good {
-                        say(format!("the changes from {} to {}: they are not what the name says", moment(&p.from), moment(&p.to)));
-                    }
-                }
-                Err(e) if passes(&e) => say(format!("the changes from {} to {}: {e}", moment(&p.from), moment(&p.to))),
-                Err(e) => return Err(e),
+        for (p, b) in parts.iter().zip(a.ahead(parts.iter().map(|p| p.name.clone()).collect())) {
+            self.parts += 1;
+            let what = || format!("the changes from {} to {}", moment(&p.from), moment(&p.to));
+            let Some(b) = self.note(what, b)? else { continue };
+            self.bytes += b.len() as u64;
+            let good = records::get_recs(&b).is_ok_and(|r| r.last().and_then(|r| r.stamp()).is_some_and(|s| order(&s) == order(&p.to)));
+            if !good {
+                self.wrong(format!("{}: they are not what the name says", what()));
             }
         }
         for w in spans(&fulls, &parts).windows(2) {
-            println!("Note: no moment between {} and {} can be brought back: those changes were never saved", moment(&w[0].1), moment(&w[1].0));
+            println!("Note: no moment between {} and {} can be brought back: those changes were never saved", moment(&w[0].to), moment(&w[1].from));
         }
+        Ok(())
     }
-    let n = needed.len();
-    for (name, (p, of)) in needed {
-        let mut o = Counted {
-            from: match a.vault.get(&object_of(&name)) {
-                Err(e) if passes(&e) => {
-                    say(format!("{}, which the full backups of {} need: {e}", p.file, of.join(", ")));
-                    continue;
-                }
-                r => r?,
-            },
-            n: 0,
-        };
-        match a.vault.name_of(&mut o) {
-            Ok(x) if x == name && o.n == p.bytes => {}
-            Ok(_) => say(format!("{}, which the full backups of {} need, is not what was saved", p.file, of.join(", "))),
-            Err(e) if passes(&e) => say(format!("{}, which the full backups of {} need: {e}", p.file, of.join(", "))),
-            Err(e) => return Err(e),
+    /// The files that the full backups need.
+    fn files(&mut self) -> io::Result<()> {
+        let a = self.archive;
+        let needed = std::mem::take(&mut self.needed);
+        for (name, (p, of)) in &needed {
+            let what = || format!("{}, which the full backups of {} need", p.file, of.join(", "));
+            let Some(from) = self.note(what, a.vault.get(&object_of(name)))? else { continue };
+            let mut from = Counted { from, n: 0 };
+            let is = a.vault.name_of(&mut from);
+            self.bytes += from.n;
+            if self.note(what, is)?.is_some_and(|x| x != *name || from.n != p.bytes) {
+                self.wrong(format!("{}, is not what was saved", what()));
+            }
         }
-        bytes += o.n;
+        self.needed = needed;
+        Ok(())
     }
-    println!(
-        "Read {} of data in {:.1} s: {nfulls} full backups in {n} files, and {nparts} files with changes. {}",
-        size(bytes),
-        start.elapsed().as_secs_f64(),
-        if bad == 0 { "All is as it was written.".into() } else { format!("{bad} of them are damaged.") }
-    );
-    Ok(bad)
 }
-/// Is it about this one object, so that the others can still be looked at?
-pub(super) fn passes(e: &io::Error) -> bool {
-    matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::NotFound)
-}
-pub(super) struct Counted<R> {
+struct Counted<R> {
     from: R,
     n: u64,
 }

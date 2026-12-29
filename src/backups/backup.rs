@@ -1,17 +1,11 @@
-//! createBackup: a copy of the whole database in a new directory, while reads and writes go on.
-//!
-//! The log is only ever added to, and any beginning of it is a state the database was in. So a backup needs hard links to the
-//! full segments, a copy of the newest one and the catalog of that moment. It is what a power cut at that moment would have
-//! left, and opens like any other data directory. Links take no space until the server cleans a segment that a backup has.
-//! The saved indexes come along, so that the first start on the backup need not build them. See indexes().
+//! createBackup: a copy of the whole database in a new directory, while reads and writes go on (snapshot.rs). On a server with
+//! --backupTo it can also have a full backup made there.
+use crate::backups::snapshot::{self, CANNOT};
 use crate::base::err::*;
 use crate::commands::cmd::Cx;
 use crate::types::bson::*;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-
-/// MongoDB's code for a backup that cannot be made.
-pub(super) const CANNOT: i32 = 268;
 
 pub fn create(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let to = match get(cx.body, b"backupDir") {
@@ -24,7 +18,7 @@ pub fn create(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         Some(e) if e.t != STR => return err(TYPE, format!("BSON field 'createBackup.backupDir' is the wrong type '{}', expected type 'string'", type_name(e.t))),
         Some(e) => target(&cx.srv.db.dir, Path::new(e.as_str().unwrap_or("")))?,
     };
-    let (bytes, copied) = cx.srv.db.backup(&to)?;
+    let snapshot::Size { bytes, copied } = snapshot::take(&cx.srv.db, &to)?;
     crate::base::report::say('I', "COMMAND", &format!("backup: {bytes} bytes in {}, {copied} of them copied", to.display()));
     o.str("backupDir", &to.to_string_lossy());
     o.i64("bytes", bytes as i64);
@@ -32,7 +26,7 @@ pub fn create(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 /// The directory to make, once it is clear that nothing is in its place.
-pub(super) fn target(data: &Path, to: &Path) -> Res<PathBuf> {
+fn target(data: &Path, to: &Path) -> Res<PathBuf> {
     let (Some(parent), Some(name), true) = (to.parent(), to.file_name(), to.is_absolute()) else {
         return bad("backupDir must be an absolute path to a new directory");
     };

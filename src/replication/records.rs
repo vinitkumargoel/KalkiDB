@@ -78,6 +78,20 @@ pub fn place(log: &Log, after: &Stamp) -> Place {
         None => Place::Differs,
     }
 }
+/// Was the record with this optime written at the same millisecond here? Servers that were set up at the same time may have the
+/// same optimes.
+pub fn same_time(log: &Log, s: &Stamp) -> bool {
+    let mut yes = true;
+    let mut at = log.seek(s.ts.saturating_sub(1));
+    log.walk(&mut at, &mut |_, r| {
+        let Some(x) = r.stamp() else { return true };
+        if x.ts == s.ts {
+            yes &= s.wall == 0 || x.wall == s.wall;
+        }
+        x.ts <= s.ts
+    });
+    yes
+}
 /// Records on their way in, of which the last group may still lack its end.
 #[derive(Default)]
 pub(super) struct Arrived {

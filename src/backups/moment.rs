@@ -1,8 +1,8 @@
-//! The moment that a restore goes back to.
+//! The moment that a restore goes back to, and how moments are shown.
 use crate::storage::log::Stamp;
 
 /// The moment that means the same on all servers of a cluster: an optime.
-pub fn cluster_moment(s: &str) -> Result<u64, String> {
+pub(super) fn cluster_moment(s: &str) -> Result<u64, String> {
     Before::parse(s).map(|b| match b {
         Before::Optime(t) => t,
         Before::Time(ms) => ((ms / 1000) as u64) << 32,
@@ -51,9 +51,13 @@ impl std::fmt::Display for Before {
 pub(super) fn time(ms: i64) -> String {
     crate::types::date_format::iso(ms, "Z").unwrap_or_default()
 }
+/// To the second, which is all that an optime says.
+pub(super) fn second_of(s: &Stamp) -> i64 {
+    (s.ts >> 32) as i64 * 1000
+}
 /// When something was written. Of a record that has been cleaned away only the optime is known.
 pub(super) fn wall(s: &Stamp) -> i64 {
-    if s.wall != 0 { s.wall } else { (s.ts >> 32) as i64 * 1000 }
+    if s.wall != 0 { s.wall } else { second_of(s) }
 }
 pub(super) fn when(s: &Stamp) -> String {
     format!("{} (ts {}:{})", time(wall(s)), s.ts >> 32, s.ts as u32)
@@ -64,7 +68,7 @@ mod tests {
     use super::*;
 
     #[test]
-    pub(super) fn moments() {
+    fn moments() {
         let ok = |s: &str, b: Before| assert_eq!(Before::parse(s), Ok(b), "{s}");
         ok("1798293900:3", Before::Optime(1798293900 << 32 | 3));
         ok("1970-01-01T00:00:01Z", Before::Time(1000));

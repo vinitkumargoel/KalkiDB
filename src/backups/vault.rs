@@ -13,14 +13,14 @@ pub use seal::Key;
 use seal::{Opened, Sealed, damaged, name_of};
 
 /// One object, as a list shows it.
-pub struct Item {
-    pub name: String,
-    pub bytes: u64,
+pub(super) struct Item {
+    pub(super) name: String,
+    pub(super) bytes: u64,
     /// When it was written, in milliseconds, by the clock of the place.
-    pub at: i64,
+    pub(super) at: i64,
 }
 /// A place that keeps objects. Their names have slashes in them, like paths.
-pub trait Place: Send + Sync {
+pub(super) trait Place: Send + Sync {
     /// Writes an object. It appears as a whole or not at all, and takes the place of one with the same name.
     fn put(&self, name: &str, from: &mut dyn Read) -> io::Result<()>;
     fn get(&self, name: &str) -> io::Result<Box<dyn Read>>;
@@ -32,7 +32,7 @@ pub trait Place: Send + Sync {
     fn delete(&self, name: &str) -> io::Result<()>;
 }
 /// The place that an option names.
-pub fn open(at: &str) -> io::Result<Box<dyn Place>> {
+pub(super) fn open(at: &str) -> io::Result<Box<dyn Place>> {
     if let Some(b) = at.strip_prefix("s3://") {
         return Ok(Box::new(s3::Bucket::open(b).map_err(io::Error::other)?));
     }
@@ -53,21 +53,21 @@ pub fn open(at: &str) -> io::Result<Box<dyn Place>> {
 }
 
 /// A place and the key for what is in it.
-pub struct Vault {
-    pub place: Box<dyn Place>,
-    pub key: Option<Key>,
+pub(super) struct Vault {
+    pub(super) place: Box<dyn Place>,
+    pub(super) key: Option<Key>,
 }
 impl Vault {
-    pub fn put(&self, name: &str, from: &mut dyn Read) -> io::Result<()> {
+    pub(super) fn put(&self, name: &str, from: &mut dyn Read) -> io::Result<()> {
         self.place.put(name, &mut Sealed::new(self.key.as_ref(), name, from)?)
     }
-    pub fn get(&self, name: &str) -> io::Result<Opened> {
+    pub(super) fn get(&self, name: &str) -> io::Result<Opened> {
         Opened::new(self.key.as_ref(), name, self.place.get(name)?)
     }
-    pub fn put_doc(&self, name: &str, d: &[u8]) -> io::Result<()> {
+    pub(super) fn put_doc(&self, name: &str, d: &[u8]) -> io::Result<()> {
         self.put(name, &mut &d[..])
     }
-    pub fn get_doc(&self, name: &str) -> io::Result<Vec<u8>> {
+    pub(super) fn get_doc(&self, name: &str) -> io::Result<Vec<u8>> {
         let mut v = vec![];
         self.get(name)?.read_to_end(&mut v)?;
         if crate::types::bson::validate(&v).is_err() {
@@ -75,11 +75,11 @@ impl Vault {
         }
         Ok(v)
     }
-    pub fn name_of(&self, from: &mut dyn Read) -> io::Result<String> {
+    pub(super) fn name_of(&self, from: &mut dyn Read) -> io::Result<String> {
         name_of(self.key.as_ref(), from)
     }
     /// Writes an object into a new file, which is on disk when this returns.
-    pub fn fetch(&self, name: &str, to: &Path) -> io::Result<u64> {
+    pub(super) fn fetch(&self, name: &str, to: &Path) -> io::Result<u64> {
         let mut f = File::options().write(true).create_new(true).mode(0o600).open(to)?;
         let n = io::copy(&mut self.get(name)?, &mut f)?;
         f.flush()?;
