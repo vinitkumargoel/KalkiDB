@@ -1,5 +1,14 @@
 //! Collections that get a shard key, or a longer one, and what a key has to go with.
-use super::*;
+use crate::base::err::*;
+use crate::commands::cmd::{Cx, Server};
+use crate::sharding::route::Key;
+use crate::sharding::shard::put_majority;
+use crate::sharding::{mesh, moving};
+use crate::storage::store::internal_db;
+use crate::types::bson::*;
+use crate::types::show::json;
+use super::shards::have_db;
+use super::{Boss, Edit, Hold, LONG, SHORT, alter, now_ts, of_uuid, set, with_id};
 
 // ---- collections ----
 

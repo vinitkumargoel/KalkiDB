@@ -1,6 +1,19 @@
 //! Commands about collections, indexes and what is known of them.
+use crate::base::err::*;
+use crate::commands::cmd::{self, Kind};
+use crate::commands::{guard, rights};
+use crate::language::query::M;
+use crate::sharding::route::{Route, Table};
+use crate::sharding::shard::put_majority;
+use crate::sharding::{cluster, mesh};
+use crate::types::bson::*;
 use crate::types::show;
-use super::*;
+use super::merge::open;
+use super::send::{R, copy, have_db, pass_on, repeat};
+use super::session::put_common;
+use super::{LONG, to_config};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 // ---- collections, indexes and what is known of them ----
 

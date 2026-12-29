@@ -1,5 +1,15 @@
 //! Splitting, merging and moving chunks.
-use super::*;
+use crate::base::err::*;
+use crate::base::work;
+use crate::commands::cmd::Cx;
+use crate::language::query;
+use crate::sharding::route::Table;
+use crate::sharding::{mesh, moving, shard};
+use crate::types::bson::*;
+use crate::types::show::json;
+use super::collections::{check_ns, put_chunk};
+use super::{Boss, Fetch, Hold, LONG, SHORT, now_ts, range, unset, with_id};
+use std::time::{Duration, Instant};
 
 // ---- chunks ----
 

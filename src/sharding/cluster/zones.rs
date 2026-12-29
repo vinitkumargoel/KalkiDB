@@ -1,5 +1,13 @@
 //! Zones, and the check that the config servers and the shards agree.
-use super::*;
+use crate::base::err::*;
+use crate::commands::cmd::Cx;
+use crate::sharding::route::{Key, Route};
+use crate::sharding::mesh;
+use crate::types::bson::*;
+use crate::types::show::json;
+use super::chunks::fits;
+use super::collections::{check_ns, filled, indexes, listed, serves};
+use super::{Boss, Hold, SHORT, alter, set, unset, with_id};
 
 // ---- zones and the balancer ----
 

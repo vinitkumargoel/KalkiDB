@@ -1,5 +1,19 @@
 //! An aggregation over several shards: what they do, and what is left to do here.
-use super::*;
+use crate::base::err::*;
+use crate::base::work;
+use crate::commands::cmd;
+use crate::commands::follow::Tap;
+use crate::language::expr::SortSpec;
+use crate::language::meta;
+use crate::language::query::{M, Path};
+use crate::pipeline::agg::{self, Agg, Stage};
+use crate::pipeline::stage::{self, At};
+use crate::sharding::mesh::{self, Mesh};
+use crate::types::bson::*;
+use crate::types::collation;
+use super::merge::{By, HERE, open, put_asks};
+use super::send::{placed, repeat, rule_at};
+use super::session::{options, options_of, put_common};
 
 // ---- pipelines ----
 
@@ -314,9 +328,7 @@ pub(super) fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &
     }
     let lets = |o: &mut Vec<u8>| {
         copy_rest(o, rest, vars);
-        for e in OPTIONS.with_borrow(|v| elements(v).filter(|e| e.key != b"writeConcern").map(|e| (e.t, e.key.to_vec(), e.v.to_vec())).collect::<Vec<_>>()) {
-            o.raw(e.0, &e.1, &e.2);
-        }
+        elements(&options()).filter(|e| e.key != b"writeConcern").for_each(|e| o.el(&e));
         mesh::put_left(o);
     };
     let asks = asks | wants(db, coll, p)?;

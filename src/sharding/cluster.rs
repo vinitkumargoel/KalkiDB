@@ -2,22 +2,20 @@
 //! change to that. Their primary alone makes changes, one at a time for each namespace, in the same steps: it notes the change,
 //! tells the shards that have the data, has the data copied while writes go on, has writes and then reads held back, and
 //! commits. Who takes over after a failure undoes a change that was not committed simply by asking (see `routing`).
-use crate::base::cluster_part;
-use crate::base::cluster_part::Part;
-use crate::pipeline::agg;
-use crate::types::bson::*;
-use crate::commands::cmd::{Cx, Need, Server, Spec};
+use crate::base::cluster_part::{self, Part};
 use crate::base::err::*;
-use crate::types::show::json;
 use crate::base::hash::hex;
+use crate::base::work;
+use crate::commands::cmd::{Cx, Need, Server, Spec};
+use crate::commands::state;
+use crate::language::query;
+use crate::pipeline::agg;
 use crate::sharding::mesh::{self, Mesh, Set};
 use crate::sharding::moving;
-use crate::storage::oplog;
-use crate::language::query;
-use crate::sharding::route::{Key, Route, Table};
+use crate::sharding::route::{Route, Table};
 use crate::sharding::shard::{self, put_majority};
-use crate::storage::store::internal_db;
-use crate::{commands::state, base::work};
+use crate::storage::oplog;
+use crate::types::bson::*;
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -27,13 +25,13 @@ mod collections;
 mod moves;
 mod shards;
 mod zones;
-use chunks::*;
-use collections::*;
-use moves::*;
-use shards::*;
-use zones::*;
 pub use chunks::{divide, give, join, middle, named};
 pub use collections::{check_key, listed_uuid, prefixes, serves};
+use chunks::{merge, move_chunk, split};
+use collections::{refine, shard_collection};
+use moves::{carry_out, drop_collection, drop_database, move_collection, move_primary, rename, reshard, unshard};
+use shards::{add_shard, create_database, enable_sharding, list_shards, remove_shard, shard_map};
+use zones::{add_zone, check, remove_zone, zone_range};
 
 const LONG: Duration = Duration::from_secs(3600);
 const SHORT: Duration = Duration::from_secs(20);
@@ -243,7 +241,7 @@ impl<'a> Boss<'a> {
             put_majority(o);
             o.str("$db", "config");
         });
-        self.own.ask(&d, SHORT).and_then(|d| shard::no_write_error(d.clone()).map(|_| d))
+        self.own.ask(&d, SHORT).and_then(|d| mesh::no_write_error(d.clone()).map(|_| d))
     }
     pub fn write(&self, w: &Edit) -> Res<i64> {
         self.run(|o| w.put(o)).map(|d| opt_int(&d, "n", 0))
@@ -336,7 +334,7 @@ impl<'a> Boss<'a> {
                 }
                 o.str("$db", if end { "admin" } else { "config" });
             });
-            self.own.ask(&d, SHORT).and_then(|d| shard::no_write_error(d.clone()).map(|_| d))
+            self.own.ask(&d, SHORT).and_then(|d| mesh::no_write_error(d.clone()).map(|_| d))
         };
         if let Some((ns, id)) = guard {
             let q = doc(|o| {
@@ -729,4 +727,3 @@ pub fn run(srv: &Arc<Server>) {
         }
     }
 }
-

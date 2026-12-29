@@ -417,7 +417,7 @@ impl Take {
                 }
                 count -= at.len() as i64;
             } else {
-                shard::no_write_error(d)?;
+                mesh::no_write_error(d)?;
             }
             let mut s = self.st.lock().unwrap();
             s.docs += count;
@@ -504,7 +504,7 @@ impl Take {
             }),
             LONG,
         )
-        .and_then(shard::no_write_error)?;
+        .and_then(mesh::no_write_error)?;
         let twice = self.store(own, &docs)?;
         if twice.is_empty() { Ok(()) } else { err(DUP, format!("two shards have a document of {} with the _id {}", self.ns, crate::types::show::json(&twice[0].el()))) }
     }
@@ -598,7 +598,7 @@ pub fn put(at: &Arc<Set>, db: &str, coll: &str, d: &[u8], majority: bool) -> Res
         }),
         LONG,
     )
-    .and_then(shard::no_write_error)
+    .and_then(mesh::no_write_error)
 }
 fn remove(own: &Arc<Set>, range: &str) -> Res<()> {
     own.ask(
@@ -617,7 +617,7 @@ fn remove(own: &Arc<Set>, range: &str) -> Res<()> {
         }),
         LONG,
     )
-    .and_then(shard::no_write_error)
+    .and_then(mesh::no_write_error)
 }
 /// Makes a collection that another shard has, with the same id, options and indexes.
 pub fn make(from: &Arc<Set>, to: &Arc<Set>, ns: &str, into: &str, uuid: &[u8]) -> Res<()> {

@@ -1,0 +1,157 @@
+//! Removes what moves have left behind.
+use crate::base::err::*;
+use crate::base::work;
+use crate::commands::cmd::Server;
+use crate::commands::{params, state};
+use crate::sharding::mesh::{self, Set, no_write_error};
+use crate::sharding::route::Key;
+use crate::types::bson::*;
+use super::moved::tend_moved;
+use super::{Ends, RANGES, of, put_majority, ranges};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::*;
+use std::time::{Duration, Instant};
+
+/// Does what is left over from moves, for as long as the server runs.
+pub fn run(srv: &Arc<Server>) {
+    let mut since: HashMap<String, Instant> = HashMap::new();
+    let mut old = Instant::now();
+    while !crate::base::stop::stopped() {
+        srv.db.window.go_along(&srv.db.log);
+        std::thread::sleep(Duration::from_millis(500));
+        if !srv.db.log.can_write() {
+            since.clear();
+            continue;
+        }
+        if let Err(e) = crate::sharding::prepare::tend(srv)
+            && !mesh::lost(e.code)
+            && !mesh::deposed(e.code)
+        {
+            crate::base::report::say('W', "SHARDING", &format!("transactions over several shards: {}", e.msg));
+        }
+        if let Err(e) = tend_moved(srv, &mut old)
+            && !mesh::deposed(e.code)
+        {
+            crate::base::report::say('W', "SHARDING", &format!("records of moved documents: {}", e.msg));
+        }
+        let Ok(all) = ranges(srv, "") else { continue };
+        for d in all {
+            if let Err(e) = clean(srv, &d, &mut since)
+                && !mesh::lost(e.code)
+                && !mesh::deposed(e.code)
+            {
+                crate::base::report::say('W', "SHARDING", &format!("cleaning up after a move: {}", e.msg));
+            }
+        }
+    }
+}
+
+fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> Res<()> {
+    let m = srv.mesh.as_ref().unwrap();
+    let id = opt_str(d, "_id").unwrap_or("");
+    let name = || -> Res<Option<String>> { Ok(srv.db.catalog()?.colls.values().find(|c| of(d, &c.uuid)).map(|c| c.ns.to_string())) };
+    let found = name()?;
+    let ns = found.as_deref().or(opt_str(d, "nss")).unwrap_or("");
+    let uuid = get(d, b"uuid").map_or(EMPTY, |u| u.v);
+    let _one = m.shard.cleaning.lock().unwrap();
+    // it may have gone while this waited
+    if state::one(&srv.db, RANGES, id)?.is_none() {
+        return Ok(());
+    }
+    work::begin(false, None, vec![]);
+    let (r, pending) = m.shard.ask(srv, ns, None, Ends::Nothing)?;
+    // documents that are on their way here belong to nobody yet
+    if pending.is_some() {
+        return Ok(());
+    }
+    // it has got another name while that was asked for
+    if name()? != found {
+        return Ok(());
+    }
+    // whoever fetches these has been given up
+    let take = m.shard.takes.lock().unwrap().get(id).cloned();
+    if take.is_some_and(|t| !t.over()) {
+        return Ok(());
+    }
+    let me = m.shard.name(srv)?;
+    let t = r.table.as_ref().filter(|t| get(d, b"uuid").is_some_and(|u| u.v == t.uuid));
+    let Some(t) = t else {
+        // it may have become a collection without a shard key, and all of it is here
+        let home = r.table.is_none() && r.home.as_ref().is_some_and(|h| h.primary == me);
+        // the collection was dropped; what is left here of it goes as well
+        if !home
+            && let Some(c) = srv.db.coll(ns)?
+            && get(d, b"uuid").is_some_and(|u| u.v[5..] == c.uuid)
+        {
+            // queries that began before the move may still read it
+            if m.shard.in_use(ns, uuid, &me, &[], &[]) {
+                return Ok(());
+            }
+            srv.db.drop_coll(ns)?;
+        }
+        return state::keep(&srv.db, RANGES, id, None);
+    };
+    let (lo, hi) = (t.key.bound(opt_doc(d, "min")), t.key.bound(opt_doc(d, "max")));
+    let foreign: Vec<&crate::sharding::route::Chunk> = t.chunks.iter().filter(|c| *c.shard != *me && c.lo < hi && t.key.bound(&c.max) > lo).collect();
+    if !foreign.is_empty() {
+        // queries that began before the move may still read these
+        if foreign.iter().any(|c| m.shard.in_use(ns, uuid, &me, &c.lo, &t.key.bound(&c.max))) {
+            return Ok(());
+        }
+        let from = *since.entry(id.into()).or_insert_with(Instant::now);
+        if opt_str(d, "whenToClean") != Some("now") && (from.elapsed().as_secs() as i64) < params::int("orphanCleanupDelaySecs") {
+            return Ok(());
+        }
+        let own = own_set(srv)?;
+        for c in foreign {
+            let min = if c.lo > lo { &c.min[..] } else { opt_doc(d, "min") };
+            let max = if t.key.bound(&c.max) < hi { &c.max[..] } else { opt_doc(d, "max") };
+            delete_range(&own, ns, &t.key, min, max)?;
+        }
+    }
+    since.remove(id);
+    m.shard.slot(ns).cleaned.fetch_max(srv.db.log.clock(), AcqRel);
+    m.shard.stale(ns);
+    state::keep(&srv.db, RANGES, id, None)
+}
+/// This very server, for commands it sends itself.
+pub fn own_set(srv: &Server) -> Res<Arc<Set>> {
+    let host = srv.repl.as_ref().and_then(|r| {
+        let st = r.lock();
+        st.kept.config.as_ref().zip(st.me).map(|(c, i)| c.members[i].host.clone())
+    });
+    let host = host.unwrap_or_else(|| format!("127.0.0.1:{}", srv.port));
+    Ok(Arc::new(Set::new(mesh::OWN, &format!("{}/{host}", srv.repl.as_ref().map_or("none", |r| &r.name)))?))
+}
+pub fn put_range(o: &mut Vec<u8>, key: &Key, min: &[u8], max: &[u8]) {
+    let r = o.begin_el(DOC, b"_range");
+    o.doc("key", &key.doc);
+    let a = o.begin_el(ARRAY, b"ranges");
+    let x = o.begin_el(DOC, b"0");
+    o.doc("min", min);
+    o.doc("max", max);
+    o.end(x);
+    o.end(a);
+    o.end(r);
+}
+pub fn delete_range(own: &Arc<Set>, ns: &str, key: &Key, min: &[u8], max: &[u8]) -> Res<()> {
+    let (db, coll) = ns.split_once('.').unwrap_or((ns, ""));
+    own.ask(
+        &doc(|o| {
+            o.str("delete", coll);
+            let a = o.begin_el(ARRAY, b"deletes");
+            let d = o.begin_el(DOC, b"0");
+            o.doc("q", EMPTY);
+            o.i32("limit", 0);
+            o.end(d);
+            o.end(a);
+            put_range(o, key, min, max);
+            o.bool("_quiet", true);
+            put_majority(o);
+            o.str("$db", db);
+        }),
+        Duration::from_secs(3600),
+    )
+    .and_then(no_write_error)
+}

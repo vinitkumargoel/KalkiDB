@@ -1,5 +1,16 @@
 //! Which shards and databases there are.
-use super::*;
+use crate::base::err::*;
+use crate::base::work;
+use crate::commands::cmd::{Cx, Server};
+use crate::sharding::mesh::Set;
+use crate::sharding::shard::put_majority;
+use crate::storage::store::internal_db;
+use crate::types::bson::*;
+use crate::types::show::json;
+use super::collections::usable;
+use super::{Boss, Hold, SHORT, alter, now_ts, rows, set, shard_doc, unset, with_id};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 // ---- shards ----
 

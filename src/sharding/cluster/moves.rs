@@ -1,5 +1,17 @@
 //! What happens to collections and databases as a whole: dropping, renaming, moving and resharding.
-use super::*;
+use crate::base::err::*;
+use crate::base::hash::hex;
+use crate::commands::cmd::Cx;
+use crate::sharding::mesh;
+use crate::sharding::route::{Key, Route, Table};
+use crate::sharding::shard::put_majority;
+use crate::storage::store::internal_db;
+use crate::types::bson::*;
+use crate::types::show::json;
+use super::collections::{check_key, check_ns, check_unique, chunk, collection, hashed_parts, index_name, indexes, listed, listed_uuid, put_chunk, serves, usable};
+use super::shards::database;
+use super::{Boss, Edit, Fetch, Hold, LONG, Op, SHORT, alter, of_uuid, range, set, unset, with_id};
+use std::time::{Duration, Instant};
 
 // ---- collections as a whole ----
 
