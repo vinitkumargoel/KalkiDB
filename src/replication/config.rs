@@ -2,6 +2,7 @@
 use crate::base::cluster_part::Part;
 use crate::base::cluster_part::part;
 use crate::base::err::*;
+use crate::network::peer::host_port;
 use crate::types::bson::*;
 
 const MAX_MEMBERS: usize = 50;
@@ -75,28 +76,6 @@ fn text(e: &El, field: &str) -> Res<String> {
 }
 fn object<'a>(e: &El<'a>, field: &str) -> Res<&'a [u8]> {
     if e.t != DOC { no(format!("BSON field '{field}' is the wrong type '{}', expected type 'object'", type_name(e.t))) } else { Ok(e.v) }
-}
-/// Splits "host:port"; the port may be left out.
-pub fn host_port(h: &str) -> Res<(String, u16)> {
-    if h.is_empty() {
-        return no("Cannot parse HostAndPort from empty string");
-    }
-    let (host, port) = match h.strip_prefix('[').and_then(|r| r.split_once(']')) {
-        Some((a, rest)) => (a, rest.strip_prefix(':')),
-        None => h.rsplit_once(':').map_or((h, None), |(a, b)| (a, Some(b))),
-    };
-    let port = match port {
-        None => 27017,
-        Some(p) => match p.parse::<i64>() {
-            Ok(n) if (1..=65535).contains(&n) => n as u16,
-            Ok(n) => return no(format!("Port number {n} out of range parsing HostAndPort from {h}")),
-            Err(_) => return no(format!("Bad digit \"{}\" while parsing {p}", p.chars().find(|c| !c.is_ascii_digit()).unwrap_or(' '))),
-        },
-    };
-    if host.is_empty() {
-        return no(format!("Empty host component parsing HostAndPort from \"{h}\""));
-    }
-    Ok((host.into(), port))
 }
 impl Member {
     fn parse(d: &[u8]) -> Res<Member> {
@@ -189,6 +168,23 @@ impl Config {
     }
     /// Reads a configuration whose members may not make sense together.
     pub fn read(d: &[u8]) -> Res<Config> {
+        Config::read_for(d, Some(part()))
+    }
+    /// Reads what a data directory holds, whatever kind of server it was made by. One that goes on with it asks `fits` as well.
+    pub fn stored(d: &[u8]) -> Res<Config> {
+        let c = Config::read_for(d, None)?;
+        c.check_members()?;
+        Ok(c)
+    }
+    /// Does it say of its members what this kind of server is? Config servers and others can't be in one set.
+    pub fn fits(&self, part: Part) -> Res<()> {
+        match (self.keeps, part == Part::Config) {
+            (true, false) => no("Nodes being used for config servers must be started with the --configsvr flag"),
+            (false, true) => no("Nodes started with the --configsvr flag must have configsvr:true in their config"),
+            _ => Ok(()),
+        }
+    }
+    fn read_for(d: &[u8], part: Option<Part>) -> Res<Config> {
         let mut c = Config {
             name: String::new(),
             version: 1,
@@ -219,8 +215,8 @@ impl Config {
                 b"writeConcernMajorityJournalDefault" => c.journal = flag(&e, "ReplSetConfig.writeConcernMajorityJournalDefault")?,
                 b"configsvr" => {
                     c.keeps = flag(&e, "ReplSetConfig.configsvr")?;
-                    if c.keeps && part() != Part::Config {
-                        return no("Nodes being used for config servers must be started with the --configsvr flag");
+                    if c.keeps {
+                        part.map_or(Ok(()), |p| c.fits(p))?;
                     }
                 }
                 b"members" => {
@@ -301,9 +297,10 @@ impl Config {
     /// Do the members make sense together?
     pub fn check(&self) -> Res<()> {
         // here, so that replSetReconfig cannot store what would not be read at the next start
-        if part() == Part::Config && !self.keeps {
-            return no("Nodes started with the --configsvr flag must have configsvr:true in their config");
-        }
+        self.fits(part())?;
+        self.check_members()
+    }
+    fn check_members(&self) -> Res<()> {
         let n = self.members.len();
         if n == 0 || n > MAX_MEMBERS {
             return no(format!("Replica set configuration contains {n} members, but must have at least 1 and no more than  {MAX_MEMBERS}"));

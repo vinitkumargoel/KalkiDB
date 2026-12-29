@@ -6,6 +6,7 @@
 //! Neither backup is changed. The result is a new data directory, which appears as a whole or not at all.
 use crate::backups::archive::{Archive, Full, Line, chain};
 use crate::backups::vault::Key;
+use crate::base::cluster_part::IDENTITY;
 use crate::base::err::*;
 use crate::base::sys::{self, DirBuilderExt, OpenOptionsExt};
 use crate::replication::member::get_stamp;
@@ -180,7 +181,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Ask>, String> 
         }
         if k == "--hosts" {
             let h = v.or_else(|| args.next()).unwrap_or_default();
-            crate::sharding::mesh::Set::new("", &h).map_err(|e| format!("restore: --hosts {}", e.msg))?;
+            crate::network::peer::set_address(&h).map_err(|e| format!("restore: --hosts {}", e.msg))?;
             hosts.push(h);
             continue;
         }
@@ -240,12 +241,6 @@ fn run(ask: &Ask) -> Res<Done> {
 fn at<T>(p: &Path, e: io::Error) -> Res<T> {
     err(INTERNAL_ERROR, format!("{}: {e}", p.display()))
 }
-/// The configuration of a config server is only valid for one, so this takes the part that the data was made in.
-fn play(dir: &Path) {
-    let d = std::fs::read(dir.join("replset")).unwrap_or_default();
-    let keeps = crate::storage::store::sealed(&d).is_some_and(|d| opt_bool(opt_doc(d, "config"), "configsvr", false));
-    crate::base::cluster_part::be(if keeps { crate::base::cluster_part::Part::Config } else { crate::base::cluster_part::Part::None });
-}
 /// Makes sure that a directory holds a database which nobody changes, now or while the file returned is open.
 fn source(dir: &Path) -> Res<Option<File>> {
     if !dir.join("catalog").exists() {
@@ -254,7 +249,6 @@ fn source(dir: &Path) -> Res<Option<File>> {
     if dir.extension().is_some_and(|x| x == "partial") {
         return err(INTERNAL_ERROR, format!("{} is a backup that was cut short", dir.display()));
     }
-    play(dir);
     if Repl::half(dir)? {
         return err(INTERNAL_ERROR, format!("{} holds only a part of the data: the server was still copying it from another member", dir.display()));
     }
@@ -532,7 +526,6 @@ fn bring_all(a: &Archive, f: &Full, stage: &Path) -> io::Result<()> {
 fn go_on(a: &Arc<Archive>, l: &Line, f: &Full, ask: &Ask, stage: &Path, mut notes: Vec<String>) -> Res<Done> {
     let before = ask.before;
     let logged = f.end.ts > 0;
-    play(stage);
     let db = Db::open(text(stage)?, logged, None).or_else(|e| at(Path::new(&f.name), e))?;
     let begin = db.log.last();
     let (mut entries, mut left) = (0, None);
@@ -627,9 +620,9 @@ fn resettle(db: &Db, hosts: &[String]) -> Res<(Option<&'static str>, Vec<String>
         db.log.allow(None);
         r.map(|_| new.clone())
     };
-    let own = crate::commands::state::one(db, crate::sharding::shard::OWN, "shardIdentity")?;
+    let own = crate::commands::state::one(db, IDENTITY, "shardIdentity")?;
     if let Some(d) = &own {
-        let at = put(crate::sharding::shard::OWN, d, "config")?;
+        let at = put(IDENTITY, d, "config")?;
         notes.push(format!("This is the shard {}. It will look for the config servers at {at}.", opt_str(d, "shardName").unwrap_or("")));
     }
     let mut shards = vec![];

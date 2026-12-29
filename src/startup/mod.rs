@@ -14,7 +14,7 @@ use crate::doors::{changes, http, mcp, web};
 use crate::network::{net, tls::Tls, unread};
 use crate::pipeline::out;
 use crate::replication::repl::Repl;
-use crate::sharding::mesh;
+use crate::sharding::{mesh, prepare};
 use crate::storage::{cols, log, store, store::Db};
 use crate::terminal::{cli, shell};
 use crate::types::bson::{DOC, El};
@@ -101,6 +101,9 @@ fn serve() {
     if o.part != Part::None {
         mesh::meet(&srv);
     }
+    if o.part == Part::Shard {
+        srv.repl.iter().for_each(|r| r.take_up_with(prepare::reopen));
+    }
     let (colls, docs) = {
         let c = srv.db.catalog().unwrap();
         (c.colls.len(), c.colls.values().map(|c| c.read().ids.count).sum::<usize>())
@@ -119,7 +122,7 @@ fn serve() {
     let end = net::serve(srv.clone(), listeners, o.threads, shown, ready);
     if let Some(s) = saving {
         srv.repl.iter().for_each(|r| r.commit(&srv)); // the last flush has just been made
-        archive::finish(s);
+        s.finish();
     }
     if end.is_ok() {
         diary::stop("stopped");

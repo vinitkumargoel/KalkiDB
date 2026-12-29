@@ -2,7 +2,7 @@
 //! signs in, finds the primary of a replica set, and comes back after it was lost. `kalkidb shell` is made on it.
 use crate::commands::auth::{self, Mech};
 use crate::types::bson::*;
-use crate::replication::config::host_port;
+use crate::network::peer::host_port;
 use crate::base::err::*;
 use crate::network::peer::Peer;
 use crate::network::tls;

@@ -69,7 +69,7 @@ pub fn parse(name: &str, e: &El, at: &At) -> Res<Stage> {
             }
         }
         "$changeStream" if e.t != DOC => return err(6188500, format!("$changeStream must take a nested object but found: {}", shown_field(e))),
-        "$changeStream" if !crate::replication::repl::in_a_set() && !crate::sharding::router::on() => return err(40573, crate::commands::server::no_set("The $changeStream stage is only supported on replica sets or mongos")),
+        "$changeStream" if !crate::base::own::in_a_set() && !crate::sharding::router::on() => return err(40573, crate::commands::server::no_set("The $changeStream stage is only supported on replica sets or mongos")),
         "$changeStream" => {}
         "$changeStreamSplitLargeEvent" if e.t != DOC || !is_empty(e.v) => return err(7182800, "$changeStreamSplitLargeEvent spec should be an empty object"),
         "$changeStreamSplitLargeEvent" => return Ok(Stage::Split(0)),

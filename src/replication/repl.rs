@@ -1,5 +1,6 @@
 //! Replica sets: who the members are, which state this one is in, and the commands about it.
 use crate::base::clock::now_ms;
+use crate::base::cluster_part::part;
 use crate::base::err::*;
 use crate::base::lock::Mutex;
 use crate::base::own::own;
@@ -16,15 +17,11 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-use std::sync::{Arc, Condvar, MutexGuard};
+use std::sync::{Arc, Condvar, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 mod commands;
 pub use commands::*;
 
-/// Was this database opened as one of a member of a replica set?
-pub fn in_a_set() -> bool {
-    own().in_a_set.load(Relaxed)
-}
 const NOT_SECONDARY: i32 = 95;
 
 /// A member's state, with MongoDB's numbers.
@@ -96,7 +93,7 @@ impl Kept {
         };
         let Some(d) = crate::storage::store::sealed(&b) else { return Err(io::Error::other("replset: the file is damaged")) };
         let config = match get(d, b"config") {
-            Some(c) => Some(Config::parse(c.v).map_err(|e| io::Error::other(format!("replset: {}", e.msg)))?),
+            Some(c) => Some(Config::stored(c.v).map_err(|e| io::Error::other(format!("replset: {}", e.msg)))?),
             None => None,
         };
         Ok(Kept {
@@ -219,6 +216,8 @@ pub struct Repl {
     pub marks: Mutex<HashMap<i64, crate::replication::pull::Mark>>,
     /// Counts the changes of what hello shows.
     pub counter: AtomicU64,
+    /// Takes up what the primary before this one has promised to other shards. Only the start of a shard sets it, see `take_up_with`.
+    reopen: OnceLock<fn(&Server) -> Res<()>>,
 }
 pub const NONE: &str = "not running with --replSet";
 fn none<T>() -> Res<T> {
@@ -254,6 +253,7 @@ impl Repl {
         crate::storage::log::readable(Path::new(dir))?; // before make_way()
         let path = Path::new(dir).join("replset");
         let kept = Kept::read(&path)?;
+        kept.config.iter().try_for_each(|c| c.fits(part())).map_err(|e| io::Error::other(format!("replset: {}", e.msg)))?;
         if let Some(c) = kept.config.as_ref().filter(|c| c.name != name) {
             return Err(io::Error::other(format!("this data belongs to the replica set '{}', not '{name}'", c.name)));
         }
@@ -307,8 +307,13 @@ impl Repl {
             base: Mutex::default(),
             marks: Mutex::default(),
             counter: AtomicU64::new(0),
+            reopen: OnceLock::new(),
         };
         Ok((r, cut))
+    }
+    /// For a shard: what it does as the new primary, before anybody can write.
+    pub fn take_up_with(&self, reopen: fn(&Server) -> Res<()>) {
+        _ = self.reopen.set(reopen);
     }
     /// Sets how much of the oplog the database keeps, if a command has.
     pub fn limit(&self, db: &Db) {
@@ -779,14 +784,12 @@ impl Repl {
         let log = &srv.db.log;
         let r = self.keep(&next).and_then(|_| {
             st.kept = next;
-            let shard = crate::base::cluster_part::part() == crate::base::cluster_part::Part::Shard;
-            let _still = shard.then(|| srv.db.sessions.promises.copying.lock().unwrap());
-            if shard {
-                crate::sharding::prepare::reopen(srv)?;
-            }
+            let reopen = self.reopen.get();
+            let _still = reopen.map(|_| srv.db.sessions.promises.copying.lock().unwrap());
+            reopen.map_or(Ok(()), |f| f(srv))?;
             log.allow(Some(term as u32));
             let p = log.put(NOTE, 0, 0, &oplog::notice("new primary"))?;
-            if shard {
+            if reopen.is_some() {
                 srv.db.sessions.promises.reigns(p.ts);
             }
             Ok(p)

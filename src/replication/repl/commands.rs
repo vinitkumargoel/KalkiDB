@@ -537,7 +537,7 @@ pub fn sync_from(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if st.role == Role::Primary {
         return err(NOT_SECONDARY, "primaries don't sync");
     }
-    let host = crate::replication::config::host_port(host).map_or(host.to_string(), |(h, p)| format!("{h}:{p}"));
+    let host = crate::network::peer::host_port(host).map_or(host.to_string(), |(h, p)| format!("{h}:{p}"));
     match c.members.iter().position(|m| m.host == host) {
         None => err(NODE_NOT_FOUND, format!("Could not find member \"{host}\" in replica set")),
         i if i == st.me => err(INVALID_OPTIONS, "I cannot sync from myself"),

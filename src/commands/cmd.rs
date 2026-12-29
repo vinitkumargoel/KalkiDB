@@ -45,6 +45,7 @@ use crate::storage::options::{Options, invalid};
 use crate::commands::params;
 use crate::language::project::{Proj, USE};
 use crate::language::query::{self, M};
+use crate::commands::saving::Saving;
 use crate::replication::repl::{self, Repl};
 use crate::commands::rights::{self, On, Priv};
 use crate::{sharding::router, sharding::shard};
@@ -162,6 +163,8 @@ pub struct Server {
     pub compacting: Mutex<Option<(i64, bool)>>,
     /// The sharded cluster it belongs to.
     pub mesh: Option<Mesh>,
+    /// What saves the data in another place, if the server was started with `--backupTo`.
+    pub saving: OnceLock<Arc<dyn Saving>>,
 }
 impl Server {
     /// This server's name and port, as replies give them.
@@ -196,6 +199,7 @@ impl Server {
             refused: AtomicI64::new(0),
             compacting: Mutex::default(),
             mesh,
+            saving: OnceLock::new(),
         }
     }
     /// Has the commands that wait for news look again.

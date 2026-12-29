@@ -20,6 +20,7 @@ use crate::base::err::*;
 use crate::base::lock::Mutex;
 use crate::base::report::say;
 use crate::commands::cmd::Server;
+use crate::commands::saving::Saving;
 use crate::replication::member::{get_stamp, order, put_stamp};
 use crate::replication::pull::{self, Place};
 use crate::storage::log::{NOTE, Rec, Stamp};
@@ -29,8 +30,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::*};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 mod tool;
@@ -327,50 +328,51 @@ pub struct Keeper {
     last_full: AtomicI64,
     over: AtomicBool,
 }
-static KEEPER: OnceLock<Arc<Keeper>> = OnceLock::new();
-
-/// For serverStatus. None: the server was started without `--backupTo`.
-pub fn shown() -> Option<Vec<u8>> {
-    let k = KEEPER.get()?;
-    let s = k.status.lock().unwrap().clone();
-    Some(doc(|o| {
-        o.str("to", &k.plan.to);
-        o.str(
-            "state",
-            if s.error.is_some() || s.no_full.is_some() {
-                "failing"
-            } else if s.waits.is_some() {
-                "waiting"
-            } else {
-                "ok"
-            },
-        );
-        if let Some(m) = s.error.or(s.no_full).or(s.waits) {
-            o.str("message", &m);
-        }
-        if s.upto > 0 {
-            o.date("savedUpTo", s.upto);
-            o.i64("secondsBehind", ((now_ms() - s.upto) / 1000).max(0));
-        }
-        if s.full > 0 {
-            o.date("lastFullBackup", s.full);
-        }
-        if s.making > 0 {
-            o.date("fullBackupSince", s.making);
-        }
-        o.bool("encrypted", k.plan.key.is_some());
-        o.i64("fullBackups", s.fulls as i64);
-        o.i64("bytesSaved", s.sent as i64);
-    }))
+impl Saving for Keeper {
+    fn shown(&self) -> Vec<u8> {
+        let s = self.status.lock().unwrap().clone();
+        doc(|o| {
+            o.str("to", &self.plan.to);
+            o.str(
+                "state",
+                if s.error.is_some() || s.no_full.is_some() {
+                    "failing"
+                } else if s.waits.is_some() {
+                    "waiting"
+                } else {
+                    "ok"
+                },
+            );
+            if let Some(m) = s.error.or(s.no_full).or(s.waits) {
+                o.str("message", &m);
+            }
+            if s.upto > 0 {
+                o.date("savedUpTo", s.upto);
+                o.i64("secondsBehind", ((now_ms() - s.upto) / 1000).max(0));
+            }
+            if s.full > 0 {
+                o.date("lastFullBackup", s.full);
+            }
+            if s.making > 0 {
+                o.date("fullBackupSince", s.making);
+            }
+            o.bool("encrypted", self.plan.key.is_some());
+            o.i64("fullBackups", s.fulls as i64);
+            o.i64("bytesSaved", s.sent as i64);
+        })
+    }
+    fn make_now(&self) {
+        self.ask.store(true, Release);
+    }
 }
-/// Asks for a full backup. False: there is no archive.
-pub fn make_now() -> bool {
-    KEEPER.get().map(|k| k.ask.store(true, Release)).is_some()
+/// The threads that save, for as long as the server runs.
+pub struct Running {
+    keeper: Arc<Keeper>,
+    threads: Vec<std::thread::JoinHandle<()>>,
 }
-pub type Threads = Vec<std::thread::JoinHandle<()>>;
 
 /// Starts saving. The place is looked at once before, so that a wrong option is noticed at the start.
-pub fn start(srv: &Arc<Server>, plan: Plan) -> io::Result<Threads> {
+pub fn start(srv: &Arc<Server>, plan: Plan) -> io::Result<Running> {
     let first = match Archive::open(&plan.to, plan.key.clone()) {
         Ok(_) => None,
         // the database is needed even while the place is not there
@@ -383,32 +385,34 @@ pub fn start(srv: &Arc<Server>, plan: Plan) -> io::Result<Threads> {
         say('W', "BACKUP", "without --replSet only full backups are made, and what changes between two of them is not saved. A set of one member is enough: docs/backups.md");
     }
     let k = Arc::new(Keeper { plan, status: Mutex::default(), at: Mutex::default(), ask: AtomicBool::new(false), last_full: AtomicI64::new(0), over: AtomicBool::new(false) });
-    let _ = KEEPER.set(k.clone());
+    let _ = srv.saving.set(k.clone());
     if let Some(e) = first {
         k.status.lock().unwrap().error = Some(e.clone());
         k.failed(&e, &mut None);
     }
-    let mut v = vec![];
+    let mut threads = vec![];
     for (name, run) in [("backup", Keeper::follow as fn(&Keeper, &Server)), ("full backup", Keeper::fulls)] {
         let (k, srv) = (k.clone(), srv.clone());
-        v.push(std::thread::Builder::new().name(name.into()).stack_size(2 << 20).spawn(move || {
+        threads.push(std::thread::Builder::new().name(name.into()).stack_size(2 << 20).spawn(move || {
             // whoever serves a client goes first
             crate::base::sys::patient(10);
             run(&k, &srv)
         })?);
     }
-    Ok(v)
+    Ok(Running { keeper: k, threads })
 }
-/// For a server that stops: saves what it wrote last, if that does not take too long.
-pub fn finish(threads: Threads) {
-    let Some(k) = KEEPER.get() else { return };
-    k.over.store(true, Release);
-    let end = Instant::now() + Duration::from_secs(8);
-    while threads.iter().any(|t| !t.is_finished()) && Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    if threads.iter().any(|t| !t.is_finished()) {
-        say('W', "BACKUP", "the backup did not get done before the server stopped. It goes on at the next start");
+impl Running {
+    /// For a server that stops: saves what it wrote last, if that does not take too long.
+    pub fn finish(self) {
+        let threads = self.threads;
+        self.keeper.over.store(true, Release);
+        let end = Instant::now() + Duration::from_secs(8);
+        while threads.iter().any(|t| !t.is_finished()) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if threads.iter().any(|t| !t.is_finished()) {
+            say('W', "BACKUP", "the backup did not get done before the server stopped. It goes on at the next start");
+        }
     }
 }
 
@@ -463,7 +467,11 @@ impl Keeper {
         let a = match Archive::open(&self.plan.to, self.plan.key.clone())? {
             Some(a) => a,
             None if to == self.plan.to => {
-                return Err(wrong(format!("{} is empty, but this server has saved to it before. See whether its disk is mounted. If the backup is to begin anew there, delete the file {}", self.plan.to, known.display())));
+                return Err(wrong(format!(
+                    "{} is empty, but this server has saved to it before. See whether its disk is mounted. If the backup is to begin anew there, delete the file {}",
+                    self.plan.to,
+                    known.display()
+                )));
             }
             None => Archive::begin(&self.plan.to, self.plan.key.clone())?,
         };

@@ -580,7 +580,7 @@ impl Repl {
                     return Ok(None);
                 }
                 // it may have been here for long
-                let d = peer.recv(ends[0].max(now + Duration::from_millis(50)), &|| true).and_then(crate::sharding::mesh::good)?;
+                let d = peer.recv(ends[0].max(now + Duration::from_millis(50)), &|| true).and_then(crate::network::peer::good)?;
                 ends.pop_front();
                 Ok(Some(opt_int(&d, "term", -1)))
             };

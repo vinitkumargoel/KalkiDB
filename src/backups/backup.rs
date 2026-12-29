@@ -19,7 +19,8 @@ const CANNOT: i32 = 268;
 
 pub fn create(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let to = match get(cx.body, b"backupDir") {
-        None if crate::backups::archive::make_now() => {
+        None if let Some(s) = cx.srv.saving.get() => {
+            s.make_now();
             o.str("backupTo", "a full backup has been asked for: serverStatus().kalkidb.backup tells when it is done");
             return Ok(());
         }

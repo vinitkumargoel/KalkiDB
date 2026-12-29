@@ -4,7 +4,7 @@ use crate::types::bson::*;
 use crate::commands::cmd::{self, Cx};
 use crate::base::err::*;
 use crate::types::bson::doc;
-use crate::{sharding::afar, replication::repl, sharding::router};
+use crate::{sharding::afar, sharding::router};
 
 /// So many documents tell whether the key grows with time.
 const LOOKED_AT: i32 = 10_000;
@@ -61,7 +61,7 @@ pub fn run(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         crate::sharding::cluster::check_key(k.v)?;
     }
     cx.fields(&[("key", "o!"), ("keyCharacteristics", "b"), ("readWriteDistribution", "b"), ("sampleRate", "n"), ("sampleSize", "n")])?;
-    if !router::on() && !repl::in_a_set() {
+    if !router::on() && !crate::base::own::in_a_set() {
         return err(ILLEGAL_OPERATION, "Not supported on a standalone mongod");
     }
     let key = opt_doc(b, "key");

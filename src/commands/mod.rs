@@ -14,6 +14,7 @@ pub mod mapreduce;
 pub mod params;
 pub mod recent;
 pub mod rights;
+pub mod saving;
 pub mod seen;
 pub mod server;
 pub mod session;

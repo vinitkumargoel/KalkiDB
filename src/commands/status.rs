@@ -466,7 +466,7 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     ways.iter().for_each(|(k, n)| _ = v.insert(k, V::i64(*n as i64)));
     v.insert("mem/supported", V::bool(true));
-    let backup = crate::backups::archive::shown();
+    let backup = srv.saving.get().map(|s| s.shown());
     if let Some(b) = &backup {
         v.insert("kalkidb/backup", V::new(DOC, b));
     }

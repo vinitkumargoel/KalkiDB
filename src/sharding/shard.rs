@@ -19,7 +19,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 /// What the shard keeps for itself: its name and where the config servers are.
-pub const OWN: &str = "config.shardIdentity";
+pub const OWN: &str = crate::base::cluster_part::IDENTITY;
 /// Ranges whose documents are not, or not yet, this shard's.
 pub const RANGES: &str = "config.rangeDeletions";
 /// Statements of retryable writes that gave a document a shard key of another shard, with the document before and after:

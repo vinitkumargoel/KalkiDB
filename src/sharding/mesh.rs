@@ -8,6 +8,7 @@ use crate::commands::cmd::Server;
 use crate::base::err::*;
 use crate::types::bson::doc;
 use crate::network::peer::Peer;
+pub use crate::network::peer::good;
 use crate::sharding::route::Route;
 use crate::base::sys::{self, Event, Events};
 use crate::base::work;
@@ -137,22 +138,6 @@ pub fn lost(code: i32) -> bool {
 /// Is it that the member asked is not, or no longer, primary?
 pub fn deposed(code: i32) -> bool {
     matches!(code, NOT_PRIMARY | NOT_PRIMARY_NO_SECONDARY_OK | NOT_READY | INTERRUPTED_DUE_TO_REPL_STATE_CHANGE | STEPPED_DOWN | SHUTDOWN_IN_PROGRESS | INTERRUPTED_AT_SHUTDOWN)
-}
-/// An answer that says it failed, as an error with all it says.
-pub fn failure(d: &[u8]) -> Option<Err> {
-    if get(d, b"ok").is_some_and(|k| k.truthy()) {
-        return None;
-    }
-    let mut extra = vec![];
-    for e in iter(d) {
-        if !matches!(e.key, b"ok" | b"errmsg" | b"code" | b"codeName" | b"$clusterTime" | b"operationTime" | b"topologyVersion" | b"$configTime" | b"$topologyTime") {
-            extra.el(&e);
-        }
-    }
-    Some(Err { code: opt_int(d, "code", 8) as i32, msg: opt_str(d, "errmsg").unwrap_or("failed").into(), extra })
-}
-pub fn good(d: Vec<u8>) -> Res<Vec<u8>> {
-    failure(&d).map_or(Ok(d), Err)
 }
 /// The documents of a cursor's answer.
 pub fn batch(answer: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -297,8 +282,7 @@ pub const OWN: &str = "/self";
 impl Set {
     /// `at`: name/host:port,host:port
     pub fn new(id: &str, at: &str) -> Res<Set> {
-        let Some((name, hosts)) = at.split_once('/').filter(|(n, h)| !n.is_empty() && !h.is_empty()) else { return bad(format!("{at}: this has to be the name of a replica set, a slash and its members")) };
-        let hosts = hosts.split(',').map(|h| crate::replication::config::host_port(h).map(|_| h.to_string())).collect::<Res<Vec<_>>>()?;
+        let (name, hosts) = crate::network::peer::set_address(at)?;
         Ok(Set { id: id.into(), name: name.into(), hosts: Mutex::new(hosts), first: Mutex::new(None), idle: Mutex::default(), turn: AtomicUsize::new(0), ill: Mutex::default() })
     }
     pub fn at(&self) -> String {
