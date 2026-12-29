@@ -397,6 +397,37 @@ pub fn free_memory() -> Option<u64> {
     let kb = s.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.split_whitespace().next()?.parse::<u64>().ok())?;
     Some(kb << 10)
 }
+/// Reads from a file what is in memory already. False: some of it is not.
+pub fn read_now(f: &File, b: &mut [u8], at: u64) -> bool {
+    let v = libc::iovec { iov_base: b.as_mut_ptr().cast(), iov_len: b.len() };
+    const NOWAIT: i32 = 8;
+    // SAFETY: b has room for as much as is asked for. (not every C library has a function for it; the 0 is for systems of 32 bits)
+    unsafe { libc::syscall(libc::SYS_preadv2, f.as_raw_fd(), &v, 1usize, at, 0usize, NOWAIT) == b.len() as i64 }
+}
+/// Marks in the page tables make parts of a map unreadable without splitting it (Linux 6.15 for a file in memory). mprotect() makes a
+/// mapping of its own for each part, and holds up all threads of the process each time, those that merely touch a new page too.
+const GUARD: i32 = 102;
+const UNGUARD: i32 = 103;
+/// Does the kernel know the marks, for a map of this file?
+pub fn can_mark(f: &File) -> bool {
+    // SAFETY: a map of our own that nobody else knows of.
+    unsafe {
+        let p = libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ, libc::MAP_SHARED, f.as_raw_fd(), 0);
+        if p == libc::MAP_FAILED {
+            return false;
+        }
+        let can = libc::madvise(p, 4096, GUARD) == 0 && libc::madvise(p, 4096, UNGUARD) == 0;
+        libc::munmap(p, 4096);
+        can
+    }
+}
+/// Makes a part of a map that can be read unreadable, if [can_mark], or takes the marks away.
+/// # Safety
+/// As in [show].
+pub unsafe fn set_mark(at: *mut u8, n: usize, on: bool) -> io::Result<()> {
+    // SAFETY: the caller sees to it.
+    check(unsafe { libc::madvise(at.cast(), n, if on { GUARD } else { UNGUARD }) })
+}
 /// So many mappings a process may have.
 pub fn mappings() -> usize {
     std::fs::read_to_string("/proc/sys/vm/max_map_count").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(65530)

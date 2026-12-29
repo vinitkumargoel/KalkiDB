@@ -9,14 +9,27 @@
 //! Every element of a document belongs to a node: its parent's node, its type and its name. The elements of an array have no
 //! names, as those are 0, 1, 2... A node has a stream with its values. Another stream says which node comes after which. The one that
 //! came last time is a 0 there, so documents with the same fields cost next to nothing.
+use crate::base::compress::{ZSTD, expand};
+use crate::storage::squeeze::{Dict, Writer, restore, squeeze};
 use crate::types::bson::{hash_bytes, rd32, rd64};
-use crate::base::compress::{ZSTD, compress, expand};
 use std::collections::HashMap;
 
 /// How the bytes of a block are stored: as they are, compressed in one piece, or taken apart.
 const RAW: u8 = 0;
 const WHOLE: u8 = 1;
 const APART: u8 = 2;
+/// Up to version 0.1.1 blocks were WHOLE or APART. Since then they are written as these: the same, but what zstd makes comes without
+/// its first bytes, which are always the same, and may refer to the dictionary of the file.
+const WHOLE_2: u8 = 3;
+const APART_2: u8 = 4;
+/// How to read what zstd made: None: as in the older blocks.
+type With<'a> = Option<Option<&'a Dict>>;
+fn read(with: With, z: &[u8], n: usize, out: &mut Vec<u8>) -> bool {
+    match with {
+        Some(d) => restore(d, z, n, out),
+        None => expand(ZSTD, z, n, out),
+    }
+}
 /// A block with more nodes than this is not worth taking apart.
 const NODES: usize = 4000;
 const DEPTH: usize = 60;
@@ -106,15 +119,18 @@ impl<'a> In<'a> {
 
 /// Streams shorter than this share one frame, because each frame costs some bytes and tables of its own.
 const SMALL: usize = 200;
-#[derive(Default)]
-struct Out {
+struct Out<'a> {
+    with: Option<&'a Writer>,
     /// What says how to read the rest: compressed at the end.
     index: Vec<u8>,
     small: Vec<u8>,
     big: Vec<u8>,
     tmp: Vec<u8>,
 }
-impl Out {
+impl<'a> Out<'a> {
+    fn new(with: Option<&'a Writer>) -> Self {
+        Out { with, index: vec![], small: vec![], big: vec![], tmp: vec![] }
+    }
     /// Size, and size when compressed: 0 when it lies among the small ones, and 1 when it is not compressed.
     fn bytes(&mut self, b: &[u8]) {
         var(&mut self.index, b.len() as u64);
@@ -122,7 +138,7 @@ impl Out {
             return self.small.extend_from_slice(b);
         }
         self.tmp.clear();
-        compress(ZSTD, b, &mut self.tmp);
+        squeeze(self.with, b, &mut self.tmp);
         let better = self.tmp.len() < b.len() / 64 * 63;
         var(&mut self.index, if better { self.tmp.len() as u64 } else { 1 });
         self.big.extend_from_slice(if better { &self.tmp } else { b });
@@ -181,7 +197,7 @@ impl Out {
     fn end(self, out: &mut Vec<u8>) {
         let part = |b: &[u8], out: &mut Vec<u8>| {
             let mut z = vec![];
-            compress(ZSTD, b, &mut z);
+            squeeze(self.with, b, &mut z);
             var(out, b.len() as u64);
             var(out, z.len() as u64);
             out.extend_from_slice(&z);
@@ -194,14 +210,15 @@ impl Out {
 /// The largest a stream may claim to be, against damaged files: no block is larger.
 const MOST: usize = 128 << 20;
 struct Back<'a> {
+    with: With<'a>,
     index: In<'a>,
     small: In<'a>,
     big: In<'a>,
 }
-fn part(d: &mut In, out: &mut Vec<u8>) -> Option<()> {
+fn part(with: With, d: &mut In, out: &mut Vec<u8>) -> Option<()> {
     let (n, z) = (d.var()?, d.var()?);
     let z = d.take(z)?;
-    (n < MOST && expand(ZSTD, z, n, out)).then_some(())
+    (n < MOST && read(with, z, n, out)).then_some(())
 }
 impl Back<'_> {
     fn bytes(&mut self, out: &mut Vec<u8>) -> Option<()> {
@@ -214,7 +231,7 @@ impl Back<'_> {
             1 => out.extend_from_slice(self.big.take(n)?),
             z => {
                 let z = self.big.take(z)?;
-                if n > MOST || !expand(ZSTD, z, n, out) {
+                if n > MOST || !read(self.with, z, n, out) {
                     return None;
                 }
             }
@@ -416,7 +433,7 @@ fn digits(i: usize, o: &mut Vec<u8>) {
 }
 
 /// Where the records in a block are taken apart. None: something in it does not allow it.
-fn apart(d: &[u8], lead: usize) -> Option<Vec<u8>> {
+fn apart(d: &[u8], lead: usize, with: Option<&Writer>) -> Option<Vec<u8>> {
     let mut a = Apart { nodes: vec![Node::new(NONE, 0, b"")], ..Default::default() };
     let mut h = Heads::default();
     let mut at = lead;
@@ -452,11 +469,11 @@ fn apart(d: &[u8], lead: usize) -> Option<Vec<u8>> {
         }
         at = end;
     }
-    let mut out = vec![APART];
+    let mut out = vec![APART_2];
     for n in [d.len(), lead, at, h.kinds.len(), h.lens.len(), h.extra.len(), a.nodes.len(), a.other.len()] {
         var(&mut out, n as u64);
     }
-    let mut o = Out::default();
+    let mut o = Out::new(with);
     // (what belongs to records that lie in other blocks too)
     o.bytes(&d[..lead]);
     o.bytes(&d[at..]);
@@ -507,6 +524,32 @@ fn apart(d: &[u8], lead: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Adds what a dictionary for blocks like this one is made of: the texts in it, field by field. Without many, all of it.
+pub fn texts(d: &[u8], lead: usize, out: &mut Vec<u8>) {
+    let mut a = Apart { nodes: vec![Node::new(NONE, 0, b"")], ..Default::default() };
+    let (mut at, was) = (lead, out.len());
+    while at + RHDR <= d.len() {
+        let head = rd32(&d[at..]);
+        let n = (head & 0xFFF_FFFF) as usize;
+        let end = at + RHDR + n.next_multiple_of(8);
+        if head == 0 || end > d.len() {
+            break;
+        }
+        let data = &d[at + RHDR..at + RHDR + n];
+        let len = if n >= 5 { rd32(data) as usize } else { 0 };
+        if let Some(doc) = data.get(..len).filter(|d| Apart::sound(d, 0))
+            && a.doc(doc, 0).is_none()
+        {
+            break;
+        }
+        at = end;
+    }
+    a.nodes.iter().filter(|n| matches!(n.kind, 2 | 13 | 14) && n.bytes.len() >= SMALL).for_each(|n| out.extend_from_slice(&n.bytes));
+    if out.len() - was < d.len() / 50 {
+        out.extend_from_slice(d);
+    }
+}
+
 /// How to begin with a block: what was best for the one before.
 #[derive(Clone, Copy, PartialEq, Default)]
 pub enum Way {
@@ -517,24 +560,25 @@ pub enum Way {
     Whole,
 }
 /// Makes a block small. `lead`: where the first record in it begins. The result can be unpacked, and says what it was before.
-pub fn pack(d: &[u8], lead: usize, way: &mut Way, sum: Sum) -> Vec<u8> {
+pub fn pack(d: &[u8], lead: usize, way: &mut Way, sum: Sum, with: Option<&Writer>) -> Vec<u8> {
+    let dict = with.map(|w| &*w.dict);
     let mut best: Option<Vec<u8>> = None;
     let mut back = vec![];
     if *way != Way::Whole {
-        best = apart(d, lead).filter(|z| unpack(z, sum, &mut back).is_some() && back == d);
+        best = apart(d, lead, with).filter(|z| unpack(z, sum, dict, &mut back).is_some() && back == d);
     }
     let was = best.as_ref().map_or(usize::MAX, |b| b.len());
     if *way != Way::Apart || best.is_none() {
-        let mut z = vec![WHOLE];
+        let mut z = vec![WHOLE_2];
         var(&mut z, d.len() as u64);
-        compress(ZSTD, d, &mut z);
+        squeeze(with, d, &mut z);
         back.clear();
-        if z.len() < was && unpack(&z, sum, &mut back).is_some() && back == d {
+        if z.len() < was && unpack(&z, sum, dict, &mut back).is_some() && back == d {
             best = Some(z);
         }
     }
     let best = best.filter(|b| b.len() < d.len()).unwrap_or_else(|| [&[RAW], d].concat());
-    *way = if best[0] == APART { Way::Apart } else { Way::Whole };
+    *way = if best[0] == APART_2 { Way::Apart } else { Way::Whole };
     best
 }
 
@@ -639,18 +683,25 @@ fn end_of_text(d: &[u8]) -> Option<usize> {
 }
 
 /// Appends what pack() was given to `out`. None: this is not what pack() made.
-pub fn unpack(z: &[u8], sum: Sum, out: &mut Vec<u8>) -> Option<()> {
+pub fn unpack(z: &[u8], sum: Sum, dict: Option<&Dict>, out: &mut Vec<u8>) -> Option<()> {
+    unpack_to(z, sum, dict, usize::MAX, out)
+}
+/// The same, but it may end once there are `enough` bytes and the record that they end in. That one and those before it then lack their
+/// checksums.
+pub fn unpack_to(z: &[u8], sum: Sum, dict: Option<&Dict>, enough: usize, out: &mut Vec<u8>) -> Option<()> {
     let mut d = In(z);
-    match d.byte()? {
+    let how = d.byte()?;
+    let with = (how >= WHOLE_2).then_some(dict);
+    match how {
         RAW => {
             out.extend_from_slice(d.0);
             return Some(());
         }
-        WHOLE => {
+        WHOLE | WHOLE_2 => {
             let n = d.var()?;
-            return (n < MOST && expand(ZSTD, d.0, n, out)).then_some(());
+            return (n < MOST && read(with, d.0, n, out)).then_some(());
         }
-        APART => {}
+        APART | APART_2 => {}
         _ => return None,
     }
     let mut head = [0; 8];
@@ -659,9 +710,9 @@ pub fn unpack(z: &[u8], sum: Sum, out: &mut Vec<u8>) -> Option<()> {
     }
     let [size, lead, end, records, plains, ops, nodes, others] = head;
     let (mut index, mut small) = (vec![], vec![]);
-    part(&mut d, &mut index)?;
-    part(&mut d, &mut small)?;
-    let mut b = Back { index: In(&index), small: In(&small), big: d };
+    part(with, &mut d, &mut index)?;
+    part(with, &mut d, &mut small)?;
+    let mut b = Back { with, index: In(&index), small: In(&small), big: d };
     let mut five: [Vec<u8>; 5] = Default::default();
     for v in &mut five {
         b.bytes(v)?;
@@ -744,11 +795,16 @@ pub fn unpack(z: &[u8], sum: Sum, out: &mut Vec<u8>) -> Option<()> {
         head[..4].copy_from_slice(&(n as u32 | (kind as u32 & 15) << 28).to_le_bytes());
         head[4..8].copy_from_slice(&(colls[i] as u32).to_le_bytes());
         head[8..12].copy_from_slice(&(rids[i] as u32).to_le_bytes());
-        let s = sum(&out[at..])?;
-        out[at + 12..at + 16].copy_from_slice(&s.to_le_bytes());
+        if enough == usize::MAX {
+            let s = sum(&out[at..])?;
+            out[at + 12..at + 16].copy_from_slice(&s.to_le_bytes());
+        }
         out.resize(at + RHDR + n.next_multiple_of(8), 0);
         if out.len() - start > size {
             return None;
+        }
+        if out.len() - start >= enough {
+            return Some(());
         }
     }
     if out.len() - start != end {
@@ -865,11 +921,13 @@ mod tests {
             let (d, starts) = records([3000, 60_000, 400_000][round % 3], &mut r);
             let size = [64, 1000, 32 << 10, 256 << 10][round % 4];
             let mut way = Way::Both;
+            let dict = Writer::train(&d);
+            let with = dict.as_ref().filter(|_| round % 2 == 0);
             for (i, block) in d.chunks(size).enumerate() {
                 let next = starts[starts.partition_point(|s| *s < i * size)..].first().map_or(block.len(), |s| s - i * size);
-                let z = pack(block, next.min(block.len()), &mut way, sum);
+                let z = pack(block, next.min(block.len()), &mut way, sum, with);
                 let mut out = b"kept".to_vec();
-                assert!(unpack(&z, sum, &mut out).is_some() && out[4..] == *block && z.len() <= block.len() + 1, "round {round}, block {i}");
+                assert!(unpack(&z, sum, with.map(|w| &*w.dict), &mut out).is_some() && out[4..] == *block && z.len() <= block.len() + 1, "round {round}, block {i}");
             }
         }
     }
@@ -890,7 +948,7 @@ mod tests {
             o[at + 12..at + 16].copy_from_slice(&s.to_le_bytes());
             o.resize(o.len().next_multiple_of(8), 0);
         }
-        let z = pack(&o, 0, &mut Way::Both, sum);
+        let z = pack(&o, 0, &mut Way::Both, sum, None);
         assert!(z.len() < 4000, "{} became {}", o.len(), z.len());
     }
     /// The hash tells of damage before this is asked. Still it must not panic, or go on forever.
@@ -898,7 +956,7 @@ mod tests {
     fn damage_does_no_harm() {
         let mut r = Rnd(5);
         let (d, _) = records(20_000, &mut r);
-        let z = pack(&d, 0, &mut Way::Both, sum);
+        let z = pack(&d, 0, &mut Way::Both, sum, None);
         for _ in 0..3000 {
             let mut z = z.clone();
             for _ in 0..=r.next(3) {
@@ -906,7 +964,7 @@ mod tests {
                 z[at] = r.next(256) as u8;
             }
             z.truncate(if r.next(5) == 0 { r.next(z.len()) } else { z.len() });
-            _ = unpack(&z, sum, &mut vec![]);
+            _ = unpack(&z, sum, None, &mut vec![]);
         }
     }
 }

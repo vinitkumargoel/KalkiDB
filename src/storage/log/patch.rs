@@ -24,7 +24,7 @@
 use super::*;
 
 pub(super) const PATCHED: u32 = 2;
-pub(super) const RESIZED: u32 = 4;
+pub(super) const RESIZED: u32 = 8; // (4 is SHARED, see packed.rs)
 /// Smaller documents are written whole. A page of memory for each would be more than they take on the disk.
 pub const LEAST: usize = if cfg!(feature = "tiny-segments") { 256 } else { 4096 };
 const HEAD: usize = 12;

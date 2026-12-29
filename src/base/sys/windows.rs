@@ -543,6 +543,15 @@ pub unsafe fn show(_: *mut u8, _: usize) -> io::Result<()> {
 pub unsafe fn hide(_: *mut u8, _: usize) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
+pub fn read_now(_: &File, _: &mut [u8], _: u64) -> bool {
+    false
+}
+pub fn can_mark(_: &File) -> bool {
+    false
+}
+pub unsafe fn set_mark(_: *mut u8, _: usize, _: bool) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
 
 // ---- the process and the machine ----
 

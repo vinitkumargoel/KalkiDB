@@ -57,11 +57,11 @@ mod salvage;
 mod shrink;
 pub use known::sign;
 pub mod splice;
-pub use packed::{held, let_go};
+pub use packed::{alone, held, let_go};
 pub use patch::{LEAST, Patched, Tells, over_any};
 pub use splice::Edit;
 use patch::{PATCHED, Patches, RESIZED};
-use packed::{PACKED, Packs};
+use packed::{PACKED, Packs, SHARED};
 pub use memory::{Asked, ago, ask, fetch, in_memory, millis, miss, missed, paced};
 use memory::*;
 pub use recover::{readable, settle};
@@ -93,7 +93,7 @@ const FORMAT: u8 = 2;
 /// The features this program knows, one bit each: what only some segments have, and who doesn't know it can't read them. A segment
 /// has a feature's bit from its beginning, and only if it may use it: once the last of them is cleaned away, older programs can read
 /// the data again.
-const FEATURES: u32 = PACKED | PATCHED | RESIZED;
+const FEATURES: u32 = PACKED | PATCHED | SHARED | RESIZED;
 /// The window grows and shrinks by this much.
 const CHUNK: u64 = if SEG / 128 > sys::PAGE as u64 { SEG / 128 } else { sys::PAGE as u64 };
 /// Disk space new documents do not get, so that deleting and cleaning up still work on a full disk.
@@ -863,21 +863,41 @@ impl Log {
     }
     #[inline]
     pub fn rec(&self, off: u64) -> Rec<'_> {
-        self.need(off, RHDR as u64);
+        let p = self.at(off, RHDR as u64);
         // SAFETY: off came from a record written by put() or accepted by valid(). Segments are unmapped only once no
         // index points into them, and index entries are read and followed under the collection's lock.
         unsafe {
-            let p = self.addr(off);
             let h = std::slice::from_raw_parts(p, RHDR);
             let a = rd32(h);
             let n = (a & 0xFFF_FFFF) as usize;
-            self.need(off + RHDR as u64, n as u64);
+            let p = self.at(off, (RHDR + n) as u64);
             let (mut data, mut tail) = (std::slice::from_raw_parts(p.add(RHDR), n), &[][..]);
             if a >> 28 & OP != 0 {
                 (data, tail) = data.split_at_checked(rd32(data) as usize).unwrap_or((data, tail));
             }
             Rec { kind: a >> 28 & 3, coll: rd32(&h[4..]), rid: rd32(&h[8..]), data, size: rec_size(n), tail, part: a >> 28 & PART != 0 }
         }
+    }
+    /// Where these bytes can be read.
+    #[inline(always)]
+    fn at(&self, off: u64, n: u64) -> *const u8 {
+        if self.packs.is_away(off) || off / packed::BLOCK != (off + n - 1) / packed::BLOCK {
+            return self.at_far(off, n);
+        }
+        self.need(off, n);
+        self.addr(off)
+    }
+    #[inline(never)]
+    fn at_far(&self, off: u64, n: u64) -> *const u8 {
+        // (one that is there may go at any time, and is then unpacked again where it was)
+        let last = (off + n - 1) / packed::BLOCK * packed::BLOCK;
+        if (self.packs.is_away(off) || self.packs.is_away(last))
+            && let Some(p) = self.packs.aside(off, n, true)
+        {
+            return p;
+        }
+        self.need(off, n);
+        self.addr(off)
     }
     /// Unpacks what is needed of a compressed segment. If that happens, commands should look first and wait without a lock, from now on.
     #[inline(always)]
