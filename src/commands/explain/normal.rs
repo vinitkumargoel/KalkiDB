@@ -1,5 +1,8 @@
 //! A filter in the form MongoDB brings it into before planning, which it also shows and tells indexes apart by.
-use super::*;
+use crate::language::query::{self, M};
+use crate::types::bson::*;
+use std::cmp::Ordering;
+use std::collections::HashMap;
 
 /// A filter in the form MongoDB brings it into before planning.
 #[derive(Clone, Debug, PartialEq)]
@@ -355,6 +358,11 @@ impl Part {
 }
 
 pub(super) const NONE: Part = Part::And(vec![]);
+impl Default for Part {
+    fn default() -> Part {
+        NONE
+    }
+}
 impl Part {
     /// The parts that must all hold.
     pub(super) fn each(&self) -> Vec<Part> {

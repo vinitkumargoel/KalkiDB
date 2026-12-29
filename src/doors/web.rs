@@ -969,7 +969,7 @@ impl Ask<'_> {
         let own = |right: &str, f: fn(&mut Cx, &mut Vec<u8>) -> Res<()>| {
             reply(|o| {
                 let at = o.len();
-                let r = Cx::own(srv, &mut self.session(), &srv.retired, body, "admin", |cx| {
+                let r = Cx::own(srv, &mut self.session(), srv.counters.ended(), body, "admin", |cx| {
                     cx.refresh()?;
                     cx.need(On::Cluster, right)?;
                     f(cx, o)
@@ -1015,7 +1015,7 @@ impl Ask<'_> {
                 })
             }
             "/api/logs" => {
-                let r = Cx::own(srv, &mut self.session(), &srv.retired, body, "admin", |cx| {
+                let r = Cx::own(srv, &mut self.session(), srv.counters.ended(), body, "admin", |cx| {
                     cx.refresh()?;
                     cx.need(On::Cluster, "getLog")?;
                     logs(cx.body)
@@ -1095,7 +1095,7 @@ pub fn session(srv: &Server, name: &str, addr: &str, client: IpAddr, server: IpA
         o.end(a);
     });
     let who = Arc::new(Who { addr: addr.into(), about: Default::default() });
-    srv.introduce(&who, &about);
+    srv.clients.introduce(&who, &about);
     let (users, ids) = (user.iter().map(|u| u.0.clone()).collect(), user.iter().map(|u| u.1).collect());
     // no localhost exception here: the first user is made by make_root alone
     Session { client, server, users, ids, ..Session::new(who, false, true) }
