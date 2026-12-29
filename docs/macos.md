@@ -36,8 +36,8 @@ or does wrong, such as the calls that came with macOS 14.4 and its event queue (
 | | |
 |---|---|
 | Start, write, read, update, delete, index, aggregation, validate, stop, restart | worked |
-| Killed 297 times while clients wrote (`tests/crash.py` without power cuts) | no confirmed write was lost |
-| Unit tests | 216 of 218 pass. The other two read source files, which were not where they look there |
+| Killed 470 times while clients wrote (`tests/crash.py` without power cuts) | no confirmed write was lost |
+| Unit tests | 231 of 233 pass. The other two read source files, which were not where they look there |
 | `tests/bugs`, with replica sets and sharded clusters | 67 of 70 pass, 1 was skipped. One of the other two needs a library for Linux, and one follows links that lead elsewhere in Darling |
 
 With 12 clients at once, writes stopped being confirmed now and then, until the server was started again. The thread that flushes was waiting inside
