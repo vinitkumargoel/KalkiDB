@@ -1040,9 +1040,10 @@ impl Parts {
             if !tests.iter().all(|t| t.iter().any(|(lo, hi)| rest >= &lo[..] && rest < &hi[..])) {
                 return Entry::Out;
             }
-            let used = match ix.readable(n, true) {
-                Some((num, _)) if *shown => decode(rest, *desc, num, path.s.as_bytes(), o),
-                _ => {
+            let used = match shown.then(|| value(ix, n, rest, *desc, path.s.as_bytes(), o)).flatten() {
+                Some(used) => Some(used),
+                None if *shown && ix.readable(n, true).is_some() => return Entry::Unknown,
+                None => {
                     whole &= !shown;
                     encoded_len(rest, *desc)
                 }
@@ -1051,16 +1052,18 @@ impl Parts {
             at += used;
         }
         if !whole {
-            if self.nested {
-                return Entry::Unknown;
-            }
             // numbers of several types look alike in keys
             let d = doc();
             o.truncate(s + 4);
             for (_, (path, _)) in self.fields.iter().zip(&ix.def.key).filter(|x| x.0.0) {
-                let name = path.s.as_bytes();
-                let e = get(d, name).unwrap_or(El { t: NULL, key: name, v: &[] });
-                o.raw(e.t, name, e.v);
+                let mut e = El { t: DOC, key: b"", v: d };
+                for name in path.segs.iter() {
+                    e = if e.t == DOC { get(e.v, name).unwrap_or(El::MISSING) } else { El::MISSING };
+                    if e.t == ARRAY {
+                        return Entry::Unknown;
+                    }
+                }
+                if e.t == MISSING { o.raw(NULL, path.s.as_bytes(), &[]) } else { o.raw(e.t, path.s.as_bytes(), e.v) }
             }
         }
         o.end(s);
@@ -1102,6 +1105,24 @@ pub(super) fn like_key<'a>(d: &Data, access: &[Access], nulls: bool, doc: &'a [u
     }
     doc.into()
 }
+/// Appends the value of field `n`, whose part of a key `rest` begins with, and says how long that part is. None: the key can't tell it.
+#[inline]
+fn value(ix: &Index, n: usize, rest: &[u8], desc: bool, name: &[u8], o: &mut Vec<u8>) -> Option<usize> {
+    if let Some((num, _)) = ix.readable(n, true) {
+        return decode(rest, desc, num, name, o);
+    }
+    if !ix.mixed(n) {
+        return None;
+    }
+    // of several types of numbers only one has fractions
+    let from = o.len();
+    let used = decode(rest, desc, DOUBLE, name, o)?;
+    if o[from] == DOUBLE && f64::from_le_bytes(o[o.len() - 8..].try_into().unwrap()).fract() == 0.0 {
+        o.truncate(from);
+        return None;
+    }
+    Some(used)
+}
 /// The document that a key makes up, where missing fields are null and paths are put back into documents. Its fields are in
 /// the order of the index, as in MongoDB. The key has to be one that the index holds.
 fn from_key<'a>(ix: &Index, key: &[u8], doc: &mut dyn FnMut() -> &'a [u8], o: &mut Vec<u8>) -> bool {
@@ -1109,7 +1130,7 @@ fn from_key<'a>(ix: &Index, key: &[u8], doc: &mut dyn FnMut() -> &'a [u8], o: &m
     let (mut at, mut nested) = (0, false);
     for (n, (path, desc)) in ix.def.key.iter().enumerate() {
         nested |= path.segs.len() > 1;
-        match ix.readable(n, true).and_then(|(num, _)| decode(&key[at..], *desc, num, path.s.as_bytes(), o)) {
+        match value(ix, n, &key[at..], *desc, path.s.as_bytes(), o) {
             Some(used) => at += used,
             None => {
                 // not all values can be had from keys

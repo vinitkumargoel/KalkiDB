@@ -17,7 +17,7 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 - **Records without a trailer** are copies the cleaner moved. They are not in the oplog.
 - **Catalog changes** are records too: MongoDB's command for the oplog, and the catalog entry it led to for other members.
 - **Size:** the cleaner leaves the newest `--oplogSize` megabytes of segments alone. That is the oplog.
-  While a new member makes its first copy, the log from where that has got to is kept too, up to 8 GB more.
+  While a new member makes its first copy, the log from where that has got to is kept too, up to 8 GB more. The same goes for members that are down or behind.
 
 ## Transactions
 
@@ -71,6 +71,15 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
   each member has got travels back the same way, through a chain when members copy from each other. Two such reports may be on their way at a
   time: the one that a write is on disk does not wait for the answer to the one that it has arrived. That answer never tells the commit point: a former
   primary with writes to undo reports before it has heard that its records differ, and would take them for committed.
+- **A primary that has ended** is told from a silent one: its machine refuses connections. After half a second of that the others need not wait for
+  the election timeout. A member that can still reach the primary refuses its vote in the dry run, so a firewall between two members deposes nobody.
+- **A disk that hangs** gives no error. The log notes since when it has been at the same write or flush. After the election timeout a primary hands over to
+  the member that has got furthest and ends all connections. Nothing that takes the lock on the set's state writes to such a disk: a vote is refused, a
+  newer configuration waits. If the disk hangs while the log gets more room or the set's state is saved, those locks are taken already. Then the thread "watch", which takes
+  none, ends the process after 10 seconds or the election timeout, whichever is longer, provided that the others can go on. It closes the port first: the process itself stays until the disk answers.
+- **A member that is of no use** copies everything again ([when](high-availability.md#copying-again-by-itself)). It says in its heartbeats whether its files are damaged, so that nobody relies on it.
+- **A first copy outlives its connection:** both sides are known by a number that each process draws, and as long as the source is the same process, every question can be asked again.
+- **New members with a vote** are marked `newlyAdded` in the configuration, which `replSetGetConfig` leaves out. The primary takes the mark away, one member at a time, once it sees that they have the data.
 - **After a rollback or a first copy** the server starts itself again, in the same process: reading the log from the start is a path that is
   tested by every crash, and nothing in memory can be left over from what was undone.
 - A write concern does not hold a thread: the answer is put aside and sent when enough members have the write.
@@ -111,9 +120,8 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 - The history for snapshot reads begins with the first such read. A start loses the part before the last drop or rename of a collection.
 - Members with `buildIndexes: false` build indexes all the same.
 - After a rollback or a first copy, parameters set with `setParameter` while running are back at what the command line says.
-- A secondary pauses replication while it builds an index.
+- A secondary builds an index when the record of it arrives. For more than 50,000 documents it goes on with the log meanwhile, so that writes that wait for a majority
+  don't wait for the build, and until it is done a `hint` for that index fails there. Unique indexes, and other changes of the same collection's catalog entry, still hold the log up.
 - An idle set writes nothing: MongoDB notes "periodic noop" every ten seconds.
-- A member added by `replSetReconfig` votes at once; MongoDB waits until its first copy is done. Until then it refuses to vote here and does not
-  count towards a majority of copies, so this cannot lose a write, but with it down the set is one vote shorter.
 - An index is one `createIndexes` entry, without the `startIndexBuild` and `commitIndexBuild` around it.
 - Members talk to each other in their own way. A set cannot mix `mongod` and kalkidb.

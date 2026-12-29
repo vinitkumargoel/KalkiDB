@@ -19,6 +19,8 @@ pub struct Member {
     pub tags: Vec<(String, String)>,
     pub delay: i64,
     pub votes: i64,
+    /// It has been added, but does not have the data yet: neither its vote nor its absence counts until then.
+    pub fresh: bool,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
@@ -95,7 +97,7 @@ pub fn host_port(h: &str) -> Res<(String, u16)> {
 }
 impl Member {
     fn parse(d: &[u8]) -> Res<Member> {
-        let mut m = Member { id: -1, host: String::new(), arbiter: false, build_indexes: true, hidden: false, priority: 1.0, tags: vec![], delay: 0, votes: 1 };
+        let mut m = Member { id: -1, host: String::new(), arbiter: false, build_indexes: true, hidden: false, priority: 1.0, tags: vec![], delay: 0, votes: 1, fresh: false };
         for k in ["_id", "host"] {
             if get(d, k.as_bytes()).is_none() {
                 return no(format!("BSON field 'MemberConfig.{k}' is missing but a required field"));
@@ -126,6 +128,7 @@ impl Member {
                 }
                 b"votes" => m.votes = number(&e, "votes", 0, 1)?,
                 b"secondaryDelaySecs" => m.delay = number(&e, "secondaryDelaySecs", 0, 366 * 86400)?,
+                b"newlyAdded" => m.fresh = flag(&e, "MemberConfig.newlyAdded")?,
                 b"tags" => {
                     for t in iter(object(&e, "MemberConfig.tags")?) {
                         let k = String::from_utf8_lossy(t.key).into_owned();
@@ -162,9 +165,16 @@ impl Member {
         o.end(t);
         o.i64("secondaryDelaySecs", self.delay);
         o.int("votes", self.votes);
+        if self.fresh {
+            o.bool("newlyAdded", true);
+        }
     }
     pub fn electable(&self) -> bool {
-        !self.arbiter && self.priority > 0.0
+        !self.arbiter && !self.fresh && self.priority > 0.0
+    }
+    /// Does its vote count?
+    pub fn vote(&self) -> bool {
+        self.votes > 0 && !self.fresh
     }
 }
 impl Config {
@@ -316,7 +326,7 @@ impl Config {
         if near != 0 && near != n {
             return no(format!("Either all host names in a replica set configuration must be localhost references, or none must be; found {near} out of {n}"));
         }
-        let votes = self.voters();
+        let votes = self.members.iter().filter(|m| m.votes > 0).count();
         if votes == 0 || votes > MAX_VOTERS {
             return no(format!("Replica set configuration contains {votes} voting members, but must be at least 1 and no more than {MAX_VOTERS}"));
         }
@@ -327,6 +337,20 @@ impl Config {
             return no("Replica set configuration must contain at least one non-arbiter member with priority > 0");
         }
         Ok(())
+    }
+    /// Members with a vote that `old` lacks have to get the data first, except arbiters, which have none. Until the primary sees that
+    /// they do, they count like members without a vote. A member whose address changes is no new one. What a client sends says nothing of this.
+    pub fn welcome(&mut self, old: &Config, force: bool) {
+        for m in &mut self.members {
+            let was = old.members.iter().find(|x| x.id == m.id);
+            m.fresh = m.votes > 0 && !m.arbiter && was.map_or(!force, |w| w.fresh);
+        }
+    }
+    /// What clients are shown.
+    pub fn shown(&self) -> Vec<u8> {
+        let mut c = self.clone();
+        c.members.iter_mut().for_each(|m| m.fresh = false);
+        c.to_doc()
     }
     pub fn to_doc(&self) -> Vec<u8> {
         let mut o = vec![];
@@ -372,7 +396,7 @@ impl Config {
         o
     }
     pub fn voters(&self) -> usize {
-        self.members.iter().filter(|m| m.votes > 0).count()
+        self.members.iter().filter(|m| m.vote()).count()
     }
     /// Votes needed to win.
     pub fn majority(&self) -> usize {
@@ -380,7 +404,7 @@ impl Config {
     }
     /// Members a write has to be on to count as on a majority.
     pub fn write_majority(&self) -> usize {
-        self.majority().min(self.members.iter().filter(|m| m.votes > 0 && !m.arbiter).count())
+        self.majority().min(self.members.iter().filter(|m| m.vote() && !m.arbiter).count())
     }
     /// Which configuration is the newer one.
     pub fn newer(&self, than: &Config) -> bool {
@@ -416,7 +440,7 @@ impl Config {
         }
         if !force {
             // two majorities that need not share a member could both decide
-            let voters = |c: &Config| c.members.iter().filter(|m| m.votes > 0).map(|m| m.id).collect::<Vec<_>>();
+            let voters = |c: &Config| c.members.iter().filter(|m| m.vote()).map(|m| m.id).collect::<Vec<_>>();
             let (a, b) = (voters(self), voters(old));
             if a.iter().filter(|x| !b.contains(x)).count() + b.iter().filter(|x| !a.contains(x)).count() > 1 {
                 return no("Non force replica set reconfig can only add or remove at most 1 voting member.".into());
@@ -451,6 +475,28 @@ mod tests {
         let c = Config::parse(&doc(&[(0, "a:1", 1), (3, "b", 0)])).unwrap();
         assert_eq!(c.members[1].host, "b:27017");
         assert_eq!(Config::parse(&c.to_doc()).unwrap(), c);
+    }
+    #[test]
+    fn a_new_member_counts_once_it_has_the_data() {
+        let old = Config::parse(&doc(&[(0, "a:1", 1), (1, "b:1", 1), (2, "c:1", 1)])).unwrap();
+        let mut c = Config::parse(&doc(&[(0, "a:1", 1), (1, "b:1", 1), (2, "c:1", 1), (3, "d:1", 1), (4, "e:1", 1)])).unwrap();
+        c.version = 2;
+        c.welcome(&old, false);
+        assert!(c.members.iter().map(|m| m.fresh).eq([false, false, false, true, true]) && c.majority() == 2 && !c.members[3].electable());
+        assert!(c.may_follow(&old, false).is_ok()); // no majority changes, however many come
+        assert_eq!(Config::parse(&c.to_doc()).unwrap(), c);
+        assert!(!Config::parse(&c.shown()).unwrap().members[3].fresh);
+        let mut next = Config::parse(&c.shown()).unwrap(); // as a client sends it back
+        next.welcome(&c, false);
+        assert!(next.members[3].fresh && !next.members[0].fresh);
+        next.members[3].fresh = false;
+        next.version = 3;
+        assert!(next.may_follow(&c, false).is_ok() && next.majority() == 3);
+        next.members[4].fresh = false;
+        assert!(next.may_follow(&c, false).is_err());
+        let mut moved = Config::parse(&doc(&[(0, "x:1", 1), (1, "y:1", 1), (2, "z:1", 1)])).unwrap();
+        moved.welcome(&old, false);
+        assert!(moved.voters() == 3);
     }
     #[test]
     fn only_one_voter_may_change_at_a_time() {

@@ -5,7 +5,7 @@ documents. KalkiDB is also a server, for data that several programs share. [How 
 
 | Your situation | Better fit |
 | --- | --- |
-| An app on a phone, Windows or a Mac, or a very small device | **SQLite**: 1 MB, any system. KalkiDB needs Linux and 14 MB. |
+| An app on a phone, Windows or a Mac, or a very small device | **SQLite**: 1 MB, any system. KalkiDB needs 14 MB and Linux: on Windows and macOS it is new and untried. |
 | A program that starts often, looks something up and ends | **SQLite**: opens a million documents in 2 ms, KalkiDB in 211 ms |
 | Least memory | **SQLite**: 2.5 MB with a million documents, KalkiDB 12 MB |
 | Tables that refer to each other, reports in SQL | **SQLite** |
