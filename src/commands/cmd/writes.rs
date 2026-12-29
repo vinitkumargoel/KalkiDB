@@ -325,7 +325,7 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
                 let d = c.look()?;
                 let mut lacks = false;
                 for id in left.iter().take(64).filter_map(|x| get(x.1, b"_id")) {
-                    lacks |= d.lacks_id(&db.log, &id, &mut cx.run.cold);
+                    lacks |= d.lacks_id(&db.log, &id, &mut cx.run.limits.cold);
                 }
                 drop(d);
                 if !lacks {
@@ -426,7 +426,7 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
             db.wait()?;
         }
     }
-    cx.run.changes += 1;
+    cx.run.writes.changes += 1;
     Ok(())
 }
 pub(super) fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
@@ -520,15 +520,15 @@ fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> 
             let mut d = c.change()?;
             Target::new(&mut d, db, &c, view.as_ref()).insert(&new)?;
         }
-        cx.run.changes += 1;
+        cx.run.writes.changes += 1;
         return Ok(Some(new));
     }
-    let looked = (cx.run.keys, cx.run.docs);
+    let looked = (cx.run.count.keys, cx.run.count.docs);
     loop {
         let mut d = c.change()?;
         check_live(&c)?;
         let there = exec::exists_locked(db, &c, &d, q, &mut cx.run)?;
-        (cx.run.keys, cx.run.docs) = looked; // this second look is our own
+        (cx.run.count.keys, cx.run.count.docs) = looked; // this second look is our own
         if there {
             oplog::marks(was); // it will be changed instead
             return Ok(None);
@@ -544,7 +544,7 @@ fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> 
             }
         };
     }
-    cx.run.changes += 1;
+    cx.run.writes.changes += 1;
     Ok(Some(new))
 }
 /// What one statement of an update did.
@@ -585,7 +585,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
     }
     let mut kind = (false, false);
     let r = loop {
-        let before = cx.run.changes;
+        let before = cx.run.writes.changes;
         let mut one = || -> Res<Wrote> {
             let coll = find_coll(&cx.srv.db, &cx.run, ns)?;
             collate(at.name, s, coll.as_deref())?;
@@ -686,7 +686,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             }
         };
         match one() {
-            Err(e) if e.code == MOVED && cx.run.changes == before => {} // look the collection up again
+            Err(e) if e.code == MOVED && cx.run.writes.changes == before => {} // look the collection up again
             Err(e) if e.code == MOVED => break err(QUERY_PLAN_KILLED, "query plan killed :: collection dropped"),
             r => break r,
         }
@@ -788,7 +788,7 @@ pub fn delete_one(cx: &mut Cx, ns: &str, s: &[u8], named: (&str, &[u8]), many: b
         }
     }
     let r = loop {
-        let before = cx.run.changes;
+        let before = cx.run.writes.changes;
         let mut one = || -> Res<()> {
             collate(name, s, find_coll(&cx.srv.db, &cx.run, ns)?.as_deref())?;
             let q = Query { filter: cx.filter(get(s, q))?, hint: hint(s)?, ..Default::default() };
@@ -814,7 +814,7 @@ pub fn delete_one(cx: &mut Cx, ns: &str, s: &[u8], named: (&str, &[u8]), many: b
             .map_err(|e| refused(e, "delete"))
         };
         match one() {
-            Err(e) if e.code == MOVED && cx.run.changes == before => {} // look the collection up again
+            Err(e) if e.code == MOVED && cx.run.writes.changes == before => {} // look the collection up again
             Err(e) if e.code == MOVED => break err(QUERY_PLAN_KILLED, "query plan killed :: collection dropped"),
             r => break r,
         }

@@ -76,9 +76,9 @@ impl Cursor {
     pub(super) fn attempt(&mut self, db: &Db, run: &mut Run, (other, most, lead): plan::Other) -> Res<()> {
         let c = self.c.clone();
         let top = if self.q.limit > 0 { self.q.limit.saturating_add(self.q.skip) } else { plan::FIRST } as usize;
-        let (keys, docs, budget, first) = (run.keys, run.docs, run.budget, self.plan.access.clone());
+        let (keys, docs, budget, first) = (run.count.keys, run.count.docs, run.limits.budget, self.plan.access.clone());
         let (mut list, mut go, mut same) = (vec![], true, true);
-        while go && !self.scan.done && run.keys - keys < most as u64 {
+        while go && !self.scan.done && run.count.keys - keys < most as u64 {
             let d = c.look()?;
             if let Some(v) = &run.view {
                 let over = v.txn.as_ref().and_then(|t| t.over(c.id));
@@ -87,14 +87,14 @@ impl Cursor {
                 }
             }
             same &= self.ver.replace(d.ver).is_none_or(|v| v == d.ver);
-            let looked = run.docs + run.keys;
-            self.scan.most = CHUNK.min((most as u64 + keys - run.keys) as i64);
+            let looked = run.count.docs + run.count.keys;
+            self.scan.most = CHUNK.min((most as u64 + keys - run.count.keys) as i64);
             go = self.scan.step(&c, &d, &db.log, self.quick.as_deref().unwrap_or(&self.q.filter), run, &mut |rid, _, _| {
                 list.push(rid);
                 Ok(list.len() < top)
             })?;
             drop(d);
-            run.tick((run.docs + run.keys - looked) as i64)?;
+            run.tick((run.count.docs + run.count.keys - looked) as i64)?;
         }
         if !same || run.view.is_some() {
             self.ver = None;
@@ -109,15 +109,15 @@ impl Cursor {
             let bare = |a: &Access| !matches!(a, Access::Index { covered: true, .. });
             let same = bare(&other) && if let Access::Or(v) = &other { v.iter().all(bare) } else { true };
             if self.more && self.q.limit <= 0 && run.on_disk && same && !self.tells() && !self.q.filter.may_fail() && self.exact(&first)? {
-                self.rest = Some(Box::new((other, most as i64 - (run.keys - keys) as i64)));
+                self.rest = Some(Box::new((other, most as i64 - (run.count.keys - keys) as i64)));
             }
         } else {
             // what was read in vain, or is read again for its keys, is not part of the plan
-            (run.keys, run.docs, run.budget, self.ver) = (keys, docs, budget, None);
+            (run.count.keys, run.count.docs, run.limits.budget, self.ver) = (keys, docs, budget, None);
             if !found {
                 (self.plan.access, self.plan.sorted, self.plan.lead, self.plan.trimmed) = (other, false, lead, false);
-                if run.plan == first.summary() {
-                    run.plan.clear();
+                if run.planned.summary == first.summary() {
+                    run.planned.summary.clear();
                 }
             }
             self.scan = Scan::new(self.plan.access.clone(), &self.q);
@@ -154,8 +154,8 @@ impl Cursor {
                 from[n..].fill(if back { 0 } else { 255 });
             }
         }
-        if run.plan == first.summary() {
-            run.plan.clear();
+        if run.planned.summary == first.summary() {
+            run.planned.summary.clear();
         }
         (self.plan.access, self.plan.sorted, self.plan.lead, self.plan.trimmed) = (other, false, None, false);
         (self.scan, self.ver, self.more) = (Scan::new(self.plan.access.clone(), &self.q), None, false);
@@ -187,7 +187,7 @@ impl Cursor {
             // an array or a long key may have come since: then all is read
             let orderly = ix.is_some_and(|i| !i.multikey && !i.cut);
             same &= ver.replace(d.ver).is_none_or(|v| v == d.ver);
-            let looked = run.docs + run.keys;
+            let looked = run.count.docs + run.count.keys;
             loop {
                 let more = scan.step(c, &d, &db.log, m, run, &mut |rid, doc, _| {
                     k.clear();
@@ -211,19 +211,19 @@ impl Cursor {
                 }
                 // on to the next range
                 (scan.at.n, scan.at.begun, scan.ahead) = (scan.at.n + 1, false, 4);
-                if (run.docs + run.keys - looked) as i64 >= CHUNK {
+                if (run.count.docs + run.count.keys - looked) as i64 >= CHUNK {
                     break;
                 }
             }
             drop(d);
-            run.tick((run.docs + run.keys - looked) as i64)?;
+            run.tick((run.count.docs + run.count.keys - looked) as i64)?;
         }
         scan.keys = keys;
         if begun {
             if !same {
                 *ver = None;
             }
-            run.sorts += 1;
+            run.count.sorts += 1;
             self.list = Some(first.into_sorted_vec().into_iter().map(|x| x.1).collect::<Vec<_>>().into_iter());
         }
         Ok(begun)
@@ -255,10 +255,10 @@ impl Cursor {
             return Ok(None);
         }
         // a few more, as some may be written before they are read
-        let (mut found, looked, most) = (Narrow { list: vec![], ends: vec![] }, run.docs, top + top / 4 + 8);
+        let (mut found, looked, most) = (Narrow { list: vec![], ends: vec![] }, run.count.docs, top + top / 4 + 8);
         let done = self.over_columns(db, run, &names, &mut |p, part, run| {
             let Some((list, docs)) = cols::first(p, part, &first.s, *down, most, !rest.is_empty())? else { return Ok(false) };
-            run.docs += docs - list.len() as u64;
+            run.count.docs += docs - list.len() as u64;
             let all = list.len() < most;
             found.list.extend(list.into_iter().filter_map(|r| Some((r, p.off(r)?))));
             found.ends.push((found.list.len(), all));
@@ -266,7 +266,7 @@ impl Cursor {
             Ok(found.list.len() <= n / 8)
         })?;
         if !done {
-            run.docs = looked;
+            run.count.docs = looked;
         }
         Ok(done.then_some(found))
     }
@@ -282,7 +282,7 @@ impl Cursor {
                 return Ok(true);
             }
             (*done, self.list) = (false, None);
-            run.sorts -= 1;
+            run.count.sorts -= 1;
         }
         Ok(false)
     }
@@ -303,11 +303,11 @@ impl Cursor {
             Ok::<_, Err>(())
         };
         // columns that are still being made may tell sooner than the documents do
-        let mut wish = match run.wish.take() {
+        let mut wish = match run.columns.wish.take() {
             Some(w) if lead.is_none() && along.is_none() => {
                 let mut o = self.again();
                 (o.q.sort, o.q.limit, o.q.skip) = (self.q.sort.clone(), self.q.limit, self.q.skip);
-                Some((w, o, run.docs, run.keys, self.c.look()?.ids.len() as u64))
+                Some((w, o, run.count.docs, run.count.keys, self.c.look()?.ids.len() as u64))
             }
             _ => None,
         };
@@ -324,28 +324,28 @@ impl Cursor {
         let (mut met, mut edge, mut go) = (0, None, true);
         while go && !scan.done {
             if let Some((w, other, docs, keys, all)) = wish.as_mut().filter(|w| w.0.rings()) {
-                let early = cols::early(run.docs - *docs, *all);
+                let early = cols::early(run.count.docs - *docs, *all);
                 if early {
-                    w.wait(run.docs - *docs, *all, run)?;
+                    w.wait(run.count.docs - *docs, *all, run)?;
                     if !w.came(&*c.look()?) {
                         continue;
                     }
                 }
-                let was = (run.docs, run.keys);
+                let was = (run.count.docs, run.count.keys);
                 if early {
-                    (run.docs, run.keys) = (*docs, *keys);
+                    (run.count.docs, run.count.keys) = (*docs, *keys);
                     if other.sort_by_columns(db, run, top)? {
                         (self.list, self.ver) = (other.list.take(), other.ver);
                         scan.done = true;
                         return Ok(());
                     }
-                    (run.docs, run.keys) = was;
+                    (run.count.docs, run.count.keys) = was;
                 }
                 wish = None;
             }
             let d = c.look()?;
             same &= ver.replace(d.ver).is_none_or(|v| v == d.ver);
-            let looked = run.docs + run.keys;
+            let looked = run.count.docs + run.count.keys;
             let along = match along {
                 None => None,
                 Some((name, back, from)) => match d.index(name).filter(|i| i.done() && !i.multikey && !i.cut) {
@@ -410,18 +410,18 @@ impl Cursor {
                     held.set(0)?;
                 }
             }
-            run.tick((run.docs + run.keys - looked) as i64)?;
+            run.tick((run.count.docs + run.count.keys - looked) as i64)?;
         }
         scan.keys = keys;
         if !same {
             *ver = None;
         }
-        run.sorts += 1;
+        run.count.sorts += 1;
         let list = if runs.is_some() {
             spill(&mut runs, &mut v, mem)?;
             drop(v);
             let (runs, mut list) = (runs.unwrap(), vec![]);
-            run.spills += runs.count();
+            run.count.spills += runs.count();
             // the list takes far less than the indexes do, so it must not fail either
             held = crate::base::work::Mem::default();
             held.share();

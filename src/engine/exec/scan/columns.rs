@@ -34,7 +34,7 @@ pub(in crate::engine::exec) struct Picked {
 }
 impl Picked {
     pub(in crate::engine::exec) fn pass(&mut self, docs: u32, run: &mut Run) {
-        run.docs += (docs - self.passed) as u64;
+        run.count.docs += (docs - self.passed) as u64;
         self.passed = docs;
     }
 }

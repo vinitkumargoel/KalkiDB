@@ -89,7 +89,7 @@ impl Scan {
     }
     /// Is the first of these records not in memory? Then the next ones are asked for with it, and the scan has to let go of its lock.
     pub(super) fn lacks(ahead: &mut usize, tries: &mut u8, d: &Data, log: &Log, rids: impl Iterator<Item = u32>, run: &mut Run) -> bool {
-        if *tries >= TRIES || !d.lacks(log, rids.take(*ahead), &mut run.cold) {
+        if *tries >= TRIES || !d.lacks(log, rids.take(*ahead), &mut run.limits.cold) {
             *tries = 0;
             return false;
         }
@@ -193,9 +193,9 @@ impl Scan {
                         continue;
                     };
                     let e = id.el();
-                    if self.tries < TRIES && d.lacks_id(log, &e, &mut run.cold) {
+                    if self.tries < TRIES && d.lacks_id(log, &e, &mut run.limits.cold) {
                         for id in v[at.n + 1..].iter().take(self.ahead) {
-                            d.lacks_id(log, &id.el(), &mut run.cold);
+                            d.lacks_id(log, &id.el(), &mut run.limits.cold);
                         }
                         (self.ahead, self.tries) = ((self.ahead * 2).min(MANY), self.tries + 1);
                         return Ok(true);
@@ -203,9 +203,9 @@ impl Scan {
                     self.tries = 0;
                     at.n += 1;
                     left -= per;
-                    run.keys += 1;
+                    run.count.keys += 1;
                     if let Some(rid) = d.find_id(log, &e) {
-                        run.docs += 1;
+                        run.count.docs += 1;
                         let doc = d.doc(log, rid).unwrap();
                         if keys {
                             if m.matches(doc) && !f(rid, &only_id(doc), run)? {
@@ -231,7 +231,7 @@ impl Scan {
                         log.soon(o);
                     }
                     if let Some(doc) = d.doc(log, *rid) {
-                        run.docs += 1;
+                        run.count.docs += 1;
                         if !give(*rid, doc, run, &mut self.seen, None)? {
                             return Ok(false);
                         }
@@ -319,7 +319,7 @@ impl Scan {
                             if i + AHEAD < known && offs[i + AHEAD] != 0 {
                                 log.near(offs[i + AHEAD], 4);
                             }
-                            if off != 0 && self.asked.lacks(log, off, &mut run.cold) {
+                            if off != 0 && self.asked.lacks(log, off, &mut run.limits.cold) {
                                 return Ok(true);
                             }
                             (at.begun, at.rid) = (true, rid);
@@ -329,7 +329,7 @@ impl Scan {
                                 continue;
                             }
                             left -= per;
-                            run.docs += 1;
+                            run.count.docs += 1;
                             let doc = log.rec(off).data;
                             if just.is_some_and(|j| j.test(doc) == Some(false)) {
                                 continue;
@@ -367,7 +367,7 @@ impl Scan {
                         }
                         let rid = ids.at(place);
                         let off = ids.off(rid);
-                        if off.is_some_and(|off| self.asked.lacks(log, off, &mut run.cold)) {
+                        if off.is_some_and(|off| self.asked.lacks(log, off, &mut run.limits.cold)) {
                             return Ok(true);
                         }
                         if !ids.up || off.is_some() {
@@ -385,7 +385,7 @@ impl Scan {
                         if let Some(o) = ids.off(if *back { rid.wrapping_sub(8) } else { rid.saturating_add(8) }) {
                             log.soon(o);
                         }
-                        run.docs += 1;
+                        run.count.docs += 1;
                         if !give(rid, log.rec(off).data, run, &mut self.seen, None)? {
                             return Ok(false);
                         }
@@ -400,7 +400,7 @@ impl Scan {
                     if *skip > 0 && !at.begun {
                         at.span = ix.hop(*skip, ranges, at.span.as_ref(), *back);
                         if at.span.as_ref().is_some_and(|(lo, hi)| lo >= hi) {
-                            run.keys += 1;
+                            run.count.keys += 1;
                             left -= 1;
                             continue;
                         }
@@ -464,7 +464,7 @@ impl Scan {
                             {
                                 met.insert(rid);
                                 i += 1;
-                                run.keys += 1;
+                                run.count.keys += 1;
                                 left -= per;
                                 if left <= 0 {
                                     t.read(here, &mut at.key);
@@ -483,8 +483,8 @@ impl Scan {
                             }
                             self.tries = 0;
                             i += 1;
-                            run.keys += 1;
-                            run.docs += 1;
+                            run.count.keys += 1;
+                            run.count.docs += 1;
                             let doc = log.rec(off).data;
                             let hit = if exact { just.check(doc)? } else { just.matches(doc) };
                             work::check()?;
@@ -545,7 +545,7 @@ impl Scan {
                             break;
                         }
                         let rid = u32::from_be_bytes(buf[buf.len() - 4..].try_into().unwrap());
-                        run.keys += 1;
+                        run.count.keys += 1;
                         let units = (work::done() - from) / 4000;
                         left -= per + units - paid;
                         paid = units;
@@ -632,13 +632,13 @@ impl Scan {
                                 let next = std::iter::successors(Some(p), |p| Some(step(*p)).filter(|p| *p != Pos::END && on_key.is_none() && near)).skip(1).take(if seek.is_some() { 4 * MANY } else { usize::MAX }).filter(can).map_while(|p| t.rid(p));
                                 Scan::lacks(&mut self.ahead, &mut self.tries, d, log, [rid].into_iter().chain(next), run)
                             } {
-                                run.keys -= 1;
+                                run.count.keys -= 1;
                                 std::mem::swap(&mut at.key, &mut buf);
                                 at.before(rid, *back);
                                 return Ok(true);
                             }
                             self.tries = 0;
-                            run.docs += 1;
+                            run.count.docs += 1;
                             go = give(rid, d.doc(log, rid).unwrap(), run, &mut self.seen, Some((ix, &buf[..buf.len() - 4])))?;
                         }
                         if !go || left <= 0 {
@@ -667,7 +667,7 @@ impl Scan {
                         while few < Leap::FEW && t.read(p, &mut fake) && fake.starts_with(&buf[..n]) && if *back { fake >= *lo } else { fake < *hi } {
                             (end, p, few) = (p, step(p), few + 1);
                         }
-                        run.keys += few as u64;
+                        run.count.keys += few as u64;
                         left -= few as i64;
                         if few < Leap::FEW {
                             l.lost += 1;

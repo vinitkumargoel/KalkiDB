@@ -25,7 +25,7 @@ pub fn whole(db: &Db, c: &Coll, q: &Query, run: &Run) -> Res<Option<i64>> {
         return Ok(None);
     }
     let Some(h) = &q.hint else { return total(db, c, run).map(Some) };
-    if run.view.is_some() || run.explains {
+    if run.view.is_some() || run.planned.explains {
         return Ok(None);
     }
     let d = c.look()?;
@@ -117,12 +117,12 @@ impl Cursor {
             }
             if let Some(next) = ix.tree.rids(if key.is_empty() { lo } else { key }, hi, most, out) {
                 *key = next;
-                run.keys += out.len() as u64;
+                run.count.keys += out.len() as u64;
                 return true;
             }
             (*r, *key) = (*r + 1, vec![]);
         }
-        run.keys += out.len() as u64;
+        run.count.keys += out.len() as u64;
         true
     }
     /// How many documents it will give, when an index can tell that by whole leaves: where every key in its ranges is that of a
@@ -158,7 +158,7 @@ impl Cursor {
             }
         }
         let n = n.min(want);
-        run.keys += n as u64;
+        run.count.keys += n as u64;
         Ok(Some(n.saturating_sub(skip) as i64))
     }
     /// tally() where arrays may lead to a document by several keys: the record ids in the keys tell which are the same. Stops at `want`.
@@ -191,7 +191,7 @@ impl Cursor {
                 }
             }
         }
-        run.keys += keys;
+        run.count.keys += keys;
         Ok(Some(settle(&mut rids).min(want)))
     }
 }

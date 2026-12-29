@@ -134,7 +134,7 @@ fn hashes(p: &Path, doc: &[u8], f: &mut dyn FnMut(u64)) {
 impl Join {
     /// Runs a part of the inner pipeline, and learns what it reads.
     pub fn watch<T>(&mut self, env: &mut Env, f: impl FnOnce(&mut Join, &mut Env) -> Res<T>) -> Res<T> {
-        let (had, docs, varied) = (self.reads.len(), env.run.docs, work::chances());
+        let (had, docs, varied) = (self.reads.len(), env.run.count.docs, work::chances());
         // without a result to keep, only a $lookup around this one may want to know
         let outer = self.notes.then(|| env.run.reads.replace(std::mem::take(&mut self.reads)));
         let r = f(self, env);
@@ -146,7 +146,7 @@ impl Join {
         }
         self.varies |= work::chances() != varied;
         if self.scans {
-            self.looked += env.run.docs - docs;
+            self.looked += env.run.count.docs - docs;
         }
         r
     }
@@ -266,7 +266,7 @@ impl Join {
         }
         self.scans = false;
         self.used = self.used.saturating_add(1);
-        run.scans = run.scans.saturating_sub(1);
+        run.count.scans = run.count.scans.saturating_sub(1);
         Ok(Some(found))
     }
     /// Tables have been of little use: wait longer before the next.
@@ -304,7 +304,7 @@ impl Join {
             ok = room(&mut mem, at.capacity() * 8 + rids.capacity() * 4) && (rids.len() != 256 || Join::fits(at.len() / 256 * 8 * count));
             Ok(ok)
         })?;
-        run.scans += 1;
+        run.count.scans += 1;
         if !ok {
             self.full = true;
             return Ok(false);

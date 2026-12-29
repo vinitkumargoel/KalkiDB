@@ -194,7 +194,7 @@ impl Cursor {
         let Some(n) = i.def.key.iter().position(|(p, _)| p.s == path && !p.numbered()) else { return Ok(()) };
         if matches!(i.def.kind, Kind::Plain) && i.def.rule.is_none() && !i.multikey && !i.cut {
             scan.leap = Some(Leap { fields: n + 1, last, won: 0, lost: 0 });
-            run.plan = run.plan.replacen("IXSCAN", "DISTINCT_SCAN", 1);
+            run.planned.summary = run.planned.summary.replacen("IXSCAN", "DISTINCT_SCAN", 1);
         }
         Ok(())
     }
@@ -214,7 +214,7 @@ impl Cursor {
     pub fn each(&mut self, db: &Db, run: &mut Run, f: &mut dyn FnMut(u32, &[u8]) -> Res<bool>) -> Res<()> {
         let mut go = true;
         let tell = self.tells();
-        let mut before = run.docs;
+        let mut before = run.count.docs;
         while go && !self.done && self.left != 0 {
             if self.list.is_none()
                 && let Some(r) = self.rest.take_if(|r| r.1 <= 0)
@@ -222,17 +222,17 @@ impl Cursor {
                 self.sort_rest(db, run, r.0)?;
             }
             // many queries find what they want at once
-            self.seen += run.docs - std::mem::replace(&mut before, run.docs);
+            self.seen += run.count.docs - std::mem::replace(&mut before, run.count.docs);
             if self.seen >= self.next {
                 let docs = (self.seen - std::mem::replace(&mut self.told, self.seen)) as usize;
                 self.next = self.seen + self.seen / 8;
                 self.aid(db, run, Reads::More { docs, make: !self.resumed })?;
                 // where there is no processor to spare, it may be quicker to let the columns be finished first
-                if run.pooled() && run.changes == 0 && let Some(mut w) = run.wish.take_if(|w| w.from < run.docs) {
+                if run.pooled() && run.writes.changes == 0 && let Some(mut w) = run.columns.wish.take_if(|w| w.from < run.count.docs) {
                     let n = self.c.look()?.ids.len() as u64;
-                    let done = run.docs - w.from;
+                    let done = run.count.docs - w.from;
                     w.wait(done, n.saturating_sub(self.seen) + done, run)?;
-                    run.wish = Some(w);
+                    run.columns.wish = Some(w);
                     self.aid(db, run, Reads::More { docs: 0, make: !self.resumed })?;
                 }
             }
@@ -242,14 +242,14 @@ impl Cursor {
                 }
                 return err(QUERY_PLAN_KILLED, format!("collection dropped. UUID {}", crate::storage::options::shown_uuid(&self.c.uuid)));
             }
-            let mut looked = run.docs + run.keys;
+            let mut looked = run.count.docs + run.count.keys;
             let c = self.c.clone();
             let d = c.look()?;
             if self.skip > 0 && self.list.is_none() && run.view.is_none() && let Some((keys, cost)) = self.scan.pass_over(&d, &self.q.filter, &mut self.skip) {
                 drop(d);
-                run.keys += keys;
+                run.count.keys += keys;
                 looked += keys - cost;
-                run.tick((run.docs + run.keys - looked) as i64)?;
+                run.tick((run.count.docs + run.count.keys - looked) as i64)?;
                 continue;
             }
             let Cursor { skip, left, q, quick, scan, list, ver, size, .. } = self;
@@ -322,9 +322,9 @@ impl Cursor {
                 }
             } else {
                 scan.dry = false;
-                let keys = run.keys;
+                let keys = run.count.keys;
                 go = scan.step(&c, &d, &db.log, m, run, &mut |rid, doc, run| take(rid, doc, doc, run))? && !scan.dry;
-                self.rest.iter_mut().for_each(|r| r.1 -= (run.keys - keys) as i64);
+                self.rest.iter_mut().for_each(|r| r.1 -= (run.count.keys - keys) as i64);
                 if go && scan.done {
                     self.done = true;
                     // too many were removed before their turn
@@ -342,7 +342,7 @@ impl Cursor {
             }
             drop(d);
             if !self.done {
-                run.tick((run.docs + run.keys - looked) as i64)?;
+                run.tick((run.count.docs + run.count.keys - looked) as i64)?;
             }
         }
         Ok(())

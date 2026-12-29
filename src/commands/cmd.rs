@@ -697,7 +697,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     }
     let mut cx = Cx::new(srv, sess, stats, body, seqs, db, name, arg, Run::default(), until);
     let profiling = srv.db.profiling.load(Relaxed);
-    cx.run.unchecked = matches!(name, "aggregate" | "mapReduce" | "mapreduce") && opt_bool(body, "bypassDocumentValidation", false);
+    cx.run.writes.unchecked = matches!(name, "aggregate" | "mapReduce" | "mapreduce") && opt_bool(body, "bypassDocumentValidation", false);
     // one of 16 short commands is timed for all of them
     let weight = if pooled { 1 } else { 16 * (stats.get(status::REQUESTS) % 16 == 0) as u64 };
     let before = waits::begin(name);
@@ -706,18 +706,18 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     let about = crate::commands::recent::clock();
     let op = if pooled {
         let killed = Arc::new(AtomicBool::new(false));
-        cx.run.killed = Some(killed.clone());
+        cx.run.limits.killed = Some(killed.clone());
         let id = srv.next_op.fetch_add(1, Relaxed);
         let whole = if matches!(name, "aggregate" | "currentOp") { "$cmd.aggregate" } else { "$cmd" };
         let coll = if name == "getMore" { opt_str(body, "collection") } else { arg.as_str().filter(|_| name != "drop") };
         let ns = format!("{db}.{}", coll.unwrap_or(whole));
         let command = shown(name, body);
-        cx.run.gone = matches!(name, "find" | "getMore" | "aggregate" | "count" | "distinct" | "explain" | "validate").then(|| cx.sess.gone.clone());
+        cx.run.limits.gone = matches!(name, "find" | "getMore" | "aggregate" | "count" | "distinct" | "explain" | "validate").then(|| cx.sess.gone.clone());
         let i = OpInfo { id, conn: cx.sess.id, who: cx.sess.who.clone(), users: cx.sess.users.clone(), start: Instant::now().checked_sub(before).unwrap_or_else(Instant::now), kind: op_kind(name), ns, command, killed, waits: waits::show(), cursor: Mutex::default() };
         srv.ops.lock().unwrap().insert(id, Arc::new(i));
         Some(Listed(srv, id))
     } else {
-        cx.run.budget = work::share(BUDGET);
+        cx.run.limits.budget = work::share(BUDGET);
         None
     };
     USED.with_borrow_mut(|u| *u = None);
@@ -880,7 +880,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         Some(e) if matches!(e.code, TYPE | 40413..=IDL_UNKNOWN_FIELD) => stats.add(status::FAILED, 1),
         _ => stats.command(name, failed.is_some()),
     }
-    if cx.run.new.is_some() && failed.is_none() {
+    if cx.run.planned.new.is_some() && failed.is_none() {
         seen::plan(&cx);
     }
     if sort == 1 || matches!(name, "count" | "distinct") {
@@ -890,8 +890,8 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         }
     }
     if name != "explain" {
-        stats.add(status::SCANS, cx.run.scans);
-        stats.add(status::SORTS, cx.run.sorts);
+        stats.add(status::SCANS, cx.run.count.scans);
+        stats.add(status::SORTS, cx.run.count.sorts);
     }
     if sort == 1 && k != 4 {
         // only the first statement of a transaction says how all of it reads
@@ -921,8 +921,8 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         if sort == 1 || k == 5 {
             stats.add(status::DOCS + 3, cx.nret as u64);
         }
-        stats.add(status::KEYS_SEEN, cx.run.keys);
-        stats.add(status::DOCS_SEEN, cx.run.docs);
+        stats.add(status::KEYS_SEEN, cx.run.count.keys);
+        stats.add(status::DOCS_SEEN, cx.run.count.docs);
     }
     if let Some(t) = start.filter(|_| weight > 0) {
         stats.add(status::TIME + sort, t.elapsed().as_micros() as u64 * weight);
@@ -951,8 +951,8 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         USED.with_borrow(|u| {
             let Some(u) = u else { return };
             u.count(kind, each, start.filter(|_| weight > 0).map(|t| (t.elapsed().as_micros() as u64, weight)));
-            if cx.run.scans > 0 {
-                u.add(2 * USES.len(), cx.run.scans);
+            if cx.run.count.scans > 0 {
+                u.add(2 * USES.len(), cx.run.count.scans);
             }
         });
     }
@@ -1446,7 +1446,7 @@ impl<'a> Cx<'a> {
     /// The error that makes a command wait for news, for `most` or maxTimeMS at the longest. None: it has waited long enough.
     pub fn later(&mut self, most: Duration) -> Option<Err> {
         let until = *self.until.get_or_insert_with(|| Instant::now() + most);
-        let until = self.run.deadline.map_or(until, |d| d.min(until));
+        let until = self.run.limits.deadline.map_or(until, |d| d.min(until));
         self.until = Some(until);
         (Instant::now() < until).then(|| Err { code: LATER, msg: String::new(), extra: vec![] })
     }
@@ -1907,23 +1907,23 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         };
         let c = o.begin_el(DOC, b"cursor");
         let a = o.begin_el(ARRAY, b"firstBatch");
-        cx.run.plan.push_str("IDHACK");
+        cx.run.planned.summary.push_str("IDHACK");
         if let Some(coll) = coll {
             let mut d = coll.look()?;
             let mut tries = 0;
-            while tries < exec::TRIES && d.lacks_id(&srv.db.log, &id, &mut cx.run.cold) {
+            while tries < exec::TRIES && d.lacks_id(&srv.db.log, &id, &mut cx.run.limits.cold) {
                 drop(d);
                 cx.run.tick(0)?;
                 d = coll.look()?;
                 tries += 1;
             }
             if let Some(rid) = d.find_id(&srv.db.log, &id) {
-                cx.run.keys = 1;
+                cx.run.count.keys = 1;
                 o.raw(DOC, b"0", &[]);
                 let doc = d.doc(&srv.db.log, rid).unwrap();
                 crate::base::spare::room(o, doc.len() + 64);
                 exec::emit(doc, &proj, &M::True, o).map_err(|e| e.during("find", &ns))?;
-                cx.run.docs = 1;
+                cx.run.count.docs = 1;
                 cx.nret = 1;
             }
         }
@@ -1961,7 +1961,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let batch = opt_int(b, "batchSize", 101);
     fits(&q.filter, coll.as_deref(), &ns, true)?;
     let Some(coll) = coll else {
-        cx.run.plan.push_str("EOF");
+        cx.run.planned.summary.push_str("EOF");
         return open_cursor(cx, Kind::List(vec![], 0), ns, 0, true, false, o);
     };
     let rids = opt_bool(b, "showRecordId", false) && !q.keys && !get(opt_doc(b, "projection"), b"$recordId").is_some_and(|e| !e.truthy());

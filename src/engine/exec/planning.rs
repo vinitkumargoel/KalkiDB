@@ -60,12 +60,12 @@ pub(super) fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan
                     let why = if hint.is_some() { "could not force a collection scan :: caused by :: not allowed to output a collection scan because 'notablescan' is enabled" } else { "No indexed plans available, and running with 'notablescan' 2" };
                     return err(NO_QUERY_EXECUTION_PLANS, format!("error processing query: ns={} planner returned error :: caused by :: {why}", c.ns));
                 }
-                run.scans += matches!(p.access, Access::Scan { .. }) as u64;
+                run.count.scans += matches!(p.access, Access::Scan { .. }) as u64;
                 run.saw(&p);
-                if p.rivals && run.new.is_none() {
-                    run.new = crate::commands::seen::is_new(c, q);
+                if p.rivals && run.planned.new.is_none() {
+                    run.planned.new = crate::commands::seen::is_new(c, q);
                 }
-                if p.other.is_none() && !run.trying {
+                if p.other.is_none() && !run.planned.trying {
                     used(&d, &p.access);
                 }
                 return Ok(p);

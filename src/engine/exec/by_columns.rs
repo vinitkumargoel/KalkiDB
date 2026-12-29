@@ -41,18 +41,18 @@ impl Cursor {
         if !cols::prepare(&self.c, db, &names, 0, Reads::All, run)? {
             return Ok(None);
         }
-        let (mut n, looked) = (0, run.docs);
+        let (mut n, looked) = (0, run.count.docs);
         self.over_columns(db, run, &names, &mut |p, part, run| {
             let (some, docs) = p.count(part.start, part.end)?;
             n += some;
-            run.docs += docs;
+            run.count.docs += docs;
             Ok(true)
         })
         .map(|done| {
             if done {
                 return Some(n as i64);
             }
-            run.docs = looked;
+            run.count.docs = looked;
             None
         })
     }
@@ -83,7 +83,7 @@ impl Cursor {
             let (to, began) = ((from + part).min(p.rows()), Instant::now());
             let Some(unsure) = p.unsure(from, to) else { return Ok(false) };
             // a wait for the disk is for when no lock is held
-            if waits < TRIES && d.lacks(&db.log, unsure.iter().copied(), &mut run.cold) {
+            if waits < TRIES && d.lacks(&db.log, unsure.iter().copied(), &mut run.limits.cold) {
                 waits += 1;
                 drop(p);
                 drop(s);
@@ -120,14 +120,14 @@ impl Cursor {
         if cols::parted(&self.q.filter) || cols::fickle(&self.q.filter) || self.places(run)?.is_none() || !cols::prepare(&self.c, db, &names, 1, Reads::All, run)? {
             return Ok(false);
         }
-        let looked = run.docs;
+        let looked = run.count.docs;
         let done = self.over_columns(db, run, &names, &mut |p, part, run| {
             let docs = cols::values(p, part, path, f)?;
-            run.docs += docs.unwrap_or(0);
+            run.count.docs += docs.unwrap_or(0);
             Ok(docs.is_some())
         })?;
         if !done {
-            run.docs = looked;
+            run.count.docs = looked;
         }
         Ok(done)
     }

@@ -7,7 +7,7 @@
 //! the field, say), the document is asked.
 use crate::types::bson::*;
 use crate::base::err::*;
-use crate::engine::exec::Run;
+use crate::engine::exec::{Limits, Run};
 use crate::storage::log::{Asked, Log};
 use crate::language::query::{Cmp, M, P, Path};
 use crate::storage::store::{Coll, Data, Db};
@@ -950,13 +950,23 @@ pub struct Wish {
     /// Columns are sure to do for the query, so that it may wait for them.
     pub sure: bool,
 }
+/// What one command has asked of columns.
+#[derive(Default)]
+pub struct Asking {
+    /// The collection whose documents have been counted for its columns, see `prepare`.
+    pub columned: Option<u32>,
+    /// Columns that `prepare` has left to be made.
+    pub wish: Option<Wish>,
+    /// It was this command that had the columns made.
+    pub gave: bool,
+}
 impl Wish {
     fn new(d: &Data, names: &[&str], values: usize, last: Option<Wish>, run: &Run) -> Wish {
         let news = d.cols.news.clone();
         if let Some(w) = last.filter(|w| Arc::ptr_eq(&w.news, &news) && w.names == names && w.values == values && w.seen == news.turns.load(Acquire)) {
             return w;
         }
-        Wish { from: run.docs, again: !run.gave, seen: news.turns.load(Acquire), news, names: names.iter().map(|n| n.to_string()).collect(), values, began: crate::base::sys::worked(), since: Instant::now(), thought: false, sure: true }
+        Wish { from: run.count.docs, again: !run.columns.gave, seen: news.turns.load(Acquire), news, names: names.iter().map(|n| n.to_string()).collect(), values, began: crate::base::sys::worked(), since: Instant::now(), thought: false, sure: true }
     }
     /// Is there something new since the last look?
     #[inline]
@@ -1043,7 +1053,7 @@ impl Maker {
                 j.list.pop_front().unwrap()
             };
             work::begin(false, None, vec![over.clone()]);
-            let mut run = Run { gone: Some(over.clone()), ..Run::default() };
+            let mut run = Run { limits: Limits { gone: Some(over.clone()), ..Limits::default() }, ..Run::default() };
             let names: Vec<&str> = names.iter().map(|n| &n[..]).collect();
             let done = make(&c, &db.log, &names, values, true, &mut run);
             let Ok(d) = c.look() else { continue };
@@ -1143,7 +1153,7 @@ pub enum Reads {
 /// then, and `run.wish` says what to look out for.
 pub fn prepare(c: &Arc<Coll>, db: &Db, paths: &[String], values: usize, reads: Reads, run: &mut Run) -> Res<bool> {
     let must = values > 0;
-    let last = run.wish.take();
+    let last = run.columns.wish.take();
     if paths.is_empty() || run.view.is_some() || c.capped.is_some() || crate::types::collation::current().is_some() || held().1 == 0 || must && !paths.iter().all(|p| plain(p)) {
         return Ok(false);
     }
@@ -1174,7 +1184,7 @@ pub fn prepare(c: &Arc<Coll>, db: &Db, paths: &[String], values: usize, reads: R
             s.clear();
         }
         if s.cols.iter().any(|c| c.wished && names.contains(&&*c.path.s)) {
-            run.wish = Some(Wish::new(&d, &names, values, last, run));
+            run.columns.wish = Some(Wish::new(&d, &names, values, last, run));
             return Ok(false);
         }
         let now = seconds();
@@ -1189,9 +1199,9 @@ pub fn prepare(c: &Arc<Coll>, db: &Db, paths: &[String], values: usize, reads: R
             Reads::All => (n, true),
         };
         // a command may ask more than once, but reads the documents once: that must not look like several that want a column
-        let again = run.columned == Some(c.id);
+        let again = run.columns.columned == Some(c.id);
         if !matches!(reads, Reads::More { .. }) {
-            run.columned = Some(c.id);
+            run.columns.columned = Some(c.id);
         }
         let need = n * 3 * names.iter().filter(|p| s.col(p).is_none()).count();
         for p in &names {
@@ -1241,8 +1251,8 @@ pub fn prepare(c: &Arc<Coll>, db: &Db, paths: &[String], values: usize, reads: R
             if !here {
                 db.maker.give(c, &names, values);
                 s.cols.iter_mut().filter(|c| names.contains(&&*c.path.s)).for_each(|c| c.wished = true);
-                run.gave = true;
-                run.wish = Some(Wish::new(&d, &names, values, None, run));
+                run.columns.gave = true;
+                run.columns.wish = Some(Wish::new(&d, &names, values, None, run));
                 return Ok(false);
             }
             if !run.stays() {
@@ -1280,7 +1290,7 @@ fn make(c: &Coll, log: &Log, names: &[&str], values: usize, waits_its_turn: bool
         }
         // A wait for the disk is for when no lock is held. It reads on meanwhile, as for a scan.
         let mut lacks = false;
-        (from..d.ids.len()).take(STEP).filter_map(|r| d.ids.off(r as u32)).for_each(|o| lacks |= asked.lacks(log, o, &mut run.cold));
+        (from..d.ids.len()).take(STEP).filter_map(|r| d.ids.off(r as u32)).for_each(|o| lacks |= asked.lacks(log, o, &mut run.limits.cold));
         if waits < 3 && lacks {
             drop(making);
             drop(d);

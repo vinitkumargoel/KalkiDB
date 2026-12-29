@@ -131,7 +131,7 @@ pub fn start(cx: &mut Cx) -> Res<()> {
             "aggregate" => format!("Executor error during aggregate command on namespace: {}.{} :: caused by :: ", cx.db, cx.arg.as_str().unwrap_or("")),
             _ => String::new(),
         };
-        cx.run.blocked = Some(format!("{at}User writes blocked, reason: {}", own().state.blocked.read().unwrap()).into());
+        cx.run.writes.blocked = Some(format!("{at}User writes blocked, reason: {}", own().state.blocked.read().unwrap()).into());
         structure(cx)?;
     }
     if in_use(SETTINGS) && matches!(cx.name, "find" | "aggregate" | "distinct") {

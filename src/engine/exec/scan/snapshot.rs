@@ -83,7 +83,7 @@ impl Scan {
                 continue;
             }
             if let Some(doc) = seen.doc(rid) {
-                run.docs += 1;
+                run.count.docs += 1;
                 if m.check(doc)? && (!self.named || self.leads(d, rid, doc)) {
                     run.score = self.access.iter().find_map(|a| if let Access::Text(s) = a { s.find.score(doc) } else { None });
                     if let Some(h) = &mut self.hits {
@@ -134,13 +134,13 @@ impl Scan {
                         self.done = true;
                         return Ok(true);
                     };
-                    if self.tries < TRIES && seen.d.lacks_id(seen.log, &id.el(), &mut run.cold) {
+                    if self.tries < TRIES && seen.d.lacks_id(seen.log, &id.el(), &mut run.limits.cold) {
                         self.tries += 1;
                         return Ok(true);
                     }
                     self.tries = 0;
                     at.n += 1;
-                    run.keys += 1;
+                    run.count.keys += 1;
                     seen.find(&id.el())
                 }
                 Access::Records(v) => {
@@ -171,7 +171,7 @@ impl Scan {
                         self.done = true;
                         return Ok(true);
                     };
-                    if ids.off(rid).is_some_and(|off| self.asked.lacks(seen.log, off, &mut run.cold)) {
+                    if ids.off(rid).is_some_and(|off| self.asked.lacks(seen.log, off, &mut run.limits.cold)) {
                         return Ok(true);
                     }
                     at.rid = if *back {
@@ -187,7 +187,7 @@ impl Scan {
                 _ => unreachable!(),
             };
             let Some((rid, doc)) = rid.and_then(|r| Some((r, seen.doc(r)?))) else { continue };
-            run.docs += 1;
+            run.count.docs += 1;
             if m.check(doc)? && !f(rid, doc, run)? {
                 return Ok(false);
             }

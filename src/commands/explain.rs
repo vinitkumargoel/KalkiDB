@@ -5,7 +5,7 @@ use crate::pipeline::agg::Env;
 use crate::types::bson::*;
 use crate::commands::cmd::{Cx, find_query, hint, natural, open_agg};
 use crate::base::err::*;
-use crate::engine::exec::{Cursor, Query, Run, find_any};
+use crate::engine::exec::{Cursor, Limits, Query, Run, find_any};
 use crate::language::expr::SortSpec;
 use crate::language::geo::Near;
 use crate::engine::plan::{self, Access, Plan, Shown};
@@ -96,7 +96,7 @@ impl Tree<'_> {
         o
     }
     fn counts(&self) -> (i64, i64, i64) {
-        self.ran.map_or((0, 0, 0), |(n, r)| (n, r.keys as i64, r.docs as i64))
+        self.ran.map_or((0, 0, 0), |(n, r)| (n, r.count.keys as i64, r.count.docs as i64))
     }
     fn plain(&self, name: &str, more: &mut dyn FnMut(&mut Vec<u8>), input: Vec<u8>) -> Vec<u8> {
         let n = self.counts().0;
@@ -423,8 +423,8 @@ impl Tree<'_> {
                 }
                 o.str("type", if writes || s.sort.iter().any(|(p, _)| p.s.starts_with('\0')) { "default" } else { "simple" });
                 if let Some((_, r)) = self.ran {
-                    o.bool("usedDisk", r.spills > 0);
-                    o.int("spills", r.spills as i64);
+                    o.bool("usedDisk", r.count.spills > 0);
+                    o.int("spills", r.count.spills as i64);
                 }
             };
             x = self.plain("SORT", &mut more, x);
@@ -605,7 +605,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
         may(cx, db, coll, name, b)?;
     }
     cx.run.settings = state::settings_for(name, b, cx.db);
-    cx.run.explains = true;
+    cx.run.planned.explains = true;
     let start = std::time::Instant::now();
     let mut c = cx.srv.db.any(&ns)?;
     crate::commands::cmd::collate(name, b, c.as_deref())?;
@@ -788,7 +788,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
         }
         crate::engine::search::absent(&q.filter, c.as_ref(), &ns)?;
         if let Some(c) = &c {
-            let mut r = Run { deadline: cx.run.deadline, killed: cx.run.killed.clone(), settings: cx.run.settings.clone(), ..Default::default() };
+            let mut r = Run { limits: Limits { deadline: cx.run.limits.deadline, killed: cx.run.limits.killed.clone(), ..Limits::default() }, settings: cx.run.settings.clone(), ..Default::default() };
             if quick {
                 n = c.look()?.ids.count as i64;
             } else {
@@ -823,13 +823,13 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
                     r => r?,
                 }
                 if let (true, "count", Access::Index { covered: true, ranges, .. }) = (run, name, &cu.plan.access) {
-                    r.keys += ranges.len() as u64; // the key after each range
+                    r.count.keys += ranges.len() as u64; // the key after each range
                 }
             }
-            (cx.run.docs, cx.run.keys, cx.run.spills, cx.run.plan_detail, cx.run.filtered) = (r.docs, r.keys, r.spills, r.plan_detail, r.filtered);
+            (cx.run.count.docs, cx.run.count.keys, cx.run.count.spills, cx.run.planned.detail, cx.run.planned.filtered) = (r.count.docs, r.count.keys, r.count.spills, r.planned.detail, r.planned.filtered);
         }
     }
-    let plan = cx.run.plan_detail.clone();
+    let plan = cx.run.planned.detail.clone();
     if name == "distinct" && s.proj.is_none() && matches!(&plan, Some(Plan { access: Access::Index { covered: true, .. }, .. })) {
         let key = opt_str(b, "key").unwrap_or("");
         let mut o = vec![];
@@ -875,7 +875,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
         // a count that reads no documents is not planned
         let planned = stage != "RECORD_STORE_FAST_COUNT";
         if planned {
-            o.bool("indexFilterSet", cx.run.filtered);
+            o.bool("indexFilterSet", cx.run.planned.filtered);
         }
         let needs = s.needs.as_deref().or(s.proj.as_ref().map(|p| &p.0[..]));
         if planned {
@@ -914,8 +914,8 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
             o.int("nReturned", given);
             o.int("executionTimeMillis", took.as_millis() as i64);
             o.int("executionTimeMicros", took.as_micros() as i64);
-            o.int("totalKeysExamined", cx.run.keys as i64);
-            o.int("totalDocsExamined", cx.run.docs as i64);
+            o.int("totalKeysExamined", cx.run.count.keys as i64);
+            o.int("totalDocsExamined", cx.run.count.docs as i64);
             if s.failed.is_some() {
                 o.bool("failed", true);
             }

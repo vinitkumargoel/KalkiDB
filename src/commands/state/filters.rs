@@ -139,7 +139,7 @@ pub fn allowed(c: &Coll, q: &Query, run: &mut Run) -> Option<(Arc<Vec<V<'static>
     let mine = all.get(&c.id)?;
     let s = query_shape(&q.filter, &q.sort, q.proj.as_deref(), &collation::current().map_or(EMPTY.to_vec(), |r| r.to_doc()));
     let f = mine.iter().find(|f| f.shape == s)?;
-    run.filtered = true;
+    run.planned.filtered = true;
     Some((f.indexes.clone(), false))
 }
 /// The collection a plan cache command names.

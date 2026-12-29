@@ -71,11 +71,11 @@ fn summary(cx: &Cx) -> String {
         "update" | "delete" => opt_doc(cx.command.as_deref().unwrap_or(EMPTY), "q"),
         _ => opt_doc(b, "query"),
     };
-    if cx.name == "count" && is_empty(filter) && cx.run.plan.is_empty() {
+    if cx.name == "count" && is_empty(filter) && cx.run.planned.summary.is_empty() {
         return "RECORD_STORE_FAST_COUNT".into();
     }
-    if cx.run.plan != "IDHACK" {
-        return cx.run.plan.clone();
+    if cx.run.planned.summary != "IDHACK" {
+        return cx.run.planned.summary.clone();
     }
     if iter(filter).any(|e| e.key != b"_id" || e.t == DOC && iter(e.v).next().is_some_and(|x| x.key.starts_with(b"$"))) {
         return "IXSCAN { _id: 1 }".into();
@@ -127,7 +127,7 @@ pub fn profile_part(cx: &mut Cx, s: &[u8], took: Duration, failed: Option<&Err>)
     let told = cx.told.unwrap_or_default();
     cx.told = Some(told);
     profile(cx, took, 0, failed);
-    cx.told = Some([cx.run.keys as i64, cx.run.docs as i64, cx.did[0], cx.did[1], cx.did[2], cx.nmod]);
+    cx.told = Some([cx.run.count.keys as i64, cx.run.count.docs as i64, cx.did[0], cx.did[1], cx.did[2], cx.nmod]);
     cx.command = None;
 }
 /// Commands that look for documents. Only these have counts of what they looked at.
@@ -136,7 +136,7 @@ const SEEKS: [&str; 11] = ["find", "aggregate", "getMore", "count", "distinct", 
 const PASSED: [&str; 14] = ["profile", "ping", "listCollections", "listDatabases", "hello", "isMaster", "ismaster", "buildInfo", "buildinfo", "serverStatus", "endSessions", "killOp", "currentOp", "whatsmyuri"];
 /// Records a finished command when its database's profiler wants it.
 pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
-    let op = if cx.run.stored.is_some() { "insert" } else { op_kind(cx.name) };
+    let op = if cx.run.writes.stored.is_some() { "insert" } else { op_kind(cx.name) };
     note_entry(cx, op, took, len, failed);
 }
 /// Records one operation of a bulkWrite, given as it was sent: `s` is the statement of the command it stands for.
@@ -180,7 +180,7 @@ pub fn record(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) -> 
 fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>, part: bool) -> Vec<u8> {
     let keyed = crate::base::work::keys();
     let was = cx.told.unwrap_or_default();
-    let (keys, docs, nmod) = (cx.run.keys as i64 - was[0], cx.run.docs as i64 - was[1], cx.nmod - was[5]);
+    let (keys, docs, nmod) = (cx.run.count.keys as i64 - was[0], cx.run.count.docs as i64 - was[1], cx.nmod - was[5]);
     let did = [cx.did[0] - was[2], cx.did[1] - was[3], cx.did[2] - was[4]];
     let ms = took.as_millis() as i64;
     let mut o = vec![];
@@ -215,18 +215,18 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
     }
     o.int("opid", cx.srv.next_op.load(Relaxed));
     // what was wrong from the start looked at nothing
-    let seeks = SEEKS.contains(&cx.name) && !(failed.is_some() && cx.run.plan.is_empty() && docs == 0);
+    let seeks = SEEKS.contains(&cx.name) && !(failed.is_some() && cx.run.planned.summary.is_empty() && docs == 0);
     if seeks {
         o.int("keysExamined", keys);
         o.int("docsExamined", docs);
     }
-    if cx.run.sorts > 0 {
+    if cx.run.count.sorts > 0 {
         o.bool("hasSortStage", true);
     }
-    if cx.run.spills > 0 {
+    if cx.run.count.spills > 0 {
         o.bool("usedDisk", true);
     }
-    if let Some(n) = cx.run.stored {
+    if let Some(n) = cx.run.writes.stored {
         o.int("ninserted", n);
     }
     // MongoDB runs these as an aggregate on the collection under the view
@@ -254,7 +254,7 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
         _ => {}
     }
     let new = matches!(cx.name, "insert" | "update") || modifies && !removes;
-    if new && did[0] + nmod > 0 || cx.run.stored > Some(0) {
+    if new && did[0] + nmod > 0 || cx.run.writes.stored > Some(0) {
         o.int("keysInserted", keyed[0]);
     }
     if new && nmod > 0 || did[2] > 0 {
@@ -263,7 +263,7 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
     if seeks && given && !matches!(cx.name, "mapReduce" | "mapreduce") {
         o.int("nreturned", cx.nret);
     }
-    if seeks && !matches!(&cx.run.plan[..], "" | "IDHACK" | "EOF") {
+    if seeks && !matches!(&cx.run.planned.summary[..], "" | "IDHACK" | "EOF") {
         // getMore goes by the command that opened its cursor
         let body = origin.unwrap_or(cx.body);
         let name = if origin.is_some() { iter(body).next().map_or("", |e| std::str::from_utf8(e.key).unwrap_or("")) } else { cx.name };

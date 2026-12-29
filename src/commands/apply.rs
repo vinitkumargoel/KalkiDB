@@ -255,7 +255,7 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
         return err(MOVED, "");
     }
     r?;
-    cx.run.changes += 1;
+    cx.run.writes.changes += 1;
     Ok(())
 }
 fn with_uuid(cx: &mut Cx, id: &[u8; 16]) -> Res<Option<Arc<Coll>>> {
