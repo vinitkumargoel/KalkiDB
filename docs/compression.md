@@ -1,7 +1,7 @@
 # Storing more on a small disk
 
-`--compress` makes text, numbers and other ordinary documents take about a quarter of the space, without losing anything. It needs the data on a
-[btrfs](https://btrfs.readthedocs.io) file system, which Debian, Ubuntu, Fedora and most others have, but Red Hat Enterprise Linux and its copies do not. Pictures don't get smaller this way: [see below](#pictures).
+`--compress` makes text, numbers and other ordinary documents take about a quarter to a fifth of the space, without losing anything. It works on any file system. Pictures don't get
+smaller this way: [see below](#pictures).
 
 ```bash
 kalkidb --dbpath /srv/kalkidb/data --compress
@@ -9,81 +9,51 @@ kalkidb --dbpath /srv/kalkidb/data --compress
 
 ## How much it saves
 
-Space on the disk without compression, divided by the space with it:
+The size of full data files before compression, divided by the size after it. Measured on 29 December 2026 with documents made up for the purpose, 64 MB of each kind:
 
 | Data | Times smaller |
 | --- | ---: |
-| Flights (many small documents with the same fields) | 10.6 |
-| Movies | 5.3 |
-| Logs of a web server | 5.2 |
-| Orders | 4.6 |
-| Users, with 80 random letters each | 4.0 |
-| Measurements of sensors | 4.0 |
-| Long texts and nested documents (npm packages) | 3.5 |
-| JPEG as base64 text | 1.3 |
-| JPEG, PNG and WebP as binary | 1.0 |
+| Flights (many small documents with the same fields) | 14.6 |
+| Logs of a web server | 8.3 |
+| Measurements of sensors | 7.7 |
+| Orders | 5.5 |
+| Users, with 80 random letters each | 3.1 |
+| Texts of 100 to 900 words | 2.7 |
 
-Full data files with a mix of the first seven took 4 times less. `tests/shrink.py` checks that every document comes back as it was.
+`tests/shrink.py` checks that every document comes back as it was.
 
 ## How it works
 
-The server writes as it always does. Once a data file is full (64 MB) and on disk, a thread in the background has btrfs compress it with zstd. So the
-newest 64 MB are not compressed yet, and after a large import it takes a moment until the space is free.
+The server writes as it always does. Once a data file is full (64 MB) and on disk, threads in the background write a compressed one and put it in its place. The newest 64 MB are not compressed yet,
+and after a large import it takes a moment until the space is free.
 
-- **Nothing is lost** when the server is killed or the power fails meanwhile: btrfs lets go of the old copy only when the new one is written.
+- A file is compressed in blocks of 64 KB. In each, the values of a field are put next to each other. The names of the fields are kept once, and what can be worked out again, such as checksums, is left out. The rest is compressed with zstd.
+- **Nothing is lost** when the server is killed or the power fails meanwhile. Each block is unpacked once and compared before the file is used, and the new file is on disk before it takes the place of the old one.
 - **Files that would hardly get smaller are left alone**, such as those full of pictures.
-- **Data that is there already** is compressed too, oldest first, when you start with the option. Without the option the files stay as they are, and can be read all the same.
-- `db.serverStatus().kalkidb.segmentsCompressed` counts the files compressed since the start.
-- `du` and `ls` show the size before compression. `df` shows what is taken, and `compsize /srv/kalkidb/data` how well it compresses.
-- Mounting btrfs with `compress` instead of using the option does nothing for the data files: the server reserves their space first, so that a full disk can't stop it, and btrfs
-  does not compress what goes to reserved space.
-- A backup that is copied to another disk is as large as without compression, unless that disk compresses too.
+- **Data that is there already** is compressed too, oldest first, when you start with the option. Without the option compressed files stay as they are, and can be read all the same.
+- **Versions from before this can't open compressed files.** They say so and change nothing. To go back to one, save the data with `mongodump` and restore it there.
+- `db.serverStatus().kalkidb` tells how large the compressed files were before (`bytesBeforeCompression`) and are now (`bytesCompressed`), and how many were compressed since the start (`segmentsCompressed`).
+- On btrfs, files that an older version had the file system compress are compressed again in the new way.
 
 ## What it costs
 
-On a simulated hard disk, as a VPS with 2 cores and 1 GB of memory, with 6 million documents of 290 bytes, one run each on 27 December 2026 (both with commit `7716dd2`, before reads and imports of data larger than memory were made faster):
+Compressing uses all cores but one at the lowest priority, so whoever serves clients goes first. While a file is compressed, up to 64 MB more are needed on the disk.
 
-| | ext4, not compressed | btrfs with `--compress` |
+Documents are unpacked when they are asked for, 64 KB at a time, and stay in memory in up to half of what the machine or container has. As long as what is in use fits there, reads are hardly slower than without
+compression. Beyond that, each document that is not there takes about 0.1 ms of a core to unpack. With 714 MB of data, 4 cores, 500 MB of memory and a disk in memory, the mean of
+two runs each on 29 December 2026:
+
+| | not compressed | compressed |
 | --- | ---: | ---: |
-| Space on the disk | 1,866 MB | 756 MB |
-| Import, documents a second | 41,500 | 25,400 |
-| Insert, 64 clients | 18,700/s | 12,700/s |
-| Insert with `j: true`, 1 client | 131/s | 24/s |
-| Insert with `j: true`, 64 clients | 1,109/s | 660/s |
-| Update across all data, 64 clients | 270/s | 241/s |
-| Read by `_id` across all data, 1 client | 156/s | 210/s |
-| Reading the whole collection | 15 s | 6 s |
-| Start | 23 s | 14 s |
+| Space on the disk | 737 MB | 183 MB |
+| Read by `_id`, 4 clients | 3,661/s | 3,306/s |
+| The slowest 1% of these took at least | 2.7 ms | 3.6 ms |
+| Reading all collections, whose documents lie mixed in the files | 622 MB/s | 233 MB/s |
+| Start | 1.0 s | 1.5 s |
 
-Reads from the disk get faster, because there is less to read. **Writes get slower**, most of all single ones with `j: true`: btrfs needs
-several places on the disk for each flush. These documents hold 80 random letters each, so yours probably shrink more.
+With enough memory for all of it, importing the same data took place at 289 MB/s without and 198 MB/s with compression, which goes on meanwhile. Reads by `_id` were 3,616 and 3,402 a second then (one run each).
 
-On a fast disk with the data in memory, inserts and updates were about 10% slower while files were being compressed, and reads were as fast as before.
-
-## Setting it up
-
-With a disk, a volume of your provider or a partition that has nothing on it yet (`mkfs` deletes everything there):
-
-```bash
-sudo apt install btrfs-progs
-sudo mkfs.btrfs /dev/vdb
-sudo mkdir -p /srv/kalkidb
-echo '/dev/vdb /srv/kalkidb btrfs noatime,nofail 0 0' | sudo tee -a /etc/fstab
-sudo mount /srv/kalkidb
-```
-
-Without one, a large file can take its place. It has a fixed size, here 30 GB:
-
-```bash
-sudo fallocate -l 30G /srv/kalkidb.img
-sudo mkfs.btrfs /srv/kalkidb.img
-sudo mkdir -p /srv/kalkidb
-echo '/srv/kalkidb.img /srv/kalkidb btrfs loop,noatime,nofail 0 0' | sudo tee -a /etc/fstab
-sudo mount /srv/kalkidb
-```
-
-To move your data there, stop the server, `sudo cp -a <old folder> /srv/kalkidb/data`, and start it with the new `--dbpath` and `--compress`. Keep the old folder until
-you have seen that everything is there. In Docker, mount the new folder as `/data` and add `--compress` behind the name of the image.
+A real disk is slower than this one and there is less to read from it, which makes up for some of that.
 
 ## Pictures
 

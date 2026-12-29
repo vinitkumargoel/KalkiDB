@@ -61,7 +61,7 @@ What to know before you move an application over. [compatibility.md](compatibili
 - **A document holds 16 MB at most**, as in MongoDB, and every change to one writes all of it again. [Images and websites](images-and-websites.md) says
   what that means for large files.
 - **A text index lives in memory too**, and can take more than the text itself: 1.4 times as much in one test.
-- **Data files are compressed only on btrfs**, with `--compress`. [compression.md](compression.md) says how much it saves and how to set it up.
+- **Data files are compressed only with `--compress`**, and once they are full. [compression.md](compression.md) says how much it saves and what it costs.
 - At most 512 GB of data files.
 - **Going back to an older version** works while the format of the data files is the same. Data files say which format and features they
   need, and a version that doesn't know them refuses to start, says so, and leaves the data as it is.
