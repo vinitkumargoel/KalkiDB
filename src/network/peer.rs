@@ -1,0 +1,186 @@
+//! Talks to other members: one connection, one command at a time, always with a limit on how long that may take.
+use crate::types::bson::*;
+use crate::commands::cmd::{EXHAUST, MORE_TO_COME};
+use crate::replication::config::host_port;
+use crate::base::err::*;
+use crate::base::sys;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
+
+pub const UNREACHABLE: i32 = 6;
+/// How often a wait looks whether it still makes sense.
+const LOOK: Duration = Duration::from_millis(50);
+/// The largest answer taken from another member.
+const MOST: usize = 128 << 20;
+
+pub struct Peer {
+    line: Line,
+    /// The other side sends another answer without being asked, once it has one.
+    pub more: bool,
+}
+enum Line {
+    Plain(TcpStream),
+    Tls(Box<crate::network::tls::Line>),
+}
+impl Line {
+    fn sock(&self) -> &TcpStream {
+        match self {
+            Line::Plain(s) => s,
+            Line::Tls(s) => &s.sock,
+        }
+    }
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Line::Plain(s) => s.read(b),
+            Line::Tls(s) => s.read(b),
+        }
+    }
+    fn write(&mut self, b: &[u8]) -> std::io::Result<()> {
+        match self {
+            Line::Plain(s) => s.write_all(b),
+            Line::Tls(s) => s.write_all(b).and_then(|_| s.flush()),
+        }
+    }
+}
+/// Does this error say that the machine is there, but no server at that port?
+pub fn refused(e: &Err) -> bool {
+    e.code == UNREACHABLE && e.msg == std::io::Error::from_raw_os_error(libc::ECONNREFUSED).to_string()
+}
+fn lost<T>(e: std::io::Error) -> Res<T> {
+    err(UNREACHABLE, e.to_string())
+}
+impl Peer {
+    pub fn dial(host: &str, most: Duration) -> Res<Peer> {
+        let (h, p) = host_port(host)?;
+        let mut last = None;
+        for a in (&h[..], p).to_socket_addrs().or_else(lost)? {
+            match TcpStream::connect_timeout(&a, most) {
+                Ok(sock) => {
+                    let _ = sock.set_nodelay(true);
+                    let line = match crate::network::tls::dial(&h, sock).or_else(|e| err(UNREACHABLE, e))? {
+                        Ok(t) => Line::Tls(Box::new(t)),
+                        Err(sock) => Line::Plain(sock),
+                    };
+                    let mut p = Peer { line, more: false };
+                    crate::commands::auth::join(&mut |b| p.call(b, most))?;
+                    return Ok(p);
+                }
+                // one address may refuse because the server listens on another, so any other error says more
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused && last.is_some() => {}
+                Err(e) => last = Some(e),
+            }
+        }
+        lost(last.unwrap_or(std::io::Error::other("no address for that name")))
+    }
+    /// The connection of a program to a server, which has nothing to do with the members of a set.
+    pub fn over(sock: TcpStream, tls: Option<(std::sync::Arc<rustls::ClientConfig>, &str)>) -> Res<Peer> {
+        let line = match tls {
+            Some((c, host)) => Line::Tls(Box::new(crate::network::tls::line(c, host, sock).or_else(|e| err(UNREACHABLE, e))?)),
+            None => Line::Plain(sock),
+        };
+        Ok(Peer { line, more: false })
+    }
+    /// Sends a command and waits for its answer. After an error other than the command's own, the connection is of no more use.
+    pub fn call(&mut self, body: &[u8], most: Duration) -> Res<Vec<u8>> {
+        self.call_while(body, most, &|| true)
+    }
+    /// The same, for as long as `go` says so.
+    pub fn call_while(&mut self, body: &[u8], most: Duration, go: &dyn Fn() -> bool) -> Res<Vec<u8>> {
+        self.call_on(body, 0, most, go)
+    }
+    /// The same for a command that may get several answers: after one that said that more come, this only waits for the next.
+    pub fn call_more(&mut self, body: &[u8], most: Duration, go: &dyn Fn() -> bool) -> Res<Vec<u8>> {
+        self.call_on(body, EXHAUST, most, go)
+    }
+    fn call_on(&mut self, body: &[u8], flags: u32, most: Duration, go: &dyn Fn() -> bool) -> Res<Vec<u8>> {
+        let end = Instant::now() + most;
+        if !self.more {
+            self.send_as(body, &[], flags, most)?;
+        } else if flags & EXHAUST == 0 {
+            return err(UNREACHABLE, "an answer to an earlier command is still on its way");
+        }
+        let d = self.recv(end, go)?;
+        if get(&d, b"ok").is_some_and(|k| k.truthy()) {
+            return Ok(d);
+        }
+        err(opt_int(&d, "code", 8) as i32, opt_str(&d, "errmsg").unwrap_or("failed"))
+    }
+    /// Sends a command, with lists of documents beside it.
+    pub fn send(&mut self, body: &[u8], seqs: &[(&str, &[u8])], most: Duration) -> Res<()> {
+        self.send_as(body, seqs, 0, most)
+    }
+    fn send_as(&mut self, body: &[u8], seqs: &[(&str, &[u8])], flags: u32, most: Duration) -> Res<()> {
+        let more: usize = seqs.iter().map(|(k, d)| k.len() + d.len() + 6).sum();
+        let mut m = Vec::with_capacity(body.len() + 21 + more);
+        m.extend_from_slice(&((body.len() + 21 + more) as u32).to_le_bytes());
+        m.extend_from_slice(&1u32.to_le_bytes());
+        m.extend_from_slice(&0u32.to_le_bytes());
+        m.extend_from_slice(&2013u32.to_le_bytes());
+        m.extend_from_slice(&flags.to_le_bytes());
+        m.push(0);
+        m.extend_from_slice(body);
+        for (k, d) in seqs {
+            m.push(1);
+            m.extend_from_slice(&((k.len() + d.len() + 5) as u32).to_le_bytes());
+            m.extend_from_slice(k.as_bytes());
+            m.push(0);
+            m.extend_from_slice(d);
+        }
+        self.line.sock().set_write_timeout(Some(most)).or_else(lost)?;
+        self.line.sock().set_read_timeout(Some(most)).or_else(lost)?; // a handshake reads as well
+        self.line.write(&m).or_else(lost)
+    }
+    /// Waits for the answer to what was sent, whatever it says.
+    pub fn recv(&mut self, end: Instant, go: &dyn Fn() -> bool) -> Res<Vec<u8>> {
+        let mut head = [0; 21];
+        self.fill(&mut head, end, go)?;
+        let len = rd32(&head) as usize;
+        if !(26..=MOST).contains(&len) || rd32(&head[12..]) != 2013 {
+            return err(UNREACHABLE, "the other side answered something else than a message");
+        }
+        self.more = rd32(&head[16..]) & MORE_TO_COME != 0;
+        let mut d = vec![0; len - 21];
+        self.fill(&mut d, end, go)?;
+        if validate(&d).map_or(0, <[u8]>::len) != d.len() {
+            return err(UNREACHABLE, "the answer is damaged");
+        }
+        Ok(d)
+    }
+    pub fn fd(&self) -> sys::Sock {
+        sys::sock(self.line.sock())
+    }
+    /// Is an idle connection still open, with nothing in it?
+    pub fn quiet(&mut self) -> bool {
+        // TLS may have read a second answer along with the first
+        if let Line::Tls(s) = &mut self.line
+            && s.conn.process_new_packets().is_ok_and(|n| n.plaintext_bytes_to_read() > 0)
+        {
+            return false;
+        }
+        let s = self.line.sock();
+        let _ = s.set_nonblocking(true);
+        let r = s.peek(&mut [0]);
+        let _ = s.set_nonblocking(false);
+        matches!(r, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    }
+    fn fill(&mut self, mut b: &mut [u8], end: Instant, go: &dyn Fn() -> bool) -> Res<()> {
+        while !b.is_empty() {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return err(UNREACHABLE, "no answer in time");
+            }
+            if !go() {
+                return err(UNREACHABLE, "no longer needed");
+            }
+            self.line.sock().set_read_timeout(Some(left.min(LOOK))).or_else(lost)?;
+            match self.line.read(b) {
+                Ok(0) => return err(UNREACHABLE, "connection closed"),
+                Ok(n) => b = &mut b[n..],
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted | std::io::ErrorKind::TimedOut) => {}
+                Err(e) => return lost(e),
+            }
+        }
+        Ok(())
+    }
+}

@@ -16,7 +16,7 @@ zstd-safe.workspace = true
 psm = { workspace = true, optional = true }
 
 # Memory for the server on Alpine, whose own C library is slow at handing it out to several threads. The versions are fixed because
-# src/sys/linux.rs sets options by number
+# src/base/sys/linux.rs sets options by number
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = { version = "=0.1.52", default-features = false }
 libmimalloc-sys = { version = "=0.1.49", default-features = false, features = ["extended"] }

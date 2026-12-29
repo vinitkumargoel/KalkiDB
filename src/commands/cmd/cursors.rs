@@ -1,0 +1,531 @@
+//! Cursors: keeping one, its further batches (getMore), and ending it (killCursors).
+use super::*;
+/// Writes the first batch and keeps the cursor when there may be more.
+pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bool, light: bool, o: &mut Vec<u8>) -> Res<()> {
+    let keep = opt_bool(cx.body, "noCursorTimeout", false);
+    let tails = match &kind {
+        Kind::Agg(a) => a.tails(),
+        Kind::Find(c, _) => c.follows(),
+        Kind::Far(m, ..) => m.tails(),
+        _ => false,
+    };
+    let mut cur = Box::new(Cur {
+        kind,
+        ns,
+        db: cx.db.into(),
+        owner: cx.sess.users.clone(),
+        needs: vec![],
+        session: get(opt_doc(cx.body, "lsid"), b"id").map(|i| i.v.to_vec()),
+        used: Instant::now(),
+        born: Instant::now(),
+        batches: 0,
+        left: None,
+        given: 0,
+        keep,
+        light: light || tails,
+        each: 0,
+        now: expr::now(),
+        tails,
+        waits: tails && (cx.name == "aggregate" || opt_bool(cx.body, "awaitData", false)),
+        plan: String::new(),
+        command: vec![],
+        at: if router::on() { router::moment() } else { cx.run.view.as_ref().filter(|v| v.told).map(|v| v.snap.ts) },
+        view: cx.run.view.clone().filter(|v| v.txn.is_none()),
+        tells: mesh::part() == Part::Shard && get(cx.body, b"_asks").is_some(),
+        txn: txn_number(cx.body),
+        api: cx.api(),
+        rule: collation::current(),
+        options: router::options(),
+        held: vec![],
+    });
+    let c = o.begin_el(DOC, b"cursor");
+    let (ns, time) = (cur.ns.clone(), cur.at);
+    let bulk = cx.name == "bulkWrite";
+    let lead = cx.name.starts_with("list") || bulk || matches!(&cur.kind, Kind::Agg(a) if a.lead); // these name the cursor before its documents, as in MongoDB
+    let mut at = 0;
+    if lead {
+        o.i64("id", 0);
+        at = o.len() - 8;
+        if !bulk {
+            o.str("ns", &ns);
+        }
+    }
+    let a = o.begin_el(ARRAY, b"firstBatch");
+    let more = batch == 0 && !single && !matches!(&cur.kind, Kind::List(v, _) if v.is_empty()) || cur.fill(cx, batch, None, o)?;
+    o.end(a);
+    let resume = if let Kind::Agg(a) = &cur.kind { a.token() } else { None };
+    let mut id = 0;
+    if more && !single {
+        id = (expr::random_u64() >> 1) as i64;
+        if cx.srv.auth {
+            cur.needs = if cx.name == "find" { vec![(cx.db.into(), cx.arg.as_str().unwrap_or("").into(), "find")] } else { std::mem::take(&mut cx.needs) };
+        }
+        cur.plan = cx.run.plan.clone();
+        // the profiler may be turned on while the cursor is open
+        cur.command = shown(cx.name, cx.body);
+        cx.cursor.0 = id;
+        cur.batches = 1;
+        cur.left = cx.run.deadline.filter(|_| !cur.waits).map(|d| d.saturating_duration_since(Instant::now()));
+        cur.rest();
+        cx.srv.cursors.lock().unwrap().insert(id, cur);
+        cx.stats.add(status::CURSORS, 1);
+        cx.open = true;
+    }
+    if let Some(t) = resume {
+        t.put("postBatchResumeToken", o);
+    }
+    if lead {
+        o[at..at + 8].copy_from_slice(&id.to_le_bytes());
+    } else {
+        o.i64("id", id);
+    }
+    if !lead || bulk {
+        o.str("ns", &ns);
+    }
+    if let Some(t) = time.filter(|_| cx.run.plan != "EOF") {
+        o.raw(TS, b"atClusterTime", &t.to_le_bytes());
+    }
+    o.end(c);
+    varies(o);
+    shard::tell_rule(cx, o);
+    Ok(())
+}
+/// Tells a router not to keep the answer for the next time it asks the same.
+fn varies(o: &mut Vec<u8>) {
+    if work::varied() && mesh::part() == Part::Shard {
+        o.bool("_varies", true);
+    }
+}
+/// The number of the transaction a command belongs to.
+fn txn_number(b: &[u8]) -> Option<i64> {
+    get(b, b"autocommit").and_then(|_| get(b, b"txnNumber")).and_then(|n| n.as_i64())
+}
+impl Drop for Cur {
+    fn drop(&mut self) {
+        if self.batches > 0 {
+            status::cursor_ends(self.born.elapsed().as_secs(), self.batches > 1);
+        }
+    }
+}
+impl Cur {
+    /// Will be left alone until the client asks for more.
+    fn rest(&mut self) {
+        match &mut self.kind {
+            Kind::Find(c, _) => c.rest(),
+            Kind::Agg(a) => a.cursor.iter_mut().for_each(Cursor::rest),
+            _ => {}
+        }
+    }
+    /// Adds up to n documents to the array being written. False at the end.
+    fn fill(&mut self, cx: &mut Cx, n: usize, wait: Option<i64>, o: &mut Vec<u8>) -> Res<bool> {
+        // MongoDB counts what comes before the documents too
+        let head = match (&self.kind, self.batches) {
+            (_, 1..) => 57,
+            (Kind::Find(..), _) => 58,
+            _ => 53,
+        };
+        let start = o.len();
+        let tells = self.tells;
+        // With little memory replies are smaller, as many clients may be slow to take theirs. The next batch has the rest, if there is one.
+        let most = BATCH_BYTES.min((work::machine() / 32).max(1 << 20) as usize);
+        let last = || cx.name == "find" && opt_bool(cx.body, "singleBatch", false);
+        let most = if most < BATCH_BYTES && last() { BATCH_BYTES } else { most };
+        let full = |o: &[u8], doc: usize| o.len() - start + doc + head > most;
+        let mut i = 0;
+        if n == 0 {
+            return Ok(!matches!(&self.kind, Kind::List(v, _) if v.is_empty()));
+        }
+        let db = &cx.srv.db;
+        let more = match &mut self.kind {
+            Kind::Find(c, p) => {
+                let m = if p.is_some() { c.q.filter.clone() } else { M::True };
+                let rids = c.rids;
+                if !self.held.is_empty() {
+                    o.raw(DOC, &idx(i), &self.held);
+                    i += 1;
+                    if i == n {
+                        self.held.clear();
+                        cx.nret = 1;
+                        self.given += 1;
+                        return Ok(!c.done);
+                    }
+                }
+                let mut left = vec![];
+                let cmd = if cx.name == "getMore" { "getMore" } else { "find" };
+                c.each(db, &mut cx.run, &mut |rid, d| {
+                    crate::base::spare::room(o, d.len() + 64);
+                    let before = o.len();
+                    o.raw(DOC, &idx(i), &[]);
+                    let at = o.len();
+                    exec::emit(d, p, &m, o)?;
+                    if rids {
+                        o.pop();
+                        o.i64("$recordId", rid as i64 + 1);
+                        o.end(at);
+                    }
+                    if tells {
+                        meta::tag(o, at, &meta::now());
+                    }
+                    if i > 0 && full(&o[..before], o.len() - at) {
+                        left = o.split_off(at);
+                        o.truncate(before);
+                        return Ok(false);
+                    }
+                    if i > 0 && o.len() - start > LONG {
+                        work::pool()?; // a first batch can still start over there
+                    }
+                    i += 1;
+                    Ok(i < n)
+                })
+                .map_err(|e| e.during(cmd, &self.ns))?;
+                self.held = left;
+                self.each = (o.len() - start) / i.max(1);
+                !c.done || !self.held.is_empty()
+            }
+            Kind::Agg(a) => {
+                let cmd = if cx.name == "getMore" { "getMore" } else { "aggregate" };
+                let mut env = Env::new(cx.srv, &mut cx.run, &self.db);
+                a.tells = tells;
+                let more = loop {
+                    if i >= n {
+                        // a stream that has come to its end says so in the next batch
+                        break a.tails() || !a.finished();
+                    }
+                    let Some(d) = a.next(&mut env, n - i).map_err(|e| e.during(cmd, &self.ns))? else { break a.dry };
+                    if i > 0 && full(o, d.len()) {
+                        break true;
+                    }
+                    crate::base::spare::room(o, d.len() + 64);
+                    o.raw(DOC, &idx(i), d);
+                    if tells {
+                        let at = o.len() - d.len();
+                        meta::tag(o, at, a.known());
+                    }
+                    a.took();
+                    i += 1;
+                };
+                a.rest();
+                more
+            }
+            Kind::Far(m, p, met) => {
+                let mut left = std::mem::take(&mut self.held);
+                if !left.is_empty() {
+                    o.raw(DOC, &idx(i), &left);
+                    left.clear();
+                    i += 1;
+                }
+                let more = i >= n
+                    || m.each(n - i, wait.filter(|_| i == 0), &mut |d| {
+                        let before = o.len();
+                        o.raw(DOC, &idx(i), &[]);
+                        let at = o.len();
+                        exec::emit(d, p, met, o)?;
+                        if i > 0 && full(&o[..before], o.len() - at) {
+                            left = o.split_off(at);
+                            o.truncate(before);
+                            return Ok(false);
+                        }
+                        i += 1;
+                        Ok(i < n)
+                    })?;
+                self.held = left;
+                more || !self.held.is_empty()
+            }
+            Kind::List(v, at) => {
+                while i < n && *at < v.len() && (i == 0 || !full(o, v[*at].len())) {
+                    o.raw(DOC, &idx(i), &v[*at]);
+                    *at += 1;
+                    i += 1;
+                }
+                *at < v.len()
+            }
+        };
+        cx.nret = i as i64;
+        self.given += i as i64;
+        Ok(more)
+    }
+    /// May a batch of up to n documents take long to put together? The size of the documents is a guess.
+    fn long(&self, n: usize) -> bool {
+        match &self.kind {
+            Kind::Find(c, _) if self.light && !self.tails => {
+                let (count, bytes) = c.size;
+                let most = if c.left < 0 { count } else { count.min(c.left as usize) };
+                let n = most.min(n);
+                n > BUDGET as usize || n.saturating_mul(self.each.max(bytes / count.max(1))) > LONG
+            }
+            _ => !self.light,
+        }
+    }
+    /// What currentOp tells about it. `op`: the operation that reads on with it.
+    fn about(&self, id: i64, op: Option<i64>) -> Vec<u8> {
+        let ago = |t: Instant| exec::now_ms() - t.elapsed().as_millis() as i64;
+        oplog::doc(|o| {
+            o.i64("cursorId", id);
+            o.raw(DATE, b"createdDate", &ago(self.born).to_le_bytes());
+            o.raw(DATE, b"lastAccessDate", &ago(self.used).to_le_bytes());
+            o.i64("nDocsReturned", self.given);
+            o.i64("nBatchesReturned", self.batches as i64);
+            o.bool("noCursorTimeout", self.keep);
+            o.bool("tailable", self.tails);
+            o.bool("awaitData", self.waits);
+            o.doc("originatingCommand", &self.command);
+            if let Some(op) = op {
+                o.i64("operationUsingCursorId", op);
+            }
+            if let Kind::Agg(a) = &self.kind
+                && let Some(t) = a.token()
+            {
+                let x = o.begin_el(DOC, b"changeStreams");
+                o.raw(TS, b"optime", &t.ts.to_le_bytes());
+                o.end(x);
+            }
+        })
+    }
+    fn summary(&self) -> &str {
+        if self.plan.is_empty() { "QUEUED_DATA" } else { &self.plan }
+    }
+    /// The entry of $currentOp for a cursor that nobody uses just now.
+    pub fn idle(&self, id: i64, me: &str) -> Vec<u8> {
+        oplog::doc(|o| {
+            o.str("type", "idleCursor");
+            o.str("host", me);
+            o.str("ns", &self.ns);
+            if let Some(s) = &self.session {
+                let x = o.begin_el(DOC, b"lsid");
+                o.raw(BIN, b"id", s);
+                o.raw(BIN, b"uid", &[&[32, 0, 0, 0, 0][..], &txn::user_of(&self.owner)].concat());
+                o.end(x);
+            }
+            if !self.owner.is_empty() {
+                crate::commands::admin::put_users(o, "effectiveUsers", &self.owner);
+            }
+            o.str("planSummary", self.summary());
+            o.doc("cursor", &self.about(id, None));
+        })
+    }
+}
+pub(super) fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let id = match cx.arg {
+        e if e.t == I64 => e.as_i64().unwrap(),
+        e if e.t == NULL => return err(40414, "BSON field 'getMore.getMore' is missing but a required field"),
+        e => return err(TYPE, format!("BSON field 'getMore.getMore' is the wrong type '{}', expected type 'long'", type_name(e.t))),
+    };
+    match opt_str(cx.body, "collection") {
+        Some("") => return err(73, "Collection names cannot be empty"),
+        Some(c) if c.starts_with('.') => return err(73, format!("Collection names cannot start with '.': {c}")),
+        Some(c) if c.contains('\0') => return err(73, "Collection names cannot have embedded null characters"),
+        Some(_) => {}
+        None => return err(40414, "BSON field 'getMore.collection' is missing but a required field"),
+    }
+    let batch = match opt_int(cx.body, "batchSize", 0) {
+        0 => usize::MAX,
+        n if n < 0 => return bad("Batch size for getMore must be nonnegative"),
+        n => n as usize,
+    };
+    let turn = cx.srv.news.turn.load(SeqCst);
+    let (mut cur, bulky) = {
+        let mut all = cx.srv.cursors.lock().unwrap();
+        let Some(c) = all.get(&id) else { return err(CURSOR_NOT_FOUND, format!("cursor id {id} not found")) };
+        if cx.srv.auth && c.owner != cx.sess.users {
+            return err(UNAUTHORIZED, format!("cursor id {id} was not created by the authenticated user"));
+        }
+        if c.ns != format!("{}.{}", cx.db, opt_str(cx.body, "collection").unwrap_or("")) {
+            return err(UNAUTHORIZED, format!("Requested getMore on namespace '{}.{}', but cursor belongs to a different namespace {}", cx.db, opt_str(cx.body, "collection").unwrap_or(""), c.ns));
+        }
+        if cx.srv.auth && !c.needs.iter().all(|(db, n, act)| cx.may(&On::Ns(db, n), act)) {
+            return err(UNAUTHORIZED, format!("not authorized for getMore with cursor id {id}"));
+        }
+        let mine = get(opt_doc(cx.body, "lsid"), b"id").map(|i| i.v);
+        if c.session.as_deref() != mine {
+            let show = |s: &[u8]| hex(&s[5.min(s.len())..]);
+            return match (&c.session, mine) {
+                (None, Some(m)) => err(50736, format!("Cannot run getMore on cursor {id}, which was not created in a session, in session {}", show(m))),
+                (Some(s), None) => err(50737, format!("Cannot run getMore on cursor {id}, which was created in session {}, without an lsid", show(s))),
+                (s, m) => err(50738, format!("Cannot run getMore on cursor {id}, which was created in session {}, in session {}", show(s.as_deref().unwrap_or(&[])), show(m.unwrap_or(&[])))),
+            };
+        }
+        let mine = txn_number(cx.body);
+        if c.txn != mine {
+            return match (c.txn, mine) {
+                (None, m) => err(50739, format!("Cannot run getMore on cursor {id}, which was not created in a transaction, in transaction {}", m.unwrap_or(-1))),
+                (Some(t), None) => err(50740, format!("Cannot run getMore on cursor {id}, which was created in transaction {t}, without a txnNumber")),
+                (Some(t), Some(m)) => err(50741, format!("Cannot run getMore on cursor {id}, which was created in transaction {t}, in transaction {m}")),
+            };
+        }
+        let api = cx.api();
+        if c.api != api {
+            return err(347, format!("API parameter mismatch: getMore used params {}, the cursor-creating command used {}", txn::braced(&api), txn::braced(&c.api)));
+        }
+        if !c.waits && get(cx.body, b"maxTimeMS").is_some_and(|e| e.t != NULL) {
+            return bad("cannot set maxTimeMS on getMore command for a non-awaitData cursor");
+        }
+        let long = c.long(batch);
+        if long {
+            cx.run.heavy()?; // before the cursor moves: a batch cannot start over
+        } else if !cx.run.pooled() && matches!(c.kind, Kind::Find(..)) {
+            // later it would have to wait for the collection however long that takes
+            let ns = c.ns.clone();
+            if let Some(c) = cx.srv.db.any(&ns)? {
+                drop(c.look()?);
+            }
+        }
+        let bulky = long && c.light;
+        (all.remove(&id).unwrap(), bulky)
+    };
+    // an application's own threads are as many as it wants
+    if bulky && !cfg!(feature = "embed") {
+        work::bulky()?;
+    }
+    if cx.srv.db.profiling.load(Relaxed) {
+        cx.cursor = (id, Some(cur.command.clone()).filter(|c| !c.is_empty()));
+    }
+    // for a cursor that waits for more, the time limit is how long
+    let wait = get(cx.body, b"maxTimeMS").and_then(|e| e.as_i64()).filter(|n| *n > 0).map(|n| Duration::from_millis(n as u64));
+    if cur.waits {
+        // with other members that rings those who wait, this command too, and happens after each flush anyway
+        cx.srv.repl.iter().filter(|r| !r.several()).for_each(|r| r.commit(cx.srv));
+        cx.run.deadline = None;
+        work::until(None); // or a moment's delay ends the cursor
+    } else if let Some(left) = cur.left {
+        cx.run.deadline = Some(Instant::now() + left);
+        work::until(cx.run.deadline);
+        failpoint::time()?;
+    }
+    cx.streaming = matches!(&cur.kind, Kind::Agg(a) if a.token().is_some());
+    if failpoint::any() {
+        failpoint::cursor()?;
+    }
+    work::pin();
+    cx.run.budget = i64::MAX;
+    expr::set_now(cur.now);
+    cx.srv.db.any(&cur.ns)?; // counts for top
+    cx.ns = Some(cur.ns.clone());
+    cx.run.plan = cur.plan.clone();
+    if cx.run.pooled()
+        && let Some(i) = cx.srv.ops.lock().unwrap().values().find(|i| i.conn == cx.sess.id)
+    {
+        *i.cursor.lock().unwrap() = (cur.summary().into(), cur.about(id, Some(i.id)));
+    }
+    cur.batches += 1;
+    if cur.view.is_some() {
+        cx.run.view = cur.view.clone();
+    }
+    collation::set(cur.rule);
+    // before it looks, so that nothing is missed that comes meanwhile
+    let stands = match &cur.kind {
+        Kind::Find(c, _) if cur.waits && cur.view.is_none() => c.stands(),
+        _ => None,
+    };
+    if router::on() {
+        router::resume(&cur.options, cx.body);
+    }
+    let c = o.begin_el(DOC, b"cursor");
+    let a = o.begin_el(ARRAY, b"nextBatch");
+    let more = cur.fill(cx, batch, wait.map(|w| w.as_millis() as i64), o)?;
+    o.end(a);
+    if let Kind::Agg(a) = &cur.kind {
+        if let Some(t) = a.token() {
+            t.put("postBatchResumeToken", o);
+        }
+        if a.invalidated() && !more {
+            o.bool("invalidated", true);
+        }
+    }
+    o.i64("id", if more { id } else { 0 });
+    o.str("ns", &cur.ns);
+    if let Some(t) = cur.at {
+        o.raw(TS, b"atClusterTime", &t.to_le_bytes());
+    }
+    o.end(c);
+    varies(o);
+    if more {
+        cur.used = Instant::now();
+        cur.left = cur.left.and(cx.run.deadline).map(|d| d.saturating_duration_since(cur.used));
+        let tells = if let Kind::Agg(a) = &mut cur.kind { a.tells(cx.nret > 0) } else { false };
+        // (the shard of a router's tailable cursor has waited this long already)
+        let waits = cx.nret == 0 && cur.waits && !tells && !matches!(cur.kind, Kind::Far(..));
+        if waits {
+            // it is in use until the command looks again, however soon others are taken for forgotten
+            cur.used = news::look(cx.until.unwrap_or(cur.used + wait.unwrap_or(Duration::from_secs(1))));
+        }
+        let place = match &cur.kind {
+            Kind::Agg(a) => a.watches().map(|(s, seen)| Place::Scope(s.into(), seen)),
+            _ => stands.map(|(c, ver)| Place::Tail(c, ver)),
+        };
+        cx.news = place.filter(|_| waits).map(|p| cx.srv.news.watch(p, turn));
+        {
+            let mut all = cx.srv.cursors.lock().unwrap();
+            // whoever ended it meanwhile did not find it there
+            if cx.run.killed.as_ref().is_some_and(|k| k.load(SeqCst)) {
+                return err(INTERRUPTED, "operation was interrupted");
+            }
+            cur.rest();
+            all.insert(id, cur);
+        }
+        cx.open = true;
+        if waits && let Some(wait) = cx.later(wait.unwrap_or(Duration::from_secs(1))) {
+            return Err(wait);
+        }
+    }
+    Ok(())
+}
+pub(super) fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let (mut gone, mut none) = (vec![], vec![]);
+    cx.ns()?; // which collection it names makes no difference
+    let ids = get(cx.body, b"cursors").filter(|e| e.t != NULL);
+    let Some(all) = &ids else { return err(40414, "BSON field 'killCursors.cursors' is missing but a required field") };
+    if let Some(e) = all.items().find(|e| e.t != I64 && !e.is_nullish()) {
+        return err(TYPE, format!("BSON field 'killCursors.cursors.{}' is the wrong type '{}', expected type 'long'", String::from_utf8_lossy(e.key), type_name(e.t)));
+    }
+    // the command that has a cursor just now
+    let user = |id: i64| cx.srv.ops.lock().unwrap().values().find(|i| i.kind == "getmore" && opt_int(&i.command, "getMore", 0) == id).cloned();
+    if cx.srv.auth {
+        // The namespace of a cursor that is someone else's: of the command that has it just now, or of the cursor itself. The one
+        // that killCursors names says nothing about either.
+        let foreign = |cx: &Cx, id: i64| {
+            let kept = cx.srv.cursors.lock().unwrap().get(&id).map(|c| (c.owner != cx.sess.users, c.ns.clone()));
+            let run = user(id).map(|i| (i.users != cx.sess.users, i.ns.clone()));
+            // of the one that is foreign: a getMore of one's own on it says only what its sender wrote
+            kept.filter(|k| k.0).or(run.filter(|r| r.0)).map(|x| x.1)
+        };
+        for id in ids.iter().flat_map(|e| e.items()) {
+            let Some(ns) = foreign(cx, id.as_i64().unwrap_or(0)) else { continue };
+            // the right on the cluster covers every cursor; for a list of collections it is the database that counts
+            if !cx.may(&On::Cluster, "killAnyCursor") {
+                let (db, coll) = ns.split_once('.').unwrap_or((&ns, ""));
+                cx.need(if coll == "$cmd.listCollections" { On::Db(db) } else { On::Ns(db, coll) }, "killAnyCursor")?;
+            }
+        }
+    }
+    for id in ids.iter().flat_map(|e| e.items()).filter_map(|e| e.as_i64()) {
+        let mut all = cx.srv.cursors.lock().unwrap();
+        let mine = get(opt_doc(cx.body, "lsid"), b"id").map(|i| i.v);
+        if let (Some(now), Some(c)) = (txn_number(cx.body), all.get(&id)) {
+            let show = |s: Option<&[u8]>| s.map_or("(None)".into(), |s| hex(&s[5.min(s.len())..]));
+            if c.session.as_deref() != mine {
+                return err(8912345, format!("tried to kill a cursor {id} belonging to session {} while in txn {now} of session {}", show(c.session.as_deref()), show(mine)));
+            }
+            if c.txn != Some(now) {
+                return err(8912321, format!("tried to kill a cursor {id} belonging to txn {} while in txn {now} of session {}", c.txn.map_or("(None)".into(), |t| t.to_string()), show(mine)));
+            }
+        }
+        let c = all.remove(&id);
+        if c.is_some() {
+            drop(all);
+            drop(c);
+            gone.push(V::i64(id));
+        } else if let Some(i) = user(id) {
+            i.killed.store(true, SeqCst); // with the table locked, so that the cursor does not come back
+            gone.push(V::i64(id));
+        } else {
+            none.push(V::i64(id));
+        }
+    }
+    if !gone.is_empty() {
+        cx.srv.ring(); // a getMore may wait with one of them
+    }
+    for (k, v) in [("cursorsKilled", gone), ("cursorsNotFound", none), ("cursorsAlive", vec![]), ("cursorsUnknown", vec![])] {
+        o.raw(ARRAY, k.as_bytes(), &V::array(v).b);
+    }
+    Ok(())
+}

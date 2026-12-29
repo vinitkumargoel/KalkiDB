@@ -96,7 +96,7 @@ static void give(Job *j) {
   j->next = NULL; *l->last = j; l->last = &j->next; waiting++;
   if (waiting > idle && l->running < l->most && threads < MOST_THREADS + MOST_WAITS) {
     // the application's signals are for its own threads. Not those a thread brings upon itself: where the one for a file that can't
-    // be read is blocked, it ends the process, whatever handles it (see src/fail.rs).
+    // be read is blocked, it ends the process, whatever handles it (see src/base/fail.rs).
     sigset_t most, was; sigfillset(&most); sigdelset(&most, SIGBUS); sigdelset(&most, SIGSEGV); sigdelset(&most, SIGILL); sigdelset(&most, SIGFPE);
     pthread_sigmask(SIG_SETMASK, &most, &was);
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 512 << 10);

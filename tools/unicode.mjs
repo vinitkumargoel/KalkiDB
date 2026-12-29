@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Writes src/unicode.bin, the character data of regular expressions:
-//   npm pack @unicode/unicode-14.0.0 && tar xzf unicode-*.tgz && node tools/unicode.mjs package src/unicode.bin
-// Unicode 14 is what the PCRE2 in MongoDB 9.0 has. The layout, which src/unicode.rs reads:
+// Writes src/types/unicode.bin, the character data of regular expressions:
+//   npm pack @unicode/unicode-14.0.0 && tar xzf unicode-*.tgz && node tools/unicode.mjs package src/types/unicode.bin
+// Unicode 14 is what the PCRE2 in MongoDB 9.0 has. The layout, which src/types/unicode.rs reads:
 //   four u32: where each part ends. All numbers are varints: 7 bits a byte, low bits first, high bit = more.
 //   1. general categories: runs (length << 5 | category), category 29 being Cn
 //   2. sets, each: byte length, number of bases, the bases' ids, then the distances between the points where membership

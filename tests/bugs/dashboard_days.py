@@ -1,10 +1,10 @@
 """The dashboard calls two days "2 days".
 
-Runs the lines of src/web/app.js with node. The argument (the server program) is not used."""
+Runs the lines of src/doors/web/app.js with node. The argument (the server program) is not used."""
 import os, shutil, subprocess, sys
 if not shutil.which("node"):
     sys.exit(3)
-app = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../src/web/app.js")
+app = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../src/doors/web/app.js")
 js = "\n".join(l for l in open(app, encoding="utf8") if l.startswith(("const num ", "const many ", "const span ")))
 out = subprocess.run(["node", "-e", js + ';console.log(span(200000) + ", " + many(2, "slow query"))'], capture_output=True, text=True, check=True).stdout.strip()
 print(out); sys.exit(out != "2 days, 2 slow queries")

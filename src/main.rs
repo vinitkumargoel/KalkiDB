@@ -1,201 +1,32 @@
 #![allow(dead_code)]
 /// What the database has to say goes to the log. `server::tell` knows where that is.
 macro_rules! eprintln {
-    ($($x:tt)*) => { $crate::server::tell(format_args!($($x)*)) };
+    ($($x:tt)*) => { $crate::commands::server::tell(format_args!($($x)*)) };
 }
-mod acc;
-mod across;
-mod afar;
-mod acc_parse;
-mod admin;
-mod agents;
-mod agg;
-mod analyze;
-mod apply;
-mod apps;
-mod archive;
-mod arith;
-mod arrays;
-mod auth;
-mod backup;
-mod balance;
-mod baton;
-mod bson;
-mod btree;
-mod bucket_auto;
-mod bulk;
-mod calculus;
-mod changes;
-mod check;
+mod base;
+mod types;
+mod regexes;
+mod scripts;
+mod language;
+mod storage;
+mod engine;
+mod pipeline;
+mod commands;
+mod network;
+mod replication;
+mod backups;
+mod sharding;
+mod doors;
 #[cfg(not(feature = "embed"))]
-mod cli;
-#[cfg(not(feature = "embed"))]
-mod client;
-mod cluster;
-mod cmd;
-mod collation;
-mod cols;
-mod gather;
-mod compress;
-mod config;
-mod convert;
-mod convert_bin;
-mod convert_ops;
-mod date;
-mod date_format;
-mod date_grammar;
-mod date_ops;
-mod date_slots;
-mod date_text;
-mod dec;
-mod dec_math;
-mod crew;
-mod densify;
-mod diary;
-mod digest;
-mod distinct;
-mod each;
-mod ejson;
-// The program is also the root of the library, which is built from it as a crate of its own (library/, packages/rust/engine/):
-// the compiler makes slower code of what is spread over two.
-#[cfg(feature = "c")]
-#[allow(clippy::missing_safety_doc)] // kalkidb.h says what the callers must see to
-pub mod c;
+mod terminal;
 #[cfg(feature = "embed")]
-pub mod embed;
-mod err;
-mod exec;
-mod expire;
-mod explain;
-mod fail;
-mod failpoint;
-mod expr;
-mod flow;
-mod follow;
-mod fusion;
-mod gate;
-mod geo;
-mod geokeys;
-mod geonear;
-mod graph;
-mod groups;
-mod guard;
-mod hash;
-mod heap;
-mod held;
-mod data_api;
-mod http;
-mod hyperbolic;
-mod ids;
-mod index;
-mod info;
-mod join;
-mod js;
-mod js_comp;
-mod js_lib;
-mod js_num;
-mod js_parse;
-mod js_run;
-mod js_text;
-mod js_types;
-mod js_use;
-mod js_vm;
-mod json_text;
-mod lock;
-mod lazy;
-mod log;
-mod logic;
-mod many;
-mod mapreduce;
-mod mcp;
-mod member;
-mod merge;
-mod mesh;
-mod meta;
-mod moving;
-mod mvcc;
-mod net;
-mod news;
-mod num;
-mod objects;
-mod oplog;
-mod ops;
-mod optimize;
-mod options;
-mod out;
-mod own;
-mod pack;
-mod params;
-mod part;
-mod pattern;
-mod peer;
-mod percentile;
-mod plan;
-mod prepare;
-mod project;
-mod pull;
-mod quad;
-mod quad_fn;
-mod query;
-mod rebuild;
-mod recent;
-mod redact;
-mod regex;
-mod repl;
-mod replay;
-mod restore;
-mod rights;
-mod round;
-mod route;
-mod router;
-mod runs;
-mod saved;
-mod schema;
-mod seen;
-mod search;
-mod server;
-mod session;
-mod sets;
-mod shape;
-#[cfg(not(feature = "embed"))]
-mod shell;
-mod shard;
-mod show;
-mod shred;
-mod slide;
-mod slots;
-mod sorted;
-mod sorting;
-mod spare;
-mod spec;
-mod stage;
-mod state;
-mod status;
-mod stem;
-mod store;
-mod string;
-mod sum;
-mod sys;
-mod text;
-mod tls;
-mod tools;
-mod turns;
-mod txn;
-mod unicode;
-mod unread;
-mod update;
-mod upkeep;
-mod users;
-mod vault;
-mod vector;
-mod waits;
-mod web;
-mod whole;
-mod window;
-mod window_parse;
-mod work;
-mod zone;
+pub mod embedded;
 
+use crate::{backups::archive, backups::restore, backups::vault, base::compress, base::sys, base::work, commands::admin, commands::auth, commands::cmd, commands::diary, commands::params, commands::recent, commands::server, commands::state, doors::changes, doors::http, doors::mcp, doors::web, language::expr, network::net, network::tls, network::unread, pipeline::out, replication::pull, replication::repl, sharding::mesh, storage::cols, storage::log, storage::store, types::bson};
+#[cfg(not(feature = "embed"))]
+use crate::terminal::{cli, shell};
+#[cfg(feature = "embed")]
+pub use crate::embedded::embed;
 use std::sync::Arc;
 // (an application that has the database inside it chooses for itself)
 #[cfg(all(target_env = "musl", not(feature = "embed")))]
@@ -319,7 +150,7 @@ extern "C" fn on_bad_page(_: libc::c_int, info: *mut libc::siginfo_t, _: *mut li
 pub fn stopped() -> bool {
     STOP.load(Relaxed)
 }
-fn fail(m: impl std::fmt::Display) -> ! {
+fn quit(m: impl std::fmt::Display) -> ! {
     let m = m.to_string();
     if diary::on() {
         diary::gave_up(&m);
@@ -362,18 +193,18 @@ fn parsed(dir: &str, port: u16, bind: &str, auth: bool, tls: &tls::Options) -> V
 /// The first user, as the environment names them.
 fn root_user() -> Option<(String, String)> {
     let get = |k: &str| std::env::var(format!("KALKIDB_ROOT_{k}")).ok().filter(|v| !v.is_empty());
-    let file = get("PASSWORD_FILE").map(|f| std::fs::read_to_string(&f).unwrap_or_else(|e| fail(format!("KALKIDB_ROOT_PASSWORD_FILE {f}: {e}"))).trim_end_matches(['\r', '\n']).to_string());
+    let file = get("PASSWORD_FILE").map(|f| std::fs::read_to_string(&f).unwrap_or_else(|e| quit(format!("KALKIDB_ROOT_PASSWORD_FILE {f}: {e}"))).trim_end_matches(['\r', '\n']).to_string());
     match (get("USERNAME"), get("PASSWORD").or(file)) {
         (Some(n), Some(p)) => Some((n, p)),
         (None, None) => None,
-        _ => fail("KALKIDB_ROOT_USERNAME and KALKIDB_ROOT_PASSWORD have to be set together"),
+        _ => quit("KALKIDB_ROOT_USERNAME and KALKIDB_ROOT_PASSWORD have to be set together"),
     }
 }
 /// Saves what can be read of a damaged database, and ends: with 0 when nothing was lost, with 2 when something was.
 fn repair(from: &str, to: &str) -> ! {
     /// So many lines of a list are shown; all of them are in the file.
     const SHOWN: usize = 50;
-    let done = store::repair::repair(from, to, |step| println!("{step}")).unwrap_or_else(|e| fail(format!("the repair failed: {}", e.msg)));
+    let done = store::repair::repair(from, to, |step| println!("{step}")).unwrap_or_else(|e| quit(format!("the repair failed: {}", e.msg)));
     println!("saved {} documents in {} collections to {to}", done.docs, done.colls);
     for (head, list) in [("Lost, or to be checked:", &done.lost), ("Good to know:", &done.notes)] {
         if !list.is_empty() {
@@ -455,107 +286,107 @@ fn main() {
     while let Some(a) = args.next() {
         let (k, v) = a.split_once('=').map_or((a.clone(), None), |(k, v)| (k.into(), Some(v.to_string())));
         if k != "--setParameter" && !seen.insert(k.clone()) {
-            fail(format!("{k} is given twice"));
+            quit(format!("{k} is given twice"));
         }
         let mut part = |p| {
             if std::mem::replace(&mut role, p) != mesh::Part::None {
-                fail("only one of --shardsvr, --configsvr and --configdb can be given")
+                quit("only one of --shardsvr, --configsvr and --configdb can be given")
             }
         };
-        let mut val = || v.clone().or_else(|| args.next()).unwrap_or_else(|| fail(format!("{k} needs a value")));
+        let mut val = || v.clone().or_else(|| args.next()).unwrap_or_else(|| quit(format!("{k} needs a value")));
         match &k[..] {
             "--dbpath" => dir = val(),
             "--repairTo" => fixed = Some(val()),
-            "--port" => port = val().parse().unwrap_or_else(|_| fail("--port needs a number")),
+            "--port" => port = val().parse().unwrap_or_else(|_| quit("--port needs a number")),
             "--bind_ip" => bind = val(),
-            "--threads" => threads = val().parse().ok().filter(|n| (1..=1024).contains(n)).unwrap_or_else(|| fail("--threads needs a number from 1")),
-            "--maxConns" => max = Some(val().parse::<i64>().ok().filter(|n| *n > 0).unwrap_or_else(|| fail("--maxConns needs a number from 1"))),
-            "--columnMemory" => cols::limit(val().parse::<u64>().ok().filter(|n| *n < 1 << 40).unwrap_or_else(|| fail("--columnMemory needs a number of megabytes")) << 20),
-            "--memoryLimit" => work::limit_indexes(val().parse::<u64>().ok().filter(|n| *n < 1 << 40).unwrap_or_else(|| fail("--memoryLimit needs a number of megabytes")) << 20),
+            "--threads" => threads = val().parse().ok().filter(|n| (1..=1024).contains(n)).unwrap_or_else(|| quit("--threads needs a number from 1")),
+            "--maxConns" => max = Some(val().parse::<i64>().ok().filter(|n| *n > 0).unwrap_or_else(|| quit("--maxConns needs a number from 1"))),
+            "--columnMemory" => cols::limit(val().parse::<u64>().ok().filter(|n| *n < 1 << 40).unwrap_or_else(|| quit("--columnMemory needs a number of megabytes")) << 20),
+            "--memoryLimit" => work::limit_indexes(val().parse::<u64>().ok().filter(|n| *n < 1 << 40).unwrap_or_else(|| quit("--memoryLimit needs a number of megabytes")) << 20),
             "--networkMessageCompressors" => {
                 if !compress::choose(&val()) {
-                    fail("--networkMessageCompressors takes snappy, zstd and zlib, separated by commas, or disabled");
+                    quit("--networkMessageCompressors takes snappy, zstd and zlib, separated by commas, or disabled");
                 }
             }
             "--auth" => auth = true,
             "--compress" => shrink = true,
             "--backupTo" => save = Some(val()),
-            "--backupKey" => secret = Some(vault::Key::read(&val()).unwrap_or_else(|e| fail(e))),
-            "--backupEvery" => plan.every = val().parse().ok().filter(|n| (1..=3600).contains(n)).unwrap_or_else(|| fail("--backupEvery needs a number of seconds from 1 to 3600")),
-            "--backupFull" => plan.full = val().parse().ok().filter(|n| (0.001..=8760.0).contains(n)).unwrap_or_else(|| fail("--backupFull needs a number of hours, up to 8760")),
-            "--backupKeep" => plan.keep = val().parse().ok().filter(|n| (0.0..=36_500.0).contains(n)).unwrap_or_else(|| fail("--backupKeep needs a number of days, up to 36500")),
+            "--backupKey" => secret = Some(vault::Key::read(&val()).unwrap_or_else(|e| quit(e))),
+            "--backupEvery" => plan.every = val().parse().ok().filter(|n| (1..=3600).contains(n)).unwrap_or_else(|| quit("--backupEvery needs a number of seconds from 1 to 3600")),
+            "--backupFull" => plan.full = val().parse().ok().filter(|n| (0.001..=8760.0).contains(n)).unwrap_or_else(|| quit("--backupFull needs a number of hours, up to 8760")),
+            "--backupKeep" => plan.keep = val().parse().ok().filter(|n| (0.0..=36_500.0).contains(n)).unwrap_or_else(|| quit("--backupKeep needs a number of days, up to 36500")),
             "--replyMemory" => {
                 let least = unread::LEAST_MB;
-                unread::allow(val().parse::<usize>().ok().filter(|n| (least..1 << 30).contains(n)).unwrap_or_else(|| fail(format!("--replyMemory needs a number of megabytes from {least}"))) << 20)
+                unread::allow(val().parse::<usize>().ok().filter(|n| (least..1 << 30).contains(n)).unwrap_or_else(|| quit(format!("--replyMemory needs a number of megabytes from {least}"))) << 20)
             }
             "--logDir" => logs = Some(val()),
-            "--logSize" => most = Some(val().parse::<u64>().ok().filter(|n| (10..1 << 20).contains(n)).unwrap_or_else(|| fail("--logSize needs a number of megabytes from 10"))),
-            "--slowms" => slow = val().parse::<i64>().ok().filter(|n| (0..=3_600_000).contains(n)).unwrap_or_else(|| fail("--slowms needs a number of milliseconds up to 3600000")),
+            "--logSize" => most = Some(val().parse::<u64>().ok().filter(|n| (10..1 << 20).contains(n)).unwrap_or_else(|| quit("--logSize needs a number of megabytes from 10"))),
+            "--slowms" => slow = val().parse::<i64>().ok().filter(|n| (0..=3_600_000).contains(n)).unwrap_or_else(|| quit("--slowms needs a number of milliseconds up to 3600000")),
             "--dashboard" => dash = Some(val()),
             "--mcp" => door = Some(val()),
             "--http" => http = Some(val()),
             "--httpProxy" => proxy = Some(val()),
             "--agentHistory" => {
-                let days = val().parse().ok().filter(|n| (0..=36_500).contains(n)).unwrap_or_else(|| fail("--agentHistory needs a number of days from 0 to 36500"));
+                let days = val().parse().ok().filter(|n| (0..=36_500).contains(n)).unwrap_or_else(|| quit("--agentHistory needs a number of days from 0 to 36500"));
                 changes::DAYS.store(days, std::sync::atomic::Ordering::Relaxed);
             }
             "--shardsvr" => part(mesh::Part::Shard),
             "--configsvr" => part(mesh::Part::Config),
             "--configdb" => {
                 part(mesh::Part::Router);
-                config = Some(mesh::Set::new("config", &val()).unwrap_or_else(|e| fail(format!("--configdb {}", e.msg))));
+                config = Some(mesh::Set::new("config", &val()).unwrap_or_else(|e| quit(format!("--configdb {}", e.msg))));
             }
             "--keyFile" => {
-                auth::read_key(&val()).unwrap_or_else(|e| fail(e));
+                auth::read_key(&val()).unwrap_or_else(|e| quit(e));
                 (auth, key) = (true, true);
             }
             "--replSet" => set = Some(val()).filter(|s| !s.is_empty()),
-            "--oplogSize" => oplog = val().parse().ok().filter(|n| *n > 0).unwrap_or_else(|| fail("--oplogSize needs a number of megabytes")),
-            "--setParameter" => params::startup(&val()).unwrap_or_else(|e| fail(e)),
+            "--oplogSize" => oplog = val().parse().ok().filter(|n| *n > 0).unwrap_or_else(|| quit("--oplogSize needs a number of megabytes")),
+            "--setParameter" => params::startup(&val()).unwrap_or_else(|e| quit(e)),
             "--help" | "-h" => return println!("{USAGE}"),
             "--version" => return println!("{NAME}, MongoDB {} protocol", admin::VERSION),
-            _ => tls.set(&k, &mut val).unwrap_or_else(|| Err(format!("unknown option {k}\n\n{USAGE}"))).unwrap_or_else(|e| fail(e)),
+            _ => tls.set(&k, &mut val).unwrap_or_else(|| Err(format!("unknown option {k}\n\n{USAGE}"))).unwrap_or_else(|e| quit(e)),
         }
     }
     if let Some(to) = fixed {
         if let Some(k) = seen.iter().find(|k| !["--dbpath", "--repairTo"].contains(&&k[..])) {
-            fail(format!("--repairTo goes with --dbpath only, not with {k}"));
+            quit(format!("--repairTo goes with --dbpath only, not with {k}"));
         }
         repair(&dir, &to)
     }
     if auth && set.is_some() && !key {
-        fail("--keyFile is required when --auth is used with --replSet: with it, the members of the set sign in to each other");
+        quit("--keyFile is required when --auth is used with --replSet: with it, the members of the set sign in to each other");
     }
     if door.is_some() && !auth {
-        fail("--mcp needs --auth: agents may do what the dashboard allows them, and without a sign-in anyone may do everything");
+        quit("--mcp needs --auth: agents may do what the dashboard allows them, and without a sign-in anyone may do everything");
     }
     if door.is_some() && role != mesh::Part::None {
-        fail("--mcp can't be used with --shardsvr, --configsvr or --configdb yet");
+        quit("--mcp can't be used with --shardsvr, --configsvr or --configdb yet");
     }
     if http.is_some() && !auth {
-        fail("--http needs --auth: without a sign-in, anyone who reaches the port may do everything");
+        quit("--http needs --auth: without a sign-in, anyone who reaches the port may do everything");
     }
     if http.is_some() && role != mesh::Part::None {
-        fail("--http can't be used with --shardsvr, --configsvr or --configdb yet");
+        quit("--http can't be used with --shardsvr, --configsvr or --configdb yet");
     }
     if http.is_none() && proxy.is_some() {
-        fail("--httpProxy goes with --http");
+        quit("--httpProxy goes with --http");
     }
     if save.is_none()
         && let Some(k) = ["--backupKey", "--backupEvery", "--backupFull", "--backupKeep"].iter().find(|k| seen.contains(**k))
     {
-        fail(format!("{k} goes with --backupTo"));
+        quit(format!("{k} goes with --backupTo"));
     }
     if save.is_some() && role == mesh::Part::Router {
-        fail("--configdb and --backupTo cannot be given together: a router keeps no data");
+        quit("--configdb and --backupTo cannot be given together: a router keeps no data");
     }
-    let apps = Arc::new(http::Door::new(proxy.as_deref().unwrap_or("")).unwrap_or_else(|e| fail(format!("--httpProxy: {e}"))));
+    let apps = Arc::new(http::Door::new(proxy.as_deref().unwrap_or("")).unwrap_or_else(|e| quit(format!("--httpProxy: {e}"))));
     match role {
-        mesh::Part::Shard | mesh::Part::Config if set.is_none() => fail("--shardsvr and --configsvr need --replSet"),
-        mesh::Part::Router if set.is_some() => fail("--configdb and --replSet cannot be given together: a router keeps no data"),
-        mesh::Part::Router if shrink => fail("--configdb and --compress cannot be given together: a router keeps no data"),
-        _ if shrink && !sys::COMPRESSES => fail("--compress is not available on this system yet"),
-        mesh::Part::Router if seen.contains("--dbpath") => fail("--configdb and --dbpath cannot be given together: a router keeps no data"),
+        mesh::Part::Shard | mesh::Part::Config if set.is_none() => quit("--shardsvr and --configsvr need --replSet"),
+        mesh::Part::Router if set.is_some() => quit("--configdb and --replSet cannot be given together: a router keeps no data"),
+        mesh::Part::Router if shrink => quit("--configdb and --compress cannot be given together: a router keeps no data"),
+        _ if shrink && !sys::COMPRESSES => quit("--compress is not available on this system yet"),
+        mesh::Part::Router if seen.contains("--dbpath") => quit("--configdb and --dbpath cannot be given together: a router keeps no data"),
         _ => {}
     }
     let mut own_dir = None;
@@ -585,9 +416,9 @@ fn main() {
             }
         }
     }
-    let tls = tls::Tls::new(tls).unwrap_or_else(|e| fail(e));
+    let tls = tls::Tls::new(tls).unwrap_or_else(|e| quit(e));
     let start = std::time::Instant::now();
-    let bad = |e: std::io::Error| -> ! { fail(format!("{dir}: {e}")) };
+    let bad = |e: std::io::Error| -> ! { quit(format!("{dir}: {e}")) };
     let (repl, cut) = match set.map(|s| repl::Repl::load(&dir, &s).unwrap_or_else(|e| bad(e))) {
         Some((r, cut)) => (Some(Arc::new(r)), cut),
         None => (None, None),
@@ -605,7 +436,7 @@ fn main() {
         Some(r) if log::is_damage(&e) && params::on("resyncAutomatically") && r.several() => {
             server::say('E', "STORAGE", &format!("{dir}: {e}"));
             let why = r.rescue(std::path::Path::new(&dir));
-            fail(format!("{dir}: {e}. This member could not get the data from the others either: {why}"))
+            quit(format!("{dir}: {e}. This member could not get the data from the others either: {why}"))
         }
         _ => bad(e),
     });
@@ -615,7 +446,7 @@ fn main() {
     }
     db.oplog.store(oplog << 20, Release);
     repl.iter().for_each(|r| r.limit(&db));
-    state::load(&db).unwrap_or_else(|e| fail(format!("{dir}: {}", e.msg)));
+    state::load(&db).unwrap_or_else(|e| quit(format!("{dir}: {}", e.msg)));
     if repl.is_none() {
         out::sweep(&db);
     }
@@ -629,9 +460,9 @@ fn main() {
     };
     if let Some((name, pw)) = root.filter(|_| !srv.settled.load(Relaxed)) {
         if srv.repl.is_some() {
-            fail("KALKIDB_ROOT_USERNAME can't make a user in a replica set: run rs.initiate() from this machine, then create the user");
+            quit("KALKIDB_ROOT_USERNAME can't make a user in a replica set: run rs.initiate() from this machine, then create the user");
         }
-        web::make_root(&srv, &name, &pw).unwrap_or_else(|e| fail(format!("KALKIDB_ROOT_USERNAME: {}", e.msg)));
+        web::make_root(&srv, &name, &pw).unwrap_or_else(|e| quit(format!("KALKIDB_ROOT_USERNAME: {}", e.msg)));
         server::say('I', "ACCESS", &format!("made the first user, {name}"));
     }
     if shrink {
@@ -641,7 +472,7 @@ fn main() {
     if role != mesh::Part::Router && srv.db.log.narrow() {
         server::say('I', "STORAGE", &format!("this system gives a program less address space than others, so the data files can grow to {} GB here, not to 512", srv.db.log.most() >> 30));
     }
-    let open = net::open(&bind, port).unwrap_or_else(|e| fail(e));
+    let open = net::open(&bind, port).unwrap_or_else(|e| quit(e));
     let saving = save.map(|to| archive::start(&srv, archive::Plan { to, key: secret, ..plan }).unwrap_or_else(|e| bad(e)));
     recent::watch(slow);
     let mut doors = web::Doors::default();
@@ -650,7 +481,7 @@ fn main() {
             doors.agents = Some(l[0].local_addr()?);
             web::start(&srv, l, web::Kind::Agents(mcp::Door::default()))
         });
-        all.unwrap_or_else(|e| fail(format!("--mcp {at}: {e}")));
+        all.unwrap_or_else(|e| quit(format!("--mcp {at}: {e}")));
     }
     if let Some(at) = http {
         let all = web::listen(&at, auth).and_then(|l| {
@@ -658,14 +489,14 @@ fn main() {
             doors.apps = Some((l[0].local_addr()?, apps.clone()));
             web::start(&srv, l, web::Kind::Apps(apps))
         });
-        all.unwrap_or_else(|e| fail(format!("--http {at}: {e}")));
+        all.unwrap_or_else(|e| quit(format!("--http {at}: {e}")));
     }
     let given = dash.is_some();
     // (a server in a sharded cluster has none unless it is asked for)
     let at = dash.or_else(|| port.checked_add(1000).filter(|_| role == mesh::Part::None).map(|p| format!("127.0.0.1:{p}"))).filter(|a| a != "off");
     if let Some(at) = at {
         match web::listen(&at, auth).and_then(|l| web::start(&srv, l, web::Kind::Pages(doors))) {
-            Err(e) if given => fail(format!("--dashboard {at}: {e}")),
+            Err(e) if given => quit(format!("--dashboard {at}: {e}")),
             Err(e) => server::say('I', "CONTROL", &format!("no dashboard: {at}: {e}. --dashboard names another address")),
             Ok(()) => {}
         }
@@ -689,9 +520,9 @@ fn main() {
     own_dir.iter().for_each(|d| _ = std::fs::remove_dir_all(d));
     if let Err(e) = end {
         if sys::no_more_threads(&e) {
-            fail("no more threads can be started: allow this user or container more of them (ulimit -u, TasksMax, pids limit)");
+            quit("no more threads can be started: allow this user or container more of them (ulimit -u, TasksMax, pids limit)");
         }
-        fail(format!("{bind}:{port}: {e}"));
+        quit(format!("{bind}:{port}: {e}"));
     }
     server::say('I', "CONTROL", "stopped cleanly");
 }
