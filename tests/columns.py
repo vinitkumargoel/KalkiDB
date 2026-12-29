@@ -28,6 +28,7 @@ TEXT = lambda: R.choice(["a", "b", "B", "", "abc", "nobody", "x" * R.choice([3, 
 ODD = lambda: R.choice([lambda: None, lambda: [INT(), INT()], lambda: [], lambda: [TEXT(), None], lambda: {"x": INT()}, lambda: True, lambda: Decimal128(str(INT())), lambda: MinKey(), lambda: MaxKey(), lambda: ObjectId(b"%012d" % R.randrange(9)), lambda: Regex("^a"), lambda: b"\1\2", lambda: [{"x": 1}, {"x": 2}]])()
 SPAN = lambda: datetime.datetime(R.randrange(1975, 2030), R.randrange(1, 13), 2, R.randrange(24), R.randrange(60), R.randrange(60))
 KINDS = [INT, BIG, REAL, DATE, FAR, SPAN, TEXT, LONG, lambda: R.choice([INT, REAL])(), lambda: R.choice([INT, LONG])(), lambda: R.choice([REAL, WILD])(), lambda: R.choice([TEXT, INT, DATE, ODD, WILD])(), lambda: R.choice([1, 2, 3]), lambda: R.choice([INT, TEXT, lambda: None, lambda: None, lambda: None, MinKey, MaxKey, lambda: True])()]
+KINDS += [lambda: R.randrange(3000), lambda: Int64(10**12 + R.randrange(400))]  # whole numbers close together
 NAMES = ["a", "b", "c", "d", "o.x", "o.y", "p.q.r"]
 def fresh(): return {**{n: (R.choice(KINDS), R.choice([0, 0, 0, 0.02, 0.3])) for n in NAMES}, "lists": R.choice([0, 0.01, 0.01, 1])}
 def value(kind): return ODD() if R.random() < kind[1] / 2 else kind[0]()
@@ -64,6 +65,15 @@ LAPSE = lambda: {"$dateDiff": {"startDate": F(), "endDate": F(), "unit": R.choic
 def acc():
     return R.choice([lambda: {R.choice(["$sum", "$avg"]): ex()}] * 4 + [lambda: {R.choice(["$min", "$max", "$first", "$last"]): ex()}] * 4 + [lambda: {"$count": {}}, lambda: {R.choice(["$push", "$addToSet"]): ex()}, lambda: {R.choice(["$stdDevPop", "$stdDevSamp"]): ex()},
                      lambda: {"$top": {"output": F(), "sortBy": {"a": 1}}}, lambda: {R.choice(["$firstN", "$minN"]): {"input": F(), "n": 2}}, lambda: {"$mergeObjects": "$o"}])()
+def bands():
+    """$bucket with bounds of one type, as it asks for, which the values need not have."""
+    most, kind = R.choice([2, 3, 6, 40]), R.choice([INT, INT, REAL, LONG, BIG, DATE, SPAN, TEXT, lambda: R.choice([INT, LONG, REAL, WILD, lambda: Decimal128(str(INT()))])(), lambda: R.randrange(3000)])
+    few = {}
+    for x in (kind() for _ in range(most)): few.setdefault(float(x.to_decimal()) if isinstance(x, Decimal128) else "nan" if x != x else x, x)
+    at = [few[k] for k in sorted((k for k in few if k != "nan"))]
+    if "nan" in few: at.insert(0, few["nan"])  # less than all numbers
+    if len(at) < 2: at = [-20, 0, 5.5, 20]
+    return {"$bucket": {"groupBy": R.choice([F, F, F, ex])(), "boundaries": at, **R.choice([{"default": "other"}, {"default": MinKey()}, {"default": None}, {}]), **R.choice([{}, {"output": {f"n{i}": acc() for i in range(R.randrange(1, 4))}}])}}
 def sort(): return {n: R.choice([1, -1]) for n in R.sample(NAMES + ["_id", "none"], R.choice([1, 1, 1, 2, 3]))}
 def ask(c, q):
     kind, *a = q
@@ -92,7 +102,7 @@ def query(kinds):
     f = filter(kinds)
     def group():
         key = R.choice([lambda: None, F, F, F, ex, lambda: {"a": F(), "b": F()}, lambda: {"a": F()}])()
-        g = R.choice([{"$group": {"_id": key, **{f"n{i}": acc() for i in range(R.randrange(5))}}}] * 6 + [{"$count": "n"}, {"$sortByCount": F()}, {"$bucket": {"groupBy": F(), "boundaries": [-20, 0, 5.5, 20], "default": "other", "output": {"n": acc()}}}])
+        g = R.choice([{"$group": {"_id": key, **{f"n{i}": acc() for i in range(R.randrange(5))}}}] * 6 + [{"$count": "n"}, {"$sortByCount": F()}, bands()])
         return ("aggregate", R.choice([[], [{"$match": f}]]) + [g] + R.choice([[], [], [{"$sort": {"_id": 1}}]]), {})
     def top(): return ("aggregate", [{"$match": f}, {"$sort": sort()}] + R.choice([[], [{"$limit": R.randrange(1, 9)}]]) + R.choice([[], [{"$project": {"a": 1, "o": 1}}]]), {})
     return R.choice([lambda: ("find", f, None, R.choice([0, 0, 1, 5]), R.choice([0, 0, 3]))] * 2 + [lambda: ("find", f, sort(), R.choice([0, 1, 3, 10, 40]), R.choice([0, 0, 0, 4]))] * 3 + [lambda: ("count", f, R.choice([{}, {}, {}, {"limit": 5}, {"skip": 3}]))] * 3
