@@ -162,6 +162,7 @@ mod show;
 mod shred;
 mod slide;
 mod slots;
+mod sorted;
 mod sorting;
 mod spare;
 mod spec;

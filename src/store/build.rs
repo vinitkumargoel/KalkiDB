@@ -1,74 +1,180 @@
 //! Building indexes, over all there is at once or a few records per lock.
 use super::*;
+use crate::crew::{Makers, Pace, beside};
+use crate::index::Gather;
+use crate::sorted::{self, Gathered, Plan, Run};
 
-impl Data {
-    /// Builds an index over the documents there are. `tick` can stop it.
-    pub fn build(&self, log: &Log, def: Def, ns: &str, tick: &mut dyn FnMut() -> Res<()>) -> Res<Index> {
-        let mut ix = Index::new(def);
-        // keys back to back in one buffer, then an order over them
-        let mut buf: Vec<u8> = Vec::new();
-        // with little memory left they go into the tree in several parts, which takes longer
-        let most = (work::spare() / 4).max(4 << 20);
-        let mut at: Vec<(u64, u32, u32)> = Vec::with_capacity(self.ids.count.min(most / 32)); // first 8 bytes, start / 4, length
-        let (mut parts, mut asked) = (false, crate::log::Asked::default());
-        for (i, &rid) in self.ids.order(log).iter().enumerate() {
-            if i % 4096 == 0 {
-                tick()?;
+/// Documents that a thread takes at a time.
+const CHUNK: u32 = 1024;
+
+/// Fewer documents than this are not worth a plan.
+const FEW: u32 = if cfg!(feature = "tiny-segments") { 5000 } else { 50_000 };
+
+/// What the threads that gather the keys of a collection share.
+struct Gathering<'a> {
+    c: &'a Coll,
+    log: &'a Log,
+    def: &'a Def,
+    /// The number of the index, see Index::born.
+    born: u64,
+    /// The first place that nobody has taken yet, and the end.
+    next: AtomicU32,
+    end: u32,
+    /// How much memory each thread may take for keys before it packs them.
+    room: usize,
+    /// How many cache lines of a document are worth asking for ahead.
+    lines: usize,
+    stop: AtomicBool,
+    /// The first document that can't be indexed, and why not.
+    fail: Mutex<Option<(u32, Err)>>,
+}
+impl Gathering<'_> {
+    /// Work for one thread: takes documents until there are none left.
+    fn work(&self, plan: &Arc<Plan>, pace: &mut Pace, tick: &mut dyn FnMut() -> Res<()>) -> (Gathered, Keys) {
+        collation::under(self.def.rule, || {
+            let mut all = Gathered::default();
+            let mut g = Gather::new(self.def, Run::new(plan.clone()));
+            let (mut asked, mut want) = (crate::log::Asked::default(), vec![]);
+            while !self.stop.load(Relaxed) {
+                pace.keep();
+                let from = self.next.fetch_add(CHUNK, Relaxed);
+                if from >= self.end {
+                    break;
+                }
+                let to = self.end.min(from.saturating_add(CHUNK));
+                // the chunks before it are all taken, so the first failure is found even if a later one comes up before
+                if let Err((p, e)) = tick().map_err(|e| (0, e)).and_then(|_| self.chunk(from, to, &mut g, &mut asked, &mut want)) {
+                    let mut f = self.fail.lock().unwrap();
+                    if f.as_ref().is_none_or(|f| p < f.0) {
+                        *f = Some((p, e));
+                    }
+                    self.stop.store(true, Relaxed);
+                }
+                std::mem::swap(&mut g.run, &mut all.run);
+                all.fold(self.room);
+                std::mem::swap(&mut g.run, &mut all.run);
             }
-            if buf.len() + at.len() * 16 > most {
-                self.put_part(log, &mut ix, ns, &buf, &mut at)?;
-                buf.clear();
-                parts = true;
-            }
-            let Some(off) = self.ids.off(rid) else { continue };
-            asked.ask(log, off);
-            let k = ix.keys(log.rec(off).data)?;
-            ix.note(&k);
-            for key in &k.v {
-                buf.resize(buf.len().div_ceil(4) * 4, 0);
-                let start = buf.len();
-                buf.extend_from_slice(key);
-                buf.extend_from_slice(&rid.to_be_bytes());
-                let mut h = [0u8; 8];
-                let n = key.len().min(8);
-                h[..n].copy_from_slice(&key[..n]);
-                let Ok(s) = u32::try_from(start / 4) else { return err(292, "the index is too large to build in memory") };
-                at.push((u64::from_be_bytes(h), s, (buf.len() - start) as u32));
-            }
+            all.run = g.run;
+            (all, g.told)
+        })
+    }
+    /// Looks at documents all over the collection to tell where their keys lie.
+    fn plan(&mut self, threads: usize) -> Plan {
+        let mut some = Gather::new(self.def, Run::default());
+        some.measures = true;
+        // what is not in memory would have to be read from everywhere; and a few keys are soon sorted
+        if self.log.is_wide() || self.end < FEW {
+            return Plan::default();
         }
-        if parts {
-            self.put_part(log, &mut ix, ns, &buf, &mut at)?;
-            return Ok(ix);
-        }
-        let key = |x: &(u64, u32, u32)| &buf[x.1 as usize * 4..x.1 as usize * 4 + x.2 as usize];
-        at.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| key(a).cmp(key(b))));
-        tick()?;
-        if ix.def.unique {
-            for w in at.windows(2) {
-                let (a, b) = (key(&w[0]), key(&w[1]));
-                if a[..a.len() - 4] == b[..b.len() - 4] {
-                    let rid = u32::from_be_bytes(b[b.len() - 4..].try_into().unwrap());
-                    return Err(dup(ns, &ix.def, self.doc(log, rid).unwrap(), &b[..b.len() - 4]));
+        let r = collation::under(self.def.rule, || {
+            let n = (self.end / (16 << 10) * sorted::SAMPLE as u32).clamp(64, 16 << 10);
+            let step = self.end / n;
+            let mut lacks = vec![];
+            for part in 0..n.div_ceil(64) {
+                let d = self.c.read();
+                for i in part * 64..(part * 64 + 64).min(n) {
+                    // not at even distances: a pattern in the documents could fit them
+                    let rid = d.ids.at((i * step + i.wrapping_mul(0x9E37_79B9) % step) as i64);
+                    if d.ids.off(rid).is_some_and(|off| self.log.lacks(off, 1, &mut lacks)) {
+                        continue;
+                    }
+                    if let Some(doc) = d.doc(self.log, rid)
+                        && some.add(doc, rid).is_err()
+                    {
+                        some.run.back(); // it will come up again
+                    }
                 }
             }
-        }
-        ix.tree = Tree::build(&mut at.iter().map(key));
-        Ok(ix)
-    }
-    /// Adds some of the keys that build() has collected, in order, and forgets them.
-    pub(super) fn put_part(&self, log: &Log, ix: &mut Index, ns: &str, buf: &[u8], at: &mut Vec<(u64, u32, u32)>) -> Res<()> {
-        let key = |x: &(u64, u32, u32)| &buf[x.1 as usize * 4..x.1 as usize * 4 + x.2 as usize];
-        at.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| key(a).cmp(key(b))));
-        for x in at.drain(..) {
-            let k = key(&x);
-            let (k0, rid) = k.split_at(k.len() - 4);
-            if ix.def.unique && !ix.holders(k0).is_empty() {
-                let rid = u32::from_be_bytes(rid.try_into().unwrap());
-                return Err(dup(ns, &ix.def, self.doc(log, rid).unwrap(), k0));
+            if lacks.len() > n as usize / 4 {
+                return Plan::default();
             }
-            ix.tree.insert(k);
+            Plan::new(&some.run, (some.run.n as u64 * self.end as u64 / n as u64) as usize, threads)
+        });
+        self.lines = (some.reach / 64 + 1).clamp(2, 16);
+        r
+    }
+    fn chunk(&self, from: u32, to: u32, g: &mut Gather, asked: &mut crate::log::Asked, want: &mut crate::log::Want) -> Result<(), (u32, Err)> {
+        let log = self.log;
+        // what it reads next, from the disk while nothing is locked
+        {
+            let d = self.c.read();
+            let next: Vec<u64> = (from..to).filter_map(|p| d.ids.off(d.ids.at(p as i64))).collect();
+            let (low, high) = (next.iter().min().unwrap_or(&0), next.iter().max().unwrap_or(&0));
+            if log.is_wide() && high - low > (next.len() * d.usual() * 4) as u64 {
+                // they lie far apart, and what was read around those before them may be gone again
+                next.iter().for_each(|&off| _ = log.lacks(off, d.usual(), want));
+            } else {
+                next.iter().for_each(|&off| _ = asked.lacks(log, off, want));
+            }
+        }
+        crate::log::fetch(want);
+        let mut p = from;
+        while p < to {
+            let d = self.c.read();
+            if !d.indexes().any(|i| i.born == self.born) {
+                return Err((0, dropped(&self.def.name)));
+            }
+            let mut step = Step::new();
+            while p < to {
+                if let Some(off) = d.ids.off(d.ids.at(p as i64 + 8)) {
+                    log.near(off, self.lines);
+                }
+                let rid = d.ids.at(p as i64);
+                p += 1;
+                if let Some(doc) = d.doc(log, rid) {
+                    g.add(doc, rid).map_err(|e| (p, e))?;
+                    if step.over(doc.len()) {
+                        break;
+                    }
+                }
+            }
+            drop(d);
+            self.c.give_way();
         }
         Ok(())
+    }
+}
+fn dropped(name: &str) -> Err {
+    err::<()>(27, format!("index {name} was dropped while it was built")).unwrap_err()
+}
+
+impl Data {
+    /// All indexes, also those that are not finished.
+    fn indexes(&self) -> impl Iterator<Item = &Index> {
+        self.idx.iter().chain(self.by_id.as_deref())
+    }
+    /// Builds an index over the documents there are. `tick` can stop it.
+    pub fn build(&self, log: &Log, def: Def, ns: &str, tick: &mut dyn FnMut() -> Res<()>) -> Res<Index> {
+        // with little memory left the keys are packed in several parts, which takes longer
+        let most = (work::spare() / 4).clamp(4 << 20, 2 << 30);
+        let mut asked = crate::log::Asked::default();
+        let mut all = Gathered::default();
+        let mut g = Gather::new(&def, Run::default());
+        collation::under(def.rule, || {
+            for (i, &rid) in self.ids.order(log).iter().enumerate() {
+                if i % 4096 == 0 {
+                    tick()?;
+                    std::mem::swap(&mut g.run, &mut all.run);
+                    all.fold(most);
+                    std::mem::swap(&mut g.run, &mut all.run);
+                }
+                let Some(off) = self.ids.off(rid) else { continue };
+                asked.ask(log, off);
+                g.add(log.rec(off).data, rid)?;
+            }
+            Ok::<(), Err>(())
+        })?;
+        all.run = g.run;
+        let told = g.told;
+        tick()?;
+        let made = sorted::tree(vec![all], 0, def.unique);
+        if let Some(k) = made.twins.first() {
+            let rid = Index { tree: made.tree, ..Index::new(id_def()) }.holders(k)[1];
+            return Err(dup(ns, &def, self.doc(log, rid).unwrap(), k));
+        }
+        let mut ix = Index { tree: made.tree, ..Index::new(def) };
+        ix.note(&told);
+        Ok(ix)
     }
 }
 /// May this server refuse a change? Not one that another member has made.
@@ -78,8 +184,82 @@ pub(super) fn chooses(log: &Log) -> bool {
 /// Finds the index being built again after the lock was let go.
 pub(super) type Pick = for<'a> fn(&'a mut Data, &str) -> Option<&'a mut Index>;
 impl Coll {
+    /// Makes the tree of an index that is in place and still empty, from the documents there are now, on all cores that are free. Reads
+    /// and writes go on; what these change in the index is noted there and put right in the end.
+    fn gather(&self, log: &Log, name: &str, pick: Pick, tick: &mut dyn FnMut() -> Res<()>) -> Res<()> {
+        let (def, born, end) = {
+            let mut d = self.write();
+            let end = d.ids.len() as u32;
+            if d.ids.up {
+                return Ok(()); // the front of a capped collection may go, and places with it: see fill()
+            }
+            let Some(i) = pick(&mut d, name) else { return Err(dropped(name)) };
+            (i.upto, i.late) = (end, Some(vec![]));
+            (i.def.again()?, i.born, end)
+        };
+        let makers = Makers::new();
+        // with data that does not fit in memory the disk is what takes time, and two that read in different places slow it down
+        let readers = if log.is_wide() { 0 } else { makers.helpers() };
+        let room = sorted::room();
+        let mut g = Gathering { c: self, log, def: &def, born, next: AtomicU32::new(0), end, room: room / (readers + 1), lines: 4, stop: AtomicBool::new(false), fail: Mutex::default() };
+        let plan = Arc::new(g.plan(readers + 1));
+        let done = beside(readers, &|pace| g.work(&plan, pace, &mut || Ok(())), || g.work(&plan, &mut Pace::own(), tick));
+        if let Some((_, e)) = g.fail.into_inner().unwrap() {
+            return Err(e);
+        }
+        let (all, told): (Vec<Gathered>, Vec<Keys>) = done.into_iter().unzip();
+        let made = sorted::tree(all, makers.helpers(), def.unique);
+        drop(makers);
+        tick()?;
+        let mut twins = made.twins;
+        let mut tree = Some((made.tree, told));
+        let mut late: std::vec::IntoIter<(bool, Vec<u8>)> = vec![].into_iter();
+        loop {
+            {
+                let mut d = self.write();
+                let Some(i) = pick(&mut d, name).filter(|i| i.born == born) else { return Err(dropped(name)) };
+                if let Some((t, told)) = tree.take() {
+                    i.tree = t;
+                    told.iter().for_each(|k| i.note(k));
+                }
+                let mut step = Step::new();
+                loop {
+                    let Some((add, k)) = late.next() else {
+                        late = std::mem::take(i.late.as_mut().unwrap()).into_iter();
+                        if late.len() > 0 {
+                            continue;
+                        }
+                        break;
+                    };
+                    let own = &k[..k.len() - 4];
+                    if !add {
+                        i.tree.remove(&k);
+                    } else if !i.tree.has(&k) {
+                        i.tree.insert(&k);
+                        if def.unique && i.holders(own).len() > 1 {
+                            twins.push(own.to_vec());
+                        }
+                    }
+                    if step.over(k.len()) {
+                        break;
+                    }
+                }
+                if late.len() == 0 && i.late.as_ref().unwrap().is_empty() {
+                    // Several documents may have had a key only one after the other. What counts is what is there now.
+                    if let Some((k, rid)) = twins.iter().find_map(|k| Some((k, *i.holders(k).get(1)?))) {
+                        return Err(dup(&self.ns, &def, d.doc(log, rid).unwrap(), k));
+                    }
+                    i.late = None;
+                    return Ok(());
+                }
+            }
+            tick()?;
+            self.give_way();
+        }
+    }
     /// Fills an index that is already in place, a few records per lock, while reads and writes go on.
     pub(super) fn fill(&self, log: &Log, name: &str, pick: Pick, tick: &mut dyn FnMut() -> Res<()>) -> Res<()> {
+        self.gather(log, name, pick, tick)?;
         let mut seen = u32::MAX;
         let (mut asked, mut want) = (crate::log::Asked::default(), vec![]);
         loop {
@@ -99,8 +279,7 @@ impl Coll {
             crate::log::fetch(&mut want);
             let mut d = self.write();
             let end = d.ids.len() as u32;
-            let gone = || err(27, format!("index {name} was dropped while it was built"));
-            let Some(i) = pick(&mut d, name) else { return gone() };
+            let Some(i) = pick(&mut d, name) else { return Err(dropped(name)) };
             let from = i.upto;
             let def = std::mem::replace(&mut i.def, id_def());
             // twice what was added since the last round, at least: whoever is let in may add more, and the end has to come
