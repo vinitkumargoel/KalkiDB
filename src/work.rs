@@ -556,13 +556,14 @@ fn own() -> u64 {
         Some(v.next()?.saturating_sub(v.next()?))
     });
     // SAFETY: a plain query.
-    pages.unwrap_or(0) * unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
+    pages.unwrap_or(0) * unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 } + crate::log::held()
 }
 /// Is there room for n bytes that are needed at once, going by what the process really has?
 pub fn fits(n: usize) -> Res<()> {
     let full = || own() + n as u64 > machine() / 16 * 15;
     if full() {
         crate::net::trim();
+        crate::log::let_go();
         if full() {
             return err(MEMORY, FULL);
         }
@@ -582,7 +583,7 @@ static SCARCE: AtomicBool = AtomicBool::new(false);
 /// After a fork: what was open and under way in the other process does not count in the new one.
 #[cfg(feature = "embed")]
 pub fn forked() {
-    [&ROUND, &OPEN, &HELD, &INPUT, &SHARERS, &SHARED, &TAKEN, &INDEXED].iter().for_each(|n| n.store(0, SeqCst));
+    [&ROUND, &OPEN, &HELD, &INPUT, &SHARERS, &SHARED, &TAKEN, &INDEXED, &PEAK, &BEFORE].iter().for_each(|n| n.store(0, SeqCst));
     SCARCE.store(false, Relaxed);
 }
 /// Notes that n bytes more were taken. Is memory about to run out?
@@ -601,6 +602,7 @@ fn measure() {
     let scarce = || own() + least > machine();
     if scarce() {
         crate::net::trim();
+        crate::log::let_go();
     }
     SCARCE.store(scarce(), Relaxed);
 }
@@ -709,6 +711,19 @@ pub fn grow_much(n: usize) -> Res<()> {
 fn no_room() -> Res<()> {
     let (n, most) = indexed();
     err(146, format!("The indexes take {} MB of memory, and the limit is {} MB: delete indexes or a large part of the documents, or start the server with a higher --memoryLimit", n >> 20, most >> 20))
+}
+/// The most that INDEXED was since memory was last handed back because of it, and what it was a second ago.
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+static BEFORE: AtomicUsize = AtomicUsize::new(0);
+/// Hands back to the system what indexes held, which the allocator would keep: once a large part of them has gone, and no more goes
+/// at the moment. Called once a second.
+pub fn shrunk() {
+    let n = INDEXED.load(Relaxed);
+    let peak = PEAK.fetch_max(n, Relaxed).max(n);
+    if BEFORE.swap(n, Relaxed).saturating_sub(n) <= peak / 256 && peak - n > (4 << 20).max(peak / 8) {
+        PEAK.store(n, Relaxed);
+        crate::net::trim();
+    }
 }
 /// The part of INDEXED that one index or table has reported.
 #[derive(Default)]

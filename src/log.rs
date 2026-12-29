@@ -43,15 +43,18 @@ use std::sync::{Arc, Condvar, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 mod memory;
+mod packed;
 mod recover;
 mod salvage;
 mod shrink;
+pub use packed::{held, let_go};
+use packed::{PACKED, Packs};
 pub use memory::{Asked, ask, fetch, in_memory, miss, missed, paced};
 use memory::*;
 pub use recover::{readable, settle};
 use recover::*;
 pub use salvage::{Bad, Found, Salvage};
-pub use shrink::on_btrfs;
+use shrink::on_btrfs;
 
 /// Small in crash tests, so that segments fill, get cleaned and are reused quickly.
 pub const SEG: u64 = if cfg!(feature = "tiny-segments") { 1 << 20 } else { 64 << 20 };
@@ -70,7 +73,7 @@ const FORMAT: u8 = 2;
 /// The features this program knows, one bit each: what only some segments have, and who doesn't know it can't read them. A segment
 /// has a feature's bit from its beginning, and only if it may use it: once the last of them is cleaned away, older programs can read
 /// the data again.
-const FEATURES: u32 = 0;
+const FEATURES: u32 = PACKED;
 /// The window grows and shrinks by this much.
 const CHUNK: u64 = SEG / 128;
 /// Disk space new documents do not get, so that deleting and cleaning up still work on a full disk.
@@ -331,6 +334,8 @@ impl<T> std::ops::DerefMut for Apart<T> {
 pub struct Log {
     dir: PathBuf,
     base: *mut u8,
+    /// Those segments whose files are compressed.
+    packs: Arc<Packs>,
     tail: Apart<Mutex<Tail>>,
     pub segs: Box<[SegInfo]>,
     /// The sequence number of the newest segment, times SLOTS, and its slot.
@@ -395,6 +400,7 @@ impl Drop for Log {
     fn drop(&mut self) {
         #[cfg(feature = "embed")]
         fail::unwatch(self.base);
+        self.packs.close();
         // SAFETY: the mapping that open() made. What was read from it was borrowed from this log.
         unsafe { libc::munmap(self.base.cast(), SEG as usize * SLOTS) };
     }
@@ -523,6 +529,7 @@ impl Log {
             around: AtomicI64::new(crate::work::machine() as i64 / 2),
             dir,
             base: base.cast(),
+            packs: Packs::new(base as usize),
             tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(File::open("/dev/null")?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], sealed: vec![], dir_dirty: false, last: NEVER, since: 0, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0, old: false })),
             segs,
             newest: AtomicU64::new(0),
@@ -557,7 +564,8 @@ impl Log {
     /// Cuts the file of a segment to `len` bytes, for writing on from there. If a backup has the file too, this one gets its own.
     fn own_file(&self, slot: usize, file: File, len: u64) -> io::Result<File> {
         let m = file.metadata()?;
-        if m.nlink() < 2 {
+        let packed = self.packs.is_packed(slot);
+        if m.nlink() < 2 && !packed {
             if m.len() != len {
                 file.set_len(len)?;
             }
@@ -565,11 +573,11 @@ impl Log {
         }
         let new = self.dir.join("segment.new");
         let own = private(&new)?;
-        copy_start(&file, &own, len)?;
+        if packed { self.write_plain(slot, &own, len)? } else { copy_start(&file, &own, len)? }
         own.sync_all()?;
         std::fs::rename(&new, self.path(slot))?;
         File::open(&self.dir)?.sync_all()?;
-        self.map(slot, &own, 0, SEG)?;
+        self.mount(slot, &own)?;
         Ok(own)
     }
     fn path(&self, slot: usize) -> PathBuf {
@@ -609,6 +617,11 @@ impl Log {
     }
     /// Lets go of a part of a file in memory.
     fn forget(&self, slot: usize, file: &File, from: u64, len: u64) {
+        if self.packs.forget(slot, from, len) {
+            // SAFETY: advice only.
+            unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+            return;
+        }
         // SAFETY: the map is of a file that nobody writes to through it, so its pages come back when they are read again.
         unsafe {
             libc::madvise(self.addr(slot as u64 * SEG + from).cast(), len as usize, libc::MADV_DONTNEED);
@@ -630,6 +643,9 @@ impl Log {
         if r == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(()) }
     }
     fn bytes(&self, slot: usize, from: u64, to: u64) -> &[u8] {
+        if from < to {
+            self.packs.need(slot as u64 * SEG + from, to - from);
+        }
         // SAFETY: callers stay inside the file or the window, at bytes nobody writes any more.
         unsafe { std::slice::from_raw_parts(self.addr(slot as u64 * SEG + from), (to - from) as usize) }
     }
@@ -642,6 +658,7 @@ impl Log {
         if pos + RHDR as u64 > len {
             return None;
         }
+        self.need(slot as u64 * SEG + pos, RHDR as u64);
         // SAFETY: inside the file.
         let h = unsafe { std::slice::from_raw_parts(self.addr(slot as u64 * SEG + pos), RHDR) };
         let a = rd32(h);
@@ -713,6 +730,7 @@ impl Log {
     }
     #[inline]
     pub fn rec(&self, off: u64) -> Rec<'_> {
+        self.need(off, RHDR as u64);
         // SAFETY: off came from a record written by put() or accepted by valid(). Segments are unmapped only once no
         // index points into them, and index entries are read and followed under the collection's lock.
         unsafe {
@@ -720,12 +738,24 @@ impl Log {
             let h = std::slice::from_raw_parts(p, RHDR);
             let a = rd32(h);
             let n = (a & 0xFFF_FFFF) as usize;
+            self.need(off + RHDR as u64, n as u64);
             let (mut data, mut tail) = (std::slice::from_raw_parts(p.add(RHDR), n), &[][..]);
             if a >> 28 & OP != 0 {
                 (data, tail) = data.split_at_checked(rd32(data) as usize).unwrap_or((data, tail));
             }
             Rec { kind: a >> 28 & 3, coll: rd32(&h[4..]), rid: rd32(&h[8..]), data, size: rec_size(n), tail, part: a >> 28 & PART != 0 }
         }
+    }
+    /// Unpacks what is needed of a compressed segment. If that happens, commands should look first and wait without a lock, from now on.
+    #[inline(always)]
+    fn need(&self, off: u64, n: u64) {
+        if self.packs.need(off, n) && self.cold.load(Relaxed) != COLD {
+            self.cold.store(COLD, Relaxed);
+        }
+    }
+    /// How large the compressed segments were before, and how large their files are.
+    pub fn packed(&self) -> [u64; 2] {
+        self.packs.sizes()
     }
     /// Has the processor fetch the start of a record that is needed soon.
     #[inline]
@@ -1462,6 +1492,7 @@ impl Log {
     }
     /// Puts plain reserved address space back in place of a segment's file.
     fn unmap(&self, slot: usize) -> io::Result<()> {
+        self.packs.take_off(slot);
         // SAFETY: replaces a part of our own reservation that nobody reads any more.
         unsafe {
             let at = self.addr(slot as u64 * SEG).cast();
@@ -1629,6 +1660,69 @@ mod tests {
         ask(&mut vec![(4096, 4096), (8192, 4096)]);
         drop(log);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+    /// Compressed segments show the same records: at once, after a start, to who reads while blocks come and go, and after a cut.
+    #[test]
+    fn compressed_segments_read_the_same() {
+        let dir = std::env::temp_dir().join(format!("kalkidb-packed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut n = 0;
+        let open = |cut, n: &mut usize| Log::open(dir.to_str().unwrap(), cut, &mut [], |_, _, _| *n += 1, |_| {}).unwrap();
+        let log = open(None, &mut n);
+        log.replicate();
+        log.tail.lock().unwrap().writing = Some(1);
+        let doc = |i: u32| {
+            use crate::bson::Write;
+            let mut d = vec![];
+            let all = d.begin();
+            d.i32("_id", i as i32);
+            d.str("text", &format!("number {i} ").repeat(i as usize % 50 * 20));
+            d.end(all);
+            d
+        };
+        let mut all: Vec<Place> = vec![];
+        while all.last().is_none_or(|p| p.off < 2 * SEG) {
+            let i = all.len() as u32;
+            let mut g = log.group(1 << 20, 1).unwrap();
+            all.push(g.put(PUT, 1, i, &doc(i), 0, 0, &[], true));
+        }
+        log.sync();
+        let same = |log: &Log, i: usize| {
+            let r = log.rec(all[i].off);
+            assert!(r.rid == i as u32 && r.data == doc(i as u32) && r.stamp().unwrap().ts == all[i].ts, "record {i}");
+        };
+        let before = log.rec(all[7].off); // someone reads it all along
+        for slot in 0..2 {
+            assert!(log.shrink(slot, slot as u64 + 1).unwrap() && log.packs.is_packed(slot));
+        }
+        let [was, now] = log.packed();
+        assert!(was > 2 * SEG - (2 << 20) && now < was / 4, "{was} became {now}");
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let (log, same, all) = (&log, &same, &all);
+                s.spawn(move || (0..20_000).for_each(|i| same(log, (i * 7919 + t * 31) % all.len())));
+            }
+            s.spawn(|| (0..300).for_each(|i| _ = log.packs.forget(i % 2, i as u64 % 64 * (1 << 20), 4 << 20)));
+            s.spawn(|| (0..100_000).for_each(|_| assert!(std::hint::black_box(before.data) == doc(7))));
+        });
+        assert!((0..2).all(|s| log.damage(s).is_none()));
+        drop(log);
+        let mut n = 0;
+        let log = open(None, &mut n);
+        assert!(n == all.len() && log.packs.is_packed(0) && log.packs.is_packed(1));
+        (0..all.len()).step_by(97).for_each(|i| same(&log, i));
+        drop(log);
+        // a rollback into the middle of the first one, which becomes a plain file again
+        let at = all.iter().position(|p| p.off > SEG / 2).unwrap();
+        let mut n = 0;
+        let log = open(Some(all[at].ts), &mut n);
+        assert!(n == at + 1 && !log.packs.is_packed(0) && log.segs[1].seq.load(Relaxed) == 0);
+        (0..=at).step_by(97).for_each(|i| same(&log, i));
+        drop(log);
+        let mut n = 0;
+        drop(open(None, &mut n));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(n, at + 1);
     }
     /// A group that a cut removes takes its entries with it.
     #[test]

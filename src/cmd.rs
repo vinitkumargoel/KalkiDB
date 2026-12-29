@@ -271,6 +271,7 @@ impl Server {
             crate::spare::tidy();
             crate::recent::tick(self);
             work::relief();
+            work::shrunk();
             if let Ok(all) = self.db.catalog().map(|c| c.colls.values().cloned().collect::<Vec<_>>()) {
                 all.iter().filter_map(|c| c.look().ok()).for_each(|d| d.cols.rest());
             }

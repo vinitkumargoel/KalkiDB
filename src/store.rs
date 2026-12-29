@@ -701,6 +701,7 @@ impl Db {
         let base = stored.ts;
         // with the size of the documents
         let mut seen: HashMap<u32, (Ids, u64, Sizes)> = HashMap::new();
+        let mut room = SizePages::default();
         let mut lost = Lost::new(dir);
         let sessions = crate::txn::Sessions::default();
         let mut past = Past::new();
@@ -725,7 +726,7 @@ impl Db {
                 _ => return,
             };
             let old = ids.recover(r.rid, at);
-            let had = sizes.set(r.rid, at.map(|_| (r.data.len(), r.size)));
+            let had = sizes.set(&mut room, r.rid, at.map(|_| (r.data.len(), r.size)));
             if let Some(old) = old {
                 let (len, size) = had.unwrap_or_else(|| {
                     let r = log.rec(old);
@@ -788,12 +789,13 @@ impl Db {
         // what is left belongs to dropped collections
         for (d, _, mut sizes) in seen.into_values() {
             for (rid, off) in d.all().filter_map(|r| Some((r, d.off(r)?))) {
-                match sizes.set(rid, None) {
+                match sizes.set(&mut room, rid, None) {
                     Some((_, size)) => log.dead_by(off, size),
                     None => log.dead(off),
                 }
             }
         }
+        drop(room);
         // Snapshots from before collections were dropped or renamed would need those. From before a cut they are gone with it.
         history.from = history.from.max(gone);
         kept.retain(|k| k.1 >= history.from && k.1 <= log.last().ts);
@@ -1259,7 +1261,33 @@ impl Lost {
 /// While the log is read: how large each document and its record are. The record would have to be read once more when a newer one
 /// replaces it, and with data larger than memory each of those is another place on the disk.
 #[derive(Default)]
-struct Sizes(Vec<Option<Box<SizePage>>>);
+struct Sizes(Vec<Option<u32>>);
+/// The pages of all collections. They lie in large pieces, apart from everything else: between tables that stay, they would leave
+/// holes that are of no use to anyone.
+#[derive(Default)]
+struct SizePages {
+    slabs: Vec<Vec<SizePage>>,
+    free: Vec<u32>,
+}
+impl SizePages {
+    const SLAB: usize = 256;
+    fn take(&mut self) -> u32 {
+        let new = SizePage { used: 0, v: [0; 1024] };
+        if let Some(i) = self.free.pop() {
+            *self.at(i) = new;
+            return i;
+        }
+        if self.slabs.last().is_none_or(|s| s.len() == Self::SLAB) {
+            self.slabs.push(Vec::with_capacity(Self::SLAB));
+        }
+        let n = self.slabs.len() - 1;
+        self.slabs[n].push(new);
+        (n * Self::SLAB + self.slabs[n].len() - 1) as u32
+    }
+    fn at(&mut self, i: u32) -> &mut SizePage {
+        &mut self.slabs[i as usize / Self::SLAB][i as usize % Self::SLAB]
+    }
+}
 struct SizePage {
     used: u32,
     /// 25 bits for the document, 7 for what the record has besides it, in steps of 8 bytes. 0: there is none, or it does not fit.
@@ -1267,7 +1295,7 @@ struct SizePage {
 }
 impl Sizes {
     /// Notes the sizes of a document, or that it is gone, and returns those from before if they are known.
-    fn set(&mut self, rid: u32, new: Option<(usize, u64)>) -> Option<(usize, u64)> {
+    fn set(&mut self, room: &mut SizePages, rid: u32, new: Option<(usize, u64)>) -> Option<(usize, u64)> {
         let (page, i) = (rid as usize / 1024, rid as usize % 1024);
         let x = new.map_or(0, |(len, size)| {
             let more = (size - crate::log::rec_size(len)) / 8;
@@ -1282,11 +1310,13 @@ impl Sizes {
         if x == 0 && self.0[page].is_none() {
             return None;
         }
-        let p = self.0[page].get_or_insert_with(|| Box::new(SizePage { used: 0, v: [0; 1024] }));
+        let at = *self.0[page].get_or_insert_with(|| room.take());
+        let p = room.at(at);
         let old = std::mem::replace(&mut p.v[i], x);
         p.used = p.used + (x != 0) as u32 - (old != 0) as u32;
         if p.used == 0 {
-            self.0[page] = None; // a capped collection leaves its first pages behind
+            self.0[page] = None;
+            room.free.push(at); // a capped collection leaves its first pages behind
         }
         (old != 0).then(|| {
             let len = (old >> 7) as usize;

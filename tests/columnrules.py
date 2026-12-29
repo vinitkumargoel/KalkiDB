@@ -8,7 +8,7 @@ import pymongo
 from bson import Int64, MinKey
 from pymongo.errors import PyMongoError
 
-exe, port, only = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
+exe, port, only = sys.argv[1], int(sys.argv[2]), sys.argv[3:]; R = random.Random(1)
 rules = []
 def rule(*options):
     def add(f): rules.append((f.__name__, options, f)); return f
@@ -51,6 +51,61 @@ def nothing_and_null(c, t):
     q = [{"$match": {"a": {"$gte": 5}}}, {"$group": {"_id": {"b": "$b"}, "s": {"$sum": "$a"}}}]
     said = [groups(t, *q) for _ in range(5)]
     assert said.count(said[0]) == 5, said
+
+@rule()
+def strings_that_differ(c, t):
+    """A column that can't give its values back is of no use to a $group, which must not go to the end of the collection for it."""
+    fill(t, 150000, lambda i: {"_id": i, "name": f"somebody {i}", "b": i % 90})
+    q = [{"$group": {"_id": "$name", "n": {"$sum": "$b"}}}, {"$group": {"_id": None, "n": {"$sum": "$n"}, "of": {"$sum": 1}}}]
+    before = status(c)["columnBytes"]
+    for _ in range(5): assert list(t.aggregate(q)) == [{"_id": None, "n": sum(i % 90 for i in range(150000)), "of": 150000}] and status(c)["columnBytes"] <= before + 1000, status(c)
+    find = lambda: [d["_id"] for d in t.find({"name": "somebody 77"})]
+    for _ in range(4): assert find() == [77]
+    reads(c, find)  # which still gets one
+
+@rule()
+def time_between(c, t):
+    """$dateDiff between fields with many different dates, of which some are missing, null or long ago."""
+    day = datetime.datetime(2025, 1, 1); H = datetime.timedelta(hours=1)
+    def doc(i):
+        d = {"_id": i, "k": i % 7, "a": day + i * H / 7}
+        if i % 5: d["b"] = None if i % 11 == 0 else d["a"] + H * (i % 1000 / 3 - 40)
+        if i % 999 == 0: d["a"] = datetime.datetime(1900, 1, 1, 0, 0, 0, 1000)
+        return d
+    fill(t, 40000, doc)
+    for unit in ["millisecond", "second", "minute", "hour", "day", "week", "month"]:
+        lapse = {"$dateDiff": {"startDate": "$a", "endDate": "$b", "unit": unit}}
+        g = {"$group": {"_id": "$k", "s": {"$sum": lapse}, "m": {"$avg": lapse}, "n": {"$sum": 1}}}
+        want = groups(t, {"$match": {"$expr": {"$gte": ["$_id", 0]}}}, g, hint="_id_")
+        said = [groups(t, g) for _ in range(4)] + [groups(t, {"$match": {"a": {"$exists": True}}}, g) for _ in range(3)]
+        assert all(x == want for x in said), unit
+        if unit not in ("week", "month"): reads(c, lambda: groups(t, g))
+    t.update_one({"_id": 3}, {"$set": {"b": "never"}})
+    for _ in range(3):
+        try: groups(t, g); assert False
+        except PyMongoError as e: assert e.code == 7157922, e
+
+@rule()
+def an_index_that_covers(c, t):
+    """It is read until there are columns, and then these if it has more than a few keys to give."""
+    fill(t, 200000, lambda i: {"_id": i, "a": i % 80, "b": i % 7, "v": i % 1000 / 4, **({"w": i} if i % 3 else {})})
+    q = lambda n: [{"$match": {"a": {"$lt": n}, "b": {"$gte": 3}}}, {"$group": {"_id": None, "n": {"$sum": 1}, "v": {"$sum": "$v"}, "w": {"$max": "$w"}, "l": {"$min": "$w"}}}]
+    t.create_index([("a", 1), ("b", 1), ("v", 1), ("w", 1)])
+    want = {n: groups(t, *q(n)) for n in (1, 2)}; assert status(c)["columnReads"] == 0
+    for _ in range(3): assert groups(t, *q(2), hint={"$natural": 1}) == want[2]
+    reads(c, lambda: groups(t, *q(2)))
+    for k in (1, 2): assert groups(t, *q(k)) == want[k]
+    t.insert_one({"_id": -1, "a": 0, "b": 5, "v": 0.5, "w": 10 ** 9}); want = groups(t, *q(2), hint={"$natural": 1})
+    assert groups(t, *q(2)) == want and "1000000000" in want[0]
+
+@rule()
+def an_index_with_fields_inside_documents(c, t):
+    """Sums of these pay for columns after a few runs, and say the same then, also where the whole document around a field is missing."""
+    fill(t, 200000, lambda i: {"_id": i, "a": i % 20, "k": i % 3, **R.choice([{}, {"o": 5}, {"o": {}}, {"o": {"x": None}}, {"o": {"x": i % 700 / 4}}, {"o": {"x": i % 700 / 4}}])})
+    t.create_index([("a", 1), ("k", 1), ("o.x", 1)]); m = {"$match": {"a": {"$in": [1, 2]}}}
+    for q in [[m, {"$group": {"_id": "$k", "n": {"$sum": 1}, "s": {"$sum": "$o.x"}, "m": {"$avg": "$o.x"}, "l": {"$min": "$o.x"}}}], [m, {"$group": {"_id": "$o.x", "n": {"$sum": 1}}}], [m, {"$group": {"_id": "$k", "l": {"$max": {"$ifNull": ["$o.x", "none"]}}, "t": {"$min": {"$type": "$o.x"}}}}]]:
+        said = [groups(t, *q) for _ in range(12)]; assert said.count(said[0]) == 12, said[0][:3]
+        if "s" in q[1]["$group"]: reads(c, lambda: groups(t, *q))
 
 @rule()
 def the_second_query(c, t):
@@ -142,7 +197,7 @@ def a_batch_makes_no_column(c, t):
 @rule()
 def one_write_before_each_query(c, t):
     """What turns out not to be possible with columns alone still uses the one of the filter."""
-    fill(t, 300000, lambda i: {"_id": i, "city": i % 300, "arr": [i, i + 1], "g": i % 9, **({"s": "x" * 900 + str(i)} if i < 60000 else {})})
+    fill(t, 300000, lambda i: {"_id": i, "city": i % 300, "arr": [i, i + 1], "g": i % 9, **({"s": "x" * 900 + str(i % 5000)} if i < 60000 else {})})
     for q in [lambda: list(t.find({"city": 7}).sort("arr", 1).limit(10)), lambda: t.distinct("arr", {"city": 7}), lambda: list(t.aggregate([{"$match": {"city": 7}}, {"$group": {"_id": "$arr"}}]))]:
         for _ in range(4): q()
         for i in range(4): t.update_one({"_id": i}, {"$inc": {"city": 1}}); reads(c, q)

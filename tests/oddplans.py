@@ -2,7 +2,7 @@
 type: whatever order a filter is asked for in, and whichever plan is given up on the way, the answer must be a scan's. Also in transactions,
 beside others that write between the batches, for findAndModify and for groups that only want the first or last document.
 python3 tests/oddplans.py <port> <seconds> <seed> [<MongoDB port>]"""
-import datetime, decimal, random, sys, time
+import datetime, decimal, random, sys, time, unicodedata
 import pymongo
 from bson import Binary, Code, Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex, Timestamp, decode, encode
 from pymongo.errors import OperationFailure
@@ -23,12 +23,16 @@ def told(*a):
     if bad < 6: print("DIFFERS", *[str(x)[:700] for x in a], sep="\n   ")
 
 
-def plain(x):
-    """Equal numbers of different types may change places in an order."""
-    if isinstance(x, dict): return {k: plain(v) for k, v in x.items()}
-    if isinstance(x, list): return [plain(v) for v in x]
+def plain(x, strength=0):
+    """Values that sort as equal may change places in an order: equal numbers of different types, every NaN, and strings that a collation of
+    this strength takes for equal (1: neither accents nor case count, 2: only case doesn't)."""
+    if isinstance(x, dict): return {k: plain(v, strength) for k, v in x.items()}
+    if isinstance(x, list): return [plain(v, strength) for v in x]
+    if type(x) is str and strength:    # not Code, which no collation applies to
+        if strength == 1: x = "".join(c for c in unicodedata.normalize("NFD", x) if not unicodedata.combining(c))
+        return x.lower()
     if isinstance(x, Decimal128): x = x.to_decimal()
-    return x if isinstance(x, (bool, str, type(None))) else str(x) if x != x else float(x) + 0.0 if isinstance(x, (int, float, decimal.Decimal)) else x
+    return x if isinstance(x, (bool, str, type(None))) else "NaN" if x != x else float(x) + 0.0 if isinstance(x, (int, float, decimal.Decimal)) else x
 
 
 def b2(d): return [bytes(encode(x)) for x in d]
@@ -110,7 +114,7 @@ while time.time() < end:
         if way <= 2:
             q = lambda **k: t.find(f, None if tie else ks, sort=keys, skip=skip, limit=limit, batch_size=R.choice([0, 2, 40]), **o, **k)
             a, b = answer(q), answer(lambda: q(hint=[("$natural", 1)]))
-            if not tie and not isinstance(a, int) and not isinstance(b, int): a, b = [[encode({"k": plain(decode(x)["_k"])}) for x in y] for y in (a, b)]
+            if not tie and not isinstance(a, int) and not isinstance(b, int): a, b = [[encode({"k": plain(decode(x)["_k"], o["collation"]["strength"] if o else 0)}) for x in y] for y in (a, b)]
             if a != b and not (isinstance(a, int) and isinstance(b, int)): told(*said, a if isinstance(a, int) else [decode(x) for x in a[:4]], b if isinstance(b, int) else [decode(x) for x in b[:4]], isinstance(a, list) and len(a), isinstance(b, list) and len(b))
             if them and tie and not dirty and R.random() < .5:
                 z = answer(lambda: cs[1].find(f, sort=keys, skip=skip, limit=limit, **o))
@@ -150,7 +154,7 @@ while time.time() < end:
                             t.replace_one({"_id": j, "w": 1}, d)
                         t.delete_one({"w": 1})
             except OperationFailure as e:
-                if e.code != 2: told("ERROR", *said, e)   # 2: what the others wrote may have arrays in both fields of the order
+                if e.code not in (2, 171): told("ERROR", *said, e)   # what the others write may have arrays in both fields of the order (2) or of an index (171)
                 continue
             if b2(seen) != b: told("WHILE OTHERS WRITE", *said, seen[:4], [decode(x) for x in b[:4]], len(seen), len(b))
         elif way == 5 and tie and (dirty := True):
