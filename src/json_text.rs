@@ -88,9 +88,12 @@ const WRONG: &str = "";
 /// The value of a text, which must be of this type: an object or an array.
 pub fn read(s: &[u8], to: u8) -> Res<V<'static>> {
     // MongoDB stops at a NUL as at the end
-    let s = &s[..nul(s).unwrap_or(s.len())];
+    read_most(&s[..nul(s).unwrap_or(s.len())], to, usize::MAX)
+}
+/// The same, but gives up once the value has more than `most` bytes.
+pub fn read_most(s: &[u8], to: u8, most: usize) -> Res<V<'static>> {
     work::spend(s.len() / 16)?;
-    let mut r = Reader { s: s.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(s), at: 0, o: Vec::with_capacity(s.len() + 16) };
+    let mut r = Reader { s: s.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(s), at: 0, o: Vec::with_capacity(s.len() + 16), most };
     match r.all() {
         Ok(t) if t == to => {
             work::room(r.o.len())?;
@@ -104,6 +107,7 @@ struct Reader<'a> {
     s: &'a [u8],
     at: usize,
     o: Vec<u8>,
+    most: usize,
 }
 impl Reader<'_> {
     fn all(&mut self) -> Read<u8> {
@@ -140,6 +144,9 @@ impl Reader<'_> {
         while !self.take(end) {
             if n > 0 && !self.take(b',') {
                 return Err(WRONG);
+            }
+            if self.o.len() > self.most {
+                return Err(": It is too large");
             }
             key.clear();
             if t == DOC {

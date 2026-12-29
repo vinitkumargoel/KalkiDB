@@ -751,6 +751,14 @@ impl Drop for Share {
         self.set(0);
     }
 }
+thread_local! {
+    /// What this thread has reported by all of its `Mem`, less what it gave back.
+    static HERE: Cell<isize> = const { Cell::new(0) };
+}
+/// By how much this grows during a command is what the command leaves behind: its cursor.
+pub fn mine() -> isize {
+    HERE.get()
+}
 /// Memory held by a part of a command, given back when it goes.
 #[derive(Default)]
 pub struct Mem(usize, isize, Way);
@@ -811,6 +819,7 @@ impl Mem {
         if n == self.0 {
             return true;
         }
+        HERE.set(HERE.get() + n as isize - self.0 as isize);
         let all = if n > self.0 { HELD.fetch_add(n - self.0, Relaxed) + n - self.0 } else { HELD.fetch_sub(self.0 - n, Relaxed) };
         self.2 = Way::Input;
         let old = self.0;
@@ -829,6 +838,7 @@ impl Mem {
     }
     pub fn set(&mut self, n: usize) -> Res<()> {
         let more = n.saturating_sub(self.0);
+        HERE.set(HERE.get() + n as isize - self.0 as isize);
         let all = if n > self.0 { HELD.fetch_add(n - self.0, Relaxed) + n - self.0 } else { HELD.fetch_sub(self.0 - n, Relaxed) };
         let grew = n > self.0;
         if self.2 == Way::Shares {
@@ -855,6 +865,7 @@ impl Drop for Mem {
             INPUT.fetch_sub(self.0, Relaxed);
         }
         self.settle();
+        HERE.set(HERE.get() - self.0 as isize);
         HELD.fetch_sub(self.0, Relaxed);
     }
 }

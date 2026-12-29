@@ -438,3 +438,11 @@ test("a kind of index in a pair", async () => {
   await c.insertMany([{ _id: 1, a: 1, text: 2 }, { _id: 2, a: 1, text: 1 }]);
   assert.deepEqual(await c.find({}, { sort: ["a", "text"], projection: { _id: 1 } }).map((d) => d._id).toArray(), [2, 1]);
 });
+
+test("every name can be imported from an ES module", () => {
+  const names = Object.keys(require(".."));
+  assert.ok(names.length === 24 && names.includes("ObjectId"));
+  const code = `import { ${names.join(", ")} } from ${JSON.stringify(`file://${require.resolve("..")}`)}; if ([${names.join(", ")}].some((x) => x === undefined)) throw Error("one is missing");`;
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", code], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+});

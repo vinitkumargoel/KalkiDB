@@ -1,0 +1,7 @@
+{
+  "name": "kalkidb-example",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "vars": { "KALKIDB_URL": "https://db.example.com" }
+  // KALKIDB_KEY is a secret: npx wrangler secret put KALKIDB_KEY. So are the two of a service token, if you use Cloudflare Access.
+}

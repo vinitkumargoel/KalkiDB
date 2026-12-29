@@ -3,6 +3,8 @@ import functools
 import random
 
 from bson import Code, Decimal128, Int64
+from bson.codec_options import CodecOptions
+from bson.raw_bson import RawBSONDocument
 from bson.son import SON
 from pymongo.errors import PyMongoError
 
@@ -207,6 +209,27 @@ def few(x):
 
 
 CASES.append({"area": "Large features and tools", "feature": "Sharding", "name": "variables, scopes and errors over two shards", "on": "sharded", "alone": True, "timeout": 60, "call": few})
+
+
+
+def sort_keys(x):
+    """The keys of a sort with a collation, byte by byte: they are no valid text."""
+    a, ns = x.client().admin, f"{x.name}.s"
+    words = ["a", "A", "á", "à", "b", "B", "", "ab", "a-b", "日本", None, 5, ["B", "á"], {"x": "Á"}, [{"x": "b"}]]
+    x.db.s.insert_many([{"_id": i, "s": words[i % len(words)]} for i in range(60)])
+    a.command("shardCollection", ns, key={"_id": 1})
+    a.command("split", ns, middle={"_id": 30})
+    a.command("moveChunk", ns, find={"_id": 40}, to="shard1")
+    s, k, out = x.db.s.with_options(CodecOptions(document_class=RawBSONDocument)), {"$meta": "sortKey"}, []
+    for strength in (1, 2, 3):
+        for up in (1, -1):
+            c, by = {"locale": "en", "strength": strength}, SON([("s", up), ("_id", 1)])
+            out.append([d.raw.hex() for d in s.find({}, {"k": k}, sort=list(by.items()), collation=c)])
+            out.append([d.raw.hex() for d in s.aggregate([{"$sort": by}, {"$project": {"k": k}}], collation=c)])
+    return out
+
+
+CASES.append({"area": "Large features and tools", "feature": "Sharding", "name": "sort keys with a collation from two shards", "on": "sharded", "alone": True, "timeout": 60, "call": sort_keys})
 
 
 def generate(seed):
