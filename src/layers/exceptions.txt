@@ -93,7 +93,6 @@ commands::analyze -> sharding::cluster
 commands::analyze -> sharding::mesh
 commands::analyze -> sharding::router
 commands::bulk -> sharding::router
-commands::cmd -> doors::changes
 commands::cmd -> network::net
 commands::cmd -> network::news
 commands::cmd -> network::tls
