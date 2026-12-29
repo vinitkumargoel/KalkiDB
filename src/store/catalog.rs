@@ -67,7 +67,32 @@ pub(super) fn ended(past: &mut Past, note: &[u8], ts: u64) -> bool {
     }
     any
 }
+/// What ended() reads, of all that is known.
+fn past_doc(past: &Past) -> Vec<u8> {
+    let entries = past.iter().flat_map(|(id, all)| {
+        all.iter().map(|(ts, n)| {
+            doc(|o| {
+                o.i64("id", *id as i64);
+                o.i64("ts", *ts as i64);
+                o.str("ns", &n.ns);
+                o.bin("uuid", 4, &n.uuid);
+                o.bool("series", n.series);
+            })
+        })
+    });
+    doc(|o| put_list(o, "was", entries))
+}
+pub(super) fn past_of(d: &[u8]) -> Past {
+    let mut past = Past::new();
+    for e in get(d, b"was").iter().flat_map(|e| e.items()) {
+        ended(&mut past, &doc(|o| put_list(o, "was", [e.v.to_vec()].into_iter())), opt_int(e.v, "ts", 0) as u64);
+    }
+    past
+}
 impl Db {
+    pub fn export_past(&self) -> Vec<u8> {
+        past_doc(&self.past.lock().unwrap())
+    }
     /// Lets everyone find what a finished change to the catalog has left. The caller has it locked.
     pub(super) fn show(&self, cat: &Catalog) {
         static SEED: std::sync::OnceLock<[u8; 8]> = std::sync::OnceLock::new();

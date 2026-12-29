@@ -1,5 +1,6 @@
 //! In-memory B+tree of byte strings, packed for size. Every key ends in a 4-byte payload: the record id in a leaf,
 //! the child node in an inner node. A node stores the prefix its keys share once, then the key tails back to back.
+use crate::lazy::{self, Item, Out, Pages, Table};
 use crate::work::Share;
 use std::cmp::Ordering;
 
@@ -47,6 +48,28 @@ impl Keys {
     fn iter(&self) -> impl Iterator<Item = &[u8]> {
         let mut from = 0;
         self.ends.iter().map(move |&e| &self.data[std::mem::replace(&mut from, e)..e])
+    }
+}
+
+/// Nodes in a piece of the file. Those made one after the other lie next to each other in the tree, too.
+const NEAR: usize = 16;
+impl Item for Node {
+    fn write(&self, o: &mut Vec<u8>) {
+        o.push(self.leaf as u8);
+        for x in [self.prev, self.next, self.prefix.len() as u32, self.ends.len() as u32] {
+            o.extend_from_slice(&x.to_le_bytes());
+        }
+        o.extend_from_slice(&self.prefix);
+        self.ends.iter().for_each(|e| o.extend_from_slice(&e.to_le_bytes()));
+        o.extend_from_slice(&self.data);
+    }
+    fn read(b: &mut &[u8]) -> Option<Node> {
+        let leaf = *b.split_off_first()? == 1;
+        let [prev, next, prefix, n] = [(); 4].map(|_| lazy::num(b));
+        let prefix = b.split_off(..prefix? as usize)?.to_vec();
+        let ends: Vec<u16> = b.split_off(..2 * n? as usize)?.chunks_exact(2).map(|x| u16::from_le_bytes([x[0], x[1]])).collect();
+        let data = b.split_off(..ends.last().map_or(0, |e| *e as usize))?.to_vec();
+        ends.is_sorted().then_some(Node { leaf, prev: prev?, next: next?, prefix, ends, data })
     }
 }
 
@@ -180,7 +203,7 @@ impl Node {
 }
 
 pub struct Tree {
-    nodes: Vec<Node>,
+    nodes: Table<Node>,
     free: Vec<u32>,
     root: u32,
     pub len: usize,
@@ -202,14 +225,14 @@ impl Pos {
 }
 impl Default for Tree {
     fn default() -> Tree {
-        Tree { nodes: vec![Node { leaf: true, prev: NONE, next: NONE, ..Default::default() }], free: vec![], root: 0, len: 0, bytes: 0, held: 0, share: Share::default() }
+        Tree { nodes: vec![Node { leaf: true, prev: NONE, next: NONE, ..Default::default() }].into(), free: vec![], root: 0, len: 0, bytes: 0, held: 0, share: Share::default() }
     }
 }
 
 impl Tree {
     /// Changes a node and counts what it holds.
     fn edit<T>(&mut self, at: u32, f: impl FnOnce(&mut Node) -> T) -> T {
-        let n = &mut self.nodes[at as usize];
+        let n = self.nodes.at_mut(at as usize);
         let was = n.mem();
         let r = f(n);
         self.held = self.held + n.mem() - was;
@@ -219,7 +242,7 @@ impl Tree {
         self.held += n.mem();
         match self.free.pop() {
             Some(i) => {
-                self.nodes[i as usize] = n;
+                *self.nodes.at_mut(i as usize) = n;
                 i
             }
             None => {
@@ -246,7 +269,7 @@ impl Tree {
         let mut up = Vec::new();
         let mut at = self.root;
         loop {
-            let n = &self.nodes[at as usize];
+            let n = self.nodes.at(at as usize);
             if n.leaf {
                 return (up, at);
             }
@@ -267,7 +290,7 @@ impl Tree {
         let mut at = leaf;
         let mut key = key.to_vec();
         loop {
-            let n = &self.nodes[at as usize];
+            let n = self.nodes.at(at as usize);
             let mut i = n.lower(if n.leaf { &key } else { &key[..key.len() - 4] });
             // The first child also holds what lies below its separator (it took over the range of a dropped
             // neighbour). When that part splits off, give the child a separator below the new one.
@@ -320,9 +343,9 @@ impl Tree {
             let mut right = Node { leaf: leafy, prev: at, next, ..Default::default() };
             right.fill(keys[cut..].iter().map(|k| &k[..]));
             let r = self.alloc(right);
-            self.nodes[at as usize].next = r;
+            self.nodes.at_mut(at as usize).next = r;
             if next != NONE {
-                self.nodes[next as usize].prev = r;
+                self.nodes.at_mut(next as usize).prev = r;
             }
             // Shortest separator: above the left's last key, at or below the right's first.
             let (a, b) = (&keys[cut - 1], &keys[cut]);
@@ -344,12 +367,12 @@ impl Tree {
         }
     }
     fn unlink(&mut self, id: u32) {
-        let (p, x) = (self.nodes[id as usize].prev, self.nodes[id as usize].next);
+        let (p, x) = (self.nodes.at(id as usize).prev, self.nodes.at(id as usize).next);
         if p != NONE {
-            self.nodes[p as usize].next = x;
+            self.nodes.at_mut(p as usize).next = x;
         }
         if x != NONE {
-            self.nodes[x as usize].prev = p;
+            self.nodes.at_mut(x as usize).prev = p;
         }
         self.edit(id, |n| *n = Node::default());
         self.free.push(id);
@@ -361,7 +384,7 @@ impl Tree {
     }
     fn take(&mut self, key: &[u8]) -> bool {
         let (mut up, leaf) = self.path(key);
-        let n = &self.nodes[leaf as usize];
+        let n = self.nodes.at(leaf as usize);
         let i = n.lower(key);
         if i >= n.n() || key.strip_prefix(&n.prefix[..]) != Some(n.tail(i)) {
             return false;
@@ -371,16 +394,16 @@ impl Tree {
         self.bytes -= key.len();
         let mut at = leaf;
         while let Some((p, pi)) = up.pop() {
-            let small = self.nodes[at as usize].bytes() < MIN_BYTES;
+            let small = self.nodes.at(at as usize).bytes() < MIN_BYTES;
             if !small {
                 return true;
             }
-            if self.nodes[at as usize].n() == 0 {
+            if self.nodes.at(at as usize).n() == 0 {
                 self.drop_child(p, pi);
                 self.unlink(at);
             } else {
                 // merge with a neighbour under the same parent when both fit in one node
-                let pn = &self.nodes[p as usize];
+                let pn = self.nodes.at(p as usize);
                 let li = if pi > 0 { pi - 1 } else { pi };
                 if li + 1 >= pn.n() {
                     return true;
@@ -388,7 +411,7 @@ impl Tree {
                 let (l, r) = (pn.child(li), pn.child(li + 1));
                 // an inner node's first separator may be empty: give it the one its parent holds
                 let sep = pn.full(li + 1);
-                let (ln, rn) = (&self.nodes[l as usize], &self.nodes[r as usize]);
+                let (ln, rn) = (self.nodes.at(l as usize), self.nodes.at(r as usize));
                 // (a small node beside a full one comes here with each delete, so its keys are not copied to find that out)
                 if Node::joined(ln, rn, &sep[..sep.len() - 4]) > MAX_BYTES * 3 / 4 {
                     return true;
@@ -406,8 +429,8 @@ impl Tree {
             at = p;
         }
         // the root: collapse a single-child inner node, reset an empty one
-        while !self.nodes[self.root as usize].leaf {
-            let r = &self.nodes[self.root as usize];
+        while !self.nodes.at(self.root as usize).leaf {
+            let r = self.nodes.at(self.root as usize);
             match r.n() {
                 0 => {
                     self.edit(self.root, |n| *n = Node { leaf: true, prev: NONE, next: NONE, ..Default::default() });
@@ -445,7 +468,7 @@ impl Tree {
     pub fn seek(&self, key: &[u8]) -> Pos {
         let mut at = self.root;
         loop {
-            let n = &self.nodes[at as usize];
+            let n = self.nodes.at(at as usize);
             if n.leaf {
                 return self.settle(Pos { node: at, i: n.lower(key) });
             }
@@ -468,7 +491,7 @@ impl Tree {
         let b = self.seek(hi);
         let (mut at, mut from, mut n) = (a.node, a.i, 0);
         while at != NONE && at != b.node && n < most {
-            let l = &self.nodes[at as usize];
+            let l = self.nodes.at(at as usize);
             n += l.n() - from;
             (at, from) = (l.next, 0);
         }
@@ -489,7 +512,7 @@ impl Tree {
                 self.read(p, &mut key);
                 return (n, Some(key));
             }
-            let all = self.nodes[p.node as usize].n();
+            let all = self.nodes.at(p.node as usize).n();
             n += all - p.i;
             p = self.settle(Pos { node: p.node, i: all });
         }
@@ -507,7 +530,7 @@ impl Tree {
                 self.read(p, &mut key);
                 return Some(key);
             }
-            let last = if p.node == end.node { end.i } else { self.nodes[p.node as usize].n() }.min(p.i + most - out.len());
+            let last = if p.node == end.node { end.i } else { self.nodes.at(p.node as usize).n() }.min(p.i + most - out.len());
             out.extend((p.i..last).map(|i| self.rid_at(Pos { node: p.node, i })));
             p = self.settle(Pos { node: p.node, i: last });
         }
@@ -520,7 +543,7 @@ impl Tree {
             // what is left of this leaf, or of what comes before the end in it
             let here = match (back, p.node == end.node) {
                 (false, true) => end.i - p.i,
-                (false, false) => self.nodes[p.node as usize].n() - p.i,
+                (false, false) => self.nodes.at(p.node as usize).n() - p.i,
                 (true, true) => p.i - end.i,
                 (true, false) => p.i + 1,
             };
@@ -539,7 +562,7 @@ impl Tree {
         // what lies under one entry of a node on each level, judged by those in the middle: the last ones may be nearly empty
         let (mut under, mut at) = (vec![], self.root);
         loop {
-            let n = &self.nodes[at as usize];
+            let n = self.nodes.at(at as usize);
             under.push(n.n().max(1) as f64);
             if n.leaf {
                 break;
@@ -552,7 +575,7 @@ impl Tree {
         }
         let (mut a, mut b, mut sum) = (self.root, self.root, 0.0);
         for u in &under {
-            let (l, r) = (&self.nodes[a as usize], &self.nodes[b as usize]);
+            let (l, r) = (self.nodes.at(a as usize), self.nodes.at(b as usize));
             if l.leaf {
                 sum += if a == b { r.lower(hi) as f64 - l.lower(lo) as f64 } else { (l.n() - l.lower(lo) + r.lower(hi)) as f64 };
                 break;
@@ -565,8 +588,8 @@ impl Tree {
         (sum as usize).min(self.len)
     }
     fn settle(&self, mut p: Pos) -> Pos {
-        while p.i >= self.nodes[p.node as usize].n() {
-            let next = self.nodes[p.node as usize].next;
+        while p.i >= self.nodes.at(p.node as usize).n() {
+            let next = self.nodes.at(p.node as usize).next;
             if next == NONE {
                 return Pos { node: NONE, i: 0 };
             }
@@ -581,7 +604,7 @@ impl Tree {
     pub fn seek_back(&self, key: &[u8]) -> Pos {
         let mut at = self.root;
         loop {
-            let n = &self.nodes[at as usize];
+            let n = self.nodes.at(at as usize);
             if n.leaf {
                 return self.prev(Pos { node: at, i: n.lower(key) });
             }
@@ -590,11 +613,11 @@ impl Tree {
     }
     pub fn prev(&self, mut p: Pos) -> Pos {
         while p.i == 0 {
-            let prev = self.nodes[p.node as usize].prev;
+            let prev = self.nodes.at(p.node as usize).prev;
             if prev == NONE {
                 return Pos { node: NONE, i: 0 };
             }
-            p = Pos { node: prev, i: self.nodes[prev as usize].n() };
+            p = Pos { node: prev, i: self.nodes.at(prev as usize).n() };
         }
         Pos { node: p.node, i: p.i - 1 }
     }
@@ -604,7 +627,7 @@ impl Tree {
         if p.node == NONE {
             return false;
         }
-        let n = &self.nodes[p.node as usize];
+        let n = self.nodes.at(p.node as usize);
         out.clear();
         out.extend_from_slice(&n.prefix);
         out.extend_from_slice(n.tail(p.i));
@@ -628,7 +651,7 @@ impl Tree {
     }
     /// Memory held, roughly.
     pub fn mem(&self) -> usize {
-        self.held + self.nodes.capacity() * std::mem::size_of::<Node>()
+        self.held + self.nodes.len() * std::mem::size_of::<Node>()
     }
     /// Builds from sorted, distinct keys: packed leaves, no splits.
     pub fn build(keys: &mut dyn Iterator<Item = &[u8]>) -> Tree {
@@ -637,7 +660,7 @@ impl Tree {
         let mut size = 0;
         let mut level = Keys::default(); // separator + child of each finished node
         let mut last: Option<&[u8]> = None;
-        t.nodes.clear();
+        t.nodes = Table::default();
         for k in keys {
             t.len += 1;
             t.bytes += k.len();
@@ -673,7 +696,7 @@ impl Tree {
         let id = self.nodes.len() as u32;
         if !level.is_empty() {
             n.prev = id - 1;
-            self.nodes[id as usize - 1].next = id;
+            self.nodes.at_mut(id as usize - 1).next = id;
         }
         let sep = match last.filter(|_| !level.is_empty()) {
             None => &[],
@@ -707,6 +730,41 @@ impl Tree {
 
     // ---- saving and loading ----
 
+    /// Writes all nodes as they are, and into `o` what open() needs to find them again.
+    pub fn save(&self, to: &mut Out, o: &mut Vec<u8>) -> std::io::Result<()> {
+        let all = self.nodes.save(NEAR, to)?;
+        for x in [self.nodes.len(), self.root as usize, self.free.len()] {
+            o.extend_from_slice(&(x as u32).to_le_bytes());
+        }
+        self.free.iter().for_each(|f| o.extend_from_slice(&f.to_le_bytes()));
+        for x in [self.len, self.bytes, self.held] {
+            o.extend_from_slice(&(x as u64).to_le_bytes());
+        }
+        lazy::put_list(&all, o);
+        Ok(())
+    }
+    /// A tree that save() wrote. Its nodes stay in the file until somebody needs them.
+    pub fn open(from: &std::sync::Arc<Pages>, b: &mut &[u8]) -> Option<Tree> {
+        let (n, root, free) = (lazy::num(b)? as usize, lazy::num(b)?, lazy::num(b)? as usize);
+        let free: Vec<u32> = (0..free).map(|_| lazy::num(b)).collect::<Option<_>>()?;
+        let [len, bytes, held] = [(); 3].map(|_| lazy::long(b).map(|x| x as usize));
+        let nodes = Table::open(from, lazy::get_list(b)?, NEAR, n)?;
+        let mut t = Tree { nodes, free, root, len: len?, bytes: bytes?, held: held?, share: Share::default() };
+        if root as usize >= n || t.free.iter().any(|f| *f as usize >= n) {
+            return None;
+        }
+        t.share.now(t.mem());
+        Some(t)
+    }
+    /// Reads all that is still in the file, if that has it.
+    pub fn fill(&self) -> std::io::Result<()> {
+        self.nodes.fill()
+    }
+    /// See Table::same().
+    pub fn same(&self, from: &std::sync::Arc<Pages>) -> [u64; 2] {
+        self.nodes.same(from)
+    }
+
     /// Copies whole leaves in order, beginning behind the key `from`, until `most` bytes are there. `from` becomes the last key
     /// copied. False: that was the end.
     pub fn leaves(&self, from: &mut Vec<u8>, most: usize, out: &mut Vec<u8>) -> bool {
@@ -717,7 +775,7 @@ impl Tree {
             p = self.next(p);
         }
         while p != Pos::END {
-            let n = &self.nodes[p.node as usize];
+            let n = self.nodes.at(p.node as usize);
             let at = n.start(p.i);
             for x in [n.n() - p.i, n.prefix.len(), n.data.len() - at] {
                 out.extend_from_slice(&(x as u32).to_le_bytes());
@@ -742,7 +800,7 @@ pub struct Loader {
 }
 impl Loader {
     pub fn new() -> Loader {
-        Loader { t: Tree { nodes: vec![], ..Tree::default() }, level: Keys::default(), last: vec![] }
+        Loader { t: Tree { nodes: Table::default(), ..Tree::default() }, level: Keys::default(), last: vec![] }
     }
     /// Takes in the leaves in `b`. `good` says which record ids to keep; the keys of others go into `bad`, for removing them from the
     /// finished tree. None: this is not what leaves() makes.
@@ -807,7 +865,7 @@ mod tests {
     }
     /// Every node's entries lie in the range its parent sends there, in order.
     fn sound(t: &Tree, at: u32, lo: &[u8], hi: Option<&[u8]>) {
-        let n = &t.nodes[at as usize];
+        let n = t.nodes.at(at as usize);
         let cut = if n.leaf { 0 } else { 4 };
         let k: Vec<Vec<u8>> = n.all().into_iter().map(|k| k[..k.len() - cut].to_vec()).collect();
         assert!(k.is_sorted_by(|a, b| a < b), "order");
@@ -817,6 +875,45 @@ mod tests {
         if !n.leaf {
             for i in 0..n.n() {
                 sound(t, n.child(i), if i == 0 { lo } else { &k[i] }, k.get(i + 1).map_or(hi, |x| Some(x)));
+            }
+        }
+    }
+    fn all(t: &Tree) -> Vec<u8> {
+        let (mut from, mut o) = (vec![], vec![]);
+        while t.leaves(&mut from, 1 << 20, &mut o) {}
+        o
+    }
+    /// A tree from a file is the one that was saved, and goes on like it, also in the same file.
+    #[test]
+    fn saved_as_it_is() {
+        for mode in 0..5 {
+            let (mut t, mut r) = (Tree::default(), 9 + mode as u64);
+            let mut had = BTreeSet::new();
+            let mut last = None;
+            for n in [0, 1, 3000, 100, 9000] {
+                for _ in 0..n {
+                    let k = key(&mut r, mode);
+                    if !had.insert(k.clone()) {
+                        had.remove(&k);
+                        assert!(t.remove(&k));
+                    } else {
+                        t.insert(&k);
+                    }
+                }
+                let mut b = vec![];
+                let f = lazy::try_out(last.as_ref(), |o| t.save(o, &mut b).unwrap());
+                let u = Tree::open(&f, &mut &b[..]).unwrap();
+                assert_eq!((u.len, u.bytes, u.held), (had.len(), t.bytes, t.held));
+                assert!(had.iter().step_by(50).all(|k| {
+                    let mut b = vec![];
+                    u.read(u.seek(k), &mut b) && b == *k
+                }));
+                assert_eq!(all(&u), all(&t));
+                sound(&u, u.root, b"", None);
+                assert!(Tree::open(&f, &mut &b[..b.len() - 1]).is_none());
+                // the next round goes on with one of which little has been read
+                t = Tree::open(&f, &mut &b[..]).unwrap();
+                last = Some(f);
             }
         }
     }
@@ -832,9 +929,9 @@ mod tests {
                     t.insert(&k);
                 }
             }
-            for p in t.nodes.iter().filter(|n| !n.leaf) {
+            for p in t.nodes.there().filter(|n| !n.leaf) {
                 for i in 1..p.n() {
-                    let (l, r, sep) = (&t.nodes[p.child(i - 1) as usize], &t.nodes[p.child(i) as usize], p.full(i));
+                    let (l, r, sep) = (t.nodes.at(p.child(i - 1) as usize), t.nodes.at(p.child(i) as usize), p.full(i));
                     let sep = &sep[..sep.len() - 4];
                     let mut keys = r.all();
                     if !l.leaf {
@@ -853,7 +950,7 @@ mod tests {
     }
     fn same(t: &Tree, m: &BTreeSet<Vec<u8>>) {
         assert_eq!(t.len, m.len());
-        assert_eq!(t.held, t.nodes.iter().map(Node::mem).sum::<usize>(), "memory is counted wrong");
+        assert_eq!(t.held, t.nodes.there().map(Node::mem).sum::<usize>(), "memory is counted wrong");
         let (mut p, mut b) = (t.seek(&[]), Vec::new());
         for k in m {
             assert!(t.read(p, &mut b));

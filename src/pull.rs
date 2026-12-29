@@ -713,7 +713,7 @@ pub fn make_way(dir: &std::path::Path, copying: i64) -> std::io::Result<()> {
     for f in std::fs::read_dir(dir)?.flatten() {
         let name = f.file_name();
         let name = name.to_string_lossy();
-        if name.ends_with(".idx") {
+        if name.ends_with(".idx") || name == "start" {
             std::fs::remove_file(f.path())?; // of no use without the rest
             continue;
         }

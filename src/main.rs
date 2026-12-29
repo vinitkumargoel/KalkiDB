@@ -97,6 +97,7 @@ mod js_use;
 mod js_vm;
 mod json_text;
 mod lock;
+mod lazy;
 mod log;
 mod logic;
 mod many;

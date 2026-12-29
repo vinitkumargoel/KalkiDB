@@ -6,6 +6,7 @@ use crate::work::Share;
 use crate::bson::*;
 use crate::collation;
 use crate::cols::Marks;
+use crate::lazy::{self, Item, Out, Pages, Table};
 use crate::log::{Log, prefetch};
 use std::collections::VecDeque;
 
@@ -87,10 +88,24 @@ impl Chunk {
         *self = Chunk { base, at, width: width as u8, used: self.used };
     }
 }
+impl Item for Chunk {
+    fn write(&self, o: &mut Vec<u8>) {
+        o.extend_from_slice(&self.base.to_le_bytes());
+        o.extend_from_slice(&(self.at.len() as u32).to_le_bytes());
+        o.extend_from_slice(&[self.width, self.used as u8, (self.used >> 8) as u8]);
+        o.extend_from_slice(&self.at);
+    }
+    fn read(b: &mut &[u8]) -> Option<Chunk> {
+        let (base, n) = (lazy::long(b)?, lazy::num(b)? as usize);
+        let h = b.split_off(..3)?;
+        let c = Chunk { base, at: b.split_off(..n)?.into(), width: h[0], used: h[1] as u16 | (h[2] as u16) << 8 };
+        (c.width <= 8 && (n == 0 || c.width > 0)).then_some(c)
+    }
+}
 /// A list of offsets / 8, where some may be missing.
 #[derive(Default)]
 struct Places {
-    chunks: Vec<Chunk>,
+    chunks: Table<Chunk>,
     /// Places of the first chunk that are no longer part of the list.
     skip: usize,
     len: usize,
@@ -102,7 +117,7 @@ impl Places {
             return None;
         }
         let i = i + self.skip;
-        self.chunks[i / CHUNK].get(i % CHUNK)
+        self.chunks.at(i / CHUNK).get(i % CHUNK)
     }
     /// Reads the places from i on into `to`, or those from i backwards: 0 for unused ones.
     fn read(&self, mut i: usize, back: bool, to: &mut [u64]) {
@@ -110,7 +125,7 @@ impl Places {
         i += self.skip;
         let mut to = to.iter_mut();
         while to.len() > 0 {
-            let (c, at) = (&self.chunks[i / CHUNK], i % CHUNK);
+            let (c, at) = (self.chunks.at(i / CHUNK), i % CHUNK);
             let n = to.len().min(if back { at + 1 } else { CHUNK - at });
             for (k, t) in to.by_ref().take(n).enumerate() {
                 *t = c.get(if back { at - k } else { at + k }).unwrap_or(0) << 3;
@@ -121,7 +136,7 @@ impl Places {
     fn set(&mut self, i: usize, to: Option<u64>) {
         assert!(i < self.len);
         let i = i + self.skip;
-        self.chunks[i / CHUNK].set(i % CHUNK, to);
+        self.chunks.at_mut(i / CHUNK).set(i % CHUNK, to);
     }
     /// Makes the list longer or shorter; new places are unused.
     fn resize(&mut self, len: usize) {
@@ -129,22 +144,27 @@ impl Places {
             self.set(i, None);
         }
         self.len = len;
-        self.chunks.resize_with((self.skip + len).div_ceil(CHUNK), Chunk::default);
+        let n = (self.skip + len).div_ceil(CHUNK);
+        if n < self.chunks.len() {
+            self.chunks.all().truncate(n);
+        }
+        (self.chunks.len()..n).for_each(|_| self.chunks.push(Chunk::default()));
     }
     /// Takes the first n places away.
     fn cut(&mut self, n: usize) {
         let at = self.skip + n;
         (self.skip, self.len) = (at % CHUNK, self.len - n);
-        self.chunks.drain(..(at / CHUNK).min(self.chunks.len()));
-        self.chunks.truncate((self.skip + self.len).div_ceil(CHUNK));
+        let chunks = self.chunks.all();
+        chunks.drain(..(at / CHUNK).min(chunks.len()));
+        chunks.truncate((self.skip + self.len).div_ceil(CHUNK));
     }
     /// Puts n unused places in front.
     fn shift(&mut self, n: usize) {
         for i in self.skip - n.min(self.skip)..self.skip {
-            self.chunks[0].set(i, None);
+            self.chunks.at_mut(0).set(i, None);
         }
         let more = n.saturating_sub(self.skip).div_ceil(CHUNK);
-        self.chunks.splice(..0, std::iter::repeat_with(Chunk::default).take(more));
+        self.chunks.all().splice(..0, std::iter::repeat_with(Chunk::default).take(more));
         self.skip = self.skip + more * CHUNK - n;
         self.len += n;
     }
@@ -153,7 +173,7 @@ impl Places {
         let mut left = self.len;
         while left > 0 && most > 0 {
             i = if i < self.len { i } else { 0 };
-            let (c, at) = (&self.chunks[(i + self.skip) / CHUNK], (i + self.skip) % CHUNK);
+            let (c, at) = (self.chunks.at((i + self.skip) / CHUNK), (i + self.skip) % CHUNK);
             let mut n = (CHUNK - at).min(self.len - i).min(left);
             if (c.used as usize) < CHUNK {
                 for k in 0..n {
@@ -173,12 +193,12 @@ impl Places {
     }
     fn soon(&self, i: usize) {
         let i = i + self.skip;
-        if let Some(c) = self.chunks.get(i / CHUNK) {
+        if let Some(c) = self.chunks.peek(i / CHUNK) {
             prefetch(c.at.as_ptr().wrapping_add(i % CHUNK * c.width as usize));
         }
     }
     fn mem(&self) -> usize {
-        self.chunks.capacity() * size_of::<Chunk>() + self.chunks.iter().map(|c| c.at.len()).sum::<usize>()
+        self.chunks.mem() + self.chunks.there().map(|c| c.at.len()).sum::<usize>()
     }
 }
 
@@ -194,11 +214,26 @@ const DEEPEST: u32 = 23;
 /// Bytes in one block, and blocks in one slab.
 const BLOCK: usize = 256;
 const SLAB: usize = 256;
+#[derive(Default)]
+struct Slab(Vec<u8>);
+impl Item for Slab {
+    fn write(&self, o: &mut Vec<u8>) {
+        o.extend_from_slice(&(self.0.len() as u32).to_le_bytes());
+        o.extend_from_slice(&self.0);
+    }
+    fn read(b: &mut &[u8]) -> Option<Slab> {
+        let n = lazy::num(b)? as usize;
+        // as Pool::take() has them, so that they don't move when the last one fills up
+        let mut v = Vec::with_capacity(n.max(if n > SLAB * BLOCK / 2 { SLAB * BLOCK + PAD } else { 0 }));
+        v.extend_from_slice(b.split_off(..n)?);
+        Some(Slab(v))
+    }
+}
 /// The memory of all pages. Pages grow all the time, and at about the same pace. If each had its own allocation, what they
 /// grow out of would lie idle between them, so they take small blocks of one size instead.
 #[derive(Default)]
 struct Pool {
-    slabs: Vec<Vec<u8>>,
+    slabs: Table<Slab>,
     free: Vec<u32>,
     made: u32,
     /// While pages move out of the last slabs, so that those can go: the first block of these slabs, and which blocks from there
@@ -213,10 +248,10 @@ impl Pool {
         }
         let (slab, n) = (self.made as usize / SLAB, self.made as usize % SLAB);
         if n == 0 {
-            self.slabs.push(vec![]);
+            self.slabs.push(Slab::default());
         }
         // the first one starts small: many collections are
-        let v = &mut self.slabs[slab];
+        let v = &mut self.slabs.at_mut(slab).0;
         if v.capacity() < (n + 1) * BLOCK + PAD {
             v.reserve_exact(if slab == 0 { (2 * n).max(1) } else { SLAB } * BLOCK + PAD - v.len());
         }
@@ -245,8 +280,9 @@ impl Pool {
     fn end(&mut self) {
         let mut high = std::mem::take(&mut self.high);
         if high.len() == (self.made - self.upto) as usize {
-            self.slabs.truncate(self.upto as usize / SLAB);
-            self.slabs.shrink_to_fit();
+            let slabs = self.slabs.all();
+            slabs.truncate(self.upto as usize / SLAB);
+            slabs.shrink_to_fit();
             self.made = self.upto;
         } else {
             self.free.append(&mut high);
@@ -258,15 +294,15 @@ impl Pool {
     #[inline(always)]
     fn block(&self, b: u32) -> &[u8] {
         let at = b as usize % SLAB * BLOCK;
-        &self.slabs[b as usize / SLAB][at..at + BLOCK + PAD]
+        &self.slabs.at(b as usize / SLAB).0[at..at + BLOCK + PAD]
     }
     #[inline(always)]
     fn block_mut(&mut self, b: u32) -> &mut [u8] {
         let at = b as usize % SLAB * BLOCK;
-        &mut self.slabs[b as usize / SLAB][at..at + BLOCK]
+        &mut self.slabs.at_mut(b as usize / SLAB).0[at..at + BLOCK]
     }
     fn mem(&self) -> usize {
-        self.slabs.iter().map(|s| s.capacity() + size_of::<Vec<u8>>()).sum::<usize>() + (self.free.capacity() + self.high.capacity()) * 4
+        self.slabs.mem() + self.slabs.there().map(|s| s.0.capacity()).sum::<usize>() + (self.free.capacity() + self.high.capacity()) * 4
     }
 }
 /// The entries of all _ids whose hash begins with the same `depth` bits. An entry is the rest of those BITS, followed by the
@@ -280,6 +316,30 @@ struct Page {
     n: u32,
     depth: u8,
     width: u8,
+}
+impl Item for Page {
+    fn write(&self, o: &mut Vec<u8>) {
+        let n = (self.n as usize).div_ceil(self.per());
+        o.extend_from_slice(&self.n.to_le_bytes());
+        o.extend_from_slice(&[self.depth, self.width]);
+        (0..n).for_each(|b| o.extend_from_slice(&self.block(b).to_le_bytes()));
+    }
+    fn read(b: &mut &[u8]) -> Option<Page> {
+        let n = lazy::num(b)?;
+        let h = b.split_off(..2)?;
+        if !(5..=8).contains(&h[1]) || h[0] as u32 > BITS {
+            return None;
+        }
+        let mut p = Page { n, ..Page::new(h[0], h[1]) };
+        for i in 0..(n as usize).div_ceil(p.per()) {
+            let x = lazy::num(b)?;
+            match p.first.get_mut(i) {
+                Some(f) => *f = x,
+                None => p.rest.get_or_insert_default().push(x),
+            }
+        }
+        Some(p)
+    }
 }
 impl Page {
     fn new(depth: u8, width: u8) -> Page {
@@ -546,7 +606,7 @@ pub struct Ids {
     /// The page for each beginning of a hash, `depth` bits long. Pages that go by fewer bits are listed several times.
     dir: Vec<u32>,
     depth: u32,
-    pages: Vec<Page>,
+    pages: Table<Page>,
     pool: Pool,
     /// The next page to go through Page::settle().
     at: usize,
@@ -558,6 +618,9 @@ pub struct Ids {
     /// Tells the columns made of these documents what has changed.
     pub marks: Marks,
 }
+/// Chunks in a piece of the file, 8192 documents, and pages.
+const CHUNKS: usize = 32;
+const PAGES: usize = 64;
 /// Most places to remember that were given up. After a mass delete a list of all would be larger than what is left.
 const KNOWN: usize = 1 << 16;
 /// The part of a hash that is kept.
@@ -631,7 +694,7 @@ impl Ids {
             return None;
         }
         let h = kept(hash);
-        let p = &self.pages[self.page(h)];
+        let p = self.pages.at(self.page(h));
         let (t, r) = p.bits();
         let (tag, about) = (h & ((1 << t) - 1), rough(id));
         for i in p.seek(&self.pool, tag << r)..p.n as usize {
@@ -657,7 +720,7 @@ impl Ids {
             return;
         }
         let h = kept(hash);
-        let p = &self.pages[self.page(h)];
+        let p = self.pages.at(self.page(h));
         let (t, r) = p.bits();
         let (tag, about) = (h & ((1 << t) - 1), rough(id));
         for i in p.seek(&self.pool, tag << r)..p.n as usize {
@@ -760,15 +823,15 @@ impl Ids {
     fn link(&mut self, rid: u32, hash: u64) {
         if self.dir.is_empty() {
             (self.dir, self.depth) = (vec![0], 0);
-            self.pages = vec![Page::new(0, 5)];
+            self.pages = vec![Page::new(0, 5)].into();
         }
         self.count += 1;
         let h = kept(hash);
         let mut at = self.page(h);
-        while self.pages[at].n as usize >= FULL && self.split(at, h) {
+        while self.pages.at(at).n as usize >= FULL && self.split(at, h) {
             at = self.page(h);
         }
-        let p = &mut self.pages[at];
+        let p = self.pages.at_mut(at);
         p.add(&mut self.pool, h & ((1 << p.bits().0) - 1), rid);
         if self.pool.upto != 0 {
             self.pack();
@@ -777,8 +840,8 @@ impl Ids {
     }
     /// Moves one page out of the slabs that are to go. A step at a time, because nobody can read meanwhile.
     fn pack(&mut self) {
-        if let Some(p) = self.pages.get_mut(self.at) {
-            p.settle(&mut self.pool);
+        if self.at < self.pages.len() {
+            self.pages.at_mut(self.at).settle(&mut self.pool);
             self.at += 1;
         } else {
             self.pool.end();
@@ -797,7 +860,7 @@ impl Ids {
     }
     /// Splits the page for h. False: it has to grow instead.
     fn split(&mut self, at: usize, h: u64) -> bool {
-        let d = self.pages[at].depth as u32;
+        let d = self.pages.at(at).depth as u32;
         if d == self.depth {
             // Many equal _ids, as in a time series, can't be split up. They must not make the list of pages grow for ever.
             if d == DEEPEST || FULL << d > 8 * self.count {
@@ -806,7 +869,7 @@ impl Ids {
             self.dir = self.dir.iter().flat_map(|&p| [p, p]).collect();
             self.depth += 1;
         }
-        let new = self.pages[at].split(&mut self.pool);
+        let new = self.pages.at_mut(at).split(&mut self.pool);
         self.pages.push(new);
         // the second half of the places that listed the page
         let span = 1usize << (self.depth - d);
@@ -828,7 +891,7 @@ impl Ids {
         self.last = self.last.max((ts >> 32) as u32);
         let h = kept(hash);
         let at = self.page(h);
-        let p = &mut self.pages[at];
+        let p = self.pages.at_mut(at);
         p.remove(&mut self.pool, h & ((1 << p.bits().0) - 1), rid);
         if self.pool.loose() {
             self.pool.begin();
@@ -933,11 +996,11 @@ impl Ids {
         }
         (self.depth, self.count) = (depth, 0);
         self.dir = (0..1 << depth).collect();
-        self.pages = self.dir.iter().map(|_| Page::new(depth as u8, width)).collect();
+        self.pages = self.dir.iter().map(|_| Page::new(depth as u8, width)).collect::<Vec<_>>().into();
     }
     #[inline]
     pub fn entry(&mut self, h: u32, rid: u32) {
-        let p = &mut self.pages[(h >> (BITS - self.depth)) as usize];
+        let p = self.pages.at_mut((h >> (BITS - self.depth)) as usize);
         let (t, r) = p.bits();
         p.push(&mut self.pool, (h as u64 & ((1 << t) - 1)) << r | rid as u64);
         self.count += 1;
@@ -954,6 +1017,78 @@ impl Ids {
         self.steps = 0;
         self.share.now(self.mem());
     }
+    /// Writes everything as it is, and into `o` what open() needs to find it again.
+    pub fn save(&self, to: &mut Out, o: &mut Vec<u8>) -> std::io::Result<()> {
+        let lists = [self.loc.chunks.save(CHUNKS, to)?, self.pages.save(PAGES, to)?, self.pool.slabs.save(1, to)?];
+        for x in [self.loc.skip, self.loc.len, self.loc.chunks.len(), self.base as usize, self.skip, self.next, self.last as usize, self.low, self.most, self.at, self.count, self.pages.len(), self.pool.slabs.len(), self.mem()] {
+            o.extend_from_slice(&(x as u64).to_le_bytes());
+        }
+        for x in [self.up as u32, self.depth, self.pool.made, self.pool.upto, self.spans.blind as u32] {
+            o.extend_from_slice(&x.to_le_bytes());
+        }
+        let mut list = |n: usize, all: &mut dyn Iterator<Item = u32>| {
+            o.extend_from_slice(&(n as u32).to_le_bytes());
+            all.for_each(|x| o.extend_from_slice(&x.to_le_bytes()));
+        };
+        list(self.free.len(), &mut self.free.iter().flat_map(|f| [f.0, f.1]));
+        list(self.pool.free.len(), &mut self.pool.free.iter().copied());
+        list(self.pool.high.len(), &mut self.pool.high.iter().copied());
+        list(self.dir.len(), &mut self.dir.iter().copied());
+        list(self.spans.of.len(), &mut self.spans.of.iter().flat_map(|s| [s.0 as u32, (s.0 >> 32) as u32, s.1 as u32, (s.1 >> 32) as u32]));
+        lists.iter().for_each(|l| lazy::put_list(l, o));
+        Ok(())
+    }
+    /// What save() wrote. The large parts stay in the file until somebody needs them.
+    pub fn open(from: &std::sync::Arc<Pages>, b: &mut &[u8]) -> Option<Ids> {
+        let mut n = || lazy::long(b).map(|x| x as usize);
+        let [skip, len, chunks, base, front, next, last, low, most, at, count, pages, slabs, mem] = [n()?, n()?, n()?, n()?, n()?, n()?, n()?, n()?, n()?, n()?, n()?, n()?, n()?, n()?];
+        let mut n = || lazy::num(b);
+        let [up, depth, made, upto, blind] = [n()?, n()?, n()?, n()?, n()?];
+        let mut list = |each: usize| {
+            let n = lazy::num(b)? as usize;
+            Some(b.split_off(..n.checked_mul(4 * each)?)?.chunks_exact(4).map(rd32).collect::<Vec<u32>>())
+        };
+        let free = list(2)?.chunks_exact(2).map(|f| (f[0], f[1])).collect();
+        let (idle, high, dir) = (list(1)?, list(1)?, list(1)?);
+        let two = |x: &[u32]| x[0] as u64 | (x[1] as u64) << 32;
+        let of = list(4)?.chunks_exact(4).map(|s| (two(s), two(&s[2..]))).collect();
+        let loc = Places { chunks: Table::open(from, lazy::get_list(b)?, CHUNKS, chunks)?, skip, len };
+        let pages = Table::open(from, lazy::get_list(b)?, PAGES, pages)?;
+        let pool = Pool { slabs: Table::open(from, lazy::get_list(b)?, 1, slabs)?, free: idle, made, upto, high };
+        let sound = (skip + len).div_ceil(CHUNK) == chunks && made as usize <= slabs * SLAB && depth <= DEEPEST && (dir.is_empty() || dir.len() == 1 << depth) && dir.iter().all(|p| (*p as usize) < pages.len());
+        let mut d = Ids {
+            loc,
+            base: base as u32,
+            skip: front,
+            up: up == 1,
+            free,
+            next,
+            last: last as u32,
+            low,
+            most,
+            dir,
+            depth,
+            pages,
+            pool,
+            at,
+            count,
+            steps: 0,
+            share: Share::default(),
+            spans: Spans { of, blind: blind == 1 },
+            marks: Marks::default(),
+        };
+        d.share.now(mem);
+        sound.then_some(d)
+    }
+    /// Reads all that is still in the file, if that has it.
+    pub fn fill(&self) -> std::io::Result<()> {
+        self.loc.chunks.fill().and_then(|_| self.pages.fill()).and_then(|_| self.pool.slabs.fill())
+    }
+    /// See Table::same().
+    pub fn same(&self, from: &std::sync::Arc<Pages>) -> [u64; 2] {
+        let all = [self.loc.chunks.same(from), self.pages.same(from), self.pool.slabs.same(from)];
+        std::array::from_fn(|i| all.iter().map(|x| x[i]).sum())
+    }
     /// Forgets the lookup tables again.
     pub fn unlink(&mut self) {
         self.count = self.there();
@@ -963,7 +1098,7 @@ impl Ids {
     /// pages until `most` bytes are there. Returns the hash to go on from, or None at the end.
     pub fn listing(&self, mut from: u32, most: usize, out: &mut Vec<u8>) -> Option<u32> {
         while !self.dir.is_empty() {
-            let p = &self.pages[self.page(from as u64)];
+            let p = self.pages.at(self.page(from as u64));
             let (t, r) = p.bits();
             let first = from >> t << t;
             // (the page may have been part of a larger one when that was listed up to here)
@@ -983,7 +1118,7 @@ impl Ids {
         None
     }
     pub fn mem(&self) -> usize {
-        let pages = self.pages.capacity() * size_of::<Page>() + self.pages.iter().map(|p| p.rest.as_ref().map_or(0, |r| size_of::<Vec<u32>>() + r.capacity() * 4)).sum::<usize>() + self.pool.mem();
+        let pages = self.pages.mem() + self.pages.there().map(|p| p.rest.as_ref().map_or(0, |r| size_of::<Vec<u32>>() + r.capacity() * 4)).sum::<usize>() + self.pool.mem();
         self.loc.mem() + self.free.capacity() * 8 + self.dir.capacity() * 4 + self.spans.of.capacity() * 16 + pages
     }
 }
@@ -998,10 +1133,47 @@ mod tests {
     /// The record ids listed under a hash.
     fn listed(d: &Ids, hash: u64) -> Vec<u32> {
         let h = kept(hash);
-        let p = &d.pages[d.page(h)];
+        let p = d.pages.at(d.page(h));
         let (t, r) = p.bits();
         assert_eq!(h >> t, d.dir.iter().position(|&x| x as usize == d.page(h)).unwrap() as u64 >> (d.depth - p.depth as u32));
         (0..p.n as usize).map(|i| p.entry(&d.pool, i)).filter(|x| x >> r == h & ((1 << t) - 1)).map(|x| (x & ((1 << r) - 1)) as u32).collect()
+    }
+    /// What comes back from a file is what was saved, and goes on like it, also in the same file.
+    #[test]
+    fn saved_as_it_is() {
+        for up in [false, true] {
+            let mut d = Ids { up, ..Ids::default() };
+            let mut there = std::collections::BTreeMap::new();
+            let mut last = None;
+            for (round, n) in [0u64, 1, 9000, 40, 30_000].into_iter().enumerate() {
+                for i in 0..n {
+                    let rid = d.next_rid(None).unwrap();
+                    let hash = mix(i + ((round as u64) << 32));
+                    d.add(rid, hash, 64 + i * 8);
+                    there.insert(rid, (hash, 64 + i * 8));
+                    if i % 3 == 2 {
+                        let (rid, (hash, _)) = if up || i % 2 == 0 { there.pop_first().unwrap() } else { there.pop_last().unwrap() };
+                        d.remove(rid, hash, 0);
+                    }
+                }
+                let mut b = vec![];
+                let f = lazy::try_out(last.as_ref(), |o| d.save(o, &mut b).unwrap());
+                let e = Ids::open(&f, &mut &b[..]).unwrap();
+                assert!(there.iter().step_by(7).all(|(rid, (hash, off))| e.off(*rid) == Some(*off) && listed(&e, *hash).contains(rid)));
+                assert_eq!(e.count, there.len());
+                let of = |d: &Ids| {
+                    let (mut o, mut from) = (vec![], Some(0));
+                    while let Some(at) = from {
+                        from = d.listing(at, 1 << 20, &mut o);
+                    }
+                    (o, d.all().map(|r| d.off(r)).collect::<Vec<_>>())
+                };
+                assert!(of(&e) == of(&d));
+                assert!(Ids::open(&f, &mut &b[..b.len() - 1]).is_none());
+                d = Ids::open(&f, &mut &b[..]).unwrap();
+                last = Some(f);
+            }
+        }
     }
     /// Equal _ids have the same rough(), whatever kind of number they are, and a document is never outside of its span.
     #[test]
@@ -1172,10 +1344,10 @@ mod tests {
                 assert_eq!(d.count, m.len());
                 assert!(m.iter().all(|(&rid, &(hash, off))| d.off(rid) == Some(off) && listed(&d, hash).contains(&rid)));
                 assert_eq!(d.all().filter(|&x| d.off(x).is_some()).count(), m.len());
-                assert_eq!(d.pages.iter().map(|p| p.n as usize).sum::<usize>(), m.len());
+                assert_eq!(d.pages.there().map(|p| p.n as usize).sum::<usize>(), m.len());
                 let sorted = |p: &Page| (0..p.n as usize).map(|i| p.entry(&d.pool, i)).is_sorted();
-                assert!(d.pages.iter().all(sorted));
-                assert_eq!(d.pages.iter().map(|p| (p.n as usize).div_ceil(p.per())).sum::<usize>() + d.pool.free.len() + d.pool.high.len(), d.pool.made as usize);
+                assert!(d.pages.there().all(sorted));
+                assert_eq!(d.pages.there().map(|p| (p.n as usize).div_ceil(p.per())).sum::<usize>() + d.pool.free.len() + d.pool.high.len(), d.pool.made as usize);
             }
         }
     }

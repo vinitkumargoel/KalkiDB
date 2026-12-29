@@ -293,6 +293,9 @@ impl Server {
                 }
             }
             self.db.save_indexes(false);
+            if let Some(off) = self.db.log.check_some() {
+                self.db.found_hurt(off);
+            }
             if self.repl.is_some() {
                 self.db.sessions.expire(&self.db);
             }
