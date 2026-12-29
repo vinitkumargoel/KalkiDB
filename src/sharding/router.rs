@@ -16,7 +16,7 @@ use crate::sharding::route::{Key, Route, Table};
 use crate::sharding::shard;
 use crate::sharding::shard::{put_majority, shards_in};
 use crate::language::update::Update;
-use crate::{sharding::across, sharding::cluster, types::collation, commands::guard, language::meta, commands::rights, base::work};
+use crate::{sharding::across, sharding::cluster, types::collation, sharding::permit, language::meta, commands::rights, base::work};
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -86,7 +86,7 @@ pub fn run(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
     if get(cx.body, b"autocommit").is_some() {
         cx.run.heavy()?;
     }
-    guard::check(cx)?;
+    permit::check(cx)?;
     cx.hears()?;
     across::enter(cx)?;
     let ends = matches!(cx.name, "commitTransaction" | "abortTransaction");
@@ -153,7 +153,7 @@ fn far_off(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
         "explain" => r.explain(o),
         "isdbgrid" => {
             o.i32("isdbgrid", 1);
-            o.str("hostname", &crate::commands::admin::host());
+            o.str("hostname", &crate::base::sys::host_name());
             Ok(())
         }
         "flushRouterConfig" => {
@@ -346,7 +346,7 @@ pub fn chores() {
             m.txns.expire();
             n += 1;
             if n % 10 == 0 {
-                mesh::srv().iter().for_each(|s| guard::tend(s));
+                mesh::srv().iter().for_each(|s| permit::tend(s));
             }
         }
         for (set, host, db, coll, id) in std::mem::take(&mut *DEAD.lock().unwrap()) {

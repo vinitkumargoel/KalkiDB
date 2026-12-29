@@ -192,6 +192,7 @@ fn build_info(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.bool("opentelemetry", false);
     Ok(())
 }
+/// The number that `features` gives this process.
 static MACHINE: Mutex<Option<i32>> = Mutex::new(None);
 /// See fork::renew.
 #[cfg(feature = "embed")]

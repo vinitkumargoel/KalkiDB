@@ -68,11 +68,9 @@ engine::plan -> commands::state
 ## commands
 commands::admin -> backups::backup
 commands::admin -> doors::apps
-commands::admin -> network::tls
 commands::admin -> replication::member
 commands::admin -> replication::pull
 commands::admin -> replication::repl
-commands::admin -> sharding::router
 commands::analyze -> replication::repl
 commands::analyze -> sharding::afar
 commands::analyze -> sharding::cluster
@@ -93,13 +91,10 @@ commands::cmd -> sharding::cluster
 commands::cmd -> sharding::mesh
 commands::cmd -> sharding::router
 commands::cmd -> sharding::shard
-commands::guard -> sharding::router
 commands::mapreduce -> sharding::afar
 commands::mapreduce -> sharding::router
-commands::params -> network::tls
 commands::session -> sharding::cluster
 commands::session -> sharding::router
-commands::status -> backups::archive
 
 ## network
 network::net -> replication::member
