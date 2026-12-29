@@ -65,9 +65,73 @@ pub fn read_document(text: &[u8]) -> Res<Vec<u8>> {
     o.drain(..2);
     Ok(o)
 }
+/// The same for what a program sent over HTTP. It is less strict where languages write things in ways that MongoDB doesn't take, and refuses what
+/// becomes too large before it is.
+pub fn read_sent(text: &[u8]) -> Res<Vec<u8>> {
+    struct Strict;
+    impl Drop for Strict {
+        fn drop(&mut self) {
+            LOOSE.set(false);
+        }
+    }
+    work::begin(false, None, vec![]);
+    if text.contains(&0) {
+        return failed("a NUL is no part of JSON");
+    }
+    let plain = crate::json_text::read_most(text, DOC, crate::cmd::MAX_MSG)?;
+    let _strict = Strict;
+    LOOSE.set(true);
+    let mut o = Vec::with_capacity(plain.b.len());
+    take(&plain.el(), &mut o)?;
+    o.drain(..2);
+    Ok(o)
+}
+thread_local! {
+    static LOOSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 /// A document as relaxed extended JSON.
 pub fn write_document(d: &[u8], o: &mut Vec<u8>) -> Res<()> {
-    fn text(e: &El, o: &mut Vec<u8>) -> Res<()> {
+    write_text(d, false, o)
+}
+/// The same for the reply of a command or of a batch: whole numbers that JavaScript would round, as the ids of cursors, are written as
+/// {"$numberLong": ".."}, and 5.0 stays 5.0. Only "ok" of the replies themselves is 1 or 0, which languages with types can read as a whole number.
+pub fn write_exact(d: &[u8], o: &mut Vec<u8>) -> Res<()> {
+    write_text(d, true, o)
+}
+/// The same as plain JSON: ids, dates and other values that JSON has no type for become text, and nothing says what they were.
+pub fn write_plain(d: &[u8], o: &mut Vec<u8>) -> Res<()> {
+    fn plain(e: &El, o: &mut Vec<u8>) -> Res<()> {
+        within(o)?;
+        let key = std::str::from_utf8(e.key).unwrap_or("");
+        match e.t {
+            DOC | ARRAY => {
+                let at = o.begin_el(e.t, e.key);
+                for x in iter(e.v) {
+                    plain(&x, o)?;
+                }
+                o.end(at);
+            }
+            OID => o.str(key, &ascii(|o| put_hex(e.v, b"0123456789abcdef", o))),
+            DEC => o.str(key, &dec_string(e.v)),
+            DOUBLE if !e.as_f64().is_finite() => o.str(key, &fmt_f64(e.as_f64())),
+            DATE => match iso(e.millis(), "Z") {
+                Some(s) => o.str(key, &s),
+                None => o.i64(key, e.millis()),
+            },
+            BIN if e.v[4] != UUID || e.v.len() != 21 => o.str(key, &ascii(|o| put_base64(&e.v[5..], false, o))),
+            BIN => o.str(key, &ascii(|o| e.v[5..].try_into().map(|u| put_uuid(u, o)).unwrap_or(()))),
+            _ => return put(e, true, o),
+        }
+        Ok(())
+    }
+    work::begin(false, None, vec![]);
+    let mut v = Vec::with_capacity(d.len() + d.len() / 2);
+    plain(&El { t: DOC, key: b"", v: d }, &mut v)?;
+    write_text(&v[2..], false, o)
+}
+fn write_text(d: &[u8], exact: bool, o: &mut Vec<u8>) -> Res<()> {
+    // `at` is 0 for the reply, 1 for the list of a batch, 2 for a reply in it, and 3 for all else
+    fn text(e: &El, exact: bool, at: u8, o: &mut Vec<u8>) -> Res<()> {
         let (a, z) = match e.t {
             DOC => (b'{', b'}'),
             ARRAY => (b'[', b']'),
@@ -77,6 +141,19 @@ pub fn write_document(d: &[u8], o: &mut Vec<u8>) -> Res<()> {
             }
             NULL => {
                 o.extend_from_slice(b"null");
+                return Ok(());
+            }
+            I64 if exact && e.as_i64().is_some_and(|n| n.unsigned_abs() >= 1 << 53) => {
+                o.extend_from_slice(format!("{{\"$numberLong\":\"{}\"}}", e.whole()).as_bytes());
+                return Ok(());
+            }
+            // 5.0 is no 5
+            DOUBLE if exact => {
+                let at = o.len();
+                crate::convert::put_text(e, o)?;
+                if o[at..].iter().all(|c| c.is_ascii_digit() || *c == b'-') {
+                    o.extend_from_slice(b".0");
+                }
                 return Ok(());
             }
             _ => return crate::convert::put_text(e, o),
@@ -90,7 +167,16 @@ pub fn write_document(d: &[u8], o: &mut Vec<u8>) -> Res<()> {
                 crate::json_text::quote(x.key, o);
                 o.push(b':');
             }
-            text(&x, o)?;
+            let inner = match (at, x.key) {
+                (0 | 2, b"ok") if exact && x.t == DOUBLE => {
+                    o.push(b'0' + x.truthy() as u8);
+                    continue;
+                }
+                (0, b"results") if x.t == ARRAY => 1,
+                (1, _) => 2,
+                _ => 3,
+            };
+            text(&x, exact, inner, o)?;
         }
         o.push(z);
         Ok(())
@@ -98,7 +184,7 @@ pub fn write_document(d: &[u8], o: &mut Vec<u8>) -> Res<()> {
     work::begin(false, None, vec![]);
     let mut v = Vec::with_capacity(d.len() + d.len() / 2);
     put(&El { t: DOC, key: b"", v: d }, true, &mut v)?;
-    text(&El { t: DOC, key: b"", v: &v[2..] }, o)
+    text(&El { t: DOC, key: b"", v: &v[2..] }, exact, 0, o)
 }
 fn within(o: &[u8]) -> Res<()> {
     work::spend(1)?;
@@ -205,8 +291,25 @@ fn ascii(write: impl FnOnce(&mut Vec<u8>)) -> String {
 
 /// Names that only stand for a value together with what is under them.
 const NAMES: &[&str] = &[
-    "$oid", "$symbol", "$numberInt", "$numberLong", "$numberDouble", "$numberDecimal", "$binary", "$uuid", "$code", "$scope", "$timestamp", "$regularExpression", "$dbPointer", "$date", "$ref", "$id",
-    "$minKey", "$maxKey", "$undefined",
+    "$oid",
+    "$symbol",
+    "$numberInt",
+    "$numberLong",
+    "$numberDouble",
+    "$numberDecimal",
+    "$binary",
+    "$uuid",
+    "$code",
+    "$scope",
+    "$timestamp",
+    "$regularExpression",
+    "$dbPointer",
+    "$date",
+    "$ref",
+    "$id",
+    "$minKey",
+    "$maxKey",
+    "$undefined",
 ];
 /// Writes the value that extended JSON stands for, with its name.
 pub fn take(e: &El, o: &mut Vec<u8>) -> Res<()> {
@@ -236,8 +339,10 @@ pub fn take(e: &El, o: &mut Vec<u8>) -> Res<()> {
 }
 fn list(e: &El, o: &mut Vec<u8>) -> Res<()> {
     let at = o.begin_el(e.t, e.key);
+    // a reference to another document: {$ref, $id, $db}
+    let link = LOOSE.get() && iter(e.v).next().is_some_and(|x| x.key == b"$ref");
     for x in iter(e.v) {
-        if e.t == DOC && x.key.starts_with(b"$") && NAMES.iter().any(|n| n.as_bytes() == x.key) {
+        if e.t == DOC && !(link && matches!(x.key, b"$ref" | b"$id")) && x.key.starts_with(b"$") && NAMES.iter().any(|n| n.as_bytes() == x.key) {
             return failed(format!("{} must be the first field in the object", String::from_utf8_lossy(x.key)));
         }
         take(&x, o)?;
@@ -344,6 +449,11 @@ fn single(e: &El) -> Res<Option<V<'static>>> {
             V::own(DBPTR, o)
         }
         "$date" => match e.t {
+            STR if LOOSE.get() => match loose_date(e.str_bytes()) {
+                Some(ms) => V::date(ms),
+                None => return need("must be a valid ISO-8601 string"),
+            },
+            I32 | I64 | DOUBLE if LOOSE.get() && e.as_f64().fract() == 0.0 && (e.t != DOUBLE || e.as_f64().abs() < 9.2e18) => V::date(e.as_i64().unwrap_or(0)),
             STR => match date(e.str_bytes()) {
                 Some(ms) => V::date(ms),
                 None => return need("must be a valid ISO-8601 string"),
@@ -397,8 +507,29 @@ fn regex(pattern: &[u8], options: &[u8]) -> Res<V<'static>> {
     o.push(0);
     Ok(V::own(REGEX, o))
 }
+/// The same, but also a date alone, any number of digits of a second, no time zone, which means UTC, a space for the T, and years before 1970.
+fn loose_date(s: &[u8]) -> Option<i64> {
+    let mut t = s.to_vec();
+    if t.len() == 10 {
+        t.extend_from_slice(b"T00:00");
+    }
+    if t.get(10) == Some(&b' ') {
+        t[10] = b'T';
+    }
+    if t.get(19) == Some(&b'.') {
+        let n = t[20..].iter().take_while(|c| c.is_ascii_digit()).count();
+        t.drain(20 + n.min(3)..20 + n);
+    }
+    if !t.get(16..)?.iter().any(|c| matches!(c, b'Z' | b'+' | b'-')) {
+        t.push(b'Z');
+    }
+    any_date(&t)
+}
 /// Reads 2024-01-31T13:45[:30[.123]] and Z or an offset, from 1970 on.
 fn date(s: &[u8]) -> Option<i64> {
+    any_date(s).filter(|ms| *ms >= 0 && !s.starts_with(b"196"))
+}
+fn any_date(s: &[u8]) -> Option<i64> {
     let two = |s: &[u8], max: i64| match s {
         [a @ b'0'..=b'9', b @ b'0'..=b'9'] => Some(((a - b'0') * 10 + b - b'0') as i64).filter(|n| *n <= max),
         _ => None,
@@ -431,5 +562,5 @@ fn date(s: &[u8]) -> Option<i64> {
         _ => return None,
     };
     let local = days(year, month, day) * DAY + secs * 1000 + ms;
-    Some(local - offset * 1000).filter(|ms| year >= 1970 && *ms >= 0)
+    Some(local - offset * 1000)
 }

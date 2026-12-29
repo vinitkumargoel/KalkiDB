@@ -77,6 +77,10 @@ Mount the files, readable for user 65532, and add:
 command: ["--tlsMode", "requireTLS", "--tlsCertificateKeyFile", "/run/secrets/server.pem", "--tlsCAFile", "/run/secrets/ca.pem", "--tlsAllowConnectionsWithoutCertificates"]
 ```
 
+### A domain, and Cloudflare Workers
+
+[http.md](http.md#with-docker-compose) puts a Cloudflare Tunnel beside the server with a second Compose file.
+
 ### Transactions and change streams
 
 They need a replica set, if only of one member. Start the server once as above, so that it has its first user. Then make a key file:

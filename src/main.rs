@@ -12,6 +12,7 @@ mod agents;
 mod agg;
 mod analyze;
 mod apply;
+mod apps;
 mod arith;
 mod arrays;
 mod auth;
@@ -76,6 +77,8 @@ mod guard;
 mod hash;
 mod heap;
 mod held;
+mod data_api;
+mod http;
 mod hyperbolic;
 mod ids;
 mod index;
@@ -201,6 +204,9 @@ const USAGE: &str = "kalkidb: a small, fast database that speaks MongoDB's proto
                      opening it to other machines needs --auth
   --mcp <address:port>        let AI agents in, over the Model Context Protocol at /mcp (default: off); needs --auth.
                      The dashboard's page Agents makes their keys and says what each may do
+  --http <address:port>       let programs send commands over HTTP, at /v1/command (default: off); needs --auth.
+                     The dashboard's page API keys and the command manageApiKeys make their keys (docs/http.md)
+  --httpProxy <addresses>     web servers in front of --http, as 127.0.0.1,10.0.0.0/8: they are believed where a request comes from
   --agentHistory <days>       how long it is kept what agents have changed, 0 for ever (default: 365)
   --replyMemory <n>  megabytes of replies that may wait for clients that read slowly, at least 64 (default: a sixth of the memory);
                      past that the slowest readers are disconnected
@@ -342,6 +348,7 @@ fn main() {
     let root = root_user();
     auth |= root.is_some();
     let (mut dash, mut door) = (None, None);
+    let (mut http, mut proxy) = (None, None);
     let (mut key, mut shrink) = (false, false);
     let mut max = None;
     let mut tls = tls::Options::default();
@@ -384,6 +391,8 @@ fn main() {
             }
             "--dashboard" => dash = Some(val()),
             "--mcp" => door = Some(val()),
+            "--http" => http = Some(val()),
+            "--httpProxy" => proxy = Some(val()),
             "--agentHistory" => {
                 let days = val().parse().ok().filter(|n| (0..=36_500).contains(n)).unwrap_or_else(|| fail("--agentHistory needs a number of days from 0 to 36500"));
                 changes::DAYS.store(days, std::sync::atomic::Ordering::Relaxed);
@@ -421,6 +430,16 @@ fn main() {
     if door.is_some() && role != mesh::Part::None {
         fail("--mcp can't be used with --shardsvr, --configsvr or --configdb yet");
     }
+    if http.is_some() && !auth {
+        fail("--http needs --auth: without a sign-in, anyone who reaches the port may do everything");
+    }
+    if http.is_some() && role != mesh::Part::None {
+        fail("--http can't be used with --shardsvr, --configsvr or --configdb yet");
+    }
+    if http.is_none() && proxy.is_some() {
+        fail("--httpProxy goes with --http");
+    }
+    let apps = Arc::new(http::Door::new(proxy.as_deref().unwrap_or("")).unwrap_or_else(|e| fail(format!("--httpProxy: {e}"))));
     match role {
         mesh::Part::Shard | mesh::Part::Config if set.is_none() => fail("--shardsvr and --configsvr need --replSet"),
         mesh::Part::Router if set.is_some() => fail("--configdb and --replSet cannot be given together: a router keeps no data"),
@@ -515,19 +534,27 @@ fn main() {
     );
     server::say('I', "CONTROL", &msg);
     recent::watch();
-    let mut agents_at = None;
+    let mut doors = web::Doors::default();
     if let Some(at) = door {
         let all = web::listen(&at, auth).and_then(|l| {
-            agents_at = Some(l[0].local_addr()?);
-            web::start(&srv, l, true, None)
+            doors.agents = Some(l[0].local_addr()?);
+            web::start(&srv, l, web::Kind::Agents(mcp::Door::default()))
         });
         all.unwrap_or_else(|e| fail(format!("--mcp {at}: {e}")));
+    }
+    if let Some(at) = http {
+        let all = web::listen(&at, auth).and_then(|l| {
+            let _ = http::DOOR.set(apps.clone());
+            doors.apps = Some((l[0].local_addr()?, apps.clone()));
+            web::start(&srv, l, web::Kind::Apps(apps))
+        });
+        all.unwrap_or_else(|e| fail(format!("--http {at}: {e}")));
     }
     let given = dash.is_some();
     // (a server in a sharded cluster has none unless it is asked for)
     let at = dash.or_else(|| port.checked_add(1000).filter(|_| role == mesh::Part::None).map(|p| format!("127.0.0.1:{p}"))).filter(|a| a != "off");
     if let Some(at) = at {
-        match web::listen(&at, auth).and_then(|l| web::start(&srv, l, false, agents_at)) {
+        match web::listen(&at, auth).and_then(|l| web::start(&srv, l, web::Kind::Pages(doors))) {
             Err(e) if given => fail(format!("--dashboard {at}: {e}")),
             Err(e) => server::say('I', "CONTROL", &format!("no dashboard: {at}: {e}. --dashboard names another address")),
             Ok(()) => {}

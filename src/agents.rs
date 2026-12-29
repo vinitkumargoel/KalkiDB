@@ -67,7 +67,7 @@ pub struct Agent {
     pub stopped: bool,
 }
 /// Databases of the server itself, which no agent gets.
-fn closed(db: &str) -> bool {
+pub fn closed(db: &str) -> bool {
     matches!(db, "admin" | "config" | "local")
 }
 /// Is one of these paths the other, or inside it?
@@ -183,6 +183,9 @@ impl Agent {
     /// Is there anything where it may do this?
     pub fn changes(&self, act: usize) -> bool {
         self.access.iter().any(|a| a.acts.get(act).is_some_and(|m| *m != Mode::Off))
+    }
+    fn save(&self, srv: &Server, sess: &mut Session, new: bool, from: Option<&[u8]>) -> Res<()> {
+        save(srv, sess, &self.name(), &self.privileges(), &doc(|o| o.doc("agent", &self.to_doc())), new, from)
     }
     /// The privileges of its role. What it has to ask for is not among them: whoever approves it uses their own.
     fn privileges(&self) -> Vec<u8> {
@@ -405,20 +408,19 @@ fn settings(a: &mut Agent, d: &[u8]) -> Res<()> {
     Ok(())
 }
 /// The addresses it may come from, as the user's authenticationRestrictions.
-fn sources(d: &[u8]) -> Vec<u8> {
+pub fn sources(d: &[u8]) -> Vec<u8> {
     let all: Vec<V> = get(d, b"from").iter().flat_map(|a| a.items()).filter_map(|e| e.as_str().map(V::str)).collect();
     let rule = (!all.is_empty()).then(|| V::own(DOC, doc(|o| o.raw(ARRAY, b"clientSource", &V::array(all).b))));
     V::array(rule).b.into_owned()
 }
-/// Changes the user and the role with the commands for both, so that they are checked, kept and copied to other members like those of anyone.
-fn save(srv: &Server, sess: &mut Session, a: &Agent, new: bool, from: Option<&[u8]>) -> Res<()> {
-    let name = a.name();
+/// Changes the user of this name and its role with the commands for both, so that they are checked, kept and copied to other members like those of anyone.
+pub fn save(srv: &Server, sess: &mut Session, name: &str, privileges: &[u8], custom: &[u8], new: bool, from: Option<&[u8]>) -> Res<()> {
     ask(
         srv,
         sess,
         &doc(|o| {
-            o.str(if new { "createRole" } else { "updateRole" }, &name);
-            o.raw(ARRAY, b"privileges", &a.privileges());
+            o.str(if new { "createRole" } else { "updateRole" }, name);
+            o.raw(ARRAY, b"privileges", privileges);
             o.raw(ARRAY, b"roles", EMPTY);
             o.str("$db", "admin");
         }),
@@ -427,15 +429,15 @@ fn save(srv: &Server, sess: &mut Session, a: &Agent, new: bool, from: Option<&[u
         srv,
         sess,
         &doc(|o| {
-            o.str(if new { "createUser" } else { "updateUser" }, &name);
+            o.str(if new { "createUser" } else { "updateUser" }, name);
             if new {
                 let role = doc(|o| {
-                    o.str("role", &name);
+                    o.str("role", name);
                     o.str("db", "admin");
                 });
                 o.raw(ARRAY, b"roles", &V::array([V::own(DOC, role)]).b);
             }
-            o.doc("customData", &doc(|o| o.doc("agent", &a.to_doc())));
+            o.doc("customData", custom);
             if let Some(f) = from {
                 o.raw(ARRAY, b"authenticationRestrictions", f);
             }
@@ -443,11 +445,11 @@ fn save(srv: &Server, sess: &mut Session, a: &Agent, new: bool, from: Option<&[u
         }),
     );
     if r.is_err() && new {
-        let _ = drop_role(srv, sess, &name);
+        let _ = drop_role(srv, sess, name);
     }
     r.map(|_| ())
 }
-fn drop_role(srv: &Server, sess: &mut Session, name: &str) -> Res<Vec<u8>> {
+pub fn drop_role(srv: &Server, sess: &mut Session, name: &str) -> Res<Vec<u8>> {
     ask(
         srv,
         sess,
@@ -513,32 +515,32 @@ pub fn manage(srv: &Server, sess: &mut Session, by: &str, body: &[u8], o: &mut V
                 stopped: false,
             };
             settings(&mut a, body)?;
-            changes::managed(srv, &a, by, "made", true, || save(srv, sess, &a, true, Some(&sources(body))))?;
+            changes::managed(srv, &a, by, "made", true, || a.save(srv, sess, true, Some(&sources(body))))?;
             o.str("id", &a.id);
             o.str("key", &key);
         }
         "change" => {
             let mut a = old()?;
             settings(&mut a, body)?;
-            changes::managed(srv, &a, by, "changed", true, || save(srv, sess, &a, false, Some(&sources(body))))?;
+            changes::managed(srv, &a, by, "changed", true, || a.save(srv, sess, false, Some(&sources(body))))?;
         }
         "key" => {
             let mut a = old()?;
             let (key, kept) = new_key(&a.id);
             a.key = kept;
-            changes::managed(srv, &a, by, "new key", false, || save(srv, sess, &a, false, None))?;
+            changes::managed(srv, &a, by, "new key", false, || a.save(srv, sess, false, None))?;
             o.str("key", &key);
         }
         "stop" => {
             let mut a = old()?;
             a.stopped = opt_bool(body, "stopped", true);
-            changes::managed(srv, &a, by, if a.stopped { "stopped" } else { "started" }, false, || save(srv, sess, &a, false, None))?;
+            changes::managed(srv, &a, by, if a.stopped { "stopped" } else { "started" }, false, || a.save(srv, sess, false, None))?;
         }
         "stopAll" => {
             let all: Vec<Agent> = srv.db.catalog()?.users.iter().filter_map(Agent::of).filter(|a| !a.stopped).collect();
             for mut a in all {
                 a.stopped = true;
-                changes::managed(srv, &a, by, "stopped", false, || save(srv, sess, &a, false, None))?;
+                changes::managed(srv, &a, by, "stopped", false, || a.save(srv, sess, false, None))?;
             }
         }
         "delete" => {

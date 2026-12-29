@@ -15,7 +15,7 @@ const binary = option("binary", here("../target/release/kalkidb")), shots = opti
 if (shots) mkdirSync(shots, { recursive: true });
 const same = (got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw Error(`${JSON.stringify(got)}, not ${JSON.stringify(want)}`) };
 const wait = ms => new Promise(r => setTimeout(r, ms));
-const SCREENS = ["overview", "collections", "slow-queries", "connections", "users", "agents", "replication", "server"];
+const SCREENS = ["overview", "collections", "slow-queries", "connections", "users", "agents", "api-keys", "replication", "server"];
 
 const servers = [];
 async function serve(...options) {
@@ -407,6 +407,65 @@ const tests = {
     await p.click("dialog button.main");
     await p.toast("Saved");
     same((await call("insert_documents", { documents: [{}] })), "Unknown tool: insert_documents");
+  },
+  async "programs get a key and use it over HTTP"() {
+    const free = await new Promise(r => { const s = createServer().listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => r(port)) }) });
+    const server = await serve("--auth", "--http", `127.0.0.1:${free}`), p = await open(server);
+    await p.waitForSelector("form");
+    await p.fill("[name=pwd]", "a long password");
+    await p.click("form button.main");
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "orders", documents: [{ _id: 1, total: 5 }] }`, "shop");
+    const call = async (key, command) => (await fetch(`http://127.0.0.1:${free}/v1/command`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` }, body: JSON.stringify({ ...command, $db: "shop" }) })).status;
+    const add = { insert: "orders", documents: [{}] };
+    await p.screen("api-keys");
+    await p.shot("api-keys-none");
+    await p.click("text=New key");
+    await p.fill("[name=label]", "Worker <img src=x>");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:text('Choose a database')");
+    await p.selectOption("[name=place]", "shop.orders");
+    await p.click("text=Add another");
+    same(await p.locator("dialog .place").count(), 2);
+    await p.click("dialog .place:nth-of-type(2) button");
+    await p.click("dialog summary");
+    await p.shot("api-keys-new");
+    await p.fill("[name=once]", "0");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:text('from 1 to 128')");
+    await p.fill("[name=once]", "4");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog:has-text('Copy the key now')");
+    await p.shot("api-keys-key");
+    const key = (await p.textContent("dialog .copy code")).trim(), words = await p.innerText("dialog");
+    same([/^kalki_api_[0-9a-f]{12}_[0-9a-f]{64}$/.test(key), words.includes(`curl http://localhost:${free}/v1/command -H "Authorization: Bearer ${key}"`)], [true, true]);
+    await p.click("text=I have the key");
+    same([await call(key, { find: "orders" }), await call(key, add), await call(key, { find: "pay" })], [200, 403, 403]);
+    await p.waitForFunction(() => document.querySelector("tr[data-act=apikey] td:nth-child(4)")?.textContent === "3", null, { timeout: 15000 });   // the page looks again by itself
+    await p.shot("api-keys-list");
+    await p.click("tr[data-act=apikey]");
+    await p.waitForSelector("#side:has-text('shop.orders')");
+    await p.shot("api-keys-side");
+    await p.click("#side >> text=Change");
+    same([await p.inputValue("[name=place]"), await p.inputValue("[name=level]"), await p.inputValue("[name=once]")], ["shop.orders", "read", "4"]);
+    await p.selectOption("[name=level]", "write");
+    await p.click("dialog button.main");
+    await p.toast("Saved");
+    same(await call(key, add), 200);
+    await p.click("tr[data-act=apikey]");
+    await p.click("#side >> text=Stop");
+    await p.toast("Stopped");
+    same(await call(key, add), 403);
+    await p.click("tr[data-act=apikey]");
+    await p.click("#side >> text=Delete");
+    await p.fill("dialog [name=name]", "Worker <img src=x>");
+    await p.click("dialog button.danger");
+    await p.toast("Key deleted");
+    same(await call(key, add), 401);
+    // its user is none that a person could sign in as
+    await p.screen("users");
+    same(await p.locator("tbody tr").count(), 1);
+    await ended(p);
   },
   async "agents get a key and what they were given"() {
     const free = await new Promise(r => { const s = createServer().listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => r(port)) }) });
