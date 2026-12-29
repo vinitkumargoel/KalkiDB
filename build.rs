@@ -35,4 +35,8 @@ fn main() {
     }
     add(std::env::var("TARGET").unwrap().as_bytes());
     println!("cargo:rustc-env=KALKIDB_SOURCE={h}");
+    // for --version. The scripts that make packages and images name the commit; nothing else does, as each commit would build all anew
+    println!("cargo:rerun-if-env-changed=KALKIDB_COMMIT");
+    let commit = std::env::var("KALKIDB_COMMIT").ok().filter(|c| !c.is_empty());
+    println!("cargo:rustc-env=KALKIDB_BUILD={}", commit.map_or(format!("source {:08x}", h >> 32), |c| format!("commit {c}")));
 }
