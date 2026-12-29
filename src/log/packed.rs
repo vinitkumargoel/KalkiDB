@@ -278,6 +278,10 @@ impl Packs {
     pub(super) fn is_packed(&self, slot: usize) -> bool {
         self.on[slot].load(Acquire)
     }
+    /// Is there any packed file?
+    pub(super) fn any(&self) -> bool {
+        self.room.get().is_some()
+    }
     pub(super) fn sizes(&self) -> [u64; 2] {
         let all = (0..self.on.len()).filter(|s| self.is_packed(*s)).filter_map(|s| self.files[s].read().unwrap().as_ref().map(|p| [p.0.len, p.0.size]));
         all.fold([0, 0], |a, b| [a[0] + b[0], a[1] + b[1]])

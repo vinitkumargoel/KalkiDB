@@ -482,6 +482,7 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     put("kalkidb/flushes", srv.db.log.fsyncs.load(Relaxed) as i64);
     put("kalkidb/columnBytes", crate::cols::used() as i64);
     put("kalkidb/columnReads", crate::cols::READS.load(Relaxed) as i64);
+    put("kalkidb/columnRowsFromFiles", crate::cols::SEEDED.load(Relaxed) as i64);
     put("kalkidb/openCursors", open.len() as i64);
     let (sessions, open, idle) = srv.db.sessions.count();
     put("logicalSessionRecordCache/activeSessionsCount", crate::seen::sessions() as i64);

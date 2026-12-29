@@ -53,6 +53,7 @@ mod packed;
 mod recover;
 mod salvage;
 mod shrink;
+mod strips;
 pub use packed::{held, let_go};
 use packed::{PACKED, Packs};
 pub use memory::{Asked, ask, fetch, in_memory, miss, missed, paced};
@@ -60,6 +61,7 @@ use memory::*;
 pub use recover::{readable, settle};
 use recover::*;
 pub use salvage::{Bad, Found, Salvage};
+pub use strips::{Strip, Vals};
 
 /// Small in crash tests, so that segments fill, get cleaned and are reused quickly.
 pub const SEG: u64 = if cfg!(feature = "tiny-segments") { 1 << 20 } else { 64 << 20 };
@@ -384,6 +386,9 @@ pub struct Log {
     standing: AtomicBool,
     synced: AtomicU64,
     sync_lock: Mutex<()>,
+    /// The files with the fields of single segments, by slot. They are looked for once.
+    strips: Mutex<HashMap<usize, Arc<Strip>>>,
+    stripped: std::sync::Once,
     /// How far the file "list" says the log had got: sequence number, position.
     listed: Mutex<(u64, u64)>,
     /// How far it can say so by now. See owe().
@@ -588,6 +593,8 @@ impl Log {
             standing: AtomicBool::new(false),
             synced: AtomicU64::new(0),
             sync_lock: Mutex::new(()),
+            strips: Mutex::default(),
+            stripped: std::sync::Once::new(),
             listed: Mutex::new((0, 0)),
             owed: Mutex::new(None),
             has_list: AtomicBool::new(false),
@@ -1684,6 +1691,7 @@ impl Log {
         self.marks.lock().unwrap().retain(|m| (m.1 / SEG) as usize != slot);
         self.segs[slot].entries.store(0, Relaxed);
         self.unmap(slot)?;
+        self.drop_strip(slot);
         self.tail.lock().unwrap().free.push(slot as u32);
         Ok(())
     }
