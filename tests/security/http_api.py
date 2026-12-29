@@ -368,11 +368,13 @@ def connections_stay_open(b):
     a.send(b'{"ping":1,"$db":"shop"}', link=link)
     sock = link.sock
     # behind a proxy too, after errors, and whichever way the body comes
-    for body, head in [(b'{"ping":1,"$db":"shop"}', {"X-Forwarded-For": "1.2.3.4", "Via": "1.1 x"}), (b'{"nonsense":1}', {}), (b"{", {}), (b"{}", {"Authorization": "Bearer x"}), (iter([b'7\r\n{"ping"\r\n', b'10\r\n:1,"$db":"shop"}\r\n', b"0\r\n\r\n"]), {"Transfer-Encoding": "chunked"}), (b'{"ping":1,"$db":"shop"}', {})]:
+    for body, head in [(b'{"ping":1,"$db":"shop"}', {"X-Forwarded-For": "1.2.3.4", "Via": "1.1 x"}), (b'{"nonsense":1}', {}), (b"{", {}), (iter([b'7\r\n{"ping"\r\n', b'10\r\n:1,"$db":"shop"}\r\n', b"0\r\n\r\n"]), {"Transfer-Encoding": "chunked"}), (b'{"ping":1,"$db":"shop"}', {})]:
         status, got, _ = a.send(body, head, link=link)
         same((head, status, got["Connection"], link.sock is sock), (head, status, "keep-alive", True))
     same(status, 200)
     same(a.send(b'{"ping":1,"$db":"shop"}', {"Connection": "close"})[1]["Connection"], "close")
+    # but not for those who have no key
+    same((a.send(b"{}", {"Authorization": "Bearer x"})[1]["Connection"], a.send(b"{}", path="/nowhere")[1]["Connection"]), ("close", "close"))
     # two users on one connection are told apart
     other = lab.program([{"db": "other", "level": "read"}])
     link = http.client.HTTPConnection("127.0.0.1", lab.port, timeout=20)
