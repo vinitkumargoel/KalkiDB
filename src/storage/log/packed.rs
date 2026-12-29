@@ -612,8 +612,9 @@ impl Packs {
         if !fits && again {
             return;
         }
-        // In between the arm goes to where queries need it. So it gets much at a time, but not more than they can wait for.
-        const LOT: u64 = 8 << 20;
+        // In between the arm goes to where queries need it. So it gets much at a time, but not more than they can wait for: until all is
+        // there, each document costs them ten times as much as later.
+        const LOT: u64 = 32 << 20;
         let mut b = vec![0; 1 << 20];
         for slot in (0..self.on.len()).filter(|s| self.is_packed(*s)) {
             let Some((pack, _)) = self.files[slot].read().unwrap().clone() else { continue };
