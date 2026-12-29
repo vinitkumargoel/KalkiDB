@@ -4,10 +4,11 @@ check of every index afterwards. Each writer owns its documents and knows what t
 three things: every answered write is there, every index holds exactly the documents of a full scan, and in the right order.
 usage: churn.py <server binary> [--seconds 60] [--seed N] [--docs 20000] [--writers 4] [--no-kill] [--keep]
 Prints one JSON object per kind of index, and one for the writes; exits with 1 if anything was wrong."""
-import argparse, collections, json, os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time
-import pymongo
-from pymongo import DeleteMany, DeleteOne, InsertOne, ReplaceOne, UpdateMany, UpdateOne
+import argparse, collections, json, os, random, signal, sys, threading, time
+from pymongo import DeleteMany, DeleteOne, ReplaceOne, UpdateMany, UpdateOne
 from pymongo.errors import BulkWriteError, OperationFailure, PyMongoError
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from common.servers import Server, keep_files
 
 P = argparse.ArgumentParser(usage=__doc__)
 P.add_argument("binary"); P.add_argument("--seconds", type=float, default=60); P.add_argument("--seed", type=int, default=random.randrange(1 << 30))
@@ -35,20 +36,15 @@ def wrong(kind, what, minor=False):
     if what in bad[kind] or minor and bad[kind]: return
     if len(bad[kind]) < 5: bad[kind].append(str(what)[:600]); print(f"WRONG {kind}: {str(what)[:600]}", file=sys.stderr, flush=True)
 
-class Server:
-    def __init__(self):
-        with socket.socket() as s: s.bind(("127.0.0.1", 0)); self.port = s.getsockname()[1]
-        self.dir = tempfile.mkdtemp(prefix="churn"); self.log = open(self.dir + "/log", "a"); self.start()
+class Churned(Server):
     def start(self):
-        self.p = subprocess.Popen([args.binary, "--port", str(self.port), "--dbpath", self.dir + "/data"], stdout=self.log, stderr=self.log)
-        self.c = pymongo.MongoClient("127.0.0.1", self.port, directConnection=True, retryWrites=False, retryReads=False, serverSelectionTimeoutMS=120_000)
-        self.c.admin.command("ping"); self.t = self.c.churn.c
-    def stop(self, how):
+        up = super().start(120); self.c = self.client(); self.t = self.c.churn.c; return up
+    def halt(self, how):
         # closed first: close() of a client whose server is gone looks for it for two minutes
-        if self.p.poll() is None: self.c.close()
-        if self.p.poll() is not None: wrong("writes", f"the server ended by itself, code {self.p.returncode}")   # the signal would hide it
-        self.p.send_signal(how); self.p.wait()
-    def client(self): return pymongo.MongoClient("127.0.0.1", self.port, directConnection=True, retryWrites=False, serverSelectionTimeoutMS=300).churn.c
+        if self.alive(): self.c.close()
+        else: wrong("writes", f"the server ended by itself, code {self.p.returncode}")   # the signal would hide it
+        self.signal(how)
+    def table(self): return self.client(serverSelectionTimeoutMS=300).churn.c
 
 class Writer:
     """Changes only its own documents. `maybe` holds what a write that was never answered may have done."""
@@ -89,7 +85,7 @@ class Writer:
         else: ids = {self.id() for _ in range(50)}; ops = [DeleteOne({"_id": i}) for i in ids]; after = {i: None for i in ids}
         return (ops, after) if ops else None
     def run(self, stop, grow, failed):
-        t = server.client()
+        t = server.table()
         try:
             while not stop.is_set():
                 p = self.plan(grow)
@@ -177,7 +173,7 @@ def build(kinds):
             if e.code in (67, 115): missing.add(kind)
             else: wrong(kind, f"cannot be made: {e.code}: {e}")
 
-server = Server(); writers = [Writer(k) for k in range(args.writers)]; end = time.time() + args.seconds; rounds = kills = 0
+server = Churned(args.binary); writers = [Writer(k) for k in range(args.writers)]; end = time.time() + args.seconds; rounds = kills = 0
 build(KINDS)
 while time.time() < end and not broken.is_set():
     grow = rounds % 3 != 2; style = R.choice(["random", "random", "rising", "falling", "clumps", "same"]); stop, failed = threading.Event(), threading.Event()
@@ -192,23 +188,22 @@ while time.time() < end and not broken.is_set():
             try: server.t.drop_index(kind)
             except OperationFailure as e: wrong(kind, f"cannot be dropped: {e}")
             build([kind])
-    if server.p.poll() is not None:   # a kill below would hide it
+    if not server.alive():   # a kill below would hide it
         wrong("writes", f"the server ended by itself, code {server.p.returncode}"); stop.set(); [t.join() for t in ts]; break
     kill = not args.no_kill and R.random() < .4   # a restart builds the indexes anew, so let them age as well
-    if kill: server.stop(signal.SIGKILL); kills += 1
+    if kill: server.halt(signal.SIGKILL); kills += 1
     stop.set(); [t.join() for t in ts]
-    if not kill and R.random() < .15: server.stop(signal.SIGTERM); kill = True
+    if not kill and R.random() < .15: server.halt(signal.SIGTERM); kill = True
     if kill: server.start(); build([k for k in KINDS if k not in missing])   # a kill between a drop and a build leaves one out
     check(); rounds += 1
-alive = server.p.poll() is None; size = rss = 0
-if alive: size = server.t.estimated_document_count(); rss = next(int(l.split()[1]) // 1024 for l in open(f"/proc/{server.p.pid}/status") if l.startswith("VmRSS"))
-server.stop(signal.SIGTERM); server.log.close()
-if "panicked" in open(server.dir + "/log", errors="replace").read(): wrong("writes", "the server's log has a panic: " + next(l for l in open(server.dir + "/log", errors="replace") if "panicked" in l))
+alive = server.alive(); size = rss = 0
+if alive: size = server.t.estimated_document_count(); rss = server.memory()
+server.halt(signal.SIGTERM)
+if server.panicked(): wrong("writes", "the server's log has a panic: " + next(l for l in server.log().splitlines() if "panicked" in l))
 about = f"seed {args.seed}: {rounds} rounds, {kills} kills, {sum(w.ops for w in writers)} writes, {size} documents at the end, {rss} MB"
 for kind in ["writes", *KINDS]:
     out = {"id": f"churn-{kind}", "area": AREA if kind != "writes" else "Reading and writing", "feature": KINDS[kind][0] if kind != "writes" else "update", "status": "skipped" if kind in missing else "fail" if bad[kind] else "pass"}
     print(json.dumps({**out, "detail": "not supported yet" if kind in missing else "; ".join(bad[kind]) + f" ({about})" if bad[kind] else f"{checks[kind]} checks, {about}"}))
 failures = [k for k, v in bad.items() if v]
-if failures and args.keep: print("files kept in", server.dir, file=sys.stderr)
-else: shutil.rmtree(server.dir)
+if failures and args.keep: keep_files()
 sys.exit(bool(failures))

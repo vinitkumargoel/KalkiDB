@@ -2,7 +2,7 @@
 """Attacks the dashboard's web server: who gets in, who may do what, requests from other websites, broken requests, floods.
 usage: dashboard.py [--show] [--binary target/release/kalkidb] [--seconds 10] [--seed 1]
 
-Prints one JSON object per check and exits with 1 if one fails. tests/dashboard.mjs tries the pages themselves in a browser."""
+Prints one JSON object per check and exits with 1 if one fails. tests/programs/dashboard.mjs tries the pages themselves in a browser."""
 import argparse
 import concurrent.futures
 import http.client
@@ -26,7 +26,7 @@ import bson
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "../harness"))
 import servers
-from wire import Wire
+from common.wire import Wire
 
 PW = "correct horse battery"
 ROOT = {"createUser": "boss", "pwd": PW, "roles": ["root"], "$db": "admin"}
