@@ -108,8 +108,11 @@ impl Log {
             for p in parts.iter().filter(|_| !sys::DIRECT) {
                 p.file.write_all_at(self.bytes(p.slot, p.from, p.to), p.from)?;
                 let (a, b) = (p.from / CHUNK * CHUNK, if p.last { SEG } else { p.to / CHUNK * CHUNK });
-                if a < b && !self.map_patched(p.slot, &p.file, a, b)? {
-                    self.map(p.slot, &p.file, a, b)?;
+                if a < b {
+                    if !self.map_patched(p.slot, &p.file, a, b)? {
+                        self.map(p.slot, &p.file, a, b)?;
+                    }
+                    self.window.covered(self.addr(p.slot as u64 * SEG + a), (b - a) as usize);
                 }
                 if p.last {
                     self.segs[p.slot].shown.store(true, Release);

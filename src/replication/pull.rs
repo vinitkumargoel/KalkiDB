@@ -5,10 +5,11 @@ use crate::types::bson::*;
 use crate::commands::cmd::{Cx, Server};
 use crate::base::err::*;
 use crate::base::clock::now_ms;
-use crate::storage::log::{Log, NOTE, PUT, Rec, Stamp};
+use crate::storage::log::{DEL, LEAST, Log, NOTE, PATCH, PUT, Patched, Rec, Stamp, Tells, splice};
 use crate::replication::member::{get_stamp, order, put_stamp};
 use crate::network::peer::Peer;
 use crate::replication::repl::{repl, Repl, Role, State};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
 use std::time::{Duration, Instant};
@@ -17,6 +18,8 @@ use std::time::{Duration, Instant};
 const BATCH: usize = 4 << 20;
 /// How long a first copy goes on before it gets the log as well, if it has not got so many bytes before.
 const LOG_EVERY: Duration = Duration::from_secs(1);
+/// Bytes of documents that are kept at hand during a first copy because small changes to them come in.
+const HOT: usize = 64 << 20;
 /// How long a first copy waits for a source that does not answer, at least and at most. The source keeps the log for it a little longer.
 const PATIENT: (Duration, Duration) = (Duration::from_secs(15), Duration::from_secs(540));
 /// Records at the end of the log that are compared at once to find the last common one.
@@ -25,12 +28,16 @@ const COMPARE: usize = 100_000;
 const FAR: i64 = if cfg!(feature = "tiny-segments") { 0 } else { 1 };
 /// Behind records on their way: kind (and whether more of its group follow), collection, record id, sizes of document and trailer.
 const HEAD: usize = 20;
+/// Set in the size of a document if there is only what is new in it. Older versions take that for damage, and not for something else.
+const SMALL: u32 = 1 << 31;
 
 pub fn put_rec(o: &mut Vec<u8>, r: &Rec) {
-    for n in [r.kind | (r.part as u32) << 8, r.coll, r.rid, r.data.len() as u32, r.tail.len() as u32] {
+    let small = r.kind == PATCH;
+    let data = if small { splice::without_patch(r.data) } else { r.data };
+    for n in [r.kind | (r.part as u32) << 8, r.coll, r.rid, data.len() as u32 | if small { SMALL } else { 0 }, r.tail.len() as u32] {
         o.extend_from_slice(&n.to_le_bytes());
     }
-    o.extend_from_slice(r.data);
+    o.extend_from_slice(data);
     o.extend_from_slice(r.tail);
 }
 pub fn get_recs(mut b: &[u8]) -> Res<Vec<Rec<'_>>> {
@@ -38,7 +45,7 @@ pub fn get_recs(mut b: &[u8]) -> Res<Vec<Rec<'_>>> {
     while !b.is_empty() {
         let cut = || Err { code: INTERNAL_ERROR, msg: "records from another member are damaged".into(), extra: vec![] };
         let h = b.get(..HEAD).ok_or_else(cut)?;
-        let (k, n, t) = (rd32(h), rd32(&h[12..]) as usize, rd32(&h[16..]) as usize);
+        let (k, n, t) = (rd32(h), (rd32(&h[12..]) & !SMALL) as usize, rd32(&h[16..]) as usize);
         let data = b.get(HEAD..HEAD + n).ok_or_else(cut)?;
         let tail = b.get(HEAD + n..HEAD + n + t).ok_or_else(cut)?;
         v.push(Rec { kind: k & 3, coll: rd32(&h[4..]), rid: rd32(&h[8..]), data, tail, part: k >> 8 != 0, size: crate::storage::log::rec_size(n + if t > 0 { t + 4 } else { 0 }) });
@@ -250,8 +257,10 @@ pub fn copy(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let c = db.catalog()?.colls.values().find(|c| c.id as i64 == id).cloned();
     let mut out = vec![];
     let mut next = -1;
+    let mut asof = 0;
     if let Some(c) = c {
         let d = c.look()?;
+        asof = db.log.last().ts; // nothing changes the collection while it is locked
         let from = opt_int(cx.body, "from", -1);
         let start = if from < 0 { 0 } else { (d.ids.from_start(from as u32) + 1).max(0) as usize };
         for p in start..d.ids.len() {
@@ -271,6 +280,7 @@ pub fn copy(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     put_recs(o, &out);
     o.i64("next", next);
+    o.i64("asof", asof as i64);
     put_stamp(o, "last", &db.log.last());
     Ok(())
 }
@@ -693,6 +703,7 @@ impl Repl {
         }
         let (mut upto, mut after, mut skip) = (begin, begin, 0);
         let mut half: Vec<u8> = vec![];
+        let copied = std::cell::RefCell::new(Copied::default());
         // the log goes along, so that the other's does not move on too far
         let mut drain = |p: &mut Peer, upto: &Stamp| -> Res<()> {
             loop {
@@ -714,7 +725,7 @@ impl Repl {
                 let mut i = 0;
                 while i < whole {
                     let n = recs[i..].iter().position(|r| !r.part).unwrap() + 1;
-                    db.log.copy_all(&recs[i..i + n])?;
+                    copied.borrow_mut().records(&db.log, &recs[i..i + n])?;
                     i += n;
                 }
                 if whole > 0 {
@@ -724,6 +735,7 @@ impl Repl {
                 let bytes = recs[..whole].iter().map(|r| HEAD + r.data.len() + r.tail.len()).sum::<usize>();
                 drop(recs);
                 half.drain(..bytes);
+                copied.borrow_mut().early.retain(|_, ts| *ts > after.ts);
                 if order(&after) >= order(upto) {
                     return Ok(());
                 }
@@ -749,7 +761,8 @@ impl Repl {
                         }
                     };
                     for r in get_recs(recs_of(&d)?)? {
-                        db.log.keep(PUT, r.coll, r.rid, r.data)?;
+                        let off = db.log.keep(PUT, r.coll, r.rid, r.data)?;
+                        copied.borrow_mut().document(&db.log, &r, off, Some(opt_int(&d, "asof", i64::MAX) as u64));
                         n += 1;
                     }
                     upto = get_stamp(&d, "last");
@@ -775,6 +788,88 @@ impl Repl {
             self.update(&mut st, |k| (k.copying, k.copied, k.led) = (0, Some(upto.ts), false))?;
         }
         start_over(srv, &format!("copied {n} documents"))
+    }
+}
+/// The large documents of a first copy, for records that tell only what is new in one: what they belong to has to be known then.
+#[derive(Default)]
+struct Copied {
+    /// Where each is, and its latest patch.
+    at: HashMap<(u32, u32), (u64, Option<u64>)>,
+    /// Documents that came with all changes up to an optime which the log has not reached yet.
+    early: HashMap<(u32, u32), u64>,
+    /// Those with patches as they are now, some of them, and how large these are.
+    now: HashMap<(u32, u32), Vec<u8>>,
+    size: usize,
+    /// How large all documents with patches are.
+    patched: u64,
+}
+impl Copied {
+    /// There is a new version of a document. `asof`: the other member had it at that time, and it may be ahead of the log here.
+    fn document(&mut self, log: &Log, r: &Rec, off: u64, asof: Option<u64>) {
+        self.gone(log, r);
+        if r.data.len() >= LEAST {
+            self.at.insert((r.coll, r.rid), (off, None));
+            asof.map(|ts| self.early.insert((r.coll, r.rid), ts));
+        }
+    }
+    fn gone(&mut self, log: &Log, r: &Rec) {
+        let key = (r.coll, r.rid);
+        if let Some((off, Some(_))) = self.at.remove(&key) {
+            self.patched -= log.rec(off).data.len() as u64;
+        }
+        self.early.remove(&key);
+        self.size -= self.now.remove(&key).map_or(0, |d| d.len());
+    }
+    /// Writes down a group of records.
+    fn records(&mut self, log: &Log, g: &[Rec]) -> Res<()> {
+        if let [r] = g
+            && r.kind == PATCH
+        {
+            return self.small(log, r);
+        }
+        if g.iter().any(|r| r.kind == PATCH) {
+            return err(INTERNAL_ERROR, "a record is not known to this version");
+        }
+        for (r, p) in g.iter().zip(log.copy_all(g)?) {
+            match r.kind {
+                PUT => self.document(log, r, p.off, None),
+                DEL => self.gone(log, r),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    fn small(&mut self, log: &Log, r: &Rec) -> Res<()> {
+        let key = (r.coll, r.rid);
+        // what has not been copied yet will come with this change, and what has been may have it
+        let there = self.at.get(&key).copied().filter(|_| self.early.get(&key).is_none_or(|ts| *ts < r.stamp().unwrap().ts));
+        let Some((off, was)) = there else { return log.copy_patch(r, &[]).map(|_| ()) };
+        if self.size > HOT {
+            (self.now, self.size) = Default::default();
+        }
+        let mut doc = match self.now.remove(&key) {
+            Some(d) => {
+                self.size -= d.len();
+                d
+            }
+            None => log.version(off, was.unwrap_or(0)).into_owned(),
+        };
+        let Some(steps) = splice::Steps::read(r.data).filter(|s| s.fit(&doc)) else { return err(INTERNAL_ERROR, "a change does not fit the document that has been copied") };
+        let base = log.rec(off).data.len() as u64;
+        // (all of these will be in memory when the copy is opened)
+        let room = was.is_some() || log.has_room((self.patched + base) as usize * 2);
+        let small = if room { log.patch(r.coll, r.rid, off, was, &doc, true, &steps.edits, Tells::Copy(r))? } else { None };
+        splice::apply(&mut doc, &steps.edits);
+        if let Some(Patched::Elsewhere(p) | Patched::Here(p)) = small {
+            self.at.insert(key, (off, Some(p.off)));
+            self.patched += if was.is_none() { base } else { 0 };
+        } else {
+            let p = log.copy(&Rec { kind: PUT, data: &doc, ..*r })?;
+            self.document(log, &Rec { kind: PUT, data: &doc, ..*r }, p.off, None);
+        }
+        self.size += doc.len();
+        self.now.insert(key, doc);
+        Ok(())
     }
 }
 /// Before the data is opened: moves away what the first copy is to replace.

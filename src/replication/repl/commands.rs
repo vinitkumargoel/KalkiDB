@@ -177,7 +177,7 @@ pub fn reconfig(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let able = c.members[me].electable();
     r.change(cx.srv, &mut st, c, me)?;
     if st.role == Role::Primary {
-        cx.lsn = cx.srv.db.log.written();
+        cx.reply.lsn = cx.srv.db.log.written();
         if !able {
             r.step_down(cx.srv, &mut st);
         }
@@ -211,7 +211,7 @@ pub fn note(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return err(STALE_CLUSTER_TIME, format!("Requested maxClusterTime {{ ts: Timestamp({}, {}) }} is less or equal to the last primary OpTime: {{ ts: Timestamp({}, {}) }}", m >> 32, m as u32, log.last().ts >> 32, log.last().ts as u32));
     }
     log.put(NOTE, 0, 0, &oplog::noop(data))?;
-    cx.lsn = log.written();
+    cx.reply.lsn = log.written();
     Ok(())
 }
 pub fn status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {

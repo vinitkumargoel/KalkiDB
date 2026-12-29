@@ -3,6 +3,7 @@
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::commands::shape;
+use crate::commands::table::{Command, RAW, UUID};
 use crate::base::work;
 use std::collections::HashSet;
 
@@ -65,20 +66,20 @@ fn kind(cmd: &str, e: &El) -> Option<Kind> {
         (_, b"let" | b"collation") => Doc,
         ("aggregate", b"allowDiskUse") => Strict,
         ("aggregate", b"bypassDocumentValidation") => Lax("[decimal, long, int, bool, double]"),
-        ("mapReduce" | "mapreduce", b"jsMode" | b"verbose" | b"bypassDocumentValidation") => Yes,
+        ("mapReduce", b"jsMode" | b"verbose" | b"bypassDocumentValidation") => Yes,
         ("convertToCapped", b"bypassDocumentValidation") => return None,
         (_, b"bypassDocumentValidation") => Lax(NUMS),
-        ("mapReduce" | "mapreduce", b"query" | b"sort") => Doc,
-        ("mapReduce" | "mapreduce", b"limit") => Number("[decimal, int, long, double]"),
+        ("mapReduce", b"query" | b"sort") => Doc,
+        ("mapReduce", b"limit") => Number("[decimal, int, long, double]"),
         ("count", b"skip") => Count("[long, int, decimal, double]"),
         ("distinct", b"key") => Must(STR),
         ("insert" | "update" | "delete", b"ordered") => Bool,
         ("insert" | "update", b"bypassEmptyTsReplacement") => Strict,
         ("insert", b"documents") | ("update", b"updates") | ("delete", b"deletes") => List,
         ("insert" | "update" | "delete", b"stmtIds") => Of(I32),
-        ("findAndModify" | "findandmodify", b"remove" | b"new" | b"upsert") => Lax(NUMS),
-        ("findAndModify" | "findandmodify", b"fields") => Doc,
-        ("findAndModify" | "findandmodify", b"arrayFilters") => Of(DOC),
+        ("findAndModify", b"remove" | b"new" | b"upsert") => Lax(NUMS),
+        ("findAndModify", b"fields") => Doc,
+        ("findAndModify", b"arrayFilters") => Of(DOC),
         ("getMore", b"getMore") => Must(I64),
         ("getMore", b"collection") => Must(STR),
         ("getMore", b"batchSize") => Count("[long, int, decimal, double]"),
@@ -147,7 +148,7 @@ fn own(cmd: &str, e: &El, body: &[u8]) -> Res<()> {
             k => crate::base::err::unknown_field(&format!("cursor.{}", String::from_utf8_lossy(k))),
         }),
         ("aggregate", b"explain") if e.t != BOOL => err(TYPE, "explain must be a boolean"),
-        _ => shape::field(if cmd == "findandmodify" { "findAndModify" } else { cmd }, e),
+        _ => shape::field(cmd, e),
     }
 }
 fn fits(k: &Kind, e: &El) -> bool {
@@ -213,20 +214,25 @@ pub fn statement(cmd: &str, s: &[u8]) -> Res<()> {
     }
     Ok(())
 }
+/// Checks the name of the database, which comes before anybody knows whether there is such a command.
+pub fn db_name(cmd: &str, e: &El) -> Res<()> {
+    let at = || format!("{cmd}.$db");
+    if matches!(e.t, NULL | UNDEF) { absent(&at()) } else { is(&at(), e, STR) }
+}
 /// Checks one option of a command.
-pub fn option(cmd: &str, e: &El, body: &[u8]) -> Res<()> {
+pub fn option(command: &Command, e: &El, body: &[u8]) -> Res<()> {
     let k = e.key;
     // what nearly every command brings, as it should be
     if matches!((k, e.t), (b"$db", STR) | (b"lsid" | b"$clusterTime" | b"filter", DOC) | (b"documents" | b"updates" | b"deletes", ARRAY)) {
         return Ok(());
     }
+    let cmd = command.name;
     let at = || format!("{cmd}.{}", String::from_utf8_lossy(k));
     let none = matches!(e.t, NULL | UNDEF);
     match k {
-        b"$db" if none => absent(&at()),
-        b"$db" if e.t != STR => is(&at(), e, STR),
+        b"$db" => db_name(cmd, e),
         b"rawData" => match e.t {
-            BOOL if !e.truthy() || takes_raw(cmd) => Ok(()),
+            BOOL if !e.truthy() || command.has(RAW) => Ok(()),
             BOOL => err(INVALID_OPTIONS, "Command does not support the rawData option"),
             t => err(TYPE, format!("Field 'rawData' should be a boolean value, but found: {}", type_name(t))),
         },
@@ -259,22 +265,13 @@ pub fn option(cmd: &str, e: &El, body: &[u8]) -> Res<()> {
         b"help" | b"mayBypassWriteBlocking" | b"coordinator" | b"expectPrefix" | b"apiStrict" | b"apiDeprecationErrors" => is(&at(), e, BOOL),
         b"apiVersion" => is(&at(), e, STR),
         b"stmtId" => is(&at(), e, I32),
-        b"collectionUUID" if takes_uuid(cmd) => is(&at(), e, BIN).and_then(|_| uuid_checked(e, &at())),
+        b"collectionUUID" if command.has(UUID) => is(&at(), e, BIN).and_then(|_| uuid_checked(e, &at())),
         b"term" if cmd == "getMore" => is(&at(), e, I64),
         b"lastKnownCommittedOpTime" if cmd == "getMore" && e.t != DOC => err(10065, "invalid parameter: expected an object (lastKnownCommittedOpTime)"),
         b"clientOperationKey" => is(&at(), e, BIN),
         b"requestGossipRoutingCache" => is(&at(), e, ARRAY),
         _ => own(cmd, e, body),
     }
-}
-/// The commands that can be told which collection is meant by its UUID.
-pub fn takes_uuid(cmd: &str) -> bool {
-    matches!(cmd, "find" | "aggregate" | "insert" | "update" | "delete" | "createIndexes" | "dropIndexes" | "collMod" | "drop" | "renameCollection")
-}
-/// The commands that read or write the documents of a collection, or say how it is made.
-fn takes_raw(cmd: &str) -> bool {
-    matches!(cmd, "find" | "aggregate" | "count" | "distinct" | "getMore" | "killCursors" | "explain" | "insert" | "update" | "delete" | "findAndModify" | "findandmodify" | "bulkWrite")
-        || matches!(cmd, "create" | "collMod" | "collStats" | "collstats" | "createIndexes" | "dropIndexes" | "deleteIndexes" | "listIndexes" | "listCollections" | "drop" | "renameCollection" | "dataSize" | "planCacheClear")
 }
 fn whole_ms(at: &str, name: &str, e: &El) -> Res<i64> {
     if !e.is_num() {

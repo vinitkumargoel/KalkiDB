@@ -15,7 +15,7 @@ pub fn asked(cx: &Cx) -> Res<Option<(Key, i64, bool, bool)>> {
     if !start && given("startTransaction").is_some() {
         return err(INVALID_OPTIONS, "Specifying startTransaction=false is not allowed.");
     }
-    let ends = matches!(cx.name, "commitTransaction" | "abortTransaction");
+    let ends = cx.command.ends_txn();
     let Some(num) = num else {
         if auto.is_some() {
             return err(INVALID_OPTIONS, "'autocommit' field requires a transaction number to also be specified");
@@ -42,8 +42,8 @@ pub fn asked(cx: &Cx) -> Res<Option<(Key, i64, bool, bool)>> {
     }
     if txn {
         allowed(cx, start)?;
-    } else if !txn::retryable(cx.name) {
-        return if !txn::NO_SESSION.contains(&cx.name) { err(NOT_A_RETRYABLE_WRITE_COMMAND, format!("txnNumber may only be provided for multi-document transactions and retryable write commands. autocommit:false was not provided, and {} is not a retryable write command.", cx.name)) } else { err(50889, "It is illegal to provide a txnNumber for this command") };
+    } else if !cx.command.is_retryable() {
+        return if cx.command.uses_session() { err(NOT_A_RETRYABLE_WRITE_COMMAND, format!("txnNumber may only be provided for multi-document transactions and retryable write commands. autocommit:false was not provided, and {} is not a retryable write command.", cx.name)) } else { err(50889, "It is illegal to provide a txnNumber for this command") };
     }
     Ok(Some((txn::key(&cx.sess.users, lsid.v)?, num, txn, start)))
 }
@@ -73,7 +73,7 @@ pub fn fits(cx: &Cx) -> Res<()> {
         match cx.name {
             "create" if n == "system.js" => return err(OPERATION_NOT_SUPPORTED_IN_TRANSACTION, format!("Cannot create system collection {ns} within a transaction.")),
             "createIndexes" => return err(OPERATION_NOT_SUPPORTED_IN_TRANSACTION, format!("Cannot write to system collection {ns} within a transaction.")),
-            "insert" | "update" | "delete" | "findAndModify" | "findandmodify" => return err(50791, format!("Cannot write to system collection {ns} within a transaction.")),
+            "insert" | "update" | "delete" | "findAndModify" => return err(50791, format!("Cannot write to system collection {ns} within a transaction.")),
             _ => {}
         }
     }
@@ -98,14 +98,14 @@ pub fn fits(cx: &Cx) -> Res<()> {
 fn allowed(cx: &Cx, start: bool) -> Res<()> {
     let b = cx.body;
     let no = |m: String| err(OPERATION_NOT_SUPPORTED_IN_TRANSACTION, m);
-    if matches!(cx.name, "ping" | "hello" | "isMaster" | "ismaster") {
+    if matches!(cx.name, "ping" | "hello" | "isMaster") {
         return no("This command is not supported in transactions".into());
     }
-    if !txn::in_txn(cx.name) {
+    if !cx.command.runs_in_txn() {
         let more = if cx.name == "count" { " Please see http://dochub.mongodb.org/core/transaction-count for a recommended alternative." } else { "" };
         return no(format!("Cannot run '{}' in a multi-document transaction.{more}", cx.name));
     }
-    let ends = matches!(cx.name, "commitTransaction" | "abortTransaction");
+    let ends = cx.command.ends_txn();
     if ends && cx.db != "admin" {
         return err(UNAUTHORIZED, format!("{} may only be run against the admin database.", cx.name));
     }

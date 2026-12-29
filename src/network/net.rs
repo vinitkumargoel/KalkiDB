@@ -382,15 +382,14 @@ impl Loop {
         if let Line::Tls(s) = &mut c.line {
             s.bye(&c.sock);
         }
-        self.srv.clients.lock().unwrap().remove(&c.sess.as_ref().unwrap().id);
+        self.srv.clients.leave(c.sess.as_ref().unwrap().id);
         self.conns[fd] = None;
         self.parked.retain(|p| *p != fd);
         self.asleep.retain(|p| *p != fd);
         let n = self.owed.len();
         self.owed.retain(|p| *p != fd);
-        self.srv.asleep.fetch_sub(n - self.owed.len(), SeqCst);
+        self.srv.bell.asleep.fetch_sub(n - self.owed.len(), SeqCst);
         self.calm.retain(|p| *p != fd);
-        self.srv.conns.fetch_sub(1, Relaxed);
         self.me.conns.fetch_sub(1, Relaxed);
     }
     fn events(&mut self, fd: usize, ev: i32) {
@@ -420,7 +419,7 @@ impl Loop {
         self.conns[fd].as_mut().unwrap().owes = Some(w);
         self.owed.push(fd);
         self.me.asleep.store(true, SeqCst);
-        self.srv.asleep.fetch_add(1, SeqCst);
+        self.srv.bell.asleep.fetch_add(1, SeqCst);
         self.me.rung.store(true, SeqCst); // it may be there by now
     }
     /// Lets go the replies whose writes have got as far as asked, or no longer can.
@@ -443,7 +442,7 @@ impl Loop {
                 Some(Ok(())) => {}
             }
             waits::waited(Why::Members, w.since, w.tail.as_ref(), true);
-            self.srv.asleep.fetch_sub(1, SeqCst);
+            self.srv.bell.asleep.fetch_sub(1, SeqCst);
             if c.wait == 0 {
                 self.drain(fd);
             }
@@ -1342,7 +1341,7 @@ impl Loop {
                 }
             }
             if !self.calm.is_empty() {
-                let turn = self.srv.turn.load(SeqCst);
+                let turn = self.srv.bell.turn.load(SeqCst);
                 if turn != self.turn || self.first <= Instant::now() {
                     let all = std::mem::replace(&mut self.turn, turn) != turn;
                     self.look_again(all, true);
@@ -1376,18 +1375,15 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) -> bool {
             return false;
         }
     };
-    let n = srv.conns.fetch_add(1, Relaxed) + 1;
-    if n > srv.max_conns || sock.set_nonblocking(true).is_err() || sock.set_nodelay(true).is_err() {
-        srv.conns.fetch_sub(1, Relaxed);
-        srv.refused.fetch_add(1, Relaxed);
+    if !srv.clients.arrives() || sock.set_nonblocking(true).is_err() || sock.set_nodelay(true).is_err() {
+        srv.clients.refuse();
         return true; // closes it: descriptors have to be left for the data files
     }
     sys::keep_alive(&sock);
-    let id = srv.conns_made.fetch_add(1, Relaxed) + 1;
     let gone = Arc::new(AtomicBool::new(false));
     let server = sock.local_addr().map_or(addr.ip(), |a| a.ip()).to_canonical();
     let who = Arc::new(Who { addr: addr.to_string(), about: Default::default() });
-    srv.clients.lock().unwrap().insert(id, who.clone());
+    let id = srv.clients.enter(&who);
     let client = addr.ip().to_canonical();
     // who comes from this machine may make the first user
     let sess = Session { id, client, server, gone: gone.clone(), ..Session::new(who, client.is_loopback(), false) };
@@ -1457,14 +1453,14 @@ pub fn serve(srv: Arc<Server>, listeners: Vec<TcpListener>, threads: usize, pars
     }
     {
         let all = all.clone();
-        let _ = srv.bell.set(Box::new(move |every| {
+        srv.bell.set(move |every| {
             for w in all.iter().filter(|w| every || w.asleep.load(SeqCst)) {
                 // one wake-up does for all the news until it is taken
                 if !w.rung.swap(true, SeqCst) || every {
                     w.ring();
                 }
             }
-        }));
+        });
     }
     if srv.repl.is_some() {
         let srv = srv.clone();
@@ -1482,7 +1478,7 @@ pub fn serve(srv: Arc<Server>, listeners: Vec<TcpListener>, threads: usize, pars
                 std::thread::Builder::new().name("balancer".into()).spawn(move || crate::sharding::balance::run(&s)).expect("no thread");
                 crate::sharding::cluster::run(&srv)
             }
-            _ => crate::sharding::router::chores(),
+            _ => crate::sharding::router::chores(&srv),
         })?;
     }
     {

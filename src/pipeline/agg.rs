@@ -6,7 +6,7 @@ use crate::types::bson::*;
 use crate::storage::cols::Reads;
 use crate::commands::cmd::Server;
 use crate::base::err::*;
-use crate::engine::exec::{Cursor, Query, Run, sort_key, values};
+use crate::engine::exec::{Cursor, Limits, Query, Run, sort_key, values};
 use crate::language::expr::{self, Ctx, Ex, SortSpec};
 use crate::commands::follow::{Tap, Token};
 use crate::engine::gather;
@@ -831,10 +831,10 @@ impl Op {
             }
             (Stage::Sort(_), Work::Sort { mut v, top, mut runs, .. }) => {
                 if let Some(e) = env {
-                    e.run.sorts += 1;
+                    e.run.count.sorts += 1;
                     if runs.is_some() {
                         v.spill(&mut runs, &e.db.log)?;
-                        e.run.spills += runs.as_ref().map_or(0, Runs::count);
+                        e.run.count.spills += runs.as_ref().map_or(0, Runs::count);
                     }
                 }
                 if let Some(r) = runs {
@@ -1385,13 +1385,13 @@ impl Reader<'_> {
             }
             let Some(Op { w: Work::Part(p, all), .. }) = self.pipe.ops.last_mut() else { return Slice::Odd };
             p.clear(Some(all));
-            let looked = self.run.docs;
+            let looked = self.run.count.docs;
             let r = pour(self.db, &mut self.cu, &mut self.run, &mut self.pipe, self.aside);
             let Some(Op { w: Work::Part(p, _), .. }) = self.pipe.ops.last_mut() else { return Slice::Odd };
             if r.is_err() && p.again() {
                 continue;
             }
-            p.docs = self.run.docs - looked;
+            p.docs = self.run.count.docs - looked;
             if r.and_then(|_| p.full()).is_err() {
                 return Slice::Odd;
             }
@@ -1452,14 +1452,14 @@ fn together(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env, soon: &mut Soon) ->
     let (aside, few) = (stages.iter().any(Stage::aside), pipe.few.clone());
     let (all, spare, stop) = (Listed::new(&accs), Mutex::new(vec![]), Arc::new(AtomicBool::new(false)));
     let (db, cursor) = (env.db, cu.again());
-    let (deadline, flags) = (env.run.deadline, env.run.killed.iter().chain(&env.run.gone).cloned().collect::<Vec<_>>());
+    let (deadline, flags) = (env.run.limits.deadline, env.run.limits.killed.iter().chain(&env.run.limits.gone).cloned().collect::<Vec<_>>());
     // that this command reads the collection is noted once, not by each helper
     cu.aid(env.db, env.run, Reads::All)?;
     let columns = env.run.columns.shared();
     let reader = || {
         let mut pipe = Pipe { few: few.clone(), ..Pipe::new(stages.clone()) };
         pipe.ops[at].w = Work::Part(Box::default(), all.clone());
-        Reader { db, cu: cursor.again(), pipe, run: Run { deadline, killed: Some(stop.clone()), columns: columns.shared(), ..Run::default() }, aside, spare: &spare }
+        Reader { db, cu: cursor.again(), pipe, run: Run { limits: Limits { deadline, killed: Some(stop.clone()), ..Limits::default() }, columns: columns.shared(), ..Run::default() }, aside, spare: &spare }
     };
     let (own, rule, now, cluster) = (crate::base::own::own(), crate::types::collation::current(), expr::now(), expr::cluster_time());
     let helper = || {
@@ -1481,7 +1481,7 @@ fn together(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env, soon: &mut Soon) ->
         let op = &mut pipe.ops[at];
         match p.filter(|p| p.current(&all)) {
             Some(mut p) => {
-                env.run.docs += p.docs;
+                env.run.count.docs += p.docs;
                 match &mut op.w {
                     Work::Groups(g) => {
                         let place = |g: &mut Groups, id: V| g.place(Some(id), &accs);
@@ -1528,7 +1528,7 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
     if crate::storage::cols::off() {
         return Ok(());
     }
-    let (docs, keys) = (env.run.docs, env.run.keys);
+    let (docs, keys) = (env.run.count.docs, env.run.count.keys);
     // where an index is left aside, documents come in another order: not for $first or $push
     let any_order = accs.iter().all(|a| matches!(a.op, crate::language::acc::Op::Sum | crate::language::acc::Op::Avg | crate::language::acc::Op::Min | crate::language::acc::Op::Max));
     let scan = cu.places(env.run)?.is_some();
@@ -1555,7 +1555,7 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
         const KEY: usize = 8;
         let each = if scan || cu.records(&*cu.c.look()?, env.run, &mut Some((0, vec![])), 0, &mut vec![]) { 1 } else { KEY };
         let reads = if scan { Reads::All } else { cu.tally(env.run)?.map_or(Reads::All, |n| Reads::Some(n as usize * each)) };
-        env.run.keys = keys;
+        env.run.count.keys = keys;
         if !crate::storage::cols::prepare(&cu.c, env.db, &names, values, reads, env.run)? {
             if let Some(w) = &mut env.run.columns.wish {
                 w.sure = gather::easy(key, accs);
@@ -1574,7 +1574,7 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
         Err(e) if matches!(e.code, OFFLOAD | TIMEOUT | INTERRUPTED) => return Err(e),
         // the usual way finds the error that comes first, if it was one
         _ => {
-            (*g, env.run.docs, env.run.keys) = (Groups::new(), docs, keys);
+            (*g, env.run.count.docs, env.run.count.keys) = (Groups::new(), docs, keys);
             mem.set(0)?;
             if way.rows > 0 {
                 cu.c.look()?.cols.vain.add(query(cu));
@@ -1597,7 +1597,7 @@ impl Soon {
     /// Call when by_columns() could do nothing.
     fn new(cu: &Cursor, pipe: &Pipe, run: &mut Run) -> Res<Soon> {
         let wish = run.columns.wish.take().filter(|_| !cu.done && matches!(pipe.ops.first(), Some(Op { w: Work::Groups(_), .. })));
-        let (docs, keys) = (run.docs, run.keys);
+        let (docs, keys) = (run.count.docs, run.count.keys);
         let (mut n, mut start) = (if wish.is_some() { cu.places(run)?.map(|n| n as u64) } else { None }, None);
         // by_columns() has seen to it that the order does not matter
         if wish.is_some() && n.is_none() {
@@ -1613,7 +1613,7 @@ impl Soon {
     /// Tries it with the columns, if they are there now. False: go on as before, nothing has happened.
     fn come(&mut self, cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<bool> {
         let (docs, keys, all) = self.read;
-        let done = if self.start.is_some() { env.run.keys - keys } else { env.run.docs - docs };
+        let done = if self.start.is_some() { env.run.count.keys - keys } else { env.run.count.docs - docs };
         let Some(mut wish) = self.wish.take().filter(|_| !cu.done && crate::storage::cols::early(done, all)) else { return Ok(false) };
         wish.wait(done, all, env.run)?;
         if !wish.came(&*cu.c.look()?) {
@@ -1624,12 +1624,12 @@ impl Soon {
         if g.spilled() {
             return Ok(false);
         }
-        let was = (std::mem::replace(g, Groups::new()), std::mem::take(mem), env.run.docs, env.run.keys);
+        let was = (std::mem::replace(g, Groups::new()), std::mem::take(mem), env.run.count.docs, env.run.count.keys);
         if env.run.on_disk && !crate::sharding::router::on() {
             pipe.may_spill();
         }
         let mut other = self.start.take().unwrap_or_else(|| cu.again());
-        (env.run.docs, env.run.keys) = (docs, keys);
+        (env.run.count.docs, env.run.count.keys) = (docs, keys);
         by_columns(&mut other, pipe, env)?;
         env.run.columns.wish = None;
         if other.done {
@@ -1637,7 +1637,7 @@ impl Soon {
             return Ok(true);
         }
         if let Some(Op { w: Work::Groups(g), mem, .. }) = pipe.ops.first_mut() {
-            (*g, *mem, env.run.docs, env.run.keys) = was;
+            (*g, *mem, env.run.count.docs, env.run.count.keys) = was;
         }
         Ok(false)
     }
@@ -1650,12 +1650,12 @@ fn grouped_by_scan(cu: &Cursor, names: &[String], (key, accs): (&Key, &[AccDef])
             for at in part.clone().step_by(gather::BATCH) {
                 let end = part.end.min(at + gather::BATCH);
                 if p.all(at, end) {
-                    run.docs += (end - at) as u64;
+                    run.count.docs += (end - at) as u64;
                     f(gather::Rows::Span(at, end - at))?;
                     continue;
                 }
                 rids.clear();
-                run.docs += p.list(at, end, &mut rids)?;
+                run.count.docs += p.list(at, end, &mut rids)?;
                 f(gather::Rows::List(&rids))?;
             }
             Ok(())
@@ -1672,7 +1672,7 @@ fn grouped_by_index(cu: &Cursor, names: &[String], (key, accs): (&Key, &[AccDef]
     if !crate::storage::cols::prepare(&cu.c, env.db, names, names.len(), Reads::Some(n as usize), env.run)? {
         return Ok(false);
     }
-    env.run.keys -= n as u64;
+    env.run.count.keys -= n as u64;
     let names: Vec<&str> = names.iter().map(|n| &n[..]).collect();
     while at.is_some() {
         rids.clear();
@@ -1684,7 +1684,7 @@ fn grouped_by_index(cu: &Cursor, names: &[String], (key, accs): (&Key, &[AccDef]
         if !gather::group(&s, key, accs, g, way, mem, &mut |f| rids.chunks(gather::BATCH).try_for_each(|l| f(gather::Rows::List(l))))? {
             return Ok(false);
         }
-        env.run.docs += rids.len() as u64;
+        env.run.count.docs += rids.len() as u64;
         drop(s);
         drop(d);
         env.run.tick(rids.len() as i64 / 4)?;
@@ -1839,7 +1839,7 @@ impl Agg {
         };
         // counting everything needs no documents
         if stages.first().is_some_and(Stage::counts)
-            && let Some(n) = crate::engine::exec::whole(env.db, &c, &q, env.run)?
+            && let Some(n) = crate::engine::exec::count_unfiltered(env.db, &c, &q, env.run)?
         {
             a.counted = Some(n);
             a.input = if n > 0 { stages[0].count(n) } else { vec![] };
@@ -1899,7 +1899,7 @@ impl Agg {
         if let Some(Op { s: Stage::Sample(k), .. }) = a.pipe.ops.first()
             && q.any_order()
             && (q.skip, q.limit, q.asks) == (0, 0, 0)
-            && let Some(cu) = Cursor::some(&c, *k, env.run)?
+            && let Some(cu) = Cursor::sample(&c, *k, env.run)?
         {
             a.cursor = Some(cu);
             return Ok(a);

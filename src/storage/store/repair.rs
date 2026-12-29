@@ -213,7 +213,7 @@ fn read_all(from: &Path, mut stored: Stored, notes: &mut Vec<String>) -> Res<Old
         Found::Good(off, r) => {
             let at = match r.kind {
                 PATCH => {
-                    if seen.get(&r.coll).is_some_and(|i| i.off(r.rid).is_some()) {
+                    if !r.patch().is_empty() && seen.get(&r.coll).is_some_and(|i| i.off(r.rid).is_some()) {
                         patches.insert((r.coll, r.rid), off);
                     }
                     return;

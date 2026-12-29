@@ -79,6 +79,13 @@ impl Log {
     pub fn replicated(&self) -> bool {
         self.repl.load(Relaxed)
     }
+    /// May records tell only what is new in a document? Members of older versions would not understand them.
+    pub fn small(&self) -> bool {
+        self.small.load(Relaxed)
+    }
+    pub fn allow_small(&self, yes: bool) {
+        self.small.store(yes, Relaxed);
+    }
     /// Lets this member write in a term, or ends that. Once this returns, no write of the old kind is under way.
     pub fn allow(&self, term: Option<u32>) {
         self.tail.lock().unwrap().writing = term;

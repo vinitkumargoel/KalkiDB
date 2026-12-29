@@ -24,11 +24,11 @@ use crate::storage::ids::Ids;
 use crate::storage::btree::Tree;
 use crate::storage::lazy::{self, Pages, Piece, long, num};
 use crate::storage::store::{Fast, id_def_of};
-use crate::base::sys::{self, FileExt};
+use crate::base::sys;
 
 pub(super) const TABLES: &[u8; 8] = b"KALKIDX2";
 const START: &[u8; 8] = b"KALKIST1";
-const HEAD: usize = 36;
+const HEAD: usize = 40;
 
 fn head(magic: &[u8; 8], p: &Piece) -> Vec<u8> {
     let mut o = magic.to_vec();
@@ -40,12 +40,12 @@ fn head(magic: &[u8; 8], p: &Piece) -> Vec<u8> {
 /// Opens a file of this kind, and reads what its beginning points to.
 fn open(path: &Path, magic: &[u8; 8]) -> Option<(Arc<Pages>, Vec<u8>)> {
     let file = File::options().read(true).write(true).open(path).ok()?;
+    let f = Pages::new(file, path);
     let mut h = [0; HEAD];
-    file.read_exact_at(&mut h, 0).ok()?;
-    if h[..8] != *magic || hash_bytes(3, &h[..28]) != rd64(&h[28..]) {
+    f.head(&mut h, 0).ok()?;
+    if h[..8] != *magic || hash_bytes(3, &h[..32]) != rd64(&h[32..]) {
         return None;
     }
-    let f = Pages::new(file, path);
     let b = f.read(&Piece::get(&h[8..])).ok()?;
     Some((f, b))
 }
@@ -385,7 +385,7 @@ pub fn fast(dir: &Path) -> Option<Fast> {
     }
     for _ in 0..n {
         let (id, uuid) = (num(&mut b)?, b.split_off(..16)?.try_into().ok()?);
-        let at = Piece::get(b.split_off(..20)?);
+        let at = Piece::get(b.split_off(..lazy::PIECE)?);
         let part = if at == Piece::default() {
             Some(part(&mut b)?.to_vec())
         } else if sign(dir, id).ok()? == [long(&mut b)?, long(&mut b)?] {

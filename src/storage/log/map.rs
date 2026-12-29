@@ -1,5 +1,5 @@
 //! The memory map that all segments are read through.
-use crate::base::sys;
+use crate::base::{fail, sys};
 use crate::base::sys::{FileExt, names, private};
 use std::io;
 use std::fs::File;
@@ -135,10 +135,29 @@ impl Log {
     pub(super) fn advise(&self, slot: usize, how: sys::Read) {
         sys::advise(self.addr(slot as u64 * SEG), SEG as usize, how);
     }
-    /// Lays window memory over from..to of a slot that nobody reads yet.
+    /// Gives back memory and disk space that writing has not needed for a while. Called once a second.
+    pub fn tidy(&self) {
+        self.window.tidy();
+        let now = self.written();
+        if self.calm.swap(now, Relaxed) != now || self.stands() || !self.all_pushed() || fail::over() {
+            return;
+        }
+        let Ok(mut t) = self.tail.try_lock() else { return };
+        let want = Self::enough(t.pos, 0);
+        if t.rushed && self.written() == now && want < t.alloc {
+            t.rushed = false;
+            // no harm if it fails: the next start does it
+            if self.while_held(|| t.file.set_len(want)).is_ok() {
+                t.alloc = want;
+                t.filled = t.filled.min(want);
+                self.room.store(now + want - t.pos, Relaxed);
+            }
+        }
+    }
+    /// Lays window memory over from..to of a slot that nobody reads yet. There may be anything in it.
     pub(super) fn lay(&self, slot: usize, from: u64, to: u64) -> io::Result<()> {
         // SAFETY: a part of our own reservation.
-        unsafe { sys::lay_memory(self.addr(slot as u64 * SEG + from), (to - from) as usize) }
+        unsafe { self.window.lay(self.addr(slot as u64 * SEG + from), (to - from) as usize) }
     }
     /// Shows from..to of a file, which is that long, where the slot shows nothing yet, for writing.
     pub(super) fn map_to_write(&self, slot: usize, file: &File, from: u64, to: u64) -> io::Result<()> {
@@ -203,7 +222,9 @@ impl Log {
         self.packs.take_off(slot);
         self.patches.drop_slot(slot);
         // SAFETY: a part of our own reservation that nobody reads any more.
-        unsafe { sys::clear(self.addr(slot as u64 * SEG), SEG as usize) }
+        unsafe { sys::clear(self.addr(slot as u64 * SEG), SEG as usize)? };
+        self.window.covered(self.addr(slot as u64 * SEG), SEG as usize);
+        Ok(())
     }
 }
 impl Log {

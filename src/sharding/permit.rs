@@ -6,13 +6,9 @@ use crate::base::err::*;
 use crate::storage::people::{Role, User};
 use crate::pipeline::stage::{self, At};
 use crate::commands::{admin, explain, upkeep, users};
-use super::router;
 use std::hash::Hasher;
-use std::sync::atomic::{AtomicI64, Ordering::*};
+use std::sync::atomic::Ordering::*;
 use std::time::Duration;
-
-/// Which version of the users and roles this router has. A process is one router at most.
-static HAVE: AtomicI64 = AtomicI64::new(0);
 
 /// For a router: the users and roles, unless it has them.
 pub fn users_of(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
@@ -33,17 +29,17 @@ pub fn users_of(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 /// Brings the router's users and roles up to date.
 pub fn learn(srv: &Server) -> Res<()> {
     let ask = doc(|o| {
-        o.i64("_users", HAVE.load(Acquire));
-        router::put_common(o, "admin");
+        o.i64("_users", srv.cluster().rights.load(Acquire));
+        srv.cluster().put_common(o, "admin");
     });
-    let d = srv.mesh.as_ref().unwrap().config()?.ask(&ask, Duration::from_secs(5))?;
+    let d = srv.cluster().config()?.ask(&ask, Duration::from_secs(5))?;
     let (Some(u), Some(r)) = (get(&d, b"users"), get(&d, b"roles")) else { return Ok(()) };
     let odd = || Err { code: UNKNOWN_ERROR, msg: "the config servers have users or roles that this router does not understand".into(), extra: vec![] };
     let users: Vec<User> = u.items().map(|d| User::parse(d.v)).collect::<Option<_>>().ok_or_else(odd)?;
     let roles: Vec<Role> = r.items().map(|d| Role::parse(d.v)).collect::<Option<_>>().ok_or_else(odd)?;
     srv.settled.store(!users.is_empty(), Release);
     srv.db.set_people(users, roles);
-    HAVE.store(opt_int(&d, "ver", 0), Release);
+    srv.cluster().rights.store(opt_int(&d, "ver", 0), Release);
     Ok(())
 }
 /// Says to the config servers who asks for a command.
@@ -74,7 +70,7 @@ pub fn check(cx: &mut Cx) -> Res<()> {
             // when they cannot be reached, those known have to do
             let _ = learn(cx.srv);
         }
-        "hello" | "isMaster" | "ismaster" if get(b, b"speculativeAuthenticate").is_some() => {
+        "hello" | "isMaster" if get(b, b"speculativeAuthenticate").is_some() => {
             cx.run.heavy()?;
             let _ = learn(cx.srv);
         }
@@ -101,7 +97,7 @@ pub fn check(cx: &mut Cx) -> Res<()> {
         "collMod" => users::may_show(cx, cx.arg.as_str().unwrap_or(""))?,
         "cloneCollectionAsCapped" => upkeep::may_clone(cx)?,
         "update" => cmd::may_upsert(cx)?,
-        "findAndModify" | "findandmodify" => cmd::may_modify(cx)?,
+        "findAndModify" => cmd::may_modify(cx)?,
         _ => {}
     }
     Ok(())

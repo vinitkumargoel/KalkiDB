@@ -1,6 +1,6 @@
 //! A record: how it lies in a segment, and the checksum that covers it.
 use crate::types::bson::{hash_bytes, rd32, rd64};
-use super::{Log, OP, PART, RHDR, SEG, STAMP, SegInfo};
+use super::{Log, OP, PART, PATCH, RHDR, SEG, STAMP, SegInfo, splice};
 use std::sync::atomic::Ordering::*;
 
 pub struct Rec<'a> {
@@ -22,6 +22,14 @@ impl<'a> Rec<'a> {
     /// The optional parts of the trailer, in the order of their flags.
     pub fn extras(&self) -> &'a [u8] {
         &self.tail[..self.tail.len().saturating_sub(STAMP)]
+    }
+    /// The document, or {_id: ...} if the record tells only what is new in it.
+    pub fn doc(&self) -> &'a [u8] {
+        if self.kind == PATCH && !self.tail.is_empty() { splice::id_of(self.data) } else { self.data }
+    }
+    /// The patch in a record of that kind. One that is replicated tells more than that. Empty: whoever wrote it down had the change already.
+    pub fn patch(&self) -> &'a [u8] {
+        if self.tail.is_empty() { self.data } else { &self.data[splice::without_patch(self.data).len()..] }
     }
 }
 /// When and by whom a record was written, and what else its trailer holds (see oplog.rs).

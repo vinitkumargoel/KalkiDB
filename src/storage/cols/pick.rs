@@ -249,6 +249,8 @@ pub fn values(p: &Pick, part: std::ops::Range<usize>, path: &str, f: &mut dyn Fn
     let Some(c) = p.s.ready(path).map(|i| &p.s.cols[i]).filter(|c| c.tells()) else { return Ok(None) };
     let mut met = std::collections::HashSet::new();
     let mut seen = if let Body::Dict(d) = &c.body { vec![false; d.vals.len()] } else { vec![] };
+    // most fields that this is asked of have few values, which are all met long before the last row
+    let mut unmet = if seen.is_empty() { usize::MAX } else { seen.len() };
     let mut go = true;
     let docs = p.matches(part.start, part.end, &mut |w, mut bits| {
         while bits != 0 && go {
@@ -260,7 +262,8 @@ pub fn values(p: &Pick, part: std::ops::Range<usize>, path: &str, f: &mut dyn Fn
                 Body::Hash(_) => false,
             };
             if new {
-                go = f(&c.value(i).el())?;
+                unmet -= 1;
+                go = f(&c.value(i).el())? && unmet > 0;
             }
         }
         Ok(())

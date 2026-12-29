@@ -6,7 +6,7 @@ use crate::base::lock::{Mutex, Writing};
 use crate::base::work;
 use crate::storage::ids::Ids;
 use crate::storage::index::{Def, Index, Keys};
-use crate::storage::log::Log;
+use crate::storage::log::{Log, PUT};
 use crate::storage::mvcc::Extra;
 use crate::storage::spec::Kind;
 use crate::types::bson::*;
@@ -33,6 +33,8 @@ pub struct Parts {
     pub ids: Ids,
     /// Records with small changes since they were last written whole, and where the log has these. See log/patch.rs.
     pub(in crate::storage) patched: HashMap<u32, u64>,
+    /// Those of them that have changed their size, or that may not change in the log: the documents as they are now.
+    pub(super) grown: HashMap<u32, Vec<u8>>,
     pub idx: Vec<Index>,
     /// Size of all documents.
     pub bytes: u64,
@@ -98,6 +100,10 @@ impl Data {
     pub(super) fn trees(&mut self, rid: u32) -> impl Iterator<Item = &mut Index> {
         self.0.idx.iter_mut().chain(self.0.by_id.iter_mut().map(|b| &mut **b)).filter(move |i| rid < i.upto)
     }
+    /// All that may still lie in files.
+    pub(super) fn tables(&self) -> impl Iterator<Item = &dyn crate::storage::lazy::Fetch> {
+        self.ids.tables().into_iter().chain(self.idx.iter().chain(self.by_id.as_deref()).map(|i| i.tree.table()))
+    }
     /// The index of this name, _id_ too, whether it is finished or not.
     pub fn index(&self, name: &str) -> Option<&Index> {
         self.idx.iter().chain(self.by_id.as_deref()).find(|i| i.def.name == name)
@@ -124,22 +130,49 @@ impl Data {
         }
         full
     }
-    /// After a start: brings the documents up to their latest small changes. False: one belongs to another document.
-    pub(super) fn patch_again(&self, log: &Log) -> io::Result<bool> {
-        for (rid, p) in &self.patched {
-            let Some(off) = self.ids.off(*rid) else { return Ok(false) };
-            if !log.patch_again(off, *p)? {
-                return Ok(false);
+    /// After a start: brings the documents up to their latest small changes. Returns how much longer that makes them. None: one belongs
+    /// to another document, or there is too little memory. `whole`: then they are written whole instead, for the collection with this number.
+    pub(super) fn patch_again(&mut self, log: &Log, whole: Option<u32>) -> io::Result<Option<i64>> {
+        let mut more = 0;
+        for (rid, p) in self.patched.iter().map(|x| (*x.0, *x.1)).collect::<Vec<_>>() {
+            let Some(off) = self.ids.off(rid) else { return Ok(None) };
+            let Some(new) = log.patch_again(off, p)? else { return Ok(None) };
+            let Some(doc) = new else { continue };
+            more += doc.len() as i64 - log.rec(off).data.len() as i64;
+            // there may be less memory than on the machine that wrote it
+            if !log.has_room(doc.len()) {
+                let Some(id) = whole else { return Ok(None) };
+                if let Ok(to) = log.keep(PUT, id, rid, &doc) {
+                    self.0.ids.moved(rid, to);
+                    self.0.patched.remove(&rid);
+                    log.dead(off);
+                    log.dead(p);
+                    continue;
+                }
             }
+            log.holds_more(doc.capacity() as i64);
+            self.0.grown.insert(rid, doc);
         }
-        Ok(true)
+        Ok(Some(more))
     }
     /// Where the newest version of a record was written. Another version is at another place.
     pub fn version(&self, rid: u32) -> Option<u64> {
         if self.patched.is_empty() { self.ids.off(rid) } else { self.patched.get(&rid).copied().or_else(|| self.ids.off(rid)) }
     }
     pub fn doc<'a>(&self, log: &'a Log, rid: u32) -> Option<&'a [u8]> {
-        self.ids.off(rid).map(|o| log.rec(o).data)
+        self.ids.off(rid).map(|o| self.at(log, rid, o))
+    }
+    /// The same for whoever knows already where it was written.
+    #[inline]
+    pub fn at<'a>(&self, log: &'a Log, rid: u32, off: u64) -> &'a [u8] {
+        if self.grown.is_empty() {
+            return log.rec(off).data;
+        }
+        match self.grown.get(&rid) {
+            // SAFETY: as in Log::rec(), whoever reads a document holds the lock of its collection, and is done with it when it changes it.
+            Some(d) => unsafe { std::slice::from_raw_parts(d.as_ptr(), d.len()) },
+            None => log.rec(off).data,
+        }
     }
     /// The usual size of a document here.
     pub fn usual(&self) -> usize {

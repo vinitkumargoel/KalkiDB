@@ -20,6 +20,24 @@ mod windows;
 pub use windows::*;
 /// How much a thread of the pool, or one that works beside it, gives way to the others, see patient(), as nice(1) counts it.
 pub const NICE: i32 = 5;
+/// Can a page of a file that is shown become our own copy, and go back to showing the file?
+#[cfg(target_os = "linux")]
+pub const OWN_PAGES: bool = true;
+#[cfg(not(target_os = "linux"))]
+mod pages {
+    //! macOS doesn't give such pages back, and its pages are of another size. Windows does neither.
+    use std::{fs::File, io};
+    pub const OWN_PAGES: bool = false;
+    pub unsafe fn map_own(_: *mut u8, _: usize, _: &File, _: u64) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    pub unsafe fn map_own_with(_: *mut u8, _: usize, _: &File, _: u64, _: impl FnOnce(*mut u8)) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    pub unsafe fn disown(_: *mut u8, _: usize) {}
+}
+#[cfg(not(target_os = "linux"))]
+pub use pages::*;
 /// The terminal of `kalkidb shell`
 #[cfg(not(feature = "embed"))]
 pub mod terminal;

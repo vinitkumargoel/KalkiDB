@@ -20,13 +20,13 @@ use std::io::Read;
 use std::sync::{Arc, Condvar, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
 use std::time::{Duration, Instant};
-use super::pack::Last;
 use super::{OP, RHDR, SEG, SHDR, STAMP};
 use super::record::{Fold, checksum, fold, fold_1, sum_extras, sum_stamp};
 use super::recover::intact;
 use crate::base::own::{Own, own};
 use crate::storage::shred;
 use crate::storage::squeeze::{self, Dict};
+use super::pack::Last;
 #[cfg(unix)]
 use super::signal;
 use std::cell::RefCell;
@@ -51,12 +51,12 @@ pub(super) const START: u64 = SHDR + BLOCKS as u64 * 12 + 16;
 const ROOMS: usize = 32;
 
 // What a block is. Of segments that are not packed all are READY.
-pub(super) const READY: u8 = 0;
+const READY: u8 = 0;
 /// The same, but nobody has asked for it since the hand last came by.
-pub(super) const IDLE: u8 = 1;
+const IDLE: u8 = 1;
 pub(super) const AWAY: u8 = 2;
 /// Someone is bringing it or taking it away.
-pub(super) const BUSY: u8 = 3;
+const BUSY: u8 = 3;
 
 /// So many microseconds for a block are long: only a disk with an arm needs them, or one far away. (The tests take every disk for one.)
 const SLOW: u64 = if cfg!(feature = "tiny-segments") { 1 } else { 1000 };

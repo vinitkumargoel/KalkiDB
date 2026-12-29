@@ -285,7 +285,7 @@ impl Log {
         (SHDR..len).step_by(8).filter(|&p| self.likely(slot, p, len)).find_map(|p| if fits(fold, p) { Some(2) } else { fits(fold_1, p).then_some(1) }).unwrap_or(2)
     }
     /// Does a record seem to begin here? Cheap, and seldom wrong: a document says its own length, and it has to be the record's.
-    fn likely(&self, slot: usize, pos: u64, len: u64) -> bool {
+    pub(super) fn likely(&self, slot: usize, pos: u64, len: u64) -> bool {
         if pos + RHDR as u64 > len {
             return false;
         }

@@ -425,20 +425,6 @@ pub fn user_of(who: &[(String, String)]) -> Vec<u8> {
     who.first().map_or_else(|| crate::base::hash::sha256(b"").to_vec(), |u| user(&u.0, &u.1))
 }
 
-/// Commands that may be retried, and those that may run in a transaction.
-pub fn retryable(name: &str) -> bool {
-    matches!(name, "insert" | "update" | "delete" | "findAndModify" | "findandmodify" | "bulkWrite")
-}
-/// Commands that have nothing to do with sessions.
-pub const NO_SESSION: [&str; 6] = ["connectionStatus", "echo", "hello", "isMaster", "listCommands", "ping"];
-/// Is this a statement of a transaction, with a command that none can hold?
-pub fn barred(name: &str, body: &[u8]) -> bool {
-    get(body, b"autocommit").is_some_and(|a| a.t == BOOL && !a.truthy()) && get(body, b"txnNumber").is_some_and(|n| n.t == I64) && !in_txn(name)
-}
-pub fn in_txn(name: &str) -> bool {
-    retryable(name) || matches!(name, "find" | "aggregate" | "distinct" | "getMore" | "killCursors" | "create" | "createIndexes" | "commitTransaction" | "abortTransaction")
-}
-
 /// Opens a snapshot for reading: what has been promised for a time up to it is decided first.
 pub fn snapshot(db: &Db, at: Option<u64>) -> Res<Snap> {
     db.sessions.promises.known(at)?;

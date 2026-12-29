@@ -50,21 +50,24 @@ mod record;
 mod recover;
 mod salvage;
 mod shrink;
+pub mod splice;
 #[cfg(unix)]
 mod signal;
 mod strips;
 #[cfg(test)]
 mod tests;
+mod window;
 pub use append::Hashed;
 pub use history::{Point, Points, Snap};
 pub use known::sign;
 pub use map::{place_of, prefetch};
 pub use memory::{Asked, ago, ask, fetch, in_memory, millis, miss, missed, paced};
 pub use packed::{alone, held, let_go};
-pub use patch::{Edit, LEAST};
+pub use patch::{LEAST, Patched, Tells, over_any};
 pub use record::{Place, Rec, Stamp, rec_size};
 pub use recover::{readable, settle};
 pub use salvage::{Bad, Found, Salvage};
+pub use splice::Edit;
 pub use strips::{Strip, Vals};
 use append::Tail;
 use crate::base::sys;
@@ -72,7 +75,7 @@ use crate::base::lock::Mutex;
 use flush::Asks;
 use map::{MAPPED, MAPPED_SLOTS, reserve};
 use packed::{PACKED, Packs, SHARED};
-use patch::{PATCHED, Patches};
+use patch::{PATCHED, Patches, RESIZED};
 use record::NEVER;
 use std::io;
 use std::collections::{BTreeMap, HashMap};
@@ -80,7 +83,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Small in crash tests, so that segments fill, get cleaned and are reused quickly.
 pub const SEG: u64 = if cfg!(feature = "tiny-segments") { 1 << 20 } else { 64 << 20 };
@@ -106,9 +109,11 @@ const FORMAT: u8 = 2;
 /// The features this program knows, one bit each: what only some segments have, and who doesn't know it can't read them. A segment
 /// has a feature's bit from its beginning, and only if it may use it: once the last of them is cleaned away, older programs can read
 /// the data again.
-const FEATURES: u32 = PACKED | SHARED | PATCHED;
+const FEATURES: u32 = PACKED | PATCHED | SHARED | RESIZED;
 /// The window grows and shrinks by this much.
 const CHUNK: u64 = if SEG / 128 > sys::PAGE as u64 { SEG / 128 } else { sys::PAGE as u64 };
+/// So much in a second or less, and a segment gets all of its room.
+const RUSH: u64 = 2 << 20;
 /// Disk space new documents do not get, so that deleting and cleaning up still work on a full disk.
 const SPARE: u64 = 2 * SEG;
 /// A network thread waits so long at most for another one that hands writes to the files.
@@ -185,6 +190,8 @@ pub struct Log {
     /// Those segments whose files are compressed.
     packs: Arc<Packs>,
     patches: Arc<Patches>,
+    /// The memory in front of the newest segment's file.
+    window: window::Window,
     tail: Apart<Mutex<Tail>>,
     pub segs: Box<[SegInfo]>,
     /// The sequence number of the newest segment, times SLOTS, and its slot.
@@ -234,6 +241,8 @@ pub struct Log {
     pushing: AtomicU64,
     /// The same for getting room in them, with the lock on the end of the log held.
     holding: AtomicU64,
+    /// How much had been written at the last tidy().
+    calm: AtomicU64,
     /// When `written` gets here, the files need more room.
     room: AtomicU64,
     /// How long the last one took, in microseconds.
@@ -244,6 +253,8 @@ pub struct Log {
     second: AtomicU32,
     /// Records get trailers: this server belongs to a replica set, or is about to.
     repl: AtomicBool,
+    /// All other members know records that tell only what is new in a document.
+    small: AtomicBool,
     /// The newest optime given out, and the newest one that is on disk.
     pub ts: AtomicU64,
     pub safe_ts: AtomicU64,
@@ -302,7 +313,8 @@ impl Log {
             slots,
             packs: Packs::new(base as usize, slots, patches.clone()),
             patches,
-            tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(sys::no_file()?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], filled: 0, sealed: vec![], dir_dirty: false, last: NEVER, since: 0, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0, old: false, patched: false, patching: false })),
+            window: Default::default(),
+            tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, extended: (Instant::now(), 0), rushed: false, file: Arc::new(sys::no_file()?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], filled: 0, sealed: vec![], dir_dirty: false, last: NEVER, since: 0, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0, old: false, patched: false, patching: false })),
             segs,
             newest: AtomicU64::new(0),
             written: Apart(AtomicU64::new(0)),
@@ -328,10 +340,12 @@ impl Log {
             pushing: AtomicU64::new(0),
             holding: AtomicU64::new(0),
             room: AtomicU64::new(0),
+            calm: AtomicU64::new(0),
             took: AtomicU64::new(0),
             cold: AtomicU32::new(0),
             second: AtomicU32::new(1),
             repl: AtomicBool::new(false),
+            small: AtomicBool::new(false),
             ts: AtomicU64::new(0),
             safe_ts: AtomicU64::new(0),
             snaps: Mutex::default(),

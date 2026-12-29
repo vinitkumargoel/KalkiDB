@@ -1,7 +1,7 @@
 //! Who comes upon a block that is away gets a signal, and waits in its handler.
+use super::SEG;
 use super::packed::{AWAY, BLOCK, BLOCKS, Packs};
 use crate::base::sys;
-use super::SEG;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::*};
 use std::os::fd::OwnedFd;

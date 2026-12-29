@@ -17,7 +17,7 @@ use super::{CHUNK, FEATURES, FORMAT, Log, MAGIC, MAGIC_1, MARK, SEG, SHDR, SLOTS
 use super::history::{Point, Points};
 use super::list::{read_list, slot_of};
 use super::memory::{COLD, PIECE};
-use super::patch::PATCHED;
+use super::patch::RESIZED;
 use super::record::{NEVER, Rec, Stamp, chained, sum_before};
 use std::sync::atomic::Ordering::*;
 
@@ -374,7 +374,8 @@ impl Recovery {
         }
         eprintln!("recovery: dropping a write cut short at segment {slot:05} byte {pos}");
         // Whole records behind it mean more than a torn last write: keep the bytes for someone to look at.
-        if (pos + 8..len).step_by(8).any(|p| log.valid(slot, p, len).is_some()) {
+        // Half a document can be anything. Without the first look much of it would pass for the head of a record of many MB.
+        if (pos + 8..len).step_by(8).any(|p| log.likely(slot, p, len) && log.valid(slot, p, len).is_some()) {
             let to = log.dir.join(format!("dropped-{slot:05}-{pos}"));
             private(&to)?.write_all(log.bytes(slot, pos, len))?;
             eprintln!("recovery: intact records followed it; they were not on disk when the server stopped, or the file was damaged later. Saved as {}", to.display());
@@ -540,7 +541,7 @@ impl Log {
             }
             // the window starts at the chunk the next record goes to, with what the file has of it
             let from = pos / CHUNK * CHUNK;
-            let patched = rd32(self.bytes(slot, 26, 30)) & PATCHED != 0;
+            let patched = rd32(self.bytes(slot, 26, 30)) & RESIZED != 0;
             let have = self.bytes(slot, from, pos).to_vec();
             if from < SEG {
                 self.lay(slot, from, SEG.min(from + CHUNK))?; // else it is full, and there is nothing to lay

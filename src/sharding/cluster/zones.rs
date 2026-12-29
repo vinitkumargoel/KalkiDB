@@ -1,5 +1,13 @@
 //! Zones, and the check that the config servers and the shards agree.
-use super::*;
+use crate::base::err::*;
+use crate::commands::cmd::Cx;
+use crate::sharding::route::{Key, Route};
+use crate::sharding::mesh;
+use crate::types::bson::*;
+use crate::types::show::json;
+use super::chunks::fits;
+use super::collections::{check_ns, filled, indexes, listed, serves};
+use super::{Boss, Hold, SHORT, alter, set, unset, with_id};
 
 // ---- zones and the balancer ----
 
@@ -12,7 +20,7 @@ pub(super) fn remove_zone(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 pub(super) fn zone_of(cx: &mut Cx, how: &str) -> Res<()> {
     let (Some(id), Some(zone)) = (cx.arg.as_str(), opt_str(cx.body, "zone")) else { return err(IDL_FAILED_TO_PARSE, format!("BSON field '{}.zone' is missing but a required field", cx.name)) };
     let boss = Boss::new(cx.srv)?;
-    let _one = Hold::new("config.shards")?;
+    let _one = Hold::new(cx.srv, "config.shards")?;
     let d = boss.one("shards", id)?;
     let Some(d) = d else { return err(SHARD_NOT_FOUND, format!("shard {id} does not exist")) };
     if how == "$pull" {
@@ -36,7 +44,7 @@ pub(super) fn zone_range(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let zone = get(cx.body, b"zone");
     let Some(zone) = zone else { return err(NO_SUCH_KEY, "missing expected field \"zone\"") };
     let boss = Boss::new(cx.srv)?;
-    let _one = Hold::new(ns)?;
+    let _one = Hold::new(cx.srv, ns)?;
     let r = boss.route(ns)?;
     let (min, max) = (opt_doc(cx.body, "min"), opt_doc(cx.body, "max"));
     let (key, min, max) = match r.sharded() {
@@ -117,7 +125,7 @@ pub fn check(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if !within(ns) {
             continue;
         }
-        let _one = Hold::new(ns)?;
+        let _one = Hold::new(cx.srv, ns)?;
         let t = match boss.route(ns) {
             Ok(Route { table: Some(t), .. }) => t,
             Ok(_) => continue, // dropped meanwhile
@@ -173,7 +181,7 @@ pub fn check(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 if !within(&ns) || opt_str(d, "type") == Some("view") || ns.contains(".system.") || ns.contains(".tmp.agg_out.") {
                     continue;
                 }
-                let _one = Hold::new(&ns)?;
+                let _one = Hold::new(cx.srv, &ns)?;
                 if boss.route(&ns)?.table.is_none() && listed(&boss, s, &ns)?.is_some() {
                     say("MisplacedCollection", "an unsharded collection is at a shard that is not the database's primary".into(), &ns, s);
                 }

@@ -158,15 +158,15 @@ fn put_events(v: &mut Values) {
 }
 fn put_connections(srv: &Server, v: &mut Values) {
     let n = |what: usize| count(srv, what) as i64;
-    let conns = srv.conns.load(Relaxed);
-    let active = srv.ops.lock().unwrap().len() as i64;
+    let conns = srv.clients.now();
+    let active = srv.ops.count() as i64;
     let mut saved = [0; 2];
     v.put("network/compression", document(|o| saved = compress::stats(o)));
     for (k, n) in [
         ("connections/current", conns),
-        ("connections/available", srv.max_conns - conns),
-        ("connections/totalCreated", srv.conns_made.load(Relaxed)),
-        ("connections/rejected", srv.refused.load(Relaxed)),
+        ("connections/available", srv.clients.most - conns),
+        ("connections/totalCreated", srv.clients.came()),
+        ("connections/rejected", srv.clients.refused()),
         ("connections/active", active),
         ("connections/threaded", conns),
         ("globalLock/totalTime", srv.db.started.elapsed().as_micros() as i64),
@@ -176,7 +176,7 @@ fn put_connections(srv: &Server, v: &mut Values) {
         ("network/physicalBytesIn", n(BYTES_IN) - saved[0]),
         ("network/physicalBytesOut", n(BYTES_OUT) - saved[1]),
         ("network/numRequests", n(REQUESTS)),
-        ("network/serviceExecutors/passthrough/threadsRunning", srv.stats.lock().unwrap().len() as i64),
+        ("network/serviceExecutors/passthrough/threadsRunning", srv.counters.threads() as i64),
         ("network/serviceExecutors/passthrough/clientsInTotal", conns),
         ("network/serviceExecutors/passthrough/clientsRunning", active),
         ("network/serviceExecutors/passthrough/clientsWaitingForData", conns - active),
@@ -225,7 +225,7 @@ fn put_operations(srv: &Server, v: &mut Values) {
 }
 /// Every command with its runs and the failed ones.
 fn put_commands(srv: &Server, o: &mut Vec<u8>) {
-    for (i, name) in server::names().iter().enumerate().filter(|(_, n)| crate::commands::cmd::spec(n).is_some()) {
+    for (i, name) in server::names().iter().enumerate().filter(|(_, n)| crate::commands::table::find(n).is_some()) {
         let c = o.begin_el(DOC, name.as_bytes());
         let updates = CHANGERS.iter().position(|c| c == name).map(|k| [0, 1].map(|j| events::seen_kind(Event::Updates, 2 * k + j) as i64));
         if let Some([_, filters]) = updates {
@@ -249,6 +249,7 @@ fn put_storage(srv: &Server, v: &mut Values) {
         ("kalkidb/liveBytes", live),
         ("kalkidb/segmentsCleaned", srv.db.cleaned()),
         ("kalkidb/changedPages", log.patched_pages()),
+        ("kalkidb/resizedBytes", log.grown_bytes()),
         ("kalkidb/segmentsCompressed", log.shrunk.load(Relaxed)),
         ("kalkidb/bytesBeforeCompression", before),
         ("kalkidb/bytesCompressed", now),

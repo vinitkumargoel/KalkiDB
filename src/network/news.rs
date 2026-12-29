@@ -67,13 +67,13 @@ impl Drop for Watch {
 pub struct Waits(Arc<Server>);
 impl Waits {
     pub fn new(srv: &Arc<Server>) -> Waits {
-        srv.asleep.fetch_add(1, SeqCst);
+        srv.bell.asleep.fetch_add(1, SeqCst);
         Waits(srv.clone())
     }
 }
 impl Drop for Waits {
     fn drop(&mut self) {
-        self.0.asleep.fetch_sub(1, SeqCst);
+        self.0.bell.asleep.fetch_sub(1, SeqCst);
     }
 }
 

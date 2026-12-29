@@ -1,17 +1,17 @@
 //! $group over columns (see `cols`): which group each record belongs to and what its accumulators take in, without a look at the
 //! documents. What an expression makes of numbered values is worked out once for each combination of them. Everything is taken in
 //! in the order of the documents, so the result is, to the last digit and in the same order, what these give one by one.
-use crate::base::hash::Hash64;
-use crate::language::acc::{AccDef, Op, St};
-use crate::pipeline::agg::{Key, set_path};
-use crate::types::bson::*;
-use crate::storage::cols::{Field, Moments, Order, Store};
 use crate::base::err::*;
-use crate::language::expr::{Ctx, Ex};
-use crate::pipeline::groups::Groups;
-use crate::types::sum::{Few, Sum};
+use crate::base::hash::Hash64;
 use crate::base::work;
 use crate::base::work::Mem;
+use crate::language::acc::{AccDef, Op, St};
+use crate::language::expr::{Ctx, Ex};
+use crate::pipeline::agg::{Key, set_path};
+use crate::pipeline::groups::Groups;
+use crate::storage::cols::{Field, Moments, Order, Store};
+use crate::types::bson::*;
+use crate::types::sum::{Few, Sum};
 use std::collections::HashMap;
 use std::sync::Arc;
 

@@ -1,5 +1,6 @@
 //! `--compress`: packs the data files. A segment is written as always, and packed once it is full and on disk, into a file of its own
 //! that then takes the place of the old one. So a crash costs nothing, and backups keep the file they have. See packed.rs.
+use super::pack;
 use crate::base::{fail, sys};
 use crate::base::sys::{FileExt, private};
 use crate::types::bson::rd64;
@@ -7,7 +8,7 @@ use std::io;
 use std::collections::HashSet;
 use std::fs::File;
 use std::time::{Duration, Instant};
-use super::{Log, SEG, SLOTS, SegInfo, pack};
+use super::{Log, SEG, SLOTS, SegInfo};
 use super::recover::header;
 use std::sync::atomic::Ordering::*;
 use crate::base::report::say;

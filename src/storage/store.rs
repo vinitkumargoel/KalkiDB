@@ -99,6 +99,8 @@ pub struct Db {
     /// The optime the catalog's file has everything up to, and whether the log has newer changes that could not be written there.
     filed: AtomicU64,
     behind: AtomicBool,
+    /// Nothing is left that bring_in() would have to bring.
+    brought: AtomicBool,
     /// Segments with damaged records, which the cleaner leaves where they are.
     hurt: Mutex<Vec<Hurt>>,
     /// Members that are making their first copy from this one, by their ids: the segment that each will read on from, and when

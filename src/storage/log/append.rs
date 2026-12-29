@@ -6,9 +6,10 @@ use crate::types::bson::hash_bytes;
 use std::io;
 use std::fs::File;
 use std::sync::{Arc, MutexGuard};
-use super::{CHUNK, DEL, FORMAT, LOCAL, Log, MAGIC, MARK, NOTE, OP, PART, PATCH, PUT, Part, RHDR, SEG, SHDR, SLOTS, STAMP};
+use std::time::{Duration, Instant};
+use super::{CHUNK, DEL, FORMAT, LOCAL, Log, MAGIC, MARK, NOTE, OP, PART, PATCH, PUT, Part, RHDR, RUSH, SEG, SHDR, SLOTS, STAMP};
 use super::memory::millis;
-use super::patch::PATCHED;
+use super::patch::{PATCHED, RESIZED};
 use super::record::{Place, Rec, Stamp, chained, checksum_of, fold, rec_size, seed, sum_before, sum_extras, sum_stamp};
 use std::sync::atomic::Ordering::*;
 
@@ -17,6 +18,10 @@ pub(super) struct Tail {
     pub(super) seq: u64,
     pub(super) pos: u64,
     pub(super) alloc: u64,
+    /// When it last got more room, and how much had been written by then.
+    pub(super) extended: (Instant, u64),
+    /// It got all there is, because much came at once.
+    pub(super) rushed: bool,
     pub(super) file: Arc<File>,
     pub(super) free: Vec<u32>,
     pub(super) next_slot: usize,
@@ -54,7 +59,7 @@ pub(super) struct Tail {
 }
 impl Tail {
     /// The stamp for the next record, or the first of n that will follow each other.
-    fn next(&mut self, n: u32) -> Res<Stamp> {
+    pub(super) fn next(&mut self, n: u32) -> Res<Stamp> {
         let Some(term) = self.writing else { return err(crate::base::err::NOT_PRIMARY, "not primary") };
         let now = crate::base::clock::now_ms();
         let ts = ((now / 1000) as u64).wrapping_shl(32).max(self.last.ts.max(self.clock)) + 1;
@@ -85,7 +90,7 @@ impl New<'_> {
         let h = h.unwrap_or_else(|| hash_bytes(seed(self.head(), self.rid), self.data));
         checksum_of(fold, h, self.coll) ^ self.op.map_or(0, |(e, _)| sum_extras(fold, e))
     }
-    fn stamp(&mut self, s: Stamp) {
+    pub(super) fn stamp(&mut self, s: Stamp) {
         if let Some((_, own)) = &mut self.op {
             *own = Stamp { flags: own.flags, ..s };
         }
@@ -197,14 +202,19 @@ impl Log {
         }
         Ok(out)
     }
-    fn copy_to(&self, t: &mut Tail, r: &Rec, inside: bool) -> Res<Place> {
-        let Some(stamp) = r.stamp() else { return err(INTERNAL_ERROR, "a record from another member has no optime") };
+    /// May a record of another member with this stamp come next?
+    pub(super) fn follows(&self, t: &Tail, s: &Stamp, inside: bool) -> Res<()> {
         if t.writing.is_some() {
             return err(crate::base::err::NOT_PRIMARY, "this member writes its own records now");
         }
-        if stamp.ts < t.last.ts || stamp.ts == t.last.ts && !inside {
+        if s.ts < t.last.ts || s.ts == t.last.ts && !inside {
             return err(INTERNAL_ERROR, "a record from another member is older than what is here");
         }
+        Ok(())
+    }
+    fn copy_to(&self, t: &mut Tail, r: &Rec, inside: bool) -> Res<Place> {
+        let Some(stamp) = r.stamp() else { return err(INTERNAL_ERROR, "a record from another member has no optime") };
+        self.follows(t, &stamp, inside)?;
         let new = New { hashed: None, kind: r.kind | if r.part { PART } else { 0 }, coll: r.coll, rid: r.rid, data: r.data, op: Some((r.extras(), stamp)) };
         let sum = new.sum();
         t.group = inside;
@@ -244,6 +254,9 @@ impl Log {
         // SAFETY: [off, off+size) is in the window, past everything published, and we hold the tail lock.
         unsafe {
             let p = self.addr(off);
+            if n % 8 != 0 {
+                p.add(size as usize - 8).cast::<u64>().write_unaligned(0); // what is behind the data
+            }
             let mut at = p.add(RHDR);
             std::ptr::copy_nonoverlapping(new.data.as_ptr(), at, new.data.len());
             if let Some(s) = stamp {
@@ -288,9 +301,18 @@ impl Log {
         self.ts.store(s.ts, Release);
         Ok(Place { off, ts: s.ts, keep: self.oldest.load(Relaxed) < s.ts })
     }
+    /// How long the file of a segment gets for a record of `size` bytes at `pos`.
+    pub(super) fn enough(pos: u64, size: u64) -> u64 {
+        (pos + size.max(pos.clamp(256 << 10, 8 << 20))).next_multiple_of(sys::GRAIN).min(SEG)
+    }
     fn extend(&self, t: &mut Tail, size: u64) -> io::Result<()> {
-        let want = (t.pos + size.max(t.pos.clamp(256 << 10, 8 << 20))).next_multiple_of(sys::GRAIN);
-        let want = want.min(SEG);
+        let mut want = Self::enough(t.pos, size);
+        // While data is being flushed this can take long, and all who write wait. When much comes at once, it is done once a segment.
+        let (since, before) = std::mem::replace(&mut t.extended, (Instant::now(), self.written()));
+        if t.extended.1 - before >= RUSH && since.elapsed() < Duration::from_secs(1) && !sys::DIRECT && !self.tight_for(SEG) {
+            t.rushed = want < SEG;
+            want = SEG;
+        }
         self.while_held(|| sys::reserve_room(&t.file, t.alloc, want))?;
         if sys::DIRECT {
             self.map_to_write(t.slot, &t.file, t.alloc, want)?;
@@ -334,7 +356,7 @@ impl Log {
         h[16..24].copy_from_slice(&t.pos.to_le_bytes());
         h[24] = t.group as u8;
         h[25] = FORMAT;
-        h[26..30].copy_from_slice(&if t.patching { PATCHED } else { 0 }.to_le_bytes());
+        h[26..30].copy_from_slice(&if t.patching { PATCHED | RESIZED } else { 0 }.to_le_bytes());
         h[30] = self.has_list.load(Relaxed) as u8;
         h[48..56].copy_from_slice(&t.last.ts.to_le_bytes());
         h[56..60].copy_from_slice(&t.last.term.to_le_bytes());
@@ -380,6 +402,7 @@ impl Log {
         i.seq.store(t.seq + 1, Release);
         self.newest.store((t.seq + 1) * SLOTS as u64 + slot as u64, Release);
         (t.slot, t.seq, t.pos, t.alloc, t.file, t.dir_dirty) = (slot, t.seq + 1, SHDR, alloc, file, true);
+        t.rushed = false;
         (t.window, t.pushed, t.filled, t.old) = (window, SHDR, 0, false);
         t.patched = std::mem::take(&mut t.patching);
         self.measure();

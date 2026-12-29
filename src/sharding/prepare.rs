@@ -300,7 +300,7 @@ fn carry_out(srv: &Server, part: &SessionPart, at: Option<u64>, term: i64) -> Re
 pub fn reopen(srv: &Server) -> Res<()> {
     let db = &srv.db;
     // what this member once refused, another may have allowed since
-    srv.mesh.as_ref().unwrap().shard.verdicts.runs.lock().unwrap().retain(|_, r| matches!(r, Run::Going));
+    srv.cluster().shard.verdicts.runs.lock().unwrap().retain(|_, r| matches!(r, Run::Going));
     if db.coll(PROMISED)?.is_none() {
         return Ok(());
     }
@@ -364,7 +364,7 @@ fn again(srv: &Server, snap: Snap, ops: &[u8]) -> Res<Open> {
         }
     }
     c.changed().iter().for_each(|x| x.promise());
-    let shard = &srv.mesh.as_ref().unwrap().shard;
+    let shard = &srv.cluster().shard;
     let keeps = names.iter().flat_map(|n| [shard.hold(n), shard.hold(n.split('.').next().unwrap())]).map(|p| Box::new(p) as _).collect();
     Ok(Open { view: View { snap, txn: Some(Arc::new(c)), told: false }, started: Instant::now(), level: String::new(), api: String::new(), keeps })
 }
@@ -401,7 +401,7 @@ struct Charge<'a> {
 }
 impl Drop for Charge<'_> {
     fn drop(&mut self) {
-        let p = &self.srv.mesh.as_ref().unwrap().shard.verdicts;
+        let p = &self.srv.cluster().shard.verdicts;
         let mut r = p.runs.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(r.get(&self.part), Some(Run::Going)) {
             r.remove(&self.part);
@@ -478,7 +478,7 @@ fn common(srv: &Server, ts: u64, term: i64) -> Res<()> {
 }
 /// Sends a command to several shards at once, and again to those whose primary changed meanwhile.
 fn send(srv: &Server, shards: &[String], most: Duration, body: &[u8]) -> Vec<Res<Vec<u8>>> {
-    let m = srv.mesh.as_ref().unwrap();
+    let m = srv.cluster();
     let end = Instant::now() + most;
     let sent: Vec<_> = shards
         .iter()
@@ -502,7 +502,7 @@ fn send(srv: &Server, shards: &[String], most: Duration, body: &[u8]) -> Vec<Res
 fn vote(srv: &Server, run: &Charge, shards: &[String]) -> Res<u64> {
     let (db, part) = (&srv.db, &run.part);
     let term = srv.repl.as_ref().map_or(0, |r| r.term());
-    let me = srv.mesh.as_ref().unwrap().shard.name(srv)?;
+    let me = srv.cluster().shard.name(srv)?;
     let ask = |name: &str| {
         doc(|o| {
             put_part(o, name, part);
@@ -511,7 +511,7 @@ fn vote(srv: &Server, run: &Charge, shards: &[String]) -> Res<u64> {
             }
             o.i64("term", term);
             put_majority(o);
-            mesh::put_clock(o);
+            srv.cluster().clock().put(o);
             o.str("$db", "admin");
         })
     };
@@ -525,7 +525,7 @@ fn vote(srv: &Server, run: &Charge, shards: &[String]) -> Res<u64> {
     }
     if let Some(e) = no {
         // whoever asks from now on hears that it is not committed
-        srv.mesh.as_ref().unwrap().shard.verdicts.runs.lock().unwrap().insert(*part, Run::Refused(Instant::now()));
+        srv.cluster().shard.verdicts.runs.lock().unwrap().insert(*part, Run::Refused(Instant::now()));
         sure(srv)?;
         send(srv, shards, Duration::from_secs(5), &ask("_decide"));
         return if transactions::transient(e.code) { Err(e) } else { err(NO_SUCH_TRANSACTION, format!("Transaction was aborted :: caused by :: {}", e.msg)) };
@@ -553,7 +553,7 @@ fn tell(srv: &Server, part: &SessionPart, at: u64, shards: &[String]) -> bool {
         put_part(o, "_decide", part);
         o.raw(TS, b"at", &at.to_le_bytes());
         put_majority(o);
-        mesh::put_clock(o);
+        srv.cluster().clock().put(o);
         o.str("$db", "admin");
     });
     let all = send(srv, shards, Duration::from_secs(10), &b).iter().all(|r| r.is_ok());
@@ -598,7 +598,7 @@ pub fn tend(srv: &Server) -> Res<()> {
     if some(DECIDED)? {
         for d in state::rows(srv, DECIDED, vec![])? {
             let Some(part) = get(&d, b"txn").and_then(|e| e.v.get(5..)).and_then(|v| v.try_into().ok()) else { continue };
-            if srv.mesh.as_ref().unwrap().shard.verdicts.runs.lock().unwrap().contains_key(&part) {
+            if srv.cluster().shard.verdicts.runs.lock().unwrap().contains_key(&part) {
                 continue;
             }
             if let Some(run) = begin(srv, &part, false)?
@@ -622,7 +622,7 @@ pub fn tend(srv: &Server) -> Res<()> {
         drop(s);
         let b = doc(|o| {
             put_part(o, "_outcome", &part);
-            mesh::put_clock(o);
+            srv.cluster().clock().put(o);
             o.str("$db", "admin");
         });
         let r = send(srv, &[by], Duration::from_secs(5), &b).pop().unwrap_or_else(|| err(INTERNAL_ERROR, ""));

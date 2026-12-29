@@ -1,6 +1,7 @@
 //! applyOps: runs the entries of a replication log, which mongorestore uses to give collections back their UUIDs.
+use crate::commands::table::{self, Command, Need, OnSecondary, row, WRITES};
 use crate::types::bson::*;
-use crate::commands::cmd::{Cx, Need, Spec, fit, ready, spec as command};
+use crate::commands::cmd::{Cx, fit, ready};
 use crate::base::err::*;
 use crate::types::show::json;
 use crate::language::query::M;
@@ -9,9 +10,9 @@ use crate::storage::store::{Coll, NEXT_UUID, valid_db};
 use crate::language::update::Update;
 use std::sync::Arc;
 
-pub fn spec(name: &str) -> Option<Spec> {
-    (name == "applyOps").then_some(Spec(apply_ops, Need::Cluster("applyOps"), true))
-}
+pub const COMMANDS: &[Command] = &[
+    row("applyOps", apply_ops, Need::Cluster("applyOps")).pooled().with(WRITES).secondary(OnSecondary::Refuses),
+];
 
 const OPS: [&str; 6] = ["i", "u", "d", "c", "n", "xi"];
 /// Fields that an entry may have.
@@ -20,7 +21,7 @@ const FIELDS: &[&str] = &[
     "fromMigrate", "destinedRecipient", "donorOpTime", "donorApplyOpsIndex", "checkExistenceForDiffInsert", "isTimeseries",
 ];
 /// Commands that the log can hold, and those of them that this command runs.
-const COMMANDS: &[&str] = &[
+const LOGGED: &[&str] = &[
     "create", "drop", "dropDatabase", "dropIndexes", "collMod", "renameCollection", "applyOps", "createIndexes", "startIndexBuild", "commitIndexBuild", "abortIndexBuild", "commitTransaction", "abortTransaction",
     "createDatabaseMetadata", "dropDatabaseMetadata", "importCollection",
 ];
@@ -106,7 +107,7 @@ fn check(list: &El) -> Res<()> {
         if op == "c" {
             let o = get(e.v, b"o").and_then(|o| o.items().next());
             let name = o.map_or(String::new(), |c| String::from_utf8_lossy(c.key).into_owned());
-            if !COMMANDS.contains(&&name[..]) {
+            if !LOGGED.contains(&&name[..]) {
                 return bad(format!("Enumeration value '{name}' for field 'commandString' is not a valid value."));
             }
             if let Some(o) = o.filter(|_| name == "applyOps") {
@@ -255,7 +256,7 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
         return err(MOVED, "");
     }
     r?;
-    cx.run.changes += 1;
+    cx.run.writes.changes += 1;
     Ok(())
 }
 fn with_uuid(cx: &mut Cx, id: &[u8; 16]) -> Res<Option<Arc<Coll>>> {
@@ -403,13 +404,13 @@ fn structure(cx: &mut Cx, db: &str, doc: &[u8], ui: Option<[u8; 16]>) -> Res<()>
     let on = if name == "renameCollection" { "admin" } else { db };
     body.str("$db", on);
     body.end(d);
-    let Some(Spec(f, need, _)) = command(name) else { return Ok(()) };
+    let Some(command) = table::find(name) else { return Ok(()) };
     let arg = iter(&body).next().unwrap();
     let mut reply = vec![];
     let r = cx.within(on, name, arg, &body, |x| {
-        x.allowed(need)?;
+        x.allowed(command.need())?;
         NEXT_UUID.set(ui.filter(|_| name == "create"));
-        let r = f(x, &mut reply);
+        let r = (command.run)(x, &mut reply);
         NEXT_UUID.set(None);
         r
     });
@@ -460,3 +461,4 @@ mod tests {
         assert_eq!(new, old);
     }
 }
+ 

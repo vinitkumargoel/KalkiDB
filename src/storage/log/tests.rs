@@ -6,7 +6,7 @@ use crate::base::sys::{FileExt, names, private};
 use crate::types::bson::{hash_bytes, rd32};
 use std::fs::File;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use super::{CHUNK, FEATURES, FORMAT, Log, MAGIC_1, NOTE, OP, PUT, RHDR, SEG, SHDR, SPINS, STAMP, packed};
 use super::memory::{ask, in_memory};
 use super::record::{Fold, Place, checksum, fold, fold_1, rec_size, sum_extras, sum_stamp};
@@ -259,6 +259,62 @@ fn cut_entries_are_not_counted() {
     drop(log);
     std::fs::File::options().write(true).open(path).unwrap().set_len(used - 8).unwrap();
     assert_eq!(open(None).entries(), 3);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Much at once gets room for a whole segment, and what is left goes back when it is over.
+#[test]
+#[cfg(not(feature = "tiny-segments"))]
+fn a_rush_gives_its_room_back() {
+    if sys::DIRECT {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("kalkidb-rush-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let open = |n: &std::cell::Cell<usize>| Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| n.set(n.get() + 1), |_| {}).unwrap();
+    let mut data = vec![7; 100_001];
+    data[..4].copy_from_slice(&100_001u32.to_le_bytes());
+    let log = open(&Default::default());
+    let write = |n| (0..n).for_each(|_| _ = log.put(NOTE, 0, 0, &data).unwrap());
+    write(100);
+    log.push();
+    let size = || std::fs::metadata(log.path(log.active_slot())).unwrap().len();
+    assert_eq!(size(), SEG);
+    log.tidy();
+    assert_eq!(size(), SEG); // it may go on
+    log.tidy();
+    assert!((10_000_000..20_000_000).contains(&size()), "{}", size());
+    write(1000); // into the next segment
+    log.sync();
+    drop(log);
+    let n = std::cell::Cell::new(0);
+    drop(open(&n));
+    assert_eq!(n.get(), 1100);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// What a write that was cut short leaves behind may look like the heads of long records. No checksum is worked out for those.
+#[test]
+#[cfg(not(feature = "tiny-segments"))]
+fn half_a_document_is_passed_over_quickly() {
+    let dir = std::env::temp_dir().join(format!("kalkidb-torn-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let open = |n: &std::cell::Cell<usize>| Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| n.set(n.get() + 1), |_| {}).unwrap();
+    let log = open(&Default::default());
+    (0..3).for_each(|_| _ = log.put(NOTE, 0, 0, &[5, 0, 0, 0, 0]).unwrap());
+    log.sync();
+    let (slot, used) = (log.active_slot(), log.segs[log.active_slot()].used.load(Relaxed) as u64);
+    let path = log.path(slot);
+    drop(log);
+    let f = std::fs::File::options().write(true).open(path).unwrap();
+    f.set_len(SEG).unwrap();
+    let heads: Vec<u8> = (0..500_000).flat_map(|i| (PUT << 28 | 30_000_000 + i).to_le_bytes()).collect();
+    f.write_all_at(&heads, used).unwrap();
+    drop(f);
+    let (n, t) = (std::cell::Cell::new(0), Instant::now());
+    drop(open(&n));
+    assert_eq!(n.get(), 3);
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
