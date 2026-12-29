@@ -5,7 +5,7 @@ use crate::base::err::*;
 use crate::language::expr::Ex;
 use crate::storage::index::*;
 use crate::language::query::{Cmp, M, P, Path};
-use crate::regexes::regex::Regex;
+use crate::regexes::Regex;
 use crate::storage::geokeys::{Geo, is_place};
 use crate::engine::search::{self, Search};
 use crate::storage::spec::{Cover, Kind, Wild, wild_path};

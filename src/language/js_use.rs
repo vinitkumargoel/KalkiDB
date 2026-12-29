@@ -3,7 +3,7 @@ use crate::types::show;
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::language::expr::{self, Ctx, Ex};
-use crate::scripts::js::{Func, failed};
+use crate::scripts::function::{Func, failed};
 use crate::base::pack::{self, Unpack};
 use crate::base::work;
 

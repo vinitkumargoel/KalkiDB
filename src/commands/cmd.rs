@@ -33,7 +33,7 @@ use crate::commands::failpoint::{self, Failure, Halt};
 use crate::language::expr;
 use crate::commands::follow::{self, Stream, Tap};
 use crate::commands::guard;
-use crate::scripts::js;
+use crate::scripts::program;
 use crate::base::hash::{crc32c, hex};
 use crate::storage::log::PUT;
 use crate::replication::member::Owed;
@@ -578,7 +578,7 @@ pub fn write_error(e: &Err, o: &mut Vec<u8>) {
 
 /// Errors of scripts say which command ran them.
 fn in_script(e: Err, name: &str, ns: &str) -> Err {
-    if !crate::scripts::js::has_failed() || e.msg.contains("xecutor error during ") {
+    if !crate::scripts::function::has_failed() || e.msg.contains("xecutor error during ") {
         return e;
     }
     match name.to_ascii_lowercase().as_str() {
@@ -1735,7 +1735,7 @@ impl<'a> Cx<'a> {
         let d = all.begin();
         if let Some(c) = find_coll(db, &self.run, &format!("{}.system.js", self.db))? {
             let mut run = Run { view: self.run.view.clone(), ..Run::default() };
-            Cursor::open(db, c, Query::default(), &mut run)?.each(db, &mut run, &mut |_, x| js::stored(x, &mut all).map(|()| true))?;
+            Cursor::open(db, c, Query::default(), &mut run)?.each(db, &mut run, &mut |_, x| program::stored(x, &mut all).map(|()| true))?;
         }
         all.end(d);
         Ok(all)

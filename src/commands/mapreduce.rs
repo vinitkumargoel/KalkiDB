@@ -9,7 +9,7 @@ use crate::types::collation;
 use crate::commands::cmd::{Cx, collate};
 use crate::base::err::*;
 use crate::engine::exec::find_any;
-use crate::scripts::js::Func;
+use crate::scripts::function::Func;
 use crate::commands::rights::On;
 use crate::sharding::router;
 use crate::pipeline::stage::{self, At};

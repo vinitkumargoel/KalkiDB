@@ -26,9 +26,6 @@ types::convert_bin -> language::ops
 types::json_text -> language::convert
 types::sum -> language::expr
 
-## regexes
-regexes::regex -> language::string
-
 ## language
 language::acc -> engine::exec
 language::acc_parse -> pipeline::stage

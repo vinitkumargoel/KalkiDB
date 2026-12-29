@@ -1,16 +1,21 @@
 //! The bridge between the shell's scripts and the program: what src/terminal/shell/lib.js finds under names with two underscores.
 use super::{ask_password, edit, put_text, show};
-use crate::types::bson::*;
-use crate::terminal::client::{Client, Options};
-use crate::language::ejson;
 use crate::base::err::*;
-use crate::scripts::js::{self, BAD, to_bson};
-use crate::scripts::js_lib::{self, Class, Spec, f};
-use crate::scripts::js_parse::Parser;
-use crate::scripts::js_vm::{Val::*, *};
 use crate::base::work;
+use crate::language::ejson;
+use crate::scripts::library::{self, Class, Spec, array, f, global};
+use crate::scripts::parse::Parser;
+use crate::scripts::program;
+use crate::scripts::to_bson::{BAD, to_bson};
+use crate::scripts::vm::name::Key;
+use crate::scripts::vm::value::Val::{self, *};
+use crate::scripts::vm::value::{Args, CF, DATA, Kind, Src, W};
+use crate::scripts::vm::{Js, R, Stop, Vm};
+use crate::terminal::client::{Client, Options};
+use crate::types::bson::*;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::*;
 use std::sync::{Arc, OnceLock};
 
 const LIB: &str = include_str!("lib.js");
@@ -117,7 +122,7 @@ static NATIVES: &[Spec] = &[
         },
         v => Ok(v),
     }),
-    f("__settle", 0, |js, _, _| js::settle(js).map(|_| Undef)),
+    f("__settle", 0, |js, _, _| program::settle(js).map(|_| Undef)),
     f("__open", 2, |js, _, a| {
         let Obj(l) = a.at(js, 0) else { return Ok(Undef) };
         if let Kind::Array(v) = &js.o(l).kind {
@@ -136,7 +141,7 @@ static NATIVES: &[Spec] = &[
             return js.throw(Class::Error, format!("{p}: too many files load each other"));
         }
         LOADING.set(LOADING.get() + 1);
-        let r = js::program(js, source(&t), false);
+        let r = program::program(js, source(&t), false);
         LOADING.set(LOADING.get() - 1);
         r.map(|_| Undef)
     }),
@@ -165,7 +170,7 @@ static NATIVES: &[Spec] = &[
         put_text("\x1b[H\x1b[2J\x1b[3J");
         Ok(Undef)
     }),
-    js_lib::w("__version", js_lib::What::Str(env!("CARGO_PKG_VERSION"))),
+    library::w("__version", library::What::Str(env!("CARGO_PKG_VERSION"))),
 ];
 /// The program of a file, without a first line for the operating system.
 pub fn source(t: &str) -> &str {
@@ -215,7 +220,11 @@ fn to_doc_value(js: &mut Js, v: Val) -> R<V<'static>> {
 }
 fn ejson_text(v: &V, relaxed: bool) -> Res<String> {
     let (d, mut o) = (doc_of("v", v.t, &v.b), vec![]);
-    if relaxed { ejson::write_document(&d, &mut o)? } else { ejson::write_canonical(&d, &mut o)? }
+    if relaxed {
+        ejson::write_document(&d, &mut o)?
+    } else {
+        ejson::write_canonical(&d, &mut o)?
+    }
     let t = String::from_utf8_lossy(&o);
     let t = t.trim();
     // the value without the document around it
@@ -241,7 +250,7 @@ fn run(js: &mut Js, _: Val, a: &Args) -> R<Val> {
 /// How many of the documents of a list go into each command.
 fn parts(js: &mut Js, _: Val, a: &Args) -> R<Val> {
     let Obj(l) = a.at(js, 0) else { return js.type_error("not a list") };
-    let list = js_lib::items(js, l)?;
+    let list = array::items(js, l)?;
     let (mut out, mut n, mut size) = (vec![], 0, 0);
     for v in list {
         let len = to_doc_value(js, v)?.b.len();
@@ -344,13 +353,13 @@ impl Engine {
         let db = c.opts.db.clone().unwrap_or("test".into());
         let n = link(c);
         let r = e.work(|js| {
-            js_lib::globals(js)?;
+            global::globals(js)?;
             for s in NATIVES {
                 let k = js.key_from(s.name);
-                let p = js_lib::make(js, s, k, true)?;
+                let p = library::make(js, s, k, true)?;
                 js.define(js.vm.global, k, p.val, W | CF)?;
             }
-            js::program(js, LIB, true)?;
+            program::program(js, LIB, true)?;
             let db = js.str(&db)?;
             js.global_call("__start", &[db, Num(n as f64)])
         });
@@ -400,9 +409,9 @@ impl Engine {
                     w.iter().for_each(|w| js.vm.temp.push(*w));
                     js.global_call("__word", &w)?
                 }
-                None => js::program(js, src, false)?,
+                None => program::program(js, src, false)?,
             };
-            js::settle(js)?;
+            program::settle(js)?;
             js.vm.temp.push(v);
             let v = js.global_call("__await", &[v])?;
             js.vm.temp.push(v);
@@ -443,7 +452,7 @@ impl Engine {
             let start = js.display(start)?;
             let Obj(l) = list else { return Ok((start, vec![])) };
             let mut names = vec![];
-            for n in js_lib::items(js, l)? {
+            for n in array::items(js, l)? {
                 let n = js.display(n)?;
                 if n.starts_with(&start) {
                     names.push(n);
@@ -489,5 +498,5 @@ pub fn unfinished(src: &str) -> bool {
         p.shell = true;
         p.program()
     });
-    matches!(read, Err(b) if js::unfinished(src, &b))
+    matches!(read, Err(b) if program::unfinished(src, &b))
 }

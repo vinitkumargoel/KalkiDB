@@ -1,11 +1,11 @@
 //! What a program needs to talk to a server: the options and addresses that say where it is and who asks, and a connection that
 //! signs in, finds the primary of a replica set, and comes back after it was lost. `kalkidb shell` is made on it.
-use crate::commands::auth::{self, Mech};
-use crate::types::bson::*;
-use crate::replication::config::host_port;
 use crate::base::err::*;
+use crate::commands::auth::{self, Mech};
 use crate::network::peer::Peer;
 use crate::network::tls;
+use crate::replication::config::host_port;
+use crate::types::bson::*;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
@@ -246,8 +246,24 @@ impl Options {
                 "journal" => concern.push(("j".into(), V::bool(flag(k, &v)?))),
                 "wtimeoutms" => concern.push(("wtimeout".into(), V::int(ms()?.as_millis() as i64))),
                 // what only matters to drivers, which keep many connections and repeat things on their own
-                "retrywrites" | "retryreads" | "maxpoolsize" | "minpoolsize" | "maxidletimems" | "maxconnecting" | "waitqueuetimeoutms" | "sockettimeoutms" | "compressors" | "zlibcompressionlevel"
-                | "heartbeatfrequencyms" | "localthresholdms" | "loadbalanced" | "uuidrepresentation" | "readpreferencetags" | "maxstalenessseconds" | "servermonitoringmode" | "timeoutms" => {}
+                "retrywrites"
+                | "retryreads"
+                | "maxpoolsize"
+                | "minpoolsize"
+                | "maxidletimems"
+                | "maxconnecting"
+                | "waitqueuetimeoutms"
+                | "sockettimeoutms"
+                | "compressors"
+                | "zlibcompressionlevel"
+                | "heartbeatfrequencyms"
+                | "localthresholdms"
+                | "loadbalanced"
+                | "uuidrepresentation"
+                | "readpreferencetags"
+                | "maxstalenessseconds"
+                | "servermonitoringmode"
+                | "timeoutms" => {}
                 _ => return Err(format!("{k} in the address is not an option that is known")),
             }
         }
