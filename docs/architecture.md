@@ -37,6 +37,20 @@ In this order:
 `cargo test` reads the source and fails when a module uses a higher layer. The uses that were there when the folders were made stand in
 `src/layers/exceptions.txt`. That list only gets shorter: the test also fails when a line in it is not needed any more.
 
+## Commands
+
+What there is to know of a command stands in one row: what runs it, which right it takes, its options, whether it writes, may be sent again or
+belongs in a transaction, what a secondary and a router do with it, and what it counts as. The rows are in lists named `COMMANDS`, each beside the
+functions that run them; `src/commands/table.rs` has the type and says what each word in a row means.
+
+- A command is looked up once, when it comes in. From then on `cx.command` is its row, and `cx.name` its present name, also when the client used an older
+  one. Whoever wants to know something of a command asks its row (`cx.command.has(WRITES)`), and does not match on names.
+- `commands` can't name what is above it, so the folders `replication`, `backups`, `sharding` and `doors` offer their lists, and the start hands them over with
+  `table::bring`. The library does the same.
+- What a member that is not the primary answers is compared with a list taken from MongoDB, by a unit test in `table.rs`.
+
+A new command is a function and a row.
+
 ## Rules
 
 - **State has an owner:** `Server`, `Db`, the context of a command or that of a query. A library can have several databases open in one process, so what
