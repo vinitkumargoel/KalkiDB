@@ -189,6 +189,8 @@ pub enum Adds {
     /// $push without $sort, and its $position
     Push(Option<i64>),
 }
+/// New bytes for a place in a document, in the place of as many old ones.
+pub type Edit = (u32, Vec<u8>);
 impl Update {
     /// The paths it writes to, as written: with $ and $[] in them.
     pub fn touched(&self) -> Vec<Touched> {
@@ -509,7 +511,7 @@ impl Update {
     /// For an update that only gives fields new values of the same type and size: the bytes to put in the place of others, in order,
     /// the paths of all fields it is about, and whether it counts as a change even if there are none. None: it does more than that, or may fail.
     #[allow(clippy::type_complexity)]
-    pub fn edits(&self, old: &[u8]) -> Option<(Vec<crate::storage::log::Edit>, Vec<&[Box<[u8]>]>, bool)> {
+    pub fn edits(&self, old: &[u8]) -> Option<(Vec<Edit>, Vec<&[Box<[u8]>]>, bool)> {
         let Update::Ops { items, positional: false, filters } = self else { return None };
         if items.len() > 16 || !filters.is_empty() {
             return None;

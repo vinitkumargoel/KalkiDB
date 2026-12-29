@@ -7,7 +7,7 @@ use crate::language::acc_parse::{fixed, ranks};
 use crate::base::hash::ByHash;
 use crate::types::bson::*;
 use crate::base::err::*;
-use crate::engine::exec::sort_key;
+use crate::language::sort_key::sort_key;
 use crate::language::expr::{self, Ctx, Ex, SortSpec};
 use crate::base::heap;
 use crate::language::js_use;

@@ -6,13 +6,13 @@ use crate::pipeline::agg::{self, Agg, Env, Stage};
 use crate::types::bson::*;
 use crate::commands::cmd::{self, Cx, Kind, Run1};
 use crate::base::err::*;
-use crate::engine::exec::{self, sort_key};
 use crate::language::expr::{self, SortSpec};
 use crate::commands::follow::{Step, Tap};
 use crate::sharding::mesh::{self, Choice, Mesh, Set, Want};
 use crate::types::bson::doc;
 use crate::language::geo::Near;
 use crate::language::query::{M, Path};
+use crate::language::sort_key::{self, sort_key};
 use crate::sharding::route::{Key, Route, Table};
 use crate::sharding::shard;
 use crate::sharding::shard::{put_majority, shards_in};
@@ -886,7 +886,7 @@ impl<'a> R<'a, '_> {
                 let path = crate::language::query::Path::new(key);
                 let mut v: Vec<V> = vec![];
                 for d in all_of(self.cx, &c, p, b)? {
-                    exec::values(&El { t: DOC, key: b"", v: &d }, &path.segs, &mut |x| {
+                    sort_key::values(&El { t: DOC, key: b"", v: &d }, &path.segs, &mut |x| {
                         if x.t != MISSING && x.t != UNDEF {
                             v.push(V::new(x.t, x.v));
                         }

@@ -20,19 +20,13 @@ base::work -> storage::cols
 base::work -> storage::log
 
 ## language
-language::acc -> engine::exec
 language::acc_parse -> pipeline::stage
 language::js_use -> pipeline::stage
-language::meta -> engine::exec
 language::meta -> pipeline::agg
 language::meta -> pipeline::stage
-language::meta -> storage::index
 language::project -> pipeline::optimize
-language::query -> engine::search
-language::query -> sharding::shard
 language::slots -> pipeline::agg
 language::update -> pipeline::agg
-language::update -> storage::log
 
 ## storage
 storage::cols -> engine::exec

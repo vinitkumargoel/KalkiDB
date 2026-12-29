@@ -27,8 +27,7 @@ const HEAD: usize = 12;
 /// Ranges with no more than this between them become one.
 const NEAR: u32 = 12;
 
-/// New bytes for a place in a document, in the place of as many old ones.
-pub type Edit = (u32, Vec<u8>);
+pub use crate::language::update::Edit;
 
 /// What is changed in a slot.
 #[derive(Default)]

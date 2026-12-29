@@ -45,6 +45,7 @@ use crate::storage::options::{Options, invalid};
 use crate::commands::params;
 use crate::language::project::{Proj, USE};
 use crate::language::query::{self, M};
+use crate::language::sort_key;
 use crate::replication::repl::{self, Repl};
 use crate::commands::rights::{self, On, Priv};
 use crate::{sharding::router, sharding::shard};
@@ -2260,7 +2261,7 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     };
     let fits = || if size.get() > MAX_DOC { err(17217, "distinct too big, 16mb cap") } else { Ok(true) };
     let mut take = |v: &El, segs: &[Box<[u8]>]| {
-        exec::values(v, segs, &mut |v| {
+        sort_key::values(v, segs, &mut |v| {
             if v.t != MISSING {
                 add(v);
             }

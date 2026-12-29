@@ -9,7 +9,9 @@ use crate::base::err::*;
 use crate::language::stem::{self, Stemmer};
 use std::borrow::Cow;
 
+mod find;
 mod unicode;
+pub use find::Find;
 
 const NO: usize = usize::MAX;
 const PORTER: usize = 15;

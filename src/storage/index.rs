@@ -4,23 +4,14 @@ use crate::storage::btree::Tree;
 use crate::types::collation::{self, Rule};
 use crate::base::err::*;
 use crate::engine::plan::{Range, Seek, Test, after};
-use crate::language::query::{Cmp, M, P, Path, seg_index};
+use crate::language::joint::{self, Joint, Part};
+use crate::language::query::{Cmp, M, P, Path};
+pub use crate::types::key::{MAX_KEY, cut_key, too_large};
 use crate::storage::sorted::Run;
 use crate::storage::spec::{self, Kind};
 use std::sync::atomic::{AtomicU8, AtomicU64};
 
 pub const NO_RID: u32 = u32::MAX;
-/// Longest key stored whole; longer ones end in a hash of the rest, which keeps equality but not order.
-pub const MAX_KEY: usize = 1024;
-
-/// Refuses the keys of one index for one document once they are too many to hold.
-pub fn too_large(size: usize, name: &str) -> Res<()> {
-    if size > 100 << 20 {
-        return err(EXCEEDED_MEMORY_LIMIT, format!("the keys of index '{name}' for one document take more than 100 MB"));
-    }
-    Ok(())
-}
-
 #[derive(Default)]
 pub struct Def {
     pub name: String,
@@ -166,13 +157,6 @@ impl Def {
         o.end(d);
         o
     }
-}
-
-/// What one value of an index field is, while its key is being worked out.
-#[derive(Clone, Copy)]
-struct Part2<'a> {
-    e: El<'a>,
-    rest: &'a [Box<[u8]>],
 }
 
 pub struct Index {
@@ -530,9 +514,7 @@ impl Def {
         Ok(k)
     }
     fn plain_keys(&self, doc: &[u8], k: &mut Keys) -> Res<()> {
-        let root = El { t: DOC, key: b"", v: doc };
-        let parts: Vec<Part2> = self.key.iter().map(|(p, _)| Part2 { e: root, rest: &p.segs }).collect();
-        self.expand(parts, k)
+        joint::follow(doc, &self.key, &mut Making { def: self, k })
     }
     /// The values of a document's fields that gave this key, as a document.
     pub fn values_of(&self, doc: &[u8], key: &[u8]) -> Option<Vec<u8>> {
@@ -547,107 +529,46 @@ impl Def {
             _ => {}
         }
         let mut k = Keys { seen: vec![0; self.key.len()], want: Some((key.to_vec(), vec![])), ..Default::default() };
-        let root = El { t: DOC, key: b"", v: doc };
-        self.expand(self.key.iter().map(|(p, _)| Part2 { e: root, rest: &p.segs }).collect(), &mut k).ok()?;
+        joint::follow(doc, &self.key, &mut Making { def: self, k: &mut k }).ok()?;
         k.want.map(|w| w.1).filter(|v| !v.is_empty())
     }
-    /// Walks every field down to its value; when some meet an array, continues once per item.
-    fn expand(&self, mut parts: Vec<Part2>, k: &mut Keys) -> Res<()> {
-        let mut array: Option<El> = None;
-        for p in &mut parts {
-            loop {
-                match (p.e.t, p.rest.split_first()) {
-                    (DOC, Some((s, rest))) => {
-                        p.e = get(p.e.v, s).unwrap_or(El::MISSING);
-                        p.rest = rest;
-                        if p.e.t == MISSING {
-                            p.rest = &[];
-                        }
-                    }
-                    (ARRAY, Some((s, rest))) if seg_index(s).is_some_and(|i| iter(p.e.v).nth(i).is_some()) => {
-                        if iter(p.e.v).any(|x| x.t == DOC && get(x.v, s).is_some()) {
-                            let (name, items) = (String::from_utf8_lossy(s), crate::types::show::json(&El { t: DOC, ..p.e }));
-                            return err(16746, format!("Ambiguous field name found in array (do not use numeric field names in embedded elements in an array), field: '{name}' for array: {items}"));
-                        }
-                        // key b"\0": taken by its place, and so not expanded again
-                        p.e = El { key: b"\0", ..iter(p.e.v).nth(seg_index(s).unwrap()).unwrap() };
-                        p.rest = rest;
-                        if rest.is_empty() && p.e.t == ARRAY && is_empty(p.e.v) {
-                            p.e = El { t: UNDEF, key: b"", v: b"" };
-                        }
-                    }
-                    // key b"\0" marks an array's own item, or one taken by its place: not expanded again
-                    (ARRAY, _) if p.e.key != b"\0" || !p.rest.is_empty() => {
-                        if array.is_some_and(|a| a.v.as_ptr() != p.e.v.as_ptr()) {
-                            return err(CANNOT_INDEX_PARALLEL_ARRAYS, format!("cannot index parallel arrays [{}] [{}]", String::from_utf8_lossy(p.e.key), String::from_utf8_lossy(array.unwrap().key)));
-                        }
-                        array = Some(p.e);
-                        break;
-                    }
-                    (_, Some(_)) => {
-                        p.e = El::MISSING;
-                        p.rest = &[];
-                    }
-                    _ => break,
-                }
-            }
-        }
-        let Some(a) = array else {
-            if self.sparse && parts.iter().all(|p| p.e.t == MISSING) {
-                return Ok(());
-            }
-            let mut o = Vec::with_capacity(32);
-            for (i, (p, (_, desc))) in parts.iter().zip(&self.key).enumerate() {
-                encode_dir(&p.e, *desc, &mut o);
-                k.seen[i] |= type_seen(&p.e, self.rule.is_some());
-            }
-            if o.len() > MAX_KEY {
-                cut_key(&mut o);
-                k.cut = true;
-            }
-            if let Some((want, values)) = k.want.as_mut().filter(|w| w.0 == o && w.1.is_empty()) {
-                let d = values.begin();
-                for (p, (path, _)) in parts.iter().zip(&self.key) {
-                    values.raw(if p.e.t == MISSING { NULL } else { p.e.t }, path.s.as_bytes(), p.e.v);
-                }
-                values.end(d);
-                want.clear();
-            }
-            k.size += o.len() + 24;
-            too_large(k.size, &self.name)?;
-            k.v.push(o);
-            return Ok(());
-        };
-        if let Kind::Hashed = self.kind {
-            let deep = parts.iter().zip(&self.key).find(|(p, _)| p.e.t == ARRAY).map_or(String::new(), |(p, (path, _))| path.s.split('.').take(path.segs.len() - p.rest.len()).collect::<Vec<_>>().join("."));
+}
+/// The keys that an index makes of the values a document has for its fields.
+struct Making<'a> {
+    def: &'a Def,
+    k: &'a mut Keys,
+}
+impl Joint for Making<'_> {
+    fn array(&mut self, parts: &[Part], a: &El) -> Res<()> {
+        let (def, k) = (self.def, &mut *self.k);
+        if let Kind::Hashed = def.kind {
+            let deep = parts.iter().zip(&def.key).find(|(p, _)| p.e.t == ARRAY).map_or(String::new(), |(p, (path, _))| path.s.split('.').take(path.segs.len() - p.rest.len()).collect::<Vec<_>>().join("."));
             return err(16766, format!("Error: hashed indexes do not currently support array values. Found array at path: {deep}"));
         }
         k.multikey = true;
-        let on = |p: &Part2| p.e.t == ARRAY && p.e.key != b"\0" && p.e.v.as_ptr() == a.v.as_ptr() || p.e.t == ARRAY && !p.rest.is_empty();
-        k.arrays.resize(self.key.len(), 0);
-        for (i, p) in parts.iter().enumerate().filter(|(_, p)| on(p)) {
-            k.arrays[i] |= 1 << (self.key[i].0.segs.len() - p.rest.len()).min(63);
+        k.arrays.resize(def.key.len(), 0);
+        for (i, p) in parts.iter().enumerate().filter(|(_, p)| p.through(a)) {
+            k.arrays[i] |= 1 << (def.key[i].0.segs.len() - p.rest.len()).min(63);
         }
-        let mut none = true;
-        for x in iter(a.v) {
-            none = false;
-            let next = parts.iter().map(|p| {
-                if !on(p) {
-                    *p
-                } else if p.rest.is_empty() {
-                    Part2 { e: El { key: b"\0", ..x }, rest: &[] }
-                } else if x.t == DOC {
-                    Part2 { e: x, rest: p.rest }
-                } else {
-                    Part2 { e: El::MISSING, rest: &[] }
-                }
-            });
-            self.expand(next.collect(), k)?;
+        Ok(())
+    }
+    fn values(&mut self, parts: &[Part]) -> Res<()> {
+        let (def, k) = (self.def, &mut *self.k);
+        if def.sparse && parts.iter().all(|p| p.e.t == MISSING) {
+            return Ok(());
         }
-        if none {
-            let undef = El { t: UNDEF, key: b"", v: b"" };
-            self.expand(parts.iter().map(|p| if !on(p) { *p } else { Part2 { e: if p.rest.is_empty() { undef } else { El::MISSING }, rest: &[] } }).collect(), k)?;
+        for (seen, p) in k.seen.iter_mut().zip(parts) {
+            *seen |= type_seen(&p.e, def.rule.is_some());
         }
+        let (o, long) = joint::key(parts, &def.key);
+        k.cut |= long;
+        if let Some((want, values)) = k.want.as_mut().filter(|w| w.0 == o && w.1.is_empty()) {
+            joint::write(parts, &def.key, values);
+            want.clear();
+        }
+        k.size += o.len() + 24;
+        too_large(k.size, &def.name)?;
+        k.v.push(o);
         Ok(())
     }
 }
@@ -839,19 +760,7 @@ fn tops<'a>(m: &'a M, names: &mut Vec<&'a [u8]>) -> bool {
         _ => false,
     }
 }
-/// Cuts a long key, keeping it unique with a hash of all of it.
-pub fn cut_key(k: &mut Vec<u8>) {
-    let (a, b) = (hash_bytes(1, k), hash_bytes(2, k));
-    k.truncate(MAX_KEY - 16);
-    k.extend_from_slice(&a.to_be_bytes());
-    k.extend_from_slice(&b.to_be_bytes());
-}
 
-/// Every key a compound sort could give a document whose sort fields share an array.
-pub fn sort_keys(doc: &[u8], sort: &[(Path, bool)]) -> Res<Vec<Vec<u8>>> {
-    let d = Def { key: sort.to_vec(), rule: collation::current(), ..Default::default() };
-    Ok(d.keys(doc)?.v)
-}
 
 #[cfg(test)]
 mod tests {

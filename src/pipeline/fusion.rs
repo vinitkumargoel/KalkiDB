@@ -4,7 +4,7 @@ use crate::types::show;
 use crate::pipeline::agg::{Agg, Env, Need, Sink, Stage, Step, docs};
 use crate::types::bson::*;
 use crate::base::err::*;
-use crate::engine::exec::sort_key;
+use crate::language::sort_key::sort_key;
 use crate::language::ops::{self, Call};
 use crate::language::expr::{self, Ctx, Ex, SortSpec};
 use crate::language::meta;

@@ -13,6 +13,7 @@ pub mod ejson;
 pub mod find;
 pub mod hyperbolic;
 pub mod json_text;
+pub mod key;
 pub mod num;
 pub mod percentile;
 pub mod quad;

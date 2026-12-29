@@ -4,7 +4,8 @@ use crate::types::bson::*;
 use crate::types::collation;
 use crate::base::err::*;
 use crate::language::expr::{Ex, SortSpec};
-use crate::storage::index::Def;
+use crate::language::joint::least_values;
+use crate::language::sort_key::{over_array, sort_value};
 use crate::language::query::{M, Path};
 use crate::base::work::Mem;
 use std::cell::{Cell, RefCell};
@@ -241,9 +242,8 @@ pub fn sort_values(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()
     // fields inside one array are compared item by item, together, and an item an array gives by its place whole
     let fields: Vec<_> = sort.iter().filter(|s| s.0.segs.first().is_none_or(|s| sorted_by(s).is_none())).cloned().collect();
     let mut joint = None;
-    if fields.len() > 1 && crate::engine::exec::over_array(doc, &fields) || fields.iter().any(|(p, _)| p.placed()) {
-        let def = Def { key: fields, rule: collation::current(), ..Default::default() };
-        joint = def.keys(doc)?.v.into_iter().min().and_then(|k| def.values_of(doc, &k));
+    if fields.len() > 1 && over_array(doc, &fields) || fields.iter().any(|(p, _)| p.placed()) {
+        joint = Some(least_values(doc, &fields)?);
     }
     let mut joint = joint.as_deref().map(iter);
     let a = o.begin_el(ARRAY, b"sortKey");
@@ -257,7 +257,7 @@ pub fn sort_values(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()
                 let v = match joint.as_mut().and_then(Iterator::next) {
                     Some(e) if e.t == MISSING => V::null(),
                     Some(e) => V::of(e).owned(),
-                    None => crate::engine::exec::sort_value(doc, one),
+                    None => sort_value(doc, one),
                 };
                 match collation::current() {
                     Some(c) => collated(c, i.to_string().as_bytes(), &v.el(), o),
