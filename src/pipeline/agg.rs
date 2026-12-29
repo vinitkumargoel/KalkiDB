@@ -365,11 +365,11 @@ impl Pipe {
                 Stage::Group(..) => Work::Groups(Groups::new()),
                 Stage::Sort(_) => Work::Sort { v: Items::default(), n: 0, top: most(it.as_slice()), runs: None },
                 Stage::Window { .. } | Stage::Sample(_) => Work::Docs(vec![], 0),
-                Stage::Lookup(_) => Work::Join(Box::default()),
+                Stage::Lookup(_) => Work::Join(Box::new(Join::giving(few(it.as_slice())))),
                 Stage::Facet(f) => Work::Facet(f.iter().map(|x| Pipe::new(x.1.clone())).collect()),
-                Stage::Unwind { .. } => match deps(it.as_slice(), true) {
+                Stage::Unwind { .. } => match few(it.as_slice()) {
                     // without the other fields there is less to copy for each item
-                    Some(v) => Work::Few(v.iter().map(|p| p.split('.').next().unwrap_or("").to_string()).collect(), vec![]),
+                    Some(v) => Work::Few(v, vec![]),
                     None => Work::None,
                 },
                 _ => Work::None,
@@ -555,9 +555,7 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
             let doc = match w {
                 Work::Few(names, small) => {
                     small.clear();
-                    let a = small.begin();
-                    iter(doc).filter(|e| names.iter().any(|n| n.as_bytes() == e.key) || path.s.as_bytes().starts_with(e.key)).for_each(|e| small.raw(e.t, e.key, e.v));
-                    small.end(a);
+                    cut(doc, names, path, small);
                     &small[..]
                 }
                 _ => doc,
@@ -602,6 +600,8 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
         (Stage::Lookup(l), Work::Join(j)) if matches!(rest.first(), Some(Op { s: Stage::Unwind { path, index: None, .. }, .. }) if *path == l.to) => {
             // one after another, for the array would only be taken apart again
             let mut any = false;
+            let small = j.cut(|names, o| cut(doc, names, &l.to, o));
+            let (whole, doc) = (doc, small.as_deref().unwrap_or(doc));
             let mut one = |d: &[u8], env: &mut Option<Env>| {
                 any = true;
                 buf.clear();
@@ -609,7 +609,16 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
                 made(buf)?;
                 feed(rest, buf, out, env)
             };
-            if l.alone() && j.holds(env.as_ref().unwrap())? {
+            let direct = l.direct(j, whole, env.as_mut().unwrap())?;
+            let mut question = if direct.is_some() { None } else { l.question(j, whole, env.as_ref().unwrap())? };
+            if let Some(all) = direct.as_deref().or_else(|| question.as_ref().and_then(|q| j.answer(q))) {
+                work::spend(8)?;
+                for d in iter(all) {
+                    if !one(d.v, env)? {
+                        return Ok(false);
+                    }
+                }
+            } else if l.alone() && j.holds(env.as_ref().unwrap())? {
                 let all = j.take();
                 for d in iter(all.as_deref().unwrap_or(EMPTY)) {
                     if !one(d.v, env)? {
@@ -618,10 +627,10 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
                 }
                 j.give_back(all);
             } else {
-                let (mut a, key) = l.open(j, doc, env.as_mut().unwrap())?;
+                let (mut a, key) = l.open(j, whole, env.as_mut().unwrap())?;
                 let mut told = key.map(|k| (k, vec![]));
                 // for a single document nothing more is held than that needs
-                let mut all = (l.alone() && j.again()).then(|| (EMPTY[..4].to_vec(), 0));
+                let mut all = (question.is_some() || l.alone() && j.again()).then(|| (EMPTY[..4].to_vec(), 0));
                 let mut size = 0;
                 loop {
                     // what comes after this stage waits for it, but does not lie in it
@@ -629,6 +638,9 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
                     let Some(d) = j.watch(env.as_mut().unwrap(), |_, e| a.next(e, 100))? else { break };
                     drop(deep);
                     size += d.len() + 8;
+                    if question.is_some() && size > ANSWER {
+                        (all, question) = (None, None);
+                    }
                     if !Join::fits(size) {
                         all = None;
                         j.never_keep();
@@ -650,7 +662,10 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
                 j.rest(a.joins());
                 if let Some((mut v, _)) = all {
                     v.end(0);
-                    j.keep(v);
+                    match question {
+                        Some(q) => j.learn(q, &v, env.as_ref().unwrap())?,
+                        None => j.keep(v),
+                    }
                 }
                 mem.set(0)?;
                 if let Some((k, v)) = told {
@@ -665,7 +680,9 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
             feed(rest, buf, out, env)
         }
         (Stage::Lookup(l), Work::Join(j)) => {
+            let small = j.cut(|names, o| cut(doc, names, &l.to, o));
             let found = l.find(j, doc, env.as_mut().unwrap())?;
+            let doc = small.as_deref().unwrap_or(doc);
             buf.clear();
             set_path(doc, &l.to.segs, Some(&found.el()), buf);
             made(buf)?;
@@ -999,6 +1016,8 @@ impl Drop for Deep {
         DEPTH.set(DEPTH.get() - 1);
     }
 }
+/// Bytes up to which what a $lookup finds for one value is kept for others that ask for it.
+const ANSWER: usize = 64 << 10;
 /// The values of the localField that a $lookup looks for. Nothing there finds what has nothing or null.
 fn local_values(doc: &[u8], local: &Path) -> Vec<V<'static>> {
     let mut v = vec![];
@@ -1015,6 +1034,24 @@ impl Lookup {
     /// Does it find the same for every document?
     fn alone(&self) -> bool {
         self.far.is_none() && self.lets.is_empty() && self.local.is_none()
+    }
+    /// Has it no more to do than to look for a value of the document in a field of the others?
+    fn plain(&self) -> bool {
+        self.far.is_none() && self.lets.is_empty() && self.pipe.is_empty()
+    }
+    /// What it finds by _id.
+    fn direct(&self, j: &mut Join, doc: &[u8], env: &mut Env) -> Res<Option<Vec<u8>>> {
+        match (&self.local, &self.foreign) {
+            (Some(l), Some(f)) if f.s == "_id" && self.plain() => j.direct(&self.from, doc, l, env, |ns| crate::sharding::shard::all_here(ns).is_ok()),
+            _ => Ok(None),
+        }
+    }
+    /// What to keep the answer for this document under, if other documents may ask for the same.
+    fn question(&self, j: &mut Join, doc: &[u8], env: &Env) -> Res<Option<Vec<u8>>> {
+        match &self.local {
+            Some(l) if self.plain() && self.foreign.is_some() => j.question(&self.from, doc, l, env),
+            _ => Ok(None),
+        }
     }
     /// The pipeline that finds the documents for this one, and under which key to keep them once all are there.
     fn open(&self, j: &mut Join, doc: &[u8], env: &mut Env) -> Res<(Agg, Option<Vec<u8>>)> {
@@ -1080,6 +1117,15 @@ impl Lookup {
         if self.alone() && j.holds(env)? {
             return Ok(V { t: ARRAY, b: Bytes::Borrowed(j.kept()) });
         }
+        if let Some(a) = self.direct(j, doc, env)? {
+            return Ok(V::own(ARRAY, a));
+        }
+        let question = self.question(j, doc, env)?;
+        // (asked twice, for the borrow checker does not see that the first answer is not kept)
+        if let Some(q) = question.as_ref().filter(|q| j.answer(q).is_some()) {
+            work::spend(8)?;
+            return Ok(V { t: ARRAY, b: Bytes::Borrowed(j.answer(q).unwrap_or(EMPTY)) });
+        }
         let (mut a, key) = self.open(j, doc, env)?;
         let mut o = vec![];
         j.watch(env, |_, e| a.all(e, &mut o))?;
@@ -1092,6 +1138,9 @@ impl Lookup {
         each_doc(&o, |i, x| arr.raw(DOC, &idx(i), x));
         arr.end(d);
         work::room(arr.len())?;
+        if let Some(q) = question.filter(|_| arr.len() <= ANSWER) {
+            j.learn(q, &arr, env)?;
+        }
         if self.alone() && j.may_keep() && Join::fits(arr.capacity()) {
             return Ok(V { t: ARRAY, b: j.keep_or_give(arr) });
         }
@@ -1215,6 +1264,17 @@ pub fn order_key(doc: &[u8], by: &[(Path, bool)], k: &mut Vec<u8>) -> Res<()> {
         _ => sort_key(doc, by, k)?,
     }
     Ok(())
+}
+/// The names that documents have to keep for these stages, if not all.
+fn few(v: &[Stage]) -> Option<Vec<String>> {
+    let v = deps(v, true).or_else(|| crate::pipeline::optimize::wanted_past_joins(v))?;
+    Some(v.iter().map(|p| p.split('.').next().unwrap_or("").to_string()).collect())
+}
+/// Just these fields of a document, and what `path` is in.
+fn cut(doc: &[u8], names: &[String], path: &Path, o: &mut Vec<u8>) {
+    let a = o.begin();
+    iter(doc).filter(|e| names.iter().any(|n| n.as_bytes() == e.key) || path.s.as_bytes().starts_with(e.key)).for_each(|e| o.raw(e.t, e.key, e.v));
+    o.end(a);
 }
 /// Fields the pipeline reads from the documents it is given; None when it may need them whole. With `unwind` it looks past
 /// that stage too, which an index can't stand in for.
@@ -1508,7 +1568,8 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
     match done {
         Ok(true) => {
             cu.done = true;
-            mem.grow(-(way.held as isize))?;
+            let grew = way.end(accs, g);
+            mem.grow(grew - way.held as isize)?;
         }
         Err(e) if matches!(e.code, OFFLOAD | TIMEOUT | INTERRUPTED) => return Err(e),
         // the usual way finds the error that comes first, if it was one
