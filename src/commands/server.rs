@@ -33,10 +33,10 @@ pub const COMMANDS: &[Command] = &[
         .with(WRITES)
         .secondary(OnSecondary::Refuses),
     row("shutdown", shutdown, Need::Cluster("shutdown")).pooled().options(&["force", "timeoutSecs"]).with(URGENT).router(AtRouter::Runs),
-    row("createSearchIndexes", search_indexes, Need::Ns("createSearchIndexes")).options(&["indexes"]).with(WRITES),
-    row("updateSearchIndex", search_indexes, Need::Ns("updateSearchIndex")).options(&["id", "name", "definition"]).with(WRITES),
-    row("dropSearchIndex", search_indexes, Need::Ns("dropSearchIndex")).options(&["id", "name"]),
-    row("listSearchIndexes", search_indexes, Need::Ns("listSearchIndexes")).options(&["id", "name"]),
+    row("createSearchIndexes", search_indexes, Need::Ns("createSearchIndexes")).options(&["indexes"]).with(WRITES).secondary(OnSecondary::Refuses),
+    row("updateSearchIndex", search_indexes, Need::Ns("updateSearchIndex")).options(&["id", "name", "definition"]).with(WRITES).secondary(OnSecondary::Refuses),
+    row("dropSearchIndex", search_indexes, Need::Ns("dropSearchIndex")).options(&["id", "name"]).secondary(OnSecondary::Refuses),
+    row("listSearchIndexes", search_indexes, Need::Ns("listSearchIndexes")).options(&["id", "name"]).secondary(OnSecondary::Refuses),
 ];
 /// What stands where MongoDB has the commit it was built from.
 pub const BUILD: &str = concat!("kalkidb-", env!("CARGO_PKG_VERSION"));
@@ -64,9 +64,9 @@ pub fn hot(name: &str) -> Option<usize> {
         _ => place(name),
     }
 }
-/// Does MongoDB run the command that stands there on the admin database alone?
-pub fn admin_only(place: usize) -> bool {
-    TABLE.lines().nth(place).and_then(|l| l.split_once(' ')).is_some_and(|(_, traits)| traits.starts_with('a'))
+/// The letters for what MongoDB says of the command that stands there.
+pub fn traits(place: usize) -> &'static str {
+    TABLE.lines().nth(place).and_then(|l| l.split(' ').nth(1)).unwrap_or("")
 }
 /// The commands about Atlas Search, which only Atlas has.
 fn search_indexes(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {

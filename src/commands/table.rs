@@ -227,7 +227,7 @@ impl Table {
         let mut t = Table { rows: own.iter().chain(higher).flat_map(|l| l.iter().copied()).collect(), names: HashMap::default() };
         for (i, c) in t.rows.iter_mut().enumerate() {
             c.place = server::place(c.name);
-            if c.place.is_some_and(server::admin_only) {
+            if c.place.is_some_and(|p| server::traits(p).starts_with('a')) {
                 c.traits |= ADMIN;
             }
             for name in c.aliases.iter().chain([&c.name]) {
@@ -280,9 +280,23 @@ mod tests {
             implies(c.has(ENDS_TXN), c.has(IN_TXN | WRITES | URGENT));
             implies(c.has(UUID_FIRST), c.has(UUID));
             implies(c.has(UUID), c.options.is_some_and(|o| o.contains(&"collectionUUID")));
-            implies(c.on_secondary == OnSecondary::Refuses, c.has(WRITES));
             implies(c.sort == Sort::Read, c.has(READS | QUIET | NO_DISK));
             assert!(c.aliases.iter().all(|a| std::ptr::eq(t.named(a).unwrap(), c)), "{}", c.name);
+        }
+    }
+    /// MongoDB's listCommands says what a secondary does with each command, but for two that look for themselves.
+    #[test]
+    fn secondaries_do_as_mongodb_says() {
+        for c in Table::new(&[]).rows.iter().filter(|c| !matches!(c.name, "mapReduce" | "validate")) {
+            let Some(traits) = c.place.map(server::traits) else { continue };
+            let want = if traits.contains('o') {
+                OnSecondary::IfAsked
+            } else if traits.contains('s') {
+                OnSecondary::Runs
+            } else {
+                OnSecondary::Refuses
+            };
+            assert_eq!(c.on_secondary, want, "{}", c.name);
         }
     }
 }

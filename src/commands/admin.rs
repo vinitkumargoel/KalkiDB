@@ -80,14 +80,12 @@ pub const COMMANDS: &[Command] = &[
         .pooled()
         .options(&["scale"])
         .with(RAW)
-        .secondary(OnSecondary::IfAsked)
         .router(AtRouter::AsksShards)
         .usage(8),
     row("dbStats", db_stats, Need::Db("dbStats"))
         .alias(&["dbstats"])
         .pooled()
         .options(&["scale", "freeStorage"])
-        .secondary(OnSecondary::IfAsked)
         .router(AtRouter::AsksShards),
     row("create", create, Need::Signed)
         .pooled()
@@ -143,7 +141,7 @@ pub const COMMANDS: &[Command] = &[
         .with(ENDS_WITH_CLIENT)
         .secondary(OnSecondary::IfAsked)
         .router(AtRouter::AsksShards),
-    row("setIndexCommitQuorum", set_quorum, Need::Ns("createIndex")).pooled().options(&["indexNames", "commitQuorum"]).with(WRITES),
+    row("setIndexCommitQuorum", set_quorum, Need::Ns("createIndex")).pooled().options(&["indexNames", "commitQuorum"]).with(WRITES).secondary(OnSecondary::Refuses),
     row("compact", compact, Need::Ns("compact")).pooled().options(&["force", "freeSpaceTargetMB", "dryRun"]).usage(7),
     row("fsync", fsync, Need::Cluster("fsync")).pooled().options(&["lock", "fsyncLockAcquisitionTimeoutMillis", "forBackup"]),
     row("fsyncUnlock", fsync_unlock, Need::Cluster("unlock")),

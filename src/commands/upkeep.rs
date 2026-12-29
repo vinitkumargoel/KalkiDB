@@ -1,5 +1,5 @@
 //! Commands that look after collections: checking, measuring, converting and rebuilding them.
-use crate::commands::table::{AtRouter, Command, Need, OnSecondary, row, RAW, READS, WRITES};
+use crate::commands::table::{AtRouter, Command, Need, OnSecondary, row, READS, WRITES};
 use crate::types::bson::*;
 use crate::types::collation;
 use crate::commands::cmd::Cx;
@@ -17,16 +17,14 @@ pub const COMMANDS: &[Command] = &[
         .alias(&["datasize"])
         .pooled()
         .options(&["keyPattern", "min", "max", "estimate", "maxSize", "maxObjects"])
-        .with(RAW)
-        .secondary(OnSecondary::IfAsked)
         .router(AtRouter::AsksShards),
     row("reIndex", re_index, Need::Ns("reIndex")).pooled().usage(9),
     row("convertToCapped", convert, Need::Ns("convertToCapped")).pooled().with(WRITES).secondary(OnSecondary::Refuses).router(AtRouter::AsksShards),
     row("cloneCollectionAsCapped", clone, Need::Ns("find")).pooled().with(WRITES).secondary(OnSecondary::Refuses).router(AtRouter::AsksShards),
-    row("dbHash", db_hash, Need::Db("dbHash")).alias(&["dbhash"]).pooled().with(READS).secondary(OnSecondary::IfAsked),
+    row("dbHash", db_hash, Need::Db("dbHash")).alias(&["dbhash"]).pooled().with(READS),
     row("filemd5", file_md5, Need::Signed).pooled(),
     row("validateDBMetadata", metadata, Need::Signed).pooled().options(&["apiParameters", "db", "collection"]),
-    row("dbCheck", db_check, Need::Signed).pooled(),
+    row("dbCheck", db_check, Need::Signed).pooled().secondary(OnSecondary::Refuses),
     row("autoCompact", auto_compact, Need::Cluster("compact")).options(&["freeSpaceTargetMB", "runOnce"]),
 ];
 // ---- size of a range ----

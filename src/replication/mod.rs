@@ -3,7 +3,7 @@ pub mod member;
 pub mod pull;
 pub mod repl;
 pub mod replay;
-use crate::commands::table::{Command, Need, row, QUIET, URGENT, WRITES};
+use crate::commands::table::{Command, Need, OnSecondary, row, QUIET, URGENT, WRITES};
 
 /// The commands of this folder.
 pub const COMMANDS: &[Command] = &[
@@ -25,6 +25,6 @@ pub const COMMANDS: &[Command] = &[
     row("_pullRecords", pull::pull, Need::Cluster("internal")).with(QUIET),
     row("_commonRecord", pull::common, Need::Cluster("internal")).pooled(),
     row("_copyData", pull::copy, Need::Cluster("internal")).pooled().with(QUIET),
-    row("appendOplogNote", repl::note, Need::Cluster("appendOplogNote")).pooled().with(WRITES),
+    row("appendOplogNote", repl::note, Need::Cluster("appendOplogNote")).pooled().with(WRITES).secondary(OnSecondary::Refuses),
     row("_isSelf", repl::is_self, Need::None),
 ];

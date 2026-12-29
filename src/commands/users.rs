@@ -45,7 +45,7 @@ pub const COMMANDS: &[Command] = &[
         .secondary(OnSecondary::IfAsked)
         .router(AtRouter::AsksConfig),
     row("invalidateUserCache", invalidate, Need::Cluster("invalidateUserCache")).options(&[]),
-    row("_mergeAuthzCollections", merge, Need::Signed).pooled().options(&["tempUsersCollection", "tempRolesCollection", "db", "drop"]).with(WRITES),
+    row("_mergeAuthzCollections", merge, Need::Signed).pooled().options(&["tempUsersCollection", "tempRolesCollection", "db", "drop"]).with(WRITES).secondary(OnSecondary::Refuses),
 ];
 // ---- what a command says ----
 

@@ -34,15 +34,15 @@ pub use settings::*;
 use parameters::*;
 
 pub const COMMANDS: &[Command] = &[
-    row("planCacheClear", clear_plans, Need::Ns("planCacheWrite")).options(&["query", "sort", "projection", "collation"]).with(RAW).usage(8),
-    row("planCacheSetFilter", set_filter, Need::Ns("planCacheIndexFilter")),
+    row("planCacheClear", clear_plans, Need::Ns("planCacheWrite")).options(&["query", "sort", "projection", "collation"]).with(RAW).secondary(OnSecondary::IfAsked).usage(8),
+    row("planCacheSetFilter", set_filter, Need::Ns("planCacheIndexFilter")).secondary(OnSecondary::IfAsked),
     row("planCacheListFilters", list_filters, Need::Ns("planCacheIndexFilter")).secondary(OnSecondary::IfAsked).router(AtRouter::AsksShards),
-    row("planCacheClearFilters", clear_filters, Need::Ns("planCacheIndexFilter")),
-    row("setQuerySettings", set_settings, Need::Cluster("querySettings")).pooled().options(&["settings"]).with(WRITES),
-    row("removeQuerySettings", remove_settings, Need::Cluster("querySettings")).pooled().options(&[]).with(WRITES),
+    row("planCacheClearFilters", clear_filters, Need::Ns("planCacheIndexFilter")).secondary(OnSecondary::IfAsked),
+    row("setQuerySettings", set_settings, Need::Cluster("querySettings")).pooled().options(&["settings"]).with(WRITES).secondary(OnSecondary::Refuses),
+    row("removeQuerySettings", remove_settings, Need::Cluster("querySettings")).pooled().options(&[]).with(WRITES).secondary(OnSecondary::Refuses),
     row("getClusterParameter", get_parameter, Need::Cluster("getClusterParameter")).router(AtRouter::AsksConfig),
-    row("setClusterParameter", set_parameter, Need::Cluster("setClusterParameter")).pooled().with(WRITES).router(AtRouter::AsksConfig),
-    row("setUserWriteBlockMode", block_writes, Need::Cluster("setUserWriteBlockMode")).pooled().options(&["global", "reason"]).with(WRITES),
+    row("setClusterParameter", set_parameter, Need::Cluster("setClusterParameter")).pooled().with(WRITES).secondary(OnSecondary::Refuses).router(AtRouter::AsksConfig),
+    row("setUserWriteBlockMode", block_writes, Need::Cluster("setUserWriteBlockMode")).pooled().options(&["global", "reason"]).with(WRITES).secondary(OnSecondary::Refuses),
     row("getDefaultRWConcern", get_concerns, Need::Cluster("getDefaultRWConcern")).options(&["inMemory"]).router(AtRouter::AsksConfig),
     row("setDefaultRWConcern", set_concerns, Need::Cluster("setDefaultRWConcern"))
         .pooled()

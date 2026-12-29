@@ -1,5 +1,5 @@
 //! analyzeShardKey: how good would a shard key be? What it says of queries is empty, because this server takes no samples of them.
-use crate::commands::table::{AtRouter, Command, Need, row, WRITES};
+use crate::commands::table::{AtRouter, Command, Need, OnSecondary, row, WRITES};
 use crate::pipeline::agg::Env;
 use crate::types::bson::*;
 use crate::commands::cmd::{self, Cx};
@@ -16,6 +16,7 @@ pub const COMMANDS: &[Command] = &[
         .pooled()
         .options(&["mode", "samplesPerSecond"])
         .with(WRITES)
+        .secondary(OnSecondary::Refuses)
         .router(AtRouter::Runs),
 ];
 
