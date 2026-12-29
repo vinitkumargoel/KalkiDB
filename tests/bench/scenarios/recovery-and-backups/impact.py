@@ -1,6 +1,6 @@
 """impact.py N ROUND: 64 connections on CPU 2 ask without pause while a backup's client runs on CPU 3; the server has CPUs 0-1.
 alone / during mongodump (load ends before the dump does) / an 8 s window with a whole copy of the files in it."""
-from common import *
+from shared import *
 import threading
 n,rnd=int(sys.argv[1]),int(sys.argv[2])
 for db in dbs(rnd):

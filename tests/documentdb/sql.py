@@ -9,7 +9,7 @@ from bson.codec_options import DatetimeConversion
 from bson.json_util import JSONOptions
 import lib, suites
 from servers import Lab
-from wire import Lost, Wire
+from common.wire import Lost, Wire
 
 READ = JSONOptions(datetime_conversion=DatetimeConversion.DATETIME_AUTO, tz_aware=False)
 # what of a statistic every server should agree on
