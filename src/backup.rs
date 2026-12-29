@@ -3,6 +3,7 @@
 //! The log is only ever added to, and any beginning of it is a state the database was in. So a backup needs hard links to the
 //! full segments, a copy of the newest one and the catalog of that moment. It is what a power cut at that moment would have
 //! left, and opens like any other data directory. Links take no space until the server cleans a segment that a backup has.
+//! The saved indexes come along, so that the first start on the backup need not build them. See indexes().
 use crate::bson::*;
 use crate::cmd::Cx;
 use crate::err::*;
@@ -73,6 +74,8 @@ impl Db {
         if self.log.tight_for(crate::log::SEG) {
             return Err(io::Error::from_raw_os_error(libc::ENOSPC).into());
         }
+        // Before the log: a start uses such a file only if the log goes at least as far as it did when the file was done.
+        let indexes = indexes(&self.dir, dir);
         let still = self.log.reading.read().unwrap();
         // Who changes the catalog flushes the log with it locked, and writes that depend on the change come later.
         let cat = self.catalog()?;
@@ -83,7 +86,7 @@ impl Db {
             drop(cat);
             Ok(())
         });
-        let n = n.or_else(|e| match e.raw_os_error() {
+        let (bytes, copied) = n.or_else(|e| match e.raw_os_error() {
             Some(libc::EXDEV) => err(CANNOT, "a backup shares files with the data directory, so it must be on the same file system and mount. Make it there, then copy it to where it is to be kept"),
             _ => Err(e.into()),
         })?;
@@ -93,8 +96,21 @@ impl Db {
             return err(CANNOT, "this member is still copying its data from another one");
         }
         File::open(dir)?.sync_all()?;
-        Ok(n)
+        Ok((bytes + indexes, copied))
     }
+}
+/// Links the saved indexes and returns their bytes. The server only ever replaces or deletes these files, so what is linked is
+/// complete and stays as it is. They may be older than the log, or of collections that are dropped before the catalog is linked: a
+/// start on the backup looks at that as every start does (saved.rs), and builds what it can't use. So nothing that goes wrong here is
+/// a reason to have no backup, and nothing waits for a file that is just being written, or for these to be on disk.
+fn indexes(from: &Path, to: &Path) -> u64 {
+    let files = std::fs::read_dir(from).into_iter().flatten().flatten().map(|f| f.path());
+    let linked = files.filter(|f| f.extension().is_some_and(|x| x == "idx")).filter_map(|f| {
+        let new = to.join(f.file_name()?);
+        hard_link(&f, &new).ok()?;
+        Some(new.metadata().ok()?.len())
+    });
+    linked.sum()
 }
 /// Links a file that is only ever replaced, never changed. It need not be there.
 fn link(file: &Path, dir: &Path) -> io::Result<()> {
