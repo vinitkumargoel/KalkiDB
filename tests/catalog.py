@@ -2,15 +2,16 @@
 """Collections come, change and go on a disk whose flushes are slow, while other clients work. Once a client has the answer to a
 change, every other client must see it; a transaction that makes a collection is seen whole or not at all; a right that was
 taken is gone everywhere; and clients of other collections do not wait for the disk.
-usage: catalog.py <server binary> <fail.so> <port> [seconds] [seed]      (fail.so: see fail.c)"""
-import os, random, sys, threading, time
+usage: catalog.py <server binary> <port> [seconds] [seed]"""
+import random, sys, threading, time
 from pymongo.errors import OperationFailure
 from pymongo.read_concern import ReadConcern
 from pymongo.write_concern import WriteConcern
 from common.servers import Failed, Server
+from common.shims import shim
 
-binary, shim, port = sys.argv[1], os.path.abspath(sys.argv[2]), int(sys.argv[3])
-secs, seed = float(sys.argv[4]) if len(sys.argv) > 4 else 20, int(sys.argv[5]) if len(sys.argv) > 5 else 1
+binary, port = sys.argv[1], int(sys.argv[2])
+secs, seed = float(sys.argv[3]) if len(sys.argv) > 3 else 20, int(sys.argv[4]) if len(sys.argv) > 4 else 1
 bad, done, lock = [], {}, threading.Lock()
 def check(ok, what, info=""):
     with lock:
@@ -20,7 +21,7 @@ def check(ok, what, info=""):
 class Slow(Server):
     """On a disk whose flushes take `slow` ms."""
     def __init__(self, slow, *flags):
-        super().__init__(binary, *flags, port=port, env={"LD_PRELOAD": shim, "SLOW": str(slow)}); self.member = "--replSet" in flags
+        super().__init__(binary, *flags, port=port, env={"LD_PRELOAD": shim("fail"), "SLOW": str(slow)}); self.member = "--replSet" in flags
         if self.member: self.initiate()
     def end(self):
         try: self.finish(60); check(True, "the server lives")

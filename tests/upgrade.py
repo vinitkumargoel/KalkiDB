@@ -217,7 +217,7 @@ def rolling(old, new, port):
             try: c.shop.log.insert_one({"_id": n, "x": "x" * 200}); sure.append(n)
             except PyMongoError as e: errors.append(repr(e))
             n += 1
-    t = threading.Thread(target=write); t.start()
+    t = threading.Thread(target=write, daemon=True); t.start()
     def healthy():
         end = time.time() + 60
         while True:

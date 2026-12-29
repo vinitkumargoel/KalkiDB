@@ -1,13 +1,14 @@
 """Damages databases in many ways and checks what --repairTo makes of them.
 usage: repair.py <server binary> <port>   (env N: rounds, SEED, JOBS: how many at once)
 Every repair must open, hold only documents that were really written, tell of each one that is missing, old or back again,
-and leave the damaged directory as it was. Build the server with --features tiny-segments; fail.so (see fail.c) adds bad disk blocks."""
+and leave the damaged directory as it was. Build the server with --features tiny-segments; fail.c adds bad disk blocks, on Linux."""
 import hashlib, os, random, re, shutil, signal, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from common.servers import Server, home
+from common.shims import shim
 exe, port = sys.argv[1], int(sys.argv[2]); ROUNDS = range(int(os.environ.get("FROM", 0)), int(os.environ.get("N", 200))); N, SEED, JOBS = (int(os.environ.get(k, d)) for k, d in (("N", 200), ("SEED", 1), ("JOBS", 4)))
-root = home(); so = os.environ.get("FAILSO", os.path.dirname(os.path.abspath(__file__)) + "/fail.so")
-if not os.path.exists(so): print(f"no {so} (see fail.c): no page is made unreadable in these rounds", flush=True)
+root = home(); so = shim("fail") if sys.platform == "linux" else None
+if not so: print("not on Linux: no page is made unreadable in these rounds", flush=True)
 
 def start(data, at, *more):
     s = Server(exe, *more, port=at, dir=data); return s, s.client()
@@ -81,7 +82,7 @@ def one(r, base, ever, repl):
         if kind == "gone": os.remove(f)
         if kind == "copy" and f.endswith(".seg") and "00077" not in f: shutil.copy(f, d + "/00077.seg")
         if kind == "swap": g = f"{d}/{q.choice(segs(d))}"; (f.endswith(".seg") and g != f) and (os.rename(f, d + "/t"), os.rename(g, f), os.rename(d + "/t", g))
-        if kind == "page" and os.path.exists(so): env = {"LD_PRELOAD": so, "BADPAGE": f"{os.path.realpath(f)}:{at // 4096 * 4096}"} if f.endswith(".seg") else {}
+        if kind == "page" and so: env = {"LD_PRELOAD": so, "BADPAGE": f"{os.path.realpath(f)}:{at // 4096 * 4096}"} if f.endswith(".seg") else {}
     if env and not os.path.exists((b := env["BADPAGE"].rsplit(":", 1))[0]) or env and os.path.getsize(b[0]) <= max(int(b[1]), 64): env = {} # cut off since
     before = prints(d); code, said, report = repair(d, d + "-new", **env); assert code in (0, 2), (done, said); assert prints(d) == before, (done, "the damaged directory was changed"); assert not env or "the disk cannot read" in report, (done, report)
     bad = check(done, d + "-new", ever, code, said, report, port + 10 + r % 1000); shutil.rmtree(d); shutil.rmtree(d + "-new"); return code, bad, "Where it is not known" in report

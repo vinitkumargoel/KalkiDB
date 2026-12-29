@@ -2,7 +2,7 @@
 A short workload runs once to see which calls it makes, such as the first fsync of a segment or the third rename of a new catalog. Then it runs
 again for each of them: once with only that call failing, once with all later ones of its kind failing too, as on a disk that stays full. After
 an error the server may refuse or stop with a message. What it confirmed must be there, now and after a restart; what it refused must not.
-usage: sweep.py <server binary> <sweep.so> <first port> [scenario]...
+usage: sweep.py <server binary> <first port> [scenario]...
   new      a directory that doesn't exist yet
   reopen   one whose server was killed in the middle of a write
   set      a replica set of one member, whose log also holds the changes to collections, and transactions
@@ -13,10 +13,11 @@ import collections, concurrent.futures as cf, errno, os, shutil, signal, subproc
 import pymongo
 from pymongo.errors import AutoReconnect, NetworkTimeout, OperationFailure, PyMongoError
 from common import servers
+from common.shims import shim
 
-exe, so, first_port = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]), int(sys.argv[3])
+exe, so, first_port = os.path.abspath(sys.argv[1]), shim("sweep"), int(sys.argv[2])
 SCENARIOS = {"new": (False, False), "reopen": (False, True), "set": (True, False), "resume": (True, True)}   # in a set? on what a kill left?
-chosen = sys.argv[4:] or list(SCENARIOS)
+chosen = sys.argv[3:] or list(SCENARIOS)
 JOBS, ONLY = int(os.environ.get("JOBS", 3 * (os.cpu_count() or 1))), os.environ.get("ONLY")
 root = tempfile.mkdtemp(prefix="sweep", dir="/dev/shm" if os.access("/dev/shm", os.W_OK) and shutil.disk_usage("/dev/shm").free > 2 << 30 else None)
 FOREVER = 10**9

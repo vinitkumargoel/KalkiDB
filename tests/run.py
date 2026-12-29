@@ -42,10 +42,8 @@ class Check:
 PYTHON = sys.executable
 CARGO_TEST = ["cargo", "test", "--locked", "--workspace"]
 LIBRARY_TEST = ["cargo", "test", "--locked", "-p", "kalkidb-library", "--lib"]   # what only the library has; its other tests are the server's
-SHIMS = [["cc", "-shared", "-fPIC", "-O2", "-w", "-o", f"{WORK}/{f}.so", f"tests/{f}.c", "-ldl"] for f in ("sweep", "fail", "powercut")]
 
 BUILDS = {
-    "shims": Build(SHIMS),
     "tiny": Build([["cargo", "build", "--locked", "--features", "tiny-segments"]], {"debug/kalkidb": "tiny"}),
     "plain": Build([["cargo", "build", "--locked"]], {"debug/kalkidb": "plain"}),
     "library": Build([["cargo", "build", "--locked", "-p", "kalkidb-library"]], {"debug/libkalkidb.so": "libkalkidb.so", "debug/libkalkidb.a": "libkalkidb.a"}),
@@ -56,16 +54,16 @@ BUILDS = {
 }
 
 CHECKS = {
-    "sweep": Check("every system call fails in turn", [[PYTHON, "tests/sweep.py", f"{WORK}/tiny", f"{WORK}/sweep.so", "{port}"]],
-                   ["tiny", "shims"], r"^\w+: (?:OK|\d+ WRONG), \d+ failures", share=.25, linux=True),
+    "sweep": Check("every system call fails in turn", [[PYTHON, "tests/sweep.py", f"{WORK}/tiny", "{port}"]],
+                   ["tiny"], r"^\w+: (?:OK|\d+ WRONG), \d+ failures", share=.25, linux=True),
     "unit": Check("unit tests and the Rust package", [CARGO_TEST, [*LIBRARY_TEST, "parameters_can"]],
                   ["tests"], r"(\d+) passed", share=.5),
     "embed": Check("the library and the Rust engine compile", [["cargo", "check", "--locked", "-p", "kalkidb-library", "-p", "kalkidb-engine"]], ["tests"], share=.5),
     "bugs": Check("bugs that were fixed", [[PYTHON, "tests/bugs/run.py", f"{WORK}/tiny", "-j", str(max(2, CORES * 3 // 4))]], ["tiny"], share=.5),
     "disk": Check("random failing calls and damaged files", [[PYTHON, "tests/disk.py", f"{WORK}/tiny", "{port}", "fail", "damage"]],
-                  ["tiny", "shims"], r"^(?:fail|damage): .*", share=.25, env={"FAILSO": f"{WORK}/fail.so"}, linux=True),
-    "crash": Check("a minute of kills and power cuts", [[PYTHON, "tests/crash.py", f"{WORK}/tiny", f"{WORK}/powercut.so", "{port}", "60"]],
-                   ["tiny", "shims"], share=.5, linux=True),
+                  ["tiny"], r"^(?:fail|damage): .*", share=.25, linux=True),
+    "crash": Check("a minute of kills and power cuts", [[PYTHON, "tests/crash.py", f"{WORK}/tiny", "{port}", "60"]],
+                   ["tiny"], share=.5, linux=True),
     "kept": Check("data of older versions", [[PYTHON, "tests/upgrade.py", "--kept", f"{WORK}/plain", "{port}"]], ["plain"], share=.25),
     "node": Check("the Node.js package", [["npm", "install", "--no-audit", "--no-fund", "--no-package-lock"], ["npm", "run", "build"], ["npm", "test"]],
                   ["library"], r"^\S* ?((?:pass|fail) \d+)$", share=.5, env={"KALKIDB_LIBRARY": f"{WORK}/libkalkidb.a"}, folder=f"{ROOT}/packages/node", linux=True),

@@ -1,6 +1,6 @@
 // Preloaded into the server by sweep.py. Counts the calls that touch the database directory, for each kind of call and file apart ("fsync
 // catalog.new"), and makes those that $SWEEP names fail: SWEEP=<call> <file>:<which one>:<errno>:<how many>. $SWEEP_DIR is the directory, and
-// $SWEEP_SEEN a file that gets a line for every call. Build: cc -shared -fPIC -O2 -o sweep.so sweep.c -ldl
+// $SWEEP_SEEN a file that gets a line for every call.
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <dirent.h>

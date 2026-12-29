@@ -3,16 +3,17 @@ answered writes must survive), or the power goes (powercut.c: everything flushed
 what survives must be a prefix of what each client did). An index that two clients ask for at once must survive as soon as one of
 them has its answer. Saved indexes (*.idx) come through a power cut whole, torn, old or not at all.
 Now and then it is stopped in the ordinary way. Every third server has a disk as slow as a hard disk, for which the log is written in another way.
-usage: crash.py <server binary> <powercut.so> <port> [seconds] [seed]      (env ARGS: more options for the server, such as --compress)
+usage: crash.py <server binary> <port> [seconds] [seed]      (env ARGS: more options for the server, such as --compress)
 Build the server with --features tiny-segments, so segments fill up, get cleaned and are reused within seconds."""
 import os, random, shutil, signal, sys, threading, time
 import pymongo
 from pymongo.write_concern import WriteConcern
 from common.servers import Server, fail, home
+from common.shims import shim
 
 more = os.environ.get("ARGS", "").split()  # such as --compress
-binary, shim, port = sys.argv[1], os.path.abspath(sys.argv[2]), int(sys.argv[3])
-secs, seed = float(sys.argv[4]) if len(sys.argv) > 4 else 60, int(sys.argv[5]) if len(sys.argv) > 5 else 1
+binary, port = sys.argv[1], int(sys.argv[2])
+secs, seed = float(sys.argv[3]) if len(sys.argv) > 3 else 60, int(sys.argv[4]) if len(sys.argv) > 4 else 1
 R = random.Random(seed)
 root = home()
 data, shadow = root + "/data", root + "/shadow"
@@ -26,7 +27,7 @@ def start():
     if os.path.exists(data): shutil.copytree(data, shadow)
     else: os.mkdir(shadow)
     starts[0] += 1; slow = {"SLOWFLUSH": "4000"} if starts[0] % 3 == 0 else {}
-    s = Server(binary, *more, port=port, dir=data, env={"LD_PRELOAD": shim, "SHADOW": shadow, **slow}, start=False)
+    s = Server(binary, *more, port=port, dir=data, env={"LD_PRELOAD": shim("powercut"), "SHADOW": shadow, **slow}, start=False)
     if not s.start(20): fail(f"seed {seed}: does not start: " + s.log()[-600:])
     return s, s.client(retryReads=True, serverSelectionTimeoutMS=300)
 

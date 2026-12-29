@@ -2,16 +2,16 @@
 """Checks that faults found by reading other databases stay fixed. Each once hid damage, lost confirmed writes, kept a
 server from starting or made it very slow.
 usage: faults.py <server binary> <free port> [section]...      sections: damage catalog power page memory plan copy
-Build the server with --features tiny-segments, "catalog" needs fail.so (see fail.c) here or in FAILSO, and
-"power" powercut.so (see powercut.c) here or in POWERSO. Uses 2 ports. MB=<megabytes>: what the server may have in "memory".
+Build the server with --features tiny-segments. "catalog" and "power" need Linux. Uses 2 ports. MB=<megabytes>: what the server may have in "memory".
 A few sizes from 246 on once ended it, others did not."""
 import glob, os, random, resource, shutil, signal, struct, sys, threading, time
 import pymongo
 from pymongo.errors import OperationFailure, PyMongoError
 from common.servers import Server, home, until
+from common.shims import shim
 
 exe, port, wanted = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
-here = os.path.dirname(os.path.abspath(__file__)); root = home(); bad = done = 0
+root = home(); bad = done = 0
 def check(ok, what):
     global bad, done
     done += 1
@@ -67,7 +67,7 @@ def damage():
 
 def catalog():
     """When nobody knows whether the disk has the new catalog, going on with the old one loses what follows."""
-    so = os.environ.get("FAILSO", here + "/fail.so"); assert os.path.exists(so), f"build {so} first, see fail.c"; stopped = 0
+    so = shim("fail"); stopped = 0
     for what in ("drop", "unique"):
         for n in range(14):
             s = Faulty(f"catalog-{what}-{n}", LD_PRELOAD=so, FAIL=f"fsync:{n}:5"); ok = set()
@@ -91,7 +91,7 @@ def catalog():
 
 def power():
     """A killed server leaves files that no flush has reached. A power cut after the restart must not take what was confirmed in between."""
-    so = os.environ.get("POWERSO", here + "/powercut.so"); assert os.path.exists(so), f"build {so} first, see powercut.c"
+    so = shim("powercut")
     for n in range(12):
         shadow = f"{root}/shadow{n}"; os.mkdir(shadow); s = Faulty(f"power{n}", LD_PRELOAD=so, SHADOW=shadow)
         k = s.c.t.get_collection("c", write_concern=pymongo.WriteConcern(j=True)); k.insert_one({"_id": "before"})

@@ -123,8 +123,7 @@ To run the sweep alone, which takes about five minutes on four cores:
 
 ```bash
 cargo build --features tiny-segments
-cc -shared -fPIC -O2 -o target/sweep.so tests/sweep.c -ldl
-python3 tests/sweep.py target/debug/kalkidb target/sweep.so 21000
+python3 tests/sweep.py target/debug/kalkidb 21000
 ```
 
 A build with `tiny-segments` also says of one document in 16 that it is not in memory, so that all tests try what happens while the disk is read.
@@ -134,7 +133,7 @@ Its members keep their questions for records open ([how](replication.md#replicat
 It prints each failure that broke a promise in a form that repeats it alone. `new` is the situation it happened in:
 
 ```bash
-ONLY="fsync directory:6:5:1" python3 tests/sweep.py target/debug/kalkidb target/sweep.so 21000 new
+ONLY="fsync directory:6:5:1" python3 tests/sweep.py target/debug/kalkidb 21000 new
 ```
 
 ## The last run with columns

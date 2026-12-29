@@ -1,7 +1,7 @@
 """Takes the disk and the memory away from the server and checks that nothing it confirmed is lost.
 usage: disk.py <server binary> <port> <section>...   sections: full fail damage memory cold   (env N: rounds, SEED)
   full    a small disk fills up: writes are refused, reads and deletes go on, and space freed is used again
-  fail    fail.so (see fail.c) makes one system call fail at a random moment
+  fail    fail.c makes one system call fail at a random moment
   damage  random bytes, cut-off, missing and swapped files: the server says so or starts with nothing wrong in what it has
   memory  a 160 MB memory limit with ten times that in data and heavy queries (needs cgroups)
   cold    data three times the memory the server sees, scattered by updates: starts, index builds, sorts on _id and drops find
@@ -11,9 +11,10 @@ import os, random, shutil, signal, subprocess, sys, threading, time
 import bson, pymongo
 from pymongo.errors import AutoReconnect, OperationFailure
 from common.servers import ALL, Server, home
+from common.shims import shim
 exe, port, sections = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
 N, SEED = int(os.environ.get("N", 40)), int(os.environ.get("SEED", 1)); R = random.Random(SEED)
-root = home(); here = os.path.dirname(os.path.abspath(__file__))
+root = home()
 
 def start(data, wait=20, wrap=(), **env):
     """The server and a client, or the server's last words when it would not start."""
@@ -58,7 +59,7 @@ def full():
     no_panic("full")
 
 def fail():
-    so = os.environ.get("FAILSO", here + "/fail.so"); assert os.path.exists(so), f"build {so} first, see fail.c"
+    so = shim("fail")
     seen = {"stopped": 0, "refused": 0, "never happened": 0}
     for r in range(N):
         data = f"{root}/f{r}"; call = R.choice(["pwrite", "fsync", "fdatasync", "fallocate", "ftruncate", "mmap", "rename"])
