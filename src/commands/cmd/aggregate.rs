@@ -64,8 +64,9 @@ pub fn may_run(cx: &mut Cx, stages: &[Stage], at: &At) -> Res<()> {
     parse::rights(stages, at, &mut cx.needs);
     cx.needs.clone().iter().try_for_each(|(db, c, act)| cx.need(On::Ns(db, c), act))
 }
-/// Refuses a view that is on too many others, or reads such a one, before anything runs.
-fn deep(cx: &Cx, db: &str, name: &str, seen: &mut Vec<String>) -> Res<()> {
+/// Refuses a view that is on too many others, or reads such a one, before anything runs. The one that the
+/// pipeline itself is on, `from`, needs no name in the message.
+fn deep(cx: &Cx, from: Option<&str>, db: &str, name: &str, seen: &mut Vec<String>) -> Res<()> {
     let ns = format!("{db}.{name}");
     if seen.contains(&ns) {
         return Ok(());
@@ -75,10 +76,11 @@ fn deep(cx: &Cx, db: &str, name: &str, seen: &mut Vec<String>) -> Res<()> {
     while let Some(v) = find_any(&cx.srv.db, &cx.run, &on)?.and_then(|c| c.options().view.clone()) {
         depth += 1;
         if depth >= 20 {
-            return err(VIEW_DEPTH_LIMIT_EXCEEDED, format!("Failed to resolve view '{ns} :: caused by :: View depth too deep or view cycle detected; maximum depth is 20"));
+            let which = if db == cx.db && Some(name) == from { String::new() } else { format!("Failed to resolve view '{ns} :: caused by :: ") };
+            return err(VIEW_DEPTH_LIMIT_EXCEEDED, format!("{which}View depth too deep or view cycle detected; maximum depth is 20"));
         }
         for (db, c, _) in reads(db, &v.on, &El { t: ARRAY, key: b"", v: &v.pipeline })?.iter().filter(|r| r.2 == "find") {
-            deep(cx, db, c, seen)?;
+            deep(cx, from, db, c, seen)?;
         }
         on = format!("{db}.{}", v.on);
     }
@@ -118,7 +120,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
             return err(OPTION_NOT_SUPPORTED_ON_VIEW, format!("Cannot override a view's default collation{ns}"));
         }
     }
-    read.iter().filter(|r| r.2 == "find").try_for_each(|r| deep(cx, &r.0, &r.1, &mut vec![]))?;
+    read.iter().filter(|r| r.2 == "find").try_for_each(|r| deep(cx, from, &r.0, &r.1, &mut vec![]))?;
     if srv.auth {
         may_run(cx, &stages, &at)?;
     }
