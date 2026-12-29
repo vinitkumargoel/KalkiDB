@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 const WORD: usize = 64;
 /// Rows of a zone, for which a column of numbers knows the least and the greatest.
 const ZONE: usize = 4096;
+/// Words a filter looks at together. A zone has a whole number of these.
+const BLOCK: usize = 16;
 /// Collections with fewer documents are read as fast without this.
 pub const LEAST: usize = if cfg!(feature = "tiny-segments") { 8 } else { 4096 };
 /// So many times as many documents as there are have to be read for a field before it gets a column.
@@ -1761,6 +1763,22 @@ impl Test<'_> {
             Test::Codes(..) | Test::Bits(..) | Test::Whole(..) | Test::Real(..) | Test::Each(..) | Test::There(..) => s.cols.iter().all(|c| c.odd == 0),
         }
     }
+    /// What it says of each of so many words from `w` on, all in one zone. A range of numbers is looked for in all of them at once.
+    fn words(&self, w: usize, out: &mut [Two]) {
+        let mut found = [0; BLOCK];
+        let (n, tags) = match self {
+            Test::Whole(n, lo, hi, tags) => {
+                whole(n, w, *lo, *hi, &mut found[..out.len()]);
+                (n, tags)
+            }
+            Test::Real(n, lo, hi, tags) => {
+                real(n, w, *lo, *hi, &mut found[..out.len()]);
+                (n, tags)
+            }
+            _ => return out.iter_mut().enumerate().for_each(|(i, o)| *o = self.word(w + i)),
+        };
+        out.iter_mut().zip(found).enumerate().for_each(|(i, (o, x))| *o = tagged(n, (w + i) * WORD, x, tags));
+    }
     /// What it says of the 64 rows of a word.
     fn word(&self, w: usize) -> Two {
         let at = w * WORD;
@@ -1809,22 +1827,10 @@ impl Test<'_> {
                 let sure = simd::among(c, bits);
                 (sure, sure | simd::eq16(c, ODD))
             }
-            Test::Whole(n, lo, hi, tags) => {
-                let (a, b) = n.zones.get(at / ZONE).copied().unwrap_or(EMPTY_I);
-                let x = if (a as i64) > *hi || (b as i64) < *lo {
-                    0
-                } else if a as i64 >= *lo && b as i64 <= *hi {
-                    !0
-                } else {
-                    simd::whole(n.vals[at..at + WORD].try_into().unwrap(), *lo, *hi)
-                };
-                tagged(n, at, x, tags)
-            }
-            Test::Real(n, lo, hi, tags) => {
-                let (a, b) = n.zones.get(at / ZONE).copied().unwrap_or(EMPTY_F);
-                // (a zone does not know of NaN, so that it can only say no)
-                let x = if f64::from_bits(a) > *hi || f64::from_bits(b) < *lo { 0 } else { simd::real(n.vals[at..at + WORD].try_into().unwrap(), *lo, *hi) };
-                tagged(n, at, x, tags)
+            Test::Whole(..) | Test::Real(..) => {
+                let mut one = [(0, 0)];
+                self.words(w, &mut one);
+                one[0]
             }
             Test::Each(n, p) => {
                 let (mut sure, mut odd) = (0, 0);
@@ -1845,13 +1851,32 @@ impl Test<'_> {
         }
     }
 }
+/// Which numbers lie from `lo` to `hi`, for so many words from `w` on, all in one zone.
+#[inline]
+fn whole(n: &Num, w: usize, lo: i64, hi: i64, out: &mut [u64]) {
+    let at = w * WORD;
+    let (a, b) = n.zones.get(at / ZONE).copied().unwrap_or(EMPTY_I);
+    if (a as i64) > hi || (b as i64) < lo {
+        out.fill(0);
+    } else if a as i64 >= lo && b as i64 <= hi {
+        out.fill(!0);
+    } else {
+        simd::whole(&n.vals[at..at + out.len() * WORD], lo, hi, out);
+    }
+}
+#[inline]
+fn real(n: &Num, w: usize, lo: f64, hi: f64, out: &mut [u64]) {
+    let at = w * WORD;
+    let (a, b) = n.zones.get(at / ZONE).copied().unwrap_or(EMPTY_F);
+    // (a zone does not know of NaN, so that it can only say no)
+    if f64::from_bits(a) > hi || f64::from_bits(b) < lo { out.fill(0) } else { simd::real(&n.vals[at..at + out.len() * WORD], lo, hi, out) }
+}
 /// Corrects what was found for the numbers of 64 rows where these have no plain number.
 #[inline]
 fn tagged(n: &Num, at: usize, x: u64, ok: &[bool; 5]) -> Two {
     let Some(t) = &n.tags else { return (x, x) };
     let t: &[u8; WORD] = t[at..at + WORD].try_into().unwrap();
-    let is = |tag| simd::eq8(t, tag);
-    let (none, nil, other) = (is(NONE), is(NIL), is(OTHER));
+    let [none, nil, other] = simd::eq8(t, [NONE, NIL, OTHER]);
     let put = |on: bool, m: u64| if on { m } else { 0 };
     let sure = x & !(none | nil | other) | put(ok[NONE as usize], none) | put(ok[NIL as usize], nil);
     (sure, sure | other)
@@ -1879,19 +1904,23 @@ mod simd {
         // SAFETY: they are there, see above, and need not be aligned.
         unsafe { _mm256_loadu_si256(v.as_ptr().cast::<__m256i>().add(i)) }
     }
-    pub fn eq8(v: &[u8; 64], want: u8) -> u64 {
+    /// Looks for several values at once.
+    pub fn eq8<const N: usize>(v: &[u8; 64], want: [u8; N]) -> [u64; N] {
         #[cfg(target_arch = "x86_64")]
         if can() {
             #[target_feature(enable = "avx2")]
-            fn fast(v: &[u8; 64], want: u8) -> u64 {
-                let w = _mm256_set1_epi8(want as i8);
-                let half = |i| _mm256_movemask_epi8(_mm256_cmpeq_epi8(load(v, i), w)) as u32 as u64;
-                half(0) | half(1) << 32
+            fn fast<const N: usize>(v: &[u8; 64], want: [u8; N]) -> [u64; N] {
+                let (a, b) = (load(v, 0), load(v, 1));
+                want.map(|x| {
+                    let w = _mm256_set1_epi8(x as i8);
+                    let half = |v| _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, w)) as u32 as u64;
+                    half(a) | half(b) << 32
+                })
             }
             // SAFETY: the processor has these instructions.
             return unsafe { fast(v, want) };
         }
-        each(v, |x| x == want)
+        want.map(|w| each(v, |x| x == w))
     }
     pub fn eq16(v: &[u16; 64], want: u16) -> u64 {
         #[cfg(target_arch = "x86_64")]
@@ -1948,42 +1977,51 @@ mod simd {
         }
         each(v, |x| x == want)
     }
-    /// Whole numbers from lo to hi.
-    pub fn whole(v: &[u64; 64], lo: i64, hi: i64) -> u64 {
+    /// Whole numbers from lo to hi, for so many times 64 values.
+    pub fn whole(v: &[u64], lo: i64, hi: i64, out: &mut [u64]) {
+        assert!(v.len() == out.len() * 64);
+        if lo > hi {
+            return out.fill(0);
+        }
         #[cfg(target_arch = "x86_64")]
         if can() {
             #[target_feature(enable = "avx2")]
-            fn fast(v: &[u64; 64], lo: i64, hi: i64) -> u64 {
-                let (lo, hi) = (_mm256_set1_epi64x(lo), _mm256_set1_epi64x(hi));
-                let out = (0..16).fold(0, |m, i| {
-                    let x = load(v, i);
-                    let out = _mm256_or_si256(_mm256_cmpgt_epi64(lo, x), _mm256_cmpgt_epi64(x, hi));
-                    m | (_mm256_movemask_pd(_mm256_castsi256_pd(out)) as u64) << (4 * i)
-                });
-                !out
+            fn fast(v: &[u64], lo: i64, hi: i64, out: &mut [u64]) {
+                // One comparison does for both ends: counted from lo without a sign, what lies below it is larger than all that is in
+                // the range. The instruction compares with a sign, so both sides are moved by half of all numbers.
+                let (from, most) = (_mm256_set1_epi64x(lo ^ i64::MIN), _mm256_set1_epi64x(hi.wrapping_sub(lo) ^ i64::MIN));
+                for (v, o) in v.as_chunks::<64>().0.iter().zip(out) {
+                    *o = !(0..16).fold(0, |m, i| {
+                        let above = _mm256_cmpgt_epi64(_mm256_sub_epi64(load(v, i), from), most);
+                        m | (_mm256_movemask_pd(_mm256_castsi256_pd(above)) as u64) << (4 * i)
+                    });
+                }
             }
             // SAFETY: the processor has these instructions.
-            return unsafe { fast(v, lo, hi) };
+            return unsafe { fast(v, lo, hi, out) };
         }
-        each(v, |x| (lo..=hi).contains(&(x as i64)))
+        v.as_chunks::<64>().0.iter().zip(out).for_each(|(v, o)| *o = each(v, |x| (lo..=hi).contains(&(x as i64))));
     }
-    /// Doubles from lo to hi, given as their bits. NaN is never among them.
-    pub fn real(v: &[u64; 64], lo: f64, hi: f64) -> u64 {
+    /// The same for doubles, given as their bits. NaN is never among them.
+    pub fn real(v: &[u64], lo: f64, hi: f64, out: &mut [u64]) {
+        assert!(v.len() == out.len() * 64);
         #[cfg(target_arch = "x86_64")]
         if can() {
             #[target_feature(enable = "avx2")]
-            fn fast(v: &[u64; 64], lo: f64, hi: f64) -> u64 {
+            fn fast(v: &[u64], lo: f64, hi: f64, out: &mut [u64]) {
                 let (lo, hi) = (_mm256_set1_pd(lo), _mm256_set1_pd(hi));
-                (0..16).fold(0, |m, i| {
-                    let x = _mm256_castsi256_pd(load(v, i));
-                    let is = _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(x, lo), _mm256_cmp_pd::<_CMP_LE_OQ>(x, hi));
-                    m | (_mm256_movemask_pd(is) as u64) << (4 * i)
-                })
+                for (v, o) in v.as_chunks::<64>().0.iter().zip(out) {
+                    *o = (0..16).fold(0, |m, i| {
+                        let x = _mm256_castsi256_pd(load(v, i));
+                        let is = _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(x, lo), _mm256_cmp_pd::<_CMP_LE_OQ>(x, hi));
+                        m | (_mm256_movemask_pd(is) as u64) << (4 * i)
+                    });
+                }
             }
             // SAFETY: the processor has these instructions.
-            return unsafe { fast(v, lo, hi) };
+            return unsafe { fast(v, lo, hi, out) };
         }
-        each(v, |x| (lo..=hi).contains(&f64::from_bits(x)))
+        v.as_chunks::<64>().0.iter().zip(out).for_each(|(v, o)| *o = each(v, |x| (lo..=hi).contains(&f64::from_bits(x))));
     }
 }
 
@@ -2038,22 +2076,27 @@ impl<'a> Pick<'a> {
     /// Gives the number of documents there.
     fn matches(&self, from: usize, to: usize, f: &mut dyn FnMut(usize, u64) -> Res<()>) -> Res<u64> {
         let mut docs = 0;
-        for w in from / WORD..to.div_ceil(WORD) {
-            let live = self.s.live[w] & within(w, from, to);
-            docs += live.count_ones() as u64;
-            let (sure, may) = self.test.word(w);
-            let (mut hits, mut ask) = (live & sure, live & may & !sure);
-            while ask != 0 {
-                let i = ask.trailing_zeros() as usize;
-                ask &= ask - 1;
-                let Some(doc) = self.d.doc(self.log, (w * WORD + i) as u32) else { continue };
-                work::spend(2)?;
-                hits |= ((if self.exact { self.m.check(doc)? } else { self.m.matches(doc) }) as u64) << i;
+        let (mut said, mut at, end) = ([(0, 0); BLOCK], from / WORD, to.div_ceil(WORD));
+        while at < end {
+            let said = &mut said[..(BLOCK - at % BLOCK).min(end - at)];
+            self.test.words(at, said);
+            for (w, (sure, may)) in (at..).zip(&*said) {
+                let live = self.s.live[w] & within(w, from, to);
+                docs += live.count_ones() as u64;
+                let (mut hits, mut ask) = (live & sure, live & may & !sure);
+                while ask != 0 {
+                    let i = ask.trailing_zeros() as usize;
+                    ask &= ask - 1;
+                    let Some(doc) = self.d.doc(self.log, (w * WORD + i) as u32) else { continue };
+                    work::spend(2)?;
+                    hits |= ((if self.exact { self.m.check(doc)? } else { self.m.matches(doc) }) as u64) << i;
+                }
+                work::spend(4)?;
+                if hits != 0 {
+                    f(w, hits)?;
+                }
             }
-            work::spend(4)?;
-            if hits != 0 {
-                f(w, hits)?;
-            }
+            at += said.len();
         }
         work::check()?;
         Ok(docs)
@@ -2153,14 +2196,21 @@ pub fn first(p: &Pick, part: std::ops::Range<usize>, path: &str, down: bool, top
             return Ok(());
         }
         if let (Some(x), Body::Num(n)) = (edge, &c.body) {
-            let v: &[u64; WORD] = n.vals[w * WORD..(w + 1) * WORD].try_into().unwrap();
-            let (real, whole) = (f64::from_bits(x), x as i64);
+            let v = &n.vals[w * WORD..(w + 1) * WORD];
+            let one = |find: &dyn Fn(&mut [u64])| {
+                let mut found = [0];
+                find(&mut found);
+                found[0]
+            };
+            let real = |lo, hi| one(&|o| simd::real(v, lo, hi, o));
+            let whole = |lo, hi| one(&|o| simd::whole(v, lo, hi, o));
+            let (edge, all) = (f64::from_bits(x), f64::INFINITY);
             // others than plain numbers come first in one direction, and last in the other
             bits &= match (n.is_double(), down) {
-                (true, true) => simd::real(v, real, f64::INFINITY),
-                (true, false) => simd::real(v, f64::NEG_INFINITY, real) | !simd::real(v, f64::NEG_INFINITY, f64::INFINITY),
-                (false, true) => simd::whole(v, whole, i64::MAX),
-                (false, false) => simd::whole(v, i64::MIN, whole),
+                (true, true) => real(edge, all),
+                (true, false) => real(-all, edge) | !real(-all, all),
+                (false, true) => whole(x as i64, i64::MAX),
+                (false, false) => whole(i64::MIN, x as i64),
             };
         }
         while bits != 0 {
@@ -2381,21 +2431,28 @@ mod tests {
     #[test]
     fn rows_are_found_64_at_a_time() {
         let bit = |i: usize, is: bool| (is as u64) << i;
+        let whole = |r: u64| [r % 9, u64::MAX - r % 9, i64::MIN as u64, i64::MAX as u64][r as usize / 9 % 4];
+        let real = |r: u64| [r as f64 % 7.0 - 3.0, f64::NAN, -0.0, f64::INFINITY, -f64::INFINITY][r as usize / 9 % 5].to_bits();
         for _ in 0..500 {
             let b = some(|r| (r % 5) as u8);
-            assert_eq!(simd::eq8(&b, 3), (0..64).fold(0, |m, i| m | bit(i, b[i] == 3)));
+            assert_eq!(simd::eq8(&b, [3, 0]), [3, 0].map(|x| (0..64).fold(0, |m, i| m | bit(i, b[i] == x))));
             let c = some(|r| (r % 300) as u16);
             assert_eq!(simd::eq16(&c, c[9]), (0..64).fold(0, |m, i| m | bit(i, c[i] == c[9])));
             let (c, set) = (some(|r| (r % 256) as u16), std::array::from_fn(|_| (random() * 256.0) as u8));
             assert_eq!(simd::among(&c, &set), (0..64).fold(0, |m, i| m | bit(i, set[c[i] as usize / 8] >> (c[i] % 8) & 1 != 0)));
             let h = some(|r| (r % 3) as u32 * 0x4000_0001);
             assert_eq!(simd::eq32(&h, h[5]), (0..64).fold(0, |m, i| m | bit(i, h[i] == h[5])));
-            let w = some(|r| [r % 9, u64::MAX - r % 9, i64::MIN as u64, i64::MAX as u64][r as usize / 9 % 4]);
+            // numbers are looked for in several times 64
+            let mut found = [0; 2];
+            let word = |i: usize, is: &dyn Fn(usize) -> bool| (0..64).fold(0, |m, k| m | bit(k, is(i * 64 + k)));
+            let w = [some(whole), some(whole)].concat();
             let (lo, hi) = (w[1] as i64, w[2] as i64);
-            assert_eq!(simd::whole(&w, lo, hi), (0..64).fold(0, |m, i| m | bit(i, lo <= w[i] as i64 && w[i] as i64 <= hi)));
-            let x = some(|r| [r as f64 % 7.0 - 3.0, f64::NAN, -0.0, f64::INFINITY, -f64::INFINITY][r as usize / 9 % 5].to_bits());
+            simd::whole(&w, lo, hi, &mut found);
+            assert_eq!(found, [0, 1].map(|i| word(i, &|k| lo <= w[k] as i64 && w[k] as i64 <= hi)));
+            let x = [some(real), some(real)].concat();
             let (lo, hi) = (f64::from_bits(x[1]), f64::from_bits(x[2]));
-            assert_eq!(simd::real(&x, lo, hi), (0..64).fold(0, |m, i| m | bit(i, lo <= f64::from_bits(x[i]) && f64::from_bits(x[i]) <= hi)));
+            simd::real(&x, lo, hi, &mut found);
+            assert_eq!(found, [0, 1].map(|i| word(i, &|k| lo <= f64::from_bits(x[k]) && f64::from_bits(x[k]) <= hi)));
         }
     }
     /// Values of every type have the places that they have when documents are sorted, or it is known that they may not.
