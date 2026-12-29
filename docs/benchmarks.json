@@ -1,6 +1,6 @@
 {
  "about": "The numbers of docs/benchmarks.md, docs/sqlite.md and docs/small-servers.md, for programs. Change them here and there together.",
- "kalkidb": {"commit": "9625c25", "build": "tuned (tools/tuned.sh) as a server, cargo build --release as a library", "measured": "2026-12-29"},
+ "kalkidb": {"commit": "9625c25", "commit_note": "Rows with a commit of their own are for that one.", "build": "tuned (tools/tuned.sh) as a server, cargo build --release as a library", "measured": "2026-12-29"},
  "others": {"mongodb": "9.0.9", "documentdb": "1.3.0", "sqlite": "3.54.1", "measured": "2026-12-26 to 2026-12-28"},
  "method": "KalkiDB's figures are estimates for the machine on which the others were measured: the published figure times new / old, where the old and the new KalkiDB took turns on another, faster machine. Only the section 'check' has both sides measured on one machine on one day. Say so where the numbers are shown.",
  "kalkidb_times_better_than_note": "How many times as fast, as small or as quick KalkiDB is, worked out from the rounded values. Below 1, the other one is ahead.",
@@ -16,8 +16,9 @@
      "label": "Bulk load, documents/s",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 1076000, "mongodb": 339200, "documentdb": 180800},
-     "kalkidb_times_better_than": {"mongodb": 3.17, "documentdb": 5.95}
+     "commit": "c80b6b1",
+     "values": {"kalkidb": 1179000, "mongodb": 339200, "documentdb": 180800},
+     "kalkidb_times_better_than": {"mongodb": 3.48, "documentdb": 6.52}
     },
     {
      "id": "server.read-by-id-64-connections",
@@ -565,8 +566,9 @@
      "label": "Bulk load, documents",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 799200, "sqlite": 756800, "sqlite_json": 40500},
-     "kalkidb_times_better_than": {"sqlite": 1.06, "sqlite_json": 19.7}
+     "commit": "c80b6b1",
+     "values": {"kalkidb": 926800, "sqlite": 756800, "sqlite_json": 40500},
+     "kalkidb_times_better_than": {"sqlite": 1.22, "sqlite_json": 22.9}
     }
    ]
   },

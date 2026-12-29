@@ -15,6 +15,8 @@
 //!
 //! In a packed segment (see packed.rs) the changes go over a block whenever it is unpacked, and over those that are unpacked already.
 //!
+//! Where the newest segment is written through its map ([sys::DIRECT], Windows), all documents are written whole.
+//!
 //! Segments that may hold patches have the feature PATCHED. Programs that don't know it would show the documents as they were.
 use super::*;
 
@@ -165,7 +167,7 @@ impl Log {
     pub fn patch(&self, coll: u32, rid: u32, off: u64, was: Option<u64>, edits: &[Edit]) -> Res<Option<u64>> {
         let (slot, doc) = ((off / SEG) as usize, off % SEG + RHDR as u64);
         let base = self.rec(off);
-        if base.data.len() < LEAST || self.format(slot) < FORMAT || !base.tail.is_empty() {
+        if sys::DIRECT || base.data.len() < LEAST || self.format(slot) < FORMAT || !base.tail.is_empty() {
             return Ok(None);
         }
         let old = match was {
@@ -210,7 +212,7 @@ impl Log {
         }
         if !t.patched {
             if self.tight() {
-                return Err(io::Error::from_raw_os_error(libc::ENOSPC).into());
+                return Err(sys::disk_full().into());
             }
             t.patching = true;
             self.roll(&mut t)?;
@@ -306,7 +308,7 @@ impl Log {
                 if shown {
                     // SAFETY: a page of a private mapping of a file, which comes back as the file has it. No other document that
                     // is in use has changes there.
-                    unsafe { libc::madvise(self.addr(slot as u64 * SEG + p as u64 * PAGE).cast(), PAGE as usize, libc::MADV_DONTNEED) };
+                    unsafe { sys::disown(self.addr(slot as u64 * SEG + p as u64 * PAGE), PAGE as usize) };
                 }
             }
         }
@@ -331,16 +333,13 @@ impl Log {
     }
     /// Shows from..to of a slot's file in pages that become our own when they are written to.
     fn own_pages(&self, slot: usize, file: &File, from: u64, to: u64) -> io::Result<()> {
+        let (at, n) = (self.addr(slot as u64 * SEG + from), (to - from) as usize);
         // SAFETY: replaces a part of our own reservation in one step, by the same bytes.
-        let r = unsafe {
-            let (at, n) = (self.addr(slot as u64 * SEG + from).cast(), (to - from) as usize);
-            let r = libc::mmap(at, n, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_FIXED | libc::MAP_NORESERVE, file.as_raw_fd(), from as i64);
-            if r != libc::MAP_FAILED && self.wide.load(Relaxed) {
-                libc::madvise(at, n, libc::MADV_RANDOM);
-            }
-            r
-        };
-        if r == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(()) }
+        unsafe { sys::map_own(at, n, file, from) }?;
+        if self.wide.load(Relaxed) {
+            sys::advise(at, n, sys::Read::Random);
+        }
+        Ok(())
     }
     /// map() for a slot that has patched documents: pages with changes keep them. False: it has none. Hold push_lock.
     pub(super) fn map_patched(&self, slot: usize, file: &File, from: u64, to: u64) -> io::Result<bool> {
@@ -354,31 +353,22 @@ impl Log {
             return self.own_pages(slot, file, from, to).map(|_| true);
         }
         // Made elsewhere, and put there in one step, as readers may be at it.
-        let n = (to - from) as usize;
-        // SAFETY: a new mapping of our own, which then replaces a part of our reservation that shows the same bytes.
-        unsafe {
-            let new = libc::mmap(std::ptr::null_mut(), n, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_NORESERVE, file.as_raw_fd(), from as i64);
-            if new == libc::MAP_FAILED {
-                return Err(io::Error::last_os_error());
-            }
+        let (at, n) = (self.addr(slot as u64 * SEG + from), (to - from) as usize);
+        let write = |new: *mut u8| {
             for p in mine {
-                std::ptr::copy_nonoverlapping(self.addr(slot as u64 * SEG + p), new.cast::<u8>().add((p - from) as usize), PAGE as usize);
+                // SAFETY: both are pages of maps of ours, and `slots` is locked, so nobody writes to them.
+                unsafe { std::ptr::copy_nonoverlapping(self.addr(slot as u64 * SEG + p), new.add((p - from) as usize), PAGE as usize) };
             }
-            let at: *mut libc::c_void = self.addr(slot as u64 * SEG + from).cast();
-            if libc::mremap(new, n, n, libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED, at) == libc::MAP_FAILED {
-                let e = io::Error::last_os_error();
-                libc::munmap(new, n);
-                return Err(e);
-            }
-            if self.wide.load(Relaxed) {
-                libc::madvise(at, n, libc::MADV_RANDOM);
-            }
+        };
+        // SAFETY: a part of our reservation, which shows the same bytes then.
+        unsafe { sys::map_own_with(at, n, file, from, write) }?;
+        if self.wide.load(Relaxed) {
+            sys::advise(at, n, sys::Read::Random);
         }
         Ok(true)
     }
     /// valid() for a record of a slot with patched documents, whose checksum only the file still fits.
     pub(super) fn valid_in_file(&self, slot: usize, pos: u64) -> bool {
-        use std::os::unix::fs::FileExt;
         if self.packs.is_packed(slot) {
             let part = |from, n| self.packs.as_packed(slot, from, n);
             let Some(h) = part(pos, RHDR) else { return false };

@@ -14,7 +14,6 @@ use aws_lc_rs::constant_time;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, ErrorKind, Read, Write as _};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -893,9 +892,7 @@ struct Ask<'a> {
 /// Has the other side closed? Looks without taking any input, and without waiting. Only the end of the stream counts: a browser that
 /// waits sends nothing, and may still be there. Through TLS a goodbye comes before the end, so reading would not show it: this does.
 fn left(sock: &TcpStream) -> bool {
-    let mut p = libc::pollfd { fd: sock.as_raw_fd(), events: libc::POLLRDHUP, revents: 0 };
-    // SAFETY: one entry, which lives through the call
-    unsafe { libc::poll(&mut p, 1, 0) > 0 }
+    crate::sys::ended(sock)
 }
 impl Ask<'_> {
     fn answer(&self, r: &Request, body: &[u8]) -> Answer {

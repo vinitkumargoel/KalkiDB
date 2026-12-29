@@ -14,10 +14,7 @@ use crate::own::{Own, own};
 use crate::shred;
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::os::fd::{FromRawFd, OwnedFd};
-use std::os::unix::fs::FileExt;
-use std::sync::atomic::{AtomicI32, AtomicPtr};
-use std::sync::{Mutex, Once, OnceLock, Weak};
+use std::sync::{Mutex, OnceLock, Weak};
 use std::thread::{JoinHandle, Thread};
 
 /// In a header: the file is packed. Programs that don't know it refuse the data.
@@ -189,11 +186,6 @@ pub(super) fn bring_soon(at: usize, n: usize) -> bool {
     });
     ours
 }
-/// So many mappings a process may have.
-fn mappings() -> usize {
-    std::fs::read_to_string("/proc/sys/vm/max_map_count").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(65530)
-}
-
 impl Packs {
     pub(super) fn new(base: usize, patches: Arc<super::Patches>) -> Arc<Packs> {
         let most = ((crate::work::machine() / 2 / BLOCK) as usize).max(16);
@@ -213,7 +205,7 @@ impl Packs {
             // the tests' data would all fit, and nothing would ever go
             most: if cfg!(feature = "tiny-segments") { 12 } else { most },
             runs: AtomicI64::new(0),
-            most_runs: (mappings().saturating_sub(16 << 10) / 2).max(16) as i64,
+            most_runs: (sys::mappings().saturating_sub(16 << 10) / 2).max(16) as i64,
             lenient: AtomicBool::new(true),
             queue: Mutex::default(),
             bell: Condvar::new(),
@@ -341,7 +333,7 @@ impl Packs {
     /// The content is all there before anybody can read any of it.
     fn show(&self, b: usize, content: &[u8]) -> io::Result<()> {
         self.room.get().unwrap().write_all_at(content, b as u64 * BLOCK)?;
-        let open = || check(unsafe { libc::mprotect(self.addr(b), BLOCK as usize, libc::PROT_READ) }); // SAFETY: a part of our reservation
+        let open = || unsafe { sys::show(self.addr(b).cast(), BLOCK as usize) }; // SAFETY: a part of our reservation
         // too many mappings: fewer blocks, fewer mappings. (who holds the hand may be waiting for this block, so no waiting for it)
         for _ in 0..1000 {
             if open().is_ok() {
@@ -462,10 +454,9 @@ impl Packs {
     fn hide(&self, b: usize, n: usize) {
         let len = n * BLOCK as usize;
         // SAFETY: a part of our reservation. Who reads there waits in the handler.
-        let shut = unsafe { libc::mprotect(self.addr(b), len, libc::PROT_NONE) };
-        if shut == 0 {
-            // SAFETY: a plain call on our own file.
-            unsafe { libc::fallocate(self.room.get().unwrap().as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, b as i64 * BLOCK as i64, len as i64) };
+        let shut = unsafe { sys::hide(self.addr(b).cast(), len) };
+        if shut.is_ok() {
+            sys::punch(self.room.get().unwrap(), b as u64 * BLOCK, len as u64);
         }
         // Else there is no mapping to spare for the parts before and behind it. It stays readable then, with the right content.
     }
@@ -497,10 +488,9 @@ impl Packs {
         // SAFETY: replaces a part of our own reservation in one step.
         let r = unsafe {
             let at = slot * SEG as usize;
-            libc::mmap((self.base + at) as *mut _, SEG as usize, libc::PROT_NONE, libc::MAP_SHARED | libc::MAP_FIXED | libc::MAP_NORESERVE, room.as_raw_fd(), at as i64)
+            sys::map_hidden((self.base + at) as *mut u8, SEG as usize, room, at as u64)
         };
-        if r == libc::MAP_FAILED {
-            let e = io::Error::last_os_error();
+        if let Err(e) = r {
             self.on[slot].store(false, SeqCst);
             *self.files[slot].write().unwrap() = None;
             return Err(e);
@@ -538,15 +528,7 @@ impl Packs {
         if self.room.get().is_some() {
             return Ok(());
         }
-        // SAFETY: plain system calls, whose results are looked at.
-        let (room, [from, to]) = unsafe {
-            let fd = libc::memfd_create(c"kalkidb-unpacked".as_ptr(), libc::MFD_CLOEXEC);
-            check(fd)?;
-            let room = File::from_raw_fd(fd);
-            let mut p = [0; 2];
-            check(libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC))?;
-            (room, p.map(|f| OwnedFd::from_raw_fd(f)))
-        };
+        let (room, [from, to]) = (sys::memory_file(c"kalkidb-unpacked")?, sys::pipe()?);
         room.set_len(SLOTS as u64 * SEG)?;
         _ = self.room.set(room);
         signal::watch(self, to);
@@ -621,9 +603,19 @@ impl Packs {
     }
 }
 
+#[cfg(windows)]
+mod signal {
+    // compressed segments can't be opened yet, so nobody gets here
+    pub fn watch(_: &super::Packs, _: std::fs::File) {}
+    pub fn unwatch(_: usize) {}
+}
 /// Who comes upon a block that is away gets a signal.
+#[cfg(unix)]
 mod signal {
     use super::*;
+    use std::os::fd::OwnedFd;
+    use std::sync::Once;
+    use std::sync::atomic::{AtomicI32, AtomicPtr};
     use std::cell::UnsafeCell;
     use std::mem::MaybeUninit;
     use std::ptr::null_mut;
@@ -702,14 +694,14 @@ mod signal {
                 if !(*w.on.load(Relaxed).add(b / BLOCKS)).load(Acquire) {
                     continue; // nothing may be read there
                 }
-                let errno = *libc::__errno_location();
+                let errno = *sys::errno();
                 // The access is tried again when this returns, so whatever is not as it should be yet comes back here.
                 if (*w.states.load(Relaxed).add(b)).load(Acquire) == AWAY {
                     let b = b as u64;
                     libc::write(w.pipe.load(Relaxed), (&raw const b).cast(), 8);
                 }
                 libc::nanosleep(&libc::timespec { tv_sec: 0, tv_nsec: 50_000 }, null_mut());
-                *libc::__errno_location() = errno;
+                *sys::errno() = errno;
                 return;
             }
             // not ours: who was there before, or the end that the signal has without anyone

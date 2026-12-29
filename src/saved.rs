@@ -130,7 +130,7 @@ fn place(b: &[u8]) -> Point {
 }
 /// Writes the file of a collection. None: that was dropped or got another name meanwhile.
 fn write(c: &Coll, log: &Log, to: &Path, busy: bool) -> io::Result<Option<Kept>> {
-    let file = std::os::unix::fs::OpenOptionsExt::mode(File::options().write(true).create(true).truncate(true), 0o600).open(to)?;
+    let file = crate::sys::private_to_write(to)?;
     let mut o = Out { file, sum: 0, b: Vec::with_capacity(PIECE * 5 / 4), fresh: busy.then_some(0) };
     o.file.write_all(MAGIC)?;
     let look = || Some(c.read()).filter(|_| !c.drop.load(Acquire));

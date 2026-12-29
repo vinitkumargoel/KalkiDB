@@ -93,6 +93,16 @@ thread_local! {
 pub fn write_document(d: &[u8], o: &mut Vec<u8>) -> Res<()> {
     write_text(d, false, o)
 }
+/// The same as canonical extended JSON, which says the type of every number.
+pub fn write_canonical(d: &[u8], o: &mut Vec<u8>) -> Res<()> {
+    let mut b = vec![];
+    let at = b.begin();
+    for e in iter(d) {
+        put(&e, false, &mut b)?;
+    }
+    b.end(at);
+    crate::json_text::write(&El { t: DOC, key: b"", v: &b }, o)
+}
 /// The same for the reply of a command or of a batch: whole numbers that JavaScript would round, as the ids of cursors, are written as
 /// {"$numberLong": ".."}, and 5.0 stays 5.0. Only "ok" of the replies themselves is 1 or 0, which languages with types can read as a whole number.
 pub fn write_exact(d: &[u8], o: &mut Vec<u8>) -> Res<()> {

@@ -164,7 +164,7 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
     };
     // first of all, since the catalog may be newer too
     crate::log::readable(from)?;
-    std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(to)?;
+    crate::sys::private_dirs(to.as_ref())?;
     if to.join(STAGE).exists() {
         return no(format!("{} is left over from a repair that was cut short: delete it first", to.display()));
     }

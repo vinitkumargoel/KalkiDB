@@ -27,6 +27,10 @@ mod bulk;
 mod calculus;
 mod changes;
 mod check;
+#[cfg(not(feature = "embed"))]
+mod cli;
+#[cfg(not(feature = "embed"))]
+mod client;
 mod cluster;
 mod cmd;
 mod collation;
@@ -151,6 +155,8 @@ mod server;
 mod session;
 mod sets;
 mod shape;
+#[cfg(not(feature = "embed"))]
+mod shell;
 mod shard;
 mod show;
 mod shred;
@@ -166,6 +172,7 @@ mod stem;
 mod store;
 mod string;
 mod sum;
+mod sys;
 mod text;
 mod tls;
 mod tools;
@@ -191,6 +198,10 @@ use std::sync::atomic::{AtomicBool, Ordering::*};
 
 const USAGE: &str = "kalkidb: a small, fast database that speaks MongoDB's protocol
 
+  kalkidb shell [<address>]     type commands to a server, as in mongosh (docs/shell.md); kalkidb shell --help says more
+  kalkidb help                  the operations on a running server, such as find and insert, for AI agents and scripts (docs/cli.md)
+
+The server:
   --dbpath <dir>     where the data is kept (default: ./data)
   --port <n>         port to listen on (default: 27017)
   --bind_ip <addr>   addresses to listen on, separated by commas (default: 127.0.0.1; 0.0.0.0 for every one)
@@ -218,15 +229,16 @@ const USAGE: &str = "kalkidb: a small, fast database that speaks MongoDB's proto
   --setParameter <name>=<value>  set a parameter, such as cursorTimeoutMillis; getParameter lists them
 
 Backups (docs/backups.md):
-  --backupTo <dir>   keep a copy of the data in this directory, on another disk or machine: every change within seconds, and full
-                     backups. It has to be there. All members of a replica set can have the same one
+  --backupTo <place> keep a copy of the data in another place: every change within seconds, and full backups. A directory on
+                     another disk or machine, which has to be there, or s3://bucket/prefix, with the keys in the environment
+                     (docs/backups.md). All members of a replica set can have the same one
   --backupKey <file> encrypt it with the secret in this file
   --backupEvery <n>  seconds between two looks for changes (default: 10)
   --backupFull <n>   hours between two full backups (default: 24)
   --backupKeep <n>   days in which any moment can be brought back (default: 7)
-  kalkidb backup list --from <dir>      shows what can be brought back
-  kalkidb backup verify --from <dir>    reads all of it to see that nothing is damaged
-  kalkidb restore --from <dir> --dbpath <new dir> [--before <moment>]
+  kalkidb backup list --from <place>    shows what can be brought back
+  kalkidb backup verify --from <place>  reads all of it to see that nothing is damaged
+  kalkidb restore --from <place> --dbpath <new dir> [--before <moment>]
                      makes a data directory with the newest data, or as it was just before a moment
   kalkidb restore --backup <dir> --changes <dir> --before <moment> --dbpath <new dir>
                      makes a new data directory out of a backup and the changes that a later one holds, up to a moment
@@ -265,11 +277,13 @@ Environment:
 /// On a single core they take turns, and on two or three they give way to each other ([baton]).
 const LOOPS: usize = 4;
 static STOP: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Relaxed);
 }
 /// A page of a mapped file could not be read. Says which, and lets the signal end the process, as nobody can go on without it.
 /// Only what a signal handler may do: no memory, no locks.
+#[cfg(unix)]
 extern "C" fn on_bad_page(_: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
     use std::io::Write;
     let mut buf = [0u8; 256];
@@ -352,12 +366,52 @@ fn repair(from: &str, to: &str) -> ! {
     println!("\nThe whole report is in {}", std::path::Path::new(to).join(store::repair::REPORT).display());
     std::process::exit(if done.lost.is_empty() { 0 } else { 2 })
 }
+/// Has the signals end the server in good order, and says how many files it may have open.
+#[cfg(unix)]
+fn handlers() -> u64 {
+    let mut files = 1024;
+    // SAFETY: simple process settings; the handlers do only what they may.
+    unsafe {
+        for s in [libc::SIGTERM, libc::SIGINT] {
+            libc::signal(s, on_signal as *const () as libc::sighandler_t);
+        }
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        let mut a: libc::sigaction = std::mem::zeroed();
+        a.sa_sigaction = on_bad_page as *const () as libc::sighandler_t;
+        a.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+        libc::sigaction(libc::SIGBUS, &a, std::ptr::null_mut());
+        let mut r: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) == 0 {
+            r.rlim_cur = r.rlim_max;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &r);
+            files = r.rlim_max;
+        }
+    }
+    files
+}
+#[cfg(windows)]
+fn handlers() -> u64 {
+    sys::on_stop(|| STOP.store(true, Relaxed));
+    sys::on_bad_page(|addr| match log::place_of(addr) {
+        Some((slot, at)) => eprintln!("fatal: data file {slot:05}.seg can't be read at byte {at}: the disk failed there"),
+        None => eprintln!("fatal: memory at {addr:#x} can't be read"),
+    });
+    sys::most_files()
+}
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("restore") {
         return restore::command(std::env::args().skip(2));
     }
     if std::env::args().nth(1).as_deref() == Some("backup") {
         return archive::command(std::env::args().skip(2));
+    }
+    #[cfg(not(feature = "embed"))]
+    if std::env::args().nth(1).as_deref() == Some("shell") {
+        return shell::command(std::env::args().skip(2));
+    }
+    #[cfg(not(feature = "embed"))]
+    if let Some(name) = std::env::args().nth(1).filter(|a| cli::is(a)) {
+        cli::command(&name, std::env::args().skip(2))
     }
     let (mut dir, mut port, mut bind, mut auth) = ("data".to_string(), 27017u16, "127.0.0.1".to_string(), false);
     let root = root_user();
@@ -484,28 +538,8 @@ fn main() {
         own_dir = Some(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
     }
-    let mut files = 1024;
-    // SAFETY: simple process settings; the handlers do only what they may.
-    unsafe {
-        for s in [libc::SIGTERM, libc::SIGINT] {
-            libc::signal(s, on_signal as *const () as libc::sighandler_t);
-        }
-        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-        let mut a: libc::sigaction = std::mem::zeroed();
-        a.sa_sigaction = on_bad_page as *const () as libc::sighandler_t;
-        a.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-        libc::sigaction(libc::SIGBUS, &a, std::ptr::null_mut());
-        // few arenas: idle memory in each would add up
-        libc::mallopt(libc::M_ARENA_MAX, 4);
-        // each time one grows, every thread that needs a new page waits
-        libc::mallopt(libc::M_TOP_PAD, 1 << 20);
-        let mut r: libc::rlimit = std::mem::zeroed();
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) == 0 {
-            r.rlim_cur = r.rlim_max;
-            libc::setrlimit(libc::RLIMIT_NOFILE, &r);
-            files = r.rlim_max;
-        }
-    }
+    sys::set_up_memory();
+    let files = handlers();
     mesh::be(role);
     let parsed = parsed(&dir, port, &bind, auth, &tls);
     server::say('I', "CONTROL", &format!("starting: process {}, data in {dir}, {threads} threads, {} MB of memory", std::process::id(), work::machine() >> 20));
@@ -551,6 +585,9 @@ fn main() {
         }
         web::make_root(&srv, &name, &pw).unwrap_or_else(|e| fail(format!("KALKIDB_ROOT_USERNAME: {}", e.msg)));
         server::say('I', "ACCESS", &format!("made the first user, {name}"));
+    }
+    if shrink && cfg!(windows) {
+        fail("--compress doesn't work on Windows yet");
     }
     if shrink {
         let at = srv.clone();
@@ -598,7 +635,7 @@ fn main() {
     }
     own_dir.iter().for_each(|d| _ = std::fs::remove_dir_all(d));
     if let Err(e) = end {
-        if e.raw_os_error() == Some(libc::EAGAIN) {
+        if sys::no_more_threads(&e) {
             fail("no more threads can be started: allow this user or container more of them (ulimit -u, TasksMax, pids limit)");
         }
         fail(format!("{bind}:{port}: {e}"));

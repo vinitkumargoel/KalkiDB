@@ -1,12 +1,13 @@
 """`--backupTo`: whatever happens to a server or a set, another disk has its data from seconds ago, and any moment before that.
 Build with --features tiny-segments: another member then takes over from a lost one after seconds, not minutes."""
 import os
-import random
 import shutil
+import socket
 import subprocess
+import threading
 import time
 
-from cluster import ROOT, Server
+from cluster import ROOT, Server, free_port
 from restore import Work, differs, middle, moment, stamp, state
 from tests import admin, test
 
@@ -20,8 +21,8 @@ def place(cx, name="archive"):
     return path
 
 
-def tool(cx, *a, key=None):
-    r = subprocess.run([cx.binary, *a, *(["--backupKey", key] if key else [])], capture_output=True, text=True, timeout=200)
+def tool(cx, *a, key=None, env=None):
+    r = subprocess.run([cx.binary, *a, *(["--backupKey", key] if key else [])], capture_output=True, text=True, timeout=200, env={**os.environ, **(env or {})})
     return r.returncode, r.stdout + r.stderr
 
 
@@ -48,10 +49,10 @@ def settled(s):
     return [] if ok else [f"the backup does not get along: {status(s)}, {s.tail()}"]
 
 
-def back(cx, at, check, before=None, key=None, name="rs0", line=None):
+def back(cx, at, check, before=None, key=None, name="rs0", line=None, env=None):
     """Restores and looks at the result."""
     to = Server(cx.binary, ["--replSet", name] if name else [])
-    code, said = tool(cx, "restore", "--from", at, "--dbpath", to.dir, *(["--before", before] if before else []), *(["--line", line] if line else []), key=key)
+    code, said = tool(cx, "restore", "--from", at, "--dbpath", to.dir, *(["--before", before] if before else []), *(["--line", line] if line else []), key=key, env=env)
     if code:
         return [f"restore before {before} fails: {said}"]
     to.start()
@@ -344,3 +345,102 @@ def full_backups_without_a_set(cx):
     bad += back(cx, at, count(1000), name=None, before=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(first + 2)))
     s.start()
     return bad
+
+
+class Cutter:
+    """Stands before a server and cuts off some of its connections, somewhere in the middle, or answers nothing at all."""
+
+    def __init__(self, to, rnd, often):
+        self.to, self.R, self.often, self.cuts, self.away = to, rnd, often, 0, False
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while True:
+            a, _ = self.listener.accept()
+            if self.away:
+                a.close()
+                continue
+            b = socket.create_connection(("127.0.0.1", self.to))
+            for x, y in (a, b), (b, a):
+                most = self.R.randrange(1, 3 << 20) if self.R.random() < self.often else None
+                threading.Thread(target=self.carry, args=(x, y, most), daemon=True).start()
+
+    def carry(self, x, y, most):
+        try:
+            while d := x.recv(65536):
+                if most is not None and (most := most - len(d)) < 0:
+                    self.cuts += 1
+                    break
+                y.sendall(d)
+        except OSError:
+            pass
+        for s in x, y:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+@test("Replication")
+def a_backup_in_a_bucket(cx):
+    """The place is S3. Its connections break again and again, and for a while it is away. Needs S3_SERVER: the path of versitygw
+    (go install github.com/versity/versitygw/cmd/versitygw@latest), which checks signatures and checksums as Amazon does."""
+    if not os.environ.get("S3_SERVER"):
+        cx.note.append("not run: S3_SERVER names no server")
+        return []
+    store, port = place(cx, "bucket"), free_port()
+    os.makedirs(f"{store}/kalki-backups")
+    keys = {"AWS_ACCESS_KEY_ID": "tester", "AWS_SECRET_ACCESS_KEY": "a secret/with+signs", "AWS_REGION": "eu-west-1"}
+    gate = subprocess.Popen([os.environ["S3_SERVER"], "--port", f"127.0.0.1:{port}", "--region", "eu-west-1", "--access", keys["AWS_ACCESS_KEY_ID"], "--secret", keys["AWS_SECRET_ACCESS_KEY"], "posix", store], stdout=open(f"{ROOT}/s3.log", "w"), stderr=subprocess.STDOUT)
+    try:
+        until(lambda: socket.create_connection(("127.0.0.1", port), 1))
+        cut = Cutter(port, cx.R, 0.08)
+        env = {**keys, "AWS_ENDPOINT_URL_S3": f"http://127.0.0.1:{cut.port}"}
+        at, key, bad = "s3://kalki-backups/shop/one", make_key(cx), []
+        rs = cx.set(1, net=False)
+        s = rs.servers[0]
+        s.stop()
+        s.args += ["--backupTo", at, "--backupEvery", "1", "--backupFull", "0.0015", "--backupKey", key]
+        s.start(env=env)
+        until(lambda: s.raw({"hello": 1})["isWritablePrimary"])
+        w, moments, end = Work(s, cx.seed), [], time.time() + cx.seconds
+        c = s.client()
+        # more than goes into one request
+        with c.start_session() as x, x.start_transaction():
+            for i in range(50):
+                c.app.big.insert_one({"_id": i, "x": os.urandom(400_000)}, session=x)
+        while time.time() < end:
+            time.sleep(cx.R.uniform(0.5, 1.5))
+            moments.append(w.hold(lambda: moment(c)))
+        bad += w.end()
+        cut.away = True
+        c.app.late.insert_one({"_id": 1})
+        if not until(lambda: status(s)["state"] == "failing"):
+            bad.append(f"it is away and nothing is said: {status(s)}")
+        cut.away = False
+        if not until(lambda: status(s)["state"] == "ok" and status(s).get("lastFullBackup"), 90):
+            bad.append(f"it does not go on: {status(s)}")
+        bad += settled(s)
+        last = state(c)
+        s.stop()
+        code, said = tool(cx, "backup", "verify", "--from", at, key=key, env=env)
+        if code or "Note:" in said:
+            bad.append(f"verify answers {code}: {said}")
+        bad += back(cx, at, lambda c: differs(last, state(c)), key=key, name=rs.name, env=env)
+        for want, names in cx.R.sample(moments, min(2, len(moments))):
+            bad += back(cx, at, lambda c: differs(want, state(c)), before=cx.R.choice(names), key=key, name=rs.name, env=env)
+        code, said = tool(cx, "backup", "list", "--from", at, key=key, env={**env, "AWS_SECRET_ACCESS_KEY": "wrong"})
+        if code != 1 or "403" not in said:
+            bad.append(f"with wrong keys: {code}, {said}")
+        code, said = tool(cx, "backup", "list", "--from", "s3://no-such-bucket/x", key=key, env=env)
+        if code != 1 or "NoSuchBucket" not in said:
+            bad.append(f"without a bucket: {code}, {said}")
+        if left := [d for d, _, fs in os.walk(store) if "multipart" in d and fs]:
+            cx.note.append(f"{len(left)} uploads were left half done")
+        cx.note.append(f"{len(moments)} moments, {cut.cuts} connections cut")
+        s.start(env=env)
+        return bad
+    finally:
+        gate.kill()

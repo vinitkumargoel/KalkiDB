@@ -3,9 +3,9 @@ use crate::bson::*;
 use crate::cmd::{EXHAUST, MORE_TO_COME};
 use crate::config::host_port;
 use crate::err::*;
+use crate::sys;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
 pub const UNREACHABLE: i32 = 6;
@@ -66,6 +66,14 @@ impl Peer {
             }
         }
         lost(last.unwrap_or(std::io::Error::other("no address for that name")))
+    }
+    /// The connection of a program to a server, which has nothing to do with the members of a set.
+    pub fn over(sock: TcpStream, tls: Option<(std::sync::Arc<rustls::ClientConfig>, &str)>) -> Res<Peer> {
+        let line = match tls {
+            Some((c, host)) => Line::Tls(Box::new(crate::tls::line(c, host, sock).or_else(|e| err(UNREACHABLE, e))?)),
+            None => Line::Plain(sock),
+        };
+        Ok(Peer { line, more: false })
     }
     /// Sends a command and waits for its answer. After an error other than the command's own, the connection is of no more use.
     pub fn call(&mut self, body: &[u8], most: Duration) -> Res<Vec<u8>> {
@@ -133,8 +141,8 @@ impl Peer {
         }
         Ok(d)
     }
-    pub fn fd(&self) -> i32 {
-        self.line.sock().as_raw_fd()
+    pub fn fd(&self) -> sys::Sock {
+        sys::sock(self.line.sock())
     }
     /// Is an idle connection still open, with nothing in it?
     pub fn quiet(&mut self) -> bool {

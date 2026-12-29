@@ -56,6 +56,8 @@ pub struct Parser<'a> {
     low: u32,
     /// Part of the library, which is read whatever the command that needs it may still do.
     hidden: bool,
+    /// A line of the shell, where `await` may stand anywhere: everything has been waited for already.
+    pub shell: bool,
     /// The names used by the functions read so far, for an arrow whose parameters held one.
     captured: Vec<Name>,
     /// Where the last token that is not a semicolon ended.
@@ -134,7 +136,7 @@ impl<'a> Parser<'a> {
         Parser::of(src, false)
     }
     pub fn of(src: &'a str, hidden: bool) -> R<Parser<'a>> {
-        let mut p = Parser { s: src.as_bytes(), src, i: 0, t: T::Eof, at: 0, end: 0, nl: false, names: vec![], find: HashMap::new(), funs: vec![], captured: vec![], solid: 0, depth: 0, low: 0, hidden };
+        let mut p = Parser { s: src.as_bytes(), src, i: 0, t: T::Eof, at: 0, end: 0, nl: false, names: vec![], find: HashMap::new(), funs: vec![], captured: vec![], solid: 0, depth: 0, low: 0, hidden, shell: false };
         for n in NAMES {
             p.name(n);
         }
@@ -560,6 +562,9 @@ impl<'a> Parser<'a> {
     }
     fn for_stmt(&mut self) -> R<S> {
         self.next()?;
+        if self.shell {
+            self.eat_word("await")?;
+        }
         self.want("(", "missing ( after for")?;
         let pos = self.at;
         let mut init = None;
@@ -1000,6 +1005,15 @@ impl<'a> Parser<'a> {
             let x = self.unary()?;
             self.depth -= 1;
             return Ok(Node { pos, e: E::Await(Box::new(x)) });
+        }
+        if self.shell && self.is_word("await") && self.ahead(true).starts_with(|c| id_start(c) || matches!(c, '(' | '[' | '{' | '\'' | '"' | '`') || c.is_ascii_digit()) {
+            let f = self.name("__await");
+            self.used(f);
+            self.deeper()?;
+            self.next()?;
+            let x = self.unary()?;
+            self.depth -= 1;
+            return Ok(Node { pos, e: E::Call(Box::new(Node { pos, e: E::Name(f) }), vec![x], false, pos) });
         }
         let x = self.postfix()?;
         if (self.is("++") || self.is("--")) && !self.nl {

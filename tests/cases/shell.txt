@@ -1,0 +1,153 @@
+db.dropDatabase().ok
+db.a.insertOne({_id: 1, a: 1})
+db.a.insertOne({_id: 1, a: 1})
+db.a.insertMany([{_id: 2, b: {c: [1, 2, {d: 5}]}}, {_id: 3, l: Long("5"), d: Decimal128("1.5"), dt: new Date(0), u: UUID("00112233-4455-6677-8899-aabbccddeeff"), b: Binary.createFromBase64("AAEC", 0), t: Timestamp({t: 1, i: 2}), n: null, mk: MinKey(), xk: MaxKey(), r: /ab/i, f: 1.5, o: ObjectId("5f5b5c5d5e5f606162636465"), code: Code("function(){}"), "we-ird": "it's", e: [], eo: {}, dbl: Double(5), i: Int32(7), long: "x".repeat(90)}])
+db.a.find()
+db.a.find().toArray()
+db.a.findOne({_id: 3})
+db.a.findOne({_id: 77})
+db.a.findOne({_id: 3}, {l: 1, _id: 0})
+db.a.find({}, {_id: 1}).sort({_id: -1}).limit(2)
+db.a.find({}, {_id: 1}).sort({_id: 1}).skip(1).map(d => d._id * 10).toArray()
+db.a.find({_id: {$gt: 1}}).count()
+db.a.countDocuments({_id: {$lt: 3}})
+db.a.countDocuments()
+db.a.estimatedDocumentCount()
+db.a.distinct("_id")
+db.a.updateOne({_id: 1}, {$set: {z: 1}})
+db.a.updateMany({}, {$inc: {n: 1}})
+db.a.updateOne({_id: 50}, {$set: {z: 1}}, {upsert: true})
+db.a.replaceOne({_id: 1}, {k: 5})
+// db.a.updateOne({_id: 1}, {k: 5})
+db.a.replaceOne({_id: 1}, {$set: {k: 5}})
+db.a.findOneAndUpdate({_id: 1}, {$inc: {k: 1}})
+db.a.findOneAndUpdate({_id: 1}, {$inc: {k: 1}}, {returnDocument: "after"})
+db.a.findOneAndUpdate({_id: 1}, {$inc: {k: 1}}, {returnNewDocument: true, projection: {_id: 0}})
+db.a.findOneAndReplace({_id: 1}, {r: 1}, {returnDocument: "after"})
+db.a.findOneAndUpdate({_id: 999}, {$inc: {k: 1}})
+db.a.findOneAndDelete({_id: 50}, {projection: {z: 1}})
+db.a.findAndModify({query: {_id: 1}, update: {$set: {q: 1}}, new: true})
+db.a.deleteOne({_id: 99})
+db.a.bulkWrite([{insertOne: {document: {_id: 20}}}, {updateOne: {filter: {_id: 20}, update: {$set: {a: 2}}}}, {updateMany: {filter: {_id: 21}, update: {$set: {a: 2}}, upsert: true}}, {replaceOne: {filter: {_id: 20}, replacement: {b: 1}}}, {deleteOne: {filter: {_id: 20}}}, {deleteMany: {filter: {_id: {$gt: 20}}}}])
+db.a.bulkWrite([{insertOne: {document: {_id: 1}}}, {insertOne: {document: {_id: 30}}}], {ordered: false})
+db.a.insertMany([{_id: 40}, {_id: 1}, {_id: 41}])
+db.a.find({}, {_id: 1})
+db.a.insertMany([])
+db.a.aggregate([{$group: {_id: null, n: {$sum: 1}}}])
+db.a.aggregate({$match: {_id: 1}}, {$project: {_id: 1}}).toArray()
+db.aggregate([{$documents: [{x: 1}, {x: 2}]}]).toArray()
+db.a.aggregate([{$nope: 1}]).toArray()
+db.a.find({$nope: 1}).toArray()
+db.a.createIndex({a: 1})
+db.a.createIndex({a: 1, b: -1}, {unique: true, sparse: true, name: "mine"})
+db.a.createIndexes([{c: 1}, {d: "hashed"}])
+db.a.getIndexes()
+db.a.getIndexKeys()
+db.a.dropIndex("mine").ok
+db.a.dropIndex("nope")
+db.a.dropIndexes().ok
+db.a
+db
+db.a.b.c
+db.getCollection("x y").getFullName()
+db.a.getName()
+db.getSiblingDB("other").a
+db.createCollection("cap", {capped: true, size: 4096})
+db.createCollection("cap", {capped: true, size: 8192})
+db.cap.isCapped()
+db.createView("v", "a", [{$match: {_id: 1}}])
+db.v.find().toArray()
+db.getCollectionNames().sort()
+db.getCollectionInfos({name: "cap"}).map(c => c.options)
+db.cap.drop()
+db.nope.drop()
+db.a.renameCollection("z")
+db.z.renameCollection("a")
+db.runCommand({nope: 1})
+db.runCommand("ping").ok
+db.runCommand({ping: 1}).ok
+db.adminCommand({ping: 1}).ok
+db.version()
+// db.a.explain().find({_id: 1}).queryPlanner.namespace
+db.a.find({_id: 1}).explain().queryPlanner.namespace
+db.a.find({_id: 1}).explain("executionStats").executionStats.nReturned
+db.a.remove({_id: 40})
+db.a.count()
+db.a.stats().ns
+db.a.stats().count
+db.a.validate().valid
+db.big.insertMany([...Array(45).keys()].map(i => ({_id: i}))).insertedIds[44]
+db.big.find().toArray().length
+db.big.find().batchSize(10).itcount()
+db.big.find().sort({_id: 1}).batchSize(3).hasNext()
+db.big.find().size()
+db.big.find().limit(7).skip(2).size()
+(() => { const c = db.big.find().sort({_id: 1}).batchSize(2); c.next(); c.next(); return c.next() })()
+(() => { const r = []; db.big.find().sort({_id: 1}).limit(5).forEach(d => r.push(d._id)); return r })()
+(() => { let n = 0; for (const d of db.big.find()) n += d._id; return n })()
+db.big.initializeUnorderedBulkOp().find({_id: 1}).updateOne({$set: {a: 1}}).constructor.name
+(() => { const b = db.big.initializeOrderedBulkOp(); b.insert({_id: 100}); b.find({_id: 100}).upsert().replaceOne({w: 1}); b.find({_id: 100}).deleteOne(); return b.execute() })()
+db.big.find({$where: function() { return this._id == 3 }}).toArray()
+db.big.find({$where: "this._id == 3"}).toArray()
+db.t.insertOne({_id: 1, i: 5, f: 5.5, d: Double(5), l: Long(5), neg: -3, big: 3000000000, arr: [1, 2.5], u: undefined})
+db.t.aggregate([{$project: {_id: 0, i: {$type: "$i"}, f: {$type: "$f"}, d: {$type: "$d"}, l: {$type: "$l"}, neg: {$type: "$neg"}, big: {$type: "$big"}, arr: {$type: {$arrayElemAt: ["$arr", 0]}}, u: {$type: "$u"}}}]).toArray()
+db.createUser({user: "u1", pwd: "p", roles: ["read"]})
+db.getUser("u1").roles
+db.getUsers().users.length
+db.updateUser("u1", {roles: ["readWrite"]})
+db.changeUserPassword("u1", "q")
+db.grantRolesToUser("u1", ["dbAdmin"])
+db.dropUser("u1")
+db.dropUser("u1")
+db.createRole({role: "r1", privileges: [], roles: []})
+db.dropRole("r1")
+({})
+[]
+[[]]
+{a: {b: {c: {}}}}
+({a: {b: {c: {d: 1}}}})
+[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+["apple", "fig", "banana", "kiwi", "cherry", "date", "elderberry", "grape"]
+[1.5, -2, 300, 4e21, 1e-7, 0, 7]
+[{a: 1, b: "x"}, {a: 2, b: "y"}]
+({"a-b": 1, 2: 3, $x: 4, _y: 5, "": 6})
+({q: "it's", w: 'say "hi"', e: "both ' and \"", nl: "a\nb\tc\\"})
+({long: "line one is here\nline two is here and it is rather long, so that it does not fit\nline three"})
+({a: "x".repeat(30), b: "y".repeat(30), c: 1})
+({a: "x".repeat(30), b: "y".repeat(20), c: 1})
+[true, false, null, undefined]
+({u: undefined, n: null, nan: NaN, inf: -Infinity, z: -0})
+new Map([["a", 1], ["b", {c: 2}]])
+new Set([1, "x"])
+[new Date("2024-02-29T12:30:00Z")]
+[/a\/b/gi, x => x, function named() {}, class Foo {}]
+[1, , 3]
+[ObjectId("5f5b5c5d5e5f606162636465"), ObjectId("5f5b5c5d5e5f606162636466")]
+ObjectId("5f5b5c5d5e5f606162636465").toString()
+ObjectId("5f5b5c5d5e5f606162636465").getTimestamp()
+// ObjectId("zz")
+ISODate("2024-02-29")
+Long("9007199254740993")
+[Long(5), Int32(3), Decimal128("0.10")]
+NumberLong("5")
+NumberDecimal("1.10")
+NumberInt(5)
+UUID("00112233-4455-6677-8899-aabbccddeeff")
+Timestamp(5, 6)
+[MinKey(), MaxKey()]
+DBRef("a", 1)
+Code("x", {a: 1})
+BinData(0, "AAEC")
+Binary.createFromBase64("AAEC", 5)
+// EJSON.stringify({a: Long(5), d: new Date(0), o: ObjectId("5f5b5c5d5e5f606162636465"), f: 1.5})
+EJSON.stringify({a: 5, f: 1.5, l: [Long(5)]}, {relaxed: false})
+EJSON.stringify({a: [1, {}], b: {}}, null, 2)
+// EJSON.parse('{"a": {"$numberLong": "5"}, "d": {"$date": "2024-01-01T00:00:00Z"}}')
+JSON.stringify({a: 1, d: new Date(0)})
+typeof db.a.find
+(function() { throw new TypeError("boo") })()
+nope.x
+// null.x
+"text"
+5
+true

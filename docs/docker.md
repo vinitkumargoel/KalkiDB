@@ -67,7 +67,8 @@ and `--auth`. Don't repeat these: the server refuses an option that comes twice.
   Give it 512 MB or more: with 128 MB, one very large insert after heavy queries could end the server in our tests.
 - **With a single core**, leave `--threads` alone: with one thread, a disk that stands still for a moment silences the whole server. [small-servers.md](small-servers.md) tells what 1 core and 1 GB can do.
 - **Ports:** Docker opens published ports past the machine's firewall (`ufw`). Keep `127.0.0.1:` in front of them unless other machines need the database, and then use TLS.
-- **Without a first user** nobody can sign in, because the image has no shell or `mongosh` to make one with. So set the two `KALKIDB_ROOT_` variables.
+- **Without a first user** nobody can sign in, so set the two `KALKIDB_ROOT_` variables. If you forgot, make one with `docker exec -it kalkidb kalkidb shell admin` and
+  `db.createUser({ user: "admin", pwd: passwordPrompt(), roles: ["root"] })`.
 
 ### TLS
 
@@ -90,7 +91,7 @@ openssl rand -base64 32 > kalkidb-key
 sudo chown 65532 kalkidb-key && sudo chmod 400 kalkidb-key
 ```
 
-Mount it like the password, add `--replSet rs0 --keyFile /run/secrets/kalkidb-key` to `command:`, run `docker compose up -d`, and then once in `mongosh`:
+Mount it like the password, add `--replSet rs0 --keyFile /run/secrets/kalkidb-key` to `command:`, run `docker compose up -d`, and then once in the [shell](shell.md), `docker exec -it kalkidb kalkidb shell -u admin`:
 
 ```js
 rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "kalkidb:27017" }] })
@@ -107,8 +108,9 @@ rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "kalkidb:27017" }] })
   ```
   * * * * * docker ps -q -f name=^kalkidb$ -f health=unhealthy | xargs -r docker restart -t 10
   ```
+- **Look into it:** `docker exec -it kalkidb kalkidb shell -u admin` opens [a prompt](shell.md) and asks for the password. Versions up to 0.1.1 have no shell yet.
 - **Log:** `docker logs kalkidb`.
-- **Back up all the time:** mount a directory of another disk or machine, which user 65532 may write to, and add `--backupTo /backup` to the command. [How it works and how to restore](backups.md#saving-all-the-time)
+- **Back up all the time:** mount a directory of another disk or machine, which user 65532 may write to, and add `--backupTo /backup` to the command. Or name [a bucket](backups.md#to-s3). [How it works and how to restore](backups.md#saving-all-the-time)
 - **Back up by hand** while it runs. The name has to begin with `backup`:
 
   ```bash
@@ -144,7 +146,7 @@ Fixed since 0.1.0: the server could freeze for good after a collection was renam
 - **Base:** [distroless](https://github.com/GoogleContainerTools/distroless) Debian 13 with glibc, time zones and certificate authorities. Without a shell or package manager there is little
   to attack and to update. A static program in an empty image would be 8 MB smaller, but the server uses glibc's settings for its memory, and glibc can't look up host names well in static programs.
 - **User:** never root, and it needs no capability and no writable file system but `/data`.
-- **Health check:** a program of our own ([docker/health.rs](../docker/health.rs)), since there is no shell or client to do it. It sends the first step of a sign-in, for which the
+- **Health check:** a program of our own ([docker/health.rs](../docker/health.rs)), since the image has no `sh` to run a check with. It sends the first step of a sign-in, for which the
   server has to look into its data. With `--tlsMode requireTLS` it only sees whether the server still takes connections.
 - **Fixed base images:** the Dockerfile names them by digest, so that a build can be repeated. Dependabot proposes newer ones each month.
 - **Tuned for common work:** the build runs the server under a load of reads, queries, inserts and updates ([tools/train.rs](../tools/train.rs)) and has the compiler
