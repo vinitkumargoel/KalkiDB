@@ -5,6 +5,7 @@ use crate::commands::cmd::{Cx, Run1};
 use crate::sharding::across;
 use crate::sharding::mesh::{self, Mesh};
 use crate::sharding::shard::put_majority;
+use crate::storage::txn;
 use crate::types::bson::*;
 use super::send::{route, start};
 use super::session::{options, set_options};
@@ -48,7 +49,7 @@ pub(super) fn re_home(cx: &mut Cx, m: &Mesh, ns: &str, stmt: Option<i32>, name: 
             return err(WRITE_CONFLICT, "the document was changed by somebody else while it moved to another shard");
         }
         send(&t.at(&t.key.of(post)?).shard, "insert", "documents", post, &|_| ()).map_err(|e| if e.code == DUP { e.inside("Failed to update document's shard key value") } else { e })?;
-        HOMED.set(true);
+        across::note_homed();
         return Ok(vec![]);
     }
     let Some(stmt) = stmt else { return err(ILLEGAL_OPERATION, "Must run update to shard key field in a multi-statement transaction or with retryWrites: true.") };
@@ -67,10 +68,6 @@ pub(super) fn re_home(cx: &mut Cx, m: &Mesh, ns: &str, stmt: Option<i32>, name: 
     };
     set_options(kept);
     r
-}
-thread_local! {
-    /// Did the statement that has just run give a document to another shard?
-    static HOMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 /// Runs a statement of a retryable write in a transaction of the router's own.
 pub(super) fn own_txn(cx: &mut Cx, db: &str, name: &str, coll: &str, s: &[u8], stmt: i32) -> Res<Vec<u8>> {
@@ -107,14 +104,13 @@ pub(super) fn own_txn(cx: &mut Cx, db: &str, name: &str, coll: &str, s: &[u8], s
         o.str("$db", db);
     });
     let never: Run1 = |cx, _| err(COMMAND_NOT_FOUND, format!("{} cannot run here", cx.name));
-    HOMED.set(false);
     let mut out = vec![];
     let at = out.begin();
     let arg = iter(&b).next().unwrap();
     let r = cx.within(db, name, arg, &b, |x| run(x, never, &mut out));
     out.end(at);
     let r = r.and_then(|_| mesh::no_write_error(out.clone()));
-    let homed = HOMED.replace(false);
+    let homed = cx.srv.cluster().txns.homed(&txn::key(cx, opt_doc(&b, "lsid"))?);
     let end = |cx: &mut Cx, name: &str| {
         let b = doc(|o| {
             o.i32(name, 1);

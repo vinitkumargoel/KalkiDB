@@ -39,12 +39,18 @@ pub struct Txn {
     /// The cluster time when it began here.
     began: u64,
     used: Instant,
+    /// Has it taken a document from one shard and given it to another?
+    homed: bool,
 }
 #[derive(Default)]
 pub struct Txns(Mutex<HashMap<Key, Arc<Mutex<Txn>>>>);
 impl Txns {
     pub fn expire(&self) {
         self.0.lock().unwrap().retain(|_, t| Arc::strong_count(t) > 1 || t.lock().unwrap().used.elapsed() < IDLE);
+    }
+    /// Has this session's transaction given a document to another shard?
+    pub fn homed(&self, session: &Key) -> bool {
+        self.0.lock().unwrap().get(session).is_some_and(|t| t.lock().unwrap().homed)
     }
 }
 thread_local! {
@@ -97,7 +103,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
                 o.raw(TS, b"atClusterTime", &now.to_le_bytes());
             }
         });
-        let t = Arc::new(Mutex::new(Txn { num, state: State::Open, shards: vec![], concern, began: now, used: Instant::now() }));
+        let t = Arc::new(Mutex::new(Txn { num, state: State::Open, shards: vec![], concern, began: now, used: Instant::now(), homed: false }));
         all.lock().unwrap().insert(key, t.clone());
         NOW.set(Some(t));
         return txn::fits(cx);
@@ -202,6 +208,12 @@ pub fn undo(shard: &str, code: i32) {
 /// Is this a statement of a transaction that has something open on a shard already?
 pub fn begun() -> bool {
     now().is_some_and(|t| !t.lock().unwrap().shards.is_empty())
+}
+/// The running statement has given a document to another shard.
+pub fn note_homed() {
+    if let Some(t) = now() {
+        t.lock().unwrap().homed = true;
+    }
 }
 /// Where to ask later what became of it: empty when it has only read.
 pub fn put_token(o: &mut Vec<u8>) {

@@ -49,6 +49,7 @@ pub struct Mesh {
     pub txns: crate::sharding::across::Txns,
     /// What the config servers are changing.
     pub holds: crate::sharding::cluster::Holds,
+    pub balancer: crate::sharding::balance::Balancer,
 }
 impl Mesh {
     /// `config`: where the config servers are.
@@ -56,7 +57,7 @@ impl Mesh {
         be(part);
         let common = Common::new(if part == Part::Router { Clock::Own(Default::default()) } else { Clock::Log(db.clone()) });
         let config = config.map(|at| Set::new("config", at, &common).map(Arc::new)).transpose()?;
-        Ok(Mesh { part, common, config: RwLock::new(config), sets: RwLock::default(), routes: RwLock::default(), shard: Default::default(), txns: Default::default(), holds: Default::default() })
+        Ok(Mesh { part, common, config: RwLock::new(config), sets: RwLock::default(), routes: RwLock::default(), shard: Default::default(), txns: Default::default(), holds: Default::default(), balancer: Default::default() })
     }
     pub fn clock(&self) -> &Clock {
         &self.common.clock

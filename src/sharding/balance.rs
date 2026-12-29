@@ -20,8 +20,15 @@ const SOON: Duration = Duration::from_secs(1);
 const SHORT: Duration = Duration::from_secs(20);
 /// After a round that found nothing to do.
 const LATER: Duration = Duration::from_secs(10);
-static BUSY: AtomicBool = AtomicBool::new(false);
-static ROUNDS: AtomicI64 = AtomicI64::new(0);
+
+/// What the balancer of this server is at.
+#[derive(Default)]
+pub struct Balancer {
+    busy: AtomicBool,
+    rounds: AtomicI64,
+    /// How many documents moves have left behind at shards, by the mark of each; they are there until the shard has cleaned up.
+    left: Mutex<HashMap<String, i64>>,
+}
 
 /// Why a part of a collection should be elsewhere.
 #[derive(Clone, Copy, PartialEq)]
@@ -43,8 +50,6 @@ struct Range {
     max: Vec<u8>,
     zone: String,
 }
-/// How many documents moves have left behind at shards, by the mark of each; they are there until the shard has cleaned up.
-static LEFT: Mutex<Option<HashMap<String, i64>>> = Mutex::new(None);
 
 fn shards(boss: &Boss) -> Res<Vec<Shards>> {
     let all = boss.rows("shards", EMPTY)?;
@@ -87,9 +92,10 @@ fn size_at(boss: &Boss, t: &Table, ns: &str, at: &str) -> Res<(i64, i64)> {
         }),
         SHORT,
     )?;
+    let left = &boss.srv.cluster().balancer.left;
     for m in mesh::batch(&marks) {
         let id = format!("{at} {}", opt_str(m, "_id").unwrap_or(""));
-        let known = LEFT.lock().unwrap().get_or_insert_default().get(&id).copied();
+        let known = left.lock().unwrap().get(&id).copied();
         n -= match known {
             Some(n) => n,
             None => {
@@ -103,8 +109,7 @@ fn size_at(boss: &Boss, t: &Table, ns: &str, at: &str) -> Res<(i64, i64)> {
                     Duration::from_secs(600),
                 )?;
                 let n = opt_int(&d, "n", 0);
-                let mut l = LEFT.lock().unwrap();
-                let l = l.get_or_insert_default();
+                let mut l = left.lock().unwrap();
                 if l.len() > 100_000 {
                     l.clear();
                 }
@@ -229,6 +234,7 @@ fn round(srv: &Arc<Server>) -> Res<bool> {
 }
 /// For as long as the server runs.
 pub fn run(srv: &Arc<Server>) {
+    let me = &srv.cluster().balancer;
     let mut wait = SOON;
     while !crate::base::stop::stopped() {
         let until = std::time::Instant::now() + wait;
@@ -240,11 +246,11 @@ pub fn run(srv: &Arc<Server>) {
         if !srv.db.log.can_write() || !open(srv).unwrap_or(false) {
             continue;
         }
-        BUSY.store(true, SeqCst);
+        me.busy.store(true, SeqCst);
         // whoever stops it now sees that it is at work
         let r = if open(srv).unwrap_or(false) { round(srv) } else { Ok(false) };
-        BUSY.store(false, SeqCst);
-        ROUNDS.fetch_add(1, Relaxed);
+        me.busy.store(false, SeqCst);
+        me.rounds.fetch_add(1, Relaxed);
         if !matches!(r, Ok(true)) {
             wait = LATER;
         }
@@ -266,16 +272,17 @@ pub fn switch(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         }),
     ))?;
     boss.write(&set("settings", &with_id("automerge"), &put(&|o| o.bool("enabled", on))))?;
-    while !on && BUSY.load(SeqCst) {
+    while !on && cx.srv.cluster().balancer.busy.load(SeqCst) {
         work::look()?;
         std::thread::sleep(Duration::from_millis(20));
     }
     Ok(())
 }
 pub fn status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let b = &cx.srv.cluster().balancer;
     o.str("mode", &mode(cx.srv)?);
-    o.bool("inBalancerRound", BUSY.load(Relaxed));
-    o.i64("numBalancerRounds", ROUNDS.load(Relaxed));
+    o.bool("inBalancerRound", b.busy.load(Relaxed));
+    o.i64("numBalancerRounds", b.rounds.load(Relaxed));
     o.i64("term", cx.srv.repl.as_ref().map_or(0, |r| r.term()) as i64);
     Ok(())
 }
