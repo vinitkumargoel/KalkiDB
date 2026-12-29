@@ -420,6 +420,11 @@ fn main() {
     if let Some(name) = std::env::args().nth(1).filter(|a| cli::is(a)) {
         cli::command(&name, std::env::args().skip(2))
     }
+    // only a member of a set starts over, see pull::start_over
+    #[cfg(windows)]
+    if std::env::args().any(|a| a.split('=').next() == Some("--replSet")) {
+        sys::keep();
+    }
     let (mut dir, mut port, mut bind, mut auth) = ("data".to_string(), 27017u16, "127.0.0.1".to_string(), false);
     let root = root_user();
     auth |= root.is_some();
