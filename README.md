@@ -162,7 +162,8 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 
 - [Docker](docs/docker.md): running the image, updates, backups, and making a new version
 - [The dashboard](docs/dashboard.md): signing in, opening it to other machines, what it costs
-- [AI agents](docs/mcp.md): Claude Code, Codex and Cursor, what they may see, and changes that wait for your approval
+- [From the command line](docs/cli.md): every operation as one command with JSON in and out, for AI agents and scripts
+- [AI agents over MCP](docs/mcp.md): Claude Code, Codex and Cursor, what they may see, and changes that wait for your approval
 - [Over HTTP](docs/http.md): Cloudflare Workers, a domain through a Cloudflare Tunnel, and keys for programs
 - [Why was it slow?](docs/slow.md): slow operations, what they waited for, and the server's own work
 - [Compatibility](docs/compatibility.md): what works, feature by feature

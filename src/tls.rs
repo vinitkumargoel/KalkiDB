@@ -276,6 +276,17 @@ fn system_ca() -> Result<String, String> {
     let places = ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem"];
     given.into_iter().chain(places.map(String::from)).find(|p| std::path::Path::new(p).exists()).ok_or("tlsUseSystemCA: this system has no list of authorities".into())
 }
+/// For connections to services of others, whose certificates come from authorities that this machine trusts.
+pub fn outside() -> Result<Arc<ClientConfig>, String> {
+    static ONE: std::sync::OnceLock<Result<Arc<ClientConfig>, String>> = std::sync::OnceLock::new();
+    ONE.get_or_init(|| {
+        let mut roots = RootCertStore::empty();
+        roots.add_parsable_certificates(certs(&system_ca().map_err(|_| "this system has no list of authorities that it trusts: SSL_CERT_FILE can name one")?)?);
+        let c = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider())).with_safe_default_protocol_versions().map_err(|e| e.to_string())?;
+        Ok(Arc::new(c.with_root_certificates(roots).with_no_client_auth()))
+    })
+    .clone()
+}
 fn load(o: &Options) -> Result<Loaded, String> {
     let provider: Arc<CryptoProvider> = Arc::new(aws_lc_rs::default_provider());
     let chain = certs(&o.cert)?;
