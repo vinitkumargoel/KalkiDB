@@ -1186,6 +1186,16 @@ static withResolvers(){let resolve,reject;const promise=new Promise((a,b)=>{reso
 
 // ---- global names ----
 
+/// Makes the object of the global variables, if it is not there yet.
+pub fn globals(js: &mut Js) -> R<()> {
+    if js.vm.global == 0 {
+        let p = js.proto(Class::Object)?;
+        js.vm.global = js.lazy_obj(Kind::Plain, p, GLOBALS)?;
+        js.vm.objs[js.vm.global as usize].flags &= !FIXED;
+    }
+    Ok(())
+}
+
 pub static GLOBALS: &[Spec] = &[
     w("undefined", What::Undef),
     w("NaN", What::Num(f64::NAN)),

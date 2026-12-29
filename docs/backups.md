@@ -66,7 +66,7 @@ page, and the log has a `WARNING` with `BACKUP`.
 { to: '/mnt/backup/shop', state: 'ok', savedUpTo: ISODate('…'), secondsBehind: 4, lastFullBackup: ISODate('…'), encrypted: true, … }
 ```
 
-`state` is `ok`, `failing` or `waiting`, and `message` says why. A member that leaves the saving to another one is `waiting`.
+`state` is `ok`, `failing` or `waiting`, and `message` says why. A member that leaves the saving to another one is `waiting`. So is a new backup until its first full one is done.
 
 **Check the backup itself** once a week or so, from any machine that has the program and reaches the place:
 
@@ -87,6 +87,34 @@ kalkidb --dbpath /data --replSet rs0 --backupTo /mnt/backup/shop --backupKey bac
 ```
 
 Then add the other members, empty, with `rs.add()`. If the newest full backup is damaged, an older one is used with more changes on top, and the command says so.
+
+### A sharded cluster
+
+Give every shard and the config servers a `--backupTo` of their own, with a folder for each:
+
+```bash
+kalkidb --configsvr --replSet config … --backupTo s3://my-bucket/config
+kalkidb --shardsvr  --replSet a      … --backupTo s3://my-bucket/a
+kalkidb --shardsvr  --replSet b      … --backupTo s3://my-bucket/b
+```
+
+To bring it all back, first ask for the newest moment that all have in common. It prints the restore commands too:
+
+```bash
+kalkidb backup common --from s3://my-bucket/config --from s3://my-bucket/a --from s3://my-bucket/b     # --before asks about another moment
+kalkidb restore --from s3://my-bucket/a --before 1798293900:3 --dbpath /data/a \
+  --hosts config/new1:27019 --hosts a/new2:27018 --hosts b/new3:27018                                 # the same --hosts in each restore
+```
+
+`--hosts` says where each set is from now on. Leave it out if nothing has moved. Then start the config servers and the shards with the names their sets had, run `rs.initiate()` in each as
+`restore` tells you, and start the routers.
+
+- **It is one moment for the whole cluster.** What was written before it is there, what came later is not, on any shard. A transaction over several shards is there as a whole or not at all, and a chunk that
+  was on its way is on one shard. The balancer need not stop for this.
+- **Transactions that were being committed at that moment** are settled by the shards themselves, in a few seconds after the start. In our tests it took 8 at most. Until then you may see them on one shard only.
+- **For a cluster `--before` takes a `ts`, not a time,** as each server has a clock of its own. `backup common --before <time>` turns one into the other.
+- **With `--auth`,** sign in to the config servers with a user from the backup, such as your administrator, before `rs.initiate()`. The shards take it without one, from the same machine. Give all servers the key file they had, or one new one.
+- **You lose up to about 25 seconds,** as a set where nothing changes says only every 10 seconds that it is up to date. While all of them were being written to it was 10 to 15.
 
 ### Someone made a mistake
 
@@ -121,7 +149,6 @@ The difference is no larger than between two runs of the same kind. With 1.8 mil
 ### What it does not do yet
 
 - **Google Cloud Storage and Azure** have no support of their own. Mount them, or copy the directory there (`rclone`). Its files are never changed, only added and deleted, except for `writer`.
-- **Shards** each save and restore for themselves. There is no moment common to all.
 - **Whoever can write to the place can delete the backup.** Against attackers, let the other machine take snapshots of it, or copies that this one can't reach. In S3, [versioning](#to-s3) does it.
 
 ## A copy of the data directory
@@ -146,7 +173,7 @@ backup has and how many of them were copied (`copiedBytes`). Percona's MongoDB h
 - With `--auth` it takes the right `fsync`, which the roles `hostManager`, `clusterAdmin` and `root` have. The files belong to the server's system
   user, and nobody else can read them.
 - A backup in the making is called `<backupDir>.partial`. If the server dies meanwhile, that directory stays: delete it.
-- In a sharded cluster, back up each shard and the config servers. Their backups are not of the same moment.
+- In a sharded cluster, back up each shard and the config servers. Their backups are not of the same moment. [`--backupTo`](#a-sharded-cluster) brings them all to one.
 
 ## Restoring
 
@@ -218,7 +245,7 @@ mistake from the other members.
 - **Documents that expire** (TTL) are deleted again soon after a server starts on the result. `--setParameter ttlMonitorEnabled=false` prevents that.
 - **Changes of users and roles** are restored too, but don't show in `local.oplog.rs`. Name their moment by its time.
 - **Times** are those of the server that made the change.
-- **In a sharded cluster** each shard can be restored only for itself. There is no moment common to all.
+- **In a sharded cluster** use [`--backupTo`](#a-sharded-cluster).
 
 In one run on a 4-core machine, applying 500,000 updates to a backup with 1 million documents took 1.7 seconds in all.
 
@@ -227,6 +254,9 @@ In one run on a 4-core machine, applying 500,000 updates to a backup with 1 mill
 **`--backupTo`:** the changes are the records of the replication log, up to what a majority has and what is on the disk, in files of about 8 MB. A full backup is a `createBackup`
 whose files are sent one by one. They are named by a hash of what is in them, so that a file that is there already isn't sent again. Every megabyte has a checksum, or with a key AES-256-GCM, which also notices
 files that were cut short, swapped or made up. A restore fetches the newest full backup before the moment, and applies the changes after it as a secondary does.
+
+**A cluster:** every message between its servers carries the newest `ts` that the sender knows, and what the receiver writes next gets a later one. So a change from before the moment never depends on one from after it, and
+all sets cut at the same `ts` are what the cluster would have if all of it had lost power then. From there it goes on as it does after a power cut.
 
 **`createBackup`:** data files are only added to, and a full one (64 MB) is never written to again. So a backup needs a second name for each full file (a hard link), a
 copy of the newest file up to the last write on disk, and the catalog of that moment. That is what a power cut at that moment would leave behind.

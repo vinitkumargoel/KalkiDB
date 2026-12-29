@@ -512,6 +512,16 @@ fn shown(js: &mut Js, this: Val, _: &Args) -> R<Val> {
     let t = shell_text(js, this)?;
     js.str(&t)
 }
+/// toString: what `shown` gives, but in `kalkidb shell` only the value, as in mongosh.
+fn as_text(js: &mut Js, this: Val, a: &Args) -> R<Val> {
+    if !js.vm.shell {
+        return shown(js, this, a);
+    }
+    let t = shell_text(js, this)?;
+    let from = t.find('(').map_or(0, |i| i + 1);
+    let bare = matches!(this, Obj(o) if matches!(js.o(o).kind, Kind::Mongo(OID | I64 | I32 | DEC, _))) || t.starts_with("UUID");
+    js.str(if bare { t[from..t.len() - 1].trim_matches('"') } else { &t })
+}
 /// How the shell writes a value of these types.
 pub fn shell_text(js: &mut Js, v: Val) -> R<String> {
     let Obj(o) = v else { return js.display(v) };
@@ -663,7 +673,7 @@ pub fn uuid(js: &mut Js, _: Val, a: &Args) -> R<Val> {
     let s = js.display(a.at(js, 0))?;
     match unhex(&s.replace('-', "")).filter(|b| b.len() == 16) {
         // the server's engine writes them in the older subtype
-        Some(b) => bin(js, 3, &b),
+        Some(b) => bin(js, if js.vm.shell { 4 } else { 3 }, &b),
         None => js.mongo_error(207, format!("Invalid UUID string: {s}")),
     }
 }
@@ -708,6 +718,13 @@ pub fn new_ts(js: &mut Js, _: Val, a: &Args) -> R<Val> {
     let mut v = [0u32; 2];
     match a.1 {
         0 => {}
+        // as the shell shows it: Timestamp({ t: 1, i: 2 })
+        1 if js.vm.shell => {
+            for (x, k) in v.iter_mut().zip([key::T, key::I]) {
+                let n = js.get(a.at(js, 0), k)?;
+                *x = js.to_int(n)?.clamp(0.0, u32::MAX as f64) as u32;
+            }
+        }
         2 => {
             for (i, name) in ["time (seconds)", "increment"].iter().enumerate() {
                 let x = a.at(js, i);
@@ -787,7 +804,7 @@ fn int_of(js: &mut Js, this: Val) -> R<i64> {
 pub static LONG_PROTO: &[Spec] = &[
     f("toNumber", 0, |js, this, _| int_of(js, this).map(|n| Num(n as f64))),
     f("valueOf", 0, |js, this, _| int_of(js, this).map(|n| Num(n as f64))),
-    f("toString", 0, shown),
+    f("toString", 0, as_text),
     f("tojson", 0, shown),
     f("toJSON", 0, |js, this, _| {
         int_of(js, this)?;
@@ -808,17 +825,17 @@ pub static LONG_PROTO: &[Spec] = &[
 pub static INT_PROTO: &[Spec] = &[
     f("toNumber", 0, |js, this, _| int_of(js, this).map(|n| Num(n as f64))),
     f("valueOf", 0, |js, this, _| int_of(js, this).map(|n| Num(n as f64))),
-    f("toString", 0, shown),
+    f("toString", 0, as_text),
     f("tojson", 0, shown),
     f("toJSON", 0, |js, this, _| int_of(js, this).map(|n| Num(n as f64))),
 ];
-pub static DEC_PROTO: &[Spec] = &[f("toString", 0, shown), f("tojson", 0, shown), f("toJSON", 0, |js, this, _| inside(js, this, DEC, "NumberDecimal method").and_then(|_| json_text(js, this, "$numberDecimal"))), js("equals", "function(o){return numberDecimalsEqual(this,o)}")];
+pub static DEC_PROTO: &[Spec] = &[f("toString", 0, as_text), f("tojson", 0, shown), f("toJSON", 0, |js, this, _| inside(js, this, DEC, "NumberDecimal method").and_then(|_| json_text(js, this, "$numberDecimal"))), js("equals", "function(o){return numberDecimalsEqual(this,o)}")];
 fn oid_text(js: &mut Js, this: Val) -> R<Val> {
     let b = inside(js, this, OID, "ObjectId method")?;
     js.str(&hex(&b))
 }
 pub static OID_PROTO: &[Spec] = &[
-    f("toString", 0, shown),
+    f("toString", 0, as_text),
     f("tojson", 0, shown),
     f("toJSON", 0, |js, this, _| inside(js, this, OID, "ObjectId method").and_then(|_| json_text(js, this, "$oid"))),
     f("valueOf", 0, |js, this, _| oid_text(js, this)),
@@ -835,7 +852,7 @@ pub static OID_STATICS: &[Spec] = &[js(
     "function(d){if(!d)throw Error('date missing or undefined');if(!(d instanceof Date))throw Error('Cannot create ObjectId from '+typeof d+': '+tojson(d));return ObjectId(Math.floor(d.getTime()/1000).toString(16).pad(8,false,'0')+'0000000000000000')}",
 )];
 pub static BIN_PROTO: &[Spec] = &[
-    f("toString", 0, shown),
+    f("toString", 0, as_text),
     f("tojson", 0, shown),
     f("toJSON", 0, |js, this, _| {
         let b = inside(js, this, BIN, "BinData method")?;
@@ -859,7 +876,7 @@ fn ts_part(js: &mut Js, this: Val, i: usize) -> R<Val> {
     Ok(Num(rd32(&b[i..]) as f64))
 }
 pub static TS_PROTO: &[Spec] = &[
-    f("toString", 0, shown),
+    f("toString", 0, as_text),
     f("tojson", 0, shown),
     f("toStringIncomparable", 0, shown),
     f("toJSON", 0, |js, this, _| {
@@ -893,7 +910,7 @@ pub static REF_PROTO: &[Spec] = &[
     js("getId", "function(){return this.$id}"),
 ];
 pub static POINTER_PROTO: &[Spec] = &[
-    f("toString", 0, shown),
+    f("toString", 0, as_text),
     f("tojson", 0, shown),
     f("getCollection", 0, |js, this, _| {
         let b = inside(js, this, DBPTR, "DBPointer method")?;

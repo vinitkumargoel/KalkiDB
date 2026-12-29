@@ -18,6 +18,9 @@ pub use mac::*;
 mod windows;
 #[cfg(windows)]
 pub use windows::*;
+/// The terminal of `kalkidb shell`
+#[cfg(not(feature = "embed"))]
+pub mod terminal;
 #[cfg(windows)]
 /// What the system maps and reads at a time.
 pub const PAGE: usize = 4096;

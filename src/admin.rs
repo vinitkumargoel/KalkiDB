@@ -1686,6 +1686,11 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let mut d = c.write();
         d.idx.retain(|i| !mine.contains(&i.def.name));
         c.note(&d);
+        drop(d);
+        if txn.is_none() && !mine.is_empty() && !db.has_filed(&c) {
+            // another command has told everyone of them meanwhile
+            db.save(&db.change_catalog())?;
+        }
         return Err(e);
     }
     let after = c.read().ready().count() + own;
