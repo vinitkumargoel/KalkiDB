@@ -120,15 +120,10 @@ pub(super) fn one_of(cx: &Cx, m: &Mesh, ns: &str, act: Act, s: &[u8], i: usize, 
         }
     };
     let mut take = |d: &[u8]| {
-        out.n += opt_int(d, "n", 0);
-        out.modified += opt_int(d, "nModified", 0);
+        out.count(d);
         if let Some(e) = get(d, b"upserted").and_then(|a| a.items().next()).and_then(|e| get(e.v, b"_id")) {
             out.made.push((i, V::new(e.t, e.v)));
         }
-        if let Some(c) = get(d, b"writeConcernError").filter(|c| c.t == DOC) {
-            out.concern.get_or_insert(c.v.to_vec());
-        }
-        out.retried.extend(get(d, b"retriedStmtIds").iter().flat_map(|a| a.items()).filter_map(|e| e.as_i64()).map(|n| n as i32));
     };
     let (name, list) = act.names();
     let q = opt_doc(s, "q");
@@ -156,9 +151,7 @@ pub(super) fn one_of(cx: &Cx, m: &Mesh, ns: &str, act: Act, s: &[u8], i: usize, 
                 let id = get(&new, b"_id").unwrap();
                 out.n += 1;
                 out.made.push((i, V::new(id.t, id.v)));
-                if let Some(c) = get(&d, b"writeConcernError").filter(|c| c.t == DOC) {
-                    out.concern.get_or_insert(c.v.to_vec());
-                }
+                out.waited(&d);
             }
             return Ok(());
         };

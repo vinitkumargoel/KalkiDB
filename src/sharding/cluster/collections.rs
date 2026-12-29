@@ -133,157 +133,197 @@ pub(super) fn hashed_parts(key: &Key, n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
     out.push((min, key.end(true)));
     out
 }
+/// What a shardCollection asks for.
+struct Wish<'a> {
+    ns: &'a str,
+    db: &'a str,
+    coll: &'a str,
+    /// The shard key as the client wrote it, and read.
+    k: &'a [u8],
+    key: Key,
+    unique: bool,
+}
+impl<'a> Wish<'a> {
+    fn read(cx: &Cx<'a>) -> Res<Wish<'a>> {
+        let b = cx.body;
+        let Some(ns) = cx.arg.as_str() else { return err(TYPE, format!("BSON field 'shardCollection.shardCollection' is the wrong type '{}', expected type 'string'", type_name(cx.arg.t))) };
+        check_ns(ns)?;
+        cx.fields(&[("key", "o!"), ("unique", "b"), ("numInitialChunks", "n"), ("collation", "o")])?;
+        let k = opt_doc(b, "key");
+        check_key(k)?;
+        let key = Key::parse(k);
+        let unique = opt_bool(b, "unique", false);
+        if key.hashed() && unique {
+            return err(INVALID_OPTIONS, "Hashed shard keys cannot be declared unique. It's possible to ensure uniqueness on the hashed field by declaring an additional (non-hashed) unique index on the field.");
+        }
+        if get(b, b"timeseries").is_some() {
+            return err(NOT_IMPLEMENTED, "time-series collections cannot be sharded by this server");
+        }
+        let (db, coll) = ns.split_once('.').unwrap();
+        if internal_db(db) || coll.starts_with("system.") {
+            return err(ILLEGAL_OPERATION, format!("Special collection '{ns}' can't be registered in the sharding catalog"));
+        }
+        Ok(Wish { ns, db, coll, k, key, unique })
+    }
+    /// Is the shard key just _id? Its index is always there.
+    fn by_id(&self) -> bool {
+        iter(self.k).count() == 1 && iter(self.k).next().unwrap().key == b"_id" && !self.key.hashed()
+    }
+    fn is_empty(&self, boss: &Boss, home: &str) -> Res<bool> {
+        let d = boss.ask(
+            home,
+            &doc(|o| {
+                o.str("find", self.coll);
+                o.i32("limit", 1);
+                o.str("$db", self.db);
+            }),
+            LONG,
+        )?;
+        Ok(mesh::batch(&d).next().is_none())
+    }
+    /// Zones may have been given before there was a key: they have to go with it, and are written down in full.
+    fn zones(&self, boss: &Boss) -> Res<Vec<Edit>> {
+        let mut zones = vec![];
+        for d in boss.rows("tags", &doc(|o| o.str("ns", self.ns)))? {
+            let (min, max) = (opt_doc(&d, "min"), opt_doc(&d, "max"));
+            let full = (filled(&self.key, min), filled(&self.key, max));
+            if ![&full.0, &full.1].iter().all(|b| iter(b).map(|e| e.key).eq(iter(self.k).map(|e| e.key))) {
+                return err(
+                    SHARD_KEY_NOT_FOUND,
+                    format!("the zone range {} -->> {} of {} does not go with the shard key {}: its fields have to be the first ones of the key", shown(min), shown(max), self.ns, shown(self.k)),
+                );
+            }
+            if full.0 != min || full.1 != max {
+                let id = get(&d, b"_id").unwrap();
+                let u = doc(|o| {
+                    o.doc("$set", &doc(|o| {
+                        o.doc("min", &full.0);
+                        o.doc("max", &full.1);
+                    }))
+                });
+                zones.push(alter("tags", &doc(|o| o.raw(id.t, b"_id", id.v)), &u));
+            }
+        }
+        Ok(zones)
+    }
+    /// Can what is there, as listCollections tells of it, have a shard key?
+    fn check_kind(&self, there: &[u8], collation: &[u8]) -> Res<()> {
+        if opt_str(there, "type") == Some("view") {
+            return err(COMMAND_NOT_SUPPORTED_ON_VIEW, format!("Namespace {} is a view, not a collection", self.ns));
+        }
+        let options = opt_doc(there, "options");
+        if opt_bool(options, "capped", false) {
+            return err(INVALID_OPTIONS, "can't shard a capped collection");
+        }
+        if opt_str(there, "type") == Some("timeseries") {
+            return err(NOT_IMPLEMENTED, "time-series collections cannot be sharded by this server");
+        }
+        if get(options, b"collation").is_some() && opt_str(collation, "locale") != Some("simple") {
+            return bad("The default collation of collection to be sharded must be simple; pass collation: {locale: 'simple'} to say that this is known");
+        }
+        Ok(())
+    }
+    /// Sees to it that the collection is there, `have` being what is known of it, with an index that finds a range of the key.
+    fn prepare(&self, boss: &Boss, home: &str, have: Option<&[u8]>, empty: bool) -> Res<()> {
+        let (ns, k) = (self.ns, self.k);
+        let ix = if have.is_some() { indexes(boss, home, ns)? } else { vec![] };
+        check_unique(ns, &ix, k)?;
+        if let Some(i) = ix.iter().find(|i| serves(i, k)) {
+            let same = iter(opt_doc(i, "key")).count() == iter(k).count() && (opt_bool(i, "unique", false) || opt_str(i, "name") == Some("_id_"));
+            if self.unique && !same && !ix.iter().any(|i| opt_bool(i, "unique", false) && opt_doc(i, "key") == k) {
+                return err(INVALID_OPTIONS, format!("can't shard collection {ns}, index {} is not unique, but the shard key is to be", shown(opt_doc(i, "key"))));
+            }
+            return Ok(());
+        }
+        if !empty && !self.by_id() {
+            return err(INVALID_OPTIONS, "Please create an index that starts with the proposed shard key before sharding the collection. ");
+        }
+        if have.is_none() {
+            let create = doc(|o| {
+                o.str("create", self.coll);
+                put_majority(o);
+                o.str("$db", self.db);
+            });
+            boss.ask(home, &create, LONG)?;
+        }
+        if !self.by_id() {
+            let collated = have.is_some_and(|h| get(opt_doc(h, "options"), b"collation").is_some());
+            boss.ask(home, &self.index(collated), LONG)?;
+        }
+        Ok(())
+    }
+    /// The command that makes the index for the shard key. `collated`: the collection has a collation, which that must not take on.
+    fn index(&self, collated: bool) -> Vec<u8> {
+        doc(|o| {
+            o.str("createIndexes", self.coll);
+            let a = o.begin_el(ARRAY, b"indexes");
+            let x = o.begin_el(DOC, b"0");
+            o.doc("key", self.k);
+            o.str("name", &index_name(self.k));
+            if self.unique {
+                o.bool("unique", true);
+            }
+            if collated {
+                o.doc("collation", &doc(|o| o.str("locale", "simple")));
+            }
+            o.end(x);
+            o.end(a);
+            put_majority(o);
+            o.str("$db", self.db);
+        })
+    }
+}
+fn shown(d: &[u8]) -> String {
+    json(&El { t: DOC, key: b"", v: d })
+}
 pub(super) fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let b = cx.body;
-    let Some(ns) = cx.arg.as_str() else { return err(TYPE, format!("BSON field 'shardCollection.shardCollection' is the wrong type '{}', expected type 'string'", type_name(cx.arg.t))) };
-    check_ns(ns)?;
-    cx.fields(&[("key", "o!"), ("unique", "b"), ("numInitialChunks", "n"), ("collation", "o")])?;
-    let k = opt_doc(b, "key");
-    check_key(k)?;
-    let key = Key::parse(k);
-    let unique = opt_bool(b, "unique", false);
-    if key.hashed() && unique {
-        return err(INVALID_OPTIONS, "Hashed shard keys cannot be declared unique. It's possible to ensure uniqueness on the hashed field by declaring an additional (non-hashed) unique index on the field.");
-    }
-    if get(b, b"timeseries").is_some() {
-        return err(NOT_IMPLEMENTED, "time-series collections cannot be sharded by this server");
-    }
-    let (dbname, coll) = ns.split_once('.').unwrap();
-    if internal_db(dbname) || coll.starts_with("system.") {
-        return err(ILLEGAL_OPERATION, format!("Special collection '{ns}' can't be registered in the sharding catalog"));
-    }
-    let count = opt_int(b, "numInitialChunks", 0);
+    let wish = Wish::read(cx)?;
+    let (ns, key) = (wish.ns, &wish.key);
+    let count = opt_int(cx.body, "numInitialChunks", 0);
     let boss = Boss::new(cx.srv)?;
-    have_db(&boss, dbname, None)?;
+    have_db(&boss, wish.db, None)?;
     let _locks = (Hold::share(ns)?, Hold::new(ns)?);
-    let Some(db) = boss.one("databases", dbname)? else { return err(NS_NOT_FOUND, format!("Database {dbname} was dropped meanwhile")) };
+    let Some(db) = boss.one("databases", wish.db)? else { return err(NS_NOT_FOUND, format!("Database {} was dropped meanwhile", wish.db)) };
     let route = boss.route(ns)?;
     if let Some(t) = route.sharded() {
-        if t.key.doc == k && t.unique == unique {
+        if t.key.doc == wish.k && t.unique == wish.unique {
             o.str("collectionsharded", ns);
             return Ok(());
         }
-        return err(ALREADY_INITIALIZED, format!("sharding already enabled for collection {ns} with options {}", json(&El { t: DOC, key: b"", v: &t.doc })));
+        return err(ALREADY_INITIALIZED, format!("sharding already enabled for collection {ns} with options {}", shown(&t.doc)));
     }
     if route.table.is_some() {
         return err(ILLEGAL_OPERATION, format!("{ns} was moved away from its database's primary shard: use reshardCollection"));
     }
-    // zones may have been given before there was a key: they have to go with it, and are written down in full
-    let mut zones = vec![];
-    for d in boss.rows("tags", &doc(|o| o.str("ns", ns)))? {
-        let (min, max) = (opt_doc(&d, "min"), opt_doc(&d, "max"));
-        let full = (filled(&key, min), filled(&key, max));
-        if ![&full.0, &full.1].iter().all(|b| iter(b).map(|e| e.key).eq(iter(k).map(|e| e.key))) {
-            let j = |d: &[u8]| json(&El { t: DOC, key: b"", v: d });
-            return err(SHARD_KEY_NOT_FOUND, format!("the zone range {} -->> {} of {ns} does not go with the shard key {}: its fields have to be the first ones of the key", j(min), j(max), j(k)));
-        }
-        if full.0 != min || full.1 != max {
-            let id = get(&d, b"_id").unwrap();
-            let u = doc(|o| {
-                o.doc("$set", &doc(|o| {
-                    o.doc("min", &full.0);
-                    o.doc("max", &full.1);
-                }))
-            });
-            zones.push(alter("tags", &doc(|o| o.raw(id.t, b"_id", id.v)), &u));
-        }
-    }
+    let zones = wish.zones(&boss)?;
     let home = opt_str(&db, "primary").unwrap_or("").to_string();
     let have = listed(&boss, &home, ns)?;
     if let Some(h) = &have {
-        if opt_str(h, "type") == Some("view") {
-            return err(COMMAND_NOT_SUPPORTED_ON_VIEW, format!("Namespace {ns} is a view, not a collection"));
-        }
-        let opts = opt_doc(h, "options");
-        if opt_bool(opts, "capped", false) {
-            return err(INVALID_OPTIONS, "can't shard a capped collection");
-        }
-        if opt_str(h, "type") == Some("timeseries") {
-            return err(NOT_IMPLEMENTED, "time-series collections cannot be sharded by this server");
-        }
-        if get(opts, b"collation").is_some() && opt_str(opt_doc(b, "collation"), "locale") != Some("simple") {
-            return bad("The default collation of collection to be sharded must be simple; pass collation: {locale: 'simple'} to say that this is known");
-        }
+        wish.check_kind(h, opt_doc(cx.body, "collation"))?;
     }
-    let ask = |body: &[u8]| boss.ask(&home, body, LONG);
-    let empty = match &have {
-        None => true,
-        Some(_) => {
-            let d = ask(&doc(|o| {
-                o.str("find", coll);
-                o.i32("limit", 1);
-                o.str("$db", dbname);
-            }))?;
-            mesh::batch(&d).next().is_none()
-        }
-    };
+    let empty = have.is_none() || wish.is_empty(&boss, &home)?;
     if count > 0 && !(key.hashed() && empty) {
         return err(INVALID_OPTIONS, if key.hashed() { "numInitialChunks is not supported when the collection is not empty." } else { "numInitialChunks is only supported when the shard key is hashed." });
     }
-    let ix = if have.is_some() { indexes(&boss, &home, ns)? } else { vec![] };
-    check_unique(ns, &ix, k)?;
-    let fit = ix.iter().find(|i| serves(i, k));
-    if unique
-        && fit.is_some_and(|i| iter(opt_doc(i, "key")).count() != iter(k).count() || !(opt_bool(i, "unique", false) || opt_str(i, "name") == Some("_id_")))
-        && !ix.iter().any(|i| opt_bool(i, "unique", false) && opt_doc(i, "key") == k)
-    {
-        return err(INVALID_OPTIONS, format!("can't shard collection {ns}, index {} is not unique, but the shard key is to be", json(&El { t: DOC, key: b"", v: opt_doc(fit.unwrap(), "key") })));
-    }
-    if fit.is_none() {
-        if !empty && !(iter(k).count() == 1 && iter(k).next().unwrap().key == b"_id" && !key.hashed()) {
-            return err(INVALID_OPTIONS, "Please create an index that starts with the proposed shard key before sharding the collection. ");
-        }
-        if have.is_none() {
-            ask(&doc(|o| {
-                o.str("create", coll);
-                put_majority(o);
-                o.str("$db", dbname);
-            }))?;
-        }
-        if !(iter(k).count() == 1 && iter(k).next().unwrap().key == b"_id" && !key.hashed()) {
-            let name = index_name(k);
-            ask(&doc(|o| {
-                o.str("createIndexes", coll);
-                let a = o.begin_el(ARRAY, b"indexes");
-                let x = o.begin_el(DOC, b"0");
-                o.doc("key", k);
-                o.str("name", &name);
-                if unique {
-                    o.bool("unique", true);
-                }
-                if have.as_ref().is_some_and(|h| get(opt_doc(h, "options"), b"collation").is_some()) {
-                    o.doc("collation", &doc(|o| o.str("locale", "simple")));
-                }
-                o.end(x);
-                o.end(a);
-                put_majority(o);
-                o.str("$db", dbname);
-            }))?;
-        }
-    }
+    wish.prepare(&boss, &home, have.as_deref(), empty)?;
     let Some(now) = listed(&boss, &home, ns)? else { return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("{ns} was dropped meanwhile")) };
     let uuid = listed_uuid(&now);
     let shards: Vec<String> = usable(&boss)?;
     let op = boss.begin(ns, vec![home.clone()])?;
-    let parts = if key.hashed() && empty && key.fields[0].1 { hashed_parts(&key, shards.len().clamp(1, 8192)) } else { vec![(key.end(false), key.end(true))] };
+    let parts = if key.hashed() && empty && key.fields[0].1 { hashed_parts(key, shards.len().clamp(1, 8192)) } else { vec![(key.end(false), key.end(true))] };
     let n = parts.len();
     let at = |i: usize| if n == 1 { home.clone() } else { shards[i * shards.len() / n].clone() };
     if n > 1 {
         op.stop_writes()?;
         // it was empty a moment ago
-        let d = ask(&doc(|o| {
-            o.str("find", coll);
-            o.i32("limit", 1);
-            o.str("$db", dbname);
-        }))?;
-        if mesh::batch(&d).next().is_some() {
+        if !wish.is_empty(&boss, &home)? {
             return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("{ns} is no longer empty"));
         }
         for s in shards.iter().filter(|s| **s != home) {
             moving::make(&boss.m.set(&home)?, &boss.m.set(s)?, ns, ns, &uuid)?;
         }
     }
-    let mut w = vec![set("collections", &with_id(ns), &collection(cx.srv, ns, &uuid, k, unique, false, opt_doc(opt_doc(&now, "options"), "collation")))];
+    let mut w = vec![set("collections", &with_id(ns), &collection(cx.srv, ns, &uuid, wish.k, wish.unique, false, opt_doc(opt_doc(&now, "options"), "collation")))];
     w.extend(parts.iter().enumerate().map(|(i, (min, max))| put_chunk(&chunk(cx.srv, &uuid, min, max, &at(i), (1, i as u64)))));
     w.extend(zones);
     op.commit(&w, None)?;
