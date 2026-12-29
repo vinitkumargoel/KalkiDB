@@ -95,7 +95,7 @@ pipeline::stage -> commands::status
 
 ## commands
 commands::admin -> backups::backup
-commands::admin -> doors::http
+commands::admin -> doors::apps
 commands::admin -> network::tls
 commands::admin -> replication::member
 commands::admin -> replication::pull
@@ -107,7 +107,6 @@ commands::analyze -> sharding::cluster
 commands::analyze -> sharding::mesh
 commands::analyze -> sharding::router
 commands::bulk -> sharding::router
-commands::cmd -> doors::agents
 commands::cmd -> network::net
 commands::cmd -> network::news
 commands::cmd -> network::tls

@@ -92,7 +92,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "setIndexCommitQuorum" => Spec(set_quorum, Ns("createIndex"), true),
         "compact" => Spec(compact, Ns("compact"), true),
         "fsync" => Spec(fsync, Cluster("fsync"), true),
-        "manageApiKeys" => Spec(crate::doors::http::apps::command, Signed, true),
+        "manageApiKeys" => Spec(crate::doors::apps::command, Signed, true),
         "createBackup" => Spec(crate::backups::backup::create, Cluster("fsync"), true),
         "fsyncUnlock" => Spec(fsync_unlock, Cluster("unlock"), false),
         "profile" => Spec(set_profile, Signed, true),
