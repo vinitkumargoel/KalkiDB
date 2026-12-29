@@ -108,7 +108,7 @@ KalkiDB is chosen for its small footprint, and its dashboard has to match.
 
 - Served by the database itself, with every font, script and image bundled: no requests to other sites, so it works offline.
 - Plain numbers refresh at most once a second, and a hidden tab stops refreshing.
-- The logo and icon in `src/web/` are the ones of `docs/brand/` with coordinates rounded, which makes them a third of the size.
+- The logo and icon in `src/doors/web/` are the ones of `docs/brand/` with coordinates rounded, which makes them a third of the size.
 - Both themes from the start, following the system's setting.
 
 ## 9. Words
