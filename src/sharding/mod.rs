@@ -5,6 +5,7 @@ pub mod cluster;
 pub mod flow;
 pub mod mesh;
 pub mod moving;
+pub mod permit;
 pub mod prepare;
 pub mod route;
 pub mod router;

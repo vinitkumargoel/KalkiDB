@@ -48,9 +48,8 @@ const fn for_members(name: &'static str, run: Handler) -> Command {
     row(name, run, Need::Cluster("internal")).with(WRITES).only_at(CONFIG)
 }
 /// What config servers have beside the commands of every server.
-/// What config servers have beside the commands of every server.
 pub const COMMANDS: &[Command] = &[
-    for_members("_users", crate::commands::guard::users_of),
+    for_members("_users", super::permit::users_of),
     for_members("_routing", routing),
     for_members("_createDatabase", create_database).pooled(),
     for_members("_drop", drop_collection).pooled(),

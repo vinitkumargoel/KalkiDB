@@ -1,6 +1,6 @@
 //! explain: how a command would be carried out, in the words MongoDB uses.
 use crate::base::err::*;
-use crate::commands::admin::{VERSION, host};
+use crate::commands::admin::VERSION;
 use crate::commands::cmd::Cx;
 use crate::commands::rights::On;
 use crate::commands::{state, table};
@@ -205,7 +205,7 @@ fn put_command(cx: &Cx, command: &[u8], o: &mut Vec<u8>) {
 /// Which server this is, and the settings that say how a query runs.
 fn put_server(cx: &Cx, o: &mut Vec<u8>) {
     let d = o.begin_el(DOC, b"serverInfo");
-    o.str("host", &host());
+    o.str("host", &crate::base::sys::host_name());
     o.i32("port", cx.srv.port as i32);
     o.str("version", VERSION);
     o.str("gitVersion", crate::commands::server::BUILD);
