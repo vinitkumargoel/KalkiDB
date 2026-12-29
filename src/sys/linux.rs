@@ -359,8 +359,9 @@ pub fn free_memory() -> Option<u64> {
 /// Reads from a file what is in memory already. False: some of it is not.
 pub fn read_now(f: &File, b: &mut [u8], at: u64) -> bool {
     let v = libc::iovec { iov_base: b.as_mut_ptr().cast(), iov_len: b.len() };
-    // SAFETY: b has room for as much as is asked for.
-    unsafe { libc::preadv2(f.as_raw_fd(), &v, 1, at as i64, libc::RWF_NOWAIT) == b.len() as isize }
+    const NOWAIT: i32 = 8;
+    // SAFETY: b has room for as much as is asked for. (not every C library has a function for it; the 0 is for systems of 32 bits)
+    unsafe { libc::syscall(libc::SYS_preadv2, f.as_raw_fd(), &v, 1usize, at, 0usize, NOWAIT) == b.len() as i64 }
 }
 /// Marks in the page tables make parts of a map unreadable without splitting it (Linux 6.15 for a file in memory). mprotect() makes a
 /// mapping of its own for each part, and holds up all threads of the process each time, those that merely touch a new page too.

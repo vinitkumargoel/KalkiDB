@@ -1,6 +1,6 @@
 # Storing more on a small disk
 
-`--compress` makes text, numbers and other ordinary documents take about a quarter to a fifth of the space, without losing anything. It works on any file system. Pictures don't get
+`--compress` makes text, numbers and other ordinary documents take a ninth to a third of the space, about half of what MongoDB needs with its default settings, without losing anything. It works on any file system. Pictures don't get
 smaller this way: [see below](#pictures).
 
 ```bash
@@ -9,29 +9,29 @@ kalkidb --dbpath /srv/kalkidb/data --compress
 
 ## How much it saves
 
-The size of full data files before compression, divided by the size after it. Measured on 29 December 2026 with documents made up for the purpose, 64 MB of each kind:
+The size of all data files in MB, without indexes and MongoDB's journal, after the server had nothing to do for a while. Measured on 29 December 2026 with MongoDB 9.0.9:
 
-| Data | Times smaller |
-| --- | ---: |
-| Flights (many small documents with the same fields) | 14.6 |
-| Logs of a web server | 8.3 |
-| Measurements of sensors | 7.7 |
-| Orders | 5.5 |
-| Users, with 80 random letters each | 3.1 |
-| Texts of 100 to 900 words | 2.7 |
+| Data | Not compressed | `--compress` | MongoDB | MongoDB with zstd |
+| --- | ---: | ---: | ---: | ---: |
+| 1 million documents with 9 fields, 291 bytes each | 318.9 | 62.6 | 145.5 | 83.3 |
+| Orders | 202.4 | 43.0 | 91.4 | 56.9 |
+| Text, 100 bytes a document | 117.6 | 12.9 | 39.7 | |
+| Text, 1 KB | 260.2 | 72.5 | 171.8 | 104.3 |
+| Text in nested documents, 10 KB | 259.5 | 78.4 | 158.8 | 106.1 |
+| Text, 1 MB | 257.4 | 70.5 | 157.2 | 71.1 |
 
 `tests/shrink.py` checks that every document comes back as it was.
 
 ## How it works
 
-The server writes as it always does. Once a data file is full (64 MB) and on disk, threads in the background write a compressed one and put it in its place. The newest 64 MB are not compressed yet,
-and after a large import it takes a moment until the space is free.
+The server writes as it always does. Once a data file is full (64 MB) and on disk, threads in the background write a compressed one and put it in its place. The newest file is still being written to, so it is not compressed. Once nobody
+has written anything for 10 seconds it ends early, if it holds 4 MB or more, and is compressed too. After a large import it takes a moment until the space is free.
 
-- A file is compressed in blocks of 64 KB. In each, the values of a field are put next to each other. The names of the fields are kept once, and what can be worked out again, such as checksums, is left out. The rest is compressed with zstd.
+- A file is compressed in blocks of 32 KB, so that reading one document doesn't mean unpacking much else. What the blocks of a file have in common is kept once, in a dictionary of up to 512 KB. In each block, the values of a field are put next to each other. The names of the fields are kept once, and what can be worked out again, such as checksums, is left out. The rest is compressed with zstd.
 - **Nothing is lost** when the server is killed or the power fails meanwhile. Each block is unpacked once and compared before the file is used, and the new file is on disk before it takes the place of the old one.
 - **Files that would hardly get smaller are left alone**, such as those full of pictures.
 - **Data that is there already** is compressed too, oldest first, when you start with the option. Without the option compressed files stay as they are, and can be read all the same.
-- **Versions from before this can't open compressed files.** They say so and change nothing. To go back to one, save the data with `mongodump` and restore it there.
+- **Older versions can't open files that this one has compressed**, not even those that knew an earlier form of `--compress`. They say so and change nothing. To go back to one, save the data with `mongodump` and restore it there.
 - `db.serverStatus().kalkidb` tells how large the compressed files were before (`bytesBeforeCompression`) and are now (`bytesCompressed`), and how many were compressed since the start (`segmentsCompressed`).
 - On btrfs, files that an older version had the file system compress are compressed again in the new way.
 
@@ -39,7 +39,7 @@ and after a large import it takes a moment until the space is free.
 
 Compressing uses one core while clients write, and all but one when they pause or 64 full files (4 GB) wait. It has the lowest priority, so whoever serves clients goes first. While a file is compressed, up to 64 MB more are needed on the disk.
 
-Documents are unpacked when they are asked for, 64 KB at a time, and stay in memory in up to half of what the machine or container has. As long as what is in use fits there, reads are hardly slower than without
+Documents are unpacked when they are asked for, 32 KB at a time, and stay in memory in up to half of what the machine or container has. As long as what is in use fits there, reads are hardly slower than without
 compression. Beyond that, each document that is not there takes about 0.1 ms of a core to unpack. With 714 MB of data, 4 cores, 500 MB of memory and a disk in memory, the mean of
 two runs each on 29 December 2026:
 
