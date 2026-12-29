@@ -271,39 +271,58 @@ impl<'a> Finder<'a> {
     /// after the last one start. With REP the last distance, rep, is tried first: zstd writes it in few bits.
     #[inline(always)]
     fn run<const REP: bool>(&mut self, d: &[u8], from: usize, to: usize, mut rep: usize, mut f: impl FnMut(usize, usize, usize, usize)) -> usize {
+        assert!(from <= to && to <= d.len() && self.seen.len() >= 1 << self.bits && self.bits < 32);
         let (mut i, mut lit) = (from, from);
-        let shift = 64 - self.bits;
-        let seen = &mut self.seen[..1 << self.bits];
-        let hash = |v: u64| ((v << 24).wrapping_mul(0x9E37_79B1_85EB_CA87) >> shift) as usize;
+        let (shift, base, seen) = (64 - self.bits, self.base, self.seen.as_mut_ptr());
+        // SAFETY (of all that follow): a hash has self.bits bits, and seen as many places. Bytes are read at i, at i - 1 or i + 1
+        // while i + 9 <= to, and at places before those.
+        let slot = |v: u64| unsafe { &mut *seen.add(((v << 24).wrapping_mul(0x9E37_79B1_85EB_CA87) >> shift) as usize) };
+        let at32 = |k: usize| unsafe { d.as_ptr().add(k).cast::<u32>().read_unaligned() };
+        let at64 = |k: usize| unsafe { d.as_ptr().add(k).cast::<u64>().read_unaligned() };
+        let at128 = |k: usize| unsafe { d.as_ptr().add(k).cast::<u128>().read_unaligned() };
         while i + 9 <= to {
-            let v = ld64(d, i);
-            let slot = &mut seen[hash(v)];
-            let mut c = slot.wrapping_sub(self.base) as usize;
-            *slot = self.base + i as u32;
-            let mut n;
-            if REP && rep > 0 && rep <= i && ld32(d, i + 1 - rep) == (v >> 8) as u32 {
+            let v = at64(i);
+            let s = slot(v);
+            let mut c = s.wrapping_sub(base) as usize;
+            *s = base + i as u32;
+            // how many bytes before i belong to the match as well
+            let mut k = 0;
+            if REP && rep.wrapping_sub(1) < i && at32(i + 1 - rep) == (v >> 8) as u32 {
                 i += 1;
                 c = i - rep;
-                n = 4;
-            } else if c < i && i - c <= self.far && ld32(d, c) == v as u32 {
-                n = 4;
-                while i > lit && c > 0 && d[i - 1] == d[c - 1] {
-                    (i, c, n) = (i - 1, c - 1, n + 1);
+            } else if c < i && i - c <= self.far && at32(c) == v as u32 {
+                if c >= 8 {
+                    k = ((at64(i - 8) ^ at64(c - 8)).leading_zeros() as usize / 8).min(i - lit);
+                }
+                while (k >= 8 || c < 8) && k < c.min(i - lit) && d[i - k - 1] == d[c - k - 1] {
+                    k += 1;
                 }
             } else {
                 // look less closely the longer nothing is found
                 i += 1 + ((i - lit) >> 6);
                 continue;
             }
-            n += same(d, c + n, i + n, to);
+            // Where to go on is what everything after this waits for. So it comes first, without what lies before i, and with
+            // 16 bytes in one go: few matches are longer, and whether they are longer than 8 can't be foreseen.
+            let mut n = 16;
+            if i + 16 <= to {
+                let x = at128(i) ^ at128(c);
+                if x != 0 {
+                    n = x.trailing_zeros() as usize / 8;
+                } else {
+                    n += same(d, c + 16, i + 16, to);
+                }
+            } else {
+                n = 4 + same(d, c + 4, i + 4, to);
+            }
             rep = i - c;
-            f(lit, i - lit, n, rep);
+            f(lit, i - k - lit, n + k, rep);
             let start = i;
             i += n;
             lit = i;
             if i + 9 <= to {
                 for k in [start + 2, i - 2] {
-                    seen[hash(ld64(d, k))] = self.base + k as u32;
+                    *slot(at64(k)) = base + k as u32;
                 }
             }
         }
@@ -1113,9 +1132,14 @@ impl<'a> Back<'a> {
     }
     #[inline(always)]
     fn get(&mut self, k: u32) -> usize {
-        let v = (self.acc << (self.used & 63)) >> 1 >> (63 - k);
+        let v = self.peek(self.used, k);
         self.used += k;
-        v as usize
+        v
+    }
+    /// The k bits that follow when `used` are read.
+    #[inline(always)]
+    fn peek(&self, used: u32, k: u32) -> usize {
+        ((self.acc << (used & 63)) >> 1 >> (63 - k)) as usize
     }
     fn done(&self) -> Option<()> {
         (self.at == 0 && self.used == 64).then_some(())
@@ -1130,18 +1154,11 @@ fn take(d: &mut &[u8], n: usize) -> Option<u64> {
 /// The distance an offset value stands for: 1 to 3 pick one of the last three distances, which are brought up to date.
 #[inline(always)]
 fn distance(reps: &mut [usize; 3], v: usize, ll: usize) -> usize {
-    let k = if v > 3 { 4 } else { v + (ll == 0) as usize };
-    let off = match k {
-        1 => return reps[0],
-        2 | 3 => reps[k - 1],
-        _ if v > 3 => v - 3,
-        _ => reps[0] - 1,
-    };
-    if k > 2 {
-        reps[2] = reps[1];
-    }
-    reps[1] = reps[0];
-    reps[0] = off;
+    // looked up instead of decided, as nobody can foresee which it is
+    let [a, b, c] = *reps;
+    let k = std::hint::select_unpredictable(v > 3, 4, v.wrapping_sub(1) + (ll == 0) as usize);
+    let off = [a, b, c, a - 1, v.wrapping_sub(3)][k.min(4)];
+    *reps = [off, std::hint::select_unpredictable(k > 0, a, b), std::hint::select_unpredictable(k > 1, b, c)];
     off
 }
 /// Tables of the last blocks, which later blocks of a frame may use again.
@@ -1151,17 +1168,17 @@ struct Unzstd {
     set: [bool; 3],
     /// The table holds the predefined distribution, whichever message that was for.
     plain: [bool; 3],
-    /// Huffman code: symbol and, from bit 8, length.
+    /// Huffman code, by the next 11 bits, however long its longest code is: length and, from bit 8, symbol.
     huff: [u16; 2048],
-    /// Length of its longest code, 0 for no table yet.
-    log: u32,
+    /// There is one.
+    has_huff: bool,
     weights: Fse,
     lits: Vec<u8>,
 }
 impl Default for Unzstd {
     fn default() -> Self {
         let fse = || Fse { cells: [Cell::default(); 512], log: 0 };
-        Unzstd { fse: [fse(), fse(), fse()], set: [false; 3], plain: [false; 3], huff: [0; 2048], log: 0, weights: fse(), lits: vec![] }
+        Unzstd { fse: [fse(), fse(), fse()], set: [false; 3], plain: [false; 3], huff: [0; 2048], has_huff: false, weights: fse(), lits: vec![] }
     }
 }
 impl Unzstd {
@@ -1193,7 +1210,7 @@ impl Unzstd {
             return None;
         }
         w.from = w.n;
-        (self.set, self.log) = ([false; 3], 0);
+        (self.set, self.has_huff) = ([false; 3], false);
         let mut reps = [1, 4, 8];
         loop {
             let head = take(&mut d, 3)? as usize;
@@ -1269,30 +1286,8 @@ impl Unzstd {
             }
             (self.plain[t], self.set[t]) = (mode == 0, true);
         }
-        let [lt, ot, mt] = &self.fse;
         let mut b = Back::new(d)?;
-        let (mut l, mut o, mut m) = (b.get(lt.log), b.get(ot.log), b.get(mt.log));
-        for left in (0..n).rev() {
-            let (lc, oc, mc) = (lt.cells[l & 511], ot.cells[o & 511], mt.cells[m & 511]);
-            b.fill();
-            let v = oc.v as usize + b.get(oc.x as u32);
-            let ml = mc.v as usize + b.get(mc.x as u32);
-            if lc.x + oc.x + mc.x > 30 {
-                b.fill(); // the states take up to 26 of the 57 bits
-            }
-            let ll = lc.v as usize + b.get(lc.x as u32);
-            if left > 0 {
-                l = lc.next as usize + b.get(lc.nb as u32);
-                m = mc.next as usize + b.get(mc.nb as u32);
-                o = oc.next as usize + b.get(oc.nb as u32);
-            }
-            if ll > end - at {
-                return None;
-            }
-            w.lit(lits, at, ll)?;
-            at += ll;
-            w.copy(distance(reps, v, ll), ml)?;
-        }
+        at = place(&self.fse, &mut b, n, lits, at, end, w, reps)?;
         b.done()?;
         w.lit(lits, at, end - at)
     }
@@ -1325,13 +1320,13 @@ impl Unzstd {
         if b & 1 == 0 {
             s = &s[self.tree(s)?..];
         }
-        if self.log == 0 {
+        if !self.has_huff {
             return None;
         }
-        let (log, huff) = (self.log, self.huff);
+        let huff = self.huff;
         let out = self.space(len)?;
         if form == 0 {
-            unhuff([Back::new(s)?], [out], &huff, log)?;
+            unhuff([Back::new(s)?], [out], &huff)?;
         } else {
             let (jump, mut s) = s.split_at_checked(6)?;
             let mut part = |i: usize| {
@@ -1344,7 +1339,7 @@ impl Unzstd {
             let (o0, out) = out.split_at_mut_checked(each)?;
             let (o1, out) = out.split_at_mut_checked(each)?;
             let (o2, o3) = out.split_at_mut_checked(each)?;
-            unhuff([b0, b1, b2, Back::new(s)?], [o0, o1, o2, o3], &huff, log)?;
+            unhuff([b0, b1, b2, Back::new(s)?], [o0, o1, o2, o3], &huff)?;
         }
         Some((h + packed, None, len))
     }
@@ -1401,34 +1396,143 @@ impl Unzstd {
         (1..14).for_each(|w| at[w] += at[w - 1]);
         for (s, &w) in weight[..=n].iter().enumerate().filter(|(_, w)| **w > 0) {
             let (at, n) = (&mut at[w as usize], 1 << (w - 1));
-            self.huff[*at..*at + n].fill(s as u16 | (log as u16 + 1 - w as u16) << 8);
+            let wide = 11 - log;
+            self.huff[*at << wide..(*at + n) << wide].fill((s as u16) << 8 | (log as u16 + 1 - w as u16));
             *at += n;
         }
-        self.log = log;
+        self.has_huff = true;
         Some(used)
     }
 }
+/// Most work here is shifts by a changing number of bits, which processors since about 2013 do in one step instead of three. The
+/// two loops that do the most are there twice, built from the same source with and without that.
+#[cfg(target_arch = "x86_64")]
+fn can_shift() -> bool {
+    #[cfg(test)]
+    if tests::PLAIN_SHIFTS.get() {
+        return false;
+    }
+    is_x86_feature_detected!("bmi1") && is_x86_feature_detected!("bmi2")
+}
+/// Reads n sequences: literals from lits[at..end], each time followed by a match. Returns where the literals left start.
+#[allow(clippy::too_many_arguments)]
+fn place(fse: &[Fse; 3], from: &mut Back, n: usize, lits: &[u8], at: usize, end: usize, w: &mut Win, reps: &mut [usize; 3]) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    if can_shift() {
+        // SAFETY: the processor has what the function is built for.
+        return unsafe { place_shift(fse, from, n, lits, at, end, w, reps) };
+    }
+    place_with(fse, from, n, lits, at, end, w, reps)
+}
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn place_with(fse: &[Fse; 3], from: &mut Back, n: usize, lits: &[u8], mut at: usize, end: usize, w: &mut Win, reps: &mut [usize; 3]) -> Option<usize> {
+    let [lt, ot, mt] = fse;
+    // Copies of its own, which can stay in registers.
+    let (mut b, mut r) = (Back { ..*from }, *reps);
+    let (mut l, mut o, mut m) = (b.get(lt.log), b.get(ot.log), b.get(mt.log));
+    for left in (0..n).rev() {
+        let (lc, oc, mc) = (lt.cells[l & 511], ot.cells[o & 511], mt.cells[m & 511]);
+        b.fill();
+        let (v, ml, ll);
+        let extra = oc.x as u32 + mc.x as u32 + lc.x as u32;
+        if extra <= 30 && left > 0 {
+            // All six come from the bits that are there, each from its own place: none has to wait for the one before.
+            let (p0, p1) = (b.used, b.used + oc.x as u32);
+            let p2 = b.used + extra;
+            let (p3, p4) = (p2 + lc.nb as u32, p2 + (lc.nb as u32 + mc.nb as u32));
+            v = oc.v as usize + b.peek(p0, oc.x as u32);
+            ml = mc.v as usize + b.peek(p1, mc.x as u32);
+            ll = lc.v as usize + b.peek(p2 - lc.x as u32, lc.x as u32);
+            l = lc.next as usize + b.peek(p2, lc.nb as u32);
+            m = mc.next as usize + b.peek(p3, mc.nb as u32);
+            o = oc.next as usize + b.peek(p4, oc.nb as u32);
+            b.used = p4 + oc.nb as u32;
+        } else {
+            v = oc.v as usize + b.get(oc.x as u32);
+            ml = mc.v as usize + b.get(mc.x as u32);
+            b.fill(); // the states take up to 26 of the 57 bits
+            ll = lc.v as usize + b.get(lc.x as u32);
+            if left > 0 {
+                l = lc.next as usize + b.get(lc.nb as u32);
+                m = mc.next as usize + b.get(mc.nb as u32);
+                o = oc.next as usize + b.get(oc.nb as u32);
+            }
+        }
+        if ll > end - at {
+            return None;
+        }
+        let dist = distance(&mut r, v, ll);
+        // Nearly all are like this: few literals, and a match that doesn't overlap itself within 16 bytes. All is checked at once.
+        if (ll <= 16) & (at + 16 <= lits.len()) & (dist >= 16) & (dist <= w.n - w.from + ll) & (ll + ml <= w.size - w.n) {
+            // SAFETY: lits holds 16 bytes at `at`, the match starts within what is written, 16 bytes or more before its copy, and
+            // the target has room for ll + ml + SLACK.
+            unsafe {
+                std::ptr::copy_nonoverlapping(lits.as_ptr().add(at), w.p.add(w.n), 16);
+                let t = w.p.add(w.n + ll);
+                std::ptr::copy_nonoverlapping(t.sub(dist), t, 16);
+                let mut k = 16;
+                while k < ml {
+                    std::ptr::copy_nonoverlapping(t.add(k).sub(dist), t.add(k), 16);
+                    k += 16;
+                }
+            }
+            w.n += ll + ml;
+        } else {
+            w.lit(lits, at, ll)?;
+            w.copy(dist, ml)?;
+        }
+        at += ll;
+    }
+    (*from, *reps) = (b, r);
+    Some(at)
+}
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi1,bmi2")]
+#[allow(clippy::too_many_arguments)]
+fn place_shift(fse: &[Fse; 3], from: &mut Back, n: usize, lits: &[u8], at: usize, end: usize, w: &mut Win, reps: &mut [usize; 3]) -> Option<usize> {
+    place_with(fse, from, n, lits, at, end, w, reps)
+}
+fn unhuff<const N: usize>(b: [Back; N], out: [&mut [u8]; N], huff: &[u16; 2048]) -> Option<()> {
+    #[cfg(target_arch = "x86_64")]
+    if can_shift() {
+        // SAFETY: the processor has what the function is built for.
+        return unsafe { unhuff_shift(b, out, huff) };
+    }
+    unhuff_with(b, out, huff)
+}
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi1,bmi2")]
+fn unhuff_shift<const N: usize>(b: [Back; N], out: [&mut [u8]; N], huff: &[u16; 2048]) -> Option<()> {
+    unhuff_with(b, out, huff)
+}
 /// Reads N Huffman streams side by side, which keeps more of the processor busy than one after the other.
-fn unhuff<const N: usize>(mut b: [Back; N], mut out: [&mut [u8]; N], huff: &[u16; 2048], log: u32) -> Option<()> {
-    let one = |b: &mut Back| {
-        let e = huff[((b.acc << (b.used & 63)) >> (64 - log)) as usize & 2047];
-        b.used += (e >> 8) as u32;
-        e as u8
-    };
-    let rounds = out[N - 1].len() / 5;
+#[inline(always)]
+fn unhuff_with<const N: usize>(mut b: [Back; N], mut out: [&mut [u8]; N], huff: &[u16; 2048]) -> Option<()> {
+    let rounds = out.iter().map(|o| o.len()).min()? / 5;
+    let to = out.each_mut().map(|o| o.as_mut_ptr());
     for r in 0..rounds {
-        b.iter_mut().for_each(|b| b.fill());
-        let to: [&mut [u8; 5]; N] = out.each_mut().map(|o| (&mut o[r * 5..r * 5 + 5]).try_into().unwrap());
+        // the bits that come next, from the highest on
+        let mut next: [u64; N] = std::array::from_fn(|s| {
+            b[s].fill();
+            b[s].acc << (b[s].used & 63)
+        });
         for k in 0..5 {
             for s in 0..N {
-                to[s][k] = one(&mut b[s]);
+                let e = huff[(next[s] >> 53) as usize];
+                next[s] <<= e & 63;
+                b[s].used += (e & 255) as u32;
+                // SAFETY: each output holds 5 bytes for each round.
+                unsafe { *to[s].add(r * 5 + k) = (e >> 8) as u8 };
             }
         }
     }
     for (b, out) in b.iter_mut().zip(out) {
         for x in &mut out[rounds * 5..] {
             b.fill();
-            *x = one(b);
+            let e = huff[(b.acc << (b.used & 63) >> 53) as usize];
+            b.used += (e & 255) as u32;
+            *x = (e >> 8) as u8;
         }
         b.done()?;
     }
@@ -1521,6 +1625,23 @@ fn write_norm(b: &mut Bits, norm: &[i16], log: u32) {
         }
     }
 }
+/// Splits d[from..to] into matches and the literals between them, and returns the last distance. A function by itself, so that
+/// its loop has all registers to itself.
+#[inline(never)]
+fn seek(m: &mut Finder, d: &[u8], from: usize, to: usize, mut rep: usize, seqs: &mut Vec<Seq>, lits: &mut Vec<u8>) -> usize {
+    seqs.clear();
+    lits.clear();
+    // no match is shorter than 4 bytes, and push() writes up to 16
+    seqs.reserve((to - from) / 4 + 1);
+    lits.reserve(to - from + 16);
+    let rest = m.run::<true>(d, from, to, rep, |at, ll, ml, off| {
+        push(lits, d, at, ll);
+        seqs.push(Seq { off: off as u32, ll: ll as u16, ml: ml as u16 });
+        rep = off;
+    });
+    lits.extend_from_slice(&d[rest..to]);
+    rep
+}
 fn zstd(s: &mut Pack, d: &[u8], out: &mut Vec<u8>) {
     if s.plain.is_empty() {
         s.plain = PLAIN.iter().map(|(n, log)| Enc::new(n, *log)).collect();
@@ -1536,18 +1657,11 @@ fn zstd(s: &mut Pack, d: &[u8], out: &mut Vec<u8>) {
             out.extend_from_slice(&(n as u32).to_le_bytes());
         }
     }
-    let mut m = Finder::new(&mut s.seen, &mut s.base, n, 15, usize::MAX);
+    let mut m = Finder::new(&mut s.seen, &mut s.base, n, 17, usize::MAX);
     let (mut from, mut reps, mut rep) = (0, [1, 4, 8], 0);
     loop {
         let to = n.min(from + BLOCK);
-        s.seqs.clear();
-        s.lits.clear();
-        let rest = m.run::<true>(d, from, to, rep, |at, ll, ml, off| {
-            push(&mut s.lits, d, at, ll);
-            s.seqs.push(Seq { off: off as u32, ll: ll as u16, ml: ml as u16 });
-            rep = off;
-        });
-        s.lits.extend_from_slice(&d[rest..to]);
+        rep = seek(&mut m, d, from, to, rep, &mut s.seqs, &mut s.lits);
         let (head, old) = (out.len(), reps);
         out.extend_from_slice(&[0; 3]);
         write_literals(&s.lits, out);
@@ -1692,10 +1806,15 @@ fn write_seqs(seqs: &mut [Seq], reps: &mut [usize; 3], plain: &[Enc], out: &mut 
     }
     let mut count = [[0u32; SYMS]; 3];
     for s in seqs.iter_mut() {
-        let (ll, off, r) = (s.ll as usize, s.off as usize, *reps);
-        let near = if ll > 0 { r } else { [r[1], r[2], r[0] - 1] };
-        let v = near.iter().position(|r| *r == off).map_or(off + 3, |k| k + 1);
-        distance(reps, v, ll);
+        // the opposite of distance(), with nothing to jump over: which of the last distances it is can't be foreseen
+        let (ll, off, [a, b, c]) = (s.ll as usize, s.off as usize, *reps);
+        let near = if ll > 0 { [a, b, c] } else { [b, c, a - 1] };
+        let mut v = off + 3;
+        for k in [2, 1, 0] {
+            v = std::hint::select_unpredictable(near[k] == off, k + 1, v);
+        }
+        let first = ll > 0 && off == a;
+        *reps = [off, std::hint::select_unpredictable(first, b, a), std::hint::select_unpredictable(first | (off == b), c, b)];
         s.off = v as u32;
         count[0][ll_code(ll as u32)] += 1;
         count[1][s.off.ilog2() as usize] += 1;
@@ -1763,6 +1882,11 @@ fn pick_table(count: &[u32; SYMS], total: u32, t: usize, out: &mut Vec<u8>) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell as Flag;
+    thread_local! {
+        /// Read as a processor without the faster shifts does.
+        pub static PLAIN_SHIFTS: Flag<bool> = const { Flag::new(false) };
+    }
     /// A zstd frame of one raw block that carries its checksum.
     #[test]
     fn a_frame_with_a_checksum_is_checked() {
@@ -1860,6 +1984,10 @@ mod tests {
                 assert!(c.len() <= d.len() + d.len() / 2000 + 20, "{kind}: {} became {}", d.len(), c.len());
                 assert!(expand(kind, c, d.len(), &mut out), "{kind}: {}", d.len());
                 assert!(&out[..4] == b"kept" && out[4..] == d);
+                PLAIN_SHIFTS.set(true);
+                out.truncate(4);
+                assert!(expand(kind, c, d.len(), &mut out) && out[4..] == d);
+                PLAIN_SHIFTS.set(false);
                 // any other size is wrong
                 assert!(!expand(kind, c, d.len() + 1, &mut out) && !d.len().checked_sub(1).is_some_and(|n| expand(kind, c, n, &mut out)));
                 assert_eq!(out.len(), 4 + d.len());
