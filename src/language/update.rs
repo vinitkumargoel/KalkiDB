@@ -405,97 +405,17 @@ impl Update {
     /// when an upsert is making a new one.
     pub fn apply(&self, old: &[u8], filter: &M, insert: bool) -> Res<(Vec<u8>, bool)> {
         work::spend(old.len() / 8)?; // it is copied several times
-        let mut forced;
-        let new = match self {
+        let (new, forced) = match self {
             Update::Replace(u, stamp) => {
                 self.one_id()?;
                 // MongoDB compares before it puts _id in its place
-                forced = iter(u).next().is_some_and(|e| e.key != b"_id");
-                replaced(old, u, *stamp)
+                (replaced(old, u, *stamp), iter(u).next().is_some_and(|e| e.key != b"_id"))
             }
-            Update::Pipe(p) => {
-                let new = agg::apply_update(p, old)?;
-                forced = !is_empty(&new); // also when nothing but the place of its _id was other
-                match get(&new, b"_id").or(get(old, b"_id")) {
-                    Some(id) if iter(&new).next().is_none_or(|e| e.key != b"_id") => {
-                        let mut o = Vec::with_capacity(new.len() + 24);
-                        let d = o.begin();
-                        o.el(&id);
-                        iter(&new).filter(|e| e.key != b"_id").for_each(|e| o.el(&e));
-                        o.end(d);
-                        o
-                    }
-                    _ => {
-                        forced = false;
-                        new
-                    }
-                }
-            }
-            Update::Ops { items, positional, filters } => {
-                let mut fixed: Vec<Item> = vec![];
-                if *positional {
-                    let at = if insert { None } else { filter.position(old) };
-                    let Some(at) = at else {
-                        return bad("The positional operator did not find the match needed from the query.");
-                    };
-                    let at: Box<[u8]> = at.to_string().into_bytes().into();
-                    for i in items {
-                        let segs = i.segs.iter().map(|s| if &**s == b"$" { at.clone() } else { s.clone() }).collect();
-                        fixed.push(Item { segs, op: i.op.clone(), insert_only: i.insert_only });
-                    }
-                    fixed.sort_by(|a, b| path_cmp(&a.segs, &b.segs));
-                }
-                let mut list: Vec<&Item> = if *positional { &fixed } else { items }.iter().filter(|i| insert || !i.insert_only || i.segs.iter().any(|s| filter_of(s).is_some())).collect();
-                // a rename is an unset and a set, or nothing
-                let mut extra = vec![];
-                if list.iter().any(|i| matches!(i.op, Op::Rename(_))) {
-                    let mut kept = vec![];
-                    for i in list {
-                        if let Op::Rename(to) = &i.op {
-                            let Some(v) = moved(old, &i.segs, to)? else { continue };
-                            if to.s == "_id" && !insert {
-                                return err(IMMUTABLE_FIELD, "Performing an update on the path '_id' would modify the immutable field '_id'");
-                            }
-                            extra.push(Item { segs: to.segs.clone(), op: Op::Set(v), insert_only: false });
-                        }
-                        kept.push(i);
-                    }
-                    list = kept;
-                    list.extend(&extra);
-                    list.sort_by(|a, b| path_cmp(&a.segs, &b.segs));
-                }
-                let mut o = Vec::with_capacity(old.len() + 64);
-                let cx = Cx { root: old, filters, insert, forced: Cell::new(false) };
-                edit(&cx, None, old, false, &list, 0, &mut o)?;
-                forced = cx.forced.get();
-                // a field that is there may change inside
-                if list.iter().any(|i| i.segs[0].starts_with(b"$") && (i.segs.len() == 1 || get(old, &i.segs[0]).is_none())) && !insert {
-                    dollars(&o, Some(old))?;
-                }
-                if let Some(id) = get(old, b"_id")
-                    && get(&o, b"_id").is_none_or(|x| (x.t, x.v) != (id.t, id.v))
-                {
-                    return fixed_id(old, &o, &list);
-                }
-                o
-            }
+            Update::Pipe(p) => id_first(agg::apply_update(p, old)?, old),
+            Update::Ops { items, positional: false, filters } => operated(items, filters, old, insert)?,
+            Update::Ops { items, positional: true, filters } => operated(&placed(items, if insert { None } else { filter.position(old) })?, filters, old, insert)?,
         };
-        let checked = !insert && matches!(self, Update::Ops { .. });
-        let (was, id) = if checked { (None, None) } else { (get(old, b"_id"), get(&new, b"_id")) };
-        if let Some(id) = id
-            && !was.is_some_and(|w| (w.t, w.v) == (id.t, id.v) && !insert)
-        {
-            if insert && id.t == ARRAY && !matches!(self, Update::Ops { .. }) && (new != old || matches!(self, Update::Replace(..))) {
-                return err(NOT_SINGLE_VALUE_FIELD, "After applying the update to the document, the (immutable) field '_id' was found to be an array or array descendant.");
-            }
-            if matches!(id.t, ARRAY | REGEX | UNDEF) {
-                return err(INVALID_ID_FIELD, format!("The '_id' value cannot be of type {}", type_name(id.t)));
-            }
-            inner_dollars(&id, "_id")?;
-            if was.is_some_and(|w| !w.same(&id)) {
-                return err(IMMUTABLE_FIELD, format!("After applying the update, the (immutable) field '_id' was found to have been altered to {}", shown(&id)));
-            }
-        }
+        self.check_id(old, &new, insert)?;
         if matches!(self, Update::Replace(..)) && !insert {
             dollars(&new, None)?;
         }
@@ -507,6 +427,27 @@ impl Update {
             return err(BSON_OBJECT_TOO_LARGE, format!("Resulting document after update is larger than {MAX_DOC}"));
         }
         Ok((new, forced))
+    }
+    /// Refuses a new document with another _id, or with one that no document can have. Operators that change a document have looked at it
+    /// already.
+    fn check_id(&self, old: &[u8], new: &[u8], insert: bool) -> Res<()> {
+        let operators = matches!(self, Update::Ops { .. });
+        if operators && !insert {
+            return Ok(());
+        }
+        let was = get(old, b"_id");
+        let Some(id) = get(new, b"_id").filter(|id| insert || !was.is_some_and(|w| (w.t, w.v) == (id.t, id.v))) else { return Ok(()) };
+        if insert && id.t == ARRAY && !operators && (new != old || matches!(self, Update::Replace(..))) {
+            return err(NOT_SINGLE_VALUE_FIELD, "After applying the update to the document, the (immutable) field '_id' was found to be an array or array descendant.");
+        }
+        if matches!(id.t, ARRAY | REGEX | UNDEF) {
+            return err(INVALID_ID_FIELD, format!("The '_id' value cannot be of type {}", type_name(id.t)));
+        }
+        inner_dollars(&id, "_id")?;
+        if was.is_some_and(|w| !w.same(&id)) {
+            return err(IMMUTABLE_FIELD, format!("After applying the update, the (immutable) field '_id' was found to have been altered to {}", shown(&id)));
+        }
+        Ok(())
     }
     /// For an update that only gives fields new values of the same type and size: the bytes to put in the place of others, in order,
     /// the paths of all fields it is about, and whether it counts as a change even if there are none. None: it does more than that, or may fail.
@@ -591,6 +532,65 @@ impl Update {
         iter(&new).filter(|e| e.key != b"_id").for_each(|e| o.el(&e));
         o.end(d);
         Ok(o)
+    }
+}
+/// The operators with the place of the item that the filter found for each "$" in their paths.
+fn placed(items: &[Item], at: Option<usize>) -> Res<Vec<Item>> {
+    let Some(at) = at else { return bad("The positional operator did not find the match needed from the query.") };
+    let at: Box<[u8]> = at.to_string().into_bytes().into();
+    let place = |s: &Box<[u8]>| if &**s == b"$" { at.clone() } else { s.clone() };
+    let mut v: Vec<Item> = items.iter().map(|i| Item { segs: i.segs.iter().map(place).collect(), op: i.op.clone(), insert_only: i.insert_only }).collect();
+    v.sort_by(|a, b| path_cmp(&a.segs, &b.segs));
+    Ok(v)
+}
+/// What the operators make of a document, and whether that counts as a change even if it is the same.
+fn operated(items: &[Item], filters: &[(String, M)], old: &[u8], insert: bool) -> Res<(Vec<u8>, bool)> {
+    let mut list: Vec<&Item> = items.iter().filter(|i| insert || !i.insert_only || i.segs.iter().any(|s| filter_of(s).is_some())).collect();
+    // a rename is an unset and a set, or nothing
+    let mut extra = vec![];
+    if list.iter().any(|i| matches!(i.op, Op::Rename(_))) {
+        let mut kept = vec![];
+        for i in list {
+            if let Op::Rename(to) = &i.op {
+                let Some(v) = moved(old, &i.segs, to)? else { continue };
+                if to.s == "_id" && !insert {
+                    return err(IMMUTABLE_FIELD, "Performing an update on the path '_id' would modify the immutable field '_id'");
+                }
+                extra.push(Item { segs: to.segs.clone(), op: Op::Set(v), insert_only: false });
+            }
+            kept.push(i);
+        }
+        list = kept;
+        list.extend(&extra);
+        list.sort_by(|a, b| path_cmp(&a.segs, &b.segs));
+    }
+    let mut o = Vec::with_capacity(old.len() + 64);
+    let cx = Cx { root: old, filters, insert, forced: Cell::new(false) };
+    edit(&cx, None, old, false, &list, 0, &mut o)?;
+    // a field that is there may change inside
+    if list.iter().any(|i| i.segs[0].starts_with(b"$") && (i.segs.len() == 1 || get(old, &i.segs[0]).is_none())) && !insert {
+        dollars(&o, Some(old))?;
+    }
+    if let Some(id) = get(old, b"_id")
+        && get(&o, b"_id").is_none_or(|x| (x.t, x.v) != (id.t, id.v))
+    {
+        return fixed_id(old, &o, &list);
+    }
+    Ok((o, cx.forced.get()))
+}
+/// What a pipeline made of `old`, with its _id first, and whether that had to be moved or brought back.
+fn id_first(new: Vec<u8>, old: &[u8]) -> (Vec<u8>, bool) {
+    match get(&new, b"_id").or(get(old, b"_id")) {
+        Some(id) if iter(&new).next().is_none_or(|e| e.key != b"_id") => {
+            let mut o = Vec::with_capacity(new.len() + 24);
+            let d = o.begin();
+            o.el(&id);
+            iter(&new).filter(|e| e.key != b"_id").for_each(|e| o.el(&e));
+            o.end(d);
+            // also when nothing but the place of its _id was other
+            (o, !is_empty(&new))
+        }
+        _ => (new, false),
     }
 }
 /// The replacement with an _id first, the old one if it brings none, and the time in empty timestamps.
