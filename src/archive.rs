@@ -24,7 +24,7 @@ use crate::oplog::doc;
 use crate::pull::{self, Place};
 use crate::server::say;
 use crate::vault::{self, Key, Vault};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
@@ -212,6 +212,10 @@ impl Archive {
         let list = get(&d, b"files");
         Ok(list.iter().flat_map(|l| l.items()).map(|x| Piece { file: opt_str(x.v, "file").unwrap_or("").into(), name: opt_str(x.v, "name").unwrap_or("").into(), bytes: opt_int(x.v, "bytes", 0) as u64, look: opt_int(x.v, "look", 0) as u64 }).collect())
     }
+    /// The bytes of many objects, one after the other. Some are fetched at once, as each may have a long way.
+    pub fn ahead(self: &Arc<Archive>, names: Vec<String>) -> Ahead {
+        Ahead { archive: self.clone(), names: names.into_iter(), on: VecDeque::new() }
+    }
     /// Fetches a file of a full backup, and sees that it is what was saved.
     pub fn bring(&self, p: &Piece, to: &Path) -> io::Result<()> {
         // names come from a file that someone may have made up
@@ -228,6 +232,29 @@ impl Archive {
     /// By the clock of the server, up to when everything is here, even if nothing has changed for a while.
     pub fn told(&self, line: &str) -> i64 {
         self.vault.get_doc(&format!("lines/{line}/writer")).ok().and_then(|d| get(&d, b"upto").map(|e| rd64(e.v) as i64)).unwrap_or(0)
+    }
+}
+pub struct Ahead {
+    archive: Arc<Archive>,
+    names: std::vec::IntoIter<String>,
+    on: VecDeque<std::thread::JoinHandle<io::Result<Vec<u8>>>>,
+}
+impl Iterator for Ahead {
+    type Item = io::Result<Vec<u8>>;
+    fn next(&mut self) -> Option<io::Result<Vec<u8>>> {
+        /// Objects that are fetched at once: 8 MB each, about.
+        const HANDS: usize = 8;
+        while self.on.len() < HANDS
+            && let Some(n) = self.names.next()
+        {
+            let a = self.archive.clone();
+            self.on.push_back(std::thread::spawn(move || {
+                let mut b = vec![];
+                a.vault.get(&n)?.read_to_end(&mut b)?;
+                Ok(b)
+            }));
+        }
+        self.on.pop_front().map(|t| t.join().unwrap_or_else(|_| Err(wrong("a thread failed"))))
     }
 }
 /// Of parts in order, those that lead on from `at` without a gap, and where they end.

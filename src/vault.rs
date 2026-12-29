@@ -14,6 +14,8 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+mod s3;
+
 const MAGIC: &[u8; 8] = b"KALKIBK1";
 const HEAD: usize = 8 + 1 + 32;
 const CHUNK: usize = 1 << 20;
@@ -44,8 +46,11 @@ pub trait Place: Send + Sync {
 }
 /// The place that an option names.
 pub fn open(at: &str) -> io::Result<Box<dyn Place>> {
+    if let Some(b) = at.strip_prefix("s3://") {
+        return Ok(Box::new(s3::Bucket::open(b).map_err(io::Error::other)?));
+    }
     if at.contains("://") {
-        return Err(io::Error::other(format!("{at}: only directories can be used")));
+        return Err(io::Error::other(format!("{at}: only directories and s3:// can be used")));
     }
     let root = PathBuf::from(at);
     if !root.is_absolute() {
