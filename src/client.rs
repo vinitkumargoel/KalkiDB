@@ -251,6 +251,10 @@ impl Options {
                 _ => return Err(format!("{k} in the address is not an option that is known")),
             }
         }
+        if self.source.is_none() {
+            // as MongoDB's drivers read it
+            self.source = self.db.clone();
+        }
         if !concern.is_empty() {
             self.concern = Some(doc(|o| concern.iter().for_each(|(k, v)| o.raw(v.t, k.as_bytes(), &v.b))));
         }
@@ -258,7 +262,9 @@ impl Options {
     }
     /// Once all is given: looks into the environment, puts ports to the hosts and sees whether it fits together.
     pub fn done(&mut self) -> Result<(), String> {
-        let env = |k| std::env::var(k).ok().filter(|v| !v.is_empty());
+        self.done_in(&|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+    }
+    fn done_in(&mut self, env: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
         if !self.placed
             && let Some(a) = env("KALKIDB_URI")
         {
@@ -338,6 +344,8 @@ pub struct Client {
     /// Is it worth waiting on? While a command runs this is asked all the time.
     pub go: fn() -> bool,
 }
+/// How long to try while not one server of a set can be reached
+const NO_ONE: Duration = Duration::from_secs(3);
 /// A command may take as long as it likes.
 const FOREVER: Duration = Duration::from_secs(365 * 86_400);
 fn lost<T>(msg: impl Into<String>) -> Res<T> {
@@ -349,7 +357,7 @@ impl Client {
         let login = match (&opts.user, &opts.password) {
             (Some(u), p) => {
                 let x509 = opts.mech.as_deref() == Some(auth::X509);
-                let db = if x509 { "$external".into() } else { opts.source.clone().or(opts.db.clone()).unwrap_or("admin".into()) };
+                let db = if x509 { "$external".into() } else { opts.source.clone().unwrap_or("admin".into()) };
                 Some(Login { user: u.clone(), db, password: p.clone().unwrap_or_default(), mech: opts.mech.clone() })
             }
             (None, _) if opts.mech.as_deref() == Some(auth::X509) => Some(Login { user: String::new(), db: "$external".into(), password: String::new(), mech: opts.mech.clone() }),
@@ -394,16 +402,10 @@ impl Client {
     }
     /// Signs in as another user.
     pub fn sign_in(&mut self, user: &str, db: &str, password: &str, mech: Option<String>) -> Res<()> {
+        // on a new connection: a server doesn't take a second user on one
         let l = Login { user: user.into(), db: db.into(), password: password.into(), mech };
-        if self.peer.is_none() {
-            self.open()?;
-        }
-        let (most, ask) = (self.opts.patience, self.greeting(Some(&l)));
-        let p = self.peer.as_mut().unwrap();
-        let hello = p.call(&ask, most)?;
-        enter(p, &l, &hello, most)?;
-        self.login = Some(l);
-        Ok(())
+        let was = (self.login.replace(l), self.peer.take());
+        self.open().inspect_err(|_| (self.login, self.peer) = was)
     }
     /// The user is not to be signed in again.
     pub fn forget(&mut self) {
@@ -476,7 +478,7 @@ impl Client {
         Ok(())
     }
     fn primary(&self) -> Res<(Peer, Vec<u8>, String)> {
-        let end = Instant::now() + self.opts.wait;
+        let start = Instant::now();
         loop {
             let (mut todo, mut done) = (self.opts.hosts.clone(), vec![]);
             let (mut last, mut reached) = (None, false);
@@ -505,11 +507,11 @@ impl Client {
                     Err(e) => last = last.or(Some(e)),
                 }
             }
-            if !reached {
-                return Err(last.unwrap_or_else(|| fault(UNREACHABLE, "no server can be reached")));
-            }
-            if Instant::now() >= end || !(self.go)() {
+            // a member closes its connections when it joins or steps down. When there is none at all it is more likely the wrong address
+            let most = if reached { self.opts.wait } else { self.opts.wait.min(NO_ONE) };
+            if start.elapsed() >= most || !(self.go)() {
                 return lost(match last {
+                    Some(e) if !reached => e.msg,
                     Some(e) => format!("the replica set has no primary that can be reached: {}", e.msg),
                     None => "the replica set has no primary".into(),
                 });
@@ -551,7 +553,7 @@ mod tests {
         for x in std::mem::take(&mut a) {
             if x.starts_with('-') { a.push(x) } else { o.address(&x)? }
         }
-        o.done()?;
+        o.done_in(&|k| (k == "KALKIDB_URI" && args.contains(&"--eval")).then(|| "mongodb://env".into()))?;
         Ok((o, a))
     }
     #[test]
@@ -571,6 +573,8 @@ mod tests {
         }
         let (o, rest) = read(&["--eval", "1", "mongodb://eve:p%40s:s@a", "--quiet"]).unwrap();
         assert_eq!((o.password.as_deref(), &rest[..]), (Some("p@s:s"), &["--eval".to_string(), "--quiet".into()][..]));
+        // the environment counts when there is no host, and a database on its own is none
+        assert_eq!(read(&["--eval", "shop", "-u", "ann", "-p", "x"]).unwrap().0.shown(), "mongodb://ann@env:27017/shop");
     }
     #[test]
     fn passwords_that_are_asked_for() {
