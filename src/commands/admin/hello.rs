@@ -51,7 +51,7 @@ fn greet(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     // first: having to wait for it starts the command over
     let cat = if [&b"saslSupportedMechs"[..], b"speculativeAuthenticate"].iter().any(|k| get(cx.body, k).is_some()) { Some(cx.srv.db.catalog()?) } else { None };
     if let Some(c) = client {
-        cx.srv.introduce(&cx.sess.who, c.v);
+        cx.srv.clients.introduce(&cx.sess.who, c.v);
     }
     cx.sess.met = true;
     let (seen, most) = (get(cx.body, b"topologyVersion").filter(|e| e.t == DOC), get(cx.body, b"maxAwaitTimeMS").and_then(|e| e.as_i64()));

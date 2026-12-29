@@ -94,12 +94,7 @@ pipeline::out -> sharding::afar
 pipeline::stage -> commands::status
 
 ## commands
-commands::admin -> backups::backup
-commands::admin -> doors::apps
 commands::admin -> network::tls
-commands::admin -> replication::member
-commands::admin -> replication::pull
-commands::admin -> replication::repl
 commands::admin -> sharding::router
 commands::analyze -> replication::repl
 commands::analyze -> sharding::afar
@@ -116,7 +111,6 @@ commands::cmd -> replication::pull
 commands::cmd -> replication::repl
 commands::cmd -> sharding::across
 commands::cmd -> sharding::afar
-commands::cmd -> sharding::cluster
 commands::cmd -> sharding::mesh
 commands::cmd -> sharding::router
 commands::cmd -> sharding::shard
@@ -126,7 +120,6 @@ commands::guard -> sharding::router
 commands::mapreduce -> sharding::afar
 commands::mapreduce -> sharding::router
 commands::params -> network::tls
-commands::session -> sharding::cluster
 commands::session -> sharding::router
 commands::status -> backups::archive
 

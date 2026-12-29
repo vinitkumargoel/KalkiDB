@@ -2,7 +2,7 @@
 //! same form. /v1/batch takes several, and data_api.rs knows a third way. apps.rs knows who has which key. Nothing is kept between two
 //! requests but how many there were and how much they left open: cursors and transactions are found by their ids, as when a driver uses
 //! several connections.
-pub mod apps;
+pub(super) mod apps;
 mod batch;
 mod data_api;
 mod places;

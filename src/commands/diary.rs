@@ -537,7 +537,7 @@ fn about(sess: &Session, body: &[u8], o: &mut Vec<u8>) {
     let coll = if first.key == b"getMore" { opt_str(body, "collection") } else { first.as_str() };
     o.str("ns", &coll.map_or(db.to_string(), |c| format!("{db}.{c}")));
     let name = String::from_utf8_lossy(first.key);
-    o.doc("command", &shape::command(&crate::commands::cmd::shown(&name, body)));
+    o.doc("command", &shape::command(&crate::commands::cmd::shown(crate::commands::table::named(&name).unwrap_or(&crate::commands::table::NONE), body)));
     o.str("remote", &sess.who.addr);
     if !sess.who.app().is_empty() {
         o.str("appName", sess.who.app());
@@ -741,7 +741,7 @@ pub fn tick(srv: &Server) {
         Some(m) => m.at.elapsed().as_secs_f64(),
         None => 0.0,
     };
-    let (now, made) = (recent::values(srv), srv.conns_made.load(Relaxed));
+    let (now, made) = (recent::values(srv), srv.clients.came());
     let was = last.replace(Minute { at: Instant::now(), was: now, made });
     let Some(was) = was else { return };
     let did: Vec<f64> = (0..recent::SUMS).map(|i| (now[i] - was.was[i]).max(0.0)).collect();

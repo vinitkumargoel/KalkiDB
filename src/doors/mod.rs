@@ -8,5 +8,7 @@ mod limits;
 mod run;
 pub mod web_server;
 
-/// Where `commands` finds manageApiKeys.
-pub use http::apps;
+use crate::commands::table::{ADMIN, Command, Need, row};
+
+/// The commands of this folder.
+pub const COMMANDS: &[Command] = &[row("manageApiKeys", http::apps::command, Need::Signed).pooled().with(ADMIN)];
