@@ -8,6 +8,8 @@ class EventEmitter {}
 const { BaseClient, ChangeStream, ...driver } = make({ BSON, EventEmitter, randomUUID: () => crypto.randomUUID(), most: 100_000, much: 20_000_000 });
 const { MongoError, MongoAPIError, MongoServerError } = driver;
 const KIND = "application/bson";
+const LARGEST = 24 * 1024 * 1024; // of a request, for the server
+const MOST = 100; // commands in one
 const TIMEOUT = 125_000; // Cloudflare waits no longer
 // answers of whatever stands before the database when it didn't get one from there
 const NO_ANSWER = [502, 503, 520, 521, 522, 523, 530];
@@ -89,7 +91,7 @@ class Batch extends BaseClient {
   }
   async send(send, number, giveBack) {
     const all = this.#waiting;
-    const { transaction = false } = this.#how;
+    const { transaction = false, ordered = true, signal } = this.#how;
     this.#waiting = undefined;
     if (!all.length) return;
     const own = [];
@@ -101,10 +103,12 @@ class Batch extends BaseClient {
         const c = this.encode(db, command, options);
         return list ? withList(c, list.name, list.docs) : c;
       });
+      if (commands.length > MOST) throw new MongoAPIError(`a batch can have ${MOST} commands, and this one has ${commands.length}`);
       const harmless = all.every(({ command }) => isHarmless(Object.keys(command)[0], command));
       const numbered = !transaction && all.every(({ command }) => command.txnNumber !== undefined || isHarmless(Object.keys(command)[0], command));
-      const head = BSON.serialize({ transaction, ...(transaction && this.writeConcern ? { writeConcern: this.writeConcern } : {}) });
-      const r = BSON.deserialize(await send("/v1/batch", withList(head, "commands", commands), harmless, numbered), { raw: true, fieldsAsRaw: { results: true } });
+      const signals = [signal, ...all.map((w) => w.options?.signal)].filter(Boolean);
+      const head = BSON.serialize({ transaction, ordered, ...(transaction && this.writeConcern ? { writeConcern: this.writeConcern } : {}) });
+      const r = BSON.deserialize(await send("/v1/batch", withList(head, "commands", commands), harmless, numbered, signals.length ? AbortSignal.any(signals) : undefined), { raw: true, fieldsAsRaw: { results: true } });
       if (Number(r.ok) !== 1) {
         const { failed, ...e } = r;
         const error = this.failed(BSON.deserialize(BSON.serialize(e)));
@@ -124,9 +128,9 @@ class Batch extends BaseClient {
       const w = r.writeConcernError;
       if (w) throw new MongoServerError(BSON.deserialize(w));
     } catch (e) {
-      lost = e instanceof NetworkError;
+      lost = !(e instanceof MongoServerError);
       for (const w of all) w.no(e);
-      if (!lost) throw e;
+      if (e instanceof MongoServerError) throw e; // all is done, but not confirmed as asked
     } finally {
       if (!lost) for (const s of own) if (s) giveBack(s);
     }
@@ -136,6 +140,8 @@ class Batch extends BaseClient {
 class Client extends BaseClient {
   #key;
   #known;
+  #running = 0;
+  #queue = [];
   constructor(url, key, options = {}) {
     super(options);
     let u;
@@ -152,13 +158,13 @@ class Client extends BaseClient {
     this.#key = key;
     this.#known = known(this.url, key);
   }
-  async #fetch(path, body) {
+  async #fetch(path, body, signal) {
     const { headers, fetch = globalThis.fetch, timeoutMS = TIMEOUT } = this.options;
-    const init = { method: body ? "POST" : "GET", redirect: "manual", signal: AbortSignal.timeout(timeoutMS), headers: { "User-Agent": "kalkidb-http/0.1", ...headers, Accept: KIND, Authorization: `Bearer ${this.#key}` } };
+    const init = { method: body ? "POST" : "GET", redirect: "manual", signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMS)]) : AbortSignal.timeout(timeoutMS), headers: { "User-Agent": "kalkidb-http/0.1", ...headers, Accept: KIND, Authorization: `Bearer ${this.#key}` } };
     if (body) Object.assign(init, { body }).headers["Content-Type"] = KIND;
     const r = await fetch(this.url + path, init);
     // (read here, so that a connection that breaks in the middle counts as one)
-    return { status: r.status, ours: r.headers.get("Content-Type")?.startsWith(KIND), after: Number(r.headers.get("Retry-After")), ref: r.headers.get("CF-Ray"), bytes: new Uint8Array(await r.arrayBuffer()) };
+    return { status: r.status, ours: r.headers.get("Content-Type")?.startsWith(KIND), full: r.headers.get("X-KalkiDB") === "busy", after: Number(r.headers.get("Retry-After")), ref: r.headers.get("CF-Ray"), bytes: new Uint8Array(await r.arrayBuffer()) };
   }
   /** Does the server do a write once that it gets twice? It is asked only when that matters. */
   async #once() {
@@ -182,15 +188,30 @@ class Client extends BaseClient {
   }
   #giveBack(s) { if (this.#known.free.length < 100) this.#known.free.push(s); }
   /** Sends a request until it is answered. `harmless`: it can be sent again; `numbered`: it can be if the server knows it again. */
-  async #send(path, sent, harmless, numbered) {
+  async #send(path, sent, ...how) {
+    if (sent.length > LARGEST) throw new MongoAPIError(`a request can have 24 MB, and this one has ${Math.ceil(sent.length / 2 ** 20)}: send it in parts`);
+    // more at a time than the key may have would only be turned away
+    if (this.#running >= (this.options.atOnce ?? 32)) await new Promise((yes) => this.#queue.push(yes));
+    else this.#running++;
+    try {
+      return await this.#try(path, sent, ...how);
+    } finally {
+      const next = this.#queue.shift();
+      if (next) next(); // it takes over the place
+      else this.#running--;
+    }
+  }
+  async #try(path, sent, harmless, numbered, signal) {
     for (let left = this.options.retries ?? 2, tries = 0; ; left--, tries++) {
       let r, error;
+      signal?.throwIfAborted();
       try {
-        r = await this.#fetch(path, sent);
+        r = await this.#fetch(path, sent, signal);
       } catch (e) {
+        signal?.throwIfAborted(); // the user's own reason
         error = e;
       }
-      const busy = r?.ours && [429, 503].includes(r.status);
+      const busy = r?.full || (r?.ours && [429, 503].includes(r.status));
       if (r?.ours && !busy) return r.bytes;
       const late = error?.name === "TimeoutError";
       const lost = r ? NO_ANSWER.includes(r.status) : !late;
@@ -200,6 +221,7 @@ class Client extends BaseClient {
         await wait(busy ? (r.after || 1) * 1000 : 50 * 4 ** tries * (0.5 + Math.random() / 2));
         continue;
       }
+      if (r?.full) throw new MongoServerError({ ok: 0, code: 91, errmsg: "The server has too many requests at a time. Nothing was done." });
       if (busy) return r.bytes;
       const uncertain = !harmless && (!r || r.status >= 500);
       const why = late ? "the database took too long to answer" : error ? `the database can't be reached: ${error.message}` : explain(r);
@@ -213,18 +235,24 @@ class Client extends BaseClient {
     const inside = session?.inTransaction() && !["commitTransaction", "abortTransaction"].includes(name);
     let own;
     if (!session?.inTransaction() && this.#known.once !== false && repeatable(name, list)) {
-      if (session) command.txnNumber = session.next();
-      else own = this.#number(command);
+      // not in the user's session: requests that are on their way together can pass each other, and it takes numbers in order only
+      session?.apply(this, {});
+      if (session) options = { ...options, session: undefined };
+      own = this.#number(command);
     }
     let sent = this.encode(db, command, options);
     if (list) sent = withList(sent, list.name, list.docs);
     try {
-      return this.decode(await this.#send("/v1/command", sent, !inside && isHarmless(name, command), !inside && command.txnNumber !== undefined), options, check);
+      return this.decode(await this.#send("/v1/command", sent, !inside && isHarmless(name, command), !inside && command.txnNumber !== undefined, options?.signal), options, check);
     } catch (e) {
+      if (!(e instanceof MongoServerError)) own = undefined; // the server may still be at work in this session
       if (e instanceof NetworkError) {
-        own = undefined; // the server may still be at work in this session
         if (name === "getMore" || (inside && isHarmless(name, command))) Object.assign(e, { uncertain: false });
-        if (name === "commitTransaction") e.errorLabels.push("UnknownTransactionCommitResult");
+        if (name === "commitTransaction") {
+          e.uncertain = true;
+          e.message += ". The transaction may have been done all the same";
+          e.errorLabels.push("UnknownTransactionCommitResult");
+        }
         else if (inside) e.errorLabels.push("TransientTransactionError");
       }
       throw e;
@@ -232,9 +260,12 @@ class Client extends BaseClient {
       if (own) this.#giveBack(own);
     }
   }
-  /** Sends the commands of several operations in one request. `f` gets a client, and gives back a list of what it started with that. */
+  /** Sends the commands of several operations in one request, with the options `transaction`, `ordered` and `signal`. `f` gets a client, and gives back a list of what it started with that. */
   async batch(f, options = {}) {
     const b = new Batch(this, options);
+    const strange = Object.keys(options).find((k) => !["transaction", "ordered", "signal"].includes(k));
+    if (strange) throw new MongoAPIError(`batch has no option ${strange}`);
+    if (options.transaction && options.ordered === false) throw new MongoAPIError("a transaction is always ordered");
     const all = f(b);
     if (!Array.isArray(all)) {
       Promise.resolve(all).catch(() => {});
@@ -265,6 +296,10 @@ const explain = ({ status, ref }) => {
   if (status === 524) return `${said}: the command took longer than Cloudflare waits`;
   if (status === 502 || status === 530) return `${said}: is the server on, and cloudflared connected to the port of --http?`;
   return said;
+};
+// also with a key for single collections, which may not list the others
+driver.Db.prototype.collections = async function (options) {
+  return (await this.listCollections({}, { ...options, nameOnly: true, authorizedCollections: true }).toArray()).map((c) => this.collection(c.name));
 };
 for (const c of [driver.Db, driver.Collection]) c.prototype.watch = Client.prototype.watch;
 

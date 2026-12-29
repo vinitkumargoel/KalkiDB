@@ -218,7 +218,7 @@ def other_commands(b):
     lab = Lab(b)
     a = lab.program([{"db": "shop", "level": "manage"}])
     names = ["createUser", "usersInfo", "updateUser", "createRole", "grantRolesToUser", "shutdown", "setParameter", "getParameter", "getLog", "serverStatus", "listDatabases", "dropDatabase", "renameCollection", "currentOp", "killOp", "fsync", "eval",
-             "mapReduce", "replSetGetStatus", "replSetInitiate", "createBackup", "saslStart", "authenticate", "logout", "hello", "isMaster", "applyOps", "validate", "compact", "configureFailPoint", "FIND", "find\0", "", "$db"]
+             "mapReduce", "replSetGetStatus", "replSetInitiate", "createBackup", "manageApiKeys", "saslStart", "authenticate", "logout", "hello", "isMaster", "applyOps", "validate", "compact", "configureFailPoint", "FIND", "find\0", "", "$db"]
     for name in names:
         for db in ("shop", "admin"):
             status, _, content = a.send(json.dumps({name: 1, "$db": db}).encode())
@@ -334,7 +334,7 @@ def limits(b):
     same(a.json({"ping": 1})[0], 200)   # others go on
     two = lab.program(limits={"once": 2, "seconds": 2})
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
-        same(sorted(pool.map(lambda _: two.bson(slow)[0], range(6))), [400] * 2 + [429] * 4)
+        same(sorted(pool.map(lambda _: two.bson(slow)[0], range(6))), [400] * 4 + [429] * 2)   # as many wait as run
     same(two.json({"ping": 1})[0], 200)
     used = {k["id"]: k for k in lab.manage("list")["keys"]}
     same((used[few.id]["calls"], "last" in used[few.id]), (5, True))
@@ -480,6 +480,24 @@ def replica_set(b):
             status, r = ask(a, [add("x", 1), bad, add("y", 1)], transaction=True)
             same((r["ok"], r["failed"], "results" in r, status), (0, 1, False, 403 if "$db" in bad else 400))
         same([d["m"] for d in a.ok({"find": "t", "filter": {"m": {"$exists": True}}})["cursor"]["firstBatch"]], [1, 1])
+        twice = {"bulkWrite": 1, "ops": [{"insert": 0, "document": {"_id": "x"}}], "nsInfo": [{"ns": "shop.t"}], "$db": "admin"}
+        status, r = ask(a, [twice, add("y", 5)], transaction=True)
+        same((status, r["code"], r["failed"]), (400, 11000, 0))
+        # one whose time ends in the middle leaves nothing locked
+        short = Program(port, web.ask("keys", {"do": "new", "label": "s", "access": SHOP, "limits": {"seconds": 1}})["key"])
+        wait = {"aggregate": "t", "pipeline": [{"$match": {"$expr": {"$function": {"body": "function() { const t = Date.now(); while (Date.now() - t < 240); return true }", "args": [], "lang": "js"}}}}, {"$limit": 4}], "cursor": {}}
+        for _ in range(3):
+            status, r = ask(short, [add("x", 100), wait, wait], transaction=True)
+            same((status, r["ok"], "may have" in r["errmsg"]), (400, 0, False))
+            start = time.time()
+            a.ok(add("x", 0))
+            assert time.time() - start < 1, "it is still locked"
+        # nor can a key change the time of the whole set
+        ahead = bson.Timestamp(int(time.time()) + 86400 * 300, 1)
+        a.ok({"ping": 1, "$clusterTime": {"clusterTime": ahead}})
+        a.ok({"insert": "clock", "documents": [{"_id": 1}]})
+        newest = Wire(s.port, ("boss", PW)).run({"find": "oplog.rs", "sort": {"$natural": -1}, "limit": 1, "$db": "local"})["cursor"]["firstBatch"][0]
+        assert newest["ts"].time < time.time() + 60, newest["ts"]
         for bad in ({"commitTransaction": 1}, {"abortTransaction": 1}, {**add("x", 1), "autocommit": True}, {**add("x", 1), "txnNumber": Int64(5)}, {"getMore": Int64(1), "collection": "t"}):
             same(ask(a, [add("x", 1), bad], transaction=True)[0], 400)
         # those that come into conflict run again, and none is lost or done twice
@@ -499,6 +517,216 @@ def replica_set(b):
         assert 2 < time.time() - start < 6
     finally:
         os.unlink(path)
+
+
+@test
+def keys_from_a_script(b):
+    lab = Lab(b)
+    boss = lambda what, **m: lab.db.run({"manageApiKeys": what, **m, "$db": "admin"})
+    def make(**m):
+        r = boss("create", **{"label": "script", "access": SHOP, **m})
+        assert r["ok"] == 1, r
+        p = Program(lab.port, r["key"])
+        p.id = r["id"]
+        return p
+    p = make()
+    p.ok({"insert": "t", "documents": [{"_id": 1}]})
+    same(p.code({"find": "things"}, "other"), (403, 13))
+    row = next(k for k in boss("list")["keys"] if k["id"] == p.id)
+    same((row["label"], row["owner"], row["access"], row["calls"], "expires" in row, "key" in row), ("script", "boss", SHOP, 2, False, False))
+    same([k["id"] for k in lab.manage("list")["keys"]], [p.id])   # the dashboard shows the same
+    # a change leaves the rest as it is
+    end = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1)
+    q = make(expires=end, limits={"seconds": 5, "once": 3}, **{"from": ["10.0.0.0/8"]})
+    same(q.code({"ping": 1})[0], 403)
+    same(boss("change", id=q.id, limits={"once": 4}, access=[{"db": "shop", "coll": "orders", "level": "read"}])["ok"], 1)
+    row = next(k for k in boss("list")["keys"] if k["id"] == q.id)
+    same((row["label"], row["limits"], row["from"], "expires" in row, row["access"][0]["coll"]), ("script", {"seconds": 5, "minute": 6000, "once": 4}, ["10.0.0.0/8"], True, "orders"))
+    same(boss("change", id=q.id, expires=None, **{"from": []})["ok"], 1)
+    same((q.code({"find": "orders", "limit": 1})[0], q.code({"find": "pay"})[0]), (200, 403))
+    old, q.key = q.key, boss("renew", id=q.id)["key"]
+    same((q.code({"ping": 1})[0], Program(lab.port, old).code({"ping": 1})[0]), (200, 401))
+    same([(boss(w, id=q.id)["ok"], q.code({"ping": 1})[0]) for w in ("stop", "start", "delete")], [(1, 403), (1, 200), (1, 401)])
+    # a slip must not give more than was meant
+    for bad in ({"access": [{"db": "shop", "collection": "orders", "level": "read"}]}, {"access": [{"db": "shop", "coll": 5, "level": "read"}]}, {"access": [{"db": "shop", "coll": None, "level": "read"}]}, {"access": []}, {"access": {"db": "shop", "level": "read"}}, {"access": [{"db": "admin", "level": "read"}]},
+                {"access": [{"db": "shop"}]}, {"expire": end}, {"expires": "2030-01-01"}, {"expires": end - datetime.timedelta(days=9)}, {"from": "10.0.0.1"}, {"from": [5]}, {"from": ["nonsense"]}, {"limits": {"second": 1}}, {"limits": {"once": "1"}}, {"limits": {"once": 0}}, {"label": ""}, {"id": "x"}):
+        r = boss("create", **{"label": "script", "access": SHOP, **bad})
+        same((bad, r["ok"], "key" in r), (bad, 0, False))
+    for what, more in (("nothing", {}), ("", {}), (1, {}), ("change", {}), ("delete", {"id": "nobody"}), ("list", {"id": p.id}), ("stop", {"id": p.id, "label": "x"})):
+        same((what, boss(what, **more)["ok"]), (what, 0))
+    same(len(boss("list")["keys"]), 1)
+    # only for those who may manage users, on the database admin
+    for role, who in (("readWriteAnyDatabase", "writer"), ("dbOwner", "owner"), ("clusterAdmin", "cluster")):
+        lab.run({"createUser": who, "pwd": PW, "roles": [{"role": role, "db": "shop" if role == "dbOwner" else "admin"}], "$db": "admin"})
+        for what, more in (("list", {}), ("create", {"label": "x", "access": SHOP}), ("renew", {"id": p.id}), ("delete", {"id": p.id})):
+            r = Wire(lab.s.port, (who, PW)).run({"manageApiKeys": what, **more, "$db": "admin"})
+            same((who, what, r["ok"], r.get("code")), (who, what, 0, 13))
+    same(Wire(lab.s.port).run({"manageApiKeys": "list", "$db": "admin"})["ok"], 0)
+    same(lab.db.run({"manageApiKeys": "list", "$db": "shop"})["ok"], 0)
+    same(p.code({"manageApiKeys": "list"}, "admin"), (403, 13))
+    same(p.ok({"count": "t"})["n"], 1)
+    assert p.key.split("_")[-1] not in lab.s.log(5000)
+
+
+@test
+def no_way_past_the_time(b):
+    lab = Lab(b)
+    p = lab.program(limits={"seconds": 1})
+    ever = {"$where": "while(true){}"}
+    for cmd in ({"find": "orders", "filter": ever}, {"count": "orders", "query": ever}, {"distinct": "orders", "key": "n", "query": ever}, {"delete": "orders", "deletes": [{"q": ever, "limit": 0}]}):
+        for time_ in (None, 0, 1 << 30, -1, 0.0):
+            start = time.time()
+            status, _ = p.bson({**cmd, "maxTimeMS": time_})
+            assert status == 400 and time.time() - start < 4, (cmd, time_, time.time() - start)
+    start = time.time()
+    same((ask(p, [{"find": "orders", "filter": ever, "maxTimeMS": None}])[1]["results"][0]["ok"], time.time() - start < 4), (0, True))
+
+
+@test
+def nobody_is_shut_out(b):
+    lab = Lab(b)
+    p, other = lab.program(limits={"once": 1}), lab.program()
+    head = lambda key, n: (f"POST /v1/command HTTP/1.1\r\nHost: x\r\nContent-Type: application/bson\r\nContent-Length: {n}\r\n" + (f"Authorization: Bearer {key}\r\n" if key else "") + "\r\n").encode()
+    def hold(data, n):
+        all = [socket.create_connection(("127.0.0.1", p.port)) for _ in range(n)]
+        for s in all:
+            s.sendall(data)
+        return all
+    # strangers who never send what they announce
+    held = hold(head(None, 100) + b"x", 256)
+    time.sleep(2.5)
+    start = time.time()
+    other.ok({"ping": 1})
+    assert time.time() - start < 1
+    assert held[0].recv(100).startswith(b"HTTP/1.1 401")
+    # one key that uploads slowly has one place, and takes no room for what it only announces
+    slow = hold(head(p.key, 24 << 20) + b"x", 250)
+    time.sleep(7)
+    for _ in range(5):
+        other.ok({"ping": 1})
+    for s in held + slow:
+        s.close()
+    # and whoever comes when all places are taken is told so
+    full = hold(b"POST /v1/command HTTP/1.1\r\nHost: x\r\n", 256)
+    time.sleep(.3)
+    status, h, content = other.send(b'{"ping": 1, "$db": "shop"}')
+    same((status, h["Retry-After"], json.loads(content)["code"]), (503, "1", 91))
+    for s in full:
+        s.close()
+
+
+@test
+def answers_that_nobody_reads(b):
+    lab = Lab(b)
+    lab.run({"insert": "big", "documents": [{"_id": i, "x": "x" * 5_000_000} for i in range(3)], "$db": "shop"})
+    p = lab.program(limits={"once": 2})
+    rss = lambda: int(open(f"/proc/{lab.s.proc.pid}/statm").read().split()[1]) * 4 // 1024
+    ask_ = bson.encode({"find": "big", "$db": "shop"})
+    before, all = rss(), []
+    for _ in range(40):
+        s = socket.create_connection(("127.0.0.1", p.port))
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        s.sendall(f"POST /v1/command HTTP/1.1\r\nHost: x\r\nContent-Type: application/bson\r\nAuthorization: Bearer {p.key}\r\nContent-Length: {len(ask_)}\r\n\r\n".encode() + ask_)
+        all.append(s)
+    time.sleep(3)
+    more = rss() - before
+    for s in all:
+        s.close()
+    assert more < 250, f"{more} MB"
+    return f"{more} MB"
+
+
+@test
+def cursors_of_a_key(b):
+    lab = Lab(b)
+    p = lab.program()
+    same([p.bson({"find": "orders", "batchSize": 1})[0] for _ in range(110)], [200] * 100 + [429] * 10)
+    open_ = lambda: lab.run({"serverStatus": 1, "$db": "admin"})["metrics"]["cursor"]["open"]["total"]
+    same(open_(), 100)
+    lab.program().ok({"find": "orders", "batchSize": 1})   # of another key
+    lab.manage("stop", id=p.id)
+    same(open_(), 1)
+    lab.manage("stop", id=p.id, stopped=False)
+    ids = [p.ok({"find": "orders", "batchSize": 1, "noCursorTimeout": True})["cursor"]["id"] for _ in range(100)]
+    same(lab.run({"serverStatus": 1, "$db": "admin"})["metrics"]["cursor"]["open"]["noTimeout"], 0)
+    p.ok({"killCursors": "orders", "cursors": ids[:50]})
+    p.ok({"getMore": ids[60], "collection": "orders"})
+    same([p.bson({"find": "orders", "batchSize": 1})[0] for _ in range(52)], [200] * 51 + [429])
+    lab.manage("delete", id=p.id)
+    same(open_(), 1)
+    # the commands stay in memory with them
+    big, p = {"find": "orders", "filter": {"x": {"$ne": "x" * 10_000_000}}, "batchSize": 1}, lab.program()
+    same([p.bson(big)[0] for _ in range(5)], [200] * 3 + [429] * 2)
+
+
+@test
+def json_as_others_write_it(b):
+    lab = Lab(b)
+    p = lab.program()
+    put = lambda x: p.send(('{"insert": "j", "documents": [{"_id": 1, "x": %s}], "$db": "shop"}' % x).encode())[0]
+    def back(x):
+        p.ok({"delete": "j", "deletes": [{"q": {}, "limit": 0}]})
+        same((x, put(x)), (x, 200))
+        text = p.send(b'{"find": "j", "$db": "shop"}')[2].decode()
+        return p.ok({"find": "j"})["cursor"]["firstBatch"][0]["x"], text.split('"x":')[1].split("}]")[0]
+    d = datetime.datetime
+    for text, want in (("2024-01-02T03:04:05.123456", d(2024, 1, 2, 3, 4, 5, 123000)), ("2024-01-02", d(2024, 1, 2)), ("1969-12-31T23:59:59.000Z", d(1969, 12, 31, 23, 59, 59)), ("2024-01-02 03:04:05+01:00", d(2024, 1, 2, 2, 4, 5)), ("2024-01-02T03:04:05.123456789Z", d(2024, 1, 2, 3, 4, 5, 123000))):
+        same((text, back('{"$date": "%s"}' % text)[0]), (text, want))
+    same(back('{"$date": 1700000000000}')[0], d(2023, 11, 14, 22, 13, 20))
+    for bad in ('{"$date": "yesterday"}', '{"$date": "2024-13-01"}', '{"$date": 1.5}', '{"$date": ""}', '{"$date": "2024-01-02T"}'):
+        same((bad, put(bad)), (bad, 400))
+    x, text = back('{"$ref": "c", "$id": {"$oid": "5f1a785e1536b6e6992fd588"}, "$db": "d"}')
+    same((x, put(text)), (bson.DBRef("c", ObjectId("5f1a785e1536b6e6992fd588"), "d"), 200))
+    same([back("5.0"), back("5"), back("-0.0")], [(5.0, "5.0"), (5, "5"), (-0.0, "-0.0")])
+    # what grows too large, or goes on after its end
+    start = time.time()
+    same(p.send(b'{"ping": [' + b"1," * 11_000_000 + b'1], "$db": "shop"}')[0], 400)
+    same(p.send(b'{"ping": 1, "$db": "shop"}\0{"x": 1}')[0], 400)
+    same(p.send(b'{"ping": 1, "$db": "shop"}', {"apiKey": "x"})[0], 200)
+    double = f"POST /v1/command HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer x\r\nAuthorization: Bearer {p.key}\r\nContent-Length: 0\r\n\r\n"
+    assert raw(p.port, double.encode()).startswith(b"HTTP/1.1 400")
+    lf = f"POST /v1/command HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {p.key}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+    assert not raw(p.port, lf.encode() + b"1;a\nb\r\n{\r\n0\r\n\r\n").startswith(b"HTTP/1.1 200")
+
+
+@test
+def fields_in_any_order(b):
+    lab = Lab(b)
+    p, reader = lab.program([{"db": "shop", "level": "manage"}]), lab.program([{"db": "shop", "level": "read"}])
+    def sort(text, who=p, path="/v1/command", kind="application/json"):
+        status, _, content = who.send(text.encode(), {"Content-Type": kind}, path=path)
+        return status, json.loads(content)
+    # as Go and others sort them
+    same(sort('{"$db": "shop", "filter": {"_id": 3}, "find": "orders"}', kind="application/ejson")[1]["cursor"]["firstBatch"], [{"_id": 3, "n": 3}])
+    same(sort('{"$db": "shop", "documents": [{"_id": "z"}], "insert": "orders"}')[1]["n"], 1)
+    same(sort('{"$db": "shop", "findAndModify": "orders", "query": {"_id": "z"}, "update": {"$set": {"a": 1}}, "new": true}')[1]["value"], {"_id": "z", "a": 1})
+    same(sort('{"update": {"$set": {"a": 2}}, "$db": "shop", "query": {"_id": "z"}, "findAndModify": "orders"}')[0], 200)
+    same(sort('{"$db": "shop", "explain": {"filter": {}, "find": "orders"}}')[1]["ok"], 1)
+    same(sort('{"$db": "shop", "commands": [{"filter": {"_id": 1}, "find": "orders"}]}', path="/v1/batch")[1]["results"][0]["cursor"]["firstBatch"], [{"_id": 1, "n": 1}])
+    # but never a command that was not looked at, or one of two
+    for text in ('{"$db": "shop"}', '{}', '{"$db": "shop", "find": "orders", "delete": "orders"}', '{"$db": "shop", "ping": 1, "drop": "orders"}'):
+        same((text, sort(text)[0]), (text, 400))
+    for text in ('{"$db": "admin", "createUser": "x", "pwd": "x", "roles": []}', '{"createUser": "x", "$db": "admin"}', '{"$db": "shop", "explain": {"$db": "shop", "insert": "orders"}}'):
+        same((text, sort(text)[0] in (400, 403)), (text, True))
+    same(sort('{"$db": "shop", "deletes": [{"limit": 0, "q": {}}], "delete": "orders"}', reader)[0], 403)
+    same(p.ok({"count": "orders"})["n"], 501)
+    same([p.send(method=m, path="/v1/health")[::2] for m in ("HEAD",)], [(200, b"")])
+    same(p.send(method="HEAD")[0], 405)
+
+
+@test
+def managing(b):
+    lab = Lab(b)
+    p, w = lab.program([{"db": "shop", "level": "manage"}]), lab.program()
+    one = lab.program([{"db": "shop", "coll": "pay", "level": "manage"}])
+    move = lambda a, b, **m: {"renameCollection": a, "to": b, **m}
+    p.ok({"create": "log", "capped": True, "size": 4096})
+    p.ok(move("shop.log", "shop.log2"), "admin")
+    same(p.ok({"dbStats": 1})["db"], "shop")
+    for who, cmd, db in ((p, move("shop.pay", "other.pay"), "admin"), (p, move("other.things", "shop.things"), "admin"), (p, move("other.things", "other.x"), "admin"), 
+                         (w, move("shop.pay", "shop.x"), "admin"), (one, move("shop.pay", "shop.orders", dropTarget=True), "admin"), (one, move("shop.orders", "shop.pay", dropTarget=True), "admin"),
+                         (w, {"create": "c", "capped": True, "size": 4096}, "shop"), (w, {"dbStats": 1}, "shop"), (one, {"dbStats": 1}, "shop"), (p, {"dbStats": 1}, "other"), (p, {"dropDatabase": 1}, "shop")):
+        same((cmd, who.code(cmd, db)), (cmd, (403, 13)))
 
 
 # ---- several commands in one request ----
@@ -524,8 +752,12 @@ def batches(b):
     # each command has the rights of the key, and nothing that has no door gets in between others
     same([x.get("code") for x in ask(reader, [{"count": "t"}, put(9)])[1]["results"]], [None, 13])
     same([x.get("code") for x in ask(p, [{"count": "things", "$db": "other"}])[1]["results"]], [13])
-    for bad in ({"createUser": "x", "pwd": "x", "roles": []}, {"dropDatabase": 1}, {"explain": {"insert": "t"}}, {"commands": []}, {}, {"eval": "1"}):
+    for bad in ({"createUser": "x", "pwd": "x", "roles": []}, {"dropDatabase": 1}, {"explain": {"insert": "t"}}, {"commands": []}, {"eval": "1"}):
         same((bad, ask(p, [put(9), bad])[0]), (bad, 403))
+    same(ask(p, [put(9), {}])[0], 400)
+    # bulkWrite tells of its errors elsewhere
+    twice = {"bulkWrite": 1, "ops": [{"insert": 0, "document": {"_id": 1}}], "nsInfo": [{"ns": "shop.t"}], "$db": "admin"}
+    same(len(ask(p, [twice, put(9)])[1]["results"]), 1)
     for bad in ([], [1], [put(9)] * 101, "x", {}):
         same(ask(p, bad)[0], 400)
     for more in ({"lsid": 1}, {"transaction": 1}, {"writeConcern": {"w": 1}}, {"ordered": False, "transaction": True}, {"impersonatedUser": "boss"}):
@@ -536,7 +768,7 @@ def batches(b):
     same(p.send(b"{}", {"Origin": "https://evil.example"}, path="/v1/batch")[0], 403)
     # without a replica set there are no transactions, and then nothing is done
     status, r = ask(p, [put(20), put(21)], transaction=True)
-    same((status, r["ok"], r["failed"], p.ok({"count": "t"})["n"]), (400, 0, 0, 3))
+    same((status, r["ok"], "--replSet" in r["errmsg"], p.ok({"count": "t"})["n"]), (400, 0, True, 3))
 
 
 @test

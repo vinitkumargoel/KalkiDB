@@ -31,7 +31,11 @@ export interface FormatOptions {
   bsonRegExp?: boolean;
   raw?: boolean;
 }
-export interface CommandOptions extends FormatOptions { session?: ClientSession }
+export interface CommandOptions extends FormatOptions {
+  session?: ClientSession;
+  /** Ends the wait for the answer. The server may still do what it was asked. */
+  signal?: AbortSignal;
+}
 export interface WriteOptions extends CommandOptions {
   writeConcern?: WriteConcern;
   /** `{ j: true }` waits until the write is on disk. */
@@ -134,6 +138,8 @@ export interface ClientOptions extends FormatOptions {
   fetch?: (url: string, init: RequestInit) => Promise<Response>;
   /** How often a command is sent once more after the connection failed or the server was busy. 2 unless you say otherwise. */
   retries?: number;
+  /** How many requests this client has on their way at a time, the others wait. 32 unless you say otherwise, as for a key. */
+  atOnce?: number;
   /** How long one request may take, in milliseconds. 125,000 unless you say otherwise. */
   timeoutMS?: number;
   /** Lets the key go over `http://` to another machine, readable for everyone on the way. */
@@ -161,9 +167,10 @@ export class Client {
   /**
    * Sends several operations in one request. The function starts them with the client it gets, and gives back a list of them without
    * waiting: `client.batch((c) => [c.db("shop").collection("orders").insertOne({}), ...])`. They run one after another, up to the first that fails.
+   * `ordered: false`: the others run too, and each operation's own promise says what became of it.
    * `transaction`: all is done, or nothing. The server has to be a replica set for that.
    */
-  batch<T extends readonly unknown[]>(f: (client: Client) => readonly [...T], options?: { transaction?: boolean }): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }>;
+  batch<T extends readonly unknown[]>(f: (client: Client) => readonly [...T], options?: { transaction?: boolean; ordered?: boolean; signal?: AbortSignal }): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }>;
   /** Does nothing. It is here for code that closes other clients. */
   close(): Promise<void>;
   [Symbol.asyncDispose](): Promise<void>;

@@ -10,9 +10,9 @@ use crate::oplog::doc;
 use crate::web::{self, Answer, Request};
 use crate::{auth, data_api, ejson, server, work};
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering::*};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Holds the largest document there can be, also with its binary fields as text.
@@ -22,10 +22,41 @@ const JSON: &str = "application/json";
 const MINUTE: Duration = Duration::from_secs(60);
 /// How much longer than its command a request may take, for what a time limit doesn't end: waiting for other members.
 const GRACE: Duration = Duration::from_secs(2);
+/// How long a request waits when its key has as many running as it may, and how many of a key can.
+const QUEUE: Duration = Duration::from_secs(5);
+const MOST_WAIT: i64 = 32;
+/// Open cursors of a key, and the bytes of the commands that opened them, which they hold.
+const CURSORS: usize = 100;
+const CURSOR_BYTES: usize = 32 << 20;
+/// Answers up to this size are always sent.
+const SMALL: usize = 64 << 10;
 /// What there is a door for. The rest manages the server or its users, or needs a connection that stays.
 const COMMANDS: &[&str] = &[
-    "find", "getMore", "killCursors", "aggregate", "count", "distinct", "explain", "insert", "update", "delete", "findAndModify", "bulkWrite", "commitTransaction", "abortTransaction", "endSessions", "listCollections",
-    "listIndexes", "create", "collMod", "drop", "createIndexes", "dropIndexes", "ping",
+    "find",
+    "getMore",
+    "killCursors",
+    "aggregate",
+    "count",
+    "distinct",
+    "explain",
+    "insert",
+    "update",
+    "delete",
+    "findAndModify",
+    "bulkWrite",
+    "commitTransaction",
+    "abortTransaction",
+    "endSessions",
+    "listCollections",
+    "listIndexes",
+    "create",
+    "collMod",
+    "drop",
+    "renameCollection",
+    "createIndexes",
+    "dropIndexes",
+    "dbStats",
+    "ping",
 ];
 /// What explain may be asked about.
 const EXPLAINED: &[&str] = &["find", "aggregate", "count", "distinct", "update", "delete", "findAndModify"];
@@ -39,6 +70,16 @@ struct Use {
     last: Option<i64>,
     /// When the log was last told that it was turned away.
     told: Option<Instant>,
+    /// Requests that wait for a place.
+    waiting: i64,
+    /// Its open cursors, with the bytes of the commands that opened them, and how many are being opened, and their bytes.
+    open: HashMap<i64, usize>,
+    opening: (usize, usize),
+}
+impl Use {
+    fn new() -> Use {
+        Use { left: f64::MAX, at: Instant::now(), running: 0, calls: 0, last: None, told: None, waiting: 0, open: HashMap::new(), opening: (0, 0) }
+    }
 }
 pub struct Door {
     uses: Mutex<HashMap<[u8; 16], Use>>,
@@ -48,7 +89,11 @@ pub struct Door {
     proxies: Vec<String>,
     /// Bytes of all requests that are being read or answered.
     held: AtomicUsize,
+    /// Told when a place of a key is free again.
+    free: Condvar,
 }
+/// The one of this server, if there is one.
+pub static DOOR: OnceLock<Arc<Door>> = OnceLock::new();
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -59,22 +104,25 @@ fn due(told: &mut Option<Instant>) -> bool {
     }
     yes
 }
-struct Running<'a>(&'a Door, [u8; 16]);
-impl Drop for Running<'_> {
+/// The place of a command among those that its key may have at a time.
+pub struct Running(Arc<Door>, [u8; 16]);
+impl Drop for Running {
     fn drop(&mut self) {
         self.0.with(self.1, |u| u.running -= 1);
+        self.0.free.notify_all();
     }
 }
-/// Room for the body of a request, until it is answered.
-pub struct Room<'a>(&'a Door, usize);
-impl Room<'_> {
-    /// Takes so many bytes more, if there are that many beside the bodies of others: large ones must not fill the memory together.
+/// Room for the bytes of a request and its answer, until that is sent.
+pub struct Room(Arc<Door>, usize);
+impl Room {
+    /// Takes so many bytes more, if there are that many beside those of others: large ones must not fill the memory together.
     pub fn more(&mut self, n: usize) -> bool {
         self.1 += n;
-        self.0.held.fetch_add(n, SeqCst) + n <= (work::machine() / 8).max(2 * MAX_BODY as u64) as usize
+        let all = self.0.held.fetch_add(n, SeqCst) + n;
+        all <= (work::machine() / 8).max(2 * MAX_BODY as u64) as usize || all == self.1
     }
 }
-impl Drop for Room<'_> {
+impl Drop for Room {
     fn drop(&mut self) {
         self.0.held.fetch_sub(self.1, SeqCst);
     }
@@ -85,35 +133,68 @@ impl Door {
         let proxies: Vec<String> = proxies.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
         match proxies.iter().find(|p| auth::range(p).is_err()) {
             Some(p) => Err(format!("{p} is no address or network")),
-            None => Ok(Door { uses: Mutex::default(), strange: Mutex::default(), proxies, held: AtomicUsize::new(0) }),
+            None => Ok(Door { uses: Mutex::default(), strange: Mutex::default(), proxies, held: AtomicUsize::new(0), free: Condvar::new() }),
         }
     }
     fn with<T>(&self, id: [u8; 16], f: impl FnOnce(&mut Use) -> T) -> T {
-        f(lock(&self.uses).entry(id).or_insert_with(|| Use { left: f64::MAX, at: Instant::now(), running: 0, calls: 0, last: None, told: None }))
+        f(lock(&self.uses).entry(id).or_insert_with(Use::new))
     }
     /// How many commands there were with this key since the server started, and when the last one was.
     pub fn used(&self, id: [u8; 16]) -> (i64, Option<i64>) {
         lock(&self.uses).get(&id).map_or((0, None), |u| (u.calls, u.last))
     }
-    /// Counts one more command. Why there can't be one now, and the seconds to wait, if so.
-    fn begin(&self, a: &App) -> Result<Running<'_>, (String, u64)> {
-        self.with(a.user, |u| {
+    /// Counts one more command, once there is a place for it. Why there can't be one now, and the seconds to wait, if so.
+    pub fn begin(self: &Arc<Door>, a: &App, there: &dyn Fn() -> bool) -> Result<Running, (String, u64)> {
+        let until = Instant::now() + QUEUE.min(Duration::from_secs(a.seconds() as u64));
+        let mut all = lock(&self.uses);
+        let mut waits = false;
+        loop {
+            let u = all.entry(a.user).or_insert_with(Use::new);
+            u.waiting -= waits as i64;
             let each = MINUTE.as_secs_f64() / a.minute() as f64;
             u.left = (u.left + u.at.elapsed().as_secs_f64() / each).min(a.minute() as f64);
             u.at = Instant::now();
             if u.left < 1.0 {
                 return Err((format!("This key has used up its {} commands a minute.", a.minute()), ((1.0 - u.left) * each).ceil() as u64));
             }
-            if u.running >= a.once() {
+            if u.running < a.once() {
+                u.left -= 1.0;
+                u.running += 1;
+                u.calls += 1;
+                u.last = Some(now_ms());
+                return Ok(Running(self.clone(), a.user));
+            }
+            if u.waiting >= a.once().min(MOST_WAIT) || Instant::now() >= until || !there() {
                 return Err((format!("This key can have {} commands running at a time.", a.once()), 1));
             }
-            u.left -= 1.0;
-            u.running += 1;
-            u.calls += 1;
-            u.last = Some(now_ms());
-            Ok(())
-        })?;
-        Ok(Running(self, a.user))
+            u.waiting += 1;
+            waits = true;
+            all = self.free.wait_timeout(all, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+    /// May this key have one more open cursor, whose command has so many bytes? If so, they count until `opened`.
+    fn may_open(&self, srv: &Server, a: &App, n: usize) -> bool {
+        self.with(a.user, |u| {
+            let fits = |u: &Use| u.open.len() + u.opening.0 < CURSORS && (u.open.is_empty() && u.opening.0 == 0 || u.open.values().sum::<usize>() + u.opening.1 + n <= CURSOR_BYTES);
+            if !fits(u) {
+                // those that ended without a word
+                let all = srv.cursors.lock().unwrap_or_else(|e| e.into_inner());
+                u.open.retain(|id, _| all.contains_key(id));
+            }
+            let yes = fits(u);
+            if yes {
+                u.opening = (u.opening.0 + 1, u.opening.1 + n);
+            }
+            yes
+        })
+    }
+    fn opened(&self, a: &App, n: usize, id: Option<i64>) {
+        self.with(a.user, |u| {
+            u.opening = (u.opening.0 - 1, u.opening.1 - n);
+            if let Some(id) = id {
+                u.open.insert(id, n);
+            }
+        });
     }
     /// Counts so many commands more of a request that is running.
     fn more(&self, a: &App, n: usize) -> Result<(), (String, u64)> {
@@ -127,19 +208,22 @@ impl Door {
             Ok(())
         })
     }
-    pub fn room(&self) -> Room<'_> {
-        Room(self, 0)
+    pub fn room(self: &Arc<Door>) -> Room {
+        Room(self.clone(), 0)
     }
     /// Where a request really comes from: the last address in the list `via` that no trusted server has. Anyone can write the ones before it.
+    /// 0.0.0.0 if a trusted server wrote something that is no address: then nobody knows.
     pub fn sender(&self, via: &str, from: IpAddr) -> IpAddr {
         let trusted = |ip: IpAddr| self.proxies.iter().any(|p| auth::within(ip, p));
         let mut at = from;
-        for hop in via.split(',').rev() {
+        for hop in via.split(',').rev().filter(|_| !via.trim().is_empty()) {
             if !trusted(at) {
                 break;
             }
-            let Ok(ip) = hop.trim().parse::<IpAddr>() else { break };
-            at = ip.to_canonical();
+            let hop = hop.trim();
+            // some write the port as well
+            let ip = hop.parse::<IpAddr>().or_else(|_| hop.parse::<SocketAddr>().map(|a| a.ip()));
+            at = ip.map_or(Ipv4Addr::UNSPECIFIED.into(), |ip| ip.to_canonical());
         }
         at
     }
@@ -184,7 +268,7 @@ pub fn is(r: &Request, kind: &str) -> bool {
 }
 /// Is the request of a kind that can be read?
 pub fn reads(r: &Request) -> bool {
-    is(r, JSON) || if data_api::action(&r.path).is_some() { is(r, data_api::EJSON) } else { is(r, BSON) }
+    is(r, JSON) || is(r, data_api::EJSON) || data_api::action(&r.path).is_none() && is(r, BSON)
 }
 fn write(r: &Request, code: &'static str, d: Vec<u8>) -> Answer {
     let more = "Cache-Control: no-store\r\n".to_string();
@@ -232,14 +316,23 @@ pub fn health(srv: &Server, r: &Request) -> Answer {
 fn limited(srv: &Server, most: i64, body: &[u8]) -> Vec<u8> {
     // a cursor goes by the time of the command that opened it
     let time = (name_of(body) != "getMore").then(|| match get(body, b"maxTimeMS") {
-        Some(e) if !e.is_num() => V { t: e.t, b: e.v.into() },
+        // (null means the same as none, which would be no limit)
+        Some(e) if !e.is_num() && !e.is_nullish() => V { t: e.t, b: e.v.into() },
         Some(e) if e.as_f64() > 0.0 && e.as_f64() <= most as f64 => V { t: e.t, b: e.v.into() },
         _ => V::i64(most),
     });
     // a number that only lets a write be repeated means nothing to a server that can't tell, and is no reason to refuse it
     let once = srv.repl.is_none() && get(body, b"autocommit").is_none();
     doc(|o| {
-        iter(body).filter(|e| !(e.key == b"maxTimeMS" && time.is_some() || e.key == b"txnNumber" && once)).for_each(|e| o.el(&e));
+        iter(body).for_each(|e| match e.key {
+            b"maxTimeMS" if time.is_some() => {}
+            b"txnNumber" if once => {}
+            // JSON has one kind of number
+            b"txnNumber" if e.t == I32 || e.t == DOUBLE && e.as_f64().fract() == 0.0 => o.i64("txnNumber", e.as_i64().unwrap_or(0)),
+            // the time of the whole set is not for programs to say, nor that a cursor stays for ever
+            b"$clusterTime" | b"noCursorTimeout" => {}
+            _ => o.el(&e),
+        });
         if let Some(t) = &time {
             o.raw(t.t, b"maxTimeMS", &t.b);
         }
@@ -247,7 +340,7 @@ fn limited(srv: &Server, most: i64, body: &[u8]) -> Vec<u8> {
 }
 /// A request of a program whose key is right.
 pub struct Caller<'a> {
-    pub door: &'a Door,
+    pub door: &'a Arc<Door>,
     pub srv: &'a Server,
     pub app: &'a App,
     pub r: &'a Request,
@@ -261,6 +354,8 @@ pub struct Caller<'a> {
 /// Why a command is not carried out: the status, MongoDB's code, and what to tell.
 pub type No = (&'static str, i32, String);
 pub const BAD: &str = "400 Bad Request";
+const LIMIT: &str = "429 Too Many Requests";
+const BUSY: &str = "503 Service Unavailable";
 /// Runs commands one after another, as one connection would, until the time of the key is over.
 pub struct Runner<'a> {
     c: &'a Caller<'a>,
@@ -282,7 +377,24 @@ impl<'a> Runner<'a> {
         if left == 0 {
             return Err(late());
         }
-        self.hurry(body, left).ok_or_else(late)
+        let (door, a, name) = (self.c.door, self.c.app, name_of(body));
+        let opens = matches!(name, "find" | "aggregate" | "listCollections" | "listIndexes" | "bulkWrite");
+        if opens && !door.may_open(self.c.srv, a, body.len()) {
+            return Err((
+                LIMIT,
+                91,
+                format!("This key has too many open cursors: {CURSORS}, or the commands that opened them have {} MB together. Read them to their end, or close them with killCursors.", CURSOR_BYTES >> 20),
+            ));
+        }
+        let o = self.hurry(body, left);
+        let id = o.as_ref().and_then(|o| get(get(o, b"cursor")?.v, b"id")?.as_i64()).filter(|i| *i != 0);
+        if opens {
+            door.opened(a, body.len(), id);
+        } else if name == "getMore" && id.is_none() {
+            let old = opt_int(body, "getMore", 0);
+            door.with(a.user, |u| u.open.remove(&old));
+        }
+        o.ok_or_else(late)
     }
     fn hurry(&mut self, body: &[u8], most: i64) -> Option<Vec<u8>> {
         let (srv, until) = (self.c.srv, self.until.max(Instant::now()) + GRACE);
@@ -302,9 +414,31 @@ impl<'a> Runner<'a> {
 fn name_of(d: &[u8]) -> &str {
     iter(d).next().map_or("", |e| std::str::from_utf8(e.key).unwrap_or(""))
 }
+/// A command from JSON, whose fields may come in any order: many languages sort them. Its name is moved to the front, so that all
+/// that follows sees the same command.
+fn in_order(d: &[u8], names: &[&str]) -> Result<Vec<u8>, No> {
+    // findAndModify has an "update" and aggregate an "explain" of their own
+    let names: Vec<El> = iter(d).filter(|e| names.iter().any(|n| n.as_bytes() == e.key) && !(e.key == b"update" && e.t != STR || e.key == b"explain" && e.t != DOC)).collect();
+    let first = match (&names[..], iter(d).next()) {
+        ([], _) => return Ok(d.into()),
+        ([e, ..], Some(f)) if e.key == f.key => e,
+        ([e], _) => e,
+        (all, _) => {
+            return Err((BAD, 9, format!("It is not clear which of these is the command: {}. Send one, best as the first field.", all.iter().map(|e| String::from_utf8_lossy(e.key)).collect::<Vec<_>>().join(", "))));
+        }
+    };
+    let v = if first.key == b"explain" { V::own(DOC, in_order(first.v, EXPLAINED)?) } else { V::new(first.t, first.v) };
+    Ok(doc(|o| {
+        o.raw(v.t, first.key, &v.b);
+        iter(d).filter(|e| e.key != first.key).for_each(|e| o.el(&e));
+    }))
+}
 /// Is there a door for this command?
-fn check(d: &[u8]) -> Result<(), No> {
+fn check(srv: &Server, d: &[u8]) -> Result<(), No> {
     let name = name_of(d);
+    if name.starts_with('$') || name.is_empty() {
+        return Err((BAD, 9, format!("There is no command in this. There are: {}.", COMMANDS.join(", "))));
+    }
     let within = || iter(d).next().filter(|e| e.t == DOC).and_then(|e| iter(e.v).next()).is_none_or(|e| EXPLAINED.iter().any(|k| k.as_bytes() == e.key));
     if !COMMANDS.contains(&name) || name == "explain" && !within() {
         let shown: String = name.chars().filter(|c| !c.is_control()).take(60).collect();
@@ -313,7 +447,13 @@ fn check(d: &[u8]) -> Result<(), No> {
     if opt_str(d, "$db").is_none() {
         return Err((BAD, 40571, "Name the database in the field \"$db\".".into()));
     }
+    if srv.repl.is_none() && get(d, b"autocommit").is_some() {
+        return Err(no_transactions());
+    }
     Ok(())
+}
+fn no_transactions() -> No {
+    (BAD, 20, "This server has no transactions. They need a replica set, if only of this one server: start it with --replSet. docs/docker.md says how.".into())
 }
 pub fn failed(reply: &[u8]) -> bool {
     !get(reply, b"ok").is_some_and(|x| x.truthy())
@@ -325,40 +465,73 @@ fn status(reply: &[u8]) -> &'static str {
         _ => BAD,
     }
 }
-fn too_many(r: &Request, why: &str, secs: u64) -> Answer {
-    let mut a = refuse(r, "429 Too Many Requests", 91, why);
+/// The first error in a reply, also one of a single statement.
+fn wrong(o: &[u8]) -> Option<Vec<u8>> {
+    if failed(o) {
+        return Some(o.into());
+    }
+    let e = match get(o, b"writeErrors") {
+        Some(l) => iter(l.v).next(),
+        // bulkWrite tells them in its cursor
+        None if opt_int(o, "nErrors", 0) > 0 => {
+            return Some(
+                get(o, b"cursor").and_then(|c| get(c.v, b"firstBatch")).and_then(|l| iter(l.v).find(|e| e.t == DOC && failed(e.v))).map_or_else(|| problem(8, "Some of the statements failed."), |e| one_error(e.v)),
+            );
+        }
+        None => None,
+    };
+    e.filter(|e| e.t == DOC).map(|e| one_error(e.v))
+}
+fn one_error(e: &[u8]) -> Vec<u8> {
+    doc(|o| {
+        o.f64("ok", 0.0);
+        iter(e).filter(|f| !matches!(f.key, b"index" | b"idx" | b"ok" | b"n" | b"nModified")).for_each(|f| o.el(&f));
+    })
+}
+pub fn too_many(r: &Request, why: &str, secs: u64) -> Answer {
+    let mut a = refuse(r, LIMIT, 91, why);
     a.more.push_str(&format!("Retry-After: {}\r\n", secs.max(1)));
     a
 }
-fn read_body(r: &Request, body: Vec<u8>) -> Result<Vec<u8>, No> {
+fn read_body(r: &Request, body: Vec<u8>, room: &mut Room) -> Result<Vec<u8>, No> {
     if is(r, BSON) {
         return match validate_sent(&body) {
             Ok(d) if d.len() == body.len() => Ok(body),
             _ => Err((BAD, 22, "This is no BSON document.".into())),
         };
     }
-    match ejson::read_document(&body) {
+    if !room.more(2 * body.len()) {
+        return Err((BUSY, 91, String::new()));
+    }
+    match ejson::read_sent(&body) {
         // (JSON can say what BSON can't, such as a name with a NUL in it)
         Ok(d) if validate_sent(&d).is_ok_and(|v| v.len() == d.len()) => Ok(d),
         Ok(_) => Err((BAD, 22, "This JSON is no valid document.".into())),
         Err(e) => Err((BAD, 9, format!("This is no valid JSON: {}", e.msg))),
     }
 }
-pub fn answer(c: &Caller, body: Vec<u8>) -> Answer {
-    let _ticket = match c.door.begin(c.app) {
-        Ok(t) => t,
-        Err((why, secs)) => return too_many(c.r, &why, secs),
-    };
-    let done = read_body(c.r, body).and_then(|d| match &c.r.path[..] {
+pub fn answer(c: &Caller, body: Vec<u8>, room: &mut Room) -> Answer {
+    // (the time of the key begins before the body is taken apart)
+    let mut run = Runner::new(c);
+    let done = read_body(c.r, body, room).and_then(|d| match &c.r.path[..] {
         "/v1/command" => {
-            check(&d)?;
-            let o = Runner::new(c).run(&d)?;
+            let d = if is(c.r, BSON) { d } else { in_order(&d, COMMANDS)? };
+            check(c.srv, &d)?;
+            let o = run.run(&d)?;
             Ok(write(c.r, status(&o), o))
         }
-        "/v1/batch" => batch(c, &d),
-        _ => data_api::answer(c, &d).map(|(json, o)| data_api::write(json, o)),
+        "/v1/batch" => batch(c, &mut run, &d),
+        _ => data_api::answer(c, &mut run, &d).map(|(json, o)| data_api::write(json, o)),
     });
-    done.unwrap_or_else(|(status, code, why)| refuse(c.r, status, code, &why))
+    let a = done.unwrap_or_else(|(status, code, why)| match status {
+        BUSY => busy(c.r),
+        LIMIT => too_many(c.r, &why, 1),
+        _ => refuse(c.r, status, code, &why),
+    });
+    if !room.more(a.body.len()) && a.body.len() > SMALL {
+        return refuse(c.r, "500 Internal Server Error", 146, "The command ran, but the server has no room for so large an answer now. Ask for less, or later.");
+    }
+    a
 }
 
 // ---- several commands in one request ----
@@ -371,7 +544,7 @@ const AGAIN: i64 = 10;
 
 /// {"commands": [..], "$db": the database of those that name none, "transaction": true, "ordered": false}
 /// Each command has its reply in `results`. After one that failed, the others don't run, unless `ordered` is false.
-fn batch(c: &Caller, d: &[u8]) -> Result<Answer, No> {
+fn batch(c: &Caller, run: &mut Runner, d: &[u8]) -> Result<Answer, No> {
     let bad = |why: String| Err((BAD, 9, why));
     let whole = |e: &El| e.truthy();
     let mut all = None;
@@ -402,15 +575,20 @@ fn batch(c: &Caller, d: &[u8]) -> Result<Answer, No> {
         if e.t != DOC {
             return bad(format!("Command {i} is no document."));
         }
-        let own = get(e.v, b"$db").is_some();
+        let at = |(s, n, why): No| (s, n, format!("Command {i}: {why}"));
+        let e = if is(c.r, BSON) { e.v.to_vec() } else { in_order(e.v, COMMANDS).map_err(at)? };
+        let own = get(&e, b"$db").is_some();
         let x = doc(|o| {
-            iter(e.v).for_each(|f| o.el(&f));
+            iter(&e).for_each(|f| o.el(&f));
             if let Some(db) = get(d, b"$db").filter(|_| !own) {
                 o.el(&db);
             }
         });
-        check(&x).map_err(|(s, n, why)| (s, n, format!("Command {i}: {why}")))?;
-        if one && (["commitTransaction", "abortTransaction", "endSessions", "getMore", "killCursors"].contains(&name_of(&x)) || ["lsid", "txnNumber", "autocommit", "startTransaction", "readConcern", "writeConcern"].iter().any(|k| get(&x, k.as_bytes()).is_some())) {
+        check(c.srv, &x).map_err(at)?;
+        if one
+            && (["commitTransaction", "abortTransaction", "endSessions", "getMore", "killCursors"].contains(&name_of(&x))
+                || ["lsid", "txnNumber", "autocommit", "startTransaction", "readConcern", "writeConcern"].iter().any(|k| get(&x, k.as_bytes()).is_some()))
+        {
             return bad(format!("Command {i}: the transaction of a request begins and ends by itself, so its commands can't name a session, a cursor or a concern."));
         }
         list.push(x);
@@ -418,17 +596,19 @@ fn batch(c: &Caller, d: &[u8]) -> Result<Answer, No> {
     if list.is_empty() {
         return bad("\"commands\" is empty.".into());
     }
+    if one && c.srv.repl.is_none() {
+        return Err(no_transactions());
+    }
     if let Err((why, secs)) = c.door.more(c.app, list.len() - 1) {
         return Ok(too_many(c.r, &why, secs));
     }
-    let mut run = Runner::new(c);
     if one {
-        return Ok(together(c, &mut run, d, &list));
+        return Ok(together(c, run, d, &list));
     }
     let (mut results, mut size) = (vec![], 0);
     for x in &list {
         let o = run.run(x).unwrap_or_else(|(_, code, why)| problem(code, &why));
-        let bad = failed(&o) || get(&o, b"writeErrors").is_some();
+        let bad = wrong(&o).is_some();
         size += o.len();
         // (what it did is done, so this may not look as if it had failed)
         let o = if size > MUCH { problem(10334, "The command ran, but the replies are too large together. Send fewer commands in one request, or ask for less.") } else { o };
@@ -502,14 +682,8 @@ fn together(c: &Caller, run: &mut Runner, d: &[u8], list: &[Vec<u8>]) -> Answer 
             let r = run.run(&x).unwrap_or_else(|(_, code, why)| problem(code, &why));
             size += r.len();
             let open = get(&r, b"cursor").and_then(|c| get(c.v, b"id")).is_some_and(|i| i.as_i64().unwrap_or(0) != 0);
-            let first = get(&r, b"writeErrors").and_then(|l| iter(l.v).next()).filter(|e| e.t == DOC);
-            let e = if failed(&r) {
-                Some(r.clone())
-            } else if let Some(e) = first {
-                Some(doc(|o| {
-                    o.f64("ok", 0.0);
-                    iter(e.v).filter(|f| f.key != b"index").for_each(|f| o.el(&f));
-                }))
+            let e = if let Some(e) = wrong(&r) {
+                Some(e)
             } else if open || size > MUCH {
                 Some(problem(10334, "The replies of a transaction have to fit into one answer. Ask for less."))
             } else {
@@ -522,6 +696,10 @@ fn together(c: &Caller, run: &mut Runner, d: &[u8], list: &[Vec<u8>]) -> Answer 
             results.push(r);
         }
         let (at, e) = match why {
+            None if run.left() == 0 => {
+                run.abort(&end("abortTransaction", n));
+                (list.len(), problem(TIMEOUT, "The time of the key was over before the transaction could end. Nothing was done."))
+            }
             None => match run.run(&end("commitTransaction", n)) {
                 Ok(o) if !failed(&o) => {
                     let mut all = reply(&results, None);
@@ -534,7 +712,11 @@ fn together(c: &Caller, run: &mut Runner, d: &[u8], list: &[Vec<u8>]) -> Answer 
                     }
                     return write(c.r, "200 OK", all);
                 }
-                Ok(o) => (list.len(), o),
+                Ok(o) => {
+                    // (if it is done all the same, this changes nothing)
+                    run.abort(&end("abortTransaction", n));
+                    (list.len(), o)
+                }
                 // whether it is done nobody knows, so nothing may look as if it weren't
                 Err((_, code, why)) => return write(c.r, "500 Internal Server Error", reply(&[], Some((list.len(), &problem(code, &format!("{why} The transaction may have been done all the same.")))))),
             },
@@ -564,8 +746,12 @@ mod tests {
         assert_eq!(from(&one, "1.2.3.4", "9.9.9.9"), "9.9.9.9");
         assert_eq!(from(&one, "6.6.6.6, 1.2.3.4", "127.0.0.1"), "1.2.3.4");
         assert_eq!(from(&one, "6.6.6.6, 1.2.3.4, 10.0.0.5", "127.0.0.1"), "1.2.3.4");
-        assert_eq!(from(&one, "", "127.0.0.1"), "127.0.0.1");
-        assert_eq!(from(&one, "1.2.3.4, nonsense", "10.1.1.1"), "10.1.1.1");
+        assert_eq!(from(&one, "", "10.1.1.1"), "10.1.1.1");
+        assert_eq!(from(&one, "1.2.3.4, 6.6.6.6:443", "10.1.1.1"), "6.6.6.6");
+        assert_eq!(from(&one, "[2001:db8::1]:443", "10.1.1.1"), "2001:db8::1");
+        for unknown in ["1.2.3.4, nonsense", "unknown", "1.2.3.4,"] {
+            assert_eq!(from(&one, unknown, "10.1.1.1"), "0.0.0.0");
+        }
         assert!(Door::new("example.com").is_err() && Door::new("10.0.0.0/33").is_err());
     }
 }

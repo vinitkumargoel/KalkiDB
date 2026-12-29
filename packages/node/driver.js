@@ -10,7 +10,7 @@ const SERIALIZE = ["ignoreUndefined", "serializeFunctions", "checkKeys"];
 const DESERIALIZE = ["promoteLongs", "promoteValues", "promoteBuffers", "useBigInt64", "bsonRegExp", "raw"];
 // options that say how a command is carried out: they are no fields of a collection or an index that it makes. A list of what to
 // take out, so that options which this package doesn't know go on to the database.
-const NOT_FIELDS = ["session", "writeConcern", "w", "j", "journal", "wtimeout", "wtimeoutMS", "readPreference", "fieldsAsRaw", "enableUtf8Validation", ...SERIALIZE, ...DESERIALIZE];
+const NOT_FIELDS = ["session", "writeConcern", "w", "j", "journal", "wtimeout", "wtimeoutMS", "readPreference", "fieldsAsRaw", "signal", "enableUtf8Validation", ...SERIALIZE, ...DESERIALIZE];
 const NOT_INDEX_FIELDS = [...NOT_FIELDS, "comment", "maxTimeMS", "commitQuorum"];
 
 class MongoError extends Error {
@@ -615,8 +615,6 @@ class ClientSession {
     this.defaults = options.defaultTransactionOptions;
   }
   inTransaction() { return this.#state === "starting" || this.#state === "open"; }
-  /** The number of a write outside of transactions, by which the server knows it when it is sent again. */
-  next() { return ++this.#number; }
   /** Marks a command as one of this session. */
   apply(client, command) {
     if (this.hasEnded) throw new MongoAPIError("Cannot use a session that has ended");

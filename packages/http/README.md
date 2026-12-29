@@ -12,12 +12,15 @@ const orders = await db.collection("orders").find({ amount: { $gt: 1 } }).limit(
 
 [How to open the server, get a key and set up a domain](../../docs/http.md)
 
+It isn't on npm yet: `npm install && npm pack` in this directory makes `kalkidb-http-0.1.0.tgz`, which `npm install <path>` puts into any project.
+
 `connect` opens nothing, so call it in each request. There is nothing to close.
 
 | Option | |
 | --- | --- |
 | `headers` | sent with each request, such as those of Cloudflare Access |
 | `retries` | how often a command is sent once more, 2 unless you say otherwise |
+| `atOnce` | how many requests are on their way at a time, 32 unless you say otherwise. The others wait |
 | `timeoutMS` | how long one request may take, 125,000 unless you say otherwise |
 | `fetch` | used in the place of the global one |
 | `insecure` | lets the key go over `http://` to another machine, where others could read it |
@@ -33,7 +36,7 @@ const [order, stock] = await client.batch((c) => [
 ```
 
 The function starts the operations with the client `c`, and gives them back in a list, without `await`. They run one after another, up to the first that fails, and `batch` throws its error.
-With `transaction`, all of them are done, or none. Then the server has to be a replica set, and an operation may not need several commands, such as a `bulkWrite` that inserts and deletes.
+`ordered: false` runs the others too: then look at each operation's own promise. With `transaction`, all of them are done, or none. Then the server has to be a replica set, and an operation may not need several commands, such as a `bulkWrite` that inserts and deletes.
 If the answer gets lost, a transaction that writes is not sent again: `e.uncertain` is true.
 
 ## When something goes wrong
@@ -45,6 +48,10 @@ If the answer gets lost, a transaction that writes is not sent again: `e.uncerta
 ## What is different from the driver
 
 - There are no change streams.
+- `dropDatabase`, `admin().listDatabases()`, `serverStatus()`, `buildInfo()` and `validateCollection()` are refused, whatever the key may do. `rename`, `stats` and capped collections need a key that may manage collections.
+- With a key for single collections, `collections()` gives those. `listCollections()` needs `{ nameOnly: true, authorizedCollections: true }`, and `isCapped()` and `options()` don't work.
+- `signal` ends the wait for an answer. A write that was sent may be done all the same.
+- In a session outside of a transaction, writes are numbered apart from it, so that several can be sent at once.
 - Outside of `batch`, each command is a request of its own, and each part of a long result too.
 - Transactions need a replica set, and each step of one is a request. `batch` needs only one for all.
 
@@ -57,4 +64,4 @@ npm install
 npm test
 ```
 
-It is tested in Node.js and in Cloudflare's runtime (`workerd`). Deno and Bun have what it needs, but we haven't tested them.
+It is tested in Node.js, Deno, Bun and Cloudflare's runtime (`workerd`).

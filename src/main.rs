@@ -205,7 +205,7 @@ const USAGE: &str = "kalkidb: a small, fast database that speaks MongoDB's proto
   --mcp <address:port>        let AI agents in, over the Model Context Protocol at /mcp (default: off); needs --auth.
                      The dashboard's page Agents makes their keys and says what each may do
   --http <address:port>       let programs send commands over HTTP, at /v1/command (default: off); needs --auth.
-                     The dashboard's page API keys makes their keys and says what each may do (docs/http.md)
+                     The dashboard's page API keys and the command manageApiKeys make their keys (docs/http.md)
   --httpProxy <addresses>     web servers in front of --http, as 127.0.0.1,10.0.0.0/8: they are believed where a request comes from
   --agentHistory <days>       how long it is kept what agents have changed, 0 for ever (default: 365)
   --replyMemory <n>  megabytes of replies that may wait for clients that read slowly, at least 64 (default: a sixth of the memory);
@@ -544,6 +544,7 @@ fn main() {
     }
     if let Some(at) = http {
         let all = web::listen(&at, auth).and_then(|l| {
+            let _ = http::DOOR.set(apps.clone());
             doors.apps = Some((l[0].local_addr()?, apps.clone()));
             web::start(&srv, l, web::Kind::Apps(apps))
         });

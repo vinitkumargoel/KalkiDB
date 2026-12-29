@@ -41,7 +41,7 @@ pub fn refuse(status: &'static str, code: i32, why: &str) -> Answer {
     Answer { code: status, kind: "application/json", more: "Cache-Control: no-store\r\n".into(), body }
 }
 /// The result of an action, and whether it is to be plain JSON.
-pub fn answer(c: &Caller, d: &[u8]) -> Result<(bool, Vec<u8>), No> {
+pub fn answer(c: &Caller, run: &mut Runner, d: &[u8]) -> Result<(bool, Vec<u8>), No> {
     let bad = |why: String| (BAD, 9, why);
     let name = action(&c.r.path).filter(|n| ACTIONS.contains(n)).ok_or_else(|| ("404 Not Found", 59, format!("There is no such action. There are: {}.", ACTIONS.join(", "))))?;
     let (find, many) = (name.starts_with("find"), name.ends_with("Many"));
@@ -61,7 +61,11 @@ pub fn answer(c: &Caller, d: &[u8]) -> Result<(bool, Vec<u8>), No> {
             k => fields.iter().any(|(n, t)| n.as_bytes() == k && t.contains(&e.t)),
         };
         if !known {
-            return Err(bad(format!("The field \"{}\" is unknown, or has the wrong type. {name} takes: database, collection, {}.", String::from_utf8_lossy(e.key), fields.iter().map(|f| f.0).collect::<Vec<_>>().join(", "))));
+            return Err(bad(format!(
+                "The field \"{}\" is unknown, or has the wrong type. {name} takes: database, collection, {}.",
+                String::from_utf8_lossy(e.key),
+                fields.iter().map(|f| f.0).collect::<Vec<_>>().join(", ")
+            )));
         }
     }
     // a find without a filter found everything. To delete or change everything, say so.
@@ -136,7 +140,6 @@ pub fn answer(c: &Caller, d: &[u8]) -> Result<(bool, Vec<u8>), No> {
         }
         o.str("$db", opt_str(d, "database").unwrap_or(""));
     });
-    let mut run = Runner::new(c);
     let r = run.run(&body)?;
     let first = get(&r, b"writeErrors").and_then(|l| iter(l.v).next()).filter(|e| e.t == DOC);
     if http::failed(&r) || first.is_some() {

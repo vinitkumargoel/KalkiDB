@@ -89,6 +89,28 @@ class MongoClient extends BaseClient {
   async [Symbol.asyncDispose ?? Symbol.for("Symbol.asyncDispose")]() { await this.close(); }
 }
 
-module.exports = { ...driver, MongoClient, Client: MongoClient, BSON };
-delete module.exports.BaseClient;
-for (const n of ["Binary", "Decimal128", "Double", "Int32", "Long", "MaxKey", "MinKey", "ObjectId", "Timestamp", "UUID"]) module.exports[n] = BSON[n];
+// (one line for each: only so does Node.js find the names for `import { ObjectId } from "kalkidb"`)
+exports.MongoClient = MongoClient;
+exports.Client = MongoClient;
+exports.Db = driver.Db;
+exports.Collection = driver.Collection;
+exports.FindCursor = driver.FindCursor;
+exports.AggregationCursor = driver.AggregationCursor;
+exports.ClientSession = driver.ClientSession;
+exports.ChangeStream = driver.ChangeStream;
+exports.BulkWriteResult = driver.BulkWriteResult;
+exports.MongoError = driver.MongoError;
+exports.MongoAPIError = driver.MongoAPIError;
+exports.MongoServerError = driver.MongoServerError;
+exports.MongoBulkWriteError = driver.MongoBulkWriteError;
+exports.BSON = BSON;
+exports.Binary = BSON.Binary;
+exports.Decimal128 = BSON.Decimal128;
+exports.Double = BSON.Double;
+exports.Int32 = BSON.Int32;
+exports.Long = BSON.Long;
+exports.MaxKey = BSON.MaxKey;
+exports.MinKey = BSON.MinKey;
+exports.ObjectId = BSON.ObjectId;
+exports.Timestamp = BSON.Timestamp;
+exports.UUID = BSON.UUID;

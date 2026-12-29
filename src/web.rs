@@ -43,12 +43,21 @@ const MOST_APPS: usize = 256;
 /// For a request to arrive: its head, then the rest.
 const HEAD_TIME: Duration = Duration::from_secs(10);
 const BODY_TIME: Duration = Duration::from_secs(60);
+/// For a body that nobody reads.
+const WASTE_TIME: Duration = Duration::from_secs(1);
+/// An answer has BODY_TIME, and a second more for so many bytes.
+const SLOWEST: usize = 256 << 10;
 const MAX_HEAD: usize = 16 << 10;
+/// Programs hear this when there are too many requests. Nothing of theirs was read.
+const TOO_MANY: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 1\r\nX-KalkiDB: busy\r\nContent-Type: application/json\r\nContent-Length: 104\r\n\r\n\
+    {\"ok\":0.0,\"errmsg\":\"The server has too many requests at a time. Nothing was done; try again.\",\"code\":91}";
+/// So many of them can be told so at a time.
+static TOLD: AtomicUsize = AtomicUsize::new(0);
 /// Connections that wait for another request, all together, and how long each does. They are not among those of MOST, and one that
 /// would be too many ends with its answer. Browsers are told a second less, so that they don't ask just as it ends.
 const MOST_IDLE: usize = 4;
 const MOST_IDLE_AGENTS: usize = 32;
-const MOST_IDLE_APPS: usize = 128;
+const MOST_IDLE_APPS: usize = MOST_APPS;
 const IDLE_TIME: Duration = Duration::from_secs(5);
 /// Longer than the 90 seconds after which cloudflared, and programs in Go, end one themselves: they can't send a command again that
 /// meets an end which came just then.
@@ -181,6 +190,12 @@ struct Visit {
     input: Vec<u8>,
     /// Nothing has been read yet.
     new: bool,
+    /// The next answer goes without its body.
+    bare: bool,
+    /// The address at the other end, with its port, and ours.
+    ends: Option<(SocketAddr, IpAddr)>,
+    /// What a program's request takes of its key's limits, until its answer is sent.
+    held: Option<(http::Running, http::Room)>,
     /// No other request may follow this one.
     last: bool,
     /// It is counted in `idle`, not in `busy`.
@@ -225,6 +240,8 @@ pub struct Request {
     pub auth: String,
     /// The key of a program that was written for the Atlas Data API.
     pub key: String,
+    /// It asks for the head of the answer only.
+    head: bool,
     pub agent: String,
     pub version: Option<String>,
     pub method: Option<String>,
@@ -261,9 +278,15 @@ impl Web {
     fn meet(self: &Arc<Web>, sock: TcpStream, from: SocketAddr) {
         let from = from.ip().to_canonical();
         if !self.admit(from) {
+            if matches!(self.kind, Kind::Apps(_)) && self.srv.tls.is_none() && !self.srv.quit.load(Acquire) {
+                if TOLD.fetch_add(1, SeqCst) < MOST_APPS && std::thread::Builder::new().stack_size(64 << 10).spawn(move || turn_away(&sock)).is_ok() {
+                    return;
+                }
+                TOLD.fetch_sub(1, SeqCst);
+            }
             return;
         }
-        let v = Visit { web: self.clone(), sock, from, line: Line::Plain, input: vec![], new: true, last: true, idle: false };
+        let v = Visit { web: self.clone(), sock, from, line: Line::Plain, input: vec![], new: true, bare: false, ends: None, held: None, last: true, idle: false };
         // when there is no thread to be had, the visit is dropped and the browser tries again
         let _ = std::thread::Builder::new().name("dashboard".into()).stack_size(STACK).spawn(move || {
             let (mut v, mut big) = (v, false);
@@ -280,6 +303,24 @@ impl Web {
             }
         });
     }
+}
+/// Tells a program that there is no place for its request, once that has come, so that it doesn't take it for a lost answer.
+fn turn_away(sock: &TcpStream) {
+    let until = Instant::now() + WASTE_TIME;
+    let mut buf = [0; 4 << 10];
+    let mut read = |until: Instant| {
+        let mut sock = sock;
+        let left = until.saturating_duration_since(Instant::now());
+        left.as_millis() > 0 && sock.set_read_timeout(Some(left)).is_ok() && matches!(sock.read(&mut buf), Ok(1..))
+    };
+    if read(until) {
+        let _ = sock.set_write_timeout(Some(WASTE_TIME));
+        let mut out = sock;
+        if out.write_all(TOO_MANY).is_ok() && sock.shutdown(std::net::Shutdown::Write).is_ok() {
+            while read(until) {}
+        }
+    }
+    TOLD.fetch_sub(1, SeqCst);
 }
 fn late() -> io::Error {
     ErrorKind::TimedOut.into()
@@ -312,6 +353,13 @@ impl Visit {
     /// Waits for another request. False: the connection ends here.
     fn rest(&mut self) -> bool {
         let came = self.idle && self.sock.set_read_timeout(Some(self.web.kind.most().2)).is_ok() && matches!(self.sock.peek(&mut [0]), Ok(1)) && self.web.admit(self.from);
+        if !came && self.idle && matches!(self.web.kind, Kind::Apps(_)) && matches!(self.line, Line::Plain) && self.sock.set_nonblocking(true).is_ok() {
+            let asks = matches!(self.sock.peek(&mut [0]), Ok(1));
+            if self.sock.set_nonblocking(false).is_ok() && asks {
+                TOLD.fetch_add(1, SeqCst);
+                turn_away(&self.sock);
+            }
+        }
         if came {
             self.web.idle.fetch_sub(1, SeqCst);
             self.idle = false;
@@ -328,34 +376,49 @@ impl Visit {
         }
         let stays = if self.idle { format!("keep-alive\r\nKeep-Alive: timeout={}", time.as_secs() - 1) } else { "close".into() };
         let mut o = format!("HTTP/1.1 {}\r\nConnection: {stays}\r\n{ALWAYS}Content-Type: {}\r\nContent-Length: {}\r\n{}\r\n", a.code, a.kind, a.body.len(), a.more).into_bytes();
-        o.extend_from_slice(&a.body);
-        drop(a.body);
-        self.put(&o)
-    }
-    fn put(&mut self, o: &[u8]) -> io::Result<()> {
-        match &mut self.line {
-            Line::Plain => self.sock.write_all(o),
-            Line::Tls(s) => {
-                let mut at = 0;
-                while at < o.len() {
-                    match s.send(&self.sock, &o[at..])? {
-                        0 => return Err(ErrorKind::WriteZero.into()),
-                        n => at += n,
-                    }
-                }
-                Ok(())
-            }
+        if !std::mem::take(&mut self.bare) {
+            o.extend_from_slice(&a.body);
         }
+        drop(a.body);
+        let sent = self.put(&o);
+        self.held = None;
+        sent
+    }
+    /// Sends all of it, but not for ever to one who reads a little now and then.
+    fn put(&mut self, o: &[u8]) -> io::Result<()> {
+        let until = Instant::now() + BODY_TIME + Duration::from_secs((o.len() / SLOWEST) as u64);
+        let mut at = 0;
+        while at < o.len() {
+            let left = until.checked_duration_since(Instant::now()).filter(|d| d.as_millis() > 0).ok_or_else(late)?;
+            self.sock.set_write_timeout(Some(left))?;
+            let part = &o[at..o.len().min(at + SLOWEST)];
+            let n = match &mut self.line {
+                Line::Plain => match self.sock.write(part) {
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    n => n?,
+                },
+                Line::Tls(s) => s.send(&self.sock, part)?,
+            };
+            if n == 0 {
+                return Err(ErrorKind::WriteZero.into());
+            }
+            at += n;
+        }
+        Ok(())
     }
     /// None: whoever is there doesn't speak HTTP.
     fn serve(&mut self) -> io::Result<Option<Answer>> {
         let web = self.web.clone();
         let srv = &web.srv;
-        self.sock.set_nodelay(true)?;
-        self.sock.set_write_timeout(Some(BODY_TIME))?;
         let until = Instant::now() + HEAD_TIME;
         self.last = true;
-        if let Some(t) = srv.tls.as_ref().filter(|_| std::mem::take(&mut self.new)) {
+        let new = std::mem::take(&mut self.new);
+        if new {
+            self.sock.set_nodelay(true)?;
+            self.sock.set_write_timeout(Some(BODY_TIME))?;
+            self.ends = Some((self.sock.peer_addr()?, self.sock.local_addr()?.ip().to_canonical()));
+        }
+        if let Some(t) = srv.tls.as_ref().filter(|_| new) {
             self.sock.set_read_timeout(Some(HEAD_TIME))?;
             let mut first = [0; 4 << 10];
             let n = self.sock.peek(&mut first)?;
@@ -390,7 +453,7 @@ impl Visit {
         match &web.kind {
             Kind::Apps(door) => return self.app(door, &r).map(Some),
             // (only the door for programs takes these)
-            _ if r.chunked => return Ok(Some(refuse("400 Bad Request", "This is no request that this server understands."))),
+            _ if r.chunked || r.head => return Ok(Some(refuse("400 Bad Request", "This is no request that this server understands."))),
             Kind::Agents(door) => return self.agent(door, &r).map(Some),
             Kind::Pages(_) => {}
         }
@@ -415,7 +478,7 @@ impl Visit {
         if r.len > most {
             return Ok(Some(refuse("413 Content Too Large", "This is larger than the server takes.")));
         }
-        let body = self.body(r.len)?;
+        let body = self.body(r.len, BODY_TIME)?;
         let body = if r.len == 0 { EMPTY } else { &body[..] };
         self.last = r.last;
         if validate_sent(body).map_or(true, |d| d.len() != body.len()) {
@@ -425,8 +488,8 @@ impl Visit {
         Ok(Some(ask.answer(&r, body)))
     }
     /// What follows the head of a request.
-    fn body(&mut self, len: usize) -> io::Result<Vec<u8>> {
-        let until = Instant::now() + BODY_TIME;
+    fn body(&mut self, len: usize, time: Duration) -> io::Result<Vec<u8>> {
+        let until = Instant::now() + time;
         while self.input.len() < len {
             self.more(until)?;
         }
@@ -436,16 +499,26 @@ impl Visit {
     /// The body of a request to the door for programs, whichever way it comes. None: it is too large, or there is no room for it now.
     fn body_in(&mut self, r: &Request, room: &mut http::Room) -> io::Result<Option<Vec<u8>>> {
         let broken = || io::Error::from(ErrorKind::InvalidData);
-        if !r.chunked && (r.len > http::MAX_BODY || !room.more(r.len)) {
+        if !r.chunked && r.len > http::MAX_BODY {
             return Ok(None);
         }
+        // what was only announced takes no room yet
+        let until = Instant::now() + BODY_TIME;
+        let mut more = |v: &mut Visit| {
+            let was = v.input.len();
+            v.more(until).map(|()| room.more(v.input.len() - was))
+        };
         if r.waits && self.input.is_empty() {
             self.put(b"HTTP/1.1 100 Continue\r\n\r\n")?;
         }
         if !r.chunked {
-            return self.body(r.len).map(Some);
+            while self.input.len() < r.len {
+                if !more(self)? {
+                    return Ok(None);
+                }
+            }
+            return self.body(r.len, BODY_TIME).map(Some);
         }
-        let until = Instant::now() + BODY_TIME;
         let mut all = vec![];
         loop {
             let head = self.line_in(until)?;
@@ -455,11 +528,13 @@ impl Visit {
             if n == 0 {
                 break;
             }
-            if all.len() + n > http::MAX_BODY || !room.more(n) {
+            if all.len() + n > http::MAX_BODY {
                 return Ok(None);
             }
             while self.input.len() < n + 2 {
-                self.more(until)?;
+                if !more(self)? {
+                    return Ok(None);
+                }
             }
             if self.input[n..n + 2] != *b"\r\n" {
                 return Err(broken());
@@ -483,6 +558,10 @@ impl Visit {
             if let Some(i) = self.input.windows(2).take(MAX_HEAD).position(|w| w == b"\r\n") {
                 let l = String::from_utf8(self.input[..i].to_vec()).map_err(|_| io::Error::from(ErrorKind::InvalidData))?;
                 self.input.drain(..i + 2);
+                // others might take a stray one of these for the end of the line
+                if l.bytes().any(|c| c < b' ' && c != b'\t') {
+                    return Err(ErrorKind::InvalidData.into());
+                }
                 return Ok(l);
             }
             if self.input.len() > MAX_HEAD {
@@ -492,13 +571,16 @@ impl Visit {
         }
     }
     /// Answers a program.
-    fn app(&mut self, door: &http::Door, r: &Request) -> io::Result<Answer> {
+    fn app(&mut self, door: &Arc<http::Door>, r: &Request) -> io::Result<Answer> {
+        self.bare = r.head;
         let srv = self.web.srv.clone();
-        let (addr, server) = (self.sock.peer_addr()?, self.sock.local_addr()?.ip().to_canonical());
+        let (addr, server) = self.ends.ok_or_else(late)?;
         let client = door.sender(&r.via, self.from);
         let no = match &r.path[..] {
             // whoever has a key in a web page has given it to everyone who sees the page
-            _ if r.origin.is_some() || !r.site.is_empty() => http::refuse(r, "403 Forbidden", 13, "Web pages can't use the database themselves, because everyone could read their key. Let your own server or Worker ask it."),
+            _ if r.origin.is_some() || !r.site.is_empty() => {
+                http::refuse(r, "403 Forbidden", 13, "Web pages can't use the database themselves, because everyone could read their key. Let your own server or Worker ask it.")
+            }
             "/v1/health" if !r.post && !r.delete => http::health(&srv, r),
             p if p != "/v1/command" && p != "/v1/batch" && data_api::action(p).is_none() => http::refuse(r, "404 Not Found", 59, "There is only /v1/command, /v1/batch, /v1/health, and what the Atlas Data API had."),
             _ if !r.post => {
@@ -508,24 +590,33 @@ impl Visit {
             }
             _ => match door.enter(&srv, r, client, server) {
                 Err(a) => a,
-                Ok(_) if !http::reads(r) => http::refuse(r, "415 Unsupported Media Type", 9, if data_api::action(&r.path).is_some() { "Send application/json or application/ejson." } else { "Send application/json or application/bson." }),
-                Ok(a) => {
-                    let mut room = door.room();
-                    return Ok(match self.body_in(r, &mut room)? {
-                        Some(body) => {
-                            self.last = r.closes;
-                            http::answer(&http::Caller { door, srv: &srv, app: &a, r, addr: &addr.to_string(), client, server, there: &|| !left(&self.sock) }, body)
-                        }
-                        None if r.len > http::MAX_BODY || r.chunked => http::refuse(r, "413 Content Too Large", 10334, "A request can have 24 MB. Send large amounts in several."),
-                        None => http::busy(r),
-                    });
+                Ok(_) if !http::reads(r) => {
+                    http::refuse(r, "415 Unsupported Media Type", 9, if data_api::action(&r.path).is_some() { "Send application/json or application/ejson." } else { "Send application/json or application/bson." })
                 }
+                Ok(a) => match door.begin(&a, &|| !left(&self.sock)) {
+                    Err((why, secs)) => http::too_many(r, &why, secs),
+                    Ok(place) => {
+                        let mut room = door.room();
+                        let a = Ok(match self.body_in(r, &mut room)? {
+                            Some(body) => {
+                                self.last = r.closes;
+                                http::answer(&http::Caller { door, srv: &srv, app: &a, r, addr: &addr.to_string(), client, server, there: &|| !left(&self.sock) }, body, &mut room)
+                            }
+                            None if r.len > http::MAX_BODY || r.chunked => http::refuse(r, "413 Content Too Large", 10334, "A request can have 24 MB. Send large amounts in several."),
+                            None => http::busy(r),
+                        });
+                        self.held = Some((place, room));
+                        return a;
+                    }
+                },
             },
         };
         // whoever still sends when the connection ends may never read why
         if !r.chunked && !(r.waits && r.len > 0) && r.len <= mcp::MAX_WASTE {
-            self.body(r.len)?;
-            self.last = r.closes;
+            // (whoever is too slow gets the answer all the same, and then the end)
+            if self.body(r.len, WASTE_TIME).is_ok() {
+                self.last = r.closes;
+            }
         }
         Ok(no)
     }
@@ -547,7 +638,7 @@ impl Visit {
                 Ok(_) if r.len > mcp::MAX_BODY => refuse("413 Content Too Large", "This is larger than the server takes."),
                 Ok(_) if !r.kind.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json") => refuse("415 Unsupported Media Type", "Send application/json."),
                 Ok(a) => {
-                    let body = self.body(r.len)?;
+                    let body = self.body(r.len, BODY_TIME)?;
                     self.last = r.last;
                     return Ok(mcp::answer(door, &web.srv, &a, r, &from, &body));
                 }
@@ -555,7 +646,7 @@ impl Visit {
         };
         // whoever still sends when the connection ends may never read why
         if r.len <= mcp::MAX_WASTE {
-            self.body(r.len)?;
+            self.body(r.len, BODY_TIME)?;
         }
         Ok(no)
     }
@@ -574,8 +665,9 @@ fn read(head: &str) -> Option<Request> {
     if first.next().is_some() || !matches!(version, "HTTP/1.1" | "HTTP/1.0") || !path.starts_with('/') || path.bytes().any(|c| c <= b' ' || c > b'~') {
         return None;
     }
-    let mut r = Request { path: path.split('?').next()?.into(), post: method == "POST", delete: method == "DELETE", last: version == "HTTP/1.0", closes: version == "HTTP/1.0", ..Default::default() };
-    if !matches!(method, "GET" | "POST" | "DELETE") {
+    let mut r =
+        Request { path: path.split('?').next()?.into(), post: method == "POST", delete: method == "DELETE", head: method == "HEAD", last: version == "HTTP/1.0", closes: version == "HTTP/1.0", ..Default::default() };
+    if !matches!(method, "GET" | "HEAD" | "POST" | "DELETE") {
         return None;
     }
     let (mut hosts, mut lens) = (0, 0);
@@ -605,7 +697,10 @@ fn read(head: &str) -> Option<Request> {
             "content-type" => r.kind = v.into(),
             "cookie" => r.cookie = v.into(),
             "if-none-match" => r.tag = v.into(),
+            // with two of them, a server before this one might have looked at the other
+            "authorization" if !r.auth.is_empty() => return None,
             "authorization" => r.auth = v.into(),
+            "apikey" | "api-key" if !r.key.is_empty() => return None,
             "apikey" | "api-key" => r.key = v.into(),
             "user-agent" => r.agent = v.into(),
             "mcp-protocol-version" => r.version = Some(v.into()),
@@ -989,7 +1084,20 @@ mod tests {
         let head = |more: &str| read(&format!("POST /api/state?x HTTP/1.1\r\nHost: a:1\r\n{more}"));
         let r = head("Content-LENGTH: 12\r\nOrigin: http://a:1").unwrap();
         assert!(r.post && r.path == "/api/state" && r.host == "a:1" && r.len == 12 && !r.passed);
-        for bad in ["Host: b", "Content-Length: +1", "Content-Length: 1\r\nContent-Length: 1", "Transfer-Encoding: gzip", "Transfer-Encoding: chunked\r\nContent-Length: 1", "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked", "Transfer-Encoding: gzip, chunked", "No colon", "Space : x", " folded: x", "X: a\nb", "X: a\0"] {
+        for bad in [
+            "Host: b",
+            "Content-Length: +1",
+            "Content-Length: 1\r\nContent-Length: 1",
+            "Transfer-Encoding: gzip",
+            "Transfer-Encoding: chunked\r\nContent-Length: 1",
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked",
+            "Transfer-Encoding: gzip, chunked",
+            "No colon",
+            "Space : x",
+            " folded: x",
+            "X: a\nb",
+            "X: a\0",
+        ] {
             assert!(head(bad).is_none(), "{bad:?}");
         }
         for bad in ["1, 1", "", "1\r", "\x0b1", "\u{a0}1"] {

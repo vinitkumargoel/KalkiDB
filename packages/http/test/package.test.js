@@ -268,6 +268,74 @@ test("several operations as one transaction", async () => {
   await assert.rejects(connect(alone.url, key).batch((c) => [c.db("shop").collection("x").insertOne({})], { transaction: true }), MongoServerError);
 });
 
+test("options of a batch, and signals", async () => {
+  const client = connect(alone.url, key);
+  let all;
+  await c.insertOne({ _id: 1 });
+  await assert.rejects(client.batch((b) => (all = [1, 2].map((_id) => b.db("shop").collection("orders").insertOne({ _id }))), { ordered: false }), (e) => e.code === 11000);
+  assert.deepEqual((await Promise.allSettled(all)).map((r) => r.status), ["rejected", "fulfilled"]);
+  assert.equal(await c.countDocuments(), 2);
+  await assert.rejects(client.batch(() => [], { order: 1 }), /no option order/);
+  await assert.rejects(client.batch(() => [], { ordered: false, transaction: true }), MongoAPIError);
+  await assert.rejects(client.batch((b) => [b.db("shop").collection("orders").insertOne({})], { transaction: true }), /--replSet/);
+  const silent = createServer().listen(0, "127.0.0.1");
+  await new Promise((yes) => silent.once("listening", yes));
+  const s = connect(`http://127.0.0.1:${silent.address().port}`, key).db("shop").collection("x");
+  for (const f of [(o) => s.findOne({}, o), (o) => s.insertOne({}, o), (o) => s.find({}, o).toArray(), (o) => s.client.batch((b) => [b.db("a").collection("b").findOne()], o)]) {
+    const start = Date.now();
+    await assert.rejects(f({ signal: AbortSignal.timeout(50) }), { name: "TimeoutError" });
+    assert.ok(Date.now() - start < 1000);
+  }
+  await assert.rejects(c.findOne({}, { signal: AbortSignal.abort(Error("enough")) }), /enough/);
+  silent.close();
+});
+
+test("what is too large is refused before it is sent", async () => {
+  const client = connect(before_.url, key);
+  before_.commands = [];
+  const x = "x".repeat(1_000_000);
+  await assert.rejects(client.batch((b) => Array.from({ length: 40 }, () => b.db("shop").collection("orders").insertOne({ x }))), (e) => e instanceof MongoAPIError && /24 MB/.test(e.message));
+  await assert.rejects(client.batch((b) => Array.from({ length: 101 }, () => b.db("shop").collection("orders").findOne())), /100 commands/);
+  assert.equal(before_.commands.length, 0);
+});
+
+test("many slow commands at once, and more requests than the server takes", async () => {
+  await c.insertMany(Array.from({ length: 40 }, (_, _id) => ({ _id })));
+  const slow = () => c.aggregate([{ $match: { $expr: { $function: { body: "function() { const t = Date.now(); while (Date.now() - t < 5); return true }", args: [], lang: "js" } } } }]).toArray();
+  assert.ok((await Promise.all(Array.from({ length: 80 }, slow))).every((r) => r.length === 40));
+  // several clients, none of which waits for the others
+  const all = await Promise.allSettled(Array.from({ length: 400 }, (_, i) => connect(alone.url, key).db("shop").collection("orders").insertOne({ _id: 1000 + i })));
+  const failed = all.filter((r) => r.reason);
+  assert.ok(failed.every((r) => !r.reason.uncertain), failed[0]?.reason);
+  assert.equal(await c.countDocuments({ _id: { $gte: 1000 } }), 400 - failed.length);
+});
+
+test("one session for writes at once, and a commit that nobody confirms", async () => {
+  const client = connect(beforeSet.url, setKey);
+  const s = client.db("shop").collection("one session");
+  await client.withSession(async (session) => {
+    await Promise.all(Array.from({ length: 20 }, (_, _id) => s.insertOne({ _id }, { session })));
+    session.startTransaction();
+    await s.insertOne({ _id: "t" }, { session });
+    beforeSet.next = ["lose", "lose", "lose"];
+    await assert.rejects(session.commitTransaction(), (e) => e instanceof NetworkError && e.uncertain && e.hasErrorLabel("UnknownTransactionCommitResult"));
+  });
+  assert.equal(await s.countDocuments(), 21);
+});
+
+test("managing collections", async () => {
+  const db = connect(alone.url, key).db("shop");
+  const log = await db.createCollection("log", { capped: true, size: 4096, signal: new AbortController().signal });
+  assert.equal(await log.isCapped(), true);
+  await log.rename("log2");
+  assert.ok((await db.collections()).some((c) => c.collectionName === "log2"));
+  assert.equal((await db.stats()).db, "shop");
+  await db.dropCollection("log2");
+  const one = connect(alone.url, await alone.key("read", { access: [{ db: "shop", coll: "orders", level: "read" }] })).db("shop");
+  await c.insertOne({});
+  assert.deepEqual((await one.collections()).map((c) => c.collectionName), ["orders"]);
+});
+
 test("limits: it waits when the server says so, but not for long", async () => {
   const s = connect(alone.url, await alone.key("read", { limits: { minute: 3 } }), { retries: 0 }).db("shop").collection("orders");
   for (let i = 0; i < 3; i++) await s.findOne();

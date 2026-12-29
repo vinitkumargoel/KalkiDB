@@ -11,7 +11,7 @@ await orders.insertOne({ item: "tea", amount: 2 });
 const newest = await orders.find().sort({ _id: -1 }).limit(20).toArray();
 ```
 
-A program on a server that can reach the database's port is better off with MongoDB's own driver, which keeps its connections.
+It is meant for any program that can send a web request, in any language: [examples in Python, Go and PHP](#from-any-language) are below. A program on a server that can reach the database's port is better off with MongoDB's own driver, which keeps its connections.
 
 ## Start it
 
@@ -21,7 +21,8 @@ A program on a server that can reach the database's port is better off with Mong
    kalkidb --auth --http 30017
    ```
 
-   This listens on the same machine only, which is all that a tunnel needs.
+   This listens on the same machine only, which is all that a tunnel needs. For other machines, write `--http 0.0.0.0:30017`, and use a certificate: with
+   `--tlsMode requireTLS --tlsCertificateKeyFile server.pem`, this port takes `https` as well as the database's own.
 2. Open the dashboard's page **API keys** and press **New key**. Choose which collections it may use, and whether it may read, write, or also create and drop collections and indexes.
 3. Copy the key, which the page shows once, and try it:
 
@@ -29,6 +30,8 @@ A program on a server that can reach the database's port is better off with Mong
    curl http://localhost:30017/v1/command -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
      -d '{"find": "orders", "limit": 5, "$db": "shop"}'
    ```
+
+Without the dashboard, for example in a script, any of MongoDB's drivers or `mongosh` can [make keys](#keys-from-a-script) too.
 
 Start the server as a [replica set](docker.md#transactions-and-change-streams), if only of one member, when you want **safe retries**: when an answer gets lost on the way, the
 package then sends the write again, and the server does it once. Without that, you get an error that says that the write may or may not have been done. Transactions need it too.
@@ -85,9 +88,20 @@ With Cloudflare Access, strangers don't even reach the server:
    connect(url, key, { headers: { "CF-Access-Client-Id": env.ACCESS_ID, "CF-Access-Client-Secret": env.ACCESS_SECRET } })
    ```
 
-## In a Cloudflare Worker
+## The JavaScript package
 
-[packages/http/example](../packages/http/example) is a whole Worker, which lists and adds orders. The package isn't on npm yet, so the example takes it from this repository:
+It works in Cloudflare Workers, Node.js, Deno and Bun. It isn't on npm yet, so make a file of it in this repository, and install that in your own project:
+
+```bash
+cd packages/http && npm install && npm pack        # makes kalkidb-http-0.1.0.tgz
+cd ~/my-project && npm install ~/KalkiDB/packages/http/kalkidb-http-0.1.0.tgz
+```
+
+Copy the file into your project if others build it too. [The package's own page](../packages/http/README.md) tells its options and errors.
+
+### In a Cloudflare Worker
+
+[packages/http/example](../packages/http/example) is a whole Worker, which lists and adds orders:
 
 ```bash
 cd packages/http && npm install
@@ -112,8 +126,6 @@ npx wrangler deploy
   A long result takes a request for each part of it.
 - **The way to the database takes most of the time.** `/time` in the example measures it. Cloudflare can run a Worker [near your server](https://developers.cloudflare.com/workers/configuration/placement/),
   which helps when it sends several commands one after another.
-
-[The package's own page](../packages/http/README.md) has the rest.
 
 ### Without a public address
 
@@ -146,6 +158,8 @@ db.example.com {
 }
 ```
 
+nginx refuses requests over 1 MB unless you allow more: `client_max_body_size 24m;`.
+
 ## From any language
 
 `POST /v1/command` takes a command of [MongoDB's](https://www.mongodb.com/docs/manual/reference/command/), with the database in `$db`, and gives its reply.
@@ -159,13 +173,51 @@ db.example.com {
 The answer has `"ok": 1`, or `"ok": 0` with `errmsg` and `code`. As with MongoDB, a write can be "ok" and still have `writeErrors`. Plain JSON numbers are fine; other types look like
 `{"$oid": "..."}` and `{"$date": "..."}`. For more results than fit into one answer, send `{"getMore": <cursor.id>, "collection": "orders", "$db": "shop"}`, until the `id` is 0.
 
+With Python:
+
+```python
+import os, requests
+
+def run(command):
+    r = requests.post("https://db.example.com/v1/command", json=command, headers={"Authorization": "Bearer " + os.environ["KALKIDB_KEY"]}, timeout=60).json()
+    if not r["ok"] or r.get("writeErrors"):
+        raise RuntimeError(r)
+    return r
+
+orders = run({"find": "orders", "filter": {"item": "tea"}, "$db": "shop"})["cursor"]["firstBatch"]
+```
+
+With Go:
+
+```go
+body, _ := json.Marshal(map[string]any{"find": "orders", "filter": map[string]any{"item": "tea"}, "$db": "shop"})
+req, _ := http.NewRequest("POST", "https://db.example.com/v1/command", bytes.NewReader(body))
+req.Header.Set("Authorization", "Bearer "+os.Getenv("KALKIDB_KEY"))
+req.Header.Set("Content-Type", "application/json")
+res, err := http.DefaultClient.Do(req)
+```
+
+With PHP, where an empty filter has to be `(object)[]`, because `[]` becomes a list:
+
+```php
+$c = curl_init("https://db.example.com/v1/command");
+curl_setopt_array($c, [CURLOPT_RETURNTRANSFER => true, CURLOPT_HTTPHEADER => ["Content-Type: application/json", "Authorization: Bearer " . getenv("KALKIDB_KEY")],
+  CURLOPT_POSTFIELDS => json_encode(["find" => "orders", "filter" => (object)[], "\$db" => "shop"])]);
+$orders = json_decode(curl_exec($c), true)["cursor"]["firstBatch"];
+```
+
+- **The order of fields** in JSON doesn't matter for the command itself, so languages that sort them are fine. It does in a `sort` by several fields and in the key of an index: there, use
+  something that keeps the order, such as a struct in Go. In BSON the command has to be the first field.
+- **Numbers:** `5` is stored as an integer and `5.0` as a double. A small `long` comes back as `5` and would be stored as an `int` when you send it back; `{"$numberLong": "5"}` keeps it one.
+- **Dates** may have any number of digits of a second. One without a time zone is taken as UTC.
+
 | Status | Meaning |
 | --- | --- |
 | 200 | the command ran; look at `writeErrors` |
 | 400, 413, 415 | it is wrong, too large (24 MB), or neither JSON nor BSON |
 | 401 | there is no such key, or it ended or was stopped |
 | 403 | the key may not do this, or the request comes from a web page |
-| 429 | the key has used up its limit. `Retry-After` says when to try again |
+| 429 | the key has used up its limit, or has too many open cursors. `Retry-After` says when to try again |
 | 503 | the server is busy. Nothing was done; try again |
 
 `GET /v1/health` needs no key. It says that the server is on, and whether writes that are sent twice are done once.
@@ -211,17 +263,48 @@ We made this from MongoDB's published description, because the service itself is
 
 | It may | Commands |
 | --- | --- |
-| Read | `find`, `aggregate`, `count`, `distinct`, `listCollections`, `listIndexes`, `explain` |
+| Read | `find`, `aggregate`, `count`, `distinct`, `listCollections`, `listIndexes`, `explain`. With a key for single collections, `listCollections` needs `"nameOnly": true, "authorizedCollections": true` |
 | Read and write | also `insert`, `update`, `delete`, `findAndModify`, `bulkWrite`, transactions, and `create` for a plain collection |
-| Manage collections | also `collMod`, `drop`, `createIndexes`, `dropIndexes` |
+| Manage collections | also `collMod`, `drop`, `renameCollection`, `createIndexes`, `dropIndexes`, capped collections, and `dbStats` for a whole database |
 
-Everything else is refused for every key: users, settings, other databases, change streams. A role in the database limits each key as well.
+Everything else is refused for every key: deleting a database, users, settings, other databases, change streams. A role in the database limits each key as well.
 
 - **Limits:** a command may take 30 seconds, and a key may send 6,000 commands a minute and 32 at a time, unless you say otherwise. The page changes these at any time.
+  As many as may run, but no more than 32, wait up to 5 seconds for a place. A key can have 100 open cursors, and stopping or deleting it ends them.
 - **End:** a key can end on a day. **Stop** closes it at once and can be undone, and a **new key** in its place ends the old one.
 - **Addresses:** a key can be limited to some addresses. Behind a tunnel or web server, all requests come from that one, so name it with `--httpProxy 127.0.0.1`: then the server
   believes its header `X-Forwarded-For`, and nobody else's. Workers share Cloudflare's addresses with everyone's Workers, so for them this limit keeps few out.
 - The server stores a fingerprint of each key, never the key. It has 256 random bits, so there is nothing to guess.
+
+### Keys from a script
+
+The command `manageApiKeys` does what the page does. It takes a user who may manage users, such as `root` or the first user, and runs on the database `admin`:
+
+```bash
+mongosh "mongodb://admin:$PASSWORD@localhost:27017" --quiet --eval '
+  db.adminCommand({ manageApiKeys: "create", label: "shop worker", access: [{ db: "shop", coll: "orders", level: "write" }] }).key'
+```
+
+The key is in the answer once, and nowhere later. The whole command, of which only `label` and `access` are needed:
+
+```js
+db.adminCommand({
+  manageApiKeys: "create",
+  label: "shop worker",
+  access: [{ db: "shop", level: "read" }, { db: "shop", coll: "orders", level: "write" }], // read, write or manage; without coll, the whole database
+  expires: new Date("2027-12-31"),
+  limits: { seconds: 30, minute: 6000, once: 32 },
+  from: ["203.0.113.0/24"],
+})
+```
+
+`"list"` shows all keys, without the secret part. With the `id` from there, `"change"` changes what you name and leaves the rest, `"renew"` replaces the key, and there are `"stop"`, `"start"` and `"delete"`:
+
+```js
+db.adminCommand({ manageApiKeys: "renew", id: "4f0c2a9b7e11" })
+```
+
+Clients can't run it over HTTP: no key can make another one.
 
 ## Not yet
 

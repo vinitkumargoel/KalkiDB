@@ -25,6 +25,7 @@ export const make = () => {
   types = swap(types, block(types, "export interface MongoClientOptions "), "");
   types = swap(types, block(types, "/** A database in a directory of this machine. */"), read("client.d.ts"));
   types = swap(types, "export { MongoClient as Client };\n", "");
+  types = swap(types, "{ session?: ClientSession }", "{\n  session?: ClientSession;\n  /** Ends the wait for the answer. The server may still do what it was asked. */\n  signal?: AbortSignal;\n}");
   types = types.replace(/^( *\/\*\* The changes in .*\n)? *watch<.*\n/gm, "").replaceAll("client: MongoClient", "client: Client");
   return { "driver.js": `// Made from packages/node/driver.js by build.js: change that one.\n${driver}`, "index.d.ts": `// Made from client.d.ts and packages/node/index.d.ts by build.js: change those.\n${types.trimEnd()}\n` };
 };
