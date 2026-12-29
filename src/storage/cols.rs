@@ -1105,7 +1105,7 @@ pub fn parted(m: &M) -> bool {
 pub fn fickle(m: &M) -> bool {
     m.any(&|m| match m {
         M::Sample(_) | M::Where(_) => true,
-        M::Expr(e) => !crate::engine::gather::steady(e),
+        M::Expr(e) => !e.steady(),
         _ => false,
     })
 }

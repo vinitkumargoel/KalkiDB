@@ -475,6 +475,10 @@ pub(super) fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 
+/// Target::tweak(), where a change can't move a document to another shard.
+fn tweak(d: &mut Target, rid: u32, old: &[u8], u: &Update) -> Res<Option<bool>> {
+    if crate::sharding::shard::on() { Ok(None) } else { d.tweak(rid, old, u) }
+}
 /// Stores a document's new version, and says whether it changed. `by`: the command, and whether it may leave documents invalid.
 /// `wrote`: it counts as a change even when the document is the same. The oplog and change streams then tell it.
 /// `whole`: it was given as a whole, and then a validator sees it even when it is the same.
@@ -651,7 +655,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                         // these may take long for each document
                         let few = if matches!(u, Update::Pipe(_)) || get(s, at.u).is_some_and(|u| u.v.len() > 4096) { 1 } else { exec::FEW };
                         exec::change_many(db, &c, q2, &mut cx.run, few, &mut |d, rid, old| {
-                            if let Some(did) = d.tweak(rid, old, &u).map_err(|e| refused(e, by.0))? {
+                            if let Some(did) = tweak(d, rid, old, &u).map_err(|e| refused(e, by.0))? {
                                 changed += did as i64;
                                 hits += 1;
                                 return Ok(());
@@ -664,7 +668,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                         .map_err(|e| refused(e, by.0))?;
                         modified = changed;
                     } else if let Some(x) = exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| {
-                        if let Some(did) = d.tweak(rid, old, &u).map_err(|e| refused(e, by.0))? {
+                        if let Some(did) = tweak(d, rid, old, &u).map_err(|e| refused(e, by.0))? {
                             return Ok(did);
                         }
                         let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
@@ -1004,7 +1008,7 @@ pub(super) fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                         o.raw(DOC, b"value", &[]);
                         exec::emit(old, &proj, &q.filter, o)?;
                     }
-                    if let Some(did) = d.tweak(rid, old, u).map_err(|e| refused(e, by.0))? {
+                    if let Some(did) = tweak(d, rid, old, u).map_err(|e| refused(e, by.0))? {
                         changed.set(did);
                         if new {
                             o.raw(DOC, b"value", d.d.doc(&db.log, rid).unwrap());

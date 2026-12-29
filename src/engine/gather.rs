@@ -1,17 +1,17 @@
 //! $group over columns (see `cols`): which group each record belongs to and what its accumulators take in, without a look at the
 //! documents. What an expression makes of numbered values is worked out once for each combination of them. Everything is taken in
 //! in the order of the documents, so the result is, to the last digit and in the same order, what these give one by one.
-use crate::base::hash::Hash64;
-use crate::language::acc::{AccDef, Op, St};
-use crate::pipeline::agg::{Key, set_path};
-use crate::types::bson::*;
-use crate::storage::cols::{Field, Moments, Order, Store};
 use crate::base::err::*;
-use crate::language::expr::{Ctx, Ex};
-use crate::pipeline::groups::Groups;
-use crate::types::sum::{Few, Sum};
+use crate::base::hash::Hash64;
 use crate::base::work;
 use crate::base::work::Mem;
+use crate::language::acc::{AccDef, Op, St};
+use crate::language::expr::{Ctx, Ex};
+use crate::pipeline::agg::{Key, set_path};
+use crate::pipeline::groups::Groups;
+use crate::storage::cols::{Field, Moments, Order, Store};
+use crate::types::bson::*;
+use crate::types::sum::{Few, Sum};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -27,17 +27,13 @@ const ROOM: usize = 16 << 20;
 /// Stands for a combination that was not met yet.
 const NEW: u32 = u32::MAX;
 
-/// Does it give the same each time, and need no more than the document?
-pub fn steady(e: &Ex) -> bool {
-    !matches!(e, Ex::Js(_) | Ex::Meta(_)) && !matches!(e, Ex::Call(c) if !c.op.pure) && e.parts().into_iter().all(steady)
-}
 /// The fields that a $group reads, if it can be done here.
 pub fn fields(key: &Key, accs: &[AccDef]) -> Option<Vec<String>> {
     let ex = match key {
         Key::Ex(e) | Key::Bucket(e, ..) | Key::Field(_, e) => e,
     };
     let mut o = vec![];
-    let ok = steady(ex) && key.deps(&mut o) && accs.iter().all(|a| a.op != Op::Js && a.sort.is_empty() && steady(&a.arg) && a.deps(&mut o));
+    let ok = ex.steady() && key.deps(&mut o) && accs.iter().all(|a| a.op != Op::Js && a.sort.is_empty() && a.arg.steady() && a.deps(&mut o));
     o.sort();
     o.dedup();
     (ok && !o.is_empty()).then_some(o)

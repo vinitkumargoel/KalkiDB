@@ -89,7 +89,7 @@ pub(super) struct Filter {
     shape: String,
     /// The query, sort, projection and collation it was set with, as they are listed.
     about: Vec<u8>,
-    indexes: Arc<Vec<V<'static>>>,
+    indexes: exec::Listed,
 }
 /// The shape of a query without the values in it.
 pub fn query_shape(filter: &M, sort: &[(crate::language::query::Path, bool)], proj: Option<&[u8]>, collation: &[u8]) -> String {
@@ -117,30 +117,28 @@ pub fn shape_of(filter: &M, order: &[u8], proj: &[u8], collation: &[u8]) -> Stri
     let order: Vec<_> = iter(order).filter_map(|e| Some((crate::language::query::Path::new(&String::from_utf8_lossy(e.key)), e.as_f64() < 0.0))).collect();
     query_shape(filter, &order, Some(proj), collation)
 }
-/// Do the indexes an administrator allows include this one?
-pub fn allows(list: &[V], name: &str, key: &[u8]) -> bool {
-    list.iter().any(|v| v.el().as_str() == Some(name) || v.t == DOC && v.el().same(&El { t: DOC, key: b"", v: key }))
-}
 /// Is there a projection to remember, which an index filter's shape has?
 pub fn projection(b: &[u8]) -> Option<Vec<u8>> {
     get(b, b"projection").filter(|p| in_use(FILTERS) && p.t == DOC).map(|p| p.v.to_vec())
 }
-/// The indexes a query may use, when that is restricted, and whether it may go back to all of them if none of these will do.
-pub fn allowed(c: &Coll, q: &Query, run: &mut Run) -> Option<(Arc<Vec<V<'static>>>, bool)> {
-    if let Some(s) = &run.settings
-        && let Some(h) = s.hints.iter().find(|h| h.0 == c.ns)
-    {
-        return Some((h.1.clone(), true));
+/// What the engine asks before it runs a query. The answers are those of the database that the thread works for.
+pub struct OfServer;
+impl exec::Rules for OfServer {
+    fn filtered(&self, c: &Coll, q: &Query) -> Option<exec::Listed> {
+        if !in_use(FILTERS) {
+            return None;
+        }
+        let all = own().state.filters.read().unwrap();
+        let mine = all.get(&c.id)?;
+        let s = query_shape(&q.filter, &q.sort, q.proj.as_deref(), &collation::current().map_or(EMPTY.to_vec(), |r| r.to_doc()));
+        mine.iter().find(|f| f.shape == s).map(|f| f.indexes.clone())
     }
-    if !in_use(FILTERS) {
-        return None;
+    fn first_of_kind(&self, c: &Coll, q: &Query) -> Option<u64> {
+        crate::commands::seen::is_new(c, q)
     }
-    let all = own().state.filters.read().unwrap();
-    let mine = all.get(&c.id)?;
-    let s = query_shape(&q.filter, &q.sort, q.proj.as_deref(), &collation::current().map_or(EMPTY.to_vec(), |r| r.to_doc()));
-    let f = mine.iter().find(|f| f.shape == s)?;
-    run.planned.filtered = true;
-    Some((f.indexes.clone(), false))
+    fn blocked(&self, ns: &str) -> bool {
+        blocked(ns)
+    }
 }
 /// The collection a plan cache command names.
 fn coll_of(cx: &Cx) -> Res<Option<Arc<Coll>>> {

@@ -20,6 +20,10 @@ pub use size::legs;
 use crate::engine::search::Search;
 use crate::language::query::{M, Path};
 use crate::types::bson::*;
+use std::sync::atomic::AtomicBool;
+
+/// notablescan: queries without an index fail. A parameter of the process, as in MongoDB, which `setParameter` stores here.
+pub static NO_SCAN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug)]
 pub enum Access {

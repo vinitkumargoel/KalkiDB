@@ -1,8 +1,8 @@
 //! From a query to its plan: what administrators allow, what is noted of the plan, and planning anew.
 use crate::base::err::*;
-use crate::commands::state;
 use crate::engine::exec::find::check_live;
 use crate::engine::exec::query::Query;
+use crate::engine::exec::rules::{allowed, rules};
 use crate::engine::exec::run::Run;
 use crate::engine::plan::{self, Access, Choice, Plan, Want};
 use crate::engine::search;
@@ -47,23 +47,23 @@ pub(super) fn used(d: &Data, a: &Access) {
     }
 }
 pub(super) fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
-    let mut only = state::allowed(c, q, run);
+    let mut only = allowed(c, q, run);
     loop {
         let d = c.look()?;
         let hint = q.hint.as_ref().and_then(|h| get(h, b""));
-        let w = Want { filter: &q.filter, sort: &q.sort, limit: if q.limit > 0 { q.limit.saturating_add(q.skip) } else { 0 }, hint: hint.as_ref(), fields: q.fields.as_deref(), only: only.as_ref().map(|o| &o.0[..]), nulls: q.nulls, bounds: q.bounds.as_deref(), scored: q.asks & meta::TEXT != 0, skips: true, leads: run.view.is_none() && !q.keys && q.asks == 0 };
+        let w = Want { filter: &q.filter, sort: &q.sort, limit: if q.limit > 0 { q.limit.saturating_add(q.skip) } else { 0 }, hint: hint.as_ref(), fields: q.fields.as_deref(), only: only.as_ref().map(|o| &o.indexes[..]), nulls: q.nulls, bounds: q.bounds.as_deref(), scored: q.asks & meta::TEXT != 0, skips: true, leads: run.view.is_none() && !q.keys && q.asks == 0 };
         match plan::choose(&d, &w)? {
             // settings that no plan can follow are passed over
-            Choice::Ready(p) if matches!(p.access, Access::Scan { .. }) && only.as_ref().is_some_and(|o| o.1 && !o.0.iter().any(|v| get(&v.b, b"$natural").is_some())) => only = None,
+            Choice::Ready(p) if matches!(p.access, Access::Scan { .. }) && only.as_ref().is_some_and(|o| o.or_any && !o.indexes.iter().any(|v| get(&v.b, b"$natural").is_some())) => only = None,
             Choice::Ready(p) => {
-                if crate::commands::params::NO_SCAN.load(Relaxed) && matches!(p.access, Access::Scan { .. }) && !matches!(&q.filter, M::True) && !by_id(&q.filter) && !ours(&c.ns) {
+                if plan::NO_SCAN.load(Relaxed) && matches!(p.access, Access::Scan { .. }) && !matches!(&q.filter, M::True) && !by_id(&q.filter) && !ours(&c.ns) {
                     let why = if hint.is_some() { "could not force a collection scan :: caused by :: not allowed to output a collection scan because 'notablescan' is enabled" } else { "No indexed plans available, and running with 'notablescan' 2" };
                     return err(NO_QUERY_EXECUTION_PLANS, format!("error processing query: ns={} planner returned error :: caused by :: {why}", c.ns));
                 }
                 run.count.scans += matches!(p.access, Access::Scan { .. }) as u64;
                 run.saw(&p);
                 if p.rivals && run.planned.new.is_none() {
-                    run.planned.new = crate::commands::seen::is_new(c, q);
+                    run.planned.new = rules().and_then(|r| r.first_of_kind(c, q));
                 }
                 if p.other.is_none() && !run.planned.trying {
                     used(&d, &p.access);
@@ -80,9 +80,9 @@ pub(super) fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan
 }
 /// Would an index give what this query finds in that order?
 pub fn in_order(c: &Coll, q: &Query, by: &[(Path, bool)], run: &mut Run) -> Res<bool> {
-    let only = state::allowed(c, q, run);
+    let only = allowed(c, q, run);
     let hint = q.hint.as_ref().and_then(|h| get(h, b""));
-    let w = Want { filter: &q.filter, sort: by, limit: 0, hint: hint.as_ref(), fields: None, only: only.as_ref().map(|o| &o.0[..]), nulls: q.nulls, bounds: None, scored: q.asks & meta::TEXT != 0, skips: false, leads: false };
+    let w = Want { filter: &q.filter, sort: by, limit: 0, hint: hint.as_ref(), fields: None, only: only.as_ref().map(|o| &o.indexes[..]), nulls: q.nulls, bounds: None, scored: q.asks & meta::TEXT != 0, skips: false, leads: false };
     Ok(match plan::choose(&*c.look()?, &w)? {
         Choice::Ready(p) => p.sorted,
         Choice::NeedById => by[0].0.s == "_id",

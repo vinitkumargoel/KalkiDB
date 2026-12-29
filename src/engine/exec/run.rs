@@ -3,7 +3,7 @@ use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::base::waits::{self, Why};
 use crate::base::work;
-use crate::commands::state::{self, Setting};
+use crate::engine::exec::rules::{Settings, rules};
 use crate::engine::plan::Plan;
 use crate::language::expr;
 use crate::storage::mvcc::View;
@@ -26,7 +26,7 @@ pub struct Run {
     /// A snapshot to read, instead of the newest versions.
     pub view: Option<View>,
     /// Query settings that hold for the command.
-    pub settings: Option<Arc<Setting>>,
+    pub settings: Option<Arc<dyn Settings>>,
     /// Whether what does not fit in memory may go to disk.
     pub on_disk: bool,
     /// How well the document being given matches a $text.
@@ -138,7 +138,7 @@ impl Run {
     /// May the command write to this collection?
     pub fn free(&self, ns: &str) -> Res<()> {
         match &self.writes.blocked {
-            Some(why) if state::blocked(ns) => err(USER_WRITES_BLOCKED, &**why),
+            Some(why) if rules().is_some_and(|r| r.blocked(ns)) => err(USER_WRITES_BLOCKED, &**why),
             _ => Ok(()),
         }
     }

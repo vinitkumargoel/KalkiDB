@@ -10,7 +10,7 @@ use crate::engine::plan::reach::{WAYS, between, covers, reach};
 use crate::engine::plan::size::{COUNT, LOOK, count, leads, legs, reads, size, walk};
 use crate::engine::plan::trim::trim;
 use crate::engine::plan::wild::numbered;
-use crate::engine::plan::{Access, Choice, Plan, Want};
+use crate::engine::plan::{Access, Choice, NO_SCAN, Plan, Want};
 use crate::engine::search;
 use crate::language::expr::Ex;
 use crate::language::query::{Cmp, M, P};
@@ -19,12 +19,17 @@ use crate::storage::spec::Kind;
 use crate::storage::store::{Data, id_key};
 use crate::types::bson::*;
 use crate::types::collation;
+use std::sync::atomic::Ordering::Relaxed;
 
 /// The highest limit for which an index that gives the order is tried out: its first matches are held until there are enough.
 pub const TRY: i64 = 1000;
 /// How many documents to look for where there is no limit: those of a first batch.
 pub const FIRST: i64 = 101;
 
+/// Do the indexes an administrator allows include this one?
+fn allows(list: &[V], name: &str, key: &[u8]) -> bool {
+    list.iter().any(|v| v.el().as_str() == Some(name) || v.t == DOC && v.el().same(&El { t: DOC, key: b"", v: key }))
+}
 pub fn choose(d: &Data, w: &Want) -> Res<Choice> {
     if w.filter.near().is_some() {
         not_natural(w)?;
@@ -76,7 +81,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         })
     };
     let mut hinted = None;
-    let may = |name: &str, key: &[u8]| w.only.is_none_or(|o| crate::commands::state::allows(o, name, key));
+    let may = |name: &str, key: &[u8]| w.only.is_none_or(|o| allows(o, name, key));
     if let Some(back) = w.only.and_then(|o| o.iter().filter(|v| v.t == DOC).find_map(|v| get(&v.b, b"$natural"))) {
         return ready(Access::Scan { back: back.as_i64().is_some_and(|n| n < 0) }, w.sort.is_empty());
     }
@@ -184,7 +189,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         let worth = |c: &Cand| !firm && (d.ids.count <= 100 || count(c.i, &c.ranges, max) < max || size(c.i, &c.ranges) < d.ids.count as usize / PART);
         c.retain(|c| !c.loose || sorts && c.sorted.is_some() || w.fields.is_some() && covers(c.i, w) || worth(c));
     }
-    if hinted.is_none() && w.only.is_none() && (w.limit == 0 || sorts) && d.ids.count > 1000 && w.filter.has_expr() && !crate::commands::params::NO_SCAN.load(std::sync::atomic::Ordering::Relaxed) {
+    if hinted.is_none() && w.only.is_none() && (w.limit == 0 || sorts) && d.ids.count > 1000 && w.filter.has_expr() && !NO_SCAN.load(Relaxed) {
         // null and lists that an expression implies are often met by most documents (deletedAt: null), which a scan gives in half the time
         const PART: usize = 3;
         // (but what is asked of later fields may leave few documents to look at)
@@ -381,7 +386,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                     }
                 }
                 // alternatives out of an expression can overlap, or be met by most documents, each of which is then looked at several times
-                if !text && hinted.is_none() && w.only.is_none() && d.ids.count > 1000 && w.filter.has_expr() && !crate::commands::params::NO_SCAN.load(std::sync::atomic::Ordering::Relaxed) {
+                if !text && hinted.is_none() && w.only.is_none() && d.ids.count > 1000 && w.filter.has_expr() && !NO_SCAN.load(Relaxed) {
                     let most = d.ids.count as usize / if w.limit == 0 || sorts { 3 } else { 1 };
                     if reads(d, &access) > most {
                         continue;

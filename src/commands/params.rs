@@ -3,7 +3,7 @@ use crate::commands::auth::{Mech, X509};
 use crate::types::bson::*;
 use crate::commands::cmd::{Cx, generic};
 use crate::base::err::*;
-use crate::{storage::mvcc, network::tls, storage::txn};
+use crate::{engine::plan, storage::mvcc, network::tls, storage::txn};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::{LazyLock, RwLock};
@@ -29,9 +29,7 @@ static ALL: LazyLock<Vec<Param>> = LazyLock::new(|| {
 });
 /// Values that were changed.
 static SET: RwLock<BTreeMap<&str, V>> = RwLock::new(BTreeMap::new());
-/// notablescan, which planning a query looks at.
-pub static NO_SCAN: AtomicBool = AtomicBool::new(false);
-/// requireApiVersion, likewise.
+/// requireApiVersion, which each command looks at.
 pub static NEEDS_API: AtomicBool = AtomicBool::new(false);
 
 /// For a new process that a fork has made: see embed::renew().
@@ -116,7 +114,7 @@ impl Param {
     fn put(&self, v: V<'static>) -> V<'static> {
         let was = self.get();
         if self.name == "notablescan" {
-            NO_SCAN.store(v.el().truthy(), Relaxed);
+            plan::NO_SCAN.store(v.el().truthy(), Relaxed);
         }
         if self.name == "requireApiVersion" {
             NEEDS_API.store(v.el().truthy(), Relaxed);

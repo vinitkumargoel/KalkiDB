@@ -1,5 +1,5 @@
 //! Using an index whose first fields have no condition, by hopping from one of their values to the next.
-use crate::engine::plan::Want;
+use crate::engine::plan::{NO_SCAN, Want};
 use crate::engine::plan::bounds::after;
 use crate::engine::plan::candidate::{Cand, candidate};
 use crate::engine::plan::conditions::{Pred, mentioned};
@@ -8,6 +8,7 @@ use crate::language::query::M;
 use crate::storage::index::Index;
 use crate::storage::spec::Kind;
 use crate::storage::store::Data;
+use std::sync::atomic::Ordering::Relaxed;
 
 /// Looks for an index whose first fields have no condition but a later one has. Between the keys of one value of the first fields
 /// and those of the next it can hop, which pays off when these fields have few values. They are counted here, as nothing
@@ -23,7 +24,7 @@ pub(super) fn skipping<'a>(d: &'a Data, w: &Want, all: &[M], ps: &[Pred], best: 
     const PART: usize = 16;
     let rows = best.map_or(d.ids.count as usize, |b| b.i.tree.len);
     // in a small collection there is little to win, and with this setting a query without a proper index is to fail
-    if rows < 1000 || best.is_none() && crate::commands::params::NO_SCAN.load(std::sync::atomic::Ordering::Relaxed) {
+    if rows < 1000 || best.is_none() && NO_SCAN.load(Relaxed) {
         return None;
     }
     let sorts = !w.sort.is_empty();

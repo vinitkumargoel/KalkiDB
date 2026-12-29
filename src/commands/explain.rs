@@ -604,7 +604,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
     if !allowed {
         may(cx, db, coll, name, b)?;
     }
-    cx.run.settings = state::settings_for(name, b, cx.db);
+    cx.run.settings = state::settings_for(name, b, cx.db).map(|s| s as _);
     cx.run.planned.explains = true;
     let start = std::time::Instant::now();
     let mut c = cx.srv.db.any(&ns)?;

@@ -135,10 +135,11 @@ pub fn start(cx: &mut Cx) -> Res<()> {
         structure(cx)?;
     }
     if in_use(SETTINGS) && matches!(cx.name, "find" | "aggregate" | "distinct") {
-        cx.run.settings = settings_for(cx.name, cx.body, cx.db);
-        if cx.run.settings.as_ref().is_some_and(|s| s.reject) {
+        let set = settings_for(cx.name, cx.body, cx.db);
+        if set.as_ref().is_some_and(|s| s.reject) {
             return err(QUERY_REJECTED_BY_SETTINGS, "Query rejected by admin query settings");
         }
+        cx.run.settings = set.map(|s| s as _);
     }
     Ok(())
 }
