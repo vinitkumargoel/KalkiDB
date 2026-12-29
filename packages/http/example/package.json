@@ -1,0 +1,8 @@
+{
+  "name": "kalkidb-worker-example",
+  "private": true,
+  "type": "module",
+  "scripts": { "dev": "wrangler dev", "deploy": "wrangler deploy" },
+  "dependencies": { "@kalkidb/http": "file:.." },
+  "devDependencies": { "wrangler": "^4.0.0" }
+}

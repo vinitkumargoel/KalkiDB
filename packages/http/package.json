@@ -1,0 +1,14 @@
+{
+  "name": "@kalkidb/http",
+  "version": "0.1.0",
+  "description": "KalkiDB over HTTP: MongoDB's queries from Cloudflare Workers and everywhere else that has fetch",
+  "license": "Apache-2.0",
+  "repository": { "type": "git", "url": "git+https://github.com/vinitkumargoel/kalkidb.git", "directory": "packages/http" },
+  "type": "module",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": ["index.js", "driver.js", "index.d.ts", "README.md"],
+  "engines": { "node": ">=20.19" },
+  "scripts": { "build": "node build.js", "test": "node --test" },
+  "dependencies": { "bson": "^7.0.0 || ^8.0.0" }
+}

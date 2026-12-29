@@ -9,7 +9,7 @@ use crate::err::*;
 use crate::rights::On;
 use crate::store::User;
 use crate::tls::Secure;
-use crate::{agents, mcp, recent, server, status, waits};
+use crate::{agents, apps, http, mcp, recent, server, status, waits};
 use aws_lc_rs::constant_time;
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write as _};
@@ -39,6 +39,7 @@ const ALWAYS: &str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r
 /// Requests at a time, for browsers and for agents. A quarter is left for those at the machine itself.
 const MOST: usize = 32;
 const MOST_AGENTS: usize = 128;
+const MOST_APPS: usize = 256;
 /// For a request to arrive: its head, then the rest.
 const HEAD_TIME: Duration = Duration::from_secs(10);
 const BODY_TIME: Duration = Duration::from_secs(60);
@@ -47,7 +48,11 @@ const MAX_HEAD: usize = 16 << 10;
 /// would be too many ends with its answer. Browsers are told a second less, so that they don't ask just as it ends.
 const MOST_IDLE: usize = 4;
 const MOST_IDLE_AGENTS: usize = 32;
+const MOST_IDLE_APPS: usize = 128;
 const IDLE_TIME: Duration = Duration::from_secs(5);
+/// Longer than the 90 seconds after which cloudflared, and programs in Go, end one themselves: they can't send a command again that
+/// meets an end which came just then.
+const IDLE_TIME_APPS: Duration = Duration::from_secs(100);
 /// A larger answer is the last one of its connection.
 const LARGE: usize = 256 << 10;
 
@@ -74,10 +79,32 @@ struct Web {
     wrong: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     busy: AtomicUsize,
     idle: AtomicUsize,
-    /// Set where agents come in: this one has no pages.
-    door: Option<mcp::Door>,
-    /// Where agents come in, for the dashboard to show.
-    agents_at: Option<SocketAddr>,
+    kind: Kind,
+}
+/// Where agents and programs come in, for the dashboard to show.
+#[derive(Default)]
+pub struct Doors {
+    pub agents: Option<SocketAddr>,
+    pub apps: Option<(SocketAddr, Arc<http::Door>)>,
+}
+/// What is served.
+pub enum Kind {
+    /// The dashboard.
+    Pages(Doors),
+    /// The Model Context Protocol, and no pages.
+    Agents(mcp::Door),
+    /// Commands over HTTP, and no pages.
+    Apps(Arc<http::Door>),
+}
+impl Kind {
+    /// Requests at a time, connections that wait for another one, and how long each does.
+    fn most(&self) -> (usize, usize, Duration) {
+        match self {
+            Kind::Pages(_) => (MOST, MOST_IDLE, IDLE_TIME),
+            Kind::Agents(_) => (MOST_AGENTS, MOST_IDLE_AGENTS, IDLE_TIME),
+            Kind::Apps(_) => (MOST_APPS, MOST_IDLE_APPS, IDLE_TIME_APPS),
+        }
+    }
 }
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -102,13 +129,15 @@ pub fn listen(at: &str, auth: bool) -> io::Result<Vec<TcpListener>> {
     if o.is_empty() { Err(io::Error::other("no address to listen on")) } else { Ok(o) }
 }
 /// Serves in threads of its own from now on.
-/// `agents`: this is the door for them, and not the dashboard. `agents_at`: where that door is.
-pub fn start(srv: &Arc<Server>, all: Vec<TcpListener>, agents: bool, agents_at: Option<SocketAddr>) -> io::Result<()> {
+pub fn start(srv: &Arc<Server>, all: Vec<TcpListener>, kind: Kind) -> io::Result<()> {
     recent::start(srv);
     let port = all[0].local_addr()?.port();
-    let door = agents.then(mcp::Door::default);
-    let web = Arc::new(Web { srv: srv.clone(), port, logins: Mutex::default(), wrong: Mutex::default(), busy: AtomicUsize::new(0), idle: AtomicUsize::new(0), door, agents_at });
-    let what = if agents { "mcp" } else { "dashboard" };
+    let web = Arc::new(Web { srv: srv.clone(), port, logins: Mutex::default(), wrong: Mutex::default(), busy: AtomicUsize::new(0), idle: AtomicUsize::new(0), kind });
+    let what = match web.kind {
+        Kind::Pages(_) => "dashboard",
+        Kind::Agents(_) => "mcp",
+        Kind::Apps(_) => "http",
+    };
     for l in all {
         let at = l.local_addr()?;
         let web = web.clone();
@@ -122,9 +151,16 @@ pub fn start(srv: &Arc<Server>, all: Vec<TcpListener>, agents: bool, agents_at: 
         })?;
         let name = if at.ip().is_loopback() { "localhost".into() } else { at.ip().to_string() };
         let s = if srv.tls.is_some() { "s" } else { "" };
-        server::say('I', "CONTROL", &if agents { format!("agents can connect to http{s}://{name}:{}/mcp", at.port()) } else { format!("dashboard on http{s}://{name}:{}", at.port()) });
-        if agents && !at.ip().is_loopback() && srv.tls.as_ref().is_none_or(|t| t.mode() != 3) {
-            server::say('W', "ACCESS", "mcp: agents on other machines may send their keys and get data without encryption. Use --tlsMode requireTLS, or a web server in front that takes https only");
+        let url = format!("http{s}://{name}:{}", at.port());
+        let said = match what {
+            "mcp" => format!("agents can connect to {url}/mcp"),
+            "http" => format!("programs can send commands to {url}/v1/command"),
+            _ => format!("dashboard on {url}"),
+        };
+        server::say('I', "CONTROL", &said);
+        if what != "dashboard" && !at.ip().is_loopback() && srv.tls.as_ref().is_none_or(|t| t.mode() != 3) {
+            let who = if what == "mcp" { "agents" } else { "programs" };
+            server::say('W', "ACCESS", &format!("{what}: {who} on other machines may send their keys and get data without encryption. Use --tlsMode requireTLS, or a web server in front that takes https only"));
         }
     }
     Ok(())
@@ -167,7 +203,9 @@ pub struct Request {
     host: String,
     origin: Option<String>,
     site: String,
-    kind: String,
+    pub kind: String,
+    /// The kinds of answer that the sender takes.
+    pub accept: String,
     cookie: String,
     tag: String,
     len: usize,
@@ -175,6 +213,14 @@ pub struct Request {
     passed: bool,
     /// The sender wants no other answer on this connection, or doesn't say that it can take one.
     last: bool,
+    /// The same, but not only because it was passed on.
+    closes: bool,
+    /// The body comes in pieces, each with its length.
+    chunked: bool,
+    /// The sender waits for a word before it sends the body.
+    waits: bool,
+    /// The addresses that it has come by, as the servers which passed it on say.
+    pub via: String,
     // what agents send
     pub auth: String,
     pub agent: String,
@@ -202,7 +248,7 @@ fn reply(f: impl FnOnce(&mut Vec<u8>)) -> Answer {
 impl Web {
     /// Counts one more request, if there is room for it.
     fn admit(&self, from: IpAddr) -> bool {
-        let most = if self.door.is_some() { MOST_AGENTS } else { MOST };
+        let most = self.kind.most().0;
         let most = if from.is_loopback() { most } else { most / 4 * 3 };
         let ok = self.busy.fetch_add(1, SeqCst) < most && !self.srv.quit.load(Acquire);
         if !ok {
@@ -263,7 +309,7 @@ impl Visit {
     }
     /// Waits for another request. False: the connection ends here.
     fn rest(&mut self) -> bool {
-        let came = self.idle && self.sock.set_read_timeout(Some(IDLE_TIME)).is_ok() && matches!(self.sock.peek(&mut [0]), Ok(1)) && self.web.admit(self.from);
+        let came = self.idle && self.sock.set_read_timeout(Some(self.web.kind.most().2)).is_ok() && matches!(self.sock.peek(&mut [0]), Ok(1)) && self.web.admit(self.from);
         if came {
             self.web.idle.fetch_sub(1, SeqCst);
             self.idle = false;
@@ -272,16 +318,21 @@ impl Visit {
     }
     fn send(&mut self, a: Answer) -> io::Result<()> {
         let web = &self.web;
-        if !self.last && matches!(a.code, "200 OK" | "202 Accepted" | "304 Not Modified") && a.body.len() <= LARGE && self.quiet() && !web.srv.quit.load(Acquire) {
-            self.idle = web.idle.fetch_add(1, SeqCst) < if web.door.is_some() { MOST_IDLE_AGENTS } else { MOST_IDLE };
+        let (_, most, time) = web.kind.most();
+        let good = matches!(web.kind, Kind::Apps(_)) || matches!(a.code, "200 OK" | "202 Accepted" | "304 Not Modified");
+        if !self.last && good && a.body.len() <= LARGE && self.quiet() && !web.srv.quit.load(Acquire) {
+            self.idle = web.idle.fetch_add(1, SeqCst) < most;
             if self.idle { &web.busy } else { &web.idle }.fetch_sub(1, SeqCst);
         }
-        let stays = if self.idle { "keep-alive\r\nKeep-Alive: timeout=4" } else { "close" };
+        let stays = if self.idle { format!("keep-alive\r\nKeep-Alive: timeout={}", time.as_secs() - 1) } else { "close".into() };
         let mut o = format!("HTTP/1.1 {}\r\nConnection: {stays}\r\n{ALWAYS}Content-Type: {}\r\nContent-Length: {}\r\n{}\r\n", a.code, a.kind, a.body.len(), a.more).into_bytes();
         o.extend_from_slice(&a.body);
         drop(a.body);
+        self.put(&o)
+    }
+    fn put(&mut self, o: &[u8]) -> io::Result<()> {
         match &mut self.line {
-            Line::Plain => self.sock.write_all(&o),
+            Line::Plain => self.sock.write_all(o),
             Line::Tls(s) => {
                 let mut at = 0;
                 while at < o.len() {
@@ -334,8 +385,12 @@ impl Visit {
             }
             return Ok(Some(a));
         }
-        if let Some(door) = &web.door {
-            return self.agent(door, &r).map(Some);
+        match &web.kind {
+            Kind::Apps(door) => return self.app(door, &r).map(Some),
+            // (only the door for programs takes these)
+            _ if r.chunked => return Ok(Some(refuse("400 Bad Request", "This is no request that this server understands."))),
+            Kind::Agents(door) => return self.agent(door, &r).map(Some),
+            Kind::Pages(_) => {}
         }
         if r.delete {
             return Ok(Some(refuse("400 Bad Request", "This is no request that this server understands.")));
@@ -375,6 +430,102 @@ impl Visit {
         }
         let more = self.input.split_off(len);
         Ok(std::mem::replace(&mut self.input, more))
+    }
+    /// The body of a request to the door for programs, whichever way it comes. None: it is too large, or there is no room for it now.
+    fn body_in(&mut self, r: &Request, room: &mut http::Room) -> io::Result<Option<Vec<u8>>> {
+        let broken = || io::Error::from(ErrorKind::InvalidData);
+        if !r.chunked && (r.len > http::MAX_BODY || !room.more(r.len)) {
+            return Ok(None);
+        }
+        if r.waits && self.input.is_empty() {
+            self.put(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        }
+        if !r.chunked {
+            return self.body(r.len).map(Some);
+        }
+        let until = Instant::now() + BODY_TIME;
+        let mut all = vec![];
+        loop {
+            let head = self.line_in(until)?;
+            // what may follow the length means nothing to us
+            let n = head.split(';').next().unwrap_or("").trim_end_matches([' ', '\t']);
+            let n = Some(n).filter(|n| (1..=8).contains(&n.len()) && n.bytes().all(|c| c.is_ascii_hexdigit())).and_then(|n| usize::from_str_radix(n, 16).ok()).ok_or_else(broken)?;
+            if n == 0 {
+                break;
+            }
+            if all.len() + n > http::MAX_BODY || !room.more(n) {
+                return Ok(None);
+            }
+            while self.input.len() < n + 2 {
+                self.more(until)?;
+            }
+            if self.input[n..n + 2] != *b"\r\n" {
+                return Err(broken());
+            }
+            all.extend_from_slice(&self.input[..n]);
+            self.input.drain(..n + 2);
+        }
+        // more headers may follow, up to an empty line
+        let mut left = MAX_HEAD;
+        loop {
+            let l = self.line_in(until)?;
+            if l.is_empty() {
+                return Ok(Some(all));
+            }
+            left = left.checked_sub(l.len() + 2).ok_or_else(broken)?;
+        }
+    }
+    /// A line of a body that comes in pieces.
+    fn line_in(&mut self, until: Instant) -> io::Result<String> {
+        loop {
+            if let Some(i) = self.input.windows(2).take(MAX_HEAD).position(|w| w == b"\r\n") {
+                let l = String::from_utf8(self.input[..i].to_vec()).map_err(|_| io::Error::from(ErrorKind::InvalidData))?;
+                self.input.drain(..i + 2);
+                return Ok(l);
+            }
+            if self.input.len() > MAX_HEAD {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            self.more(until)?;
+        }
+    }
+    /// Answers a program.
+    fn app(&mut self, door: &http::Door, r: &Request) -> io::Result<Answer> {
+        let srv = self.web.srv.clone();
+        let (addr, server) = (self.sock.peer_addr()?, self.sock.local_addr()?.ip().to_canonical());
+        let client = door.sender(&r.via, self.from);
+        let no = match &r.path[..] {
+            // whoever has a key in a web page has given it to everyone who sees the page
+            _ if r.origin.is_some() || !r.site.is_empty() => http::refuse(r, "403 Forbidden", 13, "Web pages can't use the database themselves, because everyone could read their key. Let your own server or Worker ask it."),
+            "/v1/health" if !r.post && !r.delete => http::health(&srv, r),
+            "/v1/command" if !r.post => {
+                let mut a = http::refuse(r, "405 Method Not Allowed", 59, "Send commands with POST.");
+                a.more.push_str("Allow: POST\r\n");
+                a
+            }
+            "/v1/command" => match door.enter(&srv, r, client, server) {
+                Err(a) => a,
+                Ok(_) if !http::reads(r) => http::refuse(r, "415 Unsupported Media Type", 9, "Send application/json or application/bson."),
+                Ok(a) => {
+                    let mut room = door.room();
+                    return Ok(match self.body_in(r, &mut room)? {
+                        Some(body) => {
+                            self.last = r.closes;
+                            http::answer(door, &srv, &a, r, &addr.to_string(), client, server, body, &|| !left(&self.sock))
+                        }
+                        None if r.len > http::MAX_BODY || r.chunked => http::refuse(r, "413 Content Too Large", 10334, "A request can have 24 MB. Send large amounts in several."),
+                        None => http::busy(r),
+                    });
+                }
+            },
+            _ => http::refuse(r, "404 Not Found", 59, "There is only /v1/command and /v1/health."),
+        };
+        // whoever still sends when the connection ends may never read why
+        if !r.chunked && !(r.waits && r.len > 0) && r.len <= mcp::MAX_WASTE {
+            self.body(r.len)?;
+            self.last = r.closes;
+        }
+        Ok(no)
     }
     /// Answers an agent.
     fn agent(&mut self, door: &mcp::Door, r: &Request) -> io::Result<Answer> {
@@ -421,7 +572,7 @@ fn read(head: &str) -> Option<Request> {
     if first.next().is_some() || !matches!(version, "HTTP/1.1" | "HTTP/1.0") || !path.starts_with('/') || path.bytes().any(|c| c <= b' ' || c > b'~') {
         return None;
     }
-    let mut r = Request { path: path.split('?').next()?.into(), post: method == "POST", delete: method == "DELETE", last: version == "HTTP/1.0", ..Default::default() };
+    let mut r = Request { path: path.split('?').next()?.into(), post: method == "POST", delete: method == "DELETE", last: version == "HTTP/1.0", closes: version == "HTTP/1.0", ..Default::default() };
     if !matches!(method, "GET" | "POST" | "DELETE") {
         return None;
     }
@@ -442,7 +593,11 @@ fn read(head: &str) -> Option<Request> {
                 lens += 1;
                 r.len = v.parse().ok().filter(|_| v.bytes().all(|c| c.is_ascii_digit()))?;
             }
+            // one that names a length too could be read in two ways
+            "transfer-encoding" if v.eq_ignore_ascii_case("chunked") && !r.chunked && version == "HTTP/1.1" => r.chunked = true,
             "transfer-encoding" => return None,
+            "expect" => r.waits = v.eq_ignore_ascii_case("100-continue"),
+            "accept" => r.accept = v.to_ascii_lowercase(),
             "origin" => r.origin = Some(v.into()),
             "sec-fetch-site" => r.site = v.into(),
             "content-type" => r.kind = v.into(),
@@ -453,14 +608,23 @@ fn read(head: &str) -> Option<Request> {
             "mcp-protocol-version" => r.version = Some(v.into()),
             "mcp-method" => r.method = Some(v.into()),
             "mcp-name" => r.name = Some(v.into()),
-            "connection" => r.last |= v.to_ascii_lowercase().contains("close"),
+            "connection" => {
+                r.closes |= v.to_ascii_lowercase().contains("close");
+                r.last |= r.closes;
+            }
             // (what another server sends on one connection may come from many people)
-            "forwarded" | "x-forwarded-for" | "x-real-ip" | "x-forwarded-host" | "via" => (r.passed, r.last) = (true, true),
+            "forwarded" | "x-forwarded-for" | "x-real-ip" | "x-forwarded-host" | "via" => {
+                (r.passed, r.last) = (true, true);
+                if name.eq_ignore_ascii_case("x-forwarded-for") {
+                    // several of these are one list
+                    r.via = if r.via.is_empty() { v.into() } else { format!("{},{v}", r.via) };
+                }
+            }
             _ => {}
         }
     }
     let named = hosts == 1 && r.host.bytes().all(|c| c.is_ascii_alphanumeric() || b".-_:[]".contains(&c));
-    (named && lens <= 1).then_some(r)
+    (named && lens <= 1 && !(r.chunked && lens > 0)).then_some(r)
 }
 /// Does this name, with or without a port, mean the machine itself?
 fn here(host: &str) -> bool {
@@ -570,6 +734,8 @@ impl Ask<'_> {
         let srv = &self.web.srv;
         // someone at the machine itself may make the first user
         let first = || srv.auth && self.local && !srv.settled.load(Relaxed) && crate::params::on("enableLocalhostAuthBypass");
+        let doors = if let Kind::Pages(d) = &self.web.kind { Some(d) } else { None };
+        let apps_at = doors.and_then(|d| d.apps.as_ref());
         match &r.path[..] {
             "/api/state" => {
                 return reply(|o| {
@@ -583,9 +749,13 @@ impl Ask<'_> {
                         o.str("version", env!("CARGO_PKG_VERSION"));
                         o.i32("port", srv.port as i32);
                         o.bool("tls", srv.tls.is_some());
-                        if let Some(at) = self.web.agents_at {
+                        if let Some(at) = doors.and_then(|d| d.agents) {
                             o.str("agentsAt", &at.ip().to_string());
                             o.i32("agentsPort", at.port() as i32);
+                        }
+                        if let Some((at, _)) = apps_at {
+                            o.str("httpAt", &at.ip().to_string());
+                            o.i32("httpPort", at.port() as i32);
                         }
                         if let Some(r) = &srv.repl {
                             o.str("set", &r.name);
@@ -638,11 +808,13 @@ impl Ask<'_> {
             "/api/past" => own("serverStatus", recent::past),
             // what others ran shows the values they looked for, as the list of running operations does
             "/api/slow" => own("inprog", recent::slow),
-            "/api/agents" => {
+            "/api/agents" | "/api/keys" => {
                 let by = self.user.as_ref().map_or("", |u| &u.0.0);
+                let keys = r.path == "/api/keys";
                 reply(|o| {
                     let at = o.len();
-                    match agents::manage(srv, &mut self.session(), by, body, o) {
+                    let r = if keys { apps::manage(srv, &mut self.session(), apps_at.map(|a| &*a.1), by, body, o) } else { agents::manage(srv, &mut self.session(), by, body, o) };
+                    match r {
                         Ok(()) => o.f64("ok", 1.0),
                         Err(e) => {
                             o.truncate(at);
@@ -716,8 +888,9 @@ pub fn session(srv: &Server, name: &str, addr: &str, client: IpAddr, server: IpA
 pub fn run(srv: &Server, sess: &mut Session, stats: &status::Stats, body: &[u8]) -> Option<Vec<u8>> {
     run_while(srv, sess, stats, body, &|| true)
 }
-/// The same, but a command that waits is given up, with None, once `wanted` says no.
-fn run_while(srv: &Server, sess: &mut Session, stats: &status::Stats, body: &[u8], wanted: &dyn Fn() -> bool) -> Option<Vec<u8>> {
+/// The same, but a command that waits is given up, with None, once `wanted` says no. A write that waits for other members is done
+/// by then, and its reply says that they haven't confirmed it.
+pub fn run_while(srv: &Server, sess: &mut Session, stats: &status::Stats, body: &[u8], wanted: &dyn Fn() -> bool) -> Option<Vec<u8>> {
     const HEAD: usize = 21;
     let mut m = vec![0; HEAD];
     m[..4].copy_from_slice(&((HEAD + body.len()) as u32).to_le_bytes());
@@ -758,7 +931,7 @@ fn run_while(srv: &Server, sess: &mut Session, stats: &status::Stats, body: &[u8
             let done = loop {
                 match r.settled(srv, &w) {
                     Some(r) => break r,
-                    None if w.until.is_some_and(|t| t <= Instant::now()) || srv.quit.load(Acquire) => break err(64, "waiting for replication timed out"),
+                    None if w.until.is_some_and(|t| t <= Instant::now()) || srv.quit.load(Acquire) || !wanted() => break err(64, "waiting for replication timed out"),
                     None => std::thread::sleep(Duration::from_millis(5)),
                 }
             };
@@ -813,13 +986,15 @@ mod tests {
         let head = |more: &str| read(&format!("POST /api/state?x HTTP/1.1\r\nHost: a:1\r\n{more}"));
         let r = head("Content-LENGTH: 12\r\nOrigin: http://a:1").unwrap();
         assert!(r.post && r.path == "/api/state" && r.host == "a:1" && r.len == 12 && !r.passed);
-        for bad in ["Host: b", "Content-Length: +1", "Content-Length: 1\r\nContent-Length: 1", "Transfer-Encoding: chunked", "No colon", "Space : x", " folded: x", "X: a\nb", "X: a\0"] {
+        for bad in ["Host: b", "Content-Length: +1", "Content-Length: 1\r\nContent-Length: 1", "Transfer-Encoding: gzip", "Transfer-Encoding: chunked\r\nContent-Length: 1", "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked", "Transfer-Encoding: gzip, chunked", "No colon", "Space : x", " folded: x", "X: a\nb", "X: a\0"] {
             assert!(head(bad).is_none(), "{bad:?}");
         }
         for bad in ["1, 1", "", "1\r", "\x0b1", "\u{a0}1"] {
             assert!(head(&format!("Content-Length: {bad}")).is_none(), "{bad:?}");
         }
-        assert!(head("X-Forwarded-For: 1.2.3.4").is_some_and(|r| r.passed && r.last));
+        assert!(head("X-Forwarded-For: 1.2.3.4").is_some_and(|r| r.passed && r.last && !r.closes));
+        assert!(head("X-Forwarded-For: 1.1.1.1\r\nX-Forwarded-For: 2.2.2.2").is_some_and(|r| r.via == "1.1.1.1,2.2.2.2"));
+        assert!(head("Transfer-Encoding: chunked").is_some_and(|r| r.chunked) && read("POST / HTTP/1.0\r\nHost: a\r\nTransfer-Encoding: chunked").is_none());
         assert!(!r.last && head("Connection: x, Close").unwrap().last && read("GET / HTTP/1.0\r\nHost: a").unwrap().last);
         for bad in ["GET / HTTP/1.1", "GET http://a/ HTTP/1.1\r\nHost: a", "PUT / HTTP/1.1\r\nHost: a", "GET /  HTTP/1.1\r\nHost: a", "GET / HTTP/2\r\nHost: a", "GET / HTTP/1.1\r\nHost: a/b"] {
             assert!(read(bad).is_none(), "{bad:?}");

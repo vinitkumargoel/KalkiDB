@@ -1,0 +1,46 @@
+# KalkiDB over HTTP
+
+MongoDB's queries from Cloudflare Workers, and everywhere else that has `fetch`. The methods are those of MongoDB's driver, and types for TypeScript are included.
+
+```js
+import { connect } from "@kalkidb/http";
+
+const db = connect("https://db.example.com", env.KALKIDB_KEY).db("shop");
+await db.collection("orders").insertOne({ item: "tea", amount: 2 });
+const orders = await db.collection("orders").find({ amount: { $gt: 1 } }).limit(20).toArray();
+```
+
+[How to open the server, get a key and set up a domain](../../docs/http.md)
+
+`connect` opens nothing, so call it in each request. There is nothing to close.
+
+| Option | |
+| --- | --- |
+| `headers` | sent with each request, such as those of Cloudflare Access |
+| `retries` | how often a command is sent once more, 2 unless you say otherwise |
+| `timeoutMS` | how long one request may take, 125,000 unless you say otherwise |
+| `fetch` | used in the place of the global one |
+| `insecure` | lets the key go over `http://` to another machine, where others could read it |
+
+## When something goes wrong
+
+- **`MongoServerError`** comes from the database, with MongoDB's `code`: 11000 for a value that is there already, 13 for something the key may not do.
+- **`NetworkError`** means that no answer came. Reads are tried again before that. Writes are too, if they change one document each and the server is a replica set, which knows them again and does
+  them once. Otherwise `e.uncertain` is true: the write may have been done, so look before you repeat it.
+
+## What is different from the driver
+
+- There are no change streams.
+- Each command is a request of its own, and each part of a long result too.
+- Transactions need a replica set, and each step of one is a request: keep them short.
+
+## Build it
+
+`driver.js` and `index.d.ts` are made from the package for Node.js: `npm run build`. The tests need a server program, `cargo build --release`, or its path in `KALKIDB_BINARY`:
+
+```bash
+npm install
+npm test
+```
+
+It is tested in Node.js and in Cloudflare's runtime (`workerd`). Deno and Bun have what it needs, but we haven't tested them.

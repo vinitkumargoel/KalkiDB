@@ -67,7 +67,14 @@ pub fn read_document(text: &[u8]) -> Res<Vec<u8>> {
 }
 /// A document as relaxed extended JSON.
 pub fn write_document(d: &[u8], o: &mut Vec<u8>) -> Res<()> {
-    fn text(e: &El, o: &mut Vec<u8>) -> Res<()> {
+    write_text(d, false, o)
+}
+/// The same, but whole numbers that JavaScript would round, as the ids of cursors, are written as {"$numberLong": ".."}.
+pub fn write_exact(d: &[u8], o: &mut Vec<u8>) -> Res<()> {
+    write_text(d, true, o)
+}
+fn write_text(d: &[u8], exact: bool, o: &mut Vec<u8>) -> Res<()> {
+    fn text(e: &El, exact: bool, o: &mut Vec<u8>) -> Res<()> {
         let (a, z) = match e.t {
             DOC => (b'{', b'}'),
             ARRAY => (b'[', b']'),
@@ -77,6 +84,10 @@ pub fn write_document(d: &[u8], o: &mut Vec<u8>) -> Res<()> {
             }
             NULL => {
                 o.extend_from_slice(b"null");
+                return Ok(());
+            }
+            I64 if exact && e.as_i64().is_some_and(|n| n.unsigned_abs() >= 1 << 53) => {
+                o.extend_from_slice(format!("{{\"$numberLong\":\"{}\"}}", e.whole()).as_bytes());
                 return Ok(());
             }
             _ => return crate::convert::put_text(e, o),
@@ -90,7 +101,7 @@ pub fn write_document(d: &[u8], o: &mut Vec<u8>) -> Res<()> {
                 crate::json_text::quote(x.key, o);
                 o.push(b':');
             }
-            text(&x, o)?;
+            text(&x, exact, o)?;
         }
         o.push(z);
         Ok(())
@@ -98,7 +109,7 @@ pub fn write_document(d: &[u8], o: &mut Vec<u8>) -> Res<()> {
     work::begin(false, None, vec![]);
     let mut v = Vec::with_capacity(d.len() + d.len() / 2);
     put(&El { t: DOC, key: b"", v: d }, true, &mut v)?;
-    text(&El { t: DOC, key: b"", v: &v[2..] }, o)
+    text(&El { t: DOC, key: b"", v: &v[2..] }, exact, o)
 }
 fn within(o: &[u8]) -> Res<()> {
     work::spend(1)?;

@@ -1,0 +1,28 @@
+# KalkiDB behind a Cloudflare Tunnel. It adds to compose.yaml, which has to be beside it: docs/http.md explains it.
+# docker compose -f compose.yaml -f compose.cloudflare.yaml up -d --wait
+services:
+  kalkidb:
+    image: kalkidb:local # 0.1.1 has no --http yet: build this one with docker build -t kalkidb:local .
+    # the tunnel's network is believed when it says where a request comes from
+    command: ["--dashboard", "0.0.0.0:28017", "--http", "0.0.0.0:30017", "--httpProxy", "172.30.17.0/24"]
+    networks: [default, tunnel]
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.2
+    restart: unless-stopped
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN_FILE: /run/secrets/cloudflare-token
+    secrets: [cloudflare-token]
+    depends_on: [kalkidb]
+    networks: [tunnel]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+networks:
+  tunnel:
+    ipam:
+      config:
+        - subnet: 172.30.17.0/24
+secrets:
+  cloudflare-token:
+    file: ./cloudflare-token

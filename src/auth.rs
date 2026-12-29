@@ -395,7 +395,7 @@ impl Scram {
 
 // ---- where users may come from ----
 
-fn range(s: &str) -> Res<(IpAddr, u32)> {
+pub fn range(s: &str) -> Res<(IpAddr, u32)> {
     let (ip, len) = s.split_once('/').map_or((s, None), |(a, b)| (a, Some(b)));
     let Ok(ip) = ip.parse::<IpAddr>() else { return bad("Invalid IP address in CIDR string") };
     let most = if ip.is_ipv4() { 32 } else { 128 };
@@ -404,7 +404,7 @@ fn range(s: &str) -> Res<(IpAddr, u32)> {
         None => bad("Invalid length in CIDR string"),
     }
 }
-fn within(ip: IpAddr, s: &str) -> bool {
+pub fn within(ip: IpAddr, s: &str) -> bool {
     let bits = |ip| match ip {
         IpAddr::V4(a) => (u32::from(a) as u128) << 96,
         IpAddr::V6(a) => u128::from(a),

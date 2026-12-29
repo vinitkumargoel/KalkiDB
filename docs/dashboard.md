@@ -11,6 +11,7 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 | Connections | which programs are connected, and what runs now, with a way to stop it |
 | Users | users, roles and passwords |
 | Agents | AI agents: what each may see and change, its key, its limits, what waits for your approval, and [what it did and changed](mcp.md) |
+| API keys | programs that [use the database over HTTP](http.md): what each may do, its limits, and when it was last used |
 | Replication | the members of a replica set and how far behind they are |
 | Server | settings, disk, certificate, the log, and the commands for a backup |
 
