@@ -105,7 +105,7 @@ fn names(dir: &Path, notes: &mut Vec<String>, lost: &mut Vec<String>) -> io::Res
     Ok((s, false))
 }
 /// The collections as they are to be, by their old ids.
-fn collections(s: &Stored, seen: &HashMap<u32, Ids>, lost: &mut Vec<String>) -> BTreeMap<u32, (Coll, Vec<Def>)> {
+fn collections(s: &Stored, seen: &HashMap<u32, Ids>, lost: &mut Vec<String>) -> Colls {
     let mut all = BTreeMap::new();
     let mut taken = HashSet::new();
     let mut next = seen.keys().filter(|&id| id & LOCAL == 0).fold(s.next.max(1), |n, id| n.max(id + 1));
@@ -164,10 +164,12 @@ fn resolved(p: &Path) -> std::io::Result<PathBuf> {
     }
     Ok(o)
 }
-/// Saves what can be read in `from` to the new directory `to`.
-pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> {
-    let (from, to) = (Path::new(from), Path::new(to));
-    let no = |m: String| Err(fault(INTERNAL_ERROR, m));
+/// The error for a repair that can't go on.
+fn no<T>(m: String) -> Res<T> {
+    Err(fault(INTERNAL_ERROR, m))
+}
+/// Checks that `from` is a database nobody uses, and `to` a new directory. Returns the lock on the first, if it has one.
+fn check(from: &Path, to: &Path) -> Res<Option<std::fs::File>> {
     if !from.is_dir() {
         return no(format!("{}: there is no such directory", from.display()));
     }
@@ -175,7 +177,7 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
         return no(format!("{}: the new directory must not be inside the damaged one", to.display()));
     }
     // Nobody may write to it meanwhile. A copy, or a disk that is read-only, may have no such file.
-    let _lock = match std::fs::File::open(from.join("lock")) {
+    let lock = match std::fs::File::open(from.join("lock")) {
         Ok(f) if f.try_lock().is_err() => return no(format!("{}: another server or application is using this directory; stop it first", from.display())),
         f => f.ok(),
     };
@@ -188,22 +190,26 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
     if std::fs::read_dir(to)?.next().is_some() {
         return no(format!("{}: the new directory must be empty", to.display()));
     }
-    write_whole(&to.join(STAGE), &[b"This repair has not finished\n"])?;
-    let own = lock_dir(to.to_str().unwrap_or_default())?;
-    let (mut lost, mut notes) = (vec![], vec![]);
-    let (mut stored, named) = names(from, &mut notes, &mut lost)?;
-    if from.join("replset").exists() {
-        notes.push("this was a member of a replica set. The copy is a server on its own: give it a name with --replSet and start a new set, or, if another member has the data, start this one with an empty directory instead and let it copy from there".into());
-    }
-
-    // The newest intact version of everything.
-    tell("reading the data files");
+    Ok(lock)
+}
+/// What was read from the damaged files.
+struct Old {
+    data: Salvage,
+    stored: Stored,
+    /// The newest intact version of every document, by collection.
+    seen: HashMap<u32, Ids>,
+    /// Small changes to documents since those, by collection and record.
+    patches: HashMap<(u32, u32), u64>,
+    holes: Vec<Hole>,
+}
+/// Reads the log. `stored`: the catalog, which the log may have changes to.
+fn read_all(from: &Path, mut stored: Stored, notes: &mut Vec<String>) -> Res<Old> {
     let base = stored.ts;
     let mut seen: HashMap<u32, Ids> = HashMap::new();
     let mut holes: Vec<Hole> = vec![];
     let mut undone = 0;
     let mut patches: HashMap<(u32, u32), u64> = HashMap::new();
-    let old = Salvage::read(from.to_str().unwrap_or_default(), |_, f| match f {
+    let data = Salvage::read(from.to_str().unwrap_or_default(), |_, f| match f {
         Found::Good(off, r) => {
             let at = match r.kind {
                 PATCH => {
@@ -230,52 +236,57 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
         Found::Undone => undone += 1,
         Found::Bad(b) => holes.push(Hole::new(&b)),
     })?;
-    lost.extend(old.said.iter().cloned());
     if undone > 0 {
         notes.push(format!("a transaction at the end of the log was cut short, so none of its {undone} changes count"));
     }
-
-    let mut colls = collections(&stored, &seen, &mut lost);
+    Ok(Old { data, stored, seen, patches, holes })
+}
+/// Leaves only the newer of two documents with the same _id, and says where the others are. An old version that came back, because
+/// what replaced it or its removal is lost, may be in the way of a newer one.
+fn drop_doubles(d: &mut Data, old: &Salvage) -> Vec<u64> {
     let mut doubles = vec![];
-    for (id, (c, defs)) in &mut colls {
-        let mut d = c.write();
-        d.0.ids = seen.remove(id).unwrap_or_default();
-        let rule = d.rule;
-        d.0.ids.settle(c.capped.is_some());
-        let table = collation::under(rule, || d.ids.table(&old.log));
-        d.0.ids.join(table);
-        if !d.loose {
-            // an old version that came back, because what replaced it or its removal is lost, may be in the way of a newer one
-            for rid in d.ids.all() {
-                while let Some(off) = d.ids.off(rid) {
-                    let id = get(old.log.rec(off).data, b"_id").unwrap_or(El::MISSING);
-                    let Some(other) = d.find_id(&old.log, &id).filter(|&o| o != rid) else { break };
-                    let gone = if old.age(off) < old.age(d.ids.off(other).unwrap()) { rid } else { other };
-                    let hash = d.by_rule(|| id.hash());
-                    doubles.push(d.ids.off(gone).unwrap());
-                    d.0.ids.remove(gone, hash, 0);
-                }
-            }
+    for rid in d.ids.all() {
+        while let Some(off) = d.ids.off(rid) {
+            let id = get(old.log.rec(off).data, b"_id").unwrap_or(El::MISSING);
+            let Some(other) = d.find_id(&old.log, &id).filter(|&o| o != rid) else { break };
+            let gone = if old.age(off) < old.age(d.ids.off(other).unwrap()) { rid } else { other };
+            let hash = d.by_rule(|| id.hash());
+            doubles.push(d.ids.off(gone).unwrap());
+            d.0.ids.remove(gone, hash, 0);
         }
-        if !defs.is_empty() {
-            tell(&format!("{}: checking its indexes", c.ns));
-        }
-        let mut keep = vec![];
-        for def in std::mem::take(defs) {
-            let doc = def.to_doc();
-            let name = def.name.clone();
-            match d.build(&old.log, def, &c.ns, &mut || Ok(())) {
-                Ok(_) => keep.push(doc),
-                Err(e) => lost.push(format!("{}: the index {name} does not fit what was saved, and was left out: {}", c.ns, e.msg)),
-            }
-        }
-        *c.defs.lock().unwrap() = keep;
     }
-
-    // Only now is it known what became of each damaged record.
+    doubles
+}
+/// Gives a collection its documents, and leaves out the indexes that do not fit them. Returns the documents that were in the way of
+/// newer ones.
+fn fill(c: &Coll, defs: &mut Vec<Def>, ids: Ids, old: &Salvage, lost: &mut Vec<String>) -> Vec<u64> {
+    let mut d = c.write();
+    d.0.ids = ids;
+    let rule = d.rule;
+    d.0.ids.settle(c.capped.is_some());
+    let table = collation::under(rule, || d.ids.table(&old.log));
+    d.0.ids.join(table);
+    let doubles = if d.loose { vec![] } else { drop_doubles(&mut d, old) };
+    let mut keep = vec![];
+    for def in std::mem::take(defs) {
+        let doc = def.to_doc();
+        let name = def.name.clone();
+        match d.build(&old.log, def, &c.ns, &mut || Ok(())) {
+            Ok(_) => keep.push(doc),
+            Err(e) => lost.push(format!("{}: the index {name} does not fit what was saved, and was left out: {}", c.ns, e.msg)),
+        }
+    }
+    *c.defs.lock().unwrap() = keep;
+    doubles
+}
+type Colls = BTreeMap<u32, (Coll, Vec<Def>)>;
+/// Says what became of each damaged record, which is known once all collections have their documents. `named`: the catalog's file is
+/// sound.
+fn judge(old: &Old, colls: &Colls, doubles: Vec<u64>, named: bool, notes: &mut Vec<String>, lost: &mut Vec<String>) {
+    let data = &old.data;
     let mut replaced = 0;
     let mut unknown = false;
-    for h in &holes {
+    for h in &old.holes {
         let at = format!("{:05}.seg, byte {}", h.off / crate::storage::log::SEG, h.off % crate::storage::log::SEG);
         if h.late {
             notes.push(format!("{at}: the last {} bytes are a write that was cut short when the server stopped", h.size));
@@ -302,14 +313,14 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
         }
         let c = &colls[coll].0;
         let what = id.as_ref().map_or(format!("{}, record {rid}", c.ns), |id| format!("{}, _id {}", c.ns, text(id)));
-        match fate(&c.read(), &old, h, *kind, *rid, id.as_ref().and_then(|d| get(d, b"_id"))) {
+        match fate(&c.read(), data, h, *kind, *rid, id.as_ref().and_then(|d| get(d, b"_id"))) {
             Fate::Fine => replaced += 1,
             Fate::Older(off) if *kind == DEL => {
-                let was = id_of(old.log.rec(off).data).unwrap_or_default();
+                let was = id_of(data.log.rec(off).data).unwrap_or_default();
                 lost.push(format!("{at}: {}, _id {}: it was deleted, but that record is damaged, so the document is back", c.ns, text(&was)));
             }
             Fate::Older(off) => {
-                let was = id_of(old.log.rec(off).data).unwrap_or_default();
+                let was = id_of(data.log.rec(off).data).unwrap_or_default();
                 lost.push(format!("{at}: {what}: the newest version is damaged. An older one was saved, with _id {}", text(&was)));
             }
             Fate::Gone => lost.push(format!("{at}: {what}: the document is damaged and was not saved, unless it had been deleted since")),
@@ -317,7 +328,7 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
     }
     unknown |= !doubles.is_empty(); // where there is one, others may have come back unnoticed
     for off in doubles {
-        let r = old.log.rec(off);
+        let r = data.log.rec(off);
         lost.push(format!(
             "{:05}.seg, byte {}: {}, _id {}: a second document with this _id was left out; the newer one was saved",
             off / crate::storage::log::SEG,
@@ -329,19 +340,20 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
     if replaced > 0 {
         notes.push(format!("{replaced} damaged records did no harm: a newer change of the same document was read, or it was deleted"));
     }
-    if unknown || !old.said.is_empty() {
+    if unknown || !data.said.is_empty() {
         lost.push("Where it is not known what was lost, documents may be missing, an older version of a document may have taken the place of the newest, and deleted documents may be back".into());
     }
-
-    // The copy.
-    tell("writing the new data files");
+}
+/// Writes the documents to the new directory, and returns how many there are.
+fn write_docs(to: &Path, old: &Old, colls: &Colls, lost: &mut Vec<String>) -> Res<usize> {
+    let data = &old.data;
     let log = Log::open(to.to_str().unwrap_or_default(), None, &mut [], |_, _, _| {}, |_| {})?;
     let mut docs = 0;
     let (mut pushed, mut synced) = (0, 0);
     let ready: HashMap<u32, (u32, Reading<Data>)> = colls.iter().map(|(id, (c, _))| (*id, (c.id, c.read()))).collect();
-    old.again(|off, r| {
+    data.again(|off, r| {
         let Some((id, _)) = ready.get(&r.coll).filter(|(_, d)| r.kind == PUT && d.ids.off(r.rid) == Some(off)) else { return Ok(()) };
-        let whole = patches.get(&(r.coll, r.rid)).map(|&p| old.log.patched(off, p));
+        let whole = old.patches.get(&(r.coll, r.rid)).map(|&p| data.log.patched(off, p));
         if let Some(None) = whole {
             lost.push(format!("{:05}.seg, byte {}: the last small changes to a document could not be read. It was saved without them", off / crate::storage::log::SEG, off % crate::storage::log::SEG));
         }
@@ -364,17 +376,45 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
     drop(ready);
     log.close();
     drop(log);
+    Ok(docs)
+}
+/// Saves what can be read in `from` to the new directory `to`.
+pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> {
+    let (from, to) = (Path::new(from), Path::new(to));
+    let _lock = check(from, to)?;
+    write_whole(&to.join(STAGE), &[b"This repair has not finished\n"])?;
+    let own = lock_dir(to.to_str().unwrap_or_default())?;
+    let (mut lost, mut notes) = (vec![], vec![]);
+    let (stored, named) = names(from, &mut notes, &mut lost)?;
+    if from.join("replset").exists() {
+        notes.push("this was a member of a replica set. The copy is a server on its own: give it a name with --replSet and start a new set, or, if another member has the data, start this one with an empty directory instead and let it copy from there".into());
+    }
 
+    tell("reading the data files");
+    let mut old = read_all(from, stored, &mut notes)?;
+    lost.extend(old.data.said.iter().cloned());
+    let mut colls = collections(&old.stored, &old.seen, &mut lost);
+    let mut doubles = vec![];
+    for (id, (c, defs)) in &mut colls {
+        if !defs.is_empty() {
+            tell(&format!("{}: checking its indexes", c.ns));
+        }
+        doubles.extend(fill(c, defs, old.seen.remove(id).unwrap_or_default(), &old.data, &mut lost));
+    }
+    judge(&old, &colls, doubles, named, &mut notes, &mut lost);
+
+    tell("writing the new data files");
+    let docs = write_docs(to, &old, &colls, &mut lost)?;
     let report =
         [("Lost, or to be checked:", &lost), ("Good to know:", &notes)].iter().filter(|x| !x.1.is_empty()).map(|(h, v)| format!("{h}\n{}\n", v.iter().map(|l| format!("- {l}\n")).collect::<String>())).collect::<String>();
     let head = format!("Repair of {}: {docs} documents in {} collections saved\n\n", from.display(), colls.len());
     write_whole(&to.join(REPORT), &[head.as_bytes(), if report.is_empty() { b"Nothing was damaged\n" } else { report.as_bytes() }])?;
 
     let o = doc(|o| {
-        o.i64("next", colls.values().map(|(c, _)| c.id as i64 + 1).fold(stored.next.max(1) as i64, i64::max));
+        o.i64("next", colls.values().map(|(c, _)| c.id as i64 + 1).fold(old.stored.next.max(1) as i64, i64::max));
         put_list(o, "colls", colls.values().map(|(c, _)| c.entry()));
-        put_list(o, "users", stored.users.iter().cloned());
-        put_list(o, "roles", stored.roles.iter().cloned());
+        put_list(o, "users", old.stored.users.iter().cloned());
+        put_list(o, "roles", old.stored.roles.iter().cloned());
     });
     write_doc(&to.join("catalog"), &o)?;
     std::fs::remove_file(to.join(STAGE))?;
