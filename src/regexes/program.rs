@@ -4,7 +4,7 @@ use crate::types::unicode::{self as uni, Points};
 
 /// Instructions of the machine. A u32 names an instruction, a set or a register.
 #[derive(Debug, Clone)]
-pub(super) enum I {
+pub(super) enum Inst {
     Byte(u8),
     Two(u8, u8),
     Lit(Box<[u8]>),

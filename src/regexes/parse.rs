@@ -1,5 +1,5 @@
 //! The parser: from the text of a pattern to its tree.
-use crate::regexes::tree::{At, How, N, Nl, Verb};
+use crate::regexes::tree::{At, How, Nl, Node, Verb};
 use crate::types::unicode::{self as uni, Points};
 
 pub(super) type R<T> = Result<T, String>;
@@ -35,7 +35,7 @@ pub(super) struct Opts {
     pub(super) dup_names: bool,
     pub(super) ungreedy: bool,
 }
-pub(super) struct P {
+pub(super) struct Parser {
     pub(super) s: Vec<char>,
     pub(super) i: usize,
     pub(super) o: Opts,
@@ -52,10 +52,30 @@ pub(super) struct P {
 pub(super) enum Esc {
     Char(char),
     Set(Points),
-    N(N),
+    Node(Node),
 }
 
-impl P {
+impl Parser {
+    pub(super) fn new(pat: &str, opts: &str) -> Parser {
+        let has = |c| opts.contains(c);
+        let o = Opts { i: has('i'), m: has('m'), s: has('s'), x: has('x'), ..Opts::default() };
+        Parser { s: pat.chars().collect(), i: 0, o, groups: 0, names: vec![], sets: vec![], depth: 0, ucp: false, nl: Nl::Lf, accepts: false, late: None }
+    }
+    /// The tree of the whole pattern, with groups as numbers.
+    pub(super) fn whole(&mut self) -> R<Node> {
+        let mut n = self.alt()?;
+        if self.i < self.s.len() {
+            return e("unmatched closing parenthesis");
+        }
+        if n.compiled().saturating_add(7) > 1 << 16 {
+            return e("regular expression is too large");
+        }
+        // a group that is not there counts for more than what was put off before
+        let late = self.late.take();
+        self.refs(&mut n, false);
+        self.late = self.late.or(late);
+        Ok(n)
+    }
     pub(super) fn peek(&self) -> Option<char> {
         self.s.get(self.i).copied()
     }
@@ -160,25 +180,25 @@ impl P {
         }
         if name.is_empty() { e(EXPECT_NAME) } else { Ok(name) }
     }
-    pub(super) fn set(&mut self, s: Points) -> N {
-        N::Set(self.sets.iter().position(|x| *x == s).unwrap_or_else(|| {
+    pub(super) fn set(&mut self, s: Points) -> Node {
+        Node::Set(self.sets.iter().position(|x| *x == s).unwrap_or_else(|| {
             self.sets.push(s);
             self.sets.len() - 1
         }) as u32)
     }
-    pub(super) fn alt(&mut self) -> R<N> {
+    pub(super) fn alt(&mut self) -> R<Node> {
         let mut alts = vec![self.seq()?];
         while self.eat('|') {
             alts.push(self.seq()?);
         }
-        Ok(if alts.len() == 1 { alts.pop().unwrap() } else { N::Alt(alts) })
+        Ok(if alts.len() == 1 { alts.pop().unwrap() } else { Node::Alt(alts) })
     }
     /// What is between here and the closing parenthesis.
     pub(super) fn deeper(&mut self) -> R<()> {
         self.depth += 1;
         if self.depth > 250 { e("parentheses are too deeply nested") } else { Ok(()) }
     }
-    pub(super) fn inside(&mut self) -> R<N> {
+    pub(super) fn inside(&mut self) -> R<Node> {
         self.deeper()?;
         let o = self.o;
         let n = self.alt()?;
@@ -224,7 +244,7 @@ impl P {
             }
         }
     }
-    pub(super) fn seq(&mut self) -> R<N> {
+    pub(super) fn seq(&mut self) -> R<Node> {
         let mut v = vec![];
         loop {
             self.skip()?;
@@ -234,7 +254,7 @@ impl P {
             }
             if self.take("\\Q") {
                 while self.peek().is_some() && !self.looking("\\E") {
-                    v.push(N::Char(self.s[self.i], self.o.i));
+                    v.push(Node::Char(self.s[self.i], self.o.i));
                     self.i += 1;
                 }
                 if let Some(n) = v.pop() {
@@ -246,9 +266,9 @@ impl P {
             let Some(a) = self.atom()? else { continue };
             v.push(self.quant(a)?);
         }
-        Ok(N::Seq(v))
+        Ok(Node::Seq(v))
     }
-    fn quant(&mut self, a: N) -> R<N> {
+    fn quant(&mut self, a: Node) -> R<Node> {
         self.skip()?;
         let (min, max) = match self.peek() {
             Some('*') => (0, u32::MAX),
@@ -260,7 +280,7 @@ impl P {
             },
             _ => return Ok(a),
         };
-        if matches!(a, N::Is(_)) || matches!(a, N::Verb(v) if v != Verb::Accept) {
+        if matches!(a, Node::Is(_)) || matches!(a, Node::Verb(v) if v != Verb::Accept) {
             return e(NO_QUANT);
         }
         self.i += 1;
@@ -272,8 +292,8 @@ impl P {
             How::Greedy
         };
         // a look says the same each time
-        let max = if matches!(a, N::Look(..)) { max.min(1) } else { max };
-        Ok(N::Rep { n: Box::new(a), min: min.min(max), max, how })
+        let max = if matches!(a, Node::Look(..)) { max.min(1) } else { max };
+        Ok(Node::Rep { n: Box::new(a), min: min.min(max), max, how })
     }
     /// {n}, {n,} or {n,m}. Leaves the position on the closing brace.
     pub(super) fn braces(&mut self) -> R<Option<(u32, u32)>> {
@@ -296,13 +316,13 @@ impl P {
         let max = if a == b { min } else { num()?.unwrap_or(u32::MAX) };
         if max < min { e("numbers out of order in {} quantifier") } else { Ok(Some((min, max))) }
     }
-    fn atom(&mut self) -> R<Option<N>> {
+    fn atom(&mut self) -> R<Option<Node>> {
         let c = self.peek().unwrap();
         self.i += 1;
         Ok(Some(match c {
-            '.' => N::Any(self.o.s),
-            '^' => N::Is(if self.o.m { At::LineStart } else { At::Start }),
-            '$' => N::Is(if self.o.m { At::LineEnd } else { At::End(true) }),
+            '.' => Node::Any(self.o.s),
+            '^' => Node::Is(if self.o.m { At::LineStart } else { At::Start }),
+            '$' => Node::Is(if self.o.m { At::LineEnd } else { At::End(true) }),
             '*' | '+' | '?' => return e(NO_QUANT),
             '{' => {
                 self.i -= 1;
@@ -310,16 +330,16 @@ impl P {
                     return e(NO_QUANT);
                 }
                 self.i += 1;
-                N::Char(c, false)
+                Node::Char(c, false)
             }
             '[' => return self.class().map(Some),
             '(' => return self.group(),
             '\\' => match self.escape(false)? {
-                Esc::Char(c) => N::Char(c, self.o.i),
+                Esc::Char(c) => Node::Char(c, self.o.i),
                 Esc::Set(s) => self.set(s),
-                Esc::N(n) => n,
+                Esc::Node(n) => n,
             },
-            c => N::Char(c, self.o.i),
+            c => Node::Char(c, self.o.i),
         }))
     }
 }

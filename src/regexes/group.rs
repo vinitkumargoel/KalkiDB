@@ -1,9 +1,9 @@
 //! Reads what stands in parentheses: groups, looks, conditions, options and verbs.
-use crate::regexes::parse::{BAD_COND, LONG_NUMBER, NO_CLOSE, NO_GROUP, Opts, P, R, e};
-use crate::regexes::tree::{If, Look, N, Ref, Verb};
+use crate::regexes::parse::{BAD_COND, LONG_NUMBER, NO_CLOSE, NO_GROUP, Opts, Parser, R, e};
+use crate::regexes::tree::{If, Look, Node, Ref, Verb};
 
-impl P {
-    fn capture(&mut self, name: Option<String>) -> R<N> {
+impl Parser {
+    fn capture(&mut self, name: Option<String>) -> R<Node> {
         if self.groups >= 65535 {
             return e("too many capturing groups (maximum 65535)");
         }
@@ -19,13 +19,13 @@ impl P {
                 _ => self.names.push((name, c)),
             }
         }
-        Ok(N::Group(Box::new(self.inside()?), Some(c)))
+        Ok(Node::Group(Box::new(self.inside()?), Some(c)))
     }
-    fn look(&mut self, l: Look) -> R<N> {
+    fn look(&mut self, l: Look) -> R<Node> {
         let n = self.inside()?;
-        Ok(N::Look(l, Box::new(n)))
+        Ok(Node::Look(l, Box::new(n)))
     }
-    pub(super) fn group(&mut self) -> R<Option<N>> {
+    pub(super) fn group(&mut self) -> R<Option<Node>> {
         const LETTERS: &str = "abcdefghijklmnopqrstuvwxyz_";
         if self.peek() == Some('*') && self.at(1).is_some_and(|c| LETTERS.contains(c)) {
             self.i += 1;
@@ -36,34 +36,15 @@ impl P {
             return self.verb().map(Some);
         }
         if !self.eat('?') {
-            return Ok(Some(if self.o.no_groups { N::Group(Box::new(self.inside()?), None) } else { self.capture(None)? }));
+            return Ok(Some(if self.o.no_groups { Node::Group(Box::new(self.inside()?), None) } else { self.capture(None)? }));
         }
         let look = |ahead, neg, atomic| Look { ahead, neg, atomic };
         let Some(c) = self.peek() else { return e(NO_CLOSE) };
         self.i += 1;
         Ok(Some(match c {
-            ':' => N::Group(Box::new(self.inside()?), None),
-            '|' => {
-                // each alternative counts its groups from the same number
-                self.deeper()?;
-                let (o, from) = (self.o, self.groups);
-                let (mut most, mut alts) = (from, vec![]);
-                loop {
-                    self.groups = from;
-                    alts.push(self.seq()?);
-                    most = most.max(self.groups);
-                    if !self.eat('|') {
-                        break;
-                    }
-                }
-                (self.o, self.groups) = (o, most);
-                self.depth -= 1;
-                if !self.eat(')') {
-                    return e(NO_CLOSE);
-                }
-                N::Group(Box::new(if alts.len() == 1 { alts.pop().unwrap() } else { N::Alt(alts) }), None)
-            }
-            '>' => N::Atomic(Box::new(self.inside()?)),
+            ':' => Node::Group(Box::new(self.inside()?), None),
+            '|' => self.same_numbers()?,
+            '>' => Node::Atomic(Box::new(self.inside()?)),
             '=' => self.look(look(true, false, true))?,
             '!' => self.look(look(true, true, true))?,
             '*' => self.look(look(true, false, false))?,
@@ -83,20 +64,20 @@ impl P {
                 }
                 Some('=') => {
                     self.i += 1;
-                    N::Back(Ref::Name(self.name(')')?), self.o.i)
+                    Node::Back(Ref::Name(self.name(')')?), self.o.i)
                 }
                 Some('>') => {
                     self.i += 1;
-                    N::Call(Ref::Name(self.name(')')?))
+                    Node::Call(Ref::Name(self.name(')')?))
                 }
                 _ => return e("unrecognized character after (?P"),
             },
-            '&' => N::Call(Ref::Name(self.name(')')?)),
+            '&' => Node::Call(Ref::Name(self.name(')')?)),
             'R' => {
                 if !self.eat(')') {
                     return e("(?R (recursive pattern call) must be followed by a closing parenthesis");
                 }
-                N::Call(Ref::Num(0))
+                Node::Call(Ref::Num(0))
             }
             'C' => return self.callout().map(|()| None),
             '(' => self.condition()?,
@@ -106,7 +87,7 @@ impl P {
                 if !self.eat(')') {
                     return e(NO_CLOSE);
                 }
-                N::Call(Ref::Num(n))
+                Node::Call(Ref::Num(n))
             }
             _ => {
                 self.i -= 1;
@@ -114,7 +95,27 @@ impl P {
             }
         }))
     }
-    fn options(&mut self) -> R<Option<N>> {
+    /// (?|: each alternative counts its groups from the same number.
+    fn same_numbers(&mut self) -> R<Node> {
+        self.deeper()?;
+        let (o, from) = (self.o, self.groups);
+        let (mut most, mut alts) = (from, vec![]);
+        loop {
+            self.groups = from;
+            alts.push(self.seq()?);
+            most = most.max(self.groups);
+            if !self.eat('|') {
+                break;
+            }
+        }
+        (self.o, self.groups) = (o, most);
+        self.depth -= 1;
+        if !self.eat(')') {
+            return e(NO_CLOSE);
+        }
+        Ok(Node::Group(Box::new(if alts.len() == 1 { alts.pop().unwrap() } else { Node::Alt(alts) }), None))
+    }
+    fn options(&mut self) -> R<Option<Node>> {
         let saved = self.o;
         let mut o = self.o;
         let hat = self.eat('^');
@@ -150,7 +151,7 @@ impl P {
         self.o = o;
         let n = self.inside()?;
         self.o = saved;
-        Ok(Some(N::Group(Box::new(n), None)))
+        Ok(Some(Node::Group(Box::new(n), None)))
     }
     fn callout(&mut self) -> R<()> {
         const CLOSE: &str = "closing parenthesis for (?C expected";
@@ -175,7 +176,7 @@ impl P {
         if self.eat(')') { Ok(()) } else { e(CLOSE) }
     }
     /// (*positive_lookahead:...) and other names for what symbols say too.
-    fn alpha(&mut self) -> R<N> {
+    fn alpha(&mut self) -> R<Node> {
         let was = self.i;
         while self.peek().is_some_and(|c| c.is_ascii_lowercase() || c == '_') {
             self.i += 1;
@@ -187,7 +188,7 @@ impl P {
         }
         let look = |ahead, neg, atomic| Look { ahead, neg, atomic };
         match &name[..] {
-            "atomic" => Ok(N::Atomic(Box::new(self.inside()?))),
+            "atomic" => Ok(Node::Atomic(Box::new(self.inside()?))),
             "pla" | "positive_lookahead" => self.look(look(true, false, true)),
             "nla" | "negative_lookahead" => self.look(look(true, true, true)),
             "plb" | "positive_lookbehind" => self.look(look(false, false, true)),
@@ -203,7 +204,7 @@ impl P {
         let all: String = self.s.iter().collect();
         all.contains(&format!("(*MARK:{name})")) || all.contains(&format!("(*:{name})"))
     }
-    fn verb(&mut self) -> R<N> {
+    fn verb(&mut self) -> R<Node> {
         let was = self.i;
         while self.peek().is_some_and(|c| c.is_ascii_uppercase()) {
             self.i += 1;
@@ -220,9 +221,9 @@ impl P {
         if !self.eat(')') {
             return e("(*VERB) not recognized or malformed");
         }
-        Ok(N::Verb(match (&name[..], arg) {
+        Ok(Node::Verb(match (&name[..], arg) {
             ("" | "MARK", None) => return e("(*MARK) must have an argument"),
-            ("" | "MARK", _) => return Ok(N::Seq(vec![])),
+            ("" | "MARK", _) => return Ok(Node::Seq(vec![])),
             ("ACCEPT", _) => {
                 self.accepts = true;
                 Verb::Accept
@@ -233,12 +234,12 @@ impl P {
             ("THEN", _) => Verb::Then,
             ("SKIP", None) => Verb::Skip,
             // a name that no mark has is passed over
-            ("SKIP", Some(n)) if !self.marked(&n) => return Ok(N::Seq(vec![])),
+            ("SKIP", Some(n)) if !self.marked(&n) => return Ok(Node::Seq(vec![])),
             ("SKIP", _) => return e("(*SKIP) with a name is not supported"),
             _ => return e("(*VERB) not recognized or malformed"),
         }))
     }
-    fn condition(&mut self) -> R<N> {
+    fn condition(&mut self) -> R<Node> {
         const CLOSE: &str = "missing closing parenthesis for condition";
         let Some(c) = self.peek() else { return e(NO_CLOSE) };
         let mut define = false;
@@ -256,8 +257,8 @@ impl P {
                 return e(BAD_COND);
             }
             match self.group()? {
-                Some(N::Look(l, n)) if l.atomic => If::Look(l, n),
-                Some(N::Look(..)) => return e("atomic assertion expected after (?( or (?(?C)"),
+                Some(Node::Look(l, n)) if l.atomic => If::Look(l, n),
+                Some(Node::Look(..)) => return e("atomic assertion expected after (?( or (?(?C)"),
                 _ => return e(BAD_COND),
             }
         } else if let Some(n) = self.group_number()? {
@@ -315,7 +316,7 @@ impl P {
             }
         };
         let (yes, no) = match self.inside()? {
-            N::Alt(mut v) => {
+            Node::Alt(mut v) => {
                 if define {
                     self.late.get_or_insert("DEFINE subpattern contains more than one branch");
                 }
@@ -326,8 +327,8 @@ impl P {
                 let no = v.pop().unwrap();
                 (v.pop().unwrap(), no)
             }
-            n => (n, N::Seq(vec![])),
+            n => (n, Node::Seq(vec![])),
         };
-        Ok(N::If(test, Box::new(yes), Box::new(no)))
+        Ok(Node::If(test, Box::new(yes), Box::new(no)))
     }
 }

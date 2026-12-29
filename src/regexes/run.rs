@@ -1,7 +1,7 @@
 //! The machine: it runs the instructions over a text, with a stack of its own.
 use crate::base::work;
 use crate::regexes::parse::VERTICAL;
-use crate::regexes::program::{I, One};
+use crate::regexes::program::{Inst, One};
 use crate::regexes::tree::{At, How, Nl, Verb};
 use crate::regexes::{Regex, Tries};
 use crate::types::bson::memchr;
@@ -10,7 +10,7 @@ use crate::types::unicode as uni;
 
 /// What the stack holds: ways to go on after a failure, and old values to put back on the way there.
 #[derive(Debug, Clone, Copy)]
-pub(super) enum B {
+pub(super) enum Saved {
     Go(u32, u32),
     /// A greedy run that can give characters back: instruction, shortest end, end.
     Run(u32, u32, u32),
@@ -32,12 +32,12 @@ pub(super) struct Call {
     up: u32,
     regs: Box<[u32]>,
 }
-pub(super) struct M<'a> {
+pub(super) struct Machine<'a> {
     re: &'a Regex,
     s: &'a [u8],
     from: usize,
     regs: Vec<u32>,
-    stack: Vec<B>,
+    stack: Vec<Saved>,
     calls: Vec<Call>,
     call: u32,
     /// Size of what calls keep.
@@ -80,7 +80,7 @@ pub(super) fn char_before(s: &[u8], i: usize) -> Option<char> {
     if i == 0 { None } else { char_at(s, before(s, i)).map(|c| c.0) }
 }
 
-impl M<'_> {
+impl Machine<'_> {
     fn tell(&mut self) -> bool {
         let n = self.steps - self.told;
         self.told = self.steps;
@@ -225,12 +225,12 @@ impl M<'_> {
     #[inline]
     fn set(&mut self, r: u32, v: u32) {
         let old = std::mem::replace(&mut self.regs[r as usize], v);
-        self.stack.push(B::Reg(r, old));
+        self.stack.push(Saved::Reg(r, old));
     }
-    fn undo(&mut self, b: B) {
+    fn undo(&mut self, b: Saved) {
         match b {
-            B::Reg(r, v) => self.regs[r as usize] = v,
-            B::Call(c, n) => {
+            Saved::Reg(r, v) => self.regs[r as usize] = v,
+            Saved::Call(c, n) => {
                 self.call = c;
                 for c in self.calls.drain(n as usize..) {
                     self.kept -= c.regs.len();
@@ -244,7 +244,7 @@ impl M<'_> {
         self.steps += (self.stack.len() - h) / 8;
         let mut w = h;
         for r in h..self.stack.len() {
-            if matches!(self.stack[r], B::Reg(..) | B::Call(..)) {
+            if matches!(self.stack[r], Saved::Reg(..) | Saved::Call(..)) {
                 self.stack[w] = self.stack[r];
                 w += 1;
             }
@@ -268,10 +268,10 @@ impl M<'_> {
     fn back(&mut self) -> Option<(u32, usize)> {
         loop {
             match self.stack.pop()? {
-                B::Go(pc, i) => return Some((pc, i as usize)),
-                B::Run(pc, min, end) => {
+                Saved::Go(pc, i) => return Some((pc, i as usize)),
+                Saved::Run(pc, min, end) => {
                     let mut end = end as usize;
-                    let next = if let I::Star { next, .. } = &self.re.prog[pc as usize] { *next } else { None };
+                    let next = if let Inst::Star { next, .. } = &self.re.prog[pc as usize] { *next } else { None };
                     let was = end;
                     let found = loop {
                         if end <= min as usize {
@@ -287,12 +287,12 @@ impl M<'_> {
                         continue;
                     }
                     if end > min as usize {
-                        self.stack.push(B::Run(pc, min, end as u32));
+                        self.stack.push(Saved::Run(pc, min, end as u32));
                     }
                     return Some((pc + 1, end));
                 }
-                B::More(pc, end, n) => {
-                    let I::Star { one, max, next, .. } = self.re.prog[pc as usize] else { continue };
+                Saved::More(pc, end, n) => {
+                    let Inst::Star { one, max, next, .. } = self.re.prog[pc as usize] else { continue };
                     let (mut end, mut n) = (end as usize, n);
                     let was = end;
                     let found = loop {
@@ -307,14 +307,14 @@ impl M<'_> {
                     if !found {
                         continue;
                     }
-                    self.stack.push(B::More(pc, end as u32, n));
+                    self.stack.push(Saved::More(pc, end as u32, n));
                     return Some((pc + 1, end));
                 }
-                B::Verb(v, i) => {
+                Saved::Verb(v, i) => {
                     // give up all that was tried before the verb
                     loop {
                         match self.stack.pop() {
-                            Some(B::Fence) => break,
+                            Some(Saved::Fence) => break,
                             Some(b) => self.undo(b),
                             None => {
                                 self.then = match v {
@@ -327,16 +327,16 @@ impl M<'_> {
                         }
                     }
                 }
-                B::Then(alts) => {
+                Saved::Then(alts) => {
                     // on to the next alternative around the verb
                     while let Some(b) = self.stack.pop() {
                         match b {
-                            B::Go(pc, _) if alts != NONE && self.alt_of(pc) == alts => {
+                            Saved::Go(pc, _) if alts != NONE && self.alt_of(pc) == alts => {
                                 self.stack.push(b);
                                 break;
                             }
-                            B::Alts(a) if a == alts => break,
-                            B::Fence => break,
+                            Saved::Alts(a) if a == alts => break,
+                            Saved::Fence => break,
                             b => self.undo(b),
                         }
                     }
@@ -350,6 +350,9 @@ impl M<'_> {
         self.re.alts.iter().find(|a| a.0 == pc).map_or(NONE, |a| a.1)
     }
     /// Runs from the start of the program at i. The end of a match, or None.
+    ///
+    /// Every character of a text comes through here, so the instructions stay together in one loop. What two or more of them
+    /// share, or what takes long anyway, has a function.
     pub(super) fn run(&mut self, i: usize) -> Option<usize> {
         let (mut pc, mut i) = (0u32, i);
         let s = self.s;
@@ -369,95 +372,51 @@ impl M<'_> {
             let mut ok = true;
             pc += 1;
             match &re.prog[pc as usize - 1] {
-                I::Byte(b) => {
+                Inst::Byte(b) => {
                     ok = s.get(i) == Some(b);
                     i += 1;
                 }
-                I::Two(a, b) => {
+                Inst::Two(a, b) => {
                     ok = s.get(i).is_some_and(|c| c == a || c == b);
                     i += 1;
                 }
-                I::Lit(t) => {
+                Inst::Lit(t) => {
                     ok = s.get(i..i + t.len()).is_some_and(|x| *x == **t);
                     i += t.len();
                 }
-                I::One(o) => match self.one(*o, i) {
+                Inst::One(o) => match self.one(*o, i) {
                     Some(j) => i = j,
                     None => ok = false,
                 },
-                I::Star { one, min, max, how, next } => {
+                Inst::Star { .. } => {
                     let from = i;
-                    let (min, max) = (*min, *max);
-                    let mut n = 0;
-                    if *how == How::Lazy {
-                        while n < min && ok {
-                            match self.one(*one, i) {
-                                Some(j) => i = j,
-                                None => ok = false,
-                            }
-                            n += 1;
-                        }
-                        if ok {
-                            self.stack.push(B::More(pc - 1, i as u32, n));
-                            ok = next.is_none_or(|b| s.get(i) == Some(&b));
-                        }
-                    } else {
-                        let mut least = i;
-                        if max == u32::MAX && min <= 1 {
-                            if min == 1 {
-                                match self.one(*one, i) {
-                                    Some(j) => (i, least) = (j, j),
-                                    None => ok = false,
-                                }
-                            }
-                            if ok {
-                                i = self.all(*one, i);
-                            }
-                        } else {
-                            while n < max {
-                                match self.one(*one, i) {
-                                    Some(j) => i = j,
-                                    None => break,
-                                }
-                                n += 1;
-                                if n == min {
-                                    least = i;
-                                }
-                            }
-                            ok = n >= min;
-                        }
-                        if ok && *how == How::Greedy && i > least {
-                            self.stack.push(B::Run(pc - 1, least as u32, i as u32));
-                        }
-                        // no use to go on when the next character is another one
-                        ok &= next.is_none_or(|b| s.get(i) == Some(&b));
-                    }
+                    (i, ok) = self.star(pc - 1, i);
                     self.steps += (i - from) / 16;
                 }
-                I::Is(a) => ok = self.is(*a, i),
-                I::Newline => match self.any_newline(i) {
+                Inst::Is(a) => ok = self.is(*a, i),
+                Inst::Newline => match self.any_newline(i) {
                     Some(j) => i = j,
                     None => ok = false,
                 },
-                I::Cluster => match self.cluster(i) {
+                Inst::Cluster => match self.cluster(i) {
                     Some(j) => i = j,
                     None => ok = false,
                 },
-                I::Jump(to) => pc = *to,
-                I::Split(a, b) => {
-                    self.stack.push(B::Go(*b, i as u32));
+                Inst::Jump(to) => pc = *to,
+                Inst::Split(a, b) => {
+                    self.stack.push(Saved::Go(*b, i as u32));
                     pc = *a;
                 }
-                I::Or(b) => self.stack.push(B::Go(*b, i as u32)),
-                I::Alts(a) => self.stack.push(B::Alts(*a)),
-                I::Set(r, v) => self.set(*r, *v),
-                I::Here(r) => self.set(*r, i as u32),
-                I::Close(c, r) => {
+                Inst::Or(b) => self.stack.push(Saved::Go(*b, i as u32)),
+                Inst::Alts(a) => self.stack.push(Saved::Alts(*a)),
+                Inst::Set(r, v) => self.set(*r, *v),
+                Inst::Here(r) => self.set(*r, i as u32),
+                Inst::Close(c, r) => {
                     let at = self.regs[*r as usize];
                     self.set(c * 2, at);
                     self.set(c * 2 + 1, i as u32);
                 }
-                I::Loop { r, min, max, how, out } => {
+                Inst::Loop { r, min, max, how, out } => {
                     let n = self.regs[*r as usize];
                     if n >= *max {
                         pc = *out;
@@ -466,38 +425,38 @@ impl M<'_> {
                     if n >= *min {
                         if *how == How::Lazy {
                             // the round starts in Again's place once this is tried
-                            self.stack.push(B::Go(pc - 1 + LAZY, i as u32));
+                            self.stack.push(Saved::Go(pc - 1 + LAZY, i as u32));
                             pc = *out;
                             continue;
                         }
-                        self.stack.push(B::Go(*out, i as u32));
+                        self.stack.push(Saved::Go(*out, i as u32));
                     }
                     self.set(*r, n.saturating_add(1));
                     self.set(*r + 1, i as u32);
                 }
-                I::Again { r, min, top } => {
+                Inst::Again { r, min, top } => {
                     if self.regs[*r as usize + 1] != i as u32 || self.regs[*r as usize] < *min {
                         pc = *top;
                     }
                 }
-                I::Look { r, other, neg } => {
+                Inst::Look { r, other, neg } => {
                     self.set(*r + 1, i as u32);
                     let h = self.stack.len() as u32 + 1;
                     self.set(*r, h);
                     if let Some(to) = other {
-                        self.stack.push(B::Go(*to, i as u32));
+                        self.stack.push(Saved::Go(*to, i as u32));
                     }
                     if *neg {
-                        self.stack.push(B::Fence);
+                        self.stack.push(Saved::Fence);
                     }
                 }
-                I::LookEnd(r, atomic) => {
+                Inst::LookEnd(r, atomic) => {
                     if *atomic {
                         self.cut(self.regs[*r as usize] as usize);
                     }
                     i = self.regs[*r as usize + 1] as usize;
                 }
-                I::NegEnd(r, to) => {
+                Inst::NegEnd(r, to) => {
                     let at = self.regs[*r as usize + 1];
                     self.unwind(self.regs[*r as usize] as usize);
                     match to {
@@ -505,12 +464,12 @@ impl M<'_> {
                         None => ok = false,
                     }
                 }
-                I::Atomic(r) => {
+                Inst::Atomic(r) => {
                     let h = self.stack.len() as u32 + 1;
                     self.set(*r, h);
                 }
-                I::AtomicEnd(r) => self.cut(self.regs[*r as usize] as usize),
-                I::Behind(n) => {
+                Inst::AtomicEnd(r) => self.cut(self.regs[*r as usize] as usize),
+                Inst::Behind(n) => {
                     for _ in 0..*n {
                         if i == 0 {
                             ok = false;
@@ -520,7 +479,7 @@ impl M<'_> {
                     }
                     self.steps += *n as usize / 16;
                 }
-                I::Back(v, icase) => match v.iter().find(|&&g| self.regs[g * 2 + 1] != NONE) {
+                Inst::Back(v, icase) => match v.iter().find(|&&g| self.regs[g * 2 + 1] != NONE) {
                     Some(g) => {
                         let (a, b) = (self.regs[g * 2] as usize, self.regs[g * 2 + 1] as usize);
                         self.steps += (b - a) / 16;
@@ -531,47 +490,34 @@ impl M<'_> {
                     }
                     None => ok = false,
                 },
-                I::IfSet(v, no) => {
+                Inst::IfSet(v, no) => {
                     if !v.iter().any(|g| self.regs[g * 2 + 1] != NONE) {
                         pc = *no;
                     }
                 }
-                I::IfCall(v, no) => {
+                Inst::IfCall(v, no) => {
                     let now = self.calls.get(self.call as usize).map(|c| c.group as usize);
                     if !now.is_some_and(|g| v.as_ref().is_none_or(|v| v.contains(&g))) {
                         pc = *no;
                     }
                 }
-                I::Call(group, to) => {
-                    let mut c = self.call;
-                    while let Some(x) = self.calls.get(c as usize) {
-                        if x.group == *group {
-                            if x.pos == i as u32 {
-                                self.stop(); // it would go on for ever
-                                return None;
-                            }
-                            break;
-                        }
-                        c = x.up;
+                Inst::Call(group, to) => {
+                    if !self.enter(*group, pc, i) {
+                        self.stop(); // it would go on for ever
+                        return None;
                     }
-                    self.stack.push(B::Call(self.call, self.calls.len() as u32));
-                    self.calls.push(Call { group: *group, back: pc, pos: i as u32, up: self.call, regs: self.regs[..].into() });
-                    self.kept += self.regs.len();
-                    self.steps += self.regs.len() / 8;
-                    self.call = self.calls.len() as u32 - 1;
-                    self.stack.push(B::Fence);
                     pc = *to;
                 }
-                I::Return(g) => {
+                Inst::Return(g) => {
                     if self.calls.get(self.call as usize).is_some_and(|c| c.group == *g) {
                         pc = self.leave();
                     }
                 }
-                I::Verb(Verb::Keep) => self.set(0, i as u32),
-                I::Verb(Verb::Fail) => ok = false,
-                I::Verb(v) => self.stack.push(B::Verb(*v, i as u32)),
-                I::Then(to) => self.stack.push(if *to == NONE { B::Verb(Verb::Prune, 0) } else { B::Then(*to) }),
-                I::Accept | I::Done => {
+                Inst::Verb(Verb::Keep) => self.set(0, i as u32),
+                Inst::Verb(Verb::Fail) => ok = false,
+                Inst::Verb(v) => self.stack.push(Saved::Verb(*v, i as u32)),
+                Inst::Then(to) => self.stack.push(if *to == NONE { Saved::Verb(Verb::Prune, 0) } else { Saved::Then(*to) }),
+                Inst::Accept | Inst::Done => {
                     if self.call != NONE {
                         pc = self.leave();
                     } else if !re.not_empty || i as u32 != self.regs[0] {
@@ -589,7 +535,7 @@ impl M<'_> {
                     }
                     // a lazy loop starts one more round
                     pc -= LAZY;
-                    if let I::Loop { r, .. } = &re.prog[pc as usize] {
+                    if let Inst::Loop { r, .. } = &re.prog[pc as usize] {
                         self.set(*r, self.regs[*r as usize].saturating_add(1));
                         self.set(*r + 1, i as u32);
                         pc += 1;
@@ -598,6 +544,70 @@ impl M<'_> {
                 }
             }
         }
+    }
+    /// Runs a repeated character at i. Gives where it stopped, and whether there were enough and what follows can be there.
+    /// The ways to repeat are apart because one loop for all of them took 3 to 7 % longer.
+    #[inline]
+    fn star(&mut self, at: u32, from: usize) -> (usize, bool) {
+        let Inst::Star { one, min, max, how, next } = &self.re.prog[at as usize] else { unreachable!() };
+        let (one, min, max, mut i) = (*one, *min, *max, from);
+        let mut n = 0;
+        if *how == How::Lazy {
+            while n < min {
+                let Some(j) = self.one(one, i) else { return (i, false) };
+                i = j;
+                n += 1;
+            }
+            self.stack.push(Saved::More(at, i as u32, n));
+        } else {
+            // where the shortest run ends that is enough
+            let mut least = i;
+            if max == u32::MAX && min <= 1 {
+                if min == 1 {
+                    let Some(j) = self.one(one, i) else { return (i, false) };
+                    (i, least) = (j, j);
+                }
+                i = self.all(one, i);
+            } else {
+                while n < max
+                    && let Some(j) = self.one(one, i)
+                {
+                    i = j;
+                    n += 1;
+                    if n == min {
+                        least = i;
+                    }
+                }
+                if n < min {
+                    return (i, false);
+                }
+            }
+            if *how == How::Greedy && i > least {
+                self.stack.push(Saved::Run(at, least as u32, i as u32));
+            }
+        }
+        // no use to go on when the next character is another one
+        (i, next.is_none_or(|b| self.s.get(i) == Some(&b)))
+    }
+    /// Starts a call of a group, which comes back to `back`. False when the group calls itself at the same place.
+    fn enter(&mut self, group: u32, back: u32, i: usize) -> bool {
+        let mut c = self.call;
+        while let Some(x) = self.calls.get(c as usize) {
+            if x.group == group {
+                if x.pos == i as u32 {
+                    return false;
+                }
+                break;
+            }
+            c = x.up;
+        }
+        self.stack.push(Saved::Call(self.call, self.calls.len() as u32));
+        self.calls.push(Call { group, back, pos: i as u32, up: self.call, regs: self.regs[..].into() });
+        self.kept += self.regs.len();
+        self.steps += self.regs.len() / 8;
+        self.call = self.calls.len() as u32 - 1;
+        self.stack.push(Saved::Fence);
+        true
     }
     /// Ends a call: groups have again what they had before it.
     fn leave(&mut self) -> u32 {
@@ -609,7 +619,7 @@ impl M<'_> {
             }
         }
         self.steps += self.regs.len() / 8;
-        self.stack.push(B::Call(self.call, self.calls.len() as u32));
+        self.stack.push(Saved::Call(self.call, self.calls.len() as u32));
         self.call = self.calls[c].up;
         self.calls[c].back
     }
@@ -652,7 +662,7 @@ pub(super) const LAZY: u32 = 1 << 30;
 impl Regex {
     /// The end of the first match; its groups go to `o`.
     pub(super) fn run(&self, b: &[u8], from: usize, mut o: Option<&mut Vec<Option<(usize, usize)>>>) -> Option<usize> {
-        type Kept = (Vec<B>, Vec<u32>);
+        type Kept = (Vec<Saved>, Vec<u32>);
         thread_local!(static KEPT: std::cell::Cell<Kept> = const { std::cell::Cell::new((vec![], vec![])) });
         if self.need.is_some_and(|n| b.get(from..).is_none_or(|t| memchr(n, t).is_none())) {
             work::more(1 + b.len() / 32);
@@ -662,7 +672,7 @@ impl Regex {
         stack.clear();
         regs.clear();
         regs.resize(self.regs, NONE);
-        let mut m = M { re: self, s: b, from, regs, stack, calls: vec![], call: NONE, kept: 0, steps: 0, told: 0, then: None };
+        let mut m = Machine { re: self, s: b, from, regs, stack, calls: vec![], call: NONE, kept: 0, steps: 0, told: 0, then: None };
         let mut i = from;
         let mut found = None;
         while i + self.least <= b.len() {
