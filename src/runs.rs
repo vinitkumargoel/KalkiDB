@@ -165,7 +165,8 @@ impl Runs {
             w.write_all(&(doc.len() as u32).to_le_bytes())?;
             w.write_all(&n.to_le_bytes())?;
             w.write_all(key)?;
-            w.write_all(doc)?;
+            // in pieces that go through the buffer: a document in a compressed data file can't be given to the kernel, see log/packed.rs
+            doc.chunks(4096).try_for_each(|p| w.write_all(p))?;
             end += (HEAD + key.len() + doc.len()) as u64;
         }
         w.flush()?;

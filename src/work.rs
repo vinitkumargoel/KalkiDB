@@ -556,13 +556,14 @@ fn own() -> u64 {
         Some(v.next()?.saturating_sub(v.next()?))
     });
     // SAFETY: a plain query.
-    pages.unwrap_or(0) * unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
+    pages.unwrap_or(0) * unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 } + crate::log::held()
 }
 /// Is there room for n bytes that are needed at once, going by what the process really has?
 pub fn fits(n: usize) -> Res<()> {
     let full = || own() + n as u64 > machine() / 16 * 15;
     if full() {
         crate::net::trim();
+        crate::log::let_go();
         if full() {
             return err(MEMORY, FULL);
         }
@@ -601,6 +602,7 @@ fn measure() {
     let scarce = || own() + least > machine();
     if scarce() {
         crate::net::trim();
+        crate::log::let_go();
     }
     SCARCE.store(scarce(), Relaxed);
 }

@@ -28,6 +28,11 @@ pub struct Own {
     again: AtomicBool,
 }
 impl Own {
+    /// The log can't be read at this offset, and the thread that found out can't leave what it is doing.
+    pub fn unread(&self, off: u64) {
+        _ = self.unread.compare_exchange(0, off + 1, SeqCst, Relaxed);
+        self.failed.store(true, SeqCst);
+    }
     pub fn failed(&self) -> bool {
         cfg!(feature = "embed") && self.failed.load(SeqCst)
     }

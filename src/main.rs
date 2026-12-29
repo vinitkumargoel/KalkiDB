@@ -149,6 +149,7 @@ mod sets;
 mod shape;
 mod shard;
 mod show;
+mod shred;
 mod slide;
 mod slots;
 mod sorting;
@@ -194,7 +195,7 @@ const USAGE: &str = "kalkidb: a small, fast database that speaks MongoDB's proto
                      quarters of the machine's or container's memory, less if that is small)
   --columnMemory <n>  megabytes for columns: copies of the fields that queries over whole collections ask for, which make these many
                      times as fast (docs/columns.md). 0 for none (default: an eighth of the memory)
-  --compress         have full data files compressed in the background; --dbpath has to be on a btrfs file system (docs/compression.md)
+  --compress         have full data files compressed in the background (docs/compression.md)
   --auth             require users to sign in
   --dashboard <address:port>  where the web dashboard is (default: 127.0.0.1, 1000 above --port: http://localhost:28017), or off;
                      opening it to other machines needs --auth
@@ -480,9 +481,6 @@ fn main() {
     let db = store::Db::open(&dir, repl.is_some(), cut).unwrap_or_else(|e| bad(e));
     if cut.is_some() {
         repl.as_ref().unwrap().was_cut().unwrap_or_else(|e| bad(e));
-    }
-    if shrink && !log::on_btrfs(std::path::Path::new(&dir)) {
-        fail(format!("--compress needs --dbpath on a btrfs file system, and {dir} is not on one. docs/compression.md says how to make one"));
     }
     db.oplog.store(oplog << 20, Release);
     repl.iter().for_each(|r| r.limit(&db));

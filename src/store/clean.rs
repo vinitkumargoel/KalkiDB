@@ -137,6 +137,9 @@ impl Db {
     /// `stuck`: segments that cannot be emptied for now.
     pub(super) fn victim(&self, stuck: &[usize]) -> Option<usize> {
         let active = self.log.active_slot();
+        // The log may begin another segment while this looks around. That one is as good as empty then, and would seem the best to delete,
+        // with what is just being written to it.
+        let begun = self.log.segs[active].seq.load(Acquire);
         // the newest segments are the oplog
         let kept = if self.log.replicated() {
             let oplog = self.log.segs[active].seq.load(Relaxed).saturating_sub(self.oplog.load(Relaxed) / crate::log::SEG);
@@ -168,7 +171,7 @@ impl Db {
             }
         }
         for (i, s) in self.log.segs.iter().enumerate() {
-            if i == active || s.seq.load(Acquire) == 0 || s.seq.load(Relaxed) > kept || held.contains(&i) {
+            if s.seq.load(Acquire) == 0 || s.seq.load(Relaxed) >= begun || s.seq.load(Relaxed) > kept || held.contains(&i) {
                 continue;
             }
             match self.healed(i) {

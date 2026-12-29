@@ -8,7 +8,7 @@
 use crate::bson::*;
 use crate::err::*;
 use crate::exec::Run;
-use crate::log::Log;
+use crate::log::{Asked, Log};
 use crate::query::{Cmp, M, P, Path};
 use crate::store::{Coll, Data};
 use crate::work;
@@ -167,8 +167,28 @@ struct Dict {
     vals: Vec<(u8, Box<[u8]>)>,
     find: HashMap<u64, u16, std::hash::BuildHasherDefault<crate::agg::Hash64>>,
     bytes: usize,
+    /// Short values met lately and their numbers, which spares most rows a search in `find`.
+    lately: Vec<(u128, u16)>,
     /// Worked out when it is asked for, and brought up to date after new values.
     order: Mutex<Arc<Order>>,
+}
+/// How many values of a dictionary have a place among those met lately.
+const LATELY: usize = 256;
+/// A value of up to 15 bytes with its type as one number, another one for each. Not for types whose bytes don't tell how many there are.
+#[inline]
+fn short(e: &El) -> Option<u128> {
+    let v = e.v;
+    let x = match v.len() {
+        8 => rd64(v) as u128,
+        4 => rd32(v) as u128,
+        0 => 0,
+        // two parts that overlap
+        9..=15 => rd64(v) as u128 | (rd64(&v[v.len() - 8..]) as u128) << (8 * (v.len() - 8)),
+        5..=7 => rd32(v) as u128 | (rd32(&v[v.len() - 4..]) as u128) << (8 * (v.len() - 4)),
+        1 => v[0] as u128,
+        _ => return None,
+    };
+    (e.t != REGEX).then_some(x | (e.t as u128) << 120)
 }
 /// The places of a column's different values in the order of a sort.
 #[derive(Default)]
@@ -182,6 +202,9 @@ pub struct Order {
     /// Some come before null, or are arrays, which sort by their items.
     odd: bool,
 }
+fn mixed(x: u128) -> usize {
+    ((x as u64 ^ ((x >> 64) as u64).rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as usize
+}
 impl Dict {
     fn new() -> Dict {
         static IDS: AtomicU64 = AtomicU64::new(1);
@@ -193,6 +216,22 @@ impl Dict {
     }
     /// The number of a value, and whether it is a new one. None: there are too many different ones.
     fn code(&mut self, e: &El) -> Option<(u16, bool)> {
+        let Some(x) = short(e) else { return self.search(e) };
+        let at = mixed(x) % LATELY;
+        if let Some((y, c)) = self.lately.get(at)
+            && *y == x
+            && *c >= FIRST as u16
+        {
+            return Some((*c, false));
+        }
+        let r = self.search(e);
+        if let Some((c, _)) = r {
+            self.lately.resize(LATELY, (0, ABSENT));
+            self.lately[at] = (x, c);
+        }
+        r
+    }
+    fn search(&mut self, e: &El) -> Option<(u16, bool)> {
         if e.v.len() > LONG {
             return Some((ODD, false));
         }
@@ -421,8 +460,12 @@ impl Column {
     }
     /// Notes what a row has; None: there is no document. True: the numbers of values have changed.
     fn put(&mut self, i: usize, doc: Option<&[u8]>) -> bool {
-        self.odd -= (i < self.rows && self.is_odd(i)) as usize;
         let got = doc.map(|d| fetch(d, &self.path.segs));
+        self.take(i, got)
+    }
+    /// The same with what the document has at the path.
+    fn take(&mut self, i: usize, got: Option<Got>) -> bool {
+        self.odd -= (i < self.rows && self.is_odd(i)) as usize;
         let mut anew = false;
         loop {
             match (&mut self.body, &got) {
@@ -505,7 +548,7 @@ impl Column {
     }
     fn size(&self) -> usize {
         match &self.body {
-            Body::Dict(d) => d.codes.capacity() * 2 + d.bytes + d.find.capacity() * 16 + d.vals.len() * 6,
+            Body::Dict(d) => d.lately.capacity() * 32 + d.codes.capacity() * 2 + d.bytes + d.find.capacity() * 16 + d.vals.len() * 6,
             Body::Num(n) => n.vals.capacity() * 8 + n.tags.as_ref().map_or(0, |t| t.capacity()) + n.zones.capacity() * 16,
             Body::Hash(h) => h.capacity() * 4,
         }
@@ -534,6 +577,8 @@ pub struct Store {
     live: Vec<u64>,
     rows: usize,
     heat: HashMap<String, Heat>,
+    /// Fields with too many different values for a column to give them back, and until when this is taken for granted.
+    dull: HashMap<String, u64>,
     /// How many documents were read because the columns were too far behind.
     spent: usize,
     /// What is counted in USED.
@@ -630,13 +675,30 @@ impl Store {
             let next = self.cols.iter().filter(|c| wanted(c)).map(|c| c.rows).filter(|r| *r > from).min().unwrap_or(n);
             let k = (next.min(n) - from).min(WORD).min(most);
             ids.offs(from, false, &mut offs[..k]);
-            self.cols.iter_mut().filter(|c| wanted(c) && c.rows == from).for_each(|c| c.room(from + k));
+            // fields of the document itself are found together, and the others one by one
+            let (mut flat, mut deep): (Vec<&mut Column>, Vec<&mut Column>) = (vec![], vec![]);
+            for c in self.cols.iter_mut().filter(|c| wanted(c) && c.rows == from) {
+                if c.path.segs.len() == 1 && flat.len() < Names::MOST { flat.push(c) } else { deep.push(c) }
+            }
+            let names: Vec<Box<[u8]>> = flat.iter().map(|c| c.path.segs[0].clone()).collect();
+            let names = Names::new(names.iter().map(|n| &n[..]));
+            let mut found = vec![El::MISSING; flat.len()];
+            flat.iter_mut().chain(&mut deep).for_each(|c| c.room(from + k));
             for (j, &o) in offs[..k].iter().enumerate() {
                 if let Some(&o) = offs[..k].get(j + 8).filter(|o| **o != 0) {
                     log.near(o, 4);
                 }
                 let doc = (o != 0).then(|| log.rec(o).data);
-                for c in self.cols.iter_mut().filter(|c| wanted(c) && c.rows == from + j) {
+                if let Some(d) = doc
+                    && !flat.is_empty()
+                {
+                    names.get(d, &mut found);
+                }
+                for (c, e) in flat.iter_mut().zip(&found) {
+                    c.take(from + j, doc.map(|_| Got::Here(*e)));
+                    c.rows += 1;
+                }
+                for c in &mut deep {
                     c.put(from + j, doc);
                     c.rows += 1;
                 }
@@ -729,6 +791,28 @@ impl Columns {
         None
     }
 }
+impl Columns {
+    /// Can they say at once what a filter finds, and which values the first few of these fields have there? Not where they would first
+    /// have to be made or to catch up, nor where a condition is asked for each number by itself, which takes about as long as an index.
+    pub fn at_hand(&self, d: &Data, m: &M, paths: &[String], values: usize) -> bool {
+        fn swift(s: &Store, m: &M) -> bool {
+            match m {
+                M::True => true,
+                M::And(v) | M::Or(v) => v.iter().all(|m| swift(s, m)),
+                M::Not(m) => swift(s, m),
+                M::Path(p, x) => s.ready(&p.s).is_some_and(|i| match s.cols[i].body {
+                    Body::Dict(_) => true,
+                    Body::Num(_) => matches!(x, P::Cmp(..) | P::Exists),
+                    Body::Hash(_) => false,
+                }),
+                _ => false,
+            }
+        }
+        let Ok(s) = self.store.read() else { return false };
+        let names: Vec<&str> = paths.iter().map(|p| &p[..]).collect();
+        s.rows > 0 && !s.lost(d) && s.behind(d, &names) <= BEHIND && names.iter().all(|p| s.ready(p).is_some()) && names[..values].iter().all(|p| s.field(p).is_some()) && swift(&s, m)
+    }
+}
 /// Were they turned off?
 pub fn off() -> bool {
     held().1 == 0
@@ -799,8 +883,10 @@ pub enum Reads {
     },
 }
 /// Sees to it that the columns for these fields are there and nearly up to date, if they are worth it. False: do without.
-/// `must`: without all of them there is no point. No lock may be held.
-pub fn prepare(c: &Coll, log: &Log, paths: &[String], must: bool, reads: Reads, run: &mut Run) -> Res<bool> {
+/// `values`: so many of them, which come first, have to give the value of each row, and without all columns there is no point. 0: they
+/// are only for a filter, to which each is of use. No lock may be held.
+pub fn prepare(c: &Coll, log: &Log, paths: &[String], values: usize, reads: Reads, run: &mut Run) -> Res<bool> {
+    let must = values > 0;
     if paths.is_empty() || run.view.is_some() || c.capped.is_some() || crate::collation::current().is_some() || held().1 == 0 || must && !paths.iter().all(|p| plain(p)) {
         return Ok(false);
     }
@@ -813,6 +899,9 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], must: bool, reads: Reads, 
         // a scan of all that is too long for this thread is not counted before it has moved to another
         let far = matches!(reads, Reads::All) && d.ids.len() > QUICK && !run.stays();
         let Ok(s) = d.cols.store.read() else { return Ok(false) };
+        if names[..values].iter().any(|p| s.col(p).map_or_else(|| s.dull.get(*p).is_some_and(|t| *t > seconds()), |i| matches!(s.cols[i].body, Body::Hash(_)))) {
+            return Ok(false);
+        }
         s.cols.iter().filter(|c| names.contains(&&*c.path.s)).for_each(|c| c.used.store(seconds(), Relaxed));
         if s.fresh(&d, &names) && names.iter().all(|p| s.ready(p).is_some()) {
             return Ok(true);
@@ -894,7 +983,7 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], must: bool, reads: Reads, 
         }
         s.spent = 0;
     }
-    let (mut waits, away) = (0, !run.stays());
+    let (mut waits, away, mut asked) = (0, !run.stays(), Asked::default());
     loop {
         let d = c.look()?;
         if d.ids.up {
@@ -911,8 +1000,10 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], must: bool, reads: Reads, 
         if n <= STEP {
             return Ok(true);
         }
-        // a wait for the disk is for when no lock is held
-        if waits < 3 && d.lacks(log, (from as u32..d.ids.len() as u32).take(STEP), &mut run.cold) {
+        // A wait for the disk is for when no lock is held. It reads on meanwhile, as for a scan.
+        let mut lacks = false;
+        (from..d.ids.len()).take(STEP).filter_map(|r| d.ids.off(r as u32)).for_each(|o| lacks |= asked.lacks(log, o, &mut run.cold));
+        if waits < 3 && lacks {
             drop(making);
             drop(d);
             waits += 1;
@@ -929,6 +1020,20 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], must: bool, reads: Reads, 
             let Ok(mut s) = d.cols.store.write() else { return Ok(false) };
             s.follow(&d, log, &names, STEP);
             s.give_up();
+            // No use going on: the documents have to be read for these. A filter that asks for one gets its column all the same.
+            let dull: Vec<String> = s.cols.iter().filter(|c| !c.made && names[..values].contains(&&*c.path.s) && matches!(c.body, Body::Hash(_))).map(|c| c.path.s.clone()).collect();
+            if !dull.is_empty() {
+                if s.dull.len() >= KNOWN {
+                    s.dull.clear();
+                }
+                s.dull.extend(dull.into_iter().map(|p| (p, seconds() + IDLE)));
+                s.cols.retain(|c| c.made || !names.contains(&&*c.path.s));
+                if s.cols.is_empty() {
+                    s.clear();
+                }
+                s.tally();
+                return Ok(false);
+            }
             if held().0 > held().1 && !s.yield_some(&names, 0) {
                 FULL.store(seconds(), Relaxed);
                 // the ones that were still in the making
@@ -965,6 +1070,8 @@ enum Test<'a> {
     Whole(&'a Num, i64, i64, [bool; 5]),
     Real(&'a Num, f64, f64, [bool; 5]),
     Each(&'a Num, &'a P),
+    /// All numbers match, and of the others those with these tags.
+    There(&'a Num, [bool; 5]),
     Hashes(&'a [u32], Vec<u32>),
 }
 /// What a condition says of each of the values in a column, by their numbers.
@@ -1097,6 +1204,7 @@ fn leaf<'a>(c: &'a Column, p: &'a P, told: &mut Told) -> Res<Test<'a>> {
                         }
                     }
                 }
+                P::Exists => Test::There(n, tags),
                 _ => Test::Each(n, p),
             }
         }
@@ -1140,7 +1248,7 @@ impl Test<'_> {
             Test::All => true,
             Test::And(v) | Test::Or(v) => v.iter().all(|t| t.certain(s)),
             Test::Not(t) => t.certain(s),
-            Test::Codes(..) | Test::Bits(..) | Test::Whole(..) | Test::Real(..) | Test::Each(..) => s.cols.iter().all(|c| c.odd == 0),
+            Test::Codes(..) | Test::Bits(..) | Test::Whole(..) | Test::Real(..) | Test::Each(..) | Test::There(..) => s.cols.iter().all(|c| c.odd == 0),
         }
     }
     /// What it says of the 64 rows of a word.
@@ -1219,6 +1327,7 @@ impl Test<'_> {
                 }
                 (sure, sure | odd)
             }
+            Test::There(n, tags) => tagged(n, at, !0, tags),
             Test::Hashes(h, set) => {
                 let h = h[at..at + WORD].try_into().unwrap();
                 (0, set.iter().fold(0, |m, x| m | simd::eq32(h, *x)))
@@ -1609,6 +1718,28 @@ pub fn values(p: &Pick, part: std::ops::Range<usize>, path: &str, f: &mut dyn Fn
 
 // ---- for those that group ----
 
+/// The dates of a field, in milliseconds.
+pub enum Moments<'a> {
+    /// One for each row, and whether it has another value: anything but zero is none.
+    Rows(&'a [u64], Option<&'a [u8]>),
+    Codes(&'a [u16], Vec<Option<i64>>),
+}
+/// Is a date so near that the difference of two such can't overflow?
+fn near(ms: i64) -> bool {
+    ms.unsigned_abs() < 1 << 61
+}
+impl Moments<'_> {
+    #[inline(always)]
+    pub fn of(&self, row: usize) -> Option<i64> {
+        match self {
+            Moments::Rows(v, tags) => tags.is_none_or(|t| t[row] == PLAIN).then_some(v[row] as i64),
+            Moments::Codes(c, of) => of[c[row] as usize],
+        }
+    }
+    pub fn held(&self) -> usize {
+        if let Moments::Codes(_, of) = self { of.len() * 16 } else { 0 }
+    }
+}
 /// A column that can give every row's value.
 #[derive(Clone, Copy)]
 pub struct Field<'a>(&'a Column);
@@ -1647,6 +1778,21 @@ impl<'a> Field<'a> {
         let Body::Num(n) = &self.0.body else { return None };
         let (lo, hi) = n.zones.iter().fold(EMPTY_I, |a, z| ((a.0 as i64).min(z.0 as i64) as u64, (a.1 as i64).max(z.1 as i64) as u64));
         (n.t == DATE && n.tags.is_none() && lo as i64 <= hi as i64).then_some((&n.vals[..], lo as i64, hi as i64))
+    }
+    /// Dates, in rows that may also have none or null, and no others.
+    pub fn moments(&self) -> Option<Moments<'a>> {
+        match &self.0.body {
+            Body::Num(n) => (n.t == DATE && n.zones.iter().all(|z| *z == EMPTY_I || near(z.0 as i64) && near(z.1 as i64))).then_some(Moments::Rows(&n.vals, n.tags.as_deref())),
+            Body::Dict(d) => {
+                let of = d.vals.iter().map(|(t, v)| match *t {
+                    MISSING | NULL => Some(None),
+                    DATE => Some(Some(rd64(v) as i64)).filter(|x| x.is_some_and(near)),
+                    _ => None,
+                });
+                Some(Moments::Codes(&d.codes, of.collect::<Option<_>>()?))
+            }
+            Body::Hash(_) => None,
+        }
     }
     /// No number of it is farther from zero. NaN is not looked at.
     pub fn size(&self) -> f64 {
@@ -1691,6 +1837,29 @@ mod tests {
 
     fn some<T>(f: impl Fn(u64) -> T) -> [T; 64] {
         std::array::from_fn(|_| f((random() * 1e15) as u64))
+    }
+    /// Fields found together are those found one by one, whatever the names are like and where they stand.
+    #[test]
+    fn fields_are_found_together() {
+        let names = ["a", "b", "ab", "", "eightlet", "eightletters", "eightlett", "ü", "long name of a field"];
+        for _ in 0..3000 {
+            let mut o = vec![];
+            let d = o.begin();
+            for _ in 0..(random() * 8.0) as usize {
+                let v = [V::i32(5), V::null(), V::str("text"), V::array(vec![V::i32(1)])][(random() * 4.0) as usize].clone();
+                o.raw(v.t, names[(random() * 9.0) as usize].as_bytes(), &v.b);
+            }
+            o.end(d);
+            let want: Vec<&[u8]> = names.iter().filter(|_| random() < 0.4).map(|n| n.as_bytes()).collect();
+            let mut out = vec![El::MISSING; want.len()];
+            if !want.is_empty() {
+                Names::new(want.iter().copied()).get(&o, &mut out);
+            }
+            for (n, e) in want.iter().zip(&out) {
+                let one = get(&o, n).unwrap_or(El::MISSING);
+                assert_eq!((one.t, one.v.as_ptr_range()), (e.t, if e.t == MISSING { one.v.as_ptr_range() } else { e.v.as_ptr_range() }));
+            }
+        }
     }
     #[test]
     fn rows_are_found_64_at_a_time() {

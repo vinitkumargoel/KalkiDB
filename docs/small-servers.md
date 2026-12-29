@@ -3,7 +3,7 @@
 What to expect from the smallest server one can rent, with 1 core, 1 GB of memory and a 50 GB SSD or NVMe drive, and how MongoDB 9.0.9 does there.
 
 **In short:** KalkiDB does 1.6 to 19 times MongoDB's work on one core, and leaves most of the memory to your application. The lead is small when the
-disk sets the pace, or when an application on the same server uses most of the core. MongoDB starts faster, compresses its data on any file system ([ours only on btrfs](compression.md)), takes any number of indexes,
+disk sets the pace, or when an application on the same server uses most of the core. MongoDB starts faster, compresses its data without being asked to ([ours does with an option](compression.md)), takes any number of indexes,
 and has years of production use behind it, which KalkiDB has not.
 
 ## Which to take
