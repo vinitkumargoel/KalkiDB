@@ -54,7 +54,8 @@ pub(super) fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res
     match done {
         Ok(true) => {
             cu.done = true;
-            mem.grow(-(way.held as isize))?;
+            let grew = way.end(accs, g);
+            mem.grow(grew - way.held as isize)?;
         }
         Err(e) if matches!(e.code, OFFLOAD | TIMEOUT | INTERRUPTED) => return Err(e),
         // the usual way finds the error that comes first, if it was one

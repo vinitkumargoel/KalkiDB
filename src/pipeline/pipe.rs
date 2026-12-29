@@ -3,7 +3,7 @@ use crate::base::{chance, err::*, runs::{self, Items, Runs}, work::{self, Mem}};
 use crate::engine::join::Join;
 use crate::language::{acc::AccDef, expr::{Ctx, Ex}, meta, project::Proj, query::M};
 use crate::types::bson::*;
-use crate::pipeline::{agg::{Agg, nothing}, docs::{each_doc, fits, held, made, order_key, under}, env::{Deep, Env}, groups::{Groups, Key}, held::Fast, memo::MEMO, part::{Listed, Part}, reads::deps, stage::{Sink, Stage}, stages::root::not_root, stages::split::split, stages::window::windows};
+use crate::pipeline::{agg::{Agg, nothing}, docs::{cut, each_doc, fits, held, made, order_key, under}, env::{Deep, Env}, groups::{Groups, Key}, held::Fast, memo::MEMO, part::{Listed, Part}, reads::few, stage::{Sink, Stage}, stages::lookup::ANSWER, stages::root::not_root, stages::split::split, stages::window::windows};
 
 pub(super) enum Work {
     None,
@@ -77,11 +77,11 @@ impl Pipe {
                 Stage::Group(..) => Work::Groups(Groups::new()),
                 Stage::Sort(_) => Work::Sort { v: Items::default(), n: 0, top: most(it.as_slice()), runs: None },
                 Stage::Window { .. } | Stage::Sample(_) => Work::Docs(vec![], 0),
-                Stage::Lookup(_) => Work::Join(Box::default()),
+                Stage::Lookup(_) => Work::Join(Box::new(Join::giving(few(it.as_slice())))),
                 Stage::Facet(f) => Work::Facet(f.iter().map(|x| Pipe::new(x.1.clone())).collect()),
-                Stage::Unwind { .. } => match deps(it.as_slice(), true) {
+                Stage::Unwind { .. } => match few(it.as_slice()) {
                     // without the other fields there is less to copy for each item
-                    Some(v) => Work::Few(v.iter().map(|p| p.split('.').next().unwrap_or("").to_string()).collect(), vec![]),
+                    Some(v) => Work::Few(v, vec![]),
                     None => Work::None,
                 },
                 _ => Work::None,
@@ -261,9 +261,7 @@ pub(super) fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<E
             let doc = match w {
                 Work::Few(names, small) => {
                     small.clear();
-                    let a = small.begin();
-                    iter(doc).filter(|e| names.iter().any(|n| n.as_bytes() == e.key) || path.s.as_bytes().starts_with(e.key)).for_each(|e| small.raw(e.t, e.key, e.v));
-                    small.end(a);
+                    cut(doc, names, path, small);
                     &small[..]
                 }
                 _ => doc,
@@ -308,6 +306,8 @@ pub(super) fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<E
         (Stage::Lookup(l), Work::Join(j)) if matches!(rest.first(), Some(Op { s: Stage::Unwind { path, index: None, .. }, .. }) if *path == l.to) => {
             // one after another, for the array would only be taken apart again
             let mut any = false;
+            let small = j.cut(|names, o| cut(doc, names, &l.to, o));
+            let (whole, doc) = (doc, small.as_deref().unwrap_or(doc));
             let mut one = |d: &[u8], env: &mut Option<Env>| {
                 any = true;
                 buf.clear();
@@ -319,7 +319,16 @@ pub(super) fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<E
                 let e = env.as_ref().unwrap();
                 j.holds(e.db, e.run)
             };
-            if l.alone() && holds(j, env)? {
+            let direct = l.direct(j, whole, env.as_mut().unwrap())?;
+            let mut question = if direct.is_some() { None } else { l.question(j, whole, env.as_ref().unwrap())? };
+            if let Some(all) = direct.as_deref().or_else(|| question.as_ref().and_then(|q| j.answer(q))) {
+                work::spend(8)?;
+                for d in iter(all) {
+                    if !one(d.v, env)? {
+                        return Ok(false);
+                    }
+                }
+            } else if l.alone() && holds(j, env)? {
                 let all = j.take();
                 for d in iter(all.as_deref().unwrap_or(EMPTY)) {
                     if !one(d.v, env)? {
@@ -328,10 +337,10 @@ pub(super) fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<E
                 }
                 j.give_back(all);
             } else {
-                let (mut a, key) = l.open(j, doc, env.as_mut().unwrap())?;
+                let (mut a, key) = l.open(j, whole, env.as_mut().unwrap())?;
                 let mut told = key.map(|k| (k, vec![]));
                 // for a single document nothing more is held than that needs
-                let mut all = (l.alone() && j.again()).then(|| (EMPTY[..4].to_vec(), 0));
+                let mut all = (question.is_some() || l.alone() && j.again()).then(|| (EMPTY[..4].to_vec(), 0));
                 let mut size = 0;
                 loop {
                     // what comes after this stage waits for it, but does not lie in it
@@ -339,6 +348,9 @@ pub(super) fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<E
                     let Some(d) = j.watch(env.as_mut().unwrap(), |e| e.run, |_, e| a.next(e, 100))? else { break };
                     drop(deep);
                     size += d.len() + 8;
+                    if question.is_some() && size > ANSWER {
+                        (all, question) = (None, None);
+                    }
                     if !Join::fits(size) {
                         all = None;
                         j.never_keep();
@@ -360,7 +372,13 @@ pub(super) fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<E
                 j.rest(a.joins());
                 if let Some((mut v, _)) = all {
                     v.end(0);
-                    j.keep(v);
+                    match question {
+                        Some(q) => {
+                            let e = env.as_ref().unwrap();
+                            j.learn(q, &v, e.db, e.run)?;
+                        }
+                        None => j.keep(v),
+                    }
                 }
                 mem.set(0)?;
                 if let Some((k, v)) = told {
@@ -375,7 +393,9 @@ pub(super) fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<E
             feed(rest, buf, out, env)
         }
         (Stage::Lookup(l), Work::Join(j)) => {
+            let small = j.cut(|names, o| cut(doc, names, &l.to, o));
             let found = l.find(j, doc, env.as_mut().unwrap())?;
+            let doc = small.as_deref().unwrap_or(doc);
             buf.clear();
             set_path(doc, &l.to.segs, Some(&found.el()), buf);
             made(buf)?;

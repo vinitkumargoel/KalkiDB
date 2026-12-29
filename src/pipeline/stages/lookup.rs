@@ -1,6 +1,6 @@
 //! $lookup: adds to each document those that it finds in another collection.
 use crate::base::{err::*, work};
-use crate::engine::{exec::values, join::Join};
+use crate::engine::{exec::values, join::{Asking, Join}};
 use crate::language::{args::{fields, path, variables}, expr::{self, Ex}, meta, query::{Cmp, M, P, Path, among}};
 use crate::types::bson::*;
 use crate::pipeline::{agg::{Agg, nothing}, docs::each_doc, elsewhere::{self, Given}, env::{Deep, Env}, memo::{Memo, fickle}, parse::{At, In, named, nested}, stage::{Stage, far}, stages::{geonear, told}};
@@ -18,6 +18,8 @@ pub struct Lookup {
     /// At a router, unless the pipeline may answer the same question in another way. Copies of the stage share it.
     pub memo: Option<Arc<Mutex<Memo>>>,
 }
+/// Bytes up to which what a $lookup finds for one value is kept for others that ask for it.
+pub(in crate::pipeline) const ANSWER: usize = 64 << 10;
 /// The values of the localField that a $lookup looks for. Nothing there finds what has nothing or null.
 pub(in crate::pipeline) fn local_values(doc: &[u8], local: &Path) -> Vec<V<'static>> {
     let mut v = vec![];
@@ -34,6 +36,27 @@ impl Lookup {
     /// Does it find the same for every document?
     pub(in crate::pipeline) fn alone(&self) -> bool {
         self.far.is_none() && self.lets.is_empty() && self.local.is_none()
+    }
+    /// Has it no more to do than to look for a value of the document in a field of the others?
+    fn plain(&self) -> bool {
+        self.far.is_none() && self.lets.is_empty() && self.pipe.is_empty()
+    }
+    /// What it finds by _id.
+    pub(in crate::pipeline) fn direct(&self, j: &mut Join, doc: &[u8], env: &mut Env) -> Res<Option<Vec<u8>>> {
+        match (&self.local, &self.foreign) {
+            (Some(local), Some(f)) if f.s == "_id" && self.plain() => {
+                let elsewhere = env.elsewhere;
+                j.direct(&Asking { dbname: env.dbname, from: &self.from, doc, local }, env.db, env.run, |ns| elsewhere.is_none_or(|e| e.whole(ns).is_ok()))
+            }
+            _ => Ok(None),
+        }
+    }
+    /// What to keep the answer for this document under, if other documents may ask for the same.
+    pub(in crate::pipeline) fn question(&self, j: &mut Join, doc: &[u8], env: &Env) -> Res<Option<Vec<u8>>> {
+        match &self.local {
+            Some(local) if self.plain() && self.foreign.is_some() => j.question(&Asking { dbname: env.dbname, from: &self.from, doc, local }, env.db, env.run),
+            _ => Ok(None),
+        }
     }
     /// The pipeline that finds the documents for this one, and under which key to keep them once all are there.
     pub(in crate::pipeline) fn open(&self, j: &mut Join, doc: &[u8], env: &mut Env) -> Res<(Agg, Option<Vec<u8>>)> {
@@ -99,6 +122,15 @@ impl Lookup {
         if self.alone() && j.holds(env.db, env.run)? {
             return Ok(V { t: ARRAY, b: Bytes::Borrowed(j.kept()) });
         }
+        if let Some(a) = self.direct(j, doc, env)? {
+            return Ok(V::own(ARRAY, a));
+        }
+        let question = self.question(j, doc, env)?;
+        // (asked twice, for the borrow checker does not see that the first answer is not kept)
+        if let Some(q) = question.as_ref().filter(|q| j.answer(q).is_some()) {
+            work::spend(8)?;
+            return Ok(V { t: ARRAY, b: Bytes::Borrowed(j.answer(q).unwrap_or(EMPTY)) });
+        }
         let (mut a, key) = self.open(j, doc, env)?;
         let mut o = vec![];
         j.watch(env, |e| e.run, |_, e| a.all(e, &mut o))?;
@@ -111,6 +143,9 @@ impl Lookup {
         each_doc(&o, |i, x| arr.raw(DOC, &idx(i), x));
         arr.end(d);
         work::room(arr.len())?;
+        if let Some(q) = question.filter(|_| arr.len() <= ANSWER) {
+            j.learn(q, &arr, env.db, env.run)?;
+        }
         if self.alone() && j.may_keep() && Join::fits(arr.capacity()) {
             return Ok(V { t: ARRAY, b: j.keep_or_give(arr) });
         }

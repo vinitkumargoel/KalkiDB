@@ -69,6 +69,12 @@ pub fn order_key(doc: &[u8], by: &[(Path, bool)], k: &mut Vec<u8>) -> Res<()> {
     }
     Ok(())
 }
+/// Just these fields of a document, and what `path` is in.
+pub(super) fn cut(doc: &[u8], names: &[String], path: &Path, o: &mut Vec<u8>) {
+    let a = o.begin();
+    iter(doc).filter(|e| names.iter().any(|n| n.as_bytes() == e.key) || path.s.as_bytes().starts_with(e.key)).for_each(|e| o.raw(e.t, e.key, e.v));
+    o.end(a);
+}
 /// A copy of a document, with what is known of it.
 pub(super) fn held(doc: &[u8]) -> Vec<u8> {
     let mut o = doc.to_vec();

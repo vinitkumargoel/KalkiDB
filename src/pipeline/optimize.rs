@@ -401,6 +401,10 @@ fn unneeded(v: &mut Vec<Stage>) {
 pub fn wanted(v: &[Stage]) -> Option<Vec<String>> {
     fields_read(v, false, usize::MAX)
 }
+/// The same with a $lookup among them, for documents that are there already.
+pub fn wanted_past_joins(v: &[Stage]) -> Option<Vec<String>> {
+    fields_read(v, true, usize::MAX)
+}
 /// `joins`: it looks past a $lookup too, which an index can't stand in for. More than `most` fields are as good as all.
 fn fields_read(v: &[Stage], joins: bool, most: usize) -> Option<Vec<String>> {
     let (mut o, mut made): (Vec<String>, Vec<String>) = (vec![], vec![]);
@@ -447,8 +451,9 @@ fn fields_read(v: &[Stage], joins: bool, most: usize) -> Option<Vec<String>> {
         if !known {
             return None;
         }
-        // of a dotted path the rest is still that of the document
-        r.extend(new.iter().filter(|p| p.contains('.')).cloned());
+        // of a dotted path the rest is still that of the document; and a field that is there already keeps its place, which also
+        // tells what is computed first
+        r.extend(new.iter().filter(|p| joins || p.contains('.')).cloned());
         for p in r.into_iter().map(|p| top(&p)) {
             if !made.contains(&p) && !o.contains(&p) {
                 o.push(p);

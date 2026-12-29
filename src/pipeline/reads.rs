@@ -35,6 +35,11 @@ pub(super) fn deps(v: &[Stage], unwind: bool) -> Option<Vec<String>> {
     }
     None
 }
+/// The names that documents have to keep for these stages, if not all.
+pub(super) fn few(v: &[Stage]) -> Option<Vec<String>> {
+    let v = deps(v, true).or_else(|| crate::pipeline::optimize::wanted_past_joins(v))?;
+    Some(v.iter().map(|p| p.split('.').next().unwrap_or("").to_string()).collect())
+}
 /// Does some index have all of these fields?
 pub(super) fn held_by_index(c: &crate::storage::store::Coll, fields: Option<Vec<String>>) -> Res<bool> {
     let Some(f) = fields else { return Ok(false) };
