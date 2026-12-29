@@ -5,8 +5,8 @@ import asyncio, atexit, ctypes, errno, fcntl, os, shutil, signal, socket, struct
 import pymongo
 from pymongo.errors import PyMongoError
 
-sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../harness"))
-from wire import Lost, Wire  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from common.wire import Lost, Wire  # noqa: E402
 
 ROOT = tempfile.mkdtemp(prefix="chaos")
 GROUP = 50000 + os.getpid() % 10000 * 10  # a range of group ids and connection marks of this run alone

@@ -42,12 +42,25 @@ When more than a quarter of a collection has changed, its columns are dropped, a
   strings or ids 4, which only help to find a value. So ten million documents take 20 to 80 MB for each field.
 - All columns together take at most an eighth of the machine's or container's memory, and at most a quarter of what the indexes leave. `--columnMemory <megabytes>` sets another limit, and 0 turns columns off.
 - A column that nobody asks for is dropped after 15 minutes, or after 30 seconds when others need the room. One that is in use stays, and the new one has to wait.
-- They are not saved: after a restart they are made anew by the first queries that need them.
+- They are not saved: after a restart they are made anew by the first queries that need them. Data larger than memory has [files that make this quick](#data-larger-than-memory).
 - What a query works out from them for its groups counts as memory of that query, like its groups.
 
 While a query reads columns, writers to that collection wait for a few thousandths of a second at most: it reads one part after another, and lets them in between.
 
-`db.serverStatus().kalkidb` tells how much they hold (`columnBytes`) and how often queries read them (`columnReads`).
+`db.serverStatus().kalkidb` tells how much they hold (`columnBytes`), how often queries read them (`columnReads`), and how many values came from the files below (`columnRowsFromFiles`).
+
+## Data larger than memory
+
+To make a column, all documents have to be read, and a hard disk needs 4 seconds for each GB of them. So once the data takes more than half of the memory, the server writes the fields of each full data
+file (64 MB) into a small file beside it, `<number>.fld`. The first query for a field then reads that field alone, and the documents only where there is no such file yet.
+
+- A thread with the lowest priority makes them, and reads data that has left memory only while nobody else waits for the disk. With `--compress` it begins when the data is compressed.
+  Until at least half of the data has them, queries read the documents.
+- They have fields up to two levels deep (`address.city`), but none with values over 1 KB, no whole documents or arrays, and of fields with very many different strings only what a filter needs.
+  Together they take at most a tenth of the data: with the documents of our benchmark 4.6%.
+- **They hold nothing that the data files don't.** Each is checked before it is used, and one that is damaged, missing or out of date only means that the documents are read. You can delete
+  them while the server is stopped and leave them out of copies of a backup. They hold values of your documents, so keep them as private as the data.
+- The [libraries](embedded.md) use these files but don't make any.
 
 ## When the documents are read after all
 

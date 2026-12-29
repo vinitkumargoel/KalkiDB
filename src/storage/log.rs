@@ -55,6 +55,7 @@ mod patch;
 mod recover;
 mod salvage;
 mod shrink;
+mod strips;
 pub use known::sign;
 pub mod splice;
 pub use packed::{alone, held, let_go};
@@ -67,6 +68,7 @@ use memory::*;
 pub use recover::{readable, settle};
 use recover::*;
 pub use salvage::{Bad, Found, Salvage};
+pub use strips::{Strip, Vals};
 
 /// Small in crash tests, so that segments fill, get cleaned and are reused quickly.
 pub const SEG: u64 = if cfg!(feature = "tiny-segments") { 1 << 20 } else { 64 << 20 };
@@ -421,6 +423,11 @@ pub struct Log {
     standing: AtomicBool,
     synced: AtomicU64,
     sync_lock: Mutex<()>,
+    /// The files with the fields of single segments, by slot. They are looked for once.
+    strips: Mutex<HashMap<usize, Arc<Strip>>>,
+    stripped: std::sync::Once,
+    /// Full segments are being compressed.
+    packing: AtomicBool,
     /// How far the file "list" says the log had got: sequence number, position.
     listed: Mutex<(u64, u64)>,
     /// How far it can say so by now. See owe().
@@ -640,6 +647,9 @@ impl Log {
             standing: AtomicBool::new(false),
             synced: AtomicU64::new(0),
             sync_lock: Mutex::new(()),
+            strips: Mutex::default(),
+            stripped: std::sync::Once::new(),
+            packing: AtomicBool::new(false),
             listed: Mutex::new((0, 0)),
             owed: Mutex::new(None),
             has_list: AtomicBool::new(false),
@@ -804,11 +814,20 @@ impl Log {
     }
     /// The record at pos when it is whole and its checksum holds.
     fn valid(&self, slot: usize, pos: u64, len: u64) -> Option<Rec<'_>> {
+        self.valid_by(self.fold_of(slot), slot, pos, len)
+    }
+    fn fold_of(&self, slot: usize) -> Fold {
         let old = match self.segs[slot].sums.load(Relaxed) {
             0 => self.format(slot) < 2,
             n => n == 1,
         };
-        self.valid_by(if old { fold_1 } else { fold }, slot, pos, len)
+        if old { fold_1 } else { fold }
+    }
+    /// Is this copy of a document what the record at off was written with? Only for one without a stamp.
+    fn as_written(&self, off: u64, r: &Rec, copy: &[u8]) -> bool {
+        let slot = (off / SEG) as usize;
+        let h = self.bytes(slot, off % SEG, off % SEG + RHDR as u64);
+        checksum(self.fold_of(slot), rd32(h), r.coll, r.rid, copy) == rd32(&h[12..])
     }
     fn valid_by(&self, fold: Fold, slot: usize, pos: u64, len: u64) -> Option<Rec<'_>> {
         let r = self.shaped(slot, pos, len)?;
@@ -1819,6 +1838,7 @@ impl Log {
         self.marks.lock().unwrap().retain(|m| (m.1 / SEG) as usize != slot);
         self.segs[slot].entries.store(0, Relaxed);
         self.unmap(slot)?;
+        self.drop_strip(slot);
         self.tail.lock().unwrap().free.push(slot as u32);
         Ok(())
     }

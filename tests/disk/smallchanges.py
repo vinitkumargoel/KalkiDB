@@ -1,0 +1,120 @@
+"""Small changes in large documents, which the log gets without the rest of the document (src/storage/log/patch.rs): random updates, replacements,
+deletes and index builds against a model, while segments fill up and get cleaned. After each round every document is read by _id, by a
+scan and by each index. Between rounds the server is stopped, killed or loses its power (powercut.c), and what it finds must be
+right; now and then the data also goes through --repairTo, or a backup made beside the writers.
+usage: smallchanges.py <server binary> <port> [seconds] [seed]      (env ARGS: more options for the server; ENDS=stop: only normal stops; KEYS: documents of each writer, 40.
+With thousands an index is made while the writers go on)
+Build the server with --features tiny-segments: documents of 256 bytes count as large then, and segments are cleaned within seconds."""
+import os, random, shutil, signal, subprocess, sys, threading, time
+import pymongo
+from pymongo.write_concern import WriteConcern
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from common import servers
+from common.smalldocs import change, fresh
+from common.shims import shim
+
+more = os.environ.get("ARGS", "").split()
+binary, port = sys.argv[1], int(sys.argv[2])
+secs, seed = float(sys.argv[3]) if len(sys.argv) > 3 else 50, int(sys.argv[4]) if len(sys.argv) > 4 else 1
+R = random.Random(seed)
+root = servers.home()
+data, shadow = root + "/data", root + "/shadow"
+stats = dict(rounds=0, ops=0, stops=0, kills=0, power=0, repairs=0, patched=0, built=0, fast=0)
+THREADS, KEYS, APART = 4, int(os.environ.get("KEYS", 40)), 1_000_000
+ends = os.environ.get("ENDS", "none stop stop kill power power").split()
+
+def start(where=data):
+    if where == data:
+        shutil.rmtree(shadow, ignore_errors=True)
+        if os.path.exists(data): shutil.copytree(data, shadow)
+        else: os.mkdir(shadow)
+    s = servers.Server(binary, *more, port=port, dir=where, env={"LD_PRELOAD": shim("powercut"), "SHADOW": shadow} if where == data else {})
+    return s, s.client()
+
+def writer(t, c, model, hist, r, stop):
+    """hist: (key, document or None, flushed) in order. The last may be unanswered."""
+    try:
+        while not stop.is_set():
+            i = t * APART + min(r.randrange(KEYS), r.randrange(KEYS)); j = r.random() < .1; cur = model.get(i)
+            coll = c.t.get_collection("c", write_concern=WriteConcern(w=1, j=j)); k = r.random()
+            if cur is None or k < .04:
+                d = fresh(r, i); hist.append([i, d, False]); coll.replace_one({"_id": i}, d, upsert=True)
+            elif k < .06: hist.append([i, None, False]); coll.delete_one({"_id": i}); d = None
+            else:
+                u, d = change(r, cur)
+                while d is None: u, d = change(r, cur)
+                hist.append([i, d, False]); 
+                if r.random() < .15:
+                    after = r.random() < .5; got = coll.find_one_and_update({"_id": i}, u, return_document=after)
+                    if got != (d if after else cur): return errors.append(f"{i} {u}: findAndModify gave another document")
+                    hist[-1][2] = j; model[i] = d; stats["ops"] += 1; continue
+                got = coll.update_one({"_id": i}, u)
+                if got.matched_count != 1 or got.modified_count != (d != cur): return errors.append(f"{i} {u}: {got.raw_result}")
+            hist[-1][2] = j; model[i] = d; stats["ops"] += 1
+    except pymongo.errors.PyMongoError as e:
+        if not down.is_set(): errors.append(repr(e)[:300])
+
+def builder(c, r, stop):
+    """Drops an index and makes it again beside the writers: what they change meanwhile must be in it."""
+    try:
+        while not stop.is_set():
+            f = r.choice(["k", "in.l.n"]); c.t.c.drop_index(f + "_1"); time.sleep(r.uniform(0, .02)); c.t.c.create_index(f); stats["built"] += 1; time.sleep(r.uniform(0, .1))
+    except pymongo.errors.PyMongoError as e:
+        if not down.is_set(): errors.append("index: " + repr(e)[:300])
+
+errors, down = [], threading.Event()
+def same(c, want, what):
+    got = {d["_id"]: d for d in c.t.c.find()}; want = {k: v for k, v in want.items() if v is not None}
+    if got != want:
+        k = next(k for k in {**got, **want} if got.get(k) != want.get(k)); a, b = got.get(k) or {}, want.get(k) or {}
+        servers.fail(f"seed {seed}, {what}: document {k} differs in {[(f, str(a.get(f))[:80], str(b.get(f))[:80]) for f in {**a, **b} if a.get(f) != b.get(f)]}")
+    for k, v in want.items():
+        if c.t.c.find_one({"_id": k}) != v: servers.fail(f"seed {seed}, {what}: {k} by _id")
+    for f in ("k", "in.l.n"):
+        for v in range(5):
+            a = sorted(d["_id"] for d in c.t.c.find({f: v}, {"_id": 1})); b = sorted(d["_id"] for d in c.t.c.find({f: v}, {"_id": 1}).hint([("$natural", 1)]))
+            if a != b: servers.fail(f"seed {seed}, {what}: index {f}: {a} {b}")
+    r = c.t.command("validate", "c", full=True)
+    if not r["valid"]: servers.fail(f"seed {seed}, {what}: {r}")
+
+p, c = start(); models = [{} for _ in range(THREADS)]; end = time.time() + secs
+c.t.c.create_index("k"); c.t.c.create_index("in.l.n")
+while time.time() < end:
+    stats["rounds"] += 1; hists = [[] for _ in range(THREADS)]; before = [dict(m) for m in models]; stop = threading.Event(); down.clear()
+    ts = [threading.Thread(target=writer, args=(t, c, models[t], hists[t], random.Random(R.random()), stop)) for t in range(THREADS)]
+    c.t.c.create_index("k"); c.t.c.create_index("in.l.n")  # a kill may have come between drop and build
+    if R.random() < .5: ts.append(threading.Thread(target=builder, args=(c, random.Random(R.random()), stop)))
+    [t.start() for t in ts]; time.sleep(R.uniform(.3, 3)); how = R.choice(ends)
+    if how in ("none", "stop"): stop.set(); [t.join() for t in ts]
+    if errors: servers.fail(f"seed {seed}: {errors[:3]}")
+    if how == "none": same(c, {k: v for m in models for k, v in m.items()}, "while it runs"); continue
+    k = c.t.command("serverStatus")["kalkidb"]; stats["resized"] = max(stats.get("resized", 0), k["resizedBytes"])
+    stats["patched"] += c.t.command("serverStatus").get("kalkidb", {}).get("changedPages", 0) if how == "stop" else 0; stats["packed"] = max(stats.get("packed", 0), c.t.command("serverStatus")["kalkidb"]["segmentsCompressed"])
+    down.set(); p.signal(signal.SIGTERM if how == "stop" else signal.SIGKILL); stop.set(); [t.join() for t in ts]; c.close()
+    stats[{"stop": "stops", "kill": "kills", "power": "power"}[how]] += 1
+    if how == "stop": stats["fast"] += os.path.exists(data + "/start")  # the next start doesn't read the log
+    if how == "power": shutil.rmtree(data); shutil.copytree(shadow, data)
+    if how != "power" and R.random() < .4:
+        shutil.rmtree(root + "/fixed", ignore_errors=True)
+        x = subprocess.run([binary, "--dbpath", data, "--repairTo", root + "/fixed"], capture_output=True, text=True)
+        if x.returncode: servers.fail(f"seed {seed}: repair: {x.stdout[-500:]} {x.stderr[-500:]}")
+        shutil.rmtree(data); shutil.move(root + "/fixed", data); stats["repairs"] += 1
+    p, c = start(); found = {d["_id"]: d for d in c.t.c.find()}
+    for t in range(THREADS):
+        # what is there must be the state after some number of changes, not before the last one that has to be there
+        state, h = dict(before[t]), hists[t]; least = max((n + 1 for n, x in enumerate(h) if x[2]), default=0) if how == "power" else len(h) - (how == "kill")
+        mine = {k: v for k, v in found.items() if k // APART == t}; ok = False
+        wrong = {k for k in {*state, *mine} if state.get(k) != mine.get(k)}
+        for n in range(len(h) + 1):
+            if n:
+                k, v, _ = h[n - 1]; state[k] = v
+                if state[k] == mine.get(k): wrong.discard(k)
+                else: wrong.add(k)
+            if n >= least and not wrong: ok = True; break
+        if not ok: servers.fail(f"seed {seed}: after {how}: thread {t} finds no state it had (least {least} of {len(h)})")
+        models[t] = state
+    same(c, {k: v for m in models for k, v in m.items()}, "after " + how)
+    said = [l for l in p.log().splitlines() if "is damaged" in l or "panicked" in l]
+    if said: servers.fail(f"seed {seed}, after {how}: the server says {said[0]}")
+p.stop()
+print("OK", stats)

@@ -46,7 +46,7 @@ const BUSY: u8 = 3;
 
 /// So many microseconds for a block are long: only a disk with an arm needs them, or one far away. (The tests take every disk for one.)
 const SLOW: u64 = if cfg!(feature = "tiny-segments") { 1 } else { 1000 };
-/// At the start the disk took so long to find a file.
+/// The disk took so long at least once.
 pub(super) static FAR: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn is_slow(start: Instant) -> bool {
@@ -171,6 +171,7 @@ impl Pack {
             self.file.read_exact_at(&mut z, at)?;
             if is_slow(start) {
                 self.slow.store(true, Relaxed);
+                FAR.store(true, Relaxed);
             }
             if shred::seal(&z) != seal || shred::unpack(&z, sum, self.dict.get(&self.file)?, out).is_none() || out.len() != want {
                 return Err(damaged("a compressed block is damaged"));
@@ -486,6 +487,10 @@ impl Packs {
     pub(super) fn is_packed(&self, slot: usize) -> bool {
         self.on[slot].load(Acquire)
     }
+    /// Is this file one of those that all stay in the system's cache?
+    pub(super) fn keeps(&self, slot: usize) -> bool {
+        self.is_packed(slot) && self.divide().1
+    }
     pub(super) fn sizes(&self) -> [u64; 2] {
         let all = (0..self.on.len()).filter(|s| self.is_packed(*s)).filter_map(|s| self.files[s].read().unwrap().as_ref().map(|p| [p.0.len, p.0.size]));
         all.fold([0, 0], |a, b| [a[0] + b[0], a[1] + b[1]])
@@ -559,18 +564,24 @@ impl Packs {
             self.leave(now / 2);
         }
     }
-    /// Divides the memory between unpacked blocks and the compressed files in the system's cache. If all files fit there, they come
-    /// first: to unpack a block again takes a tenth of a millisecond, and to read it from a disk with an arm a hundred times as long.
-    fn divide(&self) -> bool {
-        if cfg!(feature = "tiny-segments") {
-            return true;
-        }
+    /// Divides the memory between unpacked blocks and the compressed files in the system's cache, and tells how much of the files there
+    /// is room for. If all of them fit there, they come first: to unpack a block again takes a tenth of a millisecond, and to read it from a
+    /// disk with an arm a hundred times as long. With such a disk they do so too if only a part of them fits: a cached byte of them
+    /// stands for several of what is unpacked.
+    fn divide(&self) -> (u64, bool) {
         let (all, files) = (crate::base::work::machine(), self.sizes()[1]);
-        let rest = all.saturating_sub(sys::own_memory() + all / 8);
-        let fits = files + all / 16 <= rest;
-        let most = if fits { ((rest - files) / BLOCK) as usize } else { self.half };
-        self.most.store(most.clamp(16, self.half), Relaxed);
-        fits
+        if cfg!(feature = "tiny-segments") {
+            return (files, true);
+        }
+        let (rest, least) = (all.saturating_sub(sys::own_memory() + all / 16), all / 16);
+        let fits = files + least <= rest;
+        let most = match () {
+            _ if fits => rest - files,
+            _ if FAR.load(Relaxed) => least,
+            _ => self.half as u64 * BLOCK,
+        };
+        self.most.store(((most / BLOCK) as usize).clamp(16, self.half), Relaxed);
+        (files.min(rest.saturating_sub(most)), fits)
     }
     /// Reads them all if the disk is slow to bring one.
     fn look_at(&self, pack: &Pack) {
@@ -580,8 +591,10 @@ impl Packs {
     }
     /// Has the compressed files read into the system's cache, if there is room for all of them. One after the other that takes a disk
     /// with an arm seconds, and block by block, as queries ask for them, minutes.
-    fn warm(&self) {
-        if !self.divide() {
+    fn warm(&self, again: bool) {
+        let (mut left, fits) = self.divide();
+        // (what doesn't fit would only push out what queries have brought since the first time)
+        if !fits && again {
             return;
         }
         // In between the arm goes to where queries need it. So it gets much at a time, but not more than they can wait for.
@@ -591,14 +604,13 @@ impl Packs {
             let Some((pack, _)) = self.files[slot].read().unwrap().clone() else { continue };
             let mut at = 0;
             // (a fault is told when somebody needs the block)
-            while !self.closed.load(Relaxed)
-                && at < pack.size
-            {
+            while !self.closed.load(Relaxed) && at < pack.size && left > 0 {
                 if at % LOT == 0 {
                     (0..LOT).step_by(b.len()).for_each(|i| sys::read_soon(&pack.file, at + i, b.len() as u64));
                 }
                 let Ok(n @ 1..) = pack.file.read_at(&mut b, at) else { break };
                 at += n as u64;
+                left = left.saturating_sub(n as u64);
             }
         }
     }
@@ -880,16 +892,14 @@ impl Packs {
         let me = self.clone();
         let run = move || {
             sys::patient(19);
-            // Files that have to be read again and again have no room after all. While there are ever more, at a start, it is soon.
-            let (mut pause, mut had) = (Duration::from_secs(10), 0);
+            let mut had = 0;
             loop {
                 std::thread::park();
-                let now = me.sizes()[1];
-                me.warm();
-                let rest = if now > had { Duration::from_millis(500) } else { pause };
-                if now == had {
-                    pause = (2 * pause).min(Duration::from_secs(600));
-                }
+                let (now, start) = (me.sizes()[1], Instant::now());
+                me.warm(now == had);
+                // Files that have to be read again and again have no room after all: that may take a tenth of the disk's time, not more.
+                // While there are ever more, at a start, the next time is soon.
+                let rest = if now > had { Duration::from_millis(500) } else { (10 * start.elapsed()).max(Duration::from_secs(1)) };
                 had = now;
                 let end = Instant::now() + rest;
                 while Instant::now() < end && !me.closed.load(Acquire) {

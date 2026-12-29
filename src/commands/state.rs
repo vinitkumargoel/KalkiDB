@@ -1,36 +1,36 @@
 //! What an administrator sets for the whole server: index filters, query settings, cluster parameters, the usual read and
 //! write concern and the block on writes.
 //! All but the index filters are kept in the config database.
-use crate::types::show::json;
 use crate::base::clock::now_ms;
 use crate::base::lock::Mutex;
 use crate::types::bson::*;
-use crate::commands::cmd::{Cx, Need, Spec, sort};
-use crate::types::collation;
+use crate::commands::cmd::{Cx, Need, Spec};
 use crate::base::err::*;
-use crate::engine::exec::{self, Query, Run};
-use crate::language::expr::Ex;
-use crate::language::query::{M, P};
+use crate::engine::exec;
 use crate::base::own::own;
 use crate::commands::rights::On;
 use crate::base::waits;
-use crate::commands::session::{self, CUSTOM, Concern, IMPLICIT, W};
-use crate::storage::store::{Coll, Db};
+use crate::commands::session::{self, CUSTOM, Concern, IMPLICIT};
+use crate::storage::store::Db;
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU8, Ordering::*};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-mod filters;
-mod system;
 mod concerns;
-mod settings;
+mod filters;
 mod parameters;
-pub use filters::*;
-pub use system::*;
-pub use concerns::*;
-pub use settings::*;
-use parameters::*;
+mod settings;
+mod system;
+#[cfg(feature = "embed")]
+pub use concerns::no_waiting;
+pub use concerns::{concerns, has_read_default, read_default};
+pub use filters::{allowed, allows, projection, query_shape, shape_of};
+pub use settings::{Setting, count_settings, list_settings, settings_for};
+pub use system::{keep, one, rows};
+use concerns::{CONCERNS_ID, Concerns, SETTINGS_OF_ALL, get_concerns, level, put_concerns, set_concerns};
+use filters::{Filter, clear_filters, clear_plans, list_filters, set_filter};
+use parameters::{CLUSTER_TABLE, cluster_value, get_parameter, put_parameter, set_parameter};
+use settings::{Settings, of_a_set, put_settings, remove_settings, set_settings};
 
 pub fn spec(name: &str) -> Option<Spec> {
     use Need::*;
