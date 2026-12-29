@@ -1,6 +1,7 @@
 //! In-memory B+tree of byte strings, packed for size. Every key ends in a 4-byte payload: the record id in a leaf,
 //! the child node in an inner node. A node stores the prefix its keys share once, then the key tails back to back.
 use crate::storage::lazy::{self, Item, Out, Pages, Table};
+use crate::storage::tight::Kind;
 use crate::base::work::Share;
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -65,6 +66,7 @@ impl Keys {
 /// Nodes in a piece of the file. Those made one after the other lie next to each other in the tree, too.
 const NEAR: usize = 16;
 impl Item for Node {
+    const KIND: Kind = Kind::Nodes;
     fn write(&self, o: &mut Vec<u8>) {
         o.push(self.leaf as u8);
         for x in [self.prev, self.next, self.prefix.len() as u32, self.ends.len() as u32] {
@@ -780,6 +782,10 @@ impl Tree {
     /// Reads all that is still in the file, if that has it.
     pub fn fill(&self) -> std::io::Result<()> {
         self.nodes.fill()
+    }
+    /// What may still be in the file.
+    pub fn table(&self) -> &dyn lazy::Fetch {
+        &self.nodes
     }
     /// See Table::same().
     pub fn same(&self, from: &std::sync::Arc<Pages>) -> [u64; 2] {

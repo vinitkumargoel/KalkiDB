@@ -167,7 +167,7 @@ impl<'a> Asking<'a> {
     /// The one value to look for, if it is a simple one and nobody wants to know what is read for it: a $lookup around this one, or
     /// explain.
     fn value(&self, run: &Run) -> Option<El<'a>> {
-        if run.reads.is_some() || run.explains {
+        if run.reads.is_some() || run.planned.explains {
             return None;
         }
         let mut e = El { t: DOC, key: b"", v: self.doc };
@@ -193,7 +193,7 @@ impl Join {
     }
     /// Runs a part of the inner pipeline, and learns what it reads. `run` finds the state of the query in what the part works with.
     pub fn watch<E, T>(&mut self, e: &mut E, run: impl Fn(&mut E) -> &mut Run, part: impl FnOnce(&mut Join, &mut E) -> Res<T>) -> Res<T> {
-        let (had, docs, varied) = (self.reads.len(), run(e).docs, work::chances());
+        let (had, docs, varied) = (self.reads.len(), run(e).count.docs, work::chances());
         // without a result to keep, only a $lookup around this one may want to know
         let outer = self.notes.then(|| run(e).reads.replace(std::mem::take(&mut self.reads)));
         let r = part(self, e);
@@ -206,7 +206,7 @@ impl Join {
         }
         self.varies |= work::chances() != varied;
         if self.scans {
-            self.looked += run.docs - docs;
+            self.looked += run.count.docs - docs;
         }
         r
     }
@@ -278,14 +278,14 @@ impl Join {
         let Some(c) = find_any(db, run, ns)?.filter(|c| !c.is_view() && !c.series) else { return Ok(None) };
         let d = c.look()?;
         // (its document may still have to come from the disk, which is not waited for with a lock held)
-        if d.rule.is_some() || d.loose || c.drop.load(std::sync::atomic::Ordering::Acquire) || d.lacks_id(&db.log, &id, &mut run.cold) {
+        if d.rule.is_some() || d.loose || c.drop.load(std::sync::atomic::Ordering::Acquire) || d.lacks_id(&db.log, &id, &mut run.limits.cold) {
             return Ok(None);
         }
         let mut o = EMPTY[..4].to_vec();
         if let Some(x) = d.find_id(&db.log, &id).and_then(|r| d.doc(&db.log, r)) {
             o.reserve(x.len() + 8);
             o.raw(DOC, b"0", x);
-            (run.docs, run.keys) = (run.docs + 1, run.keys + 1);
+            (run.count.docs, run.count.keys) = (run.count.docs + 1, run.count.keys + 1);
         }
         o.end(0);
         drop(d);
@@ -340,7 +340,7 @@ impl Join {
     /// The records among which a query finds all it is to find, if a table knows them. They are in the order of its plan.
     pub fn pick(&mut self, db: &Db, c: &Arc<Coll>, q: &Query, plan: &Plan, run: &mut Run) -> Res<Option<Vec<u32>>> {
         // an index that gives all documents in the order asked for reads as much, and few are sorted at once
-        self.scans = plan.whole(q);
+        self.scans = plan.reads_all(q);
         if !self.scans {
             return Ok(None);
         }
@@ -385,7 +385,7 @@ impl Join {
         }
         self.scans = false;
         self.used = self.used.saturating_add(1);
-        run.scans = run.scans.saturating_sub(1);
+        run.count.scans = run.count.scans.saturating_sub(1);
         Ok(Some(found))
     }
     /// Tables have been of little use: wait longer before the next.
@@ -413,7 +413,7 @@ impl Join {
             return Ok(false);
         }
         let (mut at, mut rids, mut mem, mut ok) = (Vec::with_capacity(count), Vec::with_capacity(count), Mem::default(), true);
-        Cursor::whole(c.clone()).each(db, run, &mut |rid, doc| {
+        Cursor::over_all(c.clone()).each(db, run, &mut |rid, doc| {
             let n = rids.len() as u64;
             hashes(&path, doc, &mut |h| at.push(h & !0xffff_ffff | n));
             rids.push(rid);
@@ -423,7 +423,7 @@ impl Join {
             ok = room(&mut mem, at.capacity() * 8 + rids.capacity() * 4) && (rids.len() != 256 || Join::fits(at.len() / 256 * 8 * count));
             Ok(ok)
         })?;
-        run.scans += 1;
+        run.count.scans += 1;
         if !ok {
             self.full = true;
             return Ok(false);

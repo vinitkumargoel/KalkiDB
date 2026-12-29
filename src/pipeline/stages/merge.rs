@@ -115,7 +115,7 @@ impl Merge {
                     }
                 };
                 match self.r.put(env, &c, &mut d, which, self.pipe.as_deref(), doc, vars) {
-                    Ok(true) => env.run.changes += 1,
+                    Ok(true) => env.run.writes.changes += 1,
                     Ok(false) => alone = true,
                     Err(e) if e.code == WAIT => {
                         again = Some((doc, vars));
@@ -435,7 +435,7 @@ impl Rules {
     #[allow(clippy::too_many_arguments)]
     fn put(&self, env: &mut Env, c: &Coll, d: &mut Data, which: Option<usize>, pipe: Option<&[Rewrite]>, doc: &[u8], vars: Option<&[u8]>) -> Res<bool> {
         let log = &env.db.log;
-        env.run.stored.get_or_insert(0);
+        env.run.writes.stored.get_or_insert(0);
         if let Matched::Pipe(p) = &self.matched {
             let none = |n: &str| vars.and_then(|d| get(d, n.as_bytes())).is_none();
             if let Some((n, _)) = self.lets.iter().find(|(n, _)| none(n) && uses(&El { t: ARRAY, key: b"", v: p }, &format!("$${n}"))) {
@@ -445,14 +445,14 @@ impl Rules {
         // written as an insert that may find a document, so that neither validationLevel "moderate" nor what is there
         // already excuses the new one
         let whole = self.missed == Missed::Insert && matches!(self.matched, Matched::Replace | Matched::Merge | Matched::Keep);
-        let fits_in = |d: &[u8]| if whole { fit(c, d, None, env.run.unchecked).map(drop).map_err(|e| self.failed(e)) } else { Ok(()) };
+        let fits_in = |d: &[u8]| if whole { fit(c, d, None, env.run.writes.unchecked).map(drop).map_err(|e| self.failed(e)) } else { Ok(()) };
         let Some(rid) = self.find(env, d, which, doc)? else {
             if self.missed != Missed::Insert {
                 return Ok(false);
             }
             let mut buf = vec![];
-            store(c, d, log, None, ready(doc, true, &mut buf)?, env.run.unchecked).map_err(|e| self.failed(e))?;
-            *env.run.stored.get_or_insert(0) += 1;
+            store(c, d, log, None, ready(doc, true, &mut buf)?, env.run.writes.unchecked).map_err(|e| self.failed(e))?;
+            *env.run.writes.stored.get_or_insert(0) += 1;
             return Ok(true);
         };
         if let Some(id) = get(doc, b"_id").filter(|id| matches!(id.t, ARRAY | REGEX | UNDEF) && matches!(self.matched, Matched::Replace | Matched::Merge)) {
@@ -461,7 +461,7 @@ impl Rules {
         let u = match (&self.matched, pipe) {
             (Matched::Fail, _) => {
                 let mut buf = vec![];
-                return store(c, d, log, None, ready(doc, true, &mut buf)?, env.run.unchecked).map_err(|e| self.failed(e));
+                return store(c, d, log, None, ready(doc, true, &mut buf)?, env.run.writes.unchecked).map_err(|e| self.failed(e));
             }
             (Matched::Keep, _) => return fits_in(doc).map(|()| true),
             (Matched::Replace, _) => Update::Replace(doc.to_vec(), true),
@@ -487,7 +487,7 @@ impl Rules {
             if log.replicated() {
                 oplog::by(Some(&u));
             }
-            store(c, d, log, Some((rid, old)), &new, env.run.unchecked).map_err(|e| self.failed(e))?;
+            store(c, d, log, Some((rid, old)), &new, env.run.writes.unchecked).map_err(|e| self.failed(e))?;
         }
         Ok(true)
     }

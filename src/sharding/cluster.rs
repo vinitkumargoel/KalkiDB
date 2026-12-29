@@ -2,22 +2,21 @@
 //! change to that. Their primary alone makes changes, one at a time for each namespace, in the same steps: it notes the change,
 //! tells the shards that have the data, has the data copied while writes go on, has writes and then reads held back, and
 //! commits. Who takes over after a failure undoes a change that was not committed simply by asking (see `routing`).
-use crate::commands::table::{AtRouter, Command, Handler, Need, row, CONFIG, WRITES};
-use crate::pipeline::stage::Stage;
-use crate::types::bson::*;
-use crate::commands::cmd::{Cx, Server};
-use crate::sharding::balance;
 use crate::base::err::*;
-use crate::types::show::json;
 use crate::base::hash::hex;
+use crate::base::work;
+use crate::commands::cmd::{Cx, Server};
+use crate::commands::table::{AtRouter, CONFIG, Command, Handler, Need, WRITES, row};
+use crate::commands::state;
+use crate::language::query;
+use crate::pipeline::stage::Stage;
+use crate::sharding::balance;
 use crate::sharding::mesh::{self, Mesh, Set};
 use crate::sharding::moving;
-use crate::storage::oplog;
-use crate::language::query;
-use crate::sharding::route::{Key, Route, Table};
+use crate::sharding::route::{Route, Table};
 use crate::sharding::shard::{self, put_majority};
-use crate::storage::store::internal_db;
-use crate::{commands::state, base::work};
+use crate::storage::oplog;
+use crate::types::bson::*;
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -27,13 +26,13 @@ mod collections;
 mod moves;
 mod shards;
 mod zones;
-use chunks::*;
-use collections::*;
-use moves::*;
-use shards::*;
-use zones::*;
 pub use chunks::{divide, give, join, middle, named};
 pub use collections::{check_key, listed_uuid, prefixes, serves};
+use chunks::{merge, move_chunk, split};
+use collections::{refine, shard_collection};
+use moves::{carry_out, drop_collection, drop_database, move_collection, move_primary, rename, reshard, unshard};
+use shards::{add_shard, create_database, enable_sharding, list_shards, remove_shard, shard_map};
+use zones::{add_zone, check, remove_zone, zone_range};
 
 const LONG: Duration = Duration::from_secs(3600);
 const SHORT: Duration = Duration::from_secs(20);
@@ -47,7 +46,6 @@ const fn of_cluster(name: &'static str, run: Handler, need: Need, options: &'sta
 const fn for_members(name: &'static str, run: Handler) -> Command {
     row(name, run, Need::Cluster("internal")).with(WRITES).only_at(CONFIG)
 }
-/// What config servers have beside the commands of every server.
 /// What config servers have beside the commands of every server.
 pub const COMMANDS: &[Command] = &[
     for_members("_users", super::permit::users_of),
@@ -87,54 +85,56 @@ pub const COMMANDS: &[Command] = &[
 // ---- one change at a time ----
 
 /// What is held, and by how many that share it. 0: by one alone.
-static BUSY: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
-static IDLE: Condvar = Condvar::new();
+#[derive(Default)]
+pub struct Holds {
+    busy: Mutex<HashMap<String, usize>>,
+    idle: Condvar,
+}
 /// The right to change a namespace.
-pub struct Hold(String);
-impl Hold {
+pub struct Hold<'a>(&'a Holds, String);
+impl<'a> Hold<'a> {
     /// What was decided about the namespace before has been carried out by then: until that, a shard may have the old
     /// collection under the name, and a copy of that would lose what the others have.
-    pub fn new(ns: &str) -> Res<Hold> {
-        let one = Hold::get(ns, false)?;
-        finish(|d| waits_for(d, ns) || !ns.contains('.') && opt_str(d, "ns").is_some_and(|n| n.split('.').next() == Some(ns)))?;
+    pub fn new(srv: &'a Server, ns: &str) -> Res<Hold<'a>> {
+        let one = Hold::get(srv, ns, false)?;
+        finish(srv, |d| waits_for(d, ns) || !ns.contains('.') && opt_str(d, "ns").is_some_and(|n| n.split('.').next() == Some(ns)))?;
         Ok(one)
     }
     /// Keeps a database where it is while one of its collections changes. Others may do the same. Comes before the hold on
     /// the collection.
-    pub fn share(ns: &str) -> Res<Hold> {
+    pub fn share(srv: &'a Server, ns: &str) -> Res<Hold<'a>> {
         let db = ns.split('.').next().unwrap();
-        let one = Hold::get(db, true)?;
-        finish(|d| waits_for(d, db))?;
+        let one = Hold::get(srv, db, true)?;
+        finish(srv, |d| waits_for(d, db))?;
         Ok(one)
     }
-    fn get(ns: &str, share: bool) -> Res<Hold> {
-        let mut b = BUSY.lock().unwrap();
+    fn get(srv: &'a Server, ns: &str, share: bool) -> Res<Hold<'a>> {
+        let holds = &srv.cluster().holds;
+        let mut all = holds.busy.lock().unwrap();
         loop {
-            let all = b.get_or_insert_default();
             match all.get_mut(ns) {
                 None => _ = all.insert(ns.into(), share as usize),
                 Some(n) if share && *n > 0 => *n += 1,
                 Some(_) => {
-                    drop(IDLE.wait_timeout(b, Duration::from_millis(50)).unwrap());
+                    drop(holds.idle.wait_timeout(all, Duration::from_millis(50)).unwrap());
                     work::look()?;
-                    b = BUSY.lock().unwrap();
+                    all = holds.busy.lock().unwrap();
                     continue;
                 }
             }
-            return Ok(Hold(ns.into()));
+            return Ok(Hold(holds, ns.into()));
         }
     }
 }
-impl Drop for Hold {
+impl Drop for Hold<'_> {
     fn drop(&mut self) {
-        let mut b = BUSY.lock().unwrap_or_else(|e| e.into_inner());
-        let all = b.get_or_insert_default();
-        match all.get_mut(&self.0) {
+        let mut all = self.0.busy.lock().unwrap_or_else(|e| e.into_inner());
+        match all.get_mut(&self.1) {
             Some(n) if *n > 1 => *n -= 1,
-            _ => _ = all.remove(&self.0),
+            _ => _ = all.remove(&self.1),
         }
-        drop(b);
-        IDLE.notify_all();
+        drop(all);
+        self.0.idle.notify_all();
     }
 }
 
@@ -142,8 +142,7 @@ fn waits_for(d: &[u8], ns: &str) -> bool {
     get(d, b"wait").iter().flat_map(|a| a.items()).any(|e| e.as_str() == Some(ns))
 }
 /// Carries out what has been decided, as far as it is still to be done.
-fn finish(which: impl Fn(&[u8]) -> bool) -> Res<()> {
-    let srv = mesh::srv().unwrap();
+fn finish(srv: &Server, which: impl Fn(&[u8]) -> bool) -> Res<()> {
     for d in rows(srv, "ddl", EMPTY)?.iter().filter(|d| which(d)) {
         carry_out(&Boss::new(srv)?, d)?;
     }
@@ -198,7 +197,7 @@ fn now_ts(srv: &Server) -> u64 {
 
 /// The primary of the config servers at work.
 pub struct Boss<'a> {
-    srv: &'a Server,
+    pub srv: &'a Server,
     m: &'a Mesh,
     own: Arc<Set>,
 }
@@ -207,7 +206,7 @@ impl<'a> Boss<'a> {
         if !srv.db.log.can_write() {
             return err(NOT_PRIMARY, "not primary");
         }
-        let b = Boss { srv, m: srv.mesh.as_ref().unwrap(), own: shard::own_set(srv)? };
+        let b = Boss { srv, m: srv.cluster(), own: shard::own_set(srv)? };
         b.m.learn(&b.shards()?)?;
         Ok(b)
     }
@@ -217,7 +216,7 @@ impl<'a> Boss<'a> {
             put_majority(o);
             o.str("$db", "config");
         });
-        self.own.ask(&d, SHORT).and_then(|d| shard::no_write_error(d.clone()).map(|_| d))
+        self.own.ask(&d, SHORT).and_then(|d| mesh::no_write_error(d.clone()).map(|_| d))
     }
     pub fn write(&self, w: &Edit) -> Res<i64> {
         self.run(|o| w.put(o)).map(|d| opt_int(&d, "n", 0))
@@ -310,7 +309,7 @@ impl<'a> Boss<'a> {
                 }
                 o.str("$db", if end { "admin" } else { "config" });
             });
-            self.own.ask(&d, SHORT).and_then(|d| shard::no_write_error(d.clone()).map(|_| d))
+            self.own.ask(&d, SHORT).and_then(|d| mesh::no_write_error(d.clone()).map(|_| d))
         };
         if let Some((ns, id)) = guard {
             let q = doc(|o| {
@@ -691,9 +690,9 @@ pub fn run(srv: &Arc<Server>) {
             let names: Vec<String> = get(&d, b"wait").iter().flat_map(|a| a.items()).filter_map(|e| e.as_str().map(str::to_string)).chain(opt_str(&d, "ns").map(str::to_string)).collect();
             {
                 // whoever decided it may be at it; a copy bears the name of what it is a copy of
-                let b = BUSY.lock().unwrap();
+                let all = srv.cluster().holds.busy.lock().unwrap();
                 let own = opt_str(&d, "ns").and_then(|n| n.split_once(".system.resharding.")).map(|x| format!("{}.", x.0));
-                if b.as_ref().is_some_and(|b| b.keys().any(|h| names.contains(h) || own.as_ref().is_some_and(|o| h.starts_with(o)))) {
+                if all.keys().any(|h| names.contains(h) || own.as_ref().is_some_and(|o| h.starts_with(o))) {
                     continue;
                 }
             }
@@ -703,4 +702,3 @@ pub fn run(srv: &Arc<Server>) {
         }
     }
 }
-

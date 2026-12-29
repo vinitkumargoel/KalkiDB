@@ -98,7 +98,7 @@ fn serve() {
     let start = Instant::now();
     let (db, repl) = open(&o, there);
     let clients = o.clients.unwrap_or(i64::MAX).min((files / 5 * 4).min(MOST_CLIENTS) as i64);
-    let mesh = (o.part != Part::None).then(|| mesh::Mesh::new(o.part, o.config.take()));
+    let mesh = (o.part != Part::None).then(|| mesh::Mesh::new(o.part, o.config.as_deref(), &db).unwrap_or_else(|e| quit(format!("--configdb {}", e.msg))));
     let srv = Arc::new(Server::new(db, repl, o.auth, o.port, tls, clients, mesh));
     if o.part != Part::None {
         mesh::meet(&srv);

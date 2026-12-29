@@ -167,7 +167,7 @@ pub(super) fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let batch = opt_int(b, "batchSize", 101);
     fits(&q.filter, coll.as_deref(), &ns, true)?;
     let Some(coll) = coll else {
-        cx.run.plan.push_str("EOF");
+        cx.run.planned.summary.push_str("EOF");
         return open_cursor(cx, Kind::List(vec![], 0), ns, 0, true, false, o);
     };
     let rids = opt_bool(b, "showRecordId", false) && !q.keys && !get(opt_doc(b, "projection"), b"$recordId").is_some_and(|e| !e.truthy());
@@ -221,23 +221,23 @@ fn find_by_id(cx: &mut Cx, id: &El, coll: Option<Arc<Coll>>, ns: &str, o: &mut V
     };
     let c = o.begin_el(DOC, b"cursor");
     let a = o.begin_el(ARRAY, b"firstBatch");
-    cx.run.plan.push_str("IDHACK");
+    cx.run.planned.summary.push_str("IDHACK");
     if let Some(coll) = coll {
         let mut d = coll.look()?;
         let mut tries = 0;
-        while tries < exec::TRIES && d.lacks_id(log, id, &mut cx.run.cold) {
+        while tries < exec::TRIES && d.lacks_id(log, id, &mut cx.run.limits.cold) {
             drop(d);
             cx.run.tick(0)?;
             d = coll.look()?;
             tries += 1;
         }
         if let Some(rid) = d.find_id(log, id) {
-            cx.run.keys = 1;
+            cx.run.count.keys = 1;
             o.raw(DOC, b"0", &[]);
             let doc = d.doc(log, rid).unwrap();
             crate::base::spare::room(o, doc.len() + 64);
             exec::emit(doc, &proj, &M::True, o).map_err(|e| e.during("find", ns))?;
-            cx.run.docs = 1;
+            cx.run.count.docs = 1;
             cx.tally.nret = 1;
         }
     }

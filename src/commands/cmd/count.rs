@@ -41,7 +41,7 @@ impl Clock {
 /// Counts a command that is over, and shows it to those who watch. `len`: the size of its reply.
 pub(super) fn note(turn: &Turn, cx: &mut Cx, failed: Option<&Err>, len: usize) {
     count_kind(cx, failed);
-    if cx.run.new.is_some() && failed.is_none() {
+    if cx.run.planned.new.is_some() && failed.is_none() {
         seen::plan(cx);
     }
     count_reading(turn, cx, failed);
@@ -115,8 +115,8 @@ fn count_error(cx: &Cx, e: &Err) {
 /// The documents and keys that it read and changed.
 fn count_work(cx: &Cx) {
     if cx.name != "explain" {
-        cx.stats.add(status::SCANS, cx.run.scans);
-        cx.stats.add(status::SORTS, cx.run.sorts);
+        cx.stats.add(status::SCANS, cx.run.count.scans);
+        cx.stats.add(status::SORTS, cx.run.count.sorts);
     }
     if cx.command.sort == Sort::Command {
         return;
@@ -127,8 +127,8 @@ fn count_work(cx: &Cx) {
     if cx.command.sort == Sort::Read || cx.command.op == Op::Other {
         cx.stats.add(status::DOCS + 3, cx.tally.nret as u64);
     }
-    cx.stats.add(status::KEYS_SEEN, cx.run.keys);
-    cx.stats.add(status::DOCS_SEEN, cx.run.docs);
+    cx.stats.add(status::KEYS_SEEN, cx.run.count.keys);
+    cx.stats.add(status::DOCS_SEEN, cx.run.count.docs);
 }
 /// How much each collection is used, for top.
 fn count_usage(turn: &Turn, cx: &Cx, failed: Option<&Err>) {
@@ -147,8 +147,8 @@ fn count_usage(turn: &Turn, cx: &Cx, failed: Option<&Err>) {
     USED.with_borrow(|u| {
         let Some(u) = u else { return };
         u.count(kind, each, turn.clock.took());
-        if cx.run.scans > 0 {
-            u.add(2 * USES.len(), cx.run.scans);
+        if cx.run.count.scans > 0 {
+            u.add(2 * USES.len(), cx.run.count.scans);
         }
     });
 }

@@ -1,8 +1,8 @@
 //! Several threads read a large collection for one pipeline.
 use crate::base::{crew::{self, Crew, Slice}, err::*, work};
-use crate::engine::exec::{Cursor, Run};
+use crate::engine::exec::{Cursor, Limits, Run};
 use crate::language::{acc::{self, AccDef}, expr};
-use crate::storage::{cols::Reads, store::Db};
+use crate::storage::{cols::{Asking, Reads}, store::Db};
 use crate::types::bson::*;
 use crate::pipeline::{columns::Soon, docs::docs, env::Env, groups::Groups, part::{Listed, Part}, pipe::{Op, Pipe, Work, settle}, reads::scripts, stage::Stage};
 use std::sync::atomic::AtomicBool;
@@ -32,13 +32,13 @@ impl Reader<'_> {
             }
             let Some(Op { w: Work::Part(p, all), .. }) = self.pipe.ops.last_mut() else { return Slice::Odd };
             p.clear(Some(all));
-            let looked = self.run.docs;
+            let looked = self.run.count.docs;
             let r = pour(self.db, &mut self.cu, &mut self.run, &mut self.pipe, self.aside);
             let Some(Op { w: Work::Part(p, _), .. }) = self.pipe.ops.last_mut() else { return Slice::Odd };
             if r.is_err() && p.again() {
                 continue;
             }
-            p.docs = self.run.docs - looked;
+            p.docs = self.run.count.docs - looked;
             if r.and_then(|_| p.full()).is_err() {
                 return Slice::Odd;
             }
@@ -115,14 +115,14 @@ pub(super) fn together(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env, soon: &m
     let (aside, few) = (stages.iter().any(Stage::aside), pipe.few.clone());
     let (all, spare, stop) = (Listed::new(&accs), Mutex::new(vec![]), Arc::new(AtomicBool::new(false)));
     let (db, cursor) = (env.db, cu.again());
-    let (deadline, flags) = (env.run.deadline, env.run.killed.iter().chain(&env.run.gone).cloned().collect::<Vec<_>>());
+    let (deadline, flags) = (env.run.limits.deadline, env.run.limits.killed.iter().chain(&env.run.limits.gone).cloned().collect::<Vec<_>>());
     // that this command reads the collection is noted once, not by each helper
     cu.aid(env.db, env.run, Reads::All)?;
-    let columned = env.run.columned;
+    let columned = env.run.columns.columned;
     let reader = || {
         let mut pipe = Pipe { few: few.clone(), ..Pipe::new(stages.clone()) };
         pipe.ops[at].w = Work::Part(Box::default(), all.clone());
-        Reader { db, cu: cursor.again(), pipe, run: Run { deadline, killed: Some(stop.clone()), columned, ..Run::default() }, aside, spare: &spare }
+        Reader { db, cu: cursor.again(), pipe, run: Run { limits: Limits { deadline, killed: Some(stop.clone()), ..Limits::default() }, columns: Asking { columned, ..Asking::default() }, ..Run::default() }, aside, spare: &spare }
     };
     let (own, rule, now, cluster) = (crate::base::own::own(), crate::types::collation::current(), expr::now(), expr::cluster_time());
     let helper = || {
@@ -144,7 +144,7 @@ pub(super) fn together(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env, soon: &m
         let op = &mut pipe.ops[at];
         match p.filter(|p| p.current(&all)) {
             Some(mut p) => {
-                env.run.docs += p.docs;
+                env.run.count.docs += p.docs;
                 receive(op, &p, &accs, &all)?;
                 p.clear(None);
                 spare.lock().unwrap().push(p);

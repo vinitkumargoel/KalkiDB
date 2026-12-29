@@ -25,7 +25,7 @@ mod system;
 #[cfg(feature = "embed")]
 pub use concerns::no_waiting;
 pub use concerns::{concerns, has_read_default, read_default};
-pub use filters::{allowed, allows, projection, query_shape, shape_of};
+pub use filters::{OfServer, projection, query_shape, shape_of};
 pub use settings::{Setting, count_settings, list_settings, settings_for};
 pub use system::{keep, one, rows};
 use concerns::{CONCERNS_ID, Concerns, SETTINGS_OF_ALL, get_concerns, level, put_concerns, set_concerns};
@@ -121,14 +121,15 @@ pub fn start(cx: &mut Cx) -> Res<()> {
             "aggregate" => format!("Executor error during aggregate command on namespace: {}.{} :: caused by :: ", cx.db, cx.arg.as_str().unwrap_or("")),
             _ => String::new(),
         };
-        cx.run.blocked = Some(format!("{at}User writes blocked, reason: {}", own().state.blocked.read().unwrap()).into());
+        cx.run.writes.blocked = Some(format!("{at}User writes blocked, reason: {}", own().state.blocked.read().unwrap()).into());
         structure(cx)?;
     }
     if in_use(SETTINGS) && matches!(cx.name, "find" | "aggregate" | "distinct") {
-        cx.run.settings = settings_for(cx.name, cx.body, cx.db);
-        if cx.run.settings.as_ref().is_some_and(|s| s.reject) {
+        let set = settings_for(cx.name, cx.body, cx.db);
+        if set.as_ref().is_some_and(|s| s.reject) {
             return err(QUERY_REJECTED_BY_SETTINGS, "Query rejected by admin query settings");
         }
+        cx.run.settings = set.map(|s| s as _);
     }
     Ok(())
 }

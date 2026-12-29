@@ -40,10 +40,10 @@ impl Sorting {
     pub(in crate::pipeline) fn give(self, mem: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<()> {
         let Sorting { mut held, top, mut runs, .. } = self;
         if let Some(e) = env {
-            e.run.sorts += 1;
+            e.run.count.sorts += 1;
             if runs.is_some() {
                 held.spill(&mut runs, &e.db.log)?;
-                e.run.spills += runs.as_ref().map_or(0, Runs::count);
+                e.run.count.spills += runs.as_ref().map_or(0, Runs::count);
             }
         }
         if let Some(r) = runs {

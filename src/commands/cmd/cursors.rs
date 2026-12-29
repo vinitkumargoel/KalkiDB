@@ -137,12 +137,12 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         if cx.srv.auth {
             cur.needs = if cx.name == "find" { vec![(cx.db.into(), cx.arg.as_str().unwrap_or("").into(), "find")] } else { std::mem::take(&mut cx.needs) };
         }
-        cur.plan = cx.run.plan.clone();
+        cur.plan = cx.run.planned.summary.clone();
         // the profiler may be turned on while the cursor is open
         cur.command = shown(cx.command, cx.body);
         cx.record.cursor.0 = id;
         cur.batches = 1;
-        cur.left = cx.run.deadline.filter(|_| !cur.waits).map(|d| d.saturating_duration_since(Instant::now()));
+        cur.left = cx.run.limits.deadline.filter(|_| !cur.waits).map(|d| d.saturating_duration_since(Instant::now()));
         cur.rest();
         cx.srv.cursors.lock().unwrap().insert(id, cur);
         cx.stats.add(status::CURSORS, 1);
@@ -159,7 +159,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
     if !lead || bulk {
         o.str("ns", &ns);
     }
-    if let Some(t) = time.filter(|_| cx.run.plan != "EOF") {
+    if let Some(t) = time.filter(|_| cx.run.planned.summary != "EOF") {
         o.raw(TS, b"atClusterTime", &t.to_le_bytes());
     }
     o.end(c);
@@ -502,11 +502,11 @@ fn resume(cx: &mut Cx, id: i64, cur: &mut Cur) -> Res<()> {
     if cur.waits {
         // with other members that rings those who wait, this command too, and happens after each flush anyway
         cx.srv.repl.iter().filter(|r| !r.several()).for_each(|r| r.commit(cx.srv));
-        cx.run.deadline = None;
+        cx.run.limits.deadline = None;
         work::until(None); // or a moment's delay ends the cursor
     } else if let Some(left) = cur.left {
-        cx.run.deadline = Some(Instant::now() + left);
-        work::until(cx.run.deadline);
+        cx.run.limits.deadline = Some(Instant::now() + left);
+        work::until(cx.run.limits.deadline);
         failpoint::time()?;
     }
     cx.streaming = matches!(&cur.kind, Kind::Agg(a) if a.token().is_some());
@@ -514,11 +514,11 @@ fn resume(cx: &mut Cx, id: i64, cur: &mut Cur) -> Res<()> {
         failpoint::cursor()?;
     }
     work::pin();
-    cx.run.budget = i64::MAX;
+    cx.run.limits.budget = i64::MAX;
     expr::set_now(cur.now);
     cx.srv.db.any(&cur.ns)?; // counts for top
     cx.record.ns = Some(cur.ns.clone());
-    cx.run.plan = cur.plan.clone();
+    cx.run.planned.summary = cur.plan.clone();
     if cx.run.pooled()
         && let Some(i) = cx.srv.ops.find(|i| i.conn == cx.sess.id)
     {
@@ -534,7 +534,7 @@ fn resume(cx: &mut Cx, id: i64, cur: &mut Cur) -> Res<()> {
 /// Keeps the cursor for the next batch. An empty one of a cursor that waits for more makes the command wait.
 fn put_back(cx: &mut Cx, id: i64, mut cur: Box<Cur>, wait: Option<Duration>, turn: u64, stands: Option<(Arc<Coll>, u64)>) -> Res<()> {
     cur.used = Instant::now();
-    cur.left = cur.left.and(cx.run.deadline).map(|d| d.saturating_duration_since(cur.used));
+    cur.left = cur.left.and(cx.run.limits.deadline).map(|d| d.saturating_duration_since(cur.used));
     let tells = if let Kind::Agg(a) = &mut cur.kind { a.tells(cx.tally.nret > 0) } else { false };
     // (the shard of a router's tailable cursor has waited this long already)
     let waits = cx.tally.nret == 0 && cur.waits && !tells && !matches!(cur.kind, Kind::Far(..));
@@ -550,7 +550,7 @@ fn put_back(cx: &mut Cx, id: i64, mut cur: Box<Cur>, wait: Option<Duration>, tur
     {
         let mut all = cx.srv.cursors.lock().unwrap();
         // whoever ended it meanwhile did not find it there
-        if cx.run.killed.as_ref().is_some_and(|k| k.load(SeqCst)) {
+        if cx.run.limits.killed.as_ref().is_some_and(|k| k.load(SeqCst)) {
             return err(INTERRUPTED, "operation was interrupted");
         }
         cur.rest();

@@ -347,7 +347,7 @@ impl Stream {
             out.doc("fullDocument", r.data);
         }
         put_ns(out, "ns", &at);
-        let id = get(r.data, b"_id").unwrap_or(El::MISSING);
+        let id = get(r.doc(), b"_id").unwrap_or(El::MISSING);
         match p.key {
             Some(k) => out.doc("documentKey", k),
             None => out.doc("documentKey", &crate::storage::mvcc::only_id(&id)),

@@ -214,12 +214,12 @@ impl<'a> Turn<'a> {
     /// Sets the clocks and limits of a command that begins.
     fn begin(cx: &mut Cx<'a>, pooled: bool, test: bool, mark: usize) -> Turn<'a> {
         let srv = cx.srv;
-        cx.run.unchecked = matches!(cx.name, "aggregate" | "mapReduce") && opt_bool(cx.body, "bypassDocumentValidation", false);
+        cx.run.writes.unchecked = matches!(cx.name, "aggregate" | "mapReduce") && opt_bool(cx.body, "bypassDocumentValidation", false);
         let clock = count::Clock::start(cx, pooled);
         let listed = if pooled {
             Some(enlist(cx, clock.before))
         } else {
-            cx.run.budget = work::share(BUDGET);
+            cx.run.limits.budget = work::share(BUDGET);
             None
         };
         USED.with_borrow_mut(|u| *u = None);
@@ -304,8 +304,8 @@ impl<'a> Turn<'a> {
 /// Puts a command where currentOp finds it and killOp can end it.
 pub(super) fn enlist<'a>(cx: &mut Cx<'a>, before: Duration) -> Listed<'a> {
     let (srv, killed) = (cx.srv, Arc::new(AtomicBool::new(false)));
-    cx.run.killed = Some(killed.clone());
-    cx.run.gone = cx.command.has(ENDS_WITH_CLIENT).then(|| cx.sess.gone.clone());
+    cx.run.limits.killed = Some(killed.clone());
+    cx.run.limits.gone = cx.command.has(ENDS_WITH_CLIENT).then(|| cx.sess.gone.clone());
     let whole = if matches!(cx.name, "aggregate" | "currentOp") { "$cmd.aggregate" } else { "$cmd" };
     let coll = if cx.name == "getMore" { opt_str(cx.body, "collection") } else { cx.arg.as_str().filter(|_| cx.name != "drop") };
     srv.ops.enlist(|id| OpInfo {

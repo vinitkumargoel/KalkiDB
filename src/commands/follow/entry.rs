@@ -35,7 +35,7 @@ fn put_op(r: &Rec, flags: u32, p: &Parts, n: Option<&Named>, o: &mut Vec<u8>) {
     if let Some(k) = p.key.filter(|_| kind != DELETE) {
         o.doc("o2", k);
     } else if kind != DELETE
-        && let Some(id) = get(r.data, b"_id")
+        && let Some(id) = get(r.doc(), b"_id")
     {
         o.doc("o2", &crate::storage::mvcc::only_id(&id));
     }

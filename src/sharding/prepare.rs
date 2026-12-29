@@ -440,7 +440,7 @@ fn again(srv: &Server, snap: Snap, ops: &[u8]) -> Res<Open> {
         }
     }
     changed(&c).iter().for_each(|x| _ = x.promised.fetch_add(1, AcqRel));
-    let shard = &srv.mesh.as_ref().unwrap().shard;
+    let shard = &srv.cluster().shard;
     let passes = names.iter().flat_map(|n| [shard.hold(n), shard.hold(n.split('.').next().unwrap())]).collect();
     Ok(Open { view: View { snap, txn: Some(Arc::new(c)), told: false }, started: Instant::now(), level: String::new(), api: String::new(), passes })
 }
@@ -554,7 +554,7 @@ fn common(srv: &Server, ts: u64, term: i64) -> Res<()> {
 }
 /// Sends a command to several shards at once, and again to those whose primary changed meanwhile.
 fn send(srv: &Server, shards: &[String], most: Duration, body: &[u8]) -> Vec<Res<Vec<u8>>> {
-    let m = srv.mesh.as_ref().unwrap();
+    let m = srv.cluster();
     let end = Instant::now() + most;
     let sent: Vec<_> = shards
         .iter()
@@ -578,7 +578,7 @@ fn send(srv: &Server, shards: &[String], most: Duration, body: &[u8]) -> Vec<Res
 fn vote(srv: &Server, run: &Charge, shards: &[String]) -> Res<u64> {
     let (db, part) = (&srv.db, &run.part);
     let term = srv.repl.as_ref().map_or(0, |r| r.term());
-    let me = srv.mesh.as_ref().unwrap().shard.name(srv)?;
+    let me = srv.cluster().shard.name(srv)?;
     let ask = |name: &str| {
         doc(|o| {
             put_part(o, name, part);
@@ -587,7 +587,7 @@ fn vote(srv: &Server, run: &Charge, shards: &[String]) -> Res<u64> {
             }
             o.i64("term", term);
             put_majority(o);
-            mesh::put_clock(o);
+            srv.cluster().clock().put(o);
             o.str("$db", "admin");
         })
     };
@@ -629,7 +629,7 @@ fn tell(srv: &Server, part: &SessionPart, at: u64, shards: &[String]) -> bool {
         put_part(o, "_decide", part);
         o.raw(TS, b"at", &at.to_le_bytes());
         put_majority(o);
-        mesh::put_clock(o);
+        srv.cluster().clock().put(o);
         o.str("$db", "admin");
     });
     let all = send(srv, shards, Duration::from_secs(10), &b).iter().all(|r| r.is_ok());
@@ -698,7 +698,7 @@ pub fn tend(srv: &Server) -> Res<()> {
         drop(s);
         let b = doc(|o| {
             put_part(o, "_outcome", &part);
-            mesh::put_clock(o);
+            srv.cluster().clock().put(o);
             o.str("$db", "admin");
         });
         let r = send(srv, &[by], Duration::from_secs(5), &b).pop().unwrap_or_else(|| err(INTERNAL_ERROR, ""));
