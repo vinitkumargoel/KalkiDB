@@ -1,5 +1,5 @@
 // Preloaded into the server by crash.py. Keeps, in $SHADOW, only what a disk holds after a power cut: the content files
-// had when they were last flushed. Build: cc -shared -fPIC -O2 -o powercut.so powercut.c -ldl
+// had when they were last flushed. With $SLOWFLUSH each flush takes so many microseconds longer, as on a hard disk. Build: cc -shared -fPIC -O2 -o powercut.so powercut.c -ldl
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <dlfcn.h>
@@ -55,6 +55,7 @@ static void keep(int fd) {
     if (renamed) rename(to, whole);
 }
 static int flush(const char *name, int fd) {
+    if (getenv("SLOWFLUSH")) usleep(atoi(getenv("SLOWFLUSH")));
     int r = ((int (*)(int))dlsym(RTLD_NEXT, name))(fd);
     pthread_mutex_lock(&lock);
     keep(fd);
