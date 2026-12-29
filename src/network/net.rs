@@ -161,18 +161,15 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) -> bool {
             return false;
         }
     };
-    let n = srv.conns.fetch_add(1, Relaxed) + 1;
-    if n > srv.max_conns || sock.set_nonblocking(true).is_err() || sock.set_nodelay(true).is_err() {
-        srv.conns.fetch_sub(1, Relaxed);
-        srv.refused.fetch_add(1, Relaxed);
+    if !srv.clients.arrives() || sock.set_nonblocking(true).is_err() || sock.set_nodelay(true).is_err() {
+        srv.clients.refuse();
         return true; // closes it: descriptors have to be left for the data files
     }
     sys::keep_alive(&sock);
-    let id = srv.conns_made.fetch_add(1, Relaxed) + 1;
     let gone = Arc::new(AtomicBool::new(false));
     let server = sock.local_addr().map_or(addr.ip(), |a| a.ip()).to_canonical();
     let who = Arc::new(Who { addr: addr.to_string(), about: Default::default() });
-    srv.clients.lock().unwrap().insert(id, who.clone());
+    let id = srv.clients.enter(&who);
     let client = addr.ip().to_canonical();
     // who comes from this machine may make the first user
     let sess = Session { id, client, server, gone: gone.clone(), ..Session::new(who, client.is_loopback(), false) };
@@ -227,7 +224,7 @@ pub fn serve(srv: Arc<Server>, listeners: Vec<TcpListener>, threads: usize, pars
     let pool = Pool::open(&srv)?;
     {
         let all = all.clone();
-        let _ = srv.bell.set(Box::new(move |every| ring(&all, every)));
+        srv.bell.set(move |every| ring(&all, every));
     }
     jobs.into_iter().try_for_each(|j| j.start(&srv).map(|_| ()))?;
     jobs::start_own(&srv, &all)?;

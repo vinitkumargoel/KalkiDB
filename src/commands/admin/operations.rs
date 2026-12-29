@@ -15,7 +15,7 @@ use std::sync::atomic::Ordering::*;
 use super::signin::put_users;
 
 fn ops(cx: &Cx, all: bool) -> Vec<Arc<OpInfo>> {
-    cx.srv.ops.lock().unwrap().values().filter(|i| all || !cx.srv.auth || i.users == cx.sess.users).cloned().collect()
+    cx.srv.ops.those(|i| all || !cx.srv.auth || i.users == cx.sess.users)
 }
 /// The open transactions that wait for their client.
 pub(super) fn idle_docs(cx: &Cx, all: bool, me: &str, o: &mut Vec<u8>) {
@@ -147,8 +147,7 @@ pub(super) fn running(cx: &Cx, all: bool, idle: bool) -> Vec<Vec<u8>> {
         v.push(x);
     }
     if idle {
-        let clients: Vec<_> = cx.srv.clients.lock().unwrap().iter().filter(|(id, _)| !ops.iter().any(|i| i.conn == **id)).map(|(id, w)| (*id, w.clone())).collect();
-        for (id, who) in clients {
+        for (id, who) in cx.srv.clients.those(|id| !ops.iter().any(|i| i.conn == id)) {
             let mut x = vec![];
             let d = x.begin();
             who_doc(id, &who, false, now_ms(), &me, &mut x);
@@ -179,7 +178,7 @@ pub(super) fn kill_op(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(12212701, "\"op\" field must be a number or an array of numbers");
     }
     for id in ids {
-        let op = cx.srv.ops.lock().unwrap().get(&id).cloned();
+        let op = cx.srv.ops.get(id);
         if !op.as_ref().is_some_and(|i| !cx.sess.users.is_empty() && i.users == cx.sess.users) {
             cx.need(On::Cluster, "killop")?;
         }

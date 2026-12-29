@@ -92,7 +92,7 @@ pub fn check(cx: &mut Cx) -> Res<()> {
             // when they cannot be reached, those known have to do
             let _ = learn(cx.srv);
         }
-        "hello" | "isMaster" | "ismaster" if get(b, b"speculativeAuthenticate").is_some() => {
+        "hello" | "isMaster" if get(b, b"speculativeAuthenticate").is_some() => {
             cx.run.heavy()?;
             let _ = learn(cx.srv);
         }
@@ -119,7 +119,7 @@ pub fn check(cx: &mut Cx) -> Res<()> {
         "collMod" => users::may_show(cx, cx.arg.as_str().unwrap_or(""))?,
         "cloneCollectionAsCapped" => upkeep::may_clone(cx)?,
         "update" => cmd::may_upsert(cx)?,
-        "findAndModify" | "findandmodify" => cmd::may_modify(cx)?,
+        "findAndModify" => cmd::may_modify(cx)?,
         _ => {}
     }
     Ok(())

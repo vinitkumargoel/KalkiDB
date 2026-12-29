@@ -75,7 +75,7 @@ mod tests {
     #[test]
     fn a_command_is_named_that_was_in_the_way() {
         for (name, by) in [("delete", "delete"), ("aggregate", "aggregate"), ("noSuchCommand", "")] {
-            waits::begin(server::hot(name));
+            waits::begin(server::place(name));
             drop(wait(Why::Collection, waits::doing(), false));
             std::thread::sleep(std::time::Duration::from_millis(3));
             let w = wait(Why::Transaction, waits::doing(), false);

@@ -132,7 +132,7 @@ impl Loop {
             }
         }
         if !self.calm.is_empty() {
-            let turn = self.srv.turn.load(SeqCst);
+            let turn = self.srv.bell.turn.load(SeqCst);
             if turn != self.turn || self.first <= Instant::now() {
                 let all = std::mem::replace(&mut self.turn, turn) != turn;
                 self.look_again(all, true);
@@ -447,15 +447,14 @@ impl Loop {
         if let Line::Tls(s) = &mut c.line {
             s.bye(&c.sock);
         }
-        self.srv.clients.lock().unwrap().remove(&c.sess.as_ref().unwrap().id);
+        self.srv.clients.leave(c.sess.as_ref().unwrap().id);
         self.conns[fd] = None;
         self.parked.retain(|p| *p != fd);
         self.asleep.retain(|p| *p != fd);
         let n = self.owed.len();
         self.owed.retain(|p| *p != fd);
-        self.srv.asleep.fetch_sub(n - self.owed.len(), SeqCst);
+        self.srv.bell.asleep.fetch_sub(n - self.owed.len(), SeqCst);
         self.calm.retain(|p| *p != fd);
-        self.srv.conns.fetch_sub(1, Relaxed);
         self.me.conns.fetch_sub(1, Relaxed);
     }
     pub(super) fn events(&mut self, fd: usize, ev: i32) {

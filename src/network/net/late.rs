@@ -39,7 +39,7 @@ impl Loop {
         self.conns[fd].as_mut().unwrap().owes = Some(w);
         self.owed.push(fd);
         self.me.asleep.store(true, SeqCst);
-        self.srv.asleep.fetch_add(1, SeqCst);
+        self.srv.bell.asleep.fetch_add(1, SeqCst);
         self.me.rung.store(true, SeqCst); // it may be there by now
     }
     /// Lets go the replies whose writes have got as far as asked, or no longer can.
@@ -62,7 +62,7 @@ impl Loop {
                 Some(Ok(())) => {}
             }
             owed::waited(Why::Members, w.since, w.tail.as_ref(), true);
-            self.srv.asleep.fetch_sub(1, SeqCst);
+            self.srv.bell.asleep.fetch_sub(1, SeqCst);
             if c.wait == 0 {
                 self.drain(fd);
             }
