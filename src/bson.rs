@@ -348,6 +348,61 @@ pub fn get<'a>(doc: &'a [u8], key: &[u8]) -> Option<El<'a>> {
     }
     None
 }
+/// Names to look for together, each with its first eight bytes.
+pub struct Names<'k>(Vec<(u64, &'k [u8])>);
+impl<'k> Names<'k> {
+    /// So many at most.
+    pub const MOST: usize = 64;
+    /// They all have to differ.
+    pub fn new(names: impl Iterator<Item = &'k [u8]>) -> Names<'k> {
+        Names(names.map(|k| (k.iter().take(8).rev().fold(0, |w, &b| w << 8 | b as u64), k)).collect())
+    }
+    /// The first fields with these names, found in one walk, which goes as in `get`: `out` has a place for each.
+    pub fn get<'a>(&self, doc: &'a [u8], out: &mut [El<'a>]) {
+        if let [(_, one)] = self.0[..] {
+            out[0] = get(doc, one).unwrap_or(El::MISSING);
+            return;
+        }
+        out.fill(El::MISSING);
+        let (d, mut left) = (iter(doc).rest, self.0.len() as u32);
+        let mut met = 0u64;
+        let mut i = 0;
+        while left > 0
+            && let Some(w) = d.get(i + 1..i + 9)
+        {
+            let w = rd64(w);
+            let mut name = 0;
+            while name < 8 && w >> (8 * name) & 0xFF != 0 {
+                name += 1;
+            }
+            let begin = if name == 8 { w } else { w & ((1 << (8 * name)) - 1) };
+            if name == 8 {
+                let Some(n) = nul(&d[i + 9..]) else { return };
+                name += n;
+            }
+            let v = &d[i + name + 2..];
+            let Some(n) = val_size(d[i], v) else { return };
+            for (k, (want, key)) in self.0.iter().enumerate() {
+                if *want == begin && name == key.len() && met >> k & 1 == 0 && (name <= 8 || d[i + 1..].starts_with(key)) {
+                    out[k] = El { t: d[i], key: &d[i + 1..i + 1 + name], v: &v[..n] };
+                    met |= 1 << k;
+                    left -= 1;
+                    break;
+                }
+            }
+            i += name + 2 + n;
+        }
+        // one of the last few
+        if left > 0 {
+            for e in (Iter { rest: &d[i..] }) {
+                if let Some(k) = self.0.iter().position(|(_, key)| same_bytes(key, e.key)).filter(|k| met >> k & 1 == 0) {
+                    out[k] = e;
+                    met |= 1 << k;
+                }
+            }
+        }
+    }
+}
 /// Follows a dotted path through documents only (no arrays).
 pub fn get_path<'a>(doc: &'a [u8], path: &[u8]) -> Option<El<'a>> {
     let mut d = doc;

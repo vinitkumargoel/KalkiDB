@@ -1476,9 +1476,14 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
     // where an index is left aside, documents come in another order: not for $first or $push
     let any_order = accs.iter().all(|a| matches!(a.op, crate::acc::Op::Sum | crate::acc::Op::Avg | crate::acc::Op::Min | crate::acc::Op::Max));
     let scan = cu.places(env.run)?.is_some();
-    // (a field in a document that is missing in it as a whole would need more care)
-    let deep = cu.fills() && names.iter().any(|n| n.contains('.'));
-    let whole = scan || any_order && !deep && cu.broad(env.run)?;
+    // A field in a document that is missing in it as a whole would need more care, but to add up or compare such fields as they are does
+    // not: null and nothing count alike there.
+    let dotted = |deps: &dyn Fn(&mut Vec<String>) -> bool| {
+        let mut o = vec![];
+        !deps(&mut o) || o.iter().any(|n| n.contains('.'))
+    };
+    let deep = cu.fills() && (dotted(&|o| key.deps(o)) || accs.iter().any(|a| !matches!(a.arg, crate::expr::Ex::Path(None, _)) && dotted(&|o| a.deps(o))));
+    let whole = scan || any_order && !deep && cu.broad(env.run, &names)?;
     let (Key::Ex(by) | Key::Bucket(by, ..) | Key::Field(_, by)) = &*key;
     let kind = std::mem::discriminant(&*key);
     let args: Vec<_> = accs.iter().map(|a| (a.op, &a.arg)).collect();
@@ -1487,11 +1492,15 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
         return Ok(());
     }
     if whole {
+        let values = names.len();
         crate::cols::fields(&cu.q.filter, &mut names);
-        // an index reads fewer documents
-        let reads = if scan { Reads::All } else { cu.tally(env.run)?.map_or(Reads::All, |n| Reads::Some(n as usize)) };
+        // An index reads fewer documents. But to take what is asked for out of its keys, one by one, takes about as long as to scan
+        // so many documents for each: a few of these reports pay for the columns.
+        const KEY: usize = 8;
+        let each = if scan || cu.records(&*cu.c.look()?, env.run, &mut Some((0, vec![])), 0, &mut vec![]) { 1 } else { KEY };
+        let reads = if scan { Reads::All } else { cu.tally(env.run)?.map_or(Reads::All, |n| Reads::Some(n as usize * each)) };
         env.run.keys = keys;
-        if !crate::cols::prepare(&cu.c, &env.db.log, &names, true, reads, env.run)? {
+        if !crate::cols::prepare(&cu.c, &env.db.log, &names, values, reads, env.run)? {
             return Ok(());
         }
     }
@@ -1541,7 +1550,7 @@ fn grouped_by_index(cu: &Cursor, names: &[String], (key, accs): (&Key, &[AccDef]
     let (mut at, mut rids) = (Some((0, vec![])), vec![]);
     let can = cu.records(&*cu.c.look()?, env.run, &mut Some((0, vec![])), 0, &mut rids);
     let Some(n) = (if can { cu.tally(env.run)? } else { None }) else { return Ok(false) };
-    if !crate::cols::prepare(&cu.c, &env.db.log, names, true, Reads::Some(n as usize), env.run)? {
+    if !crate::cols::prepare(&cu.c, &env.db.log, names, names.len(), Reads::Some(n as usize), env.run)? {
         return Ok(false);
     }
     env.run.keys -= n as u64;

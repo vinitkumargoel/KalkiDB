@@ -451,6 +451,21 @@ fn diff<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
     let (x, y) = (time("$dateDiff", "startDate", &from.el())?, time("$dateDiff", "endDate", &to.el())?);
     Ok(V::i64(date::diff(x, y, unit, &z, monday)?))
 }
+/// The milliseconds of the unit in which a $dateDiff counts, if it is one that begins at the same moments everywhere and nothing else is asked for.
+pub fn span(f: &Call) -> Option<i64> {
+    if f.name() != "$dateDiff" || f.has(3) || f.has(4) {
+        return None;
+    }
+    let v = f.constant(2).filter(|v| v.t == STR)?;
+    Some(match v.as_str()? {
+        "millisecond" => 1,
+        "second" => 1000,
+        "minute" => 60_000,
+        "hour" => 3_600_000,
+        "day" => 86_400_000,
+        _ => return None,
+    })
+}
 fn trunc<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
     let a = Args::new(f, c);
     let v = a.value(0)?;
