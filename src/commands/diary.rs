@@ -741,7 +741,7 @@ pub fn tick(srv: &Server) {
         Some(m) => m.at.elapsed().as_secs_f64(),
         None => 0.0,
     };
-    let (now, made) = (recent::values(srv), srv.conns_made.load(Relaxed));
+    let (now, made) = (recent::values(srv), srv.clients.came());
     let was = last.replace(Minute { at: Instant::now(), was: now, made });
     let Some(was) = was else { return };
     let did: Vec<f64> = (0..recent::SUMS).map(|i| (now[i] - was.was[i]).max(0.0)).collect();

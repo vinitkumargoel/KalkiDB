@@ -1,34 +1,27 @@
 //! Commands that change documents that are there: update and delete, and what all writes share.
-use crate::base::events;
-use crate::base::events::Event;
-use crate::base::cluster_part;
-use crate::base::cluster_part::Part;
-use crate::commands::admin;
-use crate::pipeline::agg;
-use crate::types::bson::*;
-use crate::commands::check;
+use crate::base::work;
+use crate::base::cluster_part::{self, Part};
 use crate::base::err::*;
+use crate::base::events::{self, Event};
+use crate::commands::{admin, check, status, users};
+use crate::commands::cmd::aggregate::may_upsert;
+use crate::commands::cmd::args::{collate, hint, natural, sort};
+use crate::commands::cmd::context::{Cx, MAX_WRITES};
+use crate::commands::cmd::insert::check_id;
 use crate::engine::exec::{self, Query, Target, check_live, find_coll};
-use crate::language::expr;
-use crate::language::meta;
+use crate::engine::search::absent;
+use crate::language::{expr, meta};
+use crate::language::query::{self, M};
+use crate::language::update::Update;
+use crate::pipeline::agg;
+use crate::sharding::shard;
 use crate::storage::oplog;
 use crate::storage::options::invalid;
-use crate::language::query::{self, M};
-use crate::sharding::shard;
-use crate::engine::search::absent;
-use crate::commands::status;
 use crate::storage::store::Coll;
-use crate::language::update::Update;
-use crate::commands::users;
-use crate::base::work;
+use crate::types::bson::*;
 use std::borrow::Cow;
 use std::sync::atomic::Ordering::*;
 use std::time::Instant;
-use crate::commands::cmd::aggregate::may_upsert;
-use crate::commands::cmd::args::{collate, hint, natural, sort};
-use crate::commands::cmd::context::Cx;
-use crate::commands::cmd::context::MAX_WRITES;
-use crate::commands::cmd::insert::check_id;
 /// Does this error end a whole command, and not just one of its statements?
 pub fn ends_all(e: &Err) -> bool {
     matches!(e.code, OFFLOAD | TIMEOUT | INTERRUPTED | WRITE_CONFLICT | NOT_PRIMARY | LOCK_TIMEOUT | SNAPSHOT_UNAVAILABLE)
@@ -71,7 +64,7 @@ impl WriteErrors {
     }
     pub(super) fn finish(self, cx: &mut Cx, o: &mut Vec<u8>) {
         // the router takes a document to its new shard, which does not end a transaction
-        cx.failed |= self.n > self.moves;
+        cx.write.failed |= self.n > self.moves;
         if self.n > 1 {
             crate::commands::diary::count(self.n - self.moves);
         }
@@ -431,12 +424,12 @@ pub(super) fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 work::pool()?; // after the first of them it could not move any more to wait for the disk
             }
         }
-        cx.parts += 1;
+        cx.tally.parts += 1;
         let start = cx.srv.db.profiling.load(Relaxed).then(Instant::now);
         let r = cx.meant("collectionUUID", &ns).and_then(|_| update_one(cx, &ns, s, &AT, i));
         if let Some(start) = start.filter(|_| !starts_over(&r)) {
             let new = r.as_ref().map_or((0, 0, 0), |w| (w.made.is_some() as i64, w.n, w.modified));
-            (cx.did, cx.nmod) = ([nups as i64 + new.0, n - nups as i64 + new.1 - new.0, 0], modified + new.2);
+            (cx.tally.did, cx.tally.nmod) = ([nups as i64 + new.0, n - nups as i64 + new.1 - new.0, 0], modified + new.2);
             admin::profile_part(cx, s, start.elapsed(), r.as_ref().err());
         }
         match r {
@@ -461,7 +454,7 @@ pub(super) fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             }
         }
     }
-    (cx.did, cx.nmod) = ([nups as i64, n - nups as i64, 0], modified);
+    (cx.tally.did, cx.tally.nmod) = ([nups as i64, n - nups as i64, 0], modified);
     cx.put_n(n, errs, o);
     if nups > 0 && !cx.silent() {
         let a = o.begin_el(ARRAY, b"upserted");
@@ -530,7 +523,7 @@ pub(super) fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut errs = WriteErrors::default();
     let mut all = cx.many("deletes")?.enumerate().peekable();
     while let Some((i, s)) = all.next() {
-        cx.parts += 1;
+        cx.tally.parts += 1;
         let start = cx.srv.db.profiling.load(Relaxed).then(Instant::now);
         let many = opt_int(s, "limit", 0) != 1; // MongoDB takes what isn't a number for 0
         if i == 0 && all.peek().is_none() && !many {
@@ -543,7 +536,7 @@ pub(super) fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         let r = cx.meant("collectionUUID", &ns).and_then(|_| cx.vars(cx.body)).and_then(|_| delete_one(cx, &ns, s, ("delete.deletes", b"q"), many, i, &mut n));
         if let Some(start) = start.filter(|_| !starts_over(&r)) {
-            cx.did[2] = n;
+            cx.tally.did[2] = n;
             admin::profile_part(cx, s, start.elapsed(), r.as_ref().err());
         }
         if let Err(e) = r {
@@ -556,7 +549,7 @@ pub(super) fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if n > 0 {
         shard::note_moved(cx)?;
     }
-    cx.did[2] = n;
+    cx.tally.did[2] = n;
     cx.put_n(n, errs, o);
     Ok(())
 }

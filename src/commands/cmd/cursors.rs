@@ -1,31 +1,26 @@
 //! Cursors: keeping one, its further batches (getMore), and ending it (killCursors).
-use crate::base::cluster_part;
-use crate::base::cluster_part::Part;
-use crate::base::clock;
-use crate::base::chance;
-use crate::pipeline::agg::{self, Agg, Env};
-use crate::types::bson::*;
-use crate::types::collation::{self, Rule};
+use crate::{sharding::router, sharding::shard};
+use crate::base::{chance, clock, work};
+use crate::base::cluster_part::{self, Part};
 use crate::base::err::*;
-use crate::engine::exec::{self, Cursor};
-use crate::commands::failpoint;
-use crate::language::expr;
 use crate::base::hash::hex;
-use crate::language::meta;
-use crate::network::news::{self, Place};
-use crate::storage::mvcc::View;
+use crate::commands::{failpoint, status};
+use crate::commands::cmd::context::{Cx, shown};
+use crate::commands::cmd::dispatch::BUDGET;
+use crate::commands::cmd::wire::LONG;
+use crate::commands::rights::On;
+use crate::engine::exec::{self, Cursor};
+use crate::language::{expr, meta};
 use crate::language::project::Proj;
 use crate::language::query::M;
-use crate::commands::rights::On;
-use crate::{sharding::router, sharding::shard};
-use crate::commands::status;
+use crate::network::news::{self, Place};
+use crate::pipeline::agg::{self, Agg, Env};
 use crate::storage::txn;
-use crate::base::work;
+use crate::storage::mvcc::View;
+use crate::types::bson::*;
+use crate::types::collation::{self, Rule};
 use std::sync::atomic::Ordering::*;
 use std::time::{Duration, Instant};
-use crate::commands::cmd::dispatch::BUDGET;
-use crate::commands::cmd::context::{Cx, shown};
-use crate::commands::cmd::wire::LONG;
 const BATCH_BYTES: usize = 16 << 20;
 pub enum Kind {
     /// Cursors of other servers, and a projection still to be done, with the filter if it needs that.
@@ -149,7 +144,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         cur.rest();
         cx.srv.cursors.lock().unwrap().insert(id, cur);
         cx.stats.add(status::CURSORS, 1);
-        cx.open = true;
+        cx.tally.open = true;
     }
     if let Some(t) = resume {
         t.put("postBatchResumeToken", o);
@@ -225,7 +220,7 @@ impl Cur {
                     i += 1;
                     if i == n {
                         self.held.clear();
-                        cx.nret = 1;
+                        cx.tally.nret = 1;
                         self.given += 1;
                         return Ok(!c.done);
                     }
@@ -320,7 +315,7 @@ impl Cur {
                 *at < v.len()
             }
         };
-        cx.nret = i as i64;
+        cx.tally.nret = i as i64;
         self.given += i as i64;
         Ok(more)
     }
@@ -482,7 +477,7 @@ pub(super) fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.record.ns = Some(cur.ns.clone());
     cx.run.plan = cur.plan.clone();
     if cx.run.pooled()
-        && let Some(i) = cx.srv.ops.lock().unwrap().values().find(|i| i.conn == cx.sess.id)
+        && let Some(i) = cx.srv.ops.find(|i| i.conn == cx.sess.id)
     {
         *i.cursor.lock().unwrap() = (cur.summary().into(), cur.about(id, Some(i.id)));
     }
@@ -521,18 +516,18 @@ pub(super) fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if more {
         cur.used = Instant::now();
         cur.left = cur.left.and(cx.run.deadline).map(|d| d.saturating_duration_since(cur.used));
-        let tells = if let Kind::Agg(a) = &mut cur.kind { a.tells(cx.nret > 0) } else { false };
+        let tells = if let Kind::Agg(a) = &mut cur.kind { a.tells(cx.tally.nret > 0) } else { false };
         // (the shard of a router's tailable cursor has waited this long already)
-        let waits = cx.nret == 0 && cur.waits && !tells && !matches!(cur.kind, Kind::Far(..));
+        let waits = cx.tally.nret == 0 && cur.waits && !tells && !matches!(cur.kind, Kind::Far(..));
         if waits {
             // it is in use until the command looks again, however soon others are taken for forgotten
-            cur.used = news::look(cx.until.unwrap_or(cur.used + wait.unwrap_or(Duration::from_secs(1))));
+            cur.used = news::look(cx.wait.until.unwrap_or(cur.used + wait.unwrap_or(Duration::from_secs(1))));
         }
         let place = match &cur.kind {
             Kind::Agg(a) => a.watches().map(|(s, seen)| Place::Scope(s.into(), seen)),
             _ => stands.map(|(c, ver)| Place::Tail(c, ver)),
         };
-        cx.news = place.filter(|_| waits).map(|p| cx.srv.news.watch(p, turn));
+        cx.wait.news = place.filter(|_| waits).map(|p| cx.srv.news.watch(p, turn));
         {
             let mut all = cx.srv.cursors.lock().unwrap();
             // whoever ended it meanwhile did not find it there
@@ -542,7 +537,7 @@ pub(super) fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             cur.rest();
             all.insert(id, cur);
         }
-        cx.open = true;
+        cx.tally.open = true;
         if waits && let Some(wait) = cx.later(wait.unwrap_or(Duration::from_secs(1))) {
             return Err(wait);
         }
@@ -558,7 +553,7 @@ pub(super) fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(TYPE, format!("BSON field 'killCursors.cursors.{}' is the wrong type '{}', expected type 'long'", String::from_utf8_lossy(e.key), type_name(e.t)));
     }
     // the command that has a cursor just now
-    let user = |id: i64| cx.srv.ops.lock().unwrap().values().find(|i| i.kind == "getmore" && opt_int(&i.command, "getMore", 0) == id).cloned();
+    let user = |id: i64| cx.srv.ops.find(|i| i.kind == "getmore" && opt_int(&i.command, "getMore", 0) == id);
     if cx.srv.auth {
         // The namespace of a cursor that is someone else's: of the command that has it just now, or of the cursor itself. The one
         // that killCursors names says nothing about either.

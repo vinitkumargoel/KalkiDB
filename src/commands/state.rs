@@ -102,9 +102,9 @@ pub fn start(cx: &mut Cx) -> Res<()> {
             return Err(cx.later(Duration::from_secs(1 << 30)).unwrap_or(Err { code: TIMEOUT, msg: "operation exceeded time limit".into(), extra: vec![] }));
         }
         let inside = get(cx.body, b"autocommit").is_some() && !cx.command.ends_txn();
-        if !inside && cx.concern.as_ref().is_none_or(|c| c.from == IMPLICIT) {
+        if !inside && cx.write.concern.as_ref().is_none_or(|c| c.from == IMPLICIT) {
             let usual = own().state.concerns.read().unwrap().write.clone();
-            cx.concern = match (usual, cx.concern.take()) {
+            cx.write.concern = match (usual, cx.write.concern.take()) {
                 (Some(d), Some(c)) if c.j || c.most != 0 => Some(Concern { w: d.w, from: CUSTOM, ..c }),
                 (d, c) => d.or(c),
             };

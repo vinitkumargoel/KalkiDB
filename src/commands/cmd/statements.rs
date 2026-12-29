@@ -1,19 +1,18 @@
 //! The statements of a write: their numbers in a retryable write, which of them are done, and how the reply says so.
-use crate::types::show;
-use crate::types::bson::*;
-use crate::base::err::*;
-use crate::engine::exec;
-use crate::storage::oplog;
-use crate::language::project::Proj;
-use crate::language::query::M;
-use crate::sharding::shard;
-use crate::commands::session::W;
-use crate::storage::txn;
 use crate::base::work;
-use std::collections::HashSet;
+use crate::base::err::*;
 use crate::commands::cmd::args::by_id;
 use crate::commands::cmd::context::{Cx, Docs};
 use crate::commands::cmd::writes::{WriteErrors, statement};
+use crate::commands::session::W;
+use crate::engine::exec;
+use crate::language::project::Proj;
+use crate::language::query::M;
+use crate::sharding::shard;
+use crate::storage::{oplog, txn};
+use crate::types::show;
+use crate::types::bson::*;
+use std::collections::HashSet;
 /// From so many statements on, and from so many documents to insert, a list moves to the pool while others share its network
 /// thread. Fewer are done in about the time that the way there and back takes. The long ones always move.
 pub const LIST: usize = 100;
@@ -25,7 +24,7 @@ impl<'a> Cx<'a> {
         if self.name.eq_ignore_ascii_case("findAndModify") {
             return err(code, msg);
         }
-        self.failed = true;
+        self.write.failed = true;
         o.i32("n", 0);
         o.raw(ARRAY, b"writeErrors", &V::array([V::new(DOC, &doc(|o| {
             o.i32("index", 0);
@@ -37,7 +36,7 @@ impl<'a> Cx<'a> {
     /// The number of a statement in its retryable write.
     pub fn stmt(&self, i: usize) -> i32 {
         match get(self.body, b"stmtIds") {
-            Some(a) if a.t == ARRAY => self.stmts.get_or_init(|| iter(a.v).map(|e| e.as_i64().map(|n| n as i32)).collect()).get(i).copied().flatten().unwrap_or(i as i32),
+            Some(a) if a.t == ARRAY => self.write.stmts.get_or_init(|| iter(a.v).map(|e| e.as_i64().map(|n| n as i32)).collect()).get(i).copied().flatten().unwrap_or(i as i32),
             _ => opt_int(self.body, "stmtId", 0) as i32 + i as i32,
         }
     }
@@ -46,7 +45,7 @@ impl<'a> Cx<'a> {
         let h = self.held.as_ref()?;
         let n = self.stmt(i);
         let d = h.done(n);
-        if d.is_some() { self.retried.push(n) } else { oplog::statement(n, 0) }
+        if d.is_some() { self.write.retried.push(n) } else { oplog::statement(n, 0) }
         d
     }
     /// The same for a statement that moved a document to another shard.
@@ -57,7 +56,7 @@ impl<'a> Cx<'a> {
         let n = self.stmt(i);
         let d = shard::moved_on(self, n)?;
         if d.is_some() {
-            self.retried.push(n);
+            self.write.retried.push(n);
         }
         Ok(d)
     }
@@ -85,7 +84,7 @@ impl<'a> Cx<'a> {
     }
     /// The same for bulkWrite, after its own counts.
     pub fn end_write(&mut self, failed: bool, o: &mut Vec<u8>) {
-        self.failed |= failed;
+        self.write.failed |= failed;
         self.put_last(o);
         self.put_retried(o);
     }
@@ -98,13 +97,13 @@ impl<'a> Cx<'a> {
         }
     }
     pub(super) fn put_retried(&self, o: &mut Vec<u8>) {
-        if !self.retried.is_empty() {
-            o.raw(ARRAY, b"retriedStmtIds", &V::array(self.retried.iter().map(|n| V::i32(*n))).b);
+        if !self.write.retried.is_empty() {
+            o.raw(ARRAY, b"retriedStmtIds", &V::array(self.write.retried.iter().map(|n| V::i32(*n))).b);
         }
     }
     /// The client does not want to know how it went.
     pub fn silent(&self) -> bool {
-        self.concern.as_ref().is_some_and(|c| c.w == W::N(0) && !c.j)
+        self.write.concern.as_ref().is_some_and(|c| c.w == W::N(0) && !c.j)
     }
     /// Does a write stop at the first statement that fails?
     pub fn ordered(&self) -> bool {

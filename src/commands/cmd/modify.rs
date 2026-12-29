@@ -1,20 +1,18 @@
 //! findAndModify.
-use crate::types::bson::*;
-use crate::base::err::*;
-use crate::engine::exec::{self, Query, find_coll};
-use crate::language::expr;
-use crate::language::meta;
-use crate::storage::oplog;
-use crate::storage::options::invalid;
-use crate::language::project::Proj;
-use crate::language::query::M;
-use crate::engine::search::absent;
-use crate::storage::txn;
 use crate::base::work;
+use crate::base::err::*;
 use crate::commands::cmd::aggregate::may_modify;
 use crate::commands::cmd::args::{collate, hint, natural, sort};
 use crate::commands::cmd::context::Cx;
-use crate::commands::cmd::writes::{put, refused, upsert, writable, series, no_expr, modification};
+use crate::commands::cmd::writes::{modification, no_expr, put, refused, series, upsert, writable};
+use crate::engine::exec::{self, Query, find_coll};
+use crate::engine::search::absent;
+use crate::language::{expr, meta};
+use crate::language::project::Proj;
+use crate::language::query::M;
+use crate::storage::{oplog, txn};
+use crate::storage::options::invalid;
+use crate::types::bson::*;
 pub(super) fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (b, ns) = (cx.body, cx.ns()?);
     writable(cx)?;
@@ -113,9 +111,9 @@ pub(super) fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             .is_some();
         }
         if hit {
-            cx.nret = 1;
-            cx.did[if remove { 2 } else { 1 }] = 1;
-            cx.nmod = changed.get() as i64;
+            cx.tally.nret = 1;
+            cx.tally.did[if remove { 2 } else { 1 }] = 1;
+            cx.tally.nmod = changed.get() as i64;
             cx.did(0);
             return Ok(());
         }
@@ -127,7 +125,7 @@ pub(super) fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             if made.is_none() {
                 continue; // someone else inserted it first
             }
-            cx.did[0] = 1;
+            cx.tally.did[0] = 1;
         }
         let l = o.begin_el(DOC, b"lastErrorObject");
         o.i32("n", made.is_some() as i32);

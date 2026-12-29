@@ -51,6 +51,22 @@ functions that run them; `src/commands/table.rs` has the type and says what each
 
 A new command is a function and a row.
 
+`src/commands/cmd/` takes a command from its message to the reply, and each step has a file:
+
+1. `wire.rs` takes the message apart and frames the reply.
+2. `dispatch.rs` looks the command up, refuses what no command may do, and calls the steps below in turn. A command that would hold up others leaves here
+   for the pool, and starts again there.
+3. `access.rs` checks the rights. `admit.rs` checks the options that all commands share, and picks the version of the data to read: a session's, a
+   majority's or the newest.
+4. The command itself runs: the function in its row.
+5. `reply.rs` adds what is not the command's own answer: the labels of errors, the write concern, the cluster's time. It also says what the reply has to wait
+   for before it may leave.
+6. `count.rs` tells serverStatus, top, the profiler and the list of slow commands.
+
+`Cx` (`context.rs`) is one command on its way through these steps, and `Server` (`instance.rs`) is what it runs on. Their fields are in groups by who changes
+them: `cx.tally` is what the command has read and changed, `cx.write` how its write is getting on, `cx.reply` and `cx.wait` when it may answer; `srv.clients`,
+`srv.ops`, `srv.counters` and `srv.bell` offer methods and keep their locks to themselves.
+
 ## Rules
 
 - **State has an owner:** `Server`, `Db`, the context of a command or that of a query. A library can have several databases open in one process, so what

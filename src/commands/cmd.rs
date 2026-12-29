@@ -1,4 +1,5 @@
-//! Wire messages in, replies out: command dispatch, reads and writes. Administration is in admin.rs.
+//! From a message to its reply: taking it apart (wire), running the command (dispatch), and the commands that read and write
+//! documents. Those that administer are in the other files of this folder.
 mod access;
 mod admit;
 mod aggregate;
@@ -17,11 +18,9 @@ mod statements;
 mod wire;
 mod writes;
 
-use crate::commands::table::{AtRouter, Command, Need, OnSecondary, Op, Sort, row, ENDS_TXN, ENDS_WITH_CLIENT, IN_TXN, NO_DISK, QUIET, RAW, READS, RETRYABLE, STABLE, URGENT, UUID, UUID_FIRST, WRITES};
-use crate::commands::bulk;
 use crate::base::err::*;
-use crate::commands::explain;
-use crate::commands::server;
+use crate::commands::{bulk, explain, server};
+use crate::commands::table::{AtRouter, Command, ENDS_TXN, ENDS_WITH_CLIENT, IN_TXN, NO_DISK, Need, OnSecondary, Op, QUIET, RAW, READS, RETRYABLE, STABLE, Sort, URGENT, UUID, UUID_FIRST, WRITES, row};
 use crate::storage::txn;
 pub use aggregate::{exact_out, may_modify, may_run, may_upsert, open_agg, reads};
 pub use args::{by_id, collate, collation, generic, hint, known, natural, sort};

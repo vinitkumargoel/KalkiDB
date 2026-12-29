@@ -1,21 +1,15 @@
 //! What is counted and noted of a command once it is over: serverStatus, top, the profiler and the list of slow commands.
-use crate::commands::table::{Op, Sort};
-use crate::base::events;
-use crate::base::events::Event;
-use crate::base::chance;
-use crate::commands::admin;
-use crate::types::bson::*;
+use crate::base::{chance, waits};
 use crate::base::err::*;
-use crate::commands::seen;
-use crate::commands::state;
-use crate::commands::status;
-use crate::storage::store::{USED, USES};
-use crate::base::waits;
-use std::sync::atomic::Ordering::*;
-use std::time::{Duration, Instant};
+use crate::base::events::{self, Event};
+use crate::commands::{admin, recent, seen, state, status};
 use crate::commands::cmd::context::Cx;
 use crate::commands::cmd::dispatch::Turn;
-use crate::commands::recent;
+use crate::commands::table::{Op, Sort};
+use crate::storage::store::{USED, USES};
+use crate::types::bson::*;
+use std::sync::atomic::Ordering::*;
+use std::time::{Duration, Instant};
 /// One of so many short commands is timed for all of them.
 const ONE_IN: u64 = 16;
 /// When a command began, and for how many its time counts.
@@ -71,7 +65,7 @@ pub(super) fn note(turn: &Turn, cx: &mut Cx, failed: Option<&Err>, len: usize) {
 /// The counters of operations and of commands by name.
 fn count_kind(cx: &Cx, failed: Option<&Err>) {
     if cx.name != "bulkWrite" {
-        cx.stats.add(status::OPS + cx.command.op as usize, cx.parts.max(1));
+        cx.stats.add(status::OPS + cx.command.op as usize, cx.tally.parts.max(1));
     }
     match failed {
         // what isn't well formed was never the command it names
@@ -127,11 +121,11 @@ fn count_work(cx: &Cx) {
     if cx.command.sort == Sort::Command {
         return;
     }
-    for (i, n) in cx.did.into_iter().enumerate().filter(|x| x.1 > 0) {
+    for (i, n) in cx.tally.did.into_iter().enumerate().filter(|x| x.1 > 0) {
         cx.stats.add(status::DOCS + i, n as u64);
     }
     if cx.command.sort == Sort::Read || cx.command.op == Op::Other {
-        cx.stats.add(status::DOCS + 3, cx.nret as u64);
+        cx.stats.add(status::DOCS + 3, cx.tally.nret as u64);
     }
     cx.stats.add(status::KEYS_SEEN, cx.run.keys);
     cx.stats.add(status::DOCS_SEEN, cx.run.docs);
@@ -146,7 +140,7 @@ fn count_usage(turn: &Turn, cx: &Cx, failed: Option<&Err>) {
         _ = cx.srv.db.any(&ns); // it may be new
     }
     let each = match kind {
-        3 | 4 => cx.parts.max(1),
+        3 | 4 => cx.tally.parts.max(1),
         _ if cx.name == "mapReduce" => 2, // MongoDB counts the aggregate that it runs too
         _ => 1,
     };

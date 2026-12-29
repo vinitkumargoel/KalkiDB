@@ -1,22 +1,18 @@
 //! Who may do what: the rights of the users who have signed in on the connection.
-use crate::commands::table::Need;
-use crate::types::show;
-use crate::base::cluster_part;
-use crate::base::cluster_part::Part;
-use crate::commands::admin;
-use crate::commands::auth;
-use crate::types::bson::*;
+use crate::base::cluster_part::{self, Part};
 use crate::base::err::*;
-use crate::language::expr;
-use crate::commands::guard;
-use crate::commands::rights::{self, On};
-use crate::pipeline::stage::{self, At};
-use crate::commands::users;
-use std::sync::atomic::Ordering::*;
-use std::sync::Arc;
+use crate::commands::{admin, auth, guard, users};
 use crate::commands::cmd::aggregate::may_run;
 use crate::commands::cmd::connection::roles_of;
 use crate::commands::cmd::context::{Cx, shown};
+use crate::commands::rights::{self, On};
+use crate::commands::table::Need;
+use crate::language::expr;
+use crate::pipeline::stage::{self, At};
+use crate::types::show;
+use crate::types::bson::*;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::*;
 impl<'a> Cx<'a> {
     /// Works the signed-in users' rights out again after any change to users or roles.
     pub fn refresh(&mut self) -> Res<()> {

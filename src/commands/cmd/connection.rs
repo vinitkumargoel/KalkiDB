@@ -1,12 +1,12 @@
 //! What the server knows about one connection, and who has signed in on it.
 use crate::commands::auth::{self, Scram};
-use crate::types::bson::*;
+use crate::commands::cmd::instance::Who;
 use crate::commands::rights::Priv;
 use crate::storage::store::Catalog;
+use crate::types::bson::*;
 use std::net::IpAddr;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use crate::commands::cmd::instance::Who;
+use std::sync::atomic::AtomicBool;
 /// What the server knows about one connection.
 pub struct Session {
     pub id: i64,

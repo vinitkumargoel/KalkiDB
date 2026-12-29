@@ -1,26 +1,21 @@
 //! Reading documents: find, count and distinct.
-use crate::types::show;
-use crate::base::cluster_part;
-use crate::base::cluster_part::Part;
-use crate::pipeline::agg::{self, Agg, Env};
-use crate::types::bson::*;
+use crate::base::cluster_part::{self, Part};
 use crate::base::err::*;
-use crate::engine::exec::{self, Cursor, Query, find_any};
-use crate::language::expr;
-use crate::language::meta;
-use crate::commands::params;
-use crate::language::project::{Proj, USE};
-use crate::language::query::{self, M};
-use crate::sharding::shard;
-use crate::commands::state;
-use crate::commands::users;
-use std::collections::HashMap;
+use crate::commands::{params, state, users};
 use crate::commands::cmd::aggregate::open_agg;
 use crate::commands::cmd::args::{collate, hint, natural, sort};
 use crate::commands::cmd::context::{Cx, list};
 use crate::commands::cmd::cursors::{Kind, open_cursor};
 use crate::commands::cmd::writes::fits;
-// ---- reading ----
+use crate::engine::exec::{self, Cursor, Query, find_any};
+use crate::language::{expr, meta};
+use crate::language::project::{Proj, USE};
+use crate::language::query::{self, M};
+use crate::pipeline::agg::{self, Agg, Env};
+use crate::sharding::shard;
+use crate::types::show;
+use crate::types::bson::*;
+use std::collections::HashMap;
 /// Checks what the types of find's options do not say.
 fn find_options(b: &[u8]) -> Res<()> {
     if get(b, b"writeConcern").is_some_and(|e| e.t == DOC) {
@@ -196,7 +191,7 @@ pub(super) fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 crate::base::spare::room(o, doc.len() + 64);
                 exec::emit(doc, &proj, &M::True, o).map_err(|e| e.during("find", &ns))?;
                 cx.run.docs = 1;
-                cx.nret = 1;
+                cx.tally.nret = 1;
             }
         }
         o.end(a);
@@ -290,7 +285,7 @@ pub(super) fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         Some(c) => exec::count(&cx.srv.db, &c, q, &mut cx.run)?,
         None => users::system(cx, cx.arg.as_str().unwrap())?.map_or(0, |d| list(&d).filter(|d| q.filter.matches(d)).count() as i64),
     };
-    cx.nret = 1;
+    cx.tally.nret = 1;
     o.int("n", n);
     Ok(())
 }
@@ -357,7 +352,7 @@ pub(super) fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         list(&all).filter(|d| q.filter.matches(d)).try_for_each(|d| take(&El { t: DOC, key: b"", v: d }, &path.segs).map(|_| ()))?;
     }
     out.sort_by(|a, b| a.el().cmp(&b.el()));
-    cx.nret = out.len() as i64;
+    cx.tally.nret = out.len() as i64;
     let v = V::array(out);
     if v.b.len() > MAX_DOC {
         return err(17217, "distinct too big, 16mb cap");
@@ -368,7 +363,7 @@ pub(super) fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     if view || series {
         o.i32("ok", 1);
-        cx.ok = true;
+        cx.reply.ok = true;
     }
     Ok(())
 }

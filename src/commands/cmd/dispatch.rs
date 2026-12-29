@@ -1,36 +1,32 @@
 //! One command from the message to its reply, step by step: look it up, let it in, carry it out, answer, count.
-use crate::commands::table::{self, Command, ADMIN, ENDS_WITH_CLIENT, NO_DISK, QUIET, STABLE, URGENT, UUID_FIRST};
-use crate::base::events;
-use crate::base::events::Event;
-use crate::base::cluster_part;
-use crate::base::cluster_part::Part;
-use crate::base::lock::Mutex;
-use crate::types::bson::*;
-use crate::commands::check;
-use crate::base::err::*;
-use crate::engine::exec::{self, Run};
-use crate::sharding::mesh;
-use crate::commands::failpoint::{self, Halt};
-use crate::language::expr;
-use crate::replication::member::Owed;
-use crate::network::news::News;
 use crate::{sharding::router, sharding::shard};
-use crate::commands::state;
-use crate::commands::status::Stats;
-use crate::storage::store::USED;
-use crate::storage::txn;
-use crate::base::waits;
-use crate::base::work;
-use std::sync::atomic::{AtomicBool, Ordering::*};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use crate::base::{waits, work};
+use crate::base::cluster_part::{self, Part};
+use crate::base::err::*;
+use crate::base::events::{self, Event};
+use crate::base::lock::Mutex;
+use crate::commands::{check, state};
+use crate::commands::cmd::count;
+use crate::commands::cmd::args::not_stable;
 use crate::commands::cmd::connection::Session;
 use crate::commands::cmd::context::{Cx, agg_writes, by_uuid, shown};
 use crate::commands::cmd::instance::{Listed, OpInfo, Server};
-use crate::commands::cmd::reply::write_error;
-use crate::commands::cmd::args::not_stable;
-use crate::commands::cmd::{count, reply};
+use crate::commands::cmd::reply::{self, write_error};
+use crate::commands::failpoint::{self, Halt};
+use crate::commands::status::Stats;
+use crate::commands::table::{self, ADMIN, Command, ENDS_WITH_CLIENT, NO_DISK, QUIET, STABLE, URGENT, UUID_FIRST};
+use crate::engine::exec::{self, Run};
+use crate::language::expr;
+use crate::network::news::News;
+use crate::replication::member::Owed;
+use crate::sharding::mesh;
+use crate::storage::txn;
+use crate::storage::store::USED;
+use crate::types::bson::*;
 use std::cell::OnceCell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::time::{Duration, Instant};
 /// Documents and keys a command may look at on a network thread.
 pub(super) const BUDGET: i64 = 5000;
 /// A command as it came in.
@@ -80,7 +76,7 @@ pub(super) fn run(srv: &Server, sess: &mut Session, stats: &Stats, sent: &Sent, 
         Err(e) if e.code == OFFLOAD => return Ran::Moves,
         Err(e) if e.code == LATER => {
             waits::over();
-            return Ran::Waits(cx.until.unwrap(), if matches!(cx.name, "hello" | "isMaster") { News::Set } else { cx.news.take().map_or(News::Any, News::Of) });
+            return Ran::Waits(cx.wait.until.unwrap(), if matches!(cx.name, "hello" | "isMaster") { News::Set } else { cx.wait.news.take().map_or(News::Any, News::Of) });
         }
         Err(e) => End::Failed(reply::failed(&turn, &mut cx, e, o)),
         Ok(()) => reply::succeeded(&turn, &mut cx, o),
@@ -299,7 +295,7 @@ impl<'a> Turn<'a> {
             let moved = matches!(&r, Err(e) if matches!(e.code, OFFLOAD | LATER));
             // a document that belongs on another shard now has not been changed here, and of a view that is not all here nothing has
             // been read: the router goes on from there
-            let why = r.as_ref().err().map(|e| e.code).or(cx.failed.then_some(1)).filter(|c| !matches!(*c, WOULD_CHANGE_OWNING_SHARD | COMMAND_ON_SHARDED_VIEW_NOT_SUPPORTED_ON_MONGOD));
+            let why = r.as_ref().err().map(|e| e.code).or(cx.write.failed.then_some(1)).filter(|c| !matches!(*c, WOULD_CHANGE_OWNING_SHARD | COMMAND_ON_SHARDED_VIEW_NOT_SUPPORTED_ON_MONGOD));
             txn::leave(h, cx.name, why, moved);
         }
         r
@@ -312,7 +308,7 @@ pub(super) fn enlist<'a>(cx: &mut Cx<'a>, before: Duration) -> Listed<'a> {
     cx.run.gone = cx.command.has(ENDS_WITH_CLIENT).then(|| cx.sess.gone.clone());
     let whole = if matches!(cx.name, "aggregate" | "currentOp") { "$cmd.aggregate" } else { "$cmd" };
     let coll = if cx.name == "getMore" { opt_str(cx.body, "collection") } else { cx.arg.as_str().filter(|_| cx.name != "drop") };
-    srv.enlist(|id| OpInfo {
+    srv.ops.enlist(|id| OpInfo {
         id,
         conn: cx.sess.id,
         who: cx.sess.who.clone(),

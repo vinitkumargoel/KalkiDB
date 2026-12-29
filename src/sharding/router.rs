@@ -53,7 +53,7 @@ pub fn run(cx: &mut Cx, local: Handler, o: &mut Vec<u8>) -> Res<()> {
     if r.is_ok() && get(cx.body, b"autocommit").is_some() {
         across::put_token(o);
     }
-    across::leave(cx, matches!(&r, Err(e) if !matches!(e.code, OFFLOAD | LATER)) || cx.failed);
+    across::leave(cx, matches!(&r, Err(e) if !matches!(e.code, OFFLOAD | LATER)) || cx.write.failed);
     r
 }
 fn go(cx: &mut Cx, local: Handler, o: &mut Vec<u8>) -> Res<()> {

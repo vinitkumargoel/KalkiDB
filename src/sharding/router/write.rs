@@ -84,8 +84,8 @@ impl<'a> R<'a, '_> {
                 return Err(r.errors.swap_remove(i).1);
             }
         }
-        self.cx.parts = n as u64;
-        self.cx.did = match act {
+        self.cx.tally.parts = n as u64;
+        self.cx.tally.did = match act {
             Act::Insert => [r.n, 0, 0],
             Act::Update => [r.made.len() as i64, r.n - r.made.len() as i64, 0],
             Act::Delete => [0, 0, r.n],
@@ -105,7 +105,7 @@ impl<'a> R<'a, '_> {
             }
             o.end(a);
         }
-        self.cx.failed |= !r.errors.is_empty();
+        self.cx.write.failed |= !r.errors.is_empty();
         if let Some((_, e)) = r.errors.first() {
             crate::commands::diary::met(e, r.errors.len());
         }

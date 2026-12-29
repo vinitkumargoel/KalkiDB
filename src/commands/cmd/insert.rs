@@ -1,20 +1,20 @@
 //! insert, and what has to be done to a document before it can be stored.
-use crate::types::bson::*;
+use crate::base::work;
 use crate::base::err::*;
+use crate::commands::users;
+use crate::commands::cmd::context::Cx;
+use crate::commands::cmd::dispatch::BUDGET;
+use crate::commands::cmd::writes::{WriteErrors, dollar, fit, writable};
 use crate::engine::exec::{self, Target, find_any};
 use crate::language::expr;
-use crate::storage::log::PUT;
 use crate::storage::oplog;
+use crate::storage::log::PUT;
 use crate::storage::store::Made;
-use crate::commands::users;
-use crate::base::work;
+use crate::types::bson::*;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::iter::Peekable;
 use std::sync::atomic::Ordering::*;
-use crate::commands::cmd::dispatch::BUDGET;
-use crate::commands::cmd::context::Cx;
-use crate::commands::cmd::writes::{WriteErrors, dollar, fit, writable};
 /// What an insert may leave in memory before it hands it to the files.
 const UNWRITTEN: u64 = 4 << 20;
 /// From so many documents on, an insert moves to the pool while others share its network thread.
@@ -326,7 +326,7 @@ pub(super) fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 break;
             }
         }
-        cx.parts = errs.n as u64;
+        cx.tally.parts = errs.n as u64;
         cx.put_n(0, errs, o);
         return Ok(());
     }
@@ -337,8 +337,8 @@ pub(super) fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         Err(e) => errs.add(i, e),
     })?;
-    cx.did[0] = n;
-    cx.parts = n as u64 + errs.n as u64;
+    cx.tally.did[0] = n;
+    cx.tally.parts = n as u64 + errs.n as u64;
     cx.put_n(n, errs, o);
     Ok(())
 }

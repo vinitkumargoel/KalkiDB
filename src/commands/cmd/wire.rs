@@ -1,20 +1,16 @@
 //! The messages of the protocol: taking one apart, running what it holds, and framing and compressing the reply.
-use crate::commands::table::{self, NO_DISK};
-use crate::types::show;
-use crate::base::fail;
-use crate::types::bson::*;
-use crate::base::compress;
+use crate::base::{compress, fail, work};
 use crate::base::err::*;
 use crate::base::hash::crc32c;
-use crate::commands::status::{self, Stats};
-use crate::base::work;
-use std::sync::atomic::Ordering::*;
-use std::time::Instant;
 use crate::commands::cmd::connection::Session;
-use crate::commands::cmd::dispatch::{Outcome, Ran, Sent};
+use crate::commands::cmd::dispatch::{self, Outcome, Ran, Sent};
 use crate::commands::cmd::instance::Server;
 use crate::commands::cmd::reply::write_error;
-use crate::commands::cmd::dispatch;
+use crate::commands::status::{self, Stats};
+use crate::commands::table::{self, NO_DISK};
+use crate::types::show;
+use crate::types::bson::*;
+use std::time::Instant;
 /// Longest message taken from a client that has yet to sign in.
 pub const MAX_STRANGER: usize = 64 << 10;
 /// Handles one complete message, adding any reply to o.
@@ -102,7 +98,7 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
     let quiet = op == 2013 && rd32(&m[16..]) & MORE_TO_COME != 0;
     sess.exhaust = op == 2013 && !quiet && rd32(&m[16..]) & EXHAUST != 0;
     o.extend_from_slice(&[0; 4]);
-    o.extend_from_slice(&(srv.next_op.load(Relaxed) as u32).to_le_bytes());
+    o.extend_from_slice(&(srv.ops.next() as u32).to_le_bytes());
     o.extend_from_slice(&m[4..8]);
     if op == 2013 {
         o.extend_from_slice(&2013u32.to_le_bytes());

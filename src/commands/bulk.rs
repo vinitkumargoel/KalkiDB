@@ -225,7 +225,7 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cx.stats.add(status::OPS + [0, 2, 3][does as usize], (i - from) as u64);
         USED.with_borrow_mut(|u| u.take()).inspect(|u| u.count(2 + does as usize, 1, None));
     }
-    (cx.did, cx.nmod) = ([all.inserted + all.upserted, all.matched, all.deleted], all.modified);
+    (cx.tally.did, cx.tally.nmod) = ([all.inserted + all.upserted, all.matched, all.deleted], all.modified);
     let batch = opt_int(opt_doc(cx.body, "cursor"), "batchSize", i64::MAX) as usize;
     cmd::open_cursor(cx, Kind::List(std::mem::take(&mut all.list), 0), "admin.$cmd.bulkWrite".into(), batch, false, true, o)?;
     o.i32("nErrors", all.failed);

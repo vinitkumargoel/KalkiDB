@@ -1,25 +1,21 @@
 //! aggregate, and the rights that its stages take.
-use crate::commands::admin;
-use crate::pipeline::agg::{self, Agg, Env, Stage};
-use crate::types::bson::*;
-use crate::types::collation;
 use crate::base::err::*;
-use crate::engine::exec::find_any;
-use crate::commands::explain;
-use crate::commands::follow::{self, Stream, Tap};
-use crate::language::meta;
-use crate::commands::params;
-use crate::language::query::M;
-use crate::commands::rights::On;
-use crate::sharding::shard;
-use crate::commands::seen;
-use crate::pipeline::stage::{self, At};
-use crate::storage::store::Coll;
-use crate::commands::users;
+use crate::commands::{admin, explain, params, seen, users};
 use crate::commands::cmd::args::{collate, collation, hint};
 use crate::commands::cmd::context::{Cx, agg_writes, is_change_stream};
 use crate::commands::cmd::cursors::{Kind, open_cursor};
 use crate::commands::cmd::find::told;
+use crate::commands::follow::{self, Stream, Tap};
+use crate::commands::rights::On;
+use crate::engine::exec::find_any;
+use crate::language::meta;
+use crate::language::query::M;
+use crate::pipeline::agg::{self, Agg, Env, Stage};
+use crate::pipeline::stage::{self, At};
+use crate::sharding::shard;
+use crate::storage::store::Coll;
+use crate::types::collation;
+use crate::types::bson::*;
 /// The collections a pipeline on `from` reads, and the right that takes for each.
 pub fn reads(db: &str, from: &str, p: &El) -> Res<Vec<agg::Need>> {
     let mut v = vec![];
@@ -209,7 +205,7 @@ pub(super) fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let stores = agg_writes(cx.body);
     let _away = stores.then(|| crate::sharding::afar::Away::new(cx)).flatten();
-    cx.afar = _away.is_some();
+    cx.write.afar = _away.is_some();
     cx.run.on_disk = opt_bool(cx.body, "allowDiskUse", params::on("allowDiskUseByDefault"));
     let (a, ns) = open_agg(cx, cx.body)?;
     open_cursor(cx, Kind::Agg(Box::new(a)), ns, batch as usize, false, false, o)

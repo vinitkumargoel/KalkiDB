@@ -1,26 +1,23 @@
 //! What a reply says beyond the command's own answer: errors and their labels, the write concern, and the cluster's times.
-use crate::commands::table::{QUIET, WRITES};
+use crate::base::{waits, work};
 use crate::base::cluster_part::Part;
-use crate::types::bson::*;
-use crate::commands::check;
 use crate::base::err::*;
-use crate::sharding::mesh;
-use crate::replication::member::Owed;
-use crate::storage::oplog;
-use crate::commands::params;
-use crate::commands::session::W;
-use crate::storage::txn;
-use crate::base::waits;
-use crate::base::work;
-use std::sync::atomic::Ordering::*;
-use std::time::{Duration, Instant};
+use crate::commands::{check, params};
 use crate::commands::cmd::context::{Cx, agg_writes};
 use crate::commands::cmd::dispatch::{End, Numbered, Ran, Turn};
 use crate::commands::cmd::instance::Server;
+use crate::commands::session::W;
+use crate::commands::table::{QUIET, WRITES};
+use crate::replication::member::Owed;
+use crate::sharding::mesh;
+use crate::storage::{oplog, txn};
+use crate::types::bson::*;
+use std::sync::atomic::Ordering::*;
+use std::time::{Duration, Instant};
 /// The reply of a command that failed, in place of what it has written so far.
 pub(super) fn failed(turn: &Turn, cx: &mut Cx, e: Err, o: &mut Vec<u8>) -> Err {
     // a command that got as far as running waits for its concern even so
-    let short = match (&cx.concern, &cx.srv.repl) {
+    let short = match (&cx.write.concern, &cx.srv.repl) {
         (Some(c), Some(r)) if !check::unread(e.code, cx.name) => r.can_meet(&c.w).err().map(|w| doc_body(|o| c.put_error(&w, o))),
         _ => None,
     };
@@ -91,7 +88,7 @@ fn labels(turn: &Turn, cx: &Cx, e: &Err, unmet: bool) -> Vec<&'static str> {
 pub(super) fn succeeded(turn: &Turn, cx: &mut Cx, o: &mut Vec<u8>) -> End {
     let mut end = End::Done;
     let changes = cx.name != "aggregate" || agg_writes(cx.body);
-    if let Some(c) = cx.concern.as_ref().filter(|_| changes)
+    if let Some(c) = cx.write.concern.as_ref().filter(|_| changes)
         && let Some(r) = &cx.srv.repl
         && let Err(e) = r.can_meet(&c.w).and_then(|_| if c.most < 0 && c.majority() { err(WRITE_CONCERN_TIMEOUT, "waiting for replication timed out") } else { Ok(()) })
     {
@@ -111,20 +108,20 @@ pub(super) fn succeeded(turn: &Turn, cx: &mut Cx, o: &mut Vec<u8>) -> End {
     end
 }
 fn put_ok(cx: &mut Cx, o: &mut Vec<u8>) {
-    if !cx.ok {
+    if !cx.reply.ok {
         o.f64("ok", 1.0);
-        cx.ok = true;
+        cx.reply.ok = true;
     }
 }
-/// What the reply has to wait for before it may leave: the disk (cx.lsn), or other members.
+/// What the reply has to wait for before it may leave: the disk (cx.reply.lsn), or other members.
 pub(super) fn owes(turn: &Turn, cx: &mut Cx, end: &End) -> Res<Option<Box<Owed>>> {
     let log = &cx.srv.db.log;
     let exact = opt_str(opt_doc(cx.body, "readConcern"), "level") == Some("linearizable");
     if turn.several {
         return owes_members(turn, cx, end, exact);
     }
-    if exact || cx.concern.as_ref().is_some_and(|c| c.j || c.majority()) {
-        cx.lsn = log.written();
+    if exact || cx.write.concern.as_ref().is_some_and(|c| c.j || c.majority()) {
+        cx.reply.lsn = log.written();
     }
     if turn.replicated {
         let now = log.written();
@@ -135,8 +132,8 @@ pub(super) fn owes(turn: &Turn, cx: &mut Cx, end: &End) -> Res<Option<Box<Owed>>
         }
         // a replica set's own default is to wait for a majority
         let wrote = turn.numbered != Numbered::InTxn && now != turn.wrote && !cx.command.has(QUIET);
-        if cx.concern.is_none() && (wrote || cx.name == "commitTransaction") {
-            cx.lsn = now;
+        if cx.write.concern.is_none() && (wrote || cx.name == "commitTransaction") {
+            cx.reply.lsn = now;
         }
     }
     Ok(None)
@@ -147,12 +144,12 @@ fn owes_members(turn: &Turn, cx: &mut Cx, end: &End, exact: bool) -> Res<Option<
     let r = srv.repl.as_ref().unwrap();
     let now = log.written();
     let ends = cx.command.ends_txn();
-    let wrote = cx.concern.is_some() || now != turn.wrote && cx.command.has(WRITES);
+    let wrote = cx.write.concern.is_some() || now != turn.wrote && cx.command.has(WRITES);
     let waits = exact || wrote && (ends || turn.numbered != Numbered::InTxn) || cx.name == "commitTransaction";
-    if !waits || cx.afar || !matches!(end, End::Done) {
+    if !waits || cx.write.afar || !matches!(end, End::Done) {
         return Ok(None);
     }
-    let mut concern = if exact { None } else { cx.concern.take() }.unwrap_or_else(|| r.usual());
+    let mut concern = if exact { None } else { cx.write.concern.take() }.unwrap_or_else(|| r.usual());
     if exact {
         // what was read is the newest if this member is still primary: a write that reaches a majority proves it
         concern.w = W::Mode("majority".into());
@@ -160,7 +157,7 @@ fn owes_members(turn: &Turn, cx: &mut Cx, end: &End, exact: bool) -> Res<Option<
         log.put(crate::storage::log::NOTE, 0, 0, &oplog::notice("linearizable read"))?;
     }
     let until = (concern.most > 0).then(|| Instant::now() + Duration::from_millis(concern.most as u64));
-    cx.lsn = if concern.j && !concern.majority() { now } else { 0 };
+    cx.reply.lsn = if concern.j && !concern.majority() { now } else { 0 };
     let w = Owed { ts: log.last().ts, term: r.term(), concern, until, at: 0, doc: 0, whole: exact, retry: turn.numbered == Numbered::Retryable || ends, since: Instant::now(), tail: None };
     if matches!(r.settled(srv, &w), Some(Ok(()))) {
         return Ok(None);
@@ -177,9 +174,9 @@ pub(super) fn finish(turn: &Turn, cx: &mut Cx, mut owes: Option<Box<Owed>>, o: &
         mesh::put_times(o);
     }
     if turn.gone {
-        cx.lsn = 0; // it cannot have written anything, and the reply says so
+        cx.reply.lsn = 0; // it cannot have written anything, and the reply says so
     }
-    if (cx.lsn > 0 || owes.is_some()) && crate::commands::recent::watched() {
+    if (cx.reply.lsn > 0 || owes.is_some()) && crate::commands::recent::watched() {
         // the reply is held back until the write is safe, by a thread that no longer has the command
         let ns = cx.record.ns.take().unwrap_or_else(|| cx.arg.as_str().map_or_else(|| format!("{}.$cmd", cx.db), |c| format!("{}.{c}", cx.db)));
         let tail = waits::Tail { name: cx.name.into(), ns, who: cx.sess.who.clone() };
@@ -189,8 +186,8 @@ pub(super) fn finish(turn: &Turn, cx: &mut Cx, mut owes: Option<Box<Owed>>, o: &
         }
     }
     match owes {
-        Some(w) => Ran::Owes(cx.lsn, w),
-        None => Ran::Done(cx.lsn),
+        Some(w) => Ran::Owes(cx.reply.lsn, w),
+        None => Ran::Done(cx.reply.lsn),
     }
 }
 /// The cluster's time and that of the last write, which clients bring along to read what they wrote.

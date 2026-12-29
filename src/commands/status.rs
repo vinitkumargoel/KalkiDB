@@ -10,7 +10,7 @@ use crate::commands::rights::On;
 use crate::commands::server;
 use crate::base::sys;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering::*};
 
 pub const BYTES_IN: usize = 16; // what comes before keeps two threads off one cache line
@@ -89,6 +89,39 @@ impl Stats {
     /// Takes over the counters of a thread that ends.
     pub fn absorb(&self, s: &Stats) {
         self.0.iter().zip(&s.0).for_each(|(a, b)| _ = a.fetch_add(b.load(Relaxed), Relaxed));
+    }
+}
+/// The counters of all threads.
+#[derive(Default)]
+pub struct Counters {
+    running: crate::base::lock::Mutex<Vec<Arc<Stats>>>,
+    /// Those of the threads that have ended.
+    ended: Stats,
+}
+impl Counters {
+    /// New ones, for one thread.
+    pub fn enlist(&self) -> Arc<Stats> {
+        let s = Arc::new(Stats::default());
+        self.running.lock().unwrap().push(s.clone());
+        s
+    }
+    /// Keeps the counters of a thread that ends.
+    pub fn retire(&self, s: &Arc<Stats>) {
+        let mut all = self.running.lock().unwrap();
+        all.retain(|x| !Arc::ptr_eq(x, s));
+        self.ended.absorb(s);
+    }
+    /// For what counts for no thread.
+    pub fn ended(&self) -> &Stats {
+        &self.ended
+    }
+    pub fn threads(&self) -> usize {
+        self.running.lock().unwrap().len()
+    }
+    /// One counter, of all threads together.
+    pub fn total(&self, what: usize) -> u64 {
+        let all = self.running.lock().unwrap(); // first: a thread that ends now moves its counts under this lock
+        self.ended.get(what) + all.iter().map(|s| s.get(what)).sum::<u64>()
     }
 }
 
@@ -301,8 +334,7 @@ fn catalog(srv: &Server, all: bool, v: &mut HashMap<&str, V<'static>>) -> Res<()
 }
 /// One counter, of all threads together.
 pub fn count(srv: &Server, what: usize) -> u64 {
-    let all = srv.stats.lock().unwrap(); // first: a thread that ends now moves its counts to `retired` under this lock
-    srv.retired.0[what].load(Relaxed) + all.iter().map(|s| s.0[what].load(Relaxed)).sum::<u64>()
+    srv.counters.total(what)
 }
 /// How often these commands ran.
 pub fn ran(srv: &Server, names: &[&str]) -> u64 {
@@ -361,13 +393,13 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     put("metrics/operation/scanAndOrder", n(SORTS) as i64);
     put("network/tcpFastOpen/kernelSetting", std::fs::read_to_string("/proc/sys/net/ipv4/tcp_fastopen").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0));
 
-    let conns = srv.conns.load(Relaxed);
-    let active = srv.ops.lock().unwrap().len() as i64;
+    let conns = srv.clients.now();
+    let active = srv.ops.count() as i64;
     put("asserts/user", n(FAILED) as i64);
     put("connections/current", conns);
-    put("connections/available", srv.max_conns - conns);
-    put("connections/totalCreated", srv.conns_made.load(Relaxed));
-    put("connections/rejected", srv.refused.load(Relaxed));
+    put("connections/available", srv.clients.most - conns);
+    put("connections/totalCreated", srv.clients.came());
+    put("connections/rejected", srv.clients.refused());
     put("connections/active", active);
     put("connections/threaded", conns);
     put("featureCompatibilityVersion/major", crate::commands::admin::FCV_MAJOR.into());
@@ -382,7 +414,7 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     put("network/physicalBytesIn", n(BYTES_IN) as i64 - saved[0]);
     put("network/physicalBytesOut", n(BYTES_OUT) as i64 - saved[1]);
     put("network/numRequests", n(REQUESTS) as i64);
-    put("network/serviceExecutors/passthrough/threadsRunning", srv.stats.lock().unwrap().len() as i64);
+    put("network/serviceExecutors/passthrough/threadsRunning", srv.counters.threads() as i64);
     put("network/serviceExecutors/passthrough/clientsInTotal", conns);
     put("network/serviceExecutors/passthrough/clientsRunning", active);
     put("network/serviceExecutors/passthrough/clientsWaitingForData", conns - active);

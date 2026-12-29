@@ -82,7 +82,7 @@ fn summary(cx: &Cx) -> String {
         return "IXSCAN { _id: 1 }".into();
     }
     let does = match cx.name {
-        "update" | "delete" | "findAndModify" if cx.did[0] > cx.record.told.map_or(0, |t| t[2]) => return "IDHACK".into(),
+        "update" | "delete" | "findAndModify" if cx.tally.did[0] > cx.record.told.map_or(0, |t| t[2]) => return "IDHACK".into(),
         "delete" => ",EXPRESS_DELETE",
         "findAndModify" if opt_bool(b, "remove", false) => ",EXPRESS_DELETE",
         "update" | "findAndModify" => ",EXPRESS_UPDATE",
@@ -128,7 +128,7 @@ pub fn profile_part(cx: &mut Cx, s: &[u8], took: Duration, failed: Option<&Err>)
     let told = cx.record.told.unwrap_or_default();
     cx.record.told = Some(told);
     profile(cx, took, 0, failed);
-    cx.record.told = Some([cx.run.keys as i64, cx.run.docs as i64, cx.did[0], cx.did[1], cx.did[2], cx.nmod]);
+    cx.record.told = Some([cx.run.keys as i64, cx.run.docs as i64, cx.tally.did[0], cx.tally.did[1], cx.tally.did[2], cx.tally.nmod]);
     cx.record.command = None;
 }
 /// Commands that look for documents. Only these have counts of what they looked at.
@@ -143,7 +143,7 @@ pub fn profile_bulk(cx: &mut Cx, ns: &str, name: &str, op: &[u8], s: &[u8], took
     let (db, coll) = ns.split_once('.').unwrap_or((ns, ""));
     let coll = V::str(coll);
     let _ = cx.within(db, name, coll.el(), s, |x| {
-        (x.did, x.nmod, x.record.told) = (did, nmod, Some([seen[0] as i64, seen[1] as i64, 0, 0, 0, 0]));
+        (x.tally.did, x.tally.nmod, x.record.told) = (did, nmod, Some([seen[0] as i64, seen[1] as i64, 0, 0, 0, 0]));
         x.record.command = Some(op.to_vec());
         note_entry(x, "bulkWrite", took, 0, failed);
         Ok(())
@@ -179,8 +179,8 @@ pub fn record(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) -> 
 fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>, part: bool) -> Vec<u8> {
     let keyed = crate::base::work::keys();
     let was = cx.record.told.unwrap_or_default();
-    let (keys, docs, nmod) = (cx.run.keys as i64 - was[0], cx.run.docs as i64 - was[1], cx.nmod - was[5]);
-    let did = [cx.did[0] - was[2], cx.did[1] - was[3], cx.did[2] - was[4]];
+    let (keys, docs, nmod) = (cx.run.keys as i64 - was[0], cx.run.docs as i64 - was[1], cx.tally.nmod - was[5]);
+    let did = [cx.tally.did[0] - was[2], cx.tally.did[1] - was[3], cx.tally.did[2] - was[4]];
     let ms = took.as_millis() as i64;
     let mut o = vec![];
     let d = o.begin();
@@ -212,7 +212,7 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
     if cx.record.cursor.0 != 0 {
         o.i64("cursorid", cx.record.cursor.0);
     }
-    o.int("opid", cx.srv.next_op.load(Relaxed));
+    o.int("opid", cx.srv.ops.next());
     // what was wrong from the start looked at nothing
     let seeks = SEEKS.contains(&cx.name) && !(failed.is_some() && cx.run.plan.is_empty() && docs == 0);
     if seeks {
@@ -233,7 +233,7 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
     if seeks && matches!(cx.name, "find" | "getMore") && !viewed {
         o.i32("nBatches", 1);
     }
-    if seeks && (viewed || matches!(cx.name, "find" | "getMore" | "aggregate")) && !cx.open {
+    if seeks && (viewed || matches!(cx.name, "find" | "getMore" | "aggregate")) && !cx.tally.open {
         o.bool("cursorExhausted", true);
     }
     let given = !matches!(cx.name, "insert" | "delete" | "update");
@@ -260,7 +260,7 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
         o.int("keysDeleted", keyed[1]);
     }
     if seeks && given && !matches!(cx.name, "mapReduce") {
-        o.int("nreturned", cx.nret);
+        o.int("nreturned", cx.tally.nret);
     }
     if seeks && !matches!(&cx.run.plan[..], "" | "IDHACK" | "EOF") {
         // getMore goes by the command that opened its cursor

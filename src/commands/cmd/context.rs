@@ -1,30 +1,28 @@
 //! One command on its way through: what the client sent, what it has found out so far, and how to get at its fields.
-use crate::commands::table::{self, Command, SECRET};
-use crate::types::show;
-use crate::base::cluster_part;
-use crate::base::cluster_part::Part;
-use crate::commands::admin;
-use crate::pipeline::agg;
-use crate::types::bson::*;
+use crate::base::cluster_part::{self, Part};
 use crate::base::err::*;
-use crate::engine::exec::{Cursor, Query, Run, find_any, find_coll};
-use crate::commands::failpoint::Failure;
-use crate::language::expr;
-use crate::scripts::js;
-use crate::language::meta;
-use crate::network::news::Watch;
-use crate::storage::mvcc::View;
-use crate::storage::options::Options;
-use crate::language::query::{self, M};
-use crate::sharding::shard;
-use crate::commands::session::Concern;
-use crate::commands::status::Stats;
-use crate::storage::store::Coll;
-use crate::storage::txn::Held;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use crate::commands::admin;
 use crate::commands::cmd::connection::Session;
 use crate::commands::cmd::instance::Server;
+use crate::commands::failpoint::Failure;
+use crate::commands::session::Concern;
+use crate::commands::status::Stats;
+use crate::commands::table::{self, Command, SECRET};
+use crate::engine::exec::{Cursor, Query, Run, find_any, find_coll};
+use crate::language::{expr, meta};
+use crate::language::query::{self, M};
+use crate::network::news::Watch;
+use crate::pipeline::agg;
+use crate::scripts::js;
+use crate::sharding::shard;
+use crate::storage::mvcc::View;
+use crate::storage::options::Options;
+use crate::storage::store::Coll;
+use crate::storage::txn::Held;
+use crate::types::show;
+use crate::types::bson::*;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 pub const MAX_WRITES: usize = 100_000;
 /// One command on its way through.
 pub struct Cx<'a> {
@@ -39,35 +37,11 @@ pub struct Cx<'a> {
     pub name: &'a str,
     pub arg: El<'a>,
     pub run: Run,
-    pub nret: i64,
-    /// Documents inserted, matched by updates, and deleted.
-    pub did: [i64; 3],
-    /// Documents that updates changed.
-    pub nmod: i64,
-    /// Is a cursor left open?
-    pub open: bool,
     /// What the profiler is told, where that differs from the message.
     pub record: Record,
-    /// The primary did its writes, and waited for the others.
-    pub(super) afar: bool,
-    /// Statements of a write command, or documents to insert.
-    pub parts: u64,
-    pub lsn: u64,
-    /// The reply is complete, with its "ok".
-    pub(super) ok: bool,
     pub stats: &'a Stats,
     /// The session of a retryable write or transaction.
     pub held: Option<Held>,
-    /// What the command waits for before it answers.
-    pub concern: Option<Concern>,
-    /// Some statement of a write failed, though the command did not.
-    pub failed: bool,
-    /// Statements that had been carried out before.
-    pub(super) retried: Vec<i32>,
-    /// The command's stmtIds, once they are needed.
-    pub(super) stmts: std::cell::OnceCell<Vec<Option<i32>>>,
-    /// The command may wait for news until then; None: this is its first run.
-    pub until: Option<Instant>,
     /// What an aggregation reads, for its cursor.
     pub(super) needs: Vec<agg::Need>,
     /// What serverStatus counts of its options.
@@ -76,6 +50,53 @@ pub struct Cx<'a> {
     pub fault: Failure,
     /// A getMore of a change stream.
     pub(super) streaming: bool,
+    /// What it has read and changed.
+    pub tally: Tally,
+    pub write: WriteState,
+    pub reply: Reply,
+    pub wait: Wait,
+}
+/// What a command has read and changed so far, for its reply and for the counters.
+#[derive(Default)]
+pub struct Tally {
+    /// Documents in the reply.
+    pub nret: i64,
+    /// Documents inserted, matched by updates, and deleted.
+    pub did: [i64; 3],
+    /// Documents that updates changed.
+    pub nmod: i64,
+    /// Is a cursor left open?
+    pub open: bool,
+    /// Statements of a write command, or documents to insert.
+    pub parts: u64,
+}
+/// How a write is getting on, and what it waits for before it answers.
+#[derive(Default)]
+pub struct WriteState {
+    /// The primary did its writes, and waited for the others.
+    pub(super) afar: bool,
+    /// What the command waits for before it answers.
+    pub concern: Option<Concern>,
+    /// Some statement of a write failed, though the command did not.
+    pub failed: bool,
+    /// Statements that had been carried out before.
+    pub(super) retried: Vec<i32>,
+    /// The command's stmtIds, once they are needed.
+    pub(super) stmts: std::cell::OnceCell<Vec<Option<i32>>>,
+}
+/// What a handler says of the reply it has written.
+#[derive(Default)]
+pub struct Reply {
+    /// It may leave once the log is on disk up to here.
+    pub lsn: u64,
+    /// The reply is complete, with its "ok".
+    pub(super) ok: bool,
+}
+/// How long a command may wait for news, and for which.
+#[derive(Default)]
+pub struct Wait {
+    /// The command may wait for news until then; None: this is its first run.
+    pub until: Option<Instant>,
     /// What it waits for, when that is known.
     pub(super) news: Option<Watch>,
 }
@@ -159,7 +180,29 @@ impl<'a> Cx<'a> {
     pub(super) fn new(srv: &'a Server, sess: &'a mut Session, stats: &'a Stats, body: &'a [u8], seqs: &'a [(&'a str, &'a [u8])], db: &'a str, name: &'a str, arg: El<'a>, run: Run, until: Option<Instant>) -> Cx<'a> {
         let command = table::named(name);
         let name = command.map_or(name, |c| c.name);
-        Cx { srv, sess, body, seqs, db, command: command.unwrap_or(&table::NONE), name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, afar: false, parts: 0, record: Record::default(), lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], stmts: Default::default(), until, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false, news: None }
+        let wait = Wait { until, news: None };
+        Cx {
+            srv,
+            sess,
+            body,
+            seqs,
+            db,
+            command: command.unwrap_or(&table::NONE),
+            name,
+            arg,
+            run,
+            record: Record::default(),
+            stats,
+            held: None,
+            needs: vec![],
+            asks: Asks::default(),
+            fault: Failure::default(),
+            streaming: false,
+            tally: Tally::default(),
+            write: WriteState::default(),
+            reply: Reply::default(),
+            wait,
+        }
     }
     /// Runs a command that this one consists of, for the same user and with the same limits.
     pub fn within<T>(&mut self, db: &str, name: &str, arg: El, body: &[u8], f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
@@ -232,13 +275,13 @@ impl<'a> Cx<'a> {
     }
     /// Has the command waited already, and now runs again?
     pub fn waited(&self) -> bool {
-        self.until.is_some()
+        self.wait.until.is_some()
     }
     /// The error that makes a command wait for news, for `most` or maxTimeMS at the longest. None: it has waited long enough.
     pub fn later(&mut self, most: Duration) -> Option<Err> {
-        let until = *self.until.get_or_insert_with(|| Instant::now() + most);
+        let until = *self.wait.until.get_or_insert_with(|| Instant::now() + most);
         let until = self.run.deadline.map_or(until, |d| d.min(until));
-        self.until = Some(until);
+        self.wait.until = Some(until);
         (Instant::now() < until).then(|| Err { code: LATER, msg: String::new(), extra: vec![] })
     }
     pub(super) fn in_txn(&self) -> bool {

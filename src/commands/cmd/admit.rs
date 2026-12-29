@@ -1,32 +1,21 @@
 //! What a command has to get past before it runs: its options, the session it belongs to, and the version of the data that it reads.
-use crate::commands::table::{READS, STABLE, WRITES};
-use crate::base::cluster_part;
-use crate::base::cluster_part::Part;
-use crate::base::clock;
-use crate::types::bson::*;
-use crate::commands::check;
+use crate::base::{clock, waits, work};
+use crate::base::cluster_part::{self, Part};
 use crate::base::err::*;
-use crate::sharding::mesh;
-use crate::language::expr;
-use crate::storage::mvcc::View;
-use crate::storage::oplog;
-use crate::commands::params;
-use crate::replication::repl;
+use crate::commands::{check, params, seen, server, state, status};
+use crate::commands::cmd::args::{names, not_stable, stable, takes, unknown};
+use crate::commands::cmd::context::{Cx, is_change_stream};
 use crate::commands::rights::On;
-use crate::sharding::router;
-use crate::commands::seen;
-use crate::commands::server;
 use crate::commands::session::{self, Concern};
-use crate::commands::state;
-use crate::commands::status;
-use crate::storage::txn;
-use crate::base::waits;
-use crate::base::work;
+use crate::commands::table::{READS, STABLE, WRITES};
+use crate::language::expr;
+use crate::replication::repl;
+use crate::sharding::{mesh, router};
+use crate::storage::{oplog, txn};
+use crate::storage::mvcc::View;
+use crate::types::bson::*;
 use std::sync::atomic::Ordering::*;
 use std::time::Duration;
-use crate::commands::cmd::args::{names, stable, takes, unknown};
-use crate::commands::cmd::context::{Cx, is_change_stream};
-use crate::commands::cmd::args::not_stable;
 impl<'a> Cx<'a> {
     /// Takes over the newest cluster time that the client knows of.
     pub fn hears(&self) -> Res<()> {
@@ -225,7 +214,7 @@ impl<'a> Cx<'a> {
                     if self.srv.repl.is_none() && !router::on() {
                         c.alone()?;
                     }
-                    self.concern = Some(c);
+                    self.write.concern = Some(c);
                 }
                 _ => {}
             }

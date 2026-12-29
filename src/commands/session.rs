@@ -382,10 +382,8 @@ fn uuid_of(id: &[u8]) -> &[u8] {
 }
 /// Stops what sessions are doing: running commands, cursors, transactions.
 fn stop(cx: &Cx, cursor: &dyn Fn(&[(String, String)], &[u8]) -> bool, open: &dyn Fn(&Key) -> bool) {
-    for op in cx.srv.ops.lock().unwrap().values() {
-        if op.conn != cx.sess.id && get(opt_doc(&op.command, "lsid"), b"id").is_some_and(|i| cursor(&op.users, i.v)) {
-            op.killed.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+    for op in cx.srv.ops.those(|op| op.conn != cx.sess.id && get(opt_doc(&op.command, "lsid"), b"id").is_some_and(|i| cursor(&op.users, i.v))) {
+        op.killed.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     cx.srv.cursors.lock().unwrap().retain(|_, c| !c.session.as_ref().is_some_and(|s| cursor(&c.owner, s)));
     cx.srv.db.sessions.kill(&cx.srv.db, Some(open));

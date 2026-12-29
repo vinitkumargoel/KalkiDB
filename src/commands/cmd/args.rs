@@ -1,16 +1,14 @@
 //! What a command may say: which options each has, and how those that many share are read (collation, hint, sort, the stable API).
-use crate::commands::table::Command;
-use crate::types::show;
-use crate::types::bson::*;
-use crate::commands::check;
-use crate::types::collation::{self, Rule};
 use crate::base::err::*;
-use crate::language::expr;
-use crate::language::meta;
-use crate::language::query;
+use crate::commands::check;
+use crate::commands::cmd::find::field_path;
+use crate::commands::table::Command;
+use crate::language::{expr, meta, query};
 use crate::pipeline::stage;
 use crate::storage::store::Coll;
-use crate::commands::cmd::find::field_path;
+use crate::types::show;
+use crate::types::bson::*;
+use crate::types::collation::{self, Rule};
 /// Does this filter name one document's _id?
 pub fn by_id(filter: &[u8]) -> bool {
     iter(filter).any(|e| e.key == b"_id" && !query::is_ops(&e) && e.t != REGEX)
