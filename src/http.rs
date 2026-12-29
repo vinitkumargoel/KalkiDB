@@ -453,8 +453,8 @@ impl<'a> Runner<'a> {
         match id {
             // (once it has ended, `opened` finds out when it matters)
             Some(id) => {
-                // (what wrote something can't be refused any more)
-                let end = door.opened(self.c.srv, a, id, more, old.is_none() && name != "bulkWrite");
+                // (what wrote something can't be refused any more, nor what began a transaction)
+                let end = door.opened(self.c.srv, a, id, more, old.is_none() && name != "bulkWrite" && get(body, b"startTransaction").is_none());
                 let refused = end.contains(&id);
                 if !end.is_empty() {
                     let end = doc(|o| {

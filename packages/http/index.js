@@ -278,6 +278,9 @@ class Client extends BaseClient {
       throw wrong;
     }
     await b.send((path, sent, ...how) => this.#send(path, sent, ...how), (c) => this.#known.once !== false && this.#number(c), (s) => this.#giveBack(s));
+    // the first in their order: those that didn't run hear of it before the one that failed
+    const failed = (await Promise.allSettled(all)).find((r) => r.status === "rejected");
+    if (failed) throw failed.reason;
     return done;
   }
   /** Change streams need a connection that stays. */

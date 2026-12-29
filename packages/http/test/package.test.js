@@ -275,6 +275,10 @@ test("options of a batch, and signals", async () => {
   await assert.rejects(client.batch((b) => (all = [1, 2].map((_id) => b.db("shop").collection("orders").insertOne({ _id }))), { ordered: false }), (e) => e.code === 11000);
   assert.deepEqual((await Promise.allSettled(all)).map((r) => r.status), ["rejected", "fulfilled"]);
   assert.equal(await c.countDocuments(), 2);
+  // it throws what went wrong, not that the others didn't run because of it
+  const reads = [(x) => x.find({ $bad: 1 }).toArray(), (x) => x.find({ $bad: 1 }).next(), (x) => x.findOne({ $bad: 1 }), (x) => x.aggregate([{ $bad: 1 }]).toArray()];
+  for (const f of reads) await assert.rejects(client.batch((b) => [f(b.db("shop").collection("orders")), b.db("shop").collection("orders").insertOne({})]), (e) => e instanceof MongoServerError && /\$bad/.test(e.message));
+  assert.equal(await c.countDocuments(), 2);
   await assert.rejects(client.batch(() => [], { order: 1 }), /no option order/);
   await assert.rejects(client.batch(() => [], { ordered: false, transaction: true }), MongoAPIError);
   await assert.rejects(client.batch((b) => [b.db("shop").collection("orders").insertOne({})], { transaction: true }), /--replSet/);

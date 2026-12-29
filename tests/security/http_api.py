@@ -487,6 +487,15 @@ def replica_set(b):
             assert time.time() - start < 1
             same([f.result()[0] for f in all_], [200] * 8)
         same(few.ok({"find": "w"})["cursor"]["firstBatch"], [{"_id": 1, "n": 9}])
+        # with all cursors in use a transaction can still begin with one, as nobody could send that again
+        few.ok({"insert": "w", "documents": [{"_id": i} for i in range(2, 5)]})
+        same([few.bson({"find": "w", "batchSize": 1})[0] for _ in range(101)], [200] * 100 + [429])
+        own["lsid"] = {"id": Binary(uuid.uuid4().bytes, 4)}
+        few.ok({"find": "w", "batchSize": 1, **own, "startTransaction": True})
+        same(few.bson({"find": "w", "batchSize": 1, **own})[0], 429)
+        few.ok({"insert": "w", "documents": [{"_id": 9}], **own})
+        few.ok({"commitTransaction": 1, **own}, "admin")
+        same(few.ok({"count": "w"})["n"], 5)
         # nor does it let anything else in
         own["lsid"] = {"id": Binary(uuid.uuid4().bytes, 4)}
         for c in ({"ping": 1}, {"explain": {"find": "w"}}, {"find": "w"}, {"count": "w"}, {"aggregate": "w", "pipeline": [], "cursor": {}}, {"getMore": Int64(5), "collection": "w"}, {"insert": "w", "documents": [{}]}, {"distinct": "w", "key": "n"}, {"bulkWrite": 1, "ops": [{"insert": 0, "document": {}}], "nsInfo": [{"ns": "shop.w"}]}):
