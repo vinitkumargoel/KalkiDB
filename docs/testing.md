@@ -41,7 +41,7 @@ What queries answer: against MongoDB, against a simple model, or the same query 
 | Test | What it does |
 | --- | --- |
 | `tests/answers/compare.py` | sends the same random commands to KalkiDB and MongoDB and compares the answers |
-| `tests/answers/cases/js.py` | 887 cases of server-side JavaScript that are run on KalkiDB and MongoDB and compared |
+| `tests/answers/run_cases.py` | 211,000 cases about operators, stages, dates, numbers, geo, JavaScript and more, in the files of `tests/answers/cases`, on KalkiDB and MongoDB, compared to the last bit of a decimal and the words of an error. Takes a minute or two |
 | `tests/answers/sample.py` | `$sample` must give each document as often as any other (a chi-square test), none twice and as many as asked for: after deletes, in capped collections, time series, views and transactions, and beside writers |
 | `tests/answers/snapscan.py` | random reads in transactions, of snapshots and with open cursors, while others write: they must find what a simple model holds, and indexes of all kinds, also ones made later, what a scan of the same snapshot finds. Run it with a debug build too (`cargo build`): that one checks at each such read that `Extra::replaced` was told of all keys that changed |
 | `tests/answers/filterorder.py` | filters whose conditions stand in any order must find what the conditions find one by one |
@@ -173,7 +173,7 @@ python3 tests/run.py --base origin/main    # also compares answers and speed wit
 | `crash` | a minute of `tests/disk/crash.py` |
 | `kept` | `tests/disk/upgrade.py --kept` |
 | `node`, `python` | the tests of these packages against a debug build of the library |
-| `harness`, `speed` | only with `--base`: `tests/harness/run.py` and `tests/harness/speed.py` with release builds of both versions |
+| `harness`, `cases`, `speed` | only with `--base`: `tests/harness/run.py`, `tests/answers/run_cases.py` and `tests/harness/speed.py` with release builds of both versions |
 
 It needs cargo, `cc`, node and pymongo. What each check printed stays in `target/checks/logs`, and the files of one that failed in `target/checks/files`.
 If you change the Docker image, also build it and test it with `tests/programs/image.py` ([how](docker.md#make-a-new-version)). The other tests need MongoDB, hours, root or a machine of their own, so run those that fit your change.

@@ -76,6 +76,10 @@ COMPARED = {
         [PYTHON, "tests/harness/run.py", "--binary", f"{WORK}/base", "--json", f"{WORK}/base.json"],
         [PYTHON, "tests/harness/run.py", "--binary", f"{WORK}/release", "--against", f"{WORK}/base.json"]],
         ["release", "base"], r"^(?:Against the earlier run: .*|OUR SERVER CRASHED.*)", linux=True, minutes=60),
+    "cases": Check("211,000 more answers", [
+        [PYTHON, "tests/answers/run_cases.py", "--binary", f"{WORK}/base", "--json", f"{WORK}/base-cases.json"],
+        [PYTHON, "tests/answers/run_cases.py", "--binary", f"{WORK}/release", "--against", f"{WORK}/base-cases.json"]],
+        ["release", "base"], r"^\d+ cases, .*", linux=True),
     "speed": Check("speed and memory against the base", [[PYTHON, "tests/harness/speed.py", f"{WORK}/base", f"{WORK}/release"]],
                    ["release", "base"], r"^\d+ worse.*", linux=True),
 }

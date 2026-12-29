@@ -29,7 +29,7 @@ def lit(v): return {"$literal": v}
 
 # one value of each type, in a field and as a constant
 CASES = [each({op: f}, at(i)) for op in ONE + PLACES + MANY + ["$sigmoid"] for i in range(len(ALL) + 1) for f in (["$v"] if op != "$sigmoid" else "$v",)]
-CASES += [X({op: [lit(v)]})[1:] for op in ONE + PLACES + MANY for v in ALL]
+CASES += [("one", [{"$project": {"r": {op: [lit(v)]}}}]) for op in ONE + PLACES + MANY for v in ALL]
 CASES += [("one", [{"$project": {"r": {"$sigmoid": v}}}]) for v in ALL + ["$i", "$n", "$nope", ["$i"], {"$add": [1, "$d"]}, {"$literal": "a"}, {"$literal": [1]}]]
 # two values: all pairs
 PAIRS = [i for i, r in enumerate(rows) if "w" in r]
