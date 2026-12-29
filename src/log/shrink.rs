@@ -12,6 +12,8 @@ const DONE: &CStr = c"user.kalkidb.dense";
 const LOOKS: u64 = 16;
 const LOOK: usize = 16 << 10;
 const PAUSE: Duration = Duration::from_secs(1);
+/// With so many full segments that are not packed (4 GB), it takes all threads even while clients write.
+const BEHIND: usize = 64;
 
 const COMMIT: u32 = 0x94 << 8 | 8;
 
@@ -44,11 +46,11 @@ impl Log {
         unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
         let (mut done, mut told) = (HashSet::new(), false);
         while !self.stop.load(Relaxed) && !fail::failed() && !self.gone() {
-            let Some((slot, seq)) = self.next_to_shrink(&done) else {
+            let Some((slot, seq, waiting)) = self.next_to_shrink(&done) else {
                 std::thread::sleep(PAUSE);
                 continue;
             };
-            match self.shrink(slot, seq) {
+            match self.shrink(slot, seq, waiting > BEHIND) {
                 Ok(true) => _ = done.insert(seq),
                 Ok(false) => {}
                 // there is little left: it goes on when some is free
@@ -73,15 +75,16 @@ impl Log {
             std::thread::sleep(time);
         }
     }
-    /// The oldest segment that is full, on disk and not about to be cleaned away.
-    fn next_to_shrink(&self, done: &HashSet<u64>) -> Option<(usize, u64)> {
+    /// The oldest segment that is full, on disk and not about to be cleaned away, and how many there are.
+    fn next_to_shrink(&self, done: &HashSet<u64>) -> Option<(usize, u64, usize)> {
         let sure = self.listed.lock().unwrap().0;
         let all = self.segs.iter().enumerate().map(|(i, s)| (i, s, s.seq.load(Acquire)));
         let full = all.filter(|(i, s, seq)| *seq != 0 && *seq < sure && !done.contains(seq) && !self.packs.is_packed(*i) && s.live.load(Relaxed) > s.used.load(Relaxed) / 2);
-        full.min_by_key(|x| x.2).map(|(i, _, seq)| (i, seq))
+        let mut n = 0;
+        full.inspect(|_| n += 1).min_by_key(|x| x.2).map(|(i, _, seq)| (i, seq, n))
     }
-    /// False: the server stops.
-    pub(super) fn shrink(&self, slot: usize, seq: u64) -> io::Result<bool> {
+    /// False: the server stops. `behind`: many more are waiting.
+    pub(super) fn shrink(&self, slot: usize, seq: u64, behind: bool) -> io::Result<bool> {
         let file = File::open(self.path(slot))?;
         if rd64(&header(&file)?[8..]) != seq || noted(&file) == Some(seq) {
             return Ok(true);
@@ -102,7 +105,17 @@ impl Log {
             let new = self.dir.join(NEW);
             let threads = (std::thread::available_parallelism().map_or(1, |n| n.get()) - 1).clamp(1, 8);
             let stop = || self.stop.load(Relaxed) || self.gone();
-            let done = private(&new).and_then(|to| packed::write(&file, &to, stop, threads));
+            // Clients who write need the processor more. Unless so much waits that it would fill the disk.
+            let mut last = self.written();
+            let mut since = None;
+            let now = || {
+                let n = self.written();
+                if n != std::mem::replace(&mut last, n) {
+                    since = Some(Instant::now());
+                }
+                if !behind && since.is_some_and(|t: Instant| t.elapsed() < PAUSE) { 1 } else { threads }
+            };
+            let done = private(&new).and_then(|to| packed::write(&file, &to, stop, threads, now));
             let mut failed = None;
             match done {
                 Ok(Some(pack)) => {
