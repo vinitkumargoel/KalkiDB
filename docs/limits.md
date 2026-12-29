@@ -21,6 +21,7 @@ What to know before you move an application over. [compatibility.md](compatibili
   what the data files looked like. The next start reads the parts of the indexes that somebody asks for. So the first requests wait for the disk a little more often
   than later ones, and memory grows as the indexes are used. On a disk that is slow to find things, such as a hard disk, the server reads all of the
   indexes in the background right after the start, which takes seconds. Until then writes and reads there wait longer.
+  Documents with small changes that were not written whole yet (see below) are put together again first, which takes longer the more of them there are.
 - **After a crash, a start reads and checks all data**, so it takes longer as the data grows: 0.6 seconds for 3 million documents (0.9 GB, in the system's cache)
   with three extra indexes. It is the same when a data file is not the one it was, as in a copy that did not keep the times of the files (`cp -a` and `rsync -a` do), and on
   a backup. It takes 4.5 seconds when it has to build the indexes. That is so on the first start of another version of KalkiDB, after
@@ -42,12 +43,13 @@ What to know before you move an application over. [compatibility.md](compatibili
   again. The limit is three quarters of the machine's or container's memory and leaves at least 128 MB of it, or half of a machine with less than 256 MB. `--memoryLimit <megabytes>` sets
   another, and 0 turns it off. Reads, deletes and updates that need no more index memory go on. The log warns from 90% on. Only indexes and the
   table of `_id`s count, not queries, so a limit close to the machine's memory can still be too much. Changes that a secondary copies are never refused.
-- **Small changes in large documents** are written without the rest of the document, from 4 KB on. That is so for `$inc`, `$set`, `$mul`, `$min`, `$max`,
-  `$bit` and `$currentDate` when every new value has the type and size of the old one: numbers, dates, booleans, ids and strings of the same length. Other
-  changes, such as `$push` and longer strings, write the whole document, and so do all changes in a replica set, in transactions, in capped collections and
-  where a validator looks at the document, and everything on Windows and macOS.
-- Each document changed that way takes 4 KB of memory or a little more, up to a 32nd of the machine's in all. When that is used up, documents are written
-  whole, and in the background those that were changed the longest ago. `db.serverStatus().kalkidb.changedPages` tells how many pages of 4 KB there are.
+- **Small changes in large documents** are written without the rest of the document, from 4 KB on. It makes no difference which command or operator they come
+  from. When more than a quarter of a document is new, it is written whole. So are all changes in transactions, in sharded clusters and in capped collections.
+- In a replica set the other members get only what is new, too, once all of them run a version that knows this. Written whole are replacements, the changes of
+  a `findAndModify` that a driver may repeat, and changes in collections that keep pre- and post-images.
+- On Linux, a document changed that way takes 4 KB of memory or a little more, up to a 32nd of the machine's in all. One that got longer or shorter, and in a
+  replica set and on other systems each one that was changed, is kept in memory whole, up to an eighth of the machine's in all. When that is used up, documents are written whole, and in the background those that were changed the longest ago.
+  `db.serverStatus().kalkidb` tells how many pages of 4 KB there are (`changedPages`) and how many bytes such documents take (`resizedBytes`).
 - **Older versions can't open the data** once such a change was made. They say so and change nothing. `--repairTo` of this version writes a copy without such changes, which they can open.
 - **Fields that whole collections are searched by take memory too**, up to an eighth of the machine's: [columns](columns.md) say when, and how to change it.
 - **A damaged document keeps its data file.** The cleaner names it in the log and leaves the file as it is, until the document is replaced or deleted.
