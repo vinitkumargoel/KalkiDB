@@ -109,6 +109,7 @@ What a 4-core machine with 16 GB does when far more is asked of it than it can d
 - **Updates of many documents go on** when their client has gone, as in MongoDB.
 - **There is no limit on open cursors and sessions.** A million idle sessions cost little, but are only forgotten after 30 minutes.
 - **A limit on a process's memory** (`ulimit -v`, `RLIMIT_DATA`) is a poor fit: each running command reserves a stack of 16 MB and uses little of it. Use a control group, as containers do.
+  Those stacks leave less for indexes, so new documents are refused earlier, with code 146: with 256 MB and one client that writes, once the indexes take about 90 MB.
   Below 256 MB, run few heavy queries at a time, and send no more than about 40 MB in one message.
 
 ## Features

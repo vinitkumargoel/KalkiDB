@@ -567,8 +567,9 @@ static SCARCE: AtomicBool = AtomicBool::new(false);
 /// After a fork: what was open and under way in the other process does not count in the new one.
 #[cfg(feature = "embed")]
 pub fn forked() {
-    [&ROUND, &OPEN, &HELD, &INPUT, &SHARERS, &SHARED, &TAKEN, &INDEXED, &PEAK, &BEFORE].iter().for_each(|n| n.store(0, SeqCst));
+    [&ROUND, &OPEN, &HELD, &INPUT, &SHARERS, &SHARED, &TAKEN, &INDEXED, &GROWN, &PEAK, &BEFORE].iter().for_each(|n| n.store(0, SeqCst));
     SCARCE.store(false, Relaxed);
+    TIGHT.store(u64::MAX, Relaxed);
 }
 /// Notes that n bytes more were taken. Is memory about to run out?
 fn took(n: usize) -> bool {
@@ -594,6 +595,9 @@ fn measure() {
 pub fn relief() {
     if scarce() {
         SCARCE.store(own() + machine() / 8 > machine(), Relaxed);
+    }
+    if TIGHT.load(Relaxed) != u64::MAX && crate::base::sys::data_room().is_none_or(|n| n > machine() / 16 * 3) {
+        TIGHT.store(u64::MAX, Relaxed);
     }
 }
 /// The least that this process's control group or one above it allows, such as a systemd service's.
@@ -650,6 +654,30 @@ enum Way {
 static INDEXED: AtomicUsize = AtomicUsize::new(0);
 /// What they may hold, in bytes. 0: not decided yet.
 static MOST_INDEXED: AtomicU64 = AtomicU64::new(0);
+/// What they may hold at most because the limit of the process on its data (RLIMIT_DATA) is near. That counts the stacks of all threads
+/// in full, and what the allocator keeps, so it can be reached long before the indexes have what they may. u64::MAX: it is not near.
+/// It is a size and not a flag, as the allocator does not hand back what goes: after deletes there is room again within what it has.
+static TIGHT: AtomicU64 = AtomicU64::new(u64::MAX);
+/// By how much the indexes have grown since someone looked at that limit.
+static GROWN: AtomicUsize = AtomicUsize::new(0);
+fn grew(n: usize) {
+    if GROWN.fetch_add(n, Relaxed) + n >= 1 << 20 {
+        GROWN.store(0, Relaxed);
+        look_at_limit();
+    }
+}
+#[cold]
+fn look_at_limit() {
+    // as much stays free as for `measure`
+    if crate::base::sys::data_room().is_some_and(|n| n < machine() / 8) {
+        TIGHT.fetch_min(INDEXED.load(Relaxed) as u64, Relaxed);
+    }
+}
+/// Is there room below that limit for the stack of one more thread that others can do without? Some stays for the indexes beside
+/// what they leave free: else clients that write at once would take it all with their stacks.
+pub fn room_for_thread() -> bool {
+    crate::base::sys::data_room().is_none_or(|n| n >= machine() / 8 + (machine() / 8).min(32 << 20))
+}
 /// Sets how much memory indexes may take before documents that need more are refused. 0: any amount.
 pub fn limit_indexes(bytes: u64) {
     MOST_INDEXED.store(if bytes == 0 { u64::MAX } else { bytes }, Relaxed);
@@ -666,6 +694,8 @@ pub fn indexed() -> (u64, u64) {
         }
         n => n,
     };
+    // (whoever turned the limit off wants none)
+    let most = if most == u64::MAX { most } else { most.min(TIGHT.load(Relaxed)) };
     (INDEXED.load(Relaxed) as u64, most)
 }
 /// Memory that neither indexes nor columns take yet.
@@ -694,7 +724,8 @@ pub fn grow_much(n: usize) -> Res<()> {
 #[cold]
 fn no_room() -> Res<()> {
     let (n, most) = indexed();
-    err(EXCEEDED_MEMORY_LIMIT, format!("The indexes take {} MB of memory, and the limit is {} MB: delete indexes or a large part of the documents, or start the server with a higher --memoryLimit", n >> 20, most >> 20))
+    let more = if most == TIGHT.load(Relaxed) { "give the process more memory: its limit (RLIMIT_DATA, ulimit -d) is nearly reached" } else { "start the server with a higher --memoryLimit" };
+    err(EXCEEDED_MEMORY_LIMIT, format!("The indexes take {} MB of memory, and the limit is {} MB: delete indexes or a large part of the documents, or {more}", n >> 20, most >> 20))
 }
 /// The most that INDEXED was since memory was last handed back because of it, and what it was a second ago.
 static PEAK: AtomicUsize = AtomicUsize::new(0);
@@ -723,6 +754,7 @@ impl Share {
     fn set(&mut self, n: usize) {
         if n > self.0 {
             INDEXED.fetch_add(n - self.0, Relaxed);
+            grew(n - self.0);
         } else {
             INDEXED.fetch_sub(self.0 - n, Relaxed);
         }

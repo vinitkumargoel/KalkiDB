@@ -399,6 +399,18 @@ pub fn own_memory() -> u64 {
     });
     pages.unwrap_or(0) * page_size()
 }
+/// How much more this process may take before it reaches its limit on data (RLIMIT_DATA), by the kernel's count: that has stacks and
+/// reserved memory in full, however little of them is in use. None: there is no such limit.
+pub fn data_room() -> Option<u64> {
+    let mut r = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: a plain query.
+    if unsafe { libc::getrlimit(libc::RLIMIT_DATA, &mut r) } != 0 || r.rlim_cur == libc::RLIM_INFINITY {
+        return None;
+    }
+    let pages: u64 = std::fs::read_to_string("/proc/self/statm").ok()?.split(' ').nth(5)?.parse().ok()?;
+    #[allow(clippy::unnecessary_cast)] // not everywhere of 64 bits
+    Some((r.rlim_cur as u64).saturating_sub(pages * page_size()))
+}
 /// Memory that the system can hand out now, in bytes. None: it doesn't say.
 pub fn free_memory() -> Option<u64> {
     let s = std::fs::read_to_string("/proc/meminfo").ok()?;

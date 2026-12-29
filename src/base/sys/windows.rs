@@ -520,6 +520,10 @@ pub fn trim_memory() {
 pub fn own_memory() -> u64 {
     used().PrivateUsage as u64
 }
+/// Room below a limit on this process's data. None: there is no such limit here.
+pub fn data_room() -> Option<u64> {
+    None
+}
 pub fn free_memory() -> Option<u64> {
     Some(status().ullAvailPhys)
 }
