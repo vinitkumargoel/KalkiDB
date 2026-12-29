@@ -11,6 +11,7 @@ use crate::engine::plan::{Access, Plan};
 use crate::language::query::{Cmp, M, P, Path};
 use crate::storage::store::{Coll, Db};
 use crate::base::work::{self, Mem};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Most that one of the two may take. The query goes on without it past that.
@@ -110,6 +111,23 @@ pub struct Join {
     mem: Mem,
     /// Those of the $lookups in its pipeline, which is opened anew for each document.
     inner: Vec<Box<Join>>,
+    answers: Answers,
+    /// The fields that the stages after it need, if not all.
+    few: Option<Vec<String>>,
+}
+/// What was found for single values, as many documents often ask for few of them. For a $lookup without a pipeline.
+#[derive(Default)]
+struct Answers {
+    ns: String,
+    of: Option<State>,
+    /// By type and bytes of the value: the array of what was found.
+    list: HashMap<Vec<u8>, Vec<u8>>,
+    size: usize,
+    mem: Mem,
+    asked: u32,
+    known: u32,
+    /// Hardly any value came again.
+    vain: bool,
 }
 /// The fields of which a filter asks for certain values. Whatever it finds has one of them.
 fn wanted(m: &M) -> impl Iterator<Item = (&Path, &[V<'static>])> {
@@ -131,7 +149,40 @@ fn hashes(p: &Path, doc: &[u8], f: &mut dyn FnMut(u64)) {
         }
     });
 }
+impl Answers {
+    fn name(&mut self, from: &str, env: &Env) -> &str {
+        if self.ns.is_empty() {
+            self.ns = format!("{}.{from}", env.dbname);
+        }
+        &self.ns
+    }
+}
+/// The one value that a document has a $lookup look for, if it is a simple one and nobody wants to know what is read for it: a
+/// $lookup around this one, or explain.
+fn asked_for<'a>(doc: &'a [u8], local: &Path, env: &Env) -> Option<El<'a>> {
+    if env.run.reads.is_some() || env.run.explains {
+        return None;
+    }
+    let mut e = El { t: DOC, key: b"", v: doc };
+    for s in local.segs.iter() {
+        if e.t != DOC {
+            return None;
+        }
+        e = get(e.v, s).unwrap_or(El::MISSING);
+    }
+    (!matches!(e.t, MISSING | UNDEF | ARRAY | DOC | REGEX)).then_some(e)
+}
 impl Join {
+    pub fn giving(few: Option<Vec<String>>) -> Join {
+        Join { few, ..Join::default() }
+    }
+    /// A document without the fields that nobody needs any more, made by `f` from the names of the others.
+    pub fn cut(&self, f: impl FnOnce(&[String], &mut Vec<u8>)) -> Option<Vec<u8>> {
+        let few = self.few.as_ref()?;
+        let mut o = Vec::with_capacity(256);
+        f(few, &mut o);
+        Some(o)
+    }
     /// Runs a part of the inner pipeline, and learns what it reads.
     pub fn watch<T>(&mut self, env: &mut Env, f: impl FnOnce(&mut Join, &mut Env) -> Res<T>) -> Res<T> {
         let (had, docs, varied) = (self.reads.len(), env.run.docs, work::chances());
@@ -206,6 +257,65 @@ impl Join {
     }
     pub fn give_back(&mut self, all: Option<Vec<u8>>) {
         self.kept = all;
+    }
+    /// The array of what is found for this document by _id, without a plan. None: that has to be done in the usual way.
+    /// `here` says if all of a collection is on this shard.
+    pub fn direct(&mut self, from: &str, doc: &[u8], local: &Path, env: &mut Env, here: fn(&str) -> bool) -> Res<Option<Vec<u8>>> {
+        let Some(id) = asked_for(doc, local, env).filter(|e| e.t != NULL && env.run.view.is_none() && crate::types::collation::current().is_none()) else { return Ok(None) };
+        let ns = self.answers.name(from, env);
+        if !here(ns) {
+            return Ok(None);
+        }
+        let Some(c) = find_any(env.db, env.run, ns)?.filter(|c| !c.is_view() && !c.series) else { return Ok(None) };
+        let d = c.look()?;
+        // (its document may still have to come from the disk, which is not waited for with a lock held)
+        if d.rule.is_some() || d.loose || c.drop.load(std::sync::atomic::Ordering::Acquire) || d.lacks_id(&env.db.log, &id, &mut env.run.cold) {
+            return Ok(None);
+        }
+        let mut o = EMPTY[..4].to_vec();
+        if let Some(x) = d.find_id(&env.db.log, &id).and_then(|r| d.doc(&env.db.log, r)) {
+            o.reserve(x.len() + 8);
+            o.raw(DOC, b"0", x);
+            (env.run.docs, env.run.keys) = (env.run.docs + 1, env.run.keys + 1);
+        }
+        o.end(0);
+        drop(d);
+        work::spend(16)?;
+        Ok(Some(o))
+    }
+    /// The name for what is to be found for this document, when that is worth it to look up and to keep.
+    pub fn question(&mut self, from: &str, doc: &[u8], local: &Path, env: &Env) -> Res<Option<Vec<u8>>> {
+        /// After so many values it shows whether they come again.
+        const TRIES: u32 = 1 << 14;
+        let a = &mut self.answers;
+        let Some(e) = asked_for(doc, local, env).filter(|e| !a.vain && e.v.len() <= 256) else { return Ok(None) };
+        a.asked += 1;
+        if a.asked > TRIES && a.known < a.asked / 4 {
+            *a = Answers { vain: true, ..Answers::default() };
+            return Ok(None);
+        }
+        let now = find_any(env.db, env.run, a.name(from, env))?.map(|c| State::of(&c, env.run)).transpose()?.filter(|s| s.view.is_none());
+        if now.is_none() || !same(&a.of, &now) {
+            (a.of, a.size) = (now, 0);
+            a.list.clear();
+        }
+        Ok(a.of.is_some().then(|| [&[e.t], e.v].concat()))
+    }
+    pub fn answer(&mut self, to: &[u8]) -> Option<&[u8]> {
+        let a = self.answers.list.get(to)?;
+        self.answers.known += 1;
+        Some(a)
+    }
+    /// Keeps what was found for a question, unless the collection has changed since that was asked or there is no room.
+    pub fn learn(&mut self, to: Vec<u8>, all: &[u8], env: &Env) -> Res<()> {
+        let a = &mut self.answers;
+        let size = a.size + to.len() + all.len() + 96;
+        if size > most() / 4 || !same(&a.of, &find_any(env.db, env.run, &a.ns)?.map(|c| State::of(&c, env.run)).transpose()?) || !room(&mut a.mem, size) {
+            return Ok(());
+        }
+        a.size = size;
+        a.list.insert(to, all.to_vec());
+        Ok(())
     }
     /// Has the tables of the $lookups inside wait for the next document. Their results don't: variables may be others then.
     pub fn rest(&mut self, inner: Vec<Box<Join>>) {
