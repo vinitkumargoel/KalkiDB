@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Writes src/collation.bin, the tables src/collation.rs reads, from ICU 57.1's own data files.
+"""Writes src/types/collation.bin, the tables src/types/collation.rs reads, from ICU 57.1's own data files.
 
     curl -LO https://github.com/unicode-org/icu/releases/download/release-57-1/icu4c-57_1-src.tgz
-    python3 tools/collation.py icu4c-57_1-src.tgz src/collation.bin
+    python3 tools/collation.py icu4c-57_1-src.tgz src/types/collation.bin
 
 ICU 57.1 (CLDR 29, UCA 8) is what MongoDB sorts with. Its data is under the ICU license (Copyright (c) 1995-2016
 International Business Machines Corporation and others; Copyright (c) 1991-2015 Unicode, Inc.), which allows use, copying
-and distribution with that notice. The file format is described in src/collation.rs.
+and distribution with that notice. The file format is described in src/types/collation.rs.
 """
 import struct, sys, tarfile
 

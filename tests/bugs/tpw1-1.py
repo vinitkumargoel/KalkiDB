@@ -4,8 +4,8 @@ Compiles build.rs alone with rustc. The argument (the server program) is not use
 import os, shutil, subprocess, sys, tempfile
 
 repo = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../..")
-DATA = ("collation.bin", "stem/rules.bin", "text/stop.txt", "text/bases.txt", "unicode.bin")
-PAGES = ("web/app.js", "web/packed/app.js.z")
+DATA = ("types/collation.bin", "language/stem/rules.bin", "language/text/stop.txt", "language/text/bases.txt", "types/unicode.bin")
+PAGES = ("doors/web/app.js", "doors/web/packed/app.js.z")
 with tempfile.TemporaryDirectory() as t:
     built = subprocess.run(["rustc", "--edition", "2024", "-o", f"{t}/build", f"{repo}/build.rs"])
     if built.returncode:
