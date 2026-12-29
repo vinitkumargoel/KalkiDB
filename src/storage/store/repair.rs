@@ -448,7 +448,7 @@ mod tests {
             })
         };
         let db = Db::open(from.to_str().unwrap(), false, None).unwrap();
-        let c = db.create("db.c", Options::default()).unwrap();
+        let c = db.create("db.c", crate::storage::options::Options::default()).unwrap();
         for (rid, d) in [doc(0, 0), doc(1, 1), doc(2, 2)].iter().enumerate() {
             db.log.put(PUT, c.id, rid as u32, d).unwrap();
         }
