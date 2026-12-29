@@ -1101,6 +1101,7 @@ impl Loop {
         // SAFETY: a plain call. Its short waits end on time, instead of 50 microseconds late.
         unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1) };
         let me = self.me.clone();
+        let gives_way = crate::baton::gives_way(self.all.len());
         loop {
             let ready = match self.linger(&mut evs) {
                 0 => match if self.ready.is_empty() && !self.reads.is_empty() { me.ep.glance(&mut evs, GLANCE) } else { me.ep.wait(&mut evs, if self.ready.is_empty() { self.patience() } else { 0 }) } {
@@ -1191,6 +1192,9 @@ impl Loop {
             }
             busy.fetch_add(1, SeqCst);
             self.baton.give(self.at);
+            if gives_way {
+                std::thread::yield_now(); // costs next to nothing when no other loop waits for this processor
+            }
         }
     }
 }
