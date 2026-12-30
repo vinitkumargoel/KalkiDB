@@ -3,6 +3,7 @@
 // Needs Playwright (`npm install playwright && npx playwright install chromium`).
 // usage: node tests/programs/dashboard.mjs [--binary target/release/kalkidb] [--shots <folder>] [--only <word>]
 import { spawn } from "node:child_process";
+import { createHash, createHmac } from "node:crypto";
 import { createRequire } from "node:module";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -77,6 +78,80 @@ async function samples() {
 async function choose(p, paths) { const [c] = await Promise.all([p.waitForEvent("filechooser"), p.click("[data-act=upload]")]); await c.setFiles(paths) }
 const stored = (p, n) => p.waitForSelector(`.ups:has-text('${n} of ${n} file')`);
 const names = p => p.locator("main .col tbody tr td.cut:nth-child(2)").allTextContents();
+/** Has the page hear of file storage what `change` makes of the server's answers: states that take days, or a broken disk. It gets the
+ *  numbers of the look, the document of filesStatus and that of the health, and changes them. */
+const pretend = (p, change) => p.evaluate(change => {
+  const real = window.realFetch ??= window.fetch, f = eval(change);
+  let looks = 0;
+  window.fetch = async (url, o) => {
+    const asked = o?.body && /look|storage/.test(url) ? decode(o.body) : {}, status = "filesStatus" in asked, health = asked.do === "health", r = await real(url, o);
+    if (!status && !health) return r;
+    const d = { ...decode(new Uint8Array(await r.arrayBuffer())), ok: 1 };
+    f(status ? looks++ : looks, status ? d : null, health ? d : null);
+    return new Response(encode(d));
+  };
+}, `(${change})`);
+/** Traffic and requests of some programs, with one refusal of each kind that people meet. */
+const BUSY = (n, d) => {
+  if (!d) return;
+  const now = Date.now(), at = i => new Date(Math.floor(now / 1000) * 1000 - i * 1700), web = { key: "Website <b>of</b> the shop", id: "KALKIWEBSITE00000001", from: "10.0.0.7" }, app = { key: "Phone app", id: "KALKIPHONEAPP0000002", from: "10.0.0.9" };
+  const one = (i, who, what, bucket, file, status, code, bytesIn, bytesOut) => ({ at: at(i), ...who, what, bucket, file, status, ...code && { code }, millis: 1 + i % 7, bytesIn, bytesOut });
+  const wave = 40 + 25 * Math.sin(n / 5);
+  window.sum = { r: (window.sum?.r || 5000) + Math.round(wave), w: (window.sum?.w || 900) + Math.round(wave / 4), o: (window.sum?.o || 4e8) + wave * 4e5, i: (window.sum?.i || 1e8) + wave * 9e4 };
+  d.traffic = { since: new Date(now - now % 864e5), requests: sum.r + sum.w, reads: sum.r, writes: sum.w, lists: 40, deletes: 12, refused: 4, failed: 1, bytesIn: Math.round(sum.i), bytesOut: Math.round(sum.o), running: 2 };
+  d.recent = [one(0, web, "GET", "photos", "2026/heron.png", 200, "", 0, 48211), one(1, app, "PUT", "photos", "2026/cat.jpg", 403, "AccessDenied", 0, 280), one(2, { from: "10.0.0.31" }, "PUT", "invoices", "a.pdf", 403, "InvalidAccessKeyId", 0, 251), one(3, app, "PUT", "invoices", "2026/12/report.pdf", 200, "", 1843200, 0),
+    one(4, web, "PUT", "invoices", "<img src=x onerror=alert(1)>", 507, "InsufficientStorage", 0, 230), one(5, web, "HEAD", "photos", "none.png", 404, "", 0, 0), ...Array.from({ length: 60 }, (_, i) => one(6 + i, i % 3 ? web : app, "GET", "photos", `2026/${i}.png`, 200, "", 0, 9000 + 100 * i))];
+};
+
+/** A request to the S3 door, signed as programs do it. `path` and `query` have nothing in them that needs escaping. */
+async function s3(port, [id, secret], method, path, query = "", body) {
+  const at = new Date().toISOString().replace(/[-:]|\.\d+/g, ""), day = at.slice(0, 8), host = `127.0.0.1:${port}`, sign = (k, t) => createHmac("sha256", k).update(t).digest(), scope = `${day}/us-east-1/s3/aws4_request`;
+  const asked = [method, path, query, `host:${host}`, "x-amz-content-sha256:UNSIGNED-PAYLOAD", `x-amz-date:${at}`, "", "host;x-amz-content-sha256;x-amz-date", "UNSIGNED-PAYLOAD"].join("\n");
+  const text = ["AWS4-HMAC-SHA256", at, scope, createHash("sha256").update(asked).digest("hex")].join("\n"), key = [day, "us-east-1", "s3", "aws4_request"].reduce(sign, "AWS4" + secret);
+  const r = await fetch(`http://${host}${path}${query ? "?" + query : ""}`, { method, body, headers: { "x-amz-date": at, "x-amz-content-sha256": "UNSIGNED-PAYLOAD", Authorization: `AWS4-HMAC-SHA256 Credential=${id}/${scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=${sign(key, text).toString("hex")}` } });
+  return { status: r.status, text: await r.text() };
+}
+/** Begins an upload in parts, and sends some. */
+async function begun(port, key, name, parts = []) {
+  const id = /<UploadId>(\w+)/.exec((await s3(port, key, "POST", `/photos/${name}`, "uploads=")).text)[1];
+  for (const [i, p] of parts.entries()) same((await s3(port, key, "PUT", `/photos/${name}`, `partNumber=${i + 1}&uploadId=${id}`, p)).status, 200);
+  return id;
+}
+/** Runs in the page: answers for the settings of a bucket that this server doesn't know (yet), and keeps them as it would. */
+function standIn() {
+  const real = window.fetch, kept = {}, tells = [], answer = r => new Response(encode({ ...r, ok: 1 })), names = ["versions", "rules", "tags", "public", "most"], stamp = k => BigInt(k in kept ? show(kept[k]).length : 0);
+  window.fetch = async (url, o) => {
+    if (url === "/api/command") {
+      const q = decode(o.body), t = tells.find(t => t.id === q.id), what = q.manageFileEvents;
+      if (!what) return real(url, o);
+      const r = await real(url, o), said = decode(new Uint8Array(await r.clone().arrayBuffer()));
+      if (said.code !== 59) return r;
+      if (what === "list") return answer({ addresses: tells });
+      if (what === "create") { tells.push({ bucket: q.bucket, id: "t" + tells.length, url: q.url, events: q.events, ...q.prefix && { prefix: q.prefix }, on: true, waiting: 0 }); return answer({ id: "t0", secret: "s".repeat(40) }) }
+      if (what === "test") { t.failing = { since: new Date(), why: "The address answered 500." }; return answer({ told: false, why: "The address answered 500." }) }
+      if (what === "update") for (const k of ["url", "events", "on"]) if (k in q) t[k] = q[k];
+      if (what === "delete") tells.splice(tells.indexOf(t), 1);
+      return answer({ secret: "r".repeat(40) });
+    }
+    if (url === "/api/look" && decode(o.body).filesStatus) {
+      const r = await real(url, o);
+      return decode(new Uint8Array(await r.clone().arrayBuffer())).code === 59 ? answer({ buckets: [{ name: "photos", files: 3n, bytes: 1500000n }] }) : r;
+    }
+    if (url !== "/api/bucket") return real(url, o);
+    const q = decode(o.body), r = await real(url, o), said = decode(new Uint8Array(await r.clone().arrayBuffer()));
+    if (q.do === "set" && said.errmsg === "This server doesn't know this setting.") {
+      if (q.stamp !== stamp(q.setting)) return answer({ ok: 0, errmsg: "Someone else has changed this meanwhile." });
+      if (q.to === null) delete kept[q.setting]; else kept[q.setting] = q.to;
+      return answer({});
+    }
+    if (q.do !== "settings" || !said.settings) return r;
+    for (const k of names) said.settings[k] ??= { ...k in kept && { is: kept[k] }, stamp: stamp(k) };
+    return answer(said);
+  };
+}
+/** A setting as the page has it, whatever the order of its fields and the kind of its numbers. */
+const setting = (p, k) => p.evaluate(k => { const even = v => typeof v === "bigint" ? Number(v) : Array.isArray(v) ? v.map(even) : v && typeof v === "object" && !(v instanceof Date) ? Object.fromEntries(Object.entries(v).sort().map(([k, x]) => [k, even(x)])) : v; return even(bsIs(k)) ?? null }, k);
+const settingsTab = async p => { await p.screen("files"); await p.click("[role=tab]:text('Bucket settings')"); await p.waitForSelector("h2:text('Uploads that have not ended')") };
 
 const ended = p => { same(p.wrong, []); return p.context().close() };
 
@@ -800,6 +875,335 @@ const tests = {
     await ended(p);
   },
 
+  async "how file storage is doing, and why a request was refused"() {
+    const server = await serve("--auth", "--s3", `127.0.0.1:${await freePort()}`), p = await begin(server, "files"), files = await samples();
+    const tab = t => p.click(`[role=tab]:text-is('${t}')`), wrong = () => p.locator("#storehealth .bad, #storehealth .warn").allTextContents();
+    await tab("Overview");
+    await p.waitForSelector("text=There are no buckets yet");
+    await p.evaluate(async () => { for (const b of ["invoices", "photos", "empty"]) await askFiles("make", { bucket: b }); F.bucket = "photos" });
+    const put = (bucket, name, as = name) => p.evaluate(async ([bucket, key, b]) => { const r = await fetch(`/file?bucket=${bucket}&key=${encodeURIComponent(key)}`, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: Uint8Array.from(atob(b), c => c.charCodeAt(0)) }); if (!r.ok) throw Error(await r.text()) }, [bucket, as, Buffer.from(files.all[name]).toString("base64")]);
+    await put("photos", "large.bin", "2026/film.bin"); await put("photos", "heron.png", "2026/heron.png"); await put("invoices", "invoice.pdf", "2026/12/invoice.pdf");
+    // what the server says itself
+    await tab("Overview");
+    await p.waitForFunction(() => document.querySelector("#storetiles .tile b").textContent === "3");
+    same(await p.locator("#storebuckets tbody tr td:first-child").allTextContents().then(l => l.slice(0, 2)), ["photos", "invoices"]);
+    same([await p.textContent("#storestate"), await wrong()], ["All is well", []]);
+    // a program that gets a file with a link, and one that has no key
+    const link = await p.evaluate(async () => { const k = await askS3Keys("create", { label: "Shop", access: [{ bucket: "photos", level: "read" }] }); return s3Url() + (await askFiles("link", { bucket: "photos", key: "2026/heron.png", id: k.id, seconds: 600, host: new URL(s3Url()).host })).link });
+    const got = await fetch(link); await got.arrayBuffer();
+    same([got.status, (await fetch(link.split("?")[0])).status], [200, 403]);
+    await p.waitForFunction(() => document.querySelectorAll("#requests tr[data-act=request]").length === 2);
+    const rows = await p.locator("#requests tbody tr").allTextContents();
+    same([/None.*photos\/2026\/heron\.png403 AccessDenied/.test(rows[0]), /Shop.*photos\/2026\/heron\.png200/.test(rows[1])], [true, true]);
+    await p.click("#requests tr[data-act=request] >> nth=0");
+    await p.waitForSelector("#side:has-text('no signature')");
+    await p.shot("storage-real");
+    await p.click("[data-act=close]");
+    // traffic: the charts move, and hostile names stay names
+    await pretend(p, BUSY.toString());
+    await p.waitForFunction(() => O.live.length > 8 && document.querySelectorAll("#requests tbody tr").length === 66, null, { timeout: 20000 });
+    same(await p.locator("[data-chart=requests] path[stroke-width='2']").evaluateAll(l => l.map(x => x.getAttribute("d").length > 40)), [true, true]);
+    same([await p.locator("main img[src=x]").count(), /NaN|undefined|null/.test(await p.innerText("main"))], [0, false]);
+    await p.shot("storage-traffic");
+    // only what was refused, of one key, of one bucket
+    const shown = () => p.locator("#requests tbody tr").count();
+    await p.click("[data-act=reqbad]"); same(await shown(), 4);
+    await p.selectOption("[data-change=reqkey]", "KALKIPHONEAPP0000002"); same(await shown(), 1);
+    await p.selectOption("[data-change=reqbucket]", "invoices"); same(await p.textContent("#requests tbody"), "None of the last requests is like that.");
+    await p.selectOption("[data-change=reqbucket]", "photos");
+    await wait(2500);
+    same([await shown(), await p.locator("[data-act=reqbad]").isChecked(), await p.locator("[data-change=reqkey]").inputValue()], [1, true, "KALKIPHONEAPP0000002"]);
+    await p.click("#requests tr[data-act=request]");
+    await p.waitForSelector("#side:has-text('which buckets it may use')");
+    await p.shot("storage-refused");
+    await p.click("[data-act=close]");
+    // all that can go wrong, each with what to do
+    await pretend(p, `(n, d, h) => { (${BUSY})(n, d); if (d) { Object.assign(d, { damaged: 2, hurt: [{ bucket: "photos", key: "2026/heron.png" }], uploads: { count: 3, bytes: 73400320 }, deadBytes: 52428800 }); d.buckets = d.buckets.map(b => b.name === "photos" ? { ...b, most: { bytes: Math.round(Number(b.bytes) / 0.98) } } : b.name === "invoices" ? { ...b, most: { files: 1 } } : b) }
+      if (h) Object.assign(h, { left: 0, backup: { state: "failing", message: "The disk of the backup is full", savedUpTo: new Date(Date.now() - 7200000), secondsBehind: 7200 }, oldest: { bucket: "photos", key: "film.mov", at: new Date(Date.now() - 3 * 86400000) }, members: [{ name: "a:1", self: true, missing: 0, looking: false }, { name: "b:1", self: false, missing: 12, looking: false }, { name: "c:1", self: false }] }) }`);
+    await p.waitForSelector("#storestate:has-text('7 things to look at')", { timeout: 15000 });
+    same((await wrong()).sort(), ["2 damaged pieces of files", "Can't be reached", "No room, uploads are refused", "Lacks the content of 12 pieces", "Reached, uploads are refused", await p.locator("#storehealth .bad:has-text('Lacks files')").textContent(), "98% used"].sort());
+    await p.shot("storage-wrong");
+    // the other pages say so too, and lead here
+    await p.evaluate(() => { location.hash = "overview" });
+    await p.waitForSelector("#storedalert:has-text('Disk: no room, uploads are refused')", { timeout: 15000 });
+    same(/3 files in 3 buckets/.test(await p.textContent("#stored")), true);
+    await p.shot("storage-main-overview");
+    await p.click("nav a[href='#server']");
+    await p.click("dd:has-text('3 files in 3 buckets') [data-act=storage]");
+    await p.waitForSelector("#storetiles");
+    await p.click("[data-act=hurtfile]");
+    await p.waitForFunction(() => document.querySelector("[name=find]")?.value === "heron.png");
+    same(await names(p), ["heron.png"]);
+    await tab("Overview");
+    await p.click("tr[data-arg=invoices]");
+    await p.waitForSelector("nav.path:has-text('invoices')");
+    // it asks once a second at most, and not when nobody looks
+    await tab("Overview");
+    const asked = [];
+    p.on("request", r => r.url().includes("/api/") && asked.push(r.url()));
+    await wait(5000);
+    if (asked.length < 3 || asked.length > 8) throw Error(`${asked.length} requests in 5 seconds`);
+    await p.evaluate(() => Object.defineProperty(document, "hidden", { get: () => true }));
+    await wait(500); asked.length = 0; await wait(2500);
+    same(asked, []);
+    await ended(p);
+  },
+
+  async "file storage without a door, without rights, and in a replica set"() {
+    const [plain, own, one, two] = await Promise.all([serve(), serve("--auth"), serve("--replSet", "r"), serve("--replSet", "r")]), show = p => p.click("[role=tab]:text-is('Overview')");
+    const p = await open(plain, { hash: "#files" });
+    await show(p);
+    await p.waitForSelector("text=This server doesn't ask for a sign-in");
+    same([await p.locator("#storetiles .tile").count(), await p.locator("#requests").count()], [4, 0]);
+    await ended(p);
+    const boss = await begin(own, "files");
+    await show(boss);
+    await boss.waitForSelector("text=No program can connect yet");
+    // who may only read the cards sees all but where the backup is; who may not, nothing
+    await boss.run(`{ createUser: "looks", pwd: "a long password", roles: [{ role: "read", db: "kalkidb_files" }] }`);
+    await boss.run(`{ createUser: "other", pwd: "a long password", roles: [{ role: "readWrite", db: "shop" }] }`);
+    await ended(boss);
+    for (const [user, sees] of [["looks", true], ["other", false]]) {
+      const q = await open(own);
+      await q.fill("[name=user]", user); await q.fill("[name=pwd]", "a long password"); await q.click("form button.main");
+      await q.waitForSelector("main .head h1");
+      await q.screen("files");
+      if (sees) { await show(q); await q.waitForSelector("#storestate:has-text('All is well')") } else await q.waitForSelector("text=Your user may not do this with files");
+      same(await q.evaluate(() => own("storage", { do: "health" }).then(() => true, () => false)), sees);
+      await ended(q);
+    }
+    // each member has all, and one that is away says nothing
+    const a = await open(one);
+    await a.run(`{ replSetInitiate: { _id: "r", members: [{ _id: 0, host: "127.0.0.1:${one.port}", priority: 5 }, { _id: 1, host: "127.0.0.1:${two.port}" }] } }`);
+    await a.waitForFunction(async () => (await look("admin", { hello: 1 })).isWritablePrimary && (await look("admin", { replSetGetStatus: 1 })).members.every(m => /PRIMARY|SECONDARY/.test(m.stateStr)), null, { timeout: 40000, polling: 500 });
+    // (on a busy machine the first primary may lose its place again)
+    await a.waitForFunction(async () => { F.bucket = "photos"; if (!(await askFiles("buckets")).buckets.length) await askFiles("make", { bucket: "photos" }).catch(() => {}); return (await fetch(fileUrl("a.txt"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "a" })).ok }, null, { timeout: 40000, polling: 1000 });
+    await a.screen("files");
+    await show(a);
+    await a.waitForFunction(() => (document.querySelector("#storehealth")?.textContent.match(/Has all files/g) || []).length === 2, null, { timeout: 20000 });
+    await a.shot("storage-members");
+    const b = await open(two, { hash: "#files" });
+    await show(b);
+    await b.waitForSelector("text=This server is not the primary");
+    same(await b.textContent("#storetiles .tile b"), "1");
+    await ended(b);
+    const end = new Promise(r => two.process.on("exit", r));
+    two.process.kill(); await end; servers.splice(servers.indexOf(two), 1); rmSync(two.home, { recursive: true });
+    await a.waitForSelector("#storehealth:has-text(\"Can't be reached\")", { timeout: 30000 });
+    await ended(a);
+  },
+  async "settings of a bucket: websites, keys, and uploads that have not ended"() {
+    const free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`), p = await begin(server, "files");
+    await p.evaluate(async () => { for (const bucket of ["other", "photos"]) await askFiles("make", { bucket }) });
+    await settingsTab(p);
+    await p.click(".tree >> text=photos");
+    await p.waitForSelector("text=No key may use this bucket yet");
+    // a key for this bucket, made here
+    await p.click("[data-act=bskey]");
+    await p.fill("dialog [name=label]", "Shop <img src=x>");
+    same(await p.inputValue("dialog [name=place]"), "photos");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog:has-text('Copy the secret now')");
+    const key = (await p.locator("dialog .copy code").allTextContents()).slice(0, 2).map(s => s.trim());
+    await p.click("text=I have the secret");
+    await p.waitForSelector("tr[data-act=s3key]:has-text('This one')");
+    // a website: the browser's question is answered with yes from now on, and only for it
+    const asks = async (origin, method = "PUT") => (await fetch(`http://127.0.0.1:${free}/photos/a.jpg`, { method: "OPTIONS", headers: { Origin: origin, "Access-Control-Request-Method": method, "Access-Control-Request-Headers": "content-type" } })).status;
+    same(await asks("https://shop.example"), 403);
+    await p.click("[data-act=bssite]");
+    await p.fill("dialog [name=origins]", "shop.example");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:has-text('is no address of a website')");
+    await p.fill("dialog [name=origins]", "https://Shop.example/basket?a=1, http://localhost:3000");
+    await p.shot("settings-website");
+    await p.click("dialog button.main");
+    await p.toast("Saved");
+    same([await asks("https://shop.example"), await asks("http://localhost:3000"), await asks("https://evil.example"), await asks("https://shop.example", "DELETE")], [200, 200, 403, 403]);
+    await p.click("[data-act=bscors][data-arg='0']");
+    same(await p.locator("dialog [name=methods]:checked").count(), 4);
+    await p.check("dialog [value=DELETE]");
+    await p.fill("dialog [name=headers]", "x-*-*");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:has-text('more than one star')");
+    await p.fill("dialog [name=headers]", "content-type");
+    await p.shot("settings-cors");
+    await p.click("dialog button.main");
+    await p.waitForSelector("td:text('GET, HEAD, PUT, POST, DELETE')");
+    same(await asks("https://shop.example", "DELETE"), 200);
+    same(await setting(p, "cors"), [{ age: 3600, headers: ["content-type"], methods: ["GET", "HEAD", "PUT", "POST", "DELETE"], origins: ["https://shop.example", "http://localhost:3000"], shown: ["ETag"] }]);
+    // what another program has set meanwhile is not lost
+    await p.click("[data-act=bsnocors]");
+    same((await s3(free, key, "PUT", "/photos", "cors=", "<CORSConfiguration/>")).status, 403);
+    await p.evaluate(async () => { const r = await askBucket("settings"); await askBucket("set", { setting: "cors", to: [{ origins: ["*"], methods: ["GET"], headers: [], shown: [] }], stamp: r.settings.cors.stamp }) });
+    await p.click("dialog button.danger");
+    await p.waitForSelector("dialog .err:has-text('Someone else has changed this')");
+    await p.click("dialog >> text=Cancel");
+    await p.click("[data-act=reload]");
+    await p.waitForSelector("text=Any website");
+    await p.click("[data-act=bsnocors]");
+    await p.click("dialog button.danger");
+    await p.waitForSelector("text=No website may use this bucket");
+    same([await asks("https://shop.example", "GET"), await setting(p, "cors")], [403, null]);
+    // uploads: one is given up, and then all that had begun when the person looked
+    const live = async () => Number(await p.evaluate(async () => (await askFiles("buckets")).live));
+    const one = await begun(free, key, "film.mp4", ["x".repeat(5000), "y".repeat(3000)]);
+    await begun(free, key, "none.bin");
+    await p.click("[data-act=reload]");
+    await p.waitForSelector("tr:has-text('film.mp4'):has-text('8 KB'):has-text('Shop')");
+    same(await p.locator("tr:has-text('film.mp4') td.n").allTextContents().then(t => t[0]), "2");
+    same(await p.locator("main img[src=x]").count(), 0);
+    await p.shot("settings-real");
+    same(await live(), 8000);
+    await p.click("tr:has-text('film.mp4') >> text=Give up");
+    await p.click("dialog button.danger");
+    await p.toast("Upload given up");
+    same([await live(), (await s3(free, key, "PUT", "/photos/film.mp4", `partNumber=3&uploadId=${one}`, "z")).status], [0, 404]);
+    await Promise.all(Array.from({ length: 119 }, (_, i) => begun(free, key, `many/${String(i).padStart(3, "0")}`, i % 40 ? [] : ["part"])));
+    await p.click("[data-act=reload]");
+    await p.waitForSelector("tr:has-text('many/049')");
+    for (const last of ["many/099", "none.bin"]) { await p.click("[data-act=bspage][data-arg='1']"); await p.waitForSelector(`tr:has-text('${last}')`) }
+    same(await p.locator("[data-act=bspage][data-arg='1']").isDisabled(), true);
+    await wait(5);
+    await begun(free, key, "later.bin", ["later"]);
+    await p.click("[data-act=bsgiveupall]");
+    await p.click("dialog button.danger");
+    await p.toast("120 uploads given up");
+    await p.waitForSelector("tr:has-text('later.bin')");
+    same([await p.locator("[data-act=bsgiveup]").count(), await live()], [1, 5]);
+    // rights: who may only look sees no buttons, and the server refuses too
+    for (const [user, role, db] of [["looks", "read", "kalkidb_files"], ["other", "readWrite", "shop"]]) await p.run(`{ createUser: "${user}", pwd: "a long password", roles: [{ role: "${role}", db: "${db}" }] }`);
+    await ended(p);
+    const may = {};
+    for (const user of ["looks", "other"]) {
+      const q = await open(server);
+      q.refused = true;
+      await q.evaluate(user => api("signin", { user, db: "admin", pwd: "a long password" }), user);
+      await q.reload();
+      await q.waitForSelector(".who");
+      if (user === "looks") { await settingsTab(q); await q.click(".tree >> text=photos"); await q.waitForSelector("tr:has-text('later.bin')"); same(await q.locator("main .settings button:not([data-act=reload])").count(), 0) }
+      may[user] = await q.evaluate(async () => { F.bucket = "photos"; const o = []; for (const a of [["settings"], ["uploads"], ["set", { setting: "cors", to: null, stamp: 0 }], ["giveupall", { until: new Date() }], ["giveup", { key: "later.bin" }], ["what"]]) o.push(await askBucket(...a).then(() => "yes", () => "no")); return o });
+      await q.context().close();
+    }
+    same(may, { looks: ["yes", "yes", "no", "no", "no", "no"], other: ["no", "no", "no", "no", "no", "no"] });
+  },
+  async "settings of a bucket: versions, rules, public reading, limit, tags and told addresses"() {
+    const free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`), p = await begin(server);
+    await p.context().addInitScript(standIn);
+    await p.reload();
+    await p.waitForSelector(".tiles");
+    await p.evaluate(() => askFiles("make", { bucket: "photos" }));
+    await settingsTab(p);
+    const yes = async (toast, danger) => { await p.click(`dialog button.${danger ? "danger" : "main"}`); await p.toast(toast) }, wrong = async t => { await p.click("dialog form .end button:last-child"); await p.waitForSelector(`dialog .err:has-text("${t}")`) };
+    await p.click("[data-act=bsversions]"); await yes("Versions are kept");
+    same(await setting(p, "versions"), "on");
+    // a rule says what it will do while it is written
+    await p.click("[data-act=bsrule]");
+    await p.fill("dialog [name=id]", "Old <b>logs</b>");
+    await wrong("Say what the rule deletes");
+    await p.fill("dialog [name=prefix]", "logs/<img src=x>");
+    await p.fill("dialog [name=days]", "30");
+    await p.fill("dialog [name=oldDays]", "7");
+    await p.fill("dialog [name=oldKept]", "2");
+    await p.fill("dialog [name=over]", "0.5");
+    await p.click("dialog [data-act=bstagrow]");
+    await p.fill("dialog [name=tag]", "kind");
+    await p.fill("dialog [name=value]", "debug");
+    await p.waitForFunction(() => document.querySelector("#bssays").textContent === "Deletes files whose names begin with logs/<img src=x> that have the tag kind=debug that are larger than 500 KB, each 30 days after it was stored. Each stays as an older version. Deletes older versions of these files 7 days after they were replaced, but keeps the newest 2 of each file.");
+    await p.shot("settings-rule");
+    await p.fill("dialog [name=date]", "2030-01-02");
+    await wrong("not both");
+    await p.fill("dialog [name=date]", "");
+    await p.click("dialog [data-act=dropplace]");
+    await p.waitForFunction(() => !document.querySelector("#bssays").textContent.includes("kind=debug"));
+    await yes("Rule saved");
+    same(await setting(p, "rules"), [{ days: 30, id: "Old <b>logs</b>", oldDays: 7, oldKept: 2, on: true, over: 500000, prefix: "logs/<img src=x>" }]);
+    same(await p.locator("main img[src=x]").count(), 0);
+    await p.click("[data-act=bsruleon]"); await p.toast("The rule is off");
+    await p.click("[data-act=bsruleon]"); await p.waitForSelector("dialog:has-text('each 30 days after')"); await yes("The rule is on");
+    await p.click("[data-act=bsrule][data-arg='']"); await p.fill("dialog [name=id]", "Old <b>logs</b>"); await p.fill("dialog [name=partsDays]", "1"); await wrong("Another rule has this name");
+    await p.click("dialog >> text=Cancel");
+    // public: only with the name of the bucket, and with the address
+    await p.click("[data-act=bspublic]");
+    await wrong("That is not photos");
+    await p.fill("dialog [name=read]", "images/\nüber uns/");
+    await p.fill("dialog [name=sure]", "photos");
+    await p.shot("settings-public");
+    await yes("Saved");
+    same([await setting(p, "public"), (await p.locator("main .settings .copy code").allTextContents())], [{ list: false, read: ["images/", "über uns/"] }, [`http://localhost:${free}/photos/images/`, `http://localhost:${free}/photos/%C3%BCber%20uns/`]]);
+    await p.click("[data-act=bspublic]"); await p.fill("dialog [name=read]", ""); await p.fill("dialog [name=sure]", "photos"); await yes("Saved");
+    await p.waitForSelector("text=Anyone can read every file in this bucket");
+    await p.click("[data-act=bsmost]"); await p.fill("dialog [name=bytes]", "1.5"); await p.fill("dialog [name=files]", "x"); await wrong("whole number"); await p.fill("dialog [name=files]", "1000"); await yes("Limit saved");
+    same(await setting(p, "most"), { bytes: 1500000000, files: 1000 });
+    await p.click("[data-act=bsmost]"); same([await p.inputValue("dialog [name=bytes]"), await p.inputValue("dialog [name=unit]")], ["1.5", "GB"]); await p.click("dialog >> text=Cancel");
+    await p.click("[data-act=bstags]"); await p.fill("dialog [name=value]", "web"); await wrong("needs a name"); await p.fill("dialog [name=tag]", "team"); await yes("Tags saved");
+    same(await setting(p, "tags"), [["team", "web"]]);
+    // an address that is told: its secret is shown once
+    await p.click("[data-act=bsnewtell]");
+    await p.fill("dialog [name=url]", "https://shop.example/changed");
+    await p.fill("dialog [name=prefix]", "images/");
+    await p.uncheck("dialog [value=deleted]");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog:has-text('Copy the secret now')");
+    const secret = (await p.textContent("dialog .copy code")).trim();
+    await p.click("text=I have the secret");
+    await p.waitForFunction(s => !document.documentElement.innerHTML.includes(s), secret);
+    await p.click("tr[data-act=bstell]");
+    await p.click("#side >> text=Send a test"); await p.toast("The test message was not taken");
+    await p.click("#side >> text=Switch off"); await p.toast("not told of changes any more");
+    await p.click("tr[data-act=bstell]"); await p.shot("settings-tell");
+    await p.click("#side >> text=Delete"); await yes("Address deleted", true);
+    // everything can be taken back
+    await p.click("[data-act=bsprivate]"); await p.toast("Private again");
+    // a program has barred it (S3's public access block): the page says so, and lifts that only with the name
+    await p.evaluate(async () => { const r = await askBucket("settings"); await askBucket("set", { setting: "public", to: { read: [], list: false, bars: { opening: true, reading: true } }, stamp: r.settings.public.stamp, sure: "photos" }) });
+    await p.click("[data-act=reload]");
+    await p.waitForSelector("text=A program has barred this bucket");
+    same(await p.locator("[data-act=bspublic]").count(), 0);
+    await p.click("[data-act=bsunbar]"); await wrong("That is not photos"); await p.fill("dialog [name=sure]", "photos"); await yes("The bar is lifted");
+    same(await p.evaluate(() => "bars" in (bsIs("public") || {})), false);
+    await p.click("[data-act=bspublic]"); await p.click("dialog summary"); await p.fill("dialog [name=error]", "404.html"); await p.fill("dialog [name=sure]", "photos"); await wrong("needs a first page too"); await p.click("dialog >> text=Cancel");
+    await p.click("[data-act=bsnorule]"); await yes("Rule deleted", true);
+    await p.click("[data-act=bsversions]"); await yes("Paused");
+    await p.click("[data-act=bsmost]"); await p.fill("dialog [name=bytes]", ""); await p.fill("dialog [name=files]", ""); await yes("Limit saved");
+    await p.click("[data-act=bstags]"); await p.click("dialog [data-act=dropplace]"); await yes("Tags saved");
+    same([await p.evaluate(() => { const b = bsIs("public"); return b?.read.length || b?.list || null }), await setting(p, "rules"), await setting(p, "versions"), await setting(p, "most"), await setting(p, "tags")], [null, null, "paused", null, null]);
+    await ended(p);
+  },
+  async "settings of a bucket in both themes and at every width"() {
+    const free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`), first = await begin(server);
+    const key = await first.evaluate(async () => { for (const bucket of ["photos", "a-bucket-with-quite-a-long-name-for-one"]) await askFiles("make", { bucket }); const r = await askS3Keys("create", { label: "Website of the shop", access: [{ bucket: null, level: "write" }] }); return [r.id, r.secret] });
+    await begun(free, key, "films/a-film-with-quite-a-long-name-of-the-summer-in-the-mountains.mp4", ["x".repeat(900000), "y".repeat(400000)]);
+    await begun(free, key, "backup.tar");
+    const cookies = await first.context().cookies();
+    await ended(first);
+    for (const theme of ["light", "dark"]) for (const width of [1360, 768, 390, 360]) {
+      const p = await open(server, { width, theme });
+      await p.context().addCookies(cookies);
+      await p.context().addInitScript(standIn);
+      await p.reload();
+      await p.waitForSelector(".tiles");
+      await p.screen("files");
+      await p.evaluate(async () => {
+        openBucket("photos"); F.tab = "settings"; await again();
+        const all = { cors: [{ origins: ["https://shop.example", "http://localhost:3000"], methods: ["GET", "HEAD", "PUT", "POST"], headers: ["*"], shown: ["ETag"], age: 3600 }], versions: "on", public: { read: ["images/"], list: true, index: "index.html" }, most: { bytes: 1600000n, files: 1000n }, tags: [["team", "web"], ["costs", "marketing"]],
+          rules: [{ id: "Old logs", on: true, prefix: "logs/", days: 30, oldDays: 7, oldKept: 3 }, { id: "Unfinished uploads", on: false, partsDays: 2 }] };
+        for (const [k, to] of Object.entries(all)) await askBucket("set", { setting: k, to, stamp: BS.settings[k].stamp, sure: "photos" });
+        await askTells("create", { url: "https://shop.example/files-changed", events: ["stored", "deleted"], prefix: "images/" });
+        await again();
+      });
+      const fits = async what => { same([what, theme, width, "too wide by", await p.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth))], [what, theme, width, "too wide by", 0]); const faint = await p.evaluate(contrast); same([what, theme, width, faint], [what, theme, width, []]) };
+      await fits("settings");
+      if (shots) await p.screenshot({ path: `${shots}/settings-${theme}-${width}.png`, fullPage: true });
+      for (const [act, name] of [["bscors", "websites"], ["bsrule", "rule"], ["bspublic", "public"], ["bsmost", "limit"], ["bstags", "tags"], ["bsnewtell", "address"]]) {
+        await p.click(`main [data-act=${act}] >> nth=0`);
+        await p.waitForSelector("dialog[open]");
+        await fits("the form for " + name);
+        await p.click("dialog [data-act=cancel]");
+      }
+      await ended(p);
+    }
+  },
+
   async "every screen in both themes and at every width"() {
     const server = await serve(), first = await open(server);
     await first.waitForSelector(".tiles");
@@ -818,6 +1222,15 @@ const tests = {
         same([s, theme, width, faint], [s, theme, width, []]);
         await p.shot(`${s}-${theme}-${width}`);
       }
+      await p.screen("files");
+      await p.click("[role=tab]:text-is('Overview')");
+      await p.waitForSelector("#storetiles");
+      await pretend(p, `(n, d, h) => { (${BUSY})(n, d); if (d) Object.assign(d, { damaged: 1, hurt: [{ bucket: "a-bucket-with-quite-a-long-name-for-one", key: "${"a long name ".repeat(12)}.txt" }] }) }`);
+      await p.evaluate(() => { Object.assign(ME, { auth: true, user: "somebody", s3Port: 1 }); draw() });
+      await p.waitForSelector("#requests tr[data-act=request]");
+      same(["storage", theme, width, "too wide by", await p.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth))], ["storage", theme, width, "too wide by", 0]);
+      same(["storage", theme, width, await p.evaluate(contrast)], ["storage", theme, width, []]);
+      await p.shot(`storage-${theme}-${width}`);
       await ended(p);
     }
   },

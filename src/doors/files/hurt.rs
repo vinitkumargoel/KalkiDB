@@ -13,12 +13,6 @@ use std::sync::Arc;
 /// The log names so many files at a time, and counts the others.
 const NAMED: usize = 50;
 
-impl Files {
-    /// See `names`.
-    pub fn hurt(&self) -> Vec<(String, String)> {
-        names(self.blobs())
-    }
-}
 /// The files with damaged content that no member has whole, as bucket and key, each once. Reads no cards: `look` has done that.
 pub(super) fn names(blobs: &Blobs) -> Vec<(String, String)> {
     let name = |o| if let Owner::File { bucket, key } = o { Some((bucket, key)) } else { None };

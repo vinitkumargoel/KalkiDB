@@ -9,8 +9,10 @@
 //! Until it has a blob, a member reads it from another one (`read`). The same helps where its own is damaged, until that is mended (mend.rs).
 //!
 //! No lock of this file is held while another member is asked, nor while the state of the member is looked at.
+mod lacking;
 mod mend;
 
+pub use lacking::{Member, lacking};
 pub use mend::mend;
 
 use crate::base::err::*;

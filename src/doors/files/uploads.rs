@@ -64,17 +64,32 @@ pub struct Upload {
     pub card: Card,
     /// How the checksum of the whole is made: "crc32" and so on, and whether from the parts' checksums or as if it had come in one.
     pub sum: Option<(String, bool)>,
+    /// The id of the key that began it. Empty: not known.
+    pub by: String,
+}
+/// What has come of an upload so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Come {
+    pub parts: i64,
+    pub bytes: i64,
+    /// When the last part came, in milliseconds. 0: none has.
+    pub last: i64,
 }
 impl Upload {
     fn read(d: &[u8]) -> Option<Upload> {
         // (what a card has and an upload doesn't)
         let card = doc(|o| {
-            iter(d).filter(|e| !matches!(e.key, b"_id" | b"x" | b"full")).for_each(|e| o.el(&e));
+            iter(d).filter(|e| !matches!(e.key, b"_id" | b"x" | b"full" | b"by")).for_each(|e| o.el(&e));
             o.i64("n", 0);
             o.str("e", "");
             o.raw(ARRAY, b"c", &V::array([]).b);
         });
-        Some(Upload { id: get(d, b"_id").filter(|i| i.t == OID)?.v.try_into().ok()?, card: Card::read(&card)?, sum: opt_str(d, "x").map(|x| (x.into(), opt_bool(d, "full", false))) })
+        Some(Upload {
+            id: get(d, b"_id").filter(|i| i.t == OID)?.v.try_into().ok()?,
+            card: Card::read(&card)?,
+            sum: opt_str(d, "x").map(|x| (x.into(), opt_bool(d, "full", false))),
+            by: opt_str(d, "by").unwrap_or("").into(),
+        })
     }
 }
 /// Where a list of uploads goes on. They are in the order of their keys, and those of one key in the order in which they began.
@@ -149,8 +164,8 @@ impl Files {
         })?;
         Ok(get(opt_doc(&r, "cursor"), b"firstBatch").iter().flat_map(|b| b.items()).map(|d| d.v.to_vec()).collect())
     }
-    /// Begins an upload of the file that this card says, and gives its id. `sum`: see [Upload].
-    pub fn begin_upload(&mut self, card: &Card, sum: Option<(&str, bool)>) -> Res<Id> {
+    /// Begins an upload of the file that this card says, and gives its id. `sum` and `by`: see [Upload].
+    pub fn begin_upload(&mut self, card: &Card, sum: Option<(&str, bool)>, by: &str) -> Res<Id> {
         let id = new_oid();
         let card = card.write();
         let new = doc(|o| {
@@ -160,6 +175,7 @@ impl Files {
                 o.str("x", name);
                 o.bool("full", full);
             }
+            o.str("by", by);
         });
         self.write(|o| {
             o.str("insert", UPLOADS);
@@ -206,6 +222,27 @@ impl Files {
         });
         let all = self.find(PARTS, &filter, &["n"], most)?;
         all.iter().map(|d| Part::read(d).ok_or_else(|| fault(BAD_VALUE, "the document of a part can't be read"))).collect()
+    }
+    /// How much has come of each of these uploads. One that has no parts is not among them.
+    pub fn come(&mut self, uploads: &[Id]) -> Res<HashMap<Id, Come>> {
+        let ids = V::array(uploads.iter().map(|i| V::new(OID, i)));
+        let group = doc(|o| {
+            o.str("_id", "$u");
+            o.doc("parts", &doc(|o| o.i64("$sum", 1)));
+            o.doc("bytes", &doc(|o| o.str("$sum", "$z")));
+            o.doc("last", &doc(|o| o.str("$max", "$at")));
+        });
+        let stages = [doc(|o| o.doc("$match", &doc(|o| o.doc("u", &doc(|o| o.raw(ARRAY, b"$in", &ids.b)))))), doc(|o| o.doc("$group", &group))];
+        let r = self.ask(|o| {
+            o.str("aggregate", PARTS);
+            o.raw(ARRAY, b"pipeline", &V::array(stages.into_iter().map(|s| V::own(DOC, s))).b);
+            o.doc("cursor", &doc(|o| o.i32("batchSize", uploads.len() as i32 + 1)));
+        })?;
+        let one = |d: El| {
+            let last = get(d.v, b"last").filter(|e| e.t == DATE).map_or(0, |e| e.millis());
+            Some((get(d.v, b"_id")?.v.try_into().ok()?, Come { parts: opt_int(d.v, "parts", 0), bytes: opt_int(d.v, "bytes", 0), last }))
+        };
+        Ok(get(opt_doc(&r, "cursor"), b"firstBatch").iter().flat_map(|b| b.items()).filter_map(one).collect())
     }
     /// Puts a part, whose blob is whole, in the place of the one that had its number. False: there is no such upload (any more), and the
     /// blob has gone.

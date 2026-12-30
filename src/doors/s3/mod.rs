@@ -31,6 +31,7 @@ mod xml;
 
 use asked::Asks;
 pub use buckets::is_name;
+pub use cors::set_rules as set_cors;
 pub use host::Domains;
 pub use keys::S3Key;
 pub use links::link;

@@ -49,7 +49,6 @@ impl Most {
 }
 /// Sets how much a bucket may have, or takes the limit away. What is there already stays, even if it is more. False: there is no such
 /// bucket.
-#[allow(dead_code)] // the dashboard's settings of a bucket are to call it
 pub fn set(files: &mut Files, bucket: &str, most: Option<Most>) -> Res<bool> {
     let most = most.filter(|m| *m != Most::default());
     if most.is_some_and(|m| [m.bytes, m.files].iter().flatten().any(|n| !(1..=i64::MAX as u64).contains(n))) {
