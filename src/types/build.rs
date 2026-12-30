@@ -10,7 +10,7 @@ pub fn array<'x>(items: impl IntoIterator<Item = V<'x>>) -> Res<V<'static>> {
     let at = o.begin();
     for (i, v) in items.into_iter().enumerate() {
         work::spend(4 + v.b.len() / 64)?;
-        work::room(o.len() + v.b.len())?;
+        work::large(o.len() + v.b.len())?;
         o.raw(if v.t == MISSING { NULL } else { v.t }, &idx(i), &v.b);
     }
     o.end(at);

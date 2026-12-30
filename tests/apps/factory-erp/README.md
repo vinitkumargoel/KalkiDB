@@ -34,7 +34,7 @@ KalkiDB at 88cfc91 and MongoDB 9.0.9. The numbers are those of `repro.py`.
 
 | | What | MongoDB | KalkiDB |
 | --- | --- | --- | --- |
-| 1 | More than 64 MB gathered in one document between two stages, by `$push`, `$lookup` or `$facet`, even if the next stage counts, filters or unwinds it | works (tried up to 90 MB) | **fails, code 13548** (`MAX_VALUE` in `src/base/work/memory.rs`) |
+| 1 | More than 64 MB gathered in one document between two stages, by `$push`, `$lookup` or `$facet`, even if the next stage counts, filters or unwinds it | works (tried up to 90 MB) | failed with code 13548; works since the fix of the same day (`tests/bugs/large_documents_between_stages.py`) |
 | 3 | `errInfo` of a `$jsonSchema` beside other conditions | has its `title` and `description` in `clausesNotSatisfied` too | leaves them out there |
 | 4 | `findAndModify` on a time series with retryable writes, the drivers' default | refuses, code 7308305 | does it |
 | 5 | A hint for an index that is newer than the snapshot | refuses, code 2 | uses it, and the answer is right |

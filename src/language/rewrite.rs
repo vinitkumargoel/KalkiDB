@@ -46,7 +46,7 @@ pub fn rewritten(all: &[Rewrite], old: &[u8]) -> Res<Vec<u8>> {
 /// Looks at a document a stage made: later stages and clients must be able to handle it.
 pub fn made(doc: &[u8]) -> Res<()> {
     work::spend(doc.len() / 64 + 1)?;
-    work::room(doc.len())?;
+    work::large(doc.len())?;
     if runs_deep(doc) {
         return err(OVERFLOW, "cannot convert document to BSON because it exceeds the limit of 200 levels of nesting");
     }

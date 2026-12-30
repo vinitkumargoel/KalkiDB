@@ -44,7 +44,7 @@ impl<'a> Fields<'a> {
     }
     fn document(&self) -> Res<V<'static>> {
         let size = self.list.iter().map(|e| e.key.len() + e.v.len() + 2).sum();
-        work::room(size)?;
+        work::large(size)?;
         let mut o = Vec::with_capacity(size + 5);
         let d = o.begin();
         self.list.iter().for_each(|e| o.el(e));
@@ -227,7 +227,7 @@ fn set_field<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
     let Some(name) = f.constant(0).map(|n| n.str_bytes()) else { return Ok(V::null()) };
     let size = input.b.len() + name.len() + v.b.len() + 2;
     work::spend(4 + size / 64)?;
-    work::room(size)?;
+    work::large(size)?;
     let mut o = Vec::with_capacity(size);
     let d = o.begin();
     let mut done = v.t == MISSING;

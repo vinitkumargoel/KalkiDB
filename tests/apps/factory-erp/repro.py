@@ -11,7 +11,7 @@ from bson import SON
 def fill(o, n, **more): o.insert_many([{"_id": i, "text": "x" * 10000, **more} for i in range(n)])
 
 def gather_more_than_64_mb(c, db):
-    """1. All orders gathered in one group, then counted, unwound or filtered. MongoDB: 8000. KalkiDB: error 13548."""
+    """1. All orders gathered in one group, then counted, unwound or filtered. MongoDB: 8000. KalkiDB: error 13548 until it was fixed."""
     fill(db.orders, 8000)
     return list(db.orders.aggregate([{"$group": {"_id": None, "all": {"$push": "$$ROOT"}}}, {"$project": {"n": {"$size": "$all"}}}]))
 
