@@ -170,13 +170,17 @@ def signin():
     t = time.time(); n = [0]
     def guess():
         s = raw()
-        for i in range(500): x = sock_guess(s); n[0] += x["ok"] == 0
+        while time.time() < t + 6:
+            try: x = sock_guess(s)   # (none: it ends connections with many wrong passwords)
+            except TimeoutError: return   # it lets them wait up to 30 seconds
+            if x is None: s = raw()
+            else: n[0] += 1; check(x["ok"] == 0, x)
     def sock_guess(s): ask(s, {"saslStart": 1, "mechanism": "SCRAM-SHA-256", "payload": b"n,,n=root,r=abcdef", "$db": "admin"}); return ask(s, {"saslContinue": 1, "conversationId": 1, "payload": b"c=biws,r=abcdef,p=" + base64.b64encode(os.urandom(32)), "$db": "admin"})
     th = [threading.Thread(target=guess) for _ in range(8)]; [x.start() for x in th]
     lat = []
     c = client("root", "right horse")
     while any(x.is_alive() for x in th): t0 = time.time(); c.admin.command("ping"); lat.append(time.time() - t0); time.sleep(.01)
-    [x.join() for x in th]; check(n[0] == 4000, f"guesses refused: {n}"); check(max(lat) < .5, f"others waited {max(lat)} s during guessing"); check(server.log().count("sign-in failed") <= time.time() - t + 12, "log flooded")
+    [x.join() for x in th]; t0 = time.time(); client("root", "right horse").admin.command("ping"); check(time.time() - t0 < 2, "a right password waits for wrong ones"); check(n[0] < 200, f"guesses in 6 seconds: {n}"); check(max(lat) < .5, f"others waited {max(lat)} s during guessing"); check(server.log().count("sign-in failed") <= time.time() - t + 12, "log flooded")
 
 # ---- the wire ----
 

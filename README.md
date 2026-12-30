@@ -101,7 +101,7 @@ mongodump --uri mongodb://localhost:27017 --db shop --archive |
 | To | Add |
 | --- | --- |
 | Make users sign in | `--auth`, then create the first user in the dashboard, from the same machine |
-| Accept connections from other machines | `--bind_ip 0.0.0.0`, together with `--auth` |
+| Accept connections from other machines | `--bind_ip 0.0.0.0`, together with `--auth` ([how to do it safely](docs/security.md)) |
 | Open the dashboard elsewhere, or not at all | `--dashboard 0.0.0.0:28017`, together with `--auth`, or `--dashboard off` |
 | Let AI agents use the data, with approval for changes, and look at slow queries | `--mcp 29017`, together with `--auth`, then [make a key](docs/mcp.md) in the dashboard |
 | Let Cloudflare Workers and other programs use the data over HTTP | `--http 30017`, together with `--auth`, then [make a key](docs/http.md) in the dashboard |
@@ -153,7 +153,7 @@ SQLite also runs on phones, Windows and Macs, and has two decades of use behind 
 | **Collections** | capped, clustered, time series, views, validation, collation | small details of time series |
 | **Transactions and change streams** | both, on a replica set (one member is enough) | |
 | **Replica sets** | elections, failover, rollback, read and write concerns | a set can't include MongoDB servers |
-| **Security** | users, roles, passwords, certificates, TLS | no FIPS mode |
+| **[Security](docs/security.md)** | users, roles, passwords, certificates, TLS | no FIPS mode |
 | **Tools** | a [shell](docs/shell.md) of its own, `mongosh`, `mongodump`, `mongorestore`, `mongoexport`, `mongoimport`, GridFS | |
 | **Sharding** | shards, config servers, routers, chunk moves, resharding, zones | new, so try it on a copy first; a cluster can't include MongoDB servers |
 
@@ -200,6 +200,7 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 - [Backups](docs/backups.md): saving every change on another machine, copying the data while it is in use, restoring it, and undoing a mistake
 - [After a disaster](docs/recovery.md): damaged files, lost members, lost passwords and a wrong clock
 - [Images and websites](docs/images-and-websites.md): keeping files, or a whole site, in the database
+- [Security](docs/security.md): how to run it safely
 - [Limits](docs/limits.md): what differs from MongoDB
 - [How the source is laid out](docs/architecture.md): the layers and the rules for changing them
 - [Testing](docs/testing.md): how we try to break it, and how to run the tests

@@ -1,4 +1,5 @@
 //! Signing in: passwords (SCRAM), certificates, and from where users may come.
+use zeroize::Zeroizing;
 use crate::base::base64::unbase64;
 use crate::base::base64::base64;
 use crate::types::bson::*;
@@ -21,7 +22,7 @@ use std::num::NonZeroU32;
 /// What the members of a replica set prove to each other that they know: a key of --keyFile.
 struct Key {
     text: String,
-    salted: Vec<u8>,
+    salted: Zeroizing<Vec<u8>>,
     cred: Cred,
 }
 /// Members offer the first, then the others, and take any of them. So the keys of a set can change while it runs.
@@ -107,7 +108,7 @@ fn said_first(first: &str, own: &str) -> Option<(String, Vec<u8>, u32)> {
 }
 /// Proves to the other side that a secret is known, and has it prove the same. `salted` stretches the secret.
 #[allow(clippy::type_complexity)]
-fn prove(m: Mech, (user, db): (&str, &str), own: &str, salted: &dyn Fn(&[u8], u32) -> Vec<u8>, ask: &mut dyn FnMut(&[u8]) -> Res<Vec<u8>>) -> Res<()> {
+fn prove(m: Mech, (user, db): (&str, &str), own: &str, salted: &dyn Fn(&[u8], u32) -> Zeroizing<Vec<u8>>, ask: &mut dyn FnMut(&[u8]) -> Res<Vec<u8>>) -> Res<()> {
     let mut id = 1;
     let mut send = |name: &str, msg: &str| -> Res<(String, bool)> {
         let d = ask(&crate::types::bson::doc(|o| {
@@ -175,22 +176,22 @@ impl Mech {
         };
         digest::digest(a, p).as_ref().to_vec()
     }
-    fn stretch(self, secret: &[u8], salt: &[u8], rounds: u32) -> Vec<u8> {
+    fn stretch(self, secret: &[u8], salt: &[u8], rounds: u32) -> Zeroizing<Vec<u8>> {
         let a = match self {
             Mech::Sha1 => pbkdf2::PBKDF2_HMAC_SHA1,
             Mech::Sha256 => pbkdf2::PBKDF2_HMAC_SHA256,
         };
-        let mut o = vec![0; self.len()];
+        let mut o = Zeroizing::new(vec![0; self.len()]);
         pbkdf2::derive(a, NonZeroU32::new(rounds).unwrap(), salt, secret, &mut o);
         o
     }
-    /// The text that is stretched.
-    fn secret(self, user: &str, pw: &str, digested: bool) -> Res<String> {
-        Ok(match self {
+    /// The text that is stretched. It doesn't stay in memory afterwards.
+    fn secret(self, user: &str, pw: &str, digested: bool) -> Res<Zeroizing<String>> {
+        Ok(Zeroizing::new(match self {
             Mech::Sha1 if digested => pw.to_string(),
-            Mech::Sha1 => hash::hex(&hash::md5(format!("{user}:mongo:{pw}").as_bytes())),
+            Mech::Sha1 => hash::hex(&hash::md5(Zeroizing::new(format!("{user}:mongo:{pw}")).as_bytes())),
             Mech::Sha256 => prepare(pw)?,
-        })
+        }))
     }
     /// What to keep of a new password. `digested`: the client has already hashed it with the user's name.
     pub fn secrets(self, user: &str, pw: &str, digested: bool) -> Res<Cred> {
@@ -199,6 +200,10 @@ impl Mech {
         let p = self.stretch(secret.as_bytes(), &salt, self.rounds());
         Ok(Cred { rounds: self.rounds(), salt, stored: self.hash(&self.hmac(&p, b"Client Key")), server: self.hmac(&p, b"Server Key") })
     }
+}
+/// What clients of old make of no password at all.
+pub fn empty_digest(user: &str) -> String {
+    hash::hex(&hash::md5(format!("{user}:mongo:").as_bytes()))
 }
 fn prepare(pw: &str) -> Res<String> {
     let bad = |why| err(50692, format!("Error preflighting normalization: {why}"));

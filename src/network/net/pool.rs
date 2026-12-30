@@ -530,10 +530,20 @@ impl Pool {
         worker.ring();
     }
 }
+/// Clears a message with a new password in it, before its memory is used for something else.
+pub(super) fn forget(msg: &mut [u8]) {
+    let name = msg.get(26..).unwrap_or_default();
+    if name.starts_with(b"createUser\0") || name.starts_with(b"updateUser\0") {
+        zeroize::Zeroize::zeroize(msg);
+    }
+}
 impl Back {
     /// What has come of a command.
-    pub(super) fn of(srv: &Arc<Server>, fd: usize, sess: Box<Session>, msg: Vec<u8>, r: Outcome, out: Vec<u8>) -> Back {
+    pub(super) fn of(srv: &Arc<Server>, fd: usize, sess: Box<Session>, mut msg: Vec<u8>, r: Outcome, out: Vec<u8>) -> Back {
         let (mut lsn, mut close, mut sleeps, mut owes) = (0, false, None, None);
+        if !matches!(r, Outcome::Later(..)) {
+            forget(&mut msg);
+        }
         match r {
             Outcome::Done(l) => {
                 crate::base::spare::put(msg);

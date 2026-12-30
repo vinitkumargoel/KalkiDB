@@ -8,7 +8,7 @@ use crate::commands::owed::{self, Owed};
 use crate::storage::log;
 use crate::types::bson::rd32;
 use super::conn::{Conn, Line, Sleep, queue_held, would_block};
-use super::pool::{Back, Task, Packs};
+use super::pool::{Back, Task, Packs, forget};
 use super::replies::{sync_alone, written_up_to};
 use super::{ACCEPTS, BACKLOG, FEW, GLANCE, LISTENER, Loop, Reading, TURN, WAKE, accept};
 use std::io::{self, ErrorKind, Read};
@@ -245,9 +245,12 @@ impl Loop {
                         _ => next,
                     }
                 }
-                Err(e) if would_block(&e) => Next::Go,
+                Err(ref e) if would_block(e) => Next::Go,
                 Err(_) => Next::Close,
             };
+            if let Ok(n) = r {
+                forget(&mut buf[..n]);
+            }
             self.rbuf = buf;
             return next;
         }
@@ -414,7 +417,7 @@ impl Loop {
     /// Handles input that was already read.
     pub(super) fn again(&mut self, fd: usize) -> Next {
         let c = self.conns[fd].as_mut().unwrap();
-        let input = std::mem::take(&mut c.input);
+        let mut input = std::mem::take(&mut c.input);
         if input.len() >= 16
             && rd32(&input) as usize == input.len()
             && c.sess.is_some()
@@ -438,6 +441,7 @@ impl Loop {
             self.pool.give(&self.srv, Task::new(&self.srv, &self.me, fd, sess, input, None));
             return if self.conns[fd].as_mut().unwrap().counted() { Next::Go } else { Next::Close };
         } else {
+            forget(&mut input);
             crate::base::spare::put(input);
         }
         if c.counted() { next } else { Next::Close }
