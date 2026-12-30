@@ -7,7 +7,7 @@ use crate::commands::cmd::instance::Server;
 use crate::commands::failpoint::Failure;
 use crate::commands::session::Concern;
 use crate::commands::status::Stats;
-use crate::commands::table::{self, Command, SECRET};
+use crate::commands::table::{self, Command, SECRET, WRITES};
 use crate::engine::exec::{Cursor, Query, Run, find_any, find_coll};
 use crate::language::{expr, meta};
 use crate::language::query::{self, M};
@@ -142,7 +142,7 @@ pub(super) fn by_uuid(e: &El) -> bool {
     e.t == BIN && e.v.len() == 21 && e.v[4] == 4
 }
 /// Does this aggregation end in a stage that writes?
-pub(super) fn agg_writes(body: &[u8]) -> bool {
+fn agg_writes(body: &[u8]) -> bool {
     get(body, b"pipeline").is_some_and(|p| p.t == ARRAY && iter(p.v).last().is_some_and(|s| s.t == DOC && iter(s.v).next().is_some_and(|k| matches!(k.key, b"$out" | b"$merge"))))
 }
 /// Does this aggregation begin with $changeStream?
@@ -206,6 +206,16 @@ impl<'a> Cx<'a> {
             reply: Reply::default(),
             wait,
         }
+    }
+    /// Can this command, as it was sent, change what the members of a set share? Most commands always do or never do; two say so in
+    /// their options. Whatever depends on it asks here. How far the log has got does not tell, as others write to it too.
+    pub fn writes(&self) -> bool {
+        self.command.has(WRITES)
+            && match self.name {
+                "aggregate" => agg_writes(self.body),
+                "mapReduce" => !get(self.body, b"out").is_some_and(|e| e.t == DOC && get(e.v, b"inline").is_some()),
+                _ => true,
+            }
     }
     /// Runs a command that this one consists of, for the same user and with the same limits.
     pub fn within<T>(&mut self, db: &str, name: &str, arg: El, body: &[u8], f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {

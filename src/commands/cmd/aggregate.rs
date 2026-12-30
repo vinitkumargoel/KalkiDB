@@ -2,7 +2,7 @@
 use crate::base::err::*;
 use crate::commands::{admin, explain, params, seen, users};
 use crate::commands::cmd::args::{collate, collation, hint};
-use crate::commands::cmd::context::{Cx, agg_writes, is_change_stream};
+use crate::commands::cmd::context::{Cx, is_change_stream};
 use crate::commands::cmd::cursors::{Kind, open_cursor};
 use crate::commands::cmd::find::told;
 use crate::commands::follow::{self, Stream};
@@ -212,7 +212,7 @@ pub(super) fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if batch < 0 {
         return bad(format!("BSON field 'batchSize' value must be >= 0, actual value '{batch}'"));
     }
-    let stores = agg_writes(cx.body);
+    let stores = cx.writes();
     let _away = stores.then(|| crate::sharding::afar::Away::new(cx)).flatten();
     cx.write.afar = _away.is_some();
     cx.run.on_disk = opt_bool(cx.body, "allowDiskUse", params::on("allowDiskUseByDefault"));
