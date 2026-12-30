@@ -186,7 +186,7 @@ def work(server, state, again, single):
     return [state]
 
 def tear(data):
-    """Leaves what a kill leaves: half a record at the end of the newest segment, a segment that was not begun and half a catalog."""
+    """Leaves what a kill leaves: half a record at the end of the newest segment, a segment that was not begun, half a catalog, and a copy of no use."""
     segments = [f"{data}/{f}" for f in os.listdir(data) if f.endswith(".seg")]
     def number(f):
         with open(f, "rb") as h: return int.from_bytes(h.read(16)[8:], "little")
@@ -194,6 +194,7 @@ def tear(data):
         end = len(f.read().rstrip(b"\0")) + 15 & ~7; f.seek(end); f.write(b"\x99" * 100)
     open(f"{data}/00099.seg", "wb").close()
     with open(f"{data}/catalog.new", "wb") as f: f.write(b"half")
+    with open(f"{data}/00098.pak", "wb") as f: f.write(b"a compressed copy of a segment that is gone")
 
 bases = {}
 def prepare(name, port):

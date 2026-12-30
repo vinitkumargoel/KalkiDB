@@ -228,6 +228,10 @@ pub fn reserve_room(f: &File, _: u64, to: u64) -> io::Result<()> {
     f.set_len(to)
 }
 pub fn punch(_: &File, _: u64, _: u64) {}
+/// Only asked for on Linux so far.
+pub fn time_to_read(_: &Path, _at: u64) -> io::Result<std::time::Duration> {
+    Err(io::ErrorKind::Unsupported.into())
+}
 /// A file that is gone when it is closed. It is told so when it is made, which holds even if this process is killed.
 pub fn nameless(dir: &Path) -> io::Result<File> {
     static N: AtomicU32 = AtomicU32::new(0);

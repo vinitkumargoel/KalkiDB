@@ -48,6 +48,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicI64, AtomicU64, A
 use std::sync::{Arc, Condvar, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
+mod copies;
 mod known;
 mod memory;
 mod packed;
@@ -64,7 +65,7 @@ pub use patch::{LEAST, Patched, Tells, over_any};
 pub use splice::Edit;
 use patch::{PATCHED, Patches, RESIZED};
 use packed::{PACKED, Packs, SHARED};
-pub use memory::{Asked, ago, ask, fetch, in_memory, millis, miss, missed, paced};
+pub use memory::{Asked, ago, ask, fetch, in_memory, millis, miss, missed, paced, urgent};
 use memory::*;
 pub use recover::{readable, settle};
 use recover::*;
@@ -437,6 +438,8 @@ pub struct Log {
     stripped: std::sync::Once,
     /// Full segments are being compressed.
     packing: AtomicBool,
+    /// The slots whose segments have a compressed copy. See copies.rs.
+    copies: Mutex<HashSet<usize>>,
     /// How far the file "list" says the log had got: sequence number, position.
     listed: Mutex<(u64, u64)>,
     /// How far it can say so by now. See owe().
@@ -662,6 +665,7 @@ impl Log {
             strips: Mutex::default(),
             stripped: std::sync::Once::new(),
             packing: AtomicBool::new(false),
+            copies: Mutex::default(),
             listed: Mutex::new((0, 0)),
             owed: Mutex::new(None),
             has_list: AtomicBool::new(false),
@@ -959,7 +963,13 @@ impl Log {
     }
     /// How large the compressed segments were before, and how large their files are.
     pub fn packed(&self) -> [u64; 2] {
-        self.packs.sizes()
+        let (all, copies) = (self.packs.sizes(|_| true), self.copied());
+        [all[0] - copies[0].min(all[0]), all[1] - copies[1].min(all[1])]
+    }
+    /// The same for the segments that have a compressed copy beside them.
+    pub fn copied(&self) -> [u64; 2] {
+        let copies = self.copies.lock().unwrap().clone();
+        if copies.is_empty() { [0; 2] } else { self.packs.sizes(|s| copies.contains(&s)) }
     }
     /// Has the processor fetch the start of a record that is needed soon.
     #[inline]
@@ -1887,6 +1897,7 @@ impl Log {
         self.segs[slot].entries.store(0, Relaxed);
         self.unmap(slot)?;
         self.drop_strip(slot);
+        self.drop_copy(slot);
         self.tail.lock().unwrap().free.push(slot as u32);
         Ok(())
     }
