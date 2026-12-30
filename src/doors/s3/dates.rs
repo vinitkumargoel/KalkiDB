@@ -15,7 +15,12 @@ pub fn http(ms: i64) -> String {
     let ((y, m, d), (h, min, s)) = (civil(day), clock(ms));
     format!("{}, {d:02} {} {y:04} {h:02}:{min:02}:{s:02} GMT", WEEK[(day + 4).rem_euclid(7) as usize], MONTHS[m as usize - 1])
 }
-/// Reads such a time, in milliseconds.
+/// As XML has it: 2026-12-30T13:20:00.000Z.
+pub fn iso(ms: i64) -> String {
+    let ((y, m, d), (h, min, s)) = (civil(ms.div_euclid(DAY)), clock(ms));
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}.{:03}Z", ms.rem_euclid(1000))
+}
+/// Reads a time as headers have it, in milliseconds.
 pub fn from_http(t: &str) -> Option<i64> {
     let p: Vec<&str> = t.split_once(", ")?.1.split(' ').collect();
     let [d, m, y, c, "GMT"] = p[..] else { return None };
@@ -44,6 +49,7 @@ mod tests {
     #[test]
     fn there_and_back() {
         assert_eq!(http(1_369_353_600_000), "Fri, 24 May 2013 00:00:00 GMT");
+        assert_eq!(iso(1_369_353_600_007), "2013-05-24T00:00:00.007Z");
         assert_eq!(from_http("Fri, 24 May 2013 00:00:01 GMT"), Some(1_369_353_601_000));
         assert_eq!(from_signature("20130524T000000Z"), Some(1_369_353_600_000));
         assert!(from_signature("20131324T000000Z").is_none() && from_http("").is_none());
