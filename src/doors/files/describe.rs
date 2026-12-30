@@ -10,8 +10,6 @@ pub const HEADERS: [&str; 5] = ["cache-control", "content-disposition", "content
 const WORDS: usize = 2 << 10;
 /// The same for its type and its headers, so that every program can read the head of an answer.
 const HEAD: usize = 4 << 10;
-/// A change is tried again so often if others change the same file at the same moment. Each time, one of them has got through.
-const TRIES: usize = 100;
 
 impl Files {
     /// Changes `kind`, `headers`, `meta` and `tags` of the file that has this key now, in one write, and gives its card as it is then.
@@ -19,33 +17,35 @@ impl Files {
     ///
     /// It is called with the card as it is, and once more if that was changed meanwhile, so nothing that others do at the same time is
     /// lost. New tags leave the time of the file alone, everything else sets it, as a copy of the file onto itself does in S3: caches
-    /// ask for what has changed since a time. An error with BAD_VALUE says what can't be so.
-    pub fn describe(&mut self, bucket: &str, key: &str, mut change: impl FnMut(&mut Card)) -> Res<Option<Card>> {
-        for _ in 0..TRIES {
-            let Some(old) = self.card(bucket, key)? else { return Ok(None) };
-            let mut to = old.clone();
-            change(&mut to);
-            let mut new = Card { kind: to.kind, headers: to.headers, meta: to.meta, tags: to.tags, ..old.clone() };
-            if new == old {
-                return Ok(Some(old));
-            }
-            check(&old, &new)?;
-            if (&new.kind, &new.headers, &new.meta) != (&old.kind, &old.headers, &old.meta) {
-                new.at = now_ms();
-            }
-            let r = self.write(|o| {
-                o.str("findAndModify", OBJECTS);
-                o.doc("query", &place_if(bucket, key, &old.same()));
-                o.doc("update", &difference(&old, &new));
-                // (the card of a large file is long)
-                o.doc("fields", &doc(|o| o.i32("_id", 1)));
-            })?;
-            if get(&r, b"value").is_some_and(|v| v.t == DOC) {
-                return Ok(Some(new));
-            }
-        }
-        err(WRITE_CONFLICT, "others change this file all the time")
+    /// ask for what has changed since a time. An error with BAD_VALUE says what can't be so. An older version: `change_version`.
+    pub fn describe(&mut self, bucket: &str, key: &str, change: impl FnMut(&mut Card)) -> Res<Option<Card>> {
+        self.change_version(bucket, key, None, change)
     }
+    /// Makes one card in OBJECTS of the other. False: it is not there any more as it was.
+    pub(super) fn write_difference(&mut self, old: &Card, new: &Card) -> Res<bool> {
+        if new == old {
+            return Ok(true);
+        }
+        let r = self.write(|o| {
+            o.str("findAndModify", OBJECTS);
+            o.doc("query", &place_if(&old.bucket, &old.key, &old.same()));
+            o.doc("update", &difference(old, new));
+            // (the card of a large file is long)
+            o.doc("fields", &doc(|o| o.i32("_id", 1)));
+        })?;
+        Ok(get(&r, b"value").is_some_and(|v| v.t == DOC))
+    }
+}
+/// The card with the four fields as `change` makes them, if they can be so.
+pub(super) fn changed(old: &Card, change: &mut impl FnMut(&mut Card)) -> Res<Card> {
+    let mut to = old.clone();
+    change(&mut to);
+    let mut new = Card { kind: to.kind, headers: to.headers, meta: to.meta, tags: to.tags, ..old.clone() };
+    check(old, &new)?;
+    if (&new.kind, &new.headers, &new.meta) != (&old.kind, &old.headers, &old.meta) {
+        new.at = now_ms();
+    }
+    Ok(new)
 }
 /// The update that makes one card of the other: only what differs, as a card can name very many blobs.
 fn difference(old: &Card, new: &Card) -> Vec<u8> {
@@ -155,12 +155,11 @@ mod tests {
         files.read(&new, 0, len).unwrap().read_to_string(&mut content).unwrap();
         assert_eq!(content, "content");
         // what others do between the look and the write is not lost
-        let mut others = Files::new(&srv);
-        let mut n = 0;
+        let (mut others, mut n) = (Files::new(&srv), 0);
         let last = files.describe("box", "a", |c| {
             n += 1;
             if n == 1 {
-                others.describe("box", "a", |c| c.tags = pair("t", "2")).unwrap();
+                others.put(&Card { tags: pair("t", "2"), ..c.clone() }).unwrap();
             }
             c.meta = pair("b", "2");
         });

@@ -160,6 +160,56 @@ def of_buckets(s, s3):
     refused(lambda: s3.put_bucket_tagging(Bucket="none", Tagging={"TagSet": many(1)}), "NoSuchBucket")
 
 
+def of_versions(s, s3):
+    """Each version has its own, also while new ones come."""
+    b = dict(Bucket="kept", Key="a")
+    s3.create_bucket(Bucket="kept")
+    s3.put_object(**b, Body=b"0", Tagging="n=0")
+    s3.put_bucket_versioning(Bucket="kept", VersioningConfiguration={"Status": "Enabled"})
+    one, two = (s3.put_object(**b, Body=x, Tagging=f"n={x.decode()}")["VersionId"] for x in (b"1", b"2"))
+    of = lambda v: {t["Key"]: t["Value"] for t in s3.get_object_tagging(**b, VersionId=v)["TagSet"]}
+    assert [of(v) for v in ("null", one, two)] == [{"n": "0"}, {"n": "1"}, {"n": "2"}]
+    at = s3.head_object(**b, VersionId=one)["LastModified"]
+    tag = lambda n, **v: s3.put_object_tagging(**b, **v, Tagging={"TagSet": [{"Key": "n", "Value": n}]})["VersionId"]
+    assert tag("new 1", VersionId=one) == one and tag("new 2") == two and tag("new 0", VersionId="null") == "null"
+    assert [of(v)["n"] for v in ("null", one, two)] == ["new 0", "new 1", "new 2"] and tags(s3, "a", "kept") == {"n": "new 2"}
+    old = s3.get_object(**b, VersionId=one)
+    assert old["Body"].read() == b"1" and old["LastModified"] == at and old["ResponseMetadata"]["HTTPHeaders"]["x-amz-tagging-count"] == "1"
+    s3.copy_object(Bucket="kept", Key="b", CopySource={**b, "VersionId": one})
+    assert tags(s3, "b", "kept") == {"n": "new 1"}
+    assert s3.delete_object_tagging(**b, VersionId=one)["VersionId"] == one and of(one) == {}
+    mark = s3.delete_object(**b)["VersionId"]
+    refused(lambda: s3.get_object_tagging(**b), "NoSuchKey")
+    refused(lambda: tag("x"), "NoSuchKey")
+    refused(lambda: tag("x", VersionId=mark), "MethodNotAllowed")
+    refused(lambda: tag("x", VersionId="123"), "NoSuchVersion", "InvalidArgument")
+    assert of(two) == {"n": "new 2"}
+    # new versions come while the newest gets tags: what was said of one stays with it
+    until, said, wrong = time.time() + SECONDS, {}, []
+
+    def store():
+        c, i = s.client(), 0
+        while time.time() < until:
+            i += 1
+            c.put_object(**b, Body=str(i).encode())
+
+    def give_tags():
+        c, i = s.client(), 0
+        while time.time() < until:
+            i += 1
+            try:
+                said[c.put_object_tagging(**b, Tagging={"TagSet": [{"Key": "n", "Value": str(i)}]})["VersionId"]] = str(i)
+            except c.exceptions.ClientError as e:
+                if e.response["Error"]["Code"] != "NoSuchKey" or len(said) > 0:
+                    wrong.append(e)
+    threads = [threading.Thread(target=f) for f in (store, give_tags)]
+    [t.start() for t in threads], [t.join() for t in threads]
+    assert not wrong and len(said) > 20, (wrong, len(said))
+    for v, n in said.items():
+        assert of(v) == {"n": n}, v
+    return len(said)
+
+
 def rights(s, s3):
     s3.put_object(Bucket=B, Key="r", Body=b"x", Tagging="a=1")
     reads, writes = (s.client(*s.new_key([{"bucket": B, "level": level}])) for level in ("read", "write"))
@@ -259,6 +309,7 @@ if __name__ == "__main__":
         in_parts(s3)
         links(s, s3)
         of_buckets(s, s3)
+        versions = of_versions(s, s3)
         rights(s, s3)
         found(s, s3)
         done = at_once(s, s3)
@@ -269,4 +320,4 @@ if __name__ == "__main__":
         s.start()
         assert tags(s3, "a") == {"after": "a kill"} and s3.get_bucket_tagging(Bucket=B)["TagSet"] == many(3)
         assert s3.get_object(Bucket=B, Key="a")["Body"].read() == b"three"
-        print("ok:", ", ".join(f"{n} {k}" for k, n in sorted(done.items())), "at once")
+        print("ok:", ", ".join(f"{n} {k}" for k, n in sorted(done.items())), f"at once, {versions} versions with tags of their own")

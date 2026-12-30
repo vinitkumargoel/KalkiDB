@@ -183,7 +183,6 @@ def settings(s3):
     for f in [
         lambda: s3.put_bucket_acl(**b, ACL="public-read"),
         lambda: s3.put_object_acl(**b, Key="a", ACL="public-read"),
-        lambda: s3.put_bucket_versioning(**b, VersioningConfiguration={"Status": "Enabled"}),
         lambda: s3.put_bucket_policy(**b, Policy="{}"),
     ]:
         refused(f, "NotImplemented")

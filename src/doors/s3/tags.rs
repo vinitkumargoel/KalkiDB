@@ -1,8 +1,7 @@
 //! Tags: ?tagging of a bucket and of a file, and the header x-amz-tagging with which a file comes with them.
 use super::no::{No, invalid, no, no_bucket, no_key, not_here};
 use super::xml::{all, body, malformed, page, put, text};
-use super::{Call, objects, plain, unescape};
-use crate::base::err::*;
+use super::{Call, plain, unescape, versions};
 use crate::doors::files::Card;
 use crate::doors::files::tags::{self, OF_BUCKET, OF_FILE, Tags};
 use crate::doors::web_server::{Answer, Method};
@@ -30,27 +29,27 @@ pub fn of_bucket(c: &mut Call) -> Result<Answer, No> {
 }
 /// ?tagging of a file
 pub fn of_file(c: &mut Call) -> Result<Answer, No> {
-    // (an older version, once there are any, has a card of its own, and this is where to look for it)
-    objects::no_versions(c.q.get("versionId"))?;
     let done = match c.r.method {
         Method::Get | Method::Head => {
             body(c)?;
-            let card = c.files.card(&c.bucket, &c.key)?.ok_or_else(no_key)?;
-            return Ok(Answer { more: version(&card), ..shown(&card.tags) });
+            let card = versions::find(&mut c.files, &c.bucket, &c.key, c.q.get("versionId"))?;
+            return Ok(Answer { more: version(c, &card), ..shown(&card.tags) });
         }
         Method::Put => "200 OK",
         Method::Delete => "204 No Content",
         _ => return Err(not_here("this kind of request for tags")),
     };
     let new = wanted(c, OF_FILE)?;
-    match c.files.describe(&c.bucket, &c.key, |card| card.tags = new.clone()) {
-        Ok(card) => Ok(plain(done, version(&card.ok_or_else(no_key)?))),
-        Err(e) if e.code == WRITE_CONFLICT => Err(no("409 Conflict", "OperationAborted", "The file was changed again and again meanwhile. Try again.")),
-        Err(e) => Err(e.into()),
-    }
+    // (this knows why there is none)
+    let v = c.q.get("versionId").map(String::from);
+    versions::find(&mut c.files, &c.bucket, &c.key, v.as_deref())?;
+    let card = c.files.change_version(&c.bucket, &c.key, versions::wanted(v.as_deref()), |card| card.tags = new.clone())?;
+    Ok(plain(done, version(c, &card.ok_or_else(no_key)?)))
 }
-fn version(card: &Card) -> String {
-    if card.version.is_empty() { String::new() } else { format!("x-amz-version-id: {}\r\n", card.version) }
+/// The header with the version, if the bucket keeps them or one was asked for.
+fn version(c: &Call, card: &Card) -> String {
+    let named = card.order > 0 || versions::wanted(c.q.get("versionId")).is_some();
+    if named { format!("x-amz-version-id: {}\r\n", card.version_id()) } else { String::new() }
 }
 fn shown(all: &Tags) -> Answer {
     let mut o = String::from("<TagSet>");

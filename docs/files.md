@@ -123,7 +123,7 @@ aws s3api put-object-tagging --bucket photos --key cat.jpg --tagging 'TagSet=[{K
 ```
 
 A file has 10 at most, a bucket 50. A name has up to 128 letters and a value up to 256: letters and digits of any language, spaces and `+ - = . _ : / @`, as in S3. A copy has the tags of its source, unless it says
-`x-amz-tagging-directive: REPLACE`. A new file of the same name starts without. The database finds files by a tag, with an index:
+`x-amz-tagging-directive: REPLACE`. A new file of the same name starts without. In a bucket that keeps versions, each version has its own. The database finds files by a tag, with an index:
 
 ```js
 db.getSiblingDB("kalkidb_files").objects.find({ b: "photos", g: ["project", "zoo"] }, { k: 1, n: 1 })
