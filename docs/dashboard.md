@@ -61,6 +61,9 @@ The page works with or without `--s3`. Only links need that option, and programs
   not work" and select a request to read why. The server keeps this in memory only, so it begins anew with a restart. Names of files are in it; whoever
   may read `kalkidb_files` sees it.
 - **In a replica set** the numbers and requests are those of the member that you look at. What the others lack, it asks them.
+- **Bucket settings** has all that holds for one bucket: its keys, whether anyone may read it, which websites may use it, versions, rules that delete old files, a limit, tags, and addresses that are told of changes. Making a
+  bucket public asks for its name.
+- **Uploads that have not ended** are listed there with the key that began them, and can be given up. The server does that by itself after 7 days if no rule says otherwise.
 - **Uploading** takes files of up to 5 GB, three at a time, also whole folders that are dropped on the page. It goes on while you look at other
   pages, but ends when the tab is closed. Before files are replaced, the page asks.
 - **A stored file can't run a script in the dashboard.** PNG, JPEG, GIF, WebP, AVIF, BMP and ICO images are shown, and PDFs open in a tab of their own.
