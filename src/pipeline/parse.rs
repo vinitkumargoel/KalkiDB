@@ -148,10 +148,14 @@ pub(super) fn stable(name: &str, e: &El) -> Res<()> {
 pub(super) fn know(name: &str, s: Option<&Stage>) {
     use meta::*;
     let was = known();
+    if was & UNTOLD != 0 && name != "$unionWith" {
+        return;
+    }
     set_known(match name {
         "$match" if matches!(s, Some(Stage::Match(m)) if m.has_text()) => was | TEXT,
         "$match" => was,
-        "$unionWith" => was,
+        "$unionWith" => was & !UNTOLD,
+        n if ALONE.contains(&n) => UNTOLD,
         "$sort" | "$setWindowFields" => (was | SORT) & !FRESH,
         "$geoNear" => (was | GEO | SORT) & !FRESH,
         // the new documents have none of these, but asking is no error
@@ -173,7 +177,11 @@ pub(super) fn read_all<'a>(list: &[El<'a>], at: &At, at_stage: &dyn Fn(usize)) -
         if name == "$match" {
             meta::knowing(0, || read(name, e, at, &mut v))?;
         } else {
+            // only a projection is refused for asking for the key of a sort that is not there
+            let was = meta::known();
+            meta::set_known(if name == "$project" { was } else { was & !meta::FRESH });
             read(name, e, at, &mut v)?;
+            meta::set_known(meta::known() | was & meta::FRESH);
         }
         know(name, v.last());
     }
@@ -330,9 +338,9 @@ pub(super) fn read(name: &str, e: &El, at: &At, v: &mut Vec<Stage>) -> Res<()> {
                 return err(40229, format!("expected an object as specification for $replaceRoot stage, got {}", type_name(e.t)));
             }
             fields(name, e.v, &[("newRoot", "t!")])?;
-            Stage::Root(expr::parse(&get(e.v, b"newRoot").unwrap_or(El::MISSING))?, "'newRoot' expression ")
+            Stage::Root(expr::parse(&get(e.v, b"newRoot").unwrap_or(El::MISSING))?, if slots::on() { "" } else { "'newRoot' expression " })
         }
-        "$replaceWith" => Stage::Root(expr::parse(e)?, "'replacement document' "),
+        "$replaceWith" => Stage::Root(expr::parse(e)?, if slots::on() { "" } else { "'replacement document' " }),
         "$sortByCount" => {
             match e.as_str() {
                 Some(s) if !s.starts_with('$') || s == "$" => return err(40148, "the sortByCount field must be defined as a $-prefixed path or an expression inside an object"),

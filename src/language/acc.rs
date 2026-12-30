@@ -396,7 +396,8 @@ impl AccDef {
         if self.op == Op::First
             && let St::One(Some(_)) = s
         {
-            return Ok(0);
+            // the older engine is done with it, the newer one works out every value
+            return if self.slots && !self.arg.safe() { v().map(|_| 0) } else { Ok(0) };
         }
         self.value(s, v()?, doc)
     }
@@ -447,7 +448,7 @@ impl AccDef {
         let v = match v() {
             Ok(v) => v,
             // only the first document's value counts, and whether this is the first is not known here
-            Err(e) if self.op == Op::First && e.code > 0 => {
+            Err(e) if self.op == Op::First && !self.slots && e.code > 0 => {
                 o.push(FAILED);
                 pack::num(o, e.code as u64);
                 pack::bytes(o, e.msg.as_bytes());

@@ -7,7 +7,7 @@ use crate::commands::{check, params};
 use crate::commands::cmd::context::{Cx, agg_writes};
 use crate::commands::cmd::dispatch::{End, Numbered, Ran, Turn};
 use crate::commands::cmd::instance::Server;
-use crate::commands::session::W;
+use crate::commands::session::{Concern, W};
 use crate::commands::table::{QUIET, WRITES};
 use crate::commands::owed::{self, Owed};
 use crate::storage::oplog;
@@ -19,7 +19,7 @@ pub(super) fn failed(turn: &Turn, cx: &mut Cx, e: Err, o: &mut Vec<u8>) -> Err {
     // a command that got as far as running waits for its concern even so
     let short = match (&cx.write.concern, &cx.srv.repl) {
         (Some(c), Some(r)) if !check::unread(e.code, cx.name) => r.can_meet(&c.w).err().map(|w| doc_body(|o| c.put_error(&w, o))),
-        _ => None,
+        _ => unwaited(turn, cx, &e),
     };
     let ns = cx.record.ns.take().unwrap_or_else(|| cx.arg.as_str().map_or_else(|| format!("{}.$cmd.{}", cx.db, cx.name), |c| format!("{}.{c}", cx.db)));
     let mut e = in_script(e, cx.name, &ns);
@@ -43,6 +43,16 @@ pub(super) fn failed(turn: &Turn, cx: &mut Cx, e: Err, o: &mut Vec<u8>) -> Err {
     o.truncate(turn.mark);
     write_error(&e, o);
     e
+}
+/// A write whose time ran out halfway leaves what it has done, and nobody waited until that was safe: the reply says so, unless its
+/// client asked for no more than one member.
+fn unwaited(turn: &Turn, cx: &Cx, e: &Err) -> Option<Vec<u8>> {
+    let halfway = e.code == TIMEOUT && turn.replicated && turn.numbered != Numbered::InTxn && cx.srv.db.log.written() != turn.wrote;
+    if !halfway || !cx.command.has(WRITES) || cx.write.concern.as_ref().is_some_and(|c| matches!(c.w, W::N(_))) {
+        return None;
+    }
+    let late = Err { code: e.code, msg: "operation exceeded time limit".into(), extra: vec![] };
+    Some(doc_body(|o| Concern { w: W::N(1), j: false, most: 0, from: "" }.put_error(&late, o)))
 }
 /// Elements that belong into some document.
 fn doc_body(f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {

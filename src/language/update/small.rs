@@ -3,7 +3,6 @@ use super::edit::{Cx, Way};
 use super::{Item, Op, Update};
 use crate::types::bson::*;
 use crate::types::edits::{Edit, between};
-use std::cell::Cell;
 
 /// What an update changes: the edits, the paths of all fields it is about, and whether it counts as a change even if there is nothing
 /// to do.
@@ -16,7 +15,7 @@ impl Update {
         if items.len() > 16 || !filters.is_empty() {
             return None;
         }
-        let mut small = Small { cx: Cx { root: old, filters, insert: false, forced: Cell::new(false) }, edits: vec![], sizes: vec![] };
+        let mut small = Small { cx: Cx::new(old, filters, false), edits: vec![], sizes: vec![] };
         let mut paths = vec![];
         for i in items.iter().filter(|i| !i.insert_only) {
             if &*i.segs[0] == b"_id" || matches!(i.op, Op::Rename(_)) || i.segs.iter().any(|s| s.is_empty() || s[0] == b'$') {

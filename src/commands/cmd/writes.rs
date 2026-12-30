@@ -187,7 +187,7 @@ pub(super) fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option
         // nobody can get in between, and what others have inserted since shows as a conflict
         {
             let mut d = c.change()?;
-            Target::new(&mut d, db, &c, view.as_ref()).insert(&new)?;
+            Target::new(&mut d, db, &c, view.as_ref()).insert(&new).map_err(|e| refused(e, by))?;
         }
         cx.run.writes.changes += 1;
         return Ok(Some(new));
@@ -315,7 +315,9 @@ impl Change {
         let up = opt_bool(s, "upsert", false);
         let supplied = supplied(cx, s, at.c)?;
         if let Some(c) = coll.filter(|c| c.series) {
-            series(&c, "update", &filter, get(s, at.u).as_ref(), many, up)?;
+            // a retryable one of a single document would be a transaction of its own
+            let again = !many && cx.srv.db.log.replicated() && get(cx.body, b"txnNumber").is_some() && get(cx.body, b"autocommit").is_none();
+            series(&c, "update", &filter, get(s, at.u).as_ref(), many, up).map_err(|e| if again { e.inside("Command error committing internal transaction") } else { e })?;
         }
         if many && matches!(u, Update::Replace(..)) {
             return err(PARSE, "multi update is not supported for replacement-style update");

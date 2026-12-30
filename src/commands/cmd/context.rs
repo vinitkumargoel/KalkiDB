@@ -389,7 +389,7 @@ impl<'a> Cx<'a> {
             return err(TYPE, format!("BSON field '{}.filter' is the wrong type '{}', expected type 'object'", self.name, type_name(e.t)));
         }
         // a filter may ask for scores, but it has none
-        let mut m = self.stocked(meta::knowing(meta::ANY, || query::parse_filter(e.v))?)?;
+        let mut m = self.stocked(meta::knowing(meta::ANY | meta::UNTOLD, || query::parse_filter(e.v))?)?;
         if m.has_expr() {
             let vars = vars.map_or_else(|| self.vars(self.body), |v| Ok(v.to_vec()))?;
             if !vars.is_empty() {

@@ -299,6 +299,8 @@ pub fn open(cx: &mut Cx, body: &[u8], from: &El, dry: bool) -> Res<Job> {
         "" => return err(INVALID_NAMESPACE, format!("Invalid namespace specified: {}", cx.db)),
         _ => parse::named("mapReduce", coll, &At { db: cx.db, coll: None })?,
     };
+    // before any answer that tells what is behind the name
+    cx.need(On::Ns(cx.db, coll), "find")?;
     let ns = format!("{}.{coll}", cx.db);
     let c = find_any(&cx.srv.db, &cx.run, &ns)?;
     let far = cx.srv.reader().map(|e| listed(&**e, cx.db, coll)).transpose()?.flatten();
@@ -321,7 +323,6 @@ pub fn open(cx: &mut Cx, body: &[u8], from: &El, dry: bool) -> Res<Job> {
     if limit.is_some_and(|n| n <= 0) {
         return err(15958, "The limit specified to mapReduce must be positive");
     }
-    cx.need(On::Ns(cx.db, coll), "find")?;
     let inline = to.mode == Mode::Inline;
     if !inline {
         allowed(cx, &to, &field("out"))?;

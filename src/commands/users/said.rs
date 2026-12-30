@@ -70,9 +70,11 @@ pub(super) fn may_give(cx: &mut Cx, list: &[Name], act: &str) -> Res<()> {
     list.iter().try_for_each(|(_, db)| cx.need(On::Db(if db.is_empty() { "admin" } else { db }), act))
 }
 pub(super) fn known(cat: &Catalog, list: &[Name]) -> Res<()> {
-    match list.iter().find(|r| !rights::role_exists(cat, r)) {
-        Some(r) => err(ROLE_NOT_FOUND, format!("Could not find role: {}@{}", r.0, r.1)),
-        None => Ok(()),
+    let gone: Vec<String> = list.iter().filter(|r| !rights::role_exists(cat, r)).map(|r| format!("{}@{}", r.0, r.1)).collect();
+    match &gone[..] {
+        [] => Ok(()),
+        [one] => err(ROLE_NOT_FOUND, format!("Could not find role: {one}")),
+        _ => err(ROLE_NOT_FOUND, format!("Could not find roles: {}", gone.join(", "))),
     }
 }
 pub(super) fn limits(cx: &mut Cx) -> Res<Option<Vec<u8>>> {

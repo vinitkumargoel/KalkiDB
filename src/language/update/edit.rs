@@ -1,5 +1,5 @@
 //! Copies a document with the changes that update operators make.
-use super::{Item, filter_of, joined, path_cmp, place, shown, text};
+use super::{Item, apart, filter_of, joined, path_cmp, place, shown, text};
 use crate::base::err::*;
 use crate::base::work;
 use crate::language::query::M;
@@ -14,8 +14,13 @@ pub(super) struct Cx<'a> {
     pub(super) insert: bool,
     /// Something counts as changed whatever its value is.
     pub(super) forced: Cell<bool>,
+    /// Only the first error in the order of the paths is wanted, and what is written does not matter.
+    pub(super) ordered: Cell<bool>,
 }
-impl Cx<'_> {
+impl<'a> Cx<'a> {
+    pub(super) fn new(root: &'a [u8], filters: &'a [(String, M)], insert: bool) -> Cx<'a> {
+        Cx { root, filters, insert, forced: Cell::new(false), ordered: Cell::new(false) }
+    }
     /// The item makes the field when it is missing.
     fn creates(&self, i: &Item) -> bool {
         i.op.creates() && (self.insert || !i.insert_only)
@@ -80,6 +85,13 @@ fn blocked(cx: &Cx, e: Option<&El>, way: &Way, items: &[&Item], d: usize) -> Res
 /// Copies a document or array into o with the items (which share segs[..d]) applied.
 pub(super) fn edit(cx: &Cx, way: Option<&Way>, old: &[u8], array: bool, items: &[&Item], d: usize, o: &mut Vec<u8>) -> Res<()> {
     let start = o.begin();
+    if !array && cx.ordered.get() && items.windows(2).any(|w| w[0].segs[d] != w[1].segs[d]) {
+        for (small, group) in apart(old, items, d) {
+            edit(cx, way, &small, false, group, d, &mut vec![])?;
+        }
+        o.end(start);
+        return Ok(());
+    }
     let mut used = vec![false; items.len()];
     let mut n = 0;
     // many fields of a document are looked up by their names

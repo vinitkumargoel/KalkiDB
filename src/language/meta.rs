@@ -20,6 +20,10 @@ pub const SORT: u8 = 16;
 pub const FRESH: u8 = 32;
 /// This is a find.
 pub const FIND: u8 = 64;
+/// The documents come from no collection: nobody checks what is known of them, and what is not is missing.
+pub const UNTOLD: u8 = 128;
+/// What a router says of documents that shards give: they may know anything.
+pub const AFAR: u8 = !UNTOLD;
 /// Everything that has a value only in some places.
 pub const ANY: u8 = SCORE | DETAILS | TEXT | GEO | SORT;
 /// Never known beforehand, only asked for: the record's number and the index key it was found by.
@@ -42,9 +46,24 @@ fn missing<T>(what: &str) -> Res<T> {
     err(40218, format!("query requires {what} metadata, but it is not available"))
 }
 const NAMES: [&str; 14] = ["timeseriesBucketMaxTime", "textScore", "geoNearDistance", "geoNearPoint", "sortKey", "score", "scoreDetails", "randVal", "recordId", "indexKey", "searchHighlights", "searchScoreDetails", "searchSequenceToken", "timeseriesBucketMinTime"];
+/// Which of the things known would give this one: all of them for what can be asked for anywhere.
+fn bits(name: &str) -> u8 {
+    match name {
+        "score" => SCORE | TEXT,
+        "scoreDetails" => DETAILS,
+        "textScore" => TEXT,
+        "geoNearDistance" | "geoNearPoint" => GEO,
+        "sortKey" => SORT,
+        "searchScore" | "vectorSearchScore" | "searchRootDocumentId" => 0,
+        _ => !0,
+    }
+}
 /// The argument of a `$meta` expression.
 pub fn parse(e: &El) -> Res<Ex> {
     let Some(name) = e.as_str() else { return err(17307, "$meta only supports string arguments") };
+    if known() & UNTOLD != 0 && known() & bits(name) == 0 && bits(name) != !0 {
+        return Ok(Ex::Const(V::new(MISSING, b"")));
+    }
     match name {
         "score" if known() & (SCORE | TEXT) == 0 => return missing("score"),
         "scoreDetails" if known() & DETAILS == 0 => return missing("scoreDetails"),
@@ -78,7 +97,10 @@ pub fn sort_path(m: &El) -> Res<Path> {
     if matches!(m.as_str(), Some("score" | "textScore")) {
         ask(TEXT & known());
     }
+    let missed = |n: &str| matches!(n, "score" | "textScore" | "geoNearDistance" | "searchScore" | "vectorSearchScore") && known() & bits(n) == 0;
     match m.as_str() {
+        // nor has any of these there
+        Some(n) if known() & UNTOLD != 0 && missed(n) => by("\0randVal"),
         Some("score") if known() & (SCORE | TEXT) != 0 => by("\0score"),
         Some("textScore") if known() & TEXT != 0 => by("\0textScore"),
         Some("geoNearDistance") if known() & GEO != 0 => {

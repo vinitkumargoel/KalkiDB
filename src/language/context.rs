@@ -288,7 +288,7 @@ fn faults<T>(new: Fold, f: impl FnOnce() -> T) -> (T, Fold) {
     std::mem::forget(back);
     (t, was)
 }
-fn ignores() -> bool {
+pub(super) fn ignores() -> bool {
     AROUND.with(|r| matches!(*r.fault.borrow(), Fold::Ignore))
 }
 /// Reads something that may turn out not to matter: an error in a constant part comes along.

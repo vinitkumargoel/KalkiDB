@@ -91,14 +91,11 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     let from = get(body, b"aggregate").and_then(|e| e.as_str());
     let p = get(body, b"pipeline").unwrap_or(El::MISSING);
     let coll = from.map_or(Ok(None), |n| find_any(&srv.db, &cx.run, &format!("{}.{n}", cx.db)))?;
-    if let Some(v) = coll.as_deref().filter(|c| c.is_view())
-        && collation("aggregate", body)?.is_some_and(|r| !collation::same(r, v.rule))
-    {
-        return err(OPTION_NOT_SUPPORTED_ON_VIEW, "Cannot override a view's default collation");
-    }
+    let own = collation("aggregate", body)?;
+    let other = coll.as_deref().is_some_and(|v| v.is_view() && own.is_some_and(|r| !collation::same(r, v.rule)));
     // a change stream does not take on the collation of its collection
     let stream = is_change_stream(body);
-    collate("aggregate", body, coll.as_deref().filter(|_| !stream))?;
+    collate("aggregate", body, coll.as_deref().filter(|_| !stream && !other))?;
     let rule = collation::current();
     let at = At { db: cx.db, coll: from };
     // MongoDB looks at the names of the stages first
@@ -107,7 +104,18 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     if !matches!(&read, Err(e) if matches!(e.code, 40323 | 40324)) {
         vars?;
     }
-    let mut stages = read?;
+    let mistaken = || err(OPTION_NOT_SUPPORTED_ON_VIEW, "Cannot override a view's default collation");
+    let mut stages = match read {
+        Err(e) if other && !matches!(e.code, 40323 | 40324) && cx.may(&On::Ns(cx.db, at.coll.unwrap_or("")), "find") => return mistaken(),
+        read => read?,
+    };
+    // before any answer that tells what is behind a name
+    if srv.auth {
+        may_run(cx, &stages, &at)?;
+    }
+    if other {
+        return mistaken();
+    }
     asked::place(&mut stages, told(body));
     let ns = at.ns();
     let mut read = vec![];
@@ -121,9 +129,6 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         }
     }
     read.iter().filter(|r| r.2 == "find").try_for_each(|r| deep(cx, from, &r.0, &r.1, &mut vec![]))?;
-    if srv.auth {
-        may_run(cx, &stages, &at)?;
-    }
     if let Some(Stage::Source(n, _)) = stages.first()
         && n == "$changeStream"
         && let Some(n) = from.filter(|n| n.starts_with("system."))

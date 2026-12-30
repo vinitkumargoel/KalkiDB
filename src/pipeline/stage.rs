@@ -16,6 +16,7 @@ pub enum Stage {
     Count(String),
     Unwind(Unwind),
     /// The expression, and what messages call it.
+    /// $replaceRoot, and what messages call the new document: nothing in the newer engine, see `slots`.
     Root(Ex, &'static str),
     Lookup(Box<Lookup>),
     Facet(Vec<(String, Vec<Stage>)>),
