@@ -32,16 +32,16 @@ async function loadS3Keys() {
   F.keys = null; F.noKeys = "";
   if (ME.auth) try { F.keys = (await askS3Keys("list")).keys } catch (e) { if (e.code === "gone" || e.code === 401) throw e; F.noKeys = explained(e) }
 }
-const loadFiles = async () => { await loadBuckets(); await (F.tab === "keys" ? loadS3Keys() : F.tab === "files" ? loadFolder() : null) };
+const loadFiles = async () => { await loadBuckets(); await { files: loadFolder, overview: loadStorage, settings: loadBucketTab, keys: loadS3Keys }[F.tab]?.() };
 const newFolder = () => load(true, loadFolder);
 
 // ---- what it looks like ----
-const FILE_TABS = { files: "Files", keys: "Keys", use: "Use from programs" };
+const FILE_TABS = { files: "Files", overview: "Overview", settings: "Bucket settings", keys: "Keys", use: "Use from programs" };
 function filesPage() {
   const right = F.tab === "keys" ? ME.auth && F.keys ? btn("news3key", "New key", "main") : "" : F.tab === "files" && F.writes ? btn("newbucket", "New bucket", F.bucket ? "" : "main") + (F.bucket ? btn("upload", "Upload files", "main") : "") : "";
   return head("Files", "Documents and images, stored beside the database. Programs use them with S3's protocol.", right)
     + `<div class="tabs" role="tablist">${Object.entries(FILE_TABS).map(([k, t]) => `<button type="button" role="tab" data-act="ftab" data-arg="${k}" aria-selected="${F.tab === k}">${t}</button>`).join("")}</div>`
-    + { files: bucketPage, keys: s3KeysPage, use: usePage }[F.tab]();
+    + { files: bucketPage, overview: storagePage, settings: bucketTab, keys: s3KeysPage, use: usePage }[F.tab]();
 }
 function bucketPage() {
   if (!F.bucket) return `<p>There are no buckets yet. A bucket holds files, as a folder on a disk does. ${F.writes ? "Make the first one here, or let a program do it." : "Your user may not make one."}</p>`;

@@ -29,6 +29,10 @@ pub struct Card {
     pub meta: Vec<(String, String)>,
     /// s: a checksum that the sender has given and we have checked, as ("crc32", base64).
     pub sums: Vec<(String, String)>,
+    /// g: its tags, by their names.
+    pub tags: Vec<(String, String)>,
+    /// v: which version of the file this is. Empty, and then not in the document: the one that S3 calls "null".
+    pub version: String,
     /// at: when it was stored, in milliseconds.
     pub at: i64,
     /// c: its content, in order. An empty file has none.
@@ -58,6 +62,10 @@ impl Card {
             pairs(o, "h", &self.headers);
             pairs(o, "m", &self.meta);
             pairs(o, "s", &self.sums);
+            pairs(o, "g", &self.tags);
+            if !self.version.is_empty() {
+                o.str("v", &self.version);
+            }
             o.date("at", self.at);
             let pieces = self.pieces.iter().map(|p| {
                 V::own(
@@ -90,6 +98,8 @@ impl Card {
             headers: pairs(b"h"),
             meta: pairs(b"m"),
             sums: pairs(b"s"),
+            tags: pairs(b"g"),
+            version: text("v").unwrap_or_default(),
             at: get(d, b"at").filter(|e| e.t == DATE)?.millis(),
             pieces: Card::pieces_of(d)?,
         })
@@ -115,6 +125,8 @@ mod tests {
             headers: pair("cache-control", "no-store"),
             meta: pair("$a.b", ""),
             sums: vec![],
+            tags: pair("a", "b"),
+            version: "7".into(),
             at: 5,
             pieces: vec![Piece { id: [7; 12], len: 1 << 40 }, Piece { id: [8; 12], len: 0 }],
         };

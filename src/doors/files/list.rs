@@ -19,7 +19,7 @@ pub struct Wanted<'a> {
 }
 #[derive(Default, Debug)]
 pub struct Listing {
-    /// Without what a list doesn't show, so that a page stays small: `headers`, `meta`, `sums` and `pieces` are empty. `Files::card`
+    /// Without what a list doesn't show, so that a page stays small: `headers`, `meta`, `sums`, `tags` and `pieces` are empty. `Files::card`
     /// gives all of a file.
     pub files: Vec<Card>,
     /// The beginnings that keys have in common, each once.
@@ -144,7 +144,7 @@ impl Files {
             });
             o.doc("filter", &filter);
             o.doc("sort", &doc(|o| ["b", "k"].iter().for_each(|k| o.i32(k, 1))));
-            o.doc("projection", &doc(|o| ["h", "m", "s", "c"].iter().for_each(|k| o.i32(k, 0))));
+            o.doc("projection", &doc(|o| ["h", "m", "s", "g", "c"].iter().for_each(|k| o.i32(k, 0))));
             o.i32("limit", most as i32);
             o.i32("batchSize", most as i32);
             o.bool("singleBatch", true);

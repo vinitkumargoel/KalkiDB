@@ -1,8 +1,10 @@
 //! The dashboard. Its pages ask for everything with the commands that drivers use too, so that the roles of whoever has signed in decide
 //! what they get. Commands and answers are BSON: no type gets lost on the way, and a form on another website can't send it.
+mod bucket;
 mod files;
 mod logins;
 mod logs;
+mod storage;
 mod stored;
 
 use crate::base::err::*;
@@ -144,6 +146,8 @@ impl Ask<'_> {
                 self.manage(|sess, by, o| apps::manage(self.srv, sess, door, by, self.body, o))
             }
             "/api/files" => self.manage(|sess, by, o| stored::manage(self.srv, sess, by, self.body, o)),
+            "/api/bucket" => self.manage(|sess, by, o| bucket::manage(self.srv, sess, by, self.body, o)),
+            "/api/storage" => self.manage(|sess, by, o| storage::manage(self.srv, sess, by, self.body, o)),
             "/api/logs" => self.logs(),
             "/api/signout" => {
                 let mut a = reply(|_| {});

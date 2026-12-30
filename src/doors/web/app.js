@@ -665,7 +665,7 @@ const select = (db, coll) => {
   D.piped = D.stats = D.rows = null;
 };
 const ACT = {
-  ...FILE_ACTS,
+  ...FILE_ACTS, ...STORAGE_ACTS, ...BUCKET_ACTS,
   menu: (_, b) => b.setAttribute("aria-expanded", b.parentNode.classList.toggle("open")),
   signout: async () => { await api("signout"); location.reload() },
   reload: () => again(),
@@ -811,7 +811,7 @@ ${r.changes?.length ? `<section><div class="row"><h3>Before and after</h3>${btn(
 };
 const newId = () => { const b = crypto.getRandomValues(new Uint8Array(12)); new DataView(b.buffer).setUint32(0, Date.now() / 1000); return new Id(hex(b)) };
 const FORMS = {
-  ...FILE_FORMS,
+  ...FILE_FORMS, ...STORAGE_FORMS, ...BUCKET_FORMS,
   find: f => { Object.assign(S, { filter: f.get("filter"), sort: f.get("sort"), from: [] }); return part().then(() => $("[name=filter]")?.focus({ preventScroll: true })) },
   pipe: async f => {
     S.pipe = f.get("pipe");

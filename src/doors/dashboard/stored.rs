@@ -37,10 +37,10 @@ fn check(srv: &Server, sess: &mut Session, body: &[u8], on: &[(On, &str)]) -> Re
     }
     run::with_rights(srv, sess, body, DB, |cx| on.iter().try_for_each(|(on, act)| if cx.may(on, act) { Ok(()) } else { err(UNAUTHORIZED, "Your user may not do this with files.") }))
 }
-fn may_read(srv: &Server, sess: &mut Session, body: &[u8]) -> Res<()> {
+pub(super) fn may_read(srv: &Server, sess: &mut Session, body: &[u8]) -> Res<()> {
     check(srv, sess, body, &[(On::Ns(DB, OBJECTS), "find"), (On::Ns(DB, BUCKETS), "find")])
 }
-fn may_write(srv: &Server, sess: &mut Session, body: &[u8]) -> Res<()> {
+pub(super) fn may_write(srv: &Server, sess: &mut Session, body: &[u8]) -> Res<()> {
     may_read(srv, sess, body)?;
     check(srv, sess, body, &[(On::Db(""), "insert"), (On::Db(""), "update"), (On::Db(""), "remove")])
 }
@@ -111,7 +111,7 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
         _ => bad("The page asks for something that this server doesn't know."),
     }
 }
-fn tell(bucket: &str, what: &str, by: &str) {
+pub(super) fn tell(bucket: &str, what: &str, by: &str) {
     // (without --auth there is no name)
     let by = if by.is_empty() { String::new() } else { format!(" by {by}") };
     report::say('I', "STORAGE", &format!("dashboard: bucket {bucket} {what}{by}"));

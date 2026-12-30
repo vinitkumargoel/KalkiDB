@@ -10,6 +10,8 @@ const FILES: &[File] = &[
     ("/app.css", "text/css; charset=utf-8", include_bytes!("../web/packed/app.css.z")),
     ("/bson.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/bson.js.z")),
     ("/files.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/files.js.z")),
+    ("/storage.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/storage.js.z")),
+    ("/bucket.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/bucket.js.z")),
     ("/app.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/app.js.z")),
     ("/logo.svg", "image/svg+xml", include_bytes!("../web/packed/logo.svg.z")),
     ("/icon.svg", "image/svg+xml", include_bytes!("../web/packed/icon.svg.z")),

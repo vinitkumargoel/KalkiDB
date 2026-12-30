@@ -5,12 +5,15 @@
 //! one, and only then the blobs of the old one go. Whoever reads sees the old file or the new one, never a mixture, and what a crash
 //! leaves behind is a blob that no card names, which tend.rs finds.
 mod card;
+mod events;
 mod list;
+mod numbers;
 mod tend;
 pub mod uploads;
 
 pub use card::{Card, Piece};
 pub use list::{Listing, Wanted};
+pub use numbers::Numbers;
 pub use tend::tend;
 
 use crate::base::clock::now_ms;
@@ -169,6 +172,7 @@ impl Files {
                     if was.is_none() && !is_empty(old) {
                         return Ok(false);
                     }
+                    self.changed(was.as_ref(), Some(card));
                     // (a file that only got new headers has kept its content)
                     was.iter_mut().for_each(|w| w.pieces.retain(|p| !card.pieces.contains(p)));
                     self.let_go(was.as_ref());
@@ -187,11 +191,22 @@ impl Files {
             o.raw(ARRAY, b"documents", &V::array([V::own(DOC, card.write())]).b);
         }) {
             Err(e) if e.code == DUP => Ok(false),
-            r => r.map(|_| true),
+            Err(e) => Err(e),
+            Ok(_) => {
+                self.changed(None, Some(card));
+                Ok(true)
+            }
         }
     }
+    /// A file was stored, replaced or deleted, and that is confirmed. Called after each such write, once for each file.
+    fn changed(&mut self, was: Option<&Card>, now: Option<&Card>) {
+        numbers::changed(self, was, now);
+        events::changed(self, was, now);
+    }
+    /// The last step before a card is written: is there room for it in its bucket, and do the other members have its content?
     fn spread(&mut self, card: &Card) -> Res<()> {
         self.unclear = false;
+        numbers::fits(self, card)?;
         others::spread(&self.srv, &card.ids())
     }
     /// After an error of put, put_if or put_new: lets the content of the new card go. But if the card may have been written all the same,
@@ -213,6 +228,9 @@ impl Files {
             o.bool("remove", true);
         })?;
         let was = removed(&r);
+        if was.is_some() {
+            self.changed(was.as_ref(), None);
+        }
         self.let_go(was.as_ref());
         Ok(was)
     }
@@ -271,6 +289,7 @@ impl Files {
                 all[*i] = Some(fault_of(e.v));
             }
         }
+        some.iter().filter(|(i, _)| all[*i].is_none()).for_each(|(_, c)| self.changed(Some(c), None));
         let gone: Vec<Id> = some.iter().filter(|(i, c)| all[*i].is_none() && !self.in_parts(c)).flat_map(|(_, c)| c.ids()).collect();
         self.drop_blobs(&gone);
     }

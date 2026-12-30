@@ -3,7 +3,7 @@ use super::keys::Level;
 use super::list::{most, token, untoken};
 use super::no::{No, invalid, no, no_bucket, no_key, not_here};
 use super::xml::{all as elements, body as rest, page, put};
-use super::{Call, cors, dates, list, plain};
+use super::{Call, cors, dates, events, lifecycle, list, plain, public, tags, versions};
 use crate::doors::web_server::{Answer, Method};
 
 /// Everything belongs to the server: keys are no owners.
@@ -81,8 +81,19 @@ pub fn remove(c: &mut Call) -> Result<Answer, No> {
 pub fn settings(c: &mut Call) -> Result<Answer, No> {
     c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
     if !c.key.is_empty() {
-        return of_file(c);
+        return if c.about == "tagging" { tags::of_file(c) } else { of_file(c) };
     }
+    match c.about {
+        "versions" | "versioning" => versions::of_bucket(c),
+        "lifecycle" => lifecycle::of_bucket(c),
+        "tagging" => tags::of_bucket(c),
+        "policy" | "policyStatus" | "publicAccessBlock" | "website" => public::of_bucket(c),
+        "notification" => events::of_bucket(c),
+        _ => usual(c),
+    }
+}
+/// The settings that have no file of their own.
+pub fn usual(c: &mut Call) -> Result<Answer, No> {
     match (c.r.method, c.about) {
         (Method::Get | Method::Head, "versions") => list::versions(c),
         (Method::Get | Method::Head, "cors") => cors::get_rules(c),
@@ -147,7 +158,7 @@ fn nothing_to_delete(c: &mut Call) -> Result<Answer, No> {
     Ok(plain("204 No Content", String::new()))
 }
 /// The same for a file.
-fn of_file(c: &mut Call) -> Result<Answer, No> {
+pub fn of_file(c: &mut Call) -> Result<Answer, No> {
     let card = c.files.card(&c.bucket, &c.key)?.ok_or_else(no_key)?;
     match (c.r.method, c.about) {
         (Method::Get | Method::Head, about) => {
