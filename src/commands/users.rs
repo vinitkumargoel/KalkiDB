@@ -6,10 +6,10 @@ use crate::base::err::*;
 use crate::commands::params;
 use crate::storage::people::{Role, User};
 use crate::storage::store::Catalog;
-use crate::sharding::router;
 use crate::storage::txn;
 use crate::types::bson::new_uuid;
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::sync::atomic::Ordering::*;
 
 mod listing;
@@ -66,30 +66,38 @@ pub const COMMANDS: &[Command] = &[
 
 /// Changes users or roles and stores that. All or nothing.
 fn accounts(cx: &Cx, f: impl FnOnce(&mut Catalog) -> Res<()>) -> Res<()> {
+    // one after the other, up to the end of what belongs to users that are dropped: nobody gets their name before that
+    static TURN: Mutex<()> = Mutex::new(());
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let mut cat = cx.srv.db.change_catalog();
     let old = (cat.users.clone(), cat.roles.clone());
     let list = |users: &[User], roles: &[Role]| (users.iter().map(User::entry).collect::<Vec<_>>(), roles.iter().map(Role::entry).collect::<Vec<_>>());
     // a role granted to someone who has it already is nothing to write down
     let r = f(&mut cat).and_then(|_| own_ids(&old.0, &mut cat.users)).and_then(|_| if cx.srv.db.up_to_date() && list(&cat.users, &cat.roles) == list(&old.0, &old.1) { Ok(()) } else { cx.srv.db.save(&cat) });
     if r.is_err() {
-        (cat.users, cat.roles) = old;
-    } else {
-        gone(cx.srv, &old.0, &cat.users);
+        (cat.users, cat.roles) = old.clone();
     }
     // looked at after the rollback: a first user that could not be stored must not end the localhost exception
     if !cat.users.is_empty() {
         cx.srv.settled.store(true, Relaxed);
     }
+    if r.is_ok() {
+        // without the catalog: ending a transaction locks its collections
+        let now = cat.users.clone();
+        std::mem::drop(cat);
+        gone(cx.srv, &old.0, &now);
+    }
     r
 }
-/// Whoever is dropped takes their cursors and open transactions along: the next user of that name is somebody else.
+/// Whoever is dropped takes their cursors and open transactions along: the next user of that name is somebody else. The caller must not
+/// have the catalog locked.
 pub fn gone(srv: &Server, old: &[User], now: &[User]) {
     let left: Vec<&User> = old.iter().filter(|u| !now.iter().any(|n| n.id == u.id)).collect();
     if !left.is_empty() {
         srv.cursors.lock().unwrap().retain(|_, c| !c.is_of(|id| left.iter().any(|u| u.id == *id)));
         let keys: Vec<Vec<u8>> = left.iter().map(|u| txn::user(&u.name, &u.db)).collect();
         srv.db.sessions.kill(&srv.db, Some(&|k| keys.iter().any(|u| k[16..] == u[..])));
-        if router::on() {
+        if part() == Part::Router {
             srv.cluster().txns.end_of(srv.cluster(), &keys);
         }
     }

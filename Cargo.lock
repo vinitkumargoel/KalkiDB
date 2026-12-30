@@ -293,6 +293,7 @@ dependencies = [
  "psm",
  "rustls",
  "stringprep",
+ "zeroize",
  "zstd-safe",
 ]
 
@@ -306,6 +307,7 @@ dependencies = [
  "psm",
  "rustls",
  "stringprep",
+ "zeroize",
  "zstd-safe",
 ]
 

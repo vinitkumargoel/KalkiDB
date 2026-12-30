@@ -42,7 +42,8 @@ pub fn learn(srv: &Server) -> Res<()> {
     srv.settled.store(!users.is_empty(), Release);
     let old = srv.db.catalog()?.users.clone();
     srv.db.set_people(users, roles);
-    users::gone(srv, &old, &srv.db.catalog()?.users);
+    let now = srv.db.catalog()?.users.clone();
+    users::gone(srv, &old, &now);
     srv.cluster().rights.store(opt_int(&d, "ver", 0), Release);
     Ok(())
 }
