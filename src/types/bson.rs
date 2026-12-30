@@ -326,6 +326,14 @@ pub fn deeper(doc: &[u8], most: usize) -> bool {
     go(doc, most)
 }
 
+/// The last `n` bytes of p, seven at most, with zeros behind them.
+#[inline(always)]
+fn last(p: &[u8], n: usize) -> u64 {
+    match p.last_chunk() {
+        Some(w) => u64::from_le_bytes(*w) >> 8 >> (56 - 8 * n),
+        None => p[p.len() - n..].iter().rev().fold(0, |w, &b| w << 8 | b as u64),
+    }
+}
 /// The first field with this name. Most of the time of a scan goes by in here, so it looks at eight bytes of a name at once.
 pub fn get<'a>(doc: &'a [u8], key: &[u8]) -> Option<El<'a>> {
     let d = iter(doc).rest;
@@ -353,12 +361,17 @@ pub fn get<'a>(doc: &'a [u8], key: &[u8]) -> Option<El<'a>> {
         }
         i += name + 2 + n;
     }
-    // one of the last few
-    let mut it = Iter { rest: &d[i..] };
-    while let Some(e) = it.step() {
-        if same_bytes(e.key, key) {
-            return Some(e);
+    // One of the last few, whose name can't have eight bytes. Small documents in others are often no longer than this.
+    while i < d.len() {
+        // with the four bytes before the fields, so that there are eight; a name that doesn't end is found to be too long below
+        let w = last(&doc[..4 + d.len()], d.len() - i - 1);
+        let name = zeros(w).trailing_zeros() as usize / 8;
+        let v = d.get(i + name + 2..)?;
+        let n = val_size(d[i], v)?;
+        if w & mask == want && name == key.len() {
+            return Some(El { t: d[i], key: &d[i + 1..i + 1 + name], v: &v[..n] });
         }
+        i += name + 2 + n;
     }
     None
 }
