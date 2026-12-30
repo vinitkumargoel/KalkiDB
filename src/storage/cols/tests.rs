@@ -1,7 +1,6 @@
 use crate::types::bson::*;
 use crate::base::chance::random;
 use crate::language::query::Path;
-use std::sync::atomic::AtomicU64;
 use super::simd;
 use super::column::{Body, Column, NO_ROW, hash32};
 use super::dict::{Dict, FIRST};
@@ -123,7 +122,7 @@ fn a_column_gives_back_what_went_in() {
         |r| V::array(vec![V::f64(r)]),
     ];
     for round in 0..60 {
-        let mut c = Column { path: Path::new("a"), rows: 0, made: false, wished: false, body: Body::Dict(Dict::new()), odd: 0, got: None, used: AtomicU64::new(0) };
+        let mut c = Column::new("a");
         let (n, own, other) = ((random() * 9000.0) as usize + 1, kinds[round % 8], kinds[(random() * 8.0) as usize]);
         let mut rows: Vec<Option<Vec<u8>>> = vec![];
         for i in 0..n + n / 2 {
@@ -142,6 +141,7 @@ fn a_column_gives_back_what_went_in() {
             c.put(row, doc.as_deref());
             if i < n {
                 c.rows += 1;
+                c.slots = c.rows;
                 rows.push(doc);
             } else {
                 rows[row] = doc;

@@ -2,7 +2,7 @@
 use crate::base::{err::*, hash::Hash64, work};
 use crate::language::expr::Ex;
 use crate::pipeline::gather::{BATCH, MANY, NEW, Rows, SPACE, named};
-use crate::storage::cols::{Field, Store};
+use crate::storage::cols::{Field, Table};
 use crate::types::bson::*;
 use std::collections::HashMap;
 
@@ -196,11 +196,15 @@ impl Memo {
     }
 }
 impl<'a> Kinds<'a> {
-    pub(super) fn new(e: &Ex, s: &'a Store, mut old: Memo, bounds: Option<&[V<'static>]>) -> Option<Kinds<'a>> {
+    pub(super) fn new(e: &Ex, s: Table<'a>, old: Memo, bounds: Option<&[V<'static>]>) -> Option<Kinds<'a>> {
+        Kinds::but(e, s, old, bounds, None)
+    }
+    /// The same without one of the fields.
+    pub(super) fn but(e: &Ex, s: Table<'a>, mut old: Memo, bounds: Option<&[V<'static>]>, but: Option<&str>) -> Option<Kinds<'a>> {
         let mut steps = HashMap::new();
         grains(e, &mut steps);
         let (mut parts, mut space) = (vec![], Some(1));
-        for name in named(e) {
+        for name in named(e).into_iter().filter(|n| Some(&n[..]) != but) {
             let field = s.field(&name)?;
             let time = steps.get(&name).filter(|g| **g > 0).and_then(|g| {
                 let (v, lo, hi) = field.dates()?;

@@ -191,6 +191,20 @@ def sums_beside_changing_types(c, t):
     print(f"  {len(n)} changes, columns read {status(c)['columnReads'] - before} times"); assert status(c)["columnReads"] > before
 
 @rule()
+def lists_that_grow(c, t):
+    """The items of a list have places in a column. Lists that grow get new ones, and now and then all are put in order: nobody waits long, and no item is lost."""
+    N = 400000; fill(t, N, lambda i: {"_id": i, "l": [{"p": (i + k) % 500, "q": k + 1} for k in range(i % 4)]})
+    ask = lambda: next(iter(t.aggregate([{"$unwind": "$l"}, {"$group": {"_id": "$l.p", "n": {"$sum": 1}, "q": {"$sum": "$l.q"}}}, {"$group": {"_id": None, "n": {"$sum": "$n"}, "q": {"$sum": "$q"}}}])))
+    right = lambda: (sum(i % 4 for i in range(N)), sum((i % 4) * (i % 4 + 1) // 2 for i in range(N)))
+    for _ in range(3): ask(); settle(c)
+    n, q = right(); assert (ask()["n"], ask()["q"]) == (n, q); reads(c, ask)
+    waits(t, ask, 30); assert (ask()["n"], ask()["q"]) == (n, q)
+    for k in range(1, 9):
+        ids = list(range(k, N, 7)); t.update_many({"_id": {"$in": ids}}, {"$push": {"l": {"$each": [{"p": 1, "q": 5}] * 4}}}); n += 4 * len(ids); q += 20 * len(ids)
+        assert (ask()["n"], ask()["q"]) == (n, q), k; settle(c)
+    ask(); settle(c); waits(t, ask, 30); reads(c, ask); assert (ask()["n"], ask()["q"]) == (n, q)
+
+@rule()
 def values_nobody_asks_for(c, t):
     """A pattern that takes too long on a value counts only where a document with it is asked."""
     fill(t, 20000, lambda i: {"_id": i, "a": i % 50, "s": f"name {i % 3000}"}); t.insert_one({"_id": -1, "a": 77, "s": "a" * 900 + "!"})

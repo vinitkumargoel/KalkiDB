@@ -1,7 +1,7 @@
 //! Numbers that are worked out for each row: arithmetic on columns, and the time between two dates.
 use crate::language::expr::Ex;
 use crate::pipeline::gather::{BATCH, Rows, named};
-use crate::storage::cols::{Field, Moments, Store};
+use crate::storage::cols::{Field, Moments, Table};
 use crate::types::bson::*;
 
 /// Arithmetic that gives a double for every row.
@@ -32,7 +32,7 @@ impl<'a> Calc<'a> {
         (real || all.iter().all(|v| v.t != DOUBLE)).then_some((Calc::Table(f.codes()?, of), real))
     }
     /// With whether it is a double by itself; whole numbers become one only next to a double.
-    pub(super) fn new(e: &Ex, s: &'a Store) -> Option<(Calc<'a>, bool)> {
+    pub(super) fn new(e: &Ex, s: Table<'a>) -> Option<(Calc<'a>, bool)> {
         match e {
             Ex::Const(v) if matches!(v.t, DOUBLE | I32) => Some((Calc::Fixed(v.el().as_f64()), v.t == DOUBLE)),
             Ex::Path(None, _) => Calc::field(s.field(&named(e).pop()?)?),
@@ -111,7 +111,7 @@ pub(super) struct Lapse<'a> {
     unit: i64,
 }
 impl<'a> Lapse<'a> {
-    pub(super) fn new(e: &Ex, s: &'a Store) -> Option<Lapse<'a>> {
+    pub(super) fn new(e: &Ex, s: Table<'a>) -> Option<Lapse<'a>> {
         let Ex::Call(c) = e else { return None };
         let unit = crate::language::date_ops::span(c)?;
         let date = |i: usize| match &c.args[i] {

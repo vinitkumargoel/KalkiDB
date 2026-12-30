@@ -4,6 +4,7 @@ use std::sync::Arc;
 use super::table::Store;
 use super::column::{Body, Column};
 use super::dict::Order;
+use super::lists::{List, in_list};
 use super::num::{EMPTY_F, EMPTY_I, PLAIN};
 
 /// The dates of a field, in milliseconds.
@@ -113,8 +114,39 @@ impl<'a> Field<'a> {
         if let Body::Num(n) = &self.0.body { (n.vals[i], n.tag(i)) } else { (0, 0) }
     }
 }
+/// The documents of a collection, or the items of a list that they have, as $unwind gives them.
+#[derive(Clone, Copy)]
+pub struct Table<'a>(&'a Store, Option<&'a List>);
+impl<'a> Table<'a> {
+    pub fn field(&self, path: &str) -> Option<Field<'a>> {
+        match self.1 {
+            Some(l) => self.0.field(&in_list(&l.path.s, path)?),
+            None => self.0.field(path),
+        }
+    }
+    pub fn rows(&self) -> usize {
+        self.1.map_or(self.0.rows, |l| l.live)
+    }
+    /// The places of all items that so many rows from one on have, if they lie side by side.
+    pub fn span(&self, from: usize, n: usize) -> Option<(usize, usize)> {
+        let at = self.1?.span(from, n)?;
+        Some((at.start, at.len()))
+    }
+    /// The places of a row's items.
+    pub fn items(&self, row: usize) -> std::ops::Range<u32> {
+        let at = self.1.map_or(0..0, |l| l.at(row));
+        at.start as u32..at.end as u32
+    }
+}
 impl Store {
     pub fn field(&self, path: &str) -> Option<Field<'_>> {
         self.ready(path).map(|i| &self.cols[i]).filter(|c| c.tells()).map(Field)
+    }
+    pub fn all(&self) -> Table<'_> {
+        Table(self, None)
+    }
+    /// None: for some documents it can't tell what the list has.
+    pub fn unwound(&self, list: &str) -> Option<Table<'_>> {
+        self.lists.iter().find(|l| l.path.s == list && l.odd == 0 && l.late.is_empty() && l.rows == self.rows).map(|l| Table(self, Some(l)))
     }
 }

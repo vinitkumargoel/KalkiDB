@@ -14,6 +14,9 @@ There is nothing to set up. Columns are made when they pay off, follow every wri
   Sums, averages, counts, minima and maxima read the columns instead of an index that finds more than about a thirtieth of the collection, unless there is a `hint`.
   Where the columns are there already and the index would be read key by key, as one that covers the query is, a 128th is enough
 - `$bucket` in the same places, by a field, with boundaries that are numbers or dates
+- `$group` right after an `$unwind` of a list of documents, such as the items of orders, if it only reads fields of the items. The columns then have a place for each item
+- two `$group` in a row that count different pairs, such as customers by month: `{_id: {month: ..., customer: "$customer"}}` and then `{_id: "$_id.month", n: {$sum: 1}}`, where one field of the pair
+  holds whole numbers that lie close together, in all documents of the same type. The first may have no accumulators, the second only adds up whole numbers that are the same each time, and its key takes parts of the pair as they are
 - a sort with a `limit`, by one field, or by one and then another
 - `distinct`
 
@@ -31,7 +34,7 @@ There is nothing to set up. Columns are made when they pay off, follow every wri
 - Where more than half of the documents have an array there, the column is dropped and not tried again for 15 minutes.
 - A field with more than 60,000 different strings or ids gets one for filters only. A `$group`, sort or `distinct` by it gives up making it as soon as that shows, and
   reads the documents for the next 15 minutes without another try.
-- Names with numbers in them (`items.0.price`) get none, and a value inside an array (`items.price`) is looked up in the documents each time.
+- Names with numbers in them (`items.0.price`) get none, and a value inside an array (`items.price`) is looked up in the documents each time, but for the `$unwind` above. That reads the documents too if any list has something other than documents in it, or 65,535 items or more.
 
 A write only notes which document it changed. The next query looks at those again before it uses the column, so it finds everything that was written before it.
 When more than a quarter of a collection has changed, its columns are dropped, and made again if queries go on asking for them.
@@ -40,6 +43,8 @@ When more than a quarter of a collection has changed, its columns are dropped, a
 
 - A field with up to 60,000 different values takes 2 bytes for each document, a field with more different numbers or dates 8, and one with more different
   strings or ids 4, which only help to find a value. So ten million documents take 20 to 80 MB for each field.
+- A column for a field of the items takes as much for each item, and each list 6 bytes more for every document.
+- Changed documents are looked at again for the fields of lists only when a query asks for these, so that updates and other queries do not wait for it.
 - All columns together take at most an eighth of the machine's or container's memory, and at most a quarter of what the indexes leave. `--columnMemory <megabytes>` sets another limit, and 0 turns columns off.
 - A column that nobody asks for is dropped after 15 minutes, or after 30 seconds when others need the room. One that is in use stays, and the new one has to wait.
 - They are not saved: after a restart they are made anew by the first queries that need them. Data larger than memory has [files that make this quick](#data-larger-than-memory).

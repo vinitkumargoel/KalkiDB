@@ -10,6 +10,7 @@ mod column;
 mod dict;
 mod filter;
 mod group;
+mod lists;
 mod maker;
 mod marks;
 mod memory;
@@ -26,7 +27,8 @@ pub use caller::{Asking, Caller};
 pub use column::hash32;
 pub use dict::Order;
 pub use filter::Told;
-pub use group::{Field, Moments};
+pub use group::{Field, Moments, Table};
+pub use lists::in_list;
 pub use maker::{Maker, SEEDED};
 pub use marks::Marks;
 #[cfg(not(feature = "embed"))]
