@@ -3,7 +3,7 @@
 use crate::pipeline::{docs::under, env::Env, parse::{At, written}, stage::{Sink, Stage, Step}};
 use crate::types::{bson::*, date::{self, Unit}, zone::Zone};
 use crate::base::{err::*, work::Mem};
-use crate::language::{args::{computed, fields, path, sort_spec, texts}, expr, query::{Path, meet}, rewrite::made};
+use crate::language::{args::{computed, fields, path, sort_spec, texts}, expr::{self, resolve_v}, meta, query::{Path, meet}, rewrite::made};
 use std::collections::HashMap;
 
 /// Most documents one stage may add.
@@ -126,9 +126,13 @@ impl Densify {
     fn part(&self, doc: &[u8]) -> (u64, Vec<u8>, usize) {
         let mut id = EMPTY.to_vec();
         for p in &self.by {
-            if let Some(v) = under(doc, &p.segs) {
+            // as an expression reads it: through arrays, all their items' values
+            let v = resolve_v(V::new(DOC, doc), &p.segs);
+            // where it is missing, the documents it would be in are there all the same
+            let (segs, v) = if v.t == MISSING { (&p.segs[..p.segs.len() - 1], V::new(DOC, EMPTY)) } else { (&p.segs[..], v) };
+            if !segs.is_empty() && (v.b.len() > EMPTY.len() || v.t != DOC || under(&id, segs).is_none()) {
                 let mut o = vec![];
-                set_path(&id, &p.segs, Some(&v), &mut o);
+                set_path(&id, segs, Some(&v.el()), &mut o);
                 id = o;
             }
         }
@@ -157,7 +161,7 @@ impl Densify {
                 );
             }
             made(&o)?;
-            if !sink(&o, env)? {
+            if !meta::unknown(|| sink(&o, env))? {
                 return Ok(false);
             }
         }

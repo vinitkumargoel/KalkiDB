@@ -1,7 +1,7 @@
 //! $score, which gives each document a score, and $rankFusion and $scoreFusion, which merge the results of several pipelines
 //! into one order. The scores are not part of the documents: see meta.rs.
 use crate::types::{bson::*, show};
-use crate::pipeline::{agg::Agg, docs::docs, elsewhere::{self, Given}, env::Env, parse::{self, At, In, plain_name}, stage::{self, Need, Sink, Stage, Step}};
+use crate::pipeline::{agg::Agg, elsewhere::Given, env::Env, parse::{self, At, In, plain_name}, stage::{self, Need, Sink, Stage, Step}, stages::told};
 use crate::base::{err::*, work::{self, Mem}};
 use crate::language::{args::{choice, fields}, expr::{self, Ctx, Ex, SortSpec}, meta, ops::{self, Call}, sort_key::sort_key};
 use std::collections::{HashMap, HashSet};
@@ -41,19 +41,18 @@ fn number(v: &V) -> Res<f64> {
     let e = v.el();
     if e.is_num() { Ok(e.as_f64()) } else { err(TYPE, format!("Meta field 'score' requires numeric type, found {}", type_name(e.t))) }
 }
-/// What `$meta` is to know: the score, and how it came about when that is wanted.
-fn known(score: f64, detail: bool, write: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
-    let mut o = vec![];
-    let d = o.begin();
+/// Writes what `$meta` is to know: the score, and how it came about when that is wanted.
+fn tell(o: &mut Vec<u8>, score: f64, detail: bool, write: impl FnOnce(&mut Vec<u8>)) {
     o.f64("score", score);
     if detail {
         let x = o.begin_el(DOC, b"scoreDetails");
         o.f64("value", score);
-        write(&mut o);
+        write(o);
         o.end(x);
     }
-    o.end(d);
-    o
+}
+fn tells(detail: bool) -> u8 {
+    meta::SCORE | if detail { meta::DETAILS } else { 0 }
 }
 /// An expression as the details show it.
 fn text(e: &El) -> String {
@@ -69,7 +68,7 @@ struct Score {
     weight: f64,
     /// The expression's text when details are wanted.
     detail: Option<String>,
-    /// Documents that wait for the lowest and highest score, and their scores.
+    /// Documents that wait for the lowest and highest score, each with what is known of it, and their scores.
     held: Vec<u8>,
     raw: Vec<f64>,
 }
@@ -93,22 +92,28 @@ pub fn score(e: &El) -> Res<Stage> {
     let of = get(e.v, b"score").unwrap_or(El::MISSING);
     let detail = get(e.v, b"scoreDetails").is_some_and(|x| x.truthy()).then(|| text(&of));
     let of = expr::parse(&of)?;
-    meta::set_known(meta::SCORE | if detail.is_some() { meta::DETAILS } else { 0 });
     Ok(Stage::of(Score { of, scale, weight, detail, held: vec![], raw: vec![] }))
 }
 impl Score {
-    fn known(&self, raw: f64, scaled: f64) -> Vec<u8> {
-        known(scaled * self.weight, self.detail.is_some(), |o| {
-            o.str("description", "the score calculated from multiplying a weight in the range [0,1] with either a normalized or nonnormalized value:");
-            o.f64("rawScore", raw);
-            o.str("normalization", self.scale.name());
-            o.f64("weight", self.weight);
-            o.str("expression", self.detail.as_deref().unwrap_or(""));
-            o.raw(ARRAY, b"details", EMPTY);
-        })
+    /// Runs the stages that follow with this score too.
+    fn scored<T>(&self, raw: f64, scaled: f64, f: impl FnOnce() -> T) -> T {
+        let more = |o: &mut Vec<u8>| {
+            tell(o, scaled * self.weight, self.detail.is_some(), |o| {
+                o.str("description", "the score calculated from multiplying a weight in the range [0,1] with either a normalized or nonnormalized value:");
+                o.f64("rawScore", raw);
+                o.str("normalization", self.scale.name());
+                o.f64("weight", self.weight);
+                o.str("expression", self.detail.as_deref().unwrap_or(""));
+                o.raw(ARRAY, b"details", EMPTY);
+            })
+        };
+        meta::also(more, f)
     }
 }
 impl Step for Score {
+    fn tells(&self) -> u8 {
+        tells(self.detail.is_some())
+    }
     fn copy(&self) -> Box<dyn Step> {
         Box::new(self.clone())
     }
@@ -118,20 +123,26 @@ impl Step for Score {
     fn each(&mut self, doc: &[u8], mem: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<bool> {
         let raw = number(&self.of.eval(&Ctx::new(doc))?)?;
         if self.scale != Scale::MinMax {
-            return meta::with(self.known(raw, self.scale.one(raw)), || sink(doc, env));
+            return self.scored(raw, self.scale.one(raw), || sink(doc, env));
         }
-        mem.grow(doc.len() as isize + 8)?;
+        let had = self.held.len();
         self.held.extend_from_slice(doc);
+        meta::keep_apart(&mut self.held);
+        mem.grow((self.held.len() - had + 8) as isize)?;
         self.raw.push(raw);
         Ok(true)
     }
     fn end(&mut self, _: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<()> {
         let mut scaled = self.raw.clone();
         spread(&mut scaled.iter_mut().collect::<Vec<_>>());
-        for ((doc, raw), x) in docs(&self.held).zip(&self.raw).zip(scaled) {
-            if !meta::with(self.known(*raw, x), || sink(doc, env))? {
+        let mut held = &self.held[..];
+        for (raw, x) in self.raw.iter().zip(scaled) {
+            let n = rd32(held) as usize;
+            let (one, rest) = held.split_at(n + rd32(&held[n..]) as usize);
+            if !meta::give(one, |doc| self.scored(*raw, x, || sink(doc, env)))? {
                 break;
             }
+            held = rest;
         }
         Ok(())
     }
@@ -160,6 +171,8 @@ struct Fusion {
     /// The text of an expression of the client's own.
     custom: Option<String>,
     detail: bool,
+    /// What its documents are to have: none, but it may be asked for without an error.
+    tells: u8,
     /// The documents that came in, when this is part of a $facet: the first pipeline runs on them.
     fed: Option<Vec<u8>>,
 }
@@ -168,6 +181,9 @@ struct Got {
     raw: f64,
     rank: i32,
     value: f64,
+    /// All documents of the pipeline have the same score, which is then no range to scale.
+    even: bool,
+    /// Of a score: how it came about. Of a rank: the score there was besides.
     details: Option<V<'static>>,
 }
 struct Found {
@@ -196,7 +212,8 @@ pub fn parse(name: &str, e: &El, at: &At) -> Res<Stage> {
     } else if has_comb {
         fields(&comb_at, &comb, &[("weights", "o"), ("method", "s"), ("expression", "t")])?;
     }
-    let mut inputs = inputs(name, &sub(&input, "pipelines"), at)?;
+    let detail = get(e.v, b"scoreDetails").is_some_and(|x| x.truthy());
+    let (mut inputs, known) = inputs(name, &sub(&input, "pipelines"), detail, at)?;
     let custom = if rank { None } else { custom(&comb_at, &comb)? };
     weights(name, &sub(&comb, "weights"), &mut inputs)?;
     let combine = match &custom {
@@ -206,34 +223,51 @@ pub fn parse(name: &str, e: &El, at: &At) -> Res<Stage> {
             Ex::Call(Box::new(Call::new(ops::find("$avg").expect("an operator"), all)))
         }
     };
-    let detail = get(e.v, b"scoreDetails").is_some_and(|x| x.truthy());
-    meta::set_known(meta::SCORE | if detail { meta::DETAILS } else { 0 });
     let custom = custom.map(|e| text(&e.el()));
-    Ok(Stage::of(Fusion { rank, coll: at.coll.unwrap_or("").into(), inputs, scale, combine, custom, detail, fed: Some(vec![]) }))
+    Ok(Stage::of(Fusion { rank, coll: at.coll.unwrap_or("").into(), inputs, scale, combine, custom, detail, tells: tells(detail) | known, fed: Some(vec![]) }))
 }
-fn inputs(name: &str, d: &[u8], at: &At) -> Res<Vec<Input>> {
-    let mut all = vec![];
+/// The pipelines, and what `$meta` may be asked behind them besides scores.
+fn inputs(name: &str, d: &[u8], detail: bool, at: &At) -> Res<(Vec<Input>, u8)> {
+    let (mut all, mut known) = (vec![], 0);
+    let (rank, mut texts, mut late) = (name == "$rankFusion", vec![], false);
     for p in iter(d) {
         let own = key_text(&p)?;
         plain_name(name, own)?;
         parse::short(&p, 7749501)?;
-        let mut pipe = pipeline(&p, at).map_err(|e| if e.code == TYPE { e.inside("Error parsing $rankFusion/$scoreFusion.input.pipelines") } else { e })?;
+        let ((mut pipe, ends), asked) = meta::asking(|| pipeline(&p, at)).map_err(|e| if e.code == TYPE { e.inside("Error parsing $rankFusion/$scoreFusion.input.pipelines") } else { e })?;
         let sort = pipe.iter().rev().find_map(|s| if let Stage::Sort(s) = s { Some(s.clone()) } else { None });
+        // the score of a text search is that of its pipeline if no stage gives another, and stands in the details of a rank
+        let text = pipe.first().map_or(0, Stage::tells) & meta::TEXT;
+        let own_score = stages(&p).any(|s| s.key == b"$score");
+        let asks = asked | if rank && detail || !rank && !own_score { text } else { 0 };
+        // MongoDB adds the others to the first one, and has what that one knows count
+        if all.is_empty() {
+            known = ends & (meta::TEXT | meta::GEO);
+        }
+        let behind = pipe.iter().skip(1).any(|s| s.tells() & meta::TEXT != 0 && matches!(s, Stage::Match(_)));
+        texts.push(text != 0 || behind);
+        late |= behind;
         crate::pipeline::optimize::optimize(&mut pipe);
-        all.push(Input { name: own.into(), weight: 1.0, pipe, sort, far: stage::far(Some(p)) });
+        told::place(&mut pipe, asks);
+        let mut far = stage::far(Some(p));
+        far.iter_mut().for_each(|f| f.asks = asks | if rank { 0 } else { meta::SCORE | meta::DETAILS });
+        all.push(Input { name: own.into(), weight: 1.0, pipe, sort, far });
     }
     if all.is_empty() {
         return bad("A hybrid scoring stage should be run with at least one pipeline.");
     }
-    for p in iter(d) {
-        check(name, &stages(&p).collect::<Vec<_>>())?;
+    for (p, text) in iter(d).zip(texts) {
+        check(name, &stages(&p).collect::<Vec<_>>(), text)?;
     }
-    Ok(all)
+    if late {
+        return err(17313, parse::LATE_TEXT);
+    }
+    Ok((all, known))
 }
 fn stages<'a>(p: &El<'a>) -> impl Iterator<Item = El<'a>> {
     iter(p.v).filter(|s| s.t == DOC).filter_map(|s| iter(s.v).next())
 }
-fn pipeline(p: &El, at: &At) -> Res<Vec<Stage>> {
+fn pipeline(p: &El, at: &At) -> Res<(Vec<Stage>, u8)> {
     if p.t != ARRAY {
         return err(TYPE, "A pipeline must be an array of objects");
     }
@@ -244,13 +278,15 @@ fn pipeline(p: &El, at: &At) -> Res<Vec<Stage>> {
             _ => {}
         }
     }
-    meta::knowing(0, || parse::parse_in(p, at, In::Fusion))
+    let (v, known) = meta::ending(0, || parse::parse_in(p, at, In::Fusion));
+    Ok((v?, known))
 }
 fn key_text<'a>(e: &El<'a>) -> Res<&'a str> {
     crate::types::bson::key_str(e.key)
 }
 /// A pipeline may only choose documents, and must put them in an order or give them scores.
-fn check(name: &str, stages: &[El]) -> Res<()> {
+/// `text`: it has a text search.
+fn check(name: &str, stages: &[El], text: bool) -> Res<()> {
     let rank = name == "$rankFusion";
     let (code, begin) = if rank { (12108700, "$search, $vectorSearch, $geoNear, or have a $sort in the pipeline") } else { (12108710, "$search, $vectorSearch, or have a custom $score in the pipeline") };
     let begin = format!("All input pipelines to the {name} stage must begin with one of {begin}.");
@@ -262,8 +298,8 @@ fn check(name: &str, stages: &[El]) -> Res<()> {
         return err(code + 1, format!("{name} input pipeline has a nested hybrid search stage ($rankFusion/$scoreFusion). {begin}"));
     }
     let has = |n: &str| stages.iter().any(|s| s.key == n.as_bytes());
-    let near = rank && stages[0].key == b"$geoNear";
-    if !has(wants) && !near {
+    let near = stages[0].key == b"$geoNear";
+    if !has(wants) && !(if rank { near } else { text }) {
         return err(code + 2, format!("Pipeline did not begin with a {made} stage and did not contain an explicit {wants} stage. {begin}"));
     }
     if rank && has("$score") {
@@ -382,8 +418,7 @@ impl Fusion {
         let mut a = match self.fed.take() {
             Some(d) => Agg::over(d, p.pipe.clone()),
             None if p.far.is_some() => {
-                let far = p.far.as_ref().unwrap();
-                elsewhere::open(env, &self.coll, far.pipe.clone(), &far.vars, if self.rank { 0 } else { meta::SCORE | meta::DETAILS | meta::TEXT })?
+                p.far.as_ref().unwrap().open(env, &self.coll)?
             }
             None if env.db.any(&format!("{}.{}", env.dbname, self.coll))?.is_some_and(|c| c.series) => return err(10557301, "$rankFusion and $scoreFusion are unsupported on timeseries collections"),
             None => Agg::open(env, Some(&self.coll), p.pipe.clone(), None, &mut |_, _| Ok(vec![]))?,
@@ -391,7 +426,7 @@ impl Fusion {
         let (mut count, mut rank, mut last) = (0, 0, vec![]);
         a.run(env, &mut |doc, _| {
             count += 1;
-            let mut got = Got { raw: 0.0, rank: 0, value: 0.0, details: None };
+            let mut got = Got { raw: 0.0, rank: 0, value: 0.0, even: false, details: None };
             if self.rank {
                 let mut k = vec![];
                 match &p.sort {
@@ -403,17 +438,21 @@ impl Fusion {
                 }
                 got.rank = rank;
                 got.value = 1.0 / (rank as f64 + 60.0) * p.weight;
+                got.details = if self.detail { Some(meta::value("textScore")?).filter(|v| v.t != MISSING) } else { None };
             } else {
                 got.raw = number(&meta::value("score")?)?;
                 got.value = self.scale.one(got.raw) * p.weight;
-                got.details = if self.detail { meta::value("scoreDetails").ok().filter(|v| v.t != MISSING) } else { None };
-                mem.grow(got.details.as_ref().map_or(0, |d| d.b.len()) as isize)?;
+                got.details = if self.detail { Some(meta::value("scoreDetails")?).filter(|v| v.t != MISSING) } else { None };
             }
+            mem.grow(got.details.as_ref().map_or(0, |d| d.b.len()) as isize)?;
             all.slot(doc, n, mem)?.got[i] = Some(got);
             Ok(true)
         })?;
         if self.scale == Scale::MinMax {
-            spread(&mut all.list.iter_mut().filter_map(|f| f.got[i].as_mut()).map(|g| &mut g.value).collect::<Vec<_>>());
+            let mut got: Vec<_> = all.list.iter_mut().filter_map(|f| f.got[i].as_mut()).collect();
+            let even = got.windows(2).all(|g| g[0].value == g[1].value);
+            got.iter_mut().for_each(|g| g.even = even);
+            spread(&mut got.into_iter().map(|g| &mut g.value).collect::<Vec<_>>());
         }
         Ok(())
     }
@@ -422,16 +461,17 @@ impl Fusion {
         work::spend(self.inputs.len())?;
         if self.rank {
             let score = f.got.iter().flatten().map(|g| g.value).sum();
-            return Ok((score, known(score, self.detail, |o| self.ranks(f, o))));
+            return Ok((score, doc(|o| tell(o, score, self.detail, |o| self.ranks(f, o)))));
         }
         // a pipeline without the document counts as 0, and so does a score below that when another pipeline has the document
         let least = |i: usize, x: fn(&Got) -> f64| match f.got[i].as_ref().map(x) {
             Some(x) if x > 0.0 || f.got.iter().flatten().count() == 1 || x == 0.0 && !f.got[..i].iter().any(Option::is_some) => V::f64(x),
             _ => V::i32(0),
         };
-        let values: Vec<_> = self.inputs.iter().enumerate().map(|(i, p)| (&p.name[..], least(i, |g| g.value))).collect();
+        let value = |i: usize| if f.got[i].as_ref().is_some_and(|g| g.even) { V::i32(0) } else { least(i, |g| g.value) };
+        let values: Vec<_> = self.inputs.iter().enumerate().map(|(i, p)| (&p.name[..], value(i))).collect();
         let score = number(&self.combine.run_with(&f.doc, &values)?)?;
-        let meta = known(score, self.detail, |o| {
+        let meta = doc(|o| tell(o, score, self.detail, |o| {
             o.str("description", "the value calculated by combining the scores (either normalized or raw) across input pipelines from which this document is output from:");
             o.str("normalization", self.scale.name());
             let c = o.begin_el(DOC, b"combination");
@@ -450,7 +490,7 @@ impl Fusion {
                     o.raw(d.0, b"details", d.1);
                 }
             });
-        });
+        }));
         Ok((score, meta))
     }
     fn ranks(&self, f: &Found, o: &mut Vec<u8>) {
@@ -459,6 +499,7 @@ impl Fusion {
             Some(g) => {
                 o.i32("rank", g.rank);
                 o.f64("weight", self.inputs[i].weight);
+                g.details.iter().for_each(|v| o.raw(v.t, b"value", &v.b));
                 o.raw(ARRAY, b"details", EMPTY);
             }
             None => o.str("rank", "NA"),
@@ -477,6 +518,9 @@ impl Fusion {
     }
 }
 impl Step for Fusion {
+    fn tells(&self) -> u8 {
+        self.tells
+    }
     fn copy(&self) -> Box<dyn Step> {
         Box::new(self.clone())
     }

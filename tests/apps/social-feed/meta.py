@@ -1,6 +1,6 @@
 """Random pipelines over the scores of text searches and distances. python3 meta.py <seed>   (pip install pymongo; ports 27301 MongoDB, 27302 KalkiDB)
 
-Not shown, as seen before: other error codes, what only KalkiDB accepts, and reading the text score after $score (repro.mjs, 5)."""
+Not shown, as seen before: other error codes, and what only KalkiDB accepts."""
 import pymongo,random,sys,time,json,collections
 A=pymongo.MongoClient('127.0.0.1',27301,directConnection=True).mt;B=pymongo.MongoClient('127.0.0.1',27302,directConnection=True).mt
 seed=int(sys.argv[1]);R=random.Random(seed);db='m%d'%seed
@@ -27,7 +27,7 @@ while time.time()<end:
   if a!=b:
     k=('only mongo ok' if a[0]=='ok' else 'only kalki ok' if b[0]=='ok' else 'code' if a[1]!=b[1] else 'text') if 'err' in(a[0],b[0]) else 'values'
     if k=='values' and sorted(map(str,a[1]))==sorted(map(str,b[1])): k='order'
-    if k in('text','order','only kalki ok','code') or (k=='only mongo ok' and '$score' in str(p)): continue
+    if k in('text','order','only kalki ok','code'): continue
     K[k,(b[2] if k=='only mongo ok' else a[2] if a[0]=='err' else '')[-90:]].append((len(str(p)),c,p,a,b))
 print(seed,n,'ok',ok)
 for k,l in K.items():

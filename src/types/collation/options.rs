@@ -81,9 +81,7 @@ pub(super) fn find_locale(name: &str) -> Found {
     let record = |t: &str| typed(line, t).or_else(|| typed(root, t));
     let mut found = parts.join("_");
     let ty = [&ty[..], if ty.starts_with("search") { "search" } else { "" }, default].into_iter().find(|t| !t.is_empty() && record(t).is_some()).unwrap();
-    if found == "zh" && ty == "stroke" {
-        found = "zh_Hant".into(); // whose own order it is
-    } else if ty != default {
+    if ty != default {
         found = format!("{found}@collation={ty}");
     }
     match record(ty).unwrap() {

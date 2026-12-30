@@ -2,7 +2,7 @@
 
 One application (`app.mjs`), the same data and the same steps on MongoDB 9.0.9 and on KalkiDB, on 30 December 2026: a follower graph, friend
 suggestions, home feeds and ranked feeds, fan-out to timelines, trending topics, comment threads, search in several languages, likes, follows in
-transactions, notifications and live updates. The bugs were confirmed on commit `eb23790a`.
+transactions, notifications and live updates. The bugs were found on commit `eb23790a` and are fixed since: `node repro.mjs` now shows no difference.
 
 **Result:** 7 bugs in KalkiDB. Six have one theme: the relevance score of a text search (or the distance of `$geoNear`) gets lost, or lands on the
 wrong document, between two stages of a pipeline. Everything else gave the same answers.
@@ -21,7 +21,8 @@ wrong document, between two stages of a pipeline. Everything else gave the same 
 | 6 | `$unionWith` of a text search and a `$geoNear`, then `$group` or `$bucket` by the score of one of them: code 40218, where MongoDB takes it as missing | Error |
 | 7 | The collation `zh@collation=stroke` is refused (code 2). `src/types/collation/options.rs` takes `zh_Hant` as its only name | Error |
 
-For 1 and 2, start at `Fusion::read` in `src/pipeline/stages/fusion.rs`, which runs the inputs. An input that also has a second `$match` was ranked rightly.
+1 to 6 had one cause: each stage kept, dropped or passed on what is known of a document in its own way. `src/pipeline/known.rs` now has the
+rule for every stage, and `tests/answers/cases/meta.py` checks each stage behind each source of a score.
 
 ## What was run
 

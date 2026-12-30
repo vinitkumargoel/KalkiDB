@@ -280,7 +280,7 @@ pub(in crate::pipeline) fn lookup(e: &El, at: &At) -> Res<Stage> {
     let lets = expr::ignored(|| variables(get(d, b"let")))?;
     // it is worked out for each document, so an error in a constant part shows only then
     let inner = |p| expr::giving(lets.iter().map(|l| &l.0[..]), || expr::ignored(|| nested(NAME, &p, from, at, In::Lookup)));
-    let (mut pipe, asked) = given.map_or(Ok((vec![], 0)), |p| meta::asking(|| inner(p)))?;
+    let ((mut pipe, _), asked) = given.map_or(Ok(((vec![], 0), 0)), |p| meta::asking(|| inner(p)))?;
     if local.is_some() && pipe.first().is_some_and(|s| s.step::<GeoNear>().is_some()) {
         return err(40603, geonear::LATE); // the match on foreignField goes before it
     }

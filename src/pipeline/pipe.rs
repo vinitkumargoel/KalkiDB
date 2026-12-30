@@ -113,7 +113,15 @@ impl Pipe {
         Ok(!self.closed)
     }
     pub(super) fn finish(&mut self, env: &mut Option<Env>) -> Res<()> {
-        for i in 0..self.ops.len() {
+        // what stands before a $limit that has all it wants need not go on, and may fail
+        let full = self.ops.iter().rposition(|o| matches!((&o.s, &o.w), (Stage::Limit(_), Work::Left(0)))).map_or(0, |i| i + 1);
+        for o in &mut self.ops[..full] {
+            if !matches!(o.w, Work::Join(_)) {
+                o.w = Work::None;
+            }
+            o.mem.set(0)?;
+        }
+        for i in full..self.ops.len() {
             let (a, rest) = self.ops.split_at_mut(i + 1);
             // what a $lookup keeps may be of use when the pipeline runs again
             if !matches!(a[i].w, Work::Join(_)) {

@@ -182,6 +182,10 @@ impl Agg {
     }
     /// Reads input until at least `want` more documents are ready or all is read.
     fn fill(&mut self, env: &mut Env, want: usize) -> Res<()> {
+        // another pipeline's document may be on its way around this one, and what is known of it is not for here
+        meta::unknown(|| self.filled(env, want))
+    }
+    fn filled(&mut self, env: &mut Env, want: usize) -> Res<()> {
         if env.run.on_disk && env.reader().is_none() {
             self.pipe.may_spill();
         }
