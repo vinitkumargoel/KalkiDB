@@ -109,6 +109,10 @@ function standIn() {
       if (what === "delete") tells.splice(tells.indexOf(t), 1);
       return answer({ secret: "r".repeat(40) });
     }
+    if (url === "/api/look" && decode(o.body).filesStatus) {
+      const r = await real(url, o);
+      return decode(new Uint8Array(await r.clone().arrayBuffer())).code === 59 ? answer({ buckets: [{ name: "photos", files: 3n, bytes: 1500000n }] }) : r;
+    }
     if (url !== "/api/bucket") return real(url, o);
     const q = decode(o.body), r = await real(url, o), said = decode(new Uint8Array(await r.clone().arrayBuffer()));
     if (q.do === "set" && said.errmsg === "This server doesn't know this setting.") {
@@ -118,10 +122,11 @@ function standIn() {
     }
     if (q.do !== "settings" || !said.settings) return r;
     for (const k of names) said.settings[k] ??= { ...k in kept && { is: kept[k] }, stamp: stamp(k) };
-    return answer({ files: 3n, bytes: 1500000n, ...said });
+    return answer(said);
   };
 }
-const setting = (p, k) => p.evaluate(k => { const v = bsIs(k); return v === undefined ? null : show(v) }, k);
+/** A setting as the page has it, whatever the order of its fields and the kind of its numbers. */
+const setting = (p, k) => p.evaluate(k => { const even = v => typeof v === "bigint" ? Number(v) : Array.isArray(v) ? v.map(even) : v && typeof v === "object" && !(v instanceof Date) ? Object.fromEntries(Object.entries(v).sort().map(([k, x]) => [k, even(x)])) : v; return even(bsIs(k)) ?? null }, k);
 const settingsTab = async p => { await p.screen("files"); await p.click("[role=tab]:text('Bucket settings')"); await p.waitForSelector("h2:text('Uploads that have not ended')") };
 
 const ended = p => { same(p.wrong, []); return p.context().close() };
@@ -884,7 +889,7 @@ const tests = {
     await p.click("dialog button.main");
     await p.waitForSelector("td:text('GET, HEAD, PUT, POST, DELETE')");
     same(await asks("https://shop.example", "DELETE"), 200);
-    same(await setting(p, "cors"), '[{ origins: ["https://shop.example", "http://localhost:3000"], methods: ["GET", "HEAD", "PUT", "POST", "DELETE"], headers: ["content-type"], shown: ["ETag"], age: 3600 }]');
+    same(await setting(p, "cors"), [{ age: 3600, headers: ["content-type"], methods: ["GET", "HEAD", "PUT", "POST", "DELETE"], origins: ["https://shop.example", "http://localhost:3000"], shown: ["ETag"] }]);
     // what another program has set meanwhile is not lost
     await p.click("[data-act=bsnocors]");
     same((await s3(free, key, "PUT", "/photos", "cors=", "<CORSConfiguration/>")).status, 403);
@@ -949,7 +954,7 @@ const tests = {
     await settingsTab(p);
     const yes = async (toast, danger) => { await p.click(`dialog button.${danger ? "danger" : "main"}`); await p.toast(toast) }, wrong = async t => { await p.click("dialog form .end button:last-child"); await p.waitForSelector(`dialog .err:has-text("${t}")`) };
     await p.click("[data-act=bsversions]"); await yes("Versions are kept");
-    same(await setting(p, "versions"), '"on"');
+    same(await setting(p, "versions"), "on");
     // a rule says what it will do while it is written
     await p.click("[data-act=bsrule]");
     await p.fill("dialog [name=id]", "Old <b>logs</b>");
@@ -958,10 +963,11 @@ const tests = {
     await p.fill("dialog [name=days]", "30");
     await p.fill("dialog [name=oldDays]", "7");
     await p.fill("dialog [name=oldKept]", "2");
+    await p.fill("dialog [name=over]", "0.5");
     await p.click("dialog [data-act=bstagrow]");
     await p.fill("dialog [name=tag]", "kind");
     await p.fill("dialog [name=value]", "debug");
-    await p.waitForFunction(() => document.querySelector("#bssays").textContent === "Deletes files whose names begin with logs/<img src=x> that have the tag kind=debug, each 30 days after it was stored. Each stays as an older version. Deletes older versions of these files 7 days after they were replaced, but keeps the newest 2 of each file.");
+    await p.waitForFunction(() => document.querySelector("#bssays").textContent === "Deletes files whose names begin with logs/<img src=x> that have the tag kind=debug that are larger than 500 KB, each 30 days after it was stored. Each stays as an older version. Deletes older versions of these files 7 days after they were replaced, but keeps the newest 2 of each file.");
     await p.shot("settings-rule");
     await p.fill("dialog [name=date]", "2030-01-02");
     await wrong("not both");
@@ -969,7 +975,7 @@ const tests = {
     await p.click("dialog [data-act=dropplace]");
     await p.waitForFunction(() => !document.querySelector("#bssays").textContent.includes("kind=debug"));
     await yes("Rule saved");
-    same(await setting(p, "rules"), '[{ on: true, id: "Old <b>logs</b>", prefix: "logs/<img src=x>", days: 30, oldDays: 7, oldKept: 2 }]');
+    same(await setting(p, "rules"), [{ days: 30, id: "Old <b>logs</b>", oldDays: 7, oldKept: 2, on: true, over: 500000, prefix: "logs/<img src=x>" }]);
     same(await p.locator("main img[src=x]").count(), 0);
     await p.click("[data-act=bsruleon]"); await p.toast("The rule is off");
     await p.click("[data-act=bsruleon]"); await p.waitForSelector("dialog:has-text('each 30 days after')"); await yes("The rule is on");
@@ -982,14 +988,14 @@ const tests = {
     await p.fill("dialog [name=sure]", "photos");
     await p.shot("settings-public");
     await yes("Saved");
-    same([await setting(p, "public"), (await p.locator("main .settings .copy code").allTextContents())], ['{ read: ["images/", "über uns/"], list: false }', [`http://localhost:${free}/photos/images/`, `http://localhost:${free}/photos/%C3%BCber%20uns/`]]);
+    same([await setting(p, "public"), (await p.locator("main .settings .copy code").allTextContents())], [{ list: false, read: ["images/", "über uns/"] }, [`http://localhost:${free}/photos/images/`, `http://localhost:${free}/photos/%C3%BCber%20uns/`]]);
     await p.click("[data-act=bspublic]"); await p.fill("dialog [name=read]", ""); await p.fill("dialog [name=sure]", "photos"); await yes("Saved");
     await p.waitForSelector("text=Anyone can read every file in this bucket");
     await p.click("[data-act=bsmost]"); await p.fill("dialog [name=bytes]", "1.5"); await p.fill("dialog [name=files]", "x"); await wrong("whole number"); await p.fill("dialog [name=files]", "1000"); await yes("Limit saved");
-    same(await setting(p, "most"), '{ bytes: Long("1500000000"), files: Long("1000") }');
+    same(await setting(p, "most"), { bytes: 1500000000, files: 1000 });
     await p.click("[data-act=bsmost]"); same([await p.inputValue("dialog [name=bytes]"), await p.inputValue("dialog [name=unit]")], ["1.5", "GB"]); await p.click("dialog >> text=Cancel");
     await p.click("[data-act=bstags]"); await p.fill("dialog [name=value]", "web"); await wrong("needs a name"); await p.fill("dialog [name=tag]", "team"); await yes("Tags saved");
-    same(await setting(p, "tags"), '[["team", "web"]]');
+    same(await setting(p, "tags"), [["team", "web"]]);
     // an address that is told: its secret is shown once
     await p.click("[data-act=bsnewtell]");
     await p.fill("dialog [name=url]", "https://shop.example/changed");
@@ -1019,7 +1025,7 @@ const tests = {
     await p.click("[data-act=bsversions]"); await yes("Paused");
     await p.click("[data-act=bsmost]"); await p.fill("dialog [name=bytes]", ""); await p.fill("dialog [name=files]", ""); await yes("Limit saved");
     await p.click("[data-act=bstags]"); await p.click("dialog [data-act=dropplace]"); await yes("Tags saved");
-    same([await p.evaluate(() => { const b = bsIs("public"); return b?.read.length || b?.list || null }), await setting(p, "rules"), await setting(p, "versions"), await setting(p, "most"), await setting(p, "tags")], [null, null, '"paused"', null, null]);
+    same([await p.evaluate(() => { const b = bsIs("public"); return b?.read.length || b?.list || null }), await setting(p, "rules"), await setting(p, "versions"), await setting(p, "most"), await setting(p, "tags")], [null, null, "paused", null, null]);
     await ended(p);
   },
   async "settings of a bucket in both themes and at every width"() {

@@ -78,11 +78,6 @@ fn settings(files: &mut Files, bucket: &str, writes: bool, o: &mut Vec<u8>) -> R
     });
     o.doc("settings", &all);
     o.bool("writes", writes);
-    if SETTINGS.iter().any(|s| s.0 == "most") {
-        let n = files.numbers(bucket)?;
-        o.i64("files", n.files as i64);
-        o.i64("bytes", n.bytes as i64);
-    }
     Ok(())
 }
 /// `body.to`: the setting as it is kept, or nothing. `body.stamp`: that of the one that the person has seen.
