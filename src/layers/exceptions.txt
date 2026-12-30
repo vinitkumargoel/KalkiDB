@@ -35,7 +35,6 @@ storage::txn -> sharding::shard
 
 ## commands
 commands::analyze -> replication::repl
-commands::analyze -> sharding::afar
 commands::analyze -> sharding::cluster
 commands::analyze -> sharding::mesh
 commands::analyze -> sharding::router
@@ -50,8 +49,6 @@ commands::cmd -> sharding::afar
 commands::cmd -> sharding::mesh
 commands::cmd -> sharding::router
 commands::cmd -> sharding::shard
-commands::mapreduce -> sharding::afar
-commands::mapreduce -> sharding::router
 commands::session -> sharding::router
 
 ## network

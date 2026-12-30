@@ -3,12 +3,13 @@
 use crate::base::cluster_part::{Part, be};
 use crate::base::err::*;
 use crate::commands::cmd::Server;
+use crate::commands::status::Stats;
 use crate::sharding::route::Route;
 use crate::storage::store::Db;
 use crate::types::bson::*;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicI64;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 
 mod answer;
 mod choice;
@@ -22,14 +23,9 @@ pub use clock::{Clock, listen};
 pub use common::{Common, GivenUp};
 pub use set::{OWN, PATIENCE, Sent, Set, put_left};
 
-static SRV: OnceLock<Arc<Server>> = OnceLock::new();
-/// This server, for those who are not given it. Only a server of a sharded cluster is known here.
-pub fn srv() -> Option<&'static Server> {
-    SRV.get().map(|s| &**s)
-}
+/// Tells what a server knows of its cluster which server that is.
 pub fn meet(s: &Arc<Server>) {
     let _ = s.cluster().common.server.set(Arc::downgrade(s));
-    let _ = SRV.set(s.clone());
 }
 impl Server {
     /// What it knows about its cluster. Only for what runs nowhere else.
@@ -52,6 +48,8 @@ pub struct Mesh {
     /// What the config servers are changing.
     pub holds: crate::sharding::cluster::Holds,
     pub balancer: crate::sharding::balance::Balancer,
+    /// The counters of commands that others lead to: only what a client sends counts.
+    pub uncounted: Stats,
     /// Which version of the users and roles this router has. 0: none yet.
     pub rights: AtomicI64,
 }
@@ -61,7 +59,7 @@ impl Mesh {
         be(part);
         let common = Common::new(if part == Part::Router { Clock::Own(Default::default()) } else { Clock::Log(db.clone()) });
         let config = config.map(|at| Set::new("config", at, &common).map(Arc::new)).transpose()?;
-        Ok(Mesh { part, common, config: RwLock::new(config), sets: RwLock::default(), routes: RwLock::default(), shard: Default::default(), txns: Default::default(), holds: Default::default(), balancer: Default::default(), rights: Default::default() })
+        Ok(Mesh { part, common, config: RwLock::new(config), sets: RwLock::default(), routes: RwLock::default(), shard: Default::default(), txns: Default::default(), holds: Default::default(), balancer: Default::default(), rights: Default::default(), uncounted: Default::default() })
     }
     pub fn clock(&self) -> &Clock {
         &self.common.clock
@@ -83,6 +81,10 @@ impl Mesh {
     pub fn put_common(&self, o: &mut Vec<u8>, db: &str) {
         self.clock().put(o);
         o.str("$db", db);
+    }
+    /// The server itself, for what it owns in turn.
+    pub fn this(&self) -> Weak<Server> {
+        self.common.server.get().cloned().unwrap_or_default()
     }
     /// The server itself, for a thread that may outlive the command that starts it.
     pub fn server(&self) -> Option<Arc<Server>> {
