@@ -10,7 +10,7 @@ use crate::doors::web_server::{Answer, Method};
 pub const OWNER: &str = "<Owner><ID>6b616c6b69646200000000000000000000000000000000000000000000000000</ID><DisplayName>kalkidb</DisplayName></Owner>";
 
 /// As S3 wants names: 3 to 63 small letters, digits, dots and dashes.
-fn is_name(b: &str) -> bool {
+pub fn is_name(b: &str) -> bool {
     let ends = |c: Option<u8>| c.is_some_and(|c| c.is_ascii_alphanumeric());
     let fits = (3..=63).contains(&b.len()) && b.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'.' || c == b'-');
     fits && ends(b.bytes().next()) && ends(b.bytes().last()) && !b.contains("..") && b.parse::<std::net::Ipv4Addr>().is_err()

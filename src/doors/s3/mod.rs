@@ -7,12 +7,18 @@ mod cors;
 mod dates;
 mod incoming;
 mod keys;
+mod links;
 mod list;
 mod no;
 mod objects;
 mod sign;
 mod uploads;
 mod xml;
+
+pub use buckets::is_name;
+pub use keys::S3Key;
+pub use links::link;
+pub use sign::escape;
 
 use crate::base::report;
 use crate::commands::cmd::Server;
@@ -58,7 +64,7 @@ pub struct Call<'a> {
 pub struct Query(Vec<(String, String)>);
 impl Query {
     /// None: it has something that is no text.
-    fn read(s: &str) -> Option<Query> {
+    pub fn read(s: &str) -> Option<Query> {
         let text = |s: &str| String::from_utf8(unescape(s)).ok();
         let pair = |p: &str| {
             let (k, v) = p.split_once('=').unwrap_or((p, ""));
