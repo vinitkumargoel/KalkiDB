@@ -132,8 +132,8 @@ def python(s):
     time.sleep(2.5)
     assert status(short) == 403, "a link never ends"
     refused(lambda: s3.delete_bucket(Bucket="boto"), "BucketNotEmpty")
-    all = [{"Key": k} for k in keys_of(s3, "boto")]
-    assert not s3.delete_objects(Bucket="boto", Delete={"Objects": all}).get("Errors")
+    there = [{"Key": k} for k in keys_of(s3, "boto")]
+    assert not s3.delete_objects(Bucket="boto", Delete={"Objects": there}).get("Errors")
     assert code_of(lambda: s3.delete_bucket(Bucket="boto")) is None
     step("boto3: links, what they don't open, deleting many")
 
