@@ -192,6 +192,11 @@ impl Repl {
     pub fn primary(&self) -> bool {
         self.lock().role == Role::Primary
     }
+    /// May the first user be made here? A set that has begun has its users from the primary.
+    pub fn starts_out(&self) -> bool {
+        let st = self.lock();
+        st.kept.config.is_none() || st.role == Role::Primary
+    }
     pub fn term(&self) -> i64 {
         self.lock().kept.term
     }

@@ -6,6 +6,7 @@ mod pool;
 mod replies;
 mod round;
 mod spare;
+mod strangers;
 
 use crate::base::baton::Baton;
 use crate::base::sys::{self, Events};
@@ -18,6 +19,7 @@ use conn::{Conn, Line, would_block};
 pub use jobs::Job;
 use pool::{Back, Pool, Task};
 use std::collections::VecDeque;
+use strangers::Strangers;
 use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
@@ -166,6 +168,7 @@ struct Loop {
     /// This thread leaves flushing to the other one until then, because the disk was slow.
     slow: Option<Instant>,
     lookout: Arc<Lookout>,
+    strangers: Arc<Strangers>,
     /// Of a spare loop.
     guard: Option<Guard>,
     /// The spare loops are awake.
@@ -174,7 +177,7 @@ struct Loop {
     sending: bool,
 }
 /// Takes one new connection. False: there is none, or it failed.
-fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) -> bool {
+fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server, strangers: &Arc<Strangers>) -> bool {
     let (sock, addr) = match l.accept() {
         Ok(x) => x,
         Err(e) => {
@@ -185,19 +188,21 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) -> bool {
             return false;
         }
     };
-    if !srv.clients.arrives() || sock.set_nonblocking(true).is_err() || sock.set_nodelay(true).is_err() {
+    let client = addr.ip().to_canonical();
+    let room = srv.clients.arrives(client.is_loopback()) || strangers.make_room(srv);
+    if !room || sock.set_nonblocking(true).is_err() || sock.set_nodelay(true).is_err() {
         srv.clients.refuse();
         return true; // closes it: descriptors have to be left for the data files
     }
     sys::keep_alive(&sock);
     let gone = Arc::new(AtomicBool::new(false));
     let server = sock.local_addr().map_or(addr.ip(), |a| a.ip()).to_canonical();
-    let who = Arc::new(Who { addr: addr.to_string(), about: Default::default() });
+    let who = Arc::new(Who { addr: addr.to_string(), ..Default::default() });
     let id = srv.clients.enter(&who);
-    let client = addr.ip().to_canonical();
     // who comes from this machine may make the first user
     let sess = Session { id, client, server, gone: gone.clone(), ..Session::new(who, client.is_loopback(), false) };
-    let c = Conn { held: Unread::default(), sock, line: Line::New, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, since: None, muted: false, wrote: false, sleeps: None, owes: None, dead: false, bulky: None, taken: Mem::default(), used: false, turned: false, gone };
+    let stranger = Some(strangers.enter(sys::sock(&sock), client));
+    let c = Conn { held: Unread::default(), stranger, early: 0, sock, line: Line::New, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, since: None, muted: false, wrote: false, sleeps: None, owes: None, dead: false, bulky: None, taken: Mem::default(), used: false, turned: false, gone };
     let stands = srv.db.log.stands();
     let w = all.iter().min_by_key(|w| (w.held_up(stands), w.spare, w.conns.load(Relaxed))).unwrap();
     w.conns.fetch_add(1, Relaxed);
@@ -252,7 +257,10 @@ pub fn serve(srv: Arc<Server>, listeners: Vec<TcpListener>, threads: usize, pars
     }
     jobs.into_iter().try_for_each(|j| j.start(&srv).map(|_| ()))?;
     jobs::start_own(&srv, &all)?;
-    let hands = loops(&srv, &all, &pool, listeners)?;
+    let strangers = Strangers::new();
+    let s = strangers.clone();
+    Job::new("strangers", move |srv| s.watch(srv)).vital().start(&srv)?;
+    let hands = loops(&srv, &all, &pool, listeners, &strangers)?;
     ready();
     let mut r = Ok(());
     for h in hands {
@@ -288,11 +296,11 @@ fn ring(all: &[Arc<Worker>], every: bool) {
     }
 }
 /// Starts the thread of each loop.
-fn loops(srv: &Arc<Server>, all: &[Arc<Worker>], pool: &Arc<Pool>, listeners: Vec<TcpListener>) -> io::Result<Vec<JoinHandle<io::Result<()>>>> {
+fn loops(srv: &Arc<Server>, all: &[Arc<Worker>], pool: &Arc<Pool>, listeners: Vec<TcpListener>, strangers: &Arc<Strangers>) -> io::Result<Vec<JoinHandle<io::Result<()>>>> {
     let (listeners, baton, watched, lookout) = (Arc::new(listeners), Arc::new(Baton::new(all.len())), Arc::new(AtomicBool::new(false)), Arc::new(Lookout::new()));
     let start = |(at, me): (usize, &Arc<Worker>)| {
         let guard = me.spare.then(|| Guard { last: Instant::now(), seen: vec![0; all.len()], calm: 0 });
-        let mut l = Loop { me: me.clone(), at, baton: baton.clone(), srv: srv.clone(), pool: pool.clone(), stats: srv.thread_stats(), conns: vec![], rbuf: vec![0; RBUF], out: vec![], sends: vec![], parked: vec![], reads: vec![], asleep: vec![], next: Instant::now(), away: 0, news: 0, calm: vec![], turn: 0, first: Instant::now(), owed: vec![], ready: vec![], all: all.to_vec(), rounds: 0, vain: 0, slow: None, lookout: lookout.clone(), guard, watched: watched.clone(), sending: false };
+        let mut l = Loop { me: me.clone(), at, baton: baton.clone(), srv: srv.clone(), pool: pool.clone(), stats: srv.thread_stats(), conns: vec![], rbuf: vec![0; RBUF], out: vec![], sends: vec![], parked: vec![], reads: vec![], asleep: vec![], next: Instant::now(), away: 0, news: 0, calm: vec![], turn: 0, first: Instant::now(), owed: vec![], ready: vec![], all: all.to_vec(), rounds: 0, vain: 0, slow: None, lookout: lookout.clone(), strangers: strangers.clone(), guard, watched: watched.clone(), sending: false };
         let listeners = listeners.clone();
         std::thread::Builder::new().name(format!("loop{at}")).stack_size(STACK).spawn(move || l.run(listeners))
     };

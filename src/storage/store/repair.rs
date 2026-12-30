@@ -204,7 +204,7 @@ struct Old {
 }
 /// Reads the log. `stored`: the catalog, which the log may have changes to.
 fn read_all(from: &Path, mut stored: Stored, notes: &mut Vec<String>) -> Res<Old> {
-    let base = stored.ts;
+    let base = stored.base();
     let mut seen: HashMap<u32, Ids> = HashMap::new();
     let mut holes: Vec<Hole> = vec![];
     let mut undone = 0;
@@ -416,6 +416,11 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
     tell("reading the data files");
     let mut old = read_all(from, stored, &mut notes)?;
     lost.extend(old.data.said.iter().cloned());
+    if !named && !(old.stored.users.is_empty() && old.stored.roles.is_empty()) {
+        // whether they are the newest is not certain, and an older one could let in the wrong person
+        (old.stored.users, old.stored.roles) = (vec![], vec![]);
+        lost.push("catalog: the file is not sound, so users and roles were left out: create them again".into());
+    }
     let mut colls = collections(&old.stored, &old.seen, &mut lost);
     let mut doubles = vec![];
     for (id, (c, defs)) in &mut colls {

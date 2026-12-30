@@ -163,6 +163,25 @@ impl Repl {
         });
         if bad.is_empty() { Ok(()) } else { err(NODE_NOT_FOUND, format!("replSetInitiate quorum check failed because not all proposed set members responded affirmatively: {}", bad.join(", "))) }
     }
+    /// Asks the servers that a configuration adds whether they belong to another set. One that does not answer may come later.
+    fn meet(&self, c: &Config, old: &Config) -> Res<()> {
+        const MOST: Duration = Duration::from_secs(3);
+        let ask = doc(|o| {
+            o.str("replSetHeartbeat", &self.name);
+            c.put_id(o);
+            o.str("$db", "admin");
+        });
+        let new = c.members.iter().filter(|m| !old.members.iter().any(|x| x.host == m.host));
+        let bad: Vec<String> = std::thread::scope(|s| {
+            let all: Vec<_> = new.map(|m| (m, s.spawn(|| Peer::dial(&m.host, MOST).and_then(|mut p| p.call(&ask, MOST))))).collect();
+            let other = |r: &Res<Vec<u8>>| match r {
+                Ok(d) => c.is_other(get(d, b"setId").map(|e| e.v)),
+                Err(e) => matches!(e.code, INVALID_REPLICA_SET_CONFIG | INCONSISTENT_REPLICA_SET_NAMES),
+            };
+            all.into_iter().filter_map(|(m, t)| t.join().is_ok_and(|r| other(&r)).then(|| m.host.clone())).collect()
+        });
+        if bad.is_empty() { Ok(()) } else { err(NEW_REPLICA_SET_CONFIGURATION_INCOMPATIBLE, format!("{} belongs to another replica set. Its data would be replaced: empty its data directory first if that is what you want", bad.join(", "))) }
+    }
     /// Puts a new configuration in force. A primary notes it in the log.
     fn change(&self, srv: &Server, st: &mut State, c: Config, me: usize) -> Res<()> {
         let version = c.version;
@@ -287,6 +306,7 @@ pub fn reconfig(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let Some(me) = r.find_me(cx.srv, &c) else {
         return err(NODE_NOT_FOUND, format!("No host described in new configuration with {{version: {}, term: {}}} for replica set {} maps to this node", c.version, c.term, c.name));
     };
+    r.meet(&c, &old)?;
     let mut st = r.lock();
     if st.kept.config.as_ref() != Some(&old) || st.kept.term != term {
         return err(CONFIGURATION_IN_PROGRESS, "Cannot run replSetReconfig because the node is currently updating its configuration");

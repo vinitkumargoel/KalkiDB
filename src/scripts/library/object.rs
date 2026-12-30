@@ -130,7 +130,7 @@ fn define_property(js: &mut Js, o: Id, k: Key, d: Val) -> R<()> {
             let same = !is_acc
                 && p.flags & ACC == 0
                 && match v {
-                    Some(v) => js.strict_eq(v, p.val),
+                    Some(v) => js.strict_eq(v, p.val)?,
                     None => true,
                 };
             if named & flags & CF != 0 || named & EN != 0 && (flags ^ p.flags) & EN != 0 || !same && p.flags & W == 0 {
@@ -332,7 +332,7 @@ pub(super) static OBJECT_STATICS: &[Spec] = &[
     }),
     f("is", 2, |js, _, a| {
         let (x, y) = (a.at(js, 0), a.at(js, 1));
-        Ok(Bool(same_value(js, x, y)))
+        Ok(Bool(same_value(js, x, y)?))
     }),
     f("hasOwn", 2, |js, _, a| {
         let o = js.to_object(a.at(js, 0))?;
@@ -383,9 +383,9 @@ fn define_all(js: &mut Js, o: Id, d: Val) -> R<()> {
     }
     Ok(())
 }
-fn same_value(js: &mut Js, x: Val, y: Val) -> bool {
+fn same_value(js: &mut Js, x: Val, y: Val) -> R<bool> {
     match (x, y) {
-        (Num(a), Num(b)) => a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan(),
+        (Num(a), Num(b)) => Ok(a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan()),
         _ => js.strict_eq(x, y),
     }
 }

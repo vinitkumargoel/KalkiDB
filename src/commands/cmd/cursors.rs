@@ -1,25 +1,27 @@
 //! Cursors: keeping one, its further batches (getMore), and ending it (killCursors).
 use crate::{sharding::router, sharding::shard};
-use crate::base::{chance, clock, work};
+use crate::base::{chance, clock, report, work};
 use crate::base::cluster_part::{self, Part};
 use crate::base::err::*;
 use crate::base::hash::hex;
 use crate::commands::{failpoint, status};
 use crate::commands::cmd::context::{Cx, shown};
+use crate::commands::cmd::Server;
 use crate::commands::cmd::dispatch::BUDGET;
 use crate::commands::cmd::wire::LONG;
-use crate::commands::rights::On;
+use crate::commands::rights::{self, On};
 use crate::engine::exec::{self, Cursor};
 use crate::language::{expr, meta};
 use crate::language::project::Proj;
 use crate::language::query::M;
 use crate::network::news::{self, Place};
-use crate::pipeline::{agg::Agg, feed::Feed, stage};
+use crate::pipeline::{agg::Agg, feed::Feed};
 use crate::storage::txn;
 use crate::storage::mvcc::View;
 use crate::types::bson::*;
 use crate::types::collation::{self, Rule};
 use crate::storage::store::Coll;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
 use std::time::{Duration, Instant};
@@ -37,8 +39,10 @@ pub struct Cur {
     pub ns: String,
     pub(super) db: String,
     pub owner: Vec<(String, String)>,
-    /// The collections it reads and the right that takes, which every further batch needs again.
-    pub(super) needs: Vec<stage::Need>,
+    /// Those users themselves: one who was made again under the same name is somebody else.
+    pub(super) ids: Vec<[u8; 16]>,
+    /// The rights it took to open it, which every further batch needs again.
+    pub(super) needs: Vec<(rights::Place, rights::Acts)>,
     /// The id of the session it was opened in.
     pub session: Option<Vec<u8>>,
     pub used: Instant,
@@ -76,6 +80,14 @@ pub struct Cur {
     pub(super) options: Vec<u8>,
     /// A document that didn't fit into the last batch.
     pub(super) held: Vec<u8>,
+    /// What it holds of the memory that all queries share.
+    pub(super) takes: work::Idle,
+}
+impl Cur {
+    /// Does it belong to one of these users?
+    pub fn is_of(&self, which: impl Fn(&[u8; 16]) -> bool) -> bool {
+        self.ids.iter().any(which)
+    }
 }
 /// Writes the first batch and keeps the cursor when there may be more.
 pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bool, light: bool, o: &mut Vec<u8>) -> Res<()> {
@@ -91,6 +103,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         ns,
         db: cx.db.into(),
         owner: cx.sess.users.clone(),
+        ids: cx.sess.ids.clone(),
         needs: vec![],
         session: get(opt_doc(cx.body, "lsid"), b"id").map(|i| i.v.to_vec()),
         used: Instant::now(),
@@ -114,6 +127,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         rule: collation::current(),
         options: router::options(),
         held: vec![],
+        takes: work::Idle::default(),
     });
     let c = o.begin_el(DOC, b"cursor");
     let (ns, time) = (cur.ns.clone(), cur.at);
@@ -135,7 +149,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
     if more && !single {
         id = (chance::random_u64() >> 1) as i64;
         if cx.srv.auth {
-            cur.needs = if cx.name == "find" { vec![(cx.db.into(), cx.arg.as_str().unwrap_or("").into(), "find")] } else { std::mem::take(&mut cx.needs) };
+            cur.needs = if cx.name == "find" { vec![(rights::Place::Ns(cx.db.into(), cx.arg.as_str().unwrap_or("").into()), rights::action("find").unwrap_or_default())] } else { std::mem::take(&mut cx.needs) };
         }
         cur.plan = cx.run.planned.summary.clone();
         // the profiler may be turned on while the cursor is open
@@ -144,7 +158,9 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         cur.batches = 1;
         cur.left = cx.run.limits.deadline.filter(|_| !cur.waits).map(|d| d.saturating_duration_since(Instant::now()));
         cur.rest();
+        cur.takes.grow(work::mine() - cx.began_with);
         cx.srv.cursors.lock().unwrap().insert(id, cur);
+        end_many(cx.srv);
         cx.stats.add(status::CURSORS, 1);
         cx.tally.open = true;
     }
@@ -459,13 +475,13 @@ fn take(cx: &mut Cx, id: i64, batch: usize) -> Res<Box<Cur>> {
 }
 /// Does this getMore come from the user, session, transaction and collection that the cursor belongs to?
 fn is_for(cx: &Cx, id: i64, c: &Cur) -> Res<()> {
-    if cx.srv.auth && c.owner != cx.sess.users {
+    if cx.srv.auth && (c.owner != cx.sess.users || c.ids != cx.sess.ids) {
         return err(UNAUTHORIZED, format!("cursor id {id} was not created by the authenticated user"));
     }
     if c.ns != format!("{}.{}", cx.db, opt_str(cx.body, "collection").unwrap_or("")) {
         return err(UNAUTHORIZED, format!("Requested getMore on namespace '{}.{}', but cursor belongs to a different namespace {}", cx.db, opt_str(cx.body, "collection").unwrap_or(""), c.ns));
     }
-    if cx.srv.auth && !c.needs.iter().all(|(db, n, act)| cx.may(&On::Ns(db, n), act)) {
+    if cx.srv.auth && !cx.still(&c.needs) {
         return err(UNAUTHORIZED, format!("not authorized for getMore with cursor id {id}"));
     }
     let mine = get(opt_doc(cx.body, "lsid"), b"id").map(|i| i.v);
@@ -554,6 +570,7 @@ fn put_back(cx: &mut Cx, id: i64, mut cur: Box<Cur>, wait: Option<Duration>, tur
             return err(INTERRUPTED, "operation was interrupted");
         }
         cur.rest();
+        cur.takes.grow(work::mine() - cx.began_with);
         all.insert(id, cur);
     }
     cx.tally.open = true;
@@ -561,6 +578,47 @@ fn put_back(cx: &mut Cx, id: i64, mut cur: Box<Cur>, wait: Option<Duration>, tur
         return Err(wait);
     }
     Ok(())
+}
+/// Ends cursors that wait for their clients, until what they hold together is within what may stay: always the one unused for the longest of
+/// the user who holds the most.
+pub fn end_idle(srv: &Server) {
+    let n = end_some(srv, work::idle_too_much(), &|c| c.takes.size());
+    if n > 0 {
+        report::say('W', "QUERY", &format!("ended {n} idle cursors, because they held most of the memory that queries share and another command needed some"));
+    }
+}
+/// The same where there are too many, however little each of them holds.
+fn end_many(srv: &Server) {
+    /// What one takes at least, with the command it came from and its place in the collection.
+    const EACH: u64 = 8 << 10;
+    let most = (work::machine() / 8 / EACH) as usize;
+    if srv.cursors.lock().unwrap().len() > most {
+        let n = end_some(srv, most / 16, &|_| 1);
+        report::say('W', "QUERY", &format!("ended {n} idle cursors, because there were more than {most}"));
+    }
+}
+/// `over`: what is too much of what `size` says of each.
+fn end_some(srv: &Server, mut over: usize, size: &dyn Fn(&Cur) -> usize) -> usize {
+    let mut all = srv.cursors.lock().unwrap();
+    let mut list: Vec<_> = all.iter().filter(|(_, c)| size(c) > 0 && !c.waits).map(|(id, c)| (c.used, *id, size(c), c.owner.clone())).collect();
+    // those of each user, the one unused for the longest last
+    list.sort_unstable_by_key(|l| std::cmp::Reverse(l.0));
+    let mut each: HashMap<Vec<(String, String)>, (usize, Vec<(i64, usize)>)> = HashMap::new();
+    for (_, id, n, owner) in list {
+        let e = each.entry(owner).or_default();
+        e.0 += n;
+        e.1.push((id, n));
+    }
+    let mut gone = vec![];
+    while over > 0 {
+        let Some(e) = each.values_mut().max_by_key(|e| e.0) else { break };
+        let Some((id, n)) = e.1.pop() else { break };
+        e.0 -= n;
+        over = over.saturating_sub(n);
+        gone.extend(all.remove(&id));
+    }
+    drop(all);
+    gone.len()
 }
 pub(super) fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (mut gone, mut none) = (vec![], vec![]);

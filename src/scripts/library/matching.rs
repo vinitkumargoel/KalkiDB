@@ -154,7 +154,7 @@ pub fn replace(js: &mut Js, this: Val, a: &Args, every: bool) -> R<Val> {
         Text::new("")
     } else {
         let t = js.to_string(by)?;
-        js.flat(t).clone()
+        js.copy_of(t)?
     };
     let mut names = vec![];
     let found: Vec<Found> = if let Some((re, src, flags)) = is_regex(js, what) {

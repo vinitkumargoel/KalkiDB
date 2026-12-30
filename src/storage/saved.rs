@@ -28,7 +28,7 @@ use std::sync::atomic::Ordering::*;
 use std::time::{Duration, Instant};
 
 mod image;
-pub use image::{Left, fast};
+pub use image::{Left, fast, had_catalog};
 
 const MAGIC: &[u8; 8] = b"KALKIDX1";
 /// All the source this program is made of: another one may make other keys. See build.rs.

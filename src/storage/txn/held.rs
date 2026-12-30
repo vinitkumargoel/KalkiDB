@@ -1,5 +1,5 @@
 //! A session in the hands of a running command: taking it, what the command finds and leaves there, and how a transaction ends.
-use super::{About, Done, Key, Kind, Open, Shared, State, Stmts, abort};
+use super::{About, Counts, Done, Key, Kind, MOST_OPEN, Open, Shared, State, Stmts, abort};
 use crate::base::err::*;
 use crate::base::hash::uuid_text;
 use crate::storage::log::Snap;
@@ -58,6 +58,11 @@ impl Drop for Held {
         s.kind = std::mem::take(&mut self.kind);
         s.used = Instant::now();
         s.busy = false;
+        let ended = std::mem::take(&mut s.ended);
+        drop(s);
+        if ended {
+            self.db.sessions.forget_held(self.part.first_chunk().unwrap(), 1);
+        }
         self.db.one_ended();
     }
 }
@@ -109,11 +114,15 @@ impl Held {
             if let Some(o) = s.take_open() {
                 abort(db, &o); // a new transaction ends the one before it
             }
+            let most = MOST_OPEN.load(Relaxed);
+            let Some(counts) = Counts::one(&db.sessions.open, most) else {
+                return err(RESOURCE_EXHAUSTED, format!("There are {most} open transactions, which is as many as maxConcurrentMultiDocumentTransactions allows"));
+            };
             (s.num, s.kind) = (num, Kind::None);
             s.about = About::new(&level, &snap);
             let view = View { snap, txn: Some(Arc::new(Changes::new(db.sessions.id()))), told: false };
             db.sessions.started.fetch_add(1, Relaxed);
-            return Ok(held(&mut s, Kind::Open(Box::new(Open { view, started: Instant::now(), level, api, keeps: vec![] })), Some(was)));
+            return Ok(held(&mut s, Kind::Open(Box::new(Open { view, started: Instant::now(), level, api, keeps: vec![], _counts: Some(counts) })), Some(was)));
         }
         if txn {
             if num > s.num || matches!(s.kind, Kind::None | Kind::Writes(_)) {

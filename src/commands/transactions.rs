@@ -2,6 +2,7 @@
 use crate::base::err::*;
 use crate::base::work;
 use crate::commands::cmd::Cx;
+use crate::commands::params;
 use crate::storage::log::Snap;
 use crate::storage::txn::{self, Asked, Held, Key};
 use crate::types::bson::*;
@@ -47,11 +48,21 @@ pub fn asked(cx: &Cx) -> Res<Option<(Key, i64, bool, bool)>> {
     }
     Ok(Some((txn::key(&cx.sess.users, lsid.v)?, num, txn, start)))
 }
+/// How many sessions with writes or transactions there may be: what `maxSessions` says, but on a small machine no more than fit into a
+/// 32nd of its memory.
+fn most_sessions() -> usize {
+    /// What one takes.
+    const EACH: usize = 300;
+    (params::int("maxSessions").max(1) as usize).min(work::machine() as usize / 32 / EACH)
+}
 /// Takes the session of a command that has a transaction number, and opens the transaction with its first statement.
 pub fn enter(cx: &mut Cx) -> Res<Option<Held>> {
     let Some((key, num, txn, start)) = asked(cx)? else { return Ok(None) };
     if !cx.srv.db.log.can_write() {
         return err(NOT_PRIMARY, "not primary");
+    }
+    if cx.srv.db.sessions.full(&key, most_sessions) {
+        return err(TOO_MANY_LOGICAL_SESSIONS, format!("Unable to add session into the cache because the number of active sessions is too high: there are {} (maxSessions)", most_sessions()));
     }
     let state = cx.srv.db.sessions.get(&key);
     if start && work::brief() {

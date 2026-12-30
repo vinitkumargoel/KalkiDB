@@ -141,6 +141,8 @@ Rights, encryption, damaged messages and floods. More programs, which are also r
 | `tests/security/encryption.py` | encrypted connections, large messages, slow and broken clients, certificate sign-in, also for the dashboard |
 | `tests/security/attack.py` | rights, sign-in, damaged messages, commands that never end, crowds of clients, clients that don't read their replies |
 | `tests/security/audit.py` | the serious bugs that an audit of the source found: memory and time that nothing counted, depth, rights, and what sets and clusters lost |
+| `tests/security/overload.py` | what one client could take from all others: memory before it has signed in, threads, cursors, sessions, transactions, and guessing passwords |
+| `tests/security/release.py` | what a release is made of: versions in the instructions, what is fixed by digest, how open the Linux service is, keys in the source. It needs no server |
 | `tests/security/limits.py` | what the attempts to break the server found: covered queries that must agree with every plan, documents given twice, commands that never end, neighbours that wait, disk and memory that grow, damaged files and their repair, commands that change nothing but write to the disk |
 | `tests/security/` | the same attacks on ours and MongoDB, and attacks on the dashboard and on the doors for AI agents and for HTTP ([which there are](../tests/security/README.md)) |
 

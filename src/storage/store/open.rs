@@ -18,7 +18,7 @@ use crate::storage::rebuild;
 use crate::storage::txn::Sessions;
 use crate::types::bson::*;
 use std::collections::{HashMap, VecDeque};
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::*;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -180,8 +180,8 @@ impl Lost {
         for (id, docs) in self.files {
             let uuid = s.colls.get(&id).and_then(|e| Some(crate::base::hash::hex(get(e, b"uuid")?.v.get(5..21)?)));
             let dir = self.dir.join(uuid.unwrap_or(format!("collection-{id}")));
-            std::fs::create_dir_all(&dir)?;
-            std::fs::write(dir.join(format!("removed.{}.bson", crate::base::clock::now_ms())), docs)?;
+            crate::base::sys::private_dirs(&dir)?;
+            crate::base::sys::private_to_write(&dir.join(format!("removed.{}.bson", crate::base::clock::now_ms())))?.write_all(&docs)?;
         }
         Ok(self.own)
     }
@@ -272,7 +272,10 @@ fn newest(dir: &Path, cut: Option<u64>, old: &[(u64, PathBuf)]) -> io::Result<St
     }
     match Stored::read(&from) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if std::fs::read_dir(dir)?.flatten().any(|f| f.path().extension().is_some_and(|x| x == "seg")) {
+            // (one that was never written to has none, but may have been started and stopped. Neither has a member of a set that is about to
+            // copy the others: of its files only "replset" is left)
+            let used = |n: &str| n.ends_with(".seg") || n == "list" || n.starts_with("catalog-") || n == "start" && crate::storage::saved::had_catalog(dir);
+            if std::fs::read_dir(dir)?.flatten().any(|f| f.file_name().to_str().is_some_and(used)) {
                 return Err(odd(&format!("the catalog file is missing but data files exist. {RESTORE}")));
             }
             Ok(Stored { next: 1, next_local: LOCAL | 1, ..Default::default() })
@@ -405,7 +408,7 @@ impl Replay {
 /// with are brought up to date.
 fn read_log(dir: &str, repl: bool, cut: Option<u64>, stored: &mut Stored, sessions: &Sessions, kept: &mut Vec<(i64, u64)>) -> io::Result<(Log, Catalog, Past)> {
     crate::storage::log::readable(Path::new(dir))?;
-    let base = stored.ts;
+    let base = stored.base();
     let from = kept.iter().map(|k| k.1).min().unwrap_or(u64::MAX);
     let mut replay = Replay { colls: HashMap::new(), room: SizePages::default(), history: History { from, ..Default::default() }, patches: false };
     let (mut lost, mut past) = (Lost::new(dir), Past::new());
@@ -431,6 +434,9 @@ fn read_log(dir: &str, repl: bool, cut: Option<u64>, stored: &mut Stored, sessio
         },
         |r| lost.add(r),
     )?;
+    if stored.undated {
+        stored.ts = log.last().ts;
+    }
     let there = |coll, rid| replay.colls.get(&coll).and_then(|f| f.ids.off(rid));
     let own = lost.finish(stored, &log, &there)?;
     for (kind, coll, rid, data) in own {
@@ -499,7 +505,7 @@ impl Db {
         db.window.go_on(kept.into_iter().map(|(at, ts)| (at, db.log.snapshot_again(ts))));
         db.changed(&db.cat.read(None).unwrap(), true);
         // (a new set writes to the log before there is a first collection)
-        if stored.ts > base || cut.is_some() || repl && !at.join("catalog").exists() {
+        if stored.ts > base || cut.is_some() || repl && (stored.undated || !at.join("catalog").exists()) {
             // the log was ahead of the file, or is no longer
             db.log.sync();
             db.store(&db.cat.read(None).unwrap(), stored.ts).map_err(|e| io::Error::other(e.msg))?;
@@ -537,6 +543,7 @@ impl Db {
             stuck: Mutex::default(),
             rest: Mutex::default(),
             moved: Mutex::default(),
+            views: Default::default(),
             started: std::time::Instant::now(),
             cleaned: AtomicU64::new(0),
             filed: AtomicU64::new(ts),

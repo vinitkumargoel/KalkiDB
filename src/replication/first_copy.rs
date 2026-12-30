@@ -76,6 +76,9 @@ impl FirstCopy<'_> {
     fn documents_of(&mut self, coll: i64, from: i64) -> Res<Vec<u8>> {
         let b = doc(|o| {
             o.i64("_copyData", coll);
+            if let Some(c) = &self.repl.lock().kept.config {
+                c.put_id(o);
+            }
             o.i64("from", from);
             o.i64("id", self.src.id);
             o.str("$db", "admin");
@@ -96,6 +99,7 @@ impl FirstCopy<'_> {
                 // nothing notices: a version that sent its requests ahead lost data in this way.
                 let d = self.with_patience(|c| c.documents_of(id, from))?;
                 for r in get_recs(recs_of(&d)?)? {
+                    r.sound()?;
                     let off = db.log.keep(PUT, r.coll, r.rid, r.data)?;
                     self.copied.document(&db.log, &r, off, Some(opt_int(&d, "asof", i64::MAX) as u64));
                     self.documents += 1;

@@ -2,7 +2,7 @@
 use super::{LOCK_WAIT, SessionPart, TXN};
 use crate::base::err::*;
 use crate::base::{fail, work};
-use crate::storage::log::{NOTE, rec_size};
+use crate::storage::log::{Log, NOTE, rec_size};
 use crate::storage::mvcc::{Change, Changes, Op};
 use crate::storage::oplog;
 use crate::storage::store::{Catalog, Changing, Coll, Data, Db};
@@ -19,8 +19,44 @@ const ENTRY: usize = 15 << 20;
 /// An index that is being built has not been asked about a new document yet. One that would refuse it goes, and its build fails.
 fn stop_builds(d: &mut Data, op: &Op) {
     let (Change::Insert(doc) | Change::Replace(doc)) = &op.kind else { return };
-    let bad = |i: &crate::storage::index::Index| !i.done() && i.keys(doc).map_or(true, |k| i.def.unique && k.v.iter().any(|k| i.holders(k).iter().any(|r| *r != op.rid)));
+    let bad = |i: &crate::storage::index::Index| !i.done() && i.keys(doc).map_or(true, |k| i.def.refuses_equals() && k.v.iter().any(|k| i.holders(k).iter().any(|r| *r != op.rid)));
     d.0.idx.retain(|i| !bad(i));
+}
+/// Goes through the changes of one collection as commit will, and refuses them if an index would not take one of them. The statements have
+/// looked at all that before, and their claims keep others away from it. But a commit that fails half way through ends the server, so
+/// nothing that they may have missed, such as an index that came in the meantime, must get that far.
+fn rehearse(log: &Log, c: &Coll, d: &Data, ops: &[Op], ts: u64) -> Res<()> {
+    let refuse = || err(WRITE_CONFLICT, format!("Caused by :: an index of {} does not take what the transaction has written :: Please retry your operation or multi-document transaction.", c.ns));
+    for i in d.idx.iter().filter(|i| i.done() && (i.def.refuses_equals() || i.made >= ts)) {
+        // what the transaction has made of documents so far, and who has a key then
+        let mut docs: HashMap<u32, Option<&[u8]>> = HashMap::new();
+        let mut has: HashMap<Vec<u8>, Option<u32>> = HashMap::new();
+        for op in ops.iter().filter(|op| op.coll == c.id) {
+            let was = docs.get(&op.rid).copied().unwrap_or_else(|| d.doc(log, op.rid));
+            let now = if let Change::Insert(doc) | Change::Replace(doc) = &op.kind { Some(&doc[..]) } else { None };
+            docs.insert(op.rid, now);
+            let was = was.map(|d| i.keys(d)).transpose()?.unwrap_or_default();
+            let Ok(now) = now.map(|d| i.keys(d)).transpose() else { return refuse() };
+            if !i.def.refuses_equals() {
+                continue;
+            }
+            let now = now.unwrap_or_default();
+            for k in now.v.iter().filter(|k| !was.v.contains(k)) {
+                let taken = has.get(k).map_or_else(|| i.holders(k).iter().any(|r| *r != op.rid), |r| r.is_some_and(|r| r != op.rid));
+                if taken {
+                    return refuse();
+                }
+                has.insert(k.clone(), Some(op.rid));
+            }
+            for k in was.v.into_iter().filter(|k| !now.v.contains(k)) {
+                // (while the index may still hold equal ones from before, another may have it too)
+                let still = |r: &u32| docs.get(r).is_none_or(|d| d.is_some_and(|d| i.keys(d).is_ok_and(|x| x.v.contains(&k))));
+                let left = i.holders(&k).into_iter().find(|r| *r != op.rid && still(r));
+                has.insert(k, left);
+            }
+        }
+    }
+    Ok(())
 }
 /// Puts the collections a transaction has made into the catalog. Returns what the log has to say of that.
 fn announce(db: &Db, cat: &mut Catalog, made: &[Arc<Coll>], begun: &HashMap<u32, (usize, usize)>) -> Res<Vec<u8>> {
@@ -159,6 +195,12 @@ impl Changes {
         let ops = self.ops.lock().unwrap();
         for op in ops.iter() {
             stop_builds(&mut data[place[&op.coll]].1, op);
+        }
+        for (c, (_, d)) in colls.iter().zip(&data) {
+            match rehearse(&db.log, c, d, &ops, ts) {
+                Err(e) if at.is_none() => return Err(e),
+                _ => {}
+            }
         }
         work::check()?; // here nothing is to be taken back yet
         let mut cat = None;

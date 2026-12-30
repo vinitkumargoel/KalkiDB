@@ -122,9 +122,20 @@ fn multiple(a: &El, b: &El) -> bool {
     }
     a == 0
 }
+/// Is it what a client's encryption makes? The server can't look inside, but what is too short for it, or of a kind that holds the value as it is, was
+/// not encrypted.
 fn encrypted(e: &El, had: Option<&Vec<u8>>) -> bool {
-    // subtype 6: a kind, 16 bytes of key id, the type the value had
-    e.t == BIN && e.v[4] == 6 && had.is_none_or(|h| e.v.len() > 22 && matches!(e.v[5], 1 | 2) && h.contains(&e.v[22]))
+    if e.t != BIN || e.v[4] != 6 {
+        return false;
+    }
+    // a kind, 16 bytes of key id, the type the value had, and then the start, at least a block and the check of AES-256-CBC with HMAC-SHA-512
+    let (kind, sound) = (e.v.get(5), e.v.len() >= 23 + 16 + 16 + 32 && (e.v.len() - 23) % 16 == 0);
+    match kind {
+        Some(1 | 2) => sound && had.is_none_or(|h| h.contains(&e.v[22])),
+        // the kinds of queryable encryption that are stored: the key's id and more. 0 and 3 are notes of a client to itself, with the value in them
+        Some(4..) => had.is_none() && e.v.len() > 22 + 16,
+        _ => false,
+    }
 }
 fn long(e: &El) -> i64 {
     e.str_bytes().iter().filter(|b| **b & 0xC0 != 0x80).count() as i64

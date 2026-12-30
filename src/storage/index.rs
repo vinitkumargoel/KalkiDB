@@ -107,6 +107,10 @@ impl Def {
         }
         o
     }
+    /// May no two documents have a key of it from now on? Whoever looks at new keys has to ask this, and not only for `unique`.
+    pub fn refuses_equals(&self) -> bool {
+        self.unique || self.prepare
+    }
     pub fn to_doc(&self) -> Vec<u8> {
         let mut o = Vec::new();
         let d = o.begin();

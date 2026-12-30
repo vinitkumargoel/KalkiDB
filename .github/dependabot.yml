@@ -1,7 +1,30 @@
-# Newer base images for the Dockerfile, which names them by digest and so would never get their security fixes otherwise.
+# Newer versions of what is fixed here: the base images, which the Dockerfiles name by digest, the crates, the packages and the steps of the checks. They would never
+# get their security fixes otherwise.
 version: 2
 updates:
   - package-ecosystem: docker
     directories: ["/", "/installer"]
+    schedule:
+      interval: monthly
+  - package-ecosystem: docker-compose
+    directory: /docker
+    schedule:
+      interval: monthly
+  - package-ecosystem: cargo # mimalloc: Cargo.toml says what to look at before moving on
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      crates:
+        patterns: ["*"]
+  - package-ecosystem: npm
+    directories: ["/packages/*"]
+    schedule:
+      interval: weekly
+    groups:
+      packages:
+        patterns: ["*"]
+  - package-ecosystem: github-actions
+    directory: /
     schedule:
       interval: monthly

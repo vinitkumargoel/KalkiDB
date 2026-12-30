@@ -7,6 +7,8 @@ use crate::types::{bson::*, collation, column};
 /// The most readings and bytes of them in a bucket, as in MongoDB.
 pub const MOST: usize = 1000;
 pub const MOST_BYTES: usize = 125 << 10;
+/// The most bytes that the readings of a bucket may take when they are taken apart.
+const MOST_APART: usize = 4 * MAX_DOC;
 /// Readings whose fields have other types than those before them go into another bucket. So many are looked at.
 const KINDS: usize = 8;
 
@@ -230,13 +232,20 @@ impl Series {
         if meta.is_some() && self.meta.is_none() {
             return bad("The bucket has a 'meta' field, but its collection has no 'metaField'");
         }
+        // a small bucket can stand for very many readings
+        let mut room = column::Room { count: get(control, b"count").and_then(|c| c.as_i64()).unwrap_or(0).max(0) as usize, left: MOST_APART };
         let mut columns = vec![];
         for e in iter(data) {
             let c = match (version, e.t) {
-                (1, DOC) => Column::Plain(iter(e.v).map(|x| (std::str::from_utf8(x.key).ok().and_then(|k| k.parse().ok()).unwrap_or(usize::MAX), x)).collect()),
-                (2 | 3, BIN) if e.v[4] == 7 => match column::read(&e.v[5..], 4 * MAX_DOC) {
+                (1, DOC) => {
+                    let mut v: Vec<_> = iter(e.v).map(|x| (std::str::from_utf8(x.key).ok().and_then(|k| k.parse().ok()).unwrap_or(usize::MAX), x)).collect();
+                    // they are in order, unless somebody else made this bucket. The first of two for one reading counts
+                    v.sort_by_key(|x| x.0);
+                    Column::Plain(v)
+                }
+                (2 | 3, BIN) if e.v[4] == 7 => match column::read(&e.v[5..], &mut room) {
                     Some(v) => Column::Packed(v),
-                    None => return bad(format!("Invalid BSON column in field '{}'", String::from_utf8_lossy(e.key))),
+                    None => return bad(format!("Invalid BSON column in field '{}', or it has more values than the bucket says or there is room for", String::from_utf8_lossy(e.key))),
                 },
                 _ => return bad(format!("The data of field '{}' is no column", String::from_utf8_lossy(e.key))),
             };
@@ -259,6 +268,7 @@ impl Series {
             }
         }
         let mut places = vec![0; columns.len()];
+        let mut size = 0;
         (0..n)
             .map(|i| {
                 let mut o = vec![];
@@ -266,15 +276,10 @@ impl Series {
                 for (nth, (key, c)) in columns.iter().enumerate() {
                     let v = match c {
                         Column::Packed(v) => v.get(i),
-                        // they are in order, unless somebody else made this bucket
                         Column::Plain(v) => {
                             let p = &mut places[nth];
-                            if v.get(*p).is_some_and(|x| x.0 == i) {
-                                *p += 1;
-                                Some(v[*p - 1].1)
-                            } else {
-                                v.iter().find(|x| x.0 == i).map(|x| x.1)
-                            }
+                            *p += v[*p..].iter().take_while(|x| x.0 < i).count();
+                            v.get(*p).filter(|x| x.0 == i).map(|x| x.1)
                         }
                     };
                     match v {
@@ -295,6 +300,14 @@ impl Series {
                     o.raw(OID, b"_id", &own);
                 }
                 o.end(d);
+                size += o.len();
+                if size > MOST_APART {
+                    return bad(format!("The measurements of the bucket take more than {MOST_APART} bytes"));
+                }
+                // whatever a column can say, only documents as a client may send them are stored
+                if validate_sent(&o).is_err() {
+                    return bad("A measurement in the bucket is no valid document");
+                }
                 Ok(o)
             })
             .collect()

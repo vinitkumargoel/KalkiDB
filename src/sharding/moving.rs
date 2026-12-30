@@ -393,6 +393,18 @@ impl Copy<'_> {
             after = opt_int(&d, "after", 0) as u64;
         }
     }
+    /// Refuses documents outside the ranges that are to come here: they would be there twice, or get lost.
+    fn asked_for(&self, mut docs: &[u8]) -> Res<()> {
+        let ours = in_ranges(&self.t.range_here);
+        while !docs.is_empty() {
+            let (d, rest) = docs.split_at(rd32(docs) as usize);
+            if !ours(d) {
+                return err(INTERNAL_ERROR, format!("the other shard has sent a document of {} that does not belong to what is moved", self.t.ns));
+            }
+            docs = rest;
+        }
+        Ok(())
+    }
     /// Inserts documents that are not there yet. Gives the _ids of those that are.
     fn store(&self, docs: &[u8]) -> Res<Vec<V<'static>>> {
         let (db, coll) = self.here();
@@ -406,6 +418,7 @@ impl Copy<'_> {
                 count += 1;
             }
             let (now, later) = rest.split_at(n);
+            self.asked_for(now)?;
             let body = doc(|o| {
                 o.str("insert", coll);
                 o.bool("ordered", false);
@@ -507,17 +520,21 @@ impl Copy<'_> {
         if twice.is_empty() { Ok(()) } else { err(DUP, format!("two shards have a document of {} with the _id {}", self.t.ns, crate::types::show::json(&twice[0].el()))) }
     }
 }
+/// Does a document lie in one of these `ranges` of this `key`? In doubt it does, and without ranges everything does.
+fn in_ranges(d: &[u8]) -> impl Fn(&[u8]) -> bool {
+    let key = Key::parse(opt_doc(d, "key"));
+    let none = get(d, b"ranges").is_none();
+    let all: Vec<_> = get(d, b"ranges").iter().flat_map(|a| a.items()).map(|x| (key.bound(opt_doc(x.v, "min")), key.bound(opt_doc(x.v, "max")))).collect();
+    move |d| {
+        let whole = iter(&key.names(d)).filter(|e| e.key != b"_id").count() >= key.fields.iter().filter(|f| *f.0.s != *"_id").count();
+        none || !whole || key.of(d).is_ok_and(|k| all.iter().any(|(lo, hi)| k >= *lo && k < *hi))
+    }
+}
 /// Records of retryable writes to documents of some ranges, for the shard that is about to get those.
 pub fn records(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let db = &cx.srv.db;
     let Some(c) = db.coll(&format!("{}.{}", cx.db, cx.arg.as_str().unwrap_or("")))? else { return Ok(()) };
-    let key = Key::parse(opt_doc(cx.body, "key"));
-    let all: Vec<_> = get(cx.body, b"ranges").iter().flat_map(|a| a.items()).map(|x| (key.bound(opt_doc(x.v, "min")), key.bound(opt_doc(x.v, "max")))).collect();
-    // in doubt it goes along
-    let ours = |d: &[u8]| {
-        let whole = iter(&key.names(d)).filter(|e| e.key != b"_id").count() >= key.fields.iter().filter(|f| *f.0.s != *"_id").count();
-        !whole || key.of(d).is_ok_and(|k| all.iter().any(|(lo, hi)| k >= *lo && k < *hi))
-    };
+    let ours = in_ranges(cx.body);
     o.i64("now", db.log.last().ts as i64);
     let list = db.sessions.written(opt_int(cx.body, "after", 0) as u64);
     let (mut i, mut n, mut last) = (0, 0, 0);
@@ -548,7 +565,7 @@ pub fn records(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             let unsure = r.kind == crate::storage::log::PATCH && whole.is_none();
             let d = whole.as_deref().unwrap_or(oplog::kept(r));
             let before = p.was(Some(d));
-            if here && (unsure || [Some(d).filter(|_| s.flags as u8 != oplog::DELETE), p.key, before.as_deref()].into_iter().flatten().any(ours) || p.key.is_none() && s.flags as u8 == oplog::DELETE) {
+            if here && (unsure || [Some(d).filter(|_| s.flags as u8 != oplog::DELETE), p.key, before.as_deref()].into_iter().flatten().any(&ours) || p.key.is_none() && s.flags as u8 == oplog::DELETE) {
                 let x = o.begin_el(DOC, &idx(n));
                 n += 1;
                 o.bin("s", 0, part);

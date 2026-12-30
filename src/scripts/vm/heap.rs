@@ -3,7 +3,8 @@ use crate::base::err::{Err, JS_INTERPRETER_FAILURE};
 use crate::scripts::parse::tree::Text;
 use crate::scripts::vm::text::{Chars, StrSlot};
 use crate::scripts::vm::value::Val::{self, *};
-use crate::scripts::vm::value::{FREE, Id, KEEP, Kind, MARK, Obj, Part, Prop, Src};
+use crate::scripts::vm::name::Key;
+use crate::scripts::vm::value::{Closure, FREE, Gen, Id, KEEP, Kind, MARK, Obj, Part, Prop, Re, Src, Table, Trace};
 use crate::scripts::vm::{FIRST_GC, JOB, R, Stop, Vm};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -65,6 +66,27 @@ impl Slots {
         });
     }
 }
+impl Kind {
+    /// Memory that belongs to this value alone, beside its place in the list: what `make` counts, and `sweep` again. There is no arm for
+    /// "the others" on purpose, so that whoever adds a kind has to say what it holds.
+    fn holds(&self) -> usize {
+        match self {
+            Kind::Plain | Kind::Args | Kind::Native(..) | Kind::Pair(..) | Kind::Boxed(_) | Kind::Date(_) => 0,
+            Kind::Array(a) => a.capacity() * size_of::<Val>(),
+            Kind::Func(c) => size_of::<Closure>() + c.ups.len() * size_of::<Id>() + c.fields.capacity() * size_of::<(Key, Val)>(),
+            Kind::Bound(b) => size_of_val(&**b) + b.2.capacity() * size_of::<Val>(),
+            Kind::Big(b) => size_of_val(&**b),
+            Kind::Regex(r) => size_of::<Re>() + r.src.len() + r.flags.len(),
+            Kind::Map(t) | Kind::Set(t) => size_of::<Table>() + t.list.capacity() * 80 + t.bytes,
+            Kind::Iter(i) => size_of_val(&**i),
+            Kind::Gen(g) => size_of::<Gen>() + g.stack.capacity() * size_of::<Val>(),
+            Kind::Error(t) => size_of::<Trace>() + t.stack.capacity(),
+            // (its bytes can be those of others too: whoever makes them counts them)
+            Kind::Bson(b) => size_of_val(&**b),
+            Kind::Mongo(_, b) => b.len(),
+        }
+    }
+}
 impl Vm {
     /// Counts memory that a value takes.
     pub fn grow(&mut self, n: usize) -> R<()> {
@@ -85,7 +107,7 @@ impl Vm {
         Err { code: JS_INTERPRETER_FAILURE, msg: "e-runtime message : 'uncaught exception: out of memory', file : 'none', line : 0, column : 1".into(), extra: vec![] }.into()
     }
     pub fn make(&mut self, kind: Kind, proto: Id) -> R<Id> {
-        self.grow(size_of::<Obj>() + 16)?;
+        self.grow(size_of::<Obj>() + 16 + kind.holds())?;
         let o = Obj { proto, flags: 0, kind, props: vec![], find: None };
         let id = match self.free_objs.take() {
             Some(i) => {
@@ -243,19 +265,14 @@ impl Vm {
             let o = &mut self.objs[*i as usize];
             o.flags &= !MARK;
             self.bytes += size_of::<Obj>() + 16 + o.props.capacity() * size_of::<Prop>();
-            self.bytes += match &o.kind {
-                Kind::Array(a) => a.capacity() * size_of::<Val>(),
-                Kind::Map(t) | Kind::Set(t) => t.list.capacity() * 80 + t.bytes,
-                // all objects of a document can be in the same bytes, which count once
-                Kind::Bson(b) => match &b.src {
-                    Src::Own(b) if Arc::strong_count(b) == 1 || shared.insert(b.as_ptr()) => b.len(),
-                    _ => 0,
-                },
-                Kind::Mongo(_, b) => b.len(),
-                Kind::Gen(g) => g.stack.capacity() * size_of::<Val>(),
-                Kind::Func(_) => 96,
-                _ => 0,
-            };
+            self.bytes += o.kind.holds();
+            // all objects of a document can be in the same bytes, which count once
+            if let Kind::Bson(b) = &o.kind
+                && let Src::Own(b) = &b.src
+                && (Arc::strong_count(b) == 1 || shared.insert(b.as_ptr()))
+            {
+                self.bytes += b.len();
+            }
         }
         self.free_strs.sweep(&mut self.strs, marked, |s| s.keep || marked && s.mark, |s| s.s = Chars::Flat(Text::A(Box::new([]))));
         for i in &self.free_strs.kept {

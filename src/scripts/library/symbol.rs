@@ -20,7 +20,7 @@ pub(super) static SYMBOL_PROTO: &[Spec] = &[
 pub(super) static SYMBOL_STATICS: &[Spec] = &[
     f("for", 1, |js, _, a| {
         let s = js.to_string(a.at(js, 0))?;
-        let t = js.flat(s).clone();
+        let t = js.copy_of(s)?;
         if let Some(k) = js.vm.registry.get(&t) {
             return Ok(Sym(*k));
         }

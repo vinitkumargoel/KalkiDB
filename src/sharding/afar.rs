@@ -106,5 +106,5 @@ impl Elsewhere for Others {
 /// A session for commands of the server's own.
 pub fn session() -> Session {
     // it speaks for the server: from this machine, and has said hello
-    Session::new(std::sync::Arc::new(crate::commands::cmd::Who { addr: String::new(), about: Default::default() }), true, true)
+    Session::new(std::sync::Arc::new(crate::commands::cmd::Who { addr: String::new(), ..Default::default() }), true, true)
 }

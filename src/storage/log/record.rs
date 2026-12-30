@@ -1,6 +1,7 @@
 //! A record: how it lies in a segment, and the checksum that covers it.
-use crate::types::bson::{hash_bytes, rd32, rd64};
-use super::{Log, OP, PART, PATCH, RHDR, SEG, STAMP, SegInfo, splice};
+use crate::base::err::{INTERNAL_ERROR, Res, err};
+use crate::types::bson::{get, hash_bytes, rd32, rd64, validate};
+use super::{DEL, Log, OP, PART, PATCH, PUT, RHDR, SEG, STAMP, SegInfo, splice};
 use std::sync::atomic::Ordering::*;
 
 pub struct Rec<'a> {
@@ -23,6 +24,17 @@ impl<'a> Rec<'a> {
     pub fn extras(&self) -> &'a [u8] {
         &self.tail[..self.tail.len().saturating_sub(STAMP)]
     }
+    /// Refuses a record that another server has sent if what is in it cannot be read. Its checksum only shows that it is what they sent.
+    pub fn sound(&self) -> Res<()> {
+        let doc = |d: &[u8]| validate(d).is_ok_and(|v| v.len() == d.len());
+        let fine = match self.kind {
+            PUT => doc(self.data) && get(self.data, b"_id").is_some(),
+            DEL => self.data.is_empty() || doc(self.data) && get(self.data, b"_id").is_some(),
+            PATCH => splice::Steps::read(self.data).is_some(),
+            _ => self.data.is_empty() || doc(self.data),
+        };
+        if fine { Ok(()) } else { err(INTERNAL_ERROR, format!("a record from another member cannot be read (kind {}, collection {}, record {})", self.kind, self.coll, self.rid)) }
+    }
     /// The document, or {_id: ...} if the record tells only what is new in it.
     pub fn doc(&self) -> &'a [u8] {
         if self.kind == PATCH && !self.tail.is_empty() { splice::id_of(self.data) } else { self.data }
@@ -33,7 +45,7 @@ impl<'a> Rec<'a> {
     }
 }
 /// When and by whom a record was written, and what else its trailer holds (see oplog.rs).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Stamp {
     pub ts: u64,
     pub wall: i64,

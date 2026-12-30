@@ -6,7 +6,7 @@ mod logs;
 mod stored;
 
 use crate::base::err::*;
-use crate::commands::auth::{self, Check};
+use crate::commands::auth::Check;
 use crate::commands::cmd::{Cx, MAX_STRANGER, Server, Session};
 use crate::commands::rights::On;
 use crate::commands::{params, recent, status};
@@ -218,7 +218,7 @@ impl Ask<'_> {
         let holds = check.holds(pw);
         let Ok(cat) = srv.db.catalog() else { return wrong() };
         let mut sess = run::session(srv, NAME, peer, None);
-        let known = holds && auth::signed_in(&cat, &mut sess, (user.into(), db.into())).is_ok();
+        let known = holds && check.admit(&cat, &mut sess).is_ok();
         status::signed_in(check.mech.name(), false, Some(known));
         let Some(u) = cat.users.iter().find(|u| known && sess.ids == [u.id]).cloned() else { return wrong() };
         // (whoever looks up a cookie has the logins locked first, and then the catalog)

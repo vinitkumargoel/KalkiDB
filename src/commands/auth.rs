@@ -1,4 +1,5 @@
 //! Signing in: passwords (SCRAM), certificates, and from where users may come.
+use zeroize::Zeroizing;
 use crate::base::base64::unbase64;
 use crate::base::base64::base64;
 use crate::types::bson::*;
@@ -7,9 +8,11 @@ use crate::base::err::*;
 use crate::base::hash;
 use crate::commands::params;
 use crate::commands::rights;
-use crate::storage::people::User;
+pub use crate::storage::people::BY_CERT;
+use crate::storage::people::{MEMBER_ID, User};
 pub use crate::storage::people::passwords::{Cred, Mech};
 use crate::storage::store::Catalog;
+use std::time::{Duration, Instant};
 use aws_lc_rs::{constant_time, digest, hmac, pbkdf2};
 use std::net::IpAddr;
 use std::num::NonZeroU32;
@@ -19,7 +22,7 @@ use std::num::NonZeroU32;
 /// What the members of a replica set prove to each other that they know: a key of --keyFile.
 struct Key {
     text: String,
-    salted: Vec<u8>,
+    salted: Zeroizing<Vec<u8>>,
     cred: Cred,
 }
 /// Members offer the first, then the others, and take any of them. So the keys of a set can change while it runs.
@@ -29,9 +32,7 @@ fn keys() -> &'static [Key] {
 }
 /// Every member uses the same salt for all keys: when it is sent, the key is not known yet. Keys are random already.
 const KEY_SALT: &[u8; 28] = b"kalkidb: members' keys      ";
-/// The user that members sign in as.
-const MEMBER: (&str, &str) = ("__system", "local");
-const MEMBER_ID: [u8; 16] = [0xFF; 16];
+use crate::storage::txn::MEMBER;
 const KEY_ROUNDS: u32 = 15_000;
 /// Reads the key file, which nobody but its owner may be able to.
 pub fn read_key(path: &str) -> Result<(), String> {
@@ -64,11 +65,19 @@ fn key(path: &str, text: String) -> Result<Key, String> {
     let cred = Cred { rounds: KEY_ROUNDS, stored: m.hash(&m.hmac(&salted, b"Client Key")), server: m.hmac(&salted, b"Server Key"), salt };
     Ok(Key { text, salted, cred })
 }
-/// Signs in to another member. `ask` sends it a command and returns the answer.
-pub fn join(ask: &mut dyn FnMut(&[u8]) -> Res<Vec<u8>>) -> Res<()> {
+/// What a nonce has at its end when it was made for one encrypted connection.
+const BOUND: &str = "/kalkidb-tls/";
+/// Signs in to another member. `ask` sends it a command and returns the answer. `line`: what both ends of the encrypted connection to it
+/// have in common, and no other connection has. It goes into what is signed, so that nobody in between can use it for theirs.
+pub fn join(line: Option<[u8; 32]>, ask: &mut dyn FnMut(&[u8]) -> Res<Vec<u8>>) -> Res<()> {
     let mut last = Ok(());
     for k in keys() {
-        last = join_with(k, ask);
+        let mut nonce = base64(&random_bytes::<24>());
+        if let Some(l) = line {
+            nonce += BOUND;
+            nonce += &base64(&l);
+        }
+        last = join_with(k, &nonce, ask);
         // another member may know one of the others
         if last.as_ref().is_ok() || last.as_ref().is_err_and(|e| e.code != AUTHENTICATION_FAILED) {
             break;
@@ -76,18 +85,30 @@ pub fn join(ask: &mut dyn FnMut(&[u8]) -> Res<Vec<u8>>) -> Res<()> {
     }
     last
 }
-fn join_with(k: &Key, ask: &mut dyn FnMut(&[u8]) -> Res<Vec<u8>>) -> Res<()> {
+fn join_with(k: &Key, nonce: &str, ask: &mut dyn FnMut(&[u8]) -> Res<Vec<u8>>) -> Res<()> {
     let m = Mech::Sha256;
     let salted = |salt: &[u8], rounds| if salt == k.cred.salt && rounds == KEY_ROUNDS { k.salted.clone() } else { m.stretch(k.text.as_bytes(), salt, rounds) };
-    prove(m, MEMBER, &salted, ask)
+    prove(m, MEMBER, nonce, &salted, ask)
 }
 /// Signs in to a server as one of its users, who is of the database `db`.
 pub fn sign_in(m: Mech, user: &str, db: &str, pw: &str, ask: &mut dyn FnMut(&[u8]) -> Res<Vec<u8>>) -> Res<()> {
     let secret = m.secret(user, pw, false)?;
-    prove(m, (user, db), &|salt, rounds| m.stretch(secret.as_bytes(), salt, rounds), ask)
+    prove(m, (user, db), &base64(&random_bytes::<24>()), &|salt, rounds| m.stretch(secret.as_bytes(), salt, rounds), ask)
+}
+/// Fewer rounds make a password that is asked for easy to guess for whoever asked. RFC 7677 has this as the least.
+const LEAST_ROUNDS: u32 = 4096;
+/// The nonce, the salt and the rounds that a server answers with: these three in this order, as an extension that is not understood
+/// must not be passed over, with something of its own in the nonce.
+fn said_first(first: &str, own: &str) -> Option<(String, Vec<u8>, u32)> {
+    let mut p = first.split(',');
+    let (nonce, salt, rounds) = (p.next()?.strip_prefix("r=")?, p.next()?.strip_prefix("s=")?, p.next()?.strip_prefix("i=")?);
+    let rounds = rounds.parse().ok().filter(|n| (LEAST_ROUNDS..=1_000_000).contains(n))?;
+    let fine = p.next().is_none() && nonce.strip_prefix(own).is_some_and(|n| n.len() >= 8);
+    fine.then_some((nonce.into(), unbase64(salt).filter(|s| !s.is_empty())?, rounds))
 }
 /// Proves to the other side that a secret is known, and has it prove the same. `salted` stretches the secret.
-fn prove(m: Mech, (user, db): (&str, &str), salted: &dyn Fn(&[u8], u32) -> Vec<u8>, ask: &mut dyn FnMut(&[u8]) -> Res<Vec<u8>>) -> Res<()> {
+#[allow(clippy::type_complexity)]
+fn prove(m: Mech, (user, db): (&str, &str), own: &str, salted: &dyn Fn(&[u8], u32) -> Zeroizing<Vec<u8>>, ask: &mut dyn FnMut(&[u8]) -> Res<Vec<u8>>) -> Res<()> {
     let mut id = 1;
     let mut send = |name: &str, msg: &str| -> Res<(String, bool)> {
         let d = ask(&crate::types::bson::doc(|o| {
@@ -106,14 +127,9 @@ fn prove(m: Mech, (user, db): (&str, &str), salted: &dyn Fn(&[u8], u32) -> Vec<u
         id = opt_int(&d, "conversationId", 1) as i32;
         Ok((text(&d)?, opt_bool(&d, "done", false)))
     };
-    let bare = format!("n={},r={}", user.replace('=', "=3D").replace(',', "=2C"), base64(&random_bytes::<24>()));
+    let bare = format!("n={},r={own}", user.replace('=', "=3D").replace(',', "=2C"));
     let (first, _) = send("saslStart", &format!("n,,{bare}"))?;
-    let part = |k: &str| first.split(',').find_map(|p| p.strip_prefix(k)).unwrap_or("");
-    let nonce = part("r=");
-    if !nonce.starts_with(&bare[bare.rfind("r=").unwrap() + 2..]) {
-        return auth_failed();
-    }
-    let (Some(salt), Some(rounds)) = (unbase64(part("s=")), part("i=").parse().ok().filter(|n| (1..=1_000_000).contains(n))) else { return auth_failed() };
+    let Some((nonce, salt, rounds)) = said_first(&first, own) else { return auth_failed() };
     let salted = salted(&salt, rounds);
     let client = m.hmac(&salted, b"Client Key");
     let rest = format!("c=biws,r={nonce}");
@@ -160,22 +176,22 @@ impl Mech {
         };
         digest::digest(a, p).as_ref().to_vec()
     }
-    fn stretch(self, secret: &[u8], salt: &[u8], rounds: u32) -> Vec<u8> {
+    fn stretch(self, secret: &[u8], salt: &[u8], rounds: u32) -> Zeroizing<Vec<u8>> {
         let a = match self {
             Mech::Sha1 => pbkdf2::PBKDF2_HMAC_SHA1,
             Mech::Sha256 => pbkdf2::PBKDF2_HMAC_SHA256,
         };
-        let mut o = vec![0; self.len()];
+        let mut o = Zeroizing::new(vec![0; self.len()]);
         pbkdf2::derive(a, NonZeroU32::new(rounds).unwrap(), salt, secret, &mut o);
         o
     }
-    /// The text that is stretched.
-    fn secret(self, user: &str, pw: &str, digested: bool) -> Res<String> {
-        Ok(match self {
+    /// The text that is stretched. It doesn't stay in memory afterwards.
+    fn secret(self, user: &str, pw: &str, digested: bool) -> Res<Zeroizing<String>> {
+        Ok(Zeroizing::new(match self {
             Mech::Sha1 if digested => pw.to_string(),
-            Mech::Sha1 => hash::hex(&hash::md5(format!("{user}:mongo:{pw}").as_bytes())),
+            Mech::Sha1 => hash::hex(&hash::md5(Zeroizing::new(format!("{user}:mongo:{pw}")).as_bytes())),
             Mech::Sha256 => prepare(pw)?,
-        })
+        }))
     }
     /// What to keep of a new password. `digested`: the client has already hashed it with the user's name.
     pub fn secrets(self, user: &str, pw: &str, digested: bool) -> Res<Cred> {
@@ -184,6 +200,10 @@ impl Mech {
         let p = self.stretch(secret.as_bytes(), &salt, self.rounds());
         Ok(Cred { rounds: self.rounds(), salt, stored: self.hash(&self.hmac(&p, b"Client Key")), server: self.hmac(&p, b"Server Key") })
     }
+}
+/// What clients of old make of no password at all.
+pub fn empty_digest(user: &str) -> String {
+    hash::hex(&hash::md5(format!("{user}:mongo:").as_bytes()))
 }
 fn prepare(pw: &str) -> Res<String> {
     let bad = |why| err(50692, format!("Error preflighting normalization: {why}"));
@@ -196,9 +216,22 @@ fn prepare(pw: &str) -> Res<String> {
         Err(_) => bad("U_STRINGPREP_PROHIBITED_ERROR"),
     }
 }
+/// One of the users there are, for a name that nobody has: always the same one for a name while the users stay. What a server says to a
+/// sign-in tells which ways a user has and how many rounds, so a name that is made up has to look like one that is not.
+fn stand_in<'a>(cat: &'a Catalog, db: &str, user: &str) -> Option<&'a User> {
+    let name = Mech::Sha256.hmac(&cat.secret(), format!("{db}.{user}").as_bytes());
+    let name = u128::from_le_bytes(*name.first_chunk().unwrap());
+    // the one that comes out highest, so that a new user changes this for few names
+    let place = |u: &&User| {
+        let x = name ^ u128::from_le_bytes(u.id);
+        ((x as u64 | 1) as u128 * ((x >> 64) as u64 ^ 0x9E37_79B9_7F4A_7C15) as u128) >> 32 & u64::MAX as u128
+    };
+    cat.users.iter().filter(|u| u.db != "$external").max_by_key(place)
+}
 fn made_up(cat: &Catalog, db: &str, user: &str, mech: Mech) -> Cred {
     let fake = Mech::Sha256.hmac(&cat.secret(), format!("{}.{db}.{user}", mech.name()).as_bytes());
-    Cred { rounds: mech.rounds(), salt: fake[..mech.len() - 4].to_vec(), stored: vec![0; mech.len()], server: vec![0; mech.len()] }
+    let rounds = stand_in(cat, db, user).and_then(|u| u.cred(mech)).map_or(mech.rounds(), |c| c.rounds);
+    Cred { rounds, salt: fake[..mech.len() - 4].to_vec(), stored: vec![0; mech.len()], server: vec![0; mech.len()] }
 }
 
 /// What it takes to check a password that is given as it is, as browsers do. It is the same work for a user there is not.
@@ -206,24 +239,39 @@ pub struct Check {
     pub mech: Mech,
     user: String,
     cred: Cred,
-    real: bool,
+    /// None: there is no such user.
+    id: Option<[u8; 16]>,
 }
 impl Check {
     pub fn of(cat: &Catalog, db: &str, user: &str) -> Check {
         let found = cat.users.iter().find(|u| u.db == db && u.name == user && db != "$external");
         let known = [Mech::Sha256, Mech::Sha1].into_iter().filter(|m| params::admits(m.name())).find_map(|m| Some((m, found?.cred(m)?.clone())));
-        let real = known.is_some();
+        let id = known.as_ref().and(found).map(|u| u.id);
         let (mech, cred) = known.unwrap_or_else(|| (Mech::Sha256, made_up(cat, db, user, Mech::Sha256)));
-        Check { mech, user: user.into(), cred, real }
+        Check { mech, user: user.into(), cred, id }
     }
     pub fn holds(&self, pw: &str) -> bool {
         let Ok(secret) = self.mech.secret(&self.user, pw, false) else { return false };
         let p = self.mech.stretch(secret.as_bytes(), &self.cred.salt, self.cred.rounds);
         let key = self.mech.hash(&self.mech.hmac(&p, b"Client Key"));
-        constant_time::verify_slices_are_equal(&key, &self.cred.stored).is_ok() && self.real
+        constant_time::verify_slices_are_equal(&key, &self.cred.stored).is_ok() && self.id.is_some()
+    }
+    /// Signs the user in, after `holds` has found the password to be right.
+    pub fn admit(&self, cat: &Catalog, sess: &mut Session) -> Res<()> {
+        let Some(id) = self.id else { return auth_failed() };
+        signed_in(cat, sess, &id, &|u| u.cred(self.mech) == Some(&self.cred))
     }
 }
 
+/// Who a sign-in is for.
+#[derive(Clone, Copy, PartialEq)]
+enum Asker {
+    Nobody,
+    Member,
+    User([u8; 16]),
+}
+/// So long may a sign-in take.
+const PATIENCE: Duration = Duration::from_secs(60);
 /// One sign-in under way.
 pub struct Scram {
     pub mech: Mech,
@@ -236,7 +284,8 @@ pub struct Scram {
     cred: Cred,
     /// Any of these will do as well.
     more: Vec<Cred>,
-    real: bool,
+    who: Asker,
+    began: Instant,
     /// The client does without the empty message that otherwise ends the exchange.
     short: bool,
     /// The proof was right; the empty message is still to come.
@@ -258,7 +307,8 @@ fn text(d: &[u8]) -> Res<String> {
     String::from_utf8(p).or_else(|_| auth_failed())
 }
 impl Scram {
-    pub fn start(cat: &Catalog, db: &str, body: &[u8], o: &mut Vec<u8>) -> Res<Scram> {
+    /// `line`: what the other end of an encrypted connection has in common with this one.
+    pub fn start(cat: &Catalog, db: &str, line: Option<[u8; 32]>, body: &[u8], o: &mut Vec<u8>) -> Res<Scram> {
         let mech = match opt_str(body, "mechanism") {
             Some(m) => match Mech::of(m) {
                 Some(m) if params::admits(m.name()) => m,
@@ -284,17 +334,27 @@ impl Scram {
         }
         let user = user.replace('\0', "=");
         let own = if (&user[..], db) == MEMBER && mech == Mech::Sha256 { keys() } else { &[] };
-        let cred = match cat.users.iter().find(|u| u.db == db && u.name == user) {
+        // nobody else has the members' name, whatever the catalog says
+        let member = (&user[..], db) == MEMBER;
+        if member && nonce.split_once(BOUND).is_some_and(|(_, l)| line.is_none_or(|own| base64(&own) != l)) {
+            return auth_failed(); // it was meant for another connection
+        }
+        let found = cat.users.iter().find(|u| u.db == db && u.name == user && !member);
+        let cred = match found.or_else(|| stand_in(cat, db, &user).filter(|_| !member)) {
             Some(u) if u.db == "$external" => return auth_failed(),
             Some(u) if u.cred(mech).is_none() => return err(MECHANISM_UNAVAILABLE, format!("Unable to use {0} based authentication for user without any {0} credentials registered", mech.name())),
-            u => u.and_then(|u| u.cred(mech)).or(own.first().map(|k| &k.cred)).cloned(),
+            _ => found.and_then(|u| u.cred(mech)).or(own.first().map(|k| &k.cred)).cloned(),
         };
-        let real = cred.is_some();
+        let who = match found {
+            Some(u) => Asker::User(u.id),
+            None if cred.is_some() => Asker::Member,
+            None => Asker::Nobody,
+        };
         // An unknown user gets the same answer with a made-up but steady salt, so names cannot be tried out.
         let cred = cred.unwrap_or_else(|| made_up(cat, db, &user, mech));
         let nonce = format!("{nonce}{}", base64(&random_bytes::<24>()));
         let first = format!("r={nonce},s={},i={}", base64(&cred.salt), cred.rounds);
-        let s = Scram { mech, early: false, db: db.into(), nonce, said: format!("{bare},{first}"), cred, more: own.iter().skip(1).map(|k| k.cred.clone()).collect(), real, user, short: opt_bool(opt_doc(body, "options"), "skipEmptyExchange", false), ok: false };
+        let s = Scram { mech, early: false, db: db.into(), nonce, said: format!("{bare},{first}"), cred, more: own.iter().skip(1).map(|k| k.cred.clone()).collect(), who, began: Instant::now(), user, short: opt_bool(opt_doc(body, "options"), "skipEmptyExchange", false), ok: false };
         o.i32("conversationId", 1);
         o.bool("done", false);
         o.raw(BIN, b"payload", &payload(first.as_bytes()));
@@ -303,6 +363,9 @@ impl Scram {
     /// Checks the proof. True once the conversation is over.
     pub fn step(&mut self, body: &[u8], o: &mut Vec<u8>) -> Res<bool> {
         let msg = text(body)?;
+        if self.began.elapsed() > PATIENCE {
+            return auth_failed();
+        }
         match get(body, b"conversationId") {
             None => return crate::base::err::missing("saslContinue.conversationId"),
             Some(c) if !matches!(c.t, I32 | I64) => return err(TYPE, format!("BSON field 'saslContinue.conversationId' is the wrong type '{}', expected type 'int'", type_name(c.t))),
@@ -329,16 +392,30 @@ impl Scram {
             constant_time::verify_slices_are_equal(&self.mech.hash(&key), &c.stored).is_ok()
         };
         let Some(cred) = [&self.cred].into_iter().chain(&self.more).find(fits) else { return auth_failed() };
-        if nonce != self.nonce || !self.real {
+        if nonce != self.nonce || self.who == Asker::Nobody {
             return auth_failed();
         }
-        self.ok = true;
         o.bool("done", self.short);
         o.raw(BIN, b"payload", &payload(format!("v={}", base64(&self.mech.hmac(&cred.server, all.as_bytes()))).as_bytes()));
+        self.ok = true;
         Ok(self.short)
     }
     pub fn who(&self) -> (String, String) {
         (self.user.clone(), self.db.clone())
+    }
+    /// Signs in whoever has proved who they are. The password may have been changed since the first message, or the user dropped and made
+    /// again: it counts only if this very user still has it.
+    pub fn admit(&self, cat: &Catalog, sess: &mut Session) -> Res<()> {
+        match self.who {
+            _ if !self.ok => auth_failed(),
+            Asker::Nobody => auth_failed(),
+            Asker::Member if sess.ids.iter().all(is_member) => {
+                be_member(sess);
+                Ok(())
+            }
+            Asker::Member => auth_failed(),
+            Asker::User(id) => signed_in(cat, sess, &id, &|u| u.cred(self.mech) == Some(&self.cred)),
+        }
     }
 }
 
@@ -380,26 +457,20 @@ pub fn admits(cat: &Catalog, u: &User, client: IpAddr, server: IpAddr) -> bool {
 pub fn be_member(s: &mut Session) {
     (s.users, s.ids, s.ver) = (vec![(MEMBER.0.into(), MEMBER.1.into())], vec![MEMBER_ID], 0);
 }
-/// Records that a user has proved who they are.
-pub fn signed_in(cat: &Catalog, sess: &mut Session, who: (String, String)) -> Res<()> {
-    if (&who.0[..], &who.1[..]) == MEMBER && !keys().is_empty() && sess.ids.iter().all(is_member) {
-        (sess.users, sess.ids, sess.ver) = (vec![who], vec![MEMBER_ID], 0);
-        return Ok(());
-    }
-    let Some(u) = cat.users.iter().find(|u| u.name == who.0 && u.db == who.1) else { return auth_failed() };
+/// Records that a user has proved who they are. `still`: does what proved it hold as the user is now?
+fn signed_in(cat: &Catalog, sess: &mut Session, id: &[u8; 16], still: &dyn Fn(&User) -> bool) -> Res<()> {
+    let Some(u) = cat.users.iter().find(|u| u.id == *id && (&u.name[..], &u.db[..]) != MEMBER && still(u)) else { return auth_failed() };
     if !admits(cat, u, sess.client, sess.server) {
         return auth_failed();
     }
     if sess.ids.iter().any(|id| *id != u.id) {
         return auth_failed(); // a connection has one user at a time
     }
-    sess.users = vec![who];
+    sess.users = vec![(u.name.clone(), u.db.clone())];
     sess.ids = vec![u.id];
     sess.ver = 0;
     Ok(())
 }
-/// The id of someone whose certificate gives the rights: no user has it.
-pub const BY_CERT: [u8; 16] = [0; 16];
 /// Signs in with the certificate that the connection was made with.
 pub fn certificate(cat: &Catalog, sess: &mut Session, db: &str, asked: Option<&str>) -> Res<String> {
     let Some(c) = sess.cert.as_ref().filter(|c| db == "$external" && params::admits(X509) && asked.is_none_or(|a| a.is_empty() || a == c.name)) else { return auth_failed() };
@@ -411,10 +482,8 @@ pub fn certificate(cat: &Catalog, sess: &mut Session, db: &str, asked: Option<&s
         (sess.users, sess.ids, sess.ver) = (vec![(name.clone(), db.into())], vec![BY_CERT], 0);
         return Ok(name);
     }
-    if !cat.users.iter().any(|u| u.db == db && u.name == name) {
-        return err(USER_NOT_FOUND, format!("Could not find user \"{name}\" for db \"$external\""));
-    }
-    signed_in(cat, sess, (name.clone(), db.into()))?;
+    let Some(u) = cat.users.iter().find(|u| u.db == db && u.name == name) else { return err(USER_NOT_FOUND, format!("Could not find user \"{name}\" for db \"$external\"")) };
+    signed_in(cat, sess, &u.id, &|_| true)?;
     Ok(name)
 }
 /// Signs in with the certificate by saslStart: the one step is empty, because the handshake has proved it all.
@@ -437,9 +506,10 @@ pub fn mechs(cat: &Catalog, name: &str) -> Res<Vec<&'static str>> {
     if db == "$external" && params::admits(X509) {
         return Ok(vec![X509]);
     }
-    Ok(match cat.users.iter().find(|u| u.db == db && u.name == user) {
+    // no telling that there is no such user
+    Ok(match cat.users.iter().find(|u| u.db == db && u.name == user).or_else(|| stand_in(cat, db, user)) {
         Some(u) => u.mechs().into_iter().filter(|m| params::admits(m)).collect(),
-        None => Mech::ALL.map(Mech::name).into_iter().filter(|m| params::admits(m)).collect(), // no telling that there is no such user
+        None => Mech::ALL.map(Mech::name).into_iter().filter(|m| params::admits(m)).collect(),
     })
 }
 

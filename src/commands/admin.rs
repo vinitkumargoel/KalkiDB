@@ -26,6 +26,7 @@ mod indexes;
 mod listing;
 mod operations;
 pub(super) mod profile;
+pub mod guesses;
 mod signin;
 mod sizes;
 mod views;

@@ -144,7 +144,7 @@ classes! {
         }
         let t = match a.at(js, 0) {
             Undef => Text::new(""),
-            v => { let s = js.to_string(v)?; js.flat(s).clone() }
+            v => { let s = js.to_string(v)?; js.copy_of(s)? }
         };
         Ok(Sym(js.symbol(t)))
     })), SYMBOL_PROTO, SYMBOL_STATICS, OBJECT;

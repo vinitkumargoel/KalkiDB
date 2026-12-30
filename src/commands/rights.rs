@@ -14,6 +14,26 @@ pub enum On<'a> {
     /// Everything there is, which takes a right on any resource
     All,
 }
+/// The same, kept for later: what a cursor needs again for each further batch.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Place {
+    Ns(String, String),
+    Db(String),
+    Cluster,
+    All,
+    /// Any right on anything in this database.
+    In(String),
+}
+impl Place {
+    pub fn of(on: &On) -> Place {
+        match on {
+            On::Ns(d, c) => Place::Ns(d.to_string(), c.to_string()),
+            On::Db(d) => Place::Db(d.to_string()),
+            On::Cluster => Place::Cluster,
+            On::All => Place::All,
+        }
+    }
+}
 impl Target {
     fn covers(&self, on: &On) -> bool {
         // "every database" leaves the server's own ones out

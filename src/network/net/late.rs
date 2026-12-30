@@ -105,7 +105,7 @@ impl Loop {
                 _ => w.job,
             };
             match r {
-                Outcome::Packs(lsn, kind) => self.pool.give(&self.srv, Task::packs(&self.me, fd, sess, out, Packs { kind, lsn, wrote: work::has_written(), tail: owed::tail() })),
+                Outcome::Packs(lsn, kind) => self.pool.give(&self.srv, Task::packs(&self.srv, &self.me, fd, sess, out, Packs { kind, lsn, wrote: work::has_written(), tail: owed::tail() })),
                 r => self.land(Back::of(&self.srv, fd, sess, msg, r, out)),
             }
         }
@@ -160,10 +160,10 @@ impl Loop {
                     s.seen = if s.calm() { self.turn } else { self.news };
                     c.sleeps = Some(s);
                     self.away += 1;
-                    self.pool.give(&self.srv, Task::new(&self.me, fd, sess, m, Some(until)));
+                    self.pool.give(&self.srv, Task::new(&self.srv, &self.me, fd, sess, m, Some(until)));
                     continue;
                 }
-                Outcome::Packs(lsn, kind) => self.pool.give(&self.srv, Task::packs(&self.me, fd, sess, out, Packs { kind, lsn, wrote, tail: owed::tail() })),
+                Outcome::Packs(lsn, kind) => self.pool.give(&self.srv, Task::packs(&self.srv, &self.me, fd, sess, out, Packs { kind, lsn, wrote, tail: owed::tail() })),
                 Outcome::Close => {
                     c.sess = Some(sess);
                     self.close(fd);

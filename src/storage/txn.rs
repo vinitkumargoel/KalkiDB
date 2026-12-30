@@ -8,7 +8,7 @@ use crate::storage::oplog::{self, SessionPart, TXN};
 use crate::storage::store::Db;
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,8 @@ const IDLE: Duration = Duration::from_secs(30 * 60);
 pub static LIFETIME: AtomicU64 = AtomicU64::new(60);
 /// Milliseconds a transaction waits for a collection that is being dropped or renamed; -1: as long as it takes.
 pub static LOCK_WAIT: AtomicI64 = AtomicI64::new(5);
+/// So many transactions may be open at a time.
+pub static MOST_OPEN: AtomicUsize = AtomicUsize::new(10_000);
 
 /// Bytes that Sessions::export() writes for a statement, and how many of these one record of the log takes.
 const ROW: usize = 72;
@@ -109,6 +111,20 @@ pub struct Open {
     pub api: String,
     /// What it keeps for others until it ends: on a shard, the right to be where it wrote, which goes back when these are dropped.
     pub keeps: Vec<Box<dyn Any + Send>>,
+    pub _counts: Option<Counts>,
+}
+/// Counts an open transaction for as long as it is one.
+pub struct Counts(Arc<AtomicUsize>);
+impl Counts {
+    /// None: `most` are open already.
+    fn one(all: &Arc<AtomicUsize>, most: usize) -> Option<Counts> {
+        all.try_update(Relaxed, Relaxed, |n| (n < most).then_some(n + 1)).ok().map(|_| Counts(all.clone()))
+    }
+}
+impl Drop for Counts {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
 }
 /// What operators are told of an open transaction.
 #[derive(Clone, Copy)]
@@ -146,6 +162,8 @@ pub struct State {
     about: About,
     /// Its transaction is to end as soon as the running command does.
     pub doomed: bool,
+    /// Its client has ended the session, which is forgotten when the running command is through with it.
+    pub ended: bool,
     pub used: Instant,
 }
 pub type Shared = Arc<Mutex<State>>;
@@ -158,6 +176,8 @@ pub struct Sessions {
     pub aborted: AtomicU64,
     pub promises: Promises,
     swept: AtomicU64,
+    /// Open transactions.
+    open: Arc<AtomicUsize>,
 }
 /// Cuts what Sessions::export() wrote into pieces that each fit into a record. In one piece, a million statements that clients may
 /// still repeat were more than a data file holds, and no member could make its first copy.
@@ -171,8 +191,13 @@ impl Sessions {
     fn part(&self, k: &Key) -> &Mutex<HashMap<Key, Shared>> {
         &self.parts[(k[0] ^ k[7]) as usize % 16]
     }
+    /// Is there no place for this session? What is known of one is kept for half an hour, or a repeated write could run twice, so nothing
+    /// but this limits them. Only for what clients ask for: what the log says of a session has to be known.
+    pub fn full(&self, k: &Key, most: impl FnOnce() -> usize) -> bool {
+        !self.part(k).lock().unwrap().contains_key(k) && self.parts.iter().map(|p| p.lock().unwrap().len()).sum::<usize>() >= most()
+    }
     pub fn get(&self, k: &Key) -> Shared {
-        self.part(k).lock().unwrap().entry(*k).or_insert_with(|| Arc::new(Mutex::new(State { num: -1, kind: Kind::None, busy: false, began: None, about: About { level: "", at: 0, active: Duration::ZERO, turn: Instant::now() }, doomed: false, used: Instant::now() }))).clone()
+        self.part(k).lock().unwrap().entry(*k).or_insert_with(|| Arc::new(Mutex::new(State { num: -1, kind: Kind::None, busy: false, began: None, about: About { level: "", at: 0, active: Duration::ZERO, turn: Instant::now() }, doomed: false, ended: false, used: Instant::now() }))).clone()
     }
     /// Takes note of a write that another member made, or that the log holds from earlier.
     pub fn saw(&self, s: &Stamp, extras: &[u8]) {
@@ -355,10 +380,21 @@ impl Sessions {
     }
     /// Forgets a session its client has ended. An open transaction goes on until it is committed or its time is up, as in MongoDB.
     pub fn forget(&self, k: &Key) {
+        self.forget_held(k, 0);
+    }
+    /// `held`: so many are known to have the session in hand and to be through with it. If somebody else has, nothing is forgotten: a
+    /// command that runs has its transaction or its writes with it, and gives them back to a session that all can still find.
+    fn forget_held(&self, k: &Key, held: usize) {
         let mut p = self.part(k).lock().unwrap();
+        let Some(s) = p.get(k) else { return };
+        let free = Arc::strong_count(s) <= 1 + held;
+        let mut st = s.lock().unwrap();
         // what a retry would need stays until the session expires
-        if p.get(k).is_some_and(|s| matches!(s.lock().unwrap().kind, Kind::None | Kind::Aborted)) {
+        if free && !st.busy && st.began.is_none() && matches!(st.kind, Kind::None | Kind::Aborted) {
+            drop(st);
             p.remove(k);
+        } else {
+            st.ended = true;
         }
     }
     /// The documents of config.transactions: the last write of each session.
@@ -437,12 +473,20 @@ pub fn abort(db: &Db, o: &Open) {
     db.sessions.aborted.fetch_add(1, Relaxed);
 }
 
-/// A session's key: the id that a command gives, and the user it belongs to, of those who are signed in on the connection.
+/// The user that members of a cluster sign in as. No other user may be called that.
+pub const MEMBER: (&str, &str) = ("__system", "local");
+
+/// A session's key: the id that a command gives, and the user it belongs to: whoever is signed in on the connection, or, if that is
+/// a router, the one of its users that it names.
 pub fn key(users: &[(String, String)], lsid: &[u8]) -> Res<Key> {
     let Some(id) = get(lsid, b"id").filter(|e| e.t == BIN && e.v.len() == 21 && e.v[4] == 4) else { return err(PARSE, "BSON field 'lsid.id' is missing or not a UUID") };
     let mut k = [0; 48];
     k[..16].copy_from_slice(&id.v[5..]);
-    k[16..].copy_from_slice(&user_of(users));
+    let named = get(lsid, b"uid").filter(|u| u.t == BIN && u.v.len() == 37 && users.first().is_some_and(|u| (&u.0[..], &u.1[..]) == MEMBER));
+    match named {
+        Some(u) => k[16..].copy_from_slice(&u.v[5..]),
+        None => k[16..].copy_from_slice(&user_of(users)),
+    }
     Ok(k)
 }
 /// How a session's key names its user.

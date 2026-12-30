@@ -366,6 +366,12 @@ pub fn open(cx: &mut Cx, body: &[u8], from: &El, dry: bool) -> Res<Job> {
     }
     Ok(Job { agg, stages, inline, result: if to.other { V::own(DOC, o) } else { V::str(to.coll).owned() } })
 }
+/// At a router: the rights that explaining this one takes, for its shards ask no further.
+pub fn may_explain(cx: &mut Cx, b: &[u8]) -> Res<()> {
+    let out = get(b, b"out").unwrap_or(El::MISSING);
+    let to = target(&out, cx.db)?;
+    if to.mode == Mode::Inline { Ok(()) } else { allowed(cx, &to, &out) }
+}
 /// May the results go where they are to go?
 fn allowed(cx: &mut Cx, to: &Target, out: &El) -> Res<()> {
     let sharded = to.mode != Mode::Replace && cx.srv.reader().map(|e| e.sharded(&format!("{}.{}", to.db, to.coll))).transpose()?.flatten().is_some();
@@ -385,6 +391,9 @@ fn allowed(cx: &mut Cx, to: &Target, out: &El) -> Res<()> {
     }
     for act in ["insert", if to.mode == Mode::Replace { "remove" } else { "update" }] {
         cx.need(On::Ns(to.db, to.coll), act)?;
+    }
+    if opt_bool(cx.body, "bypassDocumentValidation", false) {
+        cx.need(On::Ns(to.db, to.coll), "bypassDocumentValidation")?;
     }
     let ns = format!("{}.{}", to.db, to.coll);
     let far = cx.srv.reader().map(|e| listed(&**e, to.db, to.coll)).transpose()?.flatten();

@@ -44,6 +44,7 @@ impl Copied {
     }
     /// Writes down a group of records.
     pub(super) fn records(&mut self, log: &Log, g: &[Rec]) -> Res<()> {
+        g.iter().try_for_each(Rec::sound)?;
         if let [r] = g
             && r.kind == PATCH
         {

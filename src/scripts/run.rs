@@ -30,7 +30,8 @@ pub struct Frame {
 const MAX_FRAMES: usize = 20_000;
 /// Values on the stack.
 const MAX_STACK: usize = 2 << 20;
-/// Library functions inside script functions inside library functions. A thread's stack has room for several times this.
+/// Library functions inside script functions inside library functions. Most take little of the thread's stack; those that take much end
+/// before this, by `threads::deep`.
 const MAX_NEST: u32 = 1000;
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mode {

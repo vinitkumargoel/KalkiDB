@@ -118,6 +118,10 @@ pub fn private_to_append(p: &Path) -> io::Result<File> {
 pub fn private_dirs(p: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(p)
 }
+/// Makes a directory only this user can look into. It must not be there yet.
+pub fn new_private_dir(p: &Path) -> io::Result<()> {
+    DirBuilder::new().mode(0o700).create(p)
+}
 /// A file for where there has to be one and none is meant.
 pub fn no_file() -> io::Result<File> {
     File::open("/dev/null")
@@ -199,6 +203,26 @@ pub unsafe fn hide(at: *mut u8, n: usize) -> io::Result<()> {
 pub unsafe fn use_stack(at: *mut u8, n: usize) -> io::Result<()> {
     // SAFETY: the caller sees to it.
     check(unsafe { libc::mprotect(at.cast(), n, libc::PROT_READ | libc::PROT_WRITE) })
+}
+/// Where the stack of this thread ends, and its size.
+pub fn stack() -> (usize, usize) {
+    let (mut at, mut size) = (std::ptr::null_mut(), 0);
+    // SAFETY: asks about the thread that runs this, and frees what was made for the answer.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let mut a = std::mem::zeroed();
+        if libc::pthread_getattr_np(libc::pthread_self(), &mut a) == 0 {
+            libc::pthread_attr_getstack(&a, &mut at, &mut size);
+            libc::pthread_attr_destroy(&mut a);
+        }
+    }
+    // SAFETY: asks about the thread that runs this.
+    #[cfg(target_os = "macos")]
+    unsafe {
+        size = libc::pthread_get_stacksize_np(libc::pthread_self());
+        at = libc::pthread_get_stackaddr_np(libc::pthread_self()).wrapping_byte_sub(size);
+    }
+    (at as usize, size)
 }
 /// Gives address space back.
 /// # Safety

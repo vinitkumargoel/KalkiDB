@@ -16,6 +16,13 @@ pub struct Keeps {
     pub secret: &'static str,
 }
 pub const KEEPS: Keeps = Keeps { user: "s3.", field: "s3", secret: "secret" };
+/// Ids that no user has: they stand for other members, and for someone whose certificate gives the rights.
+pub const MEMBER_ID: [u8; 16] = [0xFF; 16];
+pub const BY_CERT: [u8; 16] = [0; 16];
+/// The id of a user that came without one, or with one of those: the same on every member and after every start.
+fn steady_id(db: &str, name: &str) -> [u8; 16] {
+    crate::base::hash::md5(format!("{db}.{name}").as_bytes())
+}
 
 #[derive(Clone)]
 pub struct User {
@@ -120,12 +127,12 @@ impl User {
         let c = opt_doc(d, "credentials");
         let cred = |m: Mech| get(c, m.name().as_bytes()).map_or(Some(None), |x| Cred::parse(x.v, m).map(Some));
         let (db, name) = (opt_str(d, "db")?.to_string(), opt_str(d, "user").filter(|n| !n.is_empty())?.to_string());
-        let id = get(d, b"userId").filter(|u| u.t == BIN).and_then(|u| uuid_in(&u));
+        let id = get(d, b"userId").filter(|u| u.t == BIN).and_then(|u| uuid_in(&u)).filter(|id| ![MEMBER_ID, BY_CERT].contains(id));
         let limits = get(d, b"authenticationRestrictions").map_or(Some(vec![]), |l| limits("createUser", &l).ok())?;
         let late = iter(d).position(|e| e.key == b"authenticationRestrictions") > iter(d).position(|e| e.key == b"roles");
         let u = User {
             late,
-            id: id.unwrap_or_else(random_bytes),
+            id: id.unwrap_or_else(|| steady_id(&db, &name)),
             sha1: cred(Mech::Sha1)?,
             sha256: cred(Mech::Sha256)?,
             roles: read_roles(d),
@@ -206,7 +213,7 @@ fn old_user(d: &[u8]) -> Option<User> {
     let bin = |k: &[u8]| Some(get(d, k)?.v.get(5..)?.to_vec());
     let (db, name) = (opt_str(d, "db")?.to_string(), opt_str(d, "user")?.to_string());
     let c = Cred { rounds: opt_int(d, "iter", 0) as u32, salt: bin(b"salt")?, stored: bin(b"stored")?, server: bin(b"server")? };
-    let id = crate::base::hash::md5(format!("{db}.{name}").as_bytes()); // the same after every start
+    let id = steady_id(&db, &name);
     Some(User { id, sha1: None, sha256: Some(c), roles: read_roles(d), custom: opt_doc(d, "custom").to_vec(), limits: vec![], late: false, db, name })
 }
 /// How the catalog and the replication log keep them.

@@ -4,7 +4,7 @@ The image is `ghcr.io/vinitkumargoel/kalkidb`, for Linux on x86-64. It is 14 MB 
 
 | Tag | What you get |
 | --- | --- |
-| `0.1.1` | this version. Use this one in production, and change it when you decide to |
+| `0.1.71` | this version. Use this one in production, and change it when you decide to |
 | `0.1` | the newest `0.1.x` |
 | `latest` | the newest version |
 
@@ -35,7 +35,8 @@ The server runs as user 65532, so that user has to be able to read the password 
 Connect from the same machine:
 
 ```bash
-mongosh "mongodb://admin:$(sudo cat kalkidb-password)@localhost:27017"
+sudo cat kalkidb-password                                 # to copy it
+mongosh "mongodb://admin@localhost:27017" --password      # asks for it: on the command line, others on the machine could read it
 ```
 
 An application in the same Compose project uses `mongodb://<user>:<password>@kalkidb:27017/<database>?authSource=admin`. Give it a user of its own:
@@ -54,7 +55,7 @@ docker run -d --name kalkidb --restart unless-stopped --stop-timeout 60 \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   -e KALKIDB_ROOT_USERNAME=admin -e KALKIDB_ROOT_PASSWORD_FILE=/run/secrets/password \
   -v "$PWD/kalkidb-password:/run/secrets/password:ro" \
-  ghcr.io/vinitkumargoel/kalkidb:0.1.1
+  ghcr.io/vinitkumargoel/kalkidb:0.1.71
 ```
 
 ## Settings
@@ -112,9 +113,9 @@ rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "kalkidb:27017" }] })
   ```
   * * * * * docker ps -q -f name=^kalkidb$ -f health=unhealthy | xargs -r docker restart -t 10
   ```
-- **Look into it:** `docker exec -it kalkidb kalkidb shell -u admin` opens [a prompt](shell.md) and asks for the password. Versions up to 0.1.1 have no shell yet.
+- **Look into it:** `docker exec -it kalkidb kalkidb shell -u admin` opens [a prompt](shell.md) and asks for the password.
 - **Log:** `docker logs kalkidb`. Errors, crashes and slow queries are in files beside the data: `docker exec kalkidb kalkidb logs --dbpath /data --last 2h --out - > kalkidb.log` puts
-  [those of a time frame](logs.md) into one, to send to someone. Versions up to 0.1.1 have none.
+  [those of a time frame](logs.md) into one, to send to someone.
 - **Back up all the time:** mount a directory of another disk or machine, which user 65532 may write to, and add `--backupTo /backup` to the command. Or name [a bucket](backups.md#to-s3). [How it works and how to restore](backups.md#saving-all-the-time)
 - **Back up by hand** while it runs. The name has to begin with `backup`:
 
@@ -139,12 +140,12 @@ rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "kalkidb:27017" }] })
   leaves the data as it is. Then name the newer version again, or restore the backup, which lacks everything written since.
   [More about this](limits.md#data-and-memory)
 
-## Known faults of 0.1.1
+## Known faults
 
 - **One delete of about 300,000 `_id`s** can stop a server of 512 MB whose indexes are at their limit. Give it 1 GB, and delete in smaller pieces.
 - **In a sharded cluster**, config servers restored from a backup that is older than their shards give wrong answers without a warning. [recovery.md](recovery.md#backups) says how to back up a cluster.
 
-Fixed since 0.1.0: the server could freeze for good after a collection was renamed or replaced with `$out`, and the cleanup of data files could run without end after millions of deletes.
+**Don't use older versions.** They have security weaknesses that this one does not, and `0.1.0` could freeze for good. [SECURITY.md](../SECURITY.md) says which versions get fixes.
 
 ## What is in it, and why
 
@@ -158,7 +159,7 @@ Fixed since 0.1.0: the server could freeze for good after a collection was renam
   lay the program out for what it counted. `tools/tuned.sh` makes the same program without Docker, as `target/tuned/kalkidb`. It takes about three times as long as `cargo build --release`.
   Inserts, updates and indexed queries came out 11 to 14% faster, reads by `_id` 4%.
 - **Published images** carry a list of their parts (SBOM) and say which commit they were built from:
-  `docker buildx imagetools inspect ghcr.io/vinitkumargoel/kalkidb:0.1.1 --format '{{json .Provenance}}'`.
+  `docker buildx imagetools inspect ghcr.io/vinitkumargoel/kalkidb:0.1.71 --format '{{json .Provenance}}'`.
 
 There is no published ARM image. The Dockerfile can build one on an ARM machine, which we have not tried on a real one.
 
@@ -167,7 +168,7 @@ There is no published ARM image. The Dockerfile can build one on an ARM machine,
 1. Try the way there and back with the version before, `python3 tests/disk/upgrade.py <old binary> <new binary>`. The binary is in the image:
    `docker cp $(docker create <image>):/usr/bin/kalkidb old`.
 2. Keep what the new version writes, for all later ones to be tested with: `python3 tests/disk/upgrade.py --make <new binary> tests/disk/versions/0.1.72.tar.xz`.
-3. Set `version` in `Cargo.toml` and in the libraries and packages, run `cargo build` so that `Cargo.lock` follows, and merge all that into `main`.
+3. Set `version` in `Cargo.toml`, in the libraries and packages, and in the image names of this page and `docker/compose.yaml` (`python3 tests/security/release.py` finds what was missed), run `cargo build` so that `Cargo.lock` follows, and merge all that into `main`.
 4. Tag the commit: `git tag v0.1.72 && git push origin v0.1.72`.
 
 Nothing builds or publishes the image by itself, so build and test it on that commit:

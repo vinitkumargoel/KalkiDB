@@ -28,7 +28,7 @@ pub fn session(srv: &Server, name: &str, peer: &Peer, user: Option<&Known>) -> S
         o.str("name", name);
         o.end(a);
     });
-    let who = Arc::new(Who { addr: (&peer.addr[..]).into(), about: Default::default() });
+    let who = Arc::new(Who { addr: (&peer.addr[..]).into(), ..Default::default() });
     srv.clients.introduce(&who, &about);
     let (users, ids) = (user.iter().map(|u| u.0.clone()).collect(), user.iter().map(|u| u.1).collect());
     // no localhost exception here: the first user is made by dashboard::make_root alone

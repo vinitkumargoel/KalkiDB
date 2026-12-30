@@ -20,7 +20,6 @@ impl<'a> Js<'a> {
         };
         let (this, target) = if c.arrow { (self.vm.frames.last().unwrap().this, f.target) } else { (Undef, Undef) };
         let p = self.proto(Class::Function)?;
-        self.grow(96 + ups.len() * 4)?;
         self.make(Kind::Func(Box::new(Closure { module, code: i, ups: ups.into(), this, target, home, fields: vec![] })), p)
     }
     /// Makes a function know the object it is a method of, and its name.

@@ -213,7 +213,6 @@ impl<'a> Js<'a> {
         f.pc = self.vm.pc;
         let stack = self.vm.stack.split_off(f.bottom);
         let p = if is_async { 0 } else { self.proto_of_gen(func)? };
-        self.grow(stack.len() * size_of::<Val>() + 64)?;
         f.base -= f.bottom;
         let g = self.make(Kind::Gen(Box::new(Gen { frame: Some(f), stack, running: false })), p)?;
         if let Kind::Gen(x) = &mut self.vm.objs[g as usize].kind
@@ -265,7 +264,7 @@ impl<'a> Js<'a> {
                 Mode::Return => Ok(v),
             };
         }
-        if self.vm.nest >= MAX_NEST || self.vm.frames.len() >= MAX_FRAMES {
+        if self.vm.nest >= MAX_NEST || crate::base::threads::deep() || self.vm.frames.len() >= MAX_FRAMES {
             return self.too_deep();
         }
         if let Some(f) = self.vm.frames.last_mut() {

@@ -24,6 +24,9 @@ pub(super) struct Stored {
     pub(super) next_local: u32,
     /// Everything up to this optime is in here.
     pub(super) ts: u64,
+    /// The file does not say so. Servers before 0.1.72 left it out when they ran without --replSet, and what they changed then is in
+    /// no note: whatever the log has to say of users and collections is older.
+    pub(super) undated: bool,
     pub(super) colls: BTreeMap<u32, Vec<u8>>,
     pub(super) users: Vec<Vec<u8>>,
     pub(super) roles: Vec<Vec<u8>>,
@@ -34,8 +37,13 @@ impl Stored {
         let Some(d) = sealed(&b) else { return Err(io::Error::other(format!("catalog: the catalog file is damaged. {RESTORE}"))) };
         let mut s = Stored { next: 1, next_local: LOCAL | 1, ..Default::default() };
         s.ts = opt_int(d, "ts", 0) as u64;
+        s.undated = get(d, b"ts").is_none();
         s.apply(d);
         Ok(s)
+    }
+    /// A note from after this moment tells something new.
+    pub(super) fn base(&self) -> u64 {
+        if self.undated { u64::MAX } else { self.ts }
     }
     /// Takes in a whole catalog, or what one change made of it.
     pub(super) fn apply(&mut self, d: &[u8]) {
@@ -43,7 +51,11 @@ impl Stored {
         self.next = self.next.max(opt_int(d, "next", 1) as u32);
         self.next_local = self.next_local.max(opt_int(d, "nextLocal", 0) as u32);
         for c in list(b"colls").into_iter().flatten() {
-            self.colls.insert(opt_int(&c, "id", 0) as u32, c);
+            let id = opt_int(&c, "id", 0) as u32;
+            // the numbers that come next have been left out too, and no two collections may have the same
+            let next = if id & LOCAL == 0 { &mut self.next } else { &mut self.next_local };
+            *next = (*next).max(id.saturating_add(1));
+            self.colls.insert(id, c);
         }
         for id in get(d, b"drop").iter().flat_map(|a| a.items()) {
             self.colls.remove(&(id.as_i64().unwrap_or(0) as u32));
@@ -317,16 +329,16 @@ impl Db {
             self.version.fetch_add(1, Release);
         }
     }
-    /// Writes the catalog's file, replacing the old one in one step. It holds every change up to `ts`.
+    /// Writes the catalog's file, replacing the old one in one step. It holds every change up to `ts`, and without --replSet all that a
+    /// member has written here before: the notes of those days must not undo what is changed now.
     pub fn store(&self, cat: &Catalog, ts: u64) -> Res<()> {
         let _work = waits::work(waits::Work::Catalog);
+        let ts = if self.log.replicated() { ts } else { ts.max(self.filed.load(Acquire)).max(self.log.last().ts) };
         let mut filed = Vec::with_capacity(cat.colls.len());
         let o = doc(|o| {
             o.i64("next", cat.next as i64);
-            if self.log.replicated() {
-                o.i64("nextLocal", cat.next_local as i64);
-                o.i64("ts", ts as i64);
-            }
+            o.i64("nextLocal", cat.next_local as i64);
+            o.i64("ts", ts as i64);
             let entries = cat.colls.values().map(|c| {
                 let e = c.entry();
                 filed.push(hash_bytes(1, &e) | 1);
