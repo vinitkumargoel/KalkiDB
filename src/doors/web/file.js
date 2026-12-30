@@ -64,7 +64,7 @@ const pairsFrom = (f, kind) => { const v = f.getAll(kind + "-value"); return f.g
 function editFile() {
   const f = F.file, bucket = F.bucket;
   ask(`Change ${esc(plain(fileName(f.key)))}`, `<label>Type<input name="type" value="${esc(f.type)}" autocomplete="off" spellcheck="false" required><span class="help">Programs and browsers get the file with this type.</span></label>
-${pairPart("tag", "Tags", "Up to 10. Rules for old files can go by them.", f.tags)}${pairPart("meta", "Own words", "Whatever your programs want to know of the file. They get each as a header x-amz-meta-….", f.meta)}
+${pairPart("tag", "Tags", "Up to 10. Rules for old files can go by them.", f.tags)}${pairPart("meta", "Own words", "Whatever your programs want to know of the file. A program gets each as a header that begins with x-amz-meta-.", f.meta)}
 <details ${f.headers.length ? "open" : ""}><summary>Headers</summary><div class="fields">${FILE_HEADERS.map(([k, t, e]) => `<label>${t}<input name="${k}" value="${esc(f.headers.find(h => h[0] === k)?.[1] || "")}" placeholder="${esc(e)}" autocomplete="off" spellcheck="false"></label>`).join("")}</div></details>`, "Save", async g => {
     const now = { type: g.get("type").trim(), headers: FILE_HEADERS.map(([k]) => [k, g.get(k).trim()]).filter(h => h[1]), meta: pairsFrom(g, "meta"), tags: pairsFrom(g, "tag") }, text = v => JSON.stringify(Array.isArray(v) ? [...v].sort() : v);
     // (only what is another now, so that nothing old is refused)

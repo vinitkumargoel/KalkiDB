@@ -7,10 +7,10 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 | --- | --- |
 | Overview | operations, response times, memory and connections, live or for the last hour or day; a warning when the backup falls behind |
 | Collections | documents to find, add, change and delete; pipelines; indexes; sizes. Deleting a collection needs its name typed |
-| Files | [stored files](files.md): buckets and folders, uploading, previews, links for others; the keys of programs, and how they connect |
+| Files | [stored files](files.md): buckets and folders; finding, moving, uploading and looking at files, their older versions, links for others; the keys of programs, and how they connect |
 | Slow queries | the last 200 operations over 100 ms, or another limit, with how to make them faster and [what they waited for](slow.md) |
 | Connections | which programs are connected, and what runs now, with a way to stop it |
-| Users | users, roles and passwords |
+| Users | users, roles and passwords, and who may see or change stored files |
 | Agents | AI agents: what each may see and change, its key, its limits, what waits for your approval, and [what it did and changed](mcp.md) |
 | API keys | programs that [use the database over HTTP](http.md): what each may do, its limits, and when it was last used |
 | Replication | the members of a replica set and how far behind they are |
@@ -52,14 +52,26 @@ gave has to work. Servers with `--shardsvr`, `--configsvr` or `--configdb` have 
 
 The page works with or without `--s3`. Only links need that option, and programs do.
 
-- **Who may do what.** Whoever may read the database `kalkidb_files` sees files. Changing them takes the right to write in every database, as
-  `root` and `readWriteAnyDatabase` have it. Keys are for whoever may manage users.
-- **Uploading** takes files of up to 5 GB, three at a time, also whole folders that are dropped on the page. It goes on while you look at other
-  pages, but ends when the tab is closed. Before files are replaced, the page asks.
-- **A stored file can't run a script in the dashboard.** PNG, JPEG, GIF, WebP, AVIF, BMP and ICO images are shown, and PDFs open in a tab of their own.
-  All else, web pages and SVG among it, can only be downloaded.
-- **A link** lets whoever has it get one file for 15 minutes to 7 days. It is signed with a key that you choose, and ends at once when that key is
-  stopped, renewed or deleted.
+- **Who may do what.** The page Users gives a user the right to see files, or to change them too, with the button "Files". These are the roles
+  `read` and `readWrite` on the database `kalkidb_files`, and hold for all buckets. Whoever may read or write every database, as `root`, needs
+  neither. Files change only through this page and S3's protocol: nobody can write to `kalkidb_files` directly. Keys are for whoever may manage
+  users.
+- **Finding.** By a part of the name, kind, size and time, in the whole bucket or in one folder, and sorted by name, size or time. In the order of
+  names, a search in a bucket with very many files stops after some seconds and goes on when you ask. In the order of size or time all files are
+  looked at for every page, and after 10 seconds it says so and ends.
+- **Changing.** Files and folders can be renamed, moved and copied, also to another bucket. Files that are there already stay, unless you say
+  otherwise. A folder is moved file by file, so one that is stopped halfway is in both places, and no file is lost. "Change details" is for the
+  type, the headers, your own words and tags.
+- **Uploading** takes three files at a time, also whole folders that are dropped on the page. Before files are replaced, the page asks. It goes on
+  while you look at other pages, but ends when the tab is closed. Files over 32 MB are sent in parts: when the line breaks, the page tries again,
+  and later choosing the same file again goes on where it stopped. So a file can be much larger than 5 GB.
+- **Downloading** several files or folders gives one zip, of up to 50,000 files. It is not made smaller, and is written while it is sent.
+- **Older versions.** In a bucket that keeps versions, the panel of a file shows them: each can be looked at, downloaded, brought back and
+  deleted. "Deleted files" shows what was deleted and brings it back.
+- **A stored file can't run a script in the dashboard.** PNG, JPEG, GIF, WebP, AVIF, BMP and ICO images are shown, sound and films are played, and
+  PDFs open in a tab of their own. Of text, the first 256 KB are shown, as they are: web pages and SVG are only text here too.
+- **A link** lets whoever has it get one file, for 15 minutes to 7 days, or store one file under a name that you choose. It is signed with a key
+  that you choose, and ends at once when that key is stopped, renewed or deleted.
 
 ## What it costs
 

@@ -69,8 +69,8 @@ impl View {
     }
     fn is_text(kind: &str, end: &str, unknown: bool) -> bool {
         const ENDS: [&str; 34] = [
-            "txt", "md", "markdown", "csv", "tsv", "json", "jsonl", "ndjson", "geojson", "xml", "svg", "yaml", "yml", "toml", "ini", "conf", "cfg", "env", "log", "html", "htm", "css", "js", "mjs", "ts", "sql", "sh", "py", "rs", "go",
-            "java", "c", "h", "srt",
+            "txt", "md", "markdown", "csv", "tsv", "json", "jsonl", "ndjson", "geojson", "xml", "svg", "yaml", "yml", "toml", "ini", "conf", "cfg", "env", "log", "html", "htm", "css", "js", "mjs", "ts", "sql", "sh",
+            "py", "rs", "go", "java", "c", "h", "srt",
         ];
         if unknown {
             return ENDS.contains(&end);
@@ -313,7 +313,8 @@ mod tests {
     }
     #[test]
     fn headers_of_a_file() {
-        let head = |c: &Card, content: &'static [u8], look: bool, part| head(c, Box::new(content), View::of(c).filter(|_| look), part).map(|(a, mut f)| (a.kind, a.more, io::read_to_string(&mut f).unwrap())).map_err(|a| a.code);
+        let head =
+            |c: &Card, content: &'static [u8], look: bool, part| head(c, Box::new(content), View::of(c).filter(|_| look), part).map(|(a, mut f)| (a.kind, a.more, io::read_to_string(&mut f).unwrap())).map_err(|a| a.code);
         let (kind, more, _) = head(&card("a/b\r\nX: \"ü.html", "text/html"), b"x", false, Part::All).unwrap();
         assert!(kind == "application/octet-stream" && more.starts_with("Content-Disposition: attachment; filename*=UTF-8''b%0D%0AX%3A%20%22%C3%BC.html\r\n") && more.contains("sandbox"));
         let (kind, more, all) = head(&card("a.pdf", ""), b"%PDF-1.7", true, Part::All).unwrap();
