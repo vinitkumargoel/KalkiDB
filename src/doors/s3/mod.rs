@@ -161,17 +161,19 @@ impl Service for Door {
     }
     fn headers(&self) -> &'static str {
         // a file may be a page: nothing in it may be taken for more than its kind says
-        "Server: KalkiDB\r\nX-Content-Type-Options: nosniff\r\n"
+        "Server: KalkiDB\r\nX-Content-Type-Options: nosniff\r\nVary: Origin\r\n"
     }
     fn answer(&self, v: &mut Visit, r: &Request) -> io::Result<Answer> {
         let done = self.enter(v, r);
-        Ok(done.unwrap_or_else(|no| {
+        let mut a = done.unwrap_or_else(|no| {
             // (whoever still sends may never read the answer)
             if !r.chunked && !r.waits && r.len <= web_server::MAX_WASTE && v.is_unread() && v.waste(r) {
                 v.stay(!r.closes);
             }
             no.answer(&r.path)
-        }))
+        });
+        a.more.push_str(&cors::headers(v.server(), r));
+        Ok(a)
     }
 }
 impl Door {
@@ -201,10 +203,6 @@ impl Door {
         if !c.bucket.is_empty() && !c.signed.key.may(Some(&c.bucket), level) {
             return Err(denied("This key may not do that in this bucket."));
         }
-        let mut a = work(&mut c)?;
-        if r.origin.is_some() {
-            a.more.push_str(&cors::headers(&mut c));
-        }
-        Ok(a)
+        work(&mut c)
     }
 }
