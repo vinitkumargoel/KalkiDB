@@ -16,7 +16,7 @@ pub use card::{Card, Piece};
 pub use list::{Listing, Wanted};
 pub use numbers::Numbers;
 pub use tend::tend;
-pub use versions::{Keep, Version, Versions};
+pub use versions::{Keep, Version, Versions, is_id};
 
 use crate::base::clock::now_ms;
 use crate::base::err::*;
