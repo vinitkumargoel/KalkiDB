@@ -3,3 +3,5 @@
 pub mod c;
 #[cfg(feature = "embed")]
 pub mod embed;
+#[cfg(feature = "embed")]
+mod fork;

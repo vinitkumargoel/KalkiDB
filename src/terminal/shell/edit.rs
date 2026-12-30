@@ -87,7 +87,13 @@ fn key(next: &mut dyn FnMut() -> Option<u8>) -> Key {
         b if b < 0x20 => Key::Ctrl((b + 0x40) as char),
         b if b < 0x80 => Key::Char(b as char),
         b => {
-            let n = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else { 2 };
+            let n = if b >= 0xF0 {
+                4
+            } else if b >= 0xE0 {
+                3
+            } else {
+                2
+            };
             let mut all = vec![b];
             while all.len() < n {
                 all.extend(match next() {

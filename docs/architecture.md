@@ -7,8 +7,8 @@ lowest first. **A module uses its own folder and those above it in this table, n
 | --- | --- |
 | `base` | system calls, locks, waiting, the time and memory a command may take, errors, hashing, compression |
 | `types` | BSON, the order of languages, decimals, dates, numbers, and how values look as text |
-| `regexes` | the engine for regular expressions |
-| `scripts` | the engine for JavaScript |
+| `regexes` | the engine for regular expressions: a pattern is read (`parse`), turned into instructions (`compile`) and run over a text (`run`) |
+| `scripts` | the engine for JavaScript: source is read (`parse`), turned into instructions (`compile`) and run (`run`); `vm` holds the values, `library` what scripts can use |
 | `language` | what MongoDB's language means for one document: expressions, filters, updates, projections, accumulators |
 | `storage` | the log, collections, indexes, [columns](columns.md), snapshots, transactions |
 | `engine` | plans, scans, cursors, joins |
@@ -125,13 +125,14 @@ other sets, the newest cluster time, the routes, the transactions, and the state
 ## Rules
 
 - **State has an owner:** `Server`, `Db`, the context of a command or that of a query. A library can have several databases open in one process, so what
-  stands in a `static` is shared by them all. A `static` or `thread_local!` says in a comment why it has to be one, and one place sets and clears it.
+  stands in a `static` is shared by them all. What a module keeps for each database, and reaches from everywhere, is an `own::Part` (`src/base/own.rs`).
+  What a command has left of its time and memory is counted in `src/base/work.rs`, between `begin` and `end`. A `static` or `thread_local!` says in a comment why it has to be one, and one place sets and clears it.
 - **Sizes:** functions stay below 100 lines and files below 1,000 where they can. They are split by task, not by length. A hot loop may be longer if
   splitting it costs speed; a comment says so, with what was measured.
 - **What a folder offers:** `pub(super)` or private is the rule. Another folder uses only what is offered on purpose. No `use super::*` outside of tests.
 - **Names say what a thing is.** A short general name such as `check` or `put` is for use within one file.
 - **Errors** have MongoDB's name for their code, from `src/base/err.rs`. Plain numbers are for codes that MongoDB gives no name either.
-- **What is shared:** the clock, random numbers, what the server says (`report`), counted events, base64 and the kind of server in a cluster are in `base`; ids and
+- **What is shared:** the clock, random numbers, what the server says (`report`), counted events, base64, the size of stacks and the kind of server in a cluster are in `base`; ids and
   the largest sizes of documents are in `types/bson.rs`. A `static` with a lock that databases share is renewed after a fork: write a `forked()` with
-  `base/fork.rs` and add it to the list in `embedded/embed.rs`.
+  `base/fork.rs` and add it to the list in `embedded/fork.rs`.
 - **Speed and behaviour are measured,** with the tests that [testing.md](testing.md) names.

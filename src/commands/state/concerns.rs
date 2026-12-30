@@ -3,9 +3,8 @@ use crate::base::clock::now_ms;
 use crate::types::bson::*;
 use crate::commands::cmd::Cx;
 use crate::base::err::*;
-use crate::base::own::own;
 use crate::commands::session::{self, CUSTOM, Concern, IMPLICIT, W};
-use super::{READ, WRITE, in_use, set_use};
+use super::{READ, WRITE, in_use, set_use, own};
 use super::system::keep;
 
 // The usual read and write concern
@@ -27,7 +26,7 @@ pub(super) fn level(l: &str) -> Option<&'static str> {
 }
 pub(super) fn put_concerns(c: Concerns) {
     let (read, write) = (c.read.is_some(), c.write.is_some());
-    *own().state.concerns.write().unwrap() = c;
+    *own().concerns.write().unwrap() = c;
     set_use(READ, read);
     set_use(WRITE, write);
 }
@@ -35,7 +34,7 @@ pub(super) fn put_concerns(c: Concerns) {
 /// member of a replica set would wait until a majority has them, which here is this disk.
 #[cfg(feature = "embed")]
 pub fn no_waiting() {
-    let mut c = own().state.concerns.read().unwrap().clone();
+    let mut c = own().concerns.read().unwrap().clone();
     c.write.get_or_insert(Concern { w: W::N(1), j: false, most: 0, from: CUSTOM });
     put_concerns(c);
 }
@@ -44,13 +43,13 @@ pub fn has_read_default() -> bool {
 }
 /// The level that reads have which name none.
 pub fn read_default() -> &'static str {
-    own().state.concerns.read().unwrap().read.unwrap_or("")
+    own().concerns.read().unwrap().read.unwrap_or("")
 }
 fn no_set(cx: &Cx) -> Res<()> {
     if cx.srv.repl.is_some() { Ok(()) } else { err(51300, format!("'{}' is not supported on standalone nodes.", cx.name)) }
 }
 fn show_concerns(cx: &Cx, o: &mut Vec<u8>) {
-    let c = own().state.concerns.read().unwrap().clone();
+    let c = own().concerns.read().unwrap().clone();
     let r = o.begin_el(DOC, b"defaultReadConcern");
     o.str("level", c.read.unwrap_or("local"));
     o.end(r);
@@ -74,7 +73,7 @@ pub fn concerns(cx: &Cx) -> Vec<u8> {
     let mut o = vec![];
     let d = o.begin();
     show_concerns(cx, &mut o);
-    o.date("localUpdateWallClockTime", own().state.concerns.read().unwrap().seen);
+    o.date("localUpdateWallClockTime", own().concerns.read().unwrap().seen);
     o.end(d);
     o
 }
@@ -85,7 +84,7 @@ pub(super) fn get_concerns(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if opt_bool(cx.body, "inMemory", false) {
         o.bool("inMemory", true);
     }
-    o.date("localUpdateWallClockTime", own().state.concerns.read().unwrap().seen);
+    o.date("localUpdateWallClockTime", own().concerns.read().unwrap().seen);
     Ok(())
 }
 pub(super) fn set_concerns(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
@@ -96,8 +95,8 @@ pub(super) fn set_concerns(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if read.is_none() && write.is_none() {
         return bad("At least one of the \"defaultReadConcern\" or \"defaultWriteConcern\" fields must be present");
     }
-    let _one = own().state.change.lock().unwrap();
-    let mut c = own().state.concerns.read().unwrap().clone();
+    let _one = own().change.lock().unwrap();
+    let mut c = own().concerns.read().unwrap().clone();
     if let Some(e) = write {
         if is_empty(e.v) {
             if c.write.is_some() {

@@ -1,7 +1,9 @@
 //! The connection of one operation, and what may go over it.
-use super::*;
+use crate::terminal::cli::{Done, Fail, READ_ONLY, SECONDS, SIGN_IN, UNREACHABLE, check, fail, help, usage};
 use crate::terminal::client::{Client, Options};
+use crate::types::bson::*;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Where the command line says that the server is
 pub struct Place {

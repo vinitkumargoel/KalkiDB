@@ -59,7 +59,7 @@ mod strips;
 mod window;
 pub use known::sign;
 pub mod splice;
-pub use packed::{alone, held, let_go};
+pub use packed::alone;
 pub use patch::{LEAST, Patched, Tells, over_any};
 pub use splice::Edit;
 use patch::{PATCHED, Patches, RESIZED};
@@ -72,6 +72,11 @@ pub use salvage::{Bad, Found, Salvage};
 pub use strips::{Strip, Vals};
 
 /// Small in crash tests, so that segments fill, get cleaned and are reused quickly.
+/// Names a place in the log for whoever reads that it can't be read.
+#[cfg(feature = "embed")]
+fn unreadable(off: u64) -> String {
+    format!("the data file {:05}.seg cannot be read at byte {}", off / SEG, off % SEG)
+}
 pub const SEG: u64 = if cfg!(feature = "tiny-segments") { 1 << 20 } else { 64 << 20 };
 
 const SLOTS: usize = 8192; // 512 GB
