@@ -1,6 +1,7 @@
 //! The search of a `$near`: ring after ring around its centre.
 use crate::base::err::*;
 use crate::engine::exec::query::Query;
+use crate::engine::exec::ranks::{Found, Ranks};
 use crate::engine::exec::run::Run;
 use crate::engine::exec::scan::Scan;
 use crate::engine::plan::{self, Access};
@@ -31,16 +32,14 @@ pub(super) struct Rings {
     far: f64,
     /// How many the last ring had.
     gave: usize,
-    wait: Vec<(f64, u32)>,
-    /// The state of the collection all of this was found in, while there was only one.
-    pub(super) ver: Option<Option<u64>>,
+    wait: Vec<(f64, Found)>,
 }
 impl Rings {
     pub(super) fn new(q: &Query, before: Vec<Vec<u8>>, access: Access) -> Option<Box<Rings>> {
         let near = q.filter.near()?.clone();
         let mut rest = q.filter.without_near();
         rest.quick_first();
-        Some(Box::new(Rings { near, rest, before, access, scan: None, seen: None, read: vec![], far: -1.0, gave: 0, wait: vec![], ver: None }))
+        Some(Box::new(Rings { near, rest, before, access, scan: None, seen: None, read: vec![], far: -1.0, gave: 0, wait: vec![] }))
     }
     /// The first circle: about as wide as the smallest cell around the centre with enough keys.
     fn first(&self, i: &Index, g: &Geo, want: i64) -> Option<f64> {
@@ -98,31 +97,32 @@ impl Rings {
         self.scan = Some(scan);
         Ok(())
     }
-    /// Reads on. Gives the records of a ring, nearest first, once it has been read; None: there are no more rings.
-    pub(super) fn more(&mut self, c: &Coll, d: &Data, log: &Log, q: &Query, run: &mut Run) -> Res<Option<Vec<u32>>> {
+    /// Reads on. `ranks` gets the records of a ring, nearest first, once it has been read. False: there are no more rings.
+    pub(super) fn more(&mut self, c: &Coll, d: &Data, log: &Log, q: &Query, run: &mut Run, ranks: &mut Ranks) -> Res<bool> {
         if self.scan.is_none() {
             if self.far >= self.near.max {
-                return Ok(None);
+                return Ok(false);
             }
             self.widen(d, q)?;
         }
-        let Some(scan) = &mut self.scan else { return Ok(None) };
-        self.ver = Some(self.ver.map_or(Some(d.ver), |v| v.filter(|v| *v == d.ver)));
+        let Some(scan) = &mut self.scan else { return Ok(false) };
+        let at = Ranks::moment(ranks.hold(), d, false);
         let (near, wait) = (&self.near, &mut self.wait);
         scan.step(c, d, log, &self.rest, run, &mut |rid, doc, _| {
-            wait.extend(near.wanted(doc).map(|x| (x, rid)));
+            wait.extend(near.wanted(doc).map(|x| (x, (rid, at))));
             Ok(true)
         })?;
         if !scan.done {
-            return Ok(Some(vec![]));
+            return Ok(true);
         }
         self.seen = scan.seen.take();
         self.scan = None;
         let far = self.far;
-        let mut ring: Vec<(f64, u32)> = self.wait.extract_if(.., |x| x.0 <= far).collect();
+        let mut ring: Vec<(f64, Found)> = self.wait.extract_if(.., |x| x.0 <= far).collect();
         ring.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         self.gave = ring.len();
-        Ok(Some(ring.into_iter().map(|x| x.1).collect()))
+        ranks.refill(ring.into_iter().map(|x| x.1));
+        Ok(true)
     }
 }
 /// What of these sorted ranges is not in those.
