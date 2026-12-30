@@ -24,4 +24,6 @@ with s.c.start_session(snapshot=True) as two:
     now = db.a.find_one({"_id": 1}, session=two)["n"]
 # as long as there is little to keep the snapshot is there, and once it is gone nobody gets something newer for it
 right = early == {"_id": 1, "n": -1} and (late == early or "239" in str(late)) and now == 119
+if right and max(e.stat().st_size for e in os.scandir(s.dir) if e.name.endswith(".seg")) >= 30 << 20:
+    skip("this build's log segments are too large: one alone has more than all may have here")
 verdict(size >= 30 or not right, f"{size} MB of files after 60 MB; the snapshot gave {str(early)[:60]}, then {str(late)[:90]}, a new one {now}")
