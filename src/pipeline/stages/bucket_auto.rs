@@ -1,8 +1,9 @@
 //! $bucketAuto: as many groups of about the same size as asked for, by the order of a value.
 use crate::types::{bson::{*, key_str}, round::Rounder, show};
 use crate::language::{acc::AccDef, acc_parse::{fixed, plain_accs}, args::computed, expr::{self, Ctx, Ex}, meta, rewrite::made};
-use crate::pipeline::{env::Env, stage::{Sink, Step}};
-use crate::base::{err::*, heap, work::{self, Mem}};
+use crate::pipeline::{env::Env, spool::Spool, stage::{Sink, Step}};
+use crate::storage::runs::{Row, group_share};
+use crate::base::{err::*, work::{self, Mem}};
 
 #[derive(Clone)]
 pub struct BucketAuto {
@@ -12,11 +13,13 @@ pub struct BucketAuto {
     round: Option<Rounder>,
     /// The fields the output reads; None for whole documents.
     reads: Option<Vec<String>>,
-    /// For each document two that follow one another: its value under "" and what the output needs of it.
-    held: Vec<u8>,
+    /// By their values. Each is two documents that follow one another: its value under "" and what the output needs of it.
+    held: Spool,
     /// The output asks for what `$meta` knows, which is held after each document.
     asks: bool,
-    rows: Vec<usize>,
+}
+fn value<'a>(r: &Row<'a>) -> El<'a> {
+    iter(r.doc()).next().unwrap_or(El::MISSING)
 }
 impl BucketAuto {
     pub fn parse(e: &El) -> Res<BucketAuto> {
@@ -53,26 +56,20 @@ impl BucketAuto {
         }
         let mut reads = vec![];
         let part = out.iter().all(|a| a.deps(&mut reads));
-        Ok(BucketAuto { by, buckets, out, round, reads: part.then_some(reads), held: vec![], asks: e.v.windows(5).any(|w| w == b"$meta"), rows: vec![] })
-    }
-    fn key(&self, row: usize) -> El<'_> {
-        iter(doc_at(&self.held, row)).next().unwrap_or(El::MISSING)
-    }
-    fn doc(&self, row: usize) -> &[u8] {
-        doc_at(&self.held, row + rd32(&self.held[row..]) as usize)
+        Ok(BucketAuto { by, buckets, out, round, reads: part.then_some(reads), held: Spool::new(group_share()), asks: e.v.windows(5).any(|w| w == b"$meta") })
     }
     /// The next bucket from row `at`, and where the one after it starts.
-    fn bucket(&self, at: usize, last: bool, before: Option<&V<'static>>, o: &mut Vec<u8>) -> Res<(usize, V<'static>)> {
-        let size = ((self.rows.len() as f64 / self.buckets as f64).round() as usize).max(1);
-        let mut end = if last { self.rows.len() } else { (at + size).min(self.rows.len()) };
-        let first = self.key(self.rows[at]);
-        let mut max = V::of(self.key(self.rows[end - 1])).owned();
+    fn bucket(&self, rows: &[Row], at: usize, last: bool, before: Option<&V<'static>>, o: &mut Vec<u8>) -> Res<(usize, V<'static>)> {
+        let size = ((rows.len() as f64 / self.buckets as f64).round() as usize).max(1);
+        let mut end = if last { rows.len() } else { (at + size).min(rows.len()) };
+        let first = value(&rows[at]);
+        let mut max = V::of(value(&rows[end - 1])).owned();
         let min = match (&self.round, before) {
             (Some(_), Some(b)) => b.clone(),
             (Some(r), None) => r.down(&first)?,
             _ => V::of(first).owned(),
         };
-        let key = |i: usize| self.rows.get(i).map(|r| self.key(*r));
+        let key = |i: usize| rows.get(i).map(value);
         if let Some(r) = &self.round {
             max = r.up(&max.el())?;
             let zero = max.el().as_f64() == 0.0;
@@ -87,7 +84,7 @@ impl BucketAuto {
             while key(end).is_some_and(|k| k.cmp(&max.el()).is_eq()) {
                 end += 1;
             }
-            max = V::of(self.key(self.rows[end.min(self.rows.len() - 1)])).owned();
+            max = V::of(value(&rows[end.min(rows.len() - 1)])).owned();
         }
         o.clear();
         let d = o.begin();
@@ -96,15 +93,15 @@ impl BucketAuto {
         o.raw(max.t, b"max", &max.b);
         o.end(id);
         // the documents of a bucket count in the order they came in
-        let mut inside = self.rows[at..end].to_vec();
-        inside.sort_unstable();
+        let mut inside = rows[at..end].to_vec();
+        inside.sort_unstable_by_key(|r| r.n);
         for a in &self.out {
             let mut s = a.start(&V::null());
             for r in &inside {
                 work::spend(1)?;
-                let doc = self.doc(*r);
+                let (_, rest) = first_of(r.doc());
+                let (doc, what) = first_of(rest);
                 if self.asks {
-                    let what = doc_at(&self.held, r + rd32(&self.held[*r..]) as usize + doc.len());
                     meta::with(if is_empty(what) { vec![] } else { what.to_vec() }, || a.add(&mut s, &Ctx::new(doc), doc))?;
                 } else {
                     a.add(&mut s, &Ctx::new(doc), doc)?;
@@ -118,8 +115,9 @@ impl BucketAuto {
         Ok((end, max))
     }
 }
-fn doc_at(held: &[u8], at: usize) -> &[u8] {
-    &held[at..at + rd32(&held[at..]) as usize]
+/// The first of documents that follow one another, and the rest.
+fn first_of(all: &[u8]) -> (&[u8], &[u8]) {
+    all.split_at(rd32(all) as usize)
 }
 impl Step for BucketAuto {
     fn copy(&self) -> Box<dyn Step> {
@@ -133,47 +131,55 @@ impl Step for BucketAuto {
         out.extend(self.reads.iter().flatten().cloned());
         self.reads.is_some() && self.by.deps(out)
     }
-    fn each(&mut self, doc: &[u8], mem: &mut Mem, _: &mut Sink, _: &mut Option<Env>) -> Res<bool> {
+    fn spills(&self) -> bool {
+        true
+    }
+    fn full(&self, mem: &mut Mem) -> bool {
+        self.held.full(mem)
+    }
+    fn each(&mut self, doc: &[u8], mem: &mut Mem, _: &mut Sink, env: &mut Option<Env>) -> Res<bool> {
         let v = self.by.eval(&Ctx::new(doc))?;
         if self.round.is_some() {
             Rounder::check(&v.el())?;
         }
-        let had = self.held.len();
-        self.rows.push(had);
-        let d = self.held.begin();
-        self.held.raw(if v.t == MISSING { NULL } else { v.t }, b"", &v.b);
-        self.held.end(d);
-        match &self.reads {
-            None => self.held.extend_from_slice(doc),
-            Some(names) => {
-                let wanted = |k: &[u8]| names.iter().any(|n| n.split('.').next().is_some_and(|n| n.as_bytes() == k));
-                let d = self.held.begin();
-                iter(doc).filter(|e| wanted(e.key)).for_each(|e| self.held.el(&e));
-                self.held.end(d);
+        let v = if v.t == MISSING { V::null() } else { v };
+        let (mut key, mut first) = (vec![], vec![]);
+        encode(&v.el(), &mut key);
+        let d = first.begin();
+        first.raw(v.t, b"", &v.b);
+        first.end(d);
+        let (reads, asks) = (&self.reads, self.asks);
+        let rest = |o: &mut Vec<u8>| {
+            match reads {
+                None => o.extend_from_slice(doc),
+                Some(names) => {
+                    let wanted = |k: &[u8]| names.iter().any(|n| n.split('.').next().is_some_and(|n| n.as_bytes() == k));
+                    let d = o.begin();
+                    iter(doc).filter(|e| wanted(e.key)).for_each(|e| o.el(&e));
+                    o.end(d);
+                }
             }
-        }
-        if self.asks {
-            meta::keep_apart(&mut self.held);
-        }
-        mem.grow((self.held.len() - had + 8) as isize)?;
+            if asks {
+                meta::keep_apart(o);
+            }
+        };
+        self.held.add(&key, &first, rest, mem)?;
+        self.held.relieve(mem, env)?;
         Ok(true)
     }
-    fn end(&mut self, _: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<()> {
-        let mut rows = std::mem::take(&mut self.rows);
-        heap::sort(&mut rows, &|a: &usize, b: &usize| {
-            work::more(1);
-            self.key(*a).cmp(&self.key(*b)).is_lt()
-        });
-        work::check()?;
-        self.rows = rows;
-        let (mut at, mut n, mut before, mut o) = (0, 1, None, vec![]);
-        while at < self.rows.len() {
-            let (next, max) = self.bucket(at, n == self.buckets, before.as_ref(), &mut o)?;
-            (at, n, before) = (next, n + 1, Some(max));
-            if !sink(&o, env)? {
-                break;
+    fn end(&mut self, mem: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<()> {
+        let held = std::mem::replace(&mut self.held, Spool::new(group_share()));
+        // where one bucket ends depends on how many documents there are, so all of them are one part
+        held.parts(true, |_| 0, mem, env, &mut |rows, env| {
+            let (mut at, mut n, mut before, mut o) = (0, 1, None, vec![]);
+            while at < rows.len() {
+                let (next, max) = self.bucket(rows, at, n == self.buckets, before.as_ref(), &mut o)?;
+                (at, n, before) = (next, n + 1, Some(max));
+                if !sink(&o, env)? {
+                    return Ok(false);
+                }
             }
-        }
-        Ok(())
+            Ok(true)
+        })
     }
 }
