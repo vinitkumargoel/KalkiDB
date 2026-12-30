@@ -143,6 +143,18 @@ Rights, encryption, damaged messages and floods. More programs, which are also r
 | `tests/security/limits.py` | what the attempts to break the server found: covered queries that must agree with every plan, documents given twice, commands that never end, neighbours that wait, disk and memory that grow, damaged files and their repair, commands that change nothing but write to the disk |
 | `tests/security/` | the same attacks on ours and MongoDB, and attacks on the dashboard and on the doors for AI agents and for HTTP ([which there are](../tests/security/README.md)) |
 
+### Files
+
+The door for [S3's protocol](files.md) and the store behind it. `python3 tests/files/run.py <server binary>` runs all of them, several at a time ([more](../tests/files/README.md)). They need `pip install boto3 pymongo`.
+
+| Test | What it does |
+| --- | --- |
+| `tests/files/tools.py` | aws cli, boto3, s3cmd, rclone and Amazon's kit for JavaScript with their default settings: sync, copy, move, large files, odd names, links |
+| `tests/files/crash.py` | kills under uploads, replacements, copies, uploads in parts and deletes: every confirmed file must be there and whole, every deleted one gone, and nothing left over |
+| `tests/files/full_disk.py` | files fill a small disk: uploads are refused, all else goes on, and room comes back after deletes. Needs root |
+| `tests/files/many.py`, `mix.py` | up to a million small files: memory, starts, lists; and how much uploads slow the database beside them |
+| `tests/files/hostile.py` | broken requests, wrong signatures, strange names, huge heads, crowds of slow senders, and good requests with random changes |
+
 ### What people use
 
 The command line, the shell, the dashboard, the log files and the Docker image.
@@ -184,9 +196,10 @@ python3 tests/run.py --base origin/main    # also compares answers and speed wit
 | `kept` | `tests/disk/upgrade.py --kept` |
 | `node`, `python` | the tests of these packages against a debug build of the library |
 | `client` | the tests of `packages/client` and `packages/mongoose` against a debug build of the server |
+| `files` | `tests/files/run.py` |
 | `harness`, `cases`, `speed` | only with `--base`: `tests/harness/run.py`, `tests/answers/run_cases.py` and `tests/harness/speed.py` with release builds of both versions |
 
-It needs cargo, `cc`, node and pymongo. What each check printed stays in `target/checks/logs`, and the files of one that failed in `target/checks/files`.
+It needs cargo, `cc`, node, pymongo and boto3. What each check printed stays in `target/checks/logs`, and the files of one that failed in `target/checks/files`.
 If you change the Docker image, also build it and test it with `tests/programs/image.py` ([how](docker.md#make-a-new-version)). The other tests need MongoDB, hours, root or a machine of their own, so run those that fit your change.
 
 To run the sweep alone, which takes about five minutes on four cores:

@@ -1,11 +1,13 @@
 //! The door for programs that speak S3's protocol. This is where a request comes in: whose it is, what it wants, and which function does
 //! it. Names of buckets are in the path (`/bucket/key`), not in the name of the host. The files themselves are doors/files.
 mod buckets;
+mod conditions;
 mod copy;
 mod cors;
 mod dates;
 mod incoming;
 mod keys;
+mod links;
 mod list;
 mod no;
 mod objects;
@@ -13,9 +15,15 @@ mod sign;
 mod uploads;
 mod xml;
 
+pub use buckets::is_name;
+pub use keys::S3Key;
+pub use links::link;
+pub use sign::escape;
+
 use crate::base::report;
 use crate::commands::cmd::Server;
 use crate::doors::files::Files;
+use crate::replication::files;
 use crate::doors::web_server::{self, Answer, Method, Programs, Request, Rules, Service, Visit};
 use keys::Level;
 use no::{No, busy, denied, invalid, no, not_here};
@@ -56,7 +64,7 @@ pub struct Call<'a> {
 pub struct Query(Vec<(String, String)>);
 impl Query {
     /// None: it has something that is no text.
-    fn read(s: &str) -> Option<Query> {
+    pub fn read(s: &str) -> Option<Query> {
         let text = |s: &str| String::from_utf8(unescape(s)).ok();
         let pair = |p: &str| {
             let (k, v) = p.split_once('=').unwrap_or((p, ""));
@@ -161,17 +169,19 @@ impl Service for Door {
     }
     fn headers(&self) -> &'static str {
         // a file may be a page: nothing in it may be taken for more than its kind says
-        "Server: KalkiDB\r\nX-Content-Type-Options: nosniff\r\n"
+        "Server: KalkiDB\r\nX-Content-Type-Options: nosniff\r\nVary: Origin\r\n"
     }
     fn answer(&self, v: &mut Visit, r: &Request) -> io::Result<Answer> {
         let done = self.enter(v, r);
-        Ok(done.unwrap_or_else(|no| {
+        let mut a = done.unwrap_or_else(|no| {
             // (whoever still sends may never read the answer)
             if !r.chunked && !r.waits && r.len <= web_server::MAX_WASTE && v.is_unread() && v.waste(r) {
                 v.stay(!r.closes);
             }
             no.answer(&r.path)
-        }))
+        });
+        a.more.push_str(&cors::headers(v.server(), r));
+        Ok(a)
     }
 }
 impl Door {
@@ -201,10 +211,13 @@ impl Door {
         if !c.bucket.is_empty() && !c.signed.key.may(Some(&c.bucket), level) {
             return Err(denied("This key may not do that in this bucket."));
         }
-        let mut a = work(&mut c)?;
-        if r.origin.is_some() {
-            a.more.push_str(&cors::headers(&mut c));
+        // (before its body is read, which would be in vain)
+        if level != Level::Read
+            && let Some(host) = files::elsewhere(&srv)
+        {
+            let who = if host.is_empty() { "No member of the replica set is primary now.".into() } else { format!("This member of the replica set only reads. The primary is {host}.") };
+            return Err(No { more: "Retry-After: 1\r\n".into(), ..no("503 Service Unavailable", "ServiceUnavailable", who) });
         }
-        Ok(a)
+        work(&mut c)
     }
 }

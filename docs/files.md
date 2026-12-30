@@ -1,0 +1,160 @@
+# Storing files, as with S3
+
+KalkiDB can keep the files of your application too: images, documents, films, backups. It speaks the protocol of Amazon's S3, so the programs and libraries you have for that
+work, and one server does what otherwise takes a database and a second service.
+
+```python
+import boto3
+from botocore.config import Config
+
+s3 = boto3.client("s3", endpoint_url="http://localhost:31017", region_name="us-east-1", config=Config(signature_version="s3v4"),
+                  aws_access_key_id="KALKI…", aws_secret_access_key="…")
+s3.create_bucket(Bucket="photos")
+s3.upload_file("cat.jpg", "photos", "2026/cat.jpg", ExtraArgs={"ContentType": "image/jpeg"})
+link = s3.generate_presigned_url("get_object", Params={"Bucket": "photos", "Key": "2026/cat.jpg"}, ExpiresIn=3600)     # opens in a browser, for an hour
+```
+
+- **It is for** an application whose files fit on the disk of its server, and which wants one thing to run, watch and back up instead of two.
+- **It is not for** files that must outlive a data centre, or more of them than one machine's disks hold. [When a real S3 is better](#when-a-real-s3-is-better)
+
+> **New.** This came at the end of December 2026. It passes our tests, which kill the server and fill its disk, but nobody has used it for real yet. Keep a copy of what you can't lose.
+
+## Start it
+
+1. Start the server with `--auth` and `--s3`. By convention the port is 4000 above the database's:
+
+   ```bash
+   kalkidb --auth --s3 31017
+   ```
+
+   This listens on the same machine only. For others, write `--s3 0.0.0.0:31017`, and use a certificate: with
+   `--tlsMode requireTLS --tlsCertificateKeyFile server.pem --tlsCAFile ca.pem --tlsAllowConnectionsWithoutCertificates`, this port takes `https`.
+2. Open the dashboard's page **Files** and make a key. Choose its buckets, and whether it may read, write, or also make and delete the buckets themselves.
+3. Copy the id and the secret. The secret is shown once.
+
+### Keys from a script
+
+Any of MongoDB's drivers can make them, signed in as a user that may manage users:
+
+```js
+db.adminCommand({ manageS3Keys: "create", label: "photo upload", access: [{ bucket: "photos", level: "write" }] })
+// { id: 'KALKI…', secret: '…', ok: 1 }     the only time that the secret is shown
+```
+
+| `level` | What the key may do in that bucket |
+| --- | --- |
+| `read` | get files and list them |
+| `write` | store, replace, copy and delete them too |
+| `manage` | make and delete the bucket too, and change its settings |
+
+`bucket: null` stands for all buckets, also later ones. `expires` (a date) ends a key, and `from: ["10.0.0.0/8"]` says which addresses it may come from. The other actions are `list`, `update`, `renew` (a new secret
+under the same id) and `delete`, each with the `id`. A key that was stopped or deleted is refused from the next request on.
+
+## Use it
+
+Every program needs the same four things: the address, the id, the secret, and the region `us-east-1`. If it asks, choose **path style** addresses: buckets are in the path (`http://host:31017/photos/cat.jpg`), not in
+the name of the host.
+
+### aws cli
+
+```bash
+export AWS_ACCESS_KEY_ID=KALKI… AWS_SECRET_ACCESS_KEY=… AWS_REGION=us-east-1 AWS_ENDPOINT_URL_S3=http://localhost:31017
+aws s3 mb s3://photos
+aws s3 sync ./pictures s3://photos/2026
+aws s3 ls s3://photos/2026/
+```
+
+### JavaScript
+
+```js
+import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
+import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+
+const s3 = new S3Client({ endpoint: "http://localhost:31017", region: "us-east-1", forcePathStyle: true, credentials: { accessKeyId: "KALKI…", secretAccessKey: "…" } });
+await s3.send(new PutObjectCommand({ Bucket: "photos", Key: "cat.jpg", Body: bytes, ContentType: "image/jpeg" }));
+const upload = await getSignedUrl(s3, new PutObjectCommand({ Bucket: "photos", Key: "dog.jpg" }), { expiresIn: 600 });    // a browser may PUT to this address
+```
+
+### From a browser
+
+Never put a secret into a web page. Let your server make a link, as above, and let the page use that. An `<img>` or a download needs nothing more. A script that reads or uploads is refused by the browser unless the bucket
+allows the page's address (CORS):
+
+```bash
+aws s3api put-bucket-cors --bucket photos --cors-configuration '{"CORSRules": [{"AllowedOrigins": ["https://www.example.com"], "AllowedMethods": ["GET", "PUT"], "AllowedHeaders": ["*"], "ExposeHeaders": ["ETag"]}]}'
+```
+
+```js
+await fetch(uploadLink, { method: "PUT", body: file });
+```
+
+A link holds for a week at most, for one file and one method. Whoever has it can use it, so keep its time short. It ends early when its key is stopped.
+
+### Behind a proxy or a tunnel
+
+The signature covers the address, so a proxy has to pass on the header `Host` as it came: `proxy_set_header Host $http_host;` in nginx. Give nginx `client_max_body_size 0;` and `proxy_request_buffering off;` too, or it
+refuses or stores large uploads itself. Name the proxy with `--s3Proxy` if keys are bound to addresses. Cloudflare takes requests of up to 100 MB on its Free and Pro plans: larger files have to come in parts, as the programs above
+send them by themselves.
+
+## What is there, and what isn't
+
+| | |
+| --- | --- |
+| **Files** | put, get, head, delete, up to 1,000 deletes in one request, copy, parts of a file (`Range`), conditions (`If-Match` and the others), own headers (`x-amz-meta-…`), `Cache-Control` and its kind |
+| **Large files** | uploads in parts, side by side, up to 10,000 parts of 5 MB to 5 GB, also copied from other files |
+| **Lists** | by page, prefix and delimiter, both versions |
+| **Checksums** | MD5, CRC32, CRC32C, CRC64NVME, SHA-1 and SHA-256: compared when a file comes, and given back |
+| **Signatures** | version 4, in headers, links and pieces |
+| **Buckets** | make, delete, list, CORS |
+
+**Not there:** versions of a file and object lock, lifecycle rules, public buckets and policies, access lists, tags, events, replication to elsewhere, buckets in the name of the host, website hosting, uploads by HTML form,
+signatures of version 2. Asked for a setting that it doesn't have, the server answers as S3 does when none is made, and refuses to set it. There is no public access: every request needs a key or a link.
+
+| Limit | |
+| --- | --- |
+| Name of a file | 1,024 bytes of UTF-8 |
+| Name of a bucket | 3 to 63 small letters, digits, dots and dashes |
+| One upload in a single request | 5 GB |
+| Parts of an upload | 10,000, each but the last at least 5 MB. An upload that isn't finished is given up after 7 days |
+| Connections at a time | 256. Past that the answer is 503, and programs try again |
+| Everything together | what the disk holds |
+
+## How files are kept
+
+The content lies beside the database's log, in `files/` of the data directory, in volumes of 256 MB. What is known of a file (name, size, type, headers) is a document in the database `kalkidb_files`. You can query it like any
+other, and only the server can change it:
+
+```js
+db.getSiblingDB("kalkidb_files").objects.find({ b: "photos", n: { $gt: 100e6 } }, { k: 1, n: 1 })     // files over 100 MB
+```
+
+- **A file is there when the upload is answered**, on the disk and not only in memory, also after a power cut. An upload that was cut off leaves nothing to see.
+- **Whoever reads while a file is replaced** gets the old one or the new one, whole.
+- **Files are not compressed**, as images and films hardly shrink. `--compress` changes nothing for them.
+- **Every record has a checksum.** The server reads old files in the background and names damaged ones in the log.
+- **Deleted files** give their room back when their volume is mostly empty, some time later. Reckon with free disk for that.
+- **When the disk is full**, uploads are refused with the status 507, while reading, deleting and the database go on.
+
+## Backups
+
+- **`--backupTo` saves files too**, each byte once, and `kalkidb restore` brings them back with the documents of the same moment. [How to set it up](backups.md)
+- **`createBackup`** makes a copy that has them.
+- **`mongodump` does not have the content.** It writes the documents of `kalkidb_files` alone, and a `mongorestore` of them is refused. To take files elsewhere, use `aws s3 sync`.
+
+## Replica sets
+
+Files are copied to all members. An upload is answered when a majority has it on disk, so nothing that was confirmed is lost with one machine. Send uploads to the primary. A member that has been away fetches what it lacks from the
+others. [Sharded clusters](sharding.md) are not supported: a router has no `--s3`.
+
+## What it costs
+
+MEASURED
+
+## When a real S3 is better
+
+- **Your files must survive the loss of a building or an account.** S3 keeps each file in several data centres. Here it is on one disk, or on those of your replica set, and a [backup](backups.md) elsewhere is up to you.
+- **They don't fit on one machine.** Files can't be spread over several here.
+- **Many people far away download them.** Then a service with a network of its own is faster and cheaper, or at least a cache in front of this one.
+- **You need** versions, rules that delete old files, public buckets, or one of the other parts that are missing above.
+
+Since the protocol is the same, moving later is `rclone sync` or `aws s3 sync`, a new address and a new key.

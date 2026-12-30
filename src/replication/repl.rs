@@ -50,6 +50,8 @@ pub struct Repl {
     pub(super) base: Mutex<Option<Snap>>,
     /// Where members that copy from this one will go on.
     pub(super) marks: Mutex<HashMap<i64, Mark>>,
+    /// The content of stored files on the other members.
+    pub(super) files: crate::replication::files::Shared,
     /// Counts the changes of what hello shows.
     pub counter: AtomicU64,
     /// Takes up what the primary before this one has promised to other shards. Only the start of a shard sets it, see `take_up_with`.
@@ -98,6 +100,7 @@ impl Repl {
             sweep: AtomicBool::new(false),
             base: Mutex::default(),
             marks: Mutex::default(),
+            files: Default::default(),
             counter: AtomicU64::new(0),
             reopen: OnceLock::new(),
         };
