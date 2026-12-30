@@ -22,12 +22,9 @@ mod write;
 #[cfg(test)]
 mod tests;
 
-pub use check::Hurt;
 pub use clean::REMEMBERED;
-pub use read::Reader;
 pub use repair::repair;
 pub use sound::{FRONT, renamed, sound};
-pub use volume::{PIECE, SIZE};
 pub use write::Writer;
 
 use crate::base::lock::Mutex;

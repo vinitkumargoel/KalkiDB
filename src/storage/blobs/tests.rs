@@ -1,6 +1,7 @@
 mod clean;
 mod open;
 
+use super::volume::PIECE;
 use super::*;
 use std::io::Read;
 
