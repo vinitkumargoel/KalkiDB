@@ -1,6 +1,6 @@
 //! Finding files: by a part of the name, the kind, the size and the time, in a whole bucket or a folder, and in the order of the name, the
 //! size or the time.
-use super::shown;
+use super::{put_keep, shown};
 use crate::base::err::*;
 use crate::doors::files::{Card, Files, OBJECTS};
 use crate::types::bson::*;
@@ -211,9 +211,8 @@ fn read(d: &[u8]) -> Option<Card> {
 /// `files`: a page of them. `after`: what the next question has to have, if there may be more. `early`: the search has not looked at all yet.
 pub(super) fn find(files: &mut Files, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
     let s = Search::read(body)?;
-    if files.bucket(s.bucket)?.is_none() {
-        return bad("This bucket is not there any more.");
-    }
+    let Some(b) = files.bucket(s.bucket)? else { return bad("This bucket is not there any more.") };
+    put_keep(o, &b);
     let r = if s.by == By::Name { s.by_name(files) } else { s.by_value(files).map(|f| (f, None)) };
     let (mut found, early) = match r {
         Err(e) if e.code == TOO_LONG => return bad("This took longer than 10 seconds and was stopped. Look in one folder, or sort by name: then it can go on from page to page."),

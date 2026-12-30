@@ -3,8 +3,9 @@
 // loaded before app.js, which has the pieces that all pages are made of; nothing here runs before that has. src/doors/dashboard/stored.rs answers.
 
 /** What the page shows. `from` holds after which name, or file, each page begins, up to the one shown; `ups` the uploads, also of folders
- *  that are not; `find` what is looked for, null: the folder is shown as it is. */
-const F = { tab: "files", buckets: null, bucket: "", folder: "", find: null, sort: "name", down: false, from: [], work: null, file: null, list: null, wrong: "", picked: new Set(), writes: false, ups: [], keys: null, turn: 0 };
+ *  that are not; `find` what is looked for, null: the folder is shown as it is;
+ *  `gone`: deleted files are shown; `keeps` whether the bucket keeps versions. */
+const F = { tab: "files", buckets: null, bucket: "", folder: "", find: null, sort: "name", down: false, from: [], work: null, file: null, gone: false, keeps: "", list: null, wrong: "", picked: new Set(), writes: false, ups: [], keys: null, turn: 0 };
 const WHO_GIVES = "A user with the role root or userAdminAnyDatabase can allow it: on the page Users, with the button Files beside your name, or in mongosh with the role read (see) or readWrite (see and change) on the database kalkidb_files.";
 const askFiles = (what, more = {}) => own("files", { do: what, ...more }).catch(e => { throw e.code === 13 ? new Refused(`Your user may not ${/^(buckets|list|find|card|versions|there|zip)$/.test(what) ? "see" : "change"} files. ${WHO_GIVES}`, 0) : e });
 const askS3Keys = (what, more = {}) => cmd("admin", { manageS3Keys: what, ...more });
@@ -18,9 +19,9 @@ async function loadBuckets() {
   if (!F.buckets.some(b => b.name === F.bucket)) openBucket(F.buckets[0]?.name || "");
 }
 function openBucket(name) { F.bucket = name; openFolder("") }
-function openFolder(name) { Object.assign(F, { folder: name, find: null, sort: "name", down: false, from: [], list: null, wrong: "" }); F.picked.clear() }
+function openFolder(name) { Object.assign(F, { folder: name, find: null, sort: "name", down: false, gone: false, from: [], list: null, wrong: "" }); F.picked.clear() }
 /** The page shows files from many folders: some that are looked for, or all in another order. */
-const finding = () => !!F.find || F.sort !== "name" || F.down;
+const finding = () => F.gone || !!F.find || F.sort !== "name" || F.down;
 /** What the names of all that is listed begin with, and is not shown. */
 const listBase = () => F.find && !F.find.here ? "" : F.folder;
 /** A search as the server wants it. */
@@ -39,9 +40,9 @@ async function loadFolder() {
   const mine = ++F.turn; // a late answer to an earlier question changes nothing
   if (!F.bucket) return;
   try {
-    const r = finding() ? await askFiles("find", wanted()).then(r => ({ files: r.files, folders: [], next: r.after, early: r.early })) : await askFiles("list", { bucket: F.bucket, prefix: F.folder, after: F.from.at(-1) || "" });
+    const r = F.gone ? await askFiles("deleted", { bucket: F.bucket, prefix: F.folder, ...F.from.length && { after: F.from.at(-1) } }).then(r => ({ files: r.files, folders: [], next: r.after, early: r.early, versions: F.keeps })) : finding() ? await askFiles("find", wanted()).then(r => ({ files: r.files, folders: [], next: r.after, early: r.early, versions: r.versions })) : await askFiles("list", { bucket: F.bucket, prefix: F.folder, after: F.from.at(-1) || "" });
     if (mine !== F.turn) return;
-    F.list = r; F.wrong = "";
+    F.list = r; F.keeps = r.versions || ""; F.wrong = "";
     const there = new Set([...r.folders, ...r.files.map(f => f.key)]);
     F.picked.forEach(k => there.has(k) || F.picked.delete(k));
   } catch (e) { if (e.code === "gone" || e.code === 401) throw e; if (mine === F.turn) { F.list = null; F.wrong = e.message } }
@@ -66,8 +67,8 @@ function bucketPage() {
   const pick = `<label class="pick">Bucket<select data-change="bucket">${F.buckets.map(b => `<option ${b.name === F.bucket ? "selected" : ""}>${esc(b.name)}</option>`).join("")}</select></label>`;
   const tree = `<nav class="tree" aria-label="Buckets"><div><h3 class="help">Buckets</h3>${F.buckets.map(b => `<button type="button" data-act="bucket" data-arg="${esc(b.name)}" title="${esc(b.name)}" ${b.name === F.bucket ? 'aria-current="true"' : ""}><span>${esc(b.name)}</span></button>`).join("")}</div></nav>`;
   const parts = F.folder.split("/").slice(0, -1), path = [F.bucket, ...parts].map((p, i, all) => i === all.length - 1 ? `<b>${esc(plain(p) || "/")}</b>` : btn("folder", esc(plain(p) || "/"), "link", parts.slice(0, i).map(p => p + "/").join(""))).join('<span class="help">/</span>');
-  return `<div id="ups">${uploads()}</div><div id="work">${workBar()}</div>${pick}<div class="browse">${tree}<div class="col"><div class="head"><nav class="row path" aria-label="Folder">${path}</nav><div class="row">${F.writes ? btn("newfolder", "New folder") + (ME.s3Port && ME.auth ? btn("uplink", "Link for uploading") : "") + (F.folder ? "" : btn("dropbucket", "Delete bucket", "danger")) : ""}</div></div>
-${F.writes ? "" : alert(`Your user may see files, but not change them. ${WHO_GIVES}`, "info")}${findForm()}
+  return `<div id="ups">${uploads()}</div><div id="work">${workBar()}</div>${pick}<div class="browse">${tree}<div class="col"><div class="head"><nav class="row path" aria-label="Folder">${path}</nav><div class="row">${F.keeps ? btn("goners", F.gone ? "Back to the files" : "Deleted files") : ""}${F.writes && !F.gone ? btn("newfolder", "New folder") + (ME.s3Port && ME.auth ? btn("uplink", "Link for uploading") : "") + (F.folder ? "" : btn("dropbucket", "Delete bucket", "danger")) : ""}</div></div>
+${F.writes ? "" : alert(`Your user may see files, but not change them. ${WHO_GIVES}`, "info")}${F.gone ? `<p class="help">Files that were deleted ${F.folder ? "from this folder and those in it" : "from this bucket"}, of which older versions are kept.</p>` : findForm()}
 ${F.wrong ? alert(esc(F.wrong)) : F.list ? fileTable() : '<p class="help">Loading.</p>'}</div></div>`;
 }
 const FILE_KINDS = { image: "Images", film: "Films", sound: "Sound", pdf: "PDF", text: "Text and data", office: "Office documents", archive: "Archives" };
@@ -83,11 +84,11 @@ function fileTable() {
   const box = (key, name) => `<td class="box"><input type="checkbox" data-act="pickfile" data-arg="${esc(key)}" aria-label="Select ${esc(plain(name))}" ${F.picked.has(key) ? "checked" : ""}></td>`;
   const rows = folders.map(f => { const name = f.slice(base.length); return `<tr data-act="folder" data-arg="${esc(f)}" tabindex="0">${box(f, name)}<td class="cut" title="${esc(plain(f))}"><b>${esc(plain(name))}</b></td><td class="help">Folder</td><td></td><td></td></tr>` })
     // (a file with the name of the folder itself: some programs make one, so that an empty folder can be seen)
-    .concat(files.map(f => { const name = f.key.slice(base.length) || "(the folder itself)"; return `<tr data-act="file" data-arg="${esc(f.key)}" tabindex="0">${box(f.key, name)}<td class="cut" title="${esc(plain(f.key))}">${esc(plain(name))}</td><td class="cut">${esc(f.type)}</td><td class="n">${size(f.size)}</td><td class="nowrap">${f.at.toLocaleString("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" })}</td></tr>` }));
-  return `${early ? alert("There are very many files here, and not all have been looked at yet. Search on for the rest.", "info") : ""}${finding() && !F.find ? `<p class="help">All files ${F.folder ? "in this folder and those in it" : "of the bucket"}, in this order.</p>` : ""}<div id="picked">${pickedBar()}</div>${table(['<span class="hidden">Select</span>', sorter("name", "Name"), "Type", ">" + sorter("size", "Size"), sorter("time", "Stored")], rows, early ? "Nothing found yet." : F.find ? "No file is like that." : F.from.length ? "There are no more files." : "Nothing here yet.")}
+    .concat(files.map(f => { const name = f.key.slice(base.length) || "(the folder itself)"; return `<tr data-act="${F.gone ? "gonefile" : "file"}" data-arg="${esc(f.key)}" tabindex="0">${box(f.key, name)}<td class="cut" title="${esc(plain(f.key))}">${esc(plain(name))}</td>${F.gone ? "" : `<td class="cut">${esc(f.type)}</td><td class="n">${size(f.size)}</td>`}<td class="nowrap">${f.at.toLocaleString("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" })}</td></tr>` }));
+  return `${early ? alert("There are very many files here, and not all have been looked at yet. Search on for the rest.", "info") : ""}${finding() && !F.find && !F.gone ? `<p class="help">All files ${F.folder ? "in this folder and those in it" : "of the bucket"}, in this order.</p>` : ""}<div id="picked">${pickedBar()}</div>${table(['<span class="hidden">Select</span>', ...F.gone ? ["Name", "Deleted"] : [sorter("name", "Name"), "Type", ">" + sorter("size", "Size"), sorter("time", "Stored")]], rows, F.gone && !early ? "No file is missing." : early ? "Nothing found yet." : F.find ? "No file is like that." : F.from.length ? "There are no more files." : "Nothing here yet.")}
 <div class="head"><span class="help">${n ? `${n === 1 ? "1 entry" : `${num(n)} entries`}${next || F.from.length ? ` on page ${F.from.length + 1}` : ""}. ` : ""}${F.writes && !finding() ? "Drop files or folders on this page to upload them here." : ""}</span>${next || F.from.length ? `<div class="row"><button type="button" data-act="filepage" data-arg="-1" ${F.from.length ? "" : "disabled"}>Previous</button><button type="button" data-act="filepage" data-arg="1" ${next ? "" : "disabled"}>${early ? "Search on" : "Next"}</button></div>` : ""}</div>`;
 }
-const pickedBar = () => F.picked.size ? `<div class="row"><span>${num(F.picked.size)} selected</span>${btn("zipfiles", "Download", "small")}${F.writes ? btn("movefiles", F.picked.size === 1 ? "Move or rename" : "Move", "small") + btn("copyfiles", "Copy", "small") + btn("delfiles", "Delete", "small danger") : ""}${btn("unpick", "Clear selection", "small")}</div>` : "";
+const pickedBar = () => F.picked.size ? `<div class="row"><span>${num(F.picked.size)} selected</span>${F.gone ? F.writes ? btn("undeletes", "Bring back", "small") : "" : btn("zipfiles", "Download", "small")}${F.writes && !F.gone ? btn("movefiles", F.picked.size === 1 ? "Move or rename" : "Move", "small") + btn("copyfiles", "Copy", "small") + btn("delfiles", "Delete", "small danger") : ""}${btn("unpick", "Clear selection", "small")}</div>` : "";
 
 // ---- keys ----
 const S3_MAY = { read: "Read", write: "Read and write", manage: "Read, write, and manage buckets" };

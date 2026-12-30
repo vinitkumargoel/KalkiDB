@@ -92,7 +92,7 @@ impl View {
 // ---- out ----
 
 type Content = Box<dyn Read + Send>;
-/// GET /file?bucket=..&key=.. gives the file to keep, with &view=1 to look at, and with &view=text the beginning as plain text. A Range is
+/// GET /file?bucket=..&key=.. gives the file to keep, or with &version=.. an older one. With &view=1 to look at, and with &view=text the beginning as plain text. A Range is
 /// for films, and for a download that goes on.
 pub fn send(v: &mut Visit, r: &Request, sess: &mut Session) -> Answer {
     let srv = v.server().clone();
@@ -106,7 +106,11 @@ pub fn send(v: &mut Visit, r: &Request, sess: &mut Session) -> Answer {
     let done = may_read(&srv, sess, EMPTY).and_then(|_| {
         let mut files = Files::new(&srv);
         for _ in 0..5 {
-            let Some(card) = files.card(&bucket, &key)? else { return Ok(refuse("404 Not Found", "This file is not there any more.")) };
+            let card = match q.get("version") {
+                None | Some("") => files.card(&bucket, &key)?,
+                Some(v) => files.version(&bucket, &key, v)?.filter(|c| !c.gone),
+            };
+            let Some(card) = card else { return Ok(refuse("404 Not Found", "This file is not there any more.")) };
             // (without its content if it has been replaced meanwhile: then there is a new card)
             if let Some(a) = give(v, r, &files, &card, q.get("view")) {
                 return Ok(a);

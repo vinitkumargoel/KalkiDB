@@ -89,7 +89,9 @@ fn end(files: &mut Files, bucket: &str, key: &str, id: &Id, size: i64) -> Res<()
     let parts = files.parts(id, 0, MOST_PARTS)?;
     // did a crash leave the documents of an upload whose file is there already?
     let named: HashSet<Id> = now.iter().flat_map(|c| &c.pieces).map(|p| p.id).collect();
-    if parts.iter().flat_map(|p| &p.pieces).any(|p| named.contains(&p.id)) {
+    let all: Vec<Piece> = parts.iter().flat_map(|p| p.pieces.clone()).collect();
+    // (or it has been replaced since, and is an older version)
+    if all.iter().any(|p| named.contains(&p.id)) || files.version_of(bucket, key, &all)?.is_some() {
         return files.end_upload(bucket, key, id, &parts);
     }
     let whole = parts.iter().zip(1..).all(|(p, n)| p.n == n) && parts.iter().map(|p| p.size as i64).sum::<i64>() == size;
@@ -97,8 +99,7 @@ fn end(files: &mut Files, bucket: &str, key: &str, id: &Id, size: i64) -> Res<()
     if !files.has_all(&parts.iter().collect::<Vec<_>>()) {
         return bad("The content of a part is not here any more. Upload the file once more.");
     }
-    let pieces: Vec<Piece> = parts.iter().flat_map(|p| p.pieces.clone()).collect();
-    files.put(&Card { size: size as u64, etag, pieces, at: now_ms(), ..up.card })?;
+    files.put(&Card { size: size as u64, etag, pieces: all, at: now_ms(), ..up.card })?;
     // The file is there. If this can't be done now, it is when the upload is given up.
     let _ = files.end_upload(bucket, key, id, &parts);
     Ok(())

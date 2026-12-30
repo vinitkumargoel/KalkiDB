@@ -7,6 +7,7 @@ mod change;
 mod content;
 mod find;
 mod parts;
+mod past;
 mod zip;
 
 pub(super) use content::{send, take};
@@ -17,7 +18,7 @@ use crate::base::err::*;
 use crate::base::report;
 use crate::commands::cmd::{Cx, Server, Session};
 use crate::commands::rights::On;
-use crate::doors::files::{BUCKETS, Card, DB, Files, OBJECTS, Wanted};
+use crate::doors::files::{BUCKETS, Card, DB, Files, Keep, OBJECTS, Wanted};
 use crate::doors::run;
 use crate::doors::s3;
 use crate::types::bson::*;
@@ -52,7 +53,7 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
     let text = |k| opt_str(body, k).unwrap_or("");
     let (what, bucket) = (text("do"), text("bucket"));
     match what {
-        "buckets" | "list" | "find" | "card" | "there" | "zip" => may_read(srv, sess, body)?,
+        "buckets" | "list" | "find" | "card" | "there" | "zip" | "versions" | "deleted" => may_read(srv, sess, body)?,
         "link" => {
             if opt_bool(body, "stores", false) { may_write(srv, sess, body)? } else { may_read(srv, sess, body)? }
             // it is signed with a key, so it takes the right to see keys as well
@@ -69,9 +70,13 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
         "list" => list(&mut files, bucket, text("prefix"), text("after"), opt_bool(body, "flat", false), o),
         "find" => find::find(&mut files, body, o),
         "card" => {
-            let Some(c) = files.card(bucket, text("key"))? else { return bad("This file is not there any more.") };
+            let version = opt_str(body, "version").unwrap_or("");
+            let c = if version.is_empty() { files.card(bucket, text("key"))? } else { files.version(bucket, text("key"), version)?.filter(|c| !c.gone) };
+            let Some(c) = c else { return bad("This file is not there any more.") };
+            let b = files.bucket(bucket)?.unwrap_or(EMPTY.to_vec());
             o.doc("file", &shown(&c, true));
-            o.bool("public", files.bucket(bucket)?.is_some_and(|b| is_public(&b, &c.key)));
+            o.bool("public", version.is_empty() && is_public(&b, &c.key));
+            put_keep(o, &b);
             Ok(())
         }
         "there" => {
@@ -103,13 +108,16 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
             Ok(())
         }
         "remove" => {
-            let mut n = 0;
-            for k in keys(body, "keys")? {
-                n += files.remove(bucket, k)?.is_some() as i32;
-            }
+            let all = keys(body, "keys")?;
+            // (whoever deletes one file wants to know whether it was there. Many go with few writes)
+            let n = match &all[..] {
+                [one] => files.remove(bucket, one)?.is_some() as i32,
+                _ => files.remove_all(bucket, &all).into_iter().map(|r| r.map(|_| 1)).sum::<Res<i32>>()?,
+            };
             o.i32("n", n);
             Ok(())
         }
+        "versions" | "deleted" | "undelete" | "bringBack" | "endVersion" => past::manage(&mut files, what, &keys(body, "keys")?, body, o),
         "describe" => change::describe(&mut files, body),
         "carry" => change::carry(&mut files, &keys(body, "keys")?, body, o),
         "zip" => {
@@ -152,9 +160,8 @@ fn buckets(files: &mut Files, writes: bool, o: &mut Vec<u8>) -> Res<()> {
 }
 /// A folder is what keys have in common up to a slash. `flat`: there are none, and what is in them comes too.
 fn list(files: &mut Files, bucket: &str, prefix: &str, after: &str, flat: bool, o: &mut Vec<u8>) -> Res<()> {
-    if files.bucket(bucket)?.is_none() {
-        return bad("This bucket is not there any more.");
-    }
+    let Some(b) = files.bucket(bucket)? else { return bad("This bucket is not there any more.") };
+    put_keep(o, &b);
     let l = files.list(bucket, &Wanted { prefix, delimiter: if flat { "" } else { "/" }, after, most: PAGE })?;
     o.raw(ARRAY, b"files", &V::array(l.files.iter().map(|c| V::own(DOC, shown(c, false)))).b);
     o.raw(ARRAY, b"folders", &V::array(l.groups.iter().map(|g| V::str(g))).b);
@@ -162,6 +169,13 @@ fn list(files: &mut Files, bucket: &str, prefix: &str, after: &str, flat: bool, 
         o.str("next", n);
     }
     Ok(())
+}
+/// Does the bucket keep versions? "on", "paused", or nothing: it never did.
+fn put_keep(o: &mut Vec<u8>, bucket: &[u8]) {
+    match Keep::of(bucket) {
+        Keep::Never => {}
+        k => o.str("versions", if k == Keep::On { "on" } else { "paused" }),
+    }
 }
 /// What the page shows of a file. `all`: also what is rarely looked at.
 fn shown(c: &Card, all: bool) -> Vec<u8> {

@@ -5,6 +5,7 @@ use crate::base::err::*;
 use crate::base::hash::hex;
 use crate::doors::files::{Card, Files, Wanted};
 use crate::types::bson::*;
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 /// After this time an answer goes back with what is done, and the page asks for the rest: so it can show how far it is, and stop.
@@ -94,12 +95,18 @@ pub(super) fn describe(files: &mut Files, body: &[u8]) -> Res<()> {
     if opt_str(body, "etag").is_some_and(|e| e != old.etag) {
         return other();
     }
-    let mut new = old.clone();
-    kind.into_iter().for_each(|k| new.kind = k.into());
-    headers.into_iter().for_each(|h| new.headers = h);
-    meta.into_iter().for_each(|m| new.meta = m);
-    tags.into_iter().for_each(|t| new.tags = t);
-    if new == old || files.put_if(&new, &same(&old))? { Ok(()) } else { other() }
+    let done = Cell::new(false);
+    files.change_version(&old.bucket, &old.key, old.version_id(), |c| {
+        // (the same content, or it is another file by now)
+        done.set((&c.etag, c.at, &c.pieces) == (&old.etag, old.at, &old.pieces));
+        if done.get() {
+            kind.iter().for_each(|k| c.kind = k.to_string());
+            headers.iter().for_each(|h| c.headers.clone_from(h));
+            meta.iter().for_each(|m| c.meta.clone_from(m));
+            tags.iter().for_each(|t| c.tags.clone_from(t));
+        }
+    })?;
+    if done.get() { Ok(()) } else { other() }
 }
 
 // ---- where it is ----
@@ -145,7 +152,7 @@ impl Way<'_> {
             };
             // (a checksum of the parts says nothing of a file in one part)
             let sums = old.sums.iter().filter(|s| !s.1.contains('-')).cloned().collect();
-            let new = Card { bucket: self.to_bucket.into(), key: to.clone(), etag: hex(&md5), at: now_ms(), version: String::new(), sums, pieces, ..old.clone() };
+            let new = Card { bucket: self.to_bucket.into(), key: to.clone(), etag: hex(&md5), at: now_ms(), version: String::new(), order: 0, sums, pieces, ..old.clone() };
             let put = if self.over { files.put(&new).map(|_| true) } else { files.put_new(&new) };
             if !matches!(put, Ok(true)) {
                 files.let_go_unless_unclear(&new);

@@ -22,16 +22,38 @@ async function loadText(key, version, bytes) {
   if (mine?.isConnected) mine.innerHTML = html;
 }
 const publicUrl = key => `${s3Url()}/${F.bucket}/${key.split("/").map(encodeURIComponent).join("/")}`;
-async function openFile(key, tr) {
-  const { file: f, public: open } = await askFiles("card", { bucket: F.bucket, key });
+/** Opens the panel of a file, or of an older version of it. */
+async function openFile(key, tr, version = "") {
+  const { file: f, public: open, versions } = await askFiles("card", { bucket: F.bucket, key, ...version && { version } }), name = esc(plain(fileName(key)));
   F.file = f;
-  openSide(esc(plain(fileName(key))), `<div class="row"><a class="btn main" href="${esc(fileUrl(key))}" download>Download</a>${f.view === "pdf" ? `<a class="btn" href="${esc(fileUrl(key, "&view=1"))}" target="_blank" rel="noopener">Open</a>` : ""}${ME.s3Port ? btn("filelink", "Copy link", "", key) : ""}${F.writes ? btn("movefile", "Move or rename", "", key) + btn("copyfile", "Copy", "", key) + btn("editfile", "Change details") + btn("delfile", "Delete", "danger", key) : ""}</div>
-${preview(f)}
+  const change = !F.writes ? "" : version ? btn("bringback", "Bring back", "", JSON.stringify([key, version])) + btn("endversion", "Delete this version", "danger", JSON.stringify([key, version])) : btn("movefile", "Move or rename", "", key) + btn("copyfile", "Copy", "", key) + btn("editfile", "Change details") + btn("delfile", "Delete", "danger", key);
+  openSide(name, `${version ? `<p class="help">An older version, stored ${f.at.toLocaleString("en-GB")}.</p>` : ""}<div class="row"><a class="btn main" href="${esc(viewUrl(key, version))}" download>Download</a>${f.view === "pdf" ? `<a class="btn" href="${esc(viewUrl(key, version, 1))}" target="_blank" rel="noopener">Open</a>` : ""}${ME.s3Port && !version ? btn("filelink", "Copy link", "", key) : ""}${change}</div>
+${preview(f, version)}
 ${facts([["Place", esc(plain(`${F.bucket}/${key}`))], ["Size", `${size(f.size)}${Number(f.size) < 1000 ? "" : ` (${num(f.size)} bytes)`}`], ["Type", esc(f.type)], ["Stored", f.at.toLocaleString("en-GB")], ["ETag", `<code>${esc(f.etag)}</code>`], f.headers.length && ["Headers", pairList(f.headers)], f.meta.length && ["Own words", pairList(f.meta)], f.tags.length && ["Tags", pairList(f.tags)]])}
 ${open ? `<section><h3>Public address</h3>${ME.s3Port ? `<p class="help">Anyone can read this file here, without a key or a link:</p>${copy(publicUrl(key))}` : '<p class="help">Anyone could read this file, but the server runs without --s3.</p>'}</section>` : ""}
 <div id="olds"></div>
-${ME.s3Port ? "" : '<p class="help">Links for others need the option --s3. The tab "Use from programs" says how.</p>'}`, tr);
-  if (f.view === "text") loadText(key, "", Number(f.size));
+${ME.s3Port || version ? "" : '<p class="help">Links for others need the option --s3. The tab "Use from programs" says how.</p>'}`, tr);
+  if (f.view === "text") loadText(key, version, Number(f.size));
+  if (versions) await loadOlds(key, version || "now");
+}
+
+// ---- older versions and deleted files ----
+/** The versions of a file in its panel, the newest first. `now`: the one that is open. */
+async function loadOlds(key, now, after) {
+  const box = $("#olds"), r = await askFiles("versions", { bucket: F.bucket, key, ...after && { after } });
+  if (!box?.isConnected) return;
+  const row = v => {
+    const here = now === "now" ? v.latest && !v.gone : v.version === now, id = JSON.stringify([key, v.version]);
+    return `<div class="did"><div class="row"><b>${v.at.toLocaleString("en-GB")}</b><span>${v.gone ? "Deleted" : size(v.size)}</span>${v.latest && !v.gone ? state("ok", "The file now") : ""}${here ? '<span class="help">Shown above</span>' : ""}</div>${here ? "" : `<div class="row">${v.gone ? "" : v.latest ? btn("file", "Look", "small", key) : btn("oldfile", "Look", "small", id) + `<a class="btn small" href="${esc(viewUrl(key, v.version))}" download>Download</a>`}${F.writes && !v.latest && !v.gone ? btn("bringback", "Bring back", "small", id) : ""}${F.writes && !v.latest ? btn("endversion", "Delete", "small danger", id) : ""}</div>`}</div>`;
+  };
+  $(".more", box)?.remove();
+  if (!after) box.innerHTML = "<section><h3>Versions</h3></section>";
+  $("section", box).insertAdjacentHTML("beforeend", r.files.map(row).join("") + (r.after ? `<div class="more">${btn("moreolds", "Show more", "small", JSON.stringify([key, now, r.after]))}</div>` : ""));
+}
+/** The panel of a file that was deleted. */
+async function openGone(key, tr) {
+  openSide(esc(plain(fileName(key))), `${alert("<b>This file was deleted.</b> Its versions are kept.", "info")}<div class="row">${F.writes ? btn("undelete", "Bring back", "main", key) : ""}</div>${facts([["Place", esc(plain(`${F.bucket}/${key}`))]])}<div id="olds"></div>`, tr);
+  await loadOlds(key, "gone");
 }
 
 // ---- what is said of it ----
@@ -95,7 +117,7 @@ function askPlace(keys, folders, moves) {
   });
 }
 function askDelete(keys, folders) {
-  const bucket = F.bucket, all = [...folders, ...keys], text = samples10(all), kept = F.buckets.find(b => b.name === bucket)?.versions === "on";
+  const bucket = F.bucket, all = [...folders, ...keys], text = samples10(all), kept = F.keeps === "on";
   const end = kept ? "Older versions stay, and what is deleted can be brought back." : "This can't be undone.";
   const go = () => {
     const w = { n: 0, text: () => `${many(w.n, "file")} deleted${w.over ? w.stop ? ". Stopped" : "" : " so far"}.` }, left = [...folders];
@@ -131,12 +153,23 @@ async function askLink(key, stores) {
 
 const ONE_FILE_ACTS = {
   file: (key, tr) => openFile(key, tr),
+  gonefile: (key, tr) => openGone(key, tr),
+  oldfile: a => { const [key, version] = JSON.parse(a); return openFile(key, null, version) },
+  moreolds: a => loadOlds(...JSON.parse(a)),
+  goners: () => { const gone = !F.gone; openFolder(F.folder); F.gone = gone; return newFolder() },
+  bringback: async a => { const [key, version] = JSON.parse(a); await askFiles("bringBack", { bucket: F.bucket, key, version }); await newFolder(); say("It is the file now. What was there before is an older version."); await openFile(key) },
+  endversion: a => { const [key, version] = JSON.parse(a); ask("Delete this version?", `<pre>${esc(plain(key))}</pre><p>This version can't be brought back then. The others stay.</p>`, "Delete version", async () => { await askFiles("endVersion", { bucket: F.bucket, key, version }); await newFolder(); say("Version deleted.") }, "danger") },
+  undelete: async key => { const r = await askFiles("undelete", { bucket: F.bucket, keys: [key] }); await newFolder(); say(r.n ? "The file is there again." : "There is nothing to bring back: it is there already, or no version of it is left.") },
+  undeletes: () => {
+    const bucket = F.bucket, keys = [...F.picked], w = { n: 0, text: () => `${many(w.n, "file")} brought back${w.over ? w.stop ? ". Stopped" : "" : " so far"}.` };
+    return workOn(w, async () => { w.n += (await askFiles("undelete", { bucket, keys: keys.splice(0, 50) })).n; return keys.length });
+  },
   astext: a => { const [key, version, bytes] = JSON.parse(a); return loadText(key, version, bytes) },
   editfile: editFile,
   addpair: (kind, b) => b.parentNode.insertAdjacentHTML("beforebegin", pairRow(kind)),
   movefile: key => askPlace([key], [], true), copyfile: key => askPlace([key], [], false),
   movefiles: () => askPlace(pickedKeys(), pickedFolders(), true), copyfiles: () => askPlace(pickedKeys(), pickedFolders(), false),
-  delfile: key => { const kept = F.buckets.find(b => b.name === F.bucket)?.versions === "on"; ask("Delete this file?", `<pre>${esc(plain(key))}</pre><p>${kept ? "Its versions stay, and it can be brought back." : "This can't be undone."}</p>`, "Delete file", async () => { const r = await askFiles("remove", { bucket: F.bucket, keys: [key] }); F.picked.delete(key); await newFolder(); say(r.n ? "File deleted." : "It had been deleted already.") }, "danger") },
+  delfile: key => { const kept = F.keeps === "on"; ask("Delete this file?", `<pre>${esc(plain(key))}</pre><p>${kept ? "Its versions stay, and it can be brought back." : "This can't be undone."}</p>`, "Delete file", async () => { const r = await askFiles("remove", { bucket: F.bucket, keys: [key] }); F.picked.delete(key); await newFolder(); say(r.n ? "File deleted." : "It had been deleted already.") }, "danger") },
   delfiles: () => askDelete(pickedKeys(), pickedFolders()),
   zipfiles: async () => {
     const keys = pickedKeys(), folders = pickedFolders();

@@ -25,7 +25,7 @@ async function addFiles(all) {
   for (let i = 0; i < ups.length; i += 1000) old.push(...(await askFiles("there", { bucket, keys: ups.slice(i, i + 1000).map(u => u.key) })).keys);
   const begin = () => { if (!upsOpen().length) F.ups = []; F.ups.push(...ups); nextUploads() };
   if (!old.length) return begin();
-  const kept = F.buckets.find(b => b.name === bucket)?.versions === "on";
+  const kept = F.keeps === "on";
   ask(old.length === 1 ? "Replace this file?" : `Replace ${num(old.length)} files?`, `<pre>${esc(old.slice(0, 10).map(plain).join("\n"))}${old.length > 10 ? `\nand ${num(old.length - 10)} more` : ""}</pre><p>${old.length === 1 ? "It is" : "They are"} in ${esc(bucket)} already. ${kept ? "What is there now stays as an older version." : "What is there now is lost."}</p>`, "Replace", begin, "danger");
 }
 /** Fills the free places: first with parts of files that are on their way. */
