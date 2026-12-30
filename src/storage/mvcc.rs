@@ -11,7 +11,7 @@ use crate::storage::store::{Coll, Data, write_whole};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 /// Record ids from here on stand for documents a transaction has inserted. They get real ones when it commits.
 pub const FIRST_NEW: u32 = 0xF000_0000;
@@ -189,6 +189,8 @@ struct Kept {
 }
 /// minSnapshotHistoryWindowInSeconds.
 pub static WINDOW: AtomicU64 = AtomicU64::new(300);
+/// Someone has set that: the past stays readable from then on, and not only from the first such read.
+pub static ALWAYS: AtomicBool = AtomicBool::new(false);
 /// Bytes that remembering replaced versions may take before old ones go early.
 const HISTORY: usize = 64 << 20;
 /// Versions remembered while the log is read at a start. They are the same ones, so there is the same limit.
@@ -254,8 +256,8 @@ impl Window {
     pub fn used(&self) -> bool {
         now_ms() - self.0.lock().unwrap().used < window()
     }
-    /// Closes snapshots that are too old, or of which too much has to be remembered.
-    pub fn trim(&self, held: usize, dir: &Path) {
+    /// Closes snapshots that are too old, or for which too much has to be remembered or kept on the disk.
+    pub fn trim(&self, held: usize, full: impl FnOnce() -> bool, dir: &Path) {
         let mut w = self.0.lock().unwrap();
         w.no_later(now_ms());
         let old = now_ms() - window();
@@ -265,7 +267,7 @@ impl Window {
             let enough = now_ms() - window() / 16;
             n = n.max(w.snaps.iter().filter(|x| x.0 < enough).count().saturating_sub(1));
         }
-        if held > HISTORY {
+        if held > HISTORY || !w.snaps.is_empty() && full() {
             n = n.max(w.snaps.len().div_ceil(2));
         }
         // before they are closed: the file must not name one whose versions may be gone
@@ -535,7 +537,7 @@ impl Changes {
         Data::storable(doc)?;
         crate::base::work::pin();
         self.hold(doc.len() * 2)?;
-        crate::storage::oplog::describe(c, None, Some(doc), false);
+        crate::storage::oplog::describe(c, None, Some(doc), false, &[]);
         let new: Arc<[u8]> = doc.into();
         let hash = d.by_rule(|| get(doc, b"_id").unwrap().hash());
         self.claim(d, rid, &add, &[]);
@@ -554,7 +556,8 @@ impl Changes {
         Data::storable(doc)?;
         crate::base::work::pin();
         self.hold(doc.len() * 2)?;
-        crate::storage::oplog::describe(c, Some(old), Some(doc), c.images());
+        let edits = if c.images() && log.undo() { crate::storage::oplog::edits(log, c, old, doc) } else { vec![] };
+        crate::storage::oplog::describe(c, Some(old), Some(doc), c.images(), &edits);
         let new: Arc<[u8]> = doc.into();
         self.claim(d, rid, &add, &lose);
         self.change(c, |o| {
@@ -574,7 +577,7 @@ impl Changes {
         for i in d.idx.iter().filter(|i| i.def.unique) {
             lose.extend(i.keys(old)?.v.iter().map(|k| unique_key(&i.def.name, k)));
         }
-        crate::storage::oplog::describe(c, Some(old), None, c.images());
+        crate::storage::oplog::describe(c, Some(old), None, c.images(), &[]);
         self.claim(d, rid, &[], &lose);
         self.change(c, |o| {
             lose.iter().for_each(|k| _ = o.keys.remove(k));

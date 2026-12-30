@@ -51,7 +51,7 @@ there at the start, then deleted, inserted and deleted again.
 - **An insert waits longer.** While an open transaction has deleted and inserted a document again, an insert of the same `_id` from outside waits for that transaction on KalkiDB. MongoDB refuses it at
   once with `11000`. (`conflicts`, 4 histories)
 - **Reads of the past need a first one.** `atClusterTime` a moment ago fails with `239 SnapshotTooOld` until somebody has made a snapshot read, where MongoDB answers. This is [known](../../../docs/replication.md#not-the-same-as-mongodb).
-  A bank that wants "the balance as of 5 minutes ago" will meet it. (`edges` asks once first, so it does not count this)
+  A bank that wants "the balance as of 5 minutes ago" will meet it, unless it starts the servers with `--setParameter minSnapshotHistoryWindowInSeconds=300`: then the past is kept from the start. (`edges` asks once first, so it does not count this)
 - **An index made after a snapshot** can be named in `hint` in that transaction, where MongoDB refuses. The answer is right.
 - **Words of errors** of some updates lack MongoDB's `Plan executor error during update :: caused by ::`. Codes, labels and `keyPattern` are the same. `src/compare.js` leaves
   these words out, and the name of the storage engine in write conflicts.

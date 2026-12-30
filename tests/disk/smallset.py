@@ -1,9 +1,11 @@
 """Small changes in large documents in a replica set, where the log gets them without the rest of the document (src/storage/log/patch.rs, splice.rs).
 Random updates against a model, while members are killed, step down, freeze, come back empty and have to copy everything, and undo changes
 that never reached a majority. Beside them a change stream whose events must rebuild every document, and snapshots that must not move.
+With pre- and post-images each event must also bring the document as it was before and after. Only a member that came back empty may lack some.
 After each round all members must have the same documents, before and after a start.
 usage: smallset.py <server binary> <port> [seconds] [seed]      (env ARGS: more options for the servers, OLD: another binary, which one member
-runs now and then; it must be of a version that knows the data files)
+runs now and then; it must be of a version that knows the data files, IMAGES: 0 or 1, for a collection without or with pre- and post-images. Without
+it that hangs on the seed)
 Build the server with --features tiny-segments, as for smallchanges.py."""
 import atexit, os, random, shutil, signal, subprocess, sys, tempfile, threading, time
 import bson, pymongo
@@ -15,10 +17,11 @@ from common.smalldocs import change, fresh
 
 binary, port = sys.argv[1], int(sys.argv[2])
 secs, seed = float(sys.argv[3]) if len(sys.argv) > 3 else 60, int(sys.argv[4]) if len(sys.argv) > 4 else 1
+images = os.environ.get("IMAGES", str(seed % 2)) == "1"
 more, old = os.environ.get("ARGS", "").split(), os.environ.get("OLD")
 R = random.Random(seed)
 root = tempfile.mkdtemp(prefix="smallset")
-stats = dict(rounds=0, ops=0, unsure=0, kills=0, downs=0, copies=0, undone=0, saved=0, events=0, snapshots=0, old=0)
+stats = dict(rounds=0, ops=0, unsure=0, kills=0, downs=0, copies=0, undone=0, saved=0, events=0, images=0, missing=0, snapshots=0, old=0)
 THREADS, KEYS = 3, 30
 procs, errors = {}, []
 atexit.register(lambda: [(p.send_signal(signal.SIGCONT), p.kill()) for p in procs.values()])
@@ -103,19 +106,25 @@ def put(d, path, v):
     if isinstance(at, list):
         i = int(ks[-1]); at.extend([None] * (i + 1 - len(at))); at[i] = v
     else: at[ks[-1]] = v
+def missed(yes):
+    stats["missing" if yes else "images"] += 1
+    if yes and not stats["copies"]: bad("a change has no image, although no member came back empty")
 def follower(docs, stop):
     """Rebuilds the documents from the events of a change stream."""
     token = None; c = client()
     while not stop.is_set():
         try:
-            with c.t.c.watch(resume_after=token, max_await_time_ms=100) as w:
+            with c.t.c.watch(resume_after=token, max_await_time_ms=100, **(dict(full_document="whenAvailable", full_document_before_change="whenAvailable") if images else {})) as w:
                 follower.ready = True
                 while not stop.is_set() or follower.want:
                     e = w.try_next(); token = w.resume_token
                     if e is None:
                         if stop.is_set(): follower.want = False
                         continue
-                    stats["events"] += 1; i = e["documentKey"]["_id"]; t = e["operationType"]
+                    stats["events"] += 1; i = e["documentKey"]["_id"]; t = e["operationType"]; was = docs.get(i)
+                    if images and t != "insert":
+                        b = e["fullDocumentBeforeChange"]; missed(b is None)
+                        if b is not None and b != was: return bad(f"the image of {i} before a change ({t}) is wrong: {[k for k in {**b, **was} if b.get(k) != was.get(k)]}")
                     if t in ("insert", "replace"): docs[i] = e["fullDocument"]
                     elif t == "delete": docs.pop(i, None)
                     else:
@@ -129,6 +138,9 @@ def follower(docs, stop):
                             for x in a: at = at[int(x)] if isinstance(at, list) else at[x]
                             del at[k]
                         for p, v in u["updatedFields"].items(): put(d, p, v)
+                        if images:
+                            b = e["fullDocument"]; missed(b is None)
+                            if b is not None and b != d: return bad(f"the image of {i} after a change is wrong: {[k for k in {**b, **d} if b.get(k) != d.get(k)]}")
         except PyMongoError as e:
             if isinstance(e, OperationFailure) and e.code in (286, 280): return bad(f"change stream: {e!r}")
             time.sleep(.1)
@@ -217,7 +229,7 @@ def compare(want, what):
 
 for i in range(3): start(i)
 a = direct(0); a.admin.command("replSetInitiate", {"_id": "s", "settings": {"electionTimeoutMillis": 1000, "heartbeatIntervalMillis": 200}, "members": [{"_id": i, "host": f"127.0.0.1:{port + i}"} for i in range(3)]})
-primary(); client().t.c.create_index("k")
+primary(); client().t.create_collection("c", changeStreamPreAndPostImages={"enabled": images}); client().t.c.create_index("k")
 if R.random() < .5: client().t.c.create_index("n")
 model, docs, end = {}, {}, time.time() + secs
 while time.time() < end or stats["rounds"] == 0:

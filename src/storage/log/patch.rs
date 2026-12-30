@@ -15,6 +15,12 @@
 //! A patch: u32 checksum of the base, u32 length of its document, u32 number of ranges; for each range u32 position in the
 //! base, u32 bytes that are taken out there, u32 bytes that come in; then all bytes that come in.
 //!
+//! Where a change stream or a repeated findAndModify may ask how the document was before and after a change, its record says how to take
+//! the change back ([oplog::UNDO]), and the patch says where its base is: the highest bit of the number of ranges is set, and behind
+//! that number follow the u64 sequence number of the base's segment and its u32 position there. The base may be out of use long before
+//! the record is, so it must not be much older ([Log::reach]), and the cleaner keeps the segments that such a base can be in.
+//! A segment with records of that kind has the feature UNDOING. Older programs would not find the document before the change.
+//!
 //! In a packed segment (see packed.rs) the changes go over a block whenever it is unpacked, and over those that are unpacked already.
 //!
 //! Where the system has no such pages ([sys::OWN_PAGES]), and in a replica set, that is what happens to all of them.
@@ -25,13 +31,15 @@ use crate::base::sys;
 use crate::base::err::{INTERNAL_ERROR, Res, err};
 use crate::base::lock::Mutex;
 use crate::base::sys::FileExt;
-use crate::types::bson::rd32;
+use crate::types::bson::{rd32, rd64};
+use std::borrow::Cow;
 use std::io;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::sync::MutexGuard;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
-use super::{CHUNK, FORMAT, Log, OP, PATCH, RHDR, SEG, splice};
+use crate::storage::oplog::UNDO;
+use super::{CHUNK, FORMAT, Log, OP, PATCH, PUT, RHDR, SEG, splice};
 use super::append::{New, Tail};
 use super::record::NEVER;
 use super::record::{Place, Rec, Stamp, checksum, fold};
@@ -39,6 +47,9 @@ use super::splice::Edit;
 
 pub(super) const PATCHED: u32 = 2;
 pub(super) const RESIZED: u32 = 8; // (4 is SHARED, see packed.rs)
+pub(super) const UNDOING: u32 = 16;
+/// Set in a patch that says where its base is.
+const PLACED: u32 = 1 << 31;
 /// Smaller documents are written whole. A page of memory for each would be more than they take on the disk.
 pub const LEAST: usize = if cfg!(feature = "tiny-segments") { 256 } else { 4096 };
 const HEAD: usize = 12;
@@ -132,6 +143,8 @@ impl Patches {
 pub struct Patch<'a> {
     sum: u32,
     len: u32,
+    /// Where the base is: the number of its segment, and the position there.
+    base: Option<(u64, u32)>,
     /// The place in the base, how many bytes go there, and which come.
     ranges: Vec<(u32, u32, &'a [u8])>,
 }
@@ -140,9 +153,14 @@ impl<'a> Patch<'a> {
         if b.len() < HEAD {
             return None;
         }
-        let (sum, len, n) = (rd32(b), rd32(&b[4..]), rd32(&b[8..]) as usize);
-        let list = b[HEAD..].get(..n.checked_mul(12)?)?;
-        let mut rest = &b[HEAD + list.len()..];
+        let (sum, len, n) = (rd32(b), rd32(&b[4..]), (rd32(&b[8..]) & !PLACED) as usize);
+        let (base, b) = if rd32(&b[8..]) & PLACED != 0 {
+            let (at, b) = b[HEAD..].split_first_chunk::<12>()?;
+            (Some((rd64(at), rd32(&at[8..]))), b)
+        } else {
+            (None, &b[HEAD..])
+        };
+        let (list, mut rest) = b.split_at_checked(n.checked_mul(12)?)?;
         let mut ranges = Vec::with_capacity(n);
         let mut end = 0;
         for r in list.chunks_exact(12) {
@@ -154,7 +172,7 @@ impl<'a> Patch<'a> {
             (rest, end) = (more, at + out);
             ranges.push((at, out, own));
         }
-        rest.is_empty().then_some(Patch { sum, len, ranges })
+        rest.is_empty().then_some(Patch { sum, len, base, ranges })
     }
     /// The document as the patch makes it from its base. None: it belongs to another one.
     pub fn over(&self, base: &[u8], sum: u32) -> Option<Vec<u8>> {
@@ -227,6 +245,24 @@ fn merged(sum: u32, len: usize, doc: &[u8], was: Option<&Patch>, edits: &[Edit])
     o
 }
 
+/// The patch with or without the place of its base.
+fn placed(p: &[u8], base: Option<(u64, u32)>) -> Vec<u8> {
+    if p.len() < HEAD {
+        return p.to_vec();
+    }
+    let n = rd32(&p[8..]);
+    let rest = &p[HEAD + if n & PLACED != 0 { 12 } else { 0 }..];
+    let mut o = Vec::with_capacity(p.len() + 12);
+    o.extend_from_slice(&p[..8]);
+    o.extend_from_slice(&(n & !PLACED | if base.is_some() { PLACED } else { 0 }).to_le_bytes());
+    if let Some((seq, pos)) = base {
+        o.extend_from_slice(&seq.to_le_bytes());
+        o.extend_from_slice(&pos.to_le_bytes());
+    }
+    o.extend_from_slice(rest);
+    o
+}
+
 /// The document that a patch makes of what is taken for its base. None: it has another length.
 pub fn over_any(patch: &[u8], base: &[u8]) -> Option<Vec<u8>> {
     let p = Patch::read(patch)?;
@@ -274,7 +310,19 @@ impl Log {
         if !moved && (was.is_some() || !self.has_room(now.len())) {
             return Ok(None);
         }
-        let Some(new) = self.next_patch(off, was, now, edits) else { return Ok(None) };
+        let Some(mut new) = self.next_patch(off, was, now, edits) else { return Ok(None) };
+        let flags = match tells {
+            Tells::Copy(r) => r.stamp().map_or(0, |s| s.flags),
+            Tells::Others(flags, _) => flags,
+            Tells::None => 0,
+        };
+        if flags & UNDO != 0 {
+            let seq = self.info(off).seq.load(Relaxed);
+            if seq + self.reach.load(Relaxed) < self.newest_seq() {
+                return Ok(None);
+            }
+            new = placed(&new, Some((seq, (off % SEG) as u32)));
+        }
         let place = match tells {
             Tells::Copy(r) => self.copy_patch(r, &new)?,
             Tells::Others(flags, extras) => {
@@ -374,10 +422,13 @@ impl Log {
     }
     /// Appends a patch, in a segment that may have some.
     fn put_patch(&self, t: &mut Tail, new: &New, sum: u32) -> Res<Place> {
-        if !t.patched {
+        // (both at once, or the log would begin one for the patch and another one for that)
+        let undo = new.undoes();
+        if !t.patched || undo && !t.undoing.0 {
             if self.tight() {
                 return Err(sys::disk_full().into());
             }
+            t.undoing.1 |= undo;
             t.patching = true;
             self.roll(t)?;
         }
@@ -396,7 +447,7 @@ impl Log {
     }
     /// keep() for a patch that is still in use.
     pub fn keep_patch(&self, coll: u32, rid: u32, data: &[u8]) -> Res<u64> {
-        let new = New { kind: PATCH, coll, rid, data, op: None, hashed: None };
+        let new = New { kind: PATCH, coll, rid, data: &placed(data, None), op: None, hashed: None };
         let sum = new.sum();
         let mut t = self.tail.lock().unwrap();
         t.patching = true;
@@ -475,10 +526,33 @@ impl Log {
         Patch::read(patch)?.over(self.rec(off).data, self.sum(off))
     }
     /// A version of a document: what was at `off`, with a patch if that is not 0.
-    pub fn version(&self, off: u64, patch: u64) -> std::borrow::Cow<'_, [u8]> {
+    pub fn version(&self, off: u64, patch: u64) -> Cow<'_, [u8]> {
         let new = (patch != 0).then(|| self.patched(off, patch));
         debug_assert!(!matches!(new, Some(None)));
         new.flatten().map_or(self.rec(off).data.into(), |d| d.into())
+    }
+    /// The whole document that a record was written for. None: the record tells only what was new in it, and the rest is gone. Hold `reading`.
+    pub fn whole<'a>(&'a self, r: &Rec<'a>) -> Option<Cow<'a, [u8]>> {
+        if r.kind == PUT {
+            return Some(r.data.into());
+        }
+        let p = Patch::read(r.patch()).filter(|_| r.kind == PATCH)?;
+        let (seq, pos) = p.base?;
+        let slot = self.segs.iter().position(|s| s.seq.load(Acquire) == seq)?;
+        let off = slot as u64 * SEG + pos as u64;
+        let base = self.step(off).filter(|b| (b.kind, b.coll, b.rid) == (PUT, r.coll, r.rid))?;
+        p.over(base.data, self.sum(off)).map(Into::into)
+    }
+    /// How many segments older than the newest the whole document may be when a record tells only what is new in it, but may be asked for all.
+    pub fn may_reach(&self, n: u64) {
+        self.reach.store(n, Relaxed);
+    }
+    /// The segment before `seq` down to which there may be such documents, if there are such records from `seq` on.
+    pub fn reached_from(&self, seq: u64) -> u64 {
+        let undoes = |i: usize| rd32(self.bytes(i, 26, 30)) & UNDOING != 0;
+        let some = self.segs.iter().enumerate().any(|(i, s)| s.seq.load(Acquire) >= seq.max(1) && undoes(i));
+        // (such a record may itself begin a segment, and others may meanwhile)
+        if some { seq.saturating_sub(self.reach.load(Relaxed) + 2) } else { seq }
     }
     /// Do changed parts of documents take most of the memory they may have? `down`: do they still take half of it?
     pub fn full_of_patches(&self, down: bool) -> bool {

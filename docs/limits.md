@@ -45,8 +45,12 @@ What to know before you move an application over. [compatibility.md](compatibili
   table of `_id`s count, not queries, so a limit close to the machine's memory can still be too much. Changes that a secondary copies are never refused.
 - **Small changes in large documents** are written without the rest of the document, from 4 KB on. It makes no difference which command or operator they come
   from. When more than a quarter of a document is new, it is written whole. So are all changes in transactions, in sharded clusters and in capped collections.
-- In a replica set the other members get only what is new, too, once all of them run a version that knows this. Written whole are replacements, the changes of
-  a `findAndModify` that a driver may repeat, and changes in collections that keep pre- and post-images.
+- In a replica set the other members get only what is new, too, once all of them run a version that knows this. Replacements are written whole.
+- **Pre- and post-images** are not stored: the log says how to take a small change back, and what the document was made from. The files with what
+  it was made from may be up to half the size of the oplog older than the oplog itself, and stay for that long. When the disk is nearly full they go, and the oldest
+  changes then have no images. The same holds for what a repeated `findAndModify` is answered with. A larger change, and one of a document below 4 KB,
+  brings the document before it along. In a transaction the new document is written whole, but the one before only if much of it has changed. A member that makes its
+  first copy may have no images for changes made during that.
 - On Linux, a document changed that way takes 4 KB of memory or a little more, up to a 32nd of the machine's in all. One that got longer or shorter, and in a
   replica set and on other systems each one that was changed, is kept in memory whole, up to an eighth of the machine's in all. When that is used up, documents are written whole, and in the background those that were changed the longest ago.
   `db.serverStatus().kalkidb` tells how many pages of 4 KB there are (`changedPages`) and how many bytes such documents take (`resizedBytes`).
@@ -91,8 +95,9 @@ What to know before you move an application over. [compatibility.md](compatibili
 - **When memory is nearly full**, big queries that cannot go to disk are refused: once the whole server has taken seven eighths of what the machine or the container has.
 - **A damaged file** is noticed by a start after a crash, by a check in the background, by `validate`, by the cleaner and by the copy to a new member, not by each read. [recovery.md](recovery.md) says what to do.
   Damage in an `.idx` file is noticed when that part is needed. The server then stops and says so, and its next start builds the indexes from the documents.
-- **What stays open costs disk.** A transaction or a snapshot keeps every version that has been written since it began; the space is free a few seconds after it
-  ends. `noCursorTimeout` cursors end with their session, 30 minutes after the client last used it.
+- **What stays open costs disk.** A transaction or a snapshot keeps every version that has been written since it began; the space of a transaction is free a few seconds
+  after it ends. A snapshot stays readable for 5 minutes (`minSnapshotHistoryWindowInSeconds`), unless that would keep more than twice the size of the oplog
+  (`--oplogSize`; at least 2 GB) beside the oplog, or the disk is nearly full: the oldest snapshots go then, and a session that still reads one gets `SnapshotTooOld`. `noCursorTimeout` cursors end with their session, 30 minutes after the client last used it.
   Each read by an index in it also looks at every document that others have deleted since, or given other keys in any index.
 
 ## Crowds

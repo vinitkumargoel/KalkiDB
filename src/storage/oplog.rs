@@ -2,10 +2,11 @@
 //! entries are put together from the records of the log when someone reads them.
 use crate::types::bson::*;
 use crate::base::err::*;
-use crate::storage::log::{DEL, Log, NOTE, Rec};
+use crate::storage::log::{DEL, Edit, LEAST, Log, NOTE, Rec, splice};
 use crate::storage::store::Coll;
 use crate::language::query::Path;
 use crate::language::update::{Adds, Touched, Update, seg_cmp};
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
@@ -37,6 +38,9 @@ pub const AFTER: u32 = 1 << 15;
 pub const IMAGES: u32 = 1 << 16;
 /// The shard key's fields and _id of a document in a sharded collection: of an update, what they were before.
 pub const KEYED: u32 = 1 << 17;
+/// How to take the change back: what others need to have the document as it was, if they have it as it is after the change. In place of
+/// BEFORE where that is less.
+pub const UNDO: u32 = 1 << 18;
 /// Part of a transaction.
 pub const TXN: u32 = 1 << 14;
 
@@ -83,6 +87,7 @@ struct Note {
     update: bool,
     diff: Vec<u8>,
     before: Vec<u8>,
+    undo: Vec<u8>,
     key: Vec<u8>,
     /// The collection the command is for, if it is sharded, and the fields of its shard key.
     sharded: Option<(String, Arc<[(Path, bool)]>)>,
@@ -145,16 +150,22 @@ pub fn document_key(fields: &[(Path, bool)], d: &[u8]) -> Vec<u8> {
         }
     })
 }
-/// Describes the change about to be written. `images`: change streams may ask how the document was before and after it.
-pub fn describe(c: &Coll, old: Option<&[u8]>, new: Option<&[u8]>, images: bool) {
+/// Describes the change about to be written. `images`: change streams may ask how the document was before and after it. `edits`: what
+/// makes the new document of the old one, if that is little and records may say how to take it back.
+pub fn describe(c: &Coll, old: Option<&[u8]>, new: Option<&[u8]>, images: bool, edits: &[Edit]) {
     NOW.with_borrow_mut(|n| {
+        n.tell(c, old, new);
+        n.keep(old, images, edits);
+    });
+}
+impl Note {
+    fn tell(&mut self, c: &Coll, old: Option<&[u8]>, new: Option<&[u8]>) {
+        let n = self;
         n.key = match (&n.sharded, old.or(new)) {
             (Some((ns, fields)), Some(d)) if *ns == c.ns => document_key(fields, d),
             _ => vec![],
         };
         n.diff.clear();
-        n.before.clear();
-        n.images = images;
         n.update = old.is_some() && new.is_some();
         n.whole = n.replacement;
         if let (Some(a), Some(b), false) = (old, new, n.replacement) {
@@ -168,29 +179,51 @@ pub fn describe(c: &Coll, old: Option<&[u8]>, new: Option<&[u8]>, images: bool) 
                 n.diff.clear();
             }
         }
-        if let Some(a) = old.filter(|_| images || n.marks & MODIFY != 0) {
-            n.before.extend_from_slice(a);
+    }
+    /// Notes how the document was before, if someone may ask for it: a change stream, or a findAndModify that is repeated.
+    fn keep(&mut self, old: Option<&[u8]>, images: bool, edits: &[Edit]) {
+        self.before.clear();
+        self.undo.clear();
+        self.images = images;
+        match old.filter(|_| images || self.marks & MODIFY != 0) {
+            Some(a) if edits.is_empty() => self.before.extend_from_slice(a),
+            Some(a) => self.undo = splice::undo(a, edits),
+            None => {}
         }
-    });
+    }
+}
+/// What makes the new document of the old one, if that is little, and records of this collection's changes may tell only that.
+pub fn edits(log: &Log, c: &Coll, old: &[u8], new: &[u8]) -> Vec<Edit> {
+    if old.len() < LEAST || new.len() < LEAST || c.local() || !log.small() {
+        return vec![];
+    }
+    // a replacement is written whole: then only the document before it may be told that way
+    if NOW.with_borrow(|n| (n.replacement || n.hidden) && n.marks & MODIFY == 0) && !c.images() {
+        return vec![];
+    }
+    splice::between(old, new, new.len() / 4).unwrap_or_default()
 }
 /// describe() for a few fields of a large document, without a look at the rest of it. False: something else is to be said, too.
-pub fn describe_few(c: &Coll, old: &[u8], u: &Update) -> bool {
-    if NOW.with_borrow(|n| n.replacement || n.hidden || n.sharded.is_some() || n.marks & MODIFY != 0) || c.images() {
+pub fn describe_few(log: &Log, c: &Coll, old: &[u8], u: &Update, edits: &[Edit]) -> bool {
+    let (images, undo) = (c.images(), log.undo());
+    if NOW.with_borrow(|n| n.replacement || n.hidden || n.sharded.is_some() || !undo && (images || n.marks & MODIFY != 0)) {
         return false;
     }
     let touched = u.touched();
     let was = doc(|o| iter(old).filter(|e| e.key == b"_id" || touched.iter().any(|t| *t.0[0] == *e.key)).for_each(|e| o.el(&e)));
     let Ok((new, _)) = u.apply(&was, &crate::language::query::M::True, false) else { return false };
-    if cfg!(feature = "tiny-segments") {
-        // for tests: a look at all of it says the same
-        let whole = u.apply(old, &crate::language::query::M::True, false).ok().map(|n| n.0);
-        describe(c, Some(old), whole.as_deref(), false);
-        let all = NOW.with_borrow(|n| n.diff.clone());
-        describe(c, Some(&was), Some(&new), false);
-        NOW.with_borrow(|n| assert_eq!(n.diff, all, "{:?}", crate::types::show::json(&El { t: DOC, key: b"", v: &was })));
-        return brief();
-    }
-    describe(c, Some(&was), Some(&new), false);
+    NOW.with_borrow_mut(|n| {
+        n.tell(c, Some(&was), Some(&new));
+        if cfg!(feature = "tiny-segments") {
+            // for tests: a look at all of it says the same
+            let few = std::mem::take(&mut n.diff);
+            let whole = u.apply(old, &crate::language::query::M::True, false).ok().map(|n| n.0);
+            n.tell(c, Some(old), whole.as_deref());
+            assert_eq!(few, n.diff, "{:?}", crate::types::show::json(&El { t: DOC, key: b"", v: &was }));
+            n.tell(c, Some(&was), Some(&new));
+        }
+        n.keep(Some(old), images, edits);
+    });
     brief()
 }
 fn command(db: &str, cmd: Vec<u8>, uuid: Option<[u8; 16]>, old: Option<Vec<u8>>) {
@@ -214,9 +247,10 @@ fn about(c: &Coll, name: &str, old: Option<Vec<u8>>, rest: impl FnOnce(&mut Vec<
 pub fn commands() -> Vec<Command> {
     NOW.with_borrow_mut(|n| std::mem::take(&mut n.commands))
 }
-/// Does what will be said of the next change leave open how the whole document is before or after it? Then the record need not have it.
+/// Does what will be said of the next change leave open how the whole document is before or after it, or say how to find that out? Then
+/// the record need not have it.
 pub fn brief() -> bool {
-    NOW.with_borrow(|n| n.update && !n.whole && !n.hidden && !n.images && !n.diff.is_empty() && n.before.is_empty() && n.key.is_empty())
+    NOW.with_borrow(|n| n.update && !n.whole && !n.hidden && !n.diff.is_empty() && n.before.is_empty() && n.key.is_empty())
 }
 /// Hands the flags and optional parts for a record of this kind to f.
 pub fn noted<T>(kind: u32, f: impl FnOnce(u32, &[u8]) -> T) -> T {
@@ -232,10 +266,10 @@ pub fn noted<T>(kind: u32, f: impl FnOnce(u32, &[u8]) -> T) -> T {
         if n.images && kind != NOTE {
             flags |= IMAGES;
         }
-        if n.session.is_none() && n.diff.is_empty() && n.before.is_empty() && n.key.is_empty() {
+        if n.session.is_none() && [&n.diff, &n.before, &n.key, &n.undo].iter().all(|d| d.is_empty()) {
             return f(flags, &[]);
         }
-        let mut b = Vec::with_capacity(64 + n.diff.len() + n.before.len() + n.key.len());
+        let mut b = Vec::with_capacity(64 + n.diff.len() + n.before.len() + n.key.len() + n.undo.len());
         if let Some(s) = &n.session {
             flags |= SESSION;
             b.extend_from_slice(s);
@@ -244,7 +278,7 @@ pub fn noted<T>(kind: u32, f: impl FnOnce(u32, &[u8]) -> T) -> T {
                 b.extend_from_slice(&i.to_le_bytes());
             }
         }
-        for (bit, d) in [(DIFF, &n.diff), (BEFORE, &n.before), (KEYED, &n.key)] {
+        for (bit, d) in [(DIFF, &n.diff), (BEFORE, &n.before), (KEYED, &n.key), (UNDO, &n.undo)] {
             if !d.is_empty() {
                 flags |= bit;
                 b.extend_from_slice(d);
@@ -260,8 +294,19 @@ pub struct Parts<'a> {
     pub session: Option<&'a SessionPart>,
     pub stmt: Option<i32>,
     pub diff: Option<&'a [u8]>,
-    pub before: Option<&'a [u8]>,
+    before: Option<&'a [u8]>,
     pub key: Option<&'a [u8]>,
+    undo: Option<&'a [u8]>,
+}
+impl<'a> Parts<'a> {
+    /// The document before the change, given how it is after it.
+    pub fn was(&self, now: Option<&[u8]>) -> Option<Cow<'a, [u8]>> {
+        match (self.before, self.undo) {
+            (Some(b), _) => Some(b.into()),
+            (_, Some(u)) => splice::undone(now?, u).map(Into::into),
+            _ => None,
+        }
+    }
 }
 pub fn parts(flags: u32, mut p: &[u8]) -> Parts<'_> {
     let mut o = Parts::default();
@@ -284,6 +329,7 @@ pub fn parts(flags: u32, mut p: &[u8]) -> Parts<'_> {
     o.diff = doc(DIFF);
     o.before = doc(BEFORE);
     o.key = doc(KEYED);
+    o.undo = doc(UNDO);
     o
 }
 

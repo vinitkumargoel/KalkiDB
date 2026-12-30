@@ -96,7 +96,7 @@ Kills, power cuts, failing disks, damaged files, and data of other versions.
 | --- | --- |
 | `tests/disk/crash.py` | kills the server or cuts its power (`powercut.c`), also on a disk that is slow to flush, and checks every confirmed write, and every index that a client was told of |
 | `tests/disk/smallchanges.py` | small changes in large documents, beside replacements, deletes and cleaning: every document must be right by `_id`, in a scan and by indexes, also after stops, kills, power cuts and repairs, with `--compress`, and with `ENDS=stop` after normal stops only |
-| `tests/disk/smallset.py` | the same changes in a replica set whose members are killed, frozen, emptied and elected: all members, a change stream and snapshots must show the right documents, also after changes that never reached a majority are undone |
+| `tests/disk/smallset.py` | the same changes in a replica set whose members are killed, frozen, emptied and elected: all members, a change stream, with pre- and post-images or without, and snapshots must show the right documents, also after changes that never reached a majority are undone |
 | `tests/disk/mixedset.py` | a member of an older version, which doesn't know records of small changes, in a set of newer ones |
 | `tests/disk/saved.py` | what a start takes from disk (`*.idx`, `start`) must say what indexes built from the documents say, also with damaged, old and swapped files, a disk that returns other bytes, and backups made under load |
 | `tests/disk/stall.py` | the disk stands still for a while (`stall.c`): clients that read must go on, and every confirmed write must be there |

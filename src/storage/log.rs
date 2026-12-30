@@ -76,7 +76,7 @@ use crate::base::lock::Mutex;
 use flush::Asks;
 use map::{MAPPED, MAPPED_SLOTS, reserve};
 use packed::{PACKED, Packs, SHARED};
-use patch::{PATCHED, Patches, RESIZED};
+use patch::{PATCHED, Patches, RESIZED, UNDOING};
 use record::NEVER;
 use std::io;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -115,7 +115,7 @@ const FORMAT: u8 = 2;
 /// The features this program knows, one bit each: what only some segments have, and who doesn't know it can't read them. A segment
 /// has a feature's bit from its beginning, and only if it may use it: once the last of them is cleaned away, older programs can read
 /// the data again.
-const FEATURES: u32 = PACKED | PATCHED | SHARED | RESIZED;
+const FEATURES: u32 = PACKED | PATCHED | SHARED | RESIZED | UNDOING;
 /// The window grows and shrinks by this much.
 const CHUNK: u64 = if SEG / 128 > sys::PAGE as u64 { SEG / 128 } else { sys::PAGE as u64 };
 /// So much in a second or less, and a segment gets all of its room.
@@ -263,6 +263,10 @@ pub struct Log {
     repl: AtomicBool,
     /// All other members know records that tell only what is new in a document.
     small: AtomicBool,
+    /// They also know records that say how to take a change back.
+    undo: AtomicBool,
+    /// See may_reach().
+    reach: AtomicU64,
     /// The newest optime given out, and the newest one that is on disk.
     pub ts: AtomicU64,
     pub safe_ts: AtomicU64,
@@ -322,7 +326,7 @@ impl Log {
             packs: Packs::new(base as usize, slots, patches.clone()),
             patches,
             window: Default::default(),
-            tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, extended: (Instant::now(), 0), rushed: false, file: Arc::new(sys::no_file()?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], filled: 0, sealed: vec![], dir_dirty: false, last: NEVER, since: 0, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0, old: false, patched: false, patching: false })),
+            tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, extended: (Instant::now(), 0), rushed: false, file: Arc::new(sys::no_file()?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], filled: 0, sealed: vec![], dir_dirty: false, last: NEVER, since: 0, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0, old: false, patched: false, patching: false, undoing: (false, false) })),
             segs,
             newest: AtomicU64::new(0),
             written: Apart(AtomicU64::new(0)),
@@ -355,6 +359,8 @@ impl Log {
             second: AtomicU32::new(1),
             repl: AtomicBool::new(false),
             small: AtomicBool::new(false),
+            undo: AtomicBool::new(false),
+            reach: AtomicU64::new(8),
             ts: AtomicU64::new(0),
             safe_ts: AtomicU64::new(0),
             snaps: Mutex::default(),

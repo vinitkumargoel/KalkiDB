@@ -11,6 +11,7 @@ use crate::language::{expr, meta};
 use crate::language::project::Proj;
 use crate::language::query::M;
 use crate::storage::{oplog, txn};
+use crate::storage::log::PATCH;
 use crate::storage::options::invalid;
 use crate::types::bson::*;
 pub(super) fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
@@ -160,9 +161,11 @@ fn put_not_found(made: Option<&[u8]>, remove: bool, proj: Option<&Option<Proj>>,
 }
 /// Answers a findAndModify that has been carried out before.
 fn modified_before(cx: &mut Cx, was: txn::Done, may_insert: bool, new: bool, o: &mut Vec<u8>) -> Res<()> {
-    let (doc, before) = oplog::find(&cx.srv.db.log, was.ts, |r| {
+    let log = &cx.srv.db.log;
+    let (doc, before) = oplog::find(log, was.ts, |r| {
         let p = r.stamp().map(|s| oplog::parts(s.flags, r.extras())).unwrap_or_default();
-        Some((oplog::kept(r).to_vec(), p.before.map(<[u8]>::to_vec)))
+        let now = if r.kind == PATCH { log.whole(r)? } else { oplog::kept(r).into() };
+        Some((now.to_vec(), p.was(Some(&now)).map(|d| d.into_owned())))
     })?;
     let (up, remove) = (was.flags as u8 == oplog::INSERT, was.flags as u8 == oplog::DELETE);
     let clash = |code: i32, what: &str| err(code, format!("findAndModify retry request {what}"));
