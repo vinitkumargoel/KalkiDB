@@ -272,7 +272,7 @@ struct Change {
     supplied: Option<Update>,
     many: bool,
     upsert: bool,
-    /// May the update of a single document take long?
+    /// With `many`: may the update of a single document take long?
     slow: bool,
     unchecked: bool,
 }
@@ -302,8 +302,10 @@ impl Change {
         }
         let Some(u) = get(s, at.u) else { return err(IDL_FAILED_TO_PARSE, format!("BSON field '{}.{}' is missing but a required field", at.name, String::from_utf8_lossy(at.u))) };
         let own: Vec<_> = get(s, at.c).iter().flat_map(|c| c.items()).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect();
-        let mut u = expr::giving(own.iter().map(|n| &n[..]), || update::read(&u, get(s, b"arrayFilters")))?;
-        *kind = (matches!(u, Update::Pipe(_)), get(s, b"arrayFilters").is_some());
+        let (long, filters) = (u.v.len() > 4096, get(s, b"arrayFilters"));
+        let some = filters.is_some();
+        let mut u = expr::giving(own.iter().map(|n| &n[..]), || update::read(&u, filters))?;
+        *kind = (matches!(u, Update::Pipe(_)), some);
         if let Update::Replace(_, stamp) = &mut u {
             *stamp = !opt_bool(cx.body, "bypassEmptyTsReplacement", false);
         }
@@ -330,7 +332,7 @@ impl Change {
         if cx.srv.db.log.replicated() {
             oplog::by(Some(&u));
         }
-        let slow = kind.0 || get(s, at.u).is_some_and(|u| u.v.len() > 4096);
+        let slow = many && (kind.0 || long);
         Ok(Change { q, u, supplied, many, upsert: up, slow, unchecked: opt_bool(cx.body, "bypassDocumentValidation", false) })
     }
     fn carry_out(&self, cx: &mut Cx, ns: &str) -> Res<Wrote> {

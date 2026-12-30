@@ -116,7 +116,8 @@ fn put_ok(cx: &mut Cx, o: &mut Vec<u8>) {
 /// What the reply has to wait for before it may leave: the disk (cx.reply.lsn), or other members.
 pub(super) fn owes(turn: &Turn, cx: &mut Cx, end: &End) -> Res<Option<Box<Owed>>> {
     let log = &cx.srv.db.log;
-    let exact = opt_str(opt_doc(cx.body, "readConcern"), "level") == Some("linearizable");
+    // (most commands name no level, and are not searched for it)
+    let exact = cx.asks.concern.is_some() && opt_str(opt_doc(cx.body, "readConcern"), "level") == Some("linearizable");
     if turn.several {
         return owes_members(turn, cx, end, exact);
     }
