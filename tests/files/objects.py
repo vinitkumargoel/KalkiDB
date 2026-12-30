@@ -1,5 +1,5 @@
 """Parts of files, conditions, headers, copies, and deleting many at once. Run: python3 tests/files/objects.py"""
-import hashlib, http.client, os, threading, time, urllib.parse
+import base64, hashlib, http.client, os, threading, time, urllib.parse, zlib
 from datetime import datetime, timedelta, timezone
 from botocore.exceptions import ClientError
 from server import Server
@@ -191,7 +191,28 @@ def parts(s, s3):
     r = s3.copy_object(Bucket=B, Key="p-copy", CopySource=f"{B}/p")
     assert r["CopyObjectResult"]["ETag"].strip('"') == hashlib.md5(whole).hexdigest()
     r = s3.get_object(Bucket=B, Key="p-copy", ChecksumMode="ENABLED")
-    assert r["Body"].read() == whole and "ChecksumCRC32" not in r
+    assert r["Body"].read() == whole and r["ChecksumCRC32"] == base64.b64encode(zlib.crc32(whole).to_bytes(4, "big")).decode() and r["ChecksumType"] == "FULL_OBJECT"
+
+
+def sums(s, s3):
+    """The checksums that programs ask for, on copies and on parts, sent or copied."""
+    digest = lambda b: base64.b64encode(hashlib.sha256(b).digest()).decode()
+    one, two = os.urandom(5 << 20), os.urandom(70_000)
+    s3.put_object(Bucket=B, Key="one", Body=one)
+    r = s3.copy_object(Bucket=B, Key="one-copy", CopySource=f"{B}/one", ChecksumAlgorithm="SHA256")
+    assert r["CopyObjectResult"]["ChecksumSHA256"] == digest(one)
+    at = {"Bucket": B, "Key": "sums"}
+    u = {**at, "UploadId": s3.create_multipart_upload(**at, ChecksumAlgorithm="SHA256")["UploadId"]}
+    first = s3.upload_part_copy(**u, PartNumber=1, CopySource=f"{B}/one")["CopyPartResult"]
+    assert first["ChecksumSHA256"] == digest(one)
+    second = s3.upload_part(**u, PartNumber=2, Body=two, ChecksumAlgorithm="SHA256")
+    s3.complete_multipart_upload(**u, MultipartUpload={"Parts": [{"PartNumber": i, "ETag": p["ETag"], "ChecksumSHA256": p["ChecksumSHA256"]} for i, p in enumerate((first, second), 1)]})
+    whole = base64.b64encode(hashlib.sha256(hashlib.sha256(one).digest() + hashlib.sha256(two).digest()).digest()).decode() + "-2"
+    assert s3.head_object(**at, ChecksumMode="ENABLED")["ChecksumSHA256"] == whole
+    r = s3.get_object(**at, PartNumber=2, ChecksumMode="ENABLED")
+    assert r["ChecksumSHA256"] == digest(two) and r["Body"].read() == two
+    r = s3.get_object_attributes(**at, ObjectAttributes=["ObjectParts", "Checksum"])
+    assert [p["ChecksumSHA256"] for p in r["ObjectParts"]["Parts"]] == [digest(one), digest(two)]
 
 
 def copies(s, s3):
@@ -269,7 +290,7 @@ with Server("--setParameter", "enableTestCommands=true", inside=True) as s:
     client = s.client
     s.client = lambda **more: client(**{"request_checksum_calculation": "when_required", "response_checksum_validation": "when_required", **more})
     s3.create_bucket(Bucket=B)
-    for f in [ranges, conditions, races, headers, parts, copies, many, unclear]:
+    for f in [ranges, conditions, races, headers, parts, sums, copies, many, unclear]:
         f(s, s3)
         print(f.__name__, "ok")
     named = blobs_named(s)

@@ -61,11 +61,13 @@ fn may(ip: IpAddr, allowed: &Proxies) -> bool {
 }
 /// Is it an address on the open internet? Whatever is set aside for something else is not.
 fn is_public(ip: IpAddr) -> bool {
-    const NOT: [&str; 26] = [
+    const NOT: [&str; 27] = [
         "0.0.0.0/8",
         "10.0.0.0/8",
         "100.64.0.0/10",
         "127.0.0.0/8",
+        // (a service that machines at Azure have beside them)
+        "168.63.129.16/32",
         "169.254.0.0/16",
         "172.16.0.0/12",
         "192.0.0.0/24",

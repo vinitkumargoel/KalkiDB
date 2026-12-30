@@ -4,6 +4,7 @@ use super::list::{most, token, untoken};
 use super::no::{No, invalid, no, no_bucket, not_here};
 use super::xml::{all as elements, body as rest, page, put};
 use super::{Call, cors, dates, events, lifecycle, objects, plain, public, tags, versions};
+use crate::base::base64::base64;
 use crate::doors::files::Card;
 use crate::doors::web_server::{Answer, Method};
 
@@ -211,7 +212,7 @@ fn attributes(c: &Call, card: &Card) -> Result<Answer, No> {
     }
     Ok(a)
 }
-/// The parts that a file came in, by the numbers with which `?partNumber=` gets them. (Their own checksums are not kept.)
+/// The parts that a file came in, by the numbers with which `?partNumber=` gets them.
 fn parts(c: &Call, card: &Card, o: &mut String) -> Result<(), No> {
     let Some(all) = card.parts() else { return Ok(()) };
     let number = |h: &str, usual: usize| c.r.header(h).filter(|n| !n.is_empty()).map_or(Ok(usual), |n| n.parse::<u32>().map(|n| n as usize).map_err(|_| invalid(format!("{h} has to be a number."))));
@@ -224,7 +225,11 @@ fn parts(c: &Call, card: &Card, o: &mut String) -> Result<(), No> {
     }
     put(o, "IsTruncated", if last < all { "true" } else { "false" });
     for (i, p) in some {
-        o.push_str(&format!("<Part><PartNumber>{}</PartNumber><Size>{}</Size></Part>", i + 1, p.len));
+        o.push_str(&format!("<Part><PartNumber>{}</PartNumber><Size>{}</Size>", i + 1, p.len));
+        if let Some((name, sum)) = card.part_sum(i) {
+            put(o, &format!("Checksum{}", name.to_ascii_uppercase()), &base64(sum));
+        }
+        o.push_str("</Part>");
     }
     o.push_str("</ObjectParts>");
     Ok(())

@@ -1,14 +1,15 @@
 //! Uploads in parts: a large file comes as up to 10,000 requests, in any order and several at a time, and one more makes the file.
-use super::copy::{copied, source};
+use super::copy::{copied, not_there, source};
 use super::dates::{from_http, iso};
-use super::incoming::Incoming;
 use super::lifecycle::expiration;
 use super::no::{No, invalid, no, no_bucket};
 use super::objects::{MOST, card_of, replace, store};
 use super::sign::escape;
+use super::sums::{Kind, Sums};
 use super::whole::{known, whole};
-use super::xml::{all, body, malformed, page, put, text};
+use super::xml::{all, body, fits, malformed, page, put, text};
 use super::{Call, host, plain, versions};
+use crate::base::base64::unbase64;
 use crate::base::clock::now_ms;
 use crate::base::err::NO_MATCHING_DOCUMENT;
 use crate::base::hash::{hex, md5};
@@ -30,6 +31,13 @@ fn no_upload() -> No {
 }
 fn bad(code: &'static str, why: impl Into<String>) -> No {
     no("400 Bad Request", code, why)
+}
+/// The key of the request, which whoever sent it knows. One with a character that XML can't have is left out: many programs could not read the
+/// answer then, though all went well.
+fn put_key(o: &mut String, key: &str) {
+    if key.chars().all(fits) {
+        put(o, "Key", key);
+    }
 }
 /// The upload that the request names.
 fn id_of(c: &Call) -> Result<Id, No> {
@@ -71,7 +79,7 @@ pub fn begin(c: &mut Call) -> Result<Answer, No> {
     let id = c.files.begin_upload(&card_of(c)?, sum, &c.signed.key.id)?;
     let mut o = String::new();
     put(&mut o, "Bucket", &c.bucket);
-    put(&mut o, "Key", &c.key);
+    put_key(&mut o, &c.key);
     put(&mut o, "UploadId", &hex(&id));
     let mut a = page("InitiateMultipartUploadResult", &o);
     if let Some((n, full)) = sum {
@@ -87,8 +95,7 @@ pub fn part(c: &mut Call) -> Result<Answer, No> {
     let (id, n) = (id_of(c)?, number(c)?);
     // (asked before the content comes, and once more when it is here)
     c.files.upload(&c.bucket, &c.key, &id)?.ok_or_else(no_upload)?;
-    c.files.has_room(&c.bucket, What::Part(&id, n), Incoming::len(c.r).unwrap_or(0))?;
-    let s = store(c)?;
+    let s = store(c, Some((&id, n)))?;
     let part = Part { n, size: s.piece.as_ref().map_or(0, |p| p.len), etag: hex(&s.md5), sums: s.sums, at: now_ms(), pieces: s.piece.into_iter().collect() };
     if !c.files.put_part(&c.bucket, &c.key, &id, &part)? {
         return Err(no_upload());
@@ -117,25 +124,33 @@ fn range(said: Option<&str>, size: u64) -> Result<(u64, u64), No> {
 /// PUT ?partNumber&uploadId with x-amz-copy-source
 pub fn part_copy(c: &mut Call) -> Result<Answer, No> {
     let (id, n) = (id_of(c)?, number(c)?);
-    c.files.upload(&c.bucket, &c.key, &id)?.ok_or_else(no_upload)?;
-    let mut tries = 0;
-    let (pieces, sum, size, more) = loop {
+    let up = c.files.upload(&c.bucket, &c.key, &id)?.ok_or_else(no_upload)?;
+    // (nobody sends the checksum of such a part, so it is reckoned: the whole file gets none if a part has none)
+    let kind = up.sum.as_ref().and_then(|s| Kind::named(&s.0));
+    let mut last = None;
+    let (pieces, sum, sums, size, more) = loop {
         let card = source(c)?;
         let (a, b) = range(c.r.header("x-amz-copy-source-range"), card.size)?;
         if b - a > MOST {
             return Err(bad("EntityTooLarge", "A part can have 5 GB."));
         }
-        c.files.has_room(&c.bucket, What::Part(&id, n), b - a)?;
-        match c.files.copy_content(&card, a, b) {
+        let _room = c.files.coming(&c.bucket, What::Part(&id, n), b - a)?;
+        let mut sums = kind.map(Sums::of_own);
+        match c.files.copy_content(&card, a, b, |b| sums.iter_mut().for_each(|s| s.add(b))) {
             // (it has been replaced meanwhile: then there is a new card)
-            Err(e) if e.code == NO_MATCHING_DOCUMENT && tries < 5 => tries += 1,
+            Err(e) if e.code == NO_MATCHING_DOCUMENT => {
+                if last.as_ref() == Some(&card) {
+                    return Err(not_there());
+                }
+                last = Some(card);
+            }
             r => {
                 let (pieces, sum) = r?;
-                break (pieces, sum, b - a, copied(c, &card));
+                break (pieces, sum, sums.map(Sums::done).unwrap_or_default(), b - a, copied(c, &card));
             }
         }
     };
-    let part = Part { n, size, etag: hex(&sum), at: now_ms(), pieces, sums: vec![] };
+    let part = Part { n, size, etag: hex(&sum), at: now_ms(), pieces, sums };
     if !c.files.put_part(&c.bucket, &c.key, &id, &part)? {
         return Err(no_upload());
     }
@@ -143,6 +158,7 @@ pub fn part_copy(c: &mut Call) -> Result<Answer, No> {
     let mut o = String::new();
     put(&mut o, "LastModified", &iso(part.at));
     put(&mut o, "ETag", &format!("\"{}\"", part.etag));
+    part.sums.iter().for_each(|(k, v)| put(&mut o, &format!("Checksum{}", k.to_ascii_uppercase()), v));
     let mut a = page("CopyPartResult", &o);
     a.more = more;
     Ok(a)
@@ -217,6 +233,10 @@ fn made(c: &Call, up: &Upload, parts: &[&Part], etag: String) -> Result<Card, No
                 return Err(bad("BadDigest", "The checksum of the whole file is another one."));
             }
             card.sums = vec![(name.clone(), sum)];
+            // (an empty part has no piece, and then they can't be told apart)
+            if card.pieces.len() == parts.len() {
+                card.part_sums = sums.iter().filter_map(|s| unbase64(s.0?)).flatten().collect();
+            }
         } else if c.r.header(&format!("x-amz-checksum-{name}")).is_some() {
             return Err(bad("InvalidRequest", "The checksum of the whole file can't be compared, as a part came without one."));
         }
@@ -226,6 +246,7 @@ fn made(c: &Call, up: &Upload, parts: &[&Part], etag: String) -> Result<Card, No
 /// POST ?uploadId
 pub fn finish(c: &mut Call) -> Result<Answer, No> {
     let id = id_of(c)?;
+    c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
     let list = list_of(&body(c)?)?;
     let etag = etag_of(&list).ok_or_else(|| bad("InvalidPart", "The ETag of a part can't be read."))?;
     let _alone = hold(&id, true);
@@ -268,7 +289,7 @@ fn finished(c: &mut Call, card: &Card) -> Answer {
     let mut o = String::new();
     put(&mut o, "Location", &host::address(c));
     put(&mut o, "Bucket", &c.bucket);
-    put(&mut o, "Key", &c.key);
+    put_key(&mut o, &c.key);
     put(&mut o, "ETag", &format!("\"{}\"", card.etag));
     for (k, v) in &card.sums {
         put(&mut o, &format!("Checksum{}", k.to_ascii_uppercase()), v);
@@ -323,7 +344,7 @@ pub fn parts(c: &mut Call) -> Result<Answer, No> {
     all.truncate(most);
     let mut o = String::new();
     put(&mut o, "Bucket", &c.bucket);
-    put(&mut o, "Key", &c.key);
+    put_key(&mut o, &c.key);
     put(&mut o, "UploadId", &hex(&id));
     put_owner(&mut o);
     put_sum(&mut o, &up);

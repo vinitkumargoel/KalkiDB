@@ -11,8 +11,8 @@ use crate::base::hash::hex;
 use crate::base::report;
 use crate::commands::cmd::{Cx, Server, Session};
 use crate::commands::rights::On;
-use crate::doors::files::{BUCKETS, DB, Files};
-use crate::doors::keys::Changing;
+use crate::doors::files::{BUCKETS, DB, Files, OBJECTS};
+use crate::doors::keys::{Changing, ask_for_key};
 use crate::doors::proxies::Proxies;
 use crate::doors::run;
 use crate::doors::web_server::lock;
@@ -129,7 +129,7 @@ fn make_server_key(srv: &Arc<Server>) -> Res<()> {
         o.str("$db", "$external");
     });
     let mut sess = run::own_session(srv);
-    let r = run::ask(srv, &mut sess, &body);
+    let r = ask_for_key(srv, &mut sess, &body);
     // (someone else may have made it at the same moment)
     if server_key(srv)?.is_some() { Ok(()) } else { r.and_then(|_| bad("The key for signing messages could not be kept.")) }
 }
@@ -182,7 +182,8 @@ fn check_fields(body: &[u8], what: &str) -> Res<()> {
 }
 /// Does what the command says, if this session may.
 fn manage(srv: &Arc<Server>, sess: &mut Session, what: &str, by: &str, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
-    let need: &[(On, &str)] = if what == "list" { &[(On::Ns(DB, BUCKETS), "find")] } else { &[(On::Db(""), "insert"), (On::Db(""), "update"), (On::Db(""), "remove")] };
+    // (messages carry the names of files, so whoever has them sent has to be allowed to see those)
+    let need: &[(On, &str)] = if what == "list" { &[(On::Ns(DB, BUCKETS), "find")] } else { &[(On::Db(""), "insert"), (On::Db(""), "update"), (On::Db(""), "remove"), (On::Ns(DB, OBJECTS), "find")] };
     run::with_rights(srv, sess, body, DB, |cx| if need.iter().all(|(on, act)| cx.may(on, act)) { Ok(()) } else { err(UNAUTHORIZED, "Your user may not do this with files.") })?;
     let mut files = Files::new(srv);
     let bucket = opt_str(body, "bucket");

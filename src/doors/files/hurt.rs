@@ -10,13 +10,10 @@ use crate::types::bson::*;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-/// The log names so many files at a time, and counts the others.
-const NAMED: usize = 50;
-
-/// The files with damaged content that no member has whole, as bucket and key, each once. Reads no cards: `look` has done that.
+/// The files with damaged content that no member has whole, and those whose content is not here at all, as bucket and key, each once. Reads no cards: `look` has done that.
 pub(super) fn names(blobs: &Blobs) -> Vec<(String, String)> {
     let name = |o| if let Owner::File { bucket, key } = o { Some((bucket, key)) } else { None };
-    let mut all: Vec<_> = blobs.hurt().into_iter().filter_map(|h| name(h.owner)).collect();
+    let mut all: Vec<_> = blobs.hurt().into_iter().filter_map(|h| name(h.owner)).chain(blobs.lost()).collect();
     all.sort();
     all.dedup();
     all
@@ -46,11 +43,10 @@ pub(super) fn look(srv: &Arc<Server>) -> Res<()> {
     named.sort();
     named.dedup();
     let also = if srv.repl.is_some() { ", and no other member that can be reached has it whole" } else { "" };
-    for (bucket, key) in named.iter().take(NAMED) {
-        say('W', "STORAGE", &format!("the content of the file {key:?} in the bucket {bucket:?} is damaged{also}. Store it again, or take it from a backup"));
-    }
-    if named.len() > NAMED {
-        say('W', "STORAGE", &format!("the same is so for {} more files", named.len() - NAMED));
+    // (more people may read the log than the names of files, and what a name says can be private)
+    for of in named.chunk_by(|a, b| a.0 == b.0) {
+        let what = if of.len() == 1 { "the content of a file is".into() } else { format!("the content of {} files is", of.len()) };
+        say('W', "STORAGE", &format!("{what} damaged in the bucket {:?}{also}. The dashboard and the command filesStatus name them. Store them again, or take them from a backup", of[0].0));
     }
     Ok(())
 }

@@ -7,6 +7,7 @@ use super::xml::{body, malformed, page, put, text};
 use super::{Call, buckets, plain};
 use crate::doors::files::{Card, Files, Keep, Wanted, is_id};
 use crate::doors::web_server::{Answer, Method};
+use std::cell::Cell;
 
 pub fn of_bucket(c: &mut Call) -> Result<Answer, No> {
     match (c.r.method, c.about) {
@@ -102,11 +103,14 @@ pub fn remove(files: &mut Files, bucket: &str, key: &str, v: &str, fits: impl Fn
     if !is_id(v) {
         return Err(none());
     }
-    // (a version never gets another content)
-    if files.version(bucket, key, v)?.is_some_and(|c| !fits(&c)) {
+    let other = Cell::new(false);
+    let was = files.remove_version(bucket, key, v, &|card| {
+        other.set(!fits(card));
+        !other.get()
+    })?;
+    if other.get() {
         return Err(super::conditions::other());
     }
-    let was = files.remove_version(bucket, key, v)?;
     let mark = was.filter(|w| w.gone).map(|w| w.version_id().to_string());
     Ok(Removed { version: Some(v.into()), mark })
 }

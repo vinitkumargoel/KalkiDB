@@ -1,5 +1,6 @@
 //! Writing blobs.
 use super::clean::{unsafe_volume, volumes_of};
+use super::read::{buffer, spare as spare_buffer};
 use super::volume::{HEAD, HEADER, Head, PIECE, SIZE, Volume, record_size, sum};
 use super::{Blob, Blobs, Id, Spot, Tail};
 use crate::base::sys::{self, FileExt};
@@ -21,6 +22,8 @@ pub(super) fn spare(disk: u64) -> u64 {
 }
 /// So much stays free even then, for deletes.
 const LEAST: u64 = log::SEG / 4;
+/// Files of so many bytes find room for longer: whoever wants to make room with a backup program, say, has to write a few small ones first.
+const SMALL: usize = 64 << 10;
 /// Below this the database refuses new documents.
 fn spare_of_log(disk: u64) -> u64 {
     log::SPARE.min(disk / 4)
@@ -65,14 +68,16 @@ impl Blobs {
     pub(super) fn append_for(&self, id: Id, n: u32, last: bool, content: &[u8], cleaning: bool) -> io::Result<Spot> {
         let head = Head { id, n, last, len: content.len() as u32, sum: sum(content) };
         let size = record_size(content.len());
-        let mut rec = Vec::with_capacity(size as usize);
+        let mut rec = buffer(content.len());
+        rec.clear();
+        rec.reserve_exact(size as usize);
         rec.resize(HEAD, 0);
         rec.extend_from_slice(content);
         rec.resize(size as usize, 0);
         let since = Instant::now();
         let (mut t, vol) = loop {
             let mut t = self.tail.lock().unwrap();
-            let r = self.room(&mut t, size, cleaning);
+            let r = self.room(&mut t, size, cleaning, n == 0 && last && content.len() <= SMALL);
             let e = match r {
                 Ok(v) => break (t, v),
                 Err(e) => e,
@@ -89,6 +94,7 @@ impl Blobs {
             _ = vol.file.set_len(t.pos); // half a record: on a full disk others need the room
             return Err(e);
         }
+        spare_buffer(rec);
         let spot = Spot { vol: vol.id, off: t.pos as u32, len: head.len };
         t.pos += size;
         vol.end.store(t.pos, Release);
@@ -96,9 +102,13 @@ impl Blobs {
         Ok(spot)
     }
     /// The volume that takes so many bytes more.
-    fn room(&self, t: &mut Tail, size: u64, cleaning: bool) -> io::Result<Arc<Volume>> {
+    fn room(&self, t: &mut Tail, size: u64, cleaning: bool, small: bool) -> io::Result<Arc<Volume>> {
         // (the free space is only looked at: two writers at once may both pass, which SPARE has room for)
-        let least = |all| if cleaning { LEAST } else { spare(all) };
+        let least = |all| match (cleaning, small) {
+            (true, _) => LEAST,
+            (_, true) => (spare_of_log(all) + SIZE / 8).min(spare(all)),
+            _ => spare(all),
+        };
         if sys::disk(self.dir.parent().unwrap()).is_some_and(|(all, _, free)| free < least(all) + size) {
             return Err(sys::disk_full());
         }
@@ -142,7 +152,7 @@ impl Blobs {
             v
         });
         if let Some(v) = newest {
-            // what a crash has left behind the last whole record
+            // (zeros that a crash has left behind the last record. Anything else there stays: see open.rs)
             v.file.set_len(v.end()).inspect_err(|_| self.known(|k| k.needs.tail = Some(None)))?;
             (t.pos, t.vol) = (v.end(), Some(v));
         }
@@ -158,7 +168,7 @@ impl Blobs {
     }
     /// Puts on disk what has been written. (Volumes that are full are there already.)
     pub fn flush(&self) -> io::Result<()> {
-        let end = |t: &Tail| t.vol.as_ref().map(|v| (v.clone(), t.pos));
+        let end = |t: &Tail| t.vol.as_ref().map(|v| (v.clone(), v.end()));
         let Some((vol, pos)) = end(&self.tail.lock().unwrap()) else { return Ok(()) };
         let _one = self.sync.lock().unwrap();
         if vol.synced() >= pos {

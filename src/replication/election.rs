@@ -247,6 +247,7 @@ impl Repl {
         srv.db.log.allow(None);
         (st.role, st.primary, st.election.won, st.election.catching) = (Role::Secondary, None, None, None);
         st.hear_primary();
+        st.news.was_primary();
         eprintln!("replication: no longer primary");
         self.purge.store(true, Release);
         self.moves.fetch_add(1, AcqRel);

@@ -20,14 +20,16 @@ mod tend;
 pub mod uploads;
 mod used;
 mod versions;
+mod which;
 
 pub use card::{Card, Piece};
-pub use describe::HEADERS;
+pub use describe::{HEADERS, WORDS};
 pub use list::{Listing, Wanted};
 pub use rename::Renamed;
 pub use tend::tend;
 pub use used::{unused, uses};
 pub use versions::{Keep, Version, is_id};
+pub use which::Still;
 
 use crate::base::chance::random_u64;
 use crate::base::clock::now_ms;
@@ -79,10 +81,15 @@ pub struct Files {
     room: Option<room::Held>,
     /// The bucket whose document was read last, if it has no limit.
     free: Option<String>,
+    /// The buckets that were found so far, and which they are (which.rs).
+    seen: Vec<(String, which::Which)>,
+    /// It is not for one request, and none is noted there.
+    lasts: bool,
+    still: Option<Still>,
 }
 impl Files {
     pub fn new(srv: &Arc<Server>) -> Files {
-        Files { srv: srv.clone(), sess: own(srv), unclear: false, made: None, room: None, free: None }
+        Files { srv: srv.clone(), sess: own(srv), unclear: false, made: None, room: None, free: None, seen: vec![], lasts: false, still: None }
     }
     pub fn blobs(&self) -> &Arc<Blobs> {
         &self.srv.db.blobs
@@ -156,17 +163,18 @@ impl Files {
         }
         Ok(())
     }
-    /// The document of a bucket, if there is one of this name.
-    pub fn bucket(&mut self, name: &str) -> Res<Option<Vec<u8>>> {
-        let d = self.find_one(BUCKETS, &doc(|o| o.str("_id", name)))?;
-        self.free = d.as_ref().filter(|d| Most::of(d).is_none()).map(|_| name.into());
-        Ok(d)
-    }
     /// Makes a bucket. False: it was there already.
     pub fn make_bucket(&mut self, name: &str) -> Res<bool> {
         self.prepare()?;
+        self.may_go_on()?;
+        self.forget(name);
+        // (many programs make theirs each time. An insert that fails would be told of in the log)
+        if self.bucket(name)?.is_some() {
+            return Ok(false);
+        }
         let new = doc(|o| {
             o.str("_id", name);
+            o.raw(OID, b"id", &new_oid());
             o.date("at", now_ms());
         });
         match self.write(|o| {
@@ -262,7 +270,8 @@ impl Files {
     /// After an error of put, put_if or put_new: lets the content of the new card go. But if the card may have been written all the same,
     /// as when other members have not confirmed it in time, it stays, and tend.rs sees later whether a card names it.
     pub fn let_go_unless_unclear(&mut self, new: &Card) {
-        if !self.unclear {
+        // (the parts of an upload stay when it could not be ended: it can be tried again)
+        if !self.unclear && !self.in_parts(new) {
             self.let_go(Some(new));
         }
     }
@@ -274,7 +283,7 @@ impl Files {
     /// The same, but only if its card has these fields too.
     pub fn remove_if(&mut self, bucket: &str, key: &str, old: &[u8]) -> Res<Option<Card>> {
         self.made = None;
-        let (_bucket, keep) = self.enter_to_remove(bucket)?;
+        let (_bucket, keep) = self.enter_bucket(bucket)?;
         if keep != Keep::Never {
             let done = self.hide(bucket, &[key], old, keep)?.pop().flatten();
             return Ok(done.and_then(|(was, id)| {
@@ -291,8 +300,6 @@ impl Files {
         let was = removed(&r);
         if was.is_some() {
             self.changed(was.as_ref(), None);
-        } else {
-            self.keeps(bucket)?; // (an error if there is no such bucket)
         }
         self.let_go(was.as_ref());
         Ok(was)
@@ -302,7 +309,7 @@ impl Files {
     pub fn remove_all(&mut self, bucket: &str, keys: &[&str]) -> Vec<Res<Option<String>>> {
         // (one that got another name after its card was read would lose its content)
         let _names: Vec<_> = keys.iter().map(|k| uploads::hold_place(bucket, k, false)).collect();
-        let (_bucket, keep) = match self.enter_to_remove(bucket) {
+        let (_bucket, keep) = match self.enter_bucket(bucket) {
             Ok(b) => b,
             Err(e) => return keys.iter().map(|_| Err(e.clone())).collect(),
         };
@@ -364,22 +371,23 @@ impl Files {
             }
         }
         some.iter().filter(|(i, _)| all[*i].is_none()).for_each(|(_, c)| self.changed(Some(c), None));
-        let gone: Vec<Id> = some.iter().filter(|(i, c)| all[*i].is_none() && !self.in_parts(c)).flat_map(|(_, c)| c.ids()).collect();
+        let gone: Vec<Id> = some.iter().filter(|(i, c)| all[*i].is_none() && self.end_with(c)).flat_map(|(_, c)| c.ids()).collect();
         self.drop_blobs(&gone);
     }
     fn let_go(&mut self, card: Option<&Card>) {
         // (what goes here may be an old version, which `changed` isn't told of)
         card.iter().for_each(|c| room::freed(&self.srv, &c.bucket));
-        if let Some(c) = card.filter(|c| !self.in_parts(c)) {
+        if let Some(c) = card.filter(|c| self.end_with(c)) {
             self.drop_blobs(&c.ids());
         }
     }
-    /// Lets blobs go that no card names any more. The other members find theirs themselves (tend.rs).
+    /// Lets blobs go that no card names any more, here and on the other members.
     ///
     /// In a replica set this may be done as soon as `write` has said that all went well: a majority has the change then, so no member
     /// that becomes primary can go back to a card that names them. After an error nobody knows that, and they have to stay.
     pub fn drop_blobs(&self, ids: &[Id]) {
         self.blobs().remove(ids);
+        others::dropped(&self.srv, ids);
     }
     /// The bytes from..to of a file. None: a part of it is not here. That happens when the file was replaced or deleted after its card
     /// was read, so whoever gets None reads the card once more.
@@ -397,7 +405,8 @@ impl Files {
     }
     /// Copies the bytes from..to of a file into a blob of its own, since a blob belongs to one file. Its MD5, too. Nothing to copy: no
     /// blob. An error with the code NO_MATCHING_DOCUMENT: the file was replaced or deleted meanwhile, so read its card once more.
-    pub fn copy_content(&self, card: &Card, from: u64, to: u64) -> Res<(Vec<Piece>, [u8; 16])> {
+    /// `sees` gets all bytes on their way, for a checksum.
+    pub fn copy_content(&self, card: &Card, from: u64, to: u64, mut sees: impl FnMut(&[u8])) -> Res<(Vec<Piece>, [u8; 16])> {
         let mut source = self.read(card, from, to).ok_or_else(|| fault(NO_MATCHING_DOCUMENT, "the content of this file is not here"))?;
         let (mut blob, mut md5, mut b) = (self.blobs().begin(), Md5::new(), vec![0; COPIED.min((to - from) as usize)]);
         let mut left = to - from;
@@ -407,6 +416,7 @@ impl Files {
                 return err(DAMAGED, "the content of this file is shorter than its card says");
             }
             md5.add(&b[..n]);
+            sees(&b[..n]);
             blob.add(&b[..n])?;
             left -= n as u64;
         }

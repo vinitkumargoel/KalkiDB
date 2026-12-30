@@ -1,6 +1,6 @@
 //! Saves what can be read of damaged volumes to a new data directory, for `--repairTo`.
 use super::open::paths;
-use super::volume::{HEAD, HEADER, Volume, born_of, id_of, readable};
+use super::volume::{HEAD, HEADER, Volume, id_of, readable};
 use super::walk::Found;
 use super::{Blobs, DIR};
 use crate::base::sys::{self, FileExt};
@@ -15,17 +15,6 @@ pub struct Saved {
     pub blobs: Arc<Blobs>,
     /// Damaged places, and pieces that a crash has cut short. Whether a file needed them, only its card can tell.
     pub bad: Vec<String>,
-}
-impl Volume {
-    /// Is there a head in it whose checksum is right?
-    fn has_records(&self, len: u64) -> bool {
-        let mut any = false;
-        self.walk(HEADER, len, false, &mut |f| {
-            any = !matches!(f, Found::Hole(..));
-            !any
-        });
-        any
-    }
 }
 /// Copies the intact pieces of all volumes in the data directory `from` to new volumes in `to`. Changes nothing in `from`.
 pub fn repair(from: &Path, to: &Path) -> io::Result<Saved> {
@@ -47,9 +36,7 @@ pub fn repair(from: &Path, to: &Path) -> io::Result<Saved> {
         // (can't be read: then it is damaged, and the records are looked for)
         if v.file.read_exact_at(&mut h, 0).is_ok() {
             readable(&p, &h)?;
-            // the checksums tell whether it has had another id, even if the header is damaged
-            v.born = born_of(&h);
-            if !v.has_records(len) {
+            if !v.find_born(&h, len) {
                 v.born = id;
             }
         }

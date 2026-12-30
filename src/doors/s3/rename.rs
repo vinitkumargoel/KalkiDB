@@ -23,17 +23,20 @@ struct Done {
 }
 static DONE: Mutex<VecDeque<Done>> = Mutex::new(VecDeque::new());
 
-/// The old name.
+/// What the header says of the old name.
 fn source(c: &Call) -> Result<String, No> {
-    let wrong = || invalid("x-amz-rename-source has to be /bucket/key, URL encoded, with the bucket of the request.");
+    let wrong = || invalid("x-amz-rename-source has to be the key, or /bucket/key with the bucket of the request, URL encoded.");
     let s = c.r.header("x-amz-rename-source").ok_or_else(wrong)?;
     let path = String::from_utf8(unescape(s)).map_err(|_| wrong())?;
-    let (bucket, key) = path.strip_prefix('/').unwrap_or(&path).split_once('/').ok_or_else(wrong)?;
-    if bucket != c.bucket || key.is_empty() || key.contains('\0') {
-        Err(wrong())
-    } else {
-        Ok(key.into())
-    }
+    if names(&path, &c.bucket).any(|k| k.is_empty()) || path.contains('\0') { Err(wrong()) } else { Ok(path) }
+}
+/// The keys that this can mean, the likeliest first. Amazon's examples have the key alone, /key, bucket/key and /bucket/key, and a folder can have
+/// the name of the bucket: the second one counts where there is no file of the first name. Only with a slash in front is the bucket likelier.
+fn names<'a>(said: &'a str, bucket: &str) -> impl Iterator<Item = &'a str> {
+    let path = said.strip_prefix('/').unwrap_or(said);
+    let short = path.strip_prefix(bucket).and_then(|p| p.strip_prefix('/'));
+    let (first, second) = if said.starts_with('/') { (short, Some(path)) } else { (Some(path), short) };
+    first.into_iter().chain(second)
 }
 /// Has this been done already? An error: the token was for something else.
 fn known(token: &(String, String), what: &[String; 3]) -> Result<bool, No> {
@@ -57,10 +60,7 @@ fn refusal(r: &Request, from: &Card, to: Option<&Card>) -> Option<No> {
 }
 pub fn rename(c: &mut Call) -> Result<Answer, No> {
     let bucket = c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
-    let from = source(c)?;
-    if from == c.key {
-        return Err(invalid("The file has this name already."));
-    }
+    let said = source(c)?;
     // (what of the old versions of both names? S3 has no answer either: it renames only in buckets that can't have any)
     if get(&bucket, b"versions").is_some() {
         return Err(not_here("another name for a file in a bucket that keeps versions. Copy it, and delete the old one"));
@@ -72,11 +72,21 @@ pub fn rename(c: &mut Call) -> Result<Answer, No> {
     }
     xml::body(c)?;
     let token = c.r.header("x-amz-client-token").map(|t| (t.to_string(), c.signed.key.id.clone()));
-    let what = [c.bucket.clone(), from.clone(), c.key.clone()];
+    let what = [c.bucket.clone(), said.clone(), c.key.clone()];
     let done = || token.as_ref().map_or(Ok(false), |t| known(t, &what));
     let good = || Ok(plain("200 OK", String::new()));
     if done()? {
         return good();
+    }
+    let mut from = said.clone();
+    for name in names(&said, &c.bucket) {
+        from = name.into();
+        if c.files.card(&c.bucket, &from)?.is_some() {
+            break;
+        }
+    }
+    if from == c.key {
+        return Err(invalid("The file has this name already."));
     }
     let r = c.r;
     match c.files.rename(&c.bucket, &from, &c.key, |from, to| refusal(r, from, to)) {
@@ -92,5 +102,17 @@ pub fn rename(c: &mut Call) -> Result<Answer, No> {
         Ok(Renamed::Gone) if done()? => good(),
         Ok(Renamed::Gone) => Err(no_key()),
         Ok(Renamed::Refused(no)) => Err(no),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn names() {
+        let all: [(&str, &[&str]); 8] =
+            [("a.jpg", &["a.jpg"]), ("/a.jpg", &["a.jpg"]), ("/box/a.jpg", &["a.jpg", "box/a.jpg"]), ("box/a.jpg", &["box/a.jpg", "a.jpg"]), ("/box/box/a", &["box/a", "box/box/a"]), ("/boxes/a", &["boxes/a"]), ("x/a", &["x/a"]), ("/box/", &["", "box/"])];
+        for (said, keys) in all {
+            assert_eq!(super::names(said, "box").collect::<Vec<_>>(), keys, "{said}");
+        }
     }
 }

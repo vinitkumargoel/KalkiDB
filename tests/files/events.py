@@ -236,7 +236,7 @@ def versions():
         tell(s.db, "docs", p)
         put = lambda body: s3.put_object(**B, Key="a", Body=body)["VersionId"]
         one, two = put(b"1"), put(b"2")
-        s3.delete_object(**B, Key="a", VersionId=one)  # an old one: the file is as it was
+        s3.delete_object(**B, Key="a", VersionId=one)  # an old one: the file is as it was, and its id says which one went
         three = put(b"3")
         s3.delete_object(**B, Key="a", VersionId=three)  # the one before it is there again
         mark = s3.delete_object(**B, Key="a")["VersionId"]
@@ -244,12 +244,13 @@ def versions():
         s3.delete_object(**B, Key="a", VersionId=two)  # the last one goes for good
         s3.delete_objects(**B, Delete={"Objects": [{"Key": "a"}, {"Key": "b"}]})
         put(b"4")
-        until("all messages", lambda: len(p.got) >= 8)
+        until("all messages", lambda: len(p.got) >= 9)
         time.sleep(0.5)
         stored, marked, gone = "ObjectCreated:Put", "ObjectRemoved:DeleteMarkerCreated", "ObjectRemoved:Delete"
         said = p.of("a")
-        assert said == [(stored, md5(b"1")), (stored, md5(b"2")), (stored, md5(b"3")), (stored, md5(b"2")), (marked, None), (stored, md5(b"2")), (gone, None), (stored, md5(b"4"))], said
+        assert said == [(stored, md5(b"1")), (stored, md5(b"2")), (gone, None), (stored, md5(b"3")), (stored, md5(b"2")), (marked, None), (stored, md5(b"2")), (gone, None), (stored, md5(b"4"))], said
         assert p.got[0].r["s3"]["object"]["versionId"] == one and not p.wrong
+        assert [r.r["s3"]["object"].get("versionId") for r in p.got if r.r["eventName"] == gone] == [one, two]
 
 
 def trouble():

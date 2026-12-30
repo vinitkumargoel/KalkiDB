@@ -147,13 +147,13 @@ impl Way<'_> {
                 done.stayed.push(key.into());
                 return Ok(());
             }
-            let (pieces, md5) = match files.copy_content(&old, 0, old.size) {
+            let (pieces, md5) = match files.copy_content(&old, 0, old.size, |_| {}) {
                 Err(e) if e.code == NO_MATCHING_DOCUMENT => continue, // replaced meanwhile
                 r => r?,
             };
             // (a checksum of the parts says nothing of a file in one part)
             let sums = old.sums.iter().filter(|s| !s.1.contains('-')).cloned().collect();
-            let new = Card { bucket: self.to_bucket.into(), key: to.clone(), etag: hex(&md5), at: now_ms(), version: String::new(), order: 0, sums, pieces, ..old.clone() };
+            let new = Card { bucket: self.to_bucket.into(), key: to.clone(), etag: hex(&md5), at: now_ms(), version: String::new(), order: 0, sums, part_sums: vec![], pieces, ..old.clone() };
             let put = if self.over { files.put(&new).map(|_| true) } else { files.put_new(&new) };
             if !matches!(put, Ok(true)) {
                 files.let_go_unless_unclear(&new);

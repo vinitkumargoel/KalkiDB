@@ -76,7 +76,7 @@ impl Service for Dashboard {
         if !r.from_own_page() || r.kind != BSON {
             return Ok(refuse("403 Forbidden", "Only the dashboard's own pages can ask for this."));
         }
-        let user = self.logins.who(&srv, &r.cookie);
+        let user = self.logins.who(&srv, &r.cookie, v.encrypted());
         let most = if srv.auth && user.is_none() { MAX_STRANGER } else { MAX_MSG };
         if r.len > most {
             return Ok(refuse("413 Content Too Large", "This is larger than the server takes."));
@@ -101,7 +101,7 @@ impl Dashboard {
             return Ok(refuse("403 Forbidden", "Only the dashboard's own pages can ask for this."));
         }
         let srv = v.server().clone();
-        let user = self.logins.who(&srv, &r.cookie);
+        let user = self.logins.who(&srv, &r.cookie, v.encrypted());
         if srv.auth && user.is_none() {
             return Ok(refuse("401 Unauthorized", "Sign in first."));
         }
@@ -151,7 +151,7 @@ impl Ask<'_> {
             "/api/logs" => self.logs(),
             "/api/signout" => {
                 let mut a = reply(|_| {});
-                a.more = self.board.logins.close(&self.r.cookie);
+                a.more = self.board.logins.close(&self.r.cookie, self.visit.encrypted());
                 a
             }
             _ => refuse("404 Not Found", "There is no such page."),

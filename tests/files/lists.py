@@ -1,5 +1,5 @@
 """Lists of files, buckets with their settings, and CORS. Run: python3 tests/files/lists.py [--many files]"""
-import concurrent.futures as cf, datetime, http.client, random, sys, threading, time, urllib.request
+import concurrent.futures as cf, datetime, http.client, random, re, sys, threading, time, urllib.request
 import bson, pymongo
 from botocore.exceptions import ClientError
 from server import Server
@@ -213,7 +213,8 @@ def cors(s, s3):
     for wrong in [{"Origin": "http://evil.com"}, {"Access_Control_Request_Method": "DELETE"}, {"Access_Control_Request_Headers": "content-type, x-other"}]:
         code, h, _, _ = ask(s, "OPTIONS", "/other/a", **{**before, **wrong})
         assert code == 403 and "access-control-allow-origin" not in h
-    assert ask(s, "OPTIONS", "/none/a", **before)[2].replace(b"/none", b"/lists") == ask(s, "OPTIONS", "/lists/a", **before)[2]
+    told = lambda bucket: re.sub(b"<RequestId>.*?</RequestId>", b"", ask(s, "OPTIONS", f"/{bucket}/a", **before)[2]).replace(bucket.encode(), b"")
+    assert told("none") == told("lists")
     assert ask(s, "OPTIONS", "/other/a")[0] == 400
     code, h, body, vary = ask(s, "GET", link, Origin=page)
     assert code == 200 and body == b"another" and h["access-control-allow-origin"] == page and h["access-control-expose-headers"] == "ETag" and vary == ["Origin"]

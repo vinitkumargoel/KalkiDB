@@ -365,6 +365,8 @@ class Worker:
                 # (NoSuchUpload: all was done but the answer. InvalidPart: the parts had gone but not yet the upload, and another file is there now)
                 code = code_of(end)
                 assert code in (None, "NoSuchUpload") or code == "InvalidPart" and self.know[k][0][1] != sum, code
+                # (what was stored since is still the newest, whatever became of the upload)
+                self.look(s3, k, self.know[k][0], True)
             else:
                 self.know[k] = self.stored(k, end()["VersionId"], sum)
         self.open = []

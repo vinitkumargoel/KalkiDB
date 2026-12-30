@@ -3,6 +3,7 @@
 //! it takes, since commands may wait.
 mod answer;
 mod body;
+mod crowd;
 mod input;
 mod pace;
 mod request;
@@ -12,11 +13,13 @@ mod visit;
 
 pub use answer::{Answer, answer, not_understood, refuse};
 pub use body::Body;
+pub use crowd::Who;
 pub use request::{Method, Request};
 pub use visit::{MAX_WASTE, Sent, Visit};
 
 use crate::base::report;
 use crate::commands::cmd::Server;
+use crowd::{Crowd, Flow};
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -90,10 +93,8 @@ struct Stranger {
 enum Place {
     /// It has none: it waits for another request, as one of Rules::most_idle.
     Idle,
-    /// One of Rules::most.
-    Busy,
-    /// The same, for someone at this address who has no key and needs none.
-    Guest(IpAddr),
+    /// One of Rules::most: its number in the crowd, and whether that is someone with a key of his own.
+    Busy(u64, bool),
     /// Its number among the strangers.
     Stranger(u64),
 }
@@ -101,10 +102,8 @@ enum Place {
 struct Site {
     srv: Arc<Server>,
     service: Box<dyn Service>,
-    busy: AtomicUsize,
+    crowd: Crowd,
     idle: AtomicUsize,
-    /// The addresses of the guests among the busy ones.
-    guests: Mutex<Vec<IpAddr>>,
     /// By numbers that only grow.
     strangers: Mutex<BTreeMap<u64, Stranger>>,
     next: AtomicU64,
@@ -139,7 +138,7 @@ pub fn listen(at: &str, auth: bool) -> io::Result<Vec<TcpListener>> {
 /// Serves in threads of its own from now on. `name`: that of the threads. `opened` hears of each address, and its URL. Returns the first.
 pub fn start(srv: &Arc<Server>, all: Vec<TcpListener>, name: &str, service: impl Service, opened: impl Fn(SocketAddr, &str)) -> io::Result<SocketAddr> {
     let first = all[0].local_addr()?;
-    let site = Arc::new(Site { srv: srv.clone(), service: Box::new(service), busy: AtomicUsize::new(0), idle: AtomicUsize::new(0), guests: Mutex::default(), strangers: Mutex::default(), next: AtomicU64::new(0), told: AtomicUsize::new(0) });
+    let site = Arc::new(Site { srv: srv.clone(), service: Box::new(service), crowd: Crowd::default(), idle: AtomicUsize::new(0), strangers: Mutex::default(), next: AtomicU64::new(0), told: AtomicUsize::new(0) });
     for l in all {
         let at = l.local_addr()?;
         let site = site.clone();
@@ -168,27 +167,14 @@ impl Site {
     fn quits(&self) -> bool {
         self.srv.quit.load(Acquire)
     }
-    /// Counts one more request, if there is room for it.
-    fn admit(&self, from: IpAddr) -> bool {
-        let most = self.service.rules().most;
-        let most = if from.is_loopback() { most } else { most / 4 * 3 };
-        let ok = self.busy.fetch_add(1, SeqCst) < most && !self.quits();
-        if !ok {
-            self.busy.fetch_sub(1, SeqCst);
-        }
-        ok
-    }
-    /// The same for someone without a key. One address can have half of the places that there are for guests, unless it is this machine, as
-    /// a proxy that nobody has told us of would be.
-    fn welcome(&self, guest: IpAddr, from: IpAddr) -> bool {
-        let most = self.service.rules().programs.as_ref().map_or(0, |p| p.guests);
-        let each = if guest.is_loopback() { most } else { most / 2 };
-        let mut all = lock(&self.guests);
-        let ok = all.len() < most && all.iter().filter(|g| **g == guest).count() < each && self.admit(from);
-        if ok {
-            all.push(guest);
-        }
-        ok
+    /// A place for one more request, if there is room for it. `from`: the other end of the connection.
+    fn admit(&self, sock: &Arc<TcpStream>, who: Who, from: IpAddr) -> Option<(Place, Arc<Flow>)> {
+        let whole = self.service.rules().most;
+        let most = if from.is_loopback() { whole } else { whole / 4 * 3 };
+        let guests = self.service.rules().programs.as_ref().map_or(0, |p| p.guests);
+        let known = matches!(who, Who::Known | Who::Key(_));
+        let (n, flow) = Some(()).filter(|_| !self.quits()).and_then(|_| self.crowd.enter(sock, who, most, whole, guests))?;
+        Some((Place::Busy(n, known), flow))
     }
     /// A place among the strangers. None: there is none, and nobody had one for long.
     fn knock(&self, sock: &Arc<TcpStream>, from: IpAddr) -> Option<u64> {
@@ -210,30 +196,23 @@ impl Site {
     fn take(&self, sock: &Arc<TcpStream>, from: IpAddr) -> Option<Place> {
         match self.service.rules().programs {
             Some(_) => self.knock(sock, from).map(Place::Stranger),
-            None => self.admit(from).then_some(Place::Busy),
+            None => self.admit(sock, Who::Known, from).map(|p| p.0),
         }
     }
     /// A place to wait at for another request, if there is one left. Half of them are kept for those who had a place as `was` one of `most`.
     fn rest(&self, was: &Place) -> Option<Place> {
         let most = self.service.rules().most_idle;
-        let ok = self.idle.fetch_add(1, SeqCst) < if matches!(was, Place::Busy) { most } else { most / 2 };
+        let ok = self.idle.fetch_add(1, SeqCst) < if matches!(was, Place::Busy(_, true)) { most } else { most / 2 };
         if !ok {
             self.idle.fetch_sub(1, SeqCst);
         }
         ok.then_some(Place::Idle)
     }
-    /// Gives a place back. False: the stranger who had it was ended before.
+    /// Gives a place back. False: whoever had it was ended before.
     fn leave(&self, place: &Place) -> bool {
         match place {
             Place::Idle => _ = self.idle.fetch_sub(1, SeqCst),
-            Place::Busy => _ = self.busy.fetch_sub(1, SeqCst),
-            Place::Guest(at) => {
-                let mut all = lock(&self.guests);
-                if let Some(i) = all.iter().position(|g| g == at) {
-                    all.swap_remove(i);
-                }
-                self.busy.fetch_sub(1, SeqCst);
-            }
+            Place::Busy(n, _) => return self.crowd.leave(*n),
             Place::Stranger(n) => return lock(&self.strangers).remove(n).is_some(),
         }
         true

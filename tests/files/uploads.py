@@ -197,12 +197,13 @@ def after_a_crash(s, s3):
     u.finish(1, 2)
     assert content(s3, "part") == a + b"new"
     clean()
-    for replace in (lambda k: s3.put_object(Bucket=B, Key=k, Body=b"other"), lambda k: s3.delete_object(Bucket=B, Key=k)):
+    for replace, there in (lambda k: s3.put_object(Bucket=B, Key=k, Body=b"other"), [5]), (lambda k: s3.delete_object(Bucket=B, Key=k), []):
+        # what has come since stays, also if whoever didn't get the answer ends the upload once more
         u = left("late")
         replace("late")
-        u.finish(1, 2)
         clean()
-        assert content(s3, "late") == a + b
+        refused(lambda: u.finish(1, 2), "NoSuchUpload")
+        assert [f["Size"] for f in s3.list_objects_v2(Bucket=B, Prefix="late").get("Contents", [])] == there
 
 
 def at_once(s3):

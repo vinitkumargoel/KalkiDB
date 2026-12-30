@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 /// How long a sign-in lasts, and how many there are at a time.
 const STAYS: Duration = Duration::from_secs(12 * 3600);
 const MAX_LOGINS: usize = 1000;
+/// So many cookies of the same name are looked at.
+const MOST_COOKIES: usize = 8;
 /// So many wrong passwords, and the address has to wait this long.
 const TRIES: u32 = 5;
 const PAUSE: Duration = Duration::from_secs(60);
@@ -36,21 +38,32 @@ struct Wrong {
 }
 pub(super) struct Logins {
     /// Browsers send cookies to every port of a machine, so each server needs a name of its own.
-    cookie: String,
+    port: u16,
     all: Mutex<Vec<Login>>,
     wrong: Mutex<HashMap<IpAddr, Wrong>>,
 }
 impl Logins {
     pub fn new(port: u16) -> Logins {
-        Logins { cookie: format!("kalkidb_{port}"), all: Mutex::default(), wrong: Mutex::default() }
+        Logins { port, all: Mutex::default(), wrong: Mutex::default() }
     }
-    /// What this server's cookie holds, among all that a browser sends.
-    fn token<'c>(&self, cookies: &'c str) -> Option<&'c str> {
-        cookies.split(';').find_map(|c| c.trim().strip_prefix(&self.cookie[..])?.strip_prefix('='))
+    /// The name of the cookie. With the beginning __Host- a browser takes it from this very host only, and over TLS.
+    fn name(&self, encrypted: bool) -> String {
+        format!("{}kalkidb_{}", if encrypted { "__Host-" } else { "" }, self.port)
     }
-    /// The user whom this cookie belongs to.
-    pub fn who(&self, srv: &Server, cookies: &str) -> Option<Known> {
-        let text = self.token(cookies)?;
+    /// What the cookies of this name hold, among all that a browser sends.
+    fn tokens<'c>(&self, cookies: &'c str, encrypted: bool) -> Vec<&'c str> {
+        let name = self.name(encrypted);
+        cookies.split(';').filter_map(|c| c.trim().strip_prefix(&name[..])?.strip_prefix('=')).take(MOST_COOKIES).collect()
+    }
+    /// The user whom these cookies belong to. Nobody, if they belong to several: then it can't be told who asks.
+    pub fn who(&self, srv: &Server, cookies: &str, encrypted: bool) -> Option<Known> {
+        let mut all: Vec<Known> = vec![];
+        for t in self.tokens(cookies, encrypted) {
+            all.extend(self.one(srv, t).filter(|u| !all.contains(u)));
+        }
+        if all.len() == 1 { all.pop() } else { None }
+    }
+    fn one(&self, srv: &Server, text: &str) -> Option<Known> {
         let mut token = [0; 32];
         unhex(text.as_bytes(), &mut token).ok().filter(|_| text.len() == 64)?;
         let mut all = lock(&self.all);
@@ -67,7 +80,7 @@ impl Logins {
     pub fn open(&self, u: &User, encrypted: bool) -> String {
         let l = Login { token: random_bytes(), user: ((u.name.clone(), u.db.clone()), u.id), password: kept(u), since: Instant::now() };
         let secure = if encrypted { "; Secure" } else { "" };
-        let header = format!("Set-Cookie: {}={}; Path=/; Max-Age={}; HttpOnly; SameSite=Strict{secure}\r\n", self.cookie, hex(&l.token), STAYS.as_secs());
+        let header = format!("Set-Cookie: {}={}; Path=/; Max-Age={}; HttpOnly; SameSite=Strict{secure}\r\n", self.name(encrypted), hex(&l.token), STAYS.as_secs());
         let mut all = lock(&self.all);
         if all.len() >= MAX_LOGINS {
             all.remove(0);
@@ -76,11 +89,12 @@ impl Logins {
         header
     }
     /// Signs out. The header that takes the cookie away.
-    pub fn close(&self, cookies: &str) -> String {
-        if let Some(t) = self.token(cookies) {
-            lock(&self.all).retain(|l| hex(&l.token) != t);
-        }
-        format!("Set-Cookie: {}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict\r\n", self.cookie)
+    pub fn close(&self, cookies: &str, encrypted: bool) -> String {
+        let gone = self.tokens(cookies, encrypted);
+        lock(&self.all).retain(|l| !gone.contains(&&hex(&l.token)[..]));
+        // (a browser takes no word about a cookie with __Host- that isn't Secure)
+        let secure = if encrypted { "; Secure" } else { "" };
+        format!("Set-Cookie: {}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict{secure}\r\n", self.name(encrypted))
     }
     /// Counts one more try of this address. The seconds it has to wait instead, if it has used them up.
     pub fn may_try(&self, from: IpAddr) -> Result<(), u64> {
@@ -127,7 +141,8 @@ mod tests {
     #[test]
     fn cookies_of_this_server() {
         let l = Logins::new(28017);
-        assert_eq!(l.token("a=b; kalkidb_28018=x; kalkidb_28017=y"), Some("y"));
-        assert_eq!(l.token("kalkidb_280171=x"), None);
+        assert_eq!(l.tokens("a=b; kalkidb_28018=x; kalkidb_28017=y; kalkidb_28017=z", false), ["y", "z"]);
+        assert!(l.tokens("kalkidb_280171=x; kalkidb_28017=y", true).is_empty());
+        assert_eq!(l.tokens("kalkidb_28017=x; __Host-kalkidb_28017=y", true), ["y"]);
     }
 }

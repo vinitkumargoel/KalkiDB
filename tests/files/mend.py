@@ -1,4 +1,4 @@
-"""Damaged content is mended with that of other members, and nobody who reads notices. Without a member that has it, the log names the file.
+"""Damaged content is mended with that of other members, and nobody who reads notices. Without a member that has it, filesStatus names the file.
 Run: python3 tests/files/mend.py"""
 import glob, hashlib, os, random, shutil, tempfile, threading, time
 import pymongo
@@ -144,7 +144,8 @@ def alone():
         else:
             raise AssertionError("a damaged file was read")
         assert counts(s)["damaged"] == 1, "not noted at once"
-        until(lambda: 'the file "a \\"file\\"" in the bucket "docs" is damaged. Store it again' in said(s), 5, "the log names the file")
+        until(lambda: 'the content of a file is damaged in the bucket "docs"' in said(s), 5, "the log tells of the file")
+        assert s.db.admin.command("filesStatus")["hurt"] == [{"bucket": "docs", "key": 'a "file"'}] and 'a \\"file' not in said(s) and 'a "file' not in said(s)
         assert s.s3.get_object(Bucket="docs", Key="good")["Body"].read() == good
         assert s.s3.get_object(Bucket="docs", Key="a \"file\"", Range="bytes=0-99")["Body"].read() == bad[:100]
         time.sleep(3)
@@ -227,7 +228,7 @@ try:
         except TROUBLE:
             continue
         raise AssertionError("a file was read that nobody has whole")
-    line = 'the file "large" in the bucket "docs" is damaged, and no other member'
+    line = 'the content of a file is damaged in the bucket "docs", and no other member'
     [until(lambda: line in said(m), 30, "the log names the lost file") for m in members]
     time.sleep(3)
     assert [said(m).count(line) for m in members] == [1, 1, 1] and all(counts(m)["damaged"] == 1 for m in members)

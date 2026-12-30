@@ -44,7 +44,7 @@ struct Keeper {
 }
 impl Keeper {
     fn new(srv: Arc<Server>) -> Keeper {
-        Keeper { files: Files::new(&srv), srv, todo: VecDeque::new(), looked: None, rest: Instant::now(), told: String::new() }
+        Keeper { files: Files::lasting(&srv), srv, todo: VecDeque::new(), looked: None, rest: Instant::now(), told: String::new() }
     }
     fn run(&mut self) {
         while !self.srv.quit.load(Acquire) {
@@ -154,7 +154,12 @@ impl Keeper {
     }
     /// Is the file as this message says?
     fn shows(&mut self, d: Vec<u8>) -> Res<bool> {
-        let card = self.files.card(opt_str(&d, "b").unwrap_or(""), opt_str(&d, "k").unwrap_or(""))?;
+        let (bucket, key) = (opt_str(&d, "b").unwrap_or(""), opt_str(&d, "k").unwrap_or(""));
+        if let (Some(v), None) = (opt_str(&d, "v"), get(&d, b"stored")) {
+            // (a version was deleted for good. Another one may be there. The id "null" can come again, and that has a message of its own)
+            return Ok(self.files.version(bucket, key, v)?.is_none());
+        }
+        let card = self.files.card(bucket, key)?;
         Ok(is_so(&d, card.as_ref()))
     }
     fn mark(&mut self, all: &[(i64, String)], end: End) -> Res<()> {

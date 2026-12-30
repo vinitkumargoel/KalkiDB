@@ -1,11 +1,19 @@
 //! The little XML that S3 has: writing answers, and reading what programs send.
 use super::Call;
 use super::incoming::Incoming;
-use super::no::{No, no};
-use crate::doors::web_server::{Answer, answer};
+use super::no::{No, busy, no};
+use crate::doors::web_server::{Answer, Method, answer};
+use crate::base::sys;
 use std::io::Read;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering::*};
 
-/// Text for between two tags. What XML can't have, a control character, becomes a question mark: lists send keys with `encoding-type=url`.
+/// Can this stand in XML as it is? A name of a file can have others.
+pub fn fits(c: char) -> bool {
+    !matches!(c, '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}')
+}
+/// Text for between two tags. What XML can't have is written as its number, as S3 does it: many readers of XML refuse that, but none takes the
+/// name for that of another file. Programs that can have such names ask for lists with `encoding-type=url`.
 pub fn escaped(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for c in s.chars() {
@@ -16,7 +24,7 @@ pub fn escaped(s: &str) -> String {
             '"' => o.push_str("&quot;"),
             '\r' => o.push_str("&#13;"),
             '\t' | '\n' => o.push(c),
-            c if c < ' ' => o.push('?'),
+            c if !fits(c) => o.push_str(&format!("&#{};", c as u32)),
             c => o.push(c),
         }
     }
@@ -35,25 +43,78 @@ pub fn page(name: &str, inside: &str) -> Answer {
 
 /// What a program may send as XML: a list of 10,000 parts has about 1 MB, one of 1,000 keys with 1,024 bytes each up to 6 MB.
 const MOST: u64 = 8 << 20;
+/// A thousand rules for old files.
+const MOST_RULES: u64 = 2 << 20;
+/// All other settings.
+const MOST_SETTING: u64 = 256 << 10;
+/// What only reads needs no body. Some programs send an empty one.
+const MOST_TO_READ: u64 = 64 << 10;
+fn most(c: &Call) -> u64 {
+    match c.r.method {
+        Method::Get | Method::Head => MOST_TO_READ,
+        Method::Post => MOST,
+        _ if c.about == "lifecycle" => MOST_RULES,
+        _ => MOST_SETTING,
+    }
+}
 
 pub fn malformed() -> No {
     no("400 Bad Request", "MalformedXML", "The XML in this request can't be read, or is not what this kind of request has.")
 }
+/// The bodies that are in memory now, but for the first bytes of each.
+static HELD: AtomicU64 = AtomicU64::new(0);
+/// All together may have so much: a part of the memory of this machine.
+static MOST_HELD: LazyLock<u64> = LazyLock::new(|| (sys::memory() / 32).clamp(32 << 20, 256 << 20));
+/// The room of one of them.
+struct Share(u64);
+impl Share {
+    /// One that has so many bytes now. (Small ones take none, so that large ones can't keep them out.)
+    fn grow(&mut self, len: usize) -> bool {
+        let more = (len as u64).saturating_sub(MOST_TO_READ).saturating_sub(self.0);
+        self.0 += more;
+        more == 0 || HELD.fetch_add(more, Relaxed) + more <= *MOST_HELD
+    }
+}
+impl Drop for Share {
+    fn drop(&mut self) {
+        HELD.fetch_sub(self.0, Relaxed);
+    }
+}
+/// The body of a request as text.
+pub struct Text(String, #[allow(unused)] Share);
+impl std::ops::Deref for Text {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
 /// The body of a request as text, once it has been compared with what the sender says of it.
-pub fn body(c: &mut Call) -> Result<String, No> {
+pub fn body(c: &mut Call) -> Result<Text, No> {
+    let most = most(c);
     let large = || no("400 Bad Request", "MaxMessageLengthExceeded", "The XML in this request is too long.");
-    if Incoming::len(c.r).is_some_and(|n| n > MOST) {
+    if Incoming::len(c.r, &c.signed).is_some_and(|n| n > most) {
         return Err(large());
     }
     let mut from = Incoming::new(c.v, c.r, &c.signed)?;
-    let mut b = vec![];
-    from.by_ref().take(MOST + 1).read_to_end(&mut b)?;
-    if b.len() as u64 > MOST {
-        return Err(large());
+    let (mut b, mut share, mut part) = (vec![], Share(0), vec![0; 16 << 10]);
+    loop {
+        let n = from.read(&mut part)?;
+        if n == 0 {
+            break;
+        }
+        // (as much as has come, not as was announced)
+        if !share.grow(b.len() + n) {
+            return Err(busy());
+        }
+        b.extend_from_slice(&part[..n]);
+        if b.len() as u64 > most {
+            return Err(large());
+        }
     }
     from.check()?;
     c.v.stay(!c.r.closes);
-    String::from_utf8(b).map_err(|_| malformed())
+    // (what is no XML could name another file than its sender means)
+    String::from_utf8(b).ok().filter(|s| s.chars().all(fits)).map(|s| Text(s, share)).ok_or_else(malformed)
 }
 /// What is between the tags of each element with this name, in order, as it stands there: ask again for the elements inside, and take
 /// text through unescaped(). Prefixes of names and attributes mean nothing to us. One inside another of the same name is a part of it.
@@ -140,6 +201,9 @@ mod tests {
         for t in ["", "a b", "<&>\"'\r\n\t", "ü😀]]>"] {
             assert_eq!(unescaped(&escaped(t)).as_deref(), Some(t));
         }
+        // what XML can't have keeps apart
+        assert_eq!(escaped("a\u{1}b\u{ffff}?"), "a&#1;b&#65535;?");
+        assert_eq!(unescaped(&escaped("a\u{1}b\u{fffe}")).as_deref(), Some("a\u{1}b\u{fffe}"));
         assert_eq!(unescaped("&#252;&#xFC;&apos;").as_deref(), Some("üü'"));
         for broken in ["&", "&amp", "&x;", "&#;", "&#xD800;", "&#99999999999;", "<b/>", "<![CDATA["] {
             assert_eq!(unescaped(broken), None, "{broken}");

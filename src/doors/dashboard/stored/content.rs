@@ -218,8 +218,8 @@ pub fn take(v: &mut Visit, r: &Request, sess: &mut Session) -> io::Result<Answer
         None => bad("A file's name is UTF-8, with at most 1024 bytes and no NUL."),
         Some(_) if r.len as u64 > LARGEST => bad("One request can have 5 GB. Larger files come in parts."),
         Some((bucket, key, q)) => may_write(&srv, sess, EMPTY).and_then(|_| match q.get("upload") {
-            Some(id) => parts::take(v, r, &srv, &bucket, &key, id, q.get("part").unwrap_or("")),
-            None => store(v, r, &srv, bucket, key, q.get("type").unwrap_or("")),
+            Some(id) => parts::take(v, r, &srv, sess, &bucket, &key, id, q.get("part").unwrap_or("")),
+            None => store(v, r, &srv, sess, bucket, key, q.get("type").unwrap_or("")),
         }),
     };
     let e = match done {
@@ -259,17 +259,23 @@ pub(super) fn blob(v: &mut Visit, r: &Request, files: &Files) -> Res<(Vec<Piece>
     let pieces = if blob.len() == 0 { vec![] } else { vec![blob.finish().map(|(id, len)| Piece { id, len })?] };
     Ok((pieces, md5.done()))
 }
-fn store(v: &mut Visit, r: &Request, srv: &Arc<Server>, bucket: String, key: String, kind: &str) -> Res<()> {
+fn store(v: &mut Visit, r: &Request, srv: &Arc<Server>, sess: &mut Session, bucket: String, key: String, kind: &str) -> Res<()> {
     let mut files = Files::new(srv);
     if files.bucket(&bucket)?.is_none() {
         return bad("This bucket is not there any more.");
     }
-    files.has_room(&bucket, What::File(&key), r.len as u64)?;
+    let room = files.coming(&bucket, What::File(&key), r.len as u64)?;
     let (pieces, md5) = blob(v, r, &files)?;
+    drop(room);
+    still_may(srv, sess, &files, &pieces)?;
     let size = pieces.iter().map(|p| p.len).sum();
     // (if this fails, the card may be there all the same, only not confirmed by other members)
     let card = Card { bucket, key, size, etag: hex(&md5), kind: kind_of(kind).into(), at: now_ms(), pieces, ..Card::default() };
     files.put(&card).inspect_err(|_| files.let_go_unless_unclear(&card))
+}
+/// The content of a file took its time to come: may whoever sends it still store it? If not, it goes.
+pub(super) fn still_may(srv: &Server, sess: &mut Session, files: &Files, pieces: &[Piece]) -> Res<()> {
+    may_write(srv, sess, EMPTY).inspect_err(|_| files.drop_blobs(&pieces.iter().map(|p| p.id).collect::<Vec<_>>()))
 }
 /// The type of a file as a browser says it. It goes into a header later: anything but plain letters could end that.
 pub(super) fn kind_of(kind: &str) -> &str {

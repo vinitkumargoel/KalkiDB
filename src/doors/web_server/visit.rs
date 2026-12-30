@@ -2,13 +2,14 @@
 use super::input::Input;
 use super::pace::Pace;
 use super::request::{self, Request};
-use super::{Answer, Peer, Place, Site, late, not_understood, refuse};
+use super::crowd::Flow;
+use super::{Answer, Peer, Place, Site, Who, late, not_understood, refuse};
 use crate::base::threads::STACK;
 use crate::base::work;
 use crate::commands::cmd::Server;
 use crate::network::tls::Secure;
 use std::io::{self, ErrorKind, Read, Write as _};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
 use std::time::{Duration, Instant};
@@ -54,6 +55,8 @@ pub struct Visit {
     sock: Arc<TcpStream>,
     peer: Peer,
     place: Place,
+    /// How fast the other side is.
+    flow: Arc<Flow>,
     line: Line,
     /// What has come and was not used yet.
     pub(super) input: Input,
@@ -101,7 +104,7 @@ pub(super) fn meet(site: &Arc<Site>, sock: TcpStream, from: SocketAddr) {
         return;
     };
     let peer = Peer { addr: from.to_string(), client, server: Ipv4Addr::UNSPECIFIED.into() };
-    let v = Visit { site: site.clone(), sock, peer, place, line: Line::Plain, input: Input::default(), came: 0, new: true, bare: false, held: None, source: None, hears: None, went: 0, broken: false, last: true, begun: false, unread: false };
+    let v = Visit { site: site.clone(), sock, peer, place, flow: Arc::new(Flow::new()), line: Line::Plain, input: Input::default(), came: 0, new: true, bare: false, held: None, source: None, hears: None, went: 0, broken: false, last: true, begun: false, unread: false };
     // when there is no thread to be had, the visit is dropped and the browser tries again
     // (the log shows this name, for all services)
     let _ = std::thread::Builder::new().name("dashboard".into()).stack_size(STACK).spawn(move || {
@@ -168,18 +171,14 @@ impl Visit {
     }
     /// Whoever it is has shown a key, and gets one of the places that strangers can't take. False: there is none.
     pub fn known(&mut self) -> io::Result<bool> {
-        if !self.site.admit(self.peer.client) {
-            return Ok(false);
-        }
-        if self.move_to(Place::Busy) { Ok(true) } else { Err(late()) } // it has just been ended
+        self.known_as(Who::Known)
     }
-    /// Whoever it is gets something that is for everyone, and one of the places for that. `from`: the address that sends the request, which
-    /// a proxy may have passed on. False: there is none.
-    pub fn guest(&mut self, from: IpAddr) -> io::Result<bool> {
-        if !self.site.welcome(from, self.peer.client) {
-            return Ok(false);
-        }
-        if self.move_to(Place::Guest(from)) { Ok(true) } else { Err(late()) }
+    /// The same for one of whom it is said who he is, as each kind can have a part of the places only. Addresses there are those that send
+    /// the request, which a proxy may have passed on.
+    pub fn known_as(&mut self, who: Who) -> io::Result<bool> {
+        let Some((place, flow)) = self.site.admit(&self.sock, who, self.peer.client) else { return Ok(false) };
+        self.flow = flow;
+        if self.move_to(place) { Ok(true) } else { Err(late()) } // it has just been ended
     }
     /// Says whether another request may follow this one.
     pub fn stay(&mut self, yes: bool) {
@@ -241,7 +240,10 @@ impl Visit {
     pub(super) fn receive(&mut self, buf: &mut [u8], until: Instant) -> io::Result<usize> {
         loop {
             self.sock.set_read_timeout(Some(time_left(until)?))?;
-            match (&*self.sock).read(buf) {
+            self.flow.waits();
+            let r = (&*self.sock).read(buf);
+            self.flow.moved(*r.as_ref().unwrap_or(&0));
+            match r {
                 Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
                 Ok(n) => {
                     self.came += n as u64;
@@ -348,7 +350,8 @@ impl Visit {
     fn pour(&mut self, head: Vec<u8>, len: u64, mut from: Box<dyn Read + Send>) -> io::Result<()> {
         let (mut left, mut pace) = (len, Pace::new(BODY_TIME, TAKE_TIME));
         let (mut at, mut b) = (head.len(), head);
-        b.resize(at + len.min(PART as u64) as usize, 0);
+        // (the first piece is shorter by the head, so that each goes out whole in one go)
+        b.resize((at + len.min(PART as u64) as usize).min(PART.max(at + (4 << 10))), 0);
         while left > 0 {
             let most = ((b.len() - at) as u64).min(left) as usize;
             let n = match from.read(&mut b[at..at + most]) {
@@ -393,12 +396,15 @@ impl Visit {
         let part = &o[..o.len().min(SLOWEST)];
         loop {
             self.sock.set_write_timeout(Some(time_left(until)?))?;
-            let n = match &mut self.line {
-                Line::Plain => match (&*self.sock).write(part) {
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    n => n?,
-                },
-                Line::Tls(s) => s.send(&self.sock, part)?,
+            self.flow.waits();
+            let r = match &mut self.line {
+                Line::Plain => (&*self.sock).write(part),
+                Line::Tls(s) => s.send(&self.sock, part),
+            };
+            self.flow.moved(*r.as_ref().unwrap_or(&0));
+            let n = match r {
+                Err(e) if e.kind() == ErrorKind::Interrupted && matches!(self.line, Line::Plain) => continue,
+                n => n?,
             };
             return if n == 0 { Err(ErrorKind::WriteZero.into()) } else { Ok(n) };
         }

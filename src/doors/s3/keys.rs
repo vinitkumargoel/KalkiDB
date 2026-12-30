@@ -79,6 +79,16 @@ impl S3Key {
     pub fn may(&self, bucket: Option<&str>, level: Level) -> bool {
         self.places.iter().any(|(b, l)| *l >= level && (b.is_none() || b.as_deref() == bucket))
     }
+    /// Says later whether this key may still do these things in these buckets: whether it is there, with the same secret, and not stopped. A
+    /// request that takes long asks each time before it changes something (files/which.rs).
+    pub fn still(&self, srv: &Arc<Server>, from: &Peer, needs: Vec<(String, Level)>) -> files::Still {
+        let (srv, id, secret, user, client, server) = (srv.clone(), self.id.clone(), self.secret.clone(), self.key.user, from.client, from.server);
+        Arc::new(move || {
+            let cat = srv.db.catalog()?;
+            let now = S3Key::find(&srv, &id).filter(|k| k.key.user == user && k.secret == secret && k.key.barred(&cat, client, server).is_none());
+            if now.is_some_and(|k| needs.iter().all(|(b, l)| k.may(Some(b), *l))) { Ok(()) } else { err(UNAUTHORIZED, "This key may not do that any more.") }
+        })
+    }
     /// Lets it in, or says why it can't come in now. Its signature is right.
     pub fn enter(&self, srv: &Arc<Server>, from: &Peer) -> Result<(), No> {
         let barred = self.key.barred(&*srv.db.catalog().map_err(|_| busy())?, from.client, from.server);

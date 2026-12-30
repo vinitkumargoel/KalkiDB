@@ -33,7 +33,7 @@ pub fn of_bucket(c: &mut Call) -> Result<Answer, No> {
                 return Err(wrong("A policy can have 20 KB."));
             }
             let (read, list) = opened(&sent, &c.bucket)?;
-            set(c, |p| (p.read, p.list, p.policy) = (read, list, Some(sent)))?;
+            set(c, |p| (p.read, p.list, p.policy) = (read, list, Some(sent.to_string())))?;
             Ok(plain("204 No Content", String::new()))
         }
         (Method::Put, "publicAccessBlock") => {
@@ -59,7 +59,7 @@ pub fn of_bucket(c: &mut Call) -> Result<Answer, No> {
 }
 fn set(c: &mut Call, f: impl FnOnce(&mut Public)) -> Result<(), No> {
     let by = format!("the S3 key {}", c.signed.key.id);
-    match change(&mut c.files, &c.bucket, &by, f) {
+    match change(&mut c.files, &c.bucket, &by, true, f) {
         Ok(true) => Ok(()),
         Ok(false) => Err(no_bucket()),
         Err(e) if e.code == BAD_VALUE => Err(invalid(e.msg)),

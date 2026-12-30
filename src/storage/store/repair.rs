@@ -10,7 +10,7 @@ use crate::base::err::*;
 use crate::base::lock::Reading;
 use crate::storage::ids::Ids;
 use crate::storage::index::Def;
-use crate::storage::log::{Bad, Found, Salvage};
+use crate::storage::log::{Bad, Found, Rec, Salvage};
 use crate::storage::log::{DEL, LOCAL, Log, NOTE, PATCH, PUT};
 use crate::storage::mvcc::only_id;
 use crate::types::bson::*;
@@ -344,6 +344,19 @@ fn judge(old: &Old, colls: &Colls, doubles: Vec<u64>, named: bool, notes: &mut V
         lost.push("Where it is not known what was lost, documents may be missing, an older version of a document may have taken the place of the newest, and deleted documents may be back".into());
     }
 }
+/// What an older document of a bucket could do harm with.
+fn is_risky(field: &[u8]) -> bool {
+    matches!(field, b"public" | b"rules")
+}
+/// Could a damaged record, written after this one, have been about the same document? Not if it reads as one about another.
+fn may_be_older(old: &Old, colls: &Colls, off: u64, r: &Rec) -> bool {
+    let id = id_of(r.data);
+    old.holes.iter().filter(|h| !h.late && old.data.age(h.off) > old.data.age(off)).any(|h| match &h.was {
+        Some((NOTE, ..)) => false,
+        Some((_, coll, rid, Some(is))) if colls.contains_key(coll) => *coll == r.coll && (*rid == r.rid || Some(is) == id.as_ref()),
+        _ => true,
+    })
+}
 /// Writes the documents to the new directory, and returns how many there are.
 fn write_docs(to: &Path, old: &Old, colls: &Colls, lost: &mut Vec<String>) -> Res<usize> {
     let data = &old.data;
@@ -357,7 +370,17 @@ fn write_docs(to: &Path, old: &Old, colls: &Colls, lost: &mut Vec<String>) -> Re
         if let Some(None) = whole {
             lost.push(format!("{:05}.seg, byte {}: the last small changes to a document could not be read. It was saved without them", off / crate::storage::log::SEG, off % crate::storage::log::SEG));
         }
-        log.put(PUT, *id, r.rid, whole.flatten().as_deref().unwrap_or(r.data))?;
+        let unread = matches!(whole, Some(None));
+        let mut d = std::borrow::Cow::from(r.data);
+        if let Some(Some(new)) = whole {
+            d = new.into();
+        }
+        // An older version of a bucket may open it to everyone, or have files deleted by a rule, though that was taken back since.
+        if colls[&r.coll].0.ns == "kalkidb_files.buckets" && (unread || may_be_older(old, colls, off, &r)) && iter(&d).any(|e| is_risky(e.key)) {
+            lost.push(format!("the bucket {} may have been saved with older settings, so it is private now and has no rules that delete files: look at all of its settings", text(&id_of(&d).unwrap_or_default())));
+            d = doc(|o| iter(&d).filter(|e| !is_risky(e.key)).for_each(|e| o.el(&e))).into();
+        }
+        log.put(PUT, *id, r.rid, &d)?;
         docs += 1;
         let w = log.written();
         if w - synced > crate::storage::log::SEG {

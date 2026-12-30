@@ -5,7 +5,7 @@
 //! learn later is open to everyone by mistake.
 //!
 //! All buckets have one address, so a page in one of them can do in a browser what a page of any other can. No cookie is ever used here,
-//! so it reads nothing that a stranger can't. Only the pages of a bucket that was made a website may run scripts at all.
+//! so it reads nothing that a stranger can't. Only the pages of a bucket that was made a website may run scripts at all (objects.rs, `guard`).
 use super::host::Place;
 use super::no::{No, busy, denied};
 use super::sign::Signed;
@@ -13,7 +13,7 @@ use super::asked::WORDS;
 use super::{Call, Query, buckets, list, objects, plain};
 use crate::doors::files::Files;
 use crate::doors::files::public::Public;
-use crate::doors::web_server::{Answer, Method, Request, Visit};
+use crate::doors::web_server::{Answer, Method, Request, Visit, Who};
 use std::net::IpAddr;
 
 /// What a list may be asked for. (Whose files they are is not for strangers.)
@@ -38,15 +38,19 @@ fn is_closed(word: &str) -> bool {
     let changes = begins(word, "response-") || begins(word, "x-amz-");
     changes || WORDS.contains(&word) || matches!(word, "versionId" | "uploads" | "uploadId" | "delete")
 }
-/// Answers a request that nobody has signed. `from`: who sends it.
-pub fn visit(v: &mut Visit, r: &Request, q: &Query, from: IpAddr, Place { bucket, key, hosted }: Place) -> Result<Answer, No> {
+/// Answers a request that nobody has signed. That a file was deleted, and which versions there were, is not for strangers.
+pub fn visit(v: &mut Visit, r: &Request, q: &Query, from: IpAddr, place: Place) -> Result<Answer, No> {
+    look(v, r, q, from, place).map_err(|no| if no.status.starts_with("404") { No { more: String::new(), ..no } } else { no })
+}
+/// `from`: who sends it.
+fn look(v: &mut Visit, r: &Request, q: &Query, from: IpAddr, Place { bucket, key, hosted }: Place) -> Result<Answer, No> {
     let reads = matches!(r.method, Method::Get | Method::Head) && r.len == 0 && !r.chunked;
     if !reads || !buckets::is_name(&bucket) || q.all().any(|(k, _)| is_closed(k)) {
         return Err(unsigned());
     }
     let mut files = Files::new(v.server());
     let open = files.bucket(&bucket)?.map(|b| Public::of(&b)).filter(Public::is_open).ok_or_else(unsigned)?;
-    if !v.guest(from)? {
+    if !v.known_as(Who::Guest(from))? {
         return Err(busy());
     }
     let lists = LISTS.iter().any(|w| q.has(w));
@@ -60,19 +64,11 @@ pub fn visit(v: &mut Visit, r: &Request, q: &Query, from: IpAddr, Place { bucket
             _ => list::files(&mut c),
         },
         Some(index) => site(&mut c, &open, index),
-        None => alone(file(&mut c, &open)?),
+        None => file(&mut c, &open),
     }
 }
 fn file(c: &mut Call, open: &Public) -> Result<Answer, No> {
     if open.shows(&c.key) { objects::get(c) } else { Err(unsigned()) }
-}
-/// A file of a bucket that is no website may come from anyone who can upload there. If it is a page, it runs no scripts and is no part of
-/// this address. That changes nothing for files that other pages use. (Browsers don't show a PDF then, and it can do nothing.)
-fn alone(mut a: Answer) -> Result<Answer, No> {
-    if !a.more.contains("\r\nContent-Type: application/pdf\r\n") {
-        a.more.push_str("Content-Security-Policy: sandbox\r\n");
-    }
-    Ok(a)
 }
 
 // ---- websites ----

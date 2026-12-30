@@ -56,7 +56,7 @@ def reading(s):
     assert ask(s, "/box/pub/cat.jpg", Range="bytes=2-4")[::2] == (206, b"234") and ask(s, "/box/pub/cat.jpg", Range="bytes=20-")[0] == 416
     assert ask(s, "/box/pub/cat.jpg", If_None_Match=etag)[0] == 304 and ask(s, "/box/pub/cat.jpg", If_Match='"x"')[0] == 412
     assert ask(s, "/box/pub/cat.jpg?v=3&utm_source=x")[2] == b"0123456789"     # as people do it with their files
-    assert ask(s, "/box/" + urllib.parse.quote("pub/\u00fc +&%2f.txt"))[2] == b"odd" and ask(s, "/box%2Fpub/cat.jpg")[0] == 403
+    assert ask(s, "/box/" + urllib.parse.quote("pub/\u00fc +&%2f.txt"))[2] == b"odd" and ask(s, "/box%2Fpub/cat.jpg")[0] == 400
     assert ask(s, "/box/pub/none")[0] == 404    # (all there may be read, so this tells nothing)
     for p in everything[1:]:
         closed(s, p)
@@ -259,10 +259,10 @@ def crowd(s):
         all.append(c)
     assert 100 <= idle.count("keep-alive") <= 128, idle.count("keep-alive")
     [c.close() for c in all]
-    # one address has half of the places for guests, unless it is this machine. (A proxy that we trust names the address.)
+    # one address has a few of the places for guests, unless it is this machine. (A proxy that we trust names the address.)
     far = [reader(plain.replace(b"\r\n\r\n", b"\r\nX-Forwarded-For: 203.0.113.%d\r\n\r\n" % (1 + i // 70))) for i in range(140)]
     first, second = codes(far[:70]), codes(far[70:])
-    assert first == [b"200"] * 64 + [b"503"] * 6 and second == first, (first, second)
+    assert first == [b"200"] * 16 + [b"503"] * 54 and second == first, (first, second)
     [c.close() for c in all]
     print("done: crowds", flush=True)
 

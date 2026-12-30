@@ -107,7 +107,7 @@ impl Repl {
         x.source = opt_str(d, "syncSource").unwrap_or("").into();
         x.message.clear();
         (x.small, x.undo) = (opt_bool(d, "small", false), opt_bool(d, "undo", false));
-        let (role, theirs) = (x.role, x.term);
+        let (role, theirs, far) = (x.role, x.term, order(&x.applied));
         if role == Role::Primary && theirs == term && Some(i) != st.me {
             if st.primary != Some(i) {
                 st.primary = Some(i);
@@ -115,6 +115,10 @@ impl Repl {
                 self.changed(srv);
             }
             st.hear_primary();
+            // (0: it has not said how far it is)
+            if far.1 > 0 {
+                st.news.note(far, order(&srv.db.log.last()));
+            }
         } else if role != Role::Primary && st.primary == Some(i) {
             st.primary = None;
             self.changed(srv);

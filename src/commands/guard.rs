@@ -18,6 +18,7 @@ pub fn act_as(cx: &mut Cx) -> Res<()> {
     s.users = mine.iter().map(|u| (u.name.clone(), u.db.clone())).collect();
     s.ids = mine.iter().map(|u| u.id).collect();
     s.local = opt_bool(a.v, "local", false);
+    s.makes_keys = opt_bool(a.v, "makesKeys", false);
     let roles: Vec<_> = mine.iter().flat_map(|u| u.roles.iter().cloned()).collect();
     s.privs = rights::privileges(&cat, &roles);
     Ok(())
@@ -26,6 +27,7 @@ pub fn act_as(cx: &mut Cx) -> Res<()> {
 pub fn restore(cx: &mut Cx) {
     let s = &mut *cx.sess;
     if std::mem::take(&mut s.acts) {
+        s.makes_keys = false;
         auth::be_member(s);
     }
 }

@@ -37,6 +37,7 @@ lost, with 2 when something was or has to be checked, and with 1 when the repair
 | a second document with this _id was left out | An older document came back, and a newer one has its `_id` |
 | bytes cannot be read, and what they were is not known | Too much is damaged there to say whose they were. Documents may be missing, old, or back again without being listed one by one |
 | its content is damaged and was not saved | A file in a bucket is lost, though it is still listed there. Store it again, or delete it |
+| the bucket may have been saved with older settings | Its newest settings are damaged. So that nothing is open or deleted by mistake, it is private now and has no rules that delete files. Look at all its settings |
 | the index does not fit what was saved, and was left out | Mostly a unique index: an old version that came back has the same value as another document. Put that right and create the index again |
 
 **If the catalog is damaged,** what can still be read of it is used, but without users and roles, since a changed right could let in the
