@@ -213,6 +213,9 @@ fn files_in_background(o: &Options, srv: &Arc<Server>) {
     if o.compress {
         let at = srv.clone();
         std::thread::Builder::new().name("compress".into()).stack_size(1 << 20).spawn(move || at.db.log.shrink_loop()).unwrap_or_else(|e| bad(o, e));
+    } else if o.part != Part::Router {
+        let at = srv.clone();
+        _ = std::thread::Builder::new().name("copies".into()).stack_size(1 << 20).spawn(move || at.db.log.copy_loop());
     }
     if o.part != Part::Router && srv.db.log.narrow() {
         say('I', "STORAGE", &format!("this system gives a program less address space than others, so the data files can grow to {} GB here, not to 512", srv.db.log.most() >> 30));

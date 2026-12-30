@@ -217,6 +217,15 @@ pub fn drop_cache(f: &File, from: u64, n: u64) {
     // SAFETY: advice only.
     unsafe { libc::posix_fadvise(f.as_raw_fd(), from as i64, n as i64, libc::POSIX_FADV_DONTNEED) };
 }
+/// How long the disk takes for 4 KB of a file, past the system's cache. `at` is a multiple of 4096.
+pub fn time_to_read(path: &Path, at: u64) -> io::Result<std::time::Duration> {
+    #[repr(align(4096))]
+    struct Aligned([u8; 4096]);
+    let f = File::options().read(true).custom_flags(libc::O_DIRECT).open(path)?;
+    let (mut b, start) = (Box::new(Aligned([0; 4096])), std::time::Instant::now());
+    std::os::unix::fs::FileExt::read_exact_at(&f, &mut b.0, at)?;
+    Ok(start.elapsed())
+}
 /// Has the disk begin to read a part of a file, up to 1 MB, into the system's cache.
 pub fn read_soon(f: &File, from: u64, n: u64) {
     // SAFETY: advice only.
