@@ -1,7 +1,7 @@
 //! $merge: puts the documents into a collection, each joined with the one there that has the same values in some fields.
 use crate::pipeline::{docs::{self, fits}, elsewhere::{self, Elsewhere}, env::Env, parse::{At, named}, stage::{Need, Sink, Step}, stages::out::check_target, update};
 use crate::types::{bson::*, collation::{self, Rule}};
-use crate::storage::{admit::{fit, ready}, index::Index, log::Log, oplog, options::Options, store::{Coll, Data, valid_db}};
+use crate::storage::{admit::{How, fit, ready}, index::Index, log::Log, oplog, options::Options, store::{Coll, Data, valid_db}};
 use crate::base::{err::*, work::{self, Mem}};
 use crate::language::{args::{choice, fields, path, variables}, expr::{self, Ex}, query::{M, Path}, rewrite::Rewrite, update::{Changed, Update}};
 use std::sync::Arc;
@@ -371,7 +371,7 @@ impl Rules {
         let (mut first, mut buf) = (Ok(()), vec![]);
         for doc in docs::docs(batch).step_by(if self.lets.is_empty() { 1 } else { 2 }) {
             buf.clear();
-            match ready(doc, true, &mut buf) {
+            match ready(doc, How::USUAL, &mut buf) {
                 Ok(_) => return Ok(()),
                 Err(e) => first = first.and(Err(e)),
             }
@@ -451,7 +451,7 @@ impl Rules {
                 return Ok(false);
             }
             let mut buf = vec![];
-            store(c, d, log, None, ready(doc, true, &mut buf)?, env.run.writes.unchecked).map_err(|e| self.failed(e))?;
+            store(c, d, log, None, ready(doc, How::USUAL, &mut buf)?, env.run.writes.unchecked).map_err(|e| self.failed(e))?;
             *env.run.writes.stored.get_or_insert(0) += 1;
             return Ok(true);
         };
@@ -461,7 +461,7 @@ impl Rules {
         let u = match (&self.matched, pipe) {
             (Matched::Fail, _) => {
                 let mut buf = vec![];
-                return store(c, d, log, None, ready(doc, true, &mut buf)?, env.run.writes.unchecked).map_err(|e| self.failed(e));
+                return store(c, d, log, None, ready(doc, How::USUAL, &mut buf)?, env.run.writes.unchecked).map_err(|e| self.failed(e));
             }
             (Matched::Keep, _) => return fits_in(doc).map(|()| true),
             (Matched::Replace, _) => Update::Replace(doc.to_vec(), true),

@@ -213,14 +213,25 @@ fn make_root(o: &Options, srv: &Arc<Server>) {
     dashboard::make_root(srv, name, pw).unwrap_or_else(|e| quit(format!("KALKIDB_ROOT_USERNAME: {}", e.msg)));
     say('I', "ACCESS", &format!("made the first user, {name}"));
 }
-/// Has the data files compressed, if that is asked for, and says how large they can grow where that is less than elsewhere.
+/// Has the data files compressed, all of them if that is asked for and else those of time series, and says how large they can grow where that is less than elsewhere.
 fn files_in_background(o: &Options, srv: &Arc<Server>) {
     if o.compress {
         let at = srv.clone();
-        std::thread::Builder::new().name("compress".into()).stack_size(1 << 20).spawn(move || at.db.log.shrink_loop()).unwrap_or_else(|e| bad(o, e));
+        std::thread::Builder::new().name("compress".into()).stack_size(1 << 20).spawn(move || at.db.log.shrink_loop(None)).unwrap_or_else(|e| bad(o, e));
     } else if o.part != Part::Router {
-        let at = srv.clone();
-        _ = std::thread::Builder::new().name("copies".into()).stack_size(1 << 20).spawn(move || at.db.log.copy_loop());
+        let packs = sys::COMPRESSES && !o.plain;
+        let spawn = |name: &str, run: fn(&log::Log, Option<log::Which>)| {
+            let at = srv.clone();
+            let work = move || {
+                let series = || at.db.catalog().map(|all| all.colls.values().filter(|c| c.series).map(|c| c.id).collect()).unwrap_or_default();
+                run(&at.db.log, packs.then_some(&series));
+            };
+            _ = std::thread::Builder::new().name(name.into()).stack_size(1 << 20).spawn(work);
+        };
+        if packs {
+            spawn("compress", log::Log::shrink_loop);
+        }
+        spawn("copies", log::Log::copy_loop);
     }
     if o.part != Part::Router && srv.db.log.narrow() {
         say('I', "STORAGE", &format!("this system gives a program less address space than others, so the data files can grow to {} GB here, not to 512", srv.db.log.most() >> 30));

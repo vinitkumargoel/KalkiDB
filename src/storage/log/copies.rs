@@ -7,6 +7,7 @@
 //! segment is read. At its end, behind what packed.rs knows of: u64 chain of the segment, u64 hash over that and the sequence number.
 use super::packed::Pack;
 use super::recover::header;
+use super::shrink::Which;
 use super::{Log, SEG, SLOTS, pack, packed};
 use crate::base::fail;
 use crate::base::sys::{self, FileExt, private};
@@ -53,13 +54,13 @@ impl Log {
             }
         }
     }
-    /// Takes up the copies that are there, and deletes those of no use.
-    fn find_copies(&self) {
+    /// Takes up the copies that are there, and deletes those of no use, also of what is to be packed itself.
+    fn find_copies(&self, packs: Option<Which>) {
         for e in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             let name = e.file_name();
             let Some(n) = name.to_string_lossy().strip_suffix(".pak").map(String::from) else { continue };
             let slot = n.parse().ok().filter(|s| *s < SLOTS && self.copy_path(*s) == e.path());
-            if !slot.is_some_and(|s| self.take_copy(s).unwrap_or(false)) {
+            if !slot.is_some_and(|s| !self.is_to_pack(s, packs) && self.take_copy(s).unwrap_or(false)) {
                 _ = std::fs::remove_file(e.path());
             }
         }
@@ -83,8 +84,9 @@ impl Log {
         self.copies.lock().unwrap().insert(slot);
         Ok(true)
     }
-    /// Makes copies until the server stops, once the data has outgrown memory, if the disk has an arm.
-    pub fn copy_loop(&self) {
+    /// Makes copies until the server stops, once the data has outgrown memory, if the disk has an arm. `packs`: whose segments
+    /// shrink_loop() packs meanwhile. They get none, as it leaves alone what has one.
+    pub fn copy_loop(&self, packs: Option<Which>) {
         if !cfg!(target_os = "linux") {
             return;
         }
@@ -108,7 +110,7 @@ impl Log {
             return;
         }
         sys::patient(19);
-        self.find_copies();
+        self.find_copies(packs);
         let (mut done, mut last, mut quiet) = (HashSet::new(), self.written(), 0);
         let mut lacked = super::memory::LACKED.load(Relaxed);
         while !self.stop.load(Relaxed) && !fail::failed() && !self.gone() {
@@ -122,6 +124,10 @@ impl Log {
                 pause();
                 continue;
             };
+            if self.is_to_pack(slot, packs) {
+                done.insert(seq);
+                continue;
+            }
             if super::memory::is_urgent() {
                 std::thread::sleep(Duration::from_millis(1));
                 continue;
@@ -157,6 +163,7 @@ impl Log {
     }
     /// False: not worth it, or no longer wanted.
     fn copy_one(&self, slot: usize, seq: u64, busy: bool) -> io::Result<bool> {
+        let _alone = self.making.lock().unwrap();
         let file = File::open(self.path(slot))?;
         let h = header(&file)?;
         if rd64(&h[8..]) != seq || rd32(&h[26..]) & packed::PACKED != 0 {

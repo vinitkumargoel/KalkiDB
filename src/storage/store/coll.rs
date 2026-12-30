@@ -60,6 +60,8 @@ pub struct Coll {
     pub(in crate::storage) wanted: AtomicUsize,
     /// Transactions with changes to it that have promised to commit. It gets no index until then: they could not keep to that.
     pub(in crate::storage) promised: AtomicU32,
+    /// The buckets a time series was given since the server started.
+    pub buckets: Mutex<Option<crate::storage::bucket::Given>>,
 }
 /// Takes a lock for a command. A network thread may not wait long: there the command starts over in the pool. A pool thread
 /// waits until the command is given up.
@@ -122,6 +124,7 @@ impl Coll {
             gone: AtomicU64::new(0),
             wanted: AtomicUsize::new(0),
             promised: AtomicU32::new(0),
+            buckets: Mutex::default(),
             uses: Mutex::default(),
         };
         c.note(&c.write_new());

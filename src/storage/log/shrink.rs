@@ -1,14 +1,15 @@
-//! `--compress`: packs the data files. A segment is written as always, and packed once it is full and on disk, into a file of its own
+//! Packs the data files: all of them with `--compress`, and else those that hold mostly time series. Their readings differ so little that
+//! they become a tenth of what they were, and MongoDB always compresses them. A segment is written as always, and packed once it is full and on disk, into a file of its own
 //! that then takes the place of the old one. So a crash costs nothing, and backups keep the file they have. See packed.rs.
 use super::pack;
 use crate::base::{fail, sys};
 use crate::base::sys::{FileExt, private};
-use crate::types::bson::rd64;
+use crate::types::bson::{rd32, rd64};
 use std::io;
 use std::collections::HashSet;
 use std::fs::File;
 use std::time::{Duration, Instant};
-use super::{Log, SEG, SLOTS, SegInfo};
+use super::{Log, RHDR, SEG, SHDR, SLOTS, SegInfo, rec_size};
 use super::recover::header;
 use std::sync::atomic::Ordering::*;
 use crate::base::report::say;
@@ -31,12 +32,26 @@ const IDLE: Duration = if cfg!(feature = "tiny-segments") { Duration::from_secs(
 const LEAST: u64 = SEG / 16;
 const EARLY: usize = 32;
 
+/// How much of a segment is looked at to tell whose documents it holds.
+const HEAD: usize = 1 << 20;
+/// Gives the numbers of the collections whose segments are to be packed.
+pub type Which<'a> = &'a dyn Fn() -> HashSet<u32>;
+
 impl Log {
-    /// Compresses full segments until the server stops.
-    pub fn shrink_loop(&self) {
+    /// Compresses full segments until the server stops. `which`: only those that mostly belong to these collections.
+    pub fn shrink_loop(&self, which: Option<Which>) {
+        // as long as there is nothing to do, nothing is taken for it
+        while which.is_some_and(|w| w().is_empty()) {
+            if self.stop.load(Relaxed) || self.gone() {
+                return;
+            }
+            std::thread::sleep(PAUSE);
+        }
         // Before the next line, as those who unpack for clients must not be as patient. An error comes again with the first segment.
         _ = self.packs.begin();
-        self.drop_copies();
+        if which.is_none() {
+            self.drop_copies();
+        }
         // Whoever serves a client goes first. The threads that this one starts are as patient.
         sys::patient(19);
         let (mut done, mut told) = (HashSet::new(), false);
@@ -49,7 +64,7 @@ impl Log {
                 let n = self.written();
                 if n != quiet.0 {
                     quiet = (n, Instant::now());
-                } else if quiet.1.elapsed() >= IDLE && self.may_end_early() {
+                } else if quiet.1.elapsed() >= IDLE && self.may_end_early() && which.is_none_or(|_| self.is_to_pack(self.active_slot(), which)) {
                     // Whoever shuts the gate to copy the files waits for this. An error is one for whoever writes next to tell of.
                     crate::storage::gate::swift(&busy, || _ = (!crate::storage::gate::shut()).then(|| self.turn()));
                     // only what is on disk is packed, and nobody else will ask for that now
@@ -59,6 +74,10 @@ impl Log {
                 std::thread::sleep(PAUSE);
                 continue;
             };
+            if which.is_some() && !self.is_to_pack(slot, which) {
+                done.insert(seq);
+                continue;
+            }
             match self.shrink(slot, seq, waiting > BEHIND) {
                 Ok(true) => _ = done.insert(seq),
                 Ok(false) => {}
@@ -84,6 +103,26 @@ impl Log {
             std::thread::sleep(time);
         }
     }
+    /// Does more than half of what comes first in this segment belong to these collections?
+    pub(super) fn is_to_pack(&self, slot: usize, which: Option<Which>) -> bool {
+        let which = which.map(|w| w()).unwrap_or_default();
+        if which.is_empty() {
+            return false;
+        }
+        let mut b = vec![0; HEAD];
+        let Ok(n) = File::open(self.path(slot)).and_then(|f| f.read_at(&mut b, SHDR)) else { return false };
+        let (mut at, mut theirs, mut all) = (0, 0, 0);
+        while let Some(h) = b[..n].get(at..at + RHDR) {
+            let size = rec_size((rd32(h) & 0xFFF_FFFF) as usize) as usize;
+            if rd32(h) == 0 {
+                break;
+            }
+            all += size;
+            theirs += if which.contains(&rd32(&h[4..])) { size } else { 0 };
+            at += size;
+        }
+        theirs > all / 2
+    }
     fn may_end_early(&self) -> bool {
         let newest = self.active_slot();
         let used = |s: &SegInfo| s.used.load(Relaxed) as u64;
@@ -100,6 +139,11 @@ impl Log {
     }
     /// False: the server stops. `behind`: many more are waiting.
     pub(super) fn shrink(&self, slot: usize, seq: u64, behind: bool) -> io::Result<bool> {
+        // not while a copy of it is made beside it
+        let _alone = self.making.lock().unwrap();
+        if self.packs.is_packed(slot) {
+            return Ok(true);
+        }
         let file = File::open(self.path(slot))?;
         if rd64(&header(&file)?[8..]) != seq || noted(&file) == Some(seq) {
             return Ok(true);

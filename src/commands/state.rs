@@ -5,7 +5,7 @@ use crate::base::clock::now_ms;
 use crate::base::lock::Mutex;
 use crate::types::bson::*;
 use crate::commands::cmd::Cx;
-use crate::commands::table::{AtRouter, Command, Need, OnSecondary, row, RAW, WRITES};
+use crate::commands::table::{AtRouter, Command, Need, OnSecondary, row, BUCKETS, RAW, WRITES};
 use crate::base::err::*;
 use crate::engine::exec;
 use crate::base::own::Part;
@@ -34,7 +34,7 @@ use parameters::{CLUSTER_TABLE, cluster_value, get_parameter, put_parameter, set
 use settings::{Settings, of_a_set, put_settings, remove_settings, set_settings};
 
 pub const COMMANDS: &[Command] = &[
-    row("planCacheClear", clear_plans, Need::Ns("planCacheWrite")).options(&["query", "sort", "projection", "collation"]).with(RAW).secondary(OnSecondary::IfAsked).usage(8),
+    row("planCacheClear", clear_plans, Need::Ns("planCacheWrite")).options(&["query", "sort", "projection", "collation"]).with(RAW | BUCKETS).secondary(OnSecondary::IfAsked).usage(8),
     row("planCacheSetFilter", set_filter, Need::Ns("planCacheIndexFilter")).secondary(OnSecondary::IfAsked),
     row("planCacheListFilters", list_filters, Need::Ns("planCacheIndexFilter")).secondary(OnSecondary::IfAsked).router(AtRouter::AsksShards),
     row("planCacheClearFilters", clear_filters, Need::Ns("planCacheIndexFilter")).secondary(OnSecondary::IfAsked),
@@ -86,10 +86,6 @@ fn set_use(what: u8, on: bool) {
     if on { own().in_use.fetch_or(what, SeqCst) } else { own().in_use.fetch_and(!what, SeqCst) };
 }
 
-/// Does an aggregation write what it finds to a collection?
-pub fn puts_out(body: &[u8]) -> bool {
-    get(body, b"pipeline").is_some_and(|p| p.items().any(|s| iter(s.v).any(|e| matches!(e.key, b"$out" | b"$merge"))))
-}
 /// While fsync holds the lock.
 pub fn hold(on: bool) {
     set_use(HELD, on);
@@ -100,7 +96,7 @@ pub fn start(cx: &mut Cx) -> Res<()> {
     if !in_use(!(FILTERS | READ)) {
         return Ok(());
     }
-    if in_use(HELD | WRITE) && cx.command.has(WRITES) && (cx.name != "aggregate" || puts_out(cx.body)) {
+    if in_use(HELD | WRITE) && cx.writes() {
         if in_use(HELD) {
             waits::sleeps(waits::Why::Fsync);
             return Err(cx.later(Duration::from_secs(1 << 30)).unwrap_or(Err { code: TIMEOUT, msg: "operation exceeded time limit".into(), extra: vec![] }));
@@ -115,7 +111,7 @@ pub fn start(cx: &mut Cx) -> Res<()> {
         }
     }
     if in_use(LIMIT) && get(cx.body, b"maxTimeMS").is_none() && matches!(cx.name, "find" | "aggregate" | "count" | "distinct" | "dbHash") && cx.srv.auth && !cx.may(&On::Cluster, "bypassDefaultMaxTimeMS") {
-        if !puts_out(cx.body) {
+        if !cx.writes() {
             exec::limit(&mut cx.run, own().cluster.read().unwrap().get("defaultMaxTimeMS").map_or(0, |d| opt_int(d, "readOperations", 0)));
         }
     }

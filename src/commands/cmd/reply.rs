@@ -4,11 +4,10 @@ use crate::base::work;
 use crate::base::cluster_part::Part;
 use crate::base::err::*;
 use crate::commands::{check, params};
-use crate::commands::cmd::context::{Cx, agg_writes};
+use crate::commands::cmd::context::Cx;
 use crate::commands::cmd::dispatch::{End, Numbered, Ran, Turn};
 use crate::commands::cmd::instance::Server;
 use crate::commands::session::W;
-use crate::commands::table::{QUIET, WRITES};
 use crate::commands::owed::{self, Owed};
 use crate::storage::oplog;
 use crate::types::bson::*;
@@ -87,7 +86,7 @@ fn labels(turn: &Turn, cx: &Cx, e: &Err, unmet: bool) -> Vec<&'static str> {
 /// Ends the reply of a command that did what it was asked to.
 pub(super) fn succeeded(turn: &Turn, cx: &mut Cx, o: &mut Vec<u8>) -> End {
     let mut end = End::Done;
-    let changes = cx.name != "aggregate" || agg_writes(cx.body);
+    let changes = cx.writes();
     if let Some(c) = cx.write.concern.as_ref().filter(|_| changes)
         && let Some(r) = &cx.srv.repl
         && let Err(e) = r.can_meet(&c.w).and_then(|_| if c.most < 0 && c.majority() { err(WRITE_CONCERN_TIMEOUT, "waiting for replication timed out") } else { Ok(()) })
@@ -95,7 +94,7 @@ pub(super) fn succeeded(turn: &Turn, cx: &mut Cx, o: &mut Vec<u8>) -> End {
         end = End::Unmet;
         c.put_error(&e, o);
     }
-    if let Some(w) = cx.fault.concern.take().filter(|_| cx.command.has(WRITES) && changes) {
+    if let Some(w) = cx.fault.concern.take().filter(|_| changes) {
         o.doc("writeConcernError", &w);
         put_ok(cx, o);
         if let Some(l) = &cx.fault.labels {
@@ -113,6 +112,13 @@ fn put_ok(cx: &mut Cx, o: &mut Vec<u8>) {
         cx.reply.ok = true;
     }
 }
+/// Has the command changed something, so that its reply waits for others without being asked to? That the log has moved does not say
+/// so of a command that only reads: others write to it too, and on a secondary it moves all the time. That it has not moved does not
+/// say the opposite of a command for documents: there may have been nothing to change because of a write that can still be lost.
+/// MongoDB waits then as well.
+fn changed(turn: &Turn, cx: &Cx, now: u64) -> bool {
+    cx.writes() && (now != turn.wrote || cx.command.is_retryable() && cx.srv.db.log.can_write())
+}
 /// What the reply has to wait for before it may leave: the disk (cx.reply.lsn), or other members.
 pub(super) fn owes(turn: &Turn, cx: &mut Cx, end: &End) -> Res<Option<Box<Owed>>> {
     let log = &cx.srv.db.log;
@@ -121,7 +127,8 @@ pub(super) fn owes(turn: &Turn, cx: &mut Cx, end: &End) -> Res<Option<Box<Owed>>
     if turn.several {
         return owes_members(turn, cx, end, exact);
     }
-    if exact || cx.write.concern.as_ref().is_some_and(|c| c.j || c.majority()) {
+    let writes = cx.writes();
+    if exact || writes && cx.write.concern.as_ref().is_some_and(|c| c.j || c.majority()) {
         cx.reply.lsn = log.written();
     }
     if turn.replicated {
@@ -132,7 +139,7 @@ pub(super) fn owes(turn: &Turn, cx: &mut Cx, end: &End) -> Res<Option<Box<Owed>>
             cx.srv.repl.iter().for_each(|r| r.commit(cx.srv));
         }
         // a replica set's own default is to wait for a majority
-        let wrote = turn.numbered != Numbered::InTxn && now != turn.wrote && !cx.command.has(QUIET);
+        let wrote = turn.numbered != Numbered::InTxn && changed(turn, cx, now);
         if cx.write.concern.is_none() && (wrote || cx.name == "commitTransaction") {
             cx.reply.lsn = now;
         }
@@ -145,7 +152,7 @@ fn owes_members(turn: &Turn, cx: &mut Cx, end: &End, exact: bool) -> Res<Option<
     let r = srv.repl.as_ref().unwrap();
     let now = log.written();
     let ends = cx.command.ends_txn();
-    let wrote = cx.write.concern.is_some() || now != turn.wrote && cx.command.has(WRITES);
+    let wrote = cx.writes() && cx.write.concern.is_some() || changed(turn, cx, now);
     let waits = exact || wrote && (ends || turn.numbered != Numbered::InTxn) || cx.name == "commitTransaction";
     if !waits || cx.write.afar || !matches!(end, End::Done) {
         return Ok(None);

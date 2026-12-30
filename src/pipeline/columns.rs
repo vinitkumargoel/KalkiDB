@@ -1,4 +1,5 @@
 //! A pipeline that begins with a $group takes what it reads from columns, when they are there or worth making.
+mod crowd;
 mod facet;
 
 use crate::base::{err::*, work::Mem};
@@ -30,6 +31,12 @@ pub(super) fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res
         && gather::Pairs::fits(key, accs, (k, a))
     {
         gathered(cu, (key, accs), Some((k, a)), None, g, mem, env)?;
+        if cu.done || env.run.columns.wish.is_some() {
+            return Ok(());
+        }
+    }
+    if at == 0 {
+        crowd::by_columns(cu, pipe, env)?;
         if cu.done || env.run.columns.wish.is_some() {
             return Ok(());
         }

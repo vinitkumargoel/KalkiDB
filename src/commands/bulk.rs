@@ -337,6 +337,7 @@ fn statement(does: Does, s: &[u8]) -> Vec<u8> {
 }
 /// Inserts the documents of neighbouring operations on one collection, the first of them being number `from`.
 fn insert(cx: &mut Cx, ns: &str, from: usize, ops: &[Op], ordered: bool, all: &mut Results) -> Res<()> {
+    cmd::no_series_in_txn(cx, ns, "insert in bulkWrite")?;
     let mut docs = ops.iter().enumerate().map(|(i, x)| (from + i, x.2)).peekable();
     while docs.peek().is_some() {
         let r = match cx.run.free(ns) {

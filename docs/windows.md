@@ -25,7 +25,7 @@ Ctrl+C ends it in good order, and so does the command `shutdown`.
 
 ## What is different
 
-- `--compress` doesn't work yet, and a directory with compressed data files is refused.
+- `--compress` doesn't work yet, and a directory with compressed data files is refused. On Linux those of time series are compressed by themselves, unless the server is started with `--no-compress`.
 - [Small changes in large documents](limits.md) write the whole document. A directory with such changes, made on Linux, is refused; `--repairTo` on Linux writes a copy without them.
 - The [libraries](embedded.md) for use inside an application were not ported.
 - It doesn't run as a Windows service by itself.

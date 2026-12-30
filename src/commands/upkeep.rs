@@ -475,7 +475,7 @@ pub fn check(cx: &mut Cx, d: &Data) -> Res<(Vec<usize>, Vec<String>)> {
         cx.run.tick(1)?;
         let hurt = d.ids.off(rid).filter(|o| !log.intact(*o));
         hurt.iter().for_each(|o| cx.srv.db.found_hurt(*o));
-        let ok = hurt.is_none() && validate(doc).is_ok_and(|v| v.len() == doc.len()) && get(doc, b"_id").is_some_and(|id| d.find_id(log, &id) == Some(rid));
+        let ok = hurt.is_none() && validate(doc).is_ok_and(|v| v.len() == doc.len()) && get(doc, b"_id").is_some_and(|id| if d.loose { d.leads_to(&id, rid) } else { d.find_id(log, &id) == Some(rid) });
         if !ok {
             errors.push(format!("record {rid} is damaged or cannot be found by its _id"));
         }

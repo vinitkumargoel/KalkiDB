@@ -26,7 +26,7 @@ pub(super) fn keep_options(cx: &Cx) {
     for e in iter(cx.body) {
         match e.key {
             b"lsid" | b"txnNumber" | b"autocommit" | b"$readPreference" | b"comment" => o.el(&e),
-            b"writeConcern" if cx.name == "aggregate" => o.el(&e),
+            b"writeConcern" if matches!(cx.name, "aggregate" | "mapReduce") => o.el(&e),
             b"readConcern" if e.t == DOC => {
                 let at = opt_str(e.v, "level") == Some("snapshot") && get(e.v, b"atClusterTime").is_none() && get(cx.body, b"autocommit").is_none();
                 let d = o.begin_el(DOC, b"readConcern");
