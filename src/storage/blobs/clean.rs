@@ -39,6 +39,8 @@ pub(super) struct Needs {
     late: VecDeque<(Instant, Id)>,
     /// A backup is on its way: so many bytes of each volume are in it (`hold`).
     saved: Option<HashMap<u64, u64>>,
+    /// An upload waits for space.
+    wanted: bool,
     /// Volumes with living pieces that can't be read. They stay, for whoever can still get something out of them.
     stuck: HashSet<u64>,
 }
@@ -262,24 +264,43 @@ impl Blobs {
     /// Wins space back, if there is enough to win: from one volume at the most. True: another call may find more. Called now and then
     /// from a thread of its own, by one at a time.
     pub fn tidy(&self) -> io::Result<bool> {
+        self.known(|k| k.needs.wanted = false);
         let tight = self.tight();
         self.delete(self.known(|k| k.take_all_dead(k.volumes.keys().copied().collect::<Vec<_>>(), tight)))?;
         self.delete_tail(1, tight)?;
         if tight {
             self.end_tail()?;
         }
-        let room = self.room_to_clean();
-        // The one that takes the least writing. (If the disk was too full in the middle of one, that is the one to go on with.)
-        let easiest = self.known(|k| {
-            let tail = k.tail();
-            let all: Vec<_> = k.volumes.values().filter(|v| Some(v.id) != tail && !k.needs.stuck.contains(&v.id)).cloned().collect();
-            // (on a full disk even a little is worth the work)
-            let worth = |v: &Volume, u: Use| u.open == 0 && u.live > 0 && u.live <= room && u.dead(v) > if tight { u.live / 8 } else { u.live };
-            all.into_iter().map(|v| (k.uses().get(&v.id).copied().unwrap_or_default(), v)).filter(|(u, v)| worth(v, *u)).min_by_key(|(u, _)| u.live)
-        });
-        let Some((_, v)) = easiest else { return Ok(false) };
+        let Some(v) = self.easiest(tight) else { return Ok(false) };
         self.empty(&v, !tight)?;
         Ok(true)
+    }
+    /// The volume to write anew that takes the least writing. (If the disk was too full in the middle of one, that is the one to go on
+    /// with.) On a full disk even a little is worth the work.
+    fn easiest(&self, tight: bool) -> Option<Arc<Volume>> {
+        let room = self.room_to_clean();
+        let worth = |v: &Volume, u: Use| u.open == 0 && u.live > 0 && u.live <= room && u.dead(v) > if tight { u.live / 8 } else { u.live };
+        self.known(|k| {
+            let tail = k.tail();
+            let all: Vec<_> = k.volumes.values().filter(|v| Some(v.id) != tail && !k.needs.stuck.contains(&v.id)).cloned().collect();
+            all.into_iter().map(|v| (k.uses().get(&v.id).copied().unwrap_or_default(), v)).filter(|(u, v)| worth(v, *u)).min_by_key(|(u, _)| u.live).map(|x| x.1)
+        })
+    }
+    /// The disk is full for an upload. True: tidy() can win space, and has been asked to.
+    pub(super) fn wants_room(&self) -> bool {
+        if gate::shut() {
+            return false;
+        }
+        let some = self.easiest(true).is_some();
+        self.known(|k| {
+            let (tail, all) = (k.tail(), k.volumes.keys().copied().collect::<Vec<_>>());
+            k.needs.wanted = some || all.into_iter().any(|v| Some(v) != tail && k.dead(v));
+            k.needs.wanted
+        })
+    }
+    /// Does an upload wait for tidy()?
+    pub fn wanted(&self) -> bool {
+        self.known(|k| k.needs.wanted)
     }
     /// On a full disk nothing is added to the last volume, so what is dead in it would stay for ever. It ends here if that is much, and
     /// is cleaned like the others then.

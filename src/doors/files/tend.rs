@@ -91,8 +91,9 @@ impl Tending {
                 continue;
             }
             let blobs = self.srv.db.blobs.clone();
-            if more || looked.elapsed() >= self.times.look {
-                if !more {
+            let due = looked.elapsed() >= self.times.look;
+            if more || due || blobs.wanted() {
+                if due && !more {
                     let r = blobs.check_some(CHECKED).map_err(Err::from);
                     self.tell("checking files", r);
                 }
