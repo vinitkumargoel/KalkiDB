@@ -5,9 +5,9 @@ use crate::scripts::vm::value::Val::{self, *};
 use crate::scripts::vm::value::{Args, Kind, MapKey, Part, Table};
 use crate::scripts::vm::{Js, R};
 
-fn map_key(js: &mut Js, v: Val) -> MapKey {
-    match v {
-        Str(s) => MapKey::S(js.flat(s).clone()),
+fn map_key(js: &mut Js, v: Val) -> R<MapKey> {
+    Ok(match v {
+        Str(s) => MapKey::S(js.copy_of(s)?),
         Num(d) if d.is_nan() => MapKey::N(f64::NAN.to_bits()),
         Num(d) => MapKey::N((d + 0.0).to_bits()),
         Big(b) => MapKey::B(js.big(b)),
@@ -16,7 +16,7 @@ fn map_key(js: &mut Js, v: Val) -> MapKey {
         Sym(k) => MapKey::O(3, k.0),
         Null => MapKey::O(4, 0),
         _ => MapKey::O(5, 0),
-    }
+    })
 }
 pub(super) fn new_table(js: &mut Js, this: Val, a: &Args, c: Class) -> R<Val> {
     let name = def(c).make.as_ref().unwrap().name;
@@ -69,7 +69,7 @@ fn table_set(js: &mut Js, this: Val, k: Val, v: Val, c: Class) -> R<Val> {
         let s = js.show(k);
         return js.type_error(if c == Class::WeakMap { format!("WeakMap key {s} must be an object or an unregistered symbol") } else { format!("WeakSet value {s} must be an object or an unregistered symbol") });
     }
-    let mk = map_key(js, k);
+    let mk = map_key(js, k)?;
     let k = if k == Num(-0.0) { Num(0.0) } else { k };
     let t = table(js, this, "set")?;
     if let Some(&i) = t.find.get(&mk) {
@@ -84,7 +84,7 @@ fn table_set(js: &mut Js, this: Val, k: Val, v: Val, c: Class) -> R<Val> {
     Ok(this)
 }
 fn table_get(js: &mut Js, this: Val, a: &Args, name: &str) -> R<Option<Val>> {
-    let k = map_key(js, a.at(js, 0));
+    let k = map_key(js, a.at(js, 0))?;
     let t = table(js, this, name)?;
     Ok(t.find.get(&k).map(|i| t.list[*i as usize].1))
 }
@@ -95,7 +95,7 @@ fn start_over(t: &mut Table) {
     t.round = t.round.wrapping_add(1);
 }
 fn table_delete(js: &mut Js, this: Val, a: &Args) -> R<Val> {
-    let k = map_key(js, a.at(js, 0));
+    let k = map_key(js, a.at(js, 0))?;
     let t = table(js, this, "delete")?;
     let Some(i) = t.find.remove(&k) else { return Ok(Bool(false)) };
     t.bytes -= k.bytes();

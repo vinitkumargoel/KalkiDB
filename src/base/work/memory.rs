@@ -76,7 +76,7 @@ pub fn was_big() -> bool {
 #[cold]
 pub fn value(n: usize) {
     let all = HELD.fetch_add(n, Relaxed) + n;
-    if (took(n) && n > 1 << 20 || all > most()) && now(|c| c.capped.get()) {
+    if (took(n) && n > 1 << 20 || all > most() && !relieved()) && now(|c| c.capped.get()) {
         stop(MEMORY);
     }
 }
@@ -396,6 +396,51 @@ thread_local! {
 pub fn mine() -> isize {
     HERE.get()
 }
+/// What cursors hold that wait for their clients.
+static IDLE: AtomicUsize = AtomicUsize::new(0);
+/// The part of one such cursor.
+#[derive(Default)]
+pub struct Idle(usize);
+impl Idle {
+    /// So much more or less than before.
+    pub fn grow(&mut self, n: isize) {
+        let new = self.0.saturating_add_signed(n);
+        count(&IDLE, new as isize - self.0 as isize);
+        self.0 = new;
+    }
+    pub fn size(&self) -> usize {
+        self.0
+    }
+}
+impl Drop for Idle {
+    fn drop(&mut self) {
+        IDLE.fetch_sub(self.0, Relaxed);
+    }
+}
+/// How much of that is beyond what may stay, which is half of what commands may hold.
+pub fn idle_too_much() -> usize {
+    IDLE.load(Relaxed).saturating_sub(most() / 2)
+}
+/// Ends idle cursors on a thread of its own, until they are within what may stay. The server sets it.
+static END_IDLE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+pub fn on_crowd(f: impl Fn() + Send + Sync + 'static) {
+    _ = END_IDLE.set(Box::new(f));
+}
+/// A command is about to fail for lack of memory. Is there enough once cursors that nobody reads have gone? They may be ended when they
+/// have more than their half, and not before somebody needs it.
+#[cold]
+fn relieved() -> bool {
+    let Some(end) = END_IDLE.get().filter(|_| idle_too_much() > 0) else { return false };
+    end();
+    // what they hold may wait for a lock of this very command, so there has to be an end to it
+    for _ in 0..100 {
+        if HELD.load(Relaxed) <= most() {
+            return !scarce();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
 /// Memory held by a part of a command, given back when it goes.
 #[derive(Default)]
 pub struct Mem(usize, isize, Way);
@@ -464,14 +509,15 @@ impl Mem {
         if grew { INPUT.fetch_add(n - self.0, Relaxed) } else { INPUT.fetch_sub(self.0 - n, Relaxed) };
         self.0 = n;
         // what the commands themselves hold is limited elsewhere, and goes when they are done
-        if !grew || n <= 1 << 16 {
+        if !grew {
             return true;
         }
         if n > 1 << 20 && took(n - old) {
             return false;
         }
         let free = spare().saturating_sub(32 << 20).max(16 << 20);
-        !(all > free / 2 && INPUT.load(Relaxed) > free / 4)
+        // the short ones may come beside the long ones, which are what fills this as a rule
+        !(all > free / 2 && INPUT.load(Relaxed) > if n <= 1 << 16 { free / 16 * 5 } else { free / 4 })
     }
     pub fn set(&mut self, n: usize) -> Res<()> {
         let more = n.saturating_sub(self.0);
@@ -490,7 +536,7 @@ impl Mem {
         }
         let scarce = more > 0 && took(more);
         // what can go to disk does that instead of failing
-        if grew && n > 1 << 20 && (scarce || all > most()) && self.2 == Way::No {
+        if grew && n > 1 << 20 && (scarce || all > most()) && self.2 == Way::No && !relieved() {
             return err(MEMORY, FULL);
         }
         Ok(())

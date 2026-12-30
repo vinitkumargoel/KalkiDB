@@ -2,6 +2,7 @@
 //! write concern and the block on writes.
 //! All but the index filters are kept in the config database.
 use crate::base::clock::now_ms;
+use crate::base::cluster_part::part;
 use crate::base::lock::Mutex;
 use crate::types::bson::*;
 use crate::commands::cmd::Cx;
@@ -212,6 +213,10 @@ fn block_writes(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return bad(format!("Enumeration value '{reason}' for field 'setUserWriteBlockMode.reason' is not a valid value."));
     }
     of_a_set(cx, "cannot be run on standalones")?;
+    if on && part() == crate::base::cluster_part::Part::Shard {
+        // writes come from the routers in the name of the cluster, so it would stop nobody
+        return err(ILLEGAL_OPERATION, "setUserWriteBlockMode cannot be run on shardsvrs: it would not stop the writes that come through routers");
+    }
     let _one = own().change.lock().unwrap();
     let now = in_use(BLOCK).then(|| own().blocked.read().unwrap().clone());
     if let Some(now) = now.as_ref().filter(|n| *n != reason) {

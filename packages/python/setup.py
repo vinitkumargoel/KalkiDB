@@ -13,7 +13,7 @@ class Build(build_py):
         given = os.environ.get("KALKIDB_LIBRARY")
         root = here.parent.parent
         if not given:
-            subprocess.run(["cargo", "build", "--release", "-p", "kalkidb-library"], cwd=root, check=True)
+            subprocess.run(["cargo", "build", "--release", "--locked", "-p", "kalkidb-library"], cwd=root, check=True)
             given = root / "target/release/libkalkidb.so"
         to = pathlib.Path(self.build_lib) / "kalkidb/libkalkidb.so"
         shutil.copyfile(given, to)

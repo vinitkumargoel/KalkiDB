@@ -3,7 +3,7 @@
 mod read;
 mod word;
 mod write;
-pub use read::{Values, read};
+pub use read::{Room, Values, read};
 pub use write::write;
 
 use super::bson::{BIN, BOOL, CODE, DATE, DEC, DOUBLE, El, I32, I64, OID, STR, TS, rd32, rd64};
@@ -80,7 +80,7 @@ mod tests {
 
     fn there_and_back(vals: &[Option<V>]) -> usize {
         let col = write(vals.len(), &vals.iter().enumerate().filter_map(|(i, v)| Some((i, v.as_ref()?.el()))).collect::<Vec<_>>());
-        let back = read(&col, 1 << 30).unwrap();
+        let back = read(&col, &mut Room { count: usize::MAX, left: 1 << 30 }).unwrap();
         assert_eq!(back.len(), vals.len());
         for (i, v) in vals.iter().enumerate() {
             assert_eq!(back.get(i).map(|e| (e.t, e.v.to_vec())), v.as_ref().map(|v| (v.el().t, v.el().v.to_vec())), "value {i}");
@@ -132,7 +132,7 @@ mod tests {
     #[test]
     fn what_is_no_column_is_refused() {
         for bad in [&b""[..], b"\x80", b"\x10\0\x01\0\0", b"\xF1\x05\0\0\0\0\0\0", b"\x80\x10\0\0\0\0\0\0\0\0"] {
-            assert!(read(bad, 1 << 20).is_none(), "{bad:?}");
+            assert!(read(bad, &mut Room { count: usize::MAX, left: 1 << 20 }).is_none(), "{bad:?}");
         }
         // little that would become much
         let long = V::str(&"x".repeat(100_000));
@@ -142,6 +142,6 @@ mod tests {
         col.push(0x80);
         col.extend(&0xFFu64.to_le_bytes());
         col.extend(&[0, 0]);
-        assert!(read(&col, 1 << 20).is_none());
+        assert!(read(&col, &mut Room { count: usize::MAX, left: 1 << 20 }).is_none());
     }
 }

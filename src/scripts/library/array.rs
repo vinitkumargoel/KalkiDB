@@ -144,7 +144,6 @@ pub(super) fn sorted(js: &mut Js, mut v: Vec<Val>, f: Val, msg: &str) -> R<Vec<V
     v.retain(|x| *x != Undef);
     // a compare function or a toString may take items out of the list they came from: they have to stay
     js.vm.temp.extend_from_slice(&v);
-    let total = v.len();
     if f == Undef {
         let mut t = vec![];
         for x in &v {
@@ -153,38 +152,43 @@ pub(super) fn sorted(js: &mut Js, mut v: Vec<Val>, f: Val, msg: &str) -> R<Vec<V
             js.flat(s);
             t.push((s, *x));
         }
-        js.work(total * (total.max(2).ilog2() as usize) / 4)?;
-        t.sort_by(|a, b| js.cmp_text(a.0, b.0));
-        v = t.into_iter().map(|x| x.1).collect();
+        v = merge(js, t, |js, a, b| Ok(js.cmp_text(a.0, b.0)?.is_le()))?.into_iter().map(|x| x.1).collect();
     } else {
         let mark = js.vm.temp.len();
-        let (mut from, mut to) = (v.clone(), v);
-        let mut width = 1;
-        while width < total {
-            for start in (0..total).step_by(width * 2) {
-                let (mid, end) = ((start + width).min(total), (start + 2 * width).min(total));
-                let (mut i, mut j) = (start, mid);
-                for x in &mut to[start..end] {
-                    let left = if i < mid && j < end {
-                        let r = js.call(f, Undef, &[from[i], from[j]])?;
-                        let d = js.to_number(r)?;
-                        js.vm.temp.truncate(mark);
-                        js.work(1)?;
-                        !(d > 0.0)
-                    } else {
-                        i < mid
-                    };
-                    let at = if left { &mut i } else { &mut j };
-                    *x = from[*at];
-                    *at += 1;
-                }
-            }
-            std::mem::swap(&mut from, &mut to);
-            width *= 2;
-        }
-        v = from;
+        v = merge(js, v, |js, a, b| {
+            let r = js.call(f, Undef, &[a, b])?;
+            let d = js.to_number(r)?;
+            js.vm.temp.truncate(mark);
+            Ok(!(d > 0.0))
+        })?;
     }
     Ok(v)
+}
+/// The standard library's sort can't end early, which a comparison may have to.
+fn merge<T: Copy>(js: &mut Js, v: Vec<T>, mut stays: impl FnMut(&mut Js, T, T) -> R<bool>) -> R<Vec<T>> {
+    let total = v.len();
+    let (mut from, mut to) = (v.clone(), v);
+    let mut width = 1;
+    while width < total {
+        for start in (0..total).step_by(width * 2) {
+            let (mid, end) = ((start + width).min(total), (start + 2 * width).min(total));
+            let (mut i, mut j) = (start, mid);
+            for x in &mut to[start..end] {
+                let left = if i < mid && j < end {
+                    js.work(1)?;
+                    stays(js, from[i], from[j])?
+                } else {
+                    i < mid
+                };
+                let at = if left { &mut i } else { &mut j };
+                *x = from[*at];
+                *at += 1;
+            }
+        }
+        std::mem::swap(&mut from, &mut to);
+        width *= 2;
+    }
+    Ok(from)
 }
 pub(super) fn sort(js: &mut Js, this: Val, a: &Args) -> R<Val> {
     let o = js.to_object(this)?;
@@ -202,6 +206,7 @@ pub(super) fn sort(js: &mut Js, this: Val, a: &Args) -> R<Val> {
     Ok(Obj(o))
 }
 pub(super) fn flatten(js: &mut Js, o: Id, depth: f64, to: Id, level: u32) -> R<()> {
+    js.deeper()?;
     if level > 500 {
         return js.throw(Class::InternalError, "too much recursion");
     }
@@ -236,7 +241,7 @@ pub(super) fn index_of(js: &mut Js, this: Val, a: &Args, nan: bool) -> R<Option<
         match item(js, o, i)? {
             Some(v) => {
                 js.vm.fits(0)?; // strings in pieces are put together to compare them
-                if js.strict_eq(v, x) || nan && matches!((v, x), (Num(p), Num(q)) if p.is_nan() && q.is_nan()) {
+                if js.strict_eq(v, x)? || nan && matches!((v, x), (Num(p), Num(q)) if p.is_nan() && q.is_nan()) {
                     return Ok(Some(i));
                 }
             }
@@ -255,7 +260,7 @@ pub fn join(js: &mut Js, this: Val, sep: Val) -> R<Val> {
         Text::new(",")
     } else {
         let s = js.to_string(sep)?;
-        js.flat(s).clone()
+        js.copy_of(s)?
     };
     // an array that holds itself shows as nothing there
     if js.vm.joining.contains(&o) {
@@ -423,7 +428,7 @@ pub(super) static ARRAY_PROTO: &[Spec] = &[
         for i in (0..to).rev() {
             js.work(1)?;
             if let Some(v) = item(js, o, i)?
-                && js.strict_eq(v, a.at(js, 0))
+                && js.strict_eq(v, a.at(js, 0))?
             {
                 return Ok(Num(i as f64));
             }

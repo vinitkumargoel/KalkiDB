@@ -19,6 +19,7 @@ rustls.workspace = true
 aws-lc-rs.workspace = true
 aws-lc-sys.workspace = true
 stringprep.workspace = true
+zeroize.workspace = true
 zstd-safe.workspace = true
 psm.workspace = true
 

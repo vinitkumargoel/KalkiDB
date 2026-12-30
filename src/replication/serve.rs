@@ -84,6 +84,7 @@ pub fn pull(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (who, known) = (opt_int(b, "id", -1), opt_int(b, "known", 0) as u64);
     {
         let mut st = r.lock();
+        r.same_set(&st, b)?;
         st.see_term(r, srv, opt_int(b, "term", -1));
         if !matches!(st.role, Role::Primary | Role::Secondary | Role::Recovering) || log.last().ts == 0 {
             return err(NOT_READY, format!("this member has nothing to copy: it is in state {}", st.role.name()));
@@ -156,9 +157,12 @@ pub fn common(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 pub fn copy(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let r = repl(cx)?;
     let db = &cx.srv.db;
-    if !r.lock().role.whole() || db.log.last().ts == 0 {
+    let st = r.lock();
+    r.same_set(&st, cx.body)?;
+    if !st.role.whole() || db.log.last().ts == 0 {
         return err(NOT_READY, "this member has nothing to copy");
     }
+    drop(st);
     let Some(id) = cx.arg.as_i64().filter(|n| *n > 0) else {
         let who = opt_int(cx.body, "id", -1);
         if who >= 0 {

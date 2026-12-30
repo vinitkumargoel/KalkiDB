@@ -533,7 +533,15 @@ fn range(key: &[u8], all: &[(&[u8], &[u8])], own: bool) -> Vec<u8> {
 }
 /// Each shard's name and where it is.
 fn shard_hosts(srv: &Server) -> Res<Vec<(String, String)>> {
-    Ok(rows(srv, "shards", EMPTY)?.iter().map(|d| (opt_str(d, "_id").unwrap_or("").to_string(), opt_str(d, "host").unwrap_or("").to_string())).collect())
+    // anyone who may change the database config can put something else there, which must not hold up what concerns the real ones
+    let known = |d: &Vec<u8>| Some((opt_str(d, "_id").filter(|i| !i.is_empty())?.to_string(), opt_str(d, "host").filter(|h| Set::read(h).is_ok())?.to_string()));
+    let all = rows(srv, "shards", EMPTY)?;
+    let good: Vec<_> = all.iter().filter_map(known).collect();
+    if good.len() < all.len() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| crate::base::report::say('W', "SHARDING", &format!("{} documents in config.shards are no shards: they are passed over", all.len() - good.len())));
+    }
+    Ok(good)
 }
 fn put_shards(o: &mut Vec<u8>, all: &[(String, String)]) {
     let a = o.begin_el(ARRAY, b"shards");

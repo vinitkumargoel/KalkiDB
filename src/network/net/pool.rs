@@ -3,15 +3,18 @@ use crate::base::cluster_part::Part;
 use crate::base::threads::{STACK, Vital};
 use crate::base::waits;
 use crate::base::work::{self, Bulky, Mem};
-use crate::commands::cmd::{Outcome, Server, Session, handle, pack};
+use crate::commands::admin::guesses::household;
+use crate::commands::cmd::{end_idle, Outcome, Server, Session, handle, pack};
 use crate::commands::owed::{self, Owed, Tail};
 use crate::commands::status::Stats;
-use crate::types::bson::rd32;
+use crate::types::bson::{hash_bytes, rd32};
 use super::conn::Sleep;
 use super::replies::written_up_to;
 use super::{AT_ONE, MAX_EXTRA, MAX_POOL, MAX_WAITERS, Worker};
 use std::collections::{HashMap, VecDeque};
 use std::io;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -48,6 +51,8 @@ pub(super) struct Task {
     pub(super) since: Instant,
     /// When that is over, if it has one.
     pub(super) ends: Option<Instant>,
+    /// Whose it is, see whose().
+    who: u64,
     /// The collection that is too busy for a network thread, if it moved for that.
     pub(super) at: u32,
     /// Accounts for `msg`.
@@ -55,15 +60,16 @@ pub(super) struct Task {
     pub(super) moving: waits::Moving,
 }
 impl Task {
-    pub(super) fn new(worker: &Arc<Worker>, fd: usize, sess: Box<Session>, msg: Vec<u8>, until: Option<Instant>) -> Task {
+    pub(super) fn new(srv: &Server, worker: &Arc<Worker>, fd: usize, sess: Box<Session>, msg: Vec<u8>, until: Option<Instant>) -> Task {
         let mut held = Mem::default();
         held.input(msg.len());
         let since = Instant::now();
         let ends = limit_of(&msg).and_then(|l| since.checked_add(l));
-        Task { worker: worker.clone(), fd, sess, msg, until, packs: None, since, ends, at: work::held_up_at(), _held: held, moving: waits::leave() }
+        let who = whose(srv, &sess);
+        Task { worker: worker.clone(), fd, who, sess, msg, until, packs: None, since, ends, at: work::held_up_at(), _held: held, moving: waits::leave() }
     }
-    pub(super) fn packs(worker: &Arc<Worker>, fd: usize, sess: Box<Session>, reply: Vec<u8>, p: Packs) -> Task {
-        Task { packs: Some(p), at: 0, ends: None, ..Task::new(worker, fd, sess, reply, None) }
+    pub(super) fn packs(srv: &Server, worker: &Arc<Worker>, fd: usize, sess: Box<Session>, reply: Vec<u8>, p: Packs) -> Task {
+        Task { packs: Some(p), at: 0, ends: None, ..Task::new(srv, worker, fd, sess, reply, None) }
     }
     /// Closes the connection instead of running its command.
     fn refuse(self) {
@@ -79,9 +85,124 @@ fn limit_of(msg: &[u8]) -> Option<Duration> {
     let more = crate::types::bson::iter(body).next().is_some_and(|e| e.key == b"getMore");
     (!more).then(|| Duration::from_millis(n as u64))
 }
+/// Commands that wait for a thread. Users take turns, so that one who has sent hundreds does not keep the others waiting.
+#[derive(Default)]
+struct Line {
+    /// Those whose turn it is before all others.
+    first: VecDeque<Task>,
+    by: HashMap<u64, VecDeque<Task>>,
+    /// Whoever has some in `by`, in the order of their turns.
+    turns: VecDeque<u64>,
+    n: usize,
+    /// How many of each user are running. Of nobody in particular (0) there may be any number.
+    running: HashMap<u64, usize>,
+}
+impl Line {
+    fn len(&self) -> usize {
+        self.n
+    }
+    fn push_front(&mut self, j: Task) {
+        self.n += 1;
+        self.first.push_front(j);
+    }
+    fn push_back(&mut self, j: Task) {
+        self.n += 1;
+        let q = self.by.entry(j.who).or_default();
+        if q.is_empty() {
+            self.turns.push_back(j.who);
+        }
+        q.push_back(j);
+    }
+    /// Has this user as many threads as one may have? The rest are for others, however long theirs take.
+    fn full(&self, who: u64) -> bool {
+        who != 0 && self.running.get(&who).is_some_and(|n| *n >= Pool::most() / 4 * 3)
+    }
+    /// How many of them a thread could take now.
+    fn ready(&self) -> usize {
+        let most = Pool::most() / 4 * 3;
+        if self.n == 0 || self.running.values().all(|n| *n < most) {
+            return self.n;
+        }
+        self.n - self.running.keys().filter(|w| self.full(**w)).filter_map(|w| self.by.get(w)).map(VecDeque::len).sum::<usize>()
+    }
+    fn starts(&mut self, who: u64) {
+        *self.running.entry(who).or_default() += 1;
+    }
+    /// True: this user had as many threads as one may have, so more of theirs may be ready now.
+    fn ends(&mut self, who: u64) -> bool {
+        let was = self.full(who);
+        if let Some(n) = self.running.get_mut(&who) {
+            *n -= 1;
+            if *n == 0 {
+                self.running.remove(&who);
+            }
+        }
+        was
+    }
+    /// The next one, which counts as running from now on.
+    fn pop(&mut self) -> Option<Task> {
+        let j = if let Some(j) = self.first.pop_front() {
+            j
+        } else {
+            let i = (0..self.turns.len()).find(|i| !self.full(self.turns[*i]))?;
+            let who = self.turns.remove(i)?;
+            let q = self.by.get_mut(&who)?;
+            let j = q.pop_front()?;
+            if q.is_empty() {
+                self.by.remove(&who);
+            } else {
+                self.turns.push_back(who);
+            }
+            j
+        };
+        self.n -= 1;
+        self.starts(j.who);
+        Some(j)
+    }
+    /// Takes out one that `which` picks.
+    fn pick(&mut self, which: impl Fn(&Task) -> bool) -> Option<Task> {
+        let j = if let Some(i) = self.first.iter().position(&which) {
+            self.first.remove(i)?
+        } else {
+            let (who, i) = self.by.iter().find_map(|(w, q)| q.iter().position(&which).map(|i| (*w, i)))?;
+            let q = self.by.get_mut(&who)?;
+            let j = q.remove(i)?;
+            if q.is_empty() {
+                self.by.remove(&who);
+                self.turns.retain(|w| *w != who);
+            }
+            j
+        };
+        self.n -= 1;
+        Some(j)
+    }
+    fn iter(&self) -> impl Iterator<Item = &Task> {
+        self.first.iter().chain(self.by.values().flatten())
+    }
+    /// Takes out all of them.
+    fn clear(&mut self) -> VecDeque<Task> {
+        (self.n, self.turns) = (0, VecDeque::new());
+        std::mem::take(&mut self.first).into_iter().chain(std::mem::take(&mut self.by).into_values().flatten()).collect()
+    }
+}
+/// Whose command it is: the user's, or without users the address's. 0: of a member of the cluster, who speaks for any number of users.
+fn whose(srv: &Server, sess: &Session) -> u64 {
+    if srv.auth && sess.ids.iter().any(crate::commands::auth::is_member) {
+        return 0;
+    }
+    let h = match sess.users.first() {
+        Some(u) => hash_bytes(hash_bytes(1, u.0.as_bytes()), u.1.as_bytes()),
+        None if sess.client.is_loopback() => 1,
+        None => match household(sess.client) {
+            IpAddr::V4(a) => hash_bytes(2, &a.octets()),
+            IpAddr::V6(a) => hash_bytes(2, &a.octets()),
+        },
+    };
+    h.max(1)
+}
 #[derive(Default)]
 struct Queue {
-    jobs: VecDeque<Task>,
+    jobs: Line,
     idle: usize,
     threads: usize,
     /// Commands that show or end others, while all threads are taken.
@@ -108,8 +229,8 @@ impl Queue {
             j.at = 0;
             return Ok(j);
         }
-        if let Some(i) = self.jobs.iter().position(late) {
-            return Ok(self.jobs.remove(i).unwrap());
+        if let Some(j) = self.jobs.pick(late) {
+            return Ok(j);
         }
         Err(self.jobs.iter().chain(&self.later).filter_map(|j| j.ends).min())
     }
@@ -151,7 +272,7 @@ impl Queue {
     }
     /// Is another thread to be started?
     fn short(&self) -> bool {
-        !self.starting && self.jobs.len() > self.idle && self.threads < Pool::most()
+        !self.starting && self.jobs.ready() > self.idle && self.threads < Pool::most()
     }
     fn starts(&mut self) {
         self.starting = true;
@@ -159,7 +280,7 @@ impl Queue {
     }
     /// Lets the network threads know whether a command that comes now would have to wait for a thread.
     fn tell(&self) {
-        work::taken(self.jobs.len() >= self.idle && self.threads >= Pool::most());
+        work::taken(self.jobs.ready() >= self.idle && self.threads >= Pool::most());
     }
 }
 #[derive(Default)]
@@ -232,7 +353,23 @@ impl Pool {
         pool.queue.lock().unwrap().starts();
         pool.hire(srv, false)?;
         let (p, srv) = (pool.clone(), srv.clone());
+        let of = srv.clone();
         work::on_settled(move |at| p.leave(&srv, at));
+        work::on_crowd(move || {
+            static ONE: AtomicBool = AtomicBool::new(false);
+            // one at a time does it for all who need some
+            if ONE.swap(true, SeqCst) {
+                return;
+            }
+            let srv = of.clone();
+            let done = std::thread::Builder::new().name("idle".into()).stack_size(STACK).spawn(move || {
+                end_idle(&srv);
+                ONE.store(false, SeqCst);
+            });
+            if done.is_err() {
+                ONE.store(false, SeqCst);
+            }
+        });
         Ok(pool)
     }
     fn hire(self: &Arc<Pool>, srv: &Arc<Server>, extra: bool) -> io::Result<()> {
@@ -253,7 +390,7 @@ impl Pool {
             g.starting = false;
             if g.threads == 0 {
                 g.at.clear();
-                let mut all = std::mem::take(&mut g.jobs);
+                let mut all = g.jobs.clear();
                 all.append(&mut g.later);
                 all
             } else {
@@ -318,9 +455,9 @@ impl Pool {
                 let mut g = self.queue.lock().unwrap();
                 g.idle += 1;
                 g.tell();
-                let wait = |g, s| self.more.wait_timeout_while(g, Duration::from_secs(s), |g: &mut Queue| g.jobs.is_empty()).unwrap().0;
+                let wait = |g, s| self.more.wait_timeout_while(g, Duration::from_secs(s), |g: &mut Queue| g.jobs.ready() == 0).unwrap().0;
                 let mut g = wait(g, 1);
-                if g.jobs.is_empty() {
+                if g.jobs.ready() == 0 {
                     if work::was_big() {
                         g.idle -= 1;
                         drop(g);
@@ -331,7 +468,7 @@ impl Pool {
                     g = wait(g, 9);
                 }
                 g.idle -= 1;
-                match g.jobs.pop_front() {
+                match g.jobs.pop() {
                     Some(j) => {
                         g.tell();
                         short = g.short();
@@ -354,16 +491,26 @@ impl Pool {
             let mut next = Some(job);
             while let Some(job) = next {
                 work::takes_place(job.at);
+                let who = job.who;
                 Pool::work(srv, &stats, job);
                 let at = work::leaves_place();
-                next = if at == 0 { None } else { self.queue.lock().unwrap().next(at) };
+                let mut g = self.queue.lock().unwrap();
+                next = g.next(at);
+                let was_full = g.jobs.ends(who);
+                if let Some(j) = &next {
+                    g.jobs.starts(j.who);
+                    // now that this user has one less, another may be ready
+                    if was_full && g.idle > 0 && g.jobs.ready() > 0 {
+                        self.more.notify_one();
+                    }
+                }
             }
         }
         srv.retire(&stats);
         work::trim();
     }
     fn work(srv: &Arc<Server>, stats: &Stats, job: Task) {
-        let Task { worker, fd, mut sess, mut msg, until, packs, since, ends: _, at: _, _held, moving } = job;
+        let Task { worker, fd, mut sess, mut msg, until, packs, since, ends: _, who: _, at: _, _held, moving } = job;
         let mut out = vec![];
         moving.arrive();
         work::since(Some(since));
@@ -386,10 +533,20 @@ impl Pool {
         worker.ring();
     }
 }
+/// Clears a message with a new password in it, before its memory is used for something else.
+pub(super) fn forget(msg: &mut [u8]) {
+    let name = msg.get(26..).unwrap_or_default();
+    if name.starts_with(b"createUser\0") || name.starts_with(b"updateUser\0") {
+        zeroize::Zeroize::zeroize(msg);
+    }
+}
 impl Back {
     /// What has come of a command.
-    pub(super) fn of(srv: &Arc<Server>, fd: usize, sess: Box<Session>, msg: Vec<u8>, r: Outcome, out: Vec<u8>) -> Back {
+    pub(super) fn of(srv: &Arc<Server>, fd: usize, sess: Box<Session>, mut msg: Vec<u8>, r: Outcome, out: Vec<u8>) -> Back {
         let (mut lsn, mut close, mut sleeps, mut owes) = (0, false, None, None);
+        if !matches!(r, Outcome::Later(..)) {
+            forget(&mut msg);
+        }
         match r {
             Outcome::Done(l) => {
                 crate::base::spare::put(msg);

@@ -121,10 +121,25 @@ What a 4-core machine with 16 GB does when far more is asked of it than it can d
 - **While the disk stands still**, those who write wait for it, and now and then a reader whose command had just begun. With one core some of those who only read wait too, up to a quarter of all connections. New ones are answered.
 - **Change streams that wait** slow each write to what they watch: 0.02 ms for 10 of them, nearly 1 ms for 100, 50 to 100 ms for 1,000.
 - **Updates of many documents go on** when their client has gone, as in MongoDB.
-- **There is no limit on open cursors and sessions.** A million idle sessions cost little, but are only forgotten after 30 minutes.
+- **One user can't take all threads:** when others wait, users take turns, and one gets three quarters of the threads at most.
+- **Set `defaultMaxTimeMS`**, for example `db.adminCommand({setClusterParameter: {defaultMaxTimeMS: {readOperations: 60000}}})`, when users can start queries of their own. There is no limit otherwise, as in MongoDB.
+- **Sessions** take up to 1/32 of the memory (`maxSessions` sets a number). Beyond that, new ones are refused with code 261. They are forgotten after 30 minutes without use.
+- **Open cursors** have no fixed limit. Where MongoDB would keep them all, the ones that have been idle longest are ended when a command would otherwise fail for lack of memory; their clients get code 43.
+- **Transactions:** `maxConcurrentMultiDocumentTransactions` is obeyed. One more is refused with an error that drivers try again.
+- **Wrong passwords:** after 10 from one address within a minute, answers to more of them wait 1 to 30 seconds. Right ones are never slowed down.
 - **A limit on a process's memory** (`ulimit -v`, `RLIMIT_DATA`) is a poor fit: each running command reserves a stack of 16 MB and uses little of it. Use a control group, as containers do.
   Those stacks leave less for indexes, so new documents are refused earlier, with code 146: with 256 MB and one client that writes, once the indexes take about 90 MB.
   Below 256 MB, run few heavy queries at a time, and send no more than about 40 MB in one message.
+
+## Safer than MongoDB, on purpose
+
+Setups that rely on these have to say so. [security.md](security.md) has the whole picture.
+
+- **An address other than this machine's needs `--auth`**, required client certificates, or `--noAuth`, which says that everyone may come in. MongoDB starts and warns.
+- **Options that can't do anything are refused:** an empty value, TLS options without `--tlsMode`, one that is given twice under any of its names, and parameters that stand for a protection
+  that KalkiDB doesn't have (`opensslCipherConfig`, `opensslCipherSuiteConfig`, `tlsWithholdClientCertificate`, `maxNumActiveUserIndexBuilds`, a `clusterAuthMode` other than `keyFile`).
+- **An empty password** is refused with every way to sign in.
+- **A schema's `encrypt`** only takes what a client's encryption can have made. MongoDB takes any value that carries its mark.
 
 ## Features
 

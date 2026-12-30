@@ -64,7 +64,6 @@ Cloudflare gives up on a command after about two minutes, and takes requests of 
 ### With Docker Compose
 
 Put [compose.yaml](../docker/compose.yaml) and [compose.cloudflare.yaml](../docker/compose.cloudflare.yaml) into one directory, with the password file that [docker.md](docker.md#start-it) describes.
-The image `0.1.1` has no `--http` yet, so build one from this repository first: `docker build -t kalkidb:local .`
 
 Copy the tunnel's token, the long text after `--token` in the command that Cloudflare shows, into the file `cloudflare-token`. Then:
 

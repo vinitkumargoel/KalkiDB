@@ -15,6 +15,7 @@ use crate::sharding::router;
 use crate::storage::{oplog, txn};
 use crate::storage::mvcc::View;
 use crate::types::bson::*;
+use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
 use std::time::Duration;
 impl<'a> Cx<'a> {
@@ -170,8 +171,23 @@ impl<'a> Cx<'a> {
         }
         Ok(())
     }
+    /// Refuses what only servers may say to each other, also inside a command to explain. A router has none to hear it from, and would
+    /// pass it on in its own name.
+    fn keeps_to_clients(&mut self) -> Res<()> {
+        let member = matches!(cluster_part::part(), Part::Shard | Part::Config) && (self.own_server() || self.sess.acts);
+        let inner = if self.name == "explain" && self.arg.t == DOC { self.arg.v } else { EMPTY };
+        if !member && let Some(e) = iter(self.body).skip(1).chain(iter(inner)).find(|e| check::of_members(e.key)) {
+            return unknown(self.name, e.key);
+        }
+        if let Some(r) = get(self.body, b"_roles").filter(|r| r.t == ARRAY) {
+            // the router's user, for whom a member asks
+            expr::set_roles(Some(Arc::new(V::own(ARRAY, r.v.to_vec()))));
+        }
+        Ok(())
+    }
     /// Refuses options that would change results if they were passed over.
     pub(super) fn common(&mut self) -> Res<()> {
+        self.keeps_to_clients()?;
         names(self.command, self.body)?;
         if let Some((k, _)) = self.seqs.iter().find(|s| !takes(self.command, s.0.as_bytes())) {
             return unknown(self.name, k.as_bytes());

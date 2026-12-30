@@ -36,6 +36,10 @@ fn password(cx: &Cx, user: &str, mechs: Option<&[Mech]>) -> Res<Option<Creds>> {
             Mech::Sha256 => c.1 = Some(m.secrets(user, pw, false)?),
         }
     }
+    // SCRAM-SHA-256 refuses it by itself, and before this
+    if pw.is_empty() || digested && pw == auth::empty_digest(user) {
+        return bad("Password must not be empty");
+    }
     Ok(Some(c))
 }
 type Creds = (Option<auth::Cred>, Option<auth::Cred>);

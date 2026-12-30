@@ -367,9 +367,9 @@ pub unsafe fn let_go(at: *mut u8, n: usize) {
 #[unsafe(link_section = ".init_array")]
 static BEFORE_MAIN: extern "C" fn() = {
     extern "C" fn set() {
-        // mi_option_arena_eager_commit and mi_option_purge_delay of mimalloc 3: take memory only when it is needed, and give what is
-        // no longer used back after so many milliseconds
-        for (option, value) in [(4, 0), (15, 50)] {
+        use libmimalloc_sys::{mi_option_arena_eager_commit, mi_option_purge_delay};
+        // take memory only when it is needed, and give what is no longer used back after so many milliseconds
+        for (option, value) in [(mi_option_arena_eager_commit, 0), (mi_option_purge_delay, 50)] {
             // SAFETY: a plain setting.
             unsafe { libmimalloc_sys::mi_option_set(option, value) };
         }

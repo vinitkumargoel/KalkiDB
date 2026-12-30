@@ -154,18 +154,18 @@ impl Js<'_> {
         let p = self.proto(c)?;
         self.make(Kind::Boxed(v), p)
     }
-    pub fn strict_eq(&mut self, a: Val, b: Val) -> bool {
-        match (a, b) {
-            (Str(x), Str(y)) => self.same_text(x, y),
+    pub fn strict_eq(&mut self, a: Val, b: Val) -> R<bool> {
+        Ok(match (a, b) {
+            (Str(x), Str(y)) => self.same_text(x, y)?,
             (Big(x), Big(y)) => self.big(x) == self.big(y),
             _ => a == b,
-        }
+        })
     }
     pub fn loose_eq(&mut self, a: Val, b: Val) -> R<bool> {
         Ok(match (a, b) {
             (Undef | Null, Undef | Null) => true,
             (Undef | Null, _) | (_, Undef | Null) => false,
-            (Num(_), Num(_)) | (Str(_), Str(_)) | (Obj(_), Obj(_)) | (Bool(_), Bool(_)) | (Big(_), Big(_)) | (Sym(_), Sym(_)) => self.strict_eq(a, b),
+            (Num(_), Num(_)) | (Str(_), Str(_)) | (Obj(_), Obj(_)) | (Bool(_), Bool(_)) | (Big(_), Big(_)) | (Sym(_), Sym(_)) => self.strict_eq(a, b)?,
             (Obj(_), _) => {
                 let p = self.primitive(a, "default")?;
                 self.loose_eq(p, b)?
@@ -182,7 +182,7 @@ impl Js<'_> {
     pub(super) fn less(&mut self, k: Bin, a: Val, b: Val) -> R<bool> {
         let (a, b) = (self.primitive(a, "number")?, self.primitive(b, "number")?);
         let o = match (a, b) {
-            (Str(x), Str(y)) => Some(self.cmp_text(x, y)),
+            (Str(x), Str(y)) => Some(self.cmp_text(x, y)?),
             (Big(x), Big(y)) => Some(self.big(x).cmp(&self.big(y))),
             (Big(x), y) => (self.big(x) as f64).partial_cmp(&self.to_number(y)?),
             (x, Big(y)) => {
@@ -268,8 +268,8 @@ impl Js<'_> {
             Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge => Bool(self.less(k, a, b)?),
             Bin::Eq => Bool(self.loose_eq(a, b)?),
             Bin::Ne => Bool(!self.loose_eq(a, b)?),
-            Bin::Seq => Bool(self.strict_eq(a, b)),
-            Bin::Sne => Bool(!self.strict_eq(a, b)),
+            Bin::Seq => Bool(self.strict_eq(a, b)?),
+            Bin::Sne => Bool(!self.strict_eq(a, b)?),
             Bin::In => {
                 let Obj(o) = b else {
                     let (x, y) = (self.show(a), self.show(b));

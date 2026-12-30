@@ -29,7 +29,7 @@ impl Data {
             let old = &*log.version(w.old.0, w.old.1);
             let new = (w.new.0 != 0).then(|| log.version(w.new.0, w.new.1));
             let new = new.as_deref();
-            for i in self.idx.iter().filter(|i| i.def.unique) {
+            for i in self.idx.iter().filter(|i| i.def.refuses_equals()) {
                 let now = new.and_then(|d| i.keys(d).ok()).unwrap_or_default();
                 let lost = i.keys(old).unwrap_or_default().v.into_iter().filter(|k| !now.v.contains(k));
                 lost.for_each(|k| x.freed(unique_key(&i.def.name, &k), w.rid, w.until));
@@ -132,9 +132,9 @@ impl Data {
         let extra = std::mem::take(&mut self.0.extra);
         let r: Res<()> = self.trees(rid).try_for_each(|i| {
             let k = i.keys(doc)?;
-            let claimed = |added| if i.def.unique && extra.is_some() { k.v.iter().try_for_each(|k| Self::key_claimed(&extra, me, added, || unique_key(&i.def.name, k))) } else { Ok(()) };
+            let claimed = |added| if i.def.refuses_equals() && extra.is_some() { k.v.iter().try_for_each(|k| Self::key_claimed(&extra, me, added, || unique_key(&i.def.name, k))) } else { Ok(()) };
             claimed(true)?;
-            Self::check_unique(i, &k, rid, &c.ns, doc)?;
+            Self::check_unique(i, &k.v, rid, &c.ns, doc)?;
             claimed(false)?;
             keys.push(k);
             Ok(())
@@ -188,7 +188,7 @@ impl Data {
             let (_, hash, keys) = self.look(log, c, &m.doc, 0, None).ok()?;
             own.push(hash);
             for (n, (i, k)) in self.trees(0).zip(&keys).enumerate() {
-                if i.def.unique {
+                if i.def.refuses_equals() {
                     own.extend(k.v.iter().map(|k| std::hash::BuildHasher::hash_one(&std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default(), (n, k))));
                 }
             }
@@ -384,9 +384,9 @@ impl Data {
                 return Ok(());
             }
             let fresh = || b.v.iter().filter(|k| a.v.binary_search(k).is_err());
-            let claimed = |added| if i.def.unique && extra.is_some() { fresh().try_for_each(|k| Self::key_claimed(&extra, me, added, || unique_key(&i.def.name, k))) } else { Ok(()) };
+            let claimed = |added| if i.def.refuses_equals() && extra.is_some() { fresh().try_for_each(|k| Self::key_claimed(&extra, me, added, || unique_key(&i.def.name, k))) } else { Ok(()) };
             claimed(true)?;
-            Self::check_unique(i, &b, rid, &c.ns, doc)?;
+            Self::check_unique(i, fresh(), rid, &c.ns, doc)?;
             claimed(false)?;
             change.push((n, a, b));
             Ok(())
@@ -422,7 +422,7 @@ impl Data {
             for k in a.v.iter().filter(|k| b.v.binary_search(k).is_err()) {
                 work::keyed(0, 1);
                 i.cut_out(&full(k));
-                if p.keep && i.def.unique {
+                if p.keep && i.def.refuses_equals() {
                     freed.push(unique_key(&i.def.name, k));
                 }
             }
@@ -503,7 +503,7 @@ impl Data {
         for (i, k) in self.trees(rid).zip(keys) {
             work::keyed(0, k.v.len());
             for mut k in k.v {
-                if p.keep && i.def.unique {
+                if p.keep && i.def.refuses_equals() {
                     freed.push(unique_key(&i.def.name, &k));
                 }
                 k.extend_from_slice(&rid.to_be_bytes());

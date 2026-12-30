@@ -8,7 +8,7 @@ use crate::commands::owed::{self, Owed};
 use crate::storage::log;
 use crate::types::bson::rd32;
 use super::conn::{Conn, Line, Sleep, queue_held, would_block};
-use super::pool::{Back, Task, Packs};
+use super::pool::{Back, Task, Packs, forget};
 use super::replies::{sync_alone, written_up_to};
 use super::{ACCEPTS, BACKLOG, FEW, GLANCE, LISTENER, LONG, Loop, Reading, TURN, WAKE, Worker, accept, client};
 use std::io::{self, ErrorKind, Read};
@@ -88,7 +88,7 @@ impl Loop {
                 LISTENER.. => {
                     // the listener stays ready while still more are waiting
                     let l = &listeners[(token - LISTENER) as usize];
-                    _ = (0..ACCEPTS).all(|_| accept(l, &self.all, &self.srv));
+                    _ = (0..ACCEPTS).all(|_| accept(l, &self.all, &self.srv, &self.strangers));
                 }
                 fd if self.srv.tls.is_some() && self.conns.get(fd as usize).is_some_and(|c| c.as_ref().is_some_and(|c| c.greets())) => {
                     // after an outage hundreds come back at once: those who are in come first, and the rest is ready again next time
@@ -272,12 +272,16 @@ impl Loop {
                             c.input.extend_from_slice(&buf[used..n]);
                             if c.counted() { next } else { Next::Close }
                         }
+                        Some(c) if c.stranger.is_some() => if c.counted() { next } else { Next::Close },
                         _ => next,
                     }
                 }
-                Err(e) if would_block(&e) => Next::Go,
+                Err(ref e) if would_block(e) => Next::Go,
                 Err(_) => Next::Close,
             };
+            if let Ok(n) = r {
+                forget(&mut buf[..n]);
+            }
             self.rbuf = buf;
             return next;
         }
@@ -346,7 +350,7 @@ impl Loop {
                         next = Next::Move(sess);
                         break;
                     }
-                    let job = Task::new(&self.me, fd, sess, m.to_vec(), None);
+                    let job = Task::new(&self.srv, &self.me, fd, sess, m.to_vec(), None);
                     match missed {
                         Some(at) => self.reads.push(Reading { job, at, since: Instant::now(), times: 1 }),
                         None => self.pool.give(&self.srv, job),
@@ -355,7 +359,7 @@ impl Loop {
                 }
                 Outcome::Packs(lsn, kind) => {
                     wrote = work::has_written();
-                    self.pool.give(&self.srv, Task::packs(&self.me, fd, sess, self.out.split_off(mark), Packs { kind, lsn, wrote, tail: owed::tail() }));
+                    self.pool.give(&self.srv, Task::packs(&self.srv, &self.me, fd, sess, self.out.split_off(mark), Packs { kind, lsn, wrote, tail: owed::tail() }));
                     break;
                 }
                 Outcome::Later(until, news) => {
@@ -368,6 +372,9 @@ impl Loop {
                     return (used, Next::Close);
                 }
             }
+        }
+        if used > 0 {
+            c.meet(&self.srv);
         }
         if self.out.len() > start {
             wrote |= work::has_written();
@@ -441,7 +448,7 @@ impl Loop {
     /// Handles input that was already read.
     pub(super) fn again(&mut self, fd: usize) -> Next {
         let c = self.conns[fd].as_mut().unwrap();
-        let input = std::mem::take(&mut c.input);
+        let mut input = std::mem::take(&mut c.input);
         if input.len() >= 16
             && rd32(&input) as usize == input.len()
             && c.sess.is_some()
@@ -451,7 +458,7 @@ impl Loop {
             // goes as it is: with little memory there is no room for a copy of it
             let sess = c.sess.take().unwrap();
             work::allow(self.me.conns.load(Relaxed) <= 1);
-            self.pool.give(&self.srv, Task::new(&self.me, fd, sess, input, None));
+            self.pool.give(&self.srv, Task::new(&self.srv, &self.me, fd, sess, input, None));
             self.conns[fd].as_mut().unwrap().counted();
             return Next::Go;
         }
@@ -462,9 +469,10 @@ impl Loop {
             c.input = input;
             c.input.drain(..used);
         } else if let Next::Move(sess) = next {
-            self.pool.give(&self.srv, Task::new(&self.me, fd, sess, input, None));
+            self.pool.give(&self.srv, Task::new(&self.srv, &self.me, fd, sess, input, None));
             return if self.conns[fd].as_mut().unwrap().counted() { Next::Go } else { Next::Close };
         } else {
+            forget(&mut input);
             crate::base::spare::put(input);
         }
         if c.counted() { next } else { Next::Close }
@@ -515,6 +523,7 @@ impl Loop {
     pub(super) fn land(&mut self, b: Back) {
         let c = self.conns[b.fd].as_mut().unwrap();
         c.has(b.sess);
+        c.meet(&self.srv);
         c.bulky = b.bulky;
         let was = c.sleeps.take();
         self.away -= was.is_some() as usize;

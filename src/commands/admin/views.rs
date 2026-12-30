@@ -25,7 +25,8 @@ fn readers(cx: &Cx) -> Res<Vec<(String, collation::Rule, Vec<String>)>> {
     }
     Ok(out)
 }
-/// Refuses a view that would lead back to itself or sort strings another way than what it is on.
+/// Refuses a view that would lead back to itself or sort strings another way than what it is on. Whoever asks holds `Db::views` until the
+/// view is there, as two that are made at once could lead to each other.
 pub(super) fn check_view(cx: &Cx, ns: &str, v: &View, rule: collation::Rule) -> Res<()> {
     /// Follows everything a view reads, depth first.
     fn follow(cx: &Cx, ns: &str, v: &View, rule: collation::Rule, path: &mut Vec<String>, seen: &mut Vec<String>, most: usize) -> Res<()> {

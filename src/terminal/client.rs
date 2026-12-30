@@ -1,6 +1,7 @@
 //! What a program needs to talk to a server: the options and addresses that say where it is and who asks, and a connection that
 //! signs in, finds the primary of a replica set, and comes back after it was lost. `kalkidb shell` is made on it.
 use crate::base::err::*;
+use crate::base::flags::is_on;
 use crate::commands::auth::{self, Mech};
 use crate::network::peer::{Peer, host_port};
 use crate::network::tls;
@@ -40,6 +41,8 @@ pub struct Options {
     pub source: Option<String>,
     pub mech: Option<String>,
     pub tls: bool,
+    /// What was said about that, if anything was.
+    encrypts: Option<bool>,
     pub cert: tls::Asks,
     /// How long to wait for a connection, and for a set to have a primary
     pub patience: Duration,
@@ -67,6 +70,7 @@ impl Default for Options {
             source: None,
             mech: None,
             tls: false,
+            encrypts: None,
             cert: Default::default(),
             patience: Duration::from_secs(10),
             wait: Duration::from_secs(30),
@@ -111,7 +115,7 @@ impl Options {
         let mut o = Options::default();
         let (mut left, mut seen) = (vec![], None);
         let mut it = std::mem::take(args).into_iter().peekable();
-        let (mut host, mut own) = (None, Options::default());
+        let (mut host, mut own, mut encrypts) = (None, Options::default(), None);
         while let Some(a) = it.next() {
             if a.starts_with("mongodb://") || a.starts_with("mongodb+srv://") {
                 if seen.replace(a).is_some() {
@@ -138,12 +142,12 @@ impl Options {
                 }
                 "--authenticationDatabase" => own.source = Some(val()?),
                 "--authenticationMechanism" => own.mech = Some(val()?),
-                "--tls" | "--ssl" => own.tls = true,
+                "--tls" | "--ssl" => encrypts = Some(is_on(k, v.as_deref())?),
                 "--tlsCAFile" => own.cert.ca = val()?,
                 "--tlsCertificateKeyFile" => own.cert.cert = val()?,
                 "--tlsCertificateKeyFilePassword" => own.cert.password = val()?,
-                "--tlsAllowInvalidCertificates" => own.cert.invalid = true,
-                "--tlsAllowInvalidHostnames" => own.cert.hosts = true,
+                "--tlsAllowInvalidCertificates" => own.cert.invalid = is_on(k, v.as_deref())?,
+                "--tlsAllowInvalidHostnames" => own.cert.hosts = is_on(k, v.as_deref())?,
                 _ => left.push(a),
             }
         }
@@ -164,7 +168,7 @@ impl Options {
         macro_rules! over { ($($f:ident),*) => { $(if own.$f.is_some() { o.$f = own.$f; })* } }
         over!(user, password, source, mech);
         o.ask = own.ask;
-        o.tls |= own.tls || !own.cert.ca.is_empty() || !own.cert.cert.is_empty();
+        o.encrypts = encrypts.or(o.encrypts);
         for (to, from) in [(&mut o.cert.ca, own.cert.ca), (&mut o.cert.cert, own.cert.cert), (&mut o.cert.password, own.cert.password)] {
             if !from.is_empty() {
                 *to = from;
@@ -174,6 +178,15 @@ impl Options {
         o.cert.hosts |= own.cert.hosts;
         *args = left;
         Ok(o)
+    }
+    /// Whoever says how a server is to prove who it is wants an encrypted connection, wherever that is said.
+    fn settle(&mut self) -> Result<(), String> {
+        let asked = self.cert != Default::default();
+        if asked && self.encrypts == Some(false) {
+            return Err("tls=false goes with no other setting for encrypted connections".into());
+        }
+        self.tls = self.encrypts.unwrap_or(asked);
+        Ok(())
     }
     /// Reads an address: mongodb://.., or as mongosh also takes it: shop, localhost:27018, localhost/shop.
     pub fn address(&mut self, a: &str) -> Result<(), String> {
@@ -241,7 +254,7 @@ impl Options {
                 "authmechanism" => self.mech = Some(v),
                 "replicaset" => self.set = Some(v),
                 "directconnection" => self.direct = Some(flag(k, &v)?),
-                "tls" | "ssl" => self.tls = flag(k, &v)?,
+                "tls" | "ssl" => self.encrypts = Some(flag(k, &v)?),
                 "tlscafile" => self.cert.ca = v,
                 "tlscertificatekeyfile" => self.cert.cert = v,
                 "tlscertificatekeyfilepassword" => self.cert.password = v,
@@ -301,11 +314,12 @@ impl Options {
             let was = std::mem::replace(self, o);
             macro_rules! over { ($($f:ident),*) => { $(if was.$f.is_some() { self.$f = was.$f; })* } }
             over!(db, user, password, source, mech, port);
-            (self.ask, self.tls) = (was.ask, self.tls || was.tls);
-            if was.tls {
+            (self.ask, self.encrypts) = (was.ask, was.encrypts.or(self.encrypts));
+            if was.cert != Default::default() {
                 self.cert = was.cert;
             }
         }
+        self.settle()?;
         for h in &mut self.hosts {
             // an IPv6 address on its own
             if h.matches(':').count() > 1 && !h.starts_with('[') {

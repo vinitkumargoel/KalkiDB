@@ -107,6 +107,7 @@ impl Writer {
         if self.open.contains(&o) {
             return js.type_error("cyclic object value");
         }
+        js.deeper()?;
         if self.open.len() > 1000 {
             return js.throw(Class::InternalError, "too much recursion");
         }
@@ -282,6 +283,7 @@ impl Reader {
     }
     fn read(&mut self, js: &mut Js, depth: u32) -> R<Val> {
         js.work(2)?;
+        js.deeper()?;
         if depth > 1000 {
             return js.throw(Class::InternalError, "too much recursion");
         }
@@ -406,6 +408,7 @@ impl Reader {
 }
 /// Lets a function change every value that was read, from the inside out.
 fn revive(js: &mut Js, holder: Val, k: Key, f: Val, depth: u32) -> R<Val> {
+    js.deeper()?;
     if depth > 1000 {
         return js.throw(Class::InternalError, "too much recursion");
     }
@@ -430,7 +433,7 @@ fn revive(js: &mut Js, holder: Val, k: Key, f: Val, depth: u32) -> R<Val> {
 pub static JSON: &[Spec] = &[
     f("parse", 2, |js, _, a| {
         let s = js.to_string(a.at(js, 0))?;
-        let mut r = Reader { s: js.flat(s).clone(), i: 0 };
+        let mut r = Reader { s: js.copy_of(s)?, i: 0 };
         let v = r.read(js, 0)?;
         r.peek();
         if r.i < r.s.len() {

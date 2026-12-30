@@ -39,6 +39,8 @@ pub fn check_own(cx: &Cx, e: &El) -> Res<()> {
     document(name, e)?;
     let field = |k: &str| format!("{name}.lsid.{k}");
     let (mut id, mut inner) = (false, false);
+    // a router names the user that a session belongs to; whoever else names one may only mean themselves
+    let may_name = cx.own_server() || get(e.v, b"uid").is_none_or(|u| u.is_nullish() || u.v.get(5..) == Some(&txn::user_of(&cx.sess.users)[..]));
     for x in iter(e.v).filter(|x| !x.is_nullish()) {
         let key = String::from_utf8_lossy(x.key);
         match x.key {
@@ -47,7 +49,12 @@ pub fn check_own(cx: &Cx, e: &El) -> Res<()> {
                 uuid_checked(&x, &field(&key))?;
                 *(if x.key == b"id" { &mut id } else { &mut inner }) = true;
             }
-            b"uid" => check_uid(&x, &field(&key))?,
+            b"uid" => {
+                check_uid(&x, &field(&key))?;
+                if !may_name {
+                    return err(UNAUTHORIZED, "not authorized to use the session of another user");
+                }
+            }
             b"txnNumber" if x.t != I64 => return wrong(&field("txnNumber"), &x, "long"),
             b"txnNumber" => inner = true,
             _ => return stray(&format!("{name}.lsid"), &x),

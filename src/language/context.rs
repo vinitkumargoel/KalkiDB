@@ -250,7 +250,7 @@ pub fn ask(what: u8) {
 pub fn set_roles(v: Option<Arc<V<'static>>>) {
     AROUND.with(|r| r.roles.replace(v));
 }
-pub(super) fn roles() -> V<'static> {
+pub fn roles() -> V<'static> {
     AROUND.with(|r| r.roles.borrow().as_ref().map_or(EMPTY_ARRAY, |r| V::clone(r)))
 }
 /// Says which variables have values in the expressions read from now on.

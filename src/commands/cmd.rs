@@ -28,7 +28,7 @@ pub use connection::Session;
 pub use statements::{LIST, LONG_LIST};
 pub use wire::MAX_STRANGER;
 pub use context::{Cx, MAX_WRITES, shown};
-pub use cursors::{Kind, open_cursor};
+pub use cursors::{Kind, end_idle, open_cursor};
 pub use dispatch::Outcome;
 pub use insert::{insert_all, no_series_in_txn};
 pub use crate::storage::admit::{fit, ready};

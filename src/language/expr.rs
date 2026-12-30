@@ -18,7 +18,7 @@ use std::rc::Rc;
 
 // what is set around reading and evaluating, for those who do either
 pub use crate::language::context::{
-    Named, apart, cluster_time, early, failed, folding, from_store, giving, ignored, now, scoped, set_cluster_time, set_in_txn, in_txn, updates, updating, set_given, set_known, set_now, set_roles, stamp, to_store, trying, within,
+    Named, apart, cluster_time, early, failed, folding, from_store, giving, ignored, now, roles, scoped, set_cluster_time, set_in_txn, in_txn, updates, updating, set_given, set_known, set_now, set_roles, stamp, to_store, trying, within,
 };
 
 #[derive(Debug, Clone)]

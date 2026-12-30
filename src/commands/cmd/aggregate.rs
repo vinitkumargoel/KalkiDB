@@ -49,33 +49,49 @@ pub fn may_run(cx: &mut Cx, stages: &[Stage], at: &At) -> Res<()> {
     }
     match stages.first() {
         Some(Stage::Source(n, _)) if n == "$querySettings" => cx.need(On::Cluster, "querySettings")?,
+        // with the names changed beyond recognition it tells less
         Some(Stage::Source(n, e)) if n == "$queryStats" => {
-            // names in the clear take both rights
+            let hidden = get(e, b"").is_some_and(|e| get(e.v, b"transformIdentifiers").is_some());
             cx.need(On::Cluster, "queryStatsReadTransformed")?;
-            if !get(e, b"").is_some_and(|e| get(e.v, b"transformIdentifiers").is_some_and(|t| t.t == DOC)) {
+            if !hidden {
                 cx.need(On::Cluster, "queryStatsRead")?;
             }
         }
-        Some(Stage::Source(n, _)) if n == "$listCatalog" => cx.need(On::Cluster, "listDatabases")?,
+        // it shows the validators, views and filters of every database
+        Some(Stage::Source(n, _)) if n == "$listCatalog" => {
+            cx.need(On::Cluster, "listDatabases")?;
+            cx.need(On::All, "listCollections")?;
+            cx.need(On::All, "listIndexes")?;
+        }
         Some(Stage::Source(n, e)) if n == "$changeStream" => {
             let all = get(e, b"").is_some_and(|e| opt_bool(e.v, "allChangesForCluster", false));
             for a in ["changeStream", "find"] {
                 match at.coll {
-                    Some(c) => cx.needs.push((at.db.into(), c.into(), a)),
+                    Some(c) => cx.need(On::Ns(at.db, c), a)?,
                     None => cx.need(On::Db(if all { "" } else { at.db }), a)?,
                 }
             }
         }
-        Some(Stage::Source(n, _)) if let Some(a) = [("$collStats", "collStats"), ("$indexStats", "indexStats"), ("$planCacheStats", "planCacheRead")].iter().find(|x| x.0 == n) => cx.needs.push((at.db.into(), at.coll.unwrap_or("").into(), a.1)),
+        Some(Stage::Source(n, _)) if let Some(a) = [("$collStats", "collStats"), ("$indexStats", "indexStats"), ("$planCacheStats", "planCacheRead")].iter().find(|x| x.0 == n) => cx.need(On::Ns(at.db, at.coll.unwrap_or("")), a.1)?,
         _ => {}
     }
-    parse::rights(stages, at, &mut cx.needs);
+    let mut needs = vec![];
+    parse::rights(stages, at, &mut needs);
     if opt_bool(cx.body, "bypassDocumentValidation", false) {
         // the validator passed over is that of the collection which is written to
-        let to = cx.needs.iter().find(|n| matches!(n.2, "insert" | "update" | "remove")).map(|n| (n.0.clone(), n.1.clone(), "bypassDocumentValidation"));
-        cx.needs.extend(to);
+        let to = needs.iter().find(|n| matches!(n.2, "insert" | "update" | "remove")).map(|n| (n.0.clone(), n.1.clone(), "bypassDocumentValidation"));
+        needs.extend(to);
     }
-    cx.needs.clone().iter().try_for_each(|(db, c, act)| cx.need(On::Ns(db, c), act))
+    needs.iter().try_for_each(|(db, c, act)| cx.need(On::Ns(db, c), act))
+}
+/// The rights of an aggregate command, before an answer about the id of its collection tells what that one is called.
+pub(super) fn may_see(cx: &mut Cx) -> Res<()> {
+    let at = At { db: cx.db, coll: cx.arg.as_str() };
+    if !cx.srv.auth || cx.may(&On::Ns(at.db, at.coll.unwrap_or("")), "find") {
+        return Ok(());
+    }
+    // what cannot be read is refused later, and for a better reason
+    parse::parse(&get(cx.body, b"pipeline").unwrap_or(El::MISSING), &at).map_or(Ok(()), |s| may_run(cx, &s, &at))
 }
 /// Refuses a view that is on too many others, or reads such a one, before anything runs. The one that the
 /// pipeline itself is on, `from`, needs no name in the message.

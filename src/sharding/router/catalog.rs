@@ -197,10 +197,7 @@ impl<'a> R<'a, '_> {
     }
     /// Sends the command to one shard that has the collection.
     pub(super) fn at_seat(&mut self, o: &mut Vec<u8>) -> Res<()> {
-        let ns = match self.cx.arg.as_str() {
-            Some(n) if self.cx.name == "dataSize" => n.to_string(),
-            _ => self.cx.ns()?,
-        };
+        let ns = self.cx.ns()?;
         let name = self.cx.name;
         if name == "listIndexes" {
             return self.list_indexes(&ns, o);
@@ -221,6 +218,31 @@ impl<'a> R<'a, '_> {
             return err(INTERNAL_ERROR, "the list is too long for one batch");
         }
         pass_on(&d, o);
+        Ok(())
+    }
+    /// All shards that have some of the collection count theirs.
+    pub(super) fn data_size(&mut self, o: &mut Vec<u8>) -> Res<()> {
+        let ns = self.cx.arg.as_str().unwrap_or("").to_string();
+        if !crate::storage::store::valid_ns(&ns) {
+            return err(INVALID_NAMESPACE, format!("Namespace {ns}is not a valid collection name"));
+        }
+        let all = repeat(self.m, &[&ns], true, || {
+            let r = self.route(&ns)?;
+            if r.home.is_none() {
+                return Ok(vec![]);
+            }
+            let to = r.table.as_ref().map_or_else(|| vec![r.seat()], |t| t.owners());
+            let body = self.body(&r, &[], |_| ());
+            self.all_good(&to.iter().map(|s| (&s[..], body.clone())).collect::<Vec<_>>(), true)
+        })?;
+        for k in ["size", "numObjects", "millis"] {
+            o.i64(k, all.iter().map(|d| opt_int(d, k, 0)).sum());
+        }
+        for k in ["estimate", "maxReached"] {
+            if let Some(e) = all.iter().filter_map(|d| get(d, k.as_bytes())).max_by_key(|e| e.truthy()) {
+                o.el(&e);
+            }
+        }
         Ok(())
     }
     /// The list may come in several batches, so it is a cursor here over one there.
@@ -409,11 +431,12 @@ impl<'a> R<'a, '_> {
     }
     pub(super) fn list_collections(&mut self, o: &mut Vec<u8>) -> Res<()> {
         let db = self.cx.db.to_string();
+        // before any answer that tells whether there is such a database
+        let own = self.cx.srv.auth && crate::commands::admin::sees_own(self.cx)?;
         let r = self.route(&db)?;
         if r.home.is_none() {
             return cmd::open_cursor(self.cx, Kind::List(vec![], 0), format!("{db}.$cmd.listCollections"), 0, true, false, o);
         }
-        let own = self.cx.srv.auth && crate::commands::admin::sees_own(self.cx)?;
         let mut g = repeat(self.m, &[&db], true, || {
             let r = self.route(&db)?;
             open(self.m, &[(r.seat(), self.body(&r, &[], |_| ()))], vec![], 0, 0, false)

@@ -47,7 +47,6 @@ pub fn new_regex(js: &mut Js, src: &str, flags: &str) -> R<Val> {
         },
     };
     let p = js.proto(Class::RegExp)?;
-    js.grow(src.len() + 200)?;
     let mut f: Vec<char> = flags.chars().collect();
     f.sort();
     Ok(Obj(js.make(Kind::Regex(Box::new(Re { re, src: src.into(), flags: f.into_iter().collect::<String>().into(), last: 0.0 })), p)?))

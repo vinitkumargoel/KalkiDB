@@ -366,7 +366,7 @@ fn again(srv: &Server, snap: Snap, ops: &[u8]) -> Res<Open> {
     c.changed().iter().for_each(|x| x.promise());
     let shard = &srv.cluster().shard;
     let keeps = names.iter().flat_map(|n| [shard.hold(n), shard.hold(n.split('.').next().unwrap())]).map(|p| Box::new(p) as _).collect();
-    Ok(Open { view: View { snap, txn: Some(Arc::new(c)), told: false }, started: Instant::now(), level: String::new(), api: String::new(), keeps })
+    Ok(Open { view: View { snap, txn: Some(Arc::new(c)), told: false }, started: Instant::now(), level: String::new(), api: String::new(), _counts: None, keeps })
 }
 
 // ---- the shard in charge ----

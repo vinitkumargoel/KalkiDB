@@ -105,7 +105,8 @@ impl Peer {
                         Err(sock) => Line::Plain(sock),
                     };
                     let mut p = Peer { line, more: false };
-                    crate::commands::auth::join(&mut |b| p.call(b, most))?;
+                    let own = if let Line::Tls(t) = &mut p.line { Some(crate::network::tls::bound_out(t).or_else(lost)?) } else { None };
+                    crate::commands::auth::join(own, &mut |b| p.call(b, most))?;
                     return Ok(p);
                 }
                 // one address may refuse because the server listens on another, so any other error says more

@@ -513,7 +513,7 @@ impl Changes {
         }
         for i in d.idx.iter().filter(|i| i.done()) {
             let new = i.keys(doc)?;
-            if !i.def.unique {
+            if !i.def.refuses_equals() {
                 continue;
             }
             let was = old.map(|o| i.keys(o)).transpose()?.unwrap_or_default();
@@ -598,7 +598,7 @@ impl Changes {
         let id = get(old, b"_id").unwrap();
         self.hold(id.v.len())?;
         let mut lose = vec![d.by_rule(|| id_key_of(&id))];
-        for i in d.idx.iter().filter(|i| i.def.unique) {
+        for i in d.idx.iter().filter(|i| i.def.refuses_equals()) {
             lose.extend(i.keys(old)?.v.iter().map(|k| unique_key(&i.def.name, k)));
         }
         crate::storage::oplog::describe(c, Some(old), None, c.images(), &[]);

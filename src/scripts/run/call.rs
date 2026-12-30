@@ -1,4 +1,5 @@
 //! Calls of functions: those of scripts, which get a frame, and those of the library.
+use crate::base::threads::deep;
 use crate::scripts::compile::code::{Code, Lit, Module};
 use crate::scripts::library::{Class, What, array};
 use crate::scripts::run::{Frame, MAX_FRAMES, MAX_NEST, MAX_STACK, code};
@@ -49,7 +50,7 @@ impl<'a> Js<'a> {
     /// Calls the function below n arguments on the stack, to its end.
     fn call_top(&mut self, n: usize, target: Val) -> R<Val> {
         let at = self.vm.stack.len() - n - 2;
-        if self.vm.nest >= MAX_NEST {
+        if self.vm.nest >= MAX_NEST || deep() {
             self.vm.stack.truncate(at);
             return self.too_deep();
         }

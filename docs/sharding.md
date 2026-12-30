@@ -50,6 +50,9 @@ one branch per command for all of this and no memory.
 - A **`bulkWrite`** for which only errors are listed (`errorsOnly`, as drivers ask unless told otherwise, or `w: 0`) sends neighbouring updates or deletes of one
   collection together. Those for many documents, by a pipeline or with a collation go one at a time, and so do all others.
 - **Rights** are checked at the router, with the users and roles that the config servers keep. Shards trust the router, which signs in with the key file.
+- **Past the router:** at a shard itself, a user needs the right `issueDirectShardOperations` (the role `directShardOperations`) for everything that reads or changes data, or gets code 13.
+  Such commands don't know which chunks are where, so they miss documents and see ones that are being moved.
+- **A shard's own first user** has to be made before `addShard`. Once it belongs to a cluster, the exception for the same machine is over, because others may be users of the cluster.
 
 ## Moving a chunk
 

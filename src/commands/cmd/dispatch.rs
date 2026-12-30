@@ -7,6 +7,7 @@ use crate::base::events::{self, Event};
 use crate::base::lock::Mutex;
 use crate::commands::{check, state};
 use crate::commands::cmd::count;
+use crate::commands::cmd::aggregate::may_see;
 use crate::commands::cmd::args::not_stable;
 use crate::commands::cmd::connection::Session;
 use crate::commands::cmd::context::{Cx, by_uuid, shown};
@@ -88,7 +89,7 @@ pub(super) fn run(srv: &Server, sess: &mut Session, stats: &Stats, sent: &Sent, 
         Err(e) if e.code == OFFLOAD => return Ran::Moves,
         Err(e) if e.code == LATER => {
             waits::over();
-            return Ran::Waits(cx.wait.until.unwrap(), if matches!(cx.name, "hello" | "isMaster") { News::Set } else { cx.wait.news.take().map_or(News::Any, News::Of) });
+            return Ran::Waits(cx.wait.until.unwrap(), if matches!(cx.name, "hello" | "isMaster" | "saslContinue") { News::Set } else { cx.wait.news.take().map_or(News::Any, News::Of) });
         }
         Err(e) => End::Failed(reply::failed(&turn, &mut cx, e, o)),
         Ok(()) => reply::succeeded(&turn, &mut cx, o),
@@ -119,29 +120,23 @@ fn may_name_by_id(srv: &Server, sess: &mut Session, stats: &Stats, sent: &Sent) 
 /// The command without what is as good as not there, and with a name for the collection that it gives by its id. None: it is fine as
 /// it is. An option without a value is one that was not given, whatever kind of nothing a driver sends.
 fn cleaned(srv: &Server, sess: &Session, body: &[u8]) -> Res<Option<Vec<u8>>> {
-    if srv.auth && router::on() && get(body, b"lsid").is_some_and(|s| s.t == DOC) {
-        let body = owned(sess, body);
-        return Ok(Some(tidy(srv, &body)?.unwrap_or(body)));
+    let clean = as_given(srv, body)?;
+    Ok(owned(srv, sess, clean.as_deref().unwrap_or(body)).or(clean))
+}
+/// At a router: the command with its user's name on the session. All that it leads to at the shards carries the session on as it is here,
+/// and there each user of the router would otherwise be the same.
+fn owned(srv: &Server, sess: &Session, body: &[u8]) -> Option<Vec<u8>> {
+    if !srv.auth || !router::on() {
+        return None;
     }
-    tidy(srv, body)
+    let s = get(body, b"lsid").filter(|s| s.t == DOC && get(s.v, b"uid").is_none_or(|u| u.is_nullish()))?;
+    let s = doc(|o| {
+        iter(s.v).filter(|e| e.key != b"uid").for_each(|e| o.el(&e));
+        o.bin("uid", 0, &txn::user_of(&sess.users));
+    });
+    Some(doc(|o| iter(body).for_each(|e| if e.key == b"lsid" { o.doc("lsid", &s) } else { o.el(&e) })))
 }
-/// The command with the user in its session's id: whatever a router sends on goes out in its own name, and the shards have to tell
-/// the sessions of one user from another's.
-fn owned(sess: &Session, body: &[u8]) -> Vec<u8> {
-    doc(|o| {
-        for e in iter(body) {
-            if e.key != b"lsid" || e.t != DOC {
-                o.el(&e);
-                continue;
-            }
-            let d = o.begin_el(DOC, b"lsid");
-            iter(e.v).filter(|x| x.key != b"uid").for_each(|x| o.el(&x));
-            o.bin("uid", 0, &txn::user_of(&sess.users));
-            o.end(d);
-        }
-    })
-}
-fn tidy(srv: &Server, body: &[u8]) -> Res<Option<Vec<u8>>> {
+fn as_given(srv: &Server, body: &[u8]) -> Res<Option<Vec<u8>>> {
     if iter(body).next().is_some_and(|e| by_uuid(&e)) {
         let b = no_undefined(body);
         return match iter(body).next().filter(|e| BY_ID.contains(&e.key)) {
@@ -313,6 +308,9 @@ impl<'a> Turn<'a> {
         }
         state::start(cx)?;
         if cx.command.has(UUID_FIRST) && cx.arg.t == STR {
+            if cx.name == "aggregate" && get(cx.body, b"collectionUUID").is_some() {
+                may_see(cx)?;
+            }
             cx.ns().and_then(|ns| cx.meant("collectionUUID", &ns))?;
         }
         if self.test {

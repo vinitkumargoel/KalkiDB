@@ -2,7 +2,9 @@
 //! the shard know of the collection's place.
 use crate::base::err::*;
 use crate::commands::cmd::{Cx, Server};
+use crate::commands::rights::On;
 use crate::commands::state;
+use crate::commands::table::Need;
 use crate::language::query::{self, M};
 use crate::pipeline::elsewhere::others;
 use crate::sharding::route::{Key, Route};
@@ -192,10 +194,27 @@ pub fn explained(cx: &Cx, mut e: Err) -> Err {
     e
 }
 
+/// Refuses what a user asks of a shard directly. The data here is only a part of the cluster's: what is written past the routers may belong
+/// elsewhere and go when the shard is tidied up, and what is read may be out of date. Whoever keeps the cluster going may do it with the
+/// right that MongoDB has for that.
+fn past_the_router(cx: &Cx) -> Res<()> {
+    const HARMLESS: [&str; 20] = ["getMore", "killCursors", "commitTransaction", "abortTransaction", "refreshSessions", "startSession", "endSessions", "killSessions", "logout", "whatsmyuri", "currentOp", "killOp", "buildInfo", "features", "listDatabases", "usersInfo", "rolesInfo", "validateDBMetadata", "profile", "manageApiKeys"];
+    if !cx.srv.auth || cx.own_server() || cx.sess.acts || matches!(cx.db, "admin" | "config" | "local") || HARMLESS.contains(&cx.name) || cx.command.need() == Need::None {
+        return Ok(());
+    }
+    if cx.srv.cluster().config().is_err() || cx.may(&On::Cluster, "issueDirectShardOperations") {
+        return Ok(());
+    }
+    err(UNAUTHORIZED, format!("Command {} is not allowed on a shard without the right to issueDirectShardOperations: send it to a router (mongos)", cx.name))
+}
+
 /// Checks that a command's router knows where things are, before the command runs.
 pub fn enter(cx: &mut Cx) -> Res<()> {
+    past_the_router(cx)?;
     let b = cx.body;
     let ns = match cx.arg.as_str() {
+        // this one gives the whole name
+        Some(c) if cx.name == "dataSize" => c.to_string(),
         Some(c) => format!("{}.{c}", cx.db),
         // what is explained names it
         None => match cx.arg.items().next().and_then(|e| e.as_str()).filter(|_| cx.name == "explain") {
@@ -219,6 +238,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
     // an earlier command on this thread may have gone elsewhere before it made its collection
     crate::storage::store::NEXT_UUID.set(get(b, b"_uuid").filter(|e| e.t == BIN && e.v.len() == 21).and_then(|u| u.v[5..].try_into().ok()));
     OPEN.set(opt_bool(b, "_open", false));
+    let db = if cx.name == "dataSize" { ns.split('.').next().unwrap_or("").to_string() } else { cx.db.to_string() };
     let (sv, dv) = (get(b, b"shardVersion").filter(|e| e.t == DOC), get(b, b"databaseVersion").filter(|e| e.t == DOC));
     if sv.is_none() && dv.is_none() {
         return Ok(());
@@ -242,12 +262,12 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
         srv.db.sessions.keeps(k, *n, |x| x.downcast_ref::<Pass>().is_some_and(|p| p.of(&slot)))
     });
     let mut passes = vec![];
-    for n in [cx.db, &ns].into_iter().skip(dv.is_none() as usize) {
+    for n in [&db[..], &ns].into_iter().skip(dv.is_none() as usize) {
         if !there(n) {
             passes.extend(m.shard.pass(srv, n, writes)?);
         }
     }
-    let least = if primary { 0 } else { state::one(&srv.db, SEEN, if dv.is_some() { cx.db } else { &ns })?.map_or(0, |d| opt_int(&d, "v", 0)) };
+    let least = if primary { 0 } else { state::one(&srv.db, SEEN, if dv.is_some() { &db } else { &ns })?.map_or(0, |d| opt_int(&d, "v", 0)) };
     // looked at first: when a mark goes, what was known of the chunks goes before that
     let slot = m.shard.slot(&ns);
     let came = slot.came.load(Acquire);

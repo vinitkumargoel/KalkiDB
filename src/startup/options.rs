@@ -7,7 +7,9 @@ use crate::commands::{admin, auth, params};
 use crate::doors::http;
 use crate::network::{tls, unread};
 use crate::sharding::mesh;
-use crate::types::bson::{DOC, Write};
+use crate::types::bson::{DOC, Write, random_bytes};
+use crate::base::flags::{is_on, look_at};
+use crate::base::hash::hex;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -32,7 +34,10 @@ The server:
                      times as fast (docs/columns.md). 0 for none (default: an eighth of the memory)
   --compress         have full data files compressed in the background (docs/compression.md)
   --no-compress      don't, not even those of time series, so that older versions can open them
+  --noscripting      run no JavaScript of clients: $where, $function, $accumulator and mapReduce are refused
   --auth             require users to sign in
+  --noAuth           let everyone in without a sign-in, also from other machines. Without this or --auth, --bind_ip only takes
+                     addresses of this machine
   --dashboard <address:port>  where the web dashboard is (default: 127.0.0.1, 1000 above --port: http://localhost:28017), or off;
                      opening it to other machines needs --auth
   --mcp <address:port>        let AI agents in, over the Model Context Protocol at /mcp (default: off); needs --auth.
@@ -80,11 +85,12 @@ Sharded clusters (each shard and the config servers are replica sets; clients ta
 Encrypted connections:
   --tlsMode <mode>   disabled, allowTLS, preferTLS (both: plain and encrypted ones) or requireTLS (default: disabled)
   --tlsCertificateKeyFile <file>            the server's certificate and private key (PEM)
-  --tlsCertificateKeyFilePassword <text>    what the private key is locked with
+  --tlsCertificateKeyFilePasswordFile <file>  what the private key is locked with. With --tlsCertificateKeyFilePassword <text>
+                                            instead, others on this machine can see it
   --tlsCAFile <file>                        who may sign the clients' certificates (PEM);
                                             --setParameter tlsUseSystemCA=true for those the system trusts
   --tlsCRLFile <file>                       certificates that no longer count (PEM)
-  --tlsClusterFile, --tlsClusterPassword, --tlsClusterCAFile
+  --tlsClusterFile, --tlsClusterPasswordFile, --tlsClusterCAFile
                                             the same for members of a cluster; clients are checked against that authority too
   --tlsAllowConnectionsWithoutCertificates  clients need no certificate of their own
   --tlsAllowInvalidCertificates             let in clients whose certificate does not hold
@@ -101,6 +107,8 @@ Environment:
 /// So many event loops there are on the smallest machine: one that waits for a disk that stands still leaves the others to go on.
 /// On a single core they take turns ([crate::base::baton]). On two or three only as many are at work, and the others are spare ([crate::network::net]).
 const LOOPS: usize = 4;
+/// Options that take no value.
+const FLAGS: [&str; 7] = ["--auth", "--noscripting", "--noAuth", "--compress", "--no-compress", "--shardsvr", "--configsvr"];
 /// The most megabytes that an option for memory takes.
 const MOST_MB: u64 = 1 << 40;
 
@@ -112,6 +120,8 @@ pub struct Options {
     /// Most clients at a time.
     pub clients: Option<i64>,
     pub auth: bool,
+    /// It may be open to other machines without a sign-in.
+    open: bool,
     /// The first user and the password, as the environment names them.
     pub root: Option<(String, String)>,
     pub tls: tls::Options,
@@ -164,6 +174,7 @@ impl Options {
             threads: std::thread::available_parallelism().map_or(1, |n| n.get()).max(LOOPS),
             clients: None,
             auth: root.is_some(),
+            open: false,
             root,
             tls: tls::Options::default(),
             compress: false,
@@ -192,10 +203,25 @@ impl Options {
         let mut args = args;
         while let Some(a) = args.next() {
             let (k, v) = a.split_once('=').map_or((a.clone(), None), |(k, v)| (k.into(), Some(v.to_string())));
-            if k != "--setParameter" && !o.given.insert(k.clone()) {
-                quit(format!("{k} is given twice"));
+            if FLAGS.contains(&&k[..]) || tls::is_flag(&k) {
+                if !is_on(&k, v.as_deref()).unwrap_or_else(|e| quit(e)) {
+                    o.once(tls::option_name(&k), &k);
+                    continue;
+                }
             }
-            let mut val = || v.clone().or_else(|| args.next()).unwrap_or_else(|| quit(format!("{k} needs a value")));
+            let mut val = || {
+                let v = v.clone().or_else(|| args.next()).unwrap_or_else(|| quit(format!("{k} needs a value")));
+                // as from a script whose variable is not set
+                if v.is_empty() { quit(format!("the value of {k} is empty: give it one, or leave the option out")) } else { v }
+            };
+            if k == "--setParameter" {
+                let v = val();
+                o.once(format!("{k} {}", v.split('=').next().unwrap_or("")), &k);
+                params::startup(&v).unwrap_or_else(|e| quit(e));
+                continue;
+            }
+            // under whichever of its names
+            o.once(tls::option_name(&k), &k);
             match &k[..] {
                 "--backupTo" => save = Some(val()),
                 "--backupKey" => plan.key = Some(vault::Key::read(&val()).unwrap_or_else(|e| quit(e))),
@@ -207,11 +233,26 @@ impl Options {
         }
         o.backup = save.map(|to| keeper::Plan { to, ..plan });
         o.check();
+        // browsers bring no certificate, so where that is what keeps strangers out, the dashboard would let them in
+        if !o.auth && o.tls.guards() {
+            if o.dashboard.as_deref().is_some_and(|d| d != "off") {
+                quit("--dashboard needs --auth when clients have to have a certificate: browsers are not asked for one, so anyone who reaches the dashboard could do everything");
+            }
+            o.dashboard = Some("off".into());
+        }
         if o.part == Part::Router {
             // its few files are gone when it ends
-            o.dir = std::env::temp_dir().join(format!("kalkidb-router-{}-{}", std::process::id(), o.port)).to_string_lossy().into_owned();
+            // (a name that nobody can guess, or somebody else could be there first)
+            let name = format!("kalkidb-router-{}-{}-{}", std::process::id(), o.port, hex(&random_bytes::<8>()));
+            o.dir = std::env::temp_dir().join(name).to_string_lossy().into_owned();
         }
         o
+    }
+    /// Notes that an option was given, which happens once: with two, one of them would be ignored.
+    fn once(&mut self, name: String, said: &str) {
+        if !self.given.insert(name.clone()) {
+            quit(format!("{} is given twice", if name.starts_with("--setParameter") { &name } else { said }));
+        }
     }
     /// One option. `val` gives its value.
     fn take(&mut self, k: &str, val: &mut dyn FnMut() -> String) {
@@ -234,8 +275,10 @@ impl Options {
                 }
             }
             "--auth" => self.auth = true,
+            "--noAuth" => self.open = true,
             "--compress" => self.compress = true,
             "--no-compress" => self.plain = true,
+            "--noscripting" => crate::scripts::function::OFF.store(true, std::sync::atomic::Ordering::Relaxed),
             "--logDir" => self.log_dir = Some(val()),
             "--logSize" => self.log_mb = Some(number(&val(), |n| (10..1 << 20).contains(n), "--logSize needs a number of megabytes from 10")),
             "--slowms" => self.slow_ms = number(&val(), |n| (0..=3_600_000).contains(n), "--slowms needs a number of milliseconds up to 3600000"),
@@ -257,9 +300,8 @@ impl Options {
                 (self.auth, self.key_file) = (true, true);
                 params::members_prove_by("keyFile");
             }
-            "--replSet" => self.set = Some(val()).filter(|s| !s.is_empty()),
+            "--replSet" => self.set = Some(val()),
             "--oplogSize" => self.oplog_mb = number(&val(), |n| *n > 0, "--oplogSize needs a number of megabytes"),
-            "--setParameter" => params::startup(&val()).unwrap_or_else(|e| quit(e)),
             "--help" | "-h" => {
                 println!("{USAGE}");
                 std::process::exit(0)
@@ -289,6 +331,15 @@ impl Options {
             quit("--keyFile is required when --auth is used with --replSet: with it, the members of the set sign in to each other");
         }
         self.check_doors();
+        if self.auth && self.open {
+            quit("--noAuth goes neither with --auth nor with what turns it on, --keyFile and KALKIDB_ROOT_USERNAME");
+        }
+        let far = |a: &str| !matches!(a.trim(), "localhost" | "") && !a.trim().trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|a| a.to_canonical().is_loopback());
+        if !self.auth && !self.open && !self.tls.guards() && !router
+            && let Some(a) = self.bind.split(',').find(|a| far(a))
+        {
+            quit(format!("--bind_ip {a} opens this server to other machines, and without --auth everyone there can read and change everything. Add --auth (docs/security.md), or --noAuth if that is how it is meant to be"));
+        }
         if self.backup.is_none()
             && let Some(k) = ["--backupKey", "--backupEvery", "--backupFull", "--backupKeep"].iter().find(|k| self.given.contains(**k))
         {
@@ -369,7 +420,18 @@ fn number<T: std::str::FromStr>(v: &str, fits: impl Fn(&T) -> bool, wrong: &str)
 }
 /// The first user, as the environment names them.
 fn root_user() -> Option<(String, String)> {
-    let get = |k: &str| std::env::var(format!("KALKIDB_ROOT_{k}")).ok().filter(|v| !v.is_empty());
+    const KNOWN: [&str; 3] = ["USERNAME", "PASSWORD", "PASSWORD_FILE"];
+    // a mistake here must not come out as a server without a sign-in
+    for (k, v) in std::env::vars_os().filter_map(|(k, v)| Some((k.to_str()?.strip_prefix("KALKIDB_ROOT_")?.to_string(), v))) {
+        if !KNOWN.contains(&&k[..]) {
+            quit(format!("the environment has KALKIDB_ROOT_{k}, which means nothing. The names are KALKIDB_ROOT_USERNAME, KALKIDB_ROOT_PASSWORD and KALKIDB_ROOT_PASSWORD_FILE"));
+        }
+        if v.is_empty() {
+            quit(format!("KALKIDB_ROOT_{k} is empty: give it a value, or take it out of the environment"));
+        }
+    }
+    let get = |k: &str| std::env::var(format!("KALKIDB_ROOT_{k}")).ok();
+    get("PASSWORD_FILE").iter().for_each(|f| look_at(f, "the first user's password"));
     let file = get("PASSWORD_FILE").map(|f| std::fs::read_to_string(&f).unwrap_or_else(|e| quit(format!("KALKIDB_ROOT_PASSWORD_FILE {f}: {e}"))).trim_end_matches(['\r', '\n']).to_string());
     match (get("USERNAME"), get("PASSWORD").or(file)) {
         (Some(n), Some(p)) => Some((n, p)),

@@ -5,6 +5,7 @@ mod script;
 mod show;
 
 use crate::base::err::AUTHENTICATION_FAILED;
+use crate::base::flags::told;
 use crate::terminal::client::{Client, Options, USAGE as CONNECTION};
 use edit::{Editor, Typed};
 use script::{Engine, Form, Out};
@@ -100,7 +101,7 @@ fn read(args: Vec<String>) -> Result<(Options, Asked), String> {
             "--quiet" => ask.quiet = true,
             "--norc" => ask.rc = false,
             "--nocolor" | "--no-color" => ask.colors = false,
-            a if a.starts_with('-') => return Err(format!("unknown option {a}. kalkidb shell --help lists them")),
+            a if a.starts_with('-') => return Err(format!("unknown option {}. kalkidb shell --help lists them", told(a))),
             a if a.ends_with(".js") || a.ends_with(".mongodb") => ask.todo.push((false, a.into())),
             a => o.address(a)?,
         }
