@@ -185,6 +185,8 @@ pub struct Index {
     /// Of whatever a snapshot at this optime or later sees in another version, Extra::replaced() was told if its keys here changed.
     /// Known from the first change on that is remembered while the index is complete.
     pub from: u64,
+    /// The last optime when it was complete: a snapshot has to be newer to know it. 0 if that was before this start.
+    pub made: u64,
     /// Its tree is being made from all documents at once: what changes meanwhile.
     pub late: Option<Late>,
 }
@@ -250,7 +252,7 @@ impl Index {
     pub fn new(def: Def) -> Index {
         let seen = def.key.iter().map(|_| AtomicU8::new(0)).collect();
         static BORN: AtomicU64 = AtomicU64::new(0);
-        Index { def, tree: Tree::default(), multikey: false, arrays: vec![], cut: false, paths: vec![], seen, uses: AtomicU64::new(0), since: crate::language::expr::now(), upto: NO_RID, born: BORN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, from: u64::MAX, late: None }
+        Index { def, tree: Tree::default(), multikey: false, arrays: vec![], cut: false, paths: vec![], seen, uses: AtomicU64::new(0), since: crate::language::expr::now(), upto: NO_RID, born: BORN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, from: u64::MAX, made: 0, late: None }
     }
     pub fn keys(&self, doc: &[u8]) -> Res<Keys> {
         self.def.keys(doc)

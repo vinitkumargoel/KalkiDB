@@ -1,5 +1,5 @@
 //! Wildcard indexes: one way for each path that a filter names.
-use crate::storage::index::bounds::{Iv, bounds};
+use crate::storage::index::bounds::{Iv, bounds, needs_if};
 use crate::engine::plan::candidate::{Cand, candidate};
 use crate::engine::plan::conditions::Pred;
 use crate::language::query::{Cmp, M, P, Path};
@@ -13,8 +13,8 @@ pub(super) fn wild_candidates<'a>(i: &'a Index, w: &Wild, all: &[M], ps: &[Pred]
     let (before, after) = (&i.def.key[..w.at], &i.def.key[w.at + 1..]);
     let has_array = |path: &str| i.paths.iter().any(|a| path == &**a || path.strip_prefix(&**a).is_some_and(|r| r.starts_with('.')));
     let mut tried: Vec<&str> = vec![];
-    // documents have no key of their own, only what is in them has; an array would be looked for by its first item
-    let inner = |v: &V| v.t == DOC || v.t == ARRAY && iter(&v.b).next().is_some_and(|x| x.t == DOC);
+    // documents have no key of their own, only what is in them has, unless there is nothing; an array would be looked for by its first item
+    let inner = |v: &V| v.t == DOC && !is_empty(&v.b) || v.t == ARRAY && iter(&v.b).next().is_some_and(|x| x.t == DOC);
     let whole = |p: &P| match p {
         P::Cmp(Cmp::Eq, v) => inner(v),
         P::Cmp(_, v) => v.t == DOC,
@@ -22,6 +22,11 @@ pub(super) fn wild_candidates<'a>(i: &'a Index, w: &Wild, all: &[M], ps: &[Pred]
         P::Type(t) => t.contains(&DOC),
         _ => false,
     };
+    // what is asked for with $ne: null is there, as long as no array stands before it: an empty one has no key at the path below
+    static THERE: P = P::Exists;
+    let open = |p: &Path| p.s.rfind('.').is_some_and(|n| has_array(&p.s[..n]));
+    let there = all.iter().filter(|m| matches!(m, M::Not(_))).filter_map(|m| needs_if(m, |p| !open(p))).map(|p| Pred { path: p.s.clone(), p: &THERE, elem: None });
+    let ps = &ps.iter().cloned().chain(there).collect::<Vec<_>>()[..];
     for p in ps {
         if tried.contains(&&p.path[..]) || i.def.key.iter().any(|(q, _)| q.s == p.path) || w.has(&p.path) != Cover::Full {
             continue;
@@ -43,9 +48,9 @@ pub(super) fn wild_candidates<'a>(i: &'a Index, w: &Wild, all: &[M], ps: &[Pred]
             k
         };
         let exact = Iv { lo: (point(p.path.as_bytes()), true), hi: (point(p.path.as_bytes()), true) };
-        let paths = if mine().any(|x| !whole(x.p) && bounds(x.p, i.def.rule).is_some()) {
+        let paths = if mine().any(|x| !whole(x.p) && (matches!(x.p, P::Mod(..) | P::Bits(..)) || bounds(x.p, i.def.rule).is_some())) {
             vec![exact]
-        } else if mine().any(|x| whole(x.p) || matches!(x.p, P::Exists | P::Size(_) | P::Elem(_) | P::Mod(..) | P::Bits(..) | P::Type(_))) {
+        } else if mine().any(|x| whole(x.p) || matches!(x.p, P::Exists | P::Size(_) | P::Elem(_) | P::Type(_))) {
             // the value may be a document, whose keys are at the paths below
             let mut below = point(format!("{}.", p.path).as_bytes());
             below.pop();

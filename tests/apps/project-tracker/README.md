@@ -23,6 +23,12 @@ node scale.js 60000      # 60,000 tasks and 180,000 events: pages and reports wi
 
 KalkiDB at `88cfc91`, ordinary release build, and MongoDB 9.0.9, on 4 cores. `repro.js` with 100,000 documents.
 
+**All of these are fixed since**, except 8 and the part of 6 about windows and views, which [compatibility.md](../../../docs/compatibility.md) explains. The numbers below are from before. `repro.js` shows
+today's, and `tests/indexes/rightindex.py` keeps them so.
+
+They had one cause: several places in the planner each had their own list of which conditions mean that a field is there, or null, and each list lacked something. Now `needs` in `src/storage/index/bounds.rs` and `implies` in
+`src/engine/plan/conditions.rs` are the only ones. And plans were left out by rule where their cost could be compared.
+
 **No wrong result, lost write or broken rule was found.** What was found are queries that don't use an index that fits, so they get slower as data grows.
 
 | | Query | Documents read, MongoDB | KalkiDB | Queries a second, 32 clients, MongoDB | KalkiDB |
@@ -38,7 +44,7 @@ KalkiDB at `88cfc91`, ordinary release build, and MongoDB 9.0.9, on 4 cores. `re
    an import of 200 upserts by `{ext, deletedAt: null}` took 71 ms where MongoDB took 8 ms, and one read in a transaction 4.3 ms against 0.9 ms.
    The index still keeps values unique as it should.
 2. **An `$or` is not considered once another field has an equality.** `among` in `src/engine/plan/choose.rs` calls `either` only when the best single index has no
-   equality (`bound == 0`), whatever that index costs. In a multi-tenant application every query has `org: ...`, so the whole tenant is read. Until it is fixed, put the field into each branch:
+   equality (`bound == 0`), whatever that index costs. In a multi-tenant application every query has `org: ...`, so the whole tenant is read. Putting the field into each branch helped:
    `{$or: [{org: 1, parent: 7}, {org: 1, blockedBy: 9}]}` reads 27.
 3. An empty object equals nothing that the wildcard index is looked up for: the whole index and all documents are read.
 4. and 5. `$ne: null` is not taken to mean that the field exists, though `$exists: true` is. Columns make up for it in simple reads, so the times are alike.

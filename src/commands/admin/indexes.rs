@@ -12,7 +12,7 @@ use crate::storage::spec::{self, in_spec};
 use crate::storage::store::{Coll, id_key, is_id_key};
 use std::sync::Arc;
 use super::collections::need_coll;
-use super::index_rules::{compare, fresh, late, series_index, well_formed};
+use super::index_rules::{compare, fresh, late, series_index, unbuilt, well_formed};
 
 /// Checks how many members have to be ready before an index build ends.
 fn quorum(cx: &Cx, q: &El) -> Res<()> {
@@ -199,7 +199,8 @@ fn build_each(cx: &mut Cx, c: &Arc<Coll>, new: Vec<Def>, built: &mut Vec<String>
             return err(CANNOT_CREATE_INDEX, format!("add index fails, too many indexes for {} key:{}", c.ns, json(&El { t: DOC, key: b"", v: &def.key_doc })));
         }
         let name = def.name.clone();
-        if c.build_index(&cx.srv.db.log, def, compare, &mut || cx.run.tick(0))? {
+        let done = c.build_index(&cx.srv.db.log, def, compare, &mut || cx.run.tick(0));
+        if done.map_err(|e| if e.code == DUP { unbuilt(Some(c), e) } else { e })? {
             built.push(name);
         }
     }

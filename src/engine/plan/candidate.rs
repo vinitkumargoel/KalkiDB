@@ -1,5 +1,5 @@
 //! The ways in which one index can serve a query.
-use crate::storage::index::bounds::{Iv, Range, after, both, bounds, loose};
+use crate::storage::index::bounds::{Iv, Range, after, both, bounds, loose, needs};
 use crate::engine::plan::conditions::{Pred, implies, wordy};
 use crate::engine::plan::geo::{geo_candidate, places};
 use crate::engine::plan::wild::wild_candidates;
@@ -85,7 +85,7 @@ pub(super) fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Ve
     let on_path = wild.as_ref().and_then(|_| key.iter().position(|(p, _)| p.s == "$_path"));
     let k = Keys { i, key, on_path, multikey: wild.as_ref().map_or(i.multikey, |w| w.1), wild };
     let Said { fields, loose } = k.said(all, ps);
-    if i.def.sparse && !matches!(i.def.kind, Kind::Geo(_)) && !k.has_one(ps) {
+    if i.def.sparse && !matches!(i.def.kind, Kind::Geo(_)) && !k.has_one(all, ps) {
         return None;
     }
     let Some(s) = k.spans(&fields, skip, all, ps) else {
@@ -156,8 +156,10 @@ impl Keys<'_, '_> {
                     Some(a) => a,
                 });
             }
-            if self.wild.is_none() && matches!(i.def.kind, Kind::Plain) && !numbered && (iv.is_none() || self.arrays(n) == 0) {
-                for b in all.iter().filter_map(|m| loose(m, &path.s, i, self.multikey)) {
+            // of a wildcard index, only the keys that numbers have: the others are of values below this one too
+            let part = |m: &&M| self.wild.is_none() || matches!(m, M::Path(_, P::Mod(..)));
+            if (self.wild.is_none() && matches!(i.def.kind, Kind::Plain) || self.on_path.is_some_and(|p| n == p + 1)) && !numbered && (iv.is_none() || self.arrays(n) == 0) {
+                for b in all.iter().filter(part).filter_map(|m| loose(m, &path.s, i, self.multikey)) {
                     if apart(None) {
                         break;
                     }
@@ -176,15 +178,8 @@ impl Keys<'_, '_> {
         Said { fields, loose: weak }
     }
     /// Is a document that matches sure to have one of the fields? A sparse index leaves out those with none.
-    fn has_one(&self, ps: &[Pred]) -> bool {
-        self.key.iter().any(|(p, _)| {
-            ps.iter().any(|x| {
-                x.path == p.s && {
-                    let m = M::Path(p.clone(), x.p.clone());
-                    implies(std::slice::from_ref(&m), &M::Path(p.clone(), P::Exists))
-                }
-            })
-        })
+    fn has_one(&self, all: &[M], ps: &[Pred]) -> bool {
+        self.key.iter().any(|(p, _)| all.iter().any(|m| needs(m).is_some_and(|q| q.s == p.s)) || ps.iter().any(|x| x.path == p.s && !x.p.test(&El::MISSING)))
     }
     /// None: no key can match.
     fn spans(&self, fields: &[Option<Vec<Iv>>], skip: usize, all: &[M], ps: &[Pred]) -> Option<Spans> {

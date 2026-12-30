@@ -1,5 +1,5 @@
 //! What the conditions of a filter say of its paths.
-use crate::storage::index::bounds::{Range, alone, both, bounds, worded};
+use crate::storage::index::bounds::{Range, alone, both, bounds, needs, worded};
 use crate::language::query::{Cmp, M, P};
 use crate::types::bson::*;
 
@@ -15,43 +15,53 @@ pub(super) fn wordy(m: &M) -> bool {
         _ => false,
     }
 }
-/// Does `m` (a condition every result meets) guarantee `want`?
+/// Do the conditions `all`, which every result meets, guarantee `want`? A no is always safe, but costs: an index that holds only
+/// some documents is then not used.
 pub fn implies(all: &[M], want: &M) -> bool {
     match want {
         M::True => true,
         M::And(v) => v.iter().all(|w| implies(all, w)),
-        M::Or(v) => v.iter().any(|w| implies(all, w)),
-        M::Path(p, wp) => all.iter().any(|m| match m {
-            M::And(v) => implies(v, want),
-            M::Or(v) => !v.is_empty() && v.iter().all(|b| implies(b.conjuncts(), want)),
-            M::Path(q, hp) if p.s == q.s => {
-                let plain = |v: &V| !matches!(v.t, NULL | MISSING | UNDEF | ARRAY | REGEX);
-                match (hp, wp) {
-                    (P::Cmp(Cmp::Eq, h), _) if plain(h) => wp.test(&h.el()),
-                    (P::In(h, r), _) if r.is_empty() && !h.is_empty() => h.iter().all(|h| plain(h) && wp.test(&h.el())),
-                    (P::Exists, P::Exists) => true,
-                    (P::Cmp(_, h), P::Exists) => plain(h) && !matches!(h.t, MINKEY | MAXKEY),
-                    (P::Regex(..) | P::Size(_) | P::Elem(_) | P::Mod(..) | P::Type(_) | P::Geo(..), P::Exists) => true,
-                    (P::Type(a), P::Type(b)) => a.iter().all(|t| b.contains(t)),
-                    (P::Cmp(_, h), P::Type(b)) => plain(h) && class(h.t) != 10 && b.contains(&h.t),
-                    (P::Regex(..), P::Type(b)) => b.contains(&STR),
-                    // a narrower range on the same side
-                    (P::Cmp(a, h), P::Cmp(b, w)) if plain(h) && class(h.t) == class(w.t) => {
-                        let o = h.el().cmp(&w.el());
-                        match (a, b) {
-                            (Cmp::Gt, Cmp::Gt | Cmp::Gte) | (Cmp::Gte, Cmp::Gte) => o.is_ge(),
-                            (Cmp::Gte, Cmp::Gt) => o.is_gt(),
-                            (Cmp::Lt, Cmp::Lt | Cmp::Lte) | (Cmp::Lte, Cmp::Lte) => o.is_le(),
-                            (Cmp::Lte, Cmp::Lt) => o.is_lt(),
-                            _ => false,
-                        }
-                    }
-                    _ => false,
-                }
-            }
-            _ => false,
+        M::Or(v) if v.iter().any(|w| implies(all, w)) => true,
+        _ => all.iter().any(|m| match (m, want) {
+            (M::And(v), _) => implies(v, want),
+            (M::Or(v), _) if !v.is_empty() && v.iter().all(|b| implies(b.conjuncts(), want)) => true,
+            (_, M::Path(p, P::Exists)) => needs(m).is_some_and(|q| q.s == p.s),
+            (M::Path(q, have), M::Path(p, want)) => p.s == q.s && narrower(have, want),
+            // whatever it is, it says the same
+            _ => format!("{m:?}") == format!("{want:?}"),
         }),
-        M::Not(_) => all.iter().any(|m| format!("{m:?}") == format!("{want:?}")),
+    }
+}
+/// Does each value that meets `have` meet `want` too?
+fn narrower(have: &P, want: &P) -> bool {
+    // is a value equal to `h` always one that meets it?
+    let value = |h: &V| match want {
+        // (the test takes a list for one among its items too)
+        _ if !matches!(h.t, NULL | MISSING | UNDEF | ARRAY | REGEX) => want.test(&h.el()),
+        // these are met by more than themselves, null by what is missing, but by the same where they are asked for again
+        P::Cmp(Cmp::Eq | Cmp::Gte | Cmp::Lte, w) => h.t == w.t && h.t != UNDEF && h.el().same(&w.el()),
+        P::In(v, _) => v.iter().any(|w| h.t == w.t && h.t != UNDEF && h.el().same(&w.el())),
+        _ => false,
+    };
+    // does it compare with values of its own type only?
+    let plain = |v: &V| !matches!(v.t, NULL | MISSING | UNDEF | ARRAY | REGEX | MINKEY | MAXKEY);
+    match (have, want) {
+        (P::Cmp(Cmp::Eq, h), _) => value(h),
+        (P::In(h, r), _) if r.is_empty() && !h.is_empty() => h.iter().all(value),
+        (P::Type(a), P::Type(b)) => a.iter().all(|t| b.contains(t)),
+        (P::Cmp(_, h), P::Type(b)) => plain(h) && class(h.t) != 10 && b.contains(&h.t),
+        (P::Regex(..), P::Type(b)) => b.contains(&STR),
+        // a narrower range on the same side
+        (P::Cmp(a, h), P::Cmp(b, w)) if plain(h) && class(h.t) == class(w.t) => {
+            let o = h.el().cmp(&w.el());
+            match (a, b) {
+                (Cmp::Gt, Cmp::Gt | Cmp::Gte) | (Cmp::Gte, Cmp::Gte) => o.is_ge(),
+                (Cmp::Gte, Cmp::Gt) => o.is_gt(),
+                (Cmp::Lt, Cmp::Lt | Cmp::Lte) | (Cmp::Lte, Cmp::Lte) => o.is_le(),
+                (Cmp::Lte, Cmp::Lt) => o.is_lt(),
+                _ => false,
+            }
+        }
         _ => false,
     }
 }
@@ -153,4 +163,68 @@ pub fn ranges_of(m: &M, path: &str) -> Option<Vec<Range>> {
     preds(m.conjuncts(), &mut ps);
     let all = ps.iter().filter(|p| p.path == path && p.elem.is_none()).filter_map(|p| bounds(p.p, None)).reduce(|a, b| both(a, &b))?;
     Some(all.iter().map(|i| i.range(false)).collect())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::bson::doc;
+
+    fn of(m: M) -> M {
+        M::And(vec![m]).tidy()
+    }
+    /// For every pair of conditions on a field, compares what is said about them with what they find among many documents: a yes has to be
+    /// right, and where one says, in whatever words, that the field is there or null, a no would leave an index unused.
+    #[test]
+    fn an_index_of_some_documents_is_known_to_do() {
+        let parse = |path: &str, op: &str, v: &dyn Fn(&mut Vec<u8>, &str)| {
+            let cond = doc(|o| v(o, op));
+            crate::language::query::parse_match(&doc(|o| o.doc(path, &cond))).unwrap_or_else(|e| panic!("{}", e.msg))
+        };
+        let null = |o: &mut Vec<u8>, k: &str| o.raw(NULL, k.as_bytes(), &[]);
+        let not_null = |o: &mut Vec<u8>, k: &str| {
+            let v = doc(|o| null(o, "$eq"));
+            o.doc(k, &v);
+        };
+        let not_missing = |o: &mut Vec<u8>, k: &str| {
+            let v = doc(|o| o.bool("$exists", false));
+            o.doc(k, &v);
+        };
+        for path in ["a", "a.b"] {
+            let all: Vec<(&str, M)> = vec![
+                ("null", parse(path, "$eq", &null)),
+                ("there", parse(path, "$exists", &|o, k| o.bool(k, true))),
+                ("missing", parse(path, "$exists", &|o, k| o.bool(k, false))),
+                ("not null", parse(path, "$ne", &null)),
+                ("not null again", parse(path, "$not", &not_null)),
+                ("not missing", parse(path, "$not", &not_missing)),
+                ("one", parse(path, "$eq", &|o, k| o.i32(k, 1))),
+                ("more than none", parse(path, "$gt", &|o, k| o.i32(k, 0))),
+                ("not one", parse(path, "$ne", &|o, k| o.i32(k, 1))),
+            ];
+            let nil = doc(|o| null(o, "b"));
+            let one = doc(|o| o.i32("b", 1));
+            let docs = [
+                doc(|_| {}),
+                doc(|o| null(o, "a")),
+                doc(|o| o.i32("a", 1)),
+                doc(|o| o.str("a", "x")),
+                doc(|o| o.raw(ARRAY, b"a", &doc(|_| {}))),
+                doc(|o| o.raw(ARRAY, b"a", &doc(|o| null(o, "0")))),
+                doc(|o| o.raw(ARRAY, b"a", &doc(|o| o.doc("0", &one)))),
+                doc(|o| o.raw(ARRAY, b"a", &doc(|o| o.doc("0", &doc(|_| {}))))),
+                doc(|o| o.doc("a", &nil)),
+                doc(|o| o.doc("a", &one)),
+                doc(|o| o.doc("a", &doc(|_| {}))),
+            ];
+            for (h, have) in &all {
+                for (w, want) in &all {
+                    let sure = docs.iter().all(|d| !have.matches(d) || want.matches(d));
+                    let said = implies(of(have.clone()).conjuncts(), want);
+                    assert!(sure || !said, "{path}: {h} does not mean {w}");
+                    let named = ["null", "there", "missing"].contains(w) && !(*w == "null" && *h == "missing");
+                    assert!(!sure || said || !named, "{path}: {h} means {w}");
+                }
+            }
+        }
+    }
 }

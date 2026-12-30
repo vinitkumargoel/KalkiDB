@@ -163,7 +163,7 @@ const INDEX_OPTIONS: &[&str] = &[
     "2dsphereIndexVersion", "bits", "min", "max", "bucketSize", "collation", "wildcardProjection", "prepareUnique", "dropDups", "clustered", "originalSpec", "coarsestIndexedLevel", "finestIndexedLevel",
 ];
 /// Words what went wrong while an index was built. On a collection that the command makes, there is only the reason.
-fn unbuilt(c: Option<&Arc<Coll>>, e: Err) -> Err {
+pub(super) fn unbuilt(c: Option<&Arc<Coll>>, e: Err) -> Err {
     let Some(c) = c else { return e };
     let build = options::shown_uuid(&random_bytes());
     let none = if c.read().bytes == 0 { format!("index build on empty collection failed: {build} :: caused by :: ") } else { String::new() };
