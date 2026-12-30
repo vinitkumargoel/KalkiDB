@@ -80,6 +80,8 @@ struct Host {
     since: Cell<Option<Instant>>,
     /// This thread has written to the log since the last question.
     wrote: Cell<bool>,
+    /// Changes that this thread has added to the log which the members of a set share.
+    changes: Cell<u32>,
     /// The command that is to move to the pool shows or ends others.
     urgent: Cell<bool>,
     /// The collection for which the running command has one of the pool's places.
@@ -116,6 +118,7 @@ thread_local! {
             chances: Cell::new(0),
             since: Cell::new(None),
             wrote: Cell::new(false),
+            changes: Cell::new(0),
             urgent: Cell::new(false),
             place: Cell::new(0),
         }
@@ -136,6 +139,15 @@ fn here<T>(f: impl FnOnce(&Host) -> T) -> T {
 #[inline]
 pub fn wrote() {
     here(|h| h.wrote.set(true));
+}
+/// This thread added a change of data to the log that the members of a set share. A note that changes none is not counted: a read may
+/// need one, to be sure of the time.
+pub fn changed() {
+    here(|h| h.changes.set(h.changes.get().wrapping_add(1)));
+}
+/// How many it has added so far. (How far the log has got says nothing about one thread: others add to it as well.)
+pub fn changes() -> u32 {
+    here(|h| h.changes.get())
 }
 pub fn has_written() -> bool {
     here(|h| h.wrote.replace(false))
