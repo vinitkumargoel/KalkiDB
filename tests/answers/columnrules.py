@@ -223,6 +223,28 @@ def a_facet_sees_the_same_documents(c, t):
     assert n[0] > 100, n
 
 @rule()
+def groups_nobody_needs(c, t):
+    """Of very many groups only those are made that the next stage needs. They count right while others write, also with numbers less and greater than all before."""
+    N = 300000; fill(t, N, lambda i: {"_id": i, "k": i * i % 59999, "v": 1.0}); stop, new = threading.Event(), []
+    group = {"$group": {"_id": "$k", "n": {"$sum": 1}, "v": {"$sum": "$v"}}}
+    often = lambda: {x["_id"]: x["groups"] for x in t.aggregate([{"$group": {"_id": "$k", "n": {"$sum": 1}}}, {"$group": {"_id": "$n", "groups": {"$sum": 1}}}])}
+    top = lambda: [(x["_id"], x["n"], x["v"]) for x in t.aggregate([group, {"$sort": {"n": -1, "_id": 1}}, {"$limit": 5}])]
+    def right():
+        n = collections.Counter(i * i % 59999 for i in range(N)); n.update(new)
+        assert often() == collections.Counter(n.values()); assert top() == [(k, m, float(m)) for k, m in sorted(n.items(), key=lambda x: (-x[1], x[0]))[:5]]
+    for _ in range(4): often(); top(); settle(c)
+    reads(c, often); reads(c, top); right()
+    def write():
+        while not stop.is_set(): k = 60000 + len(new) // 3; t.insert_one({"_id": N + len(new), "k": k, "v": 1.0}); new.append(k)
+    w = threading.Thread(target=write); w.start()
+    try:
+        for _ in range(60):
+            had = len(new); n = sum(k * m for k, m in often().items()); assert N + had <= n <= N + len(new) + 1, (had, n, len(new)); assert all(n == v for _, n, v in top())
+    finally: stop.set(); w.join()
+    assert len(new) > 100, len(new); right()
+    for k in (-7, -7, 10**6, 10**12): t.insert_one({"_id": N + len(new), "k": k, "v": 1.0}); new.append(k); right()
+
+@rule()
 def values_nobody_asks_for(c, t):
     """A pattern that takes too long on a value counts only where a document with it is asked."""
     fill(t, 20000, lambda i: {"_id": i, "a": i % 50, "s": f"name {i % 3000}"}); t.insert_one({"_id": -1, "a": 77, "s": "a" * 900 + "!"})
