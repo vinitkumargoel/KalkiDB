@@ -1,14 +1,13 @@
 //! Copies: a new card and new blobs, made on the server.
 use super::conditions::{self, Conditions, Verdict};
 use super::keys::Level;
-use super::no::{No, denied, invalid, no, no_bucket, no_key};
+use super::no::{denied, invalid, no, no_bucket, no_key, No};
 use super::objects::{self, MOST};
-use super::{Call, dates, unescape, xml};
+use super::{dates, unescape, xml, Call};
 use crate::base::err::NO_MATCHING_DOCUMENT;
 use crate::base::hash::hex;
 use crate::doors::files::Card;
 use crate::doors::web_server::Answer;
-use crate::types::bson::*;
 
 /// The bucket and the key in x-amz-copy-source.
 fn names(c: &Call) -> Result<(String, String), No> {
@@ -19,7 +18,11 @@ fn names(c: &Call) -> Result<(String, String), No> {
     objects::no_versions(Some(version))?;
     let path = String::from_utf8(unescape(path)).map_err(|_| wrong())?;
     let (bucket, key) = path.strip_prefix('/').unwrap_or(&path).split_once('/').ok_or_else(wrong)?;
-    if bucket.is_empty() || key.is_empty() || path.contains('\0') { Err(wrong()) } else { Ok((bucket.into(), key.into())) }
+    if bucket.is_empty() || key.is_empty() || path.contains('\0') {
+        Err(wrong())
+    } else {
+        Ok((bucket.into(), key.into()))
+    }
 }
 /// The file that x-amz-copy-source names, if the key may read it and it is as the headers x-amz-copy-source-if-... want it.
 pub fn source(c: &mut Call) -> Result<Card, No> {
@@ -90,13 +93,5 @@ fn onto_itself(c: &mut Call, old: &Card, new: &mut Card, anew: bool) -> Result<b
     }
     (new.pieces, new.size, new.etag, new.sums) = (old.pieces.clone(), old.size, old.etag.clone(), old.sums.clone());
     // the content is only still there if it is the same card
-    let same = doc(|o| {
-        o.str("e", &old.etag);
-        o.date("at", old.at);
-        match old.pieces.first() {
-            Some(p) => o.raw(OID, b"c.0.i", &p.id),
-            None => o.i64("n", 0),
-        }
-    });
-    Ok(c.files.put_if(new, &same)?)
+    Ok(c.files.put_if(new, &old.same())?)
 }

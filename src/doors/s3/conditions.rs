@@ -1,6 +1,6 @@
 //! What a request makes its answer depend on: the file that is there now, and which part of it is wanted.
 use super::dates;
-use super::no::{No, invalid, no};
+use super::no::{No, invalid, no, not_here};
 use crate::doors::files::Card;
 use crate::doors::web_server::Request;
 use crate::types::bson::*;
@@ -71,6 +71,9 @@ pub enum Before {
 }
 impl Before {
     pub fn of(r: &Request) -> Result<Before, No> {
+        if r.header("if-modified-since").or(r.header("if-unmodified-since")).is_some() {
+            return Err(not_here("storing a file with a condition on its time"));
+        }
         match (r.header("if-match"), r.header("if-none-match")) {
             (None, None) => Ok(Before::Any),
             (None, Some("*")) => Ok(Before::Nothing),
@@ -85,6 +88,31 @@ impl Before {
             None => o.doc("n", &doc(|o| o.i64("$gte", 0))),
         })
     }
+}
+
+/// What a file has to be for it to be deleted, as fields of its card: one of these tags, the second in which it was stored, and its size.
+/// None: whatever it is.
+pub fn only(tag: Option<&str>, time: Option<&str>, size: Option<&str>) -> Result<Option<Vec<u8>>, No> {
+    let at = time.map(|t| dates::from_http(t.trim()).ok_or_else(|| invalid("The time that the file should have can't be read."))).transpose()?;
+    let size = size.map(|n| n.trim().parse::<i64>().map_err(|_| invalid("The size that the file should have is no number."))).transpose()?;
+    if tag.is_none() && at.is_none() && size.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(doc(|o| {
+        let tag = tag.map(Before::with_tag).unwrap_or(EMPTY.to_vec());
+        // (that of any tag asks for a size, which another one replaces)
+        iter(&tag).filter(|e| e.key != b"n" || size.is_none()).for_each(|e| o.el(&e));
+        if let Some(n) = size {
+            o.i64("n", n);
+        }
+        if let Some(ms) = at {
+            let second = doc(|o| {
+                o.date("$gte", ms);
+                o.date("$lt", ms + 1000);
+            });
+            o.doc("at", &second);
+        }
+    })))
 }
 
 /// Which bytes of a file are wanted.

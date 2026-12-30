@@ -42,6 +42,17 @@ impl Card {
     pub fn ids(&self) -> Vec<Id> {
         self.pieces.iter().map(|p| p.id).collect()
     }
+    /// The fields that tell this card from any other that its key had or will have.
+    pub fn same(&self) -> Vec<u8> {
+        doc(|o| {
+            o.str("e", &self.etag);
+            o.date("at", self.at);
+            match self.pieces.first() {
+                Some(p) => o.raw(OID, b"c.0.i", &p.id),
+                None => o.i64("n", 0),
+            }
+        })
+    }
     /// How many parts it was uploaded in. None: it came in one.
     pub fn parts(&self) -> Option<usize> {
         self.etag.contains('-').then_some(self.pieces.len())

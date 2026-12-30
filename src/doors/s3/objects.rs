@@ -1,13 +1,13 @@
 //! Storing, reading and deleting a file.
 use super::conditions::{self, Before, Conditions, Part, Verdict};
 use super::incoming::Incoming;
-use super::no::{No, invalid, no, no_bucket, no_key};
-use super::{Call, dates, plain, xml};
+use super::no::{invalid, no, no_bucket, no_key, not_here, No};
+use super::{dates, plain, xml, Call};
 use crate::base::base64::base64;
 use crate::base::clock::now_ms;
-use crate::base::hash::{Md5, hex};
+use crate::base::hash::{hex, Md5};
 use crate::doors::files::{Card, Piece};
-use crate::doors::web_server::{Answer, MAX_WASTE, Method};
+use crate::doors::web_server::{Answer, Method, MAX_WASTE};
 use std::io::Read;
 
 /// The largest file that comes in one request. A larger one comes in parts.
@@ -141,7 +141,11 @@ fn line(o: &mut String, name: &str, value: &str) {
 /// What a sender has said of a file. A header can't have other letters than those of ASCII for sure: S3 sends them as RFC 2047 has it.
 fn meta(o: &mut String, name: &str, value: &str) {
     let name = format!("x-amz-meta-{name}");
-    if value.is_ascii() { line(o, &name, value) } else { line(o, &name, &format!("=?UTF-8?B?{}?=", base64(value.as_bytes()))) }
+    if value.is_ascii() {
+        line(o, &name, value)
+    } else {
+        line(o, &name, &format!("=?UTF-8?B?{}?=", base64(value.as_bytes())))
+    }
 }
 /// The checksums that are known of the whole file.
 fn sums(card: &Card) -> String {
@@ -149,9 +153,16 @@ fn sums(card: &Card) -> String {
     card.sums.iter().for_each(|(k, v)| line(&mut o, &format!("x-amz-checksum-{k}"), v));
     if let Some((_, v)) = card.sums.first() {
         // (that of an upload in parts may be one of the parts' checksums, with their number after it)
-        line(&mut o, "x-amz-checksum-type", if v.contains('-') { "COMPOSITE" } else { "FULL_OBJECT" });
+        line(&mut o, "x-amz-checksum-type", kind_of_sum(v));
     }
     o
+}
+pub fn kind_of_sum(v: &str) -> &'static str {
+    if v.contains('-') {
+        "COMPOSITE"
+    } else {
+        "FULL_OBJECT"
+    }
 }
 /// The headers that say what a file is.
 pub fn about(card: &Card) -> String {
@@ -236,14 +247,14 @@ pub fn get(c: &mut Call) -> Result<Answer, No> {
 
 // ---- deleting ----
 
-/// Deletes a file if it has one of these tags. One that is not there is deleted already.
-fn remove_one(c: &mut Call, key: &str, tag: Option<&str>) -> Result<bool, No> {
-    let was = match tag {
-        Some(t) => c.files.remove_if(&c.bucket, key, &Before::with_tag(t)),
+/// Deletes a file if its card has these fields. One that is not there is deleted already.
+fn remove_one(c: &mut Call, key: &str, only: Option<&[u8]>) -> Result<bool, No> {
+    let was = match only {
+        Some(fields) => c.files.remove_if(&c.bucket, key, fields),
         None => c.files.remove(&c.bucket, key),
     }?
     .is_some();
-    if !was && tag.is_some() && c.files.card(&c.bucket, key)?.is_some() {
+    if !was && only.is_some() && c.files.card(&c.bucket, key)?.is_some() {
         return Err(conditions::other());
     }
     Ok(was)
@@ -252,7 +263,11 @@ fn remove_one(c: &mut Call, key: &str, tag: Option<&str>) -> Result<bool, No> {
 pub fn remove(c: &mut Call) -> Result<Answer, No> {
     no_versions(c.q.get("versionId"))?;
     let key = c.key.clone();
-    if !remove_one(c, &key, c.r.header("if-match"))? {
+    if ["if-none-match", "if-modified-since", "if-unmodified-since"].iter().any(|h| c.r.header(h).is_some()) {
+        return Err(not_here("deleting with other conditions than If-Match, x-amz-if-match-size and x-amz-if-match-last-modified-time"));
+    }
+    let only = conditions::only(c.r.header("if-match"), c.r.header("x-amz-if-match-last-modified-time"), c.r.header("x-amz-if-match-size"))?;
+    if !remove_one(c, &key, only.as_deref())? {
         c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
     }
     Ok(plain("204 No Content", String::new()))
@@ -270,13 +285,12 @@ pub fn remove_many(c: &mut Call) -> Result<Answer, No> {
     let mut done: Vec<Option<No>> = files.iter().map(|_| None).collect();
     let mut together = vec![];
     for (i, f) in files.iter().enumerate() {
-        let tag = xml::text(f, "ETag");
-        if let Err(e) = no_versions(xml::text(f, "VersionId").as_deref()) {
-            done[i] = Some(e);
-        } else if tag.is_some() {
-            done[i] = remove_one(c, &keys[i], tag.as_deref()).err();
-        } else {
-            together.push(i);
+        let text = |name: &str| xml::text(f, name);
+        let only = no_versions(text("VersionId").as_deref()).and_then(|()| conditions::only(text("ETag").as_deref(), text("LastModifiedTime").as_deref(), text("Size").as_deref()));
+        match only {
+            Err(e) => done[i] = Some(e),
+            Ok(None) => together.push(i),
+            Ok(only) => done[i] = remove_one(c, &keys[i], only.as_deref()).err(),
         }
     }
     let errors = c.files.remove_many(&c.bucket, &together.iter().map(|i| &keys[*i][..]).collect::<Vec<_>>());

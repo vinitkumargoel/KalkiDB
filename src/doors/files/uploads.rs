@@ -5,6 +5,7 @@
 //! blob. So a blob of a part goes only if the card of its key doesn't name it, and one of a card only if no part does (`in_parts`).
 use super::{Card, Files, PARTS, Piece, UPLOADS, place};
 use crate::base::err::*;
+use crate::base::hash::sha256;
 use crate::replication::files as others;
 use crate::storage::blobs::Id;
 use crate::types::bson::*;
@@ -108,6 +109,12 @@ pub fn hold(id: &Id, alone: bool) -> Held {
         b = FREE.wait(b).unwrap_or_else(PoisonError::into_inner);
     }
 }
+/// The same for the name of a file. `alone`: the file gets another name. Otherwise it keeps this one meanwhile. Whoever holds an upload too
+/// takes that first, and whoever is alone waits for nobody else.
+pub(super) fn hold_place(bucket: &str, key: &str, alone: bool) -> Held {
+    let sum = sha256(format!("{bucket}/{key}").as_bytes());
+    hold(sum.first_chunk().unwrap(), alone)
+}
 impl Drop for Held {
     fn drop(&mut self) {
         let mut b = busy();
@@ -208,6 +215,7 @@ impl Files {
             self.drop_blobs(&ids);
             return Ok(false);
         }
+        let _name = hold_place(bucket, key, false);
         let new = part.write(upload);
         let mut tries = 0;
         let r = loop {
@@ -242,6 +250,7 @@ impl Files {
     /// Forgets an upload, of which these are all parts, and lets go of what the file of its key doesn't need. Whoever calls this holds it
     /// alone.
     pub fn end_upload(&mut self, bucket: &str, key: &str, upload: &Id, parts: &[Part]) -> Res<()> {
+        let _name = hold_place(bucket, key, false);
         // (the upload last: after a crash in between, whoever ends it once more finds what is left)
         self.delete(PARTS, &of(upload), 0)?;
         self.delete(UPLOADS, &doc(|o| o.raw(OID, b"_id", upload)), 1)?;

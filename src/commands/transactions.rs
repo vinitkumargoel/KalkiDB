@@ -58,7 +58,8 @@ fn most_sessions() -> usize {
 /// Takes the session of a command that has a transaction number, and opens the transaction with its first statement.
 pub fn enter(cx: &mut Cx) -> Res<Option<Held>> {
     let Some((key, num, txn, start)) = asked(cx)? else { return Ok(None) };
-    if !cx.srv.db.log.can_write() {
+    // (a server in no set has transactions for what it does itself alone: see Cx::common)
+    if cx.srv.db.log.replicated() && !cx.srv.db.log.can_write() {
         return err(NOT_PRIMARY, "not primary");
     }
     if cx.srv.db.sessions.full(&key, most_sessions) {

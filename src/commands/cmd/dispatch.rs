@@ -254,7 +254,8 @@ impl<'a> Turn<'a> {
         expr::set_cluster_time(if replicated { srv.db.log.ts.load(Acquire) } else { 0 });
         let several = replicated && srv.repl.as_ref().is_some_and(|r| r.several());
         let wrote = if replicated { srv.db.log.written() } else { 0 };
-        let number = if replicated || part == Part::Router { get(cx.body, b"txnNumber") } else { None };
+        // (a server in no set may have transactions of its own)
+        let number = if replicated || part == Part::Router || get(cx.body, b"autocommit").is_some() { get(cx.body, b"txnNumber") } else { None };
         let numbered = match number {
             Some(_) if get(cx.body, b"autocommit").is_some() => Numbered::InTxn,
             Some(_) if replicated => Numbered::Retryable,
@@ -276,7 +277,7 @@ impl<'a> Turn<'a> {
         if self.part == Part::Shard {
             shard::enter(cx)?;
         }
-        if self.replicated {
+        if self.replicated || self.numbered == Numbered::InTxn && self.part != Part::Router {
             cx.member().map_err(|e| cx.unsigned(e))?;
         }
         state::start(cx)?;

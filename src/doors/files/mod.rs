@@ -8,12 +8,14 @@ mod card;
 mod events;
 mod list;
 mod numbers;
+mod rename;
 mod tend;
 pub mod uploads;
 
 pub use card::{Card, Piece};
 pub use list::{Listing, Wanted};
 pub use numbers::Numbers;
+pub use rename::Renamed;
 pub use tend::tend;
 
 use crate::base::clock::now_ms;
@@ -238,6 +240,8 @@ impl Files {
     /// None: it is gone, or was not there.
     pub fn remove_many(&mut self, bucket: &str, keys: &[&str]) -> Vec<Option<Err>> {
         let mut all: Vec<Option<Err>> = keys.iter().map(|_| None).collect();
+        // (one that got another name after its card was read would lose its content)
+        let _names: Vec<_> = keys.iter().map(|k| uploads::hold_place(bucket, k, false)).collect();
         let mut i = 0;
         while i < keys.len() {
             // the cards of files with very many parts are large: fewer of them at a time

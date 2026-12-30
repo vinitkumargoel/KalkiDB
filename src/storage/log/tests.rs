@@ -7,7 +7,7 @@ use crate::types::bson::{hash_bytes, rd32};
 use std::fs::File;
 use std::path::Path;
 use std::time::{Duration, Instant};
-use super::{CHUNK, FEATURES, FORMAT, Log, MAGIC_1, NOTE, OP, PUT, RHDR, SEG, SHDR, SPINS, STAMP, packed};
+use super::{CHUNK, DEL, FEATURES, FORMAT, Log, MAGIC_1, NOTE, OP, PUT, RHDR, SEG, SHDR, SPINS, STAMP, packed};
 use super::memory::{ask, in_memory};
 use super::record::{Fold, Place, checksum, fold, fold_1, rec_size, sum_extras, sum_stamp};
 use super::recover::readable;
@@ -260,6 +260,38 @@ fn cut_entries_are_not_counted() {
     drop(log);
     std::fs::File::options().write(true).open(path).unwrap().set_len(used - 8).unwrap();
     assert_eq!(open(None).entries(), 3);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A server in no set writes groups too, without optimes: all of one is there after a crash, or nothing.
+#[test]
+fn groups_without_a_set() {
+    let dir = std::env::temp_dir().join(format!("kalkidb-alone-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let open = || {
+        let mut all = vec![];
+        let log = Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, r| all.push((r.kind, r.rid)), |_| {}).unwrap();
+        (log, all)
+    };
+    let (log, _) = open();
+    let doc = [5, 0, 0, 0, 0];
+    let write = |log: &Log| {
+        let mut g = log.group(1000, 1, false).unwrap();
+        assert!(!g.put(DEL, 1, 1, &[], 0, 0, &[], false).keep);
+        g.put(PUT, 1, 2, &doc, 0, 0, &[], true);
+    };
+    log.put(PUT, 1, 1, &doc).unwrap();
+    write(&log);
+    log.sync();
+    drop(log);
+    let (log, all) = open();
+    assert_eq!(all, [(PUT, 1), (DEL, 1), (PUT, 2)]);
+    write(&log);
+    log.sync();
+    let (path, used) = (log.path(log.active_slot()), log.segs[log.active_slot()].used.load(Relaxed) as u64);
+    drop(log);
+    std::fs::File::options().write(true).open(path).unwrap().set_len(used - 8).unwrap();
+    assert_eq!(open().1, all);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
