@@ -205,6 +205,24 @@ def lists_that_grow(c, t):
     ask(); settle(c); waits(t, ask, 30); reads(c, ask); assert (ask()["n"], ask()["q"]) == (n, q)
 
 @rule()
+def a_facet_sees_the_same_documents(c, t):
+    """All pipelines of a $facet get the same documents, though others write meanwhile, and columns are worth it for them sooner than for one."""
+    N = 300000; fill(t, N, lambda i: {"_id": i, "a": i % 7, "b": i % 100 / 4, "d": Decimal128(f"{i % 5000}.25")}); stop, n = threading.Event(), [0]
+    ask = lambda: next(iter(t.aggregate([{"$facet": {"all": [{"$count": "n"}], "a": [{"$group": {"_id": "$a", "n": {"$sum": 1}, "d": {"$sum": "$d"}}}, {"$sort": {"_id": 1}}], "b": [{"$group": {"_id": None, "n": {"$sum": 1}}}], "top": [{"$sort": {"b": -1, "_id": -1}}, {"$limit": 3}]}}])))
+    first = ask()
+    for _ in range(4): ask(); settle(c)
+    reads(c, ask); assert ask() == first and [x["_id"] for x in first["top"]] == [N - 1, N - 101, N - 201], first["top"]
+    def write():
+        k = N
+        while not stop.is_set(): t.insert_one({"_id": k, "a": k % 7, "b": k * 1.0, "d": Decimal128(f"{k}.5")}); t.delete_one({"_id": k - N}); k += 1; n[0] += 1
+    w = threading.Thread(target=write); w.start()
+    try:
+        for _ in range(60):
+            x = ask(); assert x["all"][0]["n"] == sum(g["n"] for g in x["a"]) == x["b"][0]["n"], x
+    finally: stop.set(); w.join()
+    assert n[0] > 100, n
+
+@rule()
 def values_nobody_asks_for(c, t):
     """A pattern that takes too long on a value counts only where a document with it is asked."""
     fill(t, 20000, lambda i: {"_id": i, "a": i % 50, "s": f"name {i % 3000}"}); t.insert_one({"_id": -1, "a": 77, "s": "a" * 900 + "!"})

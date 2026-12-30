@@ -32,6 +32,10 @@ ODD = lambda: R.choice([lambda: None, lambda: [INT(), INT()], lambda: [], lambda
 SPAN = lambda: datetime.datetime(R.randrange(1975, 2030), R.randrange(1, 13), 2, R.randrange(24), R.randrange(60), R.randrange(60))
 KINDS = [INT, BIG, REAL, DATE, FAR, SPAN, TEXT, LONG, lambda: R.choice([INT, REAL])(), lambda: R.choice([INT, LONG])(), lambda: R.choice([REAL, WILD])(), lambda: R.choice([TEXT, INT, DATE, ODD, WILD])(), lambda: R.choice([1, 2, 3]), lambda: R.choice([INT, TEXT, lambda: None, lambda: None, lambda: None, MinKey, MaxKey, lambda: True])()]
 KINDS += [lambda: R.randrange(3000), lambda: Int64(10**12 + R.randrange(400))]  # whole numbers close together
+MONEY = lambda: Decimal128(f"{R.randrange(-10**5, 10**5) / 100:.2f}")
+DIGITS = lambda: Decimal128(R.choice(["0", "-0", "0E+5", "0E-7", "1.5", "1.50", "-1.500", "2E+3", "1E-9", str(R.randrange(100)), f"{R.randrange(10**6)}E-{R.randrange(6)}"]))
+HUGE = lambda: Decimal128(R.choice(["9" * 34, "-" + "9" * 34, "1E+40", "1E-40", "123456789012345678901234567890.1", "0E+6000", "NaN", "Infinity", "-Infinity"]))
+KINDS += [MONEY, DIGITS, lambda: R.choice([MONEY, DIGITS, lambda: None])(), lambda: R.choice([DIGITS] * 9 + [HUGE])(), lambda: R.choice([MONEY, INT, REAL])()]
 NAMES = ["a", "b", "c", "d", "o.x", "o.y", "p.q.r"]
 def fresh(): return {**{n: (R.choice(KINDS), R.choice([0, 0, 0, 0.02, 0.3])) for n in NAMES}, "lists": R.choice([0, 0.01, 0.01, 1]), "l": R.choice([0, 1, 1, 1, 1.01]), "keep": R.random() < .4}
 def value(kind): return ODD() if R.random() < kind[1] / 2 else kind[0]()
@@ -71,7 +75,7 @@ def ex():
 LAPSE = lambda: {"$dateDiff": {"startDate": F(), "endDate": F(), "unit": R.choice(["millisecond", "second", "minute", "hour", "hour", "day", "week", "month", "none", None]), **R.choice([{}, {}, {}, {"timezone": "America/St_Johns"}])}}
 def acc():
     return R.choice([lambda: {R.choice(["$sum", "$avg"]): ex()}] * 4 + [lambda: {R.choice(["$min", "$max", "$first", "$last"]): ex()}] * 4 + [lambda: {"$count": {}}, lambda: {R.choice(["$push", "$addToSet"]): ex()}, lambda: {R.choice(["$stdDevPop", "$stdDevSamp"]): ex()},
-                     lambda: {"$top": {"output": F(), "sortBy": {"a": 1}}}, lambda: {R.choice(["$firstN", "$minN"]): {"input": F(), "n": 2}}, lambda: {"$mergeObjects": "$o"}])()
+                     lambda: {"$top": {"output": F(), "sortBy": {"a": 1}}}, lambda: {R.choice(["$firstN", "$minN"]): {"input": F(), "n": 2}}, lambda: {"$mergeObjects": "$o"}, lambda: {"$median": {"input": ex(), "method": "approximate"}}, lambda: {"$percentile": {"input": F(), "p": [0, R.random(), 0.5, 1], "method": "approximate"}}])()
 def bands():
     """$bucket with bounds of one type, as it asks for, which the values need not have."""
     most, kind = R.choice([2, 3, 6, 40]), R.choice([INT, INT, REAL, LONG, BIG, DATE, SPAN, TEXT, lambda: R.choice([INT, LONG, REAL, WILD, lambda: Decimal128(str(INT()))])(), lambda: R.randrange(3000)])
@@ -124,9 +128,19 @@ def query(kinds):
         k = {"p": R.choice([F, ex, lambda: 1])(), "q": F(), **R.choice([{}, {}, {"r": ex()}])}
         then = R.choice(["$_id.p", "$_id.p", "$_id.q", None, {"$type": "$_id.p"}, {"x": "$_id.p"}, "$_id", "$_id.p.x"])
         return ("aggregate", R.choice([[], [], [{"$match": f}]]) + [{"$group": {"_id": k}}, {"$group": {"_id": then, **R.choice([{"n": {"$sum": 1}}, {"n": {"$sum": 1}}, {"n": {"$sum": Int64(3)}, "m": {"$count": {}}}, {}, {"n": {"$sum": 1.5}}, {"n": {"$first": 1}}])}}] + R.choice([[], [{"$sort": {"_id": 1}}]]), {})
+    def facet():
+        """Several pipelines, whose groups are sorted, as those that go to disk come in another order."""
+        def part():
+            k = R.randrange(7)
+            if k < 3: return [{"$group": {"_id": R.choice([None, F(), F(), ex()]), **{f"n{i}": acc() for i in range(R.randrange(4))}}}, {"$sort": {"_id": 1}}]
+            if k == 3: return [{"$count": "n"}]
+            if k == 4: return [g for g in unwound()[1] if "$match" not in g and "$sort" not in g] + [{"$sort": {"_id": 1}}]
+            if k == 5 and R.random() < 0.3: return R.choice([[{"$limit": 3}], [{"$match": leaf(kinds)}, {"$count": "n"}], [{"$sort": {"a": 1}}, {"$project": {"a": 1}}], []])
+            return [{"$sort": sort()}] + R.choice([[], [{"$skip": R.randrange(1, 30)}]]) + [{"$limit": R.randrange(1, 12)}] + R.choice([[], [{"$project": {"a": 1, "o": 1}}]])
+        return ("aggregate", R.choice([[], [{"$match": f}]]) + [{"$facet": {f"p{i}": part() for i in range(R.choice([1, 2, 3, 5]))}}], {})
     def top(): return ("aggregate", [{"$match": f}, {"$sort": sort()}] + R.choice([[], [{"$limit": R.randrange(1, 9)}]]) + R.choice([[], [{"$project": {"a": 1, "o": 1}}]]), {})
     return R.choice([lambda: ("find", f, None, R.choice([0, 0, 1, 5]), R.choice([0, 0, 3]))] * 2 + [lambda: ("find", f, sort(), R.choice([0, 1, 3, 10, 40]), R.choice([0, 0, 0, 4]))] * 3 + [lambda: ("count", f, R.choice([{}, {}, {}, {"limit": 5}, {"skip": 3}]))] * 3
-                    + [lambda: ("distinct", R.choice(NAMES + ["o"]), f)] * 2 + [group] * 6 + [unwound] * 3 + [pairs] * 2 + [top])()
+                    + [lambda: ("distinct", R.choice(NAMES + ["o"]), f)] * 2 + [group] * 6 + [unwound] * 3 + [pairs] * 2 + [facet] * 3 + [top])()
 def write(cs, kinds, n, ids):
     r = R.random()
     if r < 0.4: ops = [pymongo.ReplaceOne({"_id": i}, doc(i, kinds), upsert=True) for i in (R.choice(ids) for _ in range(R.choice([1, 3, 30])))]
@@ -180,6 +194,8 @@ try:
                 b = ask(cs[1], (*q[:2], {"hint": {"$natural": 1}})); beside += 1
                 if alike(a) != alike(b): continue  # an index with all the fields gives null where one is missing, a document does not
             if type(a) == type(b) == list and large(a): a.sort(); b.sort()
+            # a second $group gets the groups of the first in the order they come from disk, so another of two equal keys, such as 7 and 7.0, may stand for both
+            if a != b and q[0] == "aggregate" and sum("$group" in x for x in q[1]) > 1 and type(a) == type(b) == list and large(a) and alike(a) == alike(b): continue
             if a != b:
                 show = lambda a: a if not isinstance(a, list) else [decode(x) for x in a]
                 raise AssertionError((q, n, ixs, *([len(a), len(b)] + [(x, y) for x, y in zip(show(a), show(b)) if repr(x) != repr(y)][:2] if type(a) == type(b) == list else (str(show(a))[:400], str(show(b))[:400]))))
