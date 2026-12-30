@@ -200,7 +200,8 @@ impl Reading<'_> {
             coming.look(self, w, AHEAD - 1);
         }
         let mut over = Over::default();
-        let parts = self.fields.filter(|_| self.covered).and_then(|f| Parts::new(ix, w.m, f, self.lo, self.hi));
+        // (they put null for missing fields, which only the filter of a count would see, if it had to be asked)
+        let parts = self.fields.filter(|_| self.covered).and_then(|f| Parts::new(ix, w.m, f, self.lo, self.hi)).filter(|p| self.nulls || p.tested);
         // Where to go on once the last of a group has been given.
         let mut then = None;
         loop {
