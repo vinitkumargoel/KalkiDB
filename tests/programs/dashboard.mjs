@@ -3,6 +3,7 @@
 // Needs Playwright (`npm install playwright && npx playwright install chromium`).
 // usage: node tests/programs/dashboard.mjs [--binary target/release/kalkidb] [--shots <folder>] [--only <word>]
 import { execFileSync, spawn } from "node:child_process";
+import { createHash, createHmac } from "node:crypto";
 import { createRequire } from "node:module";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -63,6 +64,15 @@ async function begin(server, screen) {
   if (screen) await p.screen(screen);
   return p;
 }
+/** The page for another user, who is signed in. */
+async function openAs(server, user, pwd) {
+  const p = await open(server);
+  p.refused = true;
+  await p.evaluate(([user, pwd]) => api("signin", { user, db: "admin", pwd }), [user, pwd]);
+  await p.reload();
+  await p.waitForSelector(".who");
+  return p;
+}
 const freePort = () => new Promise(r => { const s = createServer().listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => r(port)) }) });
 /** Files as a person would have them: a real image and a real PDF, and pages that would run a script. */
 async function samples() {
@@ -75,6 +85,14 @@ async function samples() {
 }
 /** Chooses files for the button "Upload files". */
 async function choose(p, paths) { const [c] = await Promise.all([p.waitForEvent("filechooser"), p.click("[data-act=upload]")]); await c.setFiles(paths) }
+/** Asks the door for programs something that the dashboard has no button for, signed as programs sign it. */
+async function s3(port, key, method, path, query, body = "") {
+  const sha = d => createHash("sha256").update(d).digest("hex"), mac = (k, d) => createHmac("sha256", k).update(d).digest(), time = new Date().toISOString().replace(/[-:]|\.\d+/g, ""), scope = `${time.slice(0, 8)}/us-east-1/s3/aws4_request`;
+  const asked = `${method}\n${path}\n${query}\nhost:localhost:${port}\nx-amz-content-sha256:${sha(body)}\nx-amz-date:${time}\n\nhost;x-amz-content-sha256;x-amz-date\n${sha(body)}`;
+  const sign = createHmac("sha256", scope.split("/").reduce(mac, "AWS4" + key.secret)).update(`AWS4-HMAC-SHA256\n${time}\n${scope}\n${sha(asked)}`).digest("hex");
+  const r = await fetch(`http://localhost:${port}${path}?${query}`, { method, body: body || undefined, headers: { "x-amz-content-sha256": sha(body), "x-amz-date": time, Authorization: `AWS4-HMAC-SHA256 Credential=${key.id}/${scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=${sign}` } });
+  if (!r.ok) throw Error(await r.text());
+}
 const stored = (p, n) => p.waitForSelector(`.ups:has-text('${n} of ${n} file')`);
 const names = p => p.locator("main .col tbody tr td.cut:nth-child(2)").allTextContents();
 
@@ -773,7 +791,7 @@ const tests = {
     await p.click("tr[data-act=folder]:has-text('a/')");
     await p.waitForSelector(".path b:text('a')");
     await p.click("th button:text('Size')");
-    await p.waitForFunction(() => document.querySelectorAll("main .col tbody tr[data-act]").length === 2);
+    await p.waitForSelector("text=All files in this folder and those in it, in this order");
     same(await names(p), ["b/invoice.txt", "Invoice (1).pdf"]);
     await ended(p);
   },
@@ -981,6 +999,84 @@ const tests = {
     same(Object.entries(await take(["a/", "z.txt"], "box.zip")).sort(), Object.entries(clean(all)));
     p.refused = true;
     same(await p.evaluate(async () => (await fetch("/file?zip=0123")).status), 404);
+    p.wrong = p.wrong.filter(w => !/404/.test(w));
+    await ended(p);
+  },
+  async "older versions and deleted files are seen and brought back"() {
+    const free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`), p = await begin(server), html = "<script>alert(1)</script><img src=x onerror=alert(1)>";
+    const key = await p.evaluate(async () => { await askFiles("make", { bucket: "box" }); F.bucket = "box"; const k = await askS3Keys("create", { label: "all", access: [{ bucket: null, level: "manage" }] }); return { id: k.id, secret: k.secret } });
+    const put = (k, body, type = "text/plain") => p.evaluate(async ([k, body, type]) => { const r = await fetch(fileUrl(k, "&type=" + type), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body }); if (!r.ok) throw Error(await r.text()) }, [k, body, type]);
+    const now = k => p.evaluate(async k => { const r = await fetch(fileUrl(k)); return r.ok ? r.text() : r.status }, k);
+    await p.screen("files");
+    same(await p.locator("[data-act=goners]").count(), 0);
+    await s3(free, key, "PUT", "/box", "versioning=", '<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>');
+    await put("a/note.txt", "the first");
+    await put("a/note.txt", html, "text/html");
+    await put("a/note.txt", "the third one");
+    await put("a/note.txt.old", "another file");
+    for (let i = 0; i < 5; i++) await put(`many/${i}`, "x");
+    await p.evaluate(() => newFolder());
+    await p.click("tr[data-act=folder]:has-text('a/')");
+    const open = async () => { await p.evaluate(() => closeSide()); await p.click(`tr:has(td.cut[title="a/note.txt"])`); await p.waitForSelector("#olds .did") }, rows = () => p.locator("#olds .did").count(), nth = n => p.locator("#olds .did").nth(n);
+    await open();
+    same([await rows(), /The file now.*Shown above/s.test(await nth(0).innerText())], [3, true]);
+    await p.shot("files-versions");
+    // each can be looked at and downloaded, and a page among them is only text
+    await nth(1).locator("text=Look").click();
+    await p.waitForSelector("#side >> text=An older version");
+    if (await p.locator("#look [data-act=astext]").count()) await p.click("#look [data-act=astext]");
+    await p.waitForSelector("#look pre:has-text('alert')");
+    same([await p.textContent("#look pre"), await p.locator("#look pre *").count()], [html, 0]);
+    await p.shot("files-version-old");
+    const [d] = await Promise.all([p.waitForEvent("download"), nth(2).locator("text=Download").click()]);
+    same(readFileSync(await d.path(), "utf8"), "the first");
+    // the first is the file again, and what was there becomes older
+    await nth(2).locator("text=Bring back").click();
+    await p.toast("It is the file now");
+    await p.waitForFunction(() => document.querySelectorAll("#olds .did").length === 4);
+    same(await now("a/note.txt"), "the first");
+    await nth(1).locator("text=Delete").click();
+    await p.click("dialog button.danger");
+    await p.waitForSelector("dialog", { state: "hidden" });
+    await open();
+    same([await rows(), await now("a/note.txt")], [3, "the first"]);
+    // deleted: gone from the list, there among the deleted, and back with one press
+    await p.click("#side >> [data-act=delfile]");
+    await p.waitForSelector("dialog:has-text('it can be brought back')");
+    await p.click("dialog button.danger");
+    await p.waitForFunction(() => document.querySelectorAll("tr[data-act=file]").length === 1);
+    p.refused = true;
+    same(await now("a/note.txt"), 404);
+    await p.click("[data-act=goners]");
+    await p.waitForSelector("tr[data-act=gonefile]");
+    same(await names(p), ["note.txt"]);
+    await p.click("tr[data-act=gonefile]");
+    await p.waitForSelector("#side:has-text('This file was deleted') #olds .did:nth-of-type(4)");
+    await p.shot("files-deleted");
+    await p.click("#side >> [data-act=undelete]");
+    await p.toast("The file is there again");
+    same(await now("a/note.txt"), "the first");
+    await p.click("[data-act=goners]");
+    // a whole folder: deleted, and all of it back
+    await p.evaluate(() => { openFolder(""); return newFolder() });
+    await p.check('tr:has(td.cut[title="many/"]) input');
+    await p.click("[data-act=delfiles]");
+    await p.waitForSelector("dialog:has-text('can be brought back')");
+    await p.fill("dialog [name=name]", "box");
+    await p.click("dialog button.danger");
+    await p.waitForFunction(() => document.querySelectorAll("tr[data-act=folder]").length === 1);
+    await p.click("[data-act=goners]");
+    await p.waitForFunction(() => document.querySelectorAll("tr[data-act=gonefile]").length === 5);
+    for (const i of [0, 1, 2, 3, 4]) await p.check(`tr:has(td.cut[title="many/${i}"]) input`);
+    await p.click("[data-act=undeletes]");
+    await p.waitForSelector("text=No deleted files");
+    same([await now("many/0"), await now("many/4")], ["x", "x"]);
+    // someone who may only see files looks at versions, and changes none
+    await p.run(`{ createUser: "looks", pwd: "a long password", roles: [{ role: "read", db: "kalkidb_files" }] }`);
+    const q = await openAs(server, "looks", "a long password");
+    const ids = await q.evaluate(async () => (await askFiles("versions", { bucket: "box", key: "a/note.txt" })).files.map(f => f.version));
+    same(await q.evaluate(async v => { const no = (...d) => askFiles(...d).then(() => "yes", e => /may not change/.test(e.message) ? "no" : e.message); return [await no("bringBack", { bucket: "box", key: "a/note.txt", version: v }), await no("endVersion", { bucket: "box", key: "a/note.txt", version: v }), await no("undelete", { bucket: "box", keys: ["a/note.txt"] }), (await fetch(`/file?bucket=box&key=a/note.txt&version=${v}`)).status, (await fetch(`/file?bucket=box&key=a/note.txt&version=00`)).status > 399] }, ids[1]), ["no", "no", "no", 200, true]);
+    await q.context().close();
     p.wrong = p.wrong.filter(w => !/404/.test(w));
     await ended(p);
   },
