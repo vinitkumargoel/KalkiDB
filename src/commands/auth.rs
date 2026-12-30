@@ -30,6 +30,10 @@ static KEYS: std::sync::OnceLock<Vec<Key>> = std::sync::OnceLock::new();
 fn keys() -> &'static [Key] {
     KEYS.get().map_or(&[], |k| k)
 }
+/// The keys of --keyFile as they stand there.
+pub fn key_texts() -> impl Iterator<Item = &'static str> {
+    keys().iter().map(|k| &k.text[..])
+}
 /// Every member uses the same salt for all keys: when it is sent, the key is not known yet. Keys are random already.
 const KEY_SALT: &[u8; 28] = b"kalkidb: members' keys      ";
 use crate::storage::txn::MEMBER;

@@ -101,6 +101,9 @@ impl Parser {
                 _ => {}
             }
         }
+        let named = |c: u32| c == '\r' as u32 || c == '\n' as u32;
+        // PCRE2 does not count [^\n], which it reads as a character's opposite
+        self.names_newline |= !(neg && sets.is_empty() && singles.len() == 1 && singles[0].0 == singles[0].1) && singles.iter().any(|s| named(s.0) || named(s.1));
         let mut plain = ranges(singles);
         if self.o.i {
             plain = uni::caseless(&plain);

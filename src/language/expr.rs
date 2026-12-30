@@ -18,7 +18,7 @@ use std::rc::Rc;
 
 // what is set around reading and evaluating, for those who do either
 pub use crate::language::context::{
-    Named, apart, cluster_time, early, failed, folding, from_store, giving, ignored, now, roles, scoped, set_cluster_time, set_given, set_known, set_now, set_roles, stamp, to_store, trying, within,
+    Named, apart, cluster_time, early, failed, folding, from_store, giving, ignored, now, roles, scoped, set_cluster_time, set_in_txn, in_txn, updates, updating, set_given, set_known, set_now, set_roles, stamp, to_store, trying, within,
 };
 
 #[derive(Debug, Clone)]
@@ -28,7 +28,7 @@ pub enum Ex {
     Path(Option<String>, Vec<Box<[u8]>>),
     /// A path from a variable of an operator around this: how many operators up, and its position there.
     Var(u32, u32, Vec<Box<[u8]>>),
-    /// A path from a value that is held in place of a field, see `held`: how many steps up, and its position there.
+    /// A path from a value that is held in place of a field, see `held`: how many steps up, or FIELD, and its position there.
     Held(u32, u32, Vec<Box<[u8]>>),
     Now,
     /// $$CLUSTER_TIME in what the catalog holds, which is read once and used by many commands.
@@ -56,8 +56,12 @@ impl<'a> Scope<'a> {
         Scope { vars, up: c.vars }
     }
 }
+/// Stands for the number of steps up to the fields of the document itself, however many there are.
+pub const FIELD: usize = u32::MAX as usize;
 /// Values that stand for the fields of a document, computed one step after the other.
 pub struct Held<'a> {
+    /// The document's own fields.
+    pub first: &'a [V<'a>],
     pub v: &'a [V<'a>],
     pub up: Option<&'a Held<'a>>,
 }
@@ -357,6 +361,16 @@ pub fn merge(a: &[u8], b: &[u8]) -> Vec<u8> {
     o
 }
 
+thread_local! {
+    /// Has a variable got its value since `binds` began to look?
+    static BOUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Does this put any variable's value in place of its name?
+pub fn binds(f: impl FnOnce()) -> bool {
+    let was = BOUND.replace(false);
+    f();
+    BOUND.replace(was)
+}
 impl Ex {
     /// Does it give the same each time, and need no more than the document?
     pub fn steady(&self) -> bool {
@@ -405,6 +419,9 @@ impl Ex {
                 }
             }
             Ex::Held(up, at, _) => {
+                if *up == FIELD as u32 {
+                    return Ok(c.held.and_then(|h| h.first.get(*at as usize)).map_or(El::MISSING, |v| v.el()));
+                }
                 let mut h = c.held;
                 for _ in 0..*up {
                     h = h.and_then(|h| h.up);
@@ -498,6 +515,21 @@ impl Ex {
             _ => return self.eval(c),
         })
     }
+    /// The same, but a field without a value keeps its place.
+    pub fn place<'a>(&'a self, c: &Ctx<'a>, key: &[u8], o: &mut Vec<u8>) -> Res<()> {
+        let from = o.len();
+        if let Ex::Obj(f) = self {
+            let d = o.begin_el(DOC, key);
+            f.iter().try_for_each(|(k, x)| x.place(c, k, o))?;
+            o.end(d);
+            return Ok(());
+        }
+        self.put(c, key, o)?;
+        if o.len() == from {
+            holes::keep(o, key);
+        }
+        Ok(())
+    }
     /// Writes the value as a field, unless there is none.
     pub fn put<'a>(&'a self, c: &Ctx<'a>, key: &[u8], o: &mut Vec<u8>) -> Res<()> {
         if let Ex::Obj(f) = self {
@@ -558,14 +590,17 @@ impl Ex {
     pub fn draws(&self) -> bool {
         matches!(self, Ex::Js(_)) || matches!(self, Ex::Call(f) if !f.op.pure) || self.parts().into_iter().any(Ex::draws)
     }
-    /// Replaces variables with fixed values, before a sub-pipeline runs.
+    /// Replaces variables with fixed values, before a sub-pipeline runs. What is computed from nothing else is a value then as well,
+    /// which an index can look for.
     pub fn bind(&mut self, vars: &[(String, V<'static>)]) {
         let each = |v: &mut [Ex]| v.iter_mut().for_each(|x| x.bind(vars));
         match self {
             Ex::Path(Some(n), segs) => {
                 if let Some((_, v)) = vars.iter().rev().find(|v| v.0 == *n) {
                     *self = Ex::Const(resolve_v(v.clone(), segs));
+                    BOUND.set(true);
                 }
+                return;
             }
             Ex::Const(_) | Ex::Path(..) | Ex::Var(..) | Ex::Held(..) | Ex::Now | Ex::ClusterTime | Ex::Meta(_) => {}
             Ex::Obj(f) => f.iter_mut().for_each(|x| x.1.bind(vars)),
@@ -573,6 +608,18 @@ impl Ex {
             Ex::Compare(_, a) => each(&mut a[..]),
             Ex::Call(f) => each(&mut f.args),
             Ex::Js(f) => f.bind(vars),
+        }
+        let pure = match self {
+            Ex::Call(f) => f.op.pure,
+            Ex::Arr(_) | Ex::Obj(_) | Ex::And(_) | Ex::Or(_) | Ex::Compare(..) => true,
+            _ => false,
+        };
+        // one that fails stays, to fail when it is reached
+        if pure
+            && self.parts().iter().all(|x| matches!(x, Ex::Const(_)))
+            && let Ok(v) = self.run(EMPTY)
+        {
+            *self = Ex::Const(v);
         }
     }
     /// Reads held values in place of the document's fields. `at` tells how many steps up a field is, and its position there.

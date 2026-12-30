@@ -45,6 +45,8 @@ pub struct Cur {
     pub(super) needs: Vec<(rights::Place, rights::Acts)>,
     /// The id of the session it was opened in.
     pub session: Option<Vec<u8>>,
+    /// Whose session that is, where a router has opened it for a user.
+    pub(super) acts_for: Option<Vec<u8>>,
     pub used: Instant,
     pub(super) born: Instant,
     /// Batches so far. 0: it was never kept.
@@ -106,6 +108,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         ids: cx.sess.ids.clone(),
         needs: vec![],
         session: get(opt_doc(cx.body, "lsid"), b"id").map(|i| i.v.to_vec()),
+        acts_for: get(cx.body, b"lsid").filter(|s| s.t == DOC && get(s.v, b"uid").is_some()).map(|s| txn::owner(&cx.sess.users, s.v)),
         used: Instant::now(),
         born: Instant::now(),
         batches: 0,
@@ -374,6 +377,10 @@ impl Cur {
             }
         })
     }
+    /// How a session's key names its user.
+    pub fn uid(&self) -> Vec<u8> {
+        self.acts_for.clone().unwrap_or_else(|| txn::user_of(&self.owner))
+    }
     fn summary(&self) -> &str {
         if self.plan.is_empty() { "QUEUED_DATA" } else { &self.plan }
     }
@@ -386,7 +393,7 @@ impl Cur {
             if let Some(s) = &self.session {
                 let x = o.begin_el(DOC, b"lsid");
                 o.raw(BIN, b"id", s);
-                o.raw(BIN, b"uid", &[&[32, 0, 0, 0, 0][..], &txn::user_of(&self.owner)].concat());
+                o.raw(BIN, b"uid", &[&[32, 0, 0, 0, 0][..], &self.uid()].concat());
                 o.end(x);
             }
             if !self.owner.is_empty() {
@@ -398,6 +405,16 @@ impl Cur {
     }
 }
 pub(super) fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    read_on(cx, o).map_err(|e| {
+        // it was not the command that somebody ended, but its cursor: while it was reading, or waiting for more
+        let ended = e.code == INTERRUPTED && cx.srv.ops.find(|i| i.conn == cx.sess.id).is_some_and(|i| i.cursor_killed.load(SeqCst));
+        if ended || e.code == CURSOR_NOT_FOUND && cx.waited() {
+            return fault(CURSOR_KILLED, "Executor error during getMore :: caused by :: operation was interrupted");
+        }
+        e
+    })
+}
+fn read_on(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let id = match cx.arg {
         e if e.t == I64 => e.as_i64().unwrap(),
         e if e.t == NULL => return err(IDL_FAILED_TO_PARSE, "BSON field 'getMore.getMore' is missing but a required field"),
@@ -485,20 +502,28 @@ fn is_for(cx: &Cx, id: i64, c: &Cur) -> Res<()> {
         return err(UNAUTHORIZED, format!("not authorized for getMore with cursor id {id}"));
     }
     let mine = get(opt_doc(cx.body, "lsid"), b"id").map(|i| i.v);
+    let router = crate::sharding::router::on();
     if c.session.as_deref() != mine {
+        if cx.srv.auth {
+            let user = crate::base::base64::base64(&txn::user_of(&cx.sess.users));
+            let show = |s: Option<&[u8]>| s.map_or("none".into(), |s| format!("{} - {user} -  - ", crate::base::hash::uuid_text(&s[5.min(s.len())..])));
+            return err(UNAUTHORIZED, format!("Cursor session id ({}) is not the same as the operation context's session id ({})", show(c.session.as_deref()), show(mine)));
+        }
         let show = |s: &[u8]| hex(&s[5.min(s.len())..]);
+        let [new, old, other] = if router { [50799, 50800, 50801] } else { [50736, 50737, 50738] };
         return match (&c.session, mine) {
-            (None, Some(m)) => err(50736, format!("Cannot run getMore on cursor {id}, which was not created in a session, in session {}", show(m))),
-            (Some(s), None) => err(50737, format!("Cannot run getMore on cursor {id}, which was created in session {}, without an lsid", show(s))),
-            (s, m) => err(50738, format!("Cannot run getMore on cursor {id}, which was created in session {}, in session {}", show(s.as_deref().unwrap_or(&[])), show(m.unwrap_or(&[])))),
+            (None, Some(m)) => err(new, format!("Cannot run getMore on cursor {id}, which was not created in a session, in session {}", show(m))),
+            (Some(s), None) => err(old, format!("Cannot run getMore on cursor {id}, which was created in session {}, without an lsid", show(s))),
+            (s, m) => err(other, format!("Cannot run getMore on cursor {id}, which was created in session {}, in session {}", show(s.as_deref().unwrap_or(&[])), show(m.unwrap_or(&[])))),
         };
     }
     let mine = txn_number(cx.body);
     if c.txn != mine {
+        let [new, old, other] = if router { [50802, 50803, 50804] } else { [50739, 50740, 50741] };
         return match (c.txn, mine) {
-            (None, m) => err(50739, format!("Cannot run getMore on cursor {id}, which was not created in a transaction, in transaction {}", m.unwrap_or(-1))),
-            (Some(t), None) => err(50740, format!("Cannot run getMore on cursor {id}, which was created in transaction {t}, without a txnNumber")),
-            (Some(t), Some(m)) => err(50741, format!("Cannot run getMore on cursor {id}, which was created in transaction {t}, in transaction {m}")),
+            (None, m) => err(new, format!("Cannot run getMore on cursor {id}, which was not created in a transaction, in transaction {}", m.unwrap_or(-1))),
+            (Some(t), None) => err(old, format!("Cannot run getMore on cursor {id}, which was created in transaction {t}, without a txnNumber")),
+            (Some(t), Some(m)) => err(other, format!("Cannot run getMore on cursor {id}, which was created in transaction {t}, in transaction {m}")),
         };
     }
     let api = cx.api();
@@ -543,6 +568,14 @@ fn resume(cx: &mut Cx, id: i64, cur: &mut Cur) -> Res<()> {
     cur.batches += 1;
     if cur.view.is_some() {
         cx.run.view = cur.view.clone();
+    }
+    if let Kind::Find(c, _) = &mut cur.kind {
+        c.move_on();
+    }
+    // whoever waits at the end for what a majority has must come to see what it gets
+    if cur.tails && cur.view.as_ref().is_some_and(|v| !v.told && v.txn.is_none()) {
+        cx.common_view(0, false)?;
+        cur.view = cx.run.view.clone();
     }
     collation::set(cur.rule);
     Ok(())
@@ -666,6 +699,7 @@ pub(super) fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             drop(c);
             gone.push(V::i64(id));
         } else if let Some(i) = user(id) {
+            i.cursor_killed.store(true, SeqCst);
             i.killed.store(true, SeqCst); // with the table locked, so that the cursor does not come back
             gone.push(V::i64(id));
         } else {

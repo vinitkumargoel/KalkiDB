@@ -1,0 +1,8 @@
+{
+  "name": "kalkidb-ad-bidding",
+  "private": true,
+  "type": "module",
+  "description": "A real-time ad bidding platform that runs the same on KalkiDB and MongoDB, to find where they differ",
+  "engines": { "node": ">=22" },
+  "dependencies": { "mongodb": "^8.0.0" }
+}

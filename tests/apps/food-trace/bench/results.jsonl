@@ -1,0 +1,256 @@
+{"db": "mongo", "size": "empty, pass 1", "own_mb": 91, "rss_mb": 176, "disk_mb": 201, "disk_used_mb": 201}
+{"clients":1,"db":"mongo","n":1,"op":"fill: documents loaded, in batches of 2,000 by one client","ops":32955.31415040837,"p50":0,"p99":0,"repeat":0}
+{"db": "mongo", "size": "filled, pass 1", "own_mb": 1081, "rss_mb": 1168, "disk_mb": 960, "disk_used_mb": 961}
+{"clients":16,"db":"mongo","n":76098,"op":"read one lot by id","ops":50729.283243965154,"p50":0.202,"p99":2.48,"repeat":0}
+{"clients":16,"db":"mongo","n":33006,"op":"next lots to sell (by site, first expired first out, 10)","ops":21997.56996364916,"p50":0.6,"p99":2.963,"repeat":0}
+{"clients":16,"db":"mongo","n":47898,"op":"events of one lot, across all chains","ops":31919.03206332944,"p50":0.39,"p99":2.927,"repeat":0}
+{"clients":8,"db":"mongo","n":2551,"op":"recall forwards, all lots reached ($graphLookup, $lookup)","ops":1695.2092456379992,"p50":3.568,"p99":16.858,"repeat":0}
+{"clients":8,"db":"mongo","n":2583,"op":"recall backwards, all sources ($graphLookup, $lookup)","ops":1718.1566702350424,"p50":3.622,"p99":16.259,"repeat":0}
+{"clients":4,"db":"mongo","n":2021,"op":"check one site's chain of 500 events ($setWindowFields)","ops":1345.0507776801076,"p50":2.607,"p99":8.065,"repeat":0}
+{"clients":4,"db":"mongo","n":1016,"op":"fetch and hash one site's chain of 500 events","ops":675.1658932772051,"p50":5.578,"p99":11.609,"repeat":0}
+{"clients":4,"db":"mongo","n":1700,"op":"temperatures of one lot, minutes too warm","ops":1131.191662487174,"p50":3.437,"p99":6.882,"repeat":0}
+{"clients":1,"db":"mongo","n":3,"op":"report: temperatures of all lots, minutes too warm","ops":0.600164038635532,"p50":1669.862,"p99":1678.712,"repeat":0}
+{"clients":1,"db":"mongo","n":3,"op":"report: mass balance of all lots ($group, $lookup)","ops":1.770771066997077,"p50":562.19,"p99":573.658,"repeat":0}
+{"clients":1,"db":"mongo","n":62,"op":"report: sites without valid papers, and their stock","ops":41.11127042244132,"p50":24.236,"p99":25.784,"repeat":0}
+{"clients":1,"db":"mongo","n":3,"op":"report: movements by day and kind of site, saved ($lookup, $merge)","ops":1.5155941673916498,"p50":659.172,"p99":661.813,"repeat":0}
+{"clients":1,"db":"mongo","n":16,"op":"report: overview of stock and tags ($facet)","ops":10.141866122078206,"p50":98.652,"p99":101.89,"repeat":0}
+{"clients":16,"db":"mongo","n":76106,"op":"read one lot by id","ops":50718.923615127824,"p50":0.196,"p99":2.739,"repeat":1}
+{"clients":16,"db":"mongo","n":34958,"op":"next lots to sell (by site, first expired first out, 10)","ops":23296.58284172793,"p50":0.575,"p99":2.723,"repeat":1}
+{"clients":16,"db":"mongo","n":51415,"op":"events of one lot, across all chains","ops":34268.3224443792,"p50":0.379,"p99":2.777,"repeat":1}
+{"clients":8,"db":"mongo","n":2840,"op":"recall forwards, all lots reached ($graphLookup, $lookup)","ops":1886.4068836453798,"p50":3.177,"p99":15.071,"repeat":1}
+{"clients":8,"db":"mongo","n":2783,"op":"recall backwards, all sources ($graphLookup, $lookup)","ops":1847.0792447510264,"p50":3.384,"p99":14.425,"repeat":1}
+{"clients":4,"db":"mongo","n":2431,"op":"check one site's chain of 500 events ($setWindowFields)","ops":1619.1874698276472,"p50":2.473,"p99":3.895,"repeat":1}
+{"clients":4,"db":"mongo","n":1054,"op":"fetch and hash one site's chain of 500 events","ops":701.4356947200602,"p50":5.357,"p99":11.357,"repeat":1}
+{"clients":4,"db":"mongo","n":1801,"op":"temperatures of one lot, minutes too warm","ops":1198.0776520106906,"p50":3.266,"p99":5.36,"repeat":1}
+{"clients":1,"db":"mongo","n":3,"op":"report: temperatures of all lots, minutes too warm","ops":0.5769098393939793,"p50":1729.753,"p99":1747.117,"repeat":1}
+{"clients":1,"db":"mongo","n":3,"op":"report: mass balance of all lots ($group, $lookup)","ops":1.5938538547202465,"p50":622.351,"p99":640.988,"repeat":1}
+{"clients":1,"db":"mongo","n":58,"op":"report: sites without valid papers, and their stock","ops":38.38741348615386,"p50":26.033,"p99":27.729,"repeat":1}
+{"clients":1,"db":"mongo","n":3,"op":"report: movements by day and kind of site, saved ($lookup, $merge)","ops":1.5205488846547368,"p50":659.228,"p99":659.387,"repeat":1}
+{"clients":1,"db":"mongo","n":15,"op":"report: overview of stock and tags ($facet)","ops":9.79653279308825,"p50":101.713,"p99":105.746,"repeat":1}
+{"clients":16,"db":"mongo","n":79840,"op":"read one lot by id","ops":53213.94026904364,"p50":0.199,"p99":2.203,"repeat":2}
+{"clients":16,"db":"mongo","n":33722,"op":"next lots to sell (by site, first expired first out, 10)","ops":22466.019984881852,"p50":0.603,"p99":2.754,"repeat":2}
+{"clients":16,"db":"mongo","n":47088,"op":"events of one lot, across all chains","ops":31376.470529676044,"p50":0.411,"p99":2.793,"repeat":2}
+{"clients":8,"db":"mongo","n":2671,"op":"recall forwards, all lots reached ($graphLookup, $lookup)","ops":1775.2045457172976,"p50":3.432,"p99":16.176,"repeat":2}
+{"clients":8,"db":"mongo","n":2712,"op":"recall backwards, all sources ($graphLookup, $lookup)","ops":1801.6769750192764,"p50":3.573,"p99":14.627,"repeat":2}
+{"clients":4,"db":"mongo","n":2298,"op":"check one site's chain of 500 events ($setWindowFields)","ops":1529.8904279693113,"p50":2.598,"p99":4.242,"repeat":2}
+{"clients":4,"db":"mongo","n":1081,"op":"fetch and hash one site's chain of 500 events","ops":719.3091136174576,"p50":5.254,"p99":10.798,"repeat":2}
+{"clients":4,"db":"mongo","n":1726,"op":"temperatures of one lot, minutes too warm","ops":1148.4017229469719,"p50":3.405,"p99":6.729,"repeat":2}
+{"clients":1,"db":"mongo","n":3,"op":"report: temperatures of all lots, minutes too warm","ops":0.5857838838969938,"p50":1709.367,"p99":1710.341,"repeat":2}
+{"clients":1,"db":"mongo","n":3,"op":"report: mass balance of all lots ($group, $lookup)","ops":1.6427560673618302,"p50":611.418,"p99":611.959,"repeat":2}
+{"clients":1,"db":"mongo","n":60,"op":"report: sites without valid papers, and their stock","ops":39.495821514548844,"p50":25.199,"p99":28.678,"repeat":2}
+{"clients":1,"db":"mongo","n":3,"op":"report: movements by day and kind of site, saved ($lookup, $merge)","ops":1.5310549924122931,"p50":652.49,"p99":655.994,"repeat":2}
+{"clients":1,"db":"mongo","n":16,"op":"report: overview of stock and tags ($facet)","ops":10.243519155269421,"p50":98.062,"p99":100.136,"repeat":2}
+{"clients":16,"db":"mongo","n":21223,"op":"insert one lot","ops":14137.742150552092,"p50":0.954,"p99":4.401,"repeat":0}
+{"clients":16,"db":"mongo","n":11655,"op":"take some of a lot (findAndModify, pipeline)","ops":7760.825483242264,"p50":1.875,"p99":7,"repeat":0}
+{"clients":16,"db":"mongo","n":2540,"op":"mix two lots (transaction over 5 collections)","ops":1681.4942217351024,"p50":7.547,"p99":41.808,"repeat":0}
+{"clients":8,"db":"mongo","n":1678,"op":"upload of 50 scans, half of them sent before","ops":1115.1771932190688,"p50":6.462,"p99":17.861,"repeat":0}
+{"clients":8,"db":"mongo","n":2402,"op":"last place of 20 lots (one bulkWrite, pipeline updates)","ops":1598.3597586907163,"p50":3.909,"p99":18.627,"repeat":0}
+{"clients":8,"db":"mongo","n":266,"op":"insert 200 temperatures (time series)","ops":175.0085316659187,"p50":40.578,"p99":106.876,"repeat":0}
+{"clients":4,"db":"mongo","n":1405,"op":"the same while 4,000 new temperatures arrive each second","ops":934.6969741249113,"p50":3.475,"p99":13.729,"repeat":0}
+{"clients":16,"db":"mongo","n":18501,"op":"insert one lot","ops":12327.36864818238,"p50":1.001,"p99":9.953,"repeat":1}
+{"clients":16,"db":"mongo","n":10346,"op":"take some of a lot (findAndModify, pipeline)","ops":6886.920837025016,"p50":2.013,"p99":8.622,"repeat":1}
+{"clients":16,"db":"mongo","n":2519,"op":"mix two lots (transaction over 5 collections)","ops":1672.3155969457523,"p50":7.893,"p99":50.213,"repeat":1}
+{"clients":8,"db":"mongo","n":1583,"op":"upload of 50 scans, half of them sent before","ops":1045.8895323706067,"p50":6.254,"p99":22.414,"repeat":1}
+{"clients":8,"db":"mongo","n":3164,"op":"last place of 20 lots (one bulkWrite, pipeline updates)","ops":2105.315692028134,"p50":3.362,"p99":14.823,"repeat":1}
+{"clients":8,"db":"mongo","n":212,"op":"insert 200 temperatures (time series)","ops":140.20408263667517,"p50":50.342,"p99":201.028,"repeat":1}
+{"clients":4,"db":"mongo","n":1414,"op":"the same while 4,000 new temperatures arrive each second","ops":940.3158150681526,"p50":3.47,"p99":12.294,"repeat":1}
+{"clients":16,"db":"mongo","n":19017,"op":"insert one lot","ops":12673.490763537338,"p50":1.011,"p99":6.171,"repeat":2}
+{"clients":16,"db":"mongo","n":9607,"op":"take some of a lot (findAndModify, pipeline)","ops":6389.919614006446,"p50":2.027,"p99":13.927,"repeat":2}
+{"clients":16,"db":"mongo","n":2330,"op":"mix two lots (transaction over 5 collections)","ops":1542.0610561722042,"p50":8.047,"p99":63.844,"repeat":2}
+{"clients":8,"db":"mongo","n":1594,"op":"upload of 50 scans, half of them sent before","ops":1053.0459907570255,"p50":6.115,"p99":26.111,"repeat":2}
+{"clients":8,"db":"mongo","n":3362,"op":"last place of 20 lots (one bulkWrite, pipeline updates)","ops":2236.7426650550015,"p50":3.12,"p99":13.818,"repeat":2}
+{"clients":8,"db":"mongo","n":238,"op":"insert 200 temperatures (time series)","ops":156.290185518834,"p50":42.842,"p99":157.523,"repeat":2}
+{"clients":4,"db":"mongo","n":1352,"op":"the same while 4,000 new temperatures arrive each second","ops":899.4734602781207,"p50":3.512,"p99":13.705,"repeat":2}
+{"db": "mongo", "size": "after the run, pass 1", "own_mb": 1545, "rss_mb": 1637, "disk_mb": 988, "disk_used_mb": 988}
+{"db": "kalki", "size": "empty, pass 1", "own_mb": 1, "rss_mb": 11, "disk_mb": 1, "disk_used_mb": 1}
+{"clients":1,"db":"kalki","n":1,"op":"fill: documents loaded, in batches of 2,000 by one client","ops":128673.25128449626,"p50":0,"p99":0,"repeat":0}
+{"db": "kalki", "size": "filled, pass 1", "own_mb": 62, "rss_mb": 80, "disk_mb": 274, "disk_used_mb": 274}
+{"clients":16,"db":"kalki","n":101362,"op":"read one lot by id","ops":67562.01820107386,"p50":0.156,"p99":1.544,"repeat":0}
+{"clients":16,"db":"kalki","n":36095,"op":"next lots to sell (by site, first expired first out, 10)","ops":24059.457130234718,"p50":0.483,"p99":3.167,"repeat":0}
+{"clients":16,"db":"kalki","n":74171,"op":"events of one lot, across all chains","ops":49440.04929791024,"p50":0.191,"p99":2.41,"repeat":0}
+{"clients":8,"db":"kalki","n":9019,"op":"recall forwards, all lots reached ($graphLookup, $lookup)","ops":6003.658661140757,"p50":0.928,"p99":6.164,"repeat":0}
+{"clients":8,"db":"kalki","n":9473,"op":"recall backwards, all sources ($graphLookup, $lookup)","ops":6304.358214813046,"p50":0.952,"p99":5.835,"repeat":0}
+{"clients":4,"db":"kalki","n":3081,"op":"check one site's chain of 500 events ($setWindowFields)","ops":2052.7366815271057,"p50":1.977,"p99":2.281,"repeat":0}
+{"clients":4,"db":"kalki","n":1085,"op":"fetch and hash one site's chain of 500 events","ops":721.3995266773372,"p50":5.189,"p99":11.542,"repeat":0}
+{"clients":4,"db":"kalki","n":2883,"op":"temperatures of one lot, minutes too warm","ops":1920.9301110816116,"p50":1.875,"p99":4.744,"repeat":0}
+{"clients":1,"db":"kalki","n":3,"op":"report: temperatures of all lots, minutes too warm","ops":1.5927525503125963,"p50":629.831,"p99":630.649,"repeat":0}
+{"clients":1,"db":"kalki","n":11,"op":"report: mass balance of all lots ($group, $lookup)","ops":7.191957082187026,"p50":138.577,"p99":144.873,"repeat":0}
+{"clients":1,"db":"kalki","n":519,"op":"report: sites without valid papers, and their stock","ops":345.5590617993172,"p50":2.849,"p99":3.322,"repeat":0}
+{"clients":1,"db":"kalki","n":21,"op":"report: movements by day and kind of site, saved ($lookup, $merge)","ops":13.5329925319824,"p50":73.905,"p99":75.624,"repeat":0}
+{"clients":1,"db":"kalki","n":24,"op":"report: overview of stock and tags ($facet)","ops":15.85494811103567,"p50":63.132,"p99":64.494,"repeat":0}
+{"clients":16,"db":"kalki","n":97175,"op":"read one lot by id","ops":64770.19327468331,"p50":0.156,"p99":1.681,"repeat":1}
+{"clients":16,"db":"kalki","n":36477,"op":"next lots to sell (by site, first expired first out, 10)","ops":24307.952988254987,"p50":0.477,"p99":3.048,"repeat":1}
+{"clients":16,"db":"kalki","n":73430,"op":"events of one lot, across all chains","ops":48946.33710706171,"p50":0.19,"p99":2.569,"repeat":1}
+{"clients":8,"db":"kalki","n":9267,"op":"recall forwards, all lots reached ($graphLookup, $lookup)","ops":6173.894878512959,"p50":0.925,"p99":5.491,"repeat":1}
+{"clients":8,"db":"kalki","n":9957,"op":"recall backwards, all sources ($graphLookup, $lookup)","ops":6632.6896740880275,"p50":0.938,"p99":4.987,"repeat":1}
+{"clients":4,"db":"kalki","n":3488,"op":"check one site's chain of 500 events ($setWindowFields)","ops":2323.689614167075,"p50":1.715,"p99":2.069,"repeat":1}
+{"clients":4,"db":"kalki","n":1071,"op":"fetch and hash one site's chain of 500 events","ops":711.7989113444387,"p50":5.267,"p99":12.016,"repeat":1}
+{"clients":4,"db":"kalki","n":2844,"op":"temperatures of one lot, minutes too warm","ops":1895.2562850082081,"p50":1.726,"p99":6.521,"repeat":1}
+{"clients":1,"db":"kalki","n":3,"op":"report: temperatures of all lots, minutes too warm","ops":1.5972827766542765,"p50":627.107,"p99":630.393,"repeat":1}
+{"clients":1,"db":"kalki","n":11,"op":"report: mass balance of all lots ($group, $lookup)","ops":7.224042067509361,"p50":138.081,"p99":145.183,"repeat":1}
+{"clients":1,"db":"kalki","n":558,"op":"report: sites without valid papers, and their stock","ops":371.8376341223594,"p50":2.638,"p99":3.152,"repeat":1}
+{"clients":1,"db":"kalki","n":21,"op":"report: movements by day and kind of site, saved ($lookup, $merge)","ops":13.491999729872175,"p50":73.992,"p99":75.773,"repeat":1}
+{"clients":1,"db":"kalki","n":24,"op":"report: overview of stock and tags ($facet)","ops":15.71009076096475,"p50":63.501,"p99":65.533,"repeat":1}
+{"clients":16,"db":"kalki","n":104411,"op":"read one lot by id","ops":69603.61812420991,"p50":0.155,"p99":1.334,"repeat":2}
+{"clients":16,"db":"kalki","n":36421,"op":"next lots to sell (by site, first expired first out, 10)","ops":24276.583410074647,"p50":0.484,"p99":2.649,"repeat":2}
+{"clients":16,"db":"kalki","n":74740,"op":"events of one lot, across all chains","ops":49822.47755953847,"p50":0.191,"p99":2.3,"repeat":2}
+{"clients":8,"db":"kalki","n":9664,"op":"recall forwards, all lots reached ($graphLookup, $lookup)","ops":6434.670190486666,"p50":0.908,"p99":5.402,"repeat":2}
+{"clients":8,"db":"kalki","n":9702,"op":"recall backwards, all sources ($graphLookup, $lookup)","ops":6463.991833799665,"p50":0.96,"p99":4.891,"repeat":2}
+{"clients":4,"db":"kalki","n":3805,"op":"check one site's chain of 500 events ($setWindowFields)","ops":2534.7939676428227,"p50":1.563,"p99":1.832,"repeat":2}
+{"clients":4,"db":"kalki","n":1072,"op":"fetch and hash one site's chain of 500 events","ops":712.4682726646173,"p50":5.318,"p99":10.906,"repeat":2}
+{"clients":4,"db":"kalki","n":2591,"op":"temperatures of one lot, minutes too warm","ops":1725.2758785880017,"p50":1.693,"p99":9.544,"repeat":2}
+{"clients":1,"db":"kalki","n":3,"op":"report: temperatures of all lots, minutes too warm","ops":1.6566053870497879,"p50":603.333,"p99":604.523,"repeat":2}
+{"clients":1,"db":"kalki","n":13,"op":"report: mass balance of all lots ($group, $lookup)","ops":8.069344249965978,"p50":122.597,"p99":132.84,"repeat":2}
+{"clients":1,"db":"kalki","n":556,"op":"report: sites without valid papers, and their stock","ops":370.22599061911,"p50":2.649,"p99":3.151,"repeat":2}
+{"clients":1,"db":"kalki","n":24,"op":"report: movements by day and kind of site, saved ($lookup, $merge)","ops":15.508390553651147,"p50":64.314,"p99":65.958,"repeat":2}
+{"clients":1,"db":"kalki","n":24,"op":"report: overview of stock and tags ($facet)","ops":15.709626654203069,"p50":63.656,"p99":65.153,"repeat":2}
+{"clients":16,"db":"kalki","n":48285,"op":"insert one lot","ops":32187.412711391433,"p50":0.419,"p99":1.845,"repeat":0}
+{"clients":16,"db":"kalki","n":43767,"op":"take some of a lot (findAndModify, pipeline)","ops":29170.73199544041,"p50":0.496,"p99":1.572,"repeat":0}
+{"clients":16,"db":"kalki","n":6799,"op":"mix two lots (transaction over 5 collections)","ops":4514.741298686603,"p50":3.127,"p99":12.14,"repeat":0}
+{"clients":8,"db":"kalki","n":7728,"op":"upload of 50 scans, half of them sent before","ops":5147.916062093508,"p50":1.343,"p99":4.805,"repeat":0}
+{"clients":8,"db":"kalki","n":8177,"op":"last place of 20 lots (one bulkWrite, pipeline updates)","ops":5447.082165320186,"p50":1.379,"p99":3.337,"repeat":0}
+{"clients":8,"db":"kalki","n":2785,"op":"insert 200 temperatures (time series)","ops":1852.3026983133898,"p50":3.934,"p99":9.819,"repeat":0}
+{"clients":4,"db":"kalki","n":2291,"op":"the same while 4,000 new temperatures arrive each second","ops":1525.2378141845513,"p50":2.233,"p99":7.496,"repeat":0}
+{"clients":16,"db":"kalki","n":53590,"op":"insert one lot","ops":35723.1647248287,"p50":0.361,"p99":1.849,"repeat":1}
+{"clients":16,"db":"kalki","n":43747,"op":"take some of a lot (findAndModify, pipeline)","ops":29157.334704967085,"p50":0.452,"p99":2.341,"repeat":1}
+{"clients":16,"db":"kalki","n":6593,"op":"mix two lots (transaction over 5 collections)","ops":4368.861261222511,"p50":3.208,"p99":12.754,"repeat":1}
+{"clients":8,"db":"kalki","n":7447,"op":"upload of 50 scans, half of them sent before","ops":4959.964851452516,"p50":1.398,"p99":4.672,"repeat":1}
+{"clients":8,"db":"kalki","n":8443,"op":"last place of 20 lots (one bulkWrite, pipeline updates)","ops":5625.88002951634,"p50":1.312,"p99":3.445,"repeat":1}
+{"clients":8,"db":"kalki","n":2711,"op":"insert 200 temperatures (time series)","ops":1802.6689154966928,"p50":3.971,"p99":10.15,"repeat":1}
+{"clients":4,"db":"kalki","n":2132,"op":"the same while 4,000 new temperatures arrive each second","ops":1418.364610156822,"p50":2.513,"p99":7.551,"repeat":1}
+{"clients":16,"db":"kalki","n":48139,"op":"insert one lot","ops":32083.956471385205,"p50":0.402,"p99":2.273,"repeat":2}
+{"clients":16,"db":"kalki","n":44134,"op":"take some of a lot (findAndModify, pipeline)","ops":29417.07150044452,"p50":0.479,"p99":1.956,"repeat":2}
+{"clients":16,"db":"kalki","n":6740,"op":"mix two lots (transaction over 5 collections)","ops":4461.499310328993,"p50":3.062,"p99":12.868,"repeat":2}
+{"clients":8,"db":"kalki","n":7468,"op":"upload of 50 scans, half of them sent before","ops":4974.015000997833,"p50":1.377,"p99":4.949,"repeat":2}
+{"clients":8,"db":"kalki","n":9119,"op":"last place of 20 lots (one bulkWrite, pipeline updates)","ops":6074.569319946462,"p50":1.198,"p99":3.595,"repeat":2}
+{"clients":8,"db":"kalki","n":2648,"op":"insert 200 temperatures (time series)","ops":1761.9940069899367,"p50":3.974,"p99":10.948,"repeat":2}
+{"clients":4,"db":"kalki","n":1779,"op":"the same while 4,000 new temperatures arrive each second","ops":1185.1332409528968,"p50":2.88,"p99":10.386,"repeat":2}
+{"db": "kalki", "size": "after the run, pass 1", "own_mb": 168, "rss_mb": 1142, "disk_mb": 1135, "disk_used_mb": 1135}
+{"db": "kalki", "size": "empty, pass 2", "own_mb": 1, "rss_mb": 12, "disk_mb": 1, "disk_used_mb": 1}
+{"clients":1,"db":"kalki","n":1,"op":"fill: documents loaded, in batches of 2,000 by one client","ops":138306.73564635133,"p50":0,"p99":0,"repeat":0}
+{"db": "kalki", "size": "filled, pass 2", "own_mb": 62, "rss_mb": 82, "disk_mb": 271, "disk_used_mb": 271}
+{"clients":16,"db":"kalki","n":102501,"op":"read one lot by id","ops":68331.24488420626,"p50":0.155,"p99":1.518,"repeat":0}
+{"clients":16,"db":"kalki","n":37431,"op":"next lots to sell (by site, first expired first out, 10)","ops":24941.503807762234,"p50":0.487,"p99":2.657,"repeat":0}
+{"clients":16,"db":"kalki","n":74358,"op":"events of one lot, across all chains","ops":49567.967976258245,"p50":0.191,"p99":2.302,"repeat":0}
+{"clients":8,"db":"kalki","n":9837,"op":"recall forwards, all lots reached ($graphLookup, $lookup)","ops":6554.735313571135,"p50":0.886,"p99":5.34,"repeat":0}
+{"clients":8,"db":"kalki","n":9942,"op":"recall backwards, all sources ($graphLookup, $lookup)","ops":6621.279815920377,"p50":0.938,"p99":4.647,"repeat":0}
+{"clients":4,"db":"kalki","n":7839,"op":"check one site's chain of 500 events ($setWindowFields)","ops":5223.939692115935,"p50":0.758,"p99":1.039,"repeat":0}
+{"clients":4,"db":"kalki","n":1058,"op":"fetch and hash one site's chain of 500 events","ops":704.1052109624094,"p50":5.352,"p99":11.361,"repeat":0}
+{"clients":4,"db":"kalki","n":2972,"op":"temperatures of one lot, minutes too warm","ops":1979.3237655006958,"p50":1.62,"p99":5.047,"repeat":0}
+{"clients":1,"db":"kalki","n":3,"op":"report: temperatures of all lots, minutes too warm","ops":1.6064320777874852,"p50":625.903,"p99":628.124,"repeat":0}
+{"clients":1,"db":"kalki","n":11,"op":"report: mass balance of all lots ($group, $lookup)","ops":7.250698366338494,"p50":137.553,"p99":141.677,"repeat":0}
+{"clients":1,"db":"kalki","n":623,"op":"report: sites without valid papers, and their stock","ops":415.0683442941201,"p50":2.339,"p99":2.893,"repeat":0}
+{"clients":1,"db":"kalki","n":20,"op":"report: movements by day and kind of site, saved ($lookup, $merge)","ops":13.311598714040192,"p50":74.346,"p99":78.78,"repeat":0}
+{"clients":1,"db":"kalki","n":24,"op":"report: overview of stock and tags ($facet)","ops":15.830663790359065,"p50":63.215,"p99":64.025,"repeat":0}
+{"clients":16,"db":"kalki","n":105026,"op":"read one lot by id","ops":70013.19312649553,"p50":0.152,"p99":1.35,"repeat":1}
+{"clients":16,"db":"kalki","n":37170,"op":"next lots to sell (by site, first expired first out, 10)","ops":24769.49670958927,"p50":0.493,"p99":2.646,"repeat":1}
+{"clients":16,"db":"kalki","n":75404,"op":"events of one lot, across all chains","ops":50258.11598988768,"p50":0.189,"p99":2.208,"repeat":1}
+{"clients":8,"db":"kalki","n":9675,"op":"recall forwards, all lots reached ($graphLookup, $lookup)","ops":6443.558370401404,"p50":0.91,"p99":5.195,"repeat":1}
+{"clients":8,"db":"kalki","n":10116,"op":"recall backwards, all sources ($graphLookup, $lookup)","ops":6735.530178568933,"p50":0.918,"p99":4.701,"repeat":1}
+{"clients":4,"db":"kalki","n":6655,"op":"check one site's chain of 500 events ($setWindowFields)","ops":4433.197783975592,"p50":1.213,"p99":1.431,"repeat":1}
+{"clients":4,"db":"kalki","n":1072,"op":"fetch and hash one site's chain of 500 events","ops":713.0396869349236,"p50":5.355,"p99":11.353,"repeat":1}
+{"clients":4,"db":"kalki","n":3073,"op":"temperatures of one lot, minutes too warm","ops":2047.0563388800526,"p50":1.677,"p99":5.606,"repeat":1}
+{"clients":1,"db":"kalki","n":3,"op":"report: temperatures of all lots, minutes too warm","ops":1.6322976547268089,"p50":613.191,"p99":631.809,"repeat":1}
+{"clients":1,"db":"kalki","n":13,"op":"report: mass balance of all lots ($group, $lookup)","ops":8.313022530378266,"p50":119.336,"p99":128.609,"repeat":1}
+{"clients":1,"db":"kalki","n":627,"op":"report: sites without valid papers, and their stock","ops":417.8843828134486,"p50":2.334,"p99":2.807,"repeat":1}
+{"clients":1,"db":"kalki","n":23,"op":"report: movements by day and kind of site, saved ($lookup, $merge)","ops":15.27008699477443,"p50":64.593,"p99":68.863,"repeat":1}
+{"clients":1,"db":"kalki","n":24,"op":"report: overview of stock and tags ($facet)","ops":15.852713851778892,"p50":63.023,"p99":63.85,"repeat":1}
+{"clients":16,"db":"kalki","n":100739,"op":"read one lot by id","ops":67156.45066507401,"p50":0.152,"p99":1.775,"repeat":2}
+{"clients":16,"db":"kalki","n":37598,"op":"next lots to sell (by site, first expired first out, 10)","ops":25062.925554783906,"p50":0.471,"p99":2.724,"repeat":2}
+{"clients":16,"db":"kalki","n":73340,"op":"events of one lot, across all chains","ops":48890.05603731693,"p50":0.188,"p99":2.611,"repeat":2}
+{"clients":8,"db":"kalki","n":9883,"op":"recall forwards, all lots reached ($graphLookup, $lookup)","ops":6587.124054432856,"p50":0.878,"p99":5.246,"repeat":2}
+{"clients":8,"db":"kalki","n":9758,"op":"recall backwards, all sources ($graphLookup, $lookup)","ops":6499.2211667839165,"p50":0.931,"p99":5.437,"repeat":2}
+{"clients":4,"db":"kalki","n":7462,"op":"check one site's chain of 500 events ($setWindowFields)","ops":4971.946620738655,"p50":1.031,"p99":1.207,"repeat":2}
+{"clients":4,"db":"kalki","n":1075,"op":"fetch and hash one site's chain of 500 events","ops":715.2527426472873,"p50":5.257,"p99":11.265,"repeat":2}
+{"clients":4,"db":"kalki","n":3424,"op":"temperatures of one lot, minutes too warm","ops":2281.016079332018,"p50":1.569,"p99":4.401,"repeat":2}
+{"clients":1,"db":"kalki","n":3,"op":"report: temperatures of all lots, minutes too warm","ops":1.7052698076212771,"p50":587.32,"p99":592.413,"repeat":2}
+{"clients":1,"db":"kalki","n":13,"op":"report: mass balance of all lots ($group, $lookup)","ops":8.463598206367966,"p50":117.01,"p99":126.87,"repeat":2}
+{"clients":1,"db":"kalki","n":632,"op":"report: sites without valid papers, and their stock","ops":420.95020690568555,"p50":2.317,"p99":2.797,"repeat":2}
+{"clients":1,"db":"kalki","n":24,"op":"report: movements by day and kind of site, saved ($lookup, $merge)","ops":15.348110739496757,"p50":64.207,"p99":69.322,"repeat":2}
+{"clients":1,"db":"kalki","n":24,"op":"report: overview of stock and tags ($facet)","ops":15.833389088853744,"p50":63.148,"p99":63.94,"repeat":2}
+{"clients":16,"db":"kalki","n":50003,"op":"insert one lot","ops":33322.381057105966,"p50":0.402,"p99":1.866,"repeat":0}
+{"clients":16,"db":"kalki","n":44873,"op":"take some of a lot (findAndModify, pipeline)","ops":29912.26062627276,"p50":0.475,"p99":1.769,"repeat":0}
+{"clients":16,"db":"kalki","n":7363,"op":"mix two lots (transaction over 5 collections)","ops":4900.948336298671,"p50":2.78,"p99":12.186,"repeat":0}
+{"clients":8,"db":"kalki","n":8561,"op":"upload of 50 scans, half of them sent before","ops":5703.66604337498,"p50":1.296,"p99":3.483,"repeat":0}
+{"clients":8,"db":"kalki","n":8928,"op":"last place of 20 lots (one bulkWrite, pipeline updates)","ops":5949.06770849253,"p50":1.224,"p99":3.542,"repeat":0}
+{"clients":8,"db":"kalki","n":2885,"op":"insert 200 temperatures (time series)","ops":1917.8315617119983,"p50":3.714,"p99":10.226,"repeat":0}
+{"clients":4,"db":"kalki","n":2585,"op":"the same while 4,000 new temperatures arrive each second","ops":1721.479426233105,"p50":2.004,"p99":6.326,"repeat":0}
+{"clients":16,"db":"kalki","n":54097,"op":"insert one lot","ops":36058.24517397778,"p50":0.351,"p99":1.939,"repeat":1}
+{"clients":16,"db":"kalki","n":40805,"op":"take some of a lot (findAndModify, pipeline)","ops":27198.086477942645,"p50":0.477,"p99":2.908,"repeat":1}
+{"clients":16,"db":"kalki","n":7380,"op":"mix two lots (transaction over 5 collections)","ops":4883.074981304903,"p50":2.812,"p99":12.239,"repeat":1}
+{"clients":8,"db":"kalki","n":8199,"op":"upload of 50 scans, half of them sent before","ops":5462.821741236591,"p50":1.351,"p99":3.629,"repeat":1}
+{"clients":8,"db":"kalki","n":9021,"op":"last place of 20 lots (one bulkWrite, pipeline updates)","ops":6010.196839596256,"p50":1.18,"p99":4.365,"repeat":1}
+{"clients":8,"db":"kalki","n":3048,"op":"insert 200 temperatures (time series)","ops":2024.905929716521,"p50":3.644,"p99":9.088,"repeat":1}
+{"clients":4,"db":"kalki","n":2088,"op":"the same while 4,000 new temperatures arrive each second","ops":1391.228809408939,"p50":2.466,"p99":8.777,"repeat":1}
+{"clients":16,"db":"kalki","n":51373,"op":"insert one lot","ops":34243.523997061806,"p50":0.367,"p99":2.405,"repeat":2}
+{"clients":16,"db":"kalki","n":39694,"op":"take some of a lot (findAndModify, pipeline)","ops":26458.699361088802,"p50":0.518,"p99":2.377,"repeat":2}
+{"clients":16,"db":"kalki","n":6662,"op":"mix two lots (transaction over 5 collections)","ops":4430.535612963482,"p50":3.094,"p99":12.447,"repeat":2}
+{"clients":8,"db":"kalki","n":6818,"op":"upload of 50 scans, half of them sent before","ops":4541.090568196318,"p50":1.581,"p99":4.886,"repeat":2}
+{"clients":8,"db":"kalki","n":8372,"op":"last place of 20 lots (one bulkWrite, pipeline updates)","ops":5578.426653217212,"p50":1.312,"p99":3.943,"repeat":2}
+{"clients":8,"db":"kalki","n":2496,"op":"insert 200 temperatures (time series)","ops":1652.6672332913968,"p50":4.291,"p99":11.13,"repeat":2}
+{"clients":4,"db":"kalki","n":1864,"op":"the same while 4,000 new temperatures arrive each second","ops":1242.410411236613,"p50":2.881,"p99":9.544,"repeat":2}
+{"db": "kalki", "size": "after the run, pass 2", "own_mb": 169, "rss_mb": 1158, "disk_mb": 1074, "disk_used_mb": 1075}
+{"db": "mongo", "size": "empty, pass 2", "own_mb": 84, "rss_mb": 167, "disk_mb": 201, "disk_used_mb": 201}
+{"clients":1,"db":"mongo","n":1,"op":"fill: documents loaded, in batches of 2,000 by one client","ops":34121.89987239792,"p50":0,"p99":0,"repeat":0}
+{"db": "mongo", "size": "filled, pass 2", "own_mb": 1122, "rss_mb": 1209, "disk_mb": 962, "disk_used_mb": 962}
+{"clients":16,"db":"mongo","n":80021,"op":"read one lot by id","ops":53329.47016511278,"p50":0.193,"p99":2.527,"repeat":0}
+{"clients":16,"db":"mongo","n":34672,"op":"next lots to sell (by site, first expired first out, 10)","ops":23104.806028356295,"p50":0.561,"p99":2.982,"repeat":0}
+{"clients":16,"db":"mongo","n":54027,"op":"events of one lot, across all chains","ops":36009.30490516316,"p50":0.36,"p99":2.69,"repeat":0}
+{"clients":8,"db":"mongo","n":2749,"op":"recall forwards, all lots reached ($graphLookup, $lookup)","ops":1821.8523164972157,"p50":3.37,"p99":15.674,"repeat":0}
+{"clients":8,"db":"mongo","n":2843,"op":"recall backwards, all sources ($graphLookup, $lookup)","ops":1888.0095805429103,"p50":3.466,"p99":13.701,"repeat":0}
+{"clients":4,"db":"mongo","n":2364,"op":"check one site's chain of 500 events ($setWindowFields)","ops":1573.597515238934,"p50":2.516,"p99":4.103,"repeat":0}
+{"clients":4,"db":"mongo","n":1029,"op":"fetch and hash one site's chain of 500 events","ops":683.847267493755,"p50":5.439,"p99":12.891,"repeat":0}
+{"clients":4,"db":"mongo","n":1738,"op":"temperatures of one lot, minutes too warm","ops":1156.7316412502266,"p50":3.47,"p99":5.429,"repeat":0}
+{"clients":1,"db":"mongo","n":3,"op":"report: temperatures of all lots, minutes too warm","ops":0.6092995256488645,"p50":1641.738,"p99":1650.147,"repeat":0}
+{"clients":1,"db":"mongo","n":3,"op":"report: mass balance of all lots ($group, $lookup)","ops":1.8460242427558406,"p50":545.816,"p99":552.064,"repeat":0}
+{"clients":1,"db":"mongo","n":64,"op":"report: sites without valid papers, and their stock","ops":42.23419292348623,"p50":23.617,"p99":25.427,"repeat":0}
+{"clients":1,"db":"mongo","n":3,"op":"report: movements by day and kind of site, saved ($lookup, $merge)","ops":1.5376899398437858,"p50":647.778,"p99":655.646,"repeat":0}
+{"clients":1,"db":"mongo","n":17,"op":"report: overview of stock and tags ($facet)","ops":10.81177344711514,"p50":92.534,"p99":96.947,"repeat":0}
+{"clients":16,"db":"mongo","n":78175,"op":"read one lot by id","ops":52110.040736026975,"p50":0.191,"p99":2.556,"repeat":1}
+{"clients":16,"db":"mongo","n":36051,"op":"next lots to sell (by site, first expired first out, 10)","ops":24031.20541112274,"p50":0.54,"p99":2.612,"repeat":1}
+{"clients":16,"db":"mongo","n":53512,"op":"events of one lot, across all chains","ops":35662.93408440926,"p50":0.359,"p99":2.771,"repeat":1}
+{"clients":8,"db":"mongo","n":2801,"op":"recall forwards, all lots reached ($graphLookup, $lookup)","ops":1859.8862471260593,"p50":3.253,"p99":15.345,"repeat":1}
+{"clients":8,"db":"mongo","n":2791,"op":"recall backwards, all sources ($graphLookup, $lookup)","ops":1852.2894898711786,"p50":3.467,"p99":14.118,"repeat":1}
+{"clients":4,"db":"mongo","n":2404,"op":"check one site's chain of 500 events ($setWindowFields)","ops":1600.4169690688038,"p50":2.452,"p99":4.603,"repeat":1}
+{"clients":4,"db":"mongo","n":1043,"op":"fetch and hash one site's chain of 500 events","ops":694.2264586676336,"p50":5.413,"p99":11.054,"repeat":1}
+{"clients":4,"db":"mongo","n":1824,"op":"temperatures of one lot, minutes too warm","ops":1212.3667615077343,"p50":3.191,"p99":6.42,"repeat":1}
+{"clients":1,"db":"mongo","n":3,"op":"report: temperatures of all lots, minutes too warm","ops":0.6032134506378644,"p50":1657.382,"p99":1660.326,"repeat":1}
+{"clients":1,"db":"mongo","n":3,"op":"report: mass balance of all lots ($group, $lookup)","ops":1.7348318342698679,"p50":575.89,"p99":586.701,"repeat":1}
+{"clients":1,"db":"mongo","n":63,"op":"report: sites without valid papers, and their stock","ops":41.34332861458299,"p50":24.105,"p99":26.154,"repeat":1}
+{"clients":1,"db":"mongo","n":3,"op":"report: movements by day and kind of site, saved ($lookup, $merge)","ops":1.5282560257610662,"p50":653.836,"p99":655.853,"repeat":1}
+{"clients":1,"db":"mongo","n":16,"op":"report: overview of stock and tags ($facet)","ops":10.308590305249652,"p50":96.859,"p99":98.705,"repeat":1}
+{"clients":16,"db":"mongo","n":79455,"op":"read one lot by id","ops":52803.95932281236,"p50":0.19,"p99":2.616,"repeat":2}
+{"clients":16,"db":"mongo","n":34892,"op":"next lots to sell (by site, first expired first out, 10)","ops":23257.81171300979,"p50":0.553,"p99":2.803,"repeat":2}
+{"clients":16,"db":"mongo","n":53874,"op":"events of one lot, across all chains","ops":35903.8540373459,"p50":0.368,"p99":2.574,"repeat":2}
+{"clients":8,"db":"mongo","n":2736,"op":"recall forwards, all lots reached ($graphLookup, $lookup)","ops":1821.7282659887758,"p50":3.418,"p99":15.758,"repeat":2}
+{"clients":8,"db":"mongo","n":2783,"op":"recall backwards, all sources ($graphLookup, $lookup)","ops":1851.8008861098135,"p50":3.397,"p99":14.575,"repeat":2}
+{"clients":4,"db":"mongo","n":2569,"op":"check one site's chain of 500 events ($setWindowFields)","ops":1710.1248146678029,"p50":2.339,"p99":3.606,"repeat":2}
+{"clients":4,"db":"mongo","n":1031,"op":"fetch and hash one site's chain of 500 events","ops":685.6389448911228,"p50":5.533,"p99":10.753,"repeat":2}
+{"clients":4,"db":"mongo","n":1857,"op":"temperatures of one lot, minutes too warm","ops":1236.1281130685015,"p50":3.174,"p99":5.226,"repeat":2}
+{"clients":1,"db":"mongo","n":3,"op":"report: temperatures of all lots, minutes too warm","ops":0.5958505963118443,"p50":1670.933,"p99":1694.544,"repeat":2}
+{"clients":1,"db":"mongo","n":3,"op":"report: mass balance of all lots ($group, $lookup)","ops":1.81336830674432,"p50":547.108,"p99":564.284,"repeat":2}
+{"clients":1,"db":"mongo","n":64,"op":"report: sites without valid papers, and their stock","ops":42.58415846855134,"p50":23.421,"p99":24.639,"repeat":2}
+{"clients":1,"db":"mongo","n":3,"op":"report: movements by day and kind of site, saved ($lookup, $merge)","ops":1.539260945345175,"p50":649.69,"p99":650.634,"repeat":2}
+{"clients":1,"db":"mongo","n":17,"op":"report: overview of stock and tags ($facet)","ops":10.995486740768918,"p50":91.109,"p99":94.759,"repeat":2}
+{"clients":16,"db":"mongo","n":21765,"op":"insert one lot","ops":14499.768441396087,"p50":0.946,"p99":2.885,"repeat":0}
+{"clients":16,"db":"mongo","n":12165,"op":"take some of a lot (findAndModify, pipeline)","ops":8099.155042417919,"p50":1.81,"p99":5.84,"repeat":0}
+{"clients":16,"db":"mongo","n":2997,"op":"mix two lots (transaction over 5 collections)","ops":1985.9857132283016,"p50":7.041,"p99":31.916,"repeat":0}
+{"clients":8,"db":"mongo","n":1779,"op":"upload of 50 scans, half of them sent before","ops":1182.9925553154685,"p50":5.537,"p99":25.126,"repeat":0}
+{"clients":8,"db":"mongo","n":2740,"op":"last place of 20 lots (one bulkWrite, pipeline updates)","ops":1824.018358603651,"p50":3.48,"p99":19.621,"repeat":0}
+{"clients":8,"db":"mongo","n":277,"op":"insert 200 temperatures (time series)","ops":182.22563738649907,"p50":38.866,"p99":107.778,"repeat":0}
+{"clients":4,"db":"mongo","n":1542,"op":"the same while 4,000 new temperatures arrive each second","ops":1025.885513855133,"p50":3.204,"p99":11.492,"repeat":0}
+{"clients":16,"db":"mongo","n":21180,"op":"insert one lot","ops":14108.922285607974,"p50":0.91,"p99":6.605,"repeat":1}
+{"clients":16,"db":"mongo","n":11435,"op":"take some of a lot (findAndModify, pipeline)","ops":7609.5058618006715,"p50":1.811,"p99":9.28,"repeat":1}
+{"clients":16,"db":"mongo","n":2741,"op":"mix two lots (transaction over 5 collections)","ops":1811.5914370771934,"p50":7.216,"p99":40.303,"repeat":1}
+{"clients":8,"db":"mongo","n":1799,"op":"upload of 50 scans, half of them sent before","ops":1196.043410214073,"p50":5.568,"p99":22.933,"repeat":1}
+{"clients":8,"db":"mongo","n":3385,"op":"last place of 20 lots (one bulkWrite, pipeline updates)","ops":2253.318981260203,"p50":3.115,"p99":12.994,"repeat":1}
+{"clients":8,"db":"mongo","n":257,"op":"insert 200 temperatures (time series)","ops":169.3626560015817,"p50":40.609,"p99":203.365,"repeat":1}
+{"clients":4,"db":"mongo","n":1422,"op":"the same while 4,000 new temperatures arrive each second","ops":946.0841707241648,"p50":3.178,"p99":14.777,"repeat":1}
+{"clients":16,"db":"mongo","n":20632,"op":"insert one lot","ops":13743.270142360734,"p50":0.949,"p99":5.443,"repeat":2}
+{"clients":16,"db":"mongo","n":10077,"op":"take some of a lot (findAndModify, pipeline)","ops":6687.040748879338,"p50":2,"p99":8.941,"repeat":2}
+{"clients":16,"db":"mongo","n":2645,"op":"mix two lots (transaction over 5 collections)","ops":1756.3653192531826,"p50":7.401,"p99":50.825,"repeat":2}
+{"clients":8,"db":"mongo","n":1658,"op":"upload of 50 scans, half of them sent before","ops":1102.9699965804073,"p50":5.934,"p99":22.925,"repeat":2}
+{"clients":8,"db":"mongo","n":3409,"op":"last place of 20 lots (one bulkWrite, pipeline updates)","ops":2270.3275164418915,"p50":3.014,"p99":14.242,"repeat":2}
+{"clients":8,"db":"mongo","n":242,"op":"insert 200 temperatures (time series)","ops":158.94488591072704,"p50":43.478,"p99":118.767,"repeat":2}
+{"clients":4,"db":"mongo","n":1579,"op":"the same while 4,000 new temperatures arrive each second","ops":1051.5829802601297,"p50":3.142,"p99":12.949,"repeat":2}
+{"db": "mongo", "size": "after the run, pass 2", "own_mb": 1585, "rss_mb": 1677, "disk_mb": 985, "disk_used_mb": 985}

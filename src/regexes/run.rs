@@ -3,7 +3,7 @@ use crate::base::work;
 use crate::regexes::parse::VERTICAL;
 use crate::regexes::program::{Inst, One, Star};
 use crate::regexes::tree::{At, How, Nl, Verb};
-use crate::regexes::{Regex, Tries};
+use crate::regexes::{Regex, Tries, scripts};
 use crate::types::bson::memchr;
 use crate::types::search;
 use crate::types::unicode as uni;
@@ -80,6 +80,11 @@ pub(super) fn char_before(s: &[u8], i: usize) -> Option<char> {
     if i == 0 { None } else { char_at(s, before(s, i)).map(|c| c.0) }
 }
 
+thread_local!(static ENDLESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+/// Has a search on this thread been given up, since this was last asked, because the pattern called itself without end?
+pub fn endless() -> bool {
+    ENDLESS.take()
+}
 impl Machine<'_> {
     fn tell(&mut self) -> bool {
         let n = self.steps - self.told;
@@ -469,6 +474,12 @@ impl Machine<'_> {
                     self.set(*r, h);
                 }
                 Inst::AtomicEnd(r) => self.cut(self.regs[*r as usize] as usize),
+                Inst::Script(r) => {
+                    let from = self.regs[*r as usize] as usize;
+                    self.steps += i.saturating_sub(from) / 4;
+                    // a look behind may have ended before it began
+                    ok = s.get(from..i).is_none_or(scripts::one_script);
+                }
                 Inst::Behind(n) => {
                     for _ in 0..*n {
                         if i == 0 {
@@ -503,7 +514,9 @@ impl Machine<'_> {
                 }
                 Inst::Call(group, to) => {
                     if !self.enter(*group, pc, i) {
-                        self.stop(); // it would go on for ever
+                        // it would go on for ever: PCRE2 gives up on the whole text then, and that is no match
+                        ENDLESS.set(true);
+                        self.then = Some(usize::MAX);
                         return None;
                     }
                     pc = *to;
@@ -727,6 +740,10 @@ impl Regex {
                 Some(n) if n > i => n,
                 _ => char_at(b, i).map_or(b.len() + 1, |c| c.1),
             };
+            // no match begins inside a newline of two characters, unless the pattern names one of them
+            if matches!(self.nl, Nl::CrLf | Nl::AnyCrLf | Nl::Any) && !self.names_newline && b[i.min(b.len()) - 1] == b'\r' && b.get(i) == Some(&b'\n') {
+                i += 1;
+            }
         }
         m.tell();
         m.stack.clear();

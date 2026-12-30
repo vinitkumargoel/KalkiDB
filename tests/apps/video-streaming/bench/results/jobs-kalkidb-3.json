@@ -1,0 +1,42 @@
+[
+ {
+  "Name": "load all data, documents",
+  "Clients": 4,
+  "Count": 973750,
+  "Errors": 0,
+  "PerSec": 295475.5364242298,
+  "P50": 0,
+  "P99": 0,
+  "Example": ""
+ },
+ {
+  "Name": "build 21 indexes, seconds",
+  "Clients": 1,
+  "Count": 1,
+  "Errors": 0,
+  "PerSec": 1.6570406359157241,
+  "P50": 603.485502,
+  "P99": 603.485502,
+  "Example": ""
+ },
+ {
+  "Name": "take and finish a pipeline job",
+  "Clients": 8,
+  "Count": 46,
+  "Errors": 0,
+  "PerSec": 6.974745292453206,
+  "P50": 652.316797,
+  "P99": 4348.9480140000005,
+  "Example": ""
+ },
+ {
+  "Name": "one worker alone: a pipeline job",
+  "Clients": 1,
+  "Count": 173,
+  "Errors": 0,
+  "PerSec": 28.756453883667355,
+  "P50": 34.714261,
+  "P99": 37.638126,
+  "Example": ""
+ }
+]

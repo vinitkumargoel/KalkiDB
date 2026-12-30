@@ -1,0 +1,136 @@
+{
+ "load": {
+  "documents": 228081,
+  "seconds": 3.57
+ },
+ "after load": {
+  "memory MB": 970,
+  "disk MB": 877,
+  "disk without journal MB": 77
+ },
+ "account_by_shard_key": {
+  "per second": 5709.0,
+  "median ms": 1.34,
+  "p99 ms": 2.68,
+  "errors": {}
+ },
+ "deal_by_id_on_all_shards": {
+  "per second": 3573.5,
+  "median ms": 2.24,
+  "p99 ms": 3.38,
+  "errors": {}
+ },
+ "page_of_deals_merged_from_shards": {
+  "per second": 195.5,
+  "median ms": 39.74,
+  "p99 ms": 64.33,
+  "errors": {}
+ },
+ "page_of_deals_in_index_order": {
+  "per second": 2329.5,
+  "median ms": 3.45,
+  "p99 ms": 5.32,
+  "errors": {}
+ },
+ "tasks_of_a_seller": {
+  "per second": 4419.5,
+  "median ms": 1.76,
+  "p99 ms": 3.38,
+  "errors": {}
+ },
+ "board_of_a_small_company": {
+  "per second": 1629.5,
+  "median ms": 4.86,
+  "p99 ms": 9.39,
+  "errors": {}
+ },
+ "board_of_the_huge_company": {
+  "per second": 35.5,
+  "median ms": 231.43,
+  "p99 ms": 272.25,
+  "errors": {}
+ },
+ "account_with_people_deals_log": {
+  "per second": 449.0,
+  "median ms": 17.4,
+  "p99 ms": 32.37,
+  "errors": {}
+ },
+ "time_line_of_a_company": {
+  "per second": 397.0,
+  "median ms": 20.2,
+  "p99 ms": 35.79,
+  "errors": {}
+ },
+ "search_in_activities": {
+  "per second": 10.5,
+  "median ms": 674.79,
+  "p99 ms": 1029.57,
+  "errors": {}
+ },
+ "forecast_over_all_deals": {
+  "per second": 33.0,
+  "median ms": 242.56,
+  "p99 ms": 327.26,
+  "errors": {}
+ },
+ "sales_by_product_with_names": {
+  "per second": 74.5,
+  "median ms": 110.52,
+  "p99 ms": 149.62,
+  "errors": {}
+ },
+ "audit_in_a_snapshot": {
+  "per second": 228.0,
+  "median ms": 34.0,
+  "p99 ms": 97.96,
+  "errors": {}
+ },
+ "insert_10_activities": {
+  "per second": 578.5,
+  "median ms": 13.19,
+  "p99 ms": 28.0,
+  "errors": {}
+ },
+ "change_stage_by_shard_key": {
+  "per second": 2922.5,
+  "median ms": 2.58,
+  "p99 ms": 6.49,
+  "errors": {}
+ },
+ "update_deal_by_id_only": {
+  "per second": 1937.0,
+  "median ms": 4.01,
+  "p99 ms": 7.51,
+  "errors": {}
+ },
+ "bulk_of_50_updates": {
+  "per second": 395.0,
+  "median ms": 18.86,
+  "p99 ms": 48.58,
+  "errors": {}
+ },
+ "new_deal_in_a_transaction": {
+  "per second": 454.5,
+  "median ms": 17.21,
+  "p99 ms": 36.51,
+  "errors": {}
+ },
+ "task_to_another_seller": {
+  "per second": 332.5,
+  "median ms": 16.11,
+  "p99 ms": 61.13,
+  "errors": {}
+ },
+ "move a chunk of contacts": {
+  "seconds": 0.17
+ },
+ "reshard all deals": {
+  "seconds": 1.69
+ },
+ "at the end": {
+  "memory MB": 1267,
+  "disk MB": 937,
+  "disk without journal MB": 137
+ }
+}

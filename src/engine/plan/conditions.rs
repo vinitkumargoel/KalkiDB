@@ -32,10 +32,15 @@ pub fn implies(all: &[M], want: &M) -> bool {
         }),
     }
 }
+/// The types of numbers.
+const NUM: [u8; 4] = [DOUBLE, I32, I64, DEC];
 /// Does each value that meets `have` meet `want` too?
 fn narrower(have: &P, want: &P) -> bool {
+    // Is all that compares like a value of this type of one of these types? 5 is found as an int, a double and a decimal alike.
+    let typed = |t: u8, b: &[u8]| if NUM.contains(&t) { NUM.iter().all(|n| b.contains(n)) } else { b.contains(&t) };
     // is a value equal to `h` always one that meets it?
     let value = |h: &V| match want {
+        P::Type(b) if NUM.contains(&h.t) => typed(h.t, b),
         // (the test takes a list for one among its items too)
         _ if !matches!(h.t, NULL | MISSING | UNDEF | ARRAY | REGEX) => want.test(&h.el()),
         // these are met by more than themselves, null by what is missing, but by the same where they are asked for again
@@ -49,7 +54,7 @@ fn narrower(have: &P, want: &P) -> bool {
         (P::Cmp(Cmp::Eq, h), _) => value(h),
         (P::In(h, r), _) if r.is_empty() && !h.is_empty() => h.iter().all(value),
         (P::Type(a), P::Type(b)) => a.iter().all(|t| b.contains(t)),
-        (P::Cmp(_, h), P::Type(b)) => plain(h) && class(h.t) != 10 && b.contains(&h.t),
+        (P::Cmp(_, h), P::Type(b)) => plain(h) && typed(h.t, b),
         (P::Regex(..), P::Type(b)) => b.contains(&STR),
         // a narrower range on the same side
         (P::Cmp(a, h), P::Cmp(b, w)) if plain(h) && class(h.t) == class(w.t) => {

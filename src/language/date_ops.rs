@@ -344,7 +344,7 @@ fn from_parts<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
     let day = if first == 4 { date::iso_year(y) + (m - 1) * 7 } else { date::days(y, m, 1) } + d - 1;
     // MongoDB counts in millionths
     let local = (day * 86_400 + h * 3600 + min * 60).checked_add(s).filter(|_| ms.checked_mul(1000).is_some());
-    let ms = local.and_then(|s| z.to_utc_late(s).checked_mul(1000)?.checked_add(ms));
+    let ms = local.and_then(|s| z.to_utc(s).checked_mul(1000)?.checked_add(ms));
     ms.map_or_else(|| err(DURATION_OVERFLOW, "Overflow casting from a lower-precision duration to a higher-precision duration"), |ms| Ok(V::date(ms)))
 }
 

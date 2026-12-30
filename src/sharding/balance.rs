@@ -341,7 +341,7 @@ pub fn configure(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 pub fn clear_flag(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let ns = cx.arg.as_str().unwrap_or("");
     let boss = Boss::new(cx.srv)?;
-    named(&boss.sharded(ns)?, cx.body, ns).map(|_| ())
+    named(&boss.sharded(ns)?, cx.body).map(|_| ())
 }
 /// mergeAllChunksOnShard: neighbours become one, if a read of the past cannot tell them apart any more.
 pub fn merge_all(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {

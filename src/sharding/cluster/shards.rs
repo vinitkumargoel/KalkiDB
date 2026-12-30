@@ -2,6 +2,7 @@
 use crate::base::err::*;
 use crate::base::work;
 use crate::commands::cmd::{Cx, Server};
+use crate::language::args::fields;
 use crate::sharding::mesh::Set;
 use crate::sharding::shard::put_majority;
 use crate::storage::store::internal_db;
@@ -96,7 +97,7 @@ pub(super) fn remove_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let dbs = boss.rows("databases", &doc(|o| o.str("primary", id)))?;
     if !opt_bool(&d, "draining", false) {
         // those that are draining already take nothing, so they do not count
-        if !usable(&boss)?.iter().any(|s| s != id) {
+        if !usable(&boss)?.iter().any(|s| s.0 != id) {
             return err(ILLEGAL_OPERATION, "Operation not allowed because it would remove the last shard");
         }
         let u = doc(|o| {
@@ -128,7 +129,12 @@ pub(super) fn remove_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 pub(super) fn list_shards(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let all = rows(cx.srv, "shards", EMPTY)?;
+    let want = opt_doc(cx.body, "filter");
+    fields("listShardsRequest.filter", want, &[("draining", "b")])?;
+    let mut all = rows(cx.srv, "shards", EMPTY)?;
+    if let Some(d) = get(want, b"draining") {
+        all.retain(|x| opt_bool(x, "draining", false) == d.truthy());
+    }
     o.raw(ARRAY, b"shards", &V::array(all.iter().map(|d| V::new(DOC, d))).b);
     Ok(())
 }

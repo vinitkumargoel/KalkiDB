@@ -26,6 +26,8 @@ pub const TRY: i64 = 1000;
 /// How many documents to look for where there is no limit: those of a first batch.
 pub const FIRST: i64 = 101;
 
+const NO_NEAR: &str = "error enumerating plans for query: planner returned error :: caused by :: unable to find index for $geoNear query";
+
 /// A query as the planner sees it.
 pub(super) struct Task<'a> {
     pub(super) d: &'a Data,
@@ -70,10 +72,11 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     let all = w.filter.conjuncts();
     let mut t = Task { d, w, all, text: w.filter.has_text(), near: w.filter.near().is_some(), sorts: !w.sort.is_empty(), hinted: None };
     let natural = w.sort.first().filter(|s| s.0.s == "$natural").map(|s| s.1);
-    if t.text && let Some(c) = t.by_text(natural.is_some())? {
+    let never = all.iter().any(|m| matches!(m, M::False));
+    if t.text && !never && let Some(c) = t.by_text(natural.is_some())? {
         return Ok(c);
     }
-    if matches!(w.filter, M::False) && w.hint.is_none() {
+    if (matches!(w.filter, M::False) || never) && w.hint.is_none() {
         return ready(Access::Ids(vec![]), true);
     }
     if let Some(back) = w.only.and_then(|o| o.iter().filter(|v| v.t == DOC).find_map(|v| get(&v.b, b"$natural"))) {
@@ -117,6 +120,10 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     }
     let mut c: Vec<Cand> = d.ready().chain(d.by_id.as_deref().filter(|i| i.done())).filter(|i| t.may_use(i)).flat_map(|i| candidates(i, if wild.is_some() { &told } else { all }, &ps, w.sort)).collect();
     if let Some(x) = c.iter().find(|c| c.ranges.is_empty()) {
+        // (but there has to be an index for a $near all the same)
+        if let Some(near) = w.filter.near().filter(|n| !n.free) && !d.ready().any(|i| matches!(i.def.kind, Kind::Geo(_)) && i.def.key.iter().any(|(p, _)| *p == near.path)) {
+            return err(NO_QUERY_EXECUTION_PLANS, NO_NEAR);
+        }
         return nothing(x.i, x.key_doc.clone());
     }
     t.drop_broad(&mut c);
@@ -202,6 +209,9 @@ impl<'a> Task<'a> {
     /// Takes out those that lead to so many documents that reading the collection is faster.
     fn drop_broad(&self, c: &mut Vec<Cand>) {
         let (d, w, hinted, sorts) = (self.d, self.w, &self.hinted, self.sorts);
+        if w.must {
+            return;
+        }
         if hinted.is_none() && c.iter().any(|c| c.loose) {
             // reading most of an index and then the documents takes longer than reading just those, unless there are few
             const FEW: usize = 1100;
@@ -243,7 +253,7 @@ impl<'a> Task<'a> {
         let Some(n) = self.w.filter.near() else { return Ok(()) };
         match c.first().map(|c| &c.i.def.kind) {
             Some(Kind::Geo(g)) => g.holds(n),
-            None if !n.free => err(NO_QUERY_EXECUTION_PLANS, "error enumerating plans for query: planner returned error :: caused by :: unable to find index for $geoNear query"),
+            None if !n.free => err(NO_QUERY_EXECUTION_PLANS, NO_NEAR),
             _ => Ok(()),
         }
     }

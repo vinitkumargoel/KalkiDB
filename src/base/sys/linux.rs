@@ -381,8 +381,10 @@ pub fn set_up_memory() {
     #[cfg(target_env = "gnu")]
     // SAFETY: plain settings.
     unsafe {
-        // few arenas: idle memory in each would add up
-        libc::mallopt(libc::M_ARENA_MAX, 4);
+        // Few arenas, as idle memory in each adds up. But threads that share one wait for each other each time they ask for memory, and
+        // where a report does so for each document, two at once were slower than one. So there are more than threads that work.
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get() as i32);
+        libc::mallopt(libc::M_ARENA_MAX, cores.saturating_mul(2).max(8));
         // each time one grows, every thread that needs a new page waits
         libc::mallopt(libc::M_TOP_PAD, 1 << 20);
     }

@@ -220,10 +220,14 @@ pub(super) fn list_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     open_cursor(cx, Kind::List(v, 0), c.ns.clone(), batch, false, true, o)
 }
+pub(super) fn may_list_all(cx: &mut Cx) -> Res<()> {
+    let all = cx.db == "admin";
+    cx.need(if all { On::Cluster } else { On::Db(cx.db) }, if all { "listClusterCatalog" } else { "listCollections" })
+}
 /// The collections of this database, or of all when it is asked from admin.
 pub(super) fn cluster_catalog(cx: &mut Cx, want: &[u8], o: &mut Vec<u8>) -> Res<()> {
     let all = cx.db == "admin";
-    cx.need(if all { On::Cluster } else { On::Db(cx.db) }, if all { "listClusterCatalog" } else { "listCollections" })?;
+    may_list_all(cx)?;
     let list: Vec<Arc<Coll>> = cx.srv.db.catalog()?.colls.values().filter(|c| all || c.db_name() == cx.db).cloned().collect();
     for c in list {
         let d = o.begin();
@@ -259,11 +263,12 @@ fn about_coll(c: &Coll, x: &mut Vec<u8>) {
     }
 }
 /// What the stage $listCatalog says about a collection.
-pub fn catalog_doc(c: &Coll, o: &mut Vec<u8>) {
+pub fn catalog_doc(c: &Coll, shard: Option<&str>, o: &mut Vec<u8>) {
     let d = o.begin();
     o.str("db", c.db_name());
     o.str("name", c.name());
     o.str("type", c.options().kind());
+    shard.iter().for_each(|s| o.str("shard", s));
     let md = o.begin_el(DOC, b"md");
     o.str("ns", &c.ns);
     let p = o.begin_el(DOC, b"options");

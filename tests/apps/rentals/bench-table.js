@@ -1,0 +1,8 @@
+// Turns bench.jsonl into a table: the median of the runs for each number. node bench-table.js [file]
+import { readFileSync } from "node:fs";
+const l = readFileSync(process.argv[2] ?? "bench.jsonl", "utf8").trim().split("\n").map(JSON.parse), mid = (x) => x.sort((a, b) => a - b)[x.length >> 1], ops = [...new Set(l.map((x) => x.op))];
+const get = (db, op, k) => l.filter((x) => x.label.startsWith(db) && x.op === op && x[k] !== undefined).map((x) => x[k]), f = (x) => (x >= 100 ? Math.round(x).toLocaleString("en") : x >= 10 ? x.toFixed(1) : x.toFixed(2)), M = "mongodb", K = "kalkidb";
+console.log("| Operation | MongoDB, a second | KalkiDB, a second | KalkiDB is | MongoDB median / p99, ms | KalkiDB median / p99, ms | Ratio in each run |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: |");
+for (const op of ops) { const a = get(M, op, "perSecond"), b = get(K, op, "perSecond"); if (!a.length) continue; const each = a.map((x, i) => b[i] / x), r = mid([...b]) / mid([...a]), t = (d) => (get(d, op, "p50").length ? `${f(mid(get(d, op, "p50")))} / ${f(mid(get(d, op, "p99")))}` : ""); console.log(`| ${op} | ${f(mid([...a]))} | ${f(mid([...b]))} | ${r > 0.95 && r < 1.05 ? "the same" : r >= 1 ? `**${r.toFixed(1)}x** faster` : `${(1 / r).toFixed(1)}x slower`} | ${t(M)} | ${t(K)} | ${each.map((x) => x.toFixed(2)).join(", ")} |`); }
+for (const op of ops) for (const k of ["seconds", "ownMemoryMB", "diskMB", "ofThatJournalMB"]) { const a = get(M, op, k), b = get(K, op, k); if (a.length) console.log(`${op}, ${k}: MongoDB ${a.join(", ")} | KalkiDB ${b.join(", ")}`); }
+const e = l.filter((x) => x.errors); if (e.length) console.log("errors", JSON.stringify(e));

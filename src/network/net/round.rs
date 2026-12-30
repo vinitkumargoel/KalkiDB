@@ -10,7 +10,7 @@ use crate::types::bson::rd32;
 use super::conn::{Conn, Line, Sleep, queue_held, would_block};
 use super::pool::{Back, Task, Packs, forget};
 use super::replies::{sync_alone, written_up_to};
-use super::{ACCEPTS, BACKLOG, FEW, GLANCE, LISTENER, Loop, Reading, TURN, WAKE, accept};
+use super::{ACCEPTS, BACKLOG, FEW, GLANCE, LISTENER, LONG, Loop, Reading, TURN, WAKE, Worker, accept, client};
 use std::io::{self, ErrorKind, Read};
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -35,6 +35,7 @@ impl Loop {
         sys::punctual();
         let me = self.me.clone();
         loop {
+            me.rests.store(true, Relaxed);
             let ready = match self.linger(&mut evs) {
                 0 => match if self.ready.is_empty() && !self.reads.is_empty() { me.ep.glance(&mut evs, GLANCE) } else { me.ep.wait(&mut evs, if self.ready.is_empty() { self.patience() } else { 0 }) } {
                     Ok(r) => r,
@@ -53,6 +54,7 @@ impl Loop {
                 },
                 _ => ready,
             };
+            me.rests.store(false, Relaxed);
             busy.fetch_add(1, SeqCst);
             self.take_in(ready, &listeners);
             if !self.reads.is_empty() {
@@ -78,7 +80,8 @@ impl Loop {
     /// Handles what the system says has happened.
     fn take_in(&mut self, ready: &[Event], listeners: &[TcpListener]) {
         let mut greeted = Duration::ZERO;
-        for ev in ready {
+        let began = Instant::now();
+        for (n, ev) in ready.iter().enumerate() {
             let (token, bits) = (ev.token(), ev.bits());
             match token {
                 WAKE => self.woken(),
@@ -95,12 +98,40 @@ impl Loop {
                         greeted += since.elapsed();
                     }
                 }
-                fd => self.event(fd as usize, bits),
+                fd => {
+                    if n % 4 == 1 && self.held.is_none() && began.elapsed() > LONG {
+                        self.held = client(&ready[n - 1]);
+                    }
+                    if self.held.is_some_and(|h| h != fd) && self.hand_over(fd as usize) {
+                        continue;
+                    }
+                    self.event(fd as usize, bits);
+                }
             }
             if self.out.len() > BACKLOG {
                 self.flush();
             }
         }
+        self.held = ready.last().and_then(client).filter(|_| began.elapsed() > LONG);
+    }
+    /// Gives a client that has waited for the command of another to a loop that has nothing to do. Else two that are always busy would
+    /// share a processor while others are idle. False: it stays.
+    fn hand_over(&mut self, fd: usize) -> bool {
+        if self.guard.is_some() || !self.conns.get(fd).is_some_and(|c| c.as_ref().is_some_and(|c| c.quiet())) {
+            return false;
+        }
+        let free = |w: &&Arc<Worker>| !w.spare && !w.stuck.load(Relaxed) && w.rests.load(Relaxed) && w.rests.swap(false, Relaxed);
+        let Some(to) = self.all.iter().find(free).cloned() else { return false };
+        let Some(c) = self.conns[fd].take() else { return false };
+        self.pass(&to, fd, c);
+        to.ring();
+        true
+    }
+    fn pass(&self, to: &Worker, fd: usize, c: Box<Conn>) {
+        self.me.ep.remove(fd as Sock);
+        self.me.conns.fetch_sub(1, Relaxed);
+        to.conns.fetch_add(1, Relaxed);
+        to.moved.lock().unwrap().push((fd, c));
     }
     /// Goes on with the clients that have had their turn and sent more than fits into one.
     fn go_on(&mut self) {
@@ -549,10 +580,7 @@ impl Loop {
         }
         for fd in 0..self.conns.len() {
             let Some(c) = self.conns[fd].take_if(|c| c.quiet()) else { continue };
-            self.me.ep.remove(fd as Sock);
-            self.me.conns.fetch_sub(1, Relaxed);
-            to.conns.fetch_add(1, Relaxed);
-            to.moved.lock().unwrap().push((fd, c));
+            self.pass(&to, fd, c);
             n -= 1;
             if n == 0 {
                 break;

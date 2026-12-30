@@ -81,6 +81,10 @@ pub fn leap(db: &Db, c: &Coll, plan: &Plan, (filter, hinted): (&M, bool), bare: 
     Ok(Some((l, p)))
 }
 
+/// Does a key begin with NaN?
+fn is_nan(key: &[u8], desc: bool) -> bool {
+    key.starts_with(if desc { &[!10, 255, 255, 255, 255, 255, 255, 255, 255] } else { &[10, 0, 0, 0, 0, 0, 0, 0, 0] })
+}
 /// May the documents that this snapshot sees have arrays in the index, although those there are now have none?
 fn arrays(i: &Index, db: &Db, c: &Coll, d: &Data, run: &Run) -> bool {
     let Some(v) = run.view.as_ref().filter(|v| !v.is_now(c, d)) else { return false };
@@ -97,12 +101,11 @@ impl Leap {
         let whole = !i.cut || key.len() < MAX_KEY;
         let from_key = |o: &mut Vec<u8>| {
             let mut at = 0;
-            for (n, (_, desc)) in i.def.key.iter().enumerate().take(self.n + 1) {
-                let num = i.readable(n, true).map(|r| r.0);
-                o.clear();
-                at += decode(&key[at..], *desc, if n == self.n { num? } else { num.unwrap_or(DOUBLE) }, b"", o)?;
+            for (_, desc) in &i.def.key[..self.n] {
+                at += encoded_len(&key[at..], *desc)?;
             }
-            Some(at)
+            o.clear();
+            Some(at + decode(&key[at..], i.def.key[self.n].1, i.readable(self.n, true)?.0, b"", o)?)
         };
         if whole && let Some(at) = from_key(o) {
             return Some(at);
@@ -238,8 +241,9 @@ impl Leap {
                 }
                 old
             });
-            // a long key may lie in a range whose values it has not
-            let same = if !old && (self.exact && !(i.cut && rid >= KEPT) || m.matches(fetch())) { Some(self.read(i, &key[..rid], &mut val, &mut fetch).map_or_else(|| err(QUERY_PLAN_KILLED, "query plan killed :: a key that its document does not have"), Ok)?) } else { None };
+            // a long key may lie in a range whose values it has not, and NaN lies in front of all numbers but is less than none
+            let sure = self.exact && !(i.cut && rid >= KEPT) && !is_nan(&key, i.def.key[0].1);
+            let same = if !old && (sure || m.matches(fetch())) { Some(self.read(i, &key[..rid], &mut val, &mut fetch).map_or_else(|| err(QUERY_PLAN_KILLED, "query plan killed :: a key that its document does not have"), Ok)?) } else { None };
             run.count.docs += docs;
             if same.is_some() && !Self::give(&val, f)? {
                 return Ok(false);

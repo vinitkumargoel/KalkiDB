@@ -98,6 +98,7 @@ impl Merge {
         while again.is_some() || docs.peek().is_some() {
             self.r.any_fit(env, &self.batch)?;
             let Some(c) = self.r.target(env)? else {
+                self.r.all_known(&self.batch)?;
                 alone = true;
                 break;
             };
@@ -149,6 +150,7 @@ impl Merge {
         if !r.rules.is_empty() && !r.rules.iter().any(|x| collation::same(*x, rule)) {
             return if r.named { err(51183, "Cannot find index to verify that join fields will be unique") } else { err(11749300, "$merge aggregation pipeline collation does not match destination collection collation") };
         }
+        r.all_known(&self.batch)?;
         let mut docs = docs::docs(&self.batch).peekable();
         let (mut first, mut alone) = (None, false);
         let up = r.missed == Missed::Insert;
@@ -431,17 +433,25 @@ impl Rules {
         let hit = i.tree.read(i.tree.seek(k), &mut b) && b.len() == k.len() + 4 && b.starts_with(k);
         Ok(hit.then(|| u32::from_be_bytes([b[k.len()], b[k.len() + 1], b[k.len() + 2], b[k.len() + 3]])))
     }
+    /// Has the pipeline all variables that it uses?
+    fn known(&self, vars: Option<&[u8]>) -> Res<()> {
+        let Matched::Pipe(p) = &self.matched else { return Ok(()) };
+        let none = |n: &str| vars.and_then(|d| get(d, n.as_bytes())).is_none();
+        match self.lets.iter().find(|(n, _)| none(n) && uses(&El { t: ARRAY, key: b"", v: p }, &format!("$${n}"))) {
+            Some((n, _)) => err(17276, format!("Invalid $set :: caused by :: Use of undefined variable: {n}")),
+            None => Ok(()),
+        }
+    }
+    /// The same for all documents that are waiting, each with its variables behind it.
+    fn all_known(&self, batch: &[u8]) -> Res<()> {
+        if self.lets.is_empty() { Ok(()) } else { docs::docs(batch).skip(1).step_by(2).try_for_each(|vars| self.known(Some(vars))) }
+    }
     /// Writes one document. False: there was none to match it, which only matters when that is refused.
     #[allow(clippy::too_many_arguments)]
     fn put(&self, env: &mut Env, c: &Coll, d: &mut Data, which: Option<usize>, pipe: Option<&[Rewrite]>, doc: &[u8], vars: Option<&[u8]>) -> Res<bool> {
         let log = &env.db.log;
         env.run.writes.stored.get_or_insert(0);
-        if let Matched::Pipe(p) = &self.matched {
-            let none = |n: &str| vars.and_then(|d| get(d, n.as_bytes())).is_none();
-            if let Some((n, _)) = self.lets.iter().find(|(n, _)| none(n) && uses(&El { t: ARRAY, key: b"", v: p }, &format!("$${n}"))) {
-                return err(17276, format!("Invalid $set :: caused by :: Use of undefined variable: {n}"));
-            }
-        }
+        self.known(vars)?;
         // written as an insert that may find a document, so that neither validationLevel "moderate" nor what is there
         // already excuses the new one
         let whole = self.missed == Missed::Insert && matches!(self.matched, Matched::Replace | Matched::Merge | Matched::Keep);
@@ -483,7 +493,8 @@ impl Rules {
         let Some(old) = d.doc(log, rid) else { return Ok(false) };
         let Changed { doc: new, told, .. } = u.change(old, &M::True, log.replicated()).map_err(|e| self.failed(e))?;
         fits_in(&new)?;
-        if new != old {
+        // (one that is replaced by the same without its _id in front is written again, and change streams tell of it)
+        if new != old || u.replaces(old) {
             oplog::told(told);
             store(c, d, log, Some((rid, old)), &new, env.run.writes.unchecked).map_err(|e| self.failed(e))?;
         }

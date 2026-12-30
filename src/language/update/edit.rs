@@ -1,6 +1,6 @@
 //! Copies a document with the changes that update operators make.
 use super::told::{Deed, Did, Turn, in_turn};
-use super::{Item, apart, filter_of, joined, path_cmp, place, shown, text};
+use super::{Item, NO_ITEM, apart, clash, filter_of, joined, path_cmp, place, shown, text};
 use crate::base::err::*;
 use crate::base::work;
 use crate::language::query::M;
@@ -22,14 +22,21 @@ pub(super) struct Cx<'a> {
     pub(super) named: Cell<bool>,
     /// The deeds are asked for.
     pub(super) tells: bool,
+    /// The filter found no item for a "$" that comes after an array filter: a mistake only if a path gets there.
+    pub(super) lost: bool,
 }
 impl<'a> Cx<'a> {
     pub(super) fn new(root: &'a [u8], filters: &'a [(String, M)], insert: bool, tells: bool) -> Cx<'a> {
-        Cx { root, filters, insert, forced: Cell::new(false), ordered: Cell::new(false), named: Cell::new(false), tells }
+        Cx { root, filters, insert, forced: Cell::new(false), ordered: Cell::new(false), named: Cell::new(false), tells, lost: false }
     }
     /// The item makes the field when it is missing.
     fn creates(&self, i: &Item) -> bool {
         i.op.creates() && (self.insert || !i.insert_only)
+    }
+    /// These parts of a path are reached, maybe with a "$" that stands for nothing.
+    fn found(&self, segs: &[Box<[u8]>]) -> Res<()> {
+        let lost = self.lost && segs.iter().take_while(|s| filter_of(s).is_none()).any(|s| &**s == b"$");
+        if lost { err(BAD_VALUE, NO_ITEM) } else { Ok(()) }
     }
     /// Does the array filter of this name take the item? "$[]" has no name and takes every one.
     fn takes(&self, name: &[u8], e: &El) -> bool {
@@ -71,6 +78,7 @@ fn on(way: Option<&Way>, segs: &[Box<[u8]>]) -> String {
 fn blocked(cx: &Cx, e: Option<&El>, way: &Way, items: &[&Item], d: usize) -> Res<()> {
     for i in items {
         let rest = &i.segs[d..];
+        cx.found(rest)?;
         if let Some(k) = rest.iter().position(|s| filter_of(s).is_some()) {
             return bad(match e {
                 Some(e) if k == 0 => format!("Cannot apply array updates to non-array element {}", shown(e)),
@@ -91,6 +99,7 @@ fn blocked(cx: &Cx, e: Option<&El>, way: &Way, items: &[&Item], d: usize) -> Res
 /// Copies a document or array into o with the items (which share segs[..d]) applied. Returns what they did, if that is asked for.
 /// None: it is told as a new value for all of it.
 pub(super) fn edit<'a>(cx: &Cx, way: Option<&Way>, old: &'a [u8], array: bool, items: &[&'a Item], d: usize, o: &mut Vec<u8>) -> Res<Option<Vec<Deed<'a>>>> {
+    items.iter().try_for_each(|i| cx.found(&i.segs[d..=d]))?;
     let start = o.begin();
     if !array && cx.ordered.get() && items.windows(2).any(|w| w[0].segs[d] != w[1].segs[d]) {
         for (small, group) in apart(old, items, d) {
@@ -150,6 +159,10 @@ pub(super) fn edit<'a>(cx: &Cx, way: Option<&Way>, old: &'a [u8], array: bool, i
             }
             if by_filter {
                 mine.sort_by(|a, b| path_cmp(&a.segs[d + 1..], &b.segs[d + 1..]));
+                // paths that went by different filters are one from here on, and have to fit like any two paths of an update
+                if let Some((path, n)) = mine.windows(2).find_map(|w| clash(&w[0].segs[d + 1..], &w[1].segs[d + 1..]).map(|n| (&w[1].segs[d + 1..], n))) {
+                    return err(CONFLICTING_UPDATE_OPERATORS, format!("Update created a conflict at '{}'", on(Some(&here), &path[..n])));
+                }
             }
         }
         taken += by_filter as usize;

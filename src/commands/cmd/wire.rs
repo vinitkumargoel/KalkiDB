@@ -118,6 +118,14 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
             crate::commands::diary::crash::on_purpose(body);
             dispatch::run(srv, sess, stats, &Sent { body, seqs, pooled, strict: op == 2013, until }, o)
         }
+        Err(f) if f.code == RETIRED => {
+            // as those messages were answered
+            o[start + 16] = 2;
+            o.str("$err", &f.msg);
+            o.i32("code", RETIRED);
+            o.f64("ok", 0.0);
+            Ran::Done(0)
+        }
         Err(f) => {
             write_error(f, o);
             Ran::Done(0)
@@ -264,6 +272,13 @@ pub(super) fn taken(p: &[u8]) -> Result<&[u8], Option<Err>> {
         Some(Err { code, msg: format!("{what} in element with field name '{path}' in {whose}"), extra: vec![] })
     })
 }
+const UPGRADE: &str = "The client driver may require an upgrade. For more details see https://dochub.mongodb.org/core/legacy-opcode-removal";
+/// The commands that may still come in the old query message: what a client says before it knows how old the server is.
+const OPENING: [&str; 9] = ["hello", "isMaster", "ismaster", "saslStart", "saslContinue", "authenticate", "buildInfo", "buildinfo", "_isSelf"];
+const RETIRED: i32 = 5739101;
+fn retired(op: &str) -> Option<Err> {
+    Some(Err { code: RETIRED, msg: format!("{op} is no longer supported. {UPGRADE}"), extra: vec![] })
+}
 /// Takes a message apart. None: it breaks the protocol, and nothing after it on the connection can be trusted.
 /// A message with more lists of documents than this is no command's.
 const MOST_LISTS: usize = 8;
@@ -323,8 +338,17 @@ fn parse_message(op: u32, m: &[u8]) -> Result<Parsed<'_>, Option<Err>> {
             // the old query message, which clients still open with
             let p = m.get(20..).ok_or(Broken)?;
             let z = nul(p).ok_or(Broken)?;
-            Ok((taken(p.get(z + 9..).ok_or(Broken)?)?, vec![]))
+            let body = taken(p.get(z + 9..).ok_or(Broken)?)?;
+            if !p[..z].ends_with(b".$cmd") {
+                return Err(retired("OP_QUERY"));
+            }
+            let name = iter(body).next().map_or("$db".into(), |e| String::from_utf8_lossy(e.key));
+            if !OPENING.contains(&&*name) {
+                return Err(Some(Err { code: 352, msg: format!("Unsupported OP_QUERY command: {name}. {UPGRADE}"), extra: vec![] }));
+            }
+            Ok((body, vec![]))
         }
+        2005 => Err(retired("OP_GET_MORE")),
         _ => Err(Broken),
     }
 }

@@ -83,6 +83,7 @@ struct Note {
     /// The newest record gives a whole document.
     whole: bool,
     hidden: bool,
+    aside: bool,
     update: bool,
     diff: Vec<u8>,
     before: Vec<u8>,
@@ -126,6 +127,11 @@ pub fn told(t: Told) {
 /// The next changes come from differences, as applyOps gets them.
 pub fn given(yes: bool) {
     NOW.with_borrow_mut(|n| n.given = yes);
+}
+/// The next changes are made beside what the command was asked for: they belong to none of its statements. `hidden`: others need to
+/// have them, but nobody is told. Returns what was said before.
+pub fn aside((yes, hidden): (bool, bool)) -> (bool, bool) {
+    NOW.with_borrow_mut(|n| (std::mem::replace(&mut n.aside, yes), std::mem::replace(&mut n.hidden, hidden)))
 }
 pub fn hidden(yes: bool) {
     NOW.with_borrow_mut(|n| n.hidden = yes);
@@ -271,11 +277,12 @@ pub fn noted<T>(kind: u32, f: impl FnOnce(u32, &[u8]) -> T) -> T {
         if n.images && kind != NOTE {
             flags |= IMAGES;
         }
-        if n.session.is_none() && [&n.diff, &n.before, &n.key, &n.undo].iter().all(|d| d.is_empty()) {
+        let session = n.session.as_ref().filter(|_| !n.aside);
+        if session.is_none() && [&n.diff, &n.before, &n.key, &n.undo].iter().all(|d| d.is_empty()) {
             return f(flags, &[]);
         }
         let mut b = Vec::with_capacity(64 + n.diff.len() + n.before.len() + n.key.len() + n.undo.len());
-        if let Some(s) = &n.session {
+        if let Some(s) = session {
             flags |= SESSION;
             b.extend_from_slice(s);
             if let Some(i) = n.stmt {

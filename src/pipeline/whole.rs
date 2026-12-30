@@ -1,13 +1,11 @@
 //! Works out expressions on whole numbers, dates and booleans without making values of them. This does for most of what
 //! reports compute in front of a $group. Whatever turns out to be of another type, or too large, is left to `expr`.
-use crate::language::{acc::AccDef, expr::Ex, logic::Rel};
+use crate::language::{acc::AccDef, expr::{Ex, FIELD}, logic::Rel};
 use crate::pipeline::groups::Key;
 use crate::types::bson::*;
 use crate::base::{err::*, work};
+use std::cell::RefCell;
 use std::cmp::Ordering;
-
-/// Fields and values that are looked at or computed for a document. Pipelines with more go the usual way.
-const MOST: usize = 48;
 
 /// An int, long, date or boolean. Other types have no number here, only their own type.
 #[derive(Clone, Copy, Debug)]
@@ -178,6 +176,8 @@ pub struct Whole {
     /// For each group stage its key and then what its accumulators read, all in one list, and where the next one begins.
     parts: Vec<Part>,
     ends: Vec<usize>,
+    /// Room for the fields, the computed values and the parts of a document.
+    held: RefCell<Vec<Num>>,
 }
 impl Whole {
     pub fn new(fields: usize, steps: &[Vec<Ex>], groups: &[(Key, Vec<AccDef>)]) -> Option<Whole> {
@@ -188,10 +188,11 @@ impl Whole {
             from.push(n);
             n += s.len();
         }
-        // `step` is the one that reads: so many steps up from the last one are the document's fields
-        let place = |step: usize, up: u32, i: u32| match step.checked_sub(up as usize)? {
-            0 => ((i as usize) < fields).then_some(i as usize),
-            s => ((i as usize) < steps[s - 1].len()).then(|| from[s - 1] + i as usize),
+        // `step` is the one that reads
+        let place = |step: usize, up: u32, i: u32| match up as usize {
+            FIELD => ((i as usize) < fields).then_some(i as usize),
+            up if up >= step => None,
+            up => ((i as usize) < steps[step - up - 1].len()).then(|| from[step - up - 1] + i as usize),
         };
         let mut made = vec![];
         for (s, step) in steps.iter().enumerate() {
@@ -216,10 +217,8 @@ impl Whole {
             }
             ends.push(parts.len());
         }
-        if n + parts.len() > MOST {
-            return None;
-        }
-        Some(Whole { fields, made, parts, ends })
+        let held = RefCell::new(vec![Num { t: MISSING, n: 0 }; n + parts.len()]);
+        Some(Whole { fields, made, parts, ends, held })
     }
     /// Does it compute anything?
     pub fn works(&self) -> bool {
@@ -231,19 +230,19 @@ impl Whole {
     #[inline]
     pub fn each(&self, fields: &[V], f: &mut Given) -> Res<bool> {
         work::spend(1 + 4 * self.made.len() + self.parts.len())?;
-        let mut held = [Num { t: MISSING, n: 0 }; MOST];
+        let held = &mut *self.held.borrow_mut();
         for (h, v) in held.iter_mut().zip(&fields[..self.fields]) {
             *h = Num::of(&v.el());
         }
         let mut n = self.fields;
         for c in &self.made {
-            let Some(x) = c.run(&held) else { return Ok(false) };
+            let Some(x) = c.run(held) else { return Ok(false) };
             held[n] = x;
             n += 1;
         }
         for (i, p) in self.parts.iter().enumerate() {
             if let Part::Calc(c) = p {
-                let Some(x) = c.run(&held) else { return Ok(false) };
+                let Some(x) = c.run(held) else { return Ok(false) };
                 held[n + i] = x;
             }
         }

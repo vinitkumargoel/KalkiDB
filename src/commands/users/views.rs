@@ -43,5 +43,8 @@ pub fn may_show(cx: &mut Cx, name: &str) -> Res<()> {
         return Ok(());
     }
     let p = get(cx.body, b"pipeline").filter(|p| p.t == ARRAY).unwrap_or(El::MISSING);
+    if p.t == ARRAY && crate::commands::seen::asks_others(&cx.sess.users, &p) {
+        cx.need(On::Cluster, "listSessions")?;
+    }
     crate::commands::cmd::reads(cx.db, on, &p)?.iter().try_for_each(|(db, c, act)| cx.need(On::Ns(db, c), act))
 }

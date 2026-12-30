@@ -44,8 +44,10 @@ pub fn may_modify(cx: &mut Cx) -> Res<()> {
 }
 /// Checks the rights a pipeline needs, and notes them for the batches to come.
 pub fn may_run(cx: &mut Cx, stages: &[Stage], at: &At) -> Res<()> {
+    if get(cx.body, b"pipeline").is_some_and(|p| p.t == ARRAY && seen::asks_others(&cx.sess.users, &p)) {
+        cx.need(On::Cluster, "listSessions")?;
+    }
     match stages.first() {
-        Some(Stage::Source(n, e)) if matches!(&n[..], "$listLocalSessions" | "$listSessions") && get(e, b"").is_some_and(|e| opt_bool(e.v, "allUsers", false)) => cx.need(On::Cluster, "listSessions")?,
         Some(Stage::Source(n, _)) if n == "$querySettings" => cx.need(On::Cluster, "querySettings")?,
         // with the names changed beyond recognition it tells less
         Some(Stage::Source(n, e)) if n == "$queryStats" => {
@@ -75,6 +77,11 @@ pub fn may_run(cx: &mut Cx, stages: &[Stage], at: &At) -> Res<()> {
     }
     let mut needs = vec![];
     parse::rights(stages, at, &mut needs);
+    if opt_bool(cx.body, "bypassDocumentValidation", false) {
+        // the validator passed over is that of the collection which is written to
+        let to = needs.iter().find(|n| matches!(n.2, "insert" | "update" | "remove")).map(|n| (n.0.clone(), n.1.clone(), "bypassDocumentValidation"));
+        needs.extend(to);
+    }
     needs.iter().try_for_each(|(db, c, act)| cx.need(On::Ns(db, c), act))
 }
 /// The rights of an aggregate command, before an answer about the id of its collection tells what that one is called.
@@ -94,6 +101,9 @@ fn deep(cx: &Cx, from: Option<&str>, db: &str, name: &str, seen: &mut Vec<String
         return Ok(());
     }
     seen.push(ns.clone());
+    if Some(name) != from || db != cx.db {
+        long(cx, find_any(&cx.srv.db, &cx.run, &ns)?, 0, 12788402)?;
+    }
     let (mut on, mut depth) = (ns.clone(), 0);
     while let Some(v) = find_any(&cx.srv.db, &cx.run, &on)?.and_then(|c| c.options().view.clone()) {
         depth += 1;
@@ -107,6 +117,46 @@ fn deep(cx: &Cx, from: Option<&str>, db: &str, name: &str, seen: &mut Vec<String
         on = format!("{db}.{}", v.on);
     }
     Ok(())
+}
+/// Refuses a view that has too many stages together with those that it is on and `more` that come after them.
+pub(super) fn long(cx: &Cx, mut coll: Option<Arc<Coll>>, more: usize, code: i32) -> Res<()> {
+    let (mut all, mut depth) = (more, 0);
+    while let Some(v) = coll.as_ref().and_then(|c| c.options().view.clone()).filter(|_| depth < 20) {
+        all += iter(&v.pipeline).count();
+        depth += 1;
+        coll = find_any(&cx.srv.db, &cx.run, &format!("{}.{}", cx.db, v.on))?;
+    }
+    if depth > 0 { parse::few(all, code) } else { Ok(()) }
+}
+/// Refuses a $lookup or $unionWith whose own stages are too many together with those of the view that it reads.
+fn joined(cx: &Cx, p: &El) -> Res<()> {
+    for s in p.items().filter_map(|s| s.items().next()) {
+        let (what, code) = match s.key {
+            b"$lookup" => ("from", 12788402),
+            b"$unionWith" => ("coll", 7749501),
+            b"$facet" => {
+                s.items().try_for_each(|p| joined(cx, &p))?;
+                continue;
+            }
+            _ => continue,
+        };
+        let Some(own) = get(s.v, b"pipeline").filter(|p| s.t == DOC && p.t == ARRAY) else { continue };
+        if let Some(name) = get(s.v, what.as_bytes()).and_then(|e| e.as_str()) {
+            long(cx, find_any(&cx.srv.db, &cx.run, &format!("{}.{name}", cx.db))?, own.items().count(), code)?;
+        }
+        joined(cx, &own)?;
+    }
+    Ok(())
+}
+/// Does this view, or one that it is on, do anything to its documents?
+fn has_stages(cx: &Cx, mut coll: Option<Arc<Coll>>) -> Res<bool> {
+    while let Some(v) = coll.as_ref().and_then(|c| c.options().view.clone()) {
+        if !is_empty(&v.pipeline) {
+            return Ok(true);
+        }
+        coll = find_any(&cx.srv.db, &cx.run, &format!("{}.{}", cx.db, v.on))?;
+    }
+    Ok(false)
 }
 pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     let srv = cx.srv;
@@ -151,11 +201,22 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         }
     }
     read.iter().filter(|r| r.2 == "find").try_for_each(|r| deep(cx, from, &r.0, &r.1, &mut vec![]))?;
+    if !read.is_empty() {
+        joined(cx, &p)?;
+    }
     if let Some(Stage::Source(n, _)) = stages.first()
         && n == "$changeStream"
         && let Some(n) = from.filter(|n| n.starts_with("system."))
     {
         return err(INVALID_NAMESPACE, format!("$changeStream may not be opened on the internal {}.{n} collection", cx.db));
+    }
+    long(cx, coll.clone(), p.items().count(), 7749501)?;
+    // the stages of a view come in front of what is asked of it
+    if let Some(s) = p.items().next().and_then(|s| s.items().next()).filter(|s| matches!(s.key, b"$indexStats" | b"$planCacheStats" | b"$listCatalog"))
+        && coll.as_deref().is_some_and(|c| c.is_view())
+        && has_stages(cx, coll.clone())?
+    {
+        return err(40602, format!("{} is only valid as the first stage in a pipeline", String::from_utf8_lossy(s.key)));
     }
     let mut made = None;
     if let Some(Stage::Source(n, e)) = stages.first()

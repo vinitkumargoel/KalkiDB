@@ -32,7 +32,7 @@ fn survey<'a>(n: &'a Node, groups: &mut Vec<Option<&'a Node>>, called: &mut [boo
             }
             survey(b, groups, called);
         }
-        Node::Atomic(n) | Node::Look(_, n) | Node::Rep { n, .. } => survey(n, groups, called),
+        Node::Atomic(n) | Node::Script(n) | Node::Look(_, n) | Node::Rep { n, .. } => survey(n, groups, called),
         Node::Call(r) => called.get_mut(r.one()).into_iter().for_each(|c| *c = true),
         Node::If(c, a, b) => {
             if let If::Look(_, n) = c {
@@ -122,7 +122,7 @@ pub(super) fn case_sets(n: &Node, sets: &mut Vec<Points>) {
                 sets.push(s);
             }
         }
-        Node::Group(n, _) | Node::Atomic(n) | Node::Look(_, n) | Node::Rep { n, .. } => case_sets(n, sets),
+        Node::Group(n, _) | Node::Atomic(n) | Node::Script(n) | Node::Look(_, n) | Node::Rep { n, .. } => case_sets(n, sets),
         Node::If(c, a, b) => {
             if let If::Look(_, n) = c {
                 case_sets(n, sets);
@@ -172,7 +172,7 @@ impl<'a> Compiler<'a> {
             Node::Char(..) | Node::Any(_) | Node::Set(_) => 1,
             Node::Is(_) | Node::Look(..) | Node::Verb(_) => 0,
             Node::Newline | Node::Cluster => return e(NOT_FIXED),
-            Node::Group(n, _) | Node::Atomic(n) => self.width(n, depth)?,
+            Node::Group(n, _) | Node::Atomic(n) | Node::Script(n) => self.width(n, depth)?,
             Node::Back(Ref::Any(_), _) | Node::Call(Ref::Any(_)) => return e(NOT_FIXED),
             Node::Back(r, _) | Node::Call(r) => match self.groups.get(r.one()) {
                 Some(Some(Node::Group(n, _))) => {
@@ -215,7 +215,7 @@ impl<'a> Compiler<'a> {
     /// Checks that all lookbehinds have a width.
     pub(super) fn behinds(&self, n: &Node) -> R<()> {
         match n {
-            Node::Group(n, _) | Node::Atomic(n) | Node::Rep { n, .. } => self.behinds(n),
+            Node::Group(n, _) | Node::Atomic(n) | Node::Script(n) | Node::Rep { n, .. } => self.behinds(n),
             Node::Look(l, n) => {
                 if !l.ahead {
                     self.widths(n)?;
@@ -288,6 +288,12 @@ impl<'a> Compiler<'a> {
                 self.put(Inst::Atomic(r));
                 self.emit(n)?;
                 self.put(Inst::AtomicEnd(r));
+            }
+            Node::Script(n) => {
+                let r = self.reg(1);
+                self.put(Inst::Here(r));
+                self.emit(n)?;
+                self.put(Inst::Script(r));
             }
             Node::Back(r, i) => drop(self.put(Inst::Back(r.list(), *i))),
             Node::Look(l, n) => self.look(*l, n, false)?,
@@ -472,7 +478,7 @@ pub(super) const HOLE: u32 = u32::MAX;
 pub(super) fn empty(n: &Node) -> bool {
     match n {
         Node::Char(..) | Node::Any(_) | Node::Set(_) | Node::Newline | Node::Cluster => false,
-        Node::Group(n, _) | Node::Atomic(n) => empty(n),
+        Node::Group(n, _) | Node::Atomic(n) | Node::Script(n) => empty(n),
         Node::Seq(v) => v.iter().all(empty),
         Node::Alt(v) => v.iter().any(empty),
         Node::Rep { n, min, .. } => *min == 0 || empty(n),
@@ -482,7 +488,7 @@ pub(super) fn empty(n: &Node) -> bool {
 pub(super) fn least(n: &Node) -> usize {
     match n {
         Node::Char(..) | Node::Any(_) | Node::Set(_) | Node::Newline | Node::Cluster => 1,
-        Node::Group(n, _) | Node::Atomic(n) => least(n),
+        Node::Group(n, _) | Node::Atomic(n) | Node::Script(n) => least(n),
         Node::Seq(v) => v.iter().map(least).fold(0, usize::saturating_add),
         Node::Alt(v) => v.iter().map(least).min().unwrap_or(0),
         Node::Rep { n, min, .. } => least(n).saturating_mul(*min as usize),
@@ -504,7 +510,7 @@ pub(super) fn first(n: &Node, sets: &[Points], o: &mut [bool; 256]) -> bool {
             }
         }
         Node::Newline => [10, 11, 12, 13, 0xC2, 0xE2].map(|b: usize| o[b] = true).fill(()),
-        Node::Group(n, _) | Node::Atomic(n) => return first(n, sets, o),
+        Node::Group(n, _) | Node::Atomic(n) | Node::Script(n) => return first(n, sets, o),
         Node::Seq(v) => return v.iter().all(|n| first(n, sets, o)),
         Node::Alt(v) => return v.iter().fold(false, |e, n| first(n, sets, o) | e),
         Node::Rep { n, min, max, .. } => return *max == 0 || first(n, sets, o) || *min == 0,
@@ -551,7 +557,7 @@ pub(super) fn verbs(prog: &[Inst]) -> bool {
 pub(super) fn need(n: &Node) -> Option<u8> {
     match n {
         Node::Char(c, i) => (c.is_ascii() && !(*i && uni::has_case(*c))).then_some(*c as u8),
-        Node::Group(n, _) | Node::Atomic(n) => need(n),
+        Node::Group(n, _) | Node::Atomic(n) | Node::Script(n) => need(n),
         Node::Rep { n, min, .. } if *min > 0 => need(n),
         Node::Seq(v) => v.iter().rev().find_map(need),
         _ => None,

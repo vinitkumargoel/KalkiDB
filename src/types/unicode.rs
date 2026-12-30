@@ -131,6 +131,13 @@ pub fn property(name: &str) -> Option<Points> {
         },
     })
 }
+/// Each script's characters, and the same with those that it shares with other scripts. In the order of `script_id`.
+pub fn scripts() -> impl Iterator<Item = (Points, Points)> {
+    (0..EXTENDED - SCRIPTS).map(|i| (set(SCRIPTS + i), set(EXTENDED + i)))
+}
+pub fn script_id(name: &str) -> Option<usize> {
+    std::str::from_utf8(part(2)).unwrap().split('\n').nth(1)?.split(';').position(|e| e.split(',').any(|n| n == name))
+}
 /// Letters and digits, and the underscore if asked.
 pub fn word(underscore: bool) -> Points {
     let w = or(&set(LETTER), &set(NUMBER));

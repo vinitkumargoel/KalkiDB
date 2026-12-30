@@ -90,6 +90,11 @@ fn search_indexes(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     err(crate::pipeline::parse::NEEDS_ATLAS, crate::pipeline::stages::info::no_search_indexes())
 }
+/// What a command does, in MongoDB's words.
+pub fn help(name: &str) -> String {
+    let line = TABLE.lines().filter_map(|l| l.strip_prefix(name)?.strip_prefix(' ')).next().unwrap_or("");
+    line.split_once(' ').map_or("", |x| x.1).replace("\\n", "\n")
+}
 fn list_commands(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let d = o.begin_el(DOC, b"commands");
     for l in TABLE.lines() {

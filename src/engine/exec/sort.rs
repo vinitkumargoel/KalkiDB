@@ -166,7 +166,8 @@ impl Cursor {
         used(&*self.c.look()?, &self.plan.access);
         self.sort_all(db, run, None, Some(Along { index: &name, back, after: &from }))
     }
-    /// sort() where each range of an index has its documents in order: leaves a range as soon as the rest of it comes too late.
+    /// sort() where each range of an index has its documents in order, or of the indexes that the branches of an $or use: leaves a range
+    /// as soon as the rest of it comes too late.
     /// False: it is not so, and nothing was read.
     fn sort_legs(&mut self, db: &Db, run: &mut Run) -> Res<bool> {
         let top = self.q.limit.saturating_add(self.q.skip);
@@ -181,14 +182,17 @@ impl Cursor {
         let keys = std::mem::take(&mut scan.keys);
         while !scan.done {
             let d = c.look()?;
-            let [Access::Index { name, ranges, skip: 0, back, dedup: false, .. }] = &mut scan.access[..] else { break };
-            let ix = d.index(name).filter(|i| i.done());
             if !begun {
-                let Some(b) = ix.and_then(|i| plan::legs(i, ranges, &q.sort)) else { break };
-                (*back, begun) = (b, true);
+                let Some(b) = plan::all_legs(&d, &scan.access, &q.sort) else { break };
+                for (a, b) in scan.access.iter_mut().zip(b) {
+                    if let Access::Index { back, .. } = a {
+                        *back = b;
+                    }
+                }
+                begun = true;
             }
             // an array or a long key may have come since: then all is read
-            let orderly = ix.is_some_and(|i| !i.multikey && !i.cut);
+            let orderly = scan.access.iter().all(|a| matches!(a, Access::Index { name, .. } if d.index(name).is_some_and(|i| plan::orderly(i, &q.sort))));
             let at = Ranks::moment(&mut hold, &d, run.view.is_some());
             let looked = run.count.docs + run.count.keys;
             loop {
