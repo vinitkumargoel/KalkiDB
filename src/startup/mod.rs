@@ -1,4 +1,5 @@
 //! The program: which part of it is asked for, and how a server starts, runs and ends.
+mod jobs;
 mod options;
 mod signals;
 
@@ -121,7 +122,7 @@ fn serve() {
         let took = start.elapsed().as_millis();
         say('I', "CONTROL", &format!("{NAME}: {docs} documents in {colls} collections, ready in {took} ms on {}:{} with {} threads{free}", o.bind, o.port, o.threads));
     };
-    let end = net::serve(srv.clone(), listeners, o.threads, shown, ready);
+    let end = net::serve(srv.clone(), listeners, o.threads, shown, jobs::of(&srv), ready);
     if let Some(s) = saving {
         srv.repl.iter().for_each(|r| r.commit(&srv)); // the last flush has just been made
         s.finish();

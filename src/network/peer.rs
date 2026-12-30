@@ -43,7 +43,7 @@ impl Line {
 }
 /// Does this error say that the machine is there, but no server at that port?
 pub fn refused(e: &Err) -> bool {
-    e.code == HOST_UNREACHABLE && e.msg == std::io::Error::from_raw_os_error(libc::ECONNREFUSED).to_string()
+    e.code == HOST_UNREACHABLE && e.msg == std::io::Error::from_raw_os_error(sys::REFUSED).to_string()
 }
 fn lost<T>(e: std::io::Error) -> Res<T> {
     err(HOST_UNREACHABLE, e.to_string())
@@ -224,5 +224,20 @@ impl Peer {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// The number for this is another one on each system, and libc's for Windows is not what its sockets give.
+    #[test]
+    fn a_machine_without_a_server_refuses() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        drop(l);
+        let e = TcpStream::connect_timeout(&at, Duration::from_secs(5)).unwrap_err();
+        assert!(refused(&lost::<()>(e).unwrap_err()));
+        assert!(!refused(&lost::<()>(std::io::ErrorKind::TimedOut.into()).unwrap_err()));
     }
 }

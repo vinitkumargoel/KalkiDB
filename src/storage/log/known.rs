@@ -97,7 +97,7 @@ impl Log {
             return Ok(None);
         }
         #[cfg(feature = "embed")]
-        fail::watch(log.base, SEG as usize * log.slots);
+        fail::watch(log.base, SEG as usize * log.slots, unreadable);
         log.has_list.store(k.list.is_some(), Relaxed);
         *log.listed.get_mut().unwrap() = k.listed;
         if let Some((slot, seq, ..)) = &last {

@@ -5,7 +5,7 @@ use crate::types::dec::Dec;
 use crate::base::err::*;
 use crate::language::expr;
 use crate::language::query::{self, Cmp};
-use crate::regexes::regex::Regex;
+use crate::regexes::Regex;
 use crate::base::work;
 
 #[derive(Debug, Clone)]

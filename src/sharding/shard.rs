@@ -20,7 +20,9 @@ mod clean;
 mod hold;
 mod moved;
 mod place;
-pub use clean::{delete_range, own_set, put_range, run};
+pub use clean::{delete_range, own_set, put_range};
+#[cfg(not(feature = "embed"))]
+pub use clean::run;
 pub use moved::{moved_on, note_moved};
 use place::open_elsewhere;
 pub use place::{Piece, all_here, document_key, enter, entered, explained, leave, many, narrow, narrowed, on, reads, stays, tell_rule};

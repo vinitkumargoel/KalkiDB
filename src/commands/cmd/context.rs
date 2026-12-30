@@ -13,7 +13,7 @@ use crate::language::{expr, meta};
 use crate::language::query::{self, M};
 use crate::network::news::Watch;
 use crate::pipeline::stage;
-use crate::scripts::js;
+use crate::scripts::program;
 use crate::sharding::shard;
 use crate::storage::mvcc::View;
 use crate::storage::options::Options;
@@ -402,7 +402,7 @@ impl<'a> Cx<'a> {
         let d = all.begin();
         if let Some(c) = find_coll(db, &self.run, &format!("{}.system.js", self.db))? {
             let mut run = Run { view: self.run.view.clone(), ..Run::default() };
-            Cursor::open(db, c, Query::default(), &mut run)?.each(db, &mut run, &mut |_, x| js::stored(x, &mut all).map(|()| true))?;
+            Cursor::open(db, c, Query::default(), &mut run)?.each(db, &mut run, &mut |_, x| program::stored(x, &mut all).map(|()| true))?;
         }
         all.end(d);
         Ok(all)

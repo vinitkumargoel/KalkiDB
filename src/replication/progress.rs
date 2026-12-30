@@ -1,10 +1,11 @@
 //! How far each member has got, what a majority has, and which writes that settles.
 use crate::base::err::*;
 use crate::commands::cmd::{Cx, Server};
+use crate::commands::owed::Owed;
 use crate::commands::session::{Concern, W};
 use crate::replication::commands::repl;
 use crate::replication::config::Config;
-use crate::replication::member::{Other, Owed, get_stamp, order};
+use crate::replication::member::{Other, get_stamp, order};
 use crate::replication::repl::Repl;
 use crate::replication::role::Role;
 use crate::replication::state::State;

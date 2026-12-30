@@ -44,7 +44,7 @@ fn limit() -> usize {
 /// Hands the memory of closed connections back to the system, which the allocator would keep. Called once a second.
 pub fn tidy() {
     if CLOSED.swap(false, Relaxed) {
-        crate::network::net::trim();
+        crate::base::work::trim();
     }
 }
 fn all() -> MutexGuard<'static, Option<All>> {

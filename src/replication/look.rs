@@ -20,7 +20,7 @@ impl Repl {
         for (name, f) in [("copy", Repl::follow as fn(&Repl, &Arc<Server>)), ("report", |r, s| r.report(s)), ("watch", |r, s| r.watch(s))] {
             let srv = srv.clone();
             let t = std::thread::Builder::new().name(name.into()).stack_size(8 << 20).spawn(move || {
-                let _vital = crate::network::net::Vital("replication");
+                let _vital = crate::base::threads::Vital("replication");
                 f(srv.repl.as_ref().unwrap(), &srv)
             });
             t.expect("a thread for replication");

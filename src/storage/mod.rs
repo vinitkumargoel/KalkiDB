@@ -11,6 +11,7 @@ pub mod mvcc;
 pub mod oplog;
 pub mod options;
 pub mod rebuild;
+pub mod runs;
 pub mod saved;
 pub mod shred;
 pub mod sorted;

@@ -846,7 +846,7 @@ impl Db {
         let known = fast.and_then(|f| f.fill(&stored, repl, Path::new(dir)));
         let (log, mut cat, past) = if let Some((log, cat, done, past)) = known {
             sessions.take_in(&done);
-            crate::network::net::trim(); // what was read to get here
+            crate::base::work::trim(); // what was read to get here
             (log, cat, past)
         } else {
             crate::storage::log::readable(Path::new(dir))?;

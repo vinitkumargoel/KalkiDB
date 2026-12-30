@@ -1,7 +1,5 @@
 //! What the members of a replica set tell each other: that they are alive, how far each has got, and whom they vote for.
 //! Elections are those of Raft, with MongoDB's additions: dry runs, priorities, and a new primary that catches up first.
-use crate::base::err::*;
-use crate::commands::session::Concern;
 use crate::replication::role::Role;
 use crate::storage::log::Stamp;
 use crate::types::bson::*;
@@ -88,40 +86,4 @@ pub fn get_stamp(d: &[u8], key: &str) -> Stamp {
 }
 pub fn random_ms(most: i64) -> Duration {
     Duration::from_millis(rd32(&random_bytes::<4>()) as u64 % most.max(1) as u64)
-}
-
-/// A reply that waits until its write has got as far as was asked.
-pub struct Owed {
-    pub ts: u64,
-    pub term: i64,
-    pub concern: Concern,
-    pub until: Option<Instant>,
-    /// Where the reply begins in the connection's output, and where its document does.
-    pub at: usize,
-    pub doc: usize,
-    /// Without the wait the whole command has failed, as with linearizable reads.
-    pub whole: bool,
-    /// The driver may send the command again.
-    pub retry: bool,
-    /// Since when, and for which command.
-    pub since: Instant,
-    pub tail: Option<crate::base::waits::Tail>,
-}
-impl Owed {
-    /// Changes the reply, the last one in `out`, to say that the wait has failed.
-    pub fn fail(&self, e: &Err, out: &mut Vec<u8>) {
-        if self.whole {
-            out.truncate(self.doc + 4);
-            crate::commands::cmd::write_error(e, out);
-        } else {
-            out.pop();
-            self.concern.put_error(e, out);
-            if self.retry && crate::storage::txn::retriable(e.code) {
-                out.raw(ARRAY, b"errorLabels", &V::array([V::str("RetryableWriteError")]).b);
-            }
-        }
-        out.end(self.doc);
-        let n = (out.len() - self.at) as u32;
-        out[self.at..self.at + 4].copy_from_slice(&n.to_le_bytes());
-    }
 }

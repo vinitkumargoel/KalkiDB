@@ -5,8 +5,9 @@ use crate::types::bson::*;
 use crate::base::err::*;
 use crate::language::expr::{self, Ctx, Ex};
 use crate::language::ops::{Call, EMPTY_ARRAY, Op, Read, Wrong, fault, named};
-use crate::regexes::regex::Regex;
-use crate::language::string::{add, count, find, width};
+use crate::regexes::Regex;
+use crate::language::string::{add, count, width};
+use crate::types::search::find;
 use crate::base::work;
 use std::rc::Rc;
 
