@@ -1146,73 +1146,479 @@
   },
   {
    "id": "nodejs",
-   "title": "From one Node.js 22 process, 64 requests at a time",
+   "title": "From Node.js: both databases, each with MongoDB's driver and with KalkiDB's client",
    "source": "docs/benchmarks.md",
-   "note": "Measured on 30 December 2026 on one machine, in turns, 200,000 documents, a plain build with default settings. kalkidb is with packages/client, all others are with MongoDB's driver 8.0.0. kalkidb_before is commit 8df713e4.",
+   "note": "The names in values are database_library. When the best figure is compared with mongodb_mongodbs_driver, both the database and the library differ: show mongodb_kalkidbs_client beside it.",
+   "setup": {"machine": "virtual machine (KVM), 4 cores of an Intel Xeon, 15 GB of memory, Linux 6.18, everything on this one machine over loopback", "documents": 200000, "node": "22.24.0", "mongodb": "9.0.9, single server, default settings", "kalkidb": "commit 03be8030, cargo build --release, single server, default settings", "encryption_and_sign_in": "none", "date": "2026-12-30", "cores": "server on cores 0-1, Node.js on 2-3; for the web server Node.js on 2 and the load generator (wrk) on 3", "mongodbs_driver": "mongodb 8.0.0", "kalkidbs_client": "packages/client 0.1.0, default settings", "figures": "medians of three rounds in which the four took turns", "program": "tests/bench/node.js"},
    "rows": [
     {
      "id": "nodejs.read-by-id",
      "label": "Read by id",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 177500, "mongodb": 16500, "kalkidb_mongodbs_driver": 19300, "kalkidb_before_mongodbs_driver": 16100},
-     "kalkidb_times_better_than": {"mongodb": 10.8}
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "values": {"kalkidb_kalkidbs_client": 186000, "mongodb_kalkidbs_client": 89200, "kalkidb_mongodbs_driver": 18800, "mongodb_mongodbs_driver": 15600},
+     "kalkidb_times_better_than_mongodb": {"same_client_kalkidbs": 2.09, "same_client_mongodbs_driver": 1.2, "kalkidbs_client_against_mongodbs_driver": 11.9}
     },
     {
      "id": "nodejs.insert",
      "label": "Insert",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 230600, "mongodb": 21900, "kalkidb_mongodbs_driver": 32000, "kalkidb_before_mongodbs_driver": 21500},
-     "kalkidb_times_better_than": {"mongodb": 10.5}
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "values": {"kalkidb_kalkidbs_client": 228000, "mongodb_kalkidbs_client": 77600, "kalkidb_mongodbs_driver": 27400, "mongodb_mongodbs_driver": 21900},
+     "kalkidb_times_better_than_mongodb": {"same_client_kalkidbs": 2.94, "same_client_mongodbs_driver": 1.25, "kalkidbs_client_against_mongodbs_driver": 10.4}
     },
     {
      "id": "nodejs.update",
      "label": "Update",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 227300, "mongodb": 22600, "kalkidb_mongodbs_driver": 31000, "kalkidb_before_mongodbs_driver": 22800},
-     "kalkidb_times_better_than": {"mongodb": 10.1}
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "values": {"kalkidb_kalkidbs_client": 223000, "mongodb_kalkidbs_client": 49700, "kalkidb_mongodbs_driver": 32700, "mongodb_mongodbs_driver": 22600},
+     "kalkidb_times_better_than_mongodb": {"same_client_kalkidbs": 4.48, "same_client_mongodbs_driver": 1.45, "kalkidbs_client_against_mongodbs_driver": 9.87}
     },
     {
      "id": "nodejs.mixed",
      "label": "70% reads, 15% updates, 15% inserts",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 184900, "mongodb": 16000, "kalkidb_mongodbs_driver": 20000, "kalkidb_before_mongodbs_driver": 16500},
-     "kalkidb_times_better_than": {"mongodb": 11.6}
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "values": {"kalkidb_kalkidbs_client": 180000, "mongodb_kalkidbs_client": 79400, "kalkidb_mongodbs_driver": 19800, "mongodb_mongodbs_driver": 16200},
+     "kalkidb_times_better_than_mongodb": {"same_client_kalkidbs": 2.27, "same_client_mongodbs_driver": 1.22, "kalkidbs_client_against_mongodbs_driver": 11.1}
     },
     {
      "id": "nodejs.20-documents",
      "label": "Indexed query for 20 documents",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 21800, "mongodb": 5700, "kalkidb_mongodbs_driver": 5700, "kalkidb_before_mongodbs_driver": 5600},
-     "kalkidb_times_better_than": {"mongodb": 3.82}
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "values": {"kalkidb_kalkidbs_client": 21800, "mongodb_kalkidbs_client": 21400, "kalkidb_mongodbs_driver": 5780, "mongodb_mongodbs_driver": 5300},
+     "kalkidb_times_better_than_mongodb": {"same_client_kalkidbs": 1.02, "same_client_mongodbs_driver": 1.09, "kalkidbs_client_against_mongodbs_driver": 4.11}
     },
     {
      "id": "nodejs.read-one-at-a-time",
      "label": "Read by id, one request at a time",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 27200, "mongodb": 12000, "kalkidb_mongodbs_driver": 17200, "kalkidb_before_mongodbs_driver": 16600},
-     "kalkidb_times_better_than": {"mongodb": 2.27}
+     "requests_at_a_time_per_process": 1,
+     "node_processes": 1,
+     "values": {"kalkidb_kalkidbs_client": 26100, "mongodb_kalkidbs_client": 16500, "kalkidb_mongodbs_driver": 17500, "mongodb_mongodbs_driver": 11900},
+     "kalkidb_times_better_than_mongodb": {"same_client_kalkidbs": 1.58, "same_client_mongodbs_driver": 1.47, "kalkidbs_client_against_mongodbs_driver": 2.19}
+    },
+    {
+     "id": "nodejs.read-two-processes",
+     "label": "Read by id, two processes",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 2,
+     "values": {"kalkidb_kalkidbs_client": 347000, "mongodb_kalkidbs_client": 68400, "kalkidb_mongodbs_driver": 30000, "mongodb_mongodbs_driver": 26000},
+     "kalkidb_times_better_than_mongodb": {"same_client_kalkidbs": 5.07, "same_client_mongodbs_driver": 1.15, "kalkidbs_client_against_mongodbs_driver": 13.3}
     },
     {
      "id": "nodejs.insert-two-processes",
      "label": "Insert, two processes",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 430000, "mongodb": 56300, "kalkidb_mongodbs_driver": 55500, "kalkidb_before_mongodbs_driver": 43600},
-     "kalkidb_times_better_than": {"mongodb": 7.64}
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 2,
+     "values": {"kalkidb_kalkidbs_client": 414000, "mongodb_kalkidbs_client": 60600, "kalkidb_mongodbs_driver": 54500, "mongodb_mongodbs_driver": 48300},
+     "kalkidb_times_better_than_mongodb": {"same_client_kalkidbs": 6.84, "same_client_mongodbs_driver": 1.13, "kalkidbs_client_against_mongodbs_driver": 8.58}
+    },
+    {
+     "id": "nodejs.update-two-processes",
+     "label": "Update, two processes",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 2,
+     "values": {"kalkidb_kalkidbs_client": 282000, "mongodb_kalkidbs_client": 41200, "kalkidb_mongodbs_driver": 56900, "mongodb_mongodbs_driver": 39100},
+     "kalkidb_times_better_than_mongodb": {"same_client_kalkidbs": 6.85, "same_client_mongodbs_driver": 1.46, "kalkidbs_client_against_mongodbs_driver": 7.22}
     },
     {
      "id": "nodejs.web-server",
      "label": "Web server on one core, a read for each page",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 36900, "mongodb": 9100, "kalkidb_mongodbs_driver": 9800, "kalkidb_before_mongodbs_driver": 9300},
-     "kalkidb_times_better_than": {"mongodb": 4.05}
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "values": {"kalkidb_kalkidbs_client": 34800, "mongodb_kalkidbs_client": 33400, "kalkidb_mongodbs_driver": 9550, "mongodb_mongodbs_driver": 8850},
+     "kalkidb_times_better_than_mongodb": {"same_client_kalkidbs": 1.04, "same_client_mongodbs_driver": 1.08, "kalkidbs_client_against_mongodbs_driver": 3.94}
+    }
+   ]
+  },
+  {
+   "id": "nodejs-mongoose",
+   "title": "From Node.js with stock Mongoose",
+   "source": "docs/benchmarks.md",
+   "note": "The same program and the unmodified package on both sides: only the address differs. The last three rows look at the whole collection; KalkiDB answers them from columns.",
+   "setup": {"machine": "virtual machine (KVM), 4 cores of an Intel Xeon, 15 GB of memory, Linux 6.18, everything on this one machine over loopback", "documents": 200000, "node": "22.24.0", "mongodb": "9.0.9, single server, default settings", "kalkidb": "commit 03be8030, cargo build --release, single server, default settings", "encryption_and_sign_in": "none", "date": "2026-12-30", "cores": "server on cores 0-1, Node.js on 2-3, unless a row says otherwise", "mongoose": "9.14.1, with its own mongodb 7.10.1", "figures": "medians of so many rounds as each row says, in which both took turns", "program": "tests/bench/mongoose.js"},
+   "rows": [
+    {
+     "id": "nodejs-mongoose.find-by-id",
+     "label": "findById",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 5,
+     "values": {"kalkidb": 15600, "mongodb": 13500},
+     "kalkidb_times_better_than": {"mongodb": 1.16}
+    },
+    {
+     "id": "nodejs-mongoose.find-by-id-lean",
+     "label": "findById with lean()",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 5,
+     "values": {"kalkidb": 21300, "mongodb": 16100},
+     "kalkidb_times_better_than": {"mongodb": 1.32}
+    },
+    {
+     "id": "nodejs-mongoose.create",
+     "label": "create",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 5,
+     "values": {"kalkidb": 13400, "mongodb": 11300},
+     "kalkidb_times_better_than": {"mongodb": 1.19}
+    },
+    {
+     "id": "nodejs-mongoose.update-one",
+     "label": "updateOne",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 5,
+     "values": {"kalkidb": 28900, "mongodb": 19400},
+     "kalkidb_times_better_than": {"mongodb": 1.49}
+    },
+    {
+     "id": "nodejs-mongoose.load-and-save",
+     "label": "findById, a change, and save()",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 5,
+     "values": {"kalkidb": 6120, "mongodb": 5580},
+     "kalkidb_times_better_than": {"mongodb": 1.1}
+    },
+    {
+     "id": "nodejs-mongoose.mixed",
+     "label": "70% findById, 15% updateOne, 15% create",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 5,
+     "values": {"kalkidb": 10200, "mongodb": 9380},
+     "kalkidb_times_better_than": {"mongodb": 1.08}
+    },
+    {
+     "id": "nodejs-mongoose.web-server",
+     "label": "Web server on one core, a findById for each page",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 3,
+     "cores": "server on cores 0-1, Node.js on 2, the load generator (wrk) on 3",
+     "values": {"kalkidb": 7680, "mongodb": 7100},
+     "kalkidb_times_better_than": {"mongodb": 1.08}
+    },
+    {
+     "id": "nodejs-mongoose.find-20",
+     "label": "find with an index, 20 documents",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb": 2280, "mongodb": 2320},
+     "kalkidb_times_better_than": {"mongodb": 0.984}
+    },
+    {
+     "id": "nodejs-mongoose.find-20-lean",
+     "label": "find with an index, 20 documents, with lean()",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb": 4310, "mongodb": 4400},
+     "kalkidb_times_better_than": {"mongodb": 0.979}
+    },
+    {
+     "id": "nodejs-mongoose.find-by-id-one-at-a-time",
+     "label": "findById, one request at a time",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 1,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb": 12900, "mongodb": 9260},
+     "kalkidb_times_better_than": {"mongodb": 1.4}
+    },
+    {
+     "id": "nodejs-mongoose.create-one-at-a-time",
+     "label": "create, one request at a time",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 1,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb": 10700, "mongodb": 7590},
+     "kalkidb_times_better_than": {"mongodb": 1.41}
+    },
+    {
+     "id": "nodejs-mongoose.find-by-id-two-processes",
+     "label": "findById, two processes",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 2,
+     "rounds": 5,
+     "values": {"kalkidb": 26700, "mongodb": 21800},
+     "kalkidb_times_better_than": {"mongodb": 1.23}
+    },
+    {
+     "id": "nodejs-mongoose.create-two-processes",
+     "label": "create, two processes",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 2,
+     "rounds": 5,
+     "values": {"kalkidb": 18000, "mongodb": 16600},
+     "kalkidb_times_better_than": {"mongodb": 1.09}
+    },
+    {
+     "id": "nodejs-mongoose.update-one-two-processes",
+     "label": "updateOne, two processes",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 2,
+     "rounds": 5,
+     "values": {"kalkidb": 52000, "mongodb": 52600},
+     "kalkidb_times_better_than": {"mongodb": 0.989}
+    },
+    {
+     "id": "nodejs-mongoose.find-by-id-one-core",
+     "label": "findById, three processes, one core for the server",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 3,
+     "rounds": 3,
+     "cores": "server on core 0, Node.js on 1-3",
+     "values": {"kalkidb": 40000, "mongodb": 35300},
+     "kalkidb_times_better_than": {"mongodb": 1.13}
+    },
+    {
+     "id": "nodejs-mongoose.create-one-core",
+     "label": "create, three processes, one core for the server",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 3,
+     "rounds": 3,
+     "cores": "server on core 0, Node.js on 1-3",
+     "values": {"kalkidb": 28200, "mongodb": 31100},
+     "kalkidb_times_better_than": {"mongodb": 0.907}
+    },
+    {
+     "id": "nodejs-mongoose.update-one-one-core",
+     "label": "updateOne, three processes, one core for the server",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 3,
+     "rounds": 3,
+     "cores": "server on core 0, Node.js on 1-3",
+     "values": {"kalkidb": 76300, "mongodb": 25500},
+     "kalkidb_times_better_than": {"mongodb": 2.99}
+    },
+    {
+     "id": "nodejs-mongoose.group",
+     "label": "aggregate: $group over all documents",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 16,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb": 1030, "mongodb": 41.7},
+     "kalkidb_times_better_than": {"mongodb": 24.6}
+    },
+    {
+     "id": "nodejs-mongoose.count",
+     "label": "countDocuments with a filter that no index serves",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 16,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb": 15100, "mongodb": 50},
+     "kalkidb_times_better_than": {"mongodb": 302}
+    },
+    {
+     "id": "nodejs-mongoose.search",
+     "label": "find by a field without an index, sorted, limit 50",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 16,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb": 8390, "mongodb": 39.2},
+     "kalkidb_times_better_than": {"mongodb": 214}
+    }
+   ]
+  },
+  {
+   "id": "nodejs-libraries-on-mongodb",
+   "title": "The libraries for Node.js compared, all on MongoDB",
+   "source": "docs/benchmarks.md",
+   "note": "The database is MongoDB in every column; no KalkiDB server took part. Mongoose also checks each document against a schema, converts types and builds objects with methods, which the other two leave to the program. A set of rounds of its own, so the figures differ a little from the other sections.",
+   "setup": {"machine": "virtual machine (KVM), 4 cores of an Intel Xeon, 15 GB of memory, Linux 6.18, everything on this one machine over loopback", "documents": 200000, "node": "22.24.0", "mongodb": "9.0.9, single server, default settings", "encryption_and_sign_in": "none", "date": "2026-12-30", "cores": "server on cores 0-1, Node.js on 2-3", "mongoose": "9.14.1, with its own mongodb 7.10.1", "mongodbs_driver": "mongodb 8.0.0", "kalkidbs_client": "packages/client 0.1.0, default settings", "figures": "medians of three rounds in which all took turns"},
+   "rows": [
+    {
+     "id": "nodejs-libraries-on-mongodb.read-by-id",
+     "label": "Read by id",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "values": {"mongoose": 12800, "mongoose_lean": 14900, "mongodbs_driver": 15400, "kalkidbs_client": 94500}
+    },
+    {
+     "id": "nodejs-libraries-on-mongodb.insert",
+     "label": "Insert",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "values": {"mongoose": 10800, "mongodbs_driver": 21600, "kalkidbs_client": 59400}
+    },
+    {
+     "id": "nodejs-libraries-on-mongodb.update",
+     "label": "Update",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "values": {"mongoose": 19300, "mongodbs_driver": 21600, "kalkidbs_client": 45400}
+    },
+    {
+     "id": "nodejs-libraries-on-mongodb.mixed",
+     "label": "70% reads, 15% updates, 15% inserts",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "values": {"mongoose": 8270, "mongodbs_driver": 15700, "kalkidbs_client": 66400}
+    },
+    {
+     "id": "nodejs-libraries-on-mongodb.20-documents",
+     "label": "Indexed query for 20 documents",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "values": {"mongoose": 2190, "mongoose_lean": 6460, "mongodbs_driver": 5400, "kalkidbs_client": 21300}
+    },
+    {
+     "id": "nodejs-libraries-on-mongodb.read-one-at-a-time",
+     "label": "Read by id, one request at a time",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 1,
+     "node_processes": 1,
+     "values": {"mongoose": 9240, "mongodbs_driver": 12300, "kalkidbs_client": 16600}
+    }
+   ]
+  },
+  {
+   "id": "nodejs-before",
+   "title": "From Node.js with MongoDB's driver, before and after KalkiDB's event loops learned to sleep less",
+   "source": "docs/benchmarks.md",
+   "note": "kalkidb is the branch of pull request 264, kalkidb_before is commit 8df713e4. An earlier set of rounds than the section nodejs, so the figures differ a little. The dates in the inserted documents were too large for JavaScript here; with valid ones, as in the section nodejs, inserts came out alike.",
+   "setup": {"machine": "virtual machine (KVM), 4 cores of an Intel Xeon, 15 GB of memory, Linux 6.18, everything on this one machine over loopback", "documents": 200000, "node": "22.24.0", "mongodb": "9.0.9, single server, default settings", "kalkidb": "the branch of pull request 264 before its last merge with main, and commit 8df713e4, cargo build --release, default settings", "encryption_and_sign_in": "none", "date": "2026-12-30", "cores": "server on cores 0-1, Node.js on 2-3; for the web server Node.js on 2 and the load generator (wrk) on 3", "mongodbs_driver": "mongodb 8.0.0, for all", "figures": "medians of three rounds in which all took turns"},
+   "rows": [
+    {
+     "id": "nodejs-before.read-by-id",
+     "label": "Read by id",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 19300, "kalkidb_before": 16100, "mongodb": 16500},
+     "kalkidb_times_better_than": {"kalkidb_before": 1.2, "mongodb": 1.17}
+    },
+    {
+     "id": "nodejs-before.insert",
+     "label": "Insert",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 32000, "kalkidb_before": 21500, "mongodb": 21900},
+     "kalkidb_times_better_than": {"kalkidb_before": 1.49, "mongodb": 1.46}
+    },
+    {
+     "id": "nodejs-before.update",
+     "label": "Update",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 31000, "kalkidb_before": 22800, "mongodb": 22600},
+     "kalkidb_times_better_than": {"kalkidb_before": 1.36, "mongodb": 1.37}
+    },
+    {
+     "id": "nodejs-before.mixed",
+     "label": "70% reads, 15% updates, 15% inserts",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 20000, "kalkidb_before": 16500, "mongodb": 16000},
+     "kalkidb_times_better_than": {"kalkidb_before": 1.21, "mongodb": 1.25}
+    },
+    {
+     "id": "nodejs-before.20-documents",
+     "label": "Indexed query for 20 documents",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 5700, "kalkidb_before": 5600, "mongodb": 5700},
+     "kalkidb_times_better_than": {"kalkidb_before": 1.02, "mongodb": 1.0}
+    },
+    {
+     "id": "nodejs-before.read-one-at-a-time",
+     "label": "Read by id, one request at a time",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 17200, "kalkidb_before": 16600, "mongodb": 12000},
+     "kalkidb_times_better_than": {"kalkidb_before": 1.04, "mongodb": 1.43}
+    },
+    {
+     "id": "nodejs-before.insert-two-processes",
+     "label": "Insert, two processes",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 55500, "kalkidb_before": 43600, "mongodb": 56300},
+     "kalkidb_times_better_than": {"kalkidb_before": 1.27, "mongodb": 0.986}
+    },
+    {
+     "id": "nodejs-before.web-server",
+     "label": "Web server on one core, a read for each page",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 9800, "kalkidb_before": 9300, "mongodb": 9100},
+     "kalkidb_times_better_than": {"kalkidb_before": 1.05, "mongodb": 1.08}
     }
    ]
   }

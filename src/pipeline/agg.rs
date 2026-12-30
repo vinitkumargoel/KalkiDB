@@ -242,6 +242,9 @@ impl Agg {
     /// Gives back what the results so far took, before the cursor waits for its client.
     pub fn rest(&mut self) {
         self.pipe.ops.iter().for_each(|o| o.s.rest());
+        if let Some(f) = &mut self.feed {
+            f.rest();
+        }
         if self.done {
             self.joins();
         }

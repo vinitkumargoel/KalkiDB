@@ -45,8 +45,10 @@ fn limits(cx: &Cx, c: &Coll) -> Res<Option<Limits>> {
     let Some((s, m)) = c.capped else { return err(INVALID_OPTIONS, "Collection must be capped.") };
     Ok(Some(Limits { size, max, new: (size.unwrap_or(s), max.map_or(m, |m| if m <= 0 { i32::MAX as i64 } else { m })) }))
 }
+/// For MongoDB, which has to know of buckets whose readings have values of several types in a field. Here it is only shown again.
+const MIXED: &str = "timeseriesBucketsMayHaveMixedSchemaData";
 /// The options of collMod that change those of the collection.
-const OPTIONS: [&str; 8] = ["validator", "validationLevel", "validationAction", "changeStreamPreAndPostImages", "timeseries", "expireAfterSeconds", "viewOn", "pipeline"];
+const OPTIONS: [&str; 9] = [MIXED, "validator", "validationLevel", "validationAction", "changeStreamPreAndPostImages", "timeseries", "expireAfterSeconds", "viewOn", "pipeline"];
 /// Refuses options that this kind of collection does not have.
 fn fits_kind(b: &[u8], have: &Options) -> Res<()> {
     let kind = have.kind();
@@ -54,7 +56,7 @@ fn fits_kind(b: &[u8], have: &Options) -> Res<()> {
         let k = String::from_utf8_lossy(e.key);
         match &k[..] {
             "viewOn" | "pipeline" if kind != "view" => return invalid(format!("option only supported on a view: {k}")),
-            "timeseries" if kind != "timeseries" => return invalid(format!("option only supported on a time-series collection: {k}")),
+            "timeseries" | MIXED if kind != "timeseries" => return invalid(format!("option only supported on a time-series collection: {k}")),
             "index" | "validator" | "validationLevel" | "validationAction" | "expireAfterSeconds" | "changeStreamPreAndPostImages" | "cappedSize" | "cappedMax" if kind == "view" => {
                 return invalid(format!("option not supported on a view: {k}"));
             }
@@ -199,6 +201,13 @@ fn changed(cx: &mut Cx, ns: &str, c: &Coll) -> Res<Options> {
     if let Some(e) = opt("expireAfterSeconds") {
         new.expire = options::expiry(&e, "clusteredIndex::expireAfterSeconds")?;
         new.expire.map_or(Ok(()), options::recent)?;
+    }
+    if let Some(e) = opt(MIXED) {
+        if e.t != BOOL && !e.is_num() {
+            return err(TYPE, format!("BSON field '{C}.{MIXED}' is the wrong type '{}', expected types '[long, int, bool, double, decimal]'", type_name(e.t)));
+        }
+        let how = format!("app_metadata=({MIXED}={})", e.truthy());
+        new.engine = Some(doc(|o| o.doc("wiredTiger", &doc(|o| o.str("configString", &how)))));
     }
     if let Some(e) = opt("timeseries") {
         if e.t != DOC {

@@ -28,6 +28,7 @@ The programs are in folders by what they are about. `tests/common` has what they
 | `tests/harness/run.py` | runs cases for each of MongoDB's features on both, compares the answers and counts how many match ([how to use it and add cases](../tests/harness/README.md)) |
 | `tests/drivers/run.py` | the same program with eight of MongoDB's drivers and mongoose, and with old versions of three of them ([more](../tests/drivers/README.md)) |
 | `tests/apps/shadow.py` | stands between an application and MongoDB, sends every command to KalkiDB too and compares the answers ([how](../tests/apps/README.md)) |
+| `tests/apps/sensormon/` | sensor monitoring on both, with random reports, kills and expiry; `buckets.py` sends random time series there and back as mongodump and mongorestore do ([how, and what it found](../tests/apps/sensormon/README.md)) |
 | `tests/apps/ticketing/` | a ticket sale by many processes on both, while connections are cut and servers killed ([how, and what it found](../tests/apps/ticketing/README.md)) |
 | `tests/apps/workflow/` | a workflow engine on both, whose workers, servers and network are broken at random; every step is checked afterwards ([how, and what it found](../tests/apps/workflow/README.md)) |
 | `tests/documentdb/suites.py` | runs DocumentDB's 62,000 driver tests and FerretDB's 130,000 checks, which other people wrote ([how](../tests/documentdb/README.md)) |

@@ -153,7 +153,7 @@ impl<'a> R<'a, '_> {
 pub(super) fn put_how(cx: &Cx, name: &str, o: &mut Vec<u8>) {
     for e in iter(cx.body) {
         // an insert, which a bulkWrite or an upsert can lead to, has no variables
-        if e.key == b"let" && name != "insert" || matches!(e.key, b"bypassDocumentValidation" | b"bypassEmptyTsReplacement" | b"writeConcern" | b"lsid" | b"txnNumber" | b"autocommit" | b"startTransaction" | b"comment" | b"readConcern") {
+        if e.key == b"let" && name != "insert" || matches!(e.key, b"bypassDocumentValidation" | b"bypassEmptyTsReplacement" | b"rawData" | b"writeConcern" | b"lsid" | b"txnNumber" | b"autocommit" | b"startTransaction" | b"comment" | b"readConcern") {
             o.el(&e);
         }
     }
@@ -239,7 +239,7 @@ impl<'j, 'a> Job<'j, 'a> {
                 continue;
             }
             let mut buf = vec![];
-            let r = cmd::ready(d, false, &mut buf).map(|_| ());
+            let r = cmd::ready(d, crate::storage::admit::How::AS_IS, &mut buf).map(|_| ());
             match r {
                 Ok(()) => job.todo.push_back((i, buf.into())),
                 Err(e) => {

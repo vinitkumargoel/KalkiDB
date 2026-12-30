@@ -187,13 +187,21 @@ impl Series {
     /// The last time that expires now. MongoDB deletes whole buckets, and each only when the last time it could hold has expired.
     pub fn due(&self, secs: i64) -> i64 {
         let end = crate::base::clock::now_ms() / 1000 - secs - self.span;
-        let round = match self.granularity {
+        let round = self.round();
+        (end.div_euclid(round) + 1) * round * 1000 - 1
+    }
+    /// What the first time of a bucket is a multiple of, in seconds.
+    pub fn round(&self) -> i64 {
+        match self.granularity {
             Some("seconds") => 60,
             Some("minutes") => 3600,
             Some(_) => 86400,
             None => self.span,
-        };
-        (end.div_euclid(round) + 1) * round * 1000 - 1
+        }
+    }
+    /// From the first to the last time of a bucket there are fewer seconds.
+    pub fn span(&self) -> i64 {
+        self.span
     }
     fn put(&self, o: &mut Vec<u8>) {
         let d = o.begin_el(DOC, b"timeseries");

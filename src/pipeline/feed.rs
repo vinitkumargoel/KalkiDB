@@ -17,6 +17,8 @@ pub trait Feed: Send {
     fn tagged(&self) -> bool {
         false
     }
+    /// Gives back what it can do without while the cursor waits for its client.
+    fn rest(&mut self) {}
     /// Does it go on when it has given everything?
     fn waits(&self) -> bool {
         false
