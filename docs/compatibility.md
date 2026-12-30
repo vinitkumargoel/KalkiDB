@@ -68,6 +68,9 @@ These were found by running MongoDB's and DocumentDB's test suites ([how](testin
 - **Regular expressions:** the options `(*LIMIT_MATCH)`, `(*LIMIT_RECURSION)` and `(*BSR_ANYCRLF)` at the start of a pattern are refused.
 - **Scripts:** `ArrayBuffer` and typed arrays do not exist in server-side JavaScript.
 - **Documents over 16 MB:** the limits between two stages of a pipeline are a little different, as is the limit of `distinct` on a view.
+- **`null` among the values of `distinct`:** for documents without the field MongoDB gives `null` where it reads an index, and nothing where it reads
+  the documents. KalkiDB goes by the same rule, wherever it reads. It differs for `distinct` with a filter on a view, for the filter
+  `{a: {$gte: MinKey}}`, and by an index with a collation, where MongoDB's `null` comes and goes with the order of the documents.
 - **A field that a document has twice:** a projection such as `{a: 1, g: 1}` stops in MongoDB after two fields, so a second `a` hides `g`. Here `g`
   is kept.
 - **The sort key under a collation:** `{$meta: "sortKey"}` gives the same keys as MongoDB, which often are not valid UTF-8, so a driver may have to

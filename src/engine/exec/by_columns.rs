@@ -57,7 +57,7 @@ impl Cursor {
         })
     }
     /// Lets `f` look at the columns of these fields with its filter, part after part, each under another lock. False: they can't be
-    /// used, or `f` said so.
+    /// used, or not any more, as in a snapshot once others write, or `f` said so.
     pub fn over_columns(&self, db: &Db, run: &mut Run, names: &[String], f: &mut dyn FnMut(&Pick, std::ops::Range<usize>, &mut Run) -> Res<bool>) -> Res<bool> {
         let names: Vec<&str> = names.iter().map(|n| &n[..]).collect();
         if !run.pooled() && self.c.look()?.ids.len() > cols::QUICK {
@@ -67,7 +67,7 @@ impl Cursor {
         let (mut from, mut waits, mut part, mut told) = (0, 0, cols::PART / 4, cols::Told::default());
         loop {
             let d = self.c.look()?;
-            if self.gone(run) {
+            if self.outdated(&d, run) {
                 return Ok(false);
             }
             let Some(s) = d.cols.view(&d, &db.log, &names) else { return Ok(false) };

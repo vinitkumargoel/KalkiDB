@@ -9,7 +9,7 @@ use crate::types::collation::{self, Rule};
 use crate::base::err::*;
 use crate::language::joint::{self, Joint, Part};
 use crate::language::query::{Cmp, M, P, Path};
-pub use crate::types::key::{MAX_KEY, cut_key, too_large};
+pub use crate::types::key::{KEPT, MAX_KEY, cut_key, too_large};
 use crate::storage::sorted::Run;
 use crate::storage::spec::{self, Kind};
 use std::sync::atomic::{AtomicU8, AtomicU64};

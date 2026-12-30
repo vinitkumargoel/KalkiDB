@@ -114,7 +114,7 @@ impl<'a> Subject<'a> {
         let b = self.body;
         self.query.filter = cx.filter(get(b, b"query").filter(|q| !q.is_nullish()))?;
         self.query.hint = hint(b)?;
-        self.query.fields = Some(opt_str(b, "key").map(str::to_string).into_iter().collect());
+        self.query.fields = opt_str(b, "key").map_or(Some(vec![]), distinct::fields);
         self.filter = self.doc("query");
         if self.name == "count" {
             self.shape.name = "COUNT";
@@ -289,7 +289,7 @@ impl<'a> Subject<'a> {
         let db = &cx.srv.db;
         let filter = self.query.filter.clone();
         let mut cu = Cursor::open(db, c.clone(), std::mem::take(&mut self.query), r)?;
-        let leap = if self.name == "distinct" { distinct::leap(c, &cu.plan, &cu.q.filter, opt_str(self.body, "key").unwrap_or(""), r)? } else { None };
+        let leap = if self.name == "distinct" { distinct::leap(db, c, &cu.plan, (&cu.q.filter, cu.q.hint.is_some()), is_empty(&self.filter), opt_str(self.body, "key").unwrap_or(""), r)? } else { None };
         self.shape.leaps = leap.is_some();
         // whether an error came from the projection
         let mut late = false;

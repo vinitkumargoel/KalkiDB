@@ -24,7 +24,8 @@ There is nothing to set up. Columns are made when they pay off, follow every wri
 
 ## When a field gets one
 
-- The collection has at least 4,096 documents and is not capped. Transactions and queries with a collation read the documents.
+- The collection has at least 4,096 documents and is not capped. Queries with a collation read the documents.
+- A transaction, or a snapshot, uses the columns for as long as the collection is as it sees it. Once it has changed the collection itself, or others have, it reads the documents.
 - Queries have read about twice as many documents for the field as the collection has: the second full scan asks for the column.
   A thread of its own makes it then, one collection after the other, and no query waits for that. The one that asked reads the documents as before, and so do others until the
   column is there. A count, a `$group` or a sort with a limit that reads the whole collection, or a `$group` that reads a large part of an index, goes over to the columns if they are ready before it has read half of the documents or keys, as they often are.

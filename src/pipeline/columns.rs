@@ -84,7 +84,7 @@ impl Intake<'_> {
 }
 /// See `by_columns`. With `then`, the groups are those of that $group.
 fn gathered(cu: &mut Cursor, (key, accs): (&Key, &[AccDef]), then: Option<(&Key, &[AccDef])>, list: Option<&str>, g: &mut Groups, mem: &mut Mem, env: &mut Env) -> Res<()> {
-    let Some(mut names) = gather::fields(key, accs).filter(|_| g.list.is_empty() && env.run.view.is_none() && !cols::parted(&cu.q.filter) && !cols::fickle(&cu.q.filter)) else { return Ok(()) };
+    let Some(mut names) = gather::fields(key, accs).filter(|_| g.list.is_empty() && !cols::parted(&cu.q.filter) && !cols::fickle(&cu.q.filter)) else { return Ok(()) };
     if cols::off() {
         return Ok(());
     }
@@ -148,7 +148,8 @@ fn gathered(cu: &mut Cursor, (key, accs): (&Key, &[AccDef]), then: Option<(&Key,
         _ => {
             (*g, env.run.count.docs, env.run.count.keys) = (Groups::new(), docs, keys);
             mem.set(0)?;
-            if rows > 0 {
+            // (in a snapshot it may be that others have written meanwhile, which says nothing about the next time)
+            if rows > 0 && env.run.view.is_none() {
                 cu.c.look()?.cols.vain.add(query(cu));
             }
         }

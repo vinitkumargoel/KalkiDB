@@ -7,6 +7,7 @@ use crate::commands::cmd::args::{collate, hint, natural, sort};
 use crate::commands::cmd::context::{Cx, list};
 use crate::commands::cmd::cursors::{Kind, open_cursor};
 use crate::commands::cmd::writes::fits;
+use crate::engine::distinct;
 use crate::engine::exec::{self, Cursor, Query, find_any};
 use crate::language::sort_key;
 use crate::language::{expr, meta};
@@ -94,7 +95,7 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
             Some(Box::new([a.to_vec(), z.to_vec()]))
         }
     };
-    let mut q = Query { filter, sort, skip, limit, hint: hint(b)?, fields, proj: state::projection(b), nulls: true, keys, bounds, asks: asks | by };
+    let mut q = Query { filter, sort, skip, limit, hint: hint(b)?, fields, proj: state::projection(b), nulls: true, keys, bounds, asks: asks | by, unordered: false };
     if q.any_order() {
         q.fields = None; // in the order of the documents, not of an index
     }
@@ -294,7 +295,7 @@ pub(super) fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let coll = find_any(&cx.srv.db, &cx.run, &ns)?;
     collate("count", cx.body, coll.as_deref())?;
     let filter = expr::early(|| cx.filter(get(cx.body, b"query").filter(|q| !q.is_nullish()))).map_err(|e| no_builtin(e, "count", &ns))?;
-    let q = Query { filter, skip: opt_int(cx.body, "skip", 0), limit: opt_int(cx.body, "limit", 0).abs(), hint: hint(cx.body)?, ..Default::default() };
+    let q = Query { filter, skip: opt_int(cx.body, "skip", 0), limit: opt_int(cx.body, "limit", 0).abs(), hint: hint(cx.body)?, unordered: true, ..Default::default() };
     fits(&q.filter, coll.as_deref(), &ns, false)?;
     let n = match coll {
         Some(c) if c.is_view() => {
@@ -329,8 +330,10 @@ pub(super) fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             hint = Some(doc(|o| o.str("", &i.def.name)));
         }
     }
-    let filter = expr::early(|| cx.filter(get(cx.body, b"query").filter(|q| !q.is_nullish()))).map_err(|e| no_builtin(e, "distinct", &ns))?;
-    let q = Query { filter, hint, fields: Some(vec![key.into()]), ..Default::default() };
+    let asked = get(cx.body, b"query").filter(|q| !q.is_nullish());
+    let bare = asked.as_ref().is_none_or(|q| is_empty(q.v));
+    let filter = expr::early(|| cx.filter(asked)).map_err(|e| no_builtin(e, "distinct", &ns))?;
+    let q = Query { filter, hint, fields: distinct::fields(key), unordered: crate::types::collation::current().is_none(), ..Default::default() };
     fits(&q.filter, coll.as_deref(), &ns, false)?;
     if coll.is_some() && !matches!(q.filter, M::True) {
         field_path(key)?;
@@ -360,7 +363,7 @@ pub(super) fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         through(cx, q.filter, &mut |d| take(&El { t: DOC, key: b"", v: d }, &path.segs))?;
     } else if let Some(c) = coll {
         let mut cu = Cursor::open(&cx.srv.db, c.clone(), q, &mut cx.run)?;
-        match crate::engine::distinct::leap(&c, &cu.plan, &cu.q.filter, key, &mut cx.run)? {
+        match distinct::leap(&cx.srv.db, &c, &cu.plan, (&cu.q.filter, cu.q.hint.is_some()), bare, key, &mut cx.run)? {
             Some((l, _)) => l.walk(&cx.srv.db, &c, &cu.q.filter, &mut cx.run, &mut |v| {
                 add(v);
                 fits()

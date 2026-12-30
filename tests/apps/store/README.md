@@ -23,7 +23,8 @@ KalkiDB at 88cfc91, MongoDB 9.0.9, Node.js driver 8.0.0. Both differences are sm
 
 1. **`distinct` leaves out `null` in a transaction or snapshot session.** With an index on the field and no filter, MongoDB lists `null` when some document lacks
    the field. KalkiDB does so too, but not in a transaction or snapshot, so the same query gives two answers. `leap` in `src/engine/distinct.rs` steps aside
-   when `run.view` is set, and the documents are read instead, which gives no `null`.
+   when `run.view` is set, and the documents are read instead, which gives no `null`. *Fixed since:* `leap` goes by what MongoDB goes by, and a snapshot only changes how
+   the index is read. `tests/bugs/distinct_one_way.py` and `tests/answers/sameread.py` watch over it.
 2. **A change event leaves out a list that `$push` left the same.** When `$slice` cuts the new item off again, or `$sort` finds the list in order, the update counts as
    a change on both. MongoDB's event has the list in `updatedFields`, KalkiDB's has not (`{}` if nothing else changed). A listener that waits for that
    field is not called. The event seems to be made from the difference of the two documents (`diff` in `src/storage/oplog.rs`), which can't show it.

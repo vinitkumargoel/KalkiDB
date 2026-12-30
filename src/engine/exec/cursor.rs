@@ -167,13 +167,18 @@ impl Cursor {
         Ok(true)
     }
     /// How many places there are to look at, if it is going to read a whole collection in the order of the records and nothing
-    /// else: then parts of it can be read at the same time, see `only`.
+    /// else: then parts of it can be read at the same time, see `only`. For a snapshot only while it is what there is now, so
+    /// whoever reads the newest versions on the strength of this asks outdated() again under each lock.
     pub fn places(&self, run: &Run) -> Res<Option<usize>> {
         let Cursor { scan, order: Order { list, rings, .. }, skip, left, rids, .. } = self;
         let plain = matches!(scan.access[..], [Access::Scan { back: false }]) && list.is_none() && rings.is_none() && !scan.tail && !scan.keys && !scan.sorts;
         let fresh = !scan.at.begun && !matches!(scan.access[..], [Access::Records(_)]) && scan.branch == 0 && !scan.done && !self.done;
         let all = *skip == 0 && *left == -1 && !rids && !self.tells();
-        if plain && fresh && all && run.view.is_none() && self.c.capped.is_none() { Ok(Some(self.c.look()?.ids.len())) } else { Ok(None) }
+        if !plain || !fresh || !all || self.c.capped.is_some() {
+            return Ok(None);
+        }
+        let d = self.c.look()?;
+        Ok((!self.outdated(&d, run)).then(|| d.ids.len()))
     }
     /// Does it find all that is asked for in the keys of an index, where a missing field is null?
     pub fn fills(&self) -> bool {
@@ -198,6 +203,11 @@ impl Cursor {
     pub(super) fn gone(&self, run: &Run) -> bool {
         // a snapshot from before the drop goes on
         self.c.is_dropped() && run.view.as_ref().is_none_or(|v| v.snap.ts >= self.c.gone())
+    }
+    /// Are the newest versions, which indexes and columns tell of, not what it is to read? In a snapshot that is so once others have
+    /// written, and in a transaction once it has itself. To be asked again under each lock: what was read before stays right.
+    pub(super) fn outdated(&self, d: &Data, run: &Run) -> bool {
+        self.gone(run) || run.view.as_ref().is_some_and(|v| !v.is_now(&self.c, d))
     }
     /// Asks for nothing but the first document for each value of a field, or the first and the last, of those that follow one
     /// another in the index. It may give more. Only where it leaves out no error, and no document in place of another.

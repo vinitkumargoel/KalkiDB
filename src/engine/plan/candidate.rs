@@ -5,7 +5,7 @@ use crate::engine::plan::geo::{geo_candidate, places};
 use crate::engine::plan::wild::wild_candidates;
 use crate::language::query::{M, P, Path};
 use crate::storage::geokeys::is_place;
-use crate::storage::index::{Index, MAX_KEY};
+use crate::storage::index::{Index, KEPT, MAX_KEY};
 use crate::storage::spec::Kind;
 use crate::types::bson::*;
 use crate::types::collation;
@@ -226,8 +226,8 @@ impl Keys<'_, '_> {
                             .map(|x| {
                                 let mut k = p.clone();
                                 k.extend(x.lo.0.iter().take(MAX_KEY).map(|b| if *desc { !b } else { *b }));
-                                if k.len() > MAX_KEY - 16 {
-                                    k.truncate(MAX_KEY - 16); // long keys are cut in the index
+                                if k.len() > KEPT {
+                                    k.truncate(KEPT); // long keys are cut in the index
                                     cut = true;
                                 }
                                 k
@@ -271,11 +271,11 @@ impl Keys<'_, '_> {
         });
         if i.cut {
             for r in &mut ranges {
-                if r.0.len() > MAX_KEY - 16 {
-                    r.0.truncate(MAX_KEY - 16);
+                if r.0.len() > KEPT {
+                    r.0.truncate(KEPT);
                 }
-                if r.1.len() > MAX_KEY - 16 {
-                    r.1.truncate(MAX_KEY - 16);
+                if r.1.len() > KEPT {
+                    r.1.truncate(KEPT);
                     r.1 = after(&r.1);
                 }
             }

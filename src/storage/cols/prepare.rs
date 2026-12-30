@@ -100,7 +100,7 @@ pub(super) fn away(d: &Data, log: &Log) -> bool {
 pub fn prepare(c: &Arc<Coll>, db: &Db, paths: &[String], values: usize, reads: Reads, by: &mut impl Caller) -> Res<bool> {
     let must = values > 0;
     let last = by.asking_mut().wish.take();
-    if paths.is_empty() || by.reads_old() || c.capped.is_some() || crate::types::collation::current().is_some() || held().1 == 0 || must && !paths.iter().all(|p| plain(p)) {
+    if paths.is_empty() || c.capped.is_some() || crate::types::collation::current().is_some() || held().1 == 0 || must && !paths.iter().all(|p| plain(p)) {
         return Ok(false);
     }
     let names: Vec<&str> = paths.iter().map(|p| &p[..]).filter(|p| plain(p)).collect();

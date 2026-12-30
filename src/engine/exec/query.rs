@@ -19,6 +19,8 @@ pub struct Query {
     pub bounds: Option<Box<[Vec<u8>; 2]>>,
     /// What `$meta` wants to know of each document.
     pub asks: u8,
+    /// The caller does not care which of the documents comes first, so a snapshot need not put them in the order of the index.
+    pub unordered: bool,
 }
 impl Query {
     /// Does it leave all to the server: which documents, in what order and how to find them?
@@ -33,6 +35,6 @@ impl Query {
 }
 impl Default for Query {
     fn default() -> Query {
-        Query { filter: M::True, sort: vec![], skip: 0, limit: 0, hint: None, fields: None, proj: None, nulls: false, keys: false, bounds: None, asks: 0 }
+        Query { filter: M::True, sort: vec![], skip: 0, limit: 0, hint: None, fields: None, proj: None, nulls: false, keys: false, bounds: None, asks: 0, unordered: false }
     }
 }
