@@ -1,9 +1,11 @@
 //! A connection. It has one request at a time, and each is checked as if it were the first.
+use super::input::Input;
+use super::pace::Pace;
 use super::request::{self, Request};
 use super::{Answer, Peer, Place, Site, late, not_understood, refuse};
+use crate::base::threads::STACK;
 use crate::base::work;
 use crate::commands::cmd::Server;
-use crate::base::threads::STACK;
 use crate::network::tls::Secure;
 use std::io::{self, ErrorKind, Read, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -16,6 +18,12 @@ pub(super) const BODY_TIME: Duration = Duration::from_secs(60);
 const SLOWEST: usize = 256 << 10;
 /// For a body that nobody reads.
 const WASTE_TIME: Duration = Duration::from_secs(1);
+/// So long is read on, all in all and without a byte, when the connection ends while the other side may still send a file.
+const LINGER: Duration = Duration::from_secs(10);
+const LINGER_QUIET: Duration = Duration::from_secs(2);
+/// The longest silence of one who takes a file. The system may have megabytes on their way, and says nothing until a good part of them
+/// has arrived.
+const TAKE_TIME: Duration = Duration::from_secs(300);
 /// What a refused request may bring along and still have it read, so that the answer arrives.
 pub const MAX_WASTE: usize = 64 << 10;
 pub(super) const MAX_HEAD: usize = 16 << 10;
@@ -38,7 +46,9 @@ pub struct Visit {
     place: Place,
     line: Line,
     /// What has come and was not used yet.
-    pub(super) input: Vec<u8>,
+    pub(super) input: Input,
+    /// How many bytes have come, as they were sent.
+    pub(super) came: u64,
     /// Nothing has been read yet.
     new: bool,
     /// The next answer goes without its body.
@@ -49,6 +59,8 @@ pub struct Visit {
     source: Option<(u64, Box<dyn Read + Send>)>,
     /// Has the body of this request been read, or a part of it?
     pub(super) begun: bool,
+    /// Something of it is still to come, so that nobody knows where another request would begin.
+    pub(super) unread: bool,
     /// No other request may follow this one.
     last: bool,
 }
@@ -75,7 +87,7 @@ pub(super) fn meet(site: &Arc<Site>, sock: TcpStream, from: SocketAddr) {
         return;
     };
     let peer = Peer { addr: from.to_string(), client, server: Ipv4Addr::UNSPECIFIED.into() };
-    let v = Visit { site: site.clone(), sock, peer, place, line: Line::Plain, input: vec![], new: true, bare: false, held: None, source: None, last: true, begun: false };
+    let v = Visit { site: site.clone(), sock, peer, place, line: Line::Plain, input: Input::default(), came: 0, new: true, bare: false, held: None, source: None, last: true, begun: false, unread: false };
     // when there is no thread to be had, the visit is dropped and the browser tries again
     // (the log shows this name, for all services)
     let _ = std::thread::Builder::new().name("dashboard".into()).stack_size(STACK).spawn(move || {
@@ -83,7 +95,14 @@ pub(super) fn meet(site: &Arc<Site>, sock: TcpStream, from: SocketAddr) {
         while let Ok(a) = v.serve() {
             big = work::was_big();
             v.last |= big;
-            if v.send(a).is_err() || !v.rest() {
+            if v.send(a).is_err() {
+                break;
+            }
+            if !matches!(v.place, Place::Idle) {
+                v.linger();
+                break;
+            }
+            if !v.rest() {
                 break;
             }
         }
@@ -174,22 +193,49 @@ impl Visit {
     }
     /// Reads until there are more bytes than before.
     pub(super) fn more(&mut self, until: Instant) -> io::Result<()> {
+        self.more_by(&mut [0; 16 << 10], until)
+    }
+    /// The same, with a buffer of the caller's.
+    pub(super) fn more_by(&mut self, buf: &mut [u8], until: Instant) -> io::Result<()> {
         let was = self.input.len();
-        let mut buf = [0; 16 << 10];
         while self.input.len() == was {
-            self.sock.set_read_timeout(Some(time_left(until)?))?;
-            let n = match (&*self.sock).read(&mut buf) {
-                Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
-                Ok(n) => n,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            };
+            let n = self.receive(buf, until)?;
             match &mut self.line {
-                Line::Tls(s) => _ = s.take(&self.sock, &buf[..n], self.site.srv.tls.as_ref().unwrap(), &mut self.input)?,
-                Line::Plain => self.input.extend_from_slice(&buf[..n]),
+                Line::Tls(s) => _ = s.take(&self.sock, &buf[..n], self.site.srv.tls.as_ref().unwrap(), self.input.end())?,
+                Line::Plain => self.input.end().extend_from_slice(&buf[..n]),
             }
         }
         Ok(())
+    }
+    /// Reads what the socket has, one byte at least.
+    pub(super) fn receive(&mut self, buf: &mut [u8], until: Instant) -> io::Result<usize> {
+        loop {
+            self.sock.set_read_timeout(Some(time_left(until)?))?;
+            match (&*self.sock).read(buf) {
+                Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+                Ok(n) => {
+                    self.came += n as u64;
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    /// Ends a connection on which a file may still be coming: says that nothing more follows, and reads on for a while. If it just closed,
+    /// the system would tell the sender so at once, who might then never see the answer.
+    fn linger(&mut self) {
+        if !self.site.service.takes_files() || !self.unread && self.quiet() {
+            return;
+        }
+        if let Line::Tls(s) = &mut self.line {
+            s.bye(&self.sock);
+        }
+        if self.sock.shutdown(std::net::Shutdown::Write).is_err() {
+            return;
+        }
+        let (until, mut buf) = (Instant::now() + LINGER, vec![0; 64 << 10]);
+        while self.receive(&mut buf, until.min(Instant::now() + LINGER_QUIET)).is_ok() {}
     }
     /// Is there anything to read, or the end of the stream? Doesn't wait. None: that can't be told.
     fn peeks(&self) -> Option<io::Result<usize>> {
@@ -202,11 +248,8 @@ impl Visit {
     fn quiet(&self) -> bool {
         self.input.is_empty() && matches!(self.peeks(), Some(Err(e)) if e.kind() == ErrorKind::WouldBlock)
     }
-    /// Waits for another request. False: the connection ends here.
+    /// Waits at its idle place for another request. False: the connection ends here.
     fn rest(&mut self) -> bool {
-        if !matches!(self.place, Place::Idle) {
-            return false;
-        }
         let rules = self.site.service.rules();
         let came = self.sock.set_read_timeout(Some(rules.idle_time)).is_ok() && matches!(self.sock.peek(&mut [0]), Ok(1));
         let place = if came { self.site.take(&self.sock, self.peer.client) } else { None };
@@ -220,49 +263,92 @@ impl Visit {
         }
         false
     }
+    /// May another request follow the answer with this code? Then there is an idle place for it. `large`: the answer.
+    fn idle_place(&self, code: &str, large: bool) -> Option<Place> {
+        let good = self.site.service.rules().programs.is_some() || matches!(code, "200 OK" | "202 Accepted" | "304 Not Modified");
+        let ok = !self.last && !self.unread && good && (!large || self.site.service.takes_files()) && self.quiet() && !self.site.quits();
+        if ok { self.site.rest() } else { None }
+    }
     fn send(&mut self, a: Answer) -> io::Result<()> {
+        let files = self.site.service.takes_files();
         let source = self.source.take();
         let len = source.as_ref().map_or(a.body.len() as u64, |s| s.0);
-        let rules = self.site.service.rules();
-        let good = rules.programs.is_some() || matches!(a.code, "200 OK" | "202 Accepted" | "304 Not Modified");
-        let mut stays = "close".to_string();
-        if !self.last
-            && good
-            && (a.body.len() <= LARGE && source.is_none() || self.site.service.takes_files())
-            && self.quiet()
-            && !self.site.quits()
-            && let Some(p) = self.site.rest()
-        {
-            self.move_to(p);
-            stays = format!("keep-alive\r\nKeep-Alive: timeout={}", rules.idle_time.as_secs() - 1);
-        }
+        let idle = self.idle_place(a.code, a.body.len() > LARGE || source.is_some());
+        let stays = if idle.is_some() { format!("keep-alive\r\nKeep-Alive: timeout={}", self.site.service.rules().idle_time.as_secs() - 1) } else { "close".into() };
         let kind = if a.kind.is_empty() { String::new() } else { format!("Content-Type: {}\r\n", a.kind) };
-        // (an answer of this kind has no body, and says so by its code alone)
-        let length = if a.code.starts_with("204") { String::new() } else { format!("Content-Length: {len}\r\n") };
+        // (answers of these kinds have no body, and say so by their code alone)
+        let empty = a.code.starts_with("204") || files && a.code.starts_with("304");
+        let length = if empty { String::new() } else { format!("Content-Length: {len}\r\n") };
         let mut o = format!("HTTP/1.1 {}\r\nConnection: {stays}\r\n{}{kind}{length}{}\r\n", a.code, self.site.service.headers(), a.more).into_bytes();
-        let bare = std::mem::take(&mut self.bare);
-        if !bare && source.is_none() {
+        let bare = std::mem::take(&mut self.bare) || empty;
+        if let Some((len, from)) = source.filter(|_| !bare) {
+            // (it keeps the place of a request as long as that takes)
+            let sent = self.pour(o, len, from);
+            self.held = None;
+            match idle {
+                Some(p) if sent.is_ok() => _ = self.move_to(p),
+                Some(p) => _ = self.site.leave(&p),
+                None => {}
+            }
+            return sent;
+        }
+        if let Some(p) = idle {
+            self.move_to(p);
+        }
+        if !bare {
             o.extend_from_slice(&a.body);
         }
         drop(a.body);
-        let mut sent = self.put(&o);
-        if let Some((len, mut from)) = source.filter(|_| !bare) {
-            let (mut left, mut b) = (len, vec![0; PART]);
-            while sent.is_ok() && left > 0 {
-                let most = b.len().min(left as usize);
-                sent = from.read(&mut b[..most]).and_then(|n| if n == 0 { Err(ErrorKind::UnexpectedEof.into()) } else { left -= n as u64; self.put(&b[..n]) });
-            }
-        }
+        let sent = self.put(&o);
         self.held = None;
         sent
+    }
+    /// Sends the head of an answer and so many bytes from elsewhere. The head goes with the first of them: two small writes could take a
+    /// client 40 ms.
+    fn pour(&mut self, head: Vec<u8>, len: u64, mut from: Box<dyn Read + Send>) -> io::Result<()> {
+        let (mut left, mut pace) = (len, Pace::new(BODY_TIME, TAKE_TIME));
+        let (mut at, mut b) = (head.len(), head);
+        b.resize(at + len.min(PART as u64) as usize, 0);
+        while left > 0 {
+            let most = ((b.len() - at) as u64).min(left) as usize;
+            let n = match from.read(&mut b[at..at + most]) {
+                Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                n => n?,
+            };
+            left -= n as u64;
+            self.put_at_pace(&b[..at + n], &mut pace)?;
+            at = 0;
+        }
+        if at > 0 { self.put(&b) } else { Ok(()) } // (nothing has followed the head)
     }
     /// Sends all of it, but not for ever to one who reads a little now and then.
     pub(super) fn put(&mut self, o: &[u8]) -> io::Result<()> {
         let until = Instant::now() + BODY_TIME + Duration::from_secs((o.len() / SLOWEST) as u64);
         let mut at = 0;
         while at < o.len() {
+            at += self.put_some(&o[at..], until)?;
+        }
+        Ok(())
+    }
+    fn put_at_pace(&mut self, o: &[u8], pace: &mut Pace) -> io::Result<()> {
+        let mut at = 0;
+        while at < o.len() {
+            let since = Instant::now();
+            let n = self.put_some(&o[at..], pace.until()).inspect_err(|_| {
+                // the goodbye must not wait as long again
+                let _ = self.sock.set_write_timeout(Some(WASTE_TIME));
+            })?;
+            pace.moved(since, n as u64);
+            at += n;
+        }
+        Ok(())
+    }
+    /// Sends the beginning of it, one byte at least.
+    fn put_some(&mut self, o: &[u8], until: Instant) -> io::Result<usize> {
+        let part = &o[..o.len().min(SLOWEST)];
+        loop {
             self.sock.set_write_timeout(Some(time_left(until)?))?;
-            let part = &o[at..o.len().min(at + SLOWEST)];
             let n = match &mut self.line {
                 Line::Plain => match (&*self.sock).write(part) {
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -270,12 +356,8 @@ impl Visit {
                 },
                 Line::Tls(s) => s.send(&self.sock, part)?,
             };
-            if n == 0 {
-                return Err(ErrorKind::WriteZero.into());
-            }
-            at += n;
+            return if n == 0 { Err(ErrorKind::WriteZero.into()) } else { Ok(n) };
         }
-        Ok(())
     }
 }
 
@@ -286,6 +368,7 @@ impl Visit {
     fn serve(&mut self) -> io::Result<Answer> {
         self.last = true;
         self.begun = false;
+        self.unread = false;
         let time = self.site.service.rules().head_time;
         let until = Instant::now() + time;
         if std::mem::take(&mut self.new) {
@@ -293,8 +376,12 @@ impl Visit {
         }
         let r = match self.head(until)? {
             Ok(r) => r,
-            Err(no) => return Ok(no),
+            Err(no) => {
+                self.unread = true; // (whatever it is)
+                return Ok(no);
+            }
         };
+        self.unread = r.chunked || r.len > 0;
         if !self.encrypted() && self.site.srv.tls.as_ref().is_some_and(|t| t.mode() == 3) {
             let mut a = refuse("308 Permanent Redirect", "This server takes encrypted connections only.");
             if r.method == super::Method::Post {
@@ -309,6 +396,7 @@ impl Visit {
             return Ok(not_understood());
         }
         self.bare = bare;
+        self.last = r.closes || !self.site.service.takes_files();
         let site = self.site.clone();
         site.service.answer(self, &r)
     }
@@ -338,7 +426,7 @@ impl Visit {
             self.more(until)?;
         };
         let Some(r) = std::str::from_utf8(&self.input[..end]).ok().and_then(|h| request::read(h, self.site.service.takes_files())) else { return Ok(Err(not_understood())) };
-        self.input.drain(..end + 4);
+        self.input.skip(end + 4);
         Ok(Ok(r))
     }
 }

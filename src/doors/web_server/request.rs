@@ -37,6 +37,8 @@ pub struct Request {
     pub len: usize,
     /// Another web server has passed it on, so that its sender may be anywhere.
     passed: bool,
+    /// It is of HTTP/1.0.
+    pub(super) old: bool,
     /// The sender wants no other answer on this connection, or doesn't say that it can take one.
     pub last: bool,
     /// The same, but not only because it was passed on.
@@ -96,7 +98,7 @@ pub(super) fn read(head: &str, files: bool) -> Option<Request> {
         _ => return None,
     };
     let old = version == "HTTP/1.0";
-    let mut r = Request { method, path: path.split('?').next()?.into(), query: path.split_once('?').map_or("", |p| p.1).into(), last: old, closes: old, ..Default::default() };
+    let mut r = Request { method, path: path.split('?').next()?.into(), query: path.split_once('?').map_or("", |p| p.1).into(), old, last: old, closes: old, ..Default::default() };
     let mut seen = Seen::default();
     for l in lines {
         let (name, v) = l.split_once(':')?;
