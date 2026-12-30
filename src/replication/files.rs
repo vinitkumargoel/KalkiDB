@@ -9,6 +9,10 @@
 //! Until it has a blob, a member reads it from another one (`read`).
 //!
 //! No lock of this file is held while another member is asked, nor while the state of the member is looked at.
+mod lacking;
+
+pub use lacking::{Member, lacking};
+
 use crate::base::err::*;
 use crate::commands::cmd::{Cx, Server};
 use crate::network::peer::Peer;
