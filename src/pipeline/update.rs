@@ -1,8 +1,8 @@
 //! Pipelines of updates.
 use crate::base::err::*;
-use crate::language::{expr, rewrite::Rewrite, update::{Update, array_filters}};
+use crate::language::{expr, meta, rewrite::Rewrite, update::{Update, array_filters}};
 use crate::types::bson::*;
-use crate::pipeline::{parse::{self, At, parse}, stage::Stage};
+use crate::pipeline::{parse::{self, At, parse_rest}, stage::Stage};
 
 /// Reads the `u` of an update statement, or a findAndModify's `update`: operators, a new document, or a pipeline.
 pub fn read(u: &El, filters: Option<El>) -> Res<Update> {
@@ -23,7 +23,7 @@ pub fn rewrites(u: &El) -> Res<Vec<Rewrite>> {
     Ok(stages(u)?.into_iter().filter_map(one).collect())
 }
 fn stages(u: &El) -> Res<Vec<Stage>> {
-    let v = expr::ignored(|| parse(u, &At { db: "any", coll: Some("any") }));
+    let v = expr::ignored(|| meta::knowing(meta::UNTOLD, || parse_rest(u, &At { db: "any", coll: Some("any") })));
     if v.as_ref().is_err_and(|e| e.code != parse::NEEDS_ATLAS) {
         return v;
     }

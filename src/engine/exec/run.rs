@@ -174,9 +174,6 @@ impl cols::Caller for Run {
     fn stays(&self) -> bool {
         self.stays()
     }
-    fn reads_old(&self) -> bool {
-        self.view.is_some()
-    }
     fn docs(&self) -> u64 {
         self.count.docs
     }

@@ -23,7 +23,7 @@ pub(super) fn stage_of(s: &[u8]) -> (&str, El<'_>) {
 }
 pub(super) fn parsed(db: &str, coll: &str, all: &[Vec<u8>]) -> Res<Vec<Stage>> {
     // the whole was checked before it was cut, so a part may ask for anything
-    meta::knowing(!0, || parse::parse_rest(&V::array(all.iter().map(|s| V::new(DOC, s))).el(), &At { db, coll: Some(coll) }))
+    meta::knowing(meta::AFAR, || parse::parse_rest(&V::array(all.iter().map(|s| V::new(DOC, s))).el(), &At { db, coll: Some(coll) }))
 }
 /// What these stages ask for with `$meta`.
 pub(super) fn wants(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<u8> {
@@ -31,7 +31,7 @@ pub(super) fn wants(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<u8> {
         return Ok(0);
     }
     let p = V::array(p.iter().map(|s| V::new(DOC, s)));
-    meta::asking(|| meta::knowing(!0, || parse::parse_in(&p.el(), &At { db, coll: Some(coll) }, parse::In::Top))).map(|x| x.1)
+    meta::asking(|| meta::knowing(meta::AFAR, || parse::parse_in(&p.el(), &At { db, coll: Some(coll) }, parse::In::Top))).map(|x| x.1)
 }
 /// Stages that look at one document at a time and read nothing else.
 pub(super) fn alone(name: &str) -> bool {

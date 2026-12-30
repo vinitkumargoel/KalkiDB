@@ -49,12 +49,14 @@ impl Schema {
             return;
         }
         array(o, key, |o, n| {
+            let need = self.rules.iter().find_map(|(_, r)| if let Rule::Required(v) = r { Some(&v[..]) } else { None }).unwrap_or(&[]);
             for (k, r) in &self.rules {
-                if !r.test(e) {
-                    Broken { rule: r, name: k, raw, e }.explain(o, n);
+                if if e.t == MISSING { r.joins() && !r.test(e) } else { !r.test(e) || r.lacks(e, need).next().is_some() } {
+                    Broken { rule: r, name: k, raw, e, need }.explain(o, n);
                 }
             }
-            if self.types.as_ref().is_some_and(|t| !t.contains(&e.t))
+            if e.t != MISSING
+                && self.types.as_ref().is_some_and(|t| !t.contains(&e.t))
                 && let Some(t) = get(raw, b"type").or(get(raw, b"bsonType"))
             {
                 item(o, n, |o| {
@@ -68,6 +70,19 @@ impl Schema {
                 });
             }
         });
+    }
+}
+impl Rule {
+    /// Is it made of other schemas for the same value?
+    fn joins(&self) -> bool {
+        matches!(self, Rule::All(_) | Rule::Any(_) | Rule::One(_) | Rule::Not(_))
+    }
+    /// The properties that have to be there and are not, and whose schema has such a rule that nothing at all does not satisfy.
+    /// MongoDB explains these, besides saying that the property is missing.
+    fn lacks<'a>(&'a self, e: &'a El, need: &'a [Box<[u8]>]) -> impl Iterator<Item = usize> + 'a {
+        let v = if let Rule::Fields(v) = self { &v[..] } else { &[] };
+        let fails = |s: &Schema| s.never || s.rules.iter().any(|(_, r)| r.joins() && !r.test(&El::MISSING));
+        v.iter().enumerate().filter(move |(_, (k, s))| e.t == DOC && need.contains(k) && !has(e, k) && fails(s)).map(|x| x.0)
     }
 }
 /// The most that the details of one document may come to, as in MongoDB. Larger ones leave out what grows with the
@@ -149,6 +164,8 @@ struct Broken<'a> {
     /// The source of the schema that the rule is from.
     raw: &'a [u8],
     e: &'a El<'a>,
+    /// The properties that the schema requires.
+    need: &'a [Box<[u8]>],
 }
 impl<'a> Broken<'a> {
     fn src(&self, k: &str) -> &'a [u8] {
@@ -187,7 +204,12 @@ impl<'a> Broken<'a> {
     fn value(&self, o: &mut Details) {
         let own = [self.name];
         match self.rule {
-            Rule::Cmp(..) => self.simple(o, if self.name == "maximum" { &["maximum", "exclusiveMaximum"] } else { &["minimum", "exclusiveMinimum"] }, "comparison failed"),
+            Rule::Cmp(..) => {
+                let both: [&str; 2] = if self.name == "maximum" { ["maximum", "exclusiveMaximum"] } else { ["minimum", "exclusiveMinimum"] };
+                // (one that is false is not told)
+                let open = get(self.raw, both[1].as_bytes()).is_some_and(|x| x.truthy());
+                self.simple(o, if open { &both } else { &both[..1] }, "comparison failed");
+            }
             Rule::Multiple(_) => self.simple(o, &own, "considered value is not a multiple of the specified value"),
             Rule::Length(..) => self.simple(o, &own, "specified string length was not satisfied"),
             Rule::Pattern(_) => self.simple(o, &own, "regular expression did not match"),
@@ -244,8 +266,9 @@ impl<'a> Broken<'a> {
         let missing = |v: &'a [Box<[u8]>]| v.iter().map(|k| &**k).filter(|k| !has(self.e, k));
         match self.rule {
             Rule::Fields(v) => array(o, "propertiesNotSatisfied", |o, n| {
+                let lacks: Vec<usize> = self.rule.lacks(self.e, self.need).collect();
                 for (i, (k, s)) in v.iter().enumerate() {
-                    let Some(x) = misfit(self.e, k, s) else { continue };
+                    let Some(x) = misfit(self.e, k, s).or(lacks.contains(&i).then_some(El::MISSING)) else { continue };
                     let raw = self.nth("properties", i);
                     item(o, n, |o| {
                         o.str("propertyName", key_str(k).unwrap_or(""));

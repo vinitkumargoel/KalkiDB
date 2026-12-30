@@ -1,5 +1,5 @@
 //! MongoDB's own types for scripts.
-use crate::base::hash::{hex, md5};
+use crate::base::hash::{hex, md5, uuid_text};
 use crate::scripts::library::date::make_date;
 use crate::scripts::library::{Class, Spec, What, f, getter, js, w};
 use crate::scripts::number_text;
@@ -51,10 +51,7 @@ pub fn shell_text(js: &mut Js, v: Val) -> R<String> {
         DEC => format!("NumberDecimal(\"{}\")", show::dec_string(&b)),
         OID => format!("ObjectId(\"{}\")", hex(&b)),
         TS => format!("Timestamp({}, {})", rd64(&b) >> 32, rd32(&b)),
-        BIN if b[4] == 4 && b.len() == 21 => {
-            let h = hex(&b[5..]);
-            format!("UUID(\"{}-{}-{}-{}-{}\")", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
-        }
+        BIN if b[4] == 4 && b.len() == 21 => format!("UUID(\"{}\")", uuid_text(&b[5..])),
         BIN => format!("BinData({},\"{}\")", b[4], crate::base::base64::base64(&b[5..])),
         DBPTR => format!("DBPointer(\"{}\", ObjectId(\"{}\"))", String::from_utf8_lossy(&b[4..b.len() - 13]), hex(&b[b.len() - 12..])),
         _ => "[object Object]".into(),

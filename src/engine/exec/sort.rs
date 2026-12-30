@@ -40,6 +40,9 @@ impl Cursor {
         let Some(Access::Index { name, back, .. }) = self.scan.access.first().filter(|_| self.scan.access.len() == 1) else {
             return if self.plan.sorted && (self.q.sort.is_empty() || matches!(self.scan.access[..], [Access::Scan { .. } | Access::Records(_)])) { Ok(()) } else { self.sort(db, run, None) };
         };
+        if self.q.unordered {
+            return Ok(());
+        }
         let d = c.look()?;
         let over = v.txn.as_ref().and_then(|t| t.over(c.id));
         let clean = !Seen { d: &d, log: &db.log, ts: v.snap.ts, over: over.as_deref() }.any();

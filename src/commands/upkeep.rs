@@ -1,7 +1,6 @@
 //! Commands that look after collections: checking, measuring, converting and rebuilding them.
 use crate::commands::table::{AtRouter, Command, Need, OnSecondary, row, READS, WRITES};
 use crate::types::bson::*;
-use crate::types::collation;
 use crate::commands::cmd::Cx;
 use crate::base::err::*;
 use crate::engine::exec::check_live;
@@ -509,7 +508,7 @@ fn misfits(cx: &mut Cx, d: &Data, k: &Check) -> Res<i32> {
     for rid in d.ids.all() {
         let Some(doc) = d.doc(&cx.srv.db.log, rid) else { continue };
         cx.run.tick(1)?;
-        n += !collation::under(d.rule, || k.m.check(doc))? as i32;
+        n += !k.fits(doc, d.rule)? as i32;
     }
     Ok(n)
 }

@@ -339,7 +339,8 @@ impl Coll {
                 r = Data::check_unique(pick(&mut d, name).unwrap(), &k, rid, &self.ns, doc);
             }
             if r.is_ok() && to == end {
-                pick(&mut d, name).unwrap().upto = NO_RID;
+                let i = pick(&mut d, name).unwrap();
+                (i.upto, i.made) = (NO_RID, log.last().ts);
                 self.note(&d);
                 return Ok(());
             }
@@ -382,7 +383,8 @@ impl Coll {
                 note(Event::Build, 1);
                 _work = waits::work(waits::Work::Index);
                 if d.ids.count <= SMALL.0 && d.bytes <= SMALL.1 {
-                    let i = d.build(log, def, &self.ns, tick).map_err(failed)?;
+                    let mut i = d.build(log, def, &self.ns, tick).map_err(failed)?;
+                    i.made = log.last().ts;
                     note(Event::KeysSorted, i.tree.len as u64);
                     note(Event::BytesSorted, i.tree.mem() as u64);
                     d.0.idx.push(i);

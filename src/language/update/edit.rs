@@ -1,6 +1,6 @@
 //! Copies a document with the changes that update operators make.
 use super::told::{Deed, Did, Turn, in_turn};
-use super::{Item, filter_of, joined, path_cmp, place, shown, text};
+use super::{Item, apart, filter_of, joined, path_cmp, place, shown, text};
 use crate::base::err::*;
 use crate::base::work;
 use crate::language::query::M;
@@ -16,12 +16,17 @@ pub(super) struct Cx<'a> {
     pub(super) insert: bool,
     /// Something counts as changed whatever its value is.
     pub(super) forced: Cell<bool>,
+    /// Only the first error in the order of the paths is wanted, and what is written does not matter.
+    pub(super) ordered: Cell<bool>,
     /// What an operator just did is told like a change, though it doesn't count as one.
     pub(super) named: Cell<bool>,
     /// The deeds are asked for.
     pub(super) tells: bool,
 }
-impl Cx<'_> {
+impl<'a> Cx<'a> {
+    pub(super) fn new(root: &'a [u8], filters: &'a [(String, M)], insert: bool, tells: bool) -> Cx<'a> {
+        Cx { root, filters, insert, forced: Cell::new(false), ordered: Cell::new(false), named: Cell::new(false), tells }
+    }
     /// The item makes the field when it is missing.
     fn creates(&self, i: &Item) -> bool {
         i.op.creates() && (self.insert || !i.insert_only)
@@ -87,6 +92,13 @@ fn blocked(cx: &Cx, e: Option<&El>, way: &Way, items: &[&Item], d: usize) -> Res
 /// None: it is told as a new value for all of it.
 pub(super) fn edit<'a>(cx: &Cx, way: Option<&Way>, old: &'a [u8], array: bool, items: &[&'a Item], d: usize, o: &mut Vec<u8>) -> Res<Option<Vec<Deed<'a>>>> {
     let start = o.begin();
+    if !array && cx.ordered.get() && items.windows(2).any(|w| w[0].segs[d] != w[1].segs[d]) {
+        for (small, group) in apart(old, items, d) {
+            edit(cx, way, &small, false, group, d, &mut vec![])?;
+        }
+        o.end(start);
+        return Ok(None);
+    }
     let mut used = vec![false; items.len()];
     let mut n = 0;
     let mut deeds = vec![];

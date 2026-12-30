@@ -624,6 +624,17 @@ impl Ex {
         }
         self.parts().into_iter().all(Ex::safe)
     }
+    /// May it be left out when nobody reads what it gives? MongoDB's newer engine works out only what is read, so its errors go
+    /// unnoticed there. The older one does it for every document, and there only what never fails can go.
+    pub fn idle(&self) -> bool {
+        self.safe()
+            || match self {
+                Ex::Path(..) | Ex::Const(_) => true,
+                Ex::Call(f) => f.slots,
+                Ex::Js(_) | Ex::Meta(_) => false,
+                _ => self.parts().into_iter().all(Ex::idle),
+            }
+    }
     /// Fields of the document this reads; None when it needs the whole document.
     pub fn deps(&self, out: &mut Vec<String>) -> bool {
         match self {

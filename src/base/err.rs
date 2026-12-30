@@ -17,7 +17,7 @@ impl Err {
     }
     /// The same for a command that writes.
     pub fn writing(self, cmd: &str) -> Err {
-        if self.msg.starts_with("error processing query") {
+        if ["error processing query", "error enumerating plans"].iter().any(|s| self.msg.starts_with(s)) {
             return self; // before it ran
         }
         self.because(|| format!("Plan executor error during {cmd}"))

@@ -1,7 +1,7 @@
 //! Documents made of the keys of an index alone.
 use crate::engine::plan::{self, Access};
 use crate::language::query::M;
-use crate::storage::index::Index;
+use crate::storage::index::{Index, MAX_KEY};
 use crate::storage::store::Data;
 use crate::types::bson::*;
 use crate::types::collation;
@@ -142,6 +142,10 @@ fn value(ix: &Index, n: usize, rest: &[u8], desc: bool, name: &[u8], o: &mut Vec
 /// The document that a key makes up, where missing fields are null and paths are put back into documents. Its fields are in
 /// the order of the index, as in MongoDB. The key has to be one that the index holds.
 pub(super) fn from_key<'a>(ix: &Index, key: &[u8], doc: &mut dyn FnMut() -> &'a [u8], o: &mut Vec<u8>) -> bool {
+    // it ends in a hash then
+    if ix.cut && key.len() >= MAX_KEY {
+        return from_doc(ix, key, doc(), o);
+    }
     let s = o.begin();
     let (mut at, mut nested) = (0, false);
     for (n, (path, desc)) in ix.def.key.iter().enumerate() {

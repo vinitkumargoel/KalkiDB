@@ -10,6 +10,7 @@ mod hop;
 mod reach;
 mod shown;
 mod size;
+mod telling;
 mod trim;
 mod wild;
 
@@ -19,6 +20,7 @@ pub use conditions::{along_id, filter_fields, implies, ranges_of, values_of};
 pub use geo::geo_field;
 pub use shown::{Shown, shown};
 pub use size::legs;
+pub use telling::telling;
 use crate::engine::search::Search;
 use crate::language::query::{M, Path};
 use crate::types::bson::*;
@@ -122,4 +124,6 @@ pub struct Want<'a> {
     pub skips: bool,
     /// An index may be read just until the first of the sort's fields change, see `Plan::lead`.
     pub leads: bool,
+    /// The optime of the snapshot that is read. A hint can't name an index that is newer.
+    pub at: Option<u64>,
 }

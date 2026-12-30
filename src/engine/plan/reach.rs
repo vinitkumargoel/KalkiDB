@@ -96,7 +96,7 @@ pub(super) fn reach(b: Cand, w: &Want, all: &[M]) -> Access {
 }
 pub(super) fn covers(i: &Index, w: &Want) -> bool {
     let Some(f) = w.fields else { return false };
-    if i.multikey || i.cut || !matches!(i.def.kind, Kind::Plain | Kind::Hashed) {
+    if i.multikey || !matches!(i.def.kind, Kind::Plain | Kind::Hashed) {
         return false;
     }
     let mut need = f.to_vec();
@@ -105,13 +105,13 @@ pub(super) fn covers(i: &Index, w: &Want) -> bool {
     }
     need.extend(w.sort.iter().map(|s| s.0.s.clone()));
     // For find it is the plan alone that decides, as a missing field then shows as null.
-    // What a key can't give back is taken from its document.
+    // What a key can't give back is taken from its document, also when it was cut short: that must not change what is shown.
     if w.nulls && matches!(i.def.kind, Kind::Plain) {
         // without a condition on the first field the filter is left to the documents
         let bound = matches!(w.filter, M::True) || i.def.key.first().is_some_and(|(p, _)| mentions(w.filter, &p.s));
         return bound && i.def.rule.is_none() && !null(w.filter) && need.iter().all(|f| i.def.key.iter().any(|(p, _)| p.s == *f));
     }
-    need.iter().all(|f| i.def.key.iter().enumerate().any(|(n, (p, _))| p.s == *f && p.segs.len() == 1 && i.readable(n, w.nulls).is_some())) && (0..i.def.key.len()).all(|n| i.readable(n, w.nulls).is_some())
+    !i.cut && need.iter().all(|f| i.def.key.iter().enumerate().any(|(n, (p, _))| p.s == *f && p.segs.len() == 1 && i.readable(n, w.nulls).is_some())) && (0..i.def.key.len()).all(|n| i.readable(n, w.nulls).is_some())
 }
 /// The part of an index between find's min and max.
 pub(super) fn between(d: &Data, w: &Want, hint: Option<&str>, b: &[Vec<u8>; 2]) -> Res<Choice> {

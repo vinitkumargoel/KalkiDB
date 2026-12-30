@@ -33,9 +33,10 @@ documents afterwards to guess what an update did. Now its operators note what th
 `tests/bugs/update_told.py` and the cases "what updates did" in `tests/harness/cases/found_changes.py` watch over it.
 
 **3. Another error when two operators of one update both fail.** MongoDB goes through the paths by name, KalkiDB through the fields as the document has them,
-so the code can differ (2 and 14, for example). The update is refused on both. `edit` in `src/language/update/edit.rs`.
+so the code could differ (2 and 14, for example). The update was refused on both. Fixed since: when an update fails, `first_error` in
+`src/language/update.rs` looks again in MongoDB's order.
 
-**4. `$rename` with `$[]` in a path that another operator writes to** is refused with code 2 instead of 40.
+**4. `$rename` with `$[]` in a path that another operator writes to** was refused with code 2 instead of 40. Fixed since, too.
 
 Not counted: other words in some errors with the same code, which of two failing parts of a `$setWindowFields` is named, and which of two equal numbers (`2` and `2.0`) `distinct` returns.
 

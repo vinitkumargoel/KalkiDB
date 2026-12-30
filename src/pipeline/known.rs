@@ -9,7 +9,7 @@
 //!   needs that for itself.
 use crate::base::err::*;
 use crate::language::meta::*;
-use crate::pipeline::{stage::Stage, stages::union::Union};
+use crate::pipeline::{parse::ALONE, stage::Stage, stages::union::Union};
 use crate::types::bson::*;
 
 /// What becomes of the things known.
@@ -75,7 +75,10 @@ impl Track {
         let told = v[from..].iter().fold(0, |b, s| b | s.tells());
         let Some(behind) = behind(name) else { return err(INTERNAL_ERROR, format!("{name} has no rule for what $meta knows behind it")) };
         set_known(told | match behind {
-            Behind::Same if matches!(name, "$match" | "$unionWith") => was,
+            _ if name == "$unionWith" => was & !UNTOLD,
+            _ if was & UNTOLD != 0 => was,
+            _ if ALONE.contains(&name) => UNTOLD,
+            Behind::Same if name == "$match" => was,
             Behind::Same => was & !FRESH,
             Behind::Sorted => (was | SORT) & !FRESH,
             Behind::New => was & (TEXT | GEO) | SORT,

@@ -8,15 +8,15 @@ use crate::language::rewrite::{Rewrite, rewritten};
 use crate::language::sorting;
 use crate::types::bson::MAX_DOC;
 use crate::base::work;
-use std::cell::Cell;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 mod edit;
 mod small;
 pub mod told;
 mod values;
 use edit::{Cx, edit};
-use told::{Told, put_deeds};
+use told::{Deed, Told, put_deeds};
 
 #[derive(Clone)]
 enum Op {
@@ -44,6 +44,7 @@ enum Op {
     Moved(V<'static>),
 }
 type Segs = Vec<Box<[u8]>>;
+#[derive(Clone)]
 pub struct Item {
     segs: Segs,
     op: Op,
@@ -114,6 +115,16 @@ fn segments(path: &str) -> Res<Segs> {
     }
     Ok(v)
 }
+/// Refuses "$" where it cannot stand for an item.
+fn positional(path: &str, segs: &Segs) -> Res<()> {
+    if &*segs[0] == b"$" {
+        return bad(format!("Cannot have positional (i.e. '$') element in the first position in path '{path}'"));
+    }
+    if segs.iter().filter(|s| &***s == b"$").count() > 1 {
+        return bad(format!("Too many positional (i.e. '$') elements found in path '{path}'"));
+    }
+    Ok(())
+}
 /// How many parts two paths share where they cannot both be updated: one leads through the other, or one takes an
 /// array's items by a filter and the other by name.
 fn clash(a: &[Box<[u8]>], b: &[Box<[u8]>]) -> Option<usize> {
@@ -124,13 +135,7 @@ fn conflicts(items: &[Item]) -> Res<()> {
     if items.len() < 2 && !items.iter().any(|i| matches!(i.op, Op::Rename(_))) {
         return Ok(());
     }
-    let mut all: Vec<&Segs> = vec![];
-    for i in items {
-        all.push(&i.segs);
-        if let Op::Rename(to) = &i.op {
-            all.push(&to.segs);
-        }
-    }
+    let all: Vec<&Segs> = items.iter().flat_map(paths).collect();
     let mut sorted = all.clone();
     // sorted, a path comes right before those that lead through it, so neighbours show every clash
     sorted.sort_by(|a, b| path_cmp(a, b));
@@ -241,20 +246,26 @@ impl Update {
                 let segs = segments(path)?;
                 if path.contains('$') {
                     if &*segs[0] == b"$" {
-                        return bad(format!("Cannot have positional (i.e. '$') element in the first position in path '{path}'"));
+                        return positional(path, &segs);
                     }
                     if filter_of(&segs[0]).is_some() {
                         return bad(format!("Cannot have array filter identifier (i.e. '$[<id>]') element in the first position in path '{path}'"));
                     }
-                    if segs.iter().filter(|s| &***s == b"$").count() > 1 {
-                        return bad(format!("Too many positional (i.e. '$') elements found in path '{path}'"));
-                    }
+                    positional(path, &segs)?;
                     if let Some(f) = segs.iter().filter_map(|s| filter_of(s)).find(|f| !f.is_empty() && !filters.iter().any(|x| x.0.as_bytes() == *f)) {
                         return bad(format!("No array filter found for identifier '{}' in path '{path}'", text(f)));
                     }
                 }
-                let op = Self::op(name, path, &segs, &e)?;
-                items.push(Item { segs, op, insert_only: name == "$setOnInsert" });
+                match Self::op(name, path, &segs, &e) {
+                    Ok(op) => items.push(Item { segs, op, insert_only: name == "$setOnInsert" }),
+                    Err(why) => {
+                        // where a rename takes from is known before anything is wrong with where it leads
+                        if name == "$rename" {
+                            items.push(Item { segs, op: Op::Unset, insert_only: false });
+                        }
+                        return Err(why);
+                    }
+                }
             }
         }
         Ok(())
@@ -293,6 +304,7 @@ impl Update {
             "$rename" => {
                 let Some(to) = e.as_str() else { return bad(format!("The 'to' field for $rename must be a string: {}", shown(e))) };
                 let t = segments(to)?;
+                positional(to, &t)?;
                 if t == *segs {
                     return bad(format!("The source and target field for $rename must differ: {}", shown(e)));
                 }
@@ -416,8 +428,8 @@ impl Update {
                 id_first(new, old)
             }
             Update::Ops { items, positional, filters } => {
-                let there = if *positional { Some(placed(items, if insert { None } else { filter.position(old) })?) } else { None };
-                operated(there.as_deref().unwrap_or(items), filters, old, insert, tells.then_some(&mut told))?
+                let (there, wrong) = if *positional { placed(items, if insert { None } else { filter.position(old) }) } else { (vec![], None) };
+                operated((if *positional { &there } else { items }, wrong), filters, old, insert, tells.then_some(&mut told))?
             }
         };
         self.check_id(old, &new, insert)?;
@@ -485,7 +497,7 @@ impl Update {
             return err(NOT_SINGLE_VALUE_FIELD, if a == b { format!("cannot infer query fields to set, path '{a}' is matched twice") } else { format!("cannot infer query fields to set, both paths '{b}' and '{a}' are matched") });
         }
         let mut start = Vec::new();
-        edit(&Cx { root: EMPTY, filters: &[], insert: true, forced: Cell::new(false), named: Cell::new(false), tells: false }, None, EMPTY, false, &order, 0, &mut start)?;
+        edit(&Cx::new(EMPTY, &[], true, false), None, EMPTY, false, &order, 0, &mut start)?;
         let new = self.apply(&start, filter, true)?.0;
         // _id first, made here when nothing gave one
         let mut o = Vec::with_capacity(new.len() + 20);
@@ -499,29 +511,64 @@ impl Update {
         Ok(o)
     }
 }
-/// The operators with the place of the item that the filter found for each "$" in their paths.
-fn placed(items: &[Item], at: Option<usize>) -> Res<Vec<Item>> {
-    let Some(at) = at else { return bad("The positional operator did not find the match needed from the query.") };
+/// A path that an update cannot go to, and why. What is wrong at a path before it is told in its place.
+type Wrong = (Segs, Err);
+/// The operators with the place of the item that the filter found for each "$" in their paths, and what is wrong with them: there is no
+/// such item, or two paths have become one.
+fn placed(items: &[Item], at: Option<usize>) -> (Vec<Item>, Option<Wrong>) {
+    let Some(at) = at else {
+        let to_match = |p: &Segs| p.iter().position(|s| &**s == b"$").map(|k| p[..=k].to_vec());
+        let first = items.iter().flat_map(paths).filter_map(to_match).min_by(|a, b| path_cmp(a, b));
+        return (items.to_vec(), first.map(|p| (p, fault(BAD_VALUE, "The positional operator did not find the match needed from the query."))));
+    };
     let at: Box<[u8]> = at.to_string().into_bytes().into();
     let place = |s: &Box<[u8]>| if &**s == b"$" { at.clone() } else { s.clone() };
     let mut v: Vec<Item> = items.iter().map(|i| Item { segs: i.segs.iter().map(place).collect(), op: i.op.clone(), insert_only: i.insert_only }).collect();
     v.sort_by(|a, b| path_cmp(&a.segs, &b.segs));
-    Ok(v)
+    // (those that do nothing in this document count too)
+    let mut all: Vec<&Segs> = v.iter().flat_map(paths).collect();
+    all.sort_by(|a, b| path_cmp(a, b));
+    let one = all.windows(2).find_map(|w| clash(w[0], w[1]).map(|n| w[1][..n].to_vec()));
+    let one = one.map(|p| (p.clone(), fault(CONFLICTING_UPDATE_OPERATORS, format!("Update created a conflict at '{}'", joined(&p)))));
+    (v, one)
+}
+/// The paths an operator is about: two for a rename.
+fn paths(i: &Item) -> impl Iterator<Item = &Segs> {
+    let to = if let Op::Rename(to) = &i.op { Some(&to.segs) } else { None };
+    [&i.segs].into_iter().chain(to)
 }
 /// What the operators make of a document, and whether that counts as a change even if it is the same. `told` gets what they did.
-fn operated(items: &[Item], filters: &[(String, M)], old: &[u8], insert: bool, told: Option<&mut Told>) -> Res<(Vec<u8>, bool)> {
+fn operated((items, wrong): (&[Item], Option<Wrong>), filters: &[(String, M)], old: &[u8], insert: bool, told: Option<&mut Told>) -> Res<(Vec<u8>, bool)> {
     let mut list: Vec<&Item> = items.iter().filter(|i| insert || !i.insert_only || i.segs.iter().any(|s| filter_of(s).is_some())).collect();
+    let cx = Cx::new(old, filters, insert, told.is_some());
+    let mut wrong = Vec::from_iter(wrong);
     // a rename is an unset and a set, or nothing
     let mut extra = vec![];
     if list.iter().any(|i| matches!(i.op, Op::Rename(_))) {
+        // the renames that cannot be done, by where they lead
         let mut kept = vec![];
         for i in list {
             if let Op::Rename(to) = &i.op {
-                let Some(v) = moved(old, &i.segs, to)? else { continue };
-                if to.s == "_id" && !insert {
-                    return err(IMMUTABLE_FIELD, "Performing an update on the path '_id' would modify the immutable field '_id'");
+                let v = moved(old, &i.segs, to).and_then(|v| match v {
+                    Some(_) if to.s == "_id" && !insert => err(IMMUTABLE_FIELD, "Performing an update on the path '_id' would modify the immutable field '_id'"),
+                    v => Ok(v),
+                });
+                match v {
+                    Ok(None) => continue,
+                    Ok(Some(v)) => {
+                        extra.push(Item { segs: to.segs.clone(), op: Op::Moved(v), insert_only: false });
+                        if &*i.segs[0] == b"_id" && !insert {
+                            // (this shows only once it is at its new place)
+                            let after = to.segs.iter().cloned().chain([Box::default()]).collect();
+                            wrong.push((after, fault(IMMUTABLE_FIELD, format!("Performing an update on the path '{}' would modify the immutable field '_id'", joined(&i.segs)))));
+                            continue;
+                        }
+                    }
+                    Err(e) => {
+                        wrong.push((to.segs.clone(), e));
+                        continue;
+                    }
                 }
-                extra.push(Item { segs: to.segs.clone(), op: Op::Moved(v), insert_only: false });
             }
             kept.push(i);
         }
@@ -529,24 +576,58 @@ fn operated(items: &[Item], filters: &[(String, M)], old: &[u8], insert: bool, t
         list.extend(&extra);
         list.sort_by(|a, b| path_cmp(&a.segs, &b.segs));
     }
+    if let Some((at, e)) = wrong.into_iter().min_by(|a, b| path_cmp(&a.0, &b.0)) {
+        list.retain(|i| path_cmp(&i.segs, &at) == Ordering::Less);
+        return Err(first_error(&cx, old, &list).unwrap_or(e));
+    }
+    match changed(&cx, old, &list) {
+        Ok((o, deeds)) => {
+            if let (Some(t), Some(deeds)) = (told, deeds) {
+                let mut b = vec![];
+                put_deeds(&deeds, false, &o, &mut b);
+                *t = Told::Diff(b);
+            }
+            Ok((o, cx.forced.get()))
+        }
+        Err(e) if list.len() < 2 => Err(e),
+        Err(e) => Err(first_error(&cx, old, &list).unwrap_or(e)),
+    }
+}
+/// The document with the items applied, if it can be stored so.
+fn changed<'a>(cx: &Cx, old: &'a [u8], list: &[&'a Item]) -> Res<(Vec<u8>, Option<Vec<Deed<'a>>>)> {
     let mut o = Vec::with_capacity(old.len() + 64);
-    let cx = Cx { root: old, filters, insert, forced: Cell::new(false), named: Cell::new(false), tells: told.is_some() };
-    let deeds = edit(&cx, None, old, false, &list, 0, &mut o)?;
+    let deeds = edit(cx, None, old, false, list, 0, &mut o)?;
     // a field that is there may change inside
-    if list.iter().any(|i| i.segs[0].starts_with(b"$") && (i.segs.len() == 1 || get(old, &i.segs[0]).is_none())) && !insert {
+    if list.iter().any(|i| i.segs[0].starts_with(b"$") && (i.segs.len() == 1 || get(old, &i.segs[0]).is_none())) && !cx.insert {
         dollars(&o, Some(old))?;
     }
     if let Some(id) = get(old, b"_id")
         && get(&o, b"_id").is_none_or(|x| (x.t, x.v) != (id.t, id.v))
     {
-        return fixed_id(old, &o, &list);
+        return fixed_id(old, &o, list);
     }
-    if let (Some(t), Some(deeds)) = (told, deeds) {
-        let mut b = vec![];
-        put_deeds(&deeds, false, &o, &mut b);
-        *t = Told::Diff(b);
+    Ok((o, deeds))
+}
+/// Which mistake of an update that failed to tell: MongoDB goes by the order of the paths, while a document is changed in the order of
+/// its own fields, which needs only one pass. So this looks again, one field after the other, but only when there is a mistake.
+fn first_error(cx: &Cx, old: &[u8], list: &[&Item]) -> Option<Err> {
+    for (small, group) in apart(old, list, 0) {
+        // these two are also checked as a whole
+        let whole = group[0].segs[0].starts_with(b"$") || &*group[0].segs[0] == b"_id";
+        cx.ordered.set(!whole);
+        if let Err(e) = changed(cx, if whole { old } else { &small }, group) {
+            return Some(e);
+        }
     }
-    Ok((o, cx.forced.get()))
+    None
+}
+/// The items, which share segs[..d], by their next name, each time with a document of just that field.
+fn apart<'a>(old: &'a [u8], items: &'a [&'a Item], d: usize) -> impl Iterator<Item = (Vec<u8>, &'a [&'a Item])> {
+    let mut fields: HashMap<&[u8], El> = HashMap::new();
+    iter(old).for_each(|e| {
+        fields.entry(e.key).or_insert(e);
+    });
+    items.chunk_by(move |a, b| a.segs[d] == b.segs[d]).map(move |g| (doc(|o| fields.get(&*g[0].segs[d]).into_iter().for_each(|e| o.el(e))), g))
 }
 /// What a pipeline made of `old`, with its _id first, and whether that had to be moved or brought back.
 pub fn id_first(new: Vec<u8>, old: &[u8]) -> (Vec<u8>, bool) {

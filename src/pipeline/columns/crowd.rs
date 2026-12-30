@@ -23,7 +23,7 @@ impl Takes for Intake<'_> {
 /// Does the first $group and, if that one looks at counts only, the second. If it can't be done, nothing has happened.
 pub(super) fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
     let [Op { s: Stage::Group(key, accs), w: Work::Groups(first), mem, .. }, rest @ ..] = &mut pipe.ops[..] else { return Ok(()) };
-    if !first.list.is_empty() || cu.fills() || !able(cu, env.run) {
+    if !first.list.is_empty() || cu.fills() || !able(cu) {
         return Ok(());
     }
     let limit = most(&rest.iter().skip(1).take(2).map(|o| o.s.clone()).collect::<Vec<_>>());

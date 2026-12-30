@@ -41,12 +41,12 @@ snapshot too. Those cases should be `conflict()`.
 
 ### Small differences
 
-`python3 probes.py small` and `python3 probes.py operator` show them.
+`python3 probes.py small` and `python3 probes.py operator` show them. All but the third are fixed since (`tests/harness/cases/found_by_apps.py`).
 
-- **A write that runs out of time** (`maxTimeMS`) gets no `writeConcernError` beside error 50. MongoDB adds one.
-- **`$currentOp`** shows only `parameters` and `timeOpenMicros` of an open transaction. `readTimestamp`, `startWallClockTime`, `timeActiveMicros`, `timeInactiveMicros` and `expiryTime` are missing.
+- **A write that runs out of time** (`maxTimeMS`) got no `writeConcernError` beside error 50. MongoDB adds one.
+- **`$currentOp`** showed only `parameters` and `timeOpenMicros` of an open transaction. `readTimestamp`, `startWallClockTime`, `timeActiveMicros`, `timeInactiveMicros` and `expiryTime` were missing.
 - **An `_id` that an open transaction has deleted and put back:** another insert of it waits for that transaction. MongoDB refuses it at once as a duplicate. The end is the same.
-- **The words of some errors:** duplicate keys in an upsert lack "Plan executor error during update :: caused by ::".
+- **The words of some errors:** duplicate keys in an upsert lacked "Plan executor error during update :: caused by ::".
 
 ### What held
 

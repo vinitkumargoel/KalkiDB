@@ -30,7 +30,10 @@ impl Task<'_> {
         if w.bounds.is_some() && h.t == DOC && get(h.v, b"$natural").is_some() {
             return err(NO_QUERY_EXECUTION_PLANS, "error enumerating plans for query: planner returned error :: caused by :: min and max are incompatible with $natural");
         }
-        let named = |i: &&Index| !i.def.hidden && El { t: DOC, key: b"", v: &i.def.key_doc }.same(h);
+        // Every way to name an index goes through these two, so that none finds one that another would not.
+        let known = |i: &Index| !i.def.hidden && w.at.is_none_or(|at| i.made < at);
+        // (in MongoDB the key of a partial TTL index on a time series is not that of its buckets)
+        let named = |i: &&Index| known(i) && !(d.loose && i.def.ttl.is_some() && i.def.partial.is_some()) && El { t: DOC, key: b"", v: &i.def.key_doc }.same(h);
         if h.t == DOC
             && let (Some(a), Some(b)) = (d.ready().find(named), d.ready().filter(named).nth(1))
         {
@@ -42,18 +45,18 @@ impl Task<'_> {
             (DOC, _) if !d.loose && El::same(h, &El { t: DOC, key: b"", v: &id_key() }) => "_id_".to_string(),
             (_, Some(s)) if d.clustered.is_some() => (if d.clustered.as_deref() == Some(s) {
                 "_id_"
-            } else if d.ready().any(|i| i.def.name == s && !i.def.hidden) {
+            } else if d.ready().any(|i| i.def.name == s && known(i)) {
                 s
             } else {
                 ""
             })
             .to_string(),
-            (DOC, _) => d.ready().find(|i| El { t: DOC, key: b"", v: &i.def.key_doc }.same(h) && !i.def.hidden).map_or(String::new(), |i| i.def.name.clone()),
-            (_, Some(s)) if s == "_id_" && !d.loose || d.ready().any(|i| i.def.name == s && !i.def.hidden) => s.to_string(),
+            (DOC, _) => d.ready().find(named).map_or(String::new(), |i| i.def.name.clone()),
+            (_, Some(s)) if s == "_id_" && !d.loose || d.ready().any(|i| i.def.name == s && known(i)) => s.to_string(),
             _ => String::new(),
         };
         if found.is_empty() {
-            return bad("error processing query: planner returned error :: caused by :: hint provided does not correspond to an existing index");
+            return bad("error enumerating plans for query: planner returned error :: caused by :: hint provided does not correspond to an existing index");
         }
         Ok(Hint::Index(found))
     }
