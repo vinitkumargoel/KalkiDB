@@ -128,7 +128,7 @@ pub fn command_while(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8
         srv.db.log.push();
         if lsn > srv.db.log.synced() {
             let start = Instant::now();
-            srv.db.log.sync();
+            srv.db.log.sync_past(lsn);
             owed::waited(waits::Why::Disk, start, owed::tail().as_ref(), owes.is_none());
         }
         if let Some(w) = owes {
