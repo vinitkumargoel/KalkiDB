@@ -79,18 +79,22 @@ pub fn among(v: &[u16; 64], bits: &[u8; 32]) -> u64 {
     }
     each(v, |x| bits[x as usize / 8] >> (x % 8) & 1 != 0)
 }
-pub fn eq32(v: &[u32; 64], want: u32) -> u64 {
+/// Adds a bit for each value that is equal, for so many times 64 of them.
+pub fn eq32(v: &[u32], want: u32, out: &mut [u64]) {
+    assert!(v.len() == out.len() * 64);
     #[cfg(target_arch = "x86_64")]
     if can() {
         #[target_feature(enable = "avx2")]
-        fn fast(v: &[u32; 64], want: u32) -> u64 {
+        fn fast(v: &[u32], want: u32, out: &mut [u64]) {
             let w = _mm256_set1_epi32(want as i32);
-            (0..8).fold(0, |m, i| m | (_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(load(v, i), w))) as u64) << (8 * i))
+            for (v, o) in v.as_chunks::<64>().0.iter().zip(out) {
+                *o |= (0..8).fold(0, |m, i| m | (_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(load(v, i), w))) as u64) << (8 * i));
+            }
         }
         // SAFETY: the processor has these instructions.
-        return unsafe { fast(v, want) };
+        return unsafe { fast(v, want, out) };
     }
-    each(v, |x| x == want)
+    v.as_chunks::<64>().0.iter().zip(out).for_each(|(v, o)| *o |= each(v, |x| x == want));
 }
 /// Whole numbers from lo to hi, for so many times 64 values.
 pub fn whole(v: &[u64], lo: i64, hi: i64, out: &mut [u64]) {
