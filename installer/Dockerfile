@@ -60,16 +60,9 @@ esac
 rustup target add "$FOR"
 rustup component add llvm-tools
 TARGET=$FOR tools/tuned.sh
-mkdir -p /out/licenses
+mkdir -p /out
 $strip --strip-debug -o /out/kalkidb target/tuned/kalkidb
-# their licenses want to be passed on with the program
-cargo tree --locked --target "$FOR" -e normal --prefix none -f '{p}' | sed -n 's/^\([^ ]*\) v\([^ ]*\).*/\1-\2/p' | sort -u | grep -v '^kalkidb' | while read -r crate; do
-    for dir in "$CARGO_HOME"/registry/src/*/"$crate"; do
-        (cd "$dir" && find . -maxdepth 3 -type f \( -iname 'license*' -o -iname 'copying*' -o -iname 'copyright*' -o -iname 'notice*' \)) | while read -r f; do
-            cp "$dir/$f" "/out/licenses/$crate-$(echo "${f#./}" | tr / -)"
-        done
-    done
-done
+installer/licenses.sh "$FOR" /out/licenses
 case "$FOR" in *-musl) cp /usr/share/doc/musl-dev/copyright /out/licenses/musl-copyright ;; esac
 RUN
 FROM scratch

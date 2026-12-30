@@ -44,6 +44,7 @@ pub fn count(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run) -> Res<i64> {
     if let Some(n) = cu.reckon(db, run)? {
         return Ok(n);
     }
+    cu.scan.only_counts();
     cu.each(db, run, &mut |_, _| {
         n += 1;
         Ok(true)

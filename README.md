@@ -22,11 +22,17 @@ KalkiDB is one program, written in Rust, that speaks the MongoDB 9.0 protocol. P
 
 **With Docker**, there is a ready-made image of 14 MB: `ghcr.io/vinitkumargoel/kalkidb`. [docker.md](docs/docker.md) says how to run it in production.
 
-**As a download**, there is a tar file with an installer that makes it a service, for all common Linux systems, 64-bit ARM and Alpine. None is published
-yet: `tools/package.sh all` makes them, with nothing but Docker. [What it installs, and where it runs](installer/README.md)
+**As a download**, from the [releases](https://github.com/vinitkumargoel/kalkidb/releases/latest):
+
+| System | File |
+| --- | --- |
+| Linux, on x86-64 or 64-bit ARM | `linux-….tar.gz` with an installer, or a package: `.deb` for Debian and Ubuntu, `.rpm` for Red Hat, Fedora and openSUSE. [What they install, and where they run](installer/README.md) |
+| Alpine | `linux-x86_64-alpine.tar.gz` |
+| Windows, experimental | `windows-x86_64.zip`, or the `.exe` alone. [It has only run under Wine](docs/windows.md) |
+| macOS 14.4 or later, experimental | `macos-aarch64.tar.gz` for Apple silicon, `macos-x86_64.tar.gz` for Intel. [They have never run on a real Mac](docs/macos.md) |
 
 **From source**, you need Linux, [Rust](https://rustup.rs) and a C compiler. The build takes a few minutes.
-(Builds for [Windows](docs/windows.md) and [macOS](docs/macos.md) exist, but have only been tried in programs that imitate these systems.)
+([Windows](docs/windows.md) and [macOS](docs/macos.md) have pages of their own.)
 
 ```bash
 git clone https://github.com/vinitkumargoel/kalkidb
