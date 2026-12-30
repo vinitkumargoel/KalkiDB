@@ -1,5 +1,6 @@
 """What the server counts: files and bytes of each bucket, limits, requests, and when keys were used. Run: python3 tests/files/counts.py"""
-import concurrent.futures, glob, http.client, json, random, shutil, tempfile, threading, time
+import concurrent.futures, glob, http.client, json, random, shutil, socket, tempfile, time
+import pymongo
 from bson.int64 import Int64
 from pymongo.errors import OperationFailure
 from lab import Line, code_of, refused, secret, sign, until
@@ -67,7 +68,6 @@ def counts(s):
 def rights(s):
     s.db.admin.command("createUser", "looks", pwd="x", roles=[{"role": "read", "db": "kalkidb_files"}])
     s.db.admin.command("createUser", "other", pwd="x", roles=[{"role": "readWrite", "db": "app"}])
-    import pymongo
     at = lambda u: pymongo.MongoClient("127.0.0.1", s.port, username=u, password="x", directConnection=True).admin
     assert at("looks").command("filesStatus")["buckets"]
     try:
@@ -79,6 +79,9 @@ def rights(s):
 
 def limits(s):
     c = s.s3
+    # (a start brings back what was deleted before it, until the sweep)
+    spare = lambda: status(s)["blobs"] - sum(len(o["c"]) for o in s.db.kalkidb_files.objects.find())
+    before = spare()
     put = lambda k, n, b="small": (lambda: c.put_object(Bucket=b, Key=k, Body=blob[:n]))
     c.create_bucket(Bucket="small")
     limit(s, "small", bytes=10 * MB, files=20)
@@ -152,7 +155,7 @@ def limits(s):
     assert r.status == 403 and b"QuotaExceeded" in r.read()
     limit(s, "small")
     # what was refused has left nothing
-    until(lambda: status(s)["blobs"] == sum(1 for o in s.db.kalkidb_files.objects.find() for _ in o["c"]), 15, "blobs that were refused are gone")
+    until(lambda: spare() == before, 15, "blobs that were refused are gone")
 
 
 def traffic(s):
@@ -188,7 +191,6 @@ def traffic(s):
     # a download counts when it has ended, with what went; who hangs up is no failure of the server
     c.put_object(Bucket="seen", Key="long", Body=blob)
     h, address = sign(secret(s), "GET", f"127.0.0.1:{s.s3_port}", "/seen/long")
-    import socket
     k = socket.create_connection(("127.0.0.1", s.s3_port))
     k.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
     k.sendall((f"GET {address} HTTP/1.1\r\n" + "".join(f"{a}: {b}\r\n" for a, b in h.items()) + "\r\n").encode())
@@ -208,27 +210,24 @@ def traffic(s):
     assert len(r) == 200 and r[-1]["file"] == "n50"
 
 
-def damage(s, data):
+def damage():
     """The files whose content is damaged are named."""
-    s.s3.create_bucket(Bucket="hurt")
-    for i in range(4):
-        s.s3.put_object(Bucket="hurt", Key=f"f{i}", Body=blob[i * 100_000:][:50_000])
-    s.stop()
-    for v in glob.glob(data + "/files/*.vol"):
-        with open(v, "r+b") as f:
-            if (at := f.read().find(blob[200_000:][:50_000])) >= 0:
-                f.seek(at + 1000)
-                f.write(b"damage")
-                break
-    else:
-        raise AssertionError("the content is nowhere")
-    s.start()
-    code_of(lambda: s.s3.get_object(Bucket="hurt", Key="f2")["Body"].read())
-    st = until(lambda: (x := status(s))["damaged"] and x, 40, "the damage is found")
-    assert st["hurt"] == [{"bucket": "hurt", "key": "f2"}] and st["damaged"] == 1, st["hurt"]
-    s.s3.put_object(Bucket="hurt", Key="f2", Body=b"new")
-    st = status(s)
-    assert st["hurt"] == [] and st["damaged"] == 0
+    data = tempfile.mkdtemp(prefix="kalkidb-files-")
+    with Server(dir=data) as s:
+        s.s3.create_bucket(Bucket="hurt")
+        for i in range(12):
+            s.s3.put_object(Bucket="hurt", Key=f"f{i}", Body=blob[i * MB:][:MB])
+        s.stop()
+        with open(sorted(glob.glob(data + "/files/*.vol"))[0], "r+b") as f:
+            f.seek(f.read().index(blob[MB:][:1000]) + 100)
+            f.write(b"damage")
+        s.start()
+        st = until(lambda: (x := status(s))["damaged"] and x, 40, "the damage is found")
+        assert st["hurt"] == [{"bucket": "hurt", "key": "f1"}] and st["damaged"] == 1, st["hurt"]
+        s.s3.put_object(Bucket="hurt", Key="f1", Body=b"new")
+        st = status(s)
+        assert st["hurt"] == [] and st["damaged"] == 0
+    shutil.rmtree(data)
 
 
 def keys(s):
@@ -243,12 +242,12 @@ def keys(s):
     s.stop(kill=True)
     s.start()
     k = find()
-    assert k["last"] == kept and k["calls"] == 0 and abs((kept - last).total_seconds()) < 2 and find()["last"] <= last or k["last"] >= last
+    assert k["last"] == kept and k["calls"] == 0 and abs((kept - last).total_seconds()) < 2, (k, kept, last)
     s.db.admin.command("manageS3Keys", "delete", id=who[0])
     assert not s.db.kalkidb_files["keys"].find_one({"_id": who[0]})
 
 
-def lines(data):
+def lines():
     """--s3Log: a line for each request, without the name of the file."""
     with Server("--s3Log") as s:
         s.s3.create_bucket(Bucket="box")
@@ -256,7 +255,7 @@ def lines(data):
         read = lambda: [json.loads(x) for f in glob.glob(s.dir + "/logs/*.log") for x in open(f)]
         mine = lambda: [x["attr"] for x in read() if x["id"] == 70040]
         l = until(lambda: len(m := mine()) >= 2 and m, 10, "two lines")
-        assert (l[1]["what"], l[1]["bucket"], l[1]["status"], l[1]["bytesIn"], l[1]["id"]) == ("put", "box", 200, 5, s.key) or l[1]["bytesIn"] > 5, l
+        assert (l[1]["what"], l[1]["bucket"], l[1]["status"], l[1]["id"], l[1]["bytesIn"] >= 5) == ("put", "box", 200, s.key, True), l
         assert "private name" not in repr(read())
     with Server() as s:
         s.s3.list_buckets()
@@ -297,16 +296,16 @@ def members():
             shutil.rmtree(d, ignore_errors=True)
 
 
-if __name__ == "__main__":
+def one():
     data = tempfile.mkdtemp(prefix="kalkidb-files-")
     with Server(dir=data, inside=True) as s:
-        counts(s)
-        rights(s)
-        limits(s)
-        traffic(s)
-        keys(s)
-        damage(s, data)
+        for f in counts, rights, limits, traffic, keys:
+            f(s)
     shutil.rmtree(data)
-    lines(data)
-    members()
+
+
+if __name__ == "__main__":
+    with concurrent.futures.ThreadPoolExecutor() as p:
+        for f in [p.submit(f) for f in (one, damage, lines, members)]:
+            f.result()
     print("ok: counts, limits with 16 senders at once, requests, damaged files, keys, log lines, and a secondary say what is there")
