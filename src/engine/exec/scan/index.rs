@@ -173,11 +173,20 @@ impl Reading<'_> {
             *self.tries = 0;
             i += 1;
             w.run.count.keys += 1;
+            // with several keys it comes several times: what it was found to be the first time it still is
+            if self.seen.as_mut().is_some_and(|s| !s.insert(rid)) {
+                w.looked();
+                if w.left <= 0 {
+                    t.read(here, &mut self.at.key);
+                    return Ok(Break(true));
+                }
+                continue;
+            }
             w.run.count.docs += 1;
             let doc = d.at(log, rid, off);
             let hit = if w.exact { just.check(doc)? } else { just.matches(doc) };
             work::check()?;
-            let go = !hit || self.seen.as_mut().is_some_and(|s| !s.insert(rid)) || (w.f)(rid, doc, w.run)?;
+            let go = !hit || (w.f)(rid, doc, w.run)?;
             w.looked();
             if !go || w.left <= 0 {
                 t.read(here, &mut self.at.key);
@@ -253,8 +262,12 @@ impl Reading<'_> {
                         return Ok(Break(true));
                     }
                     *self.tries = 0;
-                    w.run.count.docs += 1;
-                    w.offer(rid, d.doc(w.log, rid).unwrap(), self.seen, false, Some((ix, key)))?
+                    if self.seen.as_mut().is_some_and(|s| !s.insert(rid)) {
+                        None
+                    } else {
+                        w.run.count.docs += 1;
+                        w.offer(rid, d.doc(w.log, rid).unwrap(), &mut None, false, Some((ix, key)))?
+                    }
                 }
             };
             let go = gave.unwrap_or(true);

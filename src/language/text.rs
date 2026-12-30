@@ -703,6 +703,39 @@ pub fn terms(spec: &Spec, doc: &[u8]) -> Res<Vec<(String, f64)>> {
     Ok(v)
 }
 
+/// What a search has found out about the words of documents. They use the same ones over and over, and a stem takes far longer
+/// to make than a word to look up.
+#[derive(Default)]
+pub struct Seen {
+    maker: Option<Maker>,
+    words: Names,
+    /// Of each word: NO_WORD if no document may have it, SOUGHT if it is one of the terms.
+    what: Vec<u8>,
+}
+const NO_WORD: u8 = 1;
+const SOUGHT: u8 = 2;
+impl Seen {
+    /// Prepares for a string in this language.
+    fn set(&mut self, q: &Query, version: u8, lang: Lang) {
+        let new = self.maker.as_ref().is_none_or(|m| m.lang != lang);
+        if new || self.words.text.len() > REMEMBER {
+            self.words.clear();
+            self.what.clear();
+        }
+        self.maker.get_or_insert_with(|| Maker::new(version, lang, q.case_sensitive, q.diacritic_sensitive)).set(lang);
+    }
+    /// What this word is to the search.
+    fn of(&mut self, q: &Query, word: &str) -> u8 {
+        let (n, new) = self.words.number(word);
+        if new {
+            let has = |list: &[String], t: &str| list.binary_search_by(|x| x[..].cmp(t)).is_ok();
+            let t = self.maker.as_mut().map_or("", |m| m.any_term(word));
+            self.what.push(if has(&q.negated_terms, t) { NO_WORD } else { 0 } | if has(&q.terms, t) { SOUGHT } else { 0 });
+        }
+        self.what[n]
+    }
+}
+
 /// What a `$text` asks for. Lists of terms are sorted, each term once.
 #[derive(Clone, Debug)]
 pub struct Query {
@@ -822,8 +855,8 @@ impl Query {
         !self.case_sensitive && !self.diacritic_sensitive && self.negated_terms.is_empty() && self.phrases.is_empty() && self.negated_phrases.is_empty()
     }
     /// Does a document found through the index match the rest of the search? Common words count here, as they
-    /// are common in the document's language, not always in the search's.
-    pub fn matches(&self, spec: &Spec, doc: &[u8]) -> bool {
+    /// are common in the document's language, not always in the search's. `seen` is for this search alone.
+    pub fn matches(&self, spec: &Spec, doc: &[u8], seen: &mut Seen) -> bool {
         if self.index_only() {
             return true;
         }
@@ -847,23 +880,21 @@ impl Query {
         let mut texts: Vec<(Lang, String)> = vec![];
         // with neither option the index has shown that a term is there
         let mut term = !self.case_sensitive && !self.diacritic_sensitive;
-        let mut maker = Maker::new(v, spec.language, self.case_sensitive, self.diacritic_sensitive);
-        let has = |list: &[String], t: &str| list.binary_search_by(|x| x[..].cmp(t)).is_ok();
         let fine = Walk {
             spec,
             path: String::new(),
             f: |f: Field| {
                 let raw = text_of(read_part(f.text, 2), v)?;
                 if !term || !self.negated_terms.is_empty() {
-                    maker.set(f.lang);
+                    seen.set(self, v, f.lang);
                     let text = clean(raw.clone(), v);
                     let mut words = Words::new(&text, f.lang, v);
                     while let Some((w, _)) = words.next() {
-                        let t = maker.any_term(w);
-                        if has(&self.negated_terms, t) {
+                        let what = seen.of(self, w);
+                        if what & NO_WORD != 0 {
                             return Ok(false);
                         }
-                        term |= has(&self.terms, t);
+                        term |= what & SOUGHT != 0;
                     }
                 }
                 if quotes {
