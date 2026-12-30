@@ -53,8 +53,7 @@ DocumentDB is the open source one, in its official Docker image: PostgreSQL 17 w
 - Why reads stop short of 10x MongoDB's: about 70% of KalkiDB's time per read is spent in the kernel's network code. An empty
   command (`ping`) reaches 319,900 a second, so a database that did no work would be about 9x here. The lead depends on the machine:
   an earlier round on a slower one gave 7.1x for reads and 9.8x for indexed queries.
-- Through one Node.js process the difference is small (from 11% slower to 75% faster in a benchmark of one application),
-  because the driver is the bottleneck.
+- Through one Node.js process with MongoDB's driver the difference is small, because the driver is the bottleneck. [Our own client](#from-nodejs) is about 10 times as fast there.
 
 ## How KalkiDB's figures were brought up to date
 
@@ -128,6 +127,34 @@ Under load in the same rounds, brought up to date in the same way, but for commi
 Reads, inserts and updates do not use columns. The lead over MongoDB is larger here than in the first table because MongoDB lost more on the slower machine.
 
 [Twelve more situations](scenarios.md), from hard disks to 100 million documents, were measured beside MongoDB. SQLite is a library, not a server, so it has [a page of its own](sqlite.md). So has [a server with 1 core and 1 GB](small-servers.md).
+
+## From Node.js
+
+One Node.js 22 process with 64 requests at a time, 200,000 documents, on 30 December 2026. The server had 2 cores of a virtual machine and Node.js the other 2. Medians of three rounds in which all took turns, with
+MongoDB's driver 8.0.0 and [`packages/client`](../packages/client/README.md), which has the same methods. KalkiDB is a plain build with its default settings.
+
+| Work, /s | MongoDB 9.0.9, its driver | KalkiDB before, same driver | KalkiDB, same driver | KalkiDB, `packages/client` | against MongoDB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Read by id | 16,500 | 16,100 | 19,300 | 177,500 | 10.8x |
+| Insert | 21,900 | 21,500 | 32,000 | 230,600 | 10.5x |
+| Update | 22,600 | 22,800 | 31,000 | 227,300 | 10.1x |
+| 70% reads, 15% updates, 15% inserts | 16,000 | 16,500 | 20,000 | 184,900 | 11.6x |
+| Indexed query for 20 documents | 5,700 | 5,600 | 5,700 | 21,800 | 3.8x |
+| Read by id, one request at a time | 12,000 | 16,600 | 17,200 | 27,200 | 2.3x |
+| Insert, two processes | 56,300 | 43,600 | 55,500 | 430,000 | 7.6x |
+| Web server on one core, a read for each page | 9,100 | 9,300 | 9,800 | 36,900 | 4.0x |
+
+- **The driver is the limit.** It keeps Node.js busy for about 70 µs with each read, and the client for about 6. While MongoDB's driver runs at full speed, KalkiDB uses a tenth of its two cores for reads.
+- **"Before"** is KalkiDB up to commit `8df713e4`. Its event loops went to sleep between the messages of more than four connections, and whoever sends to a loop that sleeps has to wake it. In a virtual machine that costs the sender
+  more than the sending. MongoDB is slower and so rarely asleep, which is why it was ahead for inserts from two processes. Now up to half as many loops as there are cores look out for the next message for
+  200 µs first, as long as that helps. With 4 cores for all, that gives MongoDB's driver 40% more reads and 54% more inserts.
+- **What that costs:** up to that half of the cores while clients keep the server busy, but whoever else can use them goes first. With 1,000 reads a second the server took 2.5% of a core instead of 2.0%, and nothing more when idle.
+  Where a container's CPU limit covers the application as well, both share it: with a limit of 2 cores for both, an experimental build with these settings gave 22% more reads and 26% more inserts, but the slowest 1% took up to twice as long.
+- **Why three rows stay below 10x:** with 20 documents, making JavaScript objects of the answer takes most of the time: the `bson` package alone reaches about 30,000 such answers a second. With one request at a time, there is nothing to
+  send together. And Node.js serves only 46,000 pages a second on that core without any database.
+- **The client would speed up MongoDB too:** an early version of it got 87,000 reads, 73,000 inserts and 46,000 updates a second from MongoDB.
+
+`tests/bench/node.js` measures this.
 
 ## Run it yourself
 
