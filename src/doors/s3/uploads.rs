@@ -1,10 +1,10 @@
 //! Uploads in parts: a large file comes as up to 10,000 requests, in any order and several at a time, and one more makes the file.
-use super::incoming::Incoming;
+use super::dates::{from_http, iso};
 use super::no::{No, denied, invalid, no, no_bucket, no_key};
 use super::objects::{MOST, card_of, store};
 use super::sign::escape;
 use super::whole::{known, whole};
-use super::xml::{page, put};
+use super::xml::{all, body, malformed, page, put, text};
 use super::{Call, plain, unescape};
 use crate::base::clock::now_ms;
 use crate::base::hash::{Md5, hex, md5};
@@ -14,14 +14,11 @@ use crate::doors::web_server::Answer;
 use crate::storage::blobs::Id;
 use crate::types::bson::{Write, doc};
 use crate::types::convert_bin::unhex;
-use crate::types::date_format::iso;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 
 /// Each part but the last has to have so much.
 const LEAST: u64 = 5 << 20;
-/// The list of parts that ends an upload may have so many bytes: 10,000 parts, each with a long checksum.
-const LIST: usize = 8 << 20;
 /// So many entries a page of a list has at the most.
 const PAGE: usize = 1000;
 
@@ -130,7 +127,7 @@ fn bare(e: &str) -> &str {
 /// Is the source as the request wants it?
 fn wanted(c: &Call, card: &Card) -> Result<(), No> {
     let head = |k: &str| c.r.header(&format!("x-amz-copy-source-if-{k}"));
-    let time = |k: &str| head(k).and_then(super::dates::from_http);
+    let time = |k: &str| head(k).and_then(from_http);
     let second = card.at.div_euclid(1000) * 1000;
     let ok = match (head("match"), head("none-match")) {
         (Some(l), _) => names(l, &card.etag),
@@ -177,7 +174,7 @@ pub fn part_copy(c: &mut Call) -> Result<Answer, No> {
     }
     c.v.stay(!c.r.closes);
     let mut o = String::new();
-    put(&mut o, "LastModified", &time(part.at));
+    put(&mut o, "LastModified", &iso(part.at));
     put(&mut o, "ETag", &format!("\"{}\"", part.etag));
     Ok(page("CopyPartResult", &o))
 }
@@ -209,29 +206,16 @@ struct Named {
     /// The checksums that it gives, by their names in small letters.
     sums: Vec<(String, String)>,
 }
-/// The texts between the tags of this name, which have no attributes.
-fn all<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
-    let (from, to) = (format!("<{name}>"), format!("</{name}>"));
-    let (mut left, mut o) = (xml, vec![]);
-    while let Some(i) = left.find(&from) {
-        let rest = &left[i + from.len()..];
-        let Some(j) = rest.find(&to) else { break };
-        o.push(&rest[..j]);
-        left = &rest[j + to.len()..];
-    }
-    o
-}
 /// The list that ends an upload.
 fn list_of(xml: &str) -> Result<Vec<Named>, No> {
-    let broken = || bad("MalformedXML", "The list of parts can't be read.");
     let one = |p: &str| {
-        let text = |name: &str| all(p, name).first().map(|t| t.trim().replace("&quot;", "\"").replace("&#34;", "\""));
+        let text = |name: &str| text(p, name).map(|t| t.trim().to_string());
         let sums = ["CRC32", "CRC32C", "CRC64NVME", "SHA1", "SHA256"].iter().filter_map(|s| Some((s.to_ascii_lowercase(), text(&format!("Checksum{s}"))?)));
         Some(Named { n: text("PartNumber")?.parse().ok()?, etag: bare(&text("ETag")?).to_ascii_lowercase(), sums: sums.collect() })
     };
-    let list: Vec<Named> = all(xml, "Part").into_iter().map(one).collect::<Option<_>>().ok_or_else(broken)?;
+    let list: Vec<Named> = all(xml, "Part").into_iter().map(one).collect::<Option<_>>().ok_or_else(malformed)?;
     if list.is_empty() || list.len() > MOST_PARTS {
-        return Err(broken());
+        return Err(malformed());
     }
     if list.windows(2).any(|w| w[0].n >= w[1].n) {
         return Err(bad("InvalidPartOrder", "The parts have to be in the order of their numbers."));
@@ -337,18 +321,6 @@ fn finished(c: &Call, card: &Card) -> Answer {
     }
     page("CompleteMultipartUploadResult", &o)
 }
-/// The body of a request that is no file.
-fn body(c: &mut Call) -> Result<String, No> {
-    let mut b = vec![];
-    let mut from = Incoming::new(c.v, c.r, &c.signed)?;
-    (&mut from).take(LIST as u64 + 1).read_to_end(&mut b)?;
-    if b.len() > LIST {
-        return Err(bad("MaxMessageLengthExceeded", "The list of parts is too long."));
-    }
-    from.check()?;
-    c.v.stay(!c.r.closes);
-    String::from_utf8(b).map_err(|_| bad("MalformedXML", "The list of parts is not UTF-8."))
-}
 /// DELETE ?uploadId
 pub fn abort(c: &mut Call) -> Result<Answer, No> {
     let id = id_of(c)?;
@@ -360,9 +332,6 @@ pub fn abort(c: &mut Call) -> Result<Answer, No> {
 
 // ---- lists ----
 
-fn time(ms: i64) -> String {
-    iso(ms, "Z").unwrap_or_default()
-}
 /// Who has begun an upload, and whose it is: programs only want it to be there.
 fn put_owner(o: &mut String) {
     for who in ["Initiator", "Owner"] {
@@ -400,7 +369,7 @@ pub fn parts(c: &mut Call) -> Result<Answer, No> {
     for p in &all {
         o.push_str("<Part>");
         put(&mut o, "PartNumber", &p.n.to_string());
-        put(&mut o, "LastModified", &time(p.at));
+        put(&mut o, "LastModified", &iso(p.at));
         put(&mut o, "ETag", &format!("\"{}\"", p.etag));
         put(&mut o, "Size", &p.size.to_string());
         p.sums.iter().for_each(|(k, v)| put(&mut o, &format!("Checksum{}", k.to_ascii_uppercase()), v));
@@ -507,7 +476,7 @@ pub fn list(c: &mut Call) -> Result<Answer, No> {
         put(&mut o, "Key", &name(&u.card.key));
         put(&mut o, "UploadId", &hex(&u.id));
         put_owner(&mut o);
-        put(&mut o, "Initiated", &time(u.card.at));
+        put(&mut o, "Initiated", &iso(u.card.at));
         put_sum(&mut o, u);
         o.push_str("</Upload>");
     }
