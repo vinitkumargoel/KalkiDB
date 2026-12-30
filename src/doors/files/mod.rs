@@ -12,6 +12,7 @@ mod list;
 mod numbers;
 pub mod public;
 mod rename;
+pub mod rules;
 pub mod tags;
 mod tend;
 pub mod uploads;
