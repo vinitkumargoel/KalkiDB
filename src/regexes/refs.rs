@@ -24,7 +24,7 @@ impl Parser {
     pub(super) fn refs(&mut self, n: &mut Node, look: bool) {
         match n {
             Node::Back(r, _) | Node::Call(r) => self.resolve(r),
-            Node::Group(n, _) | Node::Atomic(n) | Node::Rep { n, .. } => self.refs(n, look),
+            Node::Group(n, _) | Node::Atomic(n) | Node::Script(n) | Node::Rep { n, .. } => self.refs(n, look),
             Node::Look(_, n) => self.refs(n, true),
             Node::If(c, a, b) => {
                 match c {

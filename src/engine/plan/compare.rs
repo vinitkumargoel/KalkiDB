@@ -1,7 +1,7 @@
 //! What the candidates cost, and which of them costs least.
 use crate::engine::plan::candidate::Cand;
 use crate::engine::plan::choose::{FIRST, TRY, Task};
-use crate::engine::plan::reach::covers;
+use crate::engine::plan::reach::{covers, met, on_keys};
 use crate::engine::plan::size::{COUNT, count, legs, size, walk};
 use std::cmp::Reverse;
 
@@ -28,12 +28,15 @@ impl Task<'_> {
             (true, true) => COUNT,
             (true, false) => count(c.i, &c.ranges, COUNT),
             (false, true) => c.i.tree.len,
-            (false, false) => size(c.i, &c.ranges),
+            // later fields may let it pass over most of them, which only counts where all are read
+            (false, false) if sorts && c.sorted.is_some() || w.limit > 0 && !sorts => size(c.i, &c.ranges),
+            (false, false) => met(c, self.all, size(c.i, &c.ranges)),
         };
         let c: Vec<(usize, Cand)> = c.into_iter().map(|c| (keys(&c), c)).collect();
         // no more than this can match
         let hits = if shows { usize::MAX } else { c.iter().map(|c| c.0).min().unwrap_or(0) };
         let given = c.iter().any(|c| c.1.sorted.is_some());
+        const FEW: usize = 8;
         let weigh = |(n, c): (usize, Cand<'a>)| {
             let unsorted = sorts && c.sorted.is_none();
             // all of an index counts as many keys even if it has few
@@ -47,8 +50,12 @@ impl Task<'_> {
                 _ => n.min(COUNT).max(least(COUNT)), // gives its first documents at once, and they may be all that is read
             };
             let mut cost = est.saturating_mul(4).saturating_add(if unsorted { est } else { 0 });
-            if covers(c.i, w) {
+            if w.fields.is_some_and(|f| f.is_empty()) && !unsorted && c.skip == 0 && c.ranges.len() <= FEW && c.ranges.iter().all(|(lo, hi)| c.i.tells(w.filter, lo, hi)) {
+                cost /= 32; // they only have to be counted, and that goes by whole leaves
+            } else if covers(c.i, w) {
                 cost /= 2;
+            } else if c.bound > 0 && on_keys(&c, self.all).is_some() {
+                cost -= cost / 4; // some of the documents need not be read
             }
             Weighed { rank: (cost, unsorted, n, Reverse(c.bound), c.i.def.key.len()), keys: n, cand: c }
         };

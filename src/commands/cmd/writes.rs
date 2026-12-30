@@ -171,10 +171,14 @@ pub(super) fn refused(e: Err, by: &str) -> Err {
 }
 /// A filter as it was written: MongoDB refuses $expr here even when it is a constant.
 pub(super) fn no_expr(filter: Option<El>) -> Res<()> {
-    fn there(d: &[u8]) -> bool {
-        iter(d).any(|e| e.key == b"$expr" || matches!(e.key, b"$and" | b"$or" | b"$nor") && e.items().any(|x| there(x.v)))
+    if has(filter, b"$expr") { err(QUERY_FEATURE_NOT_ALLOWED, "$expr is not allowed in the query predicate for an upsert") } else { Ok(()) }
+}
+/// Is there such an operator in it, at the top or in a branch, even one that is always true?
+pub(super) fn has(filter: Option<El>, op: &[u8]) -> bool {
+    fn there(d: &[u8], op: &[u8]) -> bool {
+        iter(d).any(|e| e.key == op || matches!(e.key, b"$and" | b"$or" | b"$nor") && e.items().any(|x| there(x.v, op)))
     }
-    if filter.is_some_and(|f| f.t == DOC && there(f.v)) { err(QUERY_FEATURE_NOT_ALLOWED, "$expr is not allowed in the query predicate for an upsert") } else { Ok(()) }
+    filter.is_some_and(|f| f.t == DOC && there(f.v, op))
 }
 /// Inserts what an upsert makes, unless a match has appeared meanwhile (None: search again).
 pub(super) fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> {
@@ -196,6 +200,9 @@ pub(super) fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option
         {
             let mut d = c.change()?;
             new = fit(&c, &new, None, free).map_err(|e| refused(e, by))?.into_owned();
+            if q.hint.is_some() {
+                exec::exists_locked(db, &c, &d, q, &mut cx.run)?; // which looks for the index
+            }
             Target::new(&mut d, db, &c, view.as_ref()).insert(&new).map_err(|e| refused(e, by))?;
         }
         cx.run.writes.changes += 1;
@@ -295,25 +302,22 @@ impl Change {
     /// `kind` is told what is known of it even if it is refused later on.
     fn read(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, kind: &mut (bool, bool)) -> Res<Change> {
         let coll = find_coll(&cx.srv.db, &cx.run, ns)?;
+        // of several mistakes the first one in this order is told
+        no_order(s)?;
         collate(at.name, s, coll.as_deref())?;
+        let supplied = supplied(cx, s, at.c)?;
         let mut vars = cx.vars(cx.body)?;
         let constants = get(s, at.c).filter(|c| c.t != NULL);
         if constants.is_some() && get(s, at.u).is_some_and(|u| u.t != ARRAY) {
+            crate::language::update::array_filters(get(s, b"arrayFilters"))?;
             return err(51198, "Constant values may only be specified for pipeline updates");
         }
-        let mut filter = match constants {
-            None => cx.filter(get(s, at.q))?,
-            Some(c) => {
-                // they win over the command's variables of the same name
-                let own = c.items().map(|e| Ok((key_str(e.key)?.to_string(), V::new(e.t, e.v)))).collect::<Res<Vec<_>>>()?;
-                vars.retain(|v| own.iter().all(|o| o.0 != v.0));
-                vars.extend(own);
-                expr::set_known(&vars);
-                cx.filter_with(get(s, at.q), Some(&vars))?
-            }
-        };
-        if !vars.is_empty() {
-            filter.bind(&vars);
+        if let Some(c) = constants {
+            // they win over the command's variables of the same name
+            let own = c.items().map(|e| Ok((key_str(e.key)?.to_string(), V::new(e.t, e.v)))).collect::<Res<Vec<_>>>()?;
+            vars.retain(|v| own.iter().all(|o| o.0 != v.0));
+            vars.extend(own);
+            expr::set_known(&vars);
         }
         let Some(u) = get(s, at.u) else { return err(IDL_FAILED_TO_PARSE, format!("BSON field '{}.{}' is missing but a required field", at.name, String::from_utf8_lossy(at.u))) };
         let own: Vec<_> = get(s, at.c).iter().flat_map(|c| c.items()).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect();
@@ -328,14 +332,17 @@ impl Change {
         let many = opt_bool(s, "multi", false);
         shard::many(many);
         let up = opt_bool(s, "upsert", false);
-        let supplied = supplied(cx, s, at.c)?;
+        if many && matches!(u, Update::Replace(..)) {
+            return err(PARSE, "multi update is not supported for replacement-style update");
+        }
+        let mut filter = if constants.is_some() { cx.filter_with(get(s, at.q), Some(&vars))? } else { cx.filter(get(s, at.q))? };
+        if !vars.is_empty() {
+            filter.bind(&vars);
+        }
         if let Some(c) = coll.filter(|c| c.series) {
             // a retryable one of a single document would be a transaction of its own
             let again = !many && cx.srv.db.log.replicated() && get(cx.body, b"txnNumber").is_some() && get(cx.body, b"autocommit").is_none();
             series(&c, "update", &filter, get(s, at.u).as_ref(), many, up).map_err(|e| if again { e.inside("Command error committing internal transaction") } else { e })?;
-        }
-        if many && matches!(u, Update::Replace(..)) {
-            return err(PARSE, "multi update is not supported for replacement-style update");
         }
         if up {
             no_expr(get(s, at.q))?;
@@ -343,9 +350,6 @@ impl Change {
         let (sort, asks) = meta::knowing(meta::of_filter(&filter), || meta::asking(|| sort(s, "sort")))?;
         natural(&sort, s)?;
         let q = Query { filter, hint: hint(s)?, sort, asks, ..Default::default() };
-        if many && !q.sort.is_empty() {
-            return err(PARSE, "Cannot specify sort with multi=true");
-        }
         let slow = many && (kind.0 || long);
         Ok(Change { q, u, supplied, many, upsert: up, slow, unchecked: opt_bool(cx.body, "bypassDocumentValidation", false) })
     }
@@ -437,6 +441,7 @@ pub(super) fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             }
         }
         cx.tally.parts += 1;
+        no_order(s)?;
         let start = cx.srv.profiles.any().then(Instant::now);
         let r = cx.meant("collectionUUID", &ns).and_then(|_| update_one(cx, &ns, s, &AT, i));
         if let Some(start) = start.filter(|_| !starts_over(&r)) {
@@ -565,19 +570,17 @@ pub(super) fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.put_n(n, errs, o);
     Ok(())
 }
+/// Refuses a sort for an update of many documents. This ends the whole command, but only once it comes to the statement.
+pub fn no_order(s: &[u8]) -> Res<()> {
+    if get(s, b"sort").is_some() && opt_bool(s, "multi", false) { err(PARSE, "Cannot specify sort with multi=true") } else { Ok(()) }
+}
 /// Checks what one statement of an update or delete asks for.
 pub fn statement(name: &str, s: &[u8]) -> Res<()> {
     let update = name == "update";
-    let multi = update && opt_bool(s, "multi", false);
     for e in iter(s) {
         match e.key {
             b"q" | b"hint" => {}
-            b"u" | b"c" | b"multi" | b"upsert" | b"arrayFilters" | b"upsertSupplied" | b"sampleId" if update => {}
-            b"sort" if update => {
-                if multi {
-                    return err(PARSE, "Cannot specify sort with multi=true");
-                }
-            }
+            b"u" | b"c" | b"multi" | b"upsert" | b"arrayFilters" | b"upsertSupplied" | b"sampleId" | b"sort" if update => {}
             b"limit" | b"sampleId" if !update => {}
             b"collation" => {}
             k => return err(IDL_UNKNOWN_FIELD, format!("BSON field '{name}.{name}s.{}' is an unknown field.", String::from_utf8_lossy(k))),
@@ -594,6 +597,7 @@ pub fn explained(cx: &Cx, name: &str, all: &[Vec<u8>]) -> Res<()> {
     };
     statement(name, s)?;
     if name == "update" {
+        no_order(s)?;
         let u = get(s, b"u").unwrap_or(El::MISSING);
         cx.vars(cx.body)?;
         let u = update::read(&u, get(s, b"arrayFilters"))?;

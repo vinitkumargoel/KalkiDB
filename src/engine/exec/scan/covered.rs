@@ -89,6 +89,42 @@ impl Parts {
         Entry::In
     }
 }
+/// The fields of a key that a filter reads.
+pub(super) struct KeyTest<'a> {
+    pub(super) m: &'a M,
+    /// For each field, up to the last of them.
+    fields: Vec<bool>,
+    nested: bool,
+}
+impl KeyTest<'_> {
+    /// None: an array or a long key has come since the plan was made, so that a key tells less.
+    pub(super) fn new<'a>(ix: &Index, m: &'a M) -> Option<KeyTest<'a>> {
+        let mut need = vec![];
+        plan::filter_fields(m, &mut need);
+        let mut fields: Vec<bool> = ix.def.key.iter().map(|(p, _)| need.contains(&p.s)).collect();
+        fields.truncate(fields.iter().rposition(|f| *f)? + 1);
+        let fits = !ix.cut && fields.iter().enumerate().all(|(n, f)| !f || ix.single(n));
+        fits.then(|| KeyTest { m, nested: fields.iter().zip(&ix.def.key).any(|(f, (p, _))| *f && p.segs.len() > 1), fields })
+    }
+    /// Is this the key of a document that can't match? The filter is one that takes null and a missing field for the same.
+    #[inline]
+    pub(super) fn rules_out(&self, ix: &Index, key: &[u8], o: &mut Vec<u8>) -> bool {
+        o.clear();
+        let s = o.begin();
+        let mut at = 0;
+        for (n, (wanted, (path, desc))) in self.fields.iter().zip(&ix.def.key).enumerate() {
+            let rest = &key[at..];
+            let used = if *wanted { value(ix, n, rest, *desc, path.s.as_bytes(), o) } else { encoded_len(rest, *desc) };
+            let Some(used) = used else { return false };
+            at += used;
+        }
+        o.end(s);
+        if self.nested {
+            nest(s, o);
+        }
+        !self.m.matches(o)
+    }
+}
 /// Puts the values of a document whose names are paths where those lead.
 fn nest(s: usize, o: &mut Vec<u8>) {
     let flat = o.split_off(s);

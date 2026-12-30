@@ -65,16 +65,10 @@ impl Local {
         let (y, _, _) = civil(thursday);
         (y, (thursday - days(y, 1, 1)) / 7 + 1)
     }
-    /// Back to a date like `utc`, but a time that comes twice when daylight saving time ends is the one with the same offset.
-    fn utc_kept(&self, z: &Zone) -> Option<i64> {
-        let local = self.day.checked_mul(86_400)?.checked_add(self.sec as i64)?;
-        let same = local.checked_sub(self.offset)?;
-        if z.offset(same) == self.offset { same.checked_mul(1000)?.checked_add(self.ms as i64) } else { self.utc(z) }
-    }
-    /// Back to a date, which may be too far away for one.
-    fn utc(&self, z: &Zone) -> Option<i64> {
-        let local = self.day.checked_mul(86_400)?.checked_add(self.sec as i64)?;
-        z.to_utc(local).checked_mul(1000)?.checked_add(self.ms as i64)
+    /// The same time on another day, as a date, which may be too far away for one.
+    fn on(&self, day: i64, dst: bool, z: &Zone) -> Option<i64> {
+        let local = day.checked_mul(86_400)?.checked_add(self.sec as i64)?;
+        z.utc(local, dst).checked_mul(1000)?.checked_add(self.ms as i64)
     }
 }
 /// The first day of an ISO year.
@@ -148,6 +142,10 @@ impl Unit {
 /// Adds n units; those made of months keep to the last day of the month.
 pub fn add(ms: i64, unit: Unit, n: i64, z: &Zone) -> Res<i64> {
     unit.limit(n)?;
+    // even at a time that comes twice, but for those whose seconds can't be counted in milliseconds
+    if n == 0 && ms >= i64::MIN / 1000 * 1000 {
+        return Ok(ms);
+    }
     let new = match unit.fixed() {
         Some(1) => match ms.checked_add(n) {
             None => return err(DURATION_OVERFLOW, format!("Overflow while adding {n}ms to {}ms", ms.wrapping_add(n))),
@@ -165,7 +163,7 @@ pub fn add(ms: i64, unit: Unit, n: i64, z: &Zone) -> Res<i64> {
                     days(y, m, 1) + (d - 1).min(days(y, m + 1, 1) - days(y, m, 1) - 1)
                 }
             };
-            Local { day, ..t }.utc_kept(z)
+            t.on(day, z.dst(ms.div_euclid(1000)), z)
         }
     };
     new.map_or_else(|| err(5166406, "dateAdd overflowed"), Ok)
@@ -204,7 +202,8 @@ pub fn trunc(ms: i64, unit: Unit, bin: i64, z: &Zone, monday: i64) -> Res<i64> {
         Week => zero + 7 * n,
         _ => days(2000, n * unit.months() + 1, 1),
     };
-    let start = day.checked_mul(86_400).and_then(|s| z.to_utc_late(s).checked_mul(1000));
+    // counted on from the first bin, so the clock of that day decides about a time that comes twice
+    let start = day.checked_mul(86_400).and_then(|s| z.utc(s, z.dst_2000()).checked_mul(1000));
     start.map_or_else(|| err(5166406, "dateAdd overflowed"), Ok)
 }
 /// How many times a unit begins between a and b. Weeks begin on the given day, where 0 is Monday.

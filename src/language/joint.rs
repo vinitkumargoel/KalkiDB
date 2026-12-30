@@ -10,85 +10,117 @@ use crate::types::key::{MAX_KEY, cut_key, too_large};
 pub struct Part<'a> {
     pub e: El<'a>,
     pub rest: &'a [Box<[u8]>],
+    /// Its value was found just now and is an array, which may be the end of the path or not.
+    open: bool,
+    /// The item at a place that the path names, in the array around the document where it goes on.
+    place: Option<Place<'a>>,
 }
-/// The name that marks an array's own item, or one taken by its place: it is not expanded again.
-const TAKEN: &[u8] = b"\0";
-impl<'a> Part<'a> {
-    /// Does it go through this array, which some path has met?
-    pub fn through(&self, a: &El) -> bool {
-        self.e.t == ARRAY && (self.e.key != TAKEN && self.e.v.as_ptr() == a.v.as_ptr() || !self.rest.is_empty())
+/// Where a path leads that names a place in an array: from there up to its end or to the next array.
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    e: El<'a>,
+    rest: &'a [Box<[u8]>],
+    /// The item is an array itself. At the end of a path it stays whole.
+    nested: bool,
+    of: El<'a>,
+}
+impl Part<'_> {
+    /// Does it take the items of the array one after the other? (Not if it names a place.)
+    pub fn through(&self) -> bool {
+        self.open && self.place.is_none()
     }
-    /// Goes down to the value, or to an array that has to be expanded, which it gives.
-    fn descend(&mut self) -> Res<Option<El<'a>>> {
-        loop {
-            match (self.e.t, self.rest.split_first()) {
-                (DOC, Some((s, rest))) => {
-                    self.e = get(self.e.v, s).unwrap_or(El::MISSING);
-                    self.rest = if self.e.t == MISSING { &[] } else { rest };
-                }
-                (ARRAY, Some((s, rest))) if let Some(item) = seg_index(s).and_then(|i| iter(self.e.v).nth(i)) => {
-                    if iter(self.e.v).any(|x| x.t == DOC && get(x.v, s).is_some()) {
-                        let (name, items) = (String::from_utf8_lossy(s), crate::types::show::json(&El { t: DOC, ..self.e }));
-                        return err(16746, format!("Ambiguous field name found in array (do not use numeric field names in embedded elements in an array), field: '{name}' for array: {items}"));
-                    }
-                    self.e = El { key: TAKEN, ..item };
-                    self.rest = rest;
-                    if rest.is_empty() && self.e.t == ARRAY && is_empty(self.e.v) {
-                        self.e = NOTHING;
-                    }
-                }
-                (ARRAY, _) if self.e.key != TAKEN || !self.rest.is_empty() => return Ok(Some(self.e)),
-                (_, Some(_)) => {
-                    self.e = El::MISSING;
-                    self.rest = &[];
-                }
-                _ => return Ok(None),
-            }
+}
+/// Goes down to the value, or to an array on the way.
+fn descend<'a>(mut e: El<'a>, mut path: &'a [Box<[u8]>]) -> (El<'a>, &'a [Box<[u8]>]) {
+    while let Some((s, rest)) = path.split_first() {
+        match e.t {
+            DOC => (e, path) = (get(e.v, s).unwrap_or(El::MISSING), rest),
+            ARRAY => return (e, path),
+            _ => return (El::MISSING, &[]),
         }
     }
-    /// Its place for one item of the array it goes through.
-    fn item(&self, x: El<'a>) -> Part<'a> {
-        match x.t {
-            _ if self.rest.is_empty() => Part { e: El { key: TAKEN, ..x }, rest: &[] },
-            DOC => Part { e: x, rest: self.rest },
-            _ => Part { e: El::MISSING, rest: &[] },
-        }
-    }
+    (e, path)
 }
 /// What stands in a key for an empty array.
 const NOTHING: El = El { t: UNDEF, key: b"", v: b"" };
 
 /// What is done with the values.
 pub trait Joint {
-    /// Some of the paths have met this array.
-    fn array(&mut self, parts: &[Part], a: &El) -> Res<()>;
+    /// Some of the paths have met an array.
+    fn array(&mut self, parts: &[Part]) -> Res<()>;
     /// All paths are at their ends.
     fn values(&mut self, parts: &[Part]) -> Res<()>;
 }
 /// Gives `to` every combination of values that the paths have together in a document.
+///
+/// All go down until they have a value or meet an array, which must be the same one. Then they go on together in each of its items.
+/// One that names a place in it has its own item in all of them, and what it finds there counts as found one step later: so MongoDB does it, and
+/// which arrays are parallel depends on that.
 pub fn follow(doc: &[u8], paths: &[(Path, bool)], to: &mut impl Joint) -> Res<()> {
     let root = El { t: DOC, key: b"", v: doc };
-    go(paths.iter().map(|(p, _)| Part { e: root, rest: &p.segs }).collect(), to)
+    go(root, paths.iter().map(|(p, _)| Part { e: root, rest: &p.segs, open: false, place: None }).collect(), to)
 }
-fn go(mut parts: Vec<Part>, to: &mut impl Joint) -> Res<()> {
+/// `d`: where those paths go on that are not at their ends.
+fn go<'a>(d: El<'a>, mut parts: Vec<Part<'a>>, to: &mut impl Joint) -> Res<()> {
     let mut array: Option<El> = None;
+    let mut whole = false;
     for p in &mut parts {
-        let Some(b) = p.descend()? else { continue };
-        if let Some(a) = array.filter(|a| a.v.as_ptr() != b.v.as_ptr()) {
-            return err(CANNOT_INDEX_PARALLEL_ARRAYS, format!("cannot index parallel arrays [{}] [{}]", String::from_utf8_lossy(b.key), String::from_utf8_lossy(a.key)));
+        p.open = false;
+        let Some(s) = p.rest.first() else { continue };
+        let there = d.t == DOC && get(d.v, s).is_some();
+        (p.e, p.rest) = match p.place.take() {
+            Some(x) if there => return ambiguous(s, &x.of),
+            Some(x) => {
+                whole |= x.nested;
+                (x.e, x.rest)
+            }
+            None => descend(d, p.rest),
+        };
+        if p.e.t != ARRAY {
+            continue;
         }
-        array = Some(b);
+        if let Some(a) = array.filter(|a| a.v.as_ptr() != p.e.v.as_ptr()) {
+            return err(CANNOT_INDEX_PARALLEL_ARRAYS, format!("cannot index parallel arrays [{}] [{}]", String::from_utf8_lossy(p.e.key), String::from_utf8_lossy(a.key)));
+        }
+        array = Some(p.e);
+        p.open = true;
     }
     let Some(a) = array else { return to.values(&parts) };
-    to.array(&parts, &a)?;
-    for x in iter(a.v) {
-        go(parts.iter().map(|p| if p.through(&a) { p.item(x) } else { *p }).collect(), to)?;
+    for p in parts.iter_mut().filter(|p| p.open) {
+        let item = p.rest.first().and_then(|s| seg_index(s)).and_then(|i| iter(a.v).nth(i));
+        p.place = item.map(|x| {
+            let (e, rest) = descend(x, &p.rest[1..]);
+            Place { e, rest, nested: x.t == ARRAY, of: a }
+        });
     }
+    to.array(&parts)?;
     if is_empty(a.v) {
-        let none = |p: &Part| Part { e: if p.rest.is_empty() { NOTHING } else { El::MISSING }, rest: &[] };
-        go(parts.iter().map(|p| if p.through(&a) { none(p) } else { *p }).collect(), to)?;
+        for p in parts.iter_mut().filter(|p| p.open) {
+            (p.e, p.rest) = (if p.rest.is_empty() { NOTHING } else { El::MISSING }, &[]);
+        }
+        return go(El::MISSING, parts, to);
+    }
+    // whether the items make any difference
+    let vary = parts.iter().any(|p| p.through() && !(whole && p.rest.is_empty()));
+    for (i, x) in iter(a.v).enumerate() {
+        if i > 0 && !vary {
+            // they only have to have no field that is named like a place
+            match parts.iter().filter(|p| p.place.is_some()).find(|p| x.t == DOC && get(x.v, &p.rest[0]).is_some()) {
+                Some(p) => return ambiguous(&p.rest[0], &a),
+                None => continue,
+            }
+        }
+        let mut next = parts.clone();
+        for p in next.iter_mut().filter(|p| p.open && p.rest.is_empty() && !whole) {
+            p.e = x;
+        }
+        go(if x.t == DOC { x } else { El::MISSING }, next, to)?;
     }
     Ok(())
+}
+fn ambiguous<T>(name: &[u8], items: &El) -> Res<T> {
+    let (name, items) = (String::from_utf8_lossy(name), crate::types::show::json(&El { t: DOC, ..*items }));
+    err(16746, format!("Ambiguous field name found in array (do not use numeric field names in embedded elements in an array), field: '{name}' for array: {items}"))
 }
 /// The key that these values make, and whether it had to be cut.
 pub fn key(parts: &[Part], paths: &[(Path, bool)]) -> (Vec<u8>, bool) {
@@ -118,7 +150,7 @@ struct Least<'a> {
     size: usize,
 }
 impl Joint for Least<'_> {
-    fn array(&mut self, _: &[Part], _: &El) -> Res<()> {
+    fn array(&mut self, _: &[Part]) -> Res<()> {
         Ok(())
     }
     fn values(&mut self, parts: &[Part]) -> Res<()> {

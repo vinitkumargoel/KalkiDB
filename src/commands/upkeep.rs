@@ -183,11 +183,11 @@ fn convert(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     check_live(&c)?;
     no_series(&c)?;
     crate::storage::oplog::altered(&c, "convertToCapped", EMPTY.to_vec(), |o| o.int("size", size));
-    db.limit(&c, (size, 0), false)?;
+    db.limit(&c, (size, c.capped.map_or(0, |l| l.1)), false)?;
     let Some(c) = db.coll(&ns)? else { return Ok(()) };
     let mut d = c.write();
     check_live(&c)?;
-    d.evict(&db.log, &c)
+    d.evict(&db.log, &c, false)
 }
 fn no_series(c: &Coll) -> Res<()> {
     if c.series { err(ILLEGAL_OPERATION, "Cannot convert a timeseries collection to a capped collection") } else { Ok(()) }
@@ -228,9 +228,10 @@ fn clone(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             at -= 1;
             left -= d.doc(&db.log, d.ids.at(at)).map_or(0, |x| x.len() as i64);
         }
-        (d.ids.at(if left < 0 { at + 1 } else { at }), d.ids.at(d.ids.len() as i64))
+        // the newest one always has
+        (d.ids.at(if left < 0 && at + 1 < d.ids.len() as i64 { at + 1 } else { at }), d.ids.at(d.ids.len() as i64))
     };
-    let c = db.create(&new, Options { capped: Some((size, 0)), ..Options::default() })?;
+    let c = db.create(&new, Options { capped: Some((size, from.capped.map_or(0, |l| l.1))), ..Options::default() })?;
     while rid != end {
         cx.run.tick(0)?;
         let mut part: Vec<Vec<u8>> = vec![];
@@ -548,7 +549,19 @@ impl Validation {
 pub fn validate_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     let Validation { meta, repair, multikey } = Validation::read(cx)?;
-    let c = the(cx, NS_NOT_FOUND, |n| format!("Collection '{n}' does not exist to validate."))?;
+    let none = |cx: &Cx| the(cx, NS_NOT_FOUND, |n| format!("Collection '{n}' does not exist to validate."));
+    let c = match cx.srv.db.coll(&ns)? {
+        Some(c) => c,
+        None => match virtual_docs(cx)? {
+            // made from the catalog, so there is nothing that could be broken
+            Some((n, uuid, specs)) => {
+                let names: Vec<_> = specs.into_iter().map(|s| (opt_str(&s, "name").unwrap_or("").to_string(), s, false)).collect();
+                let keys = vec![if meta { 0 } else { n }; names.len()];
+                return Checked { ns, meta, keys, names, records: n, uuid, ..Checked::default() }.tell(o);
+            }
+            None => none(cx)?,
+        },
+    };
     let (mut keys, mut errors) = if meta { (vec![0; specs(&c, &c.read()).len()], vec![]) } else { check(cx, &c.read())? };
     let broken = !errors.is_empty();
     if repair && broken {
@@ -565,11 +578,6 @@ pub fn validate_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             (n, s, m)
         })
         .collect();
-    o.bool("valid", errors.is_empty());
-    o.bool("repaired", broken && errors.is_empty());
-    o.str("repairMode", if repair { "FixErrors" } else if multikey { "AdjustMultikey" } else { "None" });
-    o.str("ns", &ns);
-    o.raw(BIN, b"uuid", &crate::storage::store::uuid(&c.uuid));
     let kept = c.options();
     let misfits = match &kept.check {
         Some(k) if !meta && kept.level != Some(Level::Off) => misfits(cx, &d, k)?,
@@ -579,30 +587,75 @@ pub fn validate_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         "Detected one or more documents not compliant with the collection's schema with '{}' validation action. Check logs for log id 5363500.",
         kept.action.unwrap_or(Action::Error).name()
     );
-    o.raw(ARRAY, b"warnings", &V::array((misfits > 0).then_some(&warning).into_iter().chain(&cx.srv.db.still_hurt()).map(|w| V::str(w))).b);
-    o.raw(ARRAY, b"errors", &V::array(errors.iter().map(|e| V::str(e))).b);
-    o.raw(ARRAY, b"extraIndexEntries", EMPTY);
-    o.raw(ARRAY, b"missingIndexEntries", EMPTY);
-    if !meta {
-        o.i32("nInvalidDocuments", errors.iter().filter(|e| e.starts_with("record")).count() as i32);
-        o.i32("nNonCompliantDocuments", misfits);
-        o.int("nrecords", d.ids.count as i64);
+    let warnings = (misfits > 0).then_some(warning).into_iter().chain(cx.srv.db.still_hurt()).collect();
+    let mode = if repair { "FixErrors" } else if multikey { "AdjustMultikey" } else { "" };
+    Checked { ns, meta, mode, uuid: Some(c.uuid), broken, errors, warnings, misfits, keys, names, records: d.ids.count as usize }.tell(o)
+}
+/// How many documents there are in a collection that is made from the catalog, its number, and its indexes.
+type Virtual = (usize, Option<[u8; 16]>, Vec<Vec<u8>>);
+fn virtual_docs(cx: &Cx) -> Res<Option<Virtual>> {
+    use crate::commands::users::{system, system_index, system_names};
+    let name = cx.arg.as_str().unwrap_or("");
+    let cat = cx.srv.db.catalog()?;
+    let views = cat.colls.get(&cx.ns()?).filter(|_| name == "system.views");
+    if views.is_none() && (name == "oplog.rs" || !system_names(cx, &cat).contains(&name)) {
+        return Ok(None);
     }
-    o.raw(ARRAY, b"corruptRecords", EMPTY);
-    o.i32("nIndexes", names.len() as i32);
-    let k = o.begin_el(DOC, b"keysPerIndex");
-    names.iter().zip(&keys).for_each(|((n, ..), c)| o.int(n, *c as i64));
-    o.end(k);
-    let k = o.begin_el(DOC, b"indexDetails");
-    for (n, s, m) in &names {
-        let x = o.begin_el(DOC, n.as_bytes());
-        o.bool("valid", !errors.iter().any(|e| e.starts_with(&format!("index {n} "))));
-        o.doc("spec", if meta { EMPTY } else { s });
-        o.bool("isMultikey", *m);
-        o.end(x);
+    let uuid = views.map(|c| c.uuid);
+    drop(cat);
+    let n = system(cx, name)?.map_or(0, |d| crate::pipeline::docs::docs(&d).count());
+    Ok(Some((n, uuid, std::iter::once(crate::storage::store::id_spec(None)).chain(system_index(name)).collect())))
+}
+/// What validate found.
+#[derive(Default)]
+struct Checked {
+    ns: String,
+    meta: bool,
+    mode: &'static str,
+    uuid: Option<[u8; 16]>,
+    broken: bool,
+    errors: Vec<String>,
+    warnings: Vec<String>,
+    misfits: i32,
+    /// How many keys each index has, and the indexes: name, specification, and does it have several keys for a document?
+    keys: Vec<usize>,
+    names: Vec<(String, Vec<u8>, bool)>,
+    records: usize,
+}
+impl Checked {
+    fn tell(self, o: &mut Vec<u8>) -> Res<()> {
+        let Checked { errors, names, keys, meta, .. } = &self;
+        let texts = |o: &mut Vec<u8>, k: &[u8], v: &[String]| o.raw(ARRAY, k, &V::array(v.iter().map(|w| V::str(w))).b);
+        o.bool("valid", errors.is_empty());
+        o.bool("repaired", self.broken && errors.is_empty());
+        o.str("repairMode", if self.mode.is_empty() { "None" } else { self.mode });
+        o.str("ns", &self.ns);
+        self.uuid.iter().for_each(|u| o.raw(BIN, b"uuid", &crate::storage::store::uuid(u)));
+        texts(o, b"warnings", &self.warnings);
+        texts(o, b"errors", errors);
+        o.raw(ARRAY, b"extraIndexEntries", EMPTY);
+        o.raw(ARRAY, b"missingIndexEntries", EMPTY);
+        if !meta {
+            o.i32("nInvalidDocuments", errors.iter().filter(|e| e.starts_with("record")).count() as i32);
+            o.i32("nNonCompliantDocuments", self.misfits);
+            o.int("nrecords", self.records as i64);
+        }
+        o.raw(ARRAY, b"corruptRecords", EMPTY);
+        o.i32("nIndexes", names.len() as i32);
+        let k = o.begin_el(DOC, b"keysPerIndex");
+        names.iter().zip(keys).for_each(|((n, ..), c)| o.int(n, *c as i64));
+        o.end(k);
+        let k = o.begin_el(DOC, b"indexDetails");
+        for (n, s, m) in names {
+            let x = o.begin_el(DOC, n.as_bytes());
+            o.bool("valid", !errors.iter().any(|e| e.starts_with(&format!("index {n} "))));
+            o.doc("spec", if *meta { EMPTY } else { s });
+            o.bool("isMultikey", *m);
+            o.end(x);
+        }
+        o.end(k);
+        Ok(())
     }
-    o.end(k);
-    Ok(())
 }
 /// Space is given back all the time here, so there is nothing to start; what was asked for is remembered.
 fn auto_compact(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {

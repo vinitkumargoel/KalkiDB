@@ -50,6 +50,14 @@ pub fn parse(name: &str, e: &El, at: &At) -> Res<Stage> {
             }
             flags(name, e.v, &["shards", "tracked", "balancingConfiguration"])?;
         }
+        "$shardedDataDistribution" if cluster_part::part() == Part::Router => {
+            if e.t != DOC || !is_empty(e.v) {
+                return err(6789100, "The $shardedDataDistribution stage specification must be an empty object");
+            }
+            if (at.db, at.coll) != ("admin", None) {
+                return err(6789102, "The $shardedDataDistribution stage must be run on the admin database");
+            }
+        }
         "$listLocalSessions" | "$listSessions" => {
             session_owners(name, e)?;
             if name == "$listLocalSessions" && at.coll.is_some() {
@@ -148,7 +156,7 @@ fn plan_cache(e: &El) -> Res<()> {
         if x.t != BOOL {
             return err(13111, format!("wrong type for field (allHosts) {} != bool", type_name(x.t)));
         }
-        if x.truthy() {
+        if x.truthy() && cluster_part::part() == Part::None {
             return err(4503200, "$planCacheStats stage supports allHosts parameter only for sharded clusters");
         }
     }

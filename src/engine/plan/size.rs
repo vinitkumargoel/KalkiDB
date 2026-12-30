@@ -27,13 +27,14 @@ pub(super) fn count(i: &Index, r: &[Range], max: usize) -> usize {
     }
     n
 }
+/// The most ranges to look for the first documents of a sort in, one by one.
+const MOST: usize = 1000;
 /// Do the keys of each range alone come in the order of a sort, as where several values of the first fields are asked for and the
 /// sort is by the next? The first documents of each range then have the first of all among them. Some(true): read backwards.
-/// None also where it is not certain.
+/// None also where it is not certain. Other fields may have arrays: a document can then be met several times, each at its place.
 pub fn legs(i: &Index, ranges: &[Range], sort: &[(Path, bool)]) -> Option<bool> {
-    const MOST: usize = 1000;
     let key = &i.def.key;
-    if sort.is_empty() || !(2..=MOST).contains(&ranges.len()) || !matches!(i.def.kind, Kind::Plain) || i.multikey || i.cut || !collation::same(i.def.rule, collation::current()) || key.iter().any(|(p, _)| p.numbered()) {
+    if sort.is_empty() || !(1..=MOST).contains(&ranges.len()) || !orderly(i, sort) || !collation::same(i.def.rule, collation::current()) || key.iter().any(|(p, _)| p.numbered()) {
         return None;
     }
     // so many of the first fields have but one value in each range
@@ -50,8 +51,21 @@ pub fn legs(i: &Index, ranges: &[Range], sort: &[(Path, bool)]) -> Option<bool> 
     }
     let (mut next, mut back) = (key[n..].iter(), None);
     let rest = sort.iter().filter(|(p, _)| !key[..n].iter().any(|(q, _)| q.s == p.s));
-    let fits = n > 0 && rest.into_iter().all(|(p, desc)| next.next().is_some_and(|(q, d)| q.s == p.s && *back.get_or_insert(d != desc) == (d != desc)));
+    let fits = rest.into_iter().all(|(p, desc)| next.next().is_some_and(|(q, d)| q.s == p.s && *back.get_or_insert(d != desc) == (d != desc)));
     fits.then(|| back.unwrap_or(false))
+}
+/// Does an index have the values that documents are sorted by whole, and one of them at most for each document?
+pub fn orderly(i: &Index, sort: &[(Path, bool)]) -> bool {
+    matches!(i.def.kind, Kind::Plain) && !i.cut && i.def.key.iter().enumerate().all(|(n, (p, _))| i.single(n) || !sort.iter().any(|(q, _)| q.s == p.s))
+}
+/// legs() for each branch of an $or, or the one index that is read: which of them to read backwards. None: one of them has another order.
+pub fn all_legs(d: &Data, a: &[Access], sort: &[(Path, bool)]) -> Option<Vec<bool>> {
+    let one = |a: &Access| match a {
+        Access::Index { name, ranges, skip: 0, .. } if !ranges.is_empty() => Some((legs(d.index(name).filter(|i| i.done())?, ranges, sort)?, ranges.len())),
+        _ => None,
+    };
+    let (back, n): (Vec<bool>, Vec<usize>) = a.iter().map(one).collect::<Option<Vec<_>>>()?.into_iter().unzip();
+    (n.iter().sum::<usize>() <= MOST).then_some(back)
 }
 /// About how many keys the ranges hold.
 pub(super) fn size(i: &Index, r: &[Range]) -> usize {

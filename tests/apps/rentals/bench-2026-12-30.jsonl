@@ -1,0 +1,108 @@
+{"label":"mongodb/1","op":"load documents","n":447275,"perSecond":170920,"clients":1}
+{"label":"mongodb/1","op":"build all 24 indexes","seconds":4.94,"clients":1}
+{"label":"mongodb/1","op":"search: map, dates, price, amenity","clients":16,"n":888,"perSecond":436.7,"p50":36.77,"p99":60.8}
+{"label":"mongodb/1","op":"search: nearest 20 with dates","clients":16,"n":117,"perSecond":53.2,"p50":279.78,"p99":572.33}
+{"label":"mongodb/1","op":"search: words, best first","clients":16,"n":866,"perSecond":428.2,"p50":38.76,"p99":67.2}
+{"label":"mongodb/1","op":"search: delivery area on the map","clients":16,"n":698,"perSecond":342.6,"p50":47.49,"p99":65.07}
+{"label":"mongodb/1","op":"facet counts for a map","clients":16,"n":1409,"perSecond":699.9,"p50":21.3,"p99":38.83}
+{"label":"mongodb/1","op":"next page of results","clients":16,"n":295,"perSecond":143.1,"p50":113.05,"p99":156.09}
+{"label":"mongodb/1","op":"calendar of a listing","clients":16,"n":16847,"perSecond":8414.1,"p50":1.72,"p99":4.66}
+{"label":"mongodb/1","op":"reviews in a language's order","clients":16,"n":1395,"perSecond":692.3,"p50":22.99,"p99":30.2}
+{"label":"mongodb/1","op":"search in reviews","clients":16,"n":813,"perSecond":402.1,"p50":39.88,"p99":63.96}
+{"label":"mongodb/1","op":"book a stay (transaction)","clients":16,"n":3434,"perSecond":1710.7,"p50":9.51,"p99":20.49}
+{"label":"mongodb/1","op":"cancel a stay (transaction)","clients":16,"n":9684,"perSecond":4835.6,"p50":3.05,"p99":7.69}
+{"label":"mongodb/1","op":"change a price","clients":16,"n":23545,"perSecond":11766.4,"p50":1.07,"p99":7.89}
+{"label":"mongodb/1","op":"write a review, update stars","clients":16,"n":7721,"perSecond":3853.8,"p50":3.49,"p99":17.01}
+{"label":"mongodb/1","op":"report: occupancy by city and week","clients":1,"n":1,"perSecond":0.2,"p50":4133.98,"p99":4133.98}
+{"label":"mongodb/1","op":"report: payouts of a month","clients":1,"n":3,"perSecond":1,"p50":985.89,"p99":1006.81}
+{"label":"mongodb/1","op":"memory and disk","ownMemoryMB":579,"diskMB":337,"ofThatJournalMB":200}
+{"label":"kalkidb/1","op":"load documents","n":447275,"perSecond":208621,"clients":1}
+{"label":"kalkidb/1","op":"build all 24 indexes","seconds":1.14,"clients":1}
+{"label":"kalkidb/1","op":"search: map, dates, price, amenity","clients":16,"n":3042,"perSecond":1514.9,"p50":10.55,"p99":16.94}
+{"label":"kalkidb/1","op":"search: nearest 20 with dates","clients":16,"n":355,"perSecond":170.8,"p50":92.04,"p99":115.09}
+{"label":"kalkidb/1","op":"search: words, best first","clients":16,"n":3407,"perSecond":1697.1,"p50":9.47,"p99":15.13}
+{"label":"kalkidb/1","op":"search: delivery area on the map","clients":16,"n":407,"perSecond":200.8,"p50":76.76,"p99":151.66}
+{"label":"kalkidb/1","op":"facet counts for a map","clients":16,"n":3010,"perSecond":1499.9,"p50":10.69,"p99":13.64}
+{"label":"kalkidb/1","op":"next page of results","clients":16,"n":6573,"perSecond":3278.1,"p50":3.33,"p99":12.29}
+{"label":"kalkidb/1","op":"calendar of a listing","clients":16,"n":22194,"perSecond":11094.2,"p50":1.05,"p99":4.92}
+{"label":"kalkidb/1","op":"reviews in a language's order","clients":16,"n":11282,"perSecond":5638,"p50":1.77,"p99":9.08}
+{"label":"kalkidb/1","op":"search in reviews","clients":16,"n":3862,"perSecond":1923.8,"p50":8.41,"p99":9.67}
+{"label":"kalkidb/1","op":"book a stay (transaction)","clients":16,"n":3364,"perSecond":1675.8,"p50":10.59,"p99":24.48}
+{"label":"kalkidb/1","op":"cancel a stay (transaction)","clients":16,"n":12546,"perSecond":6270.2,"p50":2.33,"p99":5.07}
+{"label":"kalkidb/1","op":"change a price","clients":16,"n":30154,"perSecond":15073.5,"p50":0.88,"p99":2.78}
+{"label":"kalkidb/1","op":"write a review, update stars","clients":16,"n":13764,"perSecond":6878.1,"p50":1.99,"p99":5.3}
+{"label":"kalkidb/1","op":"report: occupancy by city and week","clients":1,"n":4,"perSecond":1.3,"p50":762.55,"p99":779.65}
+{"label":"kalkidb/1","op":"report: payouts of a month","clients":1,"n":15,"perSecond":5.5,"p50":184.68,"p99":188.93}
+{"label":"kalkidb/1","op":"memory and disk","ownMemoryMB":74,"diskMB":249,"ofThatJournalMB":0}
+{"label":"mongodb/2","op":"load documents","n":447275,"perSecond":170444,"clients":1}
+{"label":"mongodb/2","op":"build all 24 indexes","seconds":4.92,"clients":1}
+{"label":"mongodb/2","op":"search: map, dates, price, amenity","clients":16,"n":905,"perSecond":445.2,"p50":36.21,"p99":60.37}
+{"label":"mongodb/2","op":"search: nearest 20 with dates","clients":16,"n":120,"perSecond":55.5,"p50":273.52,"p99":556.2}
+{"label":"mongodb/2","op":"search: words, best first","clients":16,"n":906,"perSecond":447.7,"p50":37.37,"p99":64.49}
+{"label":"mongodb/2","op":"search: delivery area on the map","clients":16,"n":719,"perSecond":355.2,"p50":45.02,"p99":63.58}
+{"label":"mongodb/2","op":"facet counts for a map","clients":16,"n":1452,"perSecond":721.7,"p50":23.02,"p99":31.72}
+{"label":"mongodb/2","op":"next page of results","clients":16,"n":304,"perSecond":147.8,"p50":109.58,"p99":152.27}
+{"label":"mongodb/2","op":"calendar of a listing","clients":16,"n":17221,"perSecond":8601.9,"p50":1.76,"p99":4.36}
+{"label":"mongodb/2","op":"reviews in a language's order","clients":16,"n":1438,"perSecond":710.1,"p50":23.17,"p99":30.96}
+{"label":"mongodb/2","op":"search in reviews","clients":16,"n":850,"perSecond":420.7,"p50":38.09,"p99":57.54}
+{"label":"mongodb/2","op":"book a stay (transaction)","clients":16,"n":3461,"perSecond":1724.1,"p50":8.8,"p99":20.78}
+{"label":"mongodb/2","op":"cancel a stay (transaction)","clients":16,"n":10243,"perSecond":5117,"p50":2.94,"p99":6.75}
+{"label":"mongodb/2","op":"change a price","clients":16,"n":24822,"perSecond":12393.4,"p50":1.06,"p99":5.77}
+{"label":"mongodb/2","op":"write a review, update stars","clients":16,"n":8461,"perSecond":4223,"p50":3.44,"p99":11.82}
+{"label":"mongodb/2","op":"report: occupancy by city and week","clients":1,"n":1,"perSecond":0.2,"p50":4110.75,"p99":4110.75}
+{"label":"mongodb/2","op":"report: payouts of a month","clients":1,"n":3,"perSecond":1,"p50":968.57,"p99":992.83}
+{"label":"mongodb/2","op":"memory and disk","ownMemoryMB":576,"diskMB":338,"ofThatJournalMB":200}
+{"label":"kalkidb/2","op":"load documents","n":447275,"perSecond":207110,"clients":1}
+{"label":"kalkidb/2","op":"build all 24 indexes","seconds":0.62,"clients":1}
+{"label":"kalkidb/2","op":"search: map, dates, price, amenity","clients":16,"n":3228,"perSecond":1607.4,"p50":9.94,"p99":15.65}
+{"label":"kalkidb/2","op":"search: nearest 20 with dates","clients":16,"n":368,"perSecond":177.6,"p50":91.62,"p99":112.56}
+{"label":"kalkidb/2","op":"search: words, best first","clients":16,"n":3433,"perSecond":1709.4,"p50":9.32,"p99":14.19}
+{"label":"kalkidb/2","op":"search: delivery area on the map","clients":16,"n":419,"perSecond":206.5,"p50":74.27,"p99":149.76}
+{"label":"kalkidb/2","op":"facet counts for a map","clients":16,"n":3132,"perSecond":1561,"p50":10.26,"p99":13.5}
+{"label":"kalkidb/2","op":"next page of results","clients":16,"n":7992,"perSecond":3991.7,"p50":3,"p99":9.95}
+{"label":"kalkidb/2","op":"calendar of a listing","clients":16,"n":23283,"perSecond":11639,"p50":1.1,"p99":3.93}
+{"label":"kalkidb/2","op":"reviews in a language's order","clients":16,"n":13375,"perSecond":6680,"p50":1.54,"p99":7.54}
+{"label":"kalkidb/2","op":"search in reviews","clients":16,"n":3912,"perSecond":1948.7,"p50":8.3,"p99":9.39}
+{"label":"kalkidb/2","op":"book a stay (transaction)","clients":16,"n":3830,"perSecond":1909.4,"p50":9.1,"p99":21.26}
+{"label":"kalkidb/2","op":"cancel a stay (transaction)","clients":16,"n":16749,"perSecond":8369.4,"p50":1.8,"p99":3.78}
+{"label":"kalkidb/2","op":"change a price","clients":16,"n":34375,"perSecond":17184.8,"p50":0.8,"p99":2.41}
+{"label":"kalkidb/2","op":"write a review, update stars","clients":16,"n":13011,"perSecond":6502.1,"p50":2.06,"p99":5.11}
+{"label":"kalkidb/2","op":"report: occupancy by city and week","clients":1,"n":4,"perSecond":1.4,"p50":746.19,"p99":748.18}
+{"label":"kalkidb/2","op":"report: payouts of a month","clients":1,"n":16,"perSecond":5.9,"p50":174.1,"p99":178.85}
+{"label":"kalkidb/2","op":"memory and disk","ownMemoryMB":76,"diskMB":256,"ofThatJournalMB":0}
+{"label":"mongodb/3","op":"load documents","n":447275,"perSecond":177117,"clients":1}
+{"label":"mongodb/3","op":"build all 24 indexes","seconds":4.9,"clients":1}
+{"label":"mongodb/3","op":"search: map, dates, price, amenity","clients":16,"n":847,"perSecond":418.2,"p50":37.3,"p99":65.6}
+{"label":"mongodb/3","op":"search: nearest 20 with dates","clients":16,"n":114,"perSecond":53.2,"p50":282.04,"p99":610.3}
+{"label":"mongodb/3","op":"search: words, best first","clients":16,"n":912,"perSecond":450.4,"p50":36.1,"p99":67.37}
+{"label":"mongodb/3","op":"search: delivery area on the map","clients":16,"n":726,"perSecond":357.6,"p50":44.87,"p99":64.8}
+{"label":"mongodb/3","op":"facet counts for a map","clients":16,"n":1477,"perSecond":733.3,"p50":17.86,"p99":40.56}
+{"label":"mongodb/3","op":"next page of results","clients":16,"n":306,"perSecond":147.5,"p50":110.01,"p99":155.11}
+{"label":"mongodb/3","op":"calendar of a listing","clients":16,"n":17005,"perSecond":8495.4,"p50":1.73,"p99":4.67}
+{"label":"mongodb/3","op":"reviews in a language's order","clients":16,"n":1490,"perSecond":738.9,"p50":22.22,"p99":27.37}
+{"label":"mongodb/3","op":"search in reviews","clients":16,"n":878,"perSecond":435.2,"p50":37.03,"p99":55.9}
+{"label":"mongodb/3","op":"book a stay (transaction)","clients":16,"n":3601,"perSecond":1794,"p50":9.12,"p99":20.69}
+{"label":"mongodb/3","op":"cancel a stay (transaction)","clients":16,"n":9689,"perSecond":4745.7,"p50":3.06,"p99":8.38}
+{"label":"mongodb/3","op":"change a price","clients":16,"n":25218,"perSecond":12596.5,"p50":1.02,"p99":6.66}
+{"label":"mongodb/3","op":"write a review, update stars","clients":16,"n":8121,"perSecond":4053.9,"p50":3.32,"p99":19.55}
+{"label":"mongodb/3","op":"report: occupancy by city and week","clients":1,"n":1,"perSecond":0.2,"p50":4153.34,"p99":4153.34}
+{"label":"mongodb/3","op":"report: payouts of a month","clients":1,"n":3,"perSecond":1,"p50":966.59,"p99":992.23}
+{"label":"mongodb/3","op":"memory and disk","ownMemoryMB":573,"diskMB":338,"ofThatJournalMB":200}
+{"label":"kalkidb/3","op":"load documents","n":447275,"perSecond":215570,"clients":1}
+{"label":"kalkidb/3","op":"build all 24 indexes","seconds":0.6,"clients":1}
+{"label":"kalkidb/3","op":"search: map, dates, price, amenity","clients":16,"n":3220,"perSecond":1603.3,"p50":9.78,"p99":19.97}
+{"label":"kalkidb/3","op":"search: nearest 20 with dates","clients":16,"n":368,"perSecond":178.3,"p50":91.29,"p99":108.13}
+{"label":"kalkidb/3","op":"search: words, best first","clients":16,"n":3448,"perSecond":1716.7,"p50":9.34,"p99":14.19}
+{"label":"kalkidb/3","op":"search: delivery area on the map","clients":16,"n":411,"perSecond":202.3,"p50":75.02,"p99":146.28}
+{"label":"kalkidb/3","op":"facet counts for a map","clients":16,"n":3031,"perSecond":1508.1,"p50":10.64,"p99":13.64}
+{"label":"kalkidb/3","op":"next page of results","clients":16,"n":7223,"perSecond":3607.7,"p50":3.07,"p99":11.91}
+{"label":"kalkidb/3","op":"calendar of a listing","clients":16,"n":22579,"perSecond":11286.9,"p50":1.05,"p99":4.59}
+{"label":"kalkidb/3","op":"reviews in a language's order","clients":16,"n":12152,"perSecond":6072.9,"p50":1.7,"p99":7.92}
+{"label":"kalkidb/3","op":"search in reviews","clients":16,"n":3933,"perSecond":1960.3,"p50":8.25,"p99":9.48}
+{"label":"kalkidb/3","op":"book a stay (transaction)","clients":16,"n":3574,"perSecond":1783.4,"p50":10.18,"p99":22.89}
+{"label":"kalkidb/3","op":"cancel a stay (transaction)","clients":16,"n":13054,"perSecond":6522.2,"p50":2.25,"p99":4.88}
+{"label":"kalkidb/3","op":"change a price","clients":16,"n":41005,"perSecond":20498.8,"p50":0.67,"p99":2.06}
+{"label":"kalkidb/3","op":"write a review, update stars","clients":16,"n":16613,"perSecond":8301.7,"p50":1.7,"p99":4.59}
+{"label":"kalkidb/3","op":"report: occupancy by city and week","clients":1,"n":4,"perSecond":1.3,"p50":760.75,"p99":765.66}
+{"label":"kalkidb/3","op":"report: payouts of a month","clients":1,"n":15,"perSecond":5.6,"p50":180.35,"p99":185.04}
+{"label":"kalkidb/3","op":"memory and disk","ownMemoryMB":72,"diskMB":266,"ofThatJournalMB":0}

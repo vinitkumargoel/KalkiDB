@@ -228,6 +228,12 @@ impl Db {
         let mut d = self.take(c)?;
         let idx = if indexes { vec![] } else { std::mem::take(&mut d.0.idx) };
         let r = self.move_to(c, &mut d, &c.ns, Some(capped), true, Some((c, 0)));
+        if r.is_ok()
+            && indexes
+            && let Some(now) = self.coll(&c.ns)?
+        {
+            _ = c.heir.set(now);
+        }
         if r.is_err() && !indexes {
             d.0.idx = idx;
         }

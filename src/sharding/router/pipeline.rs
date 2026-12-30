@@ -372,7 +372,7 @@ pub(super) fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &
         }
     }
     let cut = || -> Res<Split> {
-        let (there, sort, mut here) = if stage_of(p.first().map_or(EMPTY, |s| s)).0.ends_with("Stats") { (p[..1].to_vec(), vec![], parsed(db, coll, &p[1..])?) } else { split(db, coll, p)? };
+        let (there, sort, mut here) = if matches!(stage_of(p.first().map_or(EMPTY, |s| s)).0, "$collStats" | "$indexStats" | "$planCacheStats" | "$listCatalog") { (p[..1].to_vec(), vec![], parsed(db, coll, &p[1..])?) } else { split(db, coll, p)? };
         stage::bind(&mut here, vars);
         Ok((there, sort, here))
     };

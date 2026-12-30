@@ -2,6 +2,7 @@
 use crate::types::bson::*;
 use crate::commands::cmd::Cx;
 use crate::commands::table::{AtRouter, Command, Need, OnSecondary, row, ENDS_WITH_CLIENT, IN_TXN, NO_DISK, NO_SESSION, QUIET, RAW, BUCKETS, SECRET, STABLE, UNPROFILED, URGENT, UUID, UUID_FIRST, WRITES};
+use crate::base::cluster_part::{self, Part};
 use crate::base::err::*;
 use crate::commands::rights::On;
 use crate::commands::seen;
@@ -40,7 +41,7 @@ use collmod::coll_mod;
 use disk::{compact, fsync, fsync_unlock};
 use hello::{hello, ping, start_session, whatsmyuri};
 use indexes::{create_indexes, drop_indexes, set_quorum};
-use listing::{cluster_catalog, list_collections, list_databases, list_indexes};
+use listing::{cluster_catalog, may_list_all, list_collections, list_databases, list_indexes};
 use operations::{current_op, idle_docs, kill_op, running};
 use signin::{authenticate, connection_status, logout, rotate_certificates, sasl_continue, sasl_start};
 use sizes::{coll_stats, db_stats};
@@ -180,11 +181,19 @@ pub fn source(cx: &mut Cx, name: &str, e: &El) -> Res<Vec<u8>> {
         }
         "$listLocalSessions" | "$listSessions" => o = seen::list_sessions(cx, e.v),
         "$queryStats" => o = seen::list_queries(e.v),
+        "$shardedDataDistribution" => {
+            cx.need(On::Cluster, "shardedDataDistribution")?;
+            o = super::cluster::cluster()?.spread(cx)?;
+        }
+        "$listClusterCatalog" if cluster_part::part() == Part::Router => {
+            may_list_all(cx)?;
+            o = super::cluster::cluster()?.catalog(cx, e.v)?;
+        }
         "$listClusterCatalog" => cluster_catalog(cx, e.v, &mut o)?,
         "$listCatalog" => {
             // not with the catalog in hand: a rename holds its collection while it waits for the catalog
             let all: Vec<Arc<Coll>> = cx.srv.db.catalog()?.colls.values().cloned().collect();
-            all.iter().for_each(|c| catalog_doc(c, &mut o));
+            all.iter().for_each(|c| catalog_doc(c, None, &mut o));
         }
         _ => {}
     }

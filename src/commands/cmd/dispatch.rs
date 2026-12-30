@@ -15,7 +15,7 @@ use crate::commands::cmd::instance::{Listed, OpInfo, Server};
 use crate::commands::cmd::reply::{self, write_error};
 use crate::commands::failpoint::{self, Halt};
 use crate::commands::status::Stats;
-use crate::commands::table::{self, ADMIN, Command, ENDS_WITH_CLIENT, NO_DISK, QUIET, STABLE, URGENT, UUID_FIRST};
+use crate::commands::table::{self, ADMIN, Command, ENDS_WITH_CLIENT, NO_DISK, Need, QUIET, STABLE, URGENT, UUID_FIRST};
 use crate::engine::exec::{self, Run};
 use crate::language::expr;
 use crate::network::news::News;
@@ -50,6 +50,9 @@ pub(super) fn run(srv: &Server, sess: &mut Session, stats: &Stats, sent: &Sent, 
         write_error(&e, o);
         Ran::Done(0)
     };
+    if let Err(e) = may_name_by_id(srv, sess, stats, sent) {
+        return refuse(e, o);
+    }
     let clean = match cleaned(srv, sess, sent.body) {
         Ok(c) => c,
         Err(e) => return refuse(e, o),
@@ -59,6 +62,13 @@ pub(super) fn run(srv: &Server, sess: &mut Session, stats: &Stats, sent: &Sent, 
         Ok(a) => a,
         Err(e) => return refuse(e, o),
     };
+    // who asks what a command does doesn't want it done
+    if get(body, b"help").is_some_and(|h| h.t == BOOL && h.truthy()) {
+        let name = asked.command.name;
+        o.str("help", &format!("help for: {name} {}", crate::commands::server::help(name)));
+        o.f64("ok", 1.0);
+        return Ran::Done(0);
+    }
     work::urgent(asked.is_urgent(body));
     let test = failpoint::any();
     if !sent.pooled && asked.belongs_in_pool(test, sess) {
@@ -95,6 +105,18 @@ pub(super) fn run(srv: &Server, sess: &mut Session, stats: &Stats, sent: &Sent, 
         Err(e) => refuse(e, o),
     }
 }
+/// Commands that take a collection's id in place of its name.
+const BY_ID: &[&[u8]] = &[b"find", b"count", b"distinct", b"listIndexes"];
+/// Whoever asks by an id learns from the answer whether there is such a collection. That takes a right of its own, asked for before
+/// anything is looked up.
+fn may_name_by_id(srv: &Server, sess: &mut Session, stats: &Stats, sent: &Sent) -> Res<()> {
+    if !srv.auth || !iter(sent.body).next().is_some_and(|e| by_uuid(&e) && BY_ID.contains(&e.key)) {
+        return Ok(());
+    }
+    let asked = Asked::of(sent.body, sent.strict)?;
+    let mut cx = Cx::new(srv, sess, stats, sent.body, sent.seqs, asked.db, (asked.command, asked.command.name), asked.arg, Run::default(), sent.until);
+    cx.allowed(Need::Cluster("useUUID"))
+}
 /// The command without what is as good as not there, and with a name for the collection that it gives by its id. None: it is fine as
 /// it is. An option without a value is one that was not given, whatever kind of nothing a driver sends.
 fn cleaned(srv: &Server, sess: &Session, body: &[u8]) -> Res<Option<Vec<u8>>> {
@@ -117,7 +139,7 @@ fn owned(srv: &Server, sess: &Session, body: &[u8]) -> Option<Vec<u8>> {
 fn as_given(srv: &Server, body: &[u8]) -> Res<Option<Vec<u8>>> {
     if iter(body).next().is_some_and(|e| by_uuid(&e)) {
         let b = no_undefined(body);
-        return match iter(body).next().filter(|e| matches!(e.key, b"find" | b"count" | b"distinct" | b"listIndexes")) {
+        return match iter(body).next().filter(|e| BY_ID.contains(&e.key)) {
             Some(e) => named_by(srv, &b, &e, opt_str(body, "$db").unwrap_or("")).map(Some),
             None => Ok(Some(b)),
         };
@@ -135,7 +157,8 @@ struct Asked<'a> {
 }
 impl<'a> Asked<'a> {
     fn of(body: &'a [u8], strict: bool) -> Res<Asked<'a>> {
-        let Some(arg) = iter(body).next() else { return err(PARSE, "no command given") };
+        let none = |name: &str| err(COMMAND_NOT_FOUND, if router::on() { format!("no such cmd: {name}") } else { format!("no such command: '{name}'") });
+        let Some(arg) = iter(body).next() else { return none("") };
         let alias = std::str::from_utf8(arg.key).unwrap_or("?");
         let named = get(body, b"$db");
         // the old message has no such field
@@ -153,7 +176,7 @@ impl<'a> Asked<'a> {
         }
         let Some(command) = table::find(alias) else {
             events::note(Event::UnknownCommand, 1);
-            return err(COMMAND_NOT_FOUND, format!("no such command: '{alias}'"));
+            return none(alias);
         };
         Ok(Asked { command, alias, arg, db })
     }
@@ -252,6 +275,7 @@ impl<'a> Turn<'a> {
         exec::begin(&mut cx.run, cx.body);
         let replicated = srv.db.log.replicated();
         expr::set_cluster_time(if replicated { srv.db.log.ts.load(Acquire) } else { 0 });
+        expr::set_in_txn(false);
         let several = replicated && srv.repl.as_ref().is_some_and(|r| r.several());
         let wrote = if replicated { srv.db.log.written() } else { 0 };
         let number = if replicated || part == Part::Router { get(cx.body, b"txnNumber") } else { None };
@@ -272,6 +296,9 @@ impl<'a> Turn<'a> {
         cx.common()?;
         if self.part != Part::Router {
             cx.takes_buckets()?;
+        }
+        if get(cx.body, b"autocommit").is_some() {
+            cx.sound()?;
         }
         if self.part == Part::Shard {
             shard::enter(cx)?;
@@ -297,9 +324,11 @@ impl<'a> Turn<'a> {
         }
         match self.part {
             Part::None | Part::Config => {}
-            Part::Router => return router::run(cx, cx.command.run, o),
+            Part::Router => return router::answer(cx, cx.command.run, o, self.mark),
             Part::Shard => shard::entered(cx)?,
         }
+        // from here on a pipeline is read to be carried out, wherever it stands: in the command, in a view or within another
+        expr::set_in_txn(self.numbered == Numbered::InTxn);
         loop {
             // a collection that was dropped or renamed in between is looked up again
             match (cx.command.run)(cx, o) {
@@ -347,6 +376,7 @@ pub(super) fn enlist<'a>(cx: &mut Cx<'a>, before: Duration) -> Listed<'a> {
         ns: format!("{}.{}", cx.db, coll.unwrap_or(whole)),
         command: shown(cx.command, cx.body),
         killed,
+        cursor_killed: AtomicBool::new(false),
         waits: waits::show(),
         cursor: Mutex::default(),
     })

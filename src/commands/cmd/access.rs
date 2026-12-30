@@ -1,12 +1,12 @@
 //! Who may do what: the rights of the users who have signed in on the connection.
 use crate::base::cluster_part::{self, Part};
 use crate::base::err::*;
-use crate::commands::{admin, auth, closed, guard, users};
-use crate::commands::cmd::aggregate::may_run;
+use crate::commands::{admin, auth, bulk, closed, guard, users};
+use crate::commands::cmd::aggregate::{may_modify, may_run, may_upsert};
 use crate::commands::cmd::connection::roles_of;
 use crate::commands::cmd::context::{Cx, shown};
 use crate::commands::rights::{self, On, Place};
-use crate::commands::table::Need;
+use crate::commands::table::{Need, RAW};
 use crate::language::expr;
 use crate::pipeline::parse::{self, At};
 use crate::types::show;
@@ -110,6 +110,28 @@ impl<'a> Cx<'a> {
         }
         err(UNAUTHORIZED, format!("not authorized on {} to execute command {}", self.db, show::json(&El { t: DOC, key: b"", v: &shown(self.command, self.body) })))
     }
+    /// Refuses a statement of a transaction that is malformed or that its user may not run, before the transaction hears of it: only what
+    /// fails while it is carried out ends that. What a command checks by itself in this way has to be asked here too.
+    pub(super) fn sound(&mut self) -> Res<()> {
+        match self.name {
+            "insert" => self.docs("documents").map(|_| ()),
+            "update" => {
+                self.many("updates")?;
+                may_upsert(self)
+            }
+            "delete" => self.many("deletes").map(|_| ()),
+            "bulkWrite" => bulk::read_all(self).map(|_| ()),
+            "findAndModify" => may_modify(self),
+            "aggregate" if self.srv.auth => {
+                let at = At { db: self.db, coll: self.arg.as_str() };
+                let p = get(self.body, b"pipeline").unwrap_or(El::MISSING);
+                let r = parse::parse(&p, &at).map_or(Ok(()), |s| may_run(self, &s, &at));
+                self.needs.clear();
+                r
+            }
+            _ => Ok(()),
+        }
+    }
     /// Who has no right to it learns that first, and not whether this member would do it.
     pub(super) fn unsigned(&mut self, e: Err) -> Err {
         if self.srv.auth && matches!(e.code, NOT_PRIMARY | NOT_PRIMARY_NO_SECONDARY_OK | NOT_READY) {
@@ -145,6 +167,13 @@ impl<'a> Cx<'a> {
             guard::act_as(self)?;
         }
         let c = self.arg.as_str().unwrap_or("");
+        if self.raw() && self.command.has(RAW) {
+            let named = |s: &str| s.split_once('.').map(|(d, c)| (d.to_string(), c.to_string()));
+            let all = get(self.body, b"nsInfo").into_iter().flat_map(|l| l.items()).filter_map(|n| opt_str(n.v, "ns").and_then(named));
+            for (db, coll) in self.arg.as_str().map(|c| (self.db.to_string(), c.to_string())).into_iter().chain(all) {
+                self.need(On::Ns(&db, &coll), "performRawDataOperations")?;
+            }
+        }
         match n {
             Need::None => Ok(()),
             Need::Signed if self.sess.users.is_empty() && !users::nobody(self) => err(UNAUTHORIZED, format!("Command {} requires authentication", self.name)),

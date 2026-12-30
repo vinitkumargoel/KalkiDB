@@ -2,7 +2,7 @@
 use crate::types::build::end_text;
 use crate::types::bson::*;
 use crate::base::err::*;
-use crate::language::expr::{Ctx, Ex, parse};
+use crate::language::expr::{self, Ctx, Ex, parse};
 use crate::types::bson::key_str;
 use crate::language::slots;
 use crate::base::work;
@@ -268,6 +268,8 @@ pub fn joined(op: &'static Op, e: &El, any_order: bool) -> Res<Ex> {
             _ => o.push(Call::new(op, std::mem::take(fixed)).fold()),
         }
     }
+    // an update keeps the first of equal values, as it is written: see arith::read_mixed()
+    let any_order = any_order && !expr::updates();
     let args = list(op.name, e, 0, MANY)?;
     if args.iter().all(|x| matches!(x, Ex::Const(_))) {
         return Ok(Call::new(op, args).fold());

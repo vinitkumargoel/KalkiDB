@@ -784,7 +784,7 @@ pub fn extras(d: &[u8], text: bool) -> Vec<u8> {
             b"background" => o.bool("background", e.truthy()),
             b"sparse" if !e.truthy() => o.bool("sparse", false),
             b"storageEngine" => o.el(&e),
-            b"default_language" if !text => o.el(&e),
+            b"default_language" | b"language_override" if !text => o.el(&e),
             b"bucketSize" if e.is_num() => o.f64("bucketSize", e.as_f64()),
             _ => {}
         }
@@ -838,4 +838,13 @@ fn ttl_of(d: &[u8], fields: usize) -> Res<Option<i64>> {
         return refuse(format!("TTL indexes are single-field indexes, compound indexes do not support TTL. Index spec: {}", shown(d)));
     }
     Ok(Some(n as i64))
+}
+/// Can this index find the documents of a range of the shard key?
+pub fn serves(ix: &[u8], key: &[u8]) -> bool {
+    let k = opt_doc(ix, "key");
+    iter(key).count() <= iter(k).count()
+        && iter(key).zip(iter(k)).all(|(a, b)| a.key == b.key && (a.t == STR && a.v == b.v || a.is_num() && b.is_num() && b.as_f64().abs() == 1.0))
+        && get(ix, b"partialFilterExpression").is_none()
+        && !opt_bool(ix, "sparse", false)
+        && get(ix, b"collation").is_none()
 }

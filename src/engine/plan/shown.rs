@@ -208,7 +208,8 @@ impl Shown {
     pub fn sure(&self, m: &M) -> bool {
         let own = |path: &Path| self.fields.iter().find(|f| f.0 == path.s).and_then(|f| f.2.as_ref());
         let (p, x, not) = match m {
-            M::Path(p, P::Exists) => return self.sparse && own(p).is_some(),
+            // (a sparse index on more fields has a null for one that is missing, if another is there)
+            M::Path(p, P::Exists) => return self.sparse && self.fields.len() == 1 && own(p).is_some(),
             M::Path(p, x) => (p, x, false),
             M::Not(m) if !self.multikey => match alone(m) {
                 Some((p, x)) => (p, x, true),

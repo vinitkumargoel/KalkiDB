@@ -1,7 +1,7 @@
 //! Running $setWindowFields: functions over the rows around each row of a sorted partition.
 use crate::language::{acc::{AccDef, Op, St}, expr::{Ctx, Ex, SortSpec, add, multiply, subtract}, meta, rewrite::made};
 use crate::pipeline::{docs::order_key, env::Env, spool::Spool, stage::{Sink, Step}, stages::slide::{Pair, Slide, pair}, stages::window_parse::{Bound, Fun, Rows, Win, array_partition}};
-use crate::types::{bson::*, date, dec::Dec, zone::Zone};
+use crate::types::{bson::*, date::{self, Unit}, dec::Dec, zone::Zone};
 use crate::storage::runs::{Row, group_share};
 use crate::base::{err::*, work::{self, Mem}};
 use std::cell::Cell;
@@ -166,6 +166,8 @@ struct Run<'d> {
     /// The window: rows from the first to before the second.
     lo: usize,
     hi: usize,
+    /// How many rows have been in it, or have been looked at because they never will be.
+    seen: usize,
     mem: Mem,
 }
 /// Finds what $minMaxScaler needs.
@@ -173,18 +175,21 @@ static LOW: std::sync::LazyLock<[AccDef; 2]> = std::sync::LazyLock::new(|| [Op::
 
 impl<'d> Run<'d> {
     fn new(w: &'d Win, p: &'d Part<'d>, decs: &'d Cell<bool>) -> Res<Run<'d>> {
-        let s = match w.fun {
+        Ok(Run { w, p, s: Run::start(w, Some(decs))?, lo: 0, hi: 0, seen: 0, mem: Mem::default() })
+    }
+    /// What it remembers of an empty window.
+    fn start(w: &'d Win, decs: Option<&'d Cell<bool>>) -> Res<State<'d>> {
+        Ok(match w.fun {
             Fun::Acc if w.grows() => State::Grow(w.acc.start(&V::null()), None),
             Fun::Acc => State::Slide(Box::new(Slide::new(&w.acc, None, false)?)),
             Fun::Pair(k) => State::Slide(Box::new(Slide::new(&w.acc, Some(k), w.grows())?)),
             Fun::Scale(..) => State::Ends(Box::new((Slide::new(&LOW[0], None, w.grows())?, Slide::new(&LOW[1], None, w.grows())?))),
             Fun::Rank | Fun::DenseRank => State::Rank(0, 0),
-            Fun::Moving(_) => State::Moving(None, decs),
+            Fun::Moving(_) => decs.map_or(State::None, |d| State::Moving(None, d)),
             Fun::Keep => State::Last(V::null()),
             Fun::Fill => State::Line(None, None),
             Fun::Number | Fun::Shift(..) | Fun::Edge { .. } | Fun::Derivative(_) => State::None,
-        };
-        Ok(Run { w, p, s, lo: 0, hi: 0, mem: Mem::default() })
+        })
     }
     /// The result for row i; called for all rows in turn.
     fn next(&mut self, i: usize) -> Res<V<'d>> {
@@ -216,6 +221,9 @@ impl<'d> Run<'d> {
         }
         let (lo, hi) = self.bounds(i)?;
         self.go(lo, hi)?;
+        if i + 1 == self.p.rows.len() && matches!(self.s, State::Slide(_)) {
+            self.pass(i + 1)?;
+        }
         self.value(i)
     }
     /// The first row of the window for row i, and the one after its last.
@@ -238,8 +246,19 @@ impl<'d> Run<'d> {
             Some(u) => Res::Ok(V::date(date::add(x.el().millis(), u, by.el().as_i64().unwrap_or(0), &Zone::Utc)?)),
             None => Ok(add(&x.el(), &by.el())),
         };
-        // both ends only move on
+        // Both ends only move on, but for one thing: the 30th and the 31st are the same day a month later, or not even that, so what is
+        // earlier then can belong to a later row.
+        let months = matches!(r.unit, Some(Unit::Month | Unit::Quarter | Unit::Year));
         let skip = |mut at: usize, to: &V, past: Ordering| {
+            while months && at > 0 {
+                let y = self.p.eval(&w.key, at - 1)?;
+                let c = y.el().cmp(&to.el());
+                if c == Ordering::Less || c == past {
+                    break;
+                }
+                at -= 1;
+                work::spend(1)?;
+            }
             while at < n {
                 let y = self.p.eval(&w.key, at)?;
                 let c = y.el().cmp(&to.el());
@@ -271,11 +290,22 @@ impl<'d> Run<'d> {
             w.check(&v)?;
             Res::Ok(v)
         };
+        // nothing comes back in at the front or goes out at the end
+        if lo < hi && self.lo < self.hi && (lo < self.lo || hi < self.hi) {
+            self.s = Run::start(w, None)?;
+            self.mem = Mem::default();
+            self.hi = self.lo;
+        }
         if self.lo == self.hi {
             (self.lo, self.hi) = (lo, lo); // otherwise rows that are skipped come in and go again
         }
         // nor do they when nothing is left in the end
         let come = if lo < hi { self.hi..hi } else { 0..0 };
+        // MongoDB works out the values of all rows that the window has passed, and finds the errors in them
+        if matches!(self.s, State::Slide(_)) {
+            self.pass(if lo < hi { lo } else { 0 })?;
+            self.seen = self.seen.max(come.end);
+        }
         let go = self.lo..if lo < hi { lo } else { self.hi };
         for i in come {
             work::spend(1)?;
@@ -307,6 +337,19 @@ impl<'d> Run<'d> {
             self.mem.grow(grew)?;
         }
         (self.lo, self.hi) = (lo, hi);
+        Ok(())
+    }
+    /// Works out the values of the rows up to this one that have not been in the window.
+    fn pass(&mut self, until: usize) -> Res<()> {
+        if matches!(self.w.acc.arg, Ex::Const(_) | Ex::Path(..)) {
+            // nothing can go wrong in these
+            return Ok(());
+        }
+        while self.seen < until {
+            work::spend(1)?;
+            self.p.eval(&self.w.acc.arg, self.seen)?;
+            self.seen += 1;
+        }
         Ok(())
     }
     fn value(&mut self, i: usize) -> Res<V<'d>> {

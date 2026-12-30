@@ -318,6 +318,19 @@ impl Just<'_> {
         }
     }
 }
+/// Is one of these conditions the opposite of others among them, so that no document meets all? Only where it says so in the same words.
+fn denies(all: &[M]) -> bool {
+    const MOST: usize = 200;
+    if !all.iter().any(|m| matches!(m, M::Not(_))) || all.iter().map(M::weight).sum::<usize>() > MOST {
+        return false;
+    }
+    let words = |m: &M| match m {
+        M::Path(p, P::In(v, r)) if v.len() == 1 && r.is_empty() => format!("{:?}", M::Path(p.clone(), P::Cmp(Cmp::Eq, v[0].clone()))),
+        m => format!("{m:?}"),
+    };
+    let said: Vec<String> = all.iter().filter(|m| !matches!(m, M::Not(_))).map(words).collect();
+    all.iter().any(|m| matches!(m, M::Not(m) if m.conjuncts().iter().all(|m| said.contains(&words(m)))))
+}
 impl M {
     /// The filter as a plain comparison, if that is all it is.
     pub fn just(&self) -> Option<Just<'_>> {
@@ -510,18 +523,29 @@ impl M {
                 }
                 let v: Vec<M> = v.into_iter().map(M::tidy).flat_map(flat).collect();
                 match () {
-                    _ if v.iter().any(|m| matches!(m, M::False)) => M::False,
+                    // a $text without an index is an error all the same
+                    _ if v.iter().any(|m| matches!(m, M::False)) || denies(&v) => match v.into_iter().find(M::has_text) {
+                        Some(t) => M::And(vec![t, M::False]),
+                        None => M::False,
+                    },
                     _ if v.is_empty() => M::True,
                     _ => M::And(v),
                 }
             }
             M::Or(v) => {
-                let v: Vec<M> = v.into_iter().map(M::tidy).filter(|m| !matches!(m, M::False)).collect();
-                if v.is_empty() { M::False } else { M::Or(v) }
+                let mut v: Vec<M> = v.into_iter().map(M::tidy).filter(|m| !matches!(m, M::False)).collect();
+                match v.len() {
+                    0 => M::False,
+                    1 => v.remove(0),
+                    _ => M::Or(v),
+                }
             }
             M::Not(m) => match m.tidy() {
                 M::True => M::False,
                 M::False => M::True,
+                M::Not(m) => *m,
+                // each of them can then be looked for by itself
+                M::Or(v) => M::And(v.into_iter().map(|m| if let M::Not(m) = m { *m } else { M::Not(Box::new(m)) }).collect()).tidy(),
                 m => M::Not(Box::new(m)),
             },
             M::Path(p, P::Elem(m)) => match m.tidy() {

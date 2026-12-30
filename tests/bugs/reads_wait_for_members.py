@@ -7,6 +7,11 @@ a.ok({"insert": "c", "documents": [{"_id": i, "k": i % 7} for i in range(3000)],
 wrong, done = [], threading.Event()
 
 
+def stat(s):
+    with open(f"/proc/{s.p.pid}/stat") as f:
+        return f.read().rsplit(")", 1)[1].split()[0]
+
+
 def writes():
     w = Wire(a.port)
     while not done.is_set():
@@ -40,6 +45,9 @@ for name, cmd, waits in (("an update", {"update": "c", "updates": [{"q": {"_id":
                          ("mapReduce inline", {**mr, "out": {"inline": 1}}, False), ("a report", group, False), ("a report with a write concern", {**group, **majority}, False)):
     for s in b, c:
         s.p.send_signal(signal.SIGSTOP)
+    # on a busy machine they answer for a moment more
+    while any(stat(s) != "T" for s in (b, c)):
+        time.sleep(.001)
     try:
         a.ok({"update": "c", "updates": [{"q": {"_id": 1}, "u": {"$inc": {"n": 1}}}], "writeConcern": {"w": 1}}, "db")
         w = Wire(a.port, 1)

@@ -8,6 +8,9 @@ impl M {
             return self;
         }
         let sure = !self.may_fail();
+        self.hinted(sure)
+    }
+    fn hinted(self, sure: bool) -> M {
         let mut v = match self {
             M::And(v) => v,
             m => vec![m],
@@ -15,6 +18,11 @@ impl M {
         let mut more = vec![];
         // a plan for each of very many alternatives would cost more than it saves
         let mut left = 500;
+        for m in &mut v {
+            if let M::Or(b) = m && sure && b.len() <= 100 && b.iter().any(M::has_expr) {
+                b.iter_mut().filter(|m| m.has_expr()).for_each(|m| *m = std::mem::replace(m, M::True).hinted(true));
+            }
+        }
         for m in &v {
             let M::Expr(e) = m else { continue };
             let all = match implied(e, sure) {

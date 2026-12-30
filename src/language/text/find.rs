@@ -1,5 +1,5 @@
 //! `$text` in a filter.
-use super::{Query, Spec, terms};
+use super::{Query, Seen, Spec, terms};
 use crate::base::err::*;
 use crate::types::bson::*;
 use std::sync::Arc;
@@ -26,7 +26,7 @@ impl Find {
                 *sum.get_or_insert(0.0) += s;
             }
         }
-        sum.filter(|_| q.matches(spec, doc))
+        sum.filter(|_| q.matches(spec, doc, &mut Seen::default()))
     }
     pub fn query(&self) -> Option<&Query> {
         self.on.as_ref().map(|x| &x.1)
@@ -46,7 +46,7 @@ impl Find {
         Ok(Find { raw: self.raw.clone(), on: Some((spec.clone(), Query::parse(&self.raw.el(), spec)?)) })
     }
     /// Does a document that has some of the words meet the rest too?
-    pub fn matches(&self, doc: &[u8]) -> bool {
-        self.on.as_ref().is_some_and(|(spec, q)| q.matches(spec, doc))
+    pub fn matches(&self, doc: &[u8], seen: &mut Seen) -> bool {
+        self.on.as_ref().is_some_and(|(spec, q)| q.matches(spec, doc, seen))
     }
 }

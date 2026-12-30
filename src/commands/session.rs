@@ -2,8 +2,10 @@
 use crate::commands::table::{READS};
 use crate::types::show;
 use crate::types::bson::*;
+use crate::commands::cluster::cluster;
 use crate::commands::cmd::Cx;
 use crate::base::err::*;
+use crate::commands::rights::On;
 use crate::commands::seen;
 use crate::storage::txn::{self, Key};
 
@@ -366,13 +368,34 @@ fn raw_id<'a>(s: &El<'a>) -> &'a [u8] {
 fn uuid_of(id: &[u8]) -> &[u8] {
     id.get(5..).unwrap_or_default()
 }
-/// Stops what sessions are doing: running commands, cursors, transactions.
-fn stop(cx: &Cx, cursor: &dyn Fn(&[(String, String)], &[u8]) -> bool, open: &dyn Fn(&Key) -> bool) {
-    for op in cx.srv.ops.those(|op| op.conn != cx.sess.id && get(opt_doc(&op.command, "lsid"), b"id").is_some_and(|i| cursor(&op.users, i.v))) {
+/// Which sessions to stop: whose, and which one of theirs. None at all: everybody's.
+type Whose = Vec<(Vec<u8>, Option<Vec<u8>>)>;
+/// Stops what sessions are doing: running commands, cursors, transactions. A router has the shards do the same, since what they hold for a
+/// transaction may have been begun through another router.
+fn stop(cx: &mut Cx, who: &Whose) -> Res<()> {
+    let hit = |uid: &[u8], id: &[u8]| who.is_empty() || who.iter().any(|(u, i)| *u == uid && i.as_ref().is_none_or(|i| *uuid_of(i) == *id));
+    let of = |users: &[(String, String)], lsid: &[u8]| hit(&txn::owner(users, lsid), uuid_of(get(lsid, b"id").map_or(&[], |i| i.v)));
+    for op in cx.srv.ops.those(|op| op.conn != cx.sess.id && get(&op.command, b"lsid").is_some_and(|s| s.t == DOC && of(&op.users, s.v))) {
         op.killed.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    cx.srv.cursors.lock().unwrap().retain(|_, c| !c.session.as_ref().is_some_and(|s| cursor(&c.owner, s)));
-    cx.srv.db.sessions.kill(&cx.srv.db, Some(open));
+    cx.srv.cursors.lock().unwrap().retain(|_, c| !c.session.as_ref().is_some_and(|s| hit(&c.uid(), uuid_of(s))));
+    let open = |k: &Key| hit(&k[16..], &k[..16]);
+    if crate::sharding::router::on() { cluster()?.end(cx, &open, &pattern(who)) } else { Ok(cx.srv.db.sessions.kill(&cx.srv.db, Some(&open))) }
+}
+/// The same for killAllSessionsByPattern.
+fn pattern(who: &Whose) -> Vec<u8> {
+    let uid = |o: &mut Vec<u8>, u: &[u8]| o.bin("uid", 0, u);
+    V::array(who.iter().map(|(u, id)| {
+        V::own(DOC, doc(|o| match id {
+            None => uid(o, u),
+            Some(id) => o.doc("lsid", &doc(|o| {
+                o.raw(BIN, b"id", id);
+                uid(o, u);
+            })),
+        }))
+    }))
+    .b
+    .to_vec()
 }
 /// endSessions and killSessions. Users reach only their own.
 pub fn end(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
@@ -383,23 +406,15 @@ pub fn end(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         check_id(s, of)?;
         keys.push(txn::key(&cx.sess.users, s.v)?);
     }
-    let me = cx.sess.users.clone();
-    if all.is_empty() {
-        // killSessions without any means all of the user's own
-        if cx.name == "killSessions" {
-            let mine = txn::user_of(&me);
-            stop(cx, &|who, _| *who == me[..], &|k| k[16..] == mine[..]);
-        }
-        return Ok(());
-    }
     if cx.name == "endSessions" {
         all.iter().for_each(|s| seen::end(cx, uuid_of(raw_id(s))));
         // cursors stay until they have been idle for long
         keys.iter().for_each(|k| cx.srv.db.sessions.forget(k));
         return Ok(());
     }
-    stop(cx, &|who, id| *who == me[..] && all.iter().any(|s| raw_id(s) == id), &|k| keys.contains(k));
-    Ok(())
+    // killSessions without any means all of the user's own
+    let who = if all.is_empty() { vec![(txn::user_of(&cx.sess.users), None)] } else { all.iter().zip(&keys).map(|(s, k)| (k[16..].to_vec(), Some(raw_id(s).to_vec()))).collect() };
+    stop(cx, &who)
 }
 pub fn refresh(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let of = "refreshSessions.refreshSessionsFromClient";
@@ -416,8 +431,7 @@ pub fn end_all(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if all.is_empty() && cx.arg.items().next().is_some() {
         return Ok(());
     }
-    // whose sessions, and which one of theirs
-    let mut who: Vec<(Vec<u8>, Option<Vec<u8>>)> = vec![];
+    let mut who: Whose = vec![];
     for s in &all {
         let known: &[&[u8]] = if pattern { &[b"lsid", b"uid", b"users", b"roles"] } else { &[b"user", b"db"] };
         if let Some(x) = iter(s.v).find(|x| !known.contains(&x.key)) {
@@ -439,6 +453,9 @@ pub fn end_all(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         // the users and roles of a pattern say in whose name to kill, not what
         for (list, name) in [("users", "user"), ("roles", "role")].iter().filter(|_| pattern) {
             let Some(l) = get(s.v, list.as_bytes()) else { continue };
+            if cx.need(On::Cluster, "impersonate").is_err() {
+                return err(UNAUTHORIZED, "Not authorized to impersonate in killAllSessionsByPattern");
+            }
             if l.t != ARRAY {
                 return err(TYPE, format!("BSON field '{of}.{list}' is the wrong type '{}', expected type 'array'", type_name(l.t)));
             }
@@ -454,7 +471,5 @@ pub fn end_all(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if who.is_empty() && !(all.is_empty() || pattern) {
         return Ok(());
     }
-    let hit = |uid: &[u8], id: &[u8]| who.is_empty() || who.iter().any(|(u, i)| *u == uid && i.as_ref().is_none_or(|i| *uuid_of(i) == *id));
-    stop(cx, &|users, id| hit(&txn::user_of(users), uuid_of(id)), &|k| hit(&k[16..], &k[..16]));
-    Ok(())
+    stop(cx, &who)
 }

@@ -317,6 +317,13 @@ impl Index {
     pub fn tells(&self, m: &M, lo: &[u8], hi: &[u8]) -> bool {
         !self.multikey && self.leads(m, lo, hi)
     }
+    /// What is left to ask of the documents of an index that holds only some, when these are known to meet a part of a filter. None: all.
+    pub fn beyond(&self, m: &M) -> Option<M> {
+        let (_, held) = self.def.partial.as_ref().filter(|_| collation::current().is_none())?;
+        let same = |a: &M, b: &M| matches!((a, b), (M::Path(p, _), M::Path(q, _)) if p.s == q.s) && format!("{a:?}") == format!("{b:?}");
+        let (told, rest): (Vec<&M>, Vec<&M>) = m.conjuncts().iter().partition(|m| held.conjuncts().iter().any(|h| same(m, h)));
+        (!told.is_empty()).then(|| M::And(rest.into_iter().cloned().collect()))
+    }
     /// The same where arrays give documents several keys: does each of those keys stand for a match, though maybe not for another one?
     pub fn leads(&self, m: &M, lo: &[u8], hi: &[u8]) -> bool {
         self.done()
@@ -327,7 +334,7 @@ impl Index {
             && matches!(self.def.kind, Kind::Plain)
             && !matches!(m, M::True)
             && !self.def.key.iter().any(|(p, _)| p.numbered())
-            && bounds::tests(self, m, lo, hi).is_some_and(|t| t.is_empty())
+            && bounds::tests(self, self.beyond(m).as_ref().unwrap_or(m), lo, hi).is_some_and(|t| t.is_empty())
     }
     /// Does one key of a document tell whether it matches? Items of an array may meet two conditions between them, and what no item
     /// may be takes all of them to tell.
@@ -524,7 +531,12 @@ impl Def {
         Ok(k)
     }
     fn plain_keys(&self, doc: &[u8], k: &mut Keys) -> Res<()> {
-        joint::follow(doc, &self.key, &mut Making { def: self, k })
+        let made = joint::follow(doc, &self.key, &mut Making { def: self, k });
+        match (&self.kind, &made) {
+            // a hashed index takes no array at all, and names the first field that has one
+            (Kind::Hashed, Err(e)) if e.code == CANNOT_INDEX_PARALLEL_ARRAYS => self.key.chunks(1).try_for_each(|one| joint::follow(doc, one, &mut Making { def: self, k })),
+            _ => made,
+        }
     }
     /// The values of a document's fields that gave this key, as a document.
     pub fn values_of(&self, doc: &[u8], key: &[u8]) -> Option<Vec<u8>> {
@@ -549,15 +561,16 @@ struct Making<'a> {
     k: &'a mut Keys,
 }
 impl Joint for Making<'_> {
-    fn array(&mut self, parts: &[Part], a: &El) -> Res<()> {
+    fn array(&mut self, parts: &[Part]) -> Res<()> {
         let (def, k) = (self.def, &mut *self.k);
         if let Kind::Hashed = def.kind {
             let deep = parts.iter().zip(&def.key).find(|(p, _)| p.e.t == ARRAY).map_or(String::new(), |(p, (path, _))| path.s.split('.').take(path.segs.len() - p.rest.len()).collect::<Vec<_>>().join("."));
             return err(16766, format!("Error: hashed indexes do not currently support array values. Found array at path: {deep}"));
         }
-        k.multikey = true;
-        k.arrays.resize(def.key.len(), 0);
-        for (i, p) in parts.iter().enumerate().filter(|(_, p)| p.through(a)) {
+        // one that names its place in an array has a single value
+        for (i, p) in parts.iter().enumerate().filter(|(_, p)| p.through()) {
+            k.multikey = true;
+            k.arrays.resize(def.key.len(), 0);
             k.arrays[i] |= 1 << (def.key[i].0.segs.len() - p.rest.len()).min(63);
         }
         Ok(())

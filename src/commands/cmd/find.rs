@@ -6,7 +6,7 @@ use crate::commands::cmd::aggregate::open_agg;
 use crate::commands::cmd::args::{collate, hint, natural, sort};
 use crate::commands::cmd::context::{Cx, list};
 use crate::commands::cmd::cursors::{Kind, open_cursor};
-use crate::commands::cmd::writes::fits;
+use crate::commands::cmd::writes::{fits, has};
 use crate::engine::distinct;
 use crate::engine::exec::{self, Cursor, Query, find_any};
 use crate::language::sort_key;
@@ -75,12 +75,7 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
     let (sort, by) = meta::knowing(known, || meta::asking(|| sort(b, "sort")))?;
     let sorted = if sort.is_empty() { 0 } else { meta::SORT };
     let (proj, asks) = meta::knowing(known | sorted | meta::FIND, || meta::asking(|| projection(b, &vars)))?;
-    if (filter.computes() || asks_expr(opt_doc(b, "filter"))) && proj.as_ref().is_some_and(Proj::positional) {
-        return err(QUERY_FEATURE_NOT_ALLOWED, "$expr is not allowed in this context");
-    }
-    if filter.scripts() && proj.as_ref().is_some_and(Proj::positional) {
-        return bad("$where is not allowed in this context");
-    }
+    fits_positional(&filter, get(b, b"filter"), &proj)?;
     let (skip, limit) = (opt_int(b, "skip", 0), opt_int(b, "limit", 0));
     natural(&sort, b)?;
     let keys = opt_bool(b, "returnKey", false);
@@ -101,9 +96,17 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
     }
     Ok((q, if keys { sort_keys(opt_doc(b, "projection"))? } else { proj }))
 }
-/// Is there an $expr, even one that is always true?
-fn asks_expr(filter: &[u8]) -> bool {
-    iter(filter).any(|e| e.key == b"$expr" || matches!(e.key, b"$and" | b"$or" | b"$nor") && e.items().any(|x| x.t == DOC && asks_expr(x.v)))
+/// A projection of the item that matched needs a filter that can tell which one that is. `raw`: the filter as it was written.
+pub(super) fn fits_positional(filter: &M, raw: Option<El>, proj: &Option<Proj>) -> Res<()> {
+    if !proj.as_ref().is_some_and(Proj::positional) {
+        return Ok(());
+    }
+    for (op, there) in [("$expr", filter.computes()), ("$jsonSchema", false)] {
+        if there || has(raw, op.as_bytes()) {
+            return err(QUERY_FEATURE_NOT_ALLOWED, format!("{op} is not allowed in this context"));
+        }
+    }
+    if filter.scripts() { bad("$where is not allowed in this context") } else { Ok(()) }
 }
 /// What returnKey leaves of a projection: the fields that show the sort key.
 fn sort_keys(projection: &[u8]) -> Res<Option<Proj>> {
@@ -168,7 +171,9 @@ pub(super) fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     if tail {
         can_follow(&q, single)?;
-        q.hint = Some(doc(|o| o.doc("", &doc(|o| o.i32("$natural", 1)))));
+        let back = q.hint.as_ref().and_then(|h| get(h, b"")).filter(|h| h.t == DOC).and_then(|h| get(h.v, b"$natural")).is_some_and(|n| n.as_f64() < 0.0);
+        q.hint = Some(doc(|o| o.doc("", &doc(|o| o.i32("$natural", if back { -1 } else { 1 })))));
+        q.bounds = None; // no index is used
     }
     let batch = opt_int(b, "batchSize", 101);
     fits(&q.filter, coll.as_deref(), &ns, true)?;
@@ -272,6 +277,8 @@ fn can_follow(q: &Query, single: bool) -> Res<()> {
 /// Gives f the documents of a view, or the buckets of a time series, that match, until it says stop.
 pub(super) fn through(cx: &mut Cx, c: &Arc<Coll>, m: M, f: &mut dyn FnMut(&[u8]) -> Res<bool>) -> Res<()> {
     cx.run.heavy()?;
+    // one that counts or collects comes last
+    super::aggregate::long(cx, Some(c.clone()), 1 + usize::from(!matches!(m, M::True)), 7749501)?;
     let mut env = cx.srv.env(&mut cx.run, cx.db);
     let mut a = match Buckets::of(env.db, c, shard::narrow(M::True), env.run)? {
         Some(b) => Agg::follow(Box::new(b), vec![Stage::Match(m)])?,

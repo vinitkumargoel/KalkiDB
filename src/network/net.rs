@@ -73,6 +73,8 @@ struct Worker {
     lent: Mutex<Lent>,
     /// That has taken longer than a [TICK]: the disk holds it up, most likely.
     stuck: AtomicBool,
+    /// It waits for something to do.
+    rests: AtomicBool,
     /// Has no clients of its own, only those of loops that are stuck.
     spare: bool,
 }
@@ -128,6 +130,8 @@ impl Drop for Place<'_> {
         self.0.fetch_sub(1, Relaxed);
     }
 }
+/// When a loop was busy for so long, those who had to wait meanwhile go to a loop that has nothing to do.
+const LONG: Duration = Duration::from_micros(500);
 /// How long the commands of one client may take in a row.
 const TURN: Duration = Duration::from_millis(1);
 /// One event loop with its connections.
@@ -162,6 +166,8 @@ struct Loop {
     /// Those with more to do that have had their turn.
     ready: Vec<usize>,
     all: Vec<Arc<Worker>>,
+    /// The client whose command just took long, so that others had to wait.
+    held: Option<u64>,
     rounds: u32,
     /// Times in a row that looking for the next message before sleeping was in vain.
     vain: u32,
@@ -175,6 +181,10 @@ struct Loop {
     watched: Arc<AtomicBool>,
     /// It is sending replies that are no longer in `sends`, so their connections have to stay.
     sending: bool,
+}
+/// The connection that an event is about.
+fn client(e: &sys::Event) -> Option<u64> {
+    Some(e.token()).filter(|t| *t < LISTENER)
 }
 /// Takes one new connection. False: there is none, or it failed.
 fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server, strangers: &Arc<Strangers>) -> bool {
@@ -282,7 +292,7 @@ fn workers(threads: usize) -> io::Result<Vec<Arc<Worker>>> {
     let work = if cores == 1 { threads } else { threads.min(cores) };
     let one = |i| {
         let ep = Events::new(WAKE)?;
-        Ok(Arc::new(Worker { ep, inbox: Mutex::default(), moved: Mutex::default(), parked: AtomicBool::new(false), asleep: AtomicBool::new(false), rung: AtomicBool::new(false), conns: AtomicUsize::new(0), pushes: AtomicU64::new(0), lent: Mutex::default(), stuck: AtomicBool::new(false), spare: i >= work }))
+        Ok(Arc::new(Worker { ep, inbox: Mutex::default(), moved: Mutex::default(), parked: AtomicBool::new(false), asleep: AtomicBool::new(false), rung: AtomicBool::new(false), conns: AtomicUsize::new(0), pushes: AtomicU64::new(0), lent: Mutex::default(), stuck: AtomicBool::new(false), rests: AtomicBool::new(false), spare: i >= work }))
     };
     (0..threads).map(one).collect()
 }
@@ -300,7 +310,7 @@ fn loops(srv: &Arc<Server>, all: &[Arc<Worker>], pool: &Arc<Pool>, listeners: Ve
     let (listeners, baton, watched, lookout) = (Arc::new(listeners), Arc::new(Baton::new(all.len())), Arc::new(AtomicBool::new(false)), Arc::new(Lookout::new()));
     let start = |(at, me): (usize, &Arc<Worker>)| {
         let guard = me.spare.then(|| Guard { last: Instant::now(), seen: vec![0; all.len()], calm: 0 });
-        let mut l = Loop { me: me.clone(), at, baton: baton.clone(), srv: srv.clone(), pool: pool.clone(), stats: srv.thread_stats(), conns: vec![], rbuf: vec![0; RBUF], out: vec![], sends: vec![], parked: vec![], reads: vec![], asleep: vec![], next: Instant::now(), away: 0, news: 0, calm: vec![], turn: 0, first: Instant::now(), owed: vec![], ready: vec![], all: all.to_vec(), rounds: 0, vain: 0, slow: None, lookout: lookout.clone(), strangers: strangers.clone(), guard, watched: watched.clone(), sending: false };
+        let mut l = Loop { me: me.clone(), at, baton: baton.clone(), srv: srv.clone(), pool: pool.clone(), stats: srv.thread_stats(), conns: vec![], rbuf: vec![0; RBUF], out: vec![], sends: vec![], parked: vec![], reads: vec![], asleep: vec![], next: Instant::now(), away: 0, news: 0, calm: vec![], turn: 0, first: Instant::now(), owed: vec![], ready: vec![], all: all.to_vec(), held: None, rounds: 0, vain: 0, slow: None, lookout: lookout.clone(), strangers: strangers.clone(), guard, watched: watched.clone(), sending: false };
         let listeners = listeners.clone();
         std::thread::Builder::new().name(format!("loop{at}")).stack_size(STACK).spawn(move || l.run(listeners))
     };

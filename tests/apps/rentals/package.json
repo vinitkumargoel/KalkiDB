@@ -1,0 +1,7 @@
+{
+  "name": "rentals",
+  "private": true,
+  "type": "module",
+  "description": "A holiday rental marketplace that runs on MongoDB and on KalkiDB",
+  "dependencies": { "mongodb": "8.0.0" }
+}

@@ -195,6 +195,28 @@ fn tell_all(m: &Mesh, shards: &[String], b: &[u8]) {
     crate::base::work::aside(Duration::from_secs(5), || router::send_all(m, &to, false));
 }
 
+/// Ends the open transactions of sessions that are killed: here, and on the shards, which look for them by `pattern`.
+pub fn kill(cx: &mut Cx, which: &dyn Fn(&Key) -> bool, pattern: &[u8]) -> Res<()> {
+    cx.run.heavy()?;
+    let m = cx.srv.cluster();
+    // (not with the list locked: a statement of theirs may hold one of them for long)
+    let mine: Vec<_> = m.txns.0.lock().unwrap().iter().filter(|(k, _)| which(k)).map(|(_, t)| t.clone()).collect();
+    for t in mine {
+        let mut t = t.lock().unwrap();
+        if t.state == State::Open {
+            t.state = State::Aborted;
+        }
+    }
+    let b = doc(|o| {
+        o.raw(ARRAY, b"killAllSessionsByPattern", pattern);
+        m.put_common(o, "admin");
+    });
+    router::know_shards(m)?;
+    let shards = m.shards();
+    let to: Vec<(&str, Vec<u8>)> = shards.iter().map(|s| (&s[..], b.clone())).collect();
+    router::send_all(m, &to, false).into_iter().try_for_each(|r| r.and_then(mesh::good).map(|_| ()))
+}
+
 /// A command on its way to a shard as that has to get it. True: it opens the transaction there.
 pub fn dress<'a>(shard: &str, body: &'a [u8]) -> (Cow<'a, [u8]>, bool) {
     let Some(t) = now().filter(|_| get(body, b"autocommit").is_some()) else { return (body.into(), false) };

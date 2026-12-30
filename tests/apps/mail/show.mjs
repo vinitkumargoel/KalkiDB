@@ -1,0 +1,6 @@
+// Prints where two answers part, from a file that run.mjs or fuzz.mjs wrote.  node show.mjs <file> [how many] [kind]
+import { readFileSync } from "node:fs";
+const [, , file, many = 10, kind] = process.argv, short = (v) => { const s = JSON.stringify(v) ?? "nothing"; return s.length > 260 ? s.slice(0, 260) + "…" : s; };
+function walk(a, b, at, out) { if (out.length > 3 || JSON.stringify(a) === JSON.stringify(b)) return; if (a && b && typeof a === "object" && typeof b === "object" && Array.isArray(a) === Array.isArray(b)) { const k = Object.keys(a), l = Object.keys(b); if (!Array.isArray(a) && k.join() !== l.join()) return out.push(`${at}: fields ${short(k)} | ${short(l)}  ${short(a)} | ${short(b)}`); if (Array.isArray(a) && a.length !== b.length) out.push(`${at}: ${a.length} | ${b.length} items`); for (const x of new Set([...k, ...l])) walk(a[x], b[x], `${at}.${x}`, out); } else out.push(`${at}: ${short(a)} | ${short(b)}`); }
+const lines = readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((x) => !kind || x.kind === kind);
+for (const x of lines.slice(0, +many)) { const o = []; walk(x.mongodb, x.kalkidb, "", o); console.log(`\n[${x.kind}] ${x.name ?? ""} n=${JSON.stringify(x.n)} ${JSON.stringify(x.op).slice(0, 900)}`); (o.length ? o : [short(x.first)]).forEach((l) => console.log("   ", l)); }

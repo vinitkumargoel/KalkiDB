@@ -19,6 +19,7 @@ struct Command {
     now: Cell<i64>,
     /// The time of the replica set when the command began; 0 on a single server.
     cluster: Cell<u64>,
+    in_txn: Cell<bool>,
     /// The bytes of the constants that a command has worked out so far, and which command that is.
     settled: Cell<(u64, usize)>,
 }
@@ -31,6 +32,8 @@ struct Reading {
     stored: Cell<Stored>,
     /// Is it in a stage that MongoDB's newer engine runs? See `slots.rs`.
     slots: Cell<bool>,
+    /// Is it in a pipeline that updates documents?
+    updates: Cell<bool>,
     /// May the filter being read have a $where? If not, why.
     no_where: Cell<Option<&'static str>>,
     /// What the stages read so far tell the next one, and what the parts read so far ask for: bits of `meta.rs`.
@@ -54,13 +57,14 @@ struct Around {
     fault: RefCell<Fold>,
 }
 thread_local! {
-    static COMMAND: Command = const { Command { now: Cell::new(0), cluster: Cell::new(0), settled: Cell::new((0, 0)) } };
+    static COMMAND: Command = const { Command { now: Cell::new(0), cluster: Cell::new(0), in_txn: Cell::new(false), settled: Cell::new((0, 0)) } };
     static READING: Reading = const {
         Reading {
             apart: Cell::new(false),
             early: Cell::new(false),
             stored: Cell::new(Stored::No),
             slots: Cell::new(false),
+            updates: Cell::new(false),
             no_where: Cell::new(Some(NO_WHERE)),
             known: Cell::new(0),
             joined: Cell::new(!0),
@@ -109,6 +113,13 @@ pub fn set_cluster_time(ts: u64) {
 pub fn cluster_time() -> u64 {
     COMMAND.with(|c| c.cluster.get())
 }
+/// Says whether the command that is starting belongs to a transaction, where some stages can't be.
+pub fn set_in_txn(on: bool) {
+    COMMAND.with(|c| c.in_txn.set(on));
+}
+pub fn in_txn() -> bool {
+    COMMAND.with(|c| c.in_txn.get())
+}
 /// The bytes of a timestamp for this moment, each one later than the last.
 pub fn stamp() -> [u8; 8] {
     // no two may be equal, whichever thread asks and for whichever database
@@ -120,6 +131,13 @@ pub fn stamp() -> [u8; 8] {
         last = l;
     }
     new(last).to_le_bytes()
+}
+/// Reads something that is part of an update.
+pub fn updating<T>(f: impl FnOnce() -> T) -> T {
+    during(|r| &r.updates, true, f).0
+}
+pub fn updates() -> bool {
+    READING.with(|r| r.updates.get())
 }
 /// The bytes of constants that this command has worked out.
 fn settled() -> usize {

@@ -46,6 +46,8 @@ pub(super) struct Parser {
     pub(super) ucp: bool,
     pub(super) nl: Nl,
     pub(super) accepts: bool,
+    /// The pattern names a line feed or a carriage return: it may want to begin between the two.
+    pub(super) names_newline: bool,
     /// A complaint that waits until the whole pattern is read.
     pub(super) late: Option<&'static str>,
 }
@@ -59,7 +61,7 @@ impl Parser {
     pub(super) fn new(pat: &str, opts: &str) -> Parser {
         let has = |c| opts.contains(c);
         let o = Opts { i: has('i'), m: has('m'), s: has('s'), x: has('x'), ..Opts::default() };
-        Parser { s: pat.chars().collect(), i: 0, o, groups: 0, names: vec![], sets: vec![], depth: 0, ucp: false, nl: Nl::Lf, accepts: false, late: None }
+        Parser { s: pat.chars().collect(), i: 0, o, groups: 0, names: vec![], sets: vec![], depth: 0, ucp: false, nl: Nl::Lf, accepts: false, names_newline: false, late: None }
     }
     /// The tree of the whole pattern, with groups as numbers.
     pub(super) fn whole(&mut self) -> R<Node> {
@@ -255,6 +257,7 @@ impl Parser {
             if self.take("\\Q") {
                 while self.peek().is_some() && !self.looking("\\E") {
                     v.push(Node::Char(self.s[self.i], self.o.i));
+                    self.names_newline |= matches!(self.s[self.i], '\r' | '\n');
                     self.i += 1;
                 }
                 if let Some(n) = v.pop() {
@@ -264,6 +267,7 @@ impl Parser {
                 continue;
             }
             let Some(a) = self.atom()? else { continue };
+            self.names_newline |= matches!(a, Node::Char('\r' | '\n', _));
             v.push(self.quant(a)?);
         }
         Ok(Node::Seq(v))
@@ -284,6 +288,8 @@ impl Parser {
             return e(NO_QUANT);
         }
         self.i += 1;
+        // comments may stand before the sign that makes it lazy or possessive too
+        self.skip()?;
         let how = if self.eat('+') {
             How::Possessive
         } else if self.eat('?') != self.o.ungreedy {

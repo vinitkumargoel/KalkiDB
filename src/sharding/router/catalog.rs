@@ -1,6 +1,6 @@
 //! Commands about collections, indexes and what is known of them.
 use crate::base::err::*;
-use crate::commands::cmd::{self, Kind};
+use crate::commands::cmd::{self, Cx, Kind};
 use crate::commands::rights;
 use crate::sharding::permit;
 use crate::language::query::M;
@@ -10,10 +10,139 @@ use crate::sharding::{cluster, mesh};
 use crate::types::bson::*;
 use crate::types::show;
 use super::merge::open;
-use super::send::{R, copy, have_db, pass_on, repeat};
+use super::send::{R, copy, have_db, know_shards, pass_on, placed, repeat, route};
 use super::LONG;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// All that the config servers keep in this collection.
+fn kept(cx: &mut Cx, coll: &str) -> Res<Vec<Vec<u8>>> {
+    let sort = doc(|o| o.doc("$sort", &doc(|o| o.i32("_id", 1))));
+    let mut a = super::pipeline::far(cx.srv, "config", coll, vec![sort], EMPTY, &[], 0)?;
+    let mut o = vec![];
+    a.all(&mut cx.srv.env(&mut cx.run, "config"), &mut o)?;
+    Ok(crate::pipeline::docs::docs(&o).map(<[u8]>::to_vec).collect())
+}
+/// What $shardedDataDistribution gives: how many documents each shard has of each sharded collection.
+pub fn spread(cx: &mut Cx) -> Res<Vec<u8>> {
+    let mut out = vec![];
+    let m = cx.srv.cluster();
+    for c in kept(cx, "collections")? {
+        let ns = opt_str(&c, "_id").unwrap_or("");
+        let Some((db, coll)) = ns.split_once('.') else { continue };
+        let all = repeat(m, &[ns], true, || {
+            let r = placed(m, ns)?;
+            let Some(t) = r.sharded() else { return Ok(vec![]) };
+            let body = doc(|o| {
+                o.str("collStats", coll);
+                r.stamp(o);
+                m.put_common(o, db);
+            });
+            let to: Vec<(&str, Vec<u8>)> = t.owners().into_iter().map(|s| (s, body.clone())).collect();
+            super::send::send_all(m, &to, true).into_iter().zip(&to).map(|(d, (s, _))| Ok((s.to_string(), mesh::good(d?)?))).collect()
+        })?;
+        if all.is_empty() {
+            continue;
+        }
+        let d = out.begin();
+        out.str("ns", ns);
+        let a = out.begin_el(ARRAY, b"shards");
+        for (i, (s, d)) in all.iter().enumerate() {
+            let n = |k: &str| opt_int(d, k, 0);
+            let (away, each) = (n("numOrphanDocs"), n("avgObjSize"));
+            let x = out.begin_el(DOC, &idx(i));
+            out.str("shardName", s);
+            out.int("numOrphanedDocs", away);
+            out.int("numOwnedDocuments", (n("count") - away).max(0));
+            out.int("ownedSizeBytes", (n("count") - away).max(0) * each);
+            out.int("orphanedSizeBytes", away * each);
+            out.end(x);
+        }
+        out.end(a);
+        out.end(d);
+    }
+    Ok(out)
+}
+/// What $listClusterCatalog gives: the collections of this database, or of all when it is asked from admin, each as the shard
+/// tells of it where it is.
+pub fn everywhere(cx: &mut Cx, want: &[u8]) -> Res<Vec<u8>> {
+    let m = cx.srv.cluster();
+    know_shards(m)?;
+    let places = kept(cx, "collections")?;
+    let size = kept(cx, "settings")?.iter().find(|d| opt_str(d, "_id") == Some("chunksize")).map_or(128, |d| opt_int(d, "value", 128));
+    let ask = doc(|o| {
+        o.i32("aggregate", 1);
+        o.raw(ARRAY, b"pipeline", &V::array([V::own(DOC, doc(|o| o.doc("$listClusterCatalog", EMPTY)))]).b);
+        o.doc("cursor", &doc(|o| o.i32("batchSize", i32::MAX)));
+        m.put_common(o, cx.db);
+    });
+    let mut out = vec![];
+    let names = m.shards();
+    let sets = names.iter().map(|n| m.set(n).map(|s| (Some(&n[..]), s))).chain([m.config().map(|s| (None, s))]);
+    for set in sets {
+        let (shard, set) = set?;
+        let mut d = set.ask(&ask, LONG)?;
+        loop {
+            let c = opt_doc(&d, "cursor");
+            for e in get(c, b"firstBatch").or(get(c, b"nextBatch")).iter().flat_map(|a| a.items()) {
+                let (ns, db) = (opt_str(e.v, "ns").unwrap_or(""), opt_str(e.v, "db").unwrap_or(""));
+                // config servers and shards both have collections of these names for themselves
+                let own = matches!(db, "config" | "admin");
+                let known = places.iter().find(|p| opt_str(p, "_id") == Some(ns));
+                if db == "local" || known.is_none() && own != shard.is_none() {
+                    continue;
+                }
+                let r = route(m, ns)?;
+                let mut at: Vec<&str> = match &r.table {
+                    Some(t) => t.owners(),
+                    None if own => vec!["config"],
+                    None if r.home.is_some() => vec![r.seat()],
+                    None => continue,
+                };
+                if let Some(h) = r.home.as_ref() {
+                    at.sort_by_key(|s| **s != *h.primary);
+                }
+                if at.first().is_none_or(|a| *a != shard.unwrap_or("config")) {
+                    continue;
+                }
+                let x = out.begin();
+                iter(e.v).filter(|e| e.key != b"sharded").for_each(|e| out.el(&e));
+                out.bool("sharded", r.sharded().is_some());
+                if opt_bool(want, "tracked", false) {
+                    out.bool("tracked", r.table.is_some());
+                }
+                if let Some(t) = r.sharded() {
+                    out.doc("shardKey", &t.key.doc);
+                }
+                if opt_bool(want, "shards", false) {
+                    out.raw(ARRAY, b"shards", &V::array(at.iter().map(|s| V::str(s))).b);
+                }
+                if let Some(c) = known.filter(|_| r.sharded().is_some() && opt_bool(want, "balancingConfiguration", false)) {
+                    let (on, may) = (!opt_bool(c, "noBalance", false), opt_bool(c, "permitMigrations", true));
+                    out.bool("balancingEnabled", on && may);
+                    let y = out.begin_el(DOC, b"balancingEnabledReason");
+                    out.bool("enableBalancing", on);
+                    out.bool("allowMigrations", may);
+                    out.end(y);
+                    out.bool("autoMergingEnabled", opt_bool(c, "enableAutoMerge", true));
+                    out.int("chunkSize", get(c, b"maxChunkSizeBytes").map_or(size, |_| opt_int(c, "maxChunkSizeBytes", 0) >> 20));
+                }
+                out.end(x);
+            }
+            let id = opt_int(c, "id", 0);
+            if id == 0 {
+                break;
+            }
+            let more = doc(|o| {
+                o.i64("getMore", id);
+                o.str("collection", "$cmd.aggregate");
+                m.put_common(o, cx.db);
+            });
+            d = set.ask(&more, LONG)?;
+        }
+    }
+    Ok(out)
+}
 
 // ---- collections, indexes and what is known of them ----
 
@@ -201,7 +330,14 @@ impl<'a> R<'a, '_> {
                 return Ok(vec![(r.seat().to_string(), self.one(r.seat(), self.body(&r, &[], |_| ()), false)?)]);
             }
             // also those that have no chunk of it now, but may get one that is on its way
-            let body = self.body(&r, &[], |o| o.bool("_there", true));
+            let body = self.body(&r, &[], |o| {
+                o.bool("_there", true);
+                if self.cx.name == "dropIndexes"
+                    && let Some(t) = r.sharded()
+                {
+                    o.doc("_key", &t.key.doc); // an index for it stays
+                }
+            });
             let shards = self.m.shards();
             let to: Vec<_> = shards.iter().map(|s| (&s[..], body.clone())).collect();
             let (mut all, mut without) = (vec![], vec![]);
@@ -260,30 +396,38 @@ impl<'a> R<'a, '_> {
     }
     pub(super) fn drop_indexes(&mut self, o: &mut Vec<u8>) -> Res<()> {
         self.everywhere(o, false, |me, r, t| {
-            let bare = doc(|o| {
-                o.str("listIndexes", me.cx.arg.as_str().unwrap_or(""));
-                r.stamp(o);
-                me.m.put_common(o, me.cx.db);
-            });
+            let which = get(me.cx.body, b"index").unwrap_or(El::MISSING);
+            let goes = |i: &[u8]| named(i, &which) || which.t == ARRAY && which.items().any(|e| named(i, &e));
+            if me.loses(r, t, goes)? { err(CANNOT_DROP_SHARD_KEY_INDEX, "Cannot drop the only compatible index for this collection's shard key") } else { Ok(()) }
+        })
+    }
+    pub(super) fn coll_mod(&mut self, o: &mut Vec<u8>) -> Res<()> {
+        self.everywhere(o, false, |me, r, t| {
+            let x = opt_doc(me.cx.body, "index");
+            let which = get(x, b"name").or_else(|| get(x, b"keyPattern")).unwrap_or(El::MISSING);
+            if opt_bool(x, "hidden", false) && me.loses(r, t, |i| named(i, &which))? { err(INVALID_OPTIONS, "Can't hide the only compatible index for this collection's shard key") } else { Ok(()) }
+        })
+    }
+    /// Would some shard have no index for the shard key without those that go? The shards need not have the same ones: a unique index
+    /// may have failed on some.
+    fn loses(&self, r: &Route, t: &Table, goes: impl Fn(&[u8]) -> bool) -> Res<bool> {
+        let bare = doc(|o| {
+            o.str("listIndexes", self.cx.arg.as_str().unwrap_or(""));
+            r.stamp(o);
+            self.m.put_common(o, self.cx.db);
+        });
+        for at in t.owners() {
             // to take a failure for an empty list would let anything pass
-            let list = match me.one(t.owners()[0], bare, false) {
-                Err(e) if e.code == NS_NOT_FOUND => vec![],
+            let list = match self.one(at, bare.clone(), false) {
+                Err(e) if e.code == NS_NOT_FOUND => continue,
                 r => r?,
             };
-            let all: Vec<Vec<u8>> = mesh::batch(&list).map(<[u8]>::to_vec).collect();
-            let which = get(me.cx.body, b"index").unwrap_or(El::MISSING);
-            let named = |i: &[u8], e: &El| match e.t {
-                DOC => opt_doc(i, "key") == e.v,
-                _ => opt_str(i, "name") == e.as_str(),
-            };
-            let goes = |i: &[u8]| opt_str(i, "name") != Some("_id_") && (named(i, &which) || which.t == ARRAY && which.items().any(|e| named(i, &e)));
-            let serves = |i: &&Vec<u8>| cluster::serves(i, &t.key.doc);
-            let only_id = iter(&t.key.doc).count() == 1 && get(&t.key.doc, b"_id").is_some_and(|e| e.t != STR);
-            if which.as_str() != Some("*") && !only_id && all.iter().filter(serves).any(|i| goes(i)) && !all.iter().filter(serves).any(|i| !goes(i)) {
-                return err(CANNOT_DROP_SHARD_KEY_INDEX, "Cannot drop the only compatible index for this collection's shard key");
+            let mut good = mesh::batch(&list).filter(|i| cluster::serves(i, &t.key.doc) && !opt_bool(i, "hidden", false)).peekable();
+            if good.peek().is_some() && good.all(|i| opt_str(i, "name") != Some("_id_") && goes(i)) {
+                return Ok(true);
             }
-            Ok(())
-        })
+        }
+        Ok(false)
     }
     pub(super) fn list_collections(&mut self, o: &mut Vec<u8>) -> Res<()> {
         let db = self.cx.db.to_string();
@@ -547,4 +691,8 @@ impl<'a> R<'a, '_> {
         }
         Ok(())
     }
+}
+/// Is this index, as listIndexes tells of it, the one with this name or key?
+fn named(i: &[u8], e: &El) -> bool {
+    if e.t == DOC { opt_doc(i, "key") == e.v } else { opt_str(i, "name") == e.as_str() }
 }

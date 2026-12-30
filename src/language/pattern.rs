@@ -6,7 +6,7 @@ use crate::types::bson::*;
 use crate::base::err::*;
 use crate::language::expr::{self, Ctx, Ex};
 use crate::language::ops::{Call, Op, Read, Wrong, fault, named};
-use crate::regexes::Regex;
+use crate::regexes::{Regex, endless};
 use crate::language::string::{add, count, width};
 use crate::types::search::find;
 use crate::base::work;
@@ -149,8 +149,13 @@ fn regex<'a>(c: &Call, a: &mut [V<'a>], none: V<'a>, f: impl Fn(&Regex, &str) ->
         return err(51104, format!("{op} needs 'input' to be of type string"));
     }
     let Some(r) = r else { return Ok(none) };
+    endless();
     let v = f(r, text(op, a[0].el().str_bytes())?)?;
     work::check()?;
+    // a query takes this for no match
+    if endless() {
+        return err(REGEX_LIMIT, format!("Error occurred while executing the regular expression in {op}. Result code: nested recursion at the same subject position"));
+    }
     Ok(v)
 }
 type Groups = Vec<Option<(usize, usize)>>;

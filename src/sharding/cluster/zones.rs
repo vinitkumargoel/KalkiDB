@@ -6,7 +6,7 @@ use crate::sharding::mesh;
 use crate::types::bson::*;
 use crate::types::show::json;
 use super::chunks::fits;
-use super::collections::{check_ns, filled, indexes, listed, serves};
+use super::collections::{Zone, check_ns, filled, indexes, listed, serves};
 use super::{Boss, Hold, SHORT, alter, set, unset, with_id};
 
 // ---- zones and the balancer ----
@@ -86,15 +86,19 @@ pub(super) fn zone_range(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     boss.write(&set(
         "tags",
         &doc(|o| o.raw(OID, b"_id", &id)),
-        &doc(|o| {
-            o.raw(OID, b"_id", &id);
-            o.str("ns", ns);
-            o.doc("min", &min);
-            o.doc("max", &max);
-            o.str("tag", zone);
-        }),
+        &zone_doc(&id, ns, &(min, max, zone.to_string())),
     ))
     .map(|_| ())
+}
+/// The range of a zone as it is written down.
+pub(super) fn zone_doc(id: &[u8], ns: &str, (min, max, zone): &Zone) -> Vec<u8> {
+    doc(|o| {
+        o.raw(OID, b"_id", id);
+        o.str("ns", ns);
+        o.doc("min", min);
+        o.doc("max", max);
+        o.str("tag", zone);
+    })
 }
 
 /// checkMetadataConsistency: does what the config servers say agree with what the shards have?
