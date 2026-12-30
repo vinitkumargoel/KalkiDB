@@ -119,6 +119,10 @@ impl Blobs {
         (t.pos, t.vol) = (HEADER, Some(v.clone()));
         Ok(v)
     }
+    /// So many bytes of files still fit on the disk before uploads are refused, and how large the disk is.
+    pub fn left(&self) -> Option<(u64, u64)> {
+        sys::disk(self.dir.parent().unwrap()).map(|(all, _, free)| (free.saturating_sub(spare(all)), all))
+    }
     /// How much may be written to win space: so much that the database doesn't notice. Where it has no room any more, nearly all.
     pub(super) fn room_to_clean(&self) -> u64 {
         let Some((all, _, free)) = sys::disk(self.dir.parent().unwrap()) else { return u64::MAX };

@@ -77,6 +77,30 @@ async function samples() {
 async function choose(p, paths) { const [c] = await Promise.all([p.waitForEvent("filechooser"), p.click("[data-act=upload]")]); await c.setFiles(paths) }
 const stored = (p, n) => p.waitForSelector(`.ups:has-text('${n} of ${n} file')`);
 const names = p => p.locator("main .col tbody tr td.cut:nth-child(2)").allTextContents();
+/** Has the page hear of file storage what `change` makes of the server's answers: states that take days, or a broken disk. It gets the
+ *  numbers of the look, the document of filesStatus and that of the health, and changes them. */
+const pretend = (p, change) => p.evaluate(change => {
+  const real = window.realFetch ??= window.fetch, f = eval(change);
+  let looks = 0;
+  window.fetch = async (url, o) => {
+    const asked = o?.body && /look|storage/.test(url) ? decode(o.body) : {}, status = "filesStatus" in asked, health = asked.do === "health", r = await real(url, o);
+    if (!status && !health) return r;
+    const d = { ...decode(new Uint8Array(await r.arrayBuffer())), ok: 1 };
+    f(status ? looks++ : looks, status ? d : null, health ? d : null);
+    return new Response(encode(d));
+  };
+}, `(${change})`);
+/** Traffic and requests of some programs, with one refusal of each kind that people meet. */
+const BUSY = (n, d) => {
+  if (!d) return;
+  const now = Date.now(), at = i => new Date(Math.floor(now / 1000) * 1000 - i * 1700), web = { key: "Website <b>of</b> the shop", id: "KALKIWEBSITE00000001", from: "10.0.0.7" }, app = { key: "Phone app", id: "KALKIPHONEAPP0000002", from: "10.0.0.9" };
+  const one = (i, who, what, bucket, file, status, code, bytesIn, bytesOut) => ({ at: at(i), ...who, what, bucket, file, status, ...code && { code }, millis: 1 + i % 7, bytesIn, bytesOut });
+  const wave = 40 + 25 * Math.sin(n / 5);
+  window.sum = { r: (window.sum?.r || 5000) + Math.round(wave), w: (window.sum?.w || 900) + Math.round(wave / 4), o: (window.sum?.o || 4e8) + wave * 4e5, i: (window.sum?.i || 1e8) + wave * 9e4 };
+  d.traffic = { since: new Date(now - now % 864e5), requests: sum.r + sum.w, reads: sum.r, writes: sum.w, lists: 40, deletes: 12, refused: 4, failed: 1, bytesIn: Math.round(sum.i), bytesOut: Math.round(sum.o), running: 2 };
+  d.recent = [one(0, web, "GET", "photos", "2026/heron.png", 200, "", 0, 48211), one(1, app, "PUT", "photos", "2026/cat.jpg", 403, "AccessDenied", 0, 280), one(2, { from: "10.0.0.31" }, "PUT", "invoices", "a.pdf", 403, "InvalidAccessKeyId", 0, 251), one(3, app, "PUT", "invoices", "2026/12/report.pdf", 200, "", 1843200, 0),
+    one(4, web, "PUT", "invoices", "<img src=x onerror=alert(1)>", 507, "InsufficientStorage", 0, 230), one(5, web, "HEAD", "photos", "none.png", 404, "", 0, 0), ...Array.from({ length: 60 }, (_, i) => one(6 + i, i % 3 ? web : app, "GET", "photos", `2026/${i}.png`, 200, "", 0, 9000 + 100 * i))];
+};
 
 const ended = p => { same(p.wrong, []); return p.context().close() };
 
@@ -800,6 +824,124 @@ const tests = {
     await ended(p);
   },
 
+  async "how file storage is doing, and why a request was refused"() {
+    const server = await serve("--auth", "--s3", `127.0.0.1:${await freePort()}`), p = await begin(server, "files"), files = await samples();
+    const tab = t => p.click(`[role=tab]:text-is('${t}')`), wrong = () => p.locator("#storehealth .bad, #storehealth .warn").allTextContents();
+    await tab("Overview");
+    await p.waitForSelector("text=There are no buckets yet");
+    await p.evaluate(async () => { for (const b of ["invoices", "photos", "empty"]) await askFiles("make", { bucket: b }); F.bucket = "photos" });
+    const put = (bucket, name, as = name) => p.evaluate(async ([bucket, key, b]) => { const r = await fetch(`/file?bucket=${bucket}&key=${encodeURIComponent(key)}`, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: Uint8Array.from(atob(b), c => c.charCodeAt(0)) }); if (!r.ok) throw Error(await r.text()) }, [bucket, as, Buffer.from(files.all[name]).toString("base64")]);
+    await put("photos", "large.bin", "2026/film.bin"); await put("photos", "heron.png", "2026/heron.png"); await put("invoices", "invoice.pdf", "2026/12/invoice.pdf");
+    // what the server says itself
+    await tab("Overview");
+    await p.waitForFunction(() => document.querySelector("#storetiles .tile b").textContent === "3");
+    same(await p.locator("#storebuckets tbody tr td:first-child").allTextContents().then(l => l.slice(0, 2)), ["photos", "invoices"]);
+    same([await p.textContent("#storestate"), await wrong()], ["All is well", []]);
+    // a program that gets a file with a link, and one that has no key
+    const link = await p.evaluate(async () => { const k = await askS3Keys("create", { label: "Shop", access: [{ bucket: "photos", level: "read" }] }); return s3Url() + (await askFiles("link", { bucket: "photos", key: "2026/heron.png", id: k.id, seconds: 600, host: new URL(s3Url()).host })).link });
+    const got = await fetch(link); await got.arrayBuffer();
+    same([got.status, (await fetch(link.split("?")[0])).status], [200, 403]);
+    await p.waitForFunction(() => document.querySelectorAll("#requests tr[data-act=request]").length === 2);
+    const rows = await p.locator("#requests tbody tr").allTextContents();
+    same([/None.*photos\/2026\/heron\.png403 AccessDenied/.test(rows[0]), /Shop.*photos\/2026\/heron\.png200/.test(rows[1])], [true, true]);
+    await p.click("#requests tr[data-act=request] >> nth=0");
+    await p.waitForSelector("#side:has-text('no signature')");
+    await p.shot("storage-real");
+    await p.click("[data-act=close]");
+    // traffic: the charts move, and hostile names stay names
+    await pretend(p, BUSY.toString());
+    await p.waitForFunction(() => O.live.length > 8 && document.querySelectorAll("#requests tbody tr").length === 66, null, { timeout: 20000 });
+    same(await p.locator("[data-chart=requests] path[stroke-width='2']").evaluateAll(l => l.map(x => x.getAttribute("d").length > 40)), [true, true]);
+    same([await p.locator("main img[src=x]").count(), /NaN|undefined|null/.test(await p.innerText("main"))], [0, false]);
+    await p.shot("storage-traffic");
+    // only what was refused, of one key, of one bucket
+    const shown = () => p.locator("#requests tbody tr").count();
+    await p.click("[data-act=reqbad]"); same(await shown(), 4);
+    await p.selectOption("[data-change=reqkey]", "KALKIPHONEAPP0000002"); same(await shown(), 1);
+    await p.selectOption("[data-change=reqbucket]", "invoices"); same(await p.textContent("#requests tbody"), "None of the last requests is like that.");
+    await p.selectOption("[data-change=reqbucket]", "photos");
+    await wait(2500);
+    same([await shown(), await p.locator("[data-act=reqbad]").isChecked(), await p.locator("[data-change=reqkey]").inputValue()], [1, true, "KALKIPHONEAPP0000002"]);
+    await p.click("#requests tr[data-act=request]");
+    await p.waitForSelector("#side:has-text('which buckets it may use')");
+    await p.shot("storage-refused");
+    await p.click("[data-act=close]");
+    // all that can go wrong, each with what to do
+    await pretend(p, `(n, d, h) => { (${BUSY})(n, d); if (d) { Object.assign(d, { damaged: 2, hurt: [{ bucket: "photos", key: "2026/heron.png" }], uploads: { count: 3, bytes: 73400320 }, deadBytes: 52428800 }); d.buckets = d.buckets.map(b => b.name === "photos" ? { ...b, most: { bytes: Math.round(Number(b.bytes) / 0.98) } } : b.name === "invoices" ? { ...b, most: { files: 1 } } : b) }
+      if (h) Object.assign(h, { left: 0, backup: { state: "failing", message: "The disk of the backup is full", savedUpTo: new Date(Date.now() - 7200000), secondsBehind: 7200 }, oldest: { bucket: "photos", key: "film.mov", at: new Date(Date.now() - 3 * 86400000) }, members: [{ name: "a:1", self: true, missing: 0, looking: false }, { name: "b:1", self: false, missing: 12, looking: false }, { name: "c:1", self: false }] }) }`);
+    await p.waitForSelector("#storestate:has-text('7 things to look at')", { timeout: 15000 });
+    same((await wrong()).sort(), ["2 damaged pieces of files", "Can't be reached", "No room, uploads are refused", "Lacks the content of 12 pieces", "Reached, uploads are refused", await p.locator("#storehealth .bad:has-text('Lacks files')").textContent(), "98% used"].sort());
+    await p.shot("storage-wrong");
+    // the other pages say so too, and lead here
+    await p.evaluate(() => { location.hash = "overview" });
+    await p.waitForSelector("#storedalert:has-text('Disk: no room, uploads are refused')", { timeout: 15000 });
+    same(/3 files in 3 buckets/.test(await p.textContent("#stored")), true);
+    await p.shot("storage-main-overview");
+    await p.click("nav a[href='#server']");
+    await p.click("dd:has-text('3 files in 3 buckets') [data-act=storage]");
+    await p.waitForSelector("#storetiles");
+    await p.click("[data-act=hurtfile]");
+    await p.waitForFunction(() => document.querySelector("[name=find]")?.value === "heron.png");
+    same(await names(p), ["heron.png"]);
+    await tab("Overview");
+    await p.click("tr[data-arg=invoices]");
+    await p.waitForSelector("nav.path:has-text('invoices')");
+    // it asks once a second at most, and not when nobody looks
+    await tab("Overview");
+    const asked = [];
+    p.on("request", r => r.url().includes("/api/") && asked.push(r.url()));
+    await wait(5000);
+    if (asked.length < 3 || asked.length > 8) throw Error(`${asked.length} requests in 5 seconds`);
+    await p.evaluate(() => Object.defineProperty(document, "hidden", { get: () => true }));
+    await wait(500); asked.length = 0; await wait(2500);
+    same(asked, []);
+    await ended(p);
+  },
+
+  async "file storage without a door, without rights, and in a replica set"() {
+    const [plain, own, one, two] = await Promise.all([serve(), serve("--auth"), serve("--replSet", "r"), serve("--replSet", "r")]), show = p => p.click("[role=tab]:text-is('Overview')");
+    const p = await open(plain, { hash: "#files" });
+    await show(p);
+    await p.waitForSelector("text=This server doesn't ask for a sign-in");
+    same([await p.locator("#storetiles .tile").count(), await p.locator("#requests").count()], [4, 0]);
+    await ended(p);
+    const boss = await begin(own, "files");
+    await show(boss);
+    await boss.waitForSelector("text=No program can connect yet");
+    // who may only read the cards sees all but where the backup is; who may not, nothing
+    await boss.run(`{ createUser: "looks", pwd: "a long password", roles: [{ role: "read", db: "kalkidb_files" }] }`);
+    await boss.run(`{ createUser: "other", pwd: "a long password", roles: [{ role: "readWrite", db: "shop" }] }`);
+    await ended(boss);
+    for (const [user, sees] of [["looks", true], ["other", false]]) {
+      const q = await open(own);
+      await q.fill("[name=user]", user); await q.fill("[name=pwd]", "a long password"); await q.click("form button.main");
+      await q.waitForSelector("main .head h1");
+      await q.screen("files");
+      if (sees) { await show(q); await q.waitForSelector("#storestate:has-text('All is well')") } else await q.waitForSelector("text=Your user may not do this with files");
+      same(await q.evaluate(() => own("storage", { do: "health" }).then(() => true, () => false)), sees);
+      await ended(q);
+    }
+    // each member has all, and one that is away says nothing
+    const a = await open(one);
+    await a.run(`{ replSetInitiate: { _id: "r", members: [{ _id: 0, host: "127.0.0.1:${one.port}", priority: 5 }, { _id: 1, host: "127.0.0.1:${two.port}" }] } }`);
+    await a.waitForFunction(async () => (await look("admin", { hello: 1 })).isWritablePrimary && (await look("admin", { replSetGetStatus: 1 })).members.every(m => /PRIMARY|SECONDARY/.test(m.stateStr)), null, { timeout: 40000, polling: 500 });
+    // (on a busy machine the first primary may lose its place again)
+    await a.waitForFunction(async () => { F.bucket = "photos"; if (!(await askFiles("buckets")).buckets.length) await askFiles("make", { bucket: "photos" }).catch(() => {}); return (await fetch(fileUrl("a.txt"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "a" })).ok }, null, { timeout: 40000, polling: 1000 });
+    await a.screen("files");
+    await show(a);
+    await a.waitForFunction(() => (document.querySelector("#storehealth")?.textContent.match(/Has all files/g) || []).length === 2, null, { timeout: 20000 });
+    await a.shot("storage-members");
+    const b = await open(two, { hash: "#files" });
+    await show(b);
+    await b.waitForSelector("text=This server is not the primary");
+    same(await b.textContent("#storetiles .tile b"), "1");
+    await ended(b);
+    const end = new Promise(r => two.process.on("exit", r));
+    two.process.kill(); await end; servers.splice(servers.indexOf(two), 1); rmSync(two.home, { recursive: true });
+    await a.waitForSelector("#storehealth:has-text(\"Can't be reached\")", { timeout: 30000 });
+    await ended(a);
+  },
+
   async "every screen in both themes and at every width"() {
     const server = await serve(), first = await open(server);
     await first.waitForSelector(".tiles");
@@ -818,6 +960,15 @@ const tests = {
         same([s, theme, width, faint], [s, theme, width, []]);
         await p.shot(`${s}-${theme}-${width}`);
       }
+      await p.screen("files");
+      await p.click("[role=tab]:text-is('Overview')");
+      await p.waitForSelector("#storetiles");
+      await pretend(p, `(n, d, h) => { (${BUSY})(n, d); if (d) Object.assign(d, { damaged: 1, hurt: [{ bucket: "a-bucket-with-quite-a-long-name-for-one", key: "${"a long name ".repeat(12)}.txt" }] }) }`);
+      await p.evaluate(() => { Object.assign(ME, { auth: true, user: "somebody", s3Port: 1 }); draw() });
+      await p.waitForSelector("#requests tr[data-act=request]");
+      same(["storage", theme, width, "too wide by", await p.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth))], ["storage", theme, width, "too wide by", 0]);
+      same(["storage", theme, width, await p.evaluate(contrast)], ["storage", theme, width, []]);
+      await p.shot(`storage-${theme}-${width}`);
       await ended(p);
     }
   },
