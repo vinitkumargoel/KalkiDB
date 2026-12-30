@@ -1,6 +1,6 @@
 {
   "name": "@kalkidb/http",
-  "version": "0.1.0",
+  "version": "0.1.71",
   "description": "KalkiDB over HTTP: MongoDB's queries from Cloudflare Workers and everywhere else that has fetch",
   "license": "Apache-2.0",
   "repository": { "type": "git", "url": "git+https://github.com/vinitkumargoel/kalkidb.git", "directory": "packages/http" },
