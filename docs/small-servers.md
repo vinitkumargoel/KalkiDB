@@ -19,6 +19,7 @@ and has years of production use behind it, which KalkiDB has not.
 - **Count your indexes**, because they [must fit in memory](limits.md#data-and-memory). With 1 GB, 655 MB may go to them. Reckon with 10 bytes for each document and 13 more for each
   index on it, or 25 where the index is on text such as a name or an e-mail address. Long text takes more.
 - **Set a memory limit** if the application runs beside it in containers. The server goes by the limit that it sees.
+- **[Files](files.md) through `--s3`** need little memory, as they are read and sent piece by piece, but they share the disk: watch the free room.
 - **Set `j: true`** on writes that must survive a power cut. On this server that makes 500 inserts a second one after the other, or 10,000 from 64 clients.
 
 | Documents | With 1 index besides `_id` | With 3 | With 6 |

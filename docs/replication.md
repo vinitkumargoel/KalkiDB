@@ -93,6 +93,13 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
   other's against `--tlsCAFile`.
 - Whoever ran `replSetInitiate` becomes the first primary.
 
+## Files
+
+- The content of [files](files.md) is not in the log. The log carries a file's card (its name, size and the ids of its content), and the content goes from member to member beside it.
+- **The order makes it safe:** the content is on the disks of a majority first, and only then the card is written, with `w: "majority"`. So a card that a majority has never names content that is lost with one member.
+- A member that finds a card without its content, after a pause, a first copy or a rollback, fetches it from another one.
+- Ids of content are the same on all members, places are not: each packs its volumes as it likes.
+
 ## Settings, locks and messages
 
 - **Default read and write concern** (`setDefaultRWConcern`) are a document in `config.settings`, so they replicate like any other. Each member keeps
