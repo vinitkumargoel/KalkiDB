@@ -113,15 +113,16 @@ impl Repl {
     }
     /// Asks for records, and learns from the answer who is primary.
     pub(super) fn ask_for(&self, srv: &Server, p: &mut Peer, ask: &Ask) -> Res<Vec<u8>> {
-        let (term, limit, far) = {
+        let (term, limit, far, set) = {
             let st = self.lock();
             let from = st.copies.source.as_ref().and_then(|h| st.others.iter().find(|x| x.host == *h));
-            (st.kept.term, st.timeout(), from.is_some_and(|x| x.ping >= FAR))
+            (st.kept.term, st.timeout(), from.is_some_and(|x| x.ping >= FAR), st.kept.config.as_ref().and_then(|c| c.id))
         };
         let body = doc(|o| {
             o.i32("_pullRecords", 1);
             o.i64("id", ask.me);
             o.i64("term", term);
+            set.inspect(|id| o.raw(OID, b"setId", id));
             put_stamp(o, "after", &ask.after);
             o.i64("skip", ask.skip as i64);
             o.i64("known", srv.db.committed() as i64);
@@ -257,7 +258,7 @@ impl Repl {
             return recs.len();
         }
         let upto = now_ms() - delay * 1000;
-        let n = recs.iter().position(|r| r.stamp().unwrap().wall > upto).unwrap_or(recs.len());
+        let n = recs.iter().position(|r| r.stamp().is_some_and(|s| s.wall > upto)).unwrap_or(recs.len());
         recs[..n].iter().rposition(|r| !r.part).map_or(0, |i| i + 1)
     }
     /// New records are in the log: has them put on disk, and tells everyone who waits.

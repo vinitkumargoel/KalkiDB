@@ -8,6 +8,9 @@ use crate::types::bson::*;
 const MAX_MEMBERS: usize = 50;
 const MAX_VOTERS: usize = 7;
 
+/// The last term there can be. The log keeps no more than 32 bits of it.
+pub const MOST_TERM: i64 = u32::MAX as i64;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Member {
     pub id: i64,
@@ -210,7 +213,7 @@ impl Config {
             match e.key {
                 b"_id" => c.name = text(&e, "ReplSetConfig._id")?,
                 b"version" => c.version = number(&e, "version", 1, i32::MAX as i64)?,
-                b"term" => c.term = number(&e, "term", -1, i64::MAX)?,
+                b"term" => c.term = number(&e, "term", -1, MOST_TERM)?,
                 b"protocolVersion" => _ = number(&e, "protocolVersion", 1, 1)?,
                 b"writeConcernMajorityJournalDefault" => c.journal = flag(&e, "ReplSetConfig.writeConcernMajorityJournalDefault")?,
                 b"configsvr" => {
@@ -419,6 +422,16 @@ impl Config {
     /// The same for one that is known by its version and term only.
     pub fn newer_than(&self, version: i64, term: i64) -> bool {
         if self.term == term || self.term == -1 || term == -1 { self.version > version } else { self.term > term }
+    }
+    /// The id that the set was given when it began: sets can have the same name. In a message it is `setId`.
+    pub fn put_id(&self, o: &mut Vec<u8>) {
+        if let Some(id) = &self.id {
+            o.raw(OID, b"setId", id);
+        }
+    }
+    /// Is another set meant by a message with this id?
+    pub fn is_other(&self, id: Option<&[u8]>) -> bool {
+        self.id.is_some_and(|own| id.is_some_and(|id| id != own))
     }
     /// Checks a change made with replSetReconfig.
     pub fn may_follow(&self, old: &Config, force: bool) -> Res<()> {

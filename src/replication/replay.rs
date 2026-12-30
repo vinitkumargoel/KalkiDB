@@ -96,6 +96,13 @@ impl Applier {
     }
     /// Applies whole groups of records, in order. After an error, those from its group on have not been.
     pub fn run(&mut self, db: &Db, recs: &[Rec]) -> Res<()> {
+        // all of them first: once one is in the log there is no way back
+        for r in recs {
+            r.sound()?;
+            if r.stamp().is_none() {
+                return err(INTERNAL_ERROR, "a record from another member does not say when it was written");
+            }
+        }
         let alone = |i: usize| recs[i].kind != NOTE && !recs[i].part && (i == 0 || !recs[i - 1].part);
         let mut i = 0;
         while i < recs.len() {
@@ -237,5 +244,48 @@ impl Applier {
             cat.roles = r;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod damaged {
+    use super::*;
+    use crate::storage::log::{Stamp, rec_size};
+    /// A document from another member that is no BSON is refused before anything of it is written down.
+    fn refused(name: &str, data: &[u8]) {
+        let dir = std::env::temp_dir().join(format!("kalkidb-damaged-{name}-{}", std::process::id()));
+        let db = Db::open(dir.to_str().unwrap(), true, None).unwrap();
+        db.log.allow(Some(1));
+        let c = db.create("db.c", crate::storage::options::Options::default()).unwrap();
+        db.log.allow(None);
+        let s = Stamp { ts: db.log.last().ts + 1, wall: 1, term: 1, flags: 0 };
+        let mut tail = s.ts.to_le_bytes().to_vec();
+        tail.extend(s.wall.to_le_bytes());
+        tail.extend(s.term.to_le_bytes());
+        tail.extend(s.flags.to_le_bytes());
+        let size = rec_size(data.len() + tail.len() + 4);
+        let before = db.log.written();
+        let rec = Rec { kind: PUT, coll: c.id, rid: 0, data, tail: &tail, part: false, size };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Applier::default().run(&db, &[rec]).is_err()));
+        let grown = db.log.written() - before;
+        drop((c, db));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(matches!(r, Ok(true)), "{}", if r.is_err() { "it panicked" } else { "it was taken in" });
+        assert_eq!(grown, 0, "it is in the log");
+    }
+    #[test]
+    fn a_document_without_a_whole_field() {
+        let mut d = doc(|o| o.i32("_id", 1));
+        d[4] = 0x77; // no type has this number
+        refused("type", &d);
+    }
+    #[test]
+    fn a_document_broken_behind_its_id() {
+        let mut d = doc(|o| {
+            o.i32("_id", 1);
+            o.i32("n", 1);
+        });
+        d[13] = 0x77;
+        refused("behind", &d);
     }
 }

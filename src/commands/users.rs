@@ -1,6 +1,7 @@
 //! Users and roles: the commands that make, change and list them, and the system collections they show up in.
 use crate::commands::table::{AtRouter, Command, Handler, Need, OnSecondary, row, SECRET, WRITES};
 use crate::commands::cmd::{Cx, Server};
+use crate::base::cluster_part::{Part, part};
 use crate::base::err::*;
 use crate::commands::params;
 use crate::storage::people::{Role, User};
@@ -106,10 +107,11 @@ fn own_ids(old: &[User], users: &mut [User]) -> Res<()> {
     }
     Ok(())
 }
-/// Has the server no user yet, and is this someone at the machine itself? They may make the first one, but only where it belongs: a shard
-/// never has users of its own while the cluster has some, and neither does an arbiter, or a member that is still copying the others.
+/// Has the server no user yet, and is this someone at the machine itself? They may make the first one, but only where it belongs: the
+/// users of a cluster are on its config servers, and a shard may get some of its own only before it is added. An arbiter never has any, and
+/// neither does a member that is still copying the others.
 pub fn nobody(cx: &Cx) -> bool {
-    newcomer(cx) && cx.srv.repl.as_ref().is_none_or(|r| r.starts_out())
+    newcomer(cx) && cx.srv.repl.as_ref().is_none_or(|r| r.starts_out()) && !(part() == Part::Shard && cx.srv.cluster().config().is_ok())
 }
 /// The same for any member. They may at least see what the set says of itself, to find the member where the first user can be made.
 pub fn newcomer(cx: &Cx) -> bool {

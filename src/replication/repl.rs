@@ -1,5 +1,5 @@
 //! Replica sets: who the members are, which state this one is in, and the commands about it.
-use crate::base::cluster_part::{Part, part};
+use crate::base::cluster_part::part;
 use crate::base::err::*;
 use crate::base::lock::Mutex;
 use crate::base::own::own;
@@ -189,10 +189,10 @@ impl Repl {
     pub fn primary(&self) -> bool {
         self.lock().role == Role::Primary
     }
-    /// May the first user be made here? A set that has begun has its users from the primary, and a shard from the config servers.
+    /// May the first user be made here? A set that has begun has its users from the primary.
     pub fn starts_out(&self) -> bool {
         let st = self.lock();
-        st.kept.config.is_none() || st.role == Role::Primary && part() != Part::Shard
+        st.kept.config.is_none() || st.role == Role::Primary
     }
     pub fn term(&self) -> i64 {
         self.lock().kept.term

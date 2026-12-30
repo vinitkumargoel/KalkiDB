@@ -2,7 +2,9 @@
 //! the shard know of the collection's place.
 use crate::base::err::*;
 use crate::commands::cmd::{Cx, Server};
+use crate::commands::rights::On;
 use crate::commands::state;
+use crate::commands::table::Need;
 use crate::language::query::{self, M};
 use crate::pipeline::elsewhere::others;
 use crate::sharding::route::{Key, Route};
@@ -185,8 +187,23 @@ pub fn explained(cx: &Cx, mut e: Err) -> Err {
     e
 }
 
+/// Refuses what a user asks of a shard directly. The data here is only a part of the cluster's: what is written past the routers may belong
+/// elsewhere and go when the shard is tidied up, and what is read may be out of date. Whoever keeps the cluster going may do it with the
+/// right that MongoDB has for that.
+fn past_the_router(cx: &Cx) -> Res<()> {
+    const HARMLESS: [&str; 20] = ["getMore", "killCursors", "commitTransaction", "abortTransaction", "refreshSessions", "startSession", "endSessions", "killSessions", "logout", "whatsmyuri", "currentOp", "killOp", "buildInfo", "features", "listDatabases", "usersInfo", "rolesInfo", "validateDBMetadata", "profile", "manageApiKeys"];
+    if !cx.srv.auth || cx.own_server() || cx.sess.acts || matches!(cx.db, "admin" | "config" | "local") || HARMLESS.contains(&cx.name) || cx.command.need() == Need::None {
+        return Ok(());
+    }
+    if cx.srv.cluster().config().is_err() || cx.may(&On::Cluster, "issueDirectShardOperations") {
+        return Ok(());
+    }
+    err(UNAUTHORIZED, format!("Command {} is not allowed on a shard without the right to issueDirectShardOperations: send it to a router (mongos)", cx.name))
+}
+
 /// Checks that a command's router knows where things are, before the command runs.
 pub fn enter(cx: &mut Cx) -> Res<()> {
+    past_the_router(cx)?;
     let b = cx.body;
     let ns = match cx.arg.as_str() {
         // this one gives the whole name

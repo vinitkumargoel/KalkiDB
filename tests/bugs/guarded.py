@@ -1,9 +1,5 @@
 """lab.py with rights on: a sharded cluster and a set whose members share a key file, and users of both kinds."""
 import os, sys
-for p in (os.environ.get("KALKIDB_BUGS"), os.path.dirname(os.path.abspath(__file__)), "/home/user/KalkiDB/tests/bugs"):
-    if p and os.path.exists(os.path.join(p, "lab.py")):
-        sys.path.insert(0, p)
-        break
 from lab import *
 import lab
 
@@ -46,6 +42,7 @@ class Guarded(Cluster):
         routers[0].c.admin.command("createUser", "root", pwd="pw", roles=["root"])
         self.r = sign(routers[0])
         for i, s in enumerate(sets):
+            s.c.admin.command("createUser", "root", pwd="pw", roles=["root"])   # a shard takes no first user once it is added
             self.r.admin.command("addShard", f"s{i}/127.0.0.1:{s.port}")
         return self
 
@@ -54,9 +51,7 @@ class Guarded(Cluster):
         return lambda i=0: sign(self.servers[f"router{i}"], name, source=db)
 
     def shard(self, i=0):
-        s = self.servers[f"s{i}"]
-        attempt(s.c.admin.command, "createUser", "root", pwd="pw", roles=["root"])   # the first user, from this machine
-        return sign(s)
+        return sign(self.servers[f"s{i}"])
 
 
 def guarded_set(n):

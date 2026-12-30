@@ -4,7 +4,7 @@ use crate::base::err::*;
 use crate::commands::cmd::{Cx, Server};
 use crate::network::peer::Peer;
 use crate::replication::commands::repl;
-use crate::replication::config::Config;
+use crate::replication::config::{Config, MOST_TERM};
 use crate::replication::member::{get_stamp, order, put_stamp, random_ms};
 use crate::replication::repl::Repl;
 use crate::replication::role::Role;
@@ -105,6 +105,7 @@ impl Repl {
             }
             o.i64("configVersion", c.version);
             o.i64("configTerm", c.term);
+            c.put_id(o);
             put_stamp(o, "lastApplied", &srv.db.log.last());
             o.str("$db", "admin");
         })
@@ -165,6 +166,10 @@ impl Repl {
         {
             let mut st = self.lock();
             if !fit(&st) || st.kept.term != term {
+                return false;
+            }
+            if term >= MOST_TERM {
+                eprintln!("replication: cannot stand for election: there is no term after {term}");
                 return false;
             }
             let me = st.me.unwrap();
@@ -271,6 +276,7 @@ struct Candidate<'a> {
     id: i64,
     term: i64,
     set: Option<&'a str>,
+    set_id: Option<&'a [u8]>,
     /// Version and term of its configuration.
     config: (i64, i64),
     last: Stamp,
@@ -286,6 +292,7 @@ impl Candidate<'_> {
             id: opt_int(b, "candidateId", -1),
             term: opt_int(b, "term", -1),
             set: opt_str(b, "setName"),
+            set_id: get(b, b"setId").map(|e| e.v),
             config: (opt_int(b, "configVersion", -1), opt_int(b, "configTerm", -1)),
             last: get_stamp(b, "lastApplied"),
             priority: get(b, b"priority").map_or(0.0, |p| p.as_f64()),
@@ -298,6 +305,12 @@ impl Candidate<'_> {
         let (Some(c), Some(me)) = (&st.kept.config, st.me) else { return Some("this member has no configuration yet".into()) };
         if self.set != Some(set) {
             return Some("candidate's set name differs from ours".into());
+        }
+        if c.is_other(self.set_id) || !c.members.iter().any(|m| m.id == self.id) {
+            return Some("the candidate is not a member of this set".into());
+        }
+        if self.term > MOST_TERM {
+            return Some("there is no such term".into());
         }
         if self.term < st.kept.term {
             return Some(format!("candidate's term ({}) is lower than mine ({})", self.term, st.kept.term));
@@ -334,12 +347,16 @@ pub fn request_votes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut st = r.lock();
     let log = &cx.srv.db.log;
     let mine = log.last();
-    let refusal = who.refusal(&r.name, &st, &mine, log.stuck());
+    let mut refusal = who.refusal(&r.name, &st, &mine, log.stuck());
     if who.primary_ended {
         r.beat_now(&mut st); // to see for itself, before it is asked again
     }
     if !who.dry {
-        st.see_term(r, cx.srv, who.term);
+        if st.others.iter().any(|x| x.id == who.id) {
+            st.see_term(r, cx.srv, who.term);
+        }
+        // (a term that it does not take over is too far off for a vote)
+        refusal = refusal.or_else(|| (st.kept.term != who.term).then(|| "its term is too far ahead of mine".into()));
         if refusal.is_none() {
             r.update(&mut st, |k| (k.term, k.vote) = (who.term, Some(who.id)))?; // on disk before the answer
             st.hear_primary(); // gives the winner time to say so
