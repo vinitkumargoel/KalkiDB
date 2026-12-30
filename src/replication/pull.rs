@@ -229,7 +229,9 @@ impl Repl {
             }
             {
                 let _here = srv.db.sessions.promises.copying.lock().unwrap();
-                to.run(&srv.db, now)?;
+                let done = to.run(&srv.db, now);
+                self.files.saw(srv, now); // (after an error too: some may have been applied)
+                done?;
             }
             recs = later;
             self.applied(srv);

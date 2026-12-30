@@ -4,7 +4,7 @@ use crate::backups::{keeper, vault};
 use crate::base::stop::quit;
 use crate::base::{compress, sys};
 use crate::commands::{admin, auth, params};
-use crate::doors::http;
+use crate::doors::{http, proxies::Proxies};
 use crate::network::{tls, unread};
 use crate::sharding::mesh;
 use crate::types::bson::{DOC, Write, random_bytes};
@@ -44,7 +44,10 @@ The server:
                      The dashboard's page Agents makes their keys and says what each may do
   --http <address:port>       let programs send commands over HTTP, at /v1/command (default: off); needs --auth.
                      The dashboard's page API keys and the command manageApiKeys make their keys (docs/http.md)
+  --s3 <address:port>         let programs store files with S3's protocol (default: off); needs --auth.
+                     The dashboard's page Files and the command manageS3Keys make their keys (docs/files.md)
   --httpProxy <addresses>     web servers in front of --http, as 127.0.0.1,10.0.0.0/8: they are believed where a request comes from
+  --s3Proxy <addresses>       the same for --s3
   --agentHistory <days>       how long it is kept what agents have changed, 0 for ever (default: 365)
   --replyMemory <n>  megabytes of replies that may wait for clients that read slowly, at least 64 (default: a sixth of the memory);
                      past that the slowest readers are disconnected
@@ -145,6 +148,9 @@ pub struct Options {
     pub dashboard: Option<String>,
     pub mcp: Option<String>,
     pub http: Option<String>,
+    pub s3: Option<String>,
+    /// The web servers in front of --s3 that are believed.
+    pub s3_proxies: Option<Proxies>,
     /// What --http lets in, and the web servers in front of it that are believed.
     pub apps: Arc<http::Door>,
     /// Days for which it is kept what agents have changed.
@@ -189,6 +195,8 @@ impl Options {
             dashboard: None,
             mcp: None,
             http: None,
+            s3: None,
+            s3_proxies: None,
             apps: Arc::new(http::Door::new("").unwrap_or_else(|e| quit(e))),
             agent_history: None,
             set: None,
@@ -285,6 +293,8 @@ impl Options {
             "--dashboard" => self.dashboard = Some(val()),
             "--mcp" => self.mcp = Some(val()),
             "--http" => self.http = Some(val()),
+            "--s3" => self.s3 = Some(val()),
+            "--s3Proxy" => self.s3_proxies = Some(Proxies::read(&val()).unwrap_or_else(|e| quit(format!("--s3Proxy: {e}")))),
             "--httpProxy" => self.apps = Arc::new(http::Door::new(&val()).unwrap_or_else(|e| quit(format!("--httpProxy: {e}")))),
             "--agentHistory" => self.agent_history = Some(number(&val(), |n| (0..=36_500).contains(n), "--agentHistory needs a number of days from 0 to 36500")),
             "--shardsvr" => self.be(Part::Shard),
@@ -381,8 +391,17 @@ impl Options {
         if self.http.is_some() && in_cluster {
             quit("--http can't be used with --shardsvr, --configsvr or --configdb yet");
         }
+        if self.s3.is_some() && !self.auth {
+            quit("--s3 needs --auth: without a sign-in, anyone who reaches the port may do everything");
+        }
+        if self.s3.is_some() && in_cluster {
+            quit("--s3 can't be used with --shardsvr, --configsvr or --configdb yet");
+        }
         if self.http.is_none() && self.given.contains("--httpProxy") {
             quit("--httpProxy goes with --http");
+        }
+        if self.s3.is_none() && self.given.contains("--s3Proxy") {
+            quit("--s3Proxy goes with --s3");
         }
     }
     /// The options in the form of MongoDB's configuration file.

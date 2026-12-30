@@ -1,9 +1,10 @@
 //! Full backups for an archive: the copy that createBackup makes too (snapshot.rs), but sent away file by file, and only those files
 //! that are not there yet.
-use crate::backups::archive::{Archive, Full, Piece, object_of};
+use crate::backups::archive::{Archive, Full, Piece, object_of, writer_of};
 use crate::backups::files;
 use crate::backups::keeper::{Keeper, Reach, Told};
 use crate::backups::snapshot;
+use crate::backups::volumes::{self, Sender};
 use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::base::report::say;
@@ -64,7 +65,7 @@ pub(super) fn run(k: &Keeper, srv: &Server) {
     }
 }
 /// Makes one. False: the server stops, or another member has taken over.
-fn make(k: &Keeper, srv: &Server, Reach { archive, line, .. }: &Reach) -> Res<bool> {
+fn make(k: &Keeper, srv: &Server, Reach { archive, line, done }: &Reach) -> Res<bool> {
     let (stage, wall, start) = (srv.db.dir.join(STAGE), now_ms(), Instant::now());
     for d in [&stage, &snapshot::unfinished(&stage)] {
         // left over from a server that was killed
@@ -73,26 +74,45 @@ fn make(k: &Keeper, srv: &Server, Reach { archive, line, .. }: &Reach) -> Res<bo
             _ => {}
         }
     }
+    // Without a set no changes are saved, and so nobody else sends the stored files. Most of it before the copy, the rest after it.
+    let mut files = if srv.repl.is_none() { Some(Sender::open(k, srv, archive, line, *done)?) } else { None };
+    let mut send_files = || match files.as_mut().map(|f| f.send(k, srv)) {
+        Some(Err(_)) if k.is_late() => Ok(false),
+        r => r.unwrap_or(Ok(())).map(|()| true),
+    };
+    if !send_files()? {
+        return Ok(false);
+    }
+    let mut volumes = k.saved(|v| v.clone());
     let begin = srv.db.log.last();
     snapshot::take(&srv.db, &stage)?;
     // the backup ends somewhere before this
     let end = srv.db.log.last();
-    let Some(sent) = send(k, archive, line, &stage)? else { return Ok(false) };
+    let Some(mut sent) = send(k, archive, line, &stage)? else { return Ok(false) };
     if srv.repl.is_some() && !is_confirmed(k, srv, line, &end) {
         return Ok(false);
     }
+    if !send_files()? {
+        return Ok(false);
+    }
+    // what a card in the copy names was in the volumes before it was made, or came to them until now
+    volumes.extend(k.saved(|v| v.clone()));
+    if !volumes.is_empty() {
+        sent.pieces.push(volumes::save_list(archive, &volumes)?);
+    }
+    let bytes = sent.bytes + volumes.values().sum::<u64>();
     let d = doc(|o| {
         put_stamp(o, "begin", &begin);
         put_stamp(o, "end", &end);
         o.date("made", wall);
         o.str("host", &srv.host());
         o.str("version", env!("CARGO_PKG_VERSION"));
-        o.i64("bytes", sent.bytes as i64);
+        o.i64("bytes", bytes as i64);
         Piece::write(o, &sent.pieces);
     });
     archive.vault.put_doc(&Full::name(line, wall, &end), &d)?;
     k.note(|s| (s.full, s.fulls, s.no_full) = (wall, s.fulls + 1, None));
-    say('I', "BACKUP", &format!("full backup made in {}: {} MB, of which {} MB were new, in {:.1} s", k.plan.to, sent.bytes >> 20, sent.new >> 20, start.elapsed().as_secs_f64()));
+    say('I', "BACKUP", &format!("full backup made in {}: {} MB, of which {} MB beside stored files were new, in {:.1} s", k.plan.to, bytes >> 20, sent.new >> 20, start.elapsed().as_secs_f64()));
     if let Err(e) = trim(k, archive, line) {
         say('W', "BACKUP", &format!("what is too old in {} could not all be deleted: {}", k.plan.to, e.msg));
     }
@@ -149,7 +169,16 @@ fn is_confirmed(k: &Keeper, srv: &Server, line: &str, end: &Stamp) -> bool {
     if undone {
         k.ask_full();
     }
-    !undone
+    !undone && is_writer(k, srv, line)
+}
+/// Does the archive still say that this member writes the line? If another one has begun to, the volumes that it brings must not be taken
+/// for older than this full backup.
+fn is_writer(k: &Keeper, srv: &Server, line: &str) -> bool {
+    if !srv.repl.as_ref().is_some_and(|r| r.several()) {
+        return true;
+    }
+    let d = k.reach().and_then(|r| r.archive.vault.get_doc(&writer_of(line)).ok());
+    d.is_some_and(|d| opt_str(&d, "host") == Some(&srv.host()))
 }
 /// Deletes what is not needed to bring back any moment of the last days. Other lines are left alone: they are what is left of
 /// something that went wrong, and someone may want it.
@@ -184,6 +213,7 @@ fn trim(k: &Keeper, a: &Archive, line: &str) -> Res<()> {
             a.vault.place.delete(&i.name)?;
         }
     }
+    volumes::trim(a)?;
     Ok(())
 }
 /// A file that is no longer read when the server stops: it may take minutes.

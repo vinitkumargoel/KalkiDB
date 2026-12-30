@@ -199,7 +199,7 @@ impl Data {
         if own.windows(2).any(|w| w[0] == w[1]) {
             return None;
         }
-        let mut g = log.group(size, 1).ok()?;
+        let mut g = log.group(size, 1, false).ok()?;
         for (n, (m, (hash, keys))) in docs.iter().zip(found).enumerate() {
             let rid = self.0.ids.next_rid(None).unwrap(); // there is room, see above
             let p = g.put(PUT, c.id, rid, &m.doc, 0, m.flags, &m.extras, n + 1 == docs.len());
@@ -479,7 +479,7 @@ impl Data {
         }
         work::check()?;
         work::change()?;
-        let mut g = log.group(size, 1)?;
+        let mut g = log.group(size, 1, true)?;
         let n = all.len();
         for (i, (rid, what, flags, extras, keys)) in all.into_iter().enumerate() {
             let p = g.put(DEL, c.id, rid, &what, 0, flags, &extras, i + 1 == n);

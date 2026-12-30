@@ -104,6 +104,11 @@ What to know before you move an application over. [compatibility.md](compatibili
   server keeps a copy of each such document in memory until the query or its cursor ends. All copies together may take a 32nd of the machine's memory (at least 8 MB,
   at most 256 MB). Past that the oldest are let go, and those documents come in their old places as they are now, or not at all if they are gone. When the order is that of an index,
   what was removed or does not match any more is left out.
+- **When the disk of a replica set's member is nearly full,** the oplog gives way, however large `--oplogSize` is: its oldest segments that hold deleted or replaced
+  documents go, until there is room again. The newest eighth stays, as does what other members have yet to read and what `minRetentionHours` of `replSetResizeOplog` asks for. A change stream that
+  goes on from longer ago then gets `ChangeStreamHistoryLost`. So a member that is down can keep deleted documents on the disk: start it again, or remove it from the set.
+- **Deletes on a full disk** go on, `deleteMany` and transactions that only delete too, until half of the spare space (128 MB, or a quarter of a small disk) is used up. If they are
+  refused then, the cleaner is at work: try again after a few seconds.
 - **What stays open costs disk.** A transaction or a snapshot keeps every version that has been written since it began; the space of a transaction is free a few seconds
   after it ends. A snapshot stays readable for 5 minutes (`minSnapshotHistoryWindowInSeconds`), unless that would keep more than twice the size of the oplog
   (`--oplogSize`; at least 2 GB) beside the oplog, or the disk is nearly full: the oldest snapshots go then, and a session that still reads one gets `SnapshotTooOld`. `noCursorTimeout` cursors end with their session, 30 minutes after the client last used it.
@@ -146,6 +151,7 @@ Setups that rely on these have to say so. [security.md](security.md) has the who
 - **The dashboard** shows one server. It sends no alerts, no restore button and no view across a cluster, and forgets its history when the server
   restarts. [dashboard.md](dashboard.md) says what it keeps.
 - **HTTP** has no change streams, and can't be used with sharded clusters. [http.md](http.md#not-yet) has the rest.
+- **Files** ([files.md](files.md)) have no versions, lifecycle rules or public buckets, can't be used with sharded clusters, and `mongodump` doesn't have their content.
 - **AI agents** need a key in a header (no OAuth yet), and can't use sharded clusters. [mcp.md](mcp.md) has the rest.
 - **JavaScript** (`$where`, `$function`, `$accumulator`) runs on a small engine of our own. It has no `Proxy`, typed arrays,
   `with` or async generators, and `eval` sees global variables only. One call may take 60 seconds and 100 MB.

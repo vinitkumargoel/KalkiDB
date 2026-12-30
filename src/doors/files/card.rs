@@ -1,0 +1,124 @@
+//! What is known of a file beside its content.
+use crate::storage::blobs::Id;
+use crate::types::bson::*;
+
+/// A part of a file's content: a whole blob.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Piece {
+    pub id: Id,
+    pub len: u64,
+}
+/// The document of a file, without its _id.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Card {
+    /// b
+    pub bucket: String,
+    /// k
+    pub key: String,
+    /// n
+    pub size: u64,
+    /// e: the MD5 of the content in hex, or for an upload in parts that of the MD5s of its parts, and how many they were: "9f..-3".
+    /// Without quotes.
+    pub etag: String,
+    /// t
+    pub kind: String,
+    /// h: headers that go back as they came, by their names in small letters: cache-control, content-disposition, content-encoding,
+    /// content-language, expires.
+    pub headers: Vec<(String, String)>,
+    /// m: what the sender has said of it (x-amz-meta-...), by the names without that beginning.
+    pub meta: Vec<(String, String)>,
+    /// s: a checksum that the sender has given and we have checked, as ("crc32", base64).
+    pub sums: Vec<(String, String)>,
+    /// at: when it was stored, in milliseconds.
+    pub at: i64,
+    /// c: its content, in order. An empty file has none.
+    pub pieces: Vec<Piece>,
+}
+impl Card {
+    pub fn ids(&self) -> Vec<Id> {
+        self.pieces.iter().map(|p| p.id).collect()
+    }
+    /// How many parts it was uploaded in. None: it came in one.
+    pub fn parts(&self) -> Option<usize> {
+        self.etag.contains('-').then_some(self.pieces.len())
+    }
+    pub fn write(&self) -> Vec<u8> {
+        // (pairs in a list, as a name may have dots or begin with $)
+        let pairs = |o: &mut Vec<u8>, name: &str, all: &[(String, String)]| {
+            if !all.is_empty() {
+                o.raw(ARRAY, name.as_bytes(), &V::array(all.iter().map(|(k, v)| V::array([V::str(k), V::str(v)]))).b);
+            }
+        };
+        doc(|o| {
+            o.str("b", &self.bucket);
+            o.str("k", &self.key);
+            o.i64("n", self.size as i64);
+            o.str("e", &self.etag);
+            o.str("t", &self.kind);
+            pairs(o, "h", &self.headers);
+            pairs(o, "m", &self.meta);
+            pairs(o, "s", &self.sums);
+            o.date("at", self.at);
+            let pieces = self.pieces.iter().map(|p| {
+                V::own(
+                    DOC,
+                    doc(|o| {
+                        o.raw(OID, b"i", &p.id);
+                        o.i64("n", p.len as i64);
+                    }),
+                )
+            });
+            o.raw(ARRAY, b"c", &V::array(pieces).b);
+        })
+    }
+    /// None: this is no card.
+    pub fn read(d: &[u8]) -> Option<Card> {
+        let text = |k| opt_str(d, k).map(String::from);
+        let pairs = |k: &[u8]| -> Vec<(String, String)> {
+            let one = |e: El| {
+                let mut i = e.items().map(|x| x.as_str().unwrap_or("").to_string());
+                Some((i.next()?, i.next()?))
+            };
+            get(d, k).iter().flat_map(|l| l.items()).filter_map(one).collect()
+        };
+        Some(Card {
+            bucket: text("b")?,
+            key: text("k")?,
+            size: opt_int(d, "n", -1).try_into().ok()?,
+            etag: text("e")?,
+            kind: text("t")?,
+            headers: pairs(b"h"),
+            meta: pairs(b"m"),
+            sums: pairs(b"s"),
+            at: get(d, b"at").filter(|e| e.t == DATE)?.millis(),
+            pieces: Card::pieces_of(d)?,
+        })
+    }
+    /// The blobs that a document names in its field c: a card, or a part of an upload.
+    pub fn pieces_of(d: &[u8]) -> Option<Vec<Piece>> {
+        get(d, b"c")?.items().map(|p| Some(Piece { id: get(p.v, b"i").filter(|i| i.t == OID)?.v.try_into().ok()?, len: opt_int(p.v, "n", -1).try_into().ok()? })).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_card_comes_back() {
+        let pair = |a: &str, b: &str| vec![(a.to_string(), b.to_string())];
+        let c = Card {
+            bucket: "b".into(),
+            key: "a/ü $.txt".into(),
+            size: 1 << 40,
+            etag: "0-2".into(),
+            kind: "text/plain".into(),
+            headers: pair("cache-control", "no-store"),
+            meta: pair("$a.b", ""),
+            sums: vec![],
+            at: 5,
+            pieces: vec![Piece { id: [7; 12], len: 1 << 40 }, Piece { id: [8; 12], len: 0 }],
+        };
+        assert_eq!(Card::read(&c.write()), Some(c));
+        assert_eq!(Card::read(EMPTY), None);
+    }
+}

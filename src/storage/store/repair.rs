@@ -378,6 +378,29 @@ fn write_docs(to: &Path, old: &Old, colls: &Colls, lost: &mut Vec<String>) -> Re
     drop(log);
     Ok(docs)
 }
+/// Saves the content of stored files, and says which files it is missing of. Their cards are documents, in collections of this name.
+fn files(from: &Path, to: &Path, old: &Old, colls: &Colls, notes: &mut Vec<String>, lost: &mut Vec<String>) -> Res<()> {
+    let saved = crate::storage::blobs::repair(from, to)?;
+    for (c, _) in colls.values() {
+        let part = c.ns == "kalkidb_files.parts";
+        if !part && c.ns != "kalkidb_files.objects" {
+            continue;
+        }
+        let d = c.read();
+        for card in d.ids.all().filter_map(|r| d.ids.off(r)).map(|off| old.data.log.rec(off).data) {
+            let there = |p: El| get(p.v, b"i").and_then(|i| i.v.try_into().ok()).is_some_and(|id| saved.blobs.len(&id).is_some());
+            if get(card, b"c").is_none_or(|c| c.items().all(there)) {
+                continue;
+            }
+            lost.push(match (part, opt_str(card, "b"), opt_str(card, "k")) {
+                (false, Some(b), Some(k)) => format!("the file {k} in the bucket {b}: its content is damaged and was not saved. Store it again, or delete it"),
+                _ => format!("{}, _id {}: its content is damaged and was not saved", c.ns, text(&id_of(card).unwrap_or_default())),
+            });
+        }
+    }
+    notes.extend(saved.bad.into_iter().map(|b| format!("{b} are damaged, or were being written when the server stopped. If a file needed them, it is listed as lost")));
+    Ok(())
+}
 /// Saves what can be read in `from` to the new directory `to`.
 pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> {
     let (from, to) = (Path::new(from), Path::new(to));
@@ -410,6 +433,10 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
 
     tell("writing the new data files");
     let docs = write_docs(to, &old, &colls, &mut lost)?;
+    if from.join(crate::storage::blobs::DIR).exists() {
+        tell("copying the stored files");
+    }
+    files(from, to, &old, &colls, &mut notes, &mut lost)?;
     let report =
         [("Lost, or to be checked:", &lost), ("Good to know:", &notes)].iter().filter(|x| !x.1.is_empty()).map(|(h, v)| format!("{h}\n{}\n", v.iter().map(|l| format!("- {l}\n")).collect::<String>())).collect::<String>();
     let head = format!("Repair of {}: {docs} documents in {} collections saved\n\n", from.display(), colls.len());

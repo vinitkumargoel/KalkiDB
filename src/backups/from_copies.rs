@@ -1,5 +1,6 @@
 //! Restores from two copies that createBackup made: the older one is the data to begin with, and the log in the newer one has the
 //! changes after it.
+use crate::backups::content;
 use crate::backups::files::{self, CATALOG, MEMBER};
 use crate::backups::forward::{Replay, describe};
 use crate::backups::moment::{Before, when};
@@ -22,6 +23,8 @@ pub(super) struct Copies {
     /// It may also be the data directory of a server that has stopped.
     pub(super) changes: PathBuf,
     pub(super) before: Before,
+    /// Go on if files are damaged.
+    pub(super) even: bool,
 }
 impl Copies {
     /// Makes sure that nobody changes them while what this returns is there.
@@ -30,7 +33,7 @@ impl Copies {
     }
     /// Makes the data in the directory `stage`.
     pub(super) fn restore(&self, hosts: &[String], stage: &Path) -> Res<Done> {
-        let Copies { backup, changes, before } = self;
+        let Copies { backup, changes, before, even } = self;
         std::fs::DirBuilder::new().mode(0o700).create(stage)?;
         for f in files::of(backup)?.iter().filter(|f| !files::is_named(f, MEMBER)) {
             bring(f, stage).or_else(|e| failed_at(f, e))?;
@@ -45,6 +48,9 @@ impl Copies {
             done.notes
                 .push(format!("WARNING: {} holds no change from {before} or later. If there were more changes before that moment, they are not here: take a new backup and use that for --changes.", changes.display()));
         }
+        // what was stored after the backup is in the later one, and what was deleted before that in the first
+        content::gather(&[backup, changes], stage, bring)?;
+        done.notes.extend(content::verify(&db, stage, *even)?);
         let term = done.finish(db, hosts)?;
         Repl::alone_from_here(backup, stage, term)?;
         Ok(done)

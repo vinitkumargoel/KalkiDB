@@ -4,11 +4,13 @@
 //! - `pull`: copies records from another member and makes their changes (`replay`), goes back (`rollback`), or copies everything (`first_copy`, `copied`).
 //! - `report`: tells that member how far this one has got. The primary works out what a majority has (`progress`).
 //! - `heartbeat`: one thread for each of the others.
+//! - `files`: fetches the content of stored files that this member lacks.
 //! - `health::watch`: ends the server if its disk hangs.
 //!
 //! Commands of clients and of other members come in on the server's own threads: `commands`, `status`, `serve`.
 use crate::commands::table::{Command, Need, OnSecondary, QUIET, URGENT, WRITES, row};
 
+pub mod files;
 mod again;
 mod commands;
 pub mod config;
@@ -52,6 +54,8 @@ pub const COMMANDS: &[Command] = &[
     row("replSetRequestVotes", election::request_votes, Need::Cluster("internal")),
     row("replSetUpdatePosition", progress::update_position, Need::Cluster("internal")).with(QUIET),
     row("_pullRecords", serve::pull, Need::Cluster("internal")).with(QUIET),
+    row("_filesTake", files::take, Need::Cluster("internal")).pooled().with(QUIET),
+    row("_filesRead", files::give, Need::Cluster("internal")).pooled().with(QUIET),
     row("_commonRecord", serve::common, Need::Cluster("internal")).pooled(),
     row("_copyData", serve::copy, Need::Cluster("internal")).pooled().with(QUIET),
     row("appendOplogNote", commands::note, Need::Cluster("appendOplogNote")).pooled().with(WRITES).secondary(OnSecondary::Refuses),

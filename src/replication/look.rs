@@ -17,7 +17,7 @@ impl Repl {
     /// Runs for as long as the server does: finds this member in the configuration, and holds elections.
     pub fn run(&self, srv: &Arc<Server>) {
         self.commit(srv);
-        for (name, f) in [("copy", Repl::follow as fn(&Repl, &Arc<Server>)), ("report", |r, s| r.report(s)), ("watch", |r, s| r.watch(s))] {
+        for (name, f) in [("copy", Repl::follow as fn(&Repl, &Arc<Server>)), ("report", |r, s| r.report(s)), ("watch", |r, s| r.watch(s)), ("files", |r, s| r.fill(s))] {
             let srv = srv.clone();
             let t = std::thread::Builder::new().name(name.into()).stack_size(8 << 20).spawn(move || {
                 let _vital = crate::base::threads::Vital("replication");

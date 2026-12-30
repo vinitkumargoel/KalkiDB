@@ -40,7 +40,7 @@ impl Drop for Changing {
         CHANGED.notify_all();
     }
 }
-/// What keys are for. There is one of these for agents and one for programs.
+/// What keys are for. There is one of these for agents, one for programs and one for files.
 pub struct Kind {
     /// The names of their users and roles begin with this.
     pub user: &'static str,
@@ -97,9 +97,13 @@ impl Kind {
 impl Key {
     /// A new one, which nobody has yet, and what its owner has to send.
     pub fn new(kind: &'static Kind, owner: &str) -> (Key, String) {
-        let mut k = Key { kind, id: hex(&random_bytes::<6>()), user: [0; 16], label: String::new(), owner: owner.into(), sum: vec![], created: now_ms(), expires: None, stopped: false };
+        let mut k = Key::with(kind, hex(&random_bytes::<6>()), owner);
         let key = k.renew();
         (k, key)
+    }
+    /// A new one with this id, for a kind that has secrets of its own.
+    pub fn with(kind: &'static Kind, id: String, owner: &str) -> Key {
+        Key { kind, id, user: [0; 16], label: String::new(), owner: owner.into(), sum: vec![], created: now_ms(), expires: None, stopped: false }
     }
     /// Takes the place of the old key.
     pub fn renew(&mut self) -> String {
@@ -128,7 +132,9 @@ impl Key {
     pub fn put(&self, o: &mut Vec<u8>) {
         o.str("label", &self.label);
         o.str("owner", &self.owner);
-        o.raw(BIN, b"key", &[&(self.sum.len() as u32).to_le_bytes()[..], &[0], &self.sum].concat());
+        if !self.sum.is_empty() {
+            o.raw(BIN, b"key", &[&(self.sum.len() as u32).to_le_bytes()[..], &[0], &self.sum].concat());
+        }
         self.put_times(o);
     }
     fn put_times(&self, o: &mut Vec<u8>) {

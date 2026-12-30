@@ -9,7 +9,6 @@ use crate::base::report;
 use crate::commands::cmd::{Cx, Server, Session};
 use crate::doors::keys::{Changing, Key, Kind, Limit, can_open, check_db, is_closed, limits_from, limits_of, put_limits, put_sources, sources};
 use crate::doors::run;
-use crate::doors::web_server::Peer;
 use crate::storage::people::User;
 use crate::storage::store::Catalog;
 use crate::types::bson::*;
@@ -261,17 +260,7 @@ pub fn command(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let Some((_, does)) = ACTIONS.iter().find(|a| a.0 == what) else { return bad(format!("manageApiKeys has to be one of: {}.", ACTIONS.map(|a| a.0).join(", "))) };
     check_fields(cx.body, what)?;
     let by = cx.sess.users.first().map_or(String::new(), |u| u.0.clone());
-    let (srv, door) = (cx.srv, super::DOOR.get().map(|d| &**d));
-    let peer = Peer { addr: cx.sess.who.addr.to_string(), client: cx.sess.client, server: cx.sess.server };
-    let mut sess = run::session(srv, "manageApiKeys", &peer, None);
-    (sess.users, sess.ids) = (cx.sess.users.clone(), cx.sess.ids.clone());
-    let given = cx.body;
-    // on a thread of its own, since the commands that this one runs begin and end as commands do
-    let mut run = |body: &[u8]| -> Res<Vec<u8>> {
-        let mut o = vec![];
-        std::thread::scope(|s| s.spawn(|| manage(srv, &mut sess, door, &by, body, &mut o)).join()).unwrap_or_else(|_| bad("The command failed."))?;
-        Ok(o)
-    };
+    let (door, given) = (super::DOOR.get().map(|d| &**d), cx.body);
     let body = doc(|o| {
         o.str("manageApiKeys", what); // for what is said when it is refused
         o.str("do", does);
@@ -281,7 +270,8 @@ pub fn command(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         ["id", "label", "access", "expires", "limits", "from"].iter().filter_map(|k| get(given, k.as_bytes())).for_each(|e| o.el(&e));
     });
-    o.extend(run(&body)?);
+    let done = run::as_sender(cx, "manageApiKeys", |srv, sess, o| manage(srv, sess, door, &by, &body, o))?;
+    o.extend(done);
     Ok(())
 }
 /// Is there nothing in the command that this action doesn't know?

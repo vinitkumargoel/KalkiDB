@@ -232,7 +232,7 @@ impl Db {
             ts = if notes.len() == 1 {
                 self.log.put(NOTE, 0, 0, &notes[0])?.ts
             } else {
-                let mut g = self.log.group(notes.iter().map(|n| rec_size(n.len() + 24)).sum(), notes.len() as u32)?;
+                let mut g = self.log.group(notes.iter().map(|n| rec_size(n.len() + 24)).sum(), notes.len() as u32, false)?;
                 notes.iter().enumerate().for_each(|(i, n)| _ = g.put(NOTE, 0, 0, n, i as u32, oplog::COMMAND as u32, &[], i + 1 == notes.len()));
                 g.last
             };

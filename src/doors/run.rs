@@ -68,6 +68,16 @@ pub fn with_rights<T>(srv: &Server, sess: &mut Session, body: &[u8], db: &str, f
         })
     })
 }
+/// For a command that others make up: `f` runs them as whoever has sent it, and writes the reply. On a thread of its own, since they begin and
+/// end as commands do.
+pub fn as_sender(cx: &Cx, name: &str, f: impl FnOnce(&Server, &mut Session, &mut Vec<u8>) -> Res<()> + Send) -> Res<Vec<u8>> {
+    let peer = Peer { addr: cx.sess.who.addr.to_string(), client: cx.sess.client, server: cx.sess.server };
+    let mut sess = session(cx.srv, name, &peer, None);
+    (sess.users, sess.ids) = (cx.sess.users.clone(), cx.sess.ids.clone());
+    let (srv, mut o) = (cx.srv, vec![]);
+    std::thread::scope(|s| s.spawn(|| f(srv, &mut sess, &mut o)).join()).unwrap_or_else(|_| bad("The command failed."))?;
+    Ok(o)
+}
 /// Whoever may see users sees agents and API keys. The commands that change them ask for the right to change users.
 pub fn may_see_users(srv: &Server, sess: &mut Session, body: &[u8]) -> Res<()> {
     with_rights(srv, sess, body, "$external", |cx| cx.need(On::Db("$external"), "viewUser"))

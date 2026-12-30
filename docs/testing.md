@@ -109,6 +109,7 @@ Kills, power cuts, failing disks, damaged files, and data of other versions.
 | `tests/disk/stall.py` | the disk stands still for a while (`stall.c`): clients that read must go on, and every confirmed write must be there |
 | `tests/disk/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory, a cold start with more data than memory |
 | `tests/disk/shrink.py` | compressed data files (`--compress`) on a small disk: every document comes back as it was, also after kills, and a full disk refuses writes and takes them again after deletes |
+| `tests/disk/fulldeletes.py` | a full disk in a replica set: `deleteMany`, bulk deletes, transactions that only delete and TTL must go on, also on a secondary that copies them, and transactions that bring anything stay refused |
 | `tests/disk/catalog.py` | collections are made, changed, renamed and dropped, and roles given and taken, on a slow disk (`fail.c`): once a client has its answer all others must see the change, transactions must see all of it or nothing, and nobody else may wait for the disk |
 | `tests/disk/repair.py` | damages databases in many ways: each repair must open, hold nothing that was never written, and tell what is missing or old |
 | `tests/disk/upgrade.py` | another version opens the same data, and then the first one again: documents, indexes, users, the oplog, resume tokens and repeated writes, also after kills, with old backups, and with three members that change one by one. `--kept` does it with the data in `tests/disk/versions/`, which each version has left |
@@ -146,6 +147,19 @@ Rights, encryption, damaged messages and floods. More programs, which are also r
 | `tests/security/release.py` | what a release is made of: versions in the instructions, what is fixed by digest, how open the Linux service is, keys in the source. It needs no server |
 | `tests/security/limits.py` | what the attempts to break the server found: covered queries that must agree with every plan, documents given twice, commands that never end, neighbours that wait, disk and memory that grow, damaged files and their repair, commands that change nothing but write to the disk |
 | `tests/security/` | the same attacks on ours and MongoDB, and attacks on the dashboard and on the doors for AI agents and for HTTP ([which there are](../tests/security/README.md)) |
+
+### Files
+
+The door for [S3's protocol](files.md) and the store behind it. `python3 tests/files/run.py <server binary>` runs all of them, several at a time ([more](../tests/files/README.md)). They need `pip install boto3 pymongo zstandard`.
+
+| Test | What it does |
+| --- | --- |
+| `tests/files/tools.py` | aws cli, boto3, s3cmd, rclone and Amazon's kit for JavaScript with their default settings: sync, copy, move, large files, odd names, links |
+| `tests/files/crash.py` | kills under uploads, replacements, copies, uploads in parts and deletes: every confirmed file must be there and whole, every deleted one gone, and nothing left over |
+| `tests/files/full_disk.py` | files fill a small disk: uploads are refused, all else goes on, and room comes back after deletes. Needs root |
+| `tests/files/many.py`, `mix.py` | up to a million small files: memory, starts, lists; and how much uploads slow the database beside them |
+| `tests/files/space.py` | the space of deleted files comes back, and nothing else goes: at random with kills, on a full disk, and on members of a set |
+| `tests/files/hostile.py` | broken requests, wrong signatures, strange names, huge heads, crowds of slow senders, and good requests with random changes |
 
 ### What people use
 
@@ -188,9 +202,10 @@ python3 tests/run.py --base origin/main    # also compares answers and speed wit
 | `kept` | `tests/disk/upgrade.py --kept` |
 | `node`, `python` | the tests of these packages against a debug build of the library |
 | `client` | the tests of `packages/client` and `packages/mongoose` against a debug build of the server |
+| `files` | `tests/files/run.py` |
 | `harness`, `cases`, `speed` | only with `--base`: `tests/harness/run.py`, `tests/answers/run_cases.py` and `tests/harness/speed.py` with release builds of both versions |
 
-It needs cargo, `cc`, node and pymongo. What each check printed stays in `target/checks/logs`, and the files of one that failed in `target/checks/files`.
+It needs cargo, `cc`, node, pymongo, boto3 and zstandard. What each check printed stays in `target/checks/logs`, and the files of one that failed in `target/checks/files`.
 If you change the Docker image, also build it and test it with `tests/programs/image.py` ([how](docker.md#make-a-new-version)). The other tests need MongoDB, hours, root or a machine of their own, so run those that fit your change.
 
 To run the sweep alone, which takes about five minutes on four cores:

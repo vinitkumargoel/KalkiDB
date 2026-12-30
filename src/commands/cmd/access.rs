@@ -1,7 +1,7 @@
 //! Who may do what: the rights of the users who have signed in on the connection.
 use crate::base::cluster_part::{self, Part};
 use crate::base::err::*;
-use crate::commands::{admin, auth, bulk, guard, users};
+use crate::commands::{admin, auth, bulk, closed, guard, users};
 use crate::commands::cmd::aggregate::{may_modify, may_run, may_upsert};
 use crate::commands::cmd::connection::roles_of;
 use crate::commands::cmd::context::{Cx, shown};
@@ -54,13 +54,18 @@ impl<'a> Cx<'a> {
     pub fn own_server(&self) -> bool {
         !self.srv.auth || self.sess.ids.iter().any(auth::is_member)
     }
+    /// Would this change the files' database behind the server's back? Nobody has the right to that, and no server lets it pass, whether or
+    /// not it asks for a sign-in.
+    fn meddles(&self, on: &On, act: &str) -> bool {
+        closed::is_closed(on, act) && !self.sess.ids.iter().any(auth::is_member)
+    }
     /// For what reaches a collection by another way than its name.
     pub fn untouched(&mut self, ns: &str) -> Res<()> {
-        let on = ns.split_once('.').filter(|(db, coll)| crate::commands::trail::is_trail(db, coll) && !self.own_server());
+        let on = ns.split_once('.').filter(|(db, coll)| *db == closed::FILES || crate::commands::trail::is_trail(db, coll) && !self.own_server());
         on.map_or(Ok(()), |(db, coll)| self.need(On::Ns(db, coll), "update"))
     }
     pub fn may(&self, on: &On, act: &str) -> bool {
-        if !self.trail(on, act) {
+        if self.meddles(on, act) || !self.trail(on, act) {
             return false;
         }
         !self.srv.auth || rights::action(act).is_some_and(|a| rights::allows(&self.sess.privs, on, a)) || (act == "replSetGetStatus" && users::newcomer(self) || matches!(act, "grantRole" | "listDatabases" | "replSetConfigure") && users::nobody(self))
@@ -97,8 +102,11 @@ impl<'a> Cx<'a> {
             }
             return Ok(());
         }
-        if self.sess.users.is_empty() {
+        if self.srv.auth && self.sess.users.is_empty() {
             return err(UNAUTHORIZED, format!("Command {} requires authentication", self.name));
+        }
+        if self.meddles(&on, act) {
+            return err(UNAUTHORIZED, closed::WHY);
         }
         err(UNAUTHORIZED, format!("not authorized on {} to execute command {}", self.db, show::json(&El { t: DOC, key: b"", v: &shown(self.command, self.body) })))
     }
@@ -150,7 +158,8 @@ impl<'a> Cx<'a> {
     }
     pub fn allowed(&mut self, n: Need) -> Res<()> {
         if !self.srv.auth {
-            return Ok(());
+            // (commands that name another database ask for it themselves)
+            return if self.db == closed::FILES && self.writes() { self.need(On::Db(self.db), "update") } else { Ok(()) };
         }
         guard::restore(self);
         self.refresh()?;

@@ -18,7 +18,7 @@ pub fn create(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         Some(e) if e.t != STR => return err(TYPE, format!("BSON field 'createBackup.backupDir' is the wrong type '{}', expected type 'string'", type_name(e.t))),
         Some(e) => target(&cx.srv.db.dir, Path::new(e.as_str().unwrap_or("")))?,
     };
-    let snapshot::Size { bytes, copied } = snapshot::take(&cx.srv.db, &to)?;
+    let snapshot::Size { bytes, copied } = snapshot::take_all(&cx.srv.db, &to)?;
     crate::base::report::say('I', "COMMAND", &format!("backup: {bytes} bytes in {}, {copied} of them copied", to.display()));
     o.str("backupDir", &to.to_string_lossy());
     o.i64("bytes", bytes as i64);

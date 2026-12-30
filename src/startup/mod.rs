@@ -12,7 +12,7 @@ use crate::base::stop::{on_quit, quit};
 use crate::base::{sys, work};
 use crate::base::report::say;
 use crate::commands::{cmd::Server, diary, params, recent, state};
-use crate::doors::{self, agents, dashboard, http, web_server};
+use crate::doors::{self, agents, dashboard, files, http, s3, web_server};
 use crate::network::{net, tls::Tls, unread};
 use crate::pipeline::stages::out;
 use crate::replication::{self, repl::Repl};
@@ -124,7 +124,7 @@ fn serve() {
     let listeners = net::open(&o.bind, o.port).unwrap_or_else(|e| quit(e));
     let saving = o.backup.take().map(|plan| keeper::start(&srv, plan).unwrap_or_else(|e| bad(&o, e)));
     recent::watch(o.slow_ms);
-    open_doors(&o, &srv);
+    open_doors(&mut o, &srv);
     let ready = || {
         let free = if o.auth { "" } else { ", no sign-in required" };
         let took = start.elapsed().as_millis();
@@ -246,8 +246,8 @@ fn files_in_background(o: &Options, srv: &Arc<Server>) {
         say('I', "STORAGE", &format!("this system gives a program less address space than others, so the data files can grow to {} GB here, not to 512", srv.db.log.most() >> 30));
     }
 }
-/// Opens the addresses for agents, for HTTP and for the dashboard, which shows where the other two are.
-fn open_doors(o: &Options, srv: &Arc<Server>) {
+/// Opens the addresses for agents, for HTTP, for files and for the dashboard, which shows where the others are.
+fn open_doors(o: &mut Options, srv: &Arc<Server>) {
     let listen = |at: &str| web_server::listen(at, o.auth);
     let mut others = dashboard::Others::default();
     if let Some(at) = &o.mcp {
@@ -258,6 +258,11 @@ fn open_doors(o: &Options, srv: &Arc<Server>) {
         let first = listen(at).and_then(|l| http::open(srv, l, o.apps.clone()));
         others.apps = Some((first.unwrap_or_else(|e| quit(format!("--http {at}: {e}"))), o.apps.clone()));
     }
+    if let Some(at) = &o.s3 {
+        let first = listen(at).and_then(|l| s3::open(srv, l, o.s3_proxies.take().unwrap_or_default()));
+        others.s3 = Some(first.unwrap_or_else(|e| quit(format!("--s3 {at}: {e}"))));
+    }
+    files::tend(srv);
     // (a server in a sharded cluster has none unless it is asked for)
     let usual = || o.port.checked_add(1000).filter(|_| o.part == Part::None).map(|p| format!("127.0.0.1:{p}"));
     let Some(at) = o.dashboard.clone().or_else(usual).filter(|a| a != "off") else { return };

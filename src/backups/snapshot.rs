@@ -9,13 +9,18 @@ use crate::backups::files::{CATALOG, MEMBER};
 use crate::base::err::*;
 use crate::base::sys::{self, DirBuilderExt};
 use crate::replication::repl::Repl;
+use crate::storage::blobs::{DIR, Info, volume_file, volumes_in};
+use crate::storage::log::SEG;
 use crate::storage::store::{Db, older_catalogs};
-use std::fs::hard_link;
-use std::io::{self, ErrorKind};
+use std::collections::HashSet;
+use std::fs::{File, hard_link};
+use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 /// MongoDB's code for a backup that cannot be made.
 pub(super) const CANNOT: i32 = 268;
+
+const OTHER_DISK: &str = "a backup shares files with the data directory, so it must be on the same file system and mount. Make it there, then copy it to where it is to be kept";
 
 /// How large a copy is.
 pub(super) struct Size {
@@ -29,14 +34,31 @@ pub(super) fn unfinished(to: &Path) -> PathBuf {
     part.push(".partial");
     part.into()
 }
-/// Makes a copy, which appears at `to` when it is complete and on disk.
+/// Makes a copy, which appears at `to` when it is complete and on disk. It lacks the content of stored files, which --backupTo sends by
+/// itself.
 pub(super) fn take(db: &Db, to: &Path) -> Res<Size> {
+    make(to, |dir| fill(db, dir))
+}
+/// The same with the content of stored files.
+///
+/// A card is written when its content is on disk, so the volumes are looked at after the log: then they have all that its cards name.
+/// But a file may be deleted just after the log was copied, and its volume go with it. So those that are there before the log get their
+/// links before it too. What still can be missing is a file that was both stored and deleted while this ran.
+pub(super) fn take_all(db: &Db, to: &Path) -> Res<Size> {
+    make(to, |dir| {
+        let v = Volumes::begin(db, dir)?;
+        let (log, files) = (fill(db, dir)?, v.end(db, dir)?);
+        sys::sync_dir(dir)?;
+        Ok(Size { bytes: log.bytes + files.bytes, copied: log.copied + files.copied })
+    })
+}
+fn make(to: &Path, fill: impl FnOnce(&Path) -> Res<Size>) -> Res<Size> {
     let part = unfinished(to);
     if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&part) {
         let why = if e.kind() == ErrorKind::AlreadyExists { "it is there already. Another backup is being made, or one was cut short: then delete it".into() } else { e.to_string() };
         return err(CANNOT, format!("cannot make {}: {why}", part.display()));
     }
-    let r = fill(db, &part).and_then(|n| {
+    let r = fill(&part).and_then(|n| {
         std::fs::rename(&part, to)?;
         sys::sync_dir(to.parent().unwrap())?;
         Ok(n)
@@ -50,7 +72,7 @@ pub(super) fn take(db: &Db, to: &Path) -> Res<Size> {
 fn fill(db: &Db, dir: &Path) -> Res<Size> {
     // most of the work of the flush below, before anything is locked
     db.log.sync();
-    if db.log.tight_for(crate::storage::log::SEG) {
+    if db.log.tight_for(SEG) {
         return Err(sys::disk_full().into());
     }
     // Before the log: a start uses such a file only if the log goes at least as far as it did when the file was done.
@@ -66,7 +88,7 @@ fn fill(db: &Db, dir: &Path) -> Res<Size> {
         Ok(())
     });
     let (bytes, copied) = n.or_else(|e| match e {
-        e if sys::other_disk(&e) => err(CANNOT, "a backup shares files with the data directory, so it must be on the same file system and mount. Make it there, then copy it to where it is to be kept"),
+        e if sys::other_disk(&e) => err(CANNOT, OTHER_DISK),
         _ => Err(e.into()),
     })?;
     // After the log: it must not know of less than the records do, such as the newest term.
@@ -76,6 +98,80 @@ fn fill(db: &Db, dir: &Path) -> Res<Size> {
     }
     sys::sync_dir(dir)?;
     Ok(Size { bytes: bytes + indexes, copied })
+}
+/// The volumes of stored files on their way into a copy.
+struct Volumes {
+    /// Those that have a link.
+    linked: HashSet<u64>,
+    /// The one that was being written to at first. Open, it can be read even if it is deleted.
+    first: Option<(u64, File)>,
+}
+impl Volumes {
+    fn begin(db: &Db, dir: &Path) -> Res<Volumes> {
+        let mut v = Volumes { linked: HashSet::new(), first: None };
+        for i in db.blobs.volumes()? {
+            if i.full {
+                v.link(&i, dir)?;
+            } else {
+                v.first = open(&i.path)?.map(|f| (i.id, f));
+            }
+        }
+        Ok(v)
+    }
+    /// Links a full volume, which never changes. False: it is gone, so nothing in it was needed any more, or it was moved.
+    fn link(&mut self, i: &Info, dir: &Path) -> Res<bool> {
+        let to = volume_file(dir, i.id);
+        if self.linked.is_empty() {
+            sys::private_dirs(to.parent().unwrap())?;
+        }
+        match hard_link(&i.path, &to) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) if sys::other_disk(&e) => return err(CANNOT, OTHER_DISK),
+            r => r?,
+        }
+        Ok(self.linked.insert(i.id))
+    }
+    fn end(mut self, db: &Db, dir: &Path) -> Res<Size> {
+        let (mut copied, mut all) = (0, db.blobs.volumes()?);
+        let mut copy = |id: u64, from: &File, n: u64| -> Res<()> {
+            if sys::disk(dir).is_some_and(|(all, _, free)| free < (4 * SEG).min(all / 4) + n) {
+                return Err(sys::disk_full().into());
+            }
+            let to = volume_file(dir, id);
+            sys::private_dirs(to.parent().unwrap())?;
+            let mut new = sys::private(&to)?;
+            if io::copy(&mut from.take(n), &mut new)? < n {
+                return Err(io::Error::from(ErrorKind::UnexpectedEof).into());
+            }
+            copied += n;
+            Ok(new.sync_all()?)
+        };
+        all.retain(|i| !self.linked.contains(&i.id));
+        for i in &all {
+            if i.full {
+                self.link(i, dir)?;
+            } else if let Some(f) = open(&i.path)? {
+                copy(i.id, &f, i.bytes)?;
+                self.linked.insert(i.id);
+            }
+        }
+        // it is gone since: what it had in the end is still in the open file
+        if let Some((id, f)) = self.first.take().filter(|f| !self.linked.contains(&f.0)) {
+            copy(id, &f, f.metadata()?.len())?;
+        }
+        let bytes = volumes_in(dir)?.iter().map(|v| v.1.metadata().map(|m| m.len())).sum::<io::Result<u64>>()?;
+        if bytes > 0 {
+            sys::sync_dir(&dir.join(DIR))?;
+        }
+        Ok(Size { bytes, copied })
+    }
+}
+/// None: it has been deleted.
+fn open(p: &Path) -> io::Result<Option<File>> {
+    match File::open(p) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        r => r.map(Some),
+    }
 }
 /// Links the saved indexes and returns their bytes. The server only ever replaces or deletes these files, so what is linked is
 /// complete and stays as it is. They may be older than the log, or of collections that are dropped before the catalog is linked: a

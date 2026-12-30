@@ -8,13 +8,19 @@ pub enum Method {
     /// It asks for the head of the answer only.
     Head,
     Post,
-    /// Only agents' programs use it.
     Delete,
+    /// Only programs that store files use these.
+    Put,
+    Options,
 }
 #[derive(Default)]
 pub struct Request {
     pub method: Method,
     pub path: String,
+    /// What follows the question mark, as it was sent.
+    pub query: String,
+    /// All headers in the order they came, names in small letters. Only for a service that takes files: else it is empty.
+    pub headers: Vec<(String, String)>,
     pub(super) host: String,
     /// The website that sends it, if a browser says so.
     pub origin: Option<String>,
@@ -31,6 +37,8 @@ pub struct Request {
     pub len: usize,
     /// Another web server has passed it on, so that its sender may be anywhere.
     passed: bool,
+    /// It is of HTTP/1.0.
+    pub(super) old: bool,
     /// The sender wants no other answer on this connection, or doesn't say that it can take one.
     pub last: bool,
     /// The same, but not only because it was passed on.
@@ -63,13 +71,17 @@ impl Request {
     pub fn bearer(&self) -> Option<&str> {
         self.auth.split_once(' ').filter(|(k, _)| k.eq_ignore_ascii_case("bearer")).map(|(_, k)| k.trim())
     }
+    /// The first header with this name, which is in small letters. For a service that takes files.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|h| h.0 == name).map(|h| &h.1[..])
+    }
     /// Is its body of this kind?
     pub fn is(&self, kind: &str) -> bool {
         self.kind.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(kind)
     }
 }
-/// Takes the head of a request apart. None: something in it is wrong, or means more than we know.
-pub(super) fn read(head: &str) -> Option<Request> {
+/// Takes the head of a request apart. None: something in it is wrong, or means more than we know. `files`: for a service that takes files.
+pub(super) fn read(head: &str, files: bool) -> Option<Request> {
     let mut lines = head.split("\r\n");
     let mut first = lines.next()?.split(' ');
     let (method, path, version) = (first.next()?, first.next()?, first.next()?);
@@ -81,10 +93,12 @@ pub(super) fn read(head: &str) -> Option<Request> {
         "HEAD" => Method::Head,
         "POST" => Method::Post,
         "DELETE" => Method::Delete,
+        "PUT" if files => Method::Put,
+        "OPTIONS" if files => Method::Options,
         _ => return None,
     };
     let old = version == "HTTP/1.0";
-    let mut r = Request { method, path: path.split('?').next()?.into(), last: old, closes: old, ..Default::default() };
+    let mut r = Request { method, path: path.split('?').next()?.into(), query: path.split_once('?').map_or("", |p| p.1).into(), old, last: old, closes: old, ..Default::default() };
     let mut seen = Seen::default();
     for l in lines {
         let (name, v) = l.split_once(':')?;
@@ -94,6 +108,9 @@ pub(super) fn read(head: &str) -> Option<Request> {
             return None;
         }
         seen.header(&mut r, name, v, old)?;
+        if files {
+            r.headers.push((name.to_ascii_lowercase(), v.into()));
+        }
     }
     let named = seen.hosts == 1 && r.host.bytes().all(|c| c.is_ascii_alphanumeric() || b".-_:[]".contains(&c));
     (named && seen.lens <= 1 && !(r.chunked && seen.lens > 0)).then_some(r)
@@ -186,7 +203,7 @@ mod tests {
     }
     #[test]
     fn heads() {
-        let head = |more: &str| read(&format!("POST /api/state?x HTTP/1.1\r\nHost: a:1\r\n{more}"));
+        let head = |more: &str| read(&format!("POST /api/state?x HTTP/1.1\r\nHost: a:1\r\n{more}"), false);
         let r = head("Content-LENGTH: 12\r\nOrigin: http://a:1").unwrap();
         assert!(r.method == Method::Post && r.path == "/api/state" && r.host == "a:1" && r.len == 12 && !r.passed);
         for bad in [
@@ -210,10 +227,12 @@ mod tests {
         }
         assert!(head("X-Forwarded-For: 1.2.3.4").is_some_and(|r| r.passed && r.last && !r.closes));
         assert!(head("X-Forwarded-For: 1.1.1.1\r\nX-Forwarded-For: 2.2.2.2").is_some_and(|r| r.via == "1.1.1.1,2.2.2.2"));
-        assert!(head("Transfer-Encoding: chunked").is_some_and(|r| r.chunked) && read("POST / HTTP/1.0\r\nHost: a\r\nTransfer-Encoding: chunked").is_none());
-        assert!(!r.last && head("Connection: x, Close").unwrap().last && read("GET / HTTP/1.0\r\nHost: a").unwrap().last);
+        assert!(head("Transfer-Encoding: chunked").is_some_and(|r| r.chunked) && read("POST / HTTP/1.0\r\nHost: a\r\nTransfer-Encoding: chunked", false).is_none());
+        assert!(!r.last && head("Connection: x, Close").unwrap().last && read("GET / HTTP/1.0\r\nHost: a", false).unwrap().last);
         for bad in ["GET / HTTP/1.1", "GET http://a/ HTTP/1.1\r\nHost: a", "PUT / HTTP/1.1\r\nHost: a", "GET /  HTTP/1.1\r\nHost: a", "GET / HTTP/2\r\nHost: a", "GET / HTTP/1.1\r\nHost: a/b"] {
-            assert!(read(bad).is_none(), "{bad:?}");
+            assert!(read(bad, false).is_none(), "{bad:?}");
         }
+        let r = read("PUT /b/k?partNumber=1&uploadId=x HTTP/1.1\r\nHost: a\r\nX-Amz-Date: 1", true).unwrap();
+        assert!(r.method == Method::Put && r.path == "/b/k" && r.query == "partNumber=1&uploadId=x" && r.header("x-amz-date") == Some("1"));
     }
 }

@@ -11,6 +11,7 @@ use crate::backups::vault::Key;
 use crate::backups::{from_archive, from_copies};
 use crate::base::err::*;
 use crate::base::sys::{self, DirBuilderExt};
+use crate::storage::blobs::DIR;
 use crate::storage::log::Stamp;
 use crate::storage::store::{Db, RESTORING as STAGE};
 use std::io::{self, ErrorKind};
@@ -25,6 +26,8 @@ From what a server saves with --backupTo:
   --before <moment>  changes from this moment on are left out (default: none are)
   --line <name>      which history, if the place holds several: kalkidb backup list shows them (default: the newest that fits)
   --backupKey <file> the secret, if the backup is encrypted
+  --evenDamaged      goes on if the content of some stored files is missing or damaged in the backup, and says which. Without it
+                     nothing is restored then
 
 For each replica set of a sharded cluster, once, with the moment that kalkidb backup common gives:
 
@@ -38,6 +41,7 @@ From two backups made with createBackup:
   --before <moment>  changes from this moment on are left out: a time with its zone, such as 2026-12-26T14:05:00Z or
                      2026-12-26T14:05:00.250+05:30, or the ts of an entry of local.oplog.rs, such as 1798293900:3
   --dbpath <dir>     the directory to make
+  --evenDamaged      as above
 
 The server must have run with --replSet, if only as a set of one member. Neither backup is changed.";
 
@@ -145,6 +149,7 @@ struct Given {
     line: Option<String>,
     key: Option<String>,
     hosts: Vec<String>,
+    even: bool,
 }
 impl Given {
     fn slot(&mut self, option: &str) -> Option<&mut Option<String>> {
@@ -173,6 +178,10 @@ impl Given {
                 given.hosts.push(h);
                 continue;
             }
+            if a == "--evenDamaged" {
+                given.even = true;
+                continue;
+            }
             let Some(slot) = given.slot(k) else { return Err(format!("restore: unknown option {k}\n\n{HELP}")) };
             let v = v.or_else(|| args.next()).filter(|v| !v.is_empty()).ok_or(format!("restore: {k} needs a value"))?;
             if slot.replace(v).is_some() {
@@ -185,7 +194,7 @@ impl Given {
         fn need(v: Option<String>, option: &str) -> Result<String, String> {
             v.ok_or_else(|| format!("restore: {option} is missing\n\n{HELP}"))
         }
-        let Given { backup, changes, before, dbpath, from, line, key, hosts } = self;
+        let Given { backup, changes, before, dbpath, from, line, key, hosts, even } = self;
         if let Some(at) = from {
             let to = need(dbpath, "--dbpath")?.into();
             if let Some((option, _)) = [("--backup", &backup), ("--changes", &changes)].iter().find(|o| o.1.is_some()) {
@@ -193,7 +202,7 @@ impl Given {
             }
             let key = key.map(|k| Key::read(&k)).transpose()?;
             let before = before.map(|b| Before::parse(&b)).transpose()?;
-            return Ok(Ask { from: From::Archive(from_archive::Wanted { at, line, key, before }), hosts, to });
+            return Ok(Ask { from: From::Archive(from_archive::Wanted { at, line, key, before, even }), hosts, to });
         }
         let (backup, changes) = (need(backup, "--backup")?.into(), need(changes, "--changes")?.into());
         let (before, to) = (need(before, "--before")?, need(dbpath, "--dbpath")?.into());
@@ -201,7 +210,7 @@ impl Given {
             return Err(format!("restore: {option} goes with --from"));
         }
         let before = Before::parse(&before)?;
-        Ok(Ask { from: From::Copies(from_copies::Copies { backup, changes, before }), hosts, to })
+        Ok(Ask { from: From::Copies(from_copies::Copies { backup, changes, before, even }), hosts, to })
     }
 }
 
@@ -249,6 +258,10 @@ fn put_in_place(stage: &Path, to: &Path) -> Res<()> {
     // the catalog comes last: without it no server takes the rest for a database
     for f in files::of(stage)?.iter().filter(|f| !files::is_named(f, CATALOG)) {
         std::fs::rename(f, to.join(f.file_name().unwrap()))?;
+    }
+    match std::fs::rename(stage.join(DIR), to.join(DIR)) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        r => r?,
     }
     sys::sync_dir(to)?;
     match std::fs::rename(stage.join(CATALOG), to.join(CATALOG)) {

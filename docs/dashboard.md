@@ -7,6 +7,7 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 | --- | --- |
 | Overview | operations, response times, memory and connections, live or for the last hour or day; a warning when the backup falls behind |
 | Collections | documents to find, add, change and delete; pipelines; indexes; sizes. Deleting a collection needs its name typed |
+| Files | [stored files](files.md): buckets and folders, uploading, previews, links for others; the keys of programs, and how they connect |
 | Slow queries | the last 200 operations over 100 ms, or another limit, with how to make them faster and [what they waited for](slow.md) |
 | Connections | which programs are connected, and what runs now, with a way to stop it |
 | Users | users, roles and passwords |
@@ -46,6 +47,19 @@ their own. Without one, passwords cross the network readable, so rather keep it 
 
 `--dashboard off` turns it off. If the usual port is taken, the server starts without a dashboard and says so in its log; an address that you
 gave has to work. Servers with `--shardsvr`, `--configsvr` or `--configdb` have no dashboard unless you give an address.
+
+## Files
+
+The page works with or without `--s3`. Only links need that option, and programs do.
+
+- **Who may do what.** Whoever may read the database `kalkidb_files` sees files. Changing them takes the right to write in every database, as
+  `root` and `readWriteAnyDatabase` have it. Keys are for whoever may manage users.
+- **Uploading** takes files of up to 5 GB, three at a time, also whole folders that are dropped on the page. It goes on while you look at other
+  pages, but ends when the tab is closed. Before files are replaced, the page asks.
+- **A stored file can't run a script in the dashboard.** PNG, JPEG, GIF, WebP, AVIF, BMP and ICO images are shown, and PDFs open in a tab of their own.
+  All else, web pages and SVG among it, can only be downloaded.
+- **A link** lets whoever has it get one file for 15 minutes to 7 days. It is signed with a key that you choose, and ends at once when that key is
+  stopped, renewed or deleted.
 
 ## What it costs
 

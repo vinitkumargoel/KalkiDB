@@ -122,7 +122,7 @@ const CHUNK: u64 = if SEG / 128 > sys::PAGE as u64 { SEG / 128 } else { sys::PAG
 /// So much in a second or less, and a segment gets all of its room.
 const RUSH: u64 = 2 << 20;
 /// Disk space new documents do not get, so that deleting and cleaning up still work on a full disk.
-const SPARE: u64 = 2 * SEG;
+pub const SPARE: u64 = 2 * SEG;
 /// A network thread waits so long at most for another one that hands writes to the files.
 const STANDS: Duration = Duration::from_millis(20);
 /// A flush that takes so long, in microseconds, is worth sparing: a hard disk has to turn for each.
@@ -396,7 +396,11 @@ impl Log {
     }
     /// The same once `more` bytes have been written.
     pub fn tight_for(&self, more: u64) -> bool {
-        let short = |taken: u64| sys::disk(&self.dir).is_some_and(|(all, _, free)| free < SPARE.min(all / 4) + more + taken);
+        self.short_of(1, more)
+    }
+    /// The same for whoever may use the spare space, but for one part in so many.
+    fn short_of(&self, part: u64, more: u64) -> bool {
+        let short = |taken: u64| sys::disk(&self.dir).is_some_and(|(all, _, free)| free < SPARE.min(all / 4) / part + more + taken);
         let taken = self.uncounted.as_ref().map_or(0, |u| u.load(Relaxed));
         if taken == 0 || short(0) || !short(taken) {
             return short(0);

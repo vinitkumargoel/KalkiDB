@@ -8,6 +8,7 @@ seconds of data, and any moment of the last 7 days can be brought back.
 | Runs | by itself, all the time | when you call it | when you call it |
 | What you can lose | about 10 seconds | everything since the last one | everything since the last one |
 | What you get | any moment of the last days | a copy of the data directory at one moment | the documents and index definitions, for KalkiDB or MongoDB |
+| [Files](files.md) stored over S3's protocol | saved | saved | **not saved**, only their names. Use `aws s3 sync` or one of the others |
 | Where it goes | another disk or machine, or S3, encrypted if you like | the same disk first, then anywhere | anywhere |
 | Restoring | `kalkidb restore --from` | start a server on it | `mongorestore` into a running server |
 
@@ -35,6 +36,9 @@ isn't mounted is noticed. It can also be [a bucket](#to-s3): `--backupTo s3://my
   written meanwhile, a new full backup is made, and the moments before it are missing.
 - **An older state of the data never spoils the backup.** When you start a server on restored data with the same `--backupTo`, it begins a new line there. The old one stays until you delete its folder in `lines/`.
 - **Make a full backup now,** before something risky: `db.adminCommand({ createBackup: 1 })`.
+- **[Files](files.md) are saved too,** each byte once: a file's content is in the backup before the change that names it. Without `--replSet` they come with the full backups.
+  They hardly get smaller, so reckon with their full size. The first time, and when another member of a set takes over the saving, all of them are sent, and no other changes are saved until that is done: with hundreds of GB give
+  the log room for so long (`--oplogSize`).
 
 ### To S3
 
@@ -75,6 +79,8 @@ kalkidb backup list --from /mnt/backup/shop --backupKey backup.key       # which
 kalkidb backup verify --from /mnt/backup/shop --backupKey backup.key     # reads everything. Ends with 0 only if all is well
 ```
 
+Both count [files](files.md) too: `verify` reads the content of all of them.
+
 And restore it now and then: that is the only full proof.
 
 ### The machine is lost
@@ -87,6 +93,7 @@ kalkidb --dbpath /data --replSet rs0 --backupTo /mnt/backup/shop --backupKey bac
 ```
 
 Then add the other members, empty, with `rs.add()`. If the newest full backup is damaged, an older one is used with more changes on top, and the command says so.
+If the content of stored [files](files.md) is damaged or missing in the backup, `restore` names them and stops. With `--evenDamaged` it restores all else; those files are still listed, but can't be read until they are stored again.
 
 ### A sharded cluster
 
@@ -165,7 +172,7 @@ backup has and how many of them were copied (`copiedBytes`). Percona's MongoDB h
   name has to begin with `backup`.
 - **It does not protect from a broken disk until you copy it elsewhere**, for example with `rsync -a /data/backup-monday other-machine:/backups/`.
   Nothing changes in it, so take your time.
-- **It takes almost no space at first,** at most 64 MB. As the server cleans up old files, the backup keeps them, up to the full size of the data at
+- **It takes almost no space at first,** at most 64 MB, and up to 256 MB more if there are [files](files.md). As the server cleans up old files, the backup keeps them, up to the full size of the data at
   that moment. Delete backups you have copied.
 - **The first start on it is fast,** because the saved indexes come along (the `.idx` files, [more](limits.md#data-and-memory)). A backup made by an
   older version lacks them, and a server of another version than the one that saved them can't use them. The first start then builds the indexes,
