@@ -2,20 +2,24 @@
 use crate::pipeline::{env::Env, stage::{Sink, Step}};
 use crate::types::bson::*;
 use crate::base::{err::*, work::{self, Mem}};
-use crate::language::{expr::{self, Ex}, rewrite::shown};
+use crate::language::{expr::{self, Ex}, meta, rewrite::shown};
 
 #[derive(Clone)]
 pub struct Redact(Ex);
 
 impl Redact {
     pub fn parse(e: &El) -> Res<Redact> {
-        Ok(Redact(expr::apart(|| expr::parse(e))?))
+        // as in MongoDB, what is not known is missing here, and no error
+        let (x, asked) = meta::asking(|| meta::knowing(meta::ANY, || expr::apart(|| expr::parse(e))))?;
+        // nor does it get the key of a sort, but that of $geoNear, which has it at hand
+        let near = if asked & meta::SORT != 0 { meta::GEO } else { 0 };
+        meta::ask(asked & (meta::known() | !meta::ANY | meta::GEO) & !meta::SORT | near);
+        Ok(Redact(x))
     }
     /// Writes what is left of a document. False: nothing is, not even an empty one.
     fn doc(&self, d: &[u8], root: &[u8], o: &mut Vec<u8>) -> Res<bool> {
         work::spend(4)?;
-        // scores are not passed on to it, as in MongoDB
-        let v = crate::language::meta::with(vec![], || self.0.run_within(d, root))?;
+        let v = self.0.run_within(d, root)?;
         match v.el().as_str() {
             Some("keep") => o.extend_from_slice(d),
             Some("prune") => return Ok(false),

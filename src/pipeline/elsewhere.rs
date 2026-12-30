@@ -2,7 +2,6 @@
 //! there: sharding provides the rest. At a router all collections are elsewhere, a shard has a part of them, and a secondary has the
 //! primary do the writing.
 use crate::base::err::*;
-use crate::language::meta;
 use crate::pipeline::{agg::Agg, env::Env};
 use crate::storage::options::Series;
 use crate::types::{bson::*, collation};
@@ -37,10 +36,6 @@ pub struct Given {
 impl Given {
     pub(super) fn open(&self, env: &mut Env, coll: &str) -> Res<Agg> {
         open(env, coll, self.pipe.clone(), &self.vars, self.asks)
-    }
-    /// Do its documents come with scores, which those of a `$unionWith` have not?
-    pub(super) fn scored(&self) -> bool {
-        self.asks & (meta::GEO | meta::TEXT) != 0
     }
 }
 /// Runs a pipeline on a collection that is read elsewhere.

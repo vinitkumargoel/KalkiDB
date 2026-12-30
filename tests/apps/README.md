@@ -47,3 +47,5 @@ Test suites of applications and libraries, on MongoDB 9.0.9 and on KalkiDB:
 Beanie, Mongoid and Django ran too, but not to the end on both. 8 tests of Beanie failed on KalkiDB, all of which fail on MongoDB too or read the plan
 of a `$count`. Mongoid passed 18,473 and failed 9 for reasons of its own. Of Django's database tests, those that were reached within half an hour all passed.
 The suites are those of the projects themselves and are not copied here.
+
+[social-feed](social-feed/README.md) is an application of our own, a social network, that runs the same steps on both servers.

@@ -83,6 +83,10 @@ These were found by running MongoDB's and DocumentDB's test suites ([how](testin
 - **The sort key under a collation:** `{$meta: "sortKey"}` gives the same keys as MongoDB, which often are not valid UTF-8, so a driver may have to
   be told to accept them. When the sort of a pipeline goes along an index with that collation, MongoDB encodes its keys twice. Here they are the
   same with and without an index.
+- **The score of a text in `$redact`:** `$redact` and the stages behind it can read `{$meta: "textScore"}`. In MongoDB it is silently missing there
+  when no stage before `$redact` asked for it, so that a `$redact` by the score drops everything.
+- **The locale `zh@collation=stroke`:** always works. MongoDB takes it only until somebody uses `zh_Hant`, which is the same order, and refuses it
+  from then on, until it is started again.
 - **Numbers:** a decimal `NaN` may come back without its minus sign.
 - **Not there:** `splitVector`, `$listCachedAndActiveUsers`, `local.startup_log`, tables of MongoDB's internals such as `$_internal...` stages, and
   the commands for Queryable Encryption's upkeep (`compactStructuredEncryptionData`).

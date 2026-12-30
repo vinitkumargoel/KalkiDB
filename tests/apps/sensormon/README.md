@@ -24,7 +24,7 @@ The numbers are those of `repro.py`, before anything was fixed.
 | **2** | `storageSize` of a time series, for each reading | 2.4 bytes | 105 bytes. In another run (`size.py`) 2.3 and 165 |
 | **3** | Change the metadata of 1 million readings in a time series | 0.08 s | 2.8 s |
 | **3** | Delete half of 1 million readings from a time series | 0.22 s | 0.72 s |
-| 4 | `$densify` by `m.d` where `m` is missing | new documents have `m: {}` | they have no `m` |
+| 4 (fixed) | `$densify` by `m.d` where `m` is missing | new documents have `m: {}` | they have no `m` |
 | 5 | `collStats` of a time series | 42 fields on buckets | only `bucketsNs` |
 | 6 | Hint `{t: 1}` on a time series with an index and a partial TTL index on `t` | works | code 27 |
 | 7 | Array as `_id` in a time series | accepted | code 53 |

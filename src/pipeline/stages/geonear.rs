@@ -166,6 +166,9 @@ impl GeoNear {
     }
 }
 impl Step for GeoNear {
+    fn tells(&self) -> u8 {
+        meta::GEO | meta::SORT
+    }
     fn copy(&self) -> Box<dyn Step> {
         Box::new(self.clone())
     }
