@@ -6,7 +6,7 @@ import argparse, concurrent.futures, os, shutil, signal, subprocess, sys, tempfi
 
 FOLDER = os.path.dirname(os.path.abspath(__file__))
 HELP = {"run", "server", "lab"}      # not tests
-ALONE = ["many", "mix"]              # they measure, so nothing else runs beside them
+ALONE = ["many", "mix", "slowdisk"]              # they measure, so nothing else runs beside them
 RESULTS = {0: "ok", 3: "skipped"}
 RUNNING = set()
 

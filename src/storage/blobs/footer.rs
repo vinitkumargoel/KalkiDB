@@ -69,7 +69,7 @@ impl Volume {
     fn write_list(&self, at: u64) -> io::Result<Option<u64>> {
         let (mut pos, mut count, mut blobs) = (at, 0u32, 0u32);
         let mut block = Vec::with_capacity(BLOCK + 8);
-        let mut done = Ok(());
+        let (mut done, unread) = (Ok(()), self.unread.load(Relaxed));
         let mut put = |block: &mut Vec<u8>| {
             let sum = self.list_sum(block);
             block.extend_from_slice(&sum.to_le_bytes());
@@ -94,6 +94,10 @@ impl Volume {
             }
             done.is_ok()
         });
+        // A start believes the list, so what is missing in it is lost.
+        if self.unread.load(Relaxed) != unread {
+            return Err(io::Error::other("a part of the volume could not be read"));
+        }
         if done.is_ok() && !block.is_empty() {
             done = put(&mut block);
         }

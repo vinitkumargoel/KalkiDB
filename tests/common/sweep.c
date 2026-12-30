@@ -22,7 +22,7 @@
 static atomic_long calls;
 static void tell(int fd, const char *s) { syscall(SYS_write, fd, s, strlen(s)); } // not through the write() below
 
-// What a path is to the database: a segment, the directory itself, or the name of another file with its numbers left out. NULL: none of its files.
+// What a path is to the database: a segment, a volume of files, the directory itself, or the name of another file with its numbers left out. NULL: none of its files.
 static const char *kind(const char *path, char *out, size_t n) {
     const char *dir = getenv("SWEEP_DIR");
     size_t l = dir ? strlen(dir) : 0, o = 0;
@@ -34,6 +34,7 @@ static const char *kind(const char *path, char *out, size_t n) {
     if (end > 10 && !strcmp(path + end - 10, " (deleted)")) end -= 10;
     if (path[0] == '#') return "nameless"; // O_TMPFILE
     if (end > 4 && !strncmp(path + end - 4, ".seg", 4)) return "segment";
+    if (end > 4 && !strncmp(path + end - 4, ".vol", 4)) return "volume";
     if (!strncmp(path, "catalog-", 8)) return "catalog-N";
     for (size_t i = 0; i < end && o + 2 < n; i++) {
         if (!isdigit((unsigned char)path[i])) out[o++] = path[i];

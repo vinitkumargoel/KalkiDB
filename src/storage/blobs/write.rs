@@ -133,7 +133,7 @@ impl Blobs {
         let newest = self.known(|k| {
             let newest = k.volumes.values().max_by_key(|v| v.id);
             // (not with one that has a second name: a backup shares it)
-            let v = newest.filter(|v| !v.full() && sys::names(&v.file).is_ok_and(|n| n == 1)).cloned();
+            let v = newest.filter(|v| !v.full() && !v.doubt && sys::names(&v.file).is_ok_and(|n| n == 1)).cloned();
             k.needs.tail = Some(v.as_ref().map(|v| v.id));
             v
         });

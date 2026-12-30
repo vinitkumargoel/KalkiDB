@@ -837,7 +837,7 @@ pub fn on_crash(f: fn(u32, usize, usize)) {
     unsafe { SetUnhandledExceptionFilter(Some(met)) };
 }
 /// The places in the program that led here. Says how many there are.
-pub fn stack(to: &mut [usize]) -> usize {
+pub fn places(to: &mut [usize]) -> usize {
     unsafe extern "system" {
         fn RtlCaptureStackBackTrace(skip: u32, n: u32, to: *mut usize, hash: *mut u32) -> u16;
     }

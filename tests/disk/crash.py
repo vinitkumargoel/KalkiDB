@@ -5,10 +5,11 @@ them has its answer. Saved indexes (*.idx) come through a power cut whole, torn,
 Now and then it is stopped in the ordinary way. Every third server has a disk as slow as a hard disk, for which the log is written in another way.
 usage: crash.py <server binary> <port> [seconds] [seed]      (env ARGS: more options for the server, such as --compress)
 Build the server with --features tiny-segments, so segments fill up, get cleaned and are reused within seconds."""
-import os, random, shutil, signal, sys, threading, time
+import os, random, signal, sys, threading, time
 import pymongo
 from pymongo.write_concern import WriteConcern
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from common.power import cut, shadowed
 from common.servers import Server, fail, home
 from common.shims import shim
 
@@ -24,11 +25,9 @@ stats = dict(kills=0, power=0, stops=0, indexes=0, ops=0, lost_unflushed=0)
 
 def start():
     stats["indexes"] += len([f for f in os.listdir(data) if f.endswith(".idx")]) if os.path.exists(data) else 0
-    shutil.rmtree(shadow, ignore_errors=True)
-    if os.path.exists(data): shutil.copytree(data, shadow)
-    else: os.mkdir(shadow)
+    kept = shadowed(data, shadow)
     starts[0] += 1; slow = {"SLOWFLUSH": "4000"} if starts[0] % 3 == 0 else {}
-    s = Server(binary, *more, port=port, dir=data, env={"LD_PRELOAD": shim("powercut"), "SHADOW": shadow, **slow}, start=False)
+    s = Server(binary, *more, port=port, dir=data, env={"LD_PRELOAD": shim("powercut"), **kept, **slow}, start=False)
     if not s.start(20): fail(f"seed {seed}: does not start: " + s.log()[-600:])
     return s, s.client(retryReads=True, serverSelectionTimeoutMS=300)
 
@@ -135,29 +134,7 @@ while time.time() - begin < secs:
     c.close()
     if power:
         stats["power"] += 1
-        # some pages the kernel had written on its own accord made it to the disk as well, in any order
-        for f in os.listdir(data):
-            if not f.endswith(".seg"): continue
-            a, b = f"{data}/{f}", f"{shadow}/{f}"
-            if not os.path.exists(b) and R.random() < .5: continue
-            live = open(a, "rb").read(); old = open(b, "rb").read() if os.path.exists(b) else b""
-            if old[:64] != live[:64] and old[8:16] != live[8:16] and old: continue  # the slot was reused meanwhile
-            if len(live) > 26 and live[26] & 1:  # compressed: flushed as a whole before it took the old file's name, so the disk has either of them
-                if R.random() < .5 or not old: open(b, "wb").write(live)
-                continue
-            chance = R.choice([0, .5, .95])
-            out = bytearray(len(live))
-            for q in range(0, len(live), 4096):
-                out[q:q + 4096] = live[q:q + 4096] if R.random() < chance or old[q:q + 4096] == live[q:q + 4096] else old[q:q + 4096].ljust(len(live[q:q + 4096]), b"\0")
-            open(b, "wb").write(out)
-        for f in os.listdir(data):
-            if not f.endswith(".idx") or R.random() < .3: continue  # it stays as it was at the start, or away
-            b = bytearray(open(f"{data}/{f}", "rb").read())
-            if R.random() < .4:
-                for q in range(0, len(b), 4096):
-                    if R.random() < .2: b[q:q + 4096] = bytes(len(b[q:q + 4096]))
-            open(f"{shadow}/{f}", "wb").write(b)
-        shutil.rmtree(data); os.rename(shadow, data)
+        cut(data, shadow, R)
     elif end: stats["stops"] += 1
     else:
         stats["kills"] += 1

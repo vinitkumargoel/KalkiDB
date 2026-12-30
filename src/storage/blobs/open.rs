@@ -1,7 +1,7 @@
 //! What a start finds. Full volumes have a list of what is in them (footer.rs). The newest has none yet: it is read from record to record,
 //! and its contents are compared with their checksums, since a crash can leave a record whose head is on disk and whose content is not.
 use super::footer::{Entry, List};
-use super::volume::{HEADER, Volume, id_of};
+use super::volume::{HEADER, Head, Volume, id_of};
 use super::walk::Found;
 use super::{Blob, Blobs, DIR, Id, Known, Spot};
 use crate::base::lock::Mutex;
@@ -24,6 +24,10 @@ struct Gather {
     parts: HashMap<Id, Parts>,
 }
 impl Gather {
+    /// Has a piece with this number been met already?
+    fn has(&self, h: &Head) -> bool {
+        if h.n == 0 && h.last { self.blobs.contains_key(&h.id) } else { self.parts.get(&h.id).is_some_and(|p| p.met.contains_key(&h.n)) }
+    }
     fn add(&mut self, e: Entry) {
         if e.n == 0 && e.last {
             self.blobs.insert(e.id, Blob { len: e.spot.len as u64, spots: vec![e.spot].into() });
@@ -61,7 +65,8 @@ pub(super) fn paths(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 /// Reads what is in a volume, whose file has `len` bytes. Contents are looked at in the newest one alone: the others were on disk before
-/// there was a newer one.
+/// there was a newer one. But one that could not be flushed ends too, without a list, and what is in it may be a copy of a piece (clean.rs)
+/// whose content never got to the disk. So a copy from such a volume only counts if it is whole.
 fn take_in(v: &mut Volume, len: u64, list: Option<List>, newest: bool, all: &mut Gather) -> io::Result<()> {
     if let Some(l) = &list {
         v.list.store(l.at, Release);
@@ -75,6 +80,7 @@ fn take_in(v: &mut Volume, len: u64, list: Option<List>, newest: bool, all: &mut
     let (mut end, mut torn, mut holes) = (HEADER, vec![], 0);
     v.walk(HEADER, upto, newest, &mut |f| {
         match f {
+            Found::Good(off, h) if list.is_none() && !newest && all.has(&h) && v.piece(off, &h.id).is_err() => torn.push(off as u32),
             Found::Good(off, h) => {
                 all.add(Entry { id: h.id, n: h.n, last: h.last, spot: Spot { vol: v.id, off: off as u32, len: h.len } });
                 end = off + h.size();
@@ -91,6 +97,10 @@ fn take_in(v: &mut Volume, len: u64, list: Option<List>, newest: bool, all: &mut
         eprintln!("{}: {} pieces of files are damaged, or were being written when the server stopped", v.path.display(), torn.len() + holes);
     }
     v.torn = torn;
+    v.doubt = v.unread.load(Relaxed) > 0;
+    if v.doubt {
+        eprintln!("{}: the disk could not read all of it, so files may be missing until it can. This volume stays as it is", v.path.display());
+    }
     if list.is_none() {
         // The server may have ended before it had put everything on disk, but the system still had it. From here on it counts as stored.
         v.file.sync_all()?;

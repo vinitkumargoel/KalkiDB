@@ -43,6 +43,10 @@ pub(super) struct Volume {
     pub(super) list: AtomicU64,
     /// Records that a start has found not to be whole, as a crash leaves them. The list leaves them out.
     pub(super) torn: Vec<u32>,
+    /// So often the disk could not read a part of it while its records were gone through: what is there was not found then.
+    pub(super) unread: AtomicU64,
+    /// That happened when it was opened. It may hold more than is known, so nothing is written to it, and it is not deleted.
+    pub(super) doubt: bool,
 }
 /// The checksum of a head at this place.
 fn head_sum(h: &[u8], born: u64, off: u64) -> u32 {
@@ -113,7 +117,7 @@ pub(super) fn id_of(p: &Path) -> Option<u64> {
 }
 impl Volume {
     pub(super) fn of(id: u64, born: u64, path: PathBuf, file: File) -> Volume {
-        Volume { id, born, path, file, end: AtomicU64::new(HEADER), synced: AtomicU64::new(HEADER), list: AtomicU64::new(0), torn: vec![] }
+        Volume { id, born, path, file, end: AtomicU64::new(HEADER), synced: AtomicU64::new(HEADER), list: AtomicU64::new(0), torn: vec![], unread: AtomicU64::new(0), doubt: false }
     }
     /// Begins a new one, whose name is on disk when this returns. `after`: the newest there is.
     pub(super) fn create(dir: &Path, after: u64) -> io::Result<Volume> {
