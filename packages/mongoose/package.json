@@ -1,0 +1,20 @@
+{
+  "name": "@kalkidb/mongoose",
+  "version": "0.1.0",
+  "description": "Mongoose, several times faster: the app and its models stay as they are",
+  "license": "Apache-2.0",
+  "repository": { "type": "git", "url": "git+https://github.com/vinitkumargoel/kalkidb.git", "directory": "packages/mongoose" },
+  "main": "index.js",
+  "types": "index.d.ts",
+  "exports": {
+    ".": { "types": "./index.d.ts", "default": "./index.js" },
+    "./fast": { "types": "./fast.d.ts", "default": "./fast.js" },
+    "./package.json": "./package.json"
+  },
+  "files": ["index.js", "fast.js", "index.d.ts", "fast.d.ts", "README.md"],
+  "engines": { "node": ">=20.19" },
+  "scripts": { "test": "node --test" },
+  "dependencies": { "@kalkidb/client": "^0.1.0" },
+  "peerDependencies": { "mongoose": "^8.0.0 || ^9.0.0" },
+  "devDependencies": { "mongoose": "^9.14.1", "mongoose8": "npm:mongoose@^8.24.15" }
+}

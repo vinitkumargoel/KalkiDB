@@ -34,11 +34,13 @@ class MongoWaitQueueTimeoutError extends MongoError {
   get name() { return "MongoWaitQueueTimeoutError"; }
 }
 
-const isPlain = (v) => v !== null && typeof v === "object" && v._bsontype === undefined && !(v instanceof Date) && !(v instanceof Uint8Array) && !(v instanceof RegExp);
+// (one with a toBSON, such as a document of Mongoose, may hold itself, and only what that gives back is sent)
+const isPlain = (v) => v !== null && typeof v === "object" && v._bsontype === undefined && typeof v.toBSON !== "function" && !(v instanceof Date) && !(v instanceof Uint8Array) && !(v instanceof RegExp);
 /** The fields that a filter names, and with what operators: two with the same take about as long. */
 const shape = (filter) => {
   let s = "";
   if (filter instanceof Map) filter = Object.fromEntries(filter);
+  if (typeof filter?.toBSON === "function") return " ?";
   for (const k in filter) {
     s += ` ${k}`;
     const v = filter[k];
@@ -119,6 +121,9 @@ class MongoClient extends BaseClient {
   }
   /** The database with this name, or the one that the address names. */
   db(name = this.#settings.db ?? "test", options) { return super.db(name, options); }
+
+  /** Is there a server that takes commands right now? */
+  get connected() { return this.#server !== undefined; }
 
   // ---- which server ----
 
@@ -206,11 +211,13 @@ class MongoClient extends BaseClient {
 
   // ---- commands ----
 
+  /** The name of a new session: in the types of the `bson` that `encode` uses. */
+  sessionId() { return { id: new BSON.UUID() }; }
   /** Gives a write a number by which the server knows it again, and a session, which numbers one write at a time: to be given back. */
   #number(command) {
     let s;
     do s = this.#free.pop(); while (s && Date.now() - s.used > FORGET);
-    s ??= { id: { id: new BSON.UUID() }, number: 0n };
+    s ??= { id: this.sessionId(), number: 0n };
     s.used = Date.now();
     command.lsid = s.id;
     command.txnNumber = ++s.number;
@@ -242,7 +249,7 @@ class MongoClient extends BaseClient {
     const harmless = isHarmless(name, command);
     const again = !inside && (own !== undefined || (retryReads && harmless));
     // what the user hears when no answer comes
-    const fate = { inside, commits: name === "commitTransaction", doubt: name === "commitTransaction" || !(inside || harmless || name === "getMore") };
+    const fate = { inside, commits: name === "commitTransaction", doubt: name === "commitTransaction" || !(inside || harmless || name === "getMore"), sent: false };
     let kind;
     if (!open_ && !ends && sent.length < LARGE && !this.#waits(server, name, command.writeConcern)) {
       kind = kindOf(name, db, command, list);
@@ -257,6 +264,7 @@ class MongoClient extends BaseClient {
         } catch (e) {
           if (e?.full) throw new MongoWaitQueueTimeoutError(e.message);
           if (!(e instanceof Broken)) throw e; // the user's own reason
+          fate.sent ||= e.sent;
           if (this.#closed) throw this.#lost("the client was closed", e, fate);
           // what never left can go to the next one, whatever it is
           if (e.sent ? !again || tries++ : now() >= end) throw this.#lost(`the connection to the database was lost: ${e.message}`, e, fate);
@@ -264,7 +272,15 @@ class MongoClient extends BaseClient {
           continue;
         }
         try {
-          return this.decode(reply, options, check);
+          const r = this.decode(reply, options, check);
+          // done, but not confirmed by the others: the primary was about to step down. The next one says whether it was kept
+          const doubt = own && r.writeConcernError;
+          if (doubt && (AWAY.has(Number(doubt.code)) || r.errorLabels?.includes("RetryableWriteError")) && !tries++) {
+            if (AWAY.has(Number(doubt.code))) server.leave();
+            server = await this.#next(new MongoServerError({ ...doubt, errorLabels: r.errorLabels }), fate, false);
+            continue;
+          }
+          return r;
         } catch (e) {
           if (!(e instanceof MongoServerError)) throw e;
           const away = AWAY.has(e.code);
@@ -301,8 +317,8 @@ class MongoClient extends BaseClient {
     if (concern?.j || (concern?.w !== undefined && concern.w !== 1 && concern.w !== 0)) return true;
     return server.isSet && concern?.w === undefined;
   }
-  #lost(message, cause, { inside, commits, doubt }) {
-    const uncertain = cause.sent && doubt;
+  #lost(message, cause, { inside, commits, doubt, sent }) {
+    const uncertain = sent && doubt; // whichever try it was that left
     const e = new MongoNetworkError(uncertain ? `${message}. It may have been done all the same` : message, { uncertain, resumable: true, cause });
     if (commits) e.errorLabels.push("UnknownTransactionCommitResult");
     else if (inside) e.errorLabels.push("TransientTransactionError");
@@ -320,7 +336,7 @@ class MongoClient extends BaseClient {
       const ids = this.#free.splice(0).map((s) => s.id);
       if (ids.length) {
         let timer;
-        const bye = server.ask(BSON.serialize({ endSessions: ids, $db: "admin" }), undefined, undefined, true).catch(() => {});
+        const bye = server.ask(this.encode("admin", { endSessions: ids }), undefined, undefined, true).catch(() => {});
         await Promise.race([bye, new Promise((yes) => (timer = setTimeout(yes, 1000)))]);
         clearTimeout(timer);
       }

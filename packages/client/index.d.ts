@@ -167,6 +167,13 @@ export interface MongoClientOptions extends FormatOptions {
   cert?: string | Buffer;
   key?: string | Buffer;
   passphrase?: string;
+  servername?: string;
+  rejectUnauthorized?: boolean;
+  checkServerIdentity?: (host: string, certificate: any) => Error | undefined;
+  secureContext?: unknown;
+  ciphers?: string;
+  minVersion?: string;
+  maxVersion?: string;
   /** How long finding a server that takes commands may take, in milliseconds. 30,000 unless you say otherwise. */
   serverSelectionTimeoutMS?: number;
   /** 30,000 unless you say otherwise. */
@@ -213,6 +220,8 @@ export class MongoClient extends EventEmitter {
   static connect(url: string, options?: MongoClientOptions): Promise<MongoClient>;
   readonly options: MongoClientOptions;
   connect(): Promise<this>;
+  /** Is there a server that takes commands right now? */
+  readonly connected: boolean;
   /** The database with this name, or the one that the address names. */
   db(name?: string, options?: { writeConcern?: WriteConcern }): Db;
   startSession(options?: { defaultTransactionOptions?: TransactionOptions }): ClientSession;
