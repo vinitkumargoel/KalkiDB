@@ -2,10 +2,12 @@
 // steps, then the transaction uses the same key. "Duplicate key" is final for an application, "write conflict" means try again.
 import { attempt, Differences } from "../src/compare.js";
 
-function histories(present, length) { // valid sequences of steps on one key
+function histories(present, length, other) { // valid sequences of steps on one key
+  // a number, unlike an _id, can also be given up by a document that stays, and be taken back
+  const next = (p, h) => p ? ["update", "delete", ...(other ? ["give up"] : [])] : h.at(-1) === "give up" ? ["take back"] : ["insert"];
   const out = [[]];
   for (let n = 0, last = [[[], present]]; n < length; n++) {
-    last = last.flatMap(([h, p]) => (p ? ["update", "delete"] : ["insert"]).map((s) => [[...h, s], s !== "delete"]));
+    last = last.flatMap(([h, p]) => next(p, h).map((s) => [[...h, s], s === "insert" || s === "update" || s === "take back"]));
     out.push(...last.map(([h]) => h));
   }
   return out;
@@ -14,7 +16,7 @@ export async function conflicts({ ours, theirs, length = 3 }) {
   const d = new Differences(Number(process.env.SHOW ?? 15)), clients = [await ours.connect(), await theirs.connect()], kinds = {}, harm = [];
   let n = 0;
   await Promise.all(clients.map(async (c) => { const db = c.db("conflicts"); await db.dropDatabase(); await db.createCollection("k"); await db.collection("k").createIndex({ number: 1 }, { unique: true }); await db.collection("k").insertOne({ _id: "other", number: "other", v: 0 }); }));
-  for (const field of ["_id", "number"]) for (const present of [false, true]) for (const steps of histories(present, length)) for (const how of ["one by one", "in a committed transaction", "in an open transaction", "in an aborted transaction"]) for (const use of ["insert", "upsert", "change to it", "insert outside"]) {
+  for (const field of ["_id", "number"]) for (const present of [false, true]) for (const steps of histories(present, length, field === "number")) for (const how of ["one by one", "in a committed transaction", "in an open transaction", "in an aborted transaction"]) for (const use of ["insert", "upsert", "change to it", "insert outside"]) {
     if (!steps.length && how !== "one by one") continue;
     if (field === "_id" && use === "change to it") continue;
     const K = `K${n++}`, doc = field === "_id" ? { _id: K, number: K, v: 0 } : { _id: `x${K}`, number: K, v: 0 }, mine = field === "_id" ? { _id: K, number: `m${K}`, v: 9 } : { _id: `m${K}`, number: K, v: 9 };
@@ -23,7 +25,7 @@ export async function conflicts({ ours, theirs, length = 3 }) {
       if (present) await c.insertOne({ ...doc }, majority);
       await c.updateOne({ _id: "other" }, { $set: { number: "other" } }, majority);
       const t = client.startSession(), o = client.startSession();
-      const step = (s, x) => s === "insert" ? c.insertOne({ ...doc }, x) : s === "delete" ? c.deleteOne({ _id: doc._id }, x) : c.updateOne({ _id: doc._id }, { $inc: { v: 1 } }, x);
+      const step = (s, x) => s === "insert" ? c.insertOne({ ...doc }, x) : s === "delete" ? c.deleteOne({ _id: doc._id }, x) : s === "give up" || s === "take back" ? c.updateOne({ _id: doc._id }, { $set: { number: s === "give up" ? `g${K}` : K } }, x) : c.updateOne({ _id: doc._id }, { $inc: { v: 1 } }, x);
       t.startTransaction({ readConcern: { level: "snapshot" }, writeConcern: { w: "majority" } });
       try {
         await c.findOne({ _id: "nothing" }, { session: t }); // the snapshot begins here
@@ -37,7 +39,7 @@ export async function conflicts({ ours, theirs, length = 3 }) {
         });
         const visible = await attempt(() => c.countDocuments({ [field]: K }));
         return { answer: answer?.error ? { error: answer.error, labels: answer.labels } : answer, visible, commit: answer?.error || use === "insert outside" ? undefined : await attempt(async () => { await t.commitTransaction(); return "ok"; }) };
-      } finally { for (const s of [t, o]) { if (s.inTransaction()) await s.abortTransaction().catch(() => {}); await s.endSession(); } await c.deleteMany({ $or: [{ [field]: K }, { number: { $in: [K, `m${K}`] } }] }); await c.updateOne({ _id: "other" }, { $set: { number: "other" } }, { upsert: true }); }
+      } finally { for (const s of [t, o]) { if (s.inTransaction()) await s.abortTransaction().catch(() => {}); await s.endSession(); } await c.deleteMany({ $or: [{ [field]: K }, { number: { $in: [K, `m${K}`, `g${K}`] } }] }); await c.updateOne({ _id: "other" }, { $set: { number: "other" } }, { upsert: true }); }
     };
     const [a, b] = await Promise.all(clients.map((c) => run(c)));
     const what = `${field}: ${present ? "there" : "not there"} at the start, others ${steps.join(", ") || "do nothing"} ${how}, then ${use}`;
