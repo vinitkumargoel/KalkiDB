@@ -3,14 +3,32 @@
 What [files.md](../../docs/files.md) promises, tried from outside: over S3's protocol, on servers that each test starts itself.
 
 ```bash
-pip install boto3 pymongo                                  # and awscli and s3cmd, for tools.py
+pip install boto3 pymongo zstandard                                  # and awscli and s3cmd, for tools.py
 cargo build --features tiny-segments                       # small volumes, so that they fill up, get cleaned and go within seconds
 python3 tests/files/run.py target/debug/kalkidb            # all, several at a time; --long takes an hour instead of minutes
 python3 tests/files/run.py target/debug/kalkidb crash      # one of them
 KALKIDB=target/debug/kalkidb python3 tests/files/crash.py 600 17     # directly, here 600 seconds with the seed 17
 ```
 
-TABLE
+| Test | What it does |
+| --- | --- |
+| `basic.py` | storing, reading, replacing and deleting, and a kill |
+| `objects.py` | parts of files, conditions, headers, copies, many deletes, and writes that the other members don't confirm |
+| `uploads.py` | uploads in parts: any order, twice, given up, at once, 10,000 parts, kills |
+| `lists.py` | lists against a simple model, buckets that are deleted under uploads, settings, CORS. `--many 1000000` measures |
+| `cors_page.py` | a page in Chromium that reads and uploads from another address. Needs playwright |
+| `signatures.py` | every kind of signature and checksum, right and wrong, by hand and by the programs |
+| `keys.py` | what keys may do, how they end, that nobody else changes `kalkidb_files`, and where a secret could show |
+| `stream.py` | speed limits for slow lines, refusals while the sender still sends, connections that are kept |
+| `open.py` | starts after stops, kills and damage, and `--repairTo` |
+| `backup.py`, `backup_members.py` | `--backupTo` sends each byte once, also when killed, with a set and without. The part with S3 needs versitygw |
+| `restore.py` | files come back as they were at any moment, from damaged backups too, and from copies by `createBackup` |
+| `members.py` | three members, the primary killed again and again: every confirmed file is whole on each |
+| `tools.py` | aws cli, boto3, s3cmd, rclone and Amazon's kit for JavaScript with their default settings |
+| `crash.py` | kills under all kinds of changes at once: confirmed files are whole, deleted ones gone, nothing is left over |
+| `full_disk.py` | uploads are refused, all else goes on, and room comes back after deletes. Needs root |
+| `hostile.py` | broken requests, wrong signatures, strange names, crowds of slow senders, random changes |
+| `many.py`, `mix.py` | many small files, and the database beside uploads. They measure |
 
 `server.py` starts and stops servers, `lab.py` has what several tests need, such as requests that a test signs itself. Every other `.py` file here is a test that `run.py` finds by itself: it ends with 0 if all is well and
 with 3 if it can't run on this machine, and its last line says what it found.
