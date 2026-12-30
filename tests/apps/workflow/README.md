@@ -47,7 +47,7 @@ Now `Cx::writes()` in `src/commands/cmd/context.rs` alone says it, from the comm
 also compare it with what the command's own thread put into the log, so that a new command whose row is wrong fails its first test.
 `tests/bugs/reads_wait_for_members.py` checks all of this.
 
-### 2. A second `$match` does not reach the index (slow)
+### 2. A second `$match` does not reach the index (slow, fixed since)
 
 `repro.py two_matches`
 
