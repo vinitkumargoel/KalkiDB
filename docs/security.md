@@ -31,6 +31,8 @@ What a server needs before other machines may reach it, the most important first
 - **TLS:** `--tlsMode requireTLS --tlsCertificateKeyFile <file> --tlsCAFile <file>`. Without it, passwords are never sent as they are, but whoever is in between reads the data and can act
   in the name of who is signed in. `preferTLS` and `allowTLS` still take plain connections. Clients have to check the certificate: `--tlsAllowInvalidCertificates` gives up most of what TLS is for.
 - **Certificates of clients:** a server with a `--tlsCAFile` asks each client for one, unless `--tlsAllowConnectionsWithoutCertificates` is there. The dashboard can't ask for it, so it needs `--auth` as well.
+- **Stored files:** the port of `--s3` answers nobody without a key or a signed link. Give each application a key for its own bucket, and use TLS here too: whoever reads a signed link on its way can use it until it ends.
+  [More about keys](files.md#keys-from-a-script)
 
 ## Replica sets and clusters
 
@@ -41,6 +43,7 @@ What a server needs before other machines may reach it, the most important first
 ## Files
 
 - **The data directory** is not encrypted. Put it on an encrypted disk if someone could take the disk. Only the server's user can read it.
+  It also holds the secrets of `--s3` keys as they are, because S3's signatures need them.
 - **Backups** are encrypted with `--backupKey <file>`. Keep a copy of that file elsewhere: without it, a backup is worth nothing.
 - **Keys and passwords in files:** the server says so when others on the machine can read one, and refuses a key file (`--keyFile`) like that. `chmod 400` helps.
 - **The log** shows the shape of slow queries without the values in them, and never passwords. The profiler (`system.profile`) keeps whole queries, so give few people the right to read it.
