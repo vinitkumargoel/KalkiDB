@@ -70,6 +70,8 @@ def there_and_back(d, where):
     check(f"{where}: MongoDB's buckets", d.theirs, 300)
     d.ours.insert_many([reading(i) for i in range(3000)])
     b = buckets(d, "ours")
+    if not b or "control" not in b[0]:
+        verdict(True, f"{where}: {len(b)} buckets for 3000 readings, {str(b[:1])[:200]}")
     if not all({"_id", "control", "meta", "data"} <= x.keys() for x in b) or sum(x["control"]["count"] for x in b) != 3000 or len(b) > 100:
         bad.append(f"{where}: our buckets: {len(b)}, {str(b[0])[:300]}")
     for _ in range(2):   # the second time all are there

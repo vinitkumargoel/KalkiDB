@@ -22,7 +22,9 @@ s = replset(1)[0]
 d = s.c.d
 d.create_collection("ts", timeseries={"timeField": "t", "metaField": "m"})
 odd = [[1], [1], {"a": [1]}, None, bson.Regex("a"), 7, 7]
-d.ts.insert_many([{"_id": i, "t": T, "m": n} for n, i in enumerate(odd)])
+r = attempt(d.ts.insert_many, [{"_id": i, "t": T, "m": n} for n, i in enumerate(odd)], ordered=False)
+if isinstance(r, str):
+    print(r)
 check("an _id of any type, also twice", [x["_id"] for x in d.ts.find().sort("m", 1)], odd)
 check("validate", d.command("validate", "ts", full=True)["valid"], True)
 
