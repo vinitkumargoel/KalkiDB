@@ -39,7 +39,7 @@ with Server("--oplogSize", "990", dir=disk) as s:
     files = fill(s, "a")
     held = len(files) * 4
     print(f"full after {held} MB of files on a disk of {MB} MB", flush=True)
-    assert held > MB * .5, "refused much too early"
+    assert held > MB - 450, "refused much too early"   # the server keeps some for the database, and for moving files
     whole(s, files)
     # small changes of the database need little: files must leave it that much
     try:
