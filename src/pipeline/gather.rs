@@ -180,13 +180,16 @@ impl<'a> Small<'a> {
         let t = t.collect::<Option<Vec<[i64; 2]>>>()?;
         Some(Small::Codes(f.codes()?, t))
     }
-    #[inline(always)]
+    #[inline(never)]
     fn add(&self, rows: Rows, gs: &[u32], t: &mut [[i64; 2]]) {
         match self {
-            Small::Codes(c, of) => rows.with(c, gs, |g, c| {
-                let (t, x) = (&mut t[g as usize], of[c as usize]);
-                *t = [t[0] + x[0], t[1] + x[1]];
-            }),
+            Small::Codes(c, of) => {
+                let of = &of[..];
+                rows.with(c, gs, |g, c| {
+                    let (t, x) = (&mut t[g as usize], of[c as usize]);
+                    *t = [t[0] + x[0], t[1] + x[1]];
+                });
+            }
             Small::Whole(v, n) => rows.with(v, gs, |g, x| {
                 let t = &mut t[g as usize];
                 *t = [t[0] + x as i64, t[1] + *n];
@@ -208,9 +211,12 @@ enum Beside<'a> {
     Wholes(&'a [u64], Vec<(i64, u32)>),
     Ranks(&'a [u16], Arc<Order>, Vec<(i64, u32)>),
 }
+// The loops over rows are functions of their own, and get slices: inside of `Taker::column` there are not enough registers for them, and
+// where the values and the length of a `Vec` lie is read again for every row. A $group with five accumulators took 13% more instructions so.
+
 /// Brings the least or greatest up to date.
-#[inline(always)]
-fn best<T: Copy>(rows: Rows, v: &[T], gs: &[u32], top: &mut Vec<(f64, u32)>, of: impl Fn(T) -> f64, better: impl Fn(f64, f64) -> bool) {
+#[inline(never)]
+fn best<T: Copy>(rows: Rows, v: &[T], gs: &[u32], top: &mut [(f64, u32)], of: impl Fn(T) -> f64, better: impl Fn(f64, f64) -> bool) {
     let mut i = 0;
     rows.with(v, gs, |g, x| {
         let (x, t) = (of(x), &mut top[g as usize]);
@@ -220,8 +226,8 @@ fn best<T: Copy>(rows: Rows, v: &[T], gs: &[u32], top: &mut Vec<(f64, u32)>, of:
         i += 1;
     });
 }
-#[inline(always)]
-fn best_whole<T: Copy>(rows: Rows, v: &[T], gs: &[u32], top: &mut Vec<(i64, u32)>, of: impl Fn(T) -> i64) {
+#[inline(never)]
+fn best_whole<T: Copy>(rows: Rows, v: &[T], gs: &[u32], top: &mut [(i64, u32)], of: impl Fn(T) -> i64) {
     let mut i = 0;
     rows.with(v, gs, |g, x| {
         let (x, t) = (of(x), &mut top[g as usize]);
@@ -500,8 +506,8 @@ impl<'a> Taker<'a> {
             Beside::Ranks(c, of, t) => {
                 t.resize(n, (i64::MIN, NEW));
                 // what is null does not count
-                let up = a.op == Op::Max;
-                best_whole(rows, c, gs, t, |c| match of.of[c as usize] as i64 {
+                let (up, of) = (a.op == Op::Max, &of.of[..]);
+                best_whole(rows, c, gs, t, |c| match of[c as usize] as i64 {
                     0 => i64::MIN,
                     x if up => x,
                     x => -x,
@@ -589,6 +595,7 @@ impl<'a> Taker<'a> {
     }
 }
 /// Adds what each row has to the sum of its group.
+#[inline(never)]
 fn add(f: &From, table: Option<&[(u8, f64, i64)]>, rows: Rows, gs: &[u32], reals: &mut Vec<f64>, t: &mut [Sum]) {
     match f {
         From::Calc(c) => {
