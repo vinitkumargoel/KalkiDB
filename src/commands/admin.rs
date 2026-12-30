@@ -39,7 +39,7 @@ use collmod::coll_mod;
 use disk::{compact, fsync, fsync_unlock};
 use hello::{hello, ping, start_session, whatsmyuri};
 use indexes::{create_indexes, drop_indexes, set_quorum};
-use listing::{cluster_catalog, list_collections, list_databases, list_indexes};
+use listing::{cluster_catalog, may_list_all, list_collections, list_databases, list_indexes};
 use operations::{current_op, idle_docs, kill_op, running};
 use signin::{authenticate, connection_status, logout, rotate_certificates, sasl_continue, sasl_start};
 use sizes::{coll_stats, db_stats};
@@ -179,11 +179,19 @@ pub fn source(cx: &mut Cx, name: &str, e: &El) -> Res<Vec<u8>> {
         }
         "$listLocalSessions" | "$listSessions" => o = seen::list_sessions(cx, e.v),
         "$queryStats" => o = seen::list_queries(e.v),
+        "$shardedDataDistribution" => {
+            cx.need(On::Cluster, "shardedDataDistribution")?;
+            o = crate::sharding::router::spread(cx)?;
+        }
+        "$listClusterCatalog" if crate::sharding::router::on() => {
+            may_list_all(cx)?;
+            o = crate::sharding::router::everywhere(cx, e.v)?;
+        }
         "$listClusterCatalog" => cluster_catalog(cx, e.v, &mut o)?,
         "$listCatalog" => {
             // not with the catalog in hand: a rename holds its collection while it waits for the catalog
             let all: Vec<Arc<Coll>> = cx.srv.db.catalog()?.colls.values().cloned().collect();
-            all.iter().for_each(|c| catalog_doc(c, &mut o));
+            all.iter().for_each(|c| catalog_doc(c, None, &mut o));
         }
         _ => {}
     }

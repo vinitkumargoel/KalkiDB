@@ -156,6 +156,13 @@ pub fn reads(srv: &Server, db: &str, p: &El) -> Res<()> {
     others(p, &mut all);
     all.iter().filter(|n| !n.is_empty()).try_for_each(|n| all_here(srv, &format!("{db}.{n}")))
 }
+/// Reads what the shard keeps for itself, whatever the running command is about.
+pub(super) fn apart<T>(f: impl FnOnce() -> T) -> T {
+    let was = ON.replace(false);
+    let r = f();
+    ON.set(was);
+    r
+}
 /// Tells the router by which collation an aggregation goes that names none: a router does not know that of a view, or of a
 /// collection without a shard key.
 pub fn tell_rule(cx: &Cx, o: &mut Vec<u8>) {

@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 // ---- chunks ----
 
 /// The chunk that a command names by a document or by its bounds.
-pub fn named<'t>(t: &'t Table, b: &[u8], ns: &str) -> Res<&'t crate::sharding::route::Chunk> {
+pub fn named<'t>(t: &'t Table, b: &[u8]) -> Res<&'t crate::sharding::route::Chunk> {
     if let Some(f) = get(b, b"find").filter(|e| e.t == DOC) {
         let m = query::parse(f.v)?;
-        if !t.pinned(&m) {
+        if !t.pinned(&m) || t.key.fields.iter().any(|(p, _)| get_path(f.v, p.s.as_bytes()).is_some_and(|e| e.t == ARRAY)) {
             return bad(format!("no shard key found in chunk query {}", json(&f)));
         }
         let r = t.key.ranges(&m).unwrap_or_default();
@@ -30,9 +30,21 @@ pub fn named<'t>(t: &'t Table, b: &[u8], ns: &str) -> Res<&'t crate::sharding::r
         }
         let lo = t.key.bound(v[0].v);
         let c = t.at(&lo);
-        return if c.lo == lo && t.key.bound(&c.max) == t.key.bound(v[1].v) { Ok(c) } else { bad(format!("no chunk of {ns} with these bounds")) };
+        return if c.lo == lo && t.key.bound(&c.max) == t.key.bound(v[1].v) { Ok(c) } else { err(656452, format!("no chunk found with the shard key bounds [{},{})", json(&v[0]), json(&v[1]))) };
     }
     bad("need to specify find, bounds or middle")
+}
+/// Checks how a command names a chunk: in one way only.
+fn one_way(b: &[u8], code: i32, find: &str) -> Res<()> {
+    let has = |k: &str| get(b, k.as_bytes()).is_some_and(|e| matches!(e.t, DOC | ARRAY) && !is_empty(e.v));
+    match (has("find"), has("bounds"), has("middle")) {
+        (true, true, _) => err(code, format!("cannot specify bounds and {find} at the same time")),
+        (true, _, true) => err(code, "cannot specify find and middle together"),
+        (_, true, true) => err(code, "cannot specify bounds and middle together"),
+        (false, false, false) if find == "query" => err(code, "need to specify query or bounds"),
+        (false, false, false) => err(code, "need to specify find/bounds or middle"),
+        _ => Ok(()),
+    }
 }
 pub(super) fn fits(t: &Table, d: &[u8]) -> Res<()> {
     if iter(d).map(|e| e.key).eq(iter(&t.key.doc).map(|e| e.key)) {
@@ -62,21 +74,24 @@ pub(super) fn split(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let boss = Boss::new(cx.srv)?;
     let _one = Hold::new(cx.srv, ns)?;
     let t = boss.sharded(ns)?;
+    one_way(cx.body, 0, "find")?;
     let (c, mid) = match get(cx.body, b"middle") {
         Some(m) if m.t == DOC => {
-            fits(&t, m.v)?;
+            if fits(&t, m.v).is_err() || iter(m.v).any(|e| e.t == ARRAY) {
+                return err(0, format!("new split key {} is not valid for shard key pattern {}", json(&m), json(&El { t: DOC, key: b"", v: &t.key.doc })));
+            }
             let c = t.at(&t.key.bound(m.v));
             (c, m.v.to_vec())
         }
         _ => {
-            let c = named(&t, cx.body, ns)?;
+            let c = named(&t, cx.body).map_err(|e| if e.code == BAD_VALUE { Err { code: 0, ..e } } else { e })?;
             let Some(m) = middle(&boss, &t, ns, c, None)? else { return err(CANNOT_SPLIT, "unable to find median in chunk because chunk is indivisible.") };
             (c, m)
         }
     };
     let at = t.key.bound(&mid);
     if at == c.lo {
-        return bad(format!("new split key {} is a boundary key of existing chunk [{},{})", json(&El { t: DOC, key: b"", v: &mid }), json(&El { t: DOC, key: b"", v: &c.min }), json(&El { t: DOC, key: b"", v: &c.max })));
+        return Ok(()); // it is split there already
     }
     divide(&boss, &t, c, &[mid])
 }
@@ -258,6 +273,15 @@ pub(super) fn move_chunk(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             (_, Some(m)) => &t.chunks[t.chunks.partition_point(|c| c.lo < t.key.bound(m.v)).max(1) - 1],
             _ => unreachable!(),
         };
+        if let (Some(a), Some(b)) = (&min, &max)
+            && t.key.bound(b.v) > t.key.bound(&c.max)
+        {
+            return err(11089203, format!("Range with bounds [{}, {}) is not contained within a single chunk.", json(a), json(b)));
+        }
+        if *c.shard == *to {
+            o.i32("millis", start.elapsed().as_millis() as i32);
+            return Ok(());
+        }
         let mut at: Vec<Vec<u8>> = [min, max].into_iter().flatten().map(|e| e.v.to_vec()).filter(|m| t.key.bound(m) > c.lo && t.key.bound(m) < t.key.bound(&c.max)).collect();
         at.dedup();
         if !at.is_empty() {
@@ -265,6 +289,7 @@ pub(super) fn move_chunk(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         boss.sharded(ns)?
     } else {
+        one_way(cx.body, INVALID_OPTIONS, "query")?;
         t
     };
     let c = if cx.name == "moveRange" {
@@ -273,7 +298,7 @@ pub(super) fn move_chunk(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             None => &t.chunks[t.chunks.partition_point(|c| c.lo < t.key.bound(opt_doc(cx.body, "max"))).max(1) - 1],
         }
     } else {
-        named(&t, cx.body, ns)?
+        named(&t, cx.body)?
     };
     let from = c.shard.to_string();
     let now = opt_bool(cx.body, "waitForDelete", false) || opt_bool(cx.body, "_waitForDelete", false);

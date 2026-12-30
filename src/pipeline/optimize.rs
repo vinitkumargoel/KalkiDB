@@ -2,7 +2,7 @@
 //! either, so this also decides whether some mistakes in the data are noticed.
 use crate::pipeline::{groups::Key, stage::Stage, stages::{lookup::Lookup, union::Union, unwind::Unwind, window::Window}};
 use crate::types::{bson::*, collation};
-use crate::language::{expr::{Ex, SortSpec}, logic::Rel, project::Proj, query::{M, P, Path, meet}};
+use crate::language::{expr::{Ex, SortSpec, updates}, logic::Rel, project::{Proj, keep_places}, query::{M, P, Path, meet}};
 
 pub fn optimize(v: &mut Vec<Stage>) {
     for s in v.iter_mut() {
@@ -56,7 +56,41 @@ pub fn optimize(v: &mut Vec<Stage>) {
         }
     }
     unneeded(v);
-    narrow(v);
+    if !updates() {
+        narrow(v);
+    }
+    places(v);
+}
+/// Fields that a stage takes away and a later one sets again come back where they were.
+fn places(v: &mut [Stage]) {
+    // a new document may have fields without a value too
+    for i in 0..v.len() {
+        let (here, after) = v.split_at_mut(i + 1);
+        if let Stage::Root(Ex::Obj(f), _) = &mut here[i] {
+            let mut set = vec![];
+            after.iter().for_each(|s| if let Stage::Project(p) = s { _ = p.computed(&mut set) });
+            if set.iter().any(|p| f.iter().any(|x| *x.0 == *head(p).as_bytes())) {
+                here[i] = Stage::Project(Proj::made_of(std::mem::take(f)));
+            }
+        }
+    }
+    let (mut run, mut other) = (vec![], false);
+    for s in v {
+        match s {
+            Stage::Project(p) => run.push((std::mem::take(&mut other), p)),
+            Stage::Match(_) | Stage::Sort(_) | Stage::Limit(_) | Stage::Skip(_) => {}
+            Stage::Unwind(_) | Stage::Lookup(_) => other = true,
+            s if s.step::<Window>().is_some() => other = true,
+            Stage::Step(s) if s.writes().is_some() => other = true,
+            Stage::Root(e, _) => other |= !matches!(e, Ex::Path(None, p) if p.is_empty()),
+            // it makes documents of its own, or holds on to them
+            _ => {
+                keep_places(&mut std::mem::take(&mut run));
+                other = true;
+            }
+        }
+    }
+    keep_places(&mut run);
 }
 /// May this order be made before the $unwind? Documents made of the same one stay together then, as it finds the same in each.
 fn passes_unwind(by: &SortSpec, path: &Path, index: &Option<Path>) -> bool {

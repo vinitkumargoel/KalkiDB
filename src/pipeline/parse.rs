@@ -36,9 +36,9 @@ pub(super) const MAX_STAGES: usize = 1000;
 /// How many may wait for one another, pipelines within pipelines included.
 pub(super) const MAX_DEPTH: usize = 3000;
 /// Stages that make their own documents, and so come first.
-pub(super) const FIRST: &[&str] = &["$collStats", "$indexStats", "$planCacheStats", "$currentOp", "$documents", "$listLocalSessions", "$listSessions", "$querySettings", "$queryStats", "$listClusterCatalog", "$listCatalog", "$changeStream"];
+pub(super) const FIRST: &[&str] = &["$collStats", "$indexStats", "$planCacheStats", "$currentOp", "$documents", "$listLocalSessions", "$listSessions", "$querySettings", "$queryStats", "$listClusterCatalog", "$listCatalog", "$changeStream", "$shardedDataDistribution"];
 /// Those of them that no collection is needed for.
-pub(super) const ALONE: &[&str] = &["$currentOp", "$documents", "$listLocalSessions", "$listSessions", "$querySettings", "$queryStats", "$listClusterCatalog"];
+pub(super) const ALONE: &[&str] = &["$currentOp", "$documents", "$listLocalSessions", "$listSessions", "$querySettings", "$queryStats", "$listClusterCatalog", "$shardedDataDistribution"];
 /// The name MongoDB's messages use for a stage: some stand for others.
 pub(super) fn shown(name: &str) -> &str {
     match name {

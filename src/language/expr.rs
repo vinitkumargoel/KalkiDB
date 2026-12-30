@@ -498,6 +498,21 @@ impl Ex {
             _ => return self.eval(c),
         })
     }
+    /// The same, but a field without a value keeps its place.
+    pub fn place<'a>(&'a self, c: &Ctx<'a>, key: &[u8], o: &mut Vec<u8>) -> Res<()> {
+        let from = o.len();
+        if let Ex::Obj(f) = self {
+            let d = o.begin_el(DOC, key);
+            f.iter().try_for_each(|(k, x)| x.place(c, k, o))?;
+            o.end(d);
+            return Ok(());
+        }
+        self.put(c, key, o)?;
+        if o.len() == from {
+            holes::keep(o, key);
+        }
+        Ok(())
+    }
     /// Writes the value as a field, unless there is none.
     pub fn put<'a>(&'a self, c: &Ctx<'a>, key: &[u8], o: &mut Vec<u8>) -> Res<()> {
         if let Ex::Obj(f) = self {

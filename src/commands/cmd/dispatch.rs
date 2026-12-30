@@ -318,7 +318,7 @@ impl<'a> Turn<'a> {
         }
         match self.part {
             Part::None | Part::Config => {}
-            Part::Router => return router::run(cx, cx.command.run, o),
+            Part::Router => return router::answer(cx, cx.command.run, o, self.mark),
             Part::Shard => shard::entered(cx)?,
         }
         // from here on a pipeline is read to be carried out, wherever it stands: in the command, in a view or within another

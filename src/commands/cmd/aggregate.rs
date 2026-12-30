@@ -44,8 +44,10 @@ pub fn may_modify(cx: &mut Cx) -> Res<()> {
 }
 /// Checks the rights a pipeline needs, and notes them for the batches to come.
 pub fn may_run(cx: &mut Cx, stages: &[Stage], at: &At) -> Res<()> {
+    if get(cx.body, b"pipeline").is_some_and(|p| p.t == ARRAY && seen::asks_others(&cx.sess.users, &p)) {
+        cx.need(On::Cluster, "listSessions")?;
+    }
     match stages.first() {
-        Some(Stage::Source(n, e)) if matches!(&n[..], "$listLocalSessions" | "$listSessions") && get(e, b"").is_some_and(|e| seen::others(&cx.sess.users, e.v)) => cx.need(On::Cluster, "listSessions")?,
         Some(Stage::Source(n, _)) if n == "$querySettings" => cx.need(On::Cluster, "querySettings")?,
         Some(Stage::Source(n, e)) if n == "$queryStats" => {
             // names in the clear take both rights

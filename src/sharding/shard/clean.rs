@@ -115,6 +115,33 @@ fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> R
     m.shard.stale(ns);
     state::keep(&srv.db, RANGES, id, None)
 }
+/// How many documents of the collection are here that belong to other shards, whether or not they are yet to come or to go.
+pub fn orphans(srv: &Server, ns: &str) -> Res<i64> {
+    let some: Vec<Vec<u8>> = super::place::apart(|| ranges(srv, ns).map(Iterator::collect))?;
+    let Some((db, coll)) = ns.split_once('.').filter(|_| !some.is_empty()) else { return Ok(0) };
+    work::pool()?;
+    let m = srv.cluster();
+    let (r, me) = (m.shard.known(srv, ns)?, m.shard.name(srv)?);
+    let Some(t) = r.sharded() else { return Ok(0) };
+    let mut all: Vec<(Vec<u8>, Vec<u8>)> = vec![];
+    for d in &some {
+        let (lo, hi) = (t.key.bound(opt_doc(d, "min")), t.key.bound(opt_doc(d, "max")));
+        for c in t.chunks.iter().filter(|c| *c.shard != *me && c.lo < hi && t.key.bound(&c.max) > lo) {
+            let min = if c.lo > lo { &c.min[..] } else { opt_doc(d, "min") };
+            let max = if t.key.bound(&c.max) < hi { &c.max[..] } else { opt_doc(d, "max") };
+            all.push((min.to_vec(), max.to_vec()));
+        }
+    }
+    if all.is_empty() {
+        return Ok(0);
+    }
+    let body = doc(|o| {
+        o.str("count", coll);
+        put_ranges(o, &t.key, &all);
+        o.str("$db", db);
+    });
+    Ok(opt_int(&own_set(srv)?.ask(&body, Duration::from_secs(3600))?, "n", 0))
+}
 /// This very server, for commands it sends itself.
 pub fn own_set(srv: &Server) -> Res<Arc<Set>> {
     let host = srv.repl.as_ref().and_then(|r| r.own_host());
@@ -122,13 +149,18 @@ pub fn own_set(srv: &Server) -> Res<Arc<Set>> {
     srv.cluster().another(mesh::OWN, &format!("{}/{host}", srv.repl.as_ref().map_or("none", |r| &r.name)))
 }
 pub fn put_range(o: &mut Vec<u8>, key: &Key, min: &[u8], max: &[u8]) {
+    put_ranges(o, key, &[(min.to_vec(), max.to_vec())]);
+}
+fn put_ranges(o: &mut Vec<u8>, key: &Key, all: &[(Vec<u8>, Vec<u8>)]) {
     let r = o.begin_el(DOC, b"_range");
     o.doc("key", &key.doc);
     let a = o.begin_el(ARRAY, b"ranges");
-    let x = o.begin_el(DOC, b"0");
-    o.doc("min", min);
-    o.doc("max", max);
-    o.end(x);
+    for (i, (min, max)) in all.iter().enumerate() {
+        let x = o.begin_el(DOC, &idx(i));
+        o.doc("min", min);
+        o.doc("max", max);
+        o.end(x);
+    }
     o.end(a);
     o.end(r);
 }

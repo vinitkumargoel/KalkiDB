@@ -20,7 +20,7 @@ mod clean;
 mod hold;
 mod moved;
 mod place;
-pub use clean::{delete_range, own_set, put_range};
+pub use clean::{delete_range, orphans, own_set, put_range};
 #[cfg(not(feature = "embed"))]
 pub use clean::run;
 pub use moved::{moved_on, note_moved};

@@ -511,15 +511,17 @@ impl Update {
         Ok(o)
     }
 }
+const NO_ITEM: &str = "The positional operator did not find the match needed from the query.";
 /// A path that an update cannot go to, and why. What is wrong at a path before it is told in its place.
 type Wrong = (Segs, Err);
 /// The operators with the place of the item that the filter found for each "$" in their paths, and what is wrong with them: there is no
 /// such item, or two paths have become one.
 fn placed(items: &[Item], at: Option<usize>) -> (Vec<Item>, Option<Wrong>) {
     let Some(at) = at else {
-        let to_match = |p: &Segs| p.iter().position(|s| &**s == b"$").map(|k| p[..=k].to_vec());
+        // (whether one behind an array filter is reached shows only in the document: see Cx::lost)
+        let to_match = |p: &Segs| p.iter().take_while(|s| filter_of(s).is_none()).position(|s| &**s == b"$").map(|k| p[..=k].to_vec());
         let first = items.iter().flat_map(paths).filter_map(to_match).min_by(|a, b| path_cmp(a, b));
-        return (items.to_vec(), first.map(|p| (p, fault(BAD_VALUE, "The positional operator did not find the match needed from the query."))));
+        return (items.to_vec(), first.map(|p| (p, fault(BAD_VALUE, NO_ITEM))));
     };
     let at: Box<[u8]> = at.to_string().into_bytes().into();
     let place = |s: &Box<[u8]>| if &**s == b"$" { at.clone() } else { s.clone() };
@@ -528,7 +530,9 @@ fn placed(items: &[Item], at: Option<usize>) -> (Vec<Item>, Option<Wrong>) {
     // (those that do nothing in this document count too)
     let mut all: Vec<&Segs> = v.iter().flat_map(paths).collect();
     all.sort_by(|a, b| path_cmp(a, b));
-    let one = all.windows(2).find_map(|w| clash(w[0], w[1]).map(|n| w[1][..n].to_vec()));
+    // (behind an array filter that shows only in the document, as in edit())
+    let plain = |p: &Segs| !p.iter().any(|s| filter_of(s).is_some());
+    let one = all.windows(2).filter_map(|w| clash(w[0], w[1]).map(|n| w[1][..n].to_vec())).find(plain);
     let one = one.map(|p| (p.clone(), fault(CONFLICTING_UPDATE_OPERATORS, format!("Update created a conflict at '{}'", joined(&p)))));
     (v, one)
 }
@@ -540,7 +544,8 @@ fn paths(i: &Item) -> impl Iterator<Item = &Segs> {
 /// What the operators make of a document, and whether that counts as a change even if it is the same. `told` gets what they did.
 fn operated((items, wrong): (&[Item], Option<Wrong>), filters: &[(String, M)], old: &[u8], insert: bool, told: Option<&mut Told>) -> Res<(Vec<u8>, bool)> {
     let mut list: Vec<&Item> = items.iter().filter(|i| insert || !i.insert_only || i.segs.iter().any(|s| filter_of(s).is_some())).collect();
-    let cx = Cx::new(old, filters, insert, told.is_some());
+    let mut cx = Cx::new(old, filters, insert, told.is_some());
+    cx.lost = list.iter().any(|i| i.segs.iter().any(|s| &**s == b"$"));
     let mut wrong = Vec::from_iter(wrong);
     // a rename is an unset and a set, or nothing
     let mut extra = vec![];

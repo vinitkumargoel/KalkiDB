@@ -4,6 +4,7 @@ use crate::types::collation;
 use crate::types::dec::Dec;
 use std::cmp::Ordering;
 
+pub mod holes;
 mod encode;
 mod hash;
 mod value;
@@ -45,6 +46,9 @@ pub const I64: u8 = 0x12;
 pub const DEC: u8 = 0x13;
 pub const MINKEY: u8 = 0xFF;
 pub const MAXKEY: u8 = 0x7F;
+/// Never on the wire either, and only in documents between two stages: keeps the place of a field that one has taken away and a later
+/// one sets again. Whoever reads a document doesn't see it; see holes.rs.
+pub const HOLE: u8 = 0x7E;
 pub const EMPTY: &[u8] = &[5, 0, 0, 0, 0];
 
 #[inline]
@@ -192,12 +196,32 @@ impl<'a> Iter<'a> {
         self.rest = &v[n..];
         Some(El { t, key, v: &v[..n] })
     }
+    /// Goes on behind a place that is kept, if that is what comes here.
+    #[cold]
+    fn hole(&mut self) -> Option<El<'a>> {
+        let (_, p) = self.rest.split_first().filter(|x| *x.0 == HOLE)?;
+        let k = nul(p)?;
+        self.rest = &p[k + 1..];
+        Some(El { t: HOLE, key: &p[..k], v: &[] })
+    }
+    /// next(), which also gives the places that are kept.
+    pub fn next_or_hole(&mut self) -> Option<El<'a>> {
+        self.step().or_else(|| self.hole())
+    }
+    #[cold]
+    fn past_holes(&mut self) -> Option<El<'a>> {
+        while self.hole().is_some() {}
+        self.step()
+    }
 }
 impl<'a> Iterator for Iter<'a> {
     type Item = El<'a>;
     #[inline]
     fn next(&mut self) -> Option<El<'a>> {
-        self.step()
+        match self.step() {
+            None if !self.rest.is_empty() => self.past_holes(),
+            e => e,
+        }
     }
 }
 
@@ -228,7 +252,7 @@ fn check(p: &[u8], depth: usize, sent: bool) -> Result<&[u8], Fault> {
         return Err(Fault::Broken);
     }
     let mut it = iter(p);
-    while let Some(e) = it.next() {
+    while let Some(e) = it.step() {
         let inner = match e.t {
             DOC | ARRAY => e.v,
             CODEWS => scope(e.v).ok_or(Fault::Broken)?.1,
@@ -334,6 +358,15 @@ fn last(p: &[u8], n: usize) -> u64 {
         None => p[p.len() - n..].iter().rev().fold(0, |w, &b| w << 8 | b as u64),
     }
 }
+/// The size of a value behind its name, where a field that isn't there may keep its place.
+#[inline(always)]
+fn size_at(t: u8, v: &[u8]) -> Option<usize> {
+    #[cold]
+    fn none(t: u8) -> Option<usize> {
+        (t == HOLE).then_some(0)
+    }
+    val_size(t, v).or_else(|| none(t))
+}
 /// The first field with this name. Most of the time of a scan goes by in here, so it looks at eight bytes of a name at once.
 pub fn get<'a>(doc: &'a [u8], key: &[u8]) -> Option<El<'a>> {
     let d = iter(doc).rest;
@@ -355,8 +388,8 @@ pub fn get<'a>(doc: &'a [u8], key: &[u8]) -> Option<El<'a>> {
             name += nul(&d[i + 9..])?;
         }
         let v = &d[i + name + 2..];
-        let n = val_size(d[i], v)?;
-        if w & mask == want && name == key.len() && (name <= 8 || d[i + 1..].starts_with(key)) {
+        let n = size_at(d[i], v)?;
+        if w & mask == want && name == key.len() && d[i] != HOLE && (name <= 8 || d[i + 1..].starts_with(key)) {
             return Some(El { t: d[i], key: &d[i + 1..i + 1 + name], v: &v[..n] });
         }
         i += name + 2 + n;
@@ -367,8 +400,8 @@ pub fn get<'a>(doc: &'a [u8], key: &[u8]) -> Option<El<'a>> {
         let w = last(&doc[..4 + d.len()], d.len() - i - 1);
         let name = zeros(w).trailing_zeros() as usize / 8;
         let v = d.get(i + name + 2..)?;
-        let n = val_size(d[i], v)?;
-        if w & mask == want && name == key.len() {
+        let n = size_at(d[i], v)?;
+        if w & mask == want && name == key.len() && d[i] != HOLE {
             return Some(El { t: d[i], key: &d[i + 1..i + 1 + name], v: &v[..n] });
         }
         i += name + 2 + n;
@@ -411,9 +444,9 @@ impl<'k> Names<'k> {
                 name += n;
             }
             let v = &d[i + name + 2..];
-            let Some(n) = val_size(d[i], v) else { return };
+            let Some(n) = size_at(d[i], v) else { return };
             for (k, (want, key)) in self.0.iter().enumerate() {
-                if *want == begin && name == key.len() && met >> k & 1 == 0 && (name <= 8 || d[i + 1..].starts_with(key)) {
+                if *want == begin && name == key.len() && d[i] != HOLE && met >> k & 1 == 0 && (name <= 8 || d[i + 1..].starts_with(key)) {
                     out[k] = El { t: d[i], key: &d[i + 1..i + 1 + name], v: &v[..n] };
                     met |= 1 << k;
                     left -= 1;

@@ -117,6 +117,11 @@ pub(super) fn coll_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return bad(format!("BSON field 'scale' value must be >= 1, actual value '{scale}'"));
     }
     match cx.srv.db.coll(&ns)? {
+        Some(c) if crate::base::cluster_part::part() == crate::base::cluster_part::Part::Shard => {
+            let away = crate::sharding::shard::orphans(cx.srv, &ns)?;
+            let all = doc(|x| stats_of(&c, scale, x));
+            iter(&all).for_each(|e| if e.key == b"numOrphanDocs" { o.int("numOrphanDocs", away) } else { o.el(&e) });
+        }
         Some(c) => stats_of(&c, scale, o),
         None if ns == "local.oplog.rs" && cx.srv.db.log.replicated() => {
             o.str("ns", &ns);

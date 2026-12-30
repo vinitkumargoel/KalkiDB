@@ -8,8 +8,9 @@ use crate::sharding::shard::put_majority;
 use crate::storage::store::internal_db;
 use crate::types::bson::*;
 use crate::types::show::json;
-use super::collections::{check_key, check_ns, check_unique, chunk, collection, hashed_parts, index_name, indexes, listed, listed_uuid, put_chunk, serves, usable};
+use super::collections::{Zone, between, check_collation, check_key, check_ns, check_unique, chunk, collection, filled, hashed_parts, index_name, indexes, listed, listed_uuid, put_chunk, seated, serves, usable};
 use super::shards::database;
+use super::zones::zone_doc;
 use super::{Boss, Edit, Fetch, Hold, LONG, Op, SHORT, alter, of_uuid, range, set, unset, with_id};
 use std::time::{Duration, Instant};
 
@@ -403,7 +404,7 @@ pub(super) fn leave(op: &Op, boss: &Boss, db: &str, to: &str, moved: &[Entry], v
     }
 }
 /// Gives a collection another shard key, or another place, through a copy that takes its name at the end.
-pub(super) fn redo(boss: &Boss, ns: &str, k: &[u8], whole: bool, places: &dyn Fn(&Key) -> Res<Vec<(Vec<u8>, Vec<u8>, String)>>) -> Res<()> {
+pub(super) fn redo(boss: &Boss, ns: &str, k: &[u8], whole: bool, zones: &[Zone], places: &dyn Fn(&Key) -> Res<Vec<(Vec<u8>, Vec<u8>, String)>>) -> Res<()> {
     let r = boss.route(ns)?;
     let donors: Vec<String> = r.table.as_ref().map_or_else(|| vec![r.seat().to_string()], |t| t.owners().iter().map(|s| s.to_string()).collect());
     let key = Key::parse(k);
@@ -445,6 +446,10 @@ pub(super) fn redo(boss: &Boss, ns: &str, k: &[u8], whole: bool, places: &dyn Fn
     if !(whole && parts[0].2 == home) {
         w.push(set("collections", &with_id(ns), &collection(boss.srv, ns, &uuid, k, false, whole, opt_doc(opt_doc(&had, "options"), "collation"))));
         w.extend(parts.iter().enumerate().map(|(i, p)| put_chunk(&chunk(boss.srv, &uuid, &p.0, &p.1, &p.2, (1, i as u64)))));
+        w.extend(zones.iter().map(|z| {
+            let id = new_oid();
+            set("tags", &doc(|o| o.raw(OID, b"_id", &id)), &zone_doc(&id, ns, z))
+        }));
     }
     w.push(unset("ddl", &with_id(&id)));
     let d = decision(&op.id, "name", ns, &into, &uuid, &all_shards(boss)?, &[ns], "");
@@ -455,17 +460,16 @@ pub(super) const MOST_CHUNKS: i64 = 10_000;
 pub(super) fn reshard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let ns = cx.arg.as_str().unwrap_or("");
     check_ns(ns)?;
-    cx.fields(&[("key", "o!"), ("numInitialChunks", "n"), ("unique", "b")])?;
+    cx.fields(&[("key", "o!"), ("numInitialChunks", "n"), ("unique", "b"), ("collation", "o"), ("zones", "a"), ("shardDistribution", "a")])?;
+    check_collation(cx)?;
     let k = opt_doc(cx.body, "key");
     check_key(k)?;
     // the index made for the new key is not unique, so neither may the key be
     if opt_bool(cx.body, "unique", false) {
         return bad("The unique field must be false");
     }
-    for o in ["zones", "presetReshardedChunks", "shardDistribution"] {
-        if get(cx.body, o.as_bytes()).is_some() {
-            return err(NOT_IMPLEMENTED, format!("reshardCollection does not support {o}"));
-        }
+    if get(cx.body, b"presetReshardedChunks").is_some() {
+        return err(NOT_IMPLEMENTED, "reshardCollection does not support presetReshardedChunks");
     }
     let chunks = match get(cx.body, b"numInitialChunks").filter(|e| !e.is_nullish()) {
         None => None,
@@ -477,19 +481,33 @@ pub(super) fn reshard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let boss = Boss::new(cx.srv)?;
     let _locks = (Hold::share(cx.srv, ns)?, Hold::new(cx.srv, ns)?);
     let t = boss.sharded(ns)?;
-    if t.key.doc == k && !opt_bool(cx.body, "forceRedistribution", false) {
+    let (key, same, again) = (Key::parse(k), t.key.doc == k, opt_bool(cx.body, "forceRedistribution", false));
+    let had = boss.rows("tags", &doc(|o| o.str("ns", ns)))?;
+    let zones = match get(cx.body, b"zones").filter(|z| z.t == ARRAY) {
+        Some(z) => new_zones(&boss, &key, &z)?,
+        // with the same key they still fit, else somebody has to say what becomes of them
+        None if same && again => had.iter().map(|d| (opt_doc(d, "min").to_vec(), opt_doc(d, "max").to_vec(), opt_str(d, "tag").unwrap_or("").to_string())).collect(),
+        None if !had.is_empty() => return bad("Must specify value for zones field"),
+        None => vec![],
+    };
+    if same && !again {
         return Ok(());
     }
-    let shards = usable(&boss)?;
+    let mut shards = usable(&boss)?;
+    let fixed = match get(cx.body, b"shardDistribution").filter(|d| d.t == ARRAY) {
+        Some(d) => distribution(&key, &d, &mut shards)?,
+        None => None,
+    };
     if shards.is_empty() {
         return err(ILLEGAL_OPERATION, "there is no shard to put the collection on: all of them are draining");
     }
     let seat = t.owners()[0].to_string();
     let ix = indexes(&boss, &seat, ns)?;
     check_unique(ns, &ix, k)?;
-    if !ix.iter().any(|i| serves(i, k)) {
+    let name = index_name(k);
+    let made = !ix.iter().any(|i| serves(i, k));
+    if made {
         // it needs one, as in MongoDB, which makes it itself
-        let name = index_name(k);
         for s in t.owners() {
             boss.ask(
                 s,
@@ -510,12 +528,115 @@ pub(super) fn reshard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         }
     }
     let owners: Vec<String> = t.owners().iter().map(|s| s.to_string()).collect();
-    redo(&boss, ns, k, false, &|key| {
+    let done = redo(&boss, ns, k, false, &zones, &|key| {
+        if let Some(f) = &fixed {
+            return Ok(f.clone());
+        }
         let n = chunks.unwrap_or(shards.len());
         let parts = if key.hashed() && key.fields[0].1 { hashed_parts(key, n) } else { sampled(&boss, ns, &owners, key, n)? };
         let c = parts.len();
-        Ok(parts.into_iter().enumerate().map(|(i, (a, b))| (a, b, shards[i * shards.len() / c].clone())).collect())
-    })
+        if zones.is_empty() {
+            return Ok(parts.into_iter().enumerate().map(|(i, (a, b))| (a, b, shards[i * shards.len() / c].0.clone())).collect());
+        }
+        // what lies in and between the zones is cut at the same points
+        let (mut zones, at) = (zones.clone(), &parts[1..]);
+        let mut all = vec![];
+        for (min, max, z) in between(key, &mut zones) {
+            let (mut min, hi) = (min, key.bound(&max));
+            for (b, _) in at {
+                if key.bound(b) > key.bound(&min) && key.bound(b) < hi {
+                    all.push((std::mem::replace(&mut min, b.clone()), b.clone(), z));
+                }
+            }
+            all.push((min, max, z));
+        }
+        Ok(seated(all, &zones, &shards))
+    });
+    if made && done.is_err() {
+        // nothing has changed, so the index that was made for this goes too
+        for s in t.owners() {
+            let d = doc(|o| {
+                o.str("dropIndexes", ns.split_once('.').unwrap().1);
+                o.str("index", &name);
+                put_majority(o);
+                o.str("$db", ns.split('.').next().unwrap());
+            });
+            let _ = boss.ask(s, &d, LONG);
+        }
+    }
+    done
+}
+/// The zones that a reshardCollection gives a collection.
+fn new_zones(boss: &Boss, key: &Key, all: &El) -> Res<Vec<Zone>> {
+    let shown = |d: &[u8]| json(&El { t: DOC, key: b"", v: d });
+    let known = usable(boss)?;
+    let mut out: Vec<Zone> = vec![];
+    for z in all.items() {
+        for k in ["min", "max", "zone"] {
+            if get(z.v, k.as_bytes()).is_none() {
+                return err(IDL_FAILED_TO_PARSE, format!("BSON field 'reshardCollection.zones.{k}' is missing but a required field"));
+            }
+        }
+        let (min, max, zone) = (opt_doc(z.v, "min"), opt_doc(z.v, "max"), opt_str(z.v, "zone").unwrap_or(""));
+        if key.bound(min) >= key.bound(max) {
+            return bad(format!("min: {} should be less than max: {}", shown(min), shown(max)));
+        }
+        let full = |d: &[u8]| {
+            let f = filled(key, d);
+            if iter(&f).map(|e| e.key).eq(iter(&key.doc).map(|e| e.key)) { Ok(f) } else { err(16634, format!("field names of bound {} do not match those of keyPattern {}", shown(d), shown(&key.doc))) }
+        };
+        let (min, max) = (full(min)?, full(max)?);
+        if !known.iter().any(|s| s.1.iter().any(|t| t == zone)) {
+            return err(ZONE_NOT_FOUND, format!("zone {zone} does not exist"));
+        }
+        out.push((min, max, zone.to_string()));
+    }
+    out.sort_by_key(|z| key.bound(&z.0));
+    if out.windows(2).any(|w| key.bound(&w[0].1) > key.bound(&w[1].0)) {
+        return bad("Zone ranges must not overlap");
+    }
+    Ok(out)
+}
+/// Which shards a reshardCollection is to use, or what each of them is to have.
+type Parts = Vec<(Vec<u8>, Vec<u8>, String)>;
+fn distribution(key: &Key, all: &El, shards: &mut Vec<(String, Vec<String>)>) -> Res<Option<Parts>> {
+    let no = |m: &str| err(INVALID_OPTIONS, m);
+    let v: Vec<(&str, Option<&[u8]>, Option<&[u8]>)> = all
+        .items()
+        .map(|d| {
+            let bound = |k: &[u8]| get(d.v, k).filter(|e| e.t == DOC).map(|e| e.v);
+            (opt_str(d.v, "shard").unwrap_or(""), bound(b"min"), bound(b"max"))
+        })
+        .collect();
+    let Some(first) = v.first() else { return no("ShardDistribution should not be empty if provided") };
+    if v.iter().any(|x| x.1.is_some() != x.2.is_some()) {
+        return no("ShardKeyRange should have a pair of min/max or none of them");
+    }
+    if v.iter().any(|x| x.1.is_some() != first.1.is_some()) {
+        return no("All ShardKeyRanges should have the same min/max pattern");
+    }
+    let out: Option<Parts> = v.iter().map(|x| Some((x.1?.to_vec(), x.2?.to_vec(), x.0.to_string()))).collect();
+    if let Some(p) = &out {
+        if key.bound(&p[0].0) != key.bound(&key.end(false)) {
+            return no("ShardKeyRange must start at global min for the new shard key");
+        }
+        if p.windows(2).any(|w| key.bound(&w[0].1) != key.bound(&w[1].0)) {
+            return no("ShardKeyRanges must be continuous");
+        }
+        if key.bound(&p[p.len() - 1].1) != key.bound(&key.end(true)) {
+            return no("ShardKeyRange must end at global max for the new shard key");
+        }
+        if p.iter().any(|p| key.bound(&p.0) >= key.bound(&p.1)) {
+            return no("ShardKeyRanges must be continuous");
+        }
+    } else if (1..v.len()).any(|i| v[..i].iter().any(|x| x.0 == v[i].0)) {
+        return no("Non-explicit shardDistribution should have unique shardIds");
+    }
+    if let Some(x) = v.iter().find(|x| !shards.iter().any(|s| s.0 == x.0)) {
+        return err(SHARD_NOT_FOUND, format!("Shard {} not found", x.0));
+    }
+    shards.retain(|s| v.iter().any(|x| x.0 == s.0));
+    Ok(out)
 }
 /// Ranges with about as many documents each.
 pub(super) fn sampled(boss: &Boss, ns: &str, owners: &[String], key: &Key, n: usize) -> Res<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -576,7 +697,7 @@ pub(super) fn whole(cx: &mut Cx, to: Option<&str>, sharded: bool) -> Res<()> {
     if !sharded && r.seat() == to {
         return Ok(());
     }
-    redo(&boss, ns, &doc(|o| o.i32("_id", 1)), true, &|key| Ok(vec![(key.end(false), key.end(true), to.clone())]))
+    redo(&boss, ns, &doc(|o| o.i32("_id", 1)), true, &[], &|key| Ok(vec![(key.end(false), key.end(true), to.clone())]))
 }
 pub(super) fn unshard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let to = opt_str(cx.body, "toShard").map(str::to_string);
