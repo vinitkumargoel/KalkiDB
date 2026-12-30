@@ -40,6 +40,21 @@ It then starts with the machine. The installer makes:
 **Moving the program by hand** instead can fail on Fedora and Red Hat: SELinux does not let a service run a file that was moved out of a home
 directory. The installer copies it, which avoids that.
 
+### Or as a package
+
+The `.deb` and `.rpm` have the same program, for the same systems, except Alpine. The program is then `/usr/bin/kalkidb` and the documentation is in
+`/usr/share/doc/kalkidb`; the rest is where the table says. A package does not start the service, because MongoDB may have the port:
+
+```bash
+sudo apt install ./kalkidb-<version>-linux-x86_64.deb     # Debian, Ubuntu
+sudo dnf install ./kalkidb-<version>-linux-x86_64.rpm     # Red Hat, Fedora, Amazon Linux
+sudo zypper install --allow-unsigned-rpm ./kalkidb-<version>-linux-x86_64.rpm     # openSUSE
+sudo systemctl enable --now kalkidb
+```
+
+To update, install the newer file; a service that runs is started again with it. `sudo apt remove kalkidb` or `sudo dnf remove kalkidb` leaves the data
+in `/var/lib/kalkidb`. Use either a package or `install.sh`, not both: the package refuses to install beside the other.
+
 ## Let other machines in
 
 At first only programs on the same machine can connect, without a password. To open it, put this into `/etc/kalkidb/kalkidb.conf` and restart the service:

@@ -162,9 +162,9 @@ There is no published ARM image. The Dockerfile can build one on an ARM machine,
 
 1. Try the way there and back with the version before, `python3 tests/disk/upgrade.py <old binary> <new binary>`. The binary is in the image:
    `docker cp $(docker create <image>):/usr/bin/kalkidb old`.
-2. Keep what the new version writes, for all later ones to be tested with: `python3 tests/disk/upgrade.py --make <new binary> tests/disk/versions/0.1.2.tar.xz`.
-3. Set `version` in `Cargo.toml`, run `cargo build` so that `Cargo.lock` follows, and merge all that into `main`.
-4. Tag the commit: `git tag v0.1.2 && git push origin v0.1.2`.
+2. Keep what the new version writes, for all later ones to be tested with: `python3 tests/disk/upgrade.py --make <new binary> tests/disk/versions/0.1.72.tar.xz`.
+3. Set `version` in `Cargo.toml` and in the libraries and packages, run `cargo build` so that `Cargo.lock` follows, and merge all that into `main`.
+4. Tag the commit: `git tag v0.1.72 && git push origin v0.1.72`.
 
 Nothing builds or publishes the image by itself, so build and test it on that commit:
 
@@ -177,13 +177,18 @@ If the test passes, publish it. This needs `docker login ghcr.io` with a token t
 
 ```bash
 docker buildx build --push --provenance=true --sbom=true --build-arg KALKIDB_COMMIT=$(git rev-parse --short=10 HEAD) \
-  -t ghcr.io/vinitkumargoel/kalkidb:0.1.2 -t ghcr.io/vinitkumargoel/kalkidb:0.1 -t ghcr.io/vinitkumargoel/kalkidb:latest .
+  -t ghcr.io/vinitkumargoel/kalkidb:0.1.72 -t ghcr.io/vinitkumargoel/kalkidb:0.1 -t ghcr.io/vinitkumargoel/kalkidb:latest .
 ```
 
-The downloads for use without Docker come from the same commit. This takes an x86-64 machine, about half an hour, and `pip install pymongo` for the checks:
+The downloads for use without Docker come from the same commit. This takes an x86-64 machine, `apt install zip rpm`, one to two hours, and `pip install pymongo` for the checks:
 
 ```bash
 tools/package.sh all                                               # into target/packages, with their checksums
-python3 installer/check.py target/packages/kalkidb-0.1.2-linux-x86_64.tar.gz          # on 16 Linux systems, 6 to 10 seconds each
-python3 installer/check.py target/packages/kalkidb-0.1.2-linux-x86_64-alpine.tar.gz
+python3 installer/check.py target/packages/kalkidb-0.1.72-linux-x86_64.tar.gz          # on 16 Linux systems, 6 to 10 seconds each
+python3 installer/check.py target/packages/kalkidb-0.1.72-linux-x86_64-alpine.tar.gz
+installer/check-package.sh target/packages/kalkidb-0.1.72-linux-x86_64.deb ubuntu:18.04 debian:13
+installer/check-package.sh target/packages/kalkidb-0.1.72-linux-x86_64.rpm fedora:45 rockylinux/rockylinux:9 redhat/ubi9-init
 ```
+
+Try `kalkidb.exe` with Wine. Then make a release of the tag on GitHub, and attach
+all files in `target/packages`.

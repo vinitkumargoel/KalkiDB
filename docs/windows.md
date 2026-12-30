@@ -4,9 +4,11 @@ The server can be built for 64-bit Windows 10 (version 1803) or later. This is n
 and tried under [Wine](https://www.winehq.org), which stands in for Windows but is not the same: don't keep data there that you have
 no copy of. On a computer with Windows, the safer way today is the Docker image, or the Linux build inside WSL.
 
+A [release](https://github.com/vinitkumargoel/kalkidb/releases) has it as a zip file, and as the `.exe` alone. It isn't signed, so Windows may warn.
+
 ## Building it
 
-On Linux, with [Rust](https://rustup.rs) and MinGW (`apt install gcc-mingw-w64-x86-64`):
+`tools/package.sh windows` makes these files on Linux with Docker. By hand, on Linux, with [Rust](https://rustup.rs) and MinGW (`apt install gcc-mingw-w64-x86-64`):
 
 ```bash
 rustup target add x86_64-pc-windows-gnu
