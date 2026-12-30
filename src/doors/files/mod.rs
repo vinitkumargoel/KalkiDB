@@ -11,6 +11,7 @@ mod hurt;
 mod list;
 mod numbers;
 pub mod public;
+mod rename;
 pub mod tags;
 mod tend;
 pub mod uploads;
@@ -20,6 +21,7 @@ pub use card::{Card, Piece};
 pub use describe::HEADERS;
 pub use list::{Listing, Wanted};
 pub use numbers::Numbers;
+pub use rename::Renamed;
 pub use tend::tend;
 pub use versions::{Keep, Version, Versions, is_id};
 
@@ -297,6 +299,8 @@ impl Files {
     }
     /// The same. For each key also the version that says that it is gone, if the bucket keeps versions.
     pub fn remove_all(&mut self, bucket: &str, keys: &[&str]) -> Vec<Res<Option<String>>> {
+        // (one that got another name after its card was read would lose its content)
+        let _names: Vec<_> = keys.iter().map(|k| uploads::hold_place(bucket, k, false)).collect();
         let (_bucket, keep) = match self.enter_bucket(bucket) {
             Ok(b) => b,
             Err(e) => return keys.iter().map(|_| Err(e.clone())).collect(),

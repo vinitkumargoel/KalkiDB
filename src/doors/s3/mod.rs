@@ -1,5 +1,6 @@
 //! The door for programs that speak S3's protocol. This is where a request comes in: whose it is, what it wants, and which function does
 //! it. The files themselves are doors/files.
+mod asked;
 mod buckets;
 mod chunked;
 mod conditions;
@@ -17,6 +18,7 @@ mod list;
 mod no;
 mod objects;
 mod public;
+mod rename;
 mod sign;
 mod sums;
 mod tags;
@@ -26,6 +28,7 @@ mod visitors;
 mod whole;
 mod xml;
 
+use asked::Asks;
 pub use buckets::is_name;
 pub use host::Domains;
 pub use keys::S3Key;
@@ -126,59 +129,40 @@ pub fn plain(code: &'static str, more: String) -> Answer {
     Answer { code, kind: "", more, body: vec![] }
 }
 
-/// Parts of S3 with a word of their own in the query. Those that KalkiDB has are answered in buckets.rs.
-const WORDS: [&str; 24] = [
-    "acl",
-    "tagging",
-    "location",
-    "versioning",
-    "versions",
-    "cors",
-    "policy",
-    "policyStatus",
-    "lifecycle",
-    "website",
-    "logging",
-    "notification",
-    "encryption",
-    "replication",
-    "requestPayment",
-    "accelerate",
-    "ownershipControls",
-    "publicAccessBlock",
-    "object-lock",
-    "retention",
-    "legal-hold",
-    "torrent",
-    "attributes",
-    "restore",
-];
 type Work = fn(&mut Call) -> Result<Answer, No>;
-/// What a request asks for, and what its key has to be allowed.
-fn work(c: &Call) -> Result<(Work, Level), No> {
+/// What a request asks for, what its key has to be allowed, and what else it may ask for if it changes something.
+fn work(c: &Call) -> Result<(Work, Level, Option<Asks>), No> {
     use Method::*;
     let copies = c.r.header("x-amz-copy-source").is_some();
     let has = |w: &str| c.q.has(w);
     let of_key = !c.key.is_empty();
+    let read = |w: Work| (w, Level::Read, None);
+    let write = |w: Work, a: Asks| (w, Level::Write, Some(a));
+    let manage = |w: Work, a: Asks| (w, Level::Manage, Some(a));
     Ok(match c.r.method {
-        Get if c.bucket.is_empty() => (buckets::all, Level::Read),
-        Post if matches!(c.signed.payload, Payload::Form(_)) => (form::store, Level::Write),
+        Get if c.bucket.is_empty() => read(buckets::all),
+        Post if matches!(c.signed.payload, Payload::Form(_)) => write(form::store, asked::FORM),
         _ if c.bucket.is_empty() => return Err(no("405 Method Not Allowed", "MethodNotAllowed", "This is only for a bucket.")),
-        Get | Head if !c.about.is_empty() => (buckets::settings, Level::Read),
-        _ if !c.about.is_empty() => (buckets::settings, if of_key { Level::Write } else { Level::Manage }),
-        Get if of_key && has("uploadId") => (uploads::parts, Level::Read),
-        Get | Head if of_key => (objects::get, Level::Read),
-        Put if of_key && has("uploadId") => (if copies { uploads::part_copy } else { uploads::part }, Level::Write),
-        Put if of_key => (if copies { copy::copy } else { objects::put }, Level::Write),
-        Post if of_key && has("uploads") => (uploads::begin, Level::Write),
-        Post if of_key && has("uploadId") => (uploads::finish, Level::Write),
-        Delete if of_key => (if has("uploadId") { uploads::abort } else { objects::remove }, Level::Write),
-        Get if has("uploads") => (uploads::list, Level::Read),
-        Get => (list::files, Level::Read),
-        Head => (buckets::head, Level::Read),
-        Put => (buckets::make, Level::Manage),
-        Delete => (buckets::remove, Level::Manage),
-        Post if has("delete") => (objects::remove_many, Level::Write),
+        Get | Head if !c.about.is_empty() => read(buckets::settings),
+        _ if !c.about.is_empty() && of_key => write(buckets::settings, asked::SETTING),
+        _ if !c.about.is_empty() => manage(buckets::settings, asked::SETTING),
+        Get if of_key && has("uploadId") => read(uploads::parts),
+        Get | Head if of_key => read(objects::get),
+        Put if of_key && has("renameObject") => write(rename::rename, asked::RENAME),
+        Put if of_key && has("uploadId") && copies => write(uploads::part_copy, asked::PART_COPY),
+        Put if of_key && has("uploadId") => write(uploads::part, asked::PART),
+        Put if of_key && copies => write(copy::copy, asked::COPY),
+        Put if of_key => write(objects::put, asked::PUT),
+        Post if of_key && has("uploads") => write(uploads::begin, asked::BEGIN),
+        Post if of_key && has("uploadId") => write(uploads::finish, asked::FINISH),
+        Delete if of_key && has("uploadId") => write(uploads::abort, asked::ABORT),
+        Delete if of_key => write(objects::remove, asked::REMOVE),
+        Get if has("uploads") => read(uploads::list),
+        Get => read(list::files),
+        Head => read(buckets::head),
+        Put => manage(buckets::make, asked::MAKE),
+        Delete => manage(buckets::remove, asked::NOTHING),
+        Post if has("delete") => write(objects::remove_many, asked::REMOVE_MANY),
         _ => return Err(not_here("this kind of request")),
     })
 }
@@ -247,9 +231,11 @@ impl Door {
         if !v.known()? {
             return Err(busy());
         }
-        let about = WORDS.iter().find(|w| q.has(w)).copied().unwrap_or("");
+        let own = asked::unfolded(r, &q)?;
+        let r = own.as_ref().unwrap_or(r);
+        let about = asked::WORDS.iter().find(|w| q.has(w)).copied().unwrap_or("");
         let mut c = Call { files: Files::new(&srv), signed, v, r, q, bucket, key, hosted, about };
-        let (work, level) = work(&c)?;
+        let (work, level, asks) = work(&c)?;
         // (whoever asks for all buckets sees those that the key may use)
         if !c.bucket.is_empty() && !c.signed.key.may(Some(&c.bucket), level) {
             return Err(denied("This key may not do that in this bucket."));
@@ -261,6 +247,7 @@ impl Door {
             let who = if host.is_empty() { "No member of the replica set is primary now.".into() } else { format!("This member of the replica set only reads. The primary is {host}.") };
             return Err(No { more: "Retry-After: 1\r\n".into(), ..no("503 Service Unavailable", "ServiceUnavailable", who) });
         }
+        asked::check(&c, asks.as_ref())?;
         work(&mut c)
     }
 }

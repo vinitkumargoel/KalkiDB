@@ -208,7 +208,7 @@ impl Held {
             }
             return;
         }
-        if (failed.is_some() || self.in_txn() && !self.db.log.can_write()) && name != "commitTransaction" {
+        if (failed.is_some() || self.in_txn() && self.db.log.replicated() && !self.db.log.can_write()) && name != "commitTransaction" {
             if let Kind::Open(o) = &self.kind {
                 abort(&self.db, o);
                 self.kind = Kind::Aborted;
