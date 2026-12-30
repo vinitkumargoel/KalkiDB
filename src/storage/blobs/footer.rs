@@ -46,7 +46,7 @@ impl Volume {
     /// Ends a volume that is full: puts it on disk and writes its list. Nobody may add to it meanwhile, or later.
     pub(super) fn close(&self) -> io::Result<()> {
         // First the records alone. A crash must not leave a list that tells of records which never got to the disk.
-        self.file.sync_all()?;
+        self.sync()?;
         let at = self.end();
         self.synced.store(at, Release);
         match self.write_list(at) {

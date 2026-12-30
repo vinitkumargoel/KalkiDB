@@ -32,7 +32,8 @@ link = s3.generate_presigned_url("get_object", Params={"Bucket": "photos", "Key"
 2. Open the dashboard's page **Files** and make a key. Choose its buckets, and whether it may read, write, or also make and delete the buckets themselves.
 3. Copy the id and the secret. The secret is shown once.
 
-The same page shows buckets and files, takes uploads and makes links. It works without `--s3` too: only programs and links need that. [More about it](dashboard.md)
+The same page finds, shows, uploads, moves and copies files, brings back older versions and deleted files, gives several as one zip, and has the settings of each bucket. It works without `--s3` too: only programs and links need
+that. Users need `read` or `readWrite` on `kalkidb_files` for it, which the page Users gives with a button. [More about it](dashboard.md#files)
 
 ### Keys from a script
 
@@ -105,7 +106,7 @@ await fetch(uploadLink, { method: "PUT", body: file });
 ```
 
 A link holds for a week at most, for one file and one method. Whoever has it can use it, so keep its time short. It ends early when its key is stopped or renewed. The rule for CORS is no lock: it only tells browsers which pages may
-read, and whoever has a link needs no browser.
+read, and whoever has a link needs no browser. The dashboard makes this rule too: Files, Bucket settings, "Let my website in".
 
 ### A form in a page
 
@@ -386,6 +387,16 @@ db.getSiblingDB("kalkidb_files").objects.find({ b: "photos", n: { $gt: 100e6 } }
 - **When the disk is full**, uploads are refused with the status 507, while reading, deleting and the database go on. That begins when about 384 MB are left. Delete files, and uploads work again: one that comes meanwhile waits up
   to 10 s for the room.
 
+## How much there is, and limits
+
+- **`db.adminCommand({ filesStatus: 1 })`** says for each bucket how many files it has and how many bytes, how much of a limit there is, what has gone through the S3 door since the start, the newest 200 requests, and which
+  files are damaged. It takes the right to read `kalkidb_files`. `db.serverStatus().files.traffic` has the sums, for monitoring.
+- **A bucket can have a limit** in bytes, in files, or both, set on the dashboard. The bytes are those of files, their older versions, and uploads in parts that have not ended. An upload that would go over it is refused with
+  `QuotaExceeded` (403). A file that takes the place of another only needs room for the difference. A limit below what is there deletes nothing.
+- **Is it well, and why was my program refused?** The dashboard's page Files, tab Overview, shows room, damage, what members and the backup lack, and the last 200 requests with the reason for each refusal.
+- **A line for each request:** `--s3Log` writes one to the [log files](logs.md), with everything but the name of the file.
+- **When a key was used last** is kept over a restart, and may be an hour old then.
+
 ## Backups
 
 - **`--backupTo` saves files too**, within seconds and each byte once: 100 GB of images take about 100 GB there, however many full backups are kept. Deleted ones go when `--backupKeep` is over. [How to set it up](backups.md)
@@ -445,6 +456,6 @@ The database beside it, one client that reads and updates single documents in tu
 - **Your files must survive the loss of a building or an account.** S3 keeps each file in several data centres. Here it is on one disk, or on those of your replica set, and a [backup](backups.md) elsewhere is up to you.
 - **They don't fit on one machine.** Files can't be spread over several here.
 - **Many people far away download them.** Then a service with a network of its own is faster and cheaper, or at least a cache in front of this one.
-- **You need** versions, rules that delete old files, public buckets, or one of the other parts that are missing above.
+- **You need** object lock, policies for many different users, or one of the other parts that are missing above.
 
 Since the protocol is the same, moving later is `rclone sync` or `aws s3 sync`, a new address and a new key.

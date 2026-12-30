@@ -165,7 +165,7 @@ impl Blobs {
             return if vol.synced() >= pos { Ok(()) } else { Err(unsafe_volume()) };
         }
         let upto = vol.end();
-        if let Err(e) = vol.file.sync_data() {
+        if let Err(e) = vol.sync() {
             let mut t = self.tail.lock().unwrap();
             if t.vol.as_ref().is_some_and(|v| v.id == vol.id) {
                 t.vol = None;

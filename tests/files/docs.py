@@ -7,7 +7,8 @@ from server import Server, free_port
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 with open(f"{HERE}/../../docs/files.md", encoding="utf-8") as f:
-    BLOCKS = re.findall(r"^( *)```(\w+)\n(.*?)^ *```$", f.read(), re.M | re.S)
+    TEXT = f.read()
+BLOCKS = re.findall(r"^( *)```(\w+)\n(.*?)^ *```$", TEXT, re.M | re.S)
 BLOCKS = [(lang, "".join(line[len(space):] or "\n" for line in text.splitlines(True))) for space, lang, text in BLOCKS]
 CAT = os.urandom(50_000)
 work = tempfile.mkdtemp(prefix="kalkidb-docs-")
@@ -380,9 +381,13 @@ def main():
                 continue
             f(text, s)
             print("ok ", lang, text.strip().splitlines()[0][:100], flush=True)
+        for text in (short := sorted(set(re.findall(r"`(db\.[^`]+)`", TEXT)))):
+            out = shell(f"printjson({text})", s)
+            assert "undefined" not in out and "ok: 0" not in out, f"{text}: {out}"
+            print("ok ", text, flush=True)
     gone = [w for _, w, _, _ in CHECKS if w not in seen]
     assert not gone, f"no longer in docs/files.md: {gone}"
-    print(f"{len(BLOCKS)} pieces of docs/files.md do what it says" + (f"; not tried, without {' and '.join(sorted(set(MISSING)))}: {len(MISSING)}" if MISSING else ""))
+    print(f"{len(BLOCKS) + len(short)} pieces of docs/files.md do what it says" + (f"; not tried, without {' and '.join(sorted(set(MISSING)))}: {len(MISSING)}" if MISSING else ""))
 
 
 try:
