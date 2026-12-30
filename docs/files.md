@@ -144,7 +144,23 @@ aws s3api delete-object --bucket photos --key cat.jpg --version-id …          
 - **Deleting a file** only puts a mark there: programs find it no more, but its versions stay. Delete the mark by its id, and the file is back.
 - **Every version takes its whole room**, until it is deleted by its id.
 - `Status=Suspended` keeps what is there, and from then on replaces and deletes as in a bucket without versions. A bucket that has ever kept versions can't be deleted before all of them are.
+- **There is no way back to an older KalkiDB** once a bucket keeps versions: an older program doesn't know them and would delete their content, also as a member of the replica set.
 - This helps against mistakes, not against someone with the key: a key with the level `write` may delete versions too.
+
+### Deleting old files by themselves
+
+```python
+s3.put_bucket_lifecycle_configuration(Bucket="photos", LifecycleConfiguration={"Rules": [
+    {"ID": "logs", "Status": "Enabled", "Filter": {"Prefix": "logs/"}, "Expiration": {"Days": 30}},
+    {"ID": "tidy", "Status": "Enabled", "Filter": {}, "NoncurrentVersionExpiration": {"NoncurrentDays": 90, "NewerNoncurrentVersions": 3},
+     "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 2}}]})
+```
+
+- Rules go by prefix, tags and size. Days are counted to the midnight (UTC) that follows, as in S3, and the server looks once an hour, so a file goes up to an hour after its time.
+- Answers say when a file will go (`x-amz-expiration`), and the log says what each rule has deleted.
+- In a bucket that keeps versions, a rule on files leaves the old version, which goes by `NoncurrentVersionExpiration`.
+- There is one kind of storage, so rules that move files to another are refused.
+- If the server's clock is set forward by more than a day while it runs, rules wait for a day.
 
 ### Tags
 
@@ -320,13 +336,14 @@ Point both `files.example.com` and `*.files.example.com` to the server, and give
 | **Checksums** | MD5, CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256 and SHA-512: compared when a file comes, and given back |
 | **Signatures** | version 4, in headers, links and pieces |
 | **Versions** | every old state of a file is kept and can be brought back. [More about them](#older-versions) |
+| **Rules** | delete old files, old versions and unfinished uploads. [More about them](#deleting-old-files-by-themselves) |
 | **Tags** | up to 10 for a file and 50 for a bucket. [More about them](#tags) |
 | **Forms** | uploads by HTML form with a signed policy (version 4). [More about them](#a-form-in-a-page) |
 | **Public files** | a bucket or a folder that anyone may read, and websites. [More about them](#files-for-everyone) |
 | **Events** | web addresses that are told of new and deleted files, signed, in S3's form. [More about them](#tell-a-program-of-new-files) |
 | **Buckets** | make, delete, list, CORS, tags, also in the name of the host with `--s3Domain` |
 
-**Not there:** object lock, lifecycle rules, access lists, policies that say more than "anyone may read", replication to elsewhere, encryption with keys of your own, signatures of version 2.
+**Not there:** object lock, access lists, policies that say more than "anyone may read", replication to elsewhere, encryption with keys of your own, signatures of version 2.
 
 **Nothing is passed over in silence.** A request that asks for something the server can't do is refused with `NotImplemented`, and changes nothing. That goes for each header and each word in the query, so `--acl public-read`, a
 key of your own for encryption, `aws:kms` or an object lock never look as if they had worked. A program that only asks for such a setting is told that there is none, as S3 does.

@@ -224,6 +224,15 @@ def tags(text, s):
     assert "cat.jpg" in (out := shell(find, s)) and "'x'" not in out, out
 
 
+@check("python", "put_bucket_lifecycle_configuration(")
+def rules(text, s):
+    fresh(s, "logs/a", "x")
+    exec(text, {"s3": s.s3})
+    assert [r["ID"] for r in s.s3.get_bucket_lifecycle_configuration(Bucket="photos")["Rules"]] == ["logs", "tidy"]
+    goes = lambda k: s.s3.head_object(Bucket="photos", Key=k).get("Expiration", "")
+    assert 'rule-id="logs"' in goes("logs/a") and not goes("x")
+
+
 @check("js", 'g: ["project", "zoo"]')
 def by_tag(text, s):
     """See `tags`."""

@@ -160,6 +160,7 @@ The door for [S3's protocol](files.md) and the store behind it. `python3 tests/f
 | `tests/files/powercut.py`, `failing.py` | power cuts, and system calls that fail one after another, under all kinds of changes: every confirmed file is whole afterwards |
 | `tests/files/network.py`, `slowdisk.py`, `clocks.py` | members that are cut off or have slow lines, a disk with slow flushes, a clock that jumps |
 | `tests/files/front.py`, `dump.py` | nginx and Apache as [files.md](files.md#behind-a-proxy-or-a-tunnel) sets them up, TLS, and `mongodump` beside files |
+| `tests/files/together.py` | versions, tags, rules, forms, public files, events and renames in one bucket |
 | `tests/files/docs.py` | every command and piece of code in [files.md](files.md), run as it stands there |
 | `tests/files/odd.py` | 600 clients at once, 10,000 buckets, a million files in one folder, the longest names |
 | `tests/files/hostile.py` | broken requests, wrong signatures, strange names, huge heads, crowds of slow senders, and good requests with random changes |

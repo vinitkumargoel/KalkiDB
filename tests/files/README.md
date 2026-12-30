@@ -41,6 +41,7 @@ KALKIDB=target/debug/kalkidb python3 tests/files/crash.py 600 17     # directly,
 | `dump.py` | `mongodump` and `mongorestore` beside stored files. Needs MongoDB's tools |
 | `clocks.py` | the clock of the machine jumps, back and ahead: files stay whole, nothing is swept too early. Linux |
 | `odd.py` | 600 clients at once, thousands of buckets, very many files in one folder, the longest names. `odd.py 10000 1000000` measures |
+| `together.py` | versions, tags, rules, forms, public files, websites, events, renames and domains in one bucket: the seams between them |
 | `docs.py` | every command and every piece of code in files.md, as it stands there. One without a check here fails the test |
 | `large.py` | 5 GB in one request and 6 GB in parts with `--long`: read from any place, copied, whole after a kill |
 | `space.py` | the space of deleted files comes back and nothing else goes, with kills, on a full disk and on members. Needs a debug build with `tiny-segments` |
