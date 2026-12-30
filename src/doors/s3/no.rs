@@ -42,6 +42,7 @@ impl From<Err> for No {
         match e.code {
             // what a full disk gives
             14031 => no("507 Insufficient Storage", "InsufficientStorage", "The server's disk is full."),
+            NS_NOT_FOUND => no_bucket(),
             NOT_PRIMARY | WRITE_CONCERN_TIMEOUT => no("503 Service Unavailable", "ServiceUnavailable", e.msg),
             _ => no("500 Internal Server Error", "InternalError", e.msg),
         }

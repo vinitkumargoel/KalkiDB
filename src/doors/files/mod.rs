@@ -142,6 +142,7 @@ impl Files {
     /// leftovers then: whoever has made them lets them go.
     pub fn put_if(&mut self, card: &Card, old: &[u8]) -> Res<bool> {
         others::spread(&self.srv, &card.pieces.iter().map(|p| p.id).collect::<Vec<_>>())?;
+        let _bucket = self.hold_bucket(&card.bucket)?;
         let new = card.write();
         let mut filter = place(&card.bucket, &card.key);
         filter.pop();

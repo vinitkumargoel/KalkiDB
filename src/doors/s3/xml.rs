@@ -26,3 +26,24 @@ pub fn put(o: &mut String, name: &str, text: &str) {
 pub fn page(name: &str, inside: &str) -> Answer {
     answer("application/xml", format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<{name} xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">{inside}</{name}>").into())
 }
+/// The text between the tags of each element of this name.
+pub fn all<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
+    let (mut o, mut left, end) = (vec![], xml, format!("</{name}>"));
+    while let Some(i) = left.find('<') {
+        left = &left[i + 1..];
+        let Some(more) = left.strip_prefix(name).filter(|m| m.starts_with(['>', ' ', '\t', '\r', '\n', '/'])) else { continue };
+        let Some((tag, inside)) = more.split_once('>') else { break };
+        if tag.ends_with('/') {
+            o.push("");
+            left = inside;
+            continue;
+        }
+        let Some((text, after)) = inside.split_once(&end[..]) else { break };
+        o.push(text);
+        left = after;
+    }
+    o
+}
+pub fn unescaped(s: &str) -> String {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
