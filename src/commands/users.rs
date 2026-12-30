@@ -1,10 +1,14 @@
 //! Users and roles: the commands that make, change and list them, and the system collections they show up in.
 use crate::commands::table::{AtRouter, Command, Handler, Need, OnSecondary, row, SECRET, WRITES};
-use crate::commands::cmd::Cx;
+use crate::commands::cmd::{Cx, Server};
 use crate::base::err::*;
 use crate::commands::params;
 use crate::storage::people::{Role, User};
 use crate::storage::store::Catalog;
+use crate::sharding::router;
+use crate::storage::txn;
+use crate::types::bson::new_uuid;
+use std::collections::HashMap;
 use std::sync::atomic::Ordering::*;
 
 mod listing;
@@ -65,15 +69,42 @@ fn accounts(cx: &Cx, f: impl FnOnce(&mut Catalog) -> Res<()>) -> Res<()> {
     let old = (cat.users.clone(), cat.roles.clone());
     let list = |users: &[User], roles: &[Role]| (users.iter().map(User::entry).collect::<Vec<_>>(), roles.iter().map(Role::entry).collect::<Vec<_>>());
     // a role granted to someone who has it already is nothing to write down
-    let r = f(&mut cat).and_then(|_| if cx.srv.db.up_to_date() && list(&cat.users, &cat.roles) == list(&old.0, &old.1) { Ok(()) } else { cx.srv.db.save(&cat) });
+    let r = f(&mut cat).and_then(|_| own_ids(&old.0, &mut cat.users)).and_then(|_| if cx.srv.db.up_to_date() && list(&cat.users, &cat.roles) == list(&old.0, &old.1) { Ok(()) } else { cx.srv.db.save(&cat) });
     if r.is_err() {
         (cat.users, cat.roles) = old;
+    } else {
+        gone(cx.srv, &old.0, &cat.users);
     }
     // looked at after the rollback: a first user that could not be stored must not end the localhost exception
     if !cat.users.is_empty() {
         cx.srv.settled.store(true, Relaxed);
     }
     r
+}
+/// Whoever is dropped takes their cursors and open transactions along: the next user of that name is somebody else.
+pub fn gone(srv: &Server, old: &[User], now: &[User]) {
+    let left: Vec<&User> = old.iter().filter(|u| !now.iter().any(|n| n.id == u.id)).collect();
+    if !left.is_empty() {
+        srv.cursors.lock().unwrap().retain(|_, c| !c.is_of(|id| left.iter().any(|u| u.id == *id)));
+        let keys: Vec<Vec<u8>> = left.iter().map(|u| txn::user(&u.name, &u.db)).collect();
+        srv.db.sessions.kill(&srv.db, Some(&|k| keys.iter().any(|u| k[16..] == u[..])));
+        if router::on() {
+            srv.cluster().txns.end_of(srv.cluster(), &keys);
+        }
+    }
+}
+/// Users get their ids here and nowhere else, whatever a record says that a client has sent: a connection is known by the id of its user,
+/// so whoever could choose one would be somebody else. A user that keeps its name stays the one that is signed in, and none gets the
+/// name that the servers of a cluster go by.
+fn own_ids(old: &[User], users: &mut [User]) -> Res<()> {
+    if users.iter().any(|u| (&u.name[..], &u.db[..]) == crate::storage::txn::MEMBER) {
+        return bad("no user can be called __system in the database local: that is how the servers of a cluster sign in");
+    }
+    let had: HashMap<(&str, &str), [u8; 16]> = old.iter().map(|u| ((&u.db[..], &u.name[..]), u.id)).collect();
+    for u in users {
+        u.id = had.get(&(&u.db[..], &u.name[..])).copied().unwrap_or_else(new_uuid);
+    }
+    Ok(())
 }
 /// Has the server no user yet, and is this someone at the machine itself? They may make the first one.
 pub fn nobody(cx: &Cx) -> bool {

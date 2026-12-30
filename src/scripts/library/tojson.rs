@@ -39,6 +39,7 @@ fn to_text(js: &mut Js, a: &Args, array: bool) -> R<Val> {
 }
 fn write(js: &mut Js, v: Val, look: &Look, depth: usize, o: &mut Buf) -> R<()> {
     js.work(4)?;
+    js.deeper()?;
     o.check(js)?;
     let Obj(id) = v else {
         match v {

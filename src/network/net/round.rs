@@ -85,7 +85,7 @@ impl Loop {
                 LISTENER.. => {
                     // the listener stays ready while still more are waiting
                     let l = &listeners[(token - LISTENER) as usize];
-                    _ = (0..ACCEPTS).all(|_| accept(l, &self.all, &self.srv));
+                    _ = (0..ACCEPTS).all(|_| accept(l, &self.all, &self.srv, &self.strangers));
                 }
                 fd if self.srv.tls.is_some() && self.conns.get(fd as usize).is_some_and(|c| c.as_ref().is_some_and(|c| c.greets())) => {
                     // after an outage hundreds come back at once: those who are in come first, and the rest is ready again next time
@@ -241,6 +241,7 @@ impl Loop {
                             c.input.extend_from_slice(&buf[used..n]);
                             if c.counted() { next } else { Next::Close }
                         }
+                        Some(c) if c.stranger.is_some() => if c.counted() { next } else { Next::Close },
                         _ => next,
                     }
                 }
@@ -337,6 +338,9 @@ impl Loop {
                     return (used, Next::Close);
                 }
             }
+        }
+        if used > 0 {
+            c.meet(&self.srv);
         }
         if self.out.len() > start {
             wrote |= work::has_written();
@@ -484,6 +488,7 @@ impl Loop {
     pub(super) fn land(&mut self, b: Back) {
         let c = self.conns[b.fd].as_mut().unwrap();
         c.has(b.sess);
+        c.meet(&self.srv);
         c.bulky = b.bulky;
         let was = c.sleeps.take();
         self.away -= was.is_some() as usize;

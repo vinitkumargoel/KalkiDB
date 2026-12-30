@@ -200,6 +200,26 @@ pub unsafe fn use_stack(at: *mut u8, n: usize) -> io::Result<()> {
     // SAFETY: the caller sees to it.
     check(unsafe { libc::mprotect(at.cast(), n, libc::PROT_READ | libc::PROT_WRITE) })
 }
+/// Where the stack of this thread ends, and its size.
+pub fn stack() -> (usize, usize) {
+    let (mut at, mut size) = (std::ptr::null_mut(), 0);
+    // SAFETY: asks about the thread that runs this, and frees what was made for the answer.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let mut a = std::mem::zeroed();
+        if libc::pthread_getattr_np(libc::pthread_self(), &mut a) == 0 {
+            libc::pthread_attr_getstack(&a, &mut at, &mut size);
+            libc::pthread_attr_destroy(&mut a);
+        }
+    }
+    // SAFETY: asks about the thread that runs this.
+    #[cfg(target_os = "macos")]
+    unsafe {
+        size = libc::pthread_get_stacksize_np(libc::pthread_self());
+        at = libc::pthread_get_stackaddr_np(libc::pthread_self()).wrapping_byte_sub(size);
+    }
+    (at as usize, size)
+}
 /// Gives address space back.
 /// # Safety
 /// It came from [reserve], and nobody uses it any more.

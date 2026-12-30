@@ -50,6 +50,31 @@ impl Txns {
     pub fn expire(&self) {
         self.0.lock().unwrap().retain(|_, t| Arc::strong_count(t) > 1 || t.lock().unwrap().used.elapsed() < IDLE);
     }
+    /// Ends what these users have open, who are no longer there. The shards are told as well.
+    pub fn end_of(&self, m: &Mesh, users: &[Vec<u8>]) {
+        let all: Vec<(Key, Arc<Mutex<Txn>>)> = self.0.lock().unwrap().iter().filter(|(k, _)| users.iter().any(|u| k[16..] == u[..])).map(|(k, t)| (*k, t.clone())).collect();
+        for (k, t) in all {
+            let (shards, num) = {
+                let mut t = t.lock().unwrap();
+                if t.state != State::Open {
+                    continue;
+                }
+                t.state = State::Aborted;
+                (names(&t), t.num)
+            };
+            let b = doc(|o| {
+                o.i32("abortTransaction", 1);
+                let s = o.begin_el(DOC, b"lsid");
+                o.bin("id", 4, &k[..16]);
+                o.bin("uid", 0, &k[16..]);
+                o.end(s);
+                o.i64("txnNumber", num);
+                o.bool("autocommit", false);
+                m.put_common(o, "admin");
+            });
+            tell_all(m, &shards, &b);
+        }
+    }
     /// Has this session's transaction given a document to another shard?
     pub fn homed(&self, session: &Key) -> bool {
         self.0.lock().unwrap().get(session).is_some_and(|t| t.lock().unwrap().homed)
@@ -163,8 +188,10 @@ fn abort(cx: &Cx, shards: &[String], num: i64) {
         put_session(cx, o, num);
         cx.srv.cluster().put_common(o, "admin");
     });
-    let m = cx.srv.cluster();
-    let to: Vec<(&str, Vec<u8>)> = shards.iter().map(|s| (&s[..], b.clone())).collect();
+    tell_all(cx.srv.cluster(), shards, &b);
+}
+fn tell_all(m: &Mesh, shards: &[String], b: &[u8]) {
+    let to: Vec<(&str, Vec<u8>)> = shards.iter().map(|s| (&s[..], b.to_vec())).collect();
     crate::base::work::aside(Duration::from_secs(5), || router::send_all(m, &to, false));
 }
 

@@ -464,14 +464,15 @@ impl Mem {
         if grew { INPUT.fetch_add(n - self.0, Relaxed) } else { INPUT.fetch_sub(self.0 - n, Relaxed) };
         self.0 = n;
         // what the commands themselves hold is limited elsewhere, and goes when they are done
-        if !grew || n <= 1 << 16 {
+        if !grew {
             return true;
         }
         if n > 1 << 20 && took(n - old) {
             return false;
         }
         let free = spare().saturating_sub(32 << 20).max(16 << 20);
-        !(all > free / 2 && INPUT.load(Relaxed) > free / 4)
+        // the short ones may come beside the long ones, which are what fills this as a rule
+        !(all > free / 2 && INPUT.load(Relaxed) > if n <= 1 << 16 { free / 16 * 5 } else { free / 4 })
     }
     pub fn set(&mut self, n: usize) -> Res<()> {
         let more = n.saturating_sub(self.0);

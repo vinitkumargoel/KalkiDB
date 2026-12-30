@@ -16,13 +16,15 @@ fn is(at: &str, e: &El, t: u8) -> Res<()> {
 pub fn absent<T>(at: &str) -> Res<T> {
     missing(at)
 }
+/// Options with which servers of a cluster tell each other how to carry out a command. They change what it does or in whose name, so they
+/// count from members alone: `Cx::common` refuses them from everybody else, whatever the command. A new one belongs here.
+pub fn of_members(k: &[u8]) -> bool {
+    matches!(k, b"_range" | b"_quiet" | b"_uuid" | b"_there" | b"_moved" | b"_asks" | b"_began" | b"_open" | b"_for" | b"_roles" | b"$as")
+}
 /// Options that clients have no use for, because members of a cluster send them to each other.
 pub fn internal(k: &[u8]) -> bool {
-    if matches!(k, b"_range" | b"_quiet" | b"_uuid" | b"_there" | b"_moved" | b"_asks" | b"_began" | b"_open") {
-        return crate::base::cluster_part::part() == crate::base::cluster_part::Part::Shard;
-    }
-    if k == b"$as" {
-        return crate::base::cluster_part::part() == crate::base::cluster_part::Part::Config;
+    if of_members(k) {
+        return matches!(crate::base::cluster_part::part(), crate::base::cluster_part::Part::Shard | crate::base::cluster_part::Part::Config);
     }
     matches!(k, b"$configServerState" | b"$replData" | b"$oplogQueryData" | b"$traceCtx" | b"tracking_info" | b"coordinator" | b"expectPrefix" | b"databaseVersion" | b"shardVersion" | b"requestGossipRoutingCache" | b"versionContext")
 }

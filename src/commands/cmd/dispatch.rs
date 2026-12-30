@@ -7,6 +7,7 @@ use crate::base::events::{self, Event};
 use crate::base::lock::Mutex;
 use crate::commands::{check, state};
 use crate::commands::cmd::count;
+use crate::commands::cmd::aggregate::may_see;
 use crate::commands::cmd::args::not_stable;
 use crate::commands::cmd::connection::Session;
 use crate::commands::cmd::context::{Cx, by_uuid, shown};
@@ -21,6 +22,7 @@ use crate::network::news::News;
 use crate::commands::owed::Owed;
 use crate::sharding::mesh;
 use crate::storage::store::USED;
+use crate::storage::txn;
 use crate::types::bson::*;
 use std::cell::OnceCell;
 use std::sync::Arc;
@@ -48,7 +50,7 @@ pub(super) fn run(srv: &Server, sess: &mut Session, stats: &Stats, sent: &Sent, 
         write_error(&e, o);
         Ran::Done(0)
     };
-    let clean = match cleaned(srv, sent.body) {
+    let clean = match cleaned(srv, sess, sent.body) {
         Ok(c) => c,
         Err(e) => return refuse(e, o),
     };
@@ -95,7 +97,24 @@ pub(super) fn run(srv: &Server, sess: &mut Session, stats: &Stats, sent: &Sent, 
 }
 /// The command without what is as good as not there, and with a name for the collection that it gives by its id. None: it is fine as
 /// it is. An option without a value is one that was not given, whatever kind of nothing a driver sends.
-fn cleaned(srv: &Server, body: &[u8]) -> Res<Option<Vec<u8>>> {
+fn cleaned(srv: &Server, sess: &Session, body: &[u8]) -> Res<Option<Vec<u8>>> {
+    let clean = as_given(srv, body)?;
+    Ok(owned(srv, sess, clean.as_deref().unwrap_or(body)).or(clean))
+}
+/// At a router: the command with its user's name on the session. All that it leads to at the shards carries the session on as it is here,
+/// and there each user of the router would otherwise be the same.
+fn owned(srv: &Server, sess: &Session, body: &[u8]) -> Option<Vec<u8>> {
+    if !srv.auth || !router::on() {
+        return None;
+    }
+    let s = get(body, b"lsid").filter(|s| s.t == DOC && get(s.v, b"uid").is_none_or(|u| u.is_nullish()))?;
+    let s = doc(|o| {
+        iter(s.v).filter(|e| e.key != b"uid").for_each(|e| o.el(&e));
+        o.bin("uid", 0, &txn::user_of(&sess.users));
+    });
+    Some(doc(|o| iter(body).for_each(|e| if e.key == b"lsid" { o.doc("lsid", &s) } else { o.el(&e) })))
+}
+fn as_given(srv: &Server, body: &[u8]) -> Res<Option<Vec<u8>>> {
     if iter(body).next().is_some_and(|e| by_uuid(&e)) {
         let b = no_undefined(body);
         return match iter(body).next().filter(|e| matches!(e.key, b"find" | b"count" | b"distinct" | b"listIndexes")) {
@@ -262,6 +281,9 @@ impl<'a> Turn<'a> {
         }
         state::start(cx)?;
         if cx.command.has(UUID_FIRST) && cx.arg.t == STR {
+            if cx.name == "aggregate" && get(cx.body, b"collectionUUID").is_some() {
+                may_see(cx)?;
+            }
             cx.ns().and_then(|ns| cx.meant("collectionUUID", &ns))?;
         }
         if self.test {

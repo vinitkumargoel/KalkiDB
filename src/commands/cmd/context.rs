@@ -12,7 +12,7 @@ use crate::engine::exec::{Cursor, Query, Run, find_any, find_coll};
 use crate::language::{expr, meta};
 use crate::language::query::{self, M};
 use crate::network::news::Watch;
-use crate::pipeline::stage;
+use crate::commands::rights::{Acts, Place};
 use crate::scripts::program;
 use crate::sharding::shard;
 use crate::storage::mvcc::View;
@@ -42,8 +42,8 @@ pub struct Cx<'a> {
     pub stats: &'a Stats,
     /// The session of a retryable write or transaction.
     pub held: Option<Held>,
-    /// What an aggregation reads, for its cursor.
-    pub(super) needs: Vec<stage::Need>,
+    /// The rights that it was asked for, for its cursor.
+    pub(super) needs: Vec<(Place, Acts)>,
     /// What serverStatus counts of its options.
     pub(super) asks: Asks,
     /// What a fail point does to it.

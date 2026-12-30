@@ -5,7 +5,7 @@ use crate::commands::{admin, auth, guard, users};
 use crate::commands::cmd::aggregate::may_run;
 use crate::commands::cmd::connection::roles_of;
 use crate::commands::cmd::context::{Cx, shown};
-use crate::commands::rights::{self, On};
+use crate::commands::rights::{self, On, Place};
 use crate::commands::table::Need;
 use crate::language::expr;
 use crate::pipeline::parse::{self, At};
@@ -13,12 +13,18 @@ use crate::types::show;
 use crate::types::bson::*;
 use std::sync::Arc;
 impl<'a> Cx<'a> {
-    /// Works the signed-in users' rights out again after any change to users or roles.
+    /// Works the signed-in users' rights out again after any change to users or roles. The thread may have served somebody else before,
+    /// so it takes on these users' roles in any case.
     pub fn refresh(&mut self) -> Res<()> {
+        let r = self.rights_anew();
+        expr::set_roles(if r.is_ok() { self.sess.roles.clone() } else { None });
+        r
+    }
+    fn rights_anew(&mut self) -> Res<()> {
         let v = self.srv.db.people_version();
         if self.sess.ver != v {
             if self.sess.ids.iter().any(auth::is_member) {
-                (self.sess.privs, self.sess.ver) = (rights::all(), v);
+                (self.sess.privs, self.sess.roles, self.sess.ver) = (rights::all(), None, v);
                 return Ok(());
             }
             let cat = self.srv.db.catalog()?;
@@ -32,7 +38,6 @@ impl<'a> Cx<'a> {
             s.roles = Some(Arc::new(users::listed(&rights::closure(&cat, &roles))));
             self.sess.ver = v;
         }
-        expr::set_roles(self.sess.roles.clone());
         Ok(())
     }
     /// Nobody but the server itself changes the trail of what agents did, and only who may see agents reads it.
@@ -40,7 +45,7 @@ impl<'a> Cx<'a> {
         let On::Ns(db, coll) = on else { return true };
         !crate::commands::trail::is_trail(db, coll) || self.own_server() || matches!(act, "find" | "listIndexes" | "collStats" | "indexStats" | "validate") && self.may(&On::Db("$external"), "viewUser")
     }
-    pub(super) fn own_server(&self) -> bool {
+    pub fn own_server(&self) -> bool {
         !self.srv.auth || self.sess.ids.iter().any(auth::is_member)
     }
     /// For what reaches a collection by another way than its name.
@@ -58,8 +63,32 @@ impl<'a> Cx<'a> {
     pub fn roles(&self) -> Res<Vec<(String, String)>> {
         Ok(roles_of(&*self.srv.db.catalog()?, self.sess))
     }
+    /// Notes a right that the command was given its answer for. If it leaves a cursor, later batches take that right again: it may have been
+    /// taken away meanwhile.
+    pub fn notes(&mut self, on: Place, act: &str) {
+        let act = rights::action(act).unwrap_or_default();
+        if !self.needs.contains(&(on.clone(), act)) {
+            self.needs.push((on, act));
+        }
+    }
+    /// Does the user still have what a command needed when it opened a cursor?
+    pub(super) fn still(&self, needs: &[(Place, rights::Acts)]) -> bool {
+        needs.iter().all(|(on, act)| {
+            let on = match on {
+                Place::Ns(d, c) => On::Ns(d, c),
+                Place::Db(d) => On::Db(d),
+                Place::Cluster => On::Cluster,
+                Place::All => On::All,
+                Place::In(d) => return rights::any_in(&self.sess.privs, d),
+            };
+            self.trail(&on, "find") && rights::allows(&self.sess.privs, &on, *act)
+        })
+    }
     pub fn need(&mut self, on: On, act: &str) -> Res<()> {
         if self.may(&on, act) {
+            if self.srv.auth && matches!(self.name, "aggregate" | "listCollections" | "listIndexes" | "bulkWrite") {
+                self.notes(Place::of(&on), act);
+            }
             return Ok(());
         }
         if self.sess.users.is_empty() {

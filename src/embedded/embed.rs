@@ -6,7 +6,7 @@ use crate::embedded::fork;
 use crate::types::bson::*;
 use crate::commands::cmd::{self, Outcome, Server, Session, Who};
 use crate::base::err::*;
-use crate::base::threads::STACK;
+use crate::base::threads::{self, STACK};
 use crate::network::news::{self, Waits};
 use crate::base::own::{self, Own};
 use crate::replication::repl::Repl;
@@ -530,7 +530,7 @@ impl Drop for Engine {
 impl Seat {
     fn new(srv: &Server) -> Res<Seat> {
         let who = Arc::new(Who { addr: "inside the application".into(), about: Default::default() });
-        srv.clients.arrives();
+        srv.clients.arrives(true);
         let id = srv.clients.enter(&who);
         // the application is on this machine, and may make the first user
         let sess = Session { id, ..Session::new(who, true, false) };
@@ -555,7 +555,7 @@ impl Stack {
     /// Calls f with this stack. f must not panic.
     fn run<T>(&mut self, f: impl FnOnce() -> T) -> T {
         // SAFETY: the memory is ours, large enough, and in use by nobody else.
-        unsafe { psm::on_stack(self.0.add(GUARD), STACK, f) }
+        unsafe { psm::on_stack(self.0.add(GUARD), STACK, || threads::elsewhere(self.0 as usize + GUARD, STACK, f)) }
     }
 }
 impl Drop for Stack {

@@ -17,6 +17,8 @@ pub struct Session {
     pub local: bool,
     /// The client's certificate, once that has been checked.
     pub cert: Option<Box<crate::network::tls::Cert>>,
+    /// What only the two ends of this connection know, if it is encrypted.
+    pub line: Option<[u8; 32]>,
     pub users: Vec<(String, String)>,
     /// The ids of those users: one that was dropped and made again is someone else. BY_CERT: the certificate itself gives
     /// the rights, and there is no such user.
@@ -47,7 +49,7 @@ impl Session {
     /// Of nobody yet. `local` lets in who has no user while there are none: say it for each kind of connection, never by default.
     pub fn new(who: Arc<Who>, local: bool, met: bool) -> Session {
         let here = IpAddr::from([127, 0, 0, 1]);
-        Session { id: 0, who, client: here, server: here, local, cert: None, users: vec![], ids: vec![], privs: vec![], roles: None, ver: 0, acts: false, scram: None, gone: Default::default(), apis: 0, met, packs: vec![], exhaust: false, next: None, last: Default::default() }
+        Session { id: 0, who, client: here, server: here, local, cert: None, line: None, users: vec![], ids: vec![], privs: vec![], roles: None, ver: 0, acts: false, scram: None, gone: Default::default(), apis: 0, met, packs: vec![], exhaust: false, next: None, last: Default::default() }
     }
 }
 pub(super) fn roles_of(cat: &Catalog, s: &Session) -> Vec<(String, String)> {

@@ -42,7 +42,7 @@ pub(super) fn sasl_start(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         status::signed_in(X509, false, Some(true));
         return Ok(());
     }
-    cx.sess.scram = Some(Scram::start(&*cx.srv.db.catalog()?, cx.db, cx.body, o)?);
+    cx.sess.scram = Some(Scram::start(&*cx.srv.db.catalog()?, cx.db, cx.sess.line, cx.body, o)?);
     Ok(())
 }
 pub(super) fn sasl_continue(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
@@ -51,7 +51,7 @@ pub(super) fn sasl_continue(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if s.who().1 != cx.db {
         return auth::auth_failed(); // it belongs to another database
     }
-    let done = s.step(cx.body, o).and_then(|done| if done { auth::signed_in(&cat, cx.sess, s.who()).map(|_| true) } else { Ok(false) });
+    let done = s.step(cx.body, o).and_then(|done| if done { s.admit(&cat, cx.sess).map(|_| true) } else { Ok(false) });
     if matches!(done, Ok(true)) {
         status::signed_in(s.mech.name(), s.early, Some(true));
     }

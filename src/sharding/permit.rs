@@ -5,7 +5,9 @@ use crate::commands::cmd::{self, Cx, Server};
 use crate::base::err::*;
 use crate::storage::people::{Role, User};
 use crate::pipeline::parse::{self, At};
-use crate::commands::{admin, explain, upkeep, users};
+use crate::commands::rights::On;
+use crate::commands::table::{AtRouter, Need};
+use crate::commands::{admin, bulk, explain, upkeep, users};
 use std::hash::Hasher;
 use std::sync::atomic::Ordering::*;
 use std::time::Duration;
@@ -38,7 +40,9 @@ pub fn learn(srv: &Server) -> Res<()> {
     let users: Vec<User> = u.items().map(|d| User::parse(d.v)).collect::<Option<_>>().ok_or_else(odd)?;
     let roles: Vec<Role> = r.items().map(|d| Role::parse(d.v)).collect::<Option<_>>().ok_or_else(odd)?;
     srv.settled.store(!users.is_empty(), Release);
+    let old = srv.db.catalog()?.users.clone();
     srv.db.set_people(users, roles);
+    users::gone(srv, &old, &srv.db.catalog()?.users);
     srv.cluster().rights.store(opt_int(&d, "ver", 0), Release);
     Ok(())
 }
@@ -84,7 +88,16 @@ pub fn check(cx: &mut Cx) -> Res<()> {
             if let Some(e) = get(b, b"explain").filter(|e| e.t == DOC) {
                 let c = iter(e.v).next().unwrap_or(El::MISSING);
                 let (name, coll) = (String::from_utf8_lossy(c.key).into_owned(), c.as_str().unwrap_or(""));
+                if name == "bulkWrite" {
+                    // its operation names a collection of its own, in any database
+                    let (db, one) = bulk::to_explain(e.v)?;
+                    let c = iter(&one).next().unwrap_or(El::MISSING);
+                    return explain::may(cx, &db, c.as_str().unwrap_or(""), &String::from_utf8_lossy(c.key), &one);
+                }
                 explain::may(cx, cx.db, coll, &name, e.v)?;
+                if name == "mapReduce" {
+                    crate::commands::mapreduce::may_explain(cx, e.v)?;
+                }
                 if name == "aggregate" {
                     let at = At { db: cx.db, coll: Some(coll) };
                     let stages = parse::parse(&get(e.v, b"pipeline").unwrap_or(El::MISSING), &at)?;
@@ -92,12 +105,21 @@ pub fn check(cx: &mut Cx) -> Res<()> {
                 }
             }
         }
+        "dataSize" => {
+            let ns = cx.arg.as_str().unwrap_or("");
+            let (db, coll) = ns.split_once('.').unwrap_or((ns, ""));
+            cx.need(On::Ns(db, coll), "find")?;
+        }
         "renameCollection" => admin::may_rename(cx)?,
         "create" => users::may_create(cx, cx.arg.as_str().unwrap_or(""))?,
         "collMod" => users::may_show(cx, cx.arg.as_str().unwrap_or(""))?,
         "cloneCollectionAsCapped" => upkeep::may_clone(cx)?,
         "update" => cmd::may_upsert(cx)?,
         "findAndModify" => cmd::may_modify(cx)?,
+        // these look into the rights here at the router
+        "listCollections" | "listDatabases" | "mapReduce" | "commitTransaction" | "abortTransaction" => {}
+        // Its own code asks for rights, but it runs at the shards, where everything is allowed. It needs a case above.
+        _ if cx.command.at_router == AtRouter::AsksShards && cx.command.need() == Need::Signed => return err(UNAUTHORIZED, format!("not authorized to run {} through a router", cx.name)),
         _ => {}
     }
     Ok(())

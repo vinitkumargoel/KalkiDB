@@ -1,6 +1,7 @@
 //! What JavaScript values are and where they live. Everything a script makes is held by number in the lists of one Vm, so
 //! cycles need no care: what cannot be reached is swept, and nearly all of it goes at the end of a call.
 use crate::base::err::{Err, INTERRUPTED};
+use crate::base::threads;
 use crate::base::work::{self, Mem};
 use crate::scripts::compile::code::Module;
 use crate::scripts::library::regexp::Subject;
@@ -217,6 +218,12 @@ impl<'a> Js<'a> {
         // strings that were in pieces are counted when they are put together, where nothing can be refused
         self.vm.fits(0)?;
         if self.vm.ticks > TICKS { self.tick() } else { Ok(()) }
+    }
+    /// To be asked by whatever part of the library calls itself, each time: how deep it may go has to be counted for everything that is
+    /// under way together, as a script that one of them calls can start the next.
+    #[inline]
+    pub fn deeper(&mut self) -> R<()> {
+        if threads::deep() { self.throw(Class::InternalError, "too much recursion") } else { Ok(()) }
     }
     /// Does something while this much is held outside the Vm.
     pub fn holding<T>(&mut self, n: usize, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {

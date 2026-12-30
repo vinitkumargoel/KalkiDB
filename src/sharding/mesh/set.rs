@@ -1,6 +1,7 @@
 //! A replica set of the cluster: who is primary, who does not answer, and connections that are kept for the next command.
 use crate::base::err::*;
 use crate::base::work;
+use crate::language::expr;
 use crate::network::peer::Peer;
 use crate::types::bson::*;
 use super::answer::{deposed, good, lost};
@@ -302,8 +303,9 @@ impl Set {
             self.forget(host);
             Err { msg: format!("{} at {host}", e.msg), ..e }
         };
+        let named = with_roles(body);
         let mut p = self.take(host, Duration::from_secs(5)).map_err(fail)?;
-        p.send(body, seqs, Duration::from_secs(60)).map_err(fail)?;
+        p.send(named.as_deref().unwrap_or(body), seqs, Duration::from_secs(60)).map_err(fail)?;
         Ok(Sent { set: self.clone(), host: host.into(), peer: Some(p), first: false })
     }
     /// Runs a command at the primary, and again when that changes meanwhile: only for commands that may run twice.
@@ -325,6 +327,20 @@ impl Set {
             }
         }
     }
+}
+
+/// A router's command with the roles of the user it is for: a shard only sees that a member asks, and expressions may speak of them.
+fn with_roles(body: &[u8]) -> Option<Vec<u8>> {
+    if !crate::sharding::router::on() || !matches!(iter(body).next()?.key, b"find" | b"aggregate" | b"count" | b"distinct" | b"update" | b"delete" | b"findAndModify" | b"explain" | b"mapReduce") {
+        return None;
+    }
+    let roles = expr::roles();
+    (roles.t == ARRAY && !is_empty(&roles.b)).then(|| {
+        doc(|o| {
+            iter(body).for_each(|e| o.el(&e));
+            o.raw(ARRAY, b"_roles", &roles.b);
+        })
+    })
 }
 
 /// The members of a set, as one of them names them.

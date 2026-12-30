@@ -34,6 +34,7 @@ fn cannot<T>(code: i32, msg: String) -> R<T> {
 /// Adds a value as an element. `was`: what the field held before the script ran.
 pub fn write(js: &mut Js, name: &[u8], v: Val, was: Option<&El>, depth: usize, o: &mut Vec<u8>) -> R<()> {
     js.work(1)?;
+    js.deeper()?;
     work::room(o.len())?;
     let Obj(id) = v else { return simple(js, name, v, was, depth, o) };
     if depth + 1 >= DEEPEST {

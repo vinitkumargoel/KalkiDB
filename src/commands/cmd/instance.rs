@@ -274,9 +274,10 @@ impl Clients {
     fn new(most: i64) -> Clients {
         Clients { now: AtomicI64::new(0), came: AtomicI64::new(0), refused: AtomicI64::new(0), most, open: Mutex::default(), abouts: Mutex::default() }
     }
-    /// Counts one that comes in. False: there are as many as may be, and it has to be refused.
-    pub fn arrives(&self) -> bool {
-        self.now.fetch_add(1, Relaxed) < self.most
+    /// Counts one that comes in. False: there are as many as may be, and it has to be refused, unless another goes for it. The last few
+    /// places are for `local` ones, so that whoever runs the server can still see to it.
+    pub fn arrives(&self, local: bool) -> bool {
+        self.now.fetch_add(1, Relaxed) < self.most - if local { 0 } else { (self.most / 10).min(5) }
     }
     /// Turns away one that has arrived.
     pub fn refuse(&self) {

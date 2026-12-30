@@ -1112,6 +1112,13 @@ pub fn end_now() -> ! {
     std::process::abort()
 }
 
+/// Where the stack of this thread ends, and its size.
+pub fn stack() -> (usize, usize) {
+    let (mut low, mut high) = (0, 0);
+    // SAFETY: asks about the thread that runs this.
+    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+    (low, high - low)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

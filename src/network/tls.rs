@@ -8,7 +8,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{Acceptor, WebPkiClientVerifier};
-use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, DistinguishedName, Error, NamedGroup, ProtocolVersion, RootCertStore, ServerConfig, ServerConnection, SignatureScheme, StreamOwned, SupportedProtocolVersion};
+use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, DistinguishedName, Error, HandshakeKind, NamedGroup, ProtocolVersion, RootCertStore, ServerConfig, ServerConnection, SignatureScheme, StreamOwned, SupportedProtocolVersion};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*};
@@ -179,6 +179,15 @@ pub fn dial(host: &str, sock: TcpStream) -> Result<Result<Line, TcpStream>, Stri
     let Some(c) = OUT.read().unwrap().clone().filter(|_| ENCRYPTS.load(Relaxed)) else { return Ok(Err(sock)) };
     let name = ServerName::try_from(host.to_string()).map_err(|e| format!("{host}: {e}"))?;
     Ok(Ok(StreamOwned::new(ClientConnection::new(c, name).map_err(|e| e.to_string())?, sock)))
+}
+/// What only the two ends of one encrypted connection know (RFC 9266), by which a sign-in is tied to it.
+const BOUND: &[u8] = b"EXPORTER-Channel-Binding";
+/// That of a connection to another member. It finishes the handshake for this.
+pub fn bound_out(l: &mut Line) -> io::Result<[u8; 32]> {
+    while l.conn.is_handshaking() {
+        l.conn.complete_io(&mut l.sock)?;
+    }
+    l.conn.export_keying_material([0; 32], BOUND, None).map_err(io::Error::other)
 }
 /// What a program that connects to a server asks for.
 #[derive(Default, Clone, Debug)]
@@ -435,6 +444,11 @@ impl Tls {
     }
 }
 
+/// What the handshake has told of a client.
+pub struct Met {
+    pub cert: Option<Box<Cert>>,
+    pub bound: Option<[u8; 32]>,
+}
 /// The encrypted side of one connection.
 pub struct Secure {
     conn: ServerConnection,
@@ -460,9 +474,9 @@ impl Secure {
         conn.set_buffer_limit(Some(CHUNK));
         Ok(Secure { conn, check: n.check, ready: false })
     }
-    /// Takes in what came from the socket and adds what it says to `out`. Gives the client's name once, when its
-    /// certificate has been checked.
-    pub fn take(&mut self, sock: &TcpStream, mut p: &[u8], t: &Tls, out: &mut Vec<u8>) -> io::Result<Option<Box<Cert>>> {
+    /// Takes in what came from the socket and adds what it says to `out`. Says once, when the
+    /// handshake is over, who the client is.
+    pub fn take(&mut self, sock: &TcpStream, mut p: &[u8], t: &Tls, out: &mut Vec<u8>) -> io::Result<Option<Met>> {
         while !p.is_empty() {
             if self.conn.read_tls(&mut p)? == 0 {
                 // the client has said that nothing more comes, but went on
@@ -494,10 +508,16 @@ impl Secure {
             let from = sock.peer_addr().map_or("a client that has left".into(), |a| a.to_string());
             crate::base::report::say('I', "NETWORK", &format!("connection from {from} uses {}", VERSIONS[v + 2]));
         }
-        let Some([me, rest @ ..]) = self.conn.peer_certificates() else { return Ok(None) };
-        // one that was let in without holding is no proof of anything
-        let holds = !t.opts.invalid || self.check.verify_client_cert(me, rest, UnixTime::now()).is_ok();
-        Ok(describe(me).filter(|_| holds).map(Box::new))
+        let bound = self.conn.export_keying_material([0; 32], BOUND, None).ok();
+        let Some([me, rest @ ..]) = self.conn.peer_certificates() else { return Ok(Some(Met { cert: None, bound })) };
+        // One that was let in without holding is no proof of anything. And who takes up an earlier session shows no certificate again: that
+        // one was checked then, and may have run out or been revoked since.
+        let again = self.conn.handshake_kind() == Some(HandshakeKind::Resumed);
+        let holds = !(t.opts.invalid || again) || self.check.verify_client_cert(me, rest, UnixTime::now()).is_ok();
+        if !holds && !t.opts.invalid {
+            return Err(io::Error::other("the client's certificate does not hold any more"));
+        }
+        Ok(Some(Met { cert: describe(me).filter(|_| holds).map(Box::new), bound }))
     }
     /// Sends what is encrypted already.
     fn push(&mut self, mut sock: &TcpStream) -> io::Result<()> {

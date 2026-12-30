@@ -8,13 +8,13 @@ use crate::commands::{failpoint, status};
 use crate::commands::cmd::context::{Cx, shown};
 use crate::commands::cmd::dispatch::BUDGET;
 use crate::commands::cmd::wire::LONG;
-use crate::commands::rights::On;
+use crate::commands::rights::{self, On};
 use crate::engine::exec::{self, Cursor};
 use crate::language::{expr, meta};
 use crate::language::project::Proj;
 use crate::language::query::M;
 use crate::network::news::{self, Place};
-use crate::pipeline::{agg::Agg, feed::Feed, stage};
+use crate::pipeline::{agg::Agg, feed::Feed};
 use crate::storage::txn;
 use crate::storage::mvcc::View;
 use crate::types::bson::*;
@@ -37,8 +37,10 @@ pub struct Cur {
     pub ns: String,
     pub(super) db: String,
     pub owner: Vec<(String, String)>,
-    /// The collections it reads and the right that takes, which every further batch needs again.
-    pub(super) needs: Vec<stage::Need>,
+    /// Those users themselves: one who was made again under the same name is somebody else.
+    pub(super) ids: Vec<[u8; 16]>,
+    /// The rights it took to open it, which every further batch needs again.
+    pub(super) needs: Vec<(rights::Place, rights::Acts)>,
     /// The id of the session it was opened in.
     pub session: Option<Vec<u8>>,
     pub used: Instant,
@@ -77,6 +79,12 @@ pub struct Cur {
     /// A document that didn't fit into the last batch.
     pub(super) held: Vec<u8>,
 }
+impl Cur {
+    /// Does it belong to one of these users?
+    pub fn is_of(&self, which: impl Fn(&[u8; 16]) -> bool) -> bool {
+        self.ids.iter().any(which)
+    }
+}
 /// Writes the first batch and keeps the cursor when there may be more.
 pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bool, light: bool, o: &mut Vec<u8>) -> Res<()> {
     let keep = opt_bool(cx.body, "noCursorTimeout", false);
@@ -91,6 +99,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         ns,
         db: cx.db.into(),
         owner: cx.sess.users.clone(),
+        ids: cx.sess.ids.clone(),
         needs: vec![],
         session: get(opt_doc(cx.body, "lsid"), b"id").map(|i| i.v.to_vec()),
         used: Instant::now(),
@@ -135,7 +144,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
     if more && !single {
         id = (chance::random_u64() >> 1) as i64;
         if cx.srv.auth {
-            cur.needs = if cx.name == "find" { vec![(cx.db.into(), cx.arg.as_str().unwrap_or("").into(), "find")] } else { std::mem::take(&mut cx.needs) };
+            cur.needs = if cx.name == "find" { vec![(rights::Place::Ns(cx.db.into(), cx.arg.as_str().unwrap_or("").into()), rights::action("find").unwrap_or_default())] } else { std::mem::take(&mut cx.needs) };
         }
         cur.plan = cx.run.planned.summary.clone();
         // the profiler may be turned on while the cursor is open
@@ -459,13 +468,13 @@ fn take(cx: &mut Cx, id: i64, batch: usize) -> Res<Box<Cur>> {
 }
 /// Does this getMore come from the user, session, transaction and collection that the cursor belongs to?
 fn is_for(cx: &Cx, id: i64, c: &Cur) -> Res<()> {
-    if cx.srv.auth && c.owner != cx.sess.users {
+    if cx.srv.auth && (c.owner != cx.sess.users || c.ids != cx.sess.ids) {
         return err(UNAUTHORIZED, format!("cursor id {id} was not created by the authenticated user"));
     }
     if c.ns != format!("{}.{}", cx.db, opt_str(cx.body, "collection").unwrap_or("")) {
         return err(UNAUTHORIZED, format!("Requested getMore on namespace '{}.{}', but cursor belongs to a different namespace {}", cx.db, opt_str(cx.body, "collection").unwrap_or(""), c.ns));
     }
-    if cx.srv.auth && !c.needs.iter().all(|(db, n, act)| cx.may(&On::Ns(db, n), act)) {
+    if cx.srv.auth && !cx.still(&c.needs) {
         return err(UNAUTHORIZED, format!("not authorized for getMore with cursor id {id}"));
     }
     let mine = get(opt_doc(cx.body, "lsid"), b"id").map(|i| i.v);

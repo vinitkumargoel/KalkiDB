@@ -58,6 +58,11 @@ impl Drop for Held {
         s.kind = std::mem::take(&mut self.kind);
         s.used = Instant::now();
         s.busy = false;
+        let ended = std::mem::take(&mut s.ended);
+        drop(s);
+        if ended {
+            self.db.sessions.forget_held(self.part.first_chunk().unwrap(), 1);
+        }
         self.db.one_ended();
     }
 }
