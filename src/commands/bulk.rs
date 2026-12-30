@@ -16,13 +16,13 @@ use std::time::Instant;
 const AT: Names = Names { name: "bulkWrite.ops", q: b"filter", u: b"updateMods", c: b"constants" };
 
 #[derive(Clone, Copy, PartialEq)]
-enum Does {
+pub enum Does {
     Insert,
     Update,
     Delete,
 }
 /// One operation: what it does, to which of the collections, and its document.
-struct Op<'a>(Does, usize, &'a [u8]);
+pub struct Op<'a>(Does, usize, &'a [u8]);
 
 /// The number of the collection an operation names. Its first field says what it does as well.
 fn read(s: &[u8]) -> Res<Op<'_>> {
@@ -140,7 +140,8 @@ impl Results {
     }
 }
 
-pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+/// Reads the whole command, and refuses it if any part of it is not as it has to be or not allowed.
+pub fn read_all<'a>(cx: &mut Cx<'a>) -> Res<(Vec<Op<'a>>, Vec<&'a str>)> {
     let (docs, many) = cx.docs("ops")?;
     work::listed(many, cmd::LIST, cmd::LONG_LIST)?;
     let mut ops = Vec::with_capacity(many);
@@ -158,6 +159,11 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     cx.check_stmts(many)?;
     rights(cx, &ops, &names)?;
+    Ok((ops, names))
+}
+pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let (ops, names) = read_all(cx)?;
+    let many = ops.len();
     // after the first change a command has to stay on its thread
     let quick = |x: &Op| x.0 == Does::Insert || !opt_bool(x.2, "multi", false) && cmd::by_id(opt_doc(x.2, "filter"));
     if many > 1 && !ops.iter().all(quick) {
@@ -257,6 +263,7 @@ fn route(cx: &mut Cx, ns: &str, ops: &[Op], from: usize, all: &mut Results) -> R
         r => r?,
     };
     all.concern = all.concern.take().or(r.concern);
+    cx.write.retried.extend(r.retried);
     if each || r.made.is_empty() && r.errors.is_empty() {
         all.add(does, from, r.n - r.made.len() as i64, r.modified, None, Ok(()))?;
     }
@@ -292,6 +299,7 @@ fn spread(cx: &mut Cx, ns: &str, from: usize, ops: &[Op], ordered: bool, all: &m
     let docs: Vec<&[u8]> = ops.iter().map(|x| x.2).collect();
     let r = router::write(cx, ns, router::Act::Insert, &docs, from, false)?;
     all.concern = all.concern.take().or(r.concern);
+    cx.write.retried.extend(r.retried);
     let mut errors = r.errors.into_iter().peekable();
     for i in from..from + ops.len() {
         let e = errors.next_if(|e| e.0 == i);
@@ -341,6 +349,16 @@ fn insert(cx: &mut Cx, ns: &str, from: usize, ops: &[Op], ordered: bool, all: &m
     let mut docs = ops.iter().enumerate().map(|(i, x)| (from + i, x.2)).peekable();
     while docs.peek().is_some() {
         let r = match cx.run.free(ns) {
+            // those that an earlier copy of the command has stored are told first, but the answer has them in their places
+            Ok(()) if cx.held.is_some() => {
+                let mut told: Vec<(usize, Res<()>)> = vec![];
+                let r = cmd::insert_all(cx, ns, &mut docs, ordered, &mut |i, r| if r.as_ref().is_err_and(ends_all) { r } else { Ok(told.push((i, r))) });
+                told.sort_by_key(|x| x.0);
+                for (i, r) in told {
+                    all.add(Does::Insert, i, r.is_ok() as i64, 0, None, r)?;
+                }
+                r
+            }
             Ok(()) => cmd::insert_all(cx, ns, &mut docs, ordered, &mut |i, r| all.add(Does::Insert, i, r.is_ok() as i64, 0, None, r)),
             e => e,
         };

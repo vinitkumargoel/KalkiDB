@@ -3,7 +3,7 @@ use crate::commands::transactions;
 use crate::base::work;
 use crate::base::cluster_part::Part;
 use crate::base::err::*;
-use crate::commands::{check, params};
+use crate::commands::{check, params, proof};
 use crate::commands::cmd::context::Cx;
 use crate::commands::cmd::dispatch::{End, Numbered, Ran, Turn};
 use crate::commands::cmd::instance::Server;
@@ -214,13 +214,7 @@ fn put_times(srv: &Server, o: &mut Vec<u8>) {
     if ts == 0 {
         return;
     }
-    let d = o.begin_el(DOC, b"$clusterTime");
-    o.raw(TS, b"clusterTime", &ts.max(srv.db.log.clock()).to_le_bytes());
-    let g = o.begin_el(DOC, b"signature");
-    o.raw(BIN, b"hash", &[&[20, 0, 0, 0, 0][..], &[0; 20]].concat());
-    o.i64("keyId", 0);
-    o.end(g);
-    o.end(d);
+    proof::put(o, ts.max(srv.db.log.clock()));
     o.raw(TS, b"operationTime", &ts.to_le_bytes());
 }
 pub fn write_error(e: &Err, o: &mut Vec<u8>) {

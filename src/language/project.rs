@@ -6,7 +6,7 @@ use crate::language::expr::{self, Ctx, Ex};
 use crate::language::query::meet;
 use crate::language::query::{self, M};
 use crate::base::work;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
 enum Child {
@@ -41,6 +41,45 @@ pub struct Proj {
     pub first: bool,
     /// Computed fields that come last even if the document has them, see move_last.
     last: Vec<Box<[u8]>>,
+    places: Places,
+    /// See keep_places.
+    leaves: bool,
+    /// The filters behind it of which a part stands in front of it already.
+    pub led: Vec<String>,
+}
+/// What becomes of the places of fields without a value, see `holes`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Places {
+    /// Nothing before it has kept one, and nothing after it could use one.
+    None,
+    Keep,
+    /// It takes them all out, for it is the last that sets a field which an earlier one may have taken away.
+    Fill,
+}
+/// Has projections that follow each other, with nothing between them that makes other documents, keep the places of fields that a
+/// later one sets again. Each comes with whether the documents are changed by something else before it: a field that is only left out
+/// loses its place in documents that are as they were stored, and keeps it in others.
+pub fn keep_places(all: &mut [(bool, &mut Proj)]) {
+    let (mut last, mut gone, mut changed) = (0, HashSet::new(), false);
+    for (i, (other, p)) in all.iter_mut().enumerate() {
+        changed |= *other;
+        p.leaves = changed;
+        let mut paths = vec![];
+        p.computed(&mut paths);
+        let mut tops: HashSet<Box<[u8]>> = paths.iter().map(|p| p.split('.').next().unwrap_or_default().as_bytes().into()).collect();
+        if tops.iter().any(|t| gone.contains(t)) {
+            last = i;
+        }
+        if changed && p.mode == Mode::Exclude {
+            tops.extend(p.n.iter().map(|x| x.0.clone()));
+        }
+        changed |= !paths.is_empty();
+        gone.extend(tops);
+    }
+    if last > 0 {
+        all[..last].iter_mut().for_each(|p| p.1.places = Places::Keep);
+        all[last].1.places = Places::Fill;
+    }
 }
 
 fn put(n: &mut Node, path: &str, c: Child) -> Res<()> {
@@ -358,7 +397,7 @@ impl Proj {
         let mut all = vec![];
         let mut n = vec![];
         added(d.v, "", d, &mut all).and_then(|_| all.iter().try_for_each(|(p, e)| put(&mut n, p, Child::Expr(expr::parse(e)?)))).map_err(|e| invalid(stage, e))?;
-        Ok(Proj { mode: Mode::Add, n, first: false, last: vec![] })
+        Ok(Proj { mode: Mode::Add, n, first: false, last: vec![], places: Places::None, leaves: false, led: vec![] })
     }
     pub fn unset(e: &El) -> Res<Proj> {
         const WANT: &str = "$unset specification must be a string or an array";
@@ -377,7 +416,7 @@ impl Proj {
         let mut n = vec![];
         let mut drop = |k: &str| positional(k).and_then(|_| put(&mut n, k, Child::Drop));
         v.iter().try_for_each(|x| drop(key_str(x.str_bytes())?)).map_err(|e| invalid("$unset", e))?;
-        Ok(Proj { mode: Mode::Exclude, n, first: false, last: vec![] })
+        Ok(Proj { mode: Mode::Exclude, n, first: false, last: vec![], places: Places::None, leaves: false, led: vec![] })
     }
     /// `find` allows $slice, $elemMatch and positional projections.
     pub fn parse(d: &[u8], find: bool) -> Res<Proj> {
@@ -396,7 +435,7 @@ impl Proj {
         if include && c.id.is_none() && !n.iter().any(|x| &*x.0 == b"_id") {
             n.insert(0, (b"_id"[..].into(), Child::Keep));
         }
-        Ok(Proj { mode: if include { Mode::Include } else { Mode::Exclude }, n, first: c.first, last: vec![] })
+        Ok(Proj { mode: if include { Mode::Include } else { Mode::Exclude }, n, first: c.first, last: vec![], places: Places::None, leaves: false, led: vec![] })
     }
     pub fn positional(&self) -> bool {
         self.first
@@ -410,13 +449,16 @@ impl Proj {
     }
     /// The same, but false, and nothing in o, for a document that stays as it is, where that is found on the way.
     pub fn changes(&self, doc: &[u8], m: &M, o: &mut Vec<u8>) -> Res<bool> {
-        if self.mode == Mode::Include && self.n.len() <= 16 && self.n.iter().all(|x| matches!(x.1, Child::Keep)) {
+        if self.places == Places::None && self.mode == Mode::Include && self.n.len() <= 16 && self.n.iter().all(|x| matches!(x.1, Child::Keep)) {
             work::check()?;
             return Ok(self.keep(doc, o));
         }
         let at = self.first.then(|| m.position(doc));
         let from = o.len();
         self.node(&self.n, doc, &Ctx::new(doc), at, o)?;
+        if self.places == Places::Fill {
+            holes::fill(o, from);
+        }
         if runs_deep(&o[from..]) {
             return err(OVERFLOW, "cannot convert document to BSON because it exceeds the limit of 200 levels of nesting");
         }
@@ -459,7 +501,7 @@ impl Proj {
         // with many of them a search through the list for each field of the document would take long
         let table: Option<HashMap<&[u8], (usize, &Child)>> = (n.len() > 32).then(|| n.iter().enumerate().rev().filter(|(_, x)| !computed(x)).map(|(i, x)| (&*x.0, (i, &x.1))).collect());
         while (left > 0 || self.mode != Mode::Include)
-            && let Some(e) = fields.next()
+            && let Some(e) = if self.places == Places::None { fields.next() } else { fields.next_or_hole() }
         {
             seen += 1;
             let found = match &table {
@@ -479,12 +521,26 @@ impl Proj {
             let bit = 1u64.checked_shl(i as u32).unwrap_or(0);
             left -= usize::from(met & bit < bit);
             met |= bit;
+            if e.t == HOLE {
+                match ch {
+                    _ if self.mode == Mode::Include => continue,
+                    Child::Sub(s) if !computes(s) => {
+                        o.el(&e);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             match ch {
                 Child::Keep => o.el(&e),
-                Child::Drop => {}
+                Child::Drop => {
+                    if self.leaves && self.places == Places::Keep {
+                        holes::keep(o, e.key);
+                    }
+                }
                 Child::Expr(x) => {
                     if self.mode != Mode::Include && !last(e.key) {
-                        x.put(c, e.key, o)?;
+                        self.set(x, c, e.key, o)?;
                     }
                 }
                 Child::Sub(s) => {
@@ -513,6 +569,7 @@ impl Proj {
             work::spend(own)?;
         }
         // computed fields that were not already there
+        let there = |k: &[u8]| if self.places == Places::None || self.mode == Mode::Include { get(doc, k).is_some() } else { holes::placed(doc, k) };
         for (k, ch) in n {
             match ch {
                 Child::Keep | Child::Drop => {}
@@ -520,15 +577,13 @@ impl Proj {
                 _ => work::spend(4 + doc.len() / 256)?,
             }
             match ch {
-                Child::Expr(x) if self.mode == Mode::Include || get(doc, k).is_none() || last(k) => {
-                    x.put(c, k, o)?;
-                }
+                Child::Expr(x) if self.mode == Mode::Include || !there(k) || last(k) => self.set(x, c, k, o)?,
                 Child::Elem(m) if self.mode == Mode::Include => {
                     if let Some(e) = get(doc, k) {
                         matching(&e, m, o);
                     }
                 }
-                Child::Sub(s) if computes(s) && get(doc, k).is_none() => {
+                Child::Sub(s) if computes(s) && !there(k) => {
                     o.raw(DOC, k, &[]);
                     self.node(s, EMPTY, c, at, o)?;
                 }
@@ -537,6 +592,10 @@ impl Proj {
         }
         o.end(start);
         Ok(())
+    }
+    /// Writes a computed field.
+    fn set<'a>(&'a self, x: &'a Ex, c: &Ctx<'a>, k: &[u8], o: &mut Vec<u8>) -> Res<()> {
+        if self.places == Places::Keep { x.place(c, k, o) } else { x.put(c, k, o) }
     }
     /// Writes the value of a field that has rules below it. False when nothing is left of it.
     fn sub(&self, s: &Node, e: &El, c: &Ctx, at: At, tag: usize, o: &mut Vec<u8>) -> Res<bool> {
@@ -616,6 +675,12 @@ impl Proj {
                         true
                     }
                     Child::Expr(x) => x.deps(out),
+                    // what it computes inside of a field depends on whether an array is there
+                    Child::Sub(s) if computes(s) => {
+                        let ok = go(s, &format!("{p}."), out);
+                        out.push(p);
+                        ok
+                    }
                     Child::Sub(s) => go(s, &format!("{p}."), out),
                     _ => false,
                 }
@@ -631,7 +696,7 @@ impl Proj {
             v
         })
     }
-    /// Its rules, if none is about what is inside a field.
+    /// Its rules, if none is about what is inside a field. Where the fields then stand it doesn't tell.
     pub fn top(&self) -> Option<Vec<(&[u8], Top<'_>)>> {
         let rule = |c| match c {
             &Child::Keep => Some(Top::Keep),
@@ -645,11 +710,15 @@ impl Proj {
     pub fn includes(&self) -> bool {
         self.mode == Mode::Include
     }
+    /// What makes a document of nothing but these fields.
+    pub fn made_of(f: Vec<(Box<[u8]>, Ex)>) -> Proj {
+        Proj { mode: Mode::Include, n: f.into_iter().map(|(k, x)| (k, Child::Expr(x))).collect(), first: false, last: vec![], places: Places::None, leaves: false, led: vec![] }
+    }
     /// An inclusion of these fields and _id.
     pub fn only(names: &[String]) -> Proj {
         let id = Some("_id").filter(|i| !names.iter().any(|n| n == i));
         let n = id.into_iter().chain(names.iter().map(String::as_str)).map(|k| (k.as_bytes().into(), Child::Keep)).collect();
-        Proj { mode: Mode::Include, n, first: false, last: vec![] }
+        Proj { mode: Mode::Include, n, first: false, last: vec![], places: Places::None, leaves: false, led: vec![] }
     }
     /// Adds the paths it computes. False: it is a kind of projection that only a find has.
     pub fn computed(&self, out: &mut Vec<String>) -> bool {
@@ -704,6 +773,18 @@ impl Proj {
         match self.n.iter().find(|x| *x.0 == *top.as_bytes()) {
             Some((_, Child::Expr(Ex::Path(None, p)))) if p.len() == 1 => std::str::from_utf8(&p[0]).ok().map(|k| format!("{k}{rest}")),
             _ => self.keeps(path).then(|| path.to_string()),
+        }
+    }
+    /// The same for a path that an expression reads, or one of which a filter asks for a simple value. A copy of a field that is not at
+    /// the top has the values of all items of the arrays on the way as one array, which nothing but those can tell.
+    pub fn source(&self, path: &str) -> Option<String> {
+        let (top, rest) = path.split_at(path.find('.').unwrap_or(path.len()));
+        match self.n.iter().find(|x| *x.0 == *top.as_bytes()) {
+            Some((_, Child::Expr(Ex::Path(None, p)))) if p.len() > 1 => {
+                let p = p.iter().map(|k| std::str::from_utf8(k)).collect::<Result<Vec<_>, _>>().ok()?;
+                Some(format!("{}{rest}", p.join(".")))
+            }
+            _ => self.origin(path),
         }
     }
     /// Can it never fail, whatever is in a document? A field computed inside another may lie too deep.

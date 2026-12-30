@@ -124,7 +124,8 @@ impl std::ops::Deref for Idx {
 pub fn set_path(doc: &[u8], segs: &[Box<[u8]>], v: Option<&El>, o: &mut Vec<u8>) {
     let d = o.begin();
     let mut done = false;
-    for e in iter(doc) {
+    let mut fields = iter(doc);
+    while let Some(e) = fields.next_or_hole() {
         if *e.key != *segs[0] {
             o.el(&e);
             continue;

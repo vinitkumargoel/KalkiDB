@@ -4,11 +4,13 @@ use crate::commands::cmd::{Cx, Server};
 use crate::sharding::route::Key;
 use crate::sharding::shard::put_majority;
 use crate::sharding::{mesh, moving};
+pub use crate::storage::spec::serves;
 use crate::storage::store::internal_db;
 use crate::types::bson::*;
 use crate::types::show::json;
 use super::shards::have_db;
-use super::{Boss, Edit, Hold, LONG, SHORT, alter, now_ts, of_uuid, set, with_id};
+use super::{Boss, Edit, Hold, LONG, SHORT, alter, now_ts, of_uuid, set, unset, with_id};
+use std::collections::HashMap;
 
 // ---- collections ----
 
@@ -33,15 +35,6 @@ pub(super) fn indexes(boss: &Boss, at: &str, ns: &str) -> Res<Vec<Vec<u8>>> {
         SHORT,
     )?;
     Ok(mesh::batch(&d).map(<[u8]>::to_vec).collect())
-}
-/// Can this index find the documents of a range of the shard key?
-pub fn serves(ix: &[u8], key: &[u8]) -> bool {
-    let k = opt_doc(ix, "key");
-    iter(key).count() <= iter(k).count()
-        && iter(key).zip(iter(k)).all(|(a, b)| a.key == b.key && (a.t == STR && a.v == b.v || a.is_num() && b.is_num() && b.as_f64().abs() == 1.0))
-        && get(ix, b"partialFilterExpression").is_none()
-        && !opt_bool(ix, "sparse", false)
-        && get(ix, b"collation").is_none()
 }
 pub(super) fn check_ns(ns: &str) -> Res<()> {
     if ns.split_once('.').is_none_or(|(d, c)| d.is_empty() || c.is_empty()) { err(INVALID_NAMESPACE, format!("Invalid namespace specified '{ns}'")) } else { Ok(()) }
@@ -133,6 +126,44 @@ pub(super) fn hashed_parts(key: &Key, n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
     out.push((min, key.end(true)));
     out
 }
+/// Refuses a collation other than the simple one, by which shard keys are ordered.
+pub(super) fn check_collation(cx: &Cx) -> Res<()> {
+    match get(cx.body, b"collation") {
+        Some(c) if c.t == DOC && opt_str(c.v, "locale") != Some("simple") && !is_empty(c.v) => bad(format!("The collation for {} must be {{locale: 'simple'}}, but found: {}", cx.name, json(&c))),
+        _ => Ok(()),
+    }
+}
+/// A range of a zone, in full, with the name of the zone.
+pub(super) type Zone = (Vec<u8>, Vec<u8>, String);
+/// The ranges between and in the zones of a collection, each with the place of its zone in `zones`.
+pub(super) fn between(key: &Key, zones: &mut [Zone]) -> Vec<(Vec<u8>, Vec<u8>, Option<usize>)> {
+    zones.sort_by_key(|z| key.bound(&z.0));
+    let (mut at, end) = (key.end(false), key.end(true));
+    let mut out = vec![];
+    for (i, (min, max, _)) in zones.iter().enumerate() {
+        if key.bound(&at) < key.bound(min) {
+            out.push((std::mem::take(&mut at), min.clone(), None));
+        }
+        out.push((min.clone(), max.clone(), Some(i)));
+        at = max.clone();
+    }
+    if key.bound(&at) < key.bound(&end) {
+        out.push((at, end, None));
+    }
+    out
+}
+/// Gives each range a shard in turn: those of zones one that belongs to the zone, if there is any.
+pub(super) fn seated(parts: Vec<(Vec<u8>, Vec<u8>, Option<usize>)>, zones: &[Zone], shards: &[(String, Vec<String>)]) -> Vec<(Vec<u8>, Vec<u8>, String)> {
+    let mut turn: HashMap<Option<&str>, usize> = HashMap::new();
+    let mut next = |z: Option<usize>| {
+        let zone = z.map(|z| &zones[z].2[..]).filter(|z| shards.iter().any(|s| s.1.iter().any(|t| t == z)));
+        let all: Vec<&String> = shards.iter().filter(|s| zone.is_none_or(|z| s.1.iter().any(|t| t == z))).map(|s| &s.0).collect();
+        let n = turn.entry(zone).or_default();
+        *n += 1;
+        all[(*n - 1) % all.len()].clone()
+    };
+    parts.into_iter().map(|(a, b, z)| (a, b, next(z))).collect()
+}
 /// What a shardCollection asks for.
 struct Wish<'a> {
     ns: &'a str,
@@ -151,6 +182,7 @@ impl<'a> Wish<'a> {
         cx.fields(&[("key", "o!"), ("unique", "b"), ("numInitialChunks", "n"), ("collation", "o")])?;
         let k = opt_doc(b, "key");
         check_key(k)?;
+        check_collation(cx)?;
         let key = Key::parse(k);
         let unique = opt_bool(b, "unique", false);
         if key.hashed() && unique {
@@ -182,8 +214,8 @@ impl<'a> Wish<'a> {
         Ok(mesh::batch(&d).next().is_none())
     }
     /// Zones may have been given before there was a key: they have to go with it, and are written down in full.
-    fn zones(&self, boss: &Boss) -> Res<Vec<Edit>> {
-        let mut zones = vec![];
+    fn zones(&self, boss: &Boss) -> Res<(Vec<Edit>, Vec<Zone>)> {
+        let (mut zones, mut all) = (vec![], vec![]);
         for d in boss.rows("tags", &doc(|o| o.str("ns", self.ns)))? {
             let (min, max) = (opt_doc(&d, "min"), opt_doc(&d, "max"));
             let full = (filled(&self.key, min), filled(&self.key, max));
@@ -203,8 +235,9 @@ impl<'a> Wish<'a> {
                 });
                 zones.push(alter("tags", &doc(|o| o.raw(id.t, b"_id", id.v)), &u));
             }
+            all.push((full.0, full.1, opt_str(&d, "tag").unwrap_or("").to_string()));
         }
-        Ok(zones)
+        Ok((zones, all))
     }
     /// Can what is there, as listCollections tells of it, have a shard key?
     fn check_kind(&self, there: &[u8], collation: &[u8]) -> Res<()> {
@@ -292,39 +325,50 @@ pub(super) fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         return err(ALREADY_INITIALIZED, format!("sharding already enabled for collection {ns} with options {}", shown(&t.doc)));
     }
-    if route.table.is_some() {
-        return err(ILLEGAL_OPERATION, format!("{ns} was moved away from its database's primary shard: use reshardCollection"));
-    }
-    let zones = wish.zones(&boss)?;
-    let home = opt_str(&db, "primary").unwrap_or("").to_string();
+    let (zones, mut ranges) = wish.zones(&boss)?;
+    // one that was moved away from the database's primary shard is sharded where it is
+    let home = if route.table.is_some() { route.seat().to_string() } else { opt_str(&db, "primary").unwrap_or("").to_string() };
     let have = listed(&boss, &home, ns)?;
     if let Some(h) = &have {
         wish.check_kind(h, opt_doc(cx.body, "collation"))?;
     }
     let empty = have.is_none() || wish.is_empty(&boss, &home)?;
-    if count > 0 && !(key.hashed() && empty) {
-        return err(INVALID_OPTIONS, if key.hashed() { "numInitialChunks is not supported when the collection is not empty." } else { "numInitialChunks is only supported when the shard key is hashed." });
+    if opt_bool(cx.body, "presplitHashedZones", false) && !(empty && key.hashed() && !ranges.is_empty()) {
+        return err(31387, "'presplitHashedZones' is only supported when the collection is empty, zones are set up and shard key pattern has a hashed field");
+    }
+    if count > 0 && key.hashed() && !empty {
+        return err(INVALID_OPTIONS, "numInitialChunks is not supported when the collection is not empty.");
+    }
+    if !opt_bool(cx.body, "implicitlyCreateIndex", true) && !wish.by_id() && !(have.is_some() && indexes(&boss, &home, ns)?.iter().any(|i| serves(i, wish.k))) {
+        return err(6373200, "Must have an index compatible with the proposed shard key");
     }
     wish.prepare(&boss, &home, have.as_deref(), empty)?;
     let Some(now) = listed(&boss, &home, ns)? else { return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("{ns} was dropped meanwhile")) };
     let uuid = listed_uuid(&now);
-    let shards: Vec<String> = usable(&boss)?;
+    let shards = usable(&boss)?;
     let op = boss.begin(ns, vec![home.clone()])?;
-    let parts = if key.hashed() && empty && key.fields[0].1 { hashed_parts(key, shards.len().clamp(1, 8192)) } else { vec![(key.end(false), key.end(true))] };
-    let n = parts.len();
-    let at = |i: usize| if n == 1 { home.clone() } else { shards[i * shards.len() / n].clone() };
-    if n > 1 {
+    let parts = if empty && !ranges.is_empty() && !shards.is_empty() {
+        // each zone has its own from the start
+        let parts = between(key, &mut ranges);
+        seated(parts, &ranges, &shards)
+    } else if key.hashed() && empty && key.fields[0].1 && shards.len() > 1 {
+        hashed_parts(key, shards.len().min(8192)).into_iter().zip(&shards).map(|((a, b), s)| (a, b, s.0.clone())).collect()
+    } else {
+        vec![(key.end(false), key.end(true), home.clone())]
+    };
+    if parts.iter().any(|p| p.2 != home) {
         op.stop_writes()?;
         // it was empty a moment ago
         if !wish.is_empty(&boss, &home)? {
             return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("{ns} is no longer empty"));
         }
-        for s in shards.iter().filter(|s| **s != home) {
-            moving::make(&boss.m.set(&home)?, &boss.m.set(s)?, ns, ns, &uuid)?;
+        for s in shards.iter().filter(|s| s.0 != home && parts.iter().any(|p| p.2 == s.0)) {
+            moving::make(&boss.m.set(&home)?, &boss.m.set(&s.0)?, ns, ns, &uuid)?;
         }
     }
-    let mut w = vec![set("collections", &with_id(ns), &collection(cx.srv, ns, &uuid, wish.k, wish.unique, false, opt_doc(opt_doc(&now, "options"), "collation")))];
-    w.extend(parts.iter().enumerate().map(|(i, (min, max))| put_chunk(&chunk(cx.srv, &uuid, min, max, &at(i), (1, i as u64)))));
+    let mut w = route.table.as_ref().map_or(vec![], |t| vec![unset("chunks", &of_uuid(&t.uuid))]);
+    w.push(set("collections", &with_id(ns), &collection(cx.srv, ns, &uuid, wish.k, wish.unique, false, opt_doc(opt_doc(&now, "options"), "collation"))));
+    w.extend(parts.iter().enumerate().map(|(i, (min, max, at))| put_chunk(&chunk(cx.srv, &uuid, min, max, at, (1, i as u64)))));
     w.extend(zones);
     op.commit(&w, None)?;
     o.str("collectionsharded", ns);
@@ -361,8 +405,10 @@ pub(super) fn check_unique(ns: &str, ix: &[Vec<u8>], k: &[u8]) -> Res<()> {
     }
     Ok(())
 }
-pub(super) fn usable(boss: &Boss) -> Res<Vec<String>> {
-    Ok(boss.rows("shards", EMPTY)?.iter().filter(|d| !opt_bool(d, "draining", false)).filter_map(|d| opt_str(d, "_id").map(str::to_string)).collect())
+/// The shards that something can be put on, with the zones that each is part of.
+pub(super) fn usable(boss: &Boss) -> Res<Vec<(String, Vec<String>)>> {
+    let zones = |d: &[u8]| get(d, b"tags").iter().flat_map(|a| a.items()).filter_map(|t| t.as_str().map(str::to_string)).collect();
+    Ok(boss.rows("shards", EMPTY)?.iter().filter(|d| !opt_bool(d, "draining", false)).filter_map(|d| Some((opt_str(d, "_id")?.to_string(), zones(d)))).collect())
 }
 pub(super) fn refine(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let ns = cx.arg.as_str().unwrap_or("");

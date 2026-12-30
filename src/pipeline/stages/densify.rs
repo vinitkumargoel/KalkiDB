@@ -155,7 +155,14 @@ impl Densify {
                 return Ok(true);
             }
             o.clear();
-            set_path(&self.parts[i].id, &self.field.segs, Some(&next.el()), &mut o);
+            match &self.field.segs[..] {
+                [name] if is_empty(&self.parts[i].id) => {
+                    let d = o.begin();
+                    o.raw(next.t, name, &next.b);
+                    o.end(d);
+                }
+                segs => set_path(&self.parts[i].id, segs, Some(&next.el()), &mut o),
+            }
             self.parts[i].next = self.after(next)?;
             self.added += 1;
             if self.added > MOST {

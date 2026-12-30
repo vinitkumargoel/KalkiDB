@@ -215,7 +215,8 @@ def lookups_that_ask_the_same_again(cx):
     ask("no more wanted after the first", look(pipeline=[first]), unwind, {"$limit": 1}, least=1, most=1, same=False)
     ask("kinds of keys", look(field="any", pipeline=[first]), least=15, most=30)  # 1 and [1] ask for the same, and so do null, [] and nothing
     ask("kinds of variables", {"$lookup": {"from": "o", "as": "j", **typed}}, least=17, most=34)
-    ask("two variables", look(let={"a": "$two", "b": "$_id"}, pipeline=[first, {"$project": {"s": {"$add": ["$n", "$$a"]}}}]), least=68, most=68)
+    ask("two variables", look(let={"a": "$two", "b": "$_id"}, pipeline=[first, {"$project": {"s": {"$add": ["$n", "$$a", "$$b"]}}}]), least=68, most=68)
+    ask("a variable that nobody reads", look(let={"a": "$two", "b": "$_id"}, pipeline=[first, {"$project": {"s": {"$add": ["$n", "$$a"]}}}]), least=10, most=10)
     ask("a variable and a key", look(let={"a": "$two"}, pipeline=[first, {"$project": {"s": {"$add": ["$n", "$$a"]}}}]), least=10, most=10)
     ask("a pipeline inside", look(let={"a": "$two"}, pipeline=[first, look("u", let={"b": "$n"}, pipeline=[{"$set": {"s": ["$$a", "$$b"]}}])]), least=20, most=60)
     ask("more than 1 MB", look("big", pipeline=[first]), least=6, most=68)

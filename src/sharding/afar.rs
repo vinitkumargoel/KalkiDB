@@ -3,10 +3,12 @@
 use crate::pipeline::{agg::Agg, elsewhere::Elsewhere, env::Env};
 use crate::types::collation;
 use crate::types::bson::*;
+use crate::commands::cluster::{self, Cluster};
 use crate::commands::cmd::{Cx, Server, Session};
 use crate::base::err::*;
 use crate::network::peer::Peer;
-use crate::sharding::{router, shard};
+use crate::sharding::{across, router, shard};
+use crate::storage::txn::Key;
 use std::cell::RefCell;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -65,8 +67,27 @@ struct Others {
 /// Has the pipelines of a server ask here about collections that it may not have: one of a cluster, or a member that may have to
 /// leave writing to its primary.
 pub fn meet(srv: &Arc<Server>) {
+    if srv.mesh.is_some() {
+        cluster::set(&Whole);
+    }
     if srv.mesh.is_some() || srv.repl.is_some() {
         let _ = srv.elsewhere.set(Arc::new(Others { srv: Arc::downgrade(srv) }));
+    }
+}
+/// What commands ask of the cluster.
+struct Whole;
+impl Cluster for Whole {
+    fn orphans(&self, srv: &Server, ns: &str) -> Res<i64> {
+        shard::orphans(srv, ns)
+    }
+    fn spread(&self, cx: &mut Cx) -> Res<Vec<u8>> {
+        router::spread(cx)
+    }
+    fn catalog(&self, cx: &mut Cx, want: &[u8]) -> Res<Vec<u8>> {
+        router::everywhere(cx, want)
+    }
+    fn end(&self, cx: &mut Cx, which: &dyn Fn(&Key) -> bool, pattern: &[u8]) -> Res<()> {
+        across::kill(cx, which, pattern)
     }
 }
 impl Others {

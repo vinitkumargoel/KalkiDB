@@ -5,7 +5,7 @@ use crate::base::err::*;
 use crate::commands::cmd::Cx;
 use crate::commands::table::{AtRouter, Command, Handler, Need, ROUTER, row};
 use crate::sharding::permit;
-use crate::sharding::across;
+use crate::sharding::{across, mesh};
 use crate::types::bson::*;
 use std::time::Duration;
 
@@ -24,6 +24,7 @@ pub use merge::Merge;
 pub use merge::chores;
 pub use send::{again, at_first, command, know_shards, pass_on, send_all, sharded};
 pub use session::{moment, options, options_of, resume};
+pub use catalog::{everywhere, spread};
 pub use pipeline::other;
 pub use write::{Act, write};
 use send::R;
@@ -34,6 +35,50 @@ const LONG: Duration = Duration::from_secs(24 * 3600);
 pub fn on() -> bool {
     cluster_part::part() == Part::Router
 }
+/// Answers a client's command. A shard whose primary has changed, or that ends, says so with codes that drivers would take for the
+/// router's own: they would drop all connections to it. So the router says that it can't reach the shard.
+pub fn answer(cx: &mut Cx, local: Handler, o: &mut Vec<u8>, from: usize) -> Res<()> {
+    let r = run(cx, local, o);
+    if crate::base::stop::stopped() {
+        return r; // that is the router itself
+    }
+    let text = |m: &str| m.replace("not primary", "(NOT_PRIMARY)").replace("not master", "(NOT_PRIMARY)").replace("node is recovering", "(NODE_IS_RECOVERING)");
+    match r {
+        Err(e) if mesh::deposed(e.code) => Err(Err { code: HOST_UNREACHABLE, msg: text(&e.msg), extra: e.extra }),
+        Ok(()) => {
+            let known = |k: &[u8]| matches!(k, b"writeErrors" | b"writeConcernError");
+            let away = |d: &[u8]| mesh::deposed(opt_int(d, "code", 0) as i32);
+            let met = |e: &El| known(e.key) && if e.t == ARRAY { e.items().any(|x| away(x.v)) } else { away(e.v) };
+            if elements(&o[from..]).any(|e| met(&e)) {
+                let one = |d: &[u8]| {
+                    if !away(d) {
+                        return d.to_vec();
+                    }
+                    doc(|o| {
+                        for e in iter(d) {
+                            match e.key {
+                                b"code" => o.i32("code", HOST_UNREACHABLE),
+                                b"codeName" => o.str("codeName", &code_text(HOST_UNREACHABLE)),
+                                b"errmsg" => o.str("errmsg", &text(&e.text())),
+                                _ => o.el(&e),
+                            }
+                        }
+                    })
+                };
+                let was = o.split_off(from);
+                for e in elements(&was) {
+                    match e.t {
+                        _ if !known(e.key) => o.el(&e),
+                        ARRAY => o.raw(ARRAY, e.key, &V::array(e.items().map(|x| V::own(DOC, one(x.v)))).b),
+                        _ => o.raw(e.t, e.key, &one(e.v)),
+                    }
+                }
+            }
+            Ok(())
+        }
+        r => r,
+    }
+}
 /// Runs a command that came to a router.
 pub fn run(cx: &mut Cx, local: Handler, o: &mut Vec<u8>) -> Res<()> {
     if get(cx.body, b"autocommit").is_some() {
@@ -41,9 +86,8 @@ pub fn run(cx: &mut Cx, local: Handler, o: &mut Vec<u8>) -> Res<()> {
     }
     permit::check(cx)?;
     cx.hears()?;
-    across::enter(cx)?;
-    let ends = cx.command.ends_txn();
-    let r = if ends { across::end(cx, cx.srv.cluster(), o) } else { go(cx, local, o) };
+    // a statement that is refused as soon as its transaction is found has ended it, like one that fails later
+    let r = across::enter(cx).and_then(|_| if cx.command.ends_txn() { across::end(cx, cx.srv.cluster(), o) } else { go(cx, local, o) });
     if r.is_ok() && get(cx.body, b"autocommit").is_some() {
         across::put_token(o);
     }
@@ -107,7 +151,7 @@ fn at_shards(name: &str) -> Option<fn(&mut R, Handler, &mut Vec<u8>) -> Res<()>>
         "dropDatabase" => |r, _, _| r.drop_database(),
         "createIndexes" => |r, _, o| r.create_indexes(o),
         "dropIndexes" => |r, _, o| r.drop_indexes(o),
-        "collMod" => |r, _, o| r.everywhere(o, false, |_, _, _| Ok(())),
+        "collMod" => |r, _, o| r.coll_mod(o),
         "dataSize" => |r, _, o| r.data_size(o),
         "listIndexes" | "planCacheListFilters" | "convertToCapped" | "cloneCollectionAsCapped" => |r, _, o| r.at_seat(o),
         "validate" => |r, _, o| r.validate(o),

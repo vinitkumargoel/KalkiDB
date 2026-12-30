@@ -1,6 +1,6 @@
 //! Wildcard indexes: one way for each path that a filter names.
 use crate::storage::index::bounds::{Iv, alone, bounds, needs_if};
-use crate::engine::plan::candidate::{Cand, candidate};
+use crate::engine::plan::candidate::{Cand, candidate, merge};
 use crate::engine::plan::conditions::Pred;
 use crate::language::query::{Cmp, M, P, Path};
 use crate::storage::index::Index;
@@ -35,6 +35,10 @@ pub(super) fn wild_candidates<'a>(i: &'a Index, w: &Wild, all: &[M], ps: &[Pred]
         // in an array, a number is an item's place, which the keys do not tell
         let numbered = path.segs.iter().position(|s| crate::language::query::seg_index(s).is_some());
         if numbered.is_some_and(|n| n > 0 && has_array(&p.path.split('.').take(n).collect::<Vec<_>>().join("."))) {
+            if w.at == 0 && i.def.key.len() == 1 && let Some(c) = placed(i, p, &path) {
+                tried.push(&p.path);
+                out.push(c);
+            }
             continue;
         }
         tried.push(&p.path);
@@ -86,6 +90,45 @@ pub(super) fn wild_candidates<'a>(i: &'a Index, w: &Wild, all: &[M], ps: &[Pred]
         out.push(c);
     }
     out
+}
+/// One way for a path with places in arrays. The keys of an item have the path without its place, so that they lead to documents that have
+/// the value at any place, or, where the number may be a name, with it. An array in an array is one key as a whole.
+fn placed<'a>(i: &'a Index, p: &Pred, path: &Path) -> Option<Cand<'a>> {
+    const PLACES: usize = 3;
+    let place = |s: &str| crate::language::query::seg_index(s.as_bytes()).is_some();
+    if i.cut || p.p.test(&El::MISSING) || p.elem.is_some() || p.path.split('.').filter(|s| place(s)).count() > PLACES {
+        return None;
+    }
+    // a document has no key of its own
+    let whole = |v: &V| matches!(v.t, DOC | ARRAY);
+    if matches!(p.p, P::Cmp(_, v) if whole(v)) || matches!(p.p, P::In(v, _) if v.iter().any(whole)) || matches!(p.p, P::Type(t) if t.contains(&DOC)) {
+        return None;
+    }
+    let values = bounds(p.p, i.def.rule)?;
+    let list = [Iv::class(class(ARRAY))];
+    let desc = i.def.key[0].1;
+    let mut ranges = vec![];
+    let mut add = |path: &str, values: &[Iv]| {
+        let mut k = vec![];
+        wild_path(Some(path.as_bytes()), &mut k);
+        ranges.extend(values.iter().map(|x| x.range(desc)).map(|(lo, hi)| ([&k[..], &lo].concat(), [&k[..], &hi].concat())));
+    };
+    let mut paths = vec![String::new()];
+    let last = path.segs.len() - 1;
+    for (n, s) in p.path.split('.').enumerate() {
+        let more: Vec<String> = paths.iter().map(|p| if n == 0 { s.into() } else { format!("{p}.{s}") }).collect();
+        if n == 0 || !place(s) {
+            paths.clear();
+        }
+        paths.extend(more);
+        paths.iter().for_each(|p| add(p, &list));
+        if n == last {
+            paths.iter().for_each(|p| add(p, &values));
+        }
+    }
+    ranges.sort();
+    let key = [(Path::new("$_path"), false), (Path::new(&p.path), desc)];
+    Some(Cand { i, key_doc: Some(pattern(&key)), dedup: true, ranges: merge(ranges), bound: 2, sorted: None, lead: None, fields: vec![], near: None, loose: false, skip: 0 })
 }
 /// Does each value that meets this have a key? A name with a dot in it has none, so a document may have none at all. (Those that
 /// $exists and $type leave out for that MongoDB leaves out too.)

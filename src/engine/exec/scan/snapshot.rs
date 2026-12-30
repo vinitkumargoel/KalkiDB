@@ -113,8 +113,47 @@ impl Scan {
             })
         })
     }
+    /// step() for whoever waits at the end of a capped collection for more, which a later snapshot will show.
+    fn walk_to_wait(&mut self, seen: &Seen, back: bool, m: &M, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
+        let (at, ids) = (&mut self.at, &seen.d.ids);
+        // at.rid is the record looked at last, as in walk_capped()
+        if at.begun && ids.off(at.rid).is_none() {
+            return err(CAPPED_POSITION_LOST, format!("CollectionScan died due to position in capped collection being deleted. Last seen record id: RecordId({})", at.rid as i64 + 1));
+        }
+        let end = ids.len() as i64;
+        let mut place = if at.begun { ids.place(at.rid) as i64 } else if back { end } else { -1 };
+        for _ in 0..CHUNK {
+            place += if back { -1 } else { 1 };
+            if place < 0 || place >= end {
+                self.dry = true;
+                return Ok(true);
+            }
+            let rid = ids.at(place);
+            if ids.off(rid).is_none() {
+                continue;
+            }
+            let doc = seen.doc(rid);
+            if doc.is_none() && !back {
+                self.dry = true; // it is too new, and so is all behind it
+                return Ok(true);
+            }
+            (at.begun, at.rid) = (true, rid);
+            let Some(doc) = doc else { continue };
+            run.count.docs += 1;
+            if m.check(doc)? && !f(rid, doc, run)? {
+                return Ok(false);
+            }
+            work::check()?;
+        }
+        Ok(true)
+    }
     /// step() for documents by _id and whole collections, where each record's version can be picked on the way.
     fn walk_seen(&mut self, seen: &Seen, m: &M, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
+        if self.tail
+            && let Access::Scan { back } = self.access[0]
+        {
+            return self.walk_to_wait(seen, back, m, run, f);
+        }
         let at = &mut self.at;
         let ids = &seen.d.ids;
         if !at.begun && matches!(self.access[0], Access::Scan { .. }) {

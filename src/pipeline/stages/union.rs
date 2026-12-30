@@ -1,6 +1,6 @@
 //! $unionWith: the documents of another collection behind those of this one.
 use crate::base::{err::*, work::Mem};
-use crate::language::{args::fields, meta};
+use crate::language::{args::fields, expr, meta};
 use crate::types::bson::*;
 use crate::pipeline::{agg::{Agg, nothing}, elsewhere::Given, env::{Deep, Env}, parse::{At, In, mark, named, nested, rights}, stage::{Need, Sink, Stage, Step, bind, far}, stages::told};
 
@@ -54,6 +54,10 @@ impl Step for Union {
 
 pub(in crate::pipeline) fn union(e: &El, at: &At) -> Res<Stage> {
     const NAME: &str = "$unionWith";
+    // also within a $lookup or a view, where nobody who looks at the command alone finds it
+    if expr::in_txn() {
+        return err(OPERATION_NOT_SUPPORTED_IN_TRANSACTION, format!("Stage not supported inside of a multi-document transaction: {NAME}"));
+    }
     let (from, pipe) = match e.t {
         STR => (e.as_str(), None),
         DOC => {

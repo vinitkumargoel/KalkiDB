@@ -153,7 +153,7 @@ fn found() {
                 let mut scores = std::collections::BTreeMap::new();
                 reader.each(&spec, d, |t, s| _ = scores.insert(t.to_string(), s)).unwrap();
                 let score = q.lookup.iter().filter_map(|t| scores.get(t)).fold(0.0, |a, s| a + s);
-                if score > 0.0 && q.matches(&spec, d) {
+                if score > 0.0 && q.matches(&spec, d, &mut Seen::default()) {
                     found.push((i, score));
                 }
             }

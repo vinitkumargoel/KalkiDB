@@ -2,7 +2,7 @@
 use crate::types::show::computed;
 use crate::types::bson::*;
 use crate::base::err::*;
-use crate::language::expr::{Ctx, Ex, parse};
+use crate::language::expr::{Ctx, Ex, ignored, parse};
 use crate::language::ops::{Call, List, MANY, Op, Wrong, fault, named};
 use crate::base::work;
 use std::collections::HashMap;
@@ -162,11 +162,12 @@ fn to_array<'a>(_: &Call, a: &mut [V<'a>]) -> Res<V<'a>> {
 fn read_get(op: &'static Op, e: &El) -> Res<Ex> {
     // anything but a document with names is the field itself
     if e.t == DOC && iter(e.v).next().is_none_or(|x| !x.key.starts_with(b"$")) {
-        let c = named(op, e, &["field", "input"], |_, w| match w {
+        // MongoDB works out constant parts of these three operators only when it gets to them
+        let c = ignored(|| named(op, e, &["field", "input"], |_, w| match w {
             Wrong::Unknown(k) => fault(3041701, format!("$getField found an unknown argument: {k}")),
             Wrong::Missing("field") => fault(3041702, "$getField requires 'field' to be specified"),
             _ => fault(3041703, "$getField requires 'input' to be specified"),
-        })?;
+        }))?;
         return Ok(Ex::Call(Box::new(c)));
     }
     let this = parse(&V::str("$$CURRENT").el())?;
@@ -186,11 +187,11 @@ fn get_field<'a>(_: &Call, a: &mut [V<'a>]) -> Res<V<'a>> {
 
 fn read_set(op: &'static Op, e: &El) -> Res<Ex> {
     let names: &[&str] = if op.name == "$setField" { &["field", "value", "input"] } else { &["field", "input"] };
-    let mut c = named(op, e, names, |name, w| match w {
+    let mut c = ignored(|| named(op, e, names, |name, w| match w {
         Wrong::Shape(_) => fault(4161100, format!("{name} only supports an object as its argument")),
         Wrong::Unknown(k) => fault(4161101, format!("{name} found an unknown argument: {k}")),
         Wrong::Missing(k) => fault(if k == "field" { 4161102 } else if k == "value" { 4161103 } else { 4161109 }, format!("{name} requires '{k}' to be specified")),
-    })?;
+    }))?;
     let field = iter(e.v).filter(|x| x.key == b"field").last().unwrap_or(El::MISSING);
     if let Some(s) = field.as_str().and_then(|s| s.strip_prefix('$')) {
         let s = s.strip_prefix('$').map_or_else(|| format!("$CURRENT.{s}"), |s| format!("${s}"));

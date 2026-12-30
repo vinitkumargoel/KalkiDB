@@ -56,7 +56,7 @@ pub const COMMANDS: &[Command] = &[
     for_members("_rename", rename).pooled(),
     of_cluster("addShard", add_shard, Need::Cluster("addShard"), &["name", "maxSize"]),
     of_cluster("removeShard", remove_shard, Need::Cluster("removeShard"), &[]),
-    of_cluster("listShards", list_shards, Need::Cluster("listShards"), &[]),
+    of_cluster("listShards", list_shards, Need::Cluster("listShards"), &["filter"]),
     of_cluster("getShardMap", shard_map, Need::Cluster("getShardMap"), &[]),
     of_cluster("enableSharding", enable_sharding, Need::Of("enableSharding"), &["primaryShard"]),
     of_cluster("shardCollection", shard_collection, Need::Of("enableSharding"), &["key", "unique", "numInitialChunks", "presplitHashedZones", "collation", "timeseries", "implicitlyCreateIndex", "enforceUniquenessCheck", "dataShard", "unsplittable"]),

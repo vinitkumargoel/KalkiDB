@@ -195,7 +195,8 @@ impl Parser {
             "nlb" | "negative_lookbehind" => self.look(look(false, true, true)),
             "napla" | "non_atomic_positive_lookahead" => self.look(look(true, false, false)),
             "naplb" | "non_atomic_positive_lookbehind" => self.look(look(false, false, false)),
-            "sr" | "script_run" | "asr" | "atomic_script_run" => e("script runs are not supported"),
+            "sr" | "script_run" => Ok(Node::Script(Box::new(self.inside()?))),
+            "asr" | "atomic_script_run" => Ok(Node::Script(Box::new(Node::Atomic(Box::new(self.inside()?))))),
             _ => e(UNKNOWN),
         }
     }

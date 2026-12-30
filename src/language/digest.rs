@@ -114,6 +114,12 @@ fn describe(e: &El, name: Option<&[u8]>, o: &mut Vec<u8>) {
     let inside = match e.t {
         DOUBLE | I32 | I64 | DEC => return o.extend_from_slice(&whole(e).to_le_bytes()),
         DOC | ARRAY => e.v,
+        // two lengths, the code and the scope; MongoDB takes the last two
+        CODEWS => {
+            let n = 8 + rd32(&e.v[4..]) as usize;
+            o.extend_from_slice(&e.v[8..n]);
+            &e.v[n..]
+        }
         _ => return o.extend_from_slice(e.v),
     };
     iter(inside).for_each(|x| describe(&x, Some(x.key), o));

@@ -36,9 +36,9 @@ pub(super) const MAX_STAGES: usize = 1000;
 /// How many may wait for one another, pipelines within pipelines included.
 pub(super) const MAX_DEPTH: usize = 3000;
 /// Stages that make their own documents, and so come first.
-pub(super) const FIRST: &[&str] = &["$collStats", "$indexStats", "$planCacheStats", "$currentOp", "$documents", "$listLocalSessions", "$listSessions", "$querySettings", "$queryStats", "$listClusterCatalog", "$listCatalog", "$changeStream"];
+pub(super) const FIRST: &[&str] = &["$collStats", "$indexStats", "$planCacheStats", "$currentOp", "$documents", "$listLocalSessions", "$listSessions", "$querySettings", "$queryStats", "$listClusterCatalog", "$listCatalog", "$changeStream", "$shardedDataDistribution"];
 /// Those of them that no collection is needed for.
-pub(super) const ALONE: &[&str] = &["$currentOp", "$documents", "$listLocalSessions", "$listSessions", "$querySettings", "$queryStats", "$listClusterCatalog"];
+pub(super) const ALONE: &[&str] = &["$currentOp", "$documents", "$listLocalSessions", "$listSessions", "$querySettings", "$queryStats", "$listClusterCatalog", "$shardedDataDistribution"];
 /// The name MongoDB's messages use for a stage: some stand for others.
 pub(super) fn shown(name: &str) -> &str {
     match name {
@@ -107,7 +107,10 @@ pub(super) fn count(v: &[Stage]) -> usize {
 }
 /// Refuses a pipeline with too many stages.
 pub fn short(p: &El, code: i32) -> Res<()> {
-    if p.items().nth(MAX_STAGES).is_some() { err(code, format!("Pipeline length must be no longer than {MAX_STAGES} stages.")) } else { Ok(()) }
+    few(p.items().take(MAX_STAGES + 1).count(), code)
+}
+pub fn few(stages: usize, code: i32) -> Res<()> {
+    if stages > MAX_STAGES { err(code, format!("Pipeline length must be no longer than {MAX_STAGES} stages.")) } else { Ok(()) }
 }
 /// Refuses what is no list of documents.
 pub fn listed(p: &El) -> Res<()> {

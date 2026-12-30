@@ -15,7 +15,7 @@ use crate::types::bson::*;
 use crate::types::collation::Rule;
 use std::sync::atomic::Ordering::*;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 /// How long a network thread waits for a lock before the command moves to the pool.
@@ -56,6 +56,8 @@ pub struct Coll {
     pub(in crate::storage) altered: AtomicU64,
     /// Optime at which it was dropped; snapshots from before still read it.
     pub(in crate::storage) gone: AtomicU64,
+    /// What has its documents now, where only its limits were changed: whoever reads here goes on there.
+    pub(super) heir: OnceLock<Arc<Coll>>,
     /// How many wait to drop or rename it.
     pub(in crate::storage) wanted: AtomicUsize,
     /// Transactions with changes to it that have promised to commit. It gets no index until then: they could not keep to that.
@@ -122,6 +124,7 @@ impl Coll {
             born: AtomicU64::new(0),
             altered: AtomicU64::new(0),
             gone: AtomicU64::new(0),
+            heir: OnceLock::new(),
             wanted: AtomicUsize::new(0),
             promised: AtomicU32::new(0),
             buckets: Mutex::default(),
@@ -284,6 +287,9 @@ impl Coll {
     }
     /// Has it been dropped? What still holds it may read the documents that were there.
     #[inline]
+    pub fn heir(&self) -> Option<Arc<Coll>> {
+        self.heir.get().cloned()
+    }
     pub fn is_dropped(&self) -> bool {
         self.drop.load(Acquire)
     }

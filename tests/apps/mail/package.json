@@ -1,0 +1,1 @@
+{ "name": "mail-on-both", "private": true, "type": "module", "dependencies": { "mongodb": "8.0.0" } }

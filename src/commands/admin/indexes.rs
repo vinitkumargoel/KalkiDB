@@ -252,7 +252,10 @@ pub(super) fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let one = [which];
         let list: Vec<El> = if which.t == ARRAY { iter(which.v).collect() } else { one.to_vec() };
         if all && !list.iter().any(|e| e.as_str() == Some("_id_")) {
-            gone.extend(d.ready().map(|i| i.def.name.clone()));
+            // of a sharded collection the index for the shard key stays, if _id's is not that one
+            let key = get(cx.body, b"_key").filter(|k| k.t == DOC);
+            let stays = key.and_then(|k| d.ready().find(|i| crate::storage::spec::serves(&i.def.to_doc(), k.v))).map(|i| i.def.name.clone());
+            gone.extend(d.ready().map(|i| i.def.name.clone()).filter(|n| Some(n) != stays.as_ref()));
         } else {
             for e in list {
                 if let Some(name) = &d.clustered

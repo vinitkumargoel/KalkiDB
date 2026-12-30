@@ -1,0 +1,252 @@
+[
+ {
+  "Name": "load all data, documents",
+  "Clients": 4,
+  "Count": 973750,
+  "Errors": 0,
+  "PerSec": 293573.67496833275,
+  "P50": 0,
+  "P99": 0,
+  "Example": ""
+ },
+ {
+  "Name": "build 21 indexes, seconds",
+  "Clients": 1,
+  "Count": 1,
+  "Errors": 0,
+  "PerSec": 1.670336624510054,
+  "P50": 598.681718,
+  "P99": 598.681718,
+  "Example": ""
+ },
+ {
+  "Name": "open a video page (2 reads by id)",
+  "Clients": 16,
+  "Count": 225748,
+  "Errors": 0,
+  "PerSec": 37622.990223845285,
+  "P50": 0.329023,
+  "P99": 2.1307240000000003,
+  "Example": ""
+ },
+ {
+  "Name": "browse a category with viewing rights",
+  "Clients": 16,
+  "Count": 183407,
+  "Errors": 0,
+  "PerSec": 30565.71724325715,
+  "P50": 0.506065,
+  "P99": 1.204864,
+  "Example": ""
+ },
+ {
+  "Name": "continue watching",
+  "Clients": 16,
+  "Count": 503061,
+  "Errors": 0,
+  "PerSec": 83840.61739189284,
+  "P50": 0.128597,
+  "P99": 1.138881,
+  "Example": ""
+ },
+ {
+  "Name": "save watch progress",
+  "Clients": 16,
+  "Count": 172230,
+  "Errors": 0,
+  "PerSec": 28703.255837091307,
+  "P50": 0.48864899999999994,
+  "P99": 1.541534,
+  "Example": ""
+ },
+ {
+  "Name": "start a view (insert and count)",
+  "Clients": 16,
+  "Count": 87081,
+  "Errors": 0,
+  "PerSec": 14512.425739453276,
+  "P50": 1.034012,
+  "P99": 3.0631429999999997,
+  "Example": ""
+ },
+ {
+  "Name": "write to the playback log (capped)",
+  "Clients": 16,
+  "Count": 420226,
+  "Errors": 0,
+  "PerSec": 70036.8193728987,
+  "P50": 0.157053,
+  "P99": 1.182453,
+  "Example": ""
+ },
+ {
+  "Name": "read 1 MB of a video from GridFS",
+  "Clients": 16,
+  "Count": 19899,
+  "Errors": 0,
+  "PerSec": 3314.775149568909,
+  "P50": 4.369057,
+  "P99": 12.905394000000001,
+  "Example": ""
+ },
+ {
+  "Name": "upload 1 MB to GridFS",
+  "Clients": 4,
+  "Count": 4432,
+  "Errors": 0,
+  "PerSec": 738.3936215042572,
+  "P50": 5.197653,
+  "P99": 9.689723,
+  "Example": ""
+ },
+ {
+  "Name": "take and finish a pipeline job",
+  "Clients": 8,
+  "Count": 37,
+  "Errors": 0,
+  "PerSec": 5.558623110931307,
+  "P50": 608.52752,
+  "P99": 3911.838104,
+  "Example": ""
+ },
+ {
+  "Name": "pay a creator (transaction)",
+  "Clients": 16,
+  "Count": 82296,
+  "Errors": 0,
+  "PerSec": 13714.876616742135,
+  "P50": 0.963933,
+  "P99": 6.096393,
+  "Example": ""
+ },
+ {
+  "Name": "search by text with rights",
+  "Clients": 16,
+  "Count": 1110,
+  "Errors": 0,
+  "PerSec": 184.1788086988773,
+  "P50": 78.60758399999999,
+  "P99": 190.715605,
+  "Example": ""
+ },
+ {
+  "Name": "similar titles (128 numbers each)",
+  "Clients": 8,
+  "Count": 2322,
+  "Errors": 0,
+  "PerSec": 386.4571622385568,
+  "P50": 29.70774,
+  "P99": 33.028718999999995,
+  "Example": ""
+ },
+ {
+  "Name": "search by text and similarity",
+  "Clients": 8,
+  "Count": 274,
+  "Errors": 0,
+  "PerSec": 45.01867238324328,
+  "P50": 173.83105300000003,
+  "P99": 287.68780799999996,
+  "Example": ""
+ },
+ {
+  "Name": "watched together",
+  "Clients": 8,
+  "Count": 73,
+  "Errors": 0,
+  "PerSec": 11.59948766842616,
+  "P50": 666.697315,
+  "P99": 955.8566050000001,
+  "Example": ""
+ },
+ {
+  "Name": "taste of a user",
+  "Clients": 8,
+  "Count": 290,
+  "Errors": 0,
+  "PerSec": 47.74011786708822,
+  "P50": 164.163487,
+  "P99": 244.516475,
+  "Example": ""
+ },
+ {
+  "Name": "retention of a video",
+  "Clients": 8,
+  "Count": 27319,
+  "Errors": 0,
+  "PerSec": 4552.776680369003,
+  "P50": 1.5073239999999999,
+  "P99": 9.156119,
+  "Example": ""
+ },
+ {
+  "Name": "stalls by device",
+  "Clients": 4,
+  "Count": 80,
+  "Errors": 0,
+  "PerSec": 12.5331225872895,
+  "P50": 146.05518,
+  "P99": 1345.070146,
+  "Example": ""
+ },
+ {
+  "Name": "views by day and region",
+  "Clients": 4,
+  "Count": 123,
+  "Errors": 0,
+  "PerSec": 19.675134761008493,
+  "P50": 112.667772,
+  "P99": 692.057779,
+  "Example": ""
+ },
+ {
+  "Name": "a creator's month",
+  "Clients": 8,
+  "Count": 9332,
+  "Errors": 0,
+  "PerSec": 1553.5725426956053,
+  "P50": 5.577519000000001,
+  "P99": 11.333222000000001,
+  "Example": ""
+ },
+ {
+  "Name": "people watching at once",
+  "Clients": 4,
+  "Count": 22,
+  "Errors": 0,
+  "PerSec": 2.4176155782353015,
+  "P50": 673.433269,
+  "P99": 3324.491223,
+  "Example": ""
+ },
+ {
+  "Name": "change a creator's viewing rights",
+  "Clients": 8,
+  "Count": 13147,
+  "Errors": 0,
+  "PerSec": 2190.0097458382133,
+  "P50": 3.162903,
+  "P99": 10.51,
+  "Example": ""
+ },
+ {
+  "Name": "roll up a day ($merge)",
+  "Clients": 4,
+  "Count": 796,
+  "Errors": 0,
+  "PerSec": 132.32977490921405,
+  "P50": 29.169842000000003,
+  "P99": 57.805363,
+  "Example": ""
+ },
+ {
+  "Name": "log entry reaches a tailing reader",
+  "Clients": 4,
+  "Count": 22628,
+  "Errors": 0,
+  "PerSec": 0,
+  "P50": 0.184806,
+  "P99": 0.38760900000000004,
+  "Example": ""
+ }
+]

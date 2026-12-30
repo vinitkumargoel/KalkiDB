@@ -3,7 +3,7 @@ use crate::commands::admin::profile::Profiles;
 use crate::base::{fail, report, waits, work};
 use crate::base::events::{self, Event};
 use crate::base::lock::Mutex;
-use crate::commands::{params, state};
+use crate::commands::{params, proof, state};
 use crate::commands::cmd::cursors::Cur;
 use crate::commands::saving::Saving;
 use crate::commands::status::{Counters, Stats};
@@ -32,6 +32,8 @@ pub struct OpInfo {
     pub ns: String,
     pub command: Vec<u8>,
     pub killed: Arc<AtomicBool>,
+    /// Is that so because its cursor was?
+    pub cursor_killed: AtomicBool,
     /// What it waits for now.
     pub waits: Arc<waits::Now>,
     /// The plan and the description of the cursor it reads on with.
@@ -96,6 +98,9 @@ impl Server {
     }
     pub fn new(db: Arc<Db>, repl: Option<Arc<Repl>>, auth: bool, port: u16, tls: Option<Tls>, max_conns: i64, mesh: Option<Mesh>) -> Server {
         exec::set_rules(&state::OfServer);
+        if auth {
+            proof::begin();
+        }
         let settled = AtomicBool::new(db.catalog().is_ok_and(|c| !c.users.is_empty()));
         Server {
             settled,

@@ -75,6 +75,7 @@ pub const UNAUTHORIZED: i32 = 13;
 pub const TYPE: i32 = 14;
 pub const NS_NOT_FOUND: i32 = 26;
 pub const CURSOR_NOT_FOUND: i32 = 43;
+pub const CURSOR_KILLED: i32 = 237;
 pub const TIMEOUT: i32 = 50;
 pub const DUP: i32 = 11000;
 /// What the disk gave back is not what was written.
@@ -192,6 +193,7 @@ pub const CANNOT_BUILD_INDEX_KEYS: i32 = 201;
 pub const CLUSTER_TIME_FAILS_RATE_LIMITER: i32 = 205;
 pub const INVALID_UUID: i32 = 207;
 pub const STALE_CLUSTER_TIME: i32 = 209;
+pub const KEY_NOT_FOUND: i32 = 211;
 pub const DATABASE_DROP_PENDING: i32 = 215;
 pub const INCOMPLETE_TRANSACTION_HISTORY: i32 = 217;
 pub const QUERY_FEATURE_NOT_ALLOWED: i32 = 224;

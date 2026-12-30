@@ -58,6 +58,8 @@ pub(super) enum Inst {
     NegEnd(u32, Option<u32>),
     Atomic(u32),
     AtomicEnd(u32),
+    /// What was taken since the position in the register has to be one script's.
+    Script(u32),
     Behind(u32),
     Back(Box<[usize]>, bool),
     IfSet(Box<[usize]>, u32),

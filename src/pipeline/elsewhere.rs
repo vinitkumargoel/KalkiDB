@@ -94,7 +94,7 @@ pub fn stmt_error(e: &El) -> Err {
 /// The first error of a write's statements, as an error.
 pub fn no_write_error(d: Vec<u8>) -> Res<()> {
     if let Some(e) = get(&d, b"writeErrors").and_then(|a| a.items().next()) {
-        return err(opt_int(e.v, "code", 8) as i32, opt_str(e.v, "errmsg").unwrap_or("a write failed"));
+        return Err(stmt_error(&e));
     }
     if let Some(e) = get(&d, b"writeConcernError") {
         return err(opt_int(e.v, "code", 64) as i32, opt_str(e.v, "errmsg").unwrap_or("a write did not reach a majority"));

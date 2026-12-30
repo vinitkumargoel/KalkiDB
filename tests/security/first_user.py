@@ -14,6 +14,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "../harness"))
+import bson
 import servers
 from common.wire import Lost, Refused, Wire
 
@@ -39,6 +40,7 @@ ROWS = {   # name: steps; a step is a command, a new connection, a sign-in with 
     "changing and removing before there is a user": [{"updateUser": "boss", "pwd": "x", "$db": "admin"}, {"dropUser": "boss", "$db": "admin"}, {"dropAllUsersFromDatabase": 1, "$db": "admin"}, {"grantRolesToUser": "boss", "roles": ["root"], "$db": "admin"}, {"dropRole": "r", "$db": "admin"}, {"grantRolesToRole": "r", "roles": ["root"], "$db": "admin"}],
     "writing the user by hand": [{"insert": "system.users", "documents": [{"_id": "admin.boss", "user": "boss", "db": "admin", "credentials": {}, "roles": []}], "$db": "admin"}, {"find": "system.users", "$db": "admin"}, {"find": "system.version", "$db": "admin"}],
     "with a transaction or a cursor": [{"aggregate": 1, "pipeline": [{"$currentOp": {}}], "cursor": {}, "$db": "admin"}, {"aggregate": 1, "pipeline": [{"$listLocalSessions": {}}], "cursor": {}, "$db": "admin"}, {"startSession": 1, "$db": "admin"}],
+    "sessions of nobody": [*({c: [{"id": bson.Binary(bytes(16), 4)}], "$db": "admin"} for c in ("refreshSessions", "endSessions", "killSessions")), ROOT, {"startSession": 1, "$db": "admin"}, (IN, "boss", "pw", "admin"), {"startSession": 1, "$db": "admin"}, {"aggregate": 1, "pipeline": [{"$listLocalSessions": {}}], "cursor": {}, "$db": "admin"}],
     "the last user removed": [ROOT, (IN, "boss", "pw", "admin"), {"dropUser": "boss", "$db": "admin"}, SECOND, NEW, SECOND, SHOW],
     "the last user removed, then a restart": [ROOT, (IN, "boss", "pw", "admin"), {"dropUser": "boss", "$db": "admin"}, RESTART, SECOND, NEW, SHOW, (IN, "second", "pw", "admin"), SHOW],
     "a restart after the first user": [ROOT, RESTART, SECOND, SHOW, (IN, "boss", "pw", "admin"), SECOND],

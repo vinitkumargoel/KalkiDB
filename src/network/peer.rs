@@ -87,7 +87,7 @@ pub fn failure(d: &[u8]) -> Option<Err> {
             extra.el(&e);
         }
     }
-    Some(Err { code: opt_int(d, "code", 8) as i32, msg: opt_str(d, "errmsg").unwrap_or("failed").into(), extra })
+    Some(Err { code: opt_int(d, "code", 0) as i32, msg: opt_str(d, "errmsg").unwrap_or("failed").into(), extra })
 }
 pub fn good(d: Vec<u8>) -> Res<Vec<u8>> {
     failure(&d).map_or(Ok(d), Err)
@@ -147,7 +147,7 @@ impl Peer {
         if get(&d, b"ok").is_some_and(|k| k.truthy()) {
             return Ok(d);
         }
-        err(opt_int(&d, "code", 8) as i32, opt_str(&d, "errmsg").unwrap_or("failed"))
+        err(opt_int(&d, "code", 0) as i32, opt_str(&d, "errmsg").unwrap_or("failed"))
     }
     /// Sends a command, with lists of documents beside it.
     pub fn send(&mut self, body: &[u8], seqs: &[(&str, &[u8])], most: Duration) -> Res<()> {

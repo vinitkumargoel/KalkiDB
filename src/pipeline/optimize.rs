@@ -2,7 +2,7 @@
 //! either, so this also decides whether some mistakes in the data are noticed.
 use crate::pipeline::{groups::Key, stage::Stage, stages::{lookup::Lookup, union::Union, unwind::Unwind, window::Window}};
 use crate::types::{bson::*, collation};
-use crate::language::{expr::{Ex, SortSpec}, logic::Rel, project::Proj, query::{M, P, Path, meet}};
+use crate::language::{expr::{Ex, SortSpec, updates}, logic::Rel, project::{Proj, keep_places}, query::{M, P, Path, meet}};
 
 pub fn optimize(v: &mut Vec<Stage>) {
     for s in v.iter_mut() {
@@ -26,6 +26,7 @@ pub fn optimize(v: &mut Vec<Stage>) {
     for i in 1..v.len() {
         advance(v, i);
     }
+    ahead_of_copies(v);
     ahead_of_redact(v);
     v.retain(|s| !matches!(s, Stage::Match(M::True) | Stage::Skip(0)));
     let mut moved = false;
@@ -56,7 +57,41 @@ pub fn optimize(v: &mut Vec<Stage>) {
         }
     }
     unneeded(v);
-    narrow(v);
+    if !updates() {
+        narrow(v);
+    }
+    places(v);
+}
+/// Fields that a stage takes away and a later one sets again come back where they were.
+fn places(v: &mut [Stage]) {
+    // a new document may have fields without a value too
+    for i in 0..v.len() {
+        let (here, after) = v.split_at_mut(i + 1);
+        if let Stage::Root(Ex::Obj(f), _) = &mut here[i] {
+            let mut set = vec![];
+            after.iter().for_each(|s| if let Stage::Project(p) = s { _ = p.computed(&mut set) });
+            if set.iter().any(|p| f.iter().any(|x| *x.0 == *head(p).as_bytes())) {
+                here[i] = Stage::Project(Proj::made_of(std::mem::take(f)));
+            }
+        }
+    }
+    let (mut run, mut other) = (vec![], false);
+    for s in v {
+        match s {
+            Stage::Project(p) => run.push((std::mem::take(&mut other), p)),
+            Stage::Match(_) | Stage::Sort(_) | Stage::Limit(_) | Stage::Skip(_) => {}
+            Stage::Unwind(_) | Stage::Lookup(_) => other = true,
+            s if s.step::<Window>().is_some() => other = true,
+            Stage::Step(s) if s.writes().is_some() => other = true,
+            Stage::Root(e, _) => other |= !matches!(e, Ex::Path(None, p) if p.is_empty()),
+            // it makes documents of its own, or holds on to them
+            _ => {
+                keep_places(&mut std::mem::take(&mut run));
+                other = true;
+            }
+        }
+    }
+    keep_places(&mut run);
 }
 /// May this order be made before the $unwind? Documents made of the same one stay together then, as it finds the same in each.
 fn passes_unwind(by: &SortSpec, path: &Path, index: &Option<Path>) -> bool {
@@ -103,7 +138,7 @@ fn sound(l: &Lookup) -> bool {
         Stage::Limit(_) | Stage::Skip(_) => true,
         _ => false,
     };
-    l.lets.iter().all(|x| calm(&x.1)) && l.pipe.iter().all(stage)
+    l.lets.iter().map(|x| &x.1).chain(&l.spare).all(calm) && l.pipe.iter().all(stage)
 }
 /// Can it never fail? As `Ex::safe`, also with the variables that a $lookup gives.
 fn calm(e: &Ex) -> bool {
@@ -169,8 +204,11 @@ fn forward(v: &mut Vec<Stage>, i: usize) -> bool {
         (*a, *b) = (all(both), M::True);
         return true;
     }
-    if matches!(v[i], Stage::Match(M::True)) || joins(v, i) {
+    if matches!(v[i], Stage::Match(M::True)) {
         return false;
+    }
+    if let Some(moved) = joins(v, i) {
+        return moved;
     }
     let Stage::Match(m) = &v[i] else { return false };
     // no work to save before it, and no index has the documents that are an error
@@ -207,12 +245,13 @@ fn forward(v: &mut Vec<Stage>, i: usize) -> bool {
     }
     true
 }
-/// A filter on documents that a $lookup and an $unwind have just added goes into the pipeline of the $lookup.
-fn joins(v: &mut Vec<Stage>, i: usize) -> bool {
-    let [.., Stage::Lookup(l), Stage::Unwind(Unwind { path, index: None, keep: false }), Stage::Match(m)] = &mut v[..=i] else { return false };
+/// A filter on documents that a $lookup and an $unwind have just added goes into the pipeline of the $lookup. Tells whether the rest
+/// of it went on. None: nothing of it is about those.
+fn joins(v: &mut Vec<Stage>, i: usize) -> Option<bool> {
+    let [.., Stage::Lookup(l), Stage::Unwind(Unwind { path, index: None, keep: false }), Stage::Match(m)] = &mut v[..=i] else { return None };
     // what other shards add goes to them as it was given
     if *path != l.to || matches!(m, M::True) || l.far.is_some() {
-        return false;
+        return None;
     }
     let below = |p: &str| p.strip_prefix(&path.s).and_then(|p| p.strip_prefix('.')).map(str::to_string);
     let (mut go, mut stay) = (vec![], vec![]);
@@ -223,12 +262,12 @@ fn joins(v: &mut Vec<Stage>, i: usize) -> bool {
         }
     }
     if go.is_empty() {
-        return false;
+        return None;
     }
     inside(l, all(go));
     v[i] = Stage::Match(all(stay));
     // the rest may go on, as nothing is left to move here
-    forward(v, i)
+    Some(forward(v, i))
 }
 fn inside(l: &mut Lookup, m: M) {
     l.pipe.push(Stage::Match(m));
@@ -257,6 +296,7 @@ fn before(m: &M, s: &Stage) -> Option<M> {
     let free = |written: &str| !paths.iter().any(|p| head(p) == head(written));
     let passes = match s {
         Stage::Sort(_) => true,
+        Stage::Project(p) if matches!(m, M::Expr(_)) => return m.renamed(&|x| p.source(x)),
         Stage::Project(p) => return m.renamed(&|x| p.origin(x)),
         Stage::Unwind(Unwind { path, index, .. }) => !paths.iter().any(|p| meet(p, &path.s)) && index.as_ref().is_none_or(|p| free(&p.s)),
         Stage::Lookup(l) => free(&l.to.s),
@@ -326,6 +366,49 @@ fn typeless(m: &M) -> bool {
         M::Not(m) | M::Path(_, P::Elem(m)) => typeless(m),
         M::Path(_, P::Exists | P::Type(_)) => false,
         _ => true,
+    }
+}
+/// A filter for simple values of a field that is a copy of one further down. What it finds has them there too, where there may be
+/// an index. But others may be found there as well, so it stays where it is.
+fn ahead_of_copies(v: &mut Vec<Stage>) {
+    let mut i = 1;
+    while i < v.len() {
+        // one that can fail has to get all documents, as in MongoDB
+        if let [.., Stage::Project(p), Stage::Match(m)] = &mut v[..=i]
+            && p.safe()
+        {
+            let found = parts(m).into_iter().filter_map(|m| Some((of_copy(&m, p)?, format!("{m:?}"))));
+            let (go, names): (Vec<M>, Vec<String>) = found.filter(|x| !p.led.contains(&x.1)).unzip();
+            if !go.is_empty() {
+                p.led.extend(names);
+                v.insert(i - 1, Stage::Match(all(go)));
+                let n = v.len();
+                advance(v, i - 1);
+                i += 1 + v.len() - n;
+            }
+        }
+        i += 1;
+    }
+}
+/// What a filter for simple values behind such a projection says of the documents before it.
+fn of_copy(m: &M, p: &Proj) -> Option<M> {
+    let sure = |v: &V| !matches!(v.t, DOC | ARRAY | NULL | UNDEF | MISSING | MINKEY | MAXKEY);
+    match m {
+        M::And(v) => {
+            let v: Vec<M> = v.iter().filter_map(|m| of_copy(m, p)).collect();
+            (!v.is_empty()).then(|| all(v))
+        }
+        M::Or(v) => v.iter().map(|m| of_copy(m, p)).collect::<Option<Vec<M>>>().map(M::Or),
+        M::Path(at, x) if !at.placed() => {
+            let simple = match x {
+                P::Cmp(_, v) => sure(v),
+                P::In(v, _) => v.iter().all(sure),
+                P::Mod(..) | P::Regex(..) | P::Bits(_) => true,
+                _ => false,
+            };
+            simple.then(|| p.source(&at.s)).flatten().map(|s| M::Path(Path::new(&s), x.clone()))
+        }
+        _ => None,
     }
 }
 /// A $redact can only take away. So whatever a filter after it wants to find has to be there before it as well, and most
@@ -447,7 +530,7 @@ fn fields_read(v: &[Stage], joins: bool, most: usize) -> Option<Vec<String>> {
                 r.extend(l.local.iter().map(|p| p.s.clone()));
                 new.push(l.to.s.clone());
                 // its pipeline sees of these documents what the variables hold
-                l.lets.iter().all(|x| x.1.deps(&mut r))
+                l.lets.iter().map(|x| &x.1).chain(&l.spare).all(|x| x.deps(&mut r))
             }
             Stage::Project(p) => {
                 last = p.includes();
@@ -494,8 +577,8 @@ fn fields_read(v: &[Stage], joins: bool, most: usize) -> Option<Vec<String>> {
 /// the same without them, as documents that are shown also show the order of their fields.
 pub fn few(v: &[Stage]) -> Option<Proj> {
     let end = v.iter().position(|s| matches!(s, Stage::Group(..) | Stage::Count(_)))?;
-    // an $unwind alone copies little, so there would be little to win
-    let copies = |s: &Stage| matches!(s, Stage::Project(_) | Stage::Lookup(_));
+    // the documents for an $unwind are put aside first
+    let copies = |s: &Stage| matches!(s, Stage::Project(_) | Stage::Lookup(_) | Stage::Unwind(_));
     let includes = |s: &Stage| matches!(s, Stage::Project(p) if p.includes());
     if !v[..end].iter().any(copies) || v[..end].iter().any(includes) {
         return None;

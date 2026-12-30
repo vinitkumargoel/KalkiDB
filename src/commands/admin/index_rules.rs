@@ -145,6 +145,7 @@ pub(super) fn well_formed(s: &[u8], lax: bool) -> Res<()> {
             _ => {}
         }
     }
+    crate::language::text::Spec::typed(s)?;
     let there = |k: &str| if get(s, k.as_bytes()).is_some() { Ok(()) } else { err(PARSE, format!("The '{k}' field is a required property of an index specification")) };
     there("key")?;
     if let Err(e) = there("name") {

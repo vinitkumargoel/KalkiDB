@@ -4,7 +4,7 @@ use crate::base::work;
 use crate::engine::exec::{MANY, Run, TRIES};
 use crate::engine::plan::{Range, after, implies};
 use crate::language::query::{Cmp, M, P};
-use crate::language::text::{Find, Spec};
+use crate::language::text::{Find, Seen, Spec};
 use crate::storage::index::{Index, NO_RID};
 use crate::storage::log::Log;
 use crate::storage::spec::{Kind, Text, text_prefix, text_score, text_term};
@@ -119,6 +119,8 @@ pub struct Hits {
     /// Scores of documents that changed in the meantime.
     fresh: HashMap<u32, f64>,
     read: bool,
+    /// What is known of the words that documents have.
+    words: Seen,
     /// The records given, a bit for each, while the index is still being read.
     given: Vec<u64>,
     /// Those that score too low to be among the best that are wanted, and need not be read.
@@ -188,7 +190,7 @@ impl Hits {
                 let Some(now) = s.find.score(doc) else { continue };
                 self.fresh.insert(rid, now);
                 score = now;
-            } else if !sure && !s.find.matches(doc) {
+            } else if !sure && !s.find.matches(doc, &mut self.words) {
                 continue;
             }
             work::check()?;

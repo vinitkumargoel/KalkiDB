@@ -7,7 +7,7 @@ lowest first. **A module uses its own folder and those above it in this table, n
 | --- | --- |
 | `base` | system calls, locks, waiting, the time and memory a command may take, errors, hashing, compression |
 | `types` | BSON, the order of languages, decimals, dates, numbers, and how values look as text |
-| `regexes` | the engine for regular expressions: a pattern is read (`parse`), turned into instructions (`compile`) and run over a text (`run`) |
+| `regexes` | the engine for regular expressions: a pattern is read (`parse`), turned into instructions (`compile`) and run over a text (`run`); `scripts` says whether a text is of one script |
 | `scripts` | the engine for JavaScript: source is read (`parse`), turned into instructions (`compile`) and run (`run`); `vm` holds the values, `library` what scripts can use |
 | `language` | what MongoDB's language means for one document: expressions, filters, updates, projections, accumulators |
 | `storage` | the log, collections, indexes, [columns](columns.md), snapshots, transactions, what is stored of users and roles, and the content of files (`blobs`) |
@@ -132,7 +132,7 @@ A new command is a function and a row.
 2. `dispatch.rs` looks the command up, refuses what no command may do, and calls the steps below in turn. A command that would hold up others leaves here
    for the pool, and starts again there.
 3. `access.rs` checks the rights. `admit.rs` checks the options that all commands share, and picks the version of the data to read: a session's, a
-   majority's or the newest.
+   majority's or the newest. `../proof.rs` signs the cluster time that goes out, and says which times that come in are to be believed.
 4. The command itself runs: the function in its row.
 5. `reply.rs` adds what is not the command's own answer: the labels of errors, the write concern, the cluster's time. It also says what the reply has to wait
    for before it may leave.
@@ -146,7 +146,7 @@ them: `cx.tally` is what the command has read and changed, `cx.write` how its wr
 
 `Server.mesh` is what a member of a cluster knows and does; `srv.cluster()` gives it to code that runs nowhere else. It owns the connections to the
 other sets, the newest cluster time, the routes, the transactions, and the state of the balancer. A function that needs the server is given it. `afar` answers
-what a pipeline asks about collections of other servers; the start puts it into `Server.elsewhere`, so commands and pipelines never name `sharding` for it.
+what a pipeline asks about collections of other servers; the start puts it into `Server.elsewhere`, so commands and pipelines never name `sharding` for it. What a few commands ask of the whole cluster goes through the trait `Cluster` in `commands/cluster.rs`.
 
 | File | What it does |
 | --- | --- |

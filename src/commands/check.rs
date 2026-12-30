@@ -19,7 +19,7 @@ pub fn absent<T>(at: &str) -> Res<T> {
 /// Options with which servers of a cluster tell each other how to carry out a command. They change what it does or in whose name, so they
 /// count from members alone: `Cx::common` refuses them from everybody else, whatever the command. A new one belongs here.
 pub fn of_members(k: &[u8]) -> bool {
-    matches!(k, b"_range" | b"_quiet" | b"_uuid" | b"_there" | b"_moved" | b"_asks" | b"_began" | b"_open" | b"_for" | b"_roles" | b"$as")
+    matches!(k, b"_range" | b"_key" | b"_quiet" | b"_uuid" | b"_there" | b"_moved" | b"_asks" | b"_began" | b"_open" | b"_for" | b"_roles" | b"$as")
 }
 /// Options that clients have no use for, because members of a cluster send them to each other.
 pub fn internal(k: &[u8]) -> bool {
@@ -269,7 +269,7 @@ pub fn option(command: &Command, e: &El, body: &[u8]) -> Res<()> {
         b"$configTime" | b"$topologyTime" => is(&at(), e, TS),
         b"help" | b"mayBypassWriteBlocking" | b"coordinator" | b"expectPrefix" | b"apiStrict" | b"apiDeprecationErrors" => is(&at(), e, BOOL),
         b"apiVersion" => is(&at(), e, STR),
-        b"stmtId" => is(&at(), e, I32),
+        b"stmtId" | b"txnRetryCounter" => is(&at(), e, I32),
         b"collectionUUID" if command.has(UUID) => is(&at(), e, BIN).and_then(|_| uuid_checked(e, &at())),
         b"term" if cmd == "getMore" => is(&at(), e, I64),
         b"lastKnownCommittedOpTime" if cmd == "getMore" && e.t != DOC => err(10065, "invalid parameter: expected an object (lastKnownCommittedOpTime)"),

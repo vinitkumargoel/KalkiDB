@@ -45,7 +45,7 @@ pub const OPS: &[Op] = &[
         t => err(51276, format!("$binarySize requires a string or BinData argument, found: {}", type_name(t))),
     }),
     Op::list("$bsonSize", 1, 1, |_, a| match a[0].t {
-        DOC => Ok(V::i32(a[0].b.len() as i32)),
+        DOC => Ok(V::i32(holes::without(&a[0].b).len() as i32)),
         _ if a[0].is_nullish() => Ok(V::null()),
         t => err(31393, format!("$bsonSize requires a document input, found: {}", type_name(t))),
     }),

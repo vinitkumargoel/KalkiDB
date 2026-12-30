@@ -1,4 +1,5 @@
 //! The cluster time: the newest moment that this server has heard of, and what goes along with commands and answers.
+use crate::commands::proof;
 use crate::storage::store::Db;
 use crate::types::bson::*;
 use std::cell::Cell;
@@ -35,13 +36,7 @@ impl Clock {
     pub fn put(&self, o: &mut Vec<u8>) {
         let now = self.now();
         if now > 0 {
-            let d = o.begin_el(DOC, b"$clusterTime");
-            o.raw(TS, b"clusterTime", &now.to_le_bytes());
-            let g = o.begin_el(DOC, b"signature");
-            o.raw(BIN, b"hash", &[&[20, 0, 0, 0, 0][..], &[0; 20]].concat());
-            o.i64("keyId", 0);
-            o.end(g);
-            o.end(d);
+            proof::put(o, now);
         }
     }
     /// Reads the times in an answer.

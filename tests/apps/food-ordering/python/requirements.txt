@@ -1,0 +1,3 @@
+pymongo[snappy,zstd]==4.20.3
+beanie==2.4.0
+mongoengine==0.29.3

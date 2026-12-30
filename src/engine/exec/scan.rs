@@ -155,7 +155,7 @@ impl Scan {
     }
     /// Records that `aside` sees in another version are not looked at when an index leads to them, only noted there.
     pub(super) fn walk(&mut self, d: &Data, log: &Log, m: &M, aside: Option<(&Seen, &mut HashSet<u32>)>, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
-        let mut w = Walk { d, log, m, exact: m.has_expr(), keys: self.keys, by_id: self.by_id, left: self.most, per: 1 + m.weight() as i64 / 64, from: work::done(), paid: 0, aside, run, f };
+        let mut w = Walk { d, log, m, beyond: None, exact: m.has_expr(), keys: self.keys, by_id: self.by_id, left: self.most, per: 1 + m.weight() as i64 / 64, from: work::done(), paid: 0, aside, run, f };
         let (mut buf, mut made) = (vec![], vec![]);
         while w.left > 0 {
             let Some(a) = self.access.get(self.branch) else {
@@ -243,6 +243,8 @@ struct Walk<'a> {
     d: &'a Data,
     log: &'a Log,
     m: &'a M,
+    /// The same without what the index that is being read promises, for documents made of its keys.
+    beyond: Option<M>,
     /// The filter has expressions. These can fail, and then the query does.
     exact: bool,
     keys: bool,
@@ -288,7 +290,8 @@ impl Walk<'_> {
     /// Else whether to go on. `by`: the index that led to it, and the key.
     #[inline(always)]
     fn offer(&mut self, rid: u32, doc: &[u8], seen: &mut Option<HashSet<u32>>, tested: bool, by: Option<(&Index, &[u8])>) -> Res<Option<bool>> {
-        let hit = tested || if self.exact { self.m.check(doc)? } else { self.m.matches(doc) };
+        let m = self.beyond.as_ref().unwrap_or(self.m);
+        let hit = tested || if self.exact { m.check(doc)? } else { m.matches(doc) };
         work::check()?;
         if !hit || seen.as_mut().is_some_and(|s| !s.insert(rid)) {
             return Ok(None);

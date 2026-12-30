@@ -1,5 +1,5 @@
 //! What pipelines ask the server they run on: the documents for the stages that tell about a collection.
-use crate::base::{clock::now_ms, err::*};
+use crate::base::{clock::now_ms, cluster_part::{self, Part}, err::*};
 use crate::commands::{admin, cmd::Server};
 use crate::pipeline::{env::Host, stages::info::Ask};
 use crate::storage::store::{Coll, Db, USES, Way};
@@ -11,14 +11,16 @@ impl Host for Server {
     fn tell(&self, db: &Db, ns: &str, ask: &Ask) -> Res<Vec<u8>> {
         let (c, host) = (collection(db, ns, ask)?, self.host());
         let mut o = vec![];
+        let me = if cluster_part::part() == Part::Shard { self.cluster().shard.name(self).ok() } else { None };
+        let me = me.as_deref();
         match (ask, c) {
             (Ask::Coll(want), None) if ns == "local.oplog.rs" && db.log.replicated() => log_stats(db, &host, want, &mut o),
-            (Ask::Coll(want), c) => stats(db, ns, &host, want, c, &mut o)?,
+            (Ask::Coll(want), c) => stats(self, db, ns, (&host, me), want, c, &mut o)?,
             (Ask::Indexes, Some(c)) => {
                 let start = now_ms() - db.started.elapsed().as_millis() as i64;
-                indexes(&c, &host, start, &mut o);
+                indexes(&c, (&host, me), start, &mut o);
             }
-            (Ask::Catalog, Some(c)) => admin::catalog_doc(&c, &mut o),
+            (Ask::Catalog, Some(c)) => admin::catalog_doc(&c, me, &mut o),
             (Ask::Plans, None) => return err(50933, format!("collection '{ns}' does not exist")),
             _ => {} // plans of a collection that is there were listed before
         }
@@ -57,7 +59,7 @@ fn log_stats(db: &Db, host: &str, want: &[u8], o: &mut Vec<u8>) {
     }
     o.end(d);
 }
-fn stats(db: &Db, ns: &str, host: &str, want: &[u8], c: Option<Arc<Coll>>, o: &mut Vec<u8>) -> Res<()> {
+fn stats(srv: &Server, db: &Db, ns: &str, (host, shard): (&str, Option<&str>), want: &[u8], c: Option<Arc<Coll>>, o: &mut Vec<u8>) -> Res<()> {
     let has = |k: &str| get(want, k.as_bytes()).is_some_and(|e| e.t == DOC);
     let listed = ns.ends_with(".system.views") && admin::view_stats(db, ns, 1, &mut vec![])?.is_some();
     if let Some(k) = ["storageStats", "count", "queryExecStats"].iter().find(|k| c.is_none() && !listed && has(k)) {
@@ -68,6 +70,7 @@ fn stats(db: &Db, ns: &str, host: &str, want: &[u8], c: Option<Arc<Coll>>, o: &m
     }
     let d = o.begin();
     o.str("ns", ns);
+    shard.iter().for_each(|s| o.str("shard", s));
     o.str("host", host);
     o.date("localTime", now_ms());
     if has("latencyStats") {
@@ -114,7 +117,10 @@ fn stats(db: &Db, ns: &str, host: &str, want: &[u8], c: Option<Arc<Coll>>, o: &m
             admin::stats_of(c, admin::scale(opt_doc(want, "storageStats")), &mut all);
             all.end(a);
             let x = o.begin_el(DOC, b"storageStats");
-            iter(&all).filter(|e| e.key != b"ns").for_each(|e| o.el(&e));
+            let away = if shard.is_some() { crate::commands::cluster::cluster()?.orphans(srv, ns)? } else { 0 };
+            for e in iter(&all).filter(|e| e.key != b"ns") {
+                if e.key == b"numOrphanDocs" { o.int("numOrphanDocs", away) } else { o.el(&e) }
+            }
             o.end(x);
         }
         if has("count") {
@@ -133,7 +139,7 @@ fn stats(db: &Db, ns: &str, host: &str, want: &[u8], c: Option<Arc<Coll>>, o: &m
     o.end(d);
     Ok(())
 }
-fn indexes(c: &Coll, host: &str, start: i64, o: &mut Vec<u8>) {
+fn indexes(c: &Coll, (host, shard): (&str, Option<&str>), start: i64, o: &mut Vec<u8>) {
     let d = c.read();
     let mut one = |name: &str, key: &[u8], ops: u64, since: i64, spec: &[u8]| {
         let x = o.begin();
@@ -144,6 +150,7 @@ fn indexes(c: &Coll, host: &str, start: i64, o: &mut Vec<u8>) {
         o.i64("ops", ops as i64);
         o.date("since", since);
         o.end(a);
+        shard.iter().for_each(|s| o.str("shard", s));
         o.doc("spec", spec);
         o.end(x);
     };

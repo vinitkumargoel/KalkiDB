@@ -170,7 +170,7 @@ impl Stage {
             Stage::Root(e, _) => e.bind(vars),
             Stage::Step(s) => s.bind(vars),
             Stage::Lookup(l) => {
-                l.lets.iter_mut().for_each(|x| x.1.bind(vars));
+                l.lets.iter_mut().map(|x| &mut x.1).chain(&mut l.spare).for_each(|x| x.bind(vars));
                 // names the inner stage defines itself hide the outer ones
                 let left: Vec<_> = vars.iter().filter(|v| !l.lets.iter().any(|x| x.0 == v.0)).cloned().collect();
                 l.pipe.iter_mut().for_each(|s| s.bind(&left));

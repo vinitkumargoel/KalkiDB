@@ -44,6 +44,8 @@ struct Walk {
     /// At a router and for a view: a number for each _id, in place of the record's.
     ids: HashMap<Vec<u8>, u32>,
     next: Vec<V<'static>>,
+    /// Each _id that the depth was written to or into.
+    made: HashSet<Vec<u8>>,
 }
 
 impl Graph {
@@ -91,18 +93,28 @@ impl Graph {
             return Ok(());
         }
         let k = idx(w.n);
+        let mut from = 0;
         w.n += 1;
         match &self.depth {
             None => w.found.raw(DOC, &k, doc),
             Some(p) => {
                 w.found.raw(DOC, &k, &[]);
+                from = w.found.len();
                 set_path(doc, &p.segs, Some(&V::i64(level).el()), &mut w.found);
+                // it tells the documents apart by what is their _id then
+                if &*p.segs[0] == b"_id" && !w.made.insert(key_of(&w.found[from..])) {
+                    return err(2398003, "duplicate keys are not supported in SpillableDocumentMapImpl");
+                }
             }
         }
         work::spend(doc.len() / 64 + 4)?;
         work::large(w.found.len())?;
         if level < self.max {
-            values(&El { t: DOC, key: b"", v: doc }, &self.out.segs, &mut |x| w.look_for(x));
+            // (the depth may stand where the links were)
+            let mut links = vec![];
+            let doc = if self.depth.is_some() { &w.found[from..] } else { doc };
+            values(&El { t: DOC, key: b"", v: doc }, &self.out.segs, &mut |x| links.push(V::new(x.t, x.v)));
+            links.iter().for_each(|x| w.look_for(&x.el()));
         }
         w.mem.set(w.found.len() + w.seen.len() * 8 + w.asked.len() * 48)
     }
@@ -292,10 +304,8 @@ impl Graph {
 impl Walk {
     /// What stands for a document that has no record here.
     fn number(&mut self, d: &[u8]) -> u32 {
-        let mut k = vec![];
-        encode(&get(d, b"_id").unwrap_or(El::MISSING), &mut k);
         let next = self.ids.len() as u32;
-        *self.ids.entry(k).or_insert(next)
+        *self.ids.entry(key_of(d)).or_insert(next)
     }
     /// Notes a link to follow, unless that was done before.
     fn look_for(&mut self, x: &El) {
@@ -308,6 +318,12 @@ impl Walk {
             self.next.push(V::new(x.t, x.v));
         }
     }
+}
+/// The _id of a document in a form to compare.
+fn key_of(d: &[u8]) -> Vec<u8> {
+    let mut k = vec![];
+    encode(&get(d, b"_id").unwrap_or(El::MISSING), &mut k);
+    k
 }
 fn levels(x: &El) -> Res<i64> {
     if !x.is_num() {

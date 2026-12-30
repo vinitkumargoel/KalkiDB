@@ -63,9 +63,6 @@ fn types(e: &El) -> Res<Vec<u8>> {
         ARRAY => iter(e.v).collect(),
         _ => return wrong(e, "must be either a string or an array of strings"),
     };
-    if names.is_empty() {
-        return unfit(e, "must name at least one type");
-    }
     let mut out: Vec<u8> = vec![];
     for n in &names {
         if n.t != STR {
@@ -123,6 +120,7 @@ fn encryption(e: &El) -> Res<Option<Vec<u8>>> {
     let mut had = None;
     for x in iter(e.v) {
         match x.key {
+            // of no type at all is allowed here: then nothing passes
             b"bsonType" if e.key == b"encrypt" => had = Some(types(&x)?),
             b"algorithm" => match x.as_str() {
                 Some("AEAD_AES_256_CBC_HMAC_SHA_512-Deterministic" | "AEAD_AES_256_CBC_HMAC_SHA_512-Random") => {}
@@ -247,6 +245,9 @@ impl<'a> Reader<'a> {
             encryption(&e)?;
         }
         if let Some(e) = kind {
+            if e.t == ARRAY && is_empty(e.v) {
+                return unfit(&e, "must name at least one type");
+            }
             let t = types(&e)?;
             s.never = self.top && !t.contains(&DOC);
             s.types = Some(t);
@@ -422,6 +423,8 @@ impl<'a> Reader<'a> {
                     }
                     Need::Names(seen)
                 }
+                // MongoDB takes these for the words that describe a schema, though here they are fields
+                STR if matches!(x.key, b"title" | b"description") => continue,
                 _ => return err(TYPE, format!("property '{name}' in $jsonSchema keyword 'dependencies' must be either an object or an array")),
             };
             v.push((x.key.into(), need));
