@@ -3,8 +3,7 @@
 use crate::types::{bson::*, show};
 use crate::pipeline::{agg::Agg, docs::docs, elsewhere::{self, Given}, env::Env, parse::{self, At, In, plain_name}, stage::{self, Need, Sink, Stage, Step}};
 use crate::base::{err::*, work::{self, Mem}};
-use crate::engine::exec::sort_key;
-use crate::language::{args::{choice, fields}, expr::{self, Ctx, Ex, SortSpec}, meta, ops::{self, Call}};
+use crate::language::{args::{choice, fields}, expr::{self, Ctx, Ex, SortSpec}, meta, ops::{self, Call}, sort_key::sort_key};
 use std::collections::{HashMap, HashSet};
 
 /// How scores are brought into one range before they are weighed.

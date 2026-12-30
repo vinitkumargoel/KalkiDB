@@ -47,6 +47,7 @@ fn seed(c: &Coll, log: &Log, names: &[&str], by: &mut impl Caller) -> Res<()> {
         }
         new
     };
+    let _first = crate::storage::log::urgent();
     for strip in log.strips().0 {
         if new.is_empty() || strip.rows(c.id) == 0 {
             continue;

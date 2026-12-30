@@ -249,7 +249,7 @@ pub fn fixed(x: &Ex) -> bool {
 }
 /// The fractions $percentile is asked for.
 pub fn ranks(v: &V) -> Res<Vec<f64>> {
-    let why = |code: i32, e: &El| fault(code, format!("The $percentile 'p' field must be an array of numbers from [0.0, 1.0], but found: {}", crate::language::acc::show(e)));
+    let why = |code: i32, e: &El| fault(code, format!("The $percentile 'p' field must be an array of numbers from [0.0, 1.0], but found: {}", crate::types::show::computed(e)));
     if v.t != ARRAY || is_empty(&v.b) {
         return Err(why(7750301, &v.el()));
     }

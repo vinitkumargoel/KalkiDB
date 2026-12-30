@@ -552,6 +552,7 @@ impl Db {
         if self.brought.load(Relaxed) || !crate::storage::lazy::far() {
             return;
         }
+        let _first = crate::storage::log::urgent();
         let all: Vec<Arc<Coll>> = self.catalog().iter().flat_map(|c| c.colls.values().cloned()).collect();
         for c in all {
             let (mut t, mut from) = (0, 0);

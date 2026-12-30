@@ -2,7 +2,7 @@
 use crate::base::err::*;
 use crate::commands::cmd::{self, Cx, Kind};
 use crate::commands::table::Handler;
-use crate::engine::exec;
+use crate::language::sort_key;
 use crate::language::query::M;
 use crate::pipeline::docs;
 use crate::pipeline::parse::{self, At};
@@ -175,7 +175,7 @@ impl<'a> R<'a, '_> {
                 let path = crate::language::query::Path::new(key);
                 let mut v: Vec<V> = vec![];
                 for d in all_of(self.cx, &c, p, b)? {
-                    exec::values(&El { t: DOC, key: b"", v: &d }, &path.segs, &mut |x| {
+                    sort_key::values(&El { t: DOC, key: b"", v: &d }, &path.segs, &mut |x| {
                         if x.t != MISSING && x.t != UNDEF {
                             v.push(V::new(x.t, x.v));
                         }

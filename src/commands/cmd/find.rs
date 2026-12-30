@@ -8,6 +8,7 @@ use crate::commands::cmd::context::{Cx, list};
 use crate::commands::cmd::cursors::{Kind, open_cursor};
 use crate::commands::cmd::writes::fits;
 use crate::engine::exec::{self, Cursor, Query, find_any};
+use crate::language::sort_key;
 use crate::language::{expr, meta};
 use crate::language::project::{Proj, USE};
 use crate::language::query::{self, M};
@@ -347,7 +348,7 @@ pub(super) fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     };
     let fits = || if size.get() > MAX_DOC { err(17217, "distinct too big, 16mb cap") } else { Ok(true) };
     let mut take = |v: &El, segs: &[Box<[u8]>]| {
-        exec::values(v, segs, &mut |v| {
+        sort_key::values(v, segs, &mut |v| {
             if v.t != MISSING {
                 add(v);
             }

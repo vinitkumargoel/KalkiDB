@@ -1,5 +1,5 @@
 //! What goes in and comes out: JSON from arguments and files, and results as lines of it.
-use crate::language::ejson;
+use crate::types::ejson;
 use crate::terminal::cli::wire::Wire;
 use crate::terminal::cli::{Asked, BYTES, Done, Fail, LIMIT, REFUSED, fail, usage};
 use crate::types::bson::*;

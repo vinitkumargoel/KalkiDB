@@ -1,6 +1,5 @@
 pub mod about;
 pub mod admin;
-pub mod analyze;
 pub mod apply;
 pub mod auth;
 pub mod bulk;

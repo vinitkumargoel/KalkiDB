@@ -1,29 +1,11 @@
 # Uses that go up, against the order of the layers (docs/architecture.md), one section for each folder.
 # This list may only get shorter: take out the lines of what you have turned around, and add none.
 
-## types
-types::convert_bin -> language::acc
-types::convert_bin -> language::convert
-types::convert_bin -> language::ops
-types::json_text -> language::convert
-types::sum -> language::expr
-
-## language
-language::acc -> engine::exec
-language::meta -> engine::exec
-language::meta -> storage::index
-language::query -> engine::search
-language::query -> sharding::shard
-language::update -> storage::log
-
 ## storage
 
 ## engine
 
 ## commands
-commands::analyze -> sharding::cluster
-commands::analyze -> sharding::mesh
-commands::analyze -> sharding::router
 commands::bulk -> sharding::router
 commands::cmd -> network::news
 commands::cmd -> network::tls

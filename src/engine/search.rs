@@ -4,7 +4,7 @@ use crate::base::work;
 use crate::engine::exec::{MANY, Run, TRIES};
 use crate::engine::plan::{Range, after, implies};
 use crate::language::query::{Cmp, M, P};
-use crate::language::text::{self, Spec};
+use crate::language::text::{Find, Spec};
 use crate::storage::index::{Index, NO_RID};
 use crate::storage::log::Log;
 use crate::storage::spec::{Kind, Text, text_prefix, text_score, text_term};
@@ -14,45 +14,13 @@ use crate::types::collation;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// A `$text` of a filter.
-#[derive(Debug)]
-pub struct Find {
-    raw: V<'static>,
-    /// What it means for the text index of the collection it is asked of.
-    on: Option<(Arc<Spec>, text::Query)>,
-}
-impl Find {
-    pub fn parse(e: &El) -> Res<Find> {
-        text::Query::form(e)?;
-        Ok(Find { raw: V::new(e.t, e.v), on: None })
-    }
-    /// A document's score, if it matches.
-    pub fn score(&self, doc: &[u8]) -> Option<f64> {
-        let (spec, q) = self.on.as_ref()?;
-        let terms = text::terms(spec, doc).ok()?;
-        let mut sum = None;
-        for t in &q.lookup {
-            if let Some((_, s)) = terms.iter().find(|x| x.0 == *t) {
-                *sum.get_or_insert(0.0) += s;
-            }
-        }
-        sum.filter(|_| q.matches(spec, doc))
-    }
-    pub fn query(&self) -> Option<&text::Query> {
-        self.on.as_ref().map(|x| &x.1)
-    }
-    pub fn version(&self) -> i32 {
-        self.on.as_ref().map_or(3, |x| x.0.version as i32)
-    }
-}
 /// Reads the `$text` of a filter for the text index that `d` has.
 pub fn aim(d: &Data, m: &mut M) -> Res<()> {
     fn go(m: &mut M, spec: &Arc<Spec>) -> Res<()> {
         match m {
             M::And(v) | M::Or(v) | M::Xor(v) => v.iter_mut().try_for_each(|m| go(m, spec)),
-            M::Text(f) if !f.on.as_ref().is_some_and(|x| Arc::ptr_eq(&x.0, spec)) => {
-                let q = text::Query::parse(&f.raw.el(), spec)?;
-                *f = Arc::new(Find { raw: f.raw.clone(), on: Some((spec.clone(), q)) });
+            M::Text(f) if !f.meant_for(spec) => {
+                *f = Arc::new(f.aimed(spec)?);
                 Ok(())
             }
             _ => Ok(()),
@@ -93,7 +61,7 @@ pub struct Search {
 impl Search {
     /// The index, which must still be the one that was planned with.
     fn index<'a>(&self, d: &'a Data) -> Res<&'a Index> {
-        match d.idx.iter().find(|i| i.def.name == self.name && matches!(&i.def.kind, Kind::Text(t) if self.find.on.as_ref().is_some_and(|x| Arc::ptr_eq(&x.0, &t.spec)))) {
+        match d.idx.iter().find(|i| i.def.name == self.name && matches!(&i.def.kind, Kind::Text(t) if self.find.meant_for(&t.spec))) {
             Some(i) => Ok(i),
             None => err(crate::base::err::QUERY_PLAN_KILLED, format!("query plan killed :: index '{}' dropped", self.name)),
         }
@@ -101,7 +69,7 @@ impl Search {
 }
 /// The plan for the conjuncts of a filter, one of which is `find`.
 pub fn plan(d: &Data, find: &Arc<Find>, all: &[M], scored: bool) -> Option<Search> {
-    let spec = &find.on.as_ref()?.0;
+    let spec = find.spec()?;
     let (i, t): (&Index, &Text) = d.ready().find_map(|i| match &i.def.kind {
         Kind::Text(t) if Arc::ptr_eq(&t.spec, spec) => Some((i, &**t)),
         _ => None,
@@ -179,7 +147,7 @@ impl Hits {
             }
             return Ok(true);
         }
-        let Some((_, q)) = &s.find.on else { return Ok(true) };
+        let Some(q) = s.find.query() else { return Ok(true) };
         let (same, exact, sure) = (ver == d.ver, s.rest.has_expr(), q.index_only());
         if !same && !self.poor.is_empty() {
             self.take_back()?;
@@ -220,7 +188,7 @@ impl Hits {
                 let Some(now) = s.find.score(doc) else { continue };
                 self.fresh.insert(rid, now);
                 score = now;
-            } else if !sure && !s.find.on.as_ref().is_some_and(|(spec, q)| q.matches(spec, doc)) {
+            } else if !sure && !s.find.matches(doc) {
                 continue;
             }
             work::check()?;

@@ -37,6 +37,7 @@
 //! every core whenever the kernel writes a page back.
 
 mod append;
+mod copies;
 mod flush;
 mod history;
 mod known;
@@ -61,7 +62,7 @@ pub use append::Hashed;
 pub use history::{Point, Points, Snap};
 pub use known::sign;
 pub use map::{place_of, prefetch};
-pub use memory::{Asked, ago, ask, fetch, in_memory, millis, miss, missed, paced};
+pub use memory::{Asked, ago, ask, fetch, in_memory, millis, miss, missed, paced, urgent};
 pub use packed::alone;
 pub use patch::{LEAST, Patched, Tells, over_any};
 pub use record::{Place, Rec, Stamp, rec_size};
@@ -78,7 +79,7 @@ use packed::{PACKED, Packs, SHARED};
 use patch::{PATCHED, Patches, RESIZED};
 use record::NEVER;
 use std::io;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, RwLock};
@@ -224,6 +225,8 @@ pub struct Log {
     stripped: std::sync::Once,
     /// Full segments are being compressed.
     packing: AtomicBool,
+    /// The slots whose segments have a compressed copy. See copies.rs.
+    copies: Mutex<HashSet<usize>>,
     /// How far the file "list" says the log had got: sequence number, position.
     listed: Mutex<(u64, u64)>,
     /// How far it can say so by now. See owe().
@@ -331,6 +334,7 @@ impl Log {
             strips: Mutex::default(),
             stripped: std::sync::Once::new(),
             packing: AtomicBool::new(false),
+            copies: Mutex::default(),
             listed: Mutex::new((0, 0)),
             owed: Mutex::new(None),
             has_list: AtomicBool::new(false),

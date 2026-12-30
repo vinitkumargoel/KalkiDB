@@ -13,7 +13,7 @@ use crate::replication::repl::Repl;
 use crate::commands::status::Stats;
 use crate::base::sys;
 use crate::storage::store::{self, Db};
-use crate::{language::ejson, base::fail, storage::gate, pipeline::stages::out, commands::seen, commands::state, base::waits, base::work};
+use crate::{types::ejson, base::fail, storage::gate, pipeline::stages::out, commands::seen, commands::state, base::waits, base::work};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -300,7 +300,7 @@ impl Engine {
         r?
     }
     fn begin(path: PathBuf, options: Options, own: &'static Own) -> io::Result<Engine> {
-        table::bring(&[crate::replication::COMMANDS, crate::backups::COMMANDS, crate::doors::COMMANDS]);
+        table::bring(&[crate::replication::COMMANDS, crate::backups::COMMANDS, crate::sharding::analyze::COMMANDS, crate::doors::COMMANDS]);
         let dir = path.to_str().ok_or_else(|| io::Error::other("the directory's name is not UTF-8"))?;
         let known = Repl::known(dir)?;
         let set = known.or(options.transactions.then(|| SET.to_string()));

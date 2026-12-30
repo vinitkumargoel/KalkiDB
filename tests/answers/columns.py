@@ -127,14 +127,14 @@ def again(cs):
     global from_files, harmed
     from_files += cs[0].admin.command("serverStatus")["kalkidb"]["columnRowsFromFiles"]
     cs[0].close(); servers[0].signal(R.choice([signal.SIGTERM, signal.SIGKILL]))
-    for f in glob.glob(f"{servers[0].dir}/*.fld"):
+    for f in glob.glob(f"{servers[0].dir}/*.fld") + glob.glob(f"{servers[0].dir}/*.pak"):
         r, size = R.random(), os.path.getsize(f)
         if r < 0.1:
             with open(f, "r+b") as o:
                 o.seek(R.randrange(size)); b = o.read(1); o.seek(-1, 1); o.write(bytes([b[0] ^ 1 << R.randrange(8)]))
         elif r < 0.13: os.truncate(f, R.randrange(size))
         elif r < 0.16: os.remove(f)
-        elif r < 0.19: shutil.copy(R.choice(glob.glob(f"{servers[0].dir}/*.fld")), f + "x"); os.replace(f + "x", f)
+        elif r < 0.19: shutil.copy(R.choice(glob.glob(f"{servers[0].dir}/*{f[-4:]}")), f + "x"); os.replace(f + "x", f)
         harmed += r < 0.19
     assert servers[0].start(), servers[0].last_words(); cs[0] = client(0); cs[0].admin.command("ping")
 try:

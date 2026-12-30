@@ -1,10 +1,11 @@
 //! Operators that look for text and patterns: $regexMatch, $regexFind, $regexFindAll, $split, $replaceOne, $replaceAll.
 //! Also the operators on encrypted text, which run nowhere but in a client that encrypts.
-use crate::language::acc::show;
+use crate::types::build::EMPTY_ARRAY;
+use crate::types::show::computed;
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::language::expr::{self, Ctx, Ex};
-use crate::language::ops::{Call, EMPTY_ARRAY, Op, Read, Wrong, fault, named};
+use crate::language::ops::{Call, Op, Read, Wrong, fault, named};
 use crate::regexes::Regex;
 use crate::language::string::{add, count, width};
 use crate::types::search::find;
@@ -75,7 +76,7 @@ fn not_text(s: &[u8], e: &std::str::Utf8Error) -> String {
     };
     format!("UTF-8 error: {why}")
 }
-/// The last few patterns that came from documents, so that equal ones are read once.
+/// The last few patterns that came from documents, so that equal ones are read once. Each thread has its own, as a `Regex` here is not shared.
 fn compiled(op: &str, pat: &[u8], flags: &[u8]) -> Res<Rc<Regex>> {
     type Kept = (Vec<u8>, Vec<u8>, Rc<Regex>);
     thread_local!(static LAST: std::cell::RefCell<Vec<Kept>> = const { std::cell::RefCell::new(vec![]) });
@@ -307,7 +308,7 @@ fn replace<'a>(f: &'a Call, c: &Ctx<'a>, o: &mut Vec<u8>, all: bool) -> Res<bool
     let v = [f.args[0].eval(c)?, f.args[1].eval(c)?, f.args[2].eval(c)?];
     for (i, code, what) in [(0, 10503904, "'input' be a string"), (1, 10503903, "'find' be a string or regular expression"), (2, 10503902, "'replacement' be a string")] {
         if !v[i].is_nullish() && v[i].t != STR && !(i == 1 && v[i].t == REGEX) {
-            return err(code, format!("{} requires that {what}, found: {}", f.name(), show(&v[i].el())));
+            return err(code, format!("{} requires that {what}, found: {}", f.name(), computed(&v[i].el())));
         }
     }
     if v.iter().any(V::is_nullish) {

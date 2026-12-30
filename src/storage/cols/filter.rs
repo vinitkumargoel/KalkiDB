@@ -57,7 +57,7 @@ impl Told {
     const LONG: Duration = Duration::from_millis(30);
 }
 /// Rows that match for certain, and rows that may match.
-type Two = (u64, u64);
+pub(super) type Two = (u64, u64);
 pub(super) fn compile<'a>(s: &'a Store, m: &'a M, told: &mut Told) -> Res<Test<'a>> {
     let mut all = |v: &'a [M]| v.iter().map(|m| compile(s, m, told)).collect::<Res<Vec<_>>>();
     Ok(match m {
@@ -295,10 +295,15 @@ impl Test<'_> {
                 let sure = simd::among(c, bits);
                 (sure, sure | simd::eq16(c, ODD))
             }
-            Test::Whole(..) | Test::Real(..) => {
-                let mut one = [(0, 0)];
-                self.words(w, &mut one);
-                one[0]
+            Test::Whole(n, lo, hi, tags) => {
+                let mut one = [0];
+                whole(n, w, *lo, *hi, &mut one);
+                tagged(n, at, one[0], tags)
+            }
+            Test::Real(n, lo, hi, tags) => {
+                let mut one = [0];
+                real(n, w, *lo, *hi, &mut one);
+                tagged(n, at, one[0], tags)
             }
             Test::Each(n, p) => {
                 let (mut sure, mut odd) = (0, 0);

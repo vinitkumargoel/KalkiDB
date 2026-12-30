@@ -3,9 +3,9 @@
 //! give the same there, but their errors have other codes.
 use crate::language::acc_parse::fixed;
 use crate::language::acc::AccDef;
+use crate::language::context;
 use crate::types::bson::*;
 use crate::base::err::*;
-use std::cell::Cell;
 
 /// Operators that keep an expression out of the newer engine, unless they have a constant value.
 const OLD: &[&str] = &[
@@ -101,20 +101,13 @@ pub fn mark(p: &El, accs: &mut [AccDef]) -> Res<()> {
     Ok(())
 }
 
-thread_local! {
-    /// Are the expressions being read those of a stage that the newer engine runs?
-    static READING: Cell<bool> = const { Cell::new(false) };
-}
 /// Calls `read` with a place for the number of the stage that is being read; `can` says whether the newer engine may run it.
 pub fn reading<T>(p: &El, can: bool, read: impl FnOnce(&dyn Fn(usize)) -> T) -> T {
     let n = if can { span(p) } else { 0 };
-    let was = READING.get();
-    let t = read(&|i| READING.set(i < n));
-    READING.set(was);
-    t
+    context::slotted(|set| read(&|i| set(i < n)))
 }
 pub fn on() -> bool {
-    READING.get()
+    context::in_slots()
 }
 
 /// Errors of expressions: the code in the older engine, and code and text in the newer one, where {} is the operator.

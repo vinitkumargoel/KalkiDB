@@ -1,6 +1,7 @@
 //! $lookup: adds to each document those that it finds in another collection.
 use crate::base::{err::*, work::{self, Mem}};
-use crate::engine::{exec::values, join::{Asking, Join}};
+use crate::engine::join::{Asking, Join};
+use crate::language::sort_key::values;
 use crate::language::{args::{fields, path, variables}, expr::{self, Ex}, meta, query::{Cmp, M, P, Path, among}, rewrite::made};
 use crate::types::bson::*;
 use crate::pipeline::{agg::{Agg, nothing}, docs::{cut, each_doc}, elsewhere::{self, Given}, env::{Deep, Env}, memo::{MEMO, Memo, fickle}, parse::{At, In, named, nested}, stage::{Stage, far}, stages::{geonear::{self, GeoNear}, told}};

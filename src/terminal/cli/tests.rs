@@ -1,5 +1,5 @@
 use super::*;
-use crate::language::ejson;
+use crate::types::ejson;
 use crate::terminal::cli::look::note;
 use crate::terminal::cli::manage::index_name;
 use crate::terminal::cli::output::documents;

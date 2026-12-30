@@ -1,6 +1,8 @@
-//! The bytes and values by which documents are sorted.
+//! What documents are sorted by.
 use crate::base::err::*;
-use crate::language::query::Path;
+use crate::language::joint;
+use crate::language::meta;
+use crate::language::query::{Path, seg_index};
 use crate::types::bson::*;
 
 /// The bytes a sort compares.
@@ -10,8 +12,7 @@ pub fn sort_key(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()> {
     if let [(p, _)] = sort
         && p.placed()
     {
-        let k = crate::storage::index::sort_keys(doc, sort)?;
-        o.extend_from_slice(k.iter().min().map_or(&[][..], |k| k));
+        o.extend_from_slice(&joint::least_key(doc, sort)?);
         return Ok(());
     }
     if sort.len() > 1 {
@@ -27,16 +28,16 @@ pub fn sort_key(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()> {
         }
         if n > 1 || n == 1 && numbered {
             // fields inside one array are compared item by item, together
-            let k = match crate::storage::index::sort_keys(doc, sort) {
+            let k = match joint::least_key(doc, sort) {
                 Err(e) if e.code == CANNOT_INDEX_PARALLEL_ARRAYS => return bad("cannot sort with keys that are parallel arrays"),
                 k => k?,
             };
-            o.extend_from_slice(k.iter().min().map_or(&[][..], |k| k));
+            o.extend_from_slice(&k);
             return Ok(());
         }
     }
     for (p, desc) in sort {
-        if let Some(v) = p.segs.first().and_then(|s| crate::language::meta::sorted_by(s)) {
+        if let Some(v) = p.segs.first().and_then(|s| meta::sorted_by(s)) {
             encode_dir(&v.el(), *desc, o);
             continue;
         }
@@ -115,7 +116,7 @@ fn at_path(v: &El, segs: &[Box<[u8]>], open: bool, f: &mut dyn FnMut(&El)) {
             None => f(&El::MISSING),
         },
         (Some((s, rest)), ARRAY) => {
-            if let Some(e) = crate::language::query::seg_index(s).and_then(|i| iter(v.v).nth(i)) {
+            if let Some(e) = seg_index(s).and_then(|i| iter(v.v).nth(i)) {
                 if rest.is_empty() && !open {
                     return f(&e); // it counts as one value
                 }

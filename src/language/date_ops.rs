@@ -1,6 +1,8 @@
 //! Operators on dates.
+use crate::types::build::text;
+use crate::types::convert::to_date;
+use crate::types::show::computed;
 use crate::base::clock::civil;
-use crate::language::acc::show;
 use crate::types::bson::*;
 use crate::types::date::{self, Local, Unit};
 use crate::types::date_format::{Format, READ, WRITE};
@@ -207,7 +209,7 @@ fn bin(op: &str, v: &El) -> Res<i64> {
     match v.as_i64() {
         Some(n) if n > 0 => Ok(n),
         Some(n) => err(5439018, format!("{op} requires 'binSize' to be greater than 0, but got value {n}")),
-        None => err(5439017, format!("{op} requires 'binSize' to be a 64-bit integer, but got value '{}' of type {}", show(v), type_name(v.t))),
+        None => err(5439017, format!("{op} requires 'binSize' to be a 64-bit integer, but got value '{}' of type {}", computed(v), type_name(v.t))),
     }
 }
 const SUNDAY: i64 = 6;
@@ -221,7 +223,7 @@ fn format(op: &str, v: &El) -> Res<Format> {
     let (code, letters) = if op == "$dateToString" { (18533, WRITE) } else { (40684, READ) };
     match v.as_str().filter(|_| v.t == STR) {
         Some(s) => Format::parse(s, letters),
-        None => err(code, format!("{op} requires that 'format' be a string, found: {} with value {}", type_name(v.t), show(v))),
+        None => err(code, format!("{op} requires that 'format' be a string, found: {} with value {}", type_name(v.t), computed(v))),
     }
 }
 /// Looks at the value of one argument by itself.
@@ -239,15 +241,6 @@ pub fn check(op: &str, i: usize, v: &El) -> Res<()> {
         ("$dateDiff" | "$dateTrunc", _) => time(op, if op == "$dateTrunc" { "date" } else { ["startDate", "endDate"][i] }, v).map(drop),
         ("$dateFromParts", _) => whole(PARTS[i + 1], v).map(drop),
         _ => must_date(v).map(drop),
-    }
-}
-/// What counts as a date.
-pub fn to_date(e: &El) -> Option<i64> {
-    match e.t {
-        DATE => Some(e.millis()),
-        OID => Some(i32::from_be_bytes([e.v[0], e.v[1], e.v[2], e.v[3]]) as i64 * 1000),
-        TS => Some((rd64(e.v) >> 32) as i64 * 1000),
-        _ => None,
     }
 }
 fn must_date(e: &El) -> Res<i64> {
@@ -314,7 +307,7 @@ fn read_from_parts(op: &'static Op, e: &El) -> Res<Ex> {
     }
 }
 fn whole(name: &str, v: &El) -> Res<i64> {
-    v.as_i64().map_or_else(|| err(40515, format!("'{name}' must evaluate to an integer, found {} with value {}", type_name(v.t), show(v))), Ok)
+    v.as_i64().map_or_else(|| err(40515, format!("'{name}' must evaluate to an integer, found {} with value {}", type_name(v.t), computed(v))), Ok)
 }
 fn from_parts<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
     let a = Args::new(f, c);
@@ -377,11 +370,6 @@ fn to_string<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
     format.write(&t, &mut o)?;
     Ok(text(o))
 }
-/// Makes a string of what stands after 4 bytes for its length.
-pub fn text(mut o: Vec<u8>) -> V<'static> {
-    crate::language::ops::end_text(0, &mut o);
-    V::own(STR, o)
-}
 fn from_string<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
     let a = Args::new(f, c);
     let given = if f.has(1) && a.fixed.format.is_none() { a.of(1, format)? } else { None };
@@ -394,7 +382,7 @@ fn from_string<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
         if f.has(3) {
             return a.value(3);
         }
-        return err(CONVERSION_FAILURE, format!("$dateFromString requires that 'dateString' be a string, found: {} with value {}", type_name(v.t), show(&v.el())));
+        return err(CONVERSION_FAILURE, format!("$dateFromString requires that 'dateString' be a string, found: {} with value {}", type_name(v.t), computed(&v.el())));
     }
     let format = a.fixed.format.as_ref().or(given.as_ref());
     let Some(z) = zone.filter(|_| format.is_some() || !f.has(1)) else { return Ok(V::null()) };

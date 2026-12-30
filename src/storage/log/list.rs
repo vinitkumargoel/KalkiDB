@@ -182,6 +182,7 @@ impl Log {
         self.segs[slot].entries.store(0, Relaxed);
         self.unmap(slot)?;
         self.drop_strip(slot);
+        self.drop_copy(slot);
         self.tail.lock().unwrap().free.push(slot as u32);
         Ok(())
     }

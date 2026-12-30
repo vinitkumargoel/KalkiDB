@@ -1,7 +1,7 @@
 //! What of the data files is in memory, and reading ahead what will be needed from them.
 use crate::base::sys;
 use crate::types::bson::{hash_bytes, rd32};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::time::{Duration, Instant};
 use super::{Log, RHDR, SEG, Want, packed};
 use super::map::MAPPED;
@@ -41,6 +41,24 @@ pub(super) static PACE: AtomicU32 = AtomicU32::new(0);
 pub(super) const SLOW: u32 = 2000;
 /// What is read then around a document while memory has yet to fill: that takes hardly longer, and what is used together often lies together.
 pub(super) const AROUND: u64 = 128 << 10;
+/// How many documents were not there when somebody wanted them.
+pub(super) static LACKED: AtomicU64 = AtomicU64::new(0);
+/// So many read something from the disk now that somebody waits for, and that is a small part of what the background wants to read.
+static URGENT: AtomicUsize = AtomicUsize::new(0);
+/// While this lives, what is read ahead of time waits.
+pub struct Urgent(());
+pub fn urgent() -> Urgent {
+    URGENT.fetch_add(1, Relaxed);
+    Urgent(())
+}
+impl Drop for Urgent {
+    fn drop(&mut self) {
+        URGENT.fetch_sub(1, Relaxed);
+    }
+}
+pub(super) fn is_urgent() -> bool {
+    URGENT.load(Relaxed) > 0
+}
 /// Notes how long the disk took for one document.
 pub fn paced(took: Duration) {
     let (us, was) = (took.as_micros().clamp(1, 1 << 20) as u32, PACE.load(Relaxed));
@@ -237,6 +255,7 @@ impl Log {
     pub fn lacks(&self, off: u64, size: usize, want: &mut Want) -> bool {
         let there = self.there(off);
         if !there {
+            LACKED.fetch_add(1, Relaxed);
             let at = self.addr(off) as usize;
             let mut n = size.clamp(1, 1 << 20) + RHDR;
             if in_memory(at, RHDR) {

@@ -78,7 +78,7 @@ pub(super) fn command_shape(d: &[u8], values: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::language::ejson;
+    use crate::types::ejson;
     fn d(json: &str) -> Vec<u8> {
         ejson::read_document(json.as_bytes()).unwrap()
     }

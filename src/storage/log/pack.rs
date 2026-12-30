@@ -84,7 +84,7 @@ fn dictionary(from: &File, len: u64, starts: &dyn Fn(u64) -> usize, sum: shred::
 }
 
 /// Writes the packed form of a full segment's file into another one, and flushes it. None: it would hardly be smaller, or `stop` says so.
-pub(super) fn write(from: &File, to: &File, stop: impl Fn() -> bool, threads: usize, mut now: impl FnMut() -> usize, last: &Mutex<Last>) -> io::Result<Option<Pack>> {
+pub(super) fn write(from: &File, to: &File, stop: impl Fn() -> bool, threads: usize, mut now: impl FnMut() -> usize, last: &Mutex<Last>, flush: bool) -> io::Result<Option<Pack>> {
     let len = from.metadata()?.len();
     let mut h = header(from)?;
     let sum = sum_by(h[25]);
@@ -142,6 +142,8 @@ pub(super) fn write(from: &File, to: &File, stop: impl Fn() -> bool, threads: us
     h[32..40].copy_from_slice(&seal.to_le_bytes());
     to.write_all_at(&index, SHDR)?;
     to.write_all_at(&h, 0)?;
-    to.sync_all()?;
+    if flush {
+        to.sync_all()?;
+    }
     Pack::of(to, &h)
 }

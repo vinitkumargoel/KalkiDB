@@ -238,6 +238,25 @@ fn write_json(e: &El, o: &mut String) {
     o.push_str(&s);
 }
 
+/// A computed value as errors show it.
+pub fn computed(e: &El) -> String {
+    let list = |names: bool, open: &str, close: &str| {
+        let one = |x: El| if names { format!("{}: {}", String::from_utf8_lossy(x.key), computed(&x)) } else { computed(&x) };
+        format!("{open}{}{close}", e.items().map(one).collect::<Vec<_>>().join(", "))
+    };
+    match e.t {
+        MISSING => "MISSING".into(),
+        DOC => list(true, "{", "}"),
+        ARRAY => list(false, "[", "]"),
+        STR => format!("\"{}\"", String::from_utf8_lossy(e.str_bytes())),
+        DOUBLE => general(e.as_f64(), 6),
+        DATE | OID => to_string(e).unwrap_or("illegal date".into()),
+        BIN => format!("BinData({}, \"{}\")", e.v[4], e.v[5..].iter().map(|b| format!("{b:02X}")).collect::<String>()),
+        CODE => format!("Code(\"{}\")", String::from_utf8_lossy(e.str_bytes())),
+        _ => json(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::dec_string;

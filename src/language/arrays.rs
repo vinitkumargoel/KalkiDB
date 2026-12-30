@@ -1,6 +1,7 @@
 //! Operators that take arrays apart and put them together.
+use crate::types::show::computed;
 use crate::types::show::general;
-use crate::language::acc::{self, show};
+use crate::language::acc;
 use crate::language::acc_parse::few;
 use crate::types::bson::*;
 use crate::base::err::*;
@@ -204,7 +205,7 @@ fn range<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
             return err(codes[0], format!("$range requires a numeric {which} value, found value of type:{colon}{}", type_name(e.t)));
         }
         let which = if which == "ending" { format!("an {which}") } else { format!("a {which}") };
-        small(&e).map_or_else(|| err(codes[1], format!("$range requires {which} value that can be represented as a 32-bit integer, found value: {}", show(&e))), Ok)
+        small(&e).map_or_else(|| err(codes[1], format!("$range requires {which} value that can be represented as a 32-bit integer, found value: {}", computed(&e))), Ok)
     };
     let (from, to) = (f.args[0].eval(c)?, f.args[1].eval(c)?);
     let (from, to) = (number(from, [34443, 34444], "starting", " ")?, number(to, [34445, 34446], "ending", " ")?);
@@ -271,7 +272,7 @@ fn zip<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
             return Ok(V::null());
         }
         if v.t != ARRAY {
-            return err(34468, format!("$zip found a non-array expression in input: {}", show(&v.el())));
+            return err(34468, format!("$zip found a non-array expression in input: {}", computed(&v.el())));
         }
         work::spend(4 + v.b.len() / 8)?;
         all.push(v);
@@ -334,7 +335,7 @@ fn index_of<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
         let v = x.eval(c)?;
         let e = v.el();
         match small(&e) {
-            None => err(9711600, format!("$indexOfArrayrequires an integral {which} index, found a value of type: {}, with value: {}", type_name(e.t), show(&e))),
+            None => err(9711600, format!("$indexOfArrayrequires an integral {which} index, found a value of type: {}, with value: {}", type_name(e.t), computed(&e))),
             Some(n) if n < 0 => err(9711601, format!("$indexOfArray requires a nonnegative {which} index, found: {n}")),
             Some(n) => Ok(Some(n as usize)),
         }

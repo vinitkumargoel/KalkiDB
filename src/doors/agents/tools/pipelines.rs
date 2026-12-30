@@ -173,7 +173,7 @@ pub fn guard(c: &mut Call, db: &str, coll: &str, stages: &[Vec<u8>]) -> Res<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::language::ejson;
+    use crate::types::ejson;
     fn d(json: &str) -> Vec<u8> {
         ejson::read_document(json.as_bytes()).unwrap()
     }

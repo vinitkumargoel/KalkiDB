@@ -2,7 +2,7 @@
 use crate::base::err::*;
 use crate::base::work;
 use crate::commands::cmd::Server;
-use crate::engine::exec::sort_key;
+use crate::language::sort_key::sort_key;
 use crate::language::expr::SortSpec;
 use crate::language::geo::Near;
 use crate::language::meta;

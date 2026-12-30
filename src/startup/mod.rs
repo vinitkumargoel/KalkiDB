@@ -16,7 +16,7 @@ use crate::doors::{self, agents, dashboard, http, web_server};
 use crate::network::{net, tls::Tls, unread};
 use crate::pipeline::stages::out;
 use crate::replication::{self, repl::Repl};
-use crate::sharding::{afar, cluster, mesh, prepare, router, shard};
+use crate::sharding::{afar, analyze, cluster, mesh, prepare, router, shard};
 use crate::storage::{cols, log, store, store::Db};
 use crate::terminal::{cli, shell};
 use crate::types::bson::{DOC, El};
@@ -80,7 +80,7 @@ fn serve() {
         repair(&o.dir, to)
     }
     apply(&o);
-    table::bring(&[replication::COMMANDS, backups::COMMANDS, cluster::COMMANDS, shard::COMMANDS, router::COMMANDS, doors::COMMANDS]);
+    table::bring(&[replication::COMMANDS, backups::COMMANDS, analyze::COMMANDS, cluster::COMMANDS, shard::COMMANDS, router::COMMANDS, doors::COMMANDS]);
     if o.part == Part::Router {
         let _ = std::fs::remove_dir_all(&o.dir);
     }
@@ -218,6 +218,9 @@ fn files_in_background(o: &Options, srv: &Arc<Server>) {
     if o.compress {
         let at = srv.clone();
         std::thread::Builder::new().name("compress".into()).stack_size(1 << 20).spawn(move || at.db.log.shrink_loop()).unwrap_or_else(|e| bad(o, e));
+    } else if o.part != Part::Router {
+        let at = srv.clone();
+        _ = std::thread::Builder::new().name("copies".into()).stack_size(1 << 20).spawn(move || at.db.log.copy_loop());
     }
     if o.part != Part::Router && srv.db.log.narrow() {
         say('I', "STORAGE", &format!("this system gives a program less address space than others, so the data files can grow to {} GB here, not to 512", srv.db.log.most() >> 30));

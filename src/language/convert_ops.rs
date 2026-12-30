@@ -1,9 +1,9 @@
 //! Operators that convert values, tell their type, or make new ones.
-use crate::language::acc::show;
+use crate::types::show::computed;
 use crate::types::bson::*;
-use crate::language::convert::{How, convert};
+use crate::types::convert::{How, convert};
 use crate::types::convert_bin::{Format, UUID, no_format, takes_subtype};
-use crate::language::ejson::wrong;
+use crate::language::ejson_ops::wrong;
 use crate::base::err::*;
 use crate::language::expr::{Ctx, Ex};
 use crate::language::ops::{Call, Op, fault, list, named};
@@ -26,7 +26,7 @@ pub const OPS: &[Op] = &[
     Op::list("$subtype", 1, 1, |_, a| match a[0].t {
         BIN => Ok(V::i32(a[0].b[4] as i32)),
         _ if a[0].is_nullish() => Ok(V::null()),
-        _ => err(10389300, format!("Provided value: {}, does not have a subtype, but $subtype was used.", show(&a[0].el()))),
+        _ => err(10389300, format!("Provided value: {}, does not have a subtype, but $subtype was used.", computed(&a[0].el()))),
     }),
     Op::list("$tsSecond", 1, 1, |f, a| half(f, &a[0], 5687301, 32)),
     Op::list("$tsIncrement", 1, 1, |f, a| half(f, &a[0], 5687302, 0)),
@@ -161,7 +161,7 @@ fn settings<'a>(to: u8, arg: impl Fn(usize) -> Res<V<'a>>) -> Res<How> {
     }
     let text = |v: &V, name: &str, code: i32| match v.t {
         STR => Ok(v.el().text().into_owned()),
-        t => err(code, format!("$convert requires that '{name}' be a string, found: {} with value {}", type_name(t), show(&v.el()))),
+        t => err(code, format!("$convert requires that '{name}' be a string, found: {} with value {}", type_name(t), computed(&v.el()))),
     };
     if let Some(v) = given(FORMAT)? {
         let s = text(&v, "format", 4341114)?;

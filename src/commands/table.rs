@@ -5,7 +5,7 @@ use crate::base::cluster_part::{self, Part};
 use crate::base::err::Res;
 use crate::base::hash::xxh64;
 use crate::commands::cmd::Cx;
-use crate::commands::{admin, analyze, apply, cmd, failpoint, params, server, state, upkeep, users};
+use crate::commands::{admin, apply, cmd, failpoint, params, server, state, upkeep, users};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -223,7 +223,7 @@ struct Table {
 impl Table {
     /// The commands of this folder and those of `higher` ones.
     fn new(higher: &[&[Command]]) -> Table {
-        let own = [cmd::COMMANDS, admin::COMMANDS, analyze::COMMANDS, server::COMMANDS, users::COMMANDS, upkeep::COMMANDS, state::COMMANDS, apply::COMMANDS, failpoint::COMMANDS];
+        let own = [cmd::COMMANDS, admin::COMMANDS, server::COMMANDS, users::COMMANDS, upkeep::COMMANDS, state::COMMANDS, apply::COMMANDS, failpoint::COMMANDS];
         let mut t = Table { rows: own.iter().chain(higher).flat_map(|l| l.iter().copied()).collect(), names: HashMap::default() };
         for (i, c) in t.rows.iter_mut().enumerate() {
             c.place = server::place(c.name);

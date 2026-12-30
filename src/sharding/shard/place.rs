@@ -4,7 +4,7 @@ use crate::base::err::*;
 use crate::commands::cmd::{Cx, Server};
 use crate::commands::state;
 use crate::commands::table::WRITES;
-use crate::language::query::M;
+use crate::language::query::{self, M};
 use crate::pipeline::elsewhere::others;
 use crate::sharding::route::{Key, Route};
 use crate::types::bson::*;
@@ -27,17 +27,12 @@ impl std::fmt::Debug for Piece {
         f.write_str("part of a sharded collection")
     }
 }
-impl PartialEq for Piece {
-    fn eq(&self, _: &Piece) -> bool {
-        false
-    }
-}
-impl Piece {
-    /// Does every document here belong to it, as nothing came here from another shard?
-    pub fn all(&self) -> bool {
+impl query::Piece for Piece {
+    /// Has nothing come here from another shard?
+    fn all(&self) -> bool {
         matches!(self, Piece::Own(_, _, Some((s, n))) if s.came.load(Acquire) == *n)
     }
-    pub fn matches(&self, d: &[u8]) -> bool {
+    fn matches(&self, d: &[u8]) -> bool {
         match self {
             _ if self.all() => true,
             Piece::Own(r, me, _) => r.table.as_ref().is_none_or(|t| t.key.of(d).is_ok_and(|k| *t.at(&k).shard == **me)),
@@ -92,7 +87,7 @@ pub fn narrow(m: M) -> M {
     NOW.with_borrow(|n| match &n.only {
         // counted without a look at the documents, so none can come in meanwhile
         Some(Piece::Own(_, _, Some(_))) if n.counts && matches!(m, M::True) => m,
-        Some(p) => M::And(m.conjuncts().iter().cloned().chain([M::Part(p.clone())]).collect()),
+        Some(p) => M::And(m.conjuncts().iter().cloned().chain([M::Part(Arc::new(p.clone()))]).collect()),
         _ => m,
     })
 }

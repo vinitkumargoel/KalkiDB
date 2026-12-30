@@ -7,7 +7,7 @@ use crate::storage::log::Log;
 use crate::storage::store::Data;
 use super::{BLOCK, UNSURE, WORD, ZONE, simd};
 use super::column::Body;
-use super::filter::{Test, Told, compile};
+use super::filter::{Test, Told, Two, compile};
 use super::num::{NIL, NONE, Num, PLAIN, SHORT};
 use super::table::Store;
 
@@ -56,40 +56,49 @@ impl<'a> Pick<'a> {
         }
         Some(l)
     }
-    /// Gives the words of the rows from `from` up to `to`, with a bit for each match. The document decides where the columns can't.
-    /// Gives the number of documents there.
-    fn matches(&self, from: usize, to: usize, f: &mut dyn FnMut(usize, u64) -> Res<()>) -> Res<u64> {
-        let mut docs = 0;
-        let (mut said, mut at, end) = ([(0, 0); BLOCK], from / WORD, to.div_ceil(WORD));
+    /// Gives the words of the rows from `from` up to `to` that may hold a match: the word, the number of documents before it, the rows
+    /// with a document, and what the filter says of them. Gives the number of documents there.
+    #[inline]
+    fn words(&self, from: usize, to: usize, mut f: impl FnMut(usize, u64, u64, Two) -> Res<()>) -> Res<u64> {
+        let live = |w: usize| self.s.live[w] & within(w, from, to);
+        let (mut said, mut at, end, mut docs) = ([(0, 0); BLOCK], from / WORD, to.div_ceil(WORD), 0);
         while at < end {
             // a zone without a match needs no look at its rows
             if self.test.misses(at * WORD / ZONE) {
                 let next = ((at * WORD / ZONE + 1) * (ZONE / WORD)).min(end);
-                docs += (at..next).map(|w| (self.s.live[w] & within(w, from, to)).count_ones() as u64).sum::<u64>();
+                docs += (at..next).map(|w| live(w).count_ones() as u64).sum::<u64>();
                 work::spend(4 * (next - at))?;
                 at = next;
                 continue;
             }
             let said = &mut said[..(BLOCK - at % BLOCK).min(end - at)];
             self.test.words(at, said);
-            for (w, (sure, may)) in (at..).zip(&*said) {
-                let live = self.s.live[w] & within(w, from, to);
+            for (w, two) in (at..).zip(&*said) {
+                let live = live(w);
+                if live & two.1 != 0 {
+                    f(w, docs, live, *two)?;
+                }
                 docs += live.count_ones() as u64;
-                let (mut hits, mut ask) = (live & sure, live & may & !sure);
-                while ask != 0 {
-                    let i = ask.trailing_zeros() as usize;
-                    ask &= ask - 1;
-                    let Some(doc) = self.d.doc(self.log, (w * WORD + i) as u32) else { continue };
-                    work::spend(2)?;
-                    hits |= ((if self.exact { self.m.check(doc)? } else { self.m.matches(doc) }) as u64) << i;
-                }
-                work::spend(4)?;
-                if hits != 0 {
-                    f(w, hits)?;
-                }
             }
+            work::spend(4 * said.len())?;
             at += said.len();
         }
+        Ok(docs)
+    }
+    /// Gives the words of the rows from `from` up to `to`, with a bit for each match. The document decides where the columns can't.
+    /// Gives the number of documents there.
+    fn matches(&self, from: usize, to: usize, f: &mut dyn FnMut(usize, u64) -> Res<()>) -> Res<u64> {
+        let docs = self.words(from, to, |w, _, live, (sure, may)| {
+            let (mut hits, mut ask) = (live & sure, live & may & !sure);
+            while ask != 0 {
+                let i = ask.trailing_zeros() as usize;
+                ask &= ask - 1;
+                let Some(doc) = self.d.doc(self.log, (w * WORD + i) as u32) else { continue };
+                work::spend(2)?;
+                hits |= ((if self.exact { self.m.check(doc)? } else { self.m.matches(doc) }) as u64) << i;
+            }
+            if hits != 0 { f(w, hits) } else { Ok(()) }
+        })?;
         work::check()?;
         Ok(docs)
     }
@@ -115,19 +124,16 @@ impl<'a> Pick<'a> {
     }
     /// The records that may match, for whoever reads their documents, each with the number of documents up to it. Gives that of all.
     pub fn maybe(&self, from: usize, to: usize, out: &mut Vec<(u32, u32)>) -> Res<u32> {
-        let mut docs = 0;
-        for w in from / WORD..to.div_ceil(WORD) {
-            let live = self.s.live[w] & within(w, from, to);
-            let mut bits = live & self.test.word(w).1;
+        let docs = self.words(from, to, |w, docs, live, (_, may)| {
+            let mut bits = live & may;
             while bits != 0 {
                 let i = bits.trailing_zeros();
-                out.push(((w * WORD) as u32 + i, docs + (live << (63 - i)).count_ones()));
+                out.push(((w * WORD) as u32 + i, docs as u32 + (live << (63 - i)).count_ones()));
                 bits &= bits - 1;
             }
-            docs += live.count_ones();
-        }
-        work::spend((to - from) / 16 + 1)?;
-        Ok(docs)
+            Ok(())
+        })?;
+        Ok(docs as u32)
     }
 }
 #[inline]

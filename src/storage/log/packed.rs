@@ -17,6 +17,7 @@ use crate::types::bson::{hash_bytes, rd32, rd64};
 use std::io;
 use std::fs::File;
 use std::io::Read;
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
 use std::time::{Duration, Instant};
@@ -81,6 +82,8 @@ pub(super) struct Pack {
     pub(super) size: u64,
     /// The disk took long for a block.
     slow: AtomicBool,
+    /// It is a copy (copies.rs) of the segment in this file, which has what can't be read here.
+    beside: Option<PathBuf>,
 }
 /// The dictionary of a packed file, which is only read when a block is wanted.
 struct Shared {
@@ -145,7 +148,12 @@ impl Pack {
             (next - n as u64, n, rd64(&e[4..]))
         });
         let at = at.collect();
-        Ok(Some(Pack { file: file.try_clone()?, at, span: BLOCKS / blocks, dict, len, size: next, slow: AtomicBool::new(FAR.load(Relaxed)) }))
+        Ok(Some(Pack { file: file.try_clone()?, at, span: BLOCKS / blocks, dict, len, size: next, slow: AtomicBool::new(FAR.load(Relaxed)), beside: None }))
+    }
+    pub(super) fn beside(self, plain: PathBuf) -> Pack {
+        FAR.store(true, Relaxed);
+        self.slow.store(true, Relaxed);
+        Pack { beside: Some(plain), ..self }
     }
     /// Unpacks a block for one reader, at least the record that the byte `enough` belongs to, with an end that may be anywhere behind that.
     /// `wait`: also when the disk has to be read. False: it would have to.
@@ -176,6 +184,14 @@ impl Pack {
     }
     /// Unpacks a block. What lies behind the end of the segment is zero.
     fn read(&self, block: usize, sum: shred::Sum, out: &mut Vec<u8>) -> io::Result<()> {
+        let r = self.read_here(block, sum, out);
+        let (Err(_), Some(plain)) = (&r, &self.beside) else { return r };
+        out.clear();
+        out.resize(BLOCK as usize, 0);
+        let at = block as u64 * BLOCK;
+        File::open(plain)?.read_exact_at(&mut out[..self.len.saturating_sub(at).min(BLOCK) as usize], at)
+    }
+    fn read_here(&self, block: usize, sum: shred::Sum, out: &mut Vec<u8>) -> io::Result<()> {
         out.clear();
         let (at, n, seal) = self.at[block / self.span];
         let (first, size) = ((block / self.span * self.span) as u64 * BLOCK, self.span as u64 * BLOCK);
@@ -499,8 +515,8 @@ impl Packs {
     pub(super) fn keeps(&self, slot: usize) -> bool {
         self.is_packed(slot) && self.divide().1
     }
-    pub(super) fn sizes(&self) -> [u64; 2] {
-        let all = (0..self.on.len()).filter(|s| self.is_packed(*s)).filter_map(|s| self.files[s].read().unwrap().as_ref().map(|p| [p.0.len, p.0.size]));
+    pub(super) fn sizes(&self, which: impl Fn(usize) -> bool) -> [u64; 2] {
+        let all = (0..self.on.len()).filter(|s| self.is_packed(*s) && which(*s)).filter_map(|s| self.files[s].read().unwrap().as_ref().map(|p| [p.0.len, p.0.size]));
         all.fold([0, 0], |a, b| [a[0] + b[0], a[1] + b[1]])
     }
     fn room(&self, slot: usize) -> &File {
@@ -577,7 +593,7 @@ impl Packs {
     /// disk with an arm a hundred times as long. With such a disk they do so too if only a part of them fits: a cached byte of them
     /// stands for several of what is unpacked.
     fn divide(&self) -> (u64, bool) {
-        let (all, files) = (work::machine(), self.sizes()[1]);
+        let (all, files) = (work::machine(), self.sizes(|_| true)[1]);
         if cfg!(feature = "tiny-segments") {
             return (files, true);
         }
@@ -605,8 +621,9 @@ impl Packs {
         if !fits && again {
             return;
         }
-        // In between the arm goes to where queries need it. So it gets much at a time, but not more than they can wait for.
-        const LOT: u64 = 8 << 20;
+        // In between the arm goes to where queries need it. So it gets much at a time, but not more than they can wait for: until all is
+        // there, each document costs them ten times as much as later.
+        const LOT: u64 = 32 << 20;
         let mut b = vec![0; 1 << 20];
         for slot in (0..self.on.len()).filter(|s| self.is_packed(*s)) {
             let Some((pack, _)) = self.files[slot].read().unwrap().clone() else { continue };
@@ -614,6 +631,9 @@ impl Packs {
             // (a fault is told when somebody needs the block)
             while !self.closed.load(Relaxed) && at < pack.size && left > 0 {
                 if at % LOT == 0 {
+                    while super::memory::is_urgent() && !self.closed.load(Relaxed) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                     (0..LOT).step_by(b.len()).for_each(|i| sys::read_soon(&pack.file, at + i, b.len() as u64));
                 }
                 let Ok(n @ 1..) = pack.file.read_at(&mut b, at) else { break };
@@ -904,7 +924,7 @@ impl Packs {
             let mut had = 0;
             loop {
                 std::thread::park();
-                let (now, start) = (me.sizes()[1], Instant::now());
+                let (now, start) = (me.sizes(|_| true)[1], Instant::now());
                 me.warm(now == had);
                 // Files that have to be read again and again have no room after all: that may take a tenth of the disk's time, not more.
                 // While there are ever more, at a start, the next time is soon.

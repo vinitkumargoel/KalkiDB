@@ -2,12 +2,12 @@
 //!
 //! MongoDB has two engines for them, which agree except for the order among equal values, which of several equal numbers
 //! $min and $max give, the last digit of a few averages, and the text of errors. `AccDef::slots` tells which one it uses.
-use crate::types::show;
+use crate::types::show::computed;
 use crate::language::acc_parse::{fixed, ranks};
 use crate::base::hash::ByHash;
 use crate::types::bson::*;
 use crate::base::err::*;
-use crate::engine::exec::sort_key;
+use crate::language::sort_key::sort_key;
 use crate::language::expr::{self, Ctx, Ex, SortSpec};
 use crate::base::heap;
 use crate::language::js_use;
@@ -487,7 +487,7 @@ impl AccDef {
             NULL | MISSING | UNDEF => return Ok(0),
             DOC => {}
             _ if self.slots => return err(5911200, "$mergeObjects only supports objects"),
-            _ => return err(40400, format!("$mergeObjects requires object inputs, but input {} is of type {}", show(&v.el()), type_name(v.t))),
+            _ => return err(40400, format!("$mergeObjects requires object inputs, but input {} is of type {}", computed(&v.el()), type_name(v.t))),
         }
         let mut grew = 0;
         if let St::Doc(d, copied) = s {
@@ -635,7 +635,7 @@ impl AccDef {
             ARRAY => Ok(iter(&v.b)),
             MISSING => Ok(iter(EMPTY)),
             _ if self.slots => err(TYPE, format!("Expected new value for {name} to be an array")),
-            _ => err(TYPE, format!("{name} requires array inputs, but input {} is of type {}", show(&v.el()), type_name(v.t))),
+            _ => err(TYPE, format!("{name} requires array inputs, but input {} is of type {}", computed(&v.el()), type_name(v.t))),
         }
     }
     pub fn finish(&self, s: &mut St) -> Res<V<'static>> {
@@ -694,35 +694,17 @@ pub fn many(e: &El) -> Res<usize> {
     match e.as_i64() {
         Some(n) if n > 0 => Ok(n as usize),
         Some(n) => err(5787908, format!("'n' must be greater than 0, found {n}")),
-        None => err(if e.is_num() { 5787903 } else { 5787902 }, format!("Value for 'n' must be of integral type, but found {}", show(e))),
+        None => err(if e.is_num() { 5787903 } else { 5787902 }, format!("Value for 'n' must be of integral type, but found {}", computed(e))),
     }
 }
 /// Refuses numbers that are too large for a long.
 pub fn in_range(e: &El) -> Res<()> {
     if matches!(e.t, DOUBLE | DEC) && e.as_i64().is_none() && !(-9223372036854775808.0..9223372036854775808.0).contains(&e.as_f64()) {
-        return err(31109, format!("Can't coerce out of range {} {} to long", if e.t == DEC { "decimal value" } else { "value" }, show(e)));
+        return err(31109, format!("Can't coerce out of range {} {} to long", if e.t == DEC { "decimal value" } else { "value" }, computed(e)));
     }
     Ok(())
 }
 
-/// A computed value as errors show it.
-pub fn show(e: &El) -> String {
-    let list = |names: bool, open: &str, close: &str| {
-        let one = |x: El| if names { format!("{}: {}", String::from_utf8_lossy(x.key), show(&x)) } else { show(&x) };
-        format!("{open}{}{close}", e.items().map(one).collect::<Vec<_>>().join(", "))
-    };
-    match e.t {
-        MISSING => "MISSING".into(),
-        DOC => list(true, "{", "}"),
-        ARRAY => list(false, "[", "]"),
-        STR => format!("\"{}\"", String::from_utf8_lossy(e.str_bytes())),
-        DOUBLE => show::general(e.as_f64(), 6),
-        DATE | OID => show::to_string(e).unwrap_or("illegal date".into()),
-        BIN => format!("BinData({}, \"{}\")", e.v[4], e.v[5..].iter().map(|b| format!("{b:02X}")).collect::<String>()),
-        CODE => format!("Code(\"{}\")", String::from_utf8_lossy(e.str_bytes())),
-        _ => show::json(e),
-    }
-}
 
 #[cfg(test)]
 mod tests {

@@ -36,6 +36,7 @@ impl Log {
     pub fn shrink_loop(&self) {
         // Before the next line, as those who unpack for clients must not be as patient. An error comes again with the first segment.
         _ = self.packs.begin();
+        self.drop_copies();
         // Whoever serves a client goes first. The threads that this one starts are as patient.
         sys::patient(19);
         let (mut done, mut told) = (HashSet::new(), false);
@@ -90,7 +91,7 @@ impl Log {
         used(&self.segs[newest]) >= LEAST && self.segs.iter().enumerate().filter(|(i, s)| few(*i, s)).count() < EARLY
     }
     /// The oldest segment that is full, on disk and not about to be cleaned away, and how many there are.
-    fn next_to_shrink(&self, done: &HashSet<u64>) -> Option<(usize, u64, usize)> {
+    pub(super) fn next_to_shrink(&self, done: &HashSet<u64>) -> Option<(usize, u64, usize)> {
         let sure = self.listed.lock().unwrap().0;
         let all = self.segs.iter().enumerate().map(|(i, s)| (i, s, s.seq.load(Acquire)));
         let full = all.filter(|(i, s, seq)| *seq != 0 && *seq < sure && !done.contains(seq) && !self.packs.is_packed(*i) && s.live.load(Relaxed) > s.used.load(Relaxed) / 2);
@@ -129,7 +130,7 @@ impl Log {
                 }
                 if !behind && since.is_some_and(|t: Instant| t.elapsed() < PAUSE) { 1 } else { threads }
             };
-            let done = private(&new).and_then(|to| pack::write(&file, &to, stop, threads, now, &self.packs.last));
+            let done = private(&new).and_then(|to| pack::write(&file, &to, stop, threads, now, &self.packs.last, true));
             let mut failed = None;
             match done {
                 Ok(Some(pack)) => {

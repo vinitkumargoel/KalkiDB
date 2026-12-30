@@ -2,7 +2,7 @@
 use super::{ask_password, edit, put_text, show};
 use crate::base::err::*;
 use crate::base::work;
-use crate::language::ejson;
+use crate::types::ejson;
 use crate::scripts::library::{self, Class, Spec, array, f, global};
 use crate::scripts::parse::Parser;
 use crate::scripts::program;

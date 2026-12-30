@@ -2,8 +2,8 @@
 use crate::types::{bson::*, show};
 use crate::pipeline::{agg::Agg, docs::self, elsewhere, env::{Deep, Env}, memo::Memo, parse::{At, named}, stage::{Need, Sink, Stage, Step}};
 use crate::base::{err::*, work::{self, Mem}};
-use crate::engine::{exec::{Cursor, Query, find_any, values}, join::State, plan::Access};
-use crate::language::{args::path, expr::{self, Ex}, query::{self, M, Path}, rewrite::made};
+use crate::engine::{exec::{Cursor, Query, find_any}, join::State, plan::Access};
+use crate::language::{args::path, expr::{self, Ex}, query::{self, M, Path}, rewrite::made, sort_key::values};
 use crate::storage::{mvcc::Seen, store::Coll};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};

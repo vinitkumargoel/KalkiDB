@@ -2,7 +2,7 @@
 use crate::types::bson::*;
 use crate::types::convert_bin::{self, Format};
 use crate::types::date_format::put_iso;
-use crate::language::date_ops::{text, to_date};
+use crate::types::build::text;
 use crate::types::date_text;
 use crate::types::dec::{DIGITS, Dec, EMIN};
 use crate::base::err::*;
@@ -57,7 +57,7 @@ pub fn convert<'a>(v: V<'a>, how: &How) -> Res<V<'a>> {
         (DATE, _) => V::date(to_date(&e).map_or_else(|| unsupported(v.t, DATE), Ok)?),
         (OID, STR) => V::new(OID, &object_id(e.str_bytes())?),
         (BIN, _) => convert_bin::make(&e, how)?,
-        (ARRAY, BIN) => convert_bin::array(&e, how.big)?,
+        (ARRAY, BIN) => convert_bin::unpack(&e, how.big)?,
         (ARRAY | DOC, STR) => json_text::read(e.str_bytes(), how.to)?,
         (to, t) => return unsupported(t, to),
     })
@@ -84,6 +84,16 @@ fn string(e: &El, how: &How) -> Res<V<'static>> {
         _ => put_text(e, &mut o)?,
     }
     Ok(text(o))
+}
+/// What counts as a date.
+#[inline]
+pub fn to_date(e: &El) -> Option<i64> {
+    match e.t {
+        DATE => Some(e.millis()),
+        OID => Some(i32::from_be_bytes([e.v[0], e.v[1], e.v[2], e.v[3]]) as i64 * 1000),
+        TS => Some((rd64(e.v) >> 32) as i64 * 1000),
+        _ => None,
+    }
 }
 /// A value of any type as text.
 pub fn put_text(e: &El, o: &mut Vec<u8>) -> Res<()> {

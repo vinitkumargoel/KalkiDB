@@ -1,6 +1,6 @@
 //! Documents on their way through a pipeline.
 use crate::base::err::*;
-use crate::engine::exec::sort_key;
+use crate::language::sort_key::sort_key;
 use crate::language::{meta, query::Path};
 use crate::types::bson::*;
 

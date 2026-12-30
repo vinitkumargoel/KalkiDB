@@ -5,7 +5,7 @@ use crate::engine::exec::document::told;
 use crate::engine::exec::planning::used;
 use crate::engine::exec::run::Run;
 use crate::engine::exec::scan::{At, CHUNK, Scan};
-use crate::engine::exec::sort_key::sort_key;
+use crate::language::sort_key::sort_key;
 use crate::engine::exec::sorter::Sorter;
 use crate::engine::plan::{self, Access, Other};
 use crate::language::meta;

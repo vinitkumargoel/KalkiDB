@@ -231,7 +231,7 @@ pub fn list(a: &Agent) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::language::ejson;
+    use crate::types::ejson;
     #[test]
     fn descriptions_are_json() {
         for t in TOOLS {

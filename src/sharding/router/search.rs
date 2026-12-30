@@ -2,7 +2,7 @@
 use crate::base::err::*;
 use crate::base::work;
 use crate::commands::cmd::{self, Cx};
-use crate::engine::exec::sort_key;
+use crate::language::sort_key::sort_key;
 use crate::language::expr;
 use crate::language::update::Update;
 use crate::sharding::mesh::{self, Mesh};

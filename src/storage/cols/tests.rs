@@ -90,7 +90,9 @@ fn values_have_the_order_of_a_sort() {
             o.raw(v.t, "a".as_bytes(), &v.b);
         }
         o.end(d);
-        crate::storage::index::sort_keys(&o, &[(Path::new("a"), down)]).unwrap().into_iter().min()
+        let mut k = vec![];
+        crate::language::sort_key::sort_key(&o, &[(Path::new("a"), down)], &mut k).unwrap();
+        k
     };
     for odd in [V::null(), V { t: MINKEY, b: vec![].into() }, V { t: UNDEF, b: vec![].into() }, V::array(vec![V::i32(1)])] {
         let mut d = Dict::new();
