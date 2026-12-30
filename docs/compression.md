@@ -51,10 +51,10 @@ belongs to time series, in the way that is described above. In a test with 2 mil
 
 Compressing uses one core while clients write, and all but one when they pause or 64 full files (4 GB) wait. It has the lowest priority, so whoever serves clients goes first. While a file is compressed, up to 64 MB more are needed on the disk.
 
-Documents are unpacked when they are asked for, 32 KB at a time, and stay in memory in up to half of what the machine or container has. As long as what is in use fits there, reads are hardly slower than without
-compression. Beyond that, each document that is not there takes about 0.05 ms of a core to unpack.
+Documents are unpacked when they are asked for, 32 KB at a time, and stay in memory in up to half of what the machine or container has, or up to three quarters where that leaves room for the data files and
+everything else. As long as what is in use fits there, reads are hardly slower than without compression. Beyond that, each document that is not there takes about 0.05 ms of a core to unpack.
 
-So the cost is largest while the data as it was would fit in memory, but not in half of it, and small when there is far more data than memory, as then less has to come from the disk.
+So the cost is largest while the data as it was would fit in memory, but not in the part for unpacked documents, and small when there is far more data than memory, as then less has to come from the disk.
 Requests a second with 2 cores and 4 GB of memory, one run each on 29 December 2026, documents of 291 bytes:
 
 | | 10 million: not compressed | `--compress` | MongoDB | 30 million: not compressed | `--compress` | MongoDB |
