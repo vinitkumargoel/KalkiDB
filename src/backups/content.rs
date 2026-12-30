@@ -32,6 +32,7 @@ const NAMES: usize = 20;
 /// The collections whose documents name content, in the field c.
 const CARDS: &str = "kalkidb_files.objects";
 const PARTS: &str = "kalkidb_files.parts";
+const VERSIONS: &str = "kalkidb_files.versions";
 
 /// What the list says: volumes, and how many bytes of each are needed at least.
 pub(super) type Listed = BTreeMap<u64, u64>;
@@ -202,7 +203,7 @@ fn each<T: Sync>(all: &[T], f: impl Fn(&T) -> io::Result<()> + Sync) -> io::Resu
 
 /// Goes through the documents that name content.
 fn cards(db: &Db, mut f: impl FnMut(&str, &[u8]) -> Res<()>) -> Res<()> {
-    for ns in [CARDS, PARTS] {
+    for ns in [CARDS, PARTS, VERSIONS] {
         let Some(c) = db.coll(ns)? else { continue };
         let d = c.look()?;
         for doc in d.ids.all().filter_map(|r| d.doc(&db.log, r)) {
@@ -232,7 +233,11 @@ fn needed(db: &Db) -> Res<Vec<(Id, u64)>> {
 fn title(ns: &str, d: &[u8]) -> String {
     match ns {
         PARTS => format!("part {} of an upload that has not ended", opt_int(d, "n", 0)),
-        _ => format!("{}/{}", opt_str(d, "b").unwrap_or(""), opt_str(d, "k").unwrap_or("")),
+        _ => {
+            // (each on a line of its own, and an old version may be hurt while the file itself is whole)
+            let version = opt_str(d, "v").filter(|_| ns == VERSIONS).map_or(String::new(), |v| format!(" (version {})", if v.is_empty() { "null" } else { v }));
+            format!("{}/{}{version}", opt_str(d, "b").unwrap_or(""), opt_str(d, "k").unwrap_or(""))
+        }
     }
 }
 /// Reads all that is needed. Gives what is missing or damaged.

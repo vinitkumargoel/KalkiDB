@@ -1,9 +1,9 @@
 //! Buckets: making, deleting and listing them, and the settings that programs ask for.
 use super::keys::Level;
 use super::list::{most, token, untoken};
-use super::no::{No, invalid, no, no_bucket, no_key, not_here};
+use super::no::{No, invalid, no, no_bucket, not_here};
 use super::xml::{all as elements, body as rest, page, put};
-use super::{Call, cors, dates, events, lifecycle, list, plain, public, tags, versions};
+use super::{Call, cors, dates, events, lifecycle, plain, public, tags, versions};
 use crate::doors::web_server::{Answer, Method};
 
 /// Everything belongs to the server: keys are no owners.
@@ -72,7 +72,7 @@ pub fn remove(c: &mut Call) -> Result<Answer, No> {
     c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
     rest(c)?;
     if !c.files.remove_bucket(&c.bucket)? {
-        return Err(no("409 Conflict", "BucketNotEmpty", "There are files in this bucket."));
+        return Err(no("409 Conflict", "BucketNotEmpty", "There are files in this bucket, or old versions of files."));
     }
     Ok(plain("204 No Content", String::new()))
 }
@@ -95,7 +95,6 @@ pub fn settings(c: &mut Call) -> Result<Answer, No> {
 /// The settings that have no file of their own.
 pub fn usual(c: &mut Call) -> Result<Answer, No> {
     match (c.r.method, c.about) {
-        (Method::Get | Method::Head, "versions") => list::versions(c),
         (Method::Get | Method::Head, "cors") => cors::get_rules(c),
         (Method::Put, "cors") => cors::put(c),
         (Method::Delete, "cors") => cors::remove(c),
@@ -104,14 +103,6 @@ pub fn usual(c: &mut Call) -> Result<Answer, No> {
             setting(c.about)
         }
         (Method::Put, "acl") => acl(c),
-        (Method::Put, "versioning") => {
-            // (switching off what is off is no change)
-            let body = rest(c)?;
-            if elements(&body, "Status")[..] != ["Suspended"] {
-                return Err(not_here("versions of files"));
-            }
-            Ok(plain("200 OK", String::new()))
-        }
         (Method::Delete, "tagging" | "policy" | "lifecycle" | "website" | "encryption" | "replication" | "ownershipControls" | "publicAccessBlock") => nothing_to_delete(c),
         _ => Err(not_here(&format!("the setting {} of a bucket", c.about))),
     }
@@ -122,7 +113,6 @@ fn setting(about: &str) -> Result<Answer, No> {
     match about {
         // (S3 names its first region with nothing)
         "location" => Ok(page("LocationConstraint", "")),
-        "versioning" => Ok(page("VersioningConfiguration", "")),
         "logging" => Ok(page("BucketLoggingStatus", "")),
         "notification" => Ok(page("NotificationConfiguration", "")),
         "accelerate" => Ok(page("AccelerateConfiguration", "")),
@@ -159,7 +149,7 @@ fn nothing_to_delete(c: &mut Call) -> Result<Answer, No> {
 }
 /// The same for a file.
 pub fn of_file(c: &mut Call) -> Result<Answer, No> {
-    let card = c.files.card(&c.bucket, &c.key)?.ok_or_else(no_key)?;
+    let card = versions::find(&mut c.files, &c.bucket, &c.key, c.q.get("versionId"))?;
     match (c.r.method, c.about) {
         (Method::Get | Method::Head, about) => {
             rest(c)?;

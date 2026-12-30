@@ -287,6 +287,11 @@ impl Files {
 
     // ---- the setting ----
 
+    /// Does this bucket keep versions? An error with NS_NOT_FOUND: there is no such bucket.
+    pub fn keeps(&mut self, bucket: &str) -> Res<Keep> {
+        self.bucket(bucket)?.map_or_else(|| err(NS_NOT_FOUND, "there is no bucket with this name"), |b| Ok(Keep::of(&b)))
+    }
+
     /// Has a bucket keep the files that are replaced and deleted from now on, or keep no more of them. False: there is no such bucket.
     pub fn set_versions(&mut self, bucket: &str, on: bool) -> Res<bool> {
         let index = |name: &str, last: &str, way: i32, unique: bool| {
