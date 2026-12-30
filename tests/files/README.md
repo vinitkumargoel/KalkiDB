@@ -8,12 +8,14 @@ cargo build --features tiny-segments                       # small volumes, so t
 python3 tests/files/run.py target/debug/kalkidb            # all, several at a time; --long takes an hour instead of minutes
 python3 tests/files/run.py target/debug/kalkidb crash      # one of them
 KALKIDB=target/debug/kalkidb python3 tests/files/crash.py 600 17     # directly, here 600 seconds with the seed 17
+KALKIDB_OPTIONS=--compress python3 tests/files/run.py target/debug/kalkidb   # all of them with an option for each server
 ```
 
 | Test | What it does |
 | --- | --- |
 | `basic.py` | storing, reading, replacing and deleting, and a kill |
 | `objects.py` | parts of files, conditions, headers, copies, many deletes, and writes that the other members don't confirm |
+| `pictures.py` | JPG and PDF files with `--compress`: whole, in parts, from the middle, copied, replaced, deleted, by a link, after kills and starts, and what PDFs share is stored once. Takes a folder with your own files |
 | `uploads.py` | uploads in parts: any order, twice, given up, at once, 10,000 parts, kills |
 | `honest.py` | every action and every parameter of S3 that boto3 knows is done or refused, never passed over in silence. Whoever adds one moves it from `REFUSED` to `DONE` there |
 | `rename.py` | new names for files, with kills, among writers and readers, and on three members |

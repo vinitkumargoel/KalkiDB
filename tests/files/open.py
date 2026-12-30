@@ -36,7 +36,7 @@ try:
             same(s)
             assert status(s) == before, (status(s), before)
         if before["volumes"] > 1:
-            assert all(open(v, "rb").read()[-48:-40] == b"KALKILST" for v in sorted(glob.glob(data + "/files/*.vol"))[:-1])
+            assert all(open(v, "rb").read()[-48:-40] in (b"KALKILST", b"KALKILS2") for v in sorted(glob.glob(data + "/files/*.vol"))[:-1])
     # damage in the content of one file, in the first volume
     volume = sorted(glob.glob(data + "/files/*.vol"))[0]
     bad = next(k for k, b in files.items() if len(b) == 5_000)
