@@ -2,6 +2,7 @@
 use crate::base::err::*;
 use crate::storage::runs::{Runs, SORT_MEM, share};
 use crate::base::work::Mem;
+use crate::engine::exec::ranks::Found;
 use crate::engine::exec::run::Run;
 use crate::storage::log::Log;
 
@@ -9,7 +10,7 @@ use crate::storage::log::Log;
 pub(super) struct Sorter<'a> {
     log: &'a Log,
     top: usize,
-    items: Vec<(Box<[u8]>, u32)>,
+    items: Vec<(Box<[u8]>, Found)>,
     /// The bytes these take.
     size: usize,
     /// No key after this one is wanted.
@@ -32,12 +33,12 @@ impl Sorter<'_> {
         Sorter { log, top, items: vec![], size: 0, worst: None, held, runs: None, most: share(), bounded: !run.on_disk && !near }
     }
     #[inline(always)]
-    pub(super) fn add(&mut self, key: &[u8], rid: u32) -> Res<()> {
+    pub(super) fn add(&mut self, key: &[u8], found: Found) -> Res<()> {
         if self.worst.as_ref().is_some_and(|w| *key > w[..]) {
             return Ok(());
         }
         self.size += key.len() + 40;
-        self.items.push((key.into(), rid));
+        self.items.push((key.into(), found));
         if self.top < 100_000 && self.items.len() > self.top * 2 + 256 {
             self.items.select_nth_unstable(self.top);
             self.items.truncate(self.top + 1);
@@ -54,7 +55,7 @@ impl Sorter<'_> {
     }
     /// Has the memory counted that it takes now.
     fn weigh(&mut self) -> Res<()> {
-        self.held.set(self.size.max(self.items.capacity() * size_of::<(Box<[u8]>, u32)>()))
+        self.held.set(self.size.max(self.items.capacity() * size_of::<(Box<[u8]>, Found)>()))
     }
     /// Goes to disk if that is due. For when no lock is held.
     pub(super) fn relieve(&mut self, run: &mut Run) -> Res<()> {
@@ -72,12 +73,12 @@ impl Sorter<'_> {
     }
     fn spill(&mut self) -> Res<()> {
         self.items.sort_unstable();
-        Runs::add(&mut self.runs, self.log, self.size, self.items.iter().map(|(k, rid)| (&k[..], *rid as u64, &[][..])))?;
+        Runs::add(&mut self.runs, self.log, self.size, self.items.iter().map(|(k, (rid, at))| (&k[..], (*rid as u64) << 32 | *at as u64, &[][..])))?;
         self.items = vec![];
         Ok(())
     }
     /// The first records in order.
-    pub(super) fn finish(mut self, run: &mut Run) -> Res<Vec<u32>> {
+    pub(super) fn finish(mut self, run: &mut Run) -> Res<Vec<Found>> {
         if self.runs.is_some() {
             self.spill()?;
         }
@@ -93,9 +94,9 @@ impl Sorter<'_> {
         self.held = Mem::default();
         self.held.share();
         runs.merge(&mut |rid, _| {
-            list.push(rid as u32);
+            list.push(((rid >> 32) as u32, rid as u32));
             if list.len() % 65536 == 0 {
-                self.held.set(list.len() * 4)?;
+                self.held.set(list.len() * size_of::<Found>())?;
             }
             Ok(list.len() < self.top)
         })?;

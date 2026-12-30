@@ -22,11 +22,10 @@ Run on 30 December 2026 with MongoDB 9.0.9 and KalkiDB `88cfc91`.
 1. **`distinct` on a time series gives a `null` that nobody stored**, once the field has an index and the call has no filter. A measurement without the
    field counts as `null`. Without the index, with a filter, or on MongoDB there is no `null`. (Ordinary collections give the `null` in both servers.)
    `leap` in `src/engine/distinct.rs` treats a time series like any other collection.
-2. **`$geoNear` and `$near` are out of order while documents move.** The order is decided first and each document is read again later, so one that moved in between
-   keeps its old place in the list but shows its new distance: 111 m, 111,319 m, 334 m. With 100 drivers that moved about 3,000 times a second in all,
-   517 of 2,295 searches were out of order. One that moved past `maxDistance` or no longer fits the `query` is left out as it should be.
-   MongoDB keeps the order, but gives some drivers twice or not at all in that situation, which KalkiDB never did.
-   See `more` in `src/engine/exec/near.rs`, and `written` in `src/pipeline/stages/geonear.rs`.
+2. **`$geoNear` and `$near` were out of order while documents moved. Fixed.** The order was decided first and each document read again later, so one that moved in between
+   kept its old place in the list but showed its new distance: 111 m, 111,319 m, 334 m. With 100 drivers that moved about 3,000 times a second in all,
+   517 of 2,295 searches were out of order. Every sort had the same cause. Now each document comes as it was when its place was found:
+   `src/storage/earlier.rs`, tested by `tests/bugs/sorted_documents_change.py` and `sorted_claim_gives_up.py`.
 
 ## Differences that are no bugs of KalkiDB
 
