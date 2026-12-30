@@ -32,13 +32,13 @@ impl Data {
             for i in self.idx.iter().filter(|i| i.def.unique) {
                 let now = new.and_then(|d| i.keys(d).ok()).unwrap_or_default();
                 let lost = i.keys(old).unwrap_or_default().v.into_iter().filter(|k| !now.v.contains(k));
-                lost.for_each(|k| x.freed(unique_key(&i.def.name, &k), w.until));
+                lost.for_each(|k| x.freed(unique_key(&i.def.name, &k), w.rid, w.until));
             }
             if new.is_none() {
                 let id = get(old, b"_id").unwrap_or(El::MISSING);
                 let (hash, key) = self.by_rule(|| (id.hash(), id_key_of(&id)));
                 x.removed(hash, w.rid, w.until);
-                x.freed(key, w.until);
+                x.freed(key, w.rid, w.until);
             }
         }
         self.0.extra = Some(x);
@@ -112,11 +112,12 @@ impl Data {
             (hash, if self.loose { None } else { self.ids.find(log, &id, hash) })
         };
         let (hash, there) = self.by_rule(find);
-        if self.extra.is_some() {
-            Self::key_claimed(&self.extra, me, there.is_some(), || self.by_rule(|| id_key_of(&id)))?;
-        }
+        // Whoever has the _id now keeps it as far as others are told, whatever an open transaction does with it: nobody waits to hear that
         if there.is_some() {
             return Err(self.taken(&c.ns, doc));
+        }
+        if self.extra.is_some() {
+            Self::key_claimed(&self.extra, me, false, || self.by_rule(|| id_key_of(&id)))?;
         }
         // what another member has, or a transaction has been promised, gets in all the same
         if at.is_none() && me == 0 {
@@ -424,7 +425,7 @@ impl Data {
         if p.keep {
             self.remember(log, |x| {
                 x.replaced(rid, p.ts, place, moves);
-                freed.into_iter().for_each(|k| x.freed(k, p.ts));
+                freed.into_iter().for_each(|k| x.freed(k, rid, p.ts));
             });
         }
         Ok(())
@@ -514,7 +515,7 @@ impl Data {
             self.remember(log, |x| {
                 x.replaced(rid, p.ts, place, true);
                 x.removed(hash, rid, p.ts);
-                freed.into_iter().chain([id_key]).for_each(|k| x.freed(k, p.ts));
+                freed.into_iter().chain([id_key]).for_each(|k| x.freed(k, rid, p.ts));
             });
         }
     }
