@@ -3,7 +3,7 @@ use super::conditions::{self, Conditions, Verdict};
 use super::keys::Level;
 use super::no::{No, denied, invalid, no, no_bucket};
 use super::objects::{self, MOST};
-use super::{Call, dates, tags, unescape, versions, xml};
+use super::{Call, dates, lifecycle, tags, unescape, versions, xml};
 use crate::base::err::NO_MATCHING_DOCUMENT;
 use crate::base::hash::hex;
 use crate::doors::files::{Card, Keep};
@@ -78,7 +78,7 @@ pub fn copy(c: &mut Call) -> Result<Answer, No> {
                 xml::put(&mut o, &format!("Checksum{}", k.to_ascii_uppercase()), v);
             }
             let mut a = xml::page("CopyObjectResult", &o);
-            a.more = copied(c, &old) + &versions::made(&c.files);
+            a.more = copied(c, &old) + &versions::made(&c.files) + &lifecycle::expiration(&mut c.files, &new);
             return Ok(a);
         }
     }

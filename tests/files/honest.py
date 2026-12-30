@@ -11,7 +11,7 @@ UTC = datetime.timezone.utc
 DONE = """AbortMultipartUpload CompleteMultipartUpload CopyObject CreateBucket CreateMultipartUpload DeleteBucket DeleteBucketCors DeleteObject DeleteObjects
 GetBucketAccelerateConfiguration GetBucketAcl GetBucketCors GetBucketLocation GetBucketLogging GetBucketNotification GetBucketNotificationConfiguration
 GetBucketRequestPayment GetBucketVersioning GetObject GetObjectAcl GetObjectAttributes GetObjectTagging HeadBucket HeadObject ListBuckets
-ListMultipartUploads ListObjectVersions ListObjects ListObjectsV2 ListParts PutBucketCors PutBucketPolicy PutBucketTagging PutBucketVersioning PutBucketWebsite
+ListMultipartUploads ListObjectVersions ListObjects ListObjectsV2 ListParts PutBucketCors PutBucketLifecycle PutBucketLifecycleConfiguration PutBucketPolicy PutBucketTagging PutBucketVersioning PutBucketWebsite
 PutObject PutObjectTagging PutPublicAccessBlock RenameObject UploadPart UploadPartCopy""".split()
 # Taking away what a bucket doesn't have: it is gone afterwards.
 NOTHING_THERE = """DeleteBucketEncryption DeleteBucketLifecycle DeleteBucketOwnershipControls DeleteBucketPolicy DeleteBucketReplication DeleteBucketTagging
@@ -122,6 +122,7 @@ class Actions:
             "PutBucketWebsite": {"WebsiteConfiguration": {"IndexDocument": {"Suffix": "index.html"}}},
             "PutBucketPolicy": {"Policy": json.dumps({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": "*", "Action": "s3:GetObject", "Resource": f"arn:aws:s3:::own{self.n}/*"}]})},
             "PutPublicAccessBlock": {},
+            **{f"PutBucketLifecycle{c}": {f"{c and 'Lifecycle'}{c or 'LifecycleConfiguration'}": {"Rules": [{"ID": "a", "Status": "Enabled", "Prefix": "", "Expiration": {"Days": 1}}]}} for c in ("", "Configuration")},
         }
         if name in own:
             s3.create_bucket(Bucket=f"own{self.n}")

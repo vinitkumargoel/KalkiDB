@@ -3,7 +3,7 @@ use super::conditions::{self, Before, Conditions, Part, Verdict};
 use super::incoming::Incoming;
 use super::no::{No, invalid, no, no_bucket, no_key, not_here};
 use super::versions::{self, Removed};
-use super::{Call, dates, plain, tags, xml};
+use super::{Call, dates, lifecycle, plain, tags, xml};
 use crate::base::base64::base64;
 use crate::base::clock::now_ms;
 use crate::base::hash::{hex, Md5};
@@ -122,7 +122,8 @@ pub fn put(c: &mut Call) -> Result<Answer, No> {
     card.size = s.piece.as_ref().map_or(0, |p| p.len);
     card.pieces = s.piece.into_iter().collect();
     replace_or_drop(c, &card)?;
-    Ok(plain("200 OK", format!("ETag: \"{}\"\r\n{}{}", card.etag, sums(&card), versions::made(&c.files))))
+    let more = sums(&card) + &versions::made(&c.files) + &lifecycle::expiration(&mut c.files, &card);
+    Ok(plain("200 OK", format!("ETag: \"{}\"\r\n{more}", card.etag)))
 }
 
 // ---- reading ----
@@ -213,8 +214,11 @@ pub fn get(c: &mut Call) -> Result<Answer, No> {
         }
         let number = c.q.get("partNumber");
         let (mut code, mut more) = ("200 OK", about(&card));
-        if card.order == 0 && versions::wanted(c.q.get("versionId")).is_some() {
-            line(&mut more, "x-amz-version-id", card.version_id());
+        match versions::wanted(c.q.get("versionId")) {
+            // (rules on files are for the one that is there now)
+            None => more.push_str(&lifecycle::expiration(&mut c.files, &card)),
+            Some(_) if card.order == 0 => line(&mut more, "x-amz-version-id", card.version_id()),
+            Some(_) => {}
         }
         let (from, to) = match conditions::part(c.r, number, &card)? {
             Part::All => (0, card.size),

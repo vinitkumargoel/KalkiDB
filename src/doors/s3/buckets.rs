@@ -121,7 +121,7 @@ pub fn usual(c: &mut Call) -> Result<Answer, No> {
             setting(c.about)
         }
         (Method::Put, "acl") => acl(c),
-        (Method::Delete, "lifecycle" | "encryption" | "replication" | "ownershipControls") => nothing_to_delete(c),
+        (Method::Delete, "encryption" | "replication" | "ownershipControls") => nothing_to_delete(c),
         _ => Err(not_here(&format!("the setting {} of a bucket", c.about))),
     }
 }
@@ -136,7 +136,6 @@ fn setting(about: &str) -> Result<Answer, No> {
         "accelerate" => Ok(page("AccelerateConfiguration", "")),
         "requestPayment" => Ok(page("RequestPaymentConfiguration", "<Payer>BucketOwner</Payer>")),
         "acl" => Ok(page("AccessControlPolicy", &full_control())),
-        "lifecycle" => none("NoSuchLifecycleConfiguration", "This bucket has no lifecycle."),
         "encryption" => none("ServerSideEncryptionConfigurationNotFoundError", "This bucket has no encryption of its own."),
         "replication" => none("ReplicationConfigurationNotFoundError", "This bucket has no replication of its own."),
         "ownershipControls" => none("OwnershipControlsNotFoundError", "This bucket has no rules on who owns files."),
