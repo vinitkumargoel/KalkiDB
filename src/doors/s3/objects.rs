@@ -6,6 +6,7 @@ use super::{Call, dates, plain, xml};
 use crate::base::base64::base64;
 use crate::base::clock::now_ms;
 use crate::base::hash::{Md5, hex};
+use crate::doors::files::room::What;
 use crate::doors::files::{Card, Piece};
 use crate::doors::web_server::{Answer, MAX_WASTE, Method};
 use std::io::Read;
@@ -121,6 +122,7 @@ fn refused_early(c: &mut Call) -> Result<(), No> {
 pub fn put(c: &mut Call) -> Result<Answer, No> {
     c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
     refused_early(c)?;
+    c.files.has_room(&c.bucket, What::File(&c.key), Incoming::len(c.r).unwrap_or(0))?;
     let mut card = card_of(c);
     let s = store(c)?;
     (card.etag, card.sums) = (hex(&s.md5), s.sums);

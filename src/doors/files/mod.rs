@@ -8,13 +8,16 @@ mod card;
 mod events;
 mod list;
 mod numbers;
+pub mod room;
+pub mod status;
 mod tend;
 pub mod uploads;
+mod used;
 
 pub use card::{Card, Piece};
 pub use list::{Listing, Wanted};
-pub use numbers::Numbers;
 pub use tend::tend;
+pub use used::{unused, uses};
 
 use crate::base::clock::now_ms;
 use crate::base::err::*;
@@ -51,25 +54,19 @@ pub struct Files {
     sess: Session,
     /// The last write has failed, but may have been done all the same.
     unclear: bool,
+    /// The room that the file which is being written takes in a bucket with a limit.
+    room: Option<room::Held>,
 }
 impl Files {
     pub fn new(srv: &Arc<Server>) -> Files {
-        let mut sess = run::session(srv, "KalkiDB files", &run::here(), None);
-        auth::be_member(&mut sess);
-        Files { srv: srv.clone(), sess, unclear: false }
+        Files { srv: srv.clone(), sess: own(srv), unclear: false, room: None }
     }
     pub fn blobs(&self) -> &Arc<Blobs> {
         &self.srv.db.blobs
     }
     /// Runs a command on the database of the cards, and gives its reply if it says that all went well. `f` writes the command.
     pub fn ask(&mut self, f: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
-        let body = doc(|o| {
-            f(o);
-            // (a member that is not primary shows what it has, which may be a little old)
-            o.doc("$readPreference", &doc(|o| o.str("mode", "primaryPreferred")));
-            o.str("$db", DB);
-        });
-        run::ask(&self.srv, &mut self.sess, &body)
+        ask(&self.srv, &mut self.sess, f)
     }
     /// The same for a command that writes: it is safe on a majority of the members when this returns. Tells of the first document that
     /// could not be written, too.
@@ -338,6 +335,22 @@ impl Files {
         let pieces = if to == from { vec![] } else { vec![blob.finish().map(|(id, len)| Piece { id, len })?] };
         Ok((pieces, md5.done()))
     }
+}
+/// A session with the server's own rights.
+fn own(srv: &Server) -> Session {
+    let mut sess = run::session(srv, "KalkiDB files", &run::here(), None);
+    auth::be_member(&mut sess);
+    sess
+}
+/// See Files::ask.
+fn ask(srv: &Server, sess: &mut Session, f: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
+    let body = doc(|o| {
+        f(o);
+        // (a member that is not primary shows what it has, which may be a little old)
+        o.doc("$readPreference", &doc(|o| o.str("mode", "primaryPreferred")));
+        o.str("$db", DB);
+    });
+    run::ask(srv, sess, &body)
 }
 /// A write with this is on disk on a majority of the members when its reply comes, or the reply says that they haven't confirmed it.
 fn safe(o: &mut Vec<u8>) {

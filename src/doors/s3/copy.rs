@@ -7,6 +7,7 @@ use super::{Call, dates, unescape, xml};
 use crate::base::err::NO_MATCHING_DOCUMENT;
 use crate::base::hash::hex;
 use crate::doors::files::Card;
+use crate::doors::files::room::What;
 use crate::doors::web_server::Answer;
 use crate::types::bson::*;
 
@@ -68,6 +69,7 @@ fn with_content(c: &mut Call, old: &Card, new: &mut Card) -> Result<bool, No> {
     if old.size > MOST {
         return Err(no("400 Bad Request", "InvalidRequest", "A file of more than 5 GB is copied in parts."));
     }
+    c.files.has_room(&new.bucket, What::File(&new.key), old.size)?;
     let (pieces, md5) = match c.files.copy_content(old, 0, old.size) {
         Err(e) if e.code == NO_MATCHING_DOCUMENT => return Ok(false),
         r => r?,

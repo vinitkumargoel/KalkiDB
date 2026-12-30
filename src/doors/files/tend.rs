@@ -8,7 +8,7 @@
 //! - Blobs move only from the parts of an upload to a card, and the card is written before the parts go. So the parts are read first:
 //!   whoever is no longer there is in the cards already.
 //! - A member of a replica set reads what a majority has, which nobody can take back.
-use super::{Card, DB, Files, OBJECTS, PARTS, UPLOADS};
+use super::{numbers, Card, DB, Files, OBJECTS, PARTS, UPLOADS};
 use crate::base::chance::random_u64;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
@@ -77,6 +77,10 @@ impl Tending {
         Tending { srv, times, start, next: start + times.first, told: String::new() }
     }
     fn run(&mut self) {
+        // The first count has to read all cards: it is done before somebody asks.
+        if self.srv.db.blobs.count() > 0 {
+            let _ = numbers::counted(&self.srv);
+        }
         let (mut looked, mut more, mut clock) = (Instant::now(), false, (Instant::now(), now_ms()));
         while !self.srv.quit.load(Acquire) {
             std::thread::park_timeout(if more { Duration::from_millis(10) } else { Duration::from_secs(1) });

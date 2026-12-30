@@ -57,6 +57,7 @@ Each line is JSON in [the form of MongoDB's log](https://www.mongodb.com/docs/ma
 | 70003 | the last run did not end in good order: it crashed, was killed (as when memory runs out), or the machine went down. The next start says so |
 | 70002 | the server was stopped |
 | 70030 | every minute with work: operations, mean times, errors, connections, processor, memory, free disk |
+| 70040 | with `--s3Log`, each request at the [S3 door](files.md): what it asked for, the bucket, the key and the address it came from, the status, bytes and milliseconds. Not the name of the file |
 | 70031 | so many lines are missing, because the disk was full or too slow |
 | 0 | everything else that the server says on the standard error |
 

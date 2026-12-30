@@ -18,6 +18,7 @@ mod public;
 mod sign;
 mod sums;
 mod tags;
+pub mod traffic;
 mod uploads;
 mod versions;
 mod whole;
@@ -42,6 +43,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::time::Duration;
+use traffic::Trace;
 
 const RULES: Rules = Rules { most: 256, most_idle: 256, idle_time: Duration::from_secs(100), head_time: Duration::from_secs(5), programs: Some(Programs { full: FULL }) };
 const FULL: &[u8] = b"HTTP/1.1 503 Slow Down\r\nConnection: close\r\nRetry-After: 1\r\nContent-Type: application/xml\r\nContent-Length: 105\r\n\r\n\
@@ -188,20 +190,24 @@ impl Service for Door {
         "Server: KalkiDB\r\nX-Content-Type-Options: nosniff\r\nVary: Origin\r\n"
     }
     fn answer(&self, v: &mut Visit, r: &Request) -> io::Result<Answer> {
-        let done = self.enter(v, r);
+        let (mut trace, used) = (Trace::begin(v.peer().client), v.used());
+        let done = self.enter(v, r, &mut trace);
         let mut a = done.unwrap_or_else(|no| {
             // (whoever still sends may never read the answer)
             if !r.chunked && !r.waits && r.len <= web_server::MAX_WASTE && v.is_unread() && v.waste(r) {
                 v.stay(!r.closes);
             }
+            trace.refused(no.code);
             no.answer(&r.path)
         });
         a.more.push_str(&cors::headers(v.server(), r));
+        trace.answered(a.code, v.used().saturating_sub(used));
+        v.when_sent(move |bytes, how| trace.sent(bytes, how));
         Ok(a)
     }
 }
 impl Door {
-    fn enter(&self, v: &mut Visit, r: &Request) -> Result<Answer, No> {
+    fn enter(&self, v: &mut Visit, r: &Request, trace: &mut Trace) -> Result<Answer, No> {
         let srv = v.server().clone();
         let text = |s: &str| String::from_utf8(unescape(s)).map_err(|_| invalid("This name is not UTF-8."));
         let (bucket, key) = r.path[1..].split_once('/').unwrap_or((&r.path[1..], ""));
@@ -213,17 +219,20 @@ impl Door {
             return Err(invalid("A name can't have a NUL byte."));
         }
         let q = Query::read(&r.query).ok_or_else(|| invalid("The query is not UTF-8."))?;
+        let about = WORDS.iter().find(|w| q.has(w)).copied().unwrap_or("");
+        trace.about(r, &q, &bucket, &key, about);
         if r.method == Method::Options {
             return cors::asked(&mut cors::Unsigned { files: Files::new(&srv), bucket, r });
         }
         let from = v.peer().clone();
         let peer = Peer { client: self.proxies.sender(&r.via, from.client), ..from };
+        trace.from(peer.client);
         let signed = sign::check(&srv, r, &q).map_err(|no| keys::refused(no, &peer))?;
+        trace.key(&signed.key);
         signed.key.enter(&srv, &peer)?;
         if !v.known()? {
             return Err(busy());
         }
-        let about = WORDS.iter().find(|w| q.has(w)).copied().unwrap_or("");
         let mut c = Call { files: Files::new(&srv), signed, v, r, q, bucket, key, about };
         let (work, level) = work(&c)?;
         // (whoever asks for all buckets sees those that the key may use)

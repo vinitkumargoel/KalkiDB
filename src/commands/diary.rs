@@ -46,6 +46,8 @@ pub mod id {
     pub const MORE: i64 = 70021;
     pub const MINUTE: i64 = 70030;
     pub const DROPPED: i64 = 70031;
+    /// A request at the door for files, with --s3Log.
+    pub const FILE_REQUEST: i64 = 70040;
     /// The first line of an exported time frame.
     pub const FRAME: i64 = 70000;
 }
