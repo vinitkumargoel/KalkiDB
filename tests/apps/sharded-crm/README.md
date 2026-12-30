@@ -25,7 +25,7 @@ KalkiDB at `6b9da90` and MongoDB 9.0.9, each shard with one member unless said o
 **1. A change of the shard key hangs for 20 seconds and then fails** (`shard_key_change_hangs`). A chunk moves. A router that knew the old place and has not heard of the
 move is asked to give a document a shard key that belongs to that chunk. KalkiDB tries for 20 seconds and answers `13388 StaleConfig`. The next such write through this router does
 the same, and so on, until something else makes the router look, such as a read of that chunk. MongoDB answers 13388 too, but once and at once, and the next write works.
-It needs a filter with the shard key and a retryable write, the default of drivers. With many clients (`live.py`) it also happened without the key in the filter, up to six times in a run of 40 seconds. No data is wrong afterwards.
+It needs a filter with the shard key and a retryable write, the default of drivers. With many clients (`live.py`) it also happened without the key in the filter, up to six times in one run. No data is wrong afterwards.
 
 *Likely cause, from reading the code and not tried:* `own_txn` in `src/sharding/router/rehome.rs` ends in `STALE_CONFIG`, and `give_away` in `write.rs` begins again, but nobody makes the router
 read its table anew for the shard that the document is to go to.
@@ -40,7 +40,7 @@ Seen with `update_many`, which drivers do not repeat, and with write concern err
 breaks that rule without a warning, and the balancer will not repair it, as the ranges are gone.
 
 **4. Zones are not used for a new collection** (`zones_not_used_for_first_chunks`). With zones set before `shardCollection`, MongoDB makes a chunk for each zone on its shard. KalkiDB makes one chunk on the
-primary shard (or deals hashed ones out evenly, whatever the zones say), so the first documents of every region lie there until the balancer has moved them. With the balancer off they stay.
+primary shard (or deals hashed ones out evenly, whatever the zones say), so the first documents of every region lie there until the balancer has moved them, 9 seconds in the example. With the balancer off they stay.
 
 ### Medium
 
@@ -70,7 +70,7 @@ the build of a unique index that starts with the key has failed on one shard onl
 - `findOneAndUpdate` with a projection that moves the document to another shard gives the whole document. KalkiDB gives what was asked for.
 - `deleteOne({_id})` removes one document on every shard if several have the same `_id`. KalkiDB removes one.
 - The `count` command without a filter counts the copies that wait for the cleanup.
-- `live.py mongo` finds wrong sums and missing accounts in snapshot sessions while accounts change their shard, 26 times in 20 seconds without any fault or move. In transactions the same sum is right. KalkiDB never
+- `live.py mongo` finds wrong sums and missing accounts in snapshot sessions while accounts change their shard, 26 times in one run without any fault or move. In transactions the same sum is right. KalkiDB never
   failed this check. Why MongoDB does is not looked into; it may be a setting of these small clusters.
 
 Not faults, the same on both: a document whose shard key changes appears in change streams as an insert and a delete with times of their own, in any order. After a chunk has moved away, a document can't come back by a change
@@ -78,13 +78,14 @@ of its shard key until the copy is deleted (11000). A search without the shard k
 
 ## What held
 
-- `day.py`: five histories, about 4,400 answers and 8,700 change events. KalkiDB gave no wrong answer. What differed was the projection above, the plain `count`, a repeated split (10) and, in unordered bulk writes,
-  which of two changes of one document came first. In the first histories the program also gave one `_id` to two documents, which it no longer does.
-- `admin.py random`: 1,300 steps of splits, moves, merges and zones led to the same chunks on both. Only the codes for refused merges and (14) differed.
-- `live.py kalki`: seven runs of 20 to 45 seconds with 14 clients, 131,000 operations and 207,000 change events, while 2,000 chunks moved, shard keys were changed 228 times, and shards were killed 6 times, all shards at once 5 times,
+- `day.py`: five histories, about 4,400 answers and 8,700 change events. KalkiDB gave no wrong answer. What differed was the projection above, the plain `count`, a repeated split (10) and, in change streams,
+  the order of the insert and the delete of a shard key change and of two changes of one document in an unordered bulk write. MongoDB also refused some moves, before a server parameter allowed them.
+- `admin.py random`: three walks of 250 steps of splits, moves, merges and zones, 1,300 answers compared, led to the same chunks on both. Only the codes for refused merges and (14) differed.
+- `live.py kalki`: seven runs with 14 clients, 131,000 operations and 207,000 change events, while 2,000 chunks moved, collections were resharded 228 times, and shards were killed 6 times, all shards at once 5 times,
   config servers killed 12 times, routers 4 times, servers frozen 11 times and primaries stepped down 18 times. No confirmed write was lost or done twice, no money appeared or vanished, no task was given out twice, no sorted reading
-  missed or repeated a document, a copy made from the change stream was equal to the database, indexes agreed with documents, members held the same data, and nothing was left behind by moves. One more run ended early: an index
-  was on some shards only after a router had been killed while it was made or dropped, of which the client had been told.
+  missed or repeated a document, a copy made from the change stream was equal to the database, indexes agreed with documents, members held the same data, and nothing was left behind by moves.
+  Two of these runs did print a complaint: twice an account was not found while it changed its shard (the same happens on MongoDB, see above), and once the program did not know a write concern error for what it was, which is corrected.
+  An eighth run is not counted. Its check stopped at an index that was on some shards only; the client had been told of an error when the index was made or dropped. The checks before that had passed.
 - Not tried: power cuts, sign-in and TLS, more data than memory, more than one config server, the balancer under load, shards on other machines.
 
 ## Speed
@@ -130,6 +131,6 @@ KalkiDB was faster in each of the 19 operations, 2.6 to 6.9 times in 15 of them 
 - **Mind the disk.** A flush took 0.06 ms on this machine, far less than on most disks. Where it takes 1 ms or more, both wait for it and the writes come closer to each other.
 - **Mind the memory.** Each MongoDB shard may use 0.4 GB of cache, and all data fits into memory on both. MongoDB takes memory that is there, so its figure is no lower limit.
 - **Four are far apart for a reason.** The page merged from shards sorts by `close` and `_id`, for which the index has only the first: KalkiDB reads the index until it has enough, MongoDB sorts all matches. With a sort that
-  the index has ("in index order") it is 4.5 times. The products and reports read data that did not change meanwhile, which suits KalkiDB's [columns](../../../docs/columns.md). The search is for frequent words, which many activities have. Its audit in a snapshot varied between 81 and 228 a second from run to run, KalkiDB's between 1,586 and 1,682.
+  the index has ("in index order") it is 4.5 times. The products and reports read data that did not change meanwhile, which probably suits KalkiDB's [columns](../../../docs/columns.md); that is a guess. The search is for frequent words, which many activities have. MongoDB's audit in a snapshot varied between 81 and 228 a second from run to run, KalkiDB's between 1,586 and 1,682.
 - **Disk:** MongoDB sets 100 MB of journal aside for each server at the start. Without that it needs less than KalkiDB, 77 against 112 MB, and 137 against 289 after the writes, as it compresses and KalkiDB does so only with `--compress`.
-- The spread of the other operations was mostly within 10%. `bench/` has all runs.
+- From the slowest to the fastest run, the other operations differed by 21% at most, and most of them by less than 12%. `bench/` has all runs.
