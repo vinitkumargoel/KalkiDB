@@ -419,7 +419,7 @@ fn fill_from_collection(cu: &mut Cursor, pipe: &mut Pipe, aside: &mut bool, env:
             let mut n = 0;
             let told = cu.tells();
             cu.each(env.db, env.run, &mut |_, d| {
-                part.extend_from_slice(d);
+                pipe.keep(d, &mut part)?;
                 if told {
                     meta::keep_apart(&mut part);
                 }

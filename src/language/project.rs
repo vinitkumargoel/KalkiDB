@@ -696,7 +696,7 @@ impl Proj {
             v
         })
     }
-    /// Its rules, if none is about what is inside a field.
+    /// Its rules, if none is about what is inside a field. Where the fields then stand it doesn't tell.
     pub fn top(&self) -> Option<Vec<(&[u8], Top<'_>)>> {
         let rule = |c| match c {
             &Child::Keep => Some(Top::Keep),
@@ -704,7 +704,6 @@ impl Proj {
             Child::Expr(x) => Some(Top::Compute(x)),
             _ => None,
         };
-        (self.places == Places::None).then_some(())?;
         self.n.iter().map(|(k, c)| Some((&**k, rule(c)?))).collect()
     }
     /// Is it an inclusion, which keeps nothing else?

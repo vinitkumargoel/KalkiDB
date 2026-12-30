@@ -574,8 +574,8 @@ fn fields_read(v: &[Stage], joins: bool, most: usize) -> Option<Vec<String>> {
 /// the same without them, as documents that are shown also show the order of their fields.
 pub fn few(v: &[Stage]) -> Option<Proj> {
     let end = v.iter().position(|s| matches!(s, Stage::Group(..) | Stage::Count(_)))?;
-    // an $unwind alone copies little, so there would be little to win
-    let copies = |s: &Stage| matches!(s, Stage::Project(_) | Stage::Lookup(_));
+    // the documents for an $unwind are put aside first
+    let copies = |s: &Stage| matches!(s, Stage::Project(_) | Stage::Lookup(_) | Stage::Unwind(_));
     let includes = |s: &Stage| matches!(s, Stage::Project(p) if p.includes());
     if !v[..end].iter().any(copies) || v[..end].iter().any(includes) {
         return None;

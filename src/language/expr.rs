@@ -28,7 +28,7 @@ pub enum Ex {
     Path(Option<String>, Vec<Box<[u8]>>),
     /// A path from a variable of an operator around this: how many operators up, and its position there.
     Var(u32, u32, Vec<Box<[u8]>>),
-    /// A path from a value that is held in place of a field, see `held`: how many steps up, and its position there.
+    /// A path from a value that is held in place of a field, see `held`: how many steps up, or FIELD, and its position there.
     Held(u32, u32, Vec<Box<[u8]>>),
     Now,
     /// $$CLUSTER_TIME in what the catalog holds, which is read once and used by many commands.
@@ -56,8 +56,12 @@ impl<'a> Scope<'a> {
         Scope { vars, up: c.vars }
     }
 }
+/// Stands for the number of steps up to the fields of the document itself, however many there are.
+pub const FIELD: usize = u32::MAX as usize;
 /// Values that stand for the fields of a document, computed one step after the other.
 pub struct Held<'a> {
+    /// The document's own fields.
+    pub first: &'a [V<'a>],
     pub v: &'a [V<'a>],
     pub up: Option<&'a Held<'a>>,
 }
@@ -415,6 +419,9 @@ impl Ex {
                 }
             }
             Ex::Held(up, at, _) => {
+                if *up == FIELD as u32 {
+                    return Ok(c.held.and_then(|h| h.first.get(*at as usize)).map_or(El::MISSING, |v| v.el()));
+                }
                 let mut h = c.held;
                 for _ in 0..*up {
                     h = h.and_then(|h| h.up);

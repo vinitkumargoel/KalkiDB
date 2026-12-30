@@ -44,6 +44,14 @@ pub(super) struct Pipe {
     /// The only fields of large documents that the stages read, and room for a document with just those.
     pub(super) few: Option<(Proj, Vec<u8>)>,
 }
+/// The document with no more than the stages read, if that is known and it is large. Else `saves` says that it was in vain.
+fn lean<'a>(few: &'a mut Option<(Proj, Vec<u8>)>, doc: &'a [u8], saves: &mut bool) -> Res<&'a [u8]> {
+    let Some((p, small)) = few.as_mut().filter(|_| doc.len() >= LARGE) else { return Ok(doc) };
+    small.clear();
+    let new = p.changes(doc, &M::True, small)?;
+    *saves = new && small.len() < doc.len() / 2;
+    Ok(if new { small } else { doc })
+}
 /// Smaller documents are copied whole as fast as in part.
 pub(super) const LARGE: usize = 1 << 10;
 impl Pipe {
@@ -93,17 +101,18 @@ impl Pipe {
             }
         }
     }
+    /// Puts a document aside that feed() is to get later.
+    pub(super) fn keep(&mut self, doc: &[u8], to: &mut Vec<u8>) -> Res<()> {
+        let mut saves = true;
+        to.extend_from_slice(lean(&mut self.few, doc, &mut saves)?);
+        if !saves {
+            self.few = None;
+        }
+        Ok(())
+    }
     pub(super) fn feed(&mut self, doc: &[u8], env: &mut Option<Env>) -> Res<bool> {
         let mut saves = true;
-        let doc = match &mut self.few {
-            Some((p, small)) if !self.closed && doc.len() >= LARGE => {
-                small.clear();
-                let new = p.changes(doc, &M::True, small)?;
-                saves = new && small.len() < doc.len() / 2;
-                if new { small } else { doc }
-            }
-            _ => doc,
-        };
+        let doc = if self.closed { doc } else { lean(&mut self.few, doc, &mut saves)? };
         if !self.closed && !feed(&mut self.ops, doc, &mut self.out, env)? {
             self.closed = true;
         }
