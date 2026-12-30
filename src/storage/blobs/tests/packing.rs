@@ -144,7 +144,7 @@ fn a_backup_and_a_repair_take_them_as_they_are() {
     let mut o = front(77, b.may_be_packed()).to_vec();
     for p in b.pieces(v.id, 0, v.bytes, true).unwrap() {
         let at = o.len() as u64;
-        assert!(b.copy_piece(v.id, &p, 77, at, &mut o).unwrap());
+        assert!(b.copy_piece(v.id, &p, 77, at, &mut o).unwrap().is_some());
     }
     assert_eq!(o.len() as u64, v.bytes);
     assert!(sound(77, &mut &o[..], &mut |_| {}).unwrap().bad.is_empty());
@@ -155,4 +155,94 @@ fn a_backup_and_a_repair_take_them_as_they_are() {
     for b in [Blobs::open(&e.0).unwrap(), saved.blobs] {
         assert!(files.iter().all(|(id, c)| all(&b, id) == *c));
     }
+}
+/// Files of one kind: what they share does not get smaller by itself.
+fn letters(n: usize) -> Vec<Vec<u8>> {
+    let (font, logo) = (noise(9000), noise(6000));
+    (0..n as u64).map(|i| [&text(i, 300)[..], &font, &text(i * 7, 200 + i as usize % 90), &logo, b"end"].concat()).collect()
+}
+#[test]
+fn what_files_share_is_stored_once() {
+    let d = Dir::new("shared");
+    let b = Blobs::open(&d.0).unwrap();
+    b.compress();
+    let mut files: Vec<(Id, Vec<u8>)> = letters(120).into_iter().map(|c| (put(&b, &c), c)).collect();
+    let before = b.usage();
+    assert!(before.used > before.live / 10 * 9);
+    // (the newest volume is only written anew once it is left alone)
+    tidy(&b);
+    tidy(&b);
+    let u = b.usage();
+    assert!(u.used < u.live / 5 && u.live == before.live && u.damaged == 0, "{u:?}");
+    // one that comes now has it from the beginning, also after a start
+    let more = [&files[3].1[..], b"another"].concat();
+    let id = put(&b, &more);
+    assert!(b.known(|k| k.blobs[&id].spots[0].stored) < 2000);
+    files.push((id, more));
+    drop(b);
+    let b = Blobs::open(&d.0).unwrap();
+    assert!(files.iter().all(|(id, c)| all(&b, id) == *c));
+    b.compress();
+    tidy(&b);
+    let more = [&files[4].1[..], b"and another"].concat();
+    let used = b.usage().used;
+    files.push((put(&b, &more), more));
+    assert!(b.usage().used < used + 2000);
+    // a volume that is written anew takes its dictionary along
+    let gone: Vec<Id> = files.iter().take(90).map(|f| f.0).collect();
+    b.remove(&gone);
+    files.drain(..90);
+    b.close(&mut b.tail.lock().unwrap()).unwrap();
+    tidy(&b);
+    b.check_some(u64::MAX).unwrap();
+    assert_eq!((b.count(), b.usage().damaged), (files.len(), 0));
+    // copies for a backup, and a repair, need no dictionary
+    let e = Dir::new("sharedto");
+    std::fs::create_dir(e.0.join(DIR)).unwrap();
+    let mut o = front(77, b.may_be_packed()).to_vec();
+    for v in b.volumes().unwrap() {
+        for p in b.pieces(v.id, 0, v.bytes, true).unwrap() {
+            let at = o.len() as u64;
+            let new = b.copy_piece(v.id, &p, 77, at, &mut o).unwrap().unwrap();
+            assert_eq!((new.id, new.len, new.at, new.end()), (p.id, p.len, at, o.len() as u64));
+        }
+    }
+    std::fs::write(volume_file(&e.0, 77), &o).unwrap();
+    let f = Dir::new("sharedsaved");
+    drop(b);
+    let saved = repair(&d.0, &f.0).unwrap();
+    assert!(saved.bad.is_empty());
+    for b in [Blobs::open(&e.0).unwrap(), saved.blobs, Blobs::open(&d.0).unwrap()] {
+        assert!(b.count() == files.len() && files.iter().all(|(id, c)| all(&b, id) == *c));
+    }
+}
+#[test]
+fn a_damaged_dictionary_has_a_double() {
+    let d = Dir::new("sharedhurt");
+    let b = Blobs::open(&d.0).unwrap();
+    b.compress();
+    let files: Vec<(Id, Vec<u8>)> = letters(60).into_iter().map(|c| (put(&b, &c), c)).collect();
+    tidy(&b);
+    tidy(&b);
+    let (path, at) = b.known(|k| k.volumes.values().find_map(|v| Some((v.path.clone(), *v.shared.lock().unwrap().values().next()?))).unwrap());
+    drop(b);
+    let hit = |off: u32| std::fs::File::options().write(true).open(&path).unwrap().write_all_at(&[0xEE; 50], off as u64 + 300).unwrap();
+    // (what other tests or a reader have in memory must not help)
+    super::super::shared::forget();
+    hit(at.0);
+    let b = Blobs::open(&d.0).unwrap();
+    assert!(files.iter().all(|(id, c)| all(&b, id) == *c));
+    b.check_some(u64::MAX).unwrap();
+    assert_eq!(b.usage().damaged, 0);
+    hit(at.1);
+    super::super::shared::forget();
+    b.check_some(u64::MAX).unwrap();
+    b.check_some(u64::MAX).unwrap();
+    assert_eq!(b.usage().damaged, 60);
+    // another member has what was in them
+    for (id, c) in &files {
+        assert_eq!(b.mend(id, false, &mut |from, to| Some(c[from as usize..to as usize].to_vec())).unwrap(), Mended::Whole);
+    }
+    super::super::shared::forget();
+    assert!(b.usage().damaged == 0 && files.iter().all(|(id, c)| all(&b, id) == *c));
 }

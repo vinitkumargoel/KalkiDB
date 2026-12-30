@@ -1,6 +1,7 @@
 //! Writing blobs.
 use super::clean::{unsafe_volume, volumes_of};
 use super::hands::Help;
+use super::shared::{Dict, Shared};
 use super::volume::{FORMAT, HEAD, HEADER, Head, PIECE, PLAIN, SIZE, Volume, sum};
 use super::{Blob, Blobs, Id, Spot, Tail, packing};
 use crate::base::lock::Mutex;
@@ -79,24 +80,35 @@ impl Blobs {
     }
     /// The same for a piece that has room for a head before it, so that it need not be copied. It is as it was afterwards, but for that room.
     fn append_buf(&self, id: Id, n: u32, last: bool, b: &mut Vec<u8>) -> io::Result<Spot> {
-        let packed = if self.packs() { packing::pack_behind(HEAD, &b[HEAD..], packing::FAST, false) } else { None };
+        let (packed, with) = if self.packs() { self.pack(&b[HEAD..], packing::FAST, false) } else { (None, None) };
         let len = b.len();
         let (raw, rec) = match packed {
             Some(z) => ((len - HEAD) as u32, &mut { z }),
             None => (0, &mut *b),
         };
-        let r = self.append_record(Head { id, n, last, len: (rec.len() - HEAD) as u32, raw, sum: sum(&rec[HEAD..]) }, rec, false);
+        let r = self.append_record(Head { id, n, last, len: (rec.len() - HEAD) as u32, raw, sum: sum(&rec[HEAD..]) }, rec, false, with.as_deref());
         b.truncate(len);
         r
     }
-    /// Adds a record with this head, for which there is room at the beginning of `rec`, and the bytes behind it. `cleaning`: it is a copy that wins space in the end, and may use some of what is spared.
-    pub(super) fn append_record(&self, head: Head, rec: &mut Vec<u8>, cleaning: bool) -> io::Result<Spot> {
+    /// The compressed form of a piece behind room for a head, if it is worth it, and the dictionary that it needs.
+    pub(super) fn pack(&self, d: &[u8], level: i32, sure: bool) -> (Option<Vec<u8>>, Option<Arc<Shared>>) {
+        if let Some(s) = self.shared().filter(|s| s.helps(d))
+            && let Some(z) = packing::pack_shared(HEAD, d, level, &s)
+            && (!sure || Dict::find(s.hash, || Some(s.raw.clone())).and_then(|r| packing::unpack(&z[HEAD..], d.len(), Some(&*r))).as_deref() == Some(d))
+        {
+            return (Some(z), Some(s));
+        }
+        (packing::pack_behind(HEAD, d, level, sure), None)
+    }
+    /// Adds a record with this head, for which there is room at the beginning of `rec`, and the bytes behind it, which
+    /// may need a dictionary. `cleaning`: it is a copy that wins space in the end, and may use some of what is spared.
+    pub(super) fn append_record(&self, mut head: Head, rec: &mut Vec<u8>, cleaning: bool, with: Option<&Shared>) -> io::Result<Spot> {
         let size = head.size();
         rec.resize(size as usize, 0);
         let since = Instant::now();
         let (mut t, vol) = loop {
             let mut t = self.tail.lock().unwrap();
-            let r = self.room(&mut t, size, cleaning, head.raw > 0);
+            let r = self.room(&mut t, size, cleaning, head.raw > 0, with);
             let e = match r {
                 Ok(v) => break (t, v),
                 Err(e) => e,
@@ -108,6 +120,19 @@ impl Blobs {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
+        if let Some(s) = with {
+            let known = vol.shared.lock().unwrap().get(&s.hash).copied();
+            let at = match known {
+                Some(at) => at,
+                None => {
+                    let at = self.write_shared(&vol, &mut t, s)?;
+                    vol.shared.lock().unwrap().insert(s.hash, at);
+                    at
+                }
+            };
+            packing::at_places(&mut rec[HEAD..], at);
+            head.sum = sum(&rec[HEAD..HEAD + head.len as usize]);
+        }
         rec[..HEAD].copy_from_slice(&head.write(vol.born, t.pos));
         if let Err(e) = vol.file.write_all_at(rec, t.pos) {
             _ = vol.file.set_len(t.pos); // half a record: on a full disk others need the room
@@ -119,15 +144,33 @@ impl Blobs {
         self.known(|k| k.opened(&spot));
         Ok(spot)
     }
+    /// Writes both records of a dictionary. Whoever refers to them comes behind them, and so is on disk no sooner.
+    fn write_shared(&self, vol: &Volume, t: &mut Tail, s: &Shared) -> io::Result<(u32, u32)> {
+        let (first, size) = (t.pos, s.head.size());
+        let mut rec = s.record.clone();
+        rec.resize(size as usize, 0);
+        for at in [first, first + size] {
+            rec[..HEAD].copy_from_slice(&s.head.write(vol.born, at));
+            if let Err(e) = vol.file.write_all_at(&rec, at) {
+                _ = vol.file.set_len(first);
+                return Err(e);
+            }
+        }
+        t.pos += 2 * size;
+        vol.end.store(t.pos, Release);
+        Ok((first as u32, (first + size) as u32))
+    }
     /// The volume that takes so many bytes more. `packed`: of a compressed piece, which not every volume may have.
-    fn room(&self, t: &mut Tail, size: u64, cleaning: bool, packed: bool) -> io::Result<Arc<Volume>> {
+    fn room(&self, t: &mut Tail, size: u64, cleaning: bool, packed: bool, with: Option<&Shared>) -> io::Result<Arc<Volume>> {
         // (the free space is only looked at: two writers at once may both pass, which SPARE has room for)
         let least = |all| if cleaning { LEAST } else { spare(all) };
         if sys::disk(self.dir.parent().unwrap()).is_some_and(|(all, _, free)| free < least(all) + size) {
             return Err(sys::disk_full());
         }
         self.look(t)?;
-        if let Some(v) = t.vol.as_ref().filter(|v| !packed || v.format > PLAIN).filter(|v| t.pos + size <= SIZE || t.pos == HEADER && v.end() == HEADER) {
+        // (a dictionary that isn't there yet comes too)
+        let more = |v: &Volume| with.filter(|s| !v.shared.lock().unwrap().contains_key(&s.hash)).map_or(0, |s| 2 * s.head.size());
+        if let Some(v) = t.vol.as_ref().filter(|v| !packed || v.format > PLAIN).filter(|v| t.pos + size + more(v) <= SIZE || t.pos == HEADER && v.end() == HEADER) {
             return Ok(v.clone());
         }
         self.close(t)?;
@@ -178,7 +221,11 @@ impl Blobs {
     pub(super) fn close(&self, t: &mut Tail) -> io::Result<()> {
         let Some(v) = t.vol.take() else { return Ok(()) };
         let r = v.close();
-        self.known(|k| k.needs.tail = Some(None));
+        self.known(|k| {
+            k.needs.tail = Some(None);
+            // (much may have come since somebody looked at it)
+            k.needs.dense.remove(&v.id)
+        });
         r
     }
     /// Puts on disk what has been written. (Volumes that are full are there already.)

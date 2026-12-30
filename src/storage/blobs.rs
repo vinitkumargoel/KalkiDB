@@ -18,6 +18,7 @@ mod pack;
 mod packing;
 mod read;
 mod repair;
+mod shared;
 mod spots;
 mod sound;
 mod volume;
@@ -119,6 +120,9 @@ pub struct Blobs {
     sync: Mutex<()>,
     /// New pieces are compressed, and old ones by and by (`--compress`).
     packs: AtomicBool,
+    /// What new files have in common with others, and what is known for the next such dictionary. (`learned` is taken before all others.)
+    shared: Mutex<Option<Arc<shared::Shared>>>,
+    learned: Mutex<shared::Learned>,
     checks: check::Checks,
 }
 /// The file of a volume in a data directory.

@@ -449,9 +449,7 @@ impl Sender {
             {
                 let at = start + b.len() as u64;
                 // (a damaged one is no use to anybody)
-                if blobs.copy_piece(v.id, p, name, at, &mut b)? {
-                    sent.push(Piece { at, ..*p });
-                }
+                sent.extend(blobs.copy_piece(v.id, p, name, at, &mut b)?);
                 upto = p.end();
             }
             if !sent.is_empty() {

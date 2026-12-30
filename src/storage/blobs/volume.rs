@@ -13,10 +13,11 @@
 //! At the end of a full volume stands a list of its records (footer.rs).
 //! A program refuses a format it does not know before it changes anything. Format 1 has no compressed pieces, so that versions which don't
 //! know them can open it: format 2 is only begun for them.
-use super::{Id, Spot, packing};
+use super::{Id, Spot, packing, shared};
 use crate::base::clock::now_ms;
 use crate::base::sys::{self, FileExt, private};
 use crate::types::bson::{hash_bytes, random_bytes, rd32, rd64};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -53,6 +54,8 @@ pub(super) struct Volume {
     pub(super) unread: AtomicU64,
     /// That happened when it was opened. It may hold more than is known, so nothing is written to it, and it is not deleted.
     pub(super) doubt: bool,
+    /// The dictionaries in it, by their hash: where both records of each begin. (0: there is no second one.)
+    pub(super) shared: Mutex<HashMap<u64, (u32, u32)>>,
     /// A flush has failed. The lock is held during each.
     pub(super) failed: Mutex<bool>,
 }
@@ -145,7 +148,7 @@ pub(super) fn front(id: u64, format: u8) -> [u8; HEADER as usize] {
 }
 impl Volume {
     pub(super) fn of(id: u64, born: u64, format: u8, path: PathBuf, file: File) -> Volume {
-        Volume { id, born, format, path, file, end: AtomicU64::new(HEADER), synced: AtomicU64::new(HEADER), list: AtomicU64::new(0), torn: vec![], unread: AtomicU64::new(0), doubt: false, failed: Mutex::new(false) }
+        Volume { id, born, format, path, file, end: AtomicU64::new(HEADER), synced: AtomicU64::new(HEADER), list: AtomicU64::new(0), torn: vec![], unread: AtomicU64::new(0), doubt: false, shared: Mutex::default(), failed: Mutex::new(false) }
     }
     /// Puts it on disk. Not after this has failed once: the system tells of what it could not write a single time, so another flush would
     /// say that all is well.
@@ -229,7 +232,48 @@ impl Volume {
     /// The piece in the record at `off`, as it was given. An error of the kind InvalidData: it is damaged.
     pub(super) fn piece(&self, off: u64, id: &Id) -> io::Result<Vec<u8>> {
         let (h, b) = self.stored(off, id)?;
-        if h.raw == 0 { Ok(b) } else { packing::unpack(&b, h.raw as usize).ok_or_else(|| self.damaged(off)) }
+        if h.raw == 0 { Ok(b) } else { self.unpack(&b, h.raw as usize).ok_or_else(|| self.damaged(off)) }
+    }
+    /// The piece of `len` bytes that this is the compressed form of, with the dictionary in this volume that it needs.
+    fn unpack(&self, b: &[u8], len: usize) -> Option<Vec<u8>> {
+        let Some((hash, at)) = packing::shared_in(b) else { return packing::unpack(b, len, None) };
+        packing::unpack(b, len, Some(&*shared::Dict::find(hash, || self.shared_raw(hash, at))?))
+    }
+    /// A dictionary, from the first of its two records that is whole.
+    pub(super) fn shared_raw(&self, hash: u64, at: (u32, u32)) -> Option<Vec<u8>> {
+        let id = shared::id_of(hash);
+        [at.0, at.1].into_iter().filter(|a| *a > 0).find_map(|a| {
+            let (h, b) = self.stored(a as u64, &id).ok()?;
+            if h.raw == 0 { Some(b) } else { packing::unpack(&b, h.raw as usize, None) }
+        })
+    }
+    pub(super) fn note_shared(&self, id: &Id, off: u32) {
+        let hash = u64::from_le_bytes(id[4..].try_into().unwrap());
+        self.shared.lock().unwrap().entry(hash).and_modify(|x| x.1 = off).or_insert((off, 0));
+    }
+    /// The dictionary that the piece at `off` needs: where its records are.
+    pub(super) fn needs_shared(&self, off: u64) -> Option<(u32, u32)> {
+        let mut b = [0; packing::FRONT_SHARED];
+        self.file.read_exact_at(&mut b, off + HEAD as u64).ok()?;
+        packing::shared_in(&b).map(|x| x.1)
+    }
+    /// The first bytes of what is stored at `off`.
+    pub(super) fn begins(&self, off: u64) -> Option<[u8; 12]> {
+        let mut b = [0; 12];
+        self.file.read_exact_at(&mut b, off + HEAD as u64).ok().map(|()| b)
+    }
+    /// The record at `off` in a form that any volume can have: without a dictionary, which it would not find there.
+    pub(super) fn portable(&self, off: u64, id: &Id) -> io::Result<(Head, Vec<u8>)> {
+        let (mut h, mut b) = self.stored(off, id)?;
+        if h.raw > 0 && packing::shared_in(&b).is_some() {
+            b = self.unpack(&b, h.raw as usize).ok_or_else(|| self.damaged(off))?;
+            (h.len, h.raw) = (b.len() as u32, 0);
+            if let Some(z) = packing::pack(&b, packing::FAST, true) {
+                (h.len, h.raw, b) = (z.len() as u32, h.len, z);
+            }
+            h.sum = sum(&b);
+        }
+        Ok((h, b))
     }
     /// The same for a reader, who knows where all of it is: into `b`, whose memory is used again. Returns where in it the piece begins.
     pub(super) fn piece_into(&self, s: &Spot, id: &Id, b: &mut Vec<u8>) -> io::Result<usize> {
@@ -246,7 +290,7 @@ impl Volume {
             return Err(damaged());
         }
         if h.raw > 0 {
-            *b = packing::unpack(&b[HEAD..], h.raw as usize).ok_or_else(damaged)?;
+            *b = self.unpack(&b[HEAD..], h.raw as usize).ok_or_else(damaged)?;
             return Ok(0);
         }
         Ok(HEAD)

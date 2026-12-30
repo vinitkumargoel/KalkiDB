@@ -3,7 +3,7 @@
 use super::footer::{Entry, List};
 use super::volume::{HEADER, Head, Volume, id_of};
 use super::walk::Found;
-use super::{Blob, Blobs, DIR, Id, Known, Spot};
+use super::{Blob, Blobs, DIR, Id, Known, Spot, shared};
 use crate::base::lock::Mutex;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, ErrorKind};
@@ -72,7 +72,7 @@ fn take_in(v: &mut Volume, len: u64, list: Option<List>, newest: bool, all: &mut
         v.list.store(l.at, Release);
         v.end.store(len, Release);
         v.synced.store(len, Release);
-        if v.read_list(l, |e| all.add(e)) {
+        if v.read_list(l, |e| if shared::is_shared(&e.id) { v.note_shared(&e.id, e.spot.off) } else { all.add(e) }) {
             return Ok(());
         }
     }
@@ -81,6 +81,10 @@ fn take_in(v: &mut Volume, len: u64, list: Option<List>, newest: bool, all: &mut
     v.walk(HEADER, upto, newest, &mut |f| {
         match f {
             Found::Good(off, h) if list.is_none() && !newest && all.has(&h) && v.piece(off, &h.id).is_err() => torn.push(off as u32),
+            Found::Good(off, h) if shared::is_shared(&h.id) => {
+                v.note_shared(&h.id, off as u32);
+                end = off + h.size();
+            }
             Found::Good(off, h) => {
                 all.add(Entry { id: h.id, n: h.n, last: h.last, spot: Spot::of(v.id, off, &h) });
                 end = off + h.size();
@@ -132,6 +136,6 @@ impl Blobs {
         }
         known.blobs = all.whole();
         known.bytes = known.blobs.values().map(|b| b.len).sum();
-        Ok(Arc::new(Blobs { dir, known: Mutex::new(known), tail: Default::default(), sync: Default::default(), packs: Default::default(), checks: Default::default() }))
+        Ok(Arc::new(Blobs { dir, known: Mutex::new(known), tail: Default::default(), sync: Default::default(), packs: Default::default(), shared: Default::default(), learned: Default::default(), checks: Default::default() }))
     }
 }
