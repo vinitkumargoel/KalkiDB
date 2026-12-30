@@ -255,6 +255,7 @@ impl Options {
             "--keyFile" => {
                 auth::read_key(&val()).unwrap_or_else(|e| quit(e));
                 (self.auth, self.key_file) = (true, true);
+                params::members_prove_by("keyFile");
             }
             "--replSet" => self.set = Some(val()).filter(|s| !s.is_empty()),
             "--oplogSize" => self.oplog_mb = number(&val(), |n| *n > 0, "--oplogSize needs a number of megabytes"),

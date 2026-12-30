@@ -3,7 +3,7 @@ use crate::commands::transactions;
 use crate::base::{clock, report, waits, work};
 use crate::base::cluster_part::{self, Part};
 use crate::base::err::*;
-use crate::commands::{check, params, seen, state, status};
+use crate::commands::{check, params, proof, seen, state, status};
 use crate::commands::cmd::args::{names, not_stable, stable, takes, unknown};
 use crate::commands::cmd::context::{Cx, is_change_stream};
 use crate::commands::rights::On;
@@ -18,11 +18,19 @@ use crate::types::bson::*;
 use std::sync::atomic::Ordering::*;
 use std::time::Duration;
 impl<'a> Cx<'a> {
-    /// Takes over the newest cluster time that the client knows of.
+    /// Takes over the newest cluster time that the client knows of, if it can't be made up.
     pub fn hears(&self) -> Res<()> {
-        if let Some(t) = get(self.body, b"$clusterTime").filter(|e| e.t == DOC).and_then(|e| get(e.v, b"clusterTime")).filter(|e| e.t == TS).map(|e| rd64(e.v))
+        if let Some(d) = get(self.body, b"$clusterTime").filter(|e| e.t == DOC)
+            && let Some(t) = get(d.v, b"clusterTime").filter(|e| e.t == TS).map(|e| rd64(e.v))
             && t > if router::on() { self.srv.cluster().clock().now() } else { self.srv.db.log.clock() }
         {
+            // up to the wall clock it moves nothing that the next write would not
+            if (t >> 32) as i64 > clock::now_ms() / 1000 && !proof::holds(d.v, t) && !self.may(&On::Cluster, "advanceClusterTime") {
+                if self.sess.users.is_empty() {
+                    return Ok(());
+                }
+                return err(KEY_NOT_FOUND, format!("Cache Reader No keys found for HMAC that is valid for time: {{ ts: Timestamp({}, {}) }} with id: {}", t >> 32, t as u32, opt_int(opt_doc(d.v, "signature"), "keyId", 0)));
+            }
             // a time far ahead would leave no room for optimes
             if (t >> 32) as i64 > clock::now_ms() / 1000 + 365 * 86400 {
                 return err(CLUSTER_TIME_FAILS_RATE_LIMITER, format!("New $clusterTime, {}, is too far from this node's wall clock time, {}.", t >> 32, clock::now_ms() / 1000));
@@ -203,7 +211,8 @@ impl<'a> Cx<'a> {
                 b"apiVersion" => self.asks.api = true,
                 b"autocommit" => self.asks.txn |= 1,
                 b"startTransaction" => self.asks.txn |= 2,
-                b"bypassDocumentValidation" if e.truthy() && self.name != "bulkWrite" => {
+                // (those that write to another collection than the one they name look into it by themselves)
+                b"bypassDocumentValidation" if e.truthy() && !matches!(self.name, "bulkWrite" | "aggregate" | "mapReduce") => {
                     let c = self.arg.as_str().unwrap_or("");
                     self.need(On::Ns(self.db, c), "bypassDocumentValidation")?;
                 }

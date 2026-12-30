@@ -437,12 +437,19 @@ pub fn abort(db: &Db, o: &Open) {
     db.sessions.aborted.fetch_add(1, Relaxed);
 }
 
+/// The user that the members of a set or cluster are to each other.
+pub const MEMBER: (&str, &str) = ("__system", "local");
+/// Whose session it is: a router names the user of a session, as it signs in at the shards for all its clients.
+pub fn owner(users: &[(String, String)], lsid: &[u8]) -> Vec<u8> {
+    let member = users.first().is_some_and(|u| (&u.0[..], &u.1[..]) == MEMBER);
+    get(lsid, b"uid").filter(|u| member && u.t == BIN && u.v.len() == 37).map_or_else(|| user_of(users), |u| u.v[5..].to_vec())
+}
 /// A session's key: the id that a command gives, and the user it belongs to, of those who are signed in on the connection.
 pub fn key(users: &[(String, String)], lsid: &[u8]) -> Res<Key> {
     let Some(id) = get(lsid, b"id").filter(|e| e.t == BIN && e.v.len() == 21 && e.v[4] == 4) else { return err(PARSE, "BSON field 'lsid.id' is missing or not a UUID") };
     let mut k = [0; 48];
     k[..16].copy_from_slice(&id.v[5..]);
-    k[16..].copy_from_slice(&user_of(users));
+    k[16..].copy_from_slice(&owner(users, lsid));
     Ok(k)
 }
 /// How a session's key names its user.

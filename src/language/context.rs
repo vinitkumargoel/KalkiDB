@@ -19,6 +19,7 @@ struct Command {
     now: Cell<i64>,
     /// The time of the replica set when the command began; 0 on a single server.
     cluster: Cell<u64>,
+    in_txn: Cell<bool>,
     /// The bytes of the constants that a command has worked out so far, and which command that is.
     settled: Cell<(u64, usize)>,
 }
@@ -54,7 +55,7 @@ struct Around {
     fault: RefCell<Fold>,
 }
 thread_local! {
-    static COMMAND: Command = const { Command { now: Cell::new(0), cluster: Cell::new(0), settled: Cell::new((0, 0)) } };
+    static COMMAND: Command = const { Command { now: Cell::new(0), cluster: Cell::new(0), in_txn: Cell::new(false), settled: Cell::new((0, 0)) } };
     static READING: Reading = const {
         Reading {
             apart: Cell::new(false),
@@ -108,6 +109,13 @@ pub fn set_cluster_time(ts: u64) {
 /// That time, for another thread that works for the command.
 pub fn cluster_time() -> u64 {
     COMMAND.with(|c| c.cluster.get())
+}
+/// Says whether the command that is starting belongs to a transaction, where some stages can't be.
+pub fn set_in_txn(on: bool) {
+    COMMAND.with(|c| c.in_txn.set(on));
+}
+pub fn in_txn() -> bool {
+    COMMAND.with(|c| c.in_txn.get())
 }
 /// The bytes of a timestamp for this moment, each one later than the last.
 pub fn stamp() -> [u8; 8] {

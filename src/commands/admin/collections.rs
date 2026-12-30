@@ -96,9 +96,10 @@ pub(super) fn drop_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if cx.arg.as_str() == Some("system.profile") && cx.srv.profiles.of(cx.db).is_some_and(|p| p.records()) {
         return err(ILLEGAL_OPERATION, "turn off profiling before dropping system.profile collection");
     }
+    let view = cx.srv.db.any(&ns)?.is_some_and(|c| c.is_view());
     if let Some(n) = cx.srv.db.drop_coll(&ns)? {
         let own = cx.arg.as_str() == Some("system.profile"); // MongoDB gives this one no index
-        if n > 0 {
+        if !view {
             o.int("nIndexesWas", if own { 0 } else { n as i64 });
         }
         o.str("ns", &ns);

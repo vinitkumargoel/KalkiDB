@@ -386,6 +386,9 @@ fn allowed(cx: &mut Cx, to: &Target, out: &El) -> Res<()> {
     for act in ["insert", if to.mode == Mode::Replace { "remove" } else { "update" }] {
         cx.need(On::Ns(to.db, to.coll), act)?;
     }
+    if opt_bool(cx.body, "bypassDocumentValidation", false) {
+        cx.need(On::Ns(to.db, to.coll), "bypassDocumentValidation")?;
+    }
     let ns = format!("{}.{}", to.db, to.coll);
     let far = cx.srv.reader().map(|e| listed(&**e, to.db, to.coll)).transpose()?.flatten();
     let far = far.is_some_and(|d| opt_str(&d, "type") == Some("view"));

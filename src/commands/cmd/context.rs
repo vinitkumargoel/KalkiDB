@@ -398,12 +398,20 @@ impl<'a> Cx<'a> {
         if e.t != DOC {
             return err(TYPE, format!("BSON field '{}.filter' is the wrong type '{}', expected type 'object'", self.name, type_name(e.t)));
         }
+        // what an earlier statement of the command knew is not known to this one
+        let own;
+        let vars = match vars {
+            Some(v) => v,
+            None => {
+                own = self.vars(self.body)?;
+                &own
+            }
+        };
         // a filter may ask for scores, but it has none
         let mut m = self.stocked(meta::knowing(meta::ANY | meta::UNTOLD, || query::parse_filter(e.v))?)?;
         if m.has_expr() {
-            let vars = vars.map_or_else(|| self.vars(self.body), |v| Ok(v.to_vec()))?;
             if !vars.is_empty() {
-                m.bind(&vars);
+                m.bind(vars);
             }
             m = m.with_expr_hints();
         }

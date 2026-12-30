@@ -45,9 +45,15 @@ pub fn may_modify(cx: &mut Cx) -> Res<()> {
 /// Checks the rights a pipeline needs, and notes them for the batches to come.
 pub fn may_run(cx: &mut Cx, stages: &[Stage], at: &At) -> Res<()> {
     match stages.first() {
-        Some(Stage::Source(n, e)) if matches!(&n[..], "$listLocalSessions" | "$listSessions") && get(e, b"").is_some_and(|e| opt_bool(e.v, "allUsers", false)) => cx.need(On::Cluster, "listSessions")?,
+        Some(Stage::Source(n, e)) if matches!(&n[..], "$listLocalSessions" | "$listSessions") && get(e, b"").is_some_and(|e| seen::others(&cx.sess.users, e.v)) => cx.need(On::Cluster, "listSessions")?,
         Some(Stage::Source(n, _)) if n == "$querySettings" => cx.need(On::Cluster, "querySettings")?,
-        Some(Stage::Source(n, _)) if n == "$queryStats" => cx.need(On::Cluster, "queryStatsRead")?,
+        Some(Stage::Source(n, e)) if n == "$queryStats" => {
+            // names in the clear take both rights
+            cx.need(On::Cluster, "queryStatsReadTransformed")?;
+            if !get(e, b"").is_some_and(|e| get(e.v, b"transformIdentifiers").is_some_and(|t| t.t == DOC)) {
+                cx.need(On::Cluster, "queryStatsRead")?;
+            }
+        }
         Some(Stage::Source(n, _)) if n == "$listCatalog" => cx.need(On::Cluster, "listDatabases")?,
         Some(Stage::Source(n, e)) if n == "$changeStream" => {
             let all = get(e, b"").is_some_and(|e| opt_bool(e.v, "allChangesForCluster", false));
@@ -62,6 +68,11 @@ pub fn may_run(cx: &mut Cx, stages: &[Stage], at: &At) -> Res<()> {
         _ => {}
     }
     parse::rights(stages, at, &mut cx.needs);
+    if opt_bool(cx.body, "bypassDocumentValidation", false) {
+        // the validator passed over is that of the collection which is written to
+        let to = cx.needs.iter().find(|n| matches!(n.2, "insert" | "update" | "remove")).map(|n| (n.0.clone(), n.1.clone(), "bypassDocumentValidation"));
+        cx.needs.extend(to);
+    }
     cx.needs.clone().iter().try_for_each(|(db, c, act)| cx.need(On::Ns(db, c), act))
 }
 /// Refuses a view that is on too many others, or reads such a one, before anything runs. The one that the

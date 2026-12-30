@@ -172,6 +172,12 @@ pub fn startup(arg: &str) -> Result<(), String> {
     unheard(p);
     Ok(())
 }
+/// How the members of the set show each other who they are, which an option has said.
+pub fn members_prove_by(how: &str) {
+    if let Some(p) = find("clusterAuthMode") {
+        p.put(V::str(how));
+    }
+}
 /// The parameters set so far.
 pub fn given() -> Vec<u8> {
     let mut o = vec![];

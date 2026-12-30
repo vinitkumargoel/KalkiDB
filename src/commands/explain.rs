@@ -89,7 +89,12 @@ pub fn may(cx: &mut Cx, db: &str, coll: &str, name: &str, b: &[u8]) -> Res<()> {
         "findAndModify" => &["find", "update"],
         _ => &["find"],
     };
-    for a in acts {
+    let upserts = |b| opt_bool(b, "upsert", false);
+    let inserts = match name {
+        "update" => get(b, b"updates").is_some_and(|l| l.items().any(|u| u.t == DOC && upserts(u.v))),
+        _ => name == "findAndModify" && upserts(b),
+    };
+    for a in acts.iter().chain(inserts.then_some(&"insert")) {
         cx.need(On::Ns(db, coll), a)?;
     }
     Ok(())

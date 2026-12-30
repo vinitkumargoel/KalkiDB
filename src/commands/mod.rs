@@ -13,6 +13,7 @@ pub mod guard;
 pub mod mapreduce;
 pub mod owed;
 pub mod params;
+pub mod proof;
 pub mod recent;
 pub mod rights;
 pub mod saving;

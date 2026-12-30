@@ -41,9 +41,8 @@ pub fn run(cx: &mut Cx, local: Handler, o: &mut Vec<u8>) -> Res<()> {
     }
     permit::check(cx)?;
     cx.hears()?;
-    across::enter(cx)?;
-    let ends = cx.command.ends_txn();
-    let r = if ends { across::end(cx, cx.srv.cluster(), o) } else { go(cx, local, o) };
+    // a statement that is refused as soon as its transaction is found has ended it, like one that fails later
+    let r = across::enter(cx).and_then(|_| if cx.command.ends_txn() { across::end(cx, cx.srv.cluster(), o) } else { go(cx, local, o) });
     if r.is_ok() && get(cx.body, b"autocommit").is_some() {
         across::put_token(o);
     }

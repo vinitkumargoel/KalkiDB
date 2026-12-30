@@ -16,13 +16,13 @@ use std::time::Instant;
 const AT: Names = Names { name: "bulkWrite.ops", q: b"filter", u: b"updateMods", c: b"constants" };
 
 #[derive(Clone, Copy, PartialEq)]
-enum Does {
+pub enum Does {
     Insert,
     Update,
     Delete,
 }
 /// One operation: what it does, to which of the collections, and its document.
-struct Op<'a>(Does, usize, &'a [u8]);
+pub struct Op<'a>(Does, usize, &'a [u8]);
 
 /// The number of the collection an operation names. Its first field says what it does as well.
 fn read(s: &[u8]) -> Res<Op<'_>> {
@@ -140,7 +140,8 @@ impl Results {
     }
 }
 
-pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+/// Reads the whole command, and refuses it if any part of it is not as it has to be or not allowed.
+pub fn read_all<'a>(cx: &mut Cx<'a>) -> Res<(Vec<Op<'a>>, Vec<&'a str>)> {
     let (docs, many) = cx.docs("ops")?;
     work::listed(many, cmd::LIST, cmd::LONG_LIST)?;
     let mut ops = Vec::with_capacity(many);
@@ -158,6 +159,11 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     cx.check_stmts(many)?;
     rights(cx, &ops, &names)?;
+    Ok((ops, names))
+}
+pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let (ops, names) = read_all(cx)?;
+    let many = ops.len();
     // after the first change a command has to stay on its thread
     let quick = |x: &Op| x.0 == Does::Insert || !opt_bool(x.2, "multi", false) && cmd::by_id(opt_doc(x.2, "filter"));
     if many > 1 && !ops.iter().all(quick) {

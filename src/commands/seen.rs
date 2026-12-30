@@ -102,6 +102,11 @@ pub fn sessions() -> usize {
     s.clean();
     s.last.len()
 }
+/// Does it ask for anyone's sessions but the asking user's own?
+pub fn others(me: &[(String, String)], how: &[u8]) -> bool {
+    let own = |u: &El| me.iter().any(|m| opt_str(u.v, "user") == Some(&m.0) && opt_str(u.v, "db") == Some(&m.1));
+    opt_bool(how, "allUsers", false) || get(how, b"users").is_some_and(|l| !l.items().all(|u| own(&u)))
+}
 /// The documents of $listLocalSessions and $listSessions.
 pub fn list_sessions(cx: &Cx, how: &[u8]) -> Vec<u8> {
     let all = opt_bool(how, "allUsers", false);

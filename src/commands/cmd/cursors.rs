@@ -41,6 +41,8 @@ pub struct Cur {
     pub(super) needs: Vec<stage::Need>,
     /// The id of the session it was opened in.
     pub session: Option<Vec<u8>>,
+    /// Whose session that is, where a router has opened it for a user.
+    pub(super) acts_for: Option<Vec<u8>>,
     pub used: Instant,
     pub(super) born: Instant,
     /// Batches so far. 0: it was never kept.
@@ -93,6 +95,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         owner: cx.sess.users.clone(),
         needs: vec![],
         session: get(opt_doc(cx.body, "lsid"), b"id").map(|i| i.v.to_vec()),
+        acts_for: get(cx.body, b"lsid").filter(|s| s.t == DOC && get(s.v, b"uid").is_some()).map(|s| txn::owner(&cx.sess.users, s.v)),
         used: Instant::now(),
         born: Instant::now(),
         batches: 0,
@@ -358,6 +361,10 @@ impl Cur {
             }
         })
     }
+    /// How a session's key names its user.
+    pub fn uid(&self) -> Vec<u8> {
+        self.acts_for.clone().unwrap_or_else(|| txn::user_of(&self.owner))
+    }
     fn summary(&self) -> &str {
         if self.plan.is_empty() { "QUEUED_DATA" } else { &self.plan }
     }
@@ -370,7 +377,7 @@ impl Cur {
             if let Some(s) = &self.session {
                 let x = o.begin_el(DOC, b"lsid");
                 o.raw(BIN, b"id", s);
-                o.raw(BIN, b"uid", &[&[32, 0, 0, 0, 0][..], &txn::user_of(&self.owner)].concat());
+                o.raw(BIN, b"uid", &[&[32, 0, 0, 0, 0][..], &self.uid()].concat());
                 o.end(x);
             }
             if !self.owner.is_empty() {
@@ -470,6 +477,11 @@ fn is_for(cx: &Cx, id: i64, c: &Cur) -> Res<()> {
     }
     let mine = get(opt_doc(cx.body, "lsid"), b"id").map(|i| i.v);
     if c.session.as_deref() != mine {
+        if cx.srv.auth {
+            let user = crate::base::base64::base64(&txn::user_of(&cx.sess.users));
+            let show = |s: Option<&[u8]>| s.map_or("none".into(), |s| format!("{} - {user} -  - ", crate::base::hash::uuid_text(&s[5.min(s.len())..])));
+            return err(UNAUTHORIZED, format!("Cursor session id ({}) is not the same as the operation context's session id ({})", show(c.session.as_deref()), show(mine)));
+        }
         let show = |s: &[u8]| hex(&s[5.min(s.len())..]);
         return match (&c.session, mine) {
             (None, Some(m)) => err(50736, format!("Cannot run getMore on cursor {id}, which was not created in a session, in session {}", show(m))),
