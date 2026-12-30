@@ -1520,13 +1520,91 @@ fn together(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env, soon: &mut Soon) ->
     cu.done = !more;
     Ok(Some(crew))
 }
+/// Which stage is the $group that columns could do: the first, or the second if what comes first only unwinds a list for it.
+fn head(ops: &[Op]) -> Option<usize> {
+    match ops {
+        [Op { w: Work::Groups(_), .. }, ..] => Some(0),
+        [Op { s: Stage::Unwind { index: None, keep: false, .. }, .. }, Op { w: Work::Groups(_), .. }, ..] => Some(1),
+        _ => None,
+    }
+}
 /// Has the $group that comes first take what it reads from columns, instead of the documents. If that can't be done, or not to
 /// the end, nothing has happened.
 fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
-    let Some(Op { s: Stage::Group(key, accs), w: Work::Groups(g), mem, .. }) = pipe.ops.first_mut() else { return Ok(()) };
+    let Some(at) = head(&pipe.ops) else { return Ok(()) };
+    // two of them that only count different pairs are done as one
+    if at == 0
+        && let [Op { s: Stage::Group(key, accs), w: Work::Groups(first), .. }, Op { s: Stage::Group(k, a), w: Work::Groups(g), mem, .. }, ..] = &mut pipe.ops[..]
+        && first.list.is_empty()
+        && gather::Pairs::fits(key, accs, (k, a))
+    {
+        gathered(cu, (key, accs), Some((k, a)), None, g, mem, env)?;
+        if cu.done || env.run.wish.is_some() {
+            return Ok(());
+        }
+    }
+    let (before, rest) = pipe.ops.split_at_mut(at);
+    let Some(Op { s: Stage::Group(key, accs), w: Work::Groups(g), mem, .. }) = rest.first_mut() else { return Ok(()) };
+    let list = before.first().and_then(|o| if let Stage::Unwind { path, .. } = &o.s { Some(&path.s[..]) } else { None });
+    gathered(cu, (key, accs), None, list, g, mem, env)
+}
+/// What takes the rows of columns into groups.
+struct Taker<'a> {
+    key: &'a Key,
+    accs: &'a [AccDef],
+    /// Another $group that counts the groups of the first.
+    then: Option<(&'a Key, &'a [AccDef])>,
+    /// The list whose items are to be taken in place of the documents.
+    list: Option<&'a str>,
+    g: &'a mut Groups,
+    mem: &'a mut Mem,
+    way: gather::Way,
+    pairs: gather::Pairs,
+}
+impl Taker<'_> {
+    fn take(&mut self, s: &crate::storage::cols::Store, feed: &mut dyn FnMut(&mut dyn FnMut(gather::Rows) -> Res<()>) -> Res<()>) -> Res<bool> {
+        let (key, accs) = (self.key, self.accs);
+        if let Some(then) = self.then {
+            return self.pairs.take(s.all(), key, accs, then, self.g, self.mem, feed);
+        }
+        let Some(list) = self.list else { return gather::group(s.all(), key, accs, self.g, &mut self.way, self.mem, feed) };
+        let Some(t) = s.unwound(list) else { return Ok(false) };
+        let mut at = Vec::with_capacity(2 * gather::BATCH);
+        gather::group(t, key, accs, self.g, &mut self.way, self.mem, &mut |f| {
+            feed(&mut |rows| {
+                if let gather::Rows::Span(from, n) = rows
+                    && let Some((from, n)) = t.span(from, n)
+                {
+                    return (from..from + n).step_by(gather::BATCH).try_for_each(|i| f(gather::Rows::Span(i, gather::BATCH.min(from + n - i))));
+                }
+                at.clear();
+                let mut one = |row: usize| -> Res<()> {
+                    at.extend(t.items(row));
+                    if at.len() >= gather::BATCH {
+                        at.chunks(gather::BATCH).try_for_each(|l| f(gather::Rows::List(l)))?;
+                        at.clear();
+                    }
+                    Ok(())
+                };
+                match rows {
+                    gather::Rows::Span(from, n) => (from..from + n).try_for_each(&mut one)?,
+                    gather::Rows::List(l) => l.iter().try_for_each(|r| one(*r as usize))?,
+                }
+                f(gather::Rows::List(&at))
+            })
+        })
+    }
+}
+/// See `by_columns`. With `then`, the groups are those of that $group.
+fn gathered(cu: &mut Cursor, (key, accs): (&Key, &[AccDef]), then: Option<(&Key, &[AccDef])>, list: Option<&str>, g: &mut Groups, mem: &mut Mem, env: &mut Env) -> Res<()> {
     let Some(mut names) = gather::fields(key, accs).filter(|_| g.list.is_empty() && env.run.view.is_none() && !crate::storage::cols::parted(&cu.q.filter) && !crate::storage::cols::fickle(&cu.q.filter)) else { return Ok(()) };
     if crate::storage::cols::off() {
         return Ok(());
+    }
+    if let Some(l) = list {
+        // (an index that has the items has none of what they belong together with)
+        let Some(all) = names.iter().map(|n| crate::storage::cols::in_list(l, n)).collect::<Option<Vec<_>>>().filter(|_| !cu.fills()) else { return Ok(()) };
+        names = all;
     }
     let (docs, keys) = (env.run.docs, env.run.keys);
     // where an index is left aside, documents come in another order: not for $first or $push
@@ -1543,7 +1621,7 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
     let (Key::Ex(by) | Key::Bucket(by, ..) | Key::Field(_, by)) = &*key;
     let kind = std::mem::discriminant(&*key);
     let args: Vec<_> = accs.iter().map(|a| (a.op, &a.arg)).collect();
-    let query = |cu: &Cursor| hash_secret(0, format!("{kind:?}{by:?}{args:?}{:?}{whole}", cu.q.filter).as_bytes());
+    let query = |cu: &Cursor| hash_secret(0, format!("{kind:?}{by:?}{args:?}{:?}{whole}{list:?}{}", cu.q.filter, then.is_some()).as_bytes());
     if cu.c.look()?.cols.vain.has(|| query(cu)) {
         return Ok(());
     }
@@ -1558,25 +1636,32 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
         env.run.keys = keys;
         if !crate::storage::cols::prepare(&cu.c, env.db, &names, values, reads, env.run)? {
             if let Some(w) = &mut env.run.wish {
-                w.sure = gather::easy(key, accs);
+                w.sure = then.is_some() || gather::easy(key, accs);
             }
             return Ok(());
         }
     }
-    let mut way = gather::Way::new(cu.fills());
-    let done = if whole { grouped_by_scan(cu, &names, (key, accs), g, &mut way, mem, env) } else { grouped_by_index(cu, &names, (key, accs), g, &mut way, mem, env) };
+    let mut t = Taker { key, accs, then, list, g, mem, way: gather::Way::new(cu.fills()), pairs: gather::Pairs::default() };
+    let done = if whole { grouped_by_scan(cu, &names, &mut t, env) } else { grouped_by_index(cu, &names, &mut t, env) };
+    let Taker { g, mem, mut way, pairs, .. } = t;
+    let rows = way.rows + pairs.rows;
     match done {
         Ok(true) => {
             cu.done = true;
-            let grew = way.end(accs, g);
-            mem.grow(grew - way.held as isize)?;
+            match then {
+                Some((_, accs)) => mem.grow(pairs.end(accs, g))?,
+                None => {
+                    let grew = way.end(accs, g);
+                    mem.grow(grew - way.held as isize)?;
+                }
+            }
         }
         Err(e) if matches!(e.code, OFFLOAD | TIMEOUT | INTERRUPTED) => return Err(e),
         // the usual way finds the error that comes first, if it was one
         _ => {
             (*g, env.run.docs, env.run.keys) = (Groups::new(), docs, keys);
             mem.set(0)?;
-            if way.rows > 0 {
+            if rows > 0 {
                 cu.c.look()?.cols.vain.add(query(cu));
             }
         }
@@ -1596,7 +1681,7 @@ struct Soon {
 impl Soon {
     /// Call when by_columns() could do nothing.
     fn new(cu: &Cursor, pipe: &Pipe, run: &mut Run) -> Res<Soon> {
-        let wish = run.wish.take().filter(|_| !cu.done && matches!(pipe.ops.first(), Some(Op { w: Work::Groups(_), .. })));
+        let wish = run.wish.take().filter(|_| !cu.done && head(&pipe.ops).is_some());
         let (docs, keys) = (run.docs, run.keys);
         let (mut n, mut start) = (if wish.is_some() { cu.places(run)?.map(|n| n as u64) } else { None }, None);
         // by_columns() has seen to it that the order does not matter
@@ -1620,7 +1705,8 @@ impl Soon {
             self.wish = Some(wish);
             return Ok(false);
         }
-        let Some(Op { w: Work::Groups(g), mem, .. }) = pipe.ops.first_mut() else { return Ok(false) };
+        let Some(at) = head(&pipe.ops) else { return Ok(false) };
+        let Op { w: Work::Groups(g), mem, .. } = &mut pipe.ops[at] else { return Ok(false) };
         if g.spilled() {
             return Ok(false);
         }
@@ -1636,17 +1722,17 @@ impl Soon {
             (cu.done, self.came) = (true, true);
             return Ok(true);
         }
-        if let Some(Op { w: Work::Groups(g), mem, .. }) = pipe.ops.first_mut() {
+        if let Op { w: Work::Groups(g), mem, .. } = &mut pipe.ops[at] {
             (*g, *mem, env.run.docs, env.run.keys) = was;
         }
         Ok(false)
     }
 }
 /// Groups what a scan of the whole collection finds. False: it can't be done.
-fn grouped_by_scan(cu: &Cursor, names: &[String], (key, accs): (&Key, &[AccDef]), g: &mut Groups, way: &mut gather::Way, mem: &mut Mem, env: &mut Env) -> Res<bool> {
+fn grouped_by_scan(cu: &Cursor, names: &[String], t: &mut Taker, env: &mut Env) -> Res<bool> {
     cu.over_columns(env.db, env.run, names, &mut |p, part, run| {
         let mut rids = Vec::with_capacity(gather::BATCH + 64);
-        gather::group(p.s, key, accs, g, way, mem, &mut |f| {
+        t.take(p.s, &mut |f| {
             for at in part.clone().step_by(gather::BATCH) {
                 let end = part.end.min(at + gather::BATCH);
                 if p.all(at, end) {
@@ -1663,7 +1749,7 @@ fn grouped_by_scan(cu: &Cursor, names: &[String], (key, accs): (&Key, &[AccDef])
     })
 }
 /// The same for the documents that an index finds by its keys alone. False: it can't be done.
-fn grouped_by_index(cu: &Cursor, names: &[String], (key, accs): (&Key, &[AccDef]), g: &mut Groups, way: &mut gather::Way, mem: &mut Mem, env: &mut Env) -> Res<bool> {
+fn grouped_by_index(cu: &Cursor, names: &[String], t: &mut Taker, env: &mut Env) -> Res<bool> {
     /// Keys to read under one lock.
     const PART: usize = 1 << 13;
     let (mut at, mut rids) = (Some((0, vec![])), vec![]);
@@ -1681,7 +1767,7 @@ fn grouped_by_index(cu: &Cursor, names: &[String], (key, accs): (&Key, &[AccDef]
         if !cu.records(&d, env.run, &mut at, PART, &mut rids) || !rids.iter().all(|r| s.there(*r as usize)) {
             return Ok(false);
         }
-        if !gather::group(&s, key, accs, g, way, mem, &mut |f| rids.chunks(gather::BATCH).try_for_each(|l| f(gather::Rows::List(l))))? {
+        if !t.take(&s, &mut |f| rids.chunks(gather::BATCH).try_for_each(|l| f(gather::Rows::List(l))))? {
             return Ok(false);
         }
         env.run.docs += rids.len() as u64;
