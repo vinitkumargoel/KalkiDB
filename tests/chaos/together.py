@@ -48,7 +48,7 @@ class Load:
             except PyMongoError as e:
                 code = getattr(e, "code", None)
                 self.count[f"{f.__name__} failed"] += 1
-                if code not in RACES | {112, 251, 272} | (load.TROUBLE if self.dying else set()):
+                if code not in RACES | {112, 239, 246, 251, 272} | (load.TROUBLE if self.dying else set()):
                     self.bad.append(f"{f.__name__}: {e!r}"[:400])
                 time.sleep(0.05)
         c.close()

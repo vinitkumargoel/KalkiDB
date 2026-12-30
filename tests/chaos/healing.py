@@ -55,10 +55,9 @@ def said(s, what, seconds=0, after=0):
 
 
 def fill(c, mb):
-    """So much log, about, and few documents."""
-    d = os.urandom(50_000)
+    """So much log, about, and few documents. Each version has bytes of its own: of what stays the same, the log gets nothing."""
     for i in range(mb * 20):
-        c.app.f.replace_one({"_id": i % 20}, {"_id": i % 20, "n": i, "d": d}, upsert=True)
+        c.app.f.replace_one({"_id": i % 20}, {"_id": i % 20, "n": i, "d": os.urandom(50_000)}, upsert=True)
 
 
 def damage(s):

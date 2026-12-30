@@ -264,7 +264,7 @@ dependencies = [
 
 [[package]]
 name = "kalkidb"
-version = "0.1.1"
+version = "0.1.71"
 dependencies = [
  "aws-lc-rs",
  "aws-lc-sys",
@@ -281,7 +281,7 @@ dependencies = [
 
 [[package]]
 name = "kalkidb-embedded"
-version = "0.1.0"
+version = "0.1.71"
 dependencies = [
  "bson",
  "kalkidb-engine",
@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "kalkidb-engine"
-version = "0.1.0"
+version = "0.1.71"
 dependencies = [
  "aws-lc-rs",
  "aws-lc-sys",
@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "kalkidb-library"
-version = "0.1.0"
+version = "0.1.71"
 dependencies = [
  "aws-lc-rs",
  "aws-lc-sys",
