@@ -13,7 +13,7 @@ console.log(await birds.findOne({ name: "heron" }));
 await client.close();
 ```
 
-Existing code mostly needs another `require` and a directory in the place of the address. Types for TypeScript are included. Short
+Existing code mostly needs another `require` and a directory in the place of the address. Types for TypeScript are included. ([`packages/client`](../client/README.md) has the same methods for a server.) Short
 commands run at once, and longer ones on threads of the package's own. When short ones follow each other for more than 2 milliseconds,
 the next answer lets the event loop go on first, so timers and sockets get their turn during a long loop.
 
