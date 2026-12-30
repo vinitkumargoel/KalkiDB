@@ -3,7 +3,7 @@ use crate::pipeline::{docs::{self, fits}, elsewhere::{self, Elsewhere}, env::Env
 use crate::types::{bson::*, collation::{self, Rule}};
 use crate::storage::{admit::{fit, ready}, index::Index, log::Log, oplog, options::Options, store::{Coll, Data, valid_db}};
 use crate::base::{err::*, work::{self, Mem}};
-use crate::language::{args::{choice, fields, path, variables}, expr::{self, Ex}, query::{M, Path}, rewrite::Rewrite, update::Update};
+use crate::language::{args::{choice, fields, path, variables}, expr::{self, Ex}, query::{M, Path}, rewrite::Rewrite, update::{Changed, Update}};
 use std::sync::Arc;
 
 
@@ -481,12 +481,10 @@ impl Rules {
             }
         };
         let Some(old) = d.doc(log, rid) else { return Ok(false) };
-        let (new, _) = u.apply(old, &M::True, false).map_err(|e| self.failed(e))?;
+        let Changed { doc: new, told, .. } = u.change(old, &M::True, log.replicated()).map_err(|e| self.failed(e))?;
         fits_in(&new)?;
         if new != old {
-            if log.replicated() {
-                oplog::by(Some(&u));
-            }
+            oplog::told(told);
             store(c, d, log, Some((rid, old)), &new, env.run.writes.unchecked).map_err(|e| self.failed(e))?;
         }
         Ok(true)

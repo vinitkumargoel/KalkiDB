@@ -13,8 +13,10 @@ use std::collections::HashMap;
 
 mod edit;
 mod small;
+pub mod told;
 mod values;
 use edit::{Cx, edit};
+use told::{Deed, Told, put_deeds};
 
 #[derive(Clone)]
 enum Op {
@@ -38,6 +40,8 @@ enum Op {
     /// The operation, its number and whether that is a long.
     Bit(Vec<(u8, i64, bool)>),
     Rename(Path),
+    /// What $rename does at the new name.
+    Moved(V<'static>),
 }
 type Segs = Vec<Box<[u8]>>;
 pub struct Item {
@@ -54,7 +58,7 @@ pub enum Update {
 }
 
 /// Fields are handled in this order: numbers by size, between the names that sort before and after them.
-pub fn seg_cmp(a: &[u8], b: &[u8]) -> Ordering {
+fn seg_cmp(a: &[u8], b: &[u8]) -> Ordering {
     let n = |s| seg_index(s).filter(|i| *i > 0);
     match (n(a), n(b)) {
         (Some(x), Some(y)) => x.cmp(&y),
@@ -193,29 +197,14 @@ fn top_name<'a>(f: &El<'a>, name: &mut Option<&'a str>) -> Res<()> {
     Ok(())
 }
 
-/// A path that an update by operators writes to, and whether it only adds to an array there.
-pub type Touched = (Segs, Adds);
-/// Which elements a path's operator can add to an array, for which the oplog tells no more than those.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Adds {
-    No,
-    /// $addToSet, at the end
-    Set,
-    /// $push without $sort, and its $position
-    Push(Option<i64>),
+/// What an update makes of a document.
+pub struct Changed {
+    pub doc: Vec<u8>,
+    /// It counts as a change even if the document is the same.
+    pub wrote: bool,
+    pub told: Told,
 }
 impl Update {
-    /// The paths it writes to, as written: with $ and $[] in them.
-    pub fn touched(&self) -> Vec<Touched> {
-        let Update::Ops { items, .. } = self else { return vec![] };
-        let to = |i: &Item| if let Op::Rename(to) = &i.op { Some((to.segs.clone(), Adds::No)) } else { None };
-        let adds = |op: &Op| match op {
-            Op::AddToSet(_) => Adds::Set,
-            Op::Push { sort: None, pos, .. } => Adds::Push(*pos),
-            _ => Adds::No,
-        };
-        items.iter().flat_map(|i| [Some((i.segs.clone(), adds(&i.op))), to(i)]).flatten().collect()
-    }
     /// Gives a pipeline its variables.
     pub fn bind(&mut self, vars: &[(String, V<'static>)]) {
         if let Update::Pipe(p) = self {
@@ -420,16 +409,33 @@ impl Update {
     /// The document after the update, and whether that counts as a change even if it is the same. `insert` is set
     /// when an upsert is making a new one.
     pub fn apply(&self, old: &[u8], filter: &M, insert: bool) -> Res<(Vec<u8>, bool)> {
+        self.changed(old, filter, insert, false).map(|x| (x.doc, x.wrote))
+    }
+    /// The same, for a document that is there. `tells`: the oplog will want to know what was done.
+    pub fn change(&self, old: &[u8], filter: &M, tells: bool) -> Res<Changed> {
+        self.changed(old, filter, false, tells)
+    }
+    fn changed(&self, old: &[u8], filter: &M, insert: bool, tells: bool) -> Res<Changed> {
         work::spend(old.len() / 8)?; // it is copied several times
+        let mut told = Told::Unsaid;
         let (new, forced) = match self {
             Update::Replace(u, stamp) => {
                 self.one_id()?;
+                told = Told::Whole;
                 // MongoDB compares before it puts _id in its place
                 (replaced(old, u, *stamp), iter(u).next().is_some_and(|e| e.key != b"_id"))
             }
-            Update::Pipe(p) => id_first(rewritten(p, old)?, old),
-            Update::Ops { items, positional: false, filters } => operated(items, filters, old, insert)?,
-            Update::Ops { items, positional: true, filters } => operated(&placed(items, if insert { None } else { filter.position(old) })?, filters, old, insert)?,
+            Update::Pipe(p) => {
+                let new = rewritten(p, old)?;
+                if tells {
+                    told = Told::pipeline(old, &new);
+                }
+                id_first(new, old)
+            }
+            Update::Ops { items, positional, filters } => {
+                let there = if *positional { Some(placed(items, if insert { None } else { filter.position(old) })?) } else { None };
+                operated(there.as_deref().unwrap_or(items), filters, old, insert, tells.then_some(&mut told))?
+            }
         };
         self.check_id(old, &new, insert)?;
         if matches!(self, Update::Replace(..)) && !insert {
@@ -442,7 +448,7 @@ impl Update {
         if new.len() > MAX_DOC {
             return err(BSON_OBJECT_TOO_LARGE, format!("Resulting document after update is larger than {MAX_DOC}"));
         }
-        Ok((new, forced))
+        Ok(Changed { doc: new, wrote: forced, told })
     }
     /// Refuses a new document with another _id, or with one that no document can have. Operators that change a document have looked at it
     /// already.
@@ -496,7 +502,7 @@ impl Update {
             return err(NOT_SINGLE_VALUE_FIELD, if a == b { format!("cannot infer query fields to set, path '{a}' is matched twice") } else { format!("cannot infer query fields to set, both paths '{b}' and '{a}' are matched") });
         }
         let mut start = Vec::new();
-        edit(&Cx::new(EMPTY, &[], true), None, EMPTY, false, &order, 0, &mut start)?;
+        edit(&Cx::new(EMPTY, &[], true, false), None, EMPTY, false, &order, 0, &mut start)?;
         let new = self.apply(&start, filter, true)?.0;
         // _id first, made here when nothing gave one
         let mut o = Vec::with_capacity(new.len() + 20);
@@ -519,10 +525,10 @@ fn placed(items: &[Item], at: Option<usize>) -> Res<Vec<Item>> {
     v.sort_by(|a, b| path_cmp(&a.segs, &b.segs));
     Ok(v)
 }
-/// What the operators make of a document, and whether that counts as a change even if it is the same.
-fn operated(items: &[Item], filters: &[(String, M)], old: &[u8], insert: bool) -> Res<(Vec<u8>, bool)> {
+/// What the operators make of a document, and whether that counts as a change even if it is the same. `told` gets what they did.
+fn operated(items: &[Item], filters: &[(String, M)], old: &[u8], insert: bool, told: Option<&mut Told>) -> Res<(Vec<u8>, bool)> {
     let mut list: Vec<&Item> = items.iter().filter(|i| insert || !i.insert_only || i.segs.iter().any(|s| filter_of(s).is_some())).collect();
-    let cx = Cx::new(old, filters, insert);
+    let cx = Cx::new(old, filters, insert, told.is_some());
     // a rename is an unset and a set, or nothing
     let mut extra = vec![];
     if list.iter().any(|i| matches!(i.op, Op::Rename(_))) {
@@ -537,7 +543,13 @@ fn operated(items: &[Item], filters: &[(String, M)], old: &[u8], insert: bool) -
                 });
                 match v {
                     Ok(None) => continue,
-                    Ok(Some(v)) => extra.push(Item { segs: to.segs.clone(), op: Op::Set(v), insert_only: false }),
+                    Ok(Some(v)) => {
+                        extra.push(Item { segs: to.segs.clone(), op: Op::Moved(v), insert_only: false });
+                        if &*i.segs[0] == b"_id" && !insert {
+                            wrong.push((&to.segs, fault(IMMUTABLE_FIELD, format!("Performing an update on the path '{}' would modify the immutable field '_id'", joined(&i.segs)))));
+                            continue;
+                        }
+                    }
                     Err(e) => {
                         wrong.push((&to.segs, e));
                         continue;
@@ -550,20 +562,28 @@ fn operated(items: &[Item], filters: &[(String, M)], old: &[u8], insert: bool) -
         list.extend(&extra);
         list.sort_by(|a, b| path_cmp(&a.segs, &b.segs));
         if let Some((at, e)) = wrong.into_iter().min_by(|a, b| path_cmp(a.0, b.0)) {
-            list.retain(|i| path_cmp(&i.segs, at) == Ordering::Less);
+            // (that of an _id which is renamed shows only once it is at its new place)
+            list.retain(|i| path_cmp(&i.segs, at) != Ordering::Greater);
             return Err(first_error(&cx, old, &list).unwrap_or(e));
         }
     }
     match changed(&cx, old, &list) {
-        Ok(o) => Ok((o, cx.forced.get())),
+        Ok((o, deeds)) => {
+            if let (Some(t), Some(deeds)) = (told, deeds) {
+                let mut b = vec![];
+                put_deeds(&deeds, false, &o, &mut b);
+                *t = Told::Diff(b);
+            }
+            Ok((o, cx.forced.get()))
+        }
         Err(e) if list.len() < 2 => Err(e),
         Err(e) => Err(first_error(&cx, old, &list).unwrap_or(e)),
     }
 }
 /// The document with the items applied, if it can be stored so.
-fn changed(cx: &Cx, old: &[u8], list: &[&Item]) -> Res<Vec<u8>> {
+fn changed<'a>(cx: &Cx, old: &'a [u8], list: &[&'a Item]) -> Res<(Vec<u8>, Option<Vec<Deed<'a>>>)> {
     let mut o = Vec::with_capacity(old.len() + 64);
-    edit(cx, None, old, false, list, 0, &mut o)?;
+    let deeds = edit(cx, None, old, false, list, 0, &mut o)?;
     // a field that is there may change inside
     if list.iter().any(|i| i.segs[0].starts_with(b"$") && (i.segs.len() == 1 || get(old, &i.segs[0]).is_none())) && !cx.insert {
         dollars(&o, Some(old))?;
@@ -573,7 +593,7 @@ fn changed(cx: &Cx, old: &[u8], list: &[&Item]) -> Res<Vec<u8>> {
     {
         return fixed_id(old, &o, list);
     }
-    Ok(o)
+    Ok((o, deeds))
 }
 /// Which mistake of an update that failed to tell: MongoDB goes by the order of the paths, while a document is changed in the order of
 /// its own fields, which needs only one pass. So this looks again, one field after the other, but only when there is a mistake.
@@ -597,7 +617,7 @@ fn apart<'a>(old: &'a [u8], items: &'a [&'a Item], d: usize) -> impl Iterator<It
     items.chunk_by(move |a, b| a.segs[d] == b.segs[d]).map(move |g| (doc(|o| fields.get(&*g[0].segs[d]).into_iter().for_each(|e| o.el(e))), g))
 }
 /// What a pipeline made of `old`, with its _id first, and whether that had to be moved or brought back.
-fn id_first(new: Vec<u8>, old: &[u8]) -> (Vec<u8>, bool) {
+pub fn id_first(new: Vec<u8>, old: &[u8]) -> (Vec<u8>, bool) {
     match get(&new, b"_id").or(get(old, b"_id")) {
         Some(id) if iter(&new).next().is_none_or(|e| e.key != b"_id") => {
             let mut o = Vec::with_capacity(new.len() + 24);

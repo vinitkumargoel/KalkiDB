@@ -496,7 +496,7 @@ impl AccDef {
             if d.len() < 4096 || *copied < d.len() * 16 {
                 work::spend((d.len() + v.b.len()) / 64)?;
                 let new = expr::merge(d, &v.b);
-                work::room(new.len())?;
+                work::large(new.len())?;
                 grew = new.len() as isize - d.len() as isize;
                 *copied += new.len();
                 *d = new;
@@ -510,7 +510,7 @@ impl AccDef {
         let had = if grew < 0 { 0 } else { f.held() };
         work::spend(v.b.len() / 16)?;
         f.add(&v.b);
-        work::room(f.size)?;
+        work::large(f.size)?;
         Ok(grew + f.held() as isize - had as isize)
     }
     /// The accumulators that hold several values, whose number is limited.

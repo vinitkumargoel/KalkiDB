@@ -209,7 +209,7 @@ impl Call {
             return err(JS_INTERPRETER_FAILURE, "Failed to invoke JS function :: function id = 2: e-runtime message : '__accumulate is not a function', file : 'wasm:function', line : 1, column : 185\n@wasm:function:1:185\n");
         };
         let v = f.fold(&s.now.as_ref().unwrap().el(), &std::mem::take(&mut s.waiting))?;
-        work::room(v.b.len())?;
+        work::large(v.b.len())?;
         s.now = Some(v);
         Ok(())
     }

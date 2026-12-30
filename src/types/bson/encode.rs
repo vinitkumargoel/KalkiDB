@@ -67,8 +67,8 @@ pub fn encode(e: &El, o: &mut Vec<u8>) {
                     let (d, digits) = x.split();
                     match x.to_i64() {
                         Some((i, exact)) if d.abs() >= TWO53 && digits.is_some() => {
-                            let i = if exact || i > 0 { i } else { i - 1 };
-                            (d, (i as i128 - d as i128) as u16, if exact { None } else { digits })
+                            let i = i as i128 - (!exact && i <= 0) as i128;
+                            (d, (i - d as i128) as u16, if exact { None } else { digits })
                         }
                         _ => (d, 0, digits),
                     }

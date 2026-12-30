@@ -235,7 +235,7 @@ impl Lookup {
         let d = arr.begin();
         each_doc(&o, |i, x| arr.raw(DOC, &idx(i), x));
         arr.end(d);
-        work::room(arr.len())?;
+        work::large(arr.len())?;
         if let Some(q) = question.filter(|_| arr.len() <= ANSWER) {
             j.learn(q, &arr, env.db, env.run)?;
         }

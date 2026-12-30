@@ -144,6 +144,14 @@ pub(super) fn series(c: &Coll, name: &str, m: &M, u: Option<&El>, multi: bool, u
 pub(super) fn tweak(d: &mut Target, rid: u32, old: &[u8], u: &Update) -> Res<Option<bool>> {
     if shard::on() { Ok(None) } else { d.tweak(rid, old, u) }
 }
+/// The document after the update, and whether that counts as a change even if it is the same. The oplog is told what the update did.
+pub(super) fn changed_by(d: &Target, u: &Update, old: &[u8], filter: &M) -> Res<(Vec<u8>, bool)> {
+    let x = u.change(old, filter, d.db.log.replicated())?;
+    if x.wrote || x.doc != old {
+        oplog::told(x.told);
+    }
+    Ok((x.doc, x.wrote))
+}
 /// Stores a document's new version, and says whether it changed. `by`: the command, and whether it may leave documents invalid.
 /// `wrote`: it counts as a change even when the document is the same. The oplog and change streams then tell it.
 /// `whole`: it was given as a whole, and then a validator sees it even when it is the same.
@@ -331,9 +339,6 @@ impl Change {
         if many && !q.sort.is_empty() {
             return err(PARSE, "Cannot specify sort with multi=true");
         }
-        if cx.srv.db.log.replicated() {
-            oplog::by(Some(&u));
-        }
         let slow = many && (kind.0 || long);
         Ok(Change { q, u, supplied, many, upsert: up, slow, unchecked: opt_bool(cx.body, "bypassDocumentValidation", false) })
     }
@@ -357,7 +362,7 @@ impl Change {
                             hits += 1;
                             return Ok(());
                         }
-                        let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
+                        let (new, wrote) = changed_by(d, u, old, &q.filter).map_err(|e| refused(e, by.0))?;
                         changed += (put(d, rid, old, &new, (wrote, u.replaces(old)), by)? | wrote) as i64;
                         hits += 1;
                         Ok(())
@@ -368,7 +373,7 @@ impl Change {
                     if let Some(did) = tweak(d, rid, old, u).map_err(|e| refused(e, by.0))? {
                         return Ok(did);
                     }
-                    let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
+                    let (new, wrote) = changed_by(d, u, old, &q.filter).map_err(|e| refused(e, by.0))?;
                     Ok(put(d, rid, old, &new, (wrote, u.replaces(old)), by)? | wrote)
                 })
                 .map_err(|e| refused(e, by.0))?
