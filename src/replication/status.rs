@@ -154,6 +154,9 @@ pub fn status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.end(d);
     }
     o.end(a);
+    if r.several() && role.whole() {
+        r.files.put(o);
+    }
     Ok(())
 }
 /// The id of the member at this address; -1: there is none.

@@ -43,7 +43,7 @@ impl From<Err> for No {
             // what a full disk gives
             14031 => no("507 Insufficient Storage", "InsufficientStorage", "The server's disk is full."),
             NS_NOT_FOUND => no_bucket(),
-            NOT_PRIMARY | WRITE_CONCERN_TIMEOUT => no("503 Service Unavailable", "ServiceUnavailable", e.msg),
+            NOT_PRIMARY | NOT_READY | STEPPED_DOWN | WRITE_CONCERN_TIMEOUT | INTERRUPTED_AT_SHUTDOWN => no("503 Service Unavailable", "ServiceUnavailable", e.msg),
             _ => no("500 Internal Server Error", "InternalError", e.msg),
         }
     }

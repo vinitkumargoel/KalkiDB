@@ -16,6 +16,7 @@ mod xml;
 use crate::base::report;
 use crate::commands::cmd::Server;
 use crate::doors::files::Files;
+use crate::replication::files;
 use crate::doors::web_server::{self, Answer, Method, Programs, Request, Rules, Service, Visit};
 use keys::Level;
 use no::{No, busy, denied, invalid, no, not_here};
@@ -202,6 +203,13 @@ impl Door {
         // (whoever asks for all buckets sees those that the key may use)
         if !c.bucket.is_empty() && !c.signed.key.may(Some(&c.bucket), level) {
             return Err(denied("This key may not do that in this bucket."));
+        }
+        // (before its body is read, which would be in vain)
+        if level != Level::Read
+            && let Some(host) = files::elsewhere(&srv)
+        {
+            let who = if host.is_empty() { "No member of the replica set is primary now.".into() } else { format!("This member of the replica set only reads. The primary is {host}.") };
+            return Err(No { more: "Retry-After: 1\r\n".into(), ..no("503 Service Unavailable", "ServiceUnavailable", who) });
         }
         work(&mut c)
     }

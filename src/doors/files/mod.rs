@@ -51,6 +51,8 @@ impl Files {
     pub fn ask(&mut self, f: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
         let body = doc(|o| {
             f(o);
+            // (a member that is not primary shows what it has, which may be a little old)
+            o.doc("$readPreference", &doc(|o| o.str("mode", "primaryPreferred")));
             o.str("$db", DB);
         });
         run::ask(&self.srv, &mut self.sess, &body)
@@ -189,6 +191,9 @@ impl Files {
         }
     }
     /// Lets blobs go that no card names any more. The other members find theirs themselves (tend.rs).
+    ///
+    /// In a replica set this may be done as soon as `write` has said that all went well: a majority has the change then, so no member
+    /// that becomes primary can go back to a card that names them. After an error nobody knows that, and they have to stay.
     pub fn drop_blobs(&self, ids: &[Id]) {
         self.blobs().remove(ids);
     }
@@ -199,8 +204,9 @@ impl Files {
         for p in &card.pieces {
             let end = at + p.len;
             if from < end && at < to {
-                let part = || self.blobs().read(&p.id, from.max(at) - at, to.min(end) - at);
-                all.push(part().or_else(|| others::fetch(&self.srv, &p.id).then(part)?)?);
+                let (a, b) = (from.max(at) - at, to.min(end) - at);
+                let here = self.blobs().read(&p.id, a, b).map(|r| Box::new(r) as Box<dyn Read + Send>);
+                all.push(here.or_else(|| Some(Box::new(others::read(&self.srv, &p.id, a, b)?) as _))?);
             }
             at = end;
         }
@@ -215,7 +221,7 @@ pub fn place(bucket: &str, key: &str) -> Vec<u8> {
     })
 }
 /// Reads one after the other.
-struct InTurn(std::collections::VecDeque<crate::storage::blobs::Reader>);
+struct InTurn(std::collections::VecDeque<Box<dyn Read + Send>>);
 impl Read for InTurn {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         while let Some(r) = self.0.front_mut() {
