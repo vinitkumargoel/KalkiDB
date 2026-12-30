@@ -64,7 +64,7 @@ No command shows it, and `mongodump` leaves it out: keys that come back with `mo
 
 ## Use it
 
-Every program needs the same four things: the address, the id, the secret, and the region `us-east-1`. If it asks, choose **path style** addresses: buckets are in the path (`http://host:31017/photos/cat.jpg`), not in
+Every program needs the same four things: the address, the id, the secret, and the region `us-east-1`. If it asks, choose **path style** addresses, unless the server has [`--s3Domain`](#buckets-in-the-name-of-the-host): buckets are in the path (`http://host:31017/photos/cat.jpg`), not in
 the name of the host.
 
 ### aws cli
@@ -104,6 +104,105 @@ await fetch(uploadLink, { method: "PUT", body: file });
 
 A link holds for a week at most, for one file and one method. Whoever has it can use it, so keep its time short. It ends early when its key is stopped or renewed. The rule for CORS is no lock: it only tells browsers which pages may
 read, and whoever has a link needs no browser.
+
+### A form in a page
+
+A form can upload without any script. Your server makes its fields, which say what may be sent and until when, and the page needs no key:
+
+```python
+form = s3.generate_presigned_post("photos", "uploads/${filename}", ExpiresIn=600,
+    Fields={"Content-Type": "image/jpeg", "success_action_redirect": "https://www.example.com/thanks"},
+    Conditions=[{"Content-Type": "image/jpeg"}, {"success_action_redirect": "https://www.example.com/thanks"}, ["content-length-range", 1, 10_000_000]])
+```
+
+```html
+<form action="{form.url}" method="post" enctype="multipart/form-data">
+  <!-- one for each of form.fields -->
+  <input type="hidden" name="{name}" value="{value}">
+  <input type="file" name="file">
+  <button>Send</button>
+</form>
+```
+
+`createPresignedPost` of `@aws-sdk/s3-presigned-post` does the same in JavaScript. Unlike a link, a form can limit how large the file is (`content-length-range`). The file has to be the last field that counts, and every other field needs a condition: one that nobody signed is refused. The browser then goes to `success_action_redirect`, with `bucket`, `key` and `etag` added to it. Without that, the answer is 204, or 200 or 201 if `success_action_status` says so. A form holds for a week at most.
+
+### Files for everyone
+By default every request needs a key or a link. A bucket, or a part of it, can be opened so that anyone can read its files at a plain address, as `http://host:31017/photos/public/cat.jpg`:
+
+```bash
+aws s3api put-bucket-policy --bucket photos --policy '{"Version": "2012-10-17", "Statement": [
+  {"Effect": "Allow", "Principal": "*", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::photos/public/*"}]}'
+aws s3api delete-bucket-policy --bucket photos      # private again, from the next request on
+```
+
+- `photos/*` opens all files. A second statement with `s3:ListBucket` on `arn:aws:s3:::photos` lets anyone list the names of **all** files of the bucket, also of those they can't read.
+- That is all that a policy can do here. One that says more is refused as a whole.
+- `aws s3api put-public-access-block` with `BlockPublicPolicy=true` keeps a bucket from being opened, and `RestrictPublicBuckets=true` closes one whatever its policy says.
+- `acl public-read` is refused: use a policy.
+- The key needs the level `manage`. The log names who has opened a bucket.
+- Downloads that are running go on when a bucket is closed, and copies in browsers and proxies stay as long as `Cache-Control` says.
+- Of the 256 connections at a time, people without a key get 128 at most, and one address 64.
+
+### A website
+```bash
+aws s3 website s3://www --index-document index.html --error-document 404.html
+```
+together with a policy that opens the files. `http://host:31017/www/` shows `index.html`, and so does each folder. Links in the pages have to be relative, since the address begins with the name of the bucket.
+
+Pages run scripts only in a bucket that is a website: elsewhere a browser shows them without. All websites of a server have the same address, so scripts of one can reach what another keeps in the browser. Don't put pages of people you don't trust there, and give the port another host name than the dashboard has.
+
+### Tell a program of new files
+
+A bucket can have up to ten web addresses that are told when a file was stored, replaced or deleted. Make one with a user that may write in all databases, or in the bucket's settings on the dashboard:
+
+```js
+db.adminCommand({ manageFileEvents: "create", bucket: "photos", url: "https://shop.example.com/new-photo", events: ["stored"], prefix: "2026/", suffix: ".jpg" })
+// { id: '4f0c2a9b7e11', secret: '…', ok: 1 }     the only time that the secret is shown
+```
+
+`events` (`stored`, `deleted`, or both if left out), `prefix` and `suffix` say what it is told of. The address gets a `POST` with JSON in the form of S3's event messages, so code for those works. It has up to 50 `Records`:
+
+```json
+{"Records": [{"eventSource": "aws:s3", "eventName": "ObjectCreated:Put", "eventTime": "2026-12-30T17:12:31.123Z",
+              "s3": {"bucket": {"name": "photos"}, "object": {"key": "2026/my+cat.jpg", "size": 48213, "eTag": "9f…", "sequencer": "00064B…"}}}]}
+```
+
+As with S3, the key is escaped as in a form (`urllib.parse.unquote_plus` in Python). The other names are `ObjectCreated:CompleteMultipartUpload`, `ObjectRemoved:Delete` and `ObjectRemoved:DeleteMarkerCreated`. A copy counts as `Put`; new tags alone are not told.
+
+**Check who sends it.** The header `X-KalkiDB-Signature: t=<seconds>,v1=<hex>` has the HMAC-SHA256 of `<seconds>.<body>` with the secret:
+
+```python
+t, v1 = (p.split("=")[1] for p in request.headers["X-KalkiDB-Signature"].split(","))
+mine = hmac.new(secret.encode(), t.encode() + b"." + body, "sha256").hexdigest()
+ok = hmac.compare_digest(mine, v1) and abs(time.time() - int(t)) < 300
+```
+
+- **Answer with a status from 200 to 299 within 10 seconds**, and do long work afterwards. Anything else counts as a no, redirects too, and the message comes again: after 1, 2, 4 seconds and so on, up to every 15 minutes, for a day. Then it is dropped, and the log says so.
+  At most about 100,000 wait for one address; beyond that the oldest are dropped.
+- **Every change is told at least once**, across restarts, power cuts and a change of the primary. So the same message can come twice: its `sequencer` is the same then. Messages of one file come in order. Uploads never wait for the program that is told.
+- **What can be missing:** if the server is killed within moments of a change, and the same file was changed twice in that time, only the later change may be told. If the database's own room on the disk is full, too, a delete is remembered only in memory until there is room. If a bucket or an address is
+  deleted, what still waits for it goes too.
+- **Only public addresses.** An address that leads to this machine or into a private network is refused, whatever name it has, as others could use the server to reach what they can't. `--fileEventsTo 127.0.0.1,10.0.0.0/8` names those that are allowed.
+- A copy of the server that is made from a backup tells the same addresses. Start it without a way to them, or switch them off, if you only want to look at it.
+
+```js
+db.adminCommand({ manageFileEvents: "list", bucket: "photos" })      // waiting, told (when the last one was taken), failing: {since, why}
+db.adminCommand({ manageFileEvents: "test", bucket: "photos", id: "4f0c…" })                 // sends {"Event": "s3:TestEvent"} now: { told: true }
+db.adminCommand({ manageFileEvents: "update", bucket: "photos", id: "4f0c…", on: false })    // or url, events, prefix, suffix
+db.adminCommand({ manageFileEvents: "renew", bucket: "photos", id: "4f0c…" })                // a new secret; the old one ends at once
+db.adminCommand({ manageFileEvents: "delete", bucket: "photos", id: "4f0c…" })
+```
+
+S3's own setting (`put-bucket-notification-configuration`) names queues and functions of Amazon, which the server can't reach. It is refused.
+
+**From a program that is connected to the database**, a change stream on the files does the same without a web address. It needs a replica set, which can have a single member (`--replSet`, with a `--keyFile`), and a user who may read `kalkidb_files`:
+
+```python
+for change in client.kalkidb_files.objects.watch([{"$match": {"operationType": {"$in": ["insert", "replace"]}, "fullDocument.b": "photos"}}]):
+    print(change["fullDocument"]["k"], change["fullDocument"]["n"])     # the name and the size
+```
+
+Keep `change["_id"]` and pass it as `resume_after`, and nothing is missed while the program is away. A delete has only the `_id` of the document, not the name of the file.
 
 ### Behind a proxy or a tunnel
 
@@ -149,6 +248,16 @@ Apache, with the modules `ssl`, `proxy` and `proxy_http`:
 
 Caddy and Traefik pass on what is needed by themselves. Cloudflare takes requests of up to 100 MB on its Free and Pro plans: larger files have to come in parts, as the programs above send them by themselves.
 
+### Buckets in the name of the host
+
+Some programs only know addresses like `photos.files.example.com/cat.jpg`. Name the domain, or several with commas between them:
+
+```bash
+kalkidb --auth --s3 0.0.0.0:31017 --s3Domain files.example.com
+```
+
+Point both `files.example.com` and `*.files.example.com` to the server, and give programs the address `http://files.example.com:31017`. Addresses with the bucket in the path go on working. With TLS, the certificate needs `*.files.example.com` beside `files.example.com`. A star stands for one part of a name only, so a bucket with a dot in its name, as `my.photos`, needs path style there.
+
 ## What is there, and what isn't
 
 | | |
@@ -159,10 +268,13 @@ Caddy and Traefik pass on what is needed by themselves. Cloudflare takes request
 | **Lists** | by page, prefix and delimiter, both versions |
 | **Checksums** | MD5, CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256 and SHA-512: compared when a file comes, and given back |
 | **Signatures** | version 4, in headers, links and pieces |
-| **Buckets** | make, delete, list, CORS |
+| **Forms** | uploads by HTML form with a signed policy (version 4). [More about them](#a-form-in-a-page) |
+| **Public files** | a bucket or a folder that anyone may read, and websites. [More about them](#files-for-everyone) |
+| **Events** | web addresses that are told of new and deleted files, signed, in S3's form. [More about them](#tell-a-program-of-new-files) |
+| **Buckets** | make, delete, list, CORS, also in the name of the host with `--s3Domain` |
 
-**Not there:** versions of a file and object lock, lifecycle rules, public buckets and policies, access lists, tags, events, replication to elsewhere, buckets in the name of the host, website hosting, uploads by HTML form,
-signatures of version 2. Asked for a setting that it doesn't have, the server answers as S3 does when none is made, and refuses to set it. There is no public access: every request needs a key or a link.
+**Not there:** versions of a file and object lock, lifecycle rules, access lists, tags, policies that say more than "anyone may read", replication to elsewhere, encryption with keys of your own, signatures of version 2.
+Asked for a setting that it doesn't have, the server answers as S3 does when none is made, and refuses to set it.
 
 | Limit | |
 | --- | --- |
@@ -172,6 +284,8 @@ signatures of version 2. Asked for a setting that it doesn't have, the server an
 | Parts of an upload | 10,000, each but the last at least 5 MB. An upload that isn't finished is given up after 7 days |
 | Slow lines | An upload or a download may take as long as it likes, at 4 KB a second or more on average. One that is silent for a minute ends |
 | Connections at a time | 256. Past that the answer is 503, and programs try again |
+| Fields of a form, without the file | 20 KB |
+| Addresses of a bucket that are told of changes | 10 |
 | Everything together | what the disk holds |
 
 ## How files are kept
@@ -187,8 +301,10 @@ db.getSiblingDB("kalkidb_files").objects.find({ b: "photos", n: { $gt: 100e6 } }
 - **Nothing is ever in memory as a whole**, however large it is.
 - **Whoever reads while a file is replaced** gets the old one or the new one, whole.
 - **Files are not compressed**, as images and films hardly shrink. `--compress` changes nothing for them.
-- **Every record has a checksum.** The server reads old files in the background and names damaged ones in the log. `db.serverStatus().files` counts them (`damaged`), and says how many files there are and how much room they take.
-  `kalkidb --repairTo` [saves files too](repair.md), and names those whose content is lost.
+- **Every record has a checksum**, which is compared at each read, and in the background for files that nobody reads. In a replica set damaged content is fetched again from another member within seconds, and whoever reads
+  the file meanwhile gets it whole. `db.serverStatus().files` says how much is damaged now (`damaged`), how many files there are and how much room they take.
+- **If no member has a file whole**, the log names it with its bucket, and a read breaks off at the damage. Store it again, or take it from a backup: `kalkidb restore` to another folder, start a server there, and copy the
+  file with `aws s3 cp`. `kalkidb --repairTo` [saves files too](repair.md), and names those whose content is lost.
 - **A start** takes about as long with many files as with few, as each full volume has a list of what is in it.
 - **Deleted files** give their room back without a restart. A volume goes at once when nothing in it is needed any more, and one that is more than half empty is written anew within seconds to minutes, slowly, so that others hardly notice.
   So the volumes take up to twice what the files in them have. With `--backupTo`, a volume stays until the backup has it.

@@ -29,6 +29,15 @@ KALKIDB=target/debug/kalkidb python3 tests/files/crash.py 600 17     # directly,
 | `tools.py` | aws cli, boto3, s3cmd, rclone and Amazon's kit for JavaScript with their default settings |
 | `crash.py` | kills under all kinds of changes at once: confirmed files are whole, deleted ones gone, nothing is left over |
 | `mend.py` | damaged content is mended with that of other members while all is read and written, and the log names what nobody has whole |
+| `powercut.py` | power cuts in the middle of all kinds of changes, once and in a row: what the disk was never told to keep is gone, and every confirmed file is whole. Linux |
+| `failing.py` | system calls that fail one after another, while files come, while volumes are written anew, and at the start: refused is fine, lost is not. Needs strace |
+| `slowdisk.py` | a disk that takes 8 ms for each flush: many small uploads at once share them. Linux |
+| `network.py` | three members with cuts, and with lines of 100 and of 10 Mbit/s. Needs root and iptables |
+| `front.py` | behind nginx and Apache as files.md sets them up, with TLS of its own, and between members with TLS. Needs nginx and apache2 |
+| `dump.py` | `mongodump` and `mongorestore` beside stored files. Needs MongoDB's tools |
+| `clocks.py` | the clock of the machine jumps, back and ahead: files stay whole, nothing is swept too early. Linux |
+| `odd.py` | 600 clients at once, thousands of buckets, very many files in one folder, the longest names. `odd.py 10000 1000000` measures |
+| `docs.py` | every command and every piece of code in files.md, as it stands there. One without a check here fails the test |
 | `space.py` | the space of deleted files comes back and nothing else goes, with kills, on a full disk and on members. Needs a debug build with `tiny-segments` |
 | `full_disk.py` | uploads are refused, all else goes on, and room comes back after deletes. Needs root |
 | `hostile.py` | broken requests, wrong signatures, strange names, crowds of slow senders, random changes |
