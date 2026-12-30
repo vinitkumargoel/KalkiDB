@@ -216,8 +216,11 @@ pub fn statement(cmd: &str, s: &[u8]) -> Res<()> {
 }
 /// Checks the name of the database, which comes before anybody knows whether there is such a command.
 pub fn db_name(cmd: &str, e: &El) -> Res<()> {
-    let at = || format!("{cmd}.$db");
-    if matches!(e.t, NULL | UNDEF) { absent(&at()) } else { is(&at(), e, STR) }
+    if e.t == STR {
+        return Ok(()); // the usual case, for which no text is made
+    }
+    let at = format!("{cmd}.$db");
+    if matches!(e.t, NULL | UNDEF) { absent(&at) } else { is(&at, e, STR) }
 }
 /// Checks one option of a command.
 pub fn option(command: &Command, e: &El, body: &[u8]) -> Res<()> {

@@ -174,12 +174,15 @@ pub fn shown(command: &Command, body: &[u8]) -> Vec<u8> {
 pub fn list(d: &[u8]) -> Docs<'_> {
     Docs::Seq(d)
 }
+/// The command with this name, and what it is called.
+fn named(name: &str) -> (&'static Command, &str) {
+    table::named(name).map_or((&table::NONE, name), |c| (c, c.name))
+}
 impl<'a> Cx<'a> {
-    /// A command that is about to run: it has found, changed and asked for nothing yet.
+    /// A command that is about to run: it has found, changed and asked for nothing yet. `command` comes with its name, which says more
+    /// where the server does something by itself that is no command.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn new(srv: &'a Server, sess: &'a mut Session, stats: &'a Stats, body: &'a [u8], seqs: &'a [(&'a str, &'a [u8])], db: &'a str, name: &'a str, arg: El<'a>, run: Run, until: Option<Instant>) -> Cx<'a> {
-        let command = table::named(name);
-        let name = command.map_or(name, |c| c.name);
+    pub(super) fn new(srv: &'a Server, sess: &'a mut Session, stats: &'a Stats, body: &'a [u8], seqs: &'a [(&'a str, &'a [u8])], db: &'a str, (command, name): (&'static Command, &'a str), arg: El<'a>, run: Run, until: Option<Instant>) -> Cx<'a> {
         let wait = Wait { until, news: None };
         Cx {
             srv,
@@ -187,7 +190,7 @@ impl<'a> Cx<'a> {
             body,
             seqs,
             db,
-            command: command.unwrap_or(&table::NONE),
+            command,
             name,
             arg,
             run,
@@ -207,7 +210,7 @@ impl<'a> Cx<'a> {
     /// Runs a command that this one consists of, for the same user and with the same limits.
     pub fn within<T>(&mut self, db: &str, name: &str, arg: El, body: &[u8], f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
         let run = std::mem::take(&mut self.run);
-        let mut x = Cx::new(self.srv, self.sess, self.stats, body, &[], db, name, arg, run, None);
+        let mut x = Cx::new(self.srv, self.sess, self.stats, body, &[], db, named(name), arg, run, None);
         let r = f(&mut x);
         self.run = x.run;
         r
@@ -216,7 +219,7 @@ impl<'a> Cx<'a> {
     pub fn own<T>(srv: &'a Server, sess: &'a mut Session, stats: &'a Stats, body: &'a [u8], db: &'a str, f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
         let arg = iter(body).next().unwrap_or(El::MISSING);
         let name = std::str::from_utf8(arg.key).unwrap_or("");
-        f(&mut Cx::new(srv, sess, stats, body, &[], db, name, arg, Run::default(), None))
+        f(&mut Cx::new(srv, sess, stats, body, &[], db, named(name), arg, Run::default(), None))
     }
     /// The API parameters as errors show them. Shards don't hear of them.
     pub fn api(&self) -> String {

@@ -67,7 +67,7 @@ pub(super) fn run(srv: &Server, sess: &mut Session, stats: &Stats, sent: &Sent, 
     }
     // what a fail point leaves of the lists, if one cuts them
     let cut = OnceCell::new();
-    let mut cx = Cx::new(srv, sess, stats, body, sent.seqs, asked.db, asked.command.name, asked.arg, Run::default(), sent.until);
+    let mut cx = Cx::new(srv, sess, stats, body, sent.seqs, asked.db, (asked.command, asked.command.name), asked.arg, Run::default(), sent.until);
     let mut turn = Turn::begin(&mut cx, sent.pooled, test, mark);
     let r = turn.carry_out(&mut cx, &cut, o);
     let r = turn.leave(&mut cx, r);
@@ -231,7 +231,8 @@ impl<'a> Turn<'a> {
         expr::set_cluster_time(if replicated { srv.db.log.ts.load(Acquire) } else { 0 });
         let several = replicated && srv.repl.as_ref().is_some_and(|r| r.several());
         let wrote = if replicated { srv.db.log.written() } else { 0 };
-        let numbered = match get(cx.body, b"txnNumber").filter(|_| replicated || part == Part::Router) {
+        let number = if replicated || part == Part::Router { get(cx.body, b"txnNumber") } else { None };
+        let numbered = match number {
             Some(_) if get(cx.body, b"autocommit").is_some() => Numbered::InTxn,
             Some(_) if replicated => Numbered::Retryable,
             _ => Numbered::No,
