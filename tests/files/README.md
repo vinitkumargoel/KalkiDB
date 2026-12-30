@@ -24,6 +24,7 @@ KALKIDB=target/debug/kalkidb python3 tests/files/crash.py 600 17     # directly,
 | `backup.py`, `backup_members.py` | `--backupTo` sends each byte once, also when killed, with a set and without. The part with S3 needs versitygw |
 | `restore.py` | files come back as they were at any moment, from damaged backups too, and from copies by `createBackup` |
 | `members.py` | three members, the primary killed again and again: every confirmed file is whole on each |
+| `rules.py` | old files, versions and unfinished uploads go by the rules of their buckets, and nothing else does: with files that are replaced, rules that change, a clock that jumps, a new primary. `--many 1000000` measures |
 | `tools.py` | aws cli, boto3, s3cmd, rclone and Amazon's kit for JavaScript with their default settings |
 | `crash.py` | kills under all kinds of changes at once: confirmed files are whole, deleted ones gone, nothing is left over |
 | `space.py` | the space of deleted files comes back and nothing else goes, with kills, on a full disk and on members. Needs a debug build with `tiny-segments` |

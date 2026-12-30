@@ -136,7 +136,7 @@ fn inside(xml: &str) -> Result<Vec<(&str, &str)>, No> {
     }
     Ok(all)
 }
-/// The text of an element, but for spaces around it.
+/// The text of an element, with the spaces around it: they can be a part of a prefix or a tag.
 fn text(s: &str) -> Result<String, No> {
     unescaped(s).ok_or_else(malformed)
 }
