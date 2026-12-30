@@ -1,9 +1,10 @@
 //! What expressions depend on besides their document and their variables.
 //!
 //! It is kept for each thread and not handed on as an argument: the functions that read the operators have a common form, and what they
-//! ask for here only a few of them need. All of it is in two places, [`COMMAND`] and [`READING`]. The first is set when a command begins.
-//! The second changes while expressions are read, and only for as long as a function given to one of these functions runs: afterwards, and
-//! also after a panic, everything is as it was. The names in [`Reading::given`] and the roles are the exception. They stay until the next command.
+//! ask for here only a few of them need. All of it is in three places. [`COMMAND`] is set when a command begins. [`READING`] and
+//! [`AROUND`] change while expressions are read, and only for as long as a function given to one of these functions runs: afterwards, and
+//! also after a panic, everything is as it was. The names in [`Around::given`] and the roles are the exception. They stay until the next
+//! command.
 use crate::base::err::*;
 use crate::base::work;
 use crate::language::expr::{Ex, resolve_v};
@@ -35,6 +36,10 @@ struct Reading {
     /// What the stages read so far tell the next one, and what the parts read so far ask for: bits of `meta.rs`.
     known: Cell<u8>,
     asked: Cell<u8>,
+}
+/// What of it has memory of its own. It is not in [`Reading`], because a thread must ask before each look at such a value whether it has been
+/// dropped already, and every operator on dates asks for `slots` when it runs: with both in one struct `$dateToString` took 5% longer.
+struct Around {
     /// The roles of the user whose command runs.
     roles: RefCell<Option<Arc<V<'static>>>>,
     /// Names of the variables the caller will give values, and those that are known already.
@@ -55,6 +60,10 @@ thread_local! {
             no_where: Cell::new(Some(NO_WHERE)),
             known: Cell::new(0),
             asked: Cell::new(0),
+        }
+    };
+    static AROUND: Around = const {
+        Around {
             roles: RefCell::new(None),
             given: RefCell::new(vec![]),
             scopes: RefCell::new(vec![]),
@@ -196,33 +205,33 @@ pub fn ask(what: u8) {
 // ---- variables ----
 
 pub fn set_roles(v: Option<Arc<V<'static>>>) {
-    READING.with(|r| r.roles.replace(v));
+    AROUND.with(|r| r.roles.replace(v));
 }
 pub(super) fn roles() -> V<'static> {
-    READING.with(|r| r.roles.borrow().as_ref().map_or(EMPTY_ARRAY, |r| V::clone(r)))
+    AROUND.with(|r| r.roles.borrow().as_ref().map_or(EMPTY_ARRAY, |r| V::clone(r)))
 }
 /// Says which variables have values in the expressions read from now on.
 pub fn set_given(names: Vec<String>) {
-    READING.with(|r| r.given.replace(names.into_iter().map(|n| (n, None)).collect()));
+    AROUND.with(|r| r.given.replace(names.into_iter().map(|n| (n, None)).collect()));
 }
 /// The same for variables whose values are known, which take their place.
 pub fn set_known(vars: &[(String, V<'static>)]) {
-    READING.with(|r| r.given.replace(vars.iter().map(|(n, v)| (n.clone(), Some(v.clone()))).collect()));
+    AROUND.with(|r| r.given.replace(vars.iter().map(|(n, v)| (n.clone(), Some(v.clone()))).collect()));
 }
 /// Reads expressions that may use these variables too.
 pub fn giving<'x, T>(names: impl IntoIterator<Item = &'x str>, f: impl FnOnce() -> T) -> T {
-    let had = READING.with(|r| {
+    let had = AROUND.with(|r| {
         let mut g = r.given.borrow_mut();
         let n = g.len();
         g.extend(names.into_iter().map(|n| (n.to_string(), None)));
         n
     });
-    let _back = Finally(|| READING.with(|r| r.given.borrow_mut().truncate(had)));
+    let _back = Finally(|| AROUND.with(|r| r.given.borrow_mut().truncate(had)));
     f()
 }
 /// Is this one of the caller's variables, and is its value known?
 pub(super) fn given(name: &str) -> Option<Option<V<'static>>> {
-    READING.with(|r| r.given.borrow().iter().rfind(|n| n.0 == name).map(|n| n.1.clone()))
+    AROUND.with(|r| r.given.borrow().iter().rfind(|n| n.0 == name).map(|n| n.1.clone()))
 }
 /// A variable that an operator defines.
 pub struct Named {
@@ -237,18 +246,18 @@ pub fn scoped<T>(names: Vec<String>, f: impl FnOnce() -> T) -> T {
 }
 /// The same with what is known about the variables, and learned about them.
 pub fn within<T>(vars: Vec<Named>, f: impl FnOnce() -> T) -> (T, Vec<Named>) {
-    let depth = READING.with(|r| {
+    let depth = AROUND.with(|r| {
         let mut s = r.scopes.borrow_mut();
         s.push(vars);
         s.len()
     });
-    let _back = Finally(|| READING.with(|r| r.scopes.borrow_mut().truncate(depth - 1)));
+    let _back = Finally(|| AROUND.with(|r| r.scopes.borrow_mut().truncate(depth - 1)));
     let t = f();
-    (t, READING.with(|r| r.scopes.borrow_mut().pop()).unwrap_or_default())
+    (t, AROUND.with(|r| r.scopes.borrow_mut().pop()).unwrap_or_default())
 }
 /// A path from a variable of the operators around, if there is one with this name.
 pub(super) fn defined(name: &str, segs: &[Box<[u8]>]) -> Option<Ex> {
-    READING.with(|r| {
+    AROUND.with(|r| {
         r.scopes.borrow_mut().iter_mut().rev().enumerate().find_map(|(up, v)| {
             let at = v.iter().rposition(|n| n.name == name)?;
             if let Some(x) = &v[at].value {
@@ -271,16 +280,16 @@ enum Fold {
 }
 /// Runs `f` with this in the place for errors, and gives also what is there at the end.
 fn faults<T>(new: Fold, f: impl FnOnce() -> T) -> (T, Fold) {
-    let mut was = READING.with(|r| r.fault.replace(new));
+    let mut was = AROUND.with(|r| r.fault.replace(new));
     // puts back what was there, in exchange for what is there now
-    let mut back = Finally(|| READING.with(|r| std::mem::swap(&mut was, &mut r.fault.borrow_mut())));
+    let mut back = Finally(|| AROUND.with(|r| std::mem::swap(&mut was, &mut r.fault.borrow_mut())));
     let t = f();
     (back.0)();
     std::mem::forget(back);
     (t, was)
 }
 fn ignores() -> bool {
-    READING.with(|r| matches!(*r.fault.borrow(), Fold::Ignore))
+    AROUND.with(|r| matches!(*r.fault.borrow(), Fold::Ignore))
 }
 /// Reads something that may turn out not to matter: an error in a constant part comes along.
 pub fn trying<T>(f: impl FnOnce() -> Res<T>) -> Res<(T, Option<Err>)> {
@@ -300,7 +309,7 @@ pub fn folding<T>(part: &str, f: impl FnOnce() -> Res<T>) -> Res<T> {
     let t = t?;
     let Fold::Failed(e) = found else { return Ok(t) };
     let e = if part.is_empty() { e } else { e.inside(part) };
-    READING.with(|r| {
+    AROUND.with(|r| {
         let mut around = r.fault.borrow_mut();
         match *around {
             Fold::Off => return Err(e),
@@ -312,7 +321,7 @@ pub fn folding<T>(part: &str, f: impl FnOnce() -> Res<T>) -> Res<T> {
 }
 /// Notes an error in a constant part.
 pub fn failed(e: Err) {
-    READING.with(|r| {
+    AROUND.with(|r| {
         let mut f = r.fault.borrow_mut();
         if matches!(*f, Fold::Fine) {
             *f = Fold::Failed(e);
@@ -331,7 +340,7 @@ mod tests {
     #[test]
     fn a_panic_leaves_nothing_behind() {
         let state = || {
-            let (scopes, given) = READING.with(|r| (r.scopes.borrow().len(), r.given.borrow().len()));
+            let (scopes, given) = AROUND.with(|r| (r.scopes.borrow().len(), r.given.borrow().len()));
             (is_apart(), is_early(), in_slots(), no_where().is_some(), known(), ignores(), stored() == Stored::No, scopes, given)
         };
         let before = state();

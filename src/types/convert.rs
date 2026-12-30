@@ -86,6 +86,7 @@ fn string(e: &El, how: &How) -> Res<V<'static>> {
     Ok(text(o))
 }
 /// What counts as a date.
+#[inline]
 pub fn to_date(e: &El) -> Option<i64> {
     match e.t {
         DATE => Some(e.millis()),

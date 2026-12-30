@@ -17,12 +17,14 @@ pub fn array<'x>(items: impl IntoIterator<Item = V<'x>>) -> Res<V<'static>> {
     Ok(V::own(ARRAY, o))
 }
 /// Completes a text that begins at `at` with room for its length.
+#[inline]
 pub fn end_text(at: usize, o: &mut Vec<u8>) {
     o.push(0);
     let n = (o.len() - at - 4) as u32;
     o[at..at + 4].copy_from_slice(&n.to_le_bytes());
 }
 /// Makes a string of what stands after 4 bytes for its length.
+#[inline]
 pub fn text(mut o: Vec<u8>) -> V<'static> {
     end_text(0, &mut o);
     V::own(STR, o)
