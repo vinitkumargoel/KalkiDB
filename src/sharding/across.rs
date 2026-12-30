@@ -56,7 +56,8 @@ impl Txns {
     }
 }
 thread_local! {
-    /// The transaction of the running command.
+    /// The transaction of the running command. Of the thread, because what goes to a shard is dressed for it far below the
+    /// command. `enter` brings it and `leave` takes it away.
     static NOW: RefCell<Option<Arc<Mutex<Txn>>>> = const { RefCell::new(None) };
 }
 fn now() -> Option<Arc<Mutex<Txn>>> {

@@ -17,13 +17,10 @@ language::query -> sharding::shard
 language::update -> storage::log
 
 ## storage
-storage::options -> replication::repl
 
 ## engine
 
 ## commands
-commands::analyze -> replication::repl
-commands::analyze -> sharding::afar
 commands::analyze -> sharding::cluster
 commands::analyze -> sharding::mesh
 commands::analyze -> sharding::router
@@ -31,24 +28,11 @@ commands::bulk -> sharding::router
 commands::cmd -> network::news
 commands::cmd -> network::tls
 commands::cmd -> network::unread
-commands::cmd -> replication::pull
 commands::cmd -> replication::repl
+commands::cmd -> replication::serve
 commands::cmd -> sharding::across
 commands::cmd -> sharding::afar
 commands::cmd -> sharding::mesh
 commands::cmd -> sharding::router
 commands::cmd -> sharding::shard
-commands::mapreduce -> sharding::afar
-commands::mapreduce -> sharding::router
 commands::session -> sharding::router
-
-## network
-network::peer -> replication::config
-
-## replication
-replication::member -> sharding::mesh
-replication::repl -> sharding::prepare
-
-## backups
-backups::restore -> sharding::mesh
-backups::restore -> sharding::shard

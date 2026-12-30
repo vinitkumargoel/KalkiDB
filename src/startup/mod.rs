@@ -7,7 +7,7 @@ use crate::commands::table;
 use crate::types::show;
 use crate::base::cluster_part;
 use crate::base::cluster_part::Part;
-use crate::backups::{self, archive, restore};
+use crate::backups::{self, keeper, restore, tool};
 use crate::base::stop::{on_quit, quit};
 use crate::base::{sys, work};
 use crate::base::report::say;
@@ -16,7 +16,7 @@ use crate::doors::{self, agents, dashboard, http, web_server};
 use crate::network::{net, tls::Tls, unread};
 use crate::pipeline::stages::out;
 use crate::replication::{self, repl::Repl};
-use crate::sharding::{cluster, mesh, router, shard};
+use crate::sharding::{afar, cluster, mesh, prepare, router, shard};
 use crate::storage::{cols, log, store, store::Db};
 use crate::terminal::{cli, shell};
 use crate::types::bson::{DOC, El};
@@ -35,7 +35,7 @@ pub fn main() {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("restore") => restore::command(args),
-        Some("backup") => archive::command(args),
+        Some("backup") => tool::command(args),
         Some("logs") => diary::export::command(args),
         Some("shell") => shell::command(args),
         Some(name) if cli::is(name) => cli::command(name, args),
@@ -104,12 +104,16 @@ fn serve() {
     if o.part != Part::None {
         mesh::meet(&srv);
     }
+    afar::meet(&srv);
+    if o.part == Part::Shard {
+        srv.repl.iter().for_each(|r| r.take_up_with(prepare::reopen));
+    }
     let all = srv.db.colls();
     let (colls, docs) = (all.len(), all.iter().map(|c| c.read().ids.count).sum::<usize>());
     make_root(&o, &srv);
     files_in_background(&o, &srv);
     let listeners = net::open(&o.bind, o.port).unwrap_or_else(|e| quit(e));
-    let saving = o.backup.take().map(|plan| archive::start(&srv, plan).unwrap_or_else(|e| bad(&o, e)));
+    let saving = o.backup.take().map(|plan| keeper::start(&srv, plan).unwrap_or_else(|e| bad(&o, e)));
     recent::watch(o.slow_ms);
     open_doors(&o, &srv);
     let ready = || {
@@ -120,7 +124,7 @@ fn serve() {
     let end = net::serve(srv.clone(), listeners, o.threads, shown, jobs::of(&srv), ready);
     if let Some(s) = saving {
         srv.repl.iter().for_each(|r| r.commit(&srv)); // the last flush has just been made
-        archive::finish(s);
+        s.finish();
     }
     if end.is_ok() {
         diary::stop("stopped");

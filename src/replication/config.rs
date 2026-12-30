@@ -1,8 +1,9 @@
 //! The configuration of a replica set: read, checked as MongoDB does, and written back with every default filled in.
-use crate::base::cluster_part::part;
 use crate::base::cluster_part::Part;
-use crate::types::bson::*;
+use crate::base::cluster_part::part;
 use crate::base::err::*;
+use crate::network::peer::host_port;
+use crate::types::bson::*;
 
 const MAX_MEMBERS: usize = 50;
 const MAX_VOTERS: usize = 7;
@@ -53,7 +54,11 @@ fn number(e: &El, name: &str, least: i64, most: i64) -> Res<i64> {
     let shown = || crate::types::show::json(e);
     let n = e.as_f64();
     if n < least as f64 {
-        return no(if least == 1 && name != "protocolVersion" { format!("BSON field '{name}' value must be > 0, actual value '{}'", shown()) } else { format!("BSON field '{name}' value must be >= {least}, actual value '{}'", shown()) });
+        return no(if least == 1 && name != "protocolVersion" {
+            format!("BSON field '{name}' value must be > 0, actual value '{}'", shown())
+        } else {
+            format!("BSON field '{name}' value must be >= {least}, actual value '{}'", shown())
+        });
     }
     if n > most as f64 {
         return no(format!("BSON field '{name}' value must be <= {most}, actual value '{}'", shown()));
@@ -71,28 +76,6 @@ fn text(e: &El, field: &str) -> Res<String> {
 }
 fn object<'a>(e: &El<'a>, field: &str) -> Res<&'a [u8]> {
     if e.t != DOC { no(format!("BSON field '{field}' is the wrong type '{}', expected type 'object'", type_name(e.t))) } else { Ok(e.v) }
-}
-/// Splits "host:port"; the port may be left out.
-pub fn host_port(h: &str) -> Res<(String, u16)> {
-    if h.is_empty() {
-        return no("Cannot parse HostAndPort from empty string");
-    }
-    let (host, port) = match h.strip_prefix('[').and_then(|r| r.split_once(']')) {
-        Some((a, rest)) => (a, rest.strip_prefix(':')),
-        None => h.rsplit_once(':').map_or((h, None), |(a, b)| (a, Some(b))),
-    };
-    let port = match port {
-        None => 27017,
-        Some(p) => match p.parse::<i64>() {
-            Ok(n) if (1..=65535).contains(&n) => n as u16,
-            Ok(n) => return no(format!("Port number {n} out of range parsing HostAndPort from {h}")),
-            Err(_) => return no(format!("Bad digit \"{}\" while parsing {p}", p.chars().find(|c| !c.is_ascii_digit()).unwrap_or(' '))),
-        },
-    };
-    if host.is_empty() {
-        return no(format!("Empty host component parsing HostAndPort from \"{h}\""));
-    }
-    Ok((host.into(), port))
 }
 impl Member {
     fn parse(d: &[u8]) -> Res<Member> {
@@ -185,6 +168,23 @@ impl Config {
     }
     /// Reads a configuration whose members may not make sense together.
     pub fn read(d: &[u8]) -> Res<Config> {
+        Config::read_for(d, Some(part()))
+    }
+    /// Reads what a data directory holds, whatever kind of server it was made by. One that goes on with it asks `fits` as well.
+    pub fn stored(d: &[u8]) -> Res<Config> {
+        let c = Config::read_for(d, None)?;
+        c.check_members()?;
+        Ok(c)
+    }
+    /// Does it say of its members what this kind of server is? Config servers and others can't be in one set.
+    pub fn fits(&self, part: Part) -> Res<()> {
+        match (self.keeps, part == Part::Config) {
+            (true, false) => no("Nodes being used for config servers must be started with the --configsvr flag"),
+            (false, true) => no("Nodes started with the --configsvr flag must have configsvr:true in their config"),
+            _ => Ok(()),
+        }
+    }
+    fn read_for(d: &[u8], part: Option<Part>) -> Res<Config> {
         let mut c = Config {
             name: String::new(),
             version: 1,
@@ -215,8 +215,8 @@ impl Config {
                 b"writeConcernMajorityJournalDefault" => c.journal = flag(&e, "ReplSetConfig.writeConcernMajorityJournalDefault")?,
                 b"configsvr" => {
                     c.keeps = flag(&e, "ReplSetConfig.configsvr")?;
-                    if c.keeps && part() != Part::Config {
-                        return no("Nodes being used for config servers must be started with the --configsvr flag");
+                    if c.keeps {
+                        part.map_or(Ok(()), |p| c.fits(p))?;
                     }
                 }
                 b"members" => {
@@ -242,11 +242,9 @@ impl Config {
         }
         for (name, need) in &c.modes {
             for (tag, n) in need {
-                let mut have: Vec<&str> = c.members.iter().flat_map(|m| m.tags.iter().filter(|t| t.0 == *tag).map(|t| &t.1[..])).collect();
-                have.sort();
-                have.dedup();
-                if have.len() < *n as usize {
-                    return no(format!("Tag set {name} cannot be satisfied: {n} values of the tag '{tag}' are needed, but the members have {}", have.len()));
+                let have = c.tag_values(tag, |_| true);
+                if have < *n as usize {
+                    return no(format!("Tag set {name} cannot be satisfied: {n} values of the tag '{tag}' are needed, but the members have {have}"));
                 }
             }
         }
@@ -297,9 +295,10 @@ impl Config {
     /// Do the members make sense together?
     pub fn check(&self) -> Res<()> {
         // here, so that replSetReconfig cannot store what would not be read at the next start
-        if part() == Part::Config && !self.keeps {
-            return no("Nodes started with the --configsvr flag must have configsvr:true in their config");
-        }
+        self.fits(part())?;
+        self.check_members()
+    }
+    fn check_members(&self) -> Res<()> {
         let n = self.members.len();
         if n == 0 || n > MAX_MEMBERS {
             return no(format!("Replica set configuration contains {n} members, but must have at least 1 and no more than  {MAX_MEMBERS}"));
@@ -394,6 +393,14 @@ impl Config {
         o.end(d);
         o
     }
+    /// How many values a tag has among the members at the places that `which` picks.
+    pub(super) fn tag_values(&self, tag: &str, which: impl Fn(usize) -> bool) -> usize {
+        let picked = self.members.iter().enumerate().filter(|(i, _)| which(*i)).flat_map(|(_, m)| &m.tags);
+        let mut v: Vec<&str> = picked.filter(|t| t.0 == tag).map(|t| &t.1[..]).collect();
+        v.sort_unstable();
+        v.dedup();
+        v.len()
+    }
     pub fn voters(&self) -> usize {
         self.members.iter().filter(|m| m.vote()).count()
     }
@@ -421,7 +428,10 @@ impl Config {
             return no(format!("New and old configurations differ in replica set ID; old was {}, and new is {}", h(old), h(self)));
         }
         if !force && !self.newer(old) {
-            return no(format!("New replica set configuration version and term must be greater than old, but {{version: {}, term: {}}} is not greater than {{version: {}, term: {}}} for replica set {}", self.version, self.term, old.version, old.term, self.name));
+            return no(format!(
+                "New replica set configuration version and term must be greater than old, but {{version: {}, term: {}}} is not greater than {{version: {}, term: {}}} for replica set {}",
+                self.version, self.term, old.version, old.term, self.name
+            ));
         }
         for m in &self.members {
             let was = old.members.iter().find(|x| x.id == m.id);
@@ -434,7 +444,10 @@ impl Config {
                 }
             }
             if let Some(o) = old.members.iter().find(|x| x.host == m.host && x.id != m.id) {
-                return no(format!("New and old configurations both have members with host of {} but in the new configuration the _id field is {} and in the old configuration it is {} for replica set {}", m.host, m.id, o.id, self.name));
+                return no(format!(
+                    "New and old configurations both have members with host of {} but in the new configuration the _id field is {} and in the old configuration it is {} for replica set {}",
+                    m.host, m.id, o.id, self.name
+                ));
             }
         }
         if !force {

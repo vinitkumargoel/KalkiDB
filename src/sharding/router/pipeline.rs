@@ -431,7 +431,7 @@ pub(super) fn copy_rest(o: &mut Vec<u8>, rest: &[u8], vars: &[(String, V<'static
     }
 }
 /// What a stage such as $lookup reads of another collection: by the collation of the pipeline, not that one's own.
-pub fn other(db: &str, coll: &str, p: Vec<Vec<u8>>, vars: &[(String, V<'static>)], asks: u8) -> Res<Agg> {
+pub fn other(srv: &cmd::Server, db: &str, coll: &str, p: Vec<Vec<u8>>, vars: &[(String, V<'static>)], asks: u8) -> Res<Agg> {
     let rest = doc(|o| o.doc("collation", &collation::spelled(collation::current())));
-    far(mesh::srv().unwrap(), db, coll, p, &rest, vars, asks)
+    far(srv, db, coll, p, &rest, vars, asks)
 }

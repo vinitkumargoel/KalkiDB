@@ -411,7 +411,7 @@ pub fn pipeline(cmd: &str, e: &El, ns: &str, stages: impl Fn(&El, &str) -> Res<(
                     format!("Invalid pipeline for view {ns} :: caused by :: The aggregation stage {k} in location {i} of the pipeline cannot be used in the view definition of {ns} because it writes to disk"),
                 );
             }
-            if x.key == b"$changeStream" && crate::replication::repl::in_a_set() {
+            if x.key == b"$changeStream" && crate::base::own::in_a_set() {
                 return err(OPTION_NOT_SUPPORTED_ON_VIEW, format!("Invalid pipeline for view {ns} :: caused by :: $changeStream cannot be used in a view definition"));
             }
         }

@@ -5,13 +5,15 @@ use crate::base::events::{self, Event};
 use crate::base::lock::Mutex;
 use crate::commands::{params, state};
 use crate::commands::cmd::cursors::Cur;
+use crate::commands::saving::Saving;
 use crate::commands::status::{Counters, Stats};
 use crate::engine::exec::{self, Run};
 use crate::network::news::Book;
 use crate::network::tls::Tls;
 use crate::pipeline::env::Env;
 use crate::replication::repl::Repl;
-use crate::sharding::{afar, mesh::Mesh};
+use crate::pipeline::elsewhere::Elsewhere;
+use crate::sharding::mesh::Mesh;
 use crate::storage::store::Db;
 use crate::types::bson::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -75,11 +77,15 @@ pub struct Server {
     pub mesh: Option<Mesh>,
     /// What the profiler records.
     pub profiles: Profiles,
+    /// What pipelines ask about collections that may not be here. Not set: all of them are here.
+    pub elsewhere: OnceLock<Arc<dyn Elsewhere>>,
+    /// What saves the data in another place, if the server was started with `--backupTo`.
+    pub saving: OnceLock<Arc<dyn Saving>>,
 }
 impl Server {
     /// Where a pipeline runs.
     pub fn env<'a>(&'a self, run: &'a mut Run, db: &'a str) -> Env<'a> {
-        Env::new(self, &self.db, afar::elsewhere(), run, db)
+        Env::new(self, &self.db, self.elsewhere.get(), run, db)
     }
     /// This server's name and port, as replies give them.
     pub fn host(&self) -> String {
@@ -106,7 +112,13 @@ impl Server {
             compacting: Mutex::default(),
             mesh,
             profiles: Profiles::default(),
+            elsewhere: OnceLock::new(),
+            saving: OnceLock::new(),
         }
+    }
+    /// Who reads the collections, if this server doesn't do that itself.
+    pub fn reader(&self) -> Option<&Arc<dyn Elsewhere>> {
+        self.elsewhere.get().filter(|e| e.reads())
     }
     /// Has the commands that wait for news look again.
     #[inline]

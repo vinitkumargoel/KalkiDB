@@ -9,7 +9,6 @@ use crate::sharding::shard::put_majority;
 use crate::storage::txn;
 use crate::types::bson::*;
 use super::send::{route, start};
-use super::session::{options, set_options};
 use super::{LONG, run};
 use std::time::{Duration, Instant};
 
@@ -54,9 +53,8 @@ pub(super) fn re_home(cx: &mut Cx, m: &Mesh, ns: &str, stmt: Option<i32>, name: 
         return Ok(vec![]);
     }
     let Some(stmt) = stmt else { return err(ILLEGAL_OPERATION, "Must run update to shard key field in a multi-statement transaction or with retryWrites: true.") };
-    let kept = options();
     let (mut turn, end) = (0, Instant::now() + mesh::PATIENCE);
-    let r = loop {
+    loop {
         turn += 1;
         match own_txn(cx, db, name, coll, s, stmt) {
             // whoever sent the write knows of no transaction, so it is begun again here
@@ -64,11 +62,9 @@ pub(super) fn re_home(cx: &mut Cx, m: &Mesh, ns: &str, stmt: Option<i32>, name: 
                 work::look()?;
                 std::thread::sleep(Duration::from_millis((turn * 3).min(50)));
             }
-            r => break r,
+            r => return r,
         }
-    };
-    set_options(kept);
-    r
+    }
 }
 /// Runs a statement of a retryable write in a transaction of the router's own.
 pub(super) fn own_txn(cx: &mut Cx, db: &str, name: &str, coll: &str, s: &[u8], stmt: i32) -> Res<Vec<u8>> {

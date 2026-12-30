@@ -32,6 +32,10 @@ thread_local! {
 pub fn own() -> &'static Own {
     HERE.get().unwrap_or_else(|| &ONLY)
 }
+/// Was this database opened as one of a member of a replica set?
+pub fn in_a_set() -> bool {
+    own().in_a_set.load(Relaxed)
+}
 /// From here on this thread works for that database.
 #[inline]
 pub fn enter(o: &'static Own) {

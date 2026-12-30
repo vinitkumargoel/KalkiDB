@@ -12,7 +12,6 @@ use crate::storage::{cols, store};
 use crate::types::bson::*;
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::OnceLock;
 use std::sync::atomic::Ordering::*;
 use super::{
     BYTES_IN, BYTES_OUT, CHANGERS, CURSORS, DOCS, DOCS_SEEN, EACH, FAILED, IN_TXN, KEYS_SEEN, LEVEL, LEVELS, LIVES, OPS, READS, REQUESTS, SCANS, SORTS, TIME, TIMEOUTS, WRITES, count, put_apis, ran,
@@ -21,9 +20,6 @@ use super::{
 /// The sections of the reply: names with the kind of value (i 32 bits, f a fraction, b, s, t a timestamp, x left to the code, o left out
 /// without a value, else 64 bits), and { } around documents. A section after ? is only there when it is asked for. What is not filled in is 0: it cannot happen here, such as elections.
 const SHAPE: &str = include_str!("sections.txt");
-
-/// What there is to tell of a backup that goes on all the time. It sets this when it starts.
-pub static BACKUP: OnceLock<fn() -> Vec<u8>> = OnceLock::new();
 
 /// Values by their paths in the reply, such as "connections/current".
 #[derive(Default)]
@@ -279,8 +275,8 @@ fn put_storage(srv: &Server, v: &mut Values) {
     v.number("featureCompatibilityVersion/major", admin::FCV_MAJOR.into());
     v.put("storageEngine/name", V::str("kalkidb"));
     v.put("storageEngine/persistent", V::bool(true));
-    if let Some(about) = BACKUP.get() {
-        v.put("kalkidb/backup", V::own(DOC, about()));
+    if let Some(saving) = srv.saving.get() {
+        v.put("kalkidb/backup", V::own(DOC, saving.shown()));
     }
 }
 fn put_cursors(srv: &Server, v: &mut Values) {

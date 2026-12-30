@@ -25,6 +25,15 @@ lowest first. **A module uses its own folder and those above it in this table, n
 
 `src/main.rs` names the folders in this order and does nothing else. It is also the root of the library.
 
+The first lines of a folder's `mod.rs` say which of its files does what, where that is not plain from their names. Two folders have threads of
+their own that share something:
+
+- **`replication`:** what a member knows about its set is one `State` behind one lock, because an election, a new configuration and the commit point depend on
+  each other. Each part of it has a type with its own rules: `Election`, `Reached`, `Copies`, `Health`, `Beats`. Nothing outside of the folder sees the state;
+  others ask `Repl`.
+- **`backups`:** `createBackup` and `--backupTo` begin with the same copy (`snapshot.rs`). The threads of `--backupTo` share a `Keeper`, and commands reach it
+  through the trait `Saving` of `commands`.
+
 ## The doors
 
 `web_server` reads requests, writes answers, and counts connections. It knows nothing of what is asked: each door is a `Service` with
@@ -133,7 +142,8 @@ them: `cx.tally` is what the command has read and changed, `cx.write` how its wr
 ## Inside `sharding`
 
 `Server.mesh` is what a member of a cluster knows and does; `srv.cluster()` gives it to code that runs nowhere else. It owns the connections to the
-other sets, the newest cluster time, the routes, the transactions, and the state of the balancer. A function that needs the server is given it.
+other sets, the newest cluster time, the routes, the transactions, and the state of the balancer. A function that needs the server is given it. `afar` answers
+what a pipeline asks about collections of other servers; the start puts it into `Server.elsewhere`, so commands and pipelines never name `sharding` for it.
 
 | File | What it does |
 | --- | --- |
