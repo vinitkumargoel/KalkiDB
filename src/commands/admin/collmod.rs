@@ -136,6 +136,7 @@ pub(super) fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         check_dry_run(b)?;
     }
     // everything that can be refused comes before the first change
+    let _views = c.is_view().then(|| cx.srv.db.views.lock().unwrap_or_else(|e| e.into_inner())); // see check_view
     let new = OPTIONS.iter().any(|k| get(b, k.as_bytes()).is_some_and(|e| e.t != NULL)).then(|| changed(cx, &ns, &c)).transpose()?;
     let limits = if c.is_view() { None } else { limits(cx, &c)? };
     let index = match get(b, b"index").filter(|i| i.t == DOC && !c.is_view()) {
@@ -145,17 +146,17 @@ pub(super) fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if dry {
         return Ok(());
     }
-    drop(cx.srv.db.take(&c)?); // what open transactions have written followed the old options
+    // what open transactions have written followed the old options, and nothing may be written by those until the new ones hold
+    let d = cx.srv.db.take(&c)?;
+    check_live(&c)?;
     tell(&c, b, limits.as_ref(), index.as_ref());
-    let mut c = c;
     let options = new.is_some();
     if let Some(new) = new {
-        cx.srv.db.alter(&c, |o| {
-            *o = new;
-            Ok(())
-        })?;
+        cx.srv.db.alter(&c, |o| hand_over(b, new, o))?;
         c.set_altered(cx.srv.db.log.last().ts);
     }
+    drop(d);
+    let mut c = c;
     if let Some(l) = &limits {
         cx.srv.db.limit(&c, l.new, true)?;
         let Some(now) = cx.srv.db.coll(&c.ns)? else { return Ok(()) };
@@ -226,6 +227,41 @@ fn changed(cx: &mut Cx, ns: &str, c: &Coll) -> Res<Options> {
         check_view(cx, &ns, v, c.rule)?;
     }
     Ok(new)
+}
+/// Puts what the command changes into the options that the collection has by now: another one may have changed others of them.
+fn hand_over(b: &[u8], new: Options, o: &mut Options) -> Res<()> {
+    let given = |k: &str| get(b, k.as_bytes()).filter(|e| e.t != NULL);
+    let has = |k: &str| given(k).is_some();
+    if has("validator") {
+        o.check = new.check;
+    }
+    if has("validationLevel") {
+        o.level = new.level;
+    }
+    if has("validationAction") {
+        o.action = new.action;
+    }
+    if ["validator", "validationLevel", "validationAction"].into_iter().any(has) {
+        o.level.get_or_insert(options::Level::Strict);
+        o.action.get_or_insert(options::Action::Error);
+        o.veiled()?;
+    }
+    if has("changeStreamPreAndPostImages") {
+        o.images = new.images;
+    }
+    if has("expireAfterSeconds") {
+        o.expire = new.expire;
+    }
+    if has(MIXED) {
+        o.engine = new.engine;
+    }
+    if let (Some(e), Some(s)) = (given("timeseries"), &o.series) {
+        o.series = Some(s.change(e.v)?);
+    }
+    if has("viewOn") || has("pipeline") {
+        o.view = new.view;
+    }
+    Ok(())
 }
 /// Which index collMod changes and how.
 struct IndexChange {
@@ -374,6 +410,10 @@ fn change_index(cx: &Cx, c: &Coll, name: &str, did: &[u8]) -> Res<()> {
     let truth = |k: &str| get(did, k.as_bytes()).map(|e| e.truthy());
     let mut to = Altered { ttl: get(did, b"expireAfterSeconds_new").map(|e| e.whole()), hidden: truth("hidden_new"), prepare: truth("prepareUnique_new"), unique: None };
     if truth("unique_new").is_some() {
+        // nobody can have added equal keys since they were looked for, unless prepareUnique was taken back
+        if d.idx.iter().any(|i| i.def.name == name && !i.def.refuses_equals()) {
+            clashes(&cx.srv.db.log, &d, name)?;
+        }
         (to.unique, to.prepare) = (Some(true), Some(false));
     }
     if truth("forceNonUnique_new").is_some() {

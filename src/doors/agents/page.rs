@@ -3,7 +3,7 @@ use super::agent::Agent;
 use super::{changes, log};
 use crate::base::err::*;
 use crate::commands::cmd::{Server, Session};
-use crate::doors::keys::{put_sources, sources};
+use crate::doors::keys::{Changing, put_sources, sources};
 use crate::doors::run;
 use crate::types::bson::*;
 
@@ -13,8 +13,11 @@ pub fn manage(srv: &Server, sess: &mut Session, by: &str, body: &[u8], o: &mut V
         return bad("Agents need a server that asks for a sign-in. Start it with --auth.");
     }
     run::may_see_users(srv, sess, body)?;
+    let what = opt_str(body, "do").unwrap_or("");
+    // these read an agent, change it and write all of it back
+    let _alone = if matches!(what, "change" | "key" | "stop" | "delete") { opt_str(body, "id").map(Changing::begin).transpose()? } else { None };
     let old = || Agent::with_id(&*srv.db.catalog()?, opt_str(body, "id").unwrap_or(""));
-    match opt_str(body, "do").unwrap_or("") {
+    match what {
         "list" => list(srv, o),
         "writes" | "write" | "approve" | "refuse" => changes::manage(srv, sess, by, body, o),
         "log" => log::past(srv, opt_str(body, "id"), opt_bool(body, "recent", false), o),
@@ -40,8 +43,15 @@ pub fn manage(srv: &Server, sess: &mut Session, by: &str, body: &[u8], o: &mut V
         }
         "stop" => stop(srv, sess, by, old()?, opt_bool(body, "stopped", true)),
         "stopAll" => {
-            let all: Vec<Agent> = srv.db.catalog()?.users.iter().filter_map(Agent::of).filter(|a| !a.key.stopped).collect();
-            all.into_iter().try_for_each(|a| stop(srv, sess, by, a, true))
+            let all: Vec<String> = srv.db.catalog()?.users.iter().filter_map(Agent::of).map(|a| a.key.id).collect();
+            all.into_iter().try_for_each(|id| {
+                let _alone = Changing::begin(&id)?;
+                // one may have been deleted by now
+                match Agent::with_id(&*srv.db.catalog()?, &id) {
+                    Ok(a) if !a.key.stopped => stop(srv, sess, by, a, true),
+                    _ => Ok(()),
+                }
+            })
         }
         "delete" => {
             let a = old()?;

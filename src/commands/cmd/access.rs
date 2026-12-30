@@ -57,7 +57,7 @@ impl<'a> Cx<'a> {
         if !self.trail(on, act) {
             return false;
         }
-        !self.srv.auth || rights::action(act).is_some_and(|a| rights::allows(&self.sess.privs, on, a)) || users::nobody(self) && matches!(act, "grantRole" | "listDatabases" | "replSetConfigure" | "replSetGetStatus")
+        !self.srv.auth || rights::action(act).is_some_and(|a| rights::allows(&self.sess.privs, on, a)) || (act == "replSetGetStatus" && users::newcomer(self) || matches!(act, "grantRole" | "listDatabases" | "replSetConfigure") && users::nobody(self))
     }
     /// The roles given to the signed-in users.
     pub fn roles(&self) -> Res<Vec<(String, String)>> {
@@ -115,7 +115,7 @@ impl<'a> Cx<'a> {
                 return e;
             }
         }
-        if self.srv.auth && self.sess.users.is_empty() && matches!(e.code, NOT_PRIMARY | NOT_PRIMARY_NO_SECONDARY_OK | NOT_READY) && !users::nobody(self) {
+        if self.srv.auth && self.sess.users.is_empty() && matches!(e.code, NOT_PRIMARY | NOT_PRIMARY_NO_SECONDARY_OK | NOT_READY) && !users::newcomer(self) {
             return Err { code: UNAUTHORIZED, msg: format!("Command {} requires authentication", self.name), extra: vec![] };
         }
         e

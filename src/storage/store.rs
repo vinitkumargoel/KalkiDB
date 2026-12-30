@@ -96,6 +96,8 @@ pub struct Db {
     rest: Mutex<Option<Instant>>,
     /// Names that collections had, and until when, as long as a snapshot may ask for them.
     pub(in crate::storage) moved: Mutex<Vec<(String, u64)>>,
+    /// Held while a view is made or changed, from the look at what it reads on.
+    pub views: std::sync::Mutex<()>,
     pub started: std::time::Instant,
     pub(in crate::storage) cleaned: AtomicU64,
     /// The optime the catalog's file has everything up to, and whether the log has newer changes that could not be written there.

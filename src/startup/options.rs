@@ -368,7 +368,17 @@ fn number<T: std::str::FromStr>(v: &str, fits: impl Fn(&T) -> bool, wrong: &str)
 }
 /// The first user, as the environment names them.
 fn root_user() -> Option<(String, String)> {
-    let get = |k: &str| std::env::var(format!("KALKIDB_ROOT_{k}")).ok().filter(|v| !v.is_empty());
+    const KNOWN: [&str; 3] = ["USERNAME", "PASSWORD", "PASSWORD_FILE"];
+    // a mistake here must not come out as a server without a sign-in
+    for (k, v) in std::env::vars_os().filter_map(|(k, v)| Some((k.to_str()?.strip_prefix("KALKIDB_ROOT_")?.to_string(), v))) {
+        if !KNOWN.contains(&&k[..]) {
+            quit(format!("the environment has KALKIDB_ROOT_{k}, which means nothing. The names are KALKIDB_ROOT_USERNAME, KALKIDB_ROOT_PASSWORD and KALKIDB_ROOT_PASSWORD_FILE"));
+        }
+        if v.is_empty() {
+            quit(format!("KALKIDB_ROOT_{k} is empty: give it a value, or take it out of the environment"));
+        }
+    }
+    let get = |k: &str| std::env::var(format!("KALKIDB_ROOT_{k}")).ok();
     let file = get("PASSWORD_FILE").map(|f| std::fs::read_to_string(&f).unwrap_or_else(|e| quit(format!("KALKIDB_ROOT_PASSWORD_FILE {f}: {e}"))).trim_end_matches(['\r', '\n']).to_string());
     match (get("USERNAME"), get("PASSWORD").or(file)) {
         (Some(n), Some(p)) => Some((n, p)),

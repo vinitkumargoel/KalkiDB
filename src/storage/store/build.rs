@@ -327,7 +327,7 @@ impl Coll {
             i.def = def;
             let mut clash = None;
             for (rid, k) in keys {
-                if i.def.unique && Data::check_unique(i, &k, rid, "", EMPTY).is_err() {
+                if i.def.unique && Data::check_unique(i, &k.v, rid, "", EMPTY).is_err() {
                     clash = Some((rid, k));
                     break;
                 }
@@ -336,7 +336,7 @@ impl Coll {
             i.upto = to;
             if let Some((rid, k)) = clash {
                 let doc = d.doc(log, rid).unwrap();
-                r = Data::check_unique(pick(&mut d, name).unwrap(), &k, rid, &self.ns, doc);
+                r = Data::check_unique(pick(&mut d, name).unwrap(), &k.v, rid, &self.ns, doc);
             }
             if r.is_ok() && to == end {
                 let i = pick(&mut d, name).unwrap();

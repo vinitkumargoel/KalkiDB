@@ -106,8 +106,13 @@ fn own_ids(old: &[User], users: &mut [User]) -> Res<()> {
     }
     Ok(())
 }
-/// Has the server no user yet, and is this someone at the machine itself? They may make the first one.
+/// Has the server no user yet, and is this someone at the machine itself? They may make the first one, but only where it belongs: a shard
+/// never has users of its own while the cluster has some, and neither does an arbiter, or a member that is still copying the others.
 pub fn nobody(cx: &Cx) -> bool {
+    newcomer(cx) && cx.srv.repl.as_ref().is_none_or(|r| r.starts_out())
+}
+/// The same for any member. They may at least see what the set says of itself, to find the member where the first user can be made.
+pub fn newcomer(cx: &Cx) -> bool {
     cx.srv.auth && !cx.srv.settled.load(Relaxed) && cx.sess.local && cx.sess.users.is_empty() && params::on("enableLocalhostAuthBypass")
 }
 fn invalidate(_: &mut Cx, _: &mut Vec<u8>) -> Res<()> {

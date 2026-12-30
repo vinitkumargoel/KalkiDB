@@ -98,6 +98,11 @@ fn serve() {
     let tls = Tls::new(std::mem::take(&mut o.tls)).unwrap_or_else(|e| quit(e));
     let start = Instant::now();
     let (db, repl) = open(&o, there);
+    if !o.auth && o.part != Part::Router
+        && let Some(u) = db.catalog().ok().and_then(|c| Some(format!("{} users, such as {}", c.users.len(), c.users.first()?.name)))
+    {
+        say('W', "ACCESS", &format!("this database has {u}, but anyone who can reach the server can do everything without signing in: start it with --auth"));
+    }
     let clients = o.clients.unwrap_or(i64::MAX).min((files / 5 * 4).min(MOST_CLIENTS) as i64);
     let mesh = (o.part != Part::None).then(|| mesh::Mesh::new(o.part, o.config.as_deref(), &db).unwrap_or_else(|e| quit(format!("--configdb {}", e.msg))));
     let srv = Arc::new(Server::new(db, repl, o.auth, o.port, tls, clients, mesh));

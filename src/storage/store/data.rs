@@ -5,7 +5,7 @@ use crate::base::fail;
 use crate::base::lock::{Mutex, Writing};
 use crate::base::work;
 use crate::storage::ids::Ids;
-use crate::storage::index::{Def, Index, Keys};
+use crate::storage::index::{Def, Index};
 use crate::storage::log::{Log, PUT};
 use crate::storage::mvcc::Extra;
 use crate::storage::spec::Kind;
@@ -230,16 +230,16 @@ impl Data {
     /// Drops the indexes that cannot take this document. Another member wrote it after it had dropped them, and only the record
     /// that says so is still to come.
     pub fn yield_to(&mut self, rid: u32, doc: &[u8]) {
-        self.0.idx.retain(|i| i.keys(doc).is_ok_and(|k| Self::check_unique(i, &k, rid, "", EMPTY).is_ok()));
+        self.0.idx.retain(|i| i.keys(doc).is_ok_and(|k| Self::check_unique(i, &k.v, rid, "", EMPTY).is_ok()));
     }
     /// Refuses keys another document already has in a unique index.
-    pub(super) fn check_unique(i: &Index, k: &Keys, me: u32, ns: &str, doc: &[u8]) -> Res<()> {
+    pub(super) fn check_unique<'k>(i: &Index, keys: impl IntoIterator<Item = &'k Vec<u8>>, me: u32, ns: &str, doc: &[u8]) -> Res<()> {
         // (while its tree is made nobody can tell: that is looked at in the end)
-        if !i.def.unique && !i.def.prepare || i.late.is_some() {
+        if !i.def.refuses_equals() || i.late.is_some() {
             return Ok(());
         }
         let mut b = Vec::new();
-        for key in &k.v {
+        for key in keys {
             let mut p = i.tree.seek(key);
             while i.tree.read(p, &mut b) && b.starts_with(key) {
                 if b[b.len() - 4..] != me.to_be_bytes() {
