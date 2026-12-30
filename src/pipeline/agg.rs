@@ -106,7 +106,10 @@ impl Agg {
         if let Some(g) = stages.first_mut().and_then(Stage::step_mut::<GeoNear>) {
             let d = coll.as_ref().map(|c| c.look()).transpose()?;
             let o = coll.as_ref().map(|c| c.options());
-            q.filter = g.look_for(d.as_deref(), o.as_ref().and_then(|o| o.series.as_ref()), &format!("{}.{}", env.dbname, from.unwrap_or("")))?;
+            let near = g.look_for(d.as_deref(), o.as_ref().and_then(|o| o.series.as_ref()), &format!("{}.{}", env.dbname, from.unwrap_or("")))?;
+            // a shard's own filter came before, for documents that belong to another by now
+            let ours = std::mem::replace(&mut q.filter, M::True);
+            q.filter = M::And(near.conjuncts().iter().chain(ours.conjuncts()).cloned().collect());
             if let Some(Stage::Limit(n)) = stages.get(1) {
                 q.limit = *n;
             }
