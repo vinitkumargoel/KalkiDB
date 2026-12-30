@@ -1,10 +1,13 @@
 "use strict";
-// The page "Files": buckets, the files in them, and the keys for programs. It is loaded before app.js, which has the pieces that all
-// pages are made of; nothing here runs before that has. src/doors/dashboard/stored.rs answers.
+// The page "Files": buckets, the files in them, and the keys for programs. What is done with files is in file.js and upload.js. All of it is
+// loaded before app.js, which has the pieces that all pages are made of; nothing here runs before that has. src/doors/dashboard/stored.rs answers.
 
-/** What the page shows. `from` holds after which name each page begins, up to the one shown; `ups` the uploads, also of folders that are not. */
-const F = { tab: "files", buckets: null, bucket: "", folder: "", find: "", from: [], list: null, wrong: "", picked: new Set(), writes: false, ups: [], keys: null, turn: 0 };
-const askFiles = (what, more = {}) => own("files", { do: what, ...more }).catch(e => { throw e.code === 13 ? new Refused("Your user may not do this with files. Seeing them takes the right to read the database kalkidb_files, and changing them the role root or readWriteAnyDatabase.", 0) : e });
+/** What the page shows. `from` holds after which name, or file, each page begins, up to the one shown; `ups` the uploads, also of folders
+ *  that are not; `find` what is looked for, null: the folder is shown as it is;
+ *  `gone`: deleted files are shown; `keeps` whether the bucket keeps versions. */
+const F = { tab: "files", buckets: null, bucket: "", folder: "", find: null, sort: "name", down: false, from: [], work: null, file: null, gone: false, keeps: "", list: null, wrong: "", picked: new Set(), writes: false, ups: [], keys: null, turn: 0 };
+const WHO_GIVES = "A user with the role root or userAdminAnyDatabase can allow it: on the page Users, with the button Files beside your name, or in mongosh with the role read (see) or readWrite (see and change) on the database kalkidb_files.";
+const askFiles = (what, more = {}) => own("files", { do: what, ...more }).catch(e => { throw e.code === 13 ? new Refused(`Your user may not ${/^(buckets|list|find|card|versions|deleted|there|zip)$/.test(what) ? "see" : "change"} files. ${WHO_GIVES}`, 0) : e });
 const askS3Keys = (what, more = {}) => cmd("admin", { manageS3Keys: what, ...more });
 const fileUrl = (key, more = "") => `/file?bucket=${encodeURIComponent(F.bucket)}&key=${encodeURIComponent(key)}${more}`;
 const fileName = key => key.replace(/\/$/, "").split("/").pop() || key;
@@ -16,14 +19,30 @@ async function loadBuckets() {
   if (!F.buckets.some(b => b.name === F.bucket)) openBucket(F.buckets[0]?.name || "");
 }
 function openBucket(name) { F.bucket = name; openFolder("") }
-function openFolder(name) { Object.assign(F, { folder: name, find: "", from: [], list: null, wrong: "" }); F.picked.clear() }
+function openFolder(name) { Object.assign(F, { folder: name, find: null, sort: "name", down: false, gone: false, from: [], list: null, wrong: "" }); F.picked.clear() }
+/** The page shows files from many folders: some that are looked for, or all in another order. */
+const finding = () => F.gone || !!F.find || F.sort !== "name" || F.down;
+/** What the names of all that is listed begin with, and is not shown. */
+const listBase = () => F.find && !F.find.here ? "" : F.folder;
+/** A search as the server wants it. */
+function wanted() {
+  const w = F.find || {}, o = { bucket: F.bucket, prefix: listBase(), sort: F.sort, down: F.down }, mb = v => Math.round(parseFloat(v.replace(",", ".")) * 1e6);
+  if (w.text) o.text = w.text;
+  if (w.kind) o.kind = w.kind;
+  if (w.least) o.least = mb(w.least);
+  if (w.most) o.most = mb(w.most);
+  if (w.since) o.since = new Date(w.since + "T00:00");
+  if (w.until) { o.until = new Date(w.until + "T00:00"); o.until.setDate(o.until.getDate() + 1) }
+  if (F.from.length) o.after = F.from.at(-1);
+  return o;
+}
 async function loadFolder() {
   const mine = ++F.turn; // a late answer to an earlier question changes nothing
   if (!F.bucket) return;
   try {
-    const r = await askFiles("list", { bucket: F.bucket, prefix: F.folder + F.find, after: F.from.at(-1) || "" });
+    const r = F.gone ? await askFiles("deleted", { bucket: F.bucket, prefix: F.folder, ...F.from.length && { after: F.from.at(-1) } }).then(r => ({ files: r.files, folders: [], next: r.after, early: r.early, versions: F.keeps })) : finding() ? await askFiles("find", wanted()).then(r => ({ files: r.files, folders: [], next: r.after, early: r.early, versions: r.versions })) : await askFiles("list", { bucket: F.bucket, prefix: F.folder, after: F.from.at(-1) || "" });
     if (mine !== F.turn) return;
-    F.list = r; F.wrong = "";
+    F.list = r; F.keeps = r.versions || ""; F.wrong = "";
     const there = new Set([...r.folders, ...r.files.map(f => f.key)]);
     F.picked.forEach(k => there.has(k) || F.picked.delete(k));
   } catch (e) { if (e.code === "gone" || e.code === 401) throw e; if (mine === F.turn) { F.list = null; F.wrong = e.message } }
@@ -48,94 +67,28 @@ function bucketPage() {
   const pick = `<label class="pick">Bucket<select data-change="bucket">${F.buckets.map(b => `<option ${b.name === F.bucket ? "selected" : ""}>${esc(b.name)}</option>`).join("")}</select></label>`;
   const tree = `<nav class="tree" aria-label="Buckets"><div><h3 class="help">Buckets</h3>${F.buckets.map(b => `<button type="button" data-act="bucket" data-arg="${esc(b.name)}" title="${esc(b.name)}" ${b.name === F.bucket ? 'aria-current="true"' : ""}><span>${esc(b.name)}</span></button>`).join("")}</div></nav>`;
   const parts = F.folder.split("/").slice(0, -1), path = [F.bucket, ...parts].map((p, i, all) => i === all.length - 1 ? `<b>${esc(plain(p) || "/")}</b>` : btn("folder", esc(plain(p) || "/"), "link", parts.slice(0, i).map(p => p + "/").join(""))).join('<span class="help">/</span>');
-  return `<div id="ups">${uploads()}</div>${pick}<div class="browse">${tree}<div class="col"><div class="head"><nav class="row path" aria-label="Folder">${path}</nav><div class="row">${F.writes ? btn("newfolder", "New folder") + (F.folder ? "" : btn("dropbucket", "Delete bucket", "danger")) : ""}</div></div>
-<form class="find one" data-form="filefind"><label>Names that begin with<input name="find" value="${esc(F.find)}" spellcheck="false" autocomplete="off"></label><div class="row"><button>Find</button>${F.find ? btn("allfiles", "Clear") : ""}</div></form>
+  return `<div id="ups">${uploads()}</div><div id="work">${workBar()}</div>${pick}<div class="browse">${tree}<div class="col"><div class="head"><nav class="row path" aria-label="Folder">${path}</nav><div class="row">${F.keeps ? btn("goners", F.gone ? "Back to the files" : "Deleted files") : ""}${F.writes && !F.gone ? btn("newfolder", "New folder") + (ME.s3Port && ME.auth ? btn("uplink", "Link for uploading") : "") + (F.folder ? "" : btn("dropbucket", "Delete bucket", "danger")) : ""}</div></div>
+${F.writes ? "" : alert(`Your user may see files, but not change them. ${WHO_GIVES}`, "info")}${F.gone ? `<p class="help">Files that were deleted ${F.folder ? "from this folder and those in it" : "from this bucket"}, of which older versions are kept.</p>` : findForm()}
 ${F.wrong ? alert(esc(F.wrong)) : F.list ? fileTable() : '<p class="help">Loading.</p>'}</div></div>`;
 }
+const FILE_KINDS = { image: "Images", film: "Films", sound: "Sound", pdf: "PDF", text: "Text and data", office: "Office documents", archive: "Archives" };
+function findForm() {
+  const w = F.find || {}, field = (name, t, more) => `<label>${t}<input name="${name}" value="${esc(w[name] || "")}" autocomplete="off" ${more}></label>`;
+  return `<form class="find files" data-form="filefind">${field("text", "Part of the name", 'spellcheck="false"')}<label>Kind<select name="kind"><option value="">Any</option>${Object.entries(FILE_KINDS).map(([k, t]) => `<option value="${k}" ${w.kind === k ? "selected" : ""}>${t}</option>`).join("")}</select></label><div class="row"><button>Find</button>${finding() ? btn("allfiles", "Clear") : ""}</div>
+<details ${w.least || w.most || w.since || w.until || w.here ? "open" : ""}><summary>Size, time and place</summary><div class="more">${field("least", "At least, in MB", 'inputmode="decimal"')}${field("most", "At most, in MB", 'inputmode="decimal"')}${field("since", "Stored since", 'type="date"')}${field("until", "Stored until", 'type="date"')}${F.folder ? `<label>Where<select name="here"><option value="">In the whole bucket</option><option value="1" ${w.here ? "selected" : ""}>In this folder and those in it</option></select></label>` : ""}</div></details><p class="err" role="alert" hidden></p></form>`;
+}
+/** The head of a column that files can be sorted by. */
+const sorter = (by, t) => btn("sortfiles", `${t}${F.sort === by ? F.down ? " ↓" : " ↑" : ""}`, "link", by);
 function fileTable() {
-  const { files, folders, next } = F.list, n = files.length + folders.length;
-  const box = (key, name) => F.writes ? `<td class="box"><input type="checkbox" data-act="pickfile" data-arg="${esc(key)}" aria-label="Select ${esc(plain(name))}" ${F.picked.has(key) ? "checked" : ""}></td>` : "";
-  const rows = folders.map(f => { const name = f.slice(F.folder.length); return `<tr data-act="folder" data-arg="${esc(f)}" tabindex="0">${box(f, name)}<td class="cut" title="${esc(plain(f))}"><b>${esc(plain(name))}</b></td><td class="help">Folder</td><td></td><td></td></tr>` })
+  const { files, folders, next, early } = F.list, n = files.length + folders.length, base = listBase();
+  const box = (key, name) => `<td class="box"><input type="checkbox" data-act="pickfile" data-arg="${esc(key)}" aria-label="Select ${esc(plain(name))}" ${F.picked.has(key) ? "checked" : ""}></td>`;
+  const rows = folders.map(f => { const name = f.slice(base.length); return `<tr data-act="folder" data-arg="${esc(f)}" tabindex="0">${box(f, name)}<td class="cut" title="${esc(plain(f))}"><b>${esc(plain(name))}</b></td><td class="help">Folder</td><td></td><td></td></tr>` })
     // (a file with the name of the folder itself: some programs make one, so that an empty folder can be seen)
-    .concat(files.map(f => { const name = f.key.slice(F.folder.length) || "(the folder itself)"; return `<tr data-act="file" data-arg="${esc(f.key)}" tabindex="0">${box(f.key, name)}<td class="cut" title="${esc(plain(f.key))}">${esc(plain(name))}</td><td class="cut">${esc(f.type)}</td><td class="n">${size(f.size)}</td><td class="nowrap">${f.at.toLocaleString("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" })}</td></tr>` }));
-  return `<div id="picked">${pickedBar()}</div>${table([...F.writes ? ['<span class="hidden">Select</span>'] : [], "Name", "Type", ">Size", "Stored"], rows, F.find ? "No name begins with that." : F.from.length ? "There are no more files." : "Nothing here yet.")}
-<div class="head"><span class="help">${n ? `${n === 1 ? "1 entry" : `${num(n)} entries`}${next || F.from.length ? ` on page ${F.from.length + 1}` : ""}. ` : ""}${F.writes ? "Drop files or folders on this page to upload them here." : ""}</span>${next || F.from.length ? `<div class="row"><button type="button" data-act="filepage" data-arg="-1" ${F.from.length ? "" : "disabled"}>Previous</button><button type="button" data-act="filepage" data-arg="1" ${next ? "" : "disabled"}>Next</button></div>` : ""}</div>`;
+    .concat(files.map(f => { const name = f.key.slice(base.length) || "(the folder itself)"; return `<tr data-act="${F.gone ? "gonefile" : "file"}" data-arg="${esc(f.key)}" tabindex="0">${box(f.key, name)}<td class="cut" title="${esc(plain(f.key))}">${esc(plain(name))}</td>${F.gone ? "" : `<td class="cut">${esc(f.type)}</td><td class="n">${size(f.size)}</td>`}<td class="nowrap">${f.at.toLocaleString("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" })}</td></tr>` }));
+  return `${early ? alert("There are very many files here, and not all have been looked at yet. Search on for the rest.", "info") : ""}${finding() && !F.find && !F.gone ? `<p class="help">All files ${F.folder ? "in this folder and those in it" : "of the bucket"}, in this order.</p>` : ""}<div id="picked">${pickedBar()}</div>${table(['<span class="hidden">Select</span>', ...F.gone ? ["Name", "Deleted"] : [sorter("name", "Name"), "Type", ">" + sorter("size", "Size"), sorter("time", "Stored")]], rows, F.gone && !early ? "No deleted files." : early ? "Nothing found yet." : F.find ? "No file is like that." : F.from.length ? "There are no more files." : "Nothing here yet.")}
+<div class="head"><span class="help">${n ? `${n === 1 ? "1 entry" : `${num(n)} entries`}${next || F.from.length ? ` on page ${F.from.length + 1}` : ""}. ` : ""}${F.writes && !finding() ? "Drop files or folders on this page to upload them here." : ""}</span>${next || F.from.length ? `<div class="row"><button type="button" data-act="filepage" data-arg="-1" ${F.from.length ? "" : "disabled"}>Previous</button><button type="button" data-act="filepage" data-arg="1" ${next ? "" : "disabled"}>${early ? "Search on" : "Next"}</button></div>` : ""}</div>`;
 }
-const pickedBar = () => F.picked.size ? `<div class="row"><span>${num(F.picked.size)} selected</span>${btn("delfiles", "Delete", "small danger")}${btn("unpick", "Clear selection", "small")}</div>` : "";
-
-const UPSTATE = { waits: () => '<span class="help">Waiting</span>', runs: u => `<span class="help">${u.size ? Math.floor(100 * u.sent / u.size) : 100}%</span>`, done: () => state("ok", "Stored"), failed: u => state("bad", esc(u.why)), stopped: () => '<span class="help">Stopped</span>' };
-const upsOpen = () => F.ups.filter(u => u.state === "waits" || u.state === "runs");
-const upRow = u => `<div class="up" data-up="${u.id}"><span class="cut" title="${esc(plain(`${u.bucket}/${u.key}`))}">${esc(plain(u.key))}</span><span>${size(u.size)}</span><span>${u.state === "runs" ? bar(u.size ? 100 * u.sent / u.size : 100) : ""}</span><span class="how">${UPSTATE[u.state](u)}</span>${u.state === "waits" || u.state === "runs" ? btn("stopup", "Stop", "small", u.id) : ""}</div>`;
-/** Those on their way and those that failed come first: with thousands of files, the others only count. */
-function uploads() {
-  if (!F.ups.length) return "";
-  const of = s => F.ups.filter(u => u.state === s), open = upsOpen().length, shown = [...of("runs"), ...of("failed"), ...of("waits"), ...of("stopped"), ...of("done").reverse()].slice(0, 6);
-  return `<section class="ups"><div class="head"><h2>Uploads</h2><div class="row"><span class="help">${num(of("done").length)} of ${many(F.ups.length, "file")} stored${of("failed").length ? `, ${num(of("failed").length)} failed` : ""}</span>${open ? btn("stopups", "Stop all", "small") : btn("clearups", "Close", "small")}</div></div>${shown.map(upRow).join("")}</section>`;
-}
-
-// ---- uploading ----
-const UPS_AT_ONCE = 3, LARGEST = 5 * 2 ** 30;
-let upIds = 0;
-/** Takes [name, File] pairs into the folder that is open. Asks first if that would replace files. */
-async function addFiles(all) {
-  const bucket = F.bucket, folder = F.folder, ups = all.map(([name, file]) => ({ id: ++upIds, bucket, key: folder + name, file, size: file.size, sent: 0, state: "waits" }));
-  if (!ups.length) return;
-  const old = [];
-  for (let i = 0; i < ups.length; i += 1000) old.push(...(await askFiles("there", { bucket, keys: ups.slice(i, i + 1000).map(u => u.key) })).keys);
-  const begin = () => {
-    for (const u of ups) if (u.size > LARGEST) { u.state = "failed"; u.why = "Larger than 5 GB. Send it with a program, in parts." }
-    if (!upsOpen().length) F.ups = [];
-    F.ups.push(...ups); put("ups", uploads()); nextUploads();
-  };
-  if (!old.length) return begin();
-  ask(old.length === 1 ? "Replace this file?" : `Replace ${num(old.length)} files?`, `<pre>${esc(old.slice(0, 10).map(plain).join("\n"))}${old.length > 10 ? `\nand ${num(old.length - 10)} more` : ""}</pre><p>${old.length === 1 ? "It is" : "They are"} in ${esc(bucket)} already. What is there now is lost.</p>`, "Replace", begin, "danger");
-}
-function nextUploads() {
-  for (const u of F.ups) { if (F.ups.filter(u => u.state === "runs").length >= UPS_AT_ONCE) break; if (u.state === "waits") send(u) }
-}
-function send(u) {
-  const r = u.request = new XMLHttpRequest(); // (fetch doesn't tell how much has been sent)
-  const end = (state, why) => {
-    Object.assign(u, { state, why, request: null, file: null });
-    nextUploads(); put("ups", uploads());
-    if (!upsOpen().length && F.ups.some(u => u.state === "done") && where() === "files" && F.tab === "files" && !dlg.open && side.hidden) newFolder();
-  };
-  u.state = "runs";
-  r.open("POST", `/file?bucket=${encodeURIComponent(u.bucket)}&key=${encodeURIComponent(u.key)}&type=${encodeURIComponent(u.file.type)}`);
-  r.setRequestHeader("Content-Type", "application/octet-stream");
-  r.upload.onprogress = e => {
-    u.sent = Math.min(e.loaded, u.size);
-    const row = $(`[data-up="${u.id}"]`);
-    if (row && u.size) { $(".bar", row).style.width = 100 * u.sent / u.size + "%"; $(".how", row).innerHTML = UPSTATE.runs(u) }
-  };
-  r.onload = () => r.status === 200 ? end("done") : end("failed", r.responseText || "The server refused it.");
-  r.onerror = () => end("failed", "The connection ended before all was sent. If the server is running, its disk may be full, or the file changed meanwhile.");
-  r.onabort = () => end("stopped");
-  r.send(u.file);
-  put("ups", uploads());
-}
-function stopUpload(u) { if (u.request) u.request.abort(); else if (u.state === "waits") u.state = "stopped" }
-/** All files that were dropped, also those in folders, each with its path. */
-async function dropped(items) {
-  const all = [], walk = async (e, at) => {
-    if (e.isFile) return void all.push([at + e.name, await new Promise((ok, no) => e.file(ok, no))]);
-    const r = e.createReader();
-    for (let part; (part = await new Promise((ok, no) => r.readEntries(ok, no))).length;) for (const x of part) await walk(x, at + e.name + "/");
-  };
-  // (all are asked for before the first wait: after it the browser gives none)
-  for (const [e, f] of [...items].filter(i => i.kind === "file").map(i => [i.webkitGetAsEntry?.(), i.getAsFile()])) if (e) await walk(e, ""); else if (f) all.push([f.name, f]);
-  return all;
-}
-const takesDrops = e => where() === "files" && e.dataTransfer?.types.includes("Files");
-const mayDrop = () => F.tab === "files" && F.bucket && F.writes && !dlg.open;
-document.addEventListener("dragover", e => { if (!takesDrops(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = mayDrop() ? "copy" : "none"; if (mayDrop()) $("main").classList.add("drop") });
-document.addEventListener("dragleave", e => { if (!e.relatedTarget) $("main")?.classList.remove("drop") });
-document.addEventListener("drop", e => {
-  if (!takesDrops(e)) return;
-  e.preventDefault(); $("main").classList.remove("drop");
-  if (mayDrop()) dropped(e.dataTransfer.items).then(addFiles).catch(e => say(e.message || "These files can't be read."));
-});
-addEventListener("beforeunload", e => { if (upsOpen().length) e.preventDefault() });
+const pickedBar = () => F.picked.size ? `<div class="row"><span>${num(F.picked.size)} selected</span>${F.gone ? F.writes ? btn("undeletes", "Bring back", "small") : "" : btn("zipfiles", "Download", "small")}${F.writes && !F.gone ? btn("movefiles", F.picked.size === 1 ? "Move or rename" : "Move", "small") + btn("copyfiles", "Copy", "small") + btn("delfiles", "Delete", "small danger") : ""}${btn("unpick", "Clear selection", "small")}</div>` : "";
 
 // ---- keys ----
 const S3_MAY = { read: "Read", write: "Read and write", manage: "Read, write, and manage buckets" };
@@ -185,13 +138,15 @@ function usePage() {
 }
 
 // ---- what buttons do ----
-const LINK_TIMES = [[900, "15 minutes"], [3600, "1 hour"], [86400, "1 day"], [604800, "7 days"]];
 const FILE_ACTS = {
+  ...UPLOAD_ACTS, ...ONE_FILE_ACTS,
   ftab: async a => { F.tab = a; await load(true, loadFiles); $("[role=tab][aria-selected=true]")?.focus() },
   bucket: a => { openBucket(a); newFolder() },
   folder: a => { openFolder(a); newFolder() },
   allfiles: () => { openFolder(F.folder); newFolder() },
   filepage: a => { if (+a < 0) F.from.pop(); else if (F.list?.next) F.from.push(F.list.next); else return; F.picked.clear(); F.list = { ...F.list, next: null }; newFolder() }, // a second click before the answer does nothing
+  // small names and large sizes and new files first, and the other way round with a second click
+  sortfiles: by => { F.down = F.sort === by ? !F.down : by !== "name"; F.sort = by; F.from = []; F.picked.clear(); newFolder() },
   pickfile: (a, box) => { if (box.checked) F.picked.add(a); else F.picked.delete(a); put("picked", pickedBar()) },
   unpick: () => { F.picked.clear(); draw() },
   newbucket: () => ask("New bucket", `<label>Name<input name="bucket" autocomplete="off" spellcheck="false" placeholder="photos" required></label><p class="help">3 to 63 small letters, digits, dots and dashes. It can't be renamed later.</p>`, "Create bucket", async f => { const bucket = f.get("bucket").trim(); await askFiles("make", { bucket }); openBucket(bucket); await again(); say("Bucket created.") }),
@@ -201,38 +156,6 @@ const FILE_ACTS = {
     if (!name) throw Error("Give the folder a name.");
     openFolder(`${F.folder}${name}/`); await newFolder();
   }),
-  upload: () => { const i = document.createElement("input"); i.type = "file"; i.multiple = true; i.onchange = () => addFiles([...i.files].map(f => [f.name, f])).catch(e => say(e.message)); i.click() },
-  stopup: a => { stopUpload(F.ups.find(u => u.id === +a)); put("ups", uploads()) },
-  stopups: () => { F.ups.filter(u => u.state === "waits").forEach(stopUpload); F.ups.forEach(stopUpload); put("ups", uploads()) },
-  clearups: () => { F.ups = []; put("ups", "") },
-  file: async (key, tr) => {
-    const { file: f } = await askFiles("card", { bucket: F.bucket, key }), pairs = all => all.map(([k, v]) => `${esc(plain(k))}: ${esc(plain(v))}`).join("<br>");
-    openSide(esc(plain(fileName(key))), `<div class="row"><a class="btn main" href="${esc(fileUrl(key))}" download>Download</a>${f.view === "pdf" ? `<a class="btn" href="${esc(fileUrl(key, "&view=1"))}" target="_blank" rel="noopener">Open</a>` : ""}${ME.s3Port ? btn("filelink", "Copy link", "", key) : ""}${F.writes ? btn("delfile", "Delete", "danger", key) : ""}</div>
-${f.view === "image" && Number(f.size) <= 50e6 ? `<img class="preview" src="${esc(fileUrl(key, "&view=1"))}" alt="Preview of ${esc(plain(fileName(key)))}">` : ""}
-${facts([["Place", esc(plain(`${F.bucket}/${key}`))], ["Size", `${size(f.size)}${Number(f.size) < 1000 ? "" : ` (${num(f.size)} bytes)`}`], ["Type", esc(f.type)], ["Stored", f.at.toLocaleString("en-GB")], ["ETag", `<code>${esc(f.etag)}</code>`], f.headers.length && ["Headers", pairs(f.headers)], f.meta.length && ["Said by the sender", pairs(f.meta)]])}
-${ME.s3Port ? "" : '<p class="help">Links for others need the option --s3. The tab "Use from programs" says how.</p>'}`, tr);
-  },
-  delfile: key => ask("Delete this file?", `<pre>${esc(plain(key))}</pre><p>This can't be undone.</p>`, "Delete file", async () => { const r = await askFiles("remove", { bucket: F.bucket, keys: [key] }); F.picked.delete(key); await newFolder(); say(r.n ? "File deleted." : "It had been deleted already.") }, "danger"),
-  delfiles: () => {
-    const all = [...F.picked], folders = all.filter(k => F.list.folders.includes(k)), keys = all.filter(k => !folders.includes(k)), bucket = F.bucket;
-    const text = `<pre>${esc(all.slice(0, 10).map(plain).join("\n"))}${all.length > 10 ? `\nand ${num(all.length - 10)} more` : ""}</pre>`, go = async () => {
-      let n = 0;
-      if (keys.length) n = (await askFiles("remove", { bucket, keys })).n;
-      for (const prefix of folders) for (let l; (l = await askFiles("list", { bucket, prefix, flat: true })).files.length;) n += (await askFiles("remove", { bucket, keys: l.files.map(f => f.key) })).n;
-      F.picked.clear(); await newFolder(); say(`${many(n, "file")} deleted.`);
-    };
-    if (folders.length) sure("Delete these?", `Everything in ${folders.length === 1 ? "this folder" : "these folders"} is deleted too. This can't be undone.</p>${text}<p>`, bucket, "Delete", go);
-    else ask(`Delete ${many(keys.length, "file")}?`, `${text}<p>This can't be undone.</p>`, "Delete", go, "danger");
-  },
-  filelink: async key => {
-    const bucket = F.bucket, keys = (await askS3Keys("list")).keys.filter(k => s3KeyOpen(k) && k.access.some(a => a.bucket == null || a.bucket === bucket));
-    if (!keys.length) return ask("A link needs a key", `<p>A link is signed with a key that may read ${esc(bucket)}, and there is none. Make one in the tab Keys.</p>`, "Go to Keys", () => { FILE_ACTS.ftab("keys") });
-    ask("Link to this file", `<p>Whoever has the link can get the file, without a sign-in, until it ends.</p><label>Holds for<select name="seconds">${LINK_TIMES.map(([s, t]) => `<option value="${s}" ${s === 3600 ? "selected" : ""}>${t}</option>`).join("")}</select></label><label>Signed with key<select name="id">${keys.map(k => `<option value="${esc(k.id)}">${esc(plain(k.label || k.id))}${k.from?.length ? " (only from some addresses)" : ""}</option>`).join("")}</select><span class="help">The link ends at once if this key is stopped, renewed or deleted.</span></label>`, "Make link", async f => {
-      const url = s3Url(), r = await askFiles("link", { bucket, key, id: f.get("id"), seconds: +f.get("seconds"), host: url.replace(/^https?:\/\//, "") });
-      ask("The link", `<p>It holds for ${LINK_TIMES.find(t => t[0] === +f.get("seconds"))[1]}.</p>${copy(url + r.link)}`, "Close", () => {});
-      $(".end [data-act=cancel]", dlg).remove();
-    });
-  },
   news3key: () => ask("New key", s3Form({}), "Create key", async f => { const r = await askS3Keys("create", s3From(f)); await again(); showS3Key("The new key", r.id, r.secret) }),
   adds3place: (_, b) => b.parentNode.insertAdjacentHTML("beforebegin", s3Row()),
   s3key: (i, tr) => {
@@ -245,4 +168,11 @@ ${ME.s3Port ? "" : '<p class="help">Links for others need the option --s3. The t
   renews3key: i => { const k = F.keys[i]; ask("Make a new secret?", `<p>The secret that ${esc(plain(k.label || k.id))} has now stops working at once, and so do links signed with it. The id and what it may do stay as they are.</p>`, "Make a new secret", async () => { const r = await askS3Keys("renew", { id: k.id }); await again(); showS3Key("The new secret", r.id || k.id, r.secret) }) },
   dels3key: i => { const k = F.keys[i], name = k.label || k.id; sure(`Delete key ${esc(plain(name))}?`, "Programs that use it are refused at once, and links signed with it end.", name, "Delete key", async () => { await askS3Keys("delete", { id: k.id }); await again(); say("Key deleted.") }) },
 };
-const FILE_FORMS = { filefind: f => { openFolder(F.folder); F.find = f.get("find"); return newFolder().then(() => $("[name=find]")?.focus({ preventScroll: true })) } };
+const FILE_FORMS = {
+  filefind: async f => {
+    const w = Object.fromEntries(["text", "kind", "least", "most", "since", "until", "here"].map(k => [k, (f.get(k) || "").trim()]));
+    for (const k of ["least", "most"]) if (w[k] && !/^\d{1,9}([.,]\d{1,6})?$/.test(w[k])) throw Error("A size is a number of megabytes, such as 2.5.");
+    Object.assign(F, { find: Object.values(w).some(Boolean) ? w : null, from: [] }); F.picked.clear();
+    await newFolder(); $("[name=text]")?.focus({ preventScroll: true });
+  },
+};
