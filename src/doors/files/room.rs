@@ -140,6 +140,10 @@ impl Files {
     /// The same, and takes the room until the answer is dropped. `card`: the one that will be written, if it is a file whose content is
     /// here. None: the bucket has no limit.
     pub(super) fn take_room(&mut self, bucket: &str, what: What, size: u64, card: Option<&Card>) -> Res<Option<Held>> {
+        // (one more read for each file would be felt. A limit that was set since this request began holds from the next one on)
+        if self.free.as_deref() == Some(bucket) {
+            return Ok(None);
+        }
         let Some(d) = self.bucket(bucket)? else { return Ok(None) };
         let Some(most) = Most::of(&d) else { return Ok(None) };
         let room = lock(&ROOMS).get_or_insert_default().entry(key(&self.srv, bucket)).or_default().clone();

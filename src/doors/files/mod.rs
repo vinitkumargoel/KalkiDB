@@ -29,6 +29,7 @@ use crate::replication::files as others;
 use crate::storage::blobs::{Blobs, Id};
 use crate::types::bson::*;
 use std::io::{self, Read};
+use room::Most;
 use std::sync::Arc;
 
 /// The database that the cards are in. Everyone with the right may read it, but only the server writes to it.
@@ -56,10 +57,12 @@ pub struct Files {
     unclear: bool,
     /// The room that the file which is being written takes in a bucket with a limit.
     room: Option<room::Held>,
+    /// The bucket whose document was read last, if it has no limit.
+    free: Option<String>,
 }
 impl Files {
     pub fn new(srv: &Arc<Server>) -> Files {
-        Files { srv: srv.clone(), sess: own(srv), unclear: false, room: None }
+        Files { srv: srv.clone(), sess: own(srv), unclear: false, room: None, free: None }
     }
     pub fn blobs(&self) -> &Arc<Blobs> {
         &self.srv.db.blobs
@@ -119,7 +122,9 @@ impl Files {
     }
     /// The document of a bucket, if there is one of this name.
     pub fn bucket(&mut self, name: &str) -> Res<Option<Vec<u8>>> {
-        self.find_one(BUCKETS, &doc(|o| o.str("_id", name)))
+        let d = self.find_one(BUCKETS, &doc(|o| o.str("_id", name)))?;
+        self.free = d.as_ref().filter(|d| Most::of(d).is_none()).map(|_| name.into());
+        Ok(d)
     }
     /// Makes a bucket. False: it was there already.
     pub fn make_bucket(&mut self, name: &str) -> Res<bool> {

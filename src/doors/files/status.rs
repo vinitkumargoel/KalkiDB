@@ -55,10 +55,20 @@ fn show(srv: &Server, sess: &mut Session, o: &mut Vec<u8>) -> Res<()> {
             o.i64("bytes", bytes as i64);
         }),
     );
-    o.raw(ARRAY, b"hurt", &V::array(hurt(srv, sess)?.iter().map(|(b, k)| V::own(DOC, doc(|o| {
-        o.str("bucket", b);
-        o.str("key", k);
-    })))).b);
+    o.raw(
+        ARRAY,
+        b"hurt",
+        &V::array(hurt(srv, sess)?.iter().map(|(b, k)| {
+            V::own(
+                DOC,
+                doc(|o| {
+                    o.str("bucket", b);
+                    o.str("key", k);
+                }),
+            )
+        }))
+        .b,
+    );
     if let Some(n) = others::missing(srv) {
         o.i64("missing", n as i64);
     }

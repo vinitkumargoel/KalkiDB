@@ -174,18 +174,33 @@ fn what(m: Method, q: &Query, bucket: &str, file: &str, about: &'static str, cop
         _ if !about.is_empty() => (about, None),
         Get if bucket.is_empty() => ("list buckets", lists),
         Get if file.is_empty() => (if q.has("uploads") { "list uploads" } else { "list" }, lists),
-        Get => if part { ("list parts", lists) } else { ("get", reads) },
+        Get => {
+            if part {
+                ("list parts", lists)
+            } else {
+                ("get", reads)
+            }
+        }
         Head if file.is_empty() => ("look for bucket", None),
         Head => ("head", reads),
         Put if file.is_empty() => ("make bucket", None),
-        Put => (match (part, copies) {
-            (false, false) => "put",
-            (true, false) => "put part",
-            (false, true) => "copy",
-            (true, true) => "copy part",
-        }, writes),
+        Put => (
+            match (part, copies) {
+                (false, false) => "put",
+                (true, false) => "put part",
+                (false, true) => "copy",
+                (true, true) => "copy part",
+            },
+            writes,
+        ),
         Delete if file.is_empty() => ("delete bucket", None),
-        Delete => if part { ("give up upload", None) } else { ("delete", deletes) },
+        Delete => {
+            if part {
+                ("give up upload", None)
+            } else {
+                ("delete", deletes)
+            }
+        }
         Post if q.has("delete") => ("delete many", deletes),
         Post if q.has("uploads") => ("begin upload", writes),
         Post if part => ("end upload", writes),
