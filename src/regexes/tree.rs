@@ -11,6 +11,8 @@ pub(super) enum Node {
     Cluster,
     Group(Box<Node>, Option<usize>),
     Atomic(Box<Node>),
+    /// What it takes has to be a run of one script.
+    Script(Box<Node>),
     Back(Ref, bool),
     Look(Look, Box<Node>),
     If(If, Box<Node>, Box<Node>),
@@ -29,7 +31,7 @@ impl Node {
         match self {
             Node::Char(c, _) => 1 + c.len_utf8() as u64,
             Node::Group(n, i) => n.compiled().saturating_add(2 * LINK + 2 * i.is_some() as u64),
-            Node::Atomic(n) => n.compiled().saturating_add(2 * LINK),
+            Node::Atomic(n) | Node::Script(n) => n.compiled().saturating_add(2 * LINK),
             Node::Look(_, n) => n.compiled().saturating_add(2 * LINK),
             Node::If(_, a, b) => a.compiled().saturating_add(b.compiled()).saturating_add(3 * LINK),
             Node::Back(..) | Node::Call(_) => LINK,
@@ -37,7 +39,7 @@ impl Node {
             Node::Alt(v) => sum(v).saturating_add(LINK * (v.len() as u64 - 1)),
             Node::Rep { n, min, max, .. } => {
                 let (one, min) = (n.compiled(), *min as u64);
-                if !matches!(**n, Node::Group(..) | Node::Atomic(_) | Node::Look(..) | Node::If(..)) {
+                if !matches!(**n, Node::Group(..) | Node::Atomic(_) | Node::Script(_) | Node::Look(..) | Node::If(..)) {
                     return one.saturating_add(8);
                 }
                 let more = if *max == u32::MAX { 0 } else { (*max as u64).saturating_sub(min.max(1)) };

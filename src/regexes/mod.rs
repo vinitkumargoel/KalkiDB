@@ -17,6 +17,7 @@ mod parse;
 mod program;
 mod refs;
 mod run;
+mod scripts;
 mod tree;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -34,6 +35,7 @@ pub struct Regex {
     nl: Nl,
     ucp: bool,
     not_empty: bool,
+    names_newline: bool,
     tries: Tries,
     /// Characters a match has at least.
     least: usize,
@@ -83,6 +85,7 @@ impl Regex {
             nl: p.nl,
             ucp: p.ucp,
             not_empty,
+            names_newline: p.names_newline,
             prefix,
             literal,
             only_prefix,
