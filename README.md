@@ -161,7 +161,7 @@ A single server passes all our tests that kill it, cut its power, fill its disk 
 
 - **Sharding is the newest part.** Its known faults are fixed and it passes our tests, but use a single server or a replica set where you can.
 - **Indexes must fit in memory.** After a crash, a start also reads and checks all data, so big collections then start more slowly. After a normal stop it takes milliseconds.
-- **Some big queries must fit in memory too.** Big sorts and `$group` stages go to disk. Every other stage may use 512 MB; past that the query fails, even with `allowDiskUse`.
+- **Some big queries must fit in memory too.** Big sorts, `$group`, `$setWindowFields`, `$fill`, `$bucketAuto` and `$sample` go to disk. Every other stage may use 512 MB; past that the query fails, even with `allowDiskUse`.
 - **A power cut can lose the last 100 ms of writes**, as with MongoDB's defaults. Write with `j: true` for what must not be lost.
 
 If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md).

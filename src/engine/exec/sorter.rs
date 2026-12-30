@@ -93,8 +93,8 @@ impl Sorter<'_> {
         // the list takes far less than the indexes do, so it must not fail either
         self.held = Mem::default();
         self.held.share();
-        runs.merge(&mut |rid, _| {
-            list.push(((rid >> 32) as u32, rid as u32));
+        runs.merge(&mut |_, n, _| {
+            list.push(((n >> 32) as u32, n as u32));
             if list.len() % 65536 == 0 {
                 self.held.set(list.len() * size_of::<Found>())?;
             }

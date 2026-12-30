@@ -81,7 +81,7 @@ impl<'a> Target<'a> {
         if told {
             self.open()?;
             self.d.claimed(rid, 0)?;
-            if edits.is_empty() || !crate::storage::oplog::describe_few(self.c, old, u) {
+            if edits.is_empty() || !crate::storage::oplog::describe_few(self.c, old, u, &paths) {
                 return Ok(None);
             }
         }
