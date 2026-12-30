@@ -1,5 +1,5 @@
 //! What a start and the checks make of volumes that are whole, cut short or damaged.
-use super::super::volume::{HEAD, HEADER, Head};
+use super::super::volume::{HEAD, HEADER, Head, PIECE};
 use super::super::walk::Found;
 use super::*;
 use crate::base::sys::FileExt;

@@ -1,4 +1,4 @@
-use super::super::volume::HEADER;
+use super::super::volume::{HEADER, PIECE, SIZE};
 use super::*;
 use crate::base::chance::random_u64;
 use crate::base::sys::FileExt;
