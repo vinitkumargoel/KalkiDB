@@ -37,6 +37,8 @@ pub(super) struct Needs {
     /// Blobs whose id doesn't tell when they were done: an upload that took long, or a blob that another member began. In the order in
     /// which they were done.
     late: VecDeque<(Instant, Id)>,
+    /// A backup is on its way: so many bytes of each volume are in it (`hold`).
+    saved: Option<HashMap<u64, u64>>,
     /// Volumes with living pieces that can't be read. They stay, for whoever can still get something out of them.
     stuck: HashSet<u64>,
 }
@@ -64,8 +66,7 @@ struct Move {
 impl Use {
     /// Bytes that go when this volume is written anew. Not the list at its end: its records need one there too.
     fn dead(&self, v: &Volume) -> u64 {
-        let end = if v.full() { v.records_end() } else { v.end() };
-        (end - HEADER).saturating_sub(self.live)
+        (end_of(v) - HEADER).saturating_sub(self.live)
     }
 }
 impl Known {
@@ -125,9 +126,18 @@ impl Known {
     }
     /// Takes out those of these volumes that nobody needs. Their files are to be deleted.
     pub(super) fn take_dead(&mut self, vols: impl IntoIterator<Item = u64>) -> Vec<Arc<Volume>> {
+        self.take_all_dead(vols, false)
+    }
+    /// The same. `now`: also those that a backup has still to fetch.
+    fn take_all_dead(&mut self, vols: impl IntoIterator<Item = u64>, now: bool) -> Vec<Arc<Volume>> {
         let tail = self.tail();
-        let dead: Vec<u64> = vols.into_iter().filter(|v| Some(*v) != tail && self.volumes.contains_key(v) && self.dead(*v)).collect();
+        let dead: Vec<u64> = vols.into_iter().filter(|v| Some(*v) != tail && (now || self.is_saved(*v)) && self.volumes.contains_key(v) && self.dead(*v)).collect();
         dead.iter().filter_map(|v| self.take_out(*v)).collect()
+    }
+    /// Does no backup wait for this volume?
+    fn is_saved(&self, vol: u64) -> bool {
+        let Some(saved) = &self.needs.saved else { return true };
+        self.volumes.get(&vol).is_none_or(|v| saved.get(&vol).is_some_and(|n| *n >= end_of(v)))
     }
     fn take_out(&mut self, vol: u64) -> Option<Arc<Volume>> {
         self.uses().remove(&vol);
@@ -145,6 +155,10 @@ impl Spot {
     fn size(&self) -> u64 {
         record_size(self.len as usize)
     }
+}
+/// Where the last record of a volume ends.
+fn end_of(v: &Volume) -> u64 {
+    if v.full() { v.records_end() } else { v.end() }
 }
 fn second_of(id: &Id) -> u32 {
     u32::from_be_bytes(id[..4].try_into().unwrap())
@@ -184,7 +198,7 @@ impl Blobs {
             });
             _ = self.delete(dead); // tidy() tries again, and tells
             if tail {
-                _ = self.delete_tail(PIECE as u64);
+                _ = self.delete_tail(PIECE as u64, false);
             }
         }
         n
@@ -217,13 +231,13 @@ impl Blobs {
         r
     }
     /// Deletes the volume at the end too, if nothing in it is needed and it has so many bytes. The next upload begins a new one. Whoever
-    /// writes to it at this moment keeps it.
-    fn delete_tail(&self, least: u64) -> io::Result<()> {
+    /// writes to it at this moment keeps it. `now`: also if a backup has still to fetch it.
+    fn delete_tail(&self, least: u64, now: bool) -> io::Result<()> {
         let Ok(mut t) = self.tail.try_lock() else { return Ok(()) };
         self.look(&mut t)?;
         let Some(v) = t.vol.clone().filter(|v| v.end() >= HEADER + least) else { return Ok(()) };
         let dead = self.known(|k| {
-            let v = if k.dead(v.id) { k.take_out(v.id) } else { None };
+            let v = if (now || k.is_saved(v.id)) && k.dead(v.id) { k.take_out(v.id) } else { None };
             if v.is_some() {
                 k.needs.tail = Some(None);
             }
@@ -235,6 +249,12 @@ impl Blobs {
         drop(t);
         self.delete(dead.into_iter().collect())
     }
+    /// For a backup of all changes, which comes some time behind them: `saved` says how many bytes of each volume it has. From here on, a
+    /// volume that is not in it whole stays, also when nothing in it lives any more. Else a moment could not be restored at which one of
+    /// its files was still there. On a full disk it goes all the same: uploads are worth more then. None: nobody waits.
+    pub fn hold(&self, saved: Option<HashMap<u64, u64>>) {
+        self.known(|k| k.needs.saved = saved);
+    }
     /// Is there so little room that uploads are refused, or will be soon?
     fn tight(&self) -> bool {
         sys::disk(self.dir.parent().unwrap()).is_some_and(|(all, _, free)| free < spare(all) + SIZE)
@@ -242,9 +262,9 @@ impl Blobs {
     /// Wins space back, if there is enough to win: from one volume at the most. True: another call may find more. Called now and then
     /// from a thread of its own, by one at a time.
     pub fn tidy(&self) -> io::Result<bool> {
-        self.delete(self.known(|k| k.take_dead(k.volumes.keys().copied().collect::<Vec<_>>())))?;
-        self.delete_tail(1)?;
         let tight = self.tight();
+        self.delete(self.known(|k| k.take_all_dead(k.volumes.keys().copied().collect::<Vec<_>>(), tight)))?;
+        self.delete_tail(1, tight)?;
         if tight {
             self.end_tail()?;
         }
@@ -254,7 +274,7 @@ impl Blobs {
             let tail = k.tail();
             let all: Vec<_> = k.volumes.values().filter(|v| Some(v.id) != tail && !k.needs.stuck.contains(&v.id)).cloned().collect();
             // (on a full disk even a little is worth the work)
-            let worth = |v: &Volume, u: Use| u.open == 0 && u.live <= room && u.dead(v) > if tight { u.live / 8 } else { u.live };
+            let worth = |v: &Volume, u: Use| u.open == 0 && u.live > 0 && u.live <= room && u.dead(v) > if tight { u.live / 8 } else { u.live };
             all.into_iter().map(|v| (k.uses().get(&v.id).copied().unwrap_or_default(), v)).filter(|(u, v)| worth(v, *u)).min_by_key(|(u, _)| u.live)
         });
         let Some((_, v)) = easiest else { return Ok(false) };
@@ -298,7 +318,7 @@ impl Blobs {
     /// Copies the next living pieces from `off` on. False: there are no more. (What can't be read stays where it is, and keeps its volume.)
     fn copy_some(&self, v: &Arc<Volume>, off: &mut u64, moved: &mut Vec<Move>) -> io::Result<bool> {
         let (mut found, mut bytes) = (vec![], 0);
-        let end = if v.full() { v.records_end() } else { v.end() };
+        let end = end_of(v);
         *off = v.walk(*off, end, false, &mut |f| {
             if let Found::Good(at, h) = f {
                 let from = Spot { vol: v.id, off: at as u32, len: h.len };

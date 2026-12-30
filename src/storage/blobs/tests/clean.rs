@@ -115,6 +115,26 @@ fn a_crash_leaves_one_or_both() {
     stay.iter().for_each(|(id, seed)| assert!(all(&b, id) == content(*seed, PIECE / 2)));
 }
 #[test]
+fn a_backup_gets_what_was_deleted_too() {
+    let d = Dir::new("hold");
+    let b = Blobs::open(&d.0).unwrap();
+    let all_of = fill(&b, 2);
+    b.hold(Some(HashMap::new()));
+    let there = b.volumes().unwrap();
+    b.remove(&all_of.iter().map(|x| x.0).collect::<Vec<_>>());
+    tidy(&b);
+    assert_eq!(files(&b), there.len());
+    // one is saved whole, of the next one a byte is missing, and the backup ends
+    let mut saved: HashMap<u64, u64> = there.iter().map(|v| (v.id, v.bytes)).collect();
+    *saved.get_mut(&there[1].id).unwrap() -= 1;
+    b.hold(Some(saved));
+    tidy(&b);
+    assert!(!there[0].path.exists() && there[1].path.exists() && files(&b) == 1);
+    b.hold(None);
+    tidy(&b);
+    assert_eq!(files(&b), 0);
+}
+#[test]
 fn what_is_damaged_stays() {
     let d = Dir::new("damaged");
     let b = Blobs::open(&d.0).unwrap();
