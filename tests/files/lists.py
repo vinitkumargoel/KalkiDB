@@ -1,5 +1,5 @@
 """Lists of files, buckets with their settings, and CORS. Run: python3 tests/files/lists.py [--many files]"""
-import concurrent.futures as cf, datetime, http.client, random, sys, time, urllib.request
+import concurrent.futures as cf, datetime, http.client, random, sys, threading, time, urllib.request
 import bson, pymongo
 from botocore.exceptions import ClientError
 from server import Server
@@ -122,33 +122,35 @@ def race(s, s3):
     """Deletes a bucket while files are put into it: there is the bucket, or no file."""
     kept = gone = 0
     with cf.ThreadPoolExecutor(8) as pool:
-        for i in range(60):
-            b = f"race-{i}"
+        for i in range(400):
+            b, begin = f"race-{i}", threading.Barrier(7)
             s3.create_bucket(Bucket=b)
 
-            def put(n):
-                time.sleep(random.random() * 0.006)
-                try:
-                    s3.put_object(Bucket=b, Key=str(n), Body=b"x")
-                    return True
-                except ClientError as e:
-                    assert e.response["Error"]["Code"] == "NoSuchBucket", e
+            # (signed before, so that all come at almost the same time)
+            def send(method, key, late):
+                link = s3.generate_presigned_url("put_object" if key else "delete_bucket", Params={"Bucket": b, **({"Key": key} if key else {})})
+                c = http.client.HTTPConnection("127.0.0.1", s.s3_port)
+                c.connect()
+                begin.wait()
+                until = time.perf_counter() + late
+                while time.perf_counter() < until:
+                    pass
+                c.request(method, link.split(str(s.s3_port))[1], b"x" if key else None)
+                r = c.getresponse()
+                body = r.read()
+                c.close()
+                assert r.status in (200, 204) or b"NoSuchBucket" in body or b"BucketNotEmpty" in body, body
+                return r.status < 300
 
-            def delete():
-                time.sleep(random.random() * 0.006)
-                try:
-                    s3.delete_bucket(Bucket=b)
-                    return True
-                except ClientError as e:
-                    assert e.response["Error"]["Code"] == "BucketNotEmpty", e
-
-            puts, end = [pool.submit(put, n) for n in range(3)], pool.submit(delete)
-            stored, deleted = sum(bool(p.result()) for p in puts), end.result()
+            puts = [pool.submit(send, "PUT", str(n), 0) for n in range(6)]
+            deleted = pool.submit(send, "DELETE", "", random.random() * 0.002).result()
+            stored = sum(p.result() for p in puts)
             files = s.db.kalkidb_files.objects.count_documents({"b": b})
-            assert files == (0 if deleted else stored) and (not deleted or stored == 0), (stored, deleted, files)
+            assert files == stored and not (deleted and stored), (i, stored, deleted, files)
             assert s.db.kalkidb_files.buckets.count_documents({"_id": b}) == (0 if deleted else 1)
-            gone, kept = gone + bool(deleted), kept + (not deleted)
+            gone, kept = gone + deleted, kept + (not deleted)
     assert gone and kept, (gone, kept)
+    return gone, kept
 
 
 def settings(s3):
