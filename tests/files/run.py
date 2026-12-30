@@ -66,13 +66,16 @@ def main():
     if not os.access(program, os.X_OK):
         a.error(f"no program at {args.program}")
     try:
-        import boto3, pymongo  # noqa: F401
+        import boto3, pymongo, zstandard  # noqa: F401
     except ImportError:
-        sys.exit("These tests need two packages: pip install boto3 pymongo")
+        sys.exit("These tests need three packages: pip install boto3 pymongo zstandard")
     there = sorted(f[:-3] for f in os.listdir(FOLDER) if f.endswith(".py") and f[:-3] not in HELP)
     names = [n.removesuffix(".py") for n in args.name] or there
     if unknown := [n for n in names if n not in there]:
         a.error(f"no such test: {', '.join(unknown)}. There are {', '.join(there)}")
+    from lab import kit
+    if {"tools", "signatures"} & set(names):
+        kit()   # here, as two at a time would get in each other's way
     env = {**os.environ, "KALKIDB": program, **({"LONG": "1"} if args.long else {})}
     seconds = 7200 if args.long else 600
     results = []

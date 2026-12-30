@@ -5,7 +5,7 @@
     python3 tests/run.py --only bugs,sweep     some of them; --skip leaves some out, --list shows what there is
     python3 tests/run.py --base origin/main    also builds that version, and compares answers and speed with it (Linux on x86-64)
 
-Builds what they need itself. Needs cargo, cc, node and `pip install pymongo boto3`; what this system can't run is skipped and said so.
+Builds what they need itself. Needs cargo, cc, node and `pip install pymongo boto3 zstandard`; what this system can't run is skipped and said so.
 What each check printed is in target/checks/logs. Exits with 0 only if nothing failed."""
 import argparse, concurrent.futures, dataclasses, os, platform, random, re, shutil, signal, socket, subprocess, sys, threading, time
 

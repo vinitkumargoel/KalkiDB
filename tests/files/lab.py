@@ -1,5 +1,5 @@
 """What several tests of files share: requests that a test signs itself, and what the server process takes."""
-import datetime, hashlib, hmac, http.client, os, sys, time, urllib.parse
+import datetime, hashlib, hmac, http.client, os, shutil, subprocess, sys, time, urllib.parse
 from botocore.exceptions import BotoCoreError, ClientError
 from server import EXE  # noqa: F401  (tests start tools beside it)
 
@@ -10,6 +10,17 @@ SKIPPED = 3                           # the exit code of a test that can't run h
 def skip(why):
     print("skipped:", why)
     sys.exit(SKIPPED)
+
+
+def kit():
+    """The folder with Amazon's kit for JavaScript, which npm fetches once. None without npm. run.py calls this before the tests."""
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../target/s3-kit")
+    if not shutil.which("npm"):
+        return None
+    if not os.path.exists(f"{here}/node_modules/@aws-sdk/lib-storage"):
+        os.makedirs(here, exist_ok=True)
+        subprocess.run(["npm", "install", "--prefix", here, "--no-audit", "--no-fund", "@aws-sdk/client-s3", "@aws-sdk/s3-request-presigner", "@aws-sdk/lib-storage"], check=True, stdout=subprocess.DEVNULL)
+    return os.path.realpath(here)
 
 
 def sha(b):

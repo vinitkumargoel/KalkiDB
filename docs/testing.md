@@ -146,7 +146,7 @@ Rights, encryption, damaged messages and floods. More programs, which are also r
 
 ### Files
 
-The door for [S3's protocol](files.md) and the store behind it. `python3 tests/files/run.py <server binary>` runs all of them, several at a time ([more](../tests/files/README.md)). They need `pip install boto3 pymongo`.
+The door for [S3's protocol](files.md) and the store behind it. `python3 tests/files/run.py <server binary>` runs all of them, several at a time ([more](../tests/files/README.md)). They need `pip install boto3 pymongo zstandard`.
 
 | Test | What it does |
 | --- | --- |
@@ -200,7 +200,7 @@ python3 tests/run.py --base origin/main    # also compares answers and speed wit
 | `files` | `tests/files/run.py` |
 | `harness`, `cases`, `speed` | only with `--base`: `tests/harness/run.py`, `tests/answers/run_cases.py` and `tests/harness/speed.py` with release builds of both versions |
 
-It needs cargo, `cc`, node, pymongo and boto3. What each check printed stays in `target/checks/logs`, and the files of one that failed in `target/checks/files`.
+It needs cargo, `cc`, node, pymongo, boto3 and zstandard. What each check printed stays in `target/checks/logs`, and the files of one that failed in `target/checks/files`.
 If you change the Docker image, also build it and test it with `tests/programs/image.py` ([how](docker.md#make-a-new-version)). The other tests need MongoDB, hours, root or a machine of their own, so run those that fit your change.
 
 To run the sweep alone, which takes about five minutes on four cores:

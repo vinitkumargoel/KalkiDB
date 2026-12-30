@@ -161,7 +161,7 @@ def copies(s3):
 
 def after_a_crash(s, s3):
     """A crash after the card was written leaves the documents of the upload: here they are put back."""
-    db = s.db.kalkidb_files
+    db = s.inside.kalkidb_files
     a, b, c = os.urandom(5 * MB), b"second", b"third"
 
     def left(key):
@@ -279,7 +279,7 @@ def killed(s, client):
 
 def many_parts(s, s3):
     """10,000 parts. Only their documents are made here, as sending them all takes long; the first and the last are real."""
-    db, a, z = s.db.kalkidb_files, os.urandom(5 * MB), b"the end"
+    db, a, z = s.inside.kalkidb_files, os.urandom(5 * MB), b"the end"
     u = Upload(s3, "many")
     u.part(1, a)
     u.part(10_000, z)
@@ -299,9 +299,8 @@ def many_parts(s, s3):
     return f"ended in {took:.2f} s, card of {len(bson.encode(card)) >> 10} KB"
 
 
-with Server() as s:
-    # (checksums in trailers have a test of their own)
-    client = lambda: s.client(request_checksum_calculation="when_required", response_checksum_validation="when_required", max_pool_connections=50)
+with Server(inside=True) as s:
+    client = lambda: s.client(max_pool_connections=50)
     s3 = client()
     s3.create_bucket(Bucket=B)
     for name, f in {

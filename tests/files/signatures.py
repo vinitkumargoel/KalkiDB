@@ -1,8 +1,9 @@
 """Signatures and checksums in all the forms in which programs send them, and bodies that are not what they say. Uses the commands aws and
-s3cmd and the kit for JavaScript (@aws-sdk/client-s3, found through NODE_PATH) where they are installed. Run: python3 tests/files/signatures.py"""
+s3cmd and Amazon's kit for JavaScript where they can be had. Run: python3 tests/files/signatures.py"""
 import base64, datetime, hashlib, hmac, os, random, shutil, socket, subprocess, tempfile, time, urllib.error, urllib.request, zlib
 from botocore.exceptions import ClientError
-from server import KEY, SECRET, Server
+from lab import kit
+from server import Server
 
 EMPTY = hashlib.sha256(b"").hexdigest()
 
@@ -18,8 +19,8 @@ def crc32(b):
 class Raw:
     """Requests put together by hand, so that anything about them can be wrong."""
 
-    def __init__(self, port):
-        self.port = port
+    def __init__(self, s):
+        self.port, self.id, self.secret = s.s3_port, s.key, s.secret
 
     def head(self, path, payload, headers, method="PUT"):
         self.time = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -27,11 +28,11 @@ class Raw:
         h = {"host": f"127.0.0.1:{self.port}", "x-amz-date": self.time, "x-amz-content-sha256": payload, **headers}
         names = ";".join(sorted(h))
         text = f"{method}\n{path}\n\n" + "".join(f"{k}:{h[k]}\n" for k in sorted(h)) + f"\n{names}\n{payload}"
-        self.key = f"AWS4{SECRET}".encode()
+        self.key = f"AWS4{self.secret}".encode()
         for part in self.scope.split("/"):
             self.key = mac(self.key, part).digest()
         self.last = mac(self.key, f"AWS4-HMAC-SHA256\n{self.time}\n{self.scope}\n{hashlib.sha256(text.encode()).hexdigest()}").hexdigest()
-        h["authorization"] = f"AWS4-HMAC-SHA256 Credential={KEY}/{self.scope}, SignedHeaders={names}, Signature={self.last}"
+        h["authorization"] = f"AWS4-HMAC-SHA256 Credential={self.id}/{self.scope}, SignedHeaders={names}, Signature={self.last}"
         return h
 
     def sign(self, kind, rest):
@@ -94,7 +95,7 @@ def code(f):
 
 
 def raw(s):
-    r = Raw(s.s3_port)
+    r = Raw(s)
     get = lambda: s.s3.get_object(Bucket="box", Key="raw")
     for signed, trailer in [(False, True), (True, False), (True, True)]:
         for n, size, chunks in [(0, 1, 0), (1, 1, 1), (3000, 7, 0), (200_000, 65536, 0), (200_000, 65536, 10_000), (3_000_000, 1 << 20, 100_000)]:
@@ -134,7 +135,7 @@ def raw(s):
 
 def noise(s, seed=int(os.environ.get("SEED", "1"))):
     """Right requests with some bytes changed, cut or doubled: the server has to answer or hang up, and to live on."""
-    r, rnd = Raw(s.s3_port), random.Random(seed)
+    r, rnd = Raw(s), random.Random(seed)
     for i in range(1500):
         all = []
         r.bytes = lambda b: all.append(b) or (0, "")
@@ -205,7 +206,7 @@ def programs(s, url, more=()):
         name, back = os.path.join(d, "a ü+b"), os.path.join(d, "back")
         with open(name, "wb") as f:
             f.write(os.urandom(5_000_000))
-        env = {**os.environ, "AWS_ACCESS_KEY_ID": KEY, "AWS_SECRET_ACCESS_KEY": SECRET, "AWS_DEFAULT_REGION": "us-east-1", "HOME": d, "PYTHONWARNINGS": "ignore", "no_proxy": "127.0.0.1,localhost", "S3_URL": url, **dict(more)}
+        env = {**os.environ, "AWS_ACCESS_KEY_ID": s.key, "AWS_SECRET_ACCESS_KEY": s.secret, "AWS_DEFAULT_REGION": "us-east-1", "HOME": d, "PYTHONWARNINGS": "ignore", "no_proxy": "127.0.0.1,localhost", "S3_URL": url, **dict(more)}
 
         def run(*a):
             subprocess.run(a, env=env, check=True, stdout=subprocess.DEVNULL, timeout=60)
@@ -223,11 +224,12 @@ def programs(s, url, more=()):
         if shutil.which("s3cmd"):
             host = url.split("//")[1]
             tls = [f"--ca-certs={env['AWS_CA_BUNDLE']}", "--ssl"] if url.startswith("https") else ["--no-ssl"]
-            s3cmd = ["s3cmd", "-q", *tls, f"--host={host}", f"--host-bucket={host}", f"--access_key={KEY}", f"--secret_key={SECRET}"]
+            s3cmd = ["s3cmd", "-q", *tls, f"--host={host}", f"--host-bucket={host}", f"--access_key={s.key}", f"--secret_key={s.secret}"]
             run(*s3cmd, "put", name, "s3://box/s3cmd/a ü+b")
             run(*s3cmd, "get", "s3://box/s3cmd/a ü+b", back)
             same("s3cmd")
-        if shutil.which("node") and os.environ.get("NODE_PATH"):
+        if here := kit():
+            env["NODE_PATH"] = f"{here}/node_modules"
             script = """const {S3Client, PutObjectCommand, GetObjectCommand} = require("@aws-sdk/client-s3"), fs = require("fs");
                 const c = new S3Client({endpoint: process.env.S3_URL, region: "us-east-1", forcePathStyle: true}), to = {Bucket: "box", Key: "js/a ü+b"}, [from, back] = process.argv.slice(1);
                 (async () => {
@@ -252,7 +254,7 @@ def encrypted():
             import boto3
 
             url = f"https://127.0.0.1:{s.s3_port}"
-            s3 = boto3.client("s3", endpoint_url=url, aws_access_key_id=KEY, aws_secret_access_key=SECRET, region_name="us-east-1", verify=crt)
+            s3 = boto3.client("s3", endpoint_url=url, aws_access_key_id=s.key, aws_secret_access_key=s.secret, region_name="us-east-1", verify=crt)
             s3.create_bucket(Bucket="box")
             for n in [0, 1, 3_000_000]:
                 content = os.urandom(n)

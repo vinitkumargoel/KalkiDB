@@ -12,6 +12,8 @@ KEY = f"{HOME}/key"
 
 
 class Member(Server):
+    shared = None
+
     def __init__(self, at):
         self.host = None
         super().__init__("--replSet", "rs0", "--keyFile", KEY, "--backupTo", at, "--backupEvery", "1", dir=tempfile.mkdtemp(dir=HOME))
@@ -23,7 +25,14 @@ class Member(Server):
             pass
         self.host = f"127.0.0.1:{self.port}"
         self.db = pymongo.MongoClient(self.host, username="root", password="root", directConnection=True, serverSelectionTimeoutMS=2000, socketTimeoutMS=20000)
-        self.s3 = self.client()
+        self.own = None
+
+    @property
+    def key(self):
+        """All members have the same keys, made on the primary."""
+        Member.shared = Member.shared or primary().new_key()
+        self.made = Member.shared
+        return self.made[0]
 
     def tells(self, f):
         try:
