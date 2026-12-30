@@ -7,6 +7,8 @@ smaller this way: [see below](#pictures).
 kalkidb --dbpath /srv/kalkidb/data --compress
 ```
 
+**[Time series](#time-series) are compressed without the option**, unless you start with `--no-compress`.
+
 ## How much it saves
 
 The size of all data files in MB, without indexes and MongoDB's journal, after the server had nothing to do for a while. Measured on 29 December 2026 with MongoDB 9.0.9:
@@ -34,6 +36,16 @@ has written anything for 10 seconds it ends early, if it holds 4 MB or more, and
 - **Older versions can't open files that this one has compressed**, not even those that knew an earlier form of `--compress`. They say so and change nothing. To go back to one, save the data with `mongodump` and restore it there.
 - `db.serverStatus().kalkidb` tells how large the compressed files were before (`bytesBeforeCompression`) and are now (`bytesCompressed`), and how many were compressed since the start (`segmentsCompressed`).
 - On btrfs, files that an older version had the file system compress are compressed again in the new way.
+
+## Time series
+
+Readings of sensors differ little from each other, so they shrink most, and MongoDB always compresses them. So on Linux the server does it too, without being asked: it compresses every full data file of which more than half
+belongs to time series, in the way that is described above. In a test with 2 million readings each took 9 bytes instead of 109, and the queries took as long as before. MongoDB needs 2 to 3 bytes, as it stores up to 1,000 readings together as one document.
+
+- Files with mostly other documents stay as they are. Time series that share their files with many others may thus stay as they are too: `--compress` takes all files.
+- Time series that an older version has written are compressed after the first start.
+- **Older versions, and KalkiDB on macOS and Windows, can't open the files then.** Start with `--no-compress` if you may want to go back, from the first start on: it leaves compressed what is compressed already.
+- The [library](embedded.md) doesn't compress them, but reads what the server has compressed.
 
 ## What it costs
 

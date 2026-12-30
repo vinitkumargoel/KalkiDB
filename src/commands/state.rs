@@ -5,7 +5,7 @@ use crate::base::clock::now_ms;
 use crate::base::lock::Mutex;
 use crate::types::bson::*;
 use crate::commands::cmd::Cx;
-use crate::commands::table::{AtRouter, Command, Need, OnSecondary, row, RAW, WRITES};
+use crate::commands::table::{AtRouter, Command, Need, OnSecondary, row, BUCKETS, RAW, WRITES};
 use crate::base::err::*;
 use crate::engine::exec;
 use crate::base::own::Part;
@@ -34,7 +34,7 @@ use parameters::{CLUSTER_TABLE, cluster_value, get_parameter, put_parameter, set
 use settings::{Settings, of_a_set, put_settings, remove_settings, set_settings};
 
 pub const COMMANDS: &[Command] = &[
-    row("planCacheClear", clear_plans, Need::Ns("planCacheWrite")).options(&["query", "sort", "projection", "collation"]).with(RAW).secondary(OnSecondary::IfAsked).usage(8),
+    row("planCacheClear", clear_plans, Need::Ns("planCacheWrite")).options(&["query", "sort", "projection", "collation"]).with(RAW | BUCKETS).secondary(OnSecondary::IfAsked).usage(8),
     row("planCacheSetFilter", set_filter, Need::Ns("planCacheIndexFilter")).secondary(OnSecondary::IfAsked),
     row("planCacheListFilters", list_filters, Need::Ns("planCacheIndexFilter")).secondary(OnSecondary::IfAsked).router(AtRouter::AsksShards),
     row("planCacheClearFilters", clear_filters, Need::Ns("planCacheIndexFilter")).secondary(OnSecondary::IfAsked),

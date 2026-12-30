@@ -12,7 +12,7 @@ use crate::language::sort_key;
 use crate::language::{expr, meta};
 use crate::language::project::{Proj, USE};
 use crate::language::query::{self, M};
-use crate::pipeline::{agg::Agg, stage::Stage};
+use crate::pipeline::{agg::Agg, buckets::Buckets, stage::Stage};
 use crate::sharding::shard;
 use crate::types::show;
 use crate::types::bson::*;
@@ -139,13 +139,17 @@ pub(super) fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     collate("find", b, coll.as_deref())?;
     let oplog = ns == "local.oplog.rs" && srv.db.log.replicated();
     let series = coll.as_ref().is_some_and(|c| c.series);
-    if series {
+    if series && !cx.raw() {
         query::unordered(cx.filter(get(b, b"filter").filter(|f| !f.is_nullish()))?)?;
     }
     if series || coll.as_ref().is_some_and(|c| c.is_view()) || oplog || coll.is_none() && users::system(cx, cx.arg.as_str().unwrap())?.is_some() {
         only_simple(b, oplog)?;
     }
     if !series && (coll.as_ref().is_some_and(|c| c.is_view()) || oplog || coll.is_none() && users::system(cx, cx.arg.as_str().unwrap())?.is_some()) {
+        return find_in_view(cx, o);
+    }
+    if series && cx.raw() {
+        only_simple(b, false)?;
         return find_in_view(cx, o);
     }
     if let Some(id) = plain_id(b).filter(|_| !opt_doc(b, "projection").windows(5).any(|w| w == b"$meta")).filter(|_| cx.run.view.is_none() && !shard::narrowed() && !coll.as_ref().is_some_and(|c| c.series)) {
@@ -264,11 +268,14 @@ fn can_follow(q: &Query, single: bool) -> Res<()> {
     }
     Ok(())
 }
-/// Gives f the documents of a view that match, until it says stop.
-pub(super) fn through(cx: &mut Cx, m: M, f: &mut dyn FnMut(&[u8]) -> Res<bool>) -> Res<()> {
+/// Gives f the documents of a view, or the buckets of a time series, that match, until it says stop.
+pub(super) fn through(cx: &mut Cx, c: &Arc<Coll>, m: M, f: &mut dyn FnMut(&[u8]) -> Res<bool>) -> Res<()> {
     cx.run.heavy()?;
     let mut env = cx.srv.env(&mut cx.run, cx.db);
-    let mut a = Agg::open(&mut env, cx.arg.as_str(), vec![Stage::Match(m)], hint(cx.body)?, &mut |_, _| Ok(vec![]))?;
+    let mut a = match Buckets::of(env.db, c, shard::narrow(M::True), env.run)? {
+        Some(b) => Agg::follow(Box::new(b), vec![Stage::Match(m)])?,
+        None => Agg::open(&mut env, cx.arg.as_str(), vec![Stage::Match(m)], hint(cx.body)?, &mut |_, _| Ok(vec![]))?,
+    };
     while let Some(d) = a.next(&mut env, 100)? {
         if !f(d)? {
             break;
@@ -297,9 +304,9 @@ pub(super) fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let q = Query { filter, skip: opt_int(cx.body, "skip", 0), limit: opt_int(cx.body, "limit", 0).abs(), hint: hint(cx.body)?, ..Default::default() };
     fits(&q.filter, coll.as_deref(), &ns, false)?;
     let n = match coll {
-        Some(c) if c.is_view() => {
+        Some(c) if c.is_view() || c.series && cx.raw() => {
             let (mut n, most) = (-q.skip, if q.limit > 0 { q.limit } else { i64::MAX });
-            through(cx, q.filter, &mut |_| {
+            through(cx, &c, q.filter, &mut |_| {
                 n += 1;
                 Ok(n < most)
             })?;
@@ -355,9 +362,9 @@ pub(super) fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         });
         fits()
     };
-    let (view, series) = coll.as_ref().map_or((false, false), |c| (c.is_view(), c.series));
-    if view {
-        through(cx, q.filter, &mut |d| take(&El { t: DOC, key: b"", v: d }, &path.segs))?;
+    let (view, series) = coll.as_ref().map_or((false, false), |c| (c.is_view() || c.series && cx.raw(), c.series));
+    if let Some(c) = coll.as_ref().filter(|_| view) {
+        through(cx, c, q.filter, &mut |d| take(&El { t: DOC, key: b"", v: d }, &path.segs))?;
     } else if let Some(c) = coll {
         let mut cu = Cursor::open(&cx.srv.db, c.clone(), q, &mut cx.run)?;
         match crate::engine::distinct::leap(&c, &cu.plan, &cu.q.filter, key, &mut cx.run)? {
@@ -384,7 +391,7 @@ pub(super) fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if let Some(v) = cx.run.view.as_ref().filter(|v| v.told) {
         o.raw(TS, b"atClusterTime", &v.snap.ts.to_le_bytes());
     }
-    if view || series {
+    if (view || series) && !cx.raw() {
         o.i32("ok", 1);
         cx.reply.ok = true;
     }

@@ -1,5 +1,5 @@
 //! $out: puts the documents into a new collection, which then takes the place of the one named.
-use crate::storage::{admit::{fit, ready}, index::Def, oplog, options::{Options, Series}, store::{Coll, Db, TEMP, internal_db, valid_db}};
+use crate::storage::{admit::{How, fit, ready}, index::Def, oplog, options::{Options, Series}, store::{Coll, Db, TEMP, internal_db, valid_db}};
 use crate::pipeline::{docs::{docs, fits}, elsewhere, env::Env, parse::{At, named}, stage::{Need, Sink, Step}};
 use crate::types::bson::*;
 use crate::base::{err::*, own::own, work::{self, Mem}};
@@ -160,9 +160,9 @@ impl Out {
         let Some(t) = &self.temp else { return Ok(()) };
         {
             let mut d = t.c.change()?;
-            let mut buf = vec![];
+            let (how, mut buf) = (How { any_id: t.c.series, ..How::USUAL }, vec![]);
             for doc in docs(&self.waiting) {
-                let doc = ready(doc, true, &mut buf)?;
+                let doc = ready(doc, how, &mut buf)?;
                 d.insert(&t.db.log, &t.c, &fit(&t.c, doc, None, env.run.writes.unchecked)?)?;
             }
         }
