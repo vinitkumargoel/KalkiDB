@@ -2,9 +2,10 @@
 use crate::types::bson::*;
 use crate::language::query::Path;
 use std::sync::atomic::AtomicU64;
-use super::{FEW, MOST, ROOM, WORD};
+use super::{FEW, MOST, ROOM, WORD, ZONE};
 use super::dict::{ABSENT, Dict, FIRST, ODD};
-use super::num::{Num, OTHER, PLAIN};
+use super::memory::seconds;
+use super::num::{EMPTY_F, EMPTY_I, Num, OTHER, PLAIN};
 
 /// What a document has at a path.
 pub(super) enum Got<'a> {
@@ -44,8 +45,11 @@ pub(super) enum Body {
     Hash(Vec<u32>),
 }
 pub(super) struct Column {
+    /// For a field of the items of a list: the list's path, a zero byte and the path in an item. `segs` is only the latter.
     pub(super) path: Path,
     pub(super) rows: usize,
+    /// How many places it has values for: a row each, or for a list an item each.
+    pub(super) slots: usize,
     /// Has it ever had all rows? Then queries use it, and it is not one in the making.
     pub(super) made: bool,
     /// The thread that makes columns is at it, or will be. Queries do without meanwhile.
@@ -59,6 +63,17 @@ pub(super) struct Column {
     pub(super) used: AtomicU64,
 }
 impl Column {
+    pub(super) fn new(p: &str) -> Column {
+        let path = match p.split_once('\0') {
+            Some((_, of)) => Path { s: p.into(), segs: Path::new(of).segs },
+            None => Path::new(p),
+        };
+        Column { path, rows: 0, slots: 0, made: false, wished: false, body: Body::Dict(Dict::new()), odd: 0, got: None, used: AtomicU64::new(seconds()) }
+    }
+    /// The list whose items it is about.
+    pub(super) fn list(&self) -> Option<&str> {
+        self.path.s.split_once('\0').map(|p| p.0)
+    }
     /// Has places for `n` rows. When it has to grow, then for all `all` at once: for a moment both the old and the new list are there.
     pub(super) fn room(&mut self, n: usize, all: usize) {
         fn grow<T: Clone>(v: &mut Vec<T>, n: usize, all: usize, none: T) {
@@ -102,11 +117,11 @@ impl Column {
     }
     /// Has it looked at this row?
     fn knows(&self, i: usize) -> bool {
-        i < self.rows || self.had(i)
+        i < self.slots || self.had(i)
     }
     /// The document of a row that it had early is another one now.
     pub(super) fn forget(&mut self, i: usize) {
-        if i >= self.rows && self.had(i) {
+        if i >= self.slots && self.had(i) {
             self.odd -= self.is_odd(i) as usize;
             self.got.as_mut().unwrap()[i / 64] &= !(1 << (i % 64));
         }
@@ -139,7 +154,7 @@ impl Column {
     /// Rows that it has room for, or only those that it has looked at when it does so in order.
     fn span(&self) -> usize {
         match &self.body {
-            _ if self.got.is_none() => self.rows,
+            _ if self.got.is_none() => self.slots,
             Body::Dict(d) => d.codes.len(),
             Body::Num(n) => n.vals.len(),
             Body::Hash(h) => h.len(),
@@ -191,6 +206,32 @@ impl Column {
         }
         self.odd += self.is_odd(i) as usize;
         anew
+    }
+    /// Keeps only these places, in this order. Those it has not come to yet are empty.
+    pub(super) fn gather(&mut self, from: &[u32]) {
+        fn of<T: Clone>(v: &mut Vec<T>, from: &[u32], none: T) {
+            let mut n = Vec::with_capacity((from.len() + from.len() / 8).next_multiple_of(WORD));
+            n.extend(from.iter().map(|i| v.get(*i as usize).unwrap_or(&none).clone()));
+            n.resize(from.len().next_multiple_of(WORD), none);
+            *v = n;
+        }
+        self.slots = from.iter().rposition(|i| (*i as usize) < self.slots).map_or(0, |i| i + 1);
+        match &mut self.body {
+            Body::Dict(d) => of(&mut d.codes, from, ABSENT),
+            Body::Num(n) => {
+                of(&mut n.vals, from, 0);
+                if let Some(t) = &mut n.tags {
+                    of(t, from, PLAIN);
+                }
+                // each value may be in any zone now
+                let less = |a: u64, b: u64, d: bool| if d { f64::from_bits(a) < f64::from_bits(b) } else { (a as i64) < b as i64 };
+                let d = n.is_double();
+                let all = n.zones.iter().fold(if d { EMPTY_F } else { EMPTY_I }, |a, z| (if less(z.0, a.0, d) { z.0 } else { a.0 }, if less(a.1, z.1, d) { z.1 } else { a.1 }));
+                n.zones = vec![all; from.len().div_ceil(ZONE)];
+            }
+            Body::Hash(h) => of(h, from, NO_ROW),
+        }
+        self.odd = (0..self.slots).filter(|i| self.is_odd(*i)).count();
     }
     /// Are nearly all of the different values numbers, or nearly all dates?
     fn numbers(&self) -> bool {

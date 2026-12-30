@@ -40,7 +40,7 @@ fn seed(c: &Coll, log: &Log, names: &[&str], by: &mut impl Caller) -> Res<()> {
         s.extend(&d);
         let n = s.rows;
         let mut new: Vec<String> = vec![];
-        for col in s.cols.iter_mut().filter(|c| names.contains(&&*c.path.s) && c.rows == 0 && !c.made) {
+        for col in s.cols.iter_mut().filter(|c| names.contains(&&*c.path.s) && c.list().is_none() && c.rows == 0 && !c.made) {
             col.room(n, n);
             col.got = Some(vec![0; n.div_ceil(64)]);
             new.push(col.path.s.clone());

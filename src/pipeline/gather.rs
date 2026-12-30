@@ -3,12 +3,15 @@
 //! in the order of the documents, so the result is, to the last digit and in the same order, what these give one by one.
 mod calc;
 mod kinds;
+mod pairs;
+
+pub use pairs::Pairs;
 
 use crate::base::{err::*, work::{self, Mem}};
 use crate::language::{acc::{AccDef, Op, St}, expr::{Ctx, Ex}};
 use crate::pipeline::{gather::{calc::{Calc, Lapse}, kinds::{Kinds, Memo, grain}}, groups::{self, Groups, Key}};
 use crate::types::{bson::*, sum::{Few, Sum}};
-use crate::storage::cols::{Field, Order, Store};
+use crate::storage::cols::{Field, Order, Table};
 use std::sync::Arc;
 
 /// Records that are taken through at a time.
@@ -111,7 +114,7 @@ enum From<'a> {
 }
 impl<'a> From<'a> {
     /// None: it would have to be worked out for so many rows that this is best left to the threads that read the documents.
-    fn new(a: &'a AccDef, s: &'a Store, old: &mut Memo) -> Option<From<'a>> {
+    fn new(a: &'a AccDef, s: Table<'a>, old: &mut Memo) -> Option<From<'a>> {
         if let Ex::Const(v) = &a.arg {
             return Some(From::Fixed(v));
         }
@@ -355,7 +358,7 @@ struct Taker<'a> {
 }
 impl<'a> Taker<'a> {
     /// None: it is not for columns.
-    fn new(s: &'a Store, key: &'a Key, accs: &'a [AccDef], g: &mut Groups, way: &mut Way) -> Res<Option<Taker<'a>>> {
+    fn new(s: Table<'a>, key: &'a Key, accs: &'a [AccDef], g: &mut Groups, way: &mut Way) -> Res<Option<Taker<'a>>> {
         let bounds = if let Key::Bucket(Ex::Path(None, _), b, _) = key { Some(&b[..]) } else { None };
         let Some(mut kinds) = Kinds::new(key.ex(), s, std::mem::take(&mut way.key), bounds) else { return Ok(None) };
         // Such a key is a place in a table, and what is summed up needs one more for each group: then threads gain nothing.
@@ -624,7 +627,7 @@ fn add(f: &From, table: Option<&[(u8, f64, i64)]>, rows: Rows, gs: &[u32], reals
 pub type Feed<'f> = dyn FnMut(&mut dyn FnMut(Rows) -> Res<()>) -> Res<()> + 'f;
 /// Takes rows into the groups, which are complete only after `Way::end`. `feed` gives them, some at a time. False: it can't be done, at least not in this way, and what has
 /// happened so far is of no use, nor is it after an error. `mem` counts the groups and what is in `way`.
-pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Way, mem: &mut Mem, feed: &mut Feed) -> Res<bool> {
+pub fn group(s: Table, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Way, mem: &mut Mem, feed: &mut Feed) -> Res<bool> {
     let Some(mut taker) = Taker::new(s, key, accs, g, way)? else { return Ok(false) };
     let most = mem.held() + ROOM;
     feed(&mut |rows| taker.take(rows, g, &mut way.rows, mem, most))?;

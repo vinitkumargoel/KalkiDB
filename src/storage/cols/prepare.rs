@@ -1,15 +1,14 @@
 //! Which columns a query should have, and whether they are worth it.
 use crate::base::err::*;
-use crate::language::query::{M, Path};
+use crate::language::query::M;
 use crate::storage::log::Log;
 use crate::storage::store::{Coll, Data, Db};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicU64, Ordering::*};
+use std::sync::atomic::Ordering::*;
 use super::{ASKED, IDLE, KNOWN, LEAST, QUICK, STEP};
 use super::caller::Caller;
 use super::column::{Body, Column};
-use super::dict::Dict;
 use super::maker::{TINY, kept, make};
 use super::memory::{FULL, held, seconds};
 use super::table::Store;
@@ -21,6 +20,9 @@ pub fn off() -> bool {
 }
 /// Can these paths have columns? Names that are numbers may be places in arrays.
 pub(super) fn plain(p: &str) -> bool {
+    if let Some((list, of)) = p.split_once('\0') {
+        return plain(list) && plain(of);
+    }
     !p.is_empty() && !p.starts_with(['$', '\0']) && p.split('.').all(|s| !s.is_empty() && crate::language::query::seg_index(s.as_bytes()).is_none())
 }
 /// Does it ask nothing of any field that could have a column?
@@ -172,7 +174,7 @@ fn choose(c: &Arc<Coll>, db: &Db, d: &Data, names: &[&str], values: usize, reads
     // while it reads. And if fields are kept in files of their own, it need not read the documents at all.
     let kept = (db.log.is_wide() || TINY) && kept(c, d, &db.log, names);
     let cold = kept || db.log.is_wide() && away(d, &db.log);
-    let need = n * 3 * names.iter().filter(|p| s.col(p).is_none()).count();
+    let need = n * 3 * names.iter().filter(|p| s.col(p).is_none()).map(|p| if p.contains('\0') { 4 } else { 1 }).sum::<usize>();
     let least = (if cold { n } else { ASKED * n }) - n / 4;
     let all = s.count(names, if again { 0 } else { docs }, least) && make || need == 0;
     if !all && values > 0 {
@@ -246,7 +248,7 @@ impl Store {
         for p in names {
             if self.col(p).is_none() {
                 self.heat.remove(*p);
-                self.cols.push(Column { path: Path::new(p), rows: 0, made: false, wished: false, body: Body::Dict(Dict::new()), odd: 0, got: None, used: AtomicU64::new(now) });
+                self.cols.push(Column::new(p));
             }
         }
         true
