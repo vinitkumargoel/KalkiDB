@@ -36,7 +36,7 @@ fn usual(b: &[u8], z: &Zone) -> Option<i64> {
         return None;
     }
     let day = days(y, m, d) * DAY;
-    let Some(c) = b.get(10) else { return Some(z.to_utc_late(day / 1000) * 1000) };
+    let Some(c) = b.get(10) else { return Some(z.to_utc(day / 1000) * 1000) };
     let (h, min) = (two(11)?, two(14)?);
     if !matches!(c, b'T' | b' ') || b[13] != b':' || h > 23 || min > 59 {
         return None;
@@ -55,7 +55,7 @@ fn usual(b: &[u8], z: &Zone) -> Option<i64> {
     }
     let local = day / 1000 + h * 3600 + min * 60 + sec;
     let shift = match &b[at..] {
-        [] => return Some(z.to_utc_late(local) * 1000 + ms),
+        [] => return Some(z.to_utc(local) * 1000 + ms),
         _ if !matches!(z, Zone::Utc) => return None,
         b"Z" => 0,
         [sign @ (b'+' | b'-'), rest @ ..] => {
@@ -570,7 +570,7 @@ impl<'a> Reader<'a> {
             self.no_time();
         }
         let local = self.moved();
-        let utc = local.and_then(|s| if let Some(by) = shift { s.checked_sub(by) } else { Some(z.to_utc_late(s)) });
+        let utc = local.and_then(|s| if let Some(by) = shift { s.checked_sub(by) } else { Some(z.to_utc(s)) });
         // counted in millionths, then cut off towards 1970
         let Some(us) = utc.and_then(|s| s.checked_mul(1_000_000)) else {
             return err(DURATION_OVERFLOW, "Overflow casting from a lower-precision duration to a higher-precision duration");

@@ -21,6 +21,8 @@ pub struct Table {
     changes: Vec<Change>,
     /// What applies after them.
     rule: Option<Rule>,
+    /// Did it have daylight saving time when 1970 began?
+    early: bool,
     /// For each SPAN of time since 1970, how many changes come before its start.
     near: Vec<u16>,
 }
@@ -108,7 +110,9 @@ impl Table {
         }
         let before = |t: i64| changes.partition_point(|c| c.at <= t) as u16;
         let near = (0..=days(LAST_YEAR, 1, 1) * 86_400 >> SPAN).map(|i| before(i << SPAN)).collect();
-        Table { first, changes, rule, near }
+        let mut t = Table { first, changes, rule, early: false, near };
+        t.early = t.last(0).dst;
+        t
     }
     /// Reads a zoneinfo file.
     fn read(f: &[u8]) -> Option<Table> {
@@ -131,6 +135,16 @@ impl Table {
         let foot = f.get(h + 44 + size(h, 8)? + 1..).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("").trim_end();
         Some(Table::new(offset(0)?, changes, Rule::parse(foot)))
     }
+    /// Has all systems agree on what the special time is.
+    fn winter(&mut self, (_, usual, from, to): &(&str, i64, Ymd, Ymd)) {
+        let start = |(y, m, d): Ymd| days(y, m, d) * 86_400;
+        let range = start(*from)..start(*to);
+        self.changes.iter_mut().filter(|c| range.contains(&c.at)).for_each(|c| c.dst = c.offset != *usual);
+        if let Some(r) = self.rule.as_mut().filter(|r| r.dst == *usual) {
+            std::mem::swap(&mut r.std, &mut r.dst);
+            std::mem::swap(&mut r.from, &mut r.to);
+        }
+    }
     /// The last change up to a time and the offset since.
     fn last(&self, t: i64) -> Change {
         let n = match self.near.get((t >> SPAN) as usize) {
@@ -141,7 +155,8 @@ impl Table {
             None => self.changes.partition_point(|c| c.at <= t),
         };
         match &self.rule {
-            Some(r) if n == self.changes.len() => r.last(t),
+            // where the clocks are not changed any more, the last time that they were still counts as the last change
+            Some(r) if n == self.changes.len() && (n == 0 || r.std != r.dst) => r.last(t),
             _ if n == 0 => Change { at: i64::MIN, offset: self.first, dst: false },
             _ => self.changes[n - 1],
         }
@@ -189,6 +204,17 @@ const LINKS: [(&str, &str); 22] = [
     ("WET", "Europe/Lisbon"),
 ];
 
+/// Zones where the law calls winter the special time: their usual offset, and the days from which and until which that is so. Some
+/// systems have files that say it the other way round, and which of two equal times is meant depends on it (see `to_utc`).
+const WINTER: [(&str, i64, Ymd, Ymd); 5] = [
+    ("Europe/Dublin", 3600, (1968, 10, 27), (9999, 1, 1)),
+    ("Eire", 3600, (1968, 10, 27), (9999, 1, 1)),
+    ("Africa/Casablanca", 3600, (2018, 10, 28), (9999, 1, 1)),
+    ("Africa/El_Aaiun", 3600, (2018, 10, 28), (9999, 1, 1)),
+    ("Africa/Windhoek", 7200, (1994, 3, 20), (2017, 10, 24)),
+];
+type Ymd = (i64, i64, i64);
+
 /// Every zone that was asked for so far. It is the same for all databases of a process, and reading one takes long.
 static KNOWN: Mutex<Vec<(String, Zone)>> = Mutex::new(vec![]);
 /// See fork::renew.
@@ -229,7 +255,10 @@ impl Zone {
             return Some(*z);
         }
         let file = LINKS.iter().find(|l| l.0 == name).map_or(name, |l| l.1);
-        let t = std::fs::read(format!("/usr/share/zoneinfo/{file}")).ok().and_then(|f| Table::read(&f)).or_else(|| Table::read(&carried(file)?))?;
+        let mut t = std::fs::read(format!("/usr/share/zoneinfo/{file}")).ok().and_then(|f| Table::read(&f)).or_else(|| Table::read(&carried(file)?))?;
+        if let Some(w) = WINTER.iter().find(|w| w.0 == file) {
+            t.winter(w);
+        }
         let z = match t.rule {
             None if t.changes.is_empty() => Zone::Fixed(t.first),
             Some(Rule { std, dst, .. }) if t.changes.is_empty() && std == dst => Zone::Fixed(std),
@@ -265,23 +294,34 @@ impl Zone {
             Zone::Table(z) => z.last(t).offset,
         }
     }
-    /// UTC time of a local one. A time that a clock change skips counts from the offset before the change.
+    /// Is it daylight saving time?
+    pub fn dst(&self, t: i64) -> bool {
+        if let Zone::Table(z) = self { z.last(t).dst } else { false }
+    }
+    /// UTC time of a local one, which has been read or put together from parts.
+    ///
+    /// A time that a clock change skips counts from the offset before the change. One that comes twice is what MongoDB's library
+    /// makes of it, which starts from the zone as it was when 1970 began: that decides between the two.
     pub fn to_utc(&self, local: i64) -> i64 {
-        self.utc(local, false)
+        self.utc(local, matches!(self, Zone::Table(z) if z.early))
     }
-    /// The same, but a time that comes twice when daylight saving time ends is the later one. That is how dates are made
-    /// from parts and from text. MongoDB does it only west of Greenwich.
-    pub fn to_utc_late(&self, local: i64) -> i64 {
-        self.utc(local, true)
-    }
-    fn utc(&self, local: i64, late: bool) -> i64 {
+    /// The same for a local time that was worked out from another one, which had daylight saving time or not.
+    pub fn utc(&self, local: i64, dst: bool) -> i64 {
         let Zone::Table(z) = self else { return local.saturating_sub(self.offset(0)) };
         let guess = z.last(local);
         let mut c = z.last(local.saturating_sub(guess.offset));
-        if late && c.offset == guess.offset && c.offset <= 0 && guess.dst {
-            let next = z.last(local.saturating_sub(c.offset - 7200));
-            if next.offset != c.offset && local - next.offset >= next.at {
-                c = next;
+        if c.offset == guess.offset {
+            // the guess took the local time for one of UTC, so a change nearby may be on its other side
+            if c.offset >= 0 && dst && !guess.dst {
+                let before = z.last(local.saturating_sub(c.offset + 7200));
+                if before.offset != c.offset && local - before.offset < c.at {
+                    c = before;
+                }
+            } else if c.offset <= 0 && guess.dst && !dst {
+                let next = z.last(local.saturating_sub(c.offset - 7200));
+                if next.offset != c.offset && local - next.offset >= next.at {
+                    c = next;
+                }
             }
         }
         let t = local.saturating_sub(c.offset);
