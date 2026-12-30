@@ -2,7 +2,7 @@
 A new one that has no check here fails the test. Run: python3 tests/files/docs.py. Those for aws need its program, those for JavaScript npm."""
 import hashlib, hmac, html.parser, http.server, os, re, shutil, subprocess, tempfile, threading, time, urllib.error, urllib.request
 import pymongo
-from lab import EXE, keys_of, kit, sign, until
+from lab import EXE, kit, refused, sign, until
 from server import Server, free_port
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -57,8 +57,9 @@ def fresh(s, *files):
     """The bucket photos, private and with just these files."""
     names = [b["Name"] for b in s.s3.list_buckets()["Buckets"]]
     for b in names:
-        for k in keys_of(s.s3, b):
-            s.s3.delete_object(Bucket=b, Key=k)
+        all = s.s3.list_object_versions(Bucket=b)
+        for v in all.get("Versions", []) + all.get("DeleteMarkers", []):
+            s.s3.delete_object(Bucket=b, Key=v["Key"], VersionId=v["VersionId"])
         s.s3.delete_bucket(Bucket=b)
     if files:
         s.s3.create_bucket(Bucket="photos")
@@ -189,6 +190,43 @@ def form(text, s):
 @check("html", "<form")
 def html_form(text, s):
     """See `form`."""
+
+
+@check("bash", "put-bucket-versioning", "aws")
+def versions(text, s):
+    fresh(s, "x")
+    on, _, back, gone = text.splitlines()
+    bash(on, s)
+    old = s.s3.put_object(Bucket="photos", Key="cat.jpg", Body=CAT)["VersionId"]
+    new = s.s3.put_object(Bucket="photos", Key="cat.jpg", Body=b"a dog")["VersionId"]
+    assert bash("\n".join([on, text.splitlines()[1]]), s).count('"VersionId"') == 2
+    bash(back.replace("…", old), s)
+    assert s.s3.get_object(Bucket="photos", Key="cat.jpg")["Body"].read() == CAT
+    bash(gone.replace("…", new), s)
+    left = s.s3.list_object_versions(Bucket="photos")
+    assert new not in [v["VersionId"] for v in left["Versions"]]
+    # a mark is what a delete leaves, a key that writes may take versions away, and a bucket with versions stays
+    mark = s.s3.delete_object(Bucket="photos", Key="cat.jpg")["VersionId"]
+    refused(lambda: s.s3.get_object(Bucket="photos", Key="cat.jpg"), "NoSuchKey")
+    writes = s.client(*s.new_key([{"bucket": "photos", "level": "write"}]))
+    writes.delete_object(Bucket="photos", Key="cat.jpg", VersionId=mark)
+    assert s.s3.get_object(Bucket="photos", Key="cat.jpg")["Body"].read() == CAT
+    s.s3.delete_object(Bucket="photos", Key="cat.jpg")
+    refused(lambda: s.s3.delete_bucket(Bucket="photos"), "BucketNotEmpty")
+
+
+@check("bash", "put-object-tagging", "aws")
+def tags(text, s):
+    fresh(s, "x")
+    bash(text, s)
+    assert s.s3.get_object_tagging(Bucket="photos", Key="cat.jpg")["TagSet"] == [{"Key": "project", "Value": "zoo"}, {"Key": "state", "Value": "done"}]
+    find = next(t for lang, t in BLOCKS if lang == "js" and "g: [" in t)
+    assert "cat.jpg" in (out := shell(find, s)) and "'x'" not in out, out
+
+
+@check("js", 'g: ["project", "zoo"]')
+def by_tag(text, s):
+    """See `tags`."""
 
 
 @check("bash", "put-bucket-policy", "aws")

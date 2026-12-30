@@ -3,21 +3,27 @@
 //!
 //! The order of steps is what makes it safe: the blobs of a file are on disk first, then one write puts its card in the place of the old
 //! one, and only then the blobs of the old one go. Whoever reads sees the old file or the new one, never a mixture, and what a crash
-//! leaves behind is a blob that no card names, which tend.rs finds.
+//! leaves behind is a blob that no card names, which tend.rs finds. A bucket may keep the files that are replaced and deleted: versions.rs.
 mod card;
+mod describe;
 pub mod events;
 mod hurt;
 mod list;
 mod numbers;
 pub mod public;
+pub mod tags;
 mod tend;
 pub mod uploads;
+mod versions;
 
 pub use card::{Card, Piece};
+pub use describe::HEADERS;
 pub use list::{Listing, Wanted};
 pub use numbers::Numbers;
 pub use tend::tend;
+pub use versions::{Keep, Version, Versions, is_id};
 
+use crate::base::chance::random_u64;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::base::hash::Md5;
@@ -41,7 +47,11 @@ pub const TELLS: &str = "tells";
 /// Uploads in parts that have not ended, and their parts.
 pub const UPLOADS: &str = "uploads";
 pub const PARTS: &str = "parts";
+/// Files that were replaced or deleted in buckets that keep them, unique by bucket, key and version `v`.
+pub const VERSIONS: &str = "versions";
 
+/// The index of files by their tags.
+const TAGS: &str = "tags";
 /// About so many pieces of content are deleted with one write.
 const MOST_PIECES: usize = 50_000;
 /// So long do the other members have to confirm a write, in milliseconds. Programs wait for an answer for a minute.
@@ -55,12 +65,15 @@ pub struct Files {
     sess: Session,
     /// The last write has failed, but may have been done all the same.
     unclear: bool,
+    /// The version that the last file stored has, or that says that the last file deleted is gone, as S3 names it. None: its bucket has
+    /// never kept versions.
+    pub made: Option<String>,
 }
 impl Files {
     pub fn new(srv: &Arc<Server>) -> Files {
         let mut sess = run::session(srv, "KalkiDB files", &run::here(), None);
         auth::be_member(&mut sess);
-        Files { srv: srv.clone(), sess, unclear: false }
+        Files { srv: srv.clone(), sess, unclear: false, made: None }
     }
     pub fn blobs(&self) -> &Arc<Blobs> {
         &self.srv.db.blobs
@@ -78,10 +91,22 @@ impl Files {
     /// The same for a command that writes: it is safe on a majority of the members when this returns. Tells of the first document that
     /// could not be written, too.
     pub fn write(&mut self, f: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
+        self.write_so(f, safe)
+    }
+    /// The same, but it is not waited for: another write that is follows, and what is written first is safe first.
+    fn write_first(&mut self, f: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
+        let here = |o: &mut Vec<u8>| {
+            o.i32("w", 1);
+            o.bool("j", false);
+        };
+        self.write_so(f, |o| o.doc("writeConcern", &doc(here)))
+    }
+    fn write_so(&mut self, f: impl FnOnce(&mut Vec<u8>), concern: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
         let r = self.ask(|o| {
             f(o);
-            safe(o);
+            concern(o);
         });
+        cut();
         let not_done = |e: &Err| matches!(e.code, DUP | OUT_OF_DISK_SPACE | NOT_PRIMARY | UNAUTHORIZED | BAD_VALUE);
         self.unclear = r.as_ref().map_or_else(|e| !not_done(e), |r| get(r, b"writeConcernError").is_some());
         let r = r?;
@@ -104,7 +129,8 @@ impl Files {
 
     // ---- buckets ----
 
-    /// Sees to it that the indexes are there. Without the first, two uploads of one key could make two files.
+    /// Sees to it that the indexes are there. Without the first, two uploads of one key could make two files. That of tags finds files
+    /// by a tag, and has an entry only for each tag that a file has: most files have none, and cost nothing.
     fn prepare(&mut self) -> Res<()> {
         let index = |name: &str, keys: &[&str], unique: bool| {
             V::own(
@@ -113,10 +139,13 @@ impl Files {
                     o.doc("key", &doc(|o| keys.iter().for_each(|k| o.i32(k, 1))));
                     o.str("name", name);
                     o.bool("unique", unique);
+                    if name == TAGS {
+                        o.doc("partialFilterExpression", &doc(|o| o.doc("g", &doc(|o| o.bool("$exists", true)))));
+                    }
                 }),
             )
         };
-        for (coll, i) in [(OBJECTS, index("place", &["b", "k"], true)), (PARTS, index("place", &["u", "n"], true)), (UPLOADS, index("place", &["b", "k"], false))] {
+        for (coll, i) in [(OBJECTS, index("place", &["b", "k"], true)), (OBJECTS, index(TAGS, &["b", "g"], false)), (PARTS, index("place", &["u", "n"], true)), (UPLOADS, index("place", &["b", "k"], false))] {
             self.write(|o| {
                 o.str("createIndexes", coll);
                 o.raw(ARRAY, b"indexes", &V::array([i]).b);
@@ -147,7 +176,11 @@ impl Files {
     // ---- files ----
 
     pub fn card(&mut self, bucket: &str, key: &str) -> Res<Option<Card>> {
-        let d = self.find_one(OBJECTS, &place(bucket, key))?;
+        self.card_if(bucket, key, EMPTY)
+    }
+    /// The same, if it has these fields too.
+    fn card_if(&mut self, bucket: &str, key: &str, old: &[u8]) -> Res<Option<Card>> {
+        let d = self.find_one(OBJECTS, &place_if(bucket, key, old))?;
         d.map(|d| Card::read(&d).ok_or_else(|| fault(BAD_VALUE, "the card of this file can't be read"))).transpose()
     }
     /// Puts this card in the place of the one that its key has, if it has one, and lets the content of the old one go. The blobs that
@@ -158,7 +191,10 @@ impl Files {
     /// The same, but only if the old card has these fields too. False: it doesn't, or there is none, and nothing was done.
     pub fn put_if(&mut self, card: &Card, old: &[u8]) -> Res<bool> {
         self.spread(card)?;
-        let _bucket = self.hold_bucket(&card.bucket)?;
+        let (_bucket, keep) = self.enter_bucket(&card.bucket)?;
+        if keep != Keep::Never {
+            return self.put_version(card, Some(old), keep);
+        }
         let _told = events::before(self, &card.bucket, &[(&card.key, Some(card))]);
         let (new, filter) = (card.write(), place_if(&card.bucket, &card.key, old));
         for again in [true, true, true, false] {
@@ -190,7 +226,10 @@ impl Files {
     /// The same, but only if there is no file of this name. False: there is one, and nothing was done.
     pub fn put_new(&mut self, card: &Card) -> Res<bool> {
         self.spread(card)?;
-        let _bucket = self.hold_bucket(&card.bucket)?;
+        let (_bucket, keep) = self.enter_bucket(&card.bucket)?;
+        if keep != Keep::Never {
+            return self.put_version(card, None, keep);
+        }
         let _told = events::before(self, &card.bucket, &[(&card.key, Some(card))]);
         match self.write(|o| {
             o.str("insert", OBJECTS);
@@ -211,7 +250,7 @@ impl Files {
     }
     /// The last step before a card is written: is there room for it in its bucket, and do the other members have its content?
     fn spread(&mut self, card: &Card) -> Res<()> {
-        self.unclear = false;
+        (self.unclear, self.made) = (false, None);
         numbers::fits(self, card)?;
         others::spread(&self.srv, &card.ids())
     }
@@ -222,12 +261,22 @@ impl Files {
             self.let_go(Some(new));
         }
     }
-    /// Deletes a file. It is gone when this returns, and so is its content, but for whoever reads it just now.
+    /// Deletes a file. It is gone when this returns, and so is its content, but for whoever reads it just now. In a bucket that keeps
+    /// versions it becomes an old one.
     pub fn remove(&mut self, bucket: &str, key: &str) -> Res<Option<Card>> {
         self.remove_if(bucket, key, EMPTY)
     }
     /// The same, but only if its card has these fields too.
     pub fn remove_if(&mut self, bucket: &str, key: &str, old: &[u8]) -> Res<Option<Card>> {
+        self.made = None;
+        let (_bucket, keep) = self.enter_bucket(bucket)?;
+        if keep != Keep::Never {
+            let done = self.hide(bucket, &[key], old, keep)?.pop().flatten();
+            return Ok(done.and_then(|(was, id)| {
+                self.made = Some(id);
+                was
+            }));
+        }
         let _told = events::before(self, bucket, &[(key, None)]);
         let r = self.write(|o| {
             o.str("findAndModify", OBJECTS);
@@ -244,6 +293,17 @@ impl Files {
     /// Deletes many files of a bucket with few writes, as each write waits for the disk. For each key why it could not be deleted, or
     /// None: it is gone, or was not there.
     pub fn remove_many(&mut self, bucket: &str, keys: &[&str]) -> Vec<Option<Err>> {
+        self.remove_all(bucket, keys).into_iter().map(|r| r.err()).collect()
+    }
+    /// The same. For each key also the version that says that it is gone, if the bucket keeps versions.
+    pub fn remove_all(&mut self, bucket: &str, keys: &[&str]) -> Vec<Res<Option<String>>> {
+        let (_bucket, keep) = match self.enter_bucket(bucket) {
+            Ok(b) => b,
+            Err(e) => return keys.iter().map(|_| Err(e.clone())).collect(),
+        };
+        if keep != Keep::Never {
+            return self.hide_all(bucket, keys, keep);
+        }
         let mut all: Vec<Option<Err>> = keys.iter().map(|_| None).collect();
         let mut i = 0;
         while i < keys.len() {
@@ -262,7 +322,7 @@ impl Files {
             }
             self.remove_these(&some, &mut all);
         }
-        all
+        all.into_iter().map(|e| e.map_or(Ok(None), Err)).collect()
     }
     /// Deletes files with these cards in one write, if they still have this content. One that was replaced meanwhile was deleted before
     /// that, so to speak: its old content is gone, and the new one stays.
@@ -345,6 +405,15 @@ impl Files {
         }
         let pieces = if to == from { vec![] } else { vec![blob.finish().map(|(id, len)| Piece { id, len })?] };
         Ok((pieces, md5.done()))
+    }
+}
+/// For tests: a server that is told to dies after one of so many writes, so that all changes that take several are cut off everywhere.
+fn cut() {
+    if cfg!(debug_assertions)
+        && let Some(n) = std::env::var("KALKIDB_FILES_CUT").ok().and_then(|n| n.parse::<u64>().ok())
+        && random_u64().is_multiple_of(n.max(1))
+    {
+        std::process::abort();
     }
 }
 /// A write with this is on disk on a majority of the members when its reply comes, or the reply says that they haven't confirmed it.

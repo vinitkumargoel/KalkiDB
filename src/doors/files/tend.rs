@@ -4,11 +4,17 @@
 //! blob that somebody needs:
 //! - A card is written soon after its blobs are done. Only blobs that were done long before the pass began can go (`Times::margin`), so
 //!   their cards were there when it began. A member that is behind the others, perhaps on purpose, counts back from where it is.
-//! - A card that is replaced keeps its _id, and so its place in the pass.
-//! - Blobs move only from the parts of an upload to a card, and the card is written before the parts go. So the parts are read first:
-//!   whoever is no longer there is in the cards already.
+//! - A document that is replaced keeps its _id, and so its place in the pass.
+//! - Blobs move from the parts of an upload to a card, and from there to the versions (versions.rs). Each time the new document is written
+//!   before the old one goes, and the pass reads in the same order: parts, cards, versions. So whoever has left a collection before the
+//!   pass came to its place was in the next one before that, and the pass has yet to read that one.
+//! - A version can become a card again, against this order. But then its document stays among the versions for as long as the card is there,
+//!   and also if the card is replaced: it is overwritten in its place with the same content, or goes with the file itself. So all blobs that
+//!   were in the versions once are found there, until their file is deleted for good.
+//! - Whether there are versions at all, the buckets say. The collection is made before the first bucket says so. Where one says so and the
+//!   collection is missing, it was lost, and nothing goes. Was it made after the pass had begun, the pass is given up.
 //! - A member of a replica set reads what a majority has, which nobody can take back.
-use super::{Card, DB, Files, OBJECTS, PARTS, UPLOADS, hurt};
+use super::{BUCKETS, Card, DB, Files, OBJECTS, PARTS, UPLOADS, VERSIONS, hurt};
 use crate::base::chance::random_u64;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
@@ -131,12 +137,17 @@ impl Tending {
         let (began, clock) = (Instant::now(), now_ms());
         let Some((primary, second)) = self.may_sweep(&mut files)? else { return Ok(()) };
         let before = collections(&mut files)?;
-        if before.len() != 2 {
+        let there = |coll: &str| before.iter().any(|c| c.0 == coll);
+        if !there(OBJECTS) || !there(PARTS) {
             return bad(format!("{DB} lacks its collections {OBJECTS} and {PARTS}, so nobody knows which files are needed, and none is deleted"));
         }
+        if !there(VERSIONS) && files.find_one(BUCKETS, &doc(|o| o.doc("versions", &doc(|o| o.bool("$exists", true)))))?.is_some() {
+            return bad(format!("{DB} lacks its collection {VERSIONS}, so nobody knows which files are needed, and none is deleted"));
+        }
         let mut named = Named::new(files.blobs().count());
-        for coll in [PARTS, OBJECTS] {
-            self.collect(&mut files, coll, &mut named)?;
+        let mut marked = vec![];
+        for coll in [PARTS, OBJECTS, VERSIONS].into_iter().filter(|c| there(c)) {
+            self.collect(&mut files, coll, &mut named, &mut marked)?;
         }
         // Was it all one and the same, and is this member still in order?
         if collections(&mut files)? != before {
@@ -153,6 +164,9 @@ impl Tending {
         // After the sweep: should such an upload be ending at this moment, its card is there long before the next one.
         if primary {
             give_up(&mut files)?;
+            for (bucket, key) in marked {
+                files.heal(&bucket, &key)?;
+            }
         }
         self.told.clear();
         Ok(())
@@ -184,8 +198,9 @@ impl Tending {
         let known = self.start.elapsed().min(blobs::REMEMBERED).as_secs() as i64;
         Ok((state == 1 || now - (before as i64) < known).then_some((state == 1, before)))
     }
-    /// Notes all blobs that the documents of a collection name.
-    fn collect(&self, files: &mut Files, coll: &str, named: &mut Named) -> Res<()> {
+    /// Notes all blobs that the documents of a collection name. `marked`: the files among whose versions one is marked, as after a change
+    /// that was cut off.
+    fn collect(&self, files: &mut Files, coll: &str, named: &mut Named, marked: &mut Vec<(String, String)>) -> Res<()> {
         let mut last: Option<Vec<u8>> = None;
         loop {
             let start = Instant::now();
@@ -198,7 +213,8 @@ impl Tending {
                     o.doc("min", id);
                 }
                 o.doc("hint", &doc(|o| o.i32("_id", 1)));
-                o.doc("projection", &doc(|o| o.i32("c", 1)));
+                let fields = if coll == VERSIONS { &["c", "x", "b", "k"][..] } else { &["c"] };
+                o.doc("projection", &doc(|o| fields.iter().for_each(|k| o.i32(k, 1))));
                 o.i32("limit", BATCH);
                 o.i32("batchSize", BATCH);
                 o.bool("singleBatch", true);
@@ -210,6 +226,9 @@ impl Tending {
                 let id = get(d.v, b"_id").ok_or_else(|| fault(BAD_VALUE, format!("a document in {DB}.{coll} has no _id")))?;
                 let pieces = Card::pieces_of(d.v).ok_or_else(|| fault(BAD_VALUE, format!("a document in {DB}.{coll} can't be read, so no file is deleted")))?;
                 pieces.iter().for_each(|p| named.add(&p.id));
+                if get(d.v, b"x").is_some() {
+                    marked.extend(opt_str(d.v, "b").zip(opt_str(d.v, "k")).map(|(b, k)| (b.into(), k.into())));
+                }
                 last = Some(doc(|o| o.raw(id.t, b"_id", id.v)));
             }
             if last == was {
@@ -237,7 +256,7 @@ fn value(d: &[u8]) -> &[u8] {
 fn collections(files: &mut Files) -> Res<Vec<(String, Vec<u8>)>> {
     let r = files.ask(|o| {
         o.i32("listCollections", 1);
-        o.doc("filter", &doc(|o| o.doc("name", &doc(|o| o.raw(ARRAY, b"$in", &V::array([V::str(OBJECTS), V::str(PARTS)]).b)))));
+        o.doc("filter", &doc(|o| o.doc("name", &doc(|o| o.raw(ARRAY, b"$in", &V::array([OBJECTS, PARTS, VERSIONS].map(V::str)).b)))));
     })?;
     let one = |c: El| Some((opt_str(c.v, "name")?.to_string(), get(opt_doc(c.v, "info"), b"uuid")?.v.to_vec()));
     let mut all: Vec<_> = get(opt_doc(&r, "cursor"), b"firstBatch").into_iter().flat_map(|b| b.items()).filter_map(one).collect();

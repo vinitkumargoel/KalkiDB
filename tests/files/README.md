@@ -16,6 +16,7 @@ KALKIDB=target/debug/kalkidb python3 tests/files/crash.py 600 17     # directly,
 | `objects.py` | parts of files, conditions, headers, copies, many deletes, and writes that the other members don't confirm |
 | `uploads.py` | uploads in parts: any order, twice, given up, at once, 10,000 parts, kills |
 | `lists.py` | lists against a simple model, buckets that are deleted under uploads, settings, CORS. `--many 1000000` measures |
+| `tags.py` | tags of files and buckets: limits, copies, links, rights, and changes while others store the same file |
 | `cors_page.py` | a page in Chromium that reads and uploads from another address. Needs playwright |
 | `signatures.py` | every kind of signature and checksum, right and wrong, by hand and by the programs |
 | `forms.py` | uploads by forms with a signed policy, right, wrong and broken, by boto3, Amazon's kit for JavaScript and a real form in Chromium; buckets in the name of the host |
@@ -38,6 +39,7 @@ KALKIDB=target/debug/kalkidb python3 tests/files/crash.py 600 17     # directly,
 | `clocks.py` | the clock of the machine jumps, back and ahead: files stay whole, nothing is swept too early. Linux |
 | `odd.py` | 600 clients at once, thousands of buckets, very many files in one folder, the longest names. `odd.py 10000 1000000` measures |
 | `docs.py` | every command and every piece of code in files.md, as it stands there. One without a check here fails the test |
+| `large.py` | 5 GB in one request and 6 GB in parts with `--long`: read from any place, copied, whole after a kill |
 | `space.py` | the space of deleted files comes back and nothing else goes, with kills, on a full disk and on members. Needs a debug build with `tiny-segments` |
 | `full_disk.py` | uploads are refused, all else goes on, and room comes back after deletes. Needs root |
 | `hostile.py` | broken requests, wrong signatures, strange names, crowds of slow senders, random changes |

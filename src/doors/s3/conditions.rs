@@ -29,7 +29,7 @@ pub fn other() -> No {
 fn tags(list: &str) -> Option<Vec<&str>> {
     (list != "*").then(|| list.split(',').map(|t| t.trim()).map(|t| t.strip_prefix("W/").unwrap_or(t).trim_matches('"')).collect())
 }
-fn is_one(list: &str, etag: &str) -> bool {
+pub fn is_one(list: &str, etag: &str) -> bool {
     tags(list).is_none_or(|t| t.contains(&etag))
 }
 impl<'a> Conditions<'a> {

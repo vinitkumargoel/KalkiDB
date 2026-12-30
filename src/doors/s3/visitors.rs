@@ -135,7 +135,11 @@ mod tests {
     }
     #[test]
     fn stays_here() {
-        let to = |path: &str| to_folder(&Request { path: path.into(), query: "a=1".into(), ..Request::default() }).more;
+        let to = |path: &str| {
+            let mut r = Request::default();
+            (r.path, r.query) = (path.into(), "a=1".into());
+            to_folder(&r).more
+        };
         assert_eq!(to("/box/docs"), "Location: /box/docs/?a=1\r\n");
         assert_eq!(to("//evil.com/docs"), "Location: /%2Fevil.com/docs/?a=1\r\n");
         assert_eq!(to("/\\evil.com/docs"), "Location: /%5Cevil.com/docs/?a=1\r\n");
