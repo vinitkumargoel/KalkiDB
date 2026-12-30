@@ -61,7 +61,9 @@ console.log(await birds.findOne({ name: "heron" }));
 await client.close();
 ```
 
-For a busy Node.js server, take [`@kalkidb/client`](packages/client/README.md) instead of `mongodb`: it has the same methods, and one process gets about 10 times as many reads and writes done.
+For a busy Node.js server, take [`@kalkidb/client`](packages/client/README.md) instead of `mongodb`: it has the same methods, and one process gets about 10 times as many single reads and writes done.
+
+Mongoose works as it is: only change the address. Reads and writes of single documents get [1.1 to 1.5 times as fast](docs/benchmarks.md#with-mongoose) as with MongoDB, lists of 20 documents come equally fast, and counts, groups and searches without a fitting index 25 to 300 times.
 
 ### Look around in the dashboard
 
@@ -119,7 +121,7 @@ MongoDB 9.0.9 and the open source DocumentDB 1.3.0, each with 2 cores of the sam
 
 - **You see the gain under load.** With a single connection, reads of one document and inserts are twice as fast as MongoDB's, and behind one
   Node.js process the difference is small, because MongoDB's driver is the bottleneck. With [our own client](packages/client/README.md) reads, inserts and updates
-  are about 10 times as fast there.
+  are about 10 times as fast there as MongoDB's with its driver, and 2 to 4.5 times as fast as [MongoDB's with the same client](docs/benchmarks.md#with-mongodbs-driver-and-with-our-client).
 - **Own memory leaves out the file cache.** KalkiDB lets the operating system cache the data files. That counts as the
   program's memory in some tools, but the system takes it back when another program needs it.
 
@@ -188,7 +190,7 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 - [In more situations](docs/scenarios.md): hard disks, many connections, transactions, reports, large data, crashes and more, beside MongoDB
 - [On a small server](docs/small-servers.md): 1 core and 1 GB, beside MongoDB, with the drawbacks of both
 - [Repairing damaged data](docs/repair.md): what `--repairTo` saves, and what its report means
-- [For Node.js servers](packages/client/README.md): a client with the methods of MongoDB's driver, about 10 times as fast
+- [For Node.js servers](packages/client/README.md): a client with the methods of MongoDB's driver, about 10 times as fast for single reads and writes
 - [Inside your application](docs/embedded.md): Python, Node.js, Rust and C, without a server
 - [KalkiDB or SQLite?](docs/sqlite.md): numbers, features, and which to take when
 - [Keeping going when a server fails](docs/high-availability.md): replica sets, what each failure does, and what is left for you

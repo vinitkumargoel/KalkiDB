@@ -45,8 +45,12 @@ What to know before you move an application over. [compatibility.md](compatibili
   table of `_id`s count, not queries, so a limit close to the machine's memory can still be too much. Changes that a secondary copies are never refused.
 - **Small changes in large documents** are written without the rest of the document, from 4 KB on. It makes no difference which command or operator they come
   from. When more than a quarter of a document is new, it is written whole. So are all changes in transactions, in sharded clusters and in capped collections.
-- In a replica set the other members get only what is new, too, once all of them run a version that knows this. Written whole are replacements, the changes of
-  a `findAndModify` that a driver may repeat, and changes in collections that keep pre- and post-images.
+- In a replica set the other members get only what is new, too, once all of them run a version that knows this. Replacements are written whole.
+- **Pre- and post-images** are not stored: the log says how to take a small change back, and what the document was made from. The files with what
+  it was made from may be up to half the size of the oplog older than the oplog itself, and stay for that long. When the disk is nearly full they go, and the oldest
+  changes then have no images. The same holds for what a repeated `findAndModify` is answered with. A larger change, and one of a document below 4 KB,
+  brings the document before it along. In a transaction the new document is written whole, but the one before only if much of it has changed. A member that makes its
+  first copy may have no images for changes made during that.
 - On Linux, a document changed that way takes 4 KB of memory or a little more, up to a 32nd of the machine's in all. One that got longer or shorter, and in a
   replica set and on other systems each one that was changed, is kept in memory whole, up to an eighth of the machine's in all. When that is used up, documents are written whole, and in the background those that were changed the longest ago.
   `db.serverStatus().kalkidb` tells how many pages of 4 KB there are (`changedPages`) and how many bytes such documents take (`resizedBytes`).
@@ -83,7 +87,7 @@ What to know before you move an application over. [compatibility.md](compatibili
 - **A document holds 16 MB at most**, as in MongoDB, and every change to one writes all of it again. [Images and websites](images-and-websites.md) says
   what that means for large files.
 - **A text index lives in memory too**, and can take more than the text itself: 1.4 times as much in one test.
-- **Data files are compressed only with `--compress`**, and once they are full. [compression.md](compression.md) says how much it saves and what it costs.
+- **Data files are compressed only with `--compress`**, apart from those of time series, and once they are full. [compression.md](compression.md) says how much it saves and what it costs.
 - At most 512 GB of data files. Where the system gives a program less address space, it is less, and the log says how much at the start: 256 GB with the kernel of
   64-bit Raspberry Pi OS on a Pi 3 or 4.
 - **Going back to an older version** works while the format of the data files is the same. Data files say which format and features they
@@ -100,8 +104,9 @@ What to know before you move an application over. [compatibility.md](compatibili
   server keeps a copy of each such document in memory until the query or its cursor ends. All copies together may take a 32nd of the machine's memory (at least 8 MB,
   at most 256 MB). Past that the oldest are let go, and those documents come in their old places as they are now, or not at all if they are gone. When the order is that of an index,
   what was removed or does not match any more is left out.
-- **What stays open costs disk.** A transaction or a snapshot keeps every version that has been written since it began; the space is free a few seconds after it
-  ends. `noCursorTimeout` cursors end with their session, 30 minutes after the client last used it.
+- **What stays open costs disk.** A transaction or a snapshot keeps every version that has been written since it began; the space of a transaction is free a few seconds
+  after it ends. A snapshot stays readable for 5 minutes (`minSnapshotHistoryWindowInSeconds`), unless that would keep more than twice the size of the oplog
+  (`--oplogSize`; at least 2 GB) beside the oplog, or the disk is nearly full: the oldest snapshots go then, and a session that still reads one gets `SnapshotTooOld`. `noCursorTimeout` cursors end with their session, 30 minutes after the client last used it.
   Each read by an index in it also looks at every document that others have deleted since, or given other keys in any index.
 
 ## Crowds

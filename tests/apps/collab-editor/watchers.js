@@ -1,0 +1,12 @@
+// A change stream for each open document: how long does an edit take, and how long until those who look at the document see it? node watchers.js <kalkidb|mongodb> <streams> [seconds]
+import { MongoClient } from "mongodb";
+const [kind, streams, seconds = 10] = process.argv.slice(2).map((x, i) => i ? +x : x), uri = kind == "kalkidb" ? process.env.K || "mongodb://127.0.0.1:27100/?replicaSet=rs" : process.env.M || "mongodb://127.0.0.1:27200/?replicaSet=rs";
+const w = await MongoClient.connect(uri, { maxPoolSize: streams + 5, maxConnecting: 20 }), c = await MongoClient.connect(uri, { maxPoolSize: 20 }), t = c.db("watchers").collection("docs"); await t.drop().catch(() => 0);
+const D = Math.max(1, streams / 4 | 0); await t.insertMany(Array.from({ length: D }, (_, i) => ({ _id: i, rev: 0, text: "x".repeat(20000) })), { writeConcern: { w: "majority" } });
+const lat = [], wr = []; let n = 0; const q = (l, p) => { l.sort((a, b) => a - b); return +(l[Math.min(l.length - 1, l.length * p | 0)] ?? NaN).toFixed(1); };
+const ss = Array.from({ length: streams }, (_, i) => w.db("watchers").collection("docs").watch([{ $match: { "documentKey._id": i % D } }], { fullDocument: "updateLookup" })); let open = 0, last = ss.map(() => 0), wrong = 0;
+await Promise.all(ss.map(async (s, i) => { await s.tryNext(); open++; (async () => { try { for await (const e of s) { lat.push(performance.now() - e.updateDescription.updatedFields.at); if (e.updateDescription.updatedFields.rev != ++last[i]) wrong++; n++; } } catch { } })(); }));
+const end = Date.now() + seconds * 1000; let writes = 0; const busy = new Set();
+await Promise.all(Array.from({ length: 8 }, async () => { while (Date.now() < end) { let d; do d = Math.random() * D | 0; while (busy.has(d) && D > 8); busy.add(d); const a = performance.now(); await t.updateOne({ _id: d }, { $inc: { rev: 1 }, $set: { at: a } }); wr.push(performance.now() - a); writes++; busy.delete(d); await new Promise(r => setTimeout(r, 10)); } }));
+await new Promise(r => setTimeout(r, 2500)); const want = (await t.find({}, { projection: { rev: 1 } }).toArray()).reduce((a, d) => a + d.rev * ss.filter((_, i) => i % D == d._id).length, 0);
+console.log(kind, `${streams} streams, ${writes} edits; edit ms p50 ${q(wr, .5)} p95 ${q(wr, .95)} max ${q(wr, 1)}; seen after ms p50 ${q(lat, .5)} p95 ${q(lat, .95)} max ${q(lat, 1)}; events ${n} of ${want}, out of order ${wrong}`); process.exit(0);

@@ -2,7 +2,7 @@
 use crate::base::{err::*, work};
 use crate::language::{acc::AccDef, args::{fields, shown_field, sort_spec}, expr, meta, project::Proj, query::{self, Path}, slots};
 use crate::types::bson::*;
-use crate::pipeline::{env, groups::Key, optimize::optimize, stage::{Need, Stage}, stages::{bucket_auto, densify, fusion, graph, info, merge, out, redact, told}, stages::bucket::bucket, stages::facet::facet, stages::geonear::{self, GeoNear}, stages::group::group, stages::limit::{amount, count_name}, stages::lookup::lookup, stages::sample::sample, stages::union::union, stages::unwind::unwind, used};
+use crate::pipeline::{env, groups::Key, known::Track, optimize::optimize, stage::{Need, Stage}, stages::{bucket_auto, densify, fusion, graph, info, merge, out, redact, told}, stages::bucket::bucket, stages::facet::facet, stages::geonear::{self, GeoNear}, stages::group::group, stages::limit::{amount, count_name}, stages::lookup::lookup, stages::sample::sample, stages::union::union, stages::unwind::unwind, used};
 
 /// Where a pipeline runs: its database, and its collection unless it runs on the database as a whole.
 #[derive(Clone, Copy)]
@@ -10,6 +10,7 @@ pub struct At<'a> {
     pub db: &'a str,
     pub coll: Option<&'a str>,
 }
+pub(super) const LATE_TEXT: &str = "$match with $text is only allowed as the first pipeline stage";
 /// The error for a search stage.
 pub const NEEDS_ATLAS: i32 = 31082;
 /// What a pipeline is part of.
@@ -144,28 +145,9 @@ pub(super) fn stable(name: &str, e: &El) -> Res<()> {
         _ => Ok(()),
     }
 }
-/// What `$meta` may ask for after a stage.
-pub(super) fn know(name: &str, s: Option<&Stage>) {
-    use meta::*;
-    let was = known();
-    if was & UNTOLD != 0 && name != "$unionWith" {
-        return;
-    }
-    set_known(match name {
-        "$match" if matches!(s, Some(Stage::Match(m)) if m.has_text()) => was | TEXT,
-        "$match" => was,
-        "$unionWith" => was & !UNTOLD,
-        n if ALONE.contains(&n) => UNTOLD,
-        "$sort" | "$setWindowFields" => (was | SORT) & !FRESH,
-        "$geoNear" => (was | GEO | SORT) & !FRESH,
-        // the new documents have none of these, but asking is no error
-        "$group" | "$count" | "$sortByCount" | "$bucket" | "$bucketAuto" | "$facet" => was & (TEXT | GEO) | SORT,
-        _ => was & !FRESH,
-    });
-}
 /// Reads stages, and gives their names too.
 pub(super) fn read_all<'a>(list: &[El<'a>], at: &At, at_stage: &dyn Fn(usize)) -> Res<(Vec<Stage>, Vec<&'a str>)> {
-    let (mut v, mut all) = (vec![], vec![]);
+    let (mut v, mut all, mut track) = (vec![], vec![], Track::default());
     for (i, e) in list.iter().enumerate() {
         at_stage(i);
         let name = key_str(e.key)?;
@@ -174,16 +156,7 @@ pub(super) fn read_all<'a>(list: &[El<'a>], at: &At, at_stage: &dyn Fn(usize)) -
         }
         used::note(name);
         all.push(name);
-        if name == "$match" {
-            meta::knowing(0, || read(name, e, at, &mut v))?;
-        } else {
-            // only a projection is refused for asking for the key of a sort that is not there
-            let was = meta::known();
-            meta::set_known(if name == "$project" { was } else { was & !meta::FRESH });
-            read(name, e, at, &mut v)?;
-            meta::set_known(meta::known() | was & meta::FRESH);
-        }
-        know(name, v.last());
+        track.read(name, e, &mut v, |v| read(name, e, at, v))?;
     }
     Ok((v, all))
 }
@@ -197,6 +170,7 @@ pub fn parse_in(p: &El, at: &At, part: In) -> Res<Vec<Stage>> {
         list.iter().try_for_each(|e| if ALONE.contains(&key_str(e.key)?) { part.refuse(shown(key_str(e.key)?)) } else { Ok(()) })?;
     }
     let (v, all) = crate::language::slots::reading(p, matches!(part, In::Top | In::Union), |at_stage| read_all(&list, at, at_stage))?;
+    let text = |s: &Stage| matches!(s, Stage::Match(m) if m.has_text());
     if part == In::Fusion {
         return Ok(v);
     }
@@ -209,9 +183,8 @@ pub fn parse_in(p: &El, at: &At, part: In) -> Res<Vec<Stage>> {
         list.iter().try_for_each(within_facet)?;
     }
     placed(&all, at)?;
-    let text = |s: &Stage| matches!(s, Stage::Match(m) if m.has_text());
     if v.iter().skip(1).any(text) {
-        return err(17313, "$match with $text is only allowed as the first pipeline stage");
+        return err(17313, LATE_TEXT);
     }
     if part == In::Facet && v.first().is_some_and(text) {
         return err(40218, "query requires text score metadata, but it is not available");
@@ -338,9 +311,9 @@ pub(super) fn read(name: &str, e: &El, at: &At, v: &mut Vec<Stage>) -> Res<()> {
                 return err(40229, format!("expected an object as specification for $replaceRoot stage, got {}", type_name(e.t)));
             }
             fields(name, e.v, &[("newRoot", "t!")])?;
-            Stage::Root(expr::parse(&get(e.v, b"newRoot").unwrap_or(El::MISSING))?, if slots::on() { "" } else { "'newRoot' expression " })
+            Stage::Root(expr::parse(&get(e.v, b"newRoot").unwrap_or(El::MISSING))?, "'newRoot' expression ")
         }
-        "$replaceWith" => Stage::Root(expr::parse(e)?, if slots::on() { "" } else { "'replacement document' " }),
+        "$replaceWith" => Stage::Root(expr::parse(e)?, "'replacement document' "),
         "$sortByCount" => {
             match e.as_str() {
                 Some(s) if !s.starts_with('$') || s == "$" => return err(40148, "the sortByCount field must be defined as a $-prefixed path or an expression inside an object"),
@@ -386,12 +359,14 @@ pub(super) fn read(name: &str, e: &El, at: &At, v: &mut Vec<Stage>) -> Res<()> {
     v.push(s);
     Ok(())
 }
-/// A pipeline on another collection, which may only be left out when the pipeline brings its own documents.
-pub(super) fn nested(stage: &str, p: &El, from: Option<&str>, at: &At, part: In) -> Res<Vec<Stage>> {
+/// A pipeline on another collection, which may only be left out when the pipeline brings its own documents. Gives also what is known of
+/// all documents at its end.
+pub(super) fn nested(stage: &str, p: &El, from: Option<&str>, at: &At, part: In) -> Res<(Vec<Stage>, u8)> {
     if from.is_none() && !items(p)?.first().is_some_and(|e| e.key == b"$documents") {
         return err(PARSE, format!("{stage} stage without explicit collection must have a pipeline with $documents as first stage"));
     }
-    meta::knowing(0, || parse_in(p, &At { db: at.db, coll: from }, part))
+    let (v, known) = meta::ending(0, || parse_in(p, &At { db: at.db, coll: from }, part));
+    Ok((v?, known))
 }
 /// The collection a stage names must be one: gives the database's name when there is none.
 pub fn named<'a>(stage: &str, s: &'a str, at: &At) -> Res<&'a str> {

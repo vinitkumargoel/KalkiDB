@@ -9,7 +9,7 @@ const cluster = require("node:cluster"), http = require("node:http"), path = req
 const [, , what, port, how = "driver", a = 64, seconds = 1, processes = 1] = process.argv, N = 200_000;
 const { MongoClient } = require(how === "client" ? path.join(__dirname, "../../packages/client") : "mongodb");
 const doc = (i) => ({
-  _id: i, name: `user ${i}`, email: `user${i}@example.com`, group: i % 10_000, age: i % 80, active: i % 3 === 0, score: i * 1.5, created: new Date(1.7e12 + i * 1000),
+  _id: i, name: `user ${i}`, email: `user${i}@example.com`, group: i % 10_000, age: i % 80, active: i % 3 === 0, score: i * 1.5, created: new Date(1.7e12 + (i % 1e8) * 1000),
   tags: ["alpha", "beta", "gamma"], address: { street: `${i} Main Street`, city: `City ${i % 500}`, zip: 10_000 + (i % 9000) },
 });
 const any = (n) => Math.floor(Math.random() * n);

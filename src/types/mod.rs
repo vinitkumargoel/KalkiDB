@@ -1,6 +1,7 @@
 pub mod bson;
 pub mod build;
 pub mod collation;
+pub mod column;
 pub mod convert;
 pub mod convert_bin;
 pub mod date;

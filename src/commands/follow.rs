@@ -336,6 +336,8 @@ impl Stream {
         };
         self.token = t;
         let images = flags & IMAGES != 0;
+        let asked = images && (self.before != Full::Default || kind == UPDATE && matches!(self.full, Full::Available | Full::Required));
+        let now = if asked { db.log.whole(r) } else { None };
         let d = out.begin();
         if flags & TXN != 0
             && let Some(s) = p.session
@@ -361,19 +363,19 @@ impl Stream {
             describe(p.diff.unwrap_or(EMPTY), self.expanded, out);
         }
         if self.before != Full::Default && kind != INSERT {
-            match p.before.filter(|_| images) {
-                Some(b) => out.doc("fullDocumentBeforeChange", b),
+            match p.was(now.as_deref()).filter(|_| images) {
+                Some(b) => out.doc("fullDocumentBeforeChange", &b),
                 None if self.before == Full::Required => return if self.passed_over(out, d) { Ok(()) } else { no_image("fullDocumentBeforeChange", "pre-image", &n.ns, &id) },
                 None => out.raw(NULL, b"fullDocumentBeforeChange", &[]),
             }
         }
         if kind == UPDATE {
-            match self.full {
-                Full::Default => {}
-                Full::Lookup => looks.push(Look { end: out.len(), ns: n.ns.clone(), id: V::new(id.t, id.v), uuid: self.same.then_some(n.uuid) }),
-                _ if images => out.doc("fullDocument", r.data),
-                Full::Available => out.raw(NULL, b"fullDocument", &[]),
-                Full::Required => return if self.passed_over(out, d) { Ok(()) } else { no_image("fullDocument", "post-image", &n.ns, &id) },
+            match (self.full, &now) {
+                (Full::Default, _) => {}
+                (Full::Lookup, _) => looks.push(Look { end: out.len(), ns: n.ns.clone(), id: V::new(id.t, id.v), uuid: self.same.then_some(n.uuid) }),
+                (_, Some(d)) => out.doc("fullDocument", d),
+                (Full::Available, _) => out.raw(NULL, b"fullDocument", &[]),
+                (Full::Required, _) => return if self.passed_over(out, d) { Ok(()) } else { no_image("fullDocument", "post-image", &n.ns, &id) },
             }
         }
         out.end(d);

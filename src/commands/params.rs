@@ -127,7 +127,10 @@ impl Param {
         match self.name {
             "transactionLifetimeLimitSeconds" => txn::LIFETIME.store(n as u64, Relaxed),
             "maxTransactionLockRequestTimeoutMillis" => txn::LOCK_WAIT.store(n, Relaxed),
-            "minSnapshotHistoryWindowInSeconds" => mvcc::WINDOW.store(n as u64, Relaxed),
+            "minSnapshotHistoryWindowInSeconds" => {
+                mvcc::WINDOW.store(n as u64, Relaxed);
+                mvcc::ALWAYS.store(n > 0, Relaxed);
+            }
             _ => {}
         }
         SET.write().unwrap().insert(self.name, v);

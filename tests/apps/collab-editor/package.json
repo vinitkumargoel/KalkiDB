@@ -1,0 +1,1 @@
+{ "name": "collab-editor-check", "private": true, "type": "module", "dependencies": { "mongodb": "8.0.0" } }

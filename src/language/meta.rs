@@ -1,5 +1,5 @@
 //! What stages know about a document that is not in it, which `$meta` gives: scores.
-pub use crate::language::context::{ask, asking, known, knowing, set_known_meta as set_known};
+pub use crate::language::context::{ask, asking, ending, joined, known, knowing, lacking, set_joined, set_known_meta as set_known};
 use crate::types::bson::*;
 use crate::types::collation;
 use crate::base::err::*;
@@ -30,55 +30,70 @@ pub const ANY: u8 = SCORE | DETAILS | TEXT | GEO | SORT;
 pub const RECORD: u8 = 32;
 pub const INDEX: u8 = 64;
 pub const UNSORTED: &str = "cannot use sortKey $meta projection without a sort";
+/// How MongoDB begins an error in the first stages, which its query engine looks at first.
+const UNDECIDED: &str = "Failed to determine whether query system can provide a DISTINCT_SCAN grouping";
 /// Starts the name of a sort key that is not a field. No field name has it.
 const MARK: u8 = 0;
-const FOREIGN: &[u8] = b"foreign";
 
 thread_local! {
     /// What is known of the document now going through the stages: `{score, scoreDetails}`, or no bytes at all. Stages hand on documents
-    /// alone, and most of them know nothing of this. Only `with` changes it.
+    /// alone, and most of them know nothing of this. Only `with` changes it. A stage that hands on a document of its own making while
+    /// another goes through does so with `unknown`.
     static NOW: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
 }
 
 // ---- parsing ----
 
-fn missing<T>(what: &str) -> Res<T> {
+pub fn missing<T>(what: &str) -> Res<T> {
     err(40218, format!("query requires {what} metadata, but it is not available"))
 }
 const NAMES: [&str; 14] = ["timeseriesBucketMaxTime", "textScore", "geoNearDistance", "geoNearPoint", "sortKey", "score", "scoreDetails", "randVal", "recordId", "indexKey", "searchHighlights", "searchScoreDetails", "searchSequenceToken", "timeseriesBucketMinTime"];
-/// Which of the things known would give this one: all of them for what can be asked for anywhere.
-fn bits(name: &str) -> u8 {
-    match name {
-        "score" => SCORE | TEXT,
-        "scoreDetails" => DETAILS,
-        "textScore" => TEXT,
-        "geoNearDistance" | "geoNearPoint" => GEO,
-        "sortKey" => SORT,
-        "searchScore" | "vectorSearchScore" | "searchRootDocumentId" => 0,
-        _ => !0,
+/// Refuses to tell what no document has here, and notes when those of another pipeline lack it.
+fn needs(bits: u8, what: &'static str) -> Res<()> {
+    if known() & bits == 0 {
+        return missing(what);
     }
+    if joined() & bits == 0 {
+        crate::language::context::lack(what);
+    }
+    ask(bits);
+    Ok(())
+}
+/// The kinds that have a value only behind certain stages, and what the messages call them.
+fn told(name: &str) -> Option<(u8, &'static str)> {
+    Some(match name {
+        "score" => (SCORE, "score"),
+        "scoreDetails" => (DETAILS, "scoreDetails"),
+        "textScore" => (TEXT, "text score"),
+        "geoNearDistance" => (GEO, "$geoNear distance"),
+        "geoNearPoint" => (GEO, "$geoNear point"),
+        // nothing here gives these
+        "searchScore" => (0, "$search score"),
+        "vectorSearchScore" => (0, "$vectorSearch score"),
+        "searchRootDocumentId" => (0, "$search root document id"),
+        _ => return None,
+    })
+}
+/// Is this one of the kinds that need a stage before, where nobody checks that there was one?
+fn untold(name: &str) -> bool {
+    known() & UNTOLD != 0 && if name == "sortKey" { known() & SORT == 0 } else { told(name).is_some_and(|t| known() & t.0 == 0) }
 }
 /// The argument of a `$meta` expression.
 pub fn parse(e: &El) -> Res<Ex> {
     let Some(name) = e.as_str() else { return err(17307, "$meta only supports string arguments") };
-    if known() & UNTOLD != 0 && known() & bits(name) == 0 && bits(name) != !0 {
+    if untold(name) {
         return Ok(Ex::Const(V::new(MISSING, b"")));
     }
+    if let Some((bits, what)) = told(name) {
+        needs(bits, what)?;
+    }
     match name {
-        "score" if known() & (SCORE | TEXT) == 0 => return missing("score"),
-        "scoreDetails" if known() & DETAILS == 0 => return missing("scoreDetails"),
-        "textScore" if known() & TEXT == 0 => return missing("text score"),
-        "searchScore" => return missing("$search score"),
-        "vectorSearchScore" => return missing("$vectorSearch score"),
-        "geoNearDistance" if known() & GEO == 0 => return missing("$geoNear distance"),
-        "geoNearPoint" if known() & GEO == 0 => return missing("$geoNear point"),
-        "geoNearDistance" | "geoNearPoint" => ask(GEO),
-        "textScore" | "score" | "scoreDetails" => ask(TEXT & known()),
-        "searchRootDocumentId" => return missing("$search root document id"),
+        // without a stage that gives scores it is that of the text
+        "score" => ask(TEXT & known()),
         "stream" => return err(9692105, "Unsupported $meta field: stream"),
         "sortKey" if known() & SORT == 0 && known() & (FIND | FRESH) != 0 => {
-            let place = if known() & FIND != 0 { "" } else { "Failed to determine whether query system can provide a DISTINCT_SCAN grouping :: caused by :: " };
-            return err(BAD_VALUE, format!("{place}{UNSORTED}"));
+            let e = Err { code: BAD_VALUE, msg: UNSORTED.into(), extra: vec![] };
+            return Err(if known() & FIND != 0 { e } else { e.inside(UNDECIDED) });
         }
         "sortKey" if known() & SORT == 0 => return Ok(Ex::Const(V::own(ARRAY, EMPTY.to_vec()))),
         "sortKey" => ask(SORT),
@@ -94,24 +109,20 @@ pub fn parse(e: &El) -> Res<Ex> {
 /// The sort key for `{field: {$meta: ...}}`.
 pub fn sort_path(m: &El) -> Res<Path> {
     let by = |s: &str| Ok(Path { s: s.into(), segs: vec![s.as_bytes().into()] });
-    if matches!(m.as_str(), Some("score" | "textScore")) {
-        ask(TEXT & known());
-    }
-    let missed = |n: &str| matches!(n, "score" | "textScore" | "geoNearDistance" | "searchScore" | "vectorSearchScore") && known() & bits(n) == 0;
-    match m.as_str() {
-        // nor has any of these there
-        Some(n) if known() & UNTOLD != 0 && missed(n) => by("\0randVal"),
-        Some("score") if known() & (SCORE | TEXT) != 0 => by("\0score"),
-        Some("textScore") if known() & TEXT != 0 => by("\0textScore"),
-        Some("geoNearDistance") if known() & GEO != 0 => {
-            ask(GEO);
-            by("\0geoNearDistance")
+    if let Some((bits, what)) = m.as_str().and_then(told).filter(|t| t.0 != DETAILS && t.1 != "$geoNear point" && t.1 != "$search root document id") {
+        if m.as_str().is_some_and(untold) {
+            // nor has any document this
+            return by("\0randVal");
         }
-        Some("score") => missing("score"),
-        Some("textScore") => missing("text score"),
-        Some("searchScore") => missing("$search score"),
-        Some("vectorSearchScore") => missing("$vectorSearch score"),
-        Some("geoNearDistance") => missing("$geoNear distance"),
+        needs(bits, what).map_err(|e| if known() & FRESH != 0 { e.inside(UNDECIDED) } else { e })?;
+    }
+    match m.as_str() {
+        Some("score") => {
+            ask(TEXT & known());
+            by("\0score")
+        }
+        Some("textScore") => by("\0textScore"),
+        Some("geoNearDistance") => by("\0geoNearDistance"),
         // no document has such a number, so they are all the same
         Some("randVal") => by("\0randVal"),
         _ => err(31138, format!("Illegal $meta sort: {}", crate::language::args::shown_field(m))),
@@ -120,34 +131,25 @@ pub fn sort_path(m: &El) -> Res<Path> {
 
 // ---- running ----
 
-/// What `$meta` gives. Documents of another collection may come without a score.
+/// What `$meta` gives: missing for a document that came without it.
 pub fn value(name: &str) -> Res<V<'static>> {
     if name.starts_with("$$") {
         return err(51144, format!("Builtin variable '{name}' is not available"));
     }
-    // it may be the document around a sub-pipeline of which it tells something
-    crate::base::work::chance();
-    let v = NOW.with_borrow(|m| get(m, name.as_bytes()).map(|e| V::of(e).owned()));
-    match v {
-        None if matches!(name, "score" | "scoreDetails") && is_foreign() => missing(name),
-        None if name == "textScore" && is_foreign() => missing("text score"),
-        None if name.starts_with("geoNear") && is_foreign() => missing(if name == "geoNearPoint" { "$geoNear point" } else { "$geoNear distance" }),
-        v => Ok(v.unwrap_or(V::new(MISSING, b""))),
-    }
+    Ok(told_now(name.as_bytes()))
 }
-/// Did the document come from the collection of a `$unionWith`?
-fn is_foreign() -> bool {
-    NOW.with_borrow(|m| get(m, FOREIGN).is_some())
+fn told_now(name: &[u8]) -> V<'static> {
+    // it is not in the document, so nobody may take the document's fields for all that a result comes from
+    crate::base::work::chance();
+    NOW.with_borrow(|m| get(m, name).map(|e| V::of(e).owned())).unwrap_or(V::new(MISSING, b""))
 }
 /// The value to sort by when the name is one from `sort_path`.
 pub fn sorted_by(seg: &[u8]) -> Option<V<'static>> {
-    let name = seg.strip_prefix(&[MARK])?;
-    crate::base::work::chance();
-    Some(NOW.with_borrow(|m| get(m, name).map(|e| V::of(e).owned())).unwrap_or(V::new(MISSING, b"")))
+    seg.strip_prefix(&[MARK]).map(told_now)
 }
 /// What a filter tells the parts after it.
 pub fn of_filter(m: &M) -> u8 {
-    (if m.has_text() { TEXT } else { 0 }) | (if m.near().is_some() { GEO } else { 0 })
+    (if m.has_text() { TEXT | SCORE } else { 0 }) | (if m.near().is_some() { GEO } else { 0 })
 }
 /// What is known of the document now going through.
 pub fn now() -> Vec<u8> {
@@ -163,6 +165,10 @@ pub fn with<T>(meta: Vec<u8>, f: impl FnOnce() -> T) -> T {
     }
     let _back = Back(NOW.replace(meta));
     f()
+}
+/// Runs them on a document that nothing is known of: a stage made it, or another pipeline begins.
+pub fn unknown<T>(f: impl FnOnce() -> T) -> T {
+    with(vec![], f)
 }
 /// Writes what is known after the document it belongs to, for a stage that holds documents back.
 pub fn keep(o: &mut Vec<u8>) {
@@ -197,12 +203,14 @@ pub fn keep_apart(o: &mut Vec<u8>) {
         o.extend_from_slice(EMPTY);
     }
 }
-/// Runs the stages that follow with more known of the document.
+/// Runs the stages that follow with more known of the document. What it says anew takes the place of what was known.
 pub fn also<T>(more: impl FnOnce(&mut Vec<u8>), f: impl FnOnce() -> T) -> T {
     let mut o = vec![];
     let a = o.begin();
-    NOW.with_borrow(|m| if !m.is_empty() { iter(m).for_each(|e| o.el(&e)) });
     more(&mut o);
+    let mut old = vec![];
+    NOW.with_borrow(|m| iter(m).filter(|e| !elements(&o[a + 4..]).any(|n| n.key == e.key)).for_each(|e| old.el(&e)));
+    o.extend_from_slice(&old);
     o.end(a);
     with(o, f)
 }
@@ -267,9 +275,4 @@ pub fn sort_values(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()
     }
     o.end(a);
     Ok(())
-}
-
-/// Marks a document of a `$unionWith`, which has no scores to give.
-pub fn foreign(o: &mut Vec<u8>) {
-    o.bool("foreign", true);
 }

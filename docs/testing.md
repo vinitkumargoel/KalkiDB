@@ -28,6 +28,7 @@ The programs are in folders by what they are about. `tests/common` has what they
 | `tests/harness/run.py` | runs cases for each of MongoDB's features on both, compares the answers and counts how many match ([how to use it and add cases](../tests/harness/README.md)) |
 | `tests/drivers/run.py` | the same program with eight of MongoDB's drivers and mongoose, and with old versions of three of them ([more](../tests/drivers/README.md)) |
 | `tests/apps/shadow.py` | stands between an application and MongoDB, sends every command to KalkiDB too and compares the answers ([how](../tests/apps/README.md)) |
+| `tests/apps/sensormon/` | sensor monitoring on both, with random reports, kills and expiry; `buckets.py` sends random time series there and back as mongodump and mongorestore do ([how, and what it found](../tests/apps/sensormon/README.md)) |
 | `tests/apps/ticketing/` | a ticket sale by many processes on both, while connections are cut and servers killed ([how, and what it found](../tests/apps/ticketing/README.md)) |
 | `tests/apps/workflow/` | a workflow engine on both, whose workers, servers and network are broken at random; every step is checked afterwards ([how, and what it found](../tests/apps/workflow/README.md)) |
 | `tests/documentdb/suites.py` | runs DocumentDB's 62,000 driver tests and FerretDB's 130,000 checks, which other people wrote ([how](../tests/documentdb/README.md)) |
@@ -97,7 +98,8 @@ Kills, power cuts, failing disks, damaged files, and data of other versions.
 | --- | --- |
 | `tests/disk/crash.py` | kills the server or cuts its power (`powercut.c`), also on a disk that is slow to flush, and checks every confirmed write, and every index that a client was told of |
 | `tests/disk/smallchanges.py` | small changes in large documents, beside replacements, deletes and cleaning: every document must be right by `_id`, in a scan and by indexes, also after stops, kills, power cuts and repairs, with `--compress`, and with `ENDS=stop` after normal stops only |
-| `tests/disk/smallset.py` | the same changes in a replica set whose members are killed, frozen, emptied and elected: all members, a change stream and snapshots must show the right documents, also after changes that never reached a majority are undone |
+| `tests/disk/smallset.py` | the same changes in a replica set whose members are killed, frozen, emptied and elected: all members, a change stream, with pre- and post-images or without, and snapshots must show the right documents, also after changes that never reached a majority are undone |
+| `tests/disk/mixedimages.py` | pre- and post-images in a set that has a member of a version from before December 30, 2026 (it takes both binaries): all are right, that member gets whole documents, and it refuses data files that it can't read |
 | `tests/disk/mixedset.py` | a member of an older version, which doesn't know records of small changes, in a set of newer ones |
 | `tests/disk/saved.py` | what a start takes from disk (`*.idx`, `start`) must say what indexes built from the documents say, also with damaged, old and swapped files, a disk that returns other bytes, and backups made under load |
 | `tests/disk/stall.py` | the disk stands still for a while (`stall.c`): clients that read must go on, and every confirmed write must be there |

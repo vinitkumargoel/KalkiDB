@@ -48,13 +48,22 @@ wildcard indexes and covered queries.
 | Compound wildcard | `explain` writes the key in another way |
 | Collation | a duplicate key error shows the plain value of a document, not the encoded one |
 | Covered queries | with an index forced by `hint`, `{"a.b": {$gte: MinKey}}` leaves out some documents that MongoDB returns |
-| Time series | order of fields, and the type of one `ok` |
+| Time series | order of fields, the type of one `ok`, and [no buckets](#time-series-have-no-buckets) |
 | Default collation of a collection | the same difference in duplicate key errors |
 | SCRAM-SHA-256 | an unknown user is refused one step later in the exchange |
 | Replication | building an index is an entry of its own in the oplog |
 | Sharding | order of fields in an upserted or merged document, order of documents that a sort calls equal, and one error code |
 | `mongosh` | the sharding helpers |
 | `mongostat` | no `dirty` and `used` columns: there is no cache for them to describe |
+
+### Time series have no buckets
+
+MongoDB stores up to 1,000 readings of a time series together, in a bucket. KalkiDB stores each reading by itself and compresses the data files instead ([how](compression.md#time-series)). Clients notice this only here:
+
+- **`mongodump` and `mongorestore`** copy buckets (`rawData: true`). KalkiDB makes them for whoever reads that way, and takes them apart when they are written, so backups go from MongoDB to KalkiDB, from KalkiDB to MongoDB and back
+  with all readings. `find`, `aggregate`, `count`, `distinct` and `insert` know `rawData`. To change, delete or explain buckets is refused with code 72, as is `listIndexes` with `rawData`.
+- **Changing the metadata of very many readings** (`updateMany` on the `metaField`) takes as long as in an ordinary collection, about 3 seconds for a million readings, and deleting half of them 0.7. MongoDB changes whole buckets, in 0.1 and 0.2 seconds.
+- **`collStats`** has no numbers about buckets, such as `bucketCount`.
 
 ### Small things that MongoDB's own tests look at
 
@@ -77,6 +86,10 @@ These were found by running MongoDB's and DocumentDB's test suites ([how](testin
 - **Words of errors:** codes and texts are MongoDB's, but some texts leave out what only tells of its insides: the dump of the query in an error about a `hint`, and
   how far the scan of a failed index build got. `updateUser` that is not allowed shows `customData` as `"xxx"`, because errors end up in logs.
 - **Time series:** `findAndModify` works with retryable writes too, where MongoDB refuses it.
+- **The score of a text in `$redact`:** `$redact` and the stages behind it can read `{$meta: "textScore"}`. In MongoDB it is silently missing there
+  when no stage before `$redact` asked for it, so that a `$redact` by the score drops everything.
+- **The locale `zh@collation=stroke`:** always works. MongoDB takes it only until somebody uses `zh_Hant`, which is the same order, and refuses it
+  from then on, until it is started again.
 - **Numbers:** a decimal `NaN` may come back without its minus sign.
 - **Not there:** `splitVector`, `$listCachedAndActiveUsers`, `local.startup_log`, tables of MongoDB's internals such as `$_internal...` stages, and
   the commands for Queryable Encryption's upkeep (`compactStructuredEncryptionData`).

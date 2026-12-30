@@ -18,6 +18,7 @@ There is nothing to set up. Columns are made when they pay off, follow every wri
 - `$facet` at the start of a pipeline or after such a `$match`, if each of its pipelines begins with such a `$group`, with a `$count`, or with a `$sort` and a `$limit` of up to 1,000. All of them go through the columns together, so they see the same documents. For the `$sort` only documents are read that may be among those it wants
 - two `$group` in a row that count different pairs, such as customers by month: `{_id: {month: ..., customer: "$customer"}}` and then `{_id: "$_id.month", n: {$sum: 1}}`, where one field of the pair
   holds whole numbers that lie close together, in all documents of the same type. The first may have no accumulators, the second only adds up whole numbers that are the same each time, and its key takes parts of the pair as they are
+- `$group` by a field of whole numbers that lie close together, such as a customer's, if a `$sort` by the `_id`, a sum, an average or a count and a `$limit` of up to 1,000 follow, or another `$group` that only looks at the counts. The groups that are not needed are never made
 - a sort with a `limit`, by one field, or by one and then another
 - `distinct`
 

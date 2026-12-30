@@ -31,6 +31,7 @@ The server:
   --columnMemory <n>  megabytes for columns: copies of the fields that queries over whole collections ask for, which make these many
                      times as fast (docs/columns.md). 0 for none (default: an eighth of the memory)
   --compress         have full data files compressed in the background (docs/compression.md)
+  --no-compress      don't, not even those of time series, so that older versions can open them
   --auth             require users to sign in
   --dashboard <address:port>  where the web dashboard is (default: 127.0.0.1, 1000 above --port: http://localhost:28017), or off;
                      opening it to other machines needs --auth
@@ -116,6 +117,8 @@ pub struct Options {
     pub tls: tls::Options,
     /// Full data files are compressed in the background.
     pub compress: bool,
+    /// Not even those of time series are.
+    pub plain: bool,
     /// In bytes, as the next two.
     pub column_memory: Option<u64>,
     pub index_memory: Option<u64>,
@@ -164,6 +167,7 @@ impl Options {
             root,
             tls: tls::Options::default(),
             compress: false,
+            plain: false,
             column_memory: None,
             index_memory: None,
             reply_memory: None,
@@ -231,6 +235,7 @@ impl Options {
             }
             "--auth" => self.auth = true,
             "--compress" => self.compress = true,
+            "--no-compress" => self.plain = true,
             "--logDir" => self.log_dir = Some(val()),
             "--logSize" => self.log_mb = Some(number(&val(), |n| (10..1 << 20).contains(n), "--logSize needs a number of megabytes from 10")),
             "--slowms" => self.slow_ms = number(&val(), |n| (0..=3_600_000).contains(n), "--slowms needs a number of milliseconds up to 3600000"),
@@ -299,6 +304,9 @@ impl Options {
         }
         if router && self.compress {
             quit("--configdb and --compress cannot be given together: a router keeps no data");
+        }
+        if self.compress && self.plain {
+            quit("--compress and --no-compress cannot be given together");
         }
         if self.compress && !sys::COMPRESSES {
             quit("--compress is not available on this system yet");

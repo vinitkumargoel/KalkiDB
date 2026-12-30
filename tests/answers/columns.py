@@ -138,9 +138,18 @@ def query(kinds):
             if k == 5 and R.random() < 0.3: return R.choice([[{"$limit": 3}], [{"$match": leaf(kinds)}, {"$count": "n"}], [{"$sort": {"a": 1}}, {"$project": {"a": 1}}], []])
             return [{"$sort": sort()}] + R.choice([[], [{"$skip": R.randrange(1, 30)}]]) + [{"$limit": R.randrange(1, 12)}] + R.choice([[], [{"$project": {"a": 1, "o": 1}}]])
         return ("aggregate", R.choice([[], [{"$match": f}]]) + [{"$facet": {f"p{i}": part() for i in range(R.choice([1, 2, 3, 5]))}}], {})
+    def crowd():
+        """A $group by whole numbers, mostly, of which the next stage wants a few groups or only what their counts are."""
+        some = [n for n in NAMES if not kinds[n][1] and all(isinstance(kinds[n][0](), int) for _ in range(9))] + ["_id"]; W = lambda: "$" + R.choice(some) if R.random() < .8 else F()
+        num = lambda: R.choice([{"$sum": 1}, {"$sum": R.choice([-2, 0, Int64(3), 1 << 40, 1.5])}, {"$count": {}}]); a = {f"n{i}": R.choice([num, num, lambda: {R.choice(["$sum", "$avg"]): W()}, lambda: {R.choice(["$sum", "$avg"]): F()}, acc] if R.random() < .5 else [num])() for i in range(R.randrange(1, 4))}
+        if R.random() < .5: then = [{"$sort": {n: R.choice([1, -1]) for n in dict.fromkeys(R.sample([*a, "_id"], R.choice([1, 2])) + ["_id"])}}] + R.choice([[], [], [{"$skip": R.randrange(1, 9)}]]) + [{"$limit": R.randrange(1, 12)}]
+        else:
+            N = lambda: "$" + R.choice(list(a) * 6 + ["_id", "none", "n0.x"]); key = R.choice([N, N, N, lambda: None, lambda: {"x": N()}, lambda: {"$mod": [N(), 3]}, lambda: {"$type": N()}, lambda: {"$divide": [7, {"$subtract": [N(), 2]}]}])()
+            then = [{"$group": {"_id": key, **{f"m{i}": R.choice([num, lambda: {R.choice(["$sum", "$avg", "$min", "$max", "$avg", "$first", "$push"]): N()}])() for i in range(R.randrange(3))}}}] + R.choice([[], [{"$sort": {"_id": 1}}]])
+        return ("aggregate", R.choice([[], [], [{"$match": f}]]) + [{"$group": {"_id": W(), **a}}] + then, {})
     def top(): return ("aggregate", [{"$match": f}, {"$sort": sort()}] + R.choice([[], [{"$limit": R.randrange(1, 9)}]]) + R.choice([[], [{"$project": {"a": 1, "o": 1}}]]), {})
     return R.choice([lambda: ("find", f, None, R.choice([0, 0, 1, 5]), R.choice([0, 0, 3]))] * 2 + [lambda: ("find", f, sort(), R.choice([0, 1, 3, 10, 40]), R.choice([0, 0, 0, 4]))] * 3 + [lambda: ("count", f, R.choice([{}, {}, {}, {"limit": 5}, {"skip": 3}]))] * 3
-                    + [lambda: ("distinct", R.choice(NAMES + ["o"]), f)] * 2 + [group] * 6 + [unwound] * 3 + [pairs] * 2 + [facet] * 3 + [top])()
+                    + [lambda: ("distinct", R.choice(NAMES + ["o"]), f)] * 2 + [group] * 6 + [unwound] * 3 + [pairs] * 2 + [crowd] * 4 + [facet] * 3 + [top])()
 def write(cs, kinds, n, ids):
     r = R.random()
     if r < 0.4: ops = [pymongo.ReplaceOne({"_id": i}, doc(i, kinds), upsert=True) for i in (R.choice(ids) for _ in range(R.choice([1, 3, 30])))]

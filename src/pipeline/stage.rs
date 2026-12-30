@@ -1,6 +1,6 @@
 //! The stages of a pipeline, as they are written: what each reads, writes and needs.
 use crate::base::{cluster_part::{self, Part}, err::*, work::Mem};
-use crate::language::{acc::AccDef, expr::{self, Ex, SortSpec}, project::Proj, query::M};
+use crate::language::{acc::AccDef, expr::{self, Ex, SortSpec}, meta, project::Proj, query::M};
 use crate::types::bson::*;
 use std::any::Any;
 use crate::pipeline::{elsewhere::Given, env::Env, groups::Key, memo::Memo, parse::At, stages::lookup::Lookup, stages::unwind::Unwind};
@@ -15,7 +15,6 @@ pub enum Stage {
     Skip(i64),
     Count(String),
     Unwind(Unwind),
-    /// The expression, and what messages call it.
     /// $replaceRoot, and what messages call the new document: nothing in the newer engine, see `slots`.
     Root(Ex, &'static str),
     Lookup(Box<Lookup>),
@@ -77,6 +76,10 @@ pub trait Step: Any + Send + Sync {
     }
     /// What `$meta` in later stages wants to know of the documents.
     fn asks(&self) -> u8 {
+        0
+    }
+    /// What `$meta` can tell of its documents that it could not before. What becomes of the rest is in `known.rs`.
+    fn tells(&self) -> u8 {
         0
     }
     /// The rights it needs: database, collection and action.
@@ -147,6 +150,14 @@ impl Stage {
     /// Does it make its own documents?
     pub fn source(&self) -> bool {
         matches!(self, Stage::Source(..)) || matches!(self, Stage::Step(s) if s.source())
+    }
+    /// What `$meta` can tell of its documents that it could not before.
+    pub(super) fn tells(&self) -> u8 {
+        match self {
+            Stage::Match(m) => meta::of_filter(m),
+            Stage::Step(s) => s.tells(),
+            _ => 0,
+        }
     }
     pub(super) fn bind(&mut self, vars: &[(String, V<'static>)]) {
         match self {

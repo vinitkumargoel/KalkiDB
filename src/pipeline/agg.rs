@@ -106,7 +106,10 @@ impl Agg {
         if let Some(g) = stages.first_mut().and_then(Stage::step_mut::<GeoNear>) {
             let d = coll.as_ref().map(|c| c.look()).transpose()?;
             let o = coll.as_ref().map(|c| c.options());
-            q.filter = g.look_for(d.as_deref(), o.as_ref().and_then(|o| o.series.as_ref()), &format!("{}.{}", env.dbname, from.unwrap_or("")))?;
+            let near = g.look_for(d.as_deref(), o.as_ref().and_then(|o| o.series.as_ref()), &format!("{}.{}", env.dbname, from.unwrap_or("")))?;
+            // a shard's own filter came before, for documents that belong to another by now
+            let ours = std::mem::replace(&mut q.filter, M::True);
+            q.filter = M::And(near.conjuncts().iter().chain(ours.conjuncts()).cloned().collect());
             if let Some(Stage::Limit(n)) = stages.get(1) {
                 q.limit = *n;
             }
@@ -182,6 +185,10 @@ impl Agg {
     }
     /// Reads input until at least `want` more documents are ready or all is read.
     fn fill(&mut self, env: &mut Env, want: usize) -> Res<()> {
+        // another pipeline's document may be on its way around this one, and what is known of it is not for here
+        meta::unknown(|| self.filled(env, want))
+    }
+    fn filled(&mut self, env: &mut Env, want: usize) -> Res<()> {
         if env.run.on_disk && env.reader().is_none() {
             self.pipe.may_spill();
         }
@@ -235,6 +242,9 @@ impl Agg {
     /// Gives back what the results so far took, before the cursor waits for its client.
     pub fn rest(&mut self) {
         self.pipe.ops.iter().for_each(|o| o.s.rest());
+        if let Some(f) = &mut self.feed {
+            f.rest();
+        }
         if self.done {
             self.joins();
         }

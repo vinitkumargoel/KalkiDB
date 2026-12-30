@@ -35,6 +35,10 @@ struct Reading {
     no_where: Cell<Option<&'static str>>,
     /// What the stages read so far tell the next one, and what the parts read so far ask for: bits of `meta.rs`.
     known: Cell<u8>,
+    /// What those have that came in from other pipelines just before: `known` holds for the others alone.
+    joined: Cell<u8>,
+    /// What was asked for and they lack.
+    lacks: Cell<Option<&'static str>>,
     asked: Cell<u8>,
 }
 /// What of it has memory of its own. It is not in [`Reading`], because a thread must ask before each look at such a value whether it has been
@@ -59,6 +63,8 @@ thread_local! {
             slots: Cell::new(false),
             no_where: Cell::new(Some(NO_WHERE)),
             known: Cell::new(0),
+            joined: Cell::new(!0),
+            lacks: Cell::new(None),
             asked: Cell::new(0),
         }
     };
@@ -191,7 +197,26 @@ pub fn set_known_meta(what: u8) {
 }
 /// Reads a part whose documents carry only what `what` says.
 pub fn knowing<T>(what: u8, f: impl FnOnce() -> T) -> T {
-    during(|r| &r.known, what, f).0
+    ending(what, f).0
+}
+/// Gives also what all documents carry at its end.
+pub fn ending<T>(what: u8, f: impl FnOnce() -> T) -> (T, u8) {
+    let (((t, _), joined), known) = during(|r| &r.known, what, || during(|r| &r.joined, !0, || during(|r| &r.lacks, None, f)));
+    (t, known & joined)
+}
+pub fn joined() -> u8 {
+    READING.with(|r| r.joined.get())
+}
+pub fn set_joined(what: u8) {
+    READING.with(|r| r.joined.set(what));
+}
+/// Notes that documents of another pipeline come without this. The first that is missing counts.
+pub fn lack(what: &'static str) {
+    READING.with(|r| r.lacks.set(r.lacks.get().or(Some(what))));
+}
+/// Takes the note.
+pub fn lacking() -> Option<&'static str> {
+    READING.with(|r| r.lacks.take())
 }
 /// Gives also what the part it reads asks for.
 pub fn asking<T>(f: impl FnOnce() -> Res<T>) -> Res<(T, u8)> {

@@ -9,6 +9,10 @@ pub struct Union {
     pub(in crate::pipeline) from: String,
     pub(in crate::pipeline) pipe: Vec<Stage>,
     pub(in crate::pipeline) far: Option<Box<Given>>,
+    /// What is known of all its documents, what is asked of them, and what is asked for though they lack it: see `known.rs`.
+    pub(in crate::pipeline) gives: u8,
+    pub(in crate::pipeline) asks: u8,
+    pub(in crate::pipeline) lacks: Option<&'static str>,
 }
 impl Step for Union {
     fn copy(&self) -> Box<dyn Step> {
@@ -34,14 +38,14 @@ impl Step for Union {
         sink(doc, env)
     }
     fn end(&mut self, _: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<()> {
+        if let Some(what) = self.lacks {
+            return meta::missing(what);
+        }
         let _deep = Deep::enter()?;
         let e = env.as_mut().unwrap();
         if let Some(f) = &self.far {
             let mut a = f.open(e, &self.from)?;
-            return a.run(e, &mut |d, e| {
-                let mut e = Some(e.again());
-                if f.scored() { meta::also(meta::foreign, || sink(d, &mut e)) } else { sink(d, &mut e) }
-            });
+            return a.run(e, &mut |d, e| sink(d, &mut Some(e.again())));
         }
         let mut a = Agg::open(e, Some(&self.from), self.pipe.clone(), None, &mut nothing)?;
         a.run(e, &mut |d, e| sink(d, &mut Some(e.again())))
@@ -65,10 +69,10 @@ pub(in crate::pipeline) fn union(e: &El, at: &At) -> Res<Stage> {
         return err(PARSE, format!("{NAME} stage without explicit collection must have a pipeline with $documents as first stage"));
     }
     let from = from.map(|s| named(NAME, s, at)).transpose()?;
-    let (mut stages, asked) = pipe.map_or(Ok((vec![], 0)), |p| meta::asking(|| nested(NAME, &p, from, at, In::Union)))?;
+    let ((mut stages, gives), asked) = pipe.map_or(Ok(((vec![], 0), 0)), |p| meta::asking(|| nested(NAME, &p, from, at, In::Union)))?;
     if let Some(p) = &pipe {
         mark(p, &mut stages)?;
     }
     told::place(&mut stages, asked);
-    Ok(Stage::of(Union { from: from.unwrap_or("").into(), pipe: stages, far: far(pipe) }))
+    Ok(Stage::of(Union { from: from.unwrap_or("").into(), pipe: stages, far: far(pipe), gives, asks: 0, lacks: None }))
 }

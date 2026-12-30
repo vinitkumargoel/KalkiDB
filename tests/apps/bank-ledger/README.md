@@ -51,7 +51,7 @@ questions with an answer each, and the error follows from both as in MongoDB. `c
 
 - **Fixed since:** an insert of an `_id` that others had deleted and inserted again got `112` instead of `11000`, or waited for their transaction if it was still open.
 - **Reads of the past need a first one.** `atClusterTime` a moment ago fails with `239 SnapshotTooOld` until somebody has made a snapshot read, where MongoDB answers. This is [known](../../../docs/replication.md#not-the-same-as-mongodb).
-  A bank that wants "the balance as of 5 minutes ago" will meet it. (`edges` asks once first, so it does not count this)
+  A bank that wants "the balance as of 5 minutes ago" will meet it, unless it starts the servers with `--setParameter minSnapshotHistoryWindowInSeconds=300`: then the past is kept from the start. (`edges` asks once first, so it does not count this)
 - **An index made after a snapshot** can be named in `hint` in that transaction, where MongoDB refuses. The answer is right.
 - **Words of errors:** `src/compare.js` leaves out the name of the storage engine in write conflicts, and `Plan executor error during update :: caused by ::`, which some
   updates lacked at the time (fixed since).

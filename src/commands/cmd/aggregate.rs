@@ -10,7 +10,7 @@ use crate::commands::rights::On;
 use crate::engine::exec::find_any;
 use crate::language::query::M;
 use crate::language::args::fields;
-use crate::pipeline::{agg::Agg, parse::{self, At}, stage::{Need, Stage}, stages::told as asked};
+use crate::pipeline::{agg::Agg, buckets::Buckets, parse::{self, At}, stage::{Need, Stage}, stages::told as asked};
 use crate::sharding::shard;
 use crate::storage::store::{Coll, Db};
 use crate::types::collation;
@@ -172,6 +172,13 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     let ours = shard::narrow(M::True);
     if made.is_none() && !matches!(ours, M::True) && !stages.first().is_some_and(Stage::source) {
         stages.insert(0, Stage::Match(ours));
+    }
+    if cx.raw()
+        && !stages.first().is_some_and(Stage::source)
+        && let Some(c) = &coll
+        && let Some(b) = Buckets::of(&srv.db, c, shard::narrow(M::True), &mut cx.run)?
+    {
+        return Ok((Agg::follow(Box::new(b), stages)?, ns));
     }
     let mut env = srv.env(&mut cx.run, cx.db);
     let a = Agg::open(&mut env, from, stages, hint(body)?, &mut |_, _| Ok(made.take().unwrap_or_default())).map_err(|e| e.sorting("aggregate", &ns))?;
