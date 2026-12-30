@@ -40,7 +40,9 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 - `local.oplog.rs` is not stored. A read of it walks the log and writes each record or group as the entry MongoDB would show.
 - A change stream walks the same log up to the commit point. A resume token holds the optime and the place within its transaction, so it stays
   good across restarts and on other members, for as long as the log goes back.
-- An update records which paths its operators wrote to, so that `updateDescription` names them as MongoDB does.
+- The operators of an update note what they do while they do it, and the log keeps that, so that `updateDescription` tells it as MongoDB does. Comparing the
+  document before and after would miss a write that gives the same value, the items that an array filter took without changing them, and the order of the
+  work. Only what a pipeline did is found by comparing, as in MongoDB (`src/language/update/told.rs`).
 - A reader that waits costs nothing until a write arrives: its connection sleeps, and the write that makes something safe rings it. New records are read
   once for all change streams (`src/network/news.rs`), and only those look that a record may concern: by its collection or database, or all of them after a change of the
   catalog. The place and the resume token of the others move on when their wait ends. Tailable cursors look when their collection has changed.

@@ -20,9 +20,26 @@ impl Op {
     pub(super) fn strict(&self) -> bool {
         matches!(self, Op::Pull(..) | Op::PullAll(_) | Op::Pop(_))
     }
+    /// Has it only put items at the end of the array `old`, so that the oplog tells no more than those? Says how many there were.
+    pub(super) fn adds(&self, old: &El, new: &V) -> Option<usize> {
+        let n = if old.t == ARRAY { iter(old.v).count() } else { return None };
+        let end = match self {
+            Op::AddToSet(_) => true,
+            Op::Push { each, sort: None, pos, .. } => {
+                // not when it fills an empty one, was told this very place, or $slice took items away
+                n > 0 && pos.is_none_or(|p| p > n as i64) && iter(&new.b).count() == n + each.len()
+            }
+            _ => false,
+        };
+        end.then_some(n)
+    }
     pub(super) fn apply(&self, cx: &Cx, old: Option<El>, way: &Way) -> Res<Option<V<'static>>> {
         Ok(Some(match self {
             Op::Set(v) => v.clone(),
+            Op::Moved(v) => {
+                cx.forced.set(true); // also when the field had this value
+                v.clone()
+            }
             Op::Unset | Op::Rename(_) => {
                 cx.forced.set(true); // even a null in an array
                 return Ok(None);
@@ -115,6 +132,8 @@ fn push(each: &[V<'static>], slice: Option<i64>, sort: Option<&SortSpec>, pos: O
     };
     if !each.is_empty() || sort.is_some() && !v.is_empty() {
         cx.forced.set(true);
+    } else if sort.is_some() {
+        cx.named.set(true); // sorting nothing is no change, but an update that also does something else tells of it
     }
     let at = match pos {
         None => v.len(),

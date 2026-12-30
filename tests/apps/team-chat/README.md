@@ -24,11 +24,13 @@ node bugs.js                                           # what was found, each as
 
 **1. An event names a smaller path than MongoDB's.** When `$[]` or `$[r]` matches several elements but changes only one, MongoDB tells the
 whole element (`reactions.1`) and KalkiDB the field in it (`reactions.1.users.0`). Whoever applies the event gets the same document, but a stream with a `$match` on such a path misses it.
-`how` in `src/storage/oplog.rs` counts the elements that are not as before. MongoDB counts those that matched.
 
 **2. An event says that nothing changed.** `updatedFields` is empty when an update counts as a change but gives the same value: `$push` with `$sort` or `$slice`
-on a list that stays as it is (a "latest three" list that is given an older one), and `$inc` of `NaN`. MongoDB names the field with its value. `diff` in the
-same file compares the documents, and the update's `forced` flag does not say which field it was.
+on a list that stays as it is (a "latest three" list that is given an older one), and `$inc` of `NaN`. MongoDB names the field with its value.
+
+Both are fixed, and so are the cases that the store, the editor, the fraud check and the workflow engine found. They had one cause: KalkiDB compared the
+documents afterwards to guess what an update did. Now its operators note what they do as they do it (`src/language/update/told.rs`).
+`tests/bugs/update_told.py` and the cases "what updates did" in `tests/harness/cases/found_changes.py` watch over it.
 
 **3. Another error when two operators of one update both fail.** MongoDB goes through the paths by name, KalkiDB through the fields as the document has them,
 so the code can differ (2 and 14, for example). The update is refused on both. `edit` in `src/language/update/edit.rs`.
