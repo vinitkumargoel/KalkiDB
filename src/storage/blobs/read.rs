@@ -1,6 +1,7 @@
 //! Reading blobs. A reader has the volumes open, so what it reads stays there for it even when the blob is deleted meanwhile.
+use super::spots::Spots;
 use super::volume::Volume;
-use super::{Blobs, Id, Spot};
+use super::{Blobs, Id};
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use std::sync::Arc;
 pub struct Reader {
     id: Id,
     vols: HashMap<u64, Arc<Volume>>,
-    spots: Arc<[Spot]>,
+    spots: Spots,
     /// The piece that comes next, and how much of its beginning is not wanted.
     next: usize,
     skip: usize,

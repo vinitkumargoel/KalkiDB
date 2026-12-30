@@ -12,9 +12,10 @@ mod runner;
 use crate::base::err::*;
 use crate::base::report;
 use crate::commands::cmd::Server;
-use crate::commands::{auth, recent};
+use crate::commands::recent;
 use crate::doors::keys::Barred;
 use crate::doors::limits::Unknown;
+use crate::doors::proxies::Proxies;
 use crate::doors::web_server::{self, Answer, MAX_WASTE, Method, Peer, Programs, Request, Rules, Service, Visit};
 use crate::types::bson::*;
 use apps::App;
@@ -22,7 +23,7 @@ use places::{MAX_BODY, Places, Room, Running};
 use replies::{BSON, busy, health, reads, refuse, status, too_many, write};
 use runner::{COMMANDS, Caller, Runner, check, in_order, name_of};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -45,7 +46,7 @@ pub struct Door {
     places: Arc<Places>,
     unknown: Unknown,
     /// Web servers that pass requests on, whose word on where these come from is believed.
-    proxies: Vec<String>,
+    proxies: Proxies,
 }
 /// The one of this server, if there is one, for the command manageApiKeys to tell how often keys were used. Static, as a command has no way
 /// to the doors. Only a server opens one, never the library, so there is one in a process at the most.
@@ -63,30 +64,7 @@ pub fn open(srv: &Arc<Server>, all: Vec<TcpListener>, door: Arc<Door>) -> io::Re
 impl Door {
     /// `proxies`: addresses and networks, separated by commas.
     pub fn new(proxies: &str) -> Result<Door, String> {
-        let proxies: Vec<String> = proxies.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
-        match proxies.iter().find(|p| auth::range(p).is_err()) {
-            Some(p) => Err(format!("{p} is no address or network")),
-            None => Ok(Door { places: Arc::default(), unknown: Unknown::default(), proxies }),
-        }
-    }
-    /// Where a request really comes from: the last address in the list `via` that no trusted server has. Anyone can write the ones before it.
-    /// 0.0.0.0 if a trusted server wrote something that is no address: then nobody knows.
-    fn sender(&self, via: &str, from: IpAddr) -> IpAddr {
-        let mut at = from;
-        for hop in via.split(',').rev().filter(|_| !via.trim().is_empty()) {
-            if !self.passes_on(at) {
-                break;
-            }
-            let hop = hop.trim();
-            // some write the port as well
-            let ip = hop.parse::<IpAddr>().or_else(|_| hop.parse::<SocketAddr>().map(|a| a.ip()));
-            at = ip.map_or(Ipv4Addr::UNSPECIFIED.into(), |ip| ip.to_canonical());
-        }
-        at
-    }
-    /// Is this one of the servers that pass on the requests of others?
-    fn passes_on(&self, ip: IpAddr) -> bool {
-        self.proxies.iter().any(|p| auth::within(ip, p))
+        Ok(Door { places: Arc::default(), unknown: Unknown::default(), proxies: Proxies::read(proxies)? })
     }
     /// Whose key this is, or the answer for whoever it is.
     fn enter(&self, srv: &Server, r: &Request, peer: &Peer) -> Result<App, Answer> {
@@ -139,11 +117,11 @@ impl Service for Programming {
         &RULES
     }
     fn trusts(&self, ip: IpAddr) -> bool {
-        self.0.passes_on(ip)
+        self.0.proxies.has(ip)
     }
     fn answer(&self, v: &mut Visit, r: &Request) -> io::Result<Answer> {
         let from = v.peer().clone();
-        let peer = Peer { client: self.0.sender(&r.via, from.client), ..from };
+        let peer = Peer { client: self.0.proxies.sender(&r.via, from.client), ..from };
         match self.admit(v, r, &peer)? {
             Ok((app, place)) => self.command(v, r, &peer, &app, place),
             Err(no) => {
@@ -241,26 +219,4 @@ fn answer(c: &Caller, place: &mut Running, body: Vec<u8>, room: &mut Room) -> An
         return refuse(c.r, "500 Internal Server Error", EXCEEDED_MEMORY_LIMIT, "The command ran, but the server has no room for so large an answer now. Ask for less, or later.");
     }
     a
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn who_sends_it() {
-        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        let from = |door: &Door, via: &str, peer: &str| door.sender(via, ip(peer)).to_string();
-        let (none, one) = (Door::new("").unwrap(), Door::new("127.0.0.1, 10.0.0.0/8").unwrap());
-        assert_eq!(from(&none, "1.2.3.4", "127.0.0.1"), "127.0.0.1");
-        assert_eq!(from(&one, "1.2.3.4", "9.9.9.9"), "9.9.9.9");
-        assert_eq!(from(&one, "6.6.6.6, 1.2.3.4", "127.0.0.1"), "1.2.3.4");
-        assert_eq!(from(&one, "6.6.6.6, 1.2.3.4, 10.0.0.5", "127.0.0.1"), "1.2.3.4");
-        assert_eq!(from(&one, "", "10.1.1.1"), "10.1.1.1");
-        assert_eq!(from(&one, "1.2.3.4, 6.6.6.6:443", "10.1.1.1"), "6.6.6.6");
-        assert_eq!(from(&one, "[2001:db8::1]:443", "10.1.1.1"), "2001:db8::1");
-        for unknown in ["1.2.3.4, nonsense", "unknown", "1.2.3.4,"] {
-            assert_eq!(from(&one, unknown, "10.1.1.1"), "0.0.0.0");
-        }
-        assert!(Door::new("example.com").is_err() && Door::new("10.0.0.0/33").is_err());
-    }
 }

@@ -237,13 +237,15 @@ fn collections(files: &mut Files) -> Res<Vec<(String, Vec<u8>)>> {
     all.sort();
     Ok(all)
 }
-/// Ends uploads that began long ago. Their blobs go with the next pass.
+/// Ends uploads that began long ago.
 fn give_up(files: &mut Files) -> Res<()> {
     let before = |days: i64| doc(|o| o.date("$lt", now_ms() - days * DAY));
     while let Some(u) = files.find_one(UPLOADS, &doc(|o| o.doc("at", &before(GIVEN_UP))))? {
-        let id = get(&u, b"_id").ok_or_else(|| fault(BAD_VALUE, "an upload has no _id"))?;
-        delete(files, UPLOADS, &doc(|o| o.raw(id.t, b"_id", id.v)))?;
-        delete(files, PARTS, &doc(|o| o.raw(id.t, b"u", id.v)))?;
+        let id: Option<Id> = get(&u, b"_id").filter(|i| i.t == OID).and_then(|i| i.v.try_into().ok());
+        let (Some(bucket), Some(key), Some(id)) = (opt_str(&u, "b"), opt_str(&u, "k"), id) else { return bad("an upload in parts can't be read") };
+        if !files.abort_upload(bucket, key, &id)? {
+            break; // it has just ended
+        }
     }
     // parts that came just when their upload ended: it is older than they are
     delete(files, PARTS, &doc(|o| o.doc("at", &before(GIVEN_UP + 1))))

@@ -4,7 +4,8 @@
 //! - `--backupTo` keeps an archive elsewhere up to date (`keeper`): full backups (`full`), and the changes between them (`changes`),
 //!   written by one member of a replica set at a time (`writer`). `archive` says what is there, and `vault` how it is written.
 //!
-//! `kalkidb backup` looks at an archive (`tool`, `common`). `kalkidb restore` makes a data directory out of either (`restore`).
+//! `kalkidb backup` looks at an archive (`tool`, `common`). `kalkidb restore` makes a data directory out of either (`restore`,
+//! and `content` for what is in files).
 use crate::commands::table::{ADMIN, Command, Need, row};
 
 mod archive;
@@ -13,6 +14,7 @@ mod changes;
 mod cluster;
 #[cfg(not(feature = "embed"))]
 mod common;
+mod content;
 mod files;
 mod forward;
 mod from_archive;

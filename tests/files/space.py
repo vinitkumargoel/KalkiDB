@@ -14,6 +14,16 @@ PLAIN = {"request_checksum_calculation": "when_required", "response_checksum_val
 SIZES = [0, 10, 3000, 65536, 200_000, 1_500_000, 9_000_000]
 
 
+KEY = "a2Fsa2lkYg" * 4
+
+
+def key_file(d):
+    with open(os.path.join(d, "key"), "w") as f:
+        f.write(KEY)
+    os.chmod(f.name, 0o600)
+    return f.name
+
+
 class Member(Server):
     """One of a replica set, which gets its user when there is a primary."""
 
@@ -151,8 +161,11 @@ def at_random():
 
 def in_doubt():
     """Leftovers go, but nothing does when the cards can't be read, and uploads that nobody ends are given up."""
-    with Server(env=HURRY) as s:
-        files, log = s.db.kalkidb_files, lambda: open(os.path.join(s.dir, "out.log")).read()
+    # (only members of its set may change what the server keeps, and they sign in with the key file)
+    d = tempfile.mkdtemp(prefix="kalkidb-key-")
+    with Server("--keyFile", key_file(d), env=HURRY) as s:
+        db = pymongo.MongoClient("127.0.0.1", s.port, username="__system", password=KEY, authSource="local", directConnection=True)
+        files, log = db.kalkidb_files, lambda: open(os.path.join(s.dir, "out.log")).read()
         s3 = s.client(**PLAIN)
         s3.create_bucket(Bucket="box")
         whole = {str(i): os.urandom(400_000) for i in range(30)}
@@ -199,6 +212,7 @@ def in_doubt():
         files.elsewhere.rename("objects")
         check()
         print("in doubt: ok")
+    shutil.rmtree(d)
 
 
 def full_disk():
@@ -258,10 +272,7 @@ def full_disk():
 def members():
     """A secondary frees what the primary's files no longer need, and no more."""
     d = tempfile.mkdtemp(prefix="kalkidb-key-")
-    key = os.path.join(d, "key")
-    with open(key, "w") as f:
-        f.write("a2Fsa2lkYg==" * 4)
-    os.chmod(key, 0o600)
+    key = key_file(d)
     one, two = [Member("--replSet", "rs", "--keyFile", key, env=HURRY) for _ in range(2)]
     try:
         hosts = [{"_id": i, "host": f"127.0.0.1:{s.port}", "priority": 2 - i} for i, s in enumerate((one, two))]

@@ -4,7 +4,6 @@ import boto3, pymongo
 from botocore.config import Config
 
 EXE = os.environ.get("KALKIDB", "target/debug/kalkidb")
-KEY, SECRET = "TESTKEY", "test-secret-of-forty-characters-01234567"
 
 
 def free_port():
@@ -14,12 +13,14 @@ def free_port():
 
 
 class Server:
-    """`with Server() as s:` gives one with the user root/root. s.s3 is a client of its S3 door, s.db one of the database."""
+    """`with Server() as s:` gives one with the user root/root. s.s3 is a client of its S3 door, s.db one of the database.
+    s.key and s.secret are those of a key that may do everything, made when they are first needed."""
 
     def __init__(self, *options, dir=None, env=None):
         self.dir, self.keep = dir or tempfile.mkdtemp(prefix="kalkidb-files-"), dir is not None
         self.port, self.s3_port = free_port(), free_port()
-        self.options, self.env = options, {**os.environ, "KALKIDB_S3_TEST_KEY": f"{KEY}:{SECRET}", **(env or {})}
+        self.options, self.env = options, {**os.environ, **(env or {})}
+        self.made, self.own = None, None
         self.start()
 
     def start(self):
@@ -36,12 +37,32 @@ class Server:
                 time.sleep(0.05)
         try:
             pymongo.MongoClient("127.0.0.1", self.port, directConnection=True).admin.command("createUser", "root", pwd="root", roles=["root"])
-        except pymongo.errors.OperationFailure:
-            pass  # there is one already
+        except (pymongo.errors.OperationFailure, pymongo.errors.NotPrimaryError):
+            pass  # there is one already, or it is a member of a set that has yet to be made
         self.db = pymongo.MongoClient("127.0.0.1", self.port, username="root", password="root", directConnection=True)
-        self.s3 = self.client()
+        self.own = None
 
-    def client(self, key=KEY, secret=SECRET, **more):
+    def new_key(self, access=None, **more):
+        """Makes a key, and gives its id and its secret."""
+        r = self.db.admin.command("manageS3Keys", "create", label="test", access=access or [{"bucket": None, "level": "manage"}], **more)
+        return r["id"], r["secret"]
+
+    @property
+    def key(self):
+        self.made = self.made or self.new_key()
+        return self.made[0]
+
+    @property
+    def secret(self):
+        return self.key and self.made[1]
+
+    @property
+    def s3(self):
+        self.own = self.own or self.client()
+        return self.own
+
+    def client(self, key=None, secret=None, **more):
+        key, secret = key or self.key, secret or self.secret
         more = {"signature_version": "s3v4", "s3": {"addressing_style": "path"}, "retries": {"total_max_attempts": 1}, **more}
         return boto3.client("s3", endpoint_url=f"http://127.0.0.1:{self.s3_port}", aws_access_key_id=key, aws_secret_access_key=secret, region_name="us-east-1", config=Config(**more))
 

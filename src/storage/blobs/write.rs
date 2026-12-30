@@ -1,15 +1,25 @@
 //! Writing blobs.
 use super::clean::{unsafe_volume, volumes_of};
-use super::volume::{HEADER, Head, PIECE, SIZE, Volume, record_size, sum};
+use super::volume::{HEAD, HEADER, Head, PIECE, SIZE, Volume, record_size, sum};
 use super::{Blob, Blobs, Id, Spot, Tail};
 use crate::base::sys::{self, FileExt};
+use crate::storage::log;
 use crate::types::bson::new_oid;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
 
-/// Disk space that files do not get, so that the database beside them can go on, and cleaning up works on a full disk.
-pub(super) const SPARE: u64 = 4 * crate::storage::log::SEG;
+/// Disk space that files do not get, so that on a full disk the database beside them can go on, and there is room to write a volume anew,
+/// which wins space.
+const SPARE: u64 = log::SPARE + SIZE;
+/// On a small disk so much of it at the most.
+pub(super) fn spare(disk: u64) -> u64 {
+    SPARE.min(disk / 3)
+}
+/// Below this the database refuses new documents.
+fn spare_of_log(disk: u64) -> u64 {
+    log::SPARE.min(disk / 4)
+}
 
 /// A blob on its way. It can be found once finish() has returned. When it is dropped before, it was never there.
 pub struct Writer {
@@ -42,17 +52,21 @@ impl Blobs {
         self.known(|k| k.open.insert(id));
         Writer { blobs: self.clone(), id, buf: vec![], spots: vec![], len: 0, done: false }
     }
-    /// Adds a record. It is not on disk yet, and its volume stays until settle() has been told what became of it. `cleaning`: it is a copy
-    /// that wins space in the end.
-    pub(super) fn append(&self, id: Id, n: u32, last: bool, content: &[u8], cleaning: bool) -> io::Result<Spot> {
+    /// Adds a record. It is not on disk yet, and its volume stays until settle() has been told what became of it.
+    pub(super) fn append(&self, id: Id, n: u32, last: bool, content: &[u8]) -> io::Result<Spot> {
+        self.append_for(id, n, last, content, false)
+    }
+    /// The same. `cleaning`: it is a copy that wins space in the end, and may use some of what is spared.
+    pub(super) fn append_for(&self, id: Id, n: u32, last: bool, content: &[u8], cleaning: bool) -> io::Result<Spot> {
         let head = Head { id, n, last, len: content.len() as u32, sum: sum(content) };
         let size = record_size(content.len());
         let mut rec = Vec::with_capacity(size as usize);
-        rec.extend_from_slice(&head.write());
+        rec.resize(HEAD, 0);
         rec.extend_from_slice(content);
         rec.resize(size as usize, 0);
         let mut t = self.tail.lock().unwrap();
         let vol = self.room(&mut t, size, cleaning)?;
+        rec[..HEAD].copy_from_slice(&head.write(vol.born, t.pos));
         if let Err(e) = vol.file.write_all_at(&rec, t.pos) {
             _ = vol.file.set_len(t.pos); // half a record: on a full disk others need the room
             return Err(e);
@@ -66,7 +80,7 @@ impl Blobs {
     /// The volume that takes so many bytes more.
     fn room(&self, t: &mut Tail, size: u64, cleaning: bool) -> io::Result<Arc<Volume>> {
         // (the free space is only looked at: two writers at once may both pass, which SPARE has room for)
-        let least = |all: u64| SPARE.min(all / 4) / if cleaning { 2 } else { 1 };
+        let least = |all| if cleaning { spare_of_log(all) / 4 } else { spare(all) };
         if sys::disk(self.dir.parent().unwrap()).is_some_and(|(all, _, free)| free < least(all) + size) {
             return Err(sys::disk_full());
         }
@@ -87,13 +101,21 @@ impl Blobs {
         (t.pos, t.vol) = (HEADER, Some(v.clone()));
         Ok(v)
     }
+    /// How much may be written to win space: so much that the database doesn't notice. Where it has no room any more, more than that.
+    pub(super) fn room_to_clean(&self) -> u64 {
+        let Some((all, _, free)) = sys::disk(self.dir.parent().unwrap()) else { return u64::MAX };
+        let log = spare_of_log(all);
+        free.saturating_sub(if free > log + log::SEG { log } else { log / 4 + log::SEG / 4 })
+    }
     /// The first time after a start: goes on with the newest volume there is, if it takes more.
     pub(super) fn look(&self, t: &mut Tail) -> io::Result<()> {
         if std::mem::replace(&mut t.looked, true) {
             return Ok(());
         }
         let newest = self.known(|k| {
-            let v = k.volumes.values().max_by_key(|v| v.id).filter(|v| v.end() < SIZE).cloned();
+            let newest = k.volumes.values().max_by_key(|v| v.id);
+            // (not with one that has a second name: a backup shares it)
+            let v = newest.filter(|v| !v.full() && sys::names(&v.file).is_ok_and(|n| n == 1)).cloned();
             k.needs.tail = Some(v.as_ref().map(|v| v.id));
             v
         });
@@ -108,10 +130,7 @@ impl Blobs {
     /// finds that out in the end.
     pub(super) fn close(&self, t: &mut Tail) -> io::Result<()> {
         let Some(v) = t.vol.take() else { return Ok(()) };
-        let r = v.file.sync_all();
-        if r.is_ok() {
-            v.synced.store(v.end(), Release);
-        }
+        let r = v.close();
         self.known(|k| k.needs.tail = Some(None));
         r
     }
@@ -160,7 +179,7 @@ impl Writer {
         Ok(())
     }
     fn piece(&mut self, last: bool) -> io::Result<()> {
-        self.spots.push(self.blobs.append(self.id, self.spots.len() as u32, last, &self.buf, false)?);
+        self.spots.push(self.blobs.append(self.id, self.spots.len() as u32, last, &self.buf)?);
         self.len += self.buf.len() as u64;
         self.buf.clear();
         Ok(())

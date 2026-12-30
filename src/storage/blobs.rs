@@ -10,16 +10,21 @@
 //! Locks, in this order: `sync`, `tail`, `known`. None is held while a reader waits for a client.
 mod check;
 mod clean;
+mod footer;
 mod open;
 mod read;
+mod repair;
+mod spots;
 mod volume;
+mod walk;
 mod write;
 #[cfg(test)]
 mod tests;
 
 pub use check::Hurt;
-pub use clean::{Kept, REMEMBERED};
+pub use clean::REMEMBERED;
 pub use read::Reader;
+pub use repair::repair;
 pub use volume::{PIECE, SIZE};
 pub use write::Writer;
 
@@ -46,7 +51,7 @@ pub(in crate::storage) struct Spot {
 #[derive(Clone, Debug)]
 struct Blob {
     len: u64,
-    spots: Arc<[Spot]>,
+    spots: spots::Spots,
 }
 /// What there is.
 #[derive(Default)]
@@ -71,7 +76,7 @@ struct Tail {
 pub struct Info {
     pub id: u64,
     pub path: PathBuf,
-    /// So many bytes of it are on disk and will never change.
+    /// So many bytes of it are on disk and will never change. They end with the last record: a list behind it (footer.rs) is not counted.
     pub bytes: u64,
     /// Nothing will be added to it any more.
     pub full: bool,
@@ -83,6 +88,10 @@ pub struct Usage {
     pub live: u64,
     pub used: u64,
     pub volumes: u64,
+    /// Bytes of records that belong to no blob any more, or not yet.
+    pub dead: u64,
+    /// Blobs that check_some() has found damaged.
+    pub damaged: u64,
 }
 pub struct Blobs {
     dir: PathBuf,
@@ -90,6 +99,25 @@ pub struct Blobs {
     tail: Mutex<Tail>,
     /// Held during a flush: whoever comes meanwhile waits, and often finds that his bytes went along.
     sync: Mutex<()>,
+    checks: check::Checks,
+}
+/// The file of a volume in a data directory.
+pub fn volume_file(data: &Path, id: u64) -> PathBuf {
+    data.join(DIR).join(volume::name(id))
+}
+/// The volumes that lie in a data directory, whatever state they are in, oldest first.
+pub fn volumes_in(data: &Path) -> std::io::Result<Vec<(u64, PathBuf)>> {
+    let files = match std::fs::read_dir(data.join(DIR)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        r => r?,
+    };
+    let mut v = vec![];
+    for f in files {
+        let p = f?.path();
+        v.extend(volume::id_of(&p).map(|id| (id, p)));
+    }
+    v.sort();
+    Ok(v)
 }
 impl Blobs {
     /// Does something with what is known.
@@ -104,21 +132,28 @@ impl Blobs {
         &self.dir
     }
     pub fn usage(&self) -> Usage {
-        self.known(|k| Usage {
-            blobs: k.blobs.len() as u64,
-            live: k.blobs.values().map(|b| b.len).sum(),
-            used: k.volumes.values().map(|v| v.end()).sum(),
-            volumes: k.volumes.len() as u64,
+        let damaged = self.hurt().len() as u64;
+        self.known(|k| {
+            let records: u64 = k.volumes.values().map(|v| if v.full() { v.records_end() } else { v.end() } - volume::HEADER).sum();
+            let needed: u64 = k.blobs.values().flat_map(|b| b.spots.iter()).map(|s| volume::record_size(s.len as usize)).sum();
+            Usage {
+                blobs: k.blobs.len() as u64,
+                live: k.blobs.values().map(|b| b.len).sum(),
+                used: k.volumes.values().map(|v| v.end()).sum(),
+                volumes: k.volumes.len() as u64,
+                dead: records.saturating_sub(needed),
+                damaged,
+            }
         })
     }
     /// All volumes, oldest first, as far as they are on disk. Blobs that are whole when this is called are in them.
     pub fn volumes(&self) -> std::io::Result<Vec<Info>> {
         self.flush()?;
-        let mut all: Vec<Info> = self.known(|k| {
-            let tail = k.tail();
-            k.volumes.values().map(|v| Info { id: v.id, path: v.path.clone(), bytes: v.synced(), full: tail != Some(v.id) }).collect()
-        });
+        let mut all: Vec<Info> = self.known(|k| k.volumes.values().map(|v| Info { id: v.id, path: v.path.clone(), bytes: v.records_end(), full: v.full() }).collect());
         all.sort_by_key(|v| v.id);
+        // one without a list is full too if there is a newer one. The newest may be written to again, though nobody has yet since a start
+        let older = all.len().saturating_sub(1);
+        all[..older].iter_mut().for_each(|v| v.full = true);
         Ok(all)
     }
 }

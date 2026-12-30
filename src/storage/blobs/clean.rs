@@ -8,7 +8,8 @@
 //! All this is known in memory alone. A blob that was dropped comes back with a restart, as long as its volume is there, and the next
 //! keep() finds it.
 use super::volume::{HEADER, PIECE, SIZE, Volume, record_size};
-use super::write::SPARE;
+use super::walk::Found;
+use super::write::spare;
 use super::{Blobs, Id, Known, Spot};
 use crate::base::report::say;
 use crate::base::sys;
@@ -41,9 +42,8 @@ pub(super) struct Needs {
 }
 #[derive(Default, Clone, Copy)]
 struct Use {
-    /// Bytes of records that belong to whole blobs, and how many records that are.
+    /// Bytes of records that belong to whole blobs.
     live: u64,
-    pieces: u32,
     /// Records of blobs that are being written, or moved here.
     open: u32,
 }
@@ -54,9 +54,6 @@ pub const REMEMBERED: Duration = Duration::from_secs(8 * 86_400);
 /// So many bytes are moved between two flushes. An upload that ends meanwhile waits for no more than that.
 const STEP: u64 = 4 * PIECE as u64;
 
-/// At the most, for each piece in the list that a full volume has at its end.
-const LISTED: u64 = 40;
-
 /// A piece that has been written once more.
 struct Move {
     id: Id,
@@ -65,9 +62,10 @@ struct Move {
     to: Spot,
 }
 impl Use {
-    /// Bytes that go when a volume that has so many is written anew. Not the list at its end, which the new one gets too.
+    /// Bytes that go when this volume is written anew. Not the list at its end: its records need one there too.
     fn dead(&self, v: &Volume) -> u64 {
-        (v.end() - HEADER).saturating_sub(self.live).saturating_sub(LISTED * self.pieces as u64)
+        let end = if v.full() { v.records_end() } else { v.end() };
+        (end - HEADER).saturating_sub(self.live)
     }
 }
 impl Known {
@@ -75,9 +73,7 @@ impl Known {
         self.needs.vols.get_or_insert_with(|| {
             let mut all: HashMap<u64, Use> = HashMap::new();
             for s in self.blobs.values().flat_map(|b| b.spots.iter()) {
-                let u = all.entry(s.vol).or_default();
-                u.live += s.size();
-                u.pieces += 1;
+                all.entry(s.vol).or_default().live += s.size();
             }
             all
         })
@@ -92,10 +88,7 @@ impl Known {
             let u = self.uses().entry(s.vol).or_default();
             // (were a count ever wrong, it should wrap: then the volume stays, instead of going too early)
             u.open = u.open.wrapping_sub(1);
-            if live {
-                u.live = u.live.wrapping_add(s.size());
-                u.pieces = u.pieces.wrapping_add(1);
-            }
+            u.live = u.live.wrapping_add(if live { s.size() } else { 0 });
         }
     }
     /// A whole blob doesn't need these any more.
@@ -103,7 +96,6 @@ impl Known {
         for s in spots {
             let u = self.uses().entry(s.vol).or_default();
             u.live = u.live.wrapping_sub(s.size());
-            u.pieces = u.pieces.wrapping_sub(1);
         }
     }
     /// Remembers when a blob was done, if its id doesn't say it.
@@ -245,7 +237,7 @@ impl Blobs {
     }
     /// Is there so little room that uploads are refused, or will be soon?
     fn tight(&self) -> bool {
-        sys::disk(self.dir.parent().unwrap()).is_some_and(|(all, _, free)| free < SPARE.min(all / 4) + SIZE)
+        sys::disk(self.dir.parent().unwrap()).is_some_and(|(all, _, free)| free < spare(all) + SIZE)
     }
     /// Wins space back, if there is enough to win: from one volume at the most. True: another call may find more. Called now and then
     /// from a thread of its own, by one at a time.
@@ -256,11 +248,12 @@ impl Blobs {
         if tight {
             self.end_tail()?;
         }
+        let room = self.room_to_clean();
         let most_dead = self.known(|k| {
             let tail = k.tail();
             let all: Vec<_> = k.volumes.values().filter(|v| Some(v.id) != tail && !k.needs.stuck.contains(&v.id)).cloned().collect();
             // (on a full disk even a little is worth the work)
-            let worth = |v: &Volume, u: Use| Some(u.dead(v)).filter(|d| u.open == 0 && *d > if tight { u.live / 8 } else { u.live });
+            let worth = |v: &Volume, u: Use| Some(u.dead(v)).filter(|d| u.open == 0 && u.live <= room && *d > if tight { u.live / 8 } else { u.live });
             all.into_iter().filter_map(|v| Some((worth(&v, k.uses().get(&v.id).copied().unwrap_or_default())?, v))).max_by_key(|x| x.0)
         });
         let Some((_, v)) = most_dead else { return Ok(false) };
@@ -301,25 +294,26 @@ impl Blobs {
         }
         Ok(())
     }
-    /// Copies the next living pieces from `off` on. False: there are no more.
+    /// Copies the next living pieces from `off` on. False: there are no more. (What can't be read stays where it is, and keeps its volume.)
     fn copy_some(&self, v: &Arc<Volume>, off: &mut u64, moved: &mut Vec<Move>) -> io::Result<bool> {
-        let mut bytes = 0;
-        while *off < v.end() {
-            let Ok(Some(h)) = v.head(*off) else { return Ok(false) };
-            let from = Spot { vol: v.id, off: *off as u32, len: h.len };
-            if self.known(|k| k.blobs.get(&h.id).is_some_and(|b| b.spots.get(h.n as usize) == Some(&from))) {
-                // (what can't be read stays where it is, and keeps its volume)
-                if let Ok(b) = v.piece(*off, &h.id) {
-                    moved.push(Move { id: h.id, n: h.n, from, to: self.append(h.id, h.n, h.last, &b, true)? });
+        let (mut found, mut bytes) = (vec![], 0);
+        let end = if v.full() { v.records_end() } else { v.end() };
+        *off = v.walk(*off, end, false, &mut |f| {
+            if let Found::Good(at, h) = f {
+                let from = Spot { vol: v.id, off: at as u32, len: h.len };
+                if self.known(|k| k.blobs.get(&h.id).is_some_and(|b| b.spots.get(h.n as usize) == Some(&from))) {
+                    found.push((h, from));
+                    bytes += h.size();
                 }
-                bytes += h.size();
             }
-            *off += h.size();
-            if bytes >= STEP {
-                return Ok(true);
+            bytes < STEP
+        });
+        for (h, from) in found {
+            if let Ok(b) = v.piece(from.off as u64, &h.id) {
+                moved.push(Move { id: h.id, n: h.n, from, to: self.append_for(h.id, h.n, h.last, &b, true)? });
             }
         }
-        Ok(false)
+        Ok(*off < end)
     }
     /// From here on the copies count, once they are on disk. Whoever reads the old ones has their volume open.
     fn change_places(&self, mut moved: Vec<Move>) -> io::Result<()> {
