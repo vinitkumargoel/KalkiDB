@@ -1,6 +1,6 @@
 //! Saves what can be read of damaged volumes to a new data directory, for `--repairTo`.
 use super::open::paths;
-use super::volume::{HEAD, HEADER, Volume, born_of, id_of, readable};
+use super::volume::{FORMAT, HEAD, HEADER, PLAIN, Volume, born_of, id_of, readable};
 use super::walk::Found;
 use super::{Blobs, DIR};
 use crate::base::sys::{self, FileExt};
@@ -38,7 +38,7 @@ pub fn repair(from: &Path, to: &Path) -> io::Result<Saved> {
     for p in old {
         // its id is in its name too, so nothing depends on its beginning
         let id = id_of(&p).unwrap_or(0);
-        let mut v = Volume::of(id, id, p.clone(), File::open(&p)?);
+        let mut v = Volume::of(id, id, FORMAT, p.clone(), File::open(&p)?);
         let len = v.file.metadata()?.len();
         if len <= HEADER {
             continue; // a crash left it before anything was in it
@@ -49,17 +49,19 @@ pub fn repair(from: &Path, to: &Path) -> io::Result<Saved> {
             readable(&p, &h)?;
             // the checksums tell whether it has had another id, even if the header is damaged
             v.born = born_of(&h);
+            // (where that is damaged, the newest one takes all there may be)
+            v.format = if h[8] == PLAIN { PLAIN } else { FORMAT };
             if !v.has_records(len) {
                 v.born = id;
             }
         }
         let upto = v.find_list(len).map_or(len, |l| l.at);
-        let copy = Volume::create_as(&new, v.id)?;
+        let copy = Volume::create_as(&new, v.id, v.format)?;
         let (mut pos, mut done) = (HEADER, Ok(()));
         v.walk(HEADER, upto, true, &mut |f| {
             let (at, to) = match f {
                 Found::Good(off, h) => {
-                    done = v.piece(off, &h.id).and_then(|content| {
+                    done = v.stored(off, &h.id).and_then(|(_, content)| {
                         copy.file.write_all_at(&h.write(copy.born, pos), pos)?;
                         copy.file.write_all_at(&content, pos + HEAD as u64)?;
                         // (the padding too: the file must not end before its last record does)

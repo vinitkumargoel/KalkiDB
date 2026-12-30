@@ -7,12 +7,12 @@
 //!
 //! All this is known in memory alone. A blob that was dropped comes back with a restart, as long as its volume is there, and the next
 //! keep() finds it.
-use super::volume::{HEADER, PIECE, SIZE, Volume, record_size};
+use super::volume::{HEAD, HEADER, PIECE, PLAIN, SIZE, Volume, record_size, sum};
 use super::walk::Found;
 use super::write::spare;
-use super::{Blobs, Id, Known, Spot};
+use super::{Blobs, Id, Known, Spot, packing};
 use crate::base::report::say;
-use crate::base::sys;
+use crate::base::sys::{self, FileExt};
 use crate::storage::gate;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -43,6 +43,8 @@ pub(super) struct Needs {
     wanted: bool,
     /// Volumes with living pieces that can't be read. They stay, for whoever can still get something out of them.
     stuck: HashSet<u64>,
+    /// Volumes that would hardly get smaller by compressing what is in them.
+    dense: HashSet<u64>,
 }
 #[derive(Default, Clone, Copy)]
 struct Use {
@@ -152,18 +154,19 @@ impl Known {
     fn take_out(&mut self, vol: u64) -> Option<Arc<Volume>> {
         self.uses().remove(&vol);
         self.needs.stuck.remove(&vol);
+        self.needs.dense.remove(&vol);
         self.needs.highest = self.needs.highest.max(vol);
         self.volumes.remove(&vol)
     }
     /// Are these records on disk?
     pub(super) fn safe(&self, spots: &[Spot]) -> bool {
-        spots.iter().all(|s| self.volumes.get(&s.vol).is_some_and(|v| v.synced() >= s.off as u64 + s.size()))
+        spots.iter().all(|s| self.volumes.get(&{ s.vol }).is_some_and(|v| v.synced() >= s.off as u64 + s.size()))
     }
 }
 impl Spot {
     /// Bytes of the whole record.
     fn size(&self) -> u64 {
-        record_size(self.len as usize)
+        record_size(self.stored as usize)
     }
 }
 /// Where the last record of a volume ends.
@@ -176,6 +179,23 @@ fn second_of(id: &Id) -> u32 {
 /// The volumes of these places, each once.
 pub(super) fn volumes_of(spots: &[Spot]) -> HashSet<u64> {
     spots.iter().map(|s| s.vol).collect()
+}
+impl Volume {
+    /// Would what is in it get smaller by compressing? Some places all over it tell.
+    fn shrinks(&self) -> bool {
+        const LOOKS: u64 = 16;
+        const LOOK: usize = 16 << 10;
+        let (end, mut raw, mut small) = (end_of(self), 0, 0);
+        for i in 0..LOOKS {
+            let at = HEADER + (end - HEADER) / LOOKS * i;
+            let mut b = vec![0; LOOK.min((end - at) as usize)];
+            if self.file.read_exact_at(&mut b, at).is_ok() {
+                raw += b.len();
+                small += packing::pack(&b, packing::FAST, false).map_or(b.len(), |z| z.len());
+            }
+        }
+        small < raw / 100 * 85
+    }
 }
 impl Blobs {
     /// How many blobs there are.
@@ -280,7 +300,8 @@ impl Blobs {
         if tight {
             self.end_tail()?;
         }
-        let Some(v) = self.easiest(tight) else { return Ok(false) };
+        packing::rest();
+        let Some(v) = self.easiest(tight).map_or_else(|| self.loose(), |v| Ok(Some(v)))? else { return Ok(false) };
         self.empty(&v, !tight)?;
         Ok(true)
     }
@@ -294,6 +315,36 @@ impl Blobs {
             let all: Vec<_> = k.volumes.values().filter(|v| Some(v.id) != tail && !k.needs.stuck.contains(&v.id)).cloned().collect();
             all.into_iter().map(|v| (k.uses().get(&v.id).copied().unwrap_or_default(), v)).filter(|(u, v)| worth(v, *u)).min_by_key(|(u, _)| u.live).map(|x| x.1)
         })
+    }
+    /// With `--compress`, the oldest volume from before that would get smaller. What is in it is written anew just as if some of it were dead.
+    fn loose(&self) -> io::Result<Option<Arc<Volume>>> {
+        if !self.packs() {
+            return Ok(None);
+        }
+        let room = self.room_to_clean();
+        loop {
+            let (next, tail) = self.known(|k| {
+                let all: Vec<_> = k.volumes.values().filter(|v| v.format == PLAIN && !v.doubt && !k.needs.stuck.contains(&v.id) && !k.needs.dense.contains(&v.id)).cloned().collect();
+                let fits = |v: &Arc<Volume>| k.uses().get(&v.id).is_some_and(|u| u.open == 0 && u.live > 0 && u.live <= room);
+                (all.into_iter().filter(fits).min_by_key(|v| v.id), k.tail())
+            });
+            let Some(v) = next else { return Ok(None) };
+            if !v.shrinks() {
+                self.known(|k| k.needs.dense.insert(v.id));
+                continue;
+            }
+            // nothing more is added to one of the old format
+            if tail == Some(v.id) {
+                let mut t = self.tail.lock().unwrap();
+                self.look(&mut t)?;
+                if t.vol.as_ref().is_some_and(|t| t.id == v.id) {
+                    self.close(&mut t)?;
+                }
+            }
+            // (somebody has written to it at this moment: later)
+            let still = self.known(|k| k.tail() != Some(v.id) && k.uses().get(&v.id).is_some_and(|u| u.open == 0));
+            return Ok(still.then_some(v));
+        }
     }
     /// The disk is full for an upload. True: tidy() can win space, and has been asked to.
     pub(super) fn wants_room(&self) -> bool {
@@ -351,7 +402,7 @@ impl Blobs {
         let end = end_of(v);
         *off = v.walk(*off, end, false, &mut |f| {
             if let Found::Good(at, h) = f {
-                let from = Spot { vol: v.id, off: at as u32, len: h.len };
+                let from = Spot::of(v.id, at, &h);
                 if self.known(|k| k.blobs.get(&h.id).is_some_and(|b| b.spots.get(h.n as usize) == Some(&from))) {
                     found.push((h, from));
                     bytes += h.size();
@@ -360,8 +411,15 @@ impl Blobs {
             bytes < STEP
         });
         for (h, from) in found {
-            if let Ok(b) = v.piece(from.off as u64, &h.id) {
-                moved.push(Move { id: h.id, n: h.n, from, to: self.append_for(h.id, h.n, h.last, &b, true)? });
+            if let Ok((mut h, mut b)) = v.stored(from.off as u64, &h.id) {
+                // (the old one goes, so the new one is compared with it)
+                if self.packs()
+                    && h.raw == 0
+                    && let Some(z) = packing::pack(&b, packing::WELL, true)
+                {
+                    (h.raw, h.len, h.sum, b) = (h.len, z.len() as u32, sum(&z), z);
+                }
+                moved.push(Move { id: h.id, n: h.n, from, to: self.append_record(h, &mut [&[0; HEAD][..], &b].concat(), true)? });
             }
         }
         Ok(*off < end)

@@ -10,7 +10,7 @@ fn content(n: usize) -> Vec<u8> {
 fn hit(b: &Blobs, id: &Id, n: usize, head: bool) {
     let (path, off) = b.known(|k| {
         let s = k.blobs[id].spots[n];
-        (k.volumes[&s.vol].path.clone(), s.off as u64)
+        (k.volumes[&{ s.vol }].path.clone(), s.off as u64)
     });
     let at = if head { off + 9 } else { off + HEAD as u64 + 3 };
     std::fs::File::options().write(true).open(path).unwrap().write_all_at(&[0xEE; 5], at).unwrap();

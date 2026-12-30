@@ -11,9 +11,11 @@
 mod check;
 mod clean;
 mod footer;
+mod hands;
 mod mend;
 mod open;
 mod pack;
+mod packing;
 mod read;
 mod repair;
 mod spots;
@@ -37,6 +39,7 @@ use crate::base::lock::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::*};
 use clean::Needs;
 use volume::Volume;
 
@@ -45,12 +48,20 @@ pub type Id = [u8; 12];
 /// The directory of the volumes, in the data directory.
 pub const DIR: &str = "files";
 
-/// Where a piece is: the volume, the offset of its record, and how many bytes of the file it holds.
+/// Where a piece is: the volume, the offset of its record, how many bytes of the file it holds, and how many are stored for them. (Packed,
+/// as there is one in memory for each file: so the compressed length costs nothing.)
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C, packed(4))]
 pub(in crate::storage) struct Spot {
     vol: u64,
     off: u32,
     len: u32,
+    stored: u32,
+}
+impl Spot {
+    fn of(vol: u64, off: u64, h: &volume::Head) -> Spot {
+        Spot { vol, off: off as u32, len: h.content(), stored: h.len }
+    }
 }
 /// A blob that is whole.
 #[derive(Clone, Debug)]
@@ -106,6 +117,8 @@ pub struct Blobs {
     tail: Mutex<Tail>,
     /// Held during a flush: whoever comes meanwhile waits, and often finds that his bytes went along.
     sync: Mutex<()>,
+    /// New pieces are compressed, and old ones by and by (`--compress`).
+    packs: AtomicBool,
     checks: check::Checks,
 }
 /// The file of a volume in a data directory.
@@ -134,6 +147,17 @@ impl Blobs {
     /// How long a blob is, if it is here and whole.
     pub fn len(&self, id: &Id) -> Option<u64> {
         self.known(|k| k.blobs.get(id).map(|b| b.len))
+    }
+    /// From here on new files are compressed where that helps, and those that are there already in the background.
+    pub fn compress(&self) {
+        self.packs.store(true, Release);
+    }
+    fn packs(&self) -> bool {
+        self.packs.load(Acquire)
+    }
+    /// May there be compressed pieces in new volumes? Once there are some, older versions can't open the directory anyway.
+    pub fn may_be_packed(&self) -> bool {
+        self.packs() || self.known(|k| k.volumes.values().any(|v| v.format > volume::PLAIN))
     }
     pub fn dir(&self) -> &Path {
         &self.dir

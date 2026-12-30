@@ -82,6 +82,8 @@ impl Own {
 /// A volume of the archive that is being made of picked records.
 struct Pack {
     name: u64,
+    /// It may have compressed pieces.
+    packed: bool,
     end: u64,
     lists: Vec<Range>,
 }
@@ -431,14 +433,16 @@ impl Sender {
             o.uses.extend(found);
         }
         let (blobs, old) = (&srv.db.blobs, self.old);
+        // (this volume is there, so what it may have is known)
+        let packed = blobs.may_be_packed();
         let mut new = all.iter().zip(&has).filter(|(p, has)| has.is_none() && ((p.second() as u64) >= old || blobs.lives(&p.id))).map(|x| x.0).peekable();
         while new.peek().is_some() {
             if is_over(until) {
                 return Ok(Step::Later);
             }
-            let (name, start) = self.room(k, o)?;
+            let (name, start) = self.room(k, o, packed)?;
             o.uses.insert(name);
-            let (mut b, mut sent) = (if start == 0 { front(name).to_vec() } else { vec![] }, vec![]);
+            let (mut b, mut sent) = (if start == 0 { front(name, packed).to_vec() } else { vec![] }, vec![]);
             let mut upto = from;
             while b.len() < LOT
                 && let Some(p) = new.next()
@@ -471,8 +475,8 @@ impl Sender {
         Ok(Step::Done)
     }
     /// The volume that takes picked records, and where they go.
-    fn room(&mut self, k: &Keeper, now: &Own) -> io::Result<(u64, u64)> {
-        if let Some(mut p) = self.pack.take_if(|p| p.end + LOT as u64 > MOST)
+    fn room(&mut self, k: &Keeper, now: &Own, packed: bool) -> io::Result<(u64, u64)> {
+        if let Some(mut p) = self.pack.take_if(|p| p.end + LOT as u64 > MOST || packed && !p.packed)
             && p.lists.len() > 1
         {
             index::join(&self.archive, p.name, &mut p.lists)?;
@@ -480,7 +484,7 @@ impl Sender {
         if self.pack.is_none() {
             let name = self.new_name(0);
             self.declare(k, now, &BTreeSet::from([name]), true)?;
-            self.pack = Some(Pack { name, end: 0, lists: vec![] });
+            self.pack = Some(Pack { name, packed, end: 0, lists: vec![] });
         }
         Ok(self.pack.as_ref().map(|p| (p.name, p.end)).unwrap())
     }

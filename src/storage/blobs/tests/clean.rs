@@ -214,7 +214,7 @@ fn nothing_is_lost_while_it_cleans() {
     let u = b.usage();
     assert!(u.used <= 2 * u.live + 2 * SIZE, "{u:?}");
     let live = b.known(|k| {
-        let sizes = k.blobs.values().map(|b| b.spots.iter().map(|s| super::super::volume::record_size(s.len as usize)).sum::<u64>()).sum::<u64>();
+        let sizes = k.blobs.values().map(|b| b.spots.iter().map(|s| super::super::volume::record_size(s.stored as usize)).sum::<u64>()).sum::<u64>();
         (sizes, k.counted())
     });
     assert_eq!(live.1, (live.0, 0), "the counts are right in the end");

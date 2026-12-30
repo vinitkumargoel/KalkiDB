@@ -2,11 +2,12 @@
 //!
 //! Behind the last record come blocks of up to 8192 entries, each block with a u64 checksum behind it. An entry has 24 bytes: 12 bytes id
 //! of the blob, u32 offset of the record, u32 length of the content, and u32 number of the piece, whose highest bit says that it is the
-//! last one. The file ends with 48 bytes: magic, u64 offset of the list, u32 entries, u32 how many of them are the last piece of their
+//! last one. In a volume that may have compressed pieces it has 28 bytes, with the length of the piece itself at the end, and the list has
+//! another magic. The file ends with 48 bytes: magic, u64 offset of the list, u32 entries, u32 how many of them are the last piece of their
 //! blob, 16 bytes unused, and a u64 checksum. All checksums go over the id that the volume was begun with too.
 //!
 //! A volume without a list, or with a damaged one, is as good as any other: it only takes longer to open.
-use super::volume::{HEADER, Volume};
+use super::volume::{HEADER, PLAIN, Volume};
 use super::walk::Found;
 use super::{Blobs, Id, Spot};
 use crate::base::sys::{self, FileExt};
@@ -16,15 +17,21 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
 
 const MAGIC: &[u8; 8] = b"KALKILST";
+const MAGIC_PACKED: &[u8; 8] = b"KALKILS2";
 const TAIL: usize = 48;
+/// Of an entry, without and with the length of the piece itself.
 const ENTRY: usize = 24;
-const BLOCK: usize = 8192 * ENTRY;
+const ENTRY_PACKED: usize = 28;
+/// Entries in a block.
+const BLOCK: usize = 8192;
 const LAST: u32 = 1 << 31;
 
 /// What the end of a file says of its list.
 pub(super) struct List {
     pub(super) at: u64,
     count: u32,
+    /// Bytes of an entry.
+    entry: usize,
     /// So many blobs end in this volume.
     pub(super) blobs: u32,
 }
@@ -36,8 +43,8 @@ pub(super) struct Entry {
     pub(super) spot: Spot,
 }
 /// Bytes of the list of so many records.
-fn size(count: u64) -> u64 {
-    count * ENTRY as u64 + count.div_ceil((BLOCK / ENTRY) as u64) * 8 + TAIL as u64
+fn size(count: u64, entry: usize) -> u64 {
+    count * entry as u64 + count.div_ceil(BLOCK as u64) * 8 + TAIL as u64
 }
 impl Volume {
     fn list_sum(&self, b: &[u8]) -> u64 {
@@ -68,7 +75,8 @@ impl Volume {
     /// Writes the list behind the records. Returns where it ends. None: offsets don't go so far.
     fn write_list(&self, at: u64) -> io::Result<Option<u64>> {
         let (mut pos, mut count, mut blobs) = (at, 0u32, 0u32);
-        let mut block = Vec::with_capacity(BLOCK + 8);
+        let (magic, entry) = if self.format > PLAIN { (MAGIC_PACKED, ENTRY_PACKED) } else { (MAGIC, ENTRY) };
+        let mut block = Vec::with_capacity(BLOCK * entry + 8);
         let (mut done, unread) = (Ok(()), self.unread.load(Relaxed));
         let mut put = |block: &mut Vec<u8>| {
             let sum = self.list_sum(block);
@@ -87,9 +95,12 @@ impl Volume {
             for x in [off as u32, h.len, h.n | if h.last { LAST } else { 0 }] {
                 block.extend_from_slice(&x.to_le_bytes());
             }
+            if entry == ENTRY_PACKED {
+                block.extend_from_slice(&h.content().to_le_bytes());
+            }
             count += 1;
             blobs += h.last as u32;
-            if block.len() == BLOCK {
+            if block.len() == BLOCK * entry {
                 done = put(&mut block);
             }
             done.is_ok()
@@ -109,7 +120,7 @@ impl Volume {
             r => r?,
         }
         let mut t = [0; TAIL];
-        t[..8].copy_from_slice(MAGIC);
+        t[..8].copy_from_slice(magic);
         t[8..16].copy_from_slice(&at.to_le_bytes());
         t[16..20].copy_from_slice(&count.to_le_bytes());
         t[20..24].copy_from_slice(&blobs.to_le_bytes());
@@ -122,23 +133,26 @@ impl Volume {
     pub(super) fn find_list(&self, len: u64) -> Option<List> {
         let mut t = [0; TAIL];
         self.file.read_exact_at(&mut t, len.checked_sub(TAIL as u64)?).ok()?;
-        let l = List { at: rd64(&t[8..]), count: rd32(&t[16..]), blobs: rd32(&t[20..]) };
-        let ok = t[..8] == *MAGIC && self.list_sum(&t[..40]) == rd64(&t[40..]) && l.at >= HEADER && l.at.checked_add(size(l.count.into())) == Some(len);
+        let entry = if t[..8] == *MAGIC_PACKED { ENTRY_PACKED } else { ENTRY };
+        let l = List { at: rd64(&t[8..]), count: rd32(&t[16..]), blobs: rd32(&t[20..]), entry };
+        let ok = (t[..8] == *MAGIC || entry == ENTRY_PACKED) && self.list_sum(&t[..40]) == rd64(&t[40..]) && l.at >= HEADER && l.at.checked_add(size(l.count.into(), entry)) == Some(len);
         ok.then_some(l)
     }
     /// Reads the list. False: it is damaged somewhere. What `each` has got until then is right all the same.
     pub(super) fn read_list(&self, l: &List, mut each: impl FnMut(Entry)) -> bool {
-        let (mut left, mut pos) = (l.count as usize * ENTRY, l.at);
+        let (mut left, mut pos) = (l.count as usize * l.entry, l.at);
         let mut b = vec![];
         while left > 0 {
-            let n = left.min(BLOCK);
+            let n = left.min(BLOCK * l.entry);
             b.resize(n + 8, 0);
             if self.file.read_exact_at(&mut b, pos).is_err() || self.list_sum(&b[..n]) != rd64(&b[n..]) {
                 return false;
             }
-            for e in b[..n].chunks_exact(ENTRY) {
+            for e in b[..n].chunks_exact(l.entry) {
+                let stored = rd32(&e[16..]);
+                let len = if l.entry == ENTRY_PACKED { rd32(&e[24..]) } else { stored };
                 let n = rd32(&e[20..]);
-                each(Entry { id: e[..12].try_into().unwrap(), n: n & !LAST, last: n & LAST != 0, spot: Spot { vol: self.id, off: rd32(&e[12..]), len: rd32(&e[16..]) } });
+                each(Entry { id: e[..12].try_into().unwrap(), n: n & !LAST, last: n & LAST != 0, spot: Spot { vol: self.id, off: rd32(&e[12..]), len, stored } });
             }
             left -= n;
             pos += n as u64 + 8;

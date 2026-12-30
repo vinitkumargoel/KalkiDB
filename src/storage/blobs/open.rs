@@ -82,7 +82,7 @@ fn take_in(v: &mut Volume, len: u64, list: Option<List>, newest: bool, all: &mut
         match f {
             Found::Good(off, h) if list.is_none() && !newest && all.has(&h) && v.piece(off, &h.id).is_err() => torn.push(off as u32),
             Found::Good(off, h) => {
-                all.add(Entry { id: h.id, n: h.n, last: h.last, spot: Spot { vol: v.id, off: off as u32, len: h.len } });
+                all.add(Entry { id: h.id, n: h.n, last: h.last, spot: Spot::of(v.id, off, &h) });
                 end = off + h.size();
             }
             Found::Bad(off, _) => torn.push(off as u32),
@@ -132,6 +132,6 @@ impl Blobs {
         }
         known.blobs = all.whole();
         known.bytes = known.blobs.values().map(|b| b.len).sum();
-        Ok(Arc::new(Blobs { dir, known: Mutex::new(known), tail: Default::default(), sync: Default::default(), checks: Default::default() }))
+        Ok(Arc::new(Blobs { dir, known: Mutex::new(known), tail: Default::default(), sync: Default::default(), packs: Default::default(), checks: Default::default() }))
     }
 }

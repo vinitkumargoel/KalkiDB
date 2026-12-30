@@ -157,7 +157,7 @@ impl Blobs {
     pub fn look_again(&self) {
         let all: Vec<(Id, Spot)> = self.each_hurt(|all| all.iter().map(|(id, s)| (*id, s.spot)).collect());
         for (id, spot) in all {
-            let vol = self.known(|k| k.volumes.get(&spot.vol).cloned());
+            let vol = self.known(|k| k.volumes.get(&{ spot.vol }).cloned());
             let good = vol.is_some_and(|v| v.piece(spot.off as u64, &id).is_ok());
             let mut hurt = self.checks.hurt.lock().unwrap();
             if good {

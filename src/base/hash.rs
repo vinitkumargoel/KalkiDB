@@ -1,5 +1,6 @@
 //! MD5, for what MongoDB's protocol still builds on it: checksums of files and databases, and the names in the older
 //! kind of password. Nothing here is a defence against anyone.
+use aws_lc_sys::{MD5_CTX, MD5_Update};
 use std::sync::OnceLock;
 
 #[derive(Clone)]
@@ -49,9 +50,17 @@ impl Md5 {
             Self::block(&mut self.h, &self.buf);
             self.buf.clear();
         }
-        let mut whole = p.chunks_exact(64);
-        whole.by_ref().for_each(|b| Self::block(&mut self.h, b));
-        self.buf.extend_from_slice(whole.remainder());
+        let (whole, rest) = p.split_at(p.len() / 64 * 64);
+        // for much at once the library has code of its own for each processor
+        if whole.len() >= 1024 {
+            let mut c = MD5_CTX { h: self.h, Nl: 0, Nh: 0, data: [0; 64], num: 0 };
+            // SAFETY: a plain structure of our own and a slice. As these are whole blocks, nothing stays behind in `data`.
+            unsafe { MD5_Update(&mut c, whole.as_ptr().cast(), whole.len() as _) };
+            self.h = c.h;
+        } else {
+            whole.chunks_exact(64).for_each(|b| Self::block(&mut self.h, b));
+        }
+        self.buf.extend_from_slice(rest);
     }
     /// How far it has come, in the form filemd5 hands out: bits in whole blocks, sums, bytes left over.
     pub fn state(&self) -> Vec<u8> {
@@ -200,5 +209,10 @@ mod tests {
             m.add(&long[cut..]);
             assert_eq!(m.done(), md5(long));
         }
+        // much at once is the same as block by block
+        let much: Vec<u8> = (0..5000u32).map(|i| (i * i >> 3) as u8).collect();
+        let mut m = Md5::new();
+        much.chunks(777).for_each(|c| m.add(c));
+        assert_eq!(m.done(), md5(&much));
     }
 }
