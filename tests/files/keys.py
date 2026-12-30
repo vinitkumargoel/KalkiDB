@@ -202,7 +202,8 @@ def closed(c, auth=True):
     """Nobody writes to the database of the files."""
     f, other = c.kalkidb_files, c.elsewhere
     other.a.insert_one({"_id": 1})
-    before = list(f.objects.find())
+    before, names = list(f.objects.find()), sorted(f.list_collection_names())
+    assert set(names) - {"keys"} == {"buckets", "objects", "parts", "uploads"}, names   # (keys: when each was used last)
     assert before and f.objects.count_documents({}) and list(f.objects.list_indexes()) and "kalkidb_files" in c.list_database_names() and f.command("validate", "objects")["valid"]
     uuid = next(x for x in f.list_collections() if x["name"] == "objects")["info"]["uuid"]
     op = lambda **o: lambda: c.admin.command("applyOps", [o])
@@ -235,7 +236,7 @@ def closed(c, auth=True):
             if e.code != 13 or "belongs to file storage" not in str(e):
                 went.append((name, str(e)))
     assert not went, went
-    assert list(f.objects.find()) == before and sorted(f.list_collection_names()) == ["buckets", "objects", "parts", "uploads"], f.list_collection_names()
+    assert list(f.objects.find()) == before and sorted(f.list_collection_names()) == names, f.list_collection_names()
     assert len(list(f.objects.list_indexes())) == 2 and c.elsewhere.list_collection_names() == ["a"]
 
 
