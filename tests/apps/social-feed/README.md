@@ -26,6 +26,8 @@ rule for every stage, and `tests/answers/cases/meta.py` checks each stage behind
 
 ## What was run
 
+The numbers are those from before the fixes.
+
 | Part | What it does | Differences |
 | --- | --- | --- |
 | `run.mjs` | 28 kinds of reads and 12 of writes, 546 steps for each seed, then all data and all indexes compared; 48 clients at once; paging while others write; a change stream | 7 |
@@ -47,6 +49,8 @@ Seen on the way, not faults of KalkiDB:
 
 - `$setWindowFields` with `$rank` after `$densify` with partitions fails in MongoDB with code 9973200.
 - `$sort` by text score and then `$group` or `$count` fails in MongoDB with code 16410 (`$computed0`).
+- A text score that `$redact` is the first to ask for is missing in MongoDB, without an error, so `$redact` drops everything (`meta.py` shows these).
+- A `$sort` by a text score that is not there is an error in KalkiDB. MongoDB leaves the sort out when another `$sort` follows, and the error with it.
 - `$bottom` by a field in a list, after some filters, gives another document than a sort does.
 - With `numericOrdering`, `$gt` can leave out a text such as `9०ñ` that its own sort and its own index put behind.
 - Which spelling names a group of texts that a collation calls equal, and which error comes first when a filter has a mistake in it, are left open by both.
