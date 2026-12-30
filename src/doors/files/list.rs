@@ -225,11 +225,27 @@ impl Files {
     pub(super) fn hold_bucket(&mut self, name: &str) -> Res<RwLockReadGuard<'static, ()>> {
         self.enter_bucket(name).map(|b| b.0)
     }
+    /// The same for whoever deletes files. It costs nothing as long as no bucket has ever kept versions: then the collection for them, which
+    /// is made before the first bucket is said to keep them, is not there, and whether the bucket is there is not looked at.
+    pub(super) fn enter_to_remove(&mut self, name: &str) -> Res<(RwLockReadGuard<'static, ()>, Keep)> {
+        let held = gate(name).read().unwrap_or_else(|e| e.into_inner());
+        if self.versions_there().is_err() {
+            return Ok((held, Keep::Never));
+        }
+        drop(held);
+        self.enter_bucket(name)
+    }
     /// The same, and whether the bucket keeps versions, which nobody changes meanwhile either.
     pub(super) fn enter_bucket(&mut self, name: &str) -> Res<(RwLockReadGuard<'static, ()>, Keep)> {
         let held = gate(name).read().unwrap_or_else(|e| e.into_inner());
         match self.bucket(name)? {
-            Some(b) => Ok((held, Keep::of(&b))),
+            Some(b) => {
+                let keep = Keep::of(&b);
+                if keep != Keep::Never {
+                    self.versions_there()?;
+                }
+                Ok((held, keep))
+            }
             None => err(NS_NOT_FOUND, "there is no bucket with this name"),
         }
     }

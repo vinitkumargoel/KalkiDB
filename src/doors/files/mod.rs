@@ -274,7 +274,7 @@ impl Files {
     /// The same, but only if its card has these fields too.
     pub fn remove_if(&mut self, bucket: &str, key: &str, old: &[u8]) -> Res<Option<Card>> {
         self.made = None;
-        let (_bucket, keep) = self.enter_bucket(bucket)?;
+        let (_bucket, keep) = self.enter_to_remove(bucket)?;
         if keep != Keep::Never {
             let done = self.hide(bucket, &[key], old, keep)?.pop().flatten();
             return Ok(done.and_then(|(was, id)| {
@@ -291,6 +291,8 @@ impl Files {
         let was = removed(&r);
         if was.is_some() {
             self.changed(was.as_ref(), None);
+        } else {
+            self.keeps(bucket)?; // (an error if there is no such bucket)
         }
         self.let_go(was.as_ref());
         Ok(was)
@@ -304,7 +306,7 @@ impl Files {
     pub fn remove_all(&mut self, bucket: &str, keys: &[&str]) -> Vec<Res<Option<String>>> {
         // (one that got another name after its card was read would lose its content)
         let _names: Vec<_> = keys.iter().map(|k| uploads::hold_place(bucket, k, false)).collect();
-        let (_bucket, keep) = match self.enter_bucket(bucket) {
+        let (_bucket, keep) = match self.enter_to_remove(bucket) {
             Ok(b) => b,
             Err(e) => return keys.iter().map(|_| Err(e.clone())).collect(),
         };
