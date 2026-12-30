@@ -59,6 +59,9 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if wants("indexStats") || wants("catalogStats") {
         put_catalog(srv, wants("indexStats"), &mut v)?;
     }
+    if wants("files") {
+        put_files(srv, &mut v);
+    }
     if wants("network") {
         v.put("network/listenerSocketBacklogQueueDepths", V::array([document(|o| o.i32(&srv.host(), waiting(srv.port) as i32))]));
     }
@@ -278,6 +281,12 @@ fn put_storage(srv: &Server, v: &mut Values) {
     v.put("storageEngine/persistent", V::bool(true));
     if let Some(saving) = srv.saving.get() {
         v.put("kalkidb/backup", V::own(DOC, saving.shown()));
+    }
+}
+fn put_files(srv: &Server, v: &mut Values) {
+    let u = srv.db.blobs.usage();
+    for (k, n) in [("files/blobs", u.blobs), ("files/bytes", u.live), ("files/volumes", u.volumes), ("files/volumeBytes", u.used), ("files/deadBytes", u.dead), ("files/damaged", u.damaged)] {
+        v.count(k, n);
     }
 }
 fn put_cursors(srv: &Server, v: &mut Values) {

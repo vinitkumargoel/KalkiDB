@@ -115,7 +115,7 @@ fn serve() {
     let listeners = net::open(&o.bind, o.port).unwrap_or_else(|e| quit(e));
     let saving = o.backup.take().map(|plan| keeper::start(&srv, plan).unwrap_or_else(|e| bad(&o, e)));
     recent::watch(o.slow_ms);
-    open_doors(&o, &srv);
+    open_doors(&mut o, &srv);
     let ready = || {
         let free = if o.auth { "" } else { ", no sign-in required" };
         let took = start.elapsed().as_millis();
@@ -238,7 +238,7 @@ fn files_in_background(o: &Options, srv: &Arc<Server>) {
     }
 }
 /// Opens the addresses for agents, for HTTP, for files and for the dashboard, which shows where the others are.
-fn open_doors(o: &Options, srv: &Arc<Server>) {
+fn open_doors(o: &mut Options, srv: &Arc<Server>) {
     let listen = |at: &str| web_server::listen(at, o.auth);
     let mut others = dashboard::Others::default();
     if let Some(at) = &o.mcp {
@@ -250,7 +250,7 @@ fn open_doors(o: &Options, srv: &Arc<Server>) {
         others.apps = Some((first.unwrap_or_else(|e| quit(format!("--http {at}: {e}"))), o.apps.clone()));
     }
     if let Some(at) = &o.s3 {
-        let first = listen(at).and_then(|l| s3::open(srv, l));
+        let first = listen(at).and_then(|l| s3::open(srv, l, o.s3_proxies.take().unwrap_or_default()));
         others.s3 = Some(first.unwrap_or_else(|e| quit(format!("--s3 {at}: {e}"))));
     }
     files::tend(srv);

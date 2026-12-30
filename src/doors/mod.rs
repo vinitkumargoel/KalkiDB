@@ -6,6 +6,7 @@ pub mod files;
 pub mod http;
 mod keys;
 mod limits;
+pub mod proxies;
 mod run;
 pub mod s3;
 pub mod web_server;
@@ -13,4 +14,7 @@ pub mod web_server;
 use crate::commands::table::{ADMIN, Command, Need, row};
 
 /// The commands of this folder.
-pub const COMMANDS: &[Command] = &[row("manageApiKeys", http::apps::command, Need::Signed).pooled().with(ADMIN)];
+pub const COMMANDS: &[Command] = &[
+    row("manageApiKeys", http::apps::command, Need::Signed).pooled().with(ADMIN),
+    row("manageS3Keys", s3::command, Need::Signed).pooled().with(ADMIN),
+];

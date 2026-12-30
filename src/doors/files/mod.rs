@@ -7,6 +7,7 @@
 mod card;
 mod list;
 mod tend;
+pub mod uploads;
 
 pub use card::{Card, Piece};
 pub use list::{Listing, Wanted};
@@ -25,7 +26,7 @@ use std::io::{self, Read};
 use std::sync::Arc;
 
 /// The database that the cards are in. Everyone with the right may read it, but only the server writes to it.
-pub const DB: &str = "kalkidb_files";
+pub const DB: &str = crate::commands::closed::FILES;
 /// Cards of files, unique by bucket `b` and key `k`.
 pub const OBJECTS: &str = "objects";
 /// {_id: name, at: when it was made} and the settings of the bucket.
@@ -195,7 +196,7 @@ impl Files {
     }
     /// After an error of put, put_if or put_new: lets the content of the new card go. But if the card may have been written all the same,
     /// as when other members have not confirmed it in time, it stays, and tend.rs sees later whether a card names it.
-    pub fn let_go_unless_unclear(&self, new: &Card) {
+    pub fn let_go_unless_unclear(&mut self, new: &Card) {
         if !self.unclear {
             self.let_go(Some(new));
         }
@@ -270,11 +271,11 @@ impl Files {
                 all[*i] = Some(fault_of(e.v));
             }
         }
-        let gone: Vec<Id> = some.iter().filter(|(i, _)| all[*i].is_none()).flat_map(|(_, c)| c.ids()).collect();
+        let gone: Vec<Id> = some.iter().filter(|(i, c)| all[*i].is_none() && !self.in_parts(c)).flat_map(|(_, c)| c.ids()).collect();
         self.drop_blobs(&gone);
     }
-    fn let_go(&self, card: Option<&Card>) {
-        if let Some(c) = card {
+    fn let_go(&mut self, card: Option<&Card>) {
+        if let Some(c) = card.filter(|c| !self.in_parts(c)) {
             self.drop_blobs(&c.ids());
         }
     }

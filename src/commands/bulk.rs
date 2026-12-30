@@ -360,9 +360,6 @@ fn insert(cx: &mut Cx, ns: &str, from: usize, ops: &[Op], ordered: bool, all: &m
     Ok(())
 }
 fn rights(cx: &mut Cx, ops: &[Op], names: &[&str]) -> Res<()> {
-    if !cx.srv.auth {
-        return Ok(());
-    }
     let pass = opt_bool(cx.body, "bypassDocumentValidation", false);
     for (at, ns) in names.iter().enumerate() {
         let (db, coll) = ns.split_once('.').unwrap_or((ns, ""));

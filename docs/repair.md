@@ -13,13 +13,14 @@ kalkidb --dbpath ./repaired
 ```
 
 The damaged directory is only read, never changed, so nothing gets worse and you can look at it again later. The new directory must be empty
-and needs about as much room as the documents take. Stop the server first. Nothing of this runs in normal use.
+and needs about as much room as the documents and the stored files take. Stop the server first. Nothing of this runs in normal use.
 
 ## What it saves
 
 - The newest intact version of every document, wherever it is in the files. Each record has a checksum, and the repair goes on behind a damaged one.
 - Collections with their options, views, indexes, users and roles, from the file `catalog`.
-- Files with a damaged beginning, that are cut short, or that the disk can only read in part.
+- The files in buckets, as far as their content is intact. A file with a damaged piece is not saved, and is named.
+- Data files with a damaged beginning, that are cut short, or that the disk can only read in part.
 
 At the end it opens the copy to see that it works.
 
@@ -35,6 +36,7 @@ lost, with 2 when something was or has to be checked, and with 1 when the repair
 | it was deleted, but that record is damaged, so the document is back | Delete it again |
 | a second document with this _id was left out | An older document came back, and a newer one has its `_id` |
 | bytes cannot be read, and what they were is not known | Too much is damaged there to say whose they were. Documents may be missing, old, or back again without being listed one by one |
+| its content is damaged and was not saved | A file in a bucket is lost, though it is still listed there. Store it again, or delete it |
 | the index does not fit what was saved, and was left out | Mostly a unique index: an old version that came back has the same value as another document. Put that right and create the index again |
 
 **If the catalog is damaged,** what can still be read of it is used, but without users and roles, since a changed right could let in the

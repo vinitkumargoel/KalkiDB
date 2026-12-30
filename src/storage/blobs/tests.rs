@@ -1,3 +1,5 @@
+mod open;
+
 use super::*;
 use std::io::Read;
 
@@ -77,4 +79,21 @@ fn nobody_else_is_forgotten() {
     assert_eq!(b.keep(&|id| *id == one, u32::MAX).dropped, 1);
     let three = open.finish().unwrap().0;
     assert!(b.len(&two).is_none() && all(&b, &one) == b"one" && all(&b, &three) == b"x");
+}
+#[test]
+fn a_backup_shares_only_what_stays_as_it_is() {
+    let d = Dir::new("shared");
+    let one = put(&Blobs::open(&d.0).unwrap(), b"one");
+    // after a start nobody knows yet whether the newest volume is gone on with
+    let b = Blobs::open(&d.0).unwrap();
+    assert!(!b.volumes().unwrap()[0].full);
+    drop(b);
+    let (_, path) = volumes_in(&d.0).unwrap().remove(0);
+    let (link, before) = (d.0.join("link"), std::fs::read(&path).unwrap());
+    std::fs::hard_link(&path, &link).unwrap();
+    let b = Blobs::open(&d.0).unwrap();
+    let two = put(&b, b"two");
+    assert_eq!(std::fs::read(&link).unwrap(), before);
+    let full: Vec<bool> = b.volumes().unwrap().iter().map(|v| v.full).collect();
+    assert_eq!((full, all(&b, &one), all(&b, &two)), (vec![true, false], b"one".to_vec(), b"two".to_vec()));
 }

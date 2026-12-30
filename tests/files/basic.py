@@ -14,8 +14,7 @@ def refused(f, code):
 
 
 with Server() as s:
-    # (checksums in trailers have a test of their own)
-    s3 = s.client(request_checksum_calculation="when_required", response_checksum_validation="when_required")
+    s3 = s.client()
     s3.create_bucket(Bucket="photos")
     refused(lambda: s3.put_object(Bucket="none", Key="a", Body=b"x"), "NoSuchBucket")
     refused(lambda: s3.get_object(Bucket="photos", Key="a"), "NoSuchKey")

@@ -2,9 +2,20 @@
 use crate::base::err::*;
 use crate::types::bson::*;
 use passwords::{Cred, Mech};
+use std::borrow::Cow;
 
 pub mod passwords;
 pub mod privileges;
+
+/// Where the secret of an S3 key is, which has to be kept as it is (doors/s3/keys.rs). It is written down with the user, and shown to nobody.
+pub struct Keeps {
+    /// The names of their users, of the database $external, begin with this.
+    pub user: &'static str,
+    /// The document in customData, and the field in that.
+    pub field: &'static str,
+    pub secret: &'static str,
+}
+pub const KEEPS: Keeps = Keeps { user: "s3.", field: "s3", secret: "secret" };
 
 #[derive(Clone)]
 pub struct User {
@@ -45,23 +56,60 @@ impl User {
         Mech::ALL.into_iter().filter_map(|m| Some((m, self.cred(m)?))).for_each(|(m, c)| o.doc(m.name(), &c.to_doc()));
         o.end(c);
     }
+    /// The document in customData that has a secret, or would have one.
+    fn keeping(&self) -> Option<&[u8]> {
+        let is_key = self.db == "$external" && self.name.starts_with(KEEPS.user);
+        get(&self.custom, KEEPS.field.as_bytes()).filter(|d| is_key && d.t == DOC).map(|d| d.v)
+    }
+    /// customData as others may see it.
+    fn shown(&self) -> Cow<'_, [u8]> {
+        match self.keeping() {
+            Some(d) if get(d, KEEPS.secret.as_bytes()).is_some() => Cow::Owned(self.with_secret(d, None)),
+            _ => Cow::Borrowed(&self.custom),
+        }
+    }
+    /// customData with this secret, or without any.
+    fn with_secret(&self, d: &[u8], secret: Option<&El>) -> Vec<u8> {
+        let new = doc(|o| {
+            iter(d).filter(|e| e.key != KEEPS.secret.as_bytes()).for_each(|e| o.el(&e));
+            secret.iter().for_each(|s| o.el(s));
+        });
+        doc(|o| iter(&self.custom).for_each(|e| if e.key == KEEPS.field.as_bytes() { o.doc(KEEPS.field, &new) } else { o.el(&e) }))
+    }
+    /// Takes over the secret that this user had. Whoever changes what they are shown of a user can't know that there is one.
+    pub fn keep_secret(&mut self, old: &User) {
+        let same = (self.id, &self.db, &self.name) == (old.id, &old.db, &old.name);
+        let secret = old.keeping().and_then(|d| get(d, KEEPS.secret.as_bytes()));
+        if let (true, Some(s), Some(d)) = (same, secret, self.keeping())
+            && get(d, KEEPS.secret.as_bytes()).is_none()
+        {
+            self.custom = self.with_secret(d, Some(&s));
+        }
+    }
     /// The document of system.users.
     pub fn to_doc(&self) -> Vec<u8> {
+        self.written(&self.shown())
+    }
+    fn written(&self, custom: &[u8]) -> Vec<u8> {
         let mut o = vec![];
         let d = o.begin();
         self.put_name(&mut o);
         self.put_creds(&mut o);
-        self.put_rest(&mut o, true, true);
+        self.put_parts(&mut o, custom, true);
         o.end(d);
         o
     }
     pub fn put_rest(&self, o: &mut Vec<u8>, custom: bool, limits: bool) {
+        let custom = if custom { self.shown() } else { Cow::default() };
+        self.put_parts(o, &custom, limits);
+    }
+    fn put_parts(&self, o: &mut Vec<u8>, custom: &[u8], limits: bool) {
         let some = limits && !self.limits.is_empty();
         if some && !self.late {
             o.raw(ARRAY, b"authenticationRestrictions", &self.limits);
         }
-        if custom && !self.custom.is_empty() {
-            o.doc("customData", &self.custom);
+        if !custom.is_empty() {
+            o.doc("customData", custom);
         }
         put_roles(o, "roles", &self.roles);
         if some && self.late {
@@ -164,7 +212,7 @@ fn old_user(d: &[u8]) -> Option<User> {
 /// How the catalog and the replication log keep them.
 impl User {
     pub fn entry(&self) -> Vec<u8> {
-        self.to_doc()
+        self.written(&self.custom)
     }
     pub fn from_entry(e: &[u8]) -> Res<User> {
         let u = if get(e, b"credentials").is_none() { old_user(e) } else { User::parse(e) };
@@ -191,4 +239,45 @@ pub fn put_roles(o: &mut Vec<u8>, key: &str, roles: &[(String, String)]) {
 }
 fn read_roles(d: &[u8]) -> Vec<(String, String)> {
     get(d, b"roles").iter().flat_map(|r| r.items()).filter_map(|r| Some((opt_str(r.v, "role")?.into(), opt_str(r.v, "db")?.into()))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn has(d: &[u8], what: &[u8]) -> bool {
+        d.windows(what.len()).any(|w| w == what)
+    }
+    #[test]
+    fn the_secret_of_a_key_is_kept_and_not_shown() {
+        let custom = |s: Option<&str>| {
+            doc(|o| {
+                o.i32("a", 1);
+                o.doc(
+                    "s3",
+                    &doc(|o| {
+                        o.str("label", "x");
+                        s.iter().for_each(|s| o.str("secret", s));
+                    }),
+                );
+            })
+        };
+        let u = User { db: "$external".into(), name: "s3.K".into(), id: [1; 16], sha1: None, sha256: None, roles: vec![], custom: custom(Some("hush")), limits: vec![], late: false };
+        assert!(User::from_entry(&u.entry()).unwrap().custom == u.custom);
+        let mut o = vec![];
+        u.put_rest(&mut o, true, true);
+        assert!(!has(&u.to_doc(), b"hush") && !has(&o, b"hush") && has(&o, b"label"));
+        // someone changes what they see
+        let seen = User::parse(&u.to_doc()).unwrap();
+        assert!(seen.custom == custom(None));
+        let kept = |new: User| {
+            let mut new = new;
+            new.keep_secret(&u);
+            new.custom
+        };
+        assert!(kept(seen.clone()) == u.custom && kept(User { custom: custom(Some("new")), ..seen.clone() }) == custom(Some("new")));
+        // nobody gets it under another name, where it would be shown
+        assert!(!has(&kept(User { name: "me".into(), ..seen.clone() }), b"hush") && !has(&kept(User { id: [2; 16], ..seen }), b"hush"));
+        // what ordinary users have there is theirs
+        assert!(has(&User { name: "me".into(), ..u.clone() }.to_doc(), b"hush"));
+    }
 }
