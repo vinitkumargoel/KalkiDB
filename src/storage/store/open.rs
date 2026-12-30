@@ -272,8 +272,9 @@ fn newest(dir: &Path, cut: Option<u64>, old: &[(u64, PathBuf)]) -> io::Result<St
     }
     match Stored::read(&from) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            // (one that was never written to has none, but may have been started and stopped)
-            let used = |n: &str| n.ends_with(".seg") || matches!(n, "list" | "replset") || n.starts_with("catalog-") || n == "start" && crate::storage::saved::had_catalog(dir);
+            // (one that was never written to has none, but may have been started and stopped. Neither has a member of a set that is about to
+            // copy the others: of its files only "replset" is left)
+            let used = |n: &str| n.ends_with(".seg") || n == "list" || n.starts_with("catalog-") || n == "start" && crate::storage::saved::had_catalog(dir);
             if std::fs::read_dir(dir)?.flatten().any(|f| f.file_name().to_str().is_some_and(used)) {
                 return Err(odd(&format!("the catalog file is missing but data files exist. {RESTORE}")));
             }
