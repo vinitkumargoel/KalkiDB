@@ -9,6 +9,7 @@
 //! Commands of clients and of other members come in on the server's own threads: `commands`, `status`, `serve`.
 use crate::commands::table::{Command, Need, OnSecondary, QUIET, URGENT, WRITES, row};
 
+pub mod files;
 mod again;
 mod commands;
 pub mod config;

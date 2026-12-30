@@ -6,6 +6,7 @@ mod body;
 mod request;
 mod visit;
 
+pub use body::Body;
 pub use answer::{Answer, answer, not_understood, refuse};
 pub use request::{Method, Request};
 pub use visit::{MAX_WASTE, Visit};
@@ -50,6 +51,14 @@ pub trait Service: Send + Sync + 'static {
     /// Does this address pass on the requests of others?
     fn trusts(&self, _: IpAddr) -> bool {
         false
+    }
+    /// Does it take PUT and OPTIONS, and want all headers of a request?
+    fn takes_files(&self) -> bool {
+        false
+    }
+    /// Headers of every answer, each with its line break.
+    fn headers(&self) -> &'static str {
+        visit::ALWAYS
     }
     /// Answers a request whose head has been read. The connection ends with the answer, unless Visit::stay is called.
     fn answer(&self, v: &mut Visit, r: &Request) -> io::Result<Answer>;

@@ -1,0 +1,58 @@
+"""Starts a server with an S3 door for the tests of files, and stops it. Needs pymongo and boto3."""
+import os, shutil, socket, subprocess, sys, tempfile, time
+import boto3, pymongo
+from botocore.config import Config
+
+EXE = os.environ.get("KALKIDB", "target/debug/kalkidb")
+KEY, SECRET = "TESTKEY", "test-secret-of-forty-characters-01234567"
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Server:
+    """`with Server() as s:` gives one with the user root/root. s.s3 is a client of its S3 door, s.db one of the database."""
+
+    def __init__(self, *options, dir=None, env=None):
+        self.dir, self.keep = dir or tempfile.mkdtemp(prefix="kalkidb-files-"), dir is not None
+        self.port, self.s3_port = free_port(), free_port()
+        self.options, self.env = options, {**os.environ, "KALKIDB_S3_TEST_KEY": f"{KEY}:{SECRET}", **(env or {})}
+        self.start()
+
+    def start(self):
+        args = [EXE, "--dbpath", self.dir, "--port", self.port, "--auth", "--dashboard", "off", "--s3", self.s3_port, *self.options]
+        self.log = open(os.path.join(self.dir, "out.log"), "ab")
+        self.process = subprocess.Popen([str(a) for a in args], env=self.env, stdout=self.log, stderr=self.log)
+        for _ in range(200):
+            if self.process.poll() is not None:
+                sys.exit("the server ended: " + open(self.log.name).read()[-2000:])
+            try:
+                socket.create_connection(("127.0.0.1", self.s3_port), 1).close()
+                break
+            except OSError:
+                time.sleep(0.05)
+        try:
+            pymongo.MongoClient("127.0.0.1", self.port, directConnection=True).admin.command("createUser", "root", pwd="root", roles=["root"])
+        except pymongo.errors.OperationFailure:
+            pass  # there is one already
+        self.db = pymongo.MongoClient("127.0.0.1", self.port, username="root", password="root", directConnection=True)
+        self.s3 = self.client()
+
+    def client(self, key=KEY, secret=SECRET, **more):
+        more = {"signature_version": "s3v4", "s3": {"addressing_style": "path"}, "retries": {"total_max_attempts": 1}, **more}
+        return boto3.client("s3", endpoint_url=f"http://127.0.0.1:{self.s3_port}", aws_access_key_id=key, aws_secret_access_key=secret, region_name="us-east-1", config=Config(**more))
+
+    def stop(self, kill=False):
+        self.process.kill() if kill else self.process.terminate()
+        self.process.wait(30)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.stop()
+        if not self.keep:
+            shutil.rmtree(self.dir)

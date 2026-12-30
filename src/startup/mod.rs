@@ -12,7 +12,7 @@ use crate::base::stop::{on_quit, quit};
 use crate::base::{sys, work};
 use crate::base::report::say;
 use crate::commands::{cmd::Server, diary, params, recent, state};
-use crate::doors::{self, agents, dashboard, http, web_server};
+use crate::doors::{self, agents, dashboard, files, http, s3, web_server};
 use crate::network::{net, tls::Tls, unread};
 use crate::pipeline::stages::out;
 use crate::replication::{self, repl::Repl};
@@ -249,6 +249,12 @@ fn open_doors(o: &Options, srv: &Arc<Server>) {
         let first = listen(at).and_then(|l| http::open(srv, l, o.apps.clone()));
         others.apps = Some((first.unwrap_or_else(|e| quit(format!("--http {at}: {e}"))), o.apps.clone()));
     }
+    if let Some(at) = &o.s3
+        && let Err(e) = listen(at).and_then(|l| s3::open(srv, l))
+    {
+        quit(format!("--s3 {at}: {e}"));
+    }
+    files::tend(srv);
     // (a server in a sharded cluster has none unless it is asked for)
     let usual = || o.port.checked_add(1000).filter(|_| o.part == Part::None).map(|p| format!("127.0.0.1:{p}"));
     let Some(at) = o.dashboard.clone().or_else(usual).filter(|a| a != "off") else { return };

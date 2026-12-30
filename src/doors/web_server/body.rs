@@ -1,7 +1,7 @@
 //! What follows the head of a request: so many bytes, or pieces that each say how long they are.
 use super::request::Request;
 use super::visit::{BODY_TIME, MAX_HEAD, Visit};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read};
 use std::time::Instant;
 
 fn broken() -> io::Error {
@@ -96,5 +96,80 @@ impl Visit {
             }
             self.more(until)?;
         }
+    }
+}
+
+/// The body of a request, read bit by bit, however long it is. What is left of it when this is dropped ends the connection, as the next
+/// request can't be found then.
+pub struct Body<'a> {
+    v: &'a mut Visit,
+    /// Bytes to come: of the whole body, or of the chunk that is being read.
+    left: usize,
+    chunked: bool,
+    /// The sender waits for a word first.
+    waits: bool,
+    over: bool,
+}
+impl Visit {
+    /// The body of a request for a service that takes files.
+    pub fn body_of(&mut self, r: &Request) -> Body<'_> {
+        self.stay(false);
+        self.begun = true;
+        let left = if r.chunked { 0 } else { r.len };
+        Body { waits: r.waits && self.input.is_empty(), v: self, left, chunked: r.chunked, over: !r.chunked && left == 0 }
+    }
+}
+impl Body<'_> {
+    /// Has all of it been read? Then another request may follow.
+    pub fn is_over(&self) -> bool {
+        self.over
+    }
+    fn next_chunk(&mut self, until: Instant) -> io::Result<()> {
+        let head = self.v.line_in(until)?;
+        let n = head.split(';').next().unwrap_or("").trim_end_matches([' ', '\t']);
+        let ok = (1..=8).contains(&n.len()) && n.bytes().all(|c| c.is_ascii_hexdigit());
+        self.left = usize::from_str_radix(n, 16).ok().filter(|_| ok).ok_or_else(broken)?;
+        if self.left == 0 {
+            let mut left = MAX_HEAD;
+            loop {
+                let l = self.v.line_in(until)?;
+                if l.is_empty() {
+                    break;
+                }
+                left = left.checked_sub(l.len() + 2).ok_or_else(broken)?;
+            }
+            self.over = true;
+        }
+        Ok(())
+    }
+}
+impl Read for Body<'_> {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        // (whoever sends something now and then has as long as it takes)
+        let until = Instant::now() + BODY_TIME;
+        if std::mem::take(&mut self.waits) {
+            self.v.put(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        }
+        if self.chunked && self.left == 0 && !self.over {
+            self.next_chunk(until)?;
+        }
+        if self.over || b.is_empty() {
+            return Ok(0);
+        }
+        if self.v.input.is_empty() {
+            self.v.more(until)?;
+        }
+        let n = b.len().min(self.left).min(self.v.input.len());
+        b[..n].copy_from_slice(&self.v.input[..n]);
+        self.v.input.drain(..n);
+        self.left -= n;
+        if self.left == 0 {
+            if !self.chunked {
+                self.over = true;
+            } else if self.v.line_in(until)? != "" {
+                return Err(broken());
+            }
+        }
+        Ok(n)
     }
 }

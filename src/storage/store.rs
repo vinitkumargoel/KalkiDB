@@ -67,6 +67,8 @@ pub struct Db {
     /// Held while indexes are saved.
     pub(in crate::storage) saving: Mutex<()>,
     pub log: Arc<Log>,
+    /// The content of files, which is not in the log.
+    pub blobs: Arc<crate::storage::blobs::Blobs>,
     pub maker: crate::storage::cols::Maker,
     /// The catalog's entries as last saved, by hash: collections by id, then users and roles.
     saved: Mutex<Saved>,

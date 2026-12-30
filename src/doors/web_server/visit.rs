@@ -19,10 +19,12 @@ const WASTE_TIME: Duration = Duration::from_secs(1);
 /// What a refused request may bring along and still have it read, so that the answer arrives.
 pub const MAX_WASTE: usize = 64 << 10;
 pub(super) const MAX_HEAD: usize = 16 << 10;
+/// A body that comes from elsewhere goes out in parts of this size.
+const PART: usize = 256 << 10;
 /// A larger answer is the last one of its connection.
 const LARGE: usize = 256 << 10;
 /// The pages can load and do nothing but what comes from here, and no other page can show them inside itself.
-const ALWAYS: &str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\n\
+pub(super) const ALWAYS: &str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\n\
     Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n";
 
 enum Line {
@@ -43,6 +45,10 @@ pub struct Visit {
     bare: bool,
     /// What the service keeps until the answer is sent.
     held: Option<Box<dyn Send>>,
+    /// The body of the next answer, in place of the one it has, and its length.
+    source: Option<(u64, Box<dyn Read + Send>)>,
+    /// Has the body of this request been read, or a part of it?
+    pub(super) begun: bool,
     /// No other request may follow this one.
     last: bool,
 }
@@ -69,7 +75,7 @@ pub(super) fn meet(site: &Arc<Site>, sock: TcpStream, from: SocketAddr) {
         return;
     };
     let peer = Peer { addr: from.to_string(), client, server: Ipv4Addr::UNSPECIFIED.into() };
-    let v = Visit { site: site.clone(), sock, peer, place, line: Line::Plain, input: vec![], new: true, bare: false, held: None, last: true };
+    let v = Visit { site: site.clone(), sock, peer, place, line: Line::Plain, input: vec![], new: true, bare: false, held: None, source: None, last: true, begun: false };
     // when there is no thread to be had, the visit is dropped and the browser tries again
     // (the log shows this name, for all services)
     let _ = std::thread::Builder::new().name("dashboard".into()).stack_size(STACK).spawn(move || {
@@ -142,6 +148,15 @@ impl Visit {
     pub fn hold(&mut self, what: impl Send + 'static) {
         self.held = Some(Box::new(what));
     }
+    /// Sends so many bytes from here as the body of the next answer. An error there ends the connection, so that nobody takes a part for
+    /// the whole. The kind goes into the answer's own headers if `Answer::kind` is empty.
+    pub fn stream(&mut self, len: u64, from: Box<dyn Read + Send>) {
+        self.source = Some((len, from));
+    }
+    /// Is all of the body of this request still to be read?
+    pub fn is_unread(&self) -> bool {
+        !self.begun
+    }
     /// Reads the body of a request that is refused, if it is not too large: whoever still sends when the connection ends may never read
     /// why. False: it has not come in time.
     pub fn waste(&mut self, r: &Request) -> bool {
@@ -206,12 +221,14 @@ impl Visit {
         false
     }
     fn send(&mut self, a: Answer) -> io::Result<()> {
+        let source = self.source.take();
+        let len = source.as_ref().map_or(a.body.len() as u64, |s| s.0);
         let rules = self.site.service.rules();
         let good = rules.programs.is_some() || matches!(a.code, "200 OK" | "202 Accepted" | "304 Not Modified");
         let mut stays = "close".to_string();
         if !self.last
             && good
-            && a.body.len() <= LARGE
+            && (a.body.len() <= LARGE && source.is_none() || self.site.service.takes_files())
             && self.quiet()
             && !self.site.quits()
             && let Some(p) = self.site.rest()
@@ -219,12 +236,23 @@ impl Visit {
             self.move_to(p);
             stays = format!("keep-alive\r\nKeep-Alive: timeout={}", rules.idle_time.as_secs() - 1);
         }
-        let mut o = format!("HTTP/1.1 {}\r\nConnection: {stays}\r\n{ALWAYS}Content-Type: {}\r\nContent-Length: {}\r\n{}\r\n", a.code, a.kind, a.body.len(), a.more).into_bytes();
-        if !std::mem::take(&mut self.bare) {
+        let kind = if a.kind.is_empty() { String::new() } else { format!("Content-Type: {}\r\n", a.kind) };
+        // (an answer of this kind has no body, and says so by its code alone)
+        let length = if a.code.starts_with("204") { String::new() } else { format!("Content-Length: {len}\r\n") };
+        let mut o = format!("HTTP/1.1 {}\r\nConnection: {stays}\r\n{}{kind}{length}{}\r\n", a.code, self.site.service.headers(), a.more).into_bytes();
+        let bare = std::mem::take(&mut self.bare);
+        if !bare && source.is_none() {
             o.extend_from_slice(&a.body);
         }
         drop(a.body);
-        let sent = self.put(&o);
+        let mut sent = self.put(&o);
+        if let Some((len, mut from)) = source.filter(|_| !bare) {
+            let (mut left, mut b) = (len, vec![0; PART]);
+            while sent.is_ok() && left > 0 {
+                let most = b.len().min(left as usize);
+                sent = from.read(&mut b[..most]).and_then(|n| if n == 0 { Err(ErrorKind::UnexpectedEof.into()) } else { left -= n as u64; self.put(&b[..n]) });
+            }
+        }
         self.held = None;
         sent
     }
@@ -257,6 +285,7 @@ impl Visit {
     /// Reads a request and has it answered.
     fn serve(&mut self) -> io::Result<Answer> {
         self.last = true;
+        self.begun = false;
         let time = self.site.service.rules().head_time;
         let until = Instant::now() + time;
         if std::mem::take(&mut self.new) {
@@ -308,7 +337,7 @@ impl Visit {
             }
             self.more(until)?;
         };
-        let Some(r) = std::str::from_utf8(&self.input[..end]).ok().and_then(request::read) else { return Ok(Err(not_understood())) };
+        let Some(r) = std::str::from_utf8(&self.input[..end]).ok().and_then(|h| request::read(h, self.site.service.takes_files())) else { return Ok(Err(not_understood())) };
         self.input.drain(..end + 4);
         Ok(Ok(r))
     }

@@ -491,7 +491,8 @@ impl Db {
         };
         cat.users = stored.users.iter().map(|u| User::from_entry(u)).collect::<Res<_>>().map_err(|e| odd(&e.msg))?;
         cat.roles = stored.roles.iter().map(|r| Role::from_entry(r)).collect::<Res<_>>().map_err(|e| odd(&e.msg))?;
-        let db = Db::of(dir, lock, log, cat, past, sessions, stored.ts);
+        let blobs = crate::storage::blobs::Blobs::open(at)?;
+        let db = Db::of(dir, lock, log, blobs, cat, past, sessions, stored.ts);
         if kept.is_empty() && let Err(e) = std::fs::remove_file(db.dir.join("snapshots")) && e.kind() != io::ErrorKind::NotFound {
             return Err(e); // it would name snapshots nobody looks after from here on
         }
@@ -510,13 +511,15 @@ impl Db {
         Ok(Arc::new(db))
     }
     /// A database with what was read from its directory. `ts`: the catalog's file has everything up to there.
-    fn of(dir: &str, lock: std::fs::File, log: Log, cat: Catalog, past: Past, sessions: Sessions, ts: u64) -> Db {
+    #[allow(clippy::too_many_arguments)]
+    fn of(dir: &str, lock: std::fs::File, log: Log, blobs: Arc<crate::storage::blobs::Blobs>, cat: Catalog, past: Past, sessions: Sessions, ts: u64) -> Db {
         Db {
             dir: dir.into(),
             tidying: Mutex::default(),
             maker: Default::default(),
             saving: Mutex::default(),
             log: Arc::new(log),
+            blobs,
             saved: Mutex::default(),
             past: Mutex::new(past),
             settled: Mutex::new(0),
