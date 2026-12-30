@@ -247,6 +247,9 @@ impl<'a> Turn<'a> {
             failpoint::command(cx)?;
         }
         cx.common()?;
+        if self.part != Part::Router {
+            cx.takes_buckets()?;
+        }
         if self.part == Part::Shard {
             shard::enter(cx)?;
         }

@@ -197,7 +197,7 @@ impl Data {
             return false;
         }
         let mut lacks = false;
-        self.by_rule(|| self.ids.among(id, id.hash(), |off| lacks |= log.lacks(off, self.usual(), want)));
+        self.by_rule(|| self.ids.among(id, id.hash(), |_, off| lacks |= log.lacks(off, self.usual(), want)));
         lacks
     }
     /// Compares _ids the way this collection does.
@@ -210,6 +210,14 @@ impl Data {
     /// The document with this _id.
     pub fn find_id(&self, log: &Log, id: &El) -> Option<u32> {
         self.by_rule(|| self.ids.find(log, id, id.hash()))
+    }
+    /// Is there a document of these very bytes? Several may have its _id.
+    pub fn holds(&self, log: &Log, doc: &[u8]) -> bool {
+        let mut is_there = false;
+        if let Some(id) = get(doc, b"_id") {
+            self.by_rule(|| self.ids.among(&id, id.hash(), |rid, off| is_there = is_there || self.at(log, rid, off) == doc));
+        }
+        is_there
     }
     /// Drops the indexes that cannot take this document. Another member wrote it after it had dropped them, and only the record
     /// that says so is still to come.

@@ -4,6 +4,7 @@ mod access;
 mod admit;
 mod aggregate;
 mod args;
+mod buckets;
 mod connection;
 mod context;
 mod count;
@@ -20,7 +21,7 @@ mod writes;
 
 use crate::base::err::*;
 use crate::commands::{bulk, explain};
-use crate::commands::table::{AtRouter, Command, ENDS_TXN, ENDS_WITH_CLIENT, IN_TXN, NO_DISK, Need, OnSecondary, Op, QUIET, RAW, READS, RETRYABLE, STABLE, Sort, URGENT, UUID, UUID_FIRST, WRITES, row};
+use crate::commands::table::{AtRouter, Command, ENDS_TXN, ENDS_WITH_CLIENT, IN_TXN, NO_DISK, BUCKETS, Need, OnSecondary, Op, QUIET, RAW, READS, RETRYABLE, STABLE, Sort, URGENT, UUID, UUID_FIRST, WRITES, row};
 pub use aggregate::{exact_out, may_modify, may_run, may_upsert, open_agg, reads};
 pub use args::{by_id, collate, collation, generic, hint, known, natural, sort};
 pub use connection::Session;
@@ -53,13 +54,13 @@ pub const COMMANDS: &[Command] = &[
             "showRecordId", "tailable", "awaitData", "noCursorTimeout", "allowPartialResults", "allowDiskUse", "oplogReplay",
             "includeQueryStatsMetrics", "collectionUUID",
         ])
-        .with(READS | IN_TXN | QUIET | NO_DISK | ENDS_WITH_CLIENT | UUID | UUID_FIRST | RAW | STABLE)
+        .with(READS | IN_TXN | QUIET | NO_DISK | ENDS_WITH_CLIENT | UUID | UUID_FIRST | RAW | BUCKETS | STABLE)
         .secondary(OnSecondary::IfAsked)
         .router(AtRouter::AsksShards)
         .counts(Op::Find, Sort::Read, Some(0)),
     row("insert", insert, Need::Ns("insert"))
         .options(&["documents", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "collectionUUID"])
-        .with(WRITES | RETRYABLE | IN_TXN | UUID | RAW | STABLE)
+        .with(WRITES | RETRYABLE | IN_TXN | UUID | RAW | BUCKETS | STABLE)
         .secondary(OnSecondary::Refuses)
         .router(AtRouter::AsksShards)
         .counts(Op::Insert, Sort::Write, Some(2)),
@@ -77,7 +78,7 @@ pub const COMMANDS: &[Command] = &[
         .counts(Op::Delete, Sort::Write, Some(4)),
     row("getMore", get_more, Need::Signed)
         .options(&["collection", "batchSize", "includeQueryStatsMetrics", "term", "lastKnownCommittedOpTime"])
-        .with(READS | IN_TXN | QUIET | NO_DISK | ENDS_WITH_CLIENT | RAW | STABLE)
+        .with(READS | IN_TXN | QUIET | NO_DISK | ENDS_WITH_CLIENT | RAW | BUCKETS | STABLE)
         .router(AtRouter::Runs)
         .counts(Op::GetMore, Sort::Read, Some(1)),
     row("bulkWrite", bulk::bulk_write, Need::Signed)
@@ -91,7 +92,7 @@ pub const COMMANDS: &[Command] = &[
             "pipeline", "includeQueryStatsMetrics", "cursor", "allowDiskUse", "hint", "collation", "let", "explain", "bypassDocumentValidation",
             "collectionUUID",
         ])
-        .with(WRITES | READS | IN_TXN | QUIET | NO_DISK | ENDS_WITH_CLIENT | UUID | UUID_FIRST | RAW | STABLE)
+        .with(WRITES | READS | IN_TXN | QUIET | NO_DISK | ENDS_WITH_CLIENT | UUID | UUID_FIRST | RAW | BUCKETS | STABLE)
         .secondary(OnSecondary::IfAsked)
         .router(AtRouter::AsksShards)
         .counts(Op::Aggregate, Sort::Read, Some(5)),
@@ -114,17 +115,17 @@ pub const COMMANDS: &[Command] = &[
         .counts(Op::Other, Sort::Write, Some(6)),
     row("count", count, Need::Ns("find"))
         .options(&["query", "includeQueryStatsMetrics", "limit", "skip", "hint", "collation", "fields"])
-        .with(READS | QUIET | NO_DISK | ENDS_WITH_CLIENT | RAW | STABLE)
+        .with(READS | QUIET | NO_DISK | ENDS_WITH_CLIENT | RAW | BUCKETS | STABLE)
         .secondary(OnSecondary::IfAsked)
         .router(AtRouter::AsksShards)
         .counts(Op::Other, Sort::Read, Some(5)),
     row("distinct", distinct, Need::Ns("find"))
         .options(&["key", "includeQueryStatsMetrics", "query", "collation", "hint"])
-        .with(READS | IN_TXN | QUIET | NO_DISK | ENDS_WITH_CLIENT | RAW)
+        .with(READS | IN_TXN | QUIET | NO_DISK | ENDS_WITH_CLIENT | RAW | BUCKETS)
         .secondary(OnSecondary::IfAsked)
         .router(AtRouter::AsksShards)
         .counts(Op::Other, Sort::Read, Some(5)),
-    row("killCursors", kill_cursors, Need::Signed).options(&["cursors"]).with(IN_TXN | QUIET | RAW | STABLE).router(AtRouter::Runs).usage(7),
+    row("killCursors", kill_cursors, Need::Signed).options(&["cursors"]).with(IN_TXN | QUIET | RAW | BUCKETS | STABLE).router(AtRouter::Runs).usage(7),
     row("commitTransaction", end_txn, Need::Signed)
         .options(&["txnRetryCounter", "recoveryToken"])
         .with(WRITES | IN_TXN | ENDS_TXN | URGENT | STABLE)

@@ -1,7 +1,7 @@
 //! Commands about the data as a whole and those who use it: which there are and who may send them. Each file of admin/ is one task.
 use crate::types::bson::*;
 use crate::commands::cmd::Cx;
-use crate::commands::table::{AtRouter, Command, Need, OnSecondary, row, ENDS_WITH_CLIENT, IN_TXN, NO_DISK, NO_SESSION, QUIET, RAW, SECRET, STABLE, UNPROFILED, URGENT, UUID, UUID_FIRST, WRITES};
+use crate::commands::table::{AtRouter, Command, Need, OnSecondary, row, ENDS_WITH_CLIENT, IN_TXN, NO_DISK, NO_SESSION, QUIET, RAW, BUCKETS, SECRET, STABLE, UNPROFILED, URGENT, UUID, UUID_FIRST, WRITES};
 use crate::base::err::*;
 use crate::commands::rights::On;
 use crate::commands::seen;
@@ -70,7 +70,7 @@ pub const COMMANDS: &[Command] = &[
         .router(AtRouter::AsksShards),
     row("listCollections", list_collections, Need::Signed)
         .options(&["filter", "nameOnly", "authorizedCollections", "cursor"])
-        .with(RAW | STABLE | UNPROFILED)
+        .with(RAW | BUCKETS | STABLE | UNPROFILED)
         .secondary(OnSecondary::IfAsked)
         .router(AtRouter::AsksShards),
     row("listIndexes", list_indexes, Need::Ns("listIndexes"))
@@ -83,7 +83,7 @@ pub const COMMANDS: &[Command] = &[
         .alias(&["collstats"])
         .pooled()
         .options(&["scale"])
-        .with(RAW)
+        .with(RAW | BUCKETS)
         .router(AtRouter::AsksShards)
         .usage(8),
     row("dbStats", db_stats, Need::Db("dbStats"))
@@ -98,14 +98,14 @@ pub const COMMANDS: &[Command] = &[
             "collation", "timeseries", "clusteredIndex", "expireAfterSeconds", "changeStreamPreAndPostImages", "storageEngine", "idIndex",
             "encryptedFields", "temp", "flags",
         ])
-        .with(WRITES | IN_TXN | RAW | STABLE)
+        .with(WRITES | IN_TXN | RAW | BUCKETS | STABLE)
         .secondary(OnSecondary::Refuses)
         .router(AtRouter::AsksShards)
         .usage(7),
     row("drop", drop_coll, Need::Ns("dropCollection"))
         .pooled()
         .options(&["collectionUUID"])
-        .with(WRITES | UUID | UUID_FIRST | RAW | STABLE)
+        .with(WRITES | UUID | UUID_FIRST | RAW | BUCKETS | STABLE)
         .secondary(OnSecondary::Refuses)
         .router(AtRouter::AsksShards),
     row("dropDatabase", drop_database, Need::Db("dropDatabase")).pooled().options(&[]).with(WRITES | STABLE).secondary(OnSecondary::Refuses).router(AtRouter::AsksShards),
@@ -130,14 +130,14 @@ pub const COMMANDS: &[Command] = &[
             "index", "validator", "validationLevel", "validationAction", "viewOn", "pipeline", "timeseries", "expireAfterSeconds",
             "changeStreamPreAndPostImages", "cappedSize", "cappedMax", "dryRun", "collectionUUID",
         ])
-        .with(WRITES | UUID | UUID_FIRST | RAW | STABLE)
+        .with(WRITES | UUID | UUID_FIRST | RAW | BUCKETS | STABLE)
         .secondary(OnSecondary::Refuses)
         .router(AtRouter::AsksShards)
         .usage(7),
     row("renameCollection", rename, Need::Signed)
         .pooled()
         .options(&["to", "dropTarget", "stayTemp", "collectionUUID"])
-        .with(WRITES | UUID | RAW | STABLE)
+        .with(WRITES | UUID | RAW | BUCKETS | STABLE)
         .secondary(OnSecondary::Refuses)
         .router(AtRouter::AsksShards),
     row("validate", crate::commands::upkeep::validate_coll, Need::Ns("validate"))

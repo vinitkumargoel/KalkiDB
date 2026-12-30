@@ -84,7 +84,7 @@ pub const ENDS_WITH_CLIENT: u32 = 1 << 9;
 pub const UUID: u32 = 1 << 10;
 /// Dispatch compares that with the collection. The others with UUID do so themselves.
 pub const UUID_FIRST: u32 = 1 << 11;
-/// Takes `rawData`.
+/// Takes `rawData`. On a time series, whose buckets that means, it is refused without BUCKETS.
 pub const RAW: u32 = 1 << 12;
 /// Belongs to version 1 of MongoDB's stable API.
 pub const STABLE: u32 = 1 << 13;
@@ -96,6 +96,8 @@ pub const UNPROFILED: u32 = 1 << 15;
 pub const ADMIN: u32 = 1 << 16;
 /// Exists only on a server that was started with enableTestCommands.
 pub const FOR_TESTS: u32 = 1 << 17;
+/// Does with the buckets of a time series what `rawData` asks for, or has nothing to do with what is in a collection.
+pub const BUCKETS: u32 = 1 << 18;
 
 // the kinds of servers in a cluster, for `only_at`
 const ALONE: u8 = 1 << Part::None as u8;

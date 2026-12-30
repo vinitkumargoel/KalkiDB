@@ -109,7 +109,7 @@ pub struct El<'a> {
 
 /// Size of a value of the given type, or None when it does not fit in v.
 #[inline(always)]
-fn val_size(t: u8, v: &[u8]) -> Option<usize> {
+pub(super) fn val_size(t: u8, v: &[u8]) -> Option<usize> {
     let n = match t {
         DOUBLE | DATE | TS | I64 => 8,
         I32 => 4,

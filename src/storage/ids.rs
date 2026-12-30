@@ -204,7 +204,7 @@ impl Ids {
         None
     }
     /// Where the documents are that find() will look at.
-    pub fn among(&self, id: &El, hash: u64, mut f: impl FnMut(u64)) {
+    pub fn among(&self, id: &El, hash: u64, mut f: impl FnMut(u32, u64)) {
         if self.dir.is_empty() {
             return;
         }
@@ -218,7 +218,7 @@ impl Ids {
                 break;
             }
             let rid = (x & ((1 << r) - 1)) as u32;
-            self.off(rid).filter(|_| self.spans.may(rid, about)).into_iter().for_each(&mut f);
+            self.off(rid).filter(|_| self.spans.may(rid, about)).into_iter().for_each(|off| f(rid, off));
         }
     }
     /// The record id the next new document will get. Freed ids are reused only once they are plentiful, so that small

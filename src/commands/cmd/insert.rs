@@ -2,6 +2,7 @@
 use crate::base::work;
 use crate::base::err::*;
 use crate::commands::users;
+use crate::commands::cmd::buckets::insert_buckets;
 use crate::commands::cmd::context::Cx;
 use crate::commands::cmd::dispatch::BUDGET;
 use crate::commands::cmd::writes::{WriteErrors, writable};
@@ -150,6 +151,9 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
     let mut buf = vec![];
     let unchecked = opt_bool(cx.body, "bypassDocumentValidation", false);
     let Some(mut c) = place_for(cx, ns, docs, stamp, ordered, report)? else { return Ok(()) };
+    if c.series && cx.run.view.is_some() {
+        return err(OPERATION_NOT_SUPPORTED_IN_TRANSACTION, format!("time-series insert failed: {ns} :: caused by :: Cannot insert into a time-series collection in a multi-document transaction: {ns}"));
+    }
     let stamp = stamp && !c.series;
     let view = cx.run.view.clone();
     // taken from docs, and to be stored one by one
@@ -297,13 +301,17 @@ pub(super) fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cx.put_n(0, errs, o);
         return Ok(());
     }
-    insert_all(cx, &ns, &mut docs, ordered, &mut |i, r| match r {
+    let mut report = |i, r| match r {
         Ok(()) => {
             n += 1;
             Ok(())
         }
         Err(e) => errs.add(i, e),
-    })?;
+    };
+    match find_any(&cx.srv.db, &cx.run, &ns)?.filter(|c| c.series && cx.raw()) {
+        Some(c) => insert_buckets(cx, &ns, &c, docs, ordered, &mut report)?,
+        None => insert_all(cx, &ns, &mut docs, ordered, &mut report)?,
+    }
     cx.tally.did[0] = n;
     cx.tally.parts = n as u64 + errs.n as u64;
     cx.put_n(n, errs, o);
