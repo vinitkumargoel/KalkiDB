@@ -47,8 +47,8 @@ db.adminCommand({ manageS3Keys: "create", label: "photo upload", access: [{ buck
 | `level` | What the key may do in that bucket |
 | --- | --- |
 | `read` | get files and list them |
-| `write` | store, replace, copy and delete them too |
-| `manage` | make and delete the bucket too, and change its settings |
+| `write` | store, replace, copy, rename, tag and delete them too, also their older versions |
+| `manage` | make and delete the bucket too, and change its settings: versions, rules, tags, CORS, who may read it without a key |
 
 `bucket: null` stands for all buckets, also later ones. `expires` (a date) ends a key, and `from: ["10.0.0.0/8"]` says which addresses it may come from. Whatever changes about a key counts from the next request on, also for
 links that were made with it:
@@ -400,8 +400,10 @@ db.getSiblingDB("kalkidb_files").objects.find({ b: "photos", n: { $gt: 100e6 } }
 ## Backups
 
 - **`--backupTo` saves files too**, within seconds and each byte once: 100 GB of images take about 100 GB there, however many full backups are kept. Deleted ones go when `--backupKeep` is over. [How to set it up](backups.md)
-- **`kalkidb restore`** brings them back with the documents, to the same moment: files deleted later are there again. If the backup lacks the content of some, it stops and names them. `--evenDamaged` restores the rest.
-- **In a replica set** another member that takes over the saving sends all files once more, as each arranges them in its own way.
+- **`kalkidb restore`** brings them back with the documents, to the same moment: files deleted later are there again. If the content of some is damaged or lost in the backup, it stops and names them. `--evenDamaged` restores the rest.
+- **In a replica set** another member that takes over the saving sends only what the backup lacks.
+- **While many files are on their way**, as the first time, the database's changes are saved all the same. `db.serverStatus().kalkidb.backup` has `fileBytesToSend` then, and `savedUpTo` says up to when everything is there
+  with its files. A restore to a later moment names the files that had not come yet.
 - **`createBackup`** makes a copy that has them. It shares full volumes with the server and copies up to 256 MB of the newest.
 - **`mongodump` does not have the content.** It writes the documents of `kalkidb_files` alone, and a `mongorestore` of them is refused: leave them out with `--nsExclude 'kalkidb_files.*'`. To take files elsewhere, use `aws s3 sync`.
 
@@ -422,12 +424,12 @@ Measured on 30 December 2026 with a release build, on a virtual machine with 4 c
 
 | A million files of 4 KB | |
 | --- | ---: |
-| Storing them, 8 at a time | 5,600 a second |
+| Storing them, 8 at a time | 5,900 a second |
 | The server's own memory with them, index included | 141 MB |
-| Opening any one of them | 0.5 ms |
+| Opening any one of them | 0.3 ms |
 | A list of the 1,000 files of a folder | 3 ms |
 | A list of the 1,000 folders | 23 ms |
-| Start after a stop, and after a kill | 0.16 s |
+| Start after a stop, and after a kill | 0.16 s and 0.4 s |
 | With all of them in one folder: a page of the list, wherever it is | 3 ms |
 
 | Other work | |
@@ -441,13 +443,13 @@ The database beside it, one client that reads and updates single documents in tu
 | | Read, typical and slowest 1% | Update, typical and slowest 1% |
 | --- | ---: | ---: |
 | Alone | 0.09 and 0.1 ms | 0.08 and 0.1 ms |
-| Beside 4 programs that upload 710 MB a second | 0.07 and 0.4 ms | 0.06 and 0.5 ms |
-| Beside 4 that download 2,600 MB a second | 0.17 and 1.7 ms | 0.17 and 1.8 ms |
+| Beside 4 programs that upload 750 MB a second | 0.07 and 0.9 ms | 0.06 and 0.9 ms |
+| Beside 4 that download 2,800 MB a second | 0.12 and 1.3 ms | 0.12 and 1.4 ms |
 
 - **Memory:** about 140 bytes for each file, however large it is. Files that come in parts take more, for each part.
-- **Room:** the size of the files, plus what deleted ones still hold: up to as much again, and 384 MB that stay free for the database and for moving files.
+- **Room:** the size of the files and of their older versions, plus what deleted ones still hold: up to as much again, and 384 MB that stay free for the database and for moving files.
 - **A disk that needs long to make a write safe**, as hard disks and those in a network do, slows down small uploads, because each is answered only when it is on the disk. Those that come at once share the wait. With 8 ms for
-  each time, 58 files of 10 KB a second go in one after the other, 290 with 8 at a time, and 870 with 64. A file of 200 MB goes in at 240 MB/s.
+  each time, about 60 files of 10 KB a second go in one after the other, 270 with 8 at a time, and 700 with 64. A file of 200 MB goes in at 260 MB/s.
 
 `tests/files/many.py 1000000` and `tests/files/mix.py` measure most of this on your machine.
 
