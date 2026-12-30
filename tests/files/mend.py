@@ -207,13 +207,20 @@ try:
 
     # one that nobody has whole: said once, by each. The same bytes are damaged on all
     body = fixed["large"]
-    for m in members:
+    def damage(m):
+        """False: a volume went meanwhile, whose content is in another one now."""
         for name in glob.glob(os.path.join(m.dir, "files", "*.vol")):
-            with open(name, "r+b", buffering=0) as f:
+            try:
+                f = open(name, "r+b", buffering=0)
+            except FileNotFoundError:
+                return False
+            with f:
                 all_, at = f.read(), -1
                 while (at := all_.find(body[7_000_000:7_000_064], at + 1)) >= 0:
                     f.seek(at)
                     f.write(b"damage")
+        return True
+    [until(lambda: damage(m), 10, "all volumes stay while they are damaged") for m in members]
     for m in members:
         try:
             m.s3.get_object(Bucket="docs", Key="large")["Body"].read()

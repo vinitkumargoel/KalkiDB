@@ -2,6 +2,7 @@
 //!
 //! Nothing is counted along with the writes: the database counts cards from its columns (storage/cols), 20 ms for a million of them, on
 //! every member of a set, and what it says is always what is there. Only the first count after a start has to read the cards.
+use super::versions::DOUBLE;
 use super::{Card, Files, OBJECTS, PARTS, UPLOADS, VERSIONS, room};
 use crate::base::err::*;
 use crate::commands::cmd::{Server, Session};
@@ -94,10 +95,10 @@ pub(super) fn count(srv: &Server, sess: &mut Session, only: Option<&str>) -> Res
         let n = c.buckets.entry(name(&b)).or_default();
         (n.files, n.bytes) = (files, bytes);
     }
-    // (a mark that a file was deleted is no file)
+    // (a mark that a file was deleted is no file, and one that is the current file again is counted already)
     let mut old = of_bucket(only);
     old.pop();
-    old.doc("gone", &doc(|o| o.bool("$ne", true)));
+    ["gone", DOUBLE].iter().for_each(|k| old.doc(k, &doc(|o| o.bool("$ne", true))));
     old.push(0);
     let n = old.len() as u32;
     old[..4].copy_from_slice(&n.to_le_bytes());

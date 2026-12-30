@@ -31,6 +31,8 @@ const SETTING: &str = "versions";
 const LEAVING: i32 = 1;
 /// It is the double of a card that is deleted for good.
 const ENDING: i32 = 2;
+/// The field of a version that is the current file again.
+pub(super) const DOUBLE: &str = "now";
 /// So many files are deleted with one write.
 const AT_ONCE: usize = 100;
 /// So often is a change tried again when something else has changed the card in between.
@@ -213,11 +215,26 @@ impl Files {
         })?;
         Ok(())
     }
+    /// This version is the current file again. Its document stays as the double of the card, and whoever counts versions leaves it out
+    /// (numbers.rs). `put_kept` takes that back when the card becomes an old version once more.
+    fn is_double(&mut self, card: &Card) {
+        let one = doc(|o| {
+            o.doc("q", &place_if(&card.bucket, &card.key, &with_order(card)));
+            o.doc("u", &doc(|o| o.doc("$set", &doc(|o| o.bool(DOUBLE, true)))));
+        });
+        // (if this fails, a count is too high for a while, and nothing else)
+        _ = self.write(|o| {
+            o.str("update", VERSIONS);
+            o.raw(ARRAY, b"updates", &V::array([V::own(DOC, one)]).b);
+        });
+    }
     /// Deletes the document of a version, and lets its content go, but for what `now` needs.
     fn discard(&mut self, card: &Card, now: Option<&Card>) -> Res<()> {
         if let Some(n) = now.filter(|n| share(n, card)) {
             // (it got new headers only. The document stays, as that of a double: tend.rs may be on its way from the one to the other)
-            return self.put_kept(std::slice::from_ref(n), true);
+            self.put_kept(std::slice::from_ref(n), true)?;
+            self.is_double(n);
+            return Ok(());
         }
         self.delete(VERSIONS, &place_if(&card.bucket, &card.key, &with_order(card)), 1)?;
         self.let_go(Some(card));
@@ -522,6 +539,7 @@ impl Files {
             }
         };
         if done {
+            next.iter().for_each(|n| self.is_double(n));
             self.changed(Some(now), next.as_ref());
             if double {
                 _ = self.discard(now, None);
@@ -550,6 +568,7 @@ impl Files {
             if !self.replace(&next, None)? {
                 return err(WRITE_CONFLICT, "The file was changed meanwhile. Try again");
             }
+            self.is_double(&next);
             self.changed(None, Some(&next));
             _ = self.discard(&c, None); // (it doesn't count beside a card)
             return Ok(Some(c));

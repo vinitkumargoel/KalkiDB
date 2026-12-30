@@ -147,6 +147,19 @@ def limits(s):
     c.delete_object(Bucket="kept", Key="a", VersionId=v[0])
     put("a", 4 * MB, "kept")()                                      # at once
     c.delete_object(Bucket="kept", Key="a", VersionId=v[1])
+    # one that comes back is the current file, and counts once
+    kept = lambda: tuple(bucket(s, "kept").get(k, 0) for k in ("files", "bytes", "oldFiles", "oldBytes"))
+    mark = c.delete_object(Bucket="kept", Key="a")["VersionId"]
+    assert kept() == (0, 0, 1, 4 * MB), kept()
+    c.delete_object(Bucket="kept", Key="a", VersionId=mark)
+    assert kept() == (1, 4 * MB, 0, 0), kept()
+    c.put_object_tagging(Bucket="kept", Key="a", Tagging={"TagSet": [{"Key": "a", "Value": "b"}]})
+    new = put("a", 6 * MB, "kept")()["VersionId"]
+    assert kept() == (1, 6 * MB, 1, 4 * MB), kept()
+    c.delete_object(Bucket="kept", Key="a", VersionId=new)
+    assert kept() == (1, 4 * MB, 0, 0), kept()
+    c.delete_object(Bucket="kept", Key="a", VersionId=c.head_object(Bucket="kept", Key="a")["VersionId"])
+    assert kept() == (0, 0, 0, 0), kept()
     keep("Suspended")
     put("b", 6 * MB, "kept")()
     put("b", 6 * MB, "kept")()                                      # this one has no version, so it goes
