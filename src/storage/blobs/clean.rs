@@ -49,8 +49,8 @@ struct Use {
 }
 /// A blob is `late` when its id is older than this many seconds at its end. (In builds for tests, where an hour may last seconds: always.)
 const LATE: u32 = if cfg!(debug_assertions) { 0 } else { 600 };
-/// So long is a late one remembered. A scan of all cards takes less.
-const REMEMBERED: Duration = Duration::from_secs(86_400);
+/// So long is a late one remembered. A scan of all cards takes less, and few members of a set are kept further behind.
+pub const REMEMBERED: Duration = Duration::from_secs(8 * 86_400);
 /// So many bytes are moved between two flushes. An upload that ends meanwhile waits for no more than that.
 const STEP: u64 = 4 * PIECE as u64;
 

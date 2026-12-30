@@ -3,7 +3,7 @@
 //! A mistake here deletes files, so whenever anything is in doubt, nothing goes, and the next pass looks again. Why a pass never takes a
 //! blob that somebody needs:
 //! - A card is written soon after its blobs are done. Only blobs that were done long before the pass began can go (`Times::margin`), so
-//!   their cards were there when it began, on this member too: one that is behind the others doesn't sweep.
+//!   their cards were there when it began. A member that is behind the others, perhaps on purpose, counts back from where it is.
 //! - A card that is replaced keeps its _id, and so its place in the pass.
 //! - Blobs move only from the parts of an upload to a card, and the card is written before the parts go. So the parts are read first:
 //!   whoever is no longer there is in the cards already.
@@ -15,7 +15,7 @@ use crate::base::err::*;
 use crate::base::report::say;
 use crate::commands::cmd::Server;
 use crate::doors::run;
-use crate::storage::blobs::Id;
+use crate::storage::blobs::{self, Id};
 use crate::storage::gate;
 use crate::types::bson::*;
 use std::sync::Arc;
@@ -50,7 +50,7 @@ impl Times {
         }
         Times { first: s(60), every: s(3600), margin: s(3600), look: s(10) }
     }
-    /// So many seconds may a member be behind the others, and still sweep.
+    /// So many seconds may the majority be behind this member, and it still sweeps.
     fn behind(&self) -> i64 {
         self.margin.as_secs() as i64 / 12
     }
@@ -124,8 +124,8 @@ impl Tending {
     /// Lets all blobs go that no card names, and gives up old uploads.
     fn pass(&mut self) -> Res<()> {
         let mut files = Files::new(&self.srv);
-        let Some(primary) = self.may_sweep(&mut files)? else { return Ok(()) };
         let (began, clock) = (Instant::now(), now_ms());
+        let Some((primary, second)) = self.may_sweep(&mut files)? else { return Ok(()) };
         let before = collections(&mut files)?;
         if before.len() != 2 {
             return bad(format!("{DB} lacks its collections {OBJECTS} and {PARTS}, so nobody knows which files are needed, and none is deleted"));
@@ -142,8 +142,7 @@ impl Tending {
         if set || self.srv.quit.load(Acquire) || gate::shut() || self.may_sweep(&mut files)?.is_none() {
             return Ok(());
         }
-        let second = clock / 1000 - self.times.margin.as_secs() as i64;
-        let kept = files.blobs().keep(&|id| named.has(id), second.clamp(0, u32::MAX as i64) as u32);
+        let kept = files.blobs().keep(&|id| named.has(id), second);
         if kept.dropped > 0 {
             say('I', "STORAGE", &format!("{} stored files or parts of them were left over, and their space is freed", kept.dropped));
         }
@@ -151,10 +150,13 @@ impl Tending {
         // After the sweep: should such an upload be ending at this moment, its card is there long before the next one.
         if primary { give_up(&mut files) } else { Ok(()) }
     }
-    /// Does this member know all cards that there are, but for the newest? Then whether it may write, too.
-    fn may_sweep(&self, files: &mut Files) -> Res<Option<bool>> {
+    /// Is this member in a state to know which blobs are needed? Then whether it is the one that writes, and the second before which a blob
+    /// must have been done, so that its card is here if there is one.
+    fn may_sweep(&self, files: &mut Files) -> Res<Option<(bool, u32)>> {
+        let now = now_ms() / 1000;
+        let before = |second: i64| (second - self.times.margin.as_secs() as i64).clamp(0, u32::MAX as i64) as u32;
         if self.srv.repl.is_none() {
-            return Ok(Some(true));
+            return Ok(Some((true, before(now))));
         }
         let ask = doc(|o| {
             o.i32("replSetGetStatus", 1);
@@ -165,12 +167,15 @@ impl Tending {
         let second = |d: &[u8], key: &str| get(opt_doc(d, key), b"ts").filter(|t| t.t == TS).map(|t| (rd64(t.v) >> 32) as i64);
         let optimes = opt_doc(&s, "optimes");
         let (Some(own), Some(majority)) = (second(optimes, "appliedOpTime"), second(optimes, "readConcernMajorityOpTime")) else { return Ok(None) };
-        let state = opt_int(&s, "myState", 0);
-        let newest = get(&s, b"members").and_then(|m| m.items().find(|m| opt_int(m.v, "state", 0) == 1).and_then(|m| second(m.v, "optime")));
-        let near = newest.is_some_and(|n| n - own <= self.times.behind()) && own - majority <= self.times.behind();
-        // A secondary that has just started may have got blobs before that whose cards are still on their way.
-        let long = state == 1 || self.start.elapsed() > self.times.margin;
-        Ok(((state == 1 || state == 2) && near && long).then_some(state == 1))
+        let (primary, state) = (|m: &El| opt_int(m.v, "state", 0) == 1, opt_int(&s, "myState", 0));
+        let Some(newest) = get(&s, b"members").and_then(|m| m.items().find(primary)).and_then(|m| second(m.v, "optime")) else { return Ok(None) };
+        if own - majority > self.times.behind() || state != 1 && state != 2 {
+            return Ok(None);
+        }
+        let before = before(if own >= newest { now } else { own.min(now) });
+        // A secondary may have got blobs before it was started whose cards are still on their way, and the store doesn't know of them.
+        let known = self.start.elapsed().min(blobs::REMEMBERED).as_secs() as i64;
+        Ok((state == 1 || now - (before as i64) < known).then_some((state == 1, before)))
     }
     /// Notes all blobs that the documents of a collection name.
     fn collect(&self, files: &mut Files, coll: &str, named: &mut Named) -> Res<()> {
@@ -210,11 +215,10 @@ impl Tending {
             std::thread::sleep(start.elapsed().min(Duration::from_millis(200)));
         }
     }
-    /// How a member of a set reads: also when it is not the primary, and only what stays.
+    /// How a member of a set reads: only what stays.
     fn reading(&self, o: &mut Vec<u8>) {
         if self.srv.repl.is_some() {
             o.doc("readConcern", &doc(|o| o.str("level", "majority")));
-            o.doc("$readPreference", &doc(|o| o.str("mode", "secondaryPreferred")));
         }
     }
 }
@@ -227,7 +231,6 @@ fn collections(files: &mut Files) -> Res<Vec<(String, Vec<u8>)>> {
     let r = files.ask(|o| {
         o.i32("listCollections", 1);
         o.doc("filter", &doc(|o| o.doc("name", &doc(|o| o.raw(ARRAY, b"$in", &V::array([V::str(OBJECTS), V::str(PARTS)]).b)))));
-        o.doc("$readPreference", &doc(|o| o.str("mode", "secondaryPreferred")));
     })?;
     let one = |c: El| Some((opt_str(c.v, "name")?.to_string(), get(opt_doc(c.v, "info"), b"uuid")?.v.to_vec()));
     let mut all: Vec<_> = get(opt_doc(&r, "cursor"), b"firstBatch").into_iter().flat_map(|b| b.items()).filter_map(one).collect();

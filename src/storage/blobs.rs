@@ -18,7 +18,7 @@ mod write;
 mod tests;
 
 pub use check::Hurt;
-pub use clean::Kept;
+pub use clean::{Kept, REMEMBERED};
 pub use read::Reader;
 pub use volume::{PIECE, SIZE};
 pub use write::Writer;

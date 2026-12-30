@@ -45,7 +45,7 @@ def until(f, what, limit=60):
     def now():
         try:
             return f()
-        except pymongo.errors.AutoReconnect:
+        except (pymongo.errors.AutoReconnect, pymongo.errors.OperationFailure):
             return False
 
     while not now():
@@ -256,7 +256,7 @@ def full_disk():
 
 
 def members():
-    """A secondary frees what the primary's files no longer need, and no more. It has got the files by hand, as this is not about sending them."""
+    """A secondary frees what the primary's files no longer need, and no more."""
     d = tempfile.mkdtemp(prefix="kalkidb-key-")
     key = os.path.join(d, "key")
     with open(key, "w") as f:
@@ -275,14 +275,11 @@ def members():
         [s3.put_object(Bucket="box", Key=k, Body=b) for k, b in files.items()]
         configure(one, 2, hosts)
         state = lambda s: s.root().admin.command("replSetGetStatus")["myState"]
-        until(lambda: state(two) == 2, "the second one has all documents")
-        two.stop()
-        shutil.copytree(os.path.join(one.dir, "files"), os.path.join(two.dir, "files"))
-        two.start()
+        until(lambda: state(two) == 2 and used(two) > 60 * 300_000, "the second one has all files")
         full = used(two)
-        until(lambda: state(two) == 2, "it is back")
         time.sleep(16)
         assert used(two) == full, "a secondary has deleted files that are needed"
+        until(lambda: state(one) == 1, "the first one is the primary")
         for k in list(files)[10:]:
             s3.delete_object(Bucket="box", Key=k)
             del files[k]
