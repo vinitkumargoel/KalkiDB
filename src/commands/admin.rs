@@ -51,10 +51,10 @@ pub const COMMANDS: &[Command] = &[
     row("hello", hello, Need::None).with(NO_SESSION | QUIET | NO_DISK | STABLE | SECRET | UNPROFILED).router(AtRouter::Runs),
     row("isMaster", hello, Need::None).alias(&["ismaster"]).with(NO_SESSION | QUIET | NO_DISK | SECRET | UNPROFILED).router(AtRouter::Runs),
     row("ping", ping, Need::None).options(&[]).with(NO_SESSION | QUIET | NO_DISK | STABLE | UNPROFILED).router(AtRouter::Runs),
-    row("refreshSessions", session::refresh, Need::Signed).options(&[]).with(STABLE).router(AtRouter::Runs),
-    row("startSession", start_session, Need::Signed).router(AtRouter::Runs),
-    row("endSessions", session::end, Need::Signed).options(&[]).with(NO_DISK | STABLE | UNPROFILED).router(AtRouter::Runs),
-    row("killSessions", session::end, Need::Signed).with(URGENT).router(AtRouter::Runs),
+    row("refreshSessions", session::refresh, Need::User).options(&[]).with(STABLE).router(AtRouter::Runs),
+    row("startSession", start_session, Need::User).router(AtRouter::Runs),
+    row("endSessions", session::end, Need::User).options(&[]).with(NO_DISK | STABLE | UNPROFILED).router(AtRouter::Runs),
+    row("killSessions", session::end, Need::User).with(URGENT).router(AtRouter::Runs),
     row("killAllSessions", session::end_all, Need::Cluster("killAnySession")).with(URGENT).router(AtRouter::Runs),
     row("killAllSessionsByPattern", session::end_all, Need::Cluster("killAnySession")).with(URGENT).router(AtRouter::Runs),
     row("saslStart", sasl_start, Need::None).options(&["mechanism", "payload", "options", "autoAuthorize"]).with(STABLE | SECRET).router(AtRouter::Runs),
@@ -179,7 +179,12 @@ pub fn source(cx: &mut Cx, name: &str, e: &El) -> Res<Vec<u8>> {
                 }
             }
         }
-        "$listLocalSessions" | "$listSessions" => o = seen::list_sessions(cx, e.v),
+        "$listLocalSessions" | "$listSessions" => {
+            if cx.srv.auth && cx.sess.users.is_empty() {
+                return err(UNAUTHORIZED, "There is no user authenticated");
+            }
+            o = seen::list_sessions(cx, e.v);
+        }
         "$queryStats" => o = seen::list_queries(e.v),
         "$shardedDataDistribution" => {
             cx.need(On::Cluster, "shardedDataDistribution")?;
