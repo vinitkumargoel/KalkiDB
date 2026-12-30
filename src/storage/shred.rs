@@ -446,14 +446,16 @@ pub enum Way {
     #[default]
     Both,
     Apart,
-    Whole,
+    /// For so many more blocks. Then both are tried again: a single odd value may have spoiled one block, and those after it are as they were.
+    Whole(u8),
 }
 /// Makes a block small. `lead`: where the first record in it begins. The result can be unpacked, and says what it was before.
 pub fn pack(d: &[u8], lead: usize, way: &mut Way, sum: Sum, with: Option<&Writer>) -> Vec<u8> {
     let dict = with.map(|w| &*w.dict);
     let mut best: Option<Vec<u8>> = None;
     let mut back = vec![];
-    if *way != Way::Whole {
+    let was_apart = *way == Way::Apart;
+    if !matches!(way, Way::Whole(_)) {
         let z = apart(d, lead, with).map(|(mut z, o)| {
             o.end(&mut z);
             z
@@ -471,7 +473,13 @@ pub fn pack(d: &[u8], lead: usize, way: &mut Way, sum: Sum, with: Option<&Writer
         }
     }
     let best = best.filter(|b| b.len() < d.len()).unwrap_or_else(|| [&[RAW], d].concat());
-    *way = if best[0] == APART_3 { Way::Apart } else { Way::Whole };
+    *way = match *way {
+        _ if best[0] == APART_3 => Way::Apart,
+        Way::Whole(n @ 1..) => Way::Whole(n - 1),
+        Way::Whole(0) => Way::Both,
+        _ if was_apart => Way::Both,
+        _ => Way::Whole(15),
+    };
     best
 }
 
@@ -923,6 +931,29 @@ mod tests {
                 assert!(unpack(&z, sum, with.map(|w| &*w.dict), &mut out).is_some() && out[4..] == *block && z.len() <= block.len() + 1, "round {round}, block {i}");
             }
         }
+    }
+    /// A block that can't be taken apart must not keep those after it from it.
+    #[test]
+    fn one_odd_block_does_no_harm() {
+        let (mut o, mut r) = (vec![], Rnd(9));
+        for i in 0..300u32 {
+            let mut d = vec![];
+            let all = d.begin();
+            d.i32("aFieldWithALongName", r.next(200) as i32);
+            d.end(all);
+            let at = o.len();
+            [d.len() as u32 | 1 << 28, 9, i, 0].iter().for_each(|h| o.extend_from_slice(&h.to_le_bytes()));
+            o.extend_from_slice(&d);
+            let s = sum(&o[at..]).unwrap();
+            o[at + 12..at + 16].copy_from_slice(&s.to_le_bytes());
+            o.resize(o.len().next_multiple_of(8), 0);
+        }
+        let mut odd = o.clone();
+        odd[12] ^= 1; // a wrong checksum
+        let mut way = Way::Both;
+        let kinds: Vec<u8> = [&o, &odd, &o, &odd, &odd].into_iter().chain(std::iter::repeat_n(&o, 18)).map(|b| pack(b, 0, &mut way, sum, None)[0]).collect();
+        assert_eq!(kinds[..5], [APART_3, WHOLE_2, APART_3, WHOLE_2, WHOLE_2]);
+        assert_eq!(kinds[22], APART_3, "{kinds:?}");
     }
     /// The same fields again and again have to cost next to nothing.
     #[test]

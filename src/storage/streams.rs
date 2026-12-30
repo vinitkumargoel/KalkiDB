@@ -83,6 +83,8 @@ const DIGITS: usize = 17;
 
 /// For doubles that are no decimal numbers with few digits. Else it is how many digits they have behind the point.
 const WIDE: u8 = 255;
+/// Beside that: some are -0, which is no whole number. A temperature around zero that is rounded often is.
+const MINUS: u8 = 8;
 const TENS: [f64; 5] = [1.0, 10.0, 100.0, 1000.0, 10000.0];
 
 /// About how many bytes zstd makes of these.
@@ -242,6 +244,8 @@ impl<'a> Out<'a> {
             let n = (f64::from_bits(x) * p).round();
             (n.abs() < 9e15 && (n / p).to_bits() == x).then_some(n as i64 as u64)
         };
+        // (it becomes 0 here)
+        let minus = |x: &u64| *x == (-0f64).to_bits();
         let mut e = 0;
         let fits = v.iter().all(|&x| {
             while e < TENS.len() && whole(x, TENS[e]).is_none() {
@@ -251,8 +255,13 @@ impl<'a> Out<'a> {
         });
         // (what fits with fewer digits need not fit with more)
         if let Some(n) = fits.then(|| v.iter().map(|&x| whole(x, TENS[e])).collect::<Option<Vec<u64>>>()).flatten() {
-            self.index.push(e as u8);
-            return self.nums(&n);
+            let some = v.iter().any(minus);
+            self.index.push(e as u8 | if some { MINUS } else { 0 });
+            self.nums(&n);
+            if some {
+                self.flags(&v.iter().map(|x| minus(x) as u8).collect::<Vec<_>>());
+            }
+            return;
         }
         self.index.push(WIDE);
         for k in 0..8 {
@@ -546,9 +555,14 @@ impl<'a> Back<'a> {
             out.resize(n, 0);
             return (0..8).try_for_each(|k| self.plane(LOW, k, out));
         }
-        let p = *TENS.get(e as usize)?;
+        let p = *TENS.get((e & !MINUS) as usize)?;
         self.nums(n, out)?;
         out.iter_mut().for_each(|x| *x = (*x as i64 as f64 / p).to_bits());
+        if e & MINUS != 0 {
+            let mut minus = vec![];
+            self.flags(&mut minus)?;
+            out.iter_mut().zip(&minus).filter(|(_, m)| **m != 0).for_each(|(x, _)| *x = (-0f64).to_bits());
+        }
         Some(())
     }
     pub fn flags(&mut self, out: &mut Vec<u8>) -> Option<()> {
@@ -715,6 +729,7 @@ mod tests {
             all.extend((0..=64).map(|w| of(n, &|i| if i % 9 == 0 { random(i).checked_shr(64 - w).unwrap_or(0) } else { 1 })));
             all.push(of(n, &|i| (random(i) % 10_000) as f64 as u64));
             all.push(of(n, &|i| ((random(i) % 10_000) as f64 / 100.0).to_bits()));
+            all.push(of(n, &|i| [0.0f64, -0.0, 0.01, -0.01, 2.0][random(i) as usize % 5].to_bits()));
             all.push(of(n, &|i| [f64::NAN, -0.0, 0.1, f64::INFINITY, 1e300][i as usize % 5].to_bits()));
             there_and_back(&[], &all);
         }
