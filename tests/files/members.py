@@ -15,7 +15,9 @@ KILLS = int(sys.argv[1]) if len(sys.argv) > 1 else 5
 
 
 class Member(server.Server):
-    """One whose user comes with the set."""
+    """One whose user and keys come with the set."""
+
+    shared = None
 
     def start(self):
         self.log = open(os.path.join(self.dir, "out.log"), "ab")
@@ -23,7 +25,19 @@ class Member(server.Server):
         self.process = server.subprocess.Popen([str(a) for a in args], env=self.env, stdout=self.log, stderr=self.log)
         self.host = f"127.0.0.1:{self.port}"
         self.db = pymongo.MongoClient(self.host, username="root", password="root", directConnection=True, serverSelectionTimeoutMS=2000, socketTimeoutMS=20000)
-        self.s3 = self.client(connect_timeout=2, read_timeout=30)
+        self.own = None
+
+    @property
+    def key(self):
+        """All members have the same keys, made on the primary."""
+        Member.shared = Member.shared or primary().new_key()
+        self.made = Member.shared
+        return self.made[0]
+
+    @property
+    def s3(self):
+        self.own = self.own or self.client(connect_timeout=2, read_timeout=30)
+        return self.own
 
     def bare(self):
         return pymongo.MongoClient(self.host, directConnection=True, serverSelectionTimeoutMS=20000)

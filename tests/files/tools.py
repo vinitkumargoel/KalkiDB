@@ -3,7 +3,7 @@ What isn't installed is left out, and said so. `pip install awscli s3cmd` and No
 import filecmp, os, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.request
 import boto3
 from botocore.config import Config
-from lab import LONG, code_of, keys_of, refused, secret
+from lab import LONG, code_of, keys_of, kit, refused, secret
 from server import Server
 
 tmp = tempfile.mkdtemp(prefix="kalkidb-tools-")
@@ -34,13 +34,17 @@ def same(a, b):
 def shell(env):
     def sh(*words, ok=True, **more):
         r = subprocess.run([str(w) for w in words], env=env, capture_output=True, timeout=300, **more)
-        assert not ok or r.returncode == 0, f"{' '.join(map(str, words))}: {r.stdout[-500:]} {r.stderr[-1500:]}"
+        assert not ok or r.returncode == 0, f"{' '.join(map(str, words))}: {r.stdout[-500:].decode(errors="replace")} {r.stderr[-3000:].decode(errors="replace")}"
         return r
     return sh
 
 
 def aws(sh, s):
     a = lambda *w, **k: sh("aws", "--endpoint-url", f"http://127.0.0.1:{s.s3_port}", *w, **k)
+    # version 1 of the program makes links with the old signature unless told
+    os.makedirs(f"{tmp}/.aws")
+    with open(f"{tmp}/.aws/config", "w") as f:
+        f.write("[default]\ns3 =\n  signature_version = s3v4\n")
     a("s3", "mb", "s3://cli")
     assert b" cli" in a("s3", "ls").stdout
     time.sleep(1.1)   # sync goes by whole seconds
@@ -141,7 +145,7 @@ def python(s):
 SCRIPT = """
 import {S3Client, CreateBucketCommand, PutObjectCommand, GetObjectCommand, DeleteObjectsCommand, ListObjectsV2Command} from "@aws-sdk/client-s3";
 import {getSignedUrl} from "@aws-sdk/s3-request-presigner"; import {Upload} from "@aws-sdk/lib-storage"; import crypto from "crypto"; import {Readable} from "stream";
-const c = new S3Client({endpoint: process.env.DOOR, forcePathStyle: true}), Bucket = "js", b = crypto.randomBytes(25e6);
+const c = new S3Client({endpoint: process.env.DOOR, forcePathStyle: true}), Bucket = "kit", b = crypto.randomBytes(25e6);
 const must = (what, x) => { if (!x) throw new Error(what); }, bytes = async r => Buffer.from(await r.Body.transformToByteArray());
 await c.send(new CreateBucketCommand({Bucket}));
 await c.send(new PutObjectCommand({Bucket, Key: "small", Body: "hello", ContentType: "text/plain"}));
@@ -159,13 +163,14 @@ must("delete many", (await c.send(new ListObjectsV2Command({Bucket}))).KeyCount 
 
 
 def javascript(sh, s):
-    kit = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../target/s3-kit")   # it stays, for the next time
-    os.makedirs(kit, exist_ok=True)
-    if not os.path.exists(f"{kit}/node_modules/@aws-sdk/lib-storage"):
-        sh("npm", "install", "--prefix", kit, "--no-audit", "--no-fund", "@aws-sdk/client-s3", "@aws-sdk/s3-request-presigner", "@aws-sdk/lib-storage")
-    with open(f"{kit}/test.mjs", "w") as f:
+    here = kit()
+    # (it finds the kit from the folder that it is in)
+    with open(f"{here}/test-{os.getpid()}.mjs", "w") as f:
         f.write(SCRIPT)
-    sh("node", f"{kit}/test.mjs")
+    try:
+        sh("node", f.name)
+    finally:
+        os.remove(f.name)
     step("JavaScript: put, get, stream in parts, range, links, delete many")
 
 
