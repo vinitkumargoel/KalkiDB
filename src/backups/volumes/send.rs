@@ -252,6 +252,7 @@ impl Sender {
         if !lacked && !lacks(srv) && self.index.take().is_some() {
             self.tell(k, None);
             k.reuse(false);
+            self.old = 0;
         }
         self.note(false)?;
         // A full backup in the making may have cards from when a volume was still there.

@@ -14,6 +14,8 @@ const QUICK: bool = cfg!(feature = "tiny-segments");
 /// How often the writer says that it is there, and how long another member waits without a word from it before it takes over.
 const SIGN: Duration = Duration::from_secs(if QUICK { 1 } else { 20 });
 const SILENT: Duration = Duration::from_secs(if QUICK { 4 } else { 90 });
+/// Whoever takes over sees after this time whether another one has done so too. The last one has it.
+const SURE: Duration = Duration::from_millis(if QUICK { 300 } else { 2000 });
 /// Which of several members writes. All can be started with the same option.
 #[derive(Default)]
 pub(super) struct Writer {
@@ -52,8 +54,16 @@ impl Writer {
         if self.me {
             // It has yet to see which files are there. All that the changes name was, unless the other one said that it was behind
             at.whole = (!self.seen.is_empty()).then(|| whole_of(&self.seen).unwrap_or_else(|| get_stamp(&self.seen, "end")));
-            say('I', "BACKUP", "this member saves the changes of the replica set from now on");
             self.write(srv, at, 0)?;
+            // Another one may have thought the same just now, above all when a backup begins. Both would send all files, until they notice
+            std::thread::sleep(SURE);
+            let d = at.archive.vault.get_doc(&writer_of(&at.line))?;
+            let host = opt_str(&d, "host").unwrap_or("");
+            if host != srv.host() {
+                (self.host, self.seen, self.since, self.me) = (host.into(), d, Some(Instant::now()), false);
+                return Ok(false);
+            }
+            say('I', "BACKUP", "this member saves the changes of the replica set from now on");
         }
         Ok(self.me)
     }

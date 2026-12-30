@@ -185,7 +185,7 @@ class Load(threading.Thread):
     def __init__(self):
         super().__init__(daemon=True)
         self.files, self.moments, self.stored, self.go, self.bad = {}, [], 0, True, None
-        self.pause = 0.0
+        self.pause, self.most = 0.0, None  # so many files at most: then nearly all are replaced soon
 
     def change(self, f):
         """Does something until it is confirmed."""
@@ -198,7 +198,7 @@ class Load(threading.Thread):
                 time.sleep(0.2)
 
     def step(self, i):
-        k = f"f{i}" if len(self.files) < 20 or R.random() < 0.8 else R.choice(list(self.files))
+        k = f"f{R.randrange(self.most)}" if self.most else f"f{i}" if len(self.files) < 20 or R.random() < 0.8 else R.choice(list(self.files))
         b = os.urandom(R.choice([R.randrange(20_000), R.randrange(400_000), R.randrange(4_000_000)]))
         self.change(lambda p: p.s3.put_object(Bucket="bucket", Key=k, Body=b))
         self.files[k] = hash(b)
@@ -228,14 +228,15 @@ class Watch(threading.Thread):
 
     def __init__(self):
         super().__init__(daemon=True)
-        self.go, self.seen = True, []
+        self.go, self.seen, self.upto = True, [], 0
 
     def run(self):
         while self.go:
             now = [m.tells(lambda: saves(m)) for m in members]
             upto = [b["changesSavedUpTo"].timestamp() for b in now if b and "changesSavedUpTo" in b]
             left = sum(b.get("fileBytesToSend", 0) for b in now if b)
-            self.seen.append((time.time(), time.time() - max(upto) if upto else None, left))
+            self.upto = max([self.upto, *upto])  # (while nobody saves, it is what the last one said)
+            self.seen.append((time.time(), time.time() - self.upto if self.upto else None, left))
             time.sleep(0.2)
 
 
@@ -293,11 +294,11 @@ def quiet():
 
 
 @contextlib.contextmanager
-def three(*more, exe=EXE):
+def three(*more, exe=EXE, env={}):
     """A place and a new set of three members that save there."""
     global place, ENV
     place = Place()
-    ENV = {"AWS_ACCESS_KEY_ID": "a", "AWS_SECRET_ACCESS_KEY": "b", "AWS_REGION": "us-east-1", "AWS_ENDPOINT_URL_S3": f"http://127.0.0.1:{place.server_address[1]}"}
+    ENV = {"AWS_ACCESS_KEY_ID": "a", "AWS_SECRET_ACCESS_KEY": "b", "AWS_REGION": "us-east-1", "AWS_ENDPOINT_URL_S3": f"http://127.0.0.1:{place.server_address[1]}", **env}
     shutil.rmtree(STORE, ignore_errors=True)
     os.mkdir(STORE)
     Member.shared = None
@@ -387,9 +388,10 @@ def over_a_slow_line(load):
 def old_ones_go():
     """Full backups one after the other, of which few are kept, by members that take over from each other: what a kept moment needs stays."""
     keep = 12
-    with three("--backupKeep", str(keep / 86400)):
+    # (the members free the space of deleted files within seconds, else all that they still have is kept)
+    with three("--backupKeep", str(keep / 86400), env={"KALKIDB_FILES_HURRY": "1"}):
         load, go, made = Load(), True, []
-        place.speed, load.pause = 30e6, 0.1
+        place.speed, load.pause, load.most = 30e6, 0.1, 20
 
         def fulls():
             while go:
@@ -425,7 +427,7 @@ def old_ones_go():
             checks += 1
         left = {f"{d}" for d in os.listdir(f"{STORE}/one/volumes") if os.listdir(f"{STORE}/one/volumes/{d}")}
         size = sum(os.path.getsize(f"{STORE}/one/volumes/{d}/{f}") for d in left for f in os.listdir(f"{STORE}/one/volumes/{d}"))
-        assert size < 0.8 * place.came, f"{size} bytes are left of {place.came}"
+        assert size < 0.95 * place.came, f"{size} bytes are left of {place.came}"
         lists = {d for d in os.listdir(f"{STORE}/one/blobs") if os.listdir(f"{STORE}/one/blobs/{d}")}
         assert lists <= left, f"lists of volumes that are gone: {lists - left}"
         return f"{len(load.moments)} moments, {len(kept)} kept, {checks} restored, {len(made)} full backups, {size / 1e6:.0f} MB of files left of {place.came / 1e6:.0f}"

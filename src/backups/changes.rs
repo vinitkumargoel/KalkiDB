@@ -152,7 +152,7 @@ impl<'a> Follower<'a> {
             (at.next, at.files, at.whole) = (NOWHERE, None, None);
             srv.db.blobs.hold(None);
             let upto = archive.told(&at.line);
-            k.note(|s| s.upto = upto);
+            k.note(|s| (s.upto, s.changes, s.left) = (upto, 0, 0));
             return Err(Halt::Waits(format!("{} saves the changes of this replica set", self.writer.other())));
         }
         if set.is_some() {
