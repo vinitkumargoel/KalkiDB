@@ -157,6 +157,7 @@ impl Log {
     }
     /// False: not worth it, or no longer wanted.
     fn copy_one(&self, slot: usize, seq: u64, busy: bool) -> io::Result<bool> {
+        let _alone = self.making.lock().unwrap();
         let file = File::open(self.path(slot))?;
         let h = header(&file)?;
         if rd64(&h[8..]) != seq || rd32(&h[26..]) & packed::PACKED != 0 {

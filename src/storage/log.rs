@@ -225,6 +225,8 @@ pub struct Log {
     stripped: std::sync::Once,
     /// Full segments are being compressed.
     packing: AtomicBool,
+    /// Held by who makes a compressed file, of which there is one at a time for a segment.
+    making: Mutex<()>,
     /// The slots whose segments have a compressed copy. See copies.rs.
     copies: Mutex<HashSet<usize>>,
     /// How far the file "list" says the log had got: sequence number, position.
@@ -334,6 +336,7 @@ impl Log {
             strips: Mutex::default(),
             stripped: std::sync::Once::new(),
             packing: AtomicBool::new(false),
+            making: Mutex::default(),
             copies: Mutex::default(),
             listed: Mutex::new((0, 0)),
             owed: Mutex::new(None),
