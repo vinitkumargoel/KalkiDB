@@ -9,6 +9,7 @@ use crate::storage::index::{Index, KEPT, MAX_KEY};
 use crate::storage::spec::Kind;
 use crate::types::bson::*;
 use crate::types::collation;
+use std::cmp::Ordering;
 
 pub(super) struct Cand<'a> {
     pub(super) i: &'a Index,
@@ -95,6 +96,12 @@ pub(super) fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Ve
     Some(Cand { i, key_doc: None, dedup: i.multikey, ranges: s.ranges, bound: s.bound, sorted, lead, fields, near: s.near, loose, skip })
 }
 impl Keys<'_, '_> {
+    /// About how many keys have a first field like that.
+    fn keys(&self, iv: &[Iv]) -> usize {
+        const SOME: usize = 64;
+        let tree = &self.i.tree;
+        iv.iter().take(SOME).map(|x| x.range(self.key[0].1)).map(|(lo, hi)| if tree.count(&lo, &hi, SOME) < SOME { tree.count(&lo, &hi, SOME) } else { tree.guess(&lo, &hi).max(SOME) }).sum()
+    }
     /// Which steps of the path of the nth field have arrays on them, a bit for each.
     fn arrays(&self, n: usize) -> u64 {
         match self.wild {
@@ -155,7 +162,8 @@ impl Keys<'_, '_> {
                 iv = Some(match iv {
                     None => (b, p.elem),
                     Some((a, e)) if one_key(e, p.elem, self.arrays(n)) => (both(a, &b), e.or(p.elem)),
-                    Some((a, _)) if points(&b) <= points(&a) => (b, p.elem),
+                    // of two that say as much the one that fewer keys meet, which only the first field tells quickly
+                    Some((a, _)) if points(&b).cmp(&points(&a)).then_with(|| if n == 0 { self.keys(&b).cmp(&self.keys(&a)) } else { Ordering::Equal }).is_le() => (b, p.elem),
                     Some(a) => a,
                 });
             }
@@ -187,6 +195,9 @@ impl Keys<'_, '_> {
     /// None: no key can match.
     fn spans(&self, fields: &[Option<Vec<Iv>>], skip: usize, all: &[M], ps: &[Pred]) -> Option<Spans> {
         let (i, key) = (self.i, self.key);
+        if fields.iter().flatten().any(Vec::is_empty) {
+            return None; // whichever field it is
+        }
         let mut pre: Vec<Vec<u8>> = vec![vec![]];
         let mut single = vec![false; skip]; // fields fixed to one value
         let mut cut = false;
@@ -212,9 +223,6 @@ impl Keys<'_, '_> {
                 break; // nothing after a key's cut can narrow it
             }
             bound += 1;
-            if iv.is_empty() {
-                return None;
-            }
             if iv.iter().all(Iv::is_point) && (pre.len() * iv.len() <= MAX_RANGES || pre.len() == 1 && self.wild.is_none() && apart(i, &pre[0], iv, *desc)) {
                 single.push(iv.len() == 1);
                 pre = pre
@@ -316,7 +324,8 @@ impl Keys<'_, '_> {
 fn apart(i: &Index, before: &[u8], iv: &[Iv], desc: bool) -> bool {
     let ends = |x: &Iv| x.range(desc);
     let (Some(lo), Some(hi)) = (iv.iter().map(|x| ends(x).0).min(), iv.iter().map(|x| ends(x).1).max()) else { return false };
-    let most = iv.len() * 10;
+    // (to find a value takes about as long as to read and test three keys)
+    let most = iv.len() * 3;
     iv.len() <= MAX_VALUES && matches!(i.def.kind, Kind::Plain) && i.tree.count(&[before, &lo].concat(), &[before, &hi].concat(), most) == most
 }
 fn points(v: &[Iv]) -> usize {

@@ -493,7 +493,7 @@ pub fn exists_locked(db: &Db, c: &Coll, d: &Data, q: &Query, run: &mut Run) -> R
     // through the same index: one with gaps would otherwise see less than this does, and the upsert would never end
     let hint = q.hint.as_ref().and_then(|h| get(h, b""));
     let only = allowed(c, q, run);
-    let w = Want { filter: m, sort: &[], limit: 1, hint: hint.as_ref(), fields: None, only: only.as_ref().map(|o| &o.indexes[..]), nulls: false, bounds: None, scored: false, skips: true, leads: false, at: run.view.as_ref().map(|v| v.snap.ts) };
+    let w = Want { filter: m, sort: &[], limit: 1, hint: hint.as_ref(), fields: None, only: only.as_ref().map(|o| &o.indexes[..]), nulls: false, bounds: None, scored: false, skips: true, must: false, leads: false, at: run.view.as_ref().map(|v| v.snap.ts) };
     let p = match plan::choose(d, &w)? {
         Choice::Ready(p) => p,
         Choice::NeedById => Plan::new(Access::Scan { back: false }, true),

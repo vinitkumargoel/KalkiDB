@@ -51,7 +51,7 @@ pub(super) fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan
     loop {
         let d = c.look()?;
         let hint = q.hint.as_ref().and_then(|h| get(h, b""));
-        let w = Want { filter: &q.filter, sort: &q.sort, limit: if q.limit > 0 { q.limit.saturating_add(q.skip) } else { 0 }, hint: hint.as_ref(), fields: q.fields.as_deref(), only: only.as_ref().map(|o| &o.indexes[..]), nulls: q.nulls, bounds: q.bounds.as_deref(), scored: q.asks & meta::TEXT != 0, skips: true, leads: run.view.is_none() && !q.keys && q.asks == 0, at: run.view.as_ref().map(|v| v.snap.ts) };
+        let w = Want { filter: &q.filter, sort: &q.sort, limit: if q.limit > 0 { q.limit.saturating_add(q.skip) } else { 0 }, hint: hint.as_ref(), fields: q.fields.as_deref(), only: only.as_ref().map(|o| &o.indexes[..]), nulls: q.nulls, bounds: q.bounds.as_deref(), scored: q.asks & meta::TEXT != 0, skips: true, must: false, leads: run.view.is_none() && !q.keys && q.asks == 0, at: run.view.as_ref().map(|v| v.snap.ts) };
         match plan::choose(&d, &w)? {
             // settings that no plan can follow are passed over
             Choice::Ready(p) if matches!(p.access, Access::Scan { .. }) && only.as_ref().is_some_and(|o| o.or_any && !o.indexes.iter().any(|v| get(&v.b, b"$natural").is_some())) => only = None,
@@ -82,7 +82,7 @@ pub(super) fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan
 pub fn in_order(c: &Coll, q: &Query, by: &[(Path, bool)], run: &mut Run) -> Res<bool> {
     let only = allowed(c, q, run);
     let hint = q.hint.as_ref().and_then(|h| get(h, b""));
-    let w = Want { filter: &q.filter, sort: by, limit: 0, hint: hint.as_ref(), fields: None, only: only.as_ref().map(|o| &o.indexes[..]), nulls: q.nulls, bounds: None, scored: q.asks & meta::TEXT != 0, skips: false, leads: false, at: run.view.as_ref().map(|v| v.snap.ts) };
+    let w = Want { filter: &q.filter, sort: by, limit: 0, hint: hint.as_ref(), fields: None, only: only.as_ref().map(|o| &o.indexes[..]), nulls: q.nulls, bounds: None, scored: q.asks & meta::TEXT != 0, skips: false, must: false, leads: false, at: run.view.as_ref().map(|v| v.snap.ts) };
     Ok(match plan::choose(&*c.look()?, &w)? {
         Choice::Ready(p) => p.sorted,
         Choice::NeedById => by[0].0.s == "_id",

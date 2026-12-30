@@ -1,7 +1,7 @@
 //! The walk along the keys of an index.
 use crate::base::err::*;
 use crate::base::work;
-use crate::engine::exec::scan::covered::{Entry, Parts, from_key};
+use crate::engine::exec::scan::covered::{Entry, KeyTest, Parts, from_key};
 use crate::engine::exec::scan::place::{At, place};
 use crate::engine::exec::scan::skip::{Leap, Pass};
 use crate::engine::exec::scan::{Go, MANY, Scan, TRIES, Walk};
@@ -25,7 +25,7 @@ struct Reading<'a> {
     back: bool,
     covered: bool,
     nulls: bool,
-    on_key: Option<&'a M>,
+    on_key: Option<KeyTest<'a>>,
     /// None also when arrays or cut keys have come since that the plan did not know of.
     seek: Option<&'a Seek>,
     fields: Option<&'a [String]>,
@@ -73,12 +73,15 @@ impl Scan {
             self.next_branch();
             return Ok(Continue(()));
         };
+        // the keys lack what every document of the index is known to meet
+        w.beyond = if *covered { ix.beyond(w.m) } else { None };
         let p = place(w.d, ix, (lo, hi), back, at.begun, &mut at.key, &mut at.again);
         at.begun = true;
         // the last of a group is known without looking only where the filter leaves none out
         let leap = self.leap.as_mut().filter(|l| l.pays() && !ix.multikey && !ix.cut && (!l.last || matches!(w.m, M::True) || ix.implies(w.m, lo, hi)));
         let seek = seek.as_deref().filter(|s| leap.is_none() && !ix.cut && s.iter().flatten().all(|t| ix.single(t.0)));
         self.pass.on &= seek.is_some();
+        let on_key = on_key.as_deref().and_then(|m| KeyTest::new(ix, m));
         let only_documents = !*covered && on_key.is_none() && !w.keys && leap.is_none() && !self.pass.on;
         let mut r = Reading {
             ix,
@@ -87,7 +90,7 @@ impl Scan {
             back,
             covered: *covered,
             nulls: self.nulls,
-            on_key: on_key.as_deref(),
+            on_key,
             seek,
             fields: self.fields.as_deref(),
             at,
@@ -201,7 +204,7 @@ impl Reading<'_> {
         }
         let mut over = Over::default();
         // (they put null for missing fields, which only the filter of a count would see, if it had to be asked)
-        let parts = self.fields.filter(|_| self.covered).and_then(|f| Parts::new(ix, w.m, f, self.lo, self.hi)).filter(|p| self.nulls || p.tested);
+        let parts = self.fields.filter(|_| self.covered).and_then(|f| Parts::new(ix, w.beyond.as_ref().unwrap_or(w.m), f, self.lo, self.hi)).filter(|p| self.nulls || p.tested);
         // Where to go on once the last of a group has been given.
         let mut then = None;
         loop {
@@ -295,8 +298,7 @@ impl Reading<'_> {
     fn tells(&mut self, w: &mut Walk, parts: Option<&Parts>, rid: u32, key: &[u8], made: &mut Vec<u8>) -> Res<Told> {
         let (d, log, ix) = (w.d, w.log, self.ix);
         if !self.covered {
-            let Some(m) = self.on_key else { return Ok(Told::Little) };
-            return Ok(if !decoded(ix, key, self.nulls, made) || m.matches(made) { Told::Little } else { Told::Enough(None) });
+            return Ok(if self.on_key.as_ref().is_some_and(|t| t.rules_out(ix, key, made)) { Told::Enough(None) } else { Told::Little });
         }
         if let Some(parts) = parts {
             match parts.read(ix, key, &mut || d.doc(log, rid).unwrap(), made) {

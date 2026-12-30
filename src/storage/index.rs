@@ -313,6 +313,13 @@ impl Index {
     pub fn tells(&self, m: &M, lo: &[u8], hi: &[u8]) -> bool {
         !self.multikey && self.leads(m, lo, hi)
     }
+    /// What is left to ask of the documents of an index that holds only some, when these are known to meet a part of a filter. None: all.
+    pub fn beyond(&self, m: &M) -> Option<M> {
+        let (_, held) = self.def.partial.as_ref().filter(|_| collation::current().is_none())?;
+        let same = |a: &M, b: &M| matches!((a, b), (M::Path(p, _), M::Path(q, _)) if p.s == q.s) && format!("{a:?}") == format!("{b:?}");
+        let (told, rest): (Vec<&M>, Vec<&M>) = m.conjuncts().iter().partition(|m| held.conjuncts().iter().any(|h| same(m, h)));
+        (!told.is_empty()).then(|| M::And(rest.into_iter().cloned().collect()))
+    }
     /// The same where arrays give documents several keys: does each of those keys stand for a match, though maybe not for another one?
     pub fn leads(&self, m: &M, lo: &[u8], hi: &[u8]) -> bool {
         self.done()
@@ -323,7 +330,7 @@ impl Index {
             && matches!(self.def.kind, Kind::Plain)
             && !matches!(m, M::True)
             && !self.def.key.iter().any(|(p, _)| p.numbered())
-            && bounds::tests(self, m, lo, hi).is_some_and(|t| t.is_empty())
+            && bounds::tests(self, self.beyond(m).as_ref().unwrap_or(m), lo, hi).is_some_and(|t| t.is_empty())
     }
     /// Does one key of a document tell whether it matches? Items of an array may meet two conditions between them, and what no item
     /// may be takes all of them to tell.

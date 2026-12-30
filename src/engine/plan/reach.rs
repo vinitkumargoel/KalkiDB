@@ -3,9 +3,9 @@ use crate::base::err::*;
 use crate::storage::index::bounds::{Iv, Range, Seek, Test};
 use crate::engine::plan::candidate::{Cand, candidate, merge};
 use crate::engine::plan::conditions::{filter_fields, mentions, null, preds};
-use crate::engine::plan::size::count;
+use crate::engine::plan::size::{COUNT, count};
 use crate::engine::plan::{Access, Choice, Plan, Want};
-use crate::language::query::{M, P, Path};
+use crate::language::query::{M, P};
 use crate::storage::index::{Index, MAX_KEY, cut_key};
 use crate::storage::spec::Kind;
 use crate::storage::store::Data;
@@ -21,11 +21,6 @@ fn seeks(b: &Cand, all: &[M]) -> Option<Box<Seek>> {
     const MANY: usize = 256;
     // these would take longer to go through than they save, and memory
     const VALUES: usize = 100;
-    fn flat<'a>(all: &'a [M], out: &mut Vec<&'a M>) {
-        for m in all {
-            if let M::And(v) = m { flat(v, out) } else { out.push(m) }
-        }
-    }
     fn long(m: &M) -> bool {
         match m {
             M::And(v) | M::Or(v) => v.iter().any(long),
@@ -70,27 +65,66 @@ fn seeks(b: &Cand, all: &[M]) -> Option<Box<Seek>> {
     });
     ways.or_else(|| (!one.is_empty()).then(|| vec![one])).map(Box::new)
 }
+/// About how many of the `n` keys in its ranges are looked at, where those that later fields rule out are passed over. The first ones
+/// are tried out for that.
+pub(super) fn met(c: &Cand, all: &[M], n: usize) -> usize {
+    const MOST: usize = 128;
+    if n < COUNT {
+        return n;
+    }
+    let Some(ways) = seeks(c, all) else { return n };
+    let t = &c.i.tree;
+    let (mut looked, mut passed, mut key, mut to) = (0, 0, vec![], vec![]);
+    for (lo, hi) in &c.ranges {
+        let mut p = t.seek(lo);
+        while t.read(p, &mut key) && key < *hi {
+            if looked == MOST {
+                passed += t.guess(lo, &key);
+                return (n as u128 * MOST as u128 / passed.max(MOST) as u128) as usize;
+            }
+            looked += 1;
+            p = if c.i.can(&ways, &key[..key.len() - 4], false, &mut to) { t.next(p) } else { t.seek(&to) };
+        }
+        passed += t.guess(lo, hi);
+    }
+    looked.min(n)
+}
+/// Which of the conditions a key can tell, before its document is looked at, beyond what the ranges do. Those on fields after the ones
+/// that make the ranges, and those that ranges never settle, such as most regular expressions.
+pub(super) fn on_keys(b: &Cand, all: &[M]) -> Option<Box<M>> {
+    let (i, key) = (b.i, &b.i.def.key);
+    if b.key_doc.is_some() || i.cut || i.def.rule.is_some() || !matches!(i.def.kind, Kind::Plain | Kind::Hashed) {
+        return None;
+    }
+    let field = |f: &String| key.iter().position(|(p, _)| p.s == *f && !p.numbered());
+    let tells = |m: &&M| {
+        let mut f = vec![];
+        if !filter_fields(m, &mut f) || matches!(m, M::True) {
+            return false;
+        }
+        // (nothing is known of the items of an array but the one in the key)
+        let Some(at) = f.iter().map(|f| field(f).filter(|n| i.single(*n))).collect::<Option<Vec<_>>>() else { return false };
+        let loose = m.any(&|m| matches!(m, M::Path(_, P::Regex(..) | P::Mod(..) | P::Bits(..))));
+        at.iter().any(|n| loose || *n >= b.bound.max(1))
+    };
+    let mut parts = vec![];
+    flat(all, &mut parts);
+    let v: Vec<M> = parts.into_iter().filter(tells).cloned().collect();
+    (!v.is_empty()).then(|| {
+        let mut m = Box::new(M::And(v));
+        m.quick_first();
+        m
+    })
+}
+fn flat<'a>(all: &'a [M], out: &mut Vec<&'a M>) {
+    for m in all {
+        if let M::And(v) = m { flat(v, out) } else { out.push(m) }
+    }
+}
 /// How the documents are reached through an index.
 pub(super) fn reach(b: Cand, w: &Want, all: &[M]) -> Access {
     let covered = covers(b.i, w);
-    let on_key = if covered || b.i.multikey || b.i.cut || !matches!(b.i.def.kind, Kind::Plain | Kind::Hashed) {
-        None
-    } else {
-        let later: Vec<&(Path, bool)> = b.i.def.key.iter().skip(b.bound.max(1) - 1).collect();
-        let v: Vec<M> = all
-            .iter()
-            .filter(|m| {
-                let mut f = vec![];
-                filter_fields(m, &mut f) && f.iter().all(|f| later.iter().any(|(p, _)| p.s == *f && p.segs.len() == 1)) && f.iter().any(|f| later.iter().skip(1).any(|(p, _)| p.s == *f))
-            })
-            .cloned()
-            .collect();
-        (!v.is_empty() && (0..b.i.def.key.len()).all(|n| b.i.readable(n, w.nulls).is_some())).then(|| {
-            let mut m = Box::new(M::And(v));
-            m.quick_first();
-            m
-        })
-    };
+    let on_key = if covered { None } else { on_keys(&b, all) };
     let seek = seeks(&b, all);
     Access::Index { name: b.i.def.name.clone(), dedup: b.dedup, ranges: b.ranges, skip: b.skip, back: !w.sort.is_empty() && b.sorted == Some(true), covered, on_key, seek, key_doc: b.key_doc.unwrap_or_else(|| b.i.def.key_doc.clone()) }
 }
@@ -100,7 +134,9 @@ pub(super) fn covers(i: &Index, w: &Want) -> bool {
         return false;
     }
     let mut need = f.to_vec();
-    if !filter_fields(w.filter, &mut need) {
+    let rest = i.beyond(w.filter);
+    let filter = rest.as_ref().unwrap_or(w.filter);
+    if !filter_fields(filter, &mut need) {
         return false;
     }
     need.extend(w.sort.iter().map(|s| s.0.s.clone()));
@@ -108,8 +144,8 @@ pub(super) fn covers(i: &Index, w: &Want) -> bool {
     // What a key can't give back is taken from its document, also when it was cut short: that must not change what is shown.
     if w.nulls && matches!(i.def.kind, Kind::Plain) {
         // without a condition on the first field the filter is left to the documents
-        let bound = matches!(w.filter, M::True) || i.def.key.first().is_some_and(|(p, _)| mentions(w.filter, &p.s));
-        return bound && i.def.rule.is_none() && !null(w.filter) && need.iter().all(|f| i.def.key.iter().any(|(p, _)| p.s == *f));
+        let bound = matches!(w.filter, M::True) || rest.is_some() || i.def.key.first().is_some_and(|(p, _)| mentions(w.filter, &p.s));
+        return bound && i.def.rule.is_none() && !null(filter) && need.iter().all(|f| i.def.key.iter().any(|(p, _)| p.s == *f));
     }
     !i.cut && need.iter().all(|f| i.def.key.iter().enumerate().any(|(n, (p, _))| p.s == *f && p.segs.len() == 1 && i.readable(n, w.nulls).is_some())) && (0..i.def.key.len()).all(|n| i.readable(n, w.nulls).is_some())
 }

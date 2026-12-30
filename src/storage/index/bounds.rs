@@ -32,7 +32,8 @@ impl Iv {
         encode(v, &mut k);
         Iv { lo: (k.clone(), true), hi: (k, true) }
     }
-    fn class(c: u8) -> Iv {
+    /// All values that sort like those of a type.
+    pub fn class(c: u8) -> Iv {
         Iv { lo: (vec![c], true), hi: (vec![c], true) }
     }
     pub fn is_point(&self) -> bool {
