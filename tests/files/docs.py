@@ -370,7 +370,7 @@ def main():
     os.chdir(work)
     without = {None: False, "aws": not shutil.which("aws"), "npm": not kit()}
     seen = {}
-    with Server("--fileEventsTo", "127.0.0.1") as s:
+    with Server("--fileEventsTo", "127.0.0.1", "--backupTo", f"{work}/backup") as s:
         for lang, text in BLOCKS:
             its = [c for c in CHECKS if c[0] == lang and c[1] in text]
             assert len(its) == 1, f"{len(its)} checks for this {lang} in docs/files.md:\n{text}"
