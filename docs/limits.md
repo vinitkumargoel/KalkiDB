@@ -96,6 +96,10 @@ What to know before you move an application over. [compatibility.md](compatibili
 - **When memory is nearly full**, big queries that cannot go to disk are refused: once the whole server has taken seven eighths of what the machine or the container has.
 - **A damaged file** is noticed by a start after a crash, by a check in the background, by `validate`, by the cleaner and by the copy to a new member, not by each read. [recovery.md](recovery.md) says what to do.
   Damage in an `.idx` file is noticed when that part is needed. The server then stops and says so, and its next start builds the indexes from the documents.
+- **A sort gives documents as they were when it found their order**, also those that others change or remove before they are given, as in MongoDB. For that the
+  server keeps a copy of each such document in memory until the query or its cursor ends. All copies together may take a 32nd of the machine's memory (at least 8 MB,
+  at most 256 MB). Past that the oldest are let go, and those documents come in their old places as they are now, or not at all if they are gone. When the order is that of an index,
+  what was removed or does not match any more is left out.
 - **What stays open costs disk.** A transaction or a snapshot keeps every version that has been written since it began; the space is free a few seconds after it
   ends. `noCursorTimeout` cursors end with their session, 30 minutes after the client last used it.
   Each read by an index in it also looks at every document that others have deleted since, or given other keys in any index.
