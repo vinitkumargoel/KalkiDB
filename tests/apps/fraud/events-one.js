@@ -1,0 +1,17 @@
+// One change for each document, so that an event that differs names the document and the change that made it. usage: node events-one.js [seed] [seconds]
+import fs from "node:fs";
+import { EJSON, canon, connect, rng } from "./util.js";
+import { odds } from "./odd.js";
+const [seed = 1, secs = 60] = process.argv.slice(2).map(Number), r = rng(seed), { some, many, odd, E, doc, change } = odds(r);
+const cl = [await connect("mongodb"), await connect("kalkidb")], cs = cl.map((c) => c.db(`one${seed}`).collection("x")); let n = 0, bad = 0, skipped = 0; fs.mkdirSync("out", { recursive: true }); const out = fs.createWriteStream(`out/one-${seed}.jsonl`), kinds = {};
+const end = Date.now() + secs * 1000;
+while (Date.now() < end) {
+  const jobs = many(200, (_, i) => { const d = doc(i); for (const k of Object.keys(d)) if (k !== "_id" && r.chance(0.4)) delete d[k]; let c; do c = change(); while (/currentDate/.test(JSON.stringify(c))); if (r.chance(0.35)) c = [some([[{ $replaceWith: { $mergeObjects: [{ z: 1 }, "$$ROOT"] } }], [{ $set: { nest: { $map: { input: "$nest", in: { $mergeObjects: ["$$this", { k: { $add: ["$$this.k", 1] } }] } } } } }], [{ $set: { a: "$n", b: odd() } }], [{ $set: { m: { $slice: [{ $cond: [{ $isArray: "$m" }, "$m", [1]] }, 2] } } }], [{ $unset: ["a", "l"] }, { $set: { l: "$i" } }], "replace"]), {}]; return { d, c, to: { ...d, [some(["a", "b", "i"])]: odd() } }; });
+  const res = await Promise.all(cs.map(async (c) => { await c.drop().catch(() => {}); await c.insertMany(jobs.map((j) => j.d)); const s = c.watch([], { maxAwaitTimeMS: 40 }), got = new Map(); await s.tryNext(); const codes = [];
+    for (const { d, c: [u, o], to } of jobs) try { const x = u === "replace" ? await c.replaceOne({ _id: d._id }, (({ _id, ...z }) => z)(to)) : await c.updateOne({ _id: d._id }, u, o); codes.push(x.modifiedCount); } catch (e) { codes.push("e" + (e.code ?? e.name)); }
+    await c.insertOne({ _id: "end" }); for (;;) { const e = await s.tryNext(); if (!e) continue; if (e.documentKey._id === "end") break; const { updateDescription: u, operationType: t, fullDocument: f } = e; got.set(e.documentKey._id, t === "update" ? `update ${canon({ ...u, removedFields: [...u.removedFields].sort() }, { keys: true })}` : `${t} ${canon(f)}`); } await s.close();
+    return { codes, got, now: await c.find({ _id: { $ne: "end" } }).sort({ _id: 1 }).toArray() }; }));
+  jobs.forEach((j, i) => { n++; const [a, b] = res; const C = a.codes[i], D = b.codes[i]; if (String(C)[0] === "e" || String(D)[0] === "e") { if ((String(C)[0] === "e") !== (String(D)[0] === "e")) { skipped++; out.write(JSON.stringify({ k: "refused", mongodb: C, kalkidb: D, doc: EJSON.serialize(j.d, { relaxed: false }), change: EJSON.serialize(j.c, { relaxed: false }) }) + "\n"); } return; } const x = `modified ${C}, ${a.got.get(i) ?? "no event"}, now ${canon(a.now[i], { keys: true })}`, y = `modified ${D}, ${b.got.get(i) ?? "no event"}, now ${canon(b.now[i], { keys: true })}`; if (x === y) return;
+    bad++; const w = (z) => (z.match(/, (update|replace|no event)/) ?? [])[1], k = `${w(x)} vs ${w(y)}`; kinds[k] = (kinds[k] ?? 0) + 1; out.write(JSON.stringify({ k, doc: EJSON.serialize(j.d, { relaxed: false }), change: EJSON.serialize(j.c, { relaxed: false }), to: j.c[0] === "replace" ? EJSON.serialize(j.to, { relaxed: false }) : undefined, x, y }) + "\n"); });
+}
+console.log(`one seed ${seed}: ${n} changes, ${bad} differences, ${skipped} refused by one side only`, kinds); await new Promise((d) => out.end(d)); for (const c of cl) await c.close();
