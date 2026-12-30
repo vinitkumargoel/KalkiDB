@@ -3,7 +3,7 @@ use super::conditions::{self, Conditions, Verdict};
 use super::keys::Level;
 use super::no::{No, denied, invalid, no, no_bucket, no_key};
 use super::objects::{self, MOST};
-use super::{Call, dates, unescape, xml};
+use super::{Call, dates, lifecycle, unescape, xml};
 use crate::base::err::NO_MATCHING_DOCUMENT;
 use crate::base::hash::hex;
 use crate::doors::files::Card;
@@ -58,7 +58,8 @@ pub fn copy(c: &mut Call) -> Result<Answer, No> {
             for (k, v) in &new.sums {
                 xml::put(&mut o, &format!("Checksum{}", k.to_ascii_uppercase()), v);
             }
-            return Ok(xml::page("CopyObjectResult", &o));
+            let more = lifecycle::expiration(&mut c.files, &new);
+            return Ok(Answer { more, ..xml::page("CopyObjectResult", &o) });
         }
     }
     Err(no("409 Conflict", "OperationAborted", "The file was replaced again and again while it was copied. Try again."))

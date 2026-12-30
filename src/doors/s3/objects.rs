@@ -2,7 +2,7 @@
 use super::conditions::{self, Before, Conditions, Part, Verdict};
 use super::incoming::Incoming;
 use super::no::{No, invalid, no, no_bucket, no_key};
-use super::{Call, dates, plain, xml};
+use super::{Call, dates, lifecycle, plain, xml};
 use crate::base::base64::base64;
 use crate::base::clock::now_ms;
 use crate::base::hash::{Md5, hex};
@@ -127,7 +127,7 @@ pub fn put(c: &mut Call) -> Result<Answer, No> {
     card.size = s.piece.as_ref().map_or(0, |p| p.len);
     card.pieces = s.piece.into_iter().collect();
     replace_or_drop(c, &card)?;
-    Ok(plain("200 OK", format!("ETag: \"{}\"\r\n{}", card.etag, sums(&card))))
+    Ok(plain("200 OK", format!("ETag: \"{}\"\r\n{}{}", card.etag, sums(&card), lifecycle::expiration(&mut c.files, &card))))
 }
 
 // ---- reading ----
@@ -204,7 +204,7 @@ pub fn get(c: &mut Call) -> Result<Answer, No> {
             }
         }
         let number = c.q.get("partNumber");
-        let (mut code, mut more) = ("200 OK", about(&card));
+        let (mut code, mut more) = ("200 OK", about(&card) + &lifecycle::expiration(&mut c.files, &card));
         let (from, to) = match conditions::part(c.r, number, &card)? {
             Part::All => (0, card.size),
             Part::Some(from, to) => {

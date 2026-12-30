@@ -1,6 +1,7 @@
 //! Uploads in parts: a large file comes as up to 10,000 requests, in any order and several at a time, and one more makes the file.
 use super::copy::source;
 use super::dates::iso;
+use super::lifecycle::expiration;
 use super::no::{No, invalid, no, no_bucket};
 use super::objects::{MOST, card_of, replace, store};
 use super::sign::escape;
@@ -239,7 +240,7 @@ pub fn finish(c: &mut Call) -> Result<Answer, No> {
     let _ = c.files.end_upload(&c.bucket, &c.key, &id, &parts);
     Ok(finished(c, &card))
 }
-fn finished(c: &Call, card: &Card) -> Answer {
+fn finished(c: &mut Call, card: &Card) -> Answer {
     let mut o = String::new();
     put(&mut o, "Location", &format!("http://{}/{}/{}", c.r.header("host").unwrap_or(""), escape(c.bucket.as_bytes(), true), escape(c.key.as_bytes(), false)));
     put(&mut o, "Bucket", &c.bucket);
@@ -249,7 +250,7 @@ fn finished(c: &Call, card: &Card) -> Answer {
         put(&mut o, &format!("Checksum{}", k.to_ascii_uppercase()), v);
         put(&mut o, "ChecksumType", type_of(!v.contains('-')));
     }
-    page("CompleteMultipartUploadResult", &o)
+    Answer { more: expiration(&mut c.files, card), ..page("CompleteMultipartUploadResult", &o) }
 }
 /// DELETE ?uploadId
 pub fn abort(c: &mut Call) -> Result<Answer, No> {

@@ -8,7 +8,7 @@
 //! - Blobs move only from the parts of an upload to a card, and the card is written before the parts go. So the parts are read first:
 //!   whoever is no longer there is in the cards already.
 //! - A member of a replica set reads what a majority has, which nobody can take back.
-use super::{Card, DB, Files, OBJECTS, PARTS, UPLOADS};
+use super::{Card, DB, Files, OBJECTS, PARTS, UPLOADS, rules};
 use crate::base::chance::random_u64;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
@@ -32,20 +32,23 @@ const CHECKED: u64 = 8 << 20;
 
 /// When things are done.
 #[derive(Clone, Copy)]
-struct Times {
+pub(super) struct Times {
     /// The first pass after a start, and how long it is from one to the next.
-    first: Duration,
-    every: Duration,
+    pub first: Duration,
+    pub every: Duration,
     /// Blobs that were done so shortly before a pass stay.
-    margin: Duration,
+    pub margin: Duration,
     /// From one look for space to win to the next.
     look: Duration,
+}
+/// For tests: all of it within seconds.
+pub(super) fn hurries() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("KALKIDB_FILES_HURRY").is_some()
 }
 impl Times {
     fn new() -> Times {
         let s = Duration::from_secs;
-        // (for tests: all of it within seconds)
-        if cfg!(debug_assertions) && std::env::var_os("KALKIDB_FILES_HURRY").is_some() {
+        if hurries() {
             return Times { first: s(1), every: s(2), margin: s(12), look: s(1) };
         }
         Times { first: s(60), every: s(3600), margin: s(3600), look: s(10) }
@@ -78,12 +81,15 @@ impl Tending {
     }
     fn run(&mut self) {
         let (mut looked, mut more, mut clock) = (Instant::now(), false, (Instant::now(), now_ms()));
+        let (mut rules, mut rest) = (rules::Runs::new(self.times, self.start), None);
         while !self.srv.quit.load(Acquire) {
-            std::thread::park_timeout(if more { Duration::from_millis(10) } else { Duration::from_secs(1) });
+            std::thread::park_timeout(if more { Duration::from_millis(10) } else { rest.unwrap_or(Duration::from_secs(1)) });
             // Ids tell the time by the wall clock. When it has been set, or the machine has slept, they are of no use for a while.
             let passed = clock.0.elapsed().as_millis() as i64;
-            if (now_ms() - clock.1 - passed).abs() > 2000 {
+            let by = now_ms() - clock.1 - passed;
+            if by.abs() > 2000 {
                 self.next = self.next.max(Instant::now() + self.times.margin);
+                rules.clock_was_set(by);
             }
             clock = (Instant::now(), now_ms());
             // while somebody copies the data directory, it rests
@@ -111,6 +117,7 @@ impl Tending {
                 // (that took its time, which is not the clock's fault)
                 clock = (Instant::now(), now_ms());
             }
+            rest = rules.step(&self.srv);
         }
     }
     fn tell(&mut self, what: &str, r: Res<()>) {
@@ -243,12 +250,26 @@ fn collections(files: &mut Files) -> Res<Vec<(String, Vec<u8>)>> {
 }
 /// Ends uploads that began long ago. What blobs that leaves go with the next pass.
 fn give_up(files: &mut Files) -> Res<()> {
-    let old = doc(|o| o.doc("at", &doc(|o| o.date("$lt", now_ms() - GIVEN_UP * DAY))));
-    while let Some(u) = files.find_one(UPLOADS, &old)? {
+    let mut last: Id = [0; 12];
+    loop {
+        let r = files.ask(|o| {
+            o.str("find", UPLOADS);
+            let old = doc(|o| {
+                o.doc("_id", &doc(|o| o.raw(OID, b"$gt", &last)));
+                o.doc("at", &doc(|o| o.date("$lt", now_ms() - GIVEN_UP * DAY)));
+            });
+            o.doc("filter", &old);
+            o.doc("sort", &doc(|o| o.i32("_id", 1)));
+            o.i32("limit", 1);
+            o.bool("singleBatch", true);
+        })?;
+        let Some(u) = get(opt_doc(&r, "cursor"), b"firstBatch").and_then(|b| b.items().next().map(|d| d.v.to_vec())) else { break };
         let id: Option<Id> = get(&u, b"_id").filter(|i| i.t == OID).and_then(|i| i.v.try_into().ok());
         let (Some(bucket), Some(key), Some(id)) = (opt_str(&u, "b"), opt_str(&u, "k"), id) else { return bad("an upload in parts can't be read") };
-        if !files.abort_upload(bucket, key, &id)? {
-            break; // it has just ended
+        last = id;
+        // (a bucket may have a rule of its own on that, which may give them more time)
+        if !rules::rules_upload(files, bucket, key)? {
+            files.abort_upload(bucket, key, &id)?;
         }
     }
     // Parts without an upload, which a crash may leave: it is written before the first of them, and goes after the last.
