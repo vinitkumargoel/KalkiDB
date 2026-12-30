@@ -1,0 +1,13 @@
+{
+  "name": "@kalkidb/client",
+  "version": "0.1.0",
+  "description": "The fast way from Node.js to a KalkiDB server: the methods of MongoDB's driver, with many commands in each write",
+  "license": "Apache-2.0",
+  "repository": { "type": "git", "url": "git+https://github.com/vinitkumargoel/kalkidb.git", "directory": "packages/client" },
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": ["index.js", "address.js", "line.js", "server.js", "driver.js", "index.d.ts", "README.md"],
+  "engines": { "node": ">=20.19" },
+  "scripts": { "build": "node build.js", "test": "node --test" },
+  "dependencies": { "bson": "^7.0.0 || ^8.0.0" }
+}

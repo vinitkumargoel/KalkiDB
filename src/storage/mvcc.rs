@@ -41,8 +41,9 @@ pub struct Extra {
     removed: HashMap<u64, VecDeque<u32>>,
     /// Records that were removed or got other keys in some index, and when they last did.
     moved: HashMap<u32, u64>,
-    /// Unique keys that were given up, and when.
-    freed: HashMap<Vec<u8>, u64>,
+    /// Which records gave up a unique key, and when, oldest first. That a key was given up does not tell whether it was in use at some
+    /// moment before: only the version that the record had then does.
+    freed: HashMap<Vec<u8>, VecDeque<(u32, u64)>>,
     order: VecDeque<(u64, What)>,
     /// Which transaction has claimed what.
     pub claims: HashMap<u32, u64>,
@@ -53,7 +54,7 @@ pub struct Extra {
 enum What {
     Version(u32),
     Removed(u64, u32),
-    Freed(Vec<u8>, u64),
+    Freed(Vec<u8>),
 }
 impl Extra {
     /// Remembers what was at rid until ts, by its place and that of its patch. `moved`: is there an index that may no longer lead to it?
@@ -80,9 +81,9 @@ impl Extra {
         self.removed.entry(hash).or_default().push_back(rid);
         self.then(ts, What::Removed(hash, rid));
     }
-    pub fn freed(&mut self, key: Vec<u8>, ts: u64) {
-        self.freed.insert(key.clone(), ts);
-        self.then(ts, What::Freed(key, ts));
+    pub fn freed(&mut self, key: Vec<u8>, rid: u32, ts: u64) {
+        self.freed.entry(key.clone()).or_default().push_back((rid, ts));
+        self.then(ts, What::Freed(key));
     }
     /// Forgets versions replaced at or before `oldest`, but only some at a time, for everyone else waits. True when nothing
     /// is left.
@@ -109,8 +110,10 @@ impl Extra {
                         self.removed.remove(&hash);
                     }
                 }
-                What::Freed(k, ts) => {
-                    if self.freed.get(&k) == Some(&ts) {
+                What::Freed(k) => {
+                    let v = self.freed.get_mut(&k).unwrap();
+                    v.pop_front();
+                    if v.is_empty() {
                         self.freed.remove(&k);
                     }
                 }
@@ -450,34 +453,47 @@ impl Changes {
             if over.keys.get(&k).is_some_and(|r| *r != rid) {
                 return dup();
             }
-            // given to another document since, by a transaction that is still open
-            if d.extra.as_ref().and_then(|x| x.keys.get(&k)).is_some_and(|t| t.0 != self.id && t.1) {
-                return conflict();
-            }
+            // Was the key in use when this transaction began, and has someone taken it since? The answer to the first is in the versions
+            // of that moment, not in what happened later.
+            let (mut there, mut taken) = (false, false);
+            let id = get(doc, b"_id").unwrap();
             let holders = match i {
-                None => d.find_id(log, &get(doc, b"_id").unwrap()).into_iter().collect(),
+                None => d.find_id(log, &id).into_iter().collect(),
                 Some(i) => i.holders(bare),
             };
+            let mut held = false;
             for r in holders.into_iter().filter(|r| *r != rid) {
                 match over.docs.get(&r) {
                     None => {
-                        let seen_there = seen.doc(r).map(|d| holds(i, d, bare)).transpose()? == Some(true);
-                        return if seen_there { dup() } else { conflict() };
+                        let then = seen.doc(r).map(|d| holds(i, d, bare)).transpose()? == Some(true);
+                        (held, there, taken) = (true, there || then, taken || !then);
                     }
                     // its own change may have left this key as it was
                     Some(Some(now)) if holds(i, now, bare)? => return dup(),
                     Some(_) => {}
                 }
             }
-            if let Some(x) = &d.extra
-            {
-                // in use when this transaction began
-                if x.freed.get(&k).is_some_and(|t| *t > ts) {
-                    return dup();
-                }
-                if x.keys.get(&k).is_some_and(|t| t.0 != self.id) {
-                    return conflict();
-                }
+            let x = d.extra.as_deref();
+            let mut times = 0;
+            for (r, _) in x.and_then(|x| x.freed.get(&k)).into_iter().flatten().filter(|f| f.1 > ts) {
+                times += 1;
+                there |= match (seen.doc(*r), i) {
+                    (None, _) => false,
+                    // keys of long _ids are cut, so another one may have the same
+                    (Some(was), None) => get(was, b"_id").is_some_and(|e| d.by_rule(|| e.same(&id))),
+                    (Some(was), Some(_)) => holds(i, was, bare)?,
+                };
+            }
+            // whoever gave it up, or has it now, had to take it first, unless that is the one who had it then
+            taken |= times > 1 || times == 1 && (held || !there);
+            let open = x.and_then(|x| x.keys.get(&k)).filter(|t| t.0 != self.id);
+            taken |= open.is_some_and(|t| t.1);
+            // MongoDB looks for an _id in the snapshot first, and for conflicts first with other unique keys
+            if there && (i.is_none() || !taken) {
+                return dup();
+            }
+            if taken || open.is_some() {
+                return conflict();
             }
             add.push(k);
             Ok(())
@@ -652,11 +668,11 @@ mod tests {
         for ts in 1..=10 {
             x.replaced(ts as u32 % 2, ts, (ts, 0), true);
             x.removed(7, ts as u32 % 2, ts);
-            x.freed(vec![7], ts);
+            x.freed(vec![7], ts as u32 % 2, ts);
         }
         assert!(!x.trim(7));
         assert_eq!(x.removed[&7], [0, 1, 0]);
-        assert_eq!(x.freed[&vec![7]], 10);
+        assert_eq!(x.freed[&vec![7]], [(0, 8), (1, 9), (0, 10)]);
         assert!(x.trim(10) && x.removed.is_empty() && x.freed.is_empty());
     }
 }

@@ -68,7 +68,7 @@ fn distinct(mut v: Vec<El>) -> Vec<El> {
 }
 fn written(v: &[El]) -> Res<V<'static>> {
     let size = v.iter().map(|x| x.v.len() + 4).sum();
-    work::room(size)?;
+    work::large(size)?;
     let mut o = List::new(size);
     v.iter().for_each(|x| o.push(x.t, x.v));
     Ok(o.done())
@@ -90,7 +90,7 @@ fn arrays<'a>(f: &'a Call, c: &Ctx<'a>, code: i32) -> Res<Option<Vec<V<'a>>>> {
         }
         size += v.b.len();
         work::spend(4 + v.b.len() / 8)?;
-        work::room(size)?;
+        work::large(size)?;
         o.push(v);
     }
     Ok(Some(o))

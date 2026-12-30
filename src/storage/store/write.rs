@@ -32,13 +32,13 @@ impl Data {
             for i in self.idx.iter().filter(|i| i.def.unique) {
                 let now = new.and_then(|d| i.keys(d).ok()).unwrap_or_default();
                 let lost = i.keys(old).unwrap_or_default().v.into_iter().filter(|k| !now.v.contains(k));
-                lost.for_each(|k| x.freed(unique_key(&i.def.name, &k), w.until));
+                lost.for_each(|k| x.freed(unique_key(&i.def.name, &k), w.rid, w.until));
             }
             if new.is_none() {
                 let id = get(old, b"_id").unwrap_or(El::MISSING);
                 let (hash, key) = self.by_rule(|| (id.hash(), id_key_of(&id)));
                 x.removed(hash, w.rid, w.until);
-                x.freed(key, w.until);
+                x.freed(key, w.rid, w.until);
             }
         }
         self.0.extra = Some(x);
@@ -112,11 +112,12 @@ impl Data {
             (hash, if self.loose { None } else { self.ids.find(log, &id, hash) })
         };
         let (hash, there) = self.by_rule(find);
-        if self.extra.is_some() {
-            Self::key_claimed(&self.extra, me, there.is_some(), || self.by_rule(|| id_key_of(&id)))?;
-        }
+        // Whoever has the _id now keeps it as far as others are told, whatever an open transaction does with it: nobody waits to hear that
         if there.is_some() {
             return Err(self.taken(&c.ns, doc));
+        }
+        if self.extra.is_some() {
+            Self::key_claimed(&self.extra, me, false, || self.by_rule(|| id_key_of(&id)))?;
         }
         // what another member has, or a transaction has been promised, gets in all the same
         if at.is_none() && me == 0 {
@@ -238,6 +239,13 @@ impl Data {
     fn place(&self, rid: u32, off: u64) -> (u64, u64) {
         (off, if self.grown.contains_key(&rid) { self.patched[&rid] } else { 0 })
     }
+    /// A record is about to get another document, or none: those who have found the present one may still want it.
+    #[inline]
+    fn part_with(&self, rid: u32, doc: &[u8]) {
+        if self.earlier.wanted() {
+            self.earlier.keep(rid, self.ver + 1, doc);
+        }
+    }
     /// Makes edits to a document of which the log gets only these. None: that is not possible, and nothing was done.
     fn patch(&mut self, log: &Log, c: &Coll, rid: u32, edits: &[Edit], tells: Tells) -> Res<Option<Place>> {
         let off = self.ids.off(rid).unwrap();
@@ -267,6 +275,7 @@ impl Data {
     /// patch() for edits that no index has to hear of.
     fn patch_apart(&mut self, log: &Log, c: &Coll, rid: u32, edits: &[Edit], tells: Tells) -> Res<bool> {
         let old = self.place(rid, self.ids.off(rid).unwrap());
+        self.part_with(rid, self.doc(log, rid).unwrap());
         let Some(p) = self.patch(log, c, rid, edits, tells)? else { return Ok(false) };
         self.0.bytes = self.bytes.wrapping_add_signed(edits.iter().map(Edit::grows).sum());
         self.0.ver += 1;
@@ -393,6 +402,7 @@ impl Data {
         Self::storable(doc)?;
         work::change()?;
         let had = old.len();
+        self.part_with(rid, old);
         let place = self.place(rid, old_off);
         let small = if edits.is_empty() { None } else { self.patch(log, c, rid, edits, tells)? };
         let patched = small.is_some();
@@ -428,7 +438,7 @@ impl Data {
         if p.keep {
             self.remember(log, |x| {
                 x.replaced(rid, p.ts, place, moves);
-                freed.into_iter().for_each(|k| x.freed(k, p.ts));
+                freed.into_iter().for_each(|k| x.freed(k, rid, p.ts));
             });
         }
         Ok(())
@@ -483,6 +493,7 @@ impl Data {
     pub(super) fn leave(&mut self, log: &Log, rid: u32, keys: Vec<Keys>, p: Place) {
         let off = self.ids.off(rid).unwrap();
         let old = self.at(log, rid, off);
+        self.part_with(rid, old);
         self.0.busy = true;
         let mut freed = vec![];
         work::keyed(0, 1); // of _id
@@ -518,7 +529,7 @@ impl Data {
             self.remember(log, |x| {
                 x.replaced(rid, p.ts, place, true);
                 x.removed(hash, rid, p.ts);
-                freed.into_iter().chain([id_key]).for_each(|k| x.freed(k, p.ts));
+                freed.into_iter().chain([id_key]).for_each(|k| x.freed(k, rid, p.ts));
             });
         }
     }

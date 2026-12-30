@@ -194,7 +194,7 @@ fn find_all(r: &Regex, s: &str) -> Res<V<'static>> {
         put_match(&mut o, s.as_bytes(), m, &mut seen);
         o.end(at);
         n += 1;
-        work::room(o.len())?;
+        work::large(o.len())?;
         Ok(true)
     })?;
     o.end(all);
@@ -274,7 +274,7 @@ fn split<'a>(c: &Call, a: &mut [V<'a>]) -> Res<V<'a>> {
                 // groups count as pieces too
                 m[1..].iter().map(|g| g.unwrap_or((0, 0))).for_each(|(x, y)| put(&mut o, x, y));
                 last = to;
-                work::room(o.len())?;
+                work::large(o.len())?;
                 Ok(true)
             })?;
             put(&mut o, last, s.len());
@@ -283,7 +283,7 @@ fn split<'a>(c: &Call, a: &mut [V<'a>]) -> Res<V<'a>> {
     }
     o.end(at);
     work::spend(o.len() / 16)?;
-    work::room(o.len())?;
+    work::large(o.len())?;
     Ok(V::own(ARRAY, o))
 }
 
@@ -317,9 +317,9 @@ fn replace<'a>(f: &'a Call, c: &Ctx<'a>, o: &mut Vec<u8>, all: bool) -> Res<bool
     let (s, by, with) = (v[0].el(), v[1].el(), v[2].el());
     let (s, with) = (s.str_bytes(), with.str_bytes());
     work::spend(s.len() / 16 + 1)?;
-    let mut last = 0;
+    let (begin, mut last) = (o.len(), 0);
     let mut put = |from: usize, to: usize| {
-        work::room(o.len() + from - last + with.len())?;
+        work::room(o.len() - begin + from - last + with.len())?;
         work::spend(with.len() / 16 + 1)?;
         add(o, s, last, from);
         match with {
@@ -348,7 +348,7 @@ fn replace<'a>(f: &'a Call, c: &Ctx<'a>, o: &mut Vec<u8>, all: bool) -> Res<bool
             at = from + by.len().max(1);
         }
     }
-    work::room(o.len() + s.len() - last)?;
+    work::room(o.len() - begin + s.len() - last)?;
     o.extend_from_slice(&s[last..]);
     Ok(true)
 }

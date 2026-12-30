@@ -101,8 +101,31 @@ impl Worker {
     }
 }
 
-/// Connections a loop may have to look out for messages instead of sleeping.
+/// Connections a loop may have to wait for the disk itself.
 const FEW: usize = 4;
+/// How many loops may look out for messages at a time instead of sleeping: those of half the processors. The others are for the programs beside
+/// the server, and where a container may only use so much of them, for what comes later in the same tenth of a second.
+struct Lookout {
+    now: AtomicUsize,
+    most: usize,
+}
+/// One of these places, until it is dropped.
+struct Place<'a>(&'a AtomicUsize);
+impl Lookout {
+    fn new() -> Lookout {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        Lookout { now: AtomicUsize::new(0), most: (cores / 2).max(1) }
+    }
+    fn enter(&self) -> Option<Place<'_>> {
+        let p = Place(&self.now);
+        (self.now.fetch_add(1, Relaxed) < self.most).then_some(p)
+    }
+}
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
 /// How long the commands of one client may take in a row.
 const TURN: Duration = Duration::from_millis(1);
 /// One event loop with its connections.
@@ -142,6 +165,7 @@ struct Loop {
     vain: u32,
     /// This thread leaves flushing to the other one until then, because the disk was slow.
     slow: Option<Instant>,
+    lookout: Arc<Lookout>,
     /// Of a spare loop.
     guard: Option<Guard>,
     /// The spare loops are awake.
@@ -265,10 +289,10 @@ fn ring(all: &[Arc<Worker>], every: bool) {
 }
 /// Starts the thread of each loop.
 fn loops(srv: &Arc<Server>, all: &[Arc<Worker>], pool: &Arc<Pool>, listeners: Vec<TcpListener>) -> io::Result<Vec<JoinHandle<io::Result<()>>>> {
-    let (listeners, baton, watched) = (Arc::new(listeners), Arc::new(Baton::new(all.len())), Arc::new(AtomicBool::new(false)));
+    let (listeners, baton, watched, lookout) = (Arc::new(listeners), Arc::new(Baton::new(all.len())), Arc::new(AtomicBool::new(false)), Arc::new(Lookout::new()));
     let start = |(at, me): (usize, &Arc<Worker>)| {
         let guard = me.spare.then(|| Guard { last: Instant::now(), seen: vec![0; all.len()], calm: 0 });
-        let mut l = Loop { me: me.clone(), at, baton: baton.clone(), srv: srv.clone(), pool: pool.clone(), stats: srv.thread_stats(), conns: vec![], rbuf: vec![0; RBUF], out: vec![], sends: vec![], parked: vec![], reads: vec![], asleep: vec![], next: Instant::now(), away: 0, news: 0, calm: vec![], turn: 0, first: Instant::now(), owed: vec![], ready: vec![], all: all.to_vec(), rounds: 0, vain: 0, slow: None, guard, watched: watched.clone(), sending: false };
+        let mut l = Loop { me: me.clone(), at, baton: baton.clone(), srv: srv.clone(), pool: pool.clone(), stats: srv.thread_stats(), conns: vec![], rbuf: vec![0; RBUF], out: vec![], sends: vec![], parked: vec![], reads: vec![], asleep: vec![], next: Instant::now(), away: 0, news: 0, calm: vec![], turn: 0, first: Instant::now(), owed: vec![], ready: vec![], all: all.to_vec(), rounds: 0, vain: 0, slow: None, lookout: lookout.clone(), guard, watched: watched.clone(), sending: false };
         let listeners = listeners.clone();
         std::thread::Builder::new().name(format!("loop{at}")).stack_size(STACK).spawn(move || l.run(listeners))
     };

@@ -1,0 +1,4 @@
+node_modules/
+worker/worker
+proxy/proxy
+package-lock.json
