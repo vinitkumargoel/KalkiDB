@@ -3,6 +3,9 @@
 //!
 //! The primary drops blobs once a majority has the change that no card names them after. Another member may still have the old card, so it
 //! waits until it has all that the primary had then, and knows that nobody can take that back.
+//!
+//! With `--backupTo` all this is left to the sweep, which takes an hour or two: when the member that saves the changes is lost, another one
+//! goes on, and needs the content that those changes name, also if it has been replaced since.
 use super::{ANSWER, SOON, Shared, id_of};
 use crate::base::err::*;
 use crate::commands::cmd::{Cx, Server};
@@ -67,6 +70,10 @@ pub fn drop_told(srv: &Server) {
     let far = srv.db.committed().min(srv.db.log.last().ts);
     let ready: Vec<Id> = {
         let mut d = r.files.drops.lock().unwrap();
+        if srv.db.blobs.is_heir() {
+            (d.wait, d.waiting) = Default::default();
+            return;
+        }
         let (now, later): (VecDeque<_>, VecDeque<_>) = d.wait.drain(..).partition(|w| w.0 <= far);
         d.wait = later;
         let ready: Vec<Id> = now.into_iter().flat_map(|w| w.1).collect();

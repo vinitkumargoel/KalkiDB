@@ -296,6 +296,8 @@ def members():
         until(lambda: b.inside.admin.command("hello").get("secondary"), 30, "a second member")
         a.s3.create_bucket(Bucket="box")
         a.s3.put_object(Bucket="box", Key="x", Body=b"open")
+        # (it answers once it has had all that the primary has)
+        until(lambda: ask(b, "/box/x")[0] != 503, 10, "the second member has the newest files")
         closed(b, "/box/x")
         a.s3.put_bucket_policy(Bucket="box", Policy=policy("box", ""))
         until(lambda: ask(b, "/box/x")[2] == b"open", 10, "the second member opens the bucket")

@@ -123,6 +123,8 @@ pub struct Blobs {
     /// What new files have in common with others, and what is known for the next such dictionary. (`learned` is taken before all others.)
     shared: Mutex<Option<Arc<shared::Shared>>>,
     learned: Mutex<shared::Learned>,
+    /// This member may have to go on with a backup that another one makes, and then needs what that one had yet to send.
+    heir: AtomicBool,
     checks: check::Checks,
 }
 /// The file of a volume in a data directory.
@@ -155,6 +157,13 @@ impl Blobs {
     /// From here on new files are compressed where that helps, and those that are there already in the background.
     pub fn compress(&self) {
         self.packs.store(true, Release);
+    }
+    /// A backup of all changes is made here, or by another member until this one takes over.
+    pub fn is_heir(&self) -> bool {
+        self.heir.load(Acquire)
+    }
+    pub fn make_heir(&self) {
+        self.heir.store(true, Release);
     }
     fn packs(&self) -> bool {
         self.packs.load(Acquire)

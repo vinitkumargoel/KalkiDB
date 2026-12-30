@@ -184,6 +184,6 @@ impl Blobs {
         known.volumes.values().filter(|v| rest.contains(&v.id)).for_each(|v| v.unsure.store(true, Release));
         known.bytes = known.blobs.values().map(|b| b.len).sum();
         let checks = Checks::of(hurt.into_iter().filter_map(|(id, spot)| Some((id, spot, known.volumes.get(&{ spot.vol })?.path.display().to_string()))));
-        Ok(Arc::new(Blobs { dir, known: Mutex::new(known), tail: Default::default(), sync: Default::default(), packs: Default::default(), shared: Default::default(), learned: Default::default(), checks }))
+        Ok(Arc::new(Blobs { dir, known: Mutex::new(known), tail: Default::default(), sync: Default::default(), packs: Default::default(), shared: Default::default(), learned: Default::default(), heir: Default::default(), checks }))
     }
 }

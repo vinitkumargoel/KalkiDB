@@ -398,7 +398,8 @@ db.getSiblingDB("kalkidb_files").objects.find({ b: "photos", n: { $gt: 100e6 } }
   is gone is told: the log says how many files of which bucket lack their content, and the dashboard and `filesStatus` name them. Put the volume back from a copy of the directory `files`, and start again.
 - **A start** takes about as long with many files as with few, as each full volume has a list of what is in it.
 - **Deleted files** give their room back without a restart. A volume goes at once when nothing in it is needed any more, and one that is more than half empty is written anew within seconds to minutes, slowly, so that others hardly notice.
-  So the volumes take up to twice what the files in them have, and the one that is written to now keeps what is dead in it until it is full (256 MB) or nothing in it is needed. With `--backupTo`, a volume stays until the backup has it.
+  So the volumes take up to twice what the files in them have, and the one that is written to now keeps what is dead in it until it is full (256 MB) or nothing in it is needed. With `--backupTo`, a volume stays until the backup has it, and the
+  members of a replica set that don't save the backup keep deleted files for an hour or two, as one of them may have to go on with it.
   After a restart, what was deleted shortly before counts as stored again, for an hour or two, and then goes.
 - **When the disk or the system fails** in the middle of something, that upload or delete is refused or the server ends with a reason in the log. What was confirmed before stays whole.
 - **When the disk is full**, uploads are refused with the status 507, while reading, deleting and the database go on. That begins when about 384 MB are left, and for files of up to 64 KB later. Delete files, and uploads work again: one that comes meanwhile waits up
