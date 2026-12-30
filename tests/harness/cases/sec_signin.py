@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import hmac
+import random
 import socket
 import struct
 
@@ -34,7 +35,8 @@ class Wire:
     """One connection without a driver."""
 
     def __init__(self, port):
-        self.s = socket.create_connection(("127.0.0.1", port), 20)
+        # from an address of its own: ours lets those wait who send many wrong passwords
+        self.s = socket.create_connection(("127.0.0.1", port), 20, (f"127.{random.randrange(1, 255)}.{random.randrange(255)}.{random.randrange(1, 255)}", 0))
 
     def ask(self, cmd, db="admin"):
         body = b"\0" * 5 + bson.encode({**cmd, "$db": db})
@@ -204,7 +206,8 @@ conversation("a user of another database", lambda x, w, db: [scram(w, "admin"), 
 conversation("wrong, then right, on one connection", lambda x, w, db: [scram(w, db, pw="no"), scram(w, db), who(w), allowed(w, db)])
 conversation("right, then wrong, on one connection", lambda x, w, db: [scram(w, db), scram(w, db, pw="no"), who(w), allowed(w, db)])
 conversation("the same user twice", lambda x, w, db: [scram(w, db), scram(w, db), who(w)])
-conversation("fifty wrong tries, then right", lambda x, w, db: [[scram(w, db, pw=str(i))[-1] for i in range(50)], scram(w, db)[-1], who(w)])
+# (ours ends a connection with five wrong ones)
+conversation("four wrong tries, then right", lambda x, w, db: [[scram(w, db, pw=str(i))[-1] for i in range(4)], scram(w, db)[-1], who(w)])
 
 
 def second_user(x, w, db):
@@ -240,8 +243,9 @@ conversation("inside hello, another command", speculative(lambda db: {"dropDatab
 conversation("inside hello, not a document", speculative(lambda db: 1))
 conversation("inside hello, empty", speculative(lambda db: {}))
 conversation("inside hello, SCRAM-SHA-1", speculative(lambda db: {**START, "mechanism": "SCRAM-SHA-1", "db": db}), "SCRAM-SHA-1")
+# (ours answers for a name that nobody has as for one of the users there are, so another kind of user is only there where it is asked about)
 for title, value in {"both": "@db.u", "a user that does not exist": "@db.ghost", "without a dot": "u", "empty": "", "only a dot": ".", "a name with dots": "@db.a.b", "a number": 1, "a document": {"user": "u", "db": "@db"}}.items():
-    case("SCRAM-SHA-256", f"saslSupportedMechs: {title}", user(), user("a.b", mechanisms=["SCRAM-SHA-1"]), {"run": {"hello": 1, "saslSupportedMechs": value}, "only": ["ok", "saslSupportedMechs"], "client": "x", "user": None, "sets": ["saslSupportedMechs"], "fails": title in ("a number", "without a dot", "empty")})
+    case("SCRAM-SHA-256", f"saslSupportedMechs: {title}", user(), *[user("a.b", mechanisms=["SCRAM-SHA-1"])] * (value == "@db.a.b"), {"run": {"hello": 1, "saslSupportedMechs": value}, "only": ["ok", "saslSupportedMechs"], "client": "x", "user": None, "sets": ["saslSupportedMechs"], "fails": title in ("a number", "without a dot", "empty")})
 
 # ---- signing out ----
 case("logout", "ends the rights", user(), on("a", FIND, "u"), on("a", {"logout": 1}), on("a", STATUS), on("a", FIND, fails=True), setup=DOCS)

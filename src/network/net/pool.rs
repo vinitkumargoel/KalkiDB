@@ -128,13 +128,16 @@ impl Line {
     fn starts(&mut self, who: u64) {
         *self.running.entry(who).or_default() += 1;
     }
-    fn ends(&mut self, who: u64) {
+    /// True: this user had as many threads as one may have, so more of theirs may be ready now.
+    fn ends(&mut self, who: u64) -> bool {
+        let was = self.full(who);
         if let Some(n) = self.running.get_mut(&who) {
             *n -= 1;
             if *n == 0 {
                 self.running.remove(&who);
             }
         }
+        was
     }
     /// The next one, which counts as running from now on.
     fn pop(&mut self) -> Option<Task> {
@@ -493,11 +496,11 @@ impl Pool {
                 let at = work::leaves_place();
                 let mut g = self.queue.lock().unwrap();
                 next = g.next(at);
-                g.jobs.ends(who);
+                let was_full = g.jobs.ends(who);
                 if let Some(j) = &next {
                     g.jobs.starts(j.who);
                     // now that this user has one less, another may be ready
-                    if g.idle > 0 && g.jobs.ready() > 0 {
+                    if was_full && g.idle > 0 && g.jobs.ready() > 0 {
                         self.more.notify_one();
                     }
                 }
