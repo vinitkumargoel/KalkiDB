@@ -54,7 +54,7 @@ got before one document refused it, which of equal places a sort puts first, and
 | `run.py`, 5 seeds, around the clock changes of March, September and October | 76,000 replies and all stored data the same, but for **6** and the order of fields in one error |
 | `fuzz.py` | about 80,000 random date expressions, 10,000 lists of moments in random zones, 6,000 reports, searches and indexes, 1,000 updates of seat maps: **1** to **3**, and the order of fields |
 | `zones.py`, 1900 to 2040 | 1.8 million moments: **1**, **2**, and the time zone data |
-| `crowd.py`, 12 clients, 3 times `kill -9` | about 130,000 actions on KalkiDB in the last run: no rule broken, in some 200 snapshots during the run and at the end; the copy made from the change stream was equal. The same on MongoDB |
+| `crowd.py`, 12 clients, 3 times `kill -9` | 147,000 actions on KalkiDB in the last run, many of them refused because a flight was full: no rule broken, in 197 snapshots during the run and at the end; the copy made from the change stream was equal. The same on MongoDB, in a shorter run with one kill |
 
 ## Benchmark
 
