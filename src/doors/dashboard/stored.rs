@@ -90,14 +90,14 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
             if !files.make_bucket(bucket)? {
                 return bad(format!("There is a bucket {bucket} already."));
             }
-            tell(&format!("bucket {bucket} made by {by}"));
+            tell(bucket, "made", by);
             Ok(())
         }
         "drop" => {
             if !files.remove_bucket(bucket)? {
                 return bad("There are files in this bucket. Delete them first.");
             }
-            tell(&format!("bucket {bucket} deleted by {by}"));
+            tell(bucket, "deleted", by);
             Ok(())
         }
         "remove" => {
@@ -111,8 +111,10 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
         _ => bad("The page asks for something that this server doesn't know."),
     }
 }
-fn tell(what: &str) {
-    report::say('I', "STORAGE", &format!("dashboard: {what}"));
+fn tell(bucket: &str, what: &str, by: &str) {
+    // (without --auth there is no name)
+    let by = if by.is_empty() { String::new() } else { format!(" by {by}") };
+    report::say('I', "STORAGE", &format!("dashboard: bucket {bucket} {what}{by}"));
 }
 fn keys(body: &[u8]) -> Res<Vec<&str>> {
     let all: Vec<&str> = get(body, b"keys").filter(|k| k.t == ARRAY).iter().flat_map(|k| k.items()).filter_map(|k| k.as_str()).collect();
@@ -249,7 +251,7 @@ fn give(card: &Card, mut from: Content, look: bool) -> Result<(Answer, Content),
         }
         from = Box::new(io::Cursor::new(head).chain(from));
     } else {
-        // (browsers show no PDF in a sandbox)
+        // (not every browser shows a PDF in a sandbox; its viewer gives the scripts of a PDF nothing of this page)
         more.push_str("Content-Security-Policy: sandbox; default-src 'none'\r\n");
     }
     Ok((Answer { code: "200 OK", kind: view.map_or("application/octet-stream", |v| v.0), more, body: vec![] }, from))

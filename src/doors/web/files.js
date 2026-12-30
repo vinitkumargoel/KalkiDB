@@ -98,7 +98,7 @@ function send(u) {
   const end = (state, why) => {
     Object.assign(u, { state, why, request: null, file: null });
     nextUploads(); put("ups", uploads());
-    if (!upsOpen().length && where() === "files" && F.tab === "files" && !dlg.open && side.hidden) newFolder();
+    if (!upsOpen().length && F.ups.some(u => u.state === "done") && where() === "files" && F.tab === "files" && !dlg.open && side.hidden) newFolder();
   };
   u.state = "runs";
   r.open("POST", `/file?bucket=${encodeURIComponent(u.bucket)}&key=${encodeURIComponent(u.key)}&type=${encodeURIComponent(u.file.type)}`);

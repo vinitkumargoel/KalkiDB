@@ -669,6 +669,30 @@ const tests = {
     await p.waitForSelector("text=There are no buckets yet");
     await ended(p);
   },
+  async "uploads show how far they are, and can be stopped or fail"() {
+    const server = await serve(), p = await open(server), files = await samples();
+    await p.waitForSelector(".tiles");
+    await p.evaluate(() => askFiles("make", { bucket: "photos" }));
+    await p.screen("files");
+    const line = await p.context().newCDPSession(p);
+    await line.send("Network.enable");
+    await line.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: 1_500_000 });
+    await choose(p, [files.path("large.bin")]);
+    const far = n => p.waitForFunction(n => parseInt(document.querySelector(".up .how")?.textContent) > n, n);
+    await far(10);
+    await p.shot("files-upload");
+    // it goes on while another page is open
+    await p.screen("users");
+    await p.screen("files");
+    await far(30);
+    await p.click("[data-act=stopup]");
+    await p.waitForSelector(".up:has-text('Stopped')");
+    same([await names(p), await p.evaluate(async () => (await askFiles("there", { bucket: "photos", keys: ["large.bin"] })).keys)], [[], []]);
+    await p.route("**/file?*", r => r.abort());
+    await choose(p, [files.path("large.bin")]);
+    await p.waitForSelector(".up .bad:has-text('The connection ended')");
+    same(p.wrong.filter(w => !/ERR_/.test(w)), []);
+  },
   async "files page by page, with names of every kind"() {
     const server = await serve(), p = await open(server);
     await p.waitForSelector(".tiles");
