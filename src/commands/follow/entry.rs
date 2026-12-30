@@ -40,76 +40,109 @@ fn put_op(r: &Rec, flags: u32, p: &Parts, n: Option<&Named>, o: &mut Vec<u8>) {
         o.doc("o2", &crate::storage::mvcc::only_id(&id));
     }
 }
+/// The commands of a transaction, each with the number of its writes that came before.
+type Late = VecDeque<(usize, Vec<u8>)>;
+
+/// What the records of one optime say.
+#[derive(Default)]
+struct Said {
+    ops: Vec<Vec<u8>>,
+    session: Option<SessionPart>,
+    /// The number of the last statement.
+    stmt: Option<i32>,
+}
+/// The op of a note, if it has one. Its commands go to `late`.
+fn note(r: &Rec, late: &mut Late) -> Option<Vec<u8>> {
+    let quiet = opt_bool(r.data, "quiet", false);
+    for c in get(r.data, b"cmds").iter().flat_map(|c| c.items()) {
+        let d = doc(|o| {
+            o.str("op", "c");
+            iter(c.v).filter(|e| e.key != b"at").for_each(|e| o.el(&e));
+            if get(opt_doc(c.v, "o"), b"dropDatabase").is_some() {
+                o.bool("fromMigrate", quiet);
+            } else if quiet {
+                o.bool("fromMigrate", true);
+            }
+        });
+        late.push_back((opt_int(c.v, "at", 0) as usize, d));
+    }
+    get(r.data, b"n").map(|n| {
+        doc(|o| {
+            o.str("op", "n");
+            o.str("ns", "");
+            o.raw(DOC, b"o", n.v);
+        })
+    })
+}
+/// Reads the records of one optime. `writes`: those of the transaction so far.
+fn said(db: &Db, names: &mut Names, part: &[Rec], late: &mut Late, writes: &mut usize) -> Said {
+    let mut all = Said::default();
+    for r in part {
+        let s = r.stamp().unwrap();
+        let f = s.flags;
+        let p = oplog::parts(f, r.extras());
+        all.session = all.session.or(p.session.copied());
+        if f as u8 == HIDDEN {
+            continue;
+        }
+        if r.kind == NOTE {
+            all.ops.extend(note(r, late));
+            if f & TXN == 0 {
+                all.ops.extend(late.drain(..).map(|x| x.1));
+            }
+            continue;
+        }
+        while let Some((_, d)) = late.pop_front_if(|x| x.0 <= *writes) {
+            all.ops.push(d);
+        }
+        *writes += 1;
+        let n = names.name(db, r.coll, s.ts);
+        all.ops.push(doc(|o| {
+            put_op(r, f, &p, n.as_deref(), o);
+            if f & (MODIFY | STATEMENT) == MODIFY | STATEMENT && f as u8 != INSERT {
+                o.str("needsRetryImage", if f & oplog::AFTER != 0 { "postImage" } else { "preImage" });
+            }
+            if let Some(i) = p.stmt.filter(|_| part.len() > 1 && f & TXN == 0) {
+                o.i32("stmtId", i);
+            }
+        }));
+        all.stmt = p.stmt;
+    }
+    all
+}
+/// Several ops in one entry, as the command applyOps. `partial`: more of the transaction follows; `count`: of all its records.
+fn put_apply(ops: &[Vec<u8>], partial: bool, count: Option<usize>, o: &mut Vec<u8>) {
+    o.str("op", "c");
+    o.str("ns", "admin.$cmd");
+    let x = o.begin_el(DOC, b"o");
+    let a = o.begin_el(ARRAY, b"applyOps");
+    ops.iter().enumerate().for_each(|(i, d)| o.raw(DOC, &idx(i), d));
+    o.end(a);
+    if partial {
+        o.bool("partialTxn", true);
+    } else if let Some(n) = count {
+        o.i64("count", n as i64);
+    }
+    o.end(x);
+}
 /// The entries that a group of records makes: one for each optime.
 fn entries(db: &Db, names: &mut Names, log: &Log, group: &[At], out: &mut Vec<Vec<u8>>) {
     let recs: Vec<Rec> = group.iter().map(|a| log.rec(a.off)).collect();
     let ts = |r: &Rec| r.stamp().unwrap().ts;
+    // the entry before of the same transaction
     let mut prev = 0u64;
-    // commands of a transaction, each with the number of its writes that came before
-    let mut late: VecDeque<(usize, Vec<u8>)> = VecDeque::new();
-    let mut writes = 0;
+    let (mut late, mut writes) = (Late::new(), 0);
     for part in recs.chunk_by(|a, b| ts(a) == ts(b)) {
         let s = part.last().unwrap().stamp().unwrap();
-        let mut ops: Vec<Vec<u8>> = vec![];
-        let mut session = None;
-        let mut stmt = None;
-        for r in part {
-            let f = r.stamp().unwrap().flags;
-            let p = oplog::parts(f, r.extras());
-            session = session.or(p.session.copied());
-            if f as u8 == HIDDEN {
-                continue;
-            }
-            if r.kind == NOTE {
-                if let Some(n) = get(r.data, b"n") {
-                    ops.push(doc(|o| {
-                        o.str("op", "n");
-                        o.str("ns", "");
-                        o.raw(DOC, b"o", n.v);
-                    }));
-                }
-                let quiet = opt_bool(r.data, "quiet", false);
-                for c in get(r.data, b"cmds").iter().flat_map(|c| c.items()) {
-                    let d = doc(|o| {
-                        o.str("op", "c");
-                        iter(c.v).filter(|e| e.key != b"at").for_each(|e| o.el(&e));
-                        if get(opt_doc(c.v, "o"), b"dropDatabase").is_some() {
-                            o.bool("fromMigrate", quiet);
-                        } else if quiet {
-                            o.bool("fromMigrate", true);
-                        }
-                    });
-                    late.push_back((opt_int(c.v, "at", 0) as usize, d));
-                }
-                if f & TXN == 0 {
-                    ops.extend(late.drain(..).map(|x| x.1));
-                }
-                continue;
-            }
-            while let Some((_, d)) = late.pop_front_if(|x| x.0 <= writes) {
-                ops.push(d);
-            }
-            writes += 1;
-            let n = names.name(db, r.coll, s.ts);
-            ops.push(doc(|o| {
-                put_op(r, f, &p, n.as_deref(), o);
-                if f & (MODIFY | STATEMENT) == MODIFY | STATEMENT && f as u8 != INSERT {
-                    o.str("needsRetryImage", if f & oplog::AFTER != 0 { "postImage" } else { "preImage" });
-                }
-                if let Some(i) = p.stmt.filter(|_| part.len() > 1 && f & TXN == 0) {
-                    o.i32("stmtId", i);
-                }
-            }));
-            stmt = p.stmt;
-        }
-        if s.ts == ts(recs.last().unwrap()) {
+        let Said { mut ops, session, stmt } = said(db, names, part, &mut late, &mut writes);
+        let last = s.ts == ts(recs.last().unwrap());
+        if last {
             ops.extend(late.drain(..).map(|x| x.1));
         }
         let txn = s.flags & TXN != 0;
         if ops.is_empty() && !txn {
             continue;
         }
-        let last = s.ts == ts(recs.last().unwrap());
         out.push(doc(|o| {
             if let Some(s) = &session {
                 put_session(o, s);
@@ -120,18 +153,7 @@ fn entries(db: &Db, names: &mut Names, log: &Log, group: &[At], out: &mut Vec<Ve
                     o.i32("stmtId", i);
                 }
             } else {
-                o.str("op", "c");
-                o.str("ns", "admin.$cmd");
-                let x = o.begin_el(DOC, b"o");
-                let a = o.begin_el(ARRAY, b"applyOps");
-                ops.iter().enumerate().for_each(|(i, d)| o.raw(DOC, &idx(i), d));
-                o.end(a);
-                if txn && !last {
-                    o.bool("partialTxn", true);
-                } else if prev != 0 {
-                    o.i64("count", recs.len() as i64);
-                }
-                o.end(x);
+                put_apply(&ops, txn && !last, (prev != 0).then_some(recs.len()), o);
             }
             o.raw(TS, b"ts", &s.ts.to_le_bytes());
             if s.term > 0 {

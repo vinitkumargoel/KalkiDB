@@ -300,7 +300,7 @@ impl Engine {
         r?
     }
     fn begin(path: PathBuf, options: Options, own: &'static Own) -> io::Result<Engine> {
-        table::bring(&[crate::replication::COMMANDS, crate::backups::COMMANDS, crate::doors::COMMANDS]);
+        table::bring(&[crate::replication::COMMANDS, crate::backups::COMMANDS, crate::sharding::analyze::COMMANDS, crate::doors::COMMANDS]);
         let dir = path.to_str().ok_or_else(|| io::Error::other("the directory's name is not UTF-8"))?;
         let known = Repl::known(dir)?;
         let set = known.or(options.transactions.then(|| SET.to_string()));

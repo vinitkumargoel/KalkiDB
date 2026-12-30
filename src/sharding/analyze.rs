@@ -5,7 +5,7 @@ use crate::types::bson::*;
 use crate::commands::cmd::{self, Cx};
 use crate::base::err::*;
 use crate::types::bson::doc;
-use crate::sharding::router;
+use super::{cluster, mesh, router};
 
 pub const COMMANDS: &[Command] = &[
     row("analyzeShardKey", run, Need::Of("analyzeShardKey"))
@@ -36,7 +36,7 @@ fn ask(cx: &mut Cx, db: &str, coll: &str, stages: Vec<Vec<u8>>, order: bool) -> 
     if router::on() {
         // the order in which documents came is that of one shard
         let d = if order { router::at_first(cx.srv, &format!("{db}.{coll}"), &body)? } else { router::command(cx.srv, db, |o| iter(&body).filter(|e| e.key != b"$db").for_each(|e| o.el(&e)))? };
-        return Ok(crate::sharding::mesh::batch(&d).map(<[u8]>::to_vec).collect());
+        return Ok(mesh::batch(&d).map(<[u8]>::to_vec).collect());
     }
     let srv = cx.srv;
     cx.within(db, "aggregate", iter(&body).next().unwrap(), &body, |x| {
@@ -87,7 +87,7 @@ impl<'a> Request<'a> {
         let Some(ns) = arg.as_str() else { return err(TYPE, format!("BSON field 'analyzeShardKey.analyzeShardKey' is the wrong type '{}', expected type 'string'", type_name(arg.t))) };
         let Some((db, coll)) = ns.split_once('.').filter(|n| !n.0.is_empty() && !n.1.is_empty()) else { return err(INVALID_NAMESPACE, "The namespace is invalid") };
         if let Some(k) = get(b, b"key").filter(|k| k.t == DOC) {
-            crate::sharding::cluster::check_key(k.v)?;
+            cluster::check_key(k.v)?;
         }
         cx.fields(&[("key", "o!"), ("keyCharacteristics", "b"), ("readWriteDistribution", "b"), ("sampleRate", "n"), ("sampleSize", "n")])?;
         if !router::on() && !crate::base::own::in_a_set() {
