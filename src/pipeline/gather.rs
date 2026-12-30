@@ -1,10 +1,14 @@
 //! $group over columns (see `cols`): which group each record belongs to and what its accumulators take in, without a look at the
 //! documents. What an expression makes of numbered values is worked out once for each combination of them. Everything is taken in
 //! in the order of the documents, so the result is, to the last digit and in the same order, what these give one by one.
+mod leaders;
 mod calc;
+mod crowd;
 mod kinds;
 mod pairs;
 
+pub use leaders::{leaders, order};
+pub use crowd::{Crowd, Then};
 pub use pairs::Pairs;
 
 use crate::base::{err::*, work::{self, Mem}};
