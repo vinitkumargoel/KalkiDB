@@ -21,6 +21,8 @@ fields that an upsert takes from its filter in random order, and either server m
 [`rocketchat`](rocketchat/README.md) runs Rocket.Chat's own test suites on both, a large workspace, an upgrade and a crash, and shows two bugs in the choice of indexes.
 [`ad-bidding`](ad-bidding/README.md) is an ad bidding platform: auctions, budgets and caps that many clients fight for, late sales, and a benchmark. It found a delete in `bulkWrite` that takes the wrong document.
 
+[`appsmith`](appsmith/README.md) runs Appsmith, a large Java product, and its test suites on both, with benchmarks. It found that regular expressions on an indexed field read every document.
+
 ## What was run on 26 December 2026
 
 Applications, used through their web APIs: about 30,000 commands, and no difference besides those two kinds.

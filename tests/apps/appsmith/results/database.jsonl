@@ -1,0 +1,120 @@
+{"db":"b-mongo","round":1,"error":"","op":"sign-in check","p50":2.80824,"p99":8.975966,"people":32,"per_second":10768.6}
+{"db":"b-mongo","round":1,"error":"","op":"home page","p50":2.275756,"p99":7.681168,"people":32,"per_second":13152}
+{"db":"b-mongo","round":1,"error":"","op":"open the editor","p50":10.773412,"p99":26.230641,"people":32,"per_second":2640}
+{"db":"b-mongo","round":1,"error":"","op":"load one page","p50":1.333793,"p99":10.664373,"people":32,"per_second":15314.2}
+{"db":"b-mongo","round":1,"error":"","op":"save a page","p50":17.948546999999998,"p99":56.150602,"people":32,"per_second":1407.8}
+{"db":"b-mongo","round":1,"error":"","op":"save a query","p50":4.642653,"p99":12.242833999999998,"people":32,"per_second":6245.8}
+{"db":"b-mongo","round":1,"error":"","op":"publish","p50":15.485873000000002,"p99":48.738671999999994,"people":32,"per_second":1836.2}
+{"db":"b-mongo","round":1,"error":"","op":"import and delete an app","p50":46.972277,"p99":122.349973,"people":32,"per_second":575.4}
+{"db":"b-mongo","round":1,"error":"","op":"search by name","p50":224.948708,"p99":438.290454,"people":32,"per_second":115.8}
+{"db":"b-mongo","round":1,"error":"","op":"report over all queries","p50":599.852283,"p99":1205.039523,"people":32,"per_second":43.4}
+{"db":"b-mongo","round":1,"error":"","op":"sign-in check","p50":0.352145,"p99":0.661866,"people":1,"per_second":2670}
+{"db":"b-mongo","round":1,"error":"","op":"home page","p50":0.26371700000000003,"p99":0.5464960000000001,"people":1,"per_second":3466}
+{"db":"b-mongo","round":1,"error":"","op":"open the editor","p50":1.104619,"p99":3.873195,"people":1,"per_second":839.5}
+{"db":"b-mongo","round":1,"error":"","op":"load one page","p50":0.177816,"p99":1.182277,"people":1,"per_second":4814.5}
+{"db":"b-mongo","round":1,"error":"","op":"save a page","p50":2.983912,"p99":9.450648000000001,"people":1,"per_second":322.5}
+{"db":"b-mongo","round":1,"error":"","op":"save a query","p50":0.540551,"p99":1.6835470000000001,"people":1,"per_second":1456.5}
+{"db":"b-mongo","round":1,"error":"","op":"publish","p50":2.019838,"p99":6.2558489999999995,"people":1,"per_second":441}
+{"db":"b-mongo","round":1,"error":"","op":"import and delete an app","p50":5.320031,"p99":22.070346,"people":1,"per_second":168.5}
+{"db":"b-mongo","round":1,"error":"","op":"search by name","p50":11.143808,"p99":21.839049,"people":1,"per_second":84}
+{"db":"b-mongo","round":1,"error":"","op":"report over all queries","p50":42.088373999999995,"p99":42.73592,"people":1,"per_second":23.5}
+{"db":"b-kalki","round":1,"error":"","op":"sign-in check","p50":1.404675,"p99":8.519598,"people":32,"per_second":16982}
+{"db":"b-kalki","round":1,"error":"","op":"home page","p50":1.019793,"p99":7.295890999999999,"people":32,"per_second":22422.4}
+{"db":"b-kalki","round":1,"error":"","op":"open the editor","p50":4.150305,"p99":23.741764,"people":32,"per_second":4424.6}
+{"db":"b-kalki","round":1,"error":"","op":"load one page","p50":0.9173939999999999,"p99":10.634820999999999,"people":32,"per_second":18113.2}
+{"db":"b-kalki","round":1,"error":"","op":"save a page","p50":10.749317,"p99":54.002809,"people":32,"per_second":1994.4}
+{"db":"b-kalki","round":1,"error":"","op":"save a query","p50":1.430267,"p99":9.714590000000001,"people":32,"per_second":16347}
+{"db":"b-kalki","round":1,"error":"","op":"publish","p50":9.173847,"p99":28.108595,"people":32,"per_second":2952}
+{"db":"b-kalki","round":1,"error":"","op":"import and delete an app","p50":25.976668,"p99":66.128618,"people":32,"per_second":1034.4}
+{"db":"b-kalki","round":1,"error":"","op":"search by name","p50":227.281401,"p99":277.563602,"people":32,"per_second":134.6}
+{"db":"b-kalki","round":1,"error":"","op":"report over all queries","p50":2.798997,"p99":16.786648,"people":32,"per_second":7951}
+{"db":"b-kalki","round":1,"error":"","op":"sign-in check","p50":0.18226399999999998,"p99":0.47201699999999996,"people":1,"per_second":4925}
+{"db":"b-kalki","round":1,"error":"","op":"home page","p50":0.161834,"p99":0.44287,"people":1,"per_second":5498.5}
+{"db":"b-kalki","round":1,"error":"","op":"open the editor","p50":0.547936,"p99":4.31506,"people":1,"per_second":1490.5}
+{"db":"b-kalki","round":1,"error":"","op":"load one page","p50":0.09785600000000001,"p99":0.925096,"people":1,"per_second":7902}
+{"db":"b-kalki","round":1,"error":"","op":"save a page","p50":0.9816250000000001,"p99":5.682072,"people":1,"per_second":829.5}
+{"db":"b-kalki","round":1,"error":"","op":"save a query","p50":0.23549599999999998,"p99":0.410483,"people":1,"per_second":3976}
+{"db":"b-kalki","round":1,"error":"","op":"publish","p50":0.841492,"p99":4.5836820000000005,"people":1,"per_second":1063}
+{"db":"b-kalki","round":1,"error":"","op":"import and delete an app","p50":2.3601550000000002,"p99":10.343926,"people":1,"per_second":367.5}
+{"db":"b-kalki","round":1,"error":"","op":"search by name","p50":13.738191,"p99":16.985328000000003,"people":1,"per_second":71.5}
+{"db":"b-kalki","round":1,"error":"","op":"report over all queries","p50":0.299782,"p99":0.449119,"people":1,"per_second":3180.5}
+{"db":"b-kalki","round":2,"error":"","op":"sign-in check","p50":1.38062,"p99":8.489287,"people":32,"per_second":17169.2}
+{"db":"b-kalki","round":2,"error":"","op":"home page","p50":0.9991629999999999,"p99":7.220479999999999,"people":32,"per_second":22629.6}
+{"db":"b-kalki","round":2,"error":"","op":"open the editor","p50":4.086561,"p99":23.516786,"people":32,"per_second":4476}
+{"db":"b-kalki","round":2,"error":"","op":"load one page","p50":0.90549,"p99":10.861229999999999,"people":32,"per_second":18320.6}
+{"db":"b-kalki","round":2,"error":"","op":"save a page","p50":10.40668,"p99":54.921685,"people":32,"per_second":2003.2}
+{"db":"b-kalki","round":2,"error":"","op":"save a query","p50":1.340517,"p99":9.428215999999999,"people":32,"per_second":17168.4}
+{"db":"b-kalki","round":2,"error":"","op":"publish","p50":9.138015,"p99":28.325280000000003,"people":32,"per_second":2997.4}
+{"db":"b-kalki","round":2,"error":"","op":"import and delete an app","p50":26.253643,"p99":63.789182,"people":32,"per_second":1042}
+{"db":"b-kalki","round":2,"error":"","op":"search by name","p50":219.572565,"p99":273.893188,"people":32,"per_second":139}
+{"db":"b-kalki","round":2,"error":"","op":"report over all queries","p50":2.850743,"p99":15.860756,"people":32,"per_second":9017.8}
+{"db":"b-kalki","round":2,"error":"","op":"sign-in check","p50":0.179766,"p99":0.556315,"people":1,"per_second":4778.5}
+{"db":"b-kalki","round":2,"error":"","op":"home page","p50":0.16221000000000002,"p99":0.364815,"people":1,"per_second":5655}
+{"db":"b-kalki","round":2,"error":"","op":"open the editor","p50":0.5480590000000001,"p99":3.97024,"people":1,"per_second":1502.5}
+{"db":"b-kalki","round":2,"error":"","op":"load one page","p50":0.10006899999999999,"p99":1.011164,"people":1,"per_second":7465}
+{"db":"b-kalki","round":2,"error":"","op":"save a page","p50":1.071648,"p99":6.935161,"people":1,"per_second":744}
+{"db":"b-kalki","round":2,"error":"","op":"save a query","p50":0.275126,"p99":0.550482,"people":1,"per_second":3463}
+{"db":"b-kalki","round":2,"error":"","op":"publish","p50":0.9157310000000001,"p99":4.675365,"people":1,"per_second":965}
+{"db":"b-kalki","round":2,"error":"","op":"import and delete an app","p50":2.4643260000000002,"p99":9.969449000000001,"people":1,"per_second":361}
+{"db":"b-kalki","round":2,"error":"","op":"search by name","p50":20.54436,"p99":24.316105,"people":1,"per_second":47.5}
+{"db":"b-kalki","round":2,"error":"","op":"report over all queries","p50":0.319207,"p99":0.459096,"people":1,"per_second":3042}
+{"db":"b-mongo","round":2,"error":"","op":"sign-in check","p50":2.96151,"p99":9.042944,"people":32,"per_second":10293}
+{"db":"b-mongo","round":2,"error":"","op":"home page","p50":2.395231,"p99":7.548856,"people":32,"per_second":12718.6}
+{"db":"b-mongo","round":2,"error":"","op":"open the editor","p50":10.822963,"p99":23.839926000000002,"people":32,"per_second":2672}
+{"db":"b-mongo","round":2,"error":"","op":"load one page","p50":1.414469,"p99":10.797367000000001,"people":32,"per_second":14926.6}
+{"db":"b-mongo","round":2,"error":"","op":"save a page","p50":18.090212,"p99":53.56433,"people":32,"per_second":1438}
+{"db":"b-mongo","round":2,"error":"","op":"save a query","p50":4.670598,"p99":14.762357,"people":32,"per_second":6158.4}
+{"db":"b-mongo","round":2,"error":"","op":"publish","p50":14.72405,"p99":50.162771,"people":32,"per_second":1843}
+{"db":"b-mongo","round":2,"error":"","op":"import and delete an app","p50":49.75317,"p99":143.446137,"people":32,"per_second":500}
+{"db":"b-mongo","round":2,"error":"","op":"search by name","p50":191.05103200000002,"p99":482.453635,"people":32,"per_second":129}
+{"db":"b-mongo","round":2,"error":"","op":"report over all queries","p50":510.83898800000003,"p99":907.965054,"people":32,"per_second":54.8}
+{"db":"b-mongo","round":2,"error":"","op":"sign-in check","p50":0.35328600000000004,"p99":0.658389,"people":1,"per_second":2659}
+{"db":"b-mongo","round":2,"error":"","op":"home page","p50":0.26511999999999997,"p99":0.481763,"people":1,"per_second":3536}
+{"db":"b-mongo","round":2,"error":"","op":"open the editor","p50":1.0724879999999999,"p99":4.399818,"people":1,"per_second":851.5}
+{"db":"b-mongo","round":2,"error":"","op":"load one page","p50":0.172555,"p99":1.140609,"people":1,"per_second":4991.5}
+{"db":"b-mongo","round":2,"error":"","op":"save a page","p50":2.966312,"p99":10.127645,"people":1,"per_second":337}
+{"db":"b-mongo","round":2,"error":"","op":"save a query","p50":0.612899,"p99":1.612893,"people":1,"per_second":1273.5}
+{"db":"b-mongo","round":2,"error":"","op":"publish","p50":2.007606,"p99":8.064001,"people":1,"per_second":443.5}
+{"db":"b-mongo","round":2,"error":"","op":"import and delete an app","p50":5.369587,"p99":29.420143,"people":1,"per_second":168}
+{"db":"b-mongo","round":2,"error":"","op":"search by name","p50":10.671708,"p99":19.804409,"people":1,"per_second":86.5}
+{"db":"b-mongo","round":2,"error":"","op":"report over all queries","p50":38.991377,"p99":45.060556,"people":1,"per_second":25}
+{"db":"b-mongo","round":3,"error":"","op":"sign-in check","p50":2.596039,"p99":8.162008,"people":32,"per_second":11534.4}
+{"db":"b-mongo","round":3,"error":"","op":"home page","p50":2.250745,"p99":6.961165,"people":32,"per_second":13570}
+{"db":"b-mongo","round":3,"error":"","op":"open the editor","p50":10.330753,"p99":24.254336000000002,"people":32,"per_second":2768.4}
+{"db":"b-mongo","round":3,"error":"","op":"load one page","p50":1.297585,"p99":11.366284,"people":32,"per_second":15173}
+{"db":"b-mongo","round":3,"error":"","op":"save a page","p50":17.707392,"p99":55.936483,"people":32,"per_second":1437.4}
+{"db":"b-mongo","round":3,"error":"","op":"save a query","p50":4.657584,"p99":16.534151,"people":32,"per_second":6154}
+{"db":"b-mongo","round":3,"error":"","op":"publish","p50":14.922284,"p99":54.401329,"people":32,"per_second":1840.4}
+{"db":"b-mongo","round":3,"error":"","op":"import and delete an app","p50":51.402159000000005,"p99":136.29970899999998,"people":32,"per_second":489.2}
+{"db":"b-mongo","round":3,"error":"","op":"search by name","p50":207.93515000000002,"p99":551.81821,"people":32,"per_second":119.2}
+{"db":"b-mongo","round":3,"error":"","op":"report over all queries","p50":577.489837,"p99":1051.676052,"people":32,"per_second":45.4}
+{"db":"b-mongo","round":3,"error":"","op":"sign-in check","p50":0.358394,"p99":0.6627850000000001,"people":1,"per_second":2614.5}
+{"db":"b-mongo","round":3,"error":"","op":"home page","p50":0.26802899999999996,"p99":0.44362999999999997,"people":1,"per_second":3532}
+{"db":"b-mongo","round":3,"error":"","op":"open the editor","p50":1.062593,"p99":4.0844000000000005,"people":1,"per_second":862.5}
+{"db":"b-mongo","round":3,"error":"","op":"load one page","p50":0.170907,"p99":1.1273920000000002,"people":1,"per_second":4998}
+{"db":"b-mongo","round":3,"error":"","op":"save a page","p50":2.957158,"p99":11.126052000000001,"people":1,"per_second":341}
+{"db":"b-mongo","round":3,"error":"","op":"save a query","p50":0.618615,"p99":1.571018,"people":1,"per_second":1274.5}
+{"db":"b-mongo","round":3,"error":"","op":"publish","p50":2.040367,"p99":6.700189,"people":1,"per_second":440.5}
+{"db":"b-mongo","round":3,"error":"","op":"import and delete an app","p50":5.5314,"p99":19.544944,"people":1,"per_second":162.5}
+{"db":"b-mongo","round":3,"error":"","op":"search by name","p50":12.445311,"p99":22.568306,"people":1,"per_second":74.5}
+{"db":"b-mongo","round":3,"error":"","op":"report over all queries","p50":41.293252,"p99":42.783923,"people":1,"per_second":24}
+{"db":"b-kalki","round":3,"error":"","op":"sign-in check","p50":1.411208,"p99":8.998051,"people":32,"per_second":16793}
+{"db":"b-kalki","round":3,"error":"","op":"home page","p50":1.033522,"p99":7.713048000000001,"people":32,"per_second":21992.6}
+{"db":"b-kalki","round":3,"error":"","op":"open the editor","p50":4.150334,"p99":24.321876999999997,"people":32,"per_second":4351}
+{"db":"b-kalki","round":3,"error":"","op":"load one page","p50":0.938563,"p99":11.035194,"people":32,"per_second":17599.6}
+{"db":"b-kalki","round":3,"error":"","op":"save a page","p50":11.822103,"p99":57.971655,"people":32,"per_second":1825}
+{"db":"b-kalki","round":3,"error":"","op":"save a query","p50":1.473743,"p99":9.895499000000001,"people":32,"per_second":15822.6}
+{"db":"b-kalki","round":3,"error":"","op":"publish","p50":9.064793,"p99":28.067642,"people":32,"per_second":2998}
+{"db":"b-kalki","round":3,"error":"","op":"import and delete an app","p50":25.74409,"p99":64.534155,"people":32,"per_second":1044.6}
+{"db":"b-kalki","round":3,"error":"","op":"search by name","p50":220.90572,"p99":275.022542,"people":32,"per_second":137.8}
+{"db":"b-kalki","round":3,"error":"","op":"report over all queries","p50":2.8539,"p99":15.397839999999999,"people":32,"per_second":7253}
+{"db":"b-kalki","round":3,"error":"","op":"sign-in check","p50":0.17869300000000002,"p99":0.528825,"people":1,"per_second":4874}
+{"db":"b-kalki","round":3,"error":"","op":"home page","p50":0.159655,"p99":0.372141,"people":1,"per_second":5700.5}
+{"db":"b-kalki","round":3,"error":"","op":"open the editor","p50":0.525048,"p99":3.943189,"people":1,"per_second":1553}
+{"db":"b-kalki","round":3,"error":"","op":"load one page","p50":0.098095,"p99":1.007617,"people":1,"per_second":7538}
+{"db":"b-kalki","round":3,"error":"","op":"save a page","p50":1.021694,"p99":6.101956,"people":1,"per_second":791.5}
+{"db":"b-kalki","round":3,"error":"","op":"save a query","p50":0.242202,"p99":0.441241,"people":1,"per_second":3874.5}
+{"db":"b-kalki","round":3,"error":"","op":"publish","p50":0.8740720000000001,"p99":4.282404,"people":1,"per_second":1030.5}
+{"db":"b-kalki","round":3,"error":"","op":"import and delete an app","p50":2.277005,"p99":9.989671,"people":1,"per_second":380.5}
+{"db":"b-kalki","round":3,"error":"","op":"search by name","p50":13.608535,"p99":14.754395,"people":1,"per_second":72}
+{"db":"b-kalki","round":3,"error":"","op":"report over all queries","p50":0.281956,"p99":0.424013,"people":1,"per_second":3359}
