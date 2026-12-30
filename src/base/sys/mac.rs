@@ -398,6 +398,10 @@ pub fn own_memory() -> u64 {
         r.ri_phys_footprint
     }
 }
+/// Room below a limit on this process's data. None: there is no such limit here.
+pub fn data_room() -> Option<u64> {
+    None
+}
 /// Memory that the system can hand out now, in bytes: what is free, and what files have of it. None: it doesn't say.
 #[allow(deprecated)] // libc would have another crate for this one call
 pub fn free_memory() -> Option<u64> {

@@ -1,33 +1,12 @@
 # Uses that go up, against the order of the layers (docs/architecture.md), one section for each folder.
 # This list may only get shorter: take out the lines of what you have turned around, and add none.
 
-## base
-base::compress -> types::bson
-base::crew -> network::net
-base::fail -> storage::log
-base::own -> commands::seen
-base::own -> commands::state
-base::own -> storage::gate
-base::pack -> types::bson
-base::runs -> storage::log
-base::waits -> commands::cmd
-base::waits -> commands::diary
-base::waits -> commands::recent
-base::waits -> commands::server
-base::waits -> types::bson
-base::work -> network::net
-base::work -> storage::cols
-base::work -> storage::log
-
 ## types
 types::convert_bin -> language::acc
 types::convert_bin -> language::convert
 types::convert_bin -> language::ops
 types::json_text -> language::convert
 types::sum -> language::expr
-
-## regexes
-regexes::regex -> language::string
 
 ## language
 language::acc -> engine::exec
@@ -39,7 +18,6 @@ language::update -> storage::log
 
 ## storage
 storage::cols -> engine::exec
-storage::cols -> network::net
 storage::index -> engine::plan
 storage::oplog -> commands::admin
 storage::oplog -> sharding::shard
@@ -49,7 +27,6 @@ storage::options -> pipeline::parse
 storage::options -> replication::repl
 storage::store -> commands::auth
 storage::store -> commands::rights
-storage::store -> network::net
 storage::txn -> commands::cmd
 storage::txn -> sharding::prepare
 storage::txn -> sharding::shard
@@ -58,11 +35,9 @@ storage::txn -> sharding::shard
 
 ## commands
 commands::bulk -> sharding::router
-commands::cmd -> network::net
 commands::cmd -> network::news
 commands::cmd -> network::tls
 commands::cmd -> network::unread
-commands::cmd -> replication::member
 commands::cmd -> replication::pull
 commands::cmd -> replication::repl
 commands::cmd -> sharding::across
@@ -75,11 +50,6 @@ commands::mapreduce -> sharding::router
 commands::session -> sharding::router
 
 ## network
-network::net -> replication::member
-network::net -> sharding::balance
-network::net -> sharding::cluster
-network::net -> sharding::router
-network::net -> sharding::shard
 network::peer -> replication::config
 
 ## replication

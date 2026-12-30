@@ -28,6 +28,8 @@ pub fn is_disk_full(e: &io::Error) -> bool {
 pub fn no_space(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT))
 }
+/// The number of the error for a machine that is there, but has no server at that port.
+pub const REFUSED: i32 = libc::ECONNREFUSED;
 pub fn too_large() -> io::Error {
     io::Error::from_raw_os_error(libc::EFBIG)
 }
@@ -189,6 +191,14 @@ pub unsafe fn show(at: *mut u8, n: usize) -> io::Result<()> {
 pub unsafe fn hide(at: *mut u8, n: usize) -> io::Result<()> {
     // SAFETY: the caller sees to it.
     check(unsafe { libc::mprotect(at.cast(), n, libc::PROT_NONE) })
+}
+/// Lets a part of what reserve_stack() gave be used.
+/// # Safety
+/// It is a part of that.
+#[cfg(feature = "embed")]
+pub unsafe fn use_stack(at: *mut u8, n: usize) -> io::Result<()> {
+    // SAFETY: the caller sees to it.
+    check(unsafe { libc::mprotect(at.cast(), n, libc::PROT_READ | libc::PROT_WRITE) })
 }
 /// Gives address space back.
 /// # Safety

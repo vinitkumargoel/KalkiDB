@@ -9,7 +9,7 @@ use crate::language::query;
 use crate::commands::rights::On;
 use crate::commands::seen;
 use crate::storage::store::Profile;
-use crate::base::waits;
+use crate::commands::waiting;
 use super::signin::put_users;
 use std::sync::atomic::Ordering::*;
 use std::time::Duration;
@@ -252,7 +252,7 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
     }
     o.int("millis", took.as_millis() as i64);
     o.int("micros", took.as_micros() as i64);
-    waits::put(&mut o, part);
+    waiting::put(&mut o, part);
     let plan = summary(cx);
     if !plan.is_empty() {
         o.str("planSummary", &plan);

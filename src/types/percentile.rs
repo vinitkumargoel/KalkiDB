@@ -3,7 +3,7 @@
 //!
 //! The digest has the sizes and the arithmetic of MongoDB's, so that the estimates are the same.
 
-use crate::base::pack::{self, Unpack};
+use crate::types::pack::{self, Unpack};
 
 /// The middle of the scale: about twice as many groups are kept at most.
 const HALF: f64 = 1000.0;

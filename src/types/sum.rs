@@ -2,7 +2,7 @@
 use crate::types::bson::*;
 use crate::types::dec::{Dec, Round};
 use crate::language::expr::multiply;
-use crate::base::pack::{self, Unpack};
+use crate::types::pack::{self, Unpack};
 
 const TWO32: i64 = 1 << 32;
 const TWO53: u64 = 1 << 53;

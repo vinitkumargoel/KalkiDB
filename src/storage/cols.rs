@@ -13,7 +13,7 @@ use crate::language::query::{Cmp, M, P, Path};
 use crate::storage::store::{Coll, Data, Db};
 use crate::base::work;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
@@ -54,7 +54,6 @@ const IDLE_FULL: u64 = 30;
 
 /// How often a query was given columns to read.
 pub static READS: AtomicU64 = AtomicU64::new(0);
-static USED: AtomicUsize = AtomicUsize::new(0);
 /// What all columns may hold, in bytes, and one more. 0: not decided yet.
 static LIMIT: AtomicU64 = AtomicU64::new(0);
 /// Another column wanted room.
@@ -63,12 +62,7 @@ pub fn limit(bytes: u64) {
     LIMIT.store(bytes.saturating_add(1), Relaxed);
 }
 pub fn used() -> u64 {
-    USED.load(Relaxed) as u64
-}
-/// After a fork: the columns of the other process do not count in the new one.
-#[cfg(feature = "embed")]
-pub fn forked() {
-    USED.store(0, Relaxed);
+    work::in_columns()
 }
 /// Bytes held by columns, and how many they may hold: an eighth of the memory if nothing else was said, and never more than a
 /// quarter of what the indexes leave.
@@ -655,12 +649,12 @@ pub struct Store {
     dull: HashMap<String, u64>,
     /// How many documents were read because the columns were too far behind.
     spent: usize,
-    /// What is counted in USED.
+    /// What is counted in base::work.
     held: usize,
 }
 impl Drop for Store {
     fn drop(&mut self) {
-        USED.fetch_sub(self.held, Relaxed);
+        work::columns(-(self.held as isize));
     }
 }
 const TINY: bool = cfg!(feature = "tiny-segments");
@@ -738,8 +732,7 @@ impl Store {
     }
     fn tally(&mut self) {
         let n = self.cols.iter().map(Column::size).sum::<usize>() + self.live.capacity() * 8;
-        USED.fetch_add(n, Relaxed);
-        USED.fetch_sub(std::mem::replace(&mut self.held, n), Relaxed);
+        work::columns(n as isize - std::mem::replace(&mut self.held, n) as isize);
     }
     fn clear(&mut self) {
         (self.cols, self.live, self.rows) = (vec![], vec![], 0);
@@ -1174,7 +1167,7 @@ impl Maker {
     pub fn run(db: &Db, over: &Arc<AtomicBool>) {
         let me = &db.maker;
         // it comes after those that answer clients, like the pool's
-        crate::base::sys::patient(crate::network::net::NICE);
+        crate::base::sys::patient(crate::base::sys::NICE);
         me.jobs.lock().unwrap().open = true;
         loop {
             let (c, names, values) = {
