@@ -396,7 +396,11 @@ impl Log {
     }
     /// The same once `more` bytes have been written.
     pub fn tight_for(&self, more: u64) -> bool {
-        let short = |taken: u64| sys::disk(&self.dir).is_some_and(|(all, _, free)| free < SPARE.min(all / 4) + more + taken);
+        self.short_of(1, more)
+    }
+    /// The same for whoever may use the spare space, but for one part in so many.
+    fn short_of(&self, part: u64, more: u64) -> bool {
+        let short = |taken: u64| sys::disk(&self.dir).is_some_and(|(all, _, free)| free < SPARE.min(all / 4) / part + more + taken);
         let taken = self.uncounted.as_ref().map_or(0, |u| u.load(Relaxed));
         if taken == 0 || short(0) || !short(taken) {
             return short(0);
