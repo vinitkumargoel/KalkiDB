@@ -717,6 +717,17 @@ impl Proj {
         }
         self.n.iter().all(|x| if let Child::Expr(e) = &x.1 { e.safe() } else { plain(std::slice::from_ref(x)) })
     }
+    /// May what it computes be left out when nobody reads it? See `Ex::idle`.
+    pub fn idle(&self) -> bool {
+        fn go(n: &[(Box<[u8]>, Child)]) -> bool {
+            n.iter().all(|(_, c)| match c {
+                Child::Expr(e) => e.idle(),
+                Child::Sub(s) => go(s),
+                _ => true,
+            })
+        }
+        go(&self.n)
+    }
     /// Is the value at a path the same after this projection?
     pub fn keeps(&self, path: &str) -> bool {
         let (mut n, mut top) = (&self.n, true);
@@ -734,11 +745,11 @@ impl Proj {
         }
         false
     }
-    /// Leaves out the computed fields of an inclusion that nobody reads.
-    pub fn prune(&mut self, read: &[String]) {
+    /// Leaves out the computed fields of an inclusion that nobody reads, and those that may fail too if `all`.
+    pub fn prune(&mut self, read: &[String], all: bool) {
         if self.mode == Mode::Include {
             let wanted = |k: &[u8]| read.iter().any(|r| r.split('.').next().is_some_and(|r| r.as_bytes() == k));
-            self.n.retain(|(k, c)| !matches!(c, Child::Expr(_)) || wanted(k));
+            self.n.retain(|(k, c)| !matches!(c, Child::Expr(e) if e.safe() || all && e.idle()) || wanted(k));
         }
     }
     pub fn bind(&mut self, vars: &[(String, V<'static>)]) {

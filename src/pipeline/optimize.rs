@@ -377,6 +377,8 @@ fn reads(m: &M, out: &mut Vec<String>) -> bool {
 /// Drops what is computed for nobody.
 fn unneeded(v: &mut Vec<Stage>) {
     let Some(end) = v.iter().position(|s| matches!(s, Stage::Count(_) | Stage::Group(..))) else { return };
+    // MongoDB leaves out a single projection whose errors would be seen, and works out everything of several
+    let lone = v[..end].iter().filter(|s| matches!(s, Stage::Project(_) | Stage::Root(..))).count() == 1;
     let mut need = vec![];
     match &v[end] {
         Stage::Group(k, a) if !(k.deps(&mut need) && a.iter().all(|a| a.deps(&mut need))) => return,
@@ -384,14 +386,21 @@ fn unneeded(v: &mut Vec<Stage>) {
             // only the number of documents counts
             let from = v[..end].iter().rposition(|s| !matches!(s, Stage::Project(_) | Stage::Root(..) | Stage::Limit(_) | Stage::Skip(_))).map_or(0, |i| i + 1);
             for i in (from..end).rev() {
-                if matches!(v[i], Stage::Project(_) | Stage::Root(..)) {
+                let idle = match &v[i] {
+                    Stage::Project(p) => p.safe() || lone && p.idle(),
+                    // anything else may turn out to be no document
+                    Stage::Root(e, _) => matches!(e, Ex::Obj(_)) && e.safe(),
+                    _ => false,
+                };
+                if idle {
                     v.remove(i);
                 }
             }
         }
         _ => {
             if let Some(Stage::Project(p)) = end.checked_sub(1).map(|i| &mut v[i]) {
-                p.prune(&need);
+                // when it passes on unchanged all that is read, nothing of it is left
+                p.prune(&need, lone && need.iter().all(|n| p.keeps(n)));
             }
         }
     }

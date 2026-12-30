@@ -1,7 +1,7 @@
 //! A session in the hands of a running command: taking it, what the command finds and leaves there, and how a transaction ends.
-use super::{Done, Key, Kind, Open, Shared, State, Stmts, abort};
+use super::{About, Done, Key, Kind, Open, Shared, State, Stmts, abort};
 use crate::base::err::*;
-use crate::base::hash::hex;
+use crate::base::hash::uuid_text;
 use crate::storage::log::Snap;
 use crate::storage::mvcc::{Changes, View};
 use crate::storage::oplog::{self, SessionPart};
@@ -51,6 +51,10 @@ impl Drop for Held {
             abort(&self.db, &o);
         }
         s.began = if let Kind::Open(o) = &self.kind { Some(o.started) } else { None };
+        if s.began.is_some() {
+            let took = s.about.turn.elapsed();
+            s.about.active += took;
+        }
         s.kind = std::mem::take(&mut self.kind);
         s.used = Instant::now();
         s.busy = false;
@@ -92,6 +96,7 @@ impl Held {
             s.busy = true;
             if let Kind::Open(o) = &kind {
                 s.began = Some(o.started);
+                s.about.turn = Instant::now();
             }
             Held { db: db.clone(), state: state.clone(), was, kind, part }
         };
@@ -105,6 +110,7 @@ impl Held {
                 abort(db, &o); // a new transaction ends the one before it
             }
             (s.num, s.kind) = (num, Kind::None);
+            s.about = About::new(&level, &snap);
             let view = View { snap, txn: Some(Arc::new(Changes::new(db.sessions.id()))), told: false };
             db.sessions.started.fetch_add(1, Relaxed);
             return Ok(held(&mut s, Kind::Open(Box::new(Open { view, started: Instant::now(), level, api, keeps: vec![] })), Some(was)));
@@ -245,8 +251,7 @@ fn makes(command: &str, level: &str) -> Res<()> {
 }
 /// A session as errors name it: its id, and a hash of its user.
 fn session_name(k: &Key) -> String {
-    let h = hex(&k[..16]);
-    format!("{}-{}-{}-{}-{} - {} -  - ", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..], crate::base::base64::base64(&k[16..]))
+    format!("{} - {} -  - ", uuid_text(k), crate::base::base64::base64(&k[16..]))
 }
 /// API parameters as errors show them.
 pub fn braced(api: &str) -> String {

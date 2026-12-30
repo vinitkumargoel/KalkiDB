@@ -269,6 +269,8 @@ impl<'a> Js<'a> {
                 gener = k.gener;
                 (k.name.map_or(String::new(), |n| m.names[n as usize].trim_start_matches('\0').to_string()), k.length)
             }
+            // these are values too, and no other value of BSON has a name and a length
+            Kind::Native(_, Some(Class::MinKey | Class::MaxKey)) => return Ok(()),
             Kind::Native(s, _) => {
                 native = true;
                 (s.name.replace("@@", "[Symbol."), s.argc as u32)

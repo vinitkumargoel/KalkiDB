@@ -20,30 +20,52 @@ fn ops(cx: &Cx, all: bool) -> Vec<Arc<OpInfo>> {
 /// The open transactions that wait for their client.
 pub(super) fn idle_docs(cx: &Cx, all: bool, me: &str, o: &mut Vec<u8>) {
     let mine = txn::user_of(&cx.sess.users);
-    for (k, num, since) in cx.srv.db.sessions.idle() {
-        if !all && cx.srv.auth && k[16..] != mine[..] {
+    for t in cx.srv.db.sessions.told().iter().filter(|t| !t.busy) {
+        if !all && cx.srv.auth && t.key[16..] != mine[..] {
             continue;
         }
         let d = o.begin();
         o.str("type", "idleSession");
         o.str("host", me);
         o.str("desc", "inactive transaction");
-        let s = o.begin_el(DOC, b"lsid");
-        o.bin("id", 4, &k[..16]);
-        o.bin("uid", 0, &k[16..]);
-        o.end(s);
-        let t = o.begin_el(DOC, b"transaction");
-        let p = o.begin_el(DOC, b"parameters");
-        o.i64("txnNumber", num);
-        o.i32("txnRetryCounter", 0);
-        o.bool("autocommit", false);
-        o.end(p);
-        o.i64("timeOpenMicros", since.elapsed().as_micros() as i64);
-        o.end(t);
+        put_session(&t.key, o);
+        put_transaction(t, o);
         o.bool("waitingForLock", false);
         o.bool("active", false);
+        o.doc("locks", EMPTY);
+        o.doc("lockStats", EMPTY);
         o.end(d);
     }
+}
+fn put_session(k: &txn::Key, o: &mut Vec<u8>) {
+    let s = o.begin_el(DOC, b"lsid");
+    o.bin("id", 4, &k[..16]);
+    o.bin("uid", 0, &k[16..]);
+    o.end(s);
+}
+/// What an open transaction is and how long it has been open.
+fn put_transaction(x: &txn::Told, o: &mut Vec<u8>) {
+    let t = o.begin_el(DOC, b"transaction");
+    let p = o.begin_el(DOC, b"parameters");
+    o.i64("txnNumber", x.num);
+    o.i32("txnRetryCounter", 0);
+    o.bool("autocommit", false);
+    let r = o.begin_el(DOC, b"readConcern");
+    let given = !x.about.level.is_empty();
+    o.str("level", if given { x.about.level } else { "local" });
+    o.str("provenance", if given { "clientSupplied" } else { "implicitDefault" });
+    o.end(r);
+    o.end(p);
+    o.raw(TS, b"readTimestamp", &x.about.at.to_le_bytes());
+    let began = now_ms() - x.open.as_millis() as i64;
+    let at = |ms| crate::types::date_format::iso(ms, "+00:00").unwrap_or_default();
+    o.str("startWallClockTime", &at(began));
+    let (open, active) = (x.open.as_micros() as i64, x.active.min(x.open).as_micros() as i64);
+    o.i64("timeOpenMicros", open);
+    o.i64("timeActiveMicros", active);
+    o.i64("timeInactiveMicros", open - active);
+    o.str("expiryTime", &at(began + txn::LIFETIME.load(Relaxed) as i64 * 1000));
+    o.end(t);
 }
 /// Starts the description of a connection, up to the time.
 fn who_doc(id: i64, who: &Who, active: bool, start: i64, me: &str, o: &mut Vec<u8>) {
@@ -65,7 +87,7 @@ fn who_doc(id: i64, who: &Who, active: bool, start: i64, me: &str, o: &mut Vec<u
     o.bool("isFromPriorityPortConnection", false);
     o.bool("threaded", true);
 }
-fn op_doc(i: &OpInfo, me: &str, o: &mut Vec<u8>) {
+fn op_doc(i: &OpInfo, open: &[txn::Told], me: &str, o: &mut Vec<u8>) {
     let d = o.begin();
     let us = i.start.elapsed();
     who_doc(i.conn, &i.who, true, now_ms() - us.as_millis() as i64, me, o);
@@ -73,8 +95,9 @@ fn op_doc(i: &OpInfo, me: &str, o: &mut Vec<u8>) {
         put_users(o, "effectiveUsers", &i.users);
     }
     o.int("opid", i.id);
-    if let Some(s) = get(&i.command, b"lsid").filter(|s| s.t == DOC) {
-        o.doc("lsid", s.v);
+    let key = get(&i.command, b"lsid").filter(|s| s.t == DOC).and_then(|s| txn::key(&i.users, s.v).ok());
+    if let Some(k) = &key {
+        put_session(k, o);
     }
     o.i64("secs_running", us.as_secs() as i64);
     o.i64("microsecs_running", us.as_micros() as i64);
@@ -103,6 +126,11 @@ fn op_doc(i: &OpInfo, me: &str, o: &mut Vec<u8>) {
     o.raw(NULL, b"currentQueue", &[]);
     if let Some(s) = shape {
         o.str("queryShapeHash", &s);
+    }
+    // (only a command that is part of it, not one that merely uses the session)
+    let part = !opt_bool(&i.command, "autocommit", true);
+    if let Some(t) = key.filter(|_| part).and_then(|k| open.iter().find(|t| t.busy && t.key == k)) {
+        put_transaction(t, o);
     }
     o.doc("locks", EMPTY);
     let locked = waiting::put_now(&i.waits, o);
@@ -140,10 +168,11 @@ pub(super) fn current_op(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 pub(super) fn running(cx: &Cx, all: bool, idle: bool) -> Vec<Vec<u8>> {
     let me = cx.srv.host();
     let ops = ops(cx, all);
+    let open = if ops.iter().any(|i| !opt_bool(&i.command, "autocommit", true)) { cx.srv.db.sessions.told() } else { vec![] };
     let mut v = vec![];
     for i in &ops {
         let mut x = vec![];
-        op_doc(i, &me, &mut x);
+        op_doc(i, &open, &me, &mut x);
         v.push(x);
     }
     if idle {

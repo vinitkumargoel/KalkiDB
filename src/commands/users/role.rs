@@ -51,15 +51,15 @@ fn sub_roles(cx: &mut Cx, act: &str) -> Res<Option<Vec<Name>>> {
     }
     Ok(list)
 }
-/// A role must not end up inside itself.
-fn no_loop(cat: &Catalog, me: &Name, add: &[Name]) -> Res<()> {
+/// Can a role be given these? They have to be there, and it must not end up inside itself.
+fn may_have(cat: &Catalog, me: &Name, add: &[Name]) -> Res<()> {
     if add.contains(me) {
         return err(INVALID_ROLE_MODIFICATION, format!("Cannot grant role {}@{} to itself.", me.0, me.1));
     }
     if rights::closure(cat, add).contains(me) {
         return err(INVALID_ROLE_MODIFICATION, format!("Granting roles to {}@{} would introduce a cycle in the role graph", me.0, me.1));
     }
-    Ok(())
+    known(cat, add).map_err(|e| Err { msg: format!("Cannot grant roles to '{}@{}': {}", me.0, me.1, e.msg), ..e })
 }
 pub(super) fn create_role(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let name = named(cx)?;
@@ -74,11 +74,10 @@ pub(super) fn create_role(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return bad("Cannot create roles with the same name as a built-in role");
     }
     accounts(cx, |cat| {
+        may_have(cat, &me, &roles)?;
         if rights::role(cat, &me).is_some() {
             return err(51002, format!("Role \"{name}@{}\" already exists", cx.db));
         }
-        no_loop(cat, &me, &roles)?;
-        known(cat, &roles)?;
         cat.roles.push(Role { db: cx.db.into(), name, privileges, roles, limits });
         Ok(())
     })
@@ -101,9 +100,8 @@ pub(super) fn update_role(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     cx.need(On::Db(""), "revokeRole")?;
     let (p, roles, limits) = (priv_docs(cx, "grantRole")?, sub_roles(cx, "grantRole")?, limits(cx)?);
     accounts(cx, |cat| {
-        mine(cat, &me)?;
-        no_loop(cat, &me, roles.as_deref().unwrap_or_default())?;
-        known(cat, roles.as_deref().unwrap_or_default())?;
+        known(cat, std::slice::from_ref(&me))?;
+        may_have(cat, &me, roles.as_deref().unwrap_or_default())?;
         let r = mine(cat, &me)?;
         if let Some(p) = p {
             r.privileges = p;
@@ -132,9 +130,7 @@ pub(super) fn role_parts(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let list = list.unwrap_or_default();
     accounts(cx, |cat| {
         if add {
-            mine(cat, &me)?;
-            no_loop(cat, &me, &list)?;
-            known(cat, &list)?;
+            may_have(cat, &me, &list)?;
         }
         let r = mine(cat, &me)?;
         for p in p.iter().flatten() {
@@ -167,7 +163,7 @@ pub(super) fn drop_role(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let me = (named(cx)?, cx.db.to_string());
     no_builtin(&me)?;
     accounts(cx, |cat| {
-        mine(cat, &me)?;
+        known(cat, std::slice::from_ref(&me))?;
         cat.roles.retain(|r| r.name != me.0 || r.db != me.1);
         forget(cat, &[me]);
         Ok(())

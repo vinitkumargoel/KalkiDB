@@ -86,6 +86,9 @@ These were found by running MongoDB's and DocumentDB's test suites ([how](testin
 - **The sort key under a collation:** `{$meta: "sortKey"}` gives the same keys as MongoDB, which often are not valid UTF-8, so a driver may have to
   be told to accept them. When the sort of a pipeline goes along an index with that collation, MongoDB encodes its keys twice. Here they are the
   same with and without an index.
+- **Words of errors:** codes and texts are MongoDB's, but some texts leave out what only tells of its insides: the dump of the query in an error about a `hint`, and
+  how far the scan of a failed index build got. `updateUser` that is not allowed shows `customData` as `"xxx"`, because errors end up in logs.
+- **Time series:** `findAndModify` works with retryable writes too, where MongoDB refuses it.
 - **The score of a text in `$redact`:** `$redact` and the stages behind it can read `{$meta: "textScore"}`. In MongoDB it is silently missing there
   when no stage before `$redact` asked for it, so that a `$redact` by the score drops everything.
 - **The locale `zh@collation=stroke`:** always works. MongoDB takes it only until somebody uses `zh_Hant`, which is the same order, and refuses it

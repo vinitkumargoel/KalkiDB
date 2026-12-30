@@ -20,6 +20,10 @@ pub const SORT: u8 = 16;
 pub const FRESH: u8 = 32;
 /// This is a find.
 pub const FIND: u8 = 64;
+/// The documents come from no collection: nobody checks what is known of them, and what is not is missing.
+pub const UNTOLD: u8 = 128;
+/// What a router says of documents that shards give: they may know anything.
+pub const AFAR: u8 = !UNTOLD;
 /// Everything that has a value only in some places.
 pub const ANY: u8 = SCORE | DETAILS | TEXT | GEO | SORT;
 /// Never known beforehand, only asked for: the record's number and the index key it was found by.
@@ -70,9 +74,16 @@ fn told(name: &str) -> Option<(u8, &'static str)> {
         _ => return None,
     })
 }
+/// Is this one of the kinds that need a stage before, where nobody checks that there was one?
+fn untold(name: &str) -> bool {
+    known() & UNTOLD != 0 && if name == "sortKey" { known() & SORT == 0 } else { told(name).is_some_and(|t| known() & t.0 == 0) }
+}
 /// The argument of a `$meta` expression.
 pub fn parse(e: &El) -> Res<Ex> {
     let Some(name) = e.as_str() else { return err(17307, "$meta only supports string arguments") };
+    if untold(name) {
+        return Ok(Ex::Const(V::new(MISSING, b"")));
+    }
     if let Some((bits, what)) = told(name) {
         needs(bits, what)?;
     }
@@ -99,6 +110,10 @@ pub fn parse(e: &El) -> Res<Ex> {
 pub fn sort_path(m: &El) -> Res<Path> {
     let by = |s: &str| Ok(Path { s: s.into(), segs: vec![s.as_bytes().into()] });
     if let Some((bits, what)) = m.as_str().and_then(told).filter(|t| t.0 != DETAILS && t.1 != "$geoNear point" && t.1 != "$search root document id") {
+        if m.as_str().is_some_and(untold) {
+            // nor has any document this
+            return by("\0randVal");
+        }
         needs(bits, what).map_err(|e| if known() & FRESH != 0 { e.inside(UNDECIDED) } else { e })?;
     }
     match m.as_str() {

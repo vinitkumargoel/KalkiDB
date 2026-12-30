@@ -11,9 +11,14 @@ use crate::base::work;
 pub const OPS: &[Op] = &[
     Op::lazy("$hash", read_hash, |f, c| Ok(hash(f, c)?.map_or(V::null(), |(b, n)| binary(&b[..n])))),
     Op::text("$hexHash", Read::Own(read_hash), hex_hash),
-    Op::own("$toHashedIndexKey", |o, e| Ok(Call::new(o, vec![parse(e)?]).fold()), |_, a| Ok(V::i64(index_key(&a[0].el())))),
+    Op::own("$toHashedIndexKey", read_index_hash, |_, a| Ok(V::i64(index_key(&a[0].el())))),
 ];
 
+/// A wrong constant in it is an error only when it is needed.
+fn read_index_hash(op: &'static Op, e: &El) -> Res<Ex> {
+    let (e, _) = expr::trying(|| parse(e))?;
+    Ok(Call::new(op, vec![e]).fold())
+}
 fn read_hash(op: &'static Op, e: &El) -> Res<Ex> {
     let c = named(op, e, &["input", "algorithm"], |op, w| {
         let m = match w {

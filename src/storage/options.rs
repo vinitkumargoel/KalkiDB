@@ -86,6 +86,13 @@ impl Check {
         repeats(d, false)?;
         Ok(Some(Arc::new(Check { doc: d.to_vec(), m })))
     }
+    /// Does a document meet it? One for which it cannot be worked out does not.
+    pub fn fits(&self, doc: &[u8], rule: Rule) -> Res<bool> {
+        match collation::under(rule, || self.m.check_in_order(doc)) {
+            Err(e) if !ends_all(&e) => Ok(false),
+            r => r,
+        }
+    }
 }
 /// Refuses what could judge the same document differently another time.
 fn repeats(d: &[u8], computes: bool) -> Res<()> {
@@ -853,14 +860,10 @@ impl Options {
     pub fn admit(&self, doc: &[u8], old: Option<&[u8]>, ns: &str) -> Res<()> {
         let Some(c) = &self.check else { return Ok(()) };
         let level = self.level.unwrap_or(Level::Strict);
-        let fits = || match collation::under(self.rule, || c.m.check(doc)) {
-            Err(e) if !ends_all(&e) => Ok(false),
-            r => r,
-        };
-        if level == Level::Off || fits()? {
+        if level == Level::Off || c.fits(doc, self.rule)? {
             return Ok(());
         }
-        if level == Level::Moderate && old.is_some_and(|old| !collation::under(self.rule, || c.m.check(old)).unwrap_or(false)) {
+        if level == Level::Moderate && old.is_some_and(|old| !c.fits(old, self.rule).unwrap_or(false)) {
             return Ok(());
         }
         let action = self.action.unwrap_or(Action::Error);

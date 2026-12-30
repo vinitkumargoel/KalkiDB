@@ -91,6 +91,11 @@ pub fn md5(p: &[u8]) -> [u8; 16] {
 pub fn hex(p: &[u8]) -> String {
     p.iter().map(|b| format!("{b:02x}")).collect()
 }
+/// A UUID as people write it.
+pub fn uuid_text(id: &[u8]) -> String {
+    let h = hex(&id[..16]);
+    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+}
 /// xxHash of 64 bits with seed 0.
 pub fn xxh64(p: &[u8]) -> u64 {
     const A: u64 = 0x9E3779B185EBCA87;

@@ -2,6 +2,7 @@
 use super::explain::{Details, MAX_CONSIDERED, NEVER, always, array, considered, item, matching, strings, titles};
 use super::parse;
 use crate::base::err::*;
+use crate::base::work;
 use crate::language::{expr, query};
 use crate::types::bson::*;
 
@@ -13,9 +14,13 @@ struct Part<'a> {
     filter: Vec<u8>,
 }
 impl Part<'_> {
-    fn holds(&self, d: &[u8]) -> bool {
-        query::parse(&self.filter).is_ok_and(|m| m.matches(d))
+    fn tells(&self, d: &[u8], fits: bool) -> bool {
+        tells(&self.filter, d, fits)
     }
+}
+/// Does a filter hold (fits) or not, or can it not be worked out? Then it is always told of.
+fn tells(f: &[u8], d: &[u8], fits: bool) -> bool {
+    query::parse(f).is_ok_and(|m| m.check_in_order(d).map_or(true, |x| x == fits))
 }
 fn field_parts<'a>(path: &'a str, e: &El<'a>, v: &mut Vec<Part<'a>>) {
     if !query::is_ops(e) {
@@ -42,21 +47,57 @@ fn parts(f: &[u8]) -> Vec<Part<'_>> {
     }
     v
 }
+/// Calls f with the values that MongoDB looks at on the way to an answer, up to the first place where the path leads to nothing. f
+/// learns whether the value is an array's item that the path numbers, which counts as one value even if it is an array.
+///
+/// This is not the walk of a query: that one goes on after a gap, and comes to the item of a number before the fields in it.
+fn looked(v: &El, segs: &[Box<[u8]>], f: &mut dyn FnMut(&El, bool)) -> bool {
+    let Some((s, rest)) = segs.split_first() else {
+        f(v, false);
+        return true;
+    };
+    if !work::more(1) {
+        return false;
+    }
+    match v.t {
+        DOC => get(v.v, s).is_some_and(|e| looked(&e, rest, f)),
+        ARRAY => {
+            let n = query::seg_index(s);
+            iter(v.v).enumerate().all(|(i, x)| {
+                (x.t != DOC || looked(&x, segs, f))
+                    && match n == Some(i) {
+                        true if rest.is_empty() => {
+                            f(&x, true);
+                            true
+                        }
+                        true if matches!(x.t, DOC | ARRAY) => looked(&x, rest, f),
+                        _ => true,
+                    }
+            })
+        }
+        _ => false,
+    }
+}
 /// Explains several conditions that must all hold.
 fn all(v: &[Part], d: &[u8], fits: bool, o: &mut Details) {
     match v {
         [p] => part(p, d, fits, o),
-        _ => clauses("$and", v.len(), |i| v[i].holds(d) == fits, |i, o| part(&v[i], d, fits, o), fits, o),
+        _ => clauses("$and", &v.chunks(1).collect::<Vec<_>>(), |i| v[i].tells(d, fits), d, fits, o),
     }
 }
-fn clauses(op: &str, n: usize, pick: impl Fn(usize) -> bool, f: impl Fn(usize, &mut Details), fits: bool, o: &mut Details) {
+/// Explains those clauses that `pick` takes. Each is the conditions of one filter.
+fn clauses(op: &str, v: &[&[Part]], pick: impl Fn(usize) -> bool, d: &[u8], fits: bool, o: &mut Details) {
     o.str("operatorName", op);
     array(o, if fits { "clausesSatisfied" } else { "clausesNotSatisfied" }, |o, k| {
-        for i in (0..n).filter(|&i| pick(i)) {
+        for (i, parts) in v.iter().enumerate().filter(|x| pick(x.0)) {
             item(o, k, |o| {
                 o.i32("index", i as i32);
+                // a schema's own words stand here too, so that a reader need not look into the details
+                if let [Part { op: "$jsonSchema", arg, .. }] = parts {
+                    titles(o, arg.v);
+                }
                 let at = o.begin_el(DOC, b"details");
-                f(i, o);
+                all(parts, d, fits, o);
                 o.end(at);
             });
         }
@@ -68,8 +109,10 @@ fn part(p: &Part, d: &[u8], fits: bool, o: &mut Details) {
         "$and" | "$or" | "$nor" => {
             let v: Vec<&[u8]> = iter(p.arg.v).map(|x| x.v).collect();
             let want = fits != (p.op == "$nor");
-            let holds = |i: usize| query::parse(v[i]).is_ok_and(|m| m.matches(d));
-            clauses(p.op, v.len(), |i| holds(i) == want, |i, o| all(&parts(v[i]), d, want, o), want, o);
+            // an $or holds no longer when all of it fails, so none of it is looked at again, and an $and the other way round
+            let all_of_it = (p.op == "$and") == want;
+            let each: Vec<Vec<Part>> = v.iter().map(|x| parts(x)).collect();
+            clauses(p.op, &each.iter().map(|x| &x[..]).collect::<Vec<_>>(), |i| all_of_it || tells(v[i], d, want), d, want, o);
         }
         "$_internalSchemaXor" => {
             let v: Vec<&[u8]> = iter(p.arg.v).map(|x| x.v).collect();
@@ -153,12 +196,12 @@ fn leaf(p: &Part, d: &[u8], fits: bool, o: &mut Details) {
     }
     // the values the condition looked at
     let whole = matches!(p.op, "$size" | "$all" | "$elemMatch");
-    let (mut seen, mut many) = (vec![], false);
-    query::Path::new(p.path).visit(d, &mut |e| {
-        if e.t == ARRAY && !whole {
+    let (mut seen, mut many) = (vec![], false); // many: an array was among them, maybe an empty one
+    looked(&El { t: DOC, key: b"", v: d }, &query::Path::new(p.path).segs, &mut |e, item| {
+        if e.t == ARRAY && !whole && !item {
             many = true;
             seen.extend(iter(e.v).map(|x| V::new(x.t, x.v)));
-        } else if e.t != MISSING {
+        } else {
             seen.push(V::new(e.t, e.v));
         }
     });
@@ -203,7 +246,7 @@ fn leaf(p: &Part, d: &[u8], fits: bool, o: &mut Details) {
         };
         o.str("reason", if fits != matches!(p.op, "$ne" | "$nin") { yes } else { no });
     }
-    if many || seen.len() > 1 {
+    if seen.len() != 1 {
         if !o.bare {
             let cut = seen.len() > MAX_CONSIDERED;
             seen.truncate(MAX_CONSIDERED);
@@ -224,6 +267,10 @@ fn leaf(p: &Part, d: &[u8], fits: bool, o: &mut Details) {
 
 /// Why a document fails a validator, as MongoDB puts it into the `details` of error 121.
 pub fn details(validator: &[u8], d: &[u8]) -> Vec<u8> {
+    // read as the validator itself was
+    expr::ignored(|| explained(validator, d))
+}
+fn explained(validator: &[u8], d: &[u8]) -> Vec<u8> {
     let parts = parts(validator);
     let whole = Details::write(false, |o| all(&parts, d, false, o));
     let less = || {

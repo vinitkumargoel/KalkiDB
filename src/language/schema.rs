@@ -80,18 +80,19 @@ fn ordered(e: &El) -> Vec<u8> {
 fn multiple(a: &El, b: &El) -> bool {
     // digits and a power of ten; a double counts with 15 digits
     fn parts(e: &El) -> Option<(u128, i32)> {
-        let f = e.as_f64();
-        if !f.is_finite() {
-            return None;
-        }
         if e.is_int() {
             return Some((e.as_i64()?.unsigned_abs() as u128, 0));
         }
+        // before anything looks at it as a double: that has no room for the largest and smallest decimals
         if e.t == DEC {
             return match Dec::read(e.v) {
                 Dec::Num { coef, exp, .. } => Some((coef, exp)),
                 _ => None,
             };
+        }
+        let f = e.as_f64();
+        if !f.is_finite() {
+            return None;
         }
         let s = format!("{:.14e}", f.abs());
         let (m, x) = s.split_once('e')?;

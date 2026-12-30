@@ -77,8 +77,13 @@ fn or(op: &'static Op, e: &El) -> Res<Ex> {
     Ok(deciding(v, true).map_or(Ex::Const(V::bool(true)), Ex::Or))
 }
 fn deciding(mut v: Vec<Ex>, by: bool) -> Option<Vec<Ex>> {
-    if v.iter().any(|x| x.constant().is_some_and(|c| c.truthy() == by)) {
-        return None;
+    if let Some(i) = v.iter().position(|x| x.constant().is_some_and(|c| c.truthy() == by)) {
+        if !crate::language::context::ignores() || v[..i].iter().all(Ex::safe) {
+            return None;
+        }
+        // in a validator, what stands before may still fail
+        v.truncate(i + 1);
+        return Some(v);
     }
     v.retain(|x| x.constant().is_none());
     Some(v)
