@@ -334,7 +334,7 @@ fn again(srv: &Server, snap: Snap, ops: &[u8]) -> Res<Open> {
     let db = &srv.db;
     let c = Changes::new(db.sessions.id());
     let mut names = vec![];
-    for d in crate::pipeline::agg::docs(ops) {
+    for d in crate::pipeline::docs::docs(ops) {
         let ns = opt_str(d, "ns").unwrap_or("");
         let lost = || err(INTERNAL_ERROR, format!("a transaction that has promised to commit cannot be taken up again: {ns}"));
         let Some(x) = c.coll(db, ns, snap.ts)? else { return lost() };

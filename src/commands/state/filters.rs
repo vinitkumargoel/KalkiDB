@@ -6,11 +6,10 @@ use crate::types::collation;
 use crate::base::err::*;
 use crate::language::expr::Ex;
 use crate::language::query::{M, P};
-use crate::base::own::own;
 use crate::storage::store::Coll;
 use std::fmt::Write as _;
 use std::sync::Arc;
-use super::{FILTERS, in_use, set_use};
+use super::{FILTERS, in_use, set_use, own};
 
 // Shapes
 
@@ -139,7 +138,7 @@ impl exec::Rules for OfServer {
         if !in_use(FILTERS) {
             return None;
         }
-        let all = own().state.filters.read().unwrap();
+        let all = own().filters.read().unwrap();
         let mine = all.get(&c.id)?;
         let s = query_shape(&q.filter, &q.sort, q.proj.as_deref(), &collation::current().map_or(EMPTY.to_vec(), |r| r.to_doc()));
         mine.iter().find(|f| f.shape == s).map(|f| f.indexes.clone())
@@ -226,7 +225,7 @@ pub(super) fn set_filter(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     indexes.sort_by_key(|v| v.t == STR);
     indexes.dedup_by(|a, b| a.el().same(&b.el()));
     let live = |id: &u32| cx.srv.db.catalog().is_ok_and(|cat| cat.colls.values().any(|c| c.id == *id));
-    let mut all = own().state.filters.write().unwrap();
+    let mut all = own().filters.write().unwrap();
     all.retain(|id, _| live(id));
     let mine = all.entry(c.id).or_default();
     mine.retain(|f| f.shape != shape);
@@ -236,7 +235,7 @@ pub(super) fn set_filter(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 }
 pub(super) fn list_filters(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let c = coll_of(cx)?;
-    let all = own().state.filters.read().unwrap();
+    let all = own().filters.read().unwrap();
     let a = o.begin_el(ARRAY, b"filters");
     for (i, f) in c.and_then(|c| all.get(&c.id)).into_iter().flatten().enumerate() {
         let d = o.begin_el(DOC, &idx(i));
@@ -252,7 +251,7 @@ pub(super) fn list_filters(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 pub(super) fn clear_filters(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let Some(c) = coll_of(cx)? else { return Ok(()) };
     let one = described(cx)?;
-    let mut all = own().state.filters.write().unwrap();
+    let mut all = own().filters.write().unwrap();
     match one {
         None => drop(all.remove(&c.id)),
         Some((shape, _)) => all.entry(c.id).or_default().retain(|f| f.shape != shape),

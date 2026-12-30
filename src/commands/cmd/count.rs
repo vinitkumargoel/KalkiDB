@@ -28,7 +28,7 @@ impl Clock {
     pub(super) fn start(cx: &Cx, pooled: bool) -> Clock {
         let profiling = cx.srv.profiles.any();
         let weight = if pooled { 1 } else { ONE_IN * (cx.stats.get(status::REQUESTS) % ONE_IN == 0) as u64 };
-        let before = waits::begin(cx.name);
+        let before = waits::begin(cx.command.place);
         crate::base::lock::begin();
         let start = (profiling || weight > 0).then(Instant::now);
         Clock { start, before, about: recent::clock(), weight, profiling }

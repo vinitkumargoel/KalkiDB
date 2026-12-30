@@ -4,7 +4,7 @@ use crate::types::bson::*;
 use crate::commands::cmd::{self, Cx, Server};
 use crate::base::err::*;
 use crate::storage::people::{Role, User};
-use crate::pipeline::stage::{self, At};
+use crate::pipeline::parse::{self, At};
 use crate::commands::{admin, explain, upkeep, users};
 use std::hash::Hasher;
 use std::sync::atomic::Ordering::*;
@@ -77,7 +77,7 @@ pub fn check(cx: &mut Cx) -> Res<()> {
         _ if !cx.srv.auth => {}
         "aggregate" => {
             let at = At { db: cx.db, coll: cx.arg.as_str() };
-            let stages = stage::parse(&get(b, b"pipeline").unwrap_or(El::MISSING), &at)?;
+            let stages = parse::parse(&get(b, b"pipeline").unwrap_or(El::MISSING), &at)?;
             cmd::may_run(cx, &stages, &at)?;
         }
         "explain" => {
@@ -87,7 +87,7 @@ pub fn check(cx: &mut Cx) -> Res<()> {
                 explain::may(cx, cx.db, coll, &name, e.v)?;
                 if name == "aggregate" {
                     let at = At { db: cx.db, coll: Some(coll) };
-                    let stages = stage::parse(&get(e.v, b"pipeline").unwrap_or(El::MISSING), &at)?;
+                    let stages = parse::parse(&get(e.v, b"pipeline").unwrap_or(El::MISSING), &at)?;
                     cmd::may_run(cx, &stages, &at)?;
                 }
             }

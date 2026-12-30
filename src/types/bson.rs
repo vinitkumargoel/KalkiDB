@@ -1411,6 +1411,35 @@ impl<'a> V<'a> {
     }
 }
 
+/// Copies doc into o with the field at a path set, or taken out.
+pub fn set_path(doc: &[u8], segs: &[Box<[u8]>], v: Option<&El>, o: &mut Vec<u8>) {
+    let d = o.begin();
+    let mut done = false;
+    for e in iter(doc) {
+        if *e.key != *segs[0] {
+            o.el(&e);
+            continue;
+        }
+        done = true;
+        if segs.len() == 1 {
+            if let Some(v) = v {
+                o.raw(v.t, e.key, v.v);
+            }
+        } else {
+            o.raw(DOC, e.key, &[]);
+            set_path(if e.t == DOC { e.v } else { EMPTY }, &segs[1..], v, o);
+        }
+    }
+    if !done && let Some(v) = v {
+        if segs.len() == 1 {
+            o.raw(v.t, &segs[0], v.v);
+        } else {
+            o.raw(DOC, &segs[0], &[]);
+            set_path(EMPTY, &segs[1..], Some(v), o);
+        }
+    }
+    o.end(d);
+}
 #[cfg(test)]
 mod get_tests {
     use super::*;

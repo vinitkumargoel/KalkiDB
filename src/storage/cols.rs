@@ -32,8 +32,6 @@ pub use marks::Marks;
 #[cfg(not(feature = "embed"))]
 pub use memory::limit;
 pub use memory::{READS, held, used};
-#[cfg(feature = "embed")]
-pub use memory::forked;
 pub use pick::{Pick, first, values};
 pub use prepare::{Reads, Vain, blind, fickle, fields, off, parted, prepare};
 pub use table::Store;

@@ -4,9 +4,9 @@ use crate::base::err::*;
 use crate::commands::users;
 use crate::commands::cmd::context::Cx;
 use crate::commands::cmd::dispatch::BUDGET;
-use crate::commands::cmd::writes::{WriteErrors, dollar, fit, writable};
+use crate::commands::cmd::writes::{WriteErrors, writable};
 use crate::engine::exec::{self, Target, find_any};
-use crate::language::expr;
+use crate::storage::admit::{fit, is_ready, ready};
 use crate::storage::oplog;
 use crate::storage::log::PUT;
 use crate::storage::store::{Coll, Made};
@@ -19,30 +19,6 @@ use std::iter::Peekable;
 const UNWRITTEN: u64 = 4 << 20;
 /// From so many documents on, an insert moves to the pool while others share its network thread.
 const INSERTS: usize = 500;
-pub(super) fn check_id(e: &El) -> Res<()> {
-    match e.t {
-        ARRAY | REGEX | UNDEF => err(INVALID_ID_FIELD, format!("The '_id' value cannot be of type {}", type_name(e.t))),
-        DOC => match dollar(e) {
-            Some(k) => err(DOLLAR_PREFIXED_FIELD_NAME, format!("_id fields may not contain '$'-prefixed fields: {k} is not valid for storage.")),
-            None => Ok(()),
-        },
-        _ => Ok(()),
-    }
-}
-/// Is this field an empty timestamp, which gets the time instead?
-pub(super) fn empty(e: &El, stamp: bool) -> bool {
-    stamp && e.t == TS && e.v == [0; 8] && e.key != b"_id"
-}
-/// Can the document be stored just as it came? An error: not at all.
-fn is_ready(d: &[u8], stamp: bool) -> Res<bool> {
-    if d.len() > MAX_DOC {
-        return err(BSON_OBJECT_TOO_LARGE, format!("object to insert too large. size in bytes: {}, max size: {MAX_DOC}", d.len()));
-    }
-    match iter(d).next() {
-        Some(e) if e.key == b"_id" && !iter(d).skip(1).any(|e| e.key == b"_id" || empty(&e, stamp)) => check_id(&e).map(|_| true),
-        _ => Ok(false),
-    }
-}
 /// What is_ready() says of the next documents of a list. It is asked before the collection is locked, as others wait meanwhile, and
 /// for many documents at once: with a little work in front of each piece, the threads would take turns after every one.
 #[derive(Default)]
@@ -98,29 +74,6 @@ fn hash_ahead<'d>(db: &crate::storage::store::Db, d: &mut crate::storage::store:
     match d.next_rids().filter(|_| next.len() > 1) {
         Some(rid) => next.iter().copied().zip(db.log.hash_ahead(&next, rid)).collect(),
         None => VecDeque::new(),
-    }
-}
-/// The document as it is stored: with an _id, first, and with the time in place of empty timestamps.
-pub fn ready<'d>(d: &'d [u8], stamp: bool, buf: &'d mut Vec<u8>) -> Res<&'d [u8]> {
-    match is_ready(d, stamp)? {
-        true => Ok(d),
-        false => {
-            if iter(d).filter(|e| e.key == b"_id").nth(1).is_some() {
-                return bad("can't have multiple _id fields in one document");
-            }
-            buf.clear();
-            let a = buf.begin();
-            match get(d, b"_id") {
-                Some(id) => {
-                    check_id(&id)?;
-                    buf.el(&id);
-                }
-                None => buf.raw(OID, b"_id", &new_oid()),
-            }
-            iter(d).filter(|e| e.key != b"_id").for_each(|e| if empty(&e, stamp) { buf.raw(TS, e.key, &expr::stamp()) } else { buf.el(&e) });
-            buf.end(a);
-            Ok(buf)
-        }
     }
 }
 /// The collection to insert into, made if there is none. None: every document has been reported, and there is nothing left to do.

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering::*;
 use super::{IDLE, IDLE_FULL, STEP, WORD};
 use super::column::{Column, Got};
-use super::memory::{FULL, USED, held, seconds};
+use super::memory::{FULL, held, seconds};
 
 /// How many documents were read for a field that has no column, and until when it gets none.
 #[derive(Default)]
@@ -23,12 +23,12 @@ pub struct Store {
     pub(super) dull: HashMap<String, u64>,
     /// How many documents were read because the columns were too far behind.
     pub(super) spent: usize,
-    /// What is counted in USED.
+    /// What is counted in base::work.
     pub(super) held: usize,
 }
 impl Drop for Store {
     fn drop(&mut self) {
-        USED.fetch_sub(self.held, Relaxed);
+        work::columns(-(self.held as isize));
     }
 }
 impl Store {
@@ -40,8 +40,7 @@ impl Store {
     }
     pub(super) fn tally(&mut self) {
         let n = self.cols.iter().map(Column::size).sum::<usize>() + self.live.capacity() * 8;
-        USED.fetch_add(n, Relaxed);
-        USED.fetch_sub(std::mem::replace(&mut self.held, n), Relaxed);
+        work::columns(n as isize - std::mem::replace(&mut self.held, n) as isize);
     }
     pub(super) fn clear(&mut self) {
         (self.cols, self.live, self.rows) = (vec![], vec![], 0);

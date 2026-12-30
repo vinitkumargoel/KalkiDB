@@ -8,7 +8,7 @@ use crate::types::show::json;
 use crate::language::query;
 use crate::commands::rights::On;
 use crate::commands::seen;
-use crate::base::waits;
+use crate::commands::waiting;
 use crate::storage::txn;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
@@ -105,7 +105,7 @@ fn op_doc(i: &OpInfo, me: &str, o: &mut Vec<u8>) {
         o.str("queryShapeHash", &s);
     }
     o.doc("locks", EMPTY);
-    let locked = waits::put_now(&i.waits, o);
+    let locked = waiting::put_now(&i.waits, o);
     o.bool("waitingForLock", locked);
     o.doc("lockStats", EMPTY);
     o.bool("waitingForFlowControl", false);

@@ -1,8 +1,6 @@
 //! What commands waited for, who held them up, and how long the server's own work takes. The clock is read only once
 //! something has to wait or such work begins, so a command that never waits costs next to nothing here.
-use crate::types::bson::*;
 use crate::base::clock::now_ms;
-use crate::commands::server;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex};
@@ -54,15 +52,22 @@ pub enum Work {
 const WORKS: [&str; 7] = ["cleaning", "expiry", "indexBuild", "diskFlush", "catalogSave", "memoryReturn", "compression"];
 
 // Who holds a lock is kept as a number: 0 for nobody known, READS, then the kinds of work, then the commands.
+/// Such a number, taken apart.
+pub enum Holder {
+    Reads,
+    Work(&'static str),
+    /// The number that begin() was told.
+    Command(usize),
+}
 const READS: u32 = 1;
 const FIRST_WORK: u32 = 2;
 const FIRST_COMMAND: u32 = 16;
-fn name_of(code: u32) -> Option<&'static str> {
+fn holder(code: u32) -> Option<Holder> {
     match code {
         0 => None,
-        READS => Some("reads"),
-        FIRST_WORK..FIRST_COMMAND => WORKS.get((code - FIRST_WORK) as usize).copied(),
-        _ => server::names().get((code - FIRST_COMMAND) as usize).copied(),
+        READS => Some(Holder::Reads),
+        FIRST_WORK..FIRST_COMMAND => WORKS.get((code - FIRST_WORK) as usize).map(|w| Holder::Work(w)),
+        _ => Some(Holder::Command((code - FIRST_COMMAND) as usize)),
     }
 }
 
@@ -119,17 +124,17 @@ thread_local! {
     static LAST: Cell<Last> = const { Cell::new(None) };
     static SHOWN: RefCell<Option<Arc<Now>>> = const { RefCell::new(None) };
     static HELD: Cell<Held> = const { Cell::new(None) };
-    static TAIL: RefCell<Option<Tail>> = const { RefCell::new(None) };
 }
 /// What this thread does, for those who will have to wait for it.
 #[inline]
 pub fn doing() -> u32 {
     DOING.get()
 }
-/// Starts the account of a command, and says how long it had waited before it came to this thread.
+/// Starts the account of a command, and says how long it had waited before it came to this thread. `command`: a number that stands
+/// for its name, if it has one.
 #[inline]
-pub fn begin(name: &str) -> Duration {
-    DOING.set(server::hot(name).map_or(0, |i| FIRST_COMMAND + i as u32));
+pub fn begin(command: Option<usize>) -> Duration {
+    DOING.set(command.map_or(0, |i| FIRST_COMMAND + i as u32));
     SERVES.set(true);
     let before = BEFORE.replace(Duration::ZERO);
     if before.is_zero() {
@@ -252,113 +257,74 @@ pub fn resume(h: &Held) {
 /// It got through.
 pub fn released(h: &Held) {
     if let Some((why, since)) = h {
-        waited(*why, *since, None, false);
+        waited(*why, *since);
     }
 }
 
-/// Adds what the running command has waited for, if anything. `part`: only what no earlier part of it has told.
-pub fn put(o: &mut Vec<u8>, part: bool) {
+/// A reply has waited for this until now, on no thread of its command's. Gives how long.
+pub fn waited(why: Why, since: Instant) -> Duration {
+    let took = since.elapsed();
+    count(why, true, took, took);
+    took
+}
+
+// ---- what is told of it ----
+
+/// One reason to wait: what the reports call it, for how many microseconds, and who was in the way most of them.
+pub struct Waited {
+    pub why: &'static str,
+    pub micros: u64,
+    pub by: Option<Holder>,
+}
+pub fn name(why: Why) -> &'static str {
+    WHYS[why as usize].1
+}
+/// What the running command has waited for. `part`: only what no earlier part of it has told. None: it has not waited.
+pub fn account(part: bool) -> Option<impl Iterator<Item = Waited>> {
     if !ANY.get() {
-        return;
+        return None;
     }
     let (told, a) = (if part { TOLD.get() } else { [0; WHYS.len()] }, MINE.with_borrow(|a| *a));
     if part {
         TOLD.set(a.micros);
     }
-    put_waits(o, &std::array::from_fn(|i| (a.micros[i] - told[i], a.by[i].0)));
+    let one = move |(i, w): (usize, &(Why, &'static str))| Waited { why: w.1, micros: a.micros[i] - told[i], by: holder(a.by[i].0) };
+    Some(WHYS.iter().enumerate().map(one).filter(|w| w.micros > 0))
 }
-fn put_waits(o: &mut Vec<u8>, all: &[(u64, u32); WHYS.len()]) {
-    if all.iter().all(|x| x.0 == 0) {
-        return;
-    }
-    let d = o.begin_el(DOC, b"waits");
-    for ((_, name), (micros, by)) in WHYS.iter().zip(all).filter(|x| x.1.0 > 0) {
-        let w = o.begin_el(DOC, name.as_bytes());
-        o.i64("micros", *micros as i64);
-        if let Some(by) = name_of(*by) {
-            o.str("by", by);
-        }
-        o.end(w);
-    }
-    o.end(d);
-}
-/// Adds what a listed command waits for now, and says whether that is a lock of any kind.
-pub fn put_now(n: &Now, o: &mut Vec<u8>) -> bool {
-    let Some((why, by, since)) = *n.0.lock().unwrap() else { return false };
-    let d = o.begin_el(DOC, b"waitingFor");
-    o.str("reason", WHYS[why as usize].1);
-    if let Some(by) = name_of(by) {
-        o.str("by", by);
-    }
-    o.i64("micros", since.elapsed().as_micros() as i64);
-    o.end(d);
-    matches!(why, Collection | Catalog | Transaction | Fsync)
-}
-/// All waits since the start.
-pub fn put_totals(o: &mut Vec<u8>) {
-    for ((_, name), t) in WHYS.iter().zip(&TOTALS) {
-        let d = o.begin_el(DOC, name.as_bytes());
-        o.i64("count", t.count.load(Relaxed) as i64);
-        o.i64("totalMicros", t.micros.load(Relaxed) as i64);
-        o.i64("longestMicros", t.longest.load(Relaxed) as i64);
-        o.end(d);
+impl Now {
+    /// What the command waits for now, and whether that is a lock of any kind.
+    pub fn get(&self) -> Option<(Waited, bool)> {
+        let (why, by, since) = (*self.0.lock().unwrap())?;
+        let w = Waited { why: name(why), micros: since.elapsed().as_micros() as u64, by: holder(by) };
+        Some((w, matches!(why, Collection | Catalog | Transaction | Fsync)))
     }
 }
-
-// ---- replies that wait ----
-
-/// A command that is done, but whose reply waits until its write is safe.
-pub struct Tail {
-    pub name: String,
-    pub ns: String,
-    pub who: Arc<crate::commands::cmd::Who>,
+/// All waits since the start for one reason.
+pub struct Sum {
+    pub why: &'static str,
+    pub count: u64,
+    pub micros: u64,
+    pub longest: u64,
 }
-/// Leaves word of the command for whoever holds its reply back.
-pub fn set_tail(t: Tail) {
-    TAIL.set(Some(t));
-}
-pub fn tail() -> Option<Tail> {
-    TAIL.take()
-}
-/// Such a wait is over. `tell`: the command may go on the list of slow ones.
-pub fn waited(why: Why, since: Instant, t: Option<&Tail>, tell: bool) {
-    let took = since.elapsed();
-    count(why, true, took, took);
-    if let Some(t) = t.filter(|_| tell && crate::commands::recent::is_slow(took)) {
-        let mut o = vec![];
-        let d = o.begin();
-        o.str("op", "command");
-        o.str("ns", &t.ns);
-        let c = o.begin_el(DOC, b"command");
-        o.str(&t.name, t.ns.split_once('.').map_or("", |n| n.1));
-        o.end(c);
-        o.i64("millis", took.as_millis() as i64);
-        o.i64("micros", took.as_micros() as i64);
-        let mut all = [(0, 0); WHYS.len()];
-        all[why as usize].0 = took.as_micros() as u64;
-        put_waits(&mut o, &all);
-        o.date("ts", now_ms());
-        o.str("client", t.who.addr.rsplit_once(':').map_or("", |x| x.0));
-        o.end(d);
-        crate::commands::diary::slow(&o, None, 0);
-        crate::commands::recent::add(o.into());
-    }
+pub fn totals() -> impl Iterator<Item = Sum> {
+    WHYS.iter().zip(&TOTALS).map(|((_, why), t)| Sum { why, count: t.count.load(Relaxed), micros: t.micros.load(Relaxed), longest: t.longest.load(Relaxed) })
 }
 
 // ---- the server's own work ----
 
+/// How often one kind of work ran and how long it took.
 #[derive(Clone, Copy)]
-struct Did {
-    runs: u64,
-    micros: u64,
+pub struct Did {
+    pub runs: u64,
+    pub micros: u64,
     /// Microseconds, and when it ended.
-    longest: (u64, i64),
-    last: (u64, i64),
-    running: u32,
+    pub longest: (u64, i64),
+    pub last: (u64, i64),
+    pub running: u32,
 }
 const NEVER: Did = Did { runs: 0, micros: 0, longest: (0, 0), last: (0, 0), running: 0 };
 static DID: [Mutex<Did>; WORKS.len()] = [const { Mutex::new(NEVER) }; WORKS.len()];
-/// See embed::renew. The threads that were at work are not in this process.
+/// See fork::renew. The threads that were at work are not in this process.
 #[cfg(feature = "embed")]
 pub fn forked() {
     for d in &DID {
@@ -386,22 +352,9 @@ impl Drop for Doing {
         }
     }
 }
-/// How often each kind of work ran and how long it took.
-pub fn put_work(o: &mut Vec<u8>) {
-    for (name, d) in WORKS.iter().zip(&DID) {
-        let d = *d.lock().unwrap();
-        let x = o.begin_el(DOC, name.as_bytes());
-        o.i64("runs", d.runs as i64);
-        o.i32("running", d.running as i32);
-        o.i64("totalMicros", d.micros as i64);
-        o.i64("longestMicros", d.longest.0 as i64);
-        o.i64("lastMicros", d.last.0 as i64);
-        if d.runs > 0 {
-            o.date("longestAt", d.longest.1);
-            o.date("lastAt", d.last.1);
-        }
-        o.end(x);
-    }
+/// Each kind of work by its name.
+pub fn works() -> impl Iterator<Item = (&'static str, Did)> {
+    WORKS.iter().zip(&DID).map(|(name, d)| (*name, *d.lock().unwrap()))
 }
 
 #[cfg(test)]
@@ -410,13 +363,14 @@ mod tests {
     #[test]
     fn names_stand_where_their_reasons_do() {
         WHYS.iter().enumerate().for_each(|(i, w)| assert_eq!(w.0 as usize, i));
-        assert_eq!(name_of(FIRST_WORK + Work::Trim as u32), Some("memoryReturn"));
-        assert_eq!(name_of(FIRST_WORK + Work::Compress as u32), Some("compression"));
+        let named = |w: Work, name| assert!(matches!(holder(FIRST_WORK + w as u32), Some(Holder::Work(n)) if n == name));
+        named(Work::Trim, "memoryReturn");
+        named(Work::Compress, "compression");
         assert!(FIRST_WORK as usize + WORKS.len() <= FIRST_COMMAND as usize);
-        begin("delete");
-        assert_eq!(name_of(doing()), Some("delete"));
-        begin("aggregate");
-        assert_eq!(name_of(doing()), Some("aggregate"));
+        begin(Some(7));
+        assert!(matches!(holder(doing()), Some(Holder::Command(7))));
+        begin(None);
+        assert!(holder(doing()).is_none());
     }
     #[test]
     fn the_one_most_in_the_way_is_named() {
@@ -427,7 +381,7 @@ mod tests {
     }
     #[test]
     fn slices_of_a_wait_are_one_and_go_along() {
-        begin("find");
+        begin(Some(1));
         for _ in 0..3 {
             let w = wait(Collection, FIRST_WORK, false);
             std::thread::sleep(Duration::from_millis(5));
@@ -437,20 +391,15 @@ mod tests {
         assert!(waited >= 15_000 && TOTALS[0].longest.load(Relaxed) >= waited, "{waited}");
         let m = leave();
         assert!(LAST.get().is_none(), "the next command's waits are its own");
-        begin("ping");
-        let mut o = vec![];
-        put(&mut o, false);
-        assert!(o.is_empty());
+        begin(None);
+        assert!(account(false).is_none());
         std::thread::sleep(Duration::from_millis(3));
         m.arrive();
-        assert!(begin("find") >= Duration::from_millis(18));
-        let d = o.begin();
-        put(&mut o, true);
-        o.end(d);
-        assert_eq!(get_path(&o, b"waits.collectionLock.by").and_then(|e| e.as_str()), Some("cleaning"));
-        assert!(get_path(&o, b"waits.freeThread.micros").and_then(|e| e.as_i64()) >= Some(3000));
-        let mut o = vec![];
-        put(&mut o, true);
-        assert!(o.is_empty(), "told twice");
+        assert!(begin(Some(1)) >= Duration::from_millis(18));
+        let told: Vec<Waited> = account(true).unwrap().collect();
+        let of = |why| told.iter().find(|w| w.why == why).unwrap();
+        assert!(matches!(of("collectionLock").by, Some(Holder::Work("cleaning"))));
+        assert!(of("freeThread").micros >= 3000);
+        assert_eq!(account(true).unwrap().count(), 0, "told twice");
     }
 }

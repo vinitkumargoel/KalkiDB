@@ -62,7 +62,7 @@ pub use history::{Point, Points, Snap};
 pub use known::sign;
 pub use map::{place_of, prefetch};
 pub use memory::{Asked, ago, ask, fetch, in_memory, millis, miss, missed, paced};
-pub use packed::{alone, held, let_go};
+pub use packed::alone;
 pub use patch::{LEAST, Patched, Tells, over_any};
 pub use record::{Place, Rec, Stamp, rec_size};
 pub use recover::{readable, settle};
@@ -85,6 +85,11 @@ use std::sync::{Arc, Condvar, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 use std::time::{Duration, Instant};
 
+/// Names a place in the log for whoever reads that it can't be read.
+#[cfg(feature = "embed")]
+fn unreadable(off: u64) -> String {
+    format!("the data file {:05}.seg cannot be read at byte {}", off / SEG, off % SEG)
+}
 /// Small in crash tests, so that segments fill, get cleaned and are reused quickly.
 pub const SEG: u64 = if cfg!(feature = "tiny-segments") { 1 << 20 } else { 64 << 20 };
 const SLOTS: usize = 8192; // 512 GB

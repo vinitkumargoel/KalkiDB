@@ -18,7 +18,7 @@ use crate::commands::table::{self, ADMIN, Command, ENDS_WITH_CLIENT, NO_DISK, QU
 use crate::engine::exec::{self, Run};
 use crate::language::expr;
 use crate::network::news::News;
-use crate::replication::member::Owed;
+use crate::commands::owed::Owed;
 use crate::sharding::mesh;
 use crate::storage::store::USED;
 use crate::types::bson::*;

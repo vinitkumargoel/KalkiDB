@@ -397,6 +397,7 @@ impl Repl {
     }
     /// For a database inside an application: makes it the primary of a set in which it is alone, which needs no thread that
     /// looks after it. A server that is started with the same name and MongoDB's port can go on with the data.
+    #[cfg(feature = "embed")]
     pub fn alone(&self, srv: &Server) -> Res<()> {
         {
             let mut st = self.lock();
@@ -420,7 +421,7 @@ impl Repl {
         if !self.stand(srv, true, "it is alone") {
             return err(NOT_PRIMARY, format!("the configuration of the replica set '{}' does not let its only member be primary", self.name));
         }
-        crate::pipeline::out::sweep(&srv.db);
+        crate::pipeline::stages::out::sweep(&srv.db);
         Ok(())
     }
     /// Begins a set that has never been one.
@@ -440,7 +441,7 @@ impl Repl {
         for (name, f) in [("copy", Repl::follow as fn(&Repl, &Arc<Server>)), ("report", |r, s| r.report(s)), ("watch", |r, s| r.watch(s))] {
             let srv = srv.clone();
             let t = std::thread::Builder::new().name(name.into()).stack_size(8 << 20).spawn(move || {
-                let _vital = crate::network::net::Vital("replication");
+                let _vital = crate::base::threads::Vital("replication");
                 f(srv.repl.as_ref().unwrap(), &srv)
             });
             t.expect("a thread for replication");
@@ -451,7 +452,7 @@ impl Repl {
             }
             if self.sweep.swap(false, AcqRel) {
                 let srv = srv.clone();
-                _ = std::thread::Builder::new().name("sweep".into()).spawn(move || crate::pipeline::out::sweep(&srv.db));
+                _ = std::thread::Builder::new().name("sweep".into()).spawn(move || crate::pipeline::stages::out::sweep(&srv.db));
             }
             let wait = self.look(srv);
             let st = self.lock();

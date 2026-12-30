@@ -1,7 +1,9 @@
 //! What the operating system does for the database: its calls stand here and nowhere else, except for the handlers of signals, which
-//! stay beside what they guard (fail.rs, log/signal.rs, main.rs), and fork (embed.rs).
+//! stay beside what they guard (fail.rs, log/signal.rs, startup/signals.rs, diary/crash.rs). fault.rs has what the first two share.
 //!
 //! There is a file for each system, with the same functions. unix.rs has those that Linux and macOS share.
+#[cfg(unix)]
+pub mod fault;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -18,8 +20,6 @@ pub use mac::*;
 mod windows;
 #[cfg(windows)]
 pub use windows::*;
-/// How much a thread of the pool, or one that works beside it, gives way to the others, see patient(), as nice(1) counts it.
-pub const NICE: i32 = 5;
 /// Can a page of a file that is shown become our own copy, and go back to showing the file?
 #[cfg(target_os = "linux")]
 pub const OWN_PAGES: bool = true;
@@ -41,6 +41,8 @@ pub use pages::*;
 /// The terminal of `kalkidb shell`
 #[cfg(not(feature = "embed"))]
 pub mod terminal;
+/// How much a thread for long commands gives way to the others, as nice(1) counts it: see patient().
+pub const NICE: i32 = 5;
 #[cfg(windows)]
 /// What the system maps and reads at a time.
 pub const PAGE: usize = 4096;

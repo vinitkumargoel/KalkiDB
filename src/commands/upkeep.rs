@@ -316,7 +316,7 @@ fn file_md5(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         Some(_) => return err(INVALID_NAMESPACE, "'root' must be of type String"),
     };
     let name = format!("{root}.chunks");
-    crate::pipeline::stage::named("filemd5", &name, &crate::pipeline::stage::At { db: cx.db, coll: None })?;
+    crate::pipeline::parse::named("filemd5", &name, &crate::pipeline::parse::At { db: cx.db, coll: None })?;
     cx.need(On::Ns(cx.db, &name), "find")?;
     let (mut m, mut n) = (Md5::new(), 0);
     if let Some(s) = get(cx.body, b"md5state") {

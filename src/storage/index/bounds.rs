@@ -1,7 +1,7 @@
 //! Which keys of an index can belong to documents that meet a condition.
 use super::Index;
 use crate::language::query::{Cmp, M, P, Path};
-use crate::regexes::regex::Regex;
+use crate::regexes::Regex;
 use crate::types::bson::*;
 use crate::types::collation::{self, Rule};
 

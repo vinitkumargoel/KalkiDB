@@ -209,7 +209,7 @@ impl Recovery {
             return Err(log.beyond(&log.path(f.slot)));
         }
         #[cfg(feature = "embed")]
-        crate::base::fail::watch(log.base, SEG as usize * log.slots);
+        crate::base::fail::watch(log.base, SEG as usize * log.slots, super::unreadable);
         let list = read_list(&log.dir)?;
         if list.is_none() && found.values().any(|f| f.head.listed) {
             return Err(io::Error::other(format!("the file \"list\" is missing, which says what data files there have to be: some of those may be missing too. {RESTORE}")));

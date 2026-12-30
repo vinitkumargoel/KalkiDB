@@ -1,24 +1,6 @@
 # Uses that go up, against the order of the layers (docs/architecture.md), one section for each folder.
 # This list may only get shorter: take out the lines of what you have turned around, and add none.
 
-## base
-base::compress -> types::bson
-base::crew -> network::net
-base::fail -> storage::log
-base::own -> commands::seen
-base::own -> commands::state
-base::own -> storage::gate
-base::pack -> types::bson
-base::runs -> storage::log
-base::waits -> commands::cmd
-base::waits -> commands::diary
-base::waits -> commands::recent
-base::waits -> commands::server
-base::waits -> types::bson
-base::work -> network::net
-base::work -> storage::cols
-base::work -> storage::log
-
 ## types
 types::convert_bin -> language::acc
 types::convert_bin -> language::convert
@@ -26,51 +8,18 @@ types::convert_bin -> language::ops
 types::json_text -> language::convert
 types::sum -> language::expr
 
-## regexes
-regexes::regex -> language::string
-
 ## language
 language::acc -> engine::exec
-language::acc_parse -> pipeline::stage
-language::js_use -> pipeline::stage
 language::meta -> engine::exec
-language::meta -> pipeline::agg
-language::meta -> pipeline::stage
 language::meta -> storage::index
-language::project -> pipeline::optimize
 language::query -> engine::search
 language::query -> sharding::shard
-language::slots -> pipeline::agg
-language::update -> pipeline::agg
 language::update -> storage::log
 
 ## storage
 storage::options -> replication::repl
 
 ## engine
-engine::gather -> pipeline::agg
-engine::gather -> pipeline::groups
-engine::join -> pipeline::agg
-
-## pipeline
-pipeline::agg -> commands::cmd
-pipeline::agg -> commands::follow
-pipeline::agg -> sharding::router
-pipeline::agg -> sharding::shard
-pipeline::fusion -> sharding::router
-pipeline::graph -> sharding::afar
-pipeline::graph -> sharding::router
-pipeline::info -> commands::admin
-pipeline::info -> commands::cmd
-pipeline::info -> commands::server
-pipeline::info -> replication::repl
-pipeline::info -> sharding::router
-pipeline::merge -> commands::cmd
-pipeline::merge -> sharding::afar
-pipeline::merge -> sharding::router
-pipeline::out -> commands::cmd
-pipeline::out -> sharding::afar
-pipeline::stage -> commands::status
 
 ## commands
 commands::analyze -> replication::repl
@@ -79,11 +28,9 @@ commands::analyze -> sharding::cluster
 commands::analyze -> sharding::mesh
 commands::analyze -> sharding::router
 commands::bulk -> sharding::router
-commands::cmd -> doors::changes
 commands::cmd -> network::news
 commands::cmd -> network::tls
 commands::cmd -> network::unread
-commands::cmd -> replication::member
 commands::cmd -> replication::pull
 commands::cmd -> replication::repl
 commands::cmd -> sharding::across
@@ -91,18 +38,11 @@ commands::cmd -> sharding::afar
 commands::cmd -> sharding::mesh
 commands::cmd -> sharding::router
 commands::cmd -> sharding::shard
-commands::follow -> sharding::flow
-commands::follow -> sharding::router
 commands::mapreduce -> sharding::afar
 commands::mapreduce -> sharding::router
 commands::session -> sharding::router
 
 ## network
-network::net -> replication::member
-network::net -> sharding::balance
-network::net -> sharding::cluster
-network::net -> sharding::router
-network::net -> sharding::shard
 network::peer -> replication::config
 
 ## replication

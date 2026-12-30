@@ -1,0 +1,153 @@
+//! What the dashboard shows of the trail, and what a person decides there about changes that wait.
+use super::make::{Change, make};
+use super::trail::{MAX_DOC, array, boot, days, list, rows, set, text, tidy};
+use crate::base::clock::now_ms;
+use crate::base::err::*;
+use crate::commands::cmd::{Server, Session};
+use crate::commands::rights::On;
+use crate::commands::trail::{CHANGES, WRITES};
+use crate::doors::agents::tools::short;
+use crate::doors::agents::{Agent, Mode};
+use crate::doors::run;
+use crate::types::bson::*;
+
+/// The right that the user who approves a change needs for it.
+fn right(act: &str) -> &'static str {
+    match act {
+        "insert" => "insert",
+        "update" => "update",
+        "delete" => "remove",
+        "create collection" => "createCollection",
+        "create index" => "createIndex",
+        "drop index" => "dropIndex",
+        _ => "dropCollection",
+    }
+}
+/// What the page wants to know of the trail, or decides. `by`: who has signed in.
+pub fn manage(srv: &Server, sess: &mut Session, by: &str, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
+    tidy(srv)?;
+    match opt_str(body, "do").unwrap_or("") {
+        "writes" => put_writes(srv, body, o),
+        "write" => put_write(srv, sess, body, o),
+        "approve" => decide(srv, sess, by, body, true, o),
+        "refuse" => decide(srv, sess, by, body, false, o),
+        _ => bad("The page asks for something that this server doesn't know."),
+    }
+}
+fn by_id(id: &str) -> Vec<u8> {
+    doc(|o| o.str("_id", id))
+}
+/// The latest changes, without their documents.
+fn put_writes(srv: &Server, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
+    let q = doc(|o| {
+        for k in ["agent", "state"] {
+            if let Some(v) = opt_str(body, k) {
+                o.str(k, v);
+            }
+        }
+    });
+    // what was asked for may be long, and is shown one by one
+    let all = list(srv, WRITES, &q, &["run", "boot", "asked", "sample"], &doc(|o| o.i32("at", -1)), 0, opt_int(body, "most", 100).clamp(1, 1000))?;
+    o.raw(ARRAY, b"writes", &array(all));
+    o.int("days", days());
+    Ok(())
+}
+/// One change with the documents that it is about.
+fn put_write(srv: &Server, sess: &mut Session, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
+    let id = opt_str(body, "write").unwrap_or("");
+    let all = list(srv, WRITES, &by_id(id), &["run", "boot"], EMPTY, 0, 1)?;
+    let Some(d) = all.first() else { return bad("The trail has no such change.") };
+    // whoever may not read the collection doesn't get to read it here
+    if let (Some(db), Some(coll)) = (opt_str(d, "db"), opt_str(d, "coll"))
+        && !run::with_rights(srv, sess, body, "admin", |cx| Ok(cx.may(&On::Ns(db, coll), "find")))?
+    {
+        o.doc("write", &doc(|o| iter(d).filter(|e| !matches!(e.key, b"asked" | b"sample")).for_each(|e| o.el(&e))));
+        o.bool("closed", true);
+        return Ok(());
+    }
+    o.doc("write", d);
+    put_documents(srv, id, opt_int(body, "skip", 0).max(0), o)
+}
+/// Up to 20 of its documents, as they were before and after.
+fn put_documents(srv: &Server, id: &str, skip: i64, o: &mut Vec<u8>) -> Res<()> {
+    // as JSON, so that nothing gets lost on the way to a person
+    let all = list(srv, CHANGES, &rows(id, |_| {}), &[], &doc(|o| o.i32("n", 1)), skip, 21)?;
+    let (mut some, mut size) = (vec![], 0);
+    for d in all.iter().take(20) {
+        size += d.len();
+        if size > MAX_DOC && !some.is_empty() {
+            break;
+        }
+        some.push(doc(|o| {
+            for k in ["before", "after"] {
+                if let Some(x) = get(d, k.as_bytes()) {
+                    o.str(k, &text(x.v));
+                }
+            }
+        }));
+    }
+    o.bool("more", all.len() > some.len());
+    o.raw(ARRAY, b"changes", &array(some));
+    Ok(())
+}
+/// Approves a change and makes it, or refuses it.
+fn decide(srv: &Server, sess: &mut Session, by: &str, body: &[u8], yes: bool, o: &mut Vec<u8>) -> Res<()> {
+    let id = opt_str(body, "write").unwrap_or("");
+    let all = list(srv, WRITES, &by_id(id), &["sample"], EMPTY, 0, 1)?;
+    let Some(d) = all.first() else { return bad("The trail has no such change.") };
+    may_decide(srv, sess, body, d, yes)?;
+    // of several who decide at the same moment, one finds it waiting
+    let still = doc(|o| {
+        o.str("_id", id);
+        o.str("state", "waiting");
+    });
+    let n = set(srv, WRITES, &still, |o| {
+        o.str("state", if yes { "running" } else { "refused" });
+        o.str("boot", boot());
+        o.str("by", by);
+        o.date("decided", now_ms());
+        o.date("began", now_ms());
+        if let Some(why) = opt_str(body, "why").filter(|w| !yes && !w.trim().is_empty()) {
+            o.str("why", &short(why.trim(), 500));
+        }
+    })?;
+    if n != 1 {
+        return bad("Somebody has decided about this already, or it has expired.");
+    }
+    if !yes {
+        return Ok(());
+    }
+    let of = |k: &str| opt_str(d, k).unwrap_or("");
+    let run = get(d, b"run").filter(|r| r.t == BIN).map_or(EMPTY, |r| &r.v[5..]);
+    let (made, ended) = make(srv, sess, &Change { id, db: of("db"), coll: of("coll"), act: of("act"), run, until: None });
+    ended?;
+    o.i64("done", made.done);
+    o.i64("skipped", made.skipped);
+    match made.why {
+        Some(e) => bad(format!("It was approved, but failed after {} document(s): {}", made.done, e.msg)),
+        None => Ok(()),
+    }
+}
+/// Refuses who may not decide about this change, and to approve what the agent may not do any more.
+fn may_decide(srv: &Server, sess: &mut Session, body: &[u8], d: &[u8], yes: bool) -> Res<()> {
+    let of = |k: &str| opt_str(d, k).unwrap_or("").to_string();
+    let (db, coll, act) = (of("db"), of("coll"), of("act"));
+    if yes {
+        let a = Agent::with_id(&*srv.db.catalog()?, &of("agent"))?;
+        if a.key.stopped || a.key.expired() {
+            return bad("This agent has been stopped or its key has expired, so its changes can't be approved.");
+        }
+        if a.may_change(&db, &coll, opt_int(d, "kind", 9) as usize) == Mode::Off {
+            return bad("This agent may not do that any more. Change what it may do first.");
+        }
+    }
+    // whoever approves something does it, so they need the right to, besides that to change agents. One of the two will do to refuse.
+    let may = run::with_rights(srv, sess, body, "admin", |cx| {
+        let (agents, data) = (cx.may(&On::Db("$external"), "changeCustomData"), cx.may(&On::Ns(&db, &coll), right(&act)) && cx.may(&On::Ns(&db, &coll), "find"));
+        Ok(if yes { agents && data } else { agents || data })
+    })?;
+    if !may {
+        return err(UNAUTHORIZED, format!("To decide about this, your own user needs the right to change users and to do the same in {db}.{coll}."));
+    }
+    Ok(())
+}

@@ -50,6 +50,8 @@ fn wide(p: &Path) -> Vec<u16> {
 
 // ---- errors ----
 
+/// The number of the error for a machine that is there, but has no server at that port. (libc has the one of the C library, 107.)
+pub const REFUSED: i32 = ws::WSAECONNREFUSED;
 fn is(e: &io::Error, codes: &[u32]) -> bool {
     e.raw_os_error().is_some_and(|c| codes.contains(&(c as u32)))
 }
@@ -519,6 +521,10 @@ pub fn trim_memory() {
 /// Memory that others can't have while this process does: what it would need room for in the page file.
 pub fn own_memory() -> u64 {
     used().PrivateUsage as u64
+}
+/// Room below a limit on this process's data. None: there is no such limit here.
+pub fn data_room() -> Option<u64> {
+    None
 }
 pub fn free_memory() -> Option<u64> {
     Some(status().ullAvailPhys)

@@ -2,8 +2,7 @@
 use crate::types::bson::*;
 use crate::commands::cmd::Cx;
 use crate::base::err::*;
-use crate::base::own::own;
-use super::{LIMIT, PARAMETERS, set_use};
+use super::{LIMIT, PARAMETERS, set_use, own};
 use super::system::keep;
 
 // Cluster parameters
@@ -103,7 +102,7 @@ pub(super) fn put_parameter(name: &'static str, v: Vec<u8>) {
     if name == "defaultMaxTimeMS" {
         set_use(LIMIT, opt_int(&v, "readOperations", 0) > 0);
     }
-    own().state.cluster.write().unwrap().insert(name, v);
+    own().cluster.write().unwrap().insert(name, v);
 }
 /// The table's line for a parameter.
 fn parameter(name: &str) -> Res<&'static str> {
@@ -126,7 +125,7 @@ pub(super) fn get_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         t => return wrong(t),
     }
-    let set = own().state.cluster.read().unwrap();
+    let set = own().cluster.read().unwrap();
     let a = o.begin_el(ARRAY, b"clusterParameters");
     for (i, l) in lines.into_iter().enumerate() {
         let name = l.split(' ').next().unwrap();
@@ -175,7 +174,7 @@ pub(super) fn set_parameter(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     o.raw(TS, b"clusterParameterTime", &crate::language::expr::stamp());
     iter(&v).for_each(|e| o.el(&e));
     o.end(d);
-    let _one = own().state.change.lock().unwrap();
+    let _one = own().change.lock().unwrap();
     keep(&cx.srv.db, PARAMETERS, name, Some(&o))?;
     put_parameter(name, o);
     Ok(())

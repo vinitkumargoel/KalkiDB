@@ -7,9 +7,9 @@ use crate::types::dec::Dec;
 use crate::base::err::*;
 use crate::language::expr::{self, Ex};
 use crate::language::geo::{self, Near};
-use crate::scripts::js::Func;
+use crate::scripts::function::Func;
 use crate::language::logic::Rel;
-use crate::regexes::regex::Regex;
+use crate::regexes::Regex;
 use crate::engine::search::Find;
 use crate::language::schema::{self, Schema};
 use crate::base::work;
@@ -723,6 +723,12 @@ impl M {
         self.any(&|m| matches!(m, M::Expr(e) if !e.sure()) || matches!(m, M::Where(_)))
     }
 }
+/// Is one path the other or below it?
+pub fn meet(a: &str, b: &str) -> bool {
+    let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
+    long.strip_prefix(short).is_some_and(|r| r.is_empty() || r.starts_with('.'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

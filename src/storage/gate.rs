@@ -1,7 +1,7 @@
 //! fsync with lock: writes wait outside while the files are copied, reads go on. Network threads turn writing commands away
 //! at their start; all other threads stop here, where they take a collection or the catalog to change it.
 use crate::base::err::*;
-use crate::base::own::own;
+use crate::base::own::Part;
 use crate::storage::store::Db;
 use crate::base::lock::Mutex;
 use crate::{base::fail, base::lock, base::waits, base::work};
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 /// The lock of one database.
 #[derive(Default)]
-pub struct Own {
+struct Own {
     shut: AtomicBool,
     /// How often the lock was taken.
     count: Mutex<u32>,
@@ -21,6 +21,10 @@ pub struct Own {
     taking: Mutex<()>,
     /// A counter of each network thread, and of each seat of an application: odd while it works, even while it waits for clients.
     loops: Mutex<Vec<Arc<AtomicU64>>>,
+}
+static OWN: Part<Own> = Part::new();
+fn own() -> &'static Own {
+    OWN.here()
 }
 const STEP: Duration = Duration::from_millis(100);
 
@@ -36,7 +40,7 @@ pub fn join() -> Arc<AtomicU64> {
 /// A counter for `swift`, which is forgotten once the caller drops it.
 pub fn counter() -> Arc<AtomicU64> {
     let n = Arc::new(AtomicU64::new(0));
-    let mut all = own().gate.loops.lock().unwrap();
+    let mut all = own().loops.lock().unwrap();
     all.retain(|l| Arc::strong_count(l) > 1);
     all.push(n.clone());
     n
@@ -58,7 +62,7 @@ pub fn free<T>(f: impl FnOnce() -> T) -> T {
 }
 #[inline]
 pub fn shut() -> bool {
-    own().gate.shut.load(SeqCst)
+    own().shut.load(SeqCst)
 }
 /// May this thread, which has just taken a lock to change something, go ahead? Who already holds another lock must not wait.
 /// `command`: it can do as `wait` says.
@@ -72,35 +76,35 @@ pub fn wait(command: bool) -> Res<()> {
     if FREE.get() {
         return err(OFFLOAD, "");
     }
-    let mut n = own().gate.count.lock().unwrap();
+    let mut n = own().count.lock().unwrap();
     let _wait = waits::wait(waits::Why::Fsync, 0, false);
     let mut r = Ok(());
     while r.is_ok() && shut() && !crate::base::stop::stopped() && !fail::failed() {
-        drop(own().gate.opened.wait_timeout(n, STEP).unwrap());
+        drop(own().opened.wait_timeout(n, STEP).unwrap());
         if command {
             r = work::look();
         }
-        n = own().gate.count.lock().unwrap();
+        n = own().count.lock().unwrap();
     }
     r
 }
 /// Shuts the gate, or counts one more who wants it shut, and waits until no write is under way.
 pub fn close(db: &Db, most: Option<Duration>) -> Res<u32> {
     let until = most.map(|m| Instant::now() + m);
-    let _one = own().gate.taking.lock().unwrap();
+    let _one = own().taking.lock().unwrap();
     {
-        let mut n = own().gate.count.lock().unwrap();
+        let mut n = own().count.lock().unwrap();
         if *n > 0 {
             *n += 1;
             return Ok(*n);
         }
     }
-    own().gate.shut.store(true, SeqCst);
+    own().shut.store(true, SeqCst);
     let mut look = || {
         work::look()?;
         if until.is_some_and(|u| Instant::now() >= u) { err(LOCK_TIMEOUT, "Timed out waiting for the writes under way to end") } else { Ok(()) }
     };
-    let loops = own().gate.loops.lock().unwrap().clone();
+    let loops = own().loops.lock().unwrap().clone();
     let r = loops.iter().try_for_each(|l| {
         let seen = l.load(SeqCst);
         while seen % 2 == 1 && l.load(SeqCst) == seen {
@@ -111,7 +115,7 @@ pub fn close(db: &Db, most: Option<Duration>) -> Res<u32> {
     });
     match r.and_then(|_| db.still(&mut look)) {
         Ok(()) => {
-            *own().gate.count.lock().unwrap() = 1;
+            *own().count.lock().unwrap() = 1;
             Ok(1)
         }
         Err(e) => {
@@ -121,24 +125,24 @@ pub fn close(db: &Db, most: Option<Duration>) -> Res<u32> {
     }
 }
 fn open_now() {
-    let _n = own().gate.count.lock().unwrap();
-    own().gate.shut.store(false, SeqCst);
-    own().gate.opened.notify_all();
+    let _n = own().count.lock().unwrap();
+    own().shut.store(false, SeqCst);
+    own().opened.notify_all();
 }
 /// Takes back one call of close. None: the gate is open.
 pub fn open() -> Option<u32> {
-    let mut n = own().gate.count.lock().unwrap();
+    let mut n = own().count.lock().unwrap();
     if *n == 0 {
         return None;
     }
     *n -= 1;
     if *n == 0 {
-        own().gate.shut.store(false, SeqCst);
-        own().gate.opened.notify_all();
+        own().shut.store(false, SeqCst);
+        own().opened.notify_all();
     }
     Some(*n)
 }
 /// Is the lock held?
 pub fn locked() -> bool {
-    *own().gate.count.lock().unwrap() > 0
+    *own().count.lock().unwrap() > 0
 }

@@ -10,7 +10,7 @@ use std::sync::Arc;
 /// Checks what the stages of a view on this namespace say.
 pub(super) fn view_stages(stages: &El, ns: &str) -> Res<()> {
     let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
-    crate::pipeline::stage::parse(stages, &crate::pipeline::stage::At { db, coll: Some(name) }).map(|_| ())
+    crate::pipeline::parse::parse(stages, &crate::pipeline::parse::At { db, coll: Some(name) }).map(|_| ())
 }
 /// The views of the database, with what each reads.
 fn readers(cx: &Cx) -> Res<Vec<(String, collation::Rule, Vec<String>)>> {

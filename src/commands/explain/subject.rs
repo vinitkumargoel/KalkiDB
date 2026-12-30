@@ -12,8 +12,7 @@ use crate::language::geo::Near;
 use crate::language::meta;
 use crate::language::project::Proj;
 use crate::language::query::M;
-use crate::pipeline::agg::{Agg, Env};
-use crate::pipeline::stage;
+use crate::pipeline::{agg::Agg, parse};
 use crate::storage::store::Coll;
 use crate::types::bson::*;
 use std::sync::Arc;
@@ -205,7 +204,7 @@ impl<'a> Subject<'a> {
         self.filter = self.shape.filter.doc();
         self.counted = a.counted;
         self.share_out(&a, stages, reduces);
-        if run && stage::stores(self.body).is_none() {
+        if run && parse::stores(self.body).is_none() {
             self.run_pipeline(cx, &mut a)?;
         }
         Ok(())
@@ -250,7 +249,7 @@ impl<'a> Subject<'a> {
         }
     }
     fn run_pipeline(&mut self, cx: &mut Cx, a: &mut Agg) -> Res<()> {
-        let mut env = Env::new(cx.srv, &mut cx.run, cx.db);
+        let mut env = cx.srv.env(&mut cx.run, cx.db);
         loop {
             match a.next(&mut env, 1000) {
                 Ok(None) => return Ok(()),

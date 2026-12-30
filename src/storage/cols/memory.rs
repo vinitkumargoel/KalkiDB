@@ -1,11 +1,10 @@
 //! How much memory the columns have, and may have.
 use crate::base::work;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicU64, Ordering::*};
 use std::time::Instant;
 
 /// How often a query was given columns to read.
 pub static READS: AtomicU64 = AtomicU64::new(0);
-pub(super) static USED: AtomicUsize = AtomicUsize::new(0);
 /// What all columns may hold, in bytes, and one more. 0: not decided yet.
 static LIMIT: AtomicU64 = AtomicU64::new(0);
 /// Another column wanted room.
@@ -14,12 +13,7 @@ pub fn limit(bytes: u64) {
     LIMIT.store(bytes.saturating_add(1), Relaxed);
 }
 pub fn used() -> u64 {
-    USED.load(Relaxed) as u64
-}
-/// After a fork: the columns of the other process do not count in the new one.
-#[cfg(feature = "embed")]
-pub fn forked() {
-    USED.store(0, Relaxed);
+    work::in_columns()
 }
 /// Bytes held by columns, and how many they may hold: an eighth of the memory if nothing else was said, and never more than a
 /// quarter of what the indexes leave.

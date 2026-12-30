@@ -1,5 +1,5 @@
 "use strict";
-// The dashboard's pages. Everything they show comes from the server's commands, see api() and cmd(); src/doors/web.rs answers them.
+// The dashboard's pages. Everything they show comes from the server's commands, see api() and cmd(); src/doors/dashboard answers them.
 const $ = (s, e = document) => e.querySelector(s), $$ = (s, e = document) => [...e.querySelectorAll(s)];
 const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 
