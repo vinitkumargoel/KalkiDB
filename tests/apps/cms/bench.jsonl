@@ -1,0 +1,264 @@
+{"db": "mongodb", "what": "load", "entries": 50000, "seconds": 10.373448848724365}
+{"db": "mongodb", "what": "after load", "rss": 740.7890625, "disk": 449, "data": 158.79564666748047, "storage": 56.390625, "index": 136.81640625}
+{"db": "mongodb", "what": "page with references, 3 levels", "clients": 1, "run": 0, "ops": 760.6797783544903, "calls": 2283, "p50": 1.2965569999323634, "p99": 2.0790210000996012, "again": 0}
+{"db": "mongodb", "what": "page with references, 3 levels", "clients": 8, "run": 0, "ops": 1811.7796328739169, "calls": 5440, "p50": 4.055821999827458, "p99": 9.375135000027512, "again": 0}
+{"db": "mongodb", "what": "page by its address", "clients": 1, "run": 0, "ops": 6993.92218422049, "calls": 10491, "p50": 0.13644599994222517, "p99": 0.23762399996485328, "again": 0}
+{"db": "mongodb", "what": "page by its address", "clients": 8, "run": 0, "ops": 20734.42913390643, "calls": 31111, "p50": 0.37754999993921956, "p99": 0.7968350000737701, "again": 0}
+{"db": "mongodb", "what": "filter: brand and rating", "clients": 1, "run": 0, "ops": 718.2252144965397, "calls": 1078, "p50": 1.3708629999200639, "p99": 1.821568000195839, "again": 0}
+{"db": "mongodb", "what": "filter: brand and rating", "clients": 8, "run": 0, "ops": 1784.3392317565629, "calls": 2681, "p50": 4.363715999716078, "p99": 11.087981999935437, "again": 0}
+{"db": "mongodb", "what": "filter: one of several fields", "clients": 1, "run": 0, "ops": 700.4305348135091, "calls": 1051, "p50": 1.4167799999995623, "p99": 1.6519299997526105, "again": 0}
+{"db": "mongodb", "what": "filter: one of several fields", "clients": 8, "run": 0, "ops": 1606.9513854920847, "calls": 2415, "p50": 5.039276999923459, "p99": 9.998186000302667, "again": 0}
+{"db": "mongodb", "what": "filter: mixed values of a size", "clients": 1, "run": 0, "ops": 30.582414357368297, "calls": 92, "p50": 31.841204000102152, "p99": 71.68528300007893, "again": 0}
+{"db": "mongodb", "what": "filter: mixed values of a size", "clients": 8, "run": 0, "ops": 69.8568059259558, "calls": 213, "p50": 113.99441799994747, "p99": 142.32083299975784, "again": 0}
+{"db": "mongodb", "what": "filter: field with a dot in its name", "clients": 1, "run": 0, "ops": 27.472283021452746, "calls": 83, "p50": 36.22554999992644, "p99": 41.7463100002351, "again": 0}
+{"db": "mongodb", "what": "filter: field with a dot in its name", "clients": 8, "run": 0, "ops": 56.8419248848623, "calls": 172, "p50": 140.19341499988514, "p99": 181.89848599968172, "again": 0}
+{"db": "mongodb", "what": "facets of a type", "clients": 1, "run": 0, "ops": 59.80094411030483, "calls": 180, "p50": 16.68800499965073, "p99": 24.5954269998947, "again": 0}
+{"db": "mongodb", "what": "facets of a type", "clients": 8, "run": 0, "ops": 112.3584070794351, "calls": 338, "p50": 70.61246500006746, "p99": 100.76800000024377, "again": 0}
+{"db": "mongodb", "what": "full text search", "clients": 1, "run": 0, "ops": 1.8642410276198655, "calls": 6, "p50": 536.6245700001855, "p99": 538.1859979997898, "again": 0}
+{"db": "mongodb", "what": "full text search", "clients": 8, "run": 0, "ops": 3.581588824786804, "calls": 16, "p50": 2221.164268999928, "p99": 2308.506340999884, "again": 0}
+{"db": "mongodb", "what": "newest entries through a view", "clients": 1, "run": 0, "ops": 8.282278125675823, "calls": 25, "p50": 120.46186599991415, "p99": 123.00600400021722, "again": 0}
+{"db": "mongodb", "what": "newest entries through a view", "clients": 8, "run": 0, "ops": 14.901653388071347, "calls": 48, "p50": 537.907787000222, "p99": 585.1019529995938, "again": 0}
+{"db": "mongodb", "what": "who refers to an entry", "clients": 1, "run": 0, "ops": 6820.128987633726, "calls": 10231, "p50": 0.14210900008038152, "p99": 0.18676699983188882, "again": 0}
+{"db": "mongodb", "what": "who refers to an entry", "clients": 8, "run": 0, "ops": 21604.325279384502, "calls": 32418, "p50": 0.36755199971594266, "p99": 0.6840099999863014, "again": 0}
+{"db": "mongodb", "what": "edit a field, keep the version", "clients": 1, "run": 0, "ops": 688.4206870866504, "calls": 1033, "p50": 1.1645909999060677, "p99": 2.5423259999115544, "again": 0}
+{"db": "mongodb", "what": "edit a field, keep the version", "clients": 8, "run": 0, "ops": 2945.284734109811, "calls": 4423, "p50": 2.3971609998625354, "p99": 12.289587999930518, "again": 0}
+{"db": "mongodb", "what": "edit a field with a dot in its name", "clients": 1, "run": 0, "ops": 613.1855790872738, "calls": 920, "p50": 1.6882899999473011, "p99": 2.7446179997241416, "again": 0}
+{"db": "mongodb", "what": "edit a field with a dot in its name", "clients": 8, "run": 0, "ops": 2966.620848004103, "calls": 4457, "p50": 2.4889430001167057, "p99": 5.976333000035083, "again": 0}
+{"db": "mongodb", "what": "edit blocks in a list", "clients": 1, "run": 0, "ops": 1119.6289529217336, "calls": 1680, "p50": 0.9720170000946382, "p99": 1.601704999757203, "again": 0}
+{"db": "mongodb", "what": "edit blocks in a list", "clients": 8, "run": 0, "ops": 5938.134190692659, "calls": 8914, "p50": 1.2088290000065172, "p99": 5.255537000266486, "again": 0}
+{"db": "mongodb", "what": "translate a field", "clients": 1, "run": 0, "ops": 737.6413477448223, "calls": 1107, "p50": 1.0517629998503253, "p99": 2.432423000300332, "again": 0}
+{"db": "mongodb", "what": "translate a field", "clients": 8, "run": 0, "ops": 3079.4223351194682, "calls": 4625, "p50": 2.2995059998720535, "p99": 12.488390999806143, "again": 0}
+{"db": "mongodb", "what": "create an entry", "clients": 1, "run": 0, "ops": 579.1114993550864, "calls": 869, "p50": 1.8043930003841524, "p99": 8.405780999964918, "again": 0}
+{"db": "mongodb", "what": "create an entry", "clients": 8, "run": 0, "ops": 2683.2562468641777, "calls": 4036, "p50": 2.634254999975383, "p99": 13.699626000288845, "again": 0}
+{"db": "mongodb", "what": "publish in a transaction", "clients": 1, "run": 0, "ops": 349.08908301299044, "calls": 524, "p50": 2.78036500003509, "p99": 11.866231000112748, "again": 0}
+{"db": "mongodb", "what": "publish in a transaction", "clients": 8, "run": 0, "ops": 1353.4639916552123, "calls": 2034, "p50": 5.454592000205594, "p99": 21.698210000067775, "again": 0}
+{"db": "mongodb", "what": "take a scheduled job, by time", "clients": 1, "run": 0, "ops": 1409.6529336938395, "calls": 2115, "p50": 0.739321999844833, "p99": 1.3947769998594595, "again": 0}
+{"db": "mongodb", "what": "take a scheduled job, by time", "clients": 8, "run": 0, "ops": 5401.207733914888, "calls": 8107, "p50": 1.404422000177874, "p99": 3.006439999808208, "again": 0}
+{"db": "mongodb", "what": "take a scheduled job, by time and _id", "clients": 1, "run": 0, "ops": 77.79726692973566, "calls": 117, "p50": 12.94986799985054, "p99": 14.538936000008107, "again": 0}
+{"db": "mongodb", "what": "take a scheduled job, by time and _id", "clients": 8, "run": 0, "ops": 150.8515313996155, "calls": 230, "p50": 52.131070000086766, "p99": 74.78846399999384, "again": 0}
+{"db": "mongodb", "what": "report: what is not translated", "clients": 1, "run": 0, "ops": 6.26791010087107, "calls": 19, "p50": 159.4189530001131, "p99": 162.0660010003121, "again": 0}
+{"db": "mongodb", "what": "report: what is not translated", "clients": 8, "run": 0, "ops": 11.74418142031239, "calls": 40, "p50": 677.9485060001207, "p99": 715.2226289999817, "again": 0}
+{"db": "mongodb", "what": "dashboard of all entries", "clients": 1, "run": 0, "ops": 39.433667002178986, "calls": 119, "p50": 25.55152700006147, "p99": 30.021766000118077, "again": 0}
+{"db": "mongodb", "what": "dashboard of all entries", "clients": 8, "run": 0, "ops": 84.4739954347397, "calls": 255, "p50": 97.06188899963308, "p99": 161.69067999999243, "again": 0}
+{"db": "mongodb", "what": "page with references, 3 levels", "clients": 1, "run": 1, "ops": 761.0367912143608, "calls": 2284, "p50": 1.3163169996914803, "p99": 1.9593629999690165, "again": 0}
+{"db": "mongodb", "what": "page with references, 3 levels", "clients": 8, "run": 1, "ops": 1816.775043778319, "calls": 5456, "p50": 4.284780000034516, "p99": 8.062740999775997, "again": 0}
+{"db": "mongodb", "what": "page by its address", "clients": 1, "run": 1, "ops": 7214.13347179661, "calls": 10822, "p50": 0.13535500011130353, "p99": 0.1727590001792123, "again": 0}
+{"db": "mongodb", "what": "page by its address", "clients": 8, "run": 1, "ops": 20937.379699634872, "calls": 31415, "p50": 0.37535100000241073, "p99": 0.7623679998687294, "again": 0}
+{"db": "mongodb", "what": "filter: brand and rating", "clients": 1, "run": 1, "ops": 822.379227332925, "calls": 1234, "p50": 1.2047750001329405, "p99": 1.4874710000185587, "again": 0}
+{"db": "mongodb", "what": "filter: brand and rating", "clients": 8, "run": 1, "ops": 1983.8859648263863, "calls": 2981, "p50": 4.201620999992883, "p99": 8.891652999864164, "again": 0}
+{"db": "mongodb", "what": "filter: one of several fields", "clients": 1, "run": 1, "ops": 730.3467350638967, "calls": 1096, "p50": 1.3536340002247016, "p99": 1.7170840001199394, "again": 0}
+{"db": "mongodb", "what": "filter: one of several fields", "clients": 8, "run": 1, "ops": 1658.5470564664358, "calls": 2492, "p50": 4.775072000029468, "p99": 11.093661999893811, "again": 0}
+{"db": "mongodb", "what": "filter: mixed values of a size", "clients": 1, "run": 1, "ops": 39.816059467249616, "calls": 120, "p50": 25.133399999958783, "p99": 29.641545999766095, "again": 0}
+{"db": "mongodb", "what": "filter: mixed values of a size", "clients": 8, "run": 1, "ops": 75.96408456332802, "calls": 232, "p50": 104.7518420000415, "p99": 119.20472799965864, "again": 0}
+{"db": "mongodb", "what": "filter: field with a dot in its name", "clients": 1, "run": 1, "ops": 27.896383818742706, "calls": 84, "p50": 35.92603400011285, "p99": 40.0812190000579, "again": 0}
+{"db": "mongodb", "what": "filter: field with a dot in its name", "clients": 8, "run": 1, "ops": 55.07256270898509, "calls": 168, "p50": 130.99961599982635, "p99": 226.78424299965627, "again": 0}
+{"db": "mongodb", "what": "facets of a type", "clients": 1, "run": 1, "ops": 57.638330561887756, "calls": 173, "p50": 17.353055000057793, "p99": 18.667077000372956, "again": 0}
+{"db": "mongodb", "what": "facets of a type", "clients": 8, "run": 1, "ops": 113.2737314038781, "calls": 342, "p50": 70.57514300004186, "p99": 95.70952399963062, "again": 0}
+{"db": "mongodb", "what": "full text search", "clients": 1, "run": 1, "ops": 1.7781377822652726, "calls": 6, "p50": 564.4637939999484, "p99": 567.8435820000232, "again": 0}
+{"db": "mongodb", "what": "full text search", "clients": 8, "run": 1, "ops": 3.5591640605643207, "calls": 16, "p50": 2318.942499000059, "p99": 2419.4678599997133, "again": 0}
+{"db": "mongodb", "what": "newest entries through a view", "clients": 1, "run": 1, "ops": 7.83293562994396, "calls": 24, "p50": 127.77243800019278, "p99": 130.12517000015578, "again": 0}
+{"db": "mongodb", "what": "newest entries through a view", "clients": 8, "run": 1, "ops": 14.180303693296597, "calls": 48, "p50": 561.8896510000013, "p99": 623.7010909999299, "again": 0}
+{"db": "mongodb", "what": "who refers to an entry", "clients": 1, "run": 1, "ops": 6832.143243623825, "calls": 10249, "p50": 0.14186299995344598, "p99": 0.19600999985414091, "again": 0}
+{"db": "mongodb", "what": "who refers to an entry", "clients": 8, "run": 1, "ops": 21495.780997675854, "calls": 32251, "p50": 0.3666160000648233, "p99": 0.7421410000461037, "again": 0}
+{"db": "mongodb", "what": "edit a field, keep the version", "clients": 1, "run": 1, "ops": 724.1862129763026, "calls": 1087, "p50": 1.10908999977255, "p99": 2.432554999813874, "again": 0}
+{"db": "mongodb", "what": "edit a field, keep the version", "clients": 8, "run": 1, "ops": 3031.0250580368242, "calls": 4582, "p50": 2.3247220001394453, "p99": 12.315232999753789, "again": 0}
+{"db": "mongodb", "what": "edit a field with a dot in its name", "clients": 1, "run": 1, "ops": 610.4846310348795, "calls": 916, "p50": 1.8901159996858041, "p99": 2.39167500012627, "again": 0}
+{"db": "mongodb", "what": "edit a field with a dot in its name", "clients": 8, "run": 1, "ops": 2956.0105607854325, "calls": 4439, "p50": 2.4508839996997267, "p99": 6.947300999854633, "again": 0}
+{"db": "mongodb", "what": "edit blocks in a list", "clients": 1, "run": 1, "ops": 1641.2799865781537, "calls": 2463, "p50": 0.4497219997574575, "p99": 1.6501520003657788, "again": 0}
+{"db": "mongodb", "what": "edit blocks in a list", "clients": 8, "run": 1, "ops": 5941.094284696325, "calls": 8918, "p50": 1.1870180001096742, "p99": 4.618724000010843, "again": 0}
+{"db": "mongodb", "what": "translate a field", "clients": 1, "run": 1, "ops": 644.0414052163662, "calls": 967, "p50": 1.136586000029638, "p99": 8.208056000057695, "again": 0}
+{"db": "mongodb", "what": "translate a field", "clients": 8, "run": 1, "ops": 2827.018219984787, "calls": 4303, "p50": 2.315215999715292, "p99": 17.730062999817164, "again": 0}
+{"db": "mongodb", "what": "create an entry", "clients": 1, "run": 1, "ops": 618.6139639084093, "calls": 928, "p50": 1.3869960002921289, "p99": 2.550675999827945, "again": 0}
+{"db": "mongodb", "what": "create an entry", "clients": 8, "run": 1, "ops": 2775.8356734633953, "calls": 4169, "p50": 2.7227949999542034, "p99": 6.398887000159448, "again": 0}
+{"db": "mongodb", "what": "publish in a transaction", "clients": 1, "run": 1, "ops": 365.20376141939323, "calls": 549, "p50": 2.6445080002304167, "p99": 5.185824999898614, "again": 0}
+{"db": "mongodb", "what": "publish in a transaction", "clients": 8, "run": 1, "ops": 1310.0911892352228, "calls": 1970, "p50": 5.45724199992037, "p99": 34.52171900016765, "again": 0}
+{"db": "mongodb", "what": "take a scheduled job, by time", "clients": 1, "run": 1, "ops": 1525.7594271736532, "calls": 2289, "p50": 0.4687430000558379, "p99": 1.407564999681199, "again": 0}
+{"db": "mongodb", "what": "take a scheduled job, by time", "clients": 8, "run": 1, "ops": 4387.727942631672, "calls": 6588, "p50": 1.7505539999547182, "p99": 3.663968000182649, "again": 0}
+{"db": "mongodb", "what": "take a scheduled job, by time and _id", "clients": 1, "run": 1, "ops": 70.39580066323984, "calls": 106, "p50": 14.001641000049858, "p99": 16.730696999729844, "again": 0}
+{"db": "mongodb", "what": "take a scheduled job, by time and _id", "clients": 8, "run": 1, "ops": 133.99459791451798, "calls": 203, "p50": 60.214774000087345, "p99": 94.834869999886, "again": 0}
+{"db": "mongodb", "what": "report: what is not translated", "clients": 1, "run": 1, "ops": 6.158773966826672, "calls": 19, "p50": 162.04305600012958, "p99": 164.69261599968377, "again": 0}
+{"db": "mongodb", "what": "report: what is not translated", "clients": 8, "run": 1, "ops": 11.762816123727577, "calls": 40, "p50": 687.9596520002451, "p99": 767.8978000003553, "again": 0}
+{"db": "mongodb", "what": "dashboard of all entries", "clients": 1, "run": 1, "ops": 32.910422241580335, "calls": 99, "p50": 30.85821800004851, "p99": 32.69232499997088, "again": 0}
+{"db": "mongodb", "what": "dashboard of all entries", "clients": 8, "run": 1, "ops": 81.70651376048686, "calls": 248, "p50": 98.76921999966726, "p99": 139.59925800008932, "again": 0}
+{"db": "mongodb", "what": "page with references, 3 levels", "clients": 1, "run": 2, "ops": 748.2006149472743, "calls": 2245, "p50": 1.3313489998836303, "p99": 2.0273340001040197, "again": 0}
+{"db": "mongodb", "what": "page with references, 3 levels", "clients": 8, "run": 2, "ops": 1817.496965630497, "calls": 5458, "p50": 4.248710999945615, "p99": 7.9783969999880355, "again": 0}
+{"db": "mongodb", "what": "page by its address", "clients": 1, "run": 2, "ops": 7090.354492792368, "calls": 10636, "p50": 0.1368490002278122, "p99": 0.18739600000117207, "again": 0}
+{"db": "mongodb", "what": "page by its address", "clients": 8, "run": 2, "ops": 20500.36059637142, "calls": 30759, "p50": 0.3843959998448554, "p99": 0.8012580001377501, "again": 0}
+{"db": "mongodb", "what": "filter: brand and rating", "clients": 1, "run": 2, "ops": 694.0546278833554, "calls": 1042, "p50": 1.4251600000534381, "p99": 1.813936999951693, "again": 0}
+{"db": "mongodb", "what": "filter: brand and rating", "clients": 8, "run": 2, "ops": 1690.6348767534816, "calls": 2540, "p50": 4.474053000194544, "p99": 11.055926999688381, "again": 0}
+{"db": "mongodb", "what": "filter: one of several fields", "clients": 1, "run": 2, "ops": 643.1741878050027, "calls": 966, "p50": 1.5339540000240959, "p99": 1.9522740003594663, "again": 0}
+{"db": "mongodb", "what": "filter: one of several fields", "clients": 8, "run": 2, "ops": 1537.6865804321847, "calls": 2311, "p50": 5.087856000045576, "p99": 9.205007000218757, "again": 0}
+{"db": "mongodb", "what": "filter: mixed values of a size", "clients": 1, "run": 2, "ops": 29.784622745593484, "calls": 90, "p50": 33.431366000058915, "p99": 37.01350200026354, "again": 0}
+{"db": "mongodb", "what": "filter: mixed values of a size", "clients": 8, "run": 2, "ops": 68.24094777903258, "calls": 208, "p50": 122.474482999678, "p99": 199.0216069998496, "again": 0}
+{"db": "mongodb", "what": "filter: field with a dot in its name", "clients": 1, "run": 2, "ops": 26.157893569310914, "calls": 79, "p50": 38.348288999713986, "p99": 42.93734000020777, "again": 0}
+{"db": "mongodb", "what": "filter: field with a dot in its name", "clients": 8, "run": 2, "ops": 52.85943184240823, "calls": 161, "p50": 125.81475500019224, "p99": 234.01032700030555, "again": 0}
+{"db": "mongodb", "what": "facets of a type", "clients": 1, "run": 2, "ops": 52.804989888261346, "calls": 159, "p50": 18.92079700019167, "p99": 20.43717899960029, "again": 0}
+{"db": "mongodb", "what": "facets of a type", "clients": 8, "run": 2, "ops": 96.96940336565268, "calls": 295, "p50": 81.52151500007676, "p99": 118.33225499958644, "again": 0}
+{"db": "mongodb", "what": "full text search", "clients": 1, "run": 2, "ops": 1.718267559603975, "calls": 6, "p50": 583.6629220002578, "p99": 587.240465999912, "again": 0}
+{"db": "mongodb", "what": "full text search", "clients": 8, "run": 2, "ops": 3.238094765504247, "calls": 16, "p50": 2473.1146889998854, "p99": 2504.3628200000967, "again": 0}
+{"db": "mongodb", "what": "newest entries through a view", "clients": 1, "run": 2, "ops": 7.375289410695451, "calls": 23, "p50": 135.40691000025618, "p99": 139.11516000007396, "again": 0}
+{"db": "mongodb", "what": "newest entries through a view", "clients": 8, "run": 2, "ops": 13.556298037060696, "calls": 42, "p50": 607.4468669999078, "p99": 671.6864009999881, "again": 0}
+{"db": "mongodb", "what": "who refers to an entry", "clients": 1, "run": 2, "ops": 6541.255355492964, "calls": 9812, "p50": 0.14836399986961624, "p99": 0.2107780001097126, "again": 0}
+{"db": "mongodb", "what": "who refers to an entry", "clients": 8, "run": 2, "ops": 21223.27119830134, "calls": 31844, "p50": 0.37036699995951494, "p99": 0.7192919997578429, "again": 0}
+{"db": "mongodb", "what": "edit a field, keep the version", "clients": 1, "run": 2, "ops": 676.5328968487295, "calls": 1015, "p50": 1.4054419998501544, "p99": 2.375391999976273, "again": 0}
+{"db": "mongodb", "what": "edit a field, keep the version", "clients": 8, "run": 2, "ops": 2832.581578441073, "calls": 4254, "p50": 2.461730000050011, "p99": 13.695720999749028, "again": 0}
+{"db": "mongodb", "what": "edit a field with a dot in its name", "clients": 1, "run": 2, "ops": 622.0618539872424, "calls": 934, "p50": 1.5038879996609467, "p99": 3.4880909997809795, "again": 0}
+{"db": "mongodb", "what": "edit a field with a dot in its name", "clients": 8, "run": 2, "ops": 2631.587123234887, "calls": 3952, "p50": 2.5630519999140233, "p99": 16.98532599993996, "again": 0}
+{"db": "mongodb", "what": "edit blocks in a list", "clients": 1, "run": 2, "ops": 1668.559786861085, "calls": 2503, "p50": 0.46862299996064394, "p99": 1.8631970001479203, "again": 0}
+{"db": "mongodb", "what": "edit blocks in a list", "clients": 8, "run": 2, "ops": 5437.637325748768, "calls": 8160, "p50": 1.281265999750758, "p99": 6.354060999910871, "again": 0}
+{"db": "mongodb", "what": "translate a field", "clients": 1, "run": 2, "ops": 716.7758813877693, "calls": 1076, "p50": 1.1467350000202714, "p99": 2.4732329998187197, "again": 0}
+{"db": "mongodb", "what": "translate a field", "clients": 8, "run": 2, "ops": 2980.4503385284106, "calls": 4474, "p50": 2.3419880003530125, "p99": 13.968735999696946, "again": 0}
+{"db": "mongodb", "what": "create an entry", "clients": 1, "run": 2, "ops": 479.5559226980783, "calls": 720, "p50": 1.9453920003797975, "p99": 13.059366999641497, "again": 0}
+{"db": "mongodb", "what": "create an entry", "clients": 8, "run": 2, "ops": 2555.048004276859, "calls": 3843, "p50": 2.7812270000140416, "p99": 15.157905000251048, "again": 0}
+{"db": "mongodb", "what": "publish in a transaction", "clients": 1, "run": 2, "ops": 376.8261432995065, "calls": 566, "p50": 2.3299689996747475, "p99": 10.26241800036587, "again": 0}
+{"db": "mongodb", "what": "publish in a transaction", "clients": 8, "run": 2, "ops": 1306.9206782601793, "calls": 1965, "p50": 5.522724999991624, "p99": 33.093788999849494, "again": 0}
+{"db": "mongodb", "what": "take a scheduled job, by time", "clients": 1, "run": 2, "ops": 1005.7509384215576, "calls": 1509, "p50": 0.993590999769367, "p99": 1.9233369998801209, "again": 0}
+{"db": "mongodb", "what": "take a scheduled job, by time", "clients": 8, "run": 2, "ops": 2540.6934169424476, "calls": 3816, "p50": 3.040305000013177, "p99": 6.203231000199594, "again": 0}
+{"db": "mongodb", "what": "take a scheduled job, by time and _id", "clients": 1, "run": 2, "ops": 56.13900186612553, "calls": 85, "p50": 17.956983000203763, "p99": 20.128868000028888, "again": 0}
+{"db": "mongodb", "what": "take a scheduled job, by time and _id", "clients": 8, "run": 2, "ops": 124.46026494431334, "calls": 191, "p50": 63.45833799969114, "p99": 84.40577499959545, "again": 0}
+{"db": "mongodb", "what": "report: what is not translated", "clients": 1, "run": 2, "ops": 5.924284171454054, "calls": 18, "p50": 168.52570799983368, "p99": 171.31883000001835, "again": 0}
+{"db": "mongodb", "what": "report: what is not translated", "clients": 8, "run": 2, "ops": 11.49641272936875, "calls": 37, "p50": 728.0014810003195, "p99": 901.5220950000185, "again": 0}
+{"db": "mongodb", "what": "dashboard of all entries", "clients": 1, "run": 2, "ops": 30.681592433866534, "calls": 93, "p50": 32.57807499994669, "p99": 33.76307200005613, "again": 0}
+{"db": "mongodb", "what": "dashboard of all entries", "clients": 8, "run": 2, "ops": 78.64746839097717, "calls": 242, "p50": 100.83002099963778, "p99": 130.44855599991934, "again": 0}
+{"db": "mongodb", "what": "after the work", "rss": 1488.21484375, "disk": 835}
+{"db": "mongodb", "what": "build a wildcard index", "single": true, "run": 0, "ms": 1759.892673000195}
+{"db": "mongodb", "what": "add a field to a fifth of all entries", "single": true, "run": 0, "ms": 551.3796699997329}
+{"db": "mongodb", "what": "new rule and look for what breaks it", "single": true, "run": 0, "ms": 41.95628199977364}
+{"db": "mongodb", "what": "build a wildcard index", "single": true, "run": 1, "ms": 1803.1235260000358}
+{"db": "mongodb", "what": "add a field to a fifth of all entries", "single": true, "run": 1, "ms": 562.9785870000887}
+{"db": "mongodb", "what": "new rule and look for what breaks it", "single": true, "run": 1, "ms": 39.03904299977512}
+{"db": "mongodb", "what": "build a wildcard index", "single": true, "run": 2, "ms": 1748.5918540000966}
+{"db": "mongodb", "what": "add a field to a fifth of all entries", "single": true, "run": 2, "ms": 571.7441639999379}
+{"db": "mongodb", "what": "new rule and look for what breaks it", "single": true, "run": 2, "ms": 38.998750999780896}
+{"db": "kalkidb", "what": "load", "entries": 50000, "seconds": 5.0306923389434814}
+{"db": "kalkidb", "what": "after load", "rss": 105.91015625, "disk": 200, "data": 158.79564666748047, "storage": 163.59819316864014, "index": 84.12909603118896}
+{"db": "kalkidb", "what": "page with references, 3 levels", "clients": 1, "run": 0, "ops": 11.259005303971742, "calls": 34, "p50": 82.50300899999274, "p99": 212.33936299995548, "again": 0}
+{"db": "kalkidb", "what": "page with references, 3 levels", "clients": 8, "run": 0, "ops": 18.159619229043283, "calls": 57, "p50": 399.27291799995146, "p99": 1135.5520249999245, "again": 0}
+{"db": "kalkidb", "what": "page by its address", "clients": 1, "run": 0, "ops": 9447.33928977847, "calls": 14172, "p50": 0.10418000010758988, "p99": 0.13203600019551232, "again": 0}
+{"db": "kalkidb", "what": "page by its address", "clients": 8, "run": 0, "ops": 23435.313725972264, "calls": 35162, "p50": 0.339764000273135, "p99": 0.6443030001719308, "again": 0}
+{"db": "kalkidb", "what": "filter: brand and rating", "clients": 1, "run": 0, "ops": 2400.567461086928, "calls": 3601, "p50": 0.412484000207769, "p99": 0.5113729998811323, "again": 0}
+{"db": "kalkidb", "what": "filter: brand and rating", "clients": 8, "run": 0, "ops": 7895.75300093624, "calls": 11848, "p50": 1.027631999932055, "p99": 1.615846000277088, "again": 0}
+{"db": "kalkidb", "what": "filter: one of several fields", "clients": 1, "run": 0, "ops": 2129.72749858914, "calls": 3195, "p50": 0.4655489997276163, "p99": 0.565757999993366, "again": 0}
+{"db": "kalkidb", "what": "filter: one of several fields", "clients": 8, "run": 0, "ops": 6708.733777467889, "calls": 10070, "p50": 1.2161889999333653, "p99": 1.877055000022665, "again": 0}
+{"db": "kalkidb", "what": "filter: mixed values of a size", "clients": 1, "run": 0, "ops": 97.04801803183146, "calls": 292, "p50": 10.305734000212396, "p99": 12.54464800013011, "again": 0}
+{"db": "kalkidb", "what": "filter: mixed values of a size", "clients": 8, "run": 0, "ops": 176.81915503823433, "calls": 533, "p50": 44.05345199984367, "p99": 84.63949299994056, "again": 0}
+{"db": "kalkidb", "what": "filter: field with a dot in its name", "clients": 1, "run": 0, "ops": 60.04938646592015, "calls": 181, "p50": 16.693476000000373, "p99": 21.1688179997509, "again": 0}
+{"db": "kalkidb", "what": "filter: field with a dot in its name", "clients": 8, "run": 0, "ops": 182.060349021312, "calls": 549, "p50": 43.629411999972945, "p99": 80.84209400021791, "again": 0}
+{"db": "kalkidb", "what": "facets of a type", "clients": 1, "run": 0, "ops": 112.34980282761681, "calls": 338, "p50": 8.763149999595043, "p99": 10.082397000132914, "again": 0}
+{"db": "kalkidb", "what": "facets of a type", "clients": 8, "run": 0, "ops": 225.30209439837162, "calls": 679, "p50": 34.82478199975958, "p99": 64.38278099994932, "again": 0}
+{"db": "kalkidb", "what": "full text search", "clients": 1, "run": 0, "ops": 10.804991846999627, "calls": 33, "p50": 92.40871299971332, "p99": 95.01462500020352, "again": 0}
+{"db": "kalkidb", "what": "full text search", "clients": 8, "run": 0, "ops": 21.22218860271932, "calls": 66, "p50": 377.92031400022097, "p99": 474.63553599982333, "again": 0}
+{"db": "kalkidb", "what": "newest entries through a view", "clients": 1, "run": 0, "ops": 24.448056804080462, "calls": 74, "p50": 40.76652399999148, "p99": 45.93243799990887, "again": 0}
+{"db": "kalkidb", "what": "newest entries through a view", "clients": 8, "run": 0, "ops": 45.48078163695805, "calls": 139, "p50": 177.13873999991847, "p99": 281.11693300024854, "again": 0}
+{"db": "kalkidb", "what": "who refers to an entry", "clients": 1, "run": 0, "ops": 9711.89194354438, "calls": 14568, "p50": 0.09977799982152646, "p99": 0.1279680000152439, "again": 0}
+{"db": "kalkidb", "what": "who refers to an entry", "clients": 8, "run": 0, "ops": 24184.670685587254, "calls": 36288, "p50": 0.3278290000707784, "p99": 0.6560280003213848, "again": 0}
+{"db": "kalkidb", "what": "edit a field, keep the version", "clients": 1, "run": 0, "ops": 1652.5605490268379, "calls": 2479, "p50": 0.5826029996569559, "p99": 0.9270820000892854, "again": 0}
+{"db": "kalkidb", "what": "edit a field, keep the version", "clients": 8, "run": 0, "ops": 5737.367360656835, "calls": 8611, "p50": 1.3711500000681554, "p99": 2.164272999834793, "again": 0}
+{"db": "kalkidb", "what": "edit a field with a dot in its name", "clients": 1, "run": 0, "ops": 1639.08505248149, "calls": 2459, "p50": 0.590163000197208, "p99": 0.9243899999091809, "again": 0}
+{"db": "kalkidb", "what": "edit a field with a dot in its name", "clients": 8, "run": 0, "ops": 5800.765704556011, "calls": 8707, "p50": 1.3484950000020035, "p99": 2.1386089997577074, "again": 0}
+{"db": "kalkidb", "what": "edit blocks in a list", "clients": 1, "run": 0, "ops": 3574.1133469899546, "calls": 5362, "p50": 0.29425900038404507, "p99": 0.4836060002162412, "again": 0}
+{"db": "kalkidb", "what": "edit blocks in a list", "clients": 8, "run": 0, "ops": 13385.418955982066, "calls": 20085, "p50": 0.5790650002381881, "p99": 1.0647999997672741, "again": 0}
+{"db": "kalkidb", "what": "translate a field", "clients": 1, "run": 0, "ops": 1610.5573584251329, "calls": 2416, "p50": 0.6022439997650508, "p99": 0.96149000000878, "again": 0}
+{"db": "kalkidb", "what": "translate a field", "clients": 8, "run": 0, "ops": 5760.548635780927, "calls": 8646, "p50": 1.3590739999926882, "p99": 2.1783540000797075, "again": 0}
+{"db": "kalkidb", "what": "create an entry", "clients": 1, "run": 0, "ops": 1611.6083340417943, "calls": 2418, "p50": 0.6092999997235893, "p99": 0.9258110003429465, "again": 0}
+{"db": "kalkidb", "what": "create an entry", "clients": 8, "run": 0, "ops": 5413.728777307629, "calls": 8125, "p50": 1.447011999971437, "p99": 2.3774620003678137, "again": 0}
+{"db": "kalkidb", "what": "publish in a transaction", "clients": 1, "run": 0, "ops": 954.4372906393295, "calls": 1432, "p50": 1.0370229997533897, "p99": 1.3678380000783363, "again": 0}
+{"db": "kalkidb", "what": "publish in a transaction", "clients": 8, "run": 0, "ops": 2920.1213319824974, "calls": 4388, "p50": 2.704400999846257, "p99": 4.070308999871486, "again": 0}
+{"db": "kalkidb", "what": "take a scheduled job, by time", "clients": 1, "run": 0, "ops": 5727.678632329748, "calls": 8592, "p50": 0.1615969999875233, "p99": 0.2953949997390737, "again": 0}
+{"db": "kalkidb", "what": "take a scheduled job, by time", "clients": 8, "run": 0, "ops": 19637.38510410447, "calls": 29470, "p50": 0.37871999984417926, "p99": 0.8763320001889952, "again": 0}
+{"db": "kalkidb", "what": "take a scheduled job, by time and _id", "clients": 1, "run": 0, "ops": 5703.211862184281, "calls": 8555, "p50": 0.16307499981849105, "p99": 0.2791990000332589, "again": 0}
+{"db": "kalkidb", "what": "take a scheduled job, by time and _id", "clients": 8, "run": 0, "ops": 20465.539972929604, "calls": 30709, "p50": 0.3662509998321184, "p99": 0.8144030002767977, "again": 0}
+{"db": "kalkidb", "what": "report: what is not translated", "clients": 1, "run": 0, "ops": 9.064685247080677, "calls": 28, "p50": 110.34125200012568, "p99": 113.79409200026203, "again": 0}
+{"db": "kalkidb", "what": "report: what is not translated", "clients": 8, "run": 0, "ops": 17.122749232546056, "calls": 56, "p50": 461.0365860003185, "p99": 626.5108930001588, "again": 0}
+{"db": "kalkidb", "what": "dashboard of all entries", "clients": 1, "run": 0, "ops": 165.55663250941623, "calls": 497, "p50": 5.751890999817988, "p99": 6.83067599993592, "again": 0}
+{"db": "kalkidb", "what": "dashboard of all entries", "clients": 8, "run": 0, "ops": 341.21162002655245, "calls": 1026, "p50": 22.627016000114963, "p99": 53.42750400041041, "again": 0}
+{"db": "kalkidb", "what": "page with references, 3 levels", "clients": 1, "run": 1, "ops": 10.326639805296898, "calls": 31, "p50": 99.74681299991062, "p99": 202.2938149998481, "again": 0}
+{"db": "kalkidb", "what": "page with references, 3 levels", "clients": 8, "run": 1, "ops": 26.985503941248343, "calls": 84, "p50": 298.1287840002551, "p99": 912.8326000000015, "again": 0}
+{"db": "kalkidb", "what": "page by its address", "clients": 1, "run": 1, "ops": 9452.391724318575, "calls": 14179, "p50": 0.10414000007585855, "p99": 0.13159399986761855, "again": 0}
+{"db": "kalkidb", "what": "page by its address", "clients": 8, "run": 1, "ops": 22756.9937500124, "calls": 34145, "p50": 0.34763499979817425, "p99": 0.7344880000346166, "again": 0}
+{"db": "kalkidb", "what": "filter: brand and rating", "clients": 1, "run": 1, "ops": 2686.9169362365674, "calls": 4031, "p50": 0.3685269998641161, "p99": 0.43117499990330543, "again": 0}
+{"db": "kalkidb", "what": "filter: brand and rating", "clients": 8, "run": 1, "ops": 8320.695271389659, "calls": 12487, "p50": 0.9388670000589627, "p99": 1.575268000124197, "again": 0}
+{"db": "kalkidb", "what": "filter: one of several fields", "clients": 1, "run": 1, "ops": 2333.959192989472, "calls": 3501, "p50": 0.4235940000398841, "p99": 0.5059810000602738, "again": 0}
+{"db": "kalkidb", "what": "filter: one of several fields", "clients": 8, "run": 1, "ops": 6826.293148936475, "calls": 10248, "p50": 1.1841549999189738, "p99": 1.7792769999687152, "again": 0}
+{"db": "kalkidb", "what": "filter: mixed values of a size", "clients": 1, "run": 1, "ops": 261.50632847752536, "calls": 785, "p50": 3.762829999686801, "p99": 4.69428299993524, "again": 0}
+{"db": "kalkidb", "what": "filter: mixed values of a size", "clients": 8, "run": 1, "ops": 596.398263559855, "calls": 1791, "p50": 11.986435999915557, "p99": 35.583055999723, "again": 0}
+{"db": "kalkidb", "what": "filter: field with a dot in its name", "clients": 1, "run": 1, "ops": 74.42479474294795, "calls": 224, "p50": 13.883575999898312, "p99": 15.181325999947148, "again": 0}
+{"db": "kalkidb", "what": "filter: field with a dot in its name", "clients": 8, "run": 1, "ops": 166.45723204053937, "calls": 502, "p50": 46.266452000054414, "p99": 80.96540099995764, "again": 0}
+{"db": "kalkidb", "what": "facets of a type", "clients": 1, "run": 1, "ops": 113.90416341002607, "calls": 342, "p50": 8.76571300022988, "p99": 10.019862000262947, "again": 0}
+{"db": "kalkidb", "what": "facets of a type", "clients": 8, "run": 1, "ops": 221.81275798847807, "calls": 669, "p50": 35.40126000007149, "p99": 62.836674000209314, "again": 0}
+{"db": "kalkidb", "what": "full text search", "clients": 1, "run": 1, "ops": 9.892306517890828, "calls": 30, "p50": 100.76686399997925, "p99": 107.05619400005162, "again": 0}
+{"db": "kalkidb", "what": "full text search", "clients": 8, "run": 1, "ops": 19.35748540720223, "calls": 61, "p50": 412.8126760001578, "p99": 583.7861639997755, "again": 0}
+{"db": "kalkidb", "what": "newest entries through a view", "clients": 1, "run": 1, "ops": 24.168123472492976, "calls": 73, "p50": 40.619842000069184, "p99": 46.64601800004675, "again": 0}
+{"db": "kalkidb", "what": "newest entries through a view", "clients": 8, "run": 1, "ops": 44.20041158949647, "calls": 135, "p50": 175.4424540004038, "p99": 286.50982899989685, "again": 0}
+{"db": "kalkidb", "what": "who refers to an entry", "clients": 1, "run": 1, "ops": 9706.358109852159, "calls": 14560, "p50": 0.09959499993783538, "p99": 0.1278149998142908, "again": 0}
+{"db": "kalkidb", "what": "who refers to an entry", "clients": 8, "run": 1, "ops": 24148.00991998646, "calls": 36233, "p50": 0.3276339998592448, "p99": 0.6593529997189762, "again": 0}
+{"db": "kalkidb", "what": "edit a field, keep the version", "clients": 1, "run": 1, "ops": 1799.152601807222, "calls": 2699, "p50": 0.5395680000219727, "p99": 0.8298719999402238, "again": 0}
+{"db": "kalkidb", "what": "edit a field, keep the version", "clients": 8, "run": 1, "ops": 5957.037482803452, "calls": 8941, "p50": 1.3070859999970708, "p99": 2.150502999938908, "again": 0}
+{"db": "kalkidb", "what": "edit a field with a dot in its name", "clients": 1, "run": 1, "ops": 1936.7533653036385, "calls": 2906, "p50": 0.5028870000387542, "p99": 0.7465980002052675, "again": 0}
+{"db": "kalkidb", "what": "edit a field with a dot in its name", "clients": 8, "run": 1, "ops": 6448.855849441071, "calls": 9680, "p50": 1.214334999986022, "p99": 1.9825730000775366, "again": 0}
+{"db": "kalkidb", "what": "edit blocks in a list", "clients": 1, "run": 1, "ops": 4616.930793100111, "calls": 6927, "p50": 0.23717799967926112, "p99": 0.4363259999990987, "again": 0}
+{"db": "kalkidb", "what": "edit blocks in a list", "clients": 8, "run": 1, "ops": 13676.835028846463, "calls": 20522, "p50": 0.562874000024749, "p99": 1.0640020000209915, "again": 0}
+{"db": "kalkidb", "what": "translate a field", "clients": 1, "run": 1, "ops": 1765.827668160081, "calls": 2649, "p50": 0.5521780003618915, "p99": 0.8327909999934491, "again": 0}
+{"db": "kalkidb", "what": "translate a field", "clients": 8, "run": 1, "ops": 5874.122870740891, "calls": 8818, "p50": 1.3314629995875293, "p99": 2.1287079998728586, "again": 0}
+{"db": "kalkidb", "what": "create an entry", "clients": 1, "run": 1, "ops": 1709.7320499736034, "calls": 2565, "p50": 0.5764170000475133, "p99": 0.870486999701825, "again": 0}
+{"db": "kalkidb", "what": "create an entry", "clients": 8, "run": 1, "ops": 5546.139379082716, "calls": 8323, "p50": 1.4104739998401783, "p99": 2.281917999880534, "again": 0}
+{"db": "kalkidb", "what": "publish in a transaction", "clients": 1, "run": 1, "ops": 1044.5091134470842, "calls": 1567, "p50": 0.9673119998296897, "p99": 1.3215710000622494, "again": 0}
+{"db": "kalkidb", "what": "publish in a transaction", "clients": 8, "run": 1, "ops": 2963.3382058126267, "calls": 4452, "p50": 2.6726549999693816, "p99": 4.065553000145883, "again": 0}
+{"db": "kalkidb", "what": "take a scheduled job, by time", "clients": 1, "run": 1, "ops": 5712.638713738757, "calls": 8570, "p50": 0.1633709998714039, "p99": 0.32503700003871927, "again": 0}
+{"db": "kalkidb", "what": "take a scheduled job, by time", "clients": 8, "run": 1, "ops": 19986.22923233732, "calls": 29988, "p50": 0.373553999907017, "p99": 0.8575709998694947, "again": 0}
+{"db": "kalkidb", "what": "take a scheduled job, by time and _id", "clients": 1, "run": 1, "ops": 5679.1555058742115, "calls": 8519, "p50": 0.16581899990342208, "p99": 0.30683000022690976, "again": 0}
+{"db": "kalkidb", "what": "take a scheduled job, by time and _id", "clients": 8, "run": 1, "ops": 20045.89755582247, "calls": 30079, "p50": 0.37437600030898466, "p99": 0.8182370002032258, "again": 0}
+{"db": "kalkidb", "what": "report: what is not translated", "clients": 1, "run": 1, "ops": 8.774056867709444, "calls": 27, "p50": 114.03975900020669, "p99": 116.23615999997128, "again": 0}
+{"db": "kalkidb", "what": "report: what is not translated", "clients": 8, "run": 1, "ops": 16.819269247667318, "calls": 53, "p50": 483.8639179997699, "p99": 639.8400319999382, "again": 0}
+{"db": "kalkidb", "what": "dashboard of all entries", "clients": 1, "run": 1, "ops": 167.19065624342426, "calls": 502, "p50": 5.746848999933718, "p99": 6.804158999784704, "again": 0}
+{"db": "kalkidb", "what": "dashboard of all entries", "clients": 8, "run": 1, "ops": 344.65586387520824, "calls": 1036, "p50": 22.07597300002817, "p99": 50.564844999826164, "again": 0}
+{"db": "kalkidb", "what": "page with references, 3 levels", "clients": 1, "run": 2, "ops": 10.994208175411043, "calls": 34, "p50": 87.77061799992225, "p99": 213.91737700014346, "again": 0}
+{"db": "kalkidb", "what": "page with references, 3 levels", "clients": 8, "run": 2, "ops": 23.22209834059296, "calls": 73, "p50": 269.46993799992924, "p99": 1084.59191799966, "again": 0}
+{"db": "kalkidb", "what": "page by its address", "clients": 1, "run": 2, "ops": 9373.780981412845, "calls": 14061, "p50": 0.10462099999131169, "p99": 0.1336119998995855, "again": 0}
+{"db": "kalkidb", "what": "page by its address", "clients": 8, "run": 2, "ops": 23031.12001694285, "calls": 34556, "p50": 0.34547699988252134, "p99": 0.6606819997614366, "again": 0}
+{"db": "kalkidb", "what": "filter: brand and rating", "clients": 1, "run": 2, "ops": 2781.0893260148428, "calls": 4172, "p50": 0.35590500010584947, "p99": 0.4225860002406989, "again": 0}
+{"db": "kalkidb", "what": "filter: brand and rating", "clients": 8, "run": 2, "ops": 8440.049808035257, "calls": 12666, "p50": 0.9269399997720029, "p99": 1.5475850000257196, "again": 0}
+{"db": "kalkidb", "what": "filter: one of several fields", "clients": 1, "run": 2, "ops": 2429.7404757182308, "calls": 3645, "p50": 0.406625999858079, "p99": 0.4905010000584298, "again": 0}
+{"db": "kalkidb", "what": "filter: one of several fields", "clients": 8, "run": 2, "ops": 6819.526680556074, "calls": 10235, "p50": 1.1639350000223203, "p99": 1.6806950002319354, "again": 0}
+{"db": "kalkidb", "what": "filter: mixed values of a size", "clients": 1, "run": 2, "ops": 230.50469124476226, "calls": 692, "p50": 4.278805000012653, "p99": 5.378166000355122, "again": 0}
+{"db": "kalkidb", "what": "filter: mixed values of a size", "clients": 8, "run": 2, "ops": 553.1273738006912, "calls": 1663, "p50": 12.670709999838436, "p99": 36.65560000035839, "again": 0}
+{"db": "kalkidb", "what": "filter: field with a dot in its name", "clients": 1, "run": 2, "ops": 69.33295369089956, "calls": 209, "p50": 14.666553000097338, "p99": 16.293555999709497, "again": 0}
+{"db": "kalkidb", "what": "filter: field with a dot in its name", "clients": 8, "run": 2, "ops": 147.1061759971619, "calls": 443, "p50": 54.82567700028085, "p99": 85.1954510003452, "again": 0}
+{"db": "kalkidb", "what": "facets of a type", "clients": 1, "run": 2, "ops": 103.79170575509646, "calls": 312, "p50": 9.536214000036125, "p99": 11.023728000054689, "again": 0}
+{"db": "kalkidb", "what": "facets of a type", "clients": 8, "run": 2, "ops": 204.75979346821717, "calls": 618, "p50": 38.51773400037928, "p99": 67.39557500031879, "again": 0}
+{"db": "kalkidb", "what": "full text search", "clients": 1, "run": 2, "ops": 9.133432221385842, "calls": 28, "p50": 108.846185999937, "p99": 114.95937899962883, "again": 0}
+{"db": "kalkidb", "what": "full text search", "clients": 8, "run": 2, "ops": 17.537058648645242, "calls": 57, "p50": 453.27223599997524, "p99": 561.137651000081, "again": 0}
+{"db": "kalkidb", "what": "newest entries through a view", "clients": 1, "run": 2, "ops": 22.208417831103297, "calls": 67, "p50": 44.50059800001327, "p99": 50.277075999929366, "again": 0}
+{"db": "kalkidb", "what": "newest entries through a view", "clients": 8, "run": 2, "ops": 40.59935640618472, "calls": 124, "p50": 193.3689009997579, "p99": 300.44189900036145, "again": 0}
+{"db": "kalkidb", "what": "who refers to an entry", "clients": 1, "run": 2, "ops": 9685.690560690133, "calls": 14529, "p50": 0.10020599984272849, "p99": 0.12819900030081044, "again": 0}
+{"db": "kalkidb", "what": "who refers to an entry", "clients": 8, "run": 2, "ops": 23959.033229178378, "calls": 35950, "p50": 0.3313110000817687, "p99": 0.6783949997952732, "again": 0}
+{"db": "kalkidb", "what": "edit a field, keep the version", "clients": 1, "run": 2, "ops": 1537.5857544177788, "calls": 2307, "p50": 0.6397800002559961, "p99": 0.9927639998750237, "again": 0}
+{"db": "kalkidb", "what": "edit a field, keep the version", "clients": 8, "run": 2, "ops": 5424.70492974683, "calls": 8142, "p50": 1.4428280001084204, "p99": 2.2937180001463275, "again": 0}
+{"db": "kalkidb", "what": "edit a field with a dot in its name", "clients": 1, "run": 2, "ops": 1613.026442106374, "calls": 2420, "p50": 0.6030219997228414, "p99": 0.966839999819058, "again": 0}
+{"db": "kalkidb", "what": "edit a field with a dot in its name", "clients": 8, "run": 2, "ops": 5711.418215251375, "calls": 8573, "p50": 1.3689920001525024, "p99": 2.170968999962497, "again": 0}
+{"db": "kalkidb", "what": "edit blocks in a list", "clients": 1, "run": 2, "ops": 4394.70466578814, "calls": 6593, "p50": 0.2602240001579048, "p99": 0.4649269999390526, "again": 0}
+{"db": "kalkidb", "what": "edit blocks in a list", "clients": 8, "run": 2, "ops": 12994.874290649257, "calls": 19499, "p50": 0.592737999795645, "p99": 1.1146269998789649, "again": 0}
+{"db": "kalkidb", "what": "translate a field", "clients": 1, "run": 2, "ops": 1649.6714531054909, "calls": 2475, "p50": 0.5878490001123282, "p99": 0.8956209999269049, "again": 0}
+{"db": "kalkidb", "what": "translate a field", "clients": 8, "run": 2, "ops": 5343.865287665471, "calls": 8021, "p50": 1.4022240002304898, "p99": 3.328317000068637, "again": 0}
+{"db": "kalkidb", "what": "create an entry", "clients": 1, "run": 2, "ops": 1587.9487632753141, "calls": 2382, "p50": 0.5865210000592924, "p99": 1.1663919999591599, "again": 0}
+{"db": "kalkidb", "what": "create an entry", "clients": 8, "run": 2, "ops": 5217.247867852065, "calls": 7830, "p50": 1.4641190000475035, "p99": 2.899274999890622, "again": 0}
+{"db": "kalkidb", "what": "publish in a transaction", "clients": 1, "run": 2, "ops": 1118.3577229622986, "calls": 1678, "p50": 0.8991869999590563, "p99": 1.2315769999986514, "again": 0}
+{"db": "kalkidb", "what": "publish in a transaction", "clients": 8, "run": 2, "ops": 2947.5452856100846, "calls": 4427, "p50": 2.6733210002021224, "p99": 4.202007000003505, "again": 0}
+{"db": "kalkidb", "what": "take a scheduled job, by time", "clients": 1, "run": 2, "ops": 5737.055209821225, "calls": 8606, "p50": 0.16578799977651215, "p99": 0.28372699989631656, "again": 0}
+{"db": "kalkidb", "what": "take a scheduled job, by time", "clients": 8, "run": 2, "ops": 20144.484384146363, "calls": 30227, "p50": 0.3670749997581879, "p99": 0.8645969996905478, "again": 0}
+{"db": "kalkidb", "what": "take a scheduled job, by time and _id", "clients": 1, "run": 2, "ops": 5606.341413717904, "calls": 8410, "p50": 0.16698000035830773, "p99": 0.29854700005671475, "again": 0}
+{"db": "kalkidb", "what": "take a scheduled job, by time and _id", "clients": 8, "run": 2, "ops": 19428.770572173125, "calls": 29154, "p50": 0.3869429997394036, "p99": 0.852396000027511, "again": 0}
+{"db": "kalkidb", "what": "report: what is not translated", "clients": 1, "run": 2, "ops": 8.77385497358652, "calls": 27, "p50": 113.61500199973307, "p99": 118.55991499987795, "again": 0}
+{"db": "kalkidb", "what": "report: what is not translated", "clients": 8, "run": 2, "ops": 16.35494552033256, "calls": 52, "p50": 492.30547500019384, "p99": 677.0251170000847, "again": 0}
+{"db": "kalkidb", "what": "dashboard of all entries", "clients": 1, "run": 2, "ops": 161.0579597992007, "calls": 484, "p50": 5.922686000303656, "p99": 7.147775000248657, "again": 0}
+{"db": "kalkidb", "what": "dashboard of all entries", "clients": 8, "run": 2, "ops": 334.9771992830139, "calls": 1009, "p50": 23.18219800008592, "p99": 53.029330000299524, "again": 0}
+{"db": "kalkidb", "what": "after the work", "rss": 1002.41796875, "disk": 1018}
+{"db": "kalkidb", "what": "build a wildcard index", "single": true, "run": 0, "ms": 298.85658200009857}
+{"db": "kalkidb", "what": "add a field to a fifth of all entries", "single": true, "run": 0, "ms": 399.95139700022264}
+{"db": "kalkidb", "what": "new rule and look for what breaks it", "single": true, "run": 0, "ms": 34.08764200003134}
+{"db": "kalkidb", "what": "build a wildcard index", "single": true, "run": 1, "ms": 315.07478000003175}
+{"db": "kalkidb", "what": "add a field to a fifth of all entries", "single": true, "run": 1, "ms": 353.5972199997559}
+{"db": "kalkidb", "what": "new rule and look for what breaks it", "single": true, "run": 1, "ms": 36.3849109999137}
+{"db": "kalkidb", "what": "build a wildcard index", "single": true, "run": 2, "ms": 2069.136616999913}
+{"db": "kalkidb", "what": "add a field to a fifth of all entries", "single": true, "run": 2, "ms": 408.0925819998811}
+{"db": "kalkidb", "what": "new rule and look for what breaks it", "single": true, "run": 2, "ms": 31.723423000130424}
