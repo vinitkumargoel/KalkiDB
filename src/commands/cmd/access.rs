@@ -70,6 +70,10 @@ impl<'a> Cx<'a> {
         }
         !self.srv.auth || rights::action(act).is_some_and(|a| rights::allows(&self.sess.privs, on, a)) || (act == "replSetGetStatus" && users::newcomer(self) || matches!(act, "grantRole" | "listDatabases" | "replSetConfigure") && users::nobody(self))
     }
+    /// The same for the server's own doors, which change the files' database as they should on behalf of whoever has the right to it.
+    pub fn granted(&self, on: &On, act: &str) -> bool {
+        !self.srv.auth || rights::action(act).is_some_and(|a| rights::allows(&self.sess.privs, on, a))
+    }
     /// The roles given to the signed-in users.
     pub fn roles(&self) -> Res<Vec<(String, String)>> {
         Ok(roles_of(&*self.srv.db.catalog()?, self.sess))

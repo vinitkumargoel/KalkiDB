@@ -31,11 +31,13 @@ mod xml;
 
 use asked::Asks;
 pub use buckets::is_name;
+pub use conditions::{Part, range};
 pub use cors::set_rules as set_cors;
 pub use host::Domains;
 pub use keys::S3Key;
 pub use links::link;
 pub use sign::escape;
+pub use sums::crc32;
 
 use crate::base::report;
 use crate::commands::cmd::Server;

@@ -27,7 +27,7 @@ pub use list::{Listing, Wanted};
 pub use rename::Renamed;
 pub use tend::tend;
 pub use used::{unused, uses};
-pub use versions::{Keep, Version, Versions, is_id};
+pub use versions::{Keep, Version, is_id};
 
 use crate::base::chance::random_u64;
 use crate::base::clock::now_ms;
@@ -297,12 +297,8 @@ impl Files {
         self.let_go(was.as_ref());
         Ok(was)
     }
-    /// Deletes many files of a bucket with few writes, as each write waits for the disk. For each key why it could not be deleted, or
-    /// None: it is gone, or was not there.
-    pub fn remove_many(&mut self, bucket: &str, keys: &[&str]) -> Vec<Option<Err>> {
-        self.remove_all(bucket, keys).into_iter().map(|r| r.err()).collect()
-    }
-    /// The same. For each key also the version that says that it is gone, if the bucket keeps versions.
+    /// Deletes many files of a bucket with few writes, as each write waits for the disk. For each key the version that says that it is
+    /// gone, if the bucket keeps versions, or why it could not be deleted. A file that was not there is gone too.
     pub fn remove_all(&mut self, bucket: &str, keys: &[&str]) -> Vec<Res<Option<String>>> {
         // (one that got another name after its card was read would lose its content)
         let _names: Vec<_> = keys.iter().map(|k| uploads::hold_place(bucket, k, false)).collect();
