@@ -17,6 +17,7 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 - **Records without a trailer** are copies the cleaner moved. They are not in the oplog.
 - **Catalog changes** are records too: MongoDB's command for the oplog, and the catalog entry it led to for other members.
 - **Size:** the cleaner leaves the newest `--oplogSize` megabytes of segments alone. That is the oplog.
+  When the disk is nearly full and there is nothing older to clean, the oldest of them go too (`Db::at_worst`), but not what another member has yet to read, nor the last eighth.
   While a new member makes its first copy, the log from where that has got to is kept too, up to 8 GB more. The same goes for members that are down or behind.
 
 ## Transactions

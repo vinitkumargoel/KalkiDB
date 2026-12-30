@@ -178,7 +178,7 @@ fn compressed_segments_read_the_same() {
     let mut all: Vec<Place> = vec![];
     while all.last().is_none_or(|p| p.off < 2 * SEG) {
         let i = all.len() as u32;
-        let mut g = log.group(1 << 20, 1).unwrap();
+        let mut g = log.group(1 << 20, 1, false).unwrap();
         all.push(g.put(PUT, 1, i, &doc(i), 0, 0, &[], true));
     }
     log.sync();
@@ -239,7 +239,7 @@ fn cut_entries_are_not_counted() {
     log.tail.lock().unwrap().writing = Some(1);
     let doc = [5, 0, 0, 0, 0];
     let write = |log: &Log, n: u32| {
-        let mut g = log.group(1000, n).unwrap();
+        let mut g = log.group(1000, n, false).unwrap();
         (0..n).map(|i| g.put(PUT, 1, i + 1, &doc, i, 0, &[], i + 1 == n).ts).last().unwrap()
     };
     (0..3).for_each(|_| _ = write(&log, 1));
@@ -598,7 +598,7 @@ fn half_a_group_never_happened() {
     log.sync();
     let before = log.last();
     let (large, n) = (data(SEG as usize / 64), 66);
-    let mut g = log.group(n as u64 * rec_size(large.len() + 100), 1).unwrap();
+    let mut g = log.group(n as u64 * rec_size(large.len() + 100), 1, false).unwrap();
     for i in 0..n {
         g.put(NOTE, 0, 0, &large, 0, b'n' as u32, &[], i + 1 == n);
     }
