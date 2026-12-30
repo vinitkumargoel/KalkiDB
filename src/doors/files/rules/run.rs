@@ -6,21 +6,21 @@
 //! changed and a clock that was set meanwhile delete nothing.
 use super::super::tend::Times;
 use super::super::uploads::From;
-use super::super::{BUCKETS, Card, DB, Files, OBJECTS, place_if, removed};
+use super::super::{BUCKETS, Card, DB, Files, Keep, OBJECTS};
 use super::{RULES, Rule, after, end_of, of, tags_of};
 use crate::base::clock::now_ms;
 use crate::base::err::*;
+use crate::base::hash::hex;
 use crate::base::report::say;
 use crate::commands::cmd::Server;
 use crate::replication::files as others;
 use crate::types::bson::*;
+use crate::types::convert_bin::unhex;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
 use std::time::{Duration, Instant};
 
-/// Old versions and marks of deleted files, unique by bucket `b`, key `k` and version `v`.
-const VERSIONS: &str = "versions";
 /// So many cards are read at a time.
 const BATCH: usize = 1000;
 /// A step ends after this time, if it is not reading.
@@ -30,7 +30,7 @@ const SET: i64 = 2000;
 /// So many things that went wrong are remembered, to tell each once.
 const TOLD: usize = 1000;
 
-/// What a list shows of a card, or of the mark of a deleted file.
+/// What rules ask of a card, or of the mark of a deleted file.
 #[derive(Debug, Default, Clone, PartialEq)]
 struct Seen {
     key: String,
@@ -40,62 +40,42 @@ struct Seen {
     at: i64,
     /// It is the mark of a deleted file.
     gone: bool,
-    /// Of two versions of a key the one with the higher number is newer. (Times can be out of order: uploads overlap.)
-    order: i64,
 }
 impl Seen {
     /// None: something of it can't be read, so nobody knows what the rules say of it.
     fn read(d: &[u8]) -> Option<Seen> {
-        let gone = match get(d, b"gone") {
-            None => false,
-            Some(g) if g.t == BOOL => g.v == [1],
-            Some(_) => return None,
-        };
         Some(Seen {
             key: opt_str(d, "k")?.into(),
-            version: match get(d, b"v") {
-                None => String::new(),
-                Some(v) => v.as_str()?.into(),
-            },
-            size: if gone { 0 } else { get(d, b"n")?.as_i64()? },
+            version: String::new(),
+            size: get(d, b"n")?.as_i64()?,
             tags: get(d, b"g").map_or(Some(vec![]), |g| tags_of(&g))?,
             at: get(d, b"at").filter(|a| a.t == DATE)?.millis(),
-            gone,
-            order: match get(d, b"o") {
-                None => 0,
-                Some(o) => o.as_i64()?,
-            },
+            gone: false,
         })
     }
     fn is_for(&self, r: &Rule) -> bool {
         if self.gone { r.for_all() && self.key.starts_with(&r.prefix) } else { r.fits(&self.key, self.size, &self.tags) }
     }
 }
-/// Which of the versions of a key go now, by their places in the list, and by which rules. `all`: from `versions`, the newest first.
-/// `now`: that of the file that is there, if one is.
-fn old_ones<'r>(rules: &'r [Rule], all: &[Seen], current: Option<&Seen>, clock: i64) -> Vec<(usize, &'r str)> {
+/// Which of the versions of a key go now, by their places in the list, and by which rules. `all`: every one of them, the newest first,
+/// which is the file that is there now, or the mark that says that there is none.
+fn old_ones<'r>(rules: &'r [Rule], all: &[Seen], clock: i64) -> Vec<(usize, &'r str)> {
     let is_due = |t: Option<i64>| t.is_some_and(|t| t <= clock);
-    let first = match current {
-        Some(_) => 0,
-        // the newest is the one that counts, and marks the file as deleted. Without any other version nobody needs the mark
-        None if all.len() == 1 && all[0].gone => {
-            let r = rules.iter().find(|r| r.on && all[0].is_for(r) && (r.markers || is_due(r.end_of(all[0].at))));
-            return r.map(|r| (0, &r.id[..])).into_iter().collect();
-        }
-        None => 1,
-    };
-    let (mut o, mut newer, mut since) = (vec![], 0, current.or(all.first()).map_or(0, |c| c.at));
-    for (i, v) in all.iter().enumerate().skip(first) {
-        // (such a one is the file that is there, which was or will be in both places for a moment, or a crash has left it)
-        if current.is_some_and(|c| c.version == v.version || c.order > 0 && v.order >= c.order) {
-            continue;
-        }
-        let goes = |r: &&Rule| r.on && v.is_for(r) && r.old_days.is_some_and(|d| is_due(after(since.max(v.at), d))) && newer >= r.old_kept.unwrap_or(0);
+    let mut o = vec![];
+    // a mark without any other version is of no use to anybody
+    if all.len() == 1 && all[0].gone {
+        let r = rules.iter().find(|r| r.on && all[0].is_for(r) && (r.markers || is_due(r.end_of(all[0].at))));
+        o.extend(r.map(|r| (0, &r.id[..])));
+    }
+    let mut newer = 0;
+    for (i, pair) in all.windows(2).enumerate() {
+        // (it is old since the next one came. But the time of that can be earlier than its own, as uploads overlap)
+        let (v, since) = (&pair[1], pair[0].at.max(pair[1].at));
+        let goes = |r: &&Rule| r.on && v.is_for(r) && r.old_days.is_some_and(|d| is_due(after(since, d))) && newer >= r.old_kept.unwrap_or(0);
         if let Some(r) = rules.iter().find(goes) {
-            o.push((i, &r.id[..]));
+            o.push((i + 1, &r.id[..]));
         }
         newer += !v.gone as i64;
-        since = v.at;
     }
     o
 }
@@ -138,7 +118,7 @@ struct Job {
     rules: Vec<Rule>,
     /// What is still to walk through, and where the first of it goes on: after this key, and for versions this version.
     left: VecDeque<(What, String)>,
-    last: Option<(String, Vec<u8>)>,
+    last: Option<(String, String)>,
     /// Versions of one key that were read already, while there may be more of them.
     held: Vec<Seen>,
     /// How many files, versions and uploads each rule has deleted.
@@ -149,8 +129,7 @@ impl Job {
     fn new(d: &[u8]) -> Res<Option<Job>> {
         let bucket = opt_str(d, "_id").ok_or_else(|| fault(BAD_VALUE, "a bucket has no name"))?;
         let rules = of(d).map_err(|e| fault(BAD_VALUE, format!("the rules for old files of the bucket {bucket} can't be read, so nothing in it is deleted: {}", e.msg)))?;
-        // (without a word on versions it never had any)
-        let versions = get(d, b"versions").is_some();
+        let versions = Keep::of(d) != Keep::Never;
         let walks = [What::Files, What::Versions, What::Uploads].into_iter().filter(|w| versions || *w != What::Versions);
         let left: VecDeque<_> = walks.flat_map(|w| prefixes(&rules, w).into_iter().map(move |p| (w, p))).collect();
         Ok((!left.is_empty()).then(|| Job { bucket: bucket.into(), text: text_of(d), rules, left, last: None, held: vec![], done: BTreeMap::new() }))
@@ -325,15 +304,24 @@ fn read(files: &mut Files, f: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<Vec<u8>>> {
     let all = get(opt_doc(&r, "cursor"), b"firstBatch").filter(|b| b.t == ARRAY).ok_or_else(|| fault(BAD_VALUE, format!("a list in {DB} has no end")))?;
     Ok(all.items().map(|d| d.v.to_vec()).collect())
 }
+/// The condition that it has these tags, if that matters.
+fn tags(o: &mut Vec<u8>, tags: &[(String, String)], asked: bool) {
+    if !asked {
+        return;
+    }
+    // (as they stand in a card)
+    let card = Card { tags: tags.to_vec(), ..Card::default() }.write();
+    match get(&card, b"g") {
+        Some(g) => o.doc("g", &doc(|o| o.raw(ARRAY, b"$eq", g.v))),
+        None => o.doc("g", &doc(|o| o.raw(ARRAY, b"$in", &V::array([V::null(), V::array([])]).b))),
+    }
+}
 /// What tells one card from another that has come in its place, or from the same with other tags.
 fn same(c: &Card) -> Vec<u8> {
     let card = c.write();
     doc(|o| {
         iter(&card).filter(|e| matches!(e.key, b"n" | b"e" | b"at")).for_each(|e| o.el(&e));
-        match get(&card, b"g") {
-            Some(g) => o.doc("g", &doc(|o| o.raw(ARRAY, b"$eq", g.v))),
-            None => o.doc("g", &doc(|o| o.raw(ARRAY, b"$in", &V::array([V::null(), V::array([])]).b))),
-        }
+        tags(o, &c.tags, true);
         if let Some(p) = c.pieces.first() {
             o.raw(OID, b"c.0.i", &p.id);
         }
@@ -375,7 +363,7 @@ impl Job {
                 }
                 self.file(files, key, watch)?;
             }
-            self.last = Some((key.into(), vec![]));
+            self.last = Some((key.into(), String::new()));
             // (many deletes take longer than a step should: the rest is read once more)
             if watch.0.elapsed() > STEP {
                 return Ok(true);
@@ -405,50 +393,27 @@ impl Job {
     }
     fn versions(&mut self, files: &mut Files, prefix: &str, watch: &Watch) -> Res<bool> {
         let from = self.last.take();
+        let r = files.versions(&self.bucket, prefix, from.as_ref().map(|(k, v)| (&k[..], &v[..])), BATCH)?;
         // (all versions of a key have to be known before one is judged, and there may be more than are read at a time)
-        let all = read(files, |o| {
-            o.str("find", VERSIONS);
-            let filter = doc(|o| {
-                if let Some((k, v)) = &from {
-                    let this = doc(|o| {
-                        o.str("k", k);
-                        o.doc("v", v);
-                    });
-                    o.raw(ARRAY, b"$nor", &V::array([V::own(DOC, this)]).b);
+        for v in r.all {
+            let last = self.held.last().map(|h| h.key.clone()).filter(|k| *k != v.card.key);
+            if let Some(last) = last {
+                if !self.key(files, watch)? {
+                    return Ok(false);
                 }
-            });
-            let least = doc(|o| {
-                o.str("b", &self.bucket);
-                o.str("k", from.as_ref().map_or(prefix, |f| &f.0));
-                match from.as_ref().and_then(|f| get(&f.1, b"$eq")) {
-                    Some(v) => o.raw(v.t, b"v", v.v),
-                    None => o.raw(MINKEY, b"v", &[]),
+                if watch.0.elapsed() > STEP {
+                    self.last = Some((last, String::new()));
+                    return Ok(true);
                 }
-            });
-            o.doc("filter", &filter);
-            o.doc("min", &least);
-            o.doc("hint", &doc(|o| ["b", "k", "v"].iter().for_each(|k| o.i32(k, 1))));
-            o.doc("projection", &doc(|o| ["b", "k", "v", "n", "g", "at", "gone"].iter().for_each(|k| o.i32(k, 1))));
-        })?;
-        for d in &all {
-            let key = opt_str(d, "k").unwrap_or("");
-            let ends = opt_str(d, "b") != Some(&self.bucket) || !key.starts_with(prefix);
-            if self.held.first().is_some_and(|h| ends || h.key != key) && !self.key(files, watch)? {
-                return Ok(false);
             }
-            if ends {
-                self.next_walk();
-                return Ok(true);
+            // (the first of a key is its newest, or some are missing)
+            if v.latest || !self.held.is_empty() {
+                let c = v.card;
+                self.held.push(Seen { key: c.key, version: c.version, size: c.size as i64, tags: vec![], at: c.at, gone: c.gone });
             }
-            if watch.0.elapsed() > STEP && self.held.is_empty() && self.last.is_some() {
-                return Ok(true);
-            }
-            let seen = Seen::read(d).ok_or_else(|| fault(BAD_VALUE, format!("a version of the file {key} in the bucket {} can't be read", self.bucket)))?;
-            let v = get(d, b"v").map_or(doc(|o| o.raw(NULL, b"$eq", &[])), |v| doc(|o| o.raw(v.t, b"$eq", v.v)));
-            self.last = Some((key.into(), v));
-            self.held.push(seen);
         }
-        if all.len() < BATCH {
+        self.last = r.next;
+        if self.last.is_none() {
             if !self.key(files, watch)? {
                 return Ok(false);
             }
@@ -459,21 +424,19 @@ impl Job {
     /// Deletes what is due of the versions of one key, which are all there.
     fn key(&mut self, files: &mut Files, watch: &Watch) -> Res<bool> {
         let mut all = std::mem::take(&mut self.held);
-        let Some(key) = all.first().map(|v| v.key.clone()) else { return Ok(true) };
-        all.sort_by(|a, b| (b.order, b.at).cmp(&(a.order, a.at)));
         let Some(now) = watch.now() else { return Ok(false) };
-        // (without a look at the file itself: what is not due with the latest day possible is not due at all)
-        let may = |v: &Seen| self.rules.iter().any(|r| r.on && v.is_for(r) && (r.markers || r.date.is_some() || r.days.or(r.old_days).is_some()) && v.at <= now);
-        if !all.iter().any(may) {
+        // Lists show no tags. So it is asked first what would go if all had the right ones
+        let any: Vec<Rule> = self.rules.iter().map(|r| Rule { tags: vec![], ..r.clone() }).collect();
+        if old_ones(&any, &all, now).is_empty() {
             return Ok(true);
         }
-        let current = match files.card(&self.bucket, &key) {
-            Ok(c) => c.map(|c| Seen { key: c.key, version: c.version, size: c.size as i64, tags: c.tags, at: c.at, gone: false, order: i64::MAX }),
-            // (one that can't be read: nobody knows since when the others are old)
-            Err(e) if e.code == BAD_VALUE => return Ok(true),
-            Err(e) => return Err(e),
-        };
-        let due: Vec<(usize, String)> = old_ones(&self.rules, &all, current.as_ref(), now).into_iter().map(|(i, r)| (i, r.into())).collect();
+        if self.rules.iter().any(|r| !r.tags.is_empty()) {
+            for v in all.iter_mut().skip(1).filter(|v| !v.gone) {
+                let Some(c) = files.version(&self.bucket, &v.key, &v.version)? else { return Ok(true) };
+                v.tags = c.tags;
+            }
+        }
+        let due: Vec<(usize, String)> = old_ones(&self.rules, &all, now).into_iter().map(|(i, r)| (i, r.into())).collect();
         for (i, rule) in due {
             if !self.holds(files)? || watch.now().is_none() {
                 return Ok(false);
@@ -481,9 +444,10 @@ impl Job {
             let v = &all[i];
             let same = doc(|o| {
                 o.date("at", v.at);
-                if v.gone { o.bool("gone", true) } else { o.i64("n", v.size) }
+                o.i64("n", v.size);
+                tags(o, &v.tags, self.rules.iter().any(|r| !r.tags.is_empty()));
             });
-            if files.remove_old(&self.bucket, &key, &v.version, &same)? {
+            if files.remove_old(&self.bucket, &v.key, &v.version, &same)? {
                 self.count(&rule, What::Versions);
             }
         }
@@ -491,7 +455,11 @@ impl Job {
     }
     fn uploads(&mut self, files: &mut Files, prefix: &str, watch: &Watch) -> Res<bool> {
         let from = match self.last.take() {
-            Some((k, id)) => From::Upload(k, id.try_into().unwrap_or_default()),
+            Some((k, id)) => {
+                let mut i = [0; 12];
+                unhex(id.as_bytes(), &mut i).map_err(|_| fault(BAD_VALUE, "an upload has no id"))?;
+                From::Upload(k, i)
+            }
             None => From::Key(prefix.into()),
         };
         let all = files.uploads(&self.bucket, &from, BATCH)?;
@@ -511,7 +479,7 @@ impl Job {
                     self.count(&rule, What::Uploads);
                 }
             }
-            self.last = Some((key.clone(), u.id.to_vec()));
+            self.last = Some((key.clone(), hex(&u.id)));
             if watch.0.elapsed() > STEP {
                 return Ok(true);
             }
@@ -523,33 +491,6 @@ impl Job {
         Ok(true)
     }
 }
-impl Files {
-    /// Deletes an old version, or the mark of a deleted file, if its document in `versions` still has these fields and it is not the file
-    /// that is there now. False: nothing was done. (A simple one until piece 02 has its own.)
-    pub(in super::super) fn remove_old(&mut self, bucket: &str, key: &str, version: &str, old: &[u8]) -> Res<bool> {
-        let now = self.card(bucket, key)?;
-        if now.as_ref().is_some_and(|c| c.version == version) {
-            return Ok(false);
-        }
-        let fields = doc(|o| {
-            iter(old).for_each(|e| o.el(&e));
-            match version {
-                "" => o.doc("v", &doc(|o| o.raw(ARRAY, b"$in", &V::array([V::null(), V::str("")]).b))),
-                v => o.str("v", v),
-            }
-        });
-        let r = self.write(|o| {
-            o.str("findAndModify", VERSIONS);
-            o.doc("query", &place_if(bucket, key, &fields));
-            o.bool("remove", true);
-        })?;
-        let mut was = removed(&r);
-        was.iter_mut().for_each(|w| w.pieces.retain(|p| now.as_ref().is_none_or(|c| !c.pieces.contains(p))));
-        self.let_go(was.as_ref());
-        Ok(get(&r, b"value").is_some_and(|v| v.t == DOC))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,44 +507,43 @@ mod tests {
         Seen { gone: true, ..on(day, version) }
     }
     /// Those that go at the noon of this day.
-    fn go(r: &Rule, all: &[Seen], current: Option<&Seen>, day: i64) -> Vec<usize> {
-        old_ones(std::slice::from_ref(r), all, current, T + day * DAY + DAY / 2).into_iter().map(|o| o.0).collect()
+    fn go(r: &Rule, all: &[Seen], day: i64) -> Vec<usize> {
+        old_ones(std::slice::from_ref(r), all, T + day * DAY + DAY / 2).into_iter().map(|o| o.0).collect()
     }
     #[test]
     fn old_versions() {
-        let (now, all) = (on(30, "4"), [on(20, "3"), on(10, "2"), on(0, "1")]);
+        let all = [on(30, "4"), on(20, "3"), on(10, "2"), on(0, "1")];
         let r = Rule { old_days: Some(5), ..rule() };
         // each is old since the next one came
-        assert_eq!(go(&r, &all, Some(&now), 31), [1, 2]);
-        assert_eq!(go(&r, &all, Some(&now), 16), [2]);
-        assert_eq!(go(&r, &all, Some(&now), 35), [1, 2]);
-        assert_eq!(go(&r, &all, Some(&now), 36), [0, 1, 2]);
-        assert_eq!(go(&Rule { old_kept: Some(1), ..r.clone() }, &all, Some(&now), 99), [1, 2]);
-        assert_eq!(go(&Rule { old_kept: Some(3), ..r.clone() }, &all, Some(&now), 99), [0; 0]);
-        assert_eq!(go(&Rule { on: false, ..r.clone() }, &all, Some(&now), 99), [0; 0]);
-        assert_eq!(go(&Rule { days: Some(1), ..rule() }, &all, Some(&now), 99), [0; 0]);
-        // the file itself, seen in both places
-        assert_eq!(go(&r, &all, Some(&on(20, "3")), 99), [1, 2]);
-        // without a file and a mark, the newest may be one that is being moved
-        assert_eq!(go(&r, &all, None, 99), [1, 2]);
+        assert_eq!(go(&r, &all, 15), [0; 0]);
+        assert_eq!(go(&r, &all, 16), [3]);
+        assert_eq!(go(&r, &all, 35), [2, 3]);
+        assert_eq!(go(&r, &all, 36), [1, 2, 3]);
+        assert_eq!(go(&Rule { old_kept: Some(1), ..r.clone() }, &all, 99), [2, 3]);
+        assert_eq!(go(&Rule { old_kept: Some(3), ..r.clone() }, &all, 99), [0; 0]);
+        assert_eq!(go(&Rule { on: false, ..r.clone() }, &all, 99), [0; 0]);
+        assert_eq!(go(&Rule { days: Some(1), ..rule() }, &all, 99), [0; 0]);
+        // a newer one whose upload began earlier
+        assert_eq!((go(&r, &[on(0, "2"), on(10, "1")], 15), go(&r, &[on(0, "2"), on(10, "1")], 16)), (vec![], vec![1]));
     }
     #[test]
     fn marks_of_deleted_files() {
         let (r, m) = (Rule { old_days: Some(5), ..rule() }, Rule { markers: true, ..rule() });
         let all = [mark(20, "2"), on(0, "1")];
-        assert_eq!(go(&r, &all, None, 24), [0; 0]);
-        assert_eq!(go(&r, &all, None, 26), [1]);
-        assert_eq!(go(&m, &all, None, 99), [0; 0]);
-        assert_eq!(go(&m, &all[..1], None, 20), [0]);
-        assert_eq!(go(&m, &all[..1], Some(&on(30, "3")), 99), [0; 0]);
-        assert_eq!(go(&m, &all[1..], None, 99), [0; 0]);
+        assert_eq!(go(&r, &all, 25), [0; 0]);
+        assert_eq!(go(&r, &all, 26), [1]);
+        assert_eq!(go(&m, &all, 99), [0; 0]);
+        assert_eq!(go(&m, &all[..1], 20), [0]);
+        assert_eq!(go(&m, &[on(30, "3"), mark(20, "2")], 99), [0; 0]);
+        assert_eq!(go(&m, &all[1..], 99), [0; 0]);
         // the days of files are those of lonely marks too, but not if the rule asks for tags or a size
         let days = Rule { days: Some(5), ..rule() };
-        assert_eq!((go(&days, &all[..1], None, 25), go(&days, &all[..1], None, 26)), (vec![], vec![0]));
-        assert_eq!(go(&Rule { under: Some(9), ..days }, &all[..1], None, 99), [0; 0]);
+        assert_eq!((go(&days, &all[..1], 25), go(&days, &all[..1], 26)), (vec![], vec![0]));
+        assert_eq!(go(&Rule { under: Some(9), ..days }, &all[..1], 99), [0; 0]);
         // an old mark goes as an old version does, and doesn't count among those that are kept
-        let all = [mark(20, "3"), on(10, "2"), on(0, "1")];
-        assert_eq!(go(&Rule { old_kept: Some(1), ..r }, &all, Some(&on(30, "4")), 99), [2]);
+        let all = [on(30, "4"), mark(20, "3"), on(10, "2"), on(0, "1")];
+        assert_eq!(go(&r, &all, 99), [1, 2, 3]);
+        assert_eq!(go(&Rule { old_kept: Some(1), ..r }, &all, 99), [3]);
     }
     #[test]
     fn nothing_is_walked_through_twice() {
@@ -616,7 +556,7 @@ mod tests {
     fn a_card_that_cannot_be_read_is_not_judged() {
         let good = Card { key: "a".into(), tags: vec![("k".into(), "v".into())], ..Card::default() }.write();
         assert!(Seen::read(&good).is_some());
-        for (name, v) in [("g", V::str("k")), ("at", V::i64(0)), ("n", V::str("1")), ("v", V::i32(1)), ("gone", V::i32(1))] {
+        for (name, v) in [("g", V::str("k")), ("at", V::i64(0)), ("n", V::str("1"))] {
             let bad = doc(|o| {
                 iter(&good).filter(|e| e.key != name.as_bytes()).for_each(|e| o.el(&e));
                 o.raw(v.t, name.as_bytes(), &v.b);

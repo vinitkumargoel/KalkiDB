@@ -1,7 +1,7 @@
 """Whether old files go by the rules of their buckets, and nothing else does. Run: python3 tests/files/rules.py [--many 1000000]
 Needs a debug build: with KALKIDB_FILES_HURRY a day of a rule lasts two seconds, and an hour between two runs does too.
 --many: how long a run takes with so many files, and what others notice of it."""
-import datetime, os, random, re, subprocess, sys, tempfile, threading, time
+import concurrent.futures, datetime, os, random, re, subprocess, sys, tempfile, threading, time
 import pymongo
 from bson import ObjectId
 from lab import code_of, keys_of, refused, until
@@ -216,7 +216,6 @@ def busy_writers(s, seconds=20):
     assert not wrong, wrong
     assert puts[0] > 50 and gone[0] > 5, (puts, gone)
     until(lambda: not keys_of(s.s3, b), 20, "all are gone in the end")
-    return puts[0]
 
 
 SHIM = """
@@ -277,27 +276,45 @@ def clock():
 def versions(s):
     """Old versions and marks of deleted files."""
     b, f = bucket(s, "versions"), s.inside.kalkidb_files
-    f.buckets.update_one({"_id": b}, {"$set": {"versions": "on"}})
     if "versions" not in f.list_collection_names():
-        f.versions.create_index([("b", 1), ("k", 1), ("v", 1)], unique=True)
-    card = lambda k, v, o, age, **more: {"b": b, "k": k, "n": 0, "e": "", "t": "a/b", "c": [], "v": v, "o": o, "at": AGO(age), **more}
-    mark = lambda k, v, o, age: {"b": b, "k": k, "v": v, "o": o, "at": AGO(age), "gone": True, "n": 0, "e": "", "t": "", "c": []}
-    f.objects.insert_many([card("a", "a5", 5, NOT_SO_LONG), card("many", "m", 5000, LONG_AGO)])
+        f.versions.create_index([("b", 1), ("k", 1), ("v", 1)], unique=True, name="place")
+        f.versions.create_index([("b", 1), ("k", 1), ("o", -1)], name="newest")
+    f.buckets.update_one({"_id": b}, {"$set": {"versions": "on"}})
+
+    def card(k, o, age, **more):
+        v = f"{o:010x}{random.getrandbits(88):022x}" if o else ""
+        return {"b": b, "k": k, "n": 0, "e": "", "t": "a/b", "c": [], "v": v, "o": o, "at": AGO(age), **more}
+
+    red = {"g": [["a", "1"], ["b", "2"]]}
+    f.objects.insert_many([card("a", 5, NOT_SO_LONG), card("many", 5000, LONG_AGO), card("tags", 3, LONG_AGO)])
     f.versions.insert_many([
-        card("a", "a4", 4, 9000), card("a", "a3", 3, 9100), card("a", "", 0, 9200),
-        mark("dead", "d3", 3, LONG_AGO), card("dead", "d2", 2, 9000), card("dead", "d1", 1, 9100),
-        mark("lonely", "l1", 1, LONG_AGO), mark("young", "y1", 1, NOT_SO_LONG),
-        *(card("many", f"v{i:05}", i, 9000 + 3000 - i) for i in range(1, 2501)),
+        card("a", 4, 9000), card("a", 3, 9100), card("a", 0, 9200),
+        card("dead", 3, LONG_AGO, gone=True), card("dead", 2, 9000), card("dead", 1, 9100),
+        card("lonely", 1, LONG_AGO, gone=True), card("young", 1, NOT_SO_LONG, gone=True),
+        card("tags", 2, 9000, **red), card("tags", 1, 9100),
+        *(card("many", i, 12000 - i) for i in range(1, 2501)),
     ])
-    left = lambda: {k: sorted(d["v"] for d in f.versions.find({"b": b, "k": k})) for k in f.versions.distinct("k", {"b": b})}
+    left = lambda: {k: sorted(d["o"] for d in f.versions.find({"b": b, "k": k})) for k in f.versions.distinct("k", {"b": b})}
+    start = left()
+    give(s, b, rule(filter={"Tag": {"Key": "a", "Value": "1"}}, NoncurrentVersionExpiration={"NoncurrentDays": 1000}))
+    until(lambda: left() == {**start, "tags": [1]}, 30, "the version with a tag is gone")
     give(s, b, rule(NoncurrentVersionExpiration={"NoncurrentDays": 1000, "NewerNoncurrentVersions": 2}))
-    # (a4 is old since a5 came, which is not long ago, and one of the two that are kept)
-    want = {"a": ["a3", "a4"], "dead": ["d1", "d2", "d3"], "lonely": ["l1"], "young": ["y1"], "many": ["v02499", "v02500"]}
+    # (4 is old since 5 came, which is not long ago, and one of the two that are kept)
+    want = {"a": [3, 4], "dead": [1, 2, 3], "lonely": [1], "young": [1], "many": [2499, 2500], "tags": [1]}
     until(lambda: left() == want, 60, "old versions are gone")
     give(s, b, rule(NoncurrentVersionExpiration={"NoncurrentDays": 1000}, Expiration={"ExpiredObjectDeleteMarker": True}))
-    until(lambda: left() == {"a": ["a4"]}, 30, "all old ones, and then the marks that are left over")
+    until(lambda: left() == {"a": [4]}, 30, "all old ones, and then the marks that are left over")
     time.sleep(3)
-    assert left() == {"a": ["a4"]} and f.objects.count_documents({"b": b}) == 2
+    assert left() == {"a": [4]} and f.objects.count_documents({"b": b}) == 3
+    # as the server itself makes them: replaced, deleted by the rule, and in the end nothing is left
+    give(s, b, rule(filter={"Prefix": "live"}, Expiration={"Days": 2}, NoncurrentVersionExpiration={"NoncurrentDays": 2}))
+    for i in range(3):
+        s.s3.put_object(Bucket=b, Key="live", Body=b"")
+    assert len(left()["live"]) == 2
+    until(lambda: not f.objects.count_documents({"b": b, "k": "live"}), 20, "the file has gone")
+    assert f.versions.find_one({"b": b, "k": "live"}, sort=[("o", -1)])["gone"], "it leaves a mark"
+    until(lambda: "live" not in left(), 20, "the old versions have gone, and the mark after them")
+    assert "old versions" in said(s)
 
 
 class Member(Server):
@@ -376,17 +393,23 @@ def measure(n):
         print(f"{n} files, {old} of them old: a run took {time.time() - start:.0f} s. A put and a get beside it: {with_run}; without: {quiet}")
 
 
-def main():
-    if "--many" in sys.argv:
-        return measure(int(sys.argv[sys.argv.index("--many") + 1]))
+def alone(*all):
+    """Runs these on a server of their own."""
     with Server(inside=True, env=HURRY) as s:
-        for f in [forms, headers, files, many_prefixes, changed_meanwhile, not_understood, uploads, versions]:
+        for f in all:
             t = time.time()
             f(s)
             print(f"{f.__name__}: {time.time() - t:.0f} s", flush=True)
-        puts = busy_writers(s)
-    members()
-    print(f"rules hold, {puts} files that were replaced meanwhile lived their time, a new primary goes on, {clock()}")
+
+
+def main():
+    if "--many" in sys.argv:
+        return measure(int(sys.argv[sys.argv.index("--many") + 1]))
+    # (they mostly wait)
+    parts = [(alone, forms, headers, files, uploads), (alone, many_prefixes, changed_meanwhile), (alone, not_understood, versions), (alone, busy_writers), (members,), (clock,)]
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        *_, last = [f.result() for f in [pool.submit(*p) for p in parts]]
+    print(f"rules hold, files that are replaced meanwhile live their time, a new primary goes on, {last}")
 
 
 if __name__ == "__main__":

@@ -231,15 +231,7 @@ mod tests {
     fn a_rule_comes_back() {
         let all = [
             rule(),
-            Rule {
-                prefix: "é/".into(),
-                tags: vec![("k".into(), "".into())],
-                over: Some(1),
-                under: Some(1 << 40),
-                old_days: Some(3),
-                old_kept: Some(2),
-                ..rule()
-            },
+            Rule { prefix: "é/".into(), tags: vec![("k".into(), "".into())], over: Some(1), under: Some(1 << 40), old_days: Some(3), old_kept: Some(2), ..rule() },
             Rule { days: None, date: Some(DAY), parts_days: Some(7), on: false, ..rule() },
             Rule { days: None, markers: true, ..rule() },
         ];
