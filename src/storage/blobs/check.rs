@@ -1,26 +1,45 @@
 //! Reading what is stored, slowly and in the background, to find damage before somebody needs the file.
 use super::volume::{HEADER, Volume};
 use super::walk::Found;
-use super::{Blobs, Id};
-use crate::base::hash::hex;
+use super::{Blobs, Id, Known, Spot};
 use crate::base::lock::Mutex;
+use crate::base::report::say;
 use crate::base::sys;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// A blob that can't be read any more, and why.
+/// Whose content a damaged blob is. Only those who know the cards can tell (doors/files).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Owner {
+    /// Nobody has looked yet.
+    Unknown,
+    /// No file's, so it does no harm. (Or its card is still on its way: see look_again.)
+    Nobody,
+    File {
+        bucket: String,
+        key: String,
+    },
+}
+/// A blob that can't be read any more, why, and whose it is.
 #[derive(Clone, Debug)]
 pub struct Hurt {
     pub id: Id,
     pub why: String,
+    pub owner: Owner,
 }
-/// How far the checks are, and what they have found.
+/// A damaged piece of a blob: the first one found.
+struct Seen {
+    spot: Spot,
+    why: String,
+    owner: Owner,
+}
+/// How far the checks are, and what they and the readers have found.
 #[derive(Default)]
 pub(super) struct Checks {
     /// The volume and the offset in it where the next call goes on.
     at: Mutex<(u64, u64)>,
-    /// Damaged blobs, with the volume and the offset of the piece.
-    hurt: Mutex<HashMap<Id, (u64, u32, String)>>,
+    /// Damaged blobs. (Taken before `known`, never after it.)
+    hurt: Mutex<HashMap<Id, Seen>>,
 }
 impl Blobs {
     /// Checks up to so many bytes more, or a record more than that. Goes on where the last call ended, and begins anew after the last
@@ -66,23 +85,92 @@ impl Blobs {
         if bad.is_empty() {
             return;
         }
-        let hit = |s: &super::Spot| s.vol == v.id && bad.iter().any(|r| r.contains(&(s.off as u64)));
-        let ids: Vec<(Id, u32)> = self.known(|k| k.blobs.iter().filter_map(|(id, b)| Some((*id, b.spots.iter().find(|s| hit(s))?.off))).collect());
+        let hit = |s: &&Spot| s.vol == v.id && bad.iter().any(|r| r.contains(&(s.off as u64)));
+        let found: Vec<(Id, Spot)> = self.known(|k| k.blobs.iter().filter_map(|(id, b)| Some((*id, *b.spots.iter().find(hit)?))).collect());
         let mut hurt = self.checks.hurt.lock().unwrap();
-        for (id, off) in ids {
-            let why = format!("{} is damaged at byte {off}", v.path.display());
-            if hurt.insert(id, (v.id, off, why.clone())).is_none() {
-                eprintln!("the content of a stored file is damaged: {why}. db.getSiblingDB(\"kalkidb_files\").objects.find({{\"c.i\": ObjectId(\"{}\")}}) tells which. Store that file again", hex(&id));
+        let mut new = 0;
+        for (id, spot) in &found {
+            let why = format!("{} is damaged at byte {}", v.path.display(), spot.off);
+            hurt.entry(*id).or_insert_with(|| {
+                new += 1;
+                Seen { spot: *spot, why, owner: Owner::Unknown }
+            });
+        }
+        drop(hurt);
+        if new > 0 {
+            say('W', "STORAGE", &format!("{} is damaged at byte {}, and maybe further on. That hurts {new} stored contents", v.path.display(), bad[0].start));
+        }
+    }
+    /// A reader could not read this piece of a blob. (If the blob has gone since, or lies elsewhere now, all is well.)
+    pub(super) fn note(&self, id: &Id, spot: &Spot, why: &std::io::Error) {
+        let mut hurt = self.checks.hurt.lock().unwrap();
+        if !self.known(|k| k.has(id, spot)) {
+            return;
+        }
+        let new = Seen { spot: *spot, why: why.to_string(), owner: Owner::Unknown };
+        match hurt.get_mut(id) {
+            Some(s) if s.owner != Owner::Nobody && self.known(|k| k.has(id, &s.spot)) => {}
+            // (it is read, so it is somebody's after all)
+            _ => {
+                hurt.insert(*id, new);
+                drop(hurt);
+                say('W', "STORAGE", &format!("a stored content can't be read: {why}"));
             }
         }
     }
-    /// The damaged blobs found so far that are still there.
+    /// The damaged blobs found so far that are still there, but for those that are nobody's.
     pub fn hurt(&self) -> Vec<Hurt> {
+        self.each_hurt(|all| all.iter().filter(|(_, s)| s.owner != Owner::Nobody).map(|(id, s)| Hurt { id: *id, why: s.why.clone(), owner: s.owner.clone() }).collect())
+    }
+    pub(super) fn damaged(&self) -> u64 {
+        self.each_hurt(|all| all.values().filter(|s| s.owner != Owner::Nobody).count() as u64)
+    }
+    fn each_hurt<T>(&self, f: impl FnOnce(&HashMap<Id, Seen>) -> T) -> T {
         let mut hurt = self.checks.hurt.lock().unwrap();
-        if hurt.is_empty() {
-            return vec![];
+        if !hurt.is_empty() {
+            self.known(|k| hurt.retain(|id, s| k.has(id, &s.spot)));
         }
-        self.known(|k| hurt.retain(|id, h| k.blobs.get(id).is_some_and(|b| b.spots.iter().any(|s| (s.vol, s.off) == (h.0, h.1)))));
-        hurt.iter().map(|(id, h)| Hurt { id: *id, why: h.2.clone() }).collect()
+        f(&hurt)
+    }
+    /// Remembers whose this damaged blob is.
+    pub fn owned(&self, id: &Id, owner: Owner) {
+        if let Some(s) = self.checks.hurt.lock().unwrap().get_mut(id) {
+            s.owner = owner;
+        }
+    }
+    /// The piece of this blob that is known to be damaged.
+    pub(super) fn hurt_at(&self, id: &Id) -> Option<Spot> {
+        self.checks.hurt.lock().unwrap().get(id).map(|s| s.spot)
+    }
+    /// This piece is damaged, or, if there is none, the blob is whole after all.
+    pub(super) fn hurt_is(&self, id: &Id, at: Option<(Spot, String)>) {
+        let mut hurt = self.checks.hurt.lock().unwrap();
+        match at {
+            None => _ = hurt.remove(id),
+            Some((spot, why)) => {
+                let owner = hurt.remove(id).map_or(Owner::Unknown, |s| s.owner);
+                hurt.insert(*id, Seen { spot, why, owner });
+            }
+        }
+    }
+    /// Now and then: what was nobody's may have got its card since, and what a disk could not read once it may read now.
+    pub fn look_again(&self) {
+        let all: Vec<(Id, Spot)> = self.each_hurt(|all| all.iter().map(|(id, s)| (*id, s.spot)).collect());
+        for (id, spot) in all {
+            let vol = self.known(|k| k.volumes.get(&spot.vol).cloned());
+            let good = vol.is_some_and(|v| v.piece(spot.off as u64, &id).is_ok());
+            let mut hurt = self.checks.hurt.lock().unwrap();
+            if good {
+                hurt.remove(&id);
+            } else if let Some(s) = hurt.get_mut(&id).filter(|s| s.owner == Owner::Nobody) {
+                s.owner = Owner::Unknown;
+            }
+        }
+    }
+}
+impl Known {
+    /// Is this piece of a blob the one that counts?
+    fn has(&self, id: &Id, spot: &Spot) -> bool {
+        self.blobs.get(id).is_some_and(|b| b.spots.contains(spot))
     }
 }

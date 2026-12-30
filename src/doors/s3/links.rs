@@ -1,5 +1,5 @@
-//! Links that let whoever has them get one file for a while, without a key of their own: the signature is in the link. The dashboard
-//! makes them.
+//! Links that let whoever has them get one file for a while, or store it, without a key of their own: the signature is in the link. The
+//! dashboard makes them.
 use super::keys::{Level, S3Key};
 use super::sign::{escape, mac, sha};
 use crate::base::clock::civil;
@@ -10,9 +10,11 @@ use crate::types::date::DAY;
 pub const LONGEST: i64 = 7 * 86_400;
 
 /// The path and the query of a link to a file, for the door at `host` (with its port, as the browser will name it). It holds so many
-/// seconds from `now`, and not longer than the key does that signs it. None: this key may not read the bucket.
-pub fn link(key: &S3Key, host: &str, bucket: &str, file: &str, now: i64, seconds: i64) -> Option<String> {
-    if !key.may(Some(bucket), Level::Read) {
+/// seconds from `now`, and not longer than the key does that signs it. `stores`: it is for sending the file with PUT. None: this key may not
+/// do that in the bucket.
+pub fn link(key: &S3Key, host: &str, bucket: &str, file: &str, now: i64, seconds: i64, stores: bool) -> Option<String> {
+    let (method, level) = if stores { ("PUT", Level::Write) } else { ("GET", Level::Read) };
+    if !key.may(Some(bucket), level) {
         return None;
     }
     let time = stamp(now);
@@ -21,7 +23,7 @@ pub fn link(key: &S3Key, host: &str, bucket: &str, file: &str, now: i64, seconds
     // (in the order of their names, as the signature wants them)
     let query =
         format!("X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={}&X-Amz-Date={time}&X-Amz-Expires={}&X-Amz-SignedHeaders=host", escape(format!("{}/{scope}", key.id).as_bytes(), true), seconds.clamp(1, LONGEST));
-    let asked = format!("GET\n{path}\n{query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD");
+    let asked = format!("{method}\n{path}\n{query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD");
     let text = format!("AWS4-HMAC-SHA256\n{time}\n{scope}\n{}", sha(asked.as_bytes()));
     let made = scope.split('/').fold(format!("AWS4{}", key.secret).into_bytes(), |k, part| mac(&k, part.as_bytes()).to_vec());
     Some(format!("{path}?{query}&X-Amz-Signature={}", hex(&mac(&made, text.as_bytes()))))

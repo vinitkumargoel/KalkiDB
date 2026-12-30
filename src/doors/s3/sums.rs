@@ -178,6 +178,10 @@ const fn tables(poly: u64) -> Tables {
     }
     t
 }
+/// The CRC32 of these bytes after others whose CRC32 was `was`.
+pub fn crc32(was: u32, p: &[u8]) -> u32 {
+    !(crc(&CRC32, !was as u64, p) as u32)
+}
 /// A remainder of 32 bits stands in the lower half, so that one function does both sizes.
 fn crc(t: &Tables, mut c: u64, p: &[u8]) -> u64 {
     let (sixteens, rest) = p.as_chunks::<16>();

@@ -288,6 +288,10 @@ fn put_files(srv: &Server, v: &mut Values) {
     for (k, n) in [("files/blobs", u.blobs), ("files/bytes", u.live), ("files/volumes", u.volumes), ("files/volumeBytes", u.used), ("files/deadBytes", u.dead), ("files/damaged", u.damaged)] {
         v.count(k, n);
     }
+    let n = |kind| events::seen_kind(Event::Files, kind);
+    v.count("files/traffic/running", n(0).saturating_sub(n(1)));
+    let sums = ["files/traffic/requests", "files/traffic/reads", "files/traffic/writes", "files/traffic/lists", "files/traffic/deletes", "files/traffic/refused", "files/traffic/failed", "files/traffic/bytesIn", "files/traffic/bytesOut"];
+    sums.iter().enumerate().for_each(|(i, k)| v.count(*k, n(i + 1)));
 }
 fn put_cursors(srv: &Server, v: &mut Values) {
     let (open, kept) = {

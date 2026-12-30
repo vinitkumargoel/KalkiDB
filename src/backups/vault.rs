@@ -7,7 +7,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 mod folder;
-mod s3;
+pub(crate) mod s3;
 mod seal;
 pub use seal::Key;
 use seal::{Opened, Sealed, damaged, name_of};

@@ -11,7 +11,9 @@
 mod check;
 mod clean;
 mod footer;
+mod mend;
 mod open;
+mod pack;
 mod read;
 mod repair;
 mod spots;
@@ -22,7 +24,11 @@ mod write;
 #[cfg(test)]
 mod tests;
 
+pub use check::{Hurt, Owner};
 pub use clean::REMEMBERED;
+pub use pack::{MOST, Piece, front};
+pub use mend::Mended;
+pub use read::Reader;
 pub use repair::repair;
 pub use sound::{FRONT, renamed, sound};
 pub use write::Writer;
@@ -56,6 +62,8 @@ struct Blob {
 #[derive(Default)]
 struct Known {
     blobs: HashMap<Id, Blob>,
+    /// How long all of them are together.
+    bytes: u64,
     volumes: HashMap<u64, Arc<Volume>>,
     /// Blobs that are being written: nobody can find them, and nobody may take them for leftovers.
     open: HashSet<Id>,
@@ -89,7 +97,7 @@ pub struct Usage {
     pub volumes: u64,
     /// Bytes of records that belong to no blob any more, or not yet.
     pub dead: u64,
-    /// Blobs that check_some() has found damaged.
+    /// Blobs that a check or a reader has found damaged, but for those that no file needs.
     pub damaged: u64,
 }
 pub struct Blobs {
@@ -131,13 +139,15 @@ impl Blobs {
         &self.dir
     }
     pub fn usage(&self) -> Usage {
-        let damaged = self.hurt().len() as u64;
+        let damaged = self.damaged();
         self.known(|k| {
             let records: u64 = k.volumes.values().map(|v| if v.full() { v.records_end() } else { v.end() } - volume::HEADER).sum();
-            let needed: u64 = k.blobs.values().flat_map(|b| b.spots.iter()).map(|s| volume::record_size(s.len as usize)).sum();
+            // (asked for every second: nothing here may go through all blobs)
+            let needed = k.needed();
+            debug_assert_eq!((needed, k.bytes), k.recount(), "the running sums are wrong");
             Usage {
                 blobs: k.blobs.len() as u64,
-                live: k.blobs.values().map(|b| b.len).sum(),
+                live: k.bytes,
                 used: k.volumes.values().map(|v| v.end()).sum(),
                 volumes: k.volumes.len() as u64,
                 dead: records.saturating_sub(needed),

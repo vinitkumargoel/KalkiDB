@@ -29,6 +29,15 @@ pub struct Card {
     pub meta: Vec<(String, String)>,
     /// s: a checksum that the sender has given and we have checked, as ("crc32", base64).
     pub sums: Vec<(String, String)>,
+    /// g: its tags, by their names.
+    pub tags: Vec<(String, String)>,
+    /// v: which version of the file this is. Empty, and then not in the document: the one that S3 calls "null".
+    pub version: String,
+    /// o: which of the versions of its key is newer: the one with the higher number. 0, and then not in the document: it was stored when
+    /// its bucket kept no versions. See versions.rs.
+    pub order: i64,
+    /// gone: this is no file, but says that there is none since then. Only among the versions.
+    pub gone: bool,
     /// at: when it was stored, in milliseconds.
     pub at: i64,
     /// c: its content, in order. An empty file has none.
@@ -38,9 +47,31 @@ impl Card {
     pub fn ids(&self) -> Vec<Id> {
         self.pieces.iter().map(|p| p.id).collect()
     }
+    /// Its version as S3 names it.
+    pub fn version_id(&self) -> &str {
+        if self.version.is_empty() { "null" } else { &self.version }
+    }
     /// How many parts it was uploaded in. None: it came in one.
     pub fn parts(&self) -> Option<usize> {
         self.etag.contains('-').then_some(self.pieces.len())
+    }
+    /// The fields by which a write finds this card and no later one of the same key: not if the file was replaced, nor if anything that
+    /// is known of it was changed.
+    pub fn same(&self) -> Vec<u8> {
+        let d = self.write();
+        doc(|o| {
+            for k in ["e", "t", "h", "m", "g", "v", "o", "at"] {
+                match get(&d, k.as_bytes()) {
+                    Some(e) => o.el(&e),
+                    None => o.doc(k, &doc(|o| o.bool("$exists", false))),
+                }
+            }
+            // (a blob belongs to one file, so the first one tells)
+            match self.pieces.first() {
+                Some(p) => o.raw(OID, b"c.0.i", &p.id),
+                None => o.i64("n", 0),
+            }
+        })
     }
     pub fn write(&self) -> Vec<u8> {
         // (pairs in a list, as a name may have dots or begin with $)
@@ -58,6 +89,16 @@ impl Card {
             pairs(o, "h", &self.headers);
             pairs(o, "m", &self.meta);
             pairs(o, "s", &self.sums);
+            pairs(o, "g", &self.tags);
+            if !self.version.is_empty() {
+                o.str("v", &self.version);
+            }
+            if self.order != 0 {
+                o.i64("o", self.order);
+            }
+            if self.gone {
+                o.bool("gone", true);
+            }
             o.date("at", self.at);
             let pieces = self.pieces.iter().map(|p| {
                 V::own(
@@ -90,6 +131,10 @@ impl Card {
             headers: pairs(b"h"),
             meta: pairs(b"m"),
             sums: pairs(b"s"),
+            tags: pairs(b"g"),
+            version: text("v").unwrap_or_default(),
+            order: opt_int(d, "o", 0),
+            gone: opt_bool(d, "gone", false),
             at: get(d, b"at").filter(|e| e.t == DATE)?.millis(),
             pieces: Card::pieces_of(d)?,
         })
@@ -115,6 +160,10 @@ mod tests {
             headers: pair("cache-control", "no-store"),
             meta: pair("$a.b", ""),
             sums: vec![],
+            tags: pair("a", "b"),
+            version: "7".into(),
+            order: 1 << 40,
+            gone: true,
             at: 5,
             pieces: vec![Piece { id: [7; 12], len: 1 << 40 }, Piece { id: [8; 12], len: 0 }],
         };

@@ -4,11 +4,17 @@
 //! blob that somebody needs:
 //! - A card is written soon after its blobs are done. Only blobs that were done long before the pass began can go (`Times::margin`), so
 //!   their cards were there when it began. A member that is behind the others, perhaps on purpose, counts back from where it is.
-//! - A card that is replaced keeps its _id, and so its place in the pass.
-//! - Blobs move only from the parts of an upload to a card, and the card is written before the parts go. So the parts are read first:
-//!   whoever is no longer there is in the cards already.
+//! - A document that is replaced keeps its _id, and so its place in the pass.
+//! - Blobs move from the parts of an upload to a card, and from there to the versions (versions.rs). Each time the new document is written
+//!   before the old one goes, and the pass reads in the same order: parts, cards, versions. So whoever has left a collection before the
+//!   pass came to its place was in the next one before that, and the pass has yet to read that one.
+//! - A version can become a card again, against this order. But then its document stays among the versions for as long as the card is there,
+//!   and also if the card is replaced: it is overwritten in its place with the same content, or goes with the file itself. So all blobs that
+//!   were in the versions once are found there, until their file is deleted for good.
+//! - Whether there are versions at all, the buckets say. The collection is made before the first bucket says so. Where one says so and the
+//!   collection is missing, it was lost, and nothing goes. Was it made after the pass had begun, the pass is given up.
 //! - A member of a replica set reads what a majority has, which nobody can take back.
-use super::{Card, DB, Files, OBJECTS, PARTS, UPLOADS};
+use super::{BUCKETS, Card, DB, Files, OBJECTS, PARTS, UPLOADS, VERSIONS, hurt, numbers, rules};
 use crate::base::chance::random_u64;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
@@ -32,20 +38,23 @@ const CHECKED: u64 = 8 << 20;
 
 /// When things are done.
 #[derive(Clone, Copy)]
-struct Times {
+pub(super) struct Times {
     /// The first pass after a start, and how long it is from one to the next.
-    first: Duration,
-    every: Duration,
+    pub first: Duration,
+    pub every: Duration,
     /// Blobs that were done so shortly before a pass stay.
-    margin: Duration,
+    pub margin: Duration,
     /// From one look for space to win to the next.
     look: Duration,
+}
+/// For tests: all of it within seconds.
+pub(super) fn hurries() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("KALKIDB_FILES_HURRY").is_some()
 }
 impl Times {
     fn new() -> Times {
         let s = Duration::from_secs;
-        // (for tests: all of it within seconds)
-        if cfg!(debug_assertions) && std::env::var_os("KALKIDB_FILES_HURRY").is_some() {
+        if hurries() {
             return Times { first: s(1), every: s(2), margin: s(12), look: s(1) };
         }
         Times { first: s(60), every: s(3600), margin: s(3600), look: s(10) }
@@ -77,19 +86,28 @@ impl Tending {
         Tending { srv, times, start, next: start + times.first, told: String::new() }
     }
     fn run(&mut self) {
+        // The first count has to read all cards: it is done before somebody asks.
+        if self.srv.db.blobs.count() > 0 {
+            let _ = numbers::counted(&self.srv);
+        }
         let (mut looked, mut more, mut clock) = (Instant::now(), false, (Instant::now(), now_ms()));
+        let (mut rules, mut rest) = (rules::Runs::new(self.times, self.start), None);
         while !self.srv.quit.load(Acquire) {
-            std::thread::park_timeout(if more { Duration::from_millis(10) } else { Duration::from_secs(1) });
+            std::thread::park_timeout(if more { Duration::from_millis(10) } else { rest.unwrap_or(Duration::from_secs(1)) });
             // Ids tell the time by the wall clock. When it has been set, or the machine has slept, they are of no use for a while.
             let passed = clock.0.elapsed().as_millis() as i64;
-            if (now_ms() - clock.1 - passed).abs() > 2000 {
+            let by = now_ms() - clock.1 - passed;
+            if by.abs() > 2000 {
                 self.next = self.next.max(Instant::now() + self.times.margin);
+                rules.clock_was_set(by);
             }
             clock = (Instant::now(), now_ms());
             // while somebody copies the data directory, it rests
             if gate::shut() {
                 continue;
             }
+            let r = hurt::look(&self.srv);
+            self.tell("mending damaged files", r);
             let blobs = self.srv.db.blobs.clone();
             let due = looked.elapsed() >= self.times.look;
             if more || due || blobs.wanted() {
@@ -105,12 +123,14 @@ impl Tending {
             if Instant::now() >= self.next {
                 self.next = Instant::now() + self.times.every;
                 if blobs.count() > 0 {
+                    blobs.look_again();
                     let r = self.pass();
                     self.tell("looking for files that nobody needs", r);
                 }
                 // (that took its time, which is not the clock's fault)
                 clock = (Instant::now(), now_ms());
             }
+            rest = rules.step(&self.srv);
         }
     }
     fn tell(&mut self, what: &str, r: Res<()>) {
@@ -128,12 +148,17 @@ impl Tending {
         let (began, clock) = (Instant::now(), now_ms());
         let Some((primary, second)) = self.may_sweep(&mut files)? else { return Ok(()) };
         let before = collections(&mut files)?;
-        if before.len() != 2 {
+        let there = |coll: &str| before.iter().any(|c| c.0 == coll);
+        if !there(OBJECTS) || !there(PARTS) {
             return bad(format!("{DB} lacks its collections {OBJECTS} and {PARTS}, so nobody knows which files are needed, and none is deleted"));
         }
+        if !there(VERSIONS) && files.find_one(BUCKETS, &doc(|o| o.doc("versions", &doc(|o| o.bool("$exists", true)))))?.is_some() {
+            return bad(format!("{DB} lacks its collection {VERSIONS}, so nobody knows which files are needed, and none is deleted"));
+        }
         let mut named = Named::new(files.blobs().count());
-        for coll in [PARTS, OBJECTS] {
-            self.collect(&mut files, coll, &mut named)?;
+        let mut marked = vec![];
+        for coll in [PARTS, OBJECTS, VERSIONS].into_iter().filter(|c| there(c)) {
+            self.collect(&mut files, coll, &mut named, &mut marked)?;
         }
         // Was it all one and the same, and is this member still in order?
         if collections(&mut files)? != before {
@@ -150,6 +175,9 @@ impl Tending {
         // After the sweep: should such an upload be ending at this moment, its card is there long before the next one.
         if primary {
             give_up(&mut files)?;
+            for (bucket, key) in marked {
+                files.heal(&bucket, &key)?;
+            }
         }
         self.told.clear();
         Ok(())
@@ -181,8 +209,9 @@ impl Tending {
         let known = self.start.elapsed().min(blobs::REMEMBERED).as_secs() as i64;
         Ok((state == 1 || now - (before as i64) < known).then_some((state == 1, before)))
     }
-    /// Notes all blobs that the documents of a collection name.
-    fn collect(&self, files: &mut Files, coll: &str, named: &mut Named) -> Res<()> {
+    /// Notes all blobs that the documents of a collection name. `marked`: the files among whose versions one is marked, as after a change
+    /// that was cut off.
+    fn collect(&self, files: &mut Files, coll: &str, named: &mut Named, marked: &mut Vec<(String, String)>) -> Res<()> {
         let mut last: Option<Vec<u8>> = None;
         loop {
             let start = Instant::now();
@@ -195,7 +224,8 @@ impl Tending {
                     o.doc("min", id);
                 }
                 o.doc("hint", &doc(|o| o.i32("_id", 1)));
-                o.doc("projection", &doc(|o| o.i32("c", 1)));
+                let fields = if coll == VERSIONS { &["c", "x", "b", "k"][..] } else { &["c"] };
+                o.doc("projection", &doc(|o| fields.iter().for_each(|k| o.i32(k, 1))));
                 o.i32("limit", BATCH);
                 o.i32("batchSize", BATCH);
                 o.bool("singleBatch", true);
@@ -207,6 +237,9 @@ impl Tending {
                 let id = get(d.v, b"_id").ok_or_else(|| fault(BAD_VALUE, format!("a document in {DB}.{coll} has no _id")))?;
                 let pieces = Card::pieces_of(d.v).ok_or_else(|| fault(BAD_VALUE, format!("a document in {DB}.{coll} can't be read, so no file is deleted")))?;
                 pieces.iter().for_each(|p| named.add(&p.id));
+                if get(d.v, b"x").is_some() {
+                    marked.extend(opt_str(d.v, "b").zip(opt_str(d.v, "k")).map(|(b, k)| (b.into(), k.into())));
+                }
                 last = Some(doc(|o| o.raw(id.t, b"_id", id.v)));
             }
             if last == was {
@@ -234,7 +267,7 @@ fn value(d: &[u8]) -> &[u8] {
 fn collections(files: &mut Files) -> Res<Vec<(String, Vec<u8>)>> {
     let r = files.ask(|o| {
         o.i32("listCollections", 1);
-        o.doc("filter", &doc(|o| o.doc("name", &doc(|o| o.raw(ARRAY, b"$in", &V::array([V::str(OBJECTS), V::str(PARTS)]).b)))));
+        o.doc("filter", &doc(|o| o.doc("name", &doc(|o| o.raw(ARRAY, b"$in", &V::array([OBJECTS, PARTS, VERSIONS].map(V::str)).b)))));
     })?;
     let one = |c: El| Some((opt_str(c.v, "name")?.to_string(), get(opt_doc(c.v, "info"), b"uuid")?.v.to_vec()));
     let mut all: Vec<_> = get(opt_doc(&r, "cursor"), b"firstBatch").into_iter().flat_map(|b| b.items()).filter_map(one).collect();
@@ -243,12 +276,26 @@ fn collections(files: &mut Files) -> Res<Vec<(String, Vec<u8>)>> {
 }
 /// Ends uploads that began long ago. What blobs that leaves go with the next pass.
 fn give_up(files: &mut Files) -> Res<()> {
-    let old = doc(|o| o.doc("at", &doc(|o| o.date("$lt", now_ms() - GIVEN_UP * DAY))));
-    while let Some(u) = files.find_one(UPLOADS, &old)? {
+    let mut last: Id = [0; 12];
+    loop {
+        let r = files.ask(|o| {
+            o.str("find", UPLOADS);
+            let old = doc(|o| {
+                o.doc("_id", &doc(|o| o.raw(OID, b"$gt", &last)));
+                o.doc("at", &doc(|o| o.date("$lt", now_ms() - GIVEN_UP * DAY)));
+            });
+            o.doc("filter", &old);
+            o.doc("sort", &doc(|o| o.i32("_id", 1)));
+            o.i32("limit", 1);
+            o.bool("singleBatch", true);
+        })?;
+        let Some(u) = get(opt_doc(&r, "cursor"), b"firstBatch").and_then(|b| b.items().next().map(|d| d.v.to_vec())) else { break };
         let id: Option<Id> = get(&u, b"_id").filter(|i| i.t == OID).and_then(|i| i.v.try_into().ok());
         let (Some(bucket), Some(key), Some(id)) = (opt_str(&u, "b"), opt_str(&u, "k"), id) else { return bad("an upload in parts can't be read") };
-        if !files.abort_upload(bucket, key, &id)? {
-            break; // it has just ended
+        last = id;
+        // (a bucket may have a rule of its own on that, which may give them more time)
+        if !rules::rules_upload(files, bucket, key)? {
+            files.abort_upload(bucket, key, &id)?;
         }
     }
     // Parts without an upload, which a crash may leave: it is written before the first of them, and goes after the last.

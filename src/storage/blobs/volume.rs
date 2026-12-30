@@ -18,6 +18,7 @@ use crate::types::bson::{hash_bytes, random_bytes, rd32, rd64};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::*};
 
 /// The most bytes that a volume has. Small in crash tests.
@@ -43,6 +44,12 @@ pub(super) struct Volume {
     pub(super) list: AtomicU64,
     /// Records that a start has found not to be whole, as a crash leaves them. The list leaves them out.
     pub(super) torn: Vec<u32>,
+    /// So often the disk could not read a part of it while its records were gone through: what is there was not found then.
+    pub(super) unread: AtomicU64,
+    /// That happened when it was opened. It may hold more than is known, so nothing is written to it, and it is not deleted.
+    pub(super) doubt: bool,
+    /// A flush has failed. The lock is held during each.
+    pub(super) failed: Mutex<bool>,
 }
 /// The checksum of a head at this place.
 fn head_sum(h: &[u8], born: u64, off: u64) -> u32 {
@@ -111,9 +118,31 @@ pub(super) fn id_of(p: &Path) -> Option<u64> {
     let n = p.file_name()?.to_str()?.strip_suffix(".vol")?;
     u64::from_str_radix(n, 16).ok().filter(|_| n.len() == 16)
 }
+/// The header of a new volume.
+pub(super) fn front(id: u64) -> [u8; HEADER as usize] {
+    let mut h = [0; HEADER as usize];
+    h[..8].copy_from_slice(MAGIC);
+    h[8] = FORMAT;
+    h[16..24].copy_from_slice(&id.to_le_bytes());
+    h[24..32].copy_from_slice(&(now_ms() as u64).to_le_bytes());
+    let sum = hash_bytes(2, &h[..56]);
+    h[56..].copy_from_slice(&sum.to_le_bytes());
+    h
+}
 impl Volume {
     pub(super) fn of(id: u64, born: u64, path: PathBuf, file: File) -> Volume {
-        Volume { id, born, path, file, end: AtomicU64::new(HEADER), synced: AtomicU64::new(HEADER), list: AtomicU64::new(0), torn: vec![] }
+        Volume { id, born, path, file, end: AtomicU64::new(HEADER), synced: AtomicU64::new(HEADER), list: AtomicU64::new(0), torn: vec![], unread: AtomicU64::new(0), doubt: false, failed: Mutex::new(false) }
+    }
+    /// Puts it on disk. Not after this has failed once: the system tells of what it could not write a single time, so another flush would
+    /// say that all is well.
+    pub(super) fn sync(&self) -> io::Result<()> {
+        let mut failed = self.failed.lock().unwrap();
+        if *failed {
+            return Err(super::clean::unsafe_volume());
+        }
+        let r = self.file.sync_data();
+        *failed = r.is_err();
+        r
     }
     /// Begins a new one, whose name is on disk when this returns. `after`: the newest there is.
     pub(super) fn create(dir: &Path, after: u64) -> io::Result<Volume> {
@@ -122,14 +151,7 @@ impl Volume {
     }
     /// The same with an id that it had elsewhere.
     pub(super) fn create_as(dir: &Path, id: u64) -> io::Result<Volume> {
-        let path = dir.join(name(id));
-        let mut h = [0; HEADER as usize];
-        h[..8].copy_from_slice(MAGIC);
-        h[8] = FORMAT;
-        h[16..24].copy_from_slice(&id.to_le_bytes());
-        h[24..32].copy_from_slice(&(now_ms() as u64).to_le_bytes());
-        let sum = hash_bytes(2, &h[..56]);
-        h[56..].copy_from_slice(&sum.to_le_bytes());
+        let (path, h) = (dir.join(name(id)), front(id));
         let file = private(&path)?;
         file.write_all_at(&h, 0)?;
         file.sync_all()?;

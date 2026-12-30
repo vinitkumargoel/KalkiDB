@@ -107,7 +107,8 @@ impl New<'_> {
 pub struct Group<'a> {
     log: &'a Log,
     t: MutexGuard<'a, Tail>,
-    first: Stamp,
+    /// None on a server that is in no replica set: its records have no trailers.
+    first: Option<Stamp>,
     /// The optime at which the whole group takes effect.
     pub last: u64,
     open: bool,
@@ -115,14 +116,19 @@ pub struct Group<'a> {
 impl Group<'_> {
     /// Adds a record to the oplog entry with this number. The last record is the one that makes the group count.
     pub fn put(&mut self, kind: u32, coll: u32, rid: u32, data: &[u8], entry: u32, flags: u32, extras: &[u8], last: bool) -> Place {
-        let mut new = New { hashed: None, kind: kind | if last { 0 } else { PART }, coll, rid, data, op: Some((extras, Stamp { flags, ..self.first })) };
+        let mut new = New { hashed: None, kind: kind | if last { 0 } else { PART }, coll, rid, data, op: self.first.map(|s| (extras, Stamp { flags, ..s })) };
         let sum = new.sum();
-        new.stamp(Stamp { ts: self.first.ts + entry as u64, ..self.first });
+        if let Some(s) = self.first {
+            new.stamp(Stamp { ts: s.ts + entry as u64, ..s });
+        }
         self.t.group = self.open;
         self.open = true;
         match self.log.append(&mut self.t, &new, sum, true) {
             Ok(p) => {
                 self.t.group = !last;
+                if self.first.is_none() {
+                    return p;
+                }
                 Place { ts: self.last, keep: self.log.oldest.load(Relaxed) < self.last, ..p }
             }
             Err(e) => {
@@ -180,8 +186,8 @@ impl Log {
     pub fn group(&self, size: u64, entries: u32, deletes: bool) -> Res<Group<'_>> {
         let mut t = self.tail.lock().unwrap();
         self.fits(&mut t, size, deletes)?;
-        let first = t.next(entries)?;
-        Ok(Group { log: self, last: first.ts + entries as u64 - 1, first, t, open: false })
+        let first = if self.replicated() { Some(t.next(entries)?) } else { None };
+        Ok(Group { log: self, last: first.map_or(t.last.ts, |s| s.ts + entries as u64 - 1), first, t, open: false })
     }
     /// Refuses a group of records for which the disk has no room, as it can't be broken off once it has begun.
     fn fits(&self, t: &mut Tail, size: u64, deletes: bool) -> Res<()> {

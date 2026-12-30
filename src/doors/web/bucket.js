@@ -1,0 +1,330 @@
+"use strict";
+// The tab "Bucket settings" of the page "Files": what holds for the bucket that is open. src/doors/dashboard/bucket.rs answers, and says
+// which settings the server knows: only these are shown. The form of each is that of the document of the bucket. The addresses that are
+// told of changes have a command of their own, manageFileEvents.
+
+/** What the tab shows. `from` holds after which upload each page begins; `now` is the server's time when it looked for uploads. */
+const BS = { bucket: "", settings: {}, writes: false, tells: null, has: null, wrong: "", ups: [], more: false, now: null, from: [], turn: 0 };
+const askBucket = (what, more = {}) => own("bucket", { do: what, bucket: F.bucket, ...more }).catch(e => { throw e.code === 13 ? new Refused("Your user may not do this with buckets. " + WHO_GIVES, 0) : e });
+const askTells = (what, more = {}) => cmd("admin", { manageFileEvents: what, bucket: F.bucket, ...more });
+const bsKnows = k => k in BS.settings, bsIs = k => BS.settings[k]?.is;
+/** A text from outside, safe to show. */
+const bsText = s => esc(plain(String(s ?? "")));
+const bsLines = s => s.split(/\r?\n/).filter(Boolean);
+
+async function loadBucketTab() {
+  const mine = ++BS.turn, bucket = F.bucket;
+  if (BS.bucket !== bucket) Object.assign(BS, { bucket, from: [], settings: {}, tells: null, ups: [] });
+  if (!bucket) return;
+  try {
+    const [r, u, all, t] = await Promise.all([askBucket("settings"), askBucket("uploads", BS.from.at(-1)), may(look("admin", { filesStatus: 1 })), ME.auth ? may(askTells("list")) : null, loadS3Keys()]);
+    if (mine === BS.turn) Object.assign(BS, r, { has: all?.buckets.find(b => b.name === bucket), tells: t?.addresses, ups: u.uploads, more: u.more, now: u.now, wrong: "" });
+  } catch (e) { if (e.code === "gone" || e.code === 401) throw e; if (mine === BS.turn) BS.wrong = e.message }
+}
+/** Stores a setting, or takes it away with null. The server refuses if it is not any more what the person has seen. */
+async function bsSet(setting, to, done, more = {}) {
+  const r = await askBucket("set", { setting, to, stamp: BS.settings[setting].stamp, ...more });
+  await again(); say(done);
+  return r;
+}
+
+// ---- what it looks like ----
+const bsPart = (title, help, right, body) => `<section><div class="head"><h2>${title}</h2><div class="row">${right}</div></div>${help ? `<p class="help">${help}</p>` : ""}${body}</section>`;
+/** Buttons only for whoever may use them. */
+const bsBtn = (...a) => BS.writes ? btn(...a) : "";
+function bucketTab() {
+  if (!F.bucket) return `<p>There are no buckets yet. ${F.writes ? 'Make the first one in the tab "Files".' : "Your user may not make one."}</p>`;
+  const pick = `<label class="pick">Bucket<select data-change="bsbucket">${F.buckets.map(b => `<option ${b.name === F.bucket ? "selected" : ""}>${esc(b.name)}</option>`).join("")}</select></label>`;
+  const tree = `<nav class="tree" aria-label="Buckets"><div><h3 class="help">Buckets</h3>${F.buckets.map(b => `<button type="button" data-act="bsbucket" data-arg="${esc(b.name)}" title="${esc(b.name)}" ${b.name === F.bucket ? 'aria-current="true"' : ""}><span>${esc(b.name)}</span></button>`).join("")}</div></nav>`;
+  const all = [bsKeys, bsPublic, bsCors, bsVersions, bsRules, bsMost, bsTags, bsTells, bsUploads];
+  return `${pick}<div class="browse">${tree}<div class="col settings">${BS.wrong ? alert(esc(BS.wrong)) : `${BS.writes ? "" : '<p class="help">Your user may see these settings, but not change them.</p>'}${all.map(f => f()).join("")}`}</div></div>`;
+}
+
+const bsMine = k => k.access.filter(a => a.bucket == null || a.bucket === F.bucket);
+function bsKeys() {
+  const help = "Programs that may use this bucket. Each signs its requests with a key.";
+  if (!ME.auth) return bsPart("Keys", help, "", s3NoAuth());
+  if (!F.keys) return bsPart("Keys", help, "", `<p class="help">${F.noKeys}</p>`);
+  const levels = Object.keys(S3_MAY), rows = F.keys.flatMap((k, i) => {
+    const here = bsMine(k);
+    if (!here.length) return [];
+    const most = levels[Math.max(...here.map(a => levels.indexOf(a.level)))];
+    return [`<tr data-act="s3key" data-arg="${i}" tabindex="0"><td><b>${bsText(k.label || "Unnamed")}</b></td><td class="mono">${esc(k.id)}</td><td>${S3_MAY[most] || ""}</td><td>${here.some(a => a.bucket == null) ? "All buckets" : "This one"}</td><td>${s3KeyState(k)}</td></tr>`];
+  });
+  return bsPart("Keys", help, btn("bskey", "New key for this bucket"), table(["Key", "Id", "May", "Holds for", "State"], rows, "No key may use this bucket yet."));
+}
+
+const bsUrl = (key = "") => `${s3Url()}/${F.bucket}/${key.split("/").map(encodeURIComponent).join("/")}`;
+function bsPublic() {
+  if (!bsKnows("public")) return "";
+  const p = bsIs("public"), all = p?.read?.includes(""), bars = p?.bars || {}, open = !!(p?.read?.length || p?.list);
+  // (what S3 calls the public access block: a program has set it, so that nobody opens the bucket by mistake)
+  const barred = bars.reading || bars.opening ? alert(`<b>A program has barred this bucket from being public.</b> ${bars.reading ? `Nobody can read it without a key${open ? ", whatever is set here" : ""}.` : "Nobody can open it further."}`, "info") + (BS.writes ? `<div>${btn("bsunbar", "Lift the bar")}</div>` : "") : "";
+  if (!open || bars.reading) return bsPart("Public reading", "", bars.reading || bars.opening ? "" : bsBtn("bspublic", "Make public"), `<div>${state("ok", "Private")}</div><p class="help">Only keys can read files here, and whoever has a link that was signed with one.</p>${barred}`);
+  const what = all ? "every file in this bucket" : `files whose names begin with ${p.read.map(r => `<b>${bsText(r)}</b>`).join(" or ")}`;
+  return bsPart("Public reading", "", bsBtn("bsprivate", "Make private") + (bars.opening ? "" : bsBtn("bspublic", "Change")), barred + (p.read?.length ? alert(`<b>Anyone can read ${what}.</b> It takes no key and no sign-in, only the address.`, "warn") : "")
+    + (p.read || []).map(r => copy(bsUrl(r))).join("") + (ME.s3Port ? "" : '<p class="help">The address works once the server is started with --s3.</p>')
+    + facts([["List of names", p.list ? state("warn", "Anyone can see it") : "Nobody can see it without a key"], p.index && ["First page", bsText(p.index)], p.error && ["Page for errors", bsText(p.error)]]));
+}
+
+function bsCors() {
+  if (!bsKnows("cors")) return "";
+  const rows = (bsIs("cors") || []).map((r, i) => `<tr><td class="cut" title="${bsText(r.origins.join("\n"))}"><b>${r.origins.includes("*") ? "Any website" : bsText(r.origins.join(", "))}</b></td><td>${bsText(r.methods.join(", "))}</td><td class="cut" title="${bsText(r.headers.join("\n"))}">${r.headers.includes("*") ? "Any" : bsText(r.headers.join(", ")) || "Only the usual ones"}</td><td class="cut" title="${bsText(r.shown.join("\n"))}">${bsText(r.shown.join(", ")) || "Only the usual ones"}</td><td class="n">${bsBtn("bscors", "Change", "small", i)} ${bsBtn("bsnocors", "Delete", "small danger", i)}</td></tr>`);
+  return bsPart("Websites", "A browser lets a page use this bucket only if a rule here names the page's address (CORS). A rule opens nothing by itself: a page also needs a link that your server has signed, unless the files are public.",
+    bsBtn("bssite", "Let my website in") + bsBtn("bscors", "New rule"), table(["Pages of", "Requests", "Headers they send", "Headers they read", ""], rows, "No website may use this bucket."));
+}
+const BS_METHODS = [["GET", "Get files"], ["HEAD", "Ask about files"], ["PUT", "Store files"], ["POST", "Send forms, and begin and end uploads in parts"], ["DELETE", "Delete files"]];
+/** Addresses of websites as browsers send them: without a path, and in small letters. */
+const bsOrigins = s => words(s).map(o => {
+  if (o.includes("*")) return o;
+  let u; try { u = new URL(o) } catch { }
+  if (!u || !/^https?:$/.test(u.protocol)) throw Error(`"${o}" is no address of a website. Write it with http:// or https:// in front.`);
+  return u.origin;
+});
+
+function bsVersions() {
+  if (!bsKnows("versions")) return "";
+  const v = bsIs("versions");
+  return bsPart("Versions", "", v === "on" ? bsBtn("bsversions", "Pause", "", "paused") : bsBtn("bsversions", v ? "Keep versions again" : "Keep versions", "", "on"),
+    v === "on" ? `<div>${state("ok", "On")}</div><p class="help">A file that is replaced or deleted stays as an older version, and can be brought back. Older versions take room until they are deleted, by hand or by a rule.</p>`
+      : v ? `<div>${state("warn", "Paused")}</div><p class="help">Versions that are there stay. What is replaced or deleted from now on is lost.</p>` : `<div>Off</div><p class="help">When a file is replaced or deleted, what it was is lost.</p>`);
+}
+
+const BS_RULE = ["id", "on", "prefix", "tags", "over", "under", "days", "date", "oldDays", "oldKept", "partsDays", "markers"];
+const bsSized = r => [r.over != null && `larger than ${size(r.over)}`, r.under != null && `smaller than ${size(r.under)}`].filter(Boolean).join(" and ");
+/** What a rule will do, in words. */
+function bsSays(r) {
+  const which = `files${r.prefix ? ` whose names begin with <b>${bsText(r.prefix)}</b>` : r.tags?.length || r.over != null || r.under != null ? "" : " in this bucket"}${r.tags?.length ? ` that have the ${r.tags.length === 1 ? "tag" : "tags"} ${r.tags.map(([k, v]) => `<b>${bsText(k)}=${bsText(v)}</b>`).join(" and ")}` : ""}${r.over != null || r.under != null ? ` that are ${bsSized(r)}` : ""}`;
+  const some = r.prefix || r.tags?.length || bsSized(r);
+  const all = some ? which : `all ${which}`, days = n => many(Number(n), "day"), kept = Number(r.oldKept || 0), more = Object.keys(r).filter(k => !BS_RULE.includes(k));
+  const does = [
+    r.days != null && `Deletes ${all}, each ${days(r.days)} after it was stored.`,
+    r.date && `Deletes ${all} from ${day(r.date)} on, also those that are stored later.`,
+    (r.days != null || r.date) && bsIs("versions") === "on" && "Each stays as an older version.",
+    r.oldDays != null && `Deletes older versions of ${some ? "these" : "all"} files ${days(r.oldDays)} after they were replaced${kept ? `, but keeps the newest ${kept === 1 ? "one" : num(kept)} of each file` : ""}.`,
+    r.partsDays != null && `Gives up uploads that have not ended ${days(r.partsDays)} after they began.`,
+    r.markers && "Forgets a deleted file when none of its versions is left.",
+  ].filter(Boolean);
+  if (more.length) does.push(`<b>It has more to it that this page can't show:</b> ${more.map(bsText).join(", ")}.`);
+  return does.join(" ") || "Does nothing yet.";
+}
+function bsRules() {
+  if (!bsKnows("rules")) return "";
+  const all = (bsIs("rules") || []).map((r, i) => `<div class="did"><div class="head"><div class="row"><b>${bsText(r.id || "Unnamed")}</b>${r.on ? state("ok", "On") : state("warn", "Off")}</div><div class="row">${bsBtn("bsrule", "Change", "small", i)}${bsBtn("bsruleon", r.on ? "Switch off" : "Switch on", "small", i)}${bsBtn("bsnorule", "Delete", "small danger", i)}</div></div><p>${bsSays(r)}</p></div>`).join("");
+  return bsPart("Rules for old files", "The server deletes files by these rules, about once an hour. Days count from midnight UTC.", bsBtn("bsrule", "New rule"), all || '<p>There is no rule. Files stay until someone deletes them.</p>');
+}
+
+const BS_UNITS = [["TB", 1e12], ["GB", 1e9], ["MB", 1e6]];
+const bsUnit = b => BS_UNITS.find(([, n]) => b >= n && b % (n / 1000) === 0) || BS_UNITS[2];
+function bsMost() {
+  if (!bsKnows("most")) return "";
+  // (older versions and what has come of uploads take room too)
+  const m = bsIs("most") || {}, has = BS.has, bytes = has && Number(has.bytes ?? 0) + Number(has.oldBytes ?? 0) + Number(has.partBytes ?? 0), use = (is, most, f) => `${is == null ? "Not counted yet" : f(is)}${most == null ? ", no limit" : ` of ${f(most)}`}`;
+  const full = [[bytes, m.bytes], [has?.files, m.files]].filter(([, most]) => most != null).map(([is, most]) => Number(most) ? 100 * Number(is ?? 0) / Number(most) : 100);
+  return bsPart("Limit", "An upload that would go over the limit is refused. Files that are here already stay.", bsBtn("bsmost", m.bytes != null || m.files != null ? "Change" : "Set a limit"),
+    (Math.max(0, ...full) >= 100 ? alert("<b>The bucket is full.</b> Delete files or raise the limit.") : Math.max(0, ...full) >= 90 ? alert("<b>The bucket is almost full.</b> Uploads are refused when it is.", "warn") : "") + facts([["Room", use(bytes, m.bytes, size)], ["Files", use(has?.files, m.files, num)]]));
+}
+
+function bsTags() {
+  if (!bsKnows("tags")) return "";
+  const all = bsIs("tags") || [];
+  return bsPart("Tags of the bucket", "Words of your own, for programs that sort buckets by them.", bsBtn("bstags", all.length ? "Change" : "Add tags"), all.length ? facts(all.map(([k, v]) => [bsText(k), bsText(v)])) : "<p>There are none.</p>");
+}
+const bsTagRow = ([k, v] = ["", ""]) => `<div class="place keyplace"><label>Name<input name="tag" value="${esc(k)}" maxlength="128" autocomplete="off"></label><label>Value<input name="value" value="${esc(v)}" maxlength="256" autocomplete="off"></label>${btn("dropplace", "Remove", "small")}</div>`;
+const bsTagRows = (all, title) => `<div class="places"><h3>${title}</h3>${all.map(bsTagRow).join("")}<div>${btn("bstagrow", all.length ? "Add another" : "Add a tag", "small")}</div></div>`;
+const bsTagsFrom = f => {
+  const values = f.getAll("value"), all = f.getAll("tag").map((k, i) => [k.trim(), values[i].trim()]).filter(([k, v]) => k || v);
+  if (all.some(([k]) => !k)) throw Error("Each tag needs a name.");
+  return all;
+};
+
+const BS_EVENTS = { stored: "stored", deleted: "deleted" };
+const bsTellState = t => !t.on ? state("warn", "Off") : t.failing ? state("bad", "Can't be told") : state("ok", "On");
+const bsTellNames = t => bsText([t.prefix && `${t.prefix}…`, t.suffix && `…${t.suffix}`].filter(Boolean).join(" and ")) || "All";
+const bsTellWhen = t => bsText(t.events.map(e => BS_EVENTS[e] || e).join(" or "));
+function bsTells() {
+  if (!BS.tells) return "";
+  const rows = BS.tells.map((t, i) => `<tr data-act="bstell" data-arg="${i}" tabindex="0"><td class="cut" title="${bsText(t.url)}"><b>${bsText(t.url)}</b></td><td>${bsTellWhen(t)}</td><td class="cut">${bsTellNames(t)}</td><td class="n">${num(t.waiting || 0)}</td><td class="nowrap">${t.told ? since(t.told) : "Not since the start"}</td><td>${bsTellState(t)}</td></tr>`);
+  return bsPart("Tell programs of changes", "The server sends a signed message to these addresses when a file was stored or deleted.", bsBtn("bsnewtell", "New address"), table(["Address", "When a file is", "Names", ">Waiting", "Last told", "State"], rows, "No address is told."));
+}
+/** The only time that the secret of an address can be seen. */
+function bsSecret(secret) {
+  ask("The secret of this address", `${alert("<b>Copy the secret now.</b> It is never shown again.", "warn")}<p>Your program checks with it that a message comes from this server.</p>${copy(secret)}`, "I have the secret", () => {});
+  $(".end [data-act=cancel]", dlg).remove();
+}
+
+const bsWho = u => { const k = u.by && F.keys?.find(k => k.id === u.by); return k ? bsText(k.label || k.id) : u.by ? `<span class="mono">${esc(u.by)}</span>` : '<span class="help">Not known</span>' };
+function bsUploads() {
+  const rows = BS.ups.map((u, i) => `<tr><td class="cut" title="${bsText(u.key)}">${bsText(u.key)}</td><td class="nowrap">${since(u.at)}</td><td class="nowrap">${u.last ? since(u.last) : '<span class="help">None yet</span>'}</td><td class="n">${num(u.parts)}</td><td class="n">${size(u.bytes)}</td><td>${bsWho(u)}</td><td class="n">${bsBtn("bsgiveup", "Give up", "small danger", i)}</td></tr>`), pages = BS.more || BS.from.length;
+  return bsPart("Uploads that have not ended", "Large files come in parts. The parts take room until the upload ends or is given up, which the server does by itself after 7 days if no rule says otherwise.", btn("reload", "Refresh") + (BS.ups.length ? bsBtn("bsgiveupall", "Give all up", "danger") : ""),
+    table(["File", "Begun", "Last part", ">Parts", ">Bytes", "By key", ""], rows, BS.from.length ? "There are no more." : "There are none.")
+    + (pages ? `<div class="row"><button type="button" data-act="bspage" data-arg="-1" ${BS.from.length ? "" : "disabled"}>Previous</button><button type="button" data-act="bspage" data-arg="1" ${BS.more ? "" : "disabled"}>Next</button></div>` : ""));
+}
+
+// ---- the forms ----
+const bsTick = (name, on, text, help = "", value = "1") => `<label class="check"><input type="checkbox" name="${name}" value="${value}" ${on ? "checked" : ""}><span>${text}${help ? `<span class="help">${help}</span>` : ""}</span></label>`;
+/** A number of days, or whatever `unit` says. Empty: undefined. */
+function bsCount(f, name, what, least = 1) {
+  const t = (f.get(name) || "").trim();
+  if (!t) return undefined;
+  if (!/^\d{1,9}$/.test(t) || +t < least) throw Error(`${what} has to be a whole number${least ? `, ${least} or more` : ""}.`);
+  return +t;
+}
+/** A size in MB, as bytes. Empty: undefined. */
+function bsMega(f, name) {
+  const t = f.get(name).trim();
+  if (!t) return undefined;
+  if (!/^\d+(\.\d+)?$/.test(t) || +t > 1e9) throw Error("A size has to be a number of MB, such as 5 or 0.1.");
+  return BigInt(Math.round(+t * 1e6));
+}
+/** The fields of `old` that a form doesn't know stay; those that it left empty go. */
+const bsWith = (old, now) => Object.fromEntries(Object.entries({ ...old, ...now }).filter(([, v]) => v !== undefined));
+/** A copy of a list with one entry changed, added at the end (i is "") or taken away (no `to`). */
+const bsPut = (setting, i, to) => { const all = [...bsIs(setting) || []]; if (i === "") all.push(to); else all.splice(+i, 1, ...to ? [to] : []); return all };
+
+const bsCorsForm = r => `<label>Pages of these websites<input name="origins" value="${esc(r.origins.join(", "))}" placeholder="https://shop.example, https://*.shop.example" autocomplete="off" spellcheck="false" required><span class="help">With commas between them. A star stands for anything.</span></label>
+<div class="places"><h3>May</h3>${BS_METHODS.map(([m, t]) => bsTick("methods", r.methods.includes(m), `${m}: ${t[0].toLowerCase()}${t.slice(1)}`, "", m)).join("")}</div>
+<label>Headers that they may send<input name="headers" value="${esc(r.headers.join(", "))}" placeholder="content-type, x-amz-*" autocomplete="off" spellcheck="false"><span class="help">A star alone allows any.</span></label>
+<label>Headers that they may read in answers<input name="shown" value="${esc(r.shown.join(", "))}" placeholder="ETag" autocomplete="off" spellcheck="false"></label>
+<label>Browsers remember this for, in seconds<input name="age" inputmode="numeric" value="${r.age ?? ""}" placeholder="5" autocomplete="off"></label>`;
+function bsCorsFrom(f) {
+  const methods = f.getAll("methods"), origins = bsOrigins(f.get("origins"));
+  if (!origins.length) throw Error("Name a website.");
+  if (!methods.length) throw Error("Choose what its pages may do.");
+  return { origins, methods, headers: words(f.get("headers")), shown: words(f.get("shown")), age: bsCount(f, "age", "The time", 0) };
+}
+
+function bsRuleForm(r) {
+  const n = (name, text, help = "") => `<label>${text}<input name="${name}" inputmode="numeric" value="${r[name] ?? ""}" placeholder="Never" autocomplete="off">${help ? `<span class="help">${help}</span>` : ""}</label>`;
+  return `<div class="fields bsrule"><label>Name<input name="id" value="${esc(r.id || "")}" maxlength="255" placeholder="Old logs" autocomplete="off" required></label>
+<label>Only files whose names begin with<input name="prefix" value="${esc(r.prefix || "")}" placeholder="logs/" autocomplete="off" spellcheck="false"><span class="help">Leave it empty for all files.</span></label>
+<div class="place"><label>Only files larger than, in MB<input name="over" inputmode="decimal" value="${r.over == null ? "" : Number(r.over) / 1e6}" placeholder="Any size" autocomplete="off"></label><label>And smaller than, in MB<input name="under" inputmode="decimal" value="${r.under == null ? "" : Number(r.under) / 1e6}" placeholder="Any size" autocomplete="off"></label></div>
+${bsKnows("tags") ? bsTagRows(r.tags || [], "Only files that have these tags") : ""}
+${n("days", "Delete files after, in days")}
+<label>Or delete them all on a day<input type="date" name="date" value="${r.date ? r.date.toISOString().slice(0, 10) : ""}"></label>
+${bsKnows("versions") ? n("oldDays", "Delete older versions after, in days") + `<label>But keep so many of them for each file<input name="oldKept" inputmode="numeric" value="${r.oldKept ?? ""}" placeholder="None" autocomplete="off"></label>` + bsTick("markers", r.markers, "Forget deleted files that have no version left") : ""}
+${n("partsDays", "Give up uploads that have not ended after, in days")}
+${bsTick("on", r.on, "The rule is on")}
+<section><h3>What it will do</h3><p id="bssays">${bsSays(r)}</p></section></div>`;
+}
+function bsRuleFrom(f, old) {
+  const date = f.get("date"), tags = bsKnows("tags") ? bsTagsFrom(f) : old.tags || [], versions = bsKnows("versions");
+  return bsWith(old, {
+    id: f.get("id").trim(), on: !!f.get("on"), prefix: f.get("prefix") || undefined, tags: tags.length ? tags : undefined, over: bsMega(f, "over"), under: bsMega(f, "under"), days: bsCount(f, "days", "The days"), date: date ? new Date(date + "T00:00:00Z") : undefined, partsDays: bsCount(f, "partsDays", "The days for uploads"),
+    ...versions ? { oldDays: bsCount(f, "oldDays", "The days for older versions"), oldKept: bsCount(f, "oldKept", "How many are kept"), markers: f.get("markers") ? true : undefined } : {},
+  });
+}
+const bsRuleRight = r => {
+  if (r.days != null && r.date) throw Error("Give either a number of days or a day, not both.");
+  if (r.oldKept != null && r.oldDays == null) throw Error("Say after how many days the other older versions are deleted.");
+  if (r.days == null && !r.date && r.oldDays == null && r.partsDays == null && !r.markers) throw Error("Say what the rule deletes, and when.");
+  return r;
+};
+// what the rule will do is said again after each key
+for (const kind of ["input", "click"]) document.addEventListener(kind, e => {
+  const form = e.target.closest?.("dialog form");
+  if (!form || !$("#bssays", form)) return;
+  setTimeout(() => { // (a click on "Remove" takes the row away only after this)
+    if (!form.isConnected) return;
+    try { $("#bssays", form).innerHTML = bsSays(bsRuleFrom(new FormData(form), dlg.rule)) } catch (e) { $("#bssays", form).textContent = e.message }
+  });
+});
+
+const bsPublicForm = p => `<p>Anyone who knows or guesses the address of a file can then get it, search engines too. What someone has fetched can't be taken back.</p>
+<label>Only files whose names begin with<textarea name="read" rows="3" spellcheck="false" placeholder="images/">${esc((p?.read || []).filter(Boolean).join("\n"))}</textarea><span class="help">One beginning on each line. Leave it empty for every file in the bucket, also those that come later.</span></label>
+${bsTick("list", p?.list, "Anyone can also see the list of all names", "Without this, one has to know a file's name to get it.")}
+<details ${p?.index || p?.error ? "open" : ""}><summary>For a website</summary><div class="fields"><label>First page of each folder<input name="index" value="${esc(p?.index || "")}" placeholder="index.html" autocomplete="off" spellcheck="false"></label><label>Page for errors<input name="error" value="${esc(p?.error || "")}" placeholder="404.html" autocomplete="off" spellcheck="false"></label></div></details>
+<label>Type <b>${esc(F.bucket)}</b> to confirm<input name="sure" autocomplete="off" spellcheck="false"></label>`;
+
+const bsTellForm = t => `<label>Address<input name="url" type="url" value="${esc(t.url || "")}" placeholder="https://shop.example/files-changed" autocomplete="off" spellcheck="false" required></label>
+<div class="places"><h3>Tell it when a file was</h3>${Object.entries(BS_EVENTS).map(([k, v]) => bsTick("events", t.events.includes(k), v[0].toUpperCase() + v.slice(1), "", k)).join("")}</div>
+<label>Only names that begin with<input name="prefix" value="${esc(t.prefix || "")}" placeholder="images/" autocomplete="off" spellcheck="false"></label>
+<label>Only names that end with<input name="suffix" value="${esc(t.suffix || "")}" placeholder=".jpg" autocomplete="off" spellcheck="false"></label>`;
+function bsTellFrom(f) {
+  const events = f.getAll("events"), url = f.get("url").trim();
+  if (!/^https?:\/\//i.test(url)) throw Error("The address has to begin with http:// or https://.");
+  if (!events.length) throw Error("Choose what it is told of.");
+  return { url, events, prefix: f.get("prefix"), suffix: f.get("suffix") };
+}
+
+// ---- what buttons do ----
+const BUCKET_ACTS = {
+  bsbucket: a => { openBucket(a); load(true, loadBucketTab) },
+  bspage: a => { const last = BS.ups.at(-1); if (+a < 0) BS.from.pop(); else if (BS.more && last) BS.from.push({ key: last.key, id: last.id }); else return; BS.more = false; return load(true, loadBucketTab) },
+  bskey: () => ask("New key", s3Form({ access: [{ bucket: F.bucket, level: "write" }] }), "Create key", async f => { const r = await askS3Keys("create", s3From(f)); await again(); showS3Key("The new key", r.id, r.secret) }),
+
+  bssite: () => ask("Let my website in", `<p>Its pages may then get files and upload them, with links that your server signs.</p><label>Address of the website<input name="origins" placeholder="https://shop.example" autocomplete="off" spellcheck="false" required><span class="help">As it stands in the browser. While you develop, perhaps http://localhost:3000 too, after a comma.</span></label>`, "Let it in", async f => {
+    const origins = bsOrigins(f.get("origins"));
+    if (!origins.length) throw Error("Name a website.");
+    await bsSet("cors", bsPut("cors", "", { origins, methods: ["GET", "HEAD", "PUT", "POST"], headers: ["*"], shown: ["ETag"], age: 3600 }), "Saved. Pages of this website can use the bucket now.");
+  }),
+  bscors: i => {
+    const old = i === "" ? { origins: [], methods: ["GET", "HEAD"], headers: [], shown: [] } : bsIs("cors")[i];
+    ask(i === "" ? "New rule for websites" : "Change this rule", bsCorsForm(old), "Save", async f => { await bsSet("cors", bsPut("cors", i, bsWith(old, bsCorsFrom(f))), "Saved.") });
+  },
+  bsnocors: i => ask("Delete this rule?", `<pre>${bsText(bsIs("cors")[i].origins.join("\n"))}</pre><p>Browsers then stop pages of these websites from using the bucket. Those that remember the rule do so a little later.</p>`, "Delete rule", async () => { await bsSet("cors", bsPut("cors", i), "Rule deleted.") }, "danger"),
+
+  bsversions: to => to === "on" ? ask("Keep versions?", "<p>From now on, a file that is replaced or deleted stays as an older version. A bucket with many changes takes more room, up to a whole copy for each change. You can pause this later, and delete older versions by a rule.</p>", "Keep versions", async () => { await bsSet("versions", "on", "Versions are kept from now on.") })
+    : ask("Pause versions?", "<p>Versions that are there stay. A file that is replaced or deleted from now on is lost.</p>", "Pause", async () => { await bsSet("versions", "paused", "Paused.") }),
+
+  bsrule: i => {
+    const old = i === "" ? { on: true } : bsIs("rules")[i];
+    dlg.rule = old;
+    ask(i === "" ? "New rule for old files" : "Change this rule", bsRuleForm(old), "Save", async f => {
+      const r = bsRuleRight(bsRuleFrom(f, old));
+      if ((bsIs("rules") || []).some((x, n) => x.id === r.id && String(n) !== i)) throw Error("Another rule has this name.");
+      await bsSet("rules", bsPut("rules", i, r), "Rule saved.");
+    });
+  },
+  bsruleon: async i => {
+    const r = bsIs("rules")[i], go = () => bsSet("rules", bsPut("rules", i, { ...r, on: !r.on }), r.on ? "The rule is off." : "The rule is on.");
+    if (r.on) await go(); else ask("Switch this rule on?", `<p>${bsSays(r)}</p>`, "Switch on", async () => { await go() });
+  },
+  bsnorule: i => ask("Delete this rule?", `<pre>${bsText(bsIs("rules")[i].id)}</pre><p>Files that it would have deleted stay.</p>`, "Delete rule", async () => { const all = bsPut("rules", i); await bsSet("rules", all.length ? all : null, "Rule deleted.") }, "danger"),
+
+  bspublic: () => { const old = bsIs("public"); ask(old ? "Change what is public" : "Make this bucket public?", bsPublicForm(old), old ? "Save" : "Make public", async f => {
+    if (f.get("sure") !== F.bucket) throw Error(`That is not ${F.bucket}.`);
+    const read = bsLines(f.get("read"));
+    if (f.get("error").trim() && !f.get("index").trim()) throw Error("A website with a page for errors needs a first page too.");
+    await bsSet("public", bsWith(old, { read: read.length ? read : [""], list: !!f.get("list"), index: f.get("index").trim() || undefined, error: f.get("error").trim() || undefined }), "Saved. It holds from the next request.", { sure: f.get("sure") });
+  }) },
+  bsunbar: () => ask("Lift the bar?", `<p>A program has set it so that nobody opens this bucket by mistake.${bsIs("public").read?.length || bsIs("public").list ? " What was open before it is <b>open to anyone again</b> at once." : " The bucket stays private until someone makes it public."}</p><label>Type <b>${esc(F.bucket)}</b> to confirm<input name="sure" autocomplete="off" spellcheck="false"></label>`, "Lift the bar", async f => {
+    if (f.get("sure") !== F.bucket) throw Error(`That is not ${F.bucket}.`);
+    await bsSet("public", bsWith(bsIs("public"), { bars: undefined }), "The bar is lifted.", { sure: f.get("sure") });
+  }),
+  bsprivate: async () => { await bsSet("public", bsIs("public").bars ? { read: [], list: false, bars: bsIs("public").bars } : null, "Private again. The next request without a key is refused.") },
+
+  bsmost: () => {
+    const m = bsIs("most") || {}, b = m.bytes == null ? null : Number(m.bytes), [unit, by] = b == null ? BS_UNITS[1] : bsUnit(b);
+    ask("Limit for this bucket", `<div class="place"><label>At most<input name="bytes" inputmode="decimal" value="${b == null ? "" : b / by}" placeholder="No limit" autocomplete="off"></label><label>Unit<select name="unit">${BS_UNITS.map(([u]) => `<option ${u === unit ? "selected" : ""}>${u}</option>`).join("")}</select></label></div><label>Files<input name="files" inputmode="numeric" value="${m.files ?? ""}" placeholder="No limit" autocomplete="off"></label>${BS.has ? `<p class="help">It has ${many(BS.has.files ?? 0, "file")} with ${size(BS.has.bytes ?? 0)} now.</p>` : ""}`, "Save", async f => {
+      const t = f.get("bytes").trim(), bytes = Math.round(+t * BS_UNITS.find(u => u[0] === f.get("unit"))[1]), files = bsCount(f, "files", "The number of files");
+      if (t && !(/^\d+(\.\d+)?$/.test(t) && bytes > 0 && bytes < 9e15)) throw Error("Give the room as a number, such as 50 or 1.5.");
+      const to = bsWith(m, { bytes: t ? BigInt(bytes) : undefined, files: files === undefined ? undefined : BigInt(files) });
+      await bsSet("most", Object.keys(to).length ? to : null, "Limit saved.");
+    });
+  },
+
+  bstags: () => ask("Tags of the bucket", bsTagRows(bsIs("tags")?.length ? bsIs("tags") : [undefined], "Tags"), "Save", async f => { const all = bsTagsFrom(f); await bsSet("tags", all.length ? all : null, "Tags saved.") }),
+  bstagrow: (_, b) => { b.parentNode.insertAdjacentHTML("beforebegin", bsTagRow()); $("input", b.parentNode.previousElementSibling).focus() },
+
+  bsnewtell: () => ask("New address", bsTellForm({ events: ["stored", "deleted"] }), "Save", async f => { const r = await askTells("create", bsTellFrom(f)); await again(); bsSecret(r.secret) }),
+  bstell: (i, tr) => {
+    const t = BS.tells[i];
+    openSide("Told of changes", `${BS.writes ? `<div class="row">${btn("bsedittell", "Change", "main", i)}${btn("bstesttell", "Send a test", "", i)}${btn("bsstoptell", t.on ? "Switch off" : "Switch on", "", i)}${btn("bsrenewtell", "New secret", "", i)}${btn("bsnotell", "Delete", "danger", i)}</div>` : ""}${t.failing ? alert(`<b>It could not be told since ${t.failing.since ? t.failing.since.toLocaleString("en-GB") : "a while"}.</b> ${bsText(t.failing.why)}`) : ""}
+${facts([["Address", `<code>${bsText(t.url)}</code>`], ["State", bsTellState(t)], ["When a file is", bsTellWhen(t)], ["Names", bsTellNames(t)], ["Waiting", many(t.waiting || 0, "message")], ["Last told", t.told ? since(t.told) : "Not since the server started"]])}`, tr);
+  },
+  bsedittell: i => { const t = BS.tells[i]; ask("Change this address", bsTellForm(t), "Save", async f => { await askTells("update", { id: t.id, ...bsTellFrom(f) }); await again(); say("Address saved.") }) },
+  bstesttell: async (i, b) => { b.disabled = true; try { const r = await askTells("test", { id: BS.tells[i].id }); say(r.told ? "The test message was taken." : `The test message was not taken. ${plain(r.why || "")}`) } finally { b.disabled = false } },
+  bsstoptell: async i => { const t = BS.tells[i]; await askTells("update", { id: t.id, on: !t.on }); await again(); say(t.on ? "It is not told of changes any more." : "It is told of changes from now on.") },
+  bsrenewtell: i => { const t = BS.tells[i]; ask("Make a new secret?", `<p>The secret that ${bsText(t.url)} has now ends at once. Your program needs the new one to check messages.</p>`, "Make a new secret", async () => { const r = await askTells("renew", { id: t.id }); await again(); bsSecret(r.secret) }) },
+  bsnotell: i => { const t = BS.tells[i]; ask("Delete this address?", `<pre>${bsText(t.url)}</pre><p>It is not told of changes any more, and its secret ends.</p>`, "Delete address", async () => { await askTells("delete", { id: t.id }); await again(); say("Address deleted.") }, "danger") },
+
+  bsgiveup: i => { const u = BS.ups[i]; ask("Give this upload up?", `<pre>${bsText(u.key)}</pre><p>The ${many(u.parts, "part")} that came are deleted. If a program is still sending, its upload fails and it has to start again. A file of this name that is there already stays.</p>`, "Give up", async () => { const r = await askBucket("giveup", { key: u.key, id: u.id }); await again(); say(r.was ? "Upload given up." : "It had ended already.") }, "danger") },
+  bsgiveupall: () => ask("Give all uploads up?", `<p>This gives up every upload in ${esc(F.bucket)} that had begun ${since(BS.now)}, also those on other pages. The parts that came are deleted. Programs that are still sending have to start again.</p>`, "Give all up", async () => {
+    const until = BS.now, bucket = F.bucket;
+    let n = 0, r;
+    do n += (r = await askBucket("giveupall", { bucket, until })).n; while (r.more);
+    BS.from = []; await again(); say(`${many(n, "upload")} given up.`);
+  }, "danger"),
+};
+const BUCKET_FORMS = {};

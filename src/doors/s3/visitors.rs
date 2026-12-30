@@ -1,0 +1,157 @@
+//! Requests without a signature. They get what the settings of a bucket open for everyone (files/public.rs), read anew each time, and
+//! nothing else: a request that asks for more is refused with the same words whether there is such a bucket or not.
+//!
+//! The functions that answer are those for keys. What they are given of the query is only what is named here, so that no word that they
+//! learn later is open to everyone by mistake.
+//!
+//! All buckets have one address, so a page in one of them can do in a browser what a page of any other can. No cookie is ever used here,
+//! so it reads nothing that a stranger can't. Only the pages of a bucket that was made a website may run scripts at all.
+use super::host::Place;
+use super::no::{No, busy, denied};
+use super::sign::Signed;
+use super::asked::WORDS;
+use super::{Call, Query, buckets, list, objects, plain};
+use crate::doors::files::Files;
+use crate::doors::files::public::Public;
+use crate::doors::web_server::{Answer, Method, Request, Visit};
+use std::net::IpAddr;
+
+/// What a list may be asked for. (Whose files they are is not for strangers.)
+const LISTS: [&str; 8] = ["list-type", "prefix", "delimiter", "marker", "start-after", "continuation-token", "max-keys", "encoding-type"];
+const FILES: [&str; 1] = ["partNumber"];
+
+/// The refusal of whoever shows no key.
+pub fn unsigned() -> No {
+    denied("Sign the request with a key. The dashboard's page \"Files\" makes them.")
+}
+/// Does a request say that it is signed, in whatever way? Then it is one of a key, and is refused if that is not right.
+pub fn is_signed(r: &Request, q: &Query) -> bool {
+    r.header("authorization").is_some() || q.all().any(|(k, _)| k == "AWSAccessKeyId" || begins(k, "x-amz-"))
+}
+fn begins(word: &str, with: &str) -> bool {
+    word.get(..with.len()).is_some_and(|w| w.eq_ignore_ascii_case(with))
+}
+/// Does this word ask for something that is only for keys? Others that mean nothing are passed over: people put ?v=2 behind the names of
+/// their files.
+fn is_closed(word: &str) -> bool {
+    // (a link could make a page of an image with these)
+    let changes = begins(word, "response-") || begins(word, "x-amz-");
+    changes || WORDS.contains(&word) || matches!(word, "versionId" | "uploads" | "uploadId" | "delete")
+}
+/// Answers a request that nobody has signed. `from`: who sends it.
+pub fn visit(v: &mut Visit, r: &Request, q: &Query, from: IpAddr, Place { bucket, key, hosted }: Place) -> Result<Answer, No> {
+    let reads = matches!(r.method, Method::Get | Method::Head) && r.len == 0 && !r.chunked;
+    if !reads || !buckets::is_name(&bucket) || q.all().any(|(k, _)| is_closed(k)) {
+        return Err(unsigned());
+    }
+    let mut files = Files::new(v.server());
+    let open = files.bucket(&bucket)?.map(|b| Public::of(&b)).filter(Public::is_open).ok_or_else(unsigned)?;
+    if !v.guest(from)? {
+        return Err(busy());
+    }
+    let lists = LISTS.iter().any(|w| q.has(w));
+    let known = if key.is_empty() { &LISTS[..] } else { &FILES };
+    let q = Query(q.all().filter(|(k, _)| known.contains(&&k[..])).cloned().collect());
+    let mut c = Call { files, signed: Signed::nobody(), v, r, q, bucket, key, hosted, about: "" };
+    match &open.index {
+        _ if c.key.is_empty() && (lists || open.index.is_none()) => match (open.lists(), r.method) {
+            (false, _) => Err(unsigned()),
+            (_, Method::Head) => buckets::head(&mut c),
+            _ => list::files(&mut c),
+        },
+        Some(index) => site(&mut c, &open, index),
+        None => alone(file(&mut c, &open)?),
+    }
+}
+fn file(c: &mut Call, open: &Public) -> Result<Answer, No> {
+    if open.shows(&c.key) { objects::get(c) } else { Err(unsigned()) }
+}
+/// A file of a bucket that is no website may come from anyone who can upload there. If it is a page, it runs no scripts and is no part of
+/// this address. That changes nothing for files that other pages use. (Browsers don't show a PDF then, and it can do nothing.)
+fn alone(mut a: Answer) -> Result<Answer, No> {
+    if !a.more.contains("\r\nContent-Type: application/pdf\r\n") {
+        a.more.push_str("Content-Security-Policy: sandbox\r\n");
+    }
+    Ok(a)
+}
+
+// ---- websites ----
+
+/// A page of a website. A folder shows its index page, and what is not there the error page.
+fn site(c: &mut Call, open: &Public, index: &str) -> Result<Answer, No> {
+    // (without the slash, the links of the page would lead elsewhere)
+    if c.key.is_empty() && !c.r.path.ends_with('/') {
+        return Ok(to_folder(c.r));
+    }
+    let folder = c.key.is_empty() || c.key.ends_with('/');
+    if folder {
+        c.key.push_str(index);
+    }
+    let no = match file(c, open) {
+        Err(no) if matches!(no.code, "NoSuchKey" | "AccessDenied") => no,
+        done => return done,
+    };
+    if !folder {
+        let page = format!("{}/{index}", c.key);
+        if open.shows(&page) && c.files.card(&c.bucket, &page)?.is_some() {
+            return Ok(to_folder(c.r));
+        }
+    }
+    match open.error.as_ref().filter(|e| open.shows(e)) {
+        Some(e) => error_page(c, e, no),
+        None => Err(no),
+    }
+}
+/// The same address with a slash behind it. A browser takes two slashes at the beginning, or a backslash as the second, for another host. A
+/// path begins so if the bucket is in the name of ours and the key begins with one, so that one is escaped.
+fn to_folder(r: &Request) -> Answer {
+    let query = if r.query.is_empty() { String::new() } else { format!("?{}", r.query) };
+    let path = match r.path.as_bytes().get(1) {
+        Some(c @ (b'/' | b'\\')) => format!("/%{c:02X}{}", &r.path[2..]),
+        _ => r.path.clone(),
+    };
+    plain("302 Found", format!("Location: {path}/{query}\r\n"))
+}
+/// The error page, whole: what the request says of parts and conditions was meant for another file.
+fn error_page(c: &mut Call, key: &str, no: No) -> Result<Answer, No> {
+    for _ in 0..3 {
+        let Some(card) = c.files.card(&c.bucket, key)? else { break };
+        let content = if c.r.method == Method::Head { Some(Box::new(std::io::empty()) as _) } else { c.files.read(&card, 0, card.size) };
+        // (it was replaced just now)
+        let Some(content) = content else { continue };
+        c.v.stream(card.size, content);
+        c.v.stay(!c.r.closes);
+        return Ok(plain(no.status, objects::about(&card)));
+    }
+    Err(no)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn words() {
+        assert!(["acl", "versions", "versionId", "uploads", "policy", "response-content-type", "Response-Expires", "x-amz-anything", "X-Amz-Date"].iter().all(|w| is_closed(w)));
+        assert!(!["v", "", "utm_source", "prefix", "partNumber", "ü-amz"].iter().any(|w| is_closed(w)));
+    }
+    #[test]
+    fn stays_here() {
+        let to = |path: &str| {
+            let mut r = Request::default();
+            (r.path, r.query) = (path.into(), "a=1".into());
+            to_folder(&r).more
+        };
+        assert_eq!(to("/box/docs"), "Location: /box/docs/?a=1\r\n");
+        assert_eq!(to("//evil.com/docs"), "Location: /%2Fevil.com/docs/?a=1\r\n");
+        assert_eq!(to("/\\evil.com/docs"), "Location: /%5Cevil.com/docs/?a=1\r\n");
+        assert_eq!(to(""), "Location: /?a=1\r\n");
+    }
+    #[test]
+    fn signed_in_whatever_way() {
+        let signed = |q: &str| is_signed(&Request::default(), &Query::read(q).unwrap());
+        assert!(signed("X-Amz-Signature=1") && signed("a=1&x-amz-algorithm") && signed("AWSAccessKeyId=a") && !signed("") && !signed("v=1&list-type=2"));
+        let mut r = Request::default();
+        r.headers.push(("authorization".into(), String::new()));
+        assert!(is_signed(&r, &Query::default()));
+    }
+}

@@ -3,7 +3,7 @@ use crate::commands::transactions;
 use crate::base::{clock, report, waits, work};
 use crate::base::cluster_part::{self, Part};
 use crate::base::err::*;
-use crate::commands::{check, params, proof, seen, state, status};
+use crate::commands::{auth, check, params, proof, seen, state, status};
 use crate::commands::cmd::args::{names, not_stable, stable, takes, unknown};
 use crate::commands::cmd::context::{Cx, is_change_stream};
 use crate::commands::rights::On;
@@ -223,7 +223,7 @@ impl<'a> Cx<'a> {
                 b"autocommit" | b"startTransaction" if e.t != BOOL => return err(TYPE, format!("BSON field '{}.{}' is the wrong type '{}', expected type 'bool'", self.name, String::from_utf8_lossy(e.key), type_name(e.t))),
                 b"autocommit" if !self.has("txnNumber") => return err(INVALID_OPTIONS, "'autocommit' field requires a transaction number to also be specified"),
                 b"startTransaction" if !self.has("autocommit") => return err(INVALID_OPTIONS, "'startTransaction' field requires 'autocommit' field to also be specified"),
-                b"txnNumber" | b"autocommit" | b"startTransaction" if !self.srv.db.log.replicated() && !router::on() => return err(ILLEGAL_OPERATION, report::no_set("Transaction numbers are only allowed on a replica set member or mongos")),
+                b"txnNumber" | b"autocommit" | b"startTransaction" if !self.srv.db.log.replicated() && !router::on() && !self.sess.ids.iter().any(auth::is_member) => return err(ILLEGAL_OPERATION, report::no_set("Transaction numbers are only allowed on a replica set member or mongos")),
                 b"apiVersion" => self.asks.api = true,
                 b"autocommit" => self.asks.txn |= 1,
                 b"startTransaction" => self.asks.txn |= 2,

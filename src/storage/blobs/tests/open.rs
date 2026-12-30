@@ -192,6 +192,32 @@ fn volumes_in_files() {
     let at = |vol, off| Head::read(&h.write(7, 64), vol, off);
     assert!(at(7, 64) == Some(h) && at(7, 72).is_none() && at(8, 64).is_none());
 }
+/// A volume that could not be flushed ends, and a power cut may have left of it heads without their contents. Such a piece must not take the
+/// place of the one that it is a copy of.
+#[test]
+fn what_never_got_to_the_disk_replaces_nothing() {
+    let d = Dir::new("unflushed");
+    let b = Blobs::open(&d.0).unwrap();
+    let id = put(&b, b"content");
+    close(&b);
+    let copy = b.append(id, 0, true, b"content").unwrap();
+    let path = b.known(|k| k.volumes[&copy.vol].path.clone());
+    b.tail.lock().unwrap().vol = None; // as flush() does after an error
+    let other = put(&b, b"other");
+    drop(b);
+    File::options().write(true).open(path).unwrap().write_all_at(&[0; 7], (copy.off as usize + HEAD) as u64).unwrap();
+    let b = Blobs::open(&d.0).unwrap();
+    assert_eq!((all(&b, &id), all(&b, &other)), (b"content".to_vec(), b"other".to_vec()));
+}
+#[test]
+fn a_flush_that_failed_is_not_made_up_for() {
+    let d = Dir::new("failed");
+    let b = Blobs::open(&d.0).unwrap();
+    let spot = b.append([7; 12], 0, true, b"content").unwrap();
+    let v = b.known(|k| k.volumes[&spot.vol].clone());
+    *v.failed.lock().unwrap() = true; // flush() has just been told so, and before it can say more, the volume ends
+    assert!(b.close(&mut b.tail.lock().unwrap()).is_err() && !b.known(|k| k.safe(&[spot])));
+}
 #[test]
 fn checks_go_round() {
     let d = Dir::new("round");

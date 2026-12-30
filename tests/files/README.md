@@ -15,17 +15,39 @@ KALKIDB=target/debug/kalkidb python3 tests/files/crash.py 600 17     # directly,
 | `basic.py` | storing, reading, replacing and deleting, and a kill |
 | `objects.py` | parts of files, conditions, headers, copies, many deletes, and writes that the other members don't confirm |
 | `uploads.py` | uploads in parts: any order, twice, given up, at once, 10,000 parts, kills |
+| `honest.py` | every action and every parameter of S3 that boto3 knows is done or refused, never passed over in silence. Whoever adds one moves it from `REFUSED` to `DONE` there |
+| `rename.py` | new names for files, with kills, among writers and readers, and on three members |
 | `lists.py` | lists against a simple model, buckets that are deleted under uploads, settings, CORS. `--many 1000000` measures |
+| `tags.py` | tags of files and buckets: limits, copies, links, rights, and changes while others store the same file |
 | `cors_page.py` | a page in Chromium that reads and uploads from another address. Needs playwright |
 | `signatures.py` | every kind of signature and checksum, right and wrong, by hand and by the programs |
+| `forms.py` | uploads by forms with a signed policy, right, wrong and broken, by boto3, Amazon's kit for JavaScript and a real form in Chromium; buckets in the name of the host |
+| `events.py` | programs that are told of new and deleted files: signatures, order, addresses that are refused, one that is away, kills, a full disk, another primary |
 | `keys.py` | what keys may do, how they end, that nobody else changes `kalkidb_files`, and where a secret could show |
+| `counts.py` | files and bytes of each bucket against a model, limits with 16 senders at once, the newest requests, named damage, when keys were used, also on a secondary |
 | `stream.py` | speed limits for slow lines, refusals while the sender still sends, connections that are kept |
 | `open.py` | starts after stops, kills and damage, and `--repairTo` |
 | `backup.py`, `backup_members.py` | `--backupTo` sends each byte once, also when killed, with a set and without. The part with S3 needs versitygw |
+| `backup_takeover.py` | another member goes on with a backup: little is sent twice, changes are saved within seconds, nothing needed is deleted. `KALKIDB_BEFORE` names an older version to mix it with |
 | `restore.py` | files come back as they were at any moment, from damaged backups too, and from copies by `createBackup` |
 | `members.py` | three members, the primary killed again and again: every confirmed file is whole on each |
+| `rules.py` | old files, versions and unfinished uploads go by the rules of their buckets, and nothing else does: with files that are replaced, rules that change, a clock that jumps, a new primary. `--many 1000000` measures |
 | `tools.py` | aws cli, boto3, s3cmd, rclone and Amazon's kit for JavaScript with their default settings |
+| `versions.py` | versions: every request, lists in pages, many writers of one file, and changes at random against a model, with kills and with a server that dies between any two writes |
+| `versions_members.py` | the same on three members whose primary dies again and again, and after restores to earlier moments |
 | `crash.py` | kills under all kinds of changes at once: confirmed files are whole, deleted ones gone, nothing is left over |
+| `mend.py` | damaged content is mended with that of other members while all is read and written, and the log names what nobody has whole |
+| `powercut.py` | power cuts in the middle of all kinds of changes, once and in a row: what the disk was never told to keep is gone, and every confirmed file is whole. Linux |
+| `failing.py` | system calls that fail one after another, while files come, while volumes are written anew, and at the start: refused is fine, lost is not. Needs strace |
+| `slowdisk.py` | a disk that takes 8 ms for each flush: many small uploads at once share them. Linux |
+| `network.py` | three members with cuts, and with lines of 100 and of 10 Mbit/s. Needs root and iptables |
+| `front.py` | behind nginx and Apache as files.md sets them up, with TLS of its own, and between members with TLS. Needs nginx and apache2 |
+| `dump.py` | `mongodump` and `mongorestore` beside stored files. Needs MongoDB's tools |
+| `clocks.py` | the clock of the machine jumps, back and ahead: files stay whole, nothing is swept too early. Linux |
+| `odd.py` | 600 clients at once, thousands of buckets, very many files in one folder, the longest names. `odd.py 10000 1000000` measures |
+| `together.py` | versions, tags, rules, forms, public files, websites, events, renames and domains in one bucket: the seams between them |
+| `docs.py` | every command and every piece of code in files.md, as it stands there. One without a check here fails the test |
+| `large.py` | 5 GB in one request and 6 GB in parts with `--long`: read from any place, copied, whole after a kill |
 | `space.py` | the space of deleted files comes back and nothing else goes, with kills, on a full disk and on members. Needs a debug build with `tiny-segments` |
 | `full_disk.py` | uploads are refused, all else goes on, and room comes back after deletes. Needs root |
 | `hostile.py` | broken requests, wrong signatures, strange names, crowds of slow senders, random changes |

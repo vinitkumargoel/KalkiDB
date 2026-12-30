@@ -13,7 +13,7 @@ pub enum Method {
     Put,
     Options,
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Request {
     pub method: Method,
     pub path: String,
@@ -34,6 +34,9 @@ pub struct Request {
     pub cookie: String,
     /// The version of the file that a browser has already.
     pub tag: String,
+    /// The part of a file that is wanted, and of which version of it.
+    pub range: String,
+    pub if_range: String,
     pub len: usize,
     /// Another web server has passed it on, so that its sender may be anywhere.
     passed: bool,
@@ -144,6 +147,8 @@ impl Seen {
             "content-type" => r.kind = v.into(),
             "cookie" => r.cookie = v.into(),
             "if-none-match" => r.tag = v.into(),
+            "range" => r.range = v.into(),
+            "if-range" => r.if_range = v.into(),
             // with two of them, a server before this one might have looked at the other
             "authorization" if !r.auth.is_empty() => return None,
             "authorization" => r.auth = v.into(),

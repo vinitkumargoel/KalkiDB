@@ -6,7 +6,7 @@ import argparse, concurrent.futures, os, shutil, signal, subprocess, sys, tempfi
 
 FOLDER = os.path.dirname(os.path.abspath(__file__))
 HELP = {"run", "server", "lab"}      # not tests
-ALONE = ["many", "mix"]              # they measure, so nothing else runs beside them
+ALONE = ["many", "mix", "slowdisk"]              # they measure, so nothing else runs beside them
 RESULTS = {0: "ok", 3: "skipped"}
 RUNNING = set()
 
@@ -74,7 +74,7 @@ def main():
     if unknown := [n for n in names if n not in there]:
         a.error(f"no such test: {', '.join(unknown)}. There are {', '.join(there)}")
     from lab import kit
-    if {"tools", "signatures"} & set(names):
+    if {"tools", "signatures", "forms"} & set(names):
         kit()   # here, as two at a time would get in each other's way
     env = {**os.environ, "KALKIDB": program, **({"LONG": "1"} if args.long else {})}
     seconds = 7200 if args.long else 600

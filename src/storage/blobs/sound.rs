@@ -1,4 +1,5 @@
 //! Volumes outside of a store, as a backup has them: another id for one, and whether all in it is what was written.
+use super::Piece;
 use super::volume::{HEAD, HEADER, Head, born_of, sum};
 use crate::types::bson::{hash_bytes, rd64};
 use std::io::{self, ErrorKind, Read};
@@ -25,8 +26,8 @@ pub struct Sound {
     /// Where records begin that are not what was written. After a crash there may be some that no card names.
     pub bad: Vec<u64>,
 }
-/// Reads a volume and compares all sums in it. An error of the kind InvalidData says that it is not this volume.
-pub fn sound(id: u64, from: &mut dyn Read) -> io::Result<Sound> {
+/// Reads a volume and compares all sums in it. `each` gets the records that are what was written. An error of the kind InvalidData says that it is not this volume.
+pub fn sound(id: u64, from: &mut dyn Read, each: &mut dyn FnMut(Piece)) -> io::Result<Sound> {
     let mut b = vec![];
     from.take(HEADER).read_to_end(&mut b)?;
     if b.len() < FRONT || hash_bytes(2, &b[..56]) != rd64(&b[56..]) || rd64(&b[16..]) != id {
@@ -55,7 +56,9 @@ pub fn sound(id: u64, from: &mut dyn Read) -> io::Result<Sound> {
         if (from.take(rest).read_to_end(&mut b)? as u64) < rest {
             return Ok(s);
         }
-        if sum(&b[..h.len as usize]) != h.sum {
+        if sum(&b[..h.len as usize]) == h.sum {
+            each(Piece::of(at, &h));
+        } else {
             s.bad.push(at);
         }
         at += h.size();
@@ -82,20 +85,20 @@ mod tests {
         let v = &blobs.volumes().unwrap()[0];
         let b = std::fs::read(&v.path).unwrap()[..v.bytes as usize].to_vec();
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(sound(v.id, &mut &b[..]).unwrap(), Sound { end: v.bytes, bad: vec![] });
-        assert!(sound(v.id + 1, &mut &b[..]).is_err());
+        assert_eq!(sound(v.id, &mut &b[..], &mut |_| {}).unwrap(), Sound { end: v.bytes, bad: vec![] });
+        assert!(sound(v.id + 1, &mut &b[..], &mut |_| {}).is_err());
         let mut other = b.clone();
         other[..FRONT].copy_from_slice(&renamed(b[..FRONT].try_into().unwrap(), v.id + 1));
-        assert_eq!(sound(v.id + 1, &mut &other[..]).unwrap(), Sound { end: v.bytes, bad: vec![] });
+        assert_eq!(sound(v.id + 1, &mut &other[..], &mut |_| {}).unwrap(), Sound { end: v.bytes, bad: vec![] });
         // cut within the last record
-        let cut = sound(v.id, &mut &b[..b.len() - 9]).unwrap();
+        let cut = sound(v.id, &mut &b[..b.len() - 9], &mut |_| {}).unwrap();
         assert!(cut.end < v.bytes && cut.bad.is_empty());
         // the head of the second record (the first has no content), and the content of a later one
         let mut hurt = b.clone();
         hurt[FRONT + HEAD + 3] ^= 1;
         let at = b.len() - 1000;
         hurt[at] ^= 1;
-        let s = sound(v.id, &mut &hurt[..]).unwrap();
+        let s = sound(v.id, &mut &hurt[..], &mut |_| {}).unwrap();
         assert_eq!((s.end, s.bad.len(), s.bad[0]), (v.bytes, 2, (FRONT + HEAD) as u64));
     }
 }

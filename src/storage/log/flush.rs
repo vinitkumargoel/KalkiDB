@@ -138,7 +138,15 @@ impl Log {
     pub fn sync(&self) {
         self.sync_to();
     }
-    /// The same for a network thread, unless others are at it for longer than `most`.
+    /// The same for one who only needs what was written up to `lsn`. Of many who wait here at once, all whose writes went along with the
+    /// flush of the first go on, instead of each making one of its own for what others have written since.
+    pub fn sync_past(&self, lsn: u64) {
+        let one = self.sync_lock.lock().unwrap();
+        if self.synced() < lsn {
+            self.sync_with(one);
+        }
+    }
+    /// The same as sync() for a network thread, unless others are at it for longer than `most`.
     pub fn sync_soon(&self, most: Duration) {
         let start = Instant::now();
         while !self.standing.load(Relaxed) {

@@ -8,7 +8,7 @@ use crate::base::work;
 use crate::commands::cmd::Server;
 use crate::network::tls::Secure;
 use std::io::{self, ErrorKind, Read, Write as _};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
 use std::time::{Duration, Instant};
@@ -33,12 +33,22 @@ const PART: usize = 256 << 10;
 const LARGE: usize = 256 << 10;
 /// The pages can load and do nothing but what comes from here, and no other page can show them inside itself.
 pub(super) const ALWAYS: &str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\n\
-    Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n";
+    Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n";
 
 enum Line {
     Plain,
     Tls(Box<Secure>),
 }
+/// How the body of an answer went.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Sent {
+    Whole,
+    /// Whoever wanted it has gone, or was too slow.
+    Left,
+    /// It could not be read here.
+    Broken,
+}
+type Hears = Box<dyn FnOnce(u64, Sent) + Send>;
 pub struct Visit {
     site: Arc<Site>,
     sock: Arc<TcpStream>,
@@ -57,6 +67,10 @@ pub struct Visit {
     held: Option<Box<dyn Send>>,
     /// The body of the next answer, in place of the one it has, and its length.
     source: Option<(u64, Box<dyn Read + Send>)>,
+    /// Hears how much of the next answer's body has gone, once it has ended.
+    hears: Option<Hears>,
+    went: u64,
+    broken: bool,
     /// Has the body of this request been read, or a part of it?
     pub(super) begun: bool,
     /// Something of it is still to come, so that nobody knows where another request would begin.
@@ -87,7 +101,7 @@ pub(super) fn meet(site: &Arc<Site>, sock: TcpStream, from: SocketAddr) {
         return;
     };
     let peer = Peer { addr: from.to_string(), client, server: Ipv4Addr::UNSPECIFIED.into() };
-    let v = Visit { site: site.clone(), sock, peer, place, line: Line::Plain, input: Input::default(), came: 0, new: true, bare: false, held: None, source: None, last: true, begun: false, unread: false };
+    let v = Visit { site: site.clone(), sock, peer, place, line: Line::Plain, input: Input::default(), came: 0, new: true, bare: false, held: None, source: None, hears: None, went: 0, broken: false, last: true, begun: false, unread: false };
     // when there is no thread to be had, the visit is dropped and the browser tries again
     // (the log shows this name, for all services)
     let _ = std::thread::Builder::new().name("dashboard".into()).stack_size(STACK).spawn(move || {
@@ -159,6 +173,14 @@ impl Visit {
         }
         if self.move_to(Place::Busy) { Ok(true) } else { Err(late()) } // it has just been ended
     }
+    /// Whoever it is gets something that is for everyone, and one of the places for that. `from`: the address that sends the request, which
+    /// a proxy may have passed on. False: there is none.
+    pub fn guest(&mut self, from: IpAddr) -> io::Result<bool> {
+        if !self.site.welcome(from, self.peer.client) {
+            return Ok(false);
+        }
+        if self.move_to(Place::Guest(from)) { Ok(true) } else { Err(late()) }
+    }
     /// Says whether another request may follow this one.
     pub fn stay(&mut self, yes: bool) {
         self.last = !yes;
@@ -171,6 +193,14 @@ impl Visit {
     /// the whole. The kind goes into the answer's own headers if `Answer::kind` is empty.
     pub fn stream(&mut self, len: u64, from: Box<dyn Read + Send>) {
         self.source = Some((len, from));
+    }
+    /// Tells how the body of the next answer went, when that has ended: how many bytes of it have been sent, and whether that was all.
+    pub fn when_sent(&mut self, f: impl FnOnce(u64, Sent) + Send + 'static) {
+        self.hears = Some(Box::new(f));
+    }
+    /// How many bytes of the connection have been used so far. The difference of two is what a request's body took, as it was sent.
+    pub fn used(&self) -> u64 {
+        self.came - self.input.len() as u64
     }
     /// Is all of the body of this request still to be read?
     pub fn is_unread(&self) -> bool {
@@ -267,9 +297,17 @@ impl Visit {
     fn idle_place(&self, code: &str, large: bool) -> Option<Place> {
         let good = self.site.service.rules().programs.is_some() || matches!(code, "200 OK" | "202 Accepted" | "304 Not Modified");
         let ok = !self.last && !self.unread && good && (!large || self.site.service.takes_files()) && self.quiet() && !self.site.quits();
-        if ok { self.site.rest() } else { None }
+        if ok { self.site.rest(&self.place) } else { None }
     }
     fn send(&mut self, a: Answer) -> io::Result<()> {
+        (self.went, self.broken) = (0, false);
+        let sent = self.send_all(a);
+        if let Some(f) = self.hears.take() {
+            f(self.went, if self.broken { Sent::Broken } else if sent.is_err() { Sent::Left } else { Sent::Whole });
+        }
+        sent
+    }
+    fn send_all(&mut self, a: Answer) -> io::Result<()> {
         let files = self.site.service.takes_files();
         let source = self.source.take();
         let len = source.as_ref().map_or(a.body.len() as u64, |s| s.0);
@@ -298,8 +336,10 @@ impl Visit {
         if !bare {
             o.extend_from_slice(&a.body);
         }
+        let len = if bare { 0 } else { a.body.len() as u64 };
         drop(a.body);
         let sent = self.put(&o);
+        self.went = if sent.is_ok() { len } else { 0 };
         self.held = None;
         sent
     }
@@ -312,12 +352,16 @@ impl Visit {
         while left > 0 {
             let most = ((b.len() - at) as u64).min(left) as usize;
             let n = match from.read(&mut b[at..at + most]) {
-                Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                n => n?,
+                Ok(n) if n > 0 => n,
+                r => {
+                    self.broken = true;
+                    return Err(r.err().unwrap_or_else(|| ErrorKind::UnexpectedEof.into()));
+                }
             };
             left -= n as u64;
             self.put_at_pace(&b[..at + n], &mut pace)?;
+            self.went += n as u64;
             at = 0;
         }
         if at > 0 { self.put(&b) } else { Ok(()) } // (nothing has followed the head)

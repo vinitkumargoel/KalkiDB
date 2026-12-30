@@ -119,6 +119,10 @@ impl Blobs {
         (t.pos, t.vol) = (HEADER, Some(v.clone()));
         Ok(v)
     }
+    /// So many bytes of files still fit on the disk before uploads are refused, and how large the disk is.
+    pub fn left(&self) -> Option<(u64, u64)> {
+        sys::disk(self.dir.parent().unwrap()).map(|(all, _, free)| (free.saturating_sub(spare(all)), all))
+    }
     /// How much may be written to win space: so much that the database doesn't notice. Where it has no room any more, nearly all.
     pub(super) fn room_to_clean(&self) -> u64 {
         let Some((all, _, free)) = sys::disk(self.dir.parent().unwrap()) else { return u64::MAX };
@@ -133,7 +137,7 @@ impl Blobs {
         let newest = self.known(|k| {
             let newest = k.volumes.values().max_by_key(|v| v.id);
             // (not with one that has a second name: a backup shares it)
-            let v = newest.filter(|v| !v.full() && sys::names(&v.file).is_ok_and(|n| n == 1)).cloned();
+            let v = newest.filter(|v| !v.full() && !v.doubt && sys::names(&v.file).is_ok_and(|n| n == 1)).cloned();
             k.needs.tail = Some(v.as_ref().map(|v| v.id));
             v
         });
@@ -165,7 +169,7 @@ impl Blobs {
             return if vol.synced() >= pos { Ok(()) } else { Err(unsafe_volume()) };
         }
         let upto = vol.end();
-        if let Err(e) = vol.file.sync_data() {
+        if let Err(e) = vol.sync() {
             let mut t = self.tail.lock().unwrap();
             if t.vol.as_ref().is_some_and(|v| v.id == vol.id) {
                 t.vol = None;
@@ -215,7 +219,9 @@ impl Writer {
             k.open.remove(&self.id);
             k.done(self.id);
             // (another member's blob may come a second time)
+            k.bytes += self.len;
             let old = k.blobs.insert(self.id, Blob { len: self.len, spots: self.spots.clone().into() })?;
+            k.bytes -= old.len;
             k.release(&old.spots);
             Some(k.take_dead(volumes_of(&old.spots)))
         });

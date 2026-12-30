@@ -159,6 +159,12 @@ The door for [S3's protocol](files.md) and the store behind it. `python3 tests/f
 | `tests/files/full_disk.py` | files fill a small disk: uploads are refused, all else goes on, and room comes back after deletes. Needs root |
 | `tests/files/many.py`, `mix.py` | up to a million small files: memory, starts, lists; and how much uploads slow the database beside them |
 | `tests/files/space.py` | the space of deleted files comes back, and nothing else goes: at random with kills, on a full disk, and on members of a set |
+| `tests/files/powercut.py`, `failing.py` | power cuts, and system calls that fail one after another, under all kinds of changes: every confirmed file is whole afterwards |
+| `tests/files/network.py`, `slowdisk.py`, `clocks.py` | members that are cut off or have slow lines, a disk with slow flushes, a clock that jumps |
+| `tests/files/front.py`, `dump.py` | nginx and Apache as [files.md](files.md#behind-a-proxy-or-a-tunnel) sets them up, TLS, and `mongodump` beside files |
+| `tests/files/together.py` | versions, tags, rules, forms, public files, events and renames in one bucket |
+| `tests/files/docs.py` | every command and piece of code in [files.md](files.md), run as it stands there |
+| `tests/files/odd.py` | 600 clients at once, 10,000 buckets, a million files in one folder, the longest names |
 | `tests/files/hostile.py` | broken requests, wrong signatures, strange names, huge heads, crowds of slow senders, and good requests with random changes |
 
 ### What people use
@@ -206,6 +212,14 @@ python3 tests/run.py --base origin/main    # also compares answers and speed wit
 | `harness`, `cases`, `speed` | only with `--base`: `tests/harness/run.py`, `tests/answers/run_cases.py` and `tests/harness/speed.py` with release builds of both versions |
 
 It needs cargo, `cc`, node, pymongo, boto3 and zstandard. What each check printed stays in `target/checks/logs`, and the files of one that failed in `target/checks/files`.
+Nobody tries the server on Windows here, but it has to compile. After a change in `src/base/sys` or in what only some systems have, check that, for example on Debian or Ubuntu:
+
+```bash
+apt install gcc-mingw-w64-x86-64
+rustup target add x86_64-pc-windows-gnu
+cargo check --target x86_64-pc-windows-gnu
+```
+
 If you change the Docker image, also build it and test it with `tests/programs/image.py` ([how](docker.md#make-a-new-version)). The other tests need MongoDB, hours, root or a machine of their own, so run those that fit your change.
 
 To run the sweep alone, which takes about five minutes on four cores:

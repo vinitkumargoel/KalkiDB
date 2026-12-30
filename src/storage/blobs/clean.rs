@@ -56,14 +56,14 @@ const LATE: u32 = if cfg!(debug_assertions) { 0 } else { 600 };
 /// So long is a late one remembered. A scan of all cards takes less, and few members of a set are kept further behind.
 pub const REMEMBERED: Duration = Duration::from_secs(8 * 86_400);
 /// So many bytes are moved between two flushes. An upload that ends meanwhile waits for no more than that.
-const STEP: u64 = 4 * PIECE as u64;
+pub(super) const STEP: u64 = 4 * PIECE as u64;
 
 /// A piece that has been written once more.
-struct Move {
-    id: Id,
-    n: u32,
-    from: Spot,
-    to: Spot,
+pub(super) struct Move {
+    pub(super) id: Id,
+    pub(super) n: u32,
+    pub(super) from: Spot,
+    pub(super) to: Spot,
 }
 impl Use {
     /// Bytes that go when this volume is written anew. Not the list at its end: its records need one there too.
@@ -80,6 +80,14 @@ impl Known {
             }
             all
         })
+    }
+    /// Bytes of all records that belong to whole blobs. The first time it counts them.
+    pub(super) fn needed(&mut self) -> u64 {
+        self.uses().values().fold(0, |a, u| a.wrapping_add(u.live))
+    }
+    /// The same and `bytes`, from the blobs themselves.
+    pub(super) fn recount(&self) -> (u64, u64) {
+        self.blobs.values().fold((0, 0), |a, b| (a.0 + b.spots.iter().map(Spot::size).sum::<u64>(), a.1 + b.len))
     }
     /// A record of a blob that is not whole yet has been written.
     pub(super) fn opened(&mut self, s: &Spot) {
@@ -122,7 +130,7 @@ impl Known {
     }
     fn dead(&mut self, vol: u64) -> bool {
         let u = self.uses().get(&vol).copied().unwrap_or_default();
-        let dead = u.live == 0 && u.open == 0;
+        let dead = u.live == 0 && u.open == 0 && self.volumes.get(&vol).is_none_or(|v| !v.doubt);
         debug_assert!(!dead || !self.blobs.values().any(|b| b.spots.iter().any(|s| s.vol == vol)), "a volume counts as dead, but a blob lies in it");
         dead
     }
@@ -190,6 +198,7 @@ impl Blobs {
                     if f(k, id)
                         && let Some(b) = k.blobs.remove(id)
                     {
+                        k.bytes -= b.len;
                         k.release(&b.spots);
                         touched.extend(volumes_of(&b.spots));
                         n += 1;
@@ -279,7 +288,7 @@ impl Blobs {
     /// with.) On a full disk even a little is worth the work.
     fn easiest(&self, tight: bool) -> Option<Arc<Volume>> {
         let room = self.room_to_clean();
-        let worth = |v: &Volume, u: Use| u.open == 0 && u.live > 0 && u.live <= room && u.dead(v) > if tight { u.live / 8 } else { u.live };
+        let worth = |v: &Volume, u: Use| !v.doubt && u.open == 0 && u.live > 0 && u.live <= room && u.dead(v) > if tight { u.live / 8 } else { u.live };
         self.known(|k| {
             let tail = k.tail();
             let all: Vec<_> = k.volumes.values().filter(|v| Some(v.id) != tail && !k.needs.stuck.contains(&v.id)).cloned().collect();
@@ -358,7 +367,7 @@ impl Blobs {
         Ok(*off < end)
     }
     /// From here on the copies count, once they are on disk. Whoever reads the old ones has their volume open.
-    fn change_places(&self, mut moved: Vec<Move>) -> io::Result<()> {
+    pub(super) fn change_places(&self, mut moved: Vec<Move>) -> io::Result<()> {
         if moved.is_empty() {
             return Ok(());
         }

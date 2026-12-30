@@ -42,7 +42,7 @@ const list = async (db, command) => (await look(db, command)).cursor.firstBatch;
 const own = async (path, doc) => answered(await api(path, doc));
 const may = p => p.catch(e => { if (e.code === "gone" || e.code === 401) throw e; return null });
 const READ_TIME = 10000;
-const explained = e => e.code === 13 ? "Your user may not see this. A user with the role root, or clusterMonitor for what the server does, can." : esc(e.message);
+const explained = e => e.code === 13 ? "Your user may not see this. A user with the role root, or clusterMonitor for what the server does, can." : e.code === 13436 ? "This server belongs to a replica set that has not been started, or it is still copying the data of the others. The page Replication says more." : esc(e.message);
 
 // ---- what the page remembers ----
 /** Who is signed in, and what the server says of itself. */
@@ -75,13 +75,15 @@ const each = (time, n) => n > 0.01 ? time / n / 1000 : null;
 const CHARTS = {
   ops: { lines: [reads, writes], fmt: v => per(v) + " per second", least: 3 },
   time: { lines: [v => each(v[7], v[8]), v => each(v[9], v[10])], fmt: v => num(v, 2) + " ms", least: 0.03 },
+  ...CHARTS_OF_FILES,
 };
 const RANGES = { live: ["Live", 120, 1], hour: ["1 hour", 3600, 5], day: ["24 hours", 86400, 60] };
-const clock = t => new Date(t).toLocaleTimeString("en", { hour: "2-digit", minute: "2-digit", ...S.range === "live" ? { second: "2-digit" } : {}, hour12: false });
+const clock = (t, range) => new Date(t).toLocaleTimeString("en", { hour: "2-digit", minute: "2-digit", ...range === "live" ? { second: "2-digit" } : {}, hour12: false });
+/** `data` of a chart: it has points of its own, only live ones. */
 function chart(box) {
-  const c = CHARTS[box.dataset.chart], d = S.range === "live" ? D.live : D.past[S.range] || [], svg = $("svg", box), W = svg.clientWidth;
+  const c = CHARTS[box.dataset.chart], range = c.data ? "live" : S.range, d = c.data ? c.data() : range === "live" ? D.live : D.past[range] || [], names = c.names || ["Reads", "Writes"], svg = $("svg", box), W = svg.clientWidth;
   if (!W) return;
-  const H = 220, L = 44, R = W - 58, T = 10, B = H - 26, [, secs, step] = RANGES[S.range];
+  const H = 220, L = 44, R = W - 58, T = 10, B = H - 26, [, secs, step] = RANGES[range];
   const end = d.at(-1)?.t || Date.now(), start = Math.max(end - secs * 1000, Math.min(d[0]?.t || 0, end - 30000 * Math.min(step, 10)));
   const seen = d.filter(p => p.t >= start), bin = Math.max(1, Math.ceil(seen.length / 240)), mean = [];
   for (let i = 0; i < seen.length; i += bin) {
@@ -91,28 +93,28 @@ function chart(box) {
   const top = Math.max(c.least, ...mean.flatMap(p => p.y)), unit = [1, 2, 2.5, 5, 10].map(m => m * 10 ** Math.floor(Math.log10(top / 3))).find(s => s * 3 >= top * 0.999), max = unit * 3;
   const x = t => L + (R - L) * (t - start) / (end - start), y = v => B - (B - T) * v / max, digits = (String(+unit.toFixed(4)).split(".")[1] || "").length;
   let o = [0, 1, 2, 3].map(i => `<path d="M${L} ${y(unit * i)}H${R}" stroke="var(--line)"/><text x="${L - 8}" y="${y(unit * i) + 4}" text-anchor="end">${max >= 10000 ? short(unit * i) : num(unit * i, digits)}</text>`).join("");
-  [0, .5, 1].forEach((f, k) => o += `<text x="${L + (R - L) * f}" y="${H - 4}" text-anchor="${["start", "middle", "end"][k]}">${clock(start + (end - start) * f)}</text>`);
+  [0, .5, 1].forEach((f, k) => o += `<text x="${L + (R - L) * f}" y="${H - 4}" text-anchor="${["start", "middle", "end"][k]}">${clock(start + (end - start) * f, range)}</text>`);
   const last = mean.at(-1)?.y.map(v => y(v ?? 0)) || [B, B];
   if (Math.abs(last[0] - last[1]) < 18) { const m = Math.min((last[0] + last[1]) / 2, B - 5), up = last[0] < last[1] ? -9 : 9; last[0] = m + up; last[1] = m - up }
-  ["Reads", "Writes"].forEach((name, n) => {
+  names.forEach((name, n) => {
     let path = "", before = null; // what is missing stays a gap
     for (const p of mean) { if (p.y[n] === null) { before = null; continue } const at = `${x(p.t).toFixed(1)} ${y(p.y[n]).toFixed(1)}`; path += before && p.t - before < 4000 * step * bin ? `L${at}` : `M${at}L${at}`; before = p.t }
     o += `<path d="${path}" fill="none" stroke="var(--${n ? "accent" : "ink"})" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/><text x="${R + 8}" y="${last[n] + 4}">${name}</text>`;
   });
   svg.innerHTML = o + '<path class="x" stroke="var(--muted)"/>';
-  box.plot = { mean, x, L, R, T, B, c };
+  box.plot = { mean, x, L, R, T, B, c, range, names };
   if (box.over != null) hover(box, box.over);
 }
 function hover(box, px) {
-  const { mean, x, L, R, T, B, c } = box.plot, tip = $(".tip", box), off = px == null || !mean.length || px < L - 10 || px > R + 20;
+  const { mean, x, L, R, T, B, c, range, names } = box.plot, tip = $(".tip", box), off = px == null || !mean.length || px < L - 10 || px > R + 20;
   box.over = off ? null : px; tip.hidden = off;
   if (off) return $(".x", box)?.setAttribute("d", "");
   const p = mean.reduce((a, b) => Math.abs(x(b.t) - px) < Math.abs(x(a.t) - px) ? b : a), at = x(p.t);
   $(".x", box).setAttribute("d", `M${at} ${T}V${B}`);
-  tip.innerHTML = `<b>${clock(p.t)}</b>${["Reads", "Writes"].map((n, i) => `<br><i class="c${i}"></i>${n} ${p.y[i] === null ? "none" : c.fmt(p.y[i])}`).join("")}`;
+  tip.innerHTML = `<b>${clock(p.t, range)}</b>${names.map((n, i) => `<br><i class="c${i}"></i>${n} ${p.y[i] === null ? "none" : c.fmt(p.y[i])}`).join("")}`;
   tip.style.left = Math.max(0, at + 12 + tip.offsetWidth > box.clientWidth ? at - 12 - tip.offsetWidth : at + 12) + "px";
 }
-const plot = (k, title) => `<section><h2>${title}</h2><div class="chart" data-chart="${k}"><svg role="img" aria-label="${title}, reads and writes"></svg><div class="tip" hidden></div></div></section>`;
+const plot = (k, title, what = "reads and writes") => `<section><h2>${title}</h2><div class="chart" data-chart="${k}"><svg role="img" aria-label="${title}, ${what}"></svg><div class="tip" hidden></div></div></section>`;
 
 // ---- what changes while one looks ----
 /** `first` is what has to be applied before this: pollPast fills D.live only while it is empty. */
@@ -304,15 +306,15 @@ const savedAlert = () => late() ? alert(`<b>The backup doesn't get what is new.<
 const savedFact = () => { const b = D.saved; return !b ? state("warn", "Off: start with --backupTo to save every change on another disk") : `${b.state === "failing" ? state("bad", esc(b.message)) : b.state === "waiting" ? state("info", esc(b.message)) : state("ok", `Everything up to ${since(b.savedUpTo)}`)}<br><span class="help">In ${esc(b.to)}${b.encrypted ? ", encrypted" : ""}. ${b.fullBackupSince ? "A full backup is being made." : b.lastFullBackup ? `Last full backup ${since(b.lastFullBackup)}.` : "No full backup yet."}</span>` };
 const V = {
   overview: {
-    load: async () => { const past = pollPast(); await Promise.all([look("admin", { hello: 1 }).then(r => D.hello = r), past, pollNow(past), pollOps(), pollTop(), may(loadSlow()), may(loadSaved()), pollWaiting()]) },
+    load: async () => { const past = pollPast(); await Promise.all([look("admin", { hello: 1 }).then(r => D.hello = r), past, pollNow(past), pollOps(), pollTop(), may(loadSlow()), may(loadSaved()), pollWaiting(), loadStoredLine()]) },
     html: () => head("Overview", `${esc(address())}${role()}${D.now ? ` · <span id="up">${up()}</span>` : ""}`, `<div class="seg" role="group" aria-label="Time range">${Object.entries(RANGES).map(([k, r]) => `<button type="button" data-act="range" data-arg="${k}" aria-pressed="${S.range === k}">${r[0]}</button>`).join("")}</div>${S.range === "live" ? btn("pause", S.paused ? "Resume" : "Pause") : ""}`)
       + (missing().length ? alert(`<b>${many(missing().length, "slow query")} would be faster with an index.</b> The slowest took ${num(Math.max(...missing().map(s => s.max)))} ms. <a href="#slow-queries">Show slow queries</a>`, "warn") : "")
-      + `<div id="saved">${savedAlert()}</div><div id="asks">${asksAlert()}</div><div class="tiles" id="tiles">${tiles()}</div>${charts()}<div class="two"><section><h2>Busiest collections</h2><div id="hot">${hot()}</div></section><section><h2>Running now</h2><div id="ops">${opsTable(true)}</div></section></div>`,
-    tick: n => { const p = S.paused ? [] : [pollNow()]; if (n % 2 === 0) p.push(pollOps()); if (n % 5 === 2) p.push(pollTop()); if (n % 5 === 4 && ME.auth) p.push(pollWaiting()); if (n % 30 === 9) p.push(may(loadSaved())); if (S.range !== "live" && n % (S.range === "hour" ? 5 : 60) === 0) p.push(pollPast()); return p },
-    show: () => { put("up", up()); put("saved", savedAlert()); put("asks", asksAlert()); put("nwaits", waitCount()); put("tiles", tiles()); put("hot", hot()); put("ops", opsTable(true)); if (!S.paused || S.range !== "live") $$(".chart").forEach(chart) },
+      + `<div id="saved">${savedAlert()}</div><div id="storedalert">${storedAlert()}</div><div id="asks">${asksAlert()}</div><div class="tiles" id="tiles">${tiles()}</div><div id="stored">${storedShort()}</div>${charts()}<div class="two"><section><h2>Busiest collections</h2><div id="hot">${hot()}</div></section><section><h2>Running now</h2><div id="ops">${opsTable(true)}</div></section></div>`,
+    tick: n => { const p = S.paused ? [] : [pollNow()]; if (n % 2 === 0) p.push(pollOps()); if (n % 5 === 2) p.push(pollTop()); if (n % 5 === 4 && ME.auth) p.push(pollWaiting()); if (n % 30 === 9) p.push(may(loadSaved()), loadStoredLine()); if (S.range !== "live" && n % (S.range === "hour" ? 5 : 60) === 0) p.push(pollPast()); return p },
+    show: () => { put("up", up()); put("saved", savedAlert()); put("storedalert", storedAlert()); put("stored", storedShort()); put("asks", asksAlert()); put("nwaits", waitCount()); put("tiles", tiles()); put("hot", hot()); put("ops", opsTable(true)); if (!S.paused || S.range !== "live") $$(".chart").forEach(chart) },
   },
   collections: { load: async () => { await loadDbs(); await loadColl() }, html: collections },
-  files: { load: loadFiles, html: filesPage },
+  files: { load: loadFiles, html: filesPage, get tick() { return F.tab === "overview" ? storageTick : undefined }, show: storageShow },
   "slow-queries": {
     load: loadSlow,
     html: () => head("Slow queries", `Operations that took ${num(D.limit || 100)} ms or longer, alike ones together. The server keeps the last 200 in memory.`, btn("reload", "Refresh") + btn("threshold", "Change limit"))
@@ -329,7 +331,7 @@ const V = {
     load: async () => { const [r] = await Promise.all([look("admin", { usersInfo: { forAllDBs: true } }), !D.dbs.length || D.stale ? may(loadNames()) : null]); D.users = r.users.filter(u => !(u.db === "$external" && /^(agent|app)\./.test(u.user))) },
     html: () => head("Users", "The same users sign in here, in mongosh and in your programs.", btn("adduser", "Add user", "main"))
       + (ME.auth ? "" : alert("<b>This server doesn't ask for a sign-in,</b> so users make no difference yet. Create one who may do everything, then start the server with --auth.", "warn"))
-      + table(["User", "Database", "May do", ""], (D.users || []).map((u, i) => { const me = u.user === ME.user && u.db === ME.db; return `<tr><td><b>${esc(u.user)}</b>${me ? ' <span class="help">you</span>' : ""}</td><td>${esc(u.db)}</td><td>${u.roles.map(r => esc(r.role === "root" ? "Everything (root)" : `${r.role} on ${r.db}`)).join(", ") || '<span class="help">Nothing</span>'}</td><td class="n">${btn("password", "Change password", "small", i)} ${me ? "" : btn("deluser", "Delete", "small danger", i)}</td></tr>` }), "There are no users yet."),
+      + table(["User", "Database", "May do", ""], (D.users || []).map((u, i) => { const me = u.user === ME.user && u.db === ME.db; return `<tr><td><b>${esc(u.user)}</b>${me ? ' <span class="help">you</span>' : ""}</td><td>${esc(u.db)}</td><td>${u.roles.map(r => esc(r.role === "root" ? "Everything (root)" : r.db === "kalkidb_files" && FILE_RIGHTS[r.role] || `${r.role} on ${r.db}`)).join(", ") || '<span class="help">Nothing</span>'}</td><td class="n">${u.roles.some(r => r.role === u.user) ? "" : btn("filesright", "Files", "small", i) /* (a key has its own rights) */} ${btn("password", "Change password", "small", i)} ${me ? "" : btn("deluser", "Delete", "small danger", i)}</td></tr>` }), "There are no users yet."),
   },
   agents: { load: loadAgents, html: agents, tick: n => n % 5 || !ME.auth ? [] : [pollDone(), pollWrites()], show: () => { put("waits", waitList()); put("writes", writeTable()); put("nwaits", waitCount()); put("agents", agentTable()); put("done", doneTable(D.done)) } },
   "api-keys": { load: loadKeys, html: apiKeys, tick: n => n % 5 || !ME.auth ? [] : [loadKeys()], show: () => put("keys", keyTable()) },
@@ -338,11 +340,11 @@ const V = {
     load: async () => {
       // dbStats tells of the disk, and needs the name of a database that this user may read
       const known = !D.dbs.length || D.stale ? may(loadNames()) : null, onDisk = Promise.resolve(known).then(() => D.dbs.length ? may(look(D.dbs[0], { dbStats: 1 })) : null);
-      const [all, host, opts, disk, log, tls, saved, files] = await Promise.all([may(look("admin", { listDatabases: 1 })), may(look("admin", { hostInfo: 1 })), may(look("admin", { getCmdLineOpts: 1 })), onDisk, may(look("admin", { getLog: "global" })), ME.tls ? may(look("admin", { serverStatus: 1, none: true, security: 1 })) : null, may(loadSaved().then(() => true)), may(own("files", { do: "buckets" }))]);
-      Object.assign(D, { host, opts, disk, tls: tls?.security, used: all?.totalSize, files, maySave: saved, log: log?.log.map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean).reverse() });
+      const [all, host, opts, disk, log, tls, saved] = await Promise.all([may(look("admin", { listDatabases: 1 })), may(look("admin", { hostInfo: 1 })), may(look("admin", { getCmdLineOpts: 1 })), onDisk, may(look("admin", { getLog: "global" })), ME.tls ? may(look("admin", { serverStatus: 1, none: true, security: 1 })) : null, may(loadSaved().then(() => true)), loadStoredLine()]);
+      Object.assign(D, { host, opts, disk, tls: tls?.security, used: all?.totalSize, maySave: saved, log: log?.log.map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean).reverse() });
     },
     html: () => head("Server", `KalkiDB ${esc(ME.version)}, speaks the MongoDB 9.0 protocol`)
-      + `<div class="two"><section><h2>This server</h2>${facts([["Address", esc(address())], D.opts && ["Data folder", esc(D.opts.parsed.storage?.dbPath || "")], D.disk && ["Disk", `${D.used != null ? `${size(D.used)} used by the database, ` : ""}${size(D.disk.fsTotalSize - D.disk.fsUsedSize)} free of ${size(D.disk.fsTotalSize)}`], Number(D.files?.used) > 0 && ["Files", `${size(D.files.live)}, which take ${size(D.files.used)} of the disk`], D.host && ["Machine", `${many(D.host.system.numCores, "core")}, ${size(Number(D.host.system.memLimitMB) * 1048576)} of memory, ${esc(D.host.os.name)} ${esc(D.host.os.version)}`],
+      + `<div class="two"><section><h2>This server</h2>${facts([["Address", esc(address())], D.opts && ["Data folder", esc(D.opts.parsed.storage?.dbPath || "")], D.disk && ["Disk", `${D.used != null ? `${size(D.used)} used by the database, ` : ""}${size(D.disk.fsTotalSize - D.disk.fsUsedSize)} free of ${size(D.disk.fsTotalSize)}`], O.d?.buckets.length && ["Files", storedFact()], D.host && ["Machine", `${many(D.host.system.numCores, "core")}, ${size(Number(D.host.system.memLimitMB) * 1048576)} of memory, ${esc(D.host.os.name)} ${esc(D.host.os.version)}`],
         ["Sign-in", ME.auth ? state("ok", "Required") : state("warn", "Off: start with --auth to require it")], ["Encryption", ME.tls ? state("ok", D.tls?.SSLServerCertificateExpirationDate ? `On, certificate valid until ${D.tls.SSLServerCertificateExpirationDate.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}` : "On") : '<span class="help">Off</span>'], D.maySave && ["Backup", savedFact()]])}${D.host ? "" : `<p class="help">Your user may see no more than this.</p>`}</section>
 <section><h2>Back up and restore</h2><p class="help">Run these on any machine that has MongoDB's tools.${ME.auth ? " They ask for the password." : ""}</p>${copy(`mongodump --uri "${uri()}" --gzip --archive=backup.gz`)}${copy(`mongorestore --uri "${uri()}" --gzip --archive=backup.gz`)}</section></div>
 ${D.log ? `<section><div class="head"><h2>Log</h2><div class="row"><label class="search"><input id="logq" placeholder="Search the log" aria-label="Search the log" value="${esc(S.log)}"></label>${btn("logs", "Download")}</div></div><div id="log">${logRows()}</div></section>` : ""}`,
@@ -604,6 +606,8 @@ ${location.protocol === "http:" && !here() ? alert("<b>This connection isn't enc
 
 // ---- drawing ----
 const NAV = { overview: "Overview", collections: "Collections", files: "Files", "slow-queries": "Slow queries", connections: "Connections", users: "Users", agents: "Agents", "api-keys": "API keys", replication: "Replication", server: "Server" };
+/** Roles on the database of the files, in words. */
+const FILE_RIGHTS = { read: "See stored files", readWrite: "See and change stored files" };
 const waitCount = () => D.waits4me?.length ? num(D.waits4me.length) : "";
 const inside = () => ME.auth === false || !!ME.user;
 const where = () => V[location.hash.slice(1)] ? location.hash.slice(1) : "overview";
@@ -665,9 +669,9 @@ const select = (db, coll) => {
   D.piped = D.stats = D.rows = null;
 };
 const ACT = {
-  ...FILE_ACTS,
+  ...FILE_ACTS, ...STORAGE_ACTS, ...BUCKET_ACTS,
   menu: (_, b) => b.setAttribute("aria-expanded", b.parentNode.classList.toggle("open")),
-  signout: async () => { await api("signout"); location.reload() },
+  signout: async () => { await api("signout"); localStorage.clear(); location.reload() },
   reload: () => again(),
   range: a => { S.range = a; S.paused = false; draw(); if (a !== "live") load(true, pollPast) },
   pause: () => { S.paused = !S.paused; draw() },
@@ -740,11 +744,20 @@ ${!s.key ? /^COLLSCAN/.test(plan) ? '<p class="help">There is no index that woul
   },
   threshold: () => ask("Which operations are slow?", `<label>Slower than, in ms<input name="ms" inputmode="numeric" value="${D.limit}" autocomplete="off"></label><p class="help">Holds until the server restarts. A lower limit fills the list faster.</p>`, "Save", async f => { if (!/^\d{1,7}$/.test(f.get("ms"))) throw Error("Give a whole number of milliseconds."); await own("limit", { ms: +f.get("ms") }); await again(); say("Limit saved.") }),
 
-  adduser: () => ask("Add user", `<label>Username<input name="user" autocomplete="off" required></label><label>Password<input name="pwd" type="password" autocomplete="new-password" minlength="12" required><span class="help">At least 12 characters.</span></label><label>May do<select name="role"><option value="read">Read</option><option value="readWrite" selected>Read and write</option><option value="dbOwner">Read, write, and manage collections and users</option><option value="clusterMonitor">See what the server does</option><option value="root">Everything, in every database</option></select></label><label>In database<input name="db" list="dbs" value="${esc(D.dbs.find(d => !HIDDEN.has(d)) || "")}" autocomplete="off"><datalist id="dbs">${D.dbs.map(d => `<option>${esc(d)}</option>`).join("")}</datalist></label>`, "Add user", async f => {
-    const user = f.get("user").trim(), role = f.get("role"), whole = role === "root" || role === "clusterMonitor", db = f.get("db").trim();
+  adduser: () => ask("Add user", `<label>Username<input name="user" autocomplete="off" required></label><label>Password<input name="pwd" type="password" autocomplete="new-password" minlength="12" required><span class="help">At least 12 characters.</span></label><label>May do<select name="role"><option value="read">Read</option><option value="readWrite" selected>Read and write</option><option value="dbOwner">Read, write, and manage collections and users</option><option value="clusterMonitor">See what the server does</option><option value="files read">See stored files</option><option value="files readWrite">See and change stored files</option><option value="root">Everything, in every database</option></select></label><label>In database<input name="db" list="dbs" value="${esc(D.dbs.find(d => !HIDDEN.has(d)) || "")}" autocomplete="off"><datalist id="dbs">${D.dbs.map(d => `<option>${esc(d)}</option>`).join("")}</datalist></label>`, "Add user", async f => {
+    const user = f.get("user").trim(), [role, files] = f.get("role").split(" ").reverse(), whole = role === "root" || role === "clusterMonitor", db = files ? "kalkidb_files" : f.get("db").trim();
     if (!whole && !db) throw Error("Name the database.");
     await cmd("admin", { createUser: user, pwd: f.get("pwd"), roles: [{ role, db: whole ? "admin" : db }] }); await again(); say(`User ${user} added.`);
   }),
+  filesright: a => {
+    const u = D.users[a], has = u.roles.filter(r => r.db === "kalkidb_files" && FILE_RIGHTS[r.role]).map(r => r.role), now = has.includes("readWrite") ? "readWrite" : has[0] || "";
+    ask(`Stored files for ${esc(u.user)}`, `<label>May do with files on this dashboard<select name="role">${Object.entries({ "": "Nothing", ...FILE_RIGHTS }).map(([k, t]) => `<option value="${k}" ${k === now ? "selected" : ""}>${t}</option>`).join("")}</select></label><p class="help">It holds for the files of all buckets, and at once.${u.roles.some(r => /^(root|read|readWrite)(AnyDatabase)?$/.test(r.role) && r.db === "admin") ? " Another role of this user may allow more." : ""}</p>`, "Save", async f => {
+      const to = f.get("role"), gone = has.filter(r => r !== to), roles = all => all.map(role => ({ role, db: "kalkidb_files" }));
+      if (to && !has.includes(to)) await cmd(u.db, { grantRolesToUser: u.user, roles: roles([to]) });
+      if (gone.length) await cmd(u.db, { revokeRolesFromUser: u.user, roles: roles(gone) });
+      await again(); say("Saved.");
+    });
+  },
   password: a => { const u = D.users[a]; ask(`New password for ${esc(u.user)}`, `<label>Password<input name="pwd" type="password" autocomplete="new-password" minlength="12" required><span class="help">At least 12 characters.</span></label><p class="help">Programs that sign in as this user need the new password for their next connection.</p>`, "Change password", async f => {
     await cmd(u.db, { updateUser: u.user, pwd: f.get("pwd") });
     if (u.user === ME.user && u.db === ME.db) await api("signin", { user: u.user, db: u.db, pwd: f.get("pwd") }); // the change has ended this sign-in
@@ -811,7 +824,7 @@ ${r.changes?.length ? `<section><div class="row"><h3>Before and after</h3>${btn(
 };
 const newId = () => { const b = crypto.getRandomValues(new Uint8Array(12)); new DataView(b.buffer).setUint32(0, Date.now() / 1000); return new Id(hex(b)) };
 const FORMS = {
-  ...FILE_FORMS,
+  ...FILE_FORMS, ...STORAGE_FORMS, ...BUCKET_FORMS,
   find: f => { Object.assign(S, { filter: f.get("filter"), sort: f.get("sort"), from: [] }); return part().then(() => $("[name=filter]")?.focus({ preventScroll: true })) },
   pipe: async f => {
     S.pipe = f.get("pipe");

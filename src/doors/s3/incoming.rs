@@ -1,5 +1,6 @@
 //! The body of a request with a file in it: taken out of the pieces that it may come in, and compared with all that the sender says of it.
 use super::chunked::{Chain, Pieces};
+use super::form::Rest;
 use super::no::{No, invalid, no};
 use super::sign::{Payload, Signed};
 use super::sums::{Kind, Sums};
@@ -7,7 +8,7 @@ use crate::doors::web_server::{Body, Method, Request, Visit};
 use std::io::{self, ErrorKind, Read};
 
 /// The body as it comes. A sender who hangs up has sent too little: that is no fault of the server.
-struct Sent<'a>(Body<'a>);
+pub struct Sent<'a>(pub Body<'a>);
 impl Read for Sent<'_> {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         self.0.read(b).map_err(|e| if e.kind() == ErrorKind::UnexpectedEof { ErrorKind::InvalidData.into() } else { e })
@@ -18,6 +19,8 @@ impl Read for Sent<'_> {
 pub struct Incoming<'a> {
     body: Sent<'a>,
     pieces: Option<Pieces>,
+    /// The content is the file in a form.
+    form: Option<Rest>,
     sums: Sums,
     /// The checksums that come after the body, by their headers.
     promised: Vec<(String, Kind)>,
@@ -28,7 +31,7 @@ pub struct Incoming<'a> {
 }
 impl<'a> Incoming<'a> {
     pub fn new(v: &'a mut Visit, r: &Request, signed: &Signed) -> Result<Incoming<'a>, No> {
-        let len = Self::len(r);
+        let mut len = Self::len(r);
         let mut sums = Sums::default();
         let mut expect = |k: Kind, value: Vec<u8>| {
             sums.begin(k);
@@ -41,9 +44,11 @@ impl<'a> Incoming<'a> {
                 expect(k, k.read(v)?);
             }
         }
-        let (mut pieces, mut promised) = (None, vec![]);
+        let (mut pieces, mut form, mut promised) = (None, None, vec![]);
         match &signed.payload {
             Payload::Unsigned => {}
+            // (only its end tells how long the file is)
+            Payload::Form(f) => (form, len) = (Some(f.clone()), None),
             Payload::Sum(s) => sums.signed(s),
             Payload::Pieces { signed: s, trailer } => {
                 let len =
@@ -57,7 +62,7 @@ impl<'a> Incoming<'a> {
                 }
             }
         }
-        Ok(Incoming { body: Sent(v.body_of(r)), pieces, sums, promised, len, seen: 0, wrong: None })
+        Ok(Incoming { body: Sent(v.body_of(r)), pieces, form, sums, promised, len, seen: 0, wrong: None })
     }
     /// How long the content is, if the sender has said so.
     pub fn len(r: &Request) -> Option<u64> {
@@ -92,13 +97,15 @@ impl Read for Incoming<'_> {
         if self.wrong.is_some() {
             return Ok(0);
         }
-        let n = match &mut self.pieces {
-            None => self.body.read(b)?,
-            Some(p) => p.read(&mut self.body, b).unwrap_or_else(|no| {
-                self.wrong = Some(no);
-                0
-            }),
+        let n = match (&mut self.pieces, &mut self.form) {
+            (Some(p), _) => p.read(&mut self.body, b),
+            (_, Some(f)) => f.read(&mut self.body, b),
+            _ => Ok(self.body.read(b)?),
         };
+        let n = n.unwrap_or_else(|no| {
+            self.wrong = Some(no);
+            0
+        });
         self.sums.add(&b[..n]);
         self.seen += n as u64;
         Ok(n)

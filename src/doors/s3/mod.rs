@@ -1,27 +1,43 @@
 //! The door for programs that speak S3's protocol. This is where a request comes in: whose it is, what it wants, and which function does
-//! it. Names of buckets are in the path (`/bucket/key`), not in the name of the host. The files themselves are doors/files.
+//! it. The files themselves are doors/files.
+mod asked;
 mod buckets;
 mod chunked;
 mod conditions;
 mod copy;
 mod cors;
 mod dates;
+mod events;
+mod form;
+mod host;
 mod incoming;
 mod keys;
+mod lifecycle;
 mod links;
 mod list;
 mod no;
 mod objects;
+mod public;
+mod rename;
 mod sign;
 mod sums;
+mod tags;
+pub mod traffic;
 mod uploads;
+mod versions;
+mod visitors;
 mod whole;
 mod xml;
 
+use asked::Asks;
 pub use buckets::is_name;
+pub use conditions::{Part, range};
+pub use cors::set_rules as set_cors;
+pub use host::Domains;
 pub use keys::S3Key;
 pub use links::link;
 pub use sign::escape;
+pub use sums::crc32;
 
 use crate::base::report;
 use crate::commands::cmd::Server;
@@ -29,29 +45,32 @@ use crate::doors::files::Files;
 use crate::doors::proxies::Proxies;
 use crate::doors::web_server::{self, Answer, Method, Peer, Programs, Request, Rules, Service, Visit};
 use crate::replication::files;
-pub use keys::command;
+use host::Place;
 use keys::Level;
+pub use keys::command;
 use no::{No, busy, denied, invalid, no, not_here};
-use sign::Signed;
+use sign::{Payload, Signed};
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::time::Duration;
+use traffic::Trace;
 
-const RULES: Rules = Rules { most: 256, most_idle: 256, idle_time: Duration::from_secs(100), head_time: Duration::from_secs(5), programs: Some(Programs { full: FULL }) };
+const RULES: Rules = Rules { most: 256, most_idle: 256, idle_time: Duration::from_secs(100), head_time: Duration::from_secs(5), programs: Some(Programs { full: FULL, guests: 128 }) };
 const FULL: &[u8] = b"HTTP/1.1 503 Slow Down\r\nConnection: close\r\nRetry-After: 1\r\nContent-Type: application/xml\r\nContent-Length: 105\r\n\r\n\
     <Error><Code>SlowDown</Code><Message>The server has too many requests at a time. Again.</Message></Error>";
 
 /// Lets programs in from now on, at the address that it returns and the others. `proxies`: web servers in front of it, whose word on where
-/// requests come from is believed.
-pub fn open(srv: &Arc<Server>, all: Vec<TcpListener>, proxies: Proxies) -> io::Result<SocketAddr> {
-    web_server::start(srv, all, "s3", Door { proxies }, |at, url| {
+/// requests come from is believed. `domains`: names under which the buckets are.
+pub fn open(srv: &Arc<Server>, all: Vec<TcpListener>, proxies: Proxies, domains: Domains) -> io::Result<SocketAddr> {
+    web_server::start(srv, all, "s3", Door { proxies, domains }, |at, url| {
         report::say('I', "CONTROL", &format!("programs can store files at {url} with S3's protocol"));
         web_server::warn_if_open(srv, at, "s3", "programs");
     })
 }
 struct Door {
     proxies: Proxies,
+    domains: Domains,
 }
 /// A request whose signature is right.
 pub struct Call<'a> {
@@ -64,6 +83,8 @@ pub struct Call<'a> {
     pub bucket: String,
     /// Empty: it is about the bucket.
     pub key: String,
+    /// The bucket is in the name of the host, not in the path.
+    pub hosted: bool,
     /// The word in the query that says which setting it is about, as "acl".
     pub about: &'static str,
 }
@@ -113,58 +134,40 @@ pub fn plain(code: &'static str, more: String) -> Answer {
     Answer { code, kind: "", more, body: vec![] }
 }
 
-/// Parts of S3 with a word of their own in the query. Those that KalkiDB has are answered in buckets.rs.
-const WORDS: [&str; 24] = [
-    "acl",
-    "tagging",
-    "location",
-    "versioning",
-    "versions",
-    "cors",
-    "policy",
-    "policyStatus",
-    "lifecycle",
-    "website",
-    "logging",
-    "notification",
-    "encryption",
-    "replication",
-    "requestPayment",
-    "accelerate",
-    "ownershipControls",
-    "publicAccessBlock",
-    "object-lock",
-    "retention",
-    "legal-hold",
-    "torrent",
-    "attributes",
-    "restore",
-];
 type Work = fn(&mut Call) -> Result<Answer, No>;
-/// What a request asks for, and what its key has to be allowed.
-fn work(c: &Call) -> Result<(Work, Level), No> {
+/// What a request asks for, what its key has to be allowed, and what else it may ask for if it changes something.
+fn work(c: &Call) -> Result<(Work, Level, Option<Asks>), No> {
     use Method::*;
     let copies = c.r.header("x-amz-copy-source").is_some();
     let has = |w: &str| c.q.has(w);
     let of_key = !c.key.is_empty();
+    let read = |w: Work| (w, Level::Read, None);
+    let write = |w: Work, a: Asks| (w, Level::Write, Some(a));
+    let manage = |w: Work, a: Asks| (w, Level::Manage, Some(a));
     Ok(match c.r.method {
-        Get if c.bucket.is_empty() => (buckets::all, Level::Read),
+        Get if c.bucket.is_empty() => read(buckets::all),
+        Post if matches!(c.signed.payload, Payload::Form(_)) => write(form::store, asked::FORM),
         _ if c.bucket.is_empty() => return Err(no("405 Method Not Allowed", "MethodNotAllowed", "This is only for a bucket.")),
-        Get | Head if !c.about.is_empty() => (buckets::settings, Level::Read),
-        _ if !c.about.is_empty() => (buckets::settings, if of_key { Level::Write } else { Level::Manage }),
-        Get if of_key && has("uploadId") => (uploads::parts, Level::Read),
-        Get | Head if of_key => (objects::get, Level::Read),
-        Put if of_key && has("uploadId") => (if copies { uploads::part_copy } else { uploads::part }, Level::Write),
-        Put if of_key => (if copies { copy::copy } else { objects::put }, Level::Write),
-        Post if of_key && has("uploads") => (uploads::begin, Level::Write),
-        Post if of_key && has("uploadId") => (uploads::finish, Level::Write),
-        Delete if of_key => (if has("uploadId") { uploads::abort } else { objects::remove }, Level::Write),
-        Get if has("uploads") => (uploads::list, Level::Read),
-        Get => (list::files, Level::Read),
-        Head => (buckets::head, Level::Read),
-        Put => (buckets::make, Level::Manage),
-        Delete => (buckets::remove, Level::Manage),
-        Post if has("delete") => (objects::remove_many, Level::Write),
+        Get | Head if !c.about.is_empty() => read(buckets::settings),
+        _ if !c.about.is_empty() && of_key => write(buckets::settings, asked::SETTING),
+        _ if !c.about.is_empty() => manage(buckets::settings, asked::SETTING),
+        Get if of_key && has("uploadId") => read(uploads::parts),
+        Get | Head if of_key => read(objects::get),
+        Put if of_key && has("renameObject") => write(rename::rename, asked::RENAME),
+        Put if of_key && has("uploadId") && copies => write(uploads::part_copy, asked::PART_COPY),
+        Put if of_key && has("uploadId") => write(uploads::part, asked::PART),
+        Put if of_key && copies => write(copy::copy, asked::COPY),
+        Put if of_key => write(objects::put, asked::PUT),
+        Post if of_key && has("uploads") => write(uploads::begin, asked::BEGIN),
+        Post if of_key && has("uploadId") => write(uploads::finish, asked::FINISH),
+        Delete if of_key && has("uploadId") => write(uploads::abort, asked::ABORT),
+        Delete if of_key => write(objects::remove, asked::REMOVE),
+        Get if has("uploads") => read(uploads::list),
+        Get => read(list::files),
+        Head => read(buckets::head),
+        Put => manage(buckets::make, asked::MAKE),
+        Delete => manage(buckets::remove, asked::NOTHING),
+        Post if has("delete") => write(objects::remove_many, asked::REMOVE_MANY),
         _ => return Err(not_here("this kind of request")),
     })
 }
@@ -183,44 +186,69 @@ impl Service for Door {
         "Server: KalkiDB\r\nX-Content-Type-Options: nosniff\r\nVary: Origin\r\n"
     }
     fn answer(&self, v: &mut Visit, r: &Request) -> io::Result<Answer> {
-        let done = self.enter(v, r);
+        let (mut trace, used) = (Trace::begin(v.peer().client), v.used());
+        let place = Place::of(r, &self.domains);
+        let bucket = place.as_ref().filter(|p| !p.bucket.contains('\0')).map_or(String::new(), |p| p.bucket.clone());
+        let done = place.ok_or_else(|| invalid("This name is not UTF-8.")).and_then(|p| self.enter(v, r, p, &mut trace));
         let mut a = done.unwrap_or_else(|no| {
             // (whoever still sends may never read the answer)
             if !r.chunked && !r.waits && r.len <= web_server::MAX_WASTE && v.is_unread() && v.waste(r) {
                 v.stay(!r.closes);
             }
+            trace.refused(no.code);
             no.answer(&r.path)
         });
-        a.more.push_str(&cors::headers(v.server(), r));
+        a.more.push_str(&cors::headers(v.server(), r, &bucket));
+        trace.answered(a.code, v.used().saturating_sub(used));
+        v.when_sent(move |bytes, how| trace.sent(bytes, how));
         Ok(a)
     }
 }
+fn names_fit(bucket: &str, key: &str) -> Result<(), No> {
+    if key.len() > 1024 {
+        return Err(no("400 Bad Request", "KeyTooLongError", "A key can have 1024 bytes."));
+    }
+    if key.contains('\0') || bucket.contains('\0') {
+        return Err(invalid("A name can't have a NUL byte."));
+    }
+    Ok(())
+}
 impl Door {
-    fn enter(&self, v: &mut Visit, r: &Request) -> Result<Answer, No> {
+    fn enter(&self, v: &mut Visit, r: &Request, Place { bucket, key, hosted }: Place, trace: &mut Trace) -> Result<Answer, No> {
         let srv = v.server().clone();
-        let text = |s: &str| String::from_utf8(unescape(s)).map_err(|_| invalid("This name is not UTF-8."));
-        let (bucket, key) = r.path[1..].split_once('/').unwrap_or((&r.path[1..], ""));
-        let (bucket, key) = (text(bucket)?, text(key)?);
-        if key.len() > 1024 {
-            return Err(no("400 Bad Request", "KeyTooLongError", "A key can have 1024 bytes."));
-        }
-        if key.contains('\0') || bucket.contains('\0') {
-            return Err(invalid("A name can't have a NUL byte."));
-        }
+        names_fit(&bucket, &key)?;
         let q = Query::read(&r.query).ok_or_else(|| invalid("The query is not UTF-8."))?;
+        let about = asked::WORDS.iter().find(|w| q.has(w)).copied().unwrap_or("");
+        trace.about(r, &q, &bucket, &key, about);
         if r.method == Method::Options {
             return cors::asked(&mut cors::Unsigned { files: Files::new(&srv), bucket, r });
         }
         let from = v.peer().clone();
         let peer = Peer { client: self.proxies.sender(&r.via, from.client), ..from };
-        let signed = sign::check(&srv, r, &q).map_err(|no| keys::refused(no, &peer))?;
+        trace.from(peer.client);
+        let of_form;
+        let (r, q, key, signed) = if form::is(r, &q, &bucket, &key) {
+            let f = form::open(v, r, &bucket).map_err(|no| keys::refused(no, &peer))?;
+            names_fit(&bucket, &f.key)?;
+            trace.about(r, &q, &bucket, &f.key, about);
+            of_form = f.r;
+            (&of_form, Query::default(), f.key, f.signed)
+        } else {
+            if !visitors::is_signed(r, &q) {
+                return visitors::visit(v, r, &q, peer.client, Place { bucket, key, hosted });
+            }
+            let signed = sign::check(&srv, r, &q).map_err(|no| keys::refused(no, &peer))?;
+            (r, q, key, signed)
+        };
+        trace.key(&signed.key);
         signed.key.enter(&srv, &peer)?;
         if !v.known()? {
             return Err(busy());
         }
-        let about = WORDS.iter().find(|w| q.has(w)).copied().unwrap_or("");
-        let mut c = Call { files: Files::new(&srv), signed, v, r, q, bucket, key, about };
-        let (work, level) = work(&c)?;
+        let own = asked::unfolded(r, &q)?;
+        let r = own.as_ref().unwrap_or(r);
+        let mut c = Call { files: Files::new(&srv), signed, v, r, q, bucket, key, hosted, about };
+        let (work, level, asks) = work(&c)?;
         // (whoever asks for all buckets sees those that the key may use)
         if !c.bucket.is_empty() && !c.signed.key.may(Some(&c.bucket), level) {
             return Err(denied("This key may not do that in this bucket."));
@@ -232,6 +260,7 @@ impl Door {
             let who = if host.is_empty() { "No member of the replica set is primary now.".into() } else { format!("This member of the replica set only reads. The primary is {host}.") };
             return Err(No { more: "Retry-After: 1\r\n".into(), ..no("503 Service Unavailable", "ServiceUnavailable", who) });
         }
+        asked::check(&c, asks.as_ref())?;
         work(&mut c)
     }
 }

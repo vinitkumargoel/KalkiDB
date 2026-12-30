@@ -48,6 +48,10 @@ pub(super) struct Status {
     pub(super) making: i64,
     /// Up to when everything is saved, by this server's clock.
     pub(super) upto: i64,
+    /// The same for the changes alone, without the content of files that they name.
+    pub(super) changes: i64,
+    /// Bytes of stored files that are still to be looked at, or sent.
+    pub(super) left: u64,
     /// Bytes written since the start, and what they were before they were made smaller.
     pub(super) sent: u64,
     /// Those of `sent` that are of stored files.
@@ -72,6 +76,9 @@ pub(super) struct Keeper {
     /// Which volumes of stored files are in the archive, by the ids they have there, and how many bytes of each. All that the changes
     /// up to `reach` need is in them.
     saved: Mutex<BTreeMap<u64, u64>>,
+    /// The thread that sends stored files looks which of them the archive has, and will name the volumes that hold them. Held while
+    /// volumes are deleted.
+    reusing: Mutex<bool>,
     over: AtomicBool,
     /// When the server can't wait for the backup any longer.
     end: Mutex<Option<Instant>>,
@@ -97,6 +104,12 @@ impl Saving for Keeper {
             if s.upto > 0 {
                 o.date("savedUpTo", s.upto);
                 o.i64("secondsBehind", ((now_ms() - s.upto) / 1000).max(0));
+            }
+            if s.changes > 0 {
+                o.date("changesSavedUpTo", s.changes);
+            }
+            if s.left > 0 {
+                o.i64("fileBytesToSend", s.left as i64);
             }
             if s.full > 0 {
                 o.date("lastFullBackup", s.full);
@@ -150,6 +163,15 @@ impl Keeper {
     pub(super) fn saved<T>(&self, f: impl FnOnce(&mut BTreeMap<u64, u64>) -> T) -> T {
         f(&mut self.saved.lock().unwrap())
     }
+    /// Volumes in the archive are about to be named again that nobody may need just now, or no longer. Waits until none is being deleted.
+    pub(super) fn reuse(&self, yes: bool) {
+        *self.reusing.lock().unwrap() = yes;
+    }
+    /// Does something that deletes volumes, unless that is so.
+    pub(super) fn unless_reusing<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        let reusing = self.reusing.lock().unwrap();
+        (!*reusing).then(f)
+    }
     /// Sleeps, but not when the server stops.
     pub(super) fn nap(&self, most: Duration) {
         let end = Instant::now() + most;
@@ -193,7 +215,7 @@ pub fn start(srv: &Arc<Server>, plan: Plan) -> io::Result<Running> {
         Told::default().failed(&plan, e);
     }
     let status = Mutex::new(Status { error, ..Status::default() });
-    let keeper = Arc::new(Keeper { plan, status, reach: Mutex::default(), asked: AtomicBool::new(false), saved: Mutex::default(), over: AtomicBool::new(false), end: Mutex::default() });
+    let keeper = Arc::new(Keeper { plan, status, reach: Mutex::default(), asked: AtomicBool::new(false), saved: Mutex::default(), reusing: Mutex::new(false), over: AtomicBool::new(false), end: Mutex::default() });
     let _ = srv.saving.set(keeper.clone());
     let changes: fn(&Keeper, &Server) = |k, srv| Follower::new(k, srv).run();
     let mut threads = vec![];
