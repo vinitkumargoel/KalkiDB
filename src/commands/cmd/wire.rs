@@ -237,7 +237,7 @@ const REQUIRED: u32 = 0xFFFF;
 fn once_more(body: &[u8], reply: &[u8]) -> Option<Vec<u8>> {
     let more = iter(body).next().is_some_and(|e| e.key == b"getMore") && get_path(&reply[21..], b"cursor.id").is_some_and(|e| e.as_i64() != Some(0));
     let seen = get(&reply[21..], b"topologyVersion").filter(|_| opt_int(body, "maxAwaitTimeMS", 0) > 0);
-    let safe = crate::replication::pull::only_news(body, &reply[21..]).map(|s| V::i64(s as i64));
+    let safe = crate::replication::serve::only_news(body, &reply[21..]).map(|s| V::i64(s as i64));
     let safe = safe.as_ref().map(|v| El { key: b"known", ..v.el() });
     let seen = if more { El::MISSING } else { seen.or(safe)? };
     let mut m = [&[0; 4], &reply[4..8], &[0; 4], &2013u32.to_le_bytes(), &EXHAUST.to_le_bytes()].concat();

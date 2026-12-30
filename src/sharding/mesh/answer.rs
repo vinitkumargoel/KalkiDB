@@ -1,4 +1,5 @@
 //! What another server's answer says.
+pub use crate::network::peer::good;
 use crate::base::err::*;
 use crate::pipeline::elsewhere::batch;
 use crate::types::bson::*;
@@ -13,22 +14,6 @@ pub fn lost(code: i32) -> bool {
 /// Is it that the member asked is not, or no longer, primary?
 pub fn deposed(code: i32) -> bool {
     matches!(code, NOT_PRIMARY | NOT_PRIMARY_NO_SECONDARY_OK | NOT_READY | INTERRUPTED_DUE_TO_REPL_STATE_CHANGE | STEPPED_DOWN | SHUTDOWN_IN_PROGRESS | INTERRUPTED_AT_SHUTDOWN)
-}
-/// An answer that says it failed, as an error with all it says.
-pub fn failure(d: &[u8]) -> Option<Err> {
-    if get(d, b"ok").is_some_and(|k| k.truthy()) {
-        return None;
-    }
-    let mut extra = vec![];
-    for e in iter(d) {
-        if !matches!(e.key, b"ok" | b"errmsg" | b"code" | b"codeName" | b"$clusterTime" | b"operationTime" | b"topologyVersion" | b"$configTime" | b"$topologyTime") {
-            extra.el(&e);
-        }
-    }
-    Some(Err { code: opt_int(d, "code", 8) as i32, msg: opt_str(d, "errmsg").unwrap_or("failed").into(), extra })
-}
-pub fn good(d: Vec<u8>) -> Res<Vec<u8>> {
-    failure(&d).map_or(Ok(d), Err)
 }
 /// What a server's listCollections says of one collection.
 pub fn listing(at: &Arc<Set>, ns: &str, most: Duration) -> Res<Option<Vec<u8>>> {

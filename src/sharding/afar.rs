@@ -1,15 +1,14 @@
 //! What a router does with the collections that the stages of a pipeline name: it has the shards read and write them, with the
 //! commands that a client would send it. A secondary has the primary do the writing in the same way.
 use crate::pipeline::{agg::Agg, elsewhere::Elsewhere, env::Env};
-use crate::base::cluster_part::{self, Part};
 use crate::types::collation;
 use crate::types::bson::*;
-use crate::commands::cmd::{Cx, Session};
+use crate::commands::cmd::{Cx, Server, Session};
 use crate::base::err::*;
 use crate::network::peer::Peer;
 use crate::sharding::{router, shard};
 use std::cell::RefCell;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 /// The primary that a secondary has the results of a pipeline written by.
@@ -20,6 +19,8 @@ struct Primary {
     concern: Option<Vec<u8>>,
 }
 thread_local! {
+    /// Set for as long as an `Away` lives, on the thread that runs the pipeline: its last stage may drop its collection where it
+    /// has nothing but this at hand.
     static PRIMARY: RefCell<Option<Primary>> = const { RefCell::new(None) };
 }
 /// As long as this lives, $out and $merge write at the primary.
@@ -42,10 +43,7 @@ impl Away {
 fn on() -> bool {
     router::on() || PRIMARY.with_borrow(Option::is_some)
 }
-fn command(db: &str, body: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
-    if router::on() {
-        return router::command(db, body);
-    }
+fn at_primary(db: &str, body: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
     let b = doc(|o| {
         body(o);
         o.str("$db", db);
@@ -61,11 +59,20 @@ fn command(db: &str, body: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
 }
 
 /// Sharding as pipelines see it.
-struct Others;
-static OTHERS: LazyLock<Arc<dyn Elsewhere>> = LazyLock::new(|| Arc::new(Others));
-/// What a pipeline asks about collections that are not here. None: they all are.
-pub fn elsewhere() -> Option<&'static Arc<dyn Elsewhere>> {
-    (cluster_part::part() != Part::None || on()).then(|| &*OTHERS)
+struct Others {
+    srv: Weak<Server>,
+}
+/// Has the pipelines of a server ask here about collections that it may not have: one of a cluster, or a member that may have to
+/// leave writing to its primary.
+pub fn meet(srv: &Arc<Server>) {
+    if srv.mesh.is_some() || srv.repl.is_some() {
+        let _ = srv.elsewhere.set(Arc::new(Others { srv: Arc::downgrade(srv) }));
+    }
+}
+impl Others {
+    fn srv(&self) -> Res<Arc<Server>> {
+        self.srv.upgrade().map_or_else(|| err(SHUTDOWN_IN_PROGRESS, "the server is shutting down"), Ok)
+    }
 }
 impl Elsewhere for Others {
     fn reads(&self) -> bool {
@@ -75,19 +82,24 @@ impl Elsewhere for Others {
         on()
     }
     fn open(&self, env: &mut Env, coll: &str, pipe: Vec<Vec<u8>>, vars: &[(String, V<'static>)], asks: u8) -> Res<Agg> {
-        router::other(env.dbname, coll, pipe, vars, asks)
+        router::other(&*self.srv()?, env.dbname, coll, pipe, vars, asks)
     }
     fn command(&self, db: &str, body: &[u8]) -> Res<Vec<u8>> {
-        command(db, |o| iter(body).for_each(|e| o.el(&e)))
+        let put = |o: &mut Vec<u8>| iter(body).for_each(|e| o.el(&e));
+        if router::on() { router::command(&*self.srv()?, db, put) } else { at_primary(db, put) }
     }
     fn write_concern(&self) -> Option<Vec<u8>> {
         if router::on() { router::options_of("writeConcern") } else { PRIMARY.with_borrow(|p| p.as_ref().and_then(|p| p.concern.clone())) }
     }
     fn sharded(&self, ns: &str) -> Res<Option<(Vec<u8>, collation::Rule)>> {
-        if router::on() { router::sharded(ns) } else { Ok(None) }
+        if router::on() { router::sharded(&*self.srv()?, ns) } else { Ok(None) }
     }
     fn whole(&self, ns: &str) -> Res<()> {
-        shard::all_here(ns)
+        // asked for each document of a $lookup, and most servers are no shard
+        if !shard::on() {
+            return Ok(());
+        }
+        shard::all_here(&*self.srv()?, ns)
     }
 }
 

@@ -163,7 +163,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         let t = follow::Oplog::open(&srv.db, first, opt_int(hint, "$natural", 1) < 0, opt_bool(body, "tailable", false))?;
         return Ok((Agg::follow(Box::new(t), stages)?, ns));
     }
-    shard::reads(cx.db, &p)?;
+    shard::reads(cx.srv, cx.db, &p)?;
     let ours = shard::narrow(M::True);
     if made.is_none() && !matches!(ours, M::True) && !stages.first().is_some_and(Stage::source) {
         stages.insert(0, Stage::Match(ours));

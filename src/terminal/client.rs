@@ -2,9 +2,8 @@
 //! signs in, finds the primary of a replica set, and comes back after it was lost. `kalkidb shell` is made on it.
 use crate::base::err::*;
 use crate::commands::auth::{self, Mech};
-use crate::network::peer::Peer;
+use crate::network::peer::{Peer, host_port};
 use crate::network::tls;
-use crate::replication::config::host_port;
 use crate::types::bson::*;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};

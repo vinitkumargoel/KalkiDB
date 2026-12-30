@@ -101,7 +101,7 @@ impl<'a> Cx<'a> {
         if self.srv.db.window.keep(snap, &self.srv.db.dir)
             && let Some(r) = self.srv.repl.as_ref().filter(|r| r.several())
         {
-            r.beat_now(&mut r.lock());
+            r.beat_soon();
         }
     }
     /// Waits until a majority of the members has everything up to `t`. A primary that has been cut off may hold older writes that

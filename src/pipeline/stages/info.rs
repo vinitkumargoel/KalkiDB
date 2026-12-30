@@ -1,9 +1,8 @@
 //! Stages that tell about the server and its collections, $documents, and what is said about stages that are not for here.
 use crate::types::{bson::{*, key_str}, show};
-use crate::base::{cluster_part::{self, Part}, err::*, own::own, report, work::Mem};
+use crate::base::{cluster_part::{self, Part}, err::*, own::in_a_set, report, work::Mem};
 use crate::pipeline::{docs::docs, env::Env, parse::{At, NEEDS_ATLAS}, stage::{Need, Sink, Stage, Step}, stages::split::Split};
 use crate::language::{args::{choice, fields, shown_field}, expr::Ex, rewrite::{made, shown}};
-use std::sync::atomic::Ordering::*;
 
 const NOT_HERE: &str = "requires additional configuration. Please connect to Atlas or an AtlasCLI local deployment to enable.";
 const MORE: &str = "For more information on how to connect, see https://dochub.mongodb.org/core/atlas-cli-deploy-local-reqs.";
@@ -61,7 +60,7 @@ pub fn parse(name: &str, e: &El, at: &At) -> Res<Stage> {
             }
         }
         "$changeStream" if e.t != DOC => return err(6188500, format!("$changeStream must take a nested object but found: {}", shown_field(e))),
-        "$changeStream" if !own().in_a_set.load(Relaxed) && cluster_part::part() != Part::Router => return err(40573, report::no_set("The $changeStream stage is only supported on replica sets or mongos")),
+        "$changeStream" if !in_a_set() && cluster_part::part() != Part::Router => return err(40573, report::no_set("The $changeStream stage is only supported on replica sets or mongos")),
         "$changeStream" => {}
         "$changeStreamSplitLargeEvent" if e.t != DOC || !is_empty(e.v) => return err(7182800, "$changeStreamSplitLargeEvent spec should be an empty object"),
         "$changeStreamSplitLargeEvent" => return Ok(Stage::of(Split { skip: 0 })),
