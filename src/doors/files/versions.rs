@@ -19,6 +19,7 @@ use super::{Card, Files, OBJECTS, Piece, VERSIONS, Wanted, place_if, removed};
 use crate::base::chance::random_u64;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
+use crate::base::hash::hex;
 use crate::storage::blobs::Id;
 use crate::types::bson::*;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -566,12 +567,13 @@ impl Files {
     pub fn bring_back(&mut self, bucket: &str, key: &str, v: &str) -> Res<Option<Card>> {
         for _ in 0..5 {
             let Some(old) = self.version(bucket, key, v)?.filter(|c| !c.gone) else { return Ok(None) };
-            let pieces = match self.copy_content(&old, 0, old.size) {
+            let (pieces, md5) = match self.copy_content(&old, 0, old.size) {
                 Err(e) if e.code == NO_MATCHING_DOCUMENT => continue, // it has just been deleted
-                r => r?.0,
+                r => r?,
             };
-            // (the content comes in one piece now, and its ETag says in how many it was uploaded)
-            let new = Card { at: now_ms(), etag: old.etag.clone(), pieces, ..old };
+            // (one of the parts' checksums says nothing of a file in one part)
+            let sums = old.sums.iter().filter(|s| !s.1.contains('-')).cloned().collect();
+            let new = Card { at: now_ms(), etag: hex(&md5), sums, pieces, ..old };
             return match self.put(&new) {
                 Ok(()) => Ok(Some(Card { version: self.made.clone().map_or(String::new(), |v| own(&v).into()), ..new })),
                 Err(e) => {

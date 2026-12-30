@@ -1,5 +1,5 @@
 """Versions of files: all requests against what S3 does, and changes at random, with kills, against a simple model.
-Run: python3 tests/files/versions.py [seconds] [seed]. The last part needs a debug build, where the sweep comes every few seconds."""
+Run: python3 tests/files/versions.py [seconds] [seed] [part]. Half of it needs a debug build, where the sweep comes every few seconds."""
 import os, random, sys, threading, time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -369,6 +369,40 @@ def crowd(s3, n, ids, stop, wrong):
             return
 
 
+def cuts(s):
+    """The server dies by itself after one of the writes that a change takes, as soon and as often as can be (debug builds do)."""
+    if not s.db.admin.command("buildInfo")["debug"]:
+        return print("cuts were left out, which take a debug build")
+    clients = [s.client() for _ in range(5)]
+    workers = [Worker(n, SEED + 1, lambda c=c: c) for n, c in enumerate(clients)]
+    end, n, R = time.time() + SECONDS, 0, random.Random(SEED)
+    while time.time() < end:
+        s.stop()
+        s.env["KALKIDB_FILES_CUT"] = str(R.choice([10, 40, 100]))
+        s.start()
+        s.env.pop("KALKIDB_FILES_CUT")
+        all = [threading.Thread(target=w.work, args=(threading.Event(),)) for w in workers]
+        [t.start() for t in all]
+        [t.join() for t in all]
+        n += 1
+        assert not (wrong := [x for w in workers for x in w.wrong]), wrong
+        s.stop(kill=True)
+        s.start()
+        with ThreadPoolExecutor(5) as pool:
+            list(pool.map(lambda x: (x[0].check(x[1], False), x[0].finish(x[1])), zip(workers, clients)))
+    cleaned(s, workers)
+    print(f"cuts: {n}, {sum(w.done for w in workers)} changes: ok", flush=True)
+
+
+def cleaned(s, workers):
+    """What was cut is cleaned up, and nothing that is needed goes."""
+    for w in workers:
+        for u in s.s3.list_multipart_uploads(Bucket=w.bucket).get("Uploads", []):
+            s.s3.abort_multipart_upload(Bucket=w.bucket, Key=u["Key"], UploadId=u["UploadId"])
+    until(lambda: left_over(s) == 0 and s.db.kalkidb_files.versions.count_documents({"x": {"$exists": True}}) == 0, 60, "all that was cut is cleaned up")
+    [w.check(s.s3) for w in workers]
+
+
 def at_random(s):
     print(f"at random: {SECONDS:.0f} s", flush=True)
     s.s3.create_bucket(Bucket="crowd")
@@ -377,22 +411,14 @@ def at_random(s):
     ids, wrong = [{} for _ in range(4)], []
     end, kills, R = time.time() + SECONDS, 0, random.Random(SEED)
     while time.time() < end or not kills:
-        # Every other time it dies by itself, after any of the writes that a change takes (debug builds do)
-        s.env = {**s.env, "KALKIDB_FILES_CUT": str(R.choice([20, 200]))}
-        if kills % 2:
-            s.stop()
-            s.start()
         stop, clients = threading.Event(), [s.client() for _ in range(9)]
         for w, c in zip(workers, clients):
             w.client = lambda c=c: c
         all = [threading.Thread(target=w.work, args=(stop,)) for w in workers] + [threading.Thread(target=crowd, args=(c, n, ids[n], stop, wrong)) for n, c in enumerate(clients[5:])]
         [t.start() for t in all]
-        until_then = time.time() + R.uniform(.3, 4)
-        while time.time() < until_then and s.process.poll() is None:
-            time.sleep(.01)
+        time.sleep(R.uniform(.3, 4))
         s.stop(kill=True)
         stop.set()
-        s.env.pop("KALKIDB_FILES_CUT")
         [t.join() for t in all]
         kills += 1
         wrong += [x for w in workers for x in w.wrong]
@@ -411,14 +437,9 @@ def at_random(s):
     crowd_is_whole()
     if not s.db.admin.command("buildInfo")["debug"]:
         return print("leftovers were not looked at, which takes a debug build")
-    for w in workers:
-        for u in s.s3.list_multipart_uploads(Bucket=w.bucket).get("Uploads", []):
-            s.s3.abort_multipart_upload(Bucket=w.bucket, Key=u["Key"], UploadId=u["UploadId"])
-    db = s.db.kalkidb_files
-    until(lambda: left_over(s) == 0 and db.versions.count_documents({"x": {"$exists": True}}) == 0, 60, "all that was cut is cleaned up")
-    [w.check(s.s3) for w in workers]
+    cleaned(s, workers)
     crowd_is_whole()
-    n = db.versions.count_documents({})
+    n = s.db.kalkidb_files.versions.count_documents({})
     # and all of it can go
     for b in ["crowd", *(w.bucket for w in workers)]:
         gone = [{"Key": k, "VersionId": v} for k, v, *_ in history(s.s3, b)]
@@ -431,7 +452,10 @@ def at_random(s):
 
 if __name__ == "__main__":
     print("seed", SEED, flush=True)
-    for part in [requests, lists, at_random] if len(sys.argv) < 4 else [globals()[sys.argv[3]]]:
+    def run(part):
         with Server(env=HURRY) as s:
             part(s)
+
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(run, [requests, lists, at_random, cuts] if len(sys.argv) < 4 else [globals()[sys.argv[3]]]))
     print("ok")

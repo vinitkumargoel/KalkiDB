@@ -1,6 +1,6 @@
 //! Lists of buckets and of files, for the S3 door and the dashboard, and deleting a bucket, which has to know that no file is in it.
 use super::uploads::From;
-use super::{BUCKETS, Card, Files, Keep, OBJECTS, VERSIONS};
+use super::{BUCKETS, Card, DB, Files, Keep, OBJECTS, VERSIONS};
 use crate::base::err::*;
 use crate::types::bson::*;
 use std::sync::{RwLock, RwLockReadGuard};
@@ -224,6 +224,16 @@ impl Files {
     /// While this is held, the bucket can't be deleted. Whoever puts a card has it. An error with NS_NOT_FOUND: there is no such bucket.
     pub(super) fn hold_bucket(&mut self, name: &str) -> Res<RwLockReadGuard<'static, ()>> {
         self.enter_bucket(name).map(|b| b.0)
+    }
+    /// The same for whoever deletes files. It costs nothing as long as no bucket has ever kept versions: then the collection for them, which
+    /// is made before the first bucket is said to keep them, is not there, and whether the bucket is there is not looked at.
+    pub(super) fn enter_to_remove(&mut self, name: &str) -> Res<(RwLockReadGuard<'static, ()>, Keep)> {
+        let held = gate(name).read().unwrap_or_else(|e| e.into_inner());
+        if self.srv.db.coll(&format!("{DB}.{VERSIONS}"))?.is_none() {
+            return Ok((held, Keep::Never));
+        }
+        drop(held);
+        self.enter_bucket(name)
     }
     /// The same, and whether the bucket keeps versions, which nobody changes meanwhile either.
     pub(super) fn enter_bucket(&mut self, name: &str) -> Res<(RwLockReadGuard<'static, ()>, Keep)> {
