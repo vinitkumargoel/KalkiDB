@@ -89,7 +89,8 @@ BOTH = {
     "two renames": ({"arr": [{"x": 1}], "b": [{"x": 1}]}, {"$rename": {"arr.x": "q", "b.x": "c"}}),
     "a rename into an array": ({"g": 1, "arr": [{"x": 1}], "b": S}, {"$rename": {"g": "arr.x"}, "$inc": {"b": 1}}),
     "a rename to _id": ({"g": 1, "z": S}, {"$rename": {"g": "_id"}, "$inc": {"z": 1}}),
-    "a wrong name and a type": ({"z": S, "b": 1}, {"$inc": {"z": 1}, "$set": {"zz.$q": 1}}),
+    "a renamed _id and a path that cannot be made": ({"a": 1}, {"$rename": {"_id": "a.b"}}), "a renamed _id and a type before": ({"a": S}, {"$rename": {"_id": "q"}, "$inc": {"a": 1}}),
+    "a renamed _id and a type after": ({"z": S}, {"$rename": {"_id": "q"}, "$inc": {"z": 1}}), "a wrong name and a type": ({"z": S, "b": 1}, {"$inc": {"z": 1}, "$set": {"zz.$q": 1}}),
 }
 for name, (doc, change) in BOTH.items():
     for upsert in (False, True):

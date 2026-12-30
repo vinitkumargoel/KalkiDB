@@ -53,8 +53,8 @@ questions with an answer each, and the error follows from both as in MongoDB. `c
 - **Reads of the past need a first one.** `atClusterTime` a moment ago fails with `239 SnapshotTooOld` until somebody has made a snapshot read, where MongoDB answers. This is [known](../../../docs/replication.md#not-the-same-as-mongodb).
   A bank that wants "the balance as of 5 minutes ago" will meet it. (`edges` asks once first, so it does not count this)
 - **An index made after a snapshot** can be named in `hint` in that transaction, where MongoDB refuses. The answer is right.
-- **Words of errors** of some updates lack MongoDB's `Plan executor error during update :: caused by ::`. Codes, labels and `keyPattern` are the same. `src/compare.js` leaves
-  these words out, and the name of the storage engine in write conflicts.
+- **Words of errors:** `src/compare.js` leaves out the name of the storage engine in write conflicts, and `Plan executor error during update :: caused by ::`, which some
+  updates lacked at the time (fixed since).
 - **Not faults:** which of equal amounts a report shows (`0.2` or `0.20`), and the last digits of standard deviations and of sums of endless fractions, follow the order of reading. Neither database
   promises it. `queries` rounds them away.
 

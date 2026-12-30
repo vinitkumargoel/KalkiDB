@@ -74,6 +74,9 @@ These were found by running MongoDB's and DocumentDB's test suites ([how](testin
 - **The sort key under a collation:** `{$meta: "sortKey"}` gives the same keys as MongoDB, which often are not valid UTF-8, so a driver may have to
   be told to accept them. When the sort of a pipeline goes along an index with that collation, MongoDB encodes its keys twice. Here they are the
   same with and without an index.
+- **Words of errors:** codes and texts are MongoDB's, but some texts leave out what only tells of its insides: the dump of the query in an error about a `hint`, and
+  how far the scan of a failed index build got. `updateUser` that is not allowed shows `customData` as `"xxx"`, because errors end up in logs.
+- **Time series:** `findAndModify` works with retryable writes too, where MongoDB refuses it.
 - **Numbers:** a decimal `NaN` may come back without its minus sign.
 - **Not there:** `splitVector`, `$listCachedAndActiveUsers`, `local.startup_log`, tables of MongoDB's internals such as `$_internal...` stages, and
   the commands for Queryable Encryption's upkeep (`compactStructuredEncryptionData`).
