@@ -17,6 +17,7 @@ fields that an upsert takes from its filter in random order, and either server m
 
 [`bank-ledger`](bank-ledger/README.md) is an application of our own: a bank that runs on both databases and compares them.
 [`workflow`](workflow/README.md) is a workflow engine with workers in three languages, run while servers, workers and the network fail. It found reports that hang on replica sets.
+[`insurance`](insurance/README.md) is an insurance company with policies in two times, claims and reinsurance. It found updates that store another of two equal values, and has a benchmark.
 [`rocketchat`](rocketchat/README.md) runs Rocket.Chat's own test suites on both, a large workspace, an upgrade and a crash, and shows two bugs in the choice of indexes.
 
 ## What was run on 26 December 2026
