@@ -7,7 +7,8 @@
 //! another volume and is found there from then on. So when one is gone, all volumes are looked at once more, until a look finds each of
 //! its volumes there. A blob that a card names and that is in none of these had been let go before that look, and that happens only after
 //! its card was replaced or deleted. That change is in the log too, so the newest state lacks nothing. A moment between the two, which is
-//! shorter than what the backup was behind, may have a card without its content.
+//! shorter than what the backup was behind, may have a card without its content. That
+//! happens only on a full disk: else such a volume stays until it is here (`Blobs::hold`, which changes.rs calls).
 //!
 //! A secondary may know a card before it has the blob. Then the content is sent as soon as it is here.
 //!
@@ -19,7 +20,7 @@ use crate::base::clock::now_ms;
 use crate::commands::cmd::Server;
 use crate::storage::blobs::{FRONT, Info, renamed};
 use crate::storage::store::{sealed, write_doc};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{ErrorKind, Seek, SeekFrom};
 use std::path::PathBuf;
@@ -149,6 +150,10 @@ impl Sender {
             all.extend(self.volumes.values().map(|s| (s.name, s.end)));
         });
         Ok(())
+    }
+    /// How many bytes of each volume are saved, by the ids that they have here.
+    pub(in crate::backups) fn sent(&self) -> HashMap<u64, u64> {
+        self.volumes.iter().map(|(id, s)| (*id, s.end)).collect()
     }
     /// Gives new volumes the ids that they have in the archive, and writes them down there before anything of them comes.
     fn name(&mut self, there: &[Info]) -> io::Result<()> {

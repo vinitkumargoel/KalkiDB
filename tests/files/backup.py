@@ -112,9 +112,15 @@ def back(at, files, *options, place=None, env=None):
 
 
 def sent_once(at, s, some=1.03):
-    """All bytes in the archive's volumes, against those in the server's."""
-    had = sum(os.path.getsize(f"{s.dir}/files/{f}") for f in os.listdir(f"{s.dir}/files"))
-    sent = sum(os.path.getsize(f"{d}/{f}") for d, _, fs in os.walk(f"{at}/volumes") for f in fs if not f.startswith("."))
+    """All bytes in the archive's volumes, against those in the server's. Volumes that the server has deleted since are in the archive too,
+    and there no byte may be twice."""
+    had = {f[:-4]: os.path.getsize(f"{s.dir}/files/{f}") for f in os.listdir(f"{s.dir}/files")}
+    saved = {id: [f for f in os.listdir(f"{at}/volumes/{id}") if not f.startswith(".")] for id in os.listdir(f"{at}/volumes")}
+    for id in saved.keys() - had.keys():
+        ends = sorted([int(x, 16) for x in f.split("-")] for f in saved[id])
+        assert all(a[1] == b[0] for a, b in zip([[0, 0], *ends], ends)), f"volume {id} is not there once: {ends}"
+    sent = sum(os.path.getsize(f"{at}/volumes/{id}/{f}") for id in saved.keys() & had.keys() for f in saved[id])
+    had = sum(had.values())
     assert 0.97 < sent / had < some, f"{sent} bytes sent of {had}"
     return f"{sent / had:.3f} times the bytes"
 

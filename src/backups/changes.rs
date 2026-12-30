@@ -16,6 +16,7 @@ use crate::replication::role::Role;
 use crate::storage::log::{NOTE, Rec, SEG, Stamp};
 use crate::storage::oplog;
 use crate::types::bson::*;
+use std::collections::HashMap;
 use std::io::{self, Read};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
@@ -84,6 +85,10 @@ impl<'a> Follower<'a> {
     pub(super) fn run(mut self) {
         let k = self.keeper;
         let (mut told, mut wait) = (Told::default(), Duration::ZERO);
+        // from the first moment on, no volume goes that has not been saved (volumes/send.rs)
+        if self.srv.repl.is_some() {
+            self.srv.db.blobs.hold(Some(HashMap::new()));
+        }
         loop {
             let last = k.is_over(); // one more round, for what came last
             match self.round() {
@@ -139,6 +144,7 @@ impl<'a> Follower<'a> {
             k.set_reach(None);
             // where it goes on from is looked for again when it is this one's turn
             (at.next, at.files) = (NOWHERE, None);
+            srv.db.blobs.hold(None);
             let upto = archive.told(&at.line);
             k.note(|s| s.upto = upto);
             return Err(Halt::Waits(format!("{} saves the changes of this replica set", self.writer.other())));
@@ -227,7 +233,11 @@ fn send_files(k: &Keeper, srv: &Server, at: &mut At) -> Result<(), Halt> {
         if at.files.is_none() {
             at.files = Some(Sender::open(k, srv, &at.archive, &at.line, at.done)?);
         }
-        at.files.as_mut().unwrap().send(k, srv)
+        let files = at.files.as_mut().unwrap();
+        srv.db.blobs.hold(Some(files.sent()));
+        let r = files.send(k, srv);
+        srv.db.blobs.hold(Some(files.sent()));
+        r
     })();
     match sent {
         Err(_) if k.is_late() => Err(Halt::Waits("the server stops".into())),
