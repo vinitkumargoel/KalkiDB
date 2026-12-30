@@ -1,10 +1,13 @@
 //! Values as text, the way mongosh writes them. The layout is that of util.inspect in Node.js, which mongosh uses: what fits stays
 //! on one line, lists of short values stand in columns.
-use crate::types::bson::*;
 use crate::base::hash::hex;
-use crate::scripts::js_lib::Class;
-use crate::scripts::js_types::iso_text;
-use crate::scripts::js_vm::{Val::*, *};
+use crate::scripts::library::Class;
+use crate::scripts::library::date::iso_text;
+use crate::scripts::vm::name::{Key, key};
+use crate::scripts::vm::value::Val::{self, *};
+use crate::scripts::vm::value::{ACC, DBREF, Id, Kind};
+use crate::scripts::vm::{Js, R};
+use crate::types::bson::*;
 
 /// The width that lines are made for.
 const WIDTH: usize = 80;
@@ -72,7 +75,7 @@ pub fn quote(s: &str) -> String {
 fn mongo(t: u8, b: &[u8]) -> String {
     match t {
         I32 => format!("Int32({})", rd32(b) as i32),
-        DOUBLE => format!("Double({})", crate::scripts::js_num::show(f64::from_bits(rd64(b)))),
+        DOUBLE => format!("Double({})", crate::scripts::number_text::show(f64::from_bits(rd64(b)))),
         I64 => format!("Long('{}')", rd64(b) as i64),
         DEC => format!("Decimal128('{}')", crate::types::show::dec_string(b)),
         OID => format!("ObjectId('{}')", hex(b)),
@@ -110,7 +113,7 @@ impl Show {
                 let s = js.string(s);
                 return Ok(self.text(&s));
             }
-            Num(d) => return Ok(self.paint("33", if d == 0.0 && d.is_sign_negative() { "-0".into() } else { crate::scripts::js_num::show(d) })),
+            Num(d) => return Ok(self.paint("33", if d == 0.0 && d.is_sign_negative() { "-0".into() } else { crate::scripts::number_text::show(d) })),
             Big(b) => return Ok(self.paint("33", format!("{}n", js.big(b)))),
             Bool(b) => return Ok(self.paint("33", b.to_string())),
             Undef | Hole | Cell(_) => return Ok(self.paint("90", "undefined".into())),
@@ -145,11 +148,14 @@ impl Show {
                 let n = js.get(v, key::NAME)?;
                 let n = if let Str(s) = n { js.string(s) } else { String::new() };
                 let what = if js.fn_text(o).starts_with("class") { "class" } else { "Function" };
-                return Ok(self.paint("36", match (&n[..], what) {
-                    ("", _) => format!("[{what} (anonymous)]"),
-                    (n, "class") => format!("[class {n}]"),
-                    (n, _) => format!("[Function: {n}]"),
-                }));
+                return Ok(self.paint(
+                    "36",
+                    match (&n[..], what) {
+                        ("", _) => format!("[{what} (anonymous)]"),
+                        (n, "class") => format!("[class {n}]"),
+                        (n, _) => format!("[Function: {n}]"),
+                    },
+                ));
             }
             Kind::Date(d) => {
                 let s = if d.is_nan() { "Invalid Date".into() } else { format!("ISODate('{}')", iso_text(*d)) };
