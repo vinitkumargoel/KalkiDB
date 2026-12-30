@@ -1,6 +1,8 @@
 """What files can do, all at once in one bucket: versions, tags, rules, forms, reading without a key, a website, events, renames and domains.
 Each has a test of its own; this one looks at the seams. Run: python3 tests/files/together.py"""
 import http.server, json, threading, urllib.error, urllib.parse, urllib.request
+from botocore.exceptions import ClientError
+from bson.int64 import Int64
 from lab import code_of, refused, until
 from server import Server
 
@@ -42,7 +44,7 @@ def send(form, content, name="a.txt"):
 
 h = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hear)
 threading.Thread(target=h.serve_forever, daemon=True).start()
-with Server("--fileEventsTo", "127.0.0.1", "--s3Domain", "files.test") as s:
+with Server("--fileEventsTo", "127.0.0.1", "--s3Domain", "files.test", inside=True) as s:
     s3, box = s.s3, {"Bucket": "box"}
     at = f"http://127.0.0.1:{s.s3_port}/box/"
     s3.create_bucket(**box)
@@ -97,6 +99,28 @@ with Server("--fileEventsTo", "127.0.0.1", "--s3Domain", "files.test") as s:
     until(lambda: any(e.startswith("ObjectRemoved") and k == "a" for e, k in Hear.came) and any(e.startswith("ObjectCreated") and k == "b c" for e, k in Hear.came), 20, "both events of a rename")
     refused(lambda: s3.rename_object(**box, Key="n", RenameSource="/box/open/a.txt"), "NotImplemented", "InvalidRequest", "InvalidBucketState")
     step("a rename keeps tags and headers, and is told")
+
+    # a limit counts old versions too, whichever way a file comes, and a delete by id gives room back
+    s3.create_bucket(Bucket="small")
+    s3.put_bucket_versioning(Bucket="small", VersioningConfiguration={"Status": "Enabled"})
+    s.inside.kalkidb_files.buckets.update_one({"_id": "small"}, {"$set": {"most": {"bytes": Int64(1000)}}})
+    first = s3.put_object(Bucket="small", Key="a", Body=b"1" * 400)["VersionId"]
+    s3.put_object(Bucket="small", Key="a", Body=b"2" * 400)
+    more = {"form": lambda: send(s3.generate_presigned_post("small", "b"), b"3" * 400), "copy": lambda: s3.copy_object(Bucket="small", Key="b", CopySource="small/a"),
+            "put": lambda: s3.put_object(Bucket="small", Key="a", Body=b"3" * 400)}
+    for way, f in more.items():
+        try:
+            f()
+            raise AssertionError(f"over the limit by {way}")
+        except urllib.error.HTTPError as e:
+            assert e.code == 403 and b"QuotaExceeded" in e.read(), way
+        except ClientError as e:
+            assert e.response["Error"]["Code"] == "QuotaExceeded", (way, e)
+    s3.delete_object(Bucket="small", Key="a", VersionId=first)
+    until(lambda: code_of(more["put"]) is None, 10, "room after a version was deleted")
+    now = next(b for b in s.db.admin.command("filesStatus")["buckets"] if b["name"] == "small")
+    assert now["bytes"] + now.get("oldBytes", 0) == 800 and now["files"] == 1, now
+    step("a limit with versions, forms and copies")
 
     # the search by tag, and a start: all of it is still there
     assert [d["k"] for d in s.db.kalkidb_files.objects.find({"b": "plain", "g": ["x", "1"]})] == ["b c"]

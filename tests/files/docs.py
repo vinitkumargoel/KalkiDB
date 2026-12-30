@@ -385,6 +385,9 @@ def main():
             out = shell(f"printjson({text})", s)
             assert "undefined" not in out and "ok: 0" not in out, f"{text}: {out}"
             print("ok ", text, flush=True)
+        known = subprocess.run([EXE, "--help"], capture_output=True, text=True).stdout
+        for option in sorted(set(re.findall(r"--(?:s3|file|backup|repair|comp|repl|key|tls)[A-Z]\w*", TEXT))):
+            assert re.search(rf"^ *{option}\b", known, re.M), f"{option} is not in --help"
     gone = [w for _, w, _, _ in CHECKS if w not in seen]
     assert not gone, f"no longer in docs/files.md: {gone}"
     print(f"{len(BLOCKS) + len(short)} pieces of docs/files.md do what it says" + (f"; not tried, without {' and '.join(sorted(set(MISSING)))}: {len(MISSING)}" if MISSING else ""))
