@@ -24,9 +24,11 @@ mod whole;
 mod xml;
 
 pub use buckets::is_name;
+pub use conditions::{Part, range};
 pub use keys::S3Key;
 pub use links::link;
 pub use sign::escape;
+pub use sums::crc32;
 
 use crate::base::report;
 use crate::commands::cmd::Server;

@@ -329,7 +329,7 @@ const V = {
     load: async () => { const [r] = await Promise.all([look("admin", { usersInfo: { forAllDBs: true } }), !D.dbs.length || D.stale ? may(loadNames()) : null]); D.users = r.users.filter(u => !(u.db === "$external" && /^(agent|app)\./.test(u.user))) },
     html: () => head("Users", "The same users sign in here, in mongosh and in your programs.", btn("adduser", "Add user", "main"))
       + (ME.auth ? "" : alert("<b>This server doesn't ask for a sign-in,</b> so users make no difference yet. Create one who may do everything, then start the server with --auth.", "warn"))
-      + table(["User", "Database", "May do", ""], (D.users || []).map((u, i) => { const me = u.user === ME.user && u.db === ME.db; return `<tr><td><b>${esc(u.user)}</b>${me ? ' <span class="help">you</span>' : ""}</td><td>${esc(u.db)}</td><td>${u.roles.map(r => esc(r.role === "root" ? "Everything (root)" : `${r.role} on ${r.db}`)).join(", ") || '<span class="help">Nothing</span>'}</td><td class="n">${btn("password", "Change password", "small", i)} ${me ? "" : btn("deluser", "Delete", "small danger", i)}</td></tr>` }), "There are no users yet."),
+      + table(["User", "Database", "May do", ""], (D.users || []).map((u, i) => { const me = u.user === ME.user && u.db === ME.db; return `<tr><td><b>${esc(u.user)}</b>${me ? ' <span class="help">you</span>' : ""}</td><td>${esc(u.db)}</td><td>${u.roles.map(r => esc(r.role === "root" ? "Everything (root)" : r.db === "kalkidb_files" && FILE_RIGHTS[r.role] || `${r.role} on ${r.db}`)).join(", ") || '<span class="help">Nothing</span>'}</td><td class="n">${btn("filesright", "Files", "small", i)} ${btn("password", "Change password", "small", i)} ${me ? "" : btn("deluser", "Delete", "small danger", i)}</td></tr>` }), "There are no users yet."),
   },
   agents: { load: loadAgents, html: agents, tick: n => n % 5 || !ME.auth ? [] : [pollDone(), pollWrites()], show: () => { put("waits", waitList()); put("writes", writeTable()); put("nwaits", waitCount()); put("agents", agentTable()); put("done", doneTable(D.done)) } },
   "api-keys": { load: loadKeys, html: apiKeys, tick: n => n % 5 || !ME.auth ? [] : [loadKeys()], show: () => put("keys", keyTable()) },
@@ -604,6 +604,8 @@ ${location.protocol === "http:" && !here() ? alert("<b>This connection isn't enc
 
 // ---- drawing ----
 const NAV = { overview: "Overview", collections: "Collections", files: "Files", "slow-queries": "Slow queries", connections: "Connections", users: "Users", agents: "Agents", "api-keys": "API keys", replication: "Replication", server: "Server" };
+/** Roles on the database of the files, in words. */
+const FILE_RIGHTS = { read: "See stored files", readWrite: "See and change stored files" };
 const waitCount = () => D.waits4me?.length ? num(D.waits4me.length) : "";
 const inside = () => ME.auth === false || !!ME.user;
 const where = () => V[location.hash.slice(1)] ? location.hash.slice(1) : "overview";
@@ -667,7 +669,7 @@ const select = (db, coll) => {
 const ACT = {
   ...FILE_ACTS, ...STORAGE_ACTS, ...BUCKET_ACTS,
   menu: (_, b) => b.setAttribute("aria-expanded", b.parentNode.classList.toggle("open")),
-  signout: async () => { await api("signout"); location.reload() },
+  signout: async () => { await api("signout"); localStorage.clear(); location.reload() },
   reload: () => again(),
   range: a => { S.range = a; S.paused = false; draw(); if (a !== "live") load(true, pollPast) },
   pause: () => { S.paused = !S.paused; draw() },
@@ -740,11 +742,20 @@ ${!s.key ? /^COLLSCAN/.test(plan) ? '<p class="help">There is no index that woul
   },
   threshold: () => ask("Which operations are slow?", `<label>Slower than, in ms<input name="ms" inputmode="numeric" value="${D.limit}" autocomplete="off"></label><p class="help">Holds until the server restarts. A lower limit fills the list faster.</p>`, "Save", async f => { if (!/^\d{1,7}$/.test(f.get("ms"))) throw Error("Give a whole number of milliseconds."); await own("limit", { ms: +f.get("ms") }); await again(); say("Limit saved.") }),
 
-  adduser: () => ask("Add user", `<label>Username<input name="user" autocomplete="off" required></label><label>Password<input name="pwd" type="password" autocomplete="new-password" minlength="12" required><span class="help">At least 12 characters.</span></label><label>May do<select name="role"><option value="read">Read</option><option value="readWrite" selected>Read and write</option><option value="dbOwner">Read, write, and manage collections and users</option><option value="clusterMonitor">See what the server does</option><option value="root">Everything, in every database</option></select></label><label>In database<input name="db" list="dbs" value="${esc(D.dbs.find(d => !HIDDEN.has(d)) || "")}" autocomplete="off"><datalist id="dbs">${D.dbs.map(d => `<option>${esc(d)}</option>`).join("")}</datalist></label>`, "Add user", async f => {
-    const user = f.get("user").trim(), role = f.get("role"), whole = role === "root" || role === "clusterMonitor", db = f.get("db").trim();
+  adduser: () => ask("Add user", `<label>Username<input name="user" autocomplete="off" required></label><label>Password<input name="pwd" type="password" autocomplete="new-password" minlength="12" required><span class="help">At least 12 characters.</span></label><label>May do<select name="role"><option value="read">Read</option><option value="readWrite" selected>Read and write</option><option value="dbOwner">Read, write, and manage collections and users</option><option value="clusterMonitor">See what the server does</option><option value="files read">See stored files</option><option value="files readWrite">See and change stored files</option><option value="root">Everything, in every database</option></select></label><label>In database<input name="db" list="dbs" value="${esc(D.dbs.find(d => !HIDDEN.has(d)) || "")}" autocomplete="off"><datalist id="dbs">${D.dbs.map(d => `<option>${esc(d)}</option>`).join("")}</datalist></label>`, "Add user", async f => {
+    const user = f.get("user").trim(), [role, files] = f.get("role").split(" ").reverse(), whole = role === "root" || role === "clusterMonitor", db = files ? "kalkidb_files" : f.get("db").trim();
     if (!whole && !db) throw Error("Name the database.");
     await cmd("admin", { createUser: user, pwd: f.get("pwd"), roles: [{ role, db: whole ? "admin" : db }] }); await again(); say(`User ${user} added.`);
   }),
+  filesright: a => {
+    const u = D.users[a], has = u.roles.filter(r => r.db === "kalkidb_files" && FILE_RIGHTS[r.role]).map(r => r.role), now = has.includes("readWrite") ? "readWrite" : has[0] || "";
+    ask(`Stored files for ${esc(u.user)}`, `<label>May do with files on this dashboard<select name="role">${Object.entries({ "": "Nothing", ...FILE_RIGHTS }).map(([k, t]) => `<option value="${k}" ${k === now ? "selected" : ""}>${t}</option>`).join("")}</select></label><p class="help">It holds for the files of all buckets, and at once.${u.roles.some(r => /^(root|read|readWrite)(AnyDatabase)?$/.test(r.role) && r.db === "admin") ? " Another role of this user may allow more." : ""}</p>`, "Save", async f => {
+      const to = f.get("role"), gone = has.filter(r => r !== to), roles = all => all.map(role => ({ role, db: "kalkidb_files" }));
+      if (to && !has.includes(to)) await cmd(u.db, { grantRolesToUser: u.user, roles: roles([to]) });
+      if (gone.length) await cmd(u.db, { revokeRolesFromUser: u.user, roles: roles(gone) });
+      await again(); say("Saved.");
+    });
+  },
   password: a => { const u = D.users[a]; ask(`New password for ${esc(u.user)}`, `<label>Password<input name="pwd" type="password" autocomplete="new-password" minlength="12" required><span class="help">At least 12 characters.</span></label><p class="help">Programs that sign in as this user need the new password for their next connection.</p>`, "Change password", async f => {
     await cmd(u.db, { updateUser: u.user, pwd: f.get("pwd") });
     if (u.user === ME.user && u.db === ME.db) await api("signin", { user: u.user, db: u.db, pwd: f.get("pwd") }); // the change has ended this sign-in
