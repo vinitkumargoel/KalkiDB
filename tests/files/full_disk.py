@@ -39,7 +39,7 @@ with Server("--oplogSize", "990", dir=disk) as s:
     files = fill(s, "a")
     held = len(files) * 4
     print(f"full after {held} MB of files on a disk of {MB} MB", flush=True)
-    assert held > MB * .5, "refused much too early"
+    assert held > MB - 450, "refused much too early"   # the server keeps some for the database, and for moving files
     whole(s, files)
     # small changes of the database need little: files must leave it that much
     try:
@@ -62,13 +62,19 @@ with Server("--oplogSize", "990", dir=disk) as s:
         assert time.monotonic() - since < 60, "uploads don't work again within a minute after half of the files went"
         time.sleep(.2)
     files["new"], took = sha(new), time.monotonic() - since
-    again = fill(s, "c")
-    files.update(again)
-    assert len(again) * 4 > held * .25, f"only {len(again) * 4} MB fit after {held // 2} MB were deleted"
+    # room comes bit by bit, as living files are moved together, so whoever is refused tries again
+    since, back = time.monotonic(), 4
+    while back < held * .25:
+        some = fill(s, f"c{back}-")
+        files.update(some)
+        back += len(some) * 4
+        assert time.monotonic() - since < 60, f"only {back} MB fit a minute after {held // 2} MB were deleted"
+        time.sleep(.2)
+    all = time.monotonic() - since
     whole(s, files)
     s.stop(kill=True)
     s.start()
     whole(s, files)
     for k in files:
         s.s3.delete_object(Bucket="box", Key=k)
-print(f"ok: full after {held} MB, uploads worked again {took:.1f} s after half were deleted, and {len(again) * 4} MB more fit")
+print(f"ok: full after {held} MB, uploads worked again {took:.1f} s after half were deleted, and {back} MB fit after {all:.0f} s")

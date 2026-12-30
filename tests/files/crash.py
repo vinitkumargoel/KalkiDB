@@ -87,17 +87,14 @@ class Writer:
 
 
 def leftovers(s):
-    """Bytes in the store that no card names, or None if this server doesn't say how much it has."""
-    st = s.db.admin.command("serverStatus")
-    st = st.get("files") or st.get("kalkidb", {}).get("files")
-    if not st:
-        return None
+    """Bytes in the store that no card names."""
+    st = s.db.admin.command("serverStatus")["files"]
     db = s.db.kalkidb_files
     named = {p["i"]: p["n"] for c in ("objects", "parts") for d in db[c].find({}, {"c": 1}) for p in d["c"]}
     return st["bytes"] - sum(named.values())
 
 
-# (the sweep usually leaves alone what is younger than an hour. Only a debug build can be told to hurry)
+# the sweep usually leaves alone what is younger than an hour. Debug builds do all of it within seconds if they are told to
 with Server(env={"KALKIDB_FILES_HURRY": "1"}) as s:
     s.s3.create_bucket(Bucket="box")
     writers, R = [Writer(i) for i in range(WRITERS)], random.Random(SEED)
@@ -122,7 +119,9 @@ with Server(env={"KALKIDB_FILES_HURRY": "1"}) as s:
     for u in s.s3.list_multipart_uploads(Bucket="box").get("Uploads", []):
         s.s3.abort_multipart_upload(Bucket="box", Key=u["Key"], UploadId=u["UploadId"])
     print("leftovers before the sweep:", leftovers(s), "bytes", flush=True)
-    until(lambda: leftovers(s) in (0, None), 90, "the leftovers of cut uploads are gone")
+    swept = s.db.admin.command("buildInfo")["debug"]
+    if swept:
+        until(lambda: leftovers(s) == 0, 90, "the leftovers of cut uploads are gone")
     for w in writers:
         w.check(s.s3, set(keys_of(s.s3, "box")))
-    print(f"ok: {kills} kills, {changes} changes, all of {files} files whole" + ("" if leftovers(s) == 0 else ", but this server doesn't tell of leftovers"))
+    print(f"ok: {kills} kills, {changes} changes, all of {files} files whole" + (", nothing left over" if swept else "; leftovers were not looked at, which takes a debug build"))
