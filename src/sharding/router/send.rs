@@ -1,7 +1,7 @@
 //! Finding the shards that a command is for, and sending it there.
 use crate::base::err::*;
 use crate::base::work;
-use crate::commands::cmd::Cx;
+use crate::commands::cmd::{Cx, Server};
 use crate::commands::table::Handler;
 use crate::sharding::across;
 use crate::sharding::mesh::{self, Choice, Mesh, Want};
@@ -9,7 +9,7 @@ use crate::sharding::route::Route;
 use crate::sharding::shard::{put_majority, shards_in};
 use crate::types::bson::*;
 use crate::types::collation;
-use super::session::{moment, options, options_of, set_options};
+use super::session::{moment, options_of};
 use super::{LONG, go};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -169,35 +169,29 @@ fn start_at(c: Choice, shard: &str, body: &[u8], seqs: &[(&str, &[u8])]) -> Res<
     s.first = first;
     Ok(s)
 }
-/// The shard key of a collection.
-pub fn shard_key(ns: &str) -> Res<Option<Vec<u8>>> {
-    Ok(route(mesh::srv().unwrap().cluster(), ns)?.sharded().map(|t| t.key.doc.clone()))
-}
 /// The shard key and the collation of a sharded collection. None: it is not sharded.
-pub fn sharded(ns: &str) -> Res<Option<(Vec<u8>, collation::Rule)>> {
-    Ok(route(mesh::srv().unwrap().cluster(), ns)?.sharded().map(|t| (t.key.doc.clone(), t.rule)))
+pub fn sharded(srv: &Server, ns: &str) -> Res<Option<(Vec<u8>, collation::Rule)>> {
+    Ok(route(srv.cluster(), ns)?.sharded().map(|t| (t.key.doc.clone(), t.rule)))
 }
 /// Runs a command at one of the shards that have a collection, for what need not be exact.
-pub fn at_first(ns: &str, body: &[u8]) -> Res<Vec<u8>> {
-    let m = mesh::srv().unwrap().cluster();
+pub fn at_first(srv: &Server, ns: &str, body: &[u8]) -> Res<Vec<u8>> {
+    let m = srv.cluster();
     let r = route(m, ns)?;
     m.set(r.table.as_ref().map_or(r.seat(), |t| t.owners()[0]))?.ask(body, LONG)
 }
 /// Runs a command as if a client had sent it, for one that takes several. Gives the whole answer.
-pub fn command(db: &str, body: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
-    static STATS: std::sync::OnceLock<crate::commands::status::Stats> = std::sync::OnceLock::new();
+pub fn command(srv: &Server, db: &str, body: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
     let b = doc(|o| {
         body(o);
         o.str("$db", db);
     });
     let never: Handler = |cx, _| err(COMMAND_NOT_FOUND, format!("{} cannot run here", cx.name));
-    let (kept, rule) = (options(), collation::current());
+    let rule = collation::current();
     collation::set(None);
     let mut sess = crate::sharding::afar::session();
     let mut out = vec![];
     let at = out.begin();
-    let r = Cx::own(mesh::srv().unwrap(), &mut sess, STATS.get_or_init(Default::default), &b, db, |cx| go(cx, never, &mut out));
-    set_options(kept);
+    let r = Cx::own(srv, &mut sess, &srv.cluster().uncounted, &b, db, |cx| go(cx, never, &mut out));
     collation::set(rule);
     r?;
     out.end(at);

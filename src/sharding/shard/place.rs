@@ -1,12 +1,11 @@
 //! What the running command of a shard may see and has to keep to: which documents are this shard's, by what the router and
 //! the shard know of the collection's place.
 use crate::base::err::*;
-use crate::commands::cmd::Cx;
+use crate::commands::cmd::{Cx, Server};
 use crate::commands::state;
 use crate::commands::table::WRITES;
 use crate::language::query::M;
 use crate::pipeline::elsewhere::others;
-use crate::sharding::mesh;
 use crate::sharding::route::{Key, Route};
 use crate::types::bson::*;
 use crate::types::collation;
@@ -61,6 +60,8 @@ struct Now {
     counts: bool,
     passes: Vec<Pass>,
 }
+// Of the thread, because a filter is narrowed and a change is noted far below the command, where nothing is known of shards.
+// `enter` brings them and `leave` takes them away.
 thread_local! {
     /// Does it belong to a transaction that has something open on a shard already?
     static OPEN: Cell<bool> = const { Cell::new(false) };
@@ -75,7 +76,12 @@ pub(super) fn open_elsewhere() -> bool {
 }
 /// Forgets the last command's place.
 pub fn leave() -> Vec<Pass> {
-    if ON.replace(false) { NOW.take().passes } else { vec![] }
+    if !ON.replace(false) {
+        return vec![];
+    }
+    OPEN.set(false);
+    MANY.set(false);
+    NOW.take().passes
 }
 /// Narrows a filter to the documents that are this shard's.
 pub fn narrow(m: M) -> M {
@@ -147,24 +153,23 @@ fn moves(old: &[u8], new: &[u8]) -> Err {
 }
 /// The command came through a router: are these collections, which views and lookups name, all here? If not, the router has to
 /// put the pieces together.
-pub fn all_here(ns: &str) -> Res<()> {
+pub fn all_here(srv: &Server, ns: &str) -> Res<()> {
     if !ON.get() || !NOW.with_borrow(|n| n.routed && n.ns != ns) {
         return Ok(());
     }
-    let srv = mesh::srv().unwrap();
     let m = srv.cluster();
     let me = m.shard.name(srv)?;
     let r = m.shard.known(srv, ns)?;
     if r.table.is_none() && r.home.as_ref().is_none_or(|h| h.primary == me) { Ok(()) } else { err(COMMAND_ON_SHARDED_VIEW_NOT_SUPPORTED_ON_MONGOD, format!("{ns} is not all on this shard")) }
 }
 /// The same for all that a pipeline reads.
-pub fn reads(db: &str, p: &El) -> Res<()> {
+pub fn reads(srv: &Server, db: &str, p: &El) -> Res<()> {
     if !ON.get() {
         return Ok(());
     }
     let mut all = vec![];
     others(p, &mut all);
-    all.iter().filter(|n| !n.is_empty()).try_for_each(|n| all_here(&format!("{db}.{n}")))
+    all.iter().filter(|n| !n.is_empty()).try_for_each(|n| all_here(srv, &format!("{db}.{n}")))
 }
 /// Tells the router by which collation an aggregation goes that names none: a router does not know that of a view, or of a
 /// collection without a shard key.

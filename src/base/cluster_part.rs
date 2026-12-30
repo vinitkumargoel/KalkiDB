@@ -9,6 +9,8 @@ pub enum Part {
     Shard,
     Config,
 }
+/// The collection in which a shard keeps who it is and where the config servers are.
+pub const IDENTITY: &str = "config.shardIdentity";
 /// The process is one of these for all its life: the start sets it, before any database is open.
 static PART: AtomicU8 = AtomicU8::new(0);
 pub fn part() -> Part {

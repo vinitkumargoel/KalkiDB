@@ -1,10 +1,9 @@
 //! Talks to other members: one connection, one command at a time, always with a limit on how long that may take.
 use crate::types::bson::*;
 use crate::commands::cmd::{EXHAUST, MORE_TO_COME};
-use crate::replication::config::host_port;
 use crate::base::err::*;
 use crate::base::sys;
-use std::io::{Read, Write};
+use std::io::{Read, Write as _};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
@@ -48,6 +47,50 @@ pub fn refused(e: &Err) -> bool {
 }
 fn lost<T>(e: std::io::Error) -> Res<T> {
     err(HOST_UNREACHABLE, e.to_string())
+}
+/// Splits "host:port"; the port may be left out.
+pub fn host_port(h: &str) -> Res<(String, u16)> {
+    if h.is_empty() {
+        return err(INVALID_REPLICA_SET_CONFIG, "Cannot parse HostAndPort from empty string");
+    }
+    let (host, port) = match h.strip_prefix('[').and_then(|r| r.split_once(']')) {
+        Some((a, rest)) => (a, rest.strip_prefix(':')),
+        None => h.rsplit_once(':').map_or((h, None), |(a, b)| (a, Some(b))),
+    };
+    let port = match port {
+        None => 27017,
+        Some(p) => match p.parse::<i64>() {
+            Ok(n) if (1..=65535).contains(&n) => n as u16,
+            Ok(n) => return err(INVALID_REPLICA_SET_CONFIG, format!("Port number {n} out of range parsing HostAndPort from {h}")),
+            Err(_) => return err(INVALID_REPLICA_SET_CONFIG, format!("Bad digit \"{}\" while parsing {p}", p.chars().find(|c| !c.is_ascii_digit()).unwrap_or(' '))),
+        },
+    };
+    if host.is_empty() {
+        return err(INVALID_REPLICA_SET_CONFIG, format!("Empty host component parsing HostAndPort from \"{h}\""));
+    }
+    Ok((host.into(), port))
+}
+/// Splits what names a replica set and where it is: "set/host:port,host:port".
+pub fn set_address(at: &str) -> Res<(&str, Vec<String>)> {
+    let Some((name, hosts)) = at.split_once('/').filter(|(n, h)| !n.is_empty() && !h.is_empty()) else { return bad(format!("{at}: this has to be the name of a replica set, a slash and its members")) };
+    let hosts = hosts.split(',').map(|h| host_port(h).map(|_| h.to_string())).collect::<Res<Vec<_>>>()?;
+    Ok((name, hosts))
+}
+/// An answer that says it failed, as an error with all it says.
+pub fn failure(d: &[u8]) -> Option<Err> {
+    if get(d, b"ok").is_some_and(|k| k.truthy()) {
+        return None;
+    }
+    let mut extra = vec![];
+    for e in iter(d) {
+        if !matches!(e.key, b"ok" | b"errmsg" | b"code" | b"codeName" | b"$clusterTime" | b"operationTime" | b"topologyVersion" | b"$configTime" | b"$topologyTime") {
+            extra.el(&e);
+        }
+    }
+    Some(Err { code: opt_int(d, "code", 8) as i32, msg: opt_str(d, "errmsg").unwrap_or("failed").into(), extra })
+}
+pub fn good(d: Vec<u8>) -> Res<Vec<u8>> {
+    failure(&d).map_or(Ok(d), Err)
 }
 impl Peer {
     pub fn dial(host: &str, most: Duration) -> Res<Peer> {

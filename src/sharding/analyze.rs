@@ -5,8 +5,7 @@ use crate::types::bson::*;
 use crate::commands::cmd::{self, Cx};
 use crate::base::err::*;
 use crate::types::bson::doc;
-use crate::replication::repl;
-use super::{afar, cluster, mesh, router};
+use super::{cluster, mesh, router};
 
 pub const COMMANDS: &[Command] = &[
     row("analyzeShardKey", run, Need::Of("analyzeShardKey"))
@@ -36,7 +35,7 @@ fn ask(cx: &mut Cx, db: &str, coll: &str, stages: Vec<Vec<u8>>, order: bool) -> 
     });
     if router::on() {
         // the order in which documents came is that of one shard
-        let d = if order { router::at_first(&format!("{db}.{coll}"), &body)? } else { router::command(db, |o| iter(&body).filter(|e| e.key != b"$db").for_each(|e| o.el(&e)))? };
+        let d = if order { router::at_first(cx.srv, &format!("{db}.{coll}"), &body)? } else { router::command(cx.srv, db, |o| iter(&body).filter(|e| e.key != b"$db").for_each(|e| o.el(&e)))? };
         return Ok(mesh::batch(&d).map(<[u8]>::to_vec).collect());
     }
     let srv = cx.srv;
@@ -91,7 +90,7 @@ impl<'a> Request<'a> {
             cluster::check_key(k.v)?;
         }
         cx.fields(&[("key", "o!"), ("keyCharacteristics", "b"), ("readWriteDistribution", "b"), ("sampleRate", "n"), ("sampleSize", "n")])?;
-        if !router::on() && !repl::in_a_set() {
+        if !router::on() && !crate::base::own::in_a_set() {
             return err(ILLEGAL_OPERATION, "Not supported on a standalone mongod");
         }
         let (rate, size) = (get(b, b"sampleRate"), get(b, b"sampleSize"));
@@ -142,7 +141,7 @@ fn is_hashed(e: &El) -> bool {
 }
 /// The specifications of all indexes of the collection. None: it is not there.
 fn indexes_of(cx: &Cx, r: &Request) -> Res<Option<Vec<Vec<u8>>>> {
-    if let Some(e) = afar::elsewhere().filter(|e| e.reads()) {
+    if let Some(e) = cx.srv.reader() {
         return elsewhere::indexes(&**e, r.db, r.coll);
     }
     match cx.srv.db.any(r.ns)? {
@@ -152,7 +151,7 @@ fn indexes_of(cx: &Cx, r: &Request) -> Res<Option<Vec<Vec<u8>>>> {
 }
 pub fn run(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let r = Request::read(cx)?;
-    let sharded = router::on() && router::shard_key(r.ns)?.is_some();
+    let sharded = cx.srv.reader().map(|e| e.sharded(r.ns)).transpose()?.flatten().is_some();
     let Some(indexes) = indexes_of(cx, &r)? else { return err(NS_NOT_FOUND, "The namespace does not exist") };
     let stats = ask(cx, r.db, r.coll, vec![stage("$collStats", |o| o.doc("storageStats", EMPTY))], false)?;
     let sum = |k: &str| stats.iter().map(|d| opt_int(opt_doc(d, "storageStats"), k, 0)).sum::<i64>();

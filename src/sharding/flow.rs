@@ -12,7 +12,7 @@ use crate::types::bson::doc;
 use crate::sharding::router;
 use crate::base::work;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 const CONFIG: &str = "config";
@@ -40,6 +40,8 @@ struct Arm {
     paced: Option<Sent>,
 }
 pub struct Flow {
+    /// Weak, as the server has the cursor that reads this.
+    srv: Weak<Server>,
     db: String,
     coll: Option<String>,
     /// What the shards run, without where it starts.
@@ -135,7 +137,7 @@ impl Flow {
             }
         };
         let mut f =
-            Flow { db: db.into(), coll: coll.map(Into::into), spec, rest: if looks { vec![] } else { list.to_vec() }, options: options.to_vec(), looks, held: vec![], wide: 16, arms: vec![], token: from, ended: false };
+            Flow { srv: m.this(), db: db.into(), coll: coll.map(Into::into), spec, rest: if looks { vec![] } else { list.to_vec() }, options: options.to_vec(), looks, held: vec![], wide: 16, arms: vec![], token: from, ended: false };
         let mut to = vec![(CONFIG.to_string(), from)];
         for d in f.list(srv)? {
             // what a set did before it became a shard does not count
@@ -310,7 +312,7 @@ impl Flow {
         self.looks && opt_str(d, "operationType") == Some("update")
     }
     /// Gives out what is held, or about 1 MB of it, and the updates with their documents as they are now.
-    fn give(&mut self, out: &mut Vec<u8>) -> Res<Fed> {
+    fn give(&mut self, srv: &Server, out: &mut Vec<u8>) -> Res<Fed> {
         let mut held = std::mem::take(&mut self.held);
         // updates of the same collection, with the same fields in their keys, find theirs by one question
         let mut groups: Vec<Vec<usize>> = vec![];
@@ -321,7 +323,7 @@ impl Flow {
             }
         }
         groups.retain(|g| g.len() > 1);
-        let answers = groups.iter().map(|g| find_all(&g.iter().map(|&i| &held[i][..]).collect::<Vec<_>>())).collect::<Res<Vec<_>>>()?;
+        let answers = groups.iter().map(|g| find_all(srv, &g.iter().map(|&i| &held[i][..]).collect::<Vec<_>>())).collect::<Res<Vec<_>>>()?;
         // None: it is not known whether there is one
         let mut full: Vec<Option<Option<&[u8]>>> = vec![None; held.len()];
         for (g, (mut all, r)) in groups.iter().zip(answers.iter().map(|(all, r)| (*all, r))) {
@@ -351,7 +353,7 @@ impl Flow {
                 n += 1;
                 match full {
                     Some(x) => put(d, x, out),
-                    None => look_up(d, out)?,
+                    None => look_up(srv, d, out)?,
                 }
             } else {
                 out.extend_from_slice(d);
@@ -374,7 +376,8 @@ impl Flow {
 }
 impl Feed for Flow {
     fn fill(&mut self, _: &mut Env, out: &mut Vec<u8>) -> Res<Fed> {
-        let srv = mesh::srv().unwrap();
+        let Some(srv) = self.srv.upgrade() else { return Ok(Fed::End) };
+        let srv = &*srv;
         if self.ended {
             return Ok(Fed::End);
         }
@@ -399,7 +402,7 @@ impl Feed for Flow {
             self.held.push(d);
         }
         if !self.held.is_empty() {
-            return self.give(out);
+            return self.give(srv, out);
         }
         if let Some(t) = self.arms.iter().map(Arm::next).min() {
             self.token = self.token.max(t);
@@ -432,7 +435,7 @@ fn put(d: &[u8], full: Option<&[u8]>, out: &mut Vec<u8>) {
     out.end(x);
 }
 /// Asks for the documents of these events as they are now. False: there are more than one answer holds.
-fn find_all(events: &[&[u8]]) -> Res<(bool, Vec<u8>)> {
+fn find_all(srv: &Server, events: &[&[u8]]) -> Res<(bool, Vec<u8>)> {
     let ns = opt_doc(events[0], "ns");
     let filter = doc(|o| {
         for k in names(events[0]) {
@@ -442,24 +445,24 @@ fn find_all(events: &[&[u8]]) -> Res<(bool, Vec<u8>)> {
             o.raw(DOC, k, &doc(|o| o.raw(ARRAY, b"$in", &list.b)));
         }
     });
-    let r = router::command(opt_str(ns, "db").unwrap_or(""), |o| {
+    let r = router::command(srv, opt_str(ns, "db").unwrap_or(""), |o| {
         o.str("find", opt_str(ns, "coll").unwrap_or(""));
         o.doc("filter", &filter);
         o.i32("batchSize", i32::MAX);
         o.doc("readConcern", &doc(|o| o.str("level", "majority")));
     })?;
     let id = opt_int(opt_doc(&r, "cursor"), "id", 0);
-    let left = mesh::srv().unwrap().cursors.lock().unwrap().remove(&id);
+    let left = srv.cursors.lock().unwrap().remove(&id);
     drop(left); // which tells the shards, so not under the lock
     Ok((id == 0, r))
 }
 /// Adds the event with its document as it is now.
-fn look_up(d: &[u8], out: &mut Vec<u8>) -> Res<()> {
+fn look_up(srv: &Server, d: &[u8], out: &mut Vec<u8>) -> Res<()> {
     let (ns, key) = (opt_doc(d, "ns"), opt_doc(d, "documentKey"));
     let (db, coll) = (opt_str(ns, "db").unwrap_or(""), opt_str(ns, "coll").unwrap_or(""));
     // each shard may have a document that the collection's collation takes for this one
-    let alike = router::sharded(&format!("{db}.{coll}"))?.is_some_and(|s| s.1.is_some());
-    let r = router::command(db, |o| {
+    let alike = router::sharded(srv, &format!("{db}.{coll}"))?.is_some_and(|s| s.1.is_some());
+    let r = router::command(srv, db, |o| {
         o.str("find", coll);
         o.doc("filter", key);
         if !alike {

@@ -106,8 +106,7 @@ pub const OWN: &str = "/self";
 impl Set {
     /// The name and the members in name/host:port,host:port
     pub fn read(at: &str) -> Res<(String, Vec<String>)> {
-        let Some((name, hosts)) = at.split_once('/').filter(|(n, h)| !n.is_empty() && !h.is_empty()) else { return bad(format!("{at}: this has to be the name of a replica set, a slash and its members")) };
-        let hosts = hosts.split(',').map(|h| crate::replication::config::host_port(h).map(|_| h.to_string())).collect::<Res<Vec<_>>>()?;
+        let (name, hosts) = crate::network::peer::set_address(at)?;
         Ok((name.into(), hosts))
     }
     pub(super) fn new(id: &str, at: &str, common: &Arc<Common>) -> Res<Set> {

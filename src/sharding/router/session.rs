@@ -4,8 +4,22 @@ use crate::types::bson::*;
 use std::cell::RefCell;
 
 thread_local! {
-    /// What the running command says of its session and of how it reads, for commands that it leads to.
+    /// What the running command says of its session and of how it reads, for commands that it leads to. It belongs to the thread,
+    /// as the stages of a pipeline and the cursors at the shards need it as well, which don't know the command. `during` alone
+    /// brings it and takes it away.
     static OPTIONS: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
+}
+/// Brings back what the command around this one says.
+struct Before(Vec<u8>);
+impl Drop for Before {
+    fn drop(&mut self) {
+        OPTIONS.set(std::mem::take(&mut self.0));
+    }
+}
+/// Runs a command that says nothing of its session until `keep_options` or `resume`.
+pub(super) fn during<T>(command: impl FnOnce() -> T) -> T {
+    let _before = Before(OPTIONS.take());
+    command()
 }
 pub(super) fn keep_options(cx: &Cx) {
     let mut o = vec![];
@@ -42,9 +56,6 @@ pub fn options() -> Vec<u8> {
 pub fn moment() -> Option<u64> {
     let o = OPTIONS.with_borrow(|o| if o.is_empty() { vec![] } else { doc(|d| d.extend_from_slice(o)) });
     get(opt_doc(&o, "readConcern"), b"atClusterTime").filter(|e| e.t == TS && get(&o, b"autocommit").is_none()).map(|e| rd64(e.v))
-}
-pub fn set_options(o: Vec<u8>) {
-    OPTIONS.set(o);
 }
 pub fn options_of(k: &str) -> Option<Vec<u8>> {
     OPTIONS.with_borrow(|v| elements(v).find(|e| e.key == k.as_bytes()).map(|e| e.v.to_vec()))

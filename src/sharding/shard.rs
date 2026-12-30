@@ -31,7 +31,7 @@ use hold::{be_shard, block, sharding_state, unblock};
 use moved::carried_out;
 
 /// What the shard keeps for itself: its name and where the config servers are.
-pub const OWN: &str = "config.shardIdentity";
+pub const OWN: &str = crate::base::cluster_part::IDENTITY;
 /// Ranges whose documents are not, or not yet, this shard's.
 pub const RANGES: &str = "config.rangeDeletions";
 
